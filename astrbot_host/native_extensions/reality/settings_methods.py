@@ -190,6 +190,11 @@ class RealitySettingsMethods:
                         raise ValueError('二维码有效期必须在 30 到 300 秒之间')
                     ttl_val = raw_ttl
                 result = self._mobile_issue_qr_code(base_url=base_url, ttl_seconds=ttl_val)
+            elif action == 'mobile_qr_status':
+                qr_id = _single_line(payload.get('qr_id'), 64)
+                if not qr_id:
+                    raise ValueError('请选择要查询的配对二维码')
+                return {'ok': True, 'result': self._mobile_qr_status(qr_id=qr_id)}
             elif action == 'mobile_revoke_device':
                 device_id = _single_line(payload.get('device_id'), 80)
                 if not device_id:

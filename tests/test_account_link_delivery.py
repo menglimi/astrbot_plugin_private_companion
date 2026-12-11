@@ -7,8 +7,9 @@ from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import patch
 
+from companion_v2.conversation.native_turns import begin_inflight_turn, end_inflight_turn
 from companion_v2.delivery.service import DeliveryRequest
-from companion_v2.execution.models import TaskError, require
+from companion_v2.execution.models import TaskError, encode, require
 from companion_v2.proactive.configuration import target_for
 from companion_v2.relationships.account_link_delivery import PrivateAccountDelivery, PREFIX, CONTACT_PREFIX, weighted_order
 from companion_v2.relationships.account_links import PrivateAccountLinks, member_for, member_key
@@ -32,7 +33,33 @@ class AccountLinkDeliveryTests(ContactFixture, unittest.IsolatedAsyncioTestCase)
         router = PrivateAccountDelivery(app, self.resolve, available=available,
             rng=NS(shuffle=lambda members: members.reverse()))
         app.outbound.private_account_router = router
+        app.contact_schedule.bind_linked_planning_peers(router.planning_peers)
         return app
+
+    async def test_automatic_contact_waits_for_linked_peer_then_resumes(self):
+        app = await self.ready()
+        schedule = app.contact_schedule
+        row = {"role_event_only": True, "origin_key": self.a.key, "context_json": encode(self.a)}
+        at = self.clock.now()
+        with patch.object(schedule, "_plan_role_event") as plan:
+            begin_inflight_turn(self.runtime, self.b.key, "peer-turn")
+            try:
+                self.assertIsNone(schedule._plan_one(row, at))
+                plan.assert_not_called()
+            finally:
+                end_inflight_turn(self.runtime, self.b.key, "peer-turn")
+
+            worker = asyncio.get_running_loop().create_future()
+            schedule._workers[self.b.key] = worker
+            try:
+                self.assertIsNone(schedule._plan_one(row, at))
+                plan.assert_not_called()
+            finally:
+                schedule._workers.pop(self.b.key, None)
+                worker.cancel()
+
+            self.assertIs(schedule._plan_one(row, at), plan.return_value)
+            plan.assert_called_once_with(self.a, at, preference_cache=None)
 
     async def test_linked_diagnostic_bypasses_zero_quota_without_changing_configuration(self):
         app = await self.ready()

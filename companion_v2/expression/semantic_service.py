@@ -7,6 +7,8 @@ import logging
 import math
 import time
 
+from companion_v2.decision.prototype_router import PrototypeRouterCache
+from companion_v2.decision.qq_emoji_prototypes import QQ_EMOJI_FOR_ROUTE, QQ_REACTION_ROUTES
 from companion_v2.execution.models import encode_prompt
 from companion_v2.execution.models import TaskContext, TaskError, digest, encode, require
 from companion_v2.foundation.refs import RoleOwnerRef, ScopeKind
@@ -83,6 +85,7 @@ class SemanticService:
             timeout=self.store.settings()["timeout_seconds"],
             cache=shared_query_embedding_cache(cache_namespace),
         )
+        self._qq_reaction_routers = PrototypeRouterCache()
         self.memory = MemorySemanticRecall(app.memory, self.gateway, self.store.settings)
         self.slang = GroupSlang(self)
         self.reactions = ReactionLibrary(self)
@@ -172,6 +175,55 @@ class SemanticService:
         if self.closed:
             raise TaskError("semantic_stopped", "semantic service is stopped")
         require(self.app.tasks.authorize_context(context, action=action, observed_at=self.app.now()))
+
+    async def route_qq_pre_reply_reaction(self, context, text: str, *, strict: bool):
+        """Match the authorized current message against public QQ reaction prototypes."""
+        self.check(context)
+        cfg = self.store.settings()
+        if not cfg["enabled"]:
+            raise TaskError("semantic_disabled", "semantic retrieval is disabled")
+        provider_id = cfg["embedding_provider"]
+        gateway = self.gateway
+        model_id = gateway.port.binding(provider_id, "embedding")
+        batch_size = min(32, cfg["batch_size"])
+
+        async def embed_anchors(texts):
+            async def embed_chunk(chunk):
+                binding, vectors = await gateway.embed("qq-reaction-prototypes", chunk, provider_id)
+                if binding != model_id:
+                    raise TaskError("embedding_provider_changed", "QQ reaction embedding provider changed")
+                return vectors
+
+            # The gateway bounds actual provider concurrency for all semantic callers.
+            tasks = [
+                asyncio.create_task(embed_chunk(texts[start:start + batch_size]))
+                for start in range(0, len(texts), batch_size)
+            ]
+            try:
+                batches = await asyncio.gather(*tasks)
+            finally:
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+            return [vector for batch in batches for vector in batch]
+
+        router = await self._qq_reaction_routers.get_or_build(
+            model_id=model_id, routes=QQ_REACTION_ROUTES, embed_fn=embed_anchors, min_margin=0.02,
+        )
+        if len(router.route_names) != len(QQ_REACTION_ROUTES):
+            raise TaskError("qq_reaction_prototypes_unavailable", "QQ reaction prototypes are incomplete")
+        self.check(context)
+        binding, (vector,) = await gateway.embed(context.key, [text[:8000]], provider_id)
+        if binding != model_id or len(vector) != router.dims:
+            raise TaskError("embedding_provider_changed", "QQ reaction embedding provider changed")
+        match = router.route_vector(vector, threshold=0.64 if strict else 0.60)
+        if not match.matched:
+            return None
+        abstain_score = max(match.scores[route.name] for route in QQ_REACTION_ROUTES if route.abstain_route)
+        if match.score - abstain_score < (0.06 if strict else 0.03):
+            return None
+        return QQ_EMOJI_FOR_ROUTE[match.route], match.route
 
     @staticmethod
     def reaction_enabled(context, cfg):
@@ -928,6 +980,8 @@ class SemanticService:
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        await self._qq_reaction_routers.cancel_pending()
+        self._qq_reaction_routers.clear()
         self.reactions.clear_lookups()
         self.news_context.close()
         self.gateway.clear()
@@ -939,6 +993,7 @@ class SemanticService:
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        await self._qq_reaction_routers.cancel_pending()
         self.gateway.clear()
         self.gateway.timeout = result["timeout_seconds"]
         self.memory.continuations.clear()

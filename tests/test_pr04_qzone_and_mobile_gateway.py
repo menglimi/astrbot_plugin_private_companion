@@ -920,12 +920,30 @@ class MobileGatewayProxyHardeningTests(unittest.IsolatedAsyncioTestCase):
             async def write_eof(self):
                 self.eof_called = True
 
-        with patch.object(mobile_gateway.web, "StreamResponse", TrackingStream):
+        with patch.object(mobile_gateway.web, "StreamResponse", TrackingStream), \
+                patch.object(mobile_gateway.logger, "warning") as warning:
             result = await gw._mobile_room_proxy(self._aio_req("/media/tok123"), "together")
 
         self.assertIsInstance(result, TrackingStream)
         self.assertTrue(result.prepared)
         self.assertTrue(result.eof_called)
+        warning.assert_called_once()
+
+        client_request = self._aio_req("/media/tok123")
+        client_request.transport = SimpleNamespace(is_closing=lambda: True)
+
+        class DisconnectedStream(TrackingStream):
+            async def write(self, chunk):
+                raise ConnectionResetError("downstream disconnected")
+
+        with patch.object(mobile_gateway.web, "StreamResponse", DisconnectedStream), \
+                patch.object(mobile_gateway.logger, "warning") as warning:
+            result = await gw._mobile_room_proxy(client_request, "together")
+
+        self.assertIsInstance(result, DisconnectedStream)
+        self.assertTrue(result.prepared)
+        self.assertFalse(result.eof_called)
+        warning.assert_not_called()
 
         # Pre-prepare failure still returns 502 Response.
         gw._mobile_proxy_session = SimpleNamespace(
@@ -933,6 +951,40 @@ class MobileGatewayProxyHardeningTests(unittest.IsolatedAsyncioTestCase):
         )
         res_502 = await gw._mobile_room_proxy(self._aio_req("/media/tok123"), "together")
         self.assertEqual(res_502.status, 502)
+
+    async def test_worker_thread_broadcast_skips_stopped_or_unregistered_websockets(self):
+        gw = _FakeGateway()
+        event = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        stopped_loop = asyncio.new_event_loop()
+        self.addCleanup(stopped_loop.close)
+
+        async def receive(payload):
+            self.assertIs(asyncio.get_running_loop(), loop)
+            self.assertEqual(json.loads(payload)["data"], {"value": 1})
+            event.set()
+
+        live = MagicMock()
+        live.closed = False
+        live.send_str = AsyncMock(side_effect=receive)
+        stopped = MagicMock()
+        stopped.closed = False
+        stopped.send_str = AsyncMock()
+        gw._mobile_event_ws_clients["200"] = {live, stopped}
+        gw._mobile_event_ws_meta[id(live)] = {"loop": loop}
+        gw._mobile_event_ws_meta[id(stopped)] = {"loop": stopped_loop}
+
+        scheduled = await asyncio.to_thread(gw._mobile_broadcast_event, "200", "tests.update", {"value": 1})
+        self.assertEqual(scheduled, 1)
+        await asyncio.wait_for(event.wait(), timeout=2)
+        self.assertEqual(gw._mobile_event_ws_clients["200"], {live})
+        self.assertNotIn(id(stopped), gw._mobile_event_ws_meta)
+        stopped.send_str.assert_not_awaited()
+
+        self.assertEqual(gw._mobile_broadcast_event("200", "tests.update", {"value": 2}), 1)
+        gw._mobile_event_ws_clients.clear()
+        await asyncio.sleep(0)
+        live.send_str.assert_awaited_once()
 
     async def test_start_mobile_server_closes_and_clears_proxy_session_on_bind_failure(self):
         gw = _FakeGateway()
@@ -1058,8 +1110,9 @@ class MobileGatewayProxyHardeningTests(unittest.IsolatedAsyncioTestCase):
                  patch("companion_v2.foundation.subprocess_kit.time.sleep"):
                 gw._mobile_save_persisted_state()
 
-            self.assertEqual(attempts, 3)
+            self.assertEqual(attempts, 4)
             self.assertTrue(state_file.is_file())
+            self.assertEqual(state_file.read_bytes(), state_file.with_suffix(".json.bak").read_bytes())
             self.assertEqual([p.name for p in Path(tmp).iterdir() if p.name.endswith(".tmp")], [])
 
             # Persistent failure must still clean up temporary file

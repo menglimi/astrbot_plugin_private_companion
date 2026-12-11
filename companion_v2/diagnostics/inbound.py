@@ -110,8 +110,6 @@ class InboundNoReplyLedger:
                                 origin_key=origin_key, event_ref=event_ref, code=code)
         if expectation is SUPPRESSED:
             # Preserve the bounded dashboard record without logging intentional silence.
-            self.record(reason_code=reason_code, observed_at=observed_at, channel=channel,
-                        origin_key=origin_key, event_ref=event_ref, code=code)
             return None
         if parts is _ALREADY_REPORTED:
             # Do not create another ledger row when the same turn is resolved again.

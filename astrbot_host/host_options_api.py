@@ -33,7 +33,12 @@ from .qq_emoji_react import (
     MIN_PACING_MS as QQ_EMOJI_MIN_PACING_MS,
     read_settings as read_qq_emoji_react_settings,
 )
-from .qq_pre_reply_reaction import read_settings as read_qq_pre_reply_reaction_settings
+from .qq_pre_reply_reaction import (
+    PICKER_MODE_ALIASES as QQ_REACTION_PICKER_ALIASES,
+    PICKER_MODES as QQ_REACTION_PICKER_MODES,
+    normalize_picker_mode,
+    read_settings as read_qq_pre_reply_reaction_settings,
+)
 from .service_balance import (NEWAPI_DEFAULT_DIVISOR, configured_balance_port,
                               configured_balance_source, display_amount,
                               balance_observation_data, balance_failure_data,
@@ -63,7 +68,6 @@ QQ_REACTION_FIELDS = frozenset((
     "turn_note_enabled",
 ))
 QQ_REACTION_SCOPES = frozenset(("all", "companion"))
-QQ_REACTION_PICKER_MODES = frozenset(("auto_jev", "static", "fixed"))
 QQ_REACTION_SEMANTICS_MODES = frozenset(("auto", "emotional_keep", "processing_ack", "keep", "ack", "indicator"))
 QQ_REACTION_CHANNEL_SCOPES = frozenset(("group_only", "all"))
 QQ_EMOJI_REACT_FIELDS = frozenset((
@@ -195,6 +199,7 @@ class HostOptionsWebAPI:
             "channel_scope": parsed_qq_reaction["channel_scope"],
             "clear_after_reply": parsed_qq_reaction["clear_after_reply"],
             "picker_mode": parsed_qq_reaction["picker_mode"],
+            "supported_picker_modes": list(QQ_REACTION_PICKER_MODES),
             "turn_note_enabled": parsed_qq_reaction["turn_note_enabled"],
         }
         raw_qq_emoji_react = self._config_group(config, "qq_emoji_react")
@@ -400,10 +405,10 @@ class HostOptionsWebAPI:
                     else:
                         normalized_changes[key] = "auto"
                 elif key == "picker_mode":
-                    if type(value) is not str or value.strip().lower() not in QQ_REACTION_PICKER_MODES:
-                        raise TaskError("host_options_invalid", "QQ reaction picker_mode must be auto_jev or static")
-                    cleaned = value.strip().lower()
-                    normalized_changes[key] = "static" if cleaned in ("static", "fixed") else "auto_jev"
+                    cleaned = value.strip().lower() if type(value) is str else ""
+                    if cleaned not in QQ_REACTION_PICKER_MODES and cleaned not in QQ_REACTION_PICKER_ALIASES:
+                        raise TaskError("host_options_invalid", "QQ reaction picker_mode is unsupported")
+                    normalized_changes[key] = normalize_picker_mode(cleaned)
             section.update(normalized_changes)
             apply_mode = "immediate"
             save = getattr(self.controller, "save_plugin_config", None)

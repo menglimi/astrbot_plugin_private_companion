@@ -3754,9 +3754,11 @@ class PrivateCompanionV2StagingPlugin(Star):
         from .astrbot_host.qq_pre_reply_reaction import apply_pre_reply_reaction
 
         observe_core_waiting_llm_request(event, now=self.staging.now)
+        application = getattr(getattr(self.staging, "session", None), "application", None)
         await apply_pre_reply_reaction(event, config=getattr(self, "config", {}),
                                        core_extra_key=CORE_REPLY_CONTEXT_EXTRA,
-                                       laya_service=self._laya_service_for_event(event))
+                                       laya_service=self._laya_service_for_event(event),
+                                       semantic_service=getattr(application, "semantics", None))
         try:
             await self._route_core_video_to_image_provider(event)
         except Exception as error:

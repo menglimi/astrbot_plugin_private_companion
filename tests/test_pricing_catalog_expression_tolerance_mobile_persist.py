@@ -533,6 +533,35 @@ class MobileGatewayRestartPersistenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(hb_body["data"]["place"]["name"], "家")
         self.assertIn("_rv1", gw2._mobile_locations["200"])
 
+    async def test_location_heartbeat_persists_freshness_and_publishes_the_existing_cep_event(self):
+        now = time.time()
+        gw = _PersistentMobileHarness(self.data_dir, location_ttl=60)
+        gw._schedule_v2_location_notification = Mock()
+        emit = Mock()
+        gw._host_api.extension_bus = NS(events=NS(has_subscribers=lambda topic: True), emit_event_nowait=emit)
+        with patch.object(mobile_gateway.time, 'time', return_value=now):
+            token = gw.pair()
+            heartbeat_token = gw.pair('another-linked-device', ttl=65)
+            initial, status = await gw.call(token, gw.mobile_location, {"latitude": 30.25, "longitude": 120.15})
+        self.assertEqual(status, 200)
+        emit.reset_mock()
+
+        with patch.object(mobile_gateway.time, 'time', return_value=now + 45):
+            heartbeat, status = await gw.call(heartbeat_token, gw.mobile_location_heartbeat)
+        self.assertEqual(status, 200)
+        self.assertEqual(heartbeat['data']['captured_at'], initial['data']['captured_at'])
+        emit.assert_called_once()
+        topic, payload = emit.call_args.args
+        self.assertEqual(topic, 'device.context_updated')
+        self.assertEqual(payload['location'], heartbeat['data'])
+
+        with patch.object(mobile_gateway.time, 'time', return_value=now + 75):
+            restarted = _PersistentMobileHarness(self.data_dir, location_ttl=60)
+            self.assertEqual(restarted._mobile_load_persisted_state(), (1, 1))
+        restored = restarted._mobile_locations['200']
+        self.assertEqual(restored['received_at'], now + 45)
+        self.assertEqual(restored['_rv1']['retain_until'], gw._mobile_locations['200']['_rv1']['retain_until'])
+
     async def test_pairing_token_rotation_invalidates_persisted_state(self):
         raw_token = "token-before-rotation"
         gw1 = _PersistentMobileHarness(self.data_dir, pairing_token="old-pairing-token-123456789012")
@@ -605,9 +634,15 @@ class MobileGatewayRestartPersistenceTests(unittest.IsolatedAsyncioTestCase):
         gw_mid = _PersistentMobileHarness(self.data_dir)
         self.assertEqual(gw_mid._mobile_load_persisted_state(), (1, 0))
 
-        # Close session -> scrubbed on disk so restart rejects old token
-        close_body, close_status = await gw1.call(raw_token, gw1.mobile_close_session)
+        state_file = self.data_dir / MOBILE_STATE_FILENAME
+        state_file.write_text('{truncated', encoding='utf-8')
+        gw_recovered = _PersistentMobileHarness(self.data_dir)
+        self.assertEqual(gw_recovered._mobile_load_persisted_state(), (1, 0))
+
+        close_body, close_status = await gw_recovered.call(raw_token, gw_recovered.mobile_close_session)
         self.assertEqual((close_status, close_body["ok"]), (200, True))
+        self.assertFalse(state_file.exists())
+        self.assertFalse(state_file.with_name(f'{state_file.name}.bak').exists())
         gw_after = _PersistentMobileHarness(self.data_dir)
         self.assertEqual(gw_after._mobile_load_persisted_state(), (0, 0))
         _body, status = await gw_after.call(raw_token, gw_after.mobile_device_status, {"app_state": "foreground"})

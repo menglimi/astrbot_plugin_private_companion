@@ -1101,7 +1101,7 @@ async def review_image_bytes_for_group_gate(
                 mime=mime,
                 settings=settings,
                 prompt_hint=prompt_hint,
-                timeout_seconds=min(timeout_seconds, 5.0),
+                timeout_seconds=timeout_seconds,
             )
             if decision_hit is not None:
                 answers.append({

@@ -19,6 +19,7 @@ Key invariants:
 
 from __future__ import annotations
 
+import asyncio
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -374,7 +375,8 @@ class PrototypeRouterCache:
 
     def __init__(self, *, max_entries: int = _DEFAULT_CACHE_SIZE) -> None:
         self._max_entries = max(4, int(max_entries))
-        self._entries: OrderedDict[tuple[str, str], SemanticPrototypeRouter] = OrderedDict()
+        self._entries: OrderedDict[tuple[str, str, float, float], SemanticPrototypeRouter] = OrderedDict()
+        self._builds: dict[tuple[str, str, float, float], asyncio.Task[SemanticPrototypeRouter]] = {}
 
     async def get_or_build(
         self,
@@ -385,26 +387,48 @@ class PrototypeRouterCache:
         threshold: float = DEFAULT_PROTOTYPE_THRESHOLD,
         min_margin: float = 0.0,
     ) -> SemanticPrototypeRouter:
-        key = (str(model_id or ""), _routes_digest(routes))
+        key = (str(model_id or ""), _routes_digest(routes), threshold, min_margin)
         cached = self._entries.get(key)
         if cached is not None:
             self._entries.move_to_end(key)
             return cached
-        router = await SemanticPrototypeRouter.build_from_embedder(
-            routes,
-            embed_fn,
-            threshold=threshold,
-            model_id=model_id,
-            min_margin=min_margin,
-        )
-        if router.is_ready:
-            self._entries[key] = router
-            while len(self._entries) > self._max_entries:
-                self._entries.popitem(last=False)
-        return router
+        task = self._builds.get(key)
+        if task is None:
+            async def build() -> SemanticPrototypeRouter:
+                router = await SemanticPrototypeRouter.build_from_embedder(
+                    routes,
+                    embed_fn,
+                    threshold=threshold,
+                    model_id=model_id,
+                    min_margin=min_margin,
+                )
+                if router.is_ready:
+                    self._entries[key] = router
+                    while len(self._entries) > self._max_entries:
+                        self._entries.popitem(last=False)
+                return router
+
+            def finish(completed: asyncio.Task[SemanticPrototypeRouter]) -> None:
+                if self._builds.get(key) is completed:
+                    self._builds.pop(key)
+                if not completed.cancelled():
+                    completed.exception()
+
+            task = asyncio.create_task(build(), name="companion-prototype-router-build")
+            self._builds[key] = task
+            task.add_done_callback(finish)
+        # A completed reply can cancel its picker while other replies still need the shared build.
+        return await asyncio.shield(task)
 
     def clear(self) -> None:
         self._entries.clear()
+
+    async def cancel_pending(self) -> None:
+        tasks = tuple(self._builds.values())
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
 
 # ---- Built-in Natural-Sentence Prototype Route Banks -----------------------

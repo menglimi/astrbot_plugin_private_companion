@@ -253,6 +253,7 @@ function mountQrPanel({mobileConfig = {}, onRequest, confirmResult = true} = {})
           return {
             ok: true,
             result: {
+              qr_id: "qr_test_01",
               qr_code: "qr_test_code_1234567890",
               qr_uri: `companion://pair?url=${encodeURIComponent(base)}&code=qr_test_code_1234567890&v=2`,
               base_url: base,
@@ -397,6 +398,25 @@ test("生成二维码、防截屏遮罩、复制配对链接、轮换主令牌�
   assert.equal(panel.mobileQr, null);
   assert.match(panel.mobileQrNotice, /旧二维码.*已失效/);
 
+  panel.stop();
+});
+
+test("已扫码后自动刷新配对设备，只向管理接口提交二维码 ID", async () => {
+  const {panel, root, calls} = mountQrPanel({
+    onRequest(method, endpoint, body, record) {
+      if (method !== "POST" || endpoint !== "extensions/action" || body.action !== "mobile_qr_status") return;
+      record.management.configuration.mobile.devices[0].device_name = "扫码配对测试手机";
+      return {result: {state: "claimed"}};
+    },
+  });
+  await settle(); await settle();
+  await panel.generateMobileQr(root.state.qrGenerateBtn);
+  await panel.pollMobileQrStatus(panel.mobileQr);
+  assert.deepEqual(calls.find(call => call.body?.action === "mobile_qr_status").body.payload, {qr_id: "qr_test_01"});
+  assert.equal(panel.mobileQr, null);
+  assert.equal(panel.actionBusy, false);
+  assert.match(root.innerHTML, /手机已完成扫码配对/);
+  assert.match(root.innerHTML, /扫码配对测试手机/);
   panel.stop();
 });
 

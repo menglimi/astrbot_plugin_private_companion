@@ -63,6 +63,32 @@ class PrivateAccountDelivery:
             return None
         return group if group.get("proactive", {}).get("mode", "off") != "off" else None
 
+    def planning_peers(self, context, *, at):
+        """Resolve live peers for coordination under the current proactive association."""
+        try:
+            current = member_for(context)
+            group = self._group(context)
+            if not group:
+                return ()
+            require(self.app.tasks.check_context_access(context, action=GROUP, observed_at=at))
+        except (TaskError, ValueError):
+            return ()
+
+        peers = []
+        for member in group["members"]:
+            if member == current or self.app.private_account_link_persona(member) != group["persona_id"]:
+                continue
+            try:
+                peer = self.resolve(member)
+                if member_for(peer) != member:
+                    continue
+                for action in (GROUP, "conversation.reply"):
+                    require(self.app.tasks.check_context_access(peer, action=action, observed_at=at))
+            except (TaskError, ValueError, KeyError, TypeError):
+                continue
+            peers.append(peer)
+        return tuple(peers)
+
     def _eligible(self, context, original, group, purpose, logical_key):
         current = self._group(original)
         check = self.app.private_account_link_persona

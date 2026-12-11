@@ -855,7 +855,7 @@ window.CompanionNativeExtensionPanel = (() => {
       const ticket = this.ticket;
       const restoreFocus = document.activeElement === button;
       this.actionBusy = true; this.updateDirty();
-      button.disabled = true;
+      if (button) button.disabled = true;
       const feedback = report => {
         const node = this.root.querySelector("[data-mobile-status-notice]");
         if (node) node.textContent = report;
@@ -881,7 +881,7 @@ window.CompanionNativeExtensionPanel = (() => {
         if (this.current(ticket)) {
           this.actionBusy = false;
           this.updateStatus(); this.updateDirty();
-          button.disabled = false;
+          if (button) button.disabled = false;
         }
       }
     }
@@ -1201,6 +1201,40 @@ window.CompanionNativeExtensionPanel = (() => {
         this.mobileQrTimer = null;
       }
     }
+    async pollMobileQrStatus(qr) {
+      if (!qr.qrId || qr.polling || (qr.nextPollAt || 0) > Date.now() ||
+          document.hidden || this.busy || this.actionBusy) return;
+      const ticket = this.ticket;
+      qr.polling = true;
+      try {
+        const response = await window.CompanionProduct.request("POST", "extensions/action", {
+          extension_id: "reality",
+          action: "mobile_qr_status",
+          payload: {qr_id: qr.qrId},
+        }, {timeoutMs: 5000});
+        if (!this.current(ticket) || this.mobileQr !== qr || this.busy || this.actionBusy) return;
+        const state = response?.result?.state;
+        if (!["claimed", "expired", "invalidated", "not_found"].includes(state)) return;
+        this.stopMobileQrCountdown();
+        this.mobileQr = null;
+        this.mobileQrMasked = false;
+        this.mobileQrNotice = state === "claimed"
+          ? "手机已完成扫码配对。"
+          : "二维码已失效，请重新生成。";
+        const stage = this.root.querySelector(".mobile-qr-stage");
+        if (stage) stage.hidden = true;
+        const notice = this.root.querySelector("[data-mobile-qr-notice]");
+        if (notice) notice.textContent = this.mobileQrNotice;
+        if (state === "claimed") {
+          await this.refreshMobileStatus();
+        }
+      } catch (_) {
+        // A temporary status failure leaves the countdown and code usable.
+      } finally {
+        qr.polling = false;
+        qr.nextPollAt = Date.now() + 3000;
+      }
+    }
     startMobileQrCountdown() {
       this.stopMobileQrCountdown();
       if (!this.alive || !this.mobileQr || !this.mobileQr.expiresAtMs) return;
@@ -1218,6 +1252,7 @@ window.CompanionNativeExtensionPanel = (() => {
           this.render();
           return;
         }
+        void this.pollMobileQrStatus(this.mobileQr);
         const timer = setTimeout(tick, 1000);
         timer?.unref?.();
         this.mobileQrTimer = timer;
@@ -1297,6 +1332,7 @@ window.CompanionNativeExtensionPanel = (() => {
         const ttl = Number(data.ttl_seconds || data.expires_in) || 120;
         const expiresAtMs = Number(data.expires_at) > 0 ? Number(data.expires_at) * 1000 : Date.now() + ttl * 1000;
         this.mobileQr = {
+          qrId: String(data.qr_id || ""),
           qr_uri: qrUri,
           qr_code: String(data.code || data.qr_code || ""),
           base_url: String(data.gateway_url || data.base_url || targetUrl),

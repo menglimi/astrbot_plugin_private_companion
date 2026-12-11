@@ -430,6 +430,60 @@ test("album hide explains disk use, waits for confirmation and refuses a stale r
   state.page.unmount();
 });
 
+test("album copy cleanup previews disk use and applies only the confirmed selection", async () => {
+  let answer;
+  const state = fixture(null, {
+    confirm: options => {
+      assert.equal(options.danger, true);
+      assert.match(options.message, /1 个与原图内容一致的本机副本（约 2.0 KB）/);
+      return new Promise(resolve => {answer = resolve;});
+    },
+    request: async (method, endpoint, body) => {
+      if (method === "GET" && endpoint === "image-materials/album") {
+        return {items: [{image_id: "img-1", thumbnail: "data:image/png;base64,AAA",
+          created_at: "2026-10-12T04:05:00Z"}], next_cursor: null};
+      }
+      assert.equal(method, "POST");
+      assert.equal(body.image_ids.join(","), "img-1");
+      if (endpoint.endsWith("/copies/preview")) {
+        return {remove_count: 1, remove_bytes: 2048, confirmation_token: "preview-1"};
+      }
+      assert.equal(endpoint, "image-materials/album/copies/cleanup");
+      assert.equal(body.confirmation_token, "preview-1");
+      return {removed_count: 1, removed_bytes: 2048, missed_count: 0};
+    },
+  });
+  state.page.mount(state.root);
+  await settleAlbum();
+  const start = async () => {
+    state.toggleAlbum("img-1");
+    state.clickAction("album-cleanup-copies");
+    await settleAlbum();
+  };
+  const cleanups = () => state.requests.filter(request => request.endpoint.endsWith("/copies/cleanup"));
+
+  await start();
+  assert.equal(cleanups().length, 0);
+  answer(false);
+  await settleAlbum();
+  assert.equal(cleanups().length, 0);
+
+  await start();
+  state.toggleAlbum("img-1", false);
+  answer(true);
+  await settleAlbum();
+  assert.equal(cleanups().length, 0);
+
+  await start();
+  answer(true);
+  await settleAlbum();
+  assert.equal(cleanups().length, 1);
+  const markup = state.single.get("#outputAlbumWorkspace").innerHTML;
+  assert.match(markup, /已回收 1 个图库副本（2.0 KB）/);
+  assert.match(markup, /output-album-card/);
+  state.page.unmount();
+});
+
 test("only explicit folder sync reports copy counts and both actions map folder errors", async () => {
   let mode = "already-synced";
   const state = fixture(null, {
