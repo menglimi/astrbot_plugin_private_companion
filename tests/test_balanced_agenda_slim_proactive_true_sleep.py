@@ -634,8 +634,8 @@ class Pillar3TrueSleepHoldTests(JudgeFixture, unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(bad_err.exception.code, "rest_gate_settings_invalid")
 
-        # Enable hold_until_wake and start a real sleep execution receipt.
-        life_owner.write(
+        # Write hold_until_wake while master switch enable_rest_reply_simulation stays False (default).
+        snap_hold = life_owner.write(
             life_target, life_fields,
             changes={f"{LIFE_GROUP}.rest_sleep_action": REST_SLEEP_ACTION_HOLD},
             reset=(), expected_revision=snap.revision, observed_at=self.clock.now(),
@@ -652,6 +652,21 @@ class Pillar3TrueSleepHoldTests(JudgeFixture, unittest.IsolatedAsyncioTestCase):
         routine = app.life_runtime.bind(ctx, "原角色设定")
         sleep_act = routine.start_sleep("night-hold-test", 480, sleep_kind="night")
         during_sleep = self.clock.now() + timedelta(minutes=30)
+
+        # Master switch OFF -> hold_until_wake MUST NOT silently swallow private messages!
+        decision_master_off = private_sleep_hold_decision(
+            self.runtime, ctx, now=during_sleep, text="睡了吗，明天一起吃午饭吧", event_id="ev-sleep-master-off",
+        )
+        self.assertFalse(decision_master_off["held"])
+        self.assertEqual(decision_master_off["reason"], "rest_reply_simulation_disabled")
+        self.assertEqual(rest_gate.pending(self.runtime, ctx), ())
+
+        # Explicitly enable master switch enable_rest_reply_simulation=True to activate true-sleep hold.
+        life_owner.write(
+            life_target, life_fields,
+            changes={f"{LIFE_GROUP}.enable_rest_reply_simulation": True},
+            reset=(), expected_revision=snap_hold.revision, observed_at=self.clock.now(),
+        )
 
         # Normal message while sleeping -> held in rest_backlog, zero watchdog increment!
         before_wd = sum(len(q) for q in app.state_maintenance._watchdog._chat_events.values())

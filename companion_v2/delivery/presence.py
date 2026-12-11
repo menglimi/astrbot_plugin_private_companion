@@ -1,7 +1,7 @@
 """Optional platform presentation follows the original host and conversation lifecycle."""
 
 import asyncio
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 import json
 import logging
 
@@ -355,6 +355,42 @@ class PresenceCoordinator:
     def intent_hash(desired):
         return digest(desired["wording"]) if "wording" in desired else digest(["online", desired["mode"]])
 
+    @staticmethod
+    def _parse_iso_datetime(value):
+        if isinstance(value, datetime):
+            return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+        if not isinstance(value, str) or not value.strip():
+            return None
+        try:
+            parsed = datetime.fromisoformat(value.strip())
+        except ValueError:
+            return None
+        return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+
+    def _active_sleep_execution(self, context, state, *, now):
+        sleep_exec = state.get("sleep_execution") if isinstance(state, dict) else None
+        if not isinstance(sleep_exec, dict):
+            body_clock = getattr(getattr(self.app, "role_state", None), "body_clock", None)
+            if body_clock is not None:
+                try:
+                    sleep_exec = body_clock.read(context, now=now)
+                except Exception:
+                    sleep_exec = None
+        if not isinstance(sleep_exec, dict) or sleep_exec.get("state") != "sleeping":
+            return None
+        planned_wake = self._parse_iso_datetime(sleep_exec.get("planned_wake_at"))
+        if planned_wake is not None and planned_wake <= now:
+            return None
+        return sleep_exec
+
+    @classmethod
+    def _is_post_sleep_human_edit(cls, state, sleep_exec) -> bool:
+        if not isinstance(state, dict) or state.get("reason") != "human_edit":
+            return False
+        updated = cls._parse_iso_datetime(state.get("updated_at"))
+        started = cls._parse_iso_datetime(sleep_exec.get("started_at"))
+        return updated is not None and started is not None and updated >= started
+
     def desired_status(self, context):
         """The same public intent and reasons serve dispatch and read-only diagnostics."""
         available = set()
@@ -366,12 +402,35 @@ class PresenceCoordinator:
                 continue
         if not available:
             raise TaskError("presentation_disabled", "optional account status is unavailable")
+        now = self.app.now()
         state = self.app.role_state.read(context) if values["enabled"] else None
+        sleep_exec = self._active_sleep_execution(context, state, now=now)
+        if state is not None and sleep_exec is not None:
+            from companion_v2.role_work.state.service import frame_active_sleep_state
+            state, sleep_exec = frame_active_sleep_state(state, sleep_exec, at=now)
         if state is not None and "online_status_enabled" in available:
             reply = self.reply_status(context, state)
             if reply is not None:
                 return {"desired": reply, "reason": None}
-        now = self.app.now()
+        if (
+            "presence_enabled" in available
+            and sleep_exec is not None
+            and not self._is_post_sleep_human_edit(state, sleep_exec)
+        ):
+            # Active execution-confirmed sleep takes precedence over both stale
+            # pre-bedtime role_state wording (e.g. "睡前歇息中") and any
+            # overlapping calendar_plan occurrence until the role actually wakes.
+            return {
+                "desired": {
+                    "wording": "睡眠中",
+                    "basis": "sleep_execution",
+                    "reference": [
+                        sleep_exec.get("request_id") or "",
+                        sleep_exec.get("started_at") or "",
+                    ],
+                },
+                "reason": None,
+            }
         calendar_partial = False
         if "presence_enabled" in available:
             try:

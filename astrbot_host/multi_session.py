@@ -1935,6 +1935,81 @@ class MultiHostSession:
             reply_snapshot=getattr(plan, "reply_settings_snapshot", None),
         )
 
+    def _resolve_early_voice_policy_hint(self, context, plan, *, now):
+        """Read private voice policy hint for early sleep-hold intent routing."""
+        try:
+            from companion_v2.conversation.reply_settings import (
+                GROUP,
+                VOICE_FIELDS,
+                voice_policy as parse_voice_policy,
+            )
+
+            snapshot = getattr(plan, "reply_settings_snapshot", None) if plan is not None else None
+            if snapshot is None:
+                snapshot = self.application.reply_settings.snapshot(context.actor, context, now)
+            voice_names = ("voice_enabled", *("voice_" + name for name in VOICE_FIELDS))
+            voice_values = {name: snapshot.values[GROUP + "." + name] for name in voice_names}
+            return parse_voice_policy(voice_values)
+        except Exception:
+            return (
+                self.settings.common.voice_reply_policy
+                if self.settings.common.voice_reply_enabled else None
+            )
+
+    async def _prepare_private_sleep_hold_turn_bundle(self, *, event, context, captured, turn_id, plan):
+        """Run single-pass Laya turn intent routing early only for an active sleep-hold candidate.
+
+        Returns the exact 6-tuple shape consumed by ``prepare_core_reply`` so a
+        wake-through turn reuses the bundle without calling Laya a second time.
+        """
+        try:
+            from .turn_intent_router import prepare_turn_intent_bundle
+
+            now = self.now()
+            snapshot = getattr(plan, "reply_settings_snapshot", None) if plan is not None else None
+            if snapshot is not None:
+                voice_hint = self._resolve_early_voice_policy_hint(context, plan, now=now)
+            else:
+                voice_hint = await asyncio.to_thread(
+                    self._resolve_early_voice_policy_hint, context, None, now=now,
+                )
+            bundle_carrier = {
+                "channel": "private",
+                "turn_id": turn_id,
+                "event_id": captured.event_id,
+                "context": context,
+                "native_input": captured,
+                "text": captured.text,
+            }
+            bundle = await prepare_turn_intent_bundle(
+                event=event,
+                application=self.application,
+                context=context,
+                captured=captured,
+                prepared=bundle_carrier,
+                scope_kind="private",
+                at=now,
+                voice_policy=voice_hint,
+                rest_or_busy_active=True,
+                include_group_decision=False,
+            )
+            return (
+                bundle,
+                bundle_carrier.get("_laya_bundle_decision"),
+                bundle_carrier.get("_laya_bundle_service"),
+                str(bundle_carrier.get("_laya_bundle_outcome") or ""),
+                str(bundle_carrier.get("_laya_bundle_reason") or ""),
+                bool(bundle_carrier.get("_laya_bundle_included_group_decision")),
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            logger.warning(
+                "[CompanionV2] 睡眠挂起前置 Laya 意图路由准备降级 error_type=%s",
+                type(error).__name__,
+            )
+            return None, None, None, "bundle_failed", type(error).__name__, False
+
     async def prepare_core_reply(self, event, target, *, group_admission=None, plan=None):
         """Prepare only V2 identity and prompt data for AstrBot's normal reply pipeline."""
         async with self._intake[target.target_id]:
@@ -1965,21 +2040,54 @@ class MultiHostSession:
                 self._validate_core_group_admission(group_admission, context, captured)
                 if self._is_recall_silenced(context, captured.event_id, captured.principal.native_account_id):
                     raise TaskError("message_withdrawn", "the trigger message was withdrawn before admission")
+                turn_id = "core-reply:" + digest([context.key, captured.event_id])
+                early_turn_bundle_result = None
                 if context.scope.kind is ScopeKind.PRIVATE:
                     from companion_v2.role_work.life.rest_actions import (
                         PRIVATE_SLEEP_HOLD_REASON,
+                        inspect_private_sleep_hold_candidate,
                         private_sleep_hold_decision,
                     )
                     from .turn_intent_router import get_event_turn_intent_bundle
-                    sleep_hold = await asyncio.to_thread(
-                        private_sleep_hold_decision,
+
+                    sleep_probe = await asyncio.to_thread(
+                        inspect_private_sleep_hold_candidate,
                         self.runtime,
                         context,
                         now=self.now(),
                         text=captured.text,
-                        event_id=captured.event_id,
-                        turn_intent_bundle=get_event_turn_intent_bundle(event),
                     )
+                    if sleep_probe["candidate"]:
+                        sleep_bundle = get_event_turn_intent_bundle(event)
+                        if sleep_bundle is None and sleep_probe["needs_intent"]:
+                            early_turn_bundle_result = await self._prepare_private_sleep_hold_turn_bundle(
+                                event=event,
+                                context=context,
+                                captured=captured,
+                                turn_id=turn_id,
+                                plan=plan,
+                            )
+                            sleep_bundle = early_turn_bundle_result[0]
+                            self.bridge.connections.assert_current(connection_lease)
+                            if self._is_recall_silenced(
+                                context, captured.event_id, captured.principal.native_account_id
+                            ):
+                                raise TaskError(
+                                    "message_withdrawn",
+                                    "the trigger message was withdrawn before admission",
+                                )
+                        sleep_hold = await asyncio.to_thread(
+                            private_sleep_hold_decision,
+                            self.runtime,
+                            context,
+                            now=self.now(),
+                            text=captured.text,
+                            event_id=captured.event_id,
+                            turn_intent_bundle=sleep_bundle,
+                            settings=sleep_probe["settings"],
+                        )
+                    else:
+                        sleep_hold = sleep_probe["decision"]
                     if sleep_hold["held"]:
                         logger.info(
                             "[CompanionV2] 角色真睡眠静默挂起私聊 target=%s event_id=%s sleep=%s wake_at=%s",
@@ -1992,7 +2100,6 @@ class MultiHostSession:
                         )
                     await self._prepare_telegram_media(event, context)
                     self.bridge.connections.assert_current(connection_lease)
-                turn_id = "core-reply:" + digest([context.key, captured.event_id])
                 from companion_v2.conversation.native_turns import begin_inflight_turn
                 begin_inflight_turn(self.runtime, context.key, turn_id, role_owner=context)
                 inflight_context_key, inflight_turn_id = context.key, turn_id
@@ -2181,6 +2288,8 @@ class MultiHostSession:
                                 return ()
 
                         async def _prepare_turn_bundle():
+                            if early_turn_bundle_result is not None:
+                                return early_turn_bundle_result
                             try:
                                 from .turn_intent_router import prepare_turn_intent_bundle
                                 voice_hint = (
