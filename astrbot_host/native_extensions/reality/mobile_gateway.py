@@ -588,6 +588,7 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         if not key or not isinstance(result, dict):
             return False
         precision_for_key = 'street' if key.endswith(':all') else 'district'
+        notified_users: list[str] = []
         with self._mobile_state_lock:
             if user_id is not None:
                 current = self._mobile_locations.get(user_id)
@@ -600,15 +601,145 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
                 if self._mobile_amap_grid_key(current.get('latitude'), current.get('longitude'), precision=precision_for_key) != key:
                     return False
                 current['amap'] = dict(result)
-                return True
-            applied = False
-            for current in self._mobile_locations.values():
-                if not isinstance(current, dict) or current.get('amap'):
-                    continue
-                if self._mobile_amap_grid_key(current.get('latitude'), current.get('longitude'), precision=precision_for_key) == key:
-                    current['amap'] = dict(result)
-                    applied = True
-            return applied
+                notified_users.append(user_id)
+            else:
+                for uid, current in self._mobile_locations.items():
+                    if not isinstance(current, dict) or current.get('amap'):
+                        continue
+                    if self._mobile_amap_grid_key(current.get('latitude'), current.get('longitude'), precision=precision_for_key) == key:
+                        current['amap'] = dict(result)
+                        notified_users.append(uid)
+        if notified_users:
+            self._schedule_mobile_state_persist()
+            for uid in notified_users:
+                snap = self._mobile_location_snapshot(uid)
+                bc = getattr(self, '_mobile_broadcast_event', None)
+                if callable(bc):
+                    bc(uid, 'location_enriched', snap)
+                self._mobile_emit_device_context_nowait(uid, location=snap)
+        return bool(notified_users)
+
+    def _schedule_mobile_state_persist(self) -> None:
+        """Persist mobile gateway state without blocking the event loop."""
+        try:
+            loop = asyncio.get_running_loop()
+            if not loop.is_closed():
+                loop.create_task(self._mobile_save_persisted_state_async())
+                return
+        except RuntimeError:
+            pass
+        self._mobile_save_persisted_state()
+
+    def _mobile_emit_device_context_nowait(
+        self,
+        user_id: str,
+        *,
+        payload: dict[str, Any] | None = None,
+        location: dict[str, Any] | None = None,
+        device: dict[str, Any] | None = None,
+        activity: dict[str, Any] | None = None,
+        health: dict[str, Any] | None = None,
+        telemetry: dict[str, Any] | None = None,
+        now: float | None = None,
+    ) -> None:
+        """Emit fused ``device.context_updated`` on CEP extension bus when subscribers exist."""
+        uid = _clean(user_id, 120)
+        if not uid:
+            return
+        bus = self._mobile_extension_bus()
+        if bus is None or not getattr(getattr(bus, 'events', None), 'has_subscribers', lambda _t: False)('device.context_updated'):
+            return
+        eff_now = float(now) if now is not None else time.time()
+        merged_travel, merged_plan, merged_anchor = self._mobile_collect_travel_inputs(uid, payload)
+        loc_snap = location if isinstance(location, dict) else self._mobile_location_snapshot(uid)
+        dev_snap = device if isinstance(device, dict) else self._mobile_device_snapshot(uid)
+        TravelFusionEngine(extension_bus=bus).emit_nowait(
+            uid,
+            device_travel=merged_travel,
+            trip_plan=merged_plan,
+            wifi_anchor=merged_anchor,
+            location=loc_snap,
+            device=dev_snap,
+            activity=activity,
+            health=health,
+            telemetry=telemetry,
+            now=eff_now,
+        )
+
+    def _mobile_replay_restored_locations(self) -> int:
+        """Push restored persisted locations to already-connected CEP subscribers after boot."""
+        with self._mobile_state_lock:
+            uids = [
+                uid for uid, loc in self._mobile_locations.items()
+                if isinstance(uid, str) and uid and isinstance(loc, dict)
+            ]
+        emitted = 0
+        for uid in uids:
+            snap = self._mobile_location_snapshot(uid)
+            if snap.get('available'):
+                self._mobile_emit_device_context_nowait(uid, location=snap)
+                emitted += 1
+        return emitted
+
+    def mobile_device_context_snapshot(self, user_id: str = "") -> dict[str, Any]:
+        """Return a read-only, secret-free ``companion.user-device-context.v1`` snapshot for CEP pull."""
+        if self._mobile_runtime_stopped or not self._mobile_enabled():
+            return {'schema': 'companion.user-device-context.v1', 'available': False, 'reason': 'mobile_gateway_disabled'}
+        self._mobile_reconcile_pending_state()
+        self._mobile_cleanup_sessions()
+        uid = _clean(user_id, 120)
+        if not uid:
+            with self._mobile_state_lock:
+                best_uid = ''
+                best_ts = -1.0
+                for cand_uid, item in self._mobile_locations.items():
+                    if not isinstance(item, dict):
+                        continue
+                    ts = _number(item.get('received_at') or item.get('captured_at'))
+                    if ts > best_ts:
+                        best_uid = _clean(cand_uid, 120)
+                        best_ts = ts
+                if not best_uid:
+                    for cand_uid, item in self._mobile_device_status.items():
+                        if not isinstance(item, dict):
+                            continue
+                        ts = _number(item.get('received_at') or item.get('captured_at'))
+                        if ts > best_ts:
+                            best_uid = _clean(cand_uid, 120)
+                            best_ts = ts
+                uid = best_uid
+        if not uid:
+            return {'schema': 'companion.user-device-context.v1', 'available': False, 'reason': 'no_recent_location'}
+        now = time.time()
+        loc_snap = self._mobile_location_snapshot(uid)
+        dev_snap = self._mobile_device_snapshot(uid)
+        act_snap = self._mobile_activity_snapshot(uid, prompt_safe=True)
+        tel_snap = self._mobile_telemetry_snapshot(uid, prompt_safe=True)
+        has_any = bool(
+            loc_snap.get('available')
+            or dev_snap.get('available')
+            or act_snap.get('available')
+            or tel_snap.get('available')
+        )
+        if not has_any:
+            return {'schema': 'companion.user-device-context.v1', 'available': False, 'reason': str(loc_snap.get('reason') or 'no_recent_location')}
+        merged_travel, merged_plan, merged_anchor = self._mobile_collect_travel_inputs(uid)
+        payload = TravelFusionEngine().build_device_context_payload(
+            uid,
+            device_travel=merged_travel,
+            trip_plan=merged_plan,
+            wifi_anchor=merged_anchor,
+            location=loc_snap,
+            device=dev_snap,
+            activity=act_snap if act_snap.get('available') else None,
+            health=tel_snap if tel_snap.get('available') else None,
+            telemetry=tel_snap if tel_snap.get('available') else None,
+            now=now,
+        )
+        payload['schema'] = 'companion.user-device-context.v1'
+        payload['available'] = True
+        payload['observed_at'] = now
+        return payload
 
     def _ensure_mobile_amap_task(self, key: str, latitude: Any, longitude: Any, *, coord_system: str = 'wgs84') -> asyncio.Task | None:
         """Deduplicate in-flight AMap reverse geocoding per quantized coordinate grid."""
@@ -4845,6 +4976,7 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
                 self._mobile_server_bound_port = int(sockets[0].getsockname()[1])
             except (AttributeError, IndexError, TypeError, ValueError):
                 pass
+        self._mobile_replay_restored_locations()
         logger.info('[RealityCompanion] Android 移动端网关已监听: http://%s:%s', self._mobile_host(), self._mobile_server_bound_port)
         return True
 

@@ -2132,6 +2132,24 @@ class UnifiedCompanionExtensionAPI:
         """Subscribe to neutral ``turn.semantics_resolved`` events (CEP or standalone)."""
         return self.turn_semantics_bus().subscribe(callback, subscriber_id=subscriber_id)
 
+    def get_device_context(self, user_id: str = "") -> dict[str, Any]:
+        """Expose read-only, secret-free live mobile device/location context for CEP extensions."""
+        if getattr(self.controller, "_terminated", False):
+            return {"schema": "companion.user-device-context.v1", "available": False, "reason": "lifecycle_stopped"}
+        try:
+            application = getattr(getattr(self.controller, "session", None), "application", None)
+            reality = self._active_reality_service(application)
+            if reality is None:
+                reality = getattr(self.controller, "reality_extension", None)
+            snap_fn = getattr(reality, "mobile_device_context_snapshot", None)
+            if callable(snap_fn):
+                res = snap_fn(user_id=str(user_id or "").strip())
+                if isinstance(res, dict):
+                    return res
+        except Exception:
+            pass
+        return {"schema": "companion.user-device-context.v1", "available": False, "reason": "no_recent_location"}
+
     def capabilities(self):
         protocols = {
             "cep": self.cep_version,
