@@ -397,6 +397,12 @@
   --dur-slow:.4s;
   /* 主题叠化时长。比普通过渡慢，因为整页都在换色。 */
   --dur-theme:.36s;
+
+  /* 外壳粘性偏移与安全区契约（桌面端左栏在侧边，顶部偏移为 0；手机端由 shell.css 与 ResizeObserver 动态同步） */
+  --shell-sticky-top:0px;
+  --shell-scroll-pad-top:var(--sp-4);
+  --shell-safe-bottom:env(safe-area-inset-bottom, 0px);
+  --shell-mobile-bottom-offset:0px;
 }
 :root[data-radius="sharp"]{--r-micro:2px;--r-2xs:2px;--r-xs:4px;--r-sm:6px;--r-md:8px;--r-lg:12px;--r-xl:16px}
 :root[data-radius="standard"]{--r-micro:4px;--r-2xs:4px;--r-xs:6px;--r-sm:8px;--r-md:12px;--r-lg:16px;--r-xl:20px}

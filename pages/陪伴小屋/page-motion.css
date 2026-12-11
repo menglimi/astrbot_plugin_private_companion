@@ -56,6 +56,13 @@ body.reduce-motion {
   background: var(--t-accent);
   pointer-events: none;
 }
+@media (max-width: 760px) {
+  .shell-nav-indicator::before {
+    inset: auto 10px 3px 10px;
+    width: auto;
+    height: 3px;
+  }
+}
 #homeShell #shellNav[data-motion-nav] .shell-nav-link[aria-pressed="true"],
 #homeShell #shellNav[data-motion-nav] .shell-nav-link[aria-current="page"] {
   background: transparent;

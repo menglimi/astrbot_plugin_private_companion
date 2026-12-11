@@ -270,6 +270,10 @@
   #homeShell[data-rail="expanded"] .rail-toggle span { display: inline; }
 }
 @media (max-width: 760px) {
+  :root {
+    --shell-sticky-top: calc(58px + env(safe-area-inset-top, 0px));
+    --shell-scroll-pad-top: calc(var(--shell-sticky-top) + var(--sp-3));
+  }
   /* #homeShell 鐨勪袱琛岃鍒嗗紑绠楋細宸︽爮鏄唴瀹归珮搴︼紝涓讳綋鍚冩帀鍓╀笅鐨勮鍙ｃ€?     涓よ閮界暀 auto 鏃讹紝鏍呮牸鐨?align-content:normal锛堢瓑浠?stretch锛変細鎶婂墿浣欑┖闂?     骞虫憡缁欎袱琛屸€斺€斿乏鏍忛偅涓€琛岃鎷夐珮锛岃€屽乏鏍忚嚜宸?align-self:start 浠嶆槸 56px锛?     浜庢槸鍐呭闈㈡澘涓婃柟绌哄嚭涓€鏉?259px 鐨勭敾甯冭壊妯甫锛堢缉鐣ユ€佸挨鍏舵槑鏄撅細
      灏忓眿宸茬粡鑴辩鏂囨。娴侊紝娌′笢瑗垮～閭ｆ潯甯﹀瓙锛夈€?*/
   #homeShell { grid-template-columns: minmax(0, 1fr); grid-template-rows:auto minmax(0, 1fr);grid-template-areas: "rail" "body"; }
@@ -304,19 +308,41 @@
     align-items: center;
     gap: var(--sp-1);
     overflow: visible;
-    padding: max(var(--sp-1), env(safe-area-inset-top)) var(--sp-2) var(--sp-1);
+    padding: max(var(--sp-1), env(safe-area-inset-top, 0px)) max(var(--sp-2), env(safe-area-inset-right, 0px)) var(--sp-1) max(var(--sp-2), env(safe-area-inset-left, 0px));
     border-right: 0;
     border-bottom: 1px solid var(--t-line);
     background: color-mix(in srgb, var(--t-surface) 92%, transparent);
     backdrop-filter: blur(10px);
-    z-index: 20;
+    z-index: var(--z-nav, 25);
   }
   #homeShell .rail-brand {
+    position: relative;
     flex: none;
     justify-content: center;
     min-width: 44px;
     min-height: 44px;
-    padding: 0 var(--sp-1);
+    padding: 0;
+    border-radius: var(--r-md);
+  }
+  #homeShell[data-away="true"] .rail-brand .brand-symbol {
+    border-color: color-mix(in srgb, var(--t-accent) 46%, var(--t-line-firm));
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--t-accent) 28%, transparent), var(--t-shadow);
+  }
+  #homeShell[data-away="true"] .rail-brand::after {
+    content: "";
+    position: absolute;
+    right: 2px;
+    bottom: 2px;
+    z-index: 2;
+    width: 9px;
+    height: 9px;
+    border-radius: var(--r-pill);
+    background: var(--t-ok);
+    box-shadow: 0 0 0 2px var(--t-surface);
+    pointer-events: none;
+  }
+  #homeShell[data-away="true"] .rail-brand:active .brand-symbol {
+    transform: scale(.94);
   }
   #homeShell .rail-brand > span:not(.brand-symbol) { display: none; }
   #shellNav {
@@ -326,15 +352,28 @@
     flex: 1 1 auto;
     min-width: 0;
     gap: calc(var(--sp-1) * .5);
+    padding-inline: var(--sp-1);
     overflow-x: auto;
     overflow-y: hidden;
     overscroll-behavior-x: contain;
+    scroll-snap-type: x proximity;
+    scroll-padding-inline: var(--sp-4);
     scrollbar-width: none;
+    -webkit-mask-image: none;
+    mask-image: none;
   }
   #shellNav::-webkit-scrollbar { display: none; }
-  #shellNav {
+  #shellNav[data-fade-left="1"][data-fade-right="0"] {
+    -webkit-mask-image: linear-gradient(to right, transparent 0, black 18px, black 100%);
+    mask-image: linear-gradient(to right, transparent 0, black 18px, black 100%);
+  }
+  #shellNav[data-fade-left="0"][data-fade-right="1"] {
     -webkit-mask-image: linear-gradient(to right, black 0, black calc(100% - 18px), transparent 100%);
     mask-image: linear-gradient(to right, black 0, black calc(100% - 18px), transparent 100%);
+  }
+  #shellNav[data-fade-left="1"][data-fade-right="1"] {
+    -webkit-mask-image: linear-gradient(to right, transparent 0, black 18px, black calc(100% - 18px), transparent 100%);
+    mask-image: linear-gradient(to right, transparent 0, black 18px, black calc(100% - 18px), transparent 100%);
   }
   .shell-nav-group { flex-direction: row; gap: calc(var(--sp-1) * .5); }
   .shell-nav-group + .shell-nav-group { margin: 0 0 0 var(--sp-1); padding: 0 0 0 var(--sp-1); border-top: 0; border-left: 1px solid var(--t-line); }
@@ -343,11 +382,12 @@
     flex: 0 0 auto;
     flex-direction: column;
     width: auto;
-    min-width: 54px;
-    min-height: 48px;
+    min-width: 50px;
+    min-height: 46px;
     justify-content: center;
+    scroll-snap-align: center;
     gap: calc(var(--sp-1) * .5);
-    padding: var(--sp-1) var(--sp-2);
+    padding: var(--sp-1) calc(var(--sp-1) * 1.75);
   }
   .shell-nav-link span {
     display: block;
@@ -357,10 +397,10 @@
   }
   .shell-nav-link i { width: 18px; height: 18px; }
   .rail-foot {
-    margin: 0 0 0 var(--sp-1);
+    margin: 0;
     flex-direction: row;
     flex: none;
-    gap: var(--sp-1);
+    gap: 2px;
     border-top: 0;
     padding: 0 0 0 var(--sp-1);
     border-left: 1px solid var(--t-line);
@@ -533,6 +573,7 @@
   /* 閫熻鏉＄Щ鍒板満鏅笅鏂广€佸伐鍏锋寜閽敹杩涘満鏅箣鍚庯紝鍦烘櫙鏄椤电殑涓昏瑙夛紝
      姣斾緥鐩稿簲鏀惧锛?026-09-29 璁捐绋匡級銆?*/
   height: clamp(400px, 60vh, 680px);
+  height: clamp(400px, 60dvh, 680px);
   max-height: none;
   border-radius: var(--r-xl);
   border: 1px solid var(--t-line);
@@ -543,6 +584,7 @@
 @media (max-width: 760px) {
   .stage-region .room-stage {
     height: clamp(280px, min(62vh, calc(90vw - 32px)), 500px);
+    height: clamp(280px, min(62svh, calc(90vw - 32px)), 500px);
     min-height: 280px;
   }
 }
@@ -930,6 +972,7 @@ body.room-editing .shell-body {
 }
 body.room-editing .stage-region .room-stage {
   height: clamp(300px, min(54vh, 36vw), 560px);
+  height: clamp(300px, min(54dvh, 36vw), 560px);
   min-height: 300px;
 }
 body.room-editing .room-editor {
@@ -962,6 +1005,7 @@ body.room-editing-exit .shell-side { pointer-events: none; }
   }
   body.room-editing .stage-region .room-stage {
     height: clamp(240px, 48vh, 380px);
+    height: clamp(240px, 48svh, 380px);
     min-height: 240px;
   }
   body.room-editing .room-editor { height: auto; }
@@ -1350,26 +1394,36 @@ body:not(.room-editing) #homeShell[data-away="true"] .stage-role-card-pill:not([
 }
 
 @media (max-width: 760px) {
+  /* 手机端配置页取消右下角悬浮「小屋」胶囊，返回小屋入口统一收敛至左上角 .rail-brand 头像徽章，
+     彻底避免遮挡吸底保存栏与统计卡片，同时释放底部视口空间。 */
   body:not(.room-editing) #homeShell[data-away="true"] {
     --shell-pip-card-w: 160px;
     --shell-pip-card-h: 104px;
-    --shell-pip-w: var(--shell-pip-card-w);
-    --shell-pip-h: var(--shell-pip-card-h);
-    --shell-pip-avoid-w: var(--shell-pip-card-w);
-    --shell-pip-avoid-h: var(--shell-pip-card-h);
-  }
-  body:not(.room-editing) #homeShell[data-away="true"][data-pip-collapsed="true"],
-  body:not(.room-editing) #homeShell[data-away="true"]:has(.stage-region[data-role-card-docked="true"]) {
     --shell-pip-w: 0px;
     --shell-pip-h: 0px;
     --shell-pip-avoid-w: 0px;
     --shell-pip-avoid-h: 0px;
   }
+  body:not(.room-editing) #homeShell[data-away="true"][data-pip-collapsed="true"],
+  body:not(.room-editing) #homeShell[data-away="true"]:has(.stage-region[data-role-card-docked="true"]),
   body:not(.room-editing) #homeShell[data-away="true"]:has(.stage-region[data-role-card-collapsed="true"]) {
     --shell-pip-w: 0px;
     --shell-pip-h: 0px;
-    --shell-pip-avoid-w: 96px;
-    --shell-pip-avoid-h: 62px;
+    --shell-pip-avoid-w: 0px;
+    --shell-pip-avoid-h: 0px;
+  }
+  body:not(.room-editing) #homeShell[data-away="true"] .stage-region[data-role-card-collapsed="true"],
+  body:not(.room-editing) #homeShell[data-away="true"] .stage-role-card-pill {
+    display: none !important;
+  }
+  #homeShell[data-away="true"] .shell-panel-body,
+  #homeShell[data-away="true"]:has(.stage-region[data-role-card-collapsed="true"]) .shell-panel-body {
+    padding-bottom: calc(var(--sp-6) + var(--shell-safe-bottom, env(safe-area-inset-bottom, 0px)));
+    scroll-padding-bottom: calc(var(--sp-6) + var(--shell-safe-bottom, env(safe-area-inset-bottom, 0px)));
+  }
+  #homeShell[data-away="true"]:has(.stage-region[data-role-card-collapsed="true"]) .self-page:not(.is-questionnaire-focus) {
+    padding-bottom: calc(var(--sp-6) + var(--shell-safe-bottom, env(safe-area-inset-bottom, 0px)));
+    scroll-padding-bottom: calc(var(--sp-6) + var(--shell-safe-bottom, env(safe-area-inset-bottom, 0px)));
   }
   body:not(.room-editing) #homeShell[data-away="true"] .stage-role-card-heading {
     inset: 0 0 auto;

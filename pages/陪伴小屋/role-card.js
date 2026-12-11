@@ -106,6 +106,7 @@ window.CompanionRoleCard = (() => {
     let startedOnMobile = isMobileViewport();
     const main = root.querySelector(".shell-body");
     const rail = root.querySelector("#homeShell > .rail");
+    const railBrand = root.querySelector("#railBrand");
     function contentBounds() {
       const rect = main.getBoundingClientRect();
       const left = Math.max(0, rect.left);
@@ -123,12 +124,30 @@ window.CompanionRoleCard = (() => {
     const currentKey = () => product.role() && product.roleTarget()
       ? product.roleChoiceKey({target: product.roleTarget(), role: product.role()}) : "";
 
+    function syncRailBrandReturnAffordance() {
+      if (!railBrand) return;
+      const away = isAway();
+      const role = product.role?.();
+      const label = role ? product.roleLabel(role) : "";
+      railBrand.dataset.homeReturn = String(away);
+      if (away) {
+        const hint = label ? `回到 ${label} 的小屋` : "回到陪伴小屋";
+        railBrand.setAttribute("aria-label", hint);
+        railBrand.title = hint;
+      } else {
+        railBrand.setAttribute("aria-label", "陪伴小屋，回到小屋");
+        railBrand.removeAttribute("title");
+      }
+    }
+
     function syncShellPipState() {
       const away = isAway();
+      const mobile = isMobileViewport();
       region.dataset.roleCardCollapsed = String(Boolean(away && collapsed));
+      syncRailBrandReturnAffordance();
       if (!homeShell) return;
-      homeShell.dataset.pipCollapsed = String(Boolean(away && (collapsed || docked)));
-      homeShell.dataset.pipMode = !away ? "none" : docked ? "docked" : collapsed ? "collapsed" : "expanded";
+      homeShell.dataset.pipCollapsed = String(Boolean(away && (collapsed || docked || mobile)));
+      homeShell.dataset.pipMode = !away ? "none" : (mobile && collapsed) ? "rail-brand" : docked ? "docked" : collapsed ? "collapsed" : "expanded";
     }
 
     function avatarCacheKey() {
@@ -370,8 +389,8 @@ window.CompanionRoleCard = (() => {
       if (!pill || !isMobileViewport()) return false;
       if (mobilePipChoice === "collapsed") return true;
       if (mobilePipChoice === "expanded") return false;
-      /* 手机端首屏或离家进入配置页时默认收起为 44px 迷你胶囊，避免遮挡正文；
-         若用户在桌面端已手动拖动/停靠后临时缩窄窗口，则保留展开态便于继续操作。 */
+      /* 手机端配置页默认隐藏右下角冗余悬浮胶囊（由左上角 .rail-brand 承载返回小屋），
+         仅在桌面端显式拖动/停靠后缩窄窗口时保留既有停靠态。 */
       if (enteringAway || startedOnMobile) return true;
       return !docked && !anchoredPosition;
     }
