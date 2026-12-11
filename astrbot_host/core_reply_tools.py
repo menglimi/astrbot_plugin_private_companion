@@ -40,6 +40,12 @@ from companion_v2.role_work.state.review_appointment import MAX_MINUTES as STATE
 from companion_v2.storage.read_cache import capability_config_epoch_token
 
 from .core_reply import CORE_REPLY_CONTEXT_EXTRA
+from .core_reply_capability_dispatch import (
+    CAPABILITY_DISPATCH_ACTION,
+    consolidate_low_freq_private_tools,
+    is_low_freq_private_capability,
+    resolve_capability_dispatch_call,
+)
 from .core_reply_tool_execution import executor_for, supports_native_external
 
 
@@ -815,7 +821,7 @@ class CoreReplyToolSession:
         from .group_roster import external_handles_group_people
         return external_handles_group_people(self.application, self.event)
 
-    def _manifest_cache_key(self):
+    def _manifest_cache_key(self, *, include_folded_capabilities: bool = False):
         runtime = getattr(self.application, "runtime", None)
         epoch_token = capability_config_epoch_token(runtime)
         if epoch_token is None:
@@ -880,6 +886,8 @@ class CoreReplyToolSession:
             self.private_tool_profile,
             self.private_tool_groups,
             omit_choose,
+            include_folded_capabilities,
+            bool(_field(self.prepared, "consolidate_low_freq_tools", False)),
             platform_name,
             ext_key,
             tools_catalog_actions,
@@ -890,21 +898,28 @@ class CoreReplyToolSession:
             _field(self.prepared, "native_input") is not None,
         )
 
-    def catalog(self):
+    def catalog(self, *, include_folded_capabilities: bool = False):
         turn_cache = getattr(self, "_catalog_cache", None)
-        if turn_cache is not None:
-            return turn_cache
+        cache_slot = bool(include_folded_capabilities)
+        if isinstance(turn_cache, dict) and cache_slot in turn_cache:
+            return turn_cache[cache_slot]
         app = self.application
         app.require_running()
-        cache_key = self._manifest_cache_key()
+        cache_key = self._manifest_cache_key(
+            include_folded_capabilities=include_folded_capabilities,
+        )
         if cache_key is not None:
             with _MANIFEST_CACHE_LOCK:
                 app_bucket = _manifest_cache_bucket(app, create=False)
                 cached = app_bucket.get(cache_key) if app_bucket is not None else None
             if cached is not None:
-                self._catalog_cache = cached
+                if not isinstance(turn_cache, dict):
+                    self._catalog_cache = {}
+                self._catalog_cache[cache_slot] = cached
                 return cached
-        result = self._build_catalog()
+        result = self._build_catalog(
+            include_folded_capabilities=include_folded_capabilities,
+        )
         if cache_key is not None:
             with _MANIFEST_CACHE_LOCK:
                 app_bucket = _manifest_cache_bucket(app, create=True)
@@ -913,10 +928,12 @@ class CoreReplyToolSession:
                         oldest = next(iter(app_bucket))
                         app_bucket.pop(oldest, None)
                     app_bucket[cache_key] = result
-        self._catalog_cache = result
+        if not isinstance(turn_cache, dict):
+            self._catalog_cache = {}
+        self._catalog_cache[cache_slot] = result
         return result
 
-    def _build_catalog(self):
+    def _build_catalog(self, *, include_folded_capabilities: bool = False):
         app, context = self.application, self.context
         tools = app.tools
         offered = []
@@ -1045,7 +1062,9 @@ class CoreReplyToolSession:
             offered = self._prune_disabled_private_relay(offered)
             offered = self._prune_disabled_private_qzone(offered)
             if self.private_tool_profile != "full":
-                return private_tool_manifest(offered, self.private_tool_profile, self.private_tool_groups)
+                offered = list(private_tool_manifest(offered, self.private_tool_profile, self.private_tool_groups))
+            if not include_folded_capabilities and bool(_field(self.prepared, "consolidate_low_freq_tools", False)):
+                offered, _ = consolidate_low_freq_private_tools(offered, wrap_offered=_OfferedTool)
         return tuple(offered)
 
     def _prune_disabled_private_qzone(self, offered):
@@ -1467,6 +1486,12 @@ class CoreReplyToolSession:
             if offered is None:
                 if action in TOOL_FIELDS and self._legacy_agenda_allowed(action):
                     offered = _OfferedTool(specification(action, *TOOL_FIELDS[action]), "agenda")
+                elif is_low_freq_private_capability(action) and bool(_field(self.prepared, "consolidate_low_freq_tools", False)):
+                    offered = next(
+                        (item for item in self.catalog(include_folded_capabilities=True)
+                         if item.spec.action == action),
+                        None,
+                    )
             if offered is None:
                 raise TaskError("core_tool_unavailable", "this tool is no longer authorized for this event")
             hitchhike_caption = ""
@@ -1513,6 +1538,17 @@ class CoreReplyToolSession:
                 compact_json = await self._group_people(arguments)
                 await self.authorize(wrapper)
                 return compact_json
+            elif offered.owner == "capability_dispatch":
+                full_offered = self.catalog(include_folded_capabilities=True)
+                allowed_actions = frozenset(
+                    item.spec.action for item in full_offered
+                    if is_low_freq_private_capability(item.spec.action)
+                )
+                target_action, target_args = resolve_capability_dispatch_call(
+                    arguments,
+                    allowed_actions=allowed_actions,
+                )
+                return await self.call(target_action, wrapper, target_args)
             elif offered.owner == "agenda":
                 try:
                     canonical_action, canonical_args = resolve_agenda_action(action, arguments)
@@ -2123,19 +2159,49 @@ def inject_core_reply_tools(event, req, *, application, provision_image_access: 
                 )
             if lean_instruction not in req.system_prompt:
                 req.system_prompt = (req.system_prompt.rstrip() + "\n\n" + lean_instruction).lstrip()
-        if any(item.owner == "phone" for item in offered) and PHONE_TASK_INSTRUCTION not in req.system_prompt:
-            req.system_prompt += "\n\n" + PHONE_TASK_INSTRUCTION
-        if any(item.spec.action == PHONE_SCREEN_ACTION for item in offered) and PHONE_SCREEN_INSTRUCTION not in req.system_prompt:
-            req.system_prompt += "\n\n" + PHONE_SCREEN_INSTRUCTION
+        live_families = set()
+        if any(item.owner == "phone" for item in offered):
+            live_families.add("phone")
+        if any(item.spec.action == PHONE_SCREEN_ACTION for item in offered):
+            live_families.add("phone_screen")
         if any(item.owner == "authoring" for item in offered):
+            live_families.add("authoring")
+        if any(item.owner == "diagnostics" for item in offered):
+            live_families.add("diagnostics")
+        if any(item.spec.action == "qzone.post.publish" for item in offered):
+            live_families.add("qzone")
+        if any(item.spec.action == CAPABILITY_DISPATCH_ACTION for item in offered):
+            unfolded = session.catalog(include_gated_games=False, include_folded_capabilities=True)
+            if any(item.owner == "authoring" for item in unfolded):
+                live_families.add("authoring")
+            if any(item.owner == "diagnostics" for item in unfolded):
+                live_families.add("diagnostics")
+        raw_static_families = _field(session.prepared, "static_window_tool_families", None)
+        static_families = (
+            frozenset(str(f) for f in raw_static_families if isinstance(f, str))
+            if isinstance(raw_static_families, (set, frozenset, list, tuple))
+            else None
+        )
+        prompt_families = (live_families | static_families) if static_families is not None else live_families
+        if static_families is not None:
+            unavailable_now = sorted(static_families - live_families)
+            if unavailable_now and isinstance(state.get("_turn_notes"), dict):
+                state["_turn_notes"]["tool_availability"] = (
+                    "本轮暂不可用的工具能力组（跳过调用，勿假设已生效）：" + ", ".join(unavailable_now)
+                )
+        if "phone" in prompt_families and PHONE_TASK_INSTRUCTION not in req.system_prompt:
+            req.system_prompt += "\n\n" + PHONE_TASK_INSTRUCTION
+        if "phone_screen" in prompt_families and PHONE_SCREEN_INSTRUCTION not in req.system_prompt:
+            req.system_prompt += "\n\n" + PHONE_SCREEN_INSTRUCTION
+        if "authoring" in prompt_families:
             from companion_v2.conversation.content.authoring_workflow import INSTRUCTION as AUTHORING_INSTRUCTION
             if AUTHORING_INSTRUCTION not in req.system_prompt:
                 req.system_prompt += "\n\n" + AUTHORING_INSTRUCTION
-        if any(item.owner == "diagnostics" for item in offered):
+        if "diagnostics" in prompt_families:
             from companion_v2.conversation.diagnostic_tools import DIAGNOSTIC_INSTRUCTION
             if DIAGNOSTIC_INSTRUCTION not in req.system_prompt:
                 req.system_prompt += "\n\n" + DIAGNOSTIC_INSTRUCTION
-        if any(item.spec.action == "qzone.post.publish" for item in offered):
+        if "qzone" in prompt_families:
             from companion_v2.qzone.topic_prompt import CONVERSATION_GUIDANCE as QZONE_CONVERSATION_GUIDANCE
             if QZONE_CONVERSATION_GUIDANCE not in req.system_prompt:
                 req.system_prompt += "\n\n" + QZONE_CONVERSATION_GUIDANCE

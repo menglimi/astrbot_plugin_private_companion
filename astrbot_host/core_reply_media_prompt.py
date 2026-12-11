@@ -55,10 +55,19 @@ def _resolve_media_presentation_block(event):
         singsing=static_singsing)
     reaction_state = core.get("_reaction_reply")
     reaction_enabled = bool(reaction_state.get("enabled", False)) if isinstance(reaction_state, Mapping) else False
-    # Keep the reminder stable for this window. The enabled turn's protocol
-    # is carried by the current user message via _turn_notes["reactions"].
-    reaction_capable = (bool(reaction_state.get("capable", reaction_enabled))
-                        if isinstance(reaction_state, Mapping) else False)
+    static_features = prepared.get("static_contract_features")
+    if isinstance(static_features, Mapping) and "reaction" in static_features:
+        # Strictly freeze Layer-1 reaction guidance on static window configuration
+        # so per-turn reaction toggles never mutate req.system_prompt.
+        reaction_capable = bool(static_features.get("reaction"))
+    else:
+        # Fallback when static_contract_features is omitted by legacy callers.
+        reaction_capable = (bool(reaction_state.get("capable", reaction_enabled))
+                            if isinstance(reaction_state, Mapping) else False)
+    if reaction_capable and isinstance(reaction_state, Mapping) and reaction_state.get("enabled") is False:
+        notes = core.setdefault("_turn_notes", {})
+        if isinstance(notes, dict):
+            notes["media_state"] = "本轮暂不使用图库表情标签，直接用自然文本回应即可。"
     instructions = [part for part in (voice, REACTION_INSTRUCTION if reaction_capable else "") if part]
     if not instructions:
         return None, (), core
@@ -66,7 +75,11 @@ def _resolve_media_presentation_block(event):
              "普通接话和工具执行后的最终回应都沿用当前人格。"
              "语音和图库表情按照本轮提供的呈现指引处理。\n"
              + "\n\n".join(instructions) + "\n</companion_reply_presentation>")
-    if voice and "send_message_to_user" in core.get("_native_tool_names", ()):
+    if isinstance(static_features, Mapping) and "send_message_to_user" in static_features:
+        send_tool_capable = bool(static_features.get("send_message_to_user"))
+    else:
+        send_tool_capable = "send_message_to_user" in core.get("_native_tool_names", ())
+    if voice and send_tool_capable:
         block += ("\n通过 send_message_to_user 投递本轮正文时，plain.text 字段也使用上述语音标签与译文格式。"
                   "朗读原文由程序合成音频，不要编造语音文件地址；工具正文和普通最终正文采用同一呈现设置。")
         if static_singsing:

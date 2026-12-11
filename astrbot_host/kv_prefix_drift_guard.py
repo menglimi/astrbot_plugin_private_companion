@@ -42,6 +42,8 @@ _MAX_REPORTED_ITEMS = 8
 _BRACKET_HEADER_RE = re.compile(r"^【([^】]{1,24})】")
 _XML_OPEN_TAG_RE = re.compile(r"^<([A-Za-z][A-Za-z0-9_.:-]{0,47})(?:\s[^>]*)?>")
 _SAFE_TOOL_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.:-]{0,127}$")
+_SAFE_KV_PREFIX_RE = re.compile(r"^([A-Za-z][A-Za-z0-9_.-]{1,31})\s*[:=]")
+_ISO_TS_LIKE_RE = re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}")
 
 # Strictly allowlisted structural section titles produced by Companion V2 / AstrBot.
 # Any non-allowlisted heading (for example user-authored persona headers) is folded
@@ -118,6 +120,7 @@ class DriftObservation:
     tools_drifted: bool = False
     changed_blocks: tuple[str, ...] = ()
     first_diff_line: int | None = None
+    diff_attribution: str = ""
     added_tools: tuple[str, ...] = ()
     removed_tools: tuple[str, ...] = ()
     modified_tools: tuple[str, ...] = ()
@@ -243,6 +246,36 @@ def fingerprint_tools(toolset: Any) -> tuple[str, tuple[tuple[str, str], ...]]:
     if not fingerprints:
         return "empty", ()
     return hasher.hexdigest(), tuple(fingerprints)
+
+
+def _classify_diff_line_attribution(prompt_text: str, diff_line: int | None) -> str:
+    """Return a privacy-safe structural attribution tag for the first differing line.
+
+    Never returns raw user prose, custom headers, secrets, or timestamps; emits
+    only allowlisted XML/section tags, safe ASCII key names, timestamp shape
+    markers, or character length metadata so KV drift is immediately actionable.
+    """
+    if diff_line is None or diff_line < 1:
+        return ""
+    lines = prompt_text.splitlines()
+    if diff_line > len(lines):
+        return f"line_removed(total={len(lines)})"
+    line = lines[diff_line - 1].strip()
+    if not line:
+        return "blank_line"
+    header = _classify_header_line(line)
+    if header is not None:
+        return f"header:{header}"
+    tags: list[str] = []
+    kv_match = _SAFE_KV_PREFIX_RE.match(line)
+    if kv_match is not None:
+        tags.append(f"kv:{kv_match.group(1)}")
+    else:
+        tags.append("text_line")
+    if _ISO_TS_LIKE_RE.search(line):
+        tags.append("iso_ts")
+    tags.append(f"len={len(line)}")
+    return "|".join(tags)
 
 
 def _classify_header_line(stripped: str) -> str | None:
@@ -672,6 +705,11 @@ class KVPrefixDriftGuard:
         tools_drifted = tools_hash != prev.tools_hash
         changed_blocks = _diff_blocks(prev.block_hashes, block_hashes) if system_drifted else ()
         diff_line = _first_diff_line(prev.line_hashes, line_hashes) if system_drifted else None
+        diff_attribution = (
+            _classify_diff_line_attribution(prompt_text, diff_line)
+            if system_drifted
+            else ""
+        )
         added_tools, removed_tools, modified_tools, tools_reordered = (
             _diff_tools(prev.tool_fingerprints, tool_fps) if tools_drifted else ((), (), (), False)
         )
@@ -742,7 +780,8 @@ class KVPrefixDriftGuard:
                     f"system_hash={prev_sys_hash}->{system_hash} "
                     f"changed_blocks=[{blocks_text}] "
                     f"first_diff_line={diff_line if diff_line is not None else '-'} "
-                    f"lines={prev_line_count}->{len(line_hashes)} "
+                    + (f"diff_attr={diff_attribution} " if diff_attribution else "")
+                    + f"lines={prev_line_count}->{len(line_hashes)} "
                     f"chars={prev_chars}->{system_chars}"
                 )
             if tools_drifted:
@@ -779,6 +818,7 @@ class KVPrefixDriftGuard:
             tools_drifted=tools_drifted,
             changed_blocks=changed_blocks,
             first_diff_line=diff_line,
+            diff_attribution=diff_attribution,
             added_tools=added_tools,
             removed_tools=removed_tools,
             modified_tools=modified_tools,
