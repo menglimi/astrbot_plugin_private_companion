@@ -244,14 +244,14 @@ class LifeRuntimeTests(LifeFixture, unittest.IsolatedAsyncioTestCase):
 
         await self.setup_life()
         today = self.clock.now().date()
-        dates = [(today - timedelta(days=offset)).isoformat() for offset in (3, 2, 1)]
+        dates = [(today - timedelta(days=offset)).isoformat() for offset in (4, 3, 2, 1)]
         targets = [
             self.app.journal_triggers.target(
                 self.task_context, JournalKind.DIARY, local_date, "Asia/Shanghai",
             )
             for local_date in dates
         ]
-        first, second, third = targets
+        first, second, third, fourth = targets
         self.app.role_journal.save(
             JournalDraft(first, body="原始来源日记。"),
             expected_revision=0,
@@ -278,8 +278,16 @@ class LifeRuntimeTests(LifeFixture, unittest.IsolatedAsyncioTestCase):
             ],
         )
 
-        (await self.command("edit", before_edit, body="更正后的来源日记。" )).unwrap()
+        (await self.command("edit", before_edit, body="更正后的来源日记。")).unwrap()
+        self.app.role_journal.save(
+            JournalDraft(fourth, body="引用更正后的来源日记。", journals=(JournalRef(first.key, 2),)),
+            expected_revision=0,
+            operation_id="dependency-new-revision",
+        )
         after_edit = self.status()["journals"]
+        source = next(item for item in after_edit if item["local_date"] == dates[0])
+        self.assertEqual(source["dependent_journal_count"], 1)
+        self.assertEqual(source["dependent_journals"], [{"kind": "diary", "local_date": dates[3]}])
         hidden = next(item for item in after_edit if item["local_date"] == dates[1])
         self.assertEqual(hidden["unavailable_reason"], "journal_dependency_changed")
         self.assertEqual(
