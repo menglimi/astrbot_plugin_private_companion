@@ -326,7 +326,7 @@ class Pillar1BalancedAgendaTests(StateFixture, unittest.IsolatedAsyncioTestCase)
         self.assertEqual(h_res["replaced"], 1)
         self.assertEqual(app.calendar.read(context, "old-horizon-camp")["state"], "cancelled")
 
-        # Refine injects adjacent occurrences (previous tail + next preview) and wakes on prior slot.
+        # Refine injects adjacent occurrences (previous tail + next timing) and wakes on prior slot.
         for cid, title, hh, mm, detail in (
             ("slot-prev", "上午逛旧书店", 9, 0, "挑了两本旧散文集"),
             ("slot-mid", "午后整理笔记", 11, 0, "把上午的摘抄和想法好好归类整理成一小页清晰的随笔记录"),
@@ -356,6 +356,7 @@ class Pillar1BalancedAgendaTests(StateFixture, unittest.IsolatedAsyncioTestCase)
         self.assertIsNotNone(adj)
         self.assertEqual(adj["previous"]["title"], "上午逛旧书店")
         self.assertEqual(adj["next"]["title"], "傍晚公园慢跑")
+        self.assertNotIn("preview", adj["next"])
         await app.close()
 
 
@@ -644,7 +645,7 @@ class Pillar4EmbodiedStateAndEmotionEventBridgeTests(StateFixture, unittest.Isol
         payload_struct = json.loads(contrib_struct[0].payload)
         self.assertEqual(payload_struct["simulation"]["values"]["energy"], 35)
 
-        # Switch to embodied_prose -> <=60 chars first-person somatic prose, zero numeric energy leakage!
+        # Switch to embodied_prose -> bounded first-person somatic prose, zero numeric energy leakage!
         self.configure(manager, state_projection_style=STATE_PROJECTION_STYLE_EMBODIED_PROSE)
         snap_prose = state_ctx.capture(context, self.clock.now())
         contrib_prose = state_ctx.contributions(snap_prose, context, self.clock.now())
@@ -687,6 +688,33 @@ class Pillar4EmbodiedStateAndEmotionEventBridgeTests(StateFixture, unittest.Isol
             )
         self.assertEqual(err.exception.code, "state_projection_style_invalid")
         await app.close()
+
+    def test_embodied_prose_keeps_salient_complete_clauses_and_private_details_in_scope(self):
+        simulation = {"values": {
+            "energy": 78,
+            "hunger": "还没吃早饭，胃里有点空，准备继续写下去之前想先去厨房找一点简单又热乎的东西",
+            "hunger_level": "hungry",
+            "location": "公寓里的琴房",
+            "sleep": "早上的那点困倦已经过去了",
+            "sleep_level": "awake",
+            "health": "手腕有一点酸",
+            "health_level": "strained",
+            "cycle": "恢复期第八天",
+        }}
+        private = render_embodied_prose(simulation)
+        self.assertLessEqual(len(private), EMBODIED_PROSE_MAX_CHARS)
+        self.assertIn("胃里有点空", private)
+        self.assertIn("公寓里的琴房", private)
+        self.assertNotIn("早上的那点困倦", private)
+        self.assertNotIn("78", private)
+        short = render_embodied_prose(simulation, max_chars=48)
+        self.assertLessEqual(len(short), 48)
+        self.assertIn("胃里有点空", short)
+        self.assertTrue(short.endswith("。"))
+        group = render_embodied_prose(simulation, scope_kind=ScopeKind.GROUP)
+        self.assertIn("胃里有点空", group)
+        for private_detail in ("公寓里的琴房", "手腕有一点酸", "恢复期第八天"):
+            self.assertNotIn(private_detail, group)
 
     def test_unidirectional_companion_emotion_event_v1_bridge_contract_parity(self):
         expected_fp = hashlib.sha256("|".join(EMOTION_EVENT_CONTRACT_FIELDS).encode("ascii")).hexdigest()[:20]

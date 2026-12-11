@@ -23,7 +23,7 @@ from .weekly_sync import human_touched_weekly_slot_keys, weekly_item_event, week
 
 
 MATERIAL_CHARS = 16384
-INTERVENTION_DIALOGUE_WINDOW = timedelta(minutes=3)
+INTERVENTION_DIALOGUE_WINDOW = timedelta(minutes=12)
 
 
 def _intervention_dialogue(app, context, at):
@@ -470,7 +470,7 @@ def _role_continuity_summary(app, context, at, zone, *, current_weather=None, re
 
 
 def _adjacent_occurrences(inventory_items, occurrence, zone):
-    """Collect the immediately preceding tail and following preview on the same local day."""
+    """Collect the preceding context and next time boundary on the same local day."""
     from .calendar import CalendarService
 
     if not occurrence or not occurrence.get("start") or not occurrence.get("end"):
@@ -500,7 +500,6 @@ def _adjacent_occurrences(inventory_items, occurrence, zone):
             if (record.get("id"), sequence) == target_key:
                 continue
             end_dt = start_dt + duration
-            detail_text = str(details.get(str(sequence)) or record.get("detail") or "").strip()[:120]
             if end_dt <= target_start:
                 if previous_end is None or end_dt > previous_end:
                     previous_end = end_dt
@@ -508,7 +507,7 @@ def _adjacent_occurrences(inventory_items, occurrence, zone):
                         "title": str(record.get("title") or "")[:96],
                         "start": start_dt.astimezone(zone).isoformat(),
                         "end": end_dt.astimezone(zone).isoformat(),
-                        "tail_summary": detail_text,
+                        "tail_summary": str(details.get(str(sequence)) or record.get("detail") or "").strip()[:120],
                     }
             elif start_dt >= target_end:
                 if next_start is None or start_dt < next_start:
@@ -517,7 +516,6 @@ def _adjacent_occurrences(inventory_items, occurrence, zone):
                         "title": str(record.get("title") or "")[:96],
                         "start": start_dt.astimezone(zone).isoformat(),
                         "end": end_dt.astimezone(zone).isoformat(),
-                        "preview": detail_text,
                     }
     if previous_item is None and next_item is None:
         return None

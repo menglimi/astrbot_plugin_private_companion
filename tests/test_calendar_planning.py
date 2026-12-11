@@ -123,7 +123,7 @@ class PlanningOutputTests(unittest.TestCase):
     def test_activity_kind_overrides_title_and_keeps_legacy_plans_readable(self):
         items, rejected = parse_output(json.dumps({"items": [
             output(title="食堂门口发呆", activity_kind="post-meal"),
-            output(title="去吃午饭", activity_kind={"unknown": True}),
+            output(title="去吃午饭", activity_kind={"unknown": True}, start=(NOW + timedelta(hours=2)).isoformat()),
         ]}), self.job())
         self.assertEqual(rejected, ())
         self.assertEqual(items[0][1]["activity_kind"], "post_meal")
@@ -156,6 +156,29 @@ class PlanningOutputTests(unittest.TestCase):
         items, rejected = parse_output(text, self.job())
         self.assertEqual([item[0]["title"] for item in items], ["读下一小节"])
         self.assertEqual(rejected, ())
+
+    def test_intervention_can_refine_an_active_role_plan_without_moving_it(self):
+        plan = {
+            "id": "role-plan", "revision": 3, "kind": "role_plan", "state": "accepted",
+            "schedule": json.loads(encode(Schedule(NOW - timedelta(minutes=15), "Asia/Shanghai"))),
+            "duration_minutes": 30, "exceptions": {},
+        }
+        job = self.job()
+        job.update(mode="intervention", material={"calendar": [plan]}, calendar_refs={"role-plan": {"id": "role-plan"}})
+        change = {"action": "refine", "id": "role-plan", "revision": 3, "sequence": 0, "detail": "先整理手头笔记"}
+        plan_change = json.dumps({"changes": [change]})
+        accepted, rejected = parse_output(plan_change, job)
+        self.assertEqual(rejected, ())
+        self.assertEqual(accepted[0]["data"], {"sequence": 0, "detail": "先整理手头笔记"})
+
+        move = {key: value for key, value in change.items() if key != "detail"}
+        move.update(action="move", start=(NOW + timedelta(minutes=45)).isoformat())
+        with self.assertRaises(TaskError):
+            parse_output(json.dumps({"changes": [move]}), job)
+
+        job["at"] = NOW + timedelta(minutes=15)
+        with self.assertRaises(TaskError):
+            parse_output(plan_change, job)
 
     def test_intervention_only_changes_accepted_role_plan_records(self):
         plan = {"id": "role-plan", "revision": 3, "kind": "role_plan", "state": "accepted",
