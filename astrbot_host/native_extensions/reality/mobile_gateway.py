@@ -1077,20 +1077,25 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
                 # A temporarily unavailable pairing token provides no authority to clear disk state.
                 return
             payload = self._mobile_serialize_state_locked(time.time(), pairing_hash)
-            if not payload['sessions'] and not payload['refresh_tokens'] and not payload['locations']:
+            empty = not any(payload[key] for key in ('sessions', 'refresh_tokens', 'locations'))
+            if empty:
                 if disk_protected:
                     logger.warning('[RealityCompanion] 移动端网关原盘状态文件处于受保护状态（版本不兼容或读取异常），拒绝空覆盖或删除')
                     return
-                if explicit_empty or self._mobile_disk_state_has_mismatched_pairing(state_path, pairing_hash):
-                    self._mobile_remove_persisted_state(state_path, include_backup=True)
-                return
+                if not explicit_empty and not self._mobile_disk_state_has_mismatched_pairing(state_path, pairing_hash):
+                    return
             try:
                 state_path.parent.mkdir(parents=True, exist_ok=True)
+                revision = getattr(self, '_mobile_persisted_revision', 0) + 1
+                payload['write_revision'] = revision
                 encoded = json.dumps(payload, ensure_ascii=False, separators=(',', ':'))
-                # Publish the current fallback first so a successful revocation cannot leave
-                # an older credential or location available through backup recovery.
+                # A newer fallback also fences the previous primary if replacing it
+                # fails during revocation (for example, due to a Windows file lock).
                 self._mobile_write_state_file(state_path.with_name(f'{state_path.name}.bak'), encoded)
+                self._mobile_persisted_revision = revision
                 self._mobile_write_state_file(state_path, encoded)
+                if empty:
+                    self._mobile_remove_persisted_state(state_path, include_backup=True)
                 self._mobile_state_disk_protected = False
             except OSError as exc:
                 logger.warning('[RealityCompanion] 移动端网关状态写入失败: %s', _clean(exc, 160))
@@ -1098,6 +1103,11 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
     async def _mobile_save_persisted_state_async(self) -> None:
         """Offload mobile gateway state persistence off the asyncio event loop."""
         await asyncio.to_thread(self._mobile_save_persisted_state)
+
+    @staticmethod
+    def _mobile_write_revision(document: dict[str, Any]) -> int:
+        value = document.get('write_revision')
+        return value if type(value) is int and value > 0 else 0
 
     def _mobile_load_persisted_state(self) -> tuple[int, int]:
         """Restore unexpired hashed sessions, 30-day refresh tokens, and TTL-valid locations.
@@ -1131,9 +1141,18 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             try:
                 parsed = json.loads(candidate_path.read_text(encoding='utf-8'))
                 if isinstance(parsed, dict):
-                    raw = parsed
-                    loaded_from_bak = candidate_path == bak_path
-                    break
+                    if raw is None:
+                        raw = parsed
+                        loaded_from_bak = candidate_path == bak_path
+                        if loaded_from_bak or raw.get('version') not in (1, MOBILE_STATE_SCHEMA_VERSION):
+                            break
+                    elif (parsed.get('version') == MOBILE_STATE_SCHEMA_VERSION
+                          and parsed.get('pairing_hash') == expected_hash):
+                        previous_revision = (self._mobile_write_revision(raw)
+                                             if raw.get('pairing_hash') == expected_hash else 0)
+                        if self._mobile_write_revision(parsed) > previous_revision:
+                            raw = parsed
+                            loaded_from_bak = True
             except (OSError, TypeError, ValueError) as exc:
                 logger.warning(
                     '[RealityCompanion] 移动端网关持久化文件读取/解析失败 path=%s error=%s；保留原盘文件不覆盖',
@@ -1181,6 +1200,7 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         with self._mobile_state_lock:
             self._mobile_state_disk_protected = False
             self._mobile_state_last_load_error = ''
+            self._mobile_persisted_revision = self._mobile_write_revision(raw)
             by_user_count: dict[str, int] = {}
             for existing in self._mobile_sessions.values():
                 if isinstance(existing, dict) and existing.get('user_id'):

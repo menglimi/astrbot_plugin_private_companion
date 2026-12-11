@@ -295,6 +295,37 @@ class MobileGatewayV2AuthAndPersistenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(state_file.exists())
         self.assertFalse(state_file.with_name(f'{state_file.name}.bak').exists())
 
+    async def test_revoking_last_device_fences_locked_primary_with_newer_backup(self):
+        gw = _MobileV2Harness(self.data_dir)
+        paired, _ = await gw.call(
+            gw.mobile_pair, token=gw._cfg['mobile.pairing_token'],
+            payload={'device_name': 'Locked state test', 'device_id': 'dev_locked_state'},
+        )
+        session = paired['data']['session_token']
+        refresh = paired['data']['refresh_token']
+        state_file = self.data_dir / MOBILE_STATE_FILENAME
+        before = state_file.read_bytes()
+        write_state = gw._mobile_write_state_file
+
+        def replace_unlocked_file(path, encoded):
+            if path == state_file:
+                raise PermissionError('simulated sharing violation')
+            write_state(path, encoded)
+
+        with patch.object(gw, '_mobile_write_state_file', side_effect=replace_unlocked_file):
+            result, status = await gw.call(
+                gw.mobile_auth_revoke, token=session, payload={'device_id': 'dev_locked_state'},
+            )
+        self.assertEqual((status, result['data']['revoked']), (200, True))
+        self.assertEqual(state_file.read_bytes(), before)
+
+        restarted = _MobileV2Harness(self.data_dir)
+        self.assertEqual(restarted._mobile_load_persisted_state(), (0, 0))
+        self.assertEqual((await restarted.call(restarted.mobile_companion_presence, token=session))[1], 401)
+        self.assertEqual((await restarted.call(restarted.mobile_auth_refresh, payload={
+            'refresh_token': refresh, 'device_id': 'dev_locked_state',
+        }))[1], 401)
+
     async def test_refresh_token_survives_restart_even_when_short_session_expired(self):
         gw1 = _MobileV2Harness(self.data_dir, public_base_url='http://100.64.0.10:6322')
         pair_body, _ = await gw1.call(

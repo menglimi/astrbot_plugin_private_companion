@@ -1110,8 +1110,9 @@ class MobileGatewayProxyHardeningTests(unittest.IsolatedAsyncioTestCase):
                  patch("companion_v2.foundation.subprocess_kit.time.sleep"):
                 gw._mobile_save_persisted_state()
 
-            self.assertEqual(attempts, 3)
+            self.assertEqual(attempts, 4)
             self.assertTrue(state_file.is_file())
+            self.assertEqual(state_file.read_bytes(), state_file.with_suffix(".json.bak").read_bytes())
             self.assertEqual([p.name for p in Path(tmp).iterdir() if p.name.endswith(".tmp")], [])
 
             # Persistent failure must still clean up temporary file
