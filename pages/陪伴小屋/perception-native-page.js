@@ -42,6 +42,7 @@ window.CompanionNativePerceptionPage = (() => {
     staging_host_terminated:"插件已停止，请重新打开插件页面。",
     bridge_timeout:"连接超时，原请求可能已保存；请核对后重试。",
     invalid_response:"配置数据不完整，请刷新核对。",
+    news_bilibili_uid_invalid:"请填写有效的 B 站 UID。",
   };
   /* 后端把机器码放在信封的 message 上（页面桥只转发 message），取码要同时看
      data.code 与 message，不能只认前者。 */
@@ -375,7 +376,8 @@ window.CompanionNativePerceptionPage = (() => {
         lastAttemptAt:status.news.diagnostic?.last_attempt_at || "",
         lastCheckedAt:status.news.diagnostic?.last_checked_at || "",
         lastSuccessAt:status.news.diagnostic?.last_success_at || status.news.diagnostic?.last_checked_at || "",
-        failureCode:status.news.diagnostic?.failure?.code || ""}:{},
+        failureCode:status.news.diagnostic?.failure?.code || "",
+        failureMessage:status.news.diagnostic?.failure?.message || ""}:{},
     };
   }
   function publishStatus() {
@@ -480,24 +482,31 @@ window.CompanionNativePerceptionPage = (() => {
     const news = status.news, source = news.source || {};
     const diagnostic = news.diagnostic || {}, failure = diagnostic.failure || {};
     const assembled = source.assembled ?? source.ready;
-    const sourceText = assembled ? `资讯源已装配 · ${esc(source.label || "未命名")}` : "资讯源未装配";
     const networkStatus = diagnostic.network_status || (failure.code ? "failed"
       : diagnostic.last_checked_at ? "succeeded" : assembled ? "not_checked" : "not_configured");
-    const checkText = networkStatus === "succeeded"
+    const paused = networkStatus === "configuration_error";
+    const sourceText = paused ? `${esc(source.label || "资讯源")}已暂停`
+      : assembled ? `资讯源已装配 · ${esc(source.label || "未命名")}` : "资讯源未装配";
+    const checkText = paused ? esc(failure.message || errors[failure.code])
+      : networkStatus === "succeeded"
       ? `网络检查通过${diagnostic.last_checked_at ? ` · ${timestampMarkup(diagnostic.last_checked_at)}` : ""} · ${Number(diagnostic.item_count) || 0} 条`
       : networkStatus === "failed" ? `最近尝试失败${diagnostic.last_attempt_at ? ` · ${esc(diagnostic.last_attempt_at)}` : ""}`
       : networkStatus === "not_configured" ? "网络状态：未配置资讯源" : "后台维护：等待首次同步 · 网络状态：尚未检查";
-    const successText = networkStatus === "failed" && diagnostic.last_checked_at
+    const successText = paused ? "" : networkStatus === "failed" && diagnostic.last_checked_at
       ? `上次成功检查 ${esc(diagnostic.last_checked_at)}`
       : failure.code ? "最近检查未完成，请核对资讯来源与连接。" : "";
     return `<div class="native-perception-meta"><span>${sourceText}</span><span>${checkText}</span>${successText ? `<span>${successText}</span>` : ""}<span>${news.contact_enabled ? "主动联系总开关已开启" : "主动联系总开关已关闭"}</span><span>${news.automatic_enabled ? "后台联系已开启" : "后台联系已关闭"}</span></div><p class="perception-note">检查来源不会发送消息。</p><button class="button small" type="button" data-native-action="diagnose" data-native-section="news" ${busy ? "disabled" : ""}>检查来源</button>`;
   }
   function feedMarkup(news) {
     const diagnostic = news?.diagnostic || {}, items = Array.isArray(diagnostic.items) ? diagnostic.items.slice(0, 8) : [];
+    const paused = diagnostic.network_status === "configuration_error";
     const label = news?.source?.label || "外部资讯源";
     const isDaily = /AI\s*(早报|日报)|橘鸦/i.test(label);
     const last = diagnostic.last_success_at || diagnostic.last_checked_at || "";
-    const lastText = last ? `最近同步 ${timestampMarkup(last)}` : "等待后台首次同步";
+    const lastText = paused ? "配置待修复" : last ? `最近同步 ${timestampMarkup(last)}` : "等待后台首次同步";
+    const emptyText = paused ? "配置生效后恢复同步。"
+      : diagnostic.network_status === "failed" ? "最近同步失败；后台会按间隔自动重试。"
+        : "后台正在维护来源，首次同步完成后会在这里显示。";
     const itemMarkup = items.length ? `<ol class="native-news-feed-list">${items.map((item, idx) => {
       const publishedRaw = typeof item.published_at === "string" ? item.published_at.trim() : "";
       const publishedHtml = publishedRaw
@@ -530,8 +539,8 @@ window.CompanionNativePerceptionPage = (() => {
       }
       const actionsHtml = actionBits.length ? `<div class="native-news-feed-actions">${actionBits.join("")}</div>` : "";
       return `<li class="native-news-feed-item${expanded ? " is-expanded" : ""}"><div class="native-news-feed-item-head">${titleHtml}<span class="native-news-feed-meta">${esc(item.source || label)} · ${publishedHtml}</span></div>${bodyHtml}${actionsHtml}</li>`;
-    }).join("")}</ol>` : `<p class="memory-notice native-news-feed-empty">${diagnostic.network_status === "failed" ? "最近同步失败；后台会按间隔自动重试。" : "后台正在维护来源，首次同步完成后会在这里显示。"}</p>`;
-    return `<section class="native-news-feed" aria-label="已获取资讯"><header><div><span class="perception-section-index">PERSISTED FEED</span><h4>${isDaily ? "AI 日报" : "已获取资讯"}</h4><p>${esc(label)} · ${lastText} · 已保留 ${items.length} 条</p></div><span class="native-news-feed-state">后台自动维护</span></header>${itemMarkup}</section>`;
+    }).join("")}</ol>` : `<p class="memory-notice native-news-feed-empty">${emptyText}</p>`;
+    return `<section class="native-news-feed" aria-label="已获取资讯"><header><div><span class="perception-section-index">PERSISTED FEED</span><h4>${isDaily ? "AI 日报" : "已获取资讯"}</h4><p>${esc(label)} · ${lastText} · 已保留 ${items.length} 条</p></div><span class="native-news-feed-state">${paused ? "已暂停" : "后台自动维护"}</span></header>${itemMarkup}</section>`;
   }
   function renderSection(section, options = {}) {
     const node = nodes?.[section]; if (!node) return;
@@ -737,7 +746,8 @@ window.CompanionNativePerceptionPage = (() => {
       if (!active(ticket)) return;
       if (!response.status || !checked(response.status)) throw error("invalid_response");
       merge(response.status);
-      notices.news = response.diagnostic?.failure ? "检查完成，来源返回错误。" : "检查完成。";
+      notices.news = response.diagnostic?.network_status === "configuration_error" ? "配置待修复。"
+        : response.diagnostic?.failure ? "检查完成，来源返回错误。" : "检查完成。";
     } catch (failure) {
       if (active(ticket)) notices.news = errors[failure.code || failure.message] || "来源检查失败，请重试。";
     } finally { if (active(ticket)) { busy = false; render(); } }

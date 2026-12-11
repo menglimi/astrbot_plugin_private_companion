@@ -1,6 +1,7 @@
 """Host transports for explicit HTTPS JSON, RSS/Atom and Bilibili news sources."""
 
 import json
+import logging
 import os
 import re
 import asyncio
@@ -13,10 +14,18 @@ import aiohttp
 
 from companion_v2.execution.models import digest
 from companion_v2.proactive.external_materials import NewsItem, ParseBatch, canonical_news_url, parse_news_response
-from companion_v2.proactive.news_sources import NewsFetchError, NewsSource, news_uid, news_url
+from companion_v2.proactive.news_sources import (
+    NewsFetchError,
+    NewsSource,
+    NewsSourceConfigurationError,
+    news_uid,
+    news_url,
+)
 
 from .news_parsing import parse_bilibili_news, parse_rss_news
 
+
+logger = logging.getLogger(__name__)
 
 MAX_RESPONSE_BYTES = 1048576
 HEADER_NAME = re.compile(r"[A-Za-z0-9!#$%&'*+.^_`|~-]{1,64}\Z")
@@ -764,12 +773,18 @@ def configured_news_port(config=None, *, context=None, deepseek_provider_resolve
     # 原先取 ""，于是 kind=rss 但没有 feed_url 的数据根会拿空地址去请求；
     # 只有 kind=host 那条分支有兜底，rss 这条没有。
     feed_url = settings.get("feed_url") or DEFAULT_AI_NEWS_FEED_URL
-    if configured_kind is None and settings.get("feed_url"):
-        source = NewsSource.read({"news_source_kind": "rss", "news_source_url": settings["feed_url"]})
-    else:
-        source = NewsSource.read({"news_source_kind": configured_kind or "host",
-                                  "news_source_uid": settings.get("bilibili_uid", ""),
-                                  "news_source_url": feed_url})
+    try:
+        if configured_kind is None and settings.get("feed_url"):
+            source = NewsSource.read({"news_source_kind": "rss", "news_source_url": settings["feed_url"]})
+        else:
+            source = NewsSource.read({"news_source_kind": configured_kind or "host",
+                                      "news_source_uid": settings.get("bilibili_uid", ""),
+                                      "news_source_url": feed_url})
+    except NewsSourceConfigurationError as error:
+        # Keep the router available for all windows with their own valid source.
+        # BilibiliNewsPort validates the unresolved default again on use.
+        logger.warning("[CompanionV2] 宿主默认资讯源已暂停，请填写有效的 B 站 UID code=%s", error.code)
+        source = NewsSource(error.kind)
     if source.kind == "host" and values["URL"]:
         source = NewsSource("json", url=news_url(values["URL"]))
     elif source.kind == "host":
@@ -785,5 +800,6 @@ def configured_news_port(config=None, *, context=None, deepseek_provider_resolve
                               hot_result_count=settings.get("hot_result_count", 10), host_context=context,
                               deepseek_provider_resolver=deepseek_provider_resolver,
                               search_priority_resolver=search_priority_resolver)
-    router.for_settings({})
+    if source.kind != "bilibili" or source.uid:
+        router.for_settings({})
     return router

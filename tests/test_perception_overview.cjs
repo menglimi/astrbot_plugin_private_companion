@@ -997,6 +997,26 @@ test("overview shows parallel web exploration alongside AI daily RSS without con
   page.page.unmount();
 });
 
+test("overview shows the host default UID repair alongside usable web exploration", async () => {
+  const page = harness();
+  page.page.mount(page.root);
+  await new Promise(resolve => setImmediate(resolve));
+  page.emit({...page.snapshot, news:{
+    ready:false, assembled:false, label:"B 站动态", sourceKind:"bilibili",
+    networkStatus:"configuration_error", failureCode:"news_bilibili_uid_invalid",
+    failureMessage:"请填写有效的 B 站 UID。修改位置为 AstrBot 插件配置的「AI 资讯来源（宿主级默认）」。",
+    explorationEnabled:true, explorationSearchReady:true,
+  }});
+  assert.match(page.root.innerHTML, /B 站动态已暂停/);
+  assert.match(page.root.innerHTML, /请填写有效的 B 站 UID/);
+  assert.match(page.root.innerHTML, /已并行开启网络探索/);
+  assert.doesNotMatch(page.root.innerHTML, /news_bilibili_uid_invalid/);
+  const preview = page.page.preview("ext-external");
+  assert.match(preview, /修复方式/);
+  assert.match(preview, /AstrBot 插件配置/);
+  page.page.unmount();
+});
+
 test("four-state model classifies camera, screen, recalls, and mihome accurately without false pending or off", async () => {
   const page = harness({recallEnabled:true, recallEntries:[]});
   // Override runtime to test: camera disabled, screen empty, recalls enabled+0.

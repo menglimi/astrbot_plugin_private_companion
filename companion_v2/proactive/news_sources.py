@@ -31,9 +31,18 @@ def news_url(value):
     return value
 
 
+class NewsSourceConfigurationError(ValueError):
+    def __init__(self, code, kind, message):
+        super().__init__(message)
+        self.code = code
+        self.kind = kind
+
+
 def news_uid(value):
     if type(value) is not str or re.fullmatch(r"[1-9][0-9]{0,19}", value) is None:
-        raise ValueError("provide a Bilibili UID as decimal text")
+        raise NewsSourceConfigurationError(
+            "news_bilibili_uid_invalid", "bilibili", "请填写有效的 B 站 UID。",
+        )
     return value
 
 
@@ -62,6 +71,8 @@ class NewsFetchError(ValueError):
 
 
 def news_failure(error):
+    if isinstance(error, NewsSourceConfigurationError):
+        return {"code": error.code, "http_status": None, "provider_code": None}
     if isinstance(error, NewsFetchError):
         return {"code": error.code, "http_status": error.http_status,
                 "provider_code": error.provider_code}
