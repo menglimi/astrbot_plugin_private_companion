@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Mapping
 from dataclasses import dataclass
 from html import escape
 import logging
 from math import isfinite
+import time
 from types import SimpleNamespace
 from typing import Any
 
@@ -45,6 +46,10 @@ OBSERVED_RESERVE_TTL_SECONDS = 5.0
 MAX_BURST_CONTEXT_CHARS = 1200
 BURST_MERGE_SCOPES = frozenset({"speaker", "group"})
 GROUP_BURST_CONTEXT_EXTRA = "companion_v2_group_burst_context"
+RECENT_BARE_IMAGE_EXTRA = "_companion_v2_recent_bare_images"
+RECENT_BARE_IMAGE_TTL_SECONDS = 45.0
+RECENT_BARE_IMAGE_MAX_PER_SPEAKER = 2
+RECENT_BARE_IMAGE_MAX_KEYS = 256
 _TERMINAL_STATES = frozenset({"finished", "aborted", "closed", "bypass"})
 
 
@@ -1142,3 +1147,233 @@ class GroupDebounce(PrivateDebounce):
         self._observed_for_reserve.clear()
         self._burst_owner_priority.clear()
         await super().close()
+
+
+@dataclass
+class RecentBareImageEntry:
+    """One unconsumed bare image message sent recently by a group speaker."""
+
+    group_target: str
+    sender_id: str
+    message_id: str
+    locators: tuple[Any, ...]
+    recorded_at: float
+    consumed: bool = False
+    recalled: bool = False
+
+
+def _is_animated_sticker_segment(part: Any, raw_part: Mapping[str, Any] | None) -> bool:
+    """Best-effort protocol check to avoid caching market/animated sticker packs as photos."""
+    data = raw_part.get("data") if isinstance(raw_part, Mapping) else None
+    if isinstance(data, Mapping):
+        if data.get("emoji_package_id") or data.get("emoji_id"):
+            return True
+        sub_type = data.get("sub_type")
+        summary = str(data.get("summary") or "").strip()
+        if str(sub_type) == "1" and summary == "[动画表情]":
+            return True
+    sub_attr = getattr(part, "subType", getattr(part, "sub_type", None))
+    summary_attr = str(getattr(part, "summary", "") or "").strip()
+    if str(sub_attr) == "1" and summary_attr == "[动画表情]":
+        return True
+    return False
+
+
+def extract_bare_image_locators(event: Any) -> tuple[Any, ...]:
+    """Extract image locators from a bare-image group message (images only, no readable text).
+
+    Returns an empty tuple if the message carries visible text, replies, or no
+    usable image components. Zero keyword/regex intent lists are used.
+    """
+    from astrbot.core.message.components import Image, Plain, Reply
+    from companion_v2.adapters.astrbot.quotes import image_locator
+
+    message = getattr(event, "message_obj", None)
+    parts = getattr(message, "message", None)
+    if not isinstance(parts, (list, tuple)) or not parts:
+        return ()
+
+    raw = getattr(message, "raw_message", None)
+    raw_segments = raw.get("message") if isinstance(raw, Mapping) else None
+    raw_image_segments = [
+        seg for seg in (raw_segments if isinstance(raw_segments, list) else ())
+        if isinstance(seg, Mapping) and seg.get("type") == "image"
+    ]
+
+    found = []
+    image_idx = 0
+    for position, part in enumerate(parts):
+        part_kind = getattr(getattr(part, "type", None), "value", getattr(part, "type", None))
+        if isinstance(part, Reply) or part_kind == "Reply":
+            return ()
+        if isinstance(part, Plain) or part_kind == "Plain":
+            if str(getattr(part, "text", "") or "").strip():
+                return ()
+            continue
+        if isinstance(part, Image) or part_kind == "Image":
+            raw_seg = raw_image_segments[image_idx] if image_idx < len(raw_image_segments) else None
+            image_idx += 1
+            if _is_animated_sticker_segment(part, raw_seg):
+                continue
+            file_ref = getattr(part, "file", None)
+            url_ref = getattr(part, "url", None)
+            if (isinstance(file_ref, str) and file_ref.strip()) or (isinstance(url_ref, str) and url_ref.strip()):
+                found.append(image_locator(position, file_ref, url_ref))
+    return tuple(found)
+
+
+class RecentBareImageCache:
+    """Short-lived per-(group, speaker) cache for unconsumed bare images.
+
+    Bridges the natural human gap when a group member sends a bare photo first
+    and follows up 5–45 seconds later with ``@bot ...`` without quoting the
+    photo. The multimodal LLM decides naturally whether the follow-up refers
+    to the cached candidate image (zero trigger wordlists).
+    """
+
+    def __init__(
+        self,
+        *,
+        ttl_seconds: float = RECENT_BARE_IMAGE_TTL_SECONDS,
+        max_per_speaker: int = RECENT_BARE_IMAGE_MAX_PER_SPEAKER,
+        max_keys: int = RECENT_BARE_IMAGE_MAX_KEYS,
+        clock=time.monotonic,
+    ) -> None:
+        self._ttl_seconds = max(1.0, float(ttl_seconds))
+        self._max_per_speaker = max(1, int(max_per_speaker))
+        self._max_keys = max(1, int(max_keys))
+        self._clock = clock
+        self._store: OrderedDict[tuple[str, str], deque[RecentBareImageEntry]] = OrderedDict()
+
+    def _prune_entries(self, bucket: deque[RecentBareImageEntry], now: float) -> None:
+        while bucket and (
+            bucket[0].recalled
+            or bucket[0].consumed
+            or (now - bucket[0].recorded_at) > self._ttl_seconds
+        ):
+            bucket.popleft()
+        # Also remove any interior recalled/consumed/expired items.
+        if any(
+            item.recalled or item.consumed or (now - item.recorded_at) > self._ttl_seconds
+            for item in bucket
+        ):
+            kept = deque(
+                (
+                    item for item in bucket
+                    if not item.recalled
+                    and not item.consumed
+                    and (now - item.recorded_at) <= self._ttl_seconds
+                ),
+                maxlen=self._max_per_speaker,
+            )
+            bucket.clear()
+            bucket.extend(kept)
+
+    def record(
+        self,
+        group_target: str,
+        sender_id: str,
+        *,
+        message_id: str,
+        locators: tuple[Any, ...],
+        now: float | None = None,
+    ) -> bool:
+        """Record an unconsumed bare image message for ``(group_target, sender_id)``."""
+        target = str(group_target or "").strip()
+        sender = str(sender_id or "").strip()
+        mid = str(message_id or "").strip()
+        items = tuple(locators or ())
+        if not target or not sender or not items:
+            return False
+        ts = self._clock() if now is None else float(now)
+        key = (target, sender)
+        bucket = self._store.get(key)
+        if bucket is None:
+            while len(self._store) >= self._max_keys:
+                self._store.popitem(last=False)
+            bucket = deque(maxlen=self._max_per_speaker)
+            self._store[key] = bucket
+        else:
+            self._store.move_to_end(key)
+            self._prune_entries(bucket, ts)
+        if mid and any(existing.message_id == mid for existing in bucket):
+            return False
+        bucket.append(
+            RecentBareImageEntry(
+                group_target=target,
+                sender_id=sender,
+                message_id=mid,
+                locators=items,
+                recorded_at=ts,
+            )
+        )
+        return True
+
+    def peek(
+        self,
+        group_target: str,
+        sender_id: str,
+        *,
+        now: float | None = None,
+    ) -> tuple[RecentBareImageEntry, ...]:
+        """Inspect non-expired unconsumed bare images without marking them consumed."""
+        target = str(group_target or "").strip()
+        sender = str(sender_id or "").strip()
+        if not target or not sender:
+            return ()
+        key = (target, sender)
+        bucket = self._store.get(key)
+        if bucket is None:
+            return ()
+        ts = self._clock() if now is None else float(now)
+        self._prune_entries(bucket, ts)
+        if not bucket:
+            self._store.pop(key, None)
+            return ()
+        self._store.move_to_end(key)
+        return tuple(bucket)
+
+    def consume(
+        self,
+        group_target: str,
+        sender_id: str,
+        *,
+        now: float | None = None,
+    ) -> tuple[RecentBareImageEntry, ...]:
+        """Consume and return non-expired bare images for ``(group_target, sender_id)``."""
+        entries = self.peek(group_target, sender_id, now=now)
+        if not entries:
+            return ()
+        for entry in entries:
+            entry.consumed = True
+        self._store.pop((str(group_target).strip(), str(sender_id).strip()), None)
+        return entries
+
+    def evict_message(self, message_id: Any, *, group_target: str | None = None) -> int:
+        """Evict a recalled bare image immediately across matching group buckets."""
+        mid = str(message_id or "").strip()
+        if not mid:
+            return 0
+        target_filter = str(group_target or "").strip()
+        removed = 0
+        for key in tuple(self._store):
+            if target_filter and key[0] != target_filter:
+                continue
+            bucket = self._store.get(key)
+            if bucket is None:
+                continue
+            kept = deque(maxlen=self._max_per_speaker)
+            for item in bucket:
+                if item.message_id == mid:
+                    item.recalled = True
+                    removed += 1
+                else:
+                    kept.append(item)
+            if kept:
+                self._store[key] = kept
+            else:
+                self._store.pop(key, None)
+        return removed
+
+    def clear(self) -> None:
+        self._store.clear()

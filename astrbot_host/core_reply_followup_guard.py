@@ -31,9 +31,10 @@ latency when an upstream AstrBot build also skips media in ``follow_up.py``.
 from __future__ import annotations
 
 import asyncio
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+import hashlib
 import logging
 import math
 import time
@@ -63,8 +64,10 @@ REPLY_COMPONENT_KINDS = frozenset({"reply"})
 MEDIA_PART_TYPES = frozenset({"image_url", "audio_url", "input_audio"})
 DEFAULT_WAIT_TIMEOUT_SECONDS = 180.0
 DEFAULT_HOST_POLL_INTERVAL_SECONDS = 0.05
+DEFAULT_IMAGE_REF_DEDUP_WINDOW_SECONDS = 180.0
 GROUP_MULTITARGET_MAX_SPEAKERS = 4
 GROUP_MULTITARGET_EXTRA = "_companion_v2_group_multitarget"
+_IMAGE_REF_DEDUP_MAX_KEYS = 512
 _MAX_COMPONENT_DEPTH = 6
 _ACTIVE_FOLLOWUP_GUARDS: "weakref.WeakSet[CoreReplyFollowUpGuard]" = weakref.WeakSet()
 
@@ -200,6 +203,129 @@ def event_media_kinds(event: Any) -> tuple[str, ...]:
 def event_requires_media_serialization(event: Any) -> bool:
     """Whether this event carries media that text-only follow-up would lose."""
     return bool(event_media_kinds(event))
+
+
+def _sha256_text(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8", errors="replace")).hexdigest()
+
+
+def _image_component_sha256(part: Any) -> str | None:
+    """Compute a stable SHA-256 fingerprint for an image component or locator."""
+    import base64
+    from .core_reply_media import extract_bare_image_md5
+
+    explicit = _attr_or_key(part, "sha256")
+    if isinstance(explicit, str) and len(explicit.strip()) == 64:
+        return explicit.strip().lower()
+    raw_bytes = _attr_or_key(part, "bytes")
+    if isinstance(raw_bytes, (bytes, bytearray)) and raw_bytes:
+        return hashlib.sha256(bytes(raw_bytes)).hexdigest()
+    file_ref = _attr_or_key(part, "file")
+    url_ref = _attr_or_key(part, "url")
+    locator_ref = _attr_or_key(part, "locator")
+    for candidate in (file_ref, url_ref, locator_ref):
+        if not isinstance(candidate, str) or not candidate.strip():
+            continue
+        stripped = candidate.strip()
+        if stripped.startswith("base64://"):
+            b64 = stripped.removeprefix("base64://").strip()
+            try:
+                return hashlib.sha256(base64.b64decode(b64, validate=False)).hexdigest()
+            except Exception:
+                return _sha256_text(stripped)
+        md5_hex = extract_bare_image_md5(stripped)
+        if md5_hex is not None:
+            return _sha256_text(f"md5:{md5_hex}")
+    for candidate in (file_ref, url_ref, locator_ref):
+        if isinstance(candidate, str) and candidate.strip():
+            return _sha256_text(f"ref:{candidate.strip()}")
+    return None
+
+
+def extract_event_image_fingerprints(event: Any) -> tuple[str, ...]:
+    """Extract stable SHA-256 fingerprints for direct, quoted, or cached bare images."""
+    found: list[str] = []
+    seen_objs: set[int] = set()
+
+    def visit(items: Any, *, depth: int) -> None:
+        if depth > _MAX_COMPONENT_DEPTH or not isinstance(items, (list, tuple)):
+            return
+        for part in items:
+            marker = id(part)
+            if marker in seen_objs:
+                continue
+            seen_objs.add(marker)
+            kind = _component_kind(part)
+            if kind == "image":
+                fp = _image_component_sha256(part)
+                if fp:
+                    found.append(fp)
+            elif kind in REPLY_COMPONENT_KINDS:
+                chain = _attr_or_key(part, "chain")
+                if isinstance(chain, (list, tuple)) and chain:
+                    visit(chain, depth=depth + 1)
+
+    visit(_event_messages(event), depth=0)
+
+    getter = getattr(event, "get_extra", None)
+    if callable(getter):
+        try:
+            bare = getter("_companion_v2_recent_bare_images")
+        except Exception:
+            bare = None
+        if isinstance(bare, Mapping):
+            for loc in bare.get("locators") or ():
+                fp = _image_component_sha256(loc)
+                if fp:
+                    found.append(fp)
+    return tuple(dict.fromkeys(found))
+
+
+def is_blocking_group_media(event: Any, media_kinds: tuple[str, ...]) -> bool:
+    """Whether a group message should block multi-target batching as a media turn.
+
+    Direct attachments (``image``, ``video``, ``record``, ``file``, ``forward``,
+    etc.) and unresolved quotes always serialize as media turns. A pure-text
+    group message that merely quotes an earlier image (``media_kinds ==
+    ("reply_image",)``) is treated as plain text for multi-target batching
+    unless it has empty text (pointing straight at the quoted image) or an
+    explicit ``TurnIntentBundle`` / functional command marks it as an active
+    media/image request.
+    """
+    if not media_kinds:
+        return False
+    if any(kind != "reply_image" for kind in media_kinds):
+        return True
+    # Only ``("reply_image",)`` remains: check whether the speaker actually
+    # asked for visual/image processing or just sent text reacting to an old pic.
+    plain_text = _event_plain_text(event).strip()
+    if not plain_text:
+        return True
+    getter = getattr(event, "get_extra", None)
+    if callable(getter):
+        try:
+            from .turn_intent_router import TURN_INTENT_BUNDLE_EXTRA
+            bundle = getter(TURN_INTENT_BUNDLE_EXTRA)
+        except Exception:
+            bundle = None
+        core = None
+        try:
+            core = getter("_companion_v2_core_reply_context")
+        except Exception:
+            core = None
+        if bundle is None and isinstance(core, Mapping):
+            prepared = core.get("prepared")
+            if isinstance(prepared, Mapping):
+                bundle = prepared.get("laya_turn_bundle")
+        if bundle is not None:
+            media_req = str(getattr(bundle, "media_request", "") or "").strip().lower()
+            if media_req and media_req not in {"none", "text_only"}:
+                return True
+        if isinstance(core, Mapping):
+            command = core.get("functional_command")
+            if getattr(command, "intent", None) in {"image_generate", "image_edit"}:
+                return True
+    return False
 
 
 FOLLOWUP_LAYA_TIMEOUT_SECONDS = 0.8
@@ -477,7 +603,9 @@ class _QueuedWaiter:
     event_ref: str = ""
     quoted_text: str = ""
     channel: str = ""
+    image_fingerprints: tuple[str, ...] = ()
     absorbed_by_leader: bool = False
+    superseded_duplicate: bool = False
     recalled: bool = False
 
 
@@ -496,6 +624,7 @@ class CoreReplyFollowUpGuard:
         *,
         wait_timeout_seconds: float = DEFAULT_WAIT_TIMEOUT_SECONDS,
         host_poll_interval_seconds: float = DEFAULT_HOST_POLL_INTERVAL_SECONDS,
+        image_ref_dedup_window_seconds: float = DEFAULT_IMAGE_REF_DEDUP_WINDOW_SECONDS,
         clock: Callable[[], float] = time.monotonic,
         active_runners_getter: Callable[[], Mapping[str, Any] | None] = _default_active_runners,
         host_serializes_media: bool | Callable[[], bool] | None = None,
@@ -505,8 +634,11 @@ class CoreReplyFollowUpGuard:
             raise ValueError("follow-up media wait timeout must be positive")
         if type(host_poll_interval_seconds) not in (int, float) or host_poll_interval_seconds <= 0:
             raise ValueError("follow-up host poll interval must be positive")
+        if type(image_ref_dedup_window_seconds) not in (int, float) or image_ref_dedup_window_seconds < 0:
+            raise ValueError("image_ref_dedup_window_seconds must be non-negative")
         self._wait_timeout_seconds = float(wait_timeout_seconds)
         self._host_poll_interval_seconds = float(host_poll_interval_seconds)
+        self._image_ref_dedup_window_seconds = float(image_ref_dedup_window_seconds)
         self._clock = clock
         self._active_runners_getter = active_runners_getter
         self._host_context = host_context
@@ -526,9 +658,71 @@ class CoreReplyFollowUpGuard:
         self._keys: dict[tuple[str, str], _KeyState] = {}
         self._group_waiters: dict[str, deque[_QueuedWaiter]] = {}
         self._group_wakes: dict[str, asyncio.Event] = {}
+        self._recent_image_refs: OrderedDict[tuple[str, str, str], float] = OrderedDict()
         self._seq = 0
         self._closed = False
         _ACTIVE_FOLLOWUP_GUARDS.add(self)
+
+    def _prune_recent_image_refs(self, now: float) -> None:
+        window = self._image_ref_dedup_window_seconds
+        if window <= 0:
+            self._recent_image_refs.clear()
+            return
+        for key in tuple(self._recent_image_refs):
+            recorded_at = self._recent_image_refs.get(key)
+            if recorded_at is None or (now - recorded_at) > window:
+                self._recent_image_refs.pop(key, None)
+
+    def record_reference_image_sha256(
+        self,
+        umo: str,
+        sender_id: str,
+        fingerprints: tuple[str, ...] | list[str] | str,
+        *,
+        now: float | None = None,
+    ) -> None:
+        """Record reference-image SHA-256 hashes for short-window same-speaker dedup."""
+        if not umo or not sender_id or self._image_ref_dedup_window_seconds <= 0:
+            return
+        items = (fingerprints,) if isinstance(fingerprints, str) else tuple(fingerprints or ())
+        ts = self._clock() if now is None else float(now)
+        self._prune_recent_image_refs(ts)
+        for fp in items:
+            clean = str(fp or "").strip().lower()
+            if not clean:
+                continue
+            key = (umo, sender_id, clean)
+            if key in self._recent_image_refs:
+                self._recent_image_refs.move_to_end(key)
+            elif len(self._recent_image_refs) >= _IMAGE_REF_DEDUP_MAX_KEYS:
+                self._recent_image_refs.popitem(last=False)
+            self._recent_image_refs[key] = ts
+
+    def find_recent_duplicate_image_ref(
+        self,
+        umo: str,
+        sender_id: str,
+        fingerprints: tuple[str, ...] | list[str] | str,
+        *,
+        now: float | None = None,
+    ) -> str | None:
+        """Return matching SHA-256 if this speaker submitted the same ref image recently."""
+        if not umo or not sender_id or self._image_ref_dedup_window_seconds <= 0:
+            return None
+        items = (fingerprints,) if isinstance(fingerprints, str) else tuple(fingerprints or ())
+        if not items:
+            return None
+        ts = self._clock() if now is None else float(now)
+        self._prune_recent_image_refs(ts)
+        for fp in items:
+            clean = str(fp or "").strip().lower()
+            if not clean:
+                continue
+            key = (umo, sender_id, clean)
+            recorded_at = self._recent_image_refs.get(key)
+            if recorded_at is not None and (ts - recorded_at) <= self._image_ref_dedup_window_seconds:
+                return clean
+        return None
 
     def _host_serializes_media(self) -> bool:
         try:
@@ -1143,6 +1337,29 @@ class CoreReplyFollowUpGuard:
         """Group-scoped cross-speaker isolation and multi-target inbox inside this guard."""
         key = (umo, sender_id)
         serialize_behind_active = is_media or bool(defer_text_behind_active)
+        image_fingerprints = extract_event_image_fingerprints(event) if is_media else ()
+
+        # Short-window same-speaker reference image SHA-256 deduplication:
+        # 1) If the exact same speaker already had an identical reference image
+        #    active/processed recently (within the dedup window), suppress the
+        #    duplicate resubmission instead of regenerating the same image twice.
+        if is_media and image_fingerprints:
+            dup_fp = self.find_recent_duplicate_image_ref(umo, sender_id, image_fingerprints)
+            if dup_fp is not None:
+                logger.info(
+                    "[CompanionV2] 群聊同发言人短窗重复参考图去重跳过 event_ref=%s sha256=%s",
+                    event_ref or "unknown",
+                    dup_fp[:12],
+                )
+                return {
+                    "waited": False,
+                    "waited_ms": 0,
+                    "reason": "duplicate_image_ref",
+                    "duplicate_image_sha256": dup_fp,
+                    "media_kinds": media_kinds,
+                    "had_active_turn": True,
+                    "multitarget_slots": (),
+                }
 
         other_group_turns = self._group_active_turns(umo, event=event, current_task=current_task)
         host_live_any = self._has_live_host_runner_any_sender(umo, exclude_event=event)
@@ -1184,6 +1401,8 @@ class CoreReplyFollowUpGuard:
 
         if not should_wait:
             had_active = bool(same_sender_turns) or (host_live_any and host_sender == sender_id)
+            if is_media and image_fingerprints:
+                self.record_reference_image_sha256(umo, sender_id, image_fingerprints)
             self._register_active_turn(
                 key,
                 event,
@@ -1201,6 +1420,28 @@ class CoreReplyFollowUpGuard:
             }
 
         waiters = self._group_waiters.setdefault(umo, deque())
+        # 2) If this speaker already has an earlier queued waiter with the same
+        #    reference image SHA-256, supersede the stale queued copy so only
+        #    the speaker's latest retry runs.
+        if is_media and image_fingerprints:
+            fp_set = set(image_fingerprints)
+            evicted_dup = False
+            for prior in list(waiters):
+                if (
+                    prior.sender_id == sender_id
+                    and not prior.recalled
+                    and not prior.absorbed_by_leader
+                    and not prior.superseded_duplicate
+                    and fp_set.intersection(prior.image_fingerprints)
+                ):
+                    prior.superseded_duplicate = True
+                    try:
+                        waiters.remove(prior)
+                    except ValueError:
+                        pass
+                    evicted_dup = True
+            if evicted_dup:
+                self._notify_group(umo)
         queued_ahead = len(waiters)
         self._seq += 1
         waiter = _QueuedWaiter(
@@ -1216,6 +1457,7 @@ class CoreReplyFollowUpGuard:
             event_ref=event_ref,
             quoted_text=_event_quoted_text(event),
             channel="group",
+            image_fingerprints=image_fingerprints,
         )
         waiters.append(waiter)
         if is_media:
@@ -1258,6 +1500,10 @@ class CoreReplyFollowUpGuard:
                     reason = "multitarget_batched"
                     stopped = True
                     break
+                if waiter.superseded_duplicate:
+                    reason = "duplicate_image_ref"
+                    stopped = True
+                    break
                 if _event_stopped_or_suppressed(event):
                     reason = "stopped"
                     stopped = True
@@ -1267,6 +1513,7 @@ class CoreReplyFollowUpGuard:
                 while waiters and waiters[0] is not waiter and (
                     waiters[0].recalled
                     or waiters[0].absorbed_by_leader
+                    or waiters[0].superseded_duplicate
                     or _event_stopped_or_suppressed(waiters[0].event)
                     or (waiters[0].owner_task is not None and waiters[0].owner_task.done())
                 ):
@@ -1335,17 +1582,23 @@ class CoreReplyFollowUpGuard:
                     continue
 
             if not self._closed and not stopped:
+                if is_media and image_fingerprints:
+                    self.record_reference_image_sha256(umo, sender_id, image_fingerprints)
+                # Always register the released turn (including 180s timeout releases)
+                # so subsequent group speakers serialize cleanly instead of colliding
+                # concurrently and producing duplicate replies.
+                self._register_active_turn(
+                    key,
+                    event,
+                    current_task,
+                    is_media=is_media,
+                    on_turn_done=on_turn_done,
+                )
+                registered = True
                 if reason == "timeout":
-                    self._attach_done_callback(event, current_task, on_turn_done)
-                else:
-                    self._register_active_turn(
-                        key,
-                        event,
-                        current_task,
-                        is_media=is_media,
-                        on_turn_done=on_turn_done,
-                    )
-                    registered = True
+                    # Mark as already started so same-sender follow-ups do not stall
+                    # behind an unstarted-media barrier while other speakers remain isolated.
+                    self.mark_agent_begin(event)
         finally:
             current_waiters = self._group_waiters.get(umo)
             if current_waiters is not None:
@@ -1436,7 +1689,11 @@ class CoreReplyFollowUpGuard:
         umo = event_umo(event)
         sender_id = event_sender_id(event)
         media_kinds = event_media_kinds(event)
-        is_media = bool(media_kinds)
+        is_media = (
+            is_blocking_group_media(event, media_kinds)
+            if channel == "group"
+            else bool(media_kinds)
+        )
         if not umo or not sender_id:
             return {
                 "waited": False,
@@ -1733,6 +1990,7 @@ class CoreReplyFollowUpGuard:
         group_wakes = tuple(self._group_wakes.values())
         self._group_waiters.clear()
         self._group_wakes.clear()
+        self._recent_image_refs.clear()
         for wake in group_wakes:
             wake.set()
 

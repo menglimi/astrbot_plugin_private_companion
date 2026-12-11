@@ -328,6 +328,100 @@ def direct_image_locators(locators):
     return tuple(item for item in locators if not isinstance(item, _QuotedImages))
 
 
+def recent_bare_image_locators(event) -> tuple[NativeImageLocator, ...]:
+    """Return candidate locators from ``RecentBareImageCache`` attached to ``event``."""
+    from .group_debounce import RECENT_BARE_IMAGE_EXTRA
+
+    getter = getattr(event, "get_extra", None)
+    payload = getter(RECENT_BARE_IMAGE_EXTRA) if callable(getter) else None
+    if not isinstance(payload, dict):
+        return ()
+    raw_locators = payload.get("locators")
+    if not isinstance(raw_locators, (list, tuple)):
+        return ()
+    normalized = []
+    for idx, item in enumerate(raw_locators):
+        if isinstance(item, NativeImageLocator):
+            normalized.append(replace(item, position=idx))
+            if len(normalized) >= MAX_INPUT_IMAGES:
+                break
+    return tuple(normalized)
+
+
+async def attach_recent_bare_images_to_request(event, request) -> int:
+    """Attach same-speaker recent bare images as temporary multimodal context.
+
+    Images and their factual one-line note are marked temporary (``_no_save``)
+    and placed strictly in ``extra_user_content_parts`` so the cached system
+    prompt prefix remains byte-identical and chat history never bloats.
+    """
+    import base64
+    from astrbot.core.agent.message import ImageURLPart, TextPart
+    from .group_debounce import RECENT_BARE_IMAGE_EXTRA
+
+    if event is None or request is None:
+        return 0
+    getter = getattr(event, "get_extra", None)
+    payload = getter(RECENT_BARE_IMAGE_EXTRA) if callable(getter) else None
+    if not isinstance(payload, dict):
+        return 0
+    locators = recent_bare_image_locators(event)
+    if not locators:
+        return 0
+    parts = getattr(request, "extra_user_content_parts", None)
+    if parts is None:
+        parts = []
+        request.extra_user_content_parts = parts
+    if not isinstance(parts, list):
+        return 0
+
+    attached = 0
+    for idx, locator in enumerate(locators):
+        raw_loc = str(getattr(locator, "locator", "") or "").strip()
+        if not raw_loc:
+            continue
+        url = ""
+        if raw_loc.startswith(("http://", "https://", "data:")):
+            url = raw_loc
+        elif raw_loc.startswith("base64://"):
+            url = "data:image/png;base64," + raw_loc.removeprefix("base64://")
+        else:
+            try:
+                loaded = await load_native_image(replace(locator, position=idx))
+                b64 = base64.b64encode(loaded.content).decode("ascii")
+                url = f"data:{loaded.descriptor.mime_type};base64,{b64}"
+            except Exception as error:
+                logger.debug(
+                    "[CompanionV2] 近期裸图转多模态候选跳过 idx=%d error_type=%s",
+                    idx, type(error).__name__,
+                )
+                continue
+        if not url:
+            continue
+        parts.append(
+            ImageURLPart(
+                image_url=ImageURLPart.ImageURL(
+                    url=url,
+                    id=f"companion-recent-bare-image:{idx}",
+                )
+            ).mark_as_temp()
+        )
+        attached += 1
+
+    if attached > 0:
+        age_seconds = max(1, round(float(payload.get("age_seconds") or 1.0)))
+        parts.append(
+            TextPart(
+                text=(
+                    f"[近期附图上下文] 当前发言人约 {age_seconds} 秒前刚发过上述 {attached} 张裸图"
+                    "且本条未引用其他消息。若本句在指代该图，可直接查看或作为改图参考"
+                    "（reference_indices 从 0 起）；若是在开启新话题，直接忽略上述图片即可。"
+                )
+            ).mark_as_temp()
+        )
+    return attached
+
+
 def frozen_image_locators(event):
     """Freeze current attachments and quotes, in AstrBot's attachment order."""
     images, quotes = [], []
@@ -357,7 +451,11 @@ def frozen_image_locators(event):
             quotes.append(_QuotedImages(position, identifier, sender,
                 part.time if client is not None and type(part.time) is int and part.time > 0 else None,
                 embedded, event, client))
-    return (*images, *quotes)
+    if images or quotes:
+        return (*images, *quotes)
+    # When this message carries neither direct images nor replies, expose any
+    # same-speaker unconsumed bare images captured within the 45s window.
+    return recent_bare_image_locators(event)
 
 
 def _quote_sender(context, sender):
