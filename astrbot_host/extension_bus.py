@@ -38,6 +38,8 @@ WORLD_GLOBE_TELEMETRY_SCHEMA = "companion.globe-telemetry.v1"
 DEFAULT_WORLD_GLOBE_STATION_ID = "ext-000000000000000000000003"
 WORLD_GLOBE_TIMEOUT_SECONDS = 1.5
 WORLD_GLOBE_CACHE_TTL_SECONDS = 10.0
+WORLD_GLOBE_LKG_TTL_SECONDS = 60.0
+WORLD_GLOBE_TIMEOUT_WARN_INTERVAL_SECONDS = 60.0
 ALLOWED_FURNITURE_MODELS = frozenset({
     "globe",
     "pedestal",
@@ -1486,6 +1488,8 @@ class UIExtensionCardRegistry:
         self._host_active = host_active
         self._entries: dict[str, UIExtensionCardEntry] = {}
         self._telemetry_cache: dict[tuple[str, str, str], tuple[float, dict[str, Any] | None]] = {}
+        self._telemetry_lkg: dict[tuple[str, str, str], tuple[float, dict[str, Any]]] = {}
+        self._telemetry_timeout_state: dict[tuple[str, str, str], dict[str, Any]] = {}
         self._closed = False
 
     def register(self, card_spec: Mapping[str, Any]) -> str:
@@ -1543,6 +1547,8 @@ class UIExtensionCardRegistry:
                 get_telemetry=get_telemetry,
             )
             self._telemetry_cache.clear()
+            self._telemetry_lkg.clear()
+            self._telemetry_timeout_state.clear()
             return token
 
     def unregister(self, token_or_id: str) -> bool:
@@ -1552,11 +1558,15 @@ class UIExtensionCardRegistry:
             if token_or_id in self._entries:
                 del self._entries[token_or_id]
                 self._telemetry_cache.clear()
+                self._telemetry_lkg.clear()
+                self._telemetry_timeout_state.clear()
                 return True
             for card_id, entry in tuple(self._entries.items()):
                 if entry.token == token_or_id:
                     del self._entries[card_id]
                     self._telemetry_cache.clear()
+                    self._telemetry_lkg.clear()
+                    self._telemetry_timeout_state.clear()
                     return True
             return False
 
@@ -1624,8 +1634,9 @@ class UIExtensionCardRegistry:
         role_id: str = "",
         timeout_seconds: float = WORLD_GLOBE_TIMEOUT_SECONDS,
         cache_ttl_seconds: float = WORLD_GLOBE_CACHE_TTL_SECONDS,
+        lkg_ttl_seconds: float = WORLD_GLOBE_LKG_TTL_SECONDS,
     ) -> dict[str, Any]:
-        """Collect sanitized read-only globe telemetry with bounded timeout and TTL cache."""
+        """Collect sanitized read-only globe telemetry with bounded timeout, TTL cache, and LKG fallback."""
         world_entries = self.active_world_entries()
         if not world_entries:
             return {
@@ -1671,6 +1682,7 @@ class UIExtensionCardRegistry:
                 }
 
         timeout = _validate_timeout(timeout_seconds)
+        lkg_ttl = max(0.0, float(lkg_ttl_seconds))
         req_ctx = {"scope": normalized_scope, "role_id": clean_role}
         raw_result: Any = None
         try:
@@ -1685,6 +1697,88 @@ class UIExtensionCardRegistry:
                 raw_result = await _invoke_with_timeout(cb, timeout_seconds=timeout, **scope_kwargs)
             else:
                 raw_result = await _invoke_with_timeout(cb, req_ctx, timeout_seconds=timeout, **scope_kwargs)
+        except (asyncio.TimeoutError, TimeoutError) as exc:
+            now_err = time.monotonic()
+            lkg_snapshot: dict[str, Any] | None = None
+            lkg_age: float | None = None
+            emit_warn = False
+            consecutive_timeouts = 1
+            with self._lock:
+                if not self._closed:
+                    if len(self._telemetry_timeout_state) >= 32 and cache_key not in self._telemetry_timeout_state:
+                        self._telemetry_timeout_state.clear()
+                    state = self._telemetry_timeout_state.get(cache_key)
+                    if state is None:
+                        state = {"count": 0, "last_warn_at": None}
+                        self._telemetry_timeout_state[cache_key] = state
+                    state["count"] = int(state["count"]) + 1
+                    consecutive_timeouts = state["count"]
+                    last_warn_at = state["last_warn_at"]
+                    if consecutive_timeouts >= 2 and (
+                        last_warn_at is None
+                        or (now_err - float(last_warn_at)) >= WORLD_GLOBE_TIMEOUT_WARN_INTERVAL_SECONDS
+                    ):
+                        state["last_warn_at"] = now_err
+                        emit_warn = True
+                    lkg_entry = self._telemetry_lkg.get(cache_key)
+                    if lkg_entry is not None and lkg_ttl > 0.0:
+                        age = max(0.0, now_err - lkg_entry[0])
+                        if age <= lkg_ttl:
+                            lkg_snapshot = deepcopy(lkg_entry[1])
+                            lkg_age = round(age, 3)
+                        else:
+                            self._telemetry_lkg.pop(cache_key, None)
+            if lkg_snapshot is not None:
+                if emit_warn:
+                    logger.warning(
+                        "[ExtensionBus] world globe telemetry provider '%s' repeated timeout (count=%d); "
+                        "serving LKG snapshot (age=%.1fs)",
+                        entry.card_id,
+                        consecutive_timeouts,
+                        lkg_age or 0.0,
+                    )
+                else:
+                    logger.debug(
+                        "[ExtensionBus] world globe telemetry provider '%s' timed out transiently (count=%d); "
+                        "serving LKG snapshot (age=%.1fs)",
+                        entry.card_id,
+                        consecutive_timeouts,
+                        lkg_age or 0.0,
+                    )
+                return {
+                    "schema": WORLD_GLOBE_TELEMETRY_SCHEMA,
+                    "connected": True,
+                    "provider": provider_meta,
+                    "telemetry": lkg_snapshot,
+                    "stale": True,
+                    "degraded": True,
+                    "fallback_reason": "timeout",
+                    "lkg_age_seconds": lkg_age,
+                }
+            if emit_warn:
+                logger.warning(
+                    "[ExtensionBus] world globe telemetry provider '%s' degraded safely after repeated timeout "
+                    "(count=%d): %s",
+                    entry.card_id,
+                    consecutive_timeouts,
+                    type(exc).__name__,
+                )
+            else:
+                logger.debug(
+                    "[ExtensionBus] world globe telemetry provider '%s' timed out transiently (count=%d, no LKG): %s",
+                    entry.card_id,
+                    consecutive_timeouts,
+                    type(exc).__name__,
+                )
+            return {
+                "schema": WORLD_GLOBE_TELEMETRY_SCHEMA,
+                "connected": True,
+                "provider": provider_meta,
+                "telemetry": None,
+                "stale": False,
+                "degraded": True,
+                "fallback_reason": "timeout",
+            }
         except Exception as exc:
             logger.warning(
                 "[ExtensionBus] world globe telemetry provider '%s' degraded safely: %s",
@@ -1698,11 +1792,17 @@ class UIExtensionCardRegistry:
             scope=normalized_scope,
             fallback_provider_id=entry.card_id,
         )
+        now_done = time.monotonic()
         with self._lock:
             if not self._closed:
+                self._telemetry_timeout_state.pop(cache_key, None)
                 if len(self._telemetry_cache) >= 32:
                     self._telemetry_cache.clear()
-                self._telemetry_cache[cache_key] = (time.monotonic(), deepcopy(sanitized))
+                self._telemetry_cache[cache_key] = (now_done, deepcopy(sanitized))
+                if sanitized is not None:
+                    if len(self._telemetry_lkg) >= 32 and cache_key not in self._telemetry_lkg:
+                        self._telemetry_lkg.clear()
+                    self._telemetry_lkg[cache_key] = (now_done, deepcopy(sanitized))
         return {
             "schema": WORLD_GLOBE_TELEMETRY_SCHEMA,
             "connected": True,
@@ -1715,6 +1815,8 @@ class UIExtensionCardRegistry:
             self._closed = True
             self._entries.clear()
             self._telemetry_cache.clear()
+            self._telemetry_lkg.clear()
+            self._telemetry_timeout_state.clear()
 
 
 @dataclass(frozen=True)
@@ -2196,12 +2298,14 @@ class CompanionExtensionBus:
         role_id: str = "",
         timeout_seconds: float = WORLD_GLOBE_TIMEOUT_SECONDS,
         cache_ttl_seconds: float = WORLD_GLOBE_CACHE_TTL_SECONDS,
+        lkg_ttl_seconds: float = WORLD_GLOBE_LKG_TTL_SECONDS,
     ) -> dict[str, Any]:
         return await self.ui_cards.collect_world_globe(
             scope=scope,
             role_id=role_id,
             timeout_seconds=timeout_seconds,
             cache_ttl_seconds=cache_ttl_seconds,
+            lkg_ttl_seconds=lkg_ttl_seconds,
         )
 
     # External Mobile Game Provider Hook
@@ -2418,6 +2522,7 @@ __all__ = [
     "UIExtensionCardEntry",
     "UIExtensionCardRegistry",
     "WORLD_GLOBE_CACHE_TTL_SECONDS",
+    "WORLD_GLOBE_LKG_TTL_SECONDS",
     "WORLD_GLOBE_TELEMETRY_SCHEMA",
     "WORLD_GLOBE_TIMEOUT_SECONDS",
     "desensitize_for_group",

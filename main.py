@@ -364,6 +364,7 @@ def _is_host_wakeup_event(event: Any) -> bool:
 class PrivateCompanionV2StagingPlugin(Star):
     PLATFORM_STARTUP_COALESCE_SECONDS = 1.5
     PLATFORM_BATCH_COALESCE_SECONDS = 0.05
+    STARTUP_COLD_BOOT_GRACE_SECONDS = 15.0
 
     def __init__(self, context: Context, config: dict[str, Any] | None = None):
         self._imports_retired = False
@@ -371,6 +372,7 @@ class PrivateCompanionV2StagingPlugin(Star):
             super().__init__(context, config)
             self._host_start_task = None
             self._core_reply_owner = None
+            self._constructed_at = time.monotonic()
             self._startup_failure_key = None
             self._startup_failure_at = 0.0
             self._session_settings_warm_task = None
@@ -1647,16 +1649,49 @@ class PrivateCompanionV2StagingPlugin(Star):
                 and (code in RETRYABLE_HOST_STARTUP_CODES
                      or code.startswith("host_native_lookup_timeout")))
 
+    def _startup_monotonic_now(self) -> float:
+        return time.monotonic()
+
+    def _startup_elapsed_seconds(self, now: float | None = None) -> float:
+        current = self._startup_monotonic_now() if now is None else float(now)
+        constructed = getattr(self, "_constructed_at", None)
+        if not isinstance(constructed, (int, float)):
+            self._constructed_at = current
+            return 0.0
+        return max(0.0, current - float(constructed))
+
+    def _is_cold_boot_grace_retry(self, stage: str, code: str, *, retrying: bool, now: float) -> bool:
+        if not retrying or stage != "load_existing":
+            return False
+        if not self._retry_startup_failure(code):
+            return False
+        grace = float(getattr(self, "STARTUP_COLD_BOOT_GRACE_SECONDS", 15.0))
+        return grace > 0.0 and self._startup_elapsed_seconds(now) < grace
+
     def _note_startup_failure(self, stage: str, code: str, error_type: str | None = None,
                               detail: str | None = None, *, retrying: bool = False) -> None:
-        key = (stage, code, error_type)
-        now = asyncio.get_running_loop().time()
+        now = self._startup_monotonic_now()
+        grace_info = self._is_cold_boot_grace_retry(stage, code, retrying=retrying, now=now)
+        severity = "info" if grace_info else "warning"
+        key = (stage, code, error_type, severity)
         previous_key = getattr(self, "_startup_failure_key", None)
         previous_at = getattr(self, "_startup_failure_at", 0.0)
         if previous_key == key and now - previous_at < 60.0:
             return
         self._startup_failure_key = key
         self._startup_failure_at = now
+        if grace_info:
+            if code in ("host_provider_unavailable", "host_provider_required"):
+                logger.info(
+                    "[CompanionV2] 等待宿主模型提供方就绪后自动载入… stage=%s code=%s detail=%s",
+                    stage, code, detail or "unavailable",
+                )
+            else:
+                logger.info(
+                    "[CompanionV2] 等待宿主就绪后自动载入… stage=%s code=%s detail=%s",
+                    stage, code, detail or "unavailable",
+                )
+            return
         suffix = "，将自动重试" if retrying else "，请修正配置或重新加载插件"
         if code == "host_provider_required":
             logger.warning(

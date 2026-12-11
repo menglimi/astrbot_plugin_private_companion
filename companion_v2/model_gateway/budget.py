@@ -13,6 +13,8 @@ from datetime import datetime, timedelta
 import json
 from logging import getLogger
 import math
+import threading
+import time
 
 from companion_v2.configuration.models import ApplyMode, ConfigLayer, ConfigTarget
 from companion_v2.configuration.owners import SparseConfigurationOwner
@@ -40,6 +42,117 @@ RECLAIM_MIN_SECONDS = 300.0
 RECLAIM_TIMEOUT_MULTIPLIER = 2.0
 RECLAIM_BATCH = 64
 RECLAIM_AUDIT_KEY = "model.budget.reclaim.v1"
+NO_USAGE_RELEASE_LOG_INTERVAL_SECONDS = 300.0
+_NON_ANOMALOUS_RELEASE_FAILURES = frozenset({
+    ModelFailure.INTERRUPTED.value,
+    ModelFailure.RECOVERY.value,
+})
+_NO_USAGE_RELEASE_LOG_LOCK = threading.Lock()
+_NO_USAGE_RELEASE_LOG_STATE: dict[tuple[str, str], dict[str, int | float]] = {}
+
+
+def _reset_release_log_state() -> None:
+    """Clear process-wide no-usage release rate-limit counters (intended for tests)."""
+    with _NO_USAGE_RELEASE_LOG_LOCK:
+        _NO_USAGE_RELEASE_LOG_STATE.clear()
+
+
+def _provider_label(provider_json: str | None) -> str:
+    """Extract only the non-secret provider identifier for structured release logs."""
+    if not provider_json:
+        return "unknown"
+    try:
+        payload = json.loads(provider_json)
+    except (TypeError, ValueError):
+        return "unknown"
+    if isinstance(payload, dict):
+        name = str(payload.get("provider") or "").strip()
+        if name:
+            return name
+    return "unknown"
+
+
+def _log_release_event(
+    *,
+    call_id: str,
+    reason: str,
+    provider: str,
+    state: str,
+    failure_code: str | None,
+    released: Amount,
+    now: float | None = None,
+) -> None:
+    if reason == RELEASE_EXPIRED:
+        logger.info(
+            "[CompanionV2] 过期模型预留已释放 call=%s reason=%s provider=%s tokens=%d cost_microusd=%d",
+            call_id, reason, provider, released.tokens, released.cost_microusd,
+        )
+        return
+    if failure_code is not None and failure_code not in _NON_ANOMALOUS_RELEASE_FAILURES:
+        logger.warning(
+            "[CompanionV2] 模型预留异常释放 call=%s reason=%s provider=%s state=%s failure=%s "
+            "tokens=%d cost_microusd=%d",
+            call_id, reason, provider, state or "unknown", failure_code,
+            released.tokens, released.cost_microusd,
+        )
+        return
+    ts = time.monotonic() if now is None else float(now)
+    key = (provider or "unknown", reason)
+    action = "debug"
+    total_calls = 1
+    total_tokens = released.tokens
+    total_cost = released.cost_microusd or 0
+    suppressed_calls = 0
+    with _NO_USAGE_RELEASE_LOG_LOCK:
+        entry = _NO_USAGE_RELEASE_LOG_STATE.get(key)
+        if entry is None:
+            if len(_NO_USAGE_RELEASE_LOG_STATE) >= 128:
+                _NO_USAGE_RELEASE_LOG_STATE.clear()
+            _NO_USAGE_RELEASE_LOG_STATE[key] = {
+                "emitted_at": ts,
+                "suppressed_calls": 0,
+                "suppressed_tokens": 0,
+                "suppressed_cost": 0,
+            }
+            action = "first"
+        else:
+            entry["suppressed_calls"] = int(entry["suppressed_calls"]) + 1
+            entry["suppressed_tokens"] = int(entry["suppressed_tokens"]) + released.tokens
+            entry["suppressed_cost"] = int(entry["suppressed_cost"]) + (released.cost_microusd or 0)
+            if ts - float(entry["emitted_at"]) < NO_USAGE_RELEASE_LOG_INTERVAL_SECONDS:
+                suppressed_calls = int(entry["suppressed_calls"])
+                action = "debug"
+            else:
+                total_calls = int(entry["suppressed_calls"])
+                total_tokens = int(entry["suppressed_tokens"])
+                total_cost = int(entry["suppressed_cost"])
+                entry.update(
+                    emitted_at=ts,
+                    suppressed_calls=0,
+                    suppressed_tokens=0,
+                    suppressed_cost=0,
+                )
+                action = "summary"
+    if action == "first":
+        logger.info(
+            "[CompanionV2] 模型预留已释放(无用量回执) provider=%s call=%s reason=%s "
+            "tokens=%d cost_microusd=%d occurrences=1",
+            provider, call_id, reason, released.tokens, released.cost_microusd,
+        )
+    elif action == "debug":
+        logger.debug(
+            "[CompanionV2] 模型预留已释放(无用量回执, 限频合并) provider=%s call=%s reason=%s "
+            "tokens=%d cost_microusd=%d suppressed_calls=%d",
+            provider, call_id, reason, released.tokens, released.cost_microusd,
+            suppressed_calls,
+        )
+    else:
+        logger.info(
+            "[CompanionV2] 模型预留已释放汇总(无用量回执) provider=%s reason=%s calls=%d "
+            "tokens=%d cost_microusd=%d window_seconds=%d",
+            provider, reason, total_calls, total_tokens, total_cost,
+            round(NO_USAGE_RELEASE_LOG_INTERVAL_SECONDS),
+        )
 
 
 # Optional background work that may be deferred once the day's soft ceiling is reached.
@@ -454,13 +567,37 @@ class BudgetLedger:
         discarded draft: the call row keeps its state and unknown usage, only the
         held quota goes back. A later trusted receipt may still charge the account.
         """
-        if reason not in (RELEASE_WITHOUT_USAGE, RELEASE_EXPIRED):
+        normalized_reason = RELEASE_EXPIRED if reason == "expired" else reason
+        if normalized_reason not in (RELEASE_WITHOUT_USAGE, RELEASE_EXPIRED):
             raise ValueError("a reservation release needs a fixed reason")
+        provider_name = "unknown"
+        call_state = ""
+        failure_code: str | None = None
         with self.runtime.transaction() as connection:
-            released = self._release_locked(connection, call_id, reason, observed_at)
+            released = self._release_locked(connection, call_id, normalized_reason, observed_at)
+            if released.tokens or released.cost_microusd:
+                meta = connection.execute(
+                    "SELECT state, provider_json FROM model_calls WHERE call_id = ?",
+                    (call_id,),
+                ).fetchone()
+                if meta is not None:
+                    call_state = str(meta["state"] or "")
+                    provider_name = _provider_label(meta["provider_json"])
+                failure_row = connection.execute(
+                    "SELECT code FROM model_call_failures WHERE call_id = ?",
+                    (call_id,),
+                ).fetchone()
+                if failure_row is not None and failure_row["code"]:
+                    failure_code = str(failure_row["code"])
         if released.tokens or released.cost_microusd:
-            logger.warning("[CompanionV2] 模型预留已释放 call=%s reason=%s tokens=%d cost_microusd=%d",
-                           call_id, reason, released.tokens, released.cost_microusd)
+            _log_release_event(
+                call_id=call_id,
+                reason=normalized_reason,
+                provider=provider_name,
+                state=call_state,
+                failure_code=failure_code,
+                released=released,
+            )
         return released
 
     def _release_locked(self, connection, call_id: str, reason: str, observed_at: datetime) -> Amount:
@@ -546,8 +683,8 @@ class BudgetLedger:
                     ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
                     (RECLAIM_AUDIT_KEY, encode(report)))
         if released_calls:
-            logger.warning("[CompanionV2] 过期模型预留已回收 calls=%d tokens=%d cost_microusd=%d",
-                           released_calls, released_tokens, released_cost)
+            logger.info("[CompanionV2] 过期模型预留已回收 calls=%d tokens=%d cost_microusd=%d",
+                        released_calls, released_tokens, released_cost)
         return report
 
     def reclaim_audit(self):
