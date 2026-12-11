@@ -449,6 +449,7 @@ function afterPageLeave(ticket,continuation){
   continuation();return true;
 }
 function navigate(next,tab,subtab='',{replace=false,scroll=true}={}){
+  cancelActiveSearchScrollAnchor();
   const ticket=++navigationIntent;
   if(next==='library'||next==='activities'){furnitureFilter='extensions';furnitureQuery='';}
   const destination=navigationDestination(next,tab,subtab),shell=window.CompanionShell;
@@ -8556,49 +8557,267 @@ function stickyHeaderClearance(){
   }catch(_){}
   return clearance;
 }
-function settleAndScrollTarget(element,{reduced=false,hadDetailsExpanded=false}={}){
+const SEARCH_ANCHOR_DURATION_MS=1800;
+const SEARCH_ANCHOR_CHECKPOINTS_MS=[180,450,900,1500];
+const SEARCH_ANCHOR_NAV_KEYS=new Set(['ArrowUp','ArrowDown','ArrowLeft','ArrowRight','PageUp','PageDown','Space',' ','Home','End']);
+const searchHighlightTimers=new WeakMap();
+let activeSearchAnchorToken=0;
+let activeSearchAnchorCleanup=null;
+function cancelActiveSearchScrollAnchor(){
+  activeSearchAnchorToken+=1;
+  if(typeof activeSearchAnchorCleanup==='function'){
+    const cleanup=activeSearchAnchorCleanup;
+    activeSearchAnchorCleanup=null;
+    cleanup();
+  }
+}
+function resolveSearchHighlightTarget(element){
+  if(!element)return null;
+  return element.closest?.('.wb-field, .wb-row, .host-options-row, .self-relationship-field, .self-contact-switch, .self-affect-settings, .soul-slider-card, .soul-subbox, .soul-lock-toggle, .ap-switch-row, .maint-efficiency-panel, .perception-field, .native-perception-field, .ct-src-row, .ct-field, .ct-quota, .ct-purpose, .state-field, .state-edit-field, .setup-model-field, .setup-model-default-editor, .model-fncard, .model-rrow, .native-extension-field, .all-feature-row, label')||element;
+}
+function applySearchHighlight(element){
   if(!element)return;
+  const target=resolveSearchHighlightTarget(element);
+  if(!target?.classList)return;
+  const prevTimer=searchHighlightTimers.get(target);
+  if(prevTimer)clearTimeout(prevTimer);
+  target.classList.remove('is-search-target');
+  void target.offsetWidth;
+  target.classList.add('is-search-target');
+  const timer=setTimeout(()=>{
+    if(searchHighlightTimers.get(target)===timer)searchHighlightTimers.delete(target);
+    target.classList?.remove?.('is-search-target');
+  },2400);
+  timer?.unref?.();
+  searchHighlightTimers.set(target,timer);
+}
+function settleAndScrollTarget(element,{
+  reduced=false,
+  hadDetailsExpanded=false,
+  resolveElement=null,
+  highlight=false,
+  observeRoot=null,
+  anchorDurationMs=SEARCH_ANCHOR_DURATION_MS,
+  checkpointsMs=SEARCH_ANCHOR_CHECKPOINTS_MS,
+}={}){
+  if(!element)return null;
+  cancelActiveSearchScrollAnchor();
+  const jumpToken=activeSearchAnchorToken;
+  const startNav=navigationIntent;
+  const startJump=tokenTaskSettingsJump;
   const behavior=reduced?'instant':'smooth';
-  element.scrollIntoView?.({behavior,block:'center'});
-  const verify=()=>{
-    if(!element||element.isConnected===false)return;
-    const rect=element.getBoundingClientRect?.();
+  let currentEl=element;
+  let active=true;
+  let rafScheduled=false;
+  let reanchoring=false;
+  let resizeObserver=null;
+  let mutationObserver=null;
+  const timers=[];
+
+  const cleanup=()=>{
+    if(!active)return;
+    active=false;
+    while(timers.length){
+      clearTimeout(timers.pop());
+    }
+    if(resizeObserver){
+      try{resizeObserver.disconnect();}catch(_){}
+      resizeObserver=null;
+    }
+    if(mutationObserver){
+      try{mutationObserver.disconnect();}catch(_){}
+      mutationObserver=null;
+    }
+    if(typeof window.removeEventListener==='function'){
+      window.removeEventListener('wheel',onUserScrollIntent,true);
+      window.removeEventListener('touchstart',onUserScrollIntent,true);
+      window.removeEventListener('pointerdown',onUserScrollIntent,true);
+      window.removeEventListener('keydown',onUserKeyIntent,true);
+    }
+    if(activeSearchAnchorCleanup===cleanup){
+      activeSearchAnchorCleanup=null;
+    }
+  };
+  const onUserScrollIntent=()=>cleanup();
+  const onUserKeyIntent=ev=>{
+    if(SEARCH_ANCHOR_NAV_KEYS.has(ev?.code)||SEARCH_ANCHOR_NAV_KEYS.has(ev?.key)){
+      cleanup();
+    }
+  };
+  activeSearchAnchorCleanup=cleanup;
+
+  const isStale=()=>!active||jumpToken!==activeSearchAnchorToken||navigationIntent!==startNav||tokenTaskSettingsJump!==startJump;
+
+  const resolveLiveTarget=({initialVerify=false}={})=>{
+    let replaced=false;
+    const disconnected=!currentEl||currentEl.isConnected===false;
+    if(typeof resolveElement==='function'&&(disconnected||!initialVerify)){
+      let queried=null;
+      try{queried=resolveElement();}catch(_){queried=null;}
+      if(queried&&queried.isConnected!==false&&(disconnected||queried!==currentEl)){
+        currentEl=queried;
+        replaced=true;
+      }else if(disconnected){
+        return {el:null,replaced:false};
+      }
+    }else if(disconnected){
+      return {el:null,replaced:false};
+    }
+    if(!currentEl||currentEl.isConnected===false)return {el:null,replaced:false};
+    if(replaced){
+      expandAncestorDetails(currentEl);
+    }
+    if(highlight){
+      const highlightHost=resolveSearchHighlightTarget(currentEl);
+      if(replaced||(typeof highlightHost?.classList?.contains==='function'&&!highlightHost.classList.contains('is-search-target'))){
+        applySearchHighlight(currentEl);
+      }
+    }
+    return {el:currentEl,replaced};
+  };
+
+  const reanchorElement=(el,{initialVerify=false}={})=>{
+    if(!el||el.isConnected===false)return;
+    const rect=el.getBoundingClientRect?.();
     const stickyBottom=stickyHeaderClearance();
-    if(rect&&rect.height>0){
+    const vh=Number(window.innerHeight)||0;
+    if(!rect||!(rect.height>0))return;
+    if(initialVerify){
       if(stickyBottom>0&&rect.top<stickyBottom){
         if(typeof window.scrollBy==='function'){
           window.scrollBy({top:rect.top-stickyBottom,behavior});
         }else{
-          element.scrollIntoView?.({behavior,block:'center'});
+          el.scrollIntoView?.({behavior,block:'center'});
         }
         return;
       }
-      const vh=Number(window.innerHeight)||0;
       if(hadDetailsExpanded&&vh>0&&(rect.top<0||rect.bottom>vh)){
-        element.scrollIntoView?.({behavior,block:'center'});
+        el.scrollIntoView?.({behavior,block:'center'});
+      }
+      return;
+    }
+    const topThreshold=stickyBottom>0?stickyBottom+8:8;
+    const bottomThreshold=vh>0?vh-16:0;
+    const driftedAbove=rect.top<topThreshold;
+    const driftedBelow=vh>0&&rect.bottom>bottomThreshold;
+    if(!driftedAbove&&!driftedBelow)return;
+    el.scrollIntoView?.({block:'center',behavior:'instant'});
+    const settledRect=el.getBoundingClientRect?.();
+    const clampTop=stickyBottom>0?stickyBottom+12:0;
+    if(clampTop>0&&settledRect&&settledRect.height>0&&settledRect.top<clampTop){
+      if(typeof window.scrollBy==='function'){
+        window.scrollBy({top:settledRect.top-clampTop,behavior:'instant'});
       }
     }
   };
+
+  const checkAndReanchor=({initialVerify=false}={})=>{
+    if(isStale()){
+      cleanup();
+      return;
+    }
+    if(reanchoring)return;
+    reanchoring=true;
+    try{
+      const {el}=resolveLiveTarget({initialVerify});
+      if(el)reanchorElement(el,{initialVerify});
+    }finally{
+      reanchoring=false;
+    }
+  };
+
+  const scheduleReanchor=()=>{
+    if(isStale()||rafScheduled)return;
+    if(typeof requestAnimationFrame==='function'){
+      rafScheduled=true;
+      requestAnimationFrame(()=>{
+        rafScheduled=false;
+        checkAndReanchor({initialVerify:false});
+      });
+    }else{
+      checkAndReanchor({initialVerify:false});
+    }
+  };
+
+  currentEl.scrollIntoView?.({behavior,block:'center'});
   if(typeof requestAnimationFrame==='function'){
     requestAnimationFrame(()=>{
-      if(!element||element.isConnected===false)return;
-      requestAnimationFrame(verify);
+      if(isStale())return;
+      requestAnimationFrame(()=>checkAndReanchor({initialVerify:true}));
     });
   }else{
-    verify();
+    checkAndReanchor({initialVerify:true});
   }
+
+  if(typeof window.addEventListener==='function'){
+    window.addEventListener('wheel',onUserScrollIntent,{capture:true,passive:true});
+    window.addEventListener('touchstart',onUserScrollIntent,{capture:true,passive:true});
+    window.addEventListener('pointerdown',onUserScrollIntent,{capture:true,passive:true});
+    window.addEventListener('keydown',onUserKeyIntent,{capture:true,passive:true});
+  }
+
+  if(typeof ResizeObserver==='function'){
+    const resizeTargets=[];
+    const addResizeTarget=node=>{
+      if(node&&typeof node==='object'&&!resizeTargets.includes(node))resizeTargets.push(node);
+    };
+    addResizeTarget(document.querySelector?.('#shellPanel'));
+    addResizeTarget(observeRoot);
+    addResizeTarget(document.body);
+    addResizeTarget(document.documentElement);
+    if(resizeTargets.length){
+      try{
+        resizeObserver=new ResizeObserver(()=>scheduleReanchor());
+        for(const node of resizeTargets){
+          try{resizeObserver.observe(node);}catch(_){}
+        }
+      }catch(_){
+        resizeObserver=null;
+      }
+    }
+  }
+
+  if(typeof MutationObserver==='function'&&typeof resolveElement==='function'){
+    const mutationTarget=observeRoot||document.querySelector?.('#shellPanel')||document.body;
+    if(mutationTarget&&typeof mutationTarget==='object'){
+      try{
+        mutationObserver=new MutationObserver(()=>{
+          if(isStale()){cleanup();return;}
+          if(!currentEl||currentEl.isConnected===false){
+            scheduleReanchor();
+          }else if(highlight){
+            const highlightHost=resolveSearchHighlightTarget(currentEl);
+            if(typeof highlightHost?.classList?.contains==='function'&&!highlightHost.classList.contains('is-search-target')){
+              scheduleReanchor();
+            }
+          }
+        });
+        mutationObserver.observe(mutationTarget,{childList:true,subtree:true});
+      }catch(_){
+        mutationObserver=null;
+      }
+    }
+  }
+
+  if(Array.isArray(checkpointsMs)){
+    for(const delay of checkpointsMs){
+      const ms=Number(delay);
+      if(!Number.isFinite(ms)||ms<=0||ms>=anchorDurationMs)continue;
+      const timer=setTimeout(()=>checkAndReanchor({initialVerify:false}),ms);
+      timer?.unref?.();
+      timers.push(timer);
+    }
+  }
+  const endMs=Number(anchorDurationMs);
+  if(Number.isFinite(endMs)&&endMs>0){
+    const endTimer=setTimeout(cleanup,endMs);
+    endTimer?.unref?.();
+    timers.push(endTimer);
+  }
+  return cleanup;
 }
 window.CompanionSearchScrollSettle=settleAndScrollTarget;
-function applySearchHighlight(element){
-  if(!element)return;
-  const target=element.closest?.('.wb-field, .wb-row, .host-options-row, .self-relationship-field, .self-contact-switch, .self-affect-settings, .soul-slider-card, .soul-subbox, .soul-lock-toggle, .ap-switch-row, .maint-efficiency-panel, .perception-field, .native-perception-field, .ct-src-row, .ct-field, .ct-quota, .ct-purpose, .state-field, .state-edit-field, .setup-model-field, .setup-model-default-editor, .model-fncard, .model-rrow, .native-extension-field, .all-feature-row, label')||element;
-  if(!target?.classList)return;
-  target.classList.remove('is-search-target');
-  void target.offsetWidth;
-  target.classList.add('is-search-target');
-  const timer=setTimeout(()=>target.classList?.remove?.('is-search-target'),2400);
-  timer?.unref?.();
-}
+window.CompanionSearchScrollAnchorCancel=cancelActiveSearchScrollAnchor;
 window.CompanionSearchHighlight=applySearchHighlight;
 window.CompanionSettingJump=entry=>openSearchSetting({entry});
 function showSimplePrivateSearchBanner(tab){
@@ -8833,7 +9052,7 @@ const CompanionSearchPenetrator={
   },
 };
 window.CompanionSearchPenetrator=CompanionSearchPenetrator;
-function focusTokenTaskElement(element,{highlight=false,scopeHost=null,fieldName='',preferredGroup='',skipHiddenCheck=false}={}){
+function focusTokenTaskElement(element,{highlight=false,scopeHost=null,fieldName='',preferredGroup='',skipHiddenCheck=false,resolveElement=null}={}){
   if(!element)return false;
   const hadDetailsExpanded=expandAncestorDetails(element);
   if(!skipHiddenCheck&&element.closest?.('[hidden]')){
@@ -8843,13 +9062,22 @@ function focusTokenTaskElement(element,{highlight=false,scopeHost=null,fieldName
   const reduced=Boolean(state.reduceMotion||document.body?.classList?.contains('reduce-motion')
     ||window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches
     ||['low','off'].includes(document.documentElement?.dataset?.motion));
-  settleAndScrollTarget(element,{reduced,hadDetailsExpanded});
+  const fallbackResolver=typeof resolveElement==='function'
+    ?resolveElement
+    :(fieldName?()=>matchSearchField(scopeHost||document,fieldName):null);
+  if(highlight)applySearchHighlight(element);
+  settleAndScrollTarget(element,{
+    reduced,
+    hadDetailsExpanded,
+    resolveElement:fallbackResolver,
+    highlight:Boolean(highlight),
+    observeRoot:scopeHost,
+  });
   if(element.matches?.('button,input,select,textarea,a'))element.focus?.({preventScroll:true});
   else if(typeof element.focus==='function'){
     if(!element.hasAttribute?.('tabindex'))element.tabIndex=-1;
     element.focus({preventScroll:true});
   }
-  if(highlight)applySearchHighlight(element);
   return true;
 }
 const SEARCH_EXTENDED_FIELD_SELECTOR='[data-self-relationship-field],[data-self-contact-field],[data-self-affect-field],[data-soul-slider],[data-native-field],[data-perception-field],[data-field],[data-state-field],[data-guard-field],[data-balance-field],[data-hw-perception-field],[data-output-native-field],[data-output-scene-field],[data-native-wake-field],[data-qw-field],[data-qw-aw-field],[data-tuning-field],[data-model-field],[data-tts-field],[data-img-config-field],[data-laya-field],[data-laya-decision],[data-calendar-field],[data-profile-field]';
@@ -8974,7 +9202,20 @@ function waitAndFocusTarget(spec,jump,attempt=0){
         ?CompanionSearchPenetrator.revealElement(directNode,{scopeHost,fieldName:spec.targetField||spec.field||'',preferredGroup:spec.group||'',highlight:Boolean(spec.highlight)})
         :{redirectedToParent:false};
       if(!focusResult.redirectedToParent){
-        focusTokenTaskElement(directNode,{highlight:Boolean(spec.highlight),scopeHost,fieldName:spec.targetField||spec.field||'',preferredGroup:spec.group||''});
+        const resolveSelectorNode=()=>{
+          const liveHost=spec.root?document.querySelector(spec.root):host;
+          if(!liveHost)return null;
+          const liveScope=(safeGroup&&typeof liveHost.querySelector==='function'&&liveHost.querySelector(`[data-config-host="${safeGroup}"]`))||liveHost;
+          return queryPrioritySelector(liveScope,spec.selector,{allowFallback:false})
+            ||queryPrioritySelector(liveScope,spec.selector,{allowFallback:true});
+        };
+        focusTokenTaskElement(directNode,{
+          highlight:Boolean(spec.highlight),
+          scopeHost,
+          fieldName:spec.targetField||spec.field||'',
+          preferredGroup:spec.group||'',
+          resolveElement:resolveSelectorNode,
+        });
         const matchedTargetField=spec.targetField&&(
           directNode.dataset?.balanceField===spec.targetField
           ||directNode.dataset?.imgConfigField===spec.targetField
@@ -9003,7 +9244,19 @@ function waitAndFocusTarget(spec,jump,attempt=0){
       ?CompanionSearchPenetrator.revealElement(field,{scopeHost,fieldName:spec.targetField||spec.field||'',preferredGroup:spec.group||'',highlight:Boolean(spec.highlight)})
       :{redirectedToParent:false};
     if(!redirected.redirectedToParent){
-      focusTokenTaskElement(field,{highlight:Boolean(spec.highlight),scopeHost,fieldName:spec.targetField||spec.field||'',preferredGroup:spec.group||''});
+      const resolveFieldNode=()=>{
+        const liveHost=spec.root?document.querySelector(spec.root):host;
+        if(!liveHost)return null;
+        const liveScope=(safeGroup&&typeof liveHost.querySelector==='function'&&liveHost.querySelector(`[data-config-host="${safeGroup}"]`))||liveHost;
+        return matchSearchField(liveScope,spec.field,spec.fieldAttr);
+      };
+      focusTokenTaskElement(field,{
+        highlight:Boolean(spec.highlight),
+        scopeHost,
+        fieldName:spec.targetField||spec.field||'',
+        preferredGroup:spec.group||'',
+        resolveElement:resolveFieldNode,
+      });
       if(spec.hostConfigHint)toast(spec.hostConfigHint);
     }
     return;

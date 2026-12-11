@@ -18,6 +18,22 @@ function createJumpHarness({
   const scrollByCalls = [];
   const rafQueue = [];
   const domBySelector = new Map();
+  const windowListeners = new Map();
+  const resizeObservers = [];
+  const mutationObservers = [];
+
+  const addWindowListener = (type, fn) => {
+    if (!windowListeners.has(type)) windowListeners.set(type, new Set());
+    windowListeners.get(type).add(fn);
+  };
+  const removeWindowListener = (type, fn) => {
+    windowListeners.get(type)?.delete(fn);
+  };
+  const dispatchWindowEvent = (type, ev = {}) => {
+    const set = windowListeners.get(type);
+    if (!set) return;
+    for (const fn of [...set]) fn({ type, ...ev });
+  };
 
   const document = {
     hidden: false,
@@ -43,8 +59,9 @@ function createJumpHarness({
     history: { replaceState() {}, pushState() {} },
     innerHeight: 844,
     innerWidth: 390,
-    addEventListener() {},
-    removeEventListener() {},
+    addEventListener: addWindowListener,
+    removeEventListener: removeWindowListener,
+    dispatchEvent: dispatchWindowEvent,
     scrollTo() {},
     scrollBy(opts) { scrollByCalls.push(opts); },
     getComputedStyle: () => ({
@@ -100,7 +117,19 @@ function createJumpHarness({
     CSS: { escape: s => String(s).replace(/["\\]/g, "\\$&") },
     Event: class { constructor(type) { this.type = type; } },
     CustomEvent: class { constructor(type, opts) { this.type = type; this.detail = opts?.detail; } },
-    MutationObserver: class { observe() {} disconnect() {} },
+    ResizeObserver: class {
+      constructor(cb) { this.cb = cb; this.observed = new Set(); this.disconnected = false; resizeObservers.push(this); }
+      observe(node) { if (!this.disconnected) this.observed.add(node); }
+      unobserve(node) { this.observed.delete(node); }
+      disconnect() { this.disconnected = true; this.observed.clear(); }
+      trigger(entries = []) { if (!this.disconnected) this.cb(entries, this); }
+    },
+    MutationObserver: class {
+      constructor(cb) { this.cb = cb; this.observed = new Set(); this.disconnected = false; mutationObservers.push(this); }
+      observe(node) { if (!this.disconnected) this.observed.add(node); }
+      disconnect() { this.disconnected = true; this.observed.clear(); }
+      trigger(records = []) { if (!this.disconnected) this.cb(records, this); }
+    },
     WeakMap, WeakSet, URLSearchParams, RegExp, Intl, Math, Date, JSON, Object, Array, Map, Set, Number, String, Boolean, Promise,
   });
   ctx.window = windowObj;
@@ -136,6 +165,10 @@ function createJumpHarness({
     toasts,
     scrollByCalls,
     domBySelector,
+    resizeObservers,
+    mutationObservers,
+    windowListeners,
+    dispatchWindowEvent,
     flushRaf() {
       const pending = rafQueue.splice(0, rafQueue.length);
       pending.forEach(cb => cb());
@@ -548,4 +581,184 @@ test("PC-S6 Comma-separated selector priority order & async child-field waiting 
   await new Promise(resolve => setTimeout(resolve, 140));
   assert.equal(ancestorSec.scrolled, 1, "must fall back to #fallbackSection in priority order on final attempt");
   assert.equal(missingHost.scrolled, 0, "must prefer #fallbackSection over trailing #missingHost");
+});
+
+test("PC-S7 Post-jump CLS layout-shift & async DOM re-render anchor re-centers, restores highlight, and yields immediately to user interaction", async () => {
+  const h = createJumpHarness({ stickyTopPx: 58, railRect: { top: 0, bottom: 58, height: 58, width: 390 } });
+
+  // Helper building a mutable DOM target whose viewport rect simulates real scrolling & CLS drift.
+  const makeLiveTarget = (id, { initialTop = 260, height = 56, detailsParent = null, highlightHost = null } = {}) => {
+    const classes = new Set();
+    let currentTop = initialTop;
+    const scrollCalls = [];
+    const node = {
+      id,
+      isConnected: true,
+      tagName: "INPUT",
+      offsetWidth: 160,
+      parentElement: detailsParent,
+      scrollCalls,
+      focused: false,
+      classList: {
+        add(c) { classes.add(c); },
+        remove(c) { classes.delete(c); },
+        contains(c) { return classes.has(c); },
+      },
+      matches: () => true,
+      closest(sel) {
+        if (sel === "details") return detailsParent;
+        if (sel === "[hidden]") return null;
+        if (sel.includes("label") || sel.includes(".host-options-row")) return highlightHost || node;
+        return null;
+      },
+      focus() { node.focused = true; },
+      scrollIntoView(opts) {
+        scrollCalls.push(opts || {});
+        // Center into viewport (844px tall) -> ~394px, or simulate sticky overlap when requested
+        currentTop = node._postScrollTop !== undefined ? node._postScrollTop : 360;
+      },
+      getBoundingClientRect() {
+        return { top: currentTop, bottom: currentTop + height, height, width: 340 };
+      },
+      shiftBy(deltaPx) { currentTop += deltaPx; },
+      setTop(y) { currentTop = y; },
+    };
+    return node;
+  };
+
+  // (a) Async sibling layout expansion (+3000px) pushes target off-screen -> ResizeObserver re-anchors into viewport & clamps sticky header!
+  const emojiRow = makeLiveTarget("emojiAllowPrivate", { initialTop: 320 });
+  const pokeHost = {
+    id: "pokePolicyWorkspace",
+    isConnected: true,
+    matches: sel => sel === "#pokePolicyWorkspace",
+    querySelector: sel => (sel === '#qqEmojiReactPolicySection [data-wb-field="allow_private"]' ? emojiRow : null),
+    querySelectorAll: () => [],
+  };
+  h.domBySelector.set("#pokePolicyWorkspace", pokeHost);
+  h.scrollByCalls.length = 0;
+
+  h.run(`waitAndFocusTarget({
+    root: "#pokePolicyWorkspace",
+    selector: '#qqEmojiReactPolicySection [data-wb-field="allow_private"]',
+    highlight: true,
+    maxAttempts: 4,
+  }, tokenTaskSettingsJump)`);
+
+  assert.equal(emojiRow.scrollCalls.length, 1, "initial jump must scroll once");
+  assert.equal(emojiRow.classList.contains("is-search-target"), true);
+
+  // Simulate async sibling cards above expanding docH by +3000px!
+  emojiRow.shiftBy(3000);
+  assert.ok(emojiRow.getBoundingClientRect().top > 3000, "target should have drifted far below viewport");
+  const activeRo = h.resizeObservers.find(ro => !ro.disconnected);
+  assert.ok(activeRo, "must attach an active ResizeObserver during stability window");
+  // Simulate scrollIntoView landing slightly clipped at y=40 (< stickyBottom 74 + 12 = 86) to verify sticky clamp
+  emojiRow._postScrollTop = 40;
+  activeRo.trigger();
+
+  assert.equal(emojiRow.scrollCalls.length, 2, "CLS expansion must trigger instant re-anchor scroll");
+  assert.equal(emojiRow.scrollCalls[1].behavior, "instant");
+  assert.equal(emojiRow.scrollCalls[1].block, "center");
+  assert.equal(h.scrollByCalls.length, 1, "must clamp below stickyBottom + 12 after re-anchor");
+  assert.equal(h.scrollByCalls[0].top, 40 - (74 + 12));
+  assert.equal(h.scrollByCalls[0].behavior, "instant");
+
+  // (b) Async DOM replacement detaches original node (image-materials-page.js innerHTML replace) ->
+  //     re-queries priority selector, re-opens ancestor <details>, restores .is-search-target, and re-anchors!
+  const oldLabelClasses = new Set();
+  const oldLabel = {
+    tagName: "LABEL",
+    offsetWidth: 200,
+    classList: {
+      add(c) { oldLabelClasses.add(c); },
+      remove(c) { oldLabelClasses.delete(c); },
+      contains(c) { return oldLabelClasses.has(c); },
+    },
+  };
+  const oldInput = makeLiveTarget("retentionOld", { initialTop: 340, highlightHost: oldLabel });
+
+  const freshDetails = {
+    tagName: "DETAILS",
+    open: false,
+    dataset: { wbGroup: "album_retention" },
+    parentElement: null,
+    closest(sel) { return sel === "details" ? this : null; },
+    getAttribute: () => "album_retention",
+  };
+  const freshLabelClasses = new Set();
+  const freshLabel = {
+    tagName: "LABEL",
+    offsetWidth: 200,
+    classList: {
+      add(c) { freshLabelClasses.add(c); },
+      remove(c) { freshLabelClasses.delete(c); },
+      contains(c) { return freshLabelClasses.has(c); },
+    },
+  };
+  const freshInput = makeLiveTarget("retentionFresh", { initialTop: 2851, detailsParent: freshDetails, highlightHost: freshLabel });
+  let liveRetentionNode = oldInput;
+  const matHost = {
+    id: "imageMaterialsWorkspace",
+    isConnected: true,
+    matches: sel => sel === "#imageMaterialsWorkspace",
+    querySelector: sel => (sel === '[data-im-retention-field="retention_days"]' ? liveRetentionNode : null),
+    querySelectorAll: () => [],
+  };
+  h.domBySelector.set("#imageMaterialsWorkspace", matHost);
+
+  h.run(`tokenTaskSettingsJump += 1; waitAndFocusTarget({
+    root: "#imageMaterialsWorkspace",
+    selector: '[data-im-retention-field="retention_days"]',
+    highlight: true,
+    maxAttempts: 4,
+  }, tokenTaskSettingsJump)`);
+
+  assert.equal(oldInput.scrollCalls.length, 1);
+  assert.equal(oldLabel.classList.contains("is-search-target"), true);
+
+  // Simulate async innerHTML re-render: old node detached, fresh node rendered off-screen at y=2851px inside collapsed <details>!
+  oldInput.isConnected = false;
+  liveRetentionNode = freshInput;
+  const activeMo = h.mutationObservers.find(mo => !mo.disconnected);
+  assert.ok(activeMo, "must attach active MutationObserver when resolveElement is provided");
+  activeMo.trigger();
+
+  assert.equal(freshDetails.open, true, "re-rendered target must reopen collapsed ancestor <details>");
+  assert.equal(freshLabel.classList.contains("is-search-target"), true, "re-rendered target must restore .is-search-target highlight");
+  assert.equal(freshInput.scrollCalls.length, 1, "re-rendered off-screen target must be re-anchored into viewport");
+  assert.equal(freshInput.scrollCalls[0].behavior, "instant");
+  assert.ok(freshInput.getBoundingClientRect().top >= 86 && freshInput.getBoundingClientRect().bottom <= 844 - 16,
+    "re-anchored target must sit cleanly inside comfortable viewport zone");
+
+  // (c) User interaction (wheel / touchstart / pointerdown / navigation keydown) MUST immediately cancel anchor!
+  for (const [label, eventType, eventPayload] of [
+    ["wheel", "wheel", { deltaY: 120 }],
+    ["touchstart", "touchstart", {}],
+    ["pointerdown", "pointerdown", {}],
+    ["ArrowDown keydown", "keydown", { key: "ArrowDown", code: "ArrowDown" }],
+  ]) {
+    const cancelTarget = makeLiveTarget(`cancel_${eventType}`, { initialTop: 320 });
+    h.run("window.CompanionSearchScrollSettle")(cancelTarget, {
+      highlight: true,
+      anchorDurationMs: 1800,
+      checkpointsMs: [40, 120],
+    });
+    assert.equal(cancelTarget.scrollCalls.length, 1, `(${label}) initial scroll runs`);
+    const roForCancel = h.resizeObservers[h.resizeObservers.length - 1];
+    assert.equal(roForCancel.disconnected, false, `(${label}) observer starts connected`);
+
+    // First real user interaction cancels immediately!
+    h.dispatchWindowEvent(eventType, eventPayload);
+    assert.equal(roForCancel.disconnected, true, `(${label}) must immediately disconnect ResizeObserver`);
+
+    // Subsequent layout expansion (+2500px) & checkpoint wait MUST NOT fight the user!
+    cancelTarget.shiftBy(2500);
+    roForCancel.trigger();
+    await new Promise(resolve => setTimeout(resolve, 65));
+    assert.equal(cancelTarget.scrollCalls.length, 1, `(${label}) must NEVER scroll again after user interaction`);
+  }
+
+  // Cleanup any active anchor so timers never linger
+  h.run("window.CompanionSearchScrollAnchorCancel()");
 });
