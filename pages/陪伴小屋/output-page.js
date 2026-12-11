@@ -30,6 +30,7 @@ window.CompanionOutputPage=(()=>{
     generated_album_export_too_large:"选中的图片总大小超过导出上限，请少选几张。",
     generated_album_folder_unavailable:"产出图库目录当前不可用。",
     generated_album_open_failed:"无法打开产出图库目录，请检查运行环境权限。",
+    generated_album_copy_preview_stale:"图库副本已变化，请重新预览后再回收。",
     generated_image_missing:"选中的图片已经不在图库中，请刷新后重试。",
     photo_reference_disabled:"参考图功能当前关闭，请先在「参考图与衣柜」里开启。",
     reference_roles_invalid:"请至少选择一个参考用途。",
@@ -448,6 +449,7 @@ window.CompanionOutputPage=(()=>{
       const selectionActions = albumItems.length ? `
         <button type="button" class="button small primary" data-output-native-action="album-export"${selected&&!albumBusy ? "" : " disabled"}>${albumBusy==="export" ? "正在导出…" : "导出选中"}</button>
         <button type="button" class="button small" data-output-native-action="album-reference"${selected===1&&!albumBusy ? "" : " disabled"}>加入参考图</button>
+        <button type="button" class="button small" data-output-native-action="album-cleanup-copies"${selected&&!albumBusy ? "" : " disabled"}>${albumBusy==="cleanup" ? "正在处理…" : "回收选中副本"}</button>
         <button type="button" class="button small danger" data-output-native-action="album-hide"${selected&&!albumBusy ? "" : " disabled"}>${albumBusy==="hide" ? "正在隐藏…" : "隐藏选中"}</button>` : "";
       body += `<div class="output-album-toolbar">${selection}<div class="output-album-actions">${selectionActions}
         <button type="button" class="button small" data-output-native-action="album-open-folder"${albumBusy ? " disabled" : ""}>${albumBusy==="folder" ? "正在打开…" : "打开图库目录"}</button>
@@ -927,6 +929,56 @@ window.CompanionOutputPage=(()=>{
       albumNotice=`已在图库隐藏 ${count} 张图片。${albumError?`部分隐藏未确认。${albumError}`:""}`;
       updatePreviewFromAlbum();
     }catch(error){if(live(id)){albumError=ERRORS[error?.code]||ERRORS[error?.message]||error?.message||"隐藏失败";albumNotice=albumError;}}
+    finally{if(live(id)){albumBusy="";renderAlbum();}}
+  }
+  async function cleanupAlbumCopies(){
+    if(albumBusy||!visibleSelectedIds().length)return;
+    const id=ticket;
+    albumBusy="cleanup";albumNotice="正在检查选中的图库副本…";albumError="";renderAlbum();
+    try{
+      const groups=[...selectedAlbumGroups()];
+      const previews=[];
+      let count=0,bytes=0;
+      for(const [endpoint,imageIds] of groups){
+        const preview=await product().request("POST",endpoint+"/copies/preview",{image_ids:imageIds});
+        if(!live(id))return;
+        if(preview.remove_count===0)continue;
+        if(!preview.confirmation_token)throw new Error("图库副本预览不完整，请重试。");
+        previews.push({endpoint,imageIds,token:preview.confirmation_token});
+        count+=preview.remove_count;
+        bytes+=preview.remove_bytes;
+      }
+      if(!count){albumNotice="选中的图片没有可回收的原样副本。";return;}
+      albumNotice="";renderAlbum();
+      const confirmed=await window.CompanionConfirm?.({title:"回收选中的图库副本",
+        message:`将删除 ${count} 个与原图内容一致的本机副本（约 ${formatBytes(bytes)}）。之后可通过「同步副本并打开」重新生成。`,
+        confirmText:"回收副本",cancelText:"取消",danger:true});
+      if(!live(id))return;
+      if(confirmed==null)throw new Error("图库副本回收需要确认，当前确认框不可用。");
+      if(confirmed!==true)return;
+      if(JSON.stringify([...selectedAlbumGroups()])!==JSON.stringify(groups)){
+        albumNotice="图片选择已变化，请重新预览。";return;
+      }
+      albumNotice="正在回收图库副本…";renderAlbum();
+      let removed=0,removedBytes=0;
+      const errors=[];
+      for(const {endpoint,imageIds,token} of previews){
+        try{
+          const result=await product().request("POST",endpoint+"/copies/cleanup",{
+            image_ids:imageIds,confirmation_token:token,
+          });
+          removed+=result.removed_count;
+          removedBytes+=result.removed_bytes;
+        }catch(error){errors.push(ERRORS[error?.code]||error?.message||"回收失败");}
+        if(!live(id))return;
+      }
+      albumError=errors.join("；");
+      albumNotice=`已回收 ${removed} 个图库副本（${formatBytes(removedBytes)||"0 B"}）。`
+        +(count>removed?`另有 ${count-removed} 个副本暂未回收。`:"")
+        +albumError;
+    }catch(error){
+      if(live(id)){albumError=ERRORS[error?.code]||error?.message||"回收失败";albumNotice=albumError;}
+    }
     finally{if(live(id)){albumBusy="";renderAlbum();}}
   }
   async function openAlbumFolder(sync=false){
@@ -1877,6 +1929,7 @@ window.CompanionOutputPage=(()=>{
     if(action==="album-refresh"){void loadAlbum(false);return;}
     if(action==="album-export"){void exportAlbum();return;}
     if(action==="album-hide"){void hideAlbum();return;}
+    if(action==="album-cleanup-copies"){void cleanupAlbumCopies();return;}
     if(action==="album-reference"){openAlbumReference();return;}
     if(action==="album-reference-close"){closeAlbumReference();return;}
     if(action==="album-reference-save"){void saveAlbumReference();return;}

@@ -10,14 +10,17 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
 import re
+import secrets
+import stat
 import tempfile
 from threading import Lock
 
-from .fs_paths import atomic_write_bytes, path_stat
+from .fs_paths import atomic_write_bytes, fs_path, path_stat
 from .image_payloads import image_extension
 
 
@@ -26,6 +29,7 @@ ALBUM_HIDDEN_KEY_PREFIX = "image.album.hidden.v1:"
 _SAFE_ROLE_SLUG_RE = re.compile(r"^[a-z0-9](?:[a-z0-9._-]{0,62}[a-z0-9])?$")
 _SHORT_ID_SUFFIX_RE = re.compile(r"-([0-9a-f]{12})$")
 _ALBUM_SYNC_LOCK = Lock()
+_ALBUM_COPY_CONFIRMATION_KEY = secrets.token_bytes(32)
 _WINDOWS_RESERVED_NAMES = frozenset({
     "con", "prn", "aux", "nul",
     *(f"com{index}" for index in range(1, 10)),
@@ -266,3 +270,100 @@ def sync_generated_album_folder(
         "synced_count": synced_count,
         "total_count": total_count,
     }
+
+
+def _is_reparse_point(info: os.stat_result) -> bool:
+    return bool(getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _directory_identity(path: Path) -> tuple[int, int] | None:
+    try:
+        info = os.lstat(fs_path(path))
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISDIR(info.st_mode) or _is_reparse_point(info) or not info.st_ino:
+        raise ValueError("the album directory must be a regular directory")
+    return info.st_dev, info.st_ino
+
+
+def _copy_identity(info: os.stat_result) -> tuple[int, int, int, int] | None:
+    if not stat.S_ISREG(info.st_mode) or _is_reparse_point(info) or info.st_nlink != 1 or not info.st_ino:
+        return None
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
+def _unchanged_copy(path: Path, size: int, digest: str) -> tuple[int, ...] | None:
+    target = fs_path(path)
+    try:
+        before = os.lstat(target)
+        identity = _copy_identity(before)
+        if identity is None or before.st_size != size:
+            return None
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        with os.fdopen(os.open(target, flags), "rb") as stream:
+            if _copy_identity(os.fstat(stream.fileno())) != identity:
+                return None
+            if hashlib.sha256(stream.read(size + 1)).hexdigest() != digest:
+                return None
+            if _copy_identity(os.fstat(stream.fileno())) != identity:
+                return None
+        after = os.lstat(target)
+    except OSError:
+        return None
+    if _copy_identity(after) != identity or after.st_ctime_ns != before.st_ctime_ns:
+        return None
+    return (*identity, after.st_ctime_ns)
+
+
+def cleanup_generated_album_copies(
+    data_root: Path, entries, *, role_id: str, owner: str, scope_key: str,
+    confirmation_token: str | None = None,
+) -> dict | None:
+    """Preview or remove exact, unedited materializations of authorized album entries."""
+    if not role_id or not owner:
+        raise ValueError("album copy cleanup requires a role and owner")
+    expected = {}
+    for entry in entries:
+        content = entry.content
+        filename = album_filename(entry.image_id, entry.created_at, entry.action, content,
+                                  mime_type=entry.descriptor.mime_type)
+        expected[filename] = (len(content), hashlib.sha256(content).hexdigest())
+
+    with _ALBUM_SYNC_LOCK:
+        directory = role_album_dir(data_root, role_id, owner=owner)
+        folder_identity = _directory_identity(directory)
+        candidates = {}
+        if folder_identity is not None:
+            for filename, (size, digest) in expected.items():
+                identity = _unchanged_copy(directory / filename, size, digest)
+                if identity is not None:
+                    candidates[filename] = (identity, digest)
+        evidence = json.dumps([scope_key, str(directory), folder_identity, candidates], sort_keys=True)
+        token = hmac.digest(_ALBUM_COPY_CONFIRMATION_KEY, evidence.encode("utf-8"), "sha256").hex()
+        if confirmation_token is None:
+            return {
+                "confirmation_token": token if candidates else None,
+                "remove_count": len(candidates),
+                "remove_bytes": sum(expected[name][0] for name in candidates),
+            }
+        if not candidates or not hmac.compare_digest(confirmation_token, token):
+            return None
+
+        removed_count = 0
+        removed_bytes = 0
+        for filename, (identity, digest) in candidates.items():
+            path = directory / filename
+            size = expected[filename][0]
+            try:
+                if (role_album_dir(data_root, role_id, owner=owner) != directory
+                        or _directory_identity(directory) != folder_identity):
+                    break
+                if _unchanged_copy(path, size, digest) != identity:
+                    continue
+                os.unlink(fs_path(path))
+            except (OSError, ValueError):
+                continue
+            removed_count += 1
+            removed_bytes += size
+        return {"removed_count": removed_count, "removed_bytes": removed_bytes,
+                "missed_count": len(candidates) - removed_count}

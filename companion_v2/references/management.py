@@ -61,8 +61,8 @@ from companion_v2.references.wardrobe import (
     seed_starter_wardrobe,
 )
 from companion_v2.storage.generated_album import (
-    ALBUM_HIDDEN_KEY_PREFIX, album_filename, hidden_album_ids, prepare_album_folder,
-    sync_generated_album_folder,
+    ALBUM_HIDDEN_KEY_PREFIX, album_filename, cleanup_generated_album_copies,
+    hidden_album_ids, prepare_album_folder, sync_generated_album_folder,
 )
 from companion_v2.storage.local_folder import FolderOpenResult, clean_windows_path, open_local_folder
 from companion_v2.storage.runtime import StorageRuntime
@@ -728,6 +728,36 @@ class ReferenceMaterialManagement:
                 pass
         hidden = self._hide_album_ids(context, identifiers)
         return {"hidden": len(identifiers), "hidden_total": len(hidden)}
+
+    def album_copy_cleanup(self, operator, context, *, at, image_ids, confirmation_token=None):
+        identifiers = self._album_selection(image_ids)
+        owner = self._admit(operator, context, at)
+        if confirmation_token is not None and (
+            type(confirmation_token) is not str or not _HEX64_RE.fullmatch(confirmation_token)
+        ):
+            raise TaskError("generated_album_copy_preview_stale", "preview the album copies before removing them")
+        scope_key = digest([context.key, operator.principal, operator.binding_id,
+                            operator.binding_revision, sorted(identifiers)])
+
+        def entries():
+            for image_id in identifiers:
+                item = self._resolve_album_item(owner, context, at, image_id)
+                if item.image_id != image_id or not item.content:
+                    raise TaskError("generated_image_missing", "the selected album image is unavailable")
+                yield item
+
+        try:
+            result = cleanup_generated_album_copies(
+                Path(self.runtime.data_root), entries(), role_id=context.role_binding.role.subject_id,
+                owner=owner, scope_key=scope_key, confirmation_token=confirmation_token,
+            )
+        except TaskError:
+            raise
+        except (OSError, ValueError) as error:
+            raise TaskError("generated_album_folder_unavailable", "the generated album folder could not be read") from error
+        if result is None:
+            raise TaskError("generated_album_copy_preview_stale", "the album copies changed since they were previewed")
+        return result
 
     def _iter_album_items(self, context, at, *, owner=None):
         hidden = self._hidden_album_ids(context)
