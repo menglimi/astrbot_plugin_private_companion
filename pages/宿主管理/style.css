@@ -427,9 +427,17 @@ dialog::backdrop { background: var(--backdrop); }
 .binding-filter input { accent-color: var(--accent); }
 .account-binding-list { display: grid; gap: 12px; margin-top: 10px; }
 .account-binding-card { min-width: 0; padding: 12px; border: 1px solid var(--line-strong); border-radius: var(--r-md, 12px); background: var(--surface); }
+.account-binding-card[data-excluded="true"] { border-style: dashed; opacity: .72; background: var(--surface-muted); }
 .account-binding-heading { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: 8px; }
+.account-binding-title { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
 .account-binding-heading strong { min-width: 0; overflow-wrap: anywhere; }
 .account-binding-heading small { color: var(--muted); font-size: var(--fs-micro); overflow-wrap: anywhere; }
+.account-binding-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; justify-content: flex-end; }
+.account-connection-badge { display: inline-flex; align-items: center; padding: 2px 8px; border: 1px solid var(--line); border-radius: var(--r-pill, 999px); background: var(--surface-muted); color: var(--muted); font-size: var(--fs-micro); line-height: 1.4; white-space: nowrap; }
+.account-connection-badge[data-state="online"] { border-color: color-mix(in srgb, var(--green) 34%, var(--line)); background: var(--green-soft); color: var(--green); }
+.account-connection-badge[data-state="waiting"] { border-color: color-mix(in srgb, var(--amber) 36%, var(--line)); background: var(--amber-soft); color: var(--amber); }
+.account-connection-badge[data-state="error"] { border-color: color-mix(in srgb, var(--danger) 34%, var(--line)); background: var(--danger-soft); color: var(--danger); }
+.account-connection-badge[data-state="excluded"] { border-style: dashed; background: var(--surface); color: var(--muted); }
 .account-role-list { display: grid; gap: 9px; margin-top: 10px; padding-left: 12px; border-left: 2px solid var(--line); }
 .role-binding-card { min-width: 0; padding: 10px; border: 1px solid var(--line); border-radius: var(--r-sm, 8px); background: var(--surface-muted); }
 .role-binding-heading { display: flex; min-width: 0; align-items: center; gap: 8px; }
