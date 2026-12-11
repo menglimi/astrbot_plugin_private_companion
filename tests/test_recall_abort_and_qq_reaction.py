@@ -26,7 +26,7 @@ from astrbot_host.core_reply import (
     restore_core_reply_event,
     unregister_active_core_reply,
 )
-from astrbot_host.core_reply_turn_gate import _is_recall_aborted
+from astrbot_host.core_reply_turn_gate import _is_turn_discarded
 from astrbot_host.qq_emoji_react import (
     QQEmojiReactTool,
     TOOL_NAME as QQ_EMOJI_REACT_TOOL_NAME,
@@ -308,7 +308,7 @@ class ActiveRecallAbortRegistryTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(event.get_extra("agent_stop_requested"))
         self.assertTrue(event.is_stopped())
         self.assertTrue(event.get_extra(CORE_REPLY_CONTEXT_EXTRA)["recall_aborted"])
-        self.assertTrue(_is_recall_aborted(event))
+        self.assertTrue(_is_turn_discarded(event))
         self.assertEqual(runner.stop_called, 1)
         self.assertEqual(hook_calls, ["callback"])
         self.assertEqual(event.get_result().chain, [])
@@ -604,9 +604,9 @@ class NegativeOneBotMessageIdAndReactionToolTests(unittest.IsolatedAsyncioTestCa
     async def asyncTearDown(self):
         await pre_reaction.cancel_all_pre_reply_reactions()
 
-    def prepare_reaction(self, event, *, quotes=(), authorize=None):
+    def prepare_reaction(self, event, *, quotes=(), authorize=None, channel="group"):
         prepare_core_reply_event(
-            event, {"channel": "private", "native_input": NS(quotes=quotes)},
+            event, {"channel": channel, "native_input": NS(quotes=quotes)},
             authorize=authorize or AsyncMock(return_value=Outcome.success(True)),
         )
         self.addCleanup(restore_core_reply_event, event)
@@ -654,37 +654,46 @@ class NegativeOneBotMessageIdAndReactionToolTests(unittest.IsolatedAsyncioTestCa
             [("set_msg_emoji_like", {"message_id": -2066291913, "emoji_id": 76, "set": True, "emoji_type": "1"})],
         )
 
-        # Per-turn safety: 2nd reaction on the same target message is blocked.
+        # Multi-emoji support: a 2nd DISTINCT emoji on the same message succeeds,
+        # while repeating the exact same (message_id, emoji_id, emoji_type) is
+        # idempotent without sending a duplicate platform call.
         second = json.loads(await tool.call(ctx, emoji="爱心"))
-        self.assertFalse(second["ok"])
-        self.assertEqual(second["code"], "already_reacted")
-        self.assertEqual(len(bot.calls), 1)
+        self.assertTrue(second["ok"], second)
+        self.assertEqual(second["emoji_id"], 66)
+        self.assertEqual(len(bot.calls), 2)
+
+        repeat_same = json.loads(await tool.call(ctx, emoji="点赞"))
+        self.assertTrue(repeat_same["ok"], repeat_same)
+        self.assertEqual(repeat_same["status"], "already_applied")
+        self.assertEqual(repeat_same["code"], "already_reacted")
+        self.assertIn("不要重复调用", repeat_same["status_summary"])
+        self.assertEqual(len(bot.calls), 2)
 
         # Explicit message_id="0" is rejected.
         zero_res = json.loads(await tool.call(ctx, emoji="212", message_id="0"))
         self.assertFalse(zero_res["ok"])
         self.assertEqual(zero_res["code"], "invalid_message_id")
-        self.assertEqual(len(bot.calls), 1)
+        self.assertEqual(len(bot.calls), 2)
 
         outside = json.loads(await tool.call(ctx, emoji="212", message_id="-42"))
         self.assertEqual(outside["code"], "message_out_of_scope")
-        self.assertEqual(len(bot.calls), 1)
+        self.assertEqual(len(bot.calls), 2)
 
         # A validated quote can be targeted by its signed message ID.
         other_res = json.loads(await tool.call(ctx, emoji="212", message_id="-100020003"))
         self.assertTrue(other_res["ok"], other_res)
         self.assertEqual(other_res["message_id"], -100020003)
         self.assertEqual(other_res["emoji_id"], 212)
-        self.assertEqual(len(bot.calls), 2)
+        self.assertEqual(len(bot.calls), 3)
 
-        # Removing reaction (set=False) succeeds and clears per-turn lock for that message.
+        # Removing reaction (set=False) succeeds and clears per-turn lock for that emoji.
         remove_res = json.loads(await tool.call(ctx, emoji="点赞", set=False))
         self.assertTrue(remove_res["ok"], remove_res)
         self.assertEqual(bot.calls[-1][1]["set"], False)
         event.stop_event()
         stopped = json.loads(await tool.call(ctx, emoji="点赞"))
         self.assertEqual(stopped["code"], "reaction_unavailable")
-        self.assertEqual(len(bot.calls), 3)
+        self.assertEqual(len(bot.calls), 4)
 
     async def test_qq_emoji_reaction_rechecks_authorization_before_dispatch(self):
         event = _FakeEvent()
@@ -710,18 +719,31 @@ class NegativeOneBotMessageIdAndReactionToolTests(unittest.IsolatedAsyncioTestCa
         self.assertFalse(tg_res["ok"])
         self.assertEqual(tg_res["code"], "platform_unsupported")
 
-        # OneBot platform injects cleanly (idempotent) and respects private_tool_profile="none".
+        # OneBot platform injects cleanly (idempotent) in group chats by default,
+        # hides in private chats by default (allow_private=False), and respects private_tool_profile="none" when enabled.
         ob_event = _FakeEvent(platform="aiocqhttp", message_id=-2066291913)
-        self.prepare_reaction(ob_event)
-        ob_req = NS(func_tool=None, system_prompt="base")
+        self.prepare_reaction(ob_event, channel="group")
+        ob_req = NS(func_tool=None, system_prompt="base", extra_user_content_parts=[])
         self.assertTrue(inject_qq_emoji_react_tool(ob_event, ob_req))
         self.assertTrue(inject_qq_emoji_react_tool(ob_event, ob_req))
         tool_names = [t.name for t in ob_req.func_tool.tools]
         self.assertEqual(tool_names.count(QQ_EMOJI_REACT_TOOL_NAME), 1)
 
-        ob_event.get_extra(CORE_REPLY_CONTEXT_EXTRA)["prepared"]["private_tool_profile"] = "none"
+        priv_event = _FakeEvent(platform="aiocqhttp", message_id=-2066291914, umo="onebot_qq:FriendMessage:20001")
+        self.prepare_reaction(priv_event, channel="private")
+        priv_default_req = NS(func_tool=None, system_prompt="base")
+        self.assertFalse(inject_qq_emoji_react_tool(priv_event, priv_default_req))
+        self.assertIsNone(priv_default_req.func_tool)
+
+        priv_optin_req = NS(func_tool=None, system_prompt="base")
+        self.assertTrue(
+            inject_qq_emoji_react_tool(priv_event, priv_optin_req, config={"qq_emoji_react": {"allow_private": True}})
+        )
+        priv_event.get_extra(CORE_REPLY_CONTEXT_EXTRA)["prepared"]["private_tool_profile"] = "none"
         none_req = NS(func_tool=None, system_prompt="base")
-        self.assertFalse(inject_qq_emoji_react_tool(ob_event, none_req))
+        self.assertFalse(
+            inject_qq_emoji_react_tool(priv_event, none_req, config={"qq_emoji_react": {"allow_private": True}})
+        )
         self.assertIsNone(none_req.func_tool)
 
         # Adapter returns explicit failure payload -> structured feedback.

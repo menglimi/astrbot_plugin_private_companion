@@ -1894,6 +1894,11 @@ class PrivateCompanionV2StagingPlugin(Star):
         # the companion look like it owns a command it does not handle.
         if competing_command_handler(event, own_module=__name__) is not None:
             return
+        try:
+            from .astrbot_host.qq_emoji_react import record_recent_group_message
+            record_recent_group_message(event)
+        except Exception:
+            pass
         result = await self.staging.observe_group_early(event)
         if result is not None and result.failure is None:
             try:
@@ -3761,7 +3766,7 @@ class PrivateCompanionV2StagingPlugin(Star):
             from .astrbot_host.dsh.tools import inject_tools as inject_dsh_tools
             inject_dsh_tools(getattr(self, "_dsh_tasks", None), event, req)
             from .astrbot_host.qq_emoji_react import inject_qq_emoji_react_tool
-            inject_qq_emoji_react_tool(event, req)
+            inject_qq_emoji_react_tool(event, req, config=getattr(self, "config", None))
             from .astrbot_host.qq_pre_reply_reaction import inject_pre_reply_reaction_turn_note
             inject_pre_reply_reaction_turn_note(event, req)
             from .astrbot_host.core_reply_presentation import capture_core_reply_tool_names

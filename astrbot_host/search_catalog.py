@@ -139,6 +139,31 @@ WEBUI_EXPOSED_SECTIONS: frozenset[str] = frozenset({
     "service_balance",
 })
 
+# Extra Chinese/English search aliases attached directly to `_conf_schema.json` leaves.
+PLUGIN_CONFIG_ALIASES: dict[str, tuple[str, ...]] = {
+    "qq_emoji_react.max_per_turn": (
+        "贴表情", "表情上限", "单轮表情上限", "每轮贴表情", "无限贴表情", "不限制贴表情", "贴满表情", "qq_emoji_react",
+    ),
+    "qq_emoji_react.max_per_message": (
+        "贴表情", "表情上限", "单条消息表情上限", "单消息表情数", "65001", "20个表情", "qq_emoji_react",
+    ),
+    "qq_emoji_react.max_messages_per_turn": (
+        "贴表情", "跨消息贴表情", "批量贴表情", "近期消息贴表情", "qq_emoji_react",
+    ),
+    "qq_emoji_react.group_rate_limit_per_min": (
+        "贴表情", "表情限频", "贴表情限频", "每分钟表情上限", "贴表情防风控", "关闭限频", "qq_emoji_react",
+    ),
+    "qq_emoji_react.pacing_min_ms": (
+        "贴表情", "连贴间隔", "连贴最小间隔", "贴表情节奏", "点击间隔", "贴表情抖动", "qq_emoji_react",
+    ),
+    "qq_emoji_react.pacing_max_ms": (
+        "贴表情", "连贴间隔", "连贴最大间隔", "贴表情节奏", "点击间隔", "贴表情抖动", "qq_emoji_react",
+    ),
+    "qq_emoji_react.allow_private": (
+        "贴表情", "私聊贴表情", "私聊气泡表情", "私聊表情开关", "ActionFailed", "qq_emoji_react",
+    ),
+}
+
 
 def _walk_schema_leaves(
     schema: dict[str, Any],
@@ -175,7 +200,7 @@ def _walk_schema_leaves(
                 out=out,
             )
             continue
-        out.append({
+        entry: dict[str, Any] = {
             "path": path,
             "section": current_section,
             "section_title": section_title or str(raw.get("description") or key),
@@ -186,7 +211,11 @@ def _walk_schema_leaves(
             "hint": str(raw.get("hint") or ""),
             "type": str(field_type or "string"),
             "default": raw.get("default") if isinstance(raw.get("default"), (bool, int, float)) else None,
-        })
+        }
+        extra_aliases = PLUGIN_CONFIG_ALIASES.get(path)
+        if extra_aliases:
+            entry["aliases"] = list(extra_aliases)
+        out.append(entry)
     return out
 
 

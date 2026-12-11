@@ -148,6 +148,55 @@
     "type": "bool",
     "default": false
   },
+  "qq_emoji_react": {
+    "description": "QQ 主动贴表情（工具）",
+    "hint": "控制角色调用 qq_emoji_react 工具给消息气泡贴 QQ/Unicode 表情的上限、防风控限频、连贴间隔与私聊开关。多项上限默认 0（不限制），单条消息会自然贴到 QQ 协议真实上限（约 20 枚，65001）后优雅收口。保存后立即生效。",
+    "type": "object",
+    "items": {
+      "max_per_turn": {
+        "description": "单轮最多贴表情数",
+        "hint": "单轮回复允许贴表情的总数（0–200）。默认 0 表示不限制，随角色心意与 QQ 协议自然上限。",
+        "type": "int",
+        "default": 0
+      },
+      "max_per_message": {
+        "description": "单条消息最多贴表情数",
+        "hint": "单条消息最多贴多少个不同表情（0–50）。默认 0 表示跟随 QQ 协议真实上限（约 20 枚，触发 65001 后自动优雅收口）。",
+        "type": "int",
+        "default": 0
+      },
+      "max_messages_per_turn": {
+        "description": "单轮最多跨消息数",
+        "hint": "单轮最多同时给多少条不同的群聊消息贴表情（0–20）。默认 0 表示不限制（自然受同群最近 12 条消息白名单约束）。",
+        "type": "int",
+        "default": 0
+      },
+      "group_rate_limit_per_min": {
+        "description": "同群每分钟防风控上限",
+        "hint": "单个群聊每分钟最多执行的贴表情次数（0–240）。默认 40（足够一次贴满单条消息并兼顾日常互动）；设为 0 表示关闭插件侧限频。",
+        "type": "int",
+        "default": 40
+      },
+      "pacing_min_ms": {
+        "description": "连贴最小点击间隔（毫秒）",
+        "hint": "连续贴多个表情时的最小自然点击间隔（0–2000 ms），默认 220。长连贴（≥10 枚）会自动温和退避保护账号。",
+        "type": "int",
+        "default": 220
+      },
+      "pacing_max_ms": {
+        "description": "连贴最大点击间隔（毫秒）",
+        "hint": "连续贴多个表情时的最大自然点击间隔（0–2000 ms），默认 450。与最小间隔均设为 0 可关闭人工停顿。",
+        "type": "int",
+        "default": 450
+      },
+      "allow_private": {
+        "description": "允许私聊贴表情",
+        "hint": "默认关闭。多数 OneBot v11 / NapCat 实现的 set_msg_emoji_like 仅支持群聊，私聊调用会触发 ActionFailed；若所用适配器支持私聊贴表情可按需开启。",
+        "type": "bool",
+        "default": false
+      }
+    }
+  },
   "qzone_credential_watch": {
     "description": "QQ 空间凭据自动恢复",
     "hint": "空间已启用时在后台尝试恢复凭据，按连接状态退避。可向同一 QQ 账号下的核心管理员私聊报告状态。",

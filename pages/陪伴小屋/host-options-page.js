@@ -11,7 +11,7 @@ window.CompanionHostOptionsPage = (() => {
     host_options_save_failed: "设置未能写入，请检查插件配置权限。",
     host_options_unavailable: "插件设置暂时不可读取。",
   };
-  const state = {voice: null, poke: null, qqPreReplyReaction: null, forwardIntake: null, forwardBounds: {},
+  const state = {voice: null, poke: null, qqPreReplyReaction: null, qqEmojiReact: null, forwardIntake: null, forwardBounds: {},
     editTokens: {}, applyModes: {}, loading: false,
     error: "", notices: {}, roots: [], generation: 0, saving: ""};
   let listeners = [];
@@ -283,11 +283,67 @@ window.CompanionHostOptionsPage = (() => {
     </section>`;
   }
 
+  function renderQqEmojiReact() {
+    const value = state.qqEmojiReact;
+    if (!value) return "";
+    const intVal = (key, fallback) => Number.isInteger(Number(value[key])) ? Number(value[key]) : fallback;
+    const maxPerTurn = intVal("max_per_turn", 0);
+    const maxPerMessage = intVal("max_per_message", 0);
+    const maxMessagesPerTurn = intVal("max_messages_per_turn", 0);
+    const rateLimit = intVal("group_rate_limit_per_min", 40);
+    const pacingMin = intVal("pacing_min_ms", 220);
+    const pacingMax = intVal("pacing_max_ms", 450);
+    const allowPrivate = Boolean(value.allow_private);
+    return `<section id="qqEmojiReactPolicySection" class="host-options-panel" aria-label="QQ 主动贴表情（工具）">
+      <header class="host-options-heading">
+        <div>
+          <span class="host-options-eyebrow">气泡互动工具</span>
+          <h3>QQ 主动贴表情（工具）</h3>
+          <p>控制角色调用 qq_emoji_react 给消息气泡贴表情的上限、防风控限频与连贴节奏；多项上限设为 0 即不限制，贴满 QQ 单条消息真实上限（约 20 枚，65001）后自动优雅收口。保存后立即生效。</p>
+        </div>
+        <span class="host-options-scope-badge">全局设置 · 立即生效</span>
+      </header>
+      <form data-host-form="qq_emoji_react" novalidate>
+        <div class="host-options-row"><div class="host-options-copy"><strong>单轮最多贴表情数</strong>
+          <small>范围 0–200；默认 0 表示不限制，随角色心意与 QQ 协议自然上限。</small></div>
+          <input class="host-options-number" type="number" name="max_per_turn" min="0" max="200" step="1"
+            inputmode="numeric" data-wb-field="max_per_turn" value="${maxPerTurn}"></div>
+        <div class="host-options-row"><div class="host-options-copy"><strong>单条消息最多贴表情数</strong>
+          <small>范围 0–50；默认 0 表示跟随 QQ 协议真实上限（约 20 枚，触发 65001 后自动收口）。</small></div>
+          <input class="host-options-number" type="number" name="max_per_message" min="0" max="50" step="1"
+            inputmode="numeric" data-wb-field="max_per_message" value="${maxPerMessage}"></div>
+        <div class="host-options-row"><div class="host-options-copy"><strong>单轮最多跨消息数</strong>
+          <small>范围 0–20；默认 0 表示不限制（自然受同群最近 12 条消息白名单约束）。</small></div>
+          <input class="host-options-number" type="number" name="max_messages_per_turn" min="0" max="20" step="1"
+            inputmode="numeric" data-wb-field="max_messages_per_turn" value="${maxMessagesPerTurn}"></div>
+        <div class="host-options-row"><div class="host-options-copy"><strong>同群每分钟防风控上限</strong>
+          <small>范围 0–240；默认 40 次/分（足够一次贴满单条消息并兼顾日常互动），0 表示关闭插件侧限频。</small></div>
+          <input class="host-options-number" type="number" name="group_rate_limit_per_min" min="0" max="240" step="1"
+            inputmode="numeric" data-wb-field="group_rate_limit_per_min" value="${rateLimit}"></div>
+        <div class="host-options-row"><div class="host-options-copy"><strong>连贴最小点击间隔（毫秒）</strong>
+          <small>范围 0–2000 ms；默认 220，长连贴（≥10 枚）自动温和退避保护账号。</small></div>
+          <input class="host-options-number" type="number" name="pacing_min_ms" min="0" max="2000" step="10"
+            inputmode="numeric" data-wb-field="pacing_min_ms" value="${pacingMin}"></div>
+        <div class="host-options-row"><div class="host-options-copy"><strong>连贴最大点击间隔（毫秒）</strong>
+          <small>范围 0–2000 ms；默认 450，须大于等于最小间隔，均设为 0 可关闭人工停顿。</small></div>
+          <input class="host-options-number" type="number" name="pacing_max_ms" min="0" max="2000" step="10"
+            inputmode="numeric" data-wb-field="pacing_max_ms" value="${pacingMax}"></div>
+        <div class="host-options-row"><div class="host-options-copy"><strong>允许私聊贴表情</strong>
+          <small>默认关闭。多数 OneBot v11 / NapCat 实现的 set_msg_emoji_like 仅支持群聊，私聊调用会触发报错；适配器支持时可按需开启。</small></div>
+          <label class="host-options-switch"><input type="checkbox" role="switch" name="allow_private" data-wb-field="allow_private" ${allowPrivate ? "checked" : ""}>
+            <span>${allowPrivate ? "已开启" : "已关闭"}</span></label></div>
+        <footer class="host-options-footer">${messageMarkup("qq_emoji_react")}
+          <button type="submit" class="button small primary" ${state.saving === "qq_emoji_react" ? "disabled" : ""}>${state.saving === "qq_emoji_react" ? "正在保存…" : "保存主动贴表情设置"}</button>
+        </footer>
+      </form>
+    </section>`;
+  }
+
   function paint() {
     for (const root of state.roots) {
       if (!root) continue;
       if (root.id === "voiceReplyPolicyWorkspace") root.innerHTML = renderVoice();
-      if (root.id === "pokePolicyWorkspace") root.innerHTML = renderPoke() + renderQqReaction();
+      if (root.id === "pokePolicyWorkspace") root.innerHTML = renderPoke() + renderQqReaction() + renderQqEmojiReact();
       if (root.id === "forwardIntakeWorkspace") root.innerHTML = renderForwardIntake();
     }
   }
@@ -296,6 +352,7 @@ window.CompanionHostOptionsPage = (() => {
     state.voice = value.voice_reply || null;
     state.poke = value.poke || null;
     state.qqPreReplyReaction = value.qq_pre_reply_reaction || null;
+    state.qqEmojiReact = value.qq_emoji_react || null;
     state.forwardIntake = value.forward_intake || null;
     state.forwardBounds = value.forward_bounds || {};
     state.editTokens = value.edit_tokens || {};
@@ -315,7 +372,7 @@ window.CompanionHostOptionsPage = (() => {
       const code = error.code || error.message;
       state.error = errors[code] || (error.code ? errors.host_options_unavailable : error.message)
         || errors.host_options_unavailable;
-      state.voice = null;state.poke = null;state.qqPreReplyReaction = null;state.forwardIntake = null;
+      state.voice = null;state.poke = null;state.qqPreReplyReaction = null;state.qqEmojiReact = null;state.forwardIntake = null;
     } finally {
       if (ticket === state.generation) {state.loading = false;paint();}
     }
@@ -395,6 +452,26 @@ window.CompanionHostOptionsPage = (() => {
           scope,
           clear_after_reply: !!formElement(form, "clear_after_reply")?.checked,
         };
+      } else if (group === "qq_emoji_react") {
+        const bounds = [
+          ["max_per_turn", "单轮最多贴表情数", 0, 200],
+          ["max_per_message", "单条消息最多贴表情数", 0, 50],
+          ["max_messages_per_turn", "单轮最多跨消息数", 0, 20],
+          ["group_rate_limit_per_min", "同群每分钟防风控上限", 0, 240],
+          ["pacing_min_ms", "连贴最小点击间隔", 0, 2000],
+          ["pacing_max_ms", "连贴最大点击间隔", 0, 2000],
+        ];
+        changes = {};
+        for (const [name, label, low, high] of bounds) {
+          const raw = String(formElement(form, name)?.value ?? "").trim();
+          const num = Number(raw);
+          if (!raw || !Number.isInteger(num) || num < low || num > high)
+            throw new Error(`${label}请输入 ${low} 到 ${high} 之间的整数。`);
+          changes[name] = num;
+        }
+        if (changes.pacing_min_ms > changes.pacing_max_ms)
+          throw new Error("连贴最小点击间隔不能大于最大点击间隔。");
+        changes.allow_private = !!formElement(form, "allow_private")?.checked;
       } else {
         changes = {};
         const labels = {max_forwards: "每条消息中的转发数", max_nodes: "节点数", max_depth: "嵌套深度"};
@@ -424,7 +501,8 @@ window.CompanionHostOptionsPage = (() => {
       adopt(value);
       state.notices[group] = group === "voice" ? "已保存。插件重启后应用到新回复。"
         : group === "poke" ? "已保存，收到戳一戳的回应设置已生效。"
-          : group === "qq_pre_reply_reaction" ? "已保存，QQ 消息气泡贴回应设置已生效。" : "已保存";
+          : group === "qq_pre_reply_reaction" ? "已保存，QQ 消息气泡贴回应设置已生效。"
+            : group === "qq_emoji_react" ? "已保存，QQ 主动贴表情设置已立即生效。" : "已保存";
       saved = true;
     } catch (error) {
       const code = error.code || error.message;
@@ -435,7 +513,8 @@ window.CompanionHostOptionsPage = (() => {
       if (saved) paint();
       else if (button) {button.disabled = false;button.textContent = group === "voice" ? "保存语音默认值"
         : group === "poke" ? "保存戳一戳设置"
-          : group === "qq_pre_reply_reaction" ? "保存贴回应设置" : "保存合并转发设置";}
+          : group === "qq_pre_reply_reaction" ? "保存贴回应设置"
+            : group === "qq_emoji_react" ? "保存主动贴表情设置" : "保存合并转发设置";}
     }
   }
 

@@ -591,6 +591,75 @@ class HostOptionsWebAPITests(unittest.IsolatedAsyncioTestCase):
             })
             self.assertEqual(rejected["message"], "host_options_invalid", invalid_changes)
 
+    async def test_qq_emoji_react_read_save_and_validation(self):
+        schema = json.loads((Path(__file__).resolve().parents[1] / "_conf_schema.json").read_text(encoding="utf-8-sig"))
+        items = schema["qq_emoji_react"]["items"]
+        self.assertEqual(items["max_per_turn"]["default"], 0)
+        self.assertEqual(items["max_per_message"]["default"], 0)
+        self.assertEqual(items["max_messages_per_turn"]["default"], 0)
+        self.assertEqual(items["group_rate_limit_per_min"]["default"], 40)
+        self.assertEqual(items["pacing_min_ms"]["default"], 220)
+        self.assertEqual(items["pacing_max_ms"]["default"], 450)
+        self.assertIs(items["allow_private"]["default"], False)
+
+        current = await self.snapshot()
+        self.assertEqual(
+            current["qq_emoji_react"],
+            {
+                "max_per_turn": 0,
+                "max_per_message": 0,
+                "max_messages_per_turn": 0,
+                "group_rate_limit_per_min": 40,
+                "pacing_min_ms": 220,
+                "pacing_max_ms": 450,
+                "allow_private": False,
+            },
+        )
+        self.assertEqual(current["apply_modes"]["qq_emoji_react"], "immediate")
+
+        saved = await self.call("qq_emoji_react", {
+            "edit_token": current["edit_tokens"]["qq_emoji_react"],
+            "changes": {
+                "max_per_turn": 0,
+                "max_per_message": 20,
+                "max_messages_per_turn": 12,
+                "group_rate_limit_per_min": 0,
+                "pacing_min_ms": 180,
+                "pacing_max_ms": 380,
+                "allow_private": True,
+            },
+        })
+        self.assertEqual(saved["status"], "ok", saved)
+        self.assertEqual(self.config["qq_emoji_react"]["max_per_message"], 20)
+        self.assertEqual(self.config["qq_emoji_react"]["group_rate_limit_per_min"], 0)
+        self.assertIs(self.config["qq_emoji_react"]["allow_private"], True)
+        self.assertEqual(saved["data"]["qq_emoji_react"]["pacing_min_ms"], 180)
+        self.assertEqual(saved["data"]["qq_emoji_react"]["pacing_max_ms"], 380)
+
+        stale = await self.call("qq_emoji_react", {
+            "edit_token": current["edit_tokens"]["qq_emoji_react"],
+            "changes": {"group_rate_limit_per_min": 40},
+        })
+        self.assertEqual(stale["message"], "host_options_conflict")
+
+        for invalid_changes in (
+            {"max_per_turn": -1},
+            {"max_per_turn": 201},
+            {"max_per_message": 51},
+            {"max_messages_per_turn": 21},
+            {"group_rate_limit_per_min": 241},
+            {"pacing_min_ms": 2001},
+            {"pacing_max_ms": -5},
+            {"pacing_min_ms": 600, "pacing_max_ms": 300},
+            {"allow_private": "yes"},
+            {"max_per_turn": True},
+        ):
+            rejected = await self.call("qq_emoji_react", {
+                "edit_token": saved["data"]["edit_tokens"]["qq_emoji_react"],
+                "changes": invalid_changes,
+            })
+            self.assertEqual(rejected["message"], "host_options_invalid", invalid_changes)
+
 
 if __name__ == "__main__":
     unittest.main()
