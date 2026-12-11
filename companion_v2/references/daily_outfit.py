@@ -428,28 +428,39 @@ class DailyOutfitPhotos:
 
     async def _build_materials(self, context, at, day, zone, settings):
         """Assemble visual image-authoring material separately from cross-modal care cues."""
-        snapshot = self.app.messages.role_profile_context.capture(context, at) or {}
-        fields = snapshot.get("fields", {})
-        role = {key: fields[key][:600] for key in PROFILE_FIELDS if fields.get(key)}
+        def _read_profile_and_agenda():
+            snap = self.app.messages.role_profile_context.capture(context, at) or {}
+            fields = snap.get("fields", {})
+            role_fields = {key: fields[key][:600] for key in PROFILE_FIELDS if fields.get(key)}
+            agenda_items = []
+            if settings["calendar_enabled"]:
+                start = datetime.combine(day, time.min, zone)
+                try:
+                    page = self.app.calendar.occurrences(
+                        context,
+                        start=start,
+                        end=datetime.combine(day + timedelta(days=1), time.min, zone),
+                        kinds=("role_plan",),
+                    )
+                    for item in page["items"]:
+                        if item["state"] != "accepted" or item["sources"]:
+                            continue
+                        agenda_items.append({
+                            "time": datetime.fromisoformat(item["start"]).astimezone(zone).strftime("%H:%M"),
+                            "activity": item["title"][:120],
+                            "detail": item["detail"][:140],
+                        })
+                        if len(agenda_items) == 8:
+                            break
+                except TaskError:
+                    pass
+            return role_fields, agenda_items
+
+        role, agenda = await asyncio.to_thread(_read_profile_and_agenda)
         binding = self.app.state_maintenance.bindings.get(context.key)
         persona = binding[1] if binding is not None and binding[0] == context else await self.port.outfit_persona(context)
         if persona:
             role["persona"] = persona[:3200]
-        agenda = []
-        if settings["calendar_enabled"]:
-            start = datetime.combine(day, time.min, zone)
-            try:
-                page = self.app.calendar.occurrences(context, start=start,
-                    end=datetime.combine(day + timedelta(days=1), time.min, zone), kinds=("role_plan",))
-                for item in page["items"]:
-                    if item["state"] != "accepted" or item["sources"]:
-                        continue
-                    agenda.append({"time": datetime.fromisoformat(item["start"]).astimezone(zone).strftime("%H:%M"),
-                                   "activity": item["title"][:120], "detail": item["detail"][:140]})
-                    if len(agenda) == 8:
-                        break
-            except TaskError:
-                pass
         weather = None
         if settings["planning_weather_enabled"] and self.weather_port is not None:
             location = configured_weather_location(settings["planning_weather_location"])
@@ -464,51 +475,56 @@ class DailyOutfitPhotos:
                     pass
                 except Exception as error:
                     logger.debug("Daily outfit weather unavailable: %s", type(error).__name__)
-        sleep_ctx = self._sleep_context(context, at)
-        wardrobe = {}
-        resolved_outfit = None
-        references = self.app.references
-        try:
-            wardrobe_options = references.wardrobe_options(context)
-        except TaskError as error:
-            if error.code not in REVOCABLE_ABSENCE_CODES:
-                raise
-            wardrobe_options = {}
-        if wardrobe_options.get("enabled") and wardrobe_options.get("prompt_enabled"):
-            owner = references.owner(context)
-            wardrobe = {"preferences": wardrobe_options["tendency"][:500]}
-            selected = references.assets.daily_outfit_item(owner, day.isoformat())
-            items = references.assets.list_items(owner, limit=None)
-            outfits = references.assets.list_outfits(owner)
-            rotation_days = 14
+
+        def _read_wardrobe_and_outfit():
+            sleep_ctx = self._sleep_context(context, at)
+            wardrobe_doc = {}
+            resolved = None
+            references = self.app.references
             try:
-                ref_opts = self.app.reference_settings.read(context, at)
-                rotation_days = int(ref_opts.get("daily_outfit_rotation_days", 14))
-            except Exception:
+                wardrobe_options = references.wardrobe_options(context)
+            except TaskError as error:
+                if error.code not in REVOCABLE_ABSENCE_CODES:
+                    raise
+                wardrobe_options = {}
+            if wardrobe_options.get("enabled") and wardrobe_options.get("prompt_enabled"):
+                owner = references.owner(context)
+                wardrobe_doc = {"preferences": wardrobe_options["tendency"][:500]}
+                selected = references.assets.daily_outfit_item(owner, day.isoformat())
+                items = references.assets.list_items(owner, limit=None)
+                outfits = references.assets.list_outfits(owner)
                 rotation_days = 14
-            use_multi_slot_resolver = (
-                bool(outfits)
-                or any(item.slot.value != "whole" or item.season_tags or item.style_tags for item in items)
-                or selected is None
-            )
-            if items and use_multi_slot_resolver:
-                resolved_outfit = resolve_outfit_for_context(
-                    items,
-                    outfits,
-                    local_date=day.isoformat(),
-                    weather=weather,
-                    sleep_context=sleep_ctx,
-                    local_zone=zone,
-                    prompt_text=wardrobe_options.get("image_prompt", ""),
-                    rotation_days=rotation_days,
-                    seed=f"{owner}:{day.isoformat()}",
+                try:
+                    ref_opts = self.app.reference_settings.read(context, at)
+                    rotation_days = int(ref_opts.get("daily_outfit_rotation_days", 14))
+                except Exception:
+                    rotation_days = 14
+                use_multi_slot_resolver = (
+                    bool(outfits)
+                    or any(item.slot.value != "whole" or item.season_tags or item.style_tags for item in items)
+                    or selected is None
                 )
-            if resolved_outfit is not None and resolved_outfit.slots:
-                wardrobe["suggested_garment"] = resolved_outfit.suggested_garment
-                wardrobe["resolved_outfit"] = resolved_outfit.to_material_dict()
-            elif selected:
-                wardrobe["suggested_garment"] = {"name": selected.name, "details": selected.description[:400]}
-        outfit = self.app.calendar_planning.today_outfit(context, at)
+                if items and use_multi_slot_resolver:
+                    resolved = resolve_outfit_for_context(
+                        items,
+                        outfits,
+                        local_date=day.isoformat(),
+                        weather=weather,
+                        sleep_context=sleep_ctx,
+                        local_zone=zone,
+                        prompt_text=wardrobe_options.get("image_prompt", ""),
+                        rotation_days=rotation_days,
+                        seed=f"{owner}:{day.isoformat()}",
+                    )
+                if resolved is not None and resolved.slots:
+                    wardrobe_doc["suggested_garment"] = resolved.suggested_garment
+                    wardrobe_doc["resolved_outfit"] = resolved.to_material_dict()
+                elif selected:
+                    wardrobe_doc["suggested_garment"] = {"name": selected.name, "details": selected.description[:400]}
+            outfit_doc = self.app.calendar_planning.today_outfit(context, at)
+            return sleep_ctx, wardrobe_doc, resolved, outfit_doc
+
+        sleep_ctx, wardrobe, resolved_outfit, outfit = await asyncio.to_thread(_read_wardrobe_and_outfit)
         # Keep image-authoring material strictly visual: never leak care text or
         # voice cues into the diffusion / image-generation prompt.
         material = {"date": day.isoformat(), "character": role, "agenda": agenda,

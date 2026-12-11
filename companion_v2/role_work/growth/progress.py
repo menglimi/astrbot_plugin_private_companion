@@ -451,12 +451,13 @@ class GrowthProgressService:
     def _next_receipts(self, context, *, limit=None):
         max_items = self.batch_limit if limit is None else max(1, int(limit))
         key = CURSOR_PREFIX + digest([self.growth.owner(context), context.scope])
-        with self.runtime.transaction() as connection:
+        with self.runtime.read_snapshot() as connection:
             row = connection.execute("SELECT value FROM runtime_metadata WHERE key = ?", (key,)).fetchone()
-            cursor = json.loads(row["value"]) if row else {stream: 0 for stream in TABLES}
-            if type(cursor) is not dict or set(cursor) != set(TABLES) or any(
-                    type(value) is not int or value < 0 for value in cursor.values()):
+            initial_cursor = json.loads(row["value"]) if row else {stream: 0 for stream in TABLES}
+            if type(initial_cursor) is not dict or set(initial_cursor) != set(TABLES) or any(
+                    type(value) is not int or value < 0 for value in initial_cursor.values()):
                 raise TaskError("growth_progress_cursor_invalid", "progress receipt cursor is invalid")
+            cursor = dict(initial_cursor)
             selected = []
             owner_key = digest(self.growth.owner(context))
             row_limit = max(self.page_size, max_items)
@@ -496,9 +497,19 @@ class GrowthProgressService:
                             break
                     if not stream_locked:
                         cursor[stream] = item["scan_id"]
-            connection.execute("""INSERT INTO runtime_metadata(key, value) VALUES (?, ?)
-                ON CONFLICT(key) DO UPDATE SET value = excluded.value""", (key, encode(cursor)))
-            return tuple(selected)
+        if row is None or cursor != initial_cursor:
+            with self.runtime.transaction() as connection:
+                current_row = connection.execute("SELECT value FROM runtime_metadata WHERE key = ?", (key,)).fetchone()
+                if current_row:
+                    current_cursor = json.loads(current_row["value"])
+                    if type(current_cursor) is dict and set(current_cursor) == set(TABLES):
+                        for stream in TABLES:
+                            val = current_cursor.get(stream, 0)
+                            if type(val) is int and val > cursor[stream]:
+                                cursor[stream] = val
+                connection.execute("""INSERT INTO runtime_metadata(key, value) VALUES (?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value = excluded.value""", (key, encode(cursor)))
+        return tuple(selected)
 
     def _next_receipt(self, context):
         batch = self._next_receipts(context, limit=1)

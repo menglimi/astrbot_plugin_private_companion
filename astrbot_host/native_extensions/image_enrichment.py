@@ -119,42 +119,54 @@ async def collect_fields(registry, invocation, request, session, *, guard):
         fields["character_text"] = value.get("prompt", "") if isinstance(value, dict) else ""
     messages = getattr(registry.application, "messages", None)
     profile = getattr(messages, "role_profile_context", None)
-    if profile is not None:
-        guard()
-        snapshot = profile.capture(context, at)
-        values = snapshot.get("fields", {}) if isinstance(snapshot, dict) else {}
-        fields["role_profile"] = {key: values[key] for key in (
-            "name", "species", "gender", "occupation", "identity", "appearance_points",
-            "hair", "eyes", "appearance", "clothing", "personality", "world_name", "era", "scenes") if values.get(key)}
-        guard()
     owner = getattr(messages, "role_state_context", None)
-    if owner is not None:
-        from ..core_reply_context import _capture_materials
-        guard()
-        for item in _capture_materials(owner, context, at, runtime=registry.runtime):
-            if getattr(item.state, "value", item.state) != "ready" or item.purpose != "role_state":
-                continue
-            payload = json.loads(item.payload)
-            simulation = payload.get("simulation", {})
-            if simulation.get("state") in {"unknown", "disabled"}:
-                continue
-            values = simulation.get("values", {})
-            fields["current_state"] = {key: values[key] for key in (
-                "location", "mood", "energy", "busy", "presence", "sleep", "environment_feeling", "outfit") if values.get(key) is not None}
-        guard()
     references = getattr(registry.application, "references", None)
-    if references is not None:
-        from zoneinfo import ZoneInfo
-        name = getattr(messages, "timezone_name", None) or "Asia/Shanghai"
-        settings = getattr(registry.application, "perception_settings", None)
-        if settings is not None:
-            name = settings.capture(context, at)["settings"].get("calendar_timezone") or name
-        from companion_v2.role_work.life.timezone_policy import effective_conversation_timezone
-        name = effective_conversation_timezone(getattr(registry.application, "runtime", None), name, context=context)
+    if profile is not None or owner is not None or references is not None:
+        from ..core_reply_context import _capture_materials
+
+        def _read_enrichment_context():
+            out = {}
+            if profile is not None:
+                guard()
+                snapshot = profile.capture(context, at)
+                values = snapshot.get("fields", {}) if isinstance(snapshot, dict) else {}
+                out["role_profile"] = {key: values[key] for key in (
+                    "name", "species", "gender", "occupation", "identity", "appearance_points",
+                    "hair", "eyes", "appearance", "clothing", "personality", "world_name", "era", "scenes") if values.get(key)}
+            if owner is not None:
+                guard()
+                for item in _capture_materials(owner, context, at, runtime=registry.runtime):
+                    if getattr(item.state, "value", item.state) != "ready" or item.purpose != "role_state":
+                        continue
+                    payload = json.loads(item.payload)
+                    simulation = payload.get("simulation", {})
+                    if simulation.get("state") in {"unknown", "disabled"}:
+                        continue
+                    values = simulation.get("values", {})
+                    out["current_state"] = {key: values[key] for key in (
+                        "location", "mood", "energy", "busy", "presence", "sleep", "environment_feeling", "outfit") if values.get(key) is not None}
+            if references is not None:
+                from zoneinfo import ZoneInfo
+                from companion_v2.role_work.life.timezone_policy import effective_conversation_timezone
+                name = getattr(messages, "timezone_name", None) or "Asia/Shanghai"
+                settings = getattr(registry.application, "perception_settings", None)
+                if settings is not None:
+                    name = settings.capture(context, at)["settings"].get("calendar_timezone") or name
+                name = effective_conversation_timezone(getattr(registry.application, "runtime", None), name, context=context)
+                guard()
+                material = references.prompt_material(context, local_date=at.astimezone(ZoneInfo(name)).date().isoformat())
+                out["current_outfit"] = material.get("daily_outfit")
+                out["available_outfits"] = material.get("wardrobe")
+            return out
+
         guard()
-        material = references.prompt_material(context, local_date=at.astimezone(ZoneInfo(name)).date().isoformat())
-        fields["current_outfit"] = material.get("daily_outfit")
-        fields["available_outfits"] = material.get("wardrobe")
+        has_sqlite_runtime = callable(getattr(getattr(registry, "runtime", None), "read_snapshot", None))
+        extra = (
+            await asyncio.to_thread(_read_enrichment_context)
+            if has_sqlite_runtime
+            else _read_enrichment_context()
+        )
+        fields.update(extra)
         guard()
     return fields
 

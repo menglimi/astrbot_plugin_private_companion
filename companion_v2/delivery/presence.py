@@ -441,7 +441,7 @@ class PresenceCoordinator:
         return False
 
     async def _sync_status(self):
-        candidates = self._candidates()
+        candidates = await asyncio.to_thread(self._candidates)
         for account, contexts in candidates.items():
             if len(contexts) != 1:
                 owned = tuple(context.key for context in self.contexts.values()
@@ -451,12 +451,32 @@ class PresenceCoordinator:
             context = contexts[0]
             same_role = tuple(item.key for item in self.contexts.values()
                               if self.result_key(item) == self.result_key(context))
-            desired = self.desired(context)
-            if desired is None:
+
+            def _prepare_dispatch():
+                desired_val = self.desired(context)
+                if desired_val is None:
+                    return ("skip", None, None, None)
+                desired_hash_val = self.intent_hash(desired_val)
+                latest_val = self.latest_status(context)
+                if latest_val and latest_val["desired_hash"] == desired_hash_val:
+                    return ("cached", desired_val, latest_val, None)
+                op_id = "presence-" + digest([
+                    account, context.key, desired_val, latest_val["operation_id"] if latest_val else None,
+                ])
+                if self.desired(context) != desired_val:
+                    return ("skip", None, None, None)
+                with self.runtime.transaction() as connection:
+                    connection.execute(
+                        "INSERT INTO platform_presence_operations VALUES (?, ?, ?, ?, 'started', ?, ?, ?)",
+                        (op_id, account, context.key, desired_hash_val, encode(desired_val),
+                         stamp(self.app.now()), encode({"state": "unknown"})),
+                    )
+                return ("dispatch", desired_val, latest_val, op_id)
+
+            stage, desired, latest, operation = await asyncio.to_thread(_prepare_dispatch)
+            if stage == "skip":
                 continue
-            desired_hash = self.intent_hash(desired)
-            latest = self.latest_status(context)
-            if latest and latest["desired_hash"] == desired_hash:
+            if stage == "cached":
                 # A previous account result still belongs to its original persona.
                 latest_context = self.contexts.get(latest["context_key"])
                 latest_same_role = (latest_context is not None
@@ -465,12 +485,6 @@ class PresenceCoordinator:
                         else (latest["context_key"],))
                 self._record_result(account, self.stored_result(latest), *keys)
                 continue  # ACK, failure and unknown are all persisted; never pulse the same account status.
-            operation = "presence-" + digest([account, context.key, desired, latest["operation_id"] if latest else None])
-            if self.desired(context) != desired:
-                continue
-            with self.runtime.transaction() as connection:
-                connection.execute("INSERT INTO platform_presence_operations VALUES (?, ?, ?, ?, 'started', ?, ?, ?)",
-                    (operation, account, context.key, desired_hash, encode(desired), stamp(self.app.now()), encode({"state": "unknown"})))
             try:
                 # The port rechecks native account, persona and grants immediately before the action.
                 def current():
@@ -487,11 +501,14 @@ class PresenceCoordinator:
                 result = await asyncio.wait_for(action, timeout=3)
             except BaseException as error:
                 result = {"state": "unknown", "code": "presence_interrupted"}
-                self._record_result(account, self._receipt(operation, result), *same_role)
                 if isinstance(error, asyncio.CancelledError):
+                    self._record_result(account, self._receipt(operation, result), *same_role)
                     raise
+                receipt = await asyncio.to_thread(self._receipt, operation, result)
+                self._record_result(account, receipt, *same_role)
             else:
-                self._record_result(account, self._receipt(operation, result), *same_role)
+                receipt = await asyncio.to_thread(self._receipt, operation, result)
+                self._record_result(account, receipt, *same_role)
 
     def _receipt(self, operation, result):
         with self.runtime.transaction() as connection:

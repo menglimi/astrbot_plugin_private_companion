@@ -1,5 +1,6 @@
 """Versioned plans, reported plans and explicitly accepted commitments."""
 
+import asyncio
 from datetime import datetime, timedelta
 import json
 
@@ -334,6 +335,18 @@ class CalendarService:
                 result.update(skipped_reasons={key: count for key, count in skipped_reasons.items() if count},
                               scan_truncated=has_more, occurrences_truncated=occurrence_overflow)
             return result
+
+    async def occurrences_async(self, context, *, start, end, operator=None, kinds=None, diagnostics=False):
+        """Async wrapper around ``occurrences()`` that keeps SQLite calendar scans off the event loop."""
+        return await asyncio.to_thread(
+            self.occurrences,
+            context,
+            start=start,
+            end=end,
+            operator=operator,
+            kinds=kinds,
+            diagnostics=diagnostics,
+        )
 
     def _target(self, context):
         return AgendaTarget(context.scope, context.role_binding.role, context.actor.subject)

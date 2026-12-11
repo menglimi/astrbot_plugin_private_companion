@@ -1625,7 +1625,11 @@ window.CompanionProduct = (() => {
         }
       }, eventOptions);
       try { dialog.showModal(); } catch { finish(null); return; }
-      title.focus({preventScroll: true});
+      try {
+        if (window.top === window || document.hasFocus?.()) {
+          title.focus({preventScroll: true});
+        }
+      } catch {}
     });
   }
   function unmountWorkspace() {

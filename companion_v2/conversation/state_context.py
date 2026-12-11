@@ -1,6 +1,7 @@
 """Seal references to state, rechecking permissions and simulation expiry at every consumer."""
 
 from collections.abc import Mapping
+from contextlib import nullcontext
 from datetime import datetime, time, timedelta
 import json
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -130,111 +131,176 @@ class ConversationStateContext:
         self.sources = SourceRepository(service.runtime)
 
     def capture(self, context, at):
-        with self.service.runtime.transaction(), validation_batch(self.service.runtime, at):
-            return self._capture(context, at)
-
-    def _capture(self, context, at):
+        runtime = self.service.runtime
+        read_snap = getattr(runtime, "read_snapshot", None)
+        snap_cm = read_snap() if callable(read_snap) else nullcontext()
         try:
-            settings, _token = self.service.settings(context)
-            schedule_mode = settings.get("schedule_simulation_mode", SCHEDULE_MODE_ORCHESTRATED)
-            calendar = {"items": [], "partial": False, "skipped": 0}
-            remaining_items = []
-            schedule_timezone = None
-            if schedule_mode == SCHEDULE_MODE_CONTINUOUS:
-                calendar["partial"] = True
-            schedule_source = None
-            if settings.get("calendar_enabled") and self.calendar is not None:
-                # Continuous mode projects the next day. Orchestrated mode keeps
-                # full detail for the [at-2h, at+4h] focus window and adds a
-                # compact glance of remaining accepted plans through local day end.
-                if schedule_mode == SCHEDULE_MODE_CONTINUOUS:
-                    start, end = at, at + timedelta(days=1)
-                    try:
-                        calendar = self.calendar.occurrences(context, start=start, end=end)
-                    except TaskError:
-                        calendar = {"items": [], "partial": True, "skipped": 0}
-                else:
-                    focus_start, focus_end = at - timedelta(hours=2), at + timedelta(hours=4)
-                    effective_tz = resolve_planning_timezone(settings)
-                    zone = ZoneInfo(effective_tz)
-                    local_day_end = datetime.combine(
-                        at.astimezone(zone).date() + timedelta(days=1), time.min, zone,
-                    )
-                    query_end = max(focus_end, local_day_end)
-                    try:
-                        raw_calendar = self.calendar.occurrences(context, start=focus_start, end=query_end)
-                        calendar, remaining_items = self._split_orchestrated_calendar(
-                            raw_calendar, focus_end=focus_end, local_day_end=local_day_end,
-                        )
-                        if remaining_items:
-                            schedule_timezone = effective_tz
-                    except TaskError:
-                        calendar = {"items": [], "partial": True, "skipped": 0}
-            has_schedule_items = bool(calendar.get("items") or remaining_items)
-            schedule_extras = {}
-            if remaining_items:
-                schedule_extras["calendar_remaining"] = remaining_items
-            if schedule_timezone is not None:
-                schedule_extras["schedule_timezone"] = schedule_timezone
-            if schedule_mode == SCHEDULE_MODE_CONTINUOUS or has_schedule_items:
-                schedule_source = self._publish_schedule_projection(
-                    context, calendar, at, mode=schedule_mode,
-                    remaining=remaining_items, timezone_name=schedule_timezone)
-            state = None
-            if settings.get("enabled"):
-                try:
-                    state = self.service.read(context, at=at, injection=True)
-                except TaskError:
-                    state = None
-            if state is None or state["state"] == "disabled":
-                if schedule_mode != SCHEDULE_MODE_CONTINUOUS and not has_schedule_items:
-                    return None
-                return {"projection_version": 4, "captured_at": stamp(at),
-                    "schedule_simulation_mode": schedule_mode, "calendar": calendar,
-                    **schedule_extras,
-                    **({"schedule_source": schedule_source} if schedule_source is not None else {})}
-            if state["state"] == "unknown" and "sleep_execution" not in state:
-                if schedule_mode != SCHEDULE_MODE_CONTINUOUS and not has_schedule_items:
-                    return None
-                return {"projection_version": 4, "captured_at": stamp(at),
-                    "schedule_simulation_mode": schedule_mode, "calendar": calendar,
-                    **schedule_extras,
-                    **({"schedule_source": schedule_source} if schedule_source is not None else {})}
-            activities = self.service.activity_context(context)
-            max_facets, max_chars = self._humanized_budget_overrides(context)
-            return {"revision": state["revision"], "hash": digest(state), "activity_hash": digest(activities),
-                "projection_version": 3, "storage": self.service.records.storage(context),
-                "sleep": self.service.body_clock.reference(context),
-                "source": self.service.publish_projection(context, state, at=at),
-                "captured_at": stamp(at), "activities": [{"id": a["id"], "revision": a["revision"]} for a in activities["items"]],
-                "activity_unavailable": activities.get("state") == "unavailable", "activity_partial": activities["partial"],
-                "schedule_simulation_mode": schedule_mode, "calendar": calendar,
-                **schedule_extras,
-                **({"schedule_source": schedule_source} if schedule_source is not None else {}),
-                "humanized_intensity": self._intensity(context),
-                **({"humanized_max_facets": max_facets} if max_facets else {}),
-                **({"humanized_max_chars": max_chars} if max_chars else {}),
-                "state_injection_mode": self._injection_mode(context),
-                "cycle_hint_mode": self._cycle_hint_mode(context),
-                **({"state_projection_style": proj_style}
-                   if (proj_style := self._projection_style(context)) != DEFAULT_STATE_PROJECTION_STYLE else {})}
+            with snap_cm, validation_batch(runtime, at):
+                captured = self._capture_reads(context, at)
+        except TaskError:
+            return None
+        if captured is None:
+            return None
+        try:
+            return self._commit_capture(captured, context, at)
         except TaskError:
             return None
 
-    def _intensity(self, context):
+    def _capture_reads(self, context, at):
+        settings, _token = self.service.settings(context)
+        schedule_mode = settings.get("schedule_simulation_mode", SCHEDULE_MODE_ORCHESTRATED)
+        calendar = {"items": [], "partial": False, "skipped": 0}
+        remaining_items = []
+        schedule_timezone = None
+        if schedule_mode == SCHEDULE_MODE_CONTINUOUS:
+            calendar["partial"] = True
+        if settings.get("calendar_enabled") and self.calendar is not None:
+            # Continuous mode projects the next day. Orchestrated mode keeps
+            # full detail for the [at-2h, at+4h] focus window and adds a
+            # compact glance of remaining accepted plans through local day end.
+            if schedule_mode == SCHEDULE_MODE_CONTINUOUS:
+                start, end = at, at + timedelta(days=1)
+                try:
+                    calendar = self.calendar.occurrences(context, start=start, end=end)
+                except TaskError:
+                    calendar = {"items": [], "partial": True, "skipped": 0}
+            else:
+                focus_start, focus_end = at - timedelta(hours=2), at + timedelta(hours=4)
+                effective_tz = resolve_planning_timezone(settings)
+                zone = ZoneInfo(effective_tz)
+                local_day_end = datetime.combine(
+                    at.astimezone(zone).date() + timedelta(days=1), time.min, zone,
+                )
+                query_end = max(focus_end, local_day_end)
+                try:
+                    raw_calendar = self.calendar.occurrences(context, start=focus_start, end=query_end)
+                    calendar, remaining_items = self._split_orchestrated_calendar(
+                        raw_calendar, focus_end=focus_end, local_day_end=local_day_end,
+                    )
+                    if remaining_items:
+                        schedule_timezone = effective_tz
+                except TaskError:
+                    calendar = {"items": [], "partial": True, "skipped": 0}
+        has_schedule_items = bool(calendar.get("items") or remaining_items)
+        schedule_extras = {}
+        if remaining_items:
+            schedule_extras["calendar_remaining"] = remaining_items
+        if schedule_timezone is not None:
+            schedule_extras["schedule_timezone"] = schedule_timezone
+        publish_schedule = schedule_mode == SCHEDULE_MODE_CONTINUOUS or has_schedule_items
+        state = None
+        if settings.get("enabled"):
+            try:
+                state = self.service.read(context, at=at, injection=True)
+            except TaskError:
+                state = None
+        if state is None or state["state"] == "disabled" or (
+                state["state"] == "unknown" and "sleep_execution" not in state):
+            if schedule_mode != SCHEDULE_MODE_CONTINUOUS and not has_schedule_items:
+                return None
+            return {
+                "schedule_only": True,
+                "schedule_mode": schedule_mode,
+                "calendar": calendar,
+                "remaining_items": remaining_items,
+                "schedule_timezone": schedule_timezone,
+                "schedule_extras": schedule_extras,
+                "publish_schedule": publish_schedule,
+            }
+        activities = self.service.activity_context(context)
+        max_facets, max_chars = self._humanized_budget_overrides(context, values=settings)
+        return {
+            "schedule_only": False,
+            "schedule_mode": schedule_mode,
+            "calendar": calendar,
+            "remaining_items": remaining_items,
+            "schedule_timezone": schedule_timezone,
+            "schedule_extras": schedule_extras,
+            "publish_schedule": publish_schedule,
+            "state": state,
+            "state_hash": digest(state),
+            "activities": activities,
+            "activity_hash": digest(activities),
+            "storage": self.service.records.storage(context),
+            "sleep": self.service.body_clock.reference(context),
+            "humanized_intensity": self._intensity(context, values=settings),
+            "humanized_max_facets": max_facets,
+            "humanized_max_chars": max_chars,
+            "state_injection_mode": self._injection_mode(context, values=settings),
+            "cycle_hint_mode": self._cycle_hint_mode(context, values=settings),
+            "state_projection_style": self._projection_style(context, values=settings),
+        }
+
+    def _commit_capture(self, captured, context, at):
+        schedule_source = None
+        state_source = None
+        with self.service.runtime.transaction():
+            if captured["publish_schedule"]:
+                schedule_source = self._publish_schedule_projection(
+                    context,
+                    captured["calendar"],
+                    at,
+                    mode=captured["schedule_mode"],
+                    remaining=captured["remaining_items"],
+                    timezone_name=captured["schedule_timezone"],
+                )
+            if not captured["schedule_only"]:
+                state_source = self.service.publish_projection(context, captured["state"], at=at)
+        if captured["schedule_only"]:
+            return {
+                "projection_version": 4,
+                "captured_at": stamp(at),
+                "schedule_simulation_mode": captured["schedule_mode"],
+                "calendar": captured["calendar"],
+                **captured["schedule_extras"],
+                **({"schedule_source": schedule_source} if schedule_source is not None else {}),
+            }
+        state = captured["state"]
+        activities = captured["activities"]
+        max_facets = captured["humanized_max_facets"]
+        max_chars = captured["humanized_max_chars"]
+        proj_style = captured["state_projection_style"]
+        return {
+            "revision": state["revision"],
+            "hash": captured["state_hash"],
+            "activity_hash": captured["activity_hash"],
+            "projection_version": 3,
+            "storage": captured["storage"],
+            "sleep": captured["sleep"],
+            "source": state_source,
+            "captured_at": stamp(at),
+            "activities": [{"id": a["id"], "revision": a["revision"]} for a in activities["items"]],
+            "activity_unavailable": activities.get("state") == "unavailable",
+            "activity_partial": activities["partial"],
+            "schedule_simulation_mode": captured["schedule_mode"],
+            "calendar": captured["calendar"],
+            **captured["schedule_extras"],
+            **({"schedule_source": schedule_source} if schedule_source is not None else {}),
+            "humanized_intensity": captured["humanized_intensity"],
+            **({"humanized_max_facets": max_facets} if max_facets else {}),
+            **({"humanized_max_chars": max_chars} if max_chars else {}),
+            "state_injection_mode": captured["state_injection_mode"],
+            "cycle_hint_mode": captured["cycle_hint_mode"],
+            **({"state_projection_style": proj_style}
+               if proj_style != DEFAULT_STATE_PROJECTION_STYLE else {}),
+        }
+
+    def _intensity(self, context, *, values=None):
         """Seal the expression dial with the state it applies to, so a replay is
         byte-identical and a later configuration edit cannot rewrite an old turn."""
         try:
-            values, _token = self.service.settings(context)
+            if values is None:
+                values, _token = self.service.settings(context)
             value = values.get(humanized.INTENSITY_FIELD)
         except (TaskError, ValueError, KeyError):
             return None
         return value if type(value) is int and 0 <= value <= 100 else None
 
-    def _humanized_budget_overrides(self, context):
+    def _humanized_budget_overrides(self, context, *, values=None):
         """Seal optional facet/char overrides bounded by humanized hard caps."""
         try:
-            values, _token = self.service.settings(context)
+            if values is None:
+                values, _token = self.service.settings(context)
             raw_facets = values.get("humanized_state_max_facets", 0)
             raw_chars = values.get("humanized_state_max_chars", 0)
         except (TaskError, ValueError, KeyError):
@@ -245,28 +311,31 @@ class ConversationStateContext:
                      and 0 <= raw_chars <= humanized.MAX_HUMANIZED_CHARS else 0)
         return max_facets, max_chars
 
-    def _injection_mode(self, context):
+    def _injection_mode(self, context, *, values=None):
         """Seal the reply state injection mode alongside the snapshot."""
         try:
-            values, _token = self.service.settings(context)
+            if values is None:
+                values, _token = self.service.settings(context)
             mode = values.get("reply_state_injection_mode", DEFAULT_STATE_INJECTION_MODE)
         except (TaskError, ValueError, KeyError):
             return DEFAULT_STATE_INJECTION_MODE
         return mode if type(mode) is str and mode in STATE_INJECTION_MODES else DEFAULT_STATE_INJECTION_MODE
 
-    def _cycle_hint_mode(self, context):
+    def _cycle_hint_mode(self, context, *, values=None):
         """Seal the foreground cycle phase hint mode alongside the snapshot."""
         try:
-            values, _token = self.service.settings(context)
+            if values is None:
+                values, _token = self.service.settings(context)
             mode = values.get("reply_cycle_hint_mode", DEFAULT_REPLY_CYCLE_HINT_MODE)
         except (TaskError, ValueError, KeyError):
             return DEFAULT_REPLY_CYCLE_HINT_MODE
         return mode if type(mode) is str and mode in REPLY_CYCLE_HINT_MODES else DEFAULT_REPLY_CYCLE_HINT_MODE
 
-    def _projection_style(self, context):
+    def _projection_style(self, context, *, values=None):
         """Seal the state projection style (structured vs embodied_prose) alongside the snapshot."""
         try:
-            values, _token = self.service.settings(context)
+            if values is None:
+                values, _token = self.service.settings(context)
             style = values.get("state_projection_style", DEFAULT_STATE_PROJECTION_STYLE)
         except (TaskError, ValueError, KeyError):
             return DEFAULT_STATE_PROJECTION_STYLE

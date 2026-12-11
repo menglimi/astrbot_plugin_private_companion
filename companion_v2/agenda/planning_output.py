@@ -168,7 +168,13 @@ def _daily_active_window(job: dict) -> tuple[datetime, datetime]:
     day = now_local.date()
     material = job.get("material") if isinstance(job.get("material"), dict) else {}
     sleep_sched = material.get("sleep_schedule") if isinstance(material, dict) else None
-    wake_t = _parse_hhmm(sleep_sched.get("expected_wake_time") if isinstance(sleep_sched, dict) else None, 7)
+    sleep_enabled = isinstance(sleep_sched, dict) and bool(sleep_sched.get("enabled"))
+    wake_raw = (
+        (sleep_sched.get("latest_expected_wake_time") or sleep_sched.get("expected_wake_time"))
+        if sleep_enabled
+        else (sleep_sched.get("expected_wake_time") if isinstance(sleep_sched, dict) else None)
+    )
+    wake_t = _parse_hhmm(wake_raw, 7)
     sleep_t = _parse_hhmm(sleep_sched.get("sleep_time") if isinstance(sleep_sched, dict) else None, 23)
     awake_start = datetime.combine(day, wake_t, zone)
     sleep_start = datetime.combine(day, sleep_t, zone)
@@ -181,6 +187,12 @@ def _daily_active_window(job: dict) -> tuple[datetime, datetime]:
         if s_start <= active_start < s_end:
             active_start = max(active_start, s_end)
     active_end = min(end_local, sleep_start)
+    for p_start_utc, p_end_utc in _resolve_projected_sleep_windows(job):
+        p_start, p_end = p_start_utc.astimezone(zone), p_end_utc.astimezone(zone)
+        if p_start <= active_start < p_end:
+            active_start = max(active_start, p_end)
+        elif active_start < p_start < active_end:
+            active_end = min(active_end, p_start)
     return active_start, active_end
 
 
@@ -552,6 +564,31 @@ def _resolve_active_sleep_window(job):
     return None
 
 
+def _resolve_projected_sleep_windows(job):
+    raw = job.get("projected_sleep_windows")
+    if not isinstance(raw, (list, tuple)):
+        return ()
+    windows = []
+    for pair in raw:
+        if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+            continue
+        start, end = pair
+        if isinstance(start, str):
+            try:
+                start = datetime.fromisoformat(start)
+            except ValueError:
+                continue
+        if isinstance(end, str):
+            try:
+                end = datetime.fromisoformat(end)
+            except ValueError:
+                continue
+        if (isinstance(start, datetime) and isinstance(end, datetime)
+                and start.tzinfo is not None and end.tzinfo is not None and start < end):
+            windows.append(_utc_interval(start, end))
+    return tuple(windows)
+
+
 def merge_weekly_schedule_items(fixed_items, indexed_model_items, *, fixed_windows, max_items):
     """Merge deterministic fixed daily entries with non-overlapping model free-time items."""
     fixed = list(fixed_items)
@@ -668,6 +705,7 @@ def parse_output(text, job, *, outfit=None, exploration_queries=None):
     target_zone = ZoneInfo(target_tz_name)
     active_sleep_window = _resolve_active_sleep_window(job) if job["mode"] == "daily" else None
     scheduled_sleep_windows = _resolve_scheduled_sleep_windows(job) if job["mode"] == "daily" else ()
+    projected_sleep_windows = _resolve_projected_sleep_windows(job) if job["mode"] == "daily" else ()
     accepted, accepted_indexes, rejected, seen = [], [], [], set()
     allow_share_seed = job.get("allow_share_seed") is True
     occupied = [_utc_interval(s, e) for s, e in (job.get("occupied_intervals") or ())]
@@ -715,6 +753,9 @@ def parse_output(text, job, *, outfit=None, exploration_queries=None):
             if signature in seen or signature in job["existing"]:
                 rejected.append({"index": index, "code": "duplicate_plan"})
                 continue
+            if any(intervals_overlap(cand_start, cand_end, p_s, p_e) for p_s, p_e in projected_sleep_windows):
+                rejected.append({"index": index, "code": "overlaps_projected_sleep"})
+                continue
             if any(intervals_overlap(cand_start, cand_end, occ_s, occ_e) for occ_s, occ_e in occupied):
                 rejected.append({"index": index, "code": "overlapping_plan"})
                 continue
@@ -738,7 +779,13 @@ def parse_output(text, job, *, outfit=None, exploration_queries=None):
             rejected.append({"index": index, "code": "invalid_plan_item"})
     fixed_weekly_items = job.get("fixed_weekly_items") or ()
     if data["items"] and not accepted and not fixed_weekly_items and any(
-        r["code"] not in ("duplicate_plan", "overlaps_active_sleep", "overlaps_sleep", "overlapping_plan")
+        r["code"] not in (
+            "duplicate_plan",
+            "overlaps_active_sleep",
+            "overlaps_sleep",
+            "overlaps_projected_sleep",
+            "overlapping_plan",
+        )
         for r in rejected
     ):
         wrong_tz = next((r for r in rejected if r["code"] == "wrong_timezone_offset"), None)
