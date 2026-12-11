@@ -1095,9 +1095,9 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             except OSError as exc:
                 logger.warning('[RealityCompanion] 移动端网关状态写入失败: %s', _clean(exc, 160))
 
-    async def _mobile_save_persisted_state_async(self, *, explicit_empty: bool = False) -> None:
+    async def _mobile_save_persisted_state_async(self) -> None:
         """Offload mobile gateway state persistence off the asyncio event loop."""
-        await asyncio.to_thread(self._mobile_save_persisted_state, explicit_empty=explicit_empty)
+        await asyncio.to_thread(self._mobile_save_persisted_state)
 
     def _mobile_load_persisted_state(self) -> tuple[int, int]:
         """Restore unexpired hashed sessions, 30-day refresh tokens, and TTL-valid locations.
@@ -3425,6 +3425,12 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         await self._mobile_save_persisted_state_async()
         self._schedule_v2_location_notification(user_id)
         snapshot = self._mobile_location_snapshot(user_id)
+        self._mobile_emit_location_context(user_id, snapshot, now=now, payload=payload)
+        return ({'ok': True, 'data': snapshot}, 200)
+
+    def _mobile_emit_location_context(
+        self, user_id: str, location: dict[str, Any], *, now: float, payload: dict[str, Any] | None = None,
+    ) -> None:
         bus = self._mobile_extension_bus()
         if bus is not None and bus.events.has_subscribers('device.context_updated'):
             merged_travel, merged_plan, merged_anchor = self._mobile_collect_travel_inputs(user_id, payload)
@@ -3433,11 +3439,10 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
                 device_travel=merged_travel,
                 trip_plan=merged_plan,
                 wifi_anchor=merged_anchor,
-                location=snapshot,
+                location=location,
                 device=self._mobile_device_snapshot(user_id),
                 now=now,
             )
-        return ({'ok': True, 'data': snapshot}, 200)
 
     def _mobile_persona_read(self, user_id: str) -> dict[str, Any]:
         """Use this phone's alias and its current V2 persona identity."""
@@ -3835,20 +3840,35 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         user_id = _clean(auth.get('user_id'), 120)
         with self._mobile_state_lock:
             item = self._mobile_locations.get(user_id)
-            if not item:
+            now = time.time()
+            origin = auth
+            source_ref = _clean(item.get('_source_session_ref'), 120) if item else ''
+            if source_ref and source_ref != auth.get('snapshot_session_ref'):
+                origin = next((
+                    session for session in self._mobile_sessions.values()
+                    if isinstance(session, dict) and session.get('user_id') == user_id
+                    and session.get('snapshot_session_ref') == source_ref
+                    and _number(session.get('expires_at')) > now
+                    and not session.get('pending_host_validation')
+                    and self._mobile_session_matches_pairing(session, auth.get('pairing_hash') or '')
+                ), None)
+            if not item or origin is None:
                 return ({
                     'ok': False,
                     'code': 'mobile_location_reacquire_required',
                     'reacquire_location': True,
                     'message': '当前没有可保活的位置，请重新获取定位',
                 }, 409)
-            now = time.time()
             item['received_at'] = now
             rv1 = item.get('_rv1')
             if isinstance(rv1, dict):
-                expires_at = _number(auth.get('expires_at'), now + self._mobile_location_ttl())
+                expires_at = _number(origin.get('expires_at'), now + self._mobile_location_ttl())
                 rv1['retain_until'] = min(now + self._mobile_location_ttl(), expires_at)
-        return ({'ok': True, 'data': self._mobile_location_snapshot(user_id)}, 200)
+        await self._mobile_save_persisted_state_async()
+        snapshot = self._mobile_location_snapshot(user_id)
+        if self._mobile_locations.get(user_id) is item and snapshot.get('available'):
+            self._mobile_emit_location_context(user_id, snapshot, now=now)
+        return ({'ok': True, 'data': snapshot}, 200)
 
     def _mobile_collect_travel_inputs(
         self,
@@ -4312,7 +4332,7 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
                             self._mobile_refresh_tokens.pop(key, None)
                             self._mobile_revoked_refresh_hashes.add(key)
             self._mobile_snapshot_owner.session_changed(user_id)
-        await self._mobile_save_persisted_state_async(explicit_empty=True)
+        await asyncio.to_thread(self._mobile_save_persisted_state, explicit_empty=True)
         return ({'ok': True, 'data': {'closed': True, 'refresh_revoked': revoke_refresh}}, 200)
 
     @staticmethod
