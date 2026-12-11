@@ -55,6 +55,36 @@ PUBLIC_READING_INSTRUCTION = (
 )
 
 
+def dream_fragment_projection(current_text):
+    """Focus reread dream material on a related fragment when its summary is available."""
+    from companion_v2.memory.search import terms
+
+    query_weights = {}
+    for token in terms(current_text[-240:] if isinstance(current_text, str) else ""):
+        length = len(bytes.fromhex(token[1:]).decode("utf-8"))
+        if length >= 2:
+            query_weights[token] = 2 if length >= 4 else 1
+
+    def score(fragment):
+        return sum(query_weights.get(token, 0) for token in set(terms(fragment)))
+
+    def select(payload):
+        if (not isinstance(payload, dict) or payload.get("kind") != "dream"
+                or payload.get("content_form") != "derived"
+                or not isinstance(payload.get("summary"), str) or not payload["summary"].strip()):
+            return payload
+        fragments = payload.get("dream_fragments")
+        if (not isinstance(fragments, list) or not fragments
+                or any(not isinstance(fragment, str) for fragment in fragments)):
+            return payload
+        # One longer shared word or two short overlaps keep ordinary greetings
+        # from pulling in a dream on the strength of a single shared bigram.
+        best = max(fragments, key=score)
+        return {**payload, "dream_fragments": [best] if score(best) >= 2 else []}
+
+    return select
+
+
 class ConversationLifeContext:
     def __init__(self, reader):
         self.reader = reader
