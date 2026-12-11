@@ -8,7 +8,7 @@ import json
 from types import SimpleNamespace as NS
 import unittest
 
-from astrbot.core.agent.message import Message, TextPart, ThinkPart, ToolCall, dump_messages
+from astrbot.core.agent.message import ImageURLPart, Message, TextPart, ThinkPart, ToolCall, dump_messages
 from astrbot.core.agent.tool import FunctionTool, ToolSet
 from astrbot.core.provider.entities import LLMResponse, ProviderRequest
 
@@ -129,6 +129,11 @@ class WireProjectionZeroRebaseTests(unittest.IsolatedAsyncioTestCase):
             id="call_current",
             function=ToolCall.FunctionBody(name="lookup", arguments="{}"),
         )
+        tool_image = Message(
+            role="user",
+            content=[ImageURLPart(image_url=ImageURLPart.ImageURL(url="https://example.test/tool.png"))],
+        )
+        tool_image._turn_continuation = True
         messages = [
             Message(
                 role="assistant",
@@ -143,6 +148,7 @@ class WireProjectionZeroRebaseTests(unittest.IsolatedAsyncioTestCase):
                 tool_calls=[current_call],
             ),
             Message(role="tool", tool_call_id="call_current", content="当前查询结果"),
+            tool_image,
         ]
         before = copy.deepcopy(messages)
         request = NS(prompt="当前问题", func_tool=ToolSet(tools=[_DummyTool("lookup")]))
@@ -158,6 +164,7 @@ class WireProjectionZeroRebaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(projected[3].content[0].think, "当前工具循环的推理")
         self.assertEqual(projected[3].tool_calls, [current_call])
         self.assertEqual(projected[4].content, "当前查询结果")
+        self.assertIs(projected[5], tool_image)
         self.assertTrue(tool_call_pairing_is_legal(projected))
 
     def test_disabled_reasoning_trim_preserves_history_but_still_repairs_tool_pairs(self):
