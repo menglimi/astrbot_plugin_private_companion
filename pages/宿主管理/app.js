@@ -1328,7 +1328,7 @@
     if (value === "uninitialized" && isEnabled()) {
       return hasSavedRoleMappings() ? "角色已映射，等待准备" : "等待角色映射";
     }
-    return ({ running: "运行中", new: "正在准备", stopped: "已停止", uninitialized: "等待角色映射", unloaded: "正在准备" })[value] || "状态待核对";
+    return ({ running: "运行中", new: "正在准备", stopped: "已停止", faulted: "已因故障停止", uninitialized: "等待角色映射", unloaded: "正在准备" })[value] || "状态待核对";
   }
   function hasSavedRoleMappings() {
     return (status?.targets || []).some(target => Array.isArray(target?.roles) && target.roles.length > 0);
@@ -2195,12 +2195,24 @@
     $("connection").dataset.state = "ready";
     $("status-heading").textContent = isEnabled() ? "配置已加载" : "插件未启用或配置无效";
     paintStatusValue("profile", "陪伴运行范围");
-    paintStatusValue("runtime-state", stateLabel(status.state || status.session_state || (status.configured ? "new" : "unloaded")));
+    const runtimeState = status.state || status.session_state || (status.configured ? "new" : "unloaded");
+    paintStatusValue("runtime-state", stateLabel(runtimeState));
     paintStatusValue("accepting", isAccepting() ? "正在运行" : "未运行");
-    $("safety-note").textContent = isAccepting()
-      ? "已接入账号下归入角色的人格自动处理其会话；主动消息按各窗口权限发送。"
-      : hasSavedRoleMappings() ? "角色映射已保存；准备并启动后开始处理对应会话。"
-        : "保存角色映射后，插件会自动准备并运行对应窗口。";
+    if (runtimeState === "faulted") {
+      const code = labelFor(status.failure_code) || (
+        typeof status.failure_code === "string" && /^[a-z][a-z0-9_]{0,127}$/.test(status.failure_code)
+          ? `错误码 ${status.failure_code}` : "请查看 AstrBot 日志中的 CompanionV2 详情"
+      );
+      const fenced = ["supervisor_fenced", "supervisor_generation_conflict"].includes(status.failure_code);
+      const recovery = fenced ? "请在当前接管的实例中查看运行状态。" : "请检查日志，修正原因后重新启动宿主。";
+      $("safety-note").textContent = `陪伴宿主已停止。 ${code.replace(/[。！？]$/, "")}。 ${recovery}`;
+    } else {
+      $("safety-note").textContent = isAccepting()
+        ? "已接入账号下归入角色的人格自动处理其会话，主动消息按各窗口权限发送。"
+        : hasSavedRoleMappings() ? "角色映射已保存。准备并启动后开始处理对应会话。"
+          : "保存角色映射后，插件会自动准备并运行对应窗口。";
+    }
+    $("safety-note").classList?.toggle("is-faulted", runtimeState === "faulted");
     $("safety-note").hidden = !$("safety-note").textContent;
     if (showNotice && (status.last_failure?.code || status.settings_error)) {
       const code = status.last_failure?.code || status.settings_error;

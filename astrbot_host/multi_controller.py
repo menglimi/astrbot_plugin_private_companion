@@ -1189,6 +1189,10 @@ class AstrBotMultiController:
             ),
             solar_term_port=configured_solar_term_port(
                 self.config.get("solar_terms") if isinstance(self.config, dict) else None))
+        from .host_fault_notice import notify_host_fault
+
+        session = self.session
+        session.application.on_driver_fault = lambda detail: notify_host_fault(self, session, detail)
         phone_roles = await asyncio.to_thread(self.authority.phone_role_aliases)
         await asyncio.to_thread(self.session.application.phone_settings.adopt_role_aliases, phone_roles, self.now())
         from .worker_lifecycle import AstrBotWorkerLifecycle

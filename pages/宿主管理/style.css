@@ -208,6 +208,8 @@ h1 { margin: 0; font-size: clamp(25px, 4vw, 34px); line-height: 1.22; letter-spa
 dt { margin-bottom: 6px; color: var(--muted); font-size: var(--fs-micro); }
 dd { margin: 0; font-size: 14px; font-weight: 680; line-height: 1.45; word-break: break-word; }
 .safety-note, .permission-note { margin: 0; color: var(--muted); font-size: var(--fs-micro); line-height: 1.6; }
+.safety-note.is-faulted { color: var(--danger); font-size: var(--fs-tiny); }
+.safety-note.is-faulted::before { color: currentColor; }
 .safety-note::before { margin-right: 7px; color: var(--accent); content: "●"; font-size: 9px; vertical-align: 1px; }
 .account-runtime { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--line); }
 .account-runtime-heading, .account-runtime-title { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }

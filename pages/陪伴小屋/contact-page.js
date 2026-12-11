@@ -676,7 +676,7 @@ window.CompanionContactPage = (() => {
     data.recipientSaving = true; render();
     try {
       const payload = await api("POST", "setup/proactive-recipient", {target_id:data.recipientDraft});
-      if (live(ticket)) { applyRecipients(payload); notice("测试收件人已保存，仅影响手动消息测试。"); }
+      if (live(ticket)) { applyRecipients(payload); notice("测试收件人已保存。启用宿主故障通知后，此私聊也会接收故障告警。"); }
     } catch (error) {
       if (live(ticket)) { data.recipientError = "收件人保存失败，请重新读取并确认核心管理员权限。"; notice(data.recipientError, true); }
     } finally {

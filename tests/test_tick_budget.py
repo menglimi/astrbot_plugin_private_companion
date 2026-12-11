@@ -216,6 +216,7 @@ class DrivePassBudgetTests(HostFixture, unittest.IsolatedAsyncioTestCase):
     async def test_driver_recovers_without_closing_intake(self):
         host = self.host()
         app = host.application
+        app.on_driver_fault = AsyncMock()
         app.DRIVER_RESTART_DELAYS_SECONDS = (0,)
         advance_foreground = app._advance_foreground
         retrying = []
@@ -235,10 +236,12 @@ class DrivePassBudgetTests(HostFixture, unittest.IsolatedAsyncioTestCase):
         self.assertFalse(health["retrying"])
         self.assertIsNotNone(health["last_recovered_at"])
         self.assertEqual(app.driver_health(now=app.now() + timedelta(hours=24))["recovered_count_24h"], 0)
+        app.on_driver_fault.assert_not_awaited()
 
     async def test_fenced_driver_stops_without_restarting(self):
         host = self.host()
         app = host.application
+        app.on_driver_fault = AsyncMock()
         drive_once = AsyncMock(side_effect=TaskError("supervisor_fenced", "another host took over"))
         with patch.object(app, "_drive_once", drive_once), self.assertLogs("companion_v2.host.application", "ERROR"):
             await self.start(host)
@@ -247,10 +250,12 @@ class DrivePassBudgetTests(HostFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(app.state, "faulted")
         self.assertEqual(app.failure_code, "supervisor_fenced")
         self.assertEqual(app.driver_health(now=app.now())["failure_reason"], "fenced")
+        app.on_driver_fault.assert_not_awaited()
 
     async def test_driver_closes_intake_after_repeated_failures(self):
         host = self.host()
         app = host.application
+        app.on_driver_fault = AsyncMock()
         app.DRIVER_RESTART_DELAYS_SECONDS = (0,)
         drive_once = AsyncMock(side_effect=RuntimeError("persistent driver error"))
         with patch.object(app, "_drive_once", drive_once), self.assertLogs("companion_v2.host.application", "WARNING"):
@@ -263,6 +268,8 @@ class DrivePassBudgetTests(HostFixture, unittest.IsolatedAsyncioTestCase):
         self.assertFalse(health["retrying"])
         self.assertEqual(health["recovered_count_24h"], 0)
         self.assertEqual(health["failure_reason"], "retry_exhausted")
+        app.on_driver_fault.assert_awaited_once_with(app.failure_detail)
+        self.assertEqual(app.failure_detail["error_type"], "RuntimeError")
 
     async def test_a_transient_sqlite_lock_is_deferred_instead_of_killing_the_host(self):
         attempts = []

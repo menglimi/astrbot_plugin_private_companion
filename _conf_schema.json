@@ -136,6 +136,12 @@
       }
     }
   },
+  "host_fault_notice_enabled": {
+    "description": "宿主故障时通知核心管理员",
+    "hint": "正常运行的后台循环用尽恢复次数后，向「主动联系」中的测试收件人私聊发送一次故障通知。只有一位核心管理员时可直接使用该私聊。",
+    "type": "bool",
+    "default": false
+  },
   "qzone_credential_watch": {
     "description": "QQ 空间凭据自动恢复",
     "hint": "空间已启用时在后台尝试恢复凭据，按连接状态退避。可向同一 QQ 账号下的核心管理员私聊报告状态。",
