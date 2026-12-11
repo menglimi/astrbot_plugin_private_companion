@@ -1000,7 +1000,8 @@ def capture(planner, context, instruction, mode, slot, occurrence=None, *, weath
         coverage["recent_daily_plans_partial"] = inventory["recent_daily_plans_partial"]
         for start, record in inventory["recent_daily_plans"]:
             detail = record.get("details", {}).get("0", record["detail"])
-            projected = {"date": datetime.fromisoformat(start).astimezone(zone).date().isoformat(),
+            local_start = datetime.fromisoformat(start).astimezone(zone)
+            projected = {"date": local_start.date().isoformat(), "start_time": local_start.strftime("%H:%M"),
                          "title": record["title"][:96], "detail": detail[:120]}
             if not offer(recent_daily_plans, projected, ()):
                 coverage["recent_daily_plans_partial"] = True

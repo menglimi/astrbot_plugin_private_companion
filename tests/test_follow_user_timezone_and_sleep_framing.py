@@ -637,6 +637,14 @@ class FollowUserTimezoneAndSleepFramingTests(unittest.TestCase):
                 )
                 self.assertEqual(same_tz, ())
 
+                plan_doc["schedule"]["timezone_name"] = "Asia/Shanghai"
+                with rt.transaction() as conn:
+                    conn.execute("UPDATE calendar_records SET record_json = ? WHERE owner_key = ? AND record_id = ?",
+                                 (json.dumps(plan_doc, ensure_ascii=False), role_key, plan_doc["id"]))
+                self.assertEqual(records.in_progress_foreign_timezone_daily_plans(
+                    ctx, at=now, effective_tz="Asia/Shanghai",
+                ), ())
+
                 # Marking state_stale must prevent _idle_skip_reason from returning idle_no_change.
                 maint = object.__new__(StateMaintenance)
                 maint.closed = False

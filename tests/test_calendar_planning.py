@@ -12,7 +12,7 @@ from companion_v2.agenda.models import Frequency, Schedule
 from companion_v2.agenda.planning import KIND, CalendarPlanning, planning_profile
 from companion_v2.agenda.planning_config import configured_annual_calendars, planning_values
 from companion_v2.agenda.planning_inputs import capture, validate, MATERIAL_CHARS, planning_calendar_context
-from companion_v2.agenda.planning_output import INSTRUCTION, INTERVENTION_INSTRUCTION, parse_output
+from companion_v2.agenda.planning_output import INSTRUCTION, INTERVENTION_INSTRUCTION, evaluate_daily_plan_quality, parse_output
 from companion_v2.agenda.planning import _is_meal_block
 from companion_v2.configuration.models import ConfigurationError
 from companion_v2.configuration.registry import FieldRegistry
@@ -156,6 +156,33 @@ class PlanningOutputTests(unittest.TestCase):
         items, rejected = parse_output(text, self.job())
         self.assertEqual([item[0]["title"] for item in items], ["读下一小节"])
         self.assertEqual(rejected, ())
+
+    def test_daily_quality_flags_nearby_slots_with_reworded_titles_and_repeated_details(self):
+        zone = ZoneInfo("Asia/Shanghai")
+        start = datetime(2026, 12, 11, 8, 0, tzinfo=zone)
+        job = self.job()
+        job.update(at=start, end=start + timedelta(hours=13), material={"recent_daily_plans": [
+            {"date": "2026-12-10", "start_time": "09:10", "title": "早餐桌旁",
+             "detail": "先切一片蜜橘再泡红茶配煎蛋和刚烤好的面包"},
+            {"date": "2026-12-10", "start_time": "13:15", "title": "午后练习",
+             "detail": "用铅笔标出曲谱上的换气记号并把四个难段慢速弹一遍"},
+            {"date": "2026-12-10", "start_time": "17:00", "title": "散步",
+             "detail": "沿江绕过公园等冬天的太阳落下之后回家"},
+        ]})
+        rows = [
+            output(start=(start + timedelta(hours=1)).isoformat(), title="窗边热饮",
+                   detail="泡红茶配煎蛋和刚烤好的面包，切一片蜜橘留到最后"),
+            output(start=(start + timedelta(hours=5)).isoformat(), title="排练节目",
+                   detail="用铅笔标出曲谱上的换气记号，慢速练习较难的段落"),
+            output(start=(start + timedelta(hours=9)).isoformat(), title="整理帐本",
+                   detail="把最近的报销单和家里需要补的清洁用品逐项列起来"),
+        ]
+        plans, rejects = parse_output(json.dumps({"items": rows}), job)
+        self.assertEqual(rejects, ())
+        self.assertTrue(any("过于雷同" in issue for issue in evaluate_daily_plan_quality(plans, job)))
+        rows[0]["detail"] = "去楼下吃云吞，多绕一段路看看新开的花店"
+        varied, _ = parse_output(json.dumps({"items": rows}), job)
+        self.assertFalse(any("过于雷同" in issue for issue in evaluate_daily_plan_quality(varied, job)))
 
     def test_intervention_can_refine_an_active_role_plan_without_moving_it(self):
         plan = {

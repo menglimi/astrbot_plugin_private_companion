@@ -45,7 +45,7 @@ refine 只输出 {"detail":"指定期次接下来准备怎么做"}，不改时�
 MODE_INSTRUCTIONS = {
     "daily": (
         "当前为短期（当日）规划：在今天剩余时段内，围绕既有中长期节点、进行中的目标/技能和角色日常节奏，"
-        "挑选当前值得做的少量具体事项，"
+        "挑选当前值得做的少量具体事项，标题写清一个主要动作，"
         "与既有日程错开并留足呼吸与空闲，不把全天排成紧绷流水线。"
     ),
     "horizon": (
@@ -70,7 +70,7 @@ DAILY_DENSITY_INSTRUCTIONS = {
         "当前为短期（当日）规划（密度：充实全天）：在今天剩余可活动时段内（遵循 sleep_schedule 作息，不侵占睡眠时间），"
         "结合角色人设、日常习惯、进行中的目标/技能与既有节点，安排约 6–10 项覆盖上午、午间、下午与晚间主要时段的连贯日常计划"
         "（总数不超过 max_items；若剩余时段较短则按剩余小时同比缩减），包含主线事务、用餐、外出或休整与晚间收尾，"
-        "各段之间保留合理间隙与真实生活感。"
+        "各段之间保留合理间隙，可以随天气、星期和今日心境留出真实的小插曲。"
     ),
 }
 
@@ -122,6 +122,26 @@ def themes_similar(title_a: str, title_b: str) -> bool:
         if union > 0 and (len(bi_a & bi_b) / union) >= 0.5:
             return True
     return False
+
+
+def _repeated_daily_slot(event: dict, local_start: datetime, earlier: dict) -> bool:
+    if themes_similar(event.get("title"), earlier.get("title")):
+        return True
+    try:
+        previous_time = time.fromisoformat(earlier["start_time"])
+    except (KeyError, TypeError, ValueError):
+        return False
+    now_minutes = local_start.hour * 60 + local_start.minute
+    previous_minutes = previous_time.hour * 60 + previous_time.minute
+    if abs(now_minutes - previous_minutes) > 60:
+        return False
+
+    detail = normalize_plan_theme(event.get("detail"))
+    past_detail = normalize_plan_theme(earlier.get("detail"))
+    trigrams = {detail[index:index + 3] for index in range(len(detail) - 2)}
+    past_trigrams = {past_detail[index:index + 3] for index in range(len(past_detail) - 2)}
+    shared = len(trigrams & past_trigrams)
+    return shared >= 5 and shared >= min(len(trigrams), len(past_trigrams)) * 0.45
 
 
 def _parse_hhmm(raw: object, default_hour: int) -> time:
@@ -253,22 +273,21 @@ def evaluate_daily_plan_quality(accepted_items, job: dict) -> tuple[str, ...]:
     recent_plans = material.get("recent_daily_plans") if isinstance(material, dict) else None
     if isinstance(recent_plans, list) and recent_plans:
         cutoff_day = (local_day - timedelta(days=3)).isoformat()
-        recent_titles = [
-            str(entry.get("title") or "")
-            for entry in recent_plans
-            if isinstance(entry, dict) and str(entry.get("date") or "") >= cutoff_day and entry.get("title")
+        recent_plans = [
+            entry for entry in recent_plans
+            if isinstance(entry, dict) and cutoff_day <= str(entry.get("date") or "") < local_day.isoformat()
         ]
-        non_fixed_titles = [
-            event["title"]
+        non_fixed = [
+            (event, _event_window(event)[0].astimezone(zone))
             for event, basis in accepted_items
-            if not (isinstance(basis, dict) and basis.get("fixed"))
+            if not (isinstance(basis, dict) and (basis.get("fixed") or basis.get("source") == "weekly_schedule"))
         ]
-        if len(non_fixed_titles) >= 2 and recent_titles:
+        if len(non_fixed) >= 2 and recent_plans:
             repeated = [
-                title for title in non_fixed_titles
-                if any(themes_similar(title, prev) for prev in recent_titles)
+                event["title"] for event, local_start in non_fixed
+                if any(_repeated_daily_slot(event, local_start, prev) for prev in recent_plans)
             ]
-            if len(repeated) >= 2 and (len(repeated) / len(non_fixed_titles)) >= 0.6:
+            if len(repeated) >= 2 and (len(repeated) / len(non_fixed)) >= 0.6:
                 sample = "、".join(repeated[:3])
                 issues.append(
                     f"本次多项自由安排（{sample}）与近 3 天日程过于雷同；"

@@ -282,6 +282,8 @@ class CalendarRecords(VersionedRecords):
         for _, record in sorted(records.items()):
             if (record["state"] != "accepted"
                     or (record.get("planning") or {}).get("mode") != "daily"
+                    or (record.get("planning") or {}).get("fixed") is True
+                    or (record.get("planning") or {}).get("source") == "weekly_schedule"
                     or record["schedule"]["frequency"] != "once"
                     or record["exceptions"]
                     or record.get("reminder_id")
@@ -292,12 +294,15 @@ class CalendarRecords(VersionedRecords):
                 duration_minutes = int(record.get("duration_minutes") or 0)
             except (TypeError, ValueError, KeyError):
                 continue
+            if anchor.tzinfo is None:
+                continue
             anchor_utc = anchor.astimezone(timezone.utc)
             end_utc = anchor_utc + timedelta(minutes=max(1, duration_minutes))
             if not (anchor_utc <= at_utc < end_utc):
                 continue
             slot = (record.get("planning") or {}).get("slot")
-            plan_tz = record.get("schedule", {}).get("timezone")
+            schedule = record.get("schedule") or {}
+            plan_tz = schedule.get("timezone_name") or schedule.get("timezone")
             if not isinstance(plan_tz, str) or not plan_tz.strip():
                 if isinstance(slot, str) and slot.startswith(("daily:", "horizon:")):
                     parts = slot.split(":")
