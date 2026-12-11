@@ -98,7 +98,7 @@ window.CompanionAppearancePage = (() => {
     </div>
   `;
 
-  let root = null, state = null, version = 0, unsubBrandIcon = null, onConfigTierEvent = null;
+  let root = null, state = null, version = 0, unsubBrandIcon = null, unsubExperience = null, onConfigTierEvent = null;
 
   const esc = value => String(value ?? "").replace(/[&<>"']/g,
     ch => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]));
@@ -820,6 +820,12 @@ window.CompanionAppearancePage = (() => {
         if (ticket === version && root) render();
       });
     }
+    if (typeof window.CompanionExperiencePresets?.subscribe === "function") {
+      unsubExperience = window.CompanionExperiencePresets.subscribe(() => {
+        if (ticket === version && root) window.CompanionExperiencePresets?.syncHost?.(root);
+      });
+    }
+    void window.CompanionExperiencePresets?.refreshLiveStatus?.();
     /* product.appearance() 在宿主注入完成前读不到值。挂载时如果不是 ready，
        补一次读取——不轮询，只补一拍，避免在预览环境里空转。 */
     if (!state.ready) setTimeout(() => {
@@ -840,6 +846,7 @@ window.CompanionAppearancePage = (() => {
       onConfigTierEvent = null;
     }
     if (unsubBrandIcon) { try { unsubBrandIcon(); } catch (_) {} unsubBrandIcon = null; }
+    if (unsubExperience) { try { unsubExperience(); } catch (_) {} unsubExperience = null; }
     root?.removeEventListener("click", onClick);
     root?.removeEventListener("keydown", onKeydown);
     window.removeEventListener?.("companion:view-mode-changed", syncViewMode);

@@ -627,7 +627,7 @@
 .output-work-cover-frame img{width:100%;height:100%;object-fit:cover;display:block;opacity:0;transition:opacity var(--dur) ease}
 .output-work-cover-frame[data-cover-state="ready"] img{opacity:1}
 .output-work-cover-caption{display:grid;justify-items:start;gap:var(--sp-2);min-width:0}
-.output-work-cover-badge{display:inline-flex;align-items:center;padding:var(--sp-1) var(--sp-2);border-radius:var(--r-pill);background:var(--t-accent-quiet);color:var(--t-accent-ink);font-size:var(--fs-micro);font-weight:600;line-height:1.2}
+.output-work-cover-badge{display:inline-flex;align-items:center;padding:var(--sp-1) var(--sp-2);border-radius:var(--r-xs);background:var(--t-accent-quiet);color:var(--t-accent-ink);font-size:var(--fs-micro);font-weight:600;line-height:1.2}
 .output-work-cover-type{color:var(--t-text-strong);font-size:var(--fs-tiny);font-weight:600}
 .output-work-cover-dims{color:var(--t-text-faint);font-family:var(--numeric-font);font-size:var(--fs-micro)}
 .output-work-text{line-height:1.9;overflow-wrap:anywhere}

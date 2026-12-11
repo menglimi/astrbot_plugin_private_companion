@@ -16,6 +16,7 @@ window.CompanionDecisionPage = (() => {
   let root = null;
   let activeView = "overview";
   let replyStatus = null;
+  let unsubExperience = null;
   /* 当前窗口的作用域（private / group）。由挂载方给出；空串表示还没读到，
      按「不知道」处理，只显示不分作用域的页签。 */
   let scopeKind = "";
@@ -413,8 +414,7 @@ window.CompanionDecisionPage = (() => {
 
   function onClick(event) {
     if (window.CompanionExperiencePresets?.handleActionClick(event, {onRefresh: () => {
-      const card = root?.querySelector?.("[data-experience-presets-host]");
-      if (card) card.outerHTML = window.CompanionExperiencePresets.renderCard({variant:"compact", surface:"decision"});
+      window.CompanionExperiencePresets?.syncHost?.(root);
       renderPanels();
     }})) return;
     const retry = event.target?.closest?.("[data-participation-retry]");
@@ -870,6 +870,12 @@ window.CompanionDecisionPage = (() => {
     /* 挂载方给的是插件相对路径（页面桥只收这种），这里只管在后面拼子路径。 */
     harassment.endpoint = nextEndpoint;
     render(options.groupSettingsMarkup || "");
+    if (!unsubExperience && typeof window.CompanionExperiencePresets?.subscribe === "function") {
+      unsubExperience = window.CompanionExperiencePresets.subscribe(() => {
+        if (root) window.CompanionExperiencePresets?.syncHost?.(root);
+      });
+    }
+    void window.CompanionExperiencePresets?.refreshLiveStatus?.();
     if (harassment.endpoint && harassmentApplies() && !harassment.data) void loadHarassment();
   }
 
@@ -894,6 +900,7 @@ window.CompanionDecisionPage = (() => {
 
   function unmount() {
     window.CompanionLayaControlCenter?.unmount?.();
+    if (unsubExperience) { try { unsubExperience(); } catch (_) {} unsubExperience = null; }
     if (root) {
       root.removeEventListener?.("click", onClick);
       root.removeEventListener?.("keydown", onKeydown);

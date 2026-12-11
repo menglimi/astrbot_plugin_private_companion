@@ -155,6 +155,7 @@ window.CompanionQuickstartWizard = (() => {
   let root = null;
   let onDone = null;
   let onSwitchFull = null;
+  let unsubExperience = null;
 
   function initialState() {
     return {
@@ -867,6 +868,9 @@ window.CompanionQuickstartWizard = (() => {
         : state.setupStatus?.pending_preset_count ? '<div class="qs-notice is-warn" role="status">有预设正在等待窗口绑定和宿主就绪。</div>' : ""}
       ${state.loading ? '<p class="qs-loading">正在读取开箱状态…</p>' : stepContentMarkup()}
     </section>`;
+    if (!state.loading && state.step === 3 && window.CompanionProduct?.role?.()) {
+      void window.CompanionExperiencePresets?.refreshLiveStatus?.();
+    }
   }
 
   function onClick(event) {
@@ -944,6 +948,7 @@ window.CompanionQuickstartWizard = (() => {
   }
 
   function unmount() {
+    if (unsubExperience) { try { unsubExperience(); } catch (_) {} unsubExperience = null; }
     if (root) {
       root.removeEventListener("click", onClick);
       root.removeEventListener("input", onInput);
@@ -964,6 +969,11 @@ window.CompanionQuickstartWizard = (() => {
     root.addEventListener("click", onClick);
     root.addEventListener("input", onInput);
     root.addEventListener("change", onInput);
+    if (typeof window !== "undefined" && typeof window.CompanionExperiencePresets?.subscribe === "function") {
+      unsubExperience = window.CompanionExperiencePresets.subscribe(() => {
+        if (root && state?.step === 3) window.CompanionExperiencePresets?.syncHost?.(root);
+      });
+    }
     render();
     void loadInitial();
   }
