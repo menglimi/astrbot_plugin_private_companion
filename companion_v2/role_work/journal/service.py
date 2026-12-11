@@ -16,15 +16,35 @@ from companion_v2.role_work.ledger import PersistentRoleLifeLedger
 from companion_v2.sources.dependencies import (
     active_validation_batch,
     is_unguarded_checked,
+    prefetch_sources_in_batch,
     validation_batch,
 )
 from companion_v2.sources.repositories import SourceRepository
 from companion_v2.storage.models import OperationState
+from companion_v2.storage.read_cache import cached_read, mutate_table
 from companion_v2.storage.repositories import OperationRepository
 
 from . import codec
 from .models import (DerivativeRecord, JournalEntry, JournalHead, JournalKey, JournalKind,
                      JournalReceipt, JournalRef, JournalState, local_day, revision)
+
+
+_JOURNAL_READ_TABLES = frozenset({
+    "role_journals",
+    "role_journal_derivatives",
+    mutate_table("sources"),
+    "source_dependencies",
+    "role_activities",
+    "identity_policy_metadata",
+    "identity_bindings",
+    "identity_grants",
+    "role_bindings",
+    "object_policy_metadata",
+    "subject_access_tiers",
+    "access_objects",
+    "object_access_shares",
+})
+_JOURNAL_CACHE_BUCKET_SECONDS = 30
 
 
 class RoleJournalService:
@@ -55,15 +75,57 @@ class RoleJournalService:
         if not isinstance(key, JournalKey):
             raise ValueError("journal key must be explicit")
         self._owner(key.owner)
-        entry_key = digest(key)
         if batch is not None:
+            key_digests = batch.extras.setdefault("role_journal.key_digests", {})
+            entry_key = key_digests.get(key)
+            if entry_key is None:
+                entry_key = digest(key)
+                key_digests[key] = entry_key
             row_cache = batch.extras.get("role_journal.rows")
             if row_cache is not None and entry_key in row_cache:
                 return row_cache[entry_key]
+        else:
+            entry_key = digest(key)
         row = self.runtime.read_one("SELECT * FROM role_journals WHERE entry_key = ?", (entry_key,))
         if batch is not None:
             batch.extras.setdefault("role_journal.rows", {})[entry_key] = row
         return row
+
+    def _prefetch_rows(self, candidates, checked, batch):
+        if batch is None or not batch.active:
+            return
+        row_cache = batch.extras.setdefault("role_journal.rows", {})
+        key_digests = batch.extras.setdefault("role_journal.key_digests", {})
+        missing_keys = []
+        seen = set()
+        inst_id = self.runtime.installation_id
+        for candidate in candidates:
+            if (not isinstance(candidate, JournalKey)
+                    or candidate in checked
+                    or candidate.owner.installation_id != inst_id):
+                continue
+            entry_key = key_digests.get(candidate)
+            if entry_key is None:
+                entry_key = digest(candidate)
+                key_digests[candidate] = entry_key
+            if entry_key not in row_cache and entry_key not in seen:
+                seen.add(entry_key)
+                missing_keys.append(entry_key)
+        if len(missing_keys) <= 1:
+            return
+        placeholders = ",".join("?" for _ in missing_keys)
+        rows = self.runtime.read_all(
+            f"SELECT * FROM role_journals WHERE entry_key IN ({placeholders})",
+            tuple(missing_keys),
+        )
+        found = set()
+        for row in rows:
+            ek = row["entry_key"]
+            found.add(ek)
+            row_cache[ek] = row
+        for ek in missing_keys:
+            if ek not in found:
+                row_cache[ek] = None
 
     def head(self, key):
         row = self._row(key)
@@ -214,6 +276,13 @@ class RoleJournalService:
                     if activity.reading is not None:
                         sources.append(activity.reading.source)
                         source_hashes[activity.reading.source] = activity.reading.content_hash
+            if batch is not None and sources:
+                uncached_sources = [
+                    src for src in sources
+                    if (src, source_hashes.get(src)) not in checked_sources
+                ]
+                if uncached_sources:
+                    prefetch_sources_in_batch(self.runtime, batch, uncached_sources)
             for source in sources:
                 check_key = (source, source_hashes.get(source))
                 if check_key not in checked_sources:
@@ -229,6 +298,8 @@ class RoleJournalService:
                         all_unguarded = False
             if audience_cache is not None:
                 children_edges[current] = tuple(ref.key for ref in entry.draft.journals)
+            if batch is not None and len(entry.draft.journals) > 1:
+                self._prefetch_rows((ref.key for ref in entry.draft.journals), checked, batch)
             pending.extend((ref.key, ref.revision) for ref in entry.draft.journals)
         if (
             validated_cache is not None
@@ -319,14 +390,34 @@ class RoleJournalService:
 
     def get(self, key, *, observed_at=None):
         at = self._time(observed_at)
-        with self.runtime.read_snapshot(), validation_batch(self.runtime, at):
+        if active_validation_batch(self.runtime, at) is not None:
             return self._validated(key, at)
+        cache_key = ("role_journal.get", key, int(at.timestamp() // _JOURNAL_CACHE_BUCKET_SECONDS))
+
+        def _load():
+            with self.runtime.read_snapshot(), validation_batch(self.runtime, at):
+                return self._validated(key, at)
+
+        return cached_read(self.runtime, cache_key, _JOURNAL_READ_TABLES, _load, singleflight=True)
 
     def get_for_audience(self, key, *, scope, recipient, observed_at=None):
         """Check the entire ancestry's scope and source audience; grants no action permission."""
         at = self._time(observed_at)
-        with self.runtime.read_snapshot(), validation_batch(self.runtime, at):
+        if active_validation_batch(self.runtime, at) is not None:
             return self._validated(key, at, scope=scope, recipient=recipient)
+        cache_key = (
+            "role_journal.get_for_audience",
+            key,
+            scope,
+            recipient,
+            int(at.timestamp() // _JOURNAL_CACHE_BUCKET_SECONDS),
+        )
+
+        def _load():
+            with self.runtime.read_snapshot(), validation_batch(self.runtime, at):
+                return self._validated(key, at, scope=scope, recipient=recipient)
+
+        return cached_read(self.runtime, cache_key, _JOURNAL_READ_TABLES, _load, singleflight=True)
 
     def context_days(self, owner, scope, *, observed_at, limit=32):
         """Recent same-scope metadata; every selected body still requires an authorized read."""

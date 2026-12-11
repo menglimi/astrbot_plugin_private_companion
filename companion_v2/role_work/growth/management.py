@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
+
 from companion_v2.execution.models import TaskContext, TaskError, digest, require
 from companion_v2.execution.service import outcome
 from companion_v2.foundation.refs import ReferenceValidationError, RoleOwnerRef, ScopeKind, SourceRef, SubjectKind
@@ -10,8 +12,26 @@ from companion_v2.identity_policy.object_access import ObjectAccessPolicy
 from companion_v2.identity_policy.personas import PersonaDirectory
 from companion_v2.sources.dependencies import validation_batch
 from companion_v2.sources.repositories import SourceRepository
+from companion_v2.storage.read_cache import cached_read
 
 from .models import GrowthKind, GrowthState, RoleGrowthRecord
+
+
+_GROWTH_LIST_TABLES = frozenset({
+    "role_growth_records",
+    "role_growth_revisions",
+    "sources",
+    "source_dependencies",
+    "identity_policy_metadata",
+    "identity_bindings",
+    "identity_grants",
+    "role_bindings",
+    "object_policy_metadata",
+    "subject_access_tiers",
+    "access_objects",
+    "object_access_shares",
+})
+_GROWTH_LIST_CACHE_BUCKET_SECONDS = 15
 
 
 class RoleGrowthManagement:
@@ -128,16 +148,32 @@ class RoleGrowthManagement:
         except (TypeError, ValueError):
             raise TaskError("growth_query_invalid", "unknown growth state or kind") from None
         at = self.ledger.now()
-        with self.runtime.read_snapshot(), validation_batch(self.runtime, at):
-            owner, policy_revision = self._authorize(operator, context, at)
-            records = self.ledger.for_role(owner, scope=context.scope, state=selected_state,
-                kind=selected_kind, limit=limit + 1, after_id=after_id)
-            page = records[:limit]
-            return {"context_key": context.key, "role_id": owner.persona_id,
-                "subject_id": context.actor.subject.subject_id, "operator_id": operator.subject.subject_id,
-                "create_token": self._token(operator, context, "new-growth", 0, policy_revision),
-                "items": [self._project(record, operator, context, policy_revision, at) for record in page],
-                "next_cursor": page[-1].growth_id if len(records) > limit else None}
+        cache_key = (
+            "role_growth.list",
+            context.key,
+            operator.subject.subject_id,
+            operator.binding_id,
+            operator.binding_revision,
+            selected_state.value if selected_state is not None else None,
+            selected_kind.value if selected_kind is not None else None,
+            limit,
+            after_id,
+            int(at.timestamp() // _GROWTH_LIST_CACHE_BUCKET_SECONDS),
+        )
+
+        def _load_list():
+            with self.runtime.read_snapshot(), validation_batch(self.runtime, at):
+                owner, policy_revision = self._authorize(operator, context, at)
+                records = self.ledger.for_role(owner, scope=context.scope, state=selected_state,
+                    kind=selected_kind, limit=limit + 1, after_id=after_id)
+                page = records[:limit]
+                return {"context_key": context.key, "role_id": owner.persona_id,
+                    "subject_id": context.actor.subject.subject_id, "operator_id": operator.subject.subject_id,
+                    "create_token": self._token(operator, context, "new-growth", 0, policy_revision),
+                    "items": [self._project(record, operator, context, policy_revision, at) for record in page],
+                    "next_cursor": page[-1].growth_id if len(records) > limit else None}
+
+        return deepcopy(cached_read(self.runtime, cache_key, _GROWTH_LIST_TABLES, _load_list))
 
     @outcome
     def evidence(self, *, operator, context, growth_id):

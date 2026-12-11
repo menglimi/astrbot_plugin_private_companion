@@ -1,23 +1,29 @@
 """Authenticated Dashboard routes for private writing and role routines."""
 
 import asyncio
+from copy import deepcopy
 import json
+import time
 
 from astrbot.api.web import request
 
 from companion_v2.execution.models import TaskError
 from companion_v2.foundation.outcome import Outcome
-from companion_v2.role_work.life.management import RoleLifeManagement
+from companion_v2.role_work.life.management import RoleLifeManagement, _LIFE_STATUS_TABLES
+from companion_v2.storage.read_cache import CONFIGURATION_STORE_TABLES, RevisionReadCache
 from companion_v2.storage.runtime import StorageOpenError
 
 from .management_identity import dashboard_operator
 
 PREFIX = "/astrbot_plugin_private_companion/life"
+LIFE_STATUS_CACHE_SECONDS = 5.0
 
 
 class LifeWebAPI:
     def __init__(self, controller):
         self.controller = controller
+        self._status_lock = asyncio.Lock()
+        self._status_cache = None
 
     def routes(self):
         return [(PREFIX, self.status, ["GET"], "Read private journals and role routines"),
@@ -53,6 +59,43 @@ class LifeWebAPI:
         session, runtime, observed_at, _profile_id, _target_id, resolved_username = self._snapshot(username)
         return self._build_manager(session, runtime, resolved_username, observed_at)
 
+    @staticmethod
+    def _status_cache_epoch(runtime, session):
+        """Return a targeted life+config epoch token, or None when workers/writes are active."""
+        app = getattr(session, "application", None)
+        target = getattr(getattr(session, "profile", None), "target", None)
+        life_runtime = getattr(app, "life_runtime", None)
+        if life_runtime is not None and target is not None and callable(getattr(life_runtime, "for_context", None)):
+            try:
+                life = life_runtime.for_context(target)
+                if getattr(life, "_workers", None) or getattr(life, "results", None):
+                    return None
+                life_extra = (
+                    getattr(life, "failure_code", None),
+                    getattr(life, "next_reading_at", None),
+                )
+            except Exception:
+                life_extra = None
+        else:
+            life_extra = None
+        main_cache = getattr(runtime, "_read_cache", None)
+        if not isinstance(main_cache, RevisionReadCache):
+            return (getattr(runtime, "write_epoch", 0), life_extra)
+        config_store = getattr(getattr(app, "configuration", None), "store", None)
+        if config_store is None:
+            config_store = getattr(runtime, "configuration_store", None) or getattr(runtime, "_configuration_store", None)
+        if config_store is None or config_store is runtime:
+            tok = main_cache.epoch_token(_LIFE_STATUS_TABLES | CONFIGURATION_STORE_TABLES)
+            return None if tok is None else (tok, life_extra)
+        cfg_cache = getattr(config_store, "_read_cache", None)
+        if not isinstance(cfg_cache, RevisionReadCache):
+            return (getattr(runtime, "write_epoch", 0), life_extra)
+        main_tok = main_cache.epoch_token(_LIFE_STATUS_TABLES)
+        cfg_tok = cfg_cache.epoch_token(CONFIGURATION_STORE_TABLES)
+        if main_tok is None or cfg_tok is None:
+            return None
+        return (main_tok, cfg_tok, life_extra)
+
     async def status(self):
         from .web_api import outcome_response
         try:
@@ -67,16 +110,51 @@ class LifeWebAPI:
             async with self.controller._control_lock:
                 session, runtime, observed_at, profile_id, target_id, resolved_username = self._snapshot(username)
 
+            epoch_token = self._status_cache_epoch(runtime, session)
+            cache_key = (
+                (
+                    id(runtime),
+                    getattr(runtime, "installation_id", ""),
+                    epoch_token,
+                    getattr(getattr(session, "application", None), "state", None),
+                    profile_id,
+                    target_id,
+                    resolved_username,
+                    before,
+                    after_activity,
+                    after_reading,
+                    after_sleep,
+                    int(observed_at.timestamp() // int(LIFE_STATUS_CACHE_SECONDS)),
+                )
+                if epoch_token is not None
+                else None
+            )
+            cached = self._status_cache
+            if (cache_key is not None and cached is not None
+                    and cached[0] == cache_key and cached[1] > time.monotonic()):
+                return outcome_response(Outcome.success(deepcopy(cached[2])))
+
             def load():
                 manager, operator = self._build_manager(session, runtime, resolved_username, observed_at)
                 return manager.status(operator, before=before, after_activity=after_activity,
                                       after_reading=after_reading, after_sleep=after_sleep)
 
-            result = await asyncio.to_thread(load)
-            result["profile_id"] = profile_id
-            if target_id is not None:
-                result["target_id"] = target_id
-            return outcome_response(Outcome.success(result))
+            async with self._status_lock:
+                cached = self._status_cache
+                if (cache_key is not None and cached is not None
+                        and cached[0] == cache_key and cached[1] > time.monotonic()):
+                    return outcome_response(Outcome.success(deepcopy(cached[2])))
+                result = await asyncio.to_thread(load)
+                result["profile_id"] = profile_id
+                if target_id is not None:
+                    result["target_id"] = target_id
+                if cache_key is not None and self._status_cache_epoch(runtime, session) == epoch_token:
+                    self._status_cache = (
+                        cache_key,
+                        time.monotonic() + LIFE_STATUS_CACHE_SECONDS,
+                        deepcopy(result),
+                    )
+                return outcome_response(Outcome.success(result))
         except TaskError as error:
             return outcome_response(Outcome.failed(error.code, str(error)))
         except StorageOpenError:
@@ -125,7 +203,10 @@ class LifeWebAPI:
 
             manager, operator = await asyncio.to_thread(prepare)
             # Model work uses its own task lifecycle; leave stop/withdraw routes responsive.
-            return outcome_response(await manager.command(operator, data))
+            try:
+                return outcome_response(await manager.command(operator, data))
+            finally:
+                self._status_cache = None
         except TaskError as error:
             return outcome_response(Outcome.failed(error.code, str(error)))
         except StorageOpenError:

@@ -1,5 +1,6 @@
 """Explicit core operations for state, schedules and presentation of one private role."""
 
+from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 import json
 from zoneinfo import ZoneInfo
@@ -11,6 +12,7 @@ from companion_v2.execution.models import TaskError, digest, require, stamp
 from companion_v2.execution.service import outcome
 from companion_v2.foundation.refs import OperationRef, ScopeKind, VersionRef
 from companion_v2.storage.models import OperationState
+from companion_v2.storage.read_cache import cached_dual_read, mutate_table
 from companion_v2.storage.repositories import OperationRepository
 from companion_v2.delivery.presence_diagnostics import describe_presentation
 from companion_v2.role_work.life.management import RoleLifeManagement
@@ -30,6 +32,35 @@ _WEEKLY_SYNC_TRIGGER_FIELDS = frozenset({
     "planning_annual_calendars",
     "schedule_simulation_mode",
 })
+_STATE_STATUS_TABLES = frozenset({
+    "role_state_records",
+    "role_state_revisions",
+    "role_state_schedules",
+    "calendar_records",
+    "calendar_revisions",
+    "role_activities",
+    "role_activity_revisions",
+    mutate_table("sources"),
+    "source_dependencies",
+    "capability_descriptors",
+    "capability_installations",
+    "capability_role_selections",
+    "capability_authorizations",
+    "capability_settings",
+    "identity_policy_metadata",
+    "identity_bindings",
+    "identity_grants",
+    "role_bindings",
+    "object_policy_metadata",
+    "subject_access_tiers",
+    "access_objects",
+    "object_access_shares",
+    "conversation_inputs",
+    "conversation_batches",
+    "conversation_native_observations",
+    "runtime_metadata",
+})
+_STATE_STATUS_CACHE_BUCKET_SECONDS = 15
 
 
 class StateManagement:
@@ -80,10 +111,32 @@ class StateManagement:
             ensure_role_state_grants(self.app.runtime, self.context, now)
         except Exception:
             pass
-        with self.app.runtime.read_snapshot():
-            now = self.app.now()
-            with validation_batch(self.app.runtime, now):
-                return self._status_in_snapshot(operator, now, after_id=after_id, limit=limit)
+        now = self.app.now()
+        cache_key = (
+            "role_state.status",
+            self.context.key,
+            operator.subject.subject_id,
+            after_id,
+            limit,
+            self.app.state,
+            int(now.timestamp() // _STATE_STATUS_CACHE_BUCKET_SECONDS),
+        )
+
+        def _load_status():
+            with self.app.runtime.read_snapshot():
+                snap_now = self.app.now()
+                with validation_batch(self.app.runtime, snap_now):
+                    return self._status_in_snapshot(operator, snap_now, after_id=after_id, limit=limit)
+
+        return deepcopy(
+            cached_dual_read(
+                self.app.runtime,
+                cache_key,
+                _STATE_STATUS_TABLES,
+                _load_status,
+                singleflight=True,
+            )
+        )
 
     def _status_in_snapshot(self, operator, now, *, after_id, limit):
         access = self.life.authorize(operator)

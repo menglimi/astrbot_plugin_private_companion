@@ -18,7 +18,9 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from companion_v2.conversation.text_processing import strip_internal_expression_protocol
 from companion_v2.execution.models import TaskError, digest, stamp
 from companion_v2.foundation.refs import ScopeKind, normalize_utc
+from companion_v2.sources.dependencies import active_validation_batch, validation_batch
 from companion_v2.sources.privacy import redact_text
+from companion_v2.storage.read_cache import cached_read, mutate_table
 from .ownership import RoleStateRecords, role_owner
 
 
@@ -26,6 +28,22 @@ _DEFAULT_TIMEZONE = "Asia/Shanghai"
 _FALLBACK_UTC8 = timezone(timedelta(hours=8))
 _MAX_CALENDAR_ITEMS = 64
 _SAFE_CALENDAR_KINDS = frozenset({"role_plan", "commitment"})
+_LAST_DREAM_CACHE_BUCKET_SECONDS = 30
+_LAST_DREAM_READ_TABLES = frozenset({
+    "role_journals",
+    "role_journal_derivatives",
+    mutate_table("sources"),
+    "source_dependencies",
+    "role_activities",
+    "identity_policy_metadata",
+    "identity_bindings",
+    "identity_grants",
+    "role_bindings",
+    "object_policy_metadata",
+    "subject_access_tiers",
+    "access_objects",
+    "object_access_shares",
+})
 
 
 def _clean_text(value: Any, *, limit: int = 256) -> str | None:
@@ -795,84 +813,120 @@ def read_last_dream_projection(
         owner_key = digest(role_owner(context))
     except Exception:
         return None
-    try:
-        rows = runtime.read_all(
-            """SELECT entry_key, local_date, updated_at, context_json, content_json
-               FROM role_journals
-               WHERE owner_key = ? AND kind = 'dream' AND state = 'active'
-               ORDER BY local_date DESC, updated_at DESC
-               LIMIT 5""",
-            (owner_key,),
-        )
-    except Exception:
-        return None
-    if not rows:
-        return None
-
-    from companion_v2.role_work.journal import codec as journal_codec
 
     role_journal = getattr(application, "role_journal", None) if application is not None else None
-    for row in rows:
-        try:
-            target = journal_codec.context(json.loads(row["context_json"]))
-        except Exception:
-            continue
-        if target.scope != scope:
-            continue
-        summary = None
-        afterglow = None
-        recall = None
-        fragments: list[str] = []
-        updated_at = str(row["updated_at"] or "").strip() or None
-        local_date = str(row["local_date"] or "").strip()
+    has_journal_svc = role_journal is not None and callable(getattr(role_journal, "get_for_audience", None))
+    recipient = getattr(getattr(context, "actor", None), "subject", None)
+    observed_at = _observed_now(application, now)
+    cache_key = (
+        "snapshot_projection.last_dream",
+        owner_key,
+        scope,
+        recipient,
+        id(role_journal) if has_journal_svc else None,
+        int(observed_at.timestamp() // _LAST_DREAM_CACHE_BUCKET_SECONDS),
+    )
 
-        if role_journal is not None and callable(getattr(role_journal, "get_for_audience", None)):
-            try:
-                entry = role_journal.get_for_audience(
-                    target.key,
-                    scope=scope,
-                    recipient=context.actor.subject,
-                    observed_at=now,
-                )
-                derived = (
-                    role_journal.derivatives(target.key, observed_at=now, _validated_entry=entry)
-                    if callable(getattr(role_journal, "derivatives", None))
-                    else None
-                )
-                draft = entry.draft
-                if derived is not None:
-                    summary = _clean_text(getattr(derived.material, "summary", None), limit=240)
-                    raw_frags = getattr(derived.material, "dream_fragments", ()) or ()
-                    fragments = [f for f in (_clean_text(item, limit=80) for item in raw_frags) if f][:4]
-                if not summary:
-                    summary = _clean_text(getattr(draft, "summary", None) or getattr(draft, "body", None), limit=240)
-                afterglow = _clean_text(getattr(draft, "afterglow", None), limit=200)
-                recall_obj = getattr(draft, "recall", None)
-                recall = recall_obj.value if hasattr(recall_obj, "value") else _clean_text(recall_obj, limit=32)
-            except Exception:
-                continue
-        else:
-            try:
-                content = json.loads(row["content_json"]) if row["content_json"] else {}
-            except Exception:
-                content = {}
-            if not isinstance(content, Mapping):
-                continue
-            summary = _clean_text(content.get("summary") or content.get("body"), limit=240)
-            afterglow = _clean_text(content.get("afterglow"), limit=200)
-            recall = _clean_text(content.get("recall"), limit=32)
+    def _load() -> dict[str, Any] | None:
+        from contextlib import nullcontext
+        from companion_v2.role_work.journal import codec as journal_codec
 
-        if not any((summary, afterglow, fragments)):
-            continue
-        return {
-            "local_date": local_date,
-            "updated_at": updated_at,
-            "summary": summary,
-            "afterglow": afterglow,
-            "recall": recall,
-            "fragments": fragments,
-        }
-    return None
+        read_snap = getattr(runtime, "read_snapshot", None)
+        snap_ctx = read_snap() if callable(read_snap) else nullcontext()
+        batch_ctx = validation_batch(runtime, observed_at) if has_journal_svc else nullcontext()
+        with snap_ctx, batch_ctx:
+            try:
+                rows = runtime.read_all(
+                    """SELECT *
+                       FROM role_journals
+                       WHERE owner_key = ? AND kind = 'dream' AND state = 'active'
+                       ORDER BY local_date DESC, updated_at DESC
+                       LIMIT 5""",
+                    (owner_key,),
+                )
+            except Exception:
+                return None
+            if not rows:
+                return None
+
+            batch = active_validation_batch(runtime, observed_at) if has_journal_svc else None
+            if batch is not None:
+                row_cache = batch.extras.setdefault("role_journal.rows", {})
+                for row in rows:
+                    try:
+                        row_cache[row["entry_key"]] = row
+                    except (KeyError, TypeError):
+                        pass
+
+            for row in rows:
+                try:
+                    target = journal_codec.context(json.loads(row["context_json"]))
+                except Exception:
+                    continue
+                if target.scope != scope:
+                    continue
+                summary = None
+                afterglow = None
+                recall = None
+                fragments: list[str] = []
+                updated_at = str(row["updated_at"] or "").strip() or None
+                local_date = str(row["local_date"] or "").strip()
+
+                if has_journal_svc:
+                    try:
+                        entry = role_journal.get_for_audience(
+                            target.key,
+                            scope=scope,
+                            recipient=recipient,
+                            observed_at=observed_at,
+                        )
+                        derived = (
+                            role_journal.derivatives(target.key, observed_at=observed_at, _validated_entry=entry)
+                            if callable(getattr(role_journal, "derivatives", None))
+                            else None
+                        )
+                        draft = entry.draft
+                        if derived is not None:
+                            summary = _clean_text(getattr(derived.material, "summary", None), limit=240)
+                            raw_frags = getattr(derived.material, "dream_fragments", ()) or ()
+                            fragments = [f for f in (_clean_text(item, limit=80) for item in raw_frags) if f][:4]
+                        if not summary:
+                            summary = _clean_text(getattr(draft, "summary", None) or getattr(draft, "body", None), limit=240)
+                        afterglow = _clean_text(getattr(draft, "afterglow", None), limit=200)
+                        recall_obj = getattr(draft, "recall", None)
+                        recall = recall_obj.value if hasattr(recall_obj, "value") else _clean_text(recall_obj, limit=32)
+                    except Exception:
+                        continue
+                else:
+                    try:
+                        content = json.loads(row["content_json"]) if row["content_json"] else {}
+                    except Exception:
+                        content = {}
+                    if not isinstance(content, Mapping):
+                        continue
+                    summary = _clean_text(content.get("summary") or content.get("body"), limit=240)
+                    afterglow = _clean_text(content.get("afterglow"), limit=200)
+                    recall = _clean_text(content.get("recall"), limit=32)
+
+                if not any((summary, afterglow, fragments)):
+                    continue
+                return {
+                    "local_date": local_date,
+                    "updated_at": updated_at,
+                    "summary": summary,
+                    "afterglow": afterglow,
+                    "recall": recall,
+                    "fragments": fragments,
+                }
+            return None
+
+    projected = cached_read(runtime, cache_key, _LAST_DREAM_READ_TABLES, _load, singleflight=True)
+    if not isinstance(projected, dict):
+        return None
+    copy_doc = dict(projected)
+    if isinstance(copy_doc.get("fragments"), list):
+        copy_doc["fragments"] = list(copy_doc["fragments"])
+    return copy_doc
 
 
 def build_schedule_changed_payload(

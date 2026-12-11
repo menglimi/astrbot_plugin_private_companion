@@ -373,6 +373,19 @@ def _guard_main_thread_sync_sqlite(operation: str) -> None:
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _PublishedEpochState:
+    """Immutable committed epoch snapshot read lock-free by ``RevisionReadCache``."""
+
+    write_epoch: int
+    external_version: int
+    expected_probe_dv: int | None
+    schema_mutation_epoch: int
+    rollback_epoch: int
+    table_write_epochs: dict[str, int]
+    table_mutation_epochs: dict[str, int]
+
+
 @dataclass(slots=True)
 class _SlowOperationLogState:
     """One rate-limit window for a single (operation, caller) key.
@@ -511,6 +524,9 @@ class _WriteTrackedCursor(sqlite3.Cursor):
         return self.connection._run_tracked(super().executemany, sql, seq_of_parameters)
 
 
+_REPLACE_SQL_RE = re.compile(r"\b(?:INSERT\s+OR\s+REPLACE|REPLACE\s+INTO)\b", re.IGNORECASE)
+
+
 class _WriteTrackedConnection(sqlite3.Connection):
     """SQLite writer connection that keeps statement caching enabled while tracking table writes.
 
@@ -525,24 +541,29 @@ class _WriteTrackedConnection(sqlite3.Connection):
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
-        self._sql_write_plan: dict[str, tuple[tuple[str, ...], tuple[str, ...], bool] | None] = {}
+        self._sql_write_plan: dict[str, tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...], bool] | None] = {}
         self._auth_prepare_count = 0
         self._prepare_writes: list[str] = []
+        self._prepare_mutations: list[str] = []
         self._prepare_schema_tables: list[str] = []
         self._prepare_had_schema = False
         self._tracking_enabled = False
         self._write_epochs: dict[str, int] | None = None
+        self._mutation_epochs: dict[str, int] | None = None
         self._on_schema_mutation = None
 
     def attach_write_tracker(
         self,
         *,
         epochs: dict[str, int],
+        mutation_epochs: dict[str, int] | None = None,
         on_schema_mutation,
         write_actions: frozenset[int],
+        mutation_actions: frozenset[int] = frozenset(),
         schema_actions: frozenset[int],
     ) -> None:
         self._write_epochs = epochs
+        self._mutation_epochs = mutation_epochs
         self._on_schema_mutation = on_schema_mutation
 
         def _authorizer(
@@ -559,6 +580,10 @@ class _WriteTrackedConnection(sqlite3.Connection):
                     self._prepare_writes.append(table)
                     if self._tracking_enabled:
                         epochs[table] = epochs.get(table, 0) + 1
+                    if action in mutation_actions:
+                        self._prepare_mutations.append(table)
+                        if self._tracking_enabled and mutation_epochs is not None:
+                            mutation_epochs[table] = mutation_epochs.get(table, 0) + 1
             elif action in schema_actions:
                 self._prepare_had_schema = True
                 if arg1:
@@ -569,6 +594,8 @@ class _WriteTrackedConnection(sqlite3.Connection):
                     if arg1:
                         table = arg1.lower()
                         epochs[table] = epochs.get(table, 0) + 1
+                        if mutation_epochs is not None:
+                            mutation_epochs[table] = mutation_epochs.get(table, 0) + 1
             return sqlite3.SQLITE_OK
 
         self.set_authorizer(_authorizer)
@@ -579,6 +606,7 @@ class _WriteTrackedConnection(sqlite3.Connection):
     def _run_tracked(self, runner, sql: str, *args):
         auth_before = self._auth_prepare_count
         self._prepare_writes.clear()
+        self._prepare_mutations.clear()
         self._prepare_schema_tables.clear()
         self._prepare_had_schema = False
         try:
@@ -586,9 +614,19 @@ class _WriteTrackedConnection(sqlite3.Connection):
         finally:
             plan_map = self._sql_write_plan
             if self._auth_prepare_count != auth_before:
-                if self._prepare_writes or self._prepare_schema_tables or self._prepare_had_schema:
-                    plan: tuple[tuple[str, ...], tuple[str, ...], bool] | None = (
+                mutations = list(self._prepare_mutations)
+                if self._prepare_writes and _REPLACE_SQL_RE.search(sql):
+                    already = set(mutations)
+                    for table in self._prepare_writes:
+                        if table not in already:
+                            mutations.append(table)
+                            already.add(table)
+                            if self._tracking_enabled and self._mutation_epochs is not None:
+                                self._mutation_epochs[table] = self._mutation_epochs.get(table, 0) + 1
+                if self._prepare_writes or mutations or self._prepare_schema_tables or self._prepare_had_schema:
+                    plan: tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...], bool] | None = (
                         tuple(self._prepare_writes),
+                        tuple(mutations),
                         tuple(self._prepare_schema_tables),
                         self._prepare_had_schema,
                     )
@@ -604,15 +642,21 @@ class _WriteTrackedConnection(sqlite3.Connection):
                 if len(plan_map) > StorageRuntime.WRITER_CACHED_STATEMENTS and sql in plan_map:
                     plan_map[sql] = plan_map.pop(sql)
                 if plan is not None and self._write_epochs is not None:
-                    writes, schema_tables, had_schema = plan
+                    writes, mutations, schema_tables, had_schema = plan
                     epochs = self._write_epochs
+                    mut_epochs = self._mutation_epochs
                     for table in writes:
                         epochs[table] = epochs.get(table, 0) + 1
+                    if mut_epochs is not None:
+                        for table in mutations:
+                            mut_epochs[table] = mut_epochs.get(table, 0) + 1
                     if had_schema:
                         if self._on_schema_mutation is not None:
                             self._on_schema_mutation()
                         for table in schema_tables:
                             epochs[table] = epochs.get(table, 0) + 1
+                            if mut_epochs is not None:
+                                mut_epochs[table] = mut_epochs.get(table, 0) + 1
 
     def cursor(self, factory=None):
         if factory is None:
@@ -871,6 +915,10 @@ class StorageRuntime:
         sqlite3.SQLITE_UPDATE,
         sqlite3.SQLITE_DELETE,
     ))
+    _TABLE_MUTATION_ACTIONS = frozenset((
+        sqlite3.SQLITE_UPDATE,
+        sqlite3.SQLITE_DELETE,
+    ))
     _SCHEMA_MUTATION_ACTIONS = frozenset((
         sqlite3.SQLITE_CREATE_TABLE,
         sqlite3.SQLITE_DROP_TABLE,
@@ -907,7 +955,22 @@ class StorageRuntime:
         self._initialized_schemas: set[str] = set()
         self._write_epoch = 0
         self._table_write_epochs: dict[str, int] = {}
+        self._table_mutation_epochs: dict[str, int] = {}
         self._schema_mutation_epoch = 0
+        self._epoch_seq = 0
+        self._dv_lock = Lock()
+        self._dv_conn: sqlite3.Connection | None = None
+        self._known_writer_dv: int | None = None
+        self._external_version = 0
+        self._published_epoch_state = _PublishedEpochState(
+            write_epoch=0,
+            external_version=0,
+            expected_probe_dv=None,
+            schema_mutation_epoch=0,
+            rollback_epoch=0,
+            table_write_epochs={},
+            table_mutation_epochs={},
+        )
         self._last_optimize_at = 0.0
         self._schema_indexes_changed = False
         self._savepoint_sequence = 0
@@ -1030,19 +1093,24 @@ class StorageRuntime:
             connection.enable_write_tracking()
             return
         write_actions = self._TABLE_WRITE_ACTIONS
+        mutation_actions = self._TABLE_MUTATION_ACTIONS
         schema_actions = self._SCHEMA_MUTATION_ACTIONS
         epochs = self._table_write_epochs
+        mutation_epochs = self._table_mutation_epochs
 
         def _authorizer(action: int, arg1: str | None, _arg2: str | None, _db: str | None, _src: str | None) -> int:
             if action in write_actions:
                 if arg1:
                     table = arg1.lower()
                     epochs[table] = epochs.get(table, 0) + 1
+                    if action in mutation_actions:
+                        mutation_epochs[table] = mutation_epochs.get(table, 0) + 1
             elif action in schema_actions:
                 self._schema_mutation_epoch += 1
                 if arg1:
                     table = arg1.lower()
                     epochs[table] = epochs.get(table, 0) + 1
+                    mutation_epochs[table] = mutation_epochs.get(table, 0) + 1
             return sqlite3.SQLITE_OK
 
         connection.set_authorizer(_authorizer)
@@ -1060,18 +1128,101 @@ class StorageRuntime:
             db_bytes = 0
         return min(limit, max(db_bytes, self._CONFIGURATION_WAL_TRUNCATE_MIN_BYTES))
 
+    @staticmethod
+    def _read_connection_data_version(connection: sqlite3.Connection) -> int | None:
+        try:
+            row = sqlite3.Connection.execute(connection, "PRAGMA data_version").fetchone()
+        except sqlite3.Error:
+            return None
+        return int(row[0]) if row is not None else None
+
+    def _probe_data_version(self) -> int | None:
+        """Read ``PRAGMA data_version`` via the dedicated read-only probe without ``self._lock``."""
+        with self._dv_lock:
+            dv_conn = self._dv_conn
+            if dv_conn is None:
+                return None
+            return self._read_connection_data_version(dv_conn)
+
+    def _publish_epoch_state_locked(self, connection: sqlite3.Connection | None) -> None:
+        """Publish an immutable committed epoch snapshot while holding ``self._lock``.
+
+        Samples the read-only probe's ``PRAGMA data_version`` strictly before
+        checking the writer's ``PRAGMA data_version`` so external commits before
+        the probe advance ``_external_version``, while external commits after the
+        probe advance future reader probes past ``expected_probe_dv``.
+        """
+        probe_dv = self._probe_data_version()
+        if connection is not None and not connection.in_transaction:
+            writer_dv = self._read_connection_data_version(connection)
+            if writer_dv is not None:
+                if self._known_writer_dv is not None and writer_dv != self._known_writer_dv:
+                    self._external_version += 1
+                self._known_writer_dv = writer_dv
+        self._published_epoch_state = _PublishedEpochState(
+            write_epoch=self._write_epoch,
+            external_version=self._external_version,
+            expected_probe_dv=probe_dv,
+            schema_mutation_epoch=self._schema_mutation_epoch,
+            rollback_epoch=self._transaction_rollback_epoch,
+            table_write_epochs=dict(self._table_write_epochs),
+            table_mutation_epochs=dict(self._table_mutation_epochs),
+        )
+
+    def _sync_published_epoch_locked(self, connection: sqlite3.Connection | None) -> None:
+        """Refresh the published snapshot after non-transaction writer maintenance."""
+        if self._write_depth > 0 or self._dv_conn is None:
+            return
+        self._epoch_seq += 1
+        try:
+            self._publish_epoch_state_locked(connection)
+        finally:
+            self._epoch_seq += 1
+
     def table_write_epoch_snapshot(self, groups: tuple[frozenset[str], ...]) -> tuple[int, ...]:
         """Return per-group write counters plus the schema-mutation counter.
 
-        Callers that already hold ``self._lock`` receive a consistent snapshot
-        with zero SQLite work; external callers acquire ``self._lock`` briefly.
+        100% lock-free for readers: uses a seqlock over the live epoch maps when
+        quiescent (preserving visibility of direct mutations) and falls back to
+        the immutable last-committed ``_published_epoch_state`` when a write
+        transaction is in flight on another thread, never acquiring ``self._lock``.
         """
-        with self._lock:
+        if self._write_owner_thread_id == get_ident():
             epochs = self._table_write_epochs
-            return (
-                *(sum(epochs.get(table, 0) for table in group) for group in groups),
-                self._schema_mutation_epoch,
-            )
+            mut_epochs = self._table_mutation_epochs
+            schema_epoch = self._schema_mutation_epoch
+        else:
+            seq1 = self._epoch_seq
+            if (seq1 & 1) == 0 and self._write_depth == 0:
+                epochs = self._table_write_epochs
+                mut_epochs = self._table_mutation_epochs
+                schema_epoch = self._schema_mutation_epoch
+                result = (
+                    *(
+                        sum(
+                            mut_epochs.get(table[:-7], 0) if table.endswith(":mutate") else epochs.get(table, 0)
+                            for table in group
+                        )
+                        for group in groups
+                    ),
+                    schema_epoch,
+                )
+                if self._epoch_seq == seq1 and self._write_depth == 0:
+                    return result
+            state = self._published_epoch_state
+            epochs = state.table_write_epochs
+            mut_epochs = state.table_mutation_epochs
+            schema_epoch = state.schema_mutation_epoch
+        return (
+            *(
+                sum(
+                    mut_epochs.get(table[:-7], 0) if table.endswith(":mutate") else epochs.get(table, 0)
+                    for table in group
+                )
+                for group in groups
+            ),
+            schema_epoch,
+        )
 
     def _wal_file_size(self) -> int:
         wal_path = Path(str(self._database_path) + "-wal")
@@ -1182,6 +1333,8 @@ class StorageRuntime:
             connection.execute(f"PRAGMA analysis_limit = {int(self.OPTIMIZE_ANALYSIS_LIMIT)}")
             connection.execute("PRAGMA optimize")
             self._last_optimize_at = time.monotonic()
+            if connection is self._connection:
+                self._sync_published_epoch_locked(connection)
             return True
         except sqlite3.Error:
             return False
@@ -1216,6 +1369,7 @@ class StorageRuntime:
                     return 0
                 connection.execute(f"PRAGMA incremental_vacuum({page_budget})")
                 after = int(connection.execute("PRAGMA freelist_count").fetchone()[0])
+                self._sync_published_epoch_locked(connection)
                 return max(0, before - after)
             except sqlite3.Error:
                 return 0
@@ -1402,6 +1556,7 @@ class StorageRuntime:
         else:
             self._lock.acquire()
         lock_acquired = time.perf_counter()
+        self._epoch_seq += 1
         try:
             with self._reader_condition:
                 # Only idle connections may be closed here. An active snapshot
@@ -1423,6 +1578,14 @@ class StorageRuntime:
                     self._reader_generation += 1
             for reader in closing_now:
                 reader.close()
+            with self._dv_lock:
+                dv_conn = self._dv_conn
+                self._dv_conn = None
+            if dv_conn is not None:
+                try:
+                    dv_conn.close()
+                except sqlite3.Error:
+                    pass
             if self._connection is not None:
                 self._run_pragma_optimize(self._connection)
                 wal_size = self._wal_file_size()
@@ -1438,6 +1601,7 @@ class StorageRuntime:
             configuration_store = self._configuration_store
             self._configuration_store = None
         finally:
+            self._epoch_seq += 1
             finished = time.perf_counter()
             self._lock.release()
             self._report_slow_operation("close", started, lock_acquired, finished)
@@ -1514,6 +1678,7 @@ class StorageRuntime:
             self._lock.acquire()
         lock_acquired = time.perf_counter()
         begin_ms = body_ms = commit_ms = rollback_ms = 0
+        entered_outer_seq = False
         try:
             connection = self._require_connection()
             nested = connection.in_transaction
@@ -1524,6 +1689,9 @@ class StorageRuntime:
             self._savepoint_sequence += 1
             savepoint = f"v2_write_{self._savepoint_sequence}"
             begin_started = time.perf_counter()
+            if not nested:
+                self._epoch_seq += 1
+                entered_outer_seq = True
             connection.execute(f"SAVEPOINT {savepoint}" if nested else "BEGIN IMMEDIATE")
             if not nested:
                 self._write_owner_thread_id = get_ident()
@@ -1539,6 +1707,7 @@ class StorageRuntime:
                 if not nested:
                     with self._meta_cache_lock:
                         self._write_epoch += 1
+                    self._publish_epoch_state_locked(connection)
             except BaseException:
                 body_ms = round((time.perf_counter() - body_started) * 1000)
                 if connection.in_transaction:
@@ -1550,12 +1719,16 @@ class StorageRuntime:
                         connection.execute("ROLLBACK")
                     self._transaction_rollback_epoch += 1
                     rollback_ms = round((time.perf_counter() - rollback_started) * 1000)
+                if not nested:
+                    self._publish_epoch_state_locked(connection)
                 raise
             finally:
                 self._write_depth -= 1
                 if self._write_depth == 0:
                     self._write_owner_thread_id = None
         finally:
+            if entered_outer_seq:
+                self._epoch_seq += 1
             finished = time.perf_counter()
             self._lock.release()
             self._report_slow_operation(
@@ -1872,8 +2045,10 @@ class StorageRuntime:
             )
             connection.attach_write_tracker(
                 epochs=self._table_write_epochs,
+                mutation_epochs=self._table_mutation_epochs,
                 on_schema_mutation=self._bump_schema_mutation_epoch,
                 write_actions=self._TABLE_WRITE_ACTIONS,
+                mutation_actions=self._TABLE_MUTATION_ACTIONS,
                 schema_actions=self._SCHEMA_MUTATION_ACTIONS,
             )
             connection.row_factory = sqlite3.Row
@@ -1932,6 +2107,26 @@ class StorageRuntime:
                     self._truncate_wal_best_effort(connection)
             self._install_write_tracker(connection)
             self._initial_data_version = int(connection.execute("PRAGMA data_version").fetchone()[0])
+            dv_conn = sqlite3.connect(
+                str(self._database_path),
+                timeout=5.0,
+                isolation_level=None,
+                check_same_thread=False,
+            )
+            try:
+                dv_conn.execute("PRAGMA query_only = ON")
+                dv_conn.execute("PRAGMA busy_timeout = 500")
+                dv_conn.execute("PRAGMA wal_autocheckpoint = 0")
+                dv_conn.execute("PRAGMA cache_size = -64")
+                dv_conn.execute("PRAGMA mmap_size = 0")
+            except BaseException:
+                dv_conn.close()
+                raise
+            with self._dv_lock:
+                self._dv_conn = dv_conn
+            self._known_writer_dv = self._initial_data_version
+            self._external_version = 0
+            self._publish_epoch_state_locked(connection)
         except sqlite3.Error as error:
             self.close()
             raise StorageOpenError("V2 schema validation or migration failed") from error
