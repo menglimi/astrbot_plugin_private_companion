@@ -1208,6 +1208,7 @@ window.CompanionReplyPage = (() => {
     if (!host) return;
     host.innerHTML = textHeroMarkup()
       + (window.CompanionExperiencePresets?.renderCard({variant:"strip", surface:"expression"}) || "");
+    void window.CompanionExperiencePresets?.refreshLiveStatus?.();
   }
   function textHeroMarkup() {
     const draft = draftSettings();
@@ -2742,6 +2743,7 @@ window.CompanionReplyPage = (() => {
 
   let initialSection=null;
   let statusListener=null;
+  let unsubExperience=null;
   function onReplyUndoChanged(event) {
     if (!root) return;
     if (!event?.detail?.scope || event.detail.scope === "reply") {
@@ -2769,6 +2771,7 @@ window.CompanionReplyPage = (() => {
       window.removeEventListener?.("companion:preset-undo-changed", onReplyUndoChanged);
       window.CompanionPresetDiffUndo?.clearUndo?.("reply");
     }
+    if (unsubExperience) { try { unsubExperience(); } catch (_) {} unsubExperience = null; }
     instance = null; root = null; route = null; activeSections = spec.sections;
     initialSection=null;
     statusListener=null;
@@ -2981,6 +2984,13 @@ window.CompanionReplyPage = (() => {
     if (typeof window !== "undefined") {
       window.addEventListener?.("keydown", onKeyDown);
       window.addEventListener?.("companion:preset-undo-changed", onReplyUndoChanged);
+      if (typeof window.CompanionExperiencePresets?.subscribe === "function") {
+        unsubExperience = window.CompanionExperiencePresets.subscribe(() => {
+          if (root?.dataset?.expressionModule === "expression-text") {
+            window.CompanionExperiencePresets?.syncHost?.(root);
+          }
+        });
+      }
     }
     instance = window.CompanionWorkbench.create({
       group: GROUP,

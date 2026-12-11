@@ -667,41 +667,90 @@ window.CompanionExperiencePresets = (() => {
     return undoByScope.get(activeScope()) || null;
   }
 
+  const ICON_CLOSE = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg>';
+  const ICON_CHECK = '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10" cy="10" r="7.5"/><path d="M6.8 10.2l2.2 2.2 4.4-4.6"/></svg>';
+  const ICON_INFO = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="6.2"/><path d="M8 7.3v3.5M8 5.1h.01"/></svg>';
+  const ICON_MOON = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12.9 10.1A5.2 5.2 0 0 1 5.9 3.1a5.4 5.4 0 1 0 7 7Z"/></svg>';
+
+  function statusToneClass(activeId) {
+    if (activeId === "natural_upgraded") return " is-upgraded";
+    if (activeId === "classic_original") return " is-classic";
+    if (activeId === "custom") return " is-custom";
+    return "";
+  }
+
   function experienceDiffDialogMarkup(preset, diff) {
+    const isFeatured = preset.id === "natural_upgraded";
+    const hasChanges = diff.totalChanges > 0;
     const groupsMarkup = diff.groups.length
       ? diff.groups.map(group => `<section class="qs-exp-diff-group">
-          <h4>${esc(group.groupLabel)}${group.available ? "" : '<span class="qs-exp-tag-muted">当前只读</span>'}</h4>
+          <h4>
+            <span>${esc(group.groupLabel)}</span>
+            <span class="qs-exp-group-tags">
+              <span class="qs-exp-group-count">${group.rows.length} 项</span>
+              ${group.available ? "" : '<span class="qs-exp-tag-muted">当前只读</span>'}
+            </span>
+          </h4>
           <ul class="qs-exp-diff-list">${group.rows.map(row => `<li>
             <span class="qs-exp-diff-label">${esc(row.label)}</span>
-            <span class="qs-exp-diff-val"><em>${esc(row.before)}</em><span aria-hidden="true">→</span><strong>${esc(row.after)}</strong></span>
+            <span class="qs-exp-diff-val"><em>${esc(row.before)}</em><span class="qs-exp-diff-arrow" aria-hidden="true">→</span><strong>${esc(row.after)}</strong></span>
           </li>`).join("")}</ul>
         </section>`).join("")
-      : `<p class="qs-exp-empty">当前各项设置已与「${esc(preset.title)}」完全一致，无需重复写入。</p>`;
+      : `<div class="qs-exp-empty" role="status">
+          <span class="qs-exp-empty-icon" aria-hidden="true">${ICON_CHECK}</span>
+          <div class="qs-exp-empty-copy">
+            <strong>当前各项设置已与「${esc(preset.title)}」完全一致</strong>
+            <span>无需重复写入；如需尝试另一套互动节奏，可随时点选另一模式预览对比。</span>
+          </div>
+        </div>`;
+    const metaStrip = hasChanges
+      ? `<div class="qs-exp-diff-meta">
+          <span>共 <strong>${diff.totalChanges}</strong> 项待更新 · 涉及 <strong>${diff.groups.length}</strong> 个配置分组</span>
+          <span>带版本锁安全写入 · 支持随时一键撤销</span>
+        </div>`
+      : "";
     const sleepNote = diff.includesTrueSleep
-      ? `<p class="qs-exp-sleep-note" role="note">提示：开启「真睡到醒再补看」后，她夜里真正入睡时不会 15 分钟强行回复，而是自然醒来后再温柔补看；若希望夜里也尽快回复，可在确认后单独把「睡着后收到消息怎么处理」改回「延后 15 分钟」。</p>`
+      ? `<p class="qs-exp-sleep-note" role="note">${ICON_MOON}<span>提示：开启「真睡到醒再补看」后，她夜里真正入睡时不会 15 分钟强行回复，而是自然醒来后再温柔补看；若希望夜里也尽快回复，可在确认后单独把「睡着后收到消息怎么处理」改回「延后 15 分钟」。</span></p>`
       : "";
     const extraHints = Array.isArray(diff.hints) && diff.hints.length
-      ? diff.hints.map(note => `<p class="exp-dialog-hint" role="note">${esc(note)}</p>`).join("")
+      ? `<div class="exp-dialog-hints" role="region" aria-label="生效前提提醒">
+          <p class="exp-dialog-hints-title">生效前提提醒</p>
+          ${diff.hints.map(note => `<p class="exp-dialog-hint" role="note">${ICON_INFO}<span>${esc(note)}</span></p>`).join("")}
+        </div>`
       : "";
     const canApply = diff.groups.some(g => g.available);
+    const headingText = hasChanges
+      ? `切换到「${esc(preset.title)}」`
+      : `「${esc(preset.title)}」已生效`;
+    const primaryLabel = hasChanges
+      ? `确认应用（共 ${diff.totalChanges} 项变更）`
+      : "✓ 已是当前配置";
     return `<form class="qs-exp-dialog-form" method="dialog">
       <header class="qs-exp-dialog-head">
-        <div>
-          <span class="qs-kicker">${preset.icon} 体验模式对比确认</span>
-          <h3 id="qsExpDialogTitle">切换到「${esc(preset.title)}」</h3>
+        <span class="qs-exp-dialog-mark" aria-hidden="true">${preset.icon}</span>
+        <div class="qs-exp-dialog-head-copy">
+          <div class="qs-exp-dialog-kicker-row">
+            <span class="qs-kicker">体验模式对比确认</span>
+            <span class="qs-exp-dialog-badge${isFeatured ? " is-featured" : ""}">${esc(preset.badge)}</span>
+          </div>
+          <h3 id="qsExpDialogTitle">${headingText}</h3>
         </div>
-        <button type="button" class="button small" data-exp-close aria-label="关闭弹窗">关闭</button>
+        <button type="button" class="qs-exp-dialog-close" data-exp-close aria-label="关闭弹窗" title="关闭（Esc）">${ICON_CLOSE}</button>
       </header>
       <div class="qs-exp-dialog-body">
         <p class="qs-exp-dialog-lead">${esc(preset.summary)}</p>
+        ${metaStrip}
         ${sleepNote}
-        ${extraHints}
         ${groupsMarkup}
+        ${extraHints}
         <p class="qs-exp-dialog-status" data-exp-status role="status" hidden></p>
       </div>
       <footer class="qs-exp-dialog-actions">
-        <button type="button" class="button" data-exp-close>取消</button>
-        <button type="button" class="button primary" data-exp-confirm ${canApply ? "" : "disabled"}>${diff.totalChanges ? `确认应用（共 ${diff.totalChanges} 项变更）` : "已是当前配置"}</button>
+        <span class="qs-exp-dialog-foot-hint">${hasChanges ? "逐组带版本锁写入，应用后可随时一键撤销" : "无需写入 · 可随时切换对比另一体验模式"}</span>
+        <div class="qs-exp-dialog-btns">
+          <button type="button" class="button" data-exp-close>${hasChanges ? "取消" : "关闭"}</button>
+          <button type="button" class="button primary" data-exp-confirm ${canApply ? "" : "disabled"}>${primaryLabel}</button>
+        </div>
       </footer>
     </form>`;
   }
@@ -752,12 +801,15 @@ window.CompanionExperiencePresets = (() => {
         }
         const confirmBtn = event.target.closest?.("[data-exp-confirm]");
         if (!confirmBtn || busyDialog) return;
+        const closeBtns = dialog.querySelectorAll ? [...dialog.querySelectorAll("[data-exp-close]")] : [];
         busyDialog = true;
         confirmBtn.disabled = true;
         confirmBtn.textContent = "正在保存…";
+        for (const btn of closeBtns) btn.disabled = true;
         const statusEl = dialog.querySelector?.("[data-exp-status]");
         if (statusEl) {
           statusEl.hidden = false;
+          statusEl.classList?.remove?.("is-error");
           statusEl.textContent = "正在保存各组设置…";
         }
         const res = await applyExperiencePreset(presetId, { liveState });
@@ -766,6 +818,7 @@ window.CompanionExperiencePresets = (() => {
           finish(res);
           if (typeof onApplied === "function") onApplied(res);
         } else {
+          for (const btn of closeBtns) btn.disabled = false;
           confirmBtn.textContent = "请重新预览";
           if (statusEl) {
             statusEl.hidden = false;
@@ -774,7 +827,9 @@ window.CompanionExperiencePresets = (() => {
           }
         }
       });
+      dialog.tabIndex = -1;
       dialog.showModal();
+      dialog.focus?.({ preventScroll: true });
     });
   }
 
@@ -784,15 +839,9 @@ window.CompanionExperiencePresets = (() => {
     const activeStatus = status || getCachedStatus() || { id: "unknown", label: "点选预览纯中文差异" };
     const undoSnap = undo !== undefined ? undo : getLastExperienceUndo();
     const activeId = activeStatus.id || "unknown";
+    const statusClass = statusToneClass(activeId);
 
     if (variant === "hero") {
-      const statusClass = activeId === "natural_upgraded"
-        ? " is-upgraded"
-        : activeId === "classic_original"
-          ? " is-classic"
-          : activeId === "custom"
-            ? " is-custom"
-            : "";
       const cards = EXPERIENCE_PRESETS.map(exp => {
         const isCurrent = activeId === exp.id;
         const isFeatured = exp.id === "natural_upgraded";
@@ -818,11 +867,11 @@ window.CompanionExperiencePresets = (() => {
             <button type="button" class="button small" data-experience-undo ${busy ? "disabled" : ""}>一键撤销还原</button>
           </div>`
         : "";
-      return `<section class="exp-hero-panel" id="experiencePresetsHero" data-experience-presets-host="hero" aria-label="体验模式一键切换">
+      return `<section class="exp-hero-panel" id="experiencePresetsHero" data-experience-presets-host="hero" data-exp-surface="${esc(surface)}" aria-label="体验模式一键切换">
         <header class="exp-hero-head">
           <div class="exp-hero-head-copy">
             <span class="exp-hero-kicker">体验模式 · 一键切换</span>
-            <h3>🌿 经典原味 ↔ ✨ 灵动升级</h3>
+            <h3><span class="exp-nowrap">🌿 经典原味</span> ↔ <span class="exp-nowrap">✨ 灵动升级</span></h3>
             <p>跨群聊防抖、引用、去括号、真睡眠与状态体感的一键体验配方。点选卡片先看纯中文逐项对比，确认后带版本锁安全落盘，随时可一键撤销。</p>
           </div>
           <span class="exp-live-badge${statusClass}" data-exp-live-badge>${esc(activeStatus.label || "点击预览差异")}</span>
@@ -840,7 +889,7 @@ window.CompanionExperiencePresets = (() => {
         ? "一次对比并同步情景防抖、硬节奏防话痨、智能引用、真睡眠与体感短语，确认后安全落盘且支持撤销。"
         : "在熟悉的「经典原味」与「灵动升级（自然活人推荐）」之间一键预览差异并切换，随时可撤销。";
       const badgeHtml = activeId !== "unknown"
-        ? `<span class="exp-compact-status${activeId === "natural_upgraded" ? " is-upgraded" : ""}" data-exp-live-badge>${esc(activeStatus.label)}</span>`
+        ? `<span class="exp-compact-status${statusClass}" data-exp-live-badge>${esc(activeStatus.label)}</span>`
         : "";
       return `<aside class="exp-compact-bar" data-experience-presets-host="compact" data-exp-surface="${esc(surface)}" role="region" aria-label="体验模式快捷切换">
         <div class="exp-compact-copy">
@@ -860,9 +909,9 @@ window.CompanionExperiencePresets = (() => {
 
     if (variant === "strip") {
       const badgeHtml = activeId !== "unknown"
-        ? `<span class="exp-compact-status${activeId === "natural_upgraded" ? " is-upgraded" : ""}" data-exp-live-badge>${esc(activeStatus.label)}</span>`
+        ? `<span class="exp-compact-status${statusClass}" data-exp-live-badge>${esc(activeStatus.label)}</span>`
         : "";
-      return `<div class="text-exp-strip" data-experience-preset-bar data-experience-presets-host="strip" role="region" aria-label="体验模式一键切换">
+      return `<div class="text-exp-strip" data-experience-preset-bar data-experience-presets-host="strip" data-exp-surface="${esc(surface)}" role="region" aria-label="体验模式一键切换">
         <div class="text-exp-copy">
           <div class="exp-compact-title-row">
             <strong>体验模式一键切换</strong>
@@ -879,11 +928,11 @@ window.CompanionExperiencePresets = (() => {
     }
 
     /* variant === "wizard"（极速开箱向导第 3 步） */
-    return `<section class="qs-exp-section" data-qs-experience-presets data-experience-presets-host="wizard" aria-label="体验模式一键预设">
+    return `<section class="qs-exp-section" data-qs-experience-presets data-experience-presets-host="wizard" data-exp-surface="${esc(surface)}" aria-label="体验模式一键预设">
       <div class="qs-exp-head">
         <div class="exp-compact-title-row">
-          <h4>体验模式 · 🌿 经典原味 ↔ ✨ 灵动升级（可选）</h4>
-          ${activeId !== "unknown" ? `<span class="exp-compact-status${activeId === "natural_upgraded" ? " is-upgraded" : ""}" data-exp-live-badge>${esc(activeStatus.label)}</span>` : ""}
+          <h4>体验模式 · <span class="exp-nowrap">🌿 经典原味</span> ↔ <span class="exp-nowrap">✨ 灵动升级</span>（可选）</h4>
+          ${activeId !== "unknown" ? `<span class="exp-compact-status${statusClass}" data-exp-live-badge>${esc(activeStatus.label)}</span>` : ""}
         </div>
         <p>不增加任何复杂总开关：点选后先以纯中文逐项对比前后变化，确认后逐组带版本锁保存，且支持一键撤销。</p>
       </div>
@@ -905,6 +954,21 @@ window.CompanionExperiencePresets = (() => {
         <button type="button" class="button small" data-qs-exp-undo data-experience-undo ${busy ? "disabled" : ""}>一键撤销还原</button>
       </div>` : ""}
     </section>`;
+  }
+
+  function syncHost(container) {
+    if (!container?.querySelectorAll) return false;
+    const hosts = container.querySelectorAll("[data-experience-presets-host]");
+    if (!hosts.length) return false;
+    let updated = false;
+    for (const host of hosts) {
+      const variant = host.dataset?.experiencePresetsHost || "";
+      if (!variant) continue;
+      const surface = host.dataset?.expSurface || "";
+      host.outerHTML = renderCard({ variant, surface });
+      updated = true;
+    }
+    return updated;
   }
 
   function showGlobalToast(message) {
@@ -1016,6 +1080,7 @@ window.CompanionExperiencePresets = (() => {
     undoLastExperiencePreset,
     getLastExperienceUndo,
     renderCard,
+    syncHost,
     handleActionClick,
     subscribe,
     searchEntries,
@@ -1024,6 +1089,14 @@ window.CompanionExperiencePresets = (() => {
   if (typeof window !== "undefined") {
     window.CompanionSearchRegistry?.register?.("module.experiencePresets", searchEntries);
     registerExperienceFieldTiers(window.CompanionConfigTiers);
+    if (typeof window.addEventListener === "function") {
+      window.addEventListener("companion:scope-changed", () => {
+        cachedLive.updatedAt = 0;
+        if (listeners.size && typeof document !== "undefined" && document.querySelector?.("[data-experience-presets-host]")) {
+          void refreshLiveStatus({ force: true });
+        }
+      });
+    }
     if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
       document.addEventListener("DOMContentLoaded", () => {
         registerExperienceFieldTiers(window.CompanionConfigTiers);
