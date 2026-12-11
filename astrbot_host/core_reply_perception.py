@@ -97,6 +97,10 @@ SLIM_PRIVATE_REPLY_INSTRUCTION = (
 )
 _POLICY = CORE_REPLY_POLICY + "\n" + SLIM_PRIVATE_REPLY_INSTRUCTION
 _SYNCABLE_BACKGROUND_OWNERS = frozenset({"proactive.contact", "agenda.reminder", "phone.notice", "device.notice"})
+_CONTACT_PROVENANCE_FIELDS = ("owner", "origin", "recipient_read")
+_TIMELINE_CONTACT_FIELDS = frozenset({
+    "ref", "part", "delivered_at", "role", "text", *_CONTACT_PROVENANCE_FIELDS,
+})
 _FALLBACK_SESSION_LOCKS = defaultdict(asyncio.Lock)
 _PROACTIVE_MARKER_PREFIX = "【已送达主动消息 · "
 _PROACTIVE_MARKER_RE = re.compile(r"^【已送达主动消息 · ([^】]+)】\n")
@@ -1854,7 +1858,8 @@ def request_has_host_kb_results(request) -> bool:
 
 
 def _structured_background(prepared, turn_context, private_context=None, *,
-                           skip_official_kb=False, hoisted_rules=(), hoisted_channel=""):
+                           original_private_context=None, skip_official_kb=False,
+                           hoisted_rules=(), hoisted_channel=""):
     base = prepared.get("prompt_context_instruction")
     blocks = prepared.get("prompt_context_blocks")
     current = turn_context.strip()
@@ -1864,9 +1869,17 @@ def _structured_background(prepared, turn_context, private_context=None, *,
     if not current.startswith(prefix):
         return _strip_hoisted_rules(current, hoisted_rules) if hoisted_rules else current
     eligible_parts = set(prepared.get("native_contact_parts", ()))
-    timeline_parts = {(entry["sent_ref"], entry["part"]["sequence"])
+    timeline_parts = {(entry["sent_ref"], entry["part"]["sequence"]): entry
                       for group in ("before_input", "after_input")
                       for entry in (private_context or {}).get(group, ()) if "sent_ref" in entry}
+    earlier = (original_private_context or {}).get("before_input", ())
+    last_prior_user = next(
+        (index for index in range(len(earlier) - 1, -1, -1) if earlier[index].get("speaker") == "user"), 0,
+    )
+    earlier_contact_text = {
+        (entry["sent_ref"], entry["part"]["sequence"]): entry["text"]
+        for entry in earlier[:last_prior_user] if "sent_ref" in entry
+    }
     sections = []
     for block in blocks:
         section = dict(block)
@@ -1902,19 +1915,41 @@ def _structured_background(prepared, turn_context, private_context=None, *,
             sections.append(section)
             continue
         materials = []
+        folded_contact = False
         for material in section["materials"]:
             if (skip_official_kb and isinstance(material, Mapping)
                     and str(material.get("kind") or "").startswith(_OFFICIAL_KB_MATERIAL_PREFIX)):
                 continue
             content = (_confirmed_contact(material, eligible_parts=eligible_parts)
                        if timeline_parts else None)
-            if content is not None and (content["ref"], content["part"]["sequence"]) in timeline_parts:
-                reduced = dict(content, text_in_private_reply_context=True)
-                reduced.pop("text", None)
-                material = dict(material, content=reduced)
+            if content is not None:
+                key = (content["ref"], content["part"]["sequence"])
+                entry = timeline_parts.get(key)
+                if entry is not None:
+                    provenance = {field: content[field] for field in _CONTACT_PROVENANCE_FIELDS if field in content}
+                    if (key in eligible_parts
+                            and entry.get("text_in_host_history") is True
+                            and earlier_contact_text.get(key) == content["text"].strip()
+                            and entry.get("at") == content["delivered_at"]
+                            and entry.get("part") == content["part"]
+                            and entry.get("speaker") == content.get("role", "assistant")
+                            and material.keys() == {"kind", "content"}
+                            and content.keys() <= _TIMELINE_CONTACT_FIELDS
+                            and all(field not in entry or entry[field] == value
+                                    for field, value in provenance.items())):
+                        # Keep the receipt's source and read status with its timeline entry.
+                        entry.update(provenance)
+                        folded_contact = True
+                        continue
+                    reduced = dict(content, text_in_private_reply_context=True)
+                    reduced.pop("text", None)
+                    material = dict(material, content=reduced)
             materials.append(material)
         if materials:
             section["materials"] = materials
+            sections.append(section)
+        elif folded_contact and (section.get("instruction") or section.get("text")):
+            section.pop("materials")
             sections.append(section)
     additional = current[len(prefix):].strip()
     if not sections and not additional:
@@ -2128,6 +2163,7 @@ async def inject_core_reply_perception_context(event, request, *, native_context
     details = {}
     original = prepared.get("native_input")
     now = None
+    private_context = None
     if application is not None:
         eligible_parts = set(prepared.get("native_contact_parts", ()))
         contacts = tuple(contact for block in prepared.get("prompt_context_blocks", ())
@@ -2276,7 +2312,8 @@ async def inject_core_reply_perception_context(event, request, *, native_context
     if isinstance(turn_context, str) and turn_context.strip():
         background = _structured_background(
             prepared, turn_context, details.get("private_reply_context"),
-            skip_official_kb=host_kb_injected, hoisted_rules=hoisted_rules,
+            original_private_context=private_context, skip_official_kb=host_kb_injected,
+            hoisted_rules=hoisted_rules,
             hoisted_channel=hoisted_channel)
         if background:
             details["companion_background"] = background

@@ -7,7 +7,11 @@ from types import SimpleNamespace as NS
 import unittest
 
 from tests.multi_host_support import MultiFixture
-from astrbot.core.agent.message import Message, dump_messages_with_checkpoints
+from astrbot.core.agent.message import Message
+try:
+    from astrbot.core.agent.message import dump_messages_with_checkpoints
+except ImportError:
+    from astrbot.core.agent.message import dump_messages as dump_messages_with_checkpoints
 from astrbot_host.core_reply import CORE_REPLY_CONTEXT_EXTRA
 from astrbot_host.core_reply_perception import (
     _compact_private_reply_context, _sync_native_contact_history, inject_core_reply_perception_context,
@@ -173,6 +177,71 @@ class PrivateReplyContextTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
             self.assertTrue(material["content"]["text_in_private_reply_context"])
             self.assertNotIn("text", material["content"])
 
+    async def test_old_synced_contact_shell_is_folded_into_the_json_timeline(self):
+        contacts = {}
+
+        def sent_contact(ref, text, **extra):
+            self.clock.advance(timedelta(seconds=1))
+            contacts[ref] = {
+                "ref": ref,
+                "role": "assistant",
+                "origin": "proactive_self",
+                "owner": "proactive.contact",
+                "recipient_read": "unknown",
+                "delivered_at": stamp(self.clock.now()),
+                "part": {"sequence": 1, "part_count": 1},
+                "text": text,
+                **extra,
+            }
+            return {"role": "assistant", "content": text}
+
+        await self.prepare("开始聊天", "first-contact-user")
+        synced = sent_contact("sent_1", "前面分享的旧话题。")
+        cross_window = sent_contact("sent_2", "另一窗口里的分享。")
+        voice = sent_contact("sent_3", "旧语音的文字。", voice_speech="只存在于投递材料里的语音。")
+        sent_contact("sent_4", "尚未同步的旧消息。")
+        self.clock.advance(timedelta(seconds=1))
+        await self.prepare("已经换了话题", "prior-contact-user")
+        pending = sent_contact("sent_5", "还在等你确认的提醒。")
+        self.clock.advance(timedelta(seconds=1))
+        event, current = await self.prepare("我现在有空", "current-contact-user")
+        materials = [{"kind": "confirmed_background_message", "content": value}
+                     for value in contacts.values()]
+        current.update(
+            zone_c_format="json",
+            native_contact_parts=tuple((ref, 1) for ref in contacts if ref != "sent_2"),
+            prompt_instruction="主动消息",
+            prompt_context_instruction="主动消息",
+            prompt_context_blocks=({"title": "本窗口已发送的主动消息与提醒", "materials": materials},),
+        )
+        event.set_extra(CORE_REPLY_CONTEXT_EXTRA, {"prepared": current})
+        history = [
+            {"role": "user", "content": "开始聊天"},
+            synced, cross_window, voice,
+            {"role": "user", "content": "已经换了话题"},
+            pending,
+        ]
+        request = NS(prompt="我现在有空", extra_user_content_parts=[], contexts=list(history))
+
+        await inject_core_reply_perception_context(event, request, application=self.app)
+
+        payload = json.loads(request.extra_user_content_parts[-1].text.split("\n", 1)[1]
+                             .removesuffix("\n</companion_v2_context>"))
+        timeline = payload["private_reply_context"]
+        entry = next(item for item in timeline["before_input"] if item.get("sent_ref") == "sent_1")
+        self.assertTrue(entry["text_in_host_history"])
+        self.assertEqual(entry["at"], contacts["sent_1"]["delivered_at"])
+        for field in ("part", "owner", "origin", "recipient_read"):
+            self.assertEqual(entry[field], contacts["sent_1"][field])
+        self.assertEqual(request.contexts, history)
+        self.assertEqual(timeline["current_inputs"][0]["text"], "我现在有空")
+        remaining = payload["companion_background"]["sections"][0]["materials"]
+        by_ref = {item["content"]["ref"]: item["content"] for item in remaining}
+        self.assertEqual(set(by_ref), {"sent_2", "sent_3", "sent_4", "sent_5"})
+        self.assertEqual(by_ref["sent_3"]["voice_speech"], "只存在于投递材料里的语音。")
+        self.assertTrue(any(item.get("text") == "尚未同步的旧消息。" for item in timeline["before_input"]))
+        self.assertEqual(materials[0]["content"]["text"], "前面分享的旧话题。")
+
     def test_confirmed_contact_history_only_copies_the_new_tail_to_its_native_conversation(self):
         current = {"native_contact_parts": (("sent_1", 1), ("sent_2", 1)),
                    "context": NS(scope=NS(kind=ScopeKind.PRIVATE, conversation_id="astrbot-conversation:current"))}
@@ -250,14 +319,14 @@ class MergedInputSequenceTests(unittest.TestCase):
         self.assertTrue(all("text" not in entry for entry in complete["before_input"]))
         self.assertEqual(complete["last_sent_reply_turn_id"], complete["before_input"][1]["turn_id"])
 
-    def test_current_input_uses_exact_current_prompt_once(self):
+    def test_current_input_keeps_text_and_marks_an_exact_prompt_match(self):
         context = {"before_input": [], "after_input": [], "current_inputs": [
             {"text": "好啊", "received_at": "today"}], "last_sent_reply_turn_id": None}
         exact = _compact_private_reply_context(context, NS(contexts=[], prompt="好啊"))
         self.assertEqual(exact["current_inputs"], [
-            {"received_at": "today", "text_in_current_prompt": True}])
+            {"text": "好啊", "received_at": "today", "text_in_current_prompt": True}])
         changed = _compact_private_reply_context(context, NS(contexts=[], prompt="好"))
-        self.assertEqual(changed["current_inputs"][0]["text"], "好啊")
+        self.assertEqual(changed["current_inputs"], [{"text": "好啊", "received_at": "today"}])
 
 
 if __name__ == "__main__":
