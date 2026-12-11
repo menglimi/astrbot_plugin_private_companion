@@ -34,11 +34,11 @@ import weakref
 import aiohttp
 
 from companion_v2.execution.models import TaskError
-from companion_v2.qzone.protocol import (COOKIE_ACTIONS, COOKIE_DOMAINS, REFERER_ROOT, USER_AGENT,
-                                         QzoneCredential, QzoneRequest, cookie_uin,
+from companion_v2.qzone.protocol import (COOKIE_ACTIONS, COOKIE_DOMAINS, REFERER_ROOT, SECRET_KEYS,
+                                         USER_AGENT, QzoneCredential, QzoneRequest, cookie_uin,
                                          credential_from_cookies, h5_index_request,
                                          has_identity_and_secret, parse_cookie_text,
-                                         qzonetoken_from_index)
+                                         qzonetoken_from_index, redact_secret_text)
 from companion_v2.qzone.transport import TransportOutcome
 
 
@@ -83,10 +83,16 @@ _SESSION_HEADERS = ("cookie", "user-agent")
 _FIXED_HEADERS = ("referer", "origin")
 
 _ACTION_LABEL = re.compile(r"[^A-Za-z0-9_.:-]")
-# Belt and braces for the one place free text enters this module: a caller-supplied
-# failure reason must never be able to smuggle a cookie pair into a log or a page.
-_COOKIE_PAIR = re.compile(r"(?i)\b(p_skey|pskey|skey2|skey|p_uin|uin|qzonetoken|pt4_token|pt_key"
-                          r"|clientkey|superkey)\s*=\s*[^\s;,]+")
+
+
+def _accepts_kwarg(func, name: str) -> bool:
+    try:
+        params = inspect.signature(func).parameters
+    except (TypeError, ValueError):
+        return False
+    if name in params:
+        return True
+    return any(param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values())
 
 
 def _seconds(value, fallback):
@@ -99,9 +105,8 @@ def _seconds(value, fallback):
 
 
 def _short(text, limit=160):
-    """One bounded line with any cookie-looking pair redacted."""
-    cleaned = _COOKIE_PAIR.sub(r"\1=***", str(text or ""))
-    return re.sub(r"\s+", " ", cleaned).strip()[:limit]
+    """One bounded line with any cookie/key/g_tk pair redacted."""
+    return redact_secret_text(text, limit=limit)
 
 
 def _presence(value):
@@ -197,6 +202,12 @@ def _ws_api_clients(bot):
     return getattr(wsr_api, "_api_clients", None) if wsr_api is not None else None
 
 
+def _normalize_self_id(value) -> str:
+    """Keep explicit numeric QQ uin values; ignore non-numeric route aliases like ``login-a``."""
+    cleaned = str(value or "").strip()
+    return cleaned if cleaned.isdecimal() else ""
+
+
 def bot_ws_ready(bot, *, self_id=None) -> bool:
     """Check whether OneBot can use its HTTP API or an active reverse-WS client."""
     if bot is None:
@@ -211,12 +222,15 @@ def bot_ws_ready(bot, *, self_id=None) -> bool:
         return bool(clients)
     target = str(self_id or "").strip()
     if target:
-        return bool(clients.get(target))
+        if target in clients:
+            return bool(clients.get(target))
+        if target.isdecimal():
+            return False
     return any(bool(ws) for ws in clients.values())
 
 
 def _resolve_self_id(bot, *, explicit_self_id=None) -> str:
-    explicit = str(explicit_self_id or "").strip()
+    explicit = _normalize_self_id(explicit_self_id)
     if explicit:
         return explicit
     if bot is None:
@@ -260,6 +274,9 @@ class QzoneHttpClient:
                  credential_ttl_seconds=300, request_timeout_seconds=20.0,
                  self_id=None, clock=None):
         self._bot_provider = bot_provider
+        self._bot_provider_accepts_self_id = (
+            callable(bot_provider) and _accepts_kwarg(bot_provider, "self_id")
+        )
         self._manual_cookie = manual_cookie
         self._logger = logging.getLogger(__name__) if logger is None else logger
         self._credential_ttl = _seconds(credential_ttl_seconds, 300.0)
@@ -333,8 +350,38 @@ class QzoneHttpClient:
         """Whether a manual cookie or configured OneBot transport is available."""
         if self._manual_text():
             return True
-        bot = self._connection()
-        return bot_ws_ready(bot, self_id=self_id or self._configured_self_id())
+        target = _normalize_self_id(self_id) or _normalize_self_id(self._configured_self_id())
+        bot = self._connection(self_id=target)
+        return bot_ws_ready(bot, self_id=target)
+
+    def invalidate_credential(self, *, self_id="") -> None:
+        """Drop cached session snapshot(s) so the next request acquires fresh cookies."""
+        target = _normalize_self_id(self_id) or _normalize_self_id(self._configured_self_id())
+        if target:
+            self._clear_slot(self_id=target)
+        else:
+            self._credentials.clear()
+            self._credential = None
+            self._credential_at = 0.0
+
+    def diagnostic_snapshot(self, *, self_id="") -> dict:
+        """Pure local, redacted channel snapshot (zero network calls, zero secrets)."""
+        target = _normalize_self_id(self_id) or _normalize_self_id(self._configured_self_id())
+        manual_present = bool(self._manual_text())
+        bot = self._connection(self_id=target)
+        onebot_ready = bool(bot is not None and bot_ws_ready(bot, self_id=target))
+        state = dict(self._state)
+        return {
+            "source": str(state.get("source") or SOURCE_NONE),
+            "state": str(state.get("state") or STATE_UNKNOWN),
+            "uin_masked": str(state.get("uin_masked") or ""),
+            "reason": _short(state.get("reason") or ""),
+            "transport_ready": bool(manual_present or onebot_ready),
+            "manual_cookie_present": manual_present,
+            "onebot_present": bot is not None,
+            "onebot_connected": onebot_ready,
+            "has_cached_credential": self._has_valid_cache(self_id=target),
+        }
 
     # -- credential ------------------------------------------------------------------
 
@@ -347,7 +394,7 @@ class QzoneHttpClient:
         drops only that slot's snapshot, while a transient timeout preserves any
         still-valid cached credential.
         """
-        preferred_self_id = str(self_id or "").strip() or self._configured_self_id()
+        preferred_self_id = _normalize_self_id(self_id) or _normalize_self_id(self._configured_self_id())
         slot_lock = self._lock_for_slot(self._slot_key(preferred_self_id))
         async with slot_lock:
             if not refresh and self._has_valid_cache(self_id=preferred_self_id):
@@ -378,7 +425,7 @@ class QzoneHttpClient:
             self._note("credential.acquire", "invalid", manual=True)
             raise TaskError("qzone_credential_invalid", _MANUAL_INVALID)
 
-        bot = self._connection()
+        bot = self._connection(self_id=self_id)
         if bot is None:
             self._record(SOURCE_NONE, STATE_FAILED, {}, _NO_CONNECTION)
             self._note("credential.acquire", "missing", manual=False)
@@ -435,12 +482,14 @@ class QzoneHttpClient:
                 return ""
         return manual.strip() if type(manual) is str else ""
 
-    def _connection(self):
+    def _connection(self, *, self_id: str = ""):
         """The OneBot connection to ask, if the host still has one to offer."""
         provider = self._bot_provider
         if not callable(provider):
             return None
         try:
+            if self_id and self._bot_provider_accepts_self_id:
+                return provider(self_id=self_id)
             return provider()
         except Exception:
             return None
@@ -467,7 +516,31 @@ class QzoneHttpClient:
         fields = {}
         saw_timeout = False
         budget_exhausted = False
+        login_info_tried = False
         deadline = self._now() + budget
+
+        async def _try_fill_uin_from_login():
+            nonlocal saw_timeout, login_info_tried
+            if cookie_uin(fields) or login_info_tried:
+                return
+            login_info_tried = True
+            remaining = deadline - self._now()
+            if remaining > 0.05:
+                result, timed_out = await self._call_bot_action(
+                    bot,
+                    "get_login_info",
+                    {},
+                    timeout=min(LOGIN_INFO_TIMEOUT_SECONDS, remaining),
+                    self_id=self_id,
+                )
+                if timed_out:
+                    saw_timeout = True
+                uin = _login_uin(result)
+                if uin:
+                    fields["uin"] = fields["p_uin"] = f"o{uin}"
+            if not cookie_uin(fields) and str(self_id or "").isdecimal():
+                fields["uin"] = fields["p_uin"] = f"o{self_id}"
+
         for action in COOKIE_ACTIONS:
             param_variants = [*({"domain": domain} for domain in COOKIE_DOMAINS), {}]
             for base_params in param_variants:
@@ -488,25 +561,14 @@ class QzoneHttpClient:
                 if result is not None:
                     for candidate in _cookie_candidates(result):
                         fields.update(parse_cookie_text(candidate))
+                if not cookie_uin(fields) and any(fields.get(key) for key in SECRET_KEYS):
+                    await _try_fill_uin_from_login()
                 if has_identity_and_secret(fields):
                     return fields, False
             if budget_exhausted:
                 break
         if not cookie_uin(fields) and not budget_exhausted:
-            remaining = deadline - self._now()
-            if remaining > 0.05:
-                result, timed_out = await self._call_bot_action(
-                    bot,
-                    "get_login_info",
-                    {},
-                    timeout=min(LOGIN_INFO_TIMEOUT_SECONDS, remaining),
-                    self_id=self_id,
-                )
-                if timed_out:
-                    saw_timeout = True
-                uin = _login_uin(result)
-                if uin:
-                    fields["uin"] = fields["p_uin"] = f"o{uin}"
+            await _try_fill_uin_from_login()
         if has_identity_and_secret(fields):
             return fields, False
         return fields, (saw_timeout or budget_exhausted)
@@ -713,8 +775,9 @@ class QzoneHttpClient:
 
     # -- state -----------------------------------------------------------------------
 
-    def note_auth_failure(self, reason: str) -> None:
-        """Remember why the last call was refused. This is a note, not a lock-out."""
+    def note_auth_failure(self, reason: str, *, self_id: str = "") -> None:
+        """Remember why the last call was refused and evict stale cached cookies."""
+        self.invalidate_credential(self_id=self_id)
         self._state = {"source": self._state.get("source") or SOURCE_NONE, "state": STATE_FAILED,
                        "uin_masked": self._state.get("uin_masked", ""), "reason": _short(reason)}
         self._note("credential.auth_failure", "noted")

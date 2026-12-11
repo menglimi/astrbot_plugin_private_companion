@@ -29,7 +29,7 @@ from astrbot_host.astrbot_decision_compat import (
     is_system_one_compat_cached,
     validate_system_one_answers,
 )
-from astrbot_host.laya_client import LayaDecisionClient, astrbot_decision_catalog
+from astrbot_host.laya_client import LayaDecisionClient, astrbot_decision_catalog, reset_laya_circuit_breakers
 from astrbot_host.model_api import ModelWebAPI, PREFIX as MODEL_PREFIX
 from astrbot_host.native_extensions.image_native.nai_backend import NAIImageBackend
 from astrbot_host.native_extensions.image_native.output_configuration import (
@@ -143,7 +143,9 @@ class AstrBotDecisionProviderTests(unittest.TestCase):
 
     def test_astrbot_decision_catalog_is_defensive_and_secret_free(self):
         unsupported = astrbot_decision_catalog(_fake_decision_context(supported=False))
-        self.assertEqual(unsupported, {"supported": False, "default_provider_id": "", "providers": []})
+        self.assertEqual(unsupported, {
+            "supported": False, "available": False, "default_provider_id": "", "providers": [],
+        })
 
         ctx = _fake_decision_context(supported=True, default_id="dec-default")
         catalog = astrbot_decision_catalog(ctx)
@@ -182,7 +184,7 @@ class AstrBotDecisionProviderTests(unittest.TestCase):
                     choice=val,
                     confidence=0.81,
                     probability=0.91,
-                    probabilities={val: 0.91},
+                    probabilities={val: 1.0},
                 )
             return out
 
@@ -341,7 +343,9 @@ class AstrBotDecisionProviderTests(unittest.TestCase):
 class SystemOneFloat32SoftmaxCompatTests(unittest.TestCase):
     def setUp(self):
         clear_system_one_compat_cache()
+        reset_laya_circuit_breakers()
         self.addCleanup(clear_system_one_compat_cache)
+        self.addCleanup(reset_laya_circuit_breakers)
 
     def _build_unpatched_provider(self, handler, *, pid="tokenrhythm_jev", model="NeoHorse-Jev-4B",
                                   api_base="https://jev.example.com/v1", api_key="sk-jev-secret"):
@@ -580,6 +584,7 @@ class SystemOneFloat32SoftmaxCompatTests(unittest.TestCase):
         self.assertAlmostEqual(score_ok["answers"]["urgency"]["score"], 1.0)
 
         # 3) Real 401/500 errors during compat fallback are never swallowed
+        reset_laya_circuit_breakers()
         float32_err = ValueError(
             'System One endpoint returned an invalid choice answer for turn_state: '
             '{"choice": "complete", "probabilities": {"complete": 0.7650908827781677, '
@@ -610,6 +615,7 @@ class SystemOneFloat32SoftmaxCompatTests(unittest.TestCase):
                 self.assertEqual(e401.exception.code, "laya_auth_failed")
                 self.assertFalse(is_system_one_compat_cached(provider, "tokenrhythm_jev", decision_service=ctx_err.decision))
 
+                reset_laya_circuit_breakers()
                 mode["response"] = httpx.Response(503, json={"error": "unavailable"})
                 with self.assertRaises(LayaClientError) as e503:
                     await client_err.classify_turn_completeness({"scope_kind": "private", "user_text": "hi"})
@@ -969,6 +975,7 @@ class ImageMaskEditBackendTests(unittest.TestCase):
             prompt="replace hair with blue ribbon",
             negative_prompt="",
             parameters={},
+            envelope={"arguments": {"prompt": "replace hair with blue ribbon"}},
             outfit_prompt_receipt=lambda prompt, neg="": {"prompt": prompt},
         )
         refs = (
@@ -1062,7 +1069,7 @@ class ModelCenterBadgesAndStaleProviderTests(unittest.TestCase):
                 ),
             )
 
-        # 6. extensions configs (together nested, reality flat, game nested)
+        # 6. extension configs (together nested, reality flat)
         ext_root = tmp / "extensions"
         (ext_root / "together").mkdir(parents=True, exist_ok=True)
         (ext_root / "together" / "config.json").write_text(
@@ -1077,11 +1084,6 @@ class ModelCenterBadgesAndStaleProviderTests(unittest.TestCase):
         (ext_root / "reality").mkdir(parents=True, exist_ok=True)
         (ext_root / "reality" / "config.json").write_text(
             json.dumps({"vision_provider_id": "old-gpt"}),
-            encoding="utf-8",
-        )
-        (ext_root / "game").mkdir(parents=True, exist_ok=True)
-        (ext_root / "game" / "config.json").write_text(
-            json.dumps({"draw_guess": {"vision_provider_id": "old-gpt"}}),
             encoding="utf-8",
         )
 
@@ -1127,11 +1129,7 @@ class ModelCenterBadgesAndStaleProviderTests(unittest.TestCase):
             config={"vision_provider_id": "old-gpt"},
             plugin_vision_provider_id="old-gpt",
         )
-        game_svc = SimpleNamespace(
-            config={"draw_guess": {"vision_provider_id": "old-gpt"}},
-            draw_guess_vision_provider_id="old-gpt",
-        )
-        services = {"together": together_svc, "reality": reality_svc, "game": game_svc}
+        services = {"together": together_svc, "reality": reality_svc}
         native_extensions = SimpleNamespace(service=lambda name: services.get(name))
 
         # 5. Global defaults & 7. AstrBot main config
@@ -1190,7 +1188,7 @@ class ModelCenterBadgesAndStaleProviderTests(unittest.TestCase):
         )
         return runtime, controller, get_by_id_calls, astrbot_main_cfg, services, (t_inst, t_role, t_win)
 
-    def test_stale_scanner_and_atomic_replacer_cover_all_seven_locations(self):
+    def test_stale_scanner_and_atomic_replacer_cover_all_active_locations(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             runtime, controller, get_by_id_calls, astrbot_main_cfg, services, targets = self._make_stale_fixture(root)
@@ -1212,7 +1210,6 @@ class ModelCenterBadgesAndStaleProviderTests(unittest.TestCase):
                         "global_defaults",
                         "together",
                         "reality",
-                        "game",
                     },
                 )
                 # Read-only AstrBot advisories detected
@@ -1292,13 +1289,14 @@ class ModelCenterBadgesAndStaleProviderTests(unittest.TestCase):
                 self.assertEqual(rules_val[0]["provider_id"], "live-a")
 
                 # Verify global defaults + extensions + live rooms (RoomSession.native_v2) updated
+                # Primary/fallback collision dedup strips "live-a" from fallback_provider_ids and syncs legacy fallback_provider_id
                 self.assertEqual(controller.config["model"]["provider_id"], "live-a")
-                self.assertEqual(controller.config["model"]["fallback_provider_ids"], ["live-a", "live-b"])
+                self.assertEqual(controller.config["model"]["fallback_provider_ids"], ["live-b"])
+                self.assertEqual(controller.config["model"]["fallback_provider_id"], "live-b")
                 self.assertEqual(services["together"].chat_provider_id, "live-a")
                 self.assertEqual(services["together"].rooms["r-1"].native_v2.model_provider_id, "live-a")
                 self.assertEqual(services["together"].detached_rooms["tok-2"].native_v2.model_provider_id, "live-a")
                 self.assertEqual(services["reality"].plugin_vision_provider_id, "live-a")
-                self.assertEqual(services["game"].draw_guess_vision_provider_id, "live-a")
 
                 # Verify AstrBot main config was NEVER mutated
                 self.assertEqual(astrbot_main_cfg["provider_settings"]["default_image_caption_provider_id"], "old-gpt")

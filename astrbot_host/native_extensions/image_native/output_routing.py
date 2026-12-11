@@ -276,6 +276,44 @@ def _diagnostic(config, status: int, reason: str, detail: str, retry_after: str 
             "scope": scope}
 
 
+def _unconfirmed_image_response(config, *, status, content_type, raw, url, reason,
+                                payload=None, entries=None):
+    """Keep redacted structure evidence when a successful HTTP body has no usable image."""
+    keys = []
+    if isinstance(payload, dict):
+        keys = sorted(str(key)[:64] for key in payload)[:8]
+    entry_type = type(entries).__name__ if entries is not None else "missing"
+    entry_count = len(entries) if isinstance(entries, list) else 0
+    model = str(config.get("model") or "").replace("\r", "").replace("\n", "")[:80]
+    content_type = str(content_type or "").replace("\r", "").replace("\n", "")[:96]
+    try:
+        path = urlsplit(url).path[:160]
+    except (TypeError, ValueError):
+        path = ""
+    detail = (
+        f"model={model} path={path} ct={content_type} len={len(raw)} "
+        f"keys={json.dumps(keys, ensure_ascii=False)} entries_type={entry_type} entries_count={entry_count}"
+    )
+    return NativeImageError(
+        "backend_result_unconfirmed",
+        unconfirmed=True,
+        diagnostics=(_diagnostic(config, int(status or 0), reason, detail),),
+    )
+
+
+def _decode_openai_image_b64(value):
+    """Decode plain or data-URL base64 while allowing transport whitespace."""
+    if not isinstance(value, str):
+        raise ValueError("image base64 must be text")
+    encoded = value.strip()
+    if encoded[:5].lower() == "data:":
+        header, separator, encoded = encoded.partition(",")
+        if not separator or ";base64" not in header.lower():
+            raise ValueError("image data URL is malformed")
+    encoded = re.sub(r"\s+", "", encoded)
+    return base64.b64decode(encoded, validate=True)
+
+
 def _backend_config(backend) -> dict:
     config = getattr(backend, "config", None)
     return config if isinstance(config, dict) else {}
@@ -833,7 +871,8 @@ class OnlineImageBackend:
             # default there, while a dall-e endpoint keeps an explicit standard/hd.
             accepted = accepted_request_fields(platform, config.get("model", ""),
                                                quality=config.get("quality", ""),
-                                               response_format=config.get("response_format", ""))
+                                               response_format=config.get("response_format", ""),
+                                               base_url=config.get("base_url", ""))
             prompt_with_exclusions = _prompt_with_exclusions(invocation.prompt, invocation.negative_prompt)
             request_prompt = (_prompt_with_reference_roles(prompt_with_exclusions, references)
                               if invocation.operation == "edit" else prompt_with_exclusions)
@@ -977,7 +1016,14 @@ class OnlineImageBackend:
             try:
                 payload = json.loads(raw)
             except (ValueError, UnicodeError) as exc:
-                raise NativeImageError("backend_result_unconfirmed") from exc
+                raise _unconfirmed_image_response(
+                    config,
+                    status=response.status,
+                    content_type=getattr(response, "headers", {}).get("Content-Type", ""),
+                    raw=raw,
+                    url=url,
+                    reason="unparsable_body",
+                ) from exc
             if minimax_h3:
                 entries = minimax_h3_image_entries(payload, config, secrets)
             elif platform == "bailian":
@@ -996,17 +1042,55 @@ class OnlineImageBackend:
                 entries = [{"b64_json":item} for item in entries.get("image_base64", [])] or [
                     {"url":item} for item in entries.get("image_urls", [])]
             if not isinstance(entries, list) or not entries:
-                raise NativeImageError("backend_result_unconfirmed")
+                raise _unconfirmed_image_response(
+                    config,
+                    status=response.status,
+                    content_type=getattr(response, "headers", {}).get("Content-Type", ""),
+                    raw=raw,
+                    url=url,
+                    reason="image_entries_missing",
+                    payload=payload,
+                    entries=entries,
+                )
             entry = entries[0]
+            if not isinstance(entry, dict):
+                raise _unconfirmed_image_response(
+                    config,
+                    status=response.status,
+                    content_type=getattr(response, "headers", {}).get("Content-Type", ""),
+                    raw=raw,
+                    url=url,
+                    reason="image_entry_invalid",
+                    payload=payload,
+                    entries=entries,
+                )
             if entry.get("b64_json"):
                 try:
-                    image = base64.b64decode(entry["b64_json"], validate=True)
-                except ValueError as exc:
-                    raise NativeImageError("backend_result_unconfirmed") from exc
+                    image = _decode_openai_image_b64(entry["b64_json"])
+                except (TypeError, ValueError) as exc:
+                    raise _unconfirmed_image_response(
+                        config,
+                        status=response.status,
+                        content_type=getattr(response, "headers", {}).get("Content-Type", ""),
+                        raw=raw,
+                        url=url,
+                        reason="invalid_base64",
+                        payload=payload,
+                        entries=entries,
+                    ) from exc
             elif entry.get("url"):
                 image = await self._download_remote_image(session, entry["url"], before_dispatch)
             else:
-                raise NativeImageError("backend_result_unconfirmed")
+                raise _unconfirmed_image_response(
+                    config,
+                    status=response.status,
+                    content_type=getattr(response, "headers", {}).get("Content-Type", ""),
+                    raw=raw,
+                    url=url,
+                    reason="image_entry_missing_data",
+                    payload=payload,
+                    entries=entries,
+                )
             if platform == "bailian":
                 saved_prompt = invocation.outfit_prompt_receipt(
                     invocation.prompt, body["input"].get("negative_prompt", ""))

@@ -103,8 +103,11 @@ class ConfigurationService:
     def _snapshot(
         self, actor: ResolvedIdentity, target: ConfigTarget, group_id: str, now: datetime,
         capability: str = "configuration.read",
+        *,
+        registry: FieldRegistry | None = None,
     ) -> ConfigurationSnapshot:
-        definitions = self.registry.group(group_id)
+        reg = registry if registry is not None else self.registry
+        definitions = reg.group(group_id)
         access, binding_revision = self._authorize(actor, target, capability, now, core_only=definitions[0].core_only)
         if target.layer not in definitions[0].layers:
             raise ConfigurationError("configuration_scope_not_supported", "group is not available at this configuration layer")
@@ -125,7 +128,7 @@ class ConfigurationService:
         )
         effective = owned.fields
         resolution = fingerprint({
-            "schema": self.registry.fingerprint, "target": target.key, "group": group_id,
+            "schema": reg.fingerprint, "target": target.key, "group": group_id,
             "role_binding_revision": binding_revision,
             "owner_lifecycle": owned.lifecycle_token,
             "fields": {key: [item.value, item.source.key if item.source else None, item.source_revision]
@@ -143,7 +146,7 @@ class ConfigurationService:
             "access_tier": access.tier.value,
         })
         return ConfigurationSnapshot(
-            target, group_id, self.registry.version, owned.revision, sequence,
+            target, group_id, reg.version, owned.revision, sequence,
             edit_token, resolution, effective, definitions[0].consumer_id, definitions[0].apply_mode,
         )
 
@@ -163,7 +166,8 @@ class ConfigurationService:
         reset_to_inherit: tuple[str, ...] = (), observed_at: datetime,
     ) -> Outcome[ConfigurationReceipt]:
         try:
-            definitions = self.registry.group(group_id)
+            reg = self.registry
+            definitions = reg.group(group_id)
             owner = self._owners[definitions[0].owner_id]
             needs_main_runtime = self.store is not self.runtime and (
                 getattr(owner, "store_independent", False)
@@ -175,7 +179,7 @@ class ConfigurationService:
                 if needs_main_runtime:
                     stack.enter_context(self.runtime.transaction())
                 connection = stack.enter_context(self.store.transaction())
-                snapshot = self._snapshot(actor, target, group_id, observed_at, "configuration.write")
+                snapshot = self._snapshot(actor, target, group_id, observed_at, "configuration.write", registry=reg)
                 if operation.scope != target.authorization_scope:
                     raise ConfigurationError("operation_scope_mismatch", "operation is not owned by this configuration target")
                 if operation.owner != owner.owner_id:
@@ -191,7 +195,7 @@ class ConfigurationService:
                         raise ConfigurationError("operation_scope_mismatch", "operation is not owned by this configuration target")
                 normalized = self._normalize_patch(target, definitions, changes, reset_to_inherit)
                 parameter_hash = fingerprint({
-                    "target": target.document(), "group": group_id, "schema": self.registry.fingerprint,
+                    "target": target.document(), "group": group_id, "schema": reg.fingerprint,
                     "actor": [actor.principal.host_id, actor.principal.platform, actor.principal.native_account_id,
                               actor.binding_id, actor.binding_revision],
                     "set": normalized, "reset": sorted(reset_to_inherit), "expected": expected_edit_token,
@@ -248,9 +252,10 @@ class ConfigurationService:
                         changes: Mapping[str, object], observed_at: datetime) -> Outcome[ConfigurationPreview]:
         """Preview explicit values through the same owner and permissions as patch."""
         try:
+            reg = self.registry
             with self.store.read_snapshot():
-                snapshot = self._snapshot(actor, target, group_id, observed_at, "configuration.write")
-                definitions = self.registry.group(group_id)
+                snapshot = self._snapshot(actor, target, group_id, observed_at, "configuration.write", registry=reg)
+                definitions = reg.group(group_id)
                 normalized = self._normalize_patch(target, definitions, changes)
                 owner = self._owners[definitions[0].owner_id]
                 preview = owner.preview_set(target, definitions, changes=normalized)

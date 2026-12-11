@@ -228,6 +228,64 @@ class FakeHttpCase(unittest.IsolatedAsyncioTestCase):
 # --------------------------------------------------------------------------- #
 
 class EndpointClassificationTests(FakeHttpCase):
+    async def test_successful_http_unparsable_body_keeps_only_redacted_shape_diagnostics(self):
+        config = endpoint()
+        response_body = b"data: [private prompt and base64 must not be recorded]"
+        self.http.reply(generate_url(), FakeResponse(
+            response_body,
+            status=200,
+            headers={"Content-Type": "text/event-stream; charset=utf-8"},
+        ))
+
+        with self.assertRaises(NativeImageError) as caught:
+            await self.run_online(config)
+
+        failure = caught.exception
+        diagnostic = failure.diagnostics[0]
+        self.assertEqual(failure.code, "backend_result_unconfirmed")
+        self.assertTrue(failure.unconfirmed)
+        self.assertEqual(diagnostic["status"], 200)
+        self.assertEqual(diagnostic["reason"], "unparsable_body")
+        self.assertIn("ct=text/event-stream", diagnostic["detail"])
+        self.assertIn("len=", diagnostic["detail"])
+        self.assertIn("path=/v1/images/generations", diagnostic["detail"])
+        self.assertNotIn(response_body.decode("utf-8"), diagnostic["detail"])
+        self.assertNotIn(API_KEY, diagnostic["detail"])
+        self.assertNotIn(CUSTOM_HEADER_PROMPT, diagnostic["detail"])
+
+    async def test_successful_http_missing_image_shape_reports_keys_without_values(self):
+        config = endpoint()
+        secret = "provider response must stay private"
+        raw = json.dumps({"images": [], "debug": secret}).encode("utf-8")
+        self.http.reply(generate_url(), FakeResponse(
+            raw,
+            headers={"Content-Type": "application/json"},
+        ))
+
+        with self.assertRaises(NativeImageError) as caught:
+            await self.run_online(config)
+
+        diagnostic = caught.exception.diagnostics[0]
+        self.assertEqual(diagnostic["reason"], "image_entries_missing")
+        self.assertIn('"images"', diagnostic["detail"])
+        self.assertIn("entries_type=list", diagnostic["detail"])
+        self.assertIn("entries_count=0", diagnostic["detail"])
+        self.assertNotIn(secret, diagnostic["detail"])
+
+    async def test_successful_http_non_object_image_entry_is_diagnostic(self):
+        self.http.reply(generate_url(), FakeResponse(
+            json.dumps({"data": ["private-provider-entry"]}).encode("utf-8"),
+        ))
+
+        with self.assertRaises(NativeImageError) as caught:
+            await self.run_online(endpoint())
+
+        diagnostic = caught.exception.diagnostics[0]
+        self.assertEqual(diagnostic["reason"], "image_entry_invalid")
+        self.assertIn("entries_type=list", diagnostic["detail"])
+        self.assertIn("entries_count=1", diagnostic["detail"])
+        self.assertNotIn("private-provider-entry", diagnostic["detail"])
+
     async def test_account_statuses_are_definitive_and_never_switchable(self):
         # Round 3 moved endpoint-scoped 4xx (400 request shape, 403 entitlement,
         # 413 payload, 422 schema) to the switchable set; 401/402 stay global.

@@ -13,7 +13,7 @@ from types import SimpleNamespace
 
 PROVIDERS = (
     ("content", "content_companion"), ("image", "image_companion"),
-    ("together", "together_companion"), ("game", "game_companion"),
+    ("together", "together_companion"),
     ("screen", "screen_companion"), ("reality", "reality_companion"),
     ("live", "live_stream_companion"),
 )

@@ -3,7 +3,6 @@
 import unittest
 from types import SimpleNamespace
 
-from astrbot_host.native_extensions.game.activity_methods import GameActivityMethods
 from astrbot_host.native_extensions.together.model_methods import TogetherModelMethods
 from companion_v2.reality.model_profile import reality_text_profile
 
@@ -40,23 +39,11 @@ class TogetherHost(TogetherModelMethods):
         self.chat_provider_id = "legacy"
 
 
-class GameHost(GameActivityMethods):
-    def __init__(self, providers, route):
-        self.context = Context(providers)
-        self.controller = SimpleNamespace(integration=Integration(route))
-
-
 class NativeModelRouteTests(unittest.TestCase):
     def test_together_prefers_the_panel_reply_route(self):
         host = TogetherHost({"panel": Provider("panel"), "legacy": Provider("legacy")},
                             {"conversation.reply": {"provider": "panel", "fallback": "legacy"}})
         self.assertEqual(host._task_route_provider("user-1", "conversation.reply").name, "panel")
-
-    def test_game_prefers_the_panel_vision_route(self):
-        host = GameHost({"panel": Provider("panel"), "legacy": Provider("legacy")},
-                        {"screen.interpretation": {"provider": "panel", "fallback": ""}})
-        room = SimpleNamespace(creator_qq="user-1", player_qq="")
-        self.assertEqual(host._task_vision_provider(room).name, "panel")
 
     def test_reality_text_builds_a_background_task_profile(self):
         profile = reality_text_profile("primary")

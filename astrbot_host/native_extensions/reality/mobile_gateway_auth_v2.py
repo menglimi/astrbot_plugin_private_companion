@@ -48,6 +48,32 @@ _IPV4_LAN_10 = ipaddress.IPv4Network('10.0.0.0/8')
 _IPV4_LAN_172_ALL = ipaddress.IPv4Network('172.16.0.0/12')
 _IPV4_LAN_172_PRIMARY = ipaddress.IPv4Network('172.16.0.0/16')
 _MOBILE_QR_MAX_URI_BYTES = 380  # Safe margin below local ISO/IEC 18004 v15-M 412-byte limit
+
+
+def _render_qr_png_data_uri(payload: str) -> str:
+    """Optional server-side PNG QR fallback when qrcode + Pillow are available."""
+    text = str(payload or "").strip()
+    if not text:
+        return ""
+    try:
+        import base64
+        import io
+        import qrcode  # type: ignore[import-not-found]
+        qr = qrcode.QRCode(
+            version=None,
+            error_correction=qrcode.constants.ERROR_CORRECT_M,
+            box_size=6,
+            border=3,
+        )
+        qr.add_data(text)
+        qr.make(fit=True)
+        img = qr.make_image(fill_color="#1d2620", back_color="#ffffff")
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        encoded = base64.b64encode(buf.getvalue()).decode("ascii")
+        return f"data:image/png;base64,{encoded}"
+    except Exception:
+        return ""
 _ASTRBOT_DASHBOARD_DEFAULT_PORT = 6185
 
 
@@ -70,6 +96,33 @@ def _clean_device_id(value: Any) -> str:
     if not raw:
         return ''
     return re.sub(r'[^a-zA-Z0-9._:-]+', '', raw)[:64]
+
+
+SUPPORTED_CLIENT_PLATFORMS = ('android', 'ios', 'desktop', 'web')
+_PLATFORM_DEFAULT_NAMES = {
+    'android': '陪伴终端 Android',
+    'ios': '陪伴终端 iOS',
+    'desktop': '陪伴桌面端',
+    'web': '陪伴网页端',
+}
+
+
+def _clean_client_platform(value: Any, *, default: str = 'android') -> str:
+    """Normalize client platform identifier (android/ios/desktop/web)."""
+    raw = _clean_text(value, 32).lower()
+    if raw in {'android', 'android_native', 'android-v1'}:
+        return 'android'
+    if raw in {'ios', 'ios_native', 'ios-v1', 'iphone', 'ipad', 'ipados'}:
+        return 'ios'
+    if raw in {'desktop', 'macos', 'windows', 'linux'}:
+        return 'desktop'
+    if raw in {'web', 'browser', 'pwa'}:
+        return 'web'
+    return default
+
+
+def _default_device_name_for_platform(platform: str) -> str:
+    return _PLATFORM_DEFAULT_NAMES.get(platform, '陪伴终端')
 
 
 def _is_loopback_host(host: str) -> bool:
@@ -572,11 +625,13 @@ class MobileGatewayAuthV2Mixin:
         *,
         device_name: str,
         device_id: str = '',
+        platform: str = '',
         now: float | None = None,
     ) -> dict[str, Any]:
         ts = float(time.time() if now is None else now)
         resolved_device_id = _clean_device_id(device_id) or f'dev_{secrets.token_hex(8)}'
-        resolved_name = _clean_text(device_name, 100) or '陪伴终端 Android'
+        resolved_platform = _clean_client_platform(platform, default='android')
+        resolved_name = _clean_text(device_name, 100) or _default_device_name_for_platform(resolved_platform)
         session_token = secrets.token_urlsafe(32)
         refresh_token = secrets.token_urlsafe(48)
         session_expires_at = ts + self._mobile_session_ttl()
@@ -586,6 +641,7 @@ class MobileGatewayAuthV2Mixin:
             'user_id': user_id,
             'device_id': resolved_device_id,
             'device_name': resolved_name,
+            'platform': resolved_platform,
             'created_at': ts,
             'last_seen_at': ts,
             'expires_at': session_expires_at,
@@ -596,6 +652,7 @@ class MobileGatewayAuthV2Mixin:
             'user_id': user_id,
             'device_id': resolved_device_id,
             'device_name': resolved_name,
+            'platform': resolved_platform,
             'created_at': ts,
             'last_used_at': ts,
             'expires_at': refresh_expires_at,
@@ -612,6 +669,7 @@ class MobileGatewayAuthV2Mixin:
             'refresh_expires_at': refresh_expires_at,
             'device_id': resolved_device_id,
             'device_name': resolved_name,
+            'platform': resolved_platform,
         }
 
     def _mobile_verify_v2_pairing_user(
@@ -736,7 +794,13 @@ class MobileGatewayAuthV2Mixin:
             return host_err
 
         device_id = stored_device_id or req_device_id or f'dev_{secrets.token_hex(8)}'
-        device_name = req_device_name or _clean_text(matched_entry.get('device_name'), 100) or '陪伴终端 Android'
+        req_platform = payload.get('platform') or payload.get('client_platform') or matched_entry.get('platform')
+        resolved_platform = _clean_client_platform(req_platform, default='android')
+        device_name = (
+            req_device_name
+            or _clean_text(matched_entry.get('device_name'), 100)
+            or _default_device_name_for_platform(resolved_platform)
+        )
         with self._mobile_state_lock:
             self._mobile_refresh_tokens.pop(matched_hash, None)
             self._mobile_rotated_refresh_devices[matched_hash] = device_id
@@ -755,6 +819,7 @@ class MobileGatewayAuthV2Mixin:
             user_id,
             device_name=device_name,
             device_id=device_id,
+            platform=resolved_platform,
             now=now,
         )
         self._mobile_pair_rate_limited(succeeded=True)
@@ -765,6 +830,7 @@ class MobileGatewayAuthV2Mixin:
                 'user_id': user_id,
                 'device_id': creds['device_id'],
                 'device_name': creds['device_name'],
+                'platform': creds['platform'],
                 'session_token': creds['session_token'],
                 'session_expires_at': creds['session_expires_at'],
                 'refresh_token': creds['refresh_token'],
@@ -809,9 +875,11 @@ class MobileGatewayAuthV2Mixin:
                 )
                 row = by_device.get(dev_id)
                 if row is None:
+                    sess_platform = _clean_client_platform(session.get('platform'), default='android')
                     by_device[dev_id] = {
                         'device_id': dev_id,
-                        'device_name': _clean_text(session.get('device_name'), 100) or 'Android 设备',
+                        'device_name': _clean_text(session.get('device_name'), 100) or _default_device_name_for_platform(sess_platform),
+                        'platform': sess_platform,
                         'created_at': created_at,
                         'paired_at': created_at,
                         'last_seen_at': last_seen or None,
@@ -852,9 +920,11 @@ class MobileGatewayAuthV2Mixin:
                 rt_created = _safe_num(rt.get('created_at'), now)
                 row = by_device.get(dev_id)
                 if row is None:
+                    rt_platform = _clean_client_platform(rt.get('platform'), default='android')
                     by_device[dev_id] = {
                         'device_id': dev_id,
-                        'device_name': _clean_text(rt.get('device_name'), 100) or 'Android 设备',
+                        'device_name': _clean_text(rt.get('device_name'), 100) or _default_device_name_for_platform(rt_platform),
+                        'platform': rt_platform,
                         'created_at': rt_created,
                         'paired_at': rt_created,
                         'last_seen_at': rt_used or None,
@@ -1158,6 +1228,7 @@ class MobileGatewayAuthV2Mixin:
             'qr_code': ephemeral_code,
             'uri': uri,
             'qr_uri': uri,
+            'qr_data_uri': _render_qr_png_data_uri(uri),
             'gateway_url': gateway_url,
             'base_url': gateway_url,
             'gateway_urls': qr_urls,
@@ -1303,10 +1374,15 @@ class MobileGatewayAuthV2Mixin:
         if host_err is not None:
             return host_err
 
+        req_platform = _clean_client_platform(
+            payload.get('platform') or payload.get('client_platform'),
+            default='android',
+        )
         creds = self._mobile_issue_device_credentials(
             configured_user,
-            device_name=_clean_text(payload.get('device_name'), 100) or '陪伴终端 Android',
+            device_name=_clean_text(payload.get('device_name'), 100) or _default_device_name_for_platform(req_platform),
             device_id=_clean_device_id(payload.get('device_id')),
+            platform=req_platform,
             now=now,
         )
         with self._mobile_state_lock:
@@ -1322,6 +1398,7 @@ class MobileGatewayAuthV2Mixin:
         result['data']['refresh_token'] = creds['refresh_token']
         result['data']['refresh_expires_at'] = creds['refresh_expires_at']
         result['data']['device_id'] = creds['device_id']
+        result['data']['platform'] = creds['platform']
         result['data']['api_version'] = MOBILE_API_VERSION_V2
         result['data']['role_name'] = _clean_text(persona_info.get('bot_name'), 24)
         logger.info(
@@ -1479,40 +1556,58 @@ class MobileGatewayAuthV2Mixin:
         if not uid:
             return 0
         with self._mobile_state_lock:
-            clients = list(self._mobile_event_ws_clients.get(uid, ()))
+            clients = [
+                (ws, self._mobile_event_ws_meta.get(id(ws), {}).get('loop'))
+                for ws in self._mobile_event_ws_clients.get(uid, ())
+            ]
         if not clients:
             return 0
         payload = json.dumps({'type': event_type, 'data': data, 'ts': time.time()}, ensure_ascii=False)
+
+        def _forget(ws: Any) -> None:
+            with self._mobile_state_lock:
+                group = self._mobile_event_ws_clients.get(uid)
+                if group is not None:
+                    group.discard(ws)
+                self._mobile_event_ws_meta.pop(id(ws), None)
 
         async def _send(ws: Any) -> None:
             try:
                 if not getattr(ws, 'closed', True):
                     await ws.send_str(payload)
             except Exception:
-                with self._mobile_state_lock:
-                    group = self._mobile_event_ws_clients.get(uid)
-                    if group is not None:
-                        group.discard(ws)
-                    self._mobile_event_ws_meta.pop(id(ws), None)
+                _forget(ws)
 
-        scheduled = 0
-        for ws in clients:
-            if getattr(ws, 'closed', True):
-                with self._mobile_state_lock:
-                    group = self._mobile_event_ws_clients.get(uid)
-                    if group is not None:
-                        group.discard(ws)
-                    self._mobile_event_ws_meta.pop(id(ws), None)
-                continue
+        def _schedule(ws: Any) -> bool:
+            send = _send(ws)
             try:
                 creator = getattr(self, '_create_lifecycle_background_task', None)
                 if callable(creator):
-                    creator(_send(ws), label='mobile_events_ws_push')
+                    creator(send, label='mobile_events_ws_push')
                 else:
-                    asyncio.create_task(_send(ws))
-                scheduled += 1
+                    asyncio.create_task(send)
             except RuntimeError:
-                break
+                send.close()
+                return False
+            return True
+
+        try:
+            current_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            current_loop = None
+        scheduled = 0
+        for ws, ws_loop in clients:
+            if getattr(ws, 'closed', True):
+                _forget(ws)
+                continue
+            if ws_loop is not None and ws_loop is not current_loop:
+                try:
+                    ws_loop.call_soon_threadsafe(_schedule, ws)
+                except RuntimeError:
+                    continue
+                scheduled += 1
+            elif current_loop is not None and _schedule(ws):
+                scheduled += 1
         return scheduled
 
     async def _mobile_events_ws_handler(self, aio_request: Any) -> Any:
@@ -1527,6 +1622,7 @@ class MobileGatewayAuthV2Mixin:
             )
         user_id = _clean_text(auth.get('user_id'), 120)
         device_id = _clean_device_id(auth.get('device_id'))
+        session_token = self._extract_explicit_aiohttp_token(aio_request, allow_query_token=True)
         ws = web.WebSocketResponse(heartbeat=25.0, autoping=True, max_msg_size=65536)
         await ws.prepare(aio_request)
 
@@ -1541,6 +1637,7 @@ class MobileGatewayAuthV2Mixin:
             self._mobile_event_ws_meta[id(ws)] = {
                 'user_id': user_id,
                 'device_id': device_id,
+                'loop': asyncio.get_running_loop(),
                 'connected_at': time.time(),
             }
         if evicted_ws is not None and not getattr(evicted_ws, 'closed', True):
@@ -1572,6 +1669,30 @@ class MobileGatewayAuthV2Mixin:
                         elif mtype == 'request_presence':
                             presence = await self._mobile_build_presence(user_id)
                             await ws.send_json({'type': 'presence_update', 'data': presence})
+                        elif mtype == 'ext_action':
+                            ns = _clean_text(parsed.get('namespace'), 65).lower()
+                            act = _clean_text(parsed.get('action'), 65)
+                            reply = {
+                                'type': 'ext_action_result',
+                                'request_id': _clean_text(parsed.get('request_id'), 80),
+                                'namespace': ns,
+                                'action': act,
+                            }
+                            current_auth = self._mobile_authorize(token=session_token)
+                            if not current_auth:
+                                body, _ = self._mobile_json_error_v2(
+                                    '未授权的移动端请求', 401, code='unauthorized',
+                                )
+                                await ws.send_json({**reply, **body})
+                                await ws.close(code=4001, message=b'session_inactive')
+                                break
+                            body, _ = await self._mobile_invoke_extension_action(
+                                ns, act, parsed.get('data', {}), auth=current_auth,
+                                session_token=session_token,
+                            )
+                            if body['ok']:
+                                body = {'ok': True, 'data': body['data']['result']}
+                            await ws.send_json({**reply, **body})
                 elif msg.type in (aiohttp.WSMsgType.ERROR, aiohttp.WSMsgType.CLOSE):
                     break
         except asyncio.CancelledError:

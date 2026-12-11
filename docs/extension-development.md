@@ -9,9 +9,10 @@
 目前本文覆盖的稳定第三方接口包括：
 
 - 外部记忆 Provider：位于 `extension_api`，版本标识 `memory_provider_api_version == "companion.external-memory.v1"`；
-- 只读角色上下文与主动投递状态：位于 `extension_api`，版本标识 `readonly_context_api_version == "companion.readonly-context.v1"`。
+- 只读角色上下文与主动投递状态：位于 `extension_api`，版本标识 `readonly_context_api_version == "companion.readonly-context.v1"`；
+- 移动游戏 Provider：通过 extension_api.register_mobile_game_provider(...) 注册到 CEP；
 
-应先检查对应版本标识，再调用对应方法；未在本文或专门接口文档中列出的内部模块、注册表、HTTP 路由和数据库结构均不构成兼容承诺。随包内置的 Content、Image、Screen、Reality、Together、Game、Live 是陪伴插件自身的模块管理单元，不是第三方注册扩展的通用入口。
+调用第三方接口前应检查对应版本标识或 CEP 能力声明。随包内置的 Content、Image、Screen、Reality、Together、Live 是陪伴插件自身的模块管理单元。共同游玩（Game）由独立外部插件提供，并通过 CEP Provider 接入。未在本文或专门接口文档中列出的内部模块、注册表、HTTP 路由和数据库结构不作为兼容接口。
 
 ## 获取并注册记忆 Provider
 
@@ -95,6 +96,16 @@ async def terminate(self):
   - 跨用户探针统一返回 `not_found`；不返回消息正文或原始记录 JSON。
 
 角色活动与操作权威始终保留在宿主内，第三方扩展不应绕过宿主直接向 `role_life` 写入未经宿主发起的 `RoleActivity` 记录。
+
+## 外部游戏扩展（CEP mobile_game_providers）
+
+共同游玩由独立 AstrBot 游戏插件提供。插件在陪伴插件加载后，检查 extension_api.capabilities()["cep_primitives"] 中包含 mobile_game_providers，再调用 extension_api.register_mobile_game_provider(provider_id, provider, priority=50, is_active=...) 注册 Provider。注册令牌应在插件停用或重载时通过 unregister_mobile_game_provider(token) 注销，不缓存跨代际的宿主 API。
+
+Provider 至少实现同步、零副作用的 mobile_status(user_id, *, via_mobile_gateway=False) -> dict 与异步 mobile_create_room(user_id, game_type, *, request_id, via_mobile_gateway=False) -> dict。状态返回有界的 games 列表，每项应包含 game_type 和严格布尔值 enabled。创建操作应按 user_id 校验私聊授权，并把 request_id 作为幂等键。若支持再来一局，可实现 async mobile_rematch_room(user_id, room_id, *, force=False, via_mobile_gateway=False) -> dict，并限制在该用户所属房间范围内。
+
+移动网关代理房间资源时会调用可选的 local_base_url() -> str。它应返回 HTTP 或 HTTPS 的本机回环地址，且路径、查询和片段为空，例如 http://127.0.0.1:6331。Provider 的大厅页面及资源应使用 /room/、/api/room/、/assets/ 路径。
+
+宿主只从活动的 CEP 注册项发现游戏 Provider，不扫描第三方插件模块或 Star 对象。Provider ID 应稳定且具备插件唯一性；注册的 is_active 回调应快速返回严格布尔值。手机会话与 V2 私聊目标由宿主绑定和复核，Provider 仍需检查游戏自身的用户授权与房间归属。
 
 ## 版本兼容与发布
 

@@ -1,5 +1,6 @@
 """Original-role calendar queries and attributed commands; human confirmation stays separate."""
 
+from datetime import timedelta
 import json
 
 from companion_v2.execution.models import TaskError, digest, encode
@@ -45,7 +46,13 @@ class CalendarTools:
         if action == "calendar.query":
             if set(arguments) - {"after_id", "limit"} or not 1 <= arguments.get("limit", 20) <= 20:
                 raise ValueError("invalid calendar query")
-            result = self.calendar.inventory(context, **{"limit": 20, **arguments})
+            result = self.calendar.inventory(
+                context,
+                **{"limit": 20, **arguments},
+                active_since=self.calendar.tasks.now() - timedelta(days=1),
+                include_cancelled=False,
+                order_by="schedule",
+            )
             return {"state": "succeeded", "effect": "none", "payload": result}, None
         if (not {"action", "id", "expected_revision", "evidence_handles"}.issubset(arguments)
                 or set(arguments) - {"action", "id", "expected_revision", "evidence_handles", "data"}):
@@ -66,10 +73,17 @@ class CalendarTools:
         originals = result["payload"]["items"] if row["action"] == "calendar.query" else [result["payload"]]
         changed = False
         for item in originals:
-            current = self.calendar.read(context, item["id"])
+            is_cancel_command = row["action"] == "calendar.command" and item.get("state") == "cancelled"
+            if is_cancel_command:
+                current = self.calendar.records.get(context, item["id"])
+                if current is None:
+                    raise TaskError("calendar_unavailable", "event is unavailable")
+            else:
+                current = self.calendar.read(context, item["id"])
             revision = item["revision"]
             original = self.calendar.records.version(context, item["id"], revision)
-            self.calendar.access.evidence(context, original["sources"])
+            if not is_cancel_command:
+                self.calendar.access.evidence(context, original["sources"])
             if row["action"] == "calendar.query" and original != item:
                 raise TaskError("calendar_result_changed", "original query contents changed")
             if row["action"] == "calendar.command":
@@ -95,5 +109,10 @@ class CalendarTools:
     def confirmed_dependencies(self, row, context, result, later):
         self.validate(row, context, result, later)
         items = result["payload"]["items"] if row["action"] == "calendar.query" else [result["payload"]]
-        return tuple({source_ref(source) for item in items
-                      for source in self.calendar.records.version(context, item["id"], item["revision"])["sources"]})
+        dependencies = set()
+        for item in items:
+            if row["action"] == "calendar.command" and item.get("state") == "cancelled":
+                continue
+            for source in self.calendar.records.version(context, item["id"], item["revision"])["sources"]:
+                dependencies.add(source_ref(source))
+        return tuple(dependencies)

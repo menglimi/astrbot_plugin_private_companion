@@ -61,7 +61,8 @@ def _should_repair(core, response, *, final=True):
     # that it spoke the configured language.  In ja+translation mode a Chinese
     # speech span beside Japanese visible text used to skip repair entirely.
     wrong_language = policy.language != "zh" and any(
-        detected_speech_language(speech)
+        not getattr(speech, "lang", "")
+        and detected_speech_language(speech)
         and detected_speech_language(speech) != policy.language
         for _, speech in spoken
     )
@@ -142,6 +143,12 @@ async def _repair(event, runner, response, *, segmented=True):
                 core["prepared"].get("voice_provider_instruction", "")) if part))),
         Message(role="user", content=json.dumps({"segments": [
             {"index": index, "text": part.strip()} for index, part in enumerate(parts, 1)]}, ensure_ascii=False))]
+    # AstrBot 4.30 initializes _message_parts/_message_indices lazily outside reset();
+    # ensure they exist before invoking _iter_llm_responses directly during authoring.
+    if not hasattr(runner, "_message_parts"):
+        runner._message_parts = []
+    if not hasattr(runner, "_message_indices"):
+        runner._message_indices = {}
     iterator = runner._iter_llm_responses(include_model=False)
     try:
         authored = None

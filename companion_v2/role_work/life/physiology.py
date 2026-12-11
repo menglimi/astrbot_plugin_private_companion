@@ -1,6 +1,6 @@
 """Role-level sleep pressure, recovery, workload and bounded sleep quality."""
 
-from datetime import datetime
+import math
 
 from companion_v2.execution.models import digest
 from companion_v2.foundation.refs import normalize_utc
@@ -28,6 +28,20 @@ def _legacy_base_need(activity):
 
 
 STALE_DISABLED_SLEEP_MINUTES = 24 * 60
+NAP_MANUAL_MAX_MINUTES = 60
+NAP_RELIEF_MAX = 14.0
+NAP_RELIEF_RATE = 0.25
+CIRCADIAN_DRIVE_MAX = 14.0
+CIRCADIAN_TAU_MINUTES = 75.0
+LATE_SLEEP_OVERSLEEP_SUPPRESS_MINUTES = 45
+
+
+def is_nap_activity(activity) -> bool:
+    """Return True for scheduled naps or short manual naps (<= 60m target)."""
+    receipt = getattr(activity, "sleep", None)
+    if receipt is None:
+        return False
+    return receipt.kind == "nap" or (receipt.kind == "manual" and receipt.target_minutes <= NAP_MANUAL_MAX_MINUTES)
 
 
 def sleep_profile(episodes, *, workload_score, now, sleep_enabled=True):
@@ -36,33 +50,40 @@ def sleep_profile(episodes, *, workload_score, now, sleep_enabled=True):
     episodes = sorted((item for item in episodes if item.state is not State.CANCELLED),
                       key=lambda item: (item.started_at, item.activity_id))
     debt = 0.0
+    latest_major = None
+    completed_naps = []
     for activity in episodes:
         if activity.state in (State.ACTIVE, State.PAUSED, State.PLANNED):
+            if activity.state is State.PAUSED and not is_nap_activity(activity):
+                latest_major = activity
             continue
         receipt = activity.sleep
-        kind = receipt.kind if receipt else "night"
         base = receipt.base_need_minutes if receipt else _legacy_base_need(activity)
-        if kind == "manual" and receipt and receipt.target_minutes <= 60:
-            kind = "nap"
         slept = actual_sleep_seconds(activity, now) / 60
         quality = ((receipt.quality_min + receipt.quality_max) / 200) if receipt else 0.78
-        if kind == "nap":
+        if is_nap_activity(activity):
             debt = max(0.0, debt - slept * quality * 0.12)
+            completed_naps.append((activity, slept, quality))
         else:
+            latest_major = activity
             debt += max(0.0, base - slept)
             debt = max(0.0, debt - min(debt, max(0.0, slept - base) * quality * 0.75))
         debt = min(720.0, debt)
 
     workload_score = max(0, min(100, int(workload_score)))
     latest = episodes[-1] if episodes else None
+    active_episode = next((item for item in reversed(episodes) if item.state is State.ACTIVE), None)
     if latest is None:
         awake_minutes = None
         pressure = None
-    elif latest.state is State.ACTIVE:
+    elif active_episode is not None:
         awake_minutes = 0
         pressure = 0
     else:
-        awake_minutes = max(0, round((now - latest.updated_at).total_seconds() / 60))
+        # Anchor awake duration to the latest major sleep so daytime naps never reset
+        # homeostatic sleep pressure to zero; naps instead provide bounded adenosine relief.
+        anchor = latest_major if latest_major is not None else latest
+        awake_minutes = max(0, round((now - anchor.updated_at).total_seconds() / 60))
         if not sleep_enabled and awake_minutes > STALE_DISABLED_SLEEP_MINUTES:
             # Automatic sleep is disabled and the last recorded sleep is stale;
             # do not report a pinned 100/100 sleep pressure as if the role were
@@ -70,7 +91,15 @@ def sleep_profile(episodes, *, workload_score, now, sleep_enabled=True):
             return {"sleep_pressure": None, "sleep_debt_minutes": 0,
                     "workload_score": workload_score, "awake_minutes": None,
                     "has_sleep_history": False}
-        pressure = min(100, round(awake_minutes / 60 * 4.0 + debt * 0.14 + workload_score * 0.12))
+        nap_relief = 0.0
+        if latest_major is not None:
+            for nap_activity, slept, quality in completed_naps:
+                if (nap_activity.started_at >= latest_major.started_at
+                        and nap_activity.updated_at >= latest_major.updated_at):
+                    nap_relief += slept * quality * NAP_RELIEF_RATE
+            nap_relief = min(NAP_RELIEF_MAX, nap_relief)
+        raw_pressure = awake_minutes / 60 * 4.0 + debt * 0.14 + workload_score * 0.12 - nap_relief
+        pressure = max(0, min(100, round(raw_pressure)))
     return {"sleep_pressure": pressure, "sleep_debt_minutes": round(debt),
             "workload_score": workload_score, "awake_minutes": awake_minutes,
             "has_sleep_history": latest is not None}
@@ -102,15 +131,64 @@ def recommended_sleep_minutes(base_need_minutes, sleep_debt_minutes, workload_sc
     return min(1440, base + recovery + workload)
 
 
-def night_sleep_ready(profile):
+def adaptive_sleep_threshold_base(base_need_minutes: int = 480) -> float:
+    """Scale base Process S threshold to configured sleep need so sleep + awake <= 24h."""
+    base = max(1, min(1440, int(base_need_minutes)))
+    healthy_awake_hours = max(10.0, (1440.0 - base) / 60.0)
+    return max(44.0, min(60.0, healthy_awake_hours * 4.0 - 4.0))
+
+
+def min_awake_for_night_sleep(base_need_minutes: int = 480) -> int:
+    """Minimum awake duration before night-sleep readiness or Process C can trigger."""
+    base = max(1, min(1440, int(base_need_minutes)))
+    daily_awake = max(60, 1440 - base)
+    return min(480, max(60, round(daily_awake * 0.5)))
+
+
+def circadian_sleep_drive(
+    delta_after_due_minutes: float,
+    *,
+    awake_minutes: int | None = None,
+    base_need_minutes: int = 480,
+) -> float:
+    """Smooth saturating Borbely Process C restoring drive past nominal bedtime."""
+    delta = max(0.0, float(delta_after_due_minutes))
+    if delta <= 0.0:
+        return 0.0
+    if awake_minutes is not None and awake_minutes < min_awake_for_night_sleep(base_need_minutes):
+        return 0.0
+    return CIRCADIAN_DRIVE_MAX * (1.0 - math.exp(-delta / CIRCADIAN_TAU_MINUTES))
+
+
+def night_sleep_ready(
+    profile,
+    *,
+    base_need_minutes: int = 480,
+    delta_after_due_minutes: float = 0.0,
+):
     pressure = profile.get("sleep_pressure")
     if pressure is None:
         return True  # With no receipt history there is no pressure estimate to delay the first night.
-    # 16h awake after 8h sleep produces 64 pressure at zero workload/debt; a 60
-    # base threshold allows steady nightly sleep without daily drift.
-    threshold = max(48, 60 - profile.get("workload_score", 0) * 0.12
-                    - profile.get("sleep_debt_minutes", 0) * 0.035)
-    return pressure >= threshold
+    awake_minutes = profile.get("awake_minutes")
+    if awake_minutes is not None and awake_minutes < min_awake_for_night_sleep(base_need_minutes):
+        return False
+    # Adapt the Process S threshold to the configured sleep duration so 8.5-9.5h sleepers
+    # do not exceed a 24h cycle and drift forward every night at low workload.
+    base_threshold = adaptive_sleep_threshold_base(base_need_minutes)
+    min_threshold = min(48.0, max(36.0, base_threshold - 12.0))
+    threshold = max(
+        min_threshold,
+        base_threshold
+        - profile.get("workload_score", 0) * 0.12
+        - profile.get("sleep_debt_minutes", 0) * 0.035,
+    )
+    circadian = circadian_sleep_drive(
+        delta_after_due_minutes,
+        awake_minutes=awake_minutes,
+        base_need_minutes=base_need_minutes,
+    )
+    effective_pressure = min(100.0, float(pressure) + circadian)
+    return effective_pressure >= threshold
 
 
 NAP_WINDOW_START_MINUTES = 660
@@ -129,11 +207,11 @@ def nap_ready(profile, *, local_minutes):
             and (profile.get("workload_score", 0) >= 40 or profile.get("sleep_debt_minutes", 0) >= 90))
 
 
-def oversleep_extension(activity, *, sleep_debt_minutes, roll=None):
+def oversleep_extension(activity, *, sleep_debt_minutes, roll=None, late_start_minutes=0):
     """A single, repeatable snooze extension; high debt/workload makes it likelier."""
     receipt = activity.sleep
-    if (receipt is None or receipt.oversleep_minutes or receipt.kind == "nap"
-            or receipt.kind == "manual" and receipt.target_minutes <= 60):
+    if (receipt is None or receipt.oversleep_minutes or is_nap_activity(activity)
+            or late_start_minutes > LATE_SLEEP_OVERSLEEP_SUPPRESS_MINUTES):
         return 0
     chance = min(70, 8 + min(30, sleep_debt_minutes // 10)
                  + receipt.workload_score // 4 + receipt.interruptions * 8)

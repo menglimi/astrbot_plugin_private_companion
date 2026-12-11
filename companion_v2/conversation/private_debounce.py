@@ -65,6 +65,8 @@ LIMITS = {
     "private_debounce_image_wait_ms": (10, 120000),
 }
 MAX_MERGED_CHARS = 8000
+BARE_IMAGE_CAPTION_WAIT_SECONDS = 4.0
+BARE_IMAGE_WAIT_PRESETS = frozenset({"balanced", "patient"})
 
 _UNSET = object()
 
@@ -362,6 +364,9 @@ def quiet_seconds(
             if settle_override_seconds is not None:
                 ceiling = max(policy.total_seconds, image_wait)
                 return min(ceiling, max(0.01, float(settle_override_seconds)))
+            if (policy.preset in BARE_IMAGE_WAIT_PRESETS
+                    and policy.total_seconds >= BARE_IMAGE_CAPTION_WAIT_SECONDS):
+                return min(policy.total_seconds, max(BARE_IMAGE_CAPTION_WAIT_SECONDS, policy.max_seconds))
             return image_wait
         if not policy.text_enabled:
             return 0.0
@@ -398,6 +403,8 @@ def quiet_seconds(
         else:
             quiet = policy.min_seconds + span * 0.88
     elif signal == "attachment_only":
+        if policy.preset in BARE_IMAGE_WAIT_PRESETS and policy.total_seconds >= BARE_IMAGE_CAPTION_WAIT_SECONDS:
+            return min(policy.total_seconds, max(BARE_IMAGE_CAPTION_WAIT_SECONDS, policy.max_seconds))
         quiet = policy.min_seconds + span * 0.30
     else:
         vlen = visible_characters(text)

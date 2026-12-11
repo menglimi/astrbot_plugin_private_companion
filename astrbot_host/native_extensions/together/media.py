@@ -74,6 +74,7 @@ class ResolvedMedia:
     subtitle_language: str = ""
     created_at: float = field(default_factory=time.time)
     expires_at: float = 0.0
+    source: str = "bilibili"
 
     @property
     def expired(self) -> bool:

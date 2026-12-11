@@ -10,6 +10,7 @@
     configuration_revision_conflict: "设置已变化，请刷新后重新保存。", core_access_required: "当前账号没有本体管理权限。", source_revoked: "原文已撤回，依赖它的内容已停止使用。", life_activity_not_removable: "只有已完成或已取消的阅读记录可以删除。", life_timezone_mode_invalid: "角色时区策略只支持同频陪伴或真实异地时区。" };
   let bridge, state, selected, dialogAction, dialogItem, busy = false, loading = false, loadSeq = 0, dirty = false, tab = "archive";
   let datePages = [null], datePage = 0, activityCursor = null, readingCursor = null, sleepCursor = null, polling = null;
+  let openingReadingSource = false;
   let embedded = false, sleepOverviewUserToggled = false, settingSleepOverview = false;
   const formatClock = (date = new Date()) => `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}:${String(date.getSeconds()).padStart(2, "0")}`;
   function setRefreshState(active) {
@@ -107,6 +108,30 @@
   const configFields = [...booleanFields, "timezone", "diary_time", "timezone_mode", "sleep_time", "sleep_timezone", "sleep_variation_minutes", "sleep_window_minutes", "sleep_minutes"];
   const date = value => value ? new Intl.DateTimeFormat("zh-CN", { dateStyle: "medium", timeStyle: "short" }).format(new Date(value)) : "—";
   const kind = item => item.kind === "dream" ? "梦境" : "日记";
+  function journalUnavailableMessage(item) {
+    const dependency = item.unavailable_details?.dependency;
+    if (item.unavailable_reason === "journal_dependency_changed" && dependency?.local_date) {
+      return `引用的 ${dependency.local_date} ${kind(dependency)} 已从版本 ${dependency.expected_revision} 更新到版本 ${dependency.current_revision}，因此这篇记录的正文与索引暂时隐藏。`;
+    }
+    if (["source_revoked", "source_expired"].includes(item.unavailable_reason)) {
+      return "原素材已撤回或过期，正文与索引暂时隐藏。";
+    }
+    if (item.unavailable_reason === "journal_unavailable") {
+      return "引用的日记已删除或不可用，正文与索引暂时隐藏。";
+    }
+    return "依赖的原来源已不可用，正文与摘要已隐藏。";
+  }
+  function journalEditImpactDescription(item) {
+    const dependentCount = Number(item?.dependent_journal_count || item?.dependent_journals?.length || 0);
+    if (dependentCount <= 0) return "更正会保存为新的日记版本。";
+    const dependents = (item.dependent_journals || []).slice(0, 5)
+      .map(dependent => `${dependent.local_date} ${kind(dependent)}`);
+    const more = Math.max(0, dependentCount - dependents.length);
+    const names = dependents.length
+      ? `受影响记录包括 ${dependents.join("、")}${more ? `，另有 ${more} 篇` : ""}。`
+      : "";
+    return `保存后，${dependentCount} 篇后续日记引用的旧版本会失效，正文与索引将暂时隐藏。${names}`;
+  }
   const display = () => bridge?.getContext?.()?.display || {};
   function roleName() {
     if (display().role_name || state.role_name) return display().role_name || state.role_name;
@@ -219,7 +244,9 @@
         const b = node("button", `${item.local_date} · ${kind(item)}`, "journal-link"); b.type = "button";
         b.dataset.journalKey = `${item.kind}:${item.local_date}`;
         b.setAttribute("aria-current", String(item === selected));
-        b.append(node("small", item.state === "deleted" ? "已删除" : item.unavailable_reason ? "来源不可用" : (item.body || item.afterglow || "").slice(0, 45)));
+        b.append(node("small", item.state === "deleted" ? "已删除" : item.unavailable_reason
+          ? (item.unavailable_reason === "journal_dependency_changed" ? "引用日记已更正" : "来源不可用")
+          : (item.body || item.afterglow || "").slice(0, 45)));
         b.addEventListener("click", () => { selected = item; renderArchive(false); }); list.append(b);
       }
     } else {
@@ -235,7 +262,7 @@
     const item = selected;
     detail.append(node("p", item.local_date, "eyebrow"), node("h2", kind(item)));
     if (item.state === "deleted") detail.append(node("p", "这篇记录已删除。可以主动填写正文后恢复。", "prose"));
-    else if (item.unavailable_reason) detail.append(node("p", "依赖的原来源已不可用，正文与摘要已隐藏。", "prose"));
+    else if (item.unavailable_reason) detail.append(node("p", journalUnavailableMessage(item), "prose"));
     else {
       detail.append(node("p", item.body, "prose"));
       if (item.afterglow) detail.append(node("p", item.afterglow, "afterglow"));
@@ -446,11 +473,27 @@
       }
     }
   }
+  async function openReadingSource() {
+    if (!state || busy || openingReadingSource) return;
+    openingReadingSource = true;
+    try {
+      const saved = await bridge?.addReadingSource?.(state.view_token);
+      if (saved == null && state) open("add_text");
+      if (saved === true) {
+        notice("操作已完成。");
+        await load(true);
+      }
+      if (saved != null) $("add-text").focus?.({preventScroll: true});
+    } finally {
+      openingReadingSource = false;
+    }
+  }
   function open(action, item = null) {
     dialogAction = action; dialogItem = item;
     const titles = { add_text: "添加阅读原文", sleep: "开始睡眠", edit: "更正正文", restore: "主动恢复正文", delete: "删除这篇书写", cancel: "取消活动", withdraw: "撤回阅读原文", remove: "删除阅读记录", wake: "结束这段睡眠", dream: "记录或重试梦境" };
     $("dialog-title").textContent = titles[action];
-    $("dialog-description").textContent = { withdraw: "整份原文及其所有片段将停止使用，依赖它的私人书写也将隐藏。", remove: "这条阅读记录会从书架移除；原文与依赖它的私人书写也会停止使用，删除后无法恢复。", delete: "删除后自动书写不会覆盖此记录，恢复需要主动填写正文。", wake: "确认醒来后，会独立记录这段睡眠的梦境。", add_text: "保存完整原文，较长资料会拆为连续阅读片段。收存不会标记已读。" }[action] || "确认当前记录后保存。";
+    $("dialog-description").textContent = action === "edit" ? journalEditImpactDescription(item)
+      : ({ withdraw: "整份原文及其所有片段将停止使用，依赖它的私人书写也将隐藏。", remove: "这条阅读记录会从书架移除；原文与依赖它的私人书写也将停止使用，删除后无法恢复。", delete: "删除后自动书写不会覆盖此记录，恢复需要主动填写正文。", wake: "确认醒来后，会独立记录这段睡眠的梦境。", add_text: "保存完整原文，较长资料会拆为连续阅读片段。收存不会标记已读。" }[action] || "确认当前记录后保存。");
     $("title-field").hidden = action !== "add_text";
     $("body-field").hidden = !["add_text", "edit", "restore"].includes(action);
     $("glow-field").hidden = !["edit", "restore"].includes(action) || item?.kind !== "dream";
@@ -512,7 +555,7 @@
   }
   $("start-host").addEventListener("click", () => hostControl("start"));
   $("stop-host").addEventListener("click", () => hostControl("stop"));
-  $("add-text").addEventListener("click", () => { if (state) open("add_text"); });
+  $("add-text").addEventListener("click", openReadingSource);
   $("start-sleep").addEventListener("click", () => open("sleep"));
   $("write-diary").addEventListener("click", () => send("diary"));
   $("older").addEventListener("click", () => { datePages[++datePage] = state.next_date; load(); });

@@ -123,13 +123,21 @@ class AstrBotMultiController:
         self.refresh_settings()
         return repaired
 
-    def refresh_settings(self):
+    def refresh_settings(self, *, rebind_models: bool = True):
         try:
             self.settings, self._storage_profile_root, self._adopting_legacy_profile = self._resolve_settings(self.config)
             self.poke_policy = PokePolicy.parse(self.config.get("poke"))
             self.settings_error = None
             if self.authority is not None:
                 self.authority.settings = self.settings
+            if rebind_models and self.session is not None and callable(getattr(self.session, "rebind_global_model_defaults", None)):
+                try:
+                    self.session.rebind_global_model_defaults(
+                        self.settings,
+                        native_extensions=self.native_extensions,
+                    )
+                except Exception:
+                    logger.debug("[CompanionV2] 刷新 settings 时热重绑运行期模型默认跳过", exc_info=True)
         except (HostControlError, ValueError) as error:
             self.settings = None
             self._storage_profile_root = None
@@ -293,11 +301,21 @@ class AstrBotMultiController:
         if callable(sync):
             sync()
 
+    def _configured_qzone_platform_ids(self):
+        settings = getattr(self, "settings", None)
+        accounts = getattr(settings, "accounts", ()) if settings is not None else ()
+        return tuple(
+            str(account.platform_id).strip()
+            for account in accounts
+            if str(getattr(account, "platform_id", "") or "").strip()
+        )
+
     def _qzone_transport_ready(self):
         """Whether a QQ Zone transport can now be built from loaded adapters or cookie."""
         try:
             return build_qzone_transport(
-                self.context, data_root=getattr(self, "data_root", None)
+                self.context,
+                data_root=getattr(self, "data_root", None),
             ) is not None
         except Exception:
             return False
@@ -1164,7 +1182,11 @@ class AstrBotMultiController:
                 controller=self,
             ),
             weather_ports=configured_weather_ports(self.config),
-            qzone_transport=build_qzone_transport(self.context, data_root=self.data_root),
+            qzone_transport=build_qzone_transport(
+                self.context,
+                data_root=self.data_root,
+                platform_ids=self._configured_qzone_platform_ids(),
+            ),
             solar_term_port=configured_solar_term_port(
                 self.config.get("solar_terms") if isinstance(self.config, dict) else None))
         phone_roles = await asyncio.to_thread(self.authority.phone_role_aliases)

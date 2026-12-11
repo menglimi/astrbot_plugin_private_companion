@@ -16,7 +16,7 @@
   catch { target.randomUUID = randomUUID; }
 })();
 (() => {
-  const pending=new Map(),pendingConfirms=new Map();let count=0,context=null,readyResolve,draftHandler=null;
+  const pending=new Map(),pendingConfirms=new Map(),readingSources=new Map();let count=0,context=null,readyResolve,draftHandler=null;
   const DEFAULT_REQUEST_TIMEOUT_MS=18000,MAX_REQUEST_TIMEOUT_MS=300000;
   const ready=new Promise(resolve=>{readyResolve=resolve;});
   const send=payload=>parent.postMessage({channel:"companion-workspace",...payload},"*");
@@ -116,6 +116,10 @@
       const item=pendingConfirms.get(message.requestId);pendingConfirms.delete(message.requestId);
       item.resolve(message.code?null:message.confirmed===true);return;
     }
+    if(message.kind==="reading-source-result"&&readingSources.has(message.requestId)){
+      const resolve=readingSources.get(message.requestId);readingSources.delete(message.requestId);
+      resolve(message.saved===null?null:message.saved===true);return;
+    }
     if(message.kind!=="response"||!pending.has(message.requestId))return;
     const item=pending.get(message.requestId);pending.delete(message.requestId);clearTimeout(item.timer);
     if(message.ok)item.resolve(message.data);else item.reject(Object.assign(new Error(message.error),
@@ -139,7 +143,14 @@
     pendingConfirms.set(requestId,{resolve});
     send({kind:"confirm",requestId,request});
   });}
+  function addReadingSource(viewToken){return new Promise(resolve=>{
+    if(context?.readingSource!==true){resolve(null);return;}
+    const requestId="reading-source-"+(++count);
+    readingSources.set(requestId,resolve);
+    send({kind:"reading-source",requestId,viewToken});
+  });}
   window.AstrBotPluginPage={ready:()=>ready,getContext:()=>context,
+    addReadingSource,
     confirm:request=>hostConfirm(request),
     registerDraftHandler:handler=>{draftHandler=handler;},
     reportDraft:metadata=>send({kind:"draft-state",draft:metadata}),

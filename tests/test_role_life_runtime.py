@@ -239,6 +239,54 @@ class LifeRuntimeTests(LifeFixture, unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(status["journals"][0]["body"])
         self.assertEqual(status["journals"][0]["unavailable_reason"], "source_revoked")
 
+    async def test_edit_warning_lists_descendants_and_hidden_diary_names_stale_revision(self):
+        from companion_v2.role_work.journal.models import JournalDraft, JournalKind, JournalRef
+
+        await self.setup_life()
+        today = self.clock.now().date()
+        dates = [(today - timedelta(days=offset)).isoformat() for offset in (3, 2, 1)]
+        targets = [
+            self.app.journal_triggers.target(
+                self.task_context, JournalKind.DIARY, local_date, "Asia/Shanghai",
+            )
+            for local_date in dates
+        ]
+        first, second, third = targets
+        self.app.role_journal.save(
+            JournalDraft(first, body="原始来源日记。"),
+            expected_revision=0,
+            operation_id="dependency-source",
+        )
+        self.app.role_journal.save(
+            JournalDraft(second, body="引用来源日记的后续记录。", journals=(JournalRef(first.key, 1),)),
+            expected_revision=0,
+            operation_id="dependency-middle",
+        )
+        self.app.role_journal.save(
+            JournalDraft(third, body="继续引用后续记录的内容。", journals=(JournalRef(second.key, 1),)),
+            expected_revision=0,
+            operation_id="dependency-leaf",
+        )
+
+        before_edit = next(item for item in self.status()["journals"] if item["local_date"] == dates[0])
+        self.assertEqual(before_edit["dependent_journal_count"], 2)
+        self.assertEqual(
+            before_edit["dependent_journals"],
+            [
+                {"kind": "diary", "local_date": dates[1]},
+                {"kind": "diary", "local_date": dates[2]},
+            ],
+        )
+
+        (await self.command("edit", before_edit, body="更正后的来源日记。" )).unwrap()
+        after_edit = self.status()["journals"]
+        hidden = next(item for item in after_edit if item["local_date"] == dates[1])
+        self.assertEqual(hidden["unavailable_reason"], "journal_dependency_changed")
+        self.assertEqual(
+            hidden["unavailable_details"]["dependency"],
+            {"kind": "diary", "local_date": dates[0], "expected_revision": 1, "current_revision": 2},
+        )
+
     async def test_completed_reading_test_record_can_be_removed_from_the_shelf(self):
         await self.setup_life()
         book = (await self.add_text())[0]

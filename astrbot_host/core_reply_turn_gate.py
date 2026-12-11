@@ -77,6 +77,51 @@ _GATE_UNCLOSED_TAG_TAIL_RE = re.compile(r"<[^<>]{0,120}$")
 _GATE_SENTENCE_END_RE = re.compile(r"[。？！?!~～…\n]")
 
 logger = logging.getLogger(__name__)
+_NO_DISPATCH_OBSERVER_WARNED_SESSIONS: dict[str, None] = {}
+_MAX_NO_DISPATCH_WARN_SESSIONS = 512
+
+
+def _session_warn_key(event) -> str:
+    origin = getattr(event, "unified_msg_origin", None)
+    if isinstance(origin, str) and origin.strip():
+        return origin.strip()
+    return f"event:{id(event)}"
+
+
+def _turn_expects_tools(event, run_context) -> bool:
+    """Return False when the turn clearly has no tools mounted or Laya expects no tools."""
+    if _laya_declares_no_tools(event):
+        return False
+    runner = discover_runner(event, run_context)
+    if runner is not None:
+        return _runner_has_tools(runner)
+    from .core_reply import CORE_REPLY_CONTEXT_EXTRA
+    core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA) if hasattr(event, "get_extra") else None
+    if isinstance(core, Mapping):
+        req = core.get("_active_provider_request")
+        if req is not None:
+            tools = getattr(getattr(req, "func_tool", None), "tools", None)
+            if tools is not None:
+                return bool(tools)
+    return True
+
+
+def _log_no_dispatch_observer(event, run_context) -> None:
+    """Emit DEBUG for non-tool turns and rate-limit WARN to once per session."""
+    if not _turn_expects_tools(event, run_context):
+        logger.debug("[CompanionV2] 非工具轮跳过工具轮文本闸门 reason=no_dispatch_observer")
+        return
+    key = _session_warn_key(event)
+    if key in _NO_DISPATCH_OBSERVER_WARNED_SESSIONS:
+        logger.debug(
+            "[CompanionV2] 工具轮文本闸门不可用（同会话已告警一次，降噪为 DEBUG） reason=no_dispatch_observer session=%s",
+            key,
+        )
+        return
+    if len(_NO_DISPATCH_OBSERVER_WARNED_SESSIONS) >= _MAX_NO_DISPATCH_WARN_SESSIONS:
+        _NO_DISPATCH_OBSERVER_WARNED_SESSIONS.pop(next(iter(_NO_DISPATCH_OBSERVER_WARNED_SESSIONS)))
+    _NO_DISPATCH_OBSERVER_WARNED_SESSIONS[key] = None
+    logger.warning("[CompanionV2] 工具轮文本闸门不可用 reason=no_dispatch_observer session=%s", key)
 
 
 def install_core_reply_turn(event, run_context):
@@ -92,7 +137,7 @@ def install_core_reply_turn(event, run_context):
             # The dispatch observer owns the point where withheld text goes back
             # before the tool runs; without it the gate could only corrupt history.
             _finish_gate(existing)
-            logger.warning("[CompanionV2] 工具轮文本闸门不可用 reason=no_dispatch_observer")
+            _log_no_dispatch_observer(event, run_context)
             return None
         runner = discover_runner(event, run_context)
         if runner is None:

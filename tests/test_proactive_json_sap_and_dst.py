@@ -292,7 +292,9 @@ class CorruptHistoryRecordJsonToleranceTests(unittest.TestCase):
             ).fetchone()["record_json"]
         )
         self.assertEqual(saved["decision"], "skip")
-        self.assertEqual(saved["judge"]["decision"], "drop")
+        self.assertEqual(saved["judge"]["decision"], "withheld")
+        self.assertIsNone(saved["judge"]["score"])
+        self.assertNotEqual(saved["skip_reason"], "persona_review")
 
 
 class DstGreetingAndInsomniaWindowTests(unittest.TestCase):

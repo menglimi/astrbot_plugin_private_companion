@@ -1,7 +1,7 @@
 """Run existing native authoring against an authorized calendar occurrence."""
 
 import asyncio
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import json
 import logging
 import sqlite3
@@ -16,11 +16,17 @@ from companion_v2.content.models import (
     JsonObject,
     Origin,
     WorkOwner,
+    digest as content_digest,
+    manuscript as content_manuscript,
 )
 from companion_v2.content.service import ContentService
 from companion_v2.conversation.content.access import document, owner_for
-from companion_v2.conversation.content.authoring_service import effective_settings
+from companion_v2.conversation.content.authoring_service import (
+    effective_settings,
+    normalize_direction_prompt,
+)
 from companion_v2.conversation.content.authoring_tasks import DRAFT_KIND
+from companion_v2.conversation.content.cover_assets import ContentCoverService
 from companion_v2.conversation.content.library import (
     catalogue,
     check_audience,
@@ -36,6 +42,7 @@ from companion_v2.foundation.outcome import Outcome
 from companion_v2.role_work.life.calendar_work import (
     require_window,
     reserve_routine_slot,
+    routine_for,
 )
 
 
@@ -47,6 +54,7 @@ class ScheduledAuthoring:
     BLOCKED_LOG_MAX_KEYS = 256
     MAX_SLOT_ATTEMPTS = 3
     RETRY_COOLDOWN_SECONDS = 300
+    NEW_WORK_COOLDOWN_SECONDS = 24 * 3600
     RETRYABLE_FAILURE_CODES = frozenset({
         "content_authoring_output",
         "content_authoring_failed",
@@ -197,37 +205,103 @@ class ScheduledAuthoring:
             return False
         return True
 
+    @staticmethod
+    def _parse_utc_timestamp(value) -> datetime | None:
+        if type(value) is not str or not value.strip():
+            return None
+        text = value.strip()
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        try:
+            parsed = datetime.fromisoformat(text)
+        except ValueError:
+            return None
+        return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+
+    @classmethod
+    def _new_work_cooldown(cls, settings) -> timedelta:
+        if isinstance(settings, dict) and "authoring_new_work_cooldown_hours" in settings:
+            raw = settings.get("authoring_new_work_cooldown_hours")
+            if type(raw) in (int, float) and raw >= 0:
+                return timedelta(hours=float(raw))
+        return timedelta(seconds=cls.NEW_WORK_COOLDOWN_SECONDS)
+
+    def _latest_work_timestamp(self, works, context) -> datetime | None:
+        latest = None
+        for work in works:
+            for field in ("candidate_at", "head_created_at", "updated_at", "created_at"):
+                parsed = self._parse_utc_timestamp(work.get(field))
+                if parsed is not None and (latest is None or parsed > latest):
+                    latest = parsed
+        try:
+            last_status = self.last_run_status(context)
+        except Exception:  # noqa: BLE001 - minimal test stubs may not expose runtime.read_one
+            last_status = None
+        if isinstance(last_status, dict):
+            candidates = [last_status.get("last_written_at")]
+            if last_status.get("state") == "written":
+                candidates.append(last_status.get("at"))
+            for raw_stamp in candidates:
+                parsed = self._parse_utc_timestamp(raw_stamp)
+                if parsed is not None and (latest is None or parsed > latest):
+                    latest = parsed
+        return latest
+
+    def _has_active_or_future_writing_window(self, page, now_utc: datetime) -> bool:
+        for item in page.get("items") or ():
+            if not isinstance(item, dict) or routine_for(item) != "writing":
+                continue
+            end_at = self._parse_utc_timestamp(item.get("end"))
+            if end_at is not None and end_at > now_utc:
+                return True
+        return False
+
     def plan_continuation(self, context, now, settings, page, *, sleep_plan):
+        now_utc = now if now.tzinfo is not None else now.replace(tzinfo=timezone.utc)
         if (
             not settings["planning_enabled"]
             or page["scan_truncated"]
             or page["occurrences_truncated"]
+            or self._has_active_or_future_writing_window(page, now_utc)
             or not self.ready(context)
         ):
-            return
+            return None
         try:
             port = self.admit(context, "list")
             works = catalogue(
                 port.service.repository.path, self.consumer.access, context
             )
-            if works and not any(work["needs_writing"] for work in works):
-                return
-            self.admit(context, "save_candidate" if works else "create")
+            has_unfinished = any(work["needs_writing"] for work in works)
+            if works and not has_unfinished:
+                cooldown = self._new_work_cooldown(settings)
+                latest_at = self._latest_work_timestamp(works, context)
+                if latest_at is not None and now_utc < latest_at + cooldown:
+                    return None
+            action = "save_candidate" if has_unfinished else "create"
+            self.admit(context, action)
+            if has_unfinished:
+                slot_title, slot_detail = None, None
+            elif works:
+                slot_title = "文学创作"
+                slot_detail = "结合角色创作方向，写一篇新作品或连载开篇。"
+            else:
+                slot_title = "文学创作"
+                slot_detail = "写一篇短作或新作品开篇。"
             return reserve_routine_slot(
                 self.app.calendar,
                 context,
                 routine="writing",
                 timezone=settings["planning_timezone"],
-                now=now,
+                now=now_utc,
                 items=page["items"],
                 sleep_plan=sleep_plan,
-                title=None if works else "文学创作",
-                detail=None if works else "写一篇短作或新作品开篇。",
+                title=slot_title,
+                detail=slot_detail,
             )
         except (TaskError, ContentError, sqlite3.Error) as error:
             code = getattr(error, "code", type(error).__name__)
             self._warn_blocked(context, "plan_continuation", code)
-            return
+            return None
 
     def key(self, context, window):
         return "content.calendar:" + digest(
@@ -385,18 +459,37 @@ class ScheduledAuthoring:
                         "content_candidate_conflict",
                         "the latest candidate needs manual review",
                     )
-        brief = (
-            "按当前角色的日程进行一次私人创作。写具体的作品正文。\n"
-            + title
-            + "\n"
-            + window["detail"]
-        )
+        authoring_settings = effective_settings(self.runtime, context)
+        direction = normalize_direction_prompt(authoring_settings.direction_prompt)
+        brief_lines = [
+            "按当前角色的日程进行一次私人创作。写具体的作品正文。",
+            title,
+        ]
+        if window.get("detail"):
+            brief_lines.append(window["detail"])
+        if direction:
+            brief_lines.append(
+                "创作方向与体裁/篇幅偏好（请优先遵循其中指定的题材、体裁、语气与篇幅/连载节奏）：\n"
+                + direction
+            )
         if work:
-            brief += "\n继续《" + work["title"] + "》，从现有稿末尾推进一个连贯的小节。"
+            continuation_line = "继续《" + work["title"] + "》，从现有稿末尾推进一个连贯的小节。"
             if type(work["target_chars"]) is int and work["target_chars"] > 0:
-                brief += f"原计划约 {work['target_chars']} 字，已存约 {sum(len(c.text) for c in chapters)} 字；接近目标时安排自然收尾。"
+                continuation_line += (
+                    f"原计划约 {work['target_chars']} 字，已存约 {sum(len(c.text) for c in chapters)} 字；"
+                    "接近目标时安排自然收尾。"
+                )
+            brief_lines.append(continuation_line)
+        elif direction:
+            brief_lines.append(
+                "结合上述创作方向完成本次写作；若规划为长篇或连载则写出扎实开篇并将 finished 设为 false，"
+                "若适合单篇完结则完整收尾并将 finished 设为 true。"
+            )
         else:
-            brief += "\n完成一篇可独立阅读的短作。"
+            brief_lines.append(
+                "可自由选择合适体裁，完成一篇结构完整的独立作品或连载开篇（留待下次续写时将 finished 设为 false）。"
+            )
+        brief = "\n".join(brief_lines)
         binding = BackgroundPromptTrigger(
             key, context.actor.principal, context.scope, at
         )
@@ -528,6 +621,22 @@ class ScheduledAuthoring:
                 sources=tuple(source_docs),
                 **arguments,
             )
+            written_chapters = arguments["chapters"]
+            basis_hash = content_digest(content_manuscript(written_chapters))
+            work_title = work["title"] if work else arguments["title"]
+            work_type = work["work_type"] if work else arguments["work_type"]
+            head_version = receipt.version_id if action == "create" else work["head_version"]
+            cover_association = await self._maybe_attach_cover(
+                context,
+                work_id=receipt.work_id,
+                version_id=receipt.version_id,
+                basis_hash=basis_hash,
+                title=work_title,
+                work_type=work_type,
+                body=output.body,
+                head_version=head_version,
+                operation_key=key,
+            )
             finished_at = stamp(self.app.now())
             result = {
                 "state": "written",
@@ -537,6 +646,8 @@ class ScheduledAuthoring:
                 "attempts": attempts,
                 "at": finished_at,
             }
+            if cover_association is not None and isinstance(cover_association.asset, dict):
+                result["cover_asset_id"] = cover_association.asset.get("asset_id")
         except (TaskError, ContentError, sqlite3.Error) as error:
             finished_at = stamp(self.app.now())
             result = {
@@ -546,6 +657,16 @@ class ScheduledAuthoring:
                 "at": finished_at,
             }
             self._warn_blocked(context, "run", result["code"], window=window)
+        last_written_at = result["at"] if result["state"] == "written" else None
+        if last_written_at is None:
+            try:
+                previous_status = self.last_run_status(context)
+            except Exception:  # noqa: BLE001 - best-effort preservation of prior written timestamp
+                previous_status = None
+            if isinstance(previous_status, dict):
+                last_written_at = previous_status.get("last_written_at") or (
+                    previous_status.get("at") if previous_status.get("state") == "written" else None
+                )
         summary = {
             "state": result["state"],
             "code": result.get("code"),
@@ -555,6 +676,8 @@ class ScheduledAuthoring:
             "retryable": result["state"] == "failed" and self.is_retryable_failure(result.get("code")) and attempts < self.MAX_SLOT_ATTEMPTS,
             "at": result["at"],
         }
+        if last_written_at:
+            summary["last_written_at"] = last_written_at
         with self.runtime.transaction() as connection:
             connection.execute(
                 "UPDATE runtime_metadata SET value=? WHERE key=?", (encode(result), key)
@@ -569,3 +692,78 @@ class ScheduledAuthoring:
                 result["code"], "the calendar writing slot did not save a version"
             )
         return Outcome.success(result)
+
+    async def _maybe_attach_cover(
+        self,
+        context,
+        *,
+        work_id: str,
+        version_id: str,
+        basis_hash: str,
+        title: str,
+        work_type: str,
+        body: str,
+        head_version: str,
+        operation_key: str,
+    ):
+        """Generate and bind a version cover when cover_enabled is true; degrade cleanly on any failure."""
+        try:
+            cover_service = ContentCoverService(self.runtime, context=context)
+            cover_settings = cover_service.settings()
+            if not cover_settings.get("cover_enabled"):
+                return None
+            max_covers = int(cover_settings.get("max_covers_per_work") or 2)
+            existing = cover_service.list_for_version(work_id, version_id, purpose="cover")
+            if len(existing) >= max_covers:
+                return None
+            if head_version == version_id:
+                active = [
+                    item for item in cover_service.list(work_id)
+                    if item.purpose == "cover" and item.state == "active"
+                ]
+                if len(active) >= max_covers:
+                    return None
+            generator = getattr(self.app, "work_covers", None)
+            if generator is None:
+                logger.info(
+                    "[CompanionV2] 作品封面跳过：生图组件未装配 work_id=%s version_id=%s",
+                    work_id,
+                    version_id,
+                )
+                return None
+            if not generator.available(context, at=self.app.now()):
+                logger.info(
+                    "[CompanionV2] 作品封面跳过：生图能力未开启或路由不可用 work_id=%s version_id=%s",
+                    work_id,
+                    version_id,
+                )
+                return None
+            asset = await generator.generate(
+                context,
+                work_id=work_id,
+                version_id=version_id,
+                title=title,
+                work_type=work_type,
+                body=body,
+                operation_key=operation_key,
+            )
+            if not isinstance(asset, dict) or not asset.get("asset_id"):
+                return None
+            return cover_service.associate(
+                work_id=work_id,
+                version_id=version_id,
+                basis_hash=basis_hash,
+                purpose="cover",
+                asset=asset,
+                at=self.app.now(),
+                settings=cover_settings,
+                head_version=head_version,
+            )
+        except Exception as error:  # noqa: BLE001 - cover failure must never block or undo a saved manuscript
+            logger.warning(
+                "[CompanionV2] 作品封面生成或绑定失败，已降级为无封面 work_id=%s version_id=%s code=%s",
+                work_id,
+                version_id,
+                getattr(error, "code", type(error).__name__),
+            )
+            return None

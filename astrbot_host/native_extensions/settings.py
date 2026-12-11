@@ -18,8 +18,12 @@ def merged(defaults, saved):
 
 
 class ExtensionSettings(dict):
+    @staticmethod
+    def data_directory(root: Path | str, extension_id: str) -> Path:
+        return Path(root) / "extensions" / extension_id
+
     def __init__(self, root, extension_id):
-        self.root = Path(root) / "extensions" / extension_id
+        self.root = self.data_directory(root, extension_id)
         self.root.mkdir(parents=True, exist_ok=True)
         self.path = self.root / "config.json"
         packaged = Path(__file__).parent / extension_id

@@ -90,17 +90,45 @@ def _normalize_provider_iterable(raw: Any) -> tuple[Any, ...]:
     return tuple(item for item in values if item is not None)
 
 
-def _is_provider_session_alive(provider: Any) -> bool:
-    """Return False for explicitly terminated providers or closed eager HTTP clients."""
+def _is_provider_session_alive(
+    provider: Any,
+    *,
+    inst_map: Mapping[str, Any] | None = None,
+    strict_inst_map: bool = False,
+) -> bool:
+    """Filter out terminated, closed, or superseded zombie provider instances."""
     if provider is None:
         return False
-    if getattr(provider, "_terminated", False) is True:
+    if (
+        getattr(provider, "_closed", False) is True
+        or getattr(provider, "closed", False) is True
+        or getattr(provider, "_terminated", False) is True
+        or getattr(provider, "terminated", False) is True
+    ):
         return False
-    for attr in ("client", "_client", "session", "_session", "_http_client"):
+    for attr in ("client", "_client", "http_client", "_http_client", "session", "_session"):
         handle = getattr(provider, attr, None)
         if handle is None:
             continue
-        if getattr(handle, "closed", False) is True or getattr(handle, "is_closed", False) is True:
+        is_closed = getattr(handle, "is_closed", None)
+        if isinstance(is_closed, bool) and is_closed:
+            return False
+        if callable(is_closed):
+            try:
+                if is_closed() is True:
+                    return False
+            except Exception:
+                pass
+        if getattr(handle, "closed", False) is True:
+            return False
+    if isinstance(inst_map, Mapping) and inst_map:
+        live_inst_ids = {id(v) for v in tuple(inst_map.values()) if v is not None}
+        if id(provider) in live_inst_ids:
+            return True
+        pid = provider_id_of(provider)
+        if pid and pid in inst_map and inst_map[pid] is not provider:
+            return False
+        if strict_inst_map:
             return False
     return True
 
@@ -112,7 +140,41 @@ def _provider_matches_kind(provider: Any, kind_key: str) -> bool:
         return callable(getattr(provider, "get_embedding", None)) or callable(
             getattr(provider, "get_embeddings", None)
         )
+    if kind_key in ("text", "chat", "llm", "analysis"):
+        return (
+            callable(getattr(provider, "text_chat", None))
+            or callable(getattr(provider, "text_chat_stream", None))
+        )
     return True
+
+
+def _filter_live_instances(
+    items: tuple[Any, ...],
+    *,
+    provider_manager: Any = None,
+    kind_key: str = "text",
+) -> tuple[Any, ...]:
+    raw_map = getattr(provider_manager, "inst_map", None) if provider_manager is not None else None
+    inst_map = raw_map if isinstance(raw_map, Mapping) and raw_map else None
+    strict_inst_map = False
+    if inst_map is not None and kind_key in ("text", "chat", "llm", "analysis"):
+        # Only enforce inst_map membership on text providers when inst_map actually
+        # tracks text instances (by object identity, ID overlap, or text_chat method),
+        # preventing partial non-text inst_map dicts from wiping live text providers.
+        inst_values = tuple(inst_map.values())
+        live_inst_ids = {id(v) for v in inst_values if v is not None}
+        item_obj_ids = {id(item) for item in items}
+        item_pids = {pid for pid in (provider_id_of(item) for item in items) if pid}
+        strict_inst_map = (
+            bool(live_inst_ids & item_obj_ids)
+            or any(pid in inst_map for pid in item_pids)
+            or any(_provider_matches_kind(v, "text") for v in inst_values)
+        )
+    return tuple(
+        item
+        for item in items
+        if _is_provider_session_alive(item, inst_map=inst_map, strict_inst_map=strict_inst_map)
+    )
 
 
 def _inventory_from_context(context: Any, *, kind: str) -> tuple[tuple[Any, ...], bool]:
@@ -126,6 +188,9 @@ def _inventory_from_context(context: Any, *, kind: str) -> tuple[tuple[Any, ...]
     elif kind_key == "tts":
         getter_names = ("get_all_tts_providers",)
         pm_attrs = ("tts_provider_insts",)
+    elif kind_key == "stt":
+        getter_names = ("get_all_stt_providers",)
+        pm_attrs = ("stt_provider_insts",)
     elif kind_key == "embedding":
         getter_names = ("get_all_embedding_providers",)
         pm_attrs = ("embedding_provider_insts",)
@@ -167,7 +232,7 @@ def _inventory_from_context(context: Any, *, kind: str) -> tuple[tuple[Any, ...]
             results.append(item)
 
         if has_inst_map:
-            for item in inst_map.values():
+            for item in tuple(inst_map.values()):
                 _collect(item, from_inst_map=True)
 
         for name in getter_names:
@@ -196,7 +261,11 @@ def _inventory_from_context(context: Any, *, kind: str) -> tuple[tuple[Any, ...]
         if callable(getter):
             found_source = True
             try:
-                items = _normalize_provider_iterable(getter())
+                items = _filter_live_instances(
+                    _normalize_provider_iterable(getter()),
+                    provider_manager=pm,
+                    kind_key=kind_key,
+                )
             except Exception:
                 items = ()
             if items:
@@ -205,7 +274,11 @@ def _inventory_from_context(context: Any, *, kind: str) -> tuple[tuple[Any, ...]
         for attr in pm_attrs:
             if hasattr(pm, attr):
                 found_source = True
-                items = _normalize_provider_iterable(getattr(pm, attr, None))
+                items = _filter_live_instances(
+                    _normalize_provider_iterable(getattr(pm, attr, None)),
+                    provider_manager=pm,
+                    kind_key=kind_key,
+                )
                 if items:
                     return items, True
     return (), found_source

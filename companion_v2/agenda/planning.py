@@ -7,6 +7,7 @@ import logging
 import re
 from zoneinfo import ZoneInfo
 
+from companion_v2.configuration.models import ConfigurationError
 from companion_v2.execution.models import encode_prompt
 from companion_v2.conversation.foreground import BackgroundPromptTrigger, PromptMaterial, PromptRequest, SealedForegroundContext
 from companion_v2.execution.models import (Lane, ProviderBinding, SideEffect, TaskContext, TaskDefinition,
@@ -42,7 +43,7 @@ from companion_v2.storage.models import OperationState
 from companion_v2.storage.repositories import OperationRepository
 from companion_v2.storage.versioned_records import owner_key
 from .planning_config import (
-    PLANNING_DENSITY_SPARSE,
+    PLANNING_DENSITY_BALANCED,
     SCHEDULE_MODE_ORCHESTRATED,
     configured_weather_location,
     planning_values,
@@ -55,12 +56,15 @@ from .planning_output import (
     INTERVENTION_INSTRUCTION,
     WEEKLY_SCHEDULE_INSTRUCTION,
     decode as decode_planning_output,
+    evaluate_daily_plan_quality,
     mode_instruction,
     normalize_activity_kind,
     parse_output,
     planning_schema_hint,
+    themes_similar,
 )
 from .models import AgendaError
+from .weekly_sync import sync_daily_weekly_schedule
 logger = logging.getLogger(__name__)
 
 
@@ -72,6 +76,7 @@ PLANNING_PROVIDER_TIMEOUT_SECONDS = PLANNING_BUDGET_SECONDS - PLANNING_MARGIN_SE
 
 
 AUTO_REFINE_DETAILED_MIN_CHARS = 24
+AUTO_REFINE_STALE_PLAN_MINUTES = 90
 _MEAL_BLOCK_TITLE_RE = re.compile(r"早饭|早餐|午饭|午餐|晚饭|晚餐|食堂|用餐|吃饭")
 _POST_MEAL_TITLE_RE = re.compile(r"饭后|餐后|吃完|用完餐")
 _SATED_REFINE_SUPPRESS_WINDOW = timedelta(minutes=90)
@@ -106,6 +111,7 @@ class CalendarPlanning:
         self.weather_port = weather_port
         self.operations = OperationRepository(runtime)
         self.pending, self.workers, self.results, self.next_checks = {}, {}, {}, {}
+        self._weekly_sync_next_checks = {}
         self._config_backoff = ConfigErrorBackoff(base_seconds=300, max_seconds=3600, log_interval_seconds=3600)
         self.committed = set()
         self.invocations = set()
@@ -190,9 +196,71 @@ class CalendarPlanning:
         role_key = self.app.calendar.records.role_key(context)
         self.next_checks.pop(role_key, None)
         self._config_backoff.clear(role_key)
+        weekly_checks = getattr(self, "_weekly_sync_next_checks", None)
+        if isinstance(weekly_checks, dict):
+            weekly_checks.pop(role_key, None)
         for bound, _, _ in self._role_bindings().get(role_key, ()):
             self.next_checks.pop(bound.key, None)
+            if isinstance(weekly_checks, dict):
+                weekly_checks.pop(bound.key, None)
         self.next_checks.pop(context.key, None)
+        if isinstance(weekly_checks, dict):
+            weekly_checks.pop(context.key, None)
+
+    def sync_weekly_schedule(self, context, *, at=None):
+        """Synchronize today's configured fixed weekly schedule without any LLM calls."""
+        return sync_daily_weekly_schedule(self.app, context, at=self.tasks.now() if at is None else at)
+
+    def _best_effort_weekly_sync(self, context):
+        if self.closed:
+            return None
+        try:
+            return self.sync_weekly_schedule(context)
+        except (TaskError, AgendaError, ConfigurationError, ValueError) as error:
+            if getattr(error, "code", None) in ("supervisor_fenced", "supervisor_generation_conflict"):
+                raise
+            return None
+
+    def _role_planning_in_flight(self, role_key):
+        if role_key in getattr(self, "workers", ()):
+            return True
+        for job in tuple(getattr(self, "pending", {}).values()):
+            job_context = job.get("context") if isinstance(job, dict) else None
+            if job_context is not None and self.app.calendar.records.role_key(job_context) == role_key:
+                return True
+        return False
+
+    def _weekly_sync_due(self, role_key, role_bindings, at):
+        if self._role_planning_in_flight(role_key):
+            return False
+        checks = getattr(self, "_weekly_sync_next_checks", None)
+        if isinstance(checks, dict) and (checks.get(role_key) or at) > at:
+            return False
+        backoff = getattr(self, "_config_backoff", None)
+        in_llm_backoff = backoff is not None and backoff.blocked_until(role_key, at) is not None
+        if not in_llm_backoff and (self._next_check(role_key, role_bindings) or at) > at:
+            return False
+        return True
+
+    def _sync_due_weekly_schedules(self, roles):
+        if self.closed or not roles:
+            return
+        checks = getattr(self, "_weekly_sync_next_checks", None)
+        if not isinstance(checks, dict):
+            checks = {}
+            self._weekly_sync_next_checks = checks
+        cursor = getattr(self, "cursor", 0)
+        for offset in range(min(16, len(roles))):
+            index = (cursor + offset) % len(roles)
+            role_key, role_bindings = roles[index]
+            context, _instruction, _ = self._role_anchor(role_bindings)
+            at = self.tasks.now()
+            if not self._weekly_sync_due(role_key, role_bindings, at):
+                continue
+            checks[role_key] = at + timedelta(seconds=30)
+            if self.app.state_maintenance.foreground_busy(context):
+                continue
+            self._best_effort_weekly_sync(context)
 
     def _next_check(self, role_key, bindings):
         candidates = [self.next_checks.get(role_key)]
@@ -375,9 +443,13 @@ class CalendarPlanning:
         if prior_task_id is not None:
             return {"state": "already_attempted", "mode": mode, "task_id": prior_task_id, "replayed": True}
         if KIND not in self.gateway.router.profiles:
+            if mode == "daily":
+                self._best_effort_weekly_sync(context)
             raise TaskError("model_task_unregistered", "planning needs its background profile")
         deferred = self.gateway.ledger.background_deferral(context, KIND, at=self.tasks.now())
         if deferred:
+            if mode == "daily":
+                self._best_effort_weekly_sync(context)
             report = {**deferred, "mode": mode}
             self._set_result(context, report)
             return report
@@ -433,8 +505,14 @@ class CalendarPlanning:
                 report.update(saved=saved_result.get("saved", 0),
                               rejected=saved_result.get("rejected", []),
                               replaced=saved_result.get("replaced", 0))
+            elif mode == "daily" and not self.closed:
+                self._best_effort_weekly_sync(context)
             self._set_result(context, report)
             return report
+        except Exception:
+            if mode == "daily" and identifier not in self.committed and not self.closed:
+                self._best_effort_weekly_sync(context)
+            raise
         finally:
             self.pending.pop(identifier, None)
             self.committed.discard(identifier)
@@ -445,7 +523,7 @@ class CalendarPlanning:
         await self.guard(context, job["instruction"])
         run.validate()
         trigger = BackgroundPromptTrigger(job["slot"], context.actor.principal, context.scope, at)
-        density = job["settings"].get("planning_density", PLANNING_DENSITY_SPARSE)
+        density = job["settings"].get("planning_density", PLANNING_DENSITY_BALANCED)
         mode_note = mode_instruction(job["mode"], density=density)
         prompt_instruction = (INTERVENTION_INSTRUCTION if job.get("intervention")
                               else INSTRUCTION + ("\n" + mode_note if mode_note else ""))
@@ -502,8 +580,10 @@ class CalendarPlanning:
             user_instruction=user_guidance,
             role_guard_instruction=job["instruction"])
         schema_hint = planning_schema_hint(job["mode"], include_outfit=outfit is not None)
+        attempt_no = [0]
 
         def _validate_planning_attempt(attempt_completion):
+            attempt_no[0] += 1
             if attempt_completion.draft is None:
                 err = TaskError("planning_output_invalid", "planning needs a complete result")
                 raise BackgroundValidationError(err, "empty model draft", parsed_json=False)
@@ -530,6 +610,24 @@ class CalendarPlanning:
                 except TaskError:
                     pass
                 raise BackgroundValidationError(error, "; ".join(details), parsed_json=parsed_json) from error
+            if (job["mode"] == "daily"
+                    and attempt_no[0] == 1
+                    and getattr(attempt_completion, "usage_known", False)
+                    and getattr(attempt_completion, "finish_reason", None) != "length"
+                    and (run.task.spec.deadline_at - self.tasks.now()).total_seconds() >= 45):
+                call_row = self.runtime.read_one(
+                    "SELECT position FROM model_calls WHERE call_id = ?",
+                    (attempt_completion.call_id,),
+                )
+                if call_row is None or call_row["position"] == 0:
+                    quality_issues = evaluate_daily_plan_quality(parsed_items, job)
+                    if quality_issues:
+                        feedback = "；".join(quality_issues)
+                        raise BackgroundValidationError(
+                            TaskError("planning_quality_retry", feedback),
+                            feedback,
+                            parsed_json=True,
+                        )
             return parsed_items, parsed_rejected, attempt_outfit, attempt_queries
 
         async def _before_retry():
@@ -566,6 +664,7 @@ class CalendarPlanning:
                         (self._outfit_key(context, role_global=job["role_global"]),
                          encode({"local_date": day, "planned_at": stamp(job["at"]), **outfit})),
                     )
+                reference_hints = list(job.get("reference_hints") or ())
                 if job.get("intervention"):
                     for index, change in enumerate(items):
                         if change["action"] == "create":
@@ -574,29 +673,36 @@ class CalendarPlanning:
                             for field in ("interruptibility", "room_category", "outing_kind", "activity_kind"):
                                 if field in change:
                                     planning_meta[field] = change[field]
+                            if reference_hints:
+                                planning_meta["reference_hints"] = reference_hints
                             self.app.calendar.command(context, identifier=identifier, action="create",
                                 expected_revision=0, operation_key=run.task.task_id + ":" + str(index),
-                                data=change["data"], sources=job["sources"],
+                                data=change["data"], sources=(),
                                 planning=planning_meta)
                         else:
                             self.app.calendar.command(context, identifier=change["id"],
                                 action={"move": "exception", "refine": "refine", "cancel": "cancel"}[change["action"]],
                                 expected_revision=change["expected_revision"],
                                 operation_key=run.task.task_id + ":" + str(index),
-                                data=change["data"], sources=job["sources"])
+                                data=change["data"], sources=())
                 elif job["mode"] == "refine":
                     selected = job["occurrence"]
                     receipts.append(self.app.calendar.command(context, identifier=selected["id"], action="refine",
                         expected_revision=selected["revision"], operation_key=run.task.task_id + ":detail",
-                        data={"sequence": selected["sequence"], "detail": items}, sources=job["sources"]))
+                        data={"sequence": selected["sequence"], "detail": items}, sources=()))
                 else:
                     cutover = self.tasks.now()
                     cutover_utc = cutover.astimezone(timezone.utc)
                     if job["refresh_plans"]:
-                        items = [(event, basis) for event, basis in items
-                                 if datetime.fromisoformat(event["schedule"]["anchor"]) >= cutover]
+                        items = [
+                            (event, basis) for event, basis in items
+                            if (datetime.fromisoformat(event["schedule"]["anchor"]) >= cutover
+                                or ((basis.get("fixed") is True or basis.get("source") == "weekly_schedule")
+                                    and datetime.fromisoformat(event["schedule"]["anchor"])
+                                    + timedelta(minutes=event["duration_minutes"]) > cutover))
+                        ]
                     cancelled_ids = set()
-                    if job["refresh_plans"]:
+                    if job["refresh_plans"] and items:
                         for selected in job["refresh_plans"]:
                             is_foreign = bool(selected.get("foreign_timezone"))
                             if not is_foreign and (not items or datetime.fromisoformat(selected["start"]) < cutover):
@@ -604,11 +710,50 @@ class CalendarPlanning:
                             receipts.append(self.app.calendar.command(context, identifier=selected["id"],
                                 action="cancel", expected_revision=selected["revision"],
                                 operation_key=run.task.task_id + ":replace:" + selected["id"],
-                                sources=job["sources"]))
+                                sources=()))
                             cancelled_ids.add(selected["id"])
                             if is_foreign:
                                 cancelled_foreign_tz = True
                             replaced += 1
+                    if job["mode"] == "horizon" and items:
+                        zone = ZoneInfo(resolve_planning_timezone(job["settings"]))
+                        deduped_horizon = []
+                        for event, basis in items:
+                            item_day = datetime.fromisoformat(event["schedule"]["anchor"]).astimezone(zone).date().isoformat()
+                            duplicate_idx = next(
+                                (idx for idx, (kept_event, _kept_basis) in enumerate(deduped_horizon)
+                                 if datetime.fromisoformat(kept_event["schedule"]["anchor"]).astimezone(zone).date().isoformat() == item_day
+                                 and themes_similar(kept_event["title"], event["title"])),
+                                None,
+                            )
+                            if duplicate_idx is not None:
+                                kept_detail = str(deduped_horizon[duplicate_idx][0].get("detail") or "")
+                                new_detail = str(event.get("detail") or "")
+                                if len(new_detail) >= len(kept_detail):
+                                    deduped_horizon[duplicate_idx] = (event, basis)
+                            else:
+                                deduped_horizon.append((event, basis))
+                        items = deduped_horizon
+                        for event, _basis in items:
+                            item_day = datetime.fromisoformat(event["schedule"]["anchor"]).astimezone(zone).date().isoformat()
+                            for candidate in (job.get("horizon_candidates") or ()):
+                                if candidate["id"] in cancelled_ids:
+                                    continue
+                                if candidate["local_date"] != item_day:
+                                    continue
+                                if datetime.fromisoformat(candidate["start"]) < cutover:
+                                    continue
+                                if themes_similar(event["title"], candidate["title"]):
+                                    receipts.append(self.app.calendar.command(
+                                        context,
+                                        identifier=candidate["id"],
+                                        action="cancel",
+                                        expected_revision=candidate["revision"],
+                                        operation_key=run.task.task_id + ":horizon-replace:" + candidate["id"],
+                                        sources=(),
+                                    ))
+                                    cancelled_ids.add(candidate["id"])
+                                    replaced += 1
                     saved_items = []
                     commit_rejected = list(rejected)
                     if items:
@@ -676,14 +821,17 @@ class CalendarPlanning:
                                     context, identifier=stale_rec["id"], action="cancel",
                                     expected_revision=stale_rec["revision"],
                                     operation_key=run.task.task_id + ":overlap:" + stale_rec["id"],
-                                    sources=job["sources"],
+                                    sources=(),
                                 ))
                                 cancelled_ids.add(stale_rec["id"])
                                 replaced += 1
                             identifier = "planned-" + digest([run.task.task_id, index])
+                            plan_meta = dict(basis)
+                            if reference_hints and event.get("kind") == "role_plan":
+                                plan_meta["reference_hints"] = reference_hints
                             receipts.append(self.app.calendar.command(context, identifier=identifier, action="create",
                                 expected_revision=0, operation_key=run.task.task_id + ":" + str(index),
-                                data=event, sources=job["sources"], planning=basis))
+                                data=event, sources=(), planning=plan_meta))
                             committed_spans.append((cand_start, cand_end))
                             saved_items.append((event, basis))
                     items = saved_items
@@ -830,6 +978,34 @@ class CalendarPlanning:
         plan_updated = str(series.get("updated_at") or "")
         if not plan_updated:
             return True
+        # Revisit entries generated well ahead of execution so live mood/weather and
+        # preceding-slot continuity can shape the upcoming segment.
+        try:
+            updated_dt = datetime.fromisoformat(plan_updated)
+            if updated_dt.tzinfo is not None and at.tzinfo is not None:
+                if (at - updated_dt) >= timedelta(minutes=AUTO_REFINE_STALE_PLAN_MINUTES):
+                    return True
+        except ValueError:
+            pass
+        # Revisit when an earlier same-day occurrence preceded this segment so
+        # refine can bridge the previous tail into the upcoming slot.
+        raw_start = item.get("start")
+        if isinstance(raw_start, str) and raw_start:
+            try:
+                occ_start = datetime.fromisoformat(raw_start)
+                tz_name = (series.get("schedule") or {}).get("timezone") or "Asia/Shanghai"
+                zone = ZoneInfo(tz_name)
+                local_day = occ_start.astimezone(zone).date()
+                day_start = datetime(local_day.year, local_day.month, local_day.day, tzinfo=zone)
+                if occ_start > day_start:
+                    prior_page = self.app.calendar.occurrences(context, start=day_start, end=occ_start)
+                    for prior in prior_page.get("items") or ():
+                        if (prior.get("id") != item.get("id")
+                                and prior.get("kind") == "role_plan"
+                                and prior.get("state") == "accepted"):
+                            return True
+            except Exception:
+                pass
         # Revisit detailed entries when the role state or activity timing changes.
         try:
             state_record = self.app.role_state.records.get(context, "current")
@@ -904,12 +1080,17 @@ class CalendarPlanning:
             ),
             label="calendar_planning",
         )
-        if self.workers or KIND not in self.gateway.router.profiles:
+        if not getattr(getattr(self, "app", None), "state_maintenance", None) or not self.app.state_maintenance.bindings:
             return
         groups = self._role_bindings()
         if not groups:
             return
         roles = sorted(groups.items())
+        # Phase 1: 0-token deterministic daily sync for configured fixed weekly schedules.
+        # Runs independently of LLM profile availability, planning_enabled, schedule mode, or backoff.
+        self._sync_due_weekly_schedules(roles)
+        if self.workers or KIND not in self.gateway.router.profiles:
+            return
         current_sig = self._routing_signature()
         # Rotate across roles; private windows sharing one role form a single scheduler entry.
         for offset in range(min(16, len(roles))):

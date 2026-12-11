@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from pathlib import Path
 
 from astrbot.api.web import request
 
@@ -14,7 +15,9 @@ from companion_v2.foundation.refs import ScopeKind, ScopeRef
 from companion_v2.identity_policy.object_access import ObjectAccessPolicy
 
 from ..management_identity import dashboard_operator
+from ..native_extensions.settings import ExtensionSettings
 from ..perception_summary_cache import cache_get, cache_set, invalidate_perception_cache
+from ..unified_health import UnifiedHealthStore
 from .service import ensure_huawei_health_service
 from .vendor.hw_auth import HuaweiAuthError
 
@@ -108,10 +111,21 @@ class HuaweiHealthWebAPI:
             "huawei_health_request_invalid", str(error) or "Huawei Health request failed")
         return outcome_response(Outcome.failed(normalized.code, str(normalized)))
 
+    @staticmethod
+    async def _read_mobile_snapshots_summary(controller) -> dict:
+        registry = getattr(controller, "native_extensions", None)
+        service = registry.service("reality") if registry is not None else None
+        directory = getattr(service, "data_dir", None)
+        if directory is None:
+            runtime = getattr(controller, "runtime", None)
+            root = getattr(runtime, "data_root", None) or getattr(controller, "data_root", None)
+            if root is not None:
+                directory = ExtensionSettings.data_directory(root, "reality")
+        path = Path(directory) / UnifiedHealthStore.DATABASE_FILENAME if directory is not None else None
+        return await asyncio.to_thread(UnifiedHealthStore.read_dashboard_summary, path)
+
     @classmethod
     async def read_cached_status(cls, controller, *, bypass_cache: bool = False):
-        import asyncio
-        from pathlib import Path
         from .service import _SERVICES, get_huawei_health_service
         if not bypass_cache:
             hit, cached = cache_get(controller, "huawei_health", "status")
@@ -131,12 +145,14 @@ class HuaweiHealthWebAPI:
                     "browser": {"path": "", "found": False},
                     "latest": None,
                     "data_dir": str(data_dir),
+                    "mobile_snapshots": await cls._read_mobile_snapshots_summary(controller),
                 }
                 cache_set(controller, "huawei_health", "status", unconfigured)
                 return unconfigured
         service = await asyncio.to_thread(get_huawei_health_service, controller, logger=logger)
         await service.initialize()
-        data = await service.status()
+        data = dict(await service.status())
+        data["mobile_snapshots"] = await cls._read_mobile_snapshots_summary(controller)
         cache_set(controller, "huawei_health", "status", data)
         return data
 
@@ -147,7 +163,8 @@ class HuaweiHealthWebAPI:
             hit, cached = cache_get(self.controller, "huawei_health", "status")
             if hit:
                 return outcome_response(self._ok(cached))
-            data = await service.status()
+            data = dict(await service.status())
+            data["mobile_snapshots"] = await self._read_mobile_snapshots_summary(self.controller)
             cache_set(self.controller, "huawei_health", "status", data)
             return outcome_response(self._ok(data))
         except (TaskError, ValueError, RuntimeError) as error:

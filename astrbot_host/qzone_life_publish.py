@@ -19,6 +19,7 @@ Three failure rules:
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping
 from dataclasses import replace
 from datetime import timedelta
 import json
@@ -740,9 +741,15 @@ class QzoneLifePublisher:
 
     @staticmethod
     def _provider_id(controller, session):
+        if controller is not None:
+            cfg = getattr(controller, "config", None)
+            model_cfg = cfg.get("model") if isinstance(cfg, Mapping) else None
+            configured = model_cfg.get("provider_id") if isinstance(model_cfg, Mapping) else None
+            if isinstance(configured, str) and configured.strip():
+                return configured.strip()
         from astrbot_host.persona_workshop_api import _session_provider_id
 
-        for source in (session, controller):
+        for source in (controller, session):
             if source is None:
                 continue
             found = _session_provider_id(source)

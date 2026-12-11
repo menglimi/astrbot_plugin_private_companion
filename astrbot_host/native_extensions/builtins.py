@@ -24,7 +24,7 @@ from .settings import ExtensionSettings
 IMAGE_EXTENSION_ID = "image"
 SCREEN_EXTENSION_ID = "companion.screen.native"
 LEGACY_SCREEN_EXTENSION_ID = "companion.screen"
-MANAGED_EXTENSIONS = frozenset({"content", "reality", "together", "game", "live",
+MANAGED_EXTENSIONS = frozenset({"content", "reality", "together", "live",
     IMAGE_EXTENSION_ID, SCREEN_EXTENSION_ID, LEGACY_SCREEN_EXTENSION_ID})
 
 
@@ -165,23 +165,6 @@ def _bundled_module_hash(name: str) -> str:
     if name == "live":
         from companion_v2.live import provider as live_provider
         return hashlib.sha256(Path(live_provider.__file__).read_bytes()).hexdigest()
-    if name == "game":
-        from companion_v2.games.native import provider as game_provider
-        source = Path(game_provider.__file__)
-        return hashlib.sha256(b"".join(path.read_bytes() for path in (
-            source,
-            source.parent.parent / "tictactoe.py",
-            source.parent.parent / "gomoku.py",
-            source.parent.parent / "pig_dice.py",
-            source.parent.parent / "blackjack.py",
-            source.parent.parent / "xiangqi.py",
-            source.parent.parent / "pikafish.py",
-            source.parent / "xiangqi.py",
-            source.parent.parent / "turtle_soup.py",
-            source.parent.parent / "turtle_soup_ai.py",
-            source.parent.parent / "draw_guess.py",
-            source.parent / "context.py",
-        ))).hexdigest()
     raise ValueError(f"unsupported bundled module hash target: {name}")
 
 
@@ -218,7 +201,7 @@ def create_bundled_extension(data_root, name, *, now=None, context=None, control
         return BundledNativeLease(SCREEN_PACKAGE_ID, port, factory=factory, package_version=version,
             furniture=FurnitureDescriptor(name, SCREEN_EXTENSION_ID, "屏幕台", name))
     from importlib import import_module
-    labels = {"reality": "现实设备台", "together": "共处电话", "game": "游戏棋桌", "live": "直播与表演"}
+    labels = {"reality": "现实设备台", "together": "共处电话", "live": "直播与表演"}
     config = ExtensionSettings(root, name)
     module = import_module("." + name + ".runtime", __package__)
     runtime = getattr(module, name.title() + "Runtime")(context, config, config.root, controller)
@@ -233,7 +216,7 @@ def create_bundled_extensions(data_root: Path, *, now=None, context=None, contro
     leases, issues = [], []
     names = ["content", "image", "screen"]
     if context is not None and controller is not None:
-        names.extend(("reality", "together", "game", "live"))
+        names.extend(("reality", "together", "live"))
     for name in names:
         try:
             leases.append(create_bundled_extension(root, name, now=now, context=context, controller=controller))

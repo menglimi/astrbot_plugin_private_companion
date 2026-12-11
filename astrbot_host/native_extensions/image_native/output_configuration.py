@@ -145,6 +145,15 @@ def is_xai_image_host(base) -> bool:
     return host == "x.ai" or host.endswith(".x.ai")
 
 
+def is_official_openai_image_host(base) -> bool:
+    """Whether GPT Image's server-owned response-format contract is authoritative here."""
+    try:
+        host = (urlsplit(base).hostname or "").lower()
+    except (TypeError, ValueError):
+        return False
+    return host == "api.openai.com"
+
+
 def xai_quality_capable(model) -> bool:
     """Grok Imagine accepts ``quality`` only on the 2.0 family (auto/low/medium)."""
     name = model.strip().lower() if isinstance(model, str) else ""
@@ -152,7 +161,7 @@ def xai_quality_capable(model) -> bool:
     return any(part == XAI_QUALITY_MODEL for part in segments)
 
 
-def accepted_request_fields(platform, model, *, quality="", response_format=""):
+def accepted_request_fields(platform, model, *, quality="", response_format="", base_url=""):
     """The optional request fields this exact backend/model can accept.
 
     An empty value means "omit the field and use the service default".  This is
@@ -174,18 +183,21 @@ def accepted_request_fields(platform, model, *, quality="", response_format=""):
         allowed = quality if (xai_quality_capable(model) and quality in XAI_QUALITIES) else ""
         return {"quality": allowed, "response_format": response_format}
     if image_model_family(model) == "gpt-image":
+        # Quality follows the model family, while omission of response_format
+        # is specific to OpenAI's own host. A compatible gateway can use a
+        # different default for the same model alias.
         return {"quality": quality if quality in GPT_IMAGE_QUALITIES else "",
-                "response_format": ""}
+                "response_format": "" if is_official_openai_image_host(base_url) else response_format}
     return {"quality": quality, "response_format": response_format}
 
 
 def project_endpoint_fields(endpoint) -> tuple[str, str]:
     """The effective ``(quality, response_format)`` for one saved endpoint.
 
-    Only the GPT Image family is normalized: 7.0.7's ``standard`` default and
-    its forced ``b64_json`` are rejected by that protocol.  A dall-e endpoint
-    (or any model this release cannot classify) keeps the saved choice exactly,
-    so a deliberate legacy ``standard`` is never rewritten for the wrong model.
+    GPT Image quality normalization follows the model. Its official OpenAI
+    endpoint also omits ``response_format``. Compatible gateways retain an
+    explicitly selected format because they can use different wire defaults.
+    A dall-e endpoint or unclassified model keeps its saved choices.
     """
     if not isinstance(endpoint, dict):
         return "", ""
@@ -196,7 +208,8 @@ def project_endpoint_fields(endpoint) -> tuple[str, str]:
                        and response_format in RESPONSE_FORMATS else "")
     if image_model_family(endpoint.get("model")) == "gpt-image":
         accepted = accepted_request_fields(endpoint.get("platform"), endpoint.get("model"),
-                                           quality=quality, response_format=response_format)
+                                           quality=quality, response_format=response_format,
+                                           base_url=endpoint.get("base_url", ""))
         return accepted["quality"], accepted["response_format"]
     return quality, response_format
 
@@ -208,7 +221,9 @@ def has_legacy_protocol_defaults(endpoint) -> bool:
     ``standard``/``b64_json`` is not sent; it is never persisted (the next save
     stores the normalized values).
     """
-    if not isinstance(endpoint, dict) or image_model_family(endpoint.get("model")) != "gpt-image":
+    if (not isinstance(endpoint, dict)
+            or image_model_family(endpoint.get("model")) != "gpt-image"
+            or not is_official_openai_image_host(endpoint.get("base_url", ""))):
         return False
     quality, response_format = project_endpoint_fields(endpoint)
     return (quality != endpoint.get("quality", "")

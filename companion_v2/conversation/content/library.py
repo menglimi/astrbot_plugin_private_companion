@@ -169,6 +169,7 @@ def catalogue(path, access, context, *, limit=100):
         db.execute("BEGIN")
         rows = db.execute(
             """SELECT w.*, v.sources_json AS head_sources,
+                v.created_at AS head_created_at,
                 json_extract(v.origin_json, '$.request.finished') AS finished_at_head,
                 json_extract(v.origin_json, '$.request.schema') AS head_schema
             FROM content_v2_works w JOIN content_v2_versions v
@@ -225,6 +226,7 @@ def catalogue(path, access, context, *, limit=100):
                     "work_type": row["work_type"],
                     "revision": row["revision"],
                     "head_version": row["head_version"],
+                    "head_created_at": row["head_created_at"],
                     "created_at": row["created_at"],
                     "state": status,
                     "candidate_version": candidate,

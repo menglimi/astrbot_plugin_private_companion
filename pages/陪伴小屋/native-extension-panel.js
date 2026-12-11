@@ -1,11 +1,10 @@
 /* Settings and lifecycle for capability services owned by the V2 plugin. */
 "use strict";
 window.CompanionNativeExtensionPanel = (() => {
-  const names = {reality:"现实触及", together:"一起房间", game:"游戏棋桌", live:"直播与表演"};
+  const names = {reality:"现实触及", together:"一起房间", live:"直播与表演"};
   const descriptions = {
     reality:"连接手机、摄像头和家居设备；在当前会话中按授权使用。",
     together:"配置实时房间、语音、一起看和一起阅读。",
-    game:"管理聊天内游戏、网页房间与棋类引擎。",
     live:"连接 VTube Studio、直播间、OBS 和字幕，调整角色的表演。",
   };
   /* mobile config groups */
@@ -63,6 +62,29 @@ window.CompanionNativeExtensionPanel = (() => {
     return h === "localhost" || h === "localhost.localdomain" || h === "0.0.0.0"
       || h === "::" || h === "::1" || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(h);
   }
+  function isPrivateOrTailscaleHost(hostname) {
+    const h = String(hostname || "").trim().toLowerCase().replace(/^\[|\]$/g, "");
+    if (!h) return false;
+    if (h.endsWith(".local")) return true;
+    const parts = h.split(".");
+    if (parts.length !== 4 || parts.some(p => !/^\d+$/.test(p))) return false;
+    const nums = parts.map(Number);
+    if (nums.some(n => n < 0 || n > 255)) return false;
+    const [a, b] = nums;
+    return a === 10
+      || (a === 192 && b === 168)
+      || (a === 172 && b >= 16 && b <= 31)
+      || (a === 100 && b >= 64 && b <= 127)
+      || (a === 169 && b === 254);
+  }
+  function mobilePlatformLabel(platform) {
+    const key = String(platform || "").trim().toLowerCase();
+    if (key === "ios") return "iOS";
+    if (key === "android") return "Android";
+    if (key === "desktop") return "桌面端";
+    if (key === "web") return "网页端";
+    return "";
+  }
   function evaluateMobileQrUrlWarning(raw, boundPort = 6322) {
     const text = String(raw || "").trim();
     if (!text) {
@@ -78,6 +100,9 @@ window.CompanionNativeExtensionPanel = (() => {
     const expectedPort = Number(boundPort) || 6322;
     if (parsed.port === 6185 && expectedPort !== 6185) {
       return {level:"error", block:true, text:`检测到端口 6185（AstrBot 管理面板端口），手机端应连接移动网关端口 ${expectedPort}。`};
+    }
+    if (!parsed.isHttps && !isPrivateOrTailscaleHost(parsed.hostname)) {
+      return {level:"warn", block:false, text:"检测到公网 HTTP 地址：Android 可直连，但 iOS 受系统 ATS 限制要求公网地址使用 https://（frp 隧道开启自动 HTTPS 并关闭「反代至 HTTPS」即可）。"};
     }
     if (parsed.explicitPort !== null && !parsed.isHttps && expectedPort > 0 && parsed.explicitPort !== expectedPort) {
       return {level:"warn", block:false, text:`当前地址端口（${parsed.explicitPort}）与移动网关监听端口（${expectedPort}）不一致；若未配置反代或端口映射请核对。`};
@@ -229,11 +254,6 @@ window.CompanionNativeExtensionPanel = (() => {
         : name === "live" ? liveGroup(key) : ["general", "基本设置"];
       if (!groups.has(id)) groups.set(id, {id, title, fields:[], hint:field.type === "object" ? field.hint : ""});
       groups.get(id).fields.push([key, field]);
-    }
-    if (name === "game" && groups.has("native_v2")) {
-      const native = groups.get("native_v2");
-      groups.delete("native_v2");
-      return [native, ...groups.values()];
     }
     if (name === "live" && groups.has("connection")) {
       const connection = groups.get("connection");
@@ -414,7 +434,7 @@ window.CompanionNativeExtensionPanel = (() => {
         : `<header class="native-extension-head"><div><span class="native-extension-kicker">V2 内置能力</span><h3>${escape(names[this.name])}</h3><p>${escape(descriptions[this.name])}</p></div><div data-native-runtime></div></header><div class="native-extension-lifecycle" data-native-lifecycle></div>`;
       const mobileLink = this.name === "reality" && !mobileOnly && this.record.schema.mobile
         ? '<button class="button small native-extension-device-link" type="button" data-go="manage" data-manage="mobile"><i data-lucide="link-2" aria-hidden="true"></i>手机端连接</button>' : "";
-      const management = !mobileOnly && ["reality", "live", "game"].includes(this.name)
+      const management = !mobileOnly && ["reality", "live"].includes(this.name)
         ? '<div data-native-management></div>' : "";
       const searchLabel = mobileOnly ? "查找手机端连接设置项" : `查找${names[this.name]}设置项`;
       const search = mobileOnly
@@ -682,6 +702,9 @@ window.CompanionNativeExtensionPanel = (() => {
         try {
           qrSvgMarkup = window.CompanionLocalQr?.renderSvg?.(this.mobileQr.qr_uri, {ariaLabel:"手机扫码配对二维码"}) || "";
         } catch (_) { qrSvgMarkup = ""; }
+        if (!qrSvgMarkup && typeof this.mobileQr.qr_data_uri === "string" && this.mobileQr.qr_data_uri.startsWith("data:image/")) {
+          qrSvgMarkup = `<img class="mobile-qr-svg" src="${escape(this.mobileQr.qr_data_uri)}" alt="手机扫码配对二维码" width="220" height="220">`;
+        }
       }
       const qrChipsMarkup = netInfo.suggestions.length
         ? `<div class="mobile-qr-chips" role="group" aria-label="快速切换手机访问地址">${netInfo.suggestions.map(item => {
@@ -764,7 +787,9 @@ window.CompanionNativeExtensionPanel = (() => {
           }));
       const devicesListMarkup = rawDevices.length
         ? `<ul class="mobile-devices-list">${rawDevices.map(item => {
-            const devName = String(item.device_name || "Android 设备").trim() || "Android 设备";
+            const platformBadge = mobilePlatformLabel(item.platform);
+            const fallbackName = platformBadge ? `${platformBadge} 设备` : "移动端设备";
+            const devName = String(item.device_name || fallbackName).trim() || fallbackName;
             const devId = String(item.device_id || "").trim();
             const isOnline = item.online === true;
             const isPending = item.pending_host_validation === true;
@@ -780,6 +805,7 @@ window.CompanionNativeExtensionPanel = (() => {
               <div class="mobile-device-main">
                 <div class="mobile-device-title-row">
                   <strong>${escape(devName)}</strong>
+                  ${platformBadge ? `<span class="mobile-scope-pill">${escape(platformBadge)}</span>` : ""}
                   <span class="native-extension-status ${badgeTone}">${escape(badgeText)}</span>
                 </div>
                 <p class="mobile-device-meta">${escape(metaParts.join(" · "))}</p>
@@ -917,10 +943,6 @@ window.CompanionNativeExtensionPanel = (() => {
             if (record.runtime?.state === "failed") this.notice("模块启动失败，请检查连接设置。", true);
             if (record.runtime?.state !== "starting") {
               try { await window.CompanionProduct.refreshIntegrations?.(); } catch (_) {}
-              if (this.name === "game" && this.current(ticket)) {
-                window.CompanionGameAccess?.refresh?.();
-                if (record.management) this.management?.update?.(this.record);
-              }
             }
             if (this.current(ticket)) this.updateStatus();
           } catch (_) {
@@ -1017,7 +1039,6 @@ window.CompanionNativeExtensionPanel = (() => {
         this.notice(record.runtime?.state === "failed" ? "设置已保存，模块启动失败，请检查连接设置。" : "设置已保存并应用。", record.runtime?.state === "failed");
         this.options.onApplied?.(this.name);
         try { await window.CompanionProduct.refreshIntegrations?.(); } catch (_) {}
-        if (this.name === "game" && this.current(ticket)) window.CompanionGameAccess?.refresh?.();
         if (this.current(ticket)) this.updateStatus();
       } catch (error) { if (this.current(ticket)) this.notice(errorText(error), true); }
       finally { if (this.current(ticket)) this.setBusy(false); }
@@ -1049,7 +1070,6 @@ window.CompanionNativeExtensionPanel = (() => {
           }
         }
         this.updateStatus();
-        if (this.name === "game") window.CompanionGameAccess?.refresh?.();
         this.notice(this.record.runtime?.state === "failed" ? "模块启动失败，请检查连接设置后重试。" : action === "pause" ? "模块已暂停。" : "模块已启用。", this.record.runtime?.state === "failed");
       } catch (error) {
         if (error?.code === "capability_revision_conflict") operations.delete(signature);

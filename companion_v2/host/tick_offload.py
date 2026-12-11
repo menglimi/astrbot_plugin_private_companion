@@ -830,7 +830,7 @@ def _scan_life_routine_sync(
                     ):
                         routine.start_sleep("daily-nap-" + today, 25, label="角色短暂午休", sleep_kind="nap")
                         return "ok", to_launch, handled_dreams, False
-        if not busy:
+        if not busy and not routine.in_bedtime_quiet_window(now):
             _scan_calendar_work(routine, None, now, writing_active, to_launch)
         return "ok", to_launch, handled_dreams, False
     except (TaskError, ValueError, KeyError) as error:
@@ -922,6 +922,8 @@ async def _advance_life_routine_batch_async(
 
 
 def _scan_calendar_work(routine: RoleLifeRuntime, records, now, writing_active: bool, to_launch: list) -> None:
+    if routine.in_bedtime_quiet_window(now):
+        return
     if routine._next_calendar_work is not None and now < routine._next_calendar_work:
         return
     routine._next_calendar_work = now + timedelta(seconds=20)
@@ -1436,21 +1438,35 @@ def stage_calendar_planning(cp: CalendarPlanning) -> StagedOffload | None:
         log=logger,
         label="calendar_planning",
     )
-    if cp.workers or PLANNING_KIND not in cp.gateway.router.profiles or not cp.app.state_maintenance.bindings:
+    if not getattr(getattr(cp, "app", None), "state_maintenance", None) or not cp.app.state_maintenance.bindings:
         return StagedOffload("skip")
     groups = cp._role_bindings()
     if not groups:
         return StagedOffload("skip")
     roles = sorted(groups.items())
     at_check = cp.tasks.now()
-    if not any(
+    weekly_due = any(
+        cp._weekly_sync_due(
+            roles[(cp.cursor + offset) % len(roles)][0],
+            roles[(cp.cursor + offset) % len(roles)][1],
+            at_check,
+        )
+        for offset in range(min(16, len(roles)))
+    )
+    llm_ready = not cp.workers and PLANNING_KIND in cp.gateway.router.profiles
+    llm_due = llm_ready and any(
         (cp._next_check(roles[(cp.cursor + offset) % len(roles)][0], roles[(cp.cursor + offset) % len(roles)][1]) or at_check)
         <= at_check
         for offset in range(min(16, len(roles)))
-    ):
+    )
+    if not weekly_due and not llm_due:
         return StagedOffload("skip")
 
     def scan_planning():
+        if weekly_due:
+            cp._sync_due_weekly_schedules(roles)
+        if not llm_ready:
+            return None
         for offset in range(min(16, len(roles))):
             index = (cp.cursor + offset) % len(roles)
             role_key, role_bindings = roles[index]

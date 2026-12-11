@@ -196,6 +196,7 @@ async function harness(savedTheme = null, extensions = [], options = {}) {
   if (options.designerMemory) vm.runInNewContext(designerMemorySource, {window});
   vm.runInNewContext(source, {window, document, URL, navigator: {language: "zh-CN"},
     setTimeout: pageSetTimeout, clearTimeout: pageClearTimeout, console: pageConsole,
+    AbortController, crypto: globalThis.crypto,
     fetch: pageFetch,
     matchMedia: () => ({matches: false}),
     localStorage: {getItem(key) {
@@ -246,6 +247,64 @@ async function harness(savedTheme = null, extensions = [], options = {}) {
       return resolve;
     }};
 }
+
+test("the cottage reading form retains failed input and cancels on a role change", async () => {
+  let writeAttempts = 0;
+  const h = await harness(null, [], {multipleRoles: true, lazyBundles: true,
+    postResponder: (endpoint) => {
+      if (!endpoint.endsWith("/life/command")) return {};
+      writeAttempts += 1;
+      return writeAttempts === 1 ? {status: "error", data: {code: "life_command_invalid"}}
+        : {status: "ok", data: {activity_ids: ["book-1"]}};
+    }});
+  const life = h.addFrame("life");
+  const title = {value: "", focus() {}};
+  const text = {value: "", focus() {}};
+  const status = {hidden: true};
+  const form = Object.assign(new EventTarget(), {
+    elements: {namedItem: key => ({title, text})[key]},
+    querySelector: selector => ({"[data-reading-source-cancel]": new EventTarget(),
+      "[type=submit]": {}, "[role=alert]": status})[selector],
+    setAttribute() {},
+    reset() { title.value = text.value = ""; },
+  });
+  const dialog = Object.assign(new EventTarget(), {
+    open: false,
+    querySelector: () => form,
+    showModal() { this.open = true; },
+    close() { this.open = false; },
+  });
+  h.document.getElementById = id => id === "readingSourceDialog" ? dialog : null;
+  h.product.mountWorkspace();
+  const open = requestId => h.events.message({source: life.contentWindow, data: {
+    channel: "companion-workspace", kind: "reading-source", requestId, viewToken: "view-test",
+  }});
+  const opening = open("reading-one");
+  assert.equal(dialog.open, true);
+  title.value = "想读的书";
+  text.value = "第一章原文";
+  form.dispatchEvent(new Event("submit", {cancelable: true}));
+  await new Promise(setImmediate);
+  assert.equal(status.hidden, false);
+  assert.equal(dialog.open, true);
+  assert.equal(text.value, "第一章原文");
+
+  form.dispatchEvent(new Event("submit", {cancelable: true}));
+  await opening;
+  assert.equal(dialog.open, false);
+  assert.equal(life.messages.at(-1).saved, true);
+  const writes = h.calls.filter(call => call.endpoint.endsWith("/life/command"));
+  assert.equal(writes.length, 2);
+  assert.equal(writes[0].body.operation_key, writes[1].body.operation_key);
+  assert.equal(writes[0].body.view_token, "view-test");
+
+  const pending = open("reading-two");
+  assert.equal(dialog.open, true);
+  await h.product.choose("first", "another-role", true);
+  await pending;
+  assert.equal(dialog.open, false);
+  assert.equal(writeAttempts, 2);
+});
 
 test("designer is installation scoped and available before companion setup; relays only its allowlist", async () => {
   const h = await harness(null, [], {directoryUnavailable: true, designerMemory: true, lazyBundles: true});
@@ -1110,8 +1169,8 @@ test("bundled Image and Screen furniture use the V2 lifecycle route and never li
   assert.equal(h.calls.at(-1).endpoint, "integration/manifest", "家具状态来自真实 V2 manifest 刷新");
 });
 
-test("Content, Reality, Together, Game and Live share the V2 lifecycle route", async () => {
-  const names = ["content", "reality", "together", "game", "live"];
+test("Content, Reality, Together and Live share the V2 lifecycle route", async () => {
+  const names = ["content", "reality", "together", "live"];
   const h = await harness(null, names.map(name => ({capability_id:name, owner:"companion_v2",
     extension_id:name, assembled:true, desired_state:"active", installed_revision:3})));
   for (const name of names) {
@@ -1120,6 +1179,8 @@ test("Content, Reality, Together, Game and Live share the V2 lifecycle route", a
     assert.equal(JSON.stringify(command.body), JSON.stringify({extension_id:name, action:"pause",
       expected_revision:3, operation_key:name + "-pause", role_id:"synthetic-role", target_id:"first"}));
   }
+  await assert.rejects(h.product.manageExtension("game", "pause", 3, "game-pause"),
+    {code: "integration_lifecycle_request_invalid"});
 });
 
 /* 相识详情页的授权面板要写，而这一页的主要通道是只读的。放行的必须是**它自己的

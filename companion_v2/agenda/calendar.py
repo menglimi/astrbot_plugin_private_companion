@@ -7,6 +7,7 @@ from companion_v2.execution.models import TaskError, digest, encode, require, st
 from companion_v2.foundation.refs import OperationRef, ScopeKind, VersionRef
 from companion_v2.identity_policy.private_domain import source_ref
 from companion_v2.sources.dependencies import active_validation_batch, validation_batch
+from companion_v2.storage.versioned_records import encode_schedule_cursor
 from .calendar_access import CalendarAccess
 from .models import AgendaTarget, Schedule
 from .records import CalendarRecords
@@ -82,7 +83,8 @@ class CalendarService:
                         "reminder_context_key": None}
                 if current is None or current["state"] == "cancelled":
                     raise TaskError("calendar_closed", "event is missing or cancelled")
-                self._evidence(context, current["sources"])
+                if action != "cancel":
+                    self._evidence(context, current["sources"])
                 result = {**current, "changed_by": json.loads(encode(actor))}
                 if action == "revise":
                     fields = event_data(data)
@@ -170,12 +172,25 @@ class CalendarService:
         self.access.check(context, "calendar.read", operator=operator, at=at)
         return at
 
-    def inventory(self, context, *, after_id="", limit=30, operator=None, kinds=None, active_since=None):
+    def inventory(self, context, *, after_id="", limit=30, operator=None, kinds=None, active_since=None,
+                  include_cancelled=False, order_by="id"):
         batch = active_validation_batch(self.runtime)
         at = self._check_read_cached(context, operator, batch)
-        rows = self.records.list(context, after_id=after_id, limit=limit, kinds=kinds, active_since=active_since)
+        rows = self.records.list(
+            context,
+            after_id=after_id,
+            limit=limit,
+            kinds=kinds,
+            active_since=active_since,
+            include_cancelled=include_cancelled,
+            order_by=order_by,
+        )
         items, skipped, skipped_reasons = [], 0, {"role_mismatch": 0, "source_unavailable": 0}
         for row in rows:
+            if row.get("state") == "cancelled":
+                if include_cancelled:
+                    items.append(row)
+                continue
             try:
                 self._evidence(context, row["sources"], at=at)
                 items.append(row)
@@ -183,9 +198,47 @@ class CalendarService:
                 skipped += 1
                 reason = "role_mismatch" if error.code == "calendar_source_role_mismatch" else "source_unavailable"
                 skipped_reasons[reason] += 1
+        next_cursor = None
+        if len(rows) == limit:
+            next_cursor = encode_schedule_cursor(rows[-1]) if order_by == "schedule" else rows[-1]["id"]
         return {"items": items, "skipped": skipped,
                 "skipped_reasons": {key: count for key, count in skipped_reasons.items() if count},
-                "next_cursor": rows[-1]["id"] if len(rows) == limit else None}
+                "next_cursor": next_cursor}
+
+    @staticmethod
+    def _window_occurrences(row, start, end):
+        schedule = Schedule.restore(row["schedule"])
+        duration = timedelta(minutes=row["duration_minutes"])
+        seq = schedule.first_at_or_after(start - duration)
+        sequences = set()
+        while seq is not None and schedule.at(seq) is not None and schedule.at(seq) < end:
+            sequences.add(seq)
+            seq += 1
+            if len(sequences) > 64:
+                break
+        sequences.update(
+            int(n) for n, moved in row["exceptions"].items()
+            if moved and start - duration <= datetime.fromisoformat(moved) < end
+        )
+        matched = []
+        for sequence in sorted(sequences):
+            due = schedule.at(sequence)
+            if str(sequence) in row["exceptions"]:
+                value = row["exceptions"][str(sequence)]
+                due = datetime.fromisoformat(value) if value else None
+            if due and due < end and due + duration > start:
+                matched.append((sequence, due, duration))
+        return matched
+
+    @staticmethod
+    def _occurrence_entry(row, sequence, due, duration):
+        return {
+            "id": row["id"], "revision": row["revision"], "sequence": sequence,
+            "kind": row["kind"], "state": row["state"], "title": row["title"],
+            "detail": row.get("details", {}).get(str(sequence), row["detail"]),
+            "start": stamp(due), "end": stamp(due + duration), "presence": row["presence"],
+            "sources": row["sources"], "planning": row.get("planning"),
+        }
 
     def occurrences(self, context, *, start, end, operator=None, kinds=None, diagnostics=False):
         if not start < end or end - start > timedelta(days=31):
@@ -194,55 +247,89 @@ class CalendarService:
         batch_at = outer.at if outer is not None else self.tasks.now()
         with validation_batch(self.runtime, batch_at):
             batch = active_validation_batch(self.runtime, batch_at)
-            self._check_read_cached(context, operator, batch)
-            items, cursor, skipped, scanned, has_more = [], "", 0, 0, False
+            at = self._check_read_cached(context, operator, batch)
+            items, cursor, skipped, out_of_window_skipped, scanned, has_more = [], "", 0, 0, 0, False
             skipped_reasons = {"role_mismatch": 0, "source_unavailable": 0}
-            while scanned < 200:
-                page = self.inventory(context, after_id=cursor, limit=50, operator=operator, kinds=kinds,
-                                      active_since=start - timedelta(days=1))
-                skipped += page["skipped"]
-                for reason, count in page.get("skipped_reasons", {}).items():
-                    skipped_reasons[reason] = skipped_reasons.get(reason, 0) + count
-                for row in page["items"]:
-                    if row["state"] == "cancelled":
-                        continue
-                    schedule = Schedule.restore(row["schedule"])
-                    duration = timedelta(minutes=row["duration_minutes"])
-                    seq = schedule.first_at_or_after(start - duration)
-                    sequences = set()
-                    while seq is not None and schedule.at(seq) is not None and schedule.at(seq) < end:
-                        sequences.add(seq)
-                        seq += 1
-                        if len(sequences) > 64:
-                            break
-                    sequences.update(int(n) for n, moved in row["exceptions"].items()
-                                     if moved and start - duration <= datetime.fromisoformat(moved) < end)
-                    for sequence in sorted(sequences):
-                        due = schedule.at(sequence)
-                        if str(sequence) in row["exceptions"]:
-                            value = row["exceptions"][str(sequence)]
-                            due = datetime.fromisoformat(value) if value else None
-                        if due and due < end and due + duration > start:
-                            items.append({"id": row["id"], "revision": row["revision"], "sequence": sequence,
-                                "kind": row["kind"], "state": row["state"], "title": row["title"],
-                                "detail": row.get("details", {}).get(str(sequence), row["detail"]),
-                                "start": stamp(due), "end": stamp(due + duration), "presence": row["presence"],
-                                "sources": row["sources"], "planning": row.get("planning")})
-                scanned += 50
-                if not page["next_cursor"]:
-                    break
-                cursor = page["next_cursor"]
-                if scanned >= 200:
-                    probe = self.inventory(context, after_id=cursor, limit=1, operator=operator, kinds=kinds,
-                                           active_since=start - timedelta(days=1))
-                    skipped += probe["skipped"]
-                    for reason, count in probe.get("skipped_reasons", {}).items():
+            active_since = start - timedelta(days=1)
+            if "inventory" in self.__dict__:
+                while scanned < 200:
+                    page = self.inventory(context, after_id=cursor, limit=50, operator=operator, kinds=kinds,
+                                          active_since=active_since)
+                    skipped += page["skipped"]
+                    for reason, count in page.get("skipped_reasons", {}).items():
                         skipped_reasons[reason] = skipped_reasons.get(reason, 0) + count
-                    has_more = bool(probe["items"] or probe["skipped"])
+                    for row in page["items"]:
+                        if row["state"] == "cancelled":
+                            continue
+                        for sequence, due, duration in self._window_occurrences(row, start, end):
+                            items.append(self._occurrence_entry(row, sequence, due, duration))
+                    scanned += 50
+                    if not page["next_cursor"]:
+                        break
+                    cursor = page["next_cursor"]
+                    if scanned >= 200:
+                        probe = self.inventory(context, after_id=cursor, limit=1, operator=operator, kinds=kinds,
+                                               active_since=active_since)
+                        skipped += probe["skipped"]
+                        for reason, count in probe.get("skipped_reasons", {}).items():
+                            skipped_reasons[reason] = skipped_reasons.get(reason, 0) + count
+                        has_more = bool(probe["items"] or probe["skipped"])
+            else:
+                while scanned < 200:
+                    rows = self.records.list(
+                        context,
+                        after_id=cursor,
+                        limit=50,
+                        kinds=kinds,
+                        active_since=active_since,
+                        include_cancelled=False,
+                        order_by="schedule",
+                    )
+                    for row in rows:
+                        if row.get("state") == "cancelled":
+                            continue
+                        matched = self._window_occurrences(row, start, end)
+                        if not matched:
+                            if row.get("sources"):
+                                try:
+                                    self._evidence(context, row["sources"], at=at)
+                                except TaskError:
+                                    out_of_window_skipped += 1
+                            continue
+                        try:
+                            self._evidence(context, row["sources"], at=at)
+                        except TaskError as error:
+                            skipped += 1
+                            reason = ("role_mismatch" if error.code == "calendar_source_role_mismatch"
+                                      else "source_unavailable")
+                            skipped_reasons[reason] += 1
+                            continue
+                        for sequence, due, duration in matched:
+                            items.append(self._occurrence_entry(row, sequence, due, duration))
+                    scanned += 50
+                    if len(rows) < 50:
+                        break
+                    cursor = encode_schedule_cursor(rows[-1])
+                    if scanned >= 200:
+                        probe = self.records.list(
+                            context,
+                            after_id=cursor,
+                            limit=1,
+                            kinds=kinds,
+                            active_since=active_since,
+                            active_until=end,
+                            include_cancelled=False,
+                            order_by="schedule",
+                        )
+                        has_more = bool(probe)
             items.sort(key=lambda item: (item["start"], item["id"], item["sequence"]))
             occurrence_overflow = max(0, len(items) - 64)
-            result = {"items": items[:64], "partial": has_more or occurrence_overflow > 0 or bool(skipped),
-                      "skipped": skipped}
+            result = {
+                "items": items[:64],
+                "partial": has_more or occurrence_overflow > 0 or bool(skipped),
+                "skipped": skipped,
+                "out_of_window_skipped": out_of_window_skipped,
+            }
             if diagnostics:
                 result.update(skipped_reasons={key: count for key, count in skipped_reasons.items() if count},
                               scan_truncated=has_more, occurrences_truncated=occurrence_overflow)

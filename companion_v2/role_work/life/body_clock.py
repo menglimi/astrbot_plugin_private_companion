@@ -1,9 +1,11 @@
 """Role-owned physical sleep receipts and their derived physiological profile."""
 
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta
+import json
 import re
 
+from companion_v2.agenda.models import Schedule
 from companion_v2.execution.models import TaskError, digest, stamp
 from companion_v2.foundation.refs import ScopeKind
 from companion_v2.role_work.codec import activity_from_json
@@ -28,11 +30,18 @@ _ROLE_ACTIVITY_TABLES = frozenset({"role_activities"})
 _WORKLOAD_TABLES = frozenset({
     "role_activities",
     "role_activity_revisions",
+    "calendar_records",
     "conversation_inputs",
     "conversation_batches",
     "conversation_native_observations",
 })
 _WORKLOAD_CACHE_BUCKET_SECONDS = 60
+MAX_RESUME_EXTENSION_MINUTES = 45
+CALENDAR_WORKLOAD_PER_MINUTE = 0.06
+CALENDAR_WORKLOAD_MAX = 24.0
+GROUP_WORKLOAD_PER_TURN = 0.35
+GROUP_WORKLOAD_MAX = 18.0
+_CALENDAR_ACTIVITY_MAX_DURATION_MINUTES = 360
 
 _WAKE_ALARM_TITLE_RE = re.compile(r"^(?:设置?(?:好)?(?:起床)?闹钟|闹钟|(?:晨间|早晨|早上|定时)?起床|叫醒)")
 _NATURAL_SLEEP_OR_WAKE_RE = re.compile(r"自然醒|睡懒觉|赖床|午睡|午休|补觉|睡前|入睡|睡觉")
@@ -190,7 +199,172 @@ class RoleBodyClock:
             (cutoff, now_stamp, scope.installation_id, scope.bot_id, role_subject_id))
         inbound_count = int(row["n"] if row else 0)
         inbound_count += self._native_private_inbound_count(context, cutoff=cutoff, until=stamp(now))
-        return max(0, min(100, round(inbound_count * 1.0 + reading_minutes * 0.25)))
+        window_start = now - timedelta(hours=24)
+        calendar_minutes = self._completed_calendar_minutes(context, now, window_start=window_start)
+        calendar_score = min(CALENDAR_WORKLOAD_MAX, calendar_minutes * CALENDAR_WORKLOAD_PER_MINUTE)
+        group_turns = self._group_interaction_count(context, cutoff=cutoff, now_stamp=now_stamp)
+        group_score = min(GROUP_WORKLOAD_MAX, group_turns * GROUP_WORKLOAD_PER_TURN)
+        return max(0, min(100, round(inbound_count * 1.0 + reading_minutes * 0.25 + calendar_score + group_score)))
+
+    @staticmethod
+    def _merge_intervals(intervals):
+        if not intervals:
+            return []
+        ordered = sorted(intervals, key=lambda pair: (pair[0], pair[1]))
+        merged = [ordered[0]]
+        for start, end in ordered[1:]:
+            prev_start, prev_end = merged[-1]
+            if start <= prev_end:
+                merged[-1] = (prev_start, max(prev_end, end))
+            else:
+                merged.append((start, end))
+        return merged
+
+    @classmethod
+    def _subtract_intervals(cls, base_intervals, excluded_intervals):
+        if not base_intervals or not excluded_intervals:
+            return base_intervals
+        excluded = cls._merge_intervals(excluded_intervals)
+        remaining = []
+        for start, end in base_intervals:
+            cursor = start
+            for ex_start, ex_end in excluded:
+                if ex_end <= cursor:
+                    continue
+                if ex_start >= end:
+                    break
+                if ex_start > cursor:
+                    remaining.append((cursor, ex_start))
+                cursor = max(cursor, ex_end)
+                if cursor >= end:
+                    break
+            if cursor < end:
+                remaining.append((cursor, end))
+        return remaining
+
+    def _completed_calendar_minutes(self, context, now, *, window_start) -> float:
+        """Count non-overlapping completed awake minutes from accepted calendar activities."""
+        owner_keys = [digest(["calendar-role.v1", role_owner(context)])]
+        actor = getattr(context, "actor", None)
+        subject = getattr(actor, "subject", None) if actor is not None else None
+        if subject is not None:
+            owner_keys.append(digest([context.scope, context.role_binding.role, subject]))
+        placeholders = ", ".join("?" for _ in owner_keys)
+        try:
+            rows = self.runtime.read_all(
+                f"""SELECT record_json FROM calendar_records
+                WHERE owner_key IN ({placeholders})
+                  AND json_extract(record_json, '$.state') = 'accepted'
+                  AND json_extract(record_json, '$.kind') IN ('role_plan', 'commitment')""",
+                tuple(owner_keys),
+            )
+        except Exception:
+            return 0.0
+        intervals = []
+        for row in rows:
+            try:
+                record = json.loads(row["record_json"])
+            except (TypeError, ValueError, KeyError):
+                continue
+            if not isinstance(record, dict):
+                continue
+            planning = record.get("planning") or {}
+            # Reading corner routines are already metered via role_activities(kind='reading').
+            if isinstance(planning, dict) and planning.get("routine") == "reading":
+                continue
+            duration_minutes = record.get("duration_minutes")
+            if type(duration_minutes) is not int or not 1 <= duration_minutes <= _CALENDAR_ACTIVITY_MAX_DURATION_MINUTES:
+                continue
+            schedule = Schedule.restore(record.get("schedule"))
+            if schedule is None:
+                continue
+            duration = timedelta(minutes=duration_minutes)
+            seq = schedule.first_at_or_after(window_start - duration)
+            sequences = set()
+            while seq is not None and schedule.at(seq) is not None and schedule.at(seq) < now:
+                sequences.add(seq)
+                seq += 1
+                if len(sequences) > 32:
+                    break
+            exceptions = record.get("exceptions") or {}
+            if isinstance(exceptions, dict):
+                for raw_seq, moved in exceptions.items():
+                    if not moved:
+                        continue
+                    try:
+                        moved_at = datetime.fromisoformat(moved)
+                        if window_start - duration <= moved_at < now:
+                            sequences.add(int(raw_seq))
+                    except (TypeError, ValueError):
+                        continue
+            for sequence in sorted(sequences):
+                due = schedule.at(sequence)
+                if isinstance(exceptions, dict) and str(sequence) in exceptions:
+                    moved = exceptions[str(sequence)]
+                    try:
+                        due = datetime.fromisoformat(moved) if moved else None
+                    except (TypeError, ValueError):
+                        due = None
+                if due is None:
+                    continue
+                occ_start = due
+                occ_end = due + duration
+                if occ_end <= now and occ_end > window_start:
+                    clamped_start = max(occ_start, window_start)
+                    if clamped_start < occ_end:
+                        intervals.append((clamped_start, occ_end))
+        if not intervals:
+            return 0.0
+        merged = self._merge_intervals(intervals)
+        sleep_intervals = []
+        for ep in self.episodes(context):
+            if ep.state is State.CANCELLED:
+                continue
+            ep_end = now if ep.state is State.ACTIVE else ep.updated_at
+            if ep_end > window_start and ep.started_at < now:
+                clamped_start = max(ep.started_at, window_start)
+                clamped_end = min(ep_end, now)
+                if clamped_start < clamped_end:
+                    sleep_intervals.append((clamped_start, clamped_end))
+        awake_intervals = self._subtract_intervals(merged, sleep_intervals)
+        return sum((end - start).total_seconds() / 60.0 for start, end in awake_intervals)
+
+    def _group_interaction_count(self, context, *, cutoff, now_stamp) -> int:
+        """Count bounded group-chat interactions involving this role in the past 24h."""
+        scope = context.scope
+        role_subject_id = context.role_binding.role.subject_id
+        total = 0
+        try:
+            row = self.runtime.read_one(
+                """SELECT COUNT(*) AS n FROM conversation_inputs i
+                JOIN conversation_batches b ON b.batch_id = i.batch_id
+                WHERE b.created_at >= ? AND b.created_at <= ? AND i.withdrawn = 0
+                  AND json_extract(b.context_json, '$.role_binding.scope.kind') = 'group'
+                  AND json_extract(b.context_json, '$.role_binding.scope.installation_id') = ?
+                  AND json_extract(b.context_json, '$.role_binding.scope.bot_id') = ?
+                  AND json_extract(b.context_json, '$.role_binding.role.subject_id') = ?""",
+                (cutoff, now_stamp, scope.installation_id, scope.bot_id, role_subject_id),
+            )
+            total += int(row["n"] if row else 0)
+        except Exception:
+            pass
+        try:
+            native_row = self.runtime.read_one(
+                """SELECT COUNT(DISTINCT COALESCE(NULLIF(turn_id, ''), observation_id)) AS n
+                FROM conversation_native_observations
+                WHERE scope_kind = 'group' AND role_binding_key <> ''
+                  AND ((kind = 'input' AND delivery_state = 'input_observed')
+                       OR (kind = 'assistant' AND delivery_state IN ('output_observed', 'send_returned')))
+                  AND json_extract(role_binding_key, '$.role.subject_id') = ?
+                  AND json_extract(role_binding_key, '$.scope.bot_id') = ?
+                  AND json_extract(role_binding_key, '$.scope.installation_id') = ?
+                  AND observed_at >= ? AND observed_at <= ?""",
+                (role_subject_id, scope.bot_id, scope.installation_id, cutoff, now_stamp),
+            )
+            total += int(native_row["n"] if native_row else 0)
+        except Exception:
+            pass
+        return total
 
     def _native_private_inbound_count(self, context, *, cutoff, until):
         """Count 24h private native inputs via covering context_hash and time-range indexes."""
@@ -421,14 +595,29 @@ class RoleBodyClock:
                         or receipt.wake_until > at):
                     continue
                 remaining = receipt.target_minutes * 60 - receipt.slept_seconds
+                wake_cap = activity.started_at + timedelta(
+                    minutes=receipt.target_minutes + MAX_RESUME_EXTENSION_MINUTES
+                )
                 cleared = replace(receipt, wake_until=None)
-                if remaining <= 0:
+                if remaining <= 0 or at >= wake_cap:
+                    debt = self.profile(context, now=at, sleep_enabled=True)["sleep_debt_minutes"]
+                    low, high = sleep_quality_range(
+                        cleared.workload_score, debt,
+                        cleared.interruptions, cleared.early_interruptions,
+                    )
+                    finished_receipt = replace(cleared, quality_min=low, quality_max=high)
+                    checkpoint = (
+                        "中断后已达到本段睡眠目标"
+                        if remaining <= 0
+                        else "中断已超出本段睡眠续睡上限，自然结束本次睡眠"
+                    )
                     changed = self.life.transition_activity(activity.activity_id, owner=role_owner(context),
                         expected_revision=activity.revision, state=State.COMPLETED,
                         operation_id="sleep-finish-short-" + digest([activity.activity_id, activity.revision]),
-                        observed_at=at, checkpoint="中断后已达到本段睡眠目标", sleep=cleared)
+                        observed_at=at, checkpoint=checkpoint, sleep=finished_receipt)
                 else:
-                    work = replace(activity.work, due_at=at + timedelta(seconds=remaining))
+                    capped_due = min(at + timedelta(seconds=remaining), wake_cap)
+                    work = replace(activity.work, due_at=capped_due)
                     changed = self.life.transition_activity(activity.activity_id, owner=role_owner(context),
                         expected_revision=activity.revision, state=State.ACTIVE,
                         operation_id="sleep-resume-" + digest([activity.activity_id, activity.revision]),
@@ -458,7 +647,12 @@ class RoleBodyClock:
                 elapsed = max(0, round((at - activity.updated_at).total_seconds()))
                 total = min(172800, receipt.slept_seconds + elapsed)
                 debt = self.profile(context, now=at, sleep_enabled=True)["sleep_debt_minutes"]
+                wake_cap = activity.started_at + timedelta(
+                    minutes=receipt.target_minutes + MAX_RESUME_EXTENSION_MINUTES
+                )
                 allow = allow_oversleep(activity) if callable(allow_oversleep) else bool(allow_oversleep)
+                if activity.work.due_at >= wake_cap:
+                    allow = False
                 extension = oversleep_extension(activity, sleep_debt_minutes=debt) if allow else 0
                 if extension:
                     slept = replace(receipt, slept_seconds=total, oversleep_minutes=extension)

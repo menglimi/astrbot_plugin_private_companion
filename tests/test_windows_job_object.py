@@ -38,8 +38,6 @@ WIRED_SUBPROCESS_FILES = (
     "astrbot_host/audio/loader.py",
     "astrbot_host/files/loader.py",
     "astrbot_host/voice.py",
-    "astrbot_host/native_extensions/game/runtime.py",
-    "astrbot_host/native_extensions/game/tunnel.py",
     "astrbot_host/native_extensions/together/tunnel.py",
     "astrbot_host/native_extensions/together/speech_methods.py",
     "astrbot_host/native_extensions/live/soullink_runtime.py",

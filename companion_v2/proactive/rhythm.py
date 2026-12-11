@@ -279,17 +279,61 @@ class ContactRhythm:
         gap = low + int(sample([context.key, origin_contact_id, "burst-gap"]) * (high - low + 1))
         return min(gap, high)
 
-    def validate_burst(self, context, preferences, marker, at, *, interaction):
+    def _effective_burst_counts(self, context, at, interaction, *, exclude_contact_id: str = ""):
+        run = self._round_length(interaction)
+        unresolved = int(interaction.get("unresolved_contacts") or 0) if interaction else 0
+        excluded_ref = str(exclude_contact_id or "").strip()
+        if not excluded_ref or self.runtime is None or interaction is None:
+            return run, unresolved
+        at_stamp = stamp(at)
+        last_input_at = str(interaction.get("last_input_at") or "")
+        if unresolved > 0:
+            row_unres = self.runtime.read_one(
+                """SELECT COUNT(DISTINCT json_extract(request_json, '$.source_ref')) AS cnt
+                   FROM background_deliveries
+                   WHERE origin_key = ? AND owner = 'proactive.contact'
+                     AND state IN ('dispatched', 'accepted', 'unknown')
+                     AND dispatched_at <= ?
+                     AND COALESCE(json_extract(request_json, '$.source_ref'), '') != ?""",
+                (context.key, at_stamp, excluded_ref),
+            )
+            if row_unres is not None:
+                unresolved = min(unresolved, int(row_unres["cnt"] or 0))
+        row_self_delivered = self.runtime.read_one(
+            """SELECT 1 FROM background_deliveries
+               WHERE origin_key = ? AND owner = 'proactive.contact' AND state = 'delivered'
+                 AND delivered_at > ? AND delivered_at <= ?
+                 AND COALESCE(json_extract(request_json, '$.source_ref'), '') = ?
+               LIMIT 1""",
+            (context.key, last_input_at, at_stamp, excluded_ref),
+        )
+        if row_self_delivered is not None and run > 0:
+            # Guard against double-decrementing when ``interaction`` already excluded ``excluded_ref``.
+            row_other_delivered = self.runtime.read_one(
+                """SELECT COUNT(DISTINCT json_extract(request_json, '$.source_ref')) AS cnt
+                   FROM background_deliveries
+                   WHERE origin_key = ? AND owner = 'proactive.contact' AND state = 'delivered'
+                     AND delivered_at > ? AND delivered_at <= ?
+                     AND COALESCE(json_extract(request_json, '$.source_ref'), '') != ?""",
+                (context.key, last_input_at, at_stamp, excluded_ref),
+            )
+            if row_other_delivered is not None:
+                run = min(run, int(row_other_delivered["cnt"] or 0))
+        return run, unresolved
+
+    def validate_burst(self, context, preferences, marker, at, *, interaction, exclude_contact_id: str = ""):
         """Re-derive the sealed burst slot from its own origin contact and round."""
         expected = {"index", "limit", "gap_seconds", "opened_at", "expires_at", "origin_contact_id"}
         if not isinstance(marker, dict) or set(marker) != expected:
             return False
         limit = self.burst_limit(preferences)
-        run = self._round_length(interaction)
+        run, unresolved = self._effective_burst_counts(
+            context, at, interaction, exclude_contact_id=exclude_contact_id,
+        )
         if (limit <= 1 or preferences.reason("chat") or not 0 < marker["index"] < limit
                 or not 0 < run <= marker["index"] or marker["limit"] != limit):
             return False
-        if interaction and interaction.get("unresolved_contacts"):
+        if unresolved:
             return False
         row = self.runtime.read_one("""SELECT c.contact_id, c.created_at, c.record_json,
                 (SELECT MAX(d.delivered_at) FROM background_deliveries d

@@ -24,6 +24,11 @@ from companion_v2.diagnostics.extension_readonly import (
     unavailable_proactive_contact_status,
 )
 from companion_v2.diagnostics.readonly_status import read_p6_readonly_status
+from companion_v2.relationships.emotion_event_bridge import (
+    EMOTION_EVENT_CONTRACT_FINGERPRINT,
+    EMOTION_EVENT_SCHEMA_VERSION,
+    shared_emotion_event_bridge,
+)
 from .content_access import CONTENT_EXTENSION, content_authorization_status
 from .extension_bus import (
     CEP_PROTOCOL_VERSION,
@@ -84,6 +89,7 @@ class IntegrationRegistry:
             "product": {"id": PRODUCT_ID, "display_name": PRODUCT_DISPLAY_NAME, "version": PRODUCT_VERSION,
                         "release_channel": "integrated", "direct_replacement": False,
                         "data_policy": "V2 独立运行库；旧版资料尚未迁移。"},
+            "emotion_event_bridge": shared_emotion_event_bridge().contract_info,
             "host": host, "core": core, "extensions": extensions, "providers": providers,
             "world_providers": world_providers,
             "discovery": discovery,
@@ -508,6 +514,7 @@ class UnifiedCompanionExtensionAPI:
         capabilities_key=None,
         feature_key=None,
         is_active=None,
+        mobile_manifest=None,
     ):
         if getattr(self.controller, "_terminated", False):
             raise ValueError("extension host is stopped")
@@ -521,6 +528,7 @@ class UnifiedCompanionExtensionAPI:
             capabilities_key=capabilities_key,
             feature_key=feature_key,
             is_active=is_active,
+            mobile_manifest=mobile_manifest,
         )
 
     def unregister_gateway_extension(self, token_or_namespace):
@@ -535,6 +543,7 @@ class UnifiedCompanionExtensionAPI:
                 "capabilities_key": entry.capabilities_key,
                 "feature_key": entry.feature_key,
                 "has_ws": entry.ws_handler is not None,
+                "manifest": dict(entry.mobile_manifest),
             }
             for entry in self._extension_bus.gateway_extensions.active_extensions()
         ]
@@ -563,7 +572,7 @@ class UnifiedCompanionExtensionAPI:
             }
         return await self._extension_bus.collect_world_globe(scope=scope, role_id=role_id)
 
-    def register_mobile_game_provider(self, provider_id, provider, *, priority=50, is_active=None):
+    def register_mobile_game_provider(self, provider_id, provider, *, priority=50, is_active=None, namespace=None):
         if getattr(self.controller, "_terminated", False):
             raise ValueError("extension host is stopped")
         return self._extension_bus.register_mobile_game_provider(
@@ -571,6 +580,7 @@ class UnifiedCompanionExtensionAPI:
             provider,
             priority=priority,
             is_active=is_active,
+            namespace=namespace,
         )
 
     def unregister_mobile_game_provider(self, token_or_id):
@@ -578,6 +588,95 @@ class UnifiedCompanionExtensionAPI:
 
     def list_mobile_game_providers(self):
         return self._extension_bus.mobile_game_providers.active_providers()
+
+    def register_media_resolver(
+        self,
+        provider_id,
+        *,
+        resolve,
+        can_handle=None,
+        priority=50,
+        is_active=None,
+        timeout_seconds=20.0,
+        namespace=None,
+        description="",
+    ):
+        if getattr(self.controller, "_terminated", False):
+            raise ValueError("extension host is stopped")
+        return self._extension_bus.register_media_resolver(
+            provider_id,
+            resolve=resolve,
+            can_handle=can_handle,
+            priority=priority,
+            is_active=is_active,
+            timeout_seconds=timeout_seconds,
+            namespace=namespace,
+            description=description,
+        )
+
+    def unregister_media_resolver(self, token_or_id):
+        return self._extension_bus.unregister_media_resolver(token_or_id)
+
+    def list_media_resolvers(self):
+        return [entry.provider_id for entry in self._extension_bus.media_resolvers.active_providers()]
+
+    def register_mobile_action(
+        self,
+        namespace: str,
+        action: str,
+        *,
+        handler,
+        description: str = "",
+        timeout_seconds: float = 15.0,
+        is_active=None,
+    ):
+        if getattr(self.controller, "_terminated", False):
+            raise ValueError("extension host is stopped")
+        return self._extension_bus.register_mobile_action(
+            namespace,
+            action,
+            handler=handler,
+            description=description,
+            timeout_seconds=timeout_seconds,
+            is_active=is_active,
+        )
+
+    def unregister_mobile_action(self, token_or_key: str) -> bool:
+        return self._extension_bus.unregister_mobile_action(token_or_key)
+
+    def list_mobile_actions(self, namespace: str | None = None):
+        return [
+            {"namespace": entry.namespace, "action": entry.action, "description": entry.description}
+            for entry in self._extension_bus.mobile_actions.active_actions(namespace)
+        ]
+
+    def mobile_extension_catalog(self) -> dict[str, Any]:
+        if getattr(self.controller, "_terminated", False):
+            return {
+                "cep_version": self._extension_bus.protocol_version,
+                "gateway_extensions": [],
+                "actions": {},
+                "media_resolvers": [],
+                "game_providers": [],
+            }
+        return self._extension_bus.mobile_extension_catalog()
+
+    def push_mobile_event(self, user_id: str, namespace: str, event_type: str, data: dict[str, Any]) -> int:
+        """Allow an active CEP extension (gateway/action/media/game) to push a namespaced realtime event to mobile /events/ws."""
+        if getattr(self.controller, "_terminated", False):
+            return 0
+        ns = str(namespace or "").strip().lower()
+        ev = str(event_type or "").strip().lower()
+        if not ns or not ev or not isinstance(data, dict):
+            return 0
+        if not self._extension_bus.has_active_namespace(ns):
+            return 0
+        native_ext = getattr(self.controller, "native_extensions", None)
+        reality = native_ext.active_service("reality") if native_ext is not None and callable(getattr(native_ext, "active_service", None)) else None
+        broadcaster = getattr(reality, "_mobile_broadcast_event", None) if reality is not None else None
+        if not callable(broadcaster):
+            return 0
+        return int(broadcaster(user_id, f"ext.{ns}.{ev}", dict(data)))
 
     def close_extensions(self):
         self._extension_bus.close()
@@ -1079,6 +1178,11 @@ class UnifiedCompanionExtensionAPI:
             "camera_authorized": camera_authorized,
         }
 
+    def companion_v2_external_game_available(self) -> bool:
+        if getattr(self.controller, "_terminated", False):
+            return False
+        return self._mobile_game.available()
+
     def companion_v2_mobile_game_status(self, session_token):
         return self._mobile_game.status(session_token)
 
@@ -1181,9 +1285,24 @@ class UnifiedCompanionExtensionAPI:
         return self.turn_semantics_bus().subscribe(callback, subscriber_id=subscriber_id)
 
     def capabilities(self):
-        return {"api_version": self.api_version, "product_id": PRODUCT_ID,
-                "implemented_domains": [item["id"] for item in CORE_COMPONENTS],
-                "lifecycle_state": "stopped" if getattr(self.controller, "_terminated", False) else "ready"}
+        return {
+            "api_version": self.api_version,
+            "product_id": PRODUCT_ID,
+            "implemented_domains": [item["id"] for item in CORE_COMPONENTS],
+            "lifecycle_state": "stopped" if getattr(self.controller, "_terminated", False) else "ready",
+            "cep_protocol_version": self._extension_bus.protocol_version,
+            "cep_primitives": [
+                "context_providers",
+                "event_bus",
+                "gateway_extensions",
+                "ui_cards",
+                "mobile_game_providers",
+                "media_resolvers",
+                "mobile_actions",
+                "mobile_extension_catalog",
+                "mobile_event_push",
+            ],
+        }
 
     @staticmethod
     def _is_private_context(cand: Any) -> bool:

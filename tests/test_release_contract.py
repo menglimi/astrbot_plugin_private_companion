@@ -98,7 +98,7 @@ class ReleaseVersionContractTests(unittest.TestCase):
         baseline = json.loads((ROOT / NATIVE_CAPABILITY_BASELINE).read_text(encoding="utf-8"))
         hashes = native_artifact_hashes(native_artifact_source_files(ROOT))
         self.assertEqual(set(hashes),
-                         {"content", "game", "image", "live", "reality", "screen", "together"})
+                         {"content", "image", "live", "reality", "screen", "together"})
         self.assertEqual(baseline["artifact_hashes"], hashes)
         # The 7.0.7 baseline kept the pre-release image hash; keep the image explicit.
         self.assertEqual(baseline["artifact_hashes"]["image"], hashes["image"])

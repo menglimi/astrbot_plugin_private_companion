@@ -110,9 +110,18 @@ def requested_voice_language(input_text, *, turn_intent_bundle=None):
 
 
 def voice_policy_for_turn(policy, input_text, *, turn_intent_bundle=None):
-    """Apply an explicit request to this turn's copy of the saved voice policy."""
+    """Apply an explicit request to this turn's copy of the saved voice policy.
+
+    In ``model_tag`` mode the speaking LLM directly sees the user's current
+    utterance and honors temporary language switches via static rules and
+    ``<pc_tts lang="...">`` attributes, so Laya 4B ``voice_lang`` guesses must
+    never override ``policy.language`` or inject contradictory turn-tail notes.
+    Non-tag ``plain`` mode retains backward-compatible turn-level overrides.
+    """
     if policy is None:
         return None
+    if getattr(policy, "uses_model_tags", False):
+        return policy
     language = requested_voice_language(input_text, turn_intent_bundle=turn_intent_bundle)
     return replace(policy, language=language) if language and language != policy.language else policy
 
@@ -132,11 +141,15 @@ def detected_speech_language(text):
         return explicit
     if not isinstance(text, str) or not text.strip():
         return ""
-    if _KANA.search(text):
+    # Strip bracketed/angle performance control markup before script detection so
+    # Japanese/English direction cues like ``[落ち着いた声で]`` never misclassify
+    # Chinese speech as Japanese.
+    spoken = visible_speech(text).strip() or text
+    if _KANA.search(spoken):
         return "ja"
-    if _HAN.search(text):
+    if _HAN.search(spoken):
         return "zh"
-    if len(_LATIN.findall(text)) >= 2:
+    if len(_LATIN.findall(spoken)) >= 2:
         return "en"
     return ""
 
@@ -439,10 +452,14 @@ class VoiceReplyPolicy:
         # actual turn, so it can honour any wording of a direct request without the
         # host keeping a phrase list; the host only verifies what was written.
         default_label = {"zh": "中文", "ja": "日语", "en": "英语"}[self.language]
-        prompt += (f"本轮默认朗读语种是{default_label}；如果用户在本轮明确要求换一种语种"
-                   "（例如「用中文说」「用日语唱」），按用户要求的语种写语音标签，不要沿用默认语种；"
-                   "用户要求中文时标签内直接写中文，不再另附译文。"
-                   "当语音标签内是纯汉字日语（如“大丈夫”“無理”）等易混淆语种短句时，可在标签上附可选属性 lang=\"ja\"/\"en\"/\"zh\"（如 <pc_tts lang=\"ja\">大丈夫</pc_tts>）帮助准确选声线。")
+        prompt += (
+            f"本轮默认朗读语种是{default_label}；"
+            "仅当用户本轮原话明确要求改用其他语种开口（如「用中文说」「用英文念」「用日语唱」）时，"
+            "才按用户要求的语种书写语音标签并附上 lang=\"zh\"/\"en\"/\"ja\"（如 <pc_tts lang=\"zh\">…</pc_tts>）；"
+            "用户要求说中文时标签内直接写中文，不再另附译文。"
+            f"若用户只是点歌、聊起歌曲或某种外语，或随口问起刚才为何说了某种语种，一律维持默认朗读语种（{default_label}）。"
+            "遇到纯汉字日语（如“大丈夫”“無理”）等字面易混的短句，也可附上 lang=\"ja\" 等属性以便准确匹配声线。"
+        )
         # A claim is not a performance: the voice layer only reads what the model
         # wrote, so "已经给你唱完啦" with no lyrics produces a plain reading. Ask
         # for the lyrics (or an honest refusal) instead of a false claim.
