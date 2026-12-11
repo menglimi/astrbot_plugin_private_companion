@@ -100,7 +100,7 @@
 @media(max-width:760px){
   .decision-tabs{display:grid;grid-template-columns:minmax(0,1fr);gap:var(--sp-1);overflow:visible}
   .decision-tab-list{min-width:0;flex-wrap:nowrap;overflow-x:auto;overflow-y:hidden;padding:var(--sp-1) 1px;scrollbar-width:thin}
-  .decision-tab{flex:none;padding-inline:var(--sp-2)}
+  .decision-tab{flex:none;min-height:44px;padding-inline:var(--sp-3)}
   .decision-current{position:static;justify-self:end;max-width:100%;margin:0;white-space:normal;text-align:right}
   .decision-stats,.decision-stats-four,.decision-stats-three{grid-template-columns:repeat(2,minmax(0,1fr))}
   .decision-stat{min-height:84px;padding:var(--sp-3)}
@@ -145,7 +145,7 @@
 .guard-settings :is(input:not([type=checkbox]),select,textarea):focus-visible,
 .guard-json:focus-visible{outline:none;border-color:var(--t-accent);box-shadow:var(--focus-ring)}
 .guard-settings textarea,.guard-json{min-height:76px;resize:vertical;line-height:1.65}
-.guard-directory{border:1px solid var(--t-line);border-radius:var(--r-sm);background:var(--t-surface);overflow-x:auto;scrollbar-width:thin}
+.guard-directory{border:1px solid var(--t-line);border-radius:var(--r-sm);background:linear-gradient(to right,var(--t-surface) 30%,transparent) left center / 24px 100% no-repeat local,linear-gradient(to left,var(--t-surface) 30%,transparent) right center / 24px 100% no-repeat local,radial-gradient(farthest-side at 0 50%,color-mix(in srgb,var(--t-text) 12%,transparent),transparent) left center / 12px 100% no-repeat scroll,radial-gradient(farthest-side at 100% 50%,color-mix(in srgb,var(--t-text) 12%,transparent),transparent) right center / 12px 100% no-repeat scroll;background-color:var(--t-surface);overflow-x:auto;-webkit-overflow-scrolling:touch;scrollbar-width:thin}
 .guard-heading{display:flex;justify-content:space-between;align-items:center;gap:var(--sp-2);padding:var(--sp-3);color:var(--t-text-faint);font-size:var(--fs-tiny)}
 .guard-heading h3{margin:0;color:var(--t-text-strong);font-size:var(--fs-lead)}
 .guard-table{width:100%;min-width:540px;border-collapse:collapse;font-size:var(--fs-tiny)}
@@ -174,3 +174,9 @@
 #homeShell[data-away="true"]:has(.stage-region[data-role-card-collapsed="true"]) .decision-page :is(.decision-overview-section,.decision-chain,.decision-shortcuts,.decision-editors .wb-group,.guard-panel,.decision-domain-link){scroll-margin-bottom:calc(var(--shell-pip-avoid-h,calc(var(--sp-8) + var(--sp-1))) + var(--sp-6))}
 #homeShell[data-away="true"]:has(.stage-region[data-role-card-docked="true"]) .decision-page{padding-bottom:var(--sp-6);scroll-padding-bottom:var(--sp-6)}
 .decision-empty-row{color:var(--t-text-faint);text-align:center}
+@media(max-width:760px),(pointer:coarse){
+  .guard-settings label.guard-check,
+  .guard-signal-params input,
+  .guard-settings :is(input:not([type=checkbox]),select),
+  .guard-actions .button{min-height:44px}
+}

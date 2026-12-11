@@ -459,6 +459,17 @@
   --t-line-strong:var(--t-line-firm);
   --t-ink:var(--t-text);
   --t-muted:var(--t-text-faint);
+  /* 统一层级阶梯：保证 Toast 永远高于引导/弹层/抽屉/弹窗/吸底保存条与顶部导航，
+     消除各页面零散硬编码 z-index: 75–100 把 #toast 盖住的问题。 */
+  --z-sticky-header:10;
+  --z-sticky-savebar:20;
+  --z-nav:25;
+  --z-floating-pip:30;
+  --z-drawer:40;
+  --z-modal:50;
+  --z-popover:60;
+  --z-tour:65;
+  --z-toast:70;
 }
 /* 暗色主题下 --t-text 是浅色，若直接混入 --scrim 会把模态遮罩洗成灰白雾面；
    改由深色画布色派生，确保暗色弹层遮罩真正压暗背景。 */

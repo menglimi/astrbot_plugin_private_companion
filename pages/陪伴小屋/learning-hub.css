@@ -167,6 +167,15 @@
 @container learning-hub (max-width:1160px){
   .lh-track-axis{display:none}
 }
+@media(max-width:760px),(pointer:coarse){
+  .lh-track-axis{display:flex;flex-wrap:nowrap;overflow-x:auto;gap:var(--sp-3);padding:var(--sp-2) var(--sp-1);scrollbar-width:none;-webkit-overflow-scrolling:touch}
+  .lh-track-axis::-webkit-scrollbar{display:none}
+  .lh-track-axis:before{display:none}
+  .lh-track-axis>span{flex:0 0 auto;flex-direction:row;padding:var(--sp-1) var(--sp-2);border:1px solid var(--t-line);border-radius:var(--r-sm);background:var(--t-surface-soft);white-space:nowrap}
+  .lh-growth-actions button,
+  .lh-review-confirm button,
+  .learning-hub-tab{min-height:44px;padding:var(--sp-2) var(--sp-3)}
+}
 @media(max-width:1080px){
   .lh-kpis,.sr-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}
   .lh-overview-lanes{gap:var(--sp-1)}

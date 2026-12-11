@@ -165,11 +165,11 @@ body.state-connected{min-width:320px}
 .state-phase-editor .state-phase-fields{grid-template-columns:repeat(2,minmax(0,1fr));margin:0 0 var(--sp-3)}
 .state-phase-editor>label{margin-top:var(--sp-2)}
 @media(max-width:650px){.state-maintenance-summary{grid-template-columns:minmax(0,1fr)}.state-phase-fields{grid-template-columns:repeat(2,minmax(0,1fr))}}
-@media(max-width:650px){.state-maintenance-heading{align-items:flex-start;flex-direction:column;gap:var(--sp-2)}.state-scope-legend{justify-content:flex-start}.state-setting-row{grid-template-columns:30px minmax(0,1fr);gap:var(--sp-2);padding:var(--sp-3) 2px}.state-setting-index{width:27px;height:27px}.state-setting-action{grid-column:2;justify-self:start;min-height:36px}.state-cycle-view-tabs{gap:var(--sp-1)}.state-cycle-view-tab{min-height:46px;padding:var(--sp-2)}.state-cycle-view-tab small{display:none}.state-phase-tabs{grid-template-columns:repeat(3,minmax(0,1fr));gap:var(--sp-1)}.state-phase-tab{min-height:51px;padding:var(--sp-1)}.state-cycle-duration-overview{grid-template-columns:minmax(0,1fr);gap:var(--sp-1)}}
+@media(max-width:650px){.state-maintenance-heading{align-items:flex-start;flex-direction:column;gap:var(--sp-2)}.state-scope-legend{justify-content:flex-start}.state-setting-row{grid-template-columns:30px minmax(0,1fr);gap:var(--sp-2);padding:var(--sp-3) 2px}.state-setting-index{width:27px;height:27px}.state-setting-action{grid-column:2;justify-self:start;min-height:44px}.state-cycle-view-tabs{gap:var(--sp-1)}.state-cycle-view-tab{min-height:46px;padding:var(--sp-2)}.state-cycle-view-tab small{display:none}.state-phase-tabs{grid-template-columns:repeat(3,minmax(0,1fr));gap:var(--sp-1)}.state-phase-tab{min-height:51px;padding:var(--sp-1)}.state-cycle-duration-overview{grid-template-columns:minmax(0,1fr);gap:var(--sp-1)}}
 @media(prefers-reduced-motion:reduce){.state-setting-row,.state-setting-action,.state-phase-tab,.state-cycle-view-tab,.state-cycle-meter span{transition:none}.state-cycle-view-panel{animation:none}}
 @media(max-width:650px){.state-edit-panel{padding:var(--sp-4)}.state-edit-fields{grid-template-columns:minmax(0,1fr)}.state-plan-list li{align-items:flex-start;flex-wrap:wrap}.state-edit-panel button{min-height:44px}}
 @media(max-width:850px){.state-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}}
-@media(max-width:650px){.state-page-actions{width:100%;justify-content:flex-end}.state-page-actions .memory-button{min-height:40px}.state-page-heading{align-items:flex-start;flex-wrap:wrap}.state-page-heading .memory-button{min-height:44px}.state-page-heading h2{font-size:var(--fs-head)}.state-metrics{grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--sp-2)}.state-metric{padding:var(--sp-3);min-height:104px}.state-metric>strong{font-size:var(--fs-lead)}.state-schedule,.state-conditions{padding:var(--sp-4)}.state-schedule dl{grid-template-columns:minmax(0,1fr);gap:var(--sp-3)}.state-conditions li{grid-template-columns:minmax(0,1fr);gap:3px}.state-conditions li small{margin-top:2px}}
+@media(max-width:650px){.state-page-actions{width:100%;justify-content:flex-end}.state-page-actions .memory-button{min-height:44px}.state-page-heading{align-items:flex-start;flex-wrap:wrap}.state-page-heading .memory-button{min-height:44px}.state-page-heading h2{font-size:var(--fs-head)}.state-metrics{grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--sp-2)}.state-metric{padding:var(--sp-3);min-height:104px}.state-metric>strong{font-size:var(--fs-lead)}.state-schedule,.state-conditions{padding:var(--sp-4)}.state-schedule dl{grid-template-columns:minmax(0,1fr);gap:var(--sp-3)}.state-conditions li{grid-template-columns:minmax(0,1fr);gap:3px}.state-conditions li small{margin-top:2px}}
 @media(prefers-reduced-motion:reduce){#roleStateWorkspace *{scroll-behavior:auto;animation:none;transition:none}}
 @media(max-width:650px){.state-presentation .state-receipts li{grid-template-columns:minmax(0,1fr)}.state-receipt-reference summary{min-height:44px;padding:var(--sp-2) 0}}
 @media(max-width:650px){.state-calendar-fields{grid-template-columns:minmax(0,1fr)}.state-calendar-actions{justify-content:flex-start}.state-calendar-actions .memory-button{min-height:44px}}
@@ -448,10 +448,11 @@ body.state-connected{min-width:320px}
   .state-conditions-inline li{grid-template-columns:minmax(0,1fr);gap:2px}
   .state-workbench{padding-top:var(--sp-4)}
   .state-config-head h3{font-size:var(--fs-head)}
-  .state-config-tabs{gap:var(--sp-1);margin-bottom:var(--sp-3)}
-  .state-config-tab{grid-template-columns:minmax(0,1fr);min-height:50px;padding:var(--sp-2) var(--sp-2);text-align:center}
-  .state-config-tab>span{font-size:var(--fs-tiny)}
-  .state-config-tab small,.state-config-tab i{display:none}
+  .state-config-tabs{grid-template-columns:minmax(0,1fr);gap:var(--sp-2);margin-bottom:var(--sp-3)}
+  .state-config-tab{grid-template-columns:minmax(0,1fr) auto;min-height:52px;padding:var(--sp-2) var(--sp-3);text-align:left}
+  .state-config-tab>span{font-size:var(--fs-body)}
+  .state-config-tab small{display:block}
+  .state-config-tab i{display:block}
   .state-config-panel-head{padding-bottom:var(--sp-2)}
   .state-config-content .state-edit-panel,.state-config-content .state-schedule,.state-config-content-presentation .state-presentation,.state-config-content-schedule .state-calendar-section{padding:var(--sp-3)}
 }
@@ -716,4 +717,16 @@ body.state-connected{min-width:320px}
   color: var(--t-text-soft);
   margin: var(--sp-2) 0;
   overflow-wrap: anywhere;
+}
+@media (max-width:760px), (pointer:coarse) {
+  .state-annual-add,
+  .state-annual-addrow,
+  .state-checklist label,
+  .state-feature-content-planning .state-edit-actions .memory-button {
+    min-height:44px;
+  }
+  .state-annual-remove {
+    width:44px;
+    height:44px;
+  }
 }

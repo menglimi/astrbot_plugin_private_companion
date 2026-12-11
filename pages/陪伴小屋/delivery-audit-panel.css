@@ -238,10 +238,22 @@
 .audit-table-wrap {
   border-radius: var(--r-md);
   border: 1px solid var(--t-line);
-  background: var(--t-surface);
+  background:
+    linear-gradient(to right, var(--t-surface) 30%, transparent) left center / 24px 100% no-repeat local,
+    linear-gradient(to left, var(--t-surface) 30%, transparent) right center / 24px 100% no-repeat local,
+    radial-gradient(farthest-side at 0 50%, color-mix(in srgb, var(--t-text) 12%, transparent), transparent) left center / 12px 100% no-repeat scroll,
+    radial-gradient(farthest-side at 100% 50%, color-mix(in srgb, var(--t-text) 12%, transparent), transparent) right center / 12px 100% no-repeat scroll;
+  background-color: var(--t-surface);
   overflow-x: auto;
   -webkit-overflow-scrolling: touch;
   max-width: 100%;
+}
+@media (max-width: 760px), (pointer: coarse) {
+  .audit-btn,
+  .audit-field select,
+  .audit-field input {
+    min-height: 44px;
+  }
 }
 
 .audit-table {

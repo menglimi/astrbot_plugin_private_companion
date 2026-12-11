@@ -629,9 +629,9 @@
 .preset-undo-floating {
   position: fixed;
   left: 50%;
-  bottom: var(--sp-4);
+  bottom: calc(var(--sp-4) + env(safe-area-inset-bottom, 0px));
   transform: translateX(-50%);
-  z-index: 48;
+  z-index: var(--z-drawer, 40);
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -686,6 +686,12 @@
 .preset-undo-dismiss:hover {
   background: var(--t-surface-soft);
   color: var(--t-text-strong);
+}
+@media (max-width: 760px), (pointer: coarse) {
+  .preset-undo-dismiss {
+    width: 44px;
+    height: 44px;
+  }
 }
 
 .preset-undo-dismiss:focus-visible {

@@ -157,8 +157,8 @@
 .laya-hub-dirty-actions{display:flex;align-items:center;gap:var(--sp-2)}
 
 /* 轻量预设确认弹窗 */
-.laya-hub-modal-backdrop{position:fixed;inset:0;z-index:90;display:grid;place-items:center;padding:var(--sp-4);background:var(--scrim);backdrop-filter:blur(4px);animation:laya-fade-in var(--dur-fast) ease both}
-.laya-hub-modal-card{display:grid;gap:var(--sp-3);width:min(540px,100%);max-height:min(84vh,640px);overflow:auto;padding:var(--sp-4) var(--sp-5);border:1px solid var(--t-line-firm);border-radius:var(--r-lg);background:var(--t-surface-raised);box-shadow:var(--t-shadow-lift)}
+.laya-hub-modal-backdrop{position:fixed;inset:0;z-index:var(--z-modal,50);display:grid;place-items:center;padding:var(--sp-4);background:var(--scrim);backdrop-filter:blur(4px);animation:laya-fade-in var(--dur-fast) ease both}
+.laya-hub-modal-card{display:grid;gap:var(--sp-3);width:min(540px,100%);max-height:min(84dvh,640px);overflow:auto;padding:var(--sp-4) var(--sp-5);border:1px solid var(--t-line-firm);border-radius:var(--r-lg);background:var(--t-surface-raised);box-shadow:var(--t-shadow-lift)}
 .laya-hub-modal-head{display:flex;align-items:flex-start;justify-content:space-between;gap:var(--sp-3)}
 .laya-hub-modal-head h3{margin:var(--sp-1) 0 0;color:var(--t-text-strong);font-size:var(--fs-lead);font-weight:650}
 .laya-hub-modal-summary{margin:0;padding:var(--sp-2) var(--sp-3);border:1px solid color-mix(in srgb,var(--t-accent) 28%,var(--t-line));border-radius:var(--r-sm);background:var(--t-accent-quiet);color:var(--t-accent-ink);font-size:var(--fs-tiny);font-weight:650}
@@ -175,7 +175,7 @@
 .laya-hub-icon-close svg{width:15px;height:15px}
 
 /* 试测一句话侧滑沙盒抽屉 */
-.laya-hub-drawer-backdrop{position:fixed;inset:0;z-index:95;display:flex;justify-content:flex-end;background:var(--scrim);backdrop-filter:blur(4px);animation:laya-fade-in var(--dur-fast) ease both}
+.laya-hub-drawer-backdrop{position:fixed;inset:0;z-index:var(--z-drawer,40);display:flex;justify-content:flex-end;background:var(--scrim);backdrop-filter:blur(4px);animation:laya-fade-in var(--dur-fast) ease both}
 .laya-hub-drawer{display:flex;flex-direction:column;width:min(520px,100vw);height:100%;max-height:100dvh;border-left:1px solid var(--t-line-firm);background:var(--t-surface-raised);box-shadow:var(--t-shadow-lift);animation:laya-slide-in var(--dur) cubic-bezier(.22,1,.36,1) both}
 .laya-hub-drawer-head{display:flex;align-items:flex-start;justify-content:space-between;gap:var(--sp-3);padding:var(--sp-4) var(--sp-5);border-bottom:1px solid var(--t-line);background:var(--t-surface)}
 .laya-hub-drawer-head h3{margin:var(--sp-1) 0 0;color:var(--t-text-strong);font-size:var(--fs-title);font-weight:650}
@@ -255,13 +255,14 @@
 }
 @media (max-width:760px){
   .laya-hub-hero-actions{width:100%;justify-content:flex-start}
-  .laya-hub-hero-actions .button{min-height:36px}
-  .laya-hub-seg-btn{min-height:36px}
-  .laya-hub-origin-link{min-height:32px;padding:var(--sp-1) var(--sp-2)}
-  .laya-hub-parent-warn{min-height:30px;padding:var(--sp-1) var(--sp-2)}
-  .laya-hub-jump-btn{min-height:34px;padding:var(--sp-1) var(--sp-2)}
-  .laya-sandbox-chip{min-height:34px}
-  #homeShell[data-away="true"] .laya-hub-dirty-bar{bottom:calc(var(--shell-pip-avoid-h, 0px) + var(--sp-2))}
+  .laya-hub-hero-actions .button{min-height:44px}
+  .laya-hub-seg-btn{min-height:44px}
+  .laya-hub-origin-link{min-height:44px;padding:var(--sp-1) var(--sp-2)}
+  .laya-hub-parent-warn{min-height:44px;padding:var(--sp-1) var(--sp-2)}
+  .laya-hub-jump-btn{min-height:44px;padding:var(--sp-1) var(--sp-2)}
+  .laya-sandbox-chip{min-height:44px}
+  .laya-hub-icon-close{width:44px;height:44px}
+  #homeShell[data-away="true"] .laya-hub-dirty-bar{bottom:calc(var(--shell-pip-avoid-h, 0px) + env(safe-area-inset-bottom, 0px) + var(--sp-2))}
 }
 @media (max-width:680px){
   .laya-hub-hero,.laya-hub-group,.laya-hub-modal-card{padding:var(--sp-3)}
