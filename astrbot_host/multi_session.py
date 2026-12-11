@@ -754,6 +754,9 @@ class MultiHostSession:
         from companion_v2.relationships.account_link_delivery import PrivateAccountDelivery
         self.application.outbound.private_account_router = PrivateAccountDelivery(
             self.application, self._linked_private_context, available=self._linked_private_available)
+        self.application.contact_schedule.bind_linked_planning_peers(
+            self.application.outbound.private_account_router.planning_peers,
+        )
         if hasattr(self.application, "contact_schedule"):
             self.application.contact_schedule.bind_health_source(self.huawei_health)
             def _has_extension_proactive_providers():

@@ -157,6 +157,7 @@ class ContactSchedule:
         self.relationship_events = RelationshipContactEvents(contacts, messages)
         self._diagnostics_cleaned_at = None
         self._connection_available = None
+        self._linked_planning_peers = None
         self._extension_proactive_poller = None
         self._extension_proactive_has_providers = None
         self._extension_proactive_signals = []
@@ -164,6 +165,9 @@ class ContactSchedule:
     def bind_connection_gate(self, available):
         """Pause outbound planning for unavailable accounts without retiring a window."""
         self._connection_available = available
+
+    def bind_linked_planning_peers(self, resolve):
+        self._linked_planning_peers = resolve
 
     def bind_extension_proactive_poller(self, poller, *, has_providers=None):
         """Attach an optional zero-overhead proactive signal poller for external extensions."""
@@ -2476,6 +2480,20 @@ class ContactSchedule:
                 return None
             return self.reminder_events.plan_row(row["reminder_voice_row"], now, schedule=self)
         context = self._row_context(row)
+        if self._linked_planning_peers is not None:
+            from companion_v2.conversation.native_turns import foreground_busy
+
+            for peer in self._linked_planning_peers(context, at=now):
+                if foreground_busy(self.runtime, peer, at=now):
+                    self._note_window(
+                        context, row, now, "conversation", "skipped", "linked_account_foreground_in_flight",
+                    )
+                    return None
+                if peer.key in self._workers or self.contacts.has_inflight_contact(peer, now) is not None:
+                    self._note_window(
+                        context, row, now, "rhythm", "skipped", "linked_account_contact_in_flight",
+                    )
+                    return None
         if isinstance(row, dict) and row.get("role_event_only"):
             return self._plan_role_event(context, now, preference_cache=preference_cache)
         if self._peek(row, now, context=context, preference_cache=preference_cache):
