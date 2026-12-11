@@ -446,8 +446,10 @@ class NewsContactEvents:
         source = {"ready": port is not None, "assembled": port is not None,
                   "kind": source_error.kind if source_error is not None else getattr(port, "kind", ""),
                   "label": getattr(port, "source_label", "")}
-        if source_error is not None and source_error.kind == "bilibili":
-            source["label"] = "B 站动态"
+        if source_error is not None:
+            source["label"] = {"bilibili": "B 站动态", "rss": "RSS 订阅", "json": "HTTPS JSON"}.get(
+                source_error.kind, "资讯源",
+            )
         key = "proactive.news.status:" + context.key
         row = (self.runtime.read_one("SELECT value FROM runtime_metadata WHERE key = ?", (key,))
                if source_error is None else None)
