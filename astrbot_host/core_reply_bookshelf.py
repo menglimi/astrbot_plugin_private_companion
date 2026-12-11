@@ -135,7 +135,8 @@ async def execute_core_bookshelf(session, wrapper, call_id, action, arguments):
         return {"state": "succeeded", "effect": "committed", "operation_id": operation_id,
                 "reading_state": "started", "title": _title(saved)}
 
-    result = await asyncio.to_thread(executor_for(app).local, session, call_id, action, arguments, start)
-    if saved is not None:
-        life.launch(saved.activity_id, lambda: life._read(saved))
-    return result
+    def commit():
+        receipt = executor_for(app).local(session, call_id, action, arguments, start)
+        return receipt, saved
+
+    return await life.commit_reading_start(arguments["activity_id"], commit)

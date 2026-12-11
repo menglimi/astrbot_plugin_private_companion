@@ -1,6 +1,7 @@
 """Role routines driven by the host wake loop, with durable activity intent."""
 
 import asyncio
+from collections import Counter
 from dataclasses import replace
 from datetime import date, datetime, time, timedelta
 import json
@@ -75,6 +76,7 @@ class RoleLifeRuntime:
         self._revision = None
         self._effective_tz_key = None
         self._workers, self.results = {}, {}
+        self._reading_starts: Counter[str] = Counter()
         self._wake_retry_attempts: dict[str, int] = {}
         self._wake_retry_after: dict[str, datetime] = {}
         self._dreams = set()
@@ -820,6 +822,29 @@ class RoleLifeRuntime:
         self.launch(identifier, lambda: self._read(saved, window=window))
         return saved
 
+    async def commit_reading_start(self, identifier, command):
+        """Keep the reading owned from the start of the transaction through worker launch."""
+        self._reading_starts[identifier] += 1
+        work = asyncio.create_task(self.app._run_in_thread(command))
+
+        def finish(done):
+            try:
+                if not done.cancelled() and done.exception() is None:
+                    _, activity = done.result()
+                    if activity is not None:
+                        self.launch(identifier, lambda: self._read(activity))
+            finally:
+                self._reading_starts[identifier] -= 1
+                if not self._reading_starts[identifier]:
+                    del self._reading_starts[identifier]
+
+        work.add_done_callback(finish)
+        receipt, _ = await asyncio.shield(work)
+        return receipt
+
+    def reading_in_flight(self, identifier):
+        return identifier in self._reading_starts or identifier in self._workers
+
     def prepare_reading(self, identifier, *, expected_revision, request_id, window=None):
         """Validate and persist the active span before starting its background worker."""
         self.authorize()
@@ -1063,7 +1088,7 @@ class RoleLifeRuntime:
             active_records = self.active_activities()
             for a in active_records:
                 if (a.work.kind == "reading" and a.state is State.ACTIVE
-                        and a.activity_id not in self._workers):
+                        and not self.reading_in_flight(a.activity_id)):
                     # A restart has no in-memory reading call. Never turn elapsed time into a completion.
                     self.app.role_life.transition_activity(a.activity_id, owner=self.owner, expected_revision=a.revision,
                         state=State.PAUSED, operation_id="recover-reading-" + digest([a.activity_id, a.revision]),

@@ -787,6 +787,7 @@ def _scan_life_routine_sync(
                 activity.work.kind == "reading"
                 and activity.state is LifeState.ACTIVE
                 and activity.activity_id not in active_workers
+                and not routine.reading_in_flight(activity.activity_id)
             ):
                 routine.app.role_life.transition_activity(
                     activity.activity_id,
