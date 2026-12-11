@@ -814,6 +814,14 @@ class RoleLifeRuntime:
                 AND state IN ('reserved','dispatched','unknown')""", (task_id,)) is not None)
 
     def start_reading(self, identifier, *, expected_revision, request_id, window=None):
+        with self.runtime.transaction():
+            saved = self.prepare_reading(identifier, expected_revision=expected_revision,
+                                         request_id=request_id, window=window)
+        self.launch(identifier, lambda: self._read(saved, window=window))
+        return saved
+
+    def prepare_reading(self, identifier, *, expected_revision, request_id, window=None):
+        """Validate and persist the active span before starting its background worker."""
         self.authorize()
         if window is not None:
             require_window(self.app.calendar, self.context, window, self.app.now())
@@ -831,11 +839,9 @@ class RoleLifeRuntime:
         if record.content_hash != a.work.content_hash or digest(record.payload) != a.work.content_hash:
             raise TaskError("reading_source_changed", "reading must retain its original text")
         work = replace(a.work, request_id=request_id)
-        saved = self.app.role_life.transition_activity(identifier, owner=self.owner, expected_revision=expected_revision,
+        return self.app.role_life.transition_activity(identifier, owner=self.owner, expected_revision=expected_revision,
             state=State.ACTIVE, operation_id="read-start-" + digest([self.context.key, request_id]),
             observed_at=self.app.now(), work=work, checkpoint="正在阅读实际提供的片段")
-        self.launch(identifier, lambda: self._read(saved, window=window))
-        return saved
 
     async def _read(self, activity, *, window=None):
         result = None

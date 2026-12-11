@@ -2432,6 +2432,7 @@ class MultiHostSession:
                 if self._is_recall_silenced(context, captured.event_id, captured.principal.native_account_id):
                     raise TaskError("message_withdrawn", "the trigger message was withdrawn before admission")
                 source_future = None
+                maintenance_future = None
                 from .dsh.provenance import is_internal
                 from .dsh.commands import is_direct_command
                 internal_report = is_internal(event) or is_direct_command(event)
@@ -2443,7 +2444,9 @@ class MultiHostSession:
                         logger.warning("[CompanionV2] 入站后台观察调度降级 error_type=%s", type(error).__name__)
                 if not internal_report:
                     try:
-                        self.core_reply_maintenance.schedule(context, captured.instruction, source_future=source_future)
+                        maintenance_future = self.core_reply_maintenance.schedule(
+                            context, captured.instruction, source_future=source_future,
+                        )
                     except Exception as error:
                         logger.warning("[CompanionV2] 私聊后台绑定调度降级 error_type=%s", type(error).__name__)
                 self.bridge.connections.assert_current(connection_lease)
@@ -2479,6 +2482,7 @@ class MultiHostSession:
                     "native_input": captured,
                     "group_trigger": group_trigger,
                     "native_source_future": source_future,
+                    "native_maintenance_future": maintenance_future,
                     "segmentation_settings": segmentation_settings,
                     "presentation_settings": presentation_settings,
                     "group_tool_profile": group_tool_profile,

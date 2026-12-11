@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 from tests.multi_life_support import MultiLifeFixture
 from tests.group_host_support import group_config
+from tests.test_core_reply_owner_tools import NativeOwnerCalls
 from astrbot_host.management_identity import dashboard_operator
 from companion_v2.execution.models import digest
 from companion_v2.role_work.life.management import RoleLifeManagement
@@ -14,7 +15,40 @@ from companion_v2.identity_policy.models import AuthorizationTier
 from companion_v2.identity_policy.object_access import ObjectAccessPolicy
 
 
-class MultiLifeTests(MultiLifeFixture, unittest.IsolatedAsyncioTestCase):
+class MultiLifeTests(NativeOwnerCalls, MultiLifeFixture, unittest.IsolatedAsyncioTestCase):
+    async def test_native_bookshelf_reads_and_starts_only_the_current_role_next_part(self):
+        self.app = await self.initialize()
+        await self.enable(reading_enabled=True)
+        await self.enable("second")
+        own = await self.book()
+        other = await self.book("second")
+        await self.start()
+
+        event = self.event(identifier="native-bookshelf", text="我给你放了本书，你看看")
+        _prepared, request = await self.bind(event)
+        shelf = await self.call(event, request, "role.bookshelf.list", {}, "shelf")
+        self.assertEqual(shelf["books"], [{
+            "title": "firstrole-a", "completed_segments": 0, "total_segments": 1,
+            "reading_now": False, "next_activity_id": own["activity_id"],
+        }], shelf)
+        self.assertEqual(self.native.provider.client.state.calls, [])
+        denied = await self.call(event, request, "role.bookshelf.start",
+                                 {"activity_id": other["activity_id"]}, "wrong-role")
+        self.assertEqual(denied["state"], "failed", denied)
+
+        arguments = {"activity_id": own["activity_id"]}
+        started = await self.call(event, request, "role.bookshelf.start", arguments, "read-this")
+        self.assertEqual(started["reading_state"], "started", started)
+        replay = await self.call(event, request, "role.bookshelf.start", arguments, "read-this")
+        self.assertTrue(replay["replayed"], replay)
+        await self.settled()
+
+        completed = await self.call(event, request, "role.bookshelf.list", {"query": "《firstrole-a》"}, "read-shelf")
+        self.assertEqual(completed["books"][0]["completed_segments"], 1, completed)
+        self.assertIsNone(completed["books"][0]["next_activity_id"])
+        self.assertEqual((await self.status("second"))["activities"][0]["state"], "planned")
+        self.assertEqual(len(self.native.provider.client.state.calls), 1)
+
     async def test_inventory_private_routes_and_two_accounts_two_personas_keep_own_books(self):
         app = await self.initialize(group_config())
         ids, receipts = set(), set()

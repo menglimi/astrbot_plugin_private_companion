@@ -139,7 +139,7 @@ GROUP_READ_ACTIONS = frozenset({"group.memory.query", "group.memory.legacy.query
 # Stable window-level manifests.  The order is part of the cached tool prefix:
 # append new actions at the end and bump TOOL_MANIFEST_VERSION when the schema
 # changes, never splice a tool in because one message looks special.
-TOOL_MANIFEST_VERSION = "2026-12-02.1"
+TOOL_MANIFEST_VERSION = "2026-12-11.1"
 LEAN_GROUP_TOOL_ORDER = ("group.participation.choose", "group.memory.query",
                          "group.memory.remember", "acquaintance.recall",
                          "reaction.search", "slang.search")
@@ -212,7 +212,7 @@ def private_tool_group(owner: str, action: str) -> str:
         return "calendar"
     if owner == "memory":
         return "memory"
-    if owner in ("source", "growth", "relationships", "timeline", "acquaintance"):
+    if owner in ("source", "growth", "relationships", "timeline", "acquaintance", "bookshelf"):
         return "records"
     if owner in ("interaction", "semantic", "weather", "news"):
         return "interaction"
@@ -710,6 +710,7 @@ class CoreReplyToolSession:
             getattr(tools, "weather", None) is not None,
             getattr(tools, "semantic", None) is not None,
             getattr(tools, "authoring", None) is not None,
+            getattr(app, "life_runtime", None) is not None,
             getattr(app, "relay_settings", None) is not None,
             phone_available,
         )
@@ -880,6 +881,8 @@ class CoreReplyToolSession:
             allow_camera = any(item.spec.action == "reality.camera.observe" for item in offered)
             return group_tool_manifest(offered, self.group_tool_profile, allow_camera=allow_camera)
         if self.context.scope.kind is ScopeKind.PRIVATE:
+            from .core_reply_bookshelf import bookshelf_catalog
+            offered.extend(_OfferedTool(spec, "bookshelf") for spec in bookshelf_catalog(app, context))
             offered = self._prune_disabled_private_relay(offered)
             offered = self._prune_disabled_private_qzone(offered)
             if self.private_tool_profile != "full":
@@ -1299,6 +1302,10 @@ class CoreReplyToolSession:
             elif offered.owner == "authoring":
                 from .core_reply_authoring import execute_core_authoring
                 result = await execute_core_authoring(self, wrapper, native_call_id(wrapper, action, arguments),
+                                                      action, arguments)
+            elif offered.owner == "bookshelf":
+                from .core_reply_bookshelf import execute_core_bookshelf
+                result = await execute_core_bookshelf(self, wrapper, native_call_id(wrapper, action, arguments),
                                                       action, arguments)
             elif offered.owner == "source":
                 from .core_reply_sources import execute_core_source_read
