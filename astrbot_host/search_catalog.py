@@ -415,6 +415,147 @@ def builtin_skills_catalog() -> list[dict[str, Any]]:
     return items
 
 
+def laya_control_center_catalog() -> list[dict[str, Any]]:
+    """Return canonical searchable metadata for Laya Control Center switches & thresholds."""
+    return [
+        {
+            "key": "judge_enabled",
+            "group": "decision.harassment",
+            "section": "detect",
+            "label": "防骚扰边界语义分诊（Laya / JEV）",
+            "hint": "私聊入站四类边界语义分诊（友好玩笑不误拦，越界试探与明确骚扰按阶梯处置）。",
+            "aliases": [
+                "防骚扰", "骚扰拦截", "防骚扰语义判断", "边界语义分诊", "骚扰分诊",
+                "judge_enabled", "laya", "jev", "决策模型", "Laya 防骚扰",
+            ],
+        },
+        {
+            "key": "judge_threshold",
+            "group": "decision.harassment",
+            "section": "detect",
+            "label": "防骚扰判定灵敏度（语义分诊置信阈值）",
+            "hint": "Laya 边界语义分诊触发拦截的最低置信度（0.05–0.99，默认 0.7）；数值越低越敏感，越高越保守。",
+            "aliases": [
+                "防骚扰", "骚扰阈值", "防骚扰阈值", "防骚扰判定灵敏度", "边界分诊阈值",
+                "语义分诊阈值", "judge_threshold", "harassment.judge_threshold",
+                "laya", "jev", "决策模型",
+            ],
+        },
+        {
+            "key": "private_reply_decision_enabled",
+            "group": "conversation.presentation",
+            "section": "private_reply_decision",
+            "label": "私聊决定是否回复 / 等待（私聊接话判断）",
+            "hint": "收到纯文本私聊时复用 Laya 判断立即回复、短暂等待补充还是礼貌静默。",
+            "aliases": [
+                "私聊接话判断", "私聊决定是否回复", "私聊等待静默", "接话判断",
+                "private_reply_decision_enabled", "private_reply_decision",
+                "laya", "jev", "决策模型",
+            ],
+        },
+        {
+            "key": "private_reply_decision_min_confidence",
+            "group": "conversation.presentation",
+            "section": "private_reply_decision",
+            "label": "私聊接话判断 · 最低把握（等待与静默置信度）",
+            "hint": "Laya 判定等待或静默所需的最低置信把握（0.50–1.00，默认 0.70）。",
+            "aliases": [
+                "私聊接话置信度", "最低把握", "等待静默置信度", "min_confidence",
+                "private_reply_decision_min_confidence", "laya", "jev", "决策模型",
+            ],
+        },
+        {
+            "key": "private_reply_decision_wait_seconds",
+            "group": "conversation.presentation",
+            "section": "private_reply_decision",
+            "label": "私聊接话判断 · 等待秒数（未说完额外等待）",
+            "hint": "Laya 判断对方还没说完时额外等待补充的秒数（1–90 秒，默认 8 秒）。",
+            "aliases": [
+                "私聊未说完等待", "等待秒数", "接话等待秒数", "wait_seconds",
+                "private_reply_decision_wait_seconds", "laya", "jev", "决策模型",
+            ],
+        },
+        {
+            "key": "private_reply_decision_max_silent_per_hour",
+            "group": "conversation.presentation",
+            "section": "private_reply_decision",
+            "label": "私聊接话判断 · 每小时最多沉默次数",
+            "hint": "单个私聊窗口每小时允许自动静默的上限（1–12 次，默认 3 次）。",
+            "aliases": [
+                "每小时最多沉默", "每小时静默上限", "私聊静默次数", "max_silent_per_hour",
+                "private_reply_decision_max_silent_per_hour", "laya", "jev", "决策模型",
+            ],
+        },
+        {
+            "key": "followup_confidence_threshold",
+            "group": "decision.laya",
+            "section": "laya",
+            "label": "群聊连续接话置信阈值（0–100%）",
+            "hint": "约束非点名群聊续接时的 Laya 行动概率门槛，0 为关闭，低于阈值改为旁听。",
+            "aliases": [
+                "连续接话阈值", "群聊连续接话置信阈值", "Laya 置信度",
+                "followup_confidence_threshold", "laya", "jev", "决策模型",
+            ],
+        },
+        {
+            "key": "decision_fields.turn_state",
+            "group": "decision.laya",
+            "section": "laya",
+            "label": "Laya 核心分类维度 · 判断是否说完（turn_state）",
+            "hint": "判断对方是否完整表达、仍在补充中或暂不确定。",
+            "aliases": ["判断是否说完", "turn_state", "decision_fields", "核心分类维度", "laya", "jev", "决策模型"],
+        },
+        {
+            "key": "decision_fields.action",
+            "group": "decision.laya",
+            "section": "laya",
+            "label": "Laya 核心分类维度 · 判断对话行为（action）",
+            "hint": "判断回复、等待、静默、澄清或群聊插话。",
+            "aliases": ["判断对话行为", "action", "decision_fields", "核心分类维度", "laya", "jev", "决策模型"],
+        },
+        {
+            "key": "decision_fields.reply_intent",
+            "group": "decision.laya",
+            "section": "laya",
+            "label": "Laya 核心分类维度 · 判断回复意图（reply_intent）",
+            "hint": "判断回答、确认、追问、安慰、解释或总结。",
+            "aliases": ["判断回复意图", "reply_intent", "decision_fields", "核心分类维度", "laya", "jev", "决策模型"],
+        },
+        {
+            "key": "decision_fields.reply_style",
+            "group": "decision.laya",
+            "section": "laya",
+            "label": "Laya 核心分类维度 · 判断表达风格（reply_style）",
+            "hint": "判断简洁、自然、详细、认真或轻松。",
+            "aliases": ["判断表达风格", "reply_style", "decision_fields", "核心分类维度", "laya", "jev", "决策模型"],
+        },
+        {
+            "key": "decision_fields.reply_form",
+            "group": "decision.laya",
+            "section": "laya",
+            "label": "Laya 核心分类维度 · 判断回复形式（reply_form）",
+            "hint": "判断文字、语音、文字加语音或图片。",
+            "aliases": ["判断回复形式", "reply_form", "decision_fields", "核心分类维度", "laya", "jev", "决策模型"],
+        },
+        {
+            "key": "decision_fields.segment_mode",
+            "group": "decision.laya",
+            "section": "laya",
+            "label": "Laya 核心分类维度 · 判断分段倾向（segment_mode）",
+            "hint": "判断单条、自然分段或保持内容完整。",
+            "aliases": ["判断分段倾向", "segment_mode", "decision_fields", "核心分类维度", "laya", "jev", "决策模型"],
+        },
+        {
+            "key": "decision_fields.tool_need",
+            "group": "decision.laya",
+            "section": "laya",
+            "label": "Laya 核心分类维度 · 判断能力需求（tool_need）",
+            "hint": "仅提供能力需求提示，不负责授权或发起工具。",
+            "aliases": ["判断能力需求", "tool_need", "decision_fields", "核心分类维度", "laya", "jev", "决策模型"],
+        },
+    ]
+
+
 def build_search_catalog(controller: Any = None) -> dict[str, Any]:
     """Build full searchable metadata payload without exposing secrets."""
     config = getattr(controller, "config", None) if controller is not None else None
@@ -432,6 +573,7 @@ def build_search_catalog(controller: Any = None) -> dict[str, Any]:
         "native_extensions": extensions,
         "performance_tuning": performance_tuning_catalog(),
         "builtin_skills": builtin_skills_catalog(),
+        "laya_controls": laya_control_center_catalog(),
         "system_prompts": [
             {"key": entry.key, "label": entry.label, "group": entry.group,
              "description": entry.description, "aliases": list(SYSTEM_PROMPT_ALIASES.get(entry.key, ()))}

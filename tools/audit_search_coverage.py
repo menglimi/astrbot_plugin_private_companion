@@ -275,6 +275,7 @@ function makeSandbox() {
     "models-page.js",
     "image-materials-page.js",
     "maintenance-page.js",
+    "laya-control-center.js",
     "decision-page.js",
     "understanding-page.js",
     "role-profile-transfer.js",
@@ -1360,6 +1361,190 @@ const gate7cCheck = vm.runInContext(`(() => {
 })()`, ctx);
 for (const e of gate7cCheck) errors.push(e);
 
+/* Gate 8: Permanent Laya Control Center Completeness, Searchability, Jump Target & Zero-Stale-Count CI Guard */
+let gate8LayaSwitchesChecked = 0;
+let gate8LayaAdvancedChecked = 0;
+let gate8LayaJumpsChecked = 0;
+const layaHubApi = win.CompanionLayaControlCenter;
+if (!layaHubApi || !layaHubApi._helpers) {
+  errors.push("Gate 8: CompanionLayaControlCenter must load and expose _helpers");
+} else {
+  const regSources = win.CompanionSearchRegistry?.listSources?.() || [];
+  if (!regSources.includes("laya.control_center")) {
+    errors.push("Gate 8: CompanionLayaControlCenter.searchEntries() is dead code (not registered in CompanionSearchRegistry)");
+  }
+  const helpers = layaHubApi._helpers;
+  const modernSwitches = (helpers.ALL_SWITCHES || []).filter(s => s.id !== "multimodal_gate_engine");
+  const advancedControls = helpers.ADVANCED_CONTROLS || [];
+  const autoGates = helpers.AUTO_PIGGYBACK_GATES || [];
+  const bundleSubsystems = helpers.TURN_INTENT_SUBSYSTEMS || [];
+
+  const counts = typeof layaHubApi.summaryCounts === "function" ? layaHubApi.summaryCounts() : null;
+  if (!counts
+    || counts.switches !== modernSwitches.length
+    || counts.autoGates !== autoGates.length
+    || counts.bundleSubsystems !== bundleSubsystems.length
+    || counts.advancedControls !== advancedControls.length) {
+    errors.push(`Gate 8: summaryCounts() drifted from SSOT registries: ${JSON.stringify(counts)}`);
+  }
+  if (autoGates.length < 10) {
+    errors.push(`Gate 8: AUTO_PIGGYBACK_GATES must list all 10 built-in gates, got ${autoGates.length}`);
+  }
+  if (bundleSubsystems.length < 11) {
+    errors.push(`Gate 8: TURN_INTENT_SUBSYSTEMS must list all 11 bundle subsystems, got ${bundleSubsystems.length}`);
+  }
+
+  /* 8a. Every switch & advanced control in Laya Control Center must be searchable */
+  const expectedSearchFieldsForId = id => {
+    if (id === "turn_intent_bundle_enabled") return ["laya_turn_intent_bundle_enabled", "turn_intent_bundle_enabled"];
+    if (id === "qq_pre_reply_reaction.picker_mode") return ["qq_pre_reply_reaction.picker_mode"];
+    if (id === "poke.poke_decision_engine") return ["poke_decision_engine", "poke.poke_decision_engine"];
+    if (id === "harassment.judge_threshold") return ["judge_threshold", "harassment.judge_threshold"];
+    return [id];
+  };
+  for (const sw of modernSwitches) {
+    gate8LayaSwitchesChecked += 1;
+    const candidates = expectedSearchFieldsForId(sw.id);
+    if (!candidates.some(f => byField.has(f) || bySchemaPath.has(f))) {
+      errors.push(`Gate 8: Laya Control Center switch "${sw.id}" is NOT searchable in searchableConfigEntries()`);
+    }
+    for (const preset of helpers.PRESETS || []) {
+      if (!Object.hasOwn(preset.targets || {}, sw.id)) {
+        errors.push(`Gate 8: Laya switch "${sw.id}" missing from preset "${preset.id}" targets`);
+      }
+    }
+  }
+  for (const adv of advancedControls) {
+    gate8LayaAdvancedChecked += 1;
+    const candidates = expectedSearchFieldsForId(adv.id);
+    if (!candidates.some(f => byField.has(f) || bySchemaPath.has(f))) {
+      errors.push(`Gate 8: Laya advanced control "${adv.id}" is NOT searchable in searchableConfigEntries()`);
+    }
+  }
+
+  /* 8b. Live recall checks for jev / laya / 决策模型 / 防骚扰 / 骚扰阈值 */
+  for (const query of ["jev", "laya", "决策模型"]) {
+    const qHits = rankedSearchResults(query);
+    const qFields = new Set(qHits.filter(h => h.kind === "setting").map(h => h.entry.field));
+    for (const requiredField of [
+      "laya_control_center",
+      "voice_gate_engine",
+      "sticker_gate_engine",
+      "visual_gate_engine",
+      "private_reply_decision_enabled",
+      "judge_enabled",
+      "judge_threshold",
+      "group_wakeup_semantic_review_enabled",
+    ]) {
+      if (!qFields.has(requiredField)) {
+        errors.push(`Gate 8: query "${query}" failed to recall "${requiredField}"`);
+      }
+    }
+  }
+  for (const probe of [
+    { q: "防骚扰", expectAny: ["enabled", "judge_enabled", "judge_threshold"] },
+    { q: "骚扰阈值", expectAny: ["judge_threshold"] },
+    { q: "judge_threshold", expectAny: ["judge_threshold"] },
+    { q: "判断是否说完", expectAny: ["decision_fields.turn_state", "laya_decision_fields"] },
+  ]) {
+    const top5 = rankedSearchResults(probe.q).slice(0, 5);
+    const ok = top5.some(h => h.kind === "setting" && probe.expectAny.includes(h.entry.field));
+    if (!ok) {
+      errors.push(`Gate 8: probe "${probe.q}" missed ${probe.expectAny.join("|")} in top 5: ${JSON.stringify(top5.map(h => h.kind === "setting" ? h.entry.field : `page:${h.data[0]}`))}`);
+    }
+  }
+
+  /* 8c. Validate every jump target in switches, parent-disabled warnings, advanced controls, and built-in gates */
+  const VALID_STATE_VIEWS = new Set(["home", "energy", "health", "hunger", "sleep", "cycle", "busy", "location", "mood", "planning", "weather", "datetime", "patrol", "presentation"]);
+  const checkLayaJump = (label, jump) => {
+    if (!jump) return;
+    gate8LayaJumpsChecked += 1;
+    if (!jump.next || !jump.tab) {
+      errors.push(`Gate 8: invalid jump target (${label}): missing next/tab`);
+      return;
+    }
+    if (jump.contactView && !VALID_CONTACT_VIEWS.has(jump.contactView)) {
+      errors.push(`Gate 8: invalid contactView "${jump.contactView}" in ${label}`);
+    }
+    if (jump.stateView && !VALID_STATE_VIEWS.has(jump.stateView)) {
+      errors.push(`Gate 8: invalid stateView "${jump.stateView}" in ${label}`);
+    }
+    if (jump.tab === "decision" && jump.subtab && !VALID_DECISION_VIEWS.has(jump.subtab)) {
+      errors.push(`Gate 8: invalid decision subtab "${jump.subtab}" in ${label}`);
+    }
+    if (jump.tab === "models" && jump.subtab && !VALID_MODELS_TABS.has(jump.subtab)) {
+      errors.push(`Gate 8: invalid models subtab "${jump.subtab}" in ${label}`);
+    }
+    if (jump.outputTab && !outputPanelIds.has(jump.outputTab)) {
+      errors.push(`Gate 8: invalid outputTab "${jump.outputTab}" in ${label}`);
+    }
+    if (jump.pageAnchor && !allDomIds.has(jump.pageAnchor) && !allPageJsCorpus.includes(jump.pageAnchor)) {
+      errors.push(`Gate 8: unknown pageAnchor "${jump.pageAnchor}" in ${label}`);
+    }
+  };
+  const allOffSnaps = {
+    laya: { phase: "ready", data: { enabled: false } },
+    harassment: { phase: "ready", settings: { enabled: false } },
+    hostOptions: { phase: "ready", qq_pre_reply_reaction: { enabled: false }, poke: { enabled: false } },
+    proactive: { phase: "ready", settings: { enabled: false, enable_llm_proactive_persona_judge: false } },
+    qzone: { phase: "ready", settings: { enabled: false } },
+    state: { phase: "ready", settings: { enabled: false } },
+  };
+  const offReplySnap = {
+    phase: "ready",
+    settings: {
+      private_debounce_enabled: false,
+      private_debounce_text_enabled: false,
+      group_wakeup_enabled: false,
+      passive_cadence_enabled: false,
+    },
+  };
+  for (const sw of helpers.ALL_SWITCHES || []) {
+    checkLayaJump(`switch:${sw.id}`, sw.jump);
+    const warn = helpers.resolveParentWarning(sw, allOffSnaps, offReplySnap);
+    if (warn?.jump) checkLayaJump(`parentWarn:${sw.id}`, warn.jump);
+    if (sw.id === "proactive_cadence_engine") {
+      if (warn?.jump?.contactView !== "dial") {
+        errors.push(`Gate 8: proactive_cadence_engine parent-disabled jump must target contactView="dial", got ${JSON.stringify(warn?.jump)}`);
+      }
+    }
+    if (sw.id === "background_gate_engine") {
+      if (sw.jump?.stateView !== "home" || sw.jump?.subtab === "patrol") {
+        errors.push(`Gate 8: background_gate_engine jump must target stateView="home" (not patrol), got ${JSON.stringify(sw.jump)}`);
+      }
+      if (warn?.jump?.stateView !== "home" || warn?.jump?.subtab === "patrol") {
+        errors.push(`Gate 8: background_gate_engine parent-disabled jump must target stateView="home" (not patrol), got ${JSON.stringify(warn?.jump)}`);
+      }
+    }
+  }
+  for (const adv of advancedControls) checkLayaJump(`advanced:${adv.id}`, adv.jump);
+  for (const gate of autoGates) {
+    checkLayaJump(`autoGate:${gate.id}`, gate.jump);
+    checkLayaJump(`autoGateMaster:${gate.id}`, gate.masterJump);
+    checkLayaJump(`autoGateMM:${gate.id}`, gate.multimodalJump);
+  }
+
+  /* 8d. Zero stale hardcoded count mismatches or misleading diary prefilter copy */
+  for (const fname of ["decision-page.js", "laya-control-center.js", "search-engine.js"]) {
+    const src = readPage(fname);
+    if (/(?:全站|全部|控制)\s*(?:10|11)\s*项/.test(src)) {
+      errors.push(`Gate 8: stale hardcoded Laya switch count (10/11 项) found in ${fname}`);
+    }
+    if (/6\s*项(?:内置|自动)/.test(src)) {
+      errors.push(`Gate 8: stale hardcoded built-in gate count (6 项) found in ${fname}`);
+    }
+    if (/后台状态与日记预筛/.test(src)) {
+      errors.push(`Gate 8: misleading copy "后台状态与日记预筛" still present in ${fname}`);
+    }
+  }
+  if (/if\(!scrollToPageAnchor\(anchorTarget\)&&anchorFallback\)scrollToPageAnchor\(anchorFallback\);\s*\},180\)/.test(appSrcText)) {
+    errors.push("Gate 8: app.js still contains brittle 180ms pageAnchor fallback race");
+  }
+  if (typeof layaHubApi.openCollapsibleGroup !== "function" || !layaHubApi.openCollapsibleGroup("advanced_thresholds")) {
+    errors.push("Gate 8: CompanionLayaControlCenter.openCollapsibleGroup('advanced_thresholds') missing or failed");
+  }
+}
+
 const summary = {
   cold_registry_count: coldCount,
   warm_registry_count: warmCount,
@@ -1375,6 +1560,9 @@ const summary = {
   gate6_mounted_groups_count: mountedGroupToRoots.size,
   gate7_collapsible_groups_checked: gate7CollapsibleChecked,
   gate7_dependency_fields_checked: gate7DependencyChecked,
+  gate8_laya_switches_checked: gate8LayaSwitchesChecked,
+  gate8_laya_advanced_checked: gate8LayaAdvancedChecked,
+  gate8_laya_jumps_checked: gate8LayaJumpsChecked,
   errors,
 };
 process.stdout.write(JSON.stringify(summary, null, 2) + "\n");

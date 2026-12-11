@@ -9970,7 +9970,7 @@ body.reduce-motion [role="button"].is-refreshing svg{
 .laya-hub-notice.is-error{background:var(--t-risk-quiet);color:var(--t-risk-ink)}
 .laya-hub-retry-btn{flex:none;border-color:color-mix(in srgb,var(--t-risk) 40%,var(--t-line-firm));background:var(--t-surface-raised);color:var(--t-risk-ink);font-weight:650}
 
-/* Layer 2：4 组模块决策矩阵 + 6 项自动联动门控 */
+/* Layer 2：4 组模块决策矩阵 + 内置自动联动门控与下游子系统 */
 .laya-hub-matrix{display:grid;gap:var(--sp-4);min-width:0}
 .laya-hub-group{display:grid;gap:var(--sp-3);min-width:0;padding:var(--sp-4) var(--sp-5);border:1px solid var(--t-line);border-radius:var(--r-md);background:var(--t-surface-raised);box-shadow:var(--t-shadow)}
 .laya-hub-group-head{display:flex;align-items:center;gap:var(--sp-3);min-width:0}
@@ -9980,7 +9980,7 @@ body.reduce-motion [role="button"].is-refreshing svg{
 .laya-hub-group-head p{margin:var(--sp-1) 0 0;color:var(--t-text-faint);font-size:var(--fs-tiny);line-height:1.5}
 
 .laya-hub-rows{display:grid;gap:var(--sp-2);min-width:0}
-.laya-hub-row{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:var(--sp-3);min-width:0;padding:var(--sp-3);border:1px solid var(--t-line);border-radius:var(--r-sm);background:var(--t-surface-soft);scroll-margin-bottom:calc(var(--shell-pip-avoid-h, var(--shell-pip-h, 120px)) + var(--sp-6));transition:border-color var(--dur-fast) ease,background var(--dur-fast) ease}
+.laya-hub-row{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:var(--sp-3);min-width:0;padding:var(--sp-3);border:1px solid var(--t-line);border-radius:var(--r-sm);background:var(--t-surface-soft);scroll-margin-top:var(--shell-scroll-pad-top,calc(var(--shell-sticky-top,0px) + var(--sp-4)));scroll-margin-bottom:calc(var(--shell-pip-avoid-h, var(--shell-pip-h, 120px)) + var(--sp-6));transition:border-color var(--dur-fast) ease,background var(--dur-fast) ease}
 .laya-hub-row.is-dirty{border-color:color-mix(in srgb,var(--t-accent) 46%,var(--t-line-firm));background:var(--t-surface)}
 .laya-hub-row.is-passive{opacity:.86}
 .laya-hub-row-copy{display:grid;gap:var(--sp-1);min-width:0;flex:1 1 260px}
@@ -9996,6 +9996,9 @@ body.reduce-motion [role="button"].is-refreshing svg{
 .laya-hub-parent-warn{display:inline-flex;align-items:center;gap:var(--sp-1);padding:1px var(--sp-2);border:1px solid color-mix(in srgb,var(--t-warn) 34%,var(--t-line));border-radius:var(--r-xs);background:var(--t-warn-quiet);color:var(--t-warn-ink);font:inherit;font-size:var(--fs-micro);font-weight:600;line-height:1.45;cursor:pointer;white-space:nowrap}
 .laya-hub-parent-warn:hover{border-color:var(--t-warn)}
 .laya-hub-parent-warn svg{width:11px;height:11px;flex:none}
+.laya-hub-semantics-warn{display:inline-flex;align-items:center;gap:var(--sp-1);max-width:100%;padding:1px var(--sp-2);border:1px solid color-mix(in srgb,var(--t-warn) 38%,var(--t-line));border-radius:var(--r-xs);background:var(--t-warn-quiet);color:var(--t-warn-ink);font-size:var(--fs-micro);font-weight:600;line-height:1.45;cursor:help}
+.laya-hub-semantics-warn svg{width:12px;height:12px;flex:none}
+.laya-hub-semantics-warn span{overflow-wrap:anywhere}
 .laya-hub-dirty-dot{padding:0 var(--sp-2);border-radius:var(--r-pill);background:var(--t-accent-quiet);color:var(--t-accent-ink);font-size:var(--fs-micro);font-weight:650;white-space:nowrap}
 .laya-hub-origin-link{display:inline-flex;align-items:center;gap:var(--sp-1);padding:0 var(--sp-1);border:0;border-radius:var(--r-xs);background:transparent;color:var(--t-accent-ink);font:inherit;font-size:var(--fs-micro);cursor:pointer;opacity:.88}
 .laya-hub-origin-link:hover{opacity:1;text-decoration:underline}
@@ -10013,20 +10016,84 @@ body.reduce-motion [role="button"].is-refreshing svg{
 .laya-hub-pill{display:inline-flex;align-items:center;padding:var(--sp-1) var(--sp-2);border:1px solid var(--t-line);border-radius:var(--r-xs);background:var(--t-surface);color:var(--t-text-faint);font-size:var(--fs-micro);white-space:nowrap}
 .laya-hub-pill.is-muted{background:var(--t-surface-sunken);color:var(--t-text-soft)}
 
-/* 6 项内置自动联动门控只读条 */
-.laya-hub-auto-strip{display:grid;gap:var(--sp-2);padding:var(--sp-3);border:1px dashed var(--t-line-firm);border-radius:var(--r-sm);background:var(--t-surface-soft)}
+/* 内置自动联动门控与意图包下游子系统条 */
+.laya-hub-auto-strip{display:grid;gap:var(--sp-3);padding:var(--sp-3);border:1px dashed var(--t-line-firm);border-radius:var(--r-sm);background:var(--t-surface-soft)}
 .laya-hub-auto-head{display:flex;align-items:baseline;justify-content:space-between;flex-wrap:wrap;gap:var(--sp-2)}
 .laya-hub-auto-head strong{color:var(--t-text-strong);font-size:var(--fs-tiny);font-weight:650}
 .laya-hub-auto-head span{color:var(--t-text-faint);font-size:var(--fs-micro)}
 .laya-hub-auto-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:var(--sp-2);min-width:0}
-.laya-hub-auto-item{display:grid;gap:var(--sp-1);min-width:0;padding:var(--sp-2) var(--sp-3);border:1px solid var(--t-line);border-radius:var(--r-xs);background:var(--t-surface-raised)}
+.laya-hub-auto-item{display:grid;gap:var(--sp-1);align-content:start;min-width:0;padding:var(--sp-2) var(--sp-3);border:1px solid var(--t-line);border-radius:var(--r-xs);background:var(--t-surface-raised);transition:border-color var(--dur-fast) ease}
 .laya-hub-auto-top{display:flex;align-items:center;justify-content:space-between;gap:var(--sp-1);min-width:0}
 .laya-hub-auto-top b{color:var(--t-text-strong);font-size:var(--fs-micro);font-weight:650;overflow-wrap:anywhere}
+.laya-hub-auto-foot{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:var(--sp-1) var(--sp-2);min-width:0}
 .laya-hub-auto-item small{color:var(--t-text-faint);font-size:var(--fs-micro);line-height:1.45;overflow-wrap:anywhere}
 .laya-hub-auto-pill{flex:none;padding:0 var(--sp-2);border-radius:var(--r-pill);font-size:var(--fs-micro);font-weight:600;white-space:nowrap}
 .laya-hub-auto-pill.is-active{background:var(--t-ok-quiet);color:var(--t-ok-ink)}
 .laya-hub-auto-pill.is-parent_off{background:var(--t-warn-quiet);color:var(--t-warn-ink)}
 .laya-hub-auto-pill.is-off,.laya-hub-auto-pill.is-unknown{background:var(--t-surface-sunken);color:var(--t-text-faint)}
+.laya-hub-auto-jump{display:inline-flex;align-items:center;gap:var(--sp-1);padding:1px var(--sp-2);border:1px solid color-mix(in srgb,var(--t-accent) 34%,var(--t-line));border-radius:var(--r-xs);background:var(--t-accent-quiet);color:var(--t-accent-ink);font:inherit;font-size:var(--fs-micro);font-weight:650;cursor:pointer;white-space:nowrap;transition:border-color var(--dur-fast) ease,background var(--dur-fast) ease}
+.laya-hub-auto-jump:hover{border-color:var(--t-accent);background:var(--t-surface-raised)}
+.laya-hub-auto-jump svg{width:11px;height:11px;flex:none}
+.laya-hub-auto-jump:focus-visible,.laya-hub-advanced-summary:focus-visible,.laya-hub-bundle-summary:focus-visible{outline:2px solid var(--t-focus);outline-offset:2px}
+
+/* 单次意图汇总 11 类下游子系统可折叠条 */
+.laya-hub-bundle-strip{border:1px solid var(--t-line);border-radius:var(--r-sm);background:var(--t-surface-raised);overflow:hidden}
+.laya-hub-bundle-summary{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:var(--sp-2);padding:var(--sp-2) var(--sp-3);cursor:pointer;list-style:none}
+.laya-hub-bundle-summary::-webkit-details-marker{display:none}
+.laya-hub-bundle-copy{display:flex;align-items:center;flex-wrap:wrap;gap:var(--sp-1) var(--sp-2);min-width:0;flex:1 1 240px}
+.laya-hub-bundle-copy svg{width:14px;height:14px;flex:none;color:var(--t-accent-ink)}
+.laya-hub-bundle-copy strong{color:var(--t-text-strong);font-size:var(--fs-tiny);font-weight:650}
+.laya-hub-bundle-copy small{color:var(--t-text-faint);font-size:var(--fs-micro);line-height:1.45}
+.laya-hub-bundle-meta{display:inline-flex;align-items:center;gap:var(--sp-2);flex:none}
+.laya-hub-chevron{display:inline-grid;place-items:center;color:var(--t-text-faint);transition:transform var(--dur-fast) ease}
+.laya-hub-chevron svg{width:16px;height:16px}
+details[open]>.laya-hub-bundle-summary .laya-hub-chevron,
+details[open]>.laya-hub-advanced-summary .laya-hub-chevron{transform:rotate(180deg)}
+.laya-hub-bundle-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:var(--sp-2);padding:var(--sp-2) var(--sp-3) var(--sp-3);border-top:1px solid var(--t-line)}
+.laya-hub-bundle-chip{display:grid;gap:2px;min-width:0;padding:var(--sp-2);border:1px solid var(--t-line);border-radius:var(--r-xs);background:var(--t-surface-soft)}
+.laya-hub-bundle-chip b{color:var(--t-text-strong);font-size:var(--fs-micro);font-weight:600;overflow-wrap:anywhere}
+.laya-hub-bundle-chip small{color:var(--t-text-faint);font-size:var(--fs-micro);overflow-wrap:anywhere}
+
+/* Layer 3：可折叠「进阶阈值与分类维度」抽屉 */
+.laya-hub-advanced{border:1px solid var(--t-line);border-radius:var(--r-md);background:var(--t-surface-raised);box-shadow:var(--t-shadow);scroll-margin-top:var(--shell-scroll-pad-top,calc(var(--shell-sticky-top,0px) + var(--sp-4)))}
+.laya-hub-advanced-summary{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:var(--sp-3);padding:var(--sp-4) var(--sp-5);cursor:pointer;list-style:none;border-radius:var(--r-md);transition:background var(--dur-fast) ease}
+.laya-hub-advanced-summary::-webkit-details-marker{display:none}
+.laya-hub-advanced-summary:hover{background:color-mix(in srgb,var(--t-surface-soft) 68%,transparent)}
+.laya-hub-advanced-head{display:flex;align-items:center;gap:var(--sp-3);min-width:0;flex:1 1 260px}
+.laya-hub-advanced-title{display:grid;gap:var(--sp-1);min-width:0}
+.laya-hub-advanced-title strong{color:var(--t-text-strong);font-size:var(--fs-lead);font-weight:650}
+.laya-hub-advanced-title small{color:var(--t-text-faint);font-size:var(--fs-tiny);line-height:1.5}
+.laya-hub-advanced-badges{display:inline-flex;align-items:center;flex-wrap:wrap;gap:var(--sp-2);flex:0 1 auto;max-width:100%}
+.laya-hub-adv-pill{padding:var(--sp-1) var(--sp-2);border:1px solid var(--t-line);border-radius:var(--r-xs);background:var(--t-surface-soft);color:var(--t-text-soft);font-size:var(--fs-micro);font-variant-numeric:tabular-nums;white-space:nowrap}
+.laya-hub-advanced-body{display:grid;gap:var(--sp-4);padding:var(--sp-4) var(--sp-5) var(--sp-5);border-top:1px solid var(--t-line)}
+.laya-hub-adv-block{display:grid;gap:var(--sp-2);min-width:0}
+.laya-hub-adv-block-head{display:grid;gap:2px;min-width:0}
+.laya-hub-adv-block-head h4{margin:0;color:var(--t-text-strong);font-size:var(--fs-body);font-weight:650}
+.laya-hub-adv-block-head small{color:var(--t-text-faint);font-size:var(--fs-micro);line-height:1.5}
+.laya-hub-adv-list{display:grid;gap:var(--sp-2);min-width:0}
+.laya-hub-adv-item{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:var(--sp-3);min-width:0;padding:var(--sp-3);border:1px solid var(--t-line);border-radius:var(--r-sm);background:var(--t-surface-soft);scroll-margin-top:var(--shell-scroll-pad-top,calc(var(--shell-sticky-top,0px) + var(--sp-4)));transition:border-color var(--dur-fast) ease,background var(--dur-fast) ease}
+.laya-hub-adv-item.is-dirty{border-color:color-mix(in srgb,var(--t-accent) 46%,var(--t-line-firm));background:var(--t-surface)}
+.laya-hub-adv-item.is-passive{opacity:.84}
+.laya-hub-adv-copy{display:grid;gap:var(--sp-1);min-width:0;flex:1 1 260px}
+.laya-hub-adv-copy p{margin:0;color:var(--t-text-soft);font-size:var(--fs-tiny);line-height:1.55;overflow-wrap:anywhere}
+.laya-hub-adv-control{display:flex;align-items:center;flex:0 1 auto;min-width:0;max-width:100%}
+.laya-hub-adv-slider-wrap{display:flex;align-items:center;flex-wrap:wrap;gap:var(--sp-2);min-width:0;max-width:100%}
+.laya-hub-adv-range{width:136px;max-width:100%;margin:0;accent-color:var(--t-accent);cursor:pointer}
+.laya-hub-adv-num-box{display:inline-flex;align-items:center;gap:var(--sp-1);padding:var(--sp-1) var(--sp-2);border:1px solid var(--t-line-firm);border-radius:var(--r-xs);background:var(--t-surface-raised)}
+.laya-hub-adv-num{width:64px;border:0;padding:0;background:transparent;color:var(--t-text-strong);font:inherit;font-size:var(--fs-tiny);font-weight:600;font-variant-numeric:tabular-nums;text-align:right}
+.laya-hub-adv-num:focus-visible{outline:none}
+.laya-hub-adv-num-box:focus-within{border-color:var(--t-accent);box-shadow:var(--focus-ring)}
+.laya-hub-adv-unit{color:var(--t-text-faint);font-size:var(--fs-micro);white-space:nowrap}
+.laya-hub-adv-readout{min-width:48px;text-align:right;color:var(--t-accent-ink);font-size:var(--fs-tiny);font-weight:650;font-variant-numeric:tabular-nums}
+.laya-hub-dim-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--sp-2);min-width:0}
+.laya-hub-dim-tile{display:flex;align-items:center;justify-content:space-between;gap:var(--sp-3);min-width:0;padding:var(--sp-3);border:1px solid var(--t-line);border-radius:var(--r-sm);background:var(--t-surface-soft);cursor:pointer;scroll-margin-top:var(--shell-scroll-pad-top,calc(var(--shell-sticky-top,0px) + var(--sp-4)));transition:border-color var(--dur-fast) ease,background var(--dur-fast) ease}
+.laya-hub-dim-tile:hover{border-color:color-mix(in srgb,var(--t-accent) 40%,var(--t-line-firm))}
+.laya-hub-dim-tile.is-dirty{border-color:color-mix(in srgb,var(--t-accent) 52%,var(--t-line-firm));background:var(--t-surface)}
+.laya-hub-dim-tile.is-passive{opacity:.78;cursor:not-allowed}
+.laya-hub-dim-copy{display:grid;gap:2px;min-width:0}
+.laya-hub-dim-copy strong{color:var(--t-text-strong);font-size:var(--fs-tiny);font-weight:650}
+.laya-hub-dim-copy small{color:var(--t-text-faint);font-size:var(--fs-micro);line-height:1.45;overflow-wrap:anywhere}
+.laya-hub-dim-check{flex:none;width:18px;height:18px;margin:0;accent-color:var(--t-accent);cursor:pointer}
 
 /* 底部吸底未保存变更条：毛玻璃浮层 + 自动避让 3D 小屋画中画与收起头像浮标 */
 .laya-hub-dirty-bar{position:sticky;bottom:var(--sp-3);z-index:14;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:var(--sp-3);padding:var(--sp-3) var(--sp-4);border:1px solid color-mix(in srgb,var(--t-accent) 44%,var(--t-line-firm));border-radius:var(--r-md);background:color-mix(in srgb,var(--t-surface-raised) 90%,transparent);backdrop-filter:blur(12px);box-shadow:var(--t-shadow-lift);font-size:var(--fs-tiny);color:var(--t-text-soft)}
@@ -10128,25 +10195,29 @@ body.reduce-motion [role="button"].is-refreshing svg{
 
 @media (max-width:960px){
   .laya-hub-presets{grid-template-columns:minmax(0,1fr)}
-  .laya-hub-auto-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .laya-hub-auto-grid,.laya-hub-bundle-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
 }
 @media (max-width:760px){
   .laya-hub-hero-actions{width:100%;justify-content:flex-start}
   .laya-hub-hero-actions .button{min-height:44px}
   .laya-hub-seg-btn{min-height:44px}
   .laya-hub-origin-link{min-height:44px;padding:var(--sp-1) var(--sp-2)}
-  .laya-hub-parent-warn{min-height:44px;padding:var(--sp-1) var(--sp-2)}
-  .laya-hub-jump-btn{min-height:44px;padding:var(--sp-1) var(--sp-2)}
+  .laya-hub-parent-warn,.laya-hub-auto-jump{min-height:44px;padding:var(--sp-1) var(--sp-2)}
+  .laya-hub-jump-btn{min-height:44px;padding:var(--sp-1) var(--sp-3)}
+  .laya-hub-advanced-summary,.laya-hub-bundle-summary,.laya-hub-dim-tile{min-height:44px}
+  .laya-hub-dirty-actions .button{min-height:44px}
   .laya-sandbox-chip{min-height:44px}
   .laya-hub-icon-close{width:44px;height:44px}
   #homeShell[data-away="true"] .laya-hub-dirty-bar{bottom:calc(var(--shell-pip-avoid-h, 0px) + env(safe-area-inset-bottom, 0px) + var(--sp-2))}
 }
 @media (max-width:680px){
   .laya-hub-hero,.laya-hub-group,.laya-hub-modal-card{padding:var(--sp-3)}
+  .laya-hub-advanced-summary,.laya-hub-advanced-body{padding:var(--sp-3)}
   .laya-hub-drawer-head,.laya-hub-drawer-body{padding:var(--sp-3)}
-  .laya-hub-auto-grid,.laya-sandbox-compare-grid{grid-template-columns:minmax(0,1fr)}
-  .laya-hub-row{align-items:stretch}
-  .laya-hub-row-control{width:100%}
+  .laya-hub-auto-grid,.laya-hub-bundle-grid,.laya-hub-dim-grid,.laya-sandbox-compare-grid{grid-template-columns:minmax(0,1fr)}
+  .laya-hub-row,.laya-hub-adv-item{align-items:stretch}
+  .laya-hub-row-control,.laya-hub-adv-control,.laya-hub-adv-slider-wrap{width:100%}
+  .laya-hub-adv-range{flex:1 1 120px}
   .laya-hub-seg{width:100%}
   .laya-hub-seg-btn{flex:1 1 auto;text-align:center}
   .laya-hub-pulse-breaker{margin-inline-start:0}
@@ -10157,7 +10228,7 @@ body.reduce-motion [role="button"].is-refreshing svg{
 }
 @media (prefers-reduced-motion:reduce){
   .laya-hub-modal-backdrop,.laya-hub-drawer-backdrop,.laya-hub-drawer{animation:none}
-  .laya-hub-preset,.laya-hub-row,.laya-hub-seg-btn,.laya-sandbox-chip{transition:none}
+  .laya-hub-preset,.laya-hub-row,.laya-hub-seg-btn,.laya-sandbox-chip,.laya-hub-chevron,.laya-hub-adv-item,.laya-hub-dim-tile{transition:none}
 }
 :root:is([data-motion="low"],[data-motion="off"]) .laya-hub-modal-backdrop,
 :root:is([data-motion="low"],[data-motion="off"]) .laya-hub-drawer-backdrop,

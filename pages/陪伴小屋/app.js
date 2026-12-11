@@ -8078,7 +8078,8 @@ function highlightSearchText(value,terms){
 function searchableConfigEntries(){
   const now=Date.now();
   const providers=[window.CompanionConfigEditors,window.CompanionReplyPage,window.CompanionHostOptionsPage,
-    window.CompanionStateMaintenance,window.CompanionMemorySettingsSection,window.CompanionNativePerceptionPage];
+    window.CompanionStateMaintenance,window.CompanionMemorySettingsSection,window.CompanionNativePerceptionPage,
+    window.CompanionLayaControlCenter];
   const registry=window.CompanionSearchRegistry||null;
   const catalogRef=registry?.getCatalog?.()||null;
   if(searchEntryCache&&now-searchEntryCacheAt<SEARCH_ENTRY_CACHE_MS
@@ -8096,6 +8097,7 @@ function searchableConfigEntries(){
   const states=window.CompanionStateMaintenance?.searchEntries?.()||[];
   const memories=window.CompanionMemorySettingsSection?.searchEntries?.()||[];
   const perceptions=window.CompanionNativePerceptionPage?.searchEntries?.()||[];
+  const layaHub=window.CompanionLayaControlCenter?.searchEntries?.()||[];
   const registered=registry?.collectSettings?.()||[];
   const nonPluginRegistered=[];
   const pluginConfigRegistered=[];
@@ -8129,7 +8131,7 @@ function searchableConfigEntries(){
     if(!byCanonical.has(canonicalKey))byCanonical.set(canonicalKey,wrapped);
     return wrapped;
   };
-  for(const entry of [...editors,...replies,...hostOptions,...states,...memories,...perceptions,...nonPluginRegistered]){
+  for(const entry of [...editors,...replies,...hostOptions,...states,...memories,...perceptions,...layaHub,...nonPluginRegistered]){
     appendEntry(entry);
   }
   const resolveCanonicalOwner=registry?.pluginConfigCanonicalOwner;
@@ -8571,6 +8573,10 @@ function expandAncestorDetails(node){
     visited.add(details);
     const wasOpen=Boolean(details.open);
     const groupId=details.dataset?.wbGroup||details.getAttribute?.('data-wb-group')||'';
+    const layaGroupId=details.dataset?.layaCollapsible||details.getAttribute?.('data-laya-collapsible')||'';
+    if(layaGroupId||groupId.startsWith('laya_')){
+      window.CompanionLayaControlCenter?.openCollapsibleGroup?.(layaGroupId||groupId);
+    }
     if(groupId){
       window.CompanionWorkbench?.openCollapsibleGroup?.(groupId,details);
       if(details.closest?.('#replyWorkspace, #decisionReplyWorkspace, #contextImageWorkspace')){
@@ -10143,6 +10149,8 @@ document.addEventListener('click',event=>{
     const outputTarget=el.dataset.outputTarget||'';
     const decisionView=el.dataset.decisionView||'';
     const contactView=el.dataset.contactView||'';
+    const stateView=el.dataset.stateView||'';
+    const stateField=el.dataset.stateField||'';
     const modelTabTarget=el.dataset.modelTabTarget||'';
     const understandingTabTarget=el.dataset.understandingTabTarget||'';
     const perceptionTabTarget=el.dataset.perceptionTabTarget||'';
@@ -10151,17 +10159,34 @@ document.addEventListener('click',event=>{
     const runPostNav=()=>{
       if(outputTarget)activateOutputTab(outputTarget,{focus:true,scroll:true});
       if(decisionView)requestAnimationFrame(()=>window.CompanionDecisionPage?.setView?.(decisionView));
-      if(contactView)requestAnimationFrame(()=>document.querySelector(`#contactWorkspace [data-view="${contactView}"]`)?.click());
+      if(contactView)requestAnimationFrame(()=>{
+        if(!window.CompanionContactPage?.selectView?.(contactView)){
+          document.querySelector(`#contactWorkspace [data-view="${contactView}"]`)?.click();
+        }
+      });
+      if(stateView)requestAnimationFrame(()=>window.CompanionStatePage?.openEditor?.(stateView,stateField));
       if(modelTabs.includes(modelTabTarget))requestAnimationFrame(()=>document.querySelector(`#modelWorkspace [data-model-tab="${modelTabTarget}"]`)?.click());
       if(understandingTabTarget)requestAnimationFrame(()=>window.CompanionUnderstandingPage?.select?.(el.dataset.understandingTabTarget||understandingTabTarget,{focus:true}));
       if(perceptionTabTarget)requestAnimationFrame(()=>activatePerceptionTab(perceptionTabTarget,{focus:true,scroll:true}));
       if(anchorTarget){
-        requestAnimationFrame(()=>{
-          if(scrollToPageAnchor(anchorTarget))return;
-          setTimeout(()=>{
-            if(!scrollToPageAnchor(anchorTarget)&&anchorFallback)scrollToPageAnchor(anchorFallback);
-          },180);
-        });
+        if(anchorTarget==='main'){
+          requestAnimationFrame(()=>scrollToPageAnchor('main'));
+        }else if(typeof waitAndFocusTarget==='function'){
+          const safeAnchor=globalThis.CSS?.escape?.(anchorTarget)||String(anchorTarget).replace(/["\\]/g,'\\$&');
+          const safeFallback=anchorFallback?(globalThis.CSS?.escape?.(anchorFallback)||String(anchorFallback).replace(/["\\]/g,'\\$&')):'';
+          const selector=safeFallback?`#${safeAnchor}, #${safeFallback}`:`#${safeAnchor}`;
+          const jump=++tokenTaskSettingsJump;
+          requestAnimationFrame(()=>{
+            if(jump!==tokenTaskSettingsJump)return;
+            if($$('[data-expression-panel]').some(panel=>panel.dataset.expressionPanel===anchorTarget)){
+              activateExpressionModule(anchorTarget);
+            }
+            const rootSel=document.querySelector?.('#shellPanel:not([hidden])')?'#shellPanel':'#homeShell';
+            waitAndFocusTarget({root:rootSel,selector,highlight:true},jump);
+          });
+        }else{
+          requestAnimationFrame(()=>{if(!scrollToPageAnchor(anchorTarget)&&anchorFallback)scrollToPageAnchor(anchorFallback);});
+        }
       }
     };
     const navResult=el.dataset.setupReplySection

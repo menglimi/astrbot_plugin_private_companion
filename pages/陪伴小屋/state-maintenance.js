@@ -28,8 +28,8 @@ window.CompanionStateMaintenance = (() => {
   const definitions={
     enabled:{label:"启用后台状态维护",type:"boolean"},
     maintenance_grant_scope:{label:"后台维护授权范围",type:"select",choices:{role:"整个角色（默认）",window:"仅当前私聊窗口"}},
-    background_gate_engine:{label:"后台状态与日记智能预筛引擎",type:"select",choices:backgroundGateEngines,
-      help:"控制后台状态 15 分钟对话兜底刷新与多批日记选材前的预筛方式：默认自动优先使用 Laya JEV（未配置时静默回退本地规则）；轻量 LLM 辅助复用任务模型路由；仅本地规则 0ms 运行不额外调用模型。"},
+    background_gate_engine:{label:"后台状态维护智能预筛引擎",type:"select",choices:backgroundGateEngines,
+      help:"控制后台状态 15 分钟对话兜底刷新前的语义预筛方式（日记选材为 0ms 本地去重，不调用 Laya）：默认自动优先使用 Laya JEV（未配置时静默回退本地规则）；轻量 LLM 辅助复用任务模型路由；仅本地规则 0ms 运行不额外调用模型。"},
     maintenance_minutes:{label:"维护间隔（分钟）",type:"number",max:1440},
     maintenance_dialogue_lookback_days:{label:"后台维护对话回看天数",type:"number",min:1,max:14,
       help:"后台状态刷新最多回看最近几天对话；安全上限 14 天。"},
@@ -592,11 +592,11 @@ window.CompanionStateMaintenance = (() => {
         +`<div class="state-config-grid">${priority}${refresh}</div>`);
     }
     if(draft.kind==="home") {
-      return '<aside class="laya-hub-jump-banner is-compact" role="note" aria-label="Laya 决策控制中心入口"><span class="laya-hub-jump-copy"><span>所有 Laya / JEV 开关（含后台状态与日记预筛）现已汇总至「决策 → Laya 控制中心」，可一键统调</span></span><button type="button" class="laya-hub-jump-btn" data-laya-hub-jump data-go="manage" data-manage="decision" data-manage-subtab="laya" data-decision-view="laya">前往控制中心 ›</button></aside>'
+      return '<aside class="laya-hub-jump-banner is-compact" role="note" aria-label="Laya 决策控制中心入口"><span class="laya-hub-jump-copy"><span>所有 Laya / JEV 开关（含后台状态维护预筛）现已汇总至「决策 → Laya 控制中心」，可一键统调</span></span><button type="button" class="laya-hub-jump-btn" data-laya-hub-jump data-go="manage" data-manage="decision" data-manage-subtab="laya" data-decision-view="laya">前往控制中心 ›</button></aside>'
         +configGroup(1,"后台状态维护","定期更新角色的身体与心理状态，设置随当前人格共享；与「每日状态巡视」不同，巡视只定时看一眼并留记录，不改数值。",
         configField("enabled",values,e,{title:"启用状态维护",help:"关闭后暂停后台更新，已有状态记录保留。"})
         +configField("maintenance_grant_scope",values,e,{title:"后台维护授权范围",help:"默认整个角色：开启一次后，该角色的其他私聊窗口自动获得维护授权；仅当前窗口：每个私聊单独授权，适合一个角色被多个用户共用。"})
-        +configField("background_gate_engine",values,e,{title:"后台状态与日记智能预筛引擎",help:"自动优先 Laya JEV（未配置时自动静默回退本地规则）；轻量 LLM 辅助复用任务模型路由；仅本地规则仅走 0ms 本地过滤。"})
+        +configField("background_gate_engine",values,e,{title:"后台状态维护智能预筛引擎",help:"自动优先 Laya JEV（未配置时自动静默回退本地规则）；轻量 LLM 辅助复用任务模型路由；仅本地规则仅走 0ms 本地过滤。"})
         +configField("maintenance_minutes",values,e,{title:"更新间隔（分钟）",help:"1–1440 分钟；保存后用于后续维护安排。"}))
         +configGroup(2,"前台状态注入模式","后台状态维护仍始终保留完整数值与时间线；这里分别控制普通私聊与主动联系带入提示词的方式，阅读记录与日记由生活设置独立控制。",
           `<div class="state-config-grid">${configField("reply_state_injection_mode",values,e,{tile:true,help:"普通私聊：仅带当前感受会省略四轴情绪、睡眠压力与周期时间线数值及对应说明。"})}${configField("state_projection_style",values,e,{tile:true})}${configField("proactive_state_injection_mode",values,e,{tile:true,help:"主动联系：仅带当前感受会省略精力、情绪四轴与睡眠压力数值，只保留主观感受。"})}</div>`)
@@ -686,7 +686,7 @@ window.CompanionStateMaintenance = (() => {
       +configGroup(1,"每日状态巡视","只查看并记录，不推进数值（推进见「后台状态维护」）；使用角色本地时区，超过保留天数的报告会清除。",
       configField("daily_state_patrol_enabled",values,e)+configField("daily_state_patrol_time",values,e,{title:"巡视时刻",help:"按角色本地时区执行；建议在对话最少的时段运行。"})+configField("daily_state_patrol_retention_days",values,e,{title:"报告保留天数",stepper:true,help:"超过天数自动清除，取值范围 3–180 天。"}))
       +configGroup(2,"后台智能预筛","在 15 分钟对话兜底状态刷新与多批日记选材前过滤寒暄与重复素材；显式睡眠、疲劳、生病、位置、日程与情绪变化始终放行。",
-        configField("background_gate_engine",values,e,{title:"后台状态与日记智能预筛引擎",help:"自动优先 Laya JEV（未配置时自动静默回退本地规则）；轻量 LLM 辅助复用任务模型路由；仅本地规则 0ms 运行不调用模型。"}));
+        configField("background_gate_engine",values,e,{title:"后台状态维护智能预筛引擎",help:"自动优先 Laya JEV（未配置时自动静默回退本地规则）；轻量 LLM 辅助复用任务模型路由；仅本地规则 0ms 运行不调用模型。"}));
     const base=draft.base,current=base.timeline,dayEnabled=values.applicability==="applicable";
     const observed=current?.cycle_day?`第 ${current.cycle_day} / ${current.cycle_days} 天`:
       ({not_applicable:"不适用",unknown:"尚未定位"}[current?.applicability]||"尚未定位");
@@ -833,7 +833,7 @@ window.CompanionStateMaintenance = (() => {
     state_projection_style:["状态表达方式","体感状态描写","自然体感","状态融入","第一人称体感短语","embodied_prose"],
     proactive_state_injection_mode:["主动状态注入","主动联系仅带当前感受","主动仅带当前感受","proactive feeling_only"],
     reply_cycle_hint_mode:["普通聊天阶段表达建议","聊天阶段建议","周期阶段建议","仅用角色阶段偏好","关闭额外阶段建议","phase_preference"],
-    background_gate_engine:["后台预筛","智能预筛","状态预筛","日记选材预筛","预筛引擎","Laya JEV","寒暄过滤","治理与维护"],
+    background_gate_engine:["后台预筛","智能预筛","状态预筛","后台状态维护预筛","预筛引擎","Laya","JEV","Laya JEV","决策模型","寒暄过滤","治理与维护"],
     maintenance_dialogue_lookback_days:["状态维护对话回看","后台状态回看天数","状态上下文预算"],
     maintenance_dialogue_limit:["状态维护对话条数","后台状态对话条数","状态上下文预算"],
     maintenance_dialogue_max_chars:["状态维护对话字数","后台状态对话上限","状态上下文预算"],
