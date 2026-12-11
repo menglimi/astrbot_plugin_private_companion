@@ -63,51 +63,23 @@ JEV_STATE_DELTA_TIMEOUT_SECONDS = 3.0
 LLM_STATE_DELTA_TIMEOUT_SECONDS = 12.0
 LLM_STATE_DELTA_MAX_OUTPUT_TOKENS = 64
 
-# Concrete objective routine, location, sleep, physical, and schedule transitions
-# that MUST ALWAYS trigger state maintenance even in a playful tone.
-_CONCRETE_STATE_TRANSITION_PATTERN = (
-    # Core activity / location / daily routine transitions
-    r"起床|醒来|刚醒|刚起|出门|到家|回来|回屋|回家|吃完|吃好|喝完|洗完|洗好|"
-    r"晾完|晒完|做完|写完|忙完|下班|放学|下课|散完步|睡下|去睡|躺下|准备睡|去洗(?:个)?澡|洗漱|"
-    r"出发|到了|上班|开会|加班|出差|去医院|在路上|搬家|"
-    # Explicit sleep / fatigue transitions
-    r"熬夜|通宵|失眠|睡着|睡醒|午睡|补觉|犯困|好困|困了|困死|累瘫|好累|累死了|精疲力竭|疲惫|"
-    # Explicit illness / physical discomfort / hunger transitions
-    r"发烧|感冒|头疼|头痛|肚子疼|胃疼|不舒服|生病|难受|痛经|好饿|饿了|饿死|吃饱|吃撑|吃药|看病|拉肚子|咳嗽|过敏|呕吐|发冷|发炎|"
-    # Explicit schedule / busyness shifts
-    r"改期|取消|推迟|提前|计划有变|临时有事|没空|很忙|忙死了|闲下来|有空了|请假"
-)
-# Expressive mood shifts (suppressed when Laya identifies playful banter such as "笑死气死了").
-_MOOD_STATE_TRANSITION_PATTERN = (
-    r"生气|难过|委屈|哭了|崩溃|崩了|焦虑|紧张|害怕|开心死了|气死了|烦死了|心情不好|心情很好|低落|吵架|受委屈"
-)
-CONCRETE_STATE_TRANSITION_RE = re.compile(r"(?:" + _CONCRETE_STATE_TRANSITION_PATTERN + r")")
-STATE_TRANSITION_RE = re.compile(
-    r"(?:" + _CONCRETE_STATE_TRANSITION_PATTERN + r"|" + _MOOD_STATE_TRANSITION_PATTERN + r")"
-)
+# Zero natural-language wordlists: state-delta and phatic decisions belong to
+# structured `<pc_meta>` signals, Laya JEV (`state_delta_present`), or a routed
+# light JSON LLM classifier. These never-matching sentinel regexes remain only
+# as backwards-compatible module symbols for external callers.
+_NEVER_MATCH_RE = re.compile(r"(?!x)x")
+CONCRETE_STATE_TRANSITION_RE = _NEVER_MATCH_RE
+STATE_TRANSITION_RE = _NEVER_MATCH_RE
+STATE_CLUE_RE = _NEVER_MATCH_RE
 
-# Multi-character physical, routine, location, and mood clues (no noisy single-character
-# tokens like 冷/热/烧/气/忙 that false-trigger on everyday nouns such as 热搜, 冷笑话, 烧烤).
-STATE_CLUE_RE = re.compile(
-    r"(?:"
-    r"好累|好困|好饿|好冷|好热|有点冷|有点热|很冷|很热|有点累|有点困|有点饿|生病|"
-    r"开心|高兴|难过|伤心|郁闷|焦虑|紧张|害怕|担心|感动|兴奋|无聊|委屈|生气|疲惫|清醒|"
-    r"睡觉|睡了|晚安|早饭|午饭|晚饭|夜宵|吃饭|喝水|喝酒|喝茶|咖啡|洗澡|上班|下班|开会|加班|请假|约会|日程|计划|安排|行程|"
-    r"出门|回家|在家|公司|学校|医院|外面|下雨|下雪|大姨妈|经期|姨妈|感冒|发烧|吃药|失眠|熬夜"
-    r")"
-)
-
-# Bracketed media/sticker placeholders that carry no standalone state text.
+# Structural protocol placeholders (CQ codes & bracketed media tags) carrying no prose.
 _PLACEHOLDER_RE = re.compile(
-    r"(?i)(?:"
-    r"\[(?:CQ:(?:face|mface|image|record|video|poke|at|reply|forward|json|xml)[^\]]*|"
+    r"(?i)\[(?:CQ:[a-z0-9_]+[^\]]*|"
     r"表情|动画表情|图片|语音|视频|戳一戳|点赞|贴纸|大表情|系统表情|礼物|红包|"
     r"sticker|emoji|face(?::[^\]]*)?|mface|image|img|voice|audio)\]"
-    r"|/(?:微笑|呲牙|偷笑|调皮|害羞|得意|流汗|大笑|发呆|惊讶|尴尬|撇嘴|色|捂脸|破涕为笑|狗头|点赞|ok|OK)"
-    r")"
 )
 
-# Neutral / phatic emojis (deliberately excludes crying/angry/sick/sleepy emojis like 😭😢😡🤒😷😴🥱).
+# Neutral standalone emoji codepoints (excludes expressive distressed/angry/sick/sleepy emoji).
 _NEUTRAL_EMOJI_RE = re.compile(
     r"[\U0001F44D\U0001F44C\U0001F44F\U0001F64F\U0001F91D\U0001F600-\U0001F606"
     r"\U0001F609\U0001F60A\U0001F60E\U0001F642\U0001F923\U0001F602\U0001F605"
@@ -118,33 +90,8 @@ _NEUTRAL_EMOJI_RE = re.compile(
 
 _ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u2060\ufeff]")
 _SPLIT_PUNCT_RE = re.compile(r"[\s，。！？!?,.~～…、；;：:()（）\[\]【】\"'“”‘’「」『』·—\-_+=*/\\<>《》^`|]+")
-_COLLAPSE_REPEAT_RE = re.compile(r"(哈|呵|嘿|嘻|嗯|哦|噢|啊|呀|呐|呢|啦|咯|呜|唔|哇|嗷|h|k|6|3)\1+", re.IGNORECASE)
+_COLLAPSE_REPEAT_RE = re.compile(r"(.)\1+", re.IGNORECASE)
 _DIGITS_RE = re.compile(r"\d+(?:\.\d+)?")
-
-_PHATIC_TOKENS = frozenset({
-    # Chinese acknowledgments & backchannels
-    "嗯", "嗯哼", "嗯呐", "嗯呢", "嗯啊", "嗯好", "嗯好的", "嗯好呀", "嗯好啊", "嗯好哒", "嗯收到",
-    "哦", "噢", "好", "好的", "好的呀", "好的呢", "好的哦", "好的啦", "好的嘛", "好的谢谢",
-    "好呀", "好啊", "好哒", "好滴", "好滴呀", "好嘞", "好吧", "好耶", "好呢", "好哦",
-    "行", "行吧", "行呀", "行啊", "可以", "可以的", "可以呀", "没问题",
-    "收到", "收到啦", "明白", "明白啦", "知道了", "知道啦", "了解", "了解啦", "懂了", "懂啦",
-    "是的", "是呀", "是啊", "是呢", "对", "对的", "对呀", "对啊", "没错", "确实", "确实是",
-    "谢谢", "谢谢你", "谢谢啦", "多谢", "感谢", "不客气", "没事", "没事儿", "没关系", "不用谢", "不用客气",
-    # Laughter & short exclamations
-    "哈", "哈哈", "呵", "呵呵", "嘿", "嘿嘿", "嘻", "嘻嘻", "噗", "噗嗤", "笑死", "草",
-    "哇", "哇哦", "嗷", "呜", "唔", "诶", "哎", "哎呀", "嘛", "呐", "呀", "啊", "啦", "咯", "呢", "哦豁",
-    "牛", "厉害", "6", "66", "666", "23", "233", "2333", "?", "？",
-    # Pure phatic greetings / pings (intentionally excludes "晚安" so bedtime cues stay intact)
-    "早", "早安", "早安呀", "早安啊", "早安安", "早上好", "早上好呀", "早呀", "早啊",
-    "午安", "中午好", "下午好", "晚上好", "你好", "你好呀", "你好啊", "您好", "嗨", "哈喽", "哈喽呀", "哈喽啊",
-    "在吗", "在么", "在不在", "在嘛", "干嘛呢", "在干嘛", "干啥呢",
-    "拜", "拜拜", "拜拜啦", "再见", "再见啦", "回见", "回头见", "一会见",
-    # English phatic tokens
-    "ok", "okay", "k", "kk", "ojbk", "yes", "yep", "yeah", "yup", "sure", "alright", "roger",
-    "gotit", "nice", "cool", "good", "great", "thx", "thanks", "thankyou", "ty", "np",
-    "lol", "lmao", "haha", "hahaha", "hehe", "hh", "h", "hi", "hello", "hey", "yo", "bye", "byebye",
-    "morning", "goodmorning", "gm",
-})
 
 _JOURNAL_CONVERSATION_PREFIX = "对方当时表达："
 _JOURNAL_EMPTY_CONVERSATION_MARKERS = frozenset({
@@ -192,57 +139,31 @@ def validate_gate_engine(values: dict[str, Any]) -> None:
 
 
 def has_explicit_state_transition(text: object) -> bool:
-    """True when ``text`` contains an explicit sleep/fatigue/illness/schedule/location/mood shift."""
-    return isinstance(text, str) and bool(STATE_TRANSITION_RE.search(text))
+    """Deprecated wordlist hook; semantic transitions are judged by `<pc_meta>` / JEV / LLM."""
+    return False
 
 
 def has_state_clue(text: object) -> bool:
-    """True when ``text`` contains any direct physical, schedule, location, or mood clue."""
-    return isinstance(text, str) and bool(STATE_TRANSITION_RE.search(text) or STATE_CLUE_RE.search(text))
-
-
-def _canonicalize_phatic_token(token: str) -> str:
-    lowered = token.lower().strip()
-    if not lowered:
-        return ""
-    collapsed = _COLLAPSE_REPEAT_RE.sub(r"\1", lowered)
-    return collapsed
+    """Deprecated wordlist hook; semantic clues are judged by `<pc_meta>` / JEV / LLM."""
+    return False
 
 
 def is_trivial_phatic_dialogue(text: object) -> bool:
-    """0ms deterministic filter for trivial phatic small-talk turns without state clues.
+    """0ms purely structural pre-filter (zero natural-language wordlists).
 
-    Returns True ONLY for empty/placeholder turns, isolated neutral emoji/sticker turns,
-    or short pure phatic acks/greetings/laughter (e.g. "嗯", "好的", "哈哈", "早安").
-    NEVER returns True for turns carrying any state clue or substantive content.
+    Returns True ONLY for empty/blank text, pure CQ/bracketed media placeholders,
+    pure neutral emoji reactions, or pure punctuation/whitespace. Any natural
+    language prose is forwarded to Tier 2 semantic gating (`<pc_meta>` / JEV / LLM).
     """
     if not isinstance(text, str):
         return True
     cleaned = _ZERO_WIDTH_RE.sub("", text).strip()
     if not cleaned:
         return True
-    if has_state_clue(cleaned):
-        return False
     without_placeholders = _PLACEHOLDER_RE.sub(" ", cleaned)
     without_neutral_emoji = _NEUTRAL_EMOJI_RE.sub(" ", without_placeholders)
     parts = [part for part in _SPLIT_PUNCT_RE.split(without_neutral_emoji) if part]
-    if not parts:
-        return True
-    joined_len = sum(len(part) for part in parts)
-    if joined_len > 16:
-        return False
-    if len(parts) == 1:
-        single = parts[0].lower()
-        if single in _PHATIC_TOKENS or _canonicalize_phatic_token(single) in _PHATIC_TOKENS:
-            return True
-    # Allow short compound English/Chinese phatic phrases like "got it", "thank you", "嗯嗯 好的".
-    merged_en = "".join(parts).lower()
-    if merged_en in _PHATIC_TOKENS or _canonicalize_phatic_token(merged_en) in _PHATIC_TOKENS:
-        return True
-    return all(
-        part.lower() in _PHATIC_TOKENS or _canonicalize_phatic_token(part) in _PHATIC_TOKENS
-        for part in parts
-    )
+    return not parts
 
 
 def dialogue_slice_has_explicit_transition(dialogue_slice: Sequence[dict[str, Any]]) -> bool:
@@ -777,20 +698,10 @@ def evaluate_state_maintain_gate(
         if has_posture and bundle.turn_posture == "playful":
             is_playful = True
 
-    if isinstance(text, str) and text.strip():
-        if CONCRETE_STATE_TRANSITION_RE.search(text):
-            return StateMaintainGateDecision(True, "state_transition_re", "heuristic")
-        if is_playful:
-            return StateMaintainGateDecision(False, "laya_turn_posture_playful", "laya_bundle")
-        if has_explicit_state_transition(text):
-            return StateMaintainGateDecision(True, "state_transition_re", "heuristic")
-        if include_clues and has_state_clue(text):
-            return StateMaintainGateDecision(True, "state_clue_re", "heuristic")
-
     if is_playful:
         return StateMaintainGateDecision(False, "laya_turn_posture_playful", "laya_bundle")
 
-    return StateMaintainGateDecision(False, "no_signal", "heuristic")
+    return StateMaintainGateDecision(False, "no_signal", "structural")
 
 
 def should_run_state_maintain(

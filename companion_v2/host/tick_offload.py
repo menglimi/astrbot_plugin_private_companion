@@ -1605,11 +1605,24 @@ def stage_growth_progress(gp: GrowthProgressService) -> StagedOffload | None:
     def apply_growth(chosen):
         if chosen is not None and not gp.closed and not gp.workers:
             context, instruction, selected = chosen
+            burst = getattr(gp.app, "night_burst", None)
+            role_key = str(getattr(getattr(context, "role_binding", None), "role_key", "") or context.key)
+            if burst is not None:
+                acquired, _ = burst.try_acquire(role_key, GROWTH_PROGRESS_KIND, at=gp.tasks.now())
+                if not acquired:
+                    gp.next_checks[context.key] = gp.tasks.now()
+                    return
             worker = asyncio.create_task(
                 gp.run(context, instruction, *selected), name="companion:growth-progress"
             )
             gp.workers[context.key] = worker
-            worker.add_done_callback(lambda done: gp.app.notify())
+
+            def _on_done(_done, _burst=burst, _rk=role_key):
+                if _burst is not None:
+                    _burst.release(_rk, GROWTH_PROGRESS_KIND, at=gp.tasks.now())
+                gp.app.notify()
+
+            worker.add_done_callback(_on_done)
 
     return StagedOffload("offload", scan=scan_growth, apply=apply_growth)
 
@@ -1675,11 +1688,25 @@ def stage_self_review(sr: SelfReviewService) -> StagedOffload | None:
     def apply_self_review(chosen):
         if chosen is not None and not sr.closed and not sr.workers:
             context, instruction, key, at, job = chosen
-            sr.workers[context.key] = asyncio.create_task(
+            burst = getattr(sr.app, "night_burst", None)
+            role_key = str(getattr(getattr(context, "role_binding", None), "role_key", "") or context.key)
+            if burst is not None:
+                acquired, _ = burst.try_acquire(role_key, SELF_REVIEW_KIND, at=sr.tasks.now())
+                if not acquired:
+                    sr.next_checks[context.key] = sr.tasks.now()
+                    return
+            worker = asyncio.create_task(
                 sr._run_scheduled(context, instruction, key, at, prepared_job=job),
                 name="companion:self-review",
             )
-            sr.workers[context.key].add_done_callback(lambda done: sr.app.notify())
+            sr.workers[context.key] = worker
+
+            def _on_done(_done, _burst=burst, _rk=role_key):
+                if _burst is not None:
+                    _burst.release(_rk, SELF_REVIEW_KIND, at=sr.tasks.now())
+                sr.app.notify()
+
+            worker.add_done_callback(_on_done)
 
     return StagedOffload("offload", scan=scan_self_review, apply=apply_self_review)
 
@@ -1842,15 +1869,36 @@ def stage_journal_schedule(js: JournalScheduleDriver) -> StagedOffload | None:
         return planned
 
     def apply_journal(planned):
+        burst = getattr(js, "night_burst", None)
         for key, original, updated, run_day in planned:
-            if js._schedules.get(key) == original:
-                js._schedules[key] = updated
             if run_day is not None and key not in js._workers:
+                kind_value = getattr(getattr(original, "kind", None), "value", getattr(original, "kind", ""))
+                burst_kind = f"role.journal.{kind_value}" if kind_value in ("diary", "dream") else ""
+                ctx_obj = getattr(original, "context", None)
+                role_key = str(
+                    getattr(getattr(ctx_obj, "role_binding", None), "role_key", "")
+                    or getattr(ctx_obj, "key", "")
+                    or key
+                )
+                if burst is not None and burst_kind:
+                    acquired, _ = burst.try_acquire(role_key, burst_kind, at=js.triggers.tasks.now())
+                    if not acquired:
+                        continue
+                if js._schedules.get(key) == original:
+                    js._schedules[key] = updated
                 worker = asyncio.create_task(
                     js._run(original, run_day), name="companion:journal-daily:" + key
                 )
                 js._workers[key] = worker
-                worker.add_done_callback(lambda done: js.notify())
+
+                def _on_done(_done, _burst=burst, _rk=role_key, _bk=burst_kind):
+                    if _burst is not None and _bk:
+                        _burst.release(_rk, _bk, at=js.triggers.tasks.now())
+                    js.notify()
+
+                worker.add_done_callback(_on_done)
+            elif js._schedules.get(key) == original:
+                js._schedules[key] = updated
 
     return StagedOffload("offload", scan=prepare_due, apply=apply_journal, barrier_before=True)
 

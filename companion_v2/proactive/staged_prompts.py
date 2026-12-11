@@ -21,11 +21,12 @@ from .configuration import GROUP
 from . import rhythm
 from .official_alert_events import SOURCE_OWNER as OFFICIAL_ALERT_SOURCE_OWNER
 from .prompt_templates import effective_template
-from .prompts import (CROSS_TIMEZONE_INSTRUCTION, DIAGNOSTIC_PRESENTATION_INSTRUCTION, FOLLOW_USER_TIMEZONE_INSTRUCTION,
-                      GENERATED_IMAGE_INSTRUCTION, GREETING_INSTRUCTION, INSOMNIA_GREETING_INSTRUCTION,
+from .prompts import (CONTACT_SELF_CHECK_INSTRUCTION, CROSS_TIMEZONE_INSTRUCTION, DIAGNOSTIC_PRESENTATION_INSTRUCTION,
+                      FOLLOW_USER_TIMEZONE_INSTRUCTION, GENERATED_IMAGE_INSTRUCTION, GREETING_INSTRUCTION,
+                      INSOMNIA_GREETING_INSTRUCTION,
                       ORIGIN_INSTRUCTIONS, PURPOSE_INSTRUCTIONS, SKIP_REASONS,
-                      SOURCE_ORIGINS, TOPIC_CONTINUITY_INSTRUCTION, normalize_contact_decision_data,
-                      parse_contact_json_object, resolve_purpose_guidance,
+                      SOURCE_ORIGINS, TOPIC_CONTINUITY_INSTRUCTION, extract_proactive_self_check,
+                      normalize_contact_decision_data, parse_contact_json_object, resolve_purpose_guidance,
                       split_proactive_role_instruction)
 
 
@@ -238,6 +239,7 @@ def write_request_for(base, job, records, preferences, *, reactions_available, v
         (CROSS_TIMEZONE_INSTRUCTION if CROSS_TIMEZONE_INSTRUCTION in (base.user_instruction or "") else (
             FOLLOW_USER_TIMEZONE_INSTRUCTION if FOLLOW_USER_TIMEZONE_INSTRUCTION in (base.user_instruction or "") else ""
         )),
+        CONTACT_SELF_CHECK_INSTRUCTION if preferences.values.get("enable_llm_proactive_persona_judge") else "",
         _diagnostic_guidance(job, writing=True),
         "官方预警正文还须输出 coverage=covered 与从预警原文摘录的 coverage_quote。" if official_alert else "",
     ) if part)
@@ -250,10 +252,12 @@ def write_output(text, confidence):
     raw_data = parse_contact_json_object(text, required_keys=("text",))
     allowed = {"text", "reaction_intent", "image_prompt", "voice_intent", "voice_text", "poke_intent",
                "visual_worthy", "visual_scene_worthy", "image_subject_mode", "voice_worthy",
-               "coverage", "coverage_quote"}
+               "coverage", "coverage_quote", "self_check"}
     if type(raw_data) is not dict or set(raw_data) - allowed:
         raise ValueError("contact writing requires a body without a send decision")
     data = normalize_contact_decision_data(raw_data, required_keys=("text",))
+    if "self_check" in data and extract_proactive_self_check(data) is None:
+        raise ValueError("contact writing requires a body without a send decision")
     if type(data.get("text")) is not str or not data["text"].strip():
         raise ValueError("contact writing requires a body without a send decision")
     return {"decision": "send", "decision_confidence": confidence, **data}

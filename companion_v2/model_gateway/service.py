@@ -783,6 +783,25 @@ class LocalModelGateway:
                     run.task.task_id, plan.audit["profile"]["kind"],
                     providers[0][1].binding.provider, ordered_providers[0][1].binding.provider,
                 )
+        if is_background and round_no == 0 and allow_fallback and ordered_providers:
+            now_check = self.tasks.now()
+            connect_retries = [
+                self.background_circuit.connect_retry_at(
+                    cand.binding.provider, at=now_check, signature=routing_sig,
+                )
+                for _, cand in ordered_providers
+            ]
+            if connect_retries and all(retry is not None for retry in connect_retries):
+                earliest_retry = min(connect_retries)
+                logger.info(
+                    "[CompanionV2] 后台模型全链路处于连接熔断退避中，跳过空转请求 task=%s kind=%s retry_at=%s",
+                    run.task.task_id, plan.audit["profile"]["kind"], stamp(earliest_retry),
+                )
+                raise TaskDeferred(
+                    "provider_circuit_open",
+                    "all background providers are in transport connect backoff",
+                    retry_at=earliest_retry,
+                )
         configured_timeout = plan.audit["timeout_seconds"] if timeout_seconds is None else timeout_seconds
         effective_reasoning_policy = plan.audit.get("reasoning_policy", envelope.reasoning_policy)
         remaining_probes = set(probed_providers)
@@ -1112,6 +1131,21 @@ class LocalModelGateway:
                     })
                     if is_background and is_permanent_model_config_error(diagnostics):
                         record_background_config_failure(diagnostics)
+                    elif (is_background and diagnostics is not None
+                          and diagnostics.error_type in (_CONNECT_FAILED_TYPES | _CONNECT_TIMEOUT_TYPES)):
+                        tripped, backoff_s = self.background_circuit.record_connect_failure(
+                            provider_id,
+                            at=self.tasks.now(),
+                            reason=str(diagnostics.error_type),
+                            signature=routing_sig,
+                        )
+                        remaining_probes.discard(provider_id)
+                        if tripped:
+                            logger.warning(
+                                "[CompanionV2] 后台模型连续连接失败，进入指数退避熔断 provider=%s task=%s kind=%s error_type=%s backoff_s=%d",
+                                provider_id, run.task.task_id, plan.audit["profile"]["kind"],
+                                diagnostics.error_type, int(backoff_s),
+                            )
                     if task_error_code in CONTEXT_BLOCKING_TASK_CODES:
                         if task_error_code == "host_account_offline":
                             registration = run.supervisor.registrations.get(run.task.spec.kind)
