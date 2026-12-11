@@ -17,6 +17,7 @@ import weakref
 
 from companion_v2.execution.models import TaskContext, TaskError, encode, require
 from companion_v2.foundation.outcome import Outcome
+from .group_courtesy import DENIALS as GROUP_COURTESY_DENIALS
 
 
 logger = logging.getLogger(__name__)
@@ -51,7 +52,7 @@ def is_core_reply_turn_discarded(event: Any) -> bool:
 # rather than representing a transport or authorization fault. Suppressing them
 # cleanly at the send boundary avoids bubbling unhandled TaskError tracebacks
 # into AstrBot's RespondStage.
-SILENT_SEND_DENIAL_CODES = frozenset({"message_withdrawn"})
+SILENT_SEND_DENIAL_CODES = frozenset({"message_withdrawn"}) | GROUP_COURTESY_DENIALS
 _QQ_PACE_PLATFORMS = frozenset({"aiocqhttp", "qq_official", "qq_official_webhook"})
 # Inter-part pause around QQ Record sends (across both single-send splits and
 # separate RespondStage event.send() calls) to avoid 0ms anti-flood rejections.

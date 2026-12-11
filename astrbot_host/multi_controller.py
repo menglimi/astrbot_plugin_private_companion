@@ -1924,6 +1924,7 @@ class AstrBotMultiController:
             target = None
         if not isinstance(target, GroupTarget):
             return Outcome.failed("host_target_unavailable", "the native group route is not configured")
+        self.session.group_courtesy.observe(event, target)
         return await self.session.prepare_group(event, target)
 
     async def process_relay_group_presence(self, event, target, context):

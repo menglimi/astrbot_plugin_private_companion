@@ -85,7 +85,7 @@ from .astrbot_host.native import warm_session_settings
 from .astrbot_host.core_reply_tool_dispatch import observe_core_tool_dispatch_begin, restore_core_tool_dispatch
 from .astrbot_host.core_reply_turn_gate import close_core_reply_turn, install_core_reply_turn
 from .astrbot_host.core_reply_tool_guard import (
-    close_core_reply_tool_guard, install_core_reply_tool_guard, mark_managed_turn,
+    close_core_reply_tool_guard, install_core_reply_tool_guard, managed_turn, mark_managed_turn,
 )
 from .astrbot_host.core_reply_mentions import prepare_bare_mention_request
 from .astrbot_host.core_reply_forwards import (
@@ -138,6 +138,7 @@ from .astrbot_host.core_reply_telemetry import (
 from .astrbot_host.calendar_command import parse_calendar_command
 from .astrbot_host.functional_commands import classify_functional_command, inject_functional_command_instruction
 from .astrbot_host.group_command import receive_group_llm_command
+from .astrbot_host.group_courtesy import hold_reason as group_courtesy_reason
 from .astrbot_host.diagnostic_command import receive_diagnostic_command
 from .astrbot_host.reset_command import receive_reset_command
 from .astrbot_host.phone_command import receive_phone_command
@@ -238,6 +239,8 @@ CORE_REPLY_SEND_DENIAL_HINTS = {
     "core_reply_instruction_changed": "人格提示词在准入之后改变，本条回复作废",
     "host_persona_changed": "当前人格与准入时不同，本条回复作废",
     "message_withdrawn": "触发消息已被撤回，本条回复按撤回静默",
+    "group_quiet": "本群暂时安静，本条回复已取消",
+    "group_addressed_elsewhere": "发言人随后点名了群友，本条回复已取消",
     "group_llm_blocked": "该群已开启模型封锁，本条回复作废",
     "private_access_dialogue_denied": "该私聊用户已失去对话权限，本条回复作废",
 }
@@ -1970,7 +1973,7 @@ class PrivateCompanionV2StagingPlugin(Star):
             hint = CORE_REPLY_SEND_DENIAL_HINTS.get(
                 reason, "发送前复核未通过，这条已生成的回复没有发出")
             if reason in SILENT_SEND_DENIAL_CODES:
-                logger.info("[CompanionV2] 核心回复按撤回静默跳过发送 event_ref=%s code=%s 说明=%s",
+                logger.info("[CompanionV2] 核心回复静默跳过发送 event_ref=%s code=%s 说明=%s",
                             event_ref, reason, hint)
             else:
                 logger.warning("[CompanionV2] 核心回复发送前复核失败，这条已生成的回复没有发出 "
@@ -1980,7 +1983,11 @@ class PrivateCompanionV2StagingPlugin(Star):
             dsh = getattr(self, "_dsh_tasks", None)
             if dsh is not None:
                 dsh.confirm_sent(event, text)
-            observer = getattr(current_session(), "core_reply_observations", None)
+            session = current_session()
+            courtesy = getattr(session, "group_courtesy", None)
+            if courtesy is not None:
+                courtesy.note_sent(event)
+            observer = getattr(session, "core_reply_observations", None)
             if observer is not None:
                 observer.output(current, text, state="send_returned")
 
@@ -2334,6 +2341,10 @@ class PrivateCompanionV2StagingPlugin(Star):
                 else:
                     logger.info("[CompanionV2] 群 LLM 指令由专用流程处理 event_ref=%s", event_ref)
                 return
+            if reason := group_courtesy_reason(event):
+                suppress_default_reply(event)
+                logger.info("[CompanionV2] 群聊本轮保持沉默 event_ref=%s reason=%s", event_ref, reason)
+                return
             block = (GroupLLMBlock(self.staging.runtime, now=self.staging.now)
                      if getattr(self.staging, "runtime", None) is not None else None)
             if block is not None and await asyncio.to_thread(block.status_for_target, target) is not None:
@@ -2625,7 +2636,13 @@ class PrivateCompanionV2StagingPlugin(Star):
                 if status in {"closed", "aborted", "finished"}:
                     suppress_default_reply(event)
                     return
+                if group_courtesy_reason(event):
+                    suppress_default_reply(event)
+                    return
                 if group_debounced_entries:
+                    group_debounced_entries = tuple(
+                        item for item in group_debounced_entries if not group_courtesy_reason(item[0])
+                    )
                     merge_account_id = (
                         mention_account_id
                         or (group_route.account_id if group_route is not None else None)
@@ -4408,6 +4425,15 @@ class PrivateCompanionV2StagingPlugin(Star):
     async def guard_companion_core_delivery(self, event: AstrMessageEvent):
         if _is_host_wakeup_event(event):
             return
+        if group_courtesy_reason(event) and managed_turn(event) and event.get_extra(CORE_REPLY_CONTEXT_EXTRA) is None:
+            getter = getattr(event, "get_result", None)
+            result = getter() if callable(getter) else None
+            chain = getattr(result, "chain", None)
+            if (isinstance(chain, list)
+                    and getattr(getattr(result, "result_content_type", None), "name", None) == "LLM_RESULT"):
+                suppress_recalled_turn_history(event)
+                chain.clear()
+                return
         if is_soft_barge_in_aborted(event):
             getter = getattr(event, "get_result", None)
             result = getter() if callable(getter) else None

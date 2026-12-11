@@ -100,6 +100,7 @@ from .model_settings import (
 )
 from .group_settings import GroupTarget
 from .group_admission import group_trigger_facts, mentioned_account_ids
+from .group_courtesy import GroupCourtesy, hold_reason, require_group_courtesy
 from .voice import NativeVoiceReply, singsing_config_origin, singsing_route_available
 from .relay_tools import RelayToolPort
 
@@ -794,6 +795,7 @@ class MultiHostSession:
         if callable(getattr(native_tool_port, "bind_role_guard", None)):
             native_tool_port.bind_role_guard(self.bridge.verify_role, self.bridge.verified_persona)
         self._intake = defaultdict(asyncio.Lock, {target.target_id: asyncio.Lock() for target in settings.all_targets})
+        self.group_courtesy = GroupCourtesy(clock=lambda: self.now().timestamp())
         from .core_reply_maintenance import CoreReplyMaintenance
         self.core_reply_maintenance = CoreReplyMaintenance(self)
         self.core_reply_observations = None
@@ -1494,6 +1496,10 @@ class MultiHostSession:
                     format_forwards_for_observation,
                     get_parsed_forwards,
                 )
+                courtesy_turn = self.group_courtesy.observe(event, target)
+                needs_courtesy_settings = self.group_courtesy.needs_wakeup_settings(courtesy_turn)
+                if reply_candidate and hold_reason(event) and not needs_courtesy_settings:
+                    return Outcome.success({"admitted": False, "reason": hold_reason(event)})
                 parsed_forwards = get_parsed_forwards(event)
                 captured = require(await self.bridge.capture_text_only(
                     event, include_parsed_forwards=False if parsed_forwards is not None else True))
@@ -1508,7 +1514,25 @@ class MultiHostSession:
                 # when AstrBotInboundAdapter resolves the persona a second time.
                 with self.runtime.transaction():
                     context = self.authority.groups.select(target, captured)
+                participation = getattr(getattr(self.application, "tools", None), "group_participation", None)
                 reply_snapshot = None
+                if needs_courtesy_settings:
+                    from companion_v2.conversation.reply_settings import GROUP, group_wakeup_settings
+                    reply_snapshot = await asyncio.to_thread(
+                        self.application.reply_settings.snapshot, context.actor, context, self.now(),
+                    )
+                    courtesy_settings = {
+                        key.removeprefix(GROUP + "."): value for key, value in reply_snapshot.values.items()
+                    }
+                    reply_ids = courtesy_turn.facts["reply_ids"]
+                    known_quote = bool(reply_ids and participation is not None and await asyncio.to_thread(
+                        participation.admission._quoted_reply, context, reply_ids, captured.instruction, captured.at,
+                    ))
+                    self.group_courtesy.apply_wakeup_settings(
+                        courtesy_turn, group_wakeup_settings(courtesy_settings), quoted_bot=known_quote,
+                    )
+                    if reply_candidate and hold_reason(event):
+                        return Outcome.success({"admitted": False, "reason": hold_reason(event)})
                 if parsed_forwards is not None:
                     from companion_v2.conversation.reply_settings import GROUP
                     try:
@@ -1540,8 +1564,6 @@ class MultiHostSession:
                 # handlers run.  Do the same after the authenticated binding is
                 # committed, so a later media/model failure cannot erase this
                 # message from the next group turn's reference material.
-                participation = getattr(getattr(self.application, "tools", None),
-                                        "group_participation", None)
                 observe_early = getattr(participation, "observe_early", None)
                 if callable(observe_early):
                     observe_early(context, text=(latest_native_text if isinstance(latest_native_text, str)
@@ -1563,6 +1585,8 @@ class MultiHostSession:
 
                 await asyncio.to_thread(record_group_observation)
                 if reply_candidate:
+                    if reason := hold_reason(event):
+                        return Outcome.success({"admitted": False, "reason": reason})
                     from companion_v2.role_work.life.rest_gate import group_sleep_mute_decision
                     values = await asyncio.to_thread(group_participation_settings, self.runtime, context)
                     facts = group_trigger_facts(event, context.scope.account_id)
@@ -2658,6 +2682,7 @@ class MultiHostSession:
                     require(self.application.tasks.check_context_access(
                         current, action="conversation.reply", observed_at=self.now()))
                     self.authority.group_delivery.access(target)
+                    require_group_courtesy(event)
                 return Outcome.success(True)
             except TaskError as error:
                 return Outcome.failed(error.code, str(error))

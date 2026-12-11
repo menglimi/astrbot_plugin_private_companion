@@ -100,6 +100,52 @@ class GroupReplyAdmissionTests(GroupFixture, unittest.IsolatedAsyncioTestCase):
                     reset=(), expected_revision=owner.read(target, fields).revision, observed_at=self.clock.now())
         return context
 
+    async def test_delayed_standalone_mention_revokes_unsent_group_reply(self):
+        first = self.event("late-target-question", "这个问题有人知道怎么处理吗")
+        prepared = await self.core_turn(first)
+        other_sender = self.event("other-mention", "", sender="201")
+        other_sender.message_obj.message = [NS(type="At", qq="202")]
+        await self.plugin.observe_companion_group_early(other_sender)
+        self.assertTrue((await self.controller.authorize_core_reply(first, prepared)).is_success)
+
+        self.clock.advance(timedelta(seconds=6))
+        redirect = self.event("late-target-mention", "")
+        redirect.message_obj.message = [NS(type="At", qq="202")]
+        await self.plugin.observe_companion_group_early(redirect)
+        await self.plugin.receive_companion_message(redirect)
+        self.assertTrue(redirect.call_llm)
+        result = await self.controller.authorize_core_reply(first, prepared)
+        self.assertEqual(result.failure.code, "group_addressed_elsewhere")
+        await self.core_send(first)
+        self.assertEqual(first.sent, [])
+        saved = self.admission.recorded_core_reply(prepared["context"], prepared["event_id"])
+        self.assertEqual((saved["send_state"], saved["send_returns"]), ("denied", 0))
+
+    async def test_group_pause_wakeup_name_release_owner_and_expiry(self):
+        await self.configure(group_wakeup_bot_name="小柚")
+        pause = self.event("pause-group", "小柚，先安静一会儿")
+        await self.plugin.observe_companion_group_early(pause)
+        await self.plugin.receive_companion_message(pause)
+        self.assertTrue(pause.call_llm)
+
+        blocked = self.event("during-pause", "你听得见吗？", mention=True)
+        self.assertEqual((await self.candidate(blocked))["reason"], "group_quiet")
+        stranger = self.event("stranger-release", "可以说话了", sender="201")
+        await self.plugin.observe_companion_group_early(stranger)
+        self.assertEqual((await self.candidate(self.event("still-paused", "你听得见吗？", mention=True)))["reason"],
+                         "group_quiet")
+        released = self.event("owner-release", "回来吧")
+        await self.plugin.observe_companion_group_early(released)
+        self.assertTrue((await self.candidate(self.event("after-release", "你听得见吗？", mention=True)))["admitted"])
+
+        pause_again = self.event("pause-again", "消停会", mention=True)
+        await self.plugin.observe_companion_group_early(pause_again)
+        self.assertTrue(
+            (await self.candidate(self.event("other-group", "你好", mention=True, target="group-b")))["admitted"]
+        )
+        self.clock.advance(timedelta(minutes=10))
+        self.assertTrue((await self.candidate(self.event("after-expiry", "你好", mention=True)))["admitted"])
+
     async def test_cleanup_role_defaults_preserve_explicit_group_overrides(self):
         context = (await self.controller.observe_group_early(self.group_event(identifier="reply-role-scope"))).unwrap()
         target = target_for(context)

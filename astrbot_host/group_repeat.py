@@ -239,6 +239,9 @@ async def receive_group_repeat(controller, event, target, admission, *, prepared
         if isinstance(error, Exception):
             raise TaskError("group_repeat_send_unknown", "repeat send outcome is unknown; it will not be replayed") from error
         raise
+    courtesy = getattr(session, "group_courtesy", None)
+    if courtesy is not None:
+        courtesy.note_sent(event)
     await asyncio.to_thread(_observe, actions.finish, context, native.event_id, state="returned")
     await asyncio.to_thread(
         _observe, ledger.mark_core_reply, context, native.event_id, stage="send_returned", at=controller.now(),
