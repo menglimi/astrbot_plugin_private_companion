@@ -5,7 +5,7 @@
 ## 1. 设计原则
 
 - **复用现有移动端网关（`6322` 端口）**：不新增监听端口，直接复用现有会话鉴权（`Authorization: Bearer` / `X-Companion-Mobile-Token`）、256KB 请求体上限与统一信封（`{ok, data}` / `{ok, message}`）。
-- **物理隔离、不改华为云端链路**：数据落独立表 `<data_root>/unified_health.db`（表 `health_daily`），不写华为 `health.db`，华为现有绑定与主动联系链路零改动。
+- **物理隔离、不改华为云端链路**：数据落独立表 `<runtime.data_root>/extensions/reality/unified_health.db`（表 `health_daily`），不写华为 `health.db`，华为现有绑定与主动联系链路零改动。
 - **身份唯一由令牌绑定决定**：请求体禁止携带 `user_id` / `uid` / `account_id` 等身份字段（出现直接返回 `403`）。
 - **按天幂等 + 单调守卫**：唯一键 `(user_id, source, date)`；`captured_at` 小于已存值拒绝（`stale_captured_at`），相等幂等（`deduplicated: true`），更大覆盖；90 天滚动清理。
 - **多源不叠加**：私聊上下文投影（`project_daily_health_context`）自动按最新 `captured_at` 选取单一最新来源，不将多个平台步数/睡眠叠加，且严格仅限已授权私聊窗口（永不进群聊）。

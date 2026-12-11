@@ -1,6 +1,6 @@
 """SQLite persistence for platform-agnostic daily health snapshots.
 
-Stored in <data_root>/unified_health.db, physically isolated from Huawei Health.
+Stored in the Reality data directory, physically isolated from Huawei Health.
 Enforces unique key (user_id, source, date), monotonic captured_at guard, and 90-day retention.
 """
 
@@ -35,6 +35,8 @@ CREATE INDEX IF NOT EXISTS idx_health_daily_user_updated
 
 class UnifiedHealthStore:
     """Thread-safe SQLite store for POST /health/snapshot."""
+
+    DATABASE_FILENAME = "unified_health.db"
 
     def __init__(self, db_path: Path | str) -> None:
         self.db_path = Path(db_path)
@@ -135,6 +137,60 @@ class UnifiedHealthStore:
             "days_rejected": rejected,
             "deduplicated": days_written > 0 and dedup_hits == days_written,
             "received_at": int(now_epoch),
+        }
+
+    @staticmethod
+    def read_dashboard_summary(db_path: Path | None) -> dict[str, Any]:
+        """Read installation-wide source counts without creating a database."""
+        empty = {
+            "available": False,
+            "sources": [],
+            "total_days": 0,
+            "latest_date": "",
+            "latest_source": "",
+            "latest_captured_at": 0,
+        }
+        if db_path is None:
+            return empty
+
+        try:
+            if not db_path.is_file():
+                return empty
+            conn = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=2.0)
+            try:
+                conn.row_factory = sqlite3.Row
+                rows = conn.execute(
+                    """
+                    SELECT source, COUNT(DISTINCT date) AS days, MAX(date) AS latest_date,
+                           MAX(captured_at) AS captured_at,
+                           (SELECT COUNT(DISTINCT date) FROM health_daily) AS total_days
+                    FROM health_daily
+                    GROUP BY source
+                    ORDER BY MAX(captured_at) DESC, source
+                    """
+                ).fetchall()
+            finally:
+                conn.close()
+        except (OSError, sqlite3.Error):
+            return empty
+        if not rows:
+            return empty
+
+        sources = [
+            {
+                "source": row["source"], "days": row["days"],
+                "latest_date": row["latest_date"], "captured_at": row["captured_at"],
+            }
+            for row in rows
+        ]
+        latest = sources[0]
+        return {
+            "available": True,
+            "sources": sources,
+            "total_days": rows[0]["total_days"],
+            "latest_date": latest["latest_date"],
+            "latest_source": latest["source"],
+            "latest_captured_at": latest["captured_at"],
         }
 
     def list_recent(

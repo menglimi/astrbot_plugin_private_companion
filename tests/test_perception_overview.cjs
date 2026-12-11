@@ -14,7 +14,7 @@ class FixedDate extends Date {
   static now() { return fixedNow.getTime(); }
 }
 
-function harness({windowKind="private",balanceSource=null,runtimeWeatherState="available",mihomeEnabled=true,balanceEnabled=true,automaticAllowed=true,balanceConfigured=false,balanceResponse=null,otherInjections=[{label:"参考资料",detail:"本轮加入 1 项"}],recallEnabled=true,recallEntries=[{local_time:"17:42",withdrawn_at:"2026-10-01T09:42:00Z",author:"user-1",text:"周末去公园走走"}],imageTask=true,imageProviderId="image-live",imagePreferred=null,huaweiBound=false,huaweiLatest=null,materialPool={state:"ready",checked_at:"2026-10-01T09:50:00Z",count:2,items:[{title:"AI 早报一",detail:"摘要一",note:"橘鸦 AI 早报",captured_at:"2026-10-01T09:50:00Z"},{title:"AI 早报二",detail:"摘要二",note:"橘鸦 AI 早报",captured_at:"2026-10-01T09:48:00Z"}]},contactDates=[{calendar:"gregorian",month:10,day:3,label:"相识纪念日"}],contactLookaheadDays=3}={}) {
+function harness({windowKind="private",balanceSource=null,runtimeWeatherState="available",mihomeEnabled=true,balanceEnabled=true,automaticAllowed=true,balanceConfigured=false,balanceResponse=null,otherInjections=[{label:"参考资料",detail:"本轮加入 1 项"}],recallEnabled=true,recallEntries=[{local_time:"17:42",withdrawn_at:"2026-10-01T09:42:00Z",author:"user-1",text:"周末去公园走走"}],imageTask=true,imageProviderId="image-live",imagePreferred=null,huaweiBound=false,huaweiLatest=null,mobileHealthSnapshots=null,materialPool={state:"ready",checked_at:"2026-10-01T09:50:00Z",count:2,items:[{title:"AI 早报一",detail:"摘要一",note:"橘鸦 AI 早报",captured_at:"2026-10-01T09:50:00Z"},{title:"AI 早报二",detail:"摘要二",note:"橘鸦 AI 早报",captured_at:"2026-10-01T09:48:00Z"}]},contactDates=[{calendar:"gregorian",month:10,day:3,label:"相识纪念日"}],contactLookaheadDays=3}={}) {
   let listener = null, intervalCallback = null, cleared = false, requested = [], bridgeRequests = [];
   const runtimeQueries = [];
   const failedRequests = new Set(), tabActivations = [], focused = [];
@@ -94,7 +94,7 @@ function harness({windowKind="private",balanceSource=null,runtimeWeatherState="a
         providers:[{id:"tts-main",label:"TTS 主路由",model:"tts-live"}],catalog_state:"ready",voice_enabled:true};
       if (route.endsWith("/image")) return {actions:[{action:"image.generate",enabled:true,
         owner:"Image 扩展",provider_id:imageProviderId,state:"ready"}],preferred_image:imagePreferred};
-      if (route === "huawei-health/status") return {bound:huaweiBound,latest:huaweiLatest,
+      if (route === "huawei-health/status") return {bound:huaweiBound,latest:huaweiLatest,mobile_snapshots:mobileHealthSnapshots,
         token:{cached:false,left:0},cookie:{exists:false,count:0},credentials:{state:huaweiBound?"ok":"absent"},
         login:{state:"IDLE"},browser:{found:true}};
       if (route === "reply/recalls") return {enabled:recallEnabled,entries:recallEntries};
@@ -329,6 +329,21 @@ test("dashboard prefers an actual Huawei health summary when the account is boun
   assert.match(preview, /health-preview-section/);
   assert.match(preview, /昨晚睡了 7 小时 12 分/);
   assert.match(preview, /静息心率/);
+  page.page.unmount();
+});
+
+test("overview shows mobile snapshot sync without a Huawei account", async () => {
+  const page = harness({mobileHealthSnapshots: {
+    available: true, latest_source: "healthkit", total_days: 2,
+    latest_date: "2026-10-01", latest_captured_at: fixedNow.getTime() / 1000 - 300,
+  }});
+  page.page.mount(page.root);
+  await new Promise(resolve => setImmediate(resolve));
+
+  const row = page.root.innerHTML.match(/<button[^>]*id="perception-channel-device-health"[\s\S]*?<\/button>/)[0];
+  assert.match(row, /Apple 健康 · 已同步 2 天/);
+  assert.match(row, /手机跨平台/);
+  assert.match(page.page.preview("device-health"), /跨平台健康快照 · 5 分钟前/);
   page.page.unmount();
 });
 

@@ -169,15 +169,49 @@ window.CompanionHuaweiHealthPage = (() => {
       <button class="button small primary" type="button" data-hw-action="refresh" ${busy || !status?.bound ? "disabled" : ""}>拉取最新健康数据</button>
     </div>`;
   }
+  const sourceLabels = {
+    healthkit: "Apple 健康（iOS）",
+    health_connect: "Android Health Connect",
+    mi_fitness: "小米运动健康",
+    huawei_health: "华为健康（手机端）",
+    samsung_health: "Samsung Health",
+    garmin: "Garmin",
+    custom: "自定义手机端",
+  };
+  function mobileSnapshotsMarkup() {
+    const snap = status?.mobile_snapshots || {};
+    const sources = Array.isArray(snap.sources) ? snap.sources : [];
+    const hasData = snap.available === true && sources.length > 0;
+    const sourceText = hasData
+      ? sources.map(item => `${sourceLabels[item.source] || item.source}（${Number(item.days) || 0} 天）`).join("、")
+      : "尚未收到手机端快照";
+    const latestTime = snap.latest_captured_at ? new Date(Number(snap.latest_captured_at) * 1000).toLocaleString("zh-CN", {hour12: false}) : "—";
+    return `<section class="hw-health-switches">
+      <div><h5>手机端同步</h5>
+      <p>配对手机 App 后开启「健康数据投递」，可按天同步 Apple 健康、Android Health Connect、小米运动健康等数据。</p></div>
+      <div class="hw-health-status">
+        <div><span>同步状态</span><strong class="${hasData ? "is-ok" : "is-warn"}">${hasData ? "已接收手机端快照" : "等待手机端上报"}</strong></div>
+        <div><span>已接入数据源</span><strong>${esc(sourceText)}</strong></div>
+        <div><span>最近日期</span><strong>${esc(snap.latest_date || "—")}</strong></div>
+        <div><span>最近上报</span><strong>${esc(latestTime)}</strong></div>
+      </div>
+    </section>`;
+  }
   function render() {
     if (!root) return;
     if (!status) {
-      root.innerHTML = `<p class="memory-notice" role="status">正在读取运动健康绑定…</p>`;
+      root.innerHTML = `<p class="memory-notice" role="status">正在读取运动健康状态…</p>`;
       return;
     }
+    const mobileReady = status?.mobile_snapshots?.available === true;
+    const huaweiReady = Boolean(status.token?.cached);
+    const badgeOk = mobileReady || huaweiReady;
+    const badgeText = mobileReady && huaweiReady ? "手机端 + 华为已连接" : mobileReady ? "手机端已同步" : huaweiReady ? "华为云端已连接" : status.bound ? "华为待验证" : "未接入";
     root.innerHTML = `<section class="hw-health-card">
-      <header><div><span class="perception-section-index">HEALTH</span><h4>运动健康</h4><p>当前数据源：华为运动健康。绑定属于当前 AstrBot 安装；健康摘要只在开启「健康感知」的私聊中使用，不进入群聊，也不会修改运动健康账号。</p></div><span class="hw-health-badge ${status.token?.cached ? "is-ok" : "is-warn"}">${status.token?.cached ? "已连接" : status.bound ? "待验证" : "未绑定"}</span></header>
+      <header><div><h4>运动健康</h4><p>健康摘要只在开启「健康感知」的私聊中使用。</p></div><span class="hw-health-badge ${badgeOk ? "is-ok" : "is-warn"}">${esc(badgeText)}</span></header>
       ${perceptionMarkup()}
+      ${mobileSnapshotsMarkup()}
+      <section class="hw-health-switches"><div><h5>华为运动健康云端直连</h5><p>绑定华为账号后可从云端独立拉取健康数据。</p></div></section>
       ${bindingMarkup()}
       ${notice ? `<p class="hw-health-note" role="status">${esc(notice)}</p>` : ""}
       <div class="hw-health-grid">
@@ -398,6 +432,7 @@ window.CompanionHuaweiHealthPage = (() => {
       Boolean(need.sms),
       Boolean(need.trust),
       value?.latest?.observed_at || "",
+      value?.mobile_snapshots || null,
     ]);
   }
   function syncPollingCopy() {

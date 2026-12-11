@@ -1297,33 +1297,42 @@ window.CompanionPerceptionOverviewPage = (() => {
     const healthBlocked = /consent|capability_role_disabled|reality_provider|reality_tool/.test(realityResult.reason || "");
     const huaweiReady = huaweiHealthState === "ready";
     const huaweiBound = huaweiReady && huaweiHealth?.bound === true;
+    const mobileSnap = huaweiReady && huaweiHealth?.mobile_snapshots && huaweiHealth.mobile_snapshots.available === true
+      ? huaweiHealth.mobile_snapshots : null;
+    const mobileSourceLabelMap = { healthkit: "Apple 健康", health_connect: "Health Connect", mi_fitness: "小米健康", huawei_health: "华为手机端", samsung_health: "三星健康", garmin: "Garmin", custom: "自定义手机端" };
+    const mobileSnapSource = mobileSnap ? (mobileSourceLabelMap[mobileSnap.latest_source] || mobileSnap.latest_source || "手机端") : "";
     const huaweiLatest = huaweiBound && huaweiHealth?.latest && typeof huaweiHealth.latest === "object"
       ? huaweiHealth.latest : null;
     const huaweiSummary = huaweiLatest && typeof huaweiLatest.summary === "string"
       ? huaweiLatest.summary.split("\n").map(line => line.trim()).find(Boolean) || "" : "";
-    const healthTitleValue = huaweiBound
-      ? huaweiLatest ? huaweiSummary.slice(0, 120) : "已绑定 · 尚无健康摘要"
-      : healthAvailable ? healthValue
-        : huaweiReady ? "运动健康账号未绑定"
-          : huaweiHealthState === "error" ? "运动健康状态暂不可读"
-            : "正在读取运动健康";
-    const healthTitleDetail = huaweiBound
-      ? huaweiLatest ? `运动健康 · ${ageLabel(huaweiLatest.observed_at)} · 只作交流背景，不做医疗判断`
-        : "账号已绑定；在「健康感知」页拉取最新摘要"
-      : healthAvailable ? `手机端最近授权上报 ${ageLabel(health.captured_at)}${huaweiReady ? " · 运动健康账号未绑定" : ""} · 只作交流背景`
-        : huaweiReady ? "在「感知 → 健康感知」里绑定运动健康账号"
-          : huaweiHealthState === "error" ? huaweiHealthError || "运动健康状态暂不可读，请到健康感知页重新读取"
-            : healthSourceDisabled ? "打开「感知 → 健康感知」里的健康摘要，并在「运动健康」卡绑定账号。"
-              : healthReason === "no_recent_telemetry" ? "接收已开启，等待手机端下一次上报；刷新不会触发采集。"
-                : healthReason === "telemetry_expired" ? "上次上报已超过有效期；等手机重新上报后再使用。"
-                  : healthBlocked ? "打开健康感知后，在「运动健康」卡完成 Cookie 或账号密码登录。"
-                    : "只显示最近一次已授权健康摘要；运动健康账号绑定和取数入口在健康感知页。";
-    const healthState = huaweiBound ? huaweiLatest ? "ready" : "pending"
-      : healthAvailable ? "ready" : huaweiReady ? "off" : huaweiHealthState === "error" ? "pending"
+    const healthTitleValue = mobileSnap
+      ? `${mobileSnapSource} · 已同步 ${Number(mobileSnap.total_days) || 0} 天（最近 ${mobileSnap.latest_date || "近期"}）`
+      : huaweiBound
+        ? huaweiLatest ? huaweiSummary.slice(0, 120) : "华为云端已绑定 · 尚无摘要"
+        : healthAvailable ? healthValue
+          : huaweiReady ? "支持手机端同步或华为直连"
+            : huaweiHealthState === "error" ? "运动健康状态暂不可读"
+              : "正在读取运动健康";
+    const healthTitleDetail = mobileSnap
+      ? `跨平台健康快照 · ${ageLabel(mobileSnap.latest_captured_at)} · 无需华为账号，只作交流背景`
+      : huaweiBound
+        ? huaweiLatest ? `华为运动健康 · ${ageLabel(huaweiLatest.observed_at)} · 只作交流背景，不做医疗判断`
+          : "华为账号已绑定；在「健康感知」页拉取最新摘要"
+        : healthAvailable ? `手机端最近授权上报 ${ageLabel(health.captured_at)} · 只作交流背景`
+          : huaweiReady ? "iOS / Android 配对手机 App 后自动同步；华为用户也可在「健康感知」页直连绑定"
+            : huaweiHealthState === "error" ? huaweiHealthError || "运动健康状态暂不可读，请到健康感知页重新读取"
+              : healthSourceDisabled ? "在「感知 → 健康感知」开启健康摘要；支持手机端自动同步或华为账号直连。"
+                : healthReason === "no_recent_telemetry" ? "接收已开启，等待手机端下一次上报；刷新不会触发采集。"
+                  : healthReason === "telemetry_expired" ? "上次上报已超过有效期；等手机重新上报后再使用。"
+                    : healthBlocked ? "在「健康感知」页开启健康感知，支持手机端跨平台同步或华为账号直连。"
+                      : "支持手机端跨平台同步（Apple 健康 / Health Connect / 小米等）或华为账号云端直连。";
+    const healthState = (mobileSnap || (huaweiBound && huaweiLatest) || healthAvailable) ? "ready"
+      : huaweiBound ? "pending" : huaweiReady ? "off" : huaweiHealthState === "error" ? "pending"
         : healthSourceDisabled || healthBlocked ? "off" : "pending";
-    const healthTag = huaweiBound ? huaweiLatest ? "已同步" : "待拉取"
-      : healthAvailable ? "手机快照" : huaweiReady ? "未绑定"
-        : huaweiHealthState === "error" ? "读取失败" : "读取中";
+    const healthTag = mobileSnap ? "手机跨平台"
+      : huaweiBound ? (huaweiLatest ? "华为已同步" : "待拉取")
+        : healthAvailable ? "手机快照" : huaweiReady ? "未接入"
+          : huaweiHealthState === "error" ? "读取失败" : "读取中";
     channel("device-health", "devices", {tab:tabHealth, icon:"heart-pulse", title:"运动健康",
       value:healthTitleValue, detail:healthTitleDetail, state:healthState, tag:healthTag});
     channel("device-camera", "devices", {tab:"config-screen:perception-detail-reality-access", icon:"camera", title:"摄像头",
@@ -1622,7 +1631,7 @@ window.CompanionPerceptionOverviewPage = (() => {
         body:previewFields([["当前状态", phoneValue], ["最近上报", phoneAvailable ? ageLabel(device.last_report_at || activity.last_report_at || realityResult.captured_at) : "暂无已授权快照"], ["使用边界", "刷新页面不会触发手机采集"]])}));
       const health = channelById("device-health");
       if (health) itemPreviewMarkup.set("device-health", previewCard({title:"运动健康", state:healthState, tag:healthTag,
-        body:(huaweiLatest?.summary ? healthSummaryMarkup(huaweiLatest.summary) : previewFields([["当前摘要", healthTitleValue], ["来源与时效", healthTitleDetail]])),
+        body:(!mobileSnap && huaweiLatest?.summary ? healthSummaryMarkup(huaweiLatest.summary) : previewFields([["当前摘要", healthTitleValue], ["来源与时效", healthTitleDetail]])),
         note:"健康摘要只作为交流背景，不做医疗判断，也不逐项播报指标。"}));
       const camera = channelById("device-camera");
       if (camera) itemPreviewMarkup.set("device-camera", previewCard({title:"摄像头", state:camera.state, tag:camera.tag,

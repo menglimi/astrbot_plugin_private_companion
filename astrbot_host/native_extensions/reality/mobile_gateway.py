@@ -2190,7 +2190,7 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         if directory is None:
             return None
         from astrbot_host.unified_health import UnifiedHealthStore
-        store = UnifiedHealthStore(Path(directory) / 'unified_health.db')
+        store = UnifiedHealthStore(Path(directory) / UnifiedHealthStore.DATABASE_FILENAME)
         self._mobile_unified_health_store = store
         return store
 

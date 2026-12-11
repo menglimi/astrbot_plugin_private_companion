@@ -104,6 +104,24 @@ test("Huawei binding card renders both cookie and account-password paths", async
   assert.match(root.innerHTML, /允许健康事件参与主动联系/);
 });
 
+test("mobile health snapshots render without a Huawei account", async () => {
+  const {root} = harness(async (_method, route) => {
+    if (route === "huawei-health/status") {
+      return {...status(), mobile_snapshots: {
+        available: true, sources: [{source: "healthkit", days: 1}],
+        latest_date: "2026-12-11", latest_captured_at: 1796958000,
+      }};
+    }
+    return {model: {edit_token: "token", settings: {health_enabled: false}}};
+  });
+
+  await flush();
+  assert.match(root.innerHTML, /手机端已同步/);
+  assert.match(root.innerHTML, /Apple 健康（iOS）（1 天）/);
+  assert.match(root.innerHTML, /2026-12-11/);
+  assert.match(root.innerHTML, /华为运动健康云端直连/);
+});
+
 test("buttons dispatch credential and cookie actions instead of doing nothing", async () => {
   const {root, requests, fields} = harness();
   await flush();
