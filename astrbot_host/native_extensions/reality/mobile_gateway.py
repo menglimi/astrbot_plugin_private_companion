@@ -646,7 +646,8 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
                 return None
             if isinstance(result, dict):
                 self._store_mobile_amap_cache(key, result)
-                self._apply_mobile_amap_result(key, result)
+                if self._apply_mobile_amap_result(key, result):
+                    await self._mobile_save_persisted_state_async()
                 return dict(result)
             return None
 

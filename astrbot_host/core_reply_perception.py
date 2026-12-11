@@ -1215,6 +1215,7 @@ def _canonical_umo_and_cid(context):
 
 
 _EAGER_APPEND_MAX_AGE = timedelta(hours=2)
+_EAGER_APPEND_TIMEOUT_SECONDS = 5.0
 
 
 def _read_scope_reset_at_sync(runtime, scope):
@@ -1245,6 +1246,7 @@ async def eager_append_background_delivery_to_conversation(
     idempotently, anchors empty conversations with one leading user boundary turn for
     Gemini/Anthropic/OpenAI, and tail-appends without mutating any earlier message
     (0% KV-cache invalidation).
+    The native lock and write share a bounded time budget.
     """
     if native_context is None or not isinstance(delivery, Mapping):
         return False
@@ -1275,7 +1277,8 @@ async def eager_append_background_delivery_to_conversation(
     _, formatted = _host_contact_entry(delivery)
     norm_formatted = _normalize_sync_text(formatted)
     norm_body = _normalize_sync_text(body)
-    try:
+
+    async def append_with_session_lock() -> bool:
         async with _acquire_session_lock(umo):
             effective_cid = cid
             if not effective_cid:
@@ -1336,6 +1339,9 @@ async def eager_append_background_delivery_to_conversation(
             history.append({"role": "assistant", "content": formatted})
             await update_conv(umo, effective_cid, history=history)
             return True
+
+    try:
+        return await asyncio.wait_for(append_with_session_lock(), timeout=_EAGER_APPEND_TIMEOUT_SECONDS)
     except Exception as exc:
         logger.warning(
             "[CompanionV2] 主动消息实时写入原生会话历史降级 owner=%s error_type=%s",

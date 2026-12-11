@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from astrbot_host.native_extensions.reality import mobile_gateway_auth_v2 as auth_v2
+from astrbot_host.native_extensions.reality import mobile_gateway
 from astrbot_host.native_extensions.reality.mobile_gateway import (
     MOBILE_STATE_FILENAME,
     MobileGatewayMixin,
@@ -96,6 +97,33 @@ class MobileGatewayV2AuthAndPersistenceTests(unittest.IsolatedAsyncioTestCase):
         self._tmp = tempfile.TemporaryDirectory(prefix='companion-mobile-v2-')
         self.addCleanup(self._tmp.cleanup)
         self.data_dir = Path(self._tmp.name)
+
+    async def test_amap_enrichment_survives_restart_before_next_location_report(self):
+        gateway = _MobileV2Harness(self.data_dir)
+        gateway._cfg.update({
+            'mobile.amap_reverse_geocode_enabled': True,
+            'mobile.amap_api_key': 'synthetic-amap-key',
+        })
+        pair, status = await gateway.call(
+            gateway.mobile_pair,
+            token=gateway._cfg['mobile.pairing_token'],
+            payload={'user_id': '200', 'device_name': 'TestPhone'},
+        )
+        self.assertEqual(status, 200)
+        token = pair['data']['session_token']
+        geocode = {'city': '杭州市', 'district': '西湖区', 'area_label': '杭州市·西湖区'}
+        with patch.object(mobile_gateway, 'reverse_geocode', return_value=geocode):
+            _, status = await gateway.call(
+                gateway.mobile_location,
+                token=token,
+                payload={'latitude': 30.25, 'longitude': 120.15},
+            )
+            self.assertEqual(status, 200)
+            await gateway._mobile_location_notify_tasks['200']
+
+        restarted = _MobileV2Harness(self.data_dir)
+        self.assertEqual(restarted._mobile_load_persisted_state(), (1, 1))
+        self.assertEqual(restarted._mobile_location_snapshot('200')['place']['amap'], geocode)
 
     async def test_health_exposes_v2_api_version_and_capabilities(self):
         gw = _MobileV2Harness(self.data_dir)

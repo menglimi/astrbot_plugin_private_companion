@@ -238,6 +238,27 @@ class ProactiveArchiveSafeAndAncestryTests(ContactScheduleFixture, unittest.Isol
 
 
 class ProactiveEagerTailAppendAndPostDeliveryPushTests(ContactScheduleFixture, unittest.IsolatedAsyncioTestCase):
+    async def test_eager_tail_append_times_out_while_session_is_busy(self):
+        scope = NS(kind=ScopeKind.PRIVATE, platform="aiocqhttp", session_id="10001",
+                   conversation_id="astrbot-conversation:cid-1")
+        delivery = {"owner": "proactive.contact", "context": NS(scope=scope),
+                    "delivered_at": "2026-12-05T11:15:21+00:00", "text": "外面起风啦"}
+        manager = _FakeConvManager(curr_cid="cid-1", initial_history=[])
+        native = NS(conversation_manager=manager)
+        lock = asyncio.Lock()
+        with (patch("astrbot_host.core_reply_perception._acquire_session_lock", return_value=lock),
+              patch("astrbot_host.core_reply_perception._EAGER_APPEND_TIMEOUT_SECONDS", 0.05)):
+            async with lock:
+                with self.assertLogs("astrbot_host.core_reply_perception", level="WARNING"):
+                    self.assertFalse(await asyncio.wait_for(
+                        eager_append_background_delivery_to_conversation(native, delivery), timeout=1,
+                    ))
+                self.assertTrue(lock.locked())
+                self.assertEqual(manager.updates, [])
+            self.assertTrue(await eager_append_background_delivery_to_conversation(native, delivery))
+            self.assertFalse(await eager_append_background_delivery_to_conversation(native, delivery))
+        self.assertEqual(len(manager.updates), 1)
+
     async def test_eager_tail_append_anchor_idempotency_voice_image_group_unopened_and_lock(self):
         role = SubjectRef("inst-test", SubjectKind.BOT, "role-alpha")
         private_scope = NS(

@@ -117,12 +117,14 @@ def _copy_with(item, key, value):
 
 
 def _current_turn_start(messages, current_prompt=None):
-    """Find the user message whose assistant/tool rounds must retain reasoning."""
+    """Find the user input that started the active assistant/tool turn."""
     prompt = current_prompt.strip() if isinstance(current_prompt, str) else ""
     last_user_index = None
     for index in range(len(messages) - 1, -1, -1):
         message = messages[index]
-        if _value(message, "role") != "user":
+        # AstrBot can attach tool-generated images and reminders as user-role
+        # messages inside the current tool turn.
+        if _value(message, "role") != "user" or _value(message, "_turn_continuation", False):
             continue
         last_user_index = index
         if not prompt:
