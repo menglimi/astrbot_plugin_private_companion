@@ -111,6 +111,7 @@ class LifeWebAPI:
                 "delete": {"kind", "local_date", "timezone"},
                 "restore": {"kind", "local_date", "body", "afterglow", "recall", "timezone"},
                 "derive": {"kind", "local_date", "timezone"},
+                "realign_journal_dependencies": {"kind", "local_date", "timezone"},
             }
             if type(data) is not dict or data.get("action") not in fields or set(data) - common - fields[data["action"]]:
                 raise ValueError("unknown command fields")

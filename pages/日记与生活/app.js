@@ -7,7 +7,7 @@
     host_not_running: "请先启动当前 V2 配置。", life_not_bound: "请先启动当前 V2 配置，以载入原角色。", authorization_revoked: "执行权限已关闭或撤销，请确认生活日程设置。",
     authorization_missing: "请先启用生活日程与执行权限。", life_view_stale: "记录或权限已经变化，请刷新后重新确认。", life_reading_unresolved: "原阅读结果尚未确定，不能重复调用。",
     life_reading_active: "当前片段仍在阅读，请完成或取消后再入睡。", life_sleeping: "角色正在睡眠，请先醒来再阅读。", life_command_invalid: "生活记录或操作信息已变化，请刷新后重新尝试。", journal_trigger_unresolved: "原书写仍在进行、结果未知或已经成功，不能重复执行。",
-    configuration_revision_conflict: "设置已变化，请刷新后重新保存。", core_access_required: "当前账号没有本体管理权限。", source_revoked: "原文已撤回，依赖它的内容已停止使用。", life_activity_not_removable: "只有已完成或已取消的阅读记录可以删除。", life_timezone_mode_invalid: "角色时区策略只支持同频陪伴或真实异地时区。" };
+    configuration_revision_conflict: "设置已变化，请刷新后重新保存。", core_access_required: "当前账号没有本体管理权限。", source_revoked: "原文已撤回，依赖它的内容已停止使用。", life_activity_not_removable: "只有已完成或已取消的阅读记录可以删除。", life_timezone_mode_invalid: "角色时区策略只支持同频陪伴或真实异地时区。", journal_dependencies_already_aligned: "这篇记录的依赖版本已是最新，无需重新对齐。" };
   let bridge, state, selected, dialogAction, dialogItem, busy = false, loading = false, loadSeq = 0, dirty = false, tab = "archive";
   let datePages = [null], datePage = 0, activityCursor = null, readingCursor = null, sleepCursor = null, polling = null;
   let openingReadingSource = false;
@@ -130,7 +130,7 @@
     const names = dependents.length
       ? `受影响记录包括 ${dependents.join("、")}${more ? `，另有 ${more} 篇` : ""}。`
       : "";
-    return `保存后，${dependentCount} 篇后续日记引用的旧版本会失效，正文与索引将暂时隐藏。${names}`;
+    return `保存后，${dependentCount} 篇后续日记引用的旧版本会失效，正文与索引将暂时隐藏。${names}可在对应记录中点击「重新对齐依赖版本」恢复。`;
   }
   const display = () => bridge?.getContext?.()?.display || {};
   function roleName() {
@@ -271,7 +271,11 @@
     }
     const actions = node("div", undefined, "actions");
     if (item.state === "deleted") actions.append(actionButton("填写正文并恢复", "restore", item));
-    else { if (!item.unavailable_reason) actions.append(actionButton("更正正文", "edit", item), actionButton("提取索引", "derive", item, true)); actions.append(actionButton("删除", "delete", item)); }
+    else {
+      if (!item.unavailable_reason) actions.append(actionButton("更正正文", "edit", item), actionButton("提取索引", "derive", item, true));
+      else if (item.unavailable_reason === "journal_dependency_changed" && item.unavailable_details?.can_realign) actions.append(actionButton("重新对齐依赖版本", "realign_journal_dependencies", item, true));
+      actions.append(actionButton("删除", "delete", item));
+    }
     detail.append(actions);
   }
   function renderActivities(background = false) {

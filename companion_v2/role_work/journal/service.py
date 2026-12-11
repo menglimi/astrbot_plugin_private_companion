@@ -4,6 +4,7 @@ Only current, unrevoked inputs are available to consumers. Subjective writing is
 never published as a factual SourceRecord or written to a relationship account.
 """
 
+from dataclasses import replace
 from datetime import datetime, timezone
 import json
 from threading import get_ident
@@ -24,6 +25,10 @@ from companion_v2.storage.repositories import OperationRepository
 from . import codec
 from .models import (DerivativeRecord, JournalEntry, JournalHead, JournalKey, JournalKind,
                      JournalReceipt, JournalRef, JournalState, local_day, revision)
+
+
+REALIGN_AUDIT_METADATA_PREFIX = "role.journal.realign.audit.v1:"
+REALIGN_AUDIT_MAX_EVENTS = 200
 
 
 class RoleJournalService:
@@ -445,3 +450,197 @@ class RoleJournalService:
                     details=details,
                 )
             return codec.derivatives_from_json(row["record_json"])
+
+    def _collect_entry_sources(self, entry, *, include_activity_evidence: bool) -> list[tuple]:
+        pairs = [(source, None) for source in entry.draft.sources]
+        if include_activity_evidence:
+            for activity in entry.activity_evidence:
+                if activity.work is not None and activity.work.source is not None:
+                    pairs.append((activity.work.source, activity.work.content_hash))
+                if activity.reading is not None:
+                    pairs.append((activity.reading.source, activity.reading.content_hash))
+        return pairs
+
+    def can_realign_dependencies(self, key, *, scope=None, recipient=None, observed_at=None) -> bool:
+        """Whether ``key`` can safely realign its direct upstream journal inputs to current ACTIVE revisions.
+
+        Returns ``True`` only when target and every upstream journal are ACTIVE,
+        at least one direct upstream journal advanced its revision, and zero
+        original sources across target or upstream ancestry are revoked, expired,
+        or audience-denied.
+        """
+        if not isinstance(key, JournalKey):
+            return False
+        at = self._time(observed_at)
+        with self.runtime.read_snapshot(), validation_batch(self.runtime, at):
+            row = self._row(key)
+            if row is None or row["state"] != JournalState.ACTIVE.value:
+                return False
+            try:
+                entry = codec.entry_from_row(row)
+            except (AttributeError, KeyError, TypeError, ValueError):
+                return False
+            if scope is not None:
+                if entry.draft.context.scope != scope or any(a.scope != scope for a in entry.activity_evidence):
+                    return False
+                if (entry.updated_at > at
+                        or key.local_date > at.astimezone(ZoneInfo(entry.draft.context.timezone)).date().isoformat()):
+                    return False
+            for source, content_hash in self._collect_entry_sources(entry, include_activity_evidence=(scope is not None)):
+                outcome = self.sources.validate_reference(source, observed_at=at)
+                if not outcome.is_success:
+                    return False
+                if recipient is not None:
+                    if scope is not None and source.scope != scope:
+                        return False
+                    audience_outcome = self.sources.validate_reference_for_audience(
+                        source, recipient=recipient, observed_at=at, expected_content_hash=content_hash,
+                    )
+                    if not audience_outcome.is_success:
+                        return False
+            has_direct_mismatch = False
+            for ref in entry.draft.journals:
+                up_row = self._row(ref.key)
+                if up_row is None or up_row["state"] != JournalState.ACTIVE.value:
+                    return False
+                if up_row["revision"] != ref.revision:
+                    has_direct_mismatch = True
+                try:
+                    self._validated(
+                        ref.key, at, expected_revision=up_row["revision"],
+                        forbidden=key, scope=scope, recipient=recipient,
+                    )
+                except TaskError:
+                    return False
+            return has_direct_mismatch
+
+    def list_realign_audit_events(self, owner) -> list[dict]:
+        """Return recorded dependency realignment audit events for ``owner``."""
+        owner_key = self._owner(owner)
+        row = self.runtime.read_one(
+            "SELECT value FROM runtime_metadata WHERE key = ?",
+            (REALIGN_AUDIT_METADATA_PREFIX + owner_key,),
+        )
+        if row is None or not row["value"]:
+            return []
+        try:
+            parsed = json.loads(row["value"])
+        except ValueError:
+            return []
+        return list(parsed) if isinstance(parsed, list) else []
+
+    def realign_journal_dependencies(
+        self,
+        key,
+        *,
+        expected_revision=None,
+        operation_id=None,
+        scope=None,
+        recipient=None,
+        observed_at=None,
+    ):
+        """Atomically align ``key``'s upstream ``journal_inputs`` to current ACTIVE revisions.
+
+        Refuses whenever target or any upstream journal is not ACTIVE, or when
+        any original source across target or upstream ancestry is revoked,
+        expired, or audience-denied.  Records a durable operation receipt and an
+        audit event in the same SQLite transaction.
+        """
+        if not isinstance(key, JournalKey):
+            raise ValueError("journal key must be explicit")
+        at = self._time(observed_at)
+        owner_key, entry_key = self._owner(key.owner), digest(key)
+        with self.runtime.transaction() as connection, validation_batch(self.runtime, at):
+            row = self._row(key)
+            if row is None or row["state"] != JournalState.ACTIVE.value:
+                raise TaskError("journal_unavailable", "only an active journal can realign its dependencies")
+            head = codec.head_from_row(row)
+            target_expected = head.revision if expected_revision is None else revision(expected_revision)
+            if head.revision != target_expected:
+                raise TaskError("journal_revision_conflict", "journal changed after this operation was prepared")
+            context = codec.context(json.loads(row["context_json"]))
+            if scope is not None and context.scope != scope:
+                raise TaskError("journal_context_mismatch", "journal belongs to another conversation")
+            if head.updated_at is not None and at < head.updated_at:
+                raise ValueError("journal update cannot move backwards in time")
+            op_id = operation_id or ("journal-realign-" + digest([entry_key, target_expected, stamp(at)]))
+            replay = self._reserve(context, op_id, [context, "realign_dependencies", target_expected], at)
+            if replay is not None:
+                return replay
+            try:
+                entry = codec.entry_from_row(row)
+            except (AttributeError, KeyError, TypeError, ValueError) as error:
+                raise TaskError("journal_unavailable", "stored journal content could not be decoded") from error
+            if scope is not None and any(a.scope != scope for a in entry.activity_evidence):
+                raise TaskError("journal_context_mismatch", "journal ancestry belongs to another conversation")
+            for source, content_hash in self._collect_entry_sources(entry, include_activity_evidence=True):
+                require(self.sources.validate_reference(source, observed_at=at))
+                if recipient is not None:
+                    if scope is not None and source.scope != scope:
+                        raise TaskError("journal_context_mismatch", "journal source belongs to another conversation")
+                    require(self.sources.validate_reference_for_audience(
+                        source, recipient=recipient, observed_at=at, expected_content_hash=content_hash,
+                    ))
+            realigned_journals: list[JournalRef] = []
+            changed_inputs: list[dict] = []
+            for ref in entry.draft.journals:
+                up_row = self._row(ref.key)
+                if up_row is None or up_row["state"] != JournalState.ACTIVE.value:
+                    raise TaskError("journal_unavailable", "upstream journal is absent or deleted")
+                up_rev = up_row["revision"]
+                self._validated(
+                    ref.key, at, expected_revision=up_rev, forbidden=key, scope=scope, recipient=recipient,
+                )
+                realigned_journals.append(JournalRef(ref.key, up_rev))
+                if up_rev != ref.revision:
+                    changed_inputs.append({
+                        "local_date": ref.key.local_date,
+                        "kind": ref.key.kind.value,
+                        "recorded_revision": ref.revision,
+                        "current_revision": up_rev,
+                    })
+            if not changed_inputs:
+                raise TaskError(
+                    "journal_dependencies_already_aligned",
+                    "journal dependencies are already aligned to current revisions",
+                )
+            updated_draft = replace(entry.draft, journals=tuple(realigned_journals))
+            updated = JournalHead(key, head.revision + 1, JournalState.ACTIVE, at)
+            content = encode(JournalEntry(JournalRef(key, updated.revision), updated_draft, entry.activity_evidence, at))
+            changed = connection.execute(
+                """UPDATE role_journals SET revision = ?, updated_at = ?, content_json = ?
+                   WHERE entry_key = ? AND revision = ? AND state = 'active'""",
+                (updated.revision, stamp(at), content, entry_key, target_expected),
+            )
+            if changed.rowcount != 1:
+                raise TaskError("journal_revision_conflict", "journal changed before commit")
+            connection.execute("DELETE FROM role_journal_derivatives WHERE entry_key = ?", (entry_key,))
+            audit_key = REALIGN_AUDIT_METADATA_PREFIX + owner_key
+            existing_audit = connection.execute(
+                "SELECT value FROM runtime_metadata WHERE key = ?", (audit_key,)
+            ).fetchone()
+            events = []
+            if existing_audit is not None and existing_audit["value"]:
+                try:
+                    parsed = json.loads(existing_audit["value"])
+                    if isinstance(parsed, list):
+                        events = parsed
+                except ValueError:
+                    events = []
+            events.append({
+                "operation_id": op_id,
+                "action": "realign_dependencies",
+                "local_date": key.local_date,
+                "kind": key.kind.value,
+                "from_revision": head.revision,
+                "to_revision": updated.revision,
+                "updated_inputs": changed_inputs,
+                "observed_at": stamp(at),
+            })
+            events = events[-REALIGN_AUDIT_MAX_EVENTS:]
+            connection.execute(
+                "INSERT INTO runtime_metadata(key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (audit_key, json.dumps(events, ensure_ascii=False)),
+            )
+            return self._finish(connection, JournalReceipt(op_id, "realign_dependencies", updated), at)
