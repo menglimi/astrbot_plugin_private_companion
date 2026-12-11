@@ -532,6 +532,7 @@ window.CompanionAppearancePage = (() => {
     if (!state) state = blank();
     root.innerHTML = `<div class="ap-page">
       <p class="ap-intro">这些偏好会按当前 Dashboard 账号保存到插件数据，点击后立即生效。主题、密度、圆角、字号与动效都会同步反映在下方预览中。</p>
+      ${window.CompanionExperiencePresets?.renderCard({variant:"compact", surface:"appearance"}) || ""}
       <section class="ap-section" aria-labelledby="ap-section-preview-title">
         <header class="ap-section-head">
           <span class="ap-section-number">01</span>
@@ -656,6 +657,7 @@ window.CompanionAppearancePage = (() => {
   }
 
   function onClick(event) {
+    if (window.CompanionExperiencePresets?.handleActionClick(event, {onRefresh: render})) return;
     const target = event.target;
     if (target && typeof target.closest === "function" && target.closest("[data-ap-config-tier-slot]")
         && window.CompanionConfigTiers?.handleTierInteraction?.(target)) {

@@ -412,6 +412,11 @@ window.CompanionDecisionPage = (() => {
   }
 
   function onClick(event) {
+    if (window.CompanionExperiencePresets?.handleActionClick(event, {onRefresh: () => {
+      const card = root?.querySelector?.("[data-experience-presets-host]");
+      if (card) card.outerHTML = window.CompanionExperiencePresets.renderCard({variant:"compact", surface:"decision"});
+      renderPanels();
+    }})) return;
     const retry = event.target?.closest?.("[data-participation-retry]");
     if (retry) {
       /* 只重读这一张卡的来源：读失败的那一处才需要重新发起，另一处不该被连带
@@ -467,6 +472,7 @@ window.CompanionDecisionPage = (() => {
         ? '<section id="layaControlCenter" class="laya-hub-host" aria-label="Laya 决策控制中心"></section>'
         : ""}</section>`).join("");
     root.innerHTML = `<div class="decision-page" data-active-view="${activeView}">
+      ${window.CompanionExperiencePresets?.renderCard({variant:"compact", surface:"decision"}) || ""}
       <nav class="decision-tabs" aria-label="群聊决策分区">
         <div class="decision-tab-list" role="tablist">${tabs}</div>
         <span class="decision-current" data-decision-current></span></nav>

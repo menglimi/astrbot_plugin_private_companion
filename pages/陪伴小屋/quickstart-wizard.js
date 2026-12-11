@@ -805,6 +805,7 @@ window.CompanionQuickstartWizard = (() => {
           ? `已选「<strong>${esc(active.title)}</strong>」：${esc(active.summary)}`
           : "已选「<strong>保留当前自定义配置</strong>」：点击下方按钮将直接进入下一步，不改动任何现有参数。"}</p>
         ${presetChangesMarkup(active)}
+        ${window.CompanionProduct?.role?.() ? (window.CompanionExperiencePresets?.renderCard({variant:"wizard", surface:"quickstart"}) || "") : ""}
         <div class="qs-actions">
           <button type="button" class="button" data-qs-action="prev" ${state.busy ? "disabled" : ""}>上一步</button>
           <button type="button" class="button primary" data-qs-action="apply-preset" ${state.busy ? "disabled" : ""}>${state.busy ? "应用中…" : (active ? `应用「${active.title}」并继续` : "保留当前配置并继续")}</button>
@@ -869,6 +870,7 @@ window.CompanionQuickstartWizard = (() => {
   }
 
   function onClick(event) {
+    if (!state.busy && window.CompanionExperiencePresets?.handleActionClick(event, {onRefresh: render})) return;
     const t = event.target;
     const stepBtn = t.closest("[data-qs-step]");
     if (stepBtn && !state.busy) {

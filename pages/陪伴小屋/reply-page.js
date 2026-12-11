@@ -1071,7 +1071,8 @@ window.CompanionReplyPage = (() => {
     if (root?.dataset?.expressionModule !== "expression-text") return;
     const host = anchor("scope");
     if (!host) return;
-    host.innerHTML = textHeroMarkup();
+    host.innerHTML = textHeroMarkup()
+      + (window.CompanionExperiencePresets?.renderCard({variant:"strip", surface:"expression"}) || "");
   }
   function textHeroMarkup() {
     const draft = draftSettings();
@@ -2522,6 +2523,7 @@ window.CompanionReplyPage = (() => {
   }
 
   function onClick(event) {
+    if (window.CompanionExperiencePresets?.handleActionClick(event, {onRefresh: renderTextHero})) return;
     const debounceScope = event.target.closest("[data-reply-debounce-fix]")?.dataset.replyDebounceFix;
     if (debounceScope === "group" || debounceScope === "private") {
       const changes = debounceOrderFix(debounceScope, instance?.state);

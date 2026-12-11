@@ -8900,6 +8900,11 @@ async function openSearchSetting(result){
   const navigationTicket=navigationIntent;
   const allowed=nav&&typeof nav.then==='function'?await nav:nav;
   if(allowed===false||jump!==tokenTaskSettingsJump)return false;
+  if(location.openExperiencePreset&&window.CompanionExperiencePresets?.openExperiencePresetDialog){
+    const outcome=await window.CompanionExperiencePresets.openExperiencePresetDialog(location.openExperiencePreset);
+    if(outcome.message)toast(outcome.message);
+    return true;
+  }
   if(location.memoryRoute&&memoryWorkspaceRoute!==location.memoryRoute){
     memoryWorkspaceRoute=location.memoryRoute;
     if(route==='manage'&&manageTab==='memory')render();
