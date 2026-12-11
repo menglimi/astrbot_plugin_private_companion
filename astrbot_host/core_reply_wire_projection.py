@@ -463,7 +463,7 @@ def _to_compaction_dict(message: Any) -> dict[str, Any]:
                 part_dict: dict[str, Any] = {}
                 if part_type is not None:
                     part_dict["type"] = str(part_type)
-                for attr in ("text", "think", "content", "id", "tool_use_id", "tool_call_id"):
+                for attr in ("text", "think", "content", "id", "tool_use_id", "tool_call_id", "signature", "encrypted"):
                     val = _value(part, attr)
                     if val is not None:
                         part_dict[attr] = val
@@ -483,6 +483,24 @@ def _to_compaction_dict(message: Any) -> dict[str, Any]:
     tool_call_id = _value(message, "tool_call_id")
     if tool_call_id is not None:
         projected["tool_call_id"] = str(tool_call_id)
+    call_id = _value(message, "call_id")
+    if call_id is not None:
+        projected["call_id"] = str(call_id)
+    reasoning_signature = _value(message, "reasoning_signature")
+    if reasoning_signature is not None:
+        projected["reasoning_signature"] = str(reasoning_signature)
+    reasoning_content = _value(message, "reasoning_content")
+    if reasoning_content is not None:
+        projected["reasoning_content"] = str(reasoning_content)
+    legacy_fn_call = _value(message, "function_call")
+    if isinstance(legacy_fn_call, Mapping):
+        projected["function_call"] = dict(legacy_fn_call)
+    legacy_tools_ids = _value(message, "tools_call_id")
+    if isinstance(legacy_tools_ids, Sequence) and not isinstance(legacy_tools_ids, (str, bytes)):
+        projected["tools_call_id"] = [str(item) for item in legacy_tools_ids]
+    legacy_tools_names = _value(message, "tools_call_name")
+    if isinstance(legacy_tools_names, Sequence) and not isinstance(legacy_tools_names, (str, bytes)):
+        projected["tools_call_name"] = [str(item) for item in legacy_tools_names]
     raw_calls = _value(message, "tool_calls")
     if isinstance(raw_calls, Sequence) and not isinstance(raw_calls, (str, bytes)):
         calls_out: list[dict[str, Any]] = []
@@ -581,7 +599,7 @@ def _condense_completed_tool_results(
         for idx, msg in enumerate(completed_body):
             if _value(msg, "role") != "tool":
                 continue
-            call_id = _value(msg, "tool_call_id")
+            call_id = _value(msg, "tool_call_id") or _value(msg, "call_id")
             tool_name = str(_value(msg, "name") or (call_names.get(str(call_id), "") if call_id else "")).strip()
             content = _value(msg, "content")
 
@@ -666,7 +684,10 @@ def _build_summary_wire_message(
         )
         msg._no_save = True
         return msg
-    return summary.to_message(role=resolved_role, max_chars=history_cfg.max_summary_chars)
+    return {
+        "role": resolved_role,
+        "content": summary.render_text(max_chars=history_cfg.max_summary_chars),
+    }
 
 
 def _compact_completed_history(

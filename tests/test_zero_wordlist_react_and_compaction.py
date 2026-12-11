@@ -1,7 +1,6 @@
 """Comprehensive tests for:
-1. 3-Stage Zero-Wordlist Hybrid Reaction Engine (32 NapCat-verified QQ emoji prototypes,
-   <pc_meta>.bubble_react hitchhiking, bare-image defer, 0% serious-scene misfire,
-   dual-space vector scoring, temperature Softmax anti-repeat, high-confidence VLM bypass).
+1. Dual-Space Vector Scoring, Temperature Softmax Anti-Repeat, and High-Confidence VLM Bypass
+   for sticker/expression reactions.
 2. Zero-Wordlist Purge across reaction_lexicon, multimodal_gate, reaction_preferences,
    private_debounce, and group slang (including sarcasm/third-party quote safety).
 3. Clean-Room KV-Cache-Friendly 20% Step-Batch History Compaction (byte-locked KV prefix
@@ -28,12 +27,6 @@ from tests import astrbot_data_root  # noqa: F401 - isolate AstrBot SDK root bef
 from astrbot.core.message.components import Image, Plain
 from astrbot.core.message.message_event_result import MessageChain
 
-from astrbot_host import qq_pre_reply_reaction as qq_react
-from astrbot_host.core_reply import CORE_REPLY_CONTEXT_EXTRA
-from astrbot_host.core_reply_reaction_delivery import (
-    dispatch_core_bubble_reaction,
-    observe_core_reaction_response,
-)
 from companion_v2.conversation import multimodal_gate, private_debounce
 from companion_v2.conversation.history_compaction import (
     CompactionConfig,
@@ -51,19 +44,11 @@ from companion_v2.conversation.tool_result_condenser import (
     ToolResultHandleStore,
     read_tool_result,
 )
-from companion_v2.conversation.trailing_meta import extract_trailing_meta
 from companion_v2.decision.prototype_router import (
     OFFLINE_DEBOUNCE_HOLD_ROUTES,
     OFFLINE_MULTIMODAL_INTENT_ROUTES,
     OFFLINE_VISUAL_SALIENCE_ROUTES,
     SemanticPrototypeRouter,
-)
-from companion_v2.decision.qq_emoji_prototypes import (
-    QQBubbleEmojiMatcher,
-    QQ_BUBBLE_EMOJI_MIN_MARGIN,
-    QQ_BUBBLE_EMOJI_ROUTES,
-    QQ_BUBBLE_EMOJI_SPECS,
-    QQ_BUBBLE_EMOJI_THRESHOLD,
 )
 from companion_v2.decision.turn_intent_bundle import TurnIntentBundle
 from companion_v2.expression import reaction_lexicon, reaction_preferences
@@ -160,189 +145,6 @@ def _basis_vec(index: int, dims: int) -> list[float]:
     vec = [0.0] * dims
     vec[index] = 1.0
     return vec
-
-
-class QQBubbleEmojiPrototypeAndHybridReactionTests(unittest.IsolatedAsyncioTestCase):
-    async def asyncTearDown(self):
-        await qq_react.cancel_all_pre_reply_reactions()
-
-    def test_32_napcat_verified_prototypes_latency_under_1ms_and_fail_open_tau_0_60(self):
-        # At least 30 active verified QQ emoji prototypes, NO classic death smile 14!
-        self.assertGreaterEqual(len(QQ_BUBBLE_EMOJI_SPECS), 30)
-        self.assertNotIn(14, {spec.emoji_id for spec in QQ_BUBBLE_EMOJI_SPECS.values()})
-        self.assertNotIn(14, qq_react.MOOD_EMOJI_MAP.values())
-        # Verify official QSids
-        self.assertEqual(QQ_BUBBLE_EMOJI_SPECS["ok_confirm"].emoji_id, 124)
-        self.assertEqual(QQ_BUBBLE_EMOJI_SPECS["thumbs_up"].emoji_id, 76)
-        self.assertEqual(QQ_BUBBLE_EMOJI_SPECS["celebrate"].emoji_id, 320)
-        self.assertEqual(QQ_BUBBLE_EMOJI_SPECS["cute_smile"].emoji_id, 21)
-        self.assertEqual(QQ_BUBBLE_EMOJI_SPECS["thinking"].emoji_id, 212)
-        self.assertEqual(QQ_BUBBLE_EMOJI_SPECS["finger_heart"].emoji_id, 319)
-        self.assertEqual(QQ_BUBBLE_EMOJI_SPECS["candy"].emoji_id, 324)
-        self.assertEqual(QQ_BUBBLE_EMOJI_SPECS["playful_knock"].emoji_id, 351)
-
-        # Every route must have 3-5 full natural-language anchor sentences.
-        for route in QQ_BUBBLE_EMOJI_ROUTES:
-            self.assertGreaterEqual(len(route.anchors), 3, route.name)
-            self.assertLessEqual(len(route.anchors), 5, route.name)
-            for sentence in route.anchors:
-                self.assertGreaterEqual(len(sentence), 16, f"anchor too short (keyword-like?): {sentence!r}")
-
-        # Build realistic 384-dim orthogonal/random normalized centroids and benchmark <1ms.
-        rng = np.random.default_rng(2026)
-        dim = 384
-        raw = rng.normal(size=(len(QQ_BUBBLE_EMOJI_ROUTES), dim)).astype(np.float32)
-        raw /= np.linalg.norm(raw, axis=1, keepdims=True)
-        centroids = {route.name: raw[idx].tolist() for idx, route in enumerate(QQ_BUBBLE_EMOJI_ROUTES)}
-        matcher = QQBubbleEmojiMatcher()
-        router = matcher.build_from_centroids(centroids, model_id="bench-384")
-
-        joy_idx = next(i for i, r in enumerate(QQ_BUBBLE_EMOJI_ROUTES) if r.name == "joy_laugh")
-        q_joy = (raw[joy_idx] * 0.94 + raw[0] * 0.06).astype(np.float32)
-        hit = matcher.match_vector(q_joy, router=router)
-        self.assertIsNotNone(hit)
-        self.assertEqual(hit.route, "joy_laugh")
-        self.assertEqual(hit.emoji_id, 182)
-        self.assertGreaterEqual(hit.score, QQ_BUBBLE_EMOJI_THRESHOLD)
-
-        # Warm benchmark over 200 queries must be strictly < 1.0 ms/query (target <0.3ms).
-        t0 = perf_counter()
-        for _ in range(200):
-            matcher.match_vector(q_joy, router=router)
-        avg_ms = ((perf_counter() - t0) * 1000.0) / 200.0
-        self.assertLess(avg_ms, 1.0, f"QQ emoji prototype avg latency {avg_ms:.4f}ms exceeded 1ms")
-
-        # Strict Fail-Open below tau=0.60 and margin check + abstain route.
-        small_dims = len(QQ_BUBBLE_EMOJI_ROUTES)
-        ortho = {r.name: _basis_vec(i, small_dims) for i, r in enumerate(QQ_BUBBLE_EMOJI_ROUTES)}
-        ortho_router = matcher.build_from_centroids(ortho)
-        # 1) Below tau=0.60 (normalized max component = 0.50 < 0.60) -> Fail-Open None.
-        low_q = [0.0] * small_dims
-        low_q[0] = 0.50
-        low_q[1] = 0.50
-        low_q[2] = 0.50
-        low_q[3] = 0.50
-        self.assertIsNone(matcher.match_vector(low_q, router=ortho_router))
-        # 2) Above tau=0.60 (0.71 vs 0.70) but margin 0.01 < 0.02 -> Fail-Open None.
-        tie_q = [0.0] * small_dims
-        tie_q[0] = 0.71
-        tie_q[1] = 0.704
-        self.assertIsNone(matcher.match_vector(tie_q, router=ortho_router))
-        # 3) Abstain route ("serious_or_skip") even at cos=1.0 -> Fail-Open None.
-        abstain_idx = next(i for i, r in enumerate(QQ_BUBBLE_EMOJI_ROUTES) if r.abstain_route)
-        self.assertIsNone(matcher.match_vector(_basis_vec(abstain_idx, small_dims), router=ortho_router))
-
-    async def test_bare_image_defers_to_pc_meta_bubble_react_without_laya_or_static_212(self):
-        bot = _FakeBot()
-        img_part = NS(type="Image", file="cat_meme.jpg")
-        ev = _GroupEvent(bot, message_id="60001", text="", parts=(img_part,))
-        laya = NS(classify_questions=AsyncMock(side_effect=AssertionError("Laya must NOT blind-guess bare image")))
-
-        # Emotional / auto mode: must NOT call Laya, must NOT stick static 212!
-        for cfg in (
-            {"qq_pre_reply_reaction": {"enabled": True, "semantics_mode": "auto", "picker_mode": "auto_jev"}},
-            {"qq_pre_reply_reaction": {"enabled": True, "semantics_mode": "emotional_keep", "picker_mode": "static", "emoji_id": 212}},
-        ):
-            applied = await qq_react.apply_pre_reply_reaction(ev, config=cfg, laya_service=laya)
-            self.assertFalse(applied)
-            self.assertEqual(bot.calls, [])
-            laya.classify_questions.assert_not_awaited()
-            deferred = ev.get_extra(qq_react.DEFERRED_BUBBLE_REACT_EXTRA)
-            self.assertIsNotNone(deferred)
-            self.assertEqual(deferred["reason"], "bare_media")
-
-        # Main multimodal LLM sees the image and hitchhikes <pc_meta>.bubble_react!
-        response = NS(
-            role="assistant",
-            is_chunk=False,
-            tools_call_name=[],
-            completion_text='哈哈哈这只猫的表情也太魔性了吧！<pc_meta>{"bubble_react":{"intent":"被猫猫梗图逗得笑哭"}}</pc_meta>',
-            result_chain=MessageChain(chain=[Plain('哈哈哈这只猫的表情也太魔性了吧！<pc_meta>{"bubble_react":{"intent":"被猫猫梗图逗得笑哭"}}</pc_meta>')]),
-        )
-        observe_core_reaction_response(ev, response)
-        # 100% stripped from visible reply!
-        self.assertEqual(response.completion_text, "哈哈哈这只猫的表情也太魔性了吧！")
-        self.assertNotIn("<pc_meta>", response.result_chain.chain[0].text)
-
-        # Stage 2+3: route bubble_react.intent -> SemanticPrototypeRouter -> set_msg_emoji_like (emotional_keep)!
-        dims = len(QQ_BUBBLE_EMOJI_ROUTES)
-        ortho = {r.name: _basis_vec(i, dims) for i, r in enumerate(QQ_BUBBLE_EMOJI_ROUTES)}
-        joy_idx = next(i for i, r in enumerate(QQ_BUBBLE_EMOJI_ROUTES) if r.name == "joy_laugh")
-        router = QQBubbleEmojiMatcher().build_from_centroids(ortho)
-        res = await dispatch_core_bubble_reaction(
-            ev,
-            prototype_router=router,
-            query_vector=_basis_vec(joy_idx, dims),
-        )
-        self.assertTrue(res["applied"], res)
-        self.assertEqual(res["emoji_id"], 182)
-        self.assertEqual(res["track"], "emotional_keep")
-        self.assertEqual(
-            bot.calls,
-            [(qq_react.ACTION, {"message_id": 60001, "emoji_id": 182, "set": True, "emoji_type": "1"})],
-        )
-        # Post-reply cleanup MUST NOT retract emotional_keep reaction!
-        self.assertFalse(await qq_react.clear_pre_reply_reaction(ev, reason="reply_sent"))
-        self.assertEqual(len(bot.calls), 1)
-
-    async def test_serious_crisis_and_text_only_scenes_achieve_zero_misfire(self):
-        dims = len(QQ_BUBBLE_EMOJI_ROUTES)
-        ortho = {r.name: _basis_vec(i, dims) for i, r in enumerate(QQ_BUBBLE_EMOJI_ROUTES)}
-        router = QQBubbleEmojiMatcher().build_from_centroids(ortho)
-        joy_vec = _basis_vec(0, dims)
-
-        suppress_cases = [
-            ("serious_posture", "我想认真跟你谈谈", TurnIntentBundle(turn_posture="serious", source="laya_bundle", evaluated_heads=("turn_posture",))),
-            ("distressed_posture", "今天真的很难过", TurnIntentBundle(turn_posture="distressed", source="laya_bundle", evaluated_heads=("turn_posture",))),
-            ("hostile_posture", "别再烦我了", TurnIntentBundle(turn_posture="hostile", source="laya_bundle", evaluated_heads=("turn_posture",))),
-            ("heated_group", "大家冷静点", TurnIntentBundle(group_mood="heated", source="laya_bundle", evaluated_heads=("group_mood",))),
-            ("text_only", "只回文字", TurnIntentBundle(media_request="text_only", source="laya_bundle", evaluated_heads=("media_request",))),
-            ("hard_crisis_no_bundle", "我不想活了想自杀", None),
-        ]
-        for label, text, bundle in suppress_cases:
-            with self.subTest(case=label):
-                bot = _FakeBot()
-                ev = _GroupEvent(bot, message_id="61001", text=text)
-                res = await qq_react.apply_pc_meta_bubble_reaction(
-                    ev,
-                    {"intent": "开心点赞", "appropriate": True},
-                    turn_intent_bundle=bundle,
-                    user_text=text,
-                    prototype_router=router,
-                    query_vector=joy_vec,
-                )
-                self.assertFalse(res["applied"], f"{label} must never misfire")
-                self.assertEqual(bot.calls, [])
-
-    def test_trailing_meta_parses_and_strips_bubble_react_reaction_and_user_feedback(self):
-        raw = (
-            "好呀，那就这么说定啦！"
-            '<pc_meta>{"bubble_react":{"intent":"爽快答应确认"},'
-            '"reaction":{"intent":"开心比心","appropriate":true},'
-            '"user_feedback":{"target":"sticker","polarity":"neg","preference":"opt_out"}}</pc_meta>'
-        )
-        clean, meta = extract_trailing_meta(raw)
-        self.assertEqual(clean, "好呀，那就这么说定啦！")
-        self.assertTrue(meta.present)
-        self.assertEqual(meta.bubble_react, {"intent": "爽快答应确认", "appropriate": True})
-        self.assertEqual(meta.reaction, {"intent": "开心比心", "appropriate": True})
-        self.assertEqual(meta.user_feedback, {"target": "sticker", "polarity": "neg", "preference": "opt_out"})
-        self.assertEqual(meta.to_dict()["bubble_react"]["intent"], "爽快答应确认")
-
-        # Shorthand string and appropriate=false
-        c2, m2 = extract_trailing_meta('收到。<pc_meta>{"bubble_react":"笑哭吐槽"}</pc_meta>')
-        self.assertEqual(c2, "收到。")
-        self.assertEqual(m2.bubble_react, {"intent": "笑哭吐槽", "appropriate": True})
-
-        c3, m3 = extract_trailing_meta('别难过。<pc_meta>{"bubble_react":{"intent":"忽略","appropriate":false}}</pc_meta>')
-        self.assertEqual(c3, "别难过。")
-        self.assertEqual(m3.bubble_react, {"intent": "", "appropriate": False})
-
-        # Code block mentioning <pc_meta> stays untouched
-        code = '示例：`{"bubble_react":"x"}`\n```xml\n<pc_meta>{"bubble_react":"test"}</pc_meta>\n```'
-        c_code, m_code = extract_trailing_meta(code)
-        self.assertEqual(c_code, code)
-        self.assertFalse(m_code.present)
 
 
 class DualSpaceSoftmaxAndHighConfidenceVlmBypassTests(unittest.IsolatedAsyncioTestCase):

@@ -219,11 +219,14 @@ def _message_text(message: Mapping[str, Any]) -> str:
             if isinstance(block, str):
                 parts.append(block)
             elif isinstance(block, Mapping):
+                block_type = str(block.get("type") or "").strip().lower()
+                if block_type in {"think", "thinking", "reasoning", "redacted_thinking"}:
+                    continue
                 if isinstance(block.get("text"), str):
                     parts.append(block["text"])
                 elif isinstance(block.get("content"), str):
                     parts.append(block["content"])
-                elif block.get("type") in {"tool_use", "tool_result"}:
+                elif block_type in {"tool_use", "tool_result"}:
                     parts.append(json.dumps(block, ensure_ascii=False, sort_keys=True))
         return "\n".join(parts)
     return ""

@@ -654,6 +654,230 @@ class ProductionRunnerCompactionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(messages[3].content[0].text, big_text)
         self.assertTrue(tool_call_pairing_is_legal(projected))
 
+    async def test_signed_reasoning_preserved_while_unsigned_trimmed_and_never_leaked_to_summary(self):
+        from astrbot.core.agent.message import ThinkPart
+
+        plugin = _make_plugin({
+            "trim_historical_reasoning": True,
+            "runtime": {
+                "kv_history_compaction_enabled": True,
+                "kv_history_compaction_max_messages": 6,
+                "kv_history_compaction_max_chars": 900,
+                "kv_history_compaction_step_ratio": 0.25,
+                "tool_result_compaction_enabled": True,
+                "tool_result_compaction_min_chars": 600,
+                "tool_result_compaction_max_chars": 350,
+            },
+        })
+        event = _FakeEvent("qq:FriendMessage:u-signed-reason")
+        mark_managed_turn(event, channel="private", event_ref="ev-signed-1")
+
+        call_signed = ToolCall(
+            id="call_signed_1",
+            function=ToolCall.FunctionBody(name="lookup_schedule", arguments='{"day":"today"}'),
+        )
+        big_out = _big_tool_payload("signed-tool")
+        messages = [
+            Message(role="system", content="稳定系统提示词"),
+            # Early turns with unsigned & encrypted/signed thinking to be compacted into rolling summary
+            Message(role="user", content="第一轮聊一下旅行计划"),
+            Message(
+                role="assistant",
+                content=[
+                    ThinkPart(think="SECRET_UNSIGNED_THOUGHT_1"),
+                    TextPart(text="好的，我们先整理路线和预算。"),
+                ],
+            ),
+            Message(role="user", content="第二轮补充酒店预算"),
+            Message(
+                role="assistant",
+                content=[
+                    ThinkPart(think="SECRET_SIGNED_COMPACTED_THOUGHT", encrypted="ENC_BLOB_OLD_001"),
+                    TextPart(text="预算先定在每晚六百以内。"),
+                ],
+            ),
+            # Later completed turn retained after compaction, carrying BOTH signed reasoning and a tool-call pair
+            Message(role="user", content="第三轮查一下今天的行程"),
+            Message(
+                role="assistant",
+                content=[
+                    ThinkPart(think="RETAINED_SIGNED_THOUGHT", encrypted="ENC_BLOB_RETAINED_999"),
+                    TextPart(text="我帮你查一下今天的日程。"),
+                ],
+                tool_calls=[call_signed],
+            ),
+            Message(role="tool", tool_call_id="call_signed_1", name="lookup_schedule", content=big_out),
+            Message(
+                role="assistant",
+                content=[
+                    ThinkPart(think="RETAINED_UNSIGNED_THOUGHT_SHOULD_TRIM"),
+                    TextPart(text="下午三点有咖啡约会。"),
+                ],
+            ),
+            # Active in-flight turn (must keep unsigned think + untouched)
+            Message(role="user", content="那我现在出发"),
+            Message(
+                role="assistant",
+                content=[
+                    ThinkPart(think="ACTIVE_TURN_THOUGHT_MUST_STAY"),
+                    TextPart(text="路上注意安全呀。"),
+                ],
+            ),
+        ]
+        tool_set = ToolSet(tools=[_DummyTool("lookup_schedule")])
+        req = ProviderRequest(
+            prompt="那我现在出发",
+            contexts=dump_messages(messages[1:], include_temporary=True),
+            conversation=NS(cid="conv-signed"),
+            func_tool=tool_set,
+        )
+        captured_kwargs = {}
+
+        class _KwargsRunner(_FakeRunner430):
+            async def _recorded_responses(self, payload, *, contexts, streaming, **kwargs):
+                captured_kwargs.update(kwargs)
+                async for item in super()._recorded_responses(payload, contexts=contexts, streaming=streaming):
+                    yield item
+
+        runner = _KwargsRunner(event, req, messages)
+        await plugin.repair_companion_core_request_history(event, req)
+        await plugin.repair_companion_core_runner_history(event, runner.run_context)
+        async for _ in runner._recorded_responses(
+            {"func_tool": tool_set},
+            contexts=runner.run_context.messages,
+            streaming=False,
+            custom_option="preserved-430",
+        ):
+            pass
+
+        self.assertEqual(captured_kwargs.get("custom_option"), "preserved-430")
+        wire = runner.wire_snapshots[-1]
+        self.assertTrue(tool_call_pairing_is_legal(wire))
+
+        # Summary must NOT leak unsigned or encrypted/signed think content!
+        summary_msg = wire[1]
+        self.assertEqual(summary_msg.role, "system")
+        self.assertIn("[Rolling Context Summary]", summary_msg.content)
+        self.assertNotIn("SECRET_UNSIGNED_THOUGHT_1", summary_msg.content)
+        self.assertNotIn("SECRET_SIGNED_COMPACTED_THOUGHT", summary_msg.content)
+        self.assertNotIn("ENC_BLOB_OLD_001", summary_msg.content)
+
+        # Retained signed-reasoning + tool_calls assistant message MUST keep encrypted ThinkPart & tool_calls verbatim!
+        signed_tool_assistant = next(
+            m for m in wire if getattr(m, "role", None) == "assistant" and getattr(m, "tool_calls", None)
+        )
+        think_parts = [p for p in signed_tool_assistant.content if getattr(p, "type", None) == "think"]
+        self.assertEqual(len(think_parts), 1)
+        self.assertEqual(think_parts[0].encrypted, "ENC_BLOB_RETAINED_999")
+        self.assertEqual(signed_tool_assistant.tool_calls[0].id, "call_signed_1")
+
+        # Paired tool result was condensed while preserving tool_call_id & name!
+        paired_tool = next(m for m in wire if getattr(m, "role", None) == "tool")
+        self.assertEqual(paired_tool.tool_call_id, "call_signed_1")
+        self.assertLessEqual(len(paired_tool.content), 350)
+
+        # Retained completed assistant with UNSIGNED think was trimmed, while active turn kept its think!
+        completed_reply = next(
+            m for m in wire
+            if getattr(m, "role", None) == "assistant"
+            and isinstance(getattr(m, "content", None), list)
+            and any(getattr(p, "text", "") == "下午三点有咖啡约会。" for p in m.content)
+        )
+        self.assertFalse(any(getattr(p, "type", None) == "think" for p in completed_reply.content))
+        active_reply = wire[-1]
+        self.assertTrue(any(getattr(p, "think", "") == "ACTIVE_TURN_THOUGHT_MUST_STAY" for p in active_reply.content))
+
+        # When trim_historical_reasoning=False, unsigned historical reasoning is preserved alongside compaction!
+        plugin_no_trim = _make_plugin({
+            "trim_historical_reasoning": False,
+            "runtime": {
+                "tool_result_compaction_enabled": True,
+                "tool_result_compaction_min_chars": 600,
+                "tool_result_compaction_max_chars": 350,
+            },
+        })
+        ev2 = _FakeEvent("qq:FriendMessage:u-signed-notrim")
+        mark_managed_turn(ev2, channel="private", event_ref="ev-signed-2")
+        runner2 = _FakeRunner430(ev2, req, list(messages))
+        await plugin_no_trim.repair_companion_core_request_history(ev2, req)
+        await plugin_no_trim.repair_companion_core_runner_history(ev2, runner2.run_context)
+        async for _ in runner2._recorded_responses({"func_tool": tool_set}, contexts=runner2.run_context.messages, streaming=False):
+            pass
+        wire2 = runner2.wire_snapshots[-1]
+        completed_reply2 = next(
+            m for m in wire2
+            if getattr(m, "role", None) == "assistant"
+            and isinstance(getattr(m, "content", None), list)
+            and any(getattr(p, "text", "") == "下午三点有咖啡约会。" for p in m.content)
+        )
+        self.assertTrue(any(getattr(p, "think", "") == "RETAINED_UNSIGNED_THOUGHT_SHOULD_TRIM" for p in completed_reply2.content))
+
+    async def test_legacy_dict_session_compatibility_no_private_wire_keys_and_atomic_legacy_tools(self):
+        """Legacy AstrBot 4.27-4.29 dict histories (without cid, with legacy dict tool_calls/function_call) stay safe."""
+        plugin = _make_plugin({
+            "runtime": {
+                "kv_history_compaction_enabled": True,
+                "kv_history_compaction_max_messages": 6,
+                "kv_history_compaction_max_chars": 700,
+                "kv_history_compaction_step_ratio": 0.25,
+                "tool_result_compaction_enabled": True,
+                "tool_result_compaction_min_chars": 500,
+                "tool_result_compaction_max_chars": 300,
+            },
+        })
+        event = _FakeEvent("qq:FriendMessage:u-legacy-session")
+        mark_managed_turn(event, channel="private", event_ref="ev-legacy-1")
+        big_legacy_tool = _big_tool_payload("legacy-tool")
+        legacy_contexts = [
+            {"role": "system", "content": "旧版系统提示词"},
+            {"role": "user", "content": "旧对话第一句，聊聊周末安排"},
+            {"role": "assistant", "content": "周末可以去逛公园，顺便吃甜品。"},
+            {"role": "user", "content": "旧对话第二句，查下天气"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {"id": "legacy_c1", "type": "function", "function": {"name": "get_weather", "arguments": "{}"}},
+                ],
+                "reasoning_signature": "sig_legacy_keep_01",
+            },
+            {"role": "tool", "tool_call_id": "legacy_c1", "content": big_legacy_tool},
+            {"role": "assistant", "content": "天气晴朗适合出门。"},
+            {"role": "user", "content": "旧对话第三句，再确认一下时间"},
+            {"role": "assistant", "content": "定在周六上午十点吧。"},
+            # Active turn in legacy dict format
+            {"role": "user", "content": "好，就这么定了"},
+        ]
+        original_snapshot = copy.deepcopy(legacy_contexts)
+        # Legacy request with conversation=None (no cid!) and no func_tool
+        req = NS(prompt="好，就这么定了", contexts=legacy_contexts, conversation=None, func_tool=None)
+        runner = _FakeRunner429(event, req, legacy_contexts)
+
+        await plugin.repair_companion_core_request_history(event, req)
+        await plugin.repair_companion_core_runner_history(event, runner.run_context)
+        projected = runner._sanitize_contexts_for_provider(legacy_contexts)
+
+        # Persisted legacy dicts are 100% untouched
+        self.assertEqual(legacy_contexts, original_snapshot)
+        # Pure dict output with ZERO private keys (e.g., no _pc_compaction_summary) on wire!
+        for item in projected:
+            self.assertIsInstance(item, dict)
+            self.assertNotIn("_pc_compaction_summary", item)
+            self.assertNotIn("_no_save", item)
+        self.assertEqual(projected[0], {"role": "system", "content": "旧版系统提示词"})
+        self.assertEqual(projected[1]["role"], "system")
+        self.assertIn("[Rolling Context Summary]", projected[1]["content"])
+        self.assertEqual(projected[-1], {"role": "user", "content": "好，就这么定了"})
+        self.assertTrue(tool_call_pairing_is_legal(projected))
+        # Retained legacy tool pair keeps reasoning_signature & tool_call_id, and condenses payload!
+        legacy_tool_msgs = [m for m in projected if m.get("role") == "tool"]
+        if legacy_tool_msgs:
+            self.assertEqual(legacy_tool_msgs[0]["tool_call_id"], "legacy_c1")
+            self.assertLessEqual(len(legacy_tool_msgs[0]["content"]), 300)
+        legacy_assistant_calls = [m for m in projected if m.get("tool_calls")]
+        if legacy_assistant_calls:
+            self.assertEqual(legacy_assistant_calls[0].get("reasoning_signature"), "sig_legacy_keep_01")
+
 
 if __name__ == "__main__":
     unittest.main()
