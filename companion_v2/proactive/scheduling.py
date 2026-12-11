@@ -1211,9 +1211,10 @@ class ContactSchedule:
         at = at or self.tasks.now()
         test_id = test_id or "diagnostic-" + digest([context.key, purpose, stamp(at)])
         source_stages = []
-        row, batch, event, receipt = self.diagnostic_receipt(
-            context, purpose, "conversation_scheduler", at)
-        preferences = require(self.contacts.preferences.read(context, observed_at=at))
+        row, batch, event, receipt = await asyncio.to_thread(
+            self.diagnostic_receipt, context, purpose, "conversation_scheduler", at
+        )
+        preferences = require(await asyncio.to_thread(self.contacts.preferences.read, context, observed_at=at))
         preferences = self._diagnostic_preferences(preferences)
 
         def finish(candidate, route):
@@ -1271,32 +1272,36 @@ class ContactSchedule:
                           self._diagnostic_route("conversation_scheduler", "日常会话调度"))
 
         if purpose == "greeting":
-            candidate = self.greeting_events.select(context, preferences, at, interaction=None)
+            candidate = await asyncio.to_thread(
+                self.greeting_events.select, context, preferences, at, interaction=None
+            )
             result = direct(candidate, "greeting_event", "问候窗口生产器")
             if result is None:
-                result = direct(self.date_events.select(context, preferences, at),
-                                "date_event", "纪念日期生产器")
+                date_candidate = await asyncio.to_thread(self.date_events.select, context, preferences, at)
+                result = direct(date_candidate, "date_event", "纪念日期生产器")
             if result is not None:
                 return result
 
         if purpose in ("life", "creation") and self.events is not None:
-            candidate, _ = self.events.select(context, preferences, at, purpose=purpose)
+            candidate, _ = await asyncio.to_thread(self.events.select, context, preferences, at, purpose=purpose)
             result = direct(candidate, "activity_event", "角色活动完成回执", "reading" if purpose == "creation" else "activity")
             if result is not None:
                 return result
         if purpose in ("life", "creation") and self.growth_events is not None:
-            candidate, _ = self.growth_events.select(context, preferences, at, purpose=purpose)
+            candidate, _ = await asyncio.to_thread(self.growth_events.select, context, preferences, at, purpose=purpose)
             result = direct(candidate, "growth_event", "角色成长进展回执",
                             "skill_growth" if purpose == "creation" else "goal_growth")
             if result is not None:
                 return result
         if purpose == "life" and self.journal_events is not None:
-            candidate, _ = self.journal_events.select(context, preferences, at)
+            candidate, _ = await asyncio.to_thread(self.journal_events.select, context, preferences, at)
             result = direct(candidate, "journal_event", "角色日记/梦境回执", "journal")
             if result is not None:
                 return result
         if purpose == "life" and self.calendar_events is not None:
-            candidate, _ = self.calendar_events.select_transitions(context, preferences, at, purpose="life")
+            candidate, _ = await asyncio.to_thread(
+                self.calendar_events.select_transitions, context, preferences, at, purpose="life"
+            )
             result = direct(candidate, "calendar_event", "角色日程结束回执", "role_plan_finished")
             if result is not None:
                 return result
@@ -1309,44 +1314,56 @@ class ContactSchedule:
                 return result
 
         if purpose in ("affection", "care") and self.reminiscence_events is not None:
-            candidate, _ = self.reminiscence_events.select(context, preferences, at, purpose=purpose)
+            candidate, _ = await asyncio.to_thread(
+                self.reminiscence_events.select, context, preferences, at, purpose=purpose
+            )
             result = direct(candidate, "reminiscence_event", "共同记忆回响生产器", purpose)
             if result is not None:
                 return result
 
         if purpose in ("affection", "care", "play", "repair", "invitation"):
-            result = direct(self.relationship_events.select(context, preferences, event, at,
-                purpose=purpose, prompt_judgement=True),
-                            "relationship_event", "关系语境候选", purpose)
+            rel_candidate = await asyncio.to_thread(
+                self.relationship_events.select, context, preferences, event, at,
+                purpose=purpose, prompt_judgement=True,
+            )
+            result = direct(rel_candidate, "relationship_event", "关系语境候选", purpose)
             if result is not None:
                 return result
 
         if purpose == "reminder" and self.calendar_events is not None:
-            candidate, _ = self.calendar_events.select(context, preferences, at)
+            candidate, _ = await asyncio.to_thread(self.calendar_events.select, context, preferences, at)
             result = direct(candidate, "calendar_event", "已接受日历约定生产器")
             if result is not None:
                 return result
 
         if purpose == "meal":
-            result = direct(self.meal_events.select(context, preferences, at),
-                            "meal_event", "本地饭点生产器")
+            meal_candidate = await asyncio.to_thread(self.meal_events.select, context, preferences, at)
+            result = direct(meal_candidate, "meal_event", "本地饭点生产器")
             if result is not None:
                 return result
 
         if purpose == "followup":
             if self.calendar_events is not None:
-                candidate, _ = self.calendar_events.select_transitions(context, preferences, at, purpose="followup")
+                candidate, _ = await asyncio.to_thread(
+                    self.calendar_events.select_transitions, context, preferences, at, purpose="followup"
+                )
                 result = direct(candidate, "calendar_event", "已结束约定余温生产器", "post_commitment")
                 if result is not None:
                     return result
-            interaction = (self.contacts.history.interaction(context, at, action=GROUP)
-                           if self.contacts.history is not None else None)
-            result = direct(self._followup_candidate(context, event, interaction, preferences, at),
-                            "followup_event", "已确认投递跟进生产器")
+            interaction = (
+                await asyncio.to_thread(self.contacts.history.interaction, context, at, action=GROUP)
+                if self.contacts.history is not None else None
+            )
+            followup_candidate = await asyncio.to_thread(
+                self._followup_candidate, context, event, interaction, preferences, at
+            )
+            result = direct(followup_candidate, "followup_event", "已确认投递跟进生产器")
             if result is not None:
                 return result
-            result = direct(self._open_loop_candidate(context, event, preferences, at),
-                            "open_loop_event", "未完话头回访生产器")
+            open_loop_candidate = await asyncio.to_thread(
+                self._open_loop_candidate, context, event, preferences, at
+            )
+            result = direct(open_loop_candidate, "open_loop_event", "未完话头回访生产器")
             if result is not None:
                 return result
 
@@ -1365,7 +1382,7 @@ class ContactSchedule:
                 producer = getattr(self, producer_name, None)
                 if producer is None:
                     continue
-                selected = producer.select(context, preferences, at)
+                selected = await asyncio.to_thread(producer.select, context, preferences, at)
                 result = await pending(producer, selected, route_id, label, variant_id)
                 if result is not None:
                     return result
@@ -1391,9 +1408,9 @@ class ContactSchedule:
         if context.scope.kind.value != "private":
             raise TaskError("setup_private_window_required", "the proactive diagnostic requires the confirmed private window")
         at = at or self.tasks.now()
-        row = self.latest_conversation(context)
+        row = await asyncio.to_thread(self.latest_conversation, context)
         if row is not None:
-            _origin, batch, event = self._origin(context, row["batch_id"], at)
+            _origin, batch, event = await asyncio.to_thread(self._origin, context, row["batch_id"], at)
             role_instruction = batch["role_instruction"]
         elif not isinstance(role_instruction, str) or not role_instruction.strip():
             raise TaskError("contact_diagnostic_source_required",

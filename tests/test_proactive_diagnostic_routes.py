@@ -1,6 +1,7 @@
 """Purpose-specific proactive diagnostics must use their production producers."""
 
 from datetime import timedelta
+from threading import get_ident
 from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import ANY, AsyncMock, Mock
@@ -83,6 +84,24 @@ class ProactiveDiagnosticRouteTests(unittest.IsolatedAsyncioTestCase):
         else:
             self.assertIn(route_id, result["diagnostic_origin"])
         expected_producer(schedule)
+
+    async def test_source_reads_run_off_the_event_loop(self):
+        schedule = self.schedule()
+        loop_thread = get_ident()
+        receipt = schedule.diagnostic_receipt
+
+        def read_receipt(*args):
+            self.assertNotEqual(get_ident(), loop_thread)
+            return receipt(*args)
+
+        def select_greeting(*args, **kwargs):
+            self.assertNotEqual(get_ident(), loop_thread)
+            return self.candidate("greeting")
+
+        schedule.diagnostic_receipt = read_receipt
+        schedule.greeting_events.select = select_greeting
+        result = await schedule.diagnostic_candidate(self.context, "greeting", at=NOW)
+        self.assertEqual(result["route"]["id"], "greeting_event")
 
     async def test_each_page_purpose_uses_its_matching_producer(self):
         cases = (
