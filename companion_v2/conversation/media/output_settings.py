@@ -106,6 +106,7 @@ def is_rule_image_request(value, *, has_images=False, turn_intent_bundle=None, e
 
 
 DEFAULTS = {
+    "chat_image_enabled": True,
     # 默认走规则引导：明确的图片请求会追加直接调用提示，工具目录保持稳定。
     "allow_user_requests": True, "trigger_mode": "rules",
     "group_enabled": True, "request_permission": "everyone",
@@ -176,6 +177,8 @@ class ImageOutputConfigurationOwner(SparseConfigurationOwner):
         current = self.read(target, fields)
         values = {key.rsplit(".", 1)[-1]: item.value for key, item in current.fields.items()}
         values.update({key.rsplit(".", 1)[-1]: value for key, value in kwargs["changes"].items()})
+        if type(values.get("chat_image_enabled", True)) is not bool:
+            raise TaskError("image_output_configuration_invalid", "chat_image_enabled must be boolean")
         for key, choices in CHOICES.items():
             if values.get(key) not in choices:
                 raise TaskError("image_output_configuration_invalid", "invalid image preference")
@@ -235,6 +238,12 @@ def _is_core_actor(runtime, actor):
     return row is not None and row["tier"] == "core"
 
 
+def _accepts_chat_image_requests(values):
+    return (values.get("chat_image_enabled") is not False
+            and bool(values.get("allow_user_requests"))
+            and values.get("trigger_mode") != "off")
+
+
 def image_request_denial(runtime, context, values):
     """Return a stable error code and reason when a user image request is denied.
 
@@ -242,7 +251,7 @@ def image_request_denial(runtime, context, values):
     helper: the policy below governs requests made in a conversation, not the
     role's own proactive image workflow.
     """
-    if not values.get("allow_user_requests") or values.get("trigger_mode") == "off":
+    if not _accepts_chat_image_requests(values):
         return ("image_requests_disabled",
                 "image requests are disabled for this role")
     scope = getattr(context, "scope", None)
@@ -282,7 +291,7 @@ def parse_scene_presets(value):
 
 
 def prompt_instruction(values):
-    if not values["allow_user_requests"] or values["trigger_mode"] == "off":
+    if not _accepts_chat_image_requests(values):
         return "当前角色已关闭用户请求生图和改图；按本轮话题自然回应，图片请求可简短说明暂不能执行。"
     formats = {"traditional": "使用简洁的英文画面标签，以逗号分隔",
                "natural": "使用连贯的自然语言描述构图、人物与场景",

@@ -397,7 +397,8 @@ window.CompanionConfigEditors = (() => {
       title: "生图偏好",
       note: "主动生图使用角色的文生图服务，并计入「生图每日额度」。图库表情包在「表情配图」中设置。",
       scopeNote: "按角色生效",
-      labels: {trigger_mode:"非指令生图", allow_user_requests:"允许用户请求生图",
+      labels: {chat_image_enabled:"对话生图总开关",
+        trigger_mode:"非指令生图", allow_user_requests:"允许用户请求生图",
         group_enabled:"允许群聊生图", request_permission:"生图权限",
         max_calls_per_turn:"单轮最多生图次数",
         image_delivery_mode:"成图投递方式",
@@ -418,6 +419,7 @@ window.CompanionConfigEditors = (() => {
         edit_fixed_prompt:"改图 · 固定提示词", edit_negative_prompt:"改图 · 负面提示词",
         scene_presets_json:"场景预设（JSON）"},
       helps:{
+        chat_image_enabled:"控制该角色在私聊和群聊中的生图及改图。关闭后会跳过对话中的生图工具和参考图准备；主动联系生图有单独开关。",
         enrichment_enabled:"默认关闭。生图前额外调用一次选定的文本模型补充画面细节，可能产生费用；失败或超时沿用原提示词。原图微调和蒙版编辑不补全。",
         enrichment_provider_id:"填写 AstrBot 已配置的文本模型服务商 ID；该模型只收到本轮原话、画面描述、有效场景和必要角色资料，不收到参考图。",
         enrichment_timeout_seconds:"允许 1–120 秒；还受本次生图任务剩余时限约束。",
@@ -445,6 +447,7 @@ window.CompanionConfigEditors = (() => {
         fixed_prompt_mode:{prepend:"前置拼接",guide:"工具引导"}},
       segmentedChoices:["trigger_mode","request_permission","image_delivery_mode","prompt_format","style","negative_mode","fixed_prompt_mode"],
       searchAliases:{
+        chat_image_enabled:["关闭画图","关闭生图","对话画图","聊天生图","发图总开关"],
         pending_image_auto_fallback:[
           "私聊已生图漏发自动补发","已生图自动补发","生图漏发补发","缓存图片自动补发",
           "pending自动补发","pending_image_auto_fallback","auto fallback",
@@ -453,7 +456,7 @@ window.CompanionConfigEditors = (() => {
       rows:{style_prompt:2,negative_prompt:2,text2img_fixed_prompt:2,text2img_negative_prompt:2,
         selfie_fixed_prompt:2,selfie_negative_prompt:2,edit_fixed_prompt:2,edit_negative_prompt:2,
         scene_presets_json:7},
-      order:["trigger_mode","allow_user_requests","group_enabled","request_permission","max_calls_per_turn",
+      order:["chat_image_enabled","trigger_mode","allow_user_requests","group_enabled","request_permission","max_calls_per_turn",
         "image_delivery_mode","inspect_generated_image","pending_image_auto_fallback",
         "proactive_enabled","proactive_probability","proactive_max_daily",
         "enrichment_enabled","enrichment_provider_id","enrichment_timeout_seconds","enrichment_max_tokens",
@@ -461,7 +464,7 @@ window.CompanionConfigEditors = (() => {
         "fixed_prompt_mode","apply_fixed_prompt_only_for_character",
         "text2img_fixed_prompt","text2img_negative_prompt","selfie_fixed_prompt","selfie_negative_prompt",
         "edit_fixed_prompt","edit_negative_prompt","scene_presets_json","translated_prompt_cache_json"],
-      sections:[{id:"triggers",title:"对话生图",fields:["trigger_mode","allow_user_requests",
+      sections:[{id:"triggers",title:"对话生图",fields:["chat_image_enabled","trigger_mode","allow_user_requests",
         "group_enabled","request_permission","max_calls_per_turn","image_delivery_mode",
         "inspect_generated_image","pending_image_auto_fallback"]},
         {id:"proactive",title:"主动生图",

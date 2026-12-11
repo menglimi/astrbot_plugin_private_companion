@@ -374,6 +374,7 @@
       cooldown_seconds: "advanced",
     }),
     "image.output": Object.freeze({
+      chat_image_enabled: "core",
       enabled: "core",
       auto_send: "core",
       trigger_mode: "core",

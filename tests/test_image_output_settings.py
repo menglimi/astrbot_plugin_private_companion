@@ -57,6 +57,10 @@ class ImageOutputSettingsTests(unittest.TestCase):
         self.assertEqual(image_request_denial(
             Runtime(), private, {**DEFAULTS, "trigger_mode": "off"})[0],
             "image_requests_disabled")
+        disabled = {**DEFAULTS, "chat_image_enabled": False}
+        for context in (private, group, core_private, core_group):
+            self.assertEqual(image_request_denial(Runtime("core"), context, disabled)[0],
+                             "image_requests_disabled")
 
     def test_scene_marker_injects_the_selected_role_preset(self):
         values = dict(DEFAULTS)
@@ -111,7 +115,8 @@ class ImageOutputSettingsTests(unittest.TestCase):
         self.assertFalse(is_rule_image_request("帮我改一下"))
 
     def test_disabled_image_requests_do_not_invite_a_tool_call(self):
-        for values in ({**DEFAULTS, "trigger_mode": "off"}, {**DEFAULTS, "allow_user_requests": False}):
+        for field, value in (("trigger_mode", "off"), ("allow_user_requests", False), ("chat_image_enabled", False)):
+            values = {**DEFAULTS, field: value}
             self.assertIn("已关闭用户请求生图和改图", prompt_instruction(values))
             self.assertNotIn("场景预设", prompt_instruction(values))
 
