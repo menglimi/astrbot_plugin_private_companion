@@ -10,17 +10,33 @@ from .state_schema import RECORD_TABLES
 
 
 _SCHEDULE_CURSOR_PREFIX = "schedule:"
+_PROPOSED_FIRST_CURSOR_PREFIX = "proposed_first:"
 
 
-def encode_schedule_cursor(record):
-    anchor = str(((record.get("schedule") or {}).get("anchor")) or "")
-    return f"{_SCHEDULE_CURSOR_PREFIX}{anchor}|{record['id']}"
+def schedule_sort_key(record, *, order_by="schedule"):
+    anchor = str((record.get("schedule") or {}).get("anchor") or "")
+    if order_by == "proposed_first":
+        pending = record.get("kind") == "commitment" and record.get("state") == "proposed"
+        return (0 if pending else 1, anchor, record["id"])
+    return anchor, record["id"]
 
 
-def decode_schedule_cursor(cursor):
-    if not cursor or not cursor.startswith(_SCHEDULE_CURSOR_PREFIX):
+def encode_schedule_cursor(record, *, order_by="schedule"):
+    key = schedule_sort_key(record, order_by=order_by)
+    prefix = _PROPOSED_FIRST_CURSOR_PREFIX if order_by == "proposed_first" else _SCHEDULE_CURSOR_PREFIX
+    return prefix + "|".join(map(str, key))
+
+
+def decode_schedule_cursor(cursor, *, order_by="schedule"):
+    prefix = _PROPOSED_FIRST_CURSOR_PREFIX if order_by == "proposed_first" else _SCHEDULE_CURSOR_PREFIX
+    if not cursor or not cursor.startswith(prefix):
         return None
-    body = cursor[len(_SCHEDULE_CURSOR_PREFIX):]
+    body = cursor[len(prefix):]
+    if order_by == "proposed_first":
+        fields = body.split("|", 2)
+        if len(fields) != 3 or fields[0] not in ("0", "1"):
+            return None
+        return int(fields[0]), fields[1], fields[2]
     if "|" not in body:
         return None
     anchor, record_id = body.split("|", 1)
@@ -55,22 +71,25 @@ class VersionedRecords:
              active_until=None, include_cancelled=True, order_by="id"):
         if type(limit) is not int or not 1 <= limit <= 100 or type(after_id) is not str:
             raise TaskError("record_page_invalid", "invalid record page")
-        if order_by not in ("id", "schedule"):
+        if order_by not in ("id", "schedule", "proposed_first"):
             raise TaskError("record_page_invalid", "invalid record ordering")
         owner = storage_key or self.owner_key(context)
         values, parameters = ["owner_key = ?"], [owner]
-        if order_by == "schedule":
-            anchor_expr = "COALESCE(json_extract(record_json, '$.schedule.anchor'), '')"
+        order_clause = "record_id"
+        if order_by in ("schedule", "proposed_first"):
+            order_clause = "COALESCE(json_extract(record_json, '$.schedule.anchor'), ''), record_id"
+            if order_by == "proposed_first":
+                order_clause = ("CASE WHEN json_extract(record_json, '$.kind') = 'commitment'"
+                                " AND json_extract(record_json, '$.state') = 'proposed' THEN 0 ELSE 1 END, "
+                                + order_clause)
             if after_id:
-                decoded = decode_schedule_cursor(after_id)
-                if decoded is not None:
-                    cursor_anchor, cursor_id = decoded
-                else:
+                decoded = decode_schedule_cursor(after_id, order_by=order_by)
+                if decoded is None:
                     found = self.get(context, after_id, storage_key=owner)
-                    cursor_anchor = str(((found.get("schedule") or {}).get("anchor")) or "") if found else ""
-                    cursor_id = after_id
-                values.append(f"({anchor_expr} > ? OR ({anchor_expr} = ? AND record_id > ?))")
-                parameters.extend((cursor_anchor, cursor_anchor, cursor_id))
+                    decoded = schedule_sort_key(found or {"id": after_id}, order_by=order_by)
+                placeholders = ", ".join("?" for _ in decoded)
+                values.append(f"({order_clause}) > ({placeholders})")
+                parameters.extend(decoded)
         else:
             values.append("record_id > ?")
             parameters.append(after_id)
@@ -99,10 +118,6 @@ class VersionedRecords:
                 OR EXISTS (SELECT 1 FROM json_each(record_json, '$.exceptions')
                            WHERE value IS NOT NULL AND value < ?))""")
             parameters.extend((until_iso, until_iso))
-        order_clause = (
-            "COALESCE(json_extract(record_json, '$.schedule.anchor'), '') ASC, record_id ASC"
-            if order_by == "schedule" else "record_id"
-        )
         parameters.append(limit)
         return tuple(json.loads(row["record_json"]) for row in self.runtime.read_all(
             f"SELECT record_json FROM {self.domain}_records WHERE {' AND '.join(values)} ORDER BY {order_clause} LIMIT ?",

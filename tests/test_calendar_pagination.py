@@ -7,10 +7,42 @@ import unittest
 from companion_v2.agenda.models import Schedule
 from companion_v2.execution.models import encode
 from tests.test_management_access import NOW
-from tests.test_role_state import StateFixture
+from tests.test_role_state import StateFixture, calendar_data
 
 
 class CalendarPaginationTests(StateFixture, unittest.IsolatedAsyncioTestCase):
+    async def test_state_calendar_paginates_pending_commitments_before_all_other_items(self):
+        _host, app, context, manager = self.setup_state()
+        for identifier, kind, hours in (
+            ("a-earlier-plan", "role_plan", 2),
+            ("b-user-report", "user_report", 3),
+            ("c-latest-plan", "role_plan", 5),
+            ("z-pending-later", "commitment", 24),
+            ("y-pending-tie", "commitment", 12),
+            ("x-pending-tie", "commitment", 12),
+        ):
+            schedule = json.loads(encode(Schedule(NOW + timedelta(hours=hours), "Asia/Shanghai")))
+            self.event_command(app, context, identifier=identifier, key=identifier,
+                               data=calendar_data(kind=kind, schedule=schedule), operator=self.core)
+
+        first = manager.status(self.core, limit=2).unwrap()["calendar"]
+        self.assertEqual([item["id"] for item in first["items"]], ["x-pending-tie", "y-pending-tie"])
+        second = manager.status(self.core, after_id=first["next_cursor"], limit=2).unwrap()["calendar"]
+        self.assertEqual([item["id"] for item in second["items"]], ["z-pending-later", "a-earlier-plan"])
+        third = manager.status(self.core, after_id=second["next_cursor"], limit=3).unwrap()["calendar"]
+        self.assertEqual([item["id"] for item in third["items"]], ["b-user-report", "c-latest-plan"])
+        self.assertIsNone(third["next_cursor"])
+
+        # The existing inventory order is still available to other callers.
+        timeline = app.calendar.inventory(context, order_by="schedule", limit=2, operator=self.core)
+        self.assertEqual([item["id"] for item in timeline["items"]], ["a-earlier-plan", "b-user-report"])
+        resumed = manager.status(self.core, after_id=timeline["next_cursor"], limit=3).unwrap()["calendar"]
+        self.assertEqual([item["id"] for item in resumed["items"]], ["c-latest-plan"])
+
+        self.event_command(app, context, identifier="x-pending-tie", action="accept", revision=1, operator=self.core)
+        updated = manager.status(self.core, limit=3).unwrap()["calendar"]
+        self.assertEqual([item["id"] for item in updated["items"]], ["y-pending-tie", "z-pending-later", "a-earlier-plan"])
+
     async def test_occurrences_only_reports_scan_truncation_when_another_record_exists(self):
         _host, app, context, _manager = self.setup_state()
         for count, hidden_last, expected_partial, expected_skipped, expected_scan_limit in (

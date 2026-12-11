@@ -200,7 +200,7 @@ class CalendarService:
                 skipped_reasons[reason] += 1
         next_cursor = None
         if len(rows) == limit:
-            next_cursor = encode_schedule_cursor(rows[-1]) if order_by == "schedule" else rows[-1]["id"]
+            next_cursor = rows[-1]["id"] if order_by == "id" else encode_schedule_cursor(rows[-1], order_by=order_by)
         return {"items": items, "skipped": skipped,
                 "skipped_reasons": {key: count for key, count in skipped_reasons.items() if count},
                 "next_cursor": next_cursor}

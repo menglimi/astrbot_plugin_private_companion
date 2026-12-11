@@ -10,7 +10,9 @@ from companion_v2.storage.codec import scope_from_row
 from companion_v2.storage.versioned_records import (
     VersionedRecords,
     decode_schedule_cursor,
+    encode_schedule_cursor,
     owner_key as conversation_owner_key,
+    schedule_sort_key,
 )
 
 
@@ -35,10 +37,6 @@ def _active_until(record, upper_bound):
         or any(datetime.fromisoformat(value) < upper_bound
                for value in (schedule["anchor"], *record["exceptions"].values()) if value)
     )
-
-
-def _schedule_sort_key(record):
-    return (str(((record.get("schedule") or {}).get("anchor")) or ""), record["id"])
 
 
 class CalendarRecords(VersionedRecords):
@@ -132,13 +130,21 @@ class CalendarRecords(VersionedRecords):
              active_until=None, include_cancelled=False, order_by="id"):
         if type(limit) is not int or not 1 <= limit <= 100 or type(after_id) is not str:
             raise TaskError("record_page_invalid", "invalid record page")
-        if order_by not in ("id", "schedule"):
+        if order_by not in ("id", "schedule", "proposed_first"):
             raise TaskError("record_page_invalid", "invalid record ordering")
         if kinds is not None:
             kinds = tuple(kinds)
             if not kinds or any(type(kind) is not str or not kind for kind in kinds):
                 raise TaskError("record_page_invalid", "invalid record kind filter")
         role_key, local_key = self.role_key(context), self.conversation_key(context)
+        schedule_cursor = None
+        if order_by != "id" and after_id:
+            schedule_cursor = decode_schedule_cursor(after_id, order_by=order_by)
+            if schedule_cursor is None:
+                anchor, identifier = decode_schedule_cursor(after_id) or ("", after_id)
+                record = self.get(context, identifier) or {"id": identifier, "schedule": {"anchor": anchor}}
+                schedule_cursor = schedule_sort_key(record, order_by=order_by)
+                after_id = encode_schedule_cursor(record, order_by=order_by)
         shared = super().list(context, after_id=after_id, limit=limit, storage_key=role_key, kinds=kinds,
                               active_since=active_since, active_until=active_until,
                               include_cancelled=include_cancelled, order_by=order_by)
@@ -146,13 +152,6 @@ class CalendarRecords(VersionedRecords):
                              active_since=active_since, active_until=active_until,
                              include_cancelled=include_cancelled, order_by=order_by)
         kind_set = set(kinds) if kinds is not None else None
-        schedule_cursor = None
-        if order_by == "schedule" and after_id:
-            schedule_cursor = decode_schedule_cursor(after_id)
-            if schedule_cursor is None:
-                found = self.get(context, after_id)
-                cursor_anchor = str(((found.get("schedule") or {}).get("anchor")) or "") if found else ""
-                schedule_cursor = (cursor_anchor, after_id)
         records = {item["id"]: item for item in shared}
         for item in self._legacy_role_plans(context):
             record = item["record"]
@@ -164,16 +163,16 @@ class CalendarRecords(VersionedRecords):
                 continue
             if kind_set is not None and record.get("kind") not in kind_set:
                 continue
-            if order_by == "schedule":
-                if schedule_cursor is not None and _schedule_sort_key(record) <= schedule_cursor:
+            if order_by != "id":
+                if schedule_cursor is not None and schedule_sort_key(record, order_by=order_by) <= schedule_cursor:
                     continue
             elif record["id"] <= after_id:
                 continue
             records.setdefault(record["id"], record)
         for record in local:
             records.setdefault(record["id"], record)
-        if order_by == "schedule":
-            return tuple(sorted(records.values(), key=_schedule_sort_key)[:limit])
+        if order_by != "id":
+            return tuple(sorted(records.values(), key=lambda record: schedule_sort_key(record, order_by=order_by))[:limit])
         return tuple(records[key] for key in sorted(records)[:limit])
 
     def shared_role_plans(self, context, *, limit=100, active_since=None):

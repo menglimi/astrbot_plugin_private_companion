@@ -117,7 +117,7 @@ class StateManagement:
             operator=operator,
             active_since=now - timedelta(days=1),
             include_cancelled=False,
-            order_by="schedule",
+            order_by="proposed_first",
         )
         for item in calendar["items"]:
             item["view_token"] = self.token(operator, access, item["id"], item["revision"])
