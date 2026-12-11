@@ -4,14 +4,19 @@ proactive continuity watermarks, and time-awareness continuity hints.
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 import json
+import time
 from types import SimpleNamespace as NS
 import unittest
+from unittest.mock import patch
 
 from astrbot_host.core_reply_context import SENT_CONTINUATION_INSTRUCTION
+import astrbot_host.core_reply_perception as core_reply_perception_mod
 from astrbot_host.core_reply_perception import (
     CORE_REPLY_CONTEXT_EXTRA,
+    _persist_synced_proactive_entries,
     _read_native_sync_watermark,
     _sync_native_contact_history,
     eager_append_background_delivery_to_conversation,
@@ -612,6 +617,100 @@ class ProactiveContinuityAndTimeAwarenessTests(MultiFixture, unittest.IsolatedAs
         self.assertEqual(g14h["band"], "overnight")
         self.assertEqual(g14h["thread_state"], "awaiting_reply_to_proactive")
         self.assertIn("awaiting_reply_to_proactive", SENT_CONTINUATION_INSTRUCTION)
+
+    async def test_on_llm_request_does_not_deadlock_when_non_reentrant_session_lock_already_held(self):
+        """Regression for P0 live deadlock: pipeline holds non-reentrant session_lock(umo) during on_llm_request."""
+        res0 = await self.controller.prepare_core_reply(self.event("first", "dl0", "你好呀"))
+        self.assertTrue(res0.is_success, res0.failure)
+        await self._flush()
+        ctx = res0.unwrap()["context"]
+        umo = f"{ctx.scope.platform}:FriendMessage:{ctx.scope.session_id}"
+        cid = ctx.scope.conversation_id.removeprefix("astrbot-conversation:").split(":v2-role:", 1)[0]
+
+        self.clock.advance(timedelta(minutes=20))
+        proactive_at = stamp(self.clock.now())
+        proactive_text = "刚忙完过来找你聊两句"
+        self.clock.advance(timedelta(minutes=15))
+
+        conv_mgr = self._fake_conv_manager(
+            umo, cid, initial_history=[{"role": "user", "content": "你好呀"}, {"role": "assistant", "content": "嗨"}]
+        )
+        conv_obj = conv_mgr._store[(umo, cid)]
+
+        ev1 = self.event("first", "dl1", "我回来啦")
+        res1 = await self.controller.prepare_core_reply(ev1)
+        self.assertTrue(res1.is_success, res1.failure)
+        await self._flush()
+        prep1 = res1.unwrap()
+        prep1.update(
+            native_contact_parts=(("sent_dl_1", 1),),
+            prompt_instruction="主动消息",
+            prompt_context_instruction="主动消息",
+            prompt_context_blocks=({"title": "主动消息", "materials": [{
+                "kind": "confirmed_background_message",
+                "content": {
+                    "owner": "proactive.contact",
+                    "ref": "sent_dl_1",
+                    "delivered_at": proactive_at,
+                    "text": proactive_text,
+                    "part": {"sequence": 1, "part_count": 1},
+                },
+            }]},),
+        )
+        ev1.set_extra(CORE_REPLY_CONTEXT_EXTRA, {"prepared": prep1})
+
+        req1 = NS(
+            system_prompt="SYS",
+            prompt="我回来啦",
+            extra_user_content_parts=[],
+            conversation=NS(cid=cid, updated_at=conv_obj.updated_at),
+            contexts=[{"role": "user", "content": "你好呀"}, {"role": "assistant", "content": "嗨"}],
+        )
+
+        # Simulate AstrBot's non-reentrant asyncio.Lock ALREADY HELD by the active pipeline turn!
+        non_reentrant_lock = asyncio.Lock()
+
+        @asynccontextmanager
+        async def held_session_lock(target_umo: str):
+            assert target_umo == umo
+            await non_reentrant_lock.acquire()
+            try:
+                yield
+            finally:
+                non_reentrant_lock.release()
+
+        async with non_reentrant_lock:
+            with patch.object(core_reply_perception_mod, "_acquire_session_lock", side_effect=held_session_lock):
+                t0 = time.monotonic()
+                await asyncio.wait_for(
+                    inject_core_reply_perception_context(
+                        ev1,
+                        req1,
+                        native_context=NS(conversation_manager=conv_mgr),
+                        application=self.app,
+                    ),
+                    timeout=1.0,
+                )
+                elapsed_ms = (time.monotonic() - t0) * 1000.0
+                self.assertLess(elapsed_ms, 500.0)
+                self.assertEqual(conv_obj.history[-1], {"role": "assistant", "content": proactive_text})
+
+                # External caller (acquire_lock=True) must also time out cleanly instead of hanging forever!
+                t1 = time.monotonic()
+                persisted = await asyncio.wait_for(
+                    _persist_synced_proactive_entries(
+                        NS(conversation_manager=conv_mgr),
+                        umo,
+                        cid,
+                        [("ext-key-1", proactive_at, "assistant", "外部写入测试")],
+                        runtime=self.app.runtime,
+                        acquire_lock=True,
+                        lock_timeout=0.05,
+                    ),
+                    timeout=1.0,
+                )
+                self.assertFalse(persisted)
+                self.assertLess((time.monotonic() - t1) * 1000.0, 500.0)
 
 
 if __name__ == "__main__":

@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from contextlib import asynccontextmanager
 import json
 import logging
 import re
+import sys
 from collections import Counter, defaultdict
 from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
@@ -1172,6 +1174,35 @@ def _scope_matches_native_conversation(context, cid, *, allow_group: bool = Fals
     return False
 
 
+_SESSION_LOCK_TIMEOUT_SECONDS = 5.0
+
+
+@asynccontextmanager
+async def _noop_async_lock():
+    yield
+
+
+@asynccontextmanager
+async def _bounded_session_lock(umo: str, *, timeout: float = _SESSION_LOCK_TIMEOUT_SECONDS):
+    """Acquire AstrBot's per-UMO session lock with a bounded timeout to prevent deadlocks."""
+    cm = _acquire_session_lock(umo)
+    entered = False
+    try:
+        await asyncio.wait_for(cm.__aenter__(), timeout=timeout)
+        entered = True
+    except BaseException:
+        if entered:
+            await cm.__aexit__(*sys.exc_info())
+        raise
+    try:
+        yield
+    except BaseException:
+        if not await cm.__aexit__(*sys.exc_info()):
+            raise
+    else:
+        await cm.__aexit__(None, None, None)
+
+
 def _acquire_session_lock(umo: str):
     """Acquire AstrBot's native per-UMO lock (v4.29.4+ / v4.30+) with safe fallback."""
     try:
@@ -1312,6 +1343,7 @@ async def eager_append_background_delivery_to_conversation(
     runtime=None,
     now=None,
     allow_stale: bool = False,
+    lock_timeout: float | None = None,
 ) -> bool:
     """Strictly tail-append one confirmed background delivery into AstrBot's conversation_manager.
 
@@ -1361,6 +1393,7 @@ async def eager_append_background_delivery_to_conversation(
     norm_body = _normalize_sync_text(body)
     part = delivery.get("part") if isinstance(delivery.get("part"), Mapping) else {}
     sync_key = _delivery_sync_key(delivery.get("delivered_at"), part.get("sequence", 0), formatted)
+    effective_timeout = _EAGER_APPEND_TIMEOUT_SECONDS if lock_timeout is None else lock_timeout
 
     async def append_with_session_lock() -> bool:
         async with _acquire_session_lock(umo):
@@ -1447,7 +1480,7 @@ async def eager_append_background_delivery_to_conversation(
             return True
 
     try:
-        return await asyncio.wait_for(append_with_session_lock(), timeout=_EAGER_APPEND_TIMEOUT_SECONDS)
+        return await asyncio.wait_for(append_with_session_lock(), timeout=effective_timeout)
     except Exception as exc:
         logger.warning(
             "[CompanionV2] 主动消息实时写入原生会话历史降级 owner=%s error_type=%s",
@@ -1463,8 +1496,14 @@ async def _persist_synced_proactive_entries(
     entries: list[tuple[str, str, str, str]],
     *,
     runtime=None,
+    acquire_lock: bool = True,
+    lock_timeout: float = _SESSION_LOCK_TIMEOUT_SECONDS,
 ) -> bool:
-    """Persist fallback-synced proactive entries to AstrBot's conversation_manager so Turn 2+ sees them."""
+    """Persist fallback-synced proactive entries to AstrBot's conversation_manager so Turn 2+ sees them.
+
+    Pass ``acquire_lock=False`` when called from inside ``on_llm_request`` for the active
+    session because AstrBot's pipeline already holds the non-reentrant ``session_lock(umo)``.
+    """
     if not entries or native_context is None or not umo or not cid:
         return False
     conv_manager = getattr(native_context, "conversation_manager", None)
@@ -1474,8 +1513,9 @@ async def _persist_synced_proactive_entries(
     update_conv = getattr(conv_manager, "update_conversation", None)
     if not callable(get_conv) or not callable(update_conv):
         return False
+    lock_cm = _bounded_session_lock(umo, timeout=lock_timeout) if acquire_lock else _noop_async_lock()
     try:
-        async with _acquire_session_lock(umo):
+        async with lock_cm:
             try:
                 conv = await get_conv(umo, cid, create_if_not_exists=False)
             except TypeError:
@@ -1531,6 +1571,12 @@ async def _persist_synced_proactive_entries(
                     _record_native_sync_watermark, runtime, umo, cid, recorded_keys, latest_iso,
                 )
             return appended
+    except TimeoutError:
+        logger.warning(
+            "[CompanionV2] 主动消息历史补齐持久化等待会话锁超时（已降级跳过）timeout_s=%.1f",
+            lock_timeout,
+        )
+        return False
     except Exception:
         return False
 
@@ -2557,8 +2603,15 @@ async def inject_core_reply_perception_context(event, request, *, native_context
             umo, canonical_cid = _canonical_umo_and_cid(turn_ctx)
             req_cid = str(getattr(getattr(request, "conversation", None), "cid", "") or canonical_cid or "")
             if umo and req_cid:
+                # AstrBot's pipeline already holds the non-reentrant session_lock(umo)
+                # throughout on_llm_request; re-acquiring it here would self-deadlock.
                 await _persist_synced_proactive_entries(
-                    native_context, umo, req_cid, appended_entries, runtime=app_runtime,
+                    native_context,
+                    umo,
+                    req_cid,
+                    appended_entries,
+                    runtime=app_runtime,
+                    acquire_lock=False,
                 )
     from .core_reply_mentions import restore_bare_mention_prompt, restore_group_mentions
     restore_group_mentions(event, request, original, native_context)
