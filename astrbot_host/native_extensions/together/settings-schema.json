@@ -152,7 +152,7 @@
         "hint": "网页自动模式优先使用浏览器识别，不支持时回退 AstrBot STT，房间内可以临时切换。手机原生通话始终把录音交给服务端 STT。"
       },
       "stt_provider_id": {
-        "description": "AstrBot STT Provider",
+        "description": "语音识别服务（AstrBot STT）",
         "type": "string",
         "default": "",
         "_special": "select_provider_stt",

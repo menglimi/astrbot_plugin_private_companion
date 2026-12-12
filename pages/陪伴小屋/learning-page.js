@@ -877,7 +877,7 @@ window.CompanionLearningPage = (() => {
         const checked = access.settings[field] === true;
         const effective = access.effective[field]?.allowed === true;
         return `<div class="lea-switch${field === "proposals_enabled" && !read ? " is-following" : ""}">
-          <label><input type="checkbox" data-access="${field}" data-source="${e(sourceKey(source))}"
+          <label><input type="checkbox" data-access="${field}" data-search-key="role.growth.${field}" data-source="${e(sourceKey(source))}"
             aria-label="${e(label)}：${e(title)}"${checked ? " checked" : ""}${data.writing ? " disabled" : ""}>
             <span class="lea-switch-track" aria-hidden="true"><i></i></span>
             <span class="lea-switch-text"><strong>${e(title)}</strong><small>${e(description)}</small></span></label>
@@ -1387,6 +1387,39 @@ window.CompanionLearningPage = (() => {
     root.removeEventListener("keydown", keydown);
     root = null; bridge = null; data = null; getSourcesFn = null;
   }
+  window.CompanionSearchRegistry?.register?.("module.learning", () => [
+    {
+      group: "role.growth",
+      groupTitle: "学习与反思 · 成长链路",
+      section: "gate",
+      sectionTitle: "私聊对象成长授权",
+      field: "read_enabled",
+      label: "读取成长记录（私聊对象授权）",
+      help: "允许角色在当前私聊对话中读取已确认的技能进展与长期目标。",
+      aliases: ["读取成长记录", "成长记录读取授权", "role.growth.read_enabled"],
+      location: {
+        next: "manage", tab: "learning", subtab: "chain",
+        root: "#learningWorkspace",
+        selector: '[data-access="read_enabled"], [data-search-key="role.growth.read_enabled"], #learningWorkspace',
+      },
+    },
+    {
+      group: "role.growth",
+      groupTitle: "学习与反思 · 成长链路",
+      section: "gate",
+      sectionTitle: "私聊对象成长授权",
+      field: "proposals_enabled",
+      label: "提出成长建议（私聊对象授权）",
+      help: "允许角色依据当前私聊提出新技能或长期目标提案，仍需由你确认后才生效。",
+      aliases: ["提出成长建议", "成长提案授权", "role.growth.proposals_enabled"],
+      location: {
+        next: "manage", tab: "learning", subtab: "chain",
+        root: "#learningWorkspace",
+        selector: '[data-access="proposals_enabled"], [data-search-key="role.growth.proposals_enabled"], #learningWorkspace',
+      },
+    },
+  ]);
+
   return {mount, unmount,
     get state() { return {data}; },
     _internals:{STAGES, RETIRED, ACTIONS, REVIEW_ACTIONS, KIND_LABEL, when}};

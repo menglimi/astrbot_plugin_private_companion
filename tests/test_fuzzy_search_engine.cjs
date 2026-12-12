@@ -371,10 +371,13 @@ test("All-features page keeps enabled + disabled === total === domainSum and eli
   assert.match(html, /data-all-feature-status="enabled"[^>]*><span>已开启<\/span><small>2<\/small>/);
   assert.match(html, /data-all-feature-status="disabled"[^>]*><span>已关闭<\/span><small>2<\/small>/);
 
-  /* 4. Native extensions strip renders 4 clean cards without inflating switch total */
-  for (const extDetail of ["cap-game", "cap-live", "cap-reality", "cap-together"]) {
+  /* 4. Native extensions strip renders 3 clean shipped cards (game removed) without inflating switch total */
+  for (const extDetail of ["cap-live", "cap-reality", "cap-together"]) {
     assert.match(html, new RegExp(`data-detail="${extDetail}"`));
   }
+  assert.doesNotMatch(html, /data-detail="cap-game"/);
+  assert.match(html, /3 项原生扩展/);
+  assert.match(html, /3 项扩展/);
 
   /* 5. HTML5 semantics: filter toolbar uses <div class="all-functions-search"><label for="allFeatureFilterInput"> (never wraps button inside <label>) */
   assert.match(html, /<div class="all-functions-search"><label for="allFeatureFilterInput">筛选功能<\/label>/);

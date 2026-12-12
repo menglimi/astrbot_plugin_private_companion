@@ -197,7 +197,8 @@ class SearchCatalogRouteTests(unittest.IsolatedAsyncioTestCase):
             [item["path"] for item in data["plugin_config"]],
             [item["path"] for item in build_search_catalog(self.controller)["plugin_config"]],
         )
-        self.assertEqual(len(data["native_extensions"]), 4)
+        self.assertEqual(len(data["native_extensions"]), 3)
+        self.assertEqual({e["id"] for e in data["native_extensions"]}, {"live", "reality", "together"})
         self.assertGreaterEqual(len(data["model_tasks"]), 25)
         self.assertIn("reply_policy", {entry["key"] for entry in data["system_prompts"]})
 

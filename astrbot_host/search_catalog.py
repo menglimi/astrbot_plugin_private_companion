@@ -7,13 +7,75 @@ tasks so global search never drifts out of sync with backend schemas.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from functools import lru_cache
 import json
 from pathlib import Path
 import re
-from typing import Any
+from typing import Any, Literal
 
 from companion_v2.system_prompts.catalog import ENTRIES as SYSTEM_PROMPT_ENTRIES
+
+
+@dataclass(frozen=True)
+class RouteSpec:
+    """Declarative in-cottage navigation & DOM anchor contract for one config key."""
+
+    tab: str
+    next: str = "manage"
+    subtab: str = ""
+    models_tab: str = ""
+    models_sub: str = ""
+    decision_view: str = ""
+    expression_module: str = ""
+    understanding_tab: str = ""
+    output_tab: str = ""
+    root: str = ""
+    target_field: str = ""
+    selector: str = ""
+    collapsible_id: str = ""
+
+    def to_location(self, *, host_hint: str = "") -> dict[str, Any]:
+        loc: dict[str, Any] = {"next": self.next, "tab": self.tab}
+        if self.subtab:
+            loc["subtab"] = self.subtab
+        if self.models_tab:
+            loc["modelsTab"] = self.models_tab
+        if self.models_sub:
+            loc["modelsSub"] = self.models_sub
+        if self.decision_view:
+            loc["decisionView"] = self.decision_view
+        if self.expression_module:
+            loc["expressionModule"] = self.expression_module
+        if self.understanding_tab:
+            loc["understandingTab"] = self.understanding_tab
+        if self.output_tab:
+            loc["outputTab"] = self.output_tab
+        if self.root:
+            loc["root"] = self.root
+        if self.target_field:
+            loc["targetField"] = self.target_field
+        if self.selector:
+            loc["selector"] = self.selector
+        if self.collapsible_id:
+            loc["collapsibleId"] = self.collapsible_id
+        if host_hint:
+            loc["hostConfigHint"] = host_hint
+        return loc
+
+
+@dataclass(frozen=True)
+class ConfigSearchMeta:
+    """Single-Source-of-Truth search metadata for a schema/backend config key."""
+
+    canonical_key: str
+    zh_label: str = ""
+    zh_help: str = ""
+    aliases: tuple[str, ...] = ()
+    ui_surface: Literal["cottage_control", "host_config_only", "internal_hidden"] = "host_config_only"
+    route: RouteSpec | None = None
+    host_hint_override: str = ""
+    deprecated: bool = False
 
 
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
@@ -141,10 +203,67 @@ WEBUI_EXPOSED_SECTIONS: frozenset[str] = frozenset({
 
 # Extra Chinese/English search aliases attached directly to `_conf_schema.json` leaves.
 PLUGIN_CONFIG_ALIASES: dict[str, tuple[str, ...]] = {
+    "model.conversation_temperature": (
+        "对话温度", "回复温度", "模型温度", "temperature", "conversation_temperature", "随机度",
+    ),
+    "model.background_temperature_locked": (
+        "后台任务温度锁 0", "后台温度锁0", "后台锁温", "结构化任务温度", "temperature=0", "background_temperature_locked",
+    ),
     "model.background_reasoning_policy": (
         "思考强度", "后台思考", "后台任务思考强度", "后台思考强度", "推理强度",
         "reasoning", "reasoning_policy", "background_reasoning_policy",
         "跟随模型提供商", "智能省流", "低思考省流", "关闭思考",
+    ),
+    "model.background_streaming_policy": (
+        "后台流式", "后台任务流式", "关闭流式", "后台流式传输", "后台任务流式传输策略",
+        "streaming_policy", "background_streaming_policy", "流式保活", "非流式",
+    ),
+    "runtime.group_talk_value": (
+        "群聊自然活跃度", "看群活跃度", "群聊话痨度", "自然看群", "talk_value",
+        "group_talk_value", "自然概率看群", "轮数还债",
+    ),
+    "runtime.group_auto_quote_policy": (
+        "群聊自动引用策略", "自动引用", "概率引用", "按楼层距离引用", "距离引用",
+        "probabilistic", "group_auto_quote_policy",
+    ),
+    "runtime.tool_result_compaction_preset": (
+        "工具结果折叠预设", "保守无损", "conservative_lossless", "无损折叠",
+        "工具结果折叠", "工具折叠档位", "tool_result_compaction_preset",
+    ),
+    "runtime.tool_result_compaction_enabled": (
+        "工具结果折叠", "超长工具结果折叠", "折叠工具输出", "tool_result_compaction_enabled",
+    ),
+    "runtime.tool_result_compaction_min_chars": (
+        "工具结果折叠阈值", "工具折叠字符阈值", "tool_result_compaction_min_chars",
+    ),
+    "runtime.tool_result_compaction_max_chars": (
+        "工具结果折叠上限", "工具折叠最大字符", "tool_result_compaction_max_chars",
+    ),
+    "runtime.kv_history_compaction_enabled": (
+        "历史阶梯压缩", "已完成历史轮次压缩", "KV缓存安全压缩", "kv_history_compaction_enabled",
+    ),
+    "runtime.kv_history_compaction_max_messages": (
+        "历史压缩消息上限", "阶梯压缩消息数", "kv_history_compaction_max_messages",
+    ),
+    "runtime.kv_history_compaction_max_chars": (
+        "历史压缩字符上限", "阶梯压缩字符数", "kv_history_compaction_max_chars",
+    ),
+    "runtime.kv_history_compaction_step_ratio": (
+        "历史压缩保留比例", "阶梯压缩保留比例", "kv_history_compaction_step_ratio",
+    ),
+    "runtime.post_reply_sticker_enabled": (
+        "回复后表情", "回复后表情补片", "群聊回复后表情", "零额外轮次表情", "顺手配表情",
+        "post_reply_sticker_enabled", "表情补片",
+    ),
+    "runtime.post_reply_sticker_min_score": (
+        "回复后表情契合度", "顺手配表情最低契合度", "post_reply_sticker_min_score",
+    ),
+    "runtime.post_reply_sticker_probability": (
+        "回复后表情概率", "顺手配表情触发概率", "post_reply_sticker_probability",
+    ),
+    "runtime.group_tool_discovery_enabled": (
+        "按需加载工具", "延迟工具发现", "延迟工具检索", "群聊延迟工具", "KV 缓存安全工具",
+        "companion_tool_search", "group_tool_discovery_enabled",
     ),
     "qq_emoji_react.max_per_turn": (
         "贴表情", "表情上限", "单轮表情上限", "每轮贴表情", "无限贴表情", "不限制贴表情", "贴满表情", "qq_emoji_react",
@@ -168,6 +287,132 @@ PLUGIN_CONFIG_ALIASES: dict[str, tuple[str, ...]] = {
         "贴表情", "私聊贴表情", "私聊气泡表情", "私聊表情开关", "ActionFailed", "qq_emoji_react",
     ),
 }
+
+# Declarative SSOT routes & semantic hints for `_conf_schema.json` leaves so
+# search-engine.js consumes one authoritative definition without wrong-domain toasts.
+PLUGIN_CONFIG_META: dict[str, ConfigSearchMeta] = {
+    "model.conversation_temperature": ConfigSearchMeta(
+        canonical_key="model.conversation_temperature",
+        ui_surface="cottage_control",
+        route=RouteSpec(
+            tab="models", models_tab="fn", models_sub="cfg", root="#modelWorkspace",
+            target_field="conversation_temperature",
+            selector='[data-global-default-field="conversation_temperature"], .model-temp-card',
+        ),
+    ),
+    "model.background_temperature_locked": ConfigSearchMeta(
+        canonical_key="model.background_temperature_locked",
+        ui_surface="cottage_control",
+        route=RouteSpec(
+            tab="models", models_tab="fn", models_sub="cfg", root="#modelWorkspace",
+            target_field="background_temperature_locked",
+            selector='[data-global-default-field="background_temperature_locked"], .model-temp-card',
+        ),
+    ),
+    "model.background_reasoning_policy": ConfigSearchMeta(
+        canonical_key="model.background_reasoning_policy",
+        ui_surface="cottage_control",
+        route=RouteSpec(
+            tab="models", models_tab="fn", models_sub="cfg", root="#modelWorkspace",
+            target_field="background_reasoning_policy",
+            selector='[data-reasoning-policy-card], [data-global-default-field="background_reasoning_policy"]',
+        ),
+    ),
+    "model.background_streaming_policy": ConfigSearchMeta(
+        canonical_key="model.background_streaming_policy",
+        ui_surface="cottage_control",
+        route=RouteSpec(
+            tab="models", models_tab="fn", models_sub="cfg", root="#modelWorkspace",
+            target_field="background_streaming_policy",
+            selector='[data-global-default-field="background_streaming_policy"], [data-streaming-policy-card]',
+        ),
+    ),
+    "runtime.group_talk_value": ConfigSearchMeta(
+        canonical_key="runtime.group_talk_value",
+        ui_surface="cottage_control",
+        route=RouteSpec(
+            tab="decision", decision_view="tempo", root="#decisionReplyWorkspace",
+            target_field="group_talk_value",
+            selector='[data-wb-field="group_talk_value"], #decisionReplyWorkspace',
+        ),
+    ),
+    "runtime.group_auto_quote_policy": ConfigSearchMeta(
+        canonical_key="runtime.group_auto_quote_policy",
+        ui_surface="cottage_control",
+        route=RouteSpec(
+            tab="expression", subtab="components", expression_module="expression-platform",
+            root="#replyWorkspace",
+            target_field="group_auto_quote_policy",
+            selector='[data-wb-field="group_auto_quote_policy"], #replyWorkspace',
+        ),
+    ),
+    "runtime.tool_result_compaction_preset": ConfigSearchMeta(
+        canonical_key="runtime.tool_result_compaction_preset",
+        ui_surface="host_config_only",
+        route=RouteSpec(
+            tab="maintenance", subtab="cache", root="#maintenanceWorkspace",
+            selector="#maintenanceWorkspace",
+        ),
+        host_hint_override="「工具结果折叠预设档位（含保守无损）」为插件全局上下文压缩配置，请在 AstrBot 后台「插件配置 → 运行」中修改。",
+    ),
+    "runtime.post_reply_sticker_enabled": ConfigSearchMeta(
+        canonical_key="runtime.post_reply_sticker_enabled",
+        ui_surface="host_config_only",
+        route=RouteSpec(
+            tab="expression", expression_module="expression-reaction", root="#reactionConfigWorkspace",
+            selector="#reactionConfigWorkspace",
+        ),
+        host_hint_override="「群聊回复后零额外轮次表情补片」可在 AstrBot 后台「插件配置 → 运行」中开启；下方可配置表情包向量与触发参数。",
+    ),
+    "runtime.group_tool_discovery_enabled": ConfigSearchMeta(
+        canonical_key="runtime.group_tool_discovery_enabled",
+        ui_surface="host_config_only",
+        route=RouteSpec(
+            tab="decision", decision_view="tempo", root="#groupToolBudgetWorkspace",
+            selector='#groupToolBudgetWorkspace [data-wb-field="group_tool_discovery_enabled"], #groupToolBudgetWorkspace',
+        ),
+        host_hint_override="「群聊 KV 缓存安全延迟工具检索」为插件全局工具治理开关，请在 AstrBot 后台「插件配置 → 运行」中修改。",
+    ),
+}
+
+
+def resolve_plugin_config_meta(path: str) -> ConfigSearchMeta | None:
+    """Resolve declarative SSOT metadata by exact path or semantic prefix."""
+    direct = PLUGIN_CONFIG_META.get(path)
+    if direct is not None:
+        return direct
+    if path.startswith("runtime.post_reply_sticker_"):
+        return ConfigSearchMeta(
+            canonical_key=path,
+            ui_surface="host_config_only",
+            route=RouteSpec(
+                tab="expression", expression_module="expression-reaction", root="#reactionConfigWorkspace",
+                selector="#reactionConfigWorkspace",
+            ),
+            host_hint_override="「群聊回复后表情补片」相关参数请在 AstrBot 后台「插件配置 → 运行」中修改；下方可调整表情包向量匹配参数。",
+        )
+    if path.startswith(("runtime.tool_result_compaction_", "runtime.kv_history_compaction_")):
+        return ConfigSearchMeta(
+            canonical_key=path,
+            ui_surface="host_config_only",
+            route=RouteSpec(
+                tab="maintenance", subtab="cache", root="#maintenanceWorkspace",
+                selector="#maintenanceWorkspace",
+            ),
+            host_hint_override="历史轮次与工具结果上下文压缩参数为插件全局配置，请在 AstrBot 后台「插件配置 → 运行」中修改。",
+        )
+    if path.startswith("voice_reply.voice_drift_") or path.startswith("voice_reply.voice_group_ambient_"):
+        return ConfigSearchMeta(
+            canonical_key=path,
+            ui_surface="host_config_only",
+            route=RouteSpec(
+                tab="expression", subtab="voice", expression_module="expression-voice",
+                root="#voiceReplyPolicyWorkspace",
+                selector="#voiceReplyPolicyWorkspace",
+            ),
+            host_hint_override="群聊语音插楼衔接与自发语音超时护栏为插件全局语音配置，请在 AstrBot 后台「插件配置 → 回复｜语音强化」中修改。",
+        )
+    return None
 
 
 def _walk_schema_leaves(
@@ -217,9 +462,26 @@ def _walk_schema_leaves(
             "type": str(field_type or "string"),
             "default": raw.get("default") if isinstance(raw.get("default"), (bool, int, float)) else None,
         }
+        aliases: list[str] = []
         extra_aliases = PLUGIN_CONFIG_ALIASES.get(path)
         if extra_aliases:
-            entry["aliases"] = list(extra_aliases)
+            aliases.extend(extra_aliases)
+        raw_options = raw.get("options")
+        if isinstance(raw_options, list):
+            for opt in raw_options:
+                if isinstance(opt, str) and opt.strip() and opt.strip() not in aliases:
+                    aliases.append(opt.strip())
+        meta = resolve_plugin_config_meta(path)
+        if meta is not None:
+            if meta.aliases:
+                for alias in meta.aliases:
+                    if alias not in aliases:
+                        aliases.append(alias)
+            entry["ui_surface"] = meta.ui_surface
+            if meta.route is not None:
+                entry["location"] = meta.route.to_location(host_hint=meta.host_hint_override)
+        if aliases:
+            entry["aliases"] = aliases
         out.append(entry)
     return out
 
@@ -588,6 +850,24 @@ def laya_control_center_catalog() -> list[dict[str, Any]]:
             "aliases": ["判断能力需求", "tool_need", "decision_fields", "核心分类维度", "laya", "jev", "决策模型"],
         },
     ]
+
+
+def build_static_cold_search_catalog() -> dict[str, Any]:
+    """Build deterministic, secret-free static cold-start search catalog for build-time bundling.
+
+    Strips runtime-only ``current_value`` booleans so the generated JS bundle stays
+    100% deterministic and never embeds live host state; live ``GET search/catalog``
+    transparently upgrades boolean status badges once connected.
+    """
+    catalog = build_search_catalog(controller=None)
+    static_plugin_items: list[dict[str, Any]] = []
+    for item in catalog.get("plugin_config", ()):
+        cleaned = {k: v for k, v in item.items() if k != "current_value"}
+        static_plugin_items.append(cleaned)
+    return {
+        **catalog,
+        "plugin_config": static_plugin_items,
+    }
 
 
 def build_search_catalog(controller: Any = None) -> dict[str, Any]:

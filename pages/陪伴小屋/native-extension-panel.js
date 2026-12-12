@@ -597,12 +597,13 @@ window.CompanionNativeExtensionPanel = (() => {
     mobileConfiguration(key, field, value, parent) {
       const groups = mobileSettingGroups(field);
       return `<div class="mobile-config-sections">${groups.map(group => {
-        const open = this.mobileOpen.has(group.id);
+        const collapsibleId = `native-ext.mobile.${group.id}`;
+        const open = this.mobileOpen.has(group.id) || window.CompanionCollapsibleState?.isOpen?.(collapsibleId, false);
         const rendered = group.fields.map(([child, descriptor]) =>
           this.field(child, descriptor, value?.[child], [key, child], parent, value)).filter(Boolean);
         /* 整组字段都被 condition 隐藏时连折叠壳一起收起来，免得留下空分组。 */
         if (!rendered.length) return "";
-        return `<details class="mobile-config-section" data-mobile-config-section="${escape(group.id)}" ${open ? "open" : ""}>`
+        return `<details class="mobile-config-section" data-collapsible-id="${escape(collapsibleId)}" data-mobile-config-section="${escape(group.id)}"${open ? " open" : ""}>`
           + `<summary><span class="mobile-config-summary-copy"><strong>${escape(group.title)}</strong><small>${escape(group.summary)}</small></span>`
           + `<span class="mobile-config-summary-meta"><span class="mobile-config-count">${rendered.length} 项</span><span class="mobile-config-chevron" aria-hidden="true"></span></span></summary>`
           + `<div class="mobile-config-section-body">${rendered.join("")}</div></details>`;
@@ -753,7 +754,7 @@ window.CompanionNativeExtensionPanel = (() => {
             </header>
             <p class="mobile-pairing-desc" data-mobile-token-result role="status">${escape(notice)}</p>
             ${qrSectionMarkup}
-            <details class="mobile-manual-token-fold" data-mobile-manual-token ${issued?.token ? "open" : ""}>
+            <details class="mobile-manual-token-fold" data-mobile-manual-token data-collapsible-id="native-ext.mobile-manual-token" ${(issued?.token || window.CompanionCollapsibleState?.isOpen?.("native-ext.mobile-manual-token", false)) ? "open" : ""}>
               <summary><span>手动配对令牌与轮换</span><small>${issued?.token ? "已生成明文令牌" : "低频备用"}</small></summary>
               <div class="mobile-manual-token-body">
                 ${token}

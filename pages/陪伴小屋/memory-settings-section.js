@@ -29,6 +29,16 @@ window.CompanionMemorySettingsSection = (() => {
     habit_learning_enabled: "用户习惯学习", habit_min_count: "习惯最少观察次数",
     habit_max_items: "习惯条目上限", habit_refresh_minutes: "习惯刷新间隔（分钟）",
     food_menu_recommendation_enabled: "推荐菜谱",
+    ownership_mode: "记忆归属模式",
+    delegate_group_memory: "群聊记忆交由外部记忆插件",
+    pause_background_reflection_when_delegated: "托管外部记忆时暂停后台反思",
+  };
+  const choices = {
+    ownership_mode: {
+      auto: "自动协同（默认）",
+      self: "仅用本插件内置记忆",
+      external_passthrough: "交由外部记忆插件接管",
+    },
   };
   const helps = {
     automatic_context: "关闭后不会主动把事实塞进这一轮对话，仍可在「来源与经历」里手动查询。",
@@ -42,14 +52,23 @@ window.CompanionMemorySettingsSection = (() => {
     food_menu_recommendation_enabled: "允许角色在合适的时候推荐菜谱；关闭后不再产生这类建议。",
     group_episode_refresh_minutes: "每隔这么久把「本群最近发生」整理成一段经历。",
     dialogue_episode_refresh_minutes: "私聊对话经历按消息数或间隔先到者触发整理。",
+    ownership_mode: "自动协同会检测兼容的外部记忆插件（如「我会牢牢记住你」）；仅用内置记忆完全由本插件维护；交由外部记忆插件接管则优先直通外部记忆。",
+    delegate_group_memory: "开启后群聊记忆检索与沉淀优先委托给外部记忆插件，减少重复总结。",
+    pause_background_reflection_when_delegated: "当记忆已交由外部记忆插件托管时，暂停本插件的定时后台反思以节省模型调用。",
+  };
+  const searchAliases = {
+    ownership_mode: ["记忆归属", "记忆托管", "外部记忆协同", "external_passthrough", "memory.ownership_mode"],
+    delegate_group_memory: ["群聊记忆托管", "外部群聊记忆", "delegate_group_memory", "memory.delegate_group_memory"],
+    pause_background_reflection_when_delegated: ["托管暂停反思", "暂停后台反思", "pause_background_reflection_when_delegated", "memory.pause_background_reflection_when_delegated"],
   };
   /* 整理时区的常见取值。IANA 名写错要到后端校验才报错，先给一份可选建议。 */
   const TIMEZONES = ["Asia/Shanghai", "Asia/Tokyo", "Asia/Singapore", "UTC",
     "Europe/London", "Europe/Berlin", "America/New_York", "America/Los_Angeles"];
   /* 分组按语义切，字段名照注册表抄（见文件头）。 */
   const sections = [
-    {id: "core", title: "事实与注入", help: "决定事实怎么进入对话，以及单轮最多读多少。",
-     fields: ["enabled", "automatic_context", "context_items", "context_chars", "query_items",
+    {id: "core", title: "事实与注入", help: "决定事实怎么进入对话、记忆归属与外部协同，以及单轮最多读多少。",
+     fields: ["enabled", "ownership_mode", "delegate_group_memory", "pause_background_reflection_when_delegated",
+              "automatic_context", "context_items", "context_chars", "query_items",
               "query_chars", "source_chars", "turn_chars", "turn_calls", "core_items", "core_chars"]},
     {id: "reflection", title: "定时整理", help: "把来源提炼成事实与经历；时区与时刻决定什么时候跑。",
      fields: ["reflection_enabled", "reflection_timezone", "reflection_time",
@@ -133,7 +152,7 @@ window.CompanionMemorySettingsSection = (() => {
       group: "memory",
       title: "整理策略",
       note: "",
-      labels, helps,
+      labels, helps, choices,
       /* 注册表里这两个是 TEXT，但整理时刻与 IANA 时区名各有更合适的控件。 */
       inputs: {reflection_time: "time", reflection_timezone: "line"},
       suggestions: {reflection_timezone: TIMEZONES},
@@ -165,6 +184,7 @@ window.CompanionMemorySettingsSection = (() => {
     return sections.flatMap(section => (section.fields || []).filter(name => labels[name]).map(field => ({
       group: "memory", groupTitle: "整理策略", field,
       label: labels[field] || field, help: helps[field] || "",
+      aliases: searchAliases[field] || [],
       section: section.id, sectionTitle: section.title, sectionCount: sections.length,
     })));
   }

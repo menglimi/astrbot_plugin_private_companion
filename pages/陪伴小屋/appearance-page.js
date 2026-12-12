@@ -910,6 +910,28 @@ window.CompanionAppearancePage = (() => {
       aliases: ["记忆搭档提醒", "我会牢牢记住你", "提示与引导", "memoryCompanion"],
       location: { next: "manage", tab: "appearance", root: "#appearanceWorkspace", selector: '[data-ap-hint="memoryCompanion"]' },
     },
+    {
+      group: "appearance.surface",
+      groupTitle: "外观与设置 · 提示与引导",
+      section: "hints",
+      sectionTitle: "新手交互导览",
+      field: "appearance_onboarding_tour",
+      label: "重新观看新手交互导览",
+      help: "30 秒交互式高光引导，快速熟悉陪伴小屋、全局搜索与三层配置范围。",
+      aliases: ["新手导览", "新手引导", "交互导览", "重看导览", "onboarding"],
+      location: { next: "manage", tab: "appearance", root: "#appearanceWorkspace", selector: "[data-ap-start-tour], .ap-guidance-panel" },
+    },
+    {
+      group: "appearance.surface",
+      groupTitle: "外观与设置 · 左栏导航",
+      section: "rail",
+      sectionTitle: "自定义左侧导航栏",
+      field: "appearance_rail_layout",
+      label: "自定义左侧导航栏（隐藏条目与调整顺序）",
+      help: "按账号自定义左侧导航栏的显示/隐藏与分组排序；被隐藏的页面仍可通过全局搜索直达。",
+      aliases: ["左栏导航", "自定义导航栏", "隐藏导航项", "调整导航顺序", "railHidden", "railOrder"],
+      location: { next: "manage", tab: "appearance", root: "#appearanceWorkspace", selector: ".ap-rail-panel, [data-ap-rail-reset]" },
+    },
   ]);
 
   window.CompanionSearchRegistry?.register?.("module.appearance.config_tier", () => [

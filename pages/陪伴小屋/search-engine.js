@@ -310,7 +310,6 @@
     ["导入导出", "导出配置", "导入配置", "配置快照", "config port"],
     ["主题", "外观", "深色模式", "暗色", "字号", "圆角", "密度", "动效", "theme", "appearance"],
     ["配置视图", "新手核心", "新手核心 6 项", "核心 6 项", "常用进阶", "专家实验室", "配置层级", "分级配置", "分层配置", "渐进配置", "config_tier"],
-    ["游戏", "棋桌", "象棋", "五子棋", "你画我猜", "海龟汤", "21点", "game"],
     ["直播", "live2d", "vts", "vtube", "obs", "弹幕", "live"],
     ["一起房间", "共处电话", "一起看", "一起读", "小说", "together"],
     ["现实触及", "叫醒", "闹钟", "reality"],
@@ -991,7 +990,12 @@
    * ========================================================================= */
   const registrySources = new Map();
   const registryListeners = new Set();
-  let backendCatalog = null;
+  let backendCatalog = (typeof window !== "undefined"
+    && window.CompanionStaticSearchCatalog
+    && typeof window.CompanionStaticSearchCatalog === "object")
+    ? window.CompanionStaticSearchCatalog
+    : null;
+  let catalogSource = backendCatalog ? "static" : "none";
 
   function notifyRegistryChange() {
     for (const listener of registryListeners) {
@@ -1055,12 +1059,28 @@
     if (path === "model.background_reasoning_policy") {
       return { group: "models.surface", field: "background_reasoning_policy" };
     }
+    if (path === "model.background_streaming_policy") {
+      return { group: "models.surface", field: "background_streaming_policy" };
+    }
+    if (path === "model.conversation_temperature") {
+      return { group: "models.surface", field: "conversation_temperature" };
+    }
+    if (path === "model.background_temperature_locked") {
+      return { group: "models.surface", field: "background_temperature_locked" };
+    }
+    if (path === "runtime.group_talk_value") {
+      return { group: "conversation.presentation", field: "group_talk_value" };
+    }
+    if (path === "runtime.group_auto_quote_policy") {
+      return { group: "conversation.presentation", field: "group_auto_quote_policy" };
+    }
     if (section === "segmentation") {
       return { group: "conversation.presentation", field };
     }
     if (section === "voice_reply") {
       if (HOST_OPTION_VOICE_FIELDS.has(field)) return { group: "voice_reply", field };
-      if (HOST_ONLY_VOICE_COOLDOWN_FIELDS.has(field) || HOST_ONLY_VOICE_FALLBACK_FIELDS.has(field)) {
+      if (HOST_ONLY_VOICE_COOLDOWN_FIELDS.has(field) || HOST_ONLY_VOICE_FALLBACK_FIELDS.has(field)
+          || field.startsWith("voice_")) {
         return null;
       }
       return { group: "conversation.presentation", field: `voice_${field}` };
@@ -1082,9 +1102,12 @@
 
   /* Map backend _conf_schema.json section prefixes to their exact in-cottage target. */
   function pluginConfigLocation(item) {
-    const path = String(item.path || "");
-    const section = String(item.section || "");
-    const field = String(item.field || "");
+    if (item && item.location && typeof item.location === "object" && item.location.tab) {
+      return { ...item.location };
+    }
+    const path = String(item?.path || "");
+    const section = String(item?.section || "");
+    const field = String(item?.field || "");
     if (path === "trim_historical_reasoning") {
       return {
         next: "manage", tab: "maintenance", root: "#maintenanceWorkspace",
@@ -1131,12 +1154,34 @@
       if (field === "background_reasoning_policy") {
         return {
           next: "manage", tab: "models", modelsTab: "fn", modelsSub: "cfg", root: "#modelWorkspace",
+          targetField: "background_reasoning_policy",
           selector: '[data-reasoning-policy-card], [data-global-default-field="background_reasoning_policy"]',
+        };
+      }
+      if (field === "background_streaming_policy") {
+        return {
+          next: "manage", tab: "models", modelsTab: "fn", modelsSub: "cfg", root: "#modelWorkspace",
+          targetField: "background_streaming_policy",
+          selector: '[data-global-default-field="background_streaming_policy"], [data-streaming-policy-card]',
+        };
+      }
+      if (field === "conversation_temperature") {
+        return {
+          next: "manage", tab: "models", modelsTab: "fn", modelsSub: "cfg", root: "#modelWorkspace",
+          targetField: "conversation_temperature",
+          selector: '[data-global-default-field="conversation_temperature"], .model-temp-card',
+        };
+      }
+      if (field === "background_temperature_locked") {
+        return {
+          next: "manage", tab: "models", modelsTab: "fn", modelsSub: "cfg", root: "#modelWorkspace",
+          targetField: "background_temperature_locked",
+          selector: '[data-global-default-field="background_temperature_locked"], .model-temp-card',
         };
       }
       return {
         next: "manage", tab: "models", modelsTab: "fn", root: "#modelWorkspace",
-        selector: ".model-tabs, #modelWorkspace",
+        selector: ".model-global-card, #modelWorkspace",
         hostConfigHint: "全局默认输入估算上限与输出限制参数为插件全局配置，请在 AstrBot 后台「插件配置 → 模型」中修改。",
       };
     }
@@ -1263,6 +1308,46 @@
           root: "#groupToolBudgetWorkspace",
           targetField: "group_max_tool_steps",
           selector: '[data-wb-field="group_max_tool_steps"], #groupToolBudgetWorkspace',
+        };
+      }
+      if (field === "group_talk_value") {
+        return {
+          next: "manage", tab: "decision", decisionView: "tempo",
+          root: "#decisionReplyWorkspace",
+          targetField: "group_talk_value",
+          selector: '[data-wb-field="group_talk_value"], #decisionReplyWorkspace',
+        };
+      }
+      if (field === "group_auto_quote_policy") {
+        return {
+          next: "manage", tab: "expression", subtab: "components", expressionModule: "expression-platform",
+          root: "#replyWorkspace",
+          targetField: "group_auto_quote_policy",
+          selector: '[data-wb-field="group_auto_quote_policy"], #replyWorkspace',
+        };
+      }
+      if (field.startsWith("post_reply_sticker_")) {
+        return {
+          next: "manage", tab: "expression", expressionModule: "expression-reaction",
+          root: "#reactionConfigWorkspace",
+          selector: "#reactionConfigWorkspace",
+          hostConfigHint: "「群聊回复后零额外轮次表情补片」为插件全局配置，可在 AstrBot 后台「插件配置 → 运行」中修改；此处可调整表情包向量与触发参数。",
+        };
+      }
+      if (field.startsWith("tool_result_compaction_") || field.startsWith("kv_history_compaction_")) {
+        return {
+          next: "manage", tab: "maintenance", subtab: "cache",
+          root: "#maintenanceWorkspace",
+          selector: "#maintenanceWorkspace",
+          hostConfigHint: "工具结果折叠与历史阶梯压缩属于上下文与缓存治理全局配置，请在 AstrBot 后台「插件配置 → 运行」中修改。",
+        };
+      }
+      if (field === "group_tool_discovery_enabled") {
+        return {
+          next: "manage", tab: "decision", decisionView: "tempo",
+          root: "#groupToolBudgetWorkspace",
+          selector: '#groupToolBudgetWorkspace [data-wb-field="group_tool_discovery_enabled"], #groupToolBudgetWorkspace',
+          hostConfigHint: "「群聊 KV 缓存安全延迟工具检索」为插件全局工具治理开关，请在 AstrBot 后台「插件配置 → 运行」中修改。",
         };
       }
       return {
@@ -2405,6 +2490,317 @@
         aliases: ["已配对设备", "已连接设备", "吊销设备", "断开手机", "踢掉设备", "30天刷新令牌", "刷新令牌", "持久会话", "重启掉配对"],
         location: { next: "manage", tab: "mobile", root: "#mobileConnectionWorkspace", selector: "[data-mobile-devices-section], #mobileGatewayTitle" },
       },
+      /* 4m. 关系与权限 · 成员熟人卡持续学习（member-editor.js） */
+      {
+        group: "person.learning",
+        groupTitle: "关系与权限 · 成员档案",
+        section: "person_learning",
+        sectionTitle: "熟人卡学习",
+        field: "acquaintance_learning_enabled",
+        label: "持续更新熟人卡（单用户熟人卡学习开关）",
+        help: "仅对当前选中的用户生效，控制是否在日常互动中持续提炼并更新该用户的熟人卡印象。",
+        aliases: ["持续更新熟人卡", "熟人卡学习", "单用户熟人卡学习", "acquaintance_learning_enabled", "person.learning.acquaintance_learning_enabled"],
+        location: {
+          next: "manage", tab: "identity-people",
+          workspaceFocus: { workspace: "identity", selector: '[data-search-key="person.learning.acquaintance_learning_enabled"]' },
+        },
+      },
+      /* 4m-2. 主动联系 · 重要纪念日列表（自动读取自人物与关系档案，定位至生日与纪念日设置） */
+      {
+        group: "proactive.contact",
+        groupTitle: "主动联系偏好",
+        section: "dates",
+        sectionTitle: "生日与纪念日",
+        field: "important_dates",
+        label: "重要日期列表（生日与纪念日自动读取）",
+        help: "常规生日与纪念日已自动读取自人物设定、关系资料与每日反思（也可通过「陪伴 日期列表」查看）；点击直达生日与纪念日问候设置。",
+        aliases: ["重要纪念日", "重要日期", "纪念日列表", "生日列表", "important_dates", "proactive.contact.important_dates"],
+        location: {
+          next: "manage", tab: "contact", contactView: "dial", contactFocus: true,
+          contactField: "date_checkin_enabled", contactSection: "dates",
+          root: "#contactWorkspace",
+          scopeRequirement: "private", scopeHint: "主动联系为私聊专属设置；请切换到私聊窗口后编辑。",
+        },
+      },
+      /* 4n. 产出 · 本地后处理与 AI 超分（output-page.js #outputLocalWorkspace） */
+      {
+        group: "output.postprocess",
+        groupTitle: "产出 · 能力与后处理",
+        section: "postprocess",
+        sectionTitle: "可选本地放大（AI 超分）",
+        field: "mode",
+        label: "本地放大方式（关闭 / Lanczos / Real-ESRGAN AI 超分）",
+        help: "控制文生图出图后的本地清晰度放大方式；默认关闭，失败或超时自动保留原图。",
+        aliases: ["本地超分", "AI 超分", "本地放大", "Real-ESRGAN", "Lanczos", "ncnn", "postprocess.mode", "output.postprocess.mode"],
+        location: {
+          next: "manage", tab: "output", outputTab: "capabilities",
+          root: "#outputLocalWorkspace",
+          fieldAttr: "data-output-native-field",
+          targetField: "postprocess.mode",
+          selector: '[data-output-native-field="postprocess.mode"], #outputLocalWorkspace',
+        },
+      },
+      {
+        group: "output.postprocess",
+        groupTitle: "产出 · 能力与后处理",
+        section: "postprocess",
+        sectionTitle: "可选本地放大（AI 超分）",
+        field: "model",
+        label: "本地超分 AI 模型（Real-ESRGAN x4plus / anime）",
+        help: "选择 Real-ESRGAN ncnn 超分所使用的模型权重（通用写实或二次元插画）。",
+        aliases: ["超分模型", "Real-ESRGAN 模型", "realesrgan-x4plus", "realesrgan-x4plus-anime", "postprocess.model", "output.postprocess.model"],
+        location: {
+          next: "manage", tab: "output", outputTab: "capabilities",
+          root: "#outputLocalWorkspace",
+          fieldAttr: "data-output-native-field",
+          targetField: "postprocess.model",
+          selector: '[data-output-native-field="postprocess.model"], #outputLocalWorkspace',
+        },
+      },
+      {
+        group: "output.postprocess",
+        groupTitle: "产出 · 能力与后处理",
+        section: "postprocess",
+        sectionTitle: "可选本地放大（AI 超分）",
+        field: "target_long_edge",
+        label: "本地放大目标长边像素（最大 4096）",
+        help: "指定文生图放大后的目标长边像素（默认 2048，最大 4096；只放大、不缩小原图）。",
+        aliases: ["放大分辨率", "超分目标长边", "target_long_edge", "postprocess.target_long_edge", "output.postprocess.target_long_edge"],
+        location: {
+          next: "manage", tab: "output", outputTab: "capabilities",
+          root: "#outputLocalWorkspace",
+          fieldAttr: "data-output-native-field",
+          targetField: "postprocess.target_long_edge",
+          selector: '[data-output-native-field="postprocess.target_long_edge"], #outputLocalWorkspace',
+        },
+      },
+      {
+        group: "output.postprocess",
+        groupTitle: "产出 · 能力与后处理",
+        section: "postprocess",
+        sectionTitle: "可选本地放大（AI 超分）",
+        field: "timeout_seconds",
+        label: "本地 AI 超分等待超时（秒）",
+        help: "本地 Real-ESRGAN 超分进程的最长等待秒数（1–300 秒），超时后自动保留原图。",
+        aliases: ["超分超时", "AI 放大等待秒数", "postprocess.timeout_seconds", "output.postprocess.timeout_seconds"],
+        location: {
+          next: "manage", tab: "output", outputTab: "capabilities",
+          root: "#outputLocalWorkspace",
+          fieldAttr: "data-output-native-field",
+          targetField: "postprocess.timeout_seconds",
+          selector: '[data-output-native-field="postprocess.timeout_seconds"], #outputLocalWorkspace',
+        },
+      },
+      {
+        group: "output.postprocess",
+        groupTitle: "产出 · 能力与后处理",
+        section: "postprocess",
+        sectionTitle: "可选本地放大（AI 超分）",
+        field: "executable",
+        label: "Real-ESRGAN CLI 可执行文件绝对路径",
+        help: "填写手动安装的 realesrgan-ncnn-vulkan 可执行文件完整绝对路径。",
+        aliases: ["超分 CLI 路径", "realesrgan 路径", "ncnn 可执行文件", "postprocess.executable", "output.postprocess.executable"],
+        location: {
+          next: "manage", tab: "output", outputTab: "capabilities",
+          root: "#outputLocalWorkspace",
+          fieldAttr: "data-output-native-field",
+          targetField: "postprocess.executable",
+          selector: '[data-output-native-field="postprocess.executable"], #outputLocalWorkspace',
+        },
+      },
+      {
+        group: "output.postprocess",
+        groupTitle: "产出 · 能力与后处理",
+        section: "postprocess",
+        sectionTitle: "可选本地放大（AI 超分）",
+        field: "models_dir",
+        label: "Real-ESRGAN 模型目录绝对路径",
+        help: "填写存放 Real-ESRGAN ncnn 模型权重文件的本地目录完整绝对路径。",
+        aliases: ["超分模型目录", "realesrgan models_dir", "postprocess.models_dir", "output.postprocess.models_dir"],
+        location: {
+          next: "manage", tab: "output", outputTab: "capabilities",
+          root: "#outputLocalWorkspace",
+          fieldAttr: "data-output-native-field",
+          targetField: "postprocess.models_dir",
+          selector: '[data-output-native-field="postprocess.models_dir"], #outputLocalWorkspace',
+        },
+      },
+      /* 4o. 模型与连接 / 相册保留 / 外观导航（冷启动零延迟镜像，与页面注册源按 group|section|field 自动去重） */
+      {
+        group: "models.surface",
+        groupTitle: "模型与连接 · 功能模型",
+        section: "streaming",
+        sectionTitle: "后台任务流式策略",
+        field: "background_streaming_policy",
+        label: "后台任务流式传输策略（跟随任务默认 / 关闭后台流式 / 开启后台流式）",
+        help: "统一控制记忆整理、日程规划、状态维护等非交互后台任务的流式开关，兼容要求 SSE 流式或易断流的中转站。",
+        aliases: [
+          "后台流式", "后台任务流式", "后台流式策略", "后台流式传输", "非交互流式",
+          "model.background_streaming_policy", "background_streaming_policy",
+          "跟随任务默认", "关闭后台流式", "开启后台流式",
+        ],
+        location: {
+          next: "manage", tab: "models", modelsTab: "fn", modelsSub: "cfg",
+          root: "#modelWorkspace",
+          selector: '[data-global-default-field="background_streaming_policy"], [data-streaming-policy-card]',
+        },
+      },
+      {
+        group: "models.surface",
+        groupTitle: "模型与连接 · 功能模型",
+        section: "streaming",
+        sectionTitle: "按任务流式策略",
+        field: "streaming_policies",
+        label: "按任务流式策略覆盖（model.streaming_policies）",
+        help: "高级分任务流式覆盖映射，配合后台任务流式传输策略为特定任务单独开启或关闭流式。",
+        aliases: ["按任务流式", "分任务流式", "任务流式策略", "streaming_policies", "model.streaming_policies"],
+        location: {
+          next: "manage", tab: "models", modelsTab: "fn", modelsSub: "cfg",
+          root: "#modelWorkspace",
+          selector: '[data-streaming-policy-card], [data-global-default-field="background_streaming_policy"]',
+        },
+      },
+      {
+        group: "models.surface",
+        groupTitle: "模型与连接 · 功能模型",
+        section: "temperature",
+        sectionTitle: "模型温度",
+        field: "conversation_temperature",
+        label: "对话温度（conversation_temperature）",
+        help: "控制日常对话回复的模型随机度（0–2）；开关关闭并留空时完全沿用 Provider 默认温度。",
+        aliases: ["对话温度", "回复温度", "模型温度", "temperature", "conversation_temperature", "model.conversation_temperature"],
+        location: {
+          next: "manage", tab: "models", modelsTab: "fn", modelsSub: "cfg",
+          root: "#modelWorkspace",
+          selector: '[data-global-default-field="conversation_temperature"], .model-temp-card',
+        },
+      },
+      {
+        group: "models.surface",
+        groupTitle: "模型与连接 · 功能模型",
+        section: "temperature",
+        sectionTitle: "模型温度",
+        field: "background_temperature_locked",
+        label: "后台任务温度锁 0（background_temperature_locked）",
+        help: "记忆总结、角色状态、日程规划与 JSON 抽取等结构化后台请求固定发送 temperature=0，降低格式解析失败率。",
+        aliases: ["后台温度锁0", "后台任务温度锁 0", "后台温度锁定", "temperature=0", "background_temperature_locked", "model.background_temperature_locked"],
+        location: {
+          next: "manage", tab: "models", modelsTab: "fn", modelsSub: "cfg",
+          root: "#modelWorkspace",
+          selector: '[data-global-default-field="background_temperature_locked"], .model-temp-card',
+        },
+      },
+      {
+        group: "models.surface",
+        groupTitle: "模型与连接 · 生图模型",
+        section: "image_network",
+        sectionTitle: "生图网络与代理选项",
+        field: "network.download_proxy",
+        label: "图片下载代理（生图结果拉取代理地址）",
+        help: "配置拉取在线生图结果图片时使用的 HTTP / SOCKS 代理地址；留空保留已保存代理。",
+        aliases: ["生图下载代理", "图片下载代理", "生图代理", "download_proxy", "network.download_proxy"],
+        location: {
+          next: "manage", tab: "models", modelsTab: "image",
+          root: "#modelWorkspace",
+          selector: '[data-img-config-field="network.download_proxy"], [data-collapsible-id="models.image-advanced"]',
+        },
+      },
+      {
+        group: "models.surface",
+        groupTitle: "模型与连接 · 生图模型",
+        section: "image_network",
+        sectionTitle: "生图网络与代理选项",
+        field: "network.use_environment_proxy",
+        label: "生图继承系统环境代理（HTTP_PROXY / HTTPS_PROXY）",
+        help: "允许生图请求与图片下载自动继承宿主进程的环境变量代理设置。",
+        aliases: ["继承环境代理", "生图环境代理", "系统代理生图", "use_environment_proxy", "network.use_environment_proxy"],
+        location: {
+          next: "manage", tab: "models", modelsTab: "image",
+          root: "#modelWorkspace",
+          selector: '[data-img-config-field="network.use_environment_proxy"], [data-collapsible-id="models.image-advanced"]',
+        },
+      },
+      {
+        group: "models.surface",
+        groupTitle: "模型与连接 · 生图模型",
+        section: "image_network",
+        sectionTitle: "生图网络与代理选项",
+        field: "network.proxy_api_requests",
+        label: "生图 API 提交也使用图片代理",
+        help: "开启后提交生图接口请求与下载生成图片均通过已配置的图片代理转发。",
+        aliases: ["生图提交代理", "生图API代理", "生图提交也使用图片代理", "proxy_api_requests", "network.proxy_api_requests"],
+        location: {
+          next: "manage", tab: "models", modelsTab: "image",
+          root: "#modelWorkspace",
+          selector: '[data-img-config-field="network.proxy_api_requests"], [data-collapsible-id="models.image-advanced"]',
+        },
+      },
+      {
+        group: "album.retention",
+        groupTitle: "产出 · 相册保留与存储清理",
+        section: "retention",
+        sectionTitle: "相册保留策略",
+        field: "enabled",
+        label: "启用相册自动保留策略（AlbumRetentionPolicy）",
+        help: "开启后按最多保留天数与最多保留张数自动清理历史生图文件；默认关闭并保留全部图片。",
+        aliases: ["相册保留", "相册保留策略", "自动清理相册", "清理旧图", "AlbumRetentionPolicy", "album.retention.enabled"],
+        location: { next: "manage", tab: "output", outputTab: "materials", root: "#imageMaterialsWorkspace", selector: '[data-im-retention-field="enabled"], [data-im-section="retention"]' },
+      },
+      {
+        group: "album.retention",
+        groupTitle: "产出 · 相册保留与存储清理",
+        section: "retention",
+        sectionTitle: "相册保留策略",
+        field: "max_age_days",
+        label: "相册最多保留天数（max_age_days）",
+        help: "超出该天数的历史产出图将被自动淘汰（0 表示不按天数限制，最大 3650 天）。",
+        aliases: ["相册保留天数", "相册天数上限", "max_age_days", "album.retention.max_age_days", "AlbumRetentionPolicy.max_age_days"],
+        location: { next: "manage", tab: "output", outputTab: "materials", root: "#imageMaterialsWorkspace", selector: '[data-im-retention-field="max_age_days"], [data-im-section="retention"]' },
+      },
+      {
+        group: "album.retention",
+        groupTitle: "产出 · 相册保留与存储清理",
+        section: "retention",
+        sectionTitle: "相册保留策略",
+        field: "max_images",
+        label: "相册最多保留张数（max_images）",
+        help: "超出该张数上限时优先淘汰最早生成的相册图片（0 表示不按张数限制，最大 50000 张）。",
+        aliases: ["相册保留张数", "相册张数上限", "max_images", "album.retention.max_images", "AlbumRetentionPolicy.max_images"],
+        location: { next: "manage", tab: "output", outputTab: "materials", root: "#imageMaterialsWorkspace", selector: '[data-im-retention-field="max_images"], [data-im-section="retention"]' },
+      },
+      {
+        group: "album.retention",
+        groupTitle: "产出 · 相册保留与存储清理",
+        section: "retention",
+        sectionTitle: "相册孤儿文件清理",
+        field: "orphans",
+        label: "扫描与清理相册孤儿图片（存储审计）",
+        help: "扫描未被数据库引用的残留图片文件并生成确认令牌安全清理，释放磁盘空间。",
+        aliases: ["孤儿图片", "孤儿文件清理", "相册存储审计", "清理残留图片", "album.retention.orphans"],
+        location: { next: "manage", tab: "output", outputTab: "materials", root: "#imageMaterialsWorkspace", selector: '[data-im-orphans-preview], [data-im-section="retention"]' },
+      },
+      {
+        group: "appearance.surface",
+        groupTitle: "外观与设置 · 提示与引导",
+        section: "hints",
+        sectionTitle: "新手交互导览",
+        field: "appearance_onboarding_tour",
+        label: "重新观看新手交互导览",
+        help: "30 秒交互式高光引导，快速熟悉陪伴小屋、全局搜索与三层配置范围。",
+        aliases: ["新手导览", "新手引导", "交互导览", "重看导览", "onboarding"],
+        location: { next: "manage", tab: "appearance", root: "#appearanceWorkspace", selector: "[data-ap-start-tour], .ap-guidance-panel" },
+      },
+      {
+        group: "appearance.surface",
+        groupTitle: "外观与设置 · 左栏导航",
+        section: "rail",
+        sectionTitle: "自定义左侧导航栏",
+        field: "appearance_rail_layout",
+        label: "自定义左侧导航栏（隐藏条目与调整顺序）",
+        help: "按账号自定义左侧导航栏的显示/隐藏与分组排序；被隐藏的页面仍可通过全局搜索直达。",
+        aliases: ["左栏导航", "自定义导航栏", "隐藏导航项", "调整导航顺序", "railHidden", "railOrder"],
+        location: { next: "manage", tab: "appearance", root: "#appearanceWorkspace", selector: ".ap-rail-panel, [data-ap-rail-reset]" },
+      },
     ];
     return entries;
   }
@@ -2499,6 +2895,9 @@
         "贴表情回传提示", "主模型表情感知", "turn_note_enabled", "laya", "jev",
       ],
       "runtime.group_max_tool_steps": ["群聊工具步数上限", "群聊单轮工具步数", "群聊步数上限", "工具步数限制", "群聊工具上限", "group_max_tool_steps"],
+      "runtime.post_reply_sticker_enabled": ["回复后表情", "回复后表情补片", "群聊回复后表情", "零额外轮次表情", "表情补片", "post_reply_sticker_enabled"],
+      "runtime.tool_result_compaction_preset": ["保守无损", "conservative_lossless", "工具结果折叠预设", "无损折叠", "tool_result_compaction_preset"],
+      "runtime.group_tool_discovery_enabled": ["按需加载工具", "延迟工具发现", "延迟工具检索", "group_tool_discovery_enabled"],
     };
     if (Array.isArray(catalog.plugin_config)) {
       for (const item of catalog.plugin_config) {
@@ -2551,7 +2950,7 @@
       }
     }
 
-    /* 3. Native extension schemas (game / live / reality / together) */
+    /* 3. Native extension schemas (live / reality / together) */
     const NATIVE_EXT_EXTRA_ALIASES = {
       "reality.mobile.public_base_url": ["局域网直连", "手机访问地址", "手机连不上", "手机外部访问地址", "固定外部地址", "Tailscale"],
       "reality.mobile.pairing_token": ["配对令牌", "手动配对令牌", "轮换配对令牌", "扫码配对", "手机配对"],
@@ -2559,7 +2958,7 @@
       "reality.mobile.screen_upload_enabled": ["手机画面上报", "移动端画面", "屏幕上报"],
       "reality.mobile.activity_enabled": ["前台应用摘要", "手机活动状态"],
       "together.speech.stt_mode": ["语音转文字", "听写", "识别我说话", "STT 模式"],
-      "together.speech.stt_provider_id": ["语音转文字服务", "听写引擎", "STT 提供方"],
+      "together.speech.stt_provider_id": ["语音转文字服务", "语音识别服务", "听写引擎", "STT 提供方", "AstrBot STT Provider"],
       "together.speech.realtime_duplex_enabled": ["全双工", "随时打断", "边听边说"],
       "together.speech.duck_video_volume": ["说话时压低电影声音", "避让降音"],
       "live.obs_enabled": ["推流开播", "OBS 联动", "直播推流"],
@@ -2654,8 +3053,9 @@
     return entries;
   }
 
-  function setCatalog(catalog) {
+  function setCatalog(catalog, source = "live") {
     backendCatalog = catalog && typeof catalog === "object" ? catalog : null;
+    catalogSource = backendCatalog ? (source === "static" ? "static" : "live") : "none";
     notifyRegistryChange();
   }
 
@@ -2715,6 +3115,7 @@
     onChange: onRegistryChange,
     setCatalog,
     getCatalog: () => backendCatalog,
+    getCatalogSource: () => catalogSource,
     collectSettings,
     pluginConfigLocation,
     pluginConfigCanonicalOwner,
