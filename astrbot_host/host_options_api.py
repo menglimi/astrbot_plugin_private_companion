@@ -58,7 +58,9 @@ POKE_FIELDS = frozenset(("enabled", "trigger_probability", "replies", "back_prob
                          "super_poke_enabled", "super_poke_probability",
                          "super_poke_times", "super_poke_cooldown_seconds"))
 FORWARD_FIELDS = frozenset(("max_forwards", "max_nodes", "max_depth", "parse_nested"))
-GROUP_TOOL_BUDGET_FIELDS = frozenset(("group_max_tool_steps",))
+GROUP_TOOL_BUDGET_FIELDS = frozenset(("group_max_tool_steps", "group_tool_discovery_enabled",
+                                      "tool_result_compaction_preset"))
+TOOL_RESULT_COMPACTION_PRESETS = ("off", "conservative_lossless")
 QQ_REACTION_FIELDS = frozenset((
     "enabled",
     "semantics_mode",
@@ -176,7 +178,17 @@ class HostOptionsWebAPI:
             raw_group_steps = runtime_config.get("group_max_tool_steps", DEFAULT_GROUP_MAX_TOOL_STEPS)
             if type(raw_group_steps) is not int or not 0 <= raw_group_steps <= GROUP_MAX_TOOL_STEPS_MAX:
                 raise ValueError("group_max_tool_steps must be an integer within supported range")
-            group_tool_budget = {"group_max_tool_steps": raw_group_steps}
+            # Mirror settings.parse_runtime_compaction_settings: anything
+            # other than an exact true / "conservative_lossless" behaves as off, so a
+            # hand-edited config never takes the whole host-options page down.
+            discovery = runtime_config.get("group_tool_discovery_enabled", False) is True
+            raw_compaction = runtime_config.get("tool_result_compaction_preset", "off")
+            compaction = ("conservative_lossless"
+                          if isinstance(raw_compaction, str)
+                          and raw_compaction.strip().lower() == "conservative_lossless" else "off")
+            group_tool_budget = {"group_max_tool_steps": raw_group_steps,
+                                 "group_tool_discovery_enabled": discovery,
+                                 "tool_result_compaction_preset": compaction}
         except (TaskError, TypeError, ValueError) as error:
             raise TaskError("host_options_invalid", "check the host voice, received-poke and forward settings") from error
 
@@ -385,10 +397,20 @@ class HostOptionsWebAPI:
             section = candidate.setdefault("runtime", {})
             if type(section) is not dict:
                 raise TaskError("host_options_invalid", "the runtime settings section has an invalid shape")
-            steps = changes.get("group_max_tool_steps")
-            if type(steps) is not int or not 0 <= steps <= GROUP_MAX_TOOL_STEPS_MAX:
-                raise TaskError("host_options_invalid", "group_max_tool_steps must be an integer between 0 and 256")
-            section["group_max_tool_steps"] = steps
+            if "group_max_tool_steps" in changes:
+                steps = changes["group_max_tool_steps"]
+                if type(steps) is not int or not 0 <= steps <= GROUP_MAX_TOOL_STEPS_MAX:
+                    raise TaskError("host_options_invalid", "group_max_tool_steps must be an integer between 0 and 256")
+                section["group_max_tool_steps"] = steps
+            if "group_tool_discovery_enabled" in changes:
+                if type(changes["group_tool_discovery_enabled"]) is not bool:
+                    raise TaskError("host_options_invalid", "group_tool_discovery_enabled must be boolean")
+                section["group_tool_discovery_enabled"] = changes["group_tool_discovery_enabled"]
+            if "tool_result_compaction_preset" in changes:
+                if changes["tool_result_compaction_preset"] not in TOOL_RESULT_COMPACTION_PRESETS:
+                    raise TaskError("host_options_invalid",
+                                    "tool_result_compaction_preset must be off or conservative_lossless")
+                section["tool_result_compaction_preset"] = changes["tool_result_compaction_preset"]
             try:
                 self._validate_host_settings(candidate)
             except (TaskError, TypeError, ValueError) as error:

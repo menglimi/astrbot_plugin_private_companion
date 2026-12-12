@@ -206,6 +206,10 @@ class MultiHostWebAPI:
                                 if isinstance(target, GroupTarget) and (target.bot_id, role) in private_roles
                                 else target.target_id)
                             + "/roles/" + digest(role) + "/config"),
+             # 群目标的 config_api 借用同角色私聊窗口的路由（见上方 private_roles），
+             # 写进去的是那个私聊窗口自己的窗口层设置。显式标出来，让一键预设、
+             # 向导这类批量写入方能识别并跳过窗口专属字段，绝不在群里静默改私聊。
+             "config_api_borrowed": isinstance(target, GroupTarget) and (target.bot_id, role) in private_roles,
              "role_config_api": (PREFIX + "/targets/" + target.target_id + "/roles/" + digest(role) + "/config"
                                  if isinstance(target, GroupTarget) else None),
              "model_api": PREFIX + "/targets/" + target.target_id + "/roles/" + digest(role) + "/model",
