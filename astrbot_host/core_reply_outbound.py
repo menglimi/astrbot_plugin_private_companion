@@ -10,6 +10,10 @@ from astrbot.core.message.components import At, AtAll, Image, Plain, Record, Rep
 from astrbot.core.message.message_event_result import MessageChain
 
 from companion_v2.adapters.astrbot.native import NativeConversationInput
+from companion_v2.conversation.group_view_rhythm import (
+    resolve_short_message_alias,
+    should_attach_probabilistic_quote,
+)
 from companion_v2.conversation.outbound_plan import outbound_plan, resolve_reply_quote_policy
 from companion_v2.delivery.components import order_rank
 from companion_v2.execution.models import TaskError
@@ -23,6 +27,8 @@ GROUP_INBOUND_SEQ_EXTRA = "_companion_v2_group_inbound_seq"
 GROUP_INBOUND_MONOTONIC_EXTRA = "_companion_v2_group_inbound_monotonic"
 DEFAULT_GROUP_AUTO_QUOTE_DISTANCE_THRESHOLD = 2
 DEFAULT_GROUP_AUTO_QUOTE_ELAPSED_SECONDS = 25.0
+RECOMMENDED_GROUP_AUTO_QUOTE_POLICY = "probabilistic"
+GROUP_AUTO_QUOTE_POLICIES = frozenset(("probabilistic", "auto", "always", "never"))
 _SCROLL_TRACKER_MAX_GROUPS = 512
 
 
@@ -155,6 +161,13 @@ def resolve_multitarget_route(bundle, attrs):
     else:
         to_id = str(parsed.get("to") or "").strip()
         quote_id = str(parsed.get("quote") or "").strip()
+        alias_map = bundle.get("message_alias_map") if isinstance(bundle.get("message_alias_map"), Mapping) else None
+        alias_raw = str(parsed.get("alias") or "").strip()
+        if not alias_raw and quote_id.startswith("m") and alias_map:
+            alias_raw = quote_id
+        resolved_alias_id = resolve_short_message_alias(alias_raw, alias_map) if alias_raw else ""
+        if resolved_alias_id:
+            quote_id = resolved_alias_id
         all_candidates = [
             item for item in slots
             if isinstance(item, Mapping)
@@ -409,8 +422,29 @@ def prepare_core_reply_outbound_message(
             native_mentions = (inputs[0][1],)
 
     # Resolve fallback anchor ID for group media auto_send and scroll-distance auto-quoting.
+    # Also support explicit short message aliases (``m1``..``m16``) strictly against
+    # the turn's immutable ``message_alias_map`` so the model never fabricates IDs.
+    alias_map = prepared.get("message_alias_map") if isinstance(prepared.get("message_alias_map"), Mapping) else None
+    alias_meta = prepared.get("message_alias_meta") if isinstance(prepared.get("message_alias_meta"), Mapping) else None
+    requested_alias = ""
+    if isinstance(route, Mapping) and route.get("quote_alias"):
+        requested_alias = str(route.get("quote_alias")).strip()
+    elif isinstance(core, Mapping) and core.get("quote_alias"):
+        requested_alias = str(core.get("quote_alias")).strip()
+    elif prepared.get("quote_alias"):
+        requested_alias = str(prepared.get("quote_alias")).strip()
+    alias_resolved_id = resolve_short_message_alias(requested_alias, alias_map) if requested_alias else ""
+    alias_distance = None
+    if alias_resolved_id and isinstance(alias_meta, Mapping):
+        clean_alias = requested_alias[1:-1].strip() if requested_alias.startswith("[") and requested_alias.endswith("]") else requested_alias
+        meta_entry = alias_meta.get(clean_alias)
+        if isinstance(meta_entry, Mapping) and type(meta_entry.get("distance_from_latest")) is int:
+            alias_distance = max(0, meta_entry["distance_from_latest"])
+
     anchor_id = ""
-    if inputs and inputs[0][0]:
+    if alias_resolved_id:
+        anchor_id = alias_resolved_id
+    elif inputs and inputs[0][0]:
         anchor_id = str(inputs[0][0]).strip()
     elif (not isinstance(route, Mapping) or route.get("valid")):
         raw_eid = prepared.get("event_id")
@@ -433,10 +467,9 @@ def prepare_core_reply_outbound_message(
     ):
         forced_media_quote = anchor_id
 
-    # Clean-room adaptive scroll-distance auto-quoting: when newer group
-    # messages have scrolled past (>= threshold) or reply latency exceeded
-    # elapsed threshold, automatically attach Reply(id) on the first visible
-    # reply segment so members know which bubble is being answered.
+    # Clean-room adaptive scroll-distance & distance-weighted probabilistic quoting:
+    # supports "probabilistic" (distance-weighted human-like quoting), "auto"
+    # (deterministic scroll/latency threshold), "always", and "never".
     adaptive_quote = ""
     if (
         not forced_media_quote
@@ -460,9 +493,30 @@ def prepare_core_reply_outbound_message(
                 DEFAULT_GROUP_AUTO_QUOTE_ELAPSED_SECONDS,
             )
             scrolled, elapsed = _resolve_scrolled_distance_and_elapsed(event, prepared)
-            if (
-                auto_policy == "always"
-                or (type(dist_threshold) is int and dist_threshold > 0 and scrolled >= dist_threshold)
+            effective_distance = (
+                alias_distance + scrolled if alias_distance is not None else scrolled
+            )
+            if auto_policy == "always":
+                adaptive_quote = anchor_id
+            elif auto_policy == "probabilistic":
+                reply_chars = len("".join(text.split()))
+                prev_was_self = bool(prepared.get("prev_group_message_was_self", False))
+                seed_key = str(
+                    prepared.get("quote_seed_key")
+                    or f"{prepared.get('event_id', '')}:{segment_index}:{requested_alias}"
+                )
+                attach, _prob = should_attach_probabilistic_quote(
+                    seed_key=seed_key,
+                    target_id=anchor_id,
+                    reply_chars=reply_chars,
+                    prev_was_self=prev_was_self,
+                    elapsed_seconds=elapsed,
+                    target_distance=effective_distance,
+                )
+                if attach:
+                    adaptive_quote = anchor_id
+            elif (
+                (type(dist_threshold) is int and dist_threshold > 0 and effective_distance >= dist_threshold)
                 or (type(elapsed_threshold) in (int, float) and elapsed_threshold > 0 and elapsed >= float(elapsed_threshold))
             ):
                 adaptive_quote = anchor_id

@@ -49,11 +49,40 @@ def _dispatch(state, work):
     return None
 
 
-def _persist(state, stage, *, platform_ids=(), at=None):
+def _extract_sent_text(message) -> str:
+    """Extract concise plain text from an outbound message for group ``[我]`` transcript history."""
+    if isinstance(message, str):
+        return " ".join(message.split()).strip()[:160]
+    chain = getattr(message, "chain", None)
+    if not isinstance(chain, (list, tuple)):
+        return ""
+    parts = []
+    for item in chain:
+        text = getattr(item, "text", None)
+        if isinstance(text, str) and text.strip():
+            parts.append(text.strip())
+    return " ".join(" ".join(parts).split()).strip()[:160]
+
+
+def _persist(state, stage, *, platform_ids=(), at=None, text=None):
     try:
         moment, identifiers = at if at is not None else state["now"](), tuple(platform_ids)
-        return _dispatch(state, lambda: state["admission"].mark_core_reply(
-            state["context"], state["event_id"], stage=stage, at=moment, platform_ids=identifiers))
+        kwargs = {"stage": stage, "at": moment, "platform_ids": identifiers}
+        if stage == "send_returned":
+            if text:
+                kwargs["text"] = text
+            if state.get("talk_value") is not None:
+                kwargs["talk_value"] = state["talk_value"]
+        def _mark():
+            try:
+                return state["admission"].mark_core_reply(
+                    state["context"], state["event_id"], **kwargs,
+                )
+            except TypeError:
+                return state["admission"].mark_core_reply(
+                    state["context"], state["event_id"], stage=stage, at=moment, platform_ids=identifiers,
+                )
+        return _dispatch(state, _mark)
     except Exception as error:
         logger.warning("[CompanionV2] 核心群回复记录暂不可用 stage=%s error_type=%s",
                        stage, type(error).__name__)
@@ -130,10 +159,14 @@ def prepare_core_reply_tracking(event, prepared, *, admission, now, reason="", m
             or not isinstance(event_id, str) or not event_id):
         return None
     state = event.get_extra(CORE_REPLY_TRACKING_EXTRA)
+    raw_talk_value = prepared.get("group_talk_value")
+    if raw_talk_value is None and isinstance(prepared.get("presentation_settings"), Mapping):
+        raw_talk_value = prepared["presentation_settings"].get("group_talk_value")
     if not isinstance(state, dict):
         state = {"context": context, "event_id": event_id, "admission": admission, "now": now,
                  "laya": dict(prepared.get("laya_decision") or {}),
-                 "reason": reason, "mentioned": bool(mentioned), "inflight": False,
+                 "reason": reason, "mentioned": bool(mentioned), "talk_value": raw_talk_value,
+                 "inflight": False,
                  "send_state": "not_started", "send_attempts": 0, "send_returns": 0,
                  "unknown_sends": 0, "send_failed": 0, "completed": False,
                  "streaming_depth": 0, "logged_stages": set(), "submit": submit,
@@ -148,7 +181,7 @@ def prepare_core_reply_tracking(event, prepared, *, admission, now, reason="", m
                 state["send_state"] = "started"
             _persist(state, "send_started", at=at)
 
-        def send_returned(result):
+        def send_returned(result, *, text=""):
             core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
             if isinstance(core, dict) and core.get("denial_notified"):
                 state["send_state"] = "denied"
@@ -157,7 +190,7 @@ def prepare_core_reply_tracking(event, prepared, *, admission, now, reason="", m
             state["send_returns"] += 1
             if state["send_state"] not in ("unknown", "denied"):
                 state["send_state"] = "returned"
-            _persist(state, "send_returned", platform_ids=_platform_ids(result))
+            _persist(state, "send_returned", platform_ids=_platform_ids(result), text=text)
 
         def send_failed():
             core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
@@ -187,13 +220,14 @@ def prepare_core_reply_tracking(event, prepared, *, admission, now, reason="", m
             stream = state.get("_stream_observation")
             if state["streaming_depth"] and isinstance(stream, dict):
                 stream["nested"] += 1
+            sent_text = _extract_sent_text(presented)
             begin_send()
             try:
                 result = await original(*args, **kwargs)
             except BaseException:
                 send_failed()
                 raise
-            send_returned(result)
+            send_returned(result, text=sent_text)
             return result
 
         async def observed_send(*args, **kwargs):
@@ -202,7 +236,7 @@ def prepare_core_reply_tracking(event, prepared, *, admission, now, reason="", m
         async def observed_streaming(*args, **kwargs):
             if state["streaming_depth"] or not _is_core_delivery(event, state, streaming=True):
                 return await state["_original_streaming"](*args, **kwargs)
-            observed = {"nested": 0, "started_at": None}
+            observed = {"nested": 0, "started_at": None, "text_parts": []}
             core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
             attempts_before = core.get("send_attempts", 0) if isinstance(core, dict) else 0
             original_args, original_kwargs = list(args), dict(kwargs)
@@ -212,6 +246,9 @@ def prepare_core_reply_tracking(event, prepared, *, admission, now, reason="", m
                     async for chunk in generator:
                         if observed["started_at"] is None and is_core_sendable_message(chunk):
                             observed["started_at"] = state["now"]()
+                        piece = _extract_sent_text(chunk)
+                        if piece and len("".join(observed["text_parts"])) < 160:
+                            observed["text_parts"].append(piece)
                         yield chunk
                 if original_args:
                     original_args[0] = observed_chunks()
@@ -219,6 +256,9 @@ def prepare_core_reply_tracking(event, prepared, *, admission, now, reason="", m
                     original_kwargs["generator"] = observed_chunks()
             elif is_core_sendable_message(generator):
                 observed["started_at"] = state["now"]()
+                piece = _extract_sent_text(generator)
+                if piece:
+                    observed["text_parts"].append(piece)
             state["_stream_observation"] = observed
             state["streaming_depth"] += 1
             try:
@@ -245,7 +285,8 @@ def prepare_core_reply_tracking(event, prepared, *, admission, now, reason="", m
                              or core.get("send_attempts", 0) > attempts_before)
                 if not observed["nested"] and observed["started_at"] is not None and not parts_only and attempted:
                     begin_send(at=observed["started_at"])
-                    send_returned(result)
+                    streamed_text = " ".join(observed["text_parts"]).strip()[:160]
+                    send_returned(result, text=streamed_text)
                 return result
             finally:
                 state["streaming_depth"] -= 1
@@ -263,9 +304,21 @@ def prepare_core_reply_tracking(event, prepared, *, admission, now, reason="", m
         if callable(note_live):
             note_live(context, event_id, active=True)
         at, instruction = now(), prepared.get("instruction", "")
-        _dispatch(state, lambda: admission.record_core_reply(context, event_id, instruction=instruction,
-            reason=reason, mentioned=mentioned, at=at,
-            continuation=(prepared.get("group_admission") or {}).get("continuation")))
+        def _record_admission():
+            try:
+                return admission.record_core_reply(
+                    context, event_id, instruction=instruction,
+                    reason=reason, mentioned=mentioned, at=at,
+                    continuation=(prepared.get("group_admission") or {}).get("continuation"),
+                    talk_value=state.get("talk_value"),
+                )
+            except TypeError:
+                return admission.record_core_reply(
+                    context, event_id, instruction=instruction,
+                    reason=reason, mentioned=mentioned, at=at,
+                    continuation=(prepared.get("group_admission") or {}).get("continuation"),
+                )
+        _dispatch(state, _record_admission)
     except Exception as error:
         logger.warning("[CompanionV2] 核心群回复准入记录暂不可用 error_type=%s", type(error).__name__)
     event.send = state["_send_wrapper"]

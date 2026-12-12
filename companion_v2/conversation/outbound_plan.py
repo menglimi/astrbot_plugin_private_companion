@@ -23,8 +23,8 @@ from companion_v2.delivery.plan import CONTENT_KINDS, OutboundPlan
 DEFAULT_ORDER = "[]"
 MAX_ORDER_KINDS = len(CONTENT_KINDS)
 
-ReplyQuotePolicyMode = Literal["classic", "smart_gap"]
-REPLY_QUOTE_POLICIES = frozenset(("classic", "smart_gap"))
+ReplyQuotePolicyMode = Literal["classic", "smart_gap", "probabilistic"]
+REPLY_QUOTE_POLICIES = frozenset(("classic", "smart_gap", "probabilistic"))
 DEFAULT_REPLY_QUOTE_POLICY: ReplyQuotePolicyMode = "classic"
 SMART_GAP_MIN_INTERVENING_MESSAGES = 2
 SMART_GAP_HIGH_LATENCY_SECONDS = 12.0
@@ -168,9 +168,43 @@ class SmartGapReplyQuotePolicy:
         return target_id
 
 
+class ProbabilisticReplyQuotePolicy:
+    """Distance-weighted probabilistic quote policy (human-like group quoting)."""
+
+    def resolve(
+        self,
+        settings: Mapping[str, Any],
+        *,
+        text: str,
+        target_id: str,
+        target_distance: int | None = None,
+        response_latency_seconds: float | None = None,
+    ) -> str:
+        from .group_view_rhythm import should_attach_probabilistic_quote
+
+        reply_chars = len("".join(str(text or "").split()))
+        threshold = settings.get("reply_quote_skip_chars", 0)
+        if threshold and reply_chars <= threshold and (target_distance is None or int(target_distance) < 3):
+            return ""
+        distance = max(0, int(target_distance)) if target_distance is not None else 0
+        elapsed = float(response_latency_seconds) if response_latency_seconds is not None else 5.0
+        prev_was_self = bool(settings.get("_prev_group_message_was_self", False))
+        seed_key = str(settings.get("_quote_seed_key") or target_id)
+        attach, _prob = should_attach_probabilistic_quote(
+            seed_key=seed_key,
+            target_id=target_id,
+            reply_chars=reply_chars,
+            prev_was_self=prev_was_self,
+            elapsed_seconds=elapsed,
+            target_distance=distance,
+        )
+        return target_id if attach else ""
+
+
 REPLY_QUOTE_POLICY_REGISTRY: MappingProxyType[str, ReplyQuotePolicy] = MappingProxyType({
     "classic": ClassicReplyQuotePolicy(),
     "smart_gap": SmartGapReplyQuotePolicy(),
+    "probabilistic": ProbabilisticReplyQuotePolicy(),
 })
 
 

@@ -121,6 +121,12 @@ GROUP_WAKEUP_LIMITS = {"group_wakeup_question_threshold": (0, 100),
 # mention or follow-up.
 GROUP_TOOL_PROFILES = frozenset(("lean", "standard", "full"))
 GROUP_TOOL_DEFAULTS = {"group_tool_profile": "full"}
+GROUP_AUTO_QUOTE_POLICIES = frozenset(("auto", "probabilistic", "always", "never"))
+GROUP_RHYTHM_DEFAULTS = {
+    "group_talk_value": 0.0,
+    "group_natural_view_without_laya_enabled": False,
+    "group_auto_quote_policy": "auto",
+}
 
 # Role-level (with optional window override) private-chat tool manifest.
 # ``full`` preserves existing behavior; ``lean`` keeps core companion tools
@@ -204,7 +210,7 @@ ROLE_SHARED_FIELDS = (frozenset(asdict(SegmentationPolicy())) | SPACING_FIELDS
     | frozenset(IMAGE_NARRATION_DEFAULTS) | frozenset(UNDERSTANDING_DEFAULTS)
     | frozenset(DIAGNOSTIC_DEFAULTS) | frozenset(T2I_DEFAULTS)
     | frozenset(PRIVATE_INTERRUPT_DEFAULTS) | frozenset(MULTIMODAL_GATE_DEFAULTS)
-    | frozenset(GROUP_TOOL_DEFAULTS)
+    | frozenset(GROUP_TOOL_DEFAULTS) | frozenset(GROUP_RHYTHM_DEFAULTS)
     | frozenset(PRIVATE_TOOL_DEFAULTS) | frozenset(PASSIVE_CADENCE_DEFAULTS) | ROLE_PROMPT_FIELDS)
 
 
@@ -269,6 +275,42 @@ def outbound_settings(values):
         component_order(settings)
     except ValueError as error:
         raise ConfigurationError("reply_configuration_invalid", str(error)) from error
+    return settings
+
+
+def group_rhythm_settings(values):
+    """Validate and normalize group natural-view rhythm and auto-quote settings."""
+    from .group_view_rhythm import GROUP_TALK_VALUE_PRESETS, resolve_talk_value
+
+    settings = {key: values.get(key, default) for key, default in GROUP_RHYTHM_DEFAULTS.items()}
+    raw_talk = settings["group_talk_value"]
+    if isinstance(raw_talk, bool):
+        raise ConfigurationError("reply_configuration_invalid", "invalid group talk value")
+    if isinstance(raw_talk, str):
+        key = raw_talk.strip().lower()
+        if key not in GROUP_TALK_VALUE_PRESETS:
+            try:
+                numeric = float(key)
+            except ValueError as error:
+                raise ConfigurationError("reply_configuration_invalid", "invalid group talk value") from error
+            if not math.isfinite(numeric) or not 0.0 <= numeric <= 1.0:
+                raise ConfigurationError("reply_configuration_invalid", "invalid group talk value")
+            settings["group_talk_value"] = numeric
+        else:
+            settings["group_talk_value"] = resolve_talk_value(key, default=0.0)
+    elif isinstance(raw_talk, (int, float)):
+        numeric = float(raw_talk)
+        if not math.isfinite(numeric) or not 0.0 <= numeric <= 1.0:
+            raise ConfigurationError("reply_configuration_invalid", "invalid group talk value")
+        settings["group_talk_value"] = numeric
+    else:
+        raise ConfigurationError("reply_configuration_invalid", "invalid group talk value")
+    if type(settings["group_natural_view_without_laya_enabled"]) is not bool:
+        raise ConfigurationError("reply_configuration_invalid", "invalid group natural view switch")
+    quote_policy = settings["group_auto_quote_policy"]
+    if type(quote_policy) is not str or quote_policy.strip().lower() not in GROUP_AUTO_QUOTE_POLICIES:
+        raise ConfigurationError("reply_configuration_invalid", "invalid group auto quote policy")
+    settings["group_auto_quote_policy"] = quote_policy.strip().lower()
     return settings
 
 
@@ -497,6 +539,7 @@ def validate(values):
     private_interrupt = set(PRIVATE_INTERRUPT_DEFAULTS)
     multimodal_gate = set(MULTIMODAL_GATE_DEFAULTS)
     tool = set(GROUP_TOOL_DEFAULTS) | set(PRIVATE_TOOL_DEFAULTS)
+    group_rhythm = set(GROUP_RHYTHM_DEFAULTS)
     passive_cadence = set(PASSIVE_CADENCE_DEFAULTS)
     optional = set(values) - expected - {"image_position"}
     provided = set(values)
@@ -504,7 +547,7 @@ def validate(values):
     if (not legacy_required <= provided
             or optional - voice - air - continuation - group_debounce - private_closing - private_debounce - private_reply_decision
             - wakeup - safety - silence - presentation - outbound - forward - captions - image_narration
-            - understanding - spacing - diagnostics - t2i - private_interrupt - multimodal_gate - tool - passive_cadence
+            - understanding - spacing - diagnostics - t2i - private_interrupt - multimodal_gate - tool - group_rhythm - passive_cadence
             or (optional & voice and not (voice - optional_voice_fields) <= optional)
             or any(optional & block and not block <= optional for block in
                    (air_core, continuation, private_closing, private_debounce_timing, presentation_core))
@@ -555,6 +598,7 @@ def validate(values):
         PrivateReplyDecisionSettings.from_values(values)
         private_debounce_settings(values)
         group_wakeup_settings(values)
+        group_rhythm_settings(values)
         group_safety_settings(values)
         silence_settings(values)
         passive_cadence_settings(values)
@@ -619,6 +663,7 @@ def configuration_fields(segmentation, streaming, gap, voice=None):
     defaults.update(PRIVATE_INTERRUPT_DEFAULTS)
     defaults.update(MULTIMODAL_GATE_DEFAULTS)
     defaults.update(GROUP_TOOL_DEFAULTS)
+    defaults.update(GROUP_RHYTHM_DEFAULTS)
     defaults.update(PRIVATE_TOOL_DEFAULTS)
     defaults.update(PASSIVE_CADENCE_DEFAULTS)
     validate(defaults)
@@ -630,7 +675,8 @@ def configuration_fields(segmentation, streaming, gap, voice=None):
               "reply_diagnostic_limit": (10, 300),
               **GROUP_AIR_LIMITS, **GROUP_CONTINUATION_LIMITS, **GROUP_DEBOUNCE_LIMITS, **PRIVATE_CLOSING_LIMITS,
               **PRIVATE_DEBOUNCE_LIMITS, **PRIVATE_REPLY_DECISION_LIMITS, **GROUP_WAKEUP_LIMITS, **OUTBOUND_LIMITS}
-    limits.update({"voice_probability": (0, 1), "voice_primary_mention_probability": (0, 1)})
+    limits.update({"voice_probability": (0, 1), "voice_primary_mention_probability": (0, 1),
+                   "group_talk_value": (0, 1)})
     limits["context_image_caption_max_items"] = (0, 8)
     limits.update(UNDERSTANDING_LIMITS)
     limits.update({"private_image_vision_cache_max_items": (0, 2000),
@@ -640,7 +686,7 @@ def configuration_fields(segmentation, streaming, gap, voice=None):
     return tuple(FieldDefinition(GROUP + "." + name, GROUP, GROUP,
         ValueKind.WEIGHT if name == "part_gap_log_base" else
         ValueKind.PROBABILITY if name in ("voice_probability", "voice_primary_mention_probability",
-                                          "group_wakeup_interest_probability") else
+                                          "group_wakeup_interest_probability", "group_talk_value") else
         {bool: ValueKind.BOOLEAN, int: ValueKind.INTEGER, float: ValueKind.PROBABILITY, str: ValueKind.TEXT}[type(value)], value,
         layers=CONFIGURATION_LAYERS, owner_id=OWNER,
         **(dict(zip(("minimum", "maximum"), limits[name])) if name in limits else {}),
@@ -961,10 +1007,22 @@ class ReplyConfigurationOwner(RoleSharedSettingsOwner):
                 normalized[debounce_mode_key] = "onnx" if legacy_value else "off"
         return normalized
 
+    @staticmethod
+    def _normalize_group_rhythm_changes(normalized):
+        talk_key = GROUP + ".group_talk_value"
+        if talk_key in normalized:
+            raw = normalized[talk_key]
+            if isinstance(raw, str):
+                from .group_view_rhythm import GROUP_TALK_VALUE_PRESETS, resolve_talk_value
+                if raw.strip().lower() in GROUP_TALK_VALUE_PRESETS:
+                    normalized[talk_key] = resolve_talk_value(raw, default=0.0)
+        return normalized
+
     def preview_set(self, target, fields, *, changes):
         target = self._stable_group_target(target)
         normalized = self._normalize_semantic_debounce_changes(dict(changes))
         normalized = self._normalize_group_debounce_changes(normalized)
+        normalized = self._normalize_group_rhythm_changes(normalized)
         if RULES_FIELD in normalized:
             normalized[RULES_FIELD] = True
         result = super().preview_set(target, fields, changes=normalized)
@@ -975,6 +1033,7 @@ class ReplyConfigurationOwner(RoleSharedSettingsOwner):
         target = self._stable_group_target(target)
         normalized = self._normalize_semantic_debounce_changes(dict(changes))
         normalized = self._normalize_group_debounce_changes(normalized)
+        normalized = self._normalize_group_rhythm_changes(normalized)
         if RULES_FIELD in normalized:
             normalized[RULES_FIELD] = True
         reset_fields = list(reset)

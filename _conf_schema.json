@@ -1214,6 +1214,26 @@
         "min": 0,
         "max": 256
       },
+      "group_talk_value": {
+        "description": "群聊自然活跃度（talk_value）",
+        "hint": "默认 0.0（关闭自然概率看群，保持原有触发策略不变）。设为 0.0–1.0（常用档位：0.15 安静 / 0.35 适中 / 0.60 活跃）后，按 talk_value² 概率触发自然查看并配合轮数还债与静默预测接话。",
+        "type": "float",
+        "default": 0.0,
+        "min": 0.0,
+        "max": 1.0
+      },
+      "group_auto_quote_policy": {
+        "description": "群聊自动引用策略",
+        "hint": "默认 auto（沿用原有滚屏/耗时阈值引用）；推荐 probabilistic（按目标楼层距离与耗时平滑计算概率引用，贴楼克制、隔楼精准）；always 总是引用，never 关闭自动引用。",
+        "type": "string",
+        "options": [
+          "auto",
+          "probabilistic",
+          "always",
+          "never"
+        ],
+        "default": "auto"
+      },
       "part_gap_seconds": {
         "description": "分段间隔秒数",
         "type": "int",

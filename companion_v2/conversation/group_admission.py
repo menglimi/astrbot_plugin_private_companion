@@ -9,6 +9,7 @@ from .group_observation import parse_moment
 from .group_timing import clean_group_text, repeat_burst, repeat_signature
 from .group_questions import question_signal
 from .group_followup import FOLLOW_UP_REASONS, progress as followup_progress
+from .group_view_rhythm import GroupRhythmLedger, resolve_talk_value
 from .reply_settings import group_continuation_settings, group_wakeup_settings
 from .reset import batch_current, boundary
 
@@ -27,7 +28,9 @@ REASONS = {"mention": "明确 @ 机器人", "native_wakeup": "命中宿主唤醒
            "context_word": "命中配置的群聊相关词", "interest": "命中配置的兴趣词",
            "repeat": "本群复读达到配置阈值", "interjection": "命中已开启的自主插话线索",
            "cold_group": "命中配置的冷群接话策略", "role_choice": "原人格自主判断参与",
-           "behavior": "与本角色学到的群聊互动习惯相关"}
+           "behavior": "与本角色学到的群聊互动习惯相关",
+           "natural_view": "按群活跃度概率窥屏并交由前置判断",
+           "silent_view": "群聊静默间隔预测触发自然查看"}
 # Images may wake a group on their own only from the midpoint upward. Below it
 # the same setting means "images are extra context for a turn that already has a
 # textual reason", so 0.2 cannot behave exactly like 1.0.
@@ -54,6 +57,18 @@ class GroupReplyAdmission:
         self.messages, self.runtime = messages, messages.runtime
         self.observations = {}
         self._live_core_events = {}
+        self.rhythm = GroupRhythmLedger()
+
+    def _rhythm_key(self, context) -> str:
+        scope = context.scope
+        return ":".join((
+            str(scope.installation_id),
+            str(scope.platform),
+            str(scope.bot_id),
+            str(scope.account_id),
+            str(scope.native_scope_id),
+            str(getattr(context.role_binding.role, "subject_id", context.role_binding.role)),
+        ))
 
     def _key(self, context):
         scope = context.scope
@@ -69,6 +84,16 @@ class GroupReplyAdmission:
         for key in tuple(self._live_core_events):
             if key[:6] == route:
                 del self._live_core_events[key]
+        prefix = ":".join((
+            str(window.installation_id),
+            str(window.platform),
+            str(window.bot_id),
+            str(window.account_id),
+            str(window.native_scope_id),
+        )) + ":"
+        for rkey in tuple(self.rhythm._groups):
+            if rkey.startswith(prefix):
+                self.rhythm.reset_group(rkey)
 
     def note_live_core_turn(self, context, event_id, *, active):
         if not isinstance(event_id, str) or not event_id:
@@ -147,6 +172,10 @@ class GroupReplyAdmission:
             item["event_id"] = event_id
         if item not in self.observations[key]:
             self.observations[key].append(item)
+            self.rhythm.observe_external_message(
+                self._rhythm_key(context),
+                timestamp=received_at.timestamp(),
+            )
 
     def candidate(self, context, *, text, instruction, at, settings, participation,
                   mentioned=False, native_wakeup=False, mentions_others=False, reply_ids=(),
@@ -258,7 +287,59 @@ class GroupReplyAdmission:
             previous = [when for when in previous if when is not None and when < at]
             if previous and (at - max(previous)).total_seconds() >= wakeup["group_wakeup_cold_group_idle_minutes"] * 60:
                 return "cold_group"
+        # Natural probabilistic view channel (talk_value^2 + turn-debt pacing).
+        # Prefer routing through Laya pre-gate; without Laya, stay off by default
+        # unless explicitly opted in (and capped conservatively to avoid token burn).
+        raw_talk = settings.get("group_talk_value", 0.0) if isinstance(settings, dict) else 0.0
+        talk_value = resolve_talk_value(raw_talk, default=0.0)
+        allow_without_laya = (
+            isinstance(settings, dict)
+            and settings.get("group_natural_view_without_laya_enabled") is True
+        )
+        if talk_value > 0.0 and (not conservative_without_laya or allow_without_laya):
+            effective_talk = min(talk_value, 0.15) if conservative_without_laya else talk_value
+            rhythm_event = str(event_id or digest([stamp(at), compact]))
+            view = self.rhythm.evaluate_natural_view(
+                self._rhythm_key(context),
+                talk_value=effective_talk,
+                event_id=rhythm_event,
+                forced=False,
+            )
+            if view.admit:
+                return "natural_view"
         return ""
+
+    def record_rhythm_bot_turn(self, context, *, settings=None, talk_value=None, forced=False, at=None):
+        """Record a completed bot turn in the per-group rhythm debt ledger."""
+        raw_talk = (
+            talk_value
+            if talk_value is not None
+            else (settings.get("group_talk_value", 0.0) if isinstance(settings, dict) else 0.0)
+        )
+        ts = at.timestamp() if at is not None else None
+        return self.rhythm.record_bot_turn(
+            self._rhythm_key(context),
+            talk_value=resolve_talk_value(raw_talk, default=0.0),
+            forced=bool(forced),
+            timestamp=ts,
+        )
+
+    def check_silent_view(self, context, *, at, settings=None, talk_value=None, seed_id="",
+                          min_seconds=15.0, max_seconds=300.0):
+        """Evaluate one-shot silence-interval prediction check when group quiets down."""
+        raw_talk = (
+            talk_value
+            if talk_value is not None
+            else (settings.get("group_talk_value", 0.0) if isinstance(settings, dict) else 0.0)
+        )
+        return self.rhythm.check_silent_view(
+            self._rhythm_key(context),
+            now_ts=at.timestamp(),
+            talk_value=resolve_talk_value(raw_talk, default=0.0),
+            seed_id=seed_id,
+            min_seconds=min_seconds,
+            max_seconds=max_seconds,
+        )
 
     def _behavior_candidate(self, context, text, wakeup, participation):
         if not wakeup["group_wakeup_enabled"] or not participation.get("enable_group_behavior_imitation", False):
@@ -332,7 +413,8 @@ class GroupReplyAdmission:
             (self._core_key(context), json.dumps({"version": 1, "turns": turns[-MAX_OBSERVATIONS:]},
                                                ensure_ascii=False, sort_keys=True)))
 
-    def record_core_reply(self, context, event_id, *, instruction, reason, mentioned, at, continuation=None):
+    def record_core_reply(self, context, event_id, *, instruction, reason, mentioned, at, continuation=None,
+                          talk_value=None):
         """Remember a core turn without opening a V2 batch or delivery task."""
         with self.runtime.transaction() as connection:
             turns = self._core_turns(context)
@@ -351,6 +433,8 @@ class GroupReplyAdmission:
             if continuation is not None:
                 saved["followup_seconds"] = continuation["seconds"]
                 saved["followup_base_turns"] = continuation["used_turns"]
+            if talk_value is not None:
+                saved["talk_value"] = resolve_talk_value(talk_value, default=0.0)
             turns.append(saved)
             self._save_core_turns(connection, context, turns)
             return saved
@@ -359,8 +443,10 @@ class GroupReplyAdmission:
         return next((turn for turn in self._core_turns(context)
                      if turn.get("event_id") == event_id and turn.get("context_key") == context.key), None)
 
-    def mark_core_reply(self, context, event_id, *, stage, at, platform_ids=()):
+    def mark_core_reply(self, context, event_id, *, stage, at, platform_ids=(), text=None,
+                        settings=None, talk_value=None):
         """Record observed host calls, never platform confirmation or retry eligibility."""
+        rhythm_record = None
         with self.runtime.transaction() as connection:
             turns = self._core_turns(context)
             saved = next((turn for turn in turns if turn.get("event_id") == event_id
@@ -375,7 +461,8 @@ class GroupReplyAdmission:
                 if saved["send_state"] not in ("unknown", "denied"):
                     saved["send_state"] = "started"
             elif stage == "send_returned":
-                if saved["send_returns"] == 0:
+                first_return = saved["send_returns"] == 0
+                if first_return:
                     saved["first_returned_at"] = stamp(at)
                     previous = followup_progress([turn for turn in self._current_core_turns(
                         context, None, at, instruction_digest=saved["instruction_digest"]) if turn["event_id"] != event_id], at=at,
@@ -387,6 +474,26 @@ class GroupReplyAdmission:
                 if saved["send_state"] not in ("unknown", "denied"):
                     saved["send_state"] = "returned"
                 saved["platform_ids"] = list(dict.fromkeys((*saved["platform_ids"], *platform_ids)))[-MAX_OBSERVATIONS:]
+                if isinstance(text, str):
+                    clean_sent = clean_group_text(text)
+                    if clean_sent:
+                        existing_text = str(saved.get("text") or "").strip()
+                        combined = f"{existing_text} {clean_sent}".strip() if existing_text else clean_sent
+                        saved["text"] = combined[:160]
+                if first_return:
+                    forced = bool(saved.get("mentioned")) or saved.get("reason") in (
+                        "mention", "quoted_reply", "native_quote",
+                    )
+                    effective_talk = (
+                        talk_value
+                        if talk_value is not None
+                        else (
+                            settings.get("group_talk_value")
+                            if isinstance(settings, dict) and "group_talk_value" in settings
+                            else saved.get("talk_value")
+                        )
+                    )
+                    rhythm_record = (effective_talk, forced)
             elif stage == "send_unknown":
                 saved["unknown_sends"] += 1
                 saved["send_state"] = "unknown"
@@ -399,7 +506,16 @@ class GroupReplyAdmission:
             elif stage == "completed" and saved["state"] != "completed":
                 saved.update(state="completed", completed_at=stamp(at))
             self._save_core_turns(connection, context, turns)
-            return saved
+        if rhythm_record is not None:
+            effective_talk, forced = rhythm_record
+            self.record_rhythm_bot_turn(
+                context,
+                settings=settings,
+                talk_value=effective_talk,
+                forced=forced,
+                at=at,
+            )
+        return saved
 
     def mark_core_reply_logged(self, context, event_id, stage):
         with self.runtime.transaction() as connection:
@@ -434,6 +550,48 @@ class GroupReplyAdmission:
                  and 0 <= (at - when).total_seconds() <= max_age_hours * 3600
                  and turn.get("send_state") == "returned" and turn.get("send_returns", 0) > 0]
         return tuple(items), tuple(turns)
+
+    def recent_bot_messages(self, context, instruction, *, at, max_age_hours=12):
+        """Return returned core group replies with text for ``[我]`` transcript rendering."""
+        _, turns = self.native_participation_history(
+            context, instruction, at=at, max_age_hours=max_age_hours,
+        )
+        enriched = []
+        missing_event_ids = []
+        for turn in turns:
+            copy = dict(turn)
+            if not str(copy.get("text") or "").strip() and copy.get("event_id"):
+                missing_event_ids.append(str(copy["event_id"]))
+            enriched.append(copy)
+        if missing_event_ids and hasattr(self.runtime, "read_all"):
+            try:
+                placeholders = ",".join("?" for _ in missing_event_ids)
+                rows = self.runtime.read_all(
+                    f"""SELECT o.event_id, s.payload
+                        FROM conversation_native_observations o
+                        JOIN source_records s ON s.source_id = o.observation_id
+                        WHERE o.context_key = ?
+                          AND o.kind = 'assistant'
+                          AND o.delivery_state = 'send_returned'
+                          AND o.event_id IN ({placeholders})
+                        ORDER BY o.observed_at ASC""",
+                    (context.key, *missing_event_ids),
+                )
+                by_event = {}
+                for row in rows or ():
+                    eid = str(row["event_id"] or "")
+                    payload_text = clean_group_text(str(row["payload"] or ""))
+                    if eid and payload_text:
+                        prev = by_event.get(eid, "")
+                        by_event[eid] = (f"{prev} {payload_text}".strip() if prev else payload_text)[:160]
+                for item in enriched:
+                    if not str(item.get("text") or "").strip():
+                        hydrated = by_event.get(str(item.get("event_id") or ""))
+                        if hydrated:
+                            item["text"] = hydrated
+            except Exception:
+                pass
+        return tuple(item for item in enriched if str(item.get("text") or "").strip())
 
     def mark_core_participation(self, context, event_id, *, mode, reason, act="", signature="", source="", decision_action=""):
         """Record the role's actual native choice without a legacy reply batch."""

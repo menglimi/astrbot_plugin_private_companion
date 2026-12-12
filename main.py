@@ -3481,8 +3481,8 @@ class PrivateCompanionV2StagingPlugin(Star):
                     channel=channel, event_ref=event_ref, stage=stage, turn=prepared.get("turn_id"), expected=private_silent)
                 restore_core_reply_event(event)
                 if decision.get("suppress_reply"):
-                    logger.info("[CompanionV2] Laya 决策跳过主模型 event_ref=%s turn_id=%s action=%s",
-                                event_ref, prepared.get("turn_id"), action)
+                    logger.info("[CompanionV2] Laya 决策跳过主模型 event_ref=%s turn_id=%s action=%s wait_scheduled=%s",
+                                event_ref, prepared.get("turn_id"), action, bool(decision.get("wait_scheduled")))
                 elif not private_silent:
                     logger.info("[CompanionV2] 私聊收尾判断跳过主模型 event_ref=%s turn_id=%s action=%s reason=%s",
                                 event_ref, prepared.get("turn_id"), action, closing.get("reason"))
