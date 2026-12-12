@@ -759,6 +759,60 @@ class ReferenceMaterialManagement:
             raise TaskError("generated_album_copy_preview_stale", "the album copies changed since they were previewed")
         return result
 
+    def album_storage_audit(self, operator, context, *, at):
+        """Read-only 3-store disk usage, duplicate-copy, and orphan audit diagnostics."""
+        from companion_v2.storage.album_retention import (
+            audit_three_image_stores,
+            read_album_retention_policy,
+        )
+
+        owner = self._admit(operator, context, at)
+        audit = audit_three_image_stores(self.runtime)
+        audit["retention_policy"] = read_album_retention_policy(self.runtime, owner).to_dict()
+        return audit
+
+    def album_retention_settings(self, operator, context, *, at, updates=None, apply_now=False):
+        """Read, update, preview, or apply the opt-in album retention policy."""
+        from companion_v2.storage.album_retention import (
+            AlbumRetentionPolicy,
+            evaluate_album_retention,
+            read_album_retention_policy,
+            save_album_retention_policy,
+        )
+
+        owner = self._admit(operator, context, at)
+        if updates is not None:
+            try:
+                current = read_album_retention_policy(self.runtime, owner).to_dict()
+                merged = {**current, **updates} if type(updates) is dict else updates
+                policy = save_album_retention_policy(self.runtime, owner, AlbumRetentionPolicy.parse(merged))
+            except ValueError as error:
+                raise TaskError("album_retention_policy_invalid", str(error)) from error
+        else:
+            policy = read_album_retention_policy(self.runtime, owner)
+        role_id = getattr(getattr(getattr(context, "role_binding", None), "role", None), "subject_id", None)
+        evaluation = evaluate_album_retention(
+            self.runtime, owner=owner, role_id=role_id, policy=policy, now=at, apply=bool(apply_now),
+        )
+        return {"policy": policy.to_dict(), "evaluation": evaluation}
+
+    def album_orphan_cleanup(self, operator, context, *, at, confirmation_token=None):
+        """Two-step confirmed orphan sweep across all 3 image stores."""
+        from companion_v2.storage.album_retention import sweep_image_store_orphans
+
+        self._admit(operator, context, at)
+        if confirmation_token is not None and (
+            type(confirmation_token) is not str or not _HEX64_RE.fullmatch(confirmation_token)
+        ):
+            raise TaskError("album_orphan_preview_stale", "preview orphan files before cleaning them")
+        scope_key = digest([context.key, operator.principal, operator.binding_id, operator.binding_revision, "orphans"])
+        result = sweep_image_store_orphans(
+            self.runtime, scope_key=scope_key, confirmation_token=confirmation_token,
+        )
+        if result is None:
+            raise TaskError("album_orphan_preview_stale", "orphan files changed since they were previewed")
+        return result
+
     def _iter_album_items(self, context, at, *, owner=None):
         hidden = self._hidden_album_ids(context)
         cursor = None

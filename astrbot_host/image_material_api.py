@@ -46,6 +46,10 @@ class ImageMaterialsWebAPI:
             (PREFIX + "/album/open-folder", self.open_album_folder, ["POST"], "Open the role-scoped generated album folder"),
             (PREFIX + "/album/copies/preview", self.preview_album_copies, ["POST"], "Preview removal of unchanged album copies"),
             (PREFIX + "/album/copies/cleanup", self.cleanup_album_copies, ["POST"], "Remove confirmed unchanged album copies"),
+            (PREFIX + "/album/storage-audit", self.album_storage_audit, ["GET"], "Audit disk usage and orphans across all 3 image stores"),
+            (PREFIX + "/album/retention", self.album_retention, ["GET", "POST"], "Read or update opt-in album retention policy"),
+            (PREFIX + "/album/orphans/preview", self.preview_album_orphans, ["POST"], "Preview orphan files across all 3 image stores"),
+            (PREFIX + "/album/orphans/cleanup", self.cleanup_album_orphans, ["POST"], "Clean confirmed orphan files across all 3 image stores"),
             (PREFIX + "/references/image", self.reference_image, ["GET"], "Read one full-resolution reference image"),
             (PREFIX + "/references/upload", self.upload_reference, ["POST"], "Upload one role-owned reference image"),
             (PREFIX + "/references", self.register_reference, ["POST"], "Register one explicit album image reference"),
@@ -155,6 +159,21 @@ class ImageMaterialsWebAPI:
                     if action == "cleanup_album_copies" and type(body["confirmation_token"]) is not str:
                         raise TaskError("generated_album_copy_preview_stale", "preview the album copies before removing them")
                     return manager.album_copy_cleanup(operator, ctx, at=observed_at, **body)
+                if action == "album_storage_audit":
+                    return manager.album_storage_audit(operator, ctx, at=observed_at)
+                if action == "album_retention_get":
+                    return manager.album_retention_settings(operator, ctx, at=observed_at)
+                if action == "album_retention_save":
+                    updates = {k: v for k, v in body.items() if k in {"enabled", "max_age_days", "max_images"}}
+                    return manager.album_retention_settings(
+                        operator, ctx, at=observed_at, updates=updates or None, apply_now=bool(body.get("apply_now", False)),
+                    )
+                if action in {"preview_album_orphans", "cleanup_album_orphans"}:
+                    if action == "cleanup_album_orphans" and type(body["confirmation_token"]) is not str:
+                        raise TaskError("album_orphan_preview_stale", "preview orphan files before cleaning them")
+                    return manager.album_orphan_cleanup(
+                        operator, ctx, at=observed_at, confirmation_token=body.get("confirmation_token"),
+                    )
                 if action == "register_reference":
                     return manager.register_from_album(operator, ctx, at=observed_at, **body)
                 if action == "upload_reference":
@@ -354,6 +373,30 @@ class ImageMaterialsWebAPI:
 
     async def cleanup_album_copies(self):
         return await self._post("cleanup_album_copies", {"image_ids", "confirmation_token"})
+
+    async def album_storage_audit(self):
+        if request.query:
+            from .web_api import outcome_response
+            return outcome_response(Outcome.failed("image_material_request_invalid", "unexpected query fields"))
+        return await self._run("album_storage_audit")
+
+    async def album_retention(self):
+        if getattr(request, "method", "GET").upper() == "GET":
+            if request.query:
+                from .web_api import outcome_response
+                return outcome_response(Outcome.failed("image_material_request_invalid", "unexpected query fields"))
+            return await self._run("album_retention_get")
+        return await self._post(
+            "album_retention_save",
+            set(),
+            optional={"enabled", "max_age_days", "max_images", "apply_now"},
+        )
+
+    async def preview_album_orphans(self):
+        return await self._post("preview_album_orphans", set())
+
+    async def cleanup_album_orphans(self):
+        return await self._post("cleanup_album_orphans", {"confirmation_token"})
 
     async def register_reference(self):
         return await self._post("register_reference", {"image_id", "label", "roles", "operation_key"})
