@@ -328,6 +328,23 @@ _CYCLE_PHASE_PREFERENCE_KEYS = frozenset(
     for phase in cycle.PHASES
     for field in ("energy", "mood", "prompt")
 )
+_CYCLE_SCHEDULE_CONFIG_KEYS = frozenset({
+    *(f"cycle_{phase}_days" for phase in cycle.PHASES),
+    "cycle_mode",
+    "cycle_timezone",
+    "cycle_initialization",
+    "cycle_link_intensity",
+    "cycle_variation_enabled",
+    "cycle_discomfort_chance",
+    "cycle_discomfort_types",
+})
+_PREVIOUS_CYCLE_SUMMARY_KEYS = (
+    "applicability",
+    "phase",
+    "cycle_day",
+    "cycle_number",
+    "phase_day",
+)
 _MAINTENANCE_SETTINGS_EXCLUDED_PREFIXES = (
     "home_",
     "typing_",
@@ -352,7 +369,7 @@ _MAINTENANCE_SETTINGS_EXCLUDED_KEYS = frozenset({
 })
 
 
-def _maintenance_settings(settings):
+def _maintenance_settings(settings, *, has_cycle_timeline=False):
     """Strip internal/UI/scheduling noise and redundant per-phase cycle preferences."""
     if not isinstance(settings, dict):
         return settings
@@ -365,8 +382,45 @@ def _maintenance_settings(settings):
             continue
         if not cycle_enabled and key.startswith("cycle_") and key != "cycle_enabled":
             continue
+        if has_cycle_timeline and key in _CYCLE_SCHEDULE_CONFIG_KEYS:
+            continue
         result[key] = value
     return result
+
+
+def _compact_previous_simulation(previous):
+    """Mark previous simulation explicitly as historical and strip duplicated cycle/mood configs."""
+    if not isinstance(previous, dict):
+        return previous
+    compacted = dict(previous)
+    if compacted.get("state") == "saved":
+        compacted["basis"] = "previous_simulation"
+    compacted.pop("mood_dynamics", None)
+    previous_cycle = compacted.get("cycle_timeline")
+    if isinstance(previous_cycle, dict):
+        compacted["cycle_timeline"] = {
+            key: previous_cycle[key]
+            for key in _PREVIOUS_CYCLE_SUMMARY_KEYS
+            if key in previous_cycle
+        }
+    return compacted
+
+
+def _compact_current_cycle_timeline(timeline, *, settings):
+    """Deduplicate current cycle preferences already present in ``maintenance_basis.settings``."""
+    if not isinstance(timeline, dict):
+        return timeline
+    compacted = dict(timeline)
+    if compacted.get("applicability") == "not_applicable":
+        compacted.pop("expression_prompt", None)
+        compacted.pop("discomfort_guidance", None)
+        compacted.pop("phase_expression", None)
+        return compacted
+    if (isinstance(settings, dict)
+            and "cycle_expression_prompt" in settings
+            and compacted.get("expression_prompt") == settings.get("cycle_expression_prompt")):
+        compacted.pop("expression_prompt", None)
+    return compacted
 
 
 def _dedupe_materials(materials, *, covered_source_ids=frozenset()):
@@ -2272,11 +2326,13 @@ class StateMaintenance:
         elif (isinstance(sleep_execution, dict)
                 and not sleep_receipt_plausible_for_wake(self.runtime, context, sleep_execution, policy=tz_policy)):
             sleep_execution = None
-        previous = job["previous"]
-        previous_cycle = previous.get("cycle_timeline")
-        if isinstance(previous_cycle, dict):
-            previous = {**previous, "cycle_timeline": {
-                key: value for key, value in previous_cycle.items() if key != "phase_expression"}}
+        previous = _compact_previous_simulation(job["previous"])
+        maintenance_settings = _maintenance_settings(
+            job["settings"], has_cycle_timeline=isinstance(job["cycle_timeline"], dict),
+        )
+        current_cycle_timeline = _compact_current_cycle_timeline(
+            job["cycle_timeline"], settings=maintenance_settings,
+        )
         combined_cal = job.get("combined_calendar_job")
         combined_extra_materials = ()
         combined_extra_instruction = ""
@@ -2308,8 +2364,8 @@ class StateMaintenance:
             "is_cross_timezone": tz_policy.is_cross_timezone,
             "review_due_at": job["review_appointment"]["due_at"],
             "review_due": review_appointment.is_due(job["review_appointment"], job["at"]),
-            "previous_simulation": previous, "settings": _maintenance_settings(job["settings"]),
-            "cycle_timeline": job["cycle_timeline"], "calendar_plans": job["calendar"],
+            "previous_simulation": previous, "settings": maintenance_settings,
+            "cycle_timeline": current_cycle_timeline, "calendar_plans": job["calendar"],
             "now_schedule": now_schedule,
             "mood_settlement": {
                 "axes_initialized": bool(mood_round["axes"]),

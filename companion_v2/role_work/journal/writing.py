@@ -414,10 +414,11 @@ class RoleJournalWriter:
                 worldview, inner_voice = read_role_worldview_and_inner_voice(
                     self.runtime, job.context, scene=scene_name, channel=scene_name,
                 )
-        request = (selection_request(job) if isinstance(job, _SelectionJob)
+        prompt_overrides = self.system_prompts.overrides(job.context)
+        request = (selection_request(job, prompt_overrides=prompt_overrides) if isinstance(job, _SelectionJob)
                    else request_for(job, entries, parent=parent, dream=dream,
                                     dream_fragments=sampled_fragments, style=style,
-                                    prompt_overrides=self.system_prompts.overrides(job.context),
+                                    prompt_overrides=prompt_overrides,
                                     inline_derivatives=inline_derivatives,
                                     inner_voice=inner_voice or None,
                                     worldview=worldview or None))
