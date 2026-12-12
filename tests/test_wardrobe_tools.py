@@ -124,6 +124,14 @@ class WardrobeToolTests(NativeOwnerCalls, MultiFixture, unittest.IsolatedAsyncio
         stored, = self.app.references.wardrobe_material(self.context)["items"]
         self.assertEqual((stored.item_id, stored.description, stored.tags), (item["item_id"], "米白色开衫", ("居家",)))
 
+    async def test_invalid_list_rejects_write_fields_without_reading_the_write_source(self):
+        event = self.event(text="衣柜里有什么？")
+        _, request = await self.bind(event)
+        with patch("companion_v2.conversation.native_tool_sources.input_row") as source:
+            result = await self.call(event, request, "wardrobe.manage", {"action": "list", "name": "外套"})
+        source.assert_not_called()
+        self.assertEqual(result["code"], "invalid_tool_arguments", result)
+
     async def test_disabling_prompt_access_blocks_a_previously_mounted_tool(self):
         event = self.event(text="把裙子放进衣柜")
         _, request = await self.bind(event)

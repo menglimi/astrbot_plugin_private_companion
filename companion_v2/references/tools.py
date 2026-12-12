@@ -76,7 +76,9 @@ class WardrobeTools:
 
         command = arguments.get("action")
         self.require_access(context)
-        if command == "list" and not set(arguments) - {"action", "offset"}:
+        if command == "list":
+            if set(arguments) - {"action", "offset"}:
+                raise TaskError("invalid_tool_arguments", "list only accepts an optional offset")
             validate_tool_turn(self.messages, context, batch_id, evidence=False)
             return self._list(context, arguments.get("offset", 0))
         # Never take a write's authority or timestamp from model arguments or a quoted message.
