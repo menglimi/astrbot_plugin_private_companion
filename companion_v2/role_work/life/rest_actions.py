@@ -164,6 +164,139 @@ def _publish_backlog_source(runtime, context, *, text: str, event_id: str, now: 
         return None
 
 
+def _precheck_private_sleep_hold(
+    runtime,
+    context,
+    *,
+    now: datetime,
+    settings=None,
+) -> dict[str, Any]:
+    """Read-only precheck shared by candidate inspection and full sleep-hold decisions."""
+    from . import rest_gate
+
+    utc_now = normalize_utc(now, field="rest sleep hold time")
+    life_settings = settings or rest_gate.read_settings(runtime, context)
+    action_name = normalize_rest_sleep_action(
+        getattr(life_settings, "rest_sleep_action", DEFAULT_REST_SLEEP_ACTION),
+        strict=False,
+    )
+    if not getattr(life_settings, "enable_rest_reply_simulation", False):
+        return {
+            "candidate": False,
+            "utc_now": utc_now,
+            "settings": life_settings,
+            "action": action_name,
+            "decision": {
+                "held": False,
+                "resting": False,
+                "action": action_name,
+                "outcome": "wake_now",
+                "reason": "rest_reply_simulation_disabled",
+                "sleep": None,
+                "wake_at": None,
+                "recorded_backlog": False,
+            },
+        }
+    if action_name != REST_SLEEP_ACTION_HOLD:
+        return {
+            "candidate": False,
+            "utc_now": utc_now,
+            "settings": life_settings,
+            "action": action_name,
+            "decision": {
+                "held": False,
+                "resting": False,
+                "action": action_name,
+                "outcome": "defer",
+                "reason": "defer_15m_classic",
+                "sleep": None,
+                "wake_at": None,
+                "recorded_backlog": False,
+            },
+        }
+
+    sleep = rest_gate.active_sleep_execution(runtime, context, now=utc_now)
+    if not sleep.get("resting"):
+        return {
+            "candidate": False,
+            "utc_now": utc_now,
+            "settings": life_settings,
+            "action": action_name,
+            "decision": {
+                "held": False,
+                "resting": False,
+                "action": action_name,
+                "outcome": "wake_now",
+                "reason": sleep.get("reason") or "not_sleeping",
+                "sleep": sleep.get("sleep"),
+                "wake_at": sleep.get("wake_at"),
+                "recorded_backlog": False,
+            },
+        }
+
+    state = rest_gate.document(runtime, context)
+    grace = rest_gate.awake_grace(state, now=utc_now)
+    grace_key = rest_gate.sleep_grace_key(sleep)
+    if grace.get("active") and grace_key is not None and grace.get("sleep") == grace_key:
+        return {
+            "candidate": False,
+            "utc_now": utc_now,
+            "settings": life_settings,
+            "action": action_name,
+            "decision": {
+                "held": False,
+                "resting": True,
+                "action": action_name,
+                "outcome": "wake_now",
+                "reason": "awake_grace",
+                "sleep": sleep.get("sleep"),
+                "wake_at": sleep.get("wake_at"),
+                "recorded_backlog": False,
+            },
+        }
+
+    return {
+        "candidate": True,
+        "utc_now": utc_now,
+        "settings": life_settings,
+        "action": action_name,
+        "sleep": sleep,
+        "state": state,
+        "grace_key": grace_key,
+        "decision": None,
+    }
+
+
+def inspect_private_sleep_hold_candidate(
+    runtime,
+    context,
+    *,
+    now: datetime,
+    text: str = "",
+    settings=None,
+) -> dict[str, Any]:
+    """Read-only probe indicating whether private sleep-hold needs a turn intent bundle.
+
+    On normal awake turns, ``defer_15m`` mode, or active ``awake_grace``, returns
+    ``candidate=False`` with the final ``decision`` dict so callers avoid both
+    early intent classification and duplicate storage reads.
+    """
+    precheck = _precheck_private_sleep_hold(runtime, context, now=now, settings=settings)
+    if not precheck["candidate"]:
+        return {
+            "candidate": False,
+            "needs_intent": False,
+            "settings": precheck["settings"],
+            "decision": precheck["decision"],
+        }
+    return {
+        "candidate": True,
+        "needs_intent": not has_hard_crisis_signal(text),
+        "settings": precheck["settings"],
+        "decision": None,
+    }
+
+
 def private_sleep_hold_decision(
     runtime,
     context,
@@ -178,58 +311,25 @@ def private_sleep_hold_decision(
 ) -> dict[str, Any]:
     """Evaluate private true-sleep silent hold before ``begin_inflight_turn``.
 
-    Aligned with ``group_sleep_mute_decision``: only activates when the role has an
-    active execution-confirmed sleep receipt AND ``role.life.rest_sleep_action`` is
-    set to ``hold_until_wake`` (default ``defer_15m`` is a zero-impact no-op here).
+    Aligned with ``rest_gate.judgement`` and ``group_sleep_mute_decision``: only
+    activates when ``role.life.enable_rest_reply_simulation`` is enabled,
+    ``role.life.rest_sleep_action`` is ``hold_until_wake``, AND the role has an
+    active execution-confirmed sleep receipt (master switch OFF or default
+    ``defer_15m`` is a zero-impact no-op here).
     """
     from . import rest_gate
 
-    utc_now = normalize_utc(now, field="rest sleep hold time")
-    life_settings = settings or rest_gate.read_settings(runtime, context)
-    action_name = normalize_rest_sleep_action(
-        getattr(life_settings, "rest_sleep_action", DEFAULT_REST_SLEEP_ACTION),
-        strict=False,
-    )
+    precheck = _precheck_private_sleep_hold(runtime, context, now=now, settings=settings)
+    if not precheck["candidate"]:
+        return precheck["decision"]
+
+    utc_now = precheck["utc_now"]
+    life_settings = precheck["settings"]
+    action_name = precheck["action"]
+    sleep = precheck["sleep"]
+    state = precheck["state"]
+    grace_key = precheck["grace_key"]
     policy = resolve_rest_sleep_action(action_name)
-    if action_name != REST_SLEEP_ACTION_HOLD:
-        return {
-            "held": False,
-            "resting": False,
-            "action": action_name,
-            "outcome": "defer",
-            "reason": "defer_15m_classic",
-            "sleep": None,
-            "wake_at": None,
-            "recorded_backlog": False,
-        }
-
-    sleep = rest_gate.active_sleep_execution(runtime, context, now=utc_now)
-    if not sleep.get("resting"):
-        return {
-            "held": False,
-            "resting": False,
-            "action": action_name,
-            "outcome": "wake_now",
-            "reason": sleep.get("reason") or "not_sleeping",
-            "sleep": sleep.get("sleep"),
-            "wake_at": sleep.get("wake_at"),
-            "recorded_backlog": False,
-        }
-
-    state = rest_gate.document(runtime, context)
-    grace = rest_gate.awake_grace(state, now=utc_now)
-    grace_key = rest_gate.sleep_grace_key(sleep)
-    if grace.get("active") and grace_key is not None and grace.get("sleep") == grace_key:
-        return {
-            "held": False,
-            "resting": True,
-            "action": action_name,
-            "outcome": "wake_now",
-            "reason": "awake_grace",
-            "sleep": sleep.get("sleep"),
-            "wake_at": sleep.get("wake_at"),
-            "recorded_backlog": False,
-        }
 
     outcome = policy.decide(
         now=utc_now,
@@ -286,6 +386,7 @@ __all__ = [
     "REST_SLEEP_ACTION_REGISTRY",
     "RestActionOutcome",
     "RestSleepActionPolicy",
+    "inspect_private_sleep_hold_candidate",
     "normalize_rest_sleep_action",
     "private_sleep_hold_decision",
     "resolve_rest_sleep_action",

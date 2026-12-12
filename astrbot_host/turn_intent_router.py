@@ -131,11 +131,22 @@ def _detect_rest_or_busy_active(application, context, *, at: datetime) -> bool:
         return False
     try:
         from companion_v2.role_work.life import rest_gate
+        from companion_v2.role_work.life.rest_actions import (
+            DEFAULT_REST_SLEEP_ACTION,
+            REST_SLEEP_ACTION_HOLD,
+            normalize_rest_sleep_action,
+        )
 
         rest_settings = rest_gate.read_settings(runtime, context)
         if rest_settings.enable_rest_reply_simulation:
             if rest_gate.sleep_context(runtime, context, now=at, settings=rest_settings).get("resting"):
                 return True
+            if normalize_rest_sleep_action(
+                getattr(rest_settings, "rest_sleep_action", DEFAULT_REST_SLEEP_ACTION),
+                strict=False,
+            ) == REST_SLEEP_ACTION_HOLD:
+                if rest_gate.active_sleep_execution(runtime, context, now=at).get("resting"):
+                    return True
     except Exception:
         pass
     try:
@@ -391,6 +402,22 @@ async def prepare_turn_intent_bundle(
         if existing is not None and existing.is_laya_bundle:
             _mark_outcome("ok")
             return existing
+
+    if not include_group_decision:
+        event_existing = get_event_turn_intent_bundle(event)
+        requested_scope = (
+            str(getattr(scope_kind, "value", scope_kind) or "").strip().lower()
+            if scope_kind is not None else ""
+        )
+        if (
+            event_existing is not None
+            and event_existing.is_laya_bundle
+            and (not requested_scope or event_existing.scope_kind == requested_scope)
+        ):
+            _mark_outcome("ok")
+            if isinstance(prepared, dict):
+                prepared["laya_turn_bundle"] = event_existing
+            return event_existing
 
     def _collect_turn_bundle_inputs_sync():
         nonlocal service
