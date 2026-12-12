@@ -1,7 +1,9 @@
 """Evidence-backed group vocabulary, with contextual approximate recall."""
 
 import asyncio
+from collections import deque
 import json
+import logging
 import math
 import re
 import time
@@ -10,6 +12,8 @@ import unicodedata
 from companion_v2.execution.models import TaskContext, TaskError, digest
 from companion_v2.foundation.refs import ScopeKind
 from .access import owner_key
+
+logger = logging.getLogger(__name__)
 
 
 INSTRUCTION = (
@@ -218,12 +222,115 @@ def _confidence_number(value):
     return number if math.isfinite(number) and 0 <= number <= 1 else None
 
 
+def _is_ascii_word_char(ch: str) -> bool:
+    code = ord(ch)
+    return (97 <= code <= 122) or (65 <= code <= 90) or (48 <= code <= 57) or code == 95
+
+
+class _AutomatonNode:
+    __slots__ = ("children", "fail", "outputs")
+
+    def __init__(self):
+        self.children: dict[str, "_AutomatonNode"] = {}
+        self.fail: "_AutomatonNode | None" = None
+        self.outputs: list[tuple[str, dict]] = []
+
+
+class GroupSlangAutomaton:
+    """Zero-dependency pure-Python Aho-Corasick automaton for learned group slang.
+
+    Scans text in linear ``O(len(text) + matches)`` time with ASCII word-boundary
+    safety so short ASCII tokens never match inside unrelated English identifiers.
+    """
+
+    def __init__(self, entries=()):
+        self._root = _AutomatonNode()
+        self._compiled = False
+        self._term_count = 0
+        for term, item in entries:
+            self.add(term, item)
+        if self._term_count:
+            self.compile()
+
+    @property
+    def size(self) -> int:
+        return self._term_count
+
+    def add(self, term: str, item: dict) -> None:
+        if type(term) is not str:
+            return
+        normalized = unicodedata.normalize("NFKC", term.strip()).casefold()
+        if not normalized:
+            return
+        node = self._root
+        for ch in normalized:
+            nxt = node.children.get(ch)
+            if nxt is None:
+                nxt = _AutomatonNode()
+                node.children[ch] = nxt
+            node = nxt
+        node.outputs.append((normalized, item))
+        self._term_count += 1
+        self._compiled = False
+
+    def compile(self) -> None:
+        root = self._root
+        queue: deque[_AutomatonNode] = deque()
+        for child in root.children.values():
+            child.fail = root
+            queue.append(child)
+        while queue:
+            current = queue.popleft()
+            for ch, child in current.children.items():
+                fallback = current.fail
+                while fallback is not None and ch not in fallback.children:
+                    fallback = fallback.fail
+                child.fail = fallback.children[ch] if fallback is not None else root
+                if child.fail is not None and child.fail.outputs:
+                    child.outputs.extend(child.fail.outputs)
+                queue.append(child)
+        self._compiled = True
+
+    def scan(self, text: str) -> list[tuple[str, dict]]:
+        if not self._term_count or type(text) is not str or not text.strip():
+            return []
+        if not self._compiled:
+            self.compile()
+        normalized = unicodedata.normalize("NFKC", text).casefold()
+        text_len = len(normalized)
+        root = self._root
+        node = root
+        hits: list[tuple[str, dict]] = []
+        for idx, ch in enumerate(normalized):
+            while node is not root and ch not in node.children:
+                node = node.fail or root
+            nxt = node.children.get(ch)
+            node = nxt if nxt is not None else root
+            if not node.outputs:
+                continue
+            for term, item in node.outputs:
+                start = idx - len(term) + 1
+                if start < 0:
+                    continue
+                if _is_ascii_word_char(term[0]) and start > 0 and _is_ascii_word_char(normalized[start - 1]):
+                    continue
+                end = idx + 1
+                if _is_ascii_word_char(term[-1]) and end < text_len and _is_ascii_word_char(normalized[end]):
+                    continue
+                hits.append((term, item))
+        return hits
+
+
 class GroupSlang:
+    AUTOMATON_TTL_SECONDS = 60.0
+    MAX_AUTOMATON_CACHE_OWNERS = 256
+
     def __init__(self, service):
         self.service, self.store = service, service.store
         self.memory = service.app.messages.group_memory
         self._recall_cache = {}
         self._last_recall = {}
+        self._automaton_cache = {}
 
     @staticmethod
     def candidate_owner(context):
@@ -337,31 +444,57 @@ class GroupSlang:
         return promoted, selected
 
     async def contrast_infer_term(self, cfg, term, examples, *, timeout=None):
-        """Run optional standalone vs in-context contrast inference to filter universal words."""
+        """Run standalone vs in-context contrast inference to filter universal words."""
         budget = float(timeout if timeout is not None else cfg.get("timeout_seconds", 8.0))
         standalone_prompt, contextual_prompt = build_context_contrast_prompts(term, examples)
         standalone_res, contextual_res = await asyncio.gather(
             asyncio.wait_for(self.service.gateway.port.analyze(cfg["analysis_provider"], standalone_prompt), budget),
             asyncio.wait_for(self.service.gateway.port.analyze(cfg["analysis_provider"], contextual_prompt), budget),
         )
+        if not isinstance(contextual_res, dict) or (standalone_res is not None and not isinstance(standalone_res, dict)):
+            return {
+                "term": term,
+                "is_group_specific": None,
+                "contrast_valid": False,
+                "standalone_meaning": "",
+                "contextual_meaning": "",
+                "usage": "",
+                "confidence": None,
+            }
         standalone_meaning = (
             str(standalone_res.get("meaning") or "").strip()
             if isinstance(standalone_res, dict) and standalone_res.get("known") is not False
             else ""
         )
-        contextual_meaning = (
-            str(contextual_res.get("meaning") or "").strip()
-            if isinstance(contextual_res, dict)
-            else ""
+        contextual_meaning = str(contextual_res.get("meaning") or "").strip()
+        vec_standalone = vec_contextual = None
+        if standalone_meaning and contextual_meaning and cfg.get("enabled", True):
+            gateway = getattr(self.service, "gateway", None)
+            embed_fn = getattr(gateway, "embed", None)
+            if callable(embed_fn):
+                try:
+                    _binding, vectors = await asyncio.wait_for(
+                        embed_fn("slang-contrast", [standalone_meaning, contextual_meaning], cfg.get("embedding_provider", "")),
+                        min(budget, 4.0),
+                    )
+                    if isinstance(vectors, (list, tuple)) and len(vectors) == 2:
+                        vec_standalone, vec_contextual = vectors[0], vectors[1]
+                except Exception:
+                    vec_standalone = vec_contextual = None
+        is_specific = is_group_specific_by_contrast(
+            standalone_meaning,
+            contextual_meaning,
+            vector_standalone=vec_standalone,
+            vector_contextual=vec_contextual,
         )
-        is_specific = is_group_specific_by_contrast(standalone_meaning, contextual_meaning)
         return {
             "term": term,
             "is_group_specific": is_specific,
+            "contrast_valid": True,
             "standalone_meaning": standalone_meaning,
             "contextual_meaning": contextual_meaning,
-            "usage": str(contextual_res.get("usage") or "").strip() if isinstance(contextual_res, dict) else "",
-            "confidence": _confidence_number(contextual_res.get("confidence")) if isinstance(contextual_res, dict) else None,
+            "usage": str(contextual_res.get("usage") or "").strip(),
+            "confidence": _confidence_number(contextual_res.get("confidence")),
         }
 
     @staticmethod
@@ -503,6 +636,99 @@ class GroupSlang:
         return {**result, "items": (items + [item for item in result["items"] if item["id"] not in exact_ids])[:limit],
                 "ranking": "exact_term_first" if items else result["ranking"], "exact_matches": len(items)}
 
+    def _invalidate_automaton(self, owner: str) -> None:
+        self._automaton_cache.pop(owner, None)
+
+    def _get_automaton(self, owner: str, *, now: float | None = None, ttl_seconds: float | None = None) -> GroupSlangAutomaton:
+        current_ts = time.monotonic() if now is None else float(now)
+        cached = self._automaton_cache.get(owner)
+        if cached is not None and current_ts < cached[0]:
+            return cached[1]
+        entries = []
+        after = ""
+        while True:
+            page = self.store.list(owner, "slang", after=after)
+            if not page:
+                break
+            after = page[-1]["id"]
+            for item in page:
+                if not item.get("enabled"):
+                    continue
+                payload = item.get("payload")
+                term = payload.get("term", "") if isinstance(payload, dict) else ""
+                if type(term) is str and term.strip():
+                    entries.append((term, item))
+        automaton = GroupSlangAutomaton(entries)
+        ttl = self.AUTOMATON_TTL_SECONDS if ttl_seconds is None else max(0.0, float(ttl_seconds))
+        if len(self._automaton_cache) >= self.MAX_AUTOMATON_CACHE_OWNERS:
+            oldest_keys = sorted(self._automaton_cache, key=lambda key: self._automaton_cache[key][0])[:64]
+            for old_key in oldest_keys:
+                self._automaton_cache.pop(old_key, None)
+        self._automaton_cache[owner] = (current_ts + ttl, automaton)
+        return automaton
+
+    def match_context(self, context, texts, *, limit: int = 5, ttl_seconds: float | None = None) -> list[dict]:
+        """Passively match learned group slang in ``texts`` via cached Aho-Corasick automaton.
+
+        Returns at most ``limit`` (bounded to ``1..5``) live-validated slang references
+        without touching external I/O or System Prompt KV-Cache.
+        """
+        if getattr(getattr(context, "scope", None), "kind", None) is not ScopeKind.GROUP:
+            return []
+        cfg = self.store.settings()
+        if (not cfg.get("enabled", True) or not cfg.get("slang_enabled", True)
+                or not cfg.get("slang_auto_context_match_enabled", True)):
+            return []
+        self.service.check(context)
+        self.memory.access.check(context, "group.memory.read")
+        bounded_limit = max(1, min(5, int(limit)))
+        if isinstance(texts, str):
+            ordered_texts = [("current_input", texts)]
+        else:
+            ordered_texts = []
+            for idx, entry in enumerate(texts or ()):
+                if isinstance(entry, tuple) and len(entry) == 2 and type(entry[1]) is str:
+                    if entry[1].strip():
+                        ordered_texts.append((str(entry[0]), entry[1]))
+                elif type(entry) is str and entry.strip():
+                    ordered_texts.append(("current_input" if idx == 0 else "recent_group_member", entry))
+        if not ordered_texts:
+            return []
+        owner = self.service.owner(context)
+        automaton = self._get_automaton(owner, ttl_seconds=ttl_seconds)
+        if automaton.size == 0:
+            return []
+        best_by_id: dict[str, tuple[tuple, dict]] = {}
+        for text_idx, (kind, raw_text) in enumerate(ordered_texts):
+            for norm_term, cached_item in automaton.scan(raw_text[-2000:]):
+                item_id = cached_item["id"]
+                if item_id in best_by_id:
+                    continue
+                try:
+                    current = self.store.get(owner, "slang", item_id)
+                except TaskError:
+                    continue
+                if not self._available(current, context):
+                    continue
+                payload = current.get("payload") or {}
+                conf = _confidence_number(payload.get("confidence"))
+                rank_key = (text_idx, -len(norm_term), -(conf if conf is not None else 0.0), item_id)
+                best_by_id[item_id] = (
+                    rank_key,
+                    {
+                        "id": current["id"],
+                        "revision": current["revision"],
+                        "term": payload.get("term", ""),
+                        "meaning": payload.get("meaning", ""),
+                        "usage": payload.get("usage", ""),
+                        "confidence": conf,
+                        "source": payload.get("source", ""),
+                        "matched_in": kind,
+                    },
+                )
+        ranked = sorted(best_by_id.values(), key=lambda pair: pair[0])
+        return [entry for _, entry in ranked[:bounded_limit]]
+
     def learn(self, context, batch_id, *, term, meaning, usage="", input_handle, correction=False):
         self.memory.access.check(context, "group.memory.write")
         reference, _, _, _ = self.memory.access.current_input(context, batch_id, input_handle)
@@ -529,7 +755,9 @@ class GroupSlang:
             old = None
         if old and old["payload"]["source"] in ("manual", "explicit_correction") and source not in ("manual", "explicit_correction"):
             return old
-        return self.store.put(owner, "slang", identifier, payload, expected=old["revision"] if old else 0)
+        saved = self.store.put(owner, "slang", identifier, payload, expected=old["revision"] if old else 0)
+        self._invalidate_automaton(owner)
+        return saved
 
     @property
     def search_port(self):
@@ -653,8 +881,13 @@ class GroupSlang:
                             known_terms.add(term)
                 if len(page) < 64:
                     break
-            promoted_terms_local, relevant_examples = self._promoted_learning_examples(examples_local, known_terms,
-                occurrence_counts=self.store.slang_candidate_counts(candidate_owner))
+            promoted_terms_local, relevant_examples = self._promoted_learning_examples(
+                examples_local,
+                known_terms,
+                occurrence_counts=self.store.slang_candidate_counts(candidate_owner),
+                enable_statistical_ngrams=bool(cfg.get("slang_statistical_ngrams_enabled", True))
+                and len(examples_local) >= 6,
+            )
             if len(promoted_terms_local) < 3:
                 return None
             relevant_examples = relevant_examples[:24]
@@ -693,26 +926,57 @@ class GroupSlang:
         if hasattr(self.service, "record_provider_success"):
             self.service.record_provider_success("group_slang", provider_id)
 
+        if not isinstance(result, list) or len(result) > 6:
+            raise ValueError("invalid vocabulary analysis")
+        promoted_folded = {
+            unicodedata.normalize("NFKC", candidate).casefold()
+            for candidate in promoted_terms
+        }
+        accepted_candidates = []
+        for item in result:
+            if not isinstance(item, dict) or not isinstance(item.get("evidence"), list):
+                continue
+            if not self._confident_analysis(item):
+                continue
+            indices = item["evidence"]
+            if not indices or any(type(i) is not int or not 0 <= i < len(refs) for i in indices):
+                continue
+            term = item.get("term")
+            if type(term) is not str or unicodedata.normalize("NFKC", term).casefold() not in promoted_folded:
+                continue
+            normalized_term = unicodedata.normalize("NFKC", term).casefold()
+            if not any(normalized_term in unicodedata.normalize("NFKC", examples[index]["text"]).casefold()
+                       for index in indices):
+                continue
+            accepted_candidates.append(item)
+
+        if accepted_candidates and cfg.get("slang_contrast_filter_enabled", True):
+            filtered_candidates = []
+            for item in accepted_candidates:
+                term = item["term"]
+                ev_examples = [examples[i] for i in item["evidence"]]
+                try:
+                    contrast = await self.contrast_infer_term(
+                        cfg, term, ev_examples, timeout=cfg["timeout_seconds"],
+                    )
+                except Exception as exc:
+                    logger.debug(
+                        "[CompanionV2] slang contrast filter fallback term=%s reason=%s",
+                        term[:32],
+                        getattr(exc, "code", type(exc).__name__),
+                    )
+                    filtered_candidates.append(item)
+                    continue
+                if contrast.get("contrast_valid") and contrast.get("is_group_specific") is False:
+                    logger.debug("[CompanionV2] slang contrast filtered universal term=%s", term[:32])
+                    continue
+                filtered_candidates.append(item)
+            accepted_candidates = filtered_candidates
+
         def _commit_learning_sync():
             self.memory.access.check(context, "group.memory.write")
-            if not isinstance(result, list) or len(result) > 6:
-                raise ValueError("invalid vocabulary analysis")
-            for item in result:
-                if not isinstance(item, dict) or not isinstance(item.get("evidence"), list):
-                    continue
-                if not self._confident_analysis(item):
-                    continue
+            for item in accepted_candidates:
                 indices = item["evidence"]
-                if not indices or any(type(i) is not int or not 0 <= i < len(refs) for i in indices):
-                    continue
-                term = item.get("term")
-                if type(term) is not str or unicodedata.normalize("NFKC", term).casefold() not in {
-                        unicodedata.normalize("NFKC", candidate).casefold() for candidate in promoted_terms}:
-                    continue
-                normalized_term = unicodedata.normalize("NFKC", term).casefold()
-                if not any(normalized_term in unicodedata.normalize("NFKC", examples[index]["text"]).casefold()
-                           for index in indices):
-                    continue
                 self.save(context, item.get("term"), item.get("meaning"), item.get("usage", ""),
                           [refs[i] for i in indices], "inferred", confidence=float(item["confidence"]))
             with self.store.db() as db:

@@ -7,7 +7,7 @@ import logging
 import math
 import time
 
-from companion_v2.decision.prototype_router import PrototypeRouterCache
+from companion_v2.decision.prototype_router import PrototypeRouterCache, REACTION_EMOTION_ROUTES
 from companion_v2.decision.qq_emoji_prototypes import QQ_EMOJI_FOR_ROUTE, QQ_REACTION_ROUTES
 from companion_v2.execution.models import encode_prompt
 from companion_v2.execution.models import TaskContext, TaskError, digest, encode, require
@@ -86,6 +86,7 @@ class SemanticService:
             cache=shared_query_embedding_cache(cache_namespace),
         )
         self._qq_reaction_routers = PrototypeRouterCache()
+        self._reaction_emotion_routers = PrototypeRouterCache()
         self.memory = MemorySemanticRecall(app.memory, self.gateway, self.store.settings)
         self.slang = GroupSlang(self)
         self.reactions = ReactionLibrary(self)
@@ -224,6 +225,66 @@ class SemanticService:
         if match.score - abstain_score < (0.06 if strict else 0.03):
             return None
         return QQ_EMOJI_FOR_ROUTE[match.route], match.route
+
+    async def resolve_reaction_emotion_router(self, context=None):
+        """Lazily build/fetch the scoped embedding prototype router for reaction emotions.
+
+        Keyed by active embedding model fingerprint via ``PrototypeRouterCache`` so model
+        switches automatically invalidate stale centroids. Strictly Fails Open to ``None``
+        when semantic retrieval or the embedding provider is unavailable.
+        """
+        if self.closed:
+            return None
+        cfg = self.store.settings()
+        if not cfg["enabled"]:
+            return None
+        provider_id = cfg["embedding_provider"]
+        gateway = self.gateway
+        try:
+            model_id = gateway.port.binding(provider_id, "embedding")
+        except Exception:
+            return None
+        if not model_id:
+            return None
+        batch_size = min(32, max(1, int(cfg.get("batch_size", 24))))
+
+        async def embed_anchors(texts):
+            async def embed_chunk(chunk):
+                binding, vectors = await gateway.embed("reaction-emotion-prototypes", chunk, provider_id)
+                if binding != model_id:
+                    raise TaskError("embedding_provider_changed", "reaction emotion embedding provider changed")
+                return vectors
+
+            tasks = [
+                asyncio.create_task(embed_chunk(texts[start:start + batch_size]))
+                for start in range(0, len(texts), batch_size)
+            ]
+            try:
+                batches = await asyncio.gather(*tasks)
+            finally:
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+            return [vector for batch in batches for vector in batch]
+
+        try:
+            router = await self._reaction_emotion_routers.get_or_build(
+                model_id=model_id,
+                routes=REACTION_EMOTION_ROUTES,
+                embed_fn=embed_anchors,
+            )
+        except Exception as exc:
+            logger.debug(
+                "[CompanionV2] reaction_emotion_router_ready=false reason=%s",
+                getattr(exc, "code", type(exc).__name__),
+            )
+            return None
+        if router is None or not router.is_ready:
+            return None
+        if context is not None:
+            self.check(context)
+        return router
 
     @staticmethod
     def reaction_enabled(context, cfg):
@@ -982,6 +1043,8 @@ class SemanticService:
             await asyncio.gather(*tasks, return_exceptions=True)
         await self._qq_reaction_routers.cancel_pending()
         self._qq_reaction_routers.clear()
+        await self._reaction_emotion_routers.cancel_pending()
+        self._reaction_emotion_routers.clear()
         self.reactions.clear_lookups()
         self.news_context.close()
         self.gateway.clear()
@@ -995,6 +1058,8 @@ class SemanticService:
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         await self._qq_reaction_routers.cancel_pending()
+        await self._reaction_emotion_routers.cancel_pending()
+        self._reaction_emotion_routers.clear()
         self.gateway.clear()
         self.gateway.timeout = result["timeout_seconds"]
         self.memory.continuations.clear()
