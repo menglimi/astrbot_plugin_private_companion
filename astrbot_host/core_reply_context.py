@@ -45,7 +45,7 @@ from companion_v2.conversation.relationship_context import RELATIONSHIP_INSTRUCT
 from companion_v2.conversation.screen_context import SCREEN_CONTEXT_INSTRUCTION
 from companion_v2.conversation.self_review_context import SELF_REVIEW_INSTRUCTION
 from companion_v2.conversation.style_context import EXPRESSION_STYLE_INSTRUCTION
-from companion_v2.execution.models import TaskError, digest, encode, require
+from companion_v2.execution.models import TaskError, digest, encode, require, stamp
 from companion_v2.delivery.history import CONTEXT_INSTRUCTION as SENT_MESSAGE_INSTRUCTION
 from companion_v2.foundation.refs import ScopeKind
 from companion_v2.agenda.planning_config import (
@@ -188,6 +188,125 @@ class CoreReplyPrompt:
 
 
 _VOLATILE_PERSON_CARD_KEYS = frozenset({"msg_count", "last_seen", "active_days", "contexts"})
+
+
+DAILY_CALENDAR_PIN_HEADER = "【今日静态日历与重要日期】"
+_DYNAMIC_CLOCK_KEYS = frozenset({"timezone", "local_date", "local_time", "period", "timezone_mode"})
+
+
+def _extract_daily_static_calendar(perception_data: Mapping[str, Any]) -> dict[str, Any]:
+    """Extract day-invariant calendar and personal-date entries for Layer-2 daily pinning."""
+    pinned: dict[str, Any] = {}
+    local_cal = perception_data.get("local_calendar_context")
+    if isinstance(local_cal, Mapping):
+        static_cal = {k: v for k, v in local_cal.items() if k not in ("local_time", "period")}
+        if any(k not in _DYNAMIC_CLOCK_KEYS for k in static_cal):
+            pinned["local_calendar_static"] = static_cal
+    personal_dates = perception_data.get("personal_date_context")
+    if isinstance(personal_dates, Mapping) and (
+        personal_dates.get("entries") or personal_dates.get("auto_anniversaries")
+    ):
+        pinned["personal_date_context"] = dict(personal_dates)
+    return pinned
+
+
+def _prior_user_input_at(runtime, context, native_input, cutoff) -> str | None:
+    """Return the latest prior user input timestamp before this turn in this private window."""
+    if runtime is None or not callable(getattr(runtime, "read_one", None)):
+        return None
+    context_key = getattr(context, "key", None)
+    if not isinstance(context_key, str) or not context_key:
+        return None
+    current_event_id = str(getattr(native_input, "event_id", "") or "")
+    cutoff_iso = stamp(cutoff) if isinstance(cutoff, datetime) else str(cutoff or "")
+    try:
+        row = runtime.read_one(
+            """SELECT observed_at FROM conversation_native_observations
+               WHERE context_key = ? AND kind = 'input' AND delivery_state = 'input_observed'
+                 AND observed_at < ? AND event_id != ?
+               ORDER BY observed_at DESC, observation_id DESC LIMIT 1""",
+            (context_key, cutoff_iso, current_event_id),
+        )
+    except Exception:
+        return None
+    if row is None:
+        return None
+    value = row["observed_at"] if isinstance(row, Mapping) or hasattr(row, "keys") else row[0]
+    return value if isinstance(value, str) and value.strip() else None
+
+
+def _laya_requests_memory_recall(laya_decision) -> bool:
+    """Return True when an upstream structured Laya decision asks for memory/source recall."""
+    if not isinstance(laya_decision, Mapping):
+        return False
+    need = str(laya_decision.get("memory_recall_need") or "").strip().lower()
+    if need in ("light", "deep", "high", "required"):
+        return True
+    if laya_decision.get("recall_need") is True:
+        return True
+    bundle = laya_decision.get("turn_intent_bundle")
+    if isinstance(bundle, Mapping):
+        bundle_need = str(bundle.get("memory_recall_need") or "").strip().lower()
+        if bundle_need in ("light", "deep", "high", "required"):
+            return True
+    return False
+
+
+def _filter_relevant_inspirations(
+    material: ContextContribution | None,
+    *,
+    prior_user_at: str | None,
+    input_text: str,
+    laya_decision=None,
+) -> ContextContribution | None:
+    """Inject proactive inspirations on passive turns only when structurally relevant."""
+    if material is None or material.state is not ContributionState.READY or not material.payload:
+        return material
+    try:
+        payload = json.loads(material.payload)
+    except (TypeError, ValueError):
+        return material
+    if not isinstance(payload, dict) or not isinstance(payload.get("items"), list):
+        return material
+    items = payload["items"]
+    if not items:
+        return None
+    recall_requested = _laya_requests_memory_recall(laya_decision)
+    text_lower = str(input_text or "").strip().lower()
+    kept = []
+    for item in items:
+        if not isinstance(item, Mapping):
+            kept.append(item)
+            continue
+        # 1) Linked to a post-last-user proactive message still in this turn's sent_rounds.
+        if item.get("sent_ref"):
+            kept.append(item)
+            continue
+        # 2) Shared after the prior user turn (or no prior user / no timestamp recorded).
+        shared_at = str(item.get("shared_at") or "").strip()
+        if not shared_at or not prior_user_at or shared_at >= prior_user_at:
+            kept.append(item)
+            continue
+        # 3) Upstream Laya structured recall intent with provenance present.
+        prov = item.get("provenance")
+        if recall_requested and isinstance(prov, Mapping) and prov:
+            kept.append(item)
+            continue
+        # 4) Data-driven match against the item's own provenance media/title (zero static wordlists).
+        if text_lower and isinstance(prov, Mapping):
+            matched = False
+            for field in ("media", "title"):
+                candidate = str(prov.get(field) or "").strip().lower()
+                if len(candidate) >= 2 and candidate in text_lower:
+                    matched = True
+                    break
+            if matched:
+                kept.append(item)
+    if not kept:
+        return None
+    if len(kept) == len(items):
+        return material
+    return replace(material, payload=encode({**payload, "items": kept}))
 
 
 def _compact_calendar_payload(payload):
@@ -349,7 +468,14 @@ def _window_static_contract_features(application, context, settings, at) -> dict
 
         memory_owner = getattr(application, "memory", None)
         legacy_owner = getattr(getattr(memory_owner, "query", None), "legacy", None)
-        if legacy_owner is None:
+        mem_ctx_for_feat = getattr(messages, "memory_context", None)
+        mem_delegated_feat = False
+        if mem_ctx_for_feat is not None and callable(getattr(mem_ctx_for_feat, "delegated", None)):
+            try:
+                mem_delegated_feat = bool(mem_ctx_for_feat.delegated(context))
+            except TypeError:
+                mem_delegated_feat = bool(mem_ctx_for_feat.delegated())
+        if legacy_owner is None or mem_delegated_feat:
             features["legacy_memory"] = False
         else:
             try:
@@ -1229,7 +1355,57 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
 
     perception = optional("perception", conversation_perception, include_in_background=False)
 
+    if pin_cache is not None and pin_context_key and isinstance(perception, dict):
+        try:
+            _perc_decoded = json.loads(perception.get("context") or "{}")
+        except (TypeError, ValueError):
+            _perc_decoded = {}
+        _daily_static_cal = (
+            _extract_daily_static_calendar(_perc_decoded)
+            if isinstance(_perc_decoded, Mapping)
+            else {}
+        )
+        if _daily_static_cal:
+            try:
+                _cal_settings = perception_settings()
+                _cal_tz = conversation_timezone()[0]
+                _cal_sig = digest((
+                    _cal_settings.get("calendar_enabled"),
+                    _cal_settings.get("holiday_enabled"),
+                    _cal_settings.get("holiday_country"),
+                    _cal_settings.get("lunar_enabled"),
+                    _cal_settings.get("almanac_enabled"),
+                    _cal_settings.get("automatic_solar_terms_enabled"),
+                    _cal_tz,
+                ))[:12]
+            except Exception:
+                _cal_sig = "default"
+            _daily_cal_section = f"daily_calendar:{_cal_sig}"
+            _daily_cal_rendered = (
+                "\n\n" + DAILY_CALENDAR_PIN_HEADER + "\n"
+                + json.dumps(_daily_static_cal, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            )
+            _pin_static_section(
+                _daily_cal_section,
+                lambda rendered=_daily_cal_rendered: rendered,
+                delta_section_name="daily_calendar_delta",
+                has_owner=True,
+                emit_live_delta_when_changed=True,
+            )
+
     if context.scope.kind is ScopeKind.PRIVATE:
+        prior_user_at_cache: dict[str, Any] = {}
+
+        def _get_prior_user_at():
+            if "value" not in prior_user_at_cache:
+                received_at = _input_received_at(native_input, at)
+                cutoff = min(received_at, at)
+                if (isinstance(received_at, datetime) and isinstance(at, datetime)
+                        and received_at < at and received_at.microsecond == 0
+                        and (at - received_at) < timedelta(seconds=1)):
+                    cutoff = at
+                prior_user_at_cache["value"] = _prior_user_input_at(runtime, context, native_input, cutoff)
+            return prior_user_at_cache["value"]
 
         def sent_messages():
             owner = getattr(application, "background_history", None)
@@ -1248,12 +1424,14 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                 items = owner.read(snapshot, context, at, action="conversation.reply", round_metadata=True)
             from .core_reply_extra_slimmer import slim_sent_messages_after_last_user
 
+            prior_user_at = _get_prior_user_at()
             materials = []
             for item in items:
                 visible = {key: value for key, value in item.items() if not key.startswith("_")}
-                slimmed_list = slim_sent_messages_after_last_user([visible])
-                if slimmed_list:
-                    visible = slimmed_list[0]
+                slimmed_list = slim_sent_messages_after_last_user([visible], last_user_at=prior_user_at)
+                if not slimmed_list:
+                    continue
+                visible = slimmed_list[0]
                 image_count = item.get("_history_image_count")
                 if type(image_count) is int and image_count > 0:
                     visible["image_count"] = image_count
@@ -1299,7 +1477,15 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
             if material is None:
                 return ""
             linked = _linked_inspiration_material(material, sent_rounds)
-            slimmed = slim_proactive_inspirations_material(linked)
+            relevant = _filter_relevant_inspirations(
+                linked,
+                prior_user_at=_get_prior_user_at(),
+                input_text=getattr(native_input, "text", ""),
+                laya_decision=laya_decision,
+            )
+            if relevant is None:
+                return ""
+            slimmed = slim_proactive_inspirations_material(relevant)
             return _material_section("本窗口主动灵感清单", INSTRUCTION, (slimmed,))
 
         optional("proactive_inspirations", inspirations)
@@ -1334,10 +1520,11 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
         ):
             from .external_memory import external_memory_section
             optional("external_memory", lambda: external_memory_section(external_memory, application, context))
-        optional("legacy_memory", lambda: _material_section("迁入的历史资料",
-            LEGACY_MEMORY_INSTRUCTION,
-            _legacy_memory_materials(getattr(application, "memory", None), context, native_input, at,
-                                     conversation_timezone()[0])))
+        if not mem_delegated:
+            optional("legacy_memory", lambda: _material_section("迁入的历史资料",
+                LEGACY_MEMORY_INSTRUCTION,
+                _legacy_memory_materials(getattr(application, "memory", None), context, native_input, at,
+                                         conversation_timezone()[0])))
         captured("relationship", "相处背景", system_text("relationship", RELATIONSHIP_INSTRUCTION),
                  getattr(messages, "relationship_context", None),
                  options=lambda: relationship_context_options(perception_settings(), non_default_only=True))
