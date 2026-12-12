@@ -9688,8 +9688,11 @@ function ensureSearchCatalog(){
   return searchCatalogPromise;
 }
 function warmSearchCatalogWhenIdle(){
+  if(litePerformanceMode||document.hidden)return;
   if(window.CompanionSearchRegistry?.getCatalog?.()||searchCatalogPromise)return;
-  const run=()=>{void ensureSearchCatalog();};
+  const run=()=>{
+    if(!document.hidden)void ensureSearchCatalog();
+  };
   if(typeof window.requestIdleCallback==='function'){
     window.requestIdleCallback(run,{timeout:2500});
   }else{
