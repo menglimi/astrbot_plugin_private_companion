@@ -24,6 +24,7 @@ from companion_v2.model_gateway.models import Amount, BudgetPolicy, MAX_MODEL_OU
 from .model_settings import (
     DEFAULT_BACKGROUND_REASONING_POLICY,
     normalize_background_reasoning_policy,
+    normalize_background_thinking_max_output_tokens,
     parse_routing,
 )
 
@@ -300,6 +301,7 @@ class HostSettings:
     conversation_temperature: float | None = None
     background_temperature_locked: bool = False
     background_reasoning_policy: str = DEFAULT_BACKGROUND_REASONING_POLICY
+    background_thinking_max_output_tokens: int | None = None
     segmentation: SegmentationPolicy = SegmentationPolicy()
     voice_reply_enabled: bool = False
     voice_singsing_enabled: bool = False
@@ -358,6 +360,10 @@ class HostSettings:
                 model.get("background_reasoning_policy", DEFAULT_BACKGROUND_REASONING_POLICY),
                 strict=True,
             )
+            background_thinking_max_output_tokens = normalize_background_thinking_max_output_tokens(
+                model.get("background_thinking_max_output_tokens"),
+                strict=True,
+            )
         except ValueError as error:
             raise HostControlError("staging_settings_invalid", str(error)) from error
 
@@ -411,6 +417,7 @@ class HostSettings:
             conversation_temperature=_temperature(model.get("conversation_temperature", None)),
             background_temperature_locked=_boolean(model.get("background_temperature_locked", False)),
             background_reasoning_policy=background_reasoning_policy,
+            background_thinking_max_output_tokens=background_thinking_max_output_tokens,
             segmentation=segmentation,
             voice_reply_enabled=_boolean(voice_section.get("enabled", False)),
             voice_singsing_enabled=_boolean(voice_section.get("singsing_enabled", False)),

@@ -271,6 +271,81 @@ def background_reasoning_policy_resolver(config_reader):
     return resolve
 
 
+MIN_BACKGROUND_THINKING_OUTPUT_CAP = 256
+MAX_BACKGROUND_THINKING_OUTPUT_CAP = 1_048_576
+
+
+def normalize_background_thinking_max_output_tokens(
+    value,
+    *,
+    strict: bool = False,
+) -> int | None:
+    """Normalize optional ``background_thinking_max_output_tokens`` override.
+
+    - ``None``, ``""``, ``0``, and ``"0"`` all normalize to ``None`` (auto: follow
+      provider ceiling without artificial truncation).
+    - Positive integers are validated/clamped to ``[256, 1048576]``.
+    - Raises ``ValueError`` on invalid/out-of-range values when ``strict=True``.
+    """
+    if value is None:
+        return None
+    if type(value) is bool:
+        if strict:
+            raise ValueError("background thinking max output tokens must be 0 (auto) or an integer between 256 and 1048576")
+        return None
+    parsed: int | None = None
+    if type(value) is int:
+        parsed = value
+    elif isinstance(value, str):
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        try:
+            parsed = int(cleaned)
+        except ValueError as error:
+            if strict:
+                raise ValueError("background thinking max output tokens must be 0 (auto) or an integer between 256 and 1048576") from error
+            return None
+    else:
+        if strict:
+            raise ValueError("background thinking max output tokens must be 0 (auto) or an integer between 256 and 1048576")
+        return None
+    if parsed == 0:
+        return None
+    if parsed < 0:
+        if strict:
+            raise ValueError("background thinking max output tokens must be 0 (auto) or an integer between 256 and 1048576")
+        return None
+    if parsed < MIN_BACKGROUND_THINKING_OUTPUT_CAP or parsed > MAX_BACKGROUND_THINKING_OUTPUT_CAP:
+        if strict:
+            raise ValueError(
+                f"background thinking max output tokens must be 0 (auto) or between "
+                f"{MIN_BACKGROUND_THINKING_OUTPUT_CAP} and {MAX_BACKGROUND_THINKING_OUTPUT_CAP}"
+            )
+        return max(MIN_BACKGROUND_THINKING_OUTPUT_CAP, min(MAX_BACKGROUND_THINKING_OUTPUT_CAP, parsed))
+    return parsed
+
+
+def background_thinking_output_cap_resolver(config_reader):
+    """Resolve optional plugin-level thinking output cap override for background tasks.
+
+    Returns ``None`` by default (auto / follow provider ceiling), or a positive int
+    in ``[256, 1048576]`` when ``model.background_thinking_max_output_tokens`` is set.
+    """
+    def resolve(_context, profile):
+        if getattr(profile, "lane", None) is None or profile.lane.value != "background":
+            return None
+        config = config_reader() if callable(config_reader) else config_reader
+        model_cfg = config.get("model", {}) if isinstance(config, Mapping) else {}
+        if isinstance(model_cfg, Mapping) and "background_thinking_max_output_tokens" in model_cfg:
+            return normalize_background_thinking_max_output_tokens(
+                model_cfg.get("background_thinking_max_output_tokens"),
+                strict=False,
+            )
+        return None
+    return resolve
+
+
 def conversation_provider_resolver(native_context, *, global_auto_provider=None):
     """Follow AstrBot's per-session model for replies and proactive dialogue.
 

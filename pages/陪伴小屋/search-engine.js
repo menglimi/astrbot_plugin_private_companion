@@ -1055,6 +1055,9 @@
     if (path === "model.background_reasoning_policy") {
       return { group: "models.surface", field: "background_reasoning_policy" };
     }
+    if (path === "model.background_thinking_max_output_tokens") {
+      return { group: "models.surface", field: "background_thinking_max_output_tokens" };
+    }
     if (section === "segmentation") {
       return { group: "conversation.presentation", field };
     }
@@ -1132,6 +1135,12 @@
         return {
           next: "manage", tab: "models", modelsTab: "fn", modelsSub: "cfg", root: "#modelWorkspace",
           selector: '[data-reasoning-policy-card], [data-global-default-field="background_reasoning_policy"]',
+        };
+      }
+      if (field === "background_thinking_max_output_tokens") {
+        return {
+          next: "manage", tab: "models", modelsTab: "fn", modelsSub: "cfg", root: "#modelWorkspace",
+          selector: '[data-global-default-field="background_thinking_max_output_tokens"], [data-reasoning-cap-box], [data-reasoning-policy-card]',
         };
       }
       return {
@@ -1582,6 +1591,24 @@
           next: "manage", tab: "models", modelsTab: "fn", modelsSub: "cfg",
           root: "#modelWorkspace",
           selector: '[data-reasoning-policy-card], [data-global-default-field="background_reasoning_policy"]',
+        },
+      },
+      {
+        group: "models.surface",
+        groupTitle: "模型与连接 · 功能模型",
+        section: "reasoning",
+        sectionTitle: "后台思考模型输出上限覆盖",
+        field: "background_thinking_max_output_tokens",
+        label: "后台思考模型输出上限覆盖（留空/0 自动沿用提供商上限）",
+        help: "留空或填 0（推荐）自动沿用模型提供商输出上限，避免思考过程被中途截断导致空回复；仅需硬性封顶单次后台输出时填写正整数。",
+        aliases: [
+          "思考模型输出上限", "后台思考输出上限", "输出上限覆盖", "思考截断", "空回复",
+          "thinking_output_cap", "background_thinking_max_output_tokens", "max_output_tokens",
+        ],
+        location: {
+          next: "manage", tab: "models", modelsTab: "fn", modelsSub: "cfg",
+          root: "#modelWorkspace",
+          selector: '[data-global-default-field="background_thinking_max_output_tokens"], [data-reasoning-cap-box], [data-reasoning-policy-card]',
         },
       },
       {
@@ -2464,6 +2491,10 @@
         "思考强度", "后台思考", "后台任务思考强度", "后台思考强度", "推理强度",
         "reasoning", "reasoning_policy", "background_reasoning_policy",
         "跟随模型提供商", "智能省流", "低思考省流", "关闭思考",
+      ],
+      "model.background_thinking_max_output_tokens": [
+        "思考模型输出上限", "后台思考输出上限", "输出上限覆盖", "思考截断", "空回复",
+        "thinking_output_cap", "background_thinking_max_output_tokens", "max_output_tokens",
       ],
       "model.fallback_provider_ids": ["多备选模型链", "备选模型列表", "全局多备用模型", "fallback_provider_ids"],
       "voice_reply.fallback_provider_ids": ["多TTS故障转移", "TTS故障转移", "语音备用链", "语音失败备用", "TTS容灾", "备用语音切换"],

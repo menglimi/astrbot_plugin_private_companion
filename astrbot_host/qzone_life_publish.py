@@ -676,10 +676,18 @@ class QzoneLifePublisher:
             timezone_name=timezone_name,
             emotional_spill_hint=resolved_spill_hint,
         )
+        from .aux_llm import safe_aux_text_chat
+
         max_tokens = slot.max_tokens_json if can_attach_image else slot.max_tokens_plain
         response = await asyncio.wait_for(
-            provider.text_chat(prompt=request["prompt"], system_prompt=request["system"],
-                               contexts=[], max_tokens=max_tokens),
+            safe_aux_text_chat(
+                provider,
+                prompt=request["prompt"],
+                system_prompt=request["system"],
+                contexts=[],
+                max_tokens=max_tokens,
+                controller=self.controller,
+            ),
             timeout=DRAFT_TIMEOUT_SECONDS)
         return life_publish.parse_plan(
             getattr(response, "completion_text", response),
@@ -693,13 +701,17 @@ class QzoneLifePublisher:
         if provider is None:
             return ""
         try:
+            from .aux_llm import safe_aux_text_chat
+
             request = life_publish.build_privacy_cleanup_request(text, profile=profile, style=style)
             response = await asyncio.wait_for(
-                provider.text_chat(
+                safe_aux_text_chat(
+                    provider,
                     prompt=request["prompt"],
                     system_prompt=request["system"],
                     contexts=[],
                     max_tokens=220,
+                    controller=self.controller,
                 ),
                 timeout=DRAFT_TIMEOUT_SECONDS,
             )

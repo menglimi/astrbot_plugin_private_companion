@@ -10,13 +10,19 @@ import unittest
 from unittest.mock import AsyncMock, MagicMock
 
 from astrbot_host.core_reply import CORE_REPLY_CONTEXT_EXTRA
+from astrbot_host.core_reply_cadence import _classify_posture_via_routed_llm
 from astrbot_host.kv_prefix_drift_guard import (
     KVPrefixDriftGuard,
     forget_core_request_kv_prefix_window,
     observe_core_request_kv_prefix_drift,
 )
+from astrbot_host.model_settings import (
+    background_thinking_output_cap_resolver,
+    normalize_background_thinking_max_output_tokens,
+)
+from astrbot_host.settings import HostControlError, HostSettings
 from companion_v2.conversation.flow import ConversationPolicy
-from companion_v2.execution.models import AudienceRef, TaskContext, encode
+from companion_v2.execution.models import AudienceRef, Lane, TaskContext, encode
 from companion_v2.foundation.outcome import Outcome
 from companion_v2.foundation.refs import (
     ScopeKind,
@@ -29,8 +35,8 @@ from companion_v2.foundation.refs import (
 from companion_v2.identity_policy.models import AuthenticatedHostPrincipal, ResolvedIdentity, RoleBinding
 from companion_v2.memory.group.slang import GroupSlang, _analysis_timeout
 from companion_v2.model_gateway.aux_dispatch import (
-    DEFAULT_THINKING_OUTPUT_FLOOR,
-    HIGH_EFFORT_THINKING_OUTPUT_FLOOR,
+    DEFAULT_THINKING_OUTPUT_FALLBACK_CAP,
+    _explicit_thinking_budget,
     adapt_aux_llm_output_tokens,
     is_thinking_model_provider,
 )
@@ -202,29 +208,52 @@ class CadenceThinkingOutputHeadroomTests(JudgeFixture, unittest.IsolatedAsyncioT
             adapt_aux_llm_output_tokens(120, plain_provider, reasoning_policy="inherit"),
             120,
         )
+        # Even when an explicit thinking_output_cap is configured, non-thinking models keep exact tiny cap.
+        self.assertEqual(
+            adapt_aux_llm_output_tokens(256, plain_provider, reasoning_policy="inherit", thinking_output_cap=4096),
+            256,
+        )
 
-        high_effort_provider = SimpleNamespace(
+        # Default (None / 0) on thinking model with provider limit follows provider.maximum_output_tokens directly.
+        high_cap_provider = SimpleNamespace(
             model="gemini-4-hydrogen",
-            maximum_output_tokens=8192,
+            maximum_output_tokens=65536,
             config={"custom_extra_body": {"reasoning_effort": "high"}},
         )
-        self.assertTrue(is_thinking_model_provider(high_effort_provider))
+        self.assertTrue(is_thinking_model_provider(high_cap_provider))
         self.assertEqual(
-            adapt_aux_llm_output_tokens(120, high_effort_provider, reasoning_policy="inherit"),
-            HIGH_EFFORT_THINKING_OUTPUT_FLOOR,
+            adapt_aux_llm_output_tokens(120, high_cap_provider, reasoning_policy="inherit"),
+            65536,
         )
-        # Explicitly opting into reasoning_policy="off" keeps the tight cap.
         self.assertEqual(
-            adapt_aux_llm_output_tokens(120, high_effort_provider, reasoning_policy="off"),
+            adapt_aux_llm_output_tokens(120, high_cap_provider, reasoning_policy="inherit", thinking_output_cap=0),
+            65536,
+        )
+        self.assertEqual(
+            adapt_aux_llm_output_tokens(120, high_cap_provider, reasoning_policy="low"),
+            65536,
+        )
+        # Explicitly opting into reasoning_policy="off" preserves exact tiny cap.
+        self.assertEqual(
+            adapt_aux_llm_output_tokens(120, high_cap_provider, reasoning_policy="off"),
             120,
         )
-        # Explicitly opting into "low" uses the standard thinking floor, not high-effort floor.
         self.assertEqual(
-            adapt_aux_llm_output_tokens(120, high_effort_provider, reasoning_policy="low"),
-            DEFAULT_THINKING_OUTPUT_FLOOR,
+            adapt_aux_llm_output_tokens(256, high_cap_provider, reasoning_policy="off", thinking_output_cap=4096),
+            256,
         )
 
-        # Provider ceiling always wins.
+        # Explicit positive user override honors override, clamped by provider_limit and >= base.
+        self.assertEqual(
+            adapt_aux_llm_output_tokens(120, high_cap_provider, reasoning_policy="inherit", thinking_output_cap=4096),
+            4096,
+        )
+        self.assertEqual(
+            adapt_aux_llm_output_tokens(256, high_cap_provider, reasoning_policy="inherit", thinking_output_cap=128),
+            256,
+        )
+
+        # Provider ceiling always wins (both under auto default and explicit override).
         tight_provider = SimpleNamespace(
             model="o3-mini",
             maximum_output_tokens=1024,
@@ -234,26 +263,136 @@ class CadenceThinkingOutputHeadroomTests(JudgeFixture, unittest.IsolatedAsyncioT
             adapt_aux_llm_output_tokens(256, tight_provider, reasoning_policy="inherit"),
             1024,
         )
-
-        # Gemini / Anthropic thinking configs are recognized as thinking-capable.
-        gm_provider = SimpleNamespace(
-            model="gemini-custom",
-            maximum_output_tokens=4096,
-            config={"gm_thinking_config": {"budget": 1024}},
-        )
-        anth_provider = SimpleNamespace(
-            model="claude-custom",
-            maximum_output_tokens=4096,
-            config={"anth_thinking_config": {"type": "enabled", "budget_tokens": 1024}},
-        )
-        self.assertTrue(is_thinking_model_provider(gm_provider))
-        self.assertTrue(is_thinking_model_provider(anth_provider))
         self.assertEqual(
-            adapt_aux_llm_output_tokens(120, gm_provider, reasoning_policy="inherit"),
-            DEFAULT_THINKING_OUTPUT_FLOOR,
+            adapt_aux_llm_output_tokens(256, tight_provider, reasoning_policy="inherit", thinking_output_cap=4096),
+            1024,
         )
 
-    async def test_routed_cadence_llm_keeps_inherit_policy_and_lifts_output_headroom(self):
+        # Missing provider_limit: falls back to DEFAULT_THINKING_OUTPUT_FALLBACK_CAP (16384),
+        # or explicit_budget + max(requested, 1024) when a larger thinking budget is configured.
+        no_limit_no_budget = SimpleNamespace(
+            model="deepseek-r1",
+            maximum_output_tokens=None,
+            config={},
+        )
+        self.assertEqual(_explicit_thinking_budget(no_limit_no_budget), 0)
+        self.assertEqual(
+            adapt_aux_llm_output_tokens(120, no_limit_no_budget, reasoning_policy="inherit"),
+            DEFAULT_THINKING_OUTPUT_FALLBACK_CAP,
+        )
+
+        for cfg in (
+            {"gm_thinking_config": {"thinking_budget": 24576}},
+            {"gm_thinking_config": {"budget": 24576}},
+            {"anth_thinking_config": {"type": "enabled", "budget_tokens": 24576}},
+            {"custom_extra_body": {"thinking_budget": 24576}},
+            {"custom_extra_body": {"thinking": {"type": "enabled", "budget_tokens": 24576}}},
+        ):
+            budgeted = SimpleNamespace(model="custom-model", maximum_output_tokens=None, config=cfg)
+            self.assertTrue(is_thinking_model_provider(budgeted), cfg)
+            self.assertEqual(_explicit_thinking_budget(budgeted), 24576, cfg)
+            self.assertEqual(
+                adapt_aux_llm_output_tokens(120, budgeted, reasoning_policy="inherit"),
+                25600,
+                cfg,
+            )
+
+        # Claude adaptive thinking and default-thinking families are recognized;
+        # explicit reasoning_effort="none" or thinking_budget=0 disables thinking detection.
+        adaptive_claude = SimpleNamespace(
+            model="claude-sonnet",
+            maximum_output_tokens=65536,
+            config={"anth_thinking_config": {"type": "adaptive"}},
+        )
+        self.assertTrue(is_thinking_model_provider(adaptive_claude))
+        self.assertEqual(adapt_aux_llm_output_tokens(120, adaptive_claude, reasoning_policy="inherit"), 65536)
+
+        for family_model in (
+            "gemini-2.5-pro",
+            "gemini-2.5-flash",
+            "gemini-3-pro",
+            "gemini-4-hydrogen",
+            "gpt-5",
+            "gpt-6-mini",
+            "qwen3-235b",
+            "glm-4.5",
+            "glm-4.7",
+            "glm-5",
+            "glm-z1",
+            "deepseek-v4",
+            "mimo-v2",
+        ):
+            fam_provider = SimpleNamespace(model=family_model, maximum_output_tokens=65536, config={})
+            self.assertTrue(is_thinking_model_provider(fam_provider), family_model)
+            self.assertEqual(adapt_aux_llm_output_tokens(64, fam_provider, reasoning_policy="inherit"), 65536, family_model)
+
+        for disable_cfg in (
+            {"reasoning_effort": "none"},
+            {"reasoning_effort": "off"},
+            {"reasoning_effort": "disabled"},
+            {"gm_thinking_config": {"thinking_budget": 0}},
+            {"custom_extra_body": {"thinking_budget": 0}},
+            {"custom_extra_body": {"enable_thinking": False}},
+        ):
+            disabled_provider = SimpleNamespace(model="gemini-2.5-pro", maximum_output_tokens=65536, config=disable_cfg)
+            self.assertFalse(is_thinking_model_provider(disabled_provider), disable_cfg)
+            self.assertEqual(adapt_aux_llm_output_tokens(120, disabled_provider, reasoning_policy="inherit"), 120, disable_cfg)
+
+        # LocalProvider-style wrapper (generate.__self__.native.provider_config) is unwrapped cleanly.
+        class _Owner:
+            native = SimpleNamespace(provider_config={"gm_thinking_config": {"thinking_budget": 20000}})
+            async def generate(self, _env):
+                return None
+
+        wrapped = SimpleNamespace(model="custom-gemini", maximum_output_tokens=None, generate=_Owner().generate)
+        self.assertTrue(is_thinking_model_provider(wrapped))
+        self.assertEqual(_explicit_thinking_budget(wrapped), 20000)
+        self.assertEqual(
+            adapt_aux_llm_output_tokens(120, wrapped, reasoning_policy="inherit"),
+            21024,
+        )
+
+    def test_schema_host_settings_and_cap_resolver_roundtrip(self):
+        repo_root = Path(__file__).resolve().parents[1]
+        schema = json.loads((repo_root / "_conf_schema.json").read_text(encoding="utf-8-sig"))
+        field = schema["model"]["items"]["background_thinking_max_output_tokens"]
+        self.assertEqual(field["type"], "int")
+        self.assertEqual(field["default"], 0)
+        self.assertEqual(field["description"], "后台思考模型输出上限覆盖")
+
+        for empty in (None, "", "  ", 0, "0"):
+            self.assertIsNone(normalize_background_thinking_max_output_tokens(empty, strict=True), repr(empty))
+            self.assertIsNone(
+                HostSettings.parse({"model": {"background_thinking_max_output_tokens": empty}}).background_thinking_max_output_tokens,
+                repr(empty),
+            )
+        self.assertEqual(normalize_background_thinking_max_output_tokens(4096, strict=True), 4096)
+        self.assertEqual(normalize_background_thinking_max_output_tokens("8192", strict=True), 8192)
+        self.assertEqual(
+            HostSettings.parse({"model": {"background_thinking_max_output_tokens": 4096}}).background_thinking_max_output_tokens,
+            4096,
+        )
+        for bad in (-1, 100, 2_000_000, True, "abc", 4096.5):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                normalize_background_thinking_max_output_tokens(bad, strict=True)
+            with self.assertRaises(HostControlError, msg=repr(bad)):
+                HostSettings.parse({"model": {"background_thinking_max_output_tokens": bad}})
+
+        # Lenient mode clamps out-of-range positive ints sensibly and falls back to None on invalid inputs.
+        self.assertEqual(normalize_background_thinking_max_output_tokens(100, strict=False), 256)
+        self.assertEqual(normalize_background_thinking_max_output_tokens(2_000_000, strict=False), 1_048_576)
+        self.assertIsNone(normalize_background_thinking_max_output_tokens("oops", strict=False))
+
+        cfg_box = {"model": {"background_thinking_max_output_tokens": 0}}
+        resolver = background_thinking_output_cap_resolver(lambda: cfg_box)
+        bg_profile = SimpleNamespace(kind="proactive.plan", lane=Lane.BACKGROUND)
+        fg_profile = SimpleNamespace(kind="conversation.reply", lane=Lane.FOREGROUND)
+        self.assertIsNone(resolver(None, bg_profile))
+        cfg_box["model"]["background_thinking_max_output_tokens"] = 4096
+        self.assertEqual(resolver(None, bg_profile), 4096)
+        self.assertIsNone(resolver(None, fg_profile))
+
+    async def test_routed_cadence_llm_keeps_inherit_policy_and_honors_default_and_override_cap(self):
         host, batch = await self.scheduled()
         app = host.application
         context = self.context(app, batch)
@@ -264,7 +403,7 @@ class CadenceThinkingOutputHeadroomTests(JudgeFixture, unittest.IsolatedAsyncioT
         class _ThinkingProvider:
             binding = SimpleNamespace(provider="thinking-primary")
             model = "gemini-4-hydrogen"
-            maximum_output_tokens = 8192
+            maximum_output_tokens = 65536
             capabilities = ("text",)
             config = {"custom_extra_body": {"reasoning_effort": "high"}}
 
@@ -282,6 +421,8 @@ class CadenceThinkingOutputHeadroomTests(JudgeFixture, unittest.IsolatedAsyncioT
             [thinking_provider],
         )
         app.proactive.gateway.router.reasoning_policy_resolver = lambda *_args, **_kwargs: "inherit"
+        cfg_box = {"model": {"background_thinking_max_output_tokens": 0}}
+        app.proactive.gateway.router.thinking_output_cap_resolver = background_thinking_output_cap_resolver(lambda: cfg_box)
 
         opportunity = Opportunity("opp-cadence", context.scope, at, at + timedelta(minutes=30))
         intent = ContactIntent(
@@ -320,8 +461,199 @@ class CadenceThinkingOutputHeadroomTests(JudgeFixture, unittest.IsolatedAsyncioT
         self.assertEqual(len(captured), 1)
         # Principle of Least Surprise: never override reasoning_policy="inherit".
         self.assertEqual(captured[0].reasoning_policy, "inherit")
-        # High-effort thinking headroom prevents 120-token reasoning starvation.
-        self.assertEqual(captured[0].max_output_tokens, HIGH_EFFORT_THINKING_OUTPUT_FLOOR)
+        # Default (0 / auto) follows provider.maximum_output_tokens without artificial truncation.
+        self.assertEqual(captured[0].max_output_tokens, 65536)
+
+        # Explicit user cap (4096) takes effect immediately on the next call.
+        cfg_box["model"]["background_thinking_max_output_tokens"] = 4096
+        pick2 = await ProactiveCadenceAssistant().select_posture(
+            telemetry,
+            engine="llm",
+            purpose="chat",
+            thought="再看看节奏",
+            llm_caller=caller,
+        )
+        self.assertEqual(pick2.posture, "drop_fragment")
+        self.assertEqual(len(captured), 2)
+        self.assertEqual(captured[1].reasoning_policy, "inherit")
+        self.assertEqual(captured[1].max_output_tokens, 4096)
+
+    async def test_core_reply_cadence_adapts_thinking_output_cap_for_native_and_local_providers(self):
+        host, batch = await self.scheduled()
+        app = host.application
+        context = self.context(app, batch)
+        at = app.now()
+
+        native_calls = []
+
+        class _NativeThinking:
+            provider_config = {"custom_extra_body": {"reasoning_effort": "high"}}
+
+            async def text_chat(self, **kwargs):
+                native_calls.append(kwargs)
+                return SimpleNamespace(completion_text='{"posture":"emotional_comfort"}')
+
+        native_provider = SimpleNamespace(
+            binding=SimpleNamespace(provider="thinking-native"),
+            model="gemini-4-hydrogen",
+            maximum_output_tokens=65536,
+            native=_NativeThinking(),
+        )
+        cfg_box = {"model": {"background_thinking_max_output_tokens": 0}}
+        policy_box = {"policy": "inherit"}
+        router = SimpleNamespace(
+            profiles={"role.expression.review": SimpleNamespace(kind="role.expression.review")},
+            selected_route=lambda *_args, **_kwargs: ("thinking-native", "", (native_provider,)),
+            reasoning_policy_resolver=lambda *_args, **_kwargs: policy_box["policy"],
+            thinking_output_cap_resolver=background_thinking_output_cap_resolver(lambda: cfg_box),
+        )
+        fake_app = SimpleNamespace(router=router, runtime=app.runtime, tasks=app.tasks)
+
+        posture, kind = await _classify_posture_via_routed_llm(
+            fake_app,
+            context,
+            channel="private",
+            current_user_text="今天好累啊",
+            recent_dialogue=[],
+            at=at,
+        )
+        self.assertEqual(posture, "emotional_comfort")
+        self.assertEqual(kind, "role.expression.review")
+        self.assertEqual(native_calls[-1]["max_tokens"], 65536)
+
+        cfg_box["model"]["background_thinking_max_output_tokens"] = 8192
+        posture2, _ = await _classify_posture_via_routed_llm(
+            fake_app,
+            context,
+            channel="private",
+            current_user_text="嗯嗯好的",
+            recent_dialogue=[],
+            at=at,
+        )
+        self.assertEqual(posture2, "emotional_comfort")
+        self.assertEqual(native_calls[-1]["max_tokens"], 8192)
+
+        # When reasoning_policy == "off", keep exact tiny cap (64).
+        policy_box["policy"] = "off"
+        posture3, _ = await _classify_posture_via_routed_llm(
+            fake_app,
+            context,
+            channel="private",
+            current_user_text="好的",
+            recent_dialogue=[],
+            at=at,
+        )
+        self.assertEqual(posture3, "emotional_comfort")
+        self.assertEqual(native_calls[-1]["max_tokens"], 64)
+
+        # LocalProvider branch (without native.text_chat) also honors auto / override / off.
+        local_envelopes = []
+
+        class _LocalThinking:
+            binding = SimpleNamespace(provider="thinking-local")
+            model = "gemini-4-hydrogen"
+            maximum_output_tokens = 32768
+            capabilities = ("text",)
+            config = {"custom_extra_body": {"reasoning_effort": "high"}}
+
+            async def generate(self, env):
+                local_envelopes.append(env)
+                return SimpleNamespace(draft=SimpleNamespace(text='{"posture":"casual_banter"}'))
+
+        policy_box["policy"] = "inherit"
+        cfg_box["model"]["background_thinking_max_output_tokens"] = 0
+        router.selected_route = lambda *_args, **_kwargs: ("thinking-local", "", (_LocalThinking(),))
+        posture4, _ = await _classify_posture_via_routed_llm(
+            fake_app,
+            context,
+            channel="private",
+            current_user_text="今天天气不错",
+            recent_dialogue=[],
+            at=at,
+        )
+        self.assertEqual(posture4, "casual_banter")
+        self.assertEqual(local_envelopes[-1].max_output_tokens, 32768)
+
+        cfg_box["model"]["background_thinking_max_output_tokens"] = 4096
+        posture5, _ = await _classify_posture_via_routed_llm(
+            fake_app,
+            context,
+            channel="private",
+            current_user_text="哈哈哈哈",
+            recent_dialogue=[],
+            at=at,
+        )
+        self.assertEqual(posture5, "casual_banter")
+        self.assertEqual(local_envelopes[-1].max_output_tokens, 4096)
+
+    async def test_safe_aux_text_chat_and_provider_probe_chokepoints(self):
+        from astrbot_host.aux_llm import safe_aux_text_chat
+        from astrbot_host.setup_api import SetupWebAPI
+
+        calls = []
+
+        class _FakeProvider:
+            def __init__(self, model, provider_config=None, maximum_output_tokens=None):
+                self.model = model
+                self.provider_config = provider_config or {}
+                if maximum_output_tokens is not None:
+                    self.maximum_output_tokens = maximum_output_tokens
+
+            async def text_chat(self, **kwargs):
+                calls.append(kwargs)
+                return SimpleNamespace(completion_text="OK")
+
+        # Non-thinking provider keeps exact tiny max_tokens.
+        plain = _FakeProvider("gpt-4o-mini")
+        await safe_aux_text_chat(plain, prompt="hi", max_tokens=32)
+        self.assertEqual(calls[-1]["max_tokens"], 32)
+        self.assertNotIn("reasoning_effort", calls[-1])
+
+        # Thinking provider without maximum_output_tokens omits artificial low max_tokens by default.
+        thinking_raw = _FakeProvider("gemini-2.5-pro")
+        await safe_aux_text_chat(thinking_raw, prompt="hi", max_tokens=32)
+        self.assertNotIn("max_tokens", calls[-1])
+        self.assertNotIn("reasoning_effort", calls[-1])
+
+        # Explicit user override via config is honored cleanly.
+        await safe_aux_text_chat(
+            thinking_raw,
+            prompt="hi",
+            max_tokens=32,
+            config={"model": {"background_thinking_max_output_tokens": 4096}},
+        )
+        self.assertEqual(calls[-1]["max_tokens"], 4096)
+
+        # Thinking provider with declared maximum_output_tokens follows provider limit under auto.
+        thinking_limited = _FakeProvider("gpt-5", maximum_output_tokens=32768)
+        await safe_aux_text_chat(thinking_limited, prompt="hi", max_tokens=64)
+        self.assertEqual(calls[-1]["max_tokens"], 32768)
+
+        # SetupWebAPI._run_provider_probe lifts PROBE_OUTPUT_TOKENS on thinking models without overriding thinking.
+        probe_payloads = []
+
+        class _FakeNativeProbeProvider:
+            def __init__(self, model):
+                self.model = model
+                self.provider_config = {"type": "openai_chat_completion", "model": model}
+                self.client = SimpleNamespace(with_options=lambda **_kw: SimpleNamespace())
+
+            def get_model(self):
+                return self.model
+
+            async def _query(self, payload, _tools, **_kw):
+                probe_payloads.append(dict(payload))
+                return SimpleNamespace(completion_text="OK")
+
+        api = SetupWebAPI.__new__(SetupWebAPI)
+        await api._run_provider_probe(_FakeNativeProbeProvider("gpt-4o-mini"))
+        self.assertEqual(probe_payloads[-1]["max_tokens"], 256)
+
+        await api._run_provider_probe(_FakeNativeProbeProvider("gemini-2.5-pro"))
+        self.assertEqual(probe_payloads[-1]["max_tokens"], DEFAULT_THINKING_OUTPUT_FALLBACK_CAP)
+
+        await api._run_provider_probe(_FakeNativeProbeProvider("gpt-5"))
+        self.assertEqual(probe_payloads[-1]["max_completion_tokens"], DEFAULT_THINKING_OUTPUT_FALLBACK_CAP)
 
 
 class KVPrefixResetHygieneTests(unittest.IsolatedAsyncioTestCase):

@@ -3384,7 +3384,7 @@ test('global defaults card edits, validates collision, tracks dirty state, and s
     assert.ok(post, 'should POST to model/defaults');
     assert.deepEqual({...post.values}, {provider_id: 'primary', fallback_provider_id: 'secondary',
       conversation_temperature: '', background_temperature_locked: false,
-      background_reasoning_policy: 'inherit'});
+      background_reasoning_policy: 'inherit', background_thinking_max_output_tokens: 0});
     assert.equal(h.page.isBusy(), true);
     post.resolve({
       saved: true,
@@ -3457,7 +3457,7 @@ test('the temperature card is its own panel, defaults off, and only saves what t
     assert.ok(post, '温度卡自己的保存按钮应 POST 到 model/defaults');
     assert.deepEqual({...post.values}, {provider_id: 'primary', fallback_provider_id: '',
       conversation_temperature: '', background_temperature_locked: true,
-      background_reasoning_policy: 'inherit'});
+      background_reasoning_policy: 'inherit', background_thinking_max_output_tokens: 0});
     post.resolve({saved: true, restart_required: false, fallback_cleared_duplicate: false,
       global_defaults: {...data.global_defaults, background_temperature_locked: true}});
     await flush();
@@ -3623,6 +3623,88 @@ test('background reasoning policy card defaults to inherit, tracks dirty indepen
     refreshedOff.global_defaults = {...data.global_defaults, background_reasoning_policy: 'off'};
     h.requests.filter(r => r.method === 'GET' && r.route === 'model').at(-1)?.resolve(refreshedOff);
     assert.equal(await leavePromise, true);
+    assert.equal(h.page.isDirty(), false);
+  } finally {
+    h.page.unmount();
+  }
+});
+
+test('background thinking max output tokens override defaults to auto, validates bounds, saves, and clears back to auto', async () => {
+  const h = harness(), node = h.root(), data = status();
+  data.global_defaults = {
+    provider_id: 'primary',
+    fallback_provider_id: '',
+    effective_provider_id: 'primary',
+    effective_fallback_provider_id: '',
+    conversation_temperature: null,
+    background_temperature_locked: false,
+    background_reasoning_policy: 'inherit',
+    background_thinking_max_output_tokens: null,
+    editable: true,
+  };
+  h.page.mount(node);
+  try {
+    h.requests[0].resolve(data);
+    await flush();
+    assert.match(node.innerHTML, /data-reasoning-cap-box/);
+    assert.match(node.innerHTML, /data-global-default-field="background_thinking_max_output_tokens"/);
+    assert.match(node.innerHTML, /data-config-field="model\.background_thinking_max_output_tokens"/);
+    assert.match(node.innerHTML, /后台思考模型输出上限覆盖/);
+    assert.match(node.innerHTML, /自动沿用提供商上限/);
+    assert.equal(h.page.isDirty(), false);
+
+    // Entering "0" normalizes to auto (null), so it stays non-dirty.
+    node.change('[data-global-default-field]', {globalDefaultField: 'background_thinking_max_output_tokens', value: '0'});
+    assert.equal(h.page.isDirty(), false);
+
+    // Out-of-range value marks dirty, shows inline validation error, and keeps save disabled.
+    node.change('[data-global-default-field]', {globalDefaultField: 'background_thinking_max_output_tokens', value: '100'});
+    assert.equal(h.page.isDirty(), true);
+    assert.match(node.innerHTML, /数值超出范围/);
+    assert.match(node.innerHTML, /data-reasoning-save[^>]*disabled/);
+
+    // Valid positive override enables save and posts integer cap.
+    node.change('[data-global-default-field]', {globalDefaultField: 'background_thinking_max_output_tokens', value: '4096'});
+    assert.deepEqual([...h.page.changedFields()], ['陪伴通用模型 · 后台思考模型输出上限覆盖']);
+    assert.match(node.innerHTML, /封顶 4096 token/);
+    assert.doesNotMatch(node.innerHTML, /data-reasoning-save[^>]*disabled/);
+    node.click('[data-reasoning-save]');
+    const post = h.requests.find(r => r.method === 'POST' && r.route === 'model/defaults');
+    assert.ok(post, 'should POST background_thinking_max_output_tokens to model/defaults');
+    assert.equal(post.values.background_thinking_max_output_tokens, 4096);
+    assert.equal(post.values.background_reasoning_policy, 'inherit');
+    post.resolve({
+      saved: true,
+      restart_required: false,
+      fallback_cleared_duplicate: false,
+      global_defaults: {...data.global_defaults, background_thinking_max_output_tokens: 4096},
+    });
+    await flush();
+    const refreshed = status();
+    refreshed.global_defaults = {...data.global_defaults, background_thinking_max_output_tokens: 4096};
+    h.requests.filter(r => r.method === 'GET' && r.route === 'model').at(-1)?.resolve(refreshed);
+    await flush();
+    assert.equal(h.page.isDirty(), false);
+    assert.match(node.innerHTML, /data-thinking-cap-clear/);
+
+    // Clicking "恢复自动" clears back to auto and posts 0.
+    node.click('[data-thinking-cap-clear]');
+    assert.equal(h.page.isDirty(), true);
+    assert.match(node.innerHTML, /自动沿用提供商上限/);
+    node.click('[data-reasoning-save]');
+    const postClear = h.requests.filter(r => r.method === 'POST' && r.route === 'model/defaults').at(-1);
+    assert.equal(postClear.values.background_thinking_max_output_tokens, 0);
+    postClear.resolve({
+      saved: true,
+      restart_required: false,
+      fallback_cleared_duplicate: false,
+      global_defaults: {...data.global_defaults, background_thinking_max_output_tokens: null},
+    });
+    await flush();
+    const refreshedAuto = status();
+    refreshedAuto.global_defaults = {...data.global_defaults, background_thinking_max_output_tokens: null};
+    h.requests.filter(r => r.method === 'GET' && r.route === 'model').at(-1)?.resolve(refreshedAuto);
+    await flush();
     assert.equal(h.page.isDirty(), false);
   } finally {
     h.page.unmount();

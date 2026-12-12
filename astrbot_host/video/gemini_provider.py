@@ -144,8 +144,24 @@ class GeminiNativeVideoProvider:
 
     async def probe(self):
         """Use the dashboard's context-free probe through this native transport."""
+        from companion_v2.model_gateway.aux_dispatch import (
+            adapt_aux_llm_output_tokens,
+            is_thinking_model_provider,
+        )
+
         self._current()
-        payloads = {"model": self.model, "max_tokens": min(self.maximum_output_tokens, 64)}
+        base_probe = min(self.maximum_output_tokens, 64)
+        probe_tokens = (
+            adapt_aux_llm_output_tokens(
+                base_probe,
+                self,
+                model_name=self.model,
+                reasoning_policy="inherit",
+            )
+            if is_thinking_model_provider(self, self.model)
+            else base_probe
+        )
+        payloads = {"model": self.model, "max_tokens": probe_tokens}
         config = await _prepare_generation_config(
             self.native, payloads, None, "auto", None, ["TEXT"], 0)
         self._current()
@@ -262,9 +278,19 @@ class GeminiNativeVideoProvider:
         owner = self._continuation_owner(envelope)
         contents = self._contents(wire.messages, wire, owner=owner,
                                   signatures=self._continuation_signatures)
+        from companion_v2.model_gateway.aux_dispatch import adapt_aux_llm_output_tokens
+
+        target_model = envelope.model_override or self.model
+        effective_output_tokens = adapt_aux_llm_output_tokens(
+            envelope.max_output_tokens,
+            self,
+            model_name=target_model,
+            reasoning_policy=envelope.reasoning_policy,
+            thinking_output_cap=envelope.thinking_output_cap,
+        )
         temperature = 0.7
-        payloads = {"model": envelope.model_override or self.model,
-                    "max_tokens": envelope.max_output_tokens}
+        payloads = {"model": target_model,
+                    "max_tokens": effective_output_tokens}
         tools = (self.native_types.tool_set(tools=[self.native_types.function_tool(**item, handler=None)
                   for item in wire.tools]) if wire.tools else None)
         config = await _prepare_generation_config(

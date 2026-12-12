@@ -146,6 +146,10 @@ PLUGIN_CONFIG_ALIASES: dict[str, tuple[str, ...]] = {
         "reasoning", "reasoning_policy", "background_reasoning_policy",
         "跟随模型提供商", "智能省流", "低思考省流", "关闭思考",
     ),
+    "model.background_thinking_max_output_tokens": (
+        "思考模型输出上限", "后台思考输出上限", "输出上限覆盖", "思考截断", "空回复",
+        "thinking_output_cap", "background_thinking_max_output_tokens", "max_output_tokens",
+    ),
     "qq_emoji_react.max_per_turn": (
         "贴表情", "表情上限", "单轮表情上限", "每轮贴表情", "无限贴表情", "不限制贴表情", "贴满表情", "qq_emoji_react",
     ),

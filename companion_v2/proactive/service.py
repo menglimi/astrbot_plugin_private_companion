@@ -1068,6 +1068,7 @@ class ProactiveContacts:
             build_live_aux_fence,
             prefer_fast_non_thinking_providers,
             resolve_aux_reasoning_policy,
+            resolve_aux_thinking_output_cap,
         )
         task_prompt = "按要求只输出紧凑 JSON 对象，不添加多余解释。"
         config_token = digest([selected_kind, provider_id, stage, task_prompt])
@@ -1078,6 +1079,11 @@ class ProactiveContacts:
             selected_kind,
             selected_provider_id=provider_id,
             at=at,
+        )
+        thinking_output_cap = resolve_aux_thinking_output_cap(
+            router,
+            job.context,
+            selected_kind,
         )
         ordered = prefer_fast_non_thinking_providers(
             providers,
@@ -1091,6 +1097,7 @@ class ProactiveContacts:
                 provider,
                 model_name=target_model,
                 reasoning_policy=effective_reasoning_policy,
+                thinking_output_cap=thinking_output_cap,
             )
             effective_override = cand_model if cand_model != getattr(provider, "model", "") else ""
             envelope = ModelEnvelope(

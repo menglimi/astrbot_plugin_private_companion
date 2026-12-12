@@ -183,7 +183,8 @@ class NativeGeminiConversationTests(ModelFixture, unittest.IsolatedAsyncioTestCa
                          b"sealed-native-signature")
         await adapter.probe()
         self.assertEqual(native.calls[-1]["contents"][0].parts[0].text, "Reply OK.")
-        self.assertEqual(native.calls[-1]["config"]["max_output_tokens"], 64)
+        # Thinking-capable Gemini 3.x probes follow provider ceiling (128) instead of truncating at 64.
+        self.assertEqual(native.calls[-1]["config"]["max_output_tokens"], 128)
 
 
 class NativeGeminiUsageTests(unittest.TestCase):

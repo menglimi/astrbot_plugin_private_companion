@@ -500,6 +500,16 @@ def _configured_background_reasoning_policy(model_cfg):
     return normalize_background_reasoning_policy(model_cfg.get("background_reasoning_policy"))
 
 
+def _configured_background_thinking_max_output_tokens(model_cfg):
+    """后台思考模型输出上限覆盖；None 表示留空/0，自动沿用模型提供商上限。"""
+    from .model_settings import normalize_background_thinking_max_output_tokens
+
+    return normalize_background_thinking_max_output_tokens(
+        model_cfg.get("background_thinking_max_output_tokens"),
+        strict=False,
+    )
+
+
 def read_global_model_defaults(controller):
     """Read the plugin-wide primary and ordered backup providers."""
     from .model_settings import configured_fallback_ids
@@ -540,6 +550,7 @@ def read_global_model_defaults(controller):
         "conversation_temperature": _configured_temperature(model_cfg),
         "background_temperature_locked": model_cfg.get("background_temperature_locked", False) is True,
         "background_reasoning_policy": _configured_background_reasoning_policy(model_cfg),
+        "background_thinking_max_output_tokens": _configured_background_thinking_max_output_tokens(model_cfg),
         "editable": editable,
     }
 
@@ -663,6 +674,15 @@ async def save_global_model_defaults(controller, data, *, allowed_provider_ids=N
             reasoning_policy = normalize_background_reasoning_policy(raw_reasoning_policy, strict=True)
         except ValueError as error:
             raise TaskError("model_defaults_invalid", str(error)) from error
+    raw_thinking_cap = data.get("background_thinking_max_output_tokens", sentinel)
+    thinking_cap = sentinel
+    if raw_thinking_cap is not sentinel:
+        from .model_settings import normalize_background_thinking_max_output_tokens
+
+        try:
+            thinking_cap = normalize_background_thinking_max_output_tokens(raw_thinking_cap, strict=True)
+        except ValueError as error:
+            raise TaskError("model_defaults_invalid", str(error)) from error
     config = getattr(base, "config", None)
     save = getattr(base, "save_plugin_config", None)
     if not isinstance(config, dict) or not callable(save):
@@ -688,6 +708,8 @@ async def save_global_model_defaults(controller, data, *, allowed_provider_ids=N
         model_settings["background_temperature_locked"] = locked
     if reasoning_policy is not sentinel:
         model_settings["background_reasoning_policy"] = reasoning_policy
+    if thinking_cap is not sentinel:
+        model_settings["background_thinking_max_output_tokens"] = 0 if thinking_cap is None else thinking_cap
     profiles = model_settings.get("additional_providers")
     if provider_id and type(profiles) is list:
         model_settings["additional_providers"] = [
@@ -1518,7 +1540,7 @@ class ModelWebAPI:
             data = _document_optional(await request.body(), {"provider_id"},
                 optional=("fallback_provider_id", "fallback_provider_ids",
                           "conversation_temperature", "background_temperature_locked",
-                          "background_reasoning_policy"), limit=32768)
+                          "background_reasoning_policy", "background_thinking_max_output_tokens"), limit=32768)
             async with self.controller._control_lock:
                 _session, _operator, _manager, status = self._authorized(include_status=True)
                 allowed_ids = {item["id"] for item in status.get("providers", [])

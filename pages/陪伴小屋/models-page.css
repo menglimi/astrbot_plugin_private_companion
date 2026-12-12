@@ -850,6 +850,13 @@
 .model-reasoning-title{display:flex;align-items:center;gap:var(--sp-2);flex-wrap:wrap;min-width:0}
 .model-reasoning-title strong{font-size:var(--fs-body);font-weight:650;color:var(--m-ink);line-height:1.35}
 .model-reasoning-copy small{font-size:var(--fs-micro);line-height:1.55;color:var(--m-ink2);overflow-wrap:anywhere}
+.model-reasoning-cap-box{display:grid;gap:var(--sp-2);padding:var(--sp-3);border:1px solid var(--m-line);border-radius:var(--r-sm);background:var(--m-card2);min-width:0}
+.model-reasoning-cap-head{display:flex;align-items:center;justify-content:space-between;gap:var(--sp-2);flex-wrap:wrap;min-width:0}
+.model-reasoning-cap-label{display:inline-flex;align-items:center;gap:var(--sp-2);flex-wrap:wrap;min-width:0;cursor:pointer}
+.model-reasoning-cap-label strong{font-size:var(--fs-body);font-weight:650;color:var(--m-ink);line-height:1.35}
+.model-reasoning-cap-input{display:inline-flex;align-items:center;gap:var(--sp-2);flex-wrap:wrap}
+.model-reasoning-cap-input input[type="number"]{width:160px;min-width:0;font-family:var(--numeric-font)}
+.model-reasoning-cap-hint{margin:0;font-size:var(--fs-micro);line-height:1.58;color:var(--m-ink2);overflow-wrap:anywhere}
 :root[data-motion="off"] .model-reasoning-opt,body.reduce-motion .model-reasoning-opt{transition:none!important;transform:none!important}
 /* ---- 温度高级设置：复用全局卡片的壳 / .model-switch 拨动开关 / Laya 滑块 / .model-alert 提示 ---- */
 .model-temp-card{border-color:var(--m-line);background:var(--m-card)}
