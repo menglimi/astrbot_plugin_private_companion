@@ -36,6 +36,18 @@ _CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]{2,24}")
 _PUNCT_STRIP_CHARS = "'\"“”‘’「」『』【】[]()（）<>《》：:，,。.!！?？~～;；"
 
 
+def _analysis_timeout(cfg) -> float:
+    """Resolve LLM analysis timeout for slang inference, falling back to timeout_seconds."""
+    if isinstance(cfg, dict):
+        raw = cfg.get("analysis_timeout_seconds")
+        if raw is not None:
+            return float(raw)
+        raw = cfg.get("timeout_seconds")
+        if raw is not None:
+            return float(raw)
+    return 30.0
+
+
 def build_context_contrast_prompts(term: str, examples: list[dict] | tuple[dict, ...]) -> tuple[str, str]:
     """Build clean-room standalone vs in-context contrast prompts for jargon discrimination.
 
@@ -338,7 +350,7 @@ class GroupSlang:
 
     async def contrast_infer_term(self, cfg, term, examples, *, timeout=None):
         """Run optional standalone vs in-context contrast inference to filter universal words."""
-        budget = float(timeout if timeout is not None else cfg.get("timeout_seconds", 8.0))
+        budget = float(timeout) if timeout is not None else _analysis_timeout(cfg)
         standalone_prompt, contextual_prompt = build_context_contrast_prompts(term, examples)
         standalone_res, contextual_res = await asyncio.gather(
             asyncio.wait_for(self.service.gateway.port.analyze(cfg["analysis_provider"], standalone_prompt), budget),
@@ -562,16 +574,17 @@ class GroupSlang:
                 break
         return terms
 
-    async def _external_reference(self, cfg, examples, timeout):
+    async def _external_reference(self, cfg, examples, timeout, *, search_timeout=None):
         """Bounded external lookup used strictly as reference; any failure degrades to none."""
         port = self.search_port
         if port is None:
             return []
         terms = await self._candidate_terms(cfg, examples, timeout)
+        web_timeout = timeout if search_timeout is None else search_timeout
         reference = []
         for term in terms:
             try:
-                results = await asyncio.wait_for(port.search(term, cfg["slang_web_search_results"]), timeout)
+                results = await asyncio.wait_for(port.search(term, cfg["slang_web_search_results"]), web_timeout)
             except Exception:
                 continue
             if results:
@@ -680,12 +693,17 @@ class GroupSlang:
         if prepared is None:
             return
         promoted_terms, refs, examples, prompt, provider_id = prepared
+        analysis_timeout = _analysis_timeout(cfg)
         try:
             if cfg["slang_web_search_enabled"]:
-                reference = await self._external_reference(cfg, examples, cfg["timeout_seconds"])
+                reference = await self._external_reference(
+                    cfg, examples, analysis_timeout, search_timeout=cfg["timeout_seconds"],
+                )
                 if reference:
                     prompt = prompt + "\n" + EXTERNAL_NOTE + json.dumps(reference, ensure_ascii=False)
-            result = await asyncio.wait_for(self.service.gateway.port.analyze(cfg["analysis_provider"], prompt), cfg["timeout_seconds"])
+            result = await asyncio.wait_for(
+                self.service.gateway.port.analyze(cfg["analysis_provider"], prompt), analysis_timeout,
+            )
         except Exception as error:
             if hasattr(self.service, "record_provider_failure"):
                 self.service.record_provider_failure("group_slang", provider_id, error)

@@ -5107,11 +5107,21 @@ class PrivateCompanionV2StagingPlugin(Star):
             logger.warning("[CompanionV2] 窗口临时上下文清理失败 code=%s", result.failure.code)
         elif result.unwrap().get("handled") and not result.unwrap().get("replayed"):
             target_for_event = getattr(self.staging, "target_for_event", None)
+            reset_target = None
             if callable(target_for_event):
                 try:
-                    self._clear_private_held_images_for_target(target_for_event(event))
+                    reset_target = target_for_event(event)
+                except Exception:
+                    reset_target = None
+            if reset_target is not None:
+                try:
+                    self._clear_private_held_images_for_target(reset_target)
                 except Exception:
                     pass
+            kv_guard = getattr(self, "_kv_prefix_drift_guard", None)
+            if kv_guard is not None:
+                from .astrbot_host.kv_prefix_drift_guard import forget_core_request_kv_prefix_window
+                forget_core_request_kv_prefix_window(kv_guard, target=reset_target, event=event)
             logger.info("[CompanionV2] 窗口临时上下文已清理")
 
     async def terminate(self) -> None:

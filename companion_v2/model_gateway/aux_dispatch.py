@@ -21,6 +21,11 @@ _THINKING_MODEL_RE = re.compile(
     re.IGNORECASE,
 )
 
+DEFAULT_THINKING_OUTPUT_FLOOR = 2048
+HIGH_EFFORT_THINKING_OUTPUT_FLOOR = 4096
+_HIGH_EFFORT_VALUES = frozenset({"high", "xhigh", "max"})
+_DISABLED_EFFORT_VALUES = frozenset({"none", "off", "0", "false", "disabled"})
+
 
 def build_live_aux_fence(*, runtime: Any = None, tasks: Any = None) -> Any:
     """Return a ``before_dispatch`` fence verifying the runtime/supervisor is still live."""
@@ -52,19 +57,57 @@ def _provider_config(provider: Any) -> Mapping[str, Any]:
     return {}
 
 
-def is_thinking_model_provider(provider: Any, model_name: str = "") -> bool:
-    """Return True when *provider* or *model_name* targets a reasoning/thinking model."""
+def _explicit_reasoning_effort(provider: Any) -> str:
     cfg = _provider_config(provider)
     effort = str(cfg.get("reasoning_effort") or "").strip().lower()
-    if effort and effort not in ("none", "off", "0", "false", "disabled"):
-        return True
+    if effort:
+        return effort
     extra = cfg.get("custom_extra_body")
     if isinstance(extra, Mapping):
         extra_effort = str(extra.get("reasoning_effort") or "").strip().lower()
-        if extra_effort and extra_effort not in ("none", "off", "0", "false", "disabled"):
-            return True
+        if extra_effort:
+            return extra_effort
+        reasoning_obj = extra.get("reasoning")
+        if isinstance(reasoning_obj, Mapping):
+            nested = str(reasoning_obj.get("effort") or "").strip().lower()
+            if nested:
+                return nested
+    gm_thinking = cfg.get("gm_thinking_config")
+    if isinstance(gm_thinking, Mapping):
+        level = str(gm_thinking.get("thinking_level") or gm_thinking.get("level") or "").strip().lower()
+        if level:
+            return level
+    return ""
+
+
+def is_thinking_model_provider(provider: Any, model_name: str = "") -> bool:
+    """Return True when *provider* or *model_name* targets a reasoning/thinking model."""
+    cfg = _provider_config(provider)
+    effort = _explicit_reasoning_effort(provider)
+    if effort and effort not in _DISABLED_EFFORT_VALUES:
+        return True
+    extra = cfg.get("custom_extra_body")
+    if isinstance(extra, Mapping):
         thinking_cfg = extra.get("thinking")
         if isinstance(thinking_cfg, Mapping) and str(thinking_cfg.get("type") or "").lower() == "enabled":
+            return True
+        if extra.get("enable_thinking") is True:
+            return True
+        budget = extra.get("thinking_budget")
+        if isinstance(budget, (int, float)) and not isinstance(budget, bool) and budget > 0:
+            return True
+    gm_thinking = cfg.get("gm_thinking_config")
+    if isinstance(gm_thinking, Mapping):
+        for budget_key in ("budget", "thinking_budget"):
+            budget = gm_thinking.get(budget_key)
+            if isinstance(budget, (int, float)) and not isinstance(budget, bool) and budget > 0:
+                return True
+    anth_thinking = cfg.get("anth_thinking_config")
+    if isinstance(anth_thinking, Mapping):
+        if str(anth_thinking.get("type") or "").lower() == "enabled":
+            return True
+        budget = anth_thinking.get("budget_tokens")
+        if isinstance(budget, (int, float)) and not isinstance(budget, bool) and budget > 0:
             return True
     candidates = (
         str(model_name or "").strip(),
@@ -181,3 +224,41 @@ def adapt_aux_llm_timeout(
     if is_thinking_model_provider(provider, model_name):
         return min(float(max_timeout), max(timeout, float(thinking_floor)))
     return timeout
+
+
+def adapt_aux_llm_output_tokens(
+    base_max_output_tokens: int,
+    provider: Any,
+    *,
+    model_name: str = "",
+    reasoning_policy: str = "inherit",
+    thinking_floor: int = DEFAULT_THINKING_OUTPUT_FLOOR,
+    high_effort_floor: int = HIGH_EFFORT_THINKING_OUTPUT_FLOOR,
+) -> int:
+    """Provide output headroom beyond hidden reasoning tokens for tiny auxiliary calls.
+
+    Strictly preserves *reasoning_policy* (never overrides ``"inherit"``): when
+    reasoning stays active on a thinking-capable provider/model, lifts tiny caps
+    (e.g. 120/256) so hidden thoughts do not starve visible JSON output into
+    ``EmptyModelOutputError`` or HTTP 400. Non-thinking providers keep the exact
+    requested cap.
+    """
+    requested = max(1, int(base_max_output_tokens))
+    provider_limit_raw = getattr(provider, "maximum_output_tokens", None)
+    provider_limit = (
+        int(provider_limit_raw)
+        if type(provider_limit_raw) is int and provider_limit_raw > 0
+        else None
+    )
+    policy = reasoning_policy.strip().lower() if isinstance(reasoning_policy, str) else "inherit"
+    if policy != "off" and is_thinking_model_provider(provider, model_name):
+        effort = _explicit_reasoning_effort(provider)
+        floor = (
+            max(1, int(high_effort_floor))
+            if policy == "inherit" and effort in _HIGH_EFFORT_VALUES
+            else max(1, int(thinking_floor))
+        )
+        requested = max(requested, floor)
+    if provider_limit is not None:
+        return max(1, min(requested, provider_limit))
+    return requested
