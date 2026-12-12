@@ -2029,6 +2029,8 @@ class AstrBotMultiController:
             target = None
         if not isinstance(target, GroupTarget):
             return Outcome.failed("host_target_unavailable", "the native group route is not configured")
+        from .core_reply import record_group_chat_activity
+        record_group_chat_activity(event)
         self.session.group_courtesy.observe(event, target)
         return await self.session.prepare_group(event, target)
 
