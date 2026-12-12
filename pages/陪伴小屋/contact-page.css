@@ -1747,6 +1747,7 @@
   .ct-test-dialog-body{padding:var(--sp-4)}
   .ct-test-dialog-actions{flex-direction:column-reverse}
   .ct-test-dialog-actions .ct-btn{justify-content:center}
+  .ct-test-details>div{grid-template-columns:minmax(0,1fr);gap:var(--sp-1)}
 }
 
 /* Test recipients use the same controls, borders and theme as message tests. */

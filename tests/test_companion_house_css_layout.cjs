@@ -711,3 +711,34 @@ test("视觉打磨回归：语音保存条跨列、搜索弹窗按钮/底栏、�
   assert.ok(fourWide, "decision-page.css >=720px 容器下 4 张 KPI 应保持 4 列");
   assert.ok(fourNarrow, "decision-page.css <720px 容器下 4 张 KPI 应切为 2 列而非 3+1");
 });
+
+test("移动端搜索弹窗零重叠、全站滚动网格防护、丝滑动效与触控体验回归", () => {
+  const stylesSrc = read("styles.css");
+  const tokensSrc = read("tokens.css");
+  const bridgeSrc = read("tokens-bridge.css");
+  const indexHtml = read("index.html");
+  const productCss = read("product-page.css");
+
+  // 1. 搜索结果改为纵排 flex + min-height:0 + 子项 flex:0 0 auto，根绝 CSS Grid §6.6 48px 压扁重叠
+  assert.match(stylesSrc, /\.search-results\{[^}]*min-height:0;[^}]*display:flex;flex-direction:column/);
+  assert.match(stylesSrc, /\.search-results>\*\{flex:0 0 auto\}/);
+  // 2. .search-result small.search-result-help 特异性 (0,2,1) 战胜 .search-result small (0,1,1)
+  assert.match(stylesSrc, /\.search-result small\.search-result-help\{[^}]*display:-webkit-box;-webkit-line-clamp:2/);
+  // 3. 触控隐藏键盘提示、防 iOS 自动放大 >=16px、全局 dialog 滚动锁与 viewport-fit=cover
+  assert.match(stylesSrc, /@media\(hover:none\),\(pointer:coarse\)\{#searchDialog \.search-hint\{display:none\}\}/);
+  assert.match(stylesSrc, /font-size:max\(16px,var\(--fs-body\)\)/);
+  assert.match(stylesSrc, /html:has\(dialog\[open\]\),body:has\(dialog\[open\]\)\{overflow:hidden;overscroll-behavior:none\}/);
+  assert.match(indexHtml, /name="viewport"[^>]*viewport-fit=cover/);
+  assert.match(indexHtml, /class="voxel-hint-touch"/);
+  // 4. 恢复 --dur-fast / --dur-theme 分级动效：禁止 blanket :root[data-motion] * 拍平
+  assert.doesNotMatch(tokensSrc, /:root\[data-motion\]\s*\*/);
+  assert.doesNotMatch(bridgeSrc, /:root\[data-motion\]\s*\*/);
+  assert.match(tokensSrc, /:root\[data-motion="off"\]\s*\*[^{]*\{[^}]*transition-duration:0s!important/);
+  // 5. 同源滚动网格与 #1378 阅读书架弹窗防护
+  assert.match(read("maintenance-page.css"), /\.maint-prompt-task-list\s*\{[^}]*grid-auto-rows:\s*max-content/);
+  assert.match(read("maintenance-page.css"), /\.maint-diagnostic-categories\s*\{[^}]*grid-auto-rows:\s*max-content/);
+  assert.match(productCss, /\.reading-source-body\{[^}]*grid-auto-rows:max-content/);
+  assert.doesNotMatch(read("semantic-page.css"), /transition\s*:\s*all\b/);
+  assert.doesNotMatch(read("native-extension-panel.css"), /width:\s*100vw/);
+  assert.doesNotMatch(read("laya-control-center.css"), /width:min\(520px,100vw\)/);
+});
