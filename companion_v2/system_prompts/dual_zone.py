@@ -14,6 +14,8 @@ This module lives strictly inside ``companion_v2`` and has zero host imports.
 
 from __future__ import annotations
 
+from companion_v2.role_work.state.cycle_prompts import MAINTENANCE as CYCLE_MAINTENANCE
+
 from . import background_rules as background
 
 
@@ -30,6 +32,7 @@ LOCKED_PROTOCOLS: dict[str, str] = {
     "contact_write": background.CONTACT_WRITE_FORMAT.strip(),
     "proactive_judge": background.PROACTIVE_JUDGE_FORMAT.strip(),
     "state_maintenance": background.STATE_MAINTENANCE_FORMAT.strip(),
+    "state_cycle": CYCLE_MAINTENANCE.strip(),
     "journal_diary": background.JOURNAL_DIARY_FORMAT.strip(),
     "journal_dream": background.JOURNAL_DREAM_FORMAT.strip(),
     "journal_derivatives": background.JOURNAL_DERIVE_FORMAT.strip(),
