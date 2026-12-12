@@ -403,6 +403,9 @@ window.CompanionProduct = (() => {
   const viewModeKey = "companion-v2-view-mode";
   let viewMode = readWebStorage("local", viewModeKey) === "simple_private" ? "simple_private" : "full";
   let viewModeSelected = viewMode === "simple_private";
+  const simplePrivateGroupKey = "companion-v2-simple-private-group";
+  let simplePrivateShowGroup = readWebStorage("local", simplePrivateGroupKey) === "on";
+  let simplePrivateGroupSelected = simplePrivateShowGroup;
   function applyViewMode(mode) {
     const next = mode === "simple_private" ? "simple_private" : "full";
     viewModeSelected = true;
@@ -417,6 +420,21 @@ window.CompanionProduct = (() => {
   function setViewMode(mode) {
     if (applyViewMode(mode)) displayPreferencesChanged();
     return viewMode;
+  }
+  function applySimplePrivateShowGroup(enabled) {
+    const next = Boolean(enabled);
+    simplePrivateGroupSelected = true;
+    if (simplePrivateShowGroup === next) return false;
+    simplePrivateShowGroup = next;
+    writeWebStorage("local", simplePrivateGroupKey, next ? "on" : "off");
+    if (typeof window.CustomEvent === "function") {
+      window.dispatchEvent?.(new window.CustomEvent("companion:view-mode-changed"));
+    }
+    return true;
+  }
+  function setSimplePrivateShowGroup(enabled) {
+    if (applySimplePrivateShowGroup(enabled)) displayPreferencesChanged();
+    return simplePrivateShowGroup;
   }
   let lastSceneLight = "";
   /* AstrBot 把插件页放在 sandbox="allow-scripts" 的 iframe 里，没有
@@ -451,6 +469,7 @@ window.CompanionProduct = (() => {
       snapshot.liteRoom3D = Boolean(window.CompanionDisplayPreferences.liteRoom3D());
     }
     if (viewModeSelected) snapshot.simplePrivate = viewMode === "simple_private";
+    if (simplePrivateGroupSelected) snapshot.simplePrivateShowGroup = Boolean(simplePrivateShowGroup);
     const layout = railLayoutOf();
     if (layout) {
       snapshot.railHidden = Array.isArray(layout.hidden) ? [...layout.hidden] : [];
@@ -461,6 +480,7 @@ window.CompanionProduct = (() => {
   const preferencesAreDefault = () => Object.entries(dimensions).every(([name, spec]) => appearance[name] === spec.fallback)
     && !followLight && !window.CompanionDisplayPreferences?.largeText?.()
     && !window.CompanionDisplayPreferences?.liteRoom3D?.() && viewMode === "full"
+    && !simplePrivateShowGroup
     && railLayoutIsDefault();
   function scheduleDisplayPreferencesSave() {
     if (preferencesApplying || !bridgeReady) return;
@@ -497,6 +517,9 @@ window.CompanionProduct = (() => {
       }
       if (typeof saved.simplePrivate === "boolean") {
         applyViewMode(saved.simplePrivate ? "simple_private" : "full");
+      }
+      if (typeof saved.simplePrivateShowGroup === "boolean") {
+        applySimplePrivateShowGroup(saved.simplePrivateShowGroup);
       }
       /* 服务端没有这两键时不去动用户当前布局——只有真的存过才恢复。 */
       if (saved.railHidden !== undefined || saved.railOrder !== undefined) {
@@ -2448,7 +2471,7 @@ window.CompanionProduct = (() => {
     errorLabel:code=>errors[code]||"当前设置未能确认，请刷新并核对账号、人格与模型。",
     theme:currentTheme,setTheme,appearance:()=>({...appearance}),setAppearance,resetAppearance,dimensions,
     displayPreferences:displayPreferencesSnapshot,displayPreferencesChanged,
-    viewMode:()=>viewMode,setViewMode,
+    viewMode:()=>viewMode,setViewMode,simplePrivateShowGroup:()=>simplePrivateShowGroup,setSimplePrivateShowGroup,
     themeLight,lightOf:id=>themeLight[id]||"day",followLight:()=>followLight,setFollowLight,syncLight,
     targets:()=>catalog?.targets||[],
     directory:()=>catalog,

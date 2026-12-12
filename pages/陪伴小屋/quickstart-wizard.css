@@ -128,6 +128,17 @@
   background:var(--t-warn-quiet);
   color:var(--t-warn-ink);
 }
+.qs-data-warnings{
+  display:grid;
+  gap:var(--sp-1);
+  padding:var(--sp-2) var(--sp-3);
+  border:1px solid color-mix(in srgb,var(--t-warn) 28%,var(--t-line));
+  border-radius:var(--r-sm);
+  background:color-mix(in srgb,var(--t-warn-quiet) 56%,var(--t-surface));
+  color:var(--t-warn-ink);
+  font-size:var(--fs-tiny);
+  line-height:1.55;
+}
 .qs-notice.is-error{
   border-color:color-mix(in srgb,var(--t-risk) 42%,var(--t-line));
   background:var(--t-risk-quiet);

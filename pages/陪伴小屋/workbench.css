@@ -583,6 +583,7 @@
   color:var(--t-text-soft);font-size:var(--fs-tiny);line-height:1.8;
 }
 .wb-notice.is-error{border-color:var(--t-risk);background:var(--t-risk-quiet);color:var(--t-risk-ink)}
+.wb-notice.is-partial{border-color:color-mix(in srgb,var(--t-warn) 38%,var(--t-line));background:color-mix(in srgb,var(--t-warn-quiet) 72%,var(--t-surface));color:var(--t-warn-ink)}
 .wb-notice.is-ok{border-color:var(--t-ok);background:var(--t-ok-quiet);color:var(--t-ok-ink)}
 .wb-notice svg{width:14px;height:14px;flex:none;margin-top:2px}
 .wb-notice{flex-wrap:wrap}

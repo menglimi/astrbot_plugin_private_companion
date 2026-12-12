@@ -130,6 +130,15 @@
 .setup-profile-supplement textarea, .setup-profile-field textarea { width:100%; min-width:0; padding:var(--sp-2); border:1px solid var(--line-strong); border-radius:var(--r-xs); background:var(--surface); color:var(--ink); font:inherit; font-weight:400; line-height:1.55; resize:vertical; }
 .setup-profile-source { padding-top:var(--sp-2); border-top:1px solid var(--line); font-size:var(--fs-tiny) !important; }
 .setup-profile-notes { margin:var(--sp-3) 0; padding-left:1.25rem; color:var(--amber, var(--t-warn-ink)); font-size:var(--fs-tiny); line-height:1.6; }
+.setup-data-warnings { position:relative; display:grid; gap:var(--sp-2); margin:var(--sp-3) 0; padding:var(--sp-3) var(--sp-4) var(--sp-3) calc(var(--sp-4) + var(--sp-1)); border:1px solid color-mix(in srgb, var(--t-warn) 28%, var(--t-line)); border-radius:var(--r-md); background:color-mix(in srgb, var(--t-warn-quiet) 58%, var(--t-surface)); color:var(--t-text); }
+.setup-data-warnings::before { content:""; position:absolute; left:var(--sp-2); top:var(--sp-2); bottom:var(--sp-2); width:3px; border-radius:var(--r-pill); background:var(--t-warn); pointer-events:none; }
+.setup-data-warnings-head { display:flex; align-items:baseline; flex-wrap:wrap; gap:var(--sp-1) var(--sp-2); }
+.setup-data-warnings-head strong { color:var(--t-warn-ink); font-size:var(--fs-body); font-weight:650; }
+.setup-data-warnings-head span { color:var(--t-text-soft); font-size:var(--fs-micro); }
+.setup-data-warnings-list { display:grid; gap:var(--sp-2); margin:0; padding:0; list-style:none; }
+.setup-data-warning-item { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:var(--sp-2); padding-top:var(--sp-2); border-top:1px solid color-mix(in srgb, var(--t-warn) 18%, var(--t-line)); font-size:var(--fs-tiny); color:var(--t-text); line-height:1.55; }
+.setup-data-warning-item > span { flex:1 1 200px; min-width:0; overflow-wrap:anywhere; }
+.setup-data-warning-item > .button { flex:0 0 auto; }
 .setup-profile-preview { margin-top:var(--sp-4); padding-top:var(--sp-3); border-top:1px solid var(--line); }
 .setup-profile-preview > header { display:flex; justify-content:space-between; gap:var(--sp-3); color:var(--ink); font-size:var(--fs-body); }
 .setup-profile-preview > header span { color:var(--muted); font-size:var(--fs-tiny); }

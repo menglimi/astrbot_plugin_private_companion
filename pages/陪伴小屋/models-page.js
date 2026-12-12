@@ -3663,7 +3663,7 @@ window.CompanionModelsPage = (() => {
       const pending = [...s.drafts.entries()].some(([kind, draft]) => draft.pending || taskOf(s, kind) && dirty(taskOf(s, kind), draft));
       if (pending) { s.bad = true; s.notice = "请先保存或放弃当前范围的改动，再切换配置作用域。"; render(); return; }
       clearTransientOverlays(s, { drawer: true, expanded: true, fbPop: true });
-      s.layer = selectedLayer; s.status = null; s.drafts.clear(); s.selection = []; s.followMatrixOpen = false; s.followMatrixDraft = {}; refresh(); return;
+      s.layer = selectedLayer; s.status = null; s.drafts.clear(); s.selection = []; s.followMatrixOpen = false; s.followMatrixDraft = {}; s.pausedRuleSnapshot = null; refresh(); return;
     }
     const policyMode = event.target.closest("[data-model-pm]");
     if (policyMode) { closeFallbackPopover(s, { restoreFocus: false, silent: true }); s.pm = policyMode.dataset.modelPm; normalizePolicyMode(s); render(); return; }
@@ -3684,6 +3684,17 @@ window.CompanionModelsPage = (() => {
     }
     const topAction = event.target.closest("[data-model-action]")?.dataset.modelAction;
     if (topAction === "refresh") { refresh(); return; }
+    const openOverviewPol = event.target.closest("[data-model-open-pol]");
+    if (openOverviewPol) {
+      clearTransientOverlays(s, { drawer: true, expanded: true, fbPop: true });
+      if (openOverviewPol.dataset.modelOpenPol) s.pol = openOverviewPol.dataset.modelOpenPol;
+      normalizePolicyMode(s);
+      s.sub = "pol";
+      render();
+      return;
+    }
+    if (event.target.closest("[data-model-rules-pause-all]")) { void toggleAllReplacementRules(s, true); return; }
+    if (event.target.closest("[data-model-rules-resume-all]")) { void toggleAllReplacementRules(s, false); return; }
     if (s.sub === "pol") { ruleClick(s, event); return; }
     if (event.target.closest("[data-global-default-save]")) { void saveGlobalDefaults(s); return; }
     if (event.target.closest("[data-global-default-reset]")) {
@@ -6390,6 +6401,122 @@ window.CompanionModelsPage = (() => {
     const save = [...root.querySelectorAll("[data-policy-save]")].find(button => button.dataset.policySave === kind);
     if (save) save.disabled = s.busy || s.loading || s.denied || draft.stale || draft.pending || !dirty(task, draft);
   }
+  function effectiveRoutingOverview(s) {
+    const tasks = snapshot(s);
+    if (!tasks.length) return "";
+    let totalRules = 0, enabledRules = 0, enabledTasks = 0;
+    const activeHits = [];
+    let firstRuleKind = "";
+    for (const task of tasks) {
+      const rules = ruleOf(s, task.kind);
+      if (!rules.length) continue;
+      if (!firstRuleKind) firstRuleKind = task.kind;
+      totalRules += rules.length;
+      const enabledInTask = rules.filter(rule => rule.enabled !== false).length;
+      enabledRules += enabledInTask;
+      if (enabledInTask > 0) enabledTasks += 1;
+      const hit = evaluateActiveRule(s, task);
+      if (hit) activeHits.push({ task, hit });
+    }
+    if (!totalRules) return "";
+    const pausedRules = totalRules - enabledRules;
+    const locked = s.busy || s.loading || s.denied;
+    const targetKind = activeHits[0]?.task?.kind || firstRuleKind || tasks[0]?.kind || "";
+    const snapshotCount = Array.isArray(s.pausedRuleSnapshot) ? s.pausedRuleSnapshot.length : 0;
+    let tone = "is-standby", tagTone = "n", tagLabel = "替换规则待命", headline = "", detail = "";
+    if (activeHits.length > 0) {
+      tone = "is-active";
+      tagTone = "g";
+      tagLabel = "替换规则生效中";
+      const first = activeHits[0];
+      const firstInfo = taskName(first.task.kind);
+      const modelSuffix = first.hit.model && !coreReply(first.task) ? ` (${first.hit.model})` : "";
+      headline = activeHits.length === 1
+        ? `当前命中「${first.hit.rule_id || "替换规则"}」：${firstInfo.label} → ${first.hit.provider_id}${modelSuffix}`
+        : `当前共 ${activeHits.length} 项任务命中替换规则（如 ${firstInfo.label} → ${first.hit.provider_id}${modelSuffix}）`;
+      detail = `共 ${totalRules} 条规则（${enabledRules} 条已启用${pausedRules ? ` · ${pausedRules} 条已暂停` : ""}）· 临时不想走替换规则时可一键全部暂停。`;
+    } else if (enabledRules > 0) {
+      headline = "当前未命中时段替换规则，全部任务沿用默认模型路由";
+      detail = `已启用 ${enabledRules} / ${totalRules} 条替换规则（覆盖 ${enabledTasks} 项任务），命中关键词或时段时自动切模。`;
+    } else {
+      tone = "is-paused";
+      tagTone = "a";
+      tagLabel = "替换规则已暂停";
+      headline = `全部 ${totalRules} 条替换规则已暂停，所有任务按默认模型路由运行`;
+      detail = snapshotCount
+        ? `可一键恢复刚才暂停的 ${snapshotCount} 条规则，或前往策略页逐条开启。`
+        : "需要时可一键恢复全部规则，或前往策略页逐条开启。";
+    }
+    const toggleBtn = enabledRules > 0
+      ? `<button type="button" class="button small" data-model-rules-pause-all ${locked ? "disabled" : ""}>${s.busy ? "处理中…" : "一键暂停全部替换"}</button>`
+      : `<button type="button" class="button small primary" data-model-rules-resume-all ${locked ? "disabled" : ""}>${s.busy ? "恢复中…" : "一键恢复替换规则"}</button>`;
+    const manageBtn = s.sub !== "pol"
+      ? `<button type="button" class="button small" data-model-open-pol="${esc(targetKind)}" ${locked ? "disabled" : ""}>管理策略 ›</button>`
+      : "";
+    return `<section class="model-routing-overview ${tone}" data-model-routing-overview role="status" aria-live="polite" aria-label="替换规则总览">
+      <div class="model-routing-overview-copy">
+        <div class="model-routing-overview-head">
+          <span class="model-tag ${tagTone}">${tagLabel}</span>
+          <strong>${esc(headline)}</strong>
+        </div>
+        <p>${esc(detail)}</p>
+      </div>
+      <div class="model-routing-overview-actions">${toggleBtn}${manageBtn}</div>
+    </section>`;
+  }
+  async function toggleAllReplacementRules(s, pause) {
+    if (!s || s.busy || s.loading || s.denied) return;
+    const touchedKinds = [], captured = [];
+    let changedCount = 0;
+    const restoreTargets = !pause && Array.isArray(s.pausedRuleSnapshot) && s.pausedRuleSnapshot.length
+      ? s.pausedRuleSnapshot : null;
+    for (const task of snapshot(s)) {
+      const draft = s.drafts.get(task.kind);
+      if (!draft || draft.pending || draft.stale) continue;
+      const rules = ruleOf(s, task.kind).map(rule => ({ ...rule }));
+      if (!rules.length) continue;
+      let taskChanged = false;
+      rules.forEach((rule, index) => {
+        if (pause) {
+          if (rule.enabled !== false) {
+            rule.enabled = false;
+            captured.push({ kind: task.kind, index, id: String(rule.id || "") });
+            changedCount += 1;
+            taskChanged = true;
+          }
+        } else if (rule.enabled === false) {
+          const matched = !restoreTargets || restoreTargets.some(item =>
+            item.kind === task.kind && ((item.id && item.id === String(rule.id || "")) || (!item.id && item.index === index)));
+          if (matched) {
+            rule.enabled = true;
+            changedCount += 1;
+            taskChanged = true;
+          }
+        }
+      });
+      if (taskChanged) {
+        draft.values.replacement_rules = serializeRules(rules);
+        draft.inherited.replacement_rules = false;
+        draft.touched = true;
+        touchedKinds.push(task.kind);
+      }
+    }
+    if (!touchedKinds.length) {
+      s.bad = false;
+      s.notice = pause ? "当前没有正在启用的替换规则。" : "没有需要恢复的替换规则。";
+      render();
+      return;
+    }
+    if (pause) s.pausedRuleSnapshot = captured;
+    await saveTasks(s, touchedKinds);
+    if (!s.bad) {
+      if (!pause) s.pausedRuleSnapshot = null;
+      s.notice = pause
+        ? `已一键暂停 ${changedCount} 条替换规则（涉及 ${touchedKinds.length} 项任务），现已按默认路由运行。`
+        : `已恢复 ${changedCount} 条替换规则（涉及 ${touchedKinds.length} 项任务）。`;
+      render();
+    }
+  }
   function replacementPolicy(s) { const task = policyTask(s), draft = task && s.drafts.get(task.kind);
     normalizePolicyMode(s, task);
     const rules = task ? ruleOf(s, task.kind) : [];
@@ -6429,6 +6556,7 @@ window.CompanionModelsPage = (() => {
         ${task ? `<div class="model-pol-actions"><button type="button" class="button primary" data-policy-save="${esc(task.kind)}" ${s.busy || s.loading || s.denied || draft.stale || !dirty(task, draft) ? "disabled" : ""}>保存</button>
           <button type="button" class="button" data-policy-discard="${esc(task.kind)}" ${s.busy || s.loading || draft.pending ? "disabled" : ""}>放弃草稿</button></div>` : ""}
       </div>
+      ${effectiveRoutingOverview(s)}
       ${liveStatusBar}
       ${status}
       <div class="model-policy-editor">${task ? panel : '<div class="model-empty">当前没有可用的模型任务。</div>'}</div>
@@ -6439,7 +6567,7 @@ window.CompanionModelsPage = (() => {
       ? `<section class="model-mlgd-box${s.legendOpen ? " is-open" : ""}"${s.legendOpen ? " open" : ""}><button type="button" class="model-mlgd-toggle" data-model-legend-toggle aria-expanded="${!!s.legendOpen}"><span class="model-mlgd-chev" aria-hidden="true">▸</span><span>模型提供方图例</span><small>${s.status.providers.length} 个 · ${s.legendOpen ? "收起" : "点击展开"}</small></button><div class="model-collapse-shell"><div class="model-collapse-inner"${s.legendOpen ? "" : ' aria-hidden="true" inert'}><div class="model-mlgd legend">${legend}</div></div></div></section>`
       : "";
     const inlineDock = useLiveDom() ? "" : selectionDock(s);
-    return `<div class="model-subpane">${globalDefaultsCard(s)}${reasoningPolicyCard(s)}${temperatureCard(s)}${staleHealthBanner(s)}<div class="model-kpis">${fnKpis(s)}</div>${!(s.bad || s.denied) ? notice(s) : ""}<div class="model-queue-slot">${queue(s)}</div>${quickConfig(s)}${toolbar(s)}${legendBox}${body(s)}${inlineDock}</div>`; }
+    return `<div class="model-subpane">${globalDefaultsCard(s)}${reasoningPolicyCard(s)}${temperatureCard(s)}${staleHealthBanner(s)}${effectiveRoutingOverview(s)}<div class="model-kpis">${fnKpis(s)}</div>${!(s.bad || s.denied) ? notice(s) : ""}<div class="model-queue-slot">${queue(s)}</div>${quickConfig(s)}${toolbar(s)}${legendBox}${body(s)}${inlineDock}</div>`; }
   /* ---------- replacement policy: mutations ---------- */
   const ruleTarget = ref => { const [kind, index] = String(ref || "").split(":"); return { kind, index: Number(index) }; };
   /* Every rule edit funnels through here so the JSON the gateway reads stays canonical. */
@@ -7556,7 +7684,7 @@ window.CompanionModelsPage = (() => {
     state = states.get(key) || { status: null, drafts: new Map(), selection: [], expanded: null, layer: derivedLayer, view: "tasks", custom: null, lane: "all", providerFilter: null, query: "", sub: "cfg", av: "slot", pm: "kw", slotDraft: {}, quickOpen: false, legendOpen: false, groupCollapsed: {}, advOpen: {}, providerTests: {}, testing: new Set(),
       globalDraft: null, globalBusy: false, globalNotice: "", globalBad: false, globalRestartRequired: false, followMatrixOpen: false, followMatrixDraft: {}, fbPop: null,
       staleReport: null, staleScanned: false, staleBusy: false, staleFrom: "", staleTo: "", staleNotice: "", staleBad: false, staleReceipt: null, staleReceiptOpen: true, staleBannerPref: undefined, staleBannerManual: false, clearStaleFallback: true,
-      drawer: null, expOpen: {}, pol: null, rule: { query: "", picked: [], report: null, testing: false }, peak: { on: true, provider: "", start: "09:00", end: "12:00", windows: "09:00-12:00\n14:00-18:00", workdaysOnly: true, day_scope: "workdays_only", holiday_country: "CN" },
+      drawer: null, expOpen: {}, pol: null, pausedRuleSnapshot: null, rule: { query: "", picked: [], report: null, testing: false }, peak: { on: true, provider: "", start: "09:00", end: "12:00", windows: "09:00-12:00\n14:00-18:00", workdaysOnly: true, day_scope: "workdays_only", holiday_country: "CN" },
       tab: "fn",
       voice: { data: null, draft: null, loaded: false, loading: false, busy: false, testing: false, bad: false, notice: "", ui: { lang: "ja" },
         editorOpen: false, catalog: null, catalogLoading: false, editorId: null, editorValues: {}, creating: false, ttsBusy: false, ttsTesting: false, ttsTestResults: {}, createDraft: { key: "", id: "" } },
@@ -7572,7 +7700,7 @@ window.CompanionModelsPage = (() => {
     state.layer = windowAvailable ? derivedLayer : "role"; state.providerTests ||= {}; state.testing ||= new Set();
     state.staleReport ??= null; state.staleScanned = Boolean(state.staleScanned); state.staleBusy = false; state.staleFrom ||= ""; state.staleTo ||= ""; state.staleNotice ||= ""; state.staleBad = Boolean(state.staleBad); state.staleReceipt ??= null; state.staleReceiptOpen = state.staleReceiptOpen !== false; if (state.staleBannerPref === undefined) state.staleBannerPref = readStaleBannerPref(); state.staleBannerManual = Boolean(state.staleBannerManual); state.clearStaleFallback ??= true;
     state.quickOpen = Boolean(state.quickOpen); state.legendOpen = Boolean(state.legendOpen); state.groupCollapsed ||= {}; state.advOpen ||= {};
-    state.globalDraft ??= null; state.globalBusy = false; state.globalNotice ||= ""; state.globalBad = Boolean(state.globalBad); state.globalRestartRequired = Boolean(state.globalRestartRequired); state.followMatrixOpen = Boolean(state.followMatrixOpen); state.followMatrixDraft ||= {};
+    state.globalDraft ??= null; state.globalBusy = false; state.globalNotice ||= ""; state.globalBad = Boolean(state.globalBad); state.globalRestartRequired = Boolean(state.globalRestartRequired); state.followMatrixOpen = Boolean(state.followMatrixOpen); state.followMatrixDraft ||= {}; state.pausedRuleSnapshot ??= null;
     /* 展开状态按对象保存：刷新、切任务、切页回来都保持上次展开的分组，
        不再每次回到“全收起”或“全展开”。 */
     state.expOpen = { ...restoreExpanded(key), ...(state.expOpen || {}) }; state.voice.lastTest ||= null; state.voice.editorValues ||= {}; state.voice.ttsTestResults ||= {}; state.voice.ttsTesting ||= false; state.voice.createDraft ||= { key: "", id: "" }; state.image.endpointTests ||= {}; state.image.endpointTestKeys ||= {}; state.image.endpointTesting ||= null; state.configDraft ||= null; state.peak ||= { on: true, provider: "", start: "09:00", end: "12:00" }; state.testing ||= new Set(); state.peak.windows ||= "09:00-12:00\n14:00-18:00"; state.laya ||= { data: null, draft: null, logs: [], logsScope: "all", logsScopeKind: "", logsLoading: false, loaded: false, loading: false, busy: false, stale: false, bad: false, notice: "", test: null, preview: null, previewText: "", deployOpen: null }; state.laya.logsScope ||= "all"; state.laya.logsScopeKind ||= ""; state.laya.deployOpen ??= null; state.search ||= { data: null, draft: null, loaded: false, loading: false, busy: false, stale: false, bad: false, notice: "" }; state.pricing ||= pricingWorkbench()?.createState?.() || { loaded: false, loading: false, busy: false, data: null, draft: null }; state.quota ||= quotaWorkbench()?.createState?.() || { loaded: false, loading: false, busy: false, data: null, wizard: null }; state.hoverProvider = "";

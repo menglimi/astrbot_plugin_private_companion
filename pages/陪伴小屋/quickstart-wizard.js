@@ -166,6 +166,7 @@ window.CompanionQuickstartWizard = (() => {
       bad: false,
       warn: false,
       setupStatus: null,
+      dataWarnings: [],
       selectedProvider: "",
       selectedFallback: "",
       fallbackChain: [],
@@ -283,6 +284,9 @@ window.CompanionQuickstartWizard = (() => {
 
     const role = product()?.role?.();
     const profileSummary = status?.profile_summary;
+    state.dataWarnings = Array.isArray(status?.data_warnings)
+      ? status.data_warnings.filter(item => item && typeof item.message === "string" && item.message.trim())
+      : [];
     if (profileSummary && typeof profileSummary === "object" && profileSummary.loaded) {
       state.profileLoaded = true;
       state.roleNameLimit = Number(profileSummary.role_name_limit) || 80;
@@ -439,6 +443,7 @@ window.CompanionQuickstartWizard = (() => {
             savedCount++;
             roleSaved = true;
             state.initialRoleName = roleName;
+            state.dataWarnings = (state.dataWarnings || []).filter(item => item.code !== "role_profile_empty");
           }
         }
         if (wantNick) {
@@ -454,6 +459,7 @@ window.CompanionQuickstartWizard = (() => {
             savedCount++;
             nickSaved = true;
             state.initialNickname = nickname;
+            state.dataWarnings = (state.dataWarnings || []).filter(item => item.code !== "relationship_profile_empty");
           }
         }
       } else {
@@ -743,8 +749,11 @@ window.CompanionQuickstartWizard = (() => {
       const monogram = Array.from(displayRole)[0] || "伴";
       const roleMax = Math.max(state.roleNameLimit || 80, state.roleName.length);
       const nickMax = Math.max(state.nicknameLimit || 100, state.userNickname.length);
+      const profileWarnings = (state.dataWarnings || []).filter(item =>
+        ["role_profile_empty", "relationship_profile_empty"].includes(item.code) || ["knowledge", "relationships"].includes(item.step));
       return `<div class="qs-step-body">
         <p class="qs-lead">起个顺耳的名字和称呼，让她第一句话就显得自然熟悉。已自动同步现有角色档案，留空或未改时会原样保留。</p>
+        ${profileWarnings.length ? `<div class="qs-data-warnings" data-qs-data-warnings role="status">${profileWarnings.map(w => `<span>${esc(w.message)}</span>`).join("")}</div>` : ""}
         <div class="qs-identity-card" data-qs-identity-preview>
           <div class="qs-identity-avatar${state.roleAvatarUrl ? " has-photo" : ""}" aria-hidden="true">
             ${state.roleAvatarUrl ? `<img src="${esc(state.roleAvatarUrl)}" alt="">` : `<span>${esc(monogram)}</span>`}
