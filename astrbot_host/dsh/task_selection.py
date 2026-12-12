@@ -35,10 +35,11 @@ def _scope(event, context):
             str(event.get_sender_id()), context.key, context.role_binding.revision)
 
 
-def _bindings(service, scope):
+def _bindings(service, scope, *, preloaded_bindings=None):
     owner, *route = scope
+    source = preloaded_bindings if preloaded_bindings is not None else service.store.bindings(owner)
     return [
-        session for _, session in service.store.bindings(owner)
+        session for _, session in source
         if [session.get(key) for key in ("platform_id", "account_id", "peer_id",
                                          "role_key", "role_revision")] == route
     ]
@@ -76,12 +77,12 @@ def _explicit_continue(text):
     return True
 
 
-def prepare_clarification(service, event, context, *, append=False):
+def prepare_clarification(service, event, context, *, append=False, preloaded_bindings=None):
     message_id = _message_id(event)
     if not message_id or not _explicit_continue(str(event.message_str or "")):
         return None
     scope = _scope(event, context)
-    sessions = _bindings(service, scope)
+    sessions = _bindings(service, scope, preloaded_bindings=preloaded_bindings)
     if len(sessions) < 2:
         return None
     signature = _signature(sessions)
