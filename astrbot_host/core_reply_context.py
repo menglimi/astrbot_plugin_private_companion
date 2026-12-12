@@ -811,7 +811,7 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
     def role_state():
         from companion_v2.conversation.state_context import ConversationStateContext
         from companion_v2.sources.privacy import PrivacyBoundaryEnforcer
-        from .core_reply_extra_slimmer import slim_private_role_state, window_role_state_schedule
+        from .core_reply_extra_slimmer import slim_group_role_state, slim_private_role_state
         owner = getattr(messages, "role_state_context", None)
         materials = _ready(_capture_materials(owner, context, at, runtime=runtime))
         if not materials:
@@ -841,7 +841,7 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
         )
         guidance = {"cycle_guidance": prompt_overrides["reply_cycle"]} if ("reply_cycle" in prompt_overrides and not is_group_scope) else {}
         projection = (slim_private_role_state if context.scope.kind is ScopeKind.PRIVATE
-                      else window_role_state_schedule)
+                      else slim_group_role_state)
         return _material_section(
             "角色当前状态",
             base_instruction + owner.instruction(materials, **guidance),
@@ -1346,12 +1346,49 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
 
         def private_life():
             nonlocal life_materials
+            from companion_v2.conversation.biomimetic_life_recall import slim_foreground_life_payload
             owner = getattr(messages, "life_context", None)
             settings = perception_settings()
             life_materials = _capture_materials(owner, context, at, runtime=runtime, **life_context_options(settings))
+            dream_mode = settings["life_dream_mode"]
+            dream_proj = dream_fragment_projection(native_input.text) if dream_mode == "auto" else None
+
+            def _transform_life(payload):
+                if dream_proj is not None:
+                    payload = dream_proj(payload)
+                return slim_foreground_life_payload(payload, dream_mode=dream_mode)
+
             return _material_section(
                 "角色生活", life_reference_instruction(prompt_overrides), life_materials,
-                transform=dream_fragment_projection(native_input.text) if settings["life_dream_mode"] == "auto" else None,
+                transform=_transform_life,
+            )
+
+        def private_biomimetic_life_recall():
+            from companion_v2.conversation.biomimetic_life_recall import (
+                BIOMIMETIC_RECALL_INSTRUCTION,
+                BIOMIMETIC_RECALL_SECTION_TITLE,
+                extract_recall_candidates,
+                select_biomimetic_impressions,
+            )
+            ready = tuple(_ready(life_materials))
+            if not ready:
+                return ""
+            candidates = extract_recall_candidates(ready, now=at)
+            if not candidates:
+                return ""
+            embed_fn = getattr(getattr(application, "semantics", None), "embed_texts_sync", None)
+            impressions = select_biomimetic_impressions(
+                candidates,
+                current_text=getattr(native_input, "text", ""),
+                context_key=str(getattr(context, "key", "") or ""),
+                embed_fn=embed_fn if callable(embed_fn) else None,
+            )
+            if not impressions:
+                return ""
+            return _MaterialSection(
+                BIOMIMETIC_RECALL_SECTION_TITLE,
+                BIOMIMETIC_RECALL_INSTRUCTION,
+                tuple({"kind": "biomimetic_life_recall", "content": item.rendered_line} for item in impressions),
             )
 
         def private_public_reading():
@@ -1399,6 +1436,7 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
             )
 
         optional("life", private_life)
+        optional("biomimetic_life_recall", private_biomimetic_life_recall)
         optional("public_reading", private_public_reading)
         _pinned_or_live("growth", "角色成长", ROLE_GROWTH_INSTRUCTION,
                         getattr(messages, "role_growth_context", None),
