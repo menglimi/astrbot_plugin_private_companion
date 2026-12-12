@@ -1873,6 +1873,9 @@ async def author_scene_image_prompt(
         role_profile=role_profile,
         max_chars=MAX_FALLBACK_TAG_PROMPT_CHARS,
     )
+    # Scene and persona tags can reintroduce a holiday marker rejected above.
+    if not allowed(fallback):
+        fallback = ", ".join(tag for tag in _split_tag_candidates(fallback) if allowed(tag)) or "solo, portrait"
     return AuthoredPrompt(
         prompt=fallback,
         mode="tag",

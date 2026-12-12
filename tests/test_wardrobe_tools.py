@@ -259,6 +259,21 @@ class WardrobeToolTests(NativeOwnerCalls, MultiFixture, unittest.IsolatedAsyncio
         self.assertEqual(listed["payload"]["today_item_id"], home)
         self.assertIn("居家服", await self.proactive_prompt("窗边自拍"))
 
+    async def test_delayed_wear_overrides_rotation_after_the_request(self):
+        self.enable_daily_outfit()
+        home = self.register("居家服")
+        event = self.event(text="今天穿外套")
+        _, request = await self.bind(event)
+        self.clock.advance(timedelta(minutes=1))
+        references = self.app.references
+        rotated = references.prepare_daily_outfit(self.context, local_date="2026-09-21")
+        self.assertEqual(rotated.item_id, home)
+        jacket = self.register("外套")
+        worn = await self.call(event, request, "wardrobe.manage", {"action": "wear", "item_id": jacket})
+        self.assertEqual(worn["effect"], "committed", worn)
+        selected = references.prepare_daily_outfit(self.context, local_date="2026-09-21")
+        self.assertEqual(selected.item_id, jacket)
+
     async def test_delayed_wear_does_not_overwrite_a_newer_dashboard_choice(self):
         self.enable_daily_outfit()
         jacket = self.register("外套")

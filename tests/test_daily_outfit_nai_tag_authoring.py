@@ -545,6 +545,21 @@ class PromptAuthoringUnitTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(build_deterministic_scene_tags("no humans, chair, indoors, 居家服"),
                          "no humans, chair, indoors")
 
+    async def test_scene_fallback_respects_the_selected_outfits_local_season(self):
+        for day, outfit, expect_holiday in (
+            ("2026-12-12", "米白针织开衫", False),
+            ("2026-10-12", "米白针织开衫", True),
+            ("2026-12-12", "万圣节针织开衫", True),
+        ):
+            with self.subTest(day=day, outfit=outfit):
+                result = await author_scene_image_prompt(
+                    app=None, port=_nai_port_stub(), context=None, include_character=True,
+                    scene_prompt="1girl, selfie, halloween, indoors",
+                    selected_outfit={"prompt": outfit, "local_date": day})
+                self.assertEqual(result.strategy, "fallback_tag")
+                self.assertIn("cardigan", result.prompt)
+                self.assertEqual("halloween" in result.prompt.lower(), expect_holiday)
+
     async def test_scene_authoring_handles_qzone_life_and_proactive_for_nai_vs_natural(self):
         # 1. NAI backend + Chinese scenery prompt (include_character=False) -> pure English tags with no humans
         authored_scenery = await author_scene_image_prompt(

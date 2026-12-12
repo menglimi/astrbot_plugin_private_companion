@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import base64
 from collections import OrderedDict
-from datetime import datetime
 from hashlib import sha256
 import inspect
 from io import BytesIO
@@ -1243,10 +1242,6 @@ class ReferenceMaterialManagement:
         if requested_at is not None and requested_at < at:
             if self._local_date(self.application, context, requested_at) != local_date:
                 raise TaskError("wardrobe_choice_expired", "the command was sent on a previous local day")
-            previous = self.runtime.read_one(
-                "SELECT created_at FROM wardrobe_daily_outfits WHERE owner_key=? AND local_date=?", (owner, local_date))
-            if previous and datetime.fromisoformat(previous["created_at"]) > requested_at:
-                raise TaskError("wardrobe_choice_stale", "a newer outfit has already been chosen")
         # Compare chat commands by authenticated send time, even when both were queued.
         selected = self.repository.select_daily_item(owner, local_date, item_id,
                                                      created_at=min(at, requested_at) if requested_at else at)

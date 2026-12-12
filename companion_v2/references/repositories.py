@@ -55,8 +55,8 @@ def _automatic_choice_key(owner, local_date):
     return f"wardrobe.automatic.v1:{owner}:{local_date}"
 
 
-def _choice_digest(item, chosen_at):
-    return digest([item.item_id, item.revision, chosen_at])
+def _choice_digest(item_id, revision, chosen_at):
+    return digest([item_id, revision, chosen_at])
 
 
 class ReferenceAssetRepository:
@@ -363,7 +363,7 @@ class ReferenceAssetRepository:
             return None, False
         item = _item_from_row(row)
         # Older rows have no marker. Only a match for this exact selection is automatic.
-        automatic = row["automatic_choice"] == _choice_digest(item, row["chosen_at"])
+        automatic = row["automatic_choice"] == _choice_digest(item.item_id, item.revision, row["chosen_at"])
         if automatic and not allows_daily_garment(local_date, item):
             return None, False
         return item, automatic
@@ -380,7 +380,7 @@ class ReferenceAssetRepository:
         if automatic:
             connection.execute("INSERT INTO runtime_metadata(key, value) VALUES (?, ?) "
                                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                               (key, _choice_digest(item, chosen_at)))
+                               (key, _choice_digest(item.item_id, item.revision, chosen_at)))
         else:
             connection.execute("DELETE FROM runtime_metadata WHERE key=?", (key,))
 
@@ -425,5 +425,15 @@ class ReferenceAssetRepository:
             item = self.get_item(owner, item_id)
             if item is None or item.state is not ReferenceState.ACTIVE:
                 raise TaskError("wardrobe_item_missing", "the selected wardrobe item is unavailable")
+            # Rotation can run while a request is queued. Only a newer explicit choice supersedes it.
+            previous = connection.execute(
+                """SELECT d.item_id, d.item_revision, d.created_at, m.value AS automatic_choice
+                   FROM wardrobe_daily_outfits d LEFT JOIN runtime_metadata m ON m.key=?
+                   WHERE d.owner_key=? AND d.local_date=?""",
+                (_automatic_choice_key(owner, local_date), owner, local_date)).fetchone()
+            if previous and _parse(previous["created_at"]) > created_at:
+                marker = _choice_digest(previous["item_id"], previous["item_revision"], previous["created_at"])
+                if previous["automatic_choice"] != marker:
+                    raise TaskError("wardrobe_choice_stale", "a newer outfit has already been chosen")
             self._save_daily_item(connection, owner, local_date, item, created_at, automatic=False)
         return item
