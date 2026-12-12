@@ -185,6 +185,8 @@ class CoreReplyPrompt:
     section_snapshots: tuple[dict, ...] = ()
     daily_pin_date: str = ""
     static_material_rules: dict[str, str] | None = None
+    message_alias_map: dict[str, str] | None = None
+    message_alias_meta: dict[str, dict] | None = None
 
 
 _VOLATILE_PERSON_CARD_KEYS = frozenset({"msg_count", "last_seen", "active_days", "contexts"})
@@ -1229,6 +1231,8 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
 
     perception = optional("perception", conversation_perception, include_in_background=False)
 
+    message_alias_map: dict[str, str] = {}
+    message_alias_meta: dict[str, dict] = {}
     if context.scope.kind is ScopeKind.PRIVATE:
 
         def sent_messages():
@@ -1468,6 +1472,59 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
 
             optional("group_regulars", _group_regulars, stable=True)
 
+        def _group_display_names():
+            names: dict[str, str] = {}
+            roster = getattr(application, "group_roster", None)
+            if roster is not None and callable(getattr(roster, "peek_cached", None)):
+                try:
+                    snap = roster.peek_cached(
+                        str(context.scope.platform),
+                        str(context.scope.account_id or context.scope.bot_id),
+                        str(context.scope.native_scope_id),
+                        allow_stale=True,
+                    )
+                    for member in getattr(snap, "members", ()) or ():
+                        uid = str(getattr(member, "user_id", "") or "").strip()
+                        dn = member.display_name() if callable(getattr(member, "display_name", None)) else ""
+                        if uid and dn:
+                            names[uid] = dn
+                except Exception:
+                    pass
+            elif roster is not None and callable(getattr(roster, "cached_display_names", None)):
+                try:
+                    cached = roster.cached_display_names(
+                        str(context.scope.platform),
+                        str(context.scope.bot_id),
+                        str(context.scope.native_scope_id),
+                    )
+                    if isinstance(cached, Mapping):
+                        for k, v in cached.items():
+                            if isinstance(v, str) and v.strip():
+                                names[str(k)] = v.strip()
+                except Exception:
+                    pass
+            if runtime is not None:
+                try:
+                    from companion_v2.memory.person.service import read_group_person_clues
+                    clues = read_group_person_clues(
+                        runtime,
+                        str(context.scope.native_scope_id),
+                        platform=context.scope.platform,
+                        account_id=context.scope.account_id,
+                        bot_id=context.scope.bot_id,
+                        role_id=pin_role_subject,
+                        include_msg_count=False,
+                    )
+                    for clue in clues or ():
+                        if isinstance(clue, Mapping):
+                            uid = str(clue.get("user_id") or clue.get("native_account_id") or "").strip()
+                            label = str(clue.get("display_name") or clue.get("address_name") or "").strip()
+                            if uid and label and uid not in names:
+                                names[uid] = label
+                except Exception:
+                    pass
+            return names
+
         def group_participation():
             from companion_v2.conversation.native_participation import native_participation_turn
             from companion_v2.conversation.reply_settings import GROUP
@@ -1477,7 +1534,28 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                 return ""
             snapshot = application.reply_settings.snapshot(context.actor, context, at)
             settings = {key.removeprefix(GROUP + "."): value for key, value in snapshot.values.items()}
-            turn = native_participation_turn(owner, context, native_input, settings, group_trigger=group_trigger)
+            tz_name = conversation_timezone()[0]
+            recent_bot_fn = getattr(getattr(owner, "admission", None), "recent_bot_messages", None)
+            recent_bot_messages = ()
+            if callable(recent_bot_fn):
+                try:
+                    recent_bot_messages = recent_bot_fn(context, native_input.instruction, at=at)
+                except Exception:
+                    recent_bot_messages = ()
+            turn = native_participation_turn(
+                owner,
+                context,
+                native_input,
+                settings,
+                group_trigger=group_trigger,
+                display_names=_group_display_names(),
+                bot_messages=recent_bot_messages,
+                timezone_name=tz_name,
+            )
+            if isinstance(turn.get("message_alias_map"), Mapping):
+                message_alias_map.update(turn["message_alias_map"])
+            if isinstance(turn.get("message_alias_meta"), Mapping):
+                message_alias_meta.update(turn["message_alias_meta"])
             compact = turn.get("compact_facts")
             if isinstance(compact, dict):
                 return _MaterialSection("群聊参与参考", turn["instruction"],
@@ -1622,6 +1700,8 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
         daily_pin_date=pin_day,
         static_material_rules={key: prompt_overrides[key] for key in EDITABLE_STATIC_MATERIAL_RULES
                                if key in prompt_overrides},
+        message_alias_map=dict(message_alias_map) if is_group_scope and message_alias_map else None,
+        message_alias_meta=dict(message_alias_meta) if is_group_scope and message_alias_meta else None,
     )
 
 

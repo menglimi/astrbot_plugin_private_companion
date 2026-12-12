@@ -162,8 +162,9 @@ class GroupCandidateDebounceTests(unittest.TestCase):
             observed = entered[3]
             self.assertEqual([item["event_id"] for item in observed.call_args.kwargs["items"]],
                              ["other", "latest"])
-            self.assertIn("[speaker_id=201] 之前的话", turn["instruction"])
-            self.assertNotIn("[speaker_id=200] 小星", turn["instruction"])
+            self.assertIn("(*201)] 之前的话", turn["instruction"])
+            self.assertNotIn("(*200)] 小星", turn["instruction"])
+            self.assertNotIn("[speaker_id=", turn["instruction"])
             self.assertIn("这些片段是一次表达", turn["instruction"])
         finally:
             for item in reversed(patches):

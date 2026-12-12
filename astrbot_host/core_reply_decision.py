@@ -725,6 +725,11 @@ async def prepare_core_reply_decision(event, prepared, *, application, now=None)
     active, instruction = decision_advice(result)
     if reply_to_bot and active.get("action") in ("wait", "silent"):
         active = {key: value for key, value in active.items() if key != "action"}
+    is_group_wait = (
+        prepared.get("channel") == "group"
+        and (not reply_to_bot)
+        and active.get("action") == "wait"
+    )
     suppress_reply = (not reply_to_bot) and active.get("action") in ("wait", "silent")
     if suppress_reply and prepared.get("channel") == "group":
         from companion_v2.conversation.media.output_settings import is_rule_image_request
@@ -751,8 +756,42 @@ async def prepare_core_reply_decision(event, prepared, *, application, now=None)
             explicit_only=True,
         ):
             suppress_reply = False
+            is_group_wait = False
             active = {**active, "action": "reply"}
             result = {**result, "reason": "explicit_image_request_protected"}
+    wait_watch_info = None
+    wait_scheduled = False
+    if suppress_reply and is_group_wait:
+        rhythm_runtime = (
+            prepared.get("group_rhythm_runtime")
+            or getattr(application, "group_rhythm_runtime", None)
+        )
+        context = prepared.get("context")
+        if rhythm_runtime is not None and context is not None and callable(getattr(rhythm_runtime, "schedule_wait", None)):
+            try:
+                raw_talk = prepared.get("group_talk_value")
+                if raw_talk is None and isinstance(prepared.get("presentation_settings"), Mapping):
+                    raw_talk = prepared["presentation_settings"].get("group_talk_value", 0.0)
+                watch = rhythm_runtime.schedule_wait(
+                    context,
+                    now_ts=at.timestamp(),
+                    talk_value=raw_talk if raw_talk is not None else 0.0,
+                    event=event,
+                    prepared=prepared,
+                )
+                wait_scheduled = bool(getattr(watch, "active", False))
+                wait_watch_info = {
+                    "active": bool(getattr(watch, "active", False)),
+                    "wake_at": getattr(watch, "wake_at", None),
+                    "consecutive_waits": int(getattr(watch, "consecutive_waits", 0) or 0),
+                    "exhausted": bool(getattr(watch, "exhausted", False)),
+                }
+            except Exception as error:
+                logger.debug(
+                    "[CompanionV2] 群聊 wait 观望定时器注册跳过 event_ref=%s error_type=%s",
+                    prepared.get("event_ref"),
+                    type(error).__name__,
+                )
     admission_settled = False
     admission_settled_by = ""
     if prepared.get("channel") == "group" and not suppress_reply:
@@ -769,6 +808,8 @@ async def prepare_core_reply_decision(event, prepared, *, application, now=None)
         **result,
         "applied_decision": active,
         "suppress_reply": suppress_reply,
+        "wait_scheduled": wait_scheduled,
+        **({"wait_watch": wait_watch_info} if wait_watch_info is not None else {}),
         "admission_settled": admission_settled,
         **({"admission_settled_by": admission_settled_by} if admission_settled_by else {}),
     }
