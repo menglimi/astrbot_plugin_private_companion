@@ -23,7 +23,7 @@
   <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
   <meta http-equiv="Pragma" content="no-cache">
   <meta http-equiv="Expires" content="0">
-  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
   <meta name="theme-color" content="#eef3ec">
   <meta name="color-scheme" content="light">
   <title>我会永远陪着你 · 陪伴小屋</title>
@@ -112,7 +112,7 @@
       root.dataset.roomBootGif=choices[Math.floor(Math.random()*choices.length)];
     })();
   </script>
-  <link rel="stylesheet" href="bundle.css?v=adac93096a41bf6b">
+  <link rel="stylesheet" href="bundle.css?v=5bb2e12c34e69e15">
 
 
 
@@ -360,12 +360,12 @@
        所以必须排在 app.js 之前。 -->
   <!-- 入场序列：只驱动体素控制器的公开接口，必须在 app.js 之前就位。 -->
   <!-- 工作区采用按需拆包；静态地址留在 inert template 中，运行时才请求。 -->
-  <template data-workspace-bundle="host"><script src="workspace-bundles/host.js?v=ad9d0253ae89"></script></template>
-  <template data-workspace-bundle="life"><script src="workspace-bundles/life.js?v=9f295655593b"></script></template>
-  <template data-workspace-bundle="relationships"><script src="workspace-bundles/relationships.js?v=1ef21409ffc1"></script></template>
-  <template data-workspace-bundle="identity"><script src="workspace-bundles/identity.js?v=fd3be712b194"></script></template>
-  <template data-workspace-bundle="persona"><script src="workspace-bundles/persona.js?v=5570ec3b5397"></script></template>
-  <template data-workspace-bundle="designer"><script src="workspace-bundles/designer.js?v=9c87a3cdedf8"></script></template>
+  <template data-workspace-bundle="host"><script src="workspace-bundles/host.js?v=1c5e799faf9f"></script></template>
+  <template data-workspace-bundle="life"><script src="workspace-bundles/life.js?v=674a80b874d6"></script></template>
+  <template data-workspace-bundle="relationships"><script src="workspace-bundles/relationships.js?v=e63f13ac05f1"></script></template>
+  <template data-workspace-bundle="identity"><script src="workspace-bundles/identity.js?v=a0c8b836dbe1"></script></template>
+  <template data-workspace-bundle="persona"><script src="workspace-bundles/persona.js?v=afe81f4fa43f"></script></template>
+  <template data-workspace-bundle="designer"><script src="workspace-bundles/designer.js?v=026c8b3f58c4"></script></template>
   <!-- 设置与迁移工作区：依赖 product-page.js 的桥接与错误翻译。 -->
   <!-- 工作台内核必须先于使用它的编辑器加载（config-editor / expression-page
        都依赖 CompanionWorkbench）。 -->
@@ -457,7 +457,7 @@
           <!-- 缩略态不再另放一颗「回到小屋」：小屋本身可点、可聚焦（app.js 给它
                role=button 与 aria-label），面板标题栏里也有一颗带文字的。
                原来这里第三颗按钮压在 196×118 的画中画上，三个入口说同一件事。 -->
-          <div class="voxel-hint home-only"><i data-lucide="mouse"></i>拖动旋转 · 滚轮缩放 · 点击家具查看</div>
+          <div class="voxel-hint home-only"><i data-lucide="mouse"></i><span class="voxel-hint-desktop">拖动旋转 · 滚轮缩放 · 点击家具查看</span><span class="voxel-hint-touch">单指旋转 · 双指缩放 · 点家具查看</span></div>
         </div>
         <div class="stage-furniture-strip home-only" id="stageFurniture" aria-label="小屋家具"></div>
         <button class="stage-role-card-handle" type="button" data-role-card-handle hidden aria-label="展开小屋卡片" title="点击展开小屋卡片">

@@ -246,6 +246,9 @@ html[data-brand-icon-state="custom"] #homeShell .rail-brand .brand-symbol > [dat
 .brand-icon-body {
   display: grid;
   grid-template-columns: minmax(0, 1.15fr) minmax(0, .85fr);
+  grid-auto-rows: max-content;
+  align-content: start;
+  min-height: 0;
   gap: var(--sp-4);
   padding: var(--sp-4) var(--sp-5);
   overflow-y: auto;

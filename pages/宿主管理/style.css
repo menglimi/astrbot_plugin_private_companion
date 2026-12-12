@@ -511,7 +511,7 @@ dialog::backdrop { background: var(--backdrop); }
 .session-group-name { fill: var(--ink); font-size: 12px; font-weight: 700; }
 .session-group-member-meta { fill: var(--muted); font-size: 10.5px; }
 .session-group-members, .session-group-interactions, .session-group-unmatched { display: grid; gap: 6px; }
-.session-group-member-list { display: grid; max-height: 260px; overflow: auto; border-top: 1px solid var(--line); }
+.session-group-member-list { display: grid; grid-auto-rows: max-content; align-content: start; max-height: 260px; overflow: auto; border-top: 1px solid var(--line); }
 .session-group-member { padding: 7px 2px; border-bottom: 1px solid var(--line); }
 .session-group-member-identity { display: grid; min-width: 0; gap: 2px; }
 .session-group-member-identity strong { overflow-wrap: anywhere; font-size: var(--fs-micro); }

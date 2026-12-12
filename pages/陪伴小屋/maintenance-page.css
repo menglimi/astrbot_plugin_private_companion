@@ -1432,7 +1432,7 @@
 .maint-prompt-group:hover:not(:disabled) { color: var(--t-text-strong); background: var(--t-surface-raised); }
 .maint-prompt-group.is-active { color: var(--t-accent-ink); background: var(--t-accent-quiet); }
 .maint-prompt-group.is-active b { color: var(--t-accent-ink); background: color-mix(in srgb, var(--t-accent) 16%, transparent); }
-.maint-prompt-task-list { display: grid; gap:var(--sp-1); max-height: 540px; overflow: auto; overscroll-behavior:contain; }
+.maint-prompt-task-list { display: grid; grid-auto-rows: max-content; align-content: start; gap:var(--sp-1); max-height: 540px; overflow: auto; overscroll-behavior:contain; }
 .maint-prompt-task { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap:var(--sp-2); width: 100%; min-height: 72px; padding:var(--sp-2); border: 1px solid transparent; border-radius:var(--r-xs); color: var(--t-text-soft); background: transparent; font: inherit; text-align: left; cursor: pointer; }
 .maint-prompt-task:hover:not(:disabled) { border-color: var(--t-line); background: var(--t-surface-raised); }
 .maint-prompt-task.is-active { border-color: var(--t-accent); background: var(--t-accent-quiet); }
@@ -2932,6 +2932,8 @@ button.maint-ranking-row:hover .maint-ranking-label { color: var(--t-text-strong
 .maint-diagnostic-categories {
   display:grid;
   grid-template-columns:minmax(0, 1fr);
+  grid-auto-rows:max-content;
+  align-content:start;
   gap:2px;
   max-height:min(68dvh, 620px);
   overflow:auto;

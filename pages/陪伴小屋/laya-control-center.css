@@ -225,7 +225,7 @@ details[open]>.laya-hub-advanced-summary .laya-hub-chevron{transform:rotate(180d
 
 /* 轻量预设确认弹窗 */
 .laya-hub-modal-backdrop{position:fixed;inset:0;z-index:var(--z-modal,50);display:grid;place-items:center;padding:var(--sp-4);background:var(--scrim);backdrop-filter:blur(4px);animation:laya-fade-in var(--dur-fast) ease both}
-.laya-hub-modal-card{display:grid;gap:var(--sp-3);width:min(540px,100%);max-height:min(84dvh,640px);overflow:auto;padding:var(--sp-4) var(--sp-5);border:1px solid var(--t-line-firm);border-radius:var(--r-lg);background:var(--t-surface-raised);box-shadow:var(--t-shadow-lift)}
+.laya-hub-modal-card{display:grid;grid-auto-rows:max-content;align-content:start;gap:var(--sp-3);width:min(540px,100%);max-height:min(84dvh,640px);overflow:auto;padding:var(--sp-4) var(--sp-5);border:1px solid var(--t-line-firm);border-radius:var(--r-lg);background:var(--t-surface-raised);box-shadow:var(--t-shadow-lift)}
 .laya-hub-modal-head{display:flex;align-items:flex-start;justify-content:space-between;gap:var(--sp-3)}
 .laya-hub-modal-head h3{margin:var(--sp-1) 0 0;color:var(--t-text-strong);font-size:var(--fs-lead);font-weight:650}
 .laya-hub-modal-summary{margin:0;padding:var(--sp-2) var(--sp-3);border:1px solid color-mix(in srgb,var(--t-accent) 28%,var(--t-line));border-radius:var(--r-sm);background:var(--t-accent-quiet);color:var(--t-accent-ink);font-size:var(--fs-tiny);font-weight:650}
@@ -243,10 +243,10 @@ details[open]>.laya-hub-advanced-summary .laya-hub-chevron{transform:rotate(180d
 
 /* 试测一句话侧滑沙盒抽屉 */
 .laya-hub-drawer-backdrop{position:fixed;inset:0;z-index:var(--z-drawer,40);display:flex;justify-content:flex-end;background:var(--scrim);backdrop-filter:blur(4px);animation:laya-fade-in var(--dur-fast) ease both}
-.laya-hub-drawer{display:flex;flex-direction:column;width:min(520px,100vw);height:100%;max-height:100dvh;border-left:1px solid var(--t-line-firm);background:var(--t-surface-raised);box-shadow:var(--t-shadow-lift);animation:laya-slide-in var(--dur) cubic-bezier(.22,1,.36,1) both}
+.laya-hub-drawer{display:flex;flex-direction:column;width:min(520px,100%);height:100%;max-height:100dvh;border-left:1px solid var(--t-line-firm);background:var(--t-surface-raised);box-shadow:var(--t-shadow-lift);animation:laya-slide-in var(--dur) cubic-bezier(.22,1,.36,1) both}
 .laya-hub-drawer-head{display:flex;align-items:flex-start;justify-content:space-between;gap:var(--sp-3);padding:var(--sp-4) var(--sp-5);border-bottom:1px solid var(--t-line);background:var(--t-surface)}
 .laya-hub-drawer-head h3{margin:var(--sp-1) 0 0;color:var(--t-text-strong);font-size:var(--fs-title);font-weight:650}
-.laya-hub-drawer-body{display:grid;align-content:start;gap:var(--sp-3);flex:1 1 auto;overflow-y:auto;padding:var(--sp-4) var(--sp-5)}
+.laya-hub-drawer-body{display:grid;grid-auto-rows:max-content;align-content:start;gap:var(--sp-3);flex:1 1 auto;min-height:0;overflow-y:auto;padding:var(--sp-4) var(--sp-5)}
 .laya-sandbox-chips{display:flex;flex-wrap:wrap;gap:var(--sp-2)}
 .laya-sandbox-chip{display:inline-flex;align-items:center;gap:var(--sp-1);max-width:100%;padding:var(--sp-1) var(--sp-2);border:1px solid var(--t-line);border-radius:var(--r-sm);background:var(--t-surface-soft);color:var(--t-text);font:inherit;font-size:var(--fs-micro);cursor:pointer;transition:border-color var(--dur-fast) ease,background var(--dur-fast) ease}
 .laya-sandbox-chip:hover{border-color:var(--t-accent);background:var(--t-accent-quiet);color:var(--t-accent-ink)}
