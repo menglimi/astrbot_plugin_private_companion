@@ -1748,7 +1748,7 @@ class PricingCatalogService:
         backfill_ids = (
             []
             if (daily_due or not auto_daily_enabled)
-            else self._pending_backfill_ids(settings, self.catalog_store.read_safe())
+            else self._pending_backfill_ids(settings, self.catalog_store.read_safe(copy=False))
         )
         if not daily_due and not backfill_ids:
             return False
