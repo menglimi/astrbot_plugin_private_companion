@@ -285,6 +285,7 @@ class CoreReplyImagePromptTests(unittest.IsolatedAsyncioTestCase):
     async def test_reference_changes_only_update_temporary_user_context(self):
         self.inject()
         first_system = self.request.system_prompt
+        self.assertIn("最新的换装回执", first_system)
         self.references.prompt_material.assert_called_once_with(self.session.context, local_date="2026-10-20")
         prepare_native_host_request(NS(), self.event, self.request)
         await inject_core_reply_perception_context(self.event, self.request)
@@ -353,6 +354,7 @@ class CoreReplyImagePromptTests(unittest.IsolatedAsyncioTestCase):
 
     def test_generate_only_provider_does_not_offer_unavailable_edit_or_reference_tools(self):
         self.inject(offered=self.offered[:2])
+        self.assertIn("最新的换装回执", self.request.system_prompt)
         self.assertIn(native_tool_name("image.generate"), self.request.system_prompt)
         self.assertNotIn(native_tool_name("image.edit"), self.request.system_prompt)
         self.assertNotIn("reference_ids", self.request.system_prompt)

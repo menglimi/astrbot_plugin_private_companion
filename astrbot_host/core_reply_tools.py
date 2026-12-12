@@ -58,7 +58,7 @@ GROUP_READ_ACTIONS = frozenset({"group.memory.query", "group.memory.legacy.query
 # Stable window-level manifests.  The order is part of the cached tool prefix:
 # append new actions at the end and bump TOOL_MANIFEST_VERSION when the schema
 # changes, never splice a tool in because one message looks special.
-TOOL_MANIFEST_VERSION = "2026-12-02.1"
+TOOL_MANIFEST_VERSION = "2026-12-12.1"
 LEAN_GROUP_TOOL_ORDER = ("group.participation.choose", "group.memory.query",
                          "group.memory.remember", "acquaintance.recall",
                          "reaction.search", "slang.search")
@@ -138,7 +138,7 @@ def private_tool_group(owner: str, action: str) -> str:
         return "diagnostics"
     if action in RELAY_ACTIONS:
         return "relay"
-    if action in IMAGE_ACTIONS:
+    if owner == "wardrobe" or action in IMAGE_ACTIONS:
         return "media"
     return "extensions"
 
@@ -645,6 +645,9 @@ class CoreReplyToolSession:
                 wrap_offered=_OfferedTool,
             )
         if self.context.scope.kind is ScopeKind.PRIVATE:
+            wardrobe = getattr(tools, "wardrobe", None)
+            if wardrobe is not None:
+                offered.extend(_OfferedTool(spec, "wardrobe") for spec in wardrobe.catalog_for(context))
             offered = self._prune_disabled_private_relay(offered)
             if self.private_tool_profile != "full":
                 return private_tool_manifest(offered, self.private_tool_profile, self.private_tool_groups)
@@ -982,6 +985,15 @@ class CoreReplyToolSession:
                 result = await self.evidence()
             elif offered.owner == "phone":
                 result = self._phone_task(action, arguments)
+            elif offered.owner == "wardrobe":
+                wardrobe = self.application.tools.wardrobe
+                if arguments["action"] == "list":
+                    result, _ = wardrobe.execute(self.context, self.turn_id, "read", arguments)
+                else:
+                    call_id = native_call_id(wrapper, action, arguments)
+                    await self.wait_source()
+                    result = executor_for(self.application).local(self, call_id, action, arguments,
+                        lambda _: wardrobe.execute(self.context, self.turn_id, call_id, arguments)[0])
             elif offered.owner == "state_review":
                 maintenance = self.application.state_maintenance
                 if arguments["action"] == "status":

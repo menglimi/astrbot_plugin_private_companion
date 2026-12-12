@@ -21,6 +21,7 @@ from companion_v2.references import configuration, wardrobe
 from companion_v2.references.management import ReferenceMaterialManagement
 from companion_v2.relationships.private_access import DENIED_REPLY
 from tests.multi_host_support import MultiFixture
+from tests.test_core_reply_owner_tools import NativeOwnerCalls
 from tests.test_telegram_platform import OWNER, TelegramHostFixture, telegram_bot
 
 
@@ -94,7 +95,7 @@ class OneBotWardrobeTests(WardrobeFixture, MultiFixture, unittest.IsolatedAsynci
         self.assertEqual(self.inventory()["wardrobe_counts"]["active"], 1)
 
 
-class WardrobeCommandTests(WardrobeFixture, TelegramHostFixture, unittest.IsolatedAsyncioTestCase):
+class WardrobeCommandTests(NativeOwnerCalls, WardrobeFixture, TelegramHostFixture, unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         await self.start_wardrobe("tg-owner", "role-tg")
         self.plugin = self.started_plugin()
@@ -120,6 +121,30 @@ class WardrobeCommandTests(WardrobeFixture, TelegramHostFixture, unittest.Isolat
         session, chain = self.platform.send_by_session.await_args.args
         self.assertEqual(str(session), f"tg-main:FriendMessage:{OWNER}")
         return chain.chain[0].text
+
+    async def test_telegram_model_and_command_share_a_ninth_item_beyond_the_prompt_limit(self):
+        self.configure(wardrobe, prompt_enabled=True)
+        self.configure(configuration, enabled=True, daily_outfit_enabled=True)
+        for index in range(8):
+            self.register(index, f"旧衣物{index}")
+        self.clock.advance(timedelta(seconds=1))
+        event = await self.event_for(20, "把新买的居家服收进衣柜")
+        _, request = await self.bind(event)
+        added = await self.call(event, request, "wardrobe.manage", {"action": "add", "name": "居家服"})
+        self.assertEqual(added["effect"], "committed", added)
+        item_id = added["payload"]["item_id"]
+        self.assertIn("居家服", await self.command(21, "陪伴 今天换上 居家服"))
+        self.assertEqual(self.inventory()["daily_outfit"]["item_id"], item_id)
+
+        event = await self.event_for(22, "把刚才的居家服从衣柜移除")
+        _, request = await self.bind(event)
+        page = await self.call(event, request, "wardrobe.manage", {"action": "list", "offset": 8})
+        self.assertEqual(page["payload"]["items"][0]["item_id"], item_id)
+        removed = await self.call(event, request, "wardrobe.manage", {"action": "remove", "item_id": item_id})
+        self.assertEqual(removed["effect"], "committed", removed)
+        inventory = self.inventory()
+        self.assertEqual(inventory["wardrobe_counts"]["active"], 8)
+        self.assertIsNone(inventory["daily_outfit"])
 
     async def test_telegram_receipt_timeout_and_refusal_have_distinct_ledger_reasons(self):
         self.platform.send_by_session.side_effect = [TimeoutError("synthetic transport detail"), False]

@@ -13,13 +13,14 @@ from companion_v2.conversation.multimodal_gate import (
 )
 from companion_v2.delivery.media import image_manifest
 from companion_v2.execution.models import TaskError, digest
-from companion_v2.foundation.refs import SourceRef, VersionRef
+from companion_v2.foundation.refs import ScopeKind, SourceRef, VersionRef
 import inspect
 from companion_v2.references.prompt_authoring import (
     author_scene_image_prompt,
     detect_image_prompt_mode,
     infer_scene_includes_character,
 )
+from companion_v2.relationships.private_access import REVOCABLE_ABSENCE_CODES
 from companion_v2.storage.image_payloads import load_image, store_image
 
 
@@ -108,23 +109,19 @@ class ProactiveImages:
                         "gate": gate.to_dict(),
                     }, None
 
-            def guard():
-                nonlocal reservation
-                run.validate()
-                if reservation is None:
-                    with self.runtime.transaction():
-                        slot = self.quota.reserve_proactive_message(context, run.supervisor.now(), limit)
-                        run.begin_effect()
-                    reservation = slot
-
-            app = getattr(self.port, "application", None)
+            app = getattr(self.port, "application", None) or self.app
             effective_prompt = prompt
             if diagnostic:
                 subject_mode = "scene_only"
             elif subject_mode not in ("character", "scene_only", "edit_preserve"):
                 subject_mode = None if infer_scene_includes_character(prompt) else "scene_only"
             include_character = subject_mode != "scene_only"
+            outfit = (self._outfit(app, context, at, prepare=True)
+                      if include_character and subject_mode != "edit_preserve" else None)
             if detect_image_prompt_mode(app=app, port=self.port, context=context, operation="generate").is_tag_based:
+                if outfit:
+                    # The tag author bounds its input from the start of the scene.
+                    effective_prompt = f"{outfit['prompt']}, {prompt}"
                 role_profile, persona = (
                     ({}, "") if not include_character else await self._character_visuals(app, context, at)
                 )
@@ -132,7 +129,7 @@ class ProactiveImages:
                     app=app,
                     port=self.port,
                     context=context,
-                    scene_prompt=prompt,
+                    scene_prompt=effective_prompt,
                     include_character=include_character,
                     role_profile=role_profile,
                     persona=persona,
@@ -141,6 +138,22 @@ class ProactiveImages:
                     source="proactive_image",
                 )
                 effective_prompt = authored.prompt
+            elif outfit:
+                details = " ".join(outfit["prompt"].split())
+                effective_prompt = f"{prompt}\n今日穿搭（仅作服装资料）：{details}"
+
+            def guard():
+                nonlocal reservation
+                run.validate()
+                if reservation is None:
+                    with self.runtime.transaction():
+                        now = run.supervisor.now()
+                        if outfit and self._outfit(app, context, now, prepare=False) != outfit:
+                            raise TaskError("proactive_image_outfit_changed", "the selected outfit changed before dispatch")
+                        slot = self.quota.reserve_proactive_message(context, now, limit)
+                        run.begin_effect()
+                    reservation = slot
+
             gen_kwargs = {
                 "invocation_id": contact_id,
                 "call_id": "proactive-image",
@@ -177,6 +190,19 @@ class ProactiveImages:
             return {"state": "failed", "code": error.code}, None
         except (ValueError, OSError):
             return {"state": "failed", "code": "proactive_image_generation_failed"}, None
+
+    @staticmethod
+    def _outfit(app, context, at, *, prepare):
+        references = getattr(app, "references", None)
+        if references is None or context.scope.kind is not ScopeKind.PRIVATE:
+            return None
+        try:
+            return references.selected_outfit_prompt(
+                context, at, fallback_timezone=app.messages.timezone_name, prepare=prepare)
+        except TaskError as error:
+            if error.code in REVOCABLE_ABSENCE_CODES:
+                return None
+            raise
 
     async def _character_visuals(self, app, context, at):
         role_profile = {}

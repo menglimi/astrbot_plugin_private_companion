@@ -302,8 +302,8 @@ class ReferenceAssetService:
 
     # --- wardrobe prompt material -------------------------------------------------
 
-    def selected_outfit_prompt(self, context, at, *, fallback_timezone):
-        """Private text-only plan, independent of the Image catalog or any generated photo."""
+    def selected_outfit_prompt(self, context, at, *, fallback_timezone, prepare=False):
+        """Read the private plan. Only a new character image may request rotation on an empty day."""
         now, options = self._admit(context, USE_ACTION, require_enabled=False)
         if (context.scope.kind is not ScopeKind.PRIVATE or not options["daily_outfit_enabled"]
                 or self.wardrobe is None):
@@ -313,6 +313,8 @@ class ReferenceAssetService:
             return None
         local_date = outfit_local_date(self.daily_outfit, context, at, fallback_timezone=fallback_timezone)
         selected = self.assets.daily_outfit_item(self.owner(context), local_date)
+        if selected is None and prepare:
+            selected = self.prepare_daily_outfit(context, local_date=local_date)
         if selected is None:
             return None
         return {"local_date": local_date, "prompt": selected_outfit_text(selected)}

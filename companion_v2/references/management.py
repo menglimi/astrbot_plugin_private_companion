@@ -1179,6 +1179,16 @@ class ReferenceMaterialManagement:
         return {"withdrawn": bool(self.repository.withdraw(
             owner, asset_id, updated_at=at, expected_revision=expected_revision))}
 
+    def wardrobe_tool_options(self, context, *, at):
+        """The model may manage a private wardrobe only for its authorized operator."""
+        options = self.application.references.wardrobe_prompt_options(context)
+        if options is None:
+            raise TaskError("wardrobe_disabled", "enable the wardrobe and its prompt material for this role")
+        self._admit(context.actor, context, at)
+        references = self.application.reference_settings.read(context, at)
+        return {"prompt_max_items": options["prompt_max_items"],
+                "wear_enabled": references["enabled"] and references["daily_outfit_enabled"]}
+
     def register_wardrobe_item(self, operator, context, *, at, operation_key, name,
                                description="", tags=(), asset_id=None, unique_name=False):
         owner = self._admit(operator, context, at)

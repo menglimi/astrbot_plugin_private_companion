@@ -265,7 +265,7 @@ def consolidated_agenda_specs(
 class LocalRoleTools:
     def __init__(self, messages, *, diagnostics=None, agenda=True, external=None, memory=None, growth=None, timeline=None, calendar=None,
                  relationships=None, weather_port=None, role_state=None, authoring=None, web_search_factory=None,
-                 configuration=None):
+                 configuration=None, reference_management=None):
         if messages.tools is not None:
             raise ValueError("a message owner may have only one local tool owner registry")
         if type(agenda) is not bool or (diagnostics is not None and diagnostics.runtime is not messages.runtime):
@@ -296,6 +296,9 @@ class LocalRoleTools:
         self.timeline = RoleTimelineTools(timeline, messages) if timeline is not None else None
         from companion_v2.agenda.calendar_tools import CalendarTools
         self.calendar = CalendarTools(calendar, messages) if calendar is not None else None
+        from companion_v2.references.tools import WardrobeTools
+        self.wardrobe = (WardrobeTools(messages, reference_management, max_result_bytes=MAX_RESULT_BYTES)
+                         if reference_management is not None else None)
         self.weather = WeatherTools(weather_port, role_state)
         self.web = WebSearchTools(web_search_factory)
         if external is not None and external.messages is not messages:
@@ -328,6 +331,8 @@ class LocalRoleTools:
         if self.calendar is not None:
             self.catalog += self.calendar.catalog
         self.catalog += self.weather.catalog
+        if self.wardrobe is not None:
+            self.catalog += self.wardrobe.catalog
         self.actions = frozenset(tool.action for tool in self.catalog)
         self.actions |= self.weather.actions
         self.actions |= self.web.actions
@@ -464,6 +469,7 @@ class LocalRoleTools:
                     | set(self.authoring.actions if self.authoring else ())
                     | set(self.growth.actions if self.growth else ()) | set(self.timeline.actions if self.timeline else ())
                     | set(self.calendar.actions if self.calendar else ())
+                    | set(self.wardrobe.actions if self.wardrobe else ())
                     | set(self.weather.actions)
                     | set(self.web.actions)
                     | set(self.relationships.actions if self.relationships else ()))
@@ -506,6 +512,7 @@ class LocalRoleTools:
                 + self.weather.catalog_for(context)
                 + self.web.catalog_for(context)
                 + (self.relationships.catalog_for(context) if self.relationships else ())
+                + (self.wardrobe.catalog_for(context) if self.wardrobe else ())
                 + external + authoring)
 
     def refresh_history(self, batch, context, request, history, at):
@@ -687,6 +694,9 @@ class LocalRoleTools:
         if self.calendar is not None and action in self.calendar.actions:
             later = tuple(other for other in self._rows(row["batch_id"]) if other["sequence"] > row["sequence"])
             return self.calendar.validate(row, context, result, later)
+        if self.wardrobe is not None and action in self.wardrobe.actions:
+            self.wardrobe.require_access(context)
+            return result, None
         if action in self.weather.actions:
             return self.weather.validate(row, context, result, at)
         if action in self.web.actions:
@@ -840,6 +850,8 @@ class LocalRoleTools:
             return self.timeline.execute(context, run.task.spec.request_ref, call.call_id, call.action, arguments)
         if self.calendar is not None and call.action in self.calendar.actions:
             return self.calendar.execute(context, run.task.spec.request_ref, call.call_id, call.action, arguments)
+        if self.wardrobe is not None and call.action in self.wardrobe.actions:
+            return self.wardrobe.execute(context, run.task.spec.request_ref, call.call_id, arguments)
         if call.action in self.weather.actions:
             raise TaskError("tool_requires_async", "weather reads require the supervised asynchronous executor")
         if (call.action in TOOL_FIELDS or call.action in CONSOLIDATED_AGENDA_ACTIONS) and self.agenda:
@@ -927,6 +939,8 @@ class LocalRoleTools:
             return action in self.group_memory.mutations
         if self.calendar is not None and action in self.calendar.actions:
             return action == "calendar.command"
+        if self.wardrobe is not None and action in self.wardrobe.actions:
+            return not isinstance(arguments, dict) or arguments.get("action") != "list"
         if self.growth is not None and action in self.growth.actions:
             from companion_v2.role_work.growth.tools import MUTATIONS as GROWTH_MUTATIONS
             return action in GROWTH_MUTATIONS
