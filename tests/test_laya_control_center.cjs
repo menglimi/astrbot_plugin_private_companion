@@ -624,6 +624,14 @@ test("readiness truth checks eliminate fake green badges, flag disabled parents,
 
   // Unavailable ONNX guard blocks selecting onnx
   assert.match(h.root.innerHTML, /data-laya-hub-unready="onnx"/);
+  // Screenshot 5 regression: the ONNX prose notice (with 3 inline <code>) must render as a block-flow
+  // .laya-hub-subnote, never inside the inline-flex .laya-hub-subchip that crushed CJK runs to 1-char columns.
+  assert.match(
+    h.root.innerHTML,
+    /<p class="laya-hub-subnote" role="note" data-laya-onnx-note="true">本地 ONNX 目录未就绪：请在插件配置 <code>private_debounce_semantic\.model_dir<\/code> 指定含 <code>model\.onnx<\/code> 与 <code>tokenizer\.json<\/code> 的目录/,
+  );
+  assert.doesNotMatch(h.root.innerHTML, /class="laya-hub-subchip"[^>]*>[^<]*本地 ONNX/);
+  assert.doesNotMatch(h.root.innerHTML, /class="laya-hub-subchip[^"]*"[^>]*>(?:(?!<\/span>)[\s\S])*<code>/, "subchip must never host prose with <code>");
   h.root.click("[data-laya-hub-switch]", {
     layaHubSwitch: "private_debounce_semantic_mode",
     layaHubValue: "onnx",
@@ -734,6 +742,39 @@ test("1-click 试测一句话 sandbox drawer sends zero-side-effect dry-run, ren
   await drain(8);
   assert.match(legacy.root.innerHTML, /试测接口暂未就绪/);
   legacy.hub.unmount();
+});
+
+test("prose notices use block-flow .laya-hub-subnote with inline <code> pills; short chips/toggles can wrap without crushing text", () => {
+  const hubCss = readPage("laya-control-center.css");
+  const hubJs = readPage("laya-control-center.js");
+  const rule = selector => {
+    const m = hubCss.match(new RegExp(`(?:^|\\n)${selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\{([^}]*)\\}`));
+    assert.ok(m, `missing CSS rule ${selector}`);
+    return m[1];
+  };
+  const note = rule(".laya-hub-subnote");
+  assert.match(note, /(?:^|;)display:block(?:;|$)/);
+  assert.doesNotMatch(note, /display:(?:inline-)?flex/);
+  assert.match(note, /flex:1 1 100%/, "subnote must take a full substrip line instead of shrinking beside siblings");
+  assert.match(note, /min-width:0/);
+  assert.match(note, /line-height:1\.65/);
+  assert.match(note, /overflow-wrap:anywhere/);
+  const code = rule(".laya-hub-subnote code");
+  assert.match(code, /(?:^|;)display:inline(?:;|$)/);
+  assert.match(code, /padding:1px 6px/);
+  assert.match(code, /border-radius:5px/);
+  assert.match(code, /word-break:break-all/);
+  assert.match(code, /box-decoration-break:clone/);
+  for (const sel of [".laya-hub-subchip", ".laya-hub-subtoggle"]) {
+    const body = rule(sel);
+    assert.match(body, /flex-wrap:wrap/, `${sel} must wrap`);
+    assert.match(body, /min-width:0/, `${sel} must allow shrink`);
+    assert.match(body, /max-width:100%/, `${sel} must stay inside the substrip`);
+  }
+  // No prose + <code> mix inside an inline-flex chip anywhere in the template source.
+  assert.doesNotMatch(hubJs, /class="laya-hub-sub(?:chip|toggle)[^"]*"[^>]*>(?:(?!<\/(?:span|button)>)[\s\S])*<code>/);
+  assert.match(hubJs, /class="laya-hub-subtoggle-text">适用渠道：<b>/);
+  assert.match(hubJs, /class="laya-hub-subtoggle-text">告知主模型已贴表情：<b>/);
 });
 
 test("sticky dirty bar CSS, desktop PiP collapse toggle with localStorage persistence, and all 4 deep-link fixes work cleanly", async () => {

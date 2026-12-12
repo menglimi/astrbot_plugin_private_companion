@@ -3375,11 +3375,11 @@ window.CompanionLayaControlCenter = (() => {
       const parts = [];
       if (ch.available) {
         const nextScope = ch.value === "all" ? "group_only" : "all";
-        parts.push(`<button type="button" class="laya-hub-subtoggle" data-laya-sub-toggle="qq_pre_reply_reaction.channel_scope" data-laya-sub-next="${esc(nextScope)}" title="切换适用渠道：仅群聊或群聊与私聊通用" ${disabled}>适用渠道：<b>${esc(QQ_CHANNEL_SCOPE_LABELS[ch.value] || ch.value)}</b>${ch.dirty ? " *" : ""}</button>`);
+        parts.push(`<button type="button" class="laya-hub-subtoggle" data-laya-sub-toggle="qq_pre_reply_reaction.channel_scope" data-laya-sub-next="${esc(nextScope)}" title="切换适用渠道：仅群聊或群聊与私聊通用" ${disabled}><span class="laya-hub-subtoggle-text">适用渠道：<b>${esc(QQ_CHANNEL_SCOPE_LABELS[ch.value] || ch.value)}</b>${ch.dirty ? " *" : ""}</span></button>`);
       }
       if (tn.available) {
         const nextNote = !tn.value;
-        parts.push(`<button type="button" class="laya-hub-subtoggle" data-laya-sub-toggle="qq_pre_reply_reaction.turn_note_enabled" data-laya-sub-next="${esc(String(nextNote))}" title="贴上情感气泡表情后，在用户尾注里顺口告知主模型（不破坏缓存）" ${disabled}>告知主模型已贴表情：<b>${tn.value ? "开启" : "关闭"}</b>${tn.dirty ? " *" : ""}</button>`);
+        parts.push(`<button type="button" class="laya-hub-subtoggle" data-laya-sub-toggle="qq_pre_reply_reaction.turn_note_enabled" data-laya-sub-next="${esc(String(nextNote))}" title="贴上情感气泡表情后，在用户尾注里顺口告知主模型（不破坏缓存）" ${disabled}><span class="laya-hub-subtoggle-text">告知主模型已贴表情：<b>${tn.value ? "开启" : "关闭"}</b>${tn.dirty ? " *" : ""}</span></button>`);
       }
       return `<div class="laya-hub-substrip" data-laya-qq-substrip="true">${parts.join("")}</div>`;
     }
@@ -3389,13 +3389,13 @@ window.CompanionLayaControlCenter = (() => {
       const modeRaw = String(poke.poke_response_mode || "independent").trim().toLowerCase();
       const modeLabel = POKE_RESPONSE_MODE_LABELS[modeRaw] || modeRaw;
       return `<div class="laya-hub-substrip" data-laya-poke-substrip="true">
-        <span class="laya-hub-subchip">响应组合模式：<b>${esc(modeLabel)}</b></span>
+        <span class="laya-hub-subchip"><span>响应组合模式：<b>${esc(modeLabel)}</b></span></span>
         <span>${renderJumpButton(spec.jump, "调整响应模式")}</span>
       </div>`;
     }
     if (spec.id === "private_debounce_semantic_mode" && entry.onnxUnavailable) {
       return `<div class="laya-hub-substrip">
-        <span class="laya-hub-subchip">本地 ONNX 目录未就绪：请在插件配置 <code>private_debounce_semantic.model_dir</code> 指定含 <code>model.onnx</code> 与 <code>tokenizer.json</code> 的目录，或直接选用「复用 Laya」。</span>
+        <p class="laya-hub-subnote" role="note" data-laya-onnx-note="true">本地 ONNX 目录未就绪：请在插件配置 <code>private_debounce_semantic.model_dir</code> 指定含 <code>model.onnx</code> 与 <code>tokenizer.json</code> 的目录，或直接选用「复用 Laya」。</p>
       </div>`;
     }
     return "";
