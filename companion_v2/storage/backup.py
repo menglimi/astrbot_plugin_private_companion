@@ -81,6 +81,7 @@ from uuid import uuid4
 from companion_v2.execution.models import TaskError, digest
 from companion_v2.foundation.outcome import Outcome
 from .management import cleanup_backups
+from .runtime import summarize_foreign_key_violations
 
 
 BACKUP_FORMAT = "companion-v2.installation-backup.v2"
@@ -458,8 +459,14 @@ def _database_details(path: Path, *, installation_id: str | None = None,
         raise BackupError("backup_snapshot_unreadable", "the snapshot database cannot be opened") from error
     try:
         connection.row_factory = sqlite3.Row
-        if [tuple(row) for row in connection.execute("PRAGMA quick_check")] != [("ok",)]:
-            raise BackupError("backup_snapshot_corrupt", "a snapshot database failed its integrity check")
+        quick = [tuple(row) for row in connection.execute("PRAGMA quick_check")]
+        if quick != [("ok",)]:
+            detail = "; ".join(str(row[0]) for row in quick[:3] if row)
+            raise BackupError(
+                "backup_snapshot_corrupt",
+                f"a snapshot database failed its integrity check ({detail})" if detail
+                else "a snapshot database failed its integrity check",
+            )
         metadata = None
         if installation_id is not None or schema_version is not None:
             metadata = _read_metadata(connection)
@@ -468,8 +475,14 @@ def _database_details(path: Path, *, installation_id: str | None = None,
             if schema_version is not None and metadata["schema_version"] != schema_version:
                 raise BackupError("backup_snapshot_schema_mismatch",
                                   "the snapshot schema revision differs from this data root")
-        if foreign_keys and connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
-            raise BackupError("backup_snapshot_broken_references", "the snapshot contains broken references")
+        if foreign_keys:
+            violations = list(connection.execute("PRAGMA foreign_key_check"))
+            if violations:
+                summary = summarize_foreign_key_violations(violations)
+                raise BackupError(
+                    "backup_snapshot_broken_references",
+                    f"the snapshot contains broken references ({summary})",
+                )
         table_count = connection.execute(
             "SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
         ).fetchone()["n"]
