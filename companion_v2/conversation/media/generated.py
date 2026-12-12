@@ -12,7 +12,7 @@ from companion_v2.identity_policy.models import AuthenticatedHostPrincipal
 from companion_v2.sharing.models import ShareMaterial, ShareMaterialKind
 from companion_v2.sources.dependencies import key, link
 from companion_v2.sources.models import AssetRecord, GovernanceState, SourceRecord
-from companion_v2.storage.image_payloads import store_image
+from companion_v2.storage.image_payloads import is_purged_marker, store_image
 
 from .models import (
     CapturedImage, ImageDescriptor, PromptImage, check_manifest, fits_budget,
@@ -308,7 +308,7 @@ class GeneratedImages:
                     continue
                 reference = self.reference(row, context)
                 payload_rows = self.runtime.read_all(
-                    """SELECT p.position FROM conversation_image_payloads p
+                    """SELECT p.position, p.content FROM conversation_image_payloads p
                        JOIN sources ps
                          ON ps.source_id = p.parent_id
                         AND ps.lineage_id = p.parent_lineage
@@ -328,6 +328,8 @@ class GeneratedImages:
                     key(reference),
                 )
                 for payload_row in payload_rows:
+                    if is_purged_marker(payload_row["content"]):
+                        continue
                     image_id = f"generated-image:{row['invocation_id']}:{payload_row['position']}"
                     if image_id not in hidden:
                         seen_ids.add(image_id)
