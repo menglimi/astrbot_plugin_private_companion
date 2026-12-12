@@ -605,3 +605,49 @@ def semantic_debounce_status(config, *, data_root=None, onnx_classifier=None, co
         "onnx": _onnx_readiness(config, onnx_classifier=onnx_classifier),
         "laya": _laya_readiness(data_root, context=context),
     }
+
+
+def apply_semantic_debounce_options(manager, options) -> bool:
+    """Apply saved ``private_debounce_semantic`` knobs to a live, cached debounce manager.
+
+    The plugin builds its private debounce manager once; both the Laya and ONNX
+    classifiers snapshot ``maximum_wait_ms`` / ``threshold`` / ``inference_timeout_ms``
+    at construction. This updates those snapshots in place (keeping pending turns and
+    the loaded ONNX model) so Dashboard saves apply from the next input. Invalid values
+    are ignored per field; returns whether anything changed.
+    """
+    raw = options if isinstance(options, dict) else {}
+
+    def _number(key, low, high, *, open_low=False):
+        value = raw.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        value = float(value)
+        if value != value or value in (float("inf"), float("-inf")):
+            return None
+        if (value <= low if open_low else value < low) or value > high:
+            return None
+        return value
+
+    wait_ms = _number("maximum_wait_ms", 10, 120000)
+    threshold = _number("threshold", 0.0, 1.0, open_low=True)
+    timeout_ms = _number("inference_timeout_ms", 10, 10000)
+    changed = False
+    laya = getattr(manager, "laya_semantic", None)
+    if isinstance(laya, LayaTurnCompleteness) and wait_ms is not None:
+        laya.wait_seconds = min(120.0, max(0.01, wait_ms / 1000.0))
+        laya.unfinished_extension_seconds = min(laya.wait_seconds, max(0.01, LAYA_UNFINISHED_EXTENSION_SECONDS))
+        laya.uncertain_extension_seconds = min(laya.wait_seconds, max(0.01, LAYA_UNCERTAIN_EXTENSION_SECONDS))
+        changed = True
+    local = getattr(manager, "semantic", None)
+    if isinstance(local, LocalCompleteness):
+        if wait_ms is not None:
+            local.wait_seconds = wait_ms / 1000.0
+            changed = True
+        if threshold is not None:
+            local.threshold = threshold
+            changed = True
+        if timeout_ms is not None:
+            local.timeout = timeout_ms / 1000.0
+            changed = True
+    return changed

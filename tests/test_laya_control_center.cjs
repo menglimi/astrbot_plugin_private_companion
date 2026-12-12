@@ -418,9 +418,9 @@ test("1-click presets open confirmation modal with exact per-layer summary and f
   });
   await drain();
 
-  // Initial state matches rules_only across all 11 available legacy switches (12 total slots incl. private_reply_decision_enabled)
+  // Initial state matches rules_only across all 11 available legacy switches (17 total slots incl. group cadence/sticker + V2 switches)
   assert.match(h.root.innerHTML, /data-laya-preset="rules_only"/);
-  assert.match(h.root.innerHTML, /本页可控：<b>11 \/ 12 项<\/b>/);
+  assert.match(h.root.innerHTML, /本页可控：<b>11 \/ 17 项<\/b>/);
   assert.match(h.root.innerHTML, /单次意图汇总加速/);
   assert.match(h.root.innerHTML, /QQ 消息气泡贴回应（回复前）/);
   assert.match(h.root.innerHTML, /全局与角色默认（推荐）/);
@@ -624,6 +624,14 @@ test("readiness truth checks eliminate fake green badges, flag disabled parents,
 
   // Unavailable ONNX guard blocks selecting onnx
   assert.match(h.root.innerHTML, /data-laya-hub-unready="onnx"/);
+  // Screenshot 5 regression: the ONNX prose notice (with 3 inline <code>) must render as a block-flow
+  // .laya-hub-subnote, never inside the inline-flex .laya-hub-subchip that crushed CJK runs to 1-char columns.
+  assert.match(
+    h.root.innerHTML,
+    /<p class="laya-hub-subnote" role="note" data-laya-onnx-note="true">本地 ONNX 目录未就绪：请在插件配置 <code>private_debounce_semantic\.model_dir<\/code> 指定含 <code>model\.onnx<\/code> 与 <code>tokenizer\.json<\/code> 的目录/,
+  );
+  assert.doesNotMatch(h.root.innerHTML, /class="laya-hub-subchip"[^>]*>[^<]*本地 ONNX/);
+  assert.doesNotMatch(h.root.innerHTML, /class="laya-hub-subchip[^"]*"[^>]*>(?:(?!<\/span>)[\s\S])*<code>/, "subchip must never host prose with <code>");
   h.root.click("[data-laya-hub-switch]", {
     layaHubSwitch: "private_debounce_semantic_mode",
     layaHubValue: "onnx",
@@ -736,13 +744,46 @@ test("1-click 试测一句话 sandbox drawer sends zero-side-effect dry-run, ren
   legacy.hub.unmount();
 });
 
+test("prose notices use block-flow .laya-hub-subnote with inline <code> pills; short chips/toggles can wrap without crushing text", () => {
+  const hubCss = readPage("laya-control-center.css");
+  const hubJs = readPage("laya-control-center.js");
+  const rule = selector => {
+    const m = hubCss.match(new RegExp(`(?:^|\\n)${selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\{([^}]*)\\}`));
+    assert.ok(m, `missing CSS rule ${selector}`);
+    return m[1];
+  };
+  const note = rule(".laya-hub-subnote");
+  assert.match(note, /(?:^|;)display:block(?:;|$)/);
+  assert.doesNotMatch(note, /display:(?:inline-)?flex/);
+  assert.match(note, /flex:1 1 100%/, "subnote must take a full substrip line instead of shrinking beside siblings");
+  assert.match(note, /min-width:0/);
+  assert.match(note, /line-height:1\.65/);
+  assert.match(note, /overflow-wrap:anywhere/);
+  const code = rule(".laya-hub-subnote code");
+  assert.match(code, /(?:^|;)display:inline(?:;|$)/);
+  assert.match(code, /padding:1px var\(--sp-1\)/);
+  assert.match(code, /border-radius:var\(--r-micro\)/);
+  assert.match(code, /word-break:break-all/);
+  assert.match(code, /box-decoration-break:clone/);
+  for (const sel of [".laya-hub-subchip", ".laya-hub-subtoggle"]) {
+    const body = rule(sel);
+    assert.match(body, /flex-wrap:wrap/, `${sel} must wrap`);
+    assert.match(body, /min-width:0/, `${sel} must allow shrink`);
+    assert.match(body, /max-width:100%/, `${sel} must stay inside the substrip`);
+  }
+  // No prose + <code> mix inside an inline-flex chip anywhere in the template source.
+  assert.doesNotMatch(hubJs, /class="laya-hub-sub(?:chip|toggle)[^"]*"[^>]*>(?:(?!<\/(?:span|button)>)[\s\S])*<code>/);
+  assert.match(hubJs, /class="laya-hub-subtoggle-text">适用渠道：<b>/);
+  assert.match(hubJs, /class="laya-hub-subtoggle-text">告知主模型已贴表情：<b>/);
+});
+
 test("sticky dirty bar CSS, desktop PiP collapse toggle with localStorage persistence, and all 4 deep-link fixes work cleanly", async () => {
   const hubCss = readPage("laya-control-center.css");
   const shellCss = readPage("shell.css");
   const indexHtml = readPage("index.html");
 
-  // 1) Sticky dirty bar + safe bottom clearance (z-index 14 < stage-region z-index 15, avoiding collapsed & expanded PiP)
-  assert.match(hubCss, /\.laya-hub-dirty-bar\{[^}]*position:sticky;[^}]*bottom:var\(--sp-3\);[^}]*z-index:14/);
+  // 1) Sticky dirty bar + safe bottom clearance (z-index 20 > stage-region z-index 15 so PiP never covers save bar)
+  assert.match(hubCss, /\.laya-hub-dirty-bar\{[^}]*position:sticky;[^}]*bottom:var\(--sp-3\);[^}]*z-index:20/);
   assert.match(hubCss, /\.laya-hub-row\{[^}]*scroll-margin-bottom:calc\(var\(--shell-pip-avoid-h/);
   assert.match(shellCss, /body:not\(\.room-editing\) #homeShell\[data-away="true"\] \.stage-role-card-collapse\s*\{/);
   assert.match(indexHtml, /data-role-card-collapse[^>]*title="贴边收起"/);
@@ -1109,7 +1150,7 @@ test("graceful partial-key handling when optional keys are absent and in group s
   h.hub.mount(h.root, { scopeKind: "group", harassmentApi: "" });
   await drain();
 
-  assert.match(h.root.innerHTML, /本页可控：<b>3 \/ 12 项<\/b>/);
+  assert.match(h.root.innerHTML, /本页可控：<b>3 \/ 17 项<\/b>/);
   assert.match(h.root.innerHTML, /仅私聊窗口生效/);
   assert.match(h.root.innerHTML, /当前后端未启用此模块开关/);
 
@@ -1134,23 +1175,45 @@ test("graceful partial-key handling when optional keys are absent and in group s
   h.hub.unmount();
 });
 
-test("auto-piggyback 10 gates reflect live Laya + parent feature + multimodal backend status", () => {
+test("auto-piggyback 13 gates reflect live Laya + parent feature + multimodal + DSH + MC status", () => {
   const h = createHubHarness();
   const { buildAutoGatesState } = h.hub._helpers;
 
   const active = buildAutoGatesState({
-    laya: { phase: "ready", data: { enabled: true, mode: "gemini_decision", endpoint_configured: true, supports_multimodal: true } },
-    reply: { phase: "ready", settings: { private_closing_guard_enabled: true } },
+    laya: {
+      phase: "ready",
+      data: {
+        enabled: true,
+        mode: "gemini_decision",
+        endpoint_configured: true,
+        supports_multimodal: true,
+        memory_companion_laya: { detected: true, recall_gate_mode: "auto", write_gate_engine: "auto_jev" },
+      },
+    },
+    reply: { phase: "ready", settings: { private_closing_guard_enabled: true, group_talk_value: 0.35, group_wakeup_enabled: true } },
+    hostOptions: { phase: "ready", laya_runtime: { post_reply_sticker_enabled: true } },
+    dshTasks: { phase: "ready", enabled: true },
     groupParticipation: { phase: "ready", settings: { enable_group_repeat_follow: true } },
     imageReview: { phase: "ready", settings: { enable_group_nsfw_private_fallback: true } },
     proactive: { phase: "ready", settings: { enabled: true, enable_llm_proactive_persona_judge: true } },
   });
-  assert.equal(active.length, 10);
-  assert.ok(active.every(item => item.state === "active"), `Expected all 10 gates active: ${JSON.stringify(active)}`);
+  assert.equal(active.length, 13);
+  assert.ok(active.every(item => item.state === "active"), `Expected all 13 gates active: ${JSON.stringify(active)}`);
 
   const nonMm = buildAutoGatesState({
-    laya: { phase: "ready", data: { enabled: true, mode: "remote", endpoint_configured: true, supports_multimodal: false } },
-    reply: { phase: "ready", settings: { private_closing_guard_enabled: false } },
+    laya: {
+      phase: "ready",
+      data: {
+        enabled: true,
+        mode: "remote",
+        endpoint_configured: true,
+        supports_multimodal: false,
+        memory_companion_laya: { detected: false },
+      },
+    },
+    reply: { phase: "ready", settings: { private_closing_guard_enabled: false, group_talk_value: 0 } },
+    hostOptions: { phase: "ready", laya_runtime: { post_reply_sticker_enabled: false } },
+    dshTasks: { phase: "ready", enabled: false },
     groupParticipation: { phase: "ready", settings: { enable_group_repeat_follow: false } },
     imageReview: { phase: "ready", settings: { enable_group_nsfw_private_fallback: true } },
     proactive: { phase: "ready", settings: { enabled: true, enable_llm_proactive_persona_judge: false } },
@@ -1160,12 +1223,15 @@ test("auto-piggyback 10 gates reflect live Laya + parent feature + multimodal ba
   assert.equal(byId.role_intervention.state, "active");
   assert.equal(byId.conversation.state, "active");
   assert.equal(byId.expression_style_preseal.state, "active");
-  assert.equal(byId.dsh_completion.state, "active");
+  assert.equal(byId.dsh_completion.state, "parent_off");
   assert.equal(byId.external_plugin.state, "active");
   assert.equal(byId.private_closing.state, "parent_off");
   assert.equal(byId.group_repeat.state, "parent_off");
   assert.equal(byId.image_review_gate.state, "parent_off");
   assert.equal(byId.proactive_judge_prescreen.state, "parent_off");
+  assert.equal(byId.group_view_rhythm.state, "parent_off");
+  assert.equal(byId.post_reply_sticker_guard.state, "parent_off");
+  assert.equal(byId.memory_companion_gates.state, "off");
 });
 
 test("search engine routes laya / jev / 控制中心 / 决策中心 / 统一配置 / picker_mode directly to 决策 → Laya 控制中心", () => {
