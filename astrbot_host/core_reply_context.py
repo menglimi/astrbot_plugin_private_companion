@@ -1517,6 +1517,54 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
 
         optional("group_memory", group_memory)
 
+        def group_slang_matches():
+            semantics = getattr(getattr(application, "tools", None), "semantic", None)
+            slang_owner = getattr(semantics, "slang", None)
+            match_fn = getattr(slang_owner, "match_context", None)
+            if not callable(match_fn):
+                return ""
+            candidate_texts = []
+            current_text = (
+                getattr(native_input, "group_message_text", None)
+                or getattr(native_input, "text", None)
+                or ""
+            )
+            if isinstance(current_text, str) and current_text.strip():
+                candidate_texts.append(("current_input", current_text))
+            if isinstance(group_trigger, Mapping):
+                for key in ("peer_texts", "recent_texts"):
+                    raw_recent = group_trigger.get(key)
+                    if isinstance(raw_recent, (list, tuple)):
+                        for entry in raw_recent[-4:]:
+                            if isinstance(entry, str) and entry.strip():
+                                candidate_texts.append(("recent_group_member", entry))
+            if not candidate_texts:
+                return ""
+            matched = match_fn(context, candidate_texts, limit=5)
+            if not matched:
+                return ""
+            items = tuple(
+                {
+                    "kind": "group_slang_match",
+                    "content": {
+                        "term": entry["term"],
+                        "meaning": entry["meaning"],
+                        **({"usage": entry["usage"]} if entry.get("usage") else {}),
+                    },
+                }
+                for entry in matched[:5]
+                if isinstance(entry, Mapping) and entry.get("term") and entry.get("meaning")
+            )
+            if not items:
+                return ""
+            return _MaterialSection(
+                "本群黑话自动命中参考",
+                "本群常见梗与熟词参考：听懂即可，只在顺口时自然化用，不必生硬解释或每轮硬套。",
+                items,
+            )
+
+        optional("group_slang_matches", group_slang_matches)
+
         def group_public_reading():
             owner = getattr(messages, "life_context", None)
             if owner is None or not hasattr(owner, "public_reading_contributions"):

@@ -339,7 +339,7 @@ class CoreGroupConsumerTests(GroupFixture, unittest.IsolatedAsyncioTestCase):
         semantic = self.app.tools.semantic
         cfg = semantic.store.settings()
         semantic.store.configure({"enabled": True, "slang_enabled": True, "slang_learning": True,
-            "slang_web_search_enabled": False}, cfg["revision"])
+            "slang_web_search_enabled": False, "slang_contrast_filter_enabled": False}, cfg["revision"])
         entered, release = asyncio.Event(), asyncio.Event()
         prompts = []
 
