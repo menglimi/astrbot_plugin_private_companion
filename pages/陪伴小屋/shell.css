@@ -1092,7 +1092,12 @@ body:not(.room-editing) #homeShell[data-away="true"] .stage-region {
   visibility: visible;
   pointer-events: auto;
   opacity: .96;
-  transition: opacity var(--dur-fast, .16s ease);
+  transition: opacity var(--dur-fast, .16s ease), transform var(--dur-fast, .16s ease);
+}
+@media (min-width: 761px) {
+  body:not(.room-editing) #homeShell[data-away="true"]:has(.laya-hub-dirty-bar:not([hidden]), [data-sticky-action-bar]:not([hidden])) .stage-region:not([data-role-card-docked="true"]):not([data-role-card-dragging="true"]) {
+    transform: translateY(calc(-1 * var(--shell-dirty-bar-avoid-h, 72px)));
+  }
 }
 body:not(.room-editing) #homeShell[data-away="true"] .stage-region .room-stage {
   height: min(var(--shell-pip-card-h), var(--role-card-max-height, 100dvh));

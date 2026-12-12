@@ -38,11 +38,25 @@ const initial = {
   diary:'下午的阳光落在书页上，刚好照亮了那句读了两遍的话。\n\n我把杯子挪到窗边，继续读了几页。没有急着读完，喜欢的句子就留在便签里。\n\n晚一些想出去走走。也许会路过那家还没进去过的小书店。',
   activityPaused:false,
 };
+function safeStorageArea(name){
+  try{
+    if(name==='localStorage'){
+      if(typeof localStorage!=='undefined')return localStorage;
+    }else if(name==='sessionStorage'){
+      if(typeof sessionStorage!=='undefined')return sessionStorage;
+    }
+    if(typeof window!=='undefined'&&window&&window[name])return window[name];
+    return typeof globalThis!=='undefined'?globalThis[name]??null:null;
+  }catch{return null;}
+}
 function safeLocalGet(key){
-  try{const store=typeof localStorage!=='undefined'?localStorage:window.localStorage;return store&&typeof store.getItem==='function'?store.getItem(key):null;}catch{return null;}
+  try{const store=safeStorageArea('localStorage');return store&&typeof store.getItem==='function'?store.getItem(key):null;}catch{return null;}
 }
 function safeLocalSet(key,value){
-  try{const store=typeof localStorage!=='undefined'?localStorage:window.localStorage;if(!store||typeof store.setItem!=='function')return false;store.setItem(key,String(value));return true;}catch{return false;}
+  try{const store=safeStorageArea('localStorage');if(!store||typeof store.setItem!=='function')return false;store.setItem(key,String(value));return true;}catch{return false;}
+}
+function safeLocalRemove(key){
+  try{const store=safeStorageArea('localStorage');if(!store||typeof store.removeItem!=='function')return false;store.removeItem(key);return true;}catch{return false;}
 }
 let state = structuredClone(initial);
 try {
@@ -276,7 +290,7 @@ window.CompanionDisplayPreferences={
       if(next)rootEl.dataset.performanceMode='lite';
       else delete rootEl.dataset.performanceMode;
     }
-    try{localStorage.setItem('companion-v2-lite-room-3d',next?'1':'0');}catch{}
+    safeLocalSet('companion-v2-lite-room-3d',next?'1':'0');
     updateAppearance();
     if(changed){
       if(next){
@@ -5196,7 +5210,7 @@ function renderOutputOriginal(){
         </div>
       </section>
     </div>
-    <div id="outputVisualSaveDock" class="output-floating-dock" role="region" aria-label="未保存修改" hidden></div>
+    <div id="outputVisualSaveDock" class="output-floating-dock" data-sticky-action-bar role="region" aria-label="未保存修改" hidden></div>
   </div>`;
 }
 
@@ -5249,6 +5263,7 @@ function activateOutputTab(id,{focus=false,scroll=false}={}){
     page.querySelector('.output-config-tabs').hidden=false;
   }
   if(id==='creation')window.CompanionOutputPage?.showWorks?.();
+  else window.CompanionOutputPage?.hideWorks?.();
   if(focus)target.focus();
   if(scroll){
     const reduced=state.reduceMotion||window.matchMedia('(prefers-reduced-motion: reduce)').matches
@@ -7904,8 +7919,7 @@ function getAvailableSearchQuickActions(){
 }
 function readSearchRecent(){
   try{
-    if(typeof localStorage==='undefined'||typeof localStorage.getItem!=='function')return [];
-    const raw=localStorage.getItem(SEARCH_RECENT_STORAGE_KEY);
+    const raw=safeLocalGet(SEARCH_RECENT_STORAGE_KEY);
     if(!raw)return [];
     const parsed=JSON.parse(raw);
     if(!Array.isArray(parsed))return [];
@@ -7913,10 +7927,7 @@ function readSearchRecent(){
   }catch{return [];}
 }
 function writeSearchRecent(list){
-  try{
-    if(typeof localStorage==='undefined'||typeof localStorage.setItem!=='function')return;
-    localStorage.setItem(SEARCH_RECENT_STORAGE_KEY,JSON.stringify(list.slice(0,SEARCH_RECENT_MAX)));
-  }catch{}
+  safeLocalSet(SEARCH_RECENT_STORAGE_KEY,JSON.stringify(list.slice(0,SEARCH_RECENT_MAX)));
 }
 function recordSearchRecent(result){
   if(!result||!result.kind)return;
@@ -7936,9 +7947,7 @@ function recordSearchRecent(result){
   writeSearchRecent(next);
 }
 function clearSearchRecent(){
-  try{
-    if(typeof localStorage!=='undefined'&&typeof localStorage.removeItem==='function')localStorage.removeItem(SEARCH_RECENT_STORAGE_KEY);
-  }catch{}
+  safeLocalRemove(SEARCH_RECENT_STORAGE_KEY);
 }
 function resolveSearchRecentResults(){
   const saved=readSearchRecent();
