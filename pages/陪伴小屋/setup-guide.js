@@ -1196,6 +1196,60 @@ window.CompanionSetup = (() => {
     </section>`;
   }
 
+  function normalizedDataWarnings() {
+    if (Array.isArray(state?.data_warnings)) {
+      return state.data_warnings
+        .filter(item => item && typeof item === "object" && typeof item.message === "string" && item.message.trim())
+        .map(item => ({
+          code: String(item.code || ""),
+          step: String(item.step || ""),
+          message: item.message.trim(),
+        }));
+    }
+    const profiles = state?.profile_summary;
+    const fallback = [];
+    if (profiles?.role_profile_saved === false) {
+      fallback.push({
+        code: "role_profile_empty",
+        step: "knowledge",
+        message: "角色档案为空，建议补充基本人设资料。",
+      });
+    }
+    if (profiles?.relationship_profile_saved === false) {
+      fallback.push({
+        code: "relationship_profile_empty",
+        step: "relationships",
+        message: "关系档案为空，建议补充对主人的称呼与相处说明。",
+      });
+    }
+    return fallback;
+  }
+
+  function warningActionLabel(item) {
+    if (item.code === "role_profile_empty" || item.step === "knowledge") return "去补充角色档案";
+    if (item.code === "relationship_profile_empty" || item.step === "relationships") return "去补充关系档案";
+    return item.step ? "前往补充" : "";
+  }
+
+  function renderDataWarningsBanner() {
+    const warnings = normalizedDataWarnings();
+    if (!warnings.length) return "";
+    return `<aside class="setup-data-warnings" data-setup-data-warnings role="status" aria-live="polite" aria-label="基础资料补充提醒">
+      <div class="setup-data-warnings-head">
+        <strong>还有 ${warnings.length} 项基础资料待补充</strong>
+        <span>不影响正常聊天，补齐后角色记忆与称呼会更贴合你。</span>
+      </div>
+      <ul class="setup-data-warnings-list">${warnings.map(item => {
+        const label = warningActionLabel(item);
+        const jumpKey = item.code || item.step;
+        return `<li class="setup-data-warning-item" data-warning-code="${escape(item.code)}">
+          <span>${escape(item.message)}</span>
+          ${label && jumpKey ? `<button type="button" class="button small" data-setup-warning-jump="${escape(jumpKey)}" data-setup-warning-step="${escape(item.step)}">${escape(label)}</button>` : ""}
+        </li>`;
+      }).join("")}</ul>
+    </aside>`;
+  }
+
   /* 开始使用 = 植物系清雅欢迎卡 + 双列 Bento 就绪体检 + 常用设置导览。 */
   function renderStartGuide() {
     const items = ADVANCED_BLOCKS.map((item, index) => `<li class="setup-guide-item">
@@ -1207,10 +1261,6 @@ window.CompanionSetup = (() => {
     const mcCard = mcInfo && ["missing", "disabled", "bridge_disabled"].includes(mcInfo.state)
       ? memoryCompanionCardMarkup("setup-ready")
       : "";
-    const profiles = state.profile_summary;
-    const profileNotes = [];
-    if (profiles?.role_profile_saved === false) profileNotes.push("角色档案为空，可在「人物与资料」补充她的基本设定。");
-    if (profiles?.relationship_profile_saved === false) profileNotes.push("关系档案为空，可在「人物与资料」补充她对你的称呼和相处说明。");
     const accepting = Boolean(state?.host?.accepting);
     return `<div class="setup-shell setup-complete-shell setup-guide-shell">
       <header class="setup-header setup-hero-card">
@@ -1242,7 +1292,7 @@ window.CompanionSetup = (() => {
       ${window.CompanionExperiencePresets?.renderCard({variant:"hero", surface:"setup"}) || ""}
       ${upgradeCard()}
       ${mcCard}
-      ${profileNotes.length ? `<ul class="setup-profile-notes" aria-label="档案提醒">${profileNotes.map(note => `<li>${escape(note)}</li>`).join("")}</ul>` : ""}
+      ${renderDataWarningsBanner()}
       ${healthChecklistMarkup()}
       ${noticeMarkup()}
       <ol class="setup-guide-list" aria-label="配置引导">${items}</ol>
@@ -1936,6 +1986,24 @@ window.CompanionSetup = (() => {
     }
     if (busy) return;
     if (window.CompanionExperiencePresets?.handleActionClick(event)) return;
+    const warningJump = event.target.closest?.("[data-setup-warning-jump]");
+    if (warningJump) {
+      const code = warningJump.dataset.setupWarningJump || "";
+      const step = warningJump.dataset.setupWarningStep || "";
+      if (state?.ready && !wizardReopened) {
+        if (code === "role_profile_empty" || step === "knowledge") {
+          if (typeof window.navigate === "function") { void window.navigate("manage", "governance", "profile"); return; }
+        }
+        if (code === "relationship_profile_empty" || step === "relationships") {
+          if (typeof window.navigate === "function") { void window.navigate("manage", "governance", "relationship"); return; }
+        }
+      }
+      if (step && ORDER.includes(step)) {
+        if (state?.ready && !wizardReopened) wizardReopened = true;
+        void jumpToStep(step);
+      }
+      return;
+    }
     const gotoStepButton = event.target.closest?.("[data-setup-goto-step]");
     if (gotoStepButton) {
       const targetStep = gotoStepButton.dataset.setupGotoStep;

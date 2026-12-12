@@ -322,16 +322,21 @@ function navigationButton([next,tab,icon,label]){
 function isSimplePrivateView(){
   return product.viewMode?.()==='simple_private';
 }
+function keepsGroupInSimplePrivate(){
+  return product.simplePrivateShowGroup?.()===true;
+}
 function navigationGroups(){
   const groups=[];
-  const rail=window.CompanionShell?.railGroups?.({simplePrivate:isSimplePrivateView(),...railLayoutParams()})||[];
+  const simplePrivate=isSimplePrivateView();
+  const simplePrivateShowGroup=keepsGroupInSimplePrivate();
+  const rail=window.CompanionShell?.railGroups?.({simplePrivate,simplePrivateShowGroup,...railLayoutParams()})||[];
   for(const [title,items] of rail){
     groups.push([title,items.map(item=>item.view
       ?['life',item.id,item.icon,item.label]
       :['manage',item.id,item.icon,item.label])]);
   }
   const directoryLinks=[['manage','identity-people','users-round','用户']];
-  if(!isSimplePrivateView())directoryLinks.push(['manage','identity-groups','messages-square','群聊']);
+  if(!simplePrivate||simplePrivateShowGroup)directoryLinks.push(['manage','identity-groups','messages-square','群聊']);
   groups.push(['人物与群聊',directoryLinks]);
   return groups;
 }
@@ -2244,13 +2249,14 @@ function renderShellNavigation(){
   const nav=$('#shellNav');
   if(nav){
     const simplePrivate=isSimplePrivateView();
+    const simplePrivateShowGroup=keepsGroupInSimplePrivate();
     const viewMode=simplePrivate?'simple_private':'full';
     /* 重建缓存键必须带上布局（隐藏项 + 顺序）：
        只认 viewMode 的话，用户在「外观与设置」里改了导航，左栏不会跟着变。 */
-    const railKey=viewMode+'|'+JSON.stringify(railLayoutParams());
+    const railKey=viewMode+'|'+String(simplePrivateShowGroup)+'|'+JSON.stringify(railLayoutParams());
     /* 导航保留同一批按钮，切页时只更新选中态，键盘焦点与悬停不被重绘抹掉。 */
     if(!nav.querySelector('[data-shell-section]')||nav.dataset.railKey!==railKey){
-      nav.innerHTML=shell?.railHTML({simplePrivate,...railLayoutParams()})||'';
+      nav.innerHTML=shell?.railHTML({simplePrivate,simplePrivateShowGroup,...railLayoutParams()})||'';
       nav.dataset.railKey=railKey;
       nav.dataset.viewMode=viewMode;
       delete nav.dataset.selectionKey;
@@ -7883,6 +7889,11 @@ function isCollapsedBySimplePrivate(tab){
     const prod=typeof product!=='undefined'?product:window.CompanionProduct;
     const simple=typeof isSimplePrivateView==='function'?isSimplePrivateView():(prod?.viewMode?.()==='simple_private');
     if(!simple)return false;
+    const keepGroup=typeof keepsGroupInSimplePrivate==='function'
+      ?keepsGroupInSimplePrivate()
+      :(prod?.simplePrivateShowGroup?.()===true);
+    const groupSections=window.CompanionShell?.SIMPLE_PRIVATE_GROUP_SECTIONS||['decision','identity-groups'];
+    if(keepGroup&&groupSections.includes(tab))return false;
     const hiddenList=window.CompanionShell?.SIMPLE_PRIVATE_HIDDEN_SECTIONS||[];
     return hiddenList.includes(tab)||tab==='identity-groups';
   }catch{return false;}
