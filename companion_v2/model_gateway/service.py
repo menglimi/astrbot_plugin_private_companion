@@ -514,7 +514,18 @@ class LocalModelGateway:
             return request
         # Check the captured AstrBot persona even when the model sees the self page.
         guard = request.role_guard_instruction if request.role_guard_instruction is not None else request.role_instruction
-        return replace(request, role_instruction=reference, role_guard_instruction=guard)
+        updated_shared_prefix = request.shared_system_prefix
+        if updated_shared_prefix is not None and request.output_format not in ("proactive_contact", "proactive_plan"):
+            from companion_v2.role_work.background_prefix import build_background_zone_a
+            bundle, _suffix = build_background_zone_a(request.role_binding, reference)
+            if bundle is not None and bundle.rendered_system_text:
+                updated_shared_prefix = bundle.rendered_system_text
+        return replace(
+            request,
+            role_instruction=reference,
+            role_guard_instruction=guard,
+            shared_system_prefix=updated_shared_prefix,
+        )
 
     def estimate(self, run: TaskRun, request: PromptRequest):
         """Read-only: would this request fit the route it would be dispatched on?
@@ -804,6 +815,7 @@ class LocalModelGateway:
                 )
         configured_timeout = plan.audit["timeout_seconds"] if timeout_seconds is None else timeout_seconds
         effective_reasoning_policy = plan.audit.get("reasoning_policy", envelope.reasoning_policy)
+        effective_streaming_policy = plan.audit.get("streaming_policy", "inherit")
         remaining_probes = set(probed_providers)
         try:
             for attempt_idx, (provider_position, provider) in enumerate(ordered_providers):
@@ -821,16 +833,22 @@ class LocalModelGateway:
                             provider_timeout = min(provider_timeout, remaining - BACKGROUND_FALLBACK_RESERVE_SECONDS)
                         elif remaining > 2 * BACKGROUND_FALLBACK_MIN_SECONDS:
                             provider_timeout = min(provider_timeout, remaining - BACKGROUND_FALLBACK_MIN_SECONDS - 1)
+                if is_background and effective_streaming_policy == "off":
+                    resolved_keepalive = False
+                elif is_background and effective_streaming_policy == "on":
+                    resolved_keepalive = True
+                else:
+                    resolved_keepalive = (
+                        True if (is_background and envelope.keepalive_streaming is None
+                                 and envelope.original.streaming is None)
+                        else envelope.keepalive_streaming
+                    )
                 provider_envelope = replace(envelope,
                     model_override=envelope.model_override if provider_position == 0 else "",
                     provider_capabilities=provider.capabilities,
                     image_history_budget=self.image_history_budget,
                     provider_timeout_seconds=float(provider_timeout),
-                    keepalive_streaming=(
-                        True if (is_background and envelope.keepalive_streaming is None
-                                 and envelope.original.streaming is None)
-                        else envelope.keepalive_streaming
-                    ),
+                    keepalive_streaming=resolved_keepalive,
                     reasoning_policy=effective_reasoning_policy)
                 position = round_no * plan.provider_slot_stride + provider_position
                 logger.debug("[CompanionV2][开发者追踪] 模型网关回合开始 task=%s round=%d provider=%s position=%d output_format=%s",

@@ -176,6 +176,11 @@ def _unsupported_media(messages):
     return tuple(sorted(found))
 
 
+def _is_empty_model_output_error(error) -> bool:
+    """Return True when *error* is an AstrBot/SDK ``EmptyModelOutputError``."""
+    return "EmptyModelOutputError" in {item.__name__ for item in type(error).__mro__}
+
+
 def _responses_failure(error):
     """Classify the host Responses parser's fixed exceptions without importing AstrBot.
 
@@ -184,7 +189,7 @@ def _responses_failure(error):
     content-filter rejection. These are response-stage failures, never transport
     failures; a content filter is a refusal with its own fallback semantics.
     """
-    if "EmptyModelOutputError" in {item.__name__ for item in type(error).__mro__}:
+    if _is_empty_model_output_error(error):
         return ModelFailure.NATIVE_PARSE
     if type(error).__name__ == "RuntimeError":
         message = str(error)
@@ -1096,10 +1101,14 @@ class AstrBotTextProvider:
             native.provider_config = deepcopy(self.config)
             has_orig_anth_thinking = self.is_anthropic and hasattr(native, "thinking_config")
             orig_anth_thinking = deepcopy(getattr(native, "thinking_config", None)) if has_orig_anth_thinking else None
-            streaming = self.streaming if envelope.original.streaming is None else envelope.original.streaming
-            if not streaming and envelope.original.streaming is None and envelope.keepalive_streaming is True:
-                if self._can_stream_native(native):
-                    streaming = True
+            if envelope.original.streaming is not None:
+                streaming = envelope.original.streaming
+            elif envelope.keepalive_streaming is False and envelope.original.output_format != "conversation":
+                streaming = False
+            elif envelope.keepalive_streaming is True and not self.streaming:
+                streaming = self._can_stream_native(native)
+            else:
+                streaming = self.streaming
 
             def _build_incremental_prefix_handler():
                 if not (envelope.on_reply_prefix is not None
@@ -1141,6 +1150,21 @@ class AstrBotTextProvider:
                             raise
                         logger.info("[CompanionV2] Compat 模型不支持流式接口，自动回退非流式 provider=%s",
                                     self.provider_id)
+                        native_stream = None
+                        response = await native.text_chat(prompt=None,
+                            contexts=deepcopy(wire.messages),
+                            model=compat_model,
+                            request_max_retries=1)
+                    except Exception as error:
+                        if (not _is_empty_model_output_error(error)
+                                or native_stream.visible_chars > 0
+                                or native_stream.on_content_called):
+                            raise
+                        logger.warning(
+                            "[CompanionV2] Compat 流式触发 EmptyModelOutputError（零可见输出），执行单次非流式重试 "
+                            "provider=%s output_format=%s",
+                            self.provider_id, wire.output_format,
+                        )
                         native_stream = None
                         response = await native.text_chat(prompt=None,
                             contexts=deepcopy(wire.messages),
@@ -1440,11 +1464,40 @@ class AstrBotTextProvider:
         try:
             reasoning_downgraded = False
             format_downgraded_retry = False
+            empty_stream_nonstream_retried = False
             while True:
                 try:
                     response = await dispatch_once()
                     break
                 except Exception as error:
+                    is_empty_stream_error = _is_empty_model_output_error(error)
+                    stream_visible_sent = bool(
+                        (transcript is not None and (
+                            transcript.visible_chars > 0
+                            or transcript.on_content_called
+                            or bool(transcript.calls)
+                        ))
+                        or (native_stream is not None and (
+                            native_stream.visible_chars > 0
+                            or native_stream.on_content_called
+                        ))
+                    )
+                    if (is_empty_stream_error
+                            and not empty_stream_nonstream_retried
+                            and not stream_visible_sent
+                            and (transcript is not None or native_stream is not None)):
+                        logger.warning(
+                            "[CompanionV2] 流式请求触发 EmptyModelOutputError（零可见输出），执行单次非流式重试 "
+                            "provider=%s kind=%s output_format=%s",
+                            self.provider_id, self.kind, wire.output_format,
+                        )
+                        empty_stream_nonstream_retried = True
+                        transcript = None
+                        native_stream = None
+                        if base_client is not None:
+                            native.client = base_client
+                        observed.clear()
+                        continue
                     stream_active = bool(
                         (transcript is not None and (transcript.stream is not None or transcript.chunks > 0))
                         or (native_stream is not None and native_stream.emitted)
@@ -1569,7 +1622,11 @@ class AstrBotTextProvider:
             raw = (transcript.usage_receipt if transcript is not None and transcript.usage_receipt
                    else native_stream.usage_receipt if native_stream is not None and native_stream.usage_receipt
                    else (observed[-1] if observed else None))
-            native_failure = _responses_failure(error) if self.kind == "openai_responses" else None
+            native_failure = (
+                _responses_failure(error)
+                if self.kind == "openai_responses"
+                else (ModelFailure.NATIVE_PARSE if _is_empty_model_output_error(error) else None)
+            )
             if native_failure is ModelFailure.REFUSAL:
                 try:
                     self._current()

@@ -132,6 +132,13 @@ def request_for(job, entries, *, parent=None, dream=None, dream_fragments=(), st
         output_format = "journal"
     instruction = "\n".join(rule.strip() for rule in rules if rule)
     user_instruction = "\n".join(part.strip() for part in (inner_voice, dream_guidance) if part) if parent is None else ""
-    return PromptRequest(job.event, job.role_instruction, SealedForegroundContext(tuple(context), (), ()),
-                         instruction, job.context.role_binding, output_format=output_format,
-                         user_instruction=user_instruction)
+    request = PromptRequest(job.event, job.role_instruction, SealedForegroundContext(tuple(context), (), ()),
+                            instruction, job.context.role_binding, output_format=output_format,
+                            user_instruction=user_instruction)
+    from companion_v2.role_work.background_prefix import PrefixChannel, apply_background_zone_prefix
+    channel = PrefixChannel.JOURNAL_DIARY if job.target.key.kind is JournalKind.DIARY else PrefixChannel.JOURNAL_DREAM
+    return apply_background_zone_prefix(
+        request,
+        channel=channel,
+        role_instruction=job.role_instruction,
+    )

@@ -305,6 +305,12 @@ class SelfReviewService:
                 (PromptMaterial(OWNER, "role_self_review_evidence", encode(material)),), (), ()),
             PROMPT, context.role_binding, output_format=OUTPUT_FORMAT,
             response_format="json_object", user_instruction=user_instruction)
+        from companion_v2.role_work.background_prefix import PrefixChannel, apply_background_zone_prefix
+        request = apply_background_zone_prefix(
+            request,
+            channel=PrefixChannel.STATE_MAINTENANCE,
+            role_instruction=job["instruction"],
+        )
         completion = await self.gateway.generate(run, request)
         try:
             if completion.draft is None:

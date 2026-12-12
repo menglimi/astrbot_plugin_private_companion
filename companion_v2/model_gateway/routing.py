@@ -14,7 +14,8 @@ from companion_v2.execution.models import TaskError, digest, require
 from companion_v2.execution.runner import TaskRun
 
 from .fallbacks import fallback_ids
-from .models import (LocalProvider, MAX_MODEL_OUTPUT_TOKENS, ModelEnvelope, ModelTaskProfile,
+from .models import (BACKGROUND_STREAMING_POLICIES, DEFAULT_BACKGROUND_STREAMING_POLICY,
+                     LocalProvider, MAX_MODEL_OUTPUT_TOKENS, ModelEnvelope, ModelTaskProfile,
                      REASONING_POLICIES, provider_supports_task)
 from .refusal import parse_refusal_terms
 from .replacement_rules import (
@@ -66,11 +67,13 @@ class ModelRouter:
     def __init__(self, configuration: ConfigurationService, profiles: tuple[ModelTaskProfile, ...],
                  providers: tuple[LocalProvider, ...], *, default_provider_resolver=None,
                  default_fallback_resolver=None, reasoning_policy_resolver=None,
+                 streaming_policy_resolver=None,
                  provider_lookup=None, live_provider_ids=None, catalog_signature=None):
         self.configuration = configuration
         self.default_provider_resolver = default_provider_resolver
         self.default_fallback_resolver = default_fallback_resolver
         self.reasoning_policy_resolver = reasoning_policy_resolver
+        self.streaming_policy_resolver = streaming_policy_resolver
         self.provider_lookup = provider_lookup
         self.live_provider_ids = live_provider_ids
         self.catalog_signature = catalog_signature
@@ -389,6 +392,17 @@ class ModelRouter:
         if policy == "smart" and dedicated_background_provider:
             return "inherit"
         return policy
+
+    def _effective_streaming_policy(self, context, profile) -> str:
+        if self.streaming_policy_resolver is None:
+            return DEFAULT_BACKGROUND_STREAMING_POLICY
+        try:
+            resolved = self.streaming_policy_resolver(context, profile)
+        except Exception:
+            resolved = None
+        if isinstance(resolved, str) and resolved in BACKGROUND_STREAMING_POLICIES:
+            return resolved
+        return DEFAULT_BACKGROUND_STREAMING_POLICY
 
     @staticmethod
     def _can_inherit_host_fallback(profile, routed_snapshot, values, primary) -> bool:
@@ -789,6 +803,7 @@ class ModelRouter:
             profile,
             dedicated_background_provider=dedicated_bg,
         )
+        effective_streaming_policy = self._effective_streaming_policy(context, profile)
         raw_prompt = values.get("prompt")
         effective_prompt = (
             raw_prompt if isinstance(raw_prompt, str) and raw_prompt.strip()
@@ -829,6 +844,7 @@ class ModelRouter:
             "max_output_tokens_basis": basis,
             "timeout_seconds": values["timeout_seconds"],
             "reasoning_policy": effective_reasoning_policy,
+            "streaming_policy": effective_streaming_policy,
             "replacement_scope": values["replacement_scope"],
             "transport": selected[0].transport,
             "provider_transports": {p.binding.provider: p.transport for p in selected},

@@ -522,6 +522,7 @@ class AstrBotStagingBootstrap:
              additional_providers=(), fallback_provider_id="", replacement_rules="[]",
              fallback_on_refusal=False, review_only=False, default_provider_resolver=None,
              default_fallback_resolver=None, reasoning_policy_resolver=None,
+             streaming_policy_resolver=None,
              relay_tool_port_factory=None, search_port_factory=None) -> Outcome[AstrBotStagingSession]:
         """Read current authority and assemble; never initialize, grant or start work."""
         try:
@@ -532,7 +533,8 @@ class AstrBotStagingBootstrap:
                                                   qzone_transport, default_provider_resolver, relay_tool_port_factory,
                                                   search_port_factory,
                                                   default_fallback_resolver=default_fallback_resolver,
-                                                  reasoning_policy_resolver=reasoning_policy_resolver))
+                                                  reasoning_policy_resolver=reasoning_policy_resolver,
+                                                  streaming_policy_resolver=streaming_policy_resolver))
         except TaskError as error:
             return Outcome.failed(error.code, str(error))
         except Exception:
@@ -544,7 +546,7 @@ class AstrBotStagingBootstrap:
               fallback_on_refusal=False, review_only=False, qzone_transport=None,
               default_provider_resolver=None, relay_tool_port_factory=None,
               search_port_factory=None, *, default_fallback_resolver=None,
-              reasoning_policy_resolver=None) -> AstrBotStagingSession:
+              reasoning_policy_resolver=None, streaming_policy_resolver=None) -> AstrBotStagingSession:
         if self._marker() is None:
             raise TaskError("staging_not_initialized", "use explicit initialization on a fresh staging store first")
         target = self._target(self._time())
@@ -576,6 +578,7 @@ class AstrBotStagingBootstrap:
             default_provider_resolver=default_provider_resolver,
             default_fallback_resolver=default_fallback_resolver,
             reasoning_policy_resolver=reasoning_policy_resolver,
+            streaming_policy_resolver=streaming_policy_resolver,
             additional_providers=additional_providers,
             fallback_provider_id=fallback_provider_id, replacement_rules=replacement_rules,
             fallback_on_refusal=fallback_on_refusal, review_only=review_only,

@@ -570,6 +570,17 @@
         ],
         "default": "inherit"
       },
+      "background_streaming_policy": {
+        "description": "后台任务流式传输策略",
+        "hint": "控制后台结构化任务是否使用流式传输（主对话不受影响）。inherit（默认，推荐）：沿用当前 Provider 与网关默认行为；off：后台结构化任务显式走非流式请求；on：后台任务显式启用流式保活。无论何种设置，若流式请求在零可见输出时触发 EmptyModelOutputError，都会自动执行单次非流式重试兜底。",
+        "type": "string",
+        "options": [
+          "inherit",
+          "on",
+          "off"
+        ],
+        "default": "inherit"
+      },
       "maximum_input_estimate": {
         "description": "最大输入估算 Token",
         "type": "int",

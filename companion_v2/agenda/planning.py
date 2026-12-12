@@ -697,6 +697,12 @@ class CalendarPlanning:
             output_format="calendar_planning", response_format="json_object",
             user_instruction=user_guidance,
             role_guard_instruction=job["instruction"])
+        from companion_v2.role_work.background_prefix import PrefixChannel, apply_background_zone_prefix
+        request = apply_background_zone_prefix(
+            request,
+            channel=PrefixChannel.AGENDA,
+            role_instruction=job["instruction"],
+        )
         schema_hint = planning_schema_hint(job["mode"], include_outfit=outfit is not None)
         attempt_no = [0]
 
