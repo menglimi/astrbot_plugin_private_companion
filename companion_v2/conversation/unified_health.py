@@ -208,6 +208,8 @@ def validate_health_snapshot_request(payload: Any, *, now: datetime | None = Non
     captured_at = _finite_number(payload.get("captured_at"))
     if captured_at is None:
         raise HealthSnapshotError("请求体无效：captured_at 必须为 epoch 秒", status=422)
+    if captured_at > 10_000_000_000:
+        captured_at /= 1000.0
     if captured_at < now_epoch - 30 * 86400 or captured_at > now_epoch + 10 * 60:
         raise HealthSnapshotError("请求体无效：captured_at 超出允许时间窗口", status=422)
 
@@ -251,7 +253,12 @@ def validate_health_snapshot_request(payload: Any, *, now: datetime | None = Non
             continue
 
         sleep = _validate_sleep(item.get("sleep"))
-        resting_hr = _strict_int(item.get("resting_hr"), lo=20, hi=250, field="resting_hr")
+        raw_resting_hr = item.get("resting_hr")
+        if raw_resting_hr is None and item.get("resting_heart_rate") is not None:
+            raw_resting_hr = item.get("resting_heart_rate")
+        if isinstance(raw_resting_hr, float) and math.isfinite(raw_resting_hr):
+            raw_resting_hr = int(round(raw_resting_hr))
+        resting_hr = _strict_int(raw_resting_hr, lo=20, hi=250, field="resting_hr")
         hrv = _strict_float(item.get("hrv_sdnn_ms"), lo=0.0, hi=500.0, field="hrv_sdnn_ms")
         steps = _strict_int(item.get("steps"), lo=0, hi=200000, field="steps")
         active_kcal = _strict_float(item.get("active_energy_kcal"), lo=0.0, hi=20000.0, field="active_energy_kcal")

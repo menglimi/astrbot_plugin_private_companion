@@ -444,7 +444,9 @@ class MobileSnapshotOwner:
             item.pop("_rv1", None)
             return  # Legacy / unattested inputs remain snapshot-only.
         received = float(item["received_at"])
-        ttl = {"location": self.gateway._mobile_location_ttl(), "device": 86400,
+        grace_fn = getattr(self.gateway, "_mobile_location_grace_ttl", None)
+        location_ttl = grace_fn() if callable(grace_fn) else self.gateway._mobile_location_ttl()
+        ttl = {"location": location_ttl, "device": 86400,
                "activity": self.gateway._mobile_activity_ttl(), "telemetry": self.gateway._mobile_telemetry_ttl()}[kind]
         origin = next(entry for entry in sessions
                       if entry["snapshot_session_ref"] == session["snapshot_session_ref"])
@@ -503,9 +505,12 @@ class MobileSnapshotOwner:
         return state
 
     def _policy(self):
+        grace_fn = getattr(self.gateway, "_mobile_location_grace_ttl", None)
+        grace_ttl = grace_fn() if callable(grace_fn) else self.gateway._mobile_location_ttl()
         return (self.gateway._mobile_enabled() and not self.gateway._mobile_runtime_stopped,
                 self.gateway._mobile_activity_enabled(), self.gateway._mobile_telemetry_enabled(),
-                self.gateway._mobile_location_ttl(), self.gateway._mobile_activity_ttl(), self.gateway._mobile_telemetry_ttl())
+                self.gateway._mobile_location_ttl(), grace_ttl,
+                self.gateway._mobile_activity_ttl(), self.gateway._mobile_telemetry_ttl())
 
     def envelope(self, invocation: object) -> dict:
         with self.gateway._mobile_state_lock:

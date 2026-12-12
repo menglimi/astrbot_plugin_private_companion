@@ -279,6 +279,17 @@ def project_location_context(
         result["stay_minutes"] = stay_minutes
     if activity_note:
         result["activity_note"] = activity_note
+    stay_mode = _text(location.get("stay_mode"), 24).lower()
+    if stay_mode == "traveling_away":
+        result["stay_mode"] = stay_mode
+        home_city = _text(location.get("home_city"), 48)
+        if not home_city and isinstance(location.get("home_base"), dict):
+            home_city = _text(location["home_base"].get("city"), 48)
+        if home_city:
+            result["home_city"] = home_city
+        dist_home = _number(location.get("distance_from_home_km"))
+        if dist_home is not None and dist_home >= 0:
+            result["distance_from_home_km"] = round(float(dist_home), 1)
     if coords is not None:
         coord_payload = {
             "latitude": coords[0],
