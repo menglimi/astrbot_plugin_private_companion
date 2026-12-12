@@ -2659,8 +2659,8 @@ window.CompanionModelsPage = (() => {
             </div>
           </div></div>
       </div>` : `<div class="model-global-readonly">
-        <span class="model-global-ro-item"><i>后台任务温度锁 0</i>${lockedOn ? "已开启" : "已关闭"}</span>
-        <span class="model-global-ro-item"><i>对话温度</i>${temperatureDraft(value) === null ? "沿用 Provider 默认" : esc(String(temperatureDraft(value)))}</span>
+        <span class="model-global-ro-item"><i>后台任务温度锁 0</i><span class="model-global-ro-val">${lockedOn ? "已开启" : "已关闭"}</span></span>
+        <span class="model-global-ro-item"><i>对话温度</i><span class="model-global-ro-val">${temperatureDraft(value) === null ? "沿用 Provider 默认" : esc(String(temperatureDraft(value)))}</span></span>
       </div>`}
       <div class="model-alert" role="note">不确定这是什么，就保持现在的默认，不要动。
         <small>这里留空、开关关闭时，插件完全不向请求里写 temperature，用 Provider 自己的默认值，行为与升级前一致；
@@ -2738,8 +2738,8 @@ window.CompanionModelsPage = (() => {
         <p class="model-reasoning-cap-hint">留空或填 0（推荐）：后台辅助任务命中思考模型时，自动沿用模型提供商自身的输出上限（未声明上限时保底 16384，且不低于已配思考预算 + 正文余量），避免思考过程被中途截断导致空回复浪费 Token。仅当需要硬性封顶单次后台总输出（思考 + 正文）时填写正整数（如 4096 / 8192）。</p>
         ${!capParsed.valid ? `<div class="model-notice error" role="alert">${esc(capParsed.error)}</div>` : ""}
       </div>` : `<div class="model-global-readonly">
-        <span class="model-global-ro-item"><i>当前策略</i>${esc(activeOpt.label)}（${esc(activeOpt.value)}）</span>
-        <span class="model-global-ro-item"><i>后台思考模型输出上限覆盖</i>${capParsed.value === null ? "自动沿用提供商上限" : `${esc(String(capParsed.value))} token`}</span>
+        <span class="model-global-ro-item"><i>当前策略</i><span class="model-global-ro-val">${esc(activeOpt.label)}（${esc(activeOpt.value)}）</span></span>
+        <span class="model-global-ro-item"><i>后台思考模型输出上限覆盖</i><span class="model-global-ro-val">${capParsed.value === null ? "自动沿用提供商上限" : `${esc(String(capParsed.value))} token`}</span></span>
       </div>`}
       <div class="model-alert" role="note">默认「跟随模型提供商设置」，100% 尊重你在 AstrBot 模型提供商页面的思考强度配置。
         <small>如果后台任务全部复用了一个高思考主对话模型、觉得响应慢或 Token 消耗高，可一键切为「智能省流」或「低思考省流」；保存后下一次后台任务立即生效，无需重启插件。</small></div>

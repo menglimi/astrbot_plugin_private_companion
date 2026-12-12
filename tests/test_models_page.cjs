@@ -4520,3 +4520,64 @@ test('ComfyUI idle_unload_seconds, workflow slot mutual-exclusion reminders, and
     h.page.unmount();
   }
 });
+
+test('model-note uses block flow for prose+code while .cfg keeps flex, and readonly global rows wrap without column squish', async () => {
+  const css = fs.readFileSync(path.resolve(__dirname, '../pages/陪伴小屋/models-page.css'), 'utf8');
+  const noteRule = css.match(/(?:^|\n)\.model-note\{([^}]*)\}/);
+  assert.ok(noteRule, 'missing .model-note CSS rule');
+  assert.match(noteRule[1], /(?:^|;)display:block(?:;|$)/);
+  assert.doesNotMatch(noteRule[1], /display:(?:inline-)?flex/);
+  assert.match(noteRule[1], /overflow-wrap:anywhere/);
+
+  const noteCodeRule = css.match(/(?:^|\n)\.model-note code\{([^}]*)\}/);
+  assert.ok(noteCodeRule, 'missing .model-note code CSS rule');
+  assert.match(noteCodeRule[1], /(?:^|;)display:inline(?:;|$)/);
+  assert.match(noteCodeRule[1], /box-decoration-break:clone/);
+
+  const noteCfgRule = css.match(/(?:^|\n)\.model-note\.cfg\{([^}]*)\}/);
+  assert.ok(noteCfgRule, 'missing .model-note.cfg CSS rule');
+  assert.match(noteCfgRule[1], /display:flex/);
+  assert.match(noteCfgRule[1], /justify-content:space-between/);
+
+  const roItemRule = css.match(/(?:^|\n)\.model-global-ro-item\{([^}]*)\}/);
+  assert.ok(roItemRule, 'missing .model-global-ro-item CSS rule');
+  assert.match(roItemRule[1], /flex-wrap:wrap/);
+  assert.match(roItemRule[1], /min-width:0/);
+  assert.match(roItemRule[1], /max-width:100%/);
+
+  const mobile760 = css.slice(css.lastIndexOf('@media(max-width:760px){'));
+  assert.match(mobile760, /\.model-global-readonly\{[^}]*flex-direction:column/);
+  assert.match(mobile760, /\.model-global-ro-item\{[^}]*justify-content:space-between[^}]*width:100%/);
+
+  // Render readonly global defaults and verify every readonly item wraps its value in .model-global-ro-val (zero bare text in inline-flex).
+  const h = harness(), node = h.root(), data = status();
+  data.global_defaults = {
+    ...data.global_defaults,
+    writable: false,
+    background_reasoning_policy: 'inherit',
+    background_thinking_max_output_tokens: null,
+  };
+  h.page.mount(node);
+  try {
+    h.requests[0].resolve(data);
+    await flush();
+    assert.match(
+      node.innerHTML,
+      /<span class="model-global-ro-item"><i>后台思考模型输出上限覆盖<\/i><span class="model-global-ro-val">自动沿用提供商上限<\/span><\/span>/,
+    );
+    assert.match(
+      node.innerHTML,
+      /<span class="model-global-ro-item"><i>当前策略<\/i><span class="model-global-ro-val">/,
+    );
+    assert.match(
+      node.innerHTML,
+      /<span class="model-global-ro-item"><i>后台任务温度锁 0<\/i><span class="model-global-ro-val">/,
+    );
+    assert.match(
+      node.innerHTML,
+      /<span class="model-global-ro-item"><i>对话温度<\/i><span class="model-global-ro-val">/,
+    );
+  } finally {
+    h.page.unmount();
+  }
+});
