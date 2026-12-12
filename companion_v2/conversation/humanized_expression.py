@@ -33,9 +33,13 @@ ReplyLengthPreference = Literal["concise", "balanced", "detailed", "custom"]
 REPLY_LENGTH_PREFERENCES = frozenset(("concise", "balanced", "detailed", "custom"))
 DEFAULT_REPLY_LENGTH_PREFERENCE: ReplyLengthPreference = "balanced"
 
-AttentionDriftLevel = Literal["off", "subtle", "lively"]
-ATTENTION_DRIFT_LEVELS = frozenset(("off", "subtle", "lively"))
+AttentionDriftLevel = Literal["off", "subtle", "lively", "scattered"]
+ATTENTION_DRIFT_LEVELS = frozenset(("off", "subtle", "lively", "scattered"))
 DEFAULT_ATTENTION_DRIFT_LEVEL: AttentionDriftLevel = "off"
+
+AttentionAnchorPolicy = Literal["strict", "balanced", "loose"]
+ATTENTION_ANCHOR_POLICIES = frozenset(("strict", "balanced", "loose"))
+DEFAULT_ATTENTION_ANCHOR_POLICY: AttentionAnchorPolicy = "balanced"
 GUIDED_PROMPT = "沿用当前人格与关系，结合本轮语境自然回应；像熟悉的真实伙伴那样接住话头、带着当下情绪与生活气息回应，语气、篇幅、结构和表达方式由你自行判断，不必套用固定模板。"
 DEFAULT_PROMPT = """沿用当前人格的用词、性格和关系距离；这些要求只影响表达，不改变事实、来源、权限或本轮任务。
 日常聊天先回应对方此刻最想说的一点，再给出自己的具体反应；需要确认理解时简短核对，平常不要先复述或总结对方的话。可以好奇、打趣、护短、偏心、认真或安静，情绪有来由，也可顺手带出自己刚经历的小事或想法，不把每句话改写成摘要、安慰模板或说明文。
@@ -198,14 +202,59 @@ class _StaticAttentionDriftPolicy:
 ATTENTION_DRIFT_POLICY_REGISTRY: MappingProxyType[str, AttentionDriftPolicy] = MappingProxyType({
     "off": _StaticAttentionDriftPolicy(""),
     "subtle": _StaticAttentionDriftPolicy(
-        "话题联想延伸（轻度）：日常闲聊触及具体细节或熟悉意象时，可顺着角色自身性情与口吻，"
-        "偶尔带出半句自然联想或即时感触，再顺势回到正题；遇到正经提问、求助、排障或认真倾诉时专注回应，绝不跑偏。"
+        "话题联想延伸（轻度）：闲聊触及眼熟的细节或意象时，可顺着角色性情偶尔带出半句自然联想或即时感触，"
+        "单轮最多自然拐弯一次；遇到直接提问、求助、排障或认真倾诉时绝不无视，先稳稳回应正事、绝不跑偏。"
     ),
     "lively": _StaticAttentionDriftPolicy(
-        "话题联想延伸（灵动）：轻松闲聊时可顺着角色自身性格与说话习惯，敏锐捕捉话里的小细节，"
-        "自然发散一句贴合人设的联想、感慨或互动小切口，再从容带回原话题；遇到正经提问、求助、办正事或情绪低落倾诉时立刻收束心神，专注回应，绝不跑偏。"
+        "话题联想延伸（灵动）：轻松闲聊时可顺着角色脾气捕捉话里的小趣味，自然发散一句贴合人设的联想或打趣切口，"
+        "单轮最多自然拐弯一次；遇到直接提问、求助、办正事或低落倾诉时立刻收心，绝不无视对方的核心意思。"
+    ),
+    "scattered": _StaticAttentionDriftPolicy(
+        "话题联想延伸（跳跃）：漫无目的闲聊时可像真人思绪微飘那样，顺着某个词眼跳到眼前小事或脑海碎片，"
+        "但单轮最多自然拐弯一次，绝不无视对方的直接提问、求助或明确话头。"
     ),
 })
+
+ATTENTION_ANCHOR_POLICY_INSTRUCTIONS: MappingProxyType[str, str] = MappingProxyType({
+    "strict": "收束方式（严格）：联想点到即止，半句之后立刻落回对方刚聊的核心话题。",
+    "balanced": "收束方式（均衡）：顺口带出联想后，自然轻巧地把话头绕回当下语境。",
+    "loose": "收束方式（松弛）：纯闲聊时不必刻意总结拉回，可顺着话风自然流淌；若有直接提问仍须先答清。",
+})
+
+
+@dataclass(frozen=True)
+class AttentionDriftConfig:
+    """Two-axis attention drift (``drift_level`` x ``anchor_policy``) with optional group override."""
+
+    drift_level: AttentionDriftLevel = DEFAULT_ATTENTION_DRIFT_LEVEL
+    anchor_policy: AttentionAnchorPolicy = DEFAULT_ATTENTION_ANCHOR_POLICY
+    group_drift_level: AttentionDriftLevel | None = None
+    group_anchor_policy: AttentionAnchorPolicy | None = None
+
+    def __post_init__(self) -> None:
+        if self.drift_level not in ATTENTION_DRIFT_LEVELS:
+            raise ValueError(f"unsupported attention drift level: {self.drift_level!r}")
+        if self.anchor_policy not in ATTENTION_ANCHOR_POLICIES:
+            raise ValueError(f"unsupported attention anchor policy: {self.anchor_policy!r}")
+        if self.group_drift_level is not None and self.group_drift_level not in ATTENTION_DRIFT_LEVELS:
+            raise ValueError(f"unsupported group attention drift level: {self.group_drift_level!r}")
+        if self.group_anchor_policy is not None and self.group_anchor_policy not in ATTENTION_ANCHOR_POLICIES:
+            raise ValueError(f"unsupported group attention anchor policy: {self.group_anchor_policy!r}")
+
+    def for_scope(self, scope: str = "private") -> tuple[str, str]:
+        """Resolve effective ``(drift_level, anchor_policy)`` for ``'group'`` or ``'private'``."""
+        is_group = str(scope or "").strip().lower() == "group"
+        level = (self.group_drift_level if is_group and self.group_drift_level is not None else self.drift_level)
+        anchor = (
+            self.group_anchor_policy
+            if is_group and self.group_anchor_policy is not None
+            else self.anchor_policy
+        )
+        return level, anchor
+
+    def instruction(self, *, scope: str = "private") -> str:
+        level, anchor = self.for_scope(scope)
+        return attention_drift_instruction(level, anchor_policy=anchor)
 
 
 def resolve_attention_drift_policy(level: str | None) -> AttentionDriftPolicy:
@@ -214,6 +263,37 @@ def resolve_attention_drift_policy(level: str | None) -> AttentionDriftPolicy:
     return ATTENTION_DRIFT_POLICY_REGISTRY.get(key, ATTENTION_DRIFT_POLICY_REGISTRY[DEFAULT_ATTENTION_DRIFT_LEVEL])
 
 
-def attention_drift_instruction(level: str | None) -> str:
-    """Return static Zone A instruction for ``attention_drift_level`` (empty when off)."""
-    return resolve_attention_drift_policy(level).instruction()
+def resolve_attention_anchor_policy(anchor_policy: str | None) -> str:
+    """Validate and normalize ``anchor_policy`` (defaults to ``'balanced'``)."""
+    key = str(anchor_policy or DEFAULT_ATTENTION_ANCHOR_POLICY).strip().lower()
+    return key if key in ATTENTION_ANCHOR_POLICIES else DEFAULT_ATTENTION_ANCHOR_POLICY
+
+
+def attention_drift_instruction(
+    level: str | None,
+    *,
+    anchor_policy: str | None = None,
+    scope: str = "private",
+    group_level: str | None = None,
+    group_anchor_policy: str | None = None,
+) -> str:
+    """Return static Zone A instruction for 2-axis attention drift (empty when effective level is ``off``)."""
+    is_group = str(scope or "").strip().lower() == "group"
+    eff_level = (
+        group_level
+        if is_group and isinstance(group_level, str) and group_level.strip()
+        else level
+    )
+    base = resolve_attention_drift_policy(eff_level).instruction()
+    if not base:
+        return ""
+    eff_anchor_raw = (
+        group_anchor_policy
+        if is_group and isinstance(group_anchor_policy, str) and group_anchor_policy.strip()
+        else anchor_policy
+    )
+    if eff_anchor_raw is None or not str(eff_anchor_raw).strip():
+        return base
+    anchor = resolve_attention_anchor_policy(eff_anchor_raw)
+    anchor_line = ATTENTION_ANCHOR_POLICY_INSTRUCTIONS.get(anchor, "")
+    return f"{base}{anchor_line}" if anchor_line else base
