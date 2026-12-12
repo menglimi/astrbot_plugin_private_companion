@@ -29,6 +29,12 @@ from companion_v2.conversation.reply_settings import (
     PRIVATE_TOOL_PROFILES,
     private_tool_groups_set,
 )
+from companion_v2.conversation.tool_discovery import (
+    DeferredToolRegistry,
+    TOOL_SEARCH_DESCRIPTION,
+    TOOL_SEARCH_NAME,
+    TOOL_SEARCH_PARAMETERS,
+)
 from companion_v2.conversation.tool_loop import READ_ACTIONS, consolidated_agenda_specs, specification
 from companion_v2.conversation.native_tool_media import native_image_data
 from companion_v2.execution.models import TaskContext, TaskError, digest, encode, require
@@ -457,8 +463,8 @@ _DEFERRED_TOOL_INVOKE_NAME = "astrbot_invoke_tool"
 
 
 def unwrap_deferred_tool_call(name, arguments):
-    """Unwrap AstrBot deferred_tool_search proxy calls into (target_name, target_args)."""
-    if name != _DEFERRED_TOOL_INVOKE_NAME:
+    """Unwrap AstrBot or Companion deferred tool proxy calls into (target_name, target_args)."""
+    if name not in (_DEFERRED_TOOL_INVOKE_NAME, TOOL_SEARCH_NAME):
         return name, arguments
     parsed_outer = arguments
     if isinstance(parsed_outer, str):
@@ -471,10 +477,14 @@ def unwrap_deferred_tool_call(name, arguments):
             return name, arguments
     if not isinstance(parsed_outer, Mapping):
         return name, arguments
-    raw_target = parsed_outer.get("name")
+    if name == TOOL_SEARCH_NAME:
+        raw_target = parsed_outer.get("invoke_name")
+        raw_target_args = parsed_outer.get("invoke_arguments")
+    else:
+        raw_target = parsed_outer.get("name")
+        raw_target_args = parsed_outer.get("arguments")
     if not isinstance(raw_target, str) or not raw_target.strip():
         return name, arguments
-    raw_target_args = parsed_outer.get("arguments")
     if raw_target_args is None:
         parsed_inner: Any = {}
     elif isinstance(raw_target_args, str):
@@ -2103,7 +2113,26 @@ def inject_core_reply_tools(event, req, *, application, provision_image_access: 
         # AstrBot only canonicalises the OpenAI schema; the Gemini and Anthropic
         # serialisers keep insertion order.  Sort here so every provider sees the
         # same declaration order no matter how the host registered its tools.
-        req.func_tool = build_fast_toolset(sorted([*existing, *appended], key=lambda tool: tool.name))
+        combined_tools = sorted([*existing, *appended], key=lambda tool: tool.name)
+        discovery_enabled = (
+            session.context.scope.kind is ScopeKind.GROUP
+            and isinstance(session.prepared, Mapping)
+            and bool(
+                session.prepared.get("group_tool_discovery_enabled")
+                or session.prepared.get("deferred_tool_discovery_enabled")
+            )
+        )
+        if discovery_enabled:
+            wire_toolset, deferred_registry = apply_kv_safe_tool_discovery(
+                combined_tools,
+                event=event,
+                enabled=True,
+            )
+            req.func_tool = wire_toolset
+            state["_deferred_tool_registry"] = deferred_registry
+        else:
+            req.func_tool = build_fast_toolset(combined_tools)
+            state.pop("_deferred_tool_registry", None)
         current = getattr(req, "system_prompt", "") or ""
         if TOOL_INSTRUCTION not in current:
             req.system_prompt = (current.rstrip() + "\n\n" + TOOL_INSTRUCTION).lstrip()
@@ -2448,3 +2477,165 @@ async def close_core_reply_tools(application):
     executor = getattr(application, "_core_reply_tool_executor", None)
     if executor is not None:
         await executor.close()
+
+
+class DeferredAwareToolSet(ToolSet):
+    """ToolSet whose wire declarations stay constant while resolving deferred tools by name.
+
+    ``self.tools`` holds ONLY the static wire tools (core + ``companion_tool_search``),
+    so ``openai_schema()``, ``anthropic_schema()``, ``google_schema()``, and
+    ``tools_schema_hash(self.tools)`` stay 100% invariant across turns.
+    ``get_tool(name)`` and ``get_func(name)`` additionally resolve deferred tools from
+    ``_deferred_registry`` so discovered tools execute seamlessly in the tool loop.
+    """
+
+    def get_tool(self, name: str):
+        found = super().get_tool(name)
+        if found is not None:
+            return found
+        registry = getattr(self, "_deferred_registry", None)
+        if registry is not None:
+            return registry.deferred_by_name.get(name)
+        return None
+
+    def get_func(self, name: str):
+        return self.get_tool(name)
+
+
+def _build_deferred_toolset(wire_tools: list[Any], registry: DeferredToolRegistry) -> ToolSet:
+    items = list(wire_tools)
+    if all(isinstance(tool, FunctionTool) for tool in items):
+        toolset = object.__new__(DeferredAwareToolSet)
+        object.__setattr__(toolset, "tools", items)
+    else:
+        toolset = DeferredAwareToolSet(tools=items)
+    object.__setattr__(toolset, "_deferred_registry", registry)
+    return toolset
+
+
+class CompanionToolSearchTool(FunctionTool):
+    """KV-cache-safe event-scoped tool returning deferred schemas and proxying execution."""
+
+    def __init__(self, event: Any, *, registry: DeferredToolRegistry) -> None:
+        super().__init__(
+            name=TOOL_SEARCH_NAME,
+            description=TOOL_SEARCH_DESCRIPTION,
+            parameters=_clone_json_value(TOOL_SEARCH_PARAMETERS),
+        )
+        self._event = event
+        self._registry = registry
+
+    async def call(self, context: Any, **kwargs: Any) -> Any:
+        native_event = getattr(getattr(context, "context", None), "event", None)
+        if self._event is not None and native_event is not None and native_event is not self._event:
+            return json.dumps(
+                {
+                    "ok": False,
+                    "code": "event_mismatch",
+                    "tools_hash_unchanged": True,
+                    "matches": [],
+                },
+                ensure_ascii=False,
+            )
+        invoke_name = str(kwargs.get("invoke_name") or "").strip()
+        if invoke_name:
+            target = self._registry.deferred_by_name.get(invoke_name)
+            if target is None:
+                return json.dumps(
+                    {
+                        "ok": False,
+                        "code": "deferred_tool_not_found",
+                        "tool": invoke_name,
+                        "tools_hash_unchanged": True,
+                    },
+                    ensure_ascii=False,
+                )
+            raw_args = kwargs.get("invoke_arguments")
+            if raw_args is None:
+                parsed_args: dict[str, Any] = {}
+            elif isinstance(raw_args, str):
+                try:
+                    loaded = json.loads(raw_args) if raw_args.strip() else {}
+                except (TypeError, ValueError):
+                    return json.dumps(
+                        {
+                            "ok": False,
+                            "code": "invalid_invoke_arguments",
+                            "tool": invoke_name,
+                            "tools_hash_unchanged": True,
+                        },
+                        ensure_ascii=False,
+                    )
+                if not isinstance(loaded, dict):
+                    return json.dumps(
+                        {
+                            "ok": False,
+                            "code": "invalid_invoke_arguments",
+                            "tool": invoke_name,
+                            "tools_hash_unchanged": True,
+                        },
+                        ensure_ascii=False,
+                    )
+                parsed_args = loaded
+            elif isinstance(raw_args, Mapping):
+                parsed_args = dict(raw_args)
+            else:
+                return json.dumps(
+                    {
+                        "ok": False,
+                        "code": "invalid_invoke_arguments",
+                        "tool": invoke_name,
+                        "tools_hash_unchanged": True,
+                    },
+                    ensure_ascii=False,
+                )
+            from inspect import isawaitable
+            call_fn = getattr(target, "call", None)
+            if not callable(call_fn):
+                return json.dumps(
+                    {
+                        "ok": False,
+                        "code": "deferred_tool_not_callable",
+                        "tool": invoke_name,
+                        "tools_hash_unchanged": True,
+                    },
+                    ensure_ascii=False,
+                )
+            result = call_fn(context, **parsed_args)
+            if isawaitable(result):
+                return await result
+            return result
+        query = str(kwargs.get("query") or "").strip()
+        raw_limit = kwargs.get("limit", 5)
+        limit = raw_limit if type(raw_limit) is int else 5
+        result = self._registry.search(query, limit=limit)
+        return json.dumps(result, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def apply_kv_safe_tool_discovery(
+    tools: list[Any],
+    *,
+    event: Any = None,
+    enabled: bool = False,
+    core_names: frozenset[str] | set[str] | None = None,
+    core_actions: frozenset[str] | set[str] | None = None,
+) -> tuple[ToolSet, DeferredToolRegistry | None]:
+    """Optionally split tools into core wire tools + constant ``companion_tool_search``.
+
+    When ``enabled=False`` (default), returns all ``tools`` unchanged for least surprise.
+    When ``enabled=True``, keeps only static core tools plus ``companion_tool_search`` on
+    the wire so ``tools_hash`` stays 100% constant across turns while shrinking tool
+    schema bytes by >= 40%, AND resolves deferred tools for execution via both
+    ``DeferredAwareToolSet.get_tool()`` and ``companion_tool_search(invoke_name=...)``.
+    """
+    if not enabled:
+        return build_fast_toolset(list(tools)), None
+    registry = DeferredToolRegistry(
+        tools,
+        core_names=core_names,
+        core_actions=core_actions,
+    )
+    wire_tools = list(registry.core_tools)
+    if registry.deferred_tools:
+        wire_tools.append(CompanionToolSearchTool(event, registry=registry))
+    return _build_deferred_toolset(wire_tools, registry), registry

@@ -3431,6 +3431,16 @@ class PrivateCompanionV2StagingPlugin(Star):
                 if not isinstance(plugin_config, dict):
                     plugin_config = getattr(getattr(self, "staging", None), "config", None)
                 prepared["group_max_tool_steps"] = read_group_max_tool_steps(plugin_config)
+                runtime_cfg = plugin_config.get("runtime", {}) if isinstance(plugin_config, dict) else {}
+                if isinstance(runtime_cfg, dict):
+                    if runtime_cfg.get("group_tool_discovery_enabled") is True:
+                        prepared["group_tool_discovery_enabled"] = True
+                    if runtime_cfg.get("post_reply_sticker_enabled") is True:
+                        sticker_cfg = {"post_reply_sticker_enabled": True}
+                        for key in ("post_reply_sticker_min_score", "post_reply_sticker_probability"):
+                            if key in runtime_cfg:
+                                sticker_cfg[key] = runtime_cfg[key]
+                        prepared["post_reply_sticker_settings"] = sticker_cfg
             delivery_callbacks = self._core_reply_delivery_callbacks(event, prepared, target=target)
             prepare_core_reply_event(
                 event, prepared, owner=self._core_reply_owner_token(),
@@ -4538,10 +4548,13 @@ class PrivateCompanionV2StagingPlugin(Star):
 
     def _wire_compaction_runtime(self):
         runtime = getattr(self, "_core_wire_compaction_runtime", None)
+        shared_cards = getattr(getattr(getattr(self, "staging", None), "session", None), "group_topic_cards", None)
         if runtime is None:
             from .astrbot_host.core_reply_wire_projection import WireCompactionRuntime
-            runtime = WireCompactionRuntime()
+            runtime = WireCompactionRuntime(group_topic_cards=shared_cards)
             self._core_wire_compaction_runtime = runtime
+        elif shared_cards is not None and runtime.group_topic_cards is not shared_cards:
+            runtime.group_topic_cards = shared_cards
         return runtime
 
     # Keep tool order canonical here without mutating req.contexts in place;

@@ -1291,6 +1291,28 @@
         "min": 120,
         "max": 8000
       },
+      "tool_result_compaction_preset": {
+        "description": "工具结果折叠预设档位",
+        "hint": "默认 off（保持原有独立开关行为）；选择 conservative_lossless 时自动采用 3500 字高阈值与 800 字无损可回查折叠，并配合 companion_v2_read_tool_result 随时按句柄回读原文。",
+        "type": "string",
+        "options": [
+          "off",
+          "conservative_lossless"
+        ],
+        "default": "off"
+      },
+      "post_reply_sticker_enabled": {
+        "description": "启用群聊回复后零额外轮次表情补片",
+        "hint": "默认关闭。开启后在群聊纯文本回复末尾复用本轮缓存向量与本地已嵌入表情库进行 <10ms 纯数值匹配，零额外模型往返、防连续复读，并自动尊重用户拒收与严肃语境。",
+        "type": "bool",
+        "default": false
+      },
+      "group_tool_discovery_enabled": {
+        "description": "启用群聊 KV 缓存安全延迟工具检索",
+        "hint": "默认关闭。开启后在群聊仅静态展开高频核心工具与 companion_tool_search，显著压降工具 Schema 体积且保持 tools_hash 跨轮 100% 恒定。",
+        "type": "bool",
+        "default": false
+      },
       "forward_max_nodes": {
         "description": "单次合并转发最多读取节点数",
         "hint": "范围 1–300，默认 32；兼容旧版节点上限。共享文本与媒体预算仍会限制单次实际摄取量。已落库的转发事件不受影响，仍可正常读取。",

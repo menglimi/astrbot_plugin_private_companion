@@ -758,6 +758,10 @@ class MultiHostSession:
         self.application = self.host.application
         self.application.group_roster = self.group_roster
         self.application.host_context = native_context
+        from companion_v2.conversation.history_compaction import GroupTopicCardCache
+        self.group_topic_cards = GroupTopicCardCache()
+        self._group_topic_card_cursors: dict[str, int] = {}
+        self.application.group_topic_cards = self.group_topic_cards
         from .external_memory import (
             background_external_memory_reader,
             resolve_default_persona_id,
@@ -2625,6 +2629,11 @@ class MultiHostSession:
                             self._private_group_context(context, captured),
                         )
                         prompt_at = self.now()
+                        group_topic_card = (
+                            self._resolve_group_topic_card(context)
+                            if channel == "group"
+                            else None
+                        )
                         # 组装提示词要遍历来源依赖并逐节点读库；放在事件循环上会
                         # 让整条消息（以及同进程的群聊）一起卡住十几秒。
                         # 这一步是纯读：放到工作线程，锁仍是同一把，顺序不变。
@@ -2637,7 +2646,8 @@ class MultiHostSession:
                             private_group_context=private_group_context,
                             official_knowledge_hits=official_knowledge_hits,
                             laya_decision=presealed_laya_decision,
-                            prewarm=prewarm)
+                            prewarm=prewarm,
+                            group_topic_card=group_topic_card)
                         prompt_instruction = getattr(prompt, "context_instruction", prompt.instruction)
                         prompt_context_instruction = prompt_instruction
                         prompt_context_blocks = getattr(prompt, "context_blocks", ())
@@ -2899,6 +2909,44 @@ class MultiHostSession:
                         end_inflight_turn(self.runtime, inflight_context_key, inflight_turn_id)
                     if presence is not None and typing_context is not None:
                         presence.finish_native_reply(typing_context, typing_turn)
+
+    def _resolve_group_topic_card(self, context):
+        """Return or incrementally update the bounded 5-bucket topic card for a group window."""
+        cache = getattr(self, "group_topic_cards", None)
+        if cache is None or context is None:
+            return None
+        scope = getattr(context, "scope", None)
+        group_key = str(getattr(scope, "key", "") or getattr(context, "key", "") or "").strip()
+        if not group_key:
+            return None
+        try:
+            participation = getattr(getattr(self.application, "tools", None), "group_participation", None)
+            admission = getattr(participation, "admission", None)
+            if admission is not None and hasattr(admission, "observations") and callable(getattr(admission, "_key", None)):
+                obs = tuple(admission.observations.get(admission._key(context), ()) or ())
+                window_size = 16
+                if len(obs) > window_size:
+                    evicted_slice = obs[:-window_size]
+                    cursors = getattr(self, "_group_topic_card_cursors", None)
+                    if not isinstance(cursors, dict):
+                        cursors = {}
+                        self._group_topic_card_cursors = cursors
+                    prev_seen = int(cursors.get(group_key, 0) or 0)
+                    if prev_seen > len(evicted_slice):
+                        prev_seen = 0
+                    newly_evicted = evicted_slice[prev_seen:]
+                    if newly_evicted:
+                        messages = [
+                            {"role": "user", "content": str(item.get("text") or "").strip()}
+                            for item in newly_evicted
+                            if isinstance(item, Mapping) and str(item.get("text") or "").strip()
+                        ]
+                        if messages:
+                            cache.update(group_key, messages)
+                        cursors[group_key] = len(evicted_slice)
+        except Exception as error:
+            logger.debug("[CompanionV2] 群聊话题卡增量更新降级 error_type=%s", type(error).__name__)
+        return cache.get(group_key)
 
     def _actor_is_core(self, context):
         try:

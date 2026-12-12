@@ -16,7 +16,11 @@ from companion_v2.conversation.forwards.models import (DEFAULT_MAX_NODES, MAX_DE
                                                         ForwardIntakePolicy)
 from companion_v2.conversation.history_compaction import CompactionConfig
 from companion_v2.conversation.segmentation import SegmentationPolicy
-from companion_v2.conversation.tool_result_condenser import ToolCondenserConfig
+from companion_v2.conversation.tool_result_condenser import (
+    CONSERVATIVE_LOSSLESS_MAX_CONDENSED_CHARS,
+    CONSERVATIVE_LOSSLESS_THRESHOLD_CHARS,
+    ToolCondenserConfig,
+)
 from companion_v2.conversation.voice_reply import VoiceReplyPolicy
 from companion_v2.execution.models import SupervisorLimits
 from companion_v2.model_gateway.budget import BudgetSoftPolicy
@@ -112,6 +116,19 @@ def parse_runtime_compaction_settings(
             raise HostControlError("staging_settings_invalid", "staging settings contain an invalid section: runtime")
         return RuntimeCompactionSettings()
 
+    preset_raw = raw_runtime.get("tool_result_compaction_preset", "off")
+    conservative_preset = (
+        isinstance(preset_raw, str)
+        and preset_raw.strip().lower() == "conservative_lossless"
+    )
+    default_tool_enabled = conservative_preset
+    default_tool_min_chars = (
+        CONSERVATIVE_LOSSLESS_THRESHOLD_CHARS if conservative_preset else 2000
+    )
+    default_tool_max_chars = (
+        CONSERVATIVE_LOSSLESS_MAX_CONDENSED_CHARS if conservative_preset else 600
+    )
+
     if strict:
         history_cfg = CompactionConfig(
             enabled=_boolean(raw_runtime.get("kv_history_compaction_enabled", False)),
@@ -132,14 +149,14 @@ def parse_runtime_compaction_settings(
             ),
         )
         tool_cfg = ToolCondenserConfig(
-            enabled=_boolean(raw_runtime.get("tool_result_compaction_enabled", False)),
+            enabled=_boolean(raw_runtime.get("tool_result_compaction_enabled", default_tool_enabled)),
             threshold_chars=_integer(
-                raw_runtime.get("tool_result_compaction_min_chars", 2000),
+                raw_runtime.get("tool_result_compaction_min_chars", default_tool_min_chars),
                 minimum=100,
                 maximum=100_000,
             ),
             max_condensed_chars=_integer(
-                raw_runtime.get("tool_result_compaction_max_chars", 600),
+                raw_runtime.get("tool_result_compaction_max_chars", default_tool_max_chars),
                 minimum=120,
                 maximum=8_000,
             ),
@@ -172,9 +189,9 @@ def parse_runtime_compaction_settings(
             target_retain_ratio=_safe_float("kv_history_compaction_step_ratio", 0.20, minimum=0.05, maximum=0.80),
         ),
         tool_result=ToolCondenserConfig(
-            enabled=_safe_bool("tool_result_compaction_enabled", False),
-            threshold_chars=_safe_int("tool_result_compaction_min_chars", 2000, minimum=100, maximum=100_000),
-            max_condensed_chars=_safe_int("tool_result_compaction_max_chars", 600, minimum=120, maximum=8_000),
+            enabled=_safe_bool("tool_result_compaction_enabled", default_tool_enabled),
+            threshold_chars=_safe_int("tool_result_compaction_min_chars", default_tool_min_chars, minimum=100, maximum=100_000),
+            max_condensed_chars=_safe_int("tool_result_compaction_max_chars", default_tool_max_chars, minimum=120, maximum=8_000),
         ),
     )
 
