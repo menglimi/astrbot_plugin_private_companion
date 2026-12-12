@@ -383,6 +383,76 @@ class Pillar3PersonaNaturalBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(voice_items["group_ambient_max_stale_seconds"]["default"], 55)
         self.assertEqual(voice_items["stream_read_idle_timeout_seconds"]["default"], 20)
 
+    async def test_mode_a_omits_tiny_max_tokens_for_thinking_providers_and_inherits_reasoning(self):
+        class _FakeProvider:
+            def __init__(self, *, model: str, provider_config: dict | None = None):
+                self.model = model
+                self.provider_config = provider_config or {}
+                self.calls: list[dict] = []
+
+            async def text_chat(
+                self,
+                prompt: str = "",
+                system_prompt: str = "",
+                temperature: float | None = None,
+                max_tokens: int | None = None,
+                reasoning_effort: str | None = None,
+            ):
+                self.calls.append(
+                    {
+                        "prompt": prompt,
+                        "system_prompt": system_prompt,
+                        "temperature": temperature,
+                        "max_tokens": max_tokens,
+                        "reasoning_effort": reasoning_effort,
+                    }
+                )
+                return NS(completion_text="刚录好，听吧。")
+
+        for model, cfg in (
+            ("gemini-2.5-flash", {}),
+            ("gemini-4-neon", {}),
+            ("gpt-5-mini", {}),
+            ("qwen3-32b", {}),
+            ("glm-4.6", {}),
+            ("deepseek-v4", {}),
+            ("mimo-v2-flash", {}),
+            ("claude-sonnet-4-6", {"anth_thinking_config": {"type": "adaptive"}}),
+            ("custom-fast", {"reasoning_effort": "high"}),
+        ):
+            prov = _FakeProvider(model=model, provider_config=cfg)
+            app = NS(host_context=NS(get_provider_by_id=lambda _pid: None, get_using_provider=lambda: prov))
+            text, src = await resolve_group_drift_bridge_text(
+                VoiceIntentTier.EXPLICIT,
+                policy=VoiceReplyPolicy(drift_bridge_mode="persona_llm"),
+                prepared={"voice_drift_persona_brief": "冷静温柔"},
+                application=app,
+                speech="晚安。",
+            )
+            self.assertEqual((text, src), ("刚录好，听吧。", "persona_llm"), f"model={model}")
+            self.assertEqual(len(prov.calls), 1, f"model={model}")
+            self.assertIsNone(prov.calls[0]["max_tokens"], f"thinking model={model} must omit tiny max_tokens")
+            self.assertIsNone(prov.calls[0]["reasoning_effort"], f"model={model} must inherit provider reasoning")
+
+        # Non-thinking provider (or explicitly disabled thinking) retains compact max_tokens=24.
+        for model, cfg in (
+            ("gpt-4o-mini", {}),
+            ("gemini-2.5-flash", {"gm_thinking_config": {"thinking_budget": 0}}),
+            ("custom-model", {"reasoning_effort": "off"}),
+        ):
+            prov = _FakeProvider(model=model, provider_config=cfg)
+            app = NS(host_context=NS(get_provider_by_id=lambda _pid: None, get_using_provider=lambda: prov))
+            text, src = await resolve_group_drift_bridge_text(
+                VoiceIntentTier.AMBIENT,
+                policy=VoiceReplyPolicy(drift_bridge_mode="persona_llm"),
+                prepared={},
+                application=app,
+                speech="顺手录了一段。",
+            )
+            self.assertEqual((text, src), ("刚录好，听吧。", "persona_llm"), f"model={model}")
+            self.assertEqual(prov.calls[0]["max_tokens"], 24, f"non-thinking model={model} keeps max_tokens=24")
+            self.assertIsNone(prov.calls[0]["reasoning_effort"])
+
 
 class Pillar4SelfSentTextMessageIdCaptureTests(unittest.IsolatedAsyncioTestCase):
     async def test_onebot_send_group_msg_captures_bot_self_text_message_id_for_bridge_anchor(self):

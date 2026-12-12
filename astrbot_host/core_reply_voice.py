@@ -1409,6 +1409,130 @@ def build_group_drift_bridge_text(
     return VOICE_DRIFT_BRIDGE_MINIMAL_AMBIENT
 
 
+_VOICE_BRIDGE_OFF_EFFORT_VALUES = frozenset({"none", "off", "0", "false", "disabled"})
+_VOICE_BRIDGE_THINKING_MODEL_RE = re.compile(
+    r"(?:^|[/_\-\s:])(?:"
+    r"o1|o3|o4|r1|qwq|thinking|reasoner|deepseek-r1|deepseek-v4|"
+    r"gemini-2\.5|gemini-3|gemini-4|"
+    r"gpt-5|gpt-6|"
+    r"qwen3|glm-(?:4\.[5-9]|5|z)|mimo-v2"
+    r")(?:$|[/_\-\s:.])"
+    r"|-(?:thinking|reasoning|high)\b",
+    re.IGNORECASE,
+)
+
+
+def _voice_bridge_provider_config(provider: Any) -> Mapping[str, Any]:
+    for attr in ("provider_config", "config"):
+        cfg = getattr(provider, attr, None)
+        if isinstance(cfg, Mapping):
+            return cfg
+    native = getattr(provider, "_native", None) or getattr(provider, "native", None)
+    if native is not None:
+        cfg = getattr(native, "provider_config", None)
+        if isinstance(cfg, Mapping):
+            return cfg
+    return {}
+
+
+def _voice_bridge_positive_int(value: Any) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed > 0 else None
+
+
+def _is_voice_bridge_thinking_provider(provider: Any) -> bool:
+    """Return True when *provider* is a thinking-capable model with reasoning active."""
+    if provider is None:
+        return False
+    cfg = _voice_bridge_provider_config(provider)
+    if cfg.get("ollama_disable_thinking") is True:
+        return False
+
+    effort = str(cfg.get("reasoning_effort") or "").strip().lower()
+    if effort:
+        return effort not in _VOICE_BRIDGE_OFF_EFFORT_VALUES
+
+    gm_thinking = cfg.get("gm_thinking_config")
+    if isinstance(gm_thinking, Mapping):
+        level = str(gm_thinking.get("thinking_level") or gm_thinking.get("level") or "").strip().lower()
+        if level:
+            return level not in _VOICE_BRIDGE_OFF_EFFORT_VALUES
+        for key in ("thinking_budget", "budget"):
+            if key in gm_thinking and gm_thinking[key] not in (None, ""):
+                budget = _voice_bridge_positive_int(gm_thinking[key])
+                return budget is not None
+
+    anth_thinking = cfg.get("anth_thinking_config")
+    if isinstance(anth_thinking, Mapping):
+        anth_type = str(anth_thinking.get("type") or "").strip().lower()
+        if anth_type in ("enabled", "adaptive"):
+            return True
+        if anth_type == "disabled":
+            return False
+        if _voice_bridge_positive_int(anth_thinking.get("budget_tokens")) is not None:
+            return True
+
+    extra = cfg.get("custom_extra_body")
+    if isinstance(extra, Mapping):
+        extra_effort = str(extra.get("reasoning_effort") or "").strip().lower()
+        if extra_effort:
+            return extra_effort not in _VOICE_BRIDGE_OFF_EFFORT_VALUES
+        if extra.get("enable_thinking") is True:
+            return True
+        if extra.get("enable_thinking") is False:
+            return False
+        if _voice_bridge_positive_int(extra.get("thinking_budget")) is not None:
+            return True
+        thinking_cfg = extra.get("thinking")
+        if isinstance(thinking_cfg, Mapping):
+            t_type = str(thinking_cfg.get("type") or "").strip().lower()
+            if t_type in ("enabled", "adaptive"):
+                return True
+            if t_type == "disabled":
+                return False
+            if _voice_bridge_positive_int(thinking_cfg.get("budget_tokens")) is not None:
+                return True
+
+    model_candidates: list[str] = [
+        str(getattr(provider, "model", "") or "").strip(),
+        str(getattr(provider, "model_name", "") or "").strip(),
+        str(cfg.get("model") or "").strip(),
+        str(cfg.get("id") or "").strip(),
+    ]
+    get_model = getattr(provider, "get_model", None)
+    if callable(get_model):
+        try:
+            resolved = get_model()
+            if isinstance(resolved, str) and resolved.strip():
+                model_candidates.append(resolved.strip())
+        except Exception:
+            pass
+    for name in model_candidates:
+        if name and _VOICE_BRIDGE_THINKING_MODEL_RE.search(name):
+            return True
+
+    try:
+        from companion_v2.model_gateway.aux_dispatch import is_thinking_model_provider
+
+        if is_thinking_model_provider(provider):
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _resolve_voice_drift_bridge_max_tokens(provider: Any, base_max_tokens: int = 24) -> int | None:
+    """Return ``None`` (omit cap) for thinking-capable providers to prevent mid-thought starvation."""
+    if _is_voice_bridge_thinking_provider(provider):
+        return None
+    return max(1, int(base_max_tokens))
+
+
 async def resolve_group_drift_bridge_text(
     tier: VoiceIntentTier,
     *,
@@ -1476,7 +1600,9 @@ async def resolve_group_drift_bridge_text(
                         if "temperature" in sig.parameters:
                             call_kwargs["temperature"] = 0.45
                         if "max_tokens" in sig.parameters:
-                            call_kwargs["max_tokens"] = 24
+                            resolved_max_tokens = _resolve_voice_drift_bridge_max_tokens(provider, 24)
+                            if resolved_max_tokens is not None:
+                                call_kwargs["max_tokens"] = resolved_max_tokens
                     except (TypeError, ValueError):
                         pass
                     raw_out = await asyncio.wait_for(text_chat(**call_kwargs), timeout=budget)
