@@ -12,7 +12,7 @@ from companion_v2.execution.sap_json_repair import (
 )
 from companion_v2.sources.privacy import redact_public_text
 from .calendar import event_data
-from .models import Schedule
+from .models import INTERRUPTIBILITY_CHOICES as INTERRUPTIBILITIES, Schedule
 from .planning_config import (
     PLANNING_DENSITY_BALANCED,
     PLANNING_DENSITY_FULL_DAY,
@@ -39,7 +39,7 @@ calendar_context 是当日语境，节日名不等于放假、调休或节气，
 长期规划保留有价值的未来节点，当天规划把已提供目标拆成可执行小步，避免重复；暂停目标不续排。若昨日留有睡眠欠债或未完心绪，可顺势安排恢复时间，或自然延续角色自己的兴趣。用户自述和未接受约定仅供协商，不替用户承诺、接受安排或登记发送提醒。
 延续兴趣时区分真实目标与角色此前随口说过的决心；旧计划、反复尝试和“明天再试”不自动成为必须续排的任务。conversation 材料中某件事已被用户劝停或自然收尾时，结合原话调整安排，不为继续同一段聊天剧情反复排入日程；角色仍有自己的兴趣，也不等于用户需要持续收到进度。
 计划不等于完成，过时或离线没回执的事不补成经历，阅读、创作和现实动作由实际能力执行。若事项本身是阅读原文或文学创作，可分别附 routine="reading" 或 routine="writing"，以便调度；普通工作文案、日记和写字练习不用标为文学创作。若材料提供 content_authoring 且 enabled=true，可按角色气质、创作方向与距上次创作间隔，在合适时段偶尔安排文学创作或续写（附 routine="writing"），不必每天安排。冲突供协调，不强制拒绝聊天；材料截断时不声称查遍全部。
-daily/horizon 输出 {"items":[{"title":"计划标题","start":"含时区ISO时间","minutes":30,"detail":"准备如何做","goal_id":null,"parent_id":null,"routine":"reading","presence":"阅读中","interruptibility":"free"}]}；无新安排用空数组。goal_id/parent_id/routine/presence/interruptibility 可省略，有关联只用材料中的目标或日历 ID；presence 可选填 2–8 字公开短状态词（如“阅读中”“散步中”“排练中”），仅写对外可见状态，不泄露隐私或细碎细节；interruptibility 可选填 "busy"（需专注、不便立刻回消息，如开会/上课/答辩/看诊/整理资料）或 "free"（休闲/用餐/休息、可随时看手机）；身份、来源、控制 ID 与保存由程序负责，不另造控制字段。
+daily/horizon 输出 {"items":[{"title":"计划标题","start":"含时区ISO时间","minutes":30,"detail":"准备如何做","goal_id":null,"parent_id":null,"routine":"reading","presence":"阅读中","interruptibility":"free"}]}；无新安排用空数组。goal_id/parent_id/routine/presence/interruptibility 可省略，有关联只用材料中的目标或日历 ID；presence 可选填 2–8 字公开短状态词（如“阅读中”“散步中”“排练中”），仅写对外可见状态，不泄露隐私或细碎细节；interruptibility 可选填 "free"（休闲/用餐/休息、可随时看手机）、"busy"（需专注、不便立刻回消息，如开会/上课/排练/整理资料）或 "do_not_disturb"（严禁打扰，如正式考试/答辩/演出/看诊）；身份、来源、控制 ID 与保存由程序负责，不另造控制字段。
 refine 只输出 {"detail":"指定期次接下来准备怎么做"}，不改时间、不替换其他期次、不宣称完成。仅返回任务要求的 JSON，不附推理、来源编号或检查过程。
 """ + ACTIVITY_KIND_HINT
 
@@ -492,9 +492,6 @@ def _normalize_presence(raw) -> str:
     return compact[:8]
 
 
-INTERRUPTIBILITIES = frozenset(("busy", "free"))
-
-
 def normalize_activity_kind(raw) -> str:
     if type(raw) is not str:
         return ""
@@ -503,12 +500,12 @@ def normalize_activity_kind(raw) -> str:
 
 
 def _normalize_interruptibility(raw) -> str:
-    """Accept an optional structured busy/free marker for busy-gate routing."""
+    """Accept an optional structured ``free | busy | do_not_disturb`` marker for busy-gate routing."""
     if raw is None:
         return ""
     if type(raw) is not str:
         raise ValueError("invalid interruptibility")
-    cleaned = raw.strip().lower()
+    cleaned = raw.strip().lower().replace("-", "_")
     if not cleaned:
         return ""
     if cleaned not in INTERRUPTIBILITIES:

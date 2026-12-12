@@ -39,15 +39,18 @@ BUSY_MINUTES = 120
 
 
 def busy_plan(*, start, minutes=BUSY_MINUTES, title="项目会议", detail="", presence="",
-              state="accepted", kind="role_plan", record_id="plan"):
+              state="accepted", kind="role_plan", record_id="plan", interruptibility=""):
     """One calendar record shaped exactly like ``CalendarService.command(create)``."""
-    return {record_id: {"id": record_id, "revision": 1, "kind": kind, "state": state, "title": title,
-                        "detail": detail, "presence": presence,
-                        "schedule": {"anchor": start.isoformat(), "timezone_name": "UTC",
-                                     "frequency": "once", "interval": 1, "count": None, "fold": 0,
-                                     "gap_policy": "reject"},
-                        "duration_minutes": minutes, "sources": [], "exceptions": {}, "accepted_by": [],
-                        "changed_by": {}, "reminder_id": None}}
+    record = {"id": record_id, "revision": 1, "kind": kind, "state": state, "title": title,
+              "detail": detail, "presence": presence,
+              "schedule": {"anchor": start.isoformat(), "timezone_name": "UTC",
+                           "frequency": "once", "interval": 1, "count": None, "fold": 0,
+                           "gap_policy": "reject"},
+              "duration_minutes": minutes, "sources": [], "exceptions": {}, "accepted_by": [],
+              "changed_by": {}, "reminder_id": None}
+    if interruptibility:
+        record["planning"] = {"interruptibility": interruptibility}
+    return {record_id: record}
 
 
 def gate_settings(**changes):
@@ -83,9 +86,9 @@ class BusyGateJudgementTests(unittest.TestCase):
         self.assertFalse(defaults.busy_reply_gate_enabled)
         self.assertEqual((defaults.busy_reply_min_delay_seconds, defaults.busy_reply_max_delay_seconds,
                           defaults.busy_reply_proactive_resume_buffer_minutes), (60, 300, 10))
-        self.assertIn("上课", defaults.busy_activity_keywords)
-        self.assertIn("休息", defaults.busy_exclude_keywords)
-        self.assertIn("救命", defaults.busy_urgent_keywords)
+        self.assertEqual(defaults.busy_activity_keywords, ())
+        self.assertEqual(defaults.busy_exclude_keywords, ())
+        self.assertEqual(defaults.busy_urgent_keywords, ())
         for bad in ({"busy_reply_min_delay_seconds": 901},
                     {"busy_reply_proactive_resume_buffer_minutes": -1},
                     {"busy_reply_gate_enabled": "yes"},
@@ -103,28 +106,32 @@ class BusyGateJudgementTests(unittest.TestCase):
                 keywords(bad, field="x")
 
     def test_busy_context_honours_the_switch_window_and_exclusions(self):
-        disabled = busy_context(busy_plan(start=NOW).values(), now=NOW, settings=gate_settings())
+        disabled = busy_context(busy_plan(start=NOW, interruptibility="busy").values(), now=NOW, settings=gate_settings())
         self.assertEqual(disabled["reason"], "disabled")
         settings = gate_settings(busy_reply_gate_enabled=True)
-        active = busy_context(busy_plan(start=NOW).values(), now=NOW, settings=settings)
+        active = busy_context(busy_plan(start=NOW, interruptibility="busy").values(), now=NOW, settings=settings)
         self.assertTrue(active["busy"])
         self.assertEqual(active["until"], NOW + timedelta(minutes=BUSY_MINUTES))
         self.assertEqual(active["schedule"], "项目会议")
-        self.assertFalse(busy_context(busy_plan(start=NOW + timedelta(minutes=5)).values(), now=NOW,
+        self.assertFalse(busy_context(busy_plan(start=NOW + timedelta(minutes=5), interruptibility="busy").values(), now=NOW,
                                       settings=settings)["busy"])
-        self.assertFalse(busy_context(busy_plan(start=NOW - timedelta(minutes=BUSY_MINUTES + 1)).values(),
+        self.assertFalse(busy_context(busy_plan(start=NOW - timedelta(minutes=BUSY_MINUTES + 1), interruptibility="busy").values(),
                                       now=NOW, settings=settings)["busy"])
         self.assertEqual(busy_context((), now=NOW, settings=settings)["reason"], "schedule_not_busy")
 
     def test_leisure_sleep_and_unaccepted_calendar_never_delay(self):
-        settings = gate_settings(busy_reply_gate_enabled=True)
+        settings = gate_settings(
+            busy_reply_gate_enabled=True,
+            busy_activity_keywords='["上课","开会","忙碌"]',
+            busy_exclude_keywords='["午休","休息","打游戏","摸鱼"]',
+        )
         for plan in (busy_plan(start=NOW, title="午休"), busy_plan(start=NOW, title="上课", state="proposed"),
                      busy_plan(start=NOW, title="上课", kind="user_report"),
                      busy_plan(start=NOW, title="陪朋友", detail="在打游戏"),
                      busy_plan(start=NOW, title="上课时偷偷摸鱼"),
                      busy_plan(start=NOW, title="看书", detail="安静地休息一下")):
             self.assertFalse(busy_context(plan.values(), now=NOW, settings=settings)["busy"], plan)
-        # An exclusion keyword outranks an activity keyword, exactly as in V1.
+        # An exclusion keyword outranks an activity keyword when operator configured legacy lists.
         self.assertFalse(is_busy_text("上课时摸鱼", settings))
         self.assertTrue(is_busy_text("在上课", settings))
         self.assertTrue(busy_context(busy_plan(start=NOW, title="看书", detail="在开会").values(), now=NOW,
@@ -134,8 +141,9 @@ class BusyGateJudgementTests(unittest.TestCase):
 
     def test_defer_seconds_stays_inside_the_configured_interval(self):
         settings = gate_settings(busy_reply_gate_enabled=True, busy_reply_min_delay_seconds=60,
-                                 busy_reply_max_delay_seconds=300)
-        active = busy_context(busy_plan(start=NOW).values(), now=NOW, settings=settings)
+                                 busy_reply_max_delay_seconds=300,
+                                 busy_urgent_keywords='["救命","快回"]')
+        active = busy_context(busy_plan(start=NOW, interruptibility="busy").values(), now=NOW, settings=settings)
         samples = [defer_seconds(settings, now=NOW, busy=active) for _ in range(200)]
         self.assertTrue(all(60 <= value <= 300 for value in samples), (min(samples), max(samples)))
         self.assertGreater(len(set(samples)), 1)  # V1 drew uniformly inside the interval.
@@ -153,8 +161,9 @@ class BusyGateJudgementTests(unittest.TestCase):
         self.assertEqual(defer_seconds(zero, now=NOW, busy=active), 0.0)
 
     def test_bypass_reason_migrates_the_v1_intent(self):
-        self.assertEqual(bypass_reason("救命，我受伤了"), "urgent_or_safety")
-        self.assertEqual(bypass_reason("现在就回家"), "urgent_or_safety")
+        urgent_settings = gate_settings(busy_urgent_keywords='["救命","现在就回"]')
+        self.assertEqual(bypass_reason("救命，我受伤了", settings=urgent_settings), "urgent_or_safety")
+        self.assertEqual(bypass_reason("现在就回家", settings=urgent_settings), "urgent_or_safety")
         self.assertEqual(bypass_reason("/状态"), "command")
         self.assertEqual(bypass_reason("！修复"), "command")
         self.assertEqual(bypass_reason("陪伴设置"), "management_command")
@@ -167,7 +176,7 @@ class BusyGateJudgementTests(unittest.TestCase):
     def test_proactive_resume_uses_the_busy_end_plus_the_configured_buffer(self):
         settings = gate_settings(busy_reply_gate_enabled=True,
                                  busy_reply_proactive_resume_buffer_minutes=10)
-        active = busy_context(busy_plan(start=NOW, minutes=30).values(), now=NOW, settings=settings)
+        active = busy_context(busy_plan(start=NOW, minutes=30, interruptibility="busy").values(), now=NOW, settings=settings)
         self.assertEqual(proactive_defer_until(settings, active, now=NOW), NOW + timedelta(minutes=40))
         self.assertIsNone(proactive_defer_until(settings, busy_context((), now=NOW, settings=settings), now=NOW))
         self.assertIsNone(proactive_defer_until(gate_settings(), active, now=NOW))
@@ -244,9 +253,11 @@ class BusyGateHostTests(HostFixture, unittest.IsolatedAsyncioTestCase):
                            changes={busy_gate.GROUP + "." + key: value for key, value in changes.items()},
                            reset=(), expected_revision=snapshot.revision, observed_at=self.clock.now())
 
-    def calendar(self, app, context, *, start, **changes):
+    def calendar(self, app, context, *, start, interruptibility="busy", **changes):
+        planning = {"interruptibility": interruptibility} if interruptibility else None
         return app.calendar.command(context, identifier="plan", action="create", expected_revision=0,
-                                    operation_key="plan", data=plan_data(start=start, **changes))
+                                    operation_key="plan", data=plan_data(start=start, **changes),
+                                    planning=planning)
 
     def times(self, app, batch):
         row = app.flow.row(batch)
@@ -398,7 +409,7 @@ class BusyGateHostTests(HostFixture, unittest.IsolatedAsyncioTestCase):
         self.advance(app, 1)
         await self.done(app, batch)
         self.calendar(app, context, start=NOW)
-        self.gate(app, context, {"busy_reply_gate_enabled": True})
+        self.gate(app, context, {"busy_reply_gate_enabled": True, "busy_urgent_keywords": '["救命"]'})
         from companion_v2.conversation.busy_gate import SettingsReader
         settings = SettingsReader(app.runtime).read(context)
         for index, text in enumerate(("救命，我现在很不舒服", "/状态", "陪伴设置")):
@@ -487,9 +498,11 @@ class BusyGateProactiveTests(ContactScheduleFixture, unittest.IsolatedAsyncioTes
                            changes={busy_gate.GROUP + "." + key: value for key, value in changes.items()},
                            reset=(), expected_revision=snapshot.revision, observed_at=self.clock.now())
 
-    def calendar(self, app, context, *, start, **changes):
+    def calendar(self, app, context, *, start, interruptibility="busy", **changes):
+        planning = {"interruptibility": interruptibility} if interruptibility else None
         return app.calendar.command(context, identifier="plan", action="create", expected_revision=0,
-                                    operation_key="plan", data=plan_data(start=start, **changes))
+                                    operation_key="plan", data=plan_data(start=start, **changes),
+                                    planning=planning)
 
     def open_commitment(self, app, context, *, identifier="appointment", minutes=20):
         """One human-accepted commitment, so the calendar can emit a real occurrence."""
