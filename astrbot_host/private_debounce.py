@@ -20,6 +20,7 @@ from urllib.parse import urlparse
 from companion_v2.conversation import debounce_log
 from companion_v2.conversation.media.models import MAX_INPUT_IMAGES
 from companion_v2.conversation.private_debounce import (
+    DEFAULT_IMAGE_HOLD_TTL_MINUTES,
     Policy,
     has_deferral_or_media_cue,
     merge_texts,
@@ -29,8 +30,13 @@ from companion_v2.conversation.private_debounce import (
 
 logger = logging.getLogger(__name__)
 
+_UNSET = object()
+
 DEFAULT_LAYA_UNFINISHED_EXTENSION_SECONDS = 2.5
 DEFAULT_LAYA_UNCERTAIN_EXTENSION_SECONDS = 1.2
+
+STICKER_IMAGE_SUBTYPES = frozenset({"1", "2", "3", "4", "7", "8", "9"})
+_NON_PURE_IMAGE_KINDS = frozenset({"Face", "Forward", "Node", "Nodes"})
 
 _STICKER_SUMMARY_KEYWORDS = (
     "动画表情",
@@ -52,19 +58,37 @@ def _attachment_kind(part: Any) -> str:
     return type(part).__name__
 
 
-def _is_pure_image_input(text: Any, attachments: tuple[Any, ...] | list[Any]) -> bool:
+def _event_has_non_pure_image_parts(event: Any) -> bool:
+    parts = getattr(getattr(event, "message_obj", None), "message", None)
+    if not isinstance(parts, (list, tuple)):
+        return False
+    return any(_attachment_kind(part) in _NON_PURE_IMAGE_KINDS for part in parts)
+
+
+def _is_pure_image_input(text: Any, attachments: tuple[Any, ...] | list[Any], event: Any = None) -> bool:
     if str(text or "").strip():
         return False
     if not attachments:
         return False
+    if event is not None and _event_has_non_pure_image_parts(event):
+        return False
     return all(_attachment_kind(part) == "Image" for part in attachments)
 
 
-def _is_nonzero_subtype(value: Any) -> bool:
+def is_sticker_image_subtype(value: Any) -> bool:
+    """Whether an OneBot/NTQQ image sub_type explicitly identifies a sticker/meme.
+
+    Matches only known QQ sticker/meme sub-types (``1, 2, 3, 4, 7, 8, 9``) so
+    ordinary photos (``0``) and NTQQ screenshots/special albums (e.g. ``13``)
+    are not misclassified as stickers.
+    """
     if value is None or type(value) is bool:
         return False
     text = str(value).strip().lower()
-    return bool(text and text not in {"0", "none", "null", "false"})
+    return text in STICKER_IMAGE_SUBTYPES
+
+
+_is_nonzero_subtype = is_sticker_image_subtype
 
 
 def _is_sticker_summary(value: Any) -> bool:
@@ -396,6 +420,7 @@ class HeldImageEntry:
     attachments: tuple[Any, ...]
     message_id: str | None = None
     temp_files: tuple[str, ...] = ()
+    verified_local_paths: frozenset[str] = frozenset()
 
 
 @dataclass
@@ -405,6 +430,7 @@ class HeldImageSlot:
     created: float = 0.0
     updated: float = 0.0
     scope_key: tuple[str, str, str] | None = None
+    ttl_seconds: float | None = float(DEFAULT_IMAGE_HOLD_TTL_MINUTES * 60)
 
     @property
     def image_count(self) -> int:
@@ -580,14 +606,134 @@ class PrivateDebounce:
         pending = self._pending.get(key)
         return pending is not None and pending.state in {"collecting", "active"}
 
-    def has_held_images(self, key: str) -> bool:
-        """Whether ``key`` currently has static images held by infinite image debounce."""
+    def has_active_pure_image(self, key: str) -> bool:
+        """Whether ``key`` currently has a collecting/active non-sticker pure-image burst."""
+        pending = self._pending.get(key)
+        return (
+            pending is not None
+            and pending.state in {"collecting", "active"}
+            and pending.is_pure_image_burst
+            and not pending.is_pure_sticker_or_animated_burst
+        )
+
+    def _prune_expired_held_slot(
+        self,
+        key: str,
+        *,
+        ttl_seconds: Any = _UNSET,
+    ) -> HeldImageSlot | None:
+        """Drop and clean up a held-image slot if it has exceeded its configured TTL."""
         slot = self._held_images.get(key)
+        if slot is None:
+            return None
+        effective_ttl = slot.ttl_seconds if ttl_seconds is _UNSET else ttl_seconds
+        if effective_ttl is not None and effective_ttl > 0 and (self._clock() - slot.updated) > effective_ttl:
+            self._held_images.pop(key, None)
+            removed = slot.image_count
+            for entry in slot.entries:
+                _cleanup_temp_files(entry.temp_files)
+            if self._log_enabled:
+                logger.info(
+                    "[CompanionV2] 私聊无限图片暂存已过期自动清理 target=%s removed_images=%d ttl_s=%.0f",
+                    key, removed, effective_ttl,
+                )
+            return None
+        return slot
+
+    @staticmethod
+    def _collect_verified_local_paths(attachments: tuple[Any, ...] | list[Any]) -> frozenset[str]:
+        verified: set[str] = set()
+        for part in attachments:
+            if _attachment_kind(part) != "Image":
+                continue
+            for attr in ("path", "file", "url"):
+                val = getattr(part, attr, None)
+                if isinstance(val, str):
+                    cleaned = val.strip()
+                    if cleaned and not cleaned.startswith(("http://", "https://", "data:", "base64://")) and os.path.isfile(cleaned):
+                        verified.add(cleaned)
+        return frozenset(verified)
+
+    @staticmethod
+    def _surviving_held_attachments(entry: HeldImageEntry) -> tuple[Any, ...]:
+        """Drop held images whose previously verified local file has since vanished."""
+        if not entry.verified_local_paths:
+            return entry.attachments
+        surviving: list[Any] = []
+        for part in entry.attachments:
+            if _attachment_kind(part) != "Image":
+                surviving.append(part)
+                continue
+            verified_refs = [
+                str(getattr(part, attr, "") or "").strip()
+                for attr in ("path", "file", "url")
+                if str(getattr(part, attr, "") or "").strip() in entry.verified_local_paths
+            ]
+            if verified_refs and not any(os.path.isfile(ref) for ref in verified_refs):
+                continue
+            surviving.append(part)
+        return tuple(surviving)
+
+    @staticmethod
+    async def _localize_held_attachments(
+        attachments: tuple[Any, ...] | list[Any],
+        owner_event: Any,
+    ) -> tuple[str, ...]:
+        """Eagerly localize remote Image URLs before holding so OneBot rkey URLs cannot expire."""
+        localized: list[str] = []
+        for part in attachments:
+            if _attachment_kind(part) != "Image":
+                continue
+            existing_local = ""
+            for attr in ("path", "file"):
+                val = getattr(part, attr, None)
+                if isinstance(val, str) and val.strip() and os.path.isfile(val.strip()):
+                    existing_local = val.strip()
+                    break
+            if existing_local:
+                continue
+            converter = getattr(part, "convert_to_file_path", None)
+            if not callable(converter):
+                continue
+            try:
+                result = await converter()
+            except Exception as error:
+                logger.debug(
+                    "[CompanionV2] 私聊暂存图片预本地化跳过 error_type=%s",
+                    type(error).__name__,
+                )
+                continue
+            local_path = str(result or "").strip()
+            if not local_path:
+                continue
+            try:
+                if hasattr(part, "path"):
+                    part.path = local_path
+            except Exception:
+                pass
+            try:
+                if hasattr(part, "file"):
+                    part.file = local_path
+            except Exception:
+                pass
+            if local_path not in localized:
+                localized.append(local_path)
+            untrack = getattr(owner_event, "untrack_temporary_local_file", None)
+            if callable(untrack):
+                try:
+                    untrack(local_path)
+                except Exception:
+                    pass
+        return tuple(localized)
+
+    def has_held_images(self, key: str, *, ttl_seconds: Any = _UNSET) -> bool:
+        """Whether ``key`` currently has unexpired static images held by infinite image debounce."""
+        slot = self._prune_expired_held_slot(key, ttl_seconds=ttl_seconds)
         return slot is not None and slot.image_count > 0
 
-    def held_image_count(self, key: str) -> int:
-        """Return the number of static images currently held for ``key``."""
-        slot = self._held_images.get(key)
+    def held_image_count(self, key: str, *, ttl_seconds: Any = _UNSET) -> int:
+        """Return the number of unexpired static images currently held for ``key``."""
+        slot = self._prune_expired_held_slot(key, ttl_seconds=ttl_seconds)
         return slot.image_count if slot is not None else 0
 
     def clear_held_images(self, key: str) -> int:
@@ -786,7 +932,7 @@ class PrivateDebounce:
             prototype_router=prototype_router,
             query_vector=query_vector,
         )
-        incoming_pure_image = _is_pure_image_input(text, incoming_attachments)
+        incoming_pure_image = _is_pure_image_input(text, incoming_attachments, event=event)
         incoming_is_sticker = bool(
             incoming_pure_image and is_sticker_or_animated_image(event, incoming_attachments)
         )
@@ -950,14 +1096,17 @@ class PrivateDebounce:
         getter = getattr(event, "get_platform_name", None)
         official = callable(getter) and getter() in {"qq_official", "qq_official_webhook"}
         bodies = []
+        has_face = False
         for part in parts:
             kind = getattr(getattr(part, "type", None), "value", getattr(part, "type", None))
             text = getattr(part, "text", None)
             if kind == "Plain" and isinstance(text, str):
                 bodies.append(part)
+            elif kind == "Face":
+                has_face = True
             elif not (official and kind == "At" and getattr(part, "qq", None) == "qq_official"):
                 return None
-        return (parts, bodies) if bodies else None
+        return (parts, bodies) if (bodies or has_face) else None
 
     @staticmethod
     def private_plain_text(event):
@@ -992,6 +1141,8 @@ class PrivateDebounce:
                 attachments.append(part)
             elif part_kind == "Plain" and isinstance(getattr(part, "text", None), str):
                 texts.append(part.text)
+            elif part_kind == "Face":
+                continue
             elif official and part_kind == "At" and getattr(part, "qq", None) == "qq_official":
                 continue
             else:
@@ -1062,7 +1213,14 @@ class PrivateDebounce:
             if prior is not owner_event:
                 self._transfer_attachment_files(pending.attachments, prior, owner_event)
 
-    def _store_pending_as_held(self, pending: Pending, owner_event: Any) -> HeldImageSlot:
+    def _store_pending_as_held(
+        self,
+        pending: Pending,
+        owner_event: Any,
+        *,
+        ttl_seconds: float | None = float(DEFAULT_IMAGE_HOLD_TTL_MINUTES * 60),
+        extra_temp_files: tuple[str, ...] = (),
+    ) -> HeldImageSlot:
         now = self._clock()
         slot = self._held_images.get(pending.key)
         if slot is None:
@@ -1071,10 +1229,12 @@ class PrivateDebounce:
                 created=now,
                 updated=now,
                 scope_key=_extract_event_scope_key(owner_event),
+                ttl_seconds=ttl_seconds,
             )
             self._held_images[pending.key] = slot
         else:
             slot.updated = now
+            slot.ttl_seconds = ttl_seconds
             if slot.scope_key is None:
                 slot.scope_key = _extract_event_scope_key(owner_event)
         entry_atts = (
@@ -1082,8 +1242,16 @@ class PrivateDebounce:
             if len(pending.entry_attachments) == len(pending.entries)
             else [tuple(pending.attachments) if idx == 0 else () for idx in range(len(pending.entries))]
         )
-        for ticket, (ev, txt, cat), atts in zip(pending.tickets, pending.entries, entry_atts):
-            temp_files = self._detach_attachment_files_from_events(atts, ev, owner_event)
+        for idx, (ticket, (ev, txt, cat), atts) in enumerate(zip(pending.tickets, pending.entries, entry_atts)):
+            detached = self._detach_attachment_files_from_events(atts, ev, owner_event)
+            if idx == 0 and extra_temp_files:
+                merged_temp = list(detached)
+                for path in extra_temp_files:
+                    if path not in merged_temp:
+                        merged_temp.append(path)
+                temp_files = tuple(merged_temp)
+            else:
+                temp_files = detached
             slot.entries.append(
                 HeldImageEntry(
                     ticket=ticket,
@@ -1093,6 +1261,7 @@ class PrivateDebounce:
                     attachments=tuple(atts),
                     message_id=_extract_message_id(ev),
                     temp_files=temp_files,
+                    verified_local_paths=self._collect_verified_local_paths(atts),
                 )
             )
         return slot
@@ -1106,18 +1275,46 @@ class PrivateDebounce:
         overflow_to_hold: bool = False,
     ) -> tuple[int, HeldImageSlot | None]:
         """Prepend held images onto ``pending`` while strictly obeying ``MAX_INPUT_IMAGES``."""
-        held_images = slot.image_count
+        live_entries: list[HeldImageEntry] = []
+        for item in slot.entries:
+            surviving_atts = self._surviving_held_attachments(item)
+            if surviving_atts:
+                live_entries.append(
+                    HeldImageEntry(
+                        ticket=item.ticket,
+                        event=item.event,
+                        text=item.text,
+                        created_at=item.created_at,
+                        attachments=surviving_atts,
+                        message_id=item.message_id,
+                        temp_files=item.temp_files,
+                        verified_local_paths=item.verified_local_paths,
+                    )
+                )
+            else:
+                _cleanup_temp_files(item.temp_files)
+        if not live_entries:
+            return 0, None
+        live_slot = HeldImageSlot(
+            key=slot.key,
+            entries=live_entries,
+            created=slot.created,
+            updated=slot.updated,
+            scope_key=slot.scope_key,
+            ttl_seconds=slot.ttl_seconds,
+        )
+        held_images = live_slot.image_count
         pending_images = sum(1 for part in pending.attachments if _attachment_kind(part) == "Image")
         if held_images <= 0:
             return 0, None
 
         if held_images + pending_images <= MAX_INPUT_IMAGES:
-            prepended_entries = [(item.event, item.text, item.created_at) for item in slot.entries]
-            prepended_tickets = [item.ticket for item in slot.entries]
-            prepended_attachments = [part for item in slot.entries for part in item.attachments]
-            prepended_entry_atts = [tuple(item.attachments) for item in slot.entries]
-            prepended_stickers = [False for _ in slot.entries]
-            for item in slot.entries:
+            prepended_entries = [(item.event, item.text, item.created_at) for item in live_slot.entries]
+            prepended_tickets = [item.ticket for item in live_slot.entries]
+            prepended_attachments = [part for item in live_slot.entries for part in item.attachments]
+            prepended_entry_atts = [tuple(item.attachments) for item in live_slot.entries]
+            prepended_stickers = [False for _ in live_slot.entries]
+            for item in live_slot.entries:
                 self._reattach_attachment_files(item.temp_files, owner_event)
             pending.entries = [*prepended_entries, *pending.entries]
             pending.tickets = [*prepended_tickets, *pending.tickets]
@@ -1130,12 +1327,12 @@ class PrivateDebounce:
             # Pure static image arrival pushed total past MAX_INPUT_IMAGES (e.g. 7 held + 2 in one bubble).
             # Flush the first MAX_INPUT_IMAGES immediately and retain overflow in a fresh HeldImageSlot.
             budget = MAX_INPUT_IMAGES - held_images
-            prepended_entries = [(item.event, item.text, item.created_at) for item in slot.entries]
-            prepended_tickets = [item.ticket for item in slot.entries]
-            prepended_attachments = [part for item in slot.entries for part in item.attachments]
-            prepended_entry_atts = [tuple(item.attachments) for item in slot.entries]
-            prepended_stickers = [False for _ in slot.entries]
-            for item in slot.entries:
+            prepended_entries = [(item.event, item.text, item.created_at) for item in live_slot.entries]
+            prepended_tickets = [item.ticket for item in live_slot.entries]
+            prepended_attachments = [part for item in live_slot.entries for part in item.attachments]
+            prepended_entry_atts = [tuple(item.attachments) for item in live_slot.entries]
+            prepended_stickers = [False for _ in live_slot.entries]
+            for item in live_slot.entries:
                 self._reattach_attachment_files(item.temp_files, owner_event)
 
             kept_pending_atts: list[Any] = []
@@ -1175,6 +1372,7 @@ class PrivateDebounce:
                             attachments=tuple(overflow_here),
                             message_id=_extract_message_id(ev),
                             temp_files=overflow_temp,
+                            verified_local_paths=self._collect_verified_local_paths(overflow_here),
                         )
                     )
             pending.entries = [*prepended_entries, *pending.entries]
@@ -1190,7 +1388,8 @@ class PrivateDebounce:
                     entries=overflow_entries,
                     created=now,
                     updated=now,
-                    scope_key=slot.scope_key or _extract_event_scope_key(owner_event),
+                    scope_key=live_slot.scope_key or _extract_event_scope_key(owner_event),
+                    ttl_seconds=live_slot.ttl_seconds,
                 )
             return held_images, remainder
 
@@ -1203,7 +1402,7 @@ class PrivateDebounce:
         carried_entry_atts: list[tuple[Any, ...]] = []
         carried_stickers: list[bool] = []
         carried_count = 0
-        for item in slot.entries:
+        for item in live_slot.entries:
             kept_item_atts: list[Any] = []
             for part in item.attachments:
                 if _attachment_kind(part) == "Image":
@@ -1230,26 +1429,119 @@ class PrivateDebounce:
             pending.entry_is_sticker = [*carried_stickers, *pending.entry_is_sticker]
         return carried_count, None
 
+    async def drain_images_for_non_text_event(
+        self,
+        key: str,
+        event: Any,
+        *,
+        ttl_seconds: Any = _UNSET,
+    ) -> tuple[tuple[tuple[Any, str, Any], ...], tuple[Any, ...]]:
+        """Drain unexpired held images and any active pure-image burst onto a non-text follow-up (e.g. Record)."""
+        if self._closed or not isinstance(key, str) or not key or event is None:
+            return (), ()
+        async with self._lock:
+            existing_parts = getattr(getattr(event, "message_obj", None), "message", ()) or ()
+            existing_image_count = sum(1 for part in existing_parts if _attachment_kind(part) == "Image")
+            budget = max(0, MAX_INPUT_IMAGES - existing_image_count)
+            drained_entries: list[tuple[Any, str, Any]] = []
+            drained_attachments: list[Any] = []
+
+            slot = self._prune_expired_held_slot(key, ttl_seconds=ttl_seconds)
+            if slot is not None:
+                self._held_images.pop(key, None)
+                for item in slot.entries:
+                    surviving_atts = self._surviving_held_attachments(item)
+                    kept_here: list[Any] = []
+                    for part in surviving_atts:
+                        if _attachment_kind(part) == "Image":
+                            if budget > 0:
+                                kept_here.append(part)
+                                budget -= 1
+                        else:
+                            kept_here.append(part)
+                    if kept_here:
+                        drained_entries.append((item.event, item.text, item.created_at))
+                        drained_attachments.extend(kept_here)
+                        self._reattach_attachment_files(item.temp_files, event)
+                    else:
+                        _cleanup_temp_files(item.temp_files)
+
+            pending = self._pending.get(key)
+            if (
+                pending is not None
+                and pending.state in {"collecting", "active"}
+                and pending.is_pure_image_burst
+                and not pending.is_pure_sticker_or_animated_burst
+            ):
+                self._cancel_prewarm(pending)
+                self._detach(pending)
+                pending.state = "superseded"
+                pending.wake.set()
+                entry_atts = (
+                    pending.entry_attachments
+                    if len(pending.entry_attachments) == len(pending.entries)
+                    else [tuple(pending.attachments) if idx == 0 else () for idx in range(len(pending.entries))]
+                )
+                for (ev, txt, cat), atts in zip(pending.entries, entry_atts):
+                    kept_here = []
+                    for part in atts:
+                        if _attachment_kind(part) == "Image":
+                            if budget > 0:
+                                kept_here.append(part)
+                                budget -= 1
+                        else:
+                            kept_here.append(part)
+                    if kept_here:
+                        self._transfer_attachment_files(kept_here, ev, event)
+                        if pending.owner is not ev:
+                            self._transfer_attachment_files(kept_here, pending.owner, event)
+                        drained_entries.append((ev, txt, cat))
+                        drained_attachments.extend(kept_here)
+
+            if self._log_enabled and drained_attachments:
+                logger.info(
+                    "[CompanionV2] 私聊暂存/待合并图片已随语音消息并入本轮 target=%s carried_images=%d",
+                    key,
+                    sum(1 for part in drained_attachments if _attachment_kind(part) == "Image"),
+                )
+            return tuple(drained_entries), tuple(drained_attachments)
+
     @staticmethod
     def replace_private_plain_text(event, text):
-        """Replace only the body while retaining the latest native event identity."""
+        """Replace only the body while retaining the latest native event identity and inline Face parts."""
         message_obj = getattr(event, "message_obj", None)
         parsed = PrivateDebounce._private_text_parts(event)
         if parsed is None:
             return False
         parts, bodies = parsed
         try:
-            bodies[0].text = text
             output = []
-            body_added = False
-            for part in parts:
-                kind = getattr(getattr(part, "type", None), "value", getattr(part, "type", None))
-                if kind == "Plain":
-                    if not body_added:
+            if bodies:
+                bodies[0].text = text
+                body_added = False
+                for part in parts:
+                    kind = getattr(getattr(part, "type", None), "value", getattr(part, "type", None))
+                    if kind == "Plain":
+                        if not body_added:
+                            output.append(part)
+                            body_added = True
+                    else:
                         output.append(part)
-                        body_added = True
-                else:
-                    output.append(part)
+            else:
+                output = list(parts)
+                if str(text or "").strip():
+                    try:
+                        from astrbot.core.message.components import Plain
+                        plain_part: Any = Plain(text=text)
+                    except Exception:
+                        from types import SimpleNamespace
+                        plain_part = SimpleNamespace(type="Plain", text=text)
+                    insert_at = 1 if (
+                        output
+                        and getattr(getattr(output[0], "type", None), "value", getattr(output[0], "type", None)) == "At"
+                        and getattr(output[0], "qq", None) == "qq_official"
+                    ) else 0
+                    output.insert(insert_at, plain_part)
             message_obj.message = output
             message_obj.message_str = text
             event.message_str = text
@@ -1304,15 +1596,17 @@ class PrivateDebounce:
                 return "bypass"
             if pending.state == "finished" or not self._is_live(pending):
                 return "finished"
+            hold_ttl = getattr(policy, "image_hold_ttl_seconds", _UNSET) if policy is not None else _UNSET
             if self.should_bypass_for_active_runner(
                 event,
                 attachments=pending.attachments,
                 rollback_count=pending.rollback_count,
             ):
                 if not pending.is_pure_sticker_or_animated_burst:
-                    held_slot = self._held_images.pop(pending.key, None)
-                    if held_slot is not None:
-                        self._prepend_held_slot(pending, held_slot, event)
+                    if self._prune_expired_held_slot(pending.key, ttl_seconds=hold_ttl) is not None:
+                        held_slot = self._held_images.pop(pending.key, None)
+                        if held_slot is not None:
+                            self._prepend_held_slot(pending, held_slot, event)
                 self._transfer_pending_files_to_owner(pending, event)
                 self._cancel_prewarm(pending)
                 pending.policy = policy
@@ -1327,9 +1621,10 @@ class PrivateDebounce:
                 if pending.state == "active" and pending.configured:
                     return "active"
                 if not pending.is_pure_sticker_or_animated_burst:
-                    held_slot = self._held_images.pop(pending.key, None)
-                    if held_slot is not None:
-                        self._prepend_held_slot(pending, held_slot, event)
+                    if self._prune_expired_held_slot(pending.key, ttl_seconds=hold_ttl) is not None:
+                        held_slot = self._held_images.pop(pending.key, None)
+                        if held_slot is not None:
+                            self._prepend_held_slot(pending, held_slot, event)
                 self._transfer_pending_files_to_owner(pending, event)
                 self._cancel_prewarm(pending)
                 pending.configured = True
@@ -1361,9 +1656,10 @@ class PrivateDebounce:
 
             if pure_image:
                 if not policy.image_active:
-                    held_slot = self._held_images.pop(pending.key, None)
-                    if held_slot is not None:
-                        self._prepend_held_slot(pending, held_slot, event)
+                    if self._prune_expired_held_slot(pending.key, ttl_seconds=hold_ttl) is not None:
+                        held_slot = self._held_images.pop(pending.key, None)
+                        if held_slot is not None:
+                            self._prepend_held_slot(pending, held_slot, event)
                     self._transfer_pending_files_to_owner(pending, event)
                     self._cancel_prewarm(pending)
                     pending.policy = policy
@@ -1374,13 +1670,19 @@ class PrivateDebounce:
                     return "bypass"
 
                 if policy.image_infinite:
-                    existing_slot = self._held_images.get(pending.key)
+                    existing_slot = self._prune_expired_held_slot(pending.key, ttl_seconds=hold_ttl)
                     held_count = existing_slot.image_count if existing_slot is not None else 0
                     incoming_count = sum(
                         1 for part in pending.attachments if _attachment_kind(part) == "Image"
                     )
                     if held_count + incoming_count < MAX_INPUT_IMAGES:
-                        slot = self._store_pending_as_held(pending, event)
+                        localized_files = await self._localize_held_attachments(pending.attachments, event)
+                        slot = self._store_pending_as_held(
+                            pending,
+                            event,
+                            ttl_seconds=policy.image_hold_ttl_seconds,
+                            extra_temp_files=localized_files,
+                        )
                         self._cancel_prewarm(pending)
                         pending.policy = policy
                         pending.configured = True
@@ -1418,11 +1720,12 @@ class PrivateDebounce:
                     return "active"
 
                 # Timed pure-image debounce: drain any previously held images first.
-                popped_slot = self._held_images.pop(pending.key, None)
-                if popped_slot is not None:
-                    self._prepend_held_slot(pending, popped_slot, event)
-                    if sum(1 for part in pending.attachments if _attachment_kind(part) == "Image") >= MAX_INPUT_IMAGES:
-                        pending.force_ready = True
+                if self._prune_expired_held_slot(pending.key, ttl_seconds=hold_ttl) is not None:
+                    popped_slot = self._held_images.pop(pending.key, None)
+                    if popped_slot is not None:
+                        self._prepend_held_slot(pending, popped_slot, event)
+                        if sum(1 for part in pending.attachments if _attachment_kind(part) == "Image") >= MAX_INPUT_IMAGES:
+                            pending.force_ready = True
                 self._transfer_pending_files_to_owner(pending, event)
                 pending.policy = policy
                 pending.configured = True
@@ -1433,15 +1736,16 @@ class PrivateDebounce:
                 self._ensure_wake_logged(pending)
                 return "active"
 
-            # Text / mixed / reply / forward turn: always drain any held static images.
-            held_slot = self._held_images.pop(pending.key, None)
-            if held_slot is not None:
-                carried, _ = self._prepend_held_slot(pending, held_slot, event)
-                if self._log_enabled and carried > 0:
-                    logger.info(
-                        "[CompanionV2] 私聊暂存图片已随文字并入本轮 target=%s carried_images=%d",
-                        pending.key, carried,
-                    )
+            # Text / mixed / reply / forward / face turn: always drain any unexpired held static images.
+            if self._prune_expired_held_slot(pending.key, ttl_seconds=hold_ttl) is not None:
+                held_slot = self._held_images.pop(pending.key, None)
+                if held_slot is not None:
+                    carried, _ = self._prepend_held_slot(pending, held_slot, event)
+                    if self._log_enabled and carried > 0:
+                        logger.info(
+                            "[CompanionV2] 私聊暂存图片已随文字并入本轮 target=%s carried_images=%d",
+                            pending.key, carried,
+                        )
             self._transfer_pending_files_to_owner(pending, event)
             if not policy.text_active:
                 self._cancel_prewarm(pending)

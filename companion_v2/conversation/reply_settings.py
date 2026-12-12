@@ -371,7 +371,8 @@ def private_debounce_settings(values):
             text_enabled=settings["private_debounce_text_enabled"],
             image_enabled=settings["private_debounce_image_enabled"],
             image_mode=image_mode,
-            image_wait_ms=image_wait_ms)
+            image_wait_ms=image_wait_ms,
+            image_hold_ttl_minutes=settings["private_debounce_image_hold_ttl_minutes"])
     except ValueError as error:
         raise ConfigurationError("reply_configuration_invalid",
                                  "private debounce timing is invalid") from error
@@ -480,6 +481,7 @@ def validate(values):
         "private_debounce_image_enabled",
         "private_debounce_image_mode",
         "private_debounce_image_wait_ms",
+        "private_debounce_image_hold_ttl_minutes",
     }
     wakeup = set(GROUP_WAKEUP_DEFAULTS)
     safety = set(GROUP_SAFETY_DEFAULTS)
