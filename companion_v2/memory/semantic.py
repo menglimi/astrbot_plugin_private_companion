@@ -3,10 +3,13 @@
 import asyncio
 from contextlib import closing
 import json
+import logging
 import threading
 
 from companion_v2.execution.models import TaskError
 from .models import owner_key
+
+logger = logging.getLogger(__name__)
 
 
 class MemorySemanticRecall:
@@ -44,30 +47,15 @@ class MemorySemanticRecall:
         owner, model = owner_key(context), prepared["model"]
         namespace, kind = arguments.get("namespace", "personal"), arguments.get("kind", "facts")
         try:
-            snapshot = query.recall_index.advance(context, namespace, kind)
-            with closing(query.index._open()) as db:
-                rows = db.execute("""SELECT d.* FROM recall_documents d LEFT JOIN recall_vectors v
-                    ON v.owner=d.owner AND v.id=d.id AND v.model=? AND v.hash=d.hash
-                    WHERE d.owner=? AND v.id IS NULL ORDER BY d.id LIMIT ?""",
-                    (model, snapshot["partition"], cfg["batch_size"])).fetchall()
-            eligible = []
-            for row in rows:
-                try:
-                    query.objects.read(context, row)
-                    eligible.append(row)
-                except TaskError:
-                    continue
+            _, _, eligible = await self._offload(
+                self._scan_batch, context, namespace, kind, model, "", cfg["batch_size"])
+            query.access.check(context)
             if eligible:
                 binding, embedded = await self.gateway.embed(owner,
                     [json.loads(r["document_json"])["text"][:8000] for r in eligible], cfg["embedding_provider"])
                 query.access.check(context)
                 if binding == model:
-                    for row, vector in zip(eligible, embedded):
-                        try:
-                            query.objects.read(context, row)
-                            query.index.put_vector(row["owner"], row["id"], model=model, values=vector, expected_hash=row["hash"])
-                        except (TaskError, ValueError):
-                            continue
+                    await self._offload(self._write_batch, context, eligible, embedded, model)
             return prepared
         except Exception:
             query.access.check(context)
@@ -79,10 +67,13 @@ class MemorySemanticRecall:
             return
         model = self.gateway.port.binding(cfg["embedding_provider"], "embedding")
         after = ""
+        checked = skipped = 0
         while True:
             snapshot, rows, eligible = await self._offload(
                 self._scan_batch, context, namespace, kind, model, after, cfg["batch_size"])
             query.access.check(context)
+            checked += len(rows)
+            skipped += len(rows) - len(eligible)
             if eligible:
                 binding, vectors = await self.gateway.embed(owner_key(context),
                     [json.loads(r["document_json"])["text"][:8000] for r in eligible], cfg["embedding_provider"])
@@ -93,6 +84,9 @@ class MemorySemanticRecall:
             if rows:
                 after = rows[-1]["id"]
             elif snapshot["ready"]:
+                if skipped:
+                    logger.debug("记忆向量补齐 kind=%s checked=%d source_validation_skipped=%d",
+                                 kind, checked, skipped)
                 break
             else:
                 after = ""
@@ -111,7 +105,9 @@ class MemorySemanticRecall:
             return None, (), ()
         query.access.check(context)
         snapshot = query.recall_index.advance(context, namespace, kind)
-        if cancelled.is_set():
+        # Replay is in change sequence order, while the scan cursor is a document
+        # ID. Advancing it before catch-up can permanently miss lower IDs.
+        if cancelled.is_set() or not snapshot["ready"]:
             return snapshot, (), ()
         with closing(query.index._open()) as db:
             rows = db.execute("""SELECT d.* FROM recall_documents d LEFT JOIN recall_vectors v

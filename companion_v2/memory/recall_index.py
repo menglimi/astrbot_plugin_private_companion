@@ -70,13 +70,18 @@ class RecallIndex:
         return sorted(rows, key=lambda row: row["sequence"])[:self.sync_items + 1]
 
     @staticmethod
-    def _remove(db, partition, producer=None, identifier=None):
+    def _remove(db, partition, producer=None, identifier=None, *, retain_vectors=False):
         condition, parameters = "owner = ?", [partition]
         if producer is not None:
             condition += " AND producer = ? AND object_id = ?"
             parameters.extend((producer, identifier))
         db.execute(f"DELETE FROM recall_lexical WHERE rowid IN (SELECT rowid FROM recall_documents WHERE {condition})", parameters)
-        db.execute(f"DELETE FROM recall_vectors WHERE owner = ? AND id IN (SELECT id FROM recall_documents WHERE {condition})", (partition, *parameters))
+        if not retain_vectors:
+            if producer is None:
+                db.execute("DELETE FROM recall_vectors WHERE owner = ?", (partition,))
+            else:
+                db.execute(f"DELETE FROM recall_vectors WHERE owner = ? AND id IN (SELECT id FROM recall_documents WHERE {condition})",
+                           (partition, *parameters))
         return bool(db.execute(f"DELETE FROM recall_documents WHERE {condition}", parameters).rowcount)
 
     @staticmethod
@@ -119,7 +124,8 @@ class RecallIndex:
             if not remaining:
                 exhausted = False
                 break
-            changed = self._remove(db, partition, "experience", view_id) or changed
+            changed = self._remove(db, partition, "experience", view_id,
+                                   retain_vectors=state.get("retain_vectors", False)) or changed
             used = 0
             try:
                 for document, metadata in self.objects.project(context, namespace, "experience", view_id, offset=0):
@@ -155,15 +161,20 @@ class RecallIndex:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT state_json FROM recall_sync WHERE partition = ?", (partition,)).fetchone()
             state = json.loads(row[0]) if row else None
-            if state and (state.get("projection_version") != self.projection_version
-                          or self._anchor(feeds, state["anchor"]["sequence"]) != state["anchor"]):
+            anchor = state.get("anchor") if state else None
+            if not anchor or self._anchor(feeds, anchor["sequence"]) != anchor:
                 state = None
             changed = False
-            if state is None:
-                changed = self._remove(db, partition)
+            if state is None or state.get("projection_version") != self.projection_version:
+                # v4 changes attribution. Vector lookup always joins on partition,
+                # model, document ID and hash, even across a restart mid-replay.
+                retain = bool(state and state.get("projection_version") == 3 and self.projection_version == 4)
+                changed = self._remove(db, partition, retain_vectors=retain)
                 state = {"generation": uuid4().hex, "after": 0, "pending": 0, "anchor": current,
                          "unavailable": False, "projection_version": self.projection_version,
                          "experience_bootstrap": "" if has_experience_feed else None}
+                if retain:
+                    state["retain_vectors"] = True
             db.execute("INSERT OR REPLACE INTO partition_owners VALUES (?, ?)", (partition, owner_key(context)))
             rows = self._changes(feeds, state["after"], current["sequence"])
             remaining = self.sync_items
@@ -171,7 +182,8 @@ class RecallIndex:
                 if not remaining:
                     break
                 if not state["pending"]:
-                    changed = self._remove(db, partition, row["kind"], row["object_id"]) or changed
+                    changed = self._remove(db, partition, row["kind"], row["object_id"],
+                                           retain_vectors=state.get("retain_vectors", False)) or changed
                 documents = iter(self.objects.project(context, namespace, row["kind"], row["object_id"], offset=state["pending"]))
                 used = 0
                 exhausted = True
@@ -199,6 +211,12 @@ class RecallIndex:
                 changed = self._bootstrap_experiences(
                     db, partition, context, namespace, state, remaining
                 ) or changed
+            if (state.get("retain_vectors") and state["after"] == current["sequence"]
+                    and state.get("experience_bootstrap") is None):
+                db.execute("""DELETE FROM recall_vectors WHERE owner = ? AND NOT EXISTS (
+                    SELECT 1 FROM recall_documents d WHERE d.owner = recall_vectors.owner
+                    AND d.id = recall_vectors.id AND d.hash = recall_vectors.hash)""", (partition,))
+                del state["retain_vectors"]
             state["anchor"] = current
             db.execute("INSERT OR REPLACE INTO recall_sync VALUES (?, ?)", (partition, encode(state)))
             if changed:

@@ -300,6 +300,30 @@ class MixedMemoryTests(MemoryFixture, unittest.IsolatedAsyncioTestCase):
         self.evidence("voyager")
         self.assertEqual(len(self.query("voyager", kind="sources").unwrap()["items"]), 1)
 
+    def test_v3_projection_reuses_only_matching_vectors_across_restart(self):
+        for number in range(3):
+            self.evidence(f"retained-{number}")
+        self.query("", kind="sources").unwrap()
+        docs = self.rows("recall_documents")
+        self.assertEqual(len(docs), 3)
+        partition = docs[0]["owner"]
+        for row in docs:
+            self.recall.index.put_vector(partition, row["id"], model="test@1", values=(1., 0.),
+                                         expected_hash=row["hash"])
+        with closing(sqlite3.connect(self.recall.index.path)) as db, db:
+            db.execute("UPDATE recall_sync SET state_json=json_set(state_json, '$.projection_version', 3) WHERE partition=?",
+                       (partition,))
+            db.execute("UPDATE recall_vectors SET hash='old' WHERE owner=? AND id=?", (partition, docs[0]["id"]))
+            db.execute("UPDATE recall_vectors SET id='removed' WHERE owner=? AND id=?", (partition, docs[1]["id"]))
+        self.recall.recall_index.sync_items = 1
+        first = self.recall.recall_index.advance(self.context, "personal", "sources")
+        self.assertFalse(first["ready"])
+        self.recall = MemoryQuery(self.memory)
+        final = self.recall.recall_index.advance(self.context, "personal", "sources")
+        self.assertTrue(final["ready"])
+        self.assertEqual([row["id"] for row in self.rows("recall_vectors")], [docs[2]["id"]])
+        self.assertNotIn("retain_vectors", final)
+
     def test_vector_scan_resumes_and_includes_the_last_candidate_in_exact_ranking(self):
         for number in range(4):
             self.evidence("background-" + str(number))
