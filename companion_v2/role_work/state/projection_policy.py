@@ -33,6 +33,99 @@ EMBODIED_PROSE_STATE_INSTRUCTION = (
 
 _SLEEP_EXECUTION_STATES = frozenset({"awake", "sleeping", "interrupted"})
 
+# Foreground chat-safe subsets of solver-maintained state blocks.
+# Background maintenance (`role_work/state/maintenance.py`) always reads full
+# raw records and never runs through this foreground projection.
+_FOREGROUND_CYCLE_KEYS = frozenset({
+    "applicability",
+    "phase",
+    "phase_expression",
+    "expression_prompt",
+})
+_FOREGROUND_AWAKE_SLEEP_KEYS = frozenset({
+    "state",
+    "awake_minutes",
+    "sleep_pressure",
+})
+_FOREGROUND_ACTIVE_SLEEP_KEYS = frozenset({
+    "state",
+    "timezone",
+    "planned_wake_at",
+    "slept_minutes",
+    "minutes_until_wake",
+    "early_interruptions",
+    "sleep_progress_note",
+    "pre_bedtime_state_stale",
+})
+
+
+def slim_foreground_simulation(simulation: Mapping[str, Any]) -> dict[str, Any]:
+    """Strip solver-internal metadata from ``role_state.simulation`` for foreground chat.
+
+    Removes verbose 22-field ``cycle_timeline`` solver internals, non-sleeping
+    18-field ``sleep_execution`` receipts, internal ``mood_dynamics`` decay
+    tables (already distilled into qualitative tone instructions), and null/empty
+    placeholder ``values`` while keeping every conversational feeling intact.
+    """
+    if not isinstance(simulation, Mapping):
+        return {"state": "unknown"}
+    out = dict(simulation)
+
+    # 1. mood_dynamics is solver/decay telemetry already rendered into prose by
+    #    ConversationStateContext.instruction(); never dump raw decay tables to chat.
+    out.pop("mood_dynamics", None)
+
+    # 2. Slim cycle_timeline from ~22 solver fields down to 2-4 foreground cues.
+    raw_cycle = out.get("cycle_timeline")
+    if isinstance(raw_cycle, Mapping):
+        if raw_cycle.get("applicability") != "applicable":
+            out.pop("cycle_timeline", None)
+        else:
+            slim_cycle = {
+                k: v for k, v in raw_cycle.items()
+                if k in _FOREGROUND_CYCLE_KEYS and v not in (None, "")
+            }
+            if slim_cycle:
+                out["cycle_timeline"] = slim_cycle
+            else:
+                out.pop("cycle_timeline", None)
+
+    # 3. Slim sleep_execution: awake state needs no 18-field sleep receipt;
+    #    sleeping/interrupted states keep only active wake/progress facts.
+    raw_sleep = out.get("sleep_execution")
+    if isinstance(raw_sleep, Mapping):
+        sleep_state = raw_sleep.get("state")
+        if sleep_state == "awake":
+            slim_sleep: dict[str, Any] = {
+                k: v for k, v in raw_sleep.items()
+                if k in _FOREGROUND_AWAKE_SLEEP_KEYS and v is not None
+            }
+            awake_mins = raw_sleep.get("awake_minutes")
+            if (
+                raw_sleep.get("ended_at")
+                and type(awake_mins) is int
+                and 0 <= awake_mins <= 25
+            ):
+                slim_sleep["ended_at"] = raw_sleep["ended_at"]
+            out["sleep_execution"] = slim_sleep or {"state": "awake"}
+        elif sleep_state in ("sleeping", "interrupted"):
+            slim_sleep = {
+                k: v for k, v in raw_sleep.items()
+                if k in _FOREGROUND_ACTIVE_SLEEP_KEYS and v is not None
+            }
+            out["sleep_execution"] = slim_sleep or {"state": sleep_state}
+
+    # 4. Drop pure null / empty-list placeholders inside values without dropping real feelings.
+    raw_values = out.get("values")
+    if isinstance(raw_values, Mapping):
+        cleaned_values = {
+            k: v for k, v in raw_values.items()
+            if v is not None and v != "" and v != []
+        }
+        out["values"] = cleaned_values
+
+    return out
+
 
 _CLAUSE_MARKS = "，、；。！？,.!?"
 
@@ -138,6 +231,7 @@ class StructuredStateProjectionPolicy:
         feeling_only: bool = False,
         feeling_projector=None,
         cycle_off_projector=None,
+        slim_solver_fields: bool = False,
     ) -> dict[str, Any]:
         if feeling_only and callable(feeling_projector):
             return feeling_projector(simulation, scope_kind=scope_kind)
@@ -150,7 +244,10 @@ class StructuredStateProjectionPolicy:
             projected = PrivacyBoundaryEnforcer.strip_private_role_state(
                 projected, scope_kind=ScopeKind.GROUP,
             )
-        return dict(projected) if isinstance(projected, Mapping) else {"state": "unknown"}
+        result = dict(projected) if isinstance(projected, Mapping) else {"state": "unknown"}
+        if slim_solver_fields:
+            return slim_foreground_simulation(result)
+        return result
 
 
 class EmbodiedProseStateProjectionPolicy:
@@ -210,4 +307,5 @@ __all__ = [
     "StructuredStateProjectionPolicy",
     "render_embodied_prose",
     "resolve_state_projection_policy",
+    "slim_foreground_simulation",
 ]
