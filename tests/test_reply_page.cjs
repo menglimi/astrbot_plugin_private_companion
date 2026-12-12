@@ -425,15 +425,20 @@ test('group wakeup controls keep the selected group override', async () => {
     /data-rail="group_wakeup_enabled"[\s\S]*data-layer="window"/);
 });
 
-test('a window override can be cleared through the role inheritance control', async () => {
-  const inherited = status({style_prompt: '角色默认表达'});
-  inherited.provenance.style_prompt = {layer: 'role', explicit: false, revision: 1};
+test('a role override can be cleared through the role inheritance control', async () => {
+  const overridden = status({style_prompt: '角色自定义表达'});
+  overridden.scope = 'role';
+  overridden.layers = ['installation', 'role'];
+  overridden.fields = {...overridden.fields, style_prompt: {...overridden.fields.style_prompt, write_layer: 'role', editable_layers: ['role', 'window']}};
+  overridden.provenance.style_prompt = {layer: 'role', explicit: true, revision: 2};
+  overridden.provenance.enabled = {layer: 'installation', explicit: false, revision: 1};
   const harnessed = harness();
   harnessed.page.mount(harnessed.root, {view: 'expression'});
   await drains();
-  harnessed.requests[0].resolve(inherited);
+  harnessed.requests[0].resolve(overridden);
   await drains();
   assert.match(harnessed.slots.settings.innerHTML, /data-wb-reset="style_prompt"/);
+  assert.doesNotMatch(harnessed.slots.settings.innerHTML, /data-wb-reset="enabled"/);
   const reset = {dataset: {wbReset: 'style_prompt'}};
   harnessed.listeners['settings:click']({target: {closest: selector =>
     selector === '[data-wb-reset]' ? reset : null}});

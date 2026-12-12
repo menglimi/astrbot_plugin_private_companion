@@ -140,6 +140,26 @@ window.CompanionRoleCard = (() => {
       }
     }
 
+    function syncShellPipMetrics() {
+      if (!homeShell) return;
+      const away = isAway();
+      const mobile = isMobileViewport();
+      if (!away || docked || (mobile && collapsed)) {
+        homeShell.style.removeProperty("--shell-pip-avoid-w");
+        homeShell.style.removeProperty("--shell-pip-avoid-h");
+        return;
+      }
+      const target = collapsed ? (pill && !pill.hidden ? pill : null) : region;
+      const rect = target && typeof target.getBoundingClientRect === "function" ? target.getBoundingClientRect() : null;
+      if (rect && rect.width > 0 && rect.height > 0) {
+        homeShell.style.setProperty("--shell-pip-avoid-w", `${Math.ceil(rect.width)}px`);
+        homeShell.style.setProperty("--shell-pip-avoid-h", `${Math.ceil(rect.height)}px`);
+      } else {
+        homeShell.style.removeProperty("--shell-pip-avoid-w");
+        homeShell.style.removeProperty("--shell-pip-avoid-h");
+      }
+    }
+
     function syncShellPipState() {
       const away = isAway();
       const mobile = isMobileViewport();
@@ -148,6 +168,7 @@ window.CompanionRoleCard = (() => {
       if (!homeShell) return;
       homeShell.dataset.pipCollapsed = String(Boolean(away && (collapsed || docked || mobile)));
       homeShell.dataset.pipMode = !away ? "none" : (mobile && collapsed) ? "rail-brand" : docked ? "docked" : collapsed ? "collapsed" : "expanded";
+      syncShellPipMetrics();
     }
 
     function avatarCacheKey() {
@@ -687,6 +708,7 @@ window.CompanionRoleCard = (() => {
     window.addEventListener("scroll", onViewportChange, {passive: true});
     const layoutObserver = new ResizeObserver(onViewportChange);
     layoutObserver.observe(main);
+    layoutObserver.observe(region);
     if (rail) layoutObserver.observe(rail);
     window.addEventListener("companion:scope-changed", render);
     window.addEventListener("companion:browser-preferences-changed", render);

@@ -38,11 +38,25 @@ const initial = {
   diary:'下午的阳光落在书页上，刚好照亮了那句读了两遍的话。\n\n我把杯子挪到窗边，继续读了几页。没有急着读完，喜欢的句子就留在便签里。\n\n晚一些想出去走走。也许会路过那家还没进去过的小书店。',
   activityPaused:false,
 };
+function safeStorageArea(name){
+  try{
+    if(name==='localStorage'){
+      if(typeof localStorage!=='undefined')return localStorage;
+    }else if(name==='sessionStorage'){
+      if(typeof sessionStorage!=='undefined')return sessionStorage;
+    }
+    if(typeof window!=='undefined'&&window&&window[name])return window[name];
+    return typeof globalThis!=='undefined'?globalThis[name]??null:null;
+  }catch{return null;}
+}
 function safeLocalGet(key){
-  try{const store=typeof localStorage!=='undefined'?localStorage:window.localStorage;return store&&typeof store.getItem==='function'?store.getItem(key):null;}catch{return null;}
+  try{const store=safeStorageArea('localStorage');return store&&typeof store.getItem==='function'?store.getItem(key):null;}catch{return null;}
 }
 function safeLocalSet(key,value){
-  try{const store=typeof localStorage!=='undefined'?localStorage:window.localStorage;if(!store||typeof store.setItem!=='function')return false;store.setItem(key,String(value));return true;}catch{return false;}
+  try{const store=safeStorageArea('localStorage');if(!store||typeof store.setItem!=='function')return false;store.setItem(key,String(value));return true;}catch{return false;}
+}
+function safeLocalRemove(key){
+  try{const store=safeStorageArea('localStorage');if(!store||typeof store.removeItem!=='function')return false;store.removeItem(key);return true;}catch{return false;}
 }
 let state = structuredClone(initial);
 try {
@@ -276,7 +290,7 @@ window.CompanionDisplayPreferences={
       if(next)rootEl.dataset.performanceMode='lite';
       else delete rootEl.dataset.performanceMode;
     }
-    try{localStorage.setItem('companion-v2-lite-room-3d',next?'1':'0');}catch{}
+    safeLocalSet('companion-v2-lite-room-3d',next?'1':'0');
     updateAppearance();
     if(changed){
       if(next){
@@ -5106,26 +5120,97 @@ function renderOutputOriginal(){
           </section>
           <section class="output-config-panel" id="output-panel-creation" role="tabpanel" aria-labelledby="output-tab-creation" tabindex="0" data-output-panel hidden>
             <div class="output-creation-grid">
-              <article class="output-content-library"><header><h2>Content 作品库</h2><button type="button" class="output-inline-link" data-go="manage" data-manage="models">模型与连接 ${I('arrow-up-right')}</button></header><div class="output-content-status">${outputProviderLine('content','Content 授权')}${contentAssembleButton()}</div><div class="output-content-stats"><div><strong data-output-content-stat="works">—</strong><span>已关联作品</span></div><div><strong data-output-content-stat="candidates">—</strong><span>续写候选稿</span></div><div><strong data-output-content-stat="updated">—</strong><span>最近更新</span></div></div></article>
-              <article class="output-authoring-card output-workbench-block"><header><h2>原生创作</h2><span class="output-status-chip">按角色生效 · 私聊</span></header><div id="contentAuthoringWorkspace" data-output-config aria-label="原生创作与方向">${consoleLoading('正在读取原生创作设置…')}</div></article>
+              <article class="output-content-library output-content-ribbon" aria-label="角色作品库概览">
+                <div class="output-content-ribbon-brand">
+                  <div class="output-content-ribbon-title">
+                    ${I('book-open')}
+                    <h2>角色作品库</h2>
+                  </div>
+                  <div class="output-content-status">${outputProviderLine('content','作品库状态')}${contentAssembleButton()}</div>
+                </div>
+                <div class="output-content-stats output-content-kpis">
+                  <div class="output-content-kpi"><strong data-output-content-stat="works">—</strong><span>已收录作品</span></div>
+                  <div class="output-content-kpi" data-output-content-kpi="candidates"><strong data-output-content-stat="candidates">—</strong><span>待审阅新稿</span></div>
+                  <div class="output-content-kpi is-date"><strong data-output-content-stat="updated">—</strong><span>最近落笔</span></div>
+                </div>
+                <div class="output-content-ribbon-actions">
+                  <button type="button" class="output-inline-link" data-go="manage" data-manage="models">模型与连接 ${I('arrow-up-right')}</button>
+                </div>
+              </article>
+              <article class="output-authoring-card output-workbench-block" data-output-authoring-card>
+                <header class="output-authoring-head">
+                  <div class="output-authoring-titlewrap">
+                    <h2>原生创作</h2>
+                    <span class="output-status-chip">按角色生效 · 私聊</span>
+                    <p class="output-authoring-summary" data-output-authoring-summary hidden></p>
+                  </div>
+                  <button type="button" class="output-authoring-toggle" data-output-native-action="authoring-toggle" aria-expanded="true" aria-controls="outputAuthoringBody">
+                    <span>收起设置</span>${I('chevron-up')}
+                  </button>
+                </header>
+                <div id="outputAuthoringBody" class="output-authoring-body" data-output-authoring-body>
+                  <div id="contentAuthoringWorkspace" data-output-config aria-label="原生创作与方向">${consoleLoading('正在读取原生创作设置…')}</div>
+                </div>
+              </article>
             </div>
             <section class="output-works" aria-labelledby="output-works-title">
-              <header class="output-panel-heading"><h2 id="output-works-title">作品预览</h2><button type="button" class="button small" data-output-native-action="works-refresh">刷新作品</button></header>
+              <header class="output-works-head">
+                <div class="output-works-titlegroup">
+                  <h2 id="output-works-title">作品书架</h2>
+                  <span class="output-works-total" data-output-works-total>0</span>
+                </div>
+                <div class="output-works-controls">
+                  <div class="output-works-search" role="search">
+                    ${I('search')}
+                    <input type="search" data-output-works-search placeholder="搜索篇名或体裁…" aria-label="搜索篇名或体裁">
+                    <button type="button" class="output-works-search-clear" data-output-native-action="works-search-clear" aria-label="清除搜索" hidden>${I('x')}</button>
+                  </div>
+                  <select class="output-works-sort" data-output-works-sort aria-label="排序方式">
+                    <option value="recent">最近落笔</option>
+                    <option value="oldest">最早落笔</option>
+                    <option value="title">按篇名排序</option>
+                  </select>
+                  <div class="output-works-view-toggle" role="group" aria-label="切换书架视图">
+                    <button type="button" class="output-works-view-btn is-active" data-output-native-action="works-view" data-works-view="grid" aria-pressed="true" title="书架视图">${I('layout-grid')}<span>书架</span></button>
+                    <button type="button" class="output-works-view-btn" data-output-native-action="works-view" data-works-view="list" aria-pressed="false" title="目录视图">${I('list')}<span>目录</span></button>
+                  </div>
+                  <button type="button" class="button small output-works-refresh" data-output-native-action="works-refresh">${I('refresh-cw')}<span>刷新作品</span></button>
+                </div>
+              </header>
+              <div class="output-works-filters" data-output-works-filters hidden></div>
               <div data-output-works-list>正在读取作品…</div>
-              <dialog class="output-work-dialog" aria-label="作品正文" data-output-work-dialog>
-                <header class="output-panel-heading"><h2 data-output-work-title></h2><form method="dialog"><button class="button small">关闭</button></form></header>
+              <dialog class="output-work-dialog" aria-label="作品正文" data-output-work-dialog data-reader-font="sans">
+                <header class="output-work-dialog-head">
+                  <div class="output-work-dialog-titlewrap">
+                    <h2 data-output-work-title></h2>
+                    <div class="output-work-dialog-submeta" data-output-work-submeta></div>
+                  </div>
+                  <div class="output-work-dialog-tools">
+                    <button type="button" class="output-reader-tool" data-output-native-action="work-font-toggle" aria-pressed="false" title="切换书卷宋体（衬线）与清晰无衬线排版">${I('type')}<span>衬线</span></button>
+                    <button type="button" class="output-reader-tool" data-output-native-action="work-copy" title="复制整篇作品标题与正文到剪贴板">${I('copy')}<span>复制全文</span></button>
+                    <button type="button" class="output-reader-tool" data-output-native-action="work-export" title="将当前版本导出为 Markdown 文稿保存">${I('download')}<span>导出 .md</span></button>
+                    <button type="button" class="output-reader-close" data-output-native-action="work-close" aria-label="合上作品阅读窗" title="关闭阅读窗 (Esc)">${I('x')}</button>
+                  </div>
+                </header>
                 <div class="output-work-actions" data-output-work-actions></div>
-                <div class="output-work-cover-hero" data-output-work-cover hidden></div>
-                <div class="output-work-text" data-output-work-text></div>
+                <div class="output-work-scroll" data-output-work-scroll>
+                  <div class="output-work-cover-hero" data-output-work-cover hidden></div>
+                  <nav class="output-work-toc" data-output-work-toc aria-label="章节目录" hidden></nav>
+                  <article class="output-work-text" data-output-work-text></article>
+                </div>
+                <footer class="output-work-dialog-foot" data-output-work-foot>
+                  <button type="button" class="output-reader-nav" data-output-native-action="work-prev" disabled>${I('chevron-left')}<span>上一篇</span></button>
+                  <div class="output-reader-progress" data-output-work-progress></div>
+                  <button type="button" class="output-reader-nav" data-output-native-action="work-next" disabled><span>下一篇</span>${I('chevron-right')}</button>
+                </footer>
               </dialog>
             </section>
-            <div class="output-route-note"><strong>模型路线</strong><button type="button" class="output-inline-link" data-go="manage" data-manage="models">打开模型与连接 ${I('arrow-up-right')}</button></div>
           </section>
           <section class="output-config-panel" id="output-panel-capabilities" role="tabpanel" aria-labelledby="output-tab-capabilities" tabindex="0" data-output-panel hidden>${renderOutputCapabilitiesPanel()}</section>
         </div>
       </section>
     </div>
-    <div id="outputVisualSaveDock" class="output-floating-dock" role="region" aria-label="未保存修改" hidden></div>
+    <div id="outputVisualSaveDock" class="output-floating-dock" data-sticky-action-bar role="region" aria-label="未保存修改" hidden></div>
   </div>`;
 }
 
@@ -5178,6 +5263,7 @@ function activateOutputTab(id,{focus=false,scroll=false}={}){
     page.querySelector('.output-config-tabs').hidden=false;
   }
   if(id==='creation')window.CompanionOutputPage?.showWorks?.();
+  else window.CompanionOutputPage?.hideWorks?.();
   if(focus)target.focus();
   if(scroll){
     const reduced=state.reduceMotion||window.matchMedia('(prefers-reduced-motion: reduce)').matches
@@ -5516,8 +5602,7 @@ function mountSelfRelationshipEditor(root){
   window.CompanionSelfRelationship?.mount(root);
 }
 function outputConfigView(kind,overrides={}){
-  const definition=window.CompanionConfigEditors?.spec?.[kind]||{};
-  return {note:'',embedded:true,navigationLimit:0,helps:Object.fromEntries(Object.keys(definition.helps||{}).map(key=>[key,''])),...overrides};
+  return {note:'',embedded:true,navigationLimit:0,...overrides};
 }
 let learningPolicyDockCleanup=null;
 let outputVisualDockCleanup=null;
@@ -5533,7 +5618,7 @@ function unmountConfigEditors(){
 function mountOutputVisualSaveDock(){
   const dock=$('#outputVisualSaveDock');
   if(!dock)return;
-  const groups=new Set(['image.output','quota','image_review']);
+  const groups=new Set(['image.output','quota','image_review','content.authoring','photo.reference','wardrobe']);
   let busy=false,inner=null,countEl=null,namesEl=null,discardBtn=null,saveBtn=null;
   const dirtyVisual=()=>(window.CompanionWorkbench?.dirtyEditors?.()||[]).filter(item=>groups.has(item.group));
   const ensureInner=()=>{
@@ -5859,11 +5944,19 @@ function renderConfigEditors(){
   }));
   if($('#libraryConfigWorkspace'))configEditorMounts.push(mountConfigEditor('libraryConfigWorkspace',['library']));
   if($('#contentAuthoringWorkspace'))configEditorMounts.push(mountConfigEditor('contentAuthoringWorkspace',['content.authoring'],{
-    'content.authoring':outputConfigView('content.authoring',{rows:{direction_prompt:2}}),
+    'content.authoring':{
+      presentation:'policy',
+      embedded:true,
+      note:'',
+      navigationLimit:0,
+      resetKey:'reset',
+      rows:{direction_prompt:2},
+      onStatus:status=>window.CompanionOutputPage?.syncAuthoringSummary?.(status),
+    },
   }));
   if($('#materialControlWorkspace'))configEditorMounts.push(mountConfigEditor('materialControlWorkspace',['photo.reference','wardrobe'],{
-    'photo.reference':outputConfigView('photo.reference',{onStatus:()=>window.CompanionImageMaterialsPage?.reload?.()}),
-    wardrobe:outputConfigView('wardrobe',{rows:{tendency:2,image_prompt:2},onStatus:()=>window.CompanionImageMaterialsPage?.reload?.()}),
+    'photo.reference':outputConfigView('photo.reference',{presentation:'policy',resetKey:'reset',onStatus:()=>window.CompanionImageMaterialsPage?.reload?.()}),
+    wardrobe:outputConfigView('wardrobe',{presentation:'policy',resetKey:'reset',rows:{tendency:2,image_prompt:2},onStatus:()=>window.CompanionImageMaterialsPage?.reload?.()}),
   }));
   if($('#groupParticipationConfigWorkspace'))configEditorMounts.push(mountConfigEditor('groupParticipationConfigWorkspace',['group_participation'],{
     group_participation:{sectionIds:['topics','atmosphere','joke_guard','repeat','history'],navigationLimit:0,
@@ -7826,8 +7919,7 @@ function getAvailableSearchQuickActions(){
 }
 function readSearchRecent(){
   try{
-    if(typeof localStorage==='undefined'||typeof localStorage.getItem!=='function')return [];
-    const raw=localStorage.getItem(SEARCH_RECENT_STORAGE_KEY);
+    const raw=safeLocalGet(SEARCH_RECENT_STORAGE_KEY);
     if(!raw)return [];
     const parsed=JSON.parse(raw);
     if(!Array.isArray(parsed))return [];
@@ -7835,10 +7927,7 @@ function readSearchRecent(){
   }catch{return [];}
 }
 function writeSearchRecent(list){
-  try{
-    if(typeof localStorage==='undefined'||typeof localStorage.setItem!=='function')return;
-    localStorage.setItem(SEARCH_RECENT_STORAGE_KEY,JSON.stringify(list.slice(0,SEARCH_RECENT_MAX)));
-  }catch{}
+  safeLocalSet(SEARCH_RECENT_STORAGE_KEY,JSON.stringify(list.slice(0,SEARCH_RECENT_MAX)));
 }
 function recordSearchRecent(result){
   if(!result||!result.kind)return;
@@ -7858,9 +7947,7 @@ function recordSearchRecent(result){
   writeSearchRecent(next);
 }
 function clearSearchRecent(){
-  try{
-    if(typeof localStorage!=='undefined'&&typeof localStorage.removeItem==='function')localStorage.removeItem(SEARCH_RECENT_STORAGE_KEY);
-  }catch{}
+  safeLocalRemove(SEARCH_RECENT_STORAGE_KEY);
 }
 function resolveSearchRecentResults(){
   const saved=readSearchRecent();
