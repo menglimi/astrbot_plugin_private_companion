@@ -597,6 +597,35 @@ window.CompanionModelsPage = (() => {
     return REASONING_POLICY_SET.has(raw) ? raw : "inherit";
   };
   const reasoningPolicyOption = value => REASONING_POLICY_OPTIONS.find(o => o.value === normalizeReasoningPolicy(value)) || REASONING_POLICY_OPTIONS[0];
+  const STREAMING_POLICY_OPTIONS = [
+    {
+      value: "inherit",
+      label: "跟随任务默认（推荐）",
+      badge: "默认",
+      badgeTone: "g",
+      desc: "结构化后台任务默认非流式、长生成后台任务按各任务默认值执行，保持稳定解析与兼容性。",
+    },
+    {
+      value: "off",
+      label: "关闭后台流式",
+      badge: "更稳定",
+      badgeTone: "",
+      desc: "所有非交互后台任务统一采用非流式响应，减少中转站流式断片与网关超时抖动。",
+    },
+    {
+      value: "on",
+      label: "开启后台流式",
+      badge: "防长连接超时",
+      badgeTone: "a",
+      desc: "对必须走 SSE 流式或长生成容易被代理 524 断开的兼容中转站，统一强制后台任务走流式接收。",
+    },
+  ];
+  const STREAMING_POLICY_SET = new Set(STREAMING_POLICY_OPTIONS.map(o => o.value));
+  const normalizeStreamingPolicy = value => {
+    const raw = String(value ?? "").trim().toLowerCase();
+    return STREAMING_POLICY_SET.has(raw) ? raw : "inherit";
+  };
+  const streamingPolicyOption = value => STREAMING_POLICY_OPTIONS.find(o => o.value === normalizeStreamingPolicy(value)) || STREAMING_POLICY_OPTIONS[0];
   function globalDefaultsInfo(s) {
     const raw = s.status?.global_defaults;
     if (raw && typeof raw === "object") {
@@ -610,6 +639,7 @@ window.CompanionModelsPage = (() => {
         conversation_temperature: raw.conversation_temperature == null ? null : Number(raw.conversation_temperature),
         background_temperature_locked: raw.background_temperature_locked === true,
         background_reasoning_policy: normalizeReasoningPolicy(raw.background_reasoning_policy),
+        background_streaming_policy: normalizeStreamingPolicy(raw.background_streaming_policy),
         editable: raw.editable === true,
       };
     }
@@ -624,6 +654,7 @@ window.CompanionModelsPage = (() => {
       conversation_temperature: null,
       background_temperature_locked: false,
       background_reasoning_policy: "inherit",
+      background_streaming_policy: "inherit",
       editable: false,
     };
   }
@@ -653,6 +684,12 @@ window.CompanionModelsPage = (() => {
     if (!g.editable || !s.globalDraft) return false;
     return normalizeReasoningPolicy(s.globalDraft.background_reasoning_policy) !== g.background_reasoning_policy;
   }
+  /* 后台流式策略卡也有独立未保存状态，避免与其他卡片互相干扰。 */
+  function streamingPolicyDirty(s) {
+    const g = globalDefaultsInfo(s);
+    if (!g.editable || !s.globalDraft) return false;
+    return normalizeStreamingPolicy(s.globalDraft.background_streaming_policy) !== g.background_streaming_policy;
+  }
   function makeGlobalDraft(g) {
     return {
       provider_id: g.provider_id,
@@ -660,11 +697,12 @@ window.CompanionModelsPage = (() => {
       conversation_temperature: g.conversation_temperature === null ? "" : String(g.conversation_temperature),
       background_temperature_locked: g.background_temperature_locked,
       background_reasoning_policy: g.background_reasoning_policy,
+      background_streaming_policy: g.background_streaming_policy,
     };
   }
   function syncGlobalDraft(s, force = false) {
     const g = globalDefaultsInfo(s);
-    if (force || !s.globalDraft || (!globalDefaultsDirty(s) && !temperatureDirty(s) && !reasoningPolicyDirty(s))) {
+    if (force || !s.globalDraft || (!globalDefaultsDirty(s) && !temperatureDirty(s) && !reasoningPolicyDirty(s) && !streamingPolicyDirty(s))) {
       s.globalDraft = makeGlobalDraft(g);
     }
   }
@@ -2665,6 +2703,51 @@ window.CompanionModelsPage = (() => {
         <small>如果后台任务全部复用了一个高思考主对话模型、觉得响应慢或 Token 消耗高，可一键切为「智能省流」或「低思考省流」；保存后下一次后台任务立即生效，无需重启插件。</small></div>
     </section>`;
   }
+  function streamingPolicyCard(s) {
+    if (!s.status) return "";
+    const g = globalDefaultsInfo(s);
+    const draft = s.globalDraft || makeGlobalDraft(g);
+    const locked = s.globalBusy || s.loading || s.denied;
+    const dirty = streamingPolicyDirty(s);
+    const activeVal = normalizeStreamingPolicy(draft.background_streaming_policy);
+    const activeOpt = streamingPolicyOption(activeVal);
+    const statusBadge = dirty
+      ? '<span class="model-tag a">有未保存改动</span>'
+      : `<span class="model-tag${activeOpt.badgeTone ? " " + activeOpt.badgeTone : ""}">${esc(activeOpt.label)}</span>`;
+    return `<section class="model-global-card model-reasoning-card model-streaming-card" data-streaming-policy-card data-search-key="model.background_streaming_policy" aria-label="后台任务流式策略">
+      <div class="model-global-head">
+        <div class="model-grow">
+          <div class="model-eb">高级设置 · 后台任务流式策略<span class="st">${statusBadge}</span></div>
+          <h3>后台任务流式传输策略</h3>
+          <p class="model-global-desc">统一控制非交互后台结构化任务的流式开关（如事实总结、周期整理与判定任务）；主对话流式设置仍在「回复与表达 → 分段回复」独立控制。</p>
+        </div>
+        ${g.editable ? `<div class="model-global-actions">
+          <button type="button" class="button small" data-streaming-reset ${locked || !dirty ? "disabled" : ""}>重置</button>
+          <button type="button" class="button small primary" data-streaming-save ${locked || !dirty ? "disabled" : ""}>${s.globalBusy ? "保存中…" : "保存流式策略"}</button>
+        </div>` : ""}
+      </div>
+      ${g.editable ? `<div class="model-reasoning-grid" role="radiogroup" aria-label="后台任务流式策略模式">
+        ${STREAMING_POLICY_OPTIONS.map(opt => {
+          const selected = activeVal === opt.value;
+          return `<label class="model-reasoning-opt${selected ? " is-selected" : ""}" data-streaming-opt="${esc(opt.value)}">
+            <input type="radio" name="background_streaming_policy" value="${esc(opt.value)}"
+              data-global-default-field="background_streaming_policy"
+              aria-label="${esc(opt.label)}" ${selected ? "checked" : ""} ${locked ? "disabled" : ""}>
+            <span class="model-reasoning-copy">
+              <span class="model-reasoning-title">
+                <strong>${esc(opt.label)}</strong>
+                <span class="model-tag${opt.badgeTone ? " " + opt.badgeTone : ""}">${esc(opt.badge)}</span>
+              </span>
+              <small>${esc(opt.desc)}</small>
+            </span>
+          </label>`;
+        }).join("")}
+      </div>` : `<div class="model-global-readonly">
+        <span class="model-global-ro-item"><i>当前策略</i>${esc(activeOpt.label)}（${esc(activeOpt.value)}）</span>
+      </div>`}
+      <div class="model-alert" role="note">默认「跟随任务默认」：按各后台任务的最佳默认值执行；高级分任务细粒度流式覆盖（<code>model.streaming_policies</code>）可在 AstrBot 插件配置中微调。</div>
+    </section>`;
+  }
   function fallbackPills(value, primary, empty, hover) {
     const ids = routeBackups(value, primary);
     return (ids.length ? ids : [""]).map(id => providerPill(id, empty, hover)).join('<span class="model-rrow-arrow" aria-hidden="true">→</span>');
@@ -3203,9 +3286,9 @@ window.CompanionModelsPage = (() => {
   async function retry(s, kind) { return saveTasks(s, [kind]); }
   async function saveGlobalDefaults(s) {
     const g = globalDefaultsInfo(s);
-    /* 全局默认 / 后台思考强度 / 温度卡共用同一个保存接口，合并判断是否有未保存改动。 */
+    /* 全局默认 / 后台思考强度 / 后台流式策略 / 温度卡共用同一个保存接口，合并判断是否有未保存改动。 */
     if (!g.editable || s.globalBusy || s.loading || s.denied) return;
-    if (!globalDefaultsDirty(s) && !temperatureDirty(s) && !reasoningPolicyDirty(s)) return;
+    if (!globalDefaultsDirty(s) && !temperatureDirty(s) && !reasoningPolicyDirty(s) && !streamingPolicyDirty(s)) return;
     const draft = s.globalDraft || makeGlobalDraft(g);
     if (!supportsFallbackChain(s) && draft.provider_id && draft.fallback_provider_id === draft.provider_id) {
       s.globalBad = true;
@@ -3225,6 +3308,7 @@ window.CompanionModelsPage = (() => {
         conversation_temperature: temperatureDraft(draft.conversation_temperature) ?? "",
         background_temperature_locked: Boolean(draft.background_temperature_locked),
         background_reasoning_policy: normalizeReasoningPolicy(draft.background_reasoning_policy),
+        background_streaming_policy: normalizeStreamingPolicy(draft.background_streaming_policy),
       }, TASK_CONFIG_TIMEOUT_MS);
       if (!current(ticket, s)) return;
       if (result?.global_defaults && s.status) s.status.global_defaults = result.global_defaults;
@@ -3512,7 +3596,9 @@ window.CompanionModelsPage = (() => {
       const isSwitch = field === "background_temperature_locked" || target.type === "checkbox";
       s.globalDraft[field] = isSwitch
         ? Boolean(target.checked)
-        : (field === "background_reasoning_policy" ? normalizeReasoningPolicy(target.value) : target.value);
+        : (field === "background_reasoning_policy"
+          ? normalizeReasoningPolicy(target.value)
+          : (field === "background_streaming_policy" ? normalizeStreamingPolicy(target.value) : target.value));
       s.globalNotice = ""; s.globalBad = false;
       if (field === "conversation_temperature" && event.type === "input") { syncTemperatureInputs(s); return; }
       if (field === "provider_id" && supportsFallbackChain(s) && target.value) {
@@ -3699,6 +3785,14 @@ window.CompanionModelsPage = (() => {
       const g = globalDefaultsInfo(s);
       s.globalDraft ||= makeGlobalDraft(g);
       s.globalDraft.background_reasoning_policy = g.background_reasoning_policy;
+      s.globalNotice = ""; s.globalBad = false; render(); return;
+    }
+    /* 后台流式策略卡独立保存/重置：重置只恢复后台流式策略。 */
+    if (event.target.closest("[data-streaming-save]")) { void saveGlobalDefaults(s); return; }
+    if (event.target.closest("[data-streaming-reset]")) {
+      const g = globalDefaultsInfo(s);
+      s.globalDraft ||= makeGlobalDraft(g);
+      s.globalDraft.background_streaming_policy = g.background_streaming_policy;
       s.globalNotice = ""; s.globalBad = false; render(); return;
     }
     /* 温度卡自己的保存/重置：重置只丢弃温度改动，不动已选好的主/备用模型与思考强度。 */
@@ -5457,8 +5551,8 @@ window.CompanionModelsPage = (() => {
       const flow = workflows[operation], nodes = flow?.workflow && typeof flow.workflow === "object" ? Object.keys(flow.workflow).length : 0;
       const summary = nodes ? `已绑定 · ${nodes} 个节点` : "未绑定";
       const slotWarnings = comfyuiSlotMismatchWarnings(operation, i.configText?.[key], flow);
-      return `<details class="model-img-workflow"><summary><span>${title}</span><small>${summary}</small></summary>${slotWarnings.length ? `<div class="model-img-slot-warn" data-img-comfyui-slot-warn="${operation}" role="status">${slotWarnings.map(w => `<span>${esc(w)}</span>`).join("")}</div>` : ""}<label class="model-img-field model-img-json"><span>工作流图与输入映射（JSON）</span><textarea rows="8" spellcheck="false" data-img-config-json="${key}"${disable ? " disabled" : ""}>${esc(i.configText?.[key] || JSON.stringify(flow || {}, null, 2))}</textarea></label></details>`;
-    }).join("") : `<details class="model-img-field model-img-json model-img-advanced"><summary>高级 JSON 参数</summary><textarea rows="6" spellcheck="false" data-img-config-json="sd.${op}"${disable ? " disabled" : ""}>${esc(i.configText?.[`sd.${op}`] || "{}")}</textarea></details>`;
+      return `<details class="model-img-workflow" data-collapsible-id="${esc(`models.image-workflow:${key}`)}"${window.CompanionCollapsibleState?.openAttr ? window.CompanionCollapsibleState.openAttr(`models.image-workflow:${key}`, false) : ""}><summary><span>${title}</span><small>${summary}</small></summary>${slotWarnings.length ? `<div class="model-img-slot-warn" data-img-comfyui-slot-warn="${operation}" role="status">${slotWarnings.map(w => `<span>${esc(w)}</span>`).join("")}</div>` : ""}<label class="model-img-field model-img-json"><span>工作流图与输入映射（JSON）</span><textarea rows="8" spellcheck="false" data-img-config-json="${key}"${disable ? " disabled" : ""}>${esc(i.configText?.[key] || JSON.stringify(flow || {}, null, 2))}</textarea></label></details>`;
+    }).join("") : `<details class="model-img-field model-img-json model-img-advanced" data-collapsible-id="${esc(`models.image-sd-json:${op}`)}"${window.CompanionCollapsibleState?.openAttr ? window.CompanionCollapsibleState.openAttr(`models.image-sd-json:${op}`, false) : ""}><summary>高级 JSON 参数</summary><textarea rows="6" spellcheck="false" data-img-config-json="sd.${op}"${disable ? " disabled" : ""}>${esc(i.configText?.[`sd.${op}`] || "{}")}</textarea></details>`;
     const idleUnloadErr = ref === "comfyui" ? comfyuiIdleUnloadError(item.idle_unload_seconds) : "";
     const idleUnloadField = ref === "comfyui"
       ? `<label class="model-img-field"><span>ComfyUI 空闲自动释放显存等待秒数</span><input type="number" data-img-config-field="comfyui.idle_unload_seconds" value="${esc(item.idle_unload_seconds ?? 0)}" min="0" max="3600" step="1" placeholder="0（关闭）"${disabled ? " disabled" : ""}><small>0 为关闭（默认）；开启填 60–3600 秒。出图完成后空闲满该时长且队列为空，自动调用 ComfyUI 官方 POST /free 释放显存，不中断队列、不杀进程。</small>${idleUnloadErr ? `<small class="model-img-field-error" data-img-idle-unload-error role="alert">${esc(idleUnloadErr)}</small>` : ""}</label>`
@@ -5503,7 +5597,7 @@ window.CompanionModelsPage = (() => {
       <div class="model-img-main"><div class="model-img-sectionhead"><div><b>当前功能的模型顺序</b><span>数字越小越先尝试 · 使用上下移按钮调整优先级</span></div><span class="model-tag">${routes.length} 个模型</span></div>
         <div class="model-img-routes">${routes.map((route, index) => imageRouteCard(i, route, index, config)).join("") || '<div class="model-img-empty">此功能尚未配置模型。添加在线图片模型或本地后端后，调用会按此列表顺序尝试。</div>'}</div>
         <div class="model-img-addbar"><label><span>添加已配置模型</span><select data-img-route-choice aria-label="选择要加入当前功能的模型"${locked || !choices.length ? " disabled" : ""}><option value="">选择模型或后端</option>${choices.map(([value, label]) => `<option value="${esc(value)}">${esc(label)}</option>`).join("")}</select></label><button type="button" class="button small" data-img-route-add${locked || !choices.length ? " disabled" : ""}>添加</button><button type="button" class="button small primary" data-img-model-add${locked || config.endpoints.length >= (i.config.limits?.max_endpoints || 24) ? " disabled" : ""}>新增在线模型</button></div>
-        <details class="model-img-advanced"><summary>工作流与网络选项</summary>${legacySummary}<div class="model-img-route-grid"><label class="model-img-field"><span>图片下载代理</span><input type="url" data-img-config-field="network.download_proxy" value="" placeholder="${config.network?.download_proxy_set ? "已保存 · 留空保留" : "可选，例如 http://127.0.0.1:7890"}"${locked ? " disabled" : ""}><small>留空保留已保存代理</small></label><label class="model-img-field model-img-inline"><span>继承环境代理</span><input type="checkbox" data-img-config-field="network.use_environment_proxy"${config.network?.use_environment_proxy ? " checked" : ""}${locked ? " disabled" : ""}></label>
+        <details class="model-img-advanced" data-collapsible-id="models.image-advanced"${window.CompanionCollapsibleState?.openAttr ? window.CompanionCollapsibleState.openAttr("models.image-advanced", false) : ""}><summary>工作流与网络选项</summary>${legacySummary}<div class="model-img-route-grid"><label class="model-img-field"><span>图片下载代理</span><input type="url" data-img-config-field="network.download_proxy" value="" placeholder="${config.network?.download_proxy_set ? "已保存 · 留空保留" : "可选，例如 http://127.0.0.1:7890"}"${locked ? " disabled" : ""}><small>留空保留已保存代理</small></label><label class="model-img-field model-img-inline"><span>继承环境代理</span><input type="checkbox" data-img-config-field="network.use_environment_proxy"${config.network?.use_environment_proxy ? " checked" : ""}${locked ? " disabled" : ""}></label>
           <label class="model-img-field model-img-inline"><span>生图提交也使用图片代理</span><input type="checkbox" data-img-config-field="network.proxy_api_requests"${config.network?.proxy_api_requests ? " checked" : ""}${locked ? " disabled" : ""}></label>
           ${config.network?.download_proxy_set ? `<label class="model-img-field model-img-inline"><span>代理</span><span><input type="checkbox" data-img-config-field="network.clear_download_proxy"${config.network?.clear_download_proxy ? " checked" : ""}${locked ? " disabled" : ""}>清除已保存代理</span></label>` : ""}</div>${config.legacy_backend ? `<p class="model-note">已保存的生图方式：${esc(config.legacy_backend)}</p>` : ""}${Object.keys(legacyOptions).length ? `<details class="model-img-workflow model-img-legacy-raw"><summary><span>查看兼容参数</span></summary><pre>${esc(JSON.stringify(legacyOptions, null, 2))}</pre></details>` : ""}</details>
         <div class="model-img-savebar"><span role="status" class="${i.configBad ? "is-error" : ""}">${esc(i.configNotice || (dirty ? "有未保存的改动" : "已保存"))}</span><div><button type="button" class="button small" data-img-config-refresh${locked || dirty ? " disabled" : ""}>重新读取</button><button type="button" class="button small primary" data-img-config-save${locked || !dirty ? " disabled" : ""}>${i.configSaving ? "保存中…" : "保存模型配置"}</button></div></div>
@@ -6439,7 +6533,7 @@ window.CompanionModelsPage = (() => {
       ? `<section class="model-mlgd-box${s.legendOpen ? " is-open" : ""}"${s.legendOpen ? " open" : ""}><button type="button" class="model-mlgd-toggle" data-model-legend-toggle aria-expanded="${!!s.legendOpen}"><span class="model-mlgd-chev" aria-hidden="true">▸</span><span>模型提供方图例</span><small>${s.status.providers.length} 个 · ${s.legendOpen ? "收起" : "点击展开"}</small></button><div class="model-collapse-shell"><div class="model-collapse-inner"${s.legendOpen ? "" : ' aria-hidden="true" inert'}><div class="model-mlgd legend">${legend}</div></div></div></section>`
       : "";
     const inlineDock = useLiveDom() ? "" : selectionDock(s);
-    return `<div class="model-subpane">${globalDefaultsCard(s)}${reasoningPolicyCard(s)}${temperatureCard(s)}${staleHealthBanner(s)}<div class="model-kpis">${fnKpis(s)}</div>${!(s.bad || s.denied) ? notice(s) : ""}<div class="model-queue-slot">${queue(s)}</div>${quickConfig(s)}${toolbar(s)}${legendBox}${body(s)}${inlineDock}</div>`; }
+    return `<div class="model-subpane">${globalDefaultsCard(s)}${reasoningPolicyCard(s)}${streamingPolicyCard(s)}${temperatureCard(s)}${staleHealthBanner(s)}<div class="model-kpis">${fnKpis(s)}</div>${!(s.bad || s.denied) ? notice(s) : ""}<div class="model-queue-slot">${queue(s)}</div>${quickConfig(s)}${toolbar(s)}${legendBox}${body(s)}${inlineDock}</div>`; }
   /* ---------- replacement policy: mutations ---------- */
   const ruleTarget = ref => { const [kind, index] = String(ref || "").split(":"); return { kind, index: Number(index) }; };
   /* Every rule edit funnels through here so the JSON the gateway reads stays canonical. */
@@ -7654,6 +7748,9 @@ window.CompanionModelsPage = (() => {
     if (reasoningPolicyDirty(s)) {
       changed.push('陪伴通用模型 · 后台任务思考强度');
     }
+    if (streamingPolicyDirty(s)) {
+      changed.push('陪伴通用模型 · 后台任务流式策略');
+    }
     /* 温度卡是独立的框，未保存项也单列：只改温度时上面那组不该出现。 */
     if (temperatureDirty(s)) {
       const g = globalDefaultsInfo(s);
@@ -7706,9 +7803,9 @@ window.CompanionModelsPage = (() => {
       return {error:'模型配置正在处理，请稍后保存。'};
     if ([...s.drafts.values()].some(draft => draft.pending) || s.voice?.pending)
       return {error:'上次保存结果待核对，请回到模型配置中核对原请求。'};
-    if (globalDefaultsDirty(s) || reasoningPolicyDirty(s) || temperatureDirty(s)) {
+    if (globalDefaultsDirty(s) || reasoningPolicyDirty(s) || streamingPolicyDirty(s) || temperatureDirty(s)) {
       await saveGlobalDefaults(s);
-      if (globalDefaultsDirty(s) || reasoningPolicyDirty(s) || temperatureDirty(s)) {
+      if (globalDefaultsDirty(s) || reasoningPolicyDirty(s) || streamingPolicyDirty(s) || temperatureDirty(s)) {
         return {error:s.globalNotice || '陪伴通用模型尚未保存。'};
       }
     }
@@ -7760,6 +7857,121 @@ window.CompanionModelsPage = (() => {
         next: "manage", tab: "models", modelsTab: "fn", modelsSub: "cfg",
         root: "#modelWorkspace",
         selector: '[data-reasoning-policy-card], [data-global-default-field="background_reasoning_policy"]',
+      },
+    },
+    {
+      group: "models.surface",
+      groupTitle: "模型与连接 · 功能模型",
+      section: "streaming",
+      sectionTitle: "后台任务流式策略",
+      field: "background_streaming_policy",
+      label: "后台任务流式传输策略（跟随任务默认 / 关闭后台流式 / 开启后台流式）",
+      help: "统一控制记忆整理、日程规划、状态维护等非交互后台任务的流式开关，兼容要求 SSE 流式或易断流的中转站。",
+      aliases: [
+        "后台流式", "后台任务流式", "后台流式策略", "后台流式传输", "非交互流式",
+        "model.background_streaming_policy", "background_streaming_policy",
+        "跟随任务默认", "关闭后台流式", "开启后台流式",
+      ],
+      location: {
+        next: "manage", tab: "models", modelsTab: "fn", modelsSub: "cfg",
+        root: "#modelWorkspace",
+        selector: '[data-global-default-field="background_streaming_policy"], [data-streaming-policy-card]',
+      },
+    },
+    {
+      group: "models.surface",
+      groupTitle: "模型与连接 · 功能模型",
+      section: "streaming",
+      sectionTitle: "按任务流式策略",
+      field: "streaming_policies",
+      label: "按任务流式策略覆盖（model.streaming_policies）",
+      help: "高级分任务流式覆盖映射，配合后台任务流式传输策略为特定任务单独开启或关闭流式。",
+      aliases: [
+        "按任务流式", "分任务流式", "任务流式策略", "streaming_policies", "model.streaming_policies",
+      ],
+      location: {
+        next: "manage", tab: "models", modelsTab: "fn", modelsSub: "cfg",
+        root: "#modelWorkspace",
+        selector: '[data-streaming-policy-card], [data-global-default-field="background_streaming_policy"]',
+      },
+    },
+    {
+      group: "models.surface",
+      groupTitle: "模型与连接 · 功能模型",
+      section: "temperature",
+      sectionTitle: "模型温度",
+      field: "conversation_temperature",
+      label: "对话温度（conversation_temperature）",
+      help: "控制日常对话回复的模型随机度（0–2）；开关关闭并留空时完全沿用 Provider 默认温度。",
+      aliases: [
+        "对话温度", "回复温度", "模型温度", "temperature", "conversation_temperature", "model.conversation_temperature",
+      ],
+      location: {
+        next: "manage", tab: "models", modelsTab: "fn", modelsSub: "cfg",
+        root: "#modelWorkspace",
+        selector: '[data-global-default-field="conversation_temperature"], .model-temp-card',
+      },
+    },
+    {
+      group: "models.surface",
+      groupTitle: "模型与连接 · 功能模型",
+      section: "temperature",
+      sectionTitle: "模型温度",
+      field: "background_temperature_locked",
+      label: "后台任务温度锁 0（background_temperature_locked）",
+      help: "记忆总结、角色状态、日程规划与 JSON 抽取等结构化后台请求固定发送 temperature=0，降低格式解析失败率。",
+      aliases: [
+        "后台温度锁0", "后台任务温度锁 0", "后台温度锁定", "temperature=0", "background_temperature_locked", "model.background_temperature_locked",
+      ],
+      location: {
+        next: "manage", tab: "models", modelsTab: "fn", modelsSub: "cfg",
+        root: "#modelWorkspace",
+        selector: '[data-global-default-field="background_temperature_locked"], .model-temp-card',
+      },
+    },
+    {
+      group: "models.surface",
+      groupTitle: "模型与连接 · 生图模型",
+      section: "image_network",
+      sectionTitle: "生图网络与代理选项",
+      field: "network.download_proxy",
+      label: "图片下载代理（生图结果拉取代理地址）",
+      help: "配置拉取在线生图结果图片时使用的 HTTP / SOCKS 代理地址；留空保留已保存代理。",
+      aliases: ["生图下载代理", "图片下载代理", "生图代理", "download_proxy", "network.download_proxy"],
+      location: {
+        next: "manage", tab: "models", modelsTab: "image",
+        root: "#modelWorkspace",
+        selector: '[data-img-config-field="network.download_proxy"], [data-collapsible-id="models.image-advanced"]',
+      },
+    },
+    {
+      group: "models.surface",
+      groupTitle: "模型与连接 · 生图模型",
+      section: "image_network",
+      sectionTitle: "生图网络与代理选项",
+      field: "network.use_environment_proxy",
+      label: "生图继承系统环境代理（HTTP_PROXY / HTTPS_PROXY）",
+      help: "允许生图请求与图片下载自动继承宿主进程的环境变量代理设置。",
+      aliases: ["继承环境代理", "生图环境代理", "系统代理生图", "use_environment_proxy", "network.use_environment_proxy"],
+      location: {
+        next: "manage", tab: "models", modelsTab: "image",
+        root: "#modelWorkspace",
+        selector: '[data-img-config-field="network.use_environment_proxy"], [data-collapsible-id="models.image-advanced"]',
+      },
+    },
+    {
+      group: "models.surface",
+      groupTitle: "模型与连接 · 生图模型",
+      section: "image_network",
+      sectionTitle: "生图网络与代理选项",
+      field: "network.proxy_api_requests",
+      label: "生图 API 提交也使用图片代理",
+      help: "开启后提交生图接口请求与下载生成图片均通过已配置的图片代理转发。",
+      aliases: ["生图提交代理", "生图API代理", "生图提交也使用图片代理", "proxy_api_requests", "network.proxy_api_requests"],
+      location: {
+        next: "manage", tab: "models", modelsTab: "image",
+        root: "#modelWorkspace",
+        selector: '[data-img-config-field="network.proxy_api_requests"], [data-collapsible-id="models.image-advanced"]',
       },
     },
     {

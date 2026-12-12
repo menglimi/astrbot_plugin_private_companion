@@ -219,3 +219,64 @@ window.CompanionShell = (() => {
     get view() { return state.view; },
   };
 })();
+
+/* Persistent collapsible (<details>) state registry shared across all cottage pages.
+ * Keeps user-expanded and search-jump-expanded disclosures open across async paint()
+ * re-renders (e.g. post-save innerHTML refreshes in host-options-page / models-page). */
+window.CompanionCollapsibleState = (() => {
+  const states = new Map();
+  let listenerBound = false;
+
+  const normalizeId = id => String(id || "").trim();
+  const has = id => {
+    const key = normalizeId(id);
+    return Boolean(key && states.has(key));
+  };
+  const isOpen = (id, defaultOpen = false) => {
+    const key = normalizeId(id);
+    if (!key) return Boolean(defaultOpen);
+    return states.has(key) ? Boolean(states.get(key)) : Boolean(defaultOpen);
+  };
+  const setOpen = (id, open) => {
+    const key = normalizeId(id);
+    if (!key) return false;
+    states.set(key, Boolean(open));
+    return Boolean(open);
+  };
+  const openAttr = (id, defaultOpen = false) => (isOpen(id, defaultOpen) ? " open" : "");
+  const syncElement = details => {
+    const key = normalizeId(details?.dataset?.collapsibleId || details?.getAttribute?.("data-collapsible-id"));
+    if (!key) return false;
+    states.set(key, Boolean(details.open));
+    return true;
+  };
+  const restoreWithin = root => {
+    const scope = root && typeof root.querySelectorAll === "function"
+      ? root
+      : (typeof document !== "undefined" ? document : null);
+    if (!scope || typeof scope.querySelectorAll !== "function") return 0;
+    let count = 0;
+    for (const details of scope.querySelectorAll("details[data-collapsible-id]")) {
+      const key = normalizeId(details.dataset?.collapsibleId || details.getAttribute?.("data-collapsible-id"));
+      if (key && states.has(key)) {
+        details.open = Boolean(states.get(key));
+        count += 1;
+      }
+    }
+    return count;
+  };
+  const bindGlobalToggle = (target = typeof document !== "undefined" ? document : null) => {
+    if (listenerBound || !target || typeof target.addEventListener !== "function") return false;
+    listenerBound = true;
+    target.addEventListener("toggle", event => {
+      const el = event?.target;
+      if (el && (el.tagName === "DETAILS" || el.dataset?.collapsibleId)) {
+        syncElement(el);
+      }
+    }, true);
+    return true;
+  };
+  const clear = () => { states.clear(); };
+  bindGlobalToggle();
+  return { has, isOpen, setOpen, openAttr, syncElement, restoreWithin, bindGlobalToggle, clear };
+})();

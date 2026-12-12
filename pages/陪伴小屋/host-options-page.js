@@ -78,7 +78,8 @@ window.CompanionHostOptionsPage = (() => {
         </div>
       </div>`;
     };
-    return `<details class="host-options-panel voice-global" aria-label="全局语音默认值">
+    const voiceOpenAttr = window.CompanionCollapsibleState?.openAttr?.("host-options.voice-global", false) || "";
+    return `<details class="host-options-panel voice-global" data-collapsible-id="host-options.voice-global" aria-label="全局语音默认值"${voiceOpenAttr}>
       <summary class="voice-global-summary">
         <span class="voice-global-title"><strong>全局语音默认值</strong>
           <small>所有对象共用；保存后需重载陪伴插件才会应用到新回复。</small></span>
@@ -171,7 +172,7 @@ window.CompanionHostOptionsPage = (() => {
             inputmode="numeric" data-wb-field="back_times" value="${value.back_times}"></div>
         <div class="host-options-row"><div class="host-options-copy"><strong>五连戳彩蛋</strong>
           <small>同时命中文字回复与回戳时有小概率触发。群聊和同一发起人各有触发间隔。</small></div>
-          <label class="host-options-switch"><input type="checkbox" role="switch" name="super_poke_enabled" data-wb-field="super_poke_enabled" aria-label="五连戳彩蛋" ${value.super_poke_enabled ? "checked" : ""}>
+          <label class="host-options-switch"><input type="checkbox" role="switch" name="super_poke_enabled" data-wb-field="super_poke_enabled" data-search-key="poke.super_poke_enabled" aria-label="五连戳彩蛋" ${value.super_poke_enabled ? "checked" : ""}>
             <span>${value.super_poke_enabled ? "已开启" : "已关闭"}</span></label></div>
         <div class="host-options-row"><div class="host-options-copy"><strong>模型即兴回复</strong>
           <small>开启后由戳一戳专用模型生成短回复，生成失败时使用预设短句。</small></div>
@@ -623,6 +624,8 @@ window.CompanionHostOptionsPage = (() => {
     const form = event.target?.closest?.("form[data-host-form]");
     if (!form) return;
     event.preventDefault();
+    const ancestorDetails = form.closest?.("details[data-collapsible-id]");
+    if (ancestorDetails) window.CompanionCollapsibleState?.syncElement?.(ancestorDetails);
     void save(form.dataset.hostForm, form);
   }
 
@@ -668,6 +671,7 @@ window.CompanionHostOptionsPage = (() => {
       ["trigger_probability", "回复概率", "收到戳一戳", ["回应概率", "戳一戳"]],
       ["back_probability", "回戳概率", "收到戳一戳", ["戳一戳", "纯回戳", "反戳"]],
       ["back_times", "连续回戳次数", "收到戳一戳", ["连戳", "回戳次数"]],
+      ["super_poke_enabled", "五连戳彩蛋", "收到戳一戳", ["五连戳", "五连戳彩蛋", "彩蛋", "超级戳一戳", "连戳彩蛋", "super_poke_enabled", "poke.super_poke_enabled"]],
       ["model_reply_enabled", "模型即兴回复", "收到戳一戳", ["模型", "即兴回复"]],
       ["model_reply_probability", "模型回复概率", "收到戳一戳", ["模型", "即兴回复"]],
       ["context_reply_enabled", "拍一拍上下文接话", "收到戳一戳", ["拍一拍", "戳一戳", "群聊接话", "上下文"]],

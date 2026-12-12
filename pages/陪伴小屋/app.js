@@ -6716,8 +6716,9 @@ function renderAllFeatureExtensionsStrip(rawQuery=''){
   }).filter(Boolean).join('');
   if(!cards)return '';
   const totalExtBools=ALL_FEATURE_NATIVE_EXTENSIONS.reduce((sum,ext)=>sum+(extMeta.get(ext.id)?.bool_count||ext.defaultBoolCount),0);
+  const extCount=ALL_FEATURE_NATIVE_EXTENSIONS.length;
   return `<section class="all-feature-extensions" aria-label="原生扩展独立设置">
-    <header><div><b>原生扩展功能</b><p>4 项原生扩展共含 ${totalExtBools} 个细项开关，各自在专属面板管理，不计入上方功能开关总数。</p></div><small>4 项扩展</small></header>
+    <header><div><b>原生扩展功能</b><p>${extCount} 项原生扩展共含 ${totalExtBools} 个细项开关，各自在专属面板管理，不计入上方功能开关总数。</p></div><small>${extCount} 项扩展</small></header>
     <div class="all-feature-ext-grid">${cards}</div>
   </section>`;
 }
@@ -7599,7 +7600,7 @@ const searchIndex=[
   ['状态与日程','身体与心情状态、生理期、睡眠与日程规划细化','activity','life','state',{aliases:['角色状态','日程','生理期','能量','健康','心情','日程细化','日程密度']}],
   ['日记与生活','日记、睡眠、阅读与作息配置','notebook-pen','life','diary',{aliases:['日记','睡眠','阅读','作息','梦境']}],
   ['生活观察','日记、梦境、生活轨迹、状态与交互影响','scan-eye','home-section','observation',{aliases:['轨迹','观察']}],
-  ['家具与能力','基础生活与拓展家具，启用状态和连接','armchair','home-section','furniture',{aliases:['能力目录','拓展','一起活动','共读','棋桌']}],
+  ['家具与能力','基础生活与拓展家具，启用状态和连接','armchair','home-section','furniture',{aliases:['能力目录','拓展','一起活动','共读']}],
   ['自我','角色档案、外貌口吻、相处资料与世界知识','user-round','manage','governance',{subtab:'profile',aliases:['角色档案','人设','角色设定','人设工坊','配置层级','窗口覆盖']}],
   ['相处资料','核心用户称呼、关系定位与相处方式','heart-handshake','manage','governance',{subtab:'relationship',aliases:['关系资料','核心用户']}],
   ['人格处理','规范人格、创建人格与拟人优化','notebook-pen','manage','governance',{subtab:'questionnaire',aliases:['人格问卷','创建人格','拟人优化','人设工坊','长人设']}],
@@ -8118,11 +8119,14 @@ function searchableConfigEntries(){
     seen.add(key);
     const breadcrumb=[entry.groupTitle||SEARCH_PAGE_LABELS[location.tab]||location.tab,entry.sectionTitle].filter((part,idx,arr)=>part&&arr.indexOf(part)===idx).join(' › ');
     const aliases=Array.isArray(entry.aliases)?[...entry.aliases]:[];
-    const wrapped={kind:'setting',entry:{...entry,aliases},location,breadcrumb,
-      schemaPaths:String(entry.field||'').includes('.')?[entry.field]:[],
+    const dottedKey=(entry.group&&entry.field&&!String(entry.field).includes('.')&&!String(entry.group).startsWith('plugin_config.'))
+      ?`${entry.group}.${entry.field}`:'';
+    if(dottedKey&&!aliases.includes(dottedKey))aliases.push(dottedKey);
+    const wrapped={kind:'setting',entry:{...entry,aliases,dottedKey:dottedKey||entry.field},location,breadcrumb,
+      schemaPaths:String(entry.field||'').includes('.')?[entry.field]:(dottedKey?[dottedKey]:[]),
       texts:{
         label:normalizeSearchText(entry.label),
-        field:normalizeSearchText(entry.field),
+        field:normalizeSearchText(dottedKey?`${entry.field} ${dottedKey}`:entry.field),
         sectionTitle:normalizeSearchText(entry.sectionTitle),
         groupTitle:normalizeSearchText(entry.groupTitle),
         help:normalizeSearchText(entry.help),
@@ -8238,7 +8242,7 @@ function rankedSearchResults(query){
       searchPreparedSettingsCache=engine.prepare(allSettings,{
         getTitle:r=>r.entry.label,
         getDesc:r=>r.entry.help,
-        getKey:r=>r.entry.field,
+        getKey:r=>r.entry.dottedKey&&r.entry.dottedKey!==r.entry.field?`${r.entry.field} ${r.entry.dottedKey}`:r.entry.field,
         getAliases:r=>Array.isArray(r.entry.aliases)?r.entry.aliases:[],
         getGroup:r=>`${r.entry.groupTitle||''} ${r.entry.sectionTitle||''}`.trim(),
         getBreadcrumb:r=>r.breadcrumb||'',
@@ -8585,6 +8589,10 @@ function expandAncestorDetails(node){
         window.CompanionReplyPage?.openCollapsibleGroup?.(groupId);
       }
     }
+    const collapsibleId=details.dataset?.collapsibleId||details.getAttribute?.('data-collapsible-id')||'';
+    if(collapsibleId){
+      window.CompanionCollapsibleState?.setOpen?.(collapsibleId,true);
+    }
     if(!details.open)details.open=true;
     if(!wasOpen&&details.open)expanded=true;
   };
@@ -8900,6 +8908,27 @@ function showSimplePrivateSearchBanner(tab){
 }
 function clearSimplePrivateSearchBanner(){
   document.querySelector?.('[data-search-simple-private-banner]')?.remove?.();
+  document.querySelector?.('[data-search-rail-hidden-banner]')?.remove?.();
+}
+function showRailHiddenSearchBanner(tab){
+  if(!tab||!Array.isArray(railHidden)||!railHidden.includes(tab)||isCollapsedBySimplePrivate(tab))return false;
+  const host=$('#shellPanel');
+  if(!host||typeof document==='undefined'||typeof host.querySelector!=='function')return false;
+  host.querySelector('[data-search-rail-hidden-banner]')?.remove?.();
+  const label=SEARCH_PAGE_LABELS[tab]||(typeof manageTabs!=='undefined'&&manageTabs.find(([t])=>t===tab)?.[2])||tab;
+  const markup=`<aside class="search-simple-private-banner" data-search-rail-hidden-banner role="status" aria-live="polite">
+    <div class="search-simple-private-copy"><strong>此页面已在左栏隐藏</strong><span>已通过搜索直接打开「${escapeHTML(label)}」，可正常修改设置或前往「外观与设置 → 左栏导航」恢复显示。</span></div>
+    <div class="search-simple-private-actions">
+      <button type="button" class="button small" data-go="manage" data-manage="appearance">管理左栏显示</button>
+      <button type="button" class="icon-button" data-search-dismiss-banner aria-label="关闭提示">${I('x')}</button>
+    </div>
+  </aside>`;
+  const body=host.querySelector(':scope > .shell-panel-body')||host.querySelector('.shell-panel-body')||host.querySelector('.role-context')||host.querySelector('.shell-panel-head');
+  if(body&&body.classList?.contains?.('shell-panel-body'))body.insertAdjacentHTML('afterbegin',markup);
+  else if(body)body.insertAdjacentHTML('afterend',markup);
+  else host.insertAdjacentHTML('afterbegin',markup);
+  icons(host.querySelector('[data-search-rail-hidden-banner]')||host);
+  return true;
 }
 function lookupFieldDependency(fieldName,preferredGroup=''){
   if(!fieldName)return null;
@@ -9138,8 +9167,8 @@ function focusTokenTaskElement(element,{highlight=false,scopeHost=null,fieldName
   }
   return true;
 }
-const SEARCH_EXTENDED_FIELD_SELECTOR='[data-self-relationship-field],[data-self-contact-field],[data-self-affect-field],[data-soul-slider],[data-native-field],[data-perception-field],[data-field],[data-state-field],[data-guard-field],[data-balance-field],[data-hw-perception-field],[data-output-native-field],[data-output-scene-field],[data-native-wake-field],[data-qw-field],[data-qw-aw-field],[data-tuning-field],[data-model-field],[data-tts-field],[data-img-config-field],[data-laya-field],[data-laya-decision],[data-calendar-field],[data-profile-field]';
-const SEARCH_EXTENDED_FIELD_DATA_KEYS=['selfRelationshipField','selfContactField','selfAffectField','soulSlider','nativeField','perceptionField','field','stateField','guardField','balanceField','hwPerceptionField','outputNativeField','outputSceneField','nativeWakeField','qwField','qwAwField','tuningField','modelField','ttsField','imgConfigField','layaField','layaDecision','calendarField','profileField'];
+const SEARCH_EXTENDED_FIELD_SELECTOR='[data-search-key],[data-global-default-field],[data-im-retention-field],[data-access],[data-self-relationship-field],[data-self-contact-field],[data-self-affect-field],[data-soul-slider],[data-native-field],[data-perception-field],[data-field],[data-state-field],[data-guard-field],[data-balance-field],[data-hw-perception-field],[data-output-native-field],[data-output-scene-field],[data-native-wake-field],[data-qw-field],[data-qw-aw-field],[data-tuning-field],[data-model-field],[data-tts-field],[data-img-config-field],[data-laya-field],[data-laya-decision],[data-calendar-field],[data-profile-field]';
+const SEARCH_EXTENDED_FIELD_DATA_KEYS=['searchKey','globalDefaultField','imRetentionField','access','selfRelationshipField','selfContactField','selfAffectField','soulSlider','nativeField','perceptionField','field','stateField','guardField','balanceField','hwPerceptionField','outputNativeField','outputSceneField','nativeWakeField','qwField','qwAwField','tuningField','modelField','ttsField','imgConfigField','layaField','layaDecision','calendarField','profileField'];
 function matchSearchField(host,fieldName,fieldAttr=''){
   if(!host||!fieldName)return null;
   const safe=globalThis.CSS?.escape?.(fieldName)||String(fieldName).replace(/["\\]/g,'\\$&');
@@ -9277,14 +9306,21 @@ function waitAndFocusTarget(spec,jump,attempt=0){
         const matchedTargetField=spec.targetField&&(
           directNode.dataset?.balanceField===spec.targetField
           ||directNode.dataset?.imgConfigField===spec.targetField
+          ||directNode.dataset?.globalDefaultField===spec.targetField
+          ||directNode.dataset?.outputNativeField===spec.targetField
+          ||directNode.dataset?.imRetentionField===spec.targetField
+          ||directNode.dataset?.searchKey===spec.targetField
           ||directNode.dataset?.wbField===spec.targetField
           ||directNode.dataset?.field===spec.targetField
           ||directNode.getAttribute?.('data-img-config-field')===spec.targetField
           ||directNode.getAttribute?.('data-balance-field')===spec.targetField
+          ||directNode.getAttribute?.('data-global-default-field')===spec.targetField
+          ||directNode.getAttribute?.('data-output-native-field')===spec.targetField
+          ||directNode.getAttribute?.('data-search-key')===spec.targetField
         );
         if(spec.conditionalParentHint&&spec.targetField&&!matchedTargetField){
           toast(spec.conditionalParentHint);
-        }else if(spec.hostConfigHint){
+        }else if(spec.hostConfigHint&&!(spec.hostConfigHintOnlyWhenMissing&&matchedTargetField)){
           toast(spec.hostConfigHint);
         }
       }
@@ -9349,6 +9385,7 @@ async function openSearchPage(data){
   requestAnimationFrame(()=>{
     if(jump!==tokenTaskSettingsJump)return;
     if(penetration.collapsedBySimplePrivate)showSimplePrivateSearchBanner(tab);
+    else showRailHiddenSearchBanner(tab);
     if(opts.modelsTab)window.CompanionModelsPage?.selectTab?.(opts.modelsTab,{notify:false});
     if(opts.modelsSub)window.CompanionModelsPage?.selectSub?.(opts.modelsSub,opts.modelsPolMode?{mode:opts.modelsPolMode}:undefined);
     if(opts.outputTab)activateOutputTab(opts.outputTab,{focus:true,scroll:true});
@@ -9402,6 +9439,7 @@ async function openSearchSetting(result){
       if(allowed===false)return false;
       requestAnimationFrame(()=>{
         if(penetration.collapsedBySimplePrivate)showSimplePrivateSearchBanner('mobile');
+        else showRailHiddenSearchBanner('mobile');
         window.CompanionNativeExtensionPanel?.focusField?.(extId,extField,{onlyGroup:extId==='reality'?'mobile':''});
       });
       return true;
@@ -9441,6 +9479,7 @@ async function openSearchSetting(result){
   requestAnimationFrame(()=>{
     if(jump!==tokenTaskSettingsJump)return;
     if(penetration.collapsedBySimplePrivate)showSimplePrivateSearchBanner(location.tab);
+    else showRailHiddenSearchBanner(location.tab);
     /* 嵌入工作区 iframe（如账号与会话中的陪伴通用模型 / 备用模型）：发消息滚动高亮。 */
     if(location.workspaceFocus){
       product?.focusWorkspace?.(location.workspaceFocus.workspace,location.workspaceFocus.selector,{highlight:true});
@@ -9663,33 +9702,35 @@ function openTokenTaskSettings(kind){
 let searchCatalogPromise=null;
 function ensureSearchCatalog(){
   const existing=window.CompanionSearchRegistry?.getCatalog?.();
-  if(existing)return Promise.resolve(existing);
+  const source=window.CompanionSearchRegistry?.getCatalogSource?.()||(existing?'live':'none');
+  if(existing&&source==='live')return Promise.resolve(existing);
   if(searchCatalogPromise)return searchCatalogPromise;
   if(!window.CompanionProduct?.hosted?.()||typeof window.CompanionProduct?.request!=='function'){
-    return Promise.resolve(null);
+    return Promise.resolve(existing||null);
   }
   searchCatalogPromise=window.CompanionProduct.request('GET','search/catalog')
     .then(data=>{
       if(data&&typeof data==='object'){
-        window.CompanionSearchRegistry?.setCatalog?.(data);
+        window.CompanionSearchRegistry?.setCatalog?.(data,'live');
         invalidateSearchCache();
       }
-      return data||null;
+      return data||existing||null;
     })
-    .catch(()=>null)
+    .catch(()=>existing||null)
     .finally(()=>{
       searchCatalogPromise=null;
       if($('#searchDialog')?.open)renderSearch();
     });
-  if($('#searchDialog')?.open){
+  if($('#searchDialog')?.open&&!existing){
     const syncEl=$('[data-search-catalog-sync]');
     if(syncEl)syncEl.hidden=false;
   }
   return searchCatalogPromise;
 }
 function warmSearchCatalogWhenIdle(){
-  if(litePerformanceMode||document.hidden)return;
-  if(window.CompanionSearchRegistry?.getCatalog?.()||searchCatalogPromise)return;
+  if(document.hidden)return;
+  const source=window.CompanionSearchRegistry?.getCatalogSource?.();
+  if(source==='live'||searchCatalogPromise)return;
   const run=()=>{
     if(!document.hidden)void ensureSearchCatalog();
   };

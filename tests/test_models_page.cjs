@@ -3384,7 +3384,7 @@ test('global defaults card edits, validates collision, tracks dirty state, and s
     assert.ok(post, 'should POST to model/defaults');
     assert.deepEqual({...post.values}, {provider_id: 'primary', fallback_provider_id: 'secondary',
       conversation_temperature: '', background_temperature_locked: false,
-      background_reasoning_policy: 'inherit'});
+      background_reasoning_policy: 'inherit', background_streaming_policy: 'inherit'});
     assert.equal(h.page.isBusy(), true);
     post.resolve({
       saved: true,
@@ -3457,7 +3457,7 @@ test('the temperature card is its own panel, defaults off, and only saves what t
     assert.ok(post, '温度卡自己的保存按钮应 POST 到 model/defaults');
     assert.deepEqual({...post.values}, {provider_id: 'primary', fallback_provider_id: '',
       conversation_temperature: '', background_temperature_locked: true,
-      background_reasoning_policy: 'inherit'});
+      background_reasoning_policy: 'inherit', background_streaming_policy: 'inherit'});
     post.resolve({saved: true, restart_required: false, fallback_cleared_duplicate: false,
       global_defaults: {...data.global_defaults, background_temperature_locked: true}});
     await flush();

@@ -500,6 +500,40 @@ def _configured_background_reasoning_policy(model_cfg):
     return normalize_background_reasoning_policy(model_cfg.get("background_reasoning_policy"))
 
 
+def _normalize_background_streaming_policy(value, *, strict: bool = False) -> str:
+    """Delegate to ``model_settings.normalize_background_streaming_policy`` when present."""
+    from . import model_settings as _ms
+
+    normalizer = getattr(_ms, "normalize_background_streaming_policy", None)
+    if callable(normalizer):
+        return normalizer(value, strict=strict)
+    if value is None:
+        return "inherit"
+    if type(value) is bool:
+        return "on" if value else "off"
+    if type(value) is not str:
+        if strict:
+            raise ValueError("background streaming policy must be inherit, on, or off")
+        return "inherit"
+    cleaned = value.strip().lower()
+    if not cleaned:
+        return "inherit"
+    if cleaned in ("true", "1", "enabled"):
+        return "on"
+    if cleaned in ("false", "0", "disabled"):
+        return "off"
+    if cleaned in ("inherit", "on", "off"):
+        return cleaned
+    if strict:
+        raise ValueError("background streaming policy must be inherit, on, or off")
+    return "inherit"
+
+
+def _configured_background_streaming_policy(model_cfg):
+    """插件级后台任务流式传输策略；默认 inherit，完全尊重当前 Provider 与网关设置。"""
+    return _normalize_background_streaming_policy(model_cfg.get("background_streaming_policy"))
+
+
 def read_global_model_defaults(controller):
     """Read the plugin-wide primary and ordered backup providers."""
     from .model_settings import configured_fallback_ids
@@ -540,6 +574,7 @@ def read_global_model_defaults(controller):
         "conversation_temperature": _configured_temperature(model_cfg),
         "background_temperature_locked": model_cfg.get("background_temperature_locked", False) is True,
         "background_reasoning_policy": _configured_background_reasoning_policy(model_cfg),
+        "background_streaming_policy": _configured_background_streaming_policy(model_cfg),
         "editable": editable,
     }
 
@@ -663,6 +698,13 @@ async def save_global_model_defaults(controller, data, *, allowed_provider_ids=N
             reasoning_policy = normalize_background_reasoning_policy(raw_reasoning_policy, strict=True)
         except ValueError as error:
             raise TaskError("model_defaults_invalid", str(error)) from error
+    raw_streaming_policy = data.get("background_streaming_policy", sentinel)
+    streaming_policy = sentinel
+    if raw_streaming_policy is not sentinel:
+        try:
+            streaming_policy = _normalize_background_streaming_policy(raw_streaming_policy, strict=True)
+        except ValueError as error:
+            raise TaskError("model_defaults_invalid", str(error)) from error
     config = getattr(base, "config", None)
     save = getattr(base, "save_plugin_config", None)
     if not isinstance(config, dict) or not callable(save):
@@ -688,6 +730,8 @@ async def save_global_model_defaults(controller, data, *, allowed_provider_ids=N
         model_settings["background_temperature_locked"] = locked
     if reasoning_policy is not sentinel:
         model_settings["background_reasoning_policy"] = reasoning_policy
+    if streaming_policy is not sentinel:
+        model_settings["background_streaming_policy"] = streaming_policy
     profiles = model_settings.get("additional_providers")
     if provider_id and type(profiles) is list:
         model_settings["additional_providers"] = [
@@ -1518,7 +1562,7 @@ class ModelWebAPI:
             data = _document_optional(await request.body(), {"provider_id"},
                 optional=("fallback_provider_id", "fallback_provider_ids",
                           "conversation_temperature", "background_temperature_locked",
-                          "background_reasoning_policy"), limit=32768)
+                          "background_reasoning_policy", "background_streaming_policy"), limit=32768)
             async with self.controller._control_lock:
                 _session, _operator, _manager, status = self._authorized(include_status=True)
                 allowed_ids = {item["id"] for item in status.get("providers", [])
