@@ -101,6 +101,7 @@ from .astrbot_host.core_reply_forwards import (
     event_has_media_or_reply,
     event_has_top_level_forwards,
     event_will_enter_astrbot_llm,
+    extract_private_debounce_input,
     format_forwards_for_observation,
     forward_burst_debounce_policy,
     get_parsed_forwards,
@@ -112,6 +113,7 @@ from .astrbot_host.core_reply_forwards import (
     private_debounce_input,
     resolve_forward_intake_policy,
     set_parsed_forwards,
+    sync_raw_message_images,
 )
 from .astrbot_host.core_reply_native_send import inject_core_reply_send_tool
 from .astrbot_host.core_reply_perception import (
@@ -1329,12 +1331,116 @@ class PrivateCompanionV2StagingPlugin(Star):
         return bool(image_urls)
 
     @staticmethod
-    def _extract_image_attachment_ref(part) -> str:
+    def _is_existing_local_file(value: Any) -> bool:
+        if not isinstance(value, str):
+            return False
+        cleaned = value.strip()
+        if not cleaned or cleaned.startswith(("http://", "https://", "data:", "base64://")):
+            return False
+        try:
+            return Path(cleaned).is_file()
+        except OSError:
+            return False
+
+    @classmethod
+    def _extract_image_attachment_ref(cls, part) -> str:
+        for attr in ("path", "file"):
+            val = getattr(part, attr, None)
+            if cls._is_existing_local_file(val):
+                return val.strip()
         for attr in ("url", "file", "path"):
             val = getattr(part, attr, None)
             if isinstance(val, str) and val.strip():
                 return val.strip()
         return ""
+
+    @staticmethod
+    def _is_private_voice_message(event) -> bool:
+        message_obj = getattr(event, "message_obj", None)
+        kind = getattr(getattr(message_obj, "type", None), "value",
+                       getattr(message_obj, "type", None))
+        if kind != "FriendMessage":
+            return False
+        parts = getattr(message_obj, "message", None)
+        if not isinstance(parts, (list, tuple)) or not parts:
+            return False
+        has_record = False
+        for part in parts:
+            pk = component_kind(part)
+            if pk == "Record":
+                has_record = True
+            elif pk in ("Video", "File"):
+                return False
+        return has_record
+
+    @classmethod
+    def _append_followup_image_to_event(cls, event, attachment) -> bool:
+        """Mirror a post-handoff follow-up Image onto ``event.message_obj.message``."""
+        message_obj = getattr(event, "message_obj", None)
+        parts = getattr(message_obj, "message", None)
+        if not isinstance(parts, list):
+            return False
+        from companion_v2.conversation.media.models import MAX_INPUT_IMAGES
+        existing_images = [part for part in parts if component_kind(part) == "Image"]
+        if len(existing_images) >= MAX_INPUT_IMAGES:
+            return False
+        target_ref = cls._extract_image_attachment_ref(attachment)
+        for existing in existing_images:
+            if existing is attachment:
+                return False
+            if target_ref and cls._extract_image_attachment_ref(existing) == target_ref:
+                return False
+        parts.append(attachment)
+        return True
+
+    @classmethod
+    async def _localize_event_followup_images(cls, event, request) -> int:
+        """Ensure post-handoff folded remote images are localized on disk for VLM/edit/memory."""
+        state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA) if callable(getattr(event, "get_extra", None)) else None
+        pending_parts = state.pop("_followup_images_to_localize", None) if isinstance(state, dict) else None
+        if not pending_parts:
+            return 0
+        localized_count = 0
+        image_urls = getattr(request, "image_urls", None)
+        for part in pending_parts:
+            if cls._is_existing_local_file(getattr(part, "path", None)) or cls._is_existing_local_file(getattr(part, "file", None)):
+                continue
+            old_refs = {
+                str(getattr(part, attr, "") or "").strip()
+                for attr in ("url", "file", "path")
+                if str(getattr(part, attr, "") or "").strip()
+            }
+            converter = getattr(part, "convert_to_file_path", None)
+            if not callable(converter):
+                continue
+            try:
+                local_path = str((await converter()) or "").strip()
+            except Exception as error:
+                logger.debug("[CompanionV2] 追发图片本地化跳过 error_type=%s", type(error).__name__)
+                continue
+            if not local_path:
+                continue
+            try:
+                if hasattr(part, "path"):
+                    part.path = local_path
+            except Exception:
+                pass
+            try:
+                if hasattr(part, "file"):
+                    part.file = local_path
+            except Exception:
+                pass
+            if isinstance(image_urls, list):
+                replaced = False
+                for idx, existing in enumerate(image_urls):
+                    if str(existing).strip() in old_refs:
+                        image_urls[idx] = local_path
+                        replaced = True
+                        break
+                if not replaced and local_path not in image_urls:
+                    image_urls.append(local_path)
+            localized_count += 1
+        return localized_count
 
     def _drain_pre_handoff_private_followups(self, event, prepared, debounced_entries):
         """Merge entries/attachments folded during prepare_core_reply before build_main_agent."""
@@ -1358,6 +1464,7 @@ class PrivateCompanionV2StagingPlugin(Star):
             merged_text,
             has_forwards=merged_forwards is not None,
             attachments=all_attachments,
+            source_events=tuple(item[0] for item in all_entries if item),
         )
         if isinstance(prepared, dict):
             if merged_forwards is not None:
@@ -1547,6 +1654,17 @@ class PrivateCompanionV2StagingPlugin(Star):
         pending_images_added = self._sync_followup_attachments_to_request(request, pending)
         reply_snippets: list[str] = []
         image_added = 0
+        new_followup_images: list[Any] = []
+        for item in pending:
+            entry_ev = item[0] if item else None
+            if entry_ev is None or entry_ev is event:
+                continue
+            entry_parts = getattr(getattr(entry_ev, "message_obj", None), "message", None)
+            if isinstance(entry_parts, (list, tuple)):
+                for part in entry_parts:
+                    if component_kind(part) == "Image":
+                        if self._append_followup_image_to_event(event, part):
+                            new_followup_images.append(part)
         for attachment in pending_attachments:
             kind = component_kind(attachment)
             if kind == "Reply":
@@ -1554,6 +1672,8 @@ class PrivateCompanionV2StagingPlugin(Star):
                 if snippet:
                     reply_snippets.append(snippet)
             elif kind == "Image":
+                if self._append_followup_image_to_event(event, attachment):
+                    new_followup_images.append(attachment)
                 ref = self._extract_image_attachment_ref(attachment)
                 if ref:
                     image_urls = getattr(request, "image_urls", None)
@@ -1566,6 +1686,14 @@ class PrivateCompanionV2StagingPlugin(Star):
                     if isinstance(image_urls, list) and ref not in image_urls:
                         image_urls.append(ref)
                         image_added += 1
+        if pending and (image_added or pending_images_added or new_followup_images):
+            sync_raw_message_images(event, tuple(item[0] for item in pending if item))
+        if new_followup_images and isinstance(prepared_state, dict):
+            queue = prepared_state.setdefault("_followup_images_to_localize", [])
+            if isinstance(queue, list):
+                for part in new_followup_images:
+                    if part not in queue:
+                        queue.append(part)
         extra_pieces = [*reply_snippets, *(str(item[1]).strip() for item in pending if str(item[1]).strip())]
         extra_text = "\n".join(piece for piece in extra_pieces if piece)
         if not extra_text and not forwards_updated and not image_added and not pending_images_added:
@@ -2635,19 +2763,29 @@ class PrivateCompanionV2StagingPlugin(Star):
                 return
         is_calendar_command = (channel == "private"
                                and parse_calendar_command(str(getattr(event, "message_str", "") or "")))
-        debounce_input = (private_debounce_input(event)
-                          if channel == "private" and not is_calendar_command else None)
-        plain_text = debounce_input[0] if debounce_input is not None else None
-        event_has_forward = (debounce_input[1] if debounce_input is not None
-                             else event_has_top_level_forwards(event))
-        trailing_media = (
-            PrivateDebounce.private_trailing_media(event)
-            if channel == "private" and not is_calendar_command and plain_text is None
+        unified_debounce_input = (
+            extract_private_debounce_input(event)
+            if channel == "private" and not is_calendar_command
             else None
         )
-        media_caption, media_attachments = trailing_media if trailing_media is not None else (None, ())
-        can_coalesce = (plain_text is not None) or bool(media_attachments)
-        coalesce_text = plain_text if plain_text is not None else (media_caption or "")
+        plain_text = (
+            unified_debounce_input.plain_text
+            if unified_debounce_input is not None
+            and (
+                unified_debounce_input.plain_text.strip()
+                or unified_debounce_input.has_forward
+                or unified_debounce_input.has_face
+            )
+            else None
+        )
+        event_has_forward = (
+            unified_debounce_input.has_forward
+            if unified_debounce_input is not None
+            else event_has_top_level_forwards(event)
+        )
+        media_attachments = unified_debounce_input.attachments if unified_debounce_input is not None else ()
+        can_coalesce = unified_debounce_input is not None
+        coalesce_text = unified_debounce_input.plain_text if unified_debounce_input is not None else ""
         forward_policy = (resolve_forward_intake_policy(self.staging)
                           if event_has_forward else None)
         target_key = getattr(target, "target_id", None) if channel == "private" else None
@@ -2664,11 +2802,16 @@ class PrivateCompanionV2StagingPlugin(Star):
                 )
             if self._fold_private_follow_up(
                     event, target, event_ref, coalesce_text,
-                    allow_empty=(event_has_forward or bool(media_attachments)),
+                    allow_empty=(
+                        event_has_forward
+                        or bool(media_attachments)
+                        or bool(unified_debounce_input and unified_debounce_input.has_face)
+                    ),
                     attachments=media_attachments):
                 return
         debounce_manager = None
         debounce_pending = None
+        voice_drained_entries = None
         if can_coalesce and isinstance(target_key, str) and target_key:
             candidate_manager = self._private_debounce_manager()
             if not candidate_manager.has_active(target_key):
@@ -2694,18 +2837,39 @@ class PrivateCompanionV2StagingPlugin(Star):
                     if debounce_pending is not None:
                         debounce_manager = candidate_manager
             if debounce_pending is None:
-                if plain_text is not None:
+                debounce_pending = candidate_manager.reserve(
+                    target_key,
+                    event,
+                    coalesce_text,
+                    attachments=media_attachments,
+                )
+                if debounce_pending is not None:
                     debounce_manager = candidate_manager
-                    debounce_pending = debounce_manager.reserve(target_key, event, plain_text)
-                elif media_attachments:
-                    debounce_pending = candidate_manager.reserve(
-                        target_key, event, media_caption or "", attachments=media_attachments)
-                    if debounce_pending is not None:
-                        debounce_manager = candidate_manager
         if channel == "private" and debounce_pending is None and isinstance(target_key, str) and target_key:
             existing_debounce = getattr(self, "_private_debounce", None)
             if isinstance(existing_debounce, PrivateDebounce):
-                existing_debounce.release_reply_wait(target_key)
+                if self._is_private_voice_message(event):
+                    drained_entries, drained_attachments = await existing_debounce.drain_images_for_non_text_event(
+                        target_key, event,
+                    )
+                    if drained_attachments:
+                        voice_text = str(getattr(event, "message_str", "") or "")
+                        voice_drained_entries = (
+                            *drained_entries,
+                            (event, voice_text, getattr(event, "created_at", None)),
+                        )
+                        apply_debounced_private_merge(
+                            event,
+                            voice_text,
+                            has_forwards=event_has_forward,
+                            attachments=drained_attachments,
+                            source_events=tuple(item[0] for item in drained_entries if item),
+                            preserve_existing_media=True,
+                        )
+                else:
+                    existing_debounce.release_reply_wait(target_key)
+                    if existing_debounce.has_active_pure_image(target_key):
+                        existing_debounce.flush(target_key)
         forward_parse_task = None
         if event_has_forward:
             if debounce_pending is not None:
@@ -3003,7 +3167,7 @@ class PrivateCompanionV2StagingPlugin(Star):
         if channel == "group" and group_admission is not None and group_admission.get("reason") == "repeat":
             suppress_default_reply(event)
         core_reply_plan = None
-        debounced_entries = None
+        debounced_entries = voice_drained_entries
         private_assessment = None
         private_decision_settings = None
         tentatively_silent = False
@@ -3068,6 +3232,11 @@ class PrivateCompanionV2StagingPlugin(Star):
                             effective_policy.image_wait_seconds
                             if effective_policy is not None
                             else None
+                        ),
+                        image_hold_ttl_minutes=(
+                            effective_policy.image_hold_ttl_minutes
+                            if effective_policy is not None
+                            else 15
                         ),
                     )
                 prewarm_fn = getattr(self.staging, "prewarm_core_reply_static", None)
@@ -3152,6 +3321,7 @@ class PrivateCompanionV2StagingPlugin(Star):
                                 merged_text,
                                 has_forwards=aggregated_forwards is not None,
                                 attachments=debounced_attachments,
+                                source_events=tuple(item[0] for item in debounced_entries if item),
                         ):
                             self._finish_private_followup_event(event, reason="merge_failed")
                             self._finish_private_turn_lifecycle(event)
@@ -3195,6 +3365,7 @@ class PrivateCompanionV2StagingPlugin(Star):
                                 merged_text,
                                 has_forwards=aggregated_forwards is not None,
                                 attachments=debounced_attachments,
+                                source_events=tuple(item[0] for item in debounced_entries if item),
                         ):
                             self._finish_private_followup_event(event, reason="merge_failed")
                             self._finish_private_turn_lifecycle(event)
@@ -3342,6 +3513,15 @@ class PrivateCompanionV2StagingPlugin(Star):
         if debounced_entries is not None and len(debounced_entries) > 1:
             prepared["debounced_inputs"] = merged_input_sequence(debounced_entries)
             prepared["debounced_message_count"] = len(debounced_entries)
+            early_merged_ids = tuple(
+                eid for item in debounced_entries
+                if item and (eid := self._event_platform_message_id(
+                    item[0],
+                    fallback=(prepared.get("event_id") if item[0] is event else None),
+                ))
+            )
+            if early_merged_ids:
+                prepared["merged_event_ids"] = early_merged_ids
         if group_owner_entries is not None and len(group_owner_entries) > 1:
             prepared["debounced_inputs"] = merged_input_sequence(group_owner_entries)
             prepared["debounced_message_count"] = len(group_owner_entries)
@@ -3837,6 +4017,7 @@ class PrivateCompanionV2StagingPlugin(Star):
             # Drain follow-ups collected before on_llm_request while keeping the
             # window open until all async preparation gathers below complete.
             self._call_apply_private_follow_ups(event, req, close_window=False)
+            await self._localize_event_followup_images(event, req)
         prepared = state.get("prepared")
         if state.get("recall_aborted"):
             self._finish_private_followup_event(event, reason="recall_aborted")
@@ -3959,6 +4140,7 @@ class PrivateCompanionV2StagingPlugin(Star):
                 inject_core_reply_send_tool(event, req, submit=getattr(observer, "submit", None))
             # Refresh debounced inputs accumulated during async prep before perception reads them.
             self._call_apply_private_follow_ups(event, req, close_window=False)
+            await self._localize_event_followup_images(event, req)
             try:
                 with measure_core_preparation(event, "perception_injection", now=self.staging.now):
                     await inject_core_reply_perception_context(
@@ -3988,6 +4170,7 @@ class PrivateCompanionV2StagingPlugin(Star):
             # strictly BEFORE inject_core_reply_forwards so forwards arriving or
             # recalled during preparation are accurately reflected in the request.
             self._call_apply_private_follow_ups(event, req, close_window=True)
+            await self._localize_event_followup_images(event, req)
             inject_core_reply_forwards(event, req, prepared=prepared)
             if application is not None:
                 try:
