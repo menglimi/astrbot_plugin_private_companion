@@ -37132,7 +37132,7 @@ html[data-brand-icon-state="custom"] #homeShell .rail-brand .brand-symbol > [dat
 
 .soul-optin-copy strong{
   color:var(--t-text-strong);
-  font-size:var(--fs-small);
+  font-size:var(--fs-tiny);
   font-weight:650;
 }
 
