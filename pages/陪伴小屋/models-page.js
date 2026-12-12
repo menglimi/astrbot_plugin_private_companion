@@ -4803,8 +4803,8 @@ window.CompanionModelsPage = (() => {
           <div class="model-grow">
             <span class="model-eb">可选能力 · 语义决策</span>
             <h3>Laya 决策模型</h3>
-            <p class="model-laya-lead">在群聊回复前判断是否接话、等待或沉默；配置全局生效。</p>
-            <details class="model-laya-guide"><summary>了解工作原理与生效范围</summary><p>仅群聊候选进入 Laya 判断，私聊始终走 AstrBot 核心回复，另由回复页的私聊收尾判断在纯道别时安静。模型不输出时间、段数等数值；行动概率只用于下方可选的连续接话阈值，执行仍遵循宿主配置和权限。接入方式支持本地 Laya 包、远程 HTTP 服务、OpenAI 兼容网关、Cloudflare Workers AI 与 Google Gemini Decision (gemini-decision-1)，共用同一份决策合同；Laya 与 TypeSafe 官方 Jev 都走 SystemOne。</p></details>
+            <p class="model-laya-lead">连接就绪后，可在「决策 → Laya 控制中心」按需开启群聊接话、私聊补话防抖、多模态触发与跨插件记忆把关；未启用或连接暂不可用时会自动平稳回退到本地规则，绝不卡住正常聊天。</p>
+            <details class="model-laya-guide"><summary>了解工作原理与生效范围</summary><p>配置全局生效，统一服务于群聊接话与观望节奏、私聊连续输入补话防抖、私聊回复/等待决策、防骚扰边界语义分诊、私聊自然收尾、单轮并行意图打包（覆盖全部 17 个语义判断维度）、多模态触发门控与记忆伴侣跨插件门控。模型不输出时间、段数等数值；行动概率只用于下方可选的连续接话阈值，执行仍遵循宿主配置和权限。接入方式支持本地 Laya 包、远程 HTTP 服务、OpenAI 兼容网关、Cloudflare Workers AI、AstrBot 判断提供商与 Google Gemini Decision (gemini-decision-1)，共用同一份决策合同；Laya 与 TypeSafe 官方 Jev 都走 SystemOne。</p></details>
           </div>
           <div class="model-laya-head-actions">
             <label class="model-laya-master" data-enabled="${enabledNow ? "1" : "0"}" title="关闭时所有 Laya 判断调用将跳过">

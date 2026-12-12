@@ -1214,6 +1214,12 @@
         "min": 0,
         "max": 256
       },
+      "group_natural_view_without_laya_enabled": {
+        "description": "未开 Laya 时也保留低频自然看群",
+        "hint": "默认关闭。当全局 Laya 关闭或暂不可用时，开启后仍允许按克制的低频率（talk_value 上限 0.15）触发自然看群；关闭则仅在 Laya 在线把关时启用自然看群。",
+        "type": "bool",
+        "default": false
+      },
       "part_gap_seconds": {
         "description": "分段间隔秒数",
         "type": "int",
@@ -1290,6 +1296,22 @@
         "default": 600,
         "min": 120,
         "max": 8000
+      },
+      "post_reply_sticker_min_score": {
+        "description": "顺手配表情最低契合度",
+        "hint": "默认 0.74（0.0–1.0）。群聊回复后补表情时，回复文本与表情包的语义契合度达到该分数才允许补发；越低越容易配图，越高越克制。仅在开启「群聊回复后零额外轮次表情补片」时生效。",
+        "type": "float",
+        "default": 0.74,
+        "min": 0.0,
+        "max": 1.0
+      },
+      "post_reply_sticker_probability": {
+        "description": "顺手配表情触发概率",
+        "hint": "默认 0.38（0.0–1.0）。契合度达标后仍按该概率随机决定是否真的补发，避免每条回复都带表情刷屏；设为 1.0 表示达标即发，0.0 表示永不补发。",
+        "type": "float",
+        "default": 0.38,
+        "min": 0.0,
+        "max": 1.0
       },
       "forward_max_nodes": {
         "description": "单次合并转发最多读取节点数",

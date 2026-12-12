@@ -817,7 +817,7 @@ test("收起态角色真实头像、防竞态切换、沙箱偏好持久与 44px
         assert.equal(metrics.computedBottom, "12px", `${vp.width}/${density} computed bottom must be 12px`);
         assert.equal(metrics.closeOverlap, 0, `${vp.width}/${density} 关闭按钮重叠必须为 0 px²`);
         assert.equal(metrics.dirtyBtnOverlap, 0, `${vp.width}/${density} 吸底保存条按钮重叠必须为 0 px²`);
-        assert.ok(metrics.dirtyZ < metrics.stageZ, `吸底保存条 z-index(${metrics.dirtyZ}) 应低于浮标层级(${metrics.stageZ})`);
+        assert.ok(metrics.dirtyZ > metrics.stageZ, `吸底保存条 z-index(${metrics.dirtyZ}) 应高于浮标层级(${metrics.stageZ}) 防止遮挡保存按钮`);
         assert.ok(metrics.bottomClearance >= 12, `${vp.width}/${density} 滚底间距应 >= 12px，实际 ${metrics.bottomClearance}`);
       }
     }

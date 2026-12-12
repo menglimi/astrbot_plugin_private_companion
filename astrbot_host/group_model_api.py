@@ -119,8 +119,12 @@ class GroupModelWebAPI:
             _operator, manager = await self._laya_authorized()
 
             def _load():
+                from .laya_manifest import decorate_laya_payload
+
                 payload = self._laya_service(manager).status()
-                payload.setdefault("astrbot_decision", astrbot_decision_catalog(getattr(self.controller, "context", None)))
+                astrbot_context = getattr(self.controller, "context", None)
+                payload.setdefault("astrbot_decision", astrbot_decision_catalog(astrbot_context))
+                decorate_laya_payload(payload, astrbot_context=astrbot_context)
                 return payload
 
             return outcome_response(Outcome.success(await asyncio.to_thread(_load)))
@@ -135,10 +139,14 @@ class GroupModelWebAPI:
             _operator, manager = await self._laya_authorized()
 
             def _save():
+                from .laya_manifest import decorate_laya_payload
+
                 service = self._laya_service(manager)
                 service.save(data["revision"], data["changes"])
                 payload = service.status()
-                payload.setdefault("astrbot_decision", astrbot_decision_catalog(getattr(self.controller, "context", None)))
+                astrbot_context = getattr(self.controller, "context", None)
+                payload.setdefault("astrbot_decision", astrbot_decision_catalog(astrbot_context))
+                decorate_laya_payload(payload, astrbot_context=astrbot_context)
                 return payload
 
             return outcome_response(Outcome.success(await asyncio.to_thread(_save)))
@@ -231,6 +239,7 @@ class GroupModelWebAPI:
                     compare_bundle=compare_bundle,
                     client_factory=LayaDecisionClient,
                     astrbot_context=getattr(self.controller, "context", None),
+                    plugin_config=getattr(self.controller, "config", None),
                 )
             return outcome_response(Outcome.success(result))
         except (TaskError, LayaSettingsError, OSError, ValueError, TypeError,

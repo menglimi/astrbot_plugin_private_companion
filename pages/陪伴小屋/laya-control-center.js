@@ -27,13 +27,57 @@ window.CompanionLayaControlCenter = (() => {
   ]);
 
   const PICKER_OPTIONS_HYBRID = Object.freeze([
+    { value: "auto_jev", label: "优先 Laya 选", title: "优先复用本轮 Laya 意图，可回退到单次 Laya 分类" },
     { value: "hybrid", label: "向量+Laya 混合", title: "向量匹配不确定时跳过，向量服务不可用时回退到 Laya" },
     { value: "embedding", label: "仅向量匹配", title: "使用向量挑选表情，无法确定时跳过" },
-    { value: "laya_only", label: "优先 Laya 选", title: "优先复用本轮 Laya 意图，可回退到单次 Laya 分类" },
     { value: "static", label: "固定表情", title: "始终使用固定配置的 QQ 表情编号" },
   ]);
 
+  const QQ_SEMANTICS_OPTIONS = Object.freeze([
+    { value: "auto", label: "自动判定", title: "根据语境自动决定情感保留或轻量处理提示" },
+    { value: "emotional_keep", label: "情感保留", title: "按语气贴情感气泡表情并在回复后保留" },
+    { value: "processing_ack", label: "处理中提示", title: "始终贴固定表情并在回复后撤回（屏蔽动态选表情）" },
+  ]);
+
+  const GROUP_TALK_VALUE_OPTIONS = Object.freeze([
+    { value: 0, label: "仅点名 (0)", title: "仅在被 @、引用或直接点名时回复" },
+    { value: 0.15, label: "安静 (0.15)", title: "安静旁听 · 偶尔搭话" },
+    { value: 0.35, label: "自然适中 (0.35)", title: "自然适中 · 推荐" },
+    { value: 0.6, label: "热心活跃 (0.60)", title: "热心活跃参与群聊" },
+  ]);
+
   const PICKER_OPTIONS = PICKER_OPTIONS_LEGACY;
+
+  const VOICE_ASMR_MODE_LABELS = Object.freeze({
+    auto: "自动感知",
+    always: "始终贴耳",
+    manual: "仅显式请求",
+  });
+
+  const QQ_CHANNEL_SCOPE_LABELS = Object.freeze({
+    group_only: "仅群聊",
+    all: "群聊与私聊",
+  });
+
+  const POKE_RESPONSE_MODE_LABELS = Object.freeze({
+    independent: "独立判定",
+    weighted_pool: "按权重抽取",
+    after_reply_legacy: "先回再戳",
+  });
+
+  const MC_RECALL_MODE_LABELS = Object.freeze({
+    auto: "自动（优先 Laya，超时降级规则）",
+    laya_only: "仅 Laya 语义判定",
+    rules_only: "仅本地 0ms 规则",
+    off: "已关闭",
+  });
+
+  const MC_WRITE_GATE_LABELS = Object.freeze({
+    auto_jev: "优先 Laya 轻量筛选",
+    rules_only: "仅本地 0ms 规则",
+  });
+
+  const DEFAULT_INTENT_HEAD_COUNT = 17;
 
   const BOOL_OPTIONS = Object.freeze([
     { value: true, label: "开启", title: "启用该项 Laya 语义判断" },
@@ -58,6 +102,9 @@ window.CompanionLayaControlCenter = (() => {
     dry_run_private_reply_decision: "试测沙盒（私聊接话判断）",
     dry_run_group_repeat: "试测沙盒（群复读跟风）",
     dry_run_compare_bundled: "试测沙盒（合并对比）",
+    dry_run_group_view_rhythm: "试测沙盒（群聊观望节奏）",
+    dry_run_post_reply_sticker: "试测沙盒（回复后表情补片）",
+    dry_run_temporal_recall_scope: "试测沙盒（时间回溯识别）",
     role_intervention: "角色维护路由",
     private_debounce: "私聊补话判断",
     private_reply_decision: "私聊接话判断",
@@ -72,6 +119,9 @@ window.CompanionLayaControlCenter = (() => {
     group_repeat: "群复读玩梗判断",
     group_admission: "群聊准入复核",
     group_wakeup_review: "群聊提问与兴趣复核",
+    group_view_rhythm: "群聊自然看群观望节奏",
+    post_reply_sticker: "回复后极速表情补片护栏",
+    temporal_recall_scope: "时间回溯跨度识别",
     expression_style_preseal: "表达风格预判",
     passive_cadence: "日常防单调节奏",
     multimodal_gate: "多模态触发门控",
@@ -85,6 +135,10 @@ window.CompanionLayaControlCenter = (() => {
     dsh_completion: "DSH 任务完成判断",
     recall_gate: "记忆召回门控",
     "memory_companion.recall_gate": "记忆召回门控（外部记忆插件）",
+    "memory_companion.summary_worthiness_gate": "记忆摘要价值筛查（外部记忆插件）",
+    "memory_companion.temporal_recall_scope": "记忆时间回溯判定（外部记忆插件）",
+    "memory_companion.write_gate": "记忆写入微门控（外部记忆插件）",
+    "memory_companion.write_gates": "记忆写入微门控（外部记忆插件）",
     external_plugin: "跨插件语义总线",
     laya_gate: "通用 Laya 门控",
   });
@@ -147,6 +201,9 @@ window.CompanionLayaControlCenter = (() => {
     dialogue_needs_reply: "语境需要回应，安全回落直接回复",
     explicit_or_non_text: "明确提问、请求或非纯文本，直通回复",
     low_confidence: "置信度低于阈值，保守直接回复",
+    group_talk_value_disabled: "群聊自然活跃度当前为 0（未开启自然看群）",
+    post_reply_sticker_disabled: "群聊回复后顺手配表情包未开启",
+    temporal_recall_scope_unavailable: "当前后端暂未开启时间回溯跨度识别",
   });
 
   const STATUS_LABELS = Object.freeze({
@@ -238,6 +295,28 @@ window.CompanionLayaControlCenter = (() => {
     playful_tease: "轻松打趣",
     heated: "讨论热烈",
     help_request: "明确求助",
+    // 群聊观望节奏 / 回复后表情补片 / 时间回溯跨度
+    natural_view: "允许自然看群",
+    wait_observe: "观望等待（12s）",
+    skip_quiet: "安静跳过",
+    allow_sticker: "允许顺手补表情",
+    suppress_sticker: "护栏抑制补发",
+    disabled: "未启用",
+    recent: "近期（刚才/今天）",
+    recent_moments: "刚刚片刻前",
+    today_morning: "今天早上",
+    today_noon: "今天中午",
+    today_afternoon: "今天下午",
+    today_evening: "今天晚上",
+    today_all: "今天全天",
+    yesterday: "昨天",
+    recent_days: "最近几天",
+    last_week: "近一周",
+    last_month: "近一月",
+    specific_past: "更早特定往事",
+    long_ago: "较早以前",
+    any: "全时段检索",
+    no_time_cue: "无明确时间跨度",
   });
 
   const CLOSING_CATEGORY_LABELS = Object.freeze({
@@ -357,8 +436,8 @@ window.CompanionLayaControlCenter = (() => {
           options: BOOL_OPTIONS,
           title: "单次意图汇总加速",
           codeLabel: "turn_intent_bundle_enabled",
-          tooltip: "开启后，在回复准备阶段把同批次的语气、姿态、记忆召回、收尾等 4–16 项小判断打包成 1 次 Laya 推理返回，大幅减少往返延迟与请求次数；防抖、图审等不同阶段门控仍按各自时机独立执行。",
-          description: "同阶段多头合并单次推理，并行输出语气、姿态、记忆与收尾意图，显著降低多次往返延迟。",
+          tooltip: "按场景一次合并完成最多 17 项轻量语义判断，供下游十余处能力直接复用，省去重复请求；防抖、图审等不同阶段门控仍按各自时机独立执行。",
+          description: "同阶段多头合并单次推理，并行输出语气、姿态、记忆与收尾等全部语义判断维度，显著降低多次往返延迟。",
           jump: { next: "manage", tab: "models", subtab: "laya", label: "连接与调优" },
         },
         {
@@ -393,6 +472,33 @@ window.CompanionLayaControlCenter = (() => {
           title: "群聊提问与兴趣复核",
           description: "对灰区群聊提问和兴趣候选做 Laya 二次复核，减少误插话。",
           jump: { next: "manage", tab: "decision", subtab: "response", label: "回应判断" },
+        },
+        {
+          id: "group_talk_value",
+          source: "reply",
+          field: "group_talk_value",
+          scopeType: "reply_group",
+          kind: "talk_value",
+          options: GROUP_TALK_VALUE_OPTIONS,
+          min: 0,
+          max: 1,
+          step: 0.05,
+          title: "群聊自然旁听与搭话活跃度",
+          codeLabel: "group_talk_value",
+          description: "没人专门 @ 她时，她有多大兴致顺便看一眼群里在聊什么、遇到合适话头随口接一句；自带轮数冷却，不会连着抢话刷屏。",
+          jump: { next: "manage", tab: "decision", subtab: "group", label: "群聊参与" },
+        },
+        {
+          id: "group_natural_view_without_laya_enabled",
+          source: "reply",
+          field: "group_natural_view_without_laya_enabled",
+          scopeType: "reply_group",
+          kind: "bool",
+          options: BOOL_OPTIONS,
+          title: "未开 Laya 时也保留低频自然看群",
+          codeLabel: "group_natural_view_without_laya_enabled",
+          description: "当全局 Laya 关闭或暂不可用时，仍允许她以很克制的低频率顺手看群；关闭则仅在 Laya 在线把关时才启用自然看群。",
+          jump: { next: "manage", tab: "decision", subtab: "group", label: "群聊参与" },
         },
         {
           id: "judge_enabled",
@@ -459,6 +565,18 @@ window.CompanionLayaControlCenter = (() => {
           jump: { next: "manage", tab: "expression", subtab: "voice", label: "语音与触发" },
         },
         {
+          id: "runtime.post_reply_sticker_enabled",
+          source: "laya_runtime",
+          field: "post_reply_sticker_enabled",
+          scopeType: "global",
+          kind: "bool",
+          options: BOOL_OPTIONS,
+          title: "群聊回复后顺手配表情包",
+          codeLabel: "runtime.post_reply_sticker_enabled",
+          description: "群里发完文字回复后，用本地表情库瞬间挑一张契合语气的表情包跟在后面（不额外调大模型；遇严肃安慰或对方不喜欢发表情时自动收手）。",
+          jump: { next: "manage", tab: "expression", subtab: "voice", label: "语音与触发" },
+        },
+        {
           id: "visual_gate_engine",
           source: "reply",
           field: "visual_gate_engine",
@@ -478,6 +596,25 @@ window.CompanionLayaControlCenter = (() => {
           options: PICKER_OPTIONS,
           title: "QQ 消息气泡贴回应（回复前）",
           description: "回复生成前按入站消息语气动态挑选贴表情（严肃语境自动跳过），或始终用固定表情。",
+          jump: {
+            next: "manage",
+            tab: "expression",
+            subtab: "platform",
+            pageAnchor: "qqReactionPolicySection",
+            fallbackAnchor: "pokePolicyWorkspace",
+            label: "平台动作",
+          },
+        },
+        {
+          id: "qq_pre_reply_reaction.semantics_mode",
+          source: "qq_reaction",
+          field: "semantics_mode",
+          scopeType: "global",
+          kind: "enum",
+          options: QQ_SEMANTICS_OPTIONS,
+          title: "回复前贴表情语义模式",
+          codeLabel: "qq_pre_reply_reaction.semantics_mode",
+          description: "控制回复前气泡贴表情按情感保留还是仅作「处理中提示」并在回复后撤回（选处理中提示时会屏蔽动态挑表情）。",
           jump: {
             next: "manage",
             tab: "expression",
@@ -554,12 +691,52 @@ window.CompanionLayaControlCenter = (() => {
             label: "收到戳一戳",
           },
         },
+        {
+          id: "poke.context_reply_enabled",
+          source: "poke",
+          field: "context_reply_enabled",
+          scopeType: "global",
+          kind: "bool",
+          options: BOOL_OPTIONS,
+          title: "群聊拍一拍上下文接话",
+          codeLabel: "poke.context_reply_enabled",
+          description: "开启后，群里被拍一拍时 Laya 会结合最近几条群聊语境（poke_context_gate）决定要不要顺口接一句；关闭则只做基础拍一拍回应。",
+          jump: {
+            next: "manage",
+            tab: "expression",
+            subtab: "platform",
+            pageAnchor: "pokePolicySection",
+            fallbackAnchor: "pokePolicyWorkspace",
+            label: "收到戳一戳",
+          },
+        },
       ]),
     },
   ]);
 
   const ALL_SWITCHES = Object.freeze(SWITCH_GROUPS.flatMap(group => group.switches));
   const SWITCH_BY_ID = Object.freeze(Object.fromEntries(ALL_SWITCHES.map(item => [item.id, item])));
+
+  const COMPANION_SUB_SPECS = Object.freeze({
+    "qq_pre_reply_reaction.channel_scope": Object.freeze({
+      id: "qq_pre_reply_reaction.channel_scope",
+      source: "qq_reaction",
+      field: "channel_scope",
+      scopeType: "global",
+      kind: "enum",
+      title: "回复前贴表情适用渠道",
+      normalize: raw => (String(raw || "").trim().toLowerCase() === "all" ? "all" : "group_only"),
+    }),
+    "qq_pre_reply_reaction.turn_note_enabled": Object.freeze({
+      id: "qq_pre_reply_reaction.turn_note_enabled",
+      source: "qq_reaction",
+      field: "turn_note_enabled",
+      scopeType: "global",
+      kind: "bool",
+      title: "向主模型告知已贴情感表情",
+      normalize: raw => raw !== false,
+    }),
+  });
 
   const DECISION_FIELD_SPECS = Object.freeze([
     { id: "decision_fields.turn_state", key: "turn_state", label: "判断是否说完", hint: "区分完整表达、明确补充中或暂不确定" },
@@ -658,6 +835,159 @@ window.CompanionLayaControlCenter = (() => {
       description: "0% 为关闭；仅约束非点名群聊续接。Laya 行动概率低于此阈值时自动改为旁听，建议从 40–55% 起校准。",
       jump: { next: "manage", tab: "models", subtab: "laya", label: "连接与日志" },
     },
+    {
+      id: "laya.timeout_seconds",
+      section: "laya_runtime_limits",
+      source: "laya",
+      field: "timeout_seconds",
+      scopeType: "global",
+      kind: "int",
+      min: 1,
+      max: 120,
+      step: 1,
+      decimals: 0,
+      defaultValue: 20,
+      unit: "秒",
+      title: "Laya 单次调用超时上限",
+      description: "每次调用 Laya 推理最多等待的秒数，超时立即自动回退本地规则（同时作为私聊语义补话的上限参考，1–120 秒，默认 20 秒）。",
+      jump: { next: "manage", tab: "models", subtab: "laya", label: "连接与日志" },
+    },
+    {
+      id: "private_debounce_semantic.maximum_wait_ms",
+      section: "semantic_debounce",
+      source: "laya_runtime",
+      field: "semantic_debounce_maximum_wait_ms",
+      scopeType: "global",
+      kind: "int",
+      min: 10,
+      max: 120000,
+      step: 500,
+      decimals: 0,
+      defaultValue: 15000,
+      unit: "毫秒",
+      title: "语义补话最长等待时长",
+      description: "同时作用于 Laya 与本地 ONNX 语义防抖：判定「对方还没说完」时累计最多等待的毫秒数（10–120000 毫秒，默认 15000）。",
+      jump: { next: "manage", tab: "decision", subtab: "tempo", label: "参与节奏" },
+    },
+    {
+      id: "private_debounce_semantic.threshold",
+      section: "semantic_debounce",
+      source: "laya_runtime",
+      field: "semantic_debounce_threshold",
+      scopeType: "global",
+      kind: "float",
+      min: 0.05,
+      max: 1.0,
+      step: 0.05,
+      decimals: 2,
+      defaultValue: 0.8,
+      unit: "",
+      title: "ONNX 语义防抖完整性门槛",
+      description: "仅在切换为「本地 ONNX」防抖模式时生效：完整性打分低于此值认为话未说完并继续等待（0.05–1.00，默认 0.80）。",
+      jump: { next: "manage", tab: "decision", subtab: "tempo", label: "参与节奏" },
+    },
+    {
+      id: "private_debounce_semantic.inference_timeout_ms",
+      section: "semantic_debounce",
+      source: "laya_runtime",
+      field: "semantic_debounce_inference_timeout_ms",
+      scopeType: "global",
+      kind: "int",
+      min: 10,
+      max: 10000,
+      step: 100,
+      decimals: 0,
+      defaultValue: 1500,
+      unit: "毫秒",
+      title: "ONNX 语义防抖推理超时",
+      description: "仅在「本地 ONNX」模式下生效：单次本地推理超过该毫秒数即放弃并回退普通静默防抖（10–10000 毫秒，默认 1500）。",
+      jump: { next: "manage", tab: "decision", subtab: "tempo", label: "参与节奏" },
+    },
+    {
+      id: "runtime.post_reply_sticker_min_score",
+      section: "post_reply_sticker",
+      source: "laya_runtime",
+      field: "post_reply_sticker_min_score",
+      scopeType: "global",
+      kind: "float",
+      min: 0.0,
+      max: 1.0,
+      step: 0.02,
+      decimals: 2,
+      defaultValue: 0.74,
+      unit: "",
+      title: "顺手配表情最低契合度",
+      description: "群聊文字回复与本地表情包的语义相似度达到此分数才允许补发；数值越低越容易配图，越高越克制（0.00–1.00，默认 0.74）。",
+      jump: { next: "manage", tab: "expression", subtab: "voice", label: "语音与触发" },
+    },
+    {
+      id: "runtime.post_reply_sticker_probability",
+      section: "post_reply_sticker",
+      source: "laya_runtime",
+      field: "post_reply_sticker_probability",
+      scopeType: "global",
+      kind: "float",
+      min: 0.0,
+      max: 1.0,
+      step: 0.02,
+      decimals: 2,
+      defaultValue: 0.38,
+      unit: "",
+      title: "顺手配表情触发概率",
+      description: "语义契合度达标后按此概率补发表情包，避免每条文字回复都跟表情刷屏（0.00–1.00，默认 0.38）。",
+      jump: { next: "manage", tab: "expression", subtab: "voice", label: "语音与触发" },
+    },
+    {
+      id: "proactive_persona_judge_threshold",
+      section: "proactive_image",
+      source: "proactive",
+      field: "proactive_persona_judge_threshold",
+      scopeType: "global",
+      kind: "int",
+      min: 0,
+      max: 100,
+      step: 1,
+      decimals: 0,
+      defaultValue: 62,
+      unit: "分",
+      title: "主动开场人格自检及格分",
+      description: "主动草稿经 Laya 预筛打分达到此分数即直接放行，跳过重型自评大模型（0–100 分，默认 62 分）。",
+      jump: { next: "manage", tab: "contact", contactView: "sources", label: "开口自评" },
+    },
+    {
+      id: "group_nsfw_image_review_min_confidence",
+      section: "proactive_image",
+      source: "image_review",
+      field: "group_nsfw_image_review_min_confidence",
+      scopeType: "role",
+      kind: "float",
+      min: 0.0,
+      max: 1.0,
+      step: 0.05,
+      decimals: 2,
+      defaultValue: 0.7,
+      unit: "",
+      title: "群聊敏感图审核最低置信度",
+      description: "多模态审图门控的安全判定最低把握，低于此值按未知或不安全保守处理（0.00–1.00，默认 0.70）。",
+      jump: { next: "manage", tab: "output", outputTab: "visual", pageAnchor: "imageControlWorkspace", label: "成图审核" },
+    },
+    {
+      id: "group_nsfw_image_review_timeout_seconds",
+      section: "proactive_image",
+      source: "image_review",
+      field: "group_nsfw_image_review_timeout_seconds",
+      scopeType: "role",
+      kind: "float",
+      min: 3.0,
+      max: 30.0,
+      step: 0.5,
+      decimals: 1,
+      defaultValue: 8.0,
+      unit: "秒",
+      title: "群聊敏感图审核超时上限",
+      description: "多模态审图门控等待超时后按安全兜底策略转私聊或拦截（3.0–30.0 秒，默认 8.0 秒）。",
+      jump: { next: "manage", tab: "output", outputTab: "visual", pageAnchor: "imageControlWorkspace", label: "成图审核" },
+    },
     ...DECISION_FIELD_SPECS.map(dim => ({
       id: dim.id,
       section: "decision_fields",
@@ -726,9 +1056,9 @@ window.CompanionLayaControlCenter = (() => {
     },
     {
       id: "expression_style_preseal",
-      label: "表达风格前置分类",
-      requirement: "Laya + 回复意图 / 表达风格维度",
-      detail: "私聊与群聊在匹配窄意图表达规则前预先判别意图与表达风格，提升匹配精准度。",
+      label: "表达风格前置分类与向量召回",
+      requirement: "Laya + 回复意图 / 表达风格维度（含 style_laya_selected_ids 精选钩子）",
+      detail: "私聊与群聊预先判别意图与表达风格，驱动语义风格向量召回与多模态抑制；支持下游风格样本精选钩子。",
       openDrawer: "advanced_thresholds",
     },
     {
@@ -738,9 +1068,30 @@ window.CompanionLayaControlCenter = (() => {
       detail: "开启 DSH 任务桥接后自动识别协作任务完成信号，驱动自然汇报。",
     },
     {
+      id: "group_view_rhythm",
+      label: "群聊观望节奏与自然看群",
+      requirement: "Laya + 群聊自然活跃度（group_talk_value > 0）",
+      detail: "开启自然看群后，Laya 返回 wait 时进入 12 秒观望计时（最多连等 3 次），无 Laya 时可按配置降级为低频自然看群。",
+      scrollRow: "group_talk_value",
+    },
+    {
+      id: "post_reply_sticker_guard",
+      label: "回复后表情补片防踩雷护栏",
+      requirement: "Laya 意图包 + 群聊回复后顺手配表情包",
+      detail: "补发表情前实时消费 sticker_pref_signal 与 turn_posture，对方拒收或严肃语境下自动收手。",
+      scrollRow: "runtime.post_reply_sticker_enabled",
+    },
+    {
+      id: "memory_companion_gates",
+      label: "记忆伴侣摘要与写入微门控",
+      requirement: "Laya + 记忆伴侣（recall_gate / summary_worthiness / write_gates）",
+      detail: "联动记忆伴侣的回忆门控、摘要价值筛查（batch_memory_worthy）与 4 项写入微门控，省下无效大模型总结调用。",
+      scrollCard: "memory_companion_laya",
+    },
+    {
       id: "external_plugin",
       label: "跨插件决策总线（LayaDecisionPort）",
-      requirement: "随 Laya 自动共享（含 memory_companion.recall_gate）",
+      requirement: "随 Laya 自动共享（recall_gate / summary_worthiness_gate / write_gates）",
       detail: "向记忆伴侣等兄弟插件零配置暴露共享推理端口，统一复用熔断保护与调用账本。",
     },
   ]);
@@ -749,15 +1100,34 @@ window.CompanionLayaControlCenter = (() => {
     { id: "rest_wake_urgency", label: "睡眠 / 休息叫醒紧迫度", head: "wake_urgency" },
     { id: "busy_bypass", label: "忙碌延期绕过门控", head: "wake_urgency" },
     { id: "sticker_preference", label: "表情包退订 / 恢复 / 索取识别", head: "sticker_pref_signal" },
+    { id: "post_reply_sticker", label: "群聊回复后极速表情补片护栏", head: "sticker_pref_signal · turn_posture" },
     { id: "voice_lang_protect", label: "语音语种切换与纯文字保护", head: "voice_lang · media_request" },
+    { id: "voice_asmr", label: "ASMR / 轻哄语音显式意图保护", head: "media_request" },
     { id: "image_explicit_protect", label: "显式生图 / 改图与求图防沉默", head: "media_request" },
-    { id: "group_social_fold", label: "群氛围、玩笑边界与关系网折叠", head: "group_mood · turn_posture" },
+    { id: "group_image_reference", label: "群聊 @ 追问近期图片指代", head: "group_image_reference" },
+    { id: "group_social_fold", label: "群氛围、玩笑边界与关系网折叠", head: "group_mood · turn_posture · turn_tone" },
+    { id: "reply_intent_style", label: "表达意图与语气风格预判（风格向量召回）", head: "reply_intent · reply_style" },
     { id: "affect_dynamics", label: "关系情感动力学互动信号", head: "affect_interaction_cue" },
     { id: "memory_cep_bus", label: "外部记忆召回桥与 CEP 语义总线", head: "memory_recall_need" },
+    { id: "temporal_recall_scope", label: "时间回溯跨度识别（昨天 / 上周 / 很久以前）", head: "temporal_recall_scope" },
+    { id: "memory_query_focus", label: "记忆检索焦点识别（事件 / 偏好 / 关系 / 约定）", head: "memory_query_focus" },
     { id: "host_tool_hints", label: "5 类宿主动作提示（撤回/递话/相机/闹钟/地图）", head: "host_tool_hint" },
-    { id: "active_ext_control", label: "活跃扩展控制（棋桌游戏 / DSH）", head: "active_extension_control" },
+    { id: "active_ext_control", label: "活跃扩展直觉控制（DSH 等原生扩展）", head: "active_extension_control" },
     { id: "screen_closing", label: "晚安后屏幕观察收尾识别", head: "private_closing_intent" },
   ]);
+
+  function intentHeadCountFromSnapshots(snapshots) {
+    const manifest = snapshots?.laya?.data?.intent_bundle_manifest;
+    if (manifest && typeof manifest === "object") {
+      if (Number.isFinite(Number(manifest.head_count)) && Number(manifest.head_count) > 0) {
+        return Math.round(Number(manifest.head_count));
+      }
+      const coreLen = Array.isArray(manifest.core_heads) ? manifest.core_heads.length : 0;
+      const condLen = Array.isArray(manifest.conditional_heads) ? manifest.conditional_heads.length : 0;
+      if (coreLen + condLen > 0) return coreLen + condLen;
+    }
+    return DEFAULT_INTENT_HEAD_COUNT;
+  }
 
   function summaryCounts() {
     return {
@@ -765,6 +1135,7 @@ window.CompanionLayaControlCenter = (() => {
       legacySwitches: ALL_SWITCHES.filter(spec => !MEDIA_GATE_FIELDS.has(spec.id)).length,
       autoGates: AUTO_PIGGYBACK_GATES.length,
       bundleSubsystems: TURN_INTENT_SUBSYSTEMS.length,
+      intentHeads: DEFAULT_INTENT_HEAD_COUNT,
       advancedControls: ADVANCED_CONTROLS.length,
     };
   }
@@ -931,14 +1302,24 @@ window.CompanionLayaControlCenter = (() => {
   function normalizeSwitchValue(spec, raw, options = {}) {
     if (!spec) return raw;
     if (spec.kind === "bool") return raw === true;
+    if (spec.kind === "talk_value") {
+      const num = Number(raw);
+      if (!Number.isFinite(num)) return 0;
+      return Math.round(Math.min(1, Math.max(0, num)) * 100) / 100;
+    }
     const text = String(raw ?? "").trim().toLowerCase();
     if (spec.id === "qq_pre_reply_reaction.picker_mode") {
       if (options.hybridQqPicker) {
         if (text === "static" || text === "fixed") return "static";
         if (text === "embedding" || text === "hybrid") return text;
-        return "laya_only";
+        return "auto_jev";
       }
       return text === "static" || text === "fixed" ? "static" : "auto_jev";
+    }
+    if (spec.id === "qq_pre_reply_reaction.semantics_mode") {
+      if (text === "emotional_keep" || text === "keep") return "emotional_keep";
+      if (text === "processing_ack" || text === "ack" || text === "indicator") return "processing_ack";
+      return "auto";
     }
     if (spec.kind === "three_mode") {
       return ["auto_jev", "llm", "rules_only"].includes(text) ? text : "auto_jev";
@@ -972,6 +1353,13 @@ window.CompanionLayaControlCenter = (() => {
 
   function formatSwitchValue(spec, value, entryOptions = null) {
     if (!spec) return String(value ?? "—");
+    if (spec.kind === "talk_value") {
+      const num = Number(value);
+      const opts = Array.isArray(entryOptions) && entryOptions.length ? entryOptions : (spec.options || []);
+      const opt = opts.find(item => Math.abs(Number(item.value) - num) < 1e-6);
+      if (opt) return opt.label;
+      return Number.isFinite(num) ? num.toFixed(2) : "0";
+    }
     const opts = Array.isArray(entryOptions) && entryOptions.length
       ? entryOptions
       : (spec.id === "qq_pre_reply_reaction.picker_mode"
@@ -984,12 +1372,32 @@ window.CompanionLayaControlCenter = (() => {
   function presetTargetForEntry(preset, entry) {
     if (!preset || !entry?.spec) return undefined;
     const rawTarget = preset.targets[entry.spec.id];
-    if (entry.spec.id === "qq_pre_reply_reaction.picker_mode" && entry.hybridQqPicker) {
-      if (preset.id === "auto_laya") return "hybrid";
-      if (preset.id === "light_llm") return "embedding";
+    if (entry.spec.id === "qq_pre_reply_reaction.picker_mode") {
+      if (preset.id === "auto_laya") return "auto_jev";
       return "static";
     }
     return rawTarget;
+  }
+
+  function collectWindowOverrideFields(snapshots) {
+    const out = new Set();
+    const roleShadowed = snapshots?.replyRole?.raw?.shadowed_window_fields;
+    if (Array.isArray(roleShadowed)) {
+      for (const f of roleShadowed) if (typeof f === "string" && f) out.add(f);
+    }
+    const winExplicit = snapshots?.replyWindow?.raw?.window_override_fields;
+    if (Array.isArray(winExplicit)) {
+      for (const f of winExplicit) if (typeof f === "string" && f) out.add(f);
+    }
+    return out;
+  }
+
+  function fieldAppliesToWindowScope(spec, scopeKind) {
+    if (!spec || spec.source !== "reply") return false;
+    if (spec.scopeType === "reply_both") return true;
+    if (spec.scopeType === "reply_private") return !scopeKind || scopeKind === "private";
+    if (spec.scopeType === "reply_group") return !scopeKind || scopeKind === "group";
+    return false;
   }
 
   /* 严格作用域路由：防止私聊窗口把群聊开关写进死私聊覆盖，或群聊窗口把私聊开关写进死群聊覆盖。 */
@@ -1134,6 +1542,25 @@ window.CompanionLayaControlCenter = (() => {
       }
       return null;
     }
+    if (spec.id === "group_natural_view_without_laya_enabled") {
+      const talkVal = Number(replySnap?.settings?.group_talk_value ?? 0);
+      if (!Number.isFinite(talkVal) || talkVal <= 0) {
+        return { label: "需先提高自然活跃度", detail: "群聊自然旁听与搭话活跃度当前为 0，提高后自然看群回退才会触发", scrollRow: "group_talk_value" };
+      }
+      return null;
+    }
+    if (spec.id === "qq_pre_reply_reaction.semantics_mode") {
+      if (snapshots.hostOptions?.qq_pre_reply_reaction?.enabled === false) {
+        return { label: "父功能未开启 · 去开启", detail: "QQ 气泡贴回应总开关未开启", jump: spec.jump };
+      }
+      return null;
+    }
+    if (spec.id === "poke.context_reply_enabled") {
+      if (snapshots.hostOptions?.poke?.enabled === false) {
+        return { label: "父功能未开启 · 去开启", detail: "收到戳一戳总开关未开启", jump: spec.jump };
+      }
+      return null;
+    }
     if (spec.id === "judge_enabled") {
       if (snapshots.harassment?.settings?.enabled === false) {
         return { label: "父功能未开启 · 去开启", detail: "防骚扰守卫总开关未开启，语义分诊当前不会触发", jump: spec.jump };
@@ -1189,6 +1616,9 @@ window.CompanionLayaControlCenter = (() => {
 
   function resolveSwitchStates(snapshots, draft = {}, context = {}) {
     const scopeKind = context.scopeKind || "";
+    const concreteWindowSelected = Boolean(context.concreteWindowSelected);
+    const scopeWriteMode = context.scopeWriteMode === "window" && concreteWindowSelected ? "window" : "role";
+    const windowOverrideFields = concreteWindowSelected ? collectWindowOverrideFields(snapshots) : new Set();
     const result = {};
     for (const spec of ALL_SWITCHES) {
       const layerInfo = resolveSwitchLayer(spec, context);
@@ -1217,6 +1647,7 @@ window.CompanionLayaControlCenter = (() => {
             layerInfo,
             parentWarning: null,
             onnxUnavailable: false,
+            shadowedByWindow: false,
             status: "scope_private_only",
             reason: "仅私聊窗口生效",
             savedValue: null,
@@ -1239,6 +1670,26 @@ window.CompanionLayaControlCenter = (() => {
         sourcePhase = snap?.phase || "loading";
         baseSettings = snap?.poke || null;
         sourceReason = snap?.reason || "";
+      } else if (spec.source === "laya_runtime") {
+        const snap = snapshots.hostOptions;
+        sourcePhase = snap?.phase || "loading";
+        baseSettings = snap?.laya_runtime || null;
+        sourceReason = snap?.reason || "";
+        if (sourcePhase === "ready" && !baseSettings) {
+          result[spec.id] = {
+            spec,
+            layerInfo,
+            parentWarning: null,
+            onnxUnavailable: false,
+            shadowedByWindow: false,
+            status: "not_in_backend",
+            reason: "当前后端未开放此扩展运行项",
+            savedValue: null,
+            value: null,
+            dirty: false,
+          };
+          continue;
+        }
       } else if (spec.source === "proactive") {
         const snap = snapshots.proactive;
         sourcePhase = snap?.phase || "loading";
@@ -1329,9 +1780,20 @@ window.CompanionLayaControlCenter = (() => {
         ? {
             mode: "processing_ack",
             label: "处理中提示已覆盖动态选表情",
-            detail: "当前 QQ 贴回应语义模式为「处理中提示（processing_ack）」，回复前会始终贴固定表情并在回复后撤回，不会走动态情感挑选。可前往「表达 → 平台动作」或插件配置切回 auto / emotional_keep。",
+            detail: "当前 QQ 贴回应语义模式为「处理中提示（processing_ack）」，回复前会始终贴固定表情并在回复后撤回，不会走动态情感挑选。可直接在下方「回复前贴表情语义模式」切回自动判定或情感保留。",
             jump: spec.jump,
           }
+        : null;
+      const shadowedByWindow = Boolean(
+        concreteWindowSelected
+        && scopeWriteMode === "role"
+        && layerInfo.id === "role"
+        && fieldAppliesToWindowScope(spec, scopeKind)
+        && windowOverrideFields.has(spec.field)
+      );
+      const windowOverrideValue = shadowedByWindow && snapshots?.replyWindow?.settings
+        && Object.hasOwn(snapshots.replyWindow.settings, spec.field)
+        ? normalizeSwitchValue(spec, snapshots.replyWindow.settings[spec.field], { hybridQqPicker })
         : null;
       result[spec.id] = {
         spec,
@@ -1341,6 +1803,8 @@ window.CompanionLayaControlCenter = (() => {
         parentWarning,
         semanticsWarning,
         onnxUnavailable,
+        shadowedByWindow,
+        windowOverrideValue,
         status: "available",
         reason: "",
         savedValue,
@@ -1353,6 +1817,9 @@ window.CompanionLayaControlCenter = (() => {
 
   function resolveAdvancedStates(snapshots, draft = {}, context = {}) {
     const scopeKind = context.scopeKind || "";
+    const concreteWindowSelected = Boolean(context.concreteWindowSelected);
+    const scopeWriteMode = context.scopeWriteMode === "window" && concreteWindowSelected ? "window" : "role";
+    const windowOverrideFields = concreteWindowSelected ? collectWindowOverrideFields(snapshots) : new Set();
     const result = {};
     for (const spec of ADVANCED_CONTROLS) {
       const layerInfo = resolveSwitchLayer(spec, context);
@@ -1365,7 +1832,7 @@ window.CompanionLayaControlCenter = (() => {
       if (spec.source === "harassment") {
         if (scopeKind && scopeKind !== "private") {
           result[spec.id] = {
-            spec, layerInfo, status: "scope_private_only", reason: "仅私聊窗口生效",
+            spec, layerInfo, shadowedByWindow: false, status: "scope_private_only", reason: "仅私聊窗口生效",
             savedValue: null, value: null, dirty: false,
           };
           continue;
@@ -1405,6 +1872,40 @@ window.CompanionLayaControlCenter = (() => {
           fieldPresent = true;
           rawVal = baseSettings.decision_fields[spec.field] !== false;
         }
+      } else if (spec.source === "laya_runtime") {
+        const snap = snapshots.hostOptions;
+        sourcePhase = snap?.phase || "loading";
+        baseSettings = snap?.laya_runtime || null;
+        sourceReason = snap?.reason || "";
+        if (sourcePhase === "ready" && !baseSettings) {
+          result[spec.id] = {
+            spec, layerInfo, shadowedByWindow: false, status: "not_in_backend", reason: "当前后端未返回此参数",
+            savedValue: null, value: null, dirty: false,
+          };
+          continue;
+        }
+        if (baseSettings && Object.hasOwn(baseSettings, spec.field)) {
+          fieldPresent = true;
+          rawVal = baseSettings[spec.field];
+        }
+      } else if (spec.source === "proactive") {
+        const snap = snapshots.proactive;
+        sourcePhase = snap?.phase || "loading";
+        baseSettings = snap?.settings || null;
+        sourceReason = snap?.reason || "";
+        if (baseSettings && Object.hasOwn(baseSettings, spec.field)) {
+          fieldPresent = true;
+          rawVal = baseSettings[spec.field];
+        }
+      } else if (spec.source === "image_review") {
+        const snap = snapshots.imageReview;
+        sourcePhase = snap?.phase || "loading";
+        baseSettings = snap?.settings || null;
+        sourceReason = snap?.reason || "";
+        if (baseSettings && Object.hasOwn(baseSettings, spec.field)) {
+          fieldPresent = true;
+          rawVal = baseSettings[spec.field];
+        }
       }
 
       if (sourcePhase === "loading") {
@@ -1438,9 +1939,17 @@ window.CompanionLayaControlCenter = (() => {
       const savedValue = normalizeAdvancedValue(spec, rawVal);
       const hasDraft = Object.hasOwn(draft, spec.id);
       const value = hasDraft ? normalizeAdvancedValue(spec, draft[spec.id]) : savedValue;
+      const shadowedByWindow = Boolean(
+        concreteWindowSelected
+        && scopeWriteMode === "role"
+        && layerInfo.id === "role"
+        && fieldAppliesToWindowScope(spec, scopeKind)
+        && windowOverrideFields.has(spec.field)
+      );
       result[spec.id] = {
         spec,
         layerInfo,
+        shadowedByWindow,
         status: "available",
         reason: "",
         savedValue,
@@ -1457,7 +1966,10 @@ window.CompanionLayaControlCenter = (() => {
       .filter(entry => entry && entry.status === "available");
     if (!available.length) return "unavailable";
 
-    const matchesPreset = preset => available.every(entry => entry.value === presetTargetForEntry(preset, entry));
+    const matchesPreset = preset => {
+      const targeted = available.filter(entry => presetTargetForEntry(preset, entry) !== undefined);
+      return targeted.length > 0 && targeted.every(entry => entry.value === presetTargetForEntry(preset, entry));
+    };
     const hasLlmCapable = available.some(entry => entry.spec.kind === "three_mode" || entry.spec.id === "judge_enabled");
 
     const byId = Object.fromEntries(PRESETS.map(p => [p.id, p]));
@@ -1660,8 +2172,10 @@ window.CompanionLayaControlCenter = (() => {
       }
       if (gate.id === "private_closing") {
         if (!replySettings) return { ...gate, state: "unknown", pill: "随主开关联动", actionJump: null };
+        const winSec = Number(replySettings.private_closing_guard_window_seconds);
+        const winHint = Number.isFinite(winSec) && winSec > 0 ? ` · 窗口 ${Math.round(winSec / 60)} 分钟` : "";
         return replySettings.private_closing_guard_enabled === true
-          ? { ...gate, state: "active", pill: "自动生效中", actionJump: null }
+          ? { ...gate, requirement: `${gate.requirement}${winHint}`, state: "active", pill: "自动生效中", actionJump: null }
           : { ...gate, state: "parent_off", pill: "收尾沉默未开", actionJump: gate.jump };
       }
       if (gate.id === "group_repeat") {
@@ -1680,15 +2194,22 @@ window.CompanionLayaControlCenter = (() => {
         if (imageReviewSettings.enable_group_nsfw_private_fallback !== true) {
           return { ...gate, state: "parent_off", pill: "成图审核未开", actionJump: gate.jump };
         }
-        return { ...gate, state: "active", pill: "多模态预审生效", actionJump: null };
+        const minConf = Number(imageReviewSettings.group_nsfw_image_review_min_confidence);
+        const timeoutS = Number(imageReviewSettings.group_nsfw_image_review_timeout_seconds);
+        const paramHint = Number.isFinite(minConf) && Number.isFinite(timeoutS)
+          ? ` · 把握≥${minConf.toFixed(2)} / ${timeoutS.toFixed(1)}s`
+          : "";
+        return { ...gate, requirement: `${gate.requirement}${paramHint}`, state: "active", pill: "多模态预审生效", actionJump: null };
       }
       if (gate.id === "proactive_judge_prescreen") {
         if (!proactiveSettings) return { ...gate, state: "unknown", pill: "随主动自评联动", actionJump: null };
         if (proactiveSettings.enabled !== true) {
           return { ...gate, state: "parent_off", pill: "主动联系未开", actionJump: gate.masterJump || gate.jump };
         }
+        const judgeScore = Number(proactiveSettings.proactive_persona_judge_threshold);
+        const scoreHint = Number.isFinite(judgeScore) ? ` · 及格线 ${Math.round(judgeScore)} 分` : "";
         return proactiveSettings.enable_llm_proactive_persona_judge === true
-          ? { ...gate, state: "active", pill: "自动生效中", actionJump: null }
+          ? { ...gate, requirement: `${gate.requirement}${scoreHint}`, state: "active", pill: "自动生效中", actionJump: null }
           : { ...gate, state: "parent_off", pill: "开口自评未开", actionJump: gate.jump };
       }
       if (gate.id === "conversation") {
@@ -1704,10 +2225,47 @@ window.CompanionLayaControlCenter = (() => {
         return { ...gate, state: "active", pill: "自动生效中", actionJump: null };
       }
       if (gate.id === "dsh_completion") {
+        if (snapshots.dshTasks?.enabled === true) {
+          return { ...gate, state: "active", pill: "随 DSH 联动", actionJump: null };
+        }
         if (snapshots.dshTasks?.enabled === false) {
           return { ...gate, state: "parent_off", pill: "DSH 桥接未开", actionJump: null };
         }
-        return { ...gate, state: "active", pill: "随 DSH 联动", actionJump: null };
+        return { ...gate, state: "unknown", pill: "待检测 DSH 状态", actionJump: null };
+      }
+      if (gate.id === "group_view_rhythm") {
+        if (!replySettings || !Object.hasOwn(replySettings, "group_talk_value")) {
+          return { ...gate, state: "unknown", pill: "随活跃度联动", actionJump: null };
+        }
+        const talkVal = Number(replySettings.group_talk_value);
+        if (Number.isFinite(talkVal) && talkVal > 0 && replySettings.group_wakeup_enabled !== false) {
+          return { ...gate, requirement: `Laya + 自然活跃度 ${talkVal.toFixed(2)}（wait 观望 12s）`, state: "active", pill: "自然观望中", actionJump: null };
+        }
+        return { ...gate, state: "parent_off", pill: "活跃度为 0", actionJump: null, actionScrollRow: gate.scrollRow };
+      }
+      if (gate.id === "post_reply_sticker_guard") {
+        const rt = snapshots.hostOptions?.laya_runtime;
+        if (!rt || !Object.hasOwn(rt, "post_reply_sticker_enabled")) {
+          return { ...gate, state: "unknown", pill: "随补片开关联动", actionJump: null };
+        }
+        return rt.post_reply_sticker_enabled === true
+          ? { ...gate, state: "active", pill: "护栏生效中", actionJump: null }
+          : { ...gate, state: "parent_off", pill: "表情补片未开", actionJump: null, actionScrollRow: gate.scrollRow };
+      }
+      if (gate.id === "memory_companion_gates") {
+        const mc = layaData?.memory_companion_laya;
+        if (!mc || typeof mc !== "object") {
+          return { ...gate, state: "unknown", pill: "待探测记忆插件", actionJump: null };
+        }
+        if (mc.detected !== true) {
+          return { ...gate, state: "off", pill: "未检测到记忆插件", actionJump: null };
+        }
+        const recallOn = mc.recall_gate_mode && mc.recall_gate_mode !== "off" && mc.recall_gate_mode !== "rules_only";
+        const writeOn = mc.write_gate_engine === "auto_jev";
+        if (recallOn || writeOn) {
+          return { ...gate, state: "active", pill: "跨插件联动中", actionJump: null };
+        }
+        return { ...gate, state: "parent_off", pill: "记忆侧仅本地规则", actionJump: null };
       }
       if (gate.id === "external_plugin") {
         return { ...gate, state: "active", pill: "总线共享中", actionJump: null };
@@ -1767,6 +2325,8 @@ window.CompanionLayaControlCenter = (() => {
     return {
       scopeKind: typeof options.scopeKind === "string" ? options.scopeKind : "",
       harassmentApi: typeof options.harassmentApi === "string" ? options.harassmentApi : "",
+      targetId: typeof options.targetId === "string" ? options.targetId : "",
+      roleId: typeof options.roleId === "string" ? options.roleId : "",
       onSaved: typeof options.onSaved === "function" ? options.onSaved : null,
       concreteWindowSelected: false,
       scopeTargetLabel: "",
@@ -1800,11 +2360,12 @@ window.CompanionLayaControlCenter = (() => {
         replyRole: { phase: "loading", settings: null, raw: null, editToken: "", route: "", layer: "role" },
         replyWindow: { phase: "idle", settings: null, raw: null, editToken: "", route: "", layer: "window" },
         harassment: { phase: "loading", settings: null, editToken: "", route: "" },
-        hostOptions: { phase: "loading", poke: null, qq_pre_reply_reaction: null, editTokens: {} },
+        hostOptions: { phase: "loading", poke: null, qq_pre_reply_reaction: null, laya_runtime: null, dsh_tasks: null, editTokens: {} },
+        dshTasks: { phase: "loading", enabled: null },
         proactive: { phase: "loading", settings: null, editToken: "", route: "config" },
         qzone: { phase: "loading", settings: null, editToken: "", route: "" },
         groupParticipation: { phase: "loading", settings: null },
-        imageReview: { phase: "loading", settings: null },
+        imageReview: { phase: "loading", settings: null, editToken: "", route: "" },
         state: { phase: "loading", settings: null, roleEditToken: "", route: "" },
       },
     };
@@ -1890,13 +2451,28 @@ window.CompanionLayaControlCenter = (() => {
     }
   }
 
+  function resolveCompanionSubValue(id) {
+    const spec = COMPANION_SUB_SPECS[id];
+    if (!spec) return { available: false, savedValue: null, value: null, dirty: false };
+    const qq = state.snapshots.hostOptions?.phase === "ready" ? state.snapshots.hostOptions.qq_pre_reply_reaction : null;
+    if (!qq || !Object.hasOwn(qq, spec.field)) {
+      return { available: false, savedValue: null, value: null, dirty: false };
+    }
+    const savedValue = spec.normalize(qq[spec.field]);
+    const hasDraft = Object.hasOwn(state.draft, id);
+    const value = hasDraft ? spec.normalize(state.draft[id]) : savedValue;
+    return { available: true, savedValue, value, dirty: value !== savedValue };
+  }
+
   function dirtyIds() {
     const ctx = currentContext();
     const resolved = resolveSwitchStates(state.snapshots, state.draft, ctx);
     const resolvedAdv = resolveAdvancedStates(state.snapshots, state.draft, ctx);
+    const companionDirty = Object.keys(COMPANION_SUB_SPECS).filter(id => resolveCompanionSubValue(id).dirty);
     return [
       ...ALL_SWITCHES.filter(spec => resolved[spec.id]?.dirty).map(spec => spec.id),
       ...ADVANCED_CONTROLS.filter(spec => resolvedAdv[spec.id]?.dirty).map(spec => spec.id),
+      ...companionDirty,
     ];
   }
 
@@ -1927,6 +2503,8 @@ window.CompanionLayaControlCenter = (() => {
     const currentTicket = ++loadTicket;
     const endpoints = resolveEndpoints();
     if (!state.scopeKind && endpoints.scopeKind) state.scopeKind = endpoints.scopeKind;
+    state.targetId = endpoints.selection?.target_id || state.targetId || "";
+    state.roleId = endpoints.selection?.role_id || state.roleId || "";
     state.concreteWindowSelected = endpoints.concreteWindowSelected;
     state.scopeTargetLabel = endpoints.scopeTargetLabel;
     if (!state.concreteWindowSelected && state.scopeWriteMode === "window") {
@@ -1943,8 +2521,9 @@ window.CompanionLayaControlCenter = (() => {
     }
     paint();
 
+    /* 始终在具体会话选中时并行读取 replyWindow，以侦测窗口覆盖遮蔽并支持一键清除覆盖 */
     const needWindowReply = Boolean(
-      state.concreteWindowSelected && state.scopeWriteMode === "window" && endpoints.replyWindowRoute
+      state.concreteWindowSelected && endpoints.replyWindowRoute
     );
 
     const tasks = {
@@ -2012,9 +2591,11 @@ window.CompanionLayaControlCenter = (() => {
           phase: "ready",
           poke: data.poke || null,
           qq_pre_reply_reaction: data.qq_pre_reply_reaction || null,
+          laya_runtime: data.laya_runtime && typeof data.laya_runtime === "object" ? data.laya_runtime : null,
+          dsh_tasks: data.dsh_tasks && typeof data.dsh_tasks === "object" ? data.dsh_tasks : null,
           editTokens: data.edit_tokens || {},
         }),
-        error => ({ phase: "error", poke: null, qq_pre_reply_reaction: null, editTokens: {}, reason: error.message || "宿主选项暂不可读" })
+        error => ({ phase: "error", poke: null, qq_pre_reply_reaction: null, laya_runtime: null, dsh_tasks: null, editTokens: {}, reason: error.message || "宿主选项暂不可读" })
       ),
 
       proactive: apiRequest("GET", endpoints.proactiveConfigRoute, undefined, { sections: "proactive.contact" }).then(
@@ -2115,6 +2696,11 @@ window.CompanionLayaControlCenter = (() => {
     const gpReady = gpSec && gpSec.available !== false && gpSec.disabled !== true && gpSec.settings;
     const imgReady = imgReviewSec && imgReviewSec.available !== false && imgReviewSec.disabled !== true && imgReviewSec.settings;
 
+    const dshRaw = hostOptions?.dsh_tasks;
+    const dshTasksSnap = dshRaw && typeof dshRaw.enabled === "boolean"
+      ? { phase: "ready", enabled: dshRaw.enabled }
+      : { phase: hostOptions?.phase === "ready" ? "unknown" : (hostOptions?.phase || "unknown"), enabled: null };
+
     state.snapshots = {
       laya,
       reply: replyRole,
@@ -2122,25 +2708,28 @@ window.CompanionLayaControlCenter = (() => {
       replyWindow,
       harassment,
       hostOptions,
+      dshTasks: dshTasksSnap,
       proactive,
       qzone: qzoneSnapshot,
       groupParticipation: gpReady
         ? { phase: "ready", settings: gpSec.settings }
         : { phase: roleConfigs.phase === "ready" ? "unavailable" : roleConfigs.phase, settings: null },
       imageReview: imgReady
-        ? { phase: "ready", settings: imgReviewSec.settings }
-        : { phase: roleConfigs.phase === "ready" ? "unavailable" : roleConfigs.phase, settings: null },
+        ? { phase: "ready", settings: imgReviewSec.settings, editToken: imgReviewSec.edit_token || "", route: roleConfigs.route }
+        : { phase: roleConfigs.phase === "ready" ? "unavailable" : roleConfigs.phase, settings: null, editToken: "", route: roleConfigs.route },
       state: stateSnap,
     };
     state.loading = false;
     paint();
   }
 
-  async function saveChangesMap(changeMap, summaryLabel) {
+  async function saveChangesMap(changeMap, summaryLabel, options = {}) {
     const entries = Object.entries(changeMap || {});
     if (!entries.length || state.busy) return true;
     const currentGeneration = mountGeneration;
-    const ctx = currentContext();
+    const ctx = options?.contextOverride && typeof options.contextOverride === "object"
+      ? options.contextOverride
+      : currentContext();
     state.busy = true;
     state.busyLabel = summaryLabel || "正在同步配置…";
     state.notice = "";
@@ -2151,7 +2740,7 @@ window.CompanionLayaControlCenter = (() => {
     const grouped = new Map();
     const bucketItems = new Map();
     for (const [itemId, nextVal] of entries) {
-      const spec = SWITCH_BY_ID[itemId] || ADVANCED_BY_ID[itemId];
+      const spec = SWITCH_BY_ID[itemId] || ADVANCED_BY_ID[itemId] || COMPANION_SUB_SPECS[itemId];
       if (!spec) continue;
       let bucketKey = spec.source === "laya_decision_field" ? "laya" : spec.source;
       if (spec.source === "reply") {
@@ -2205,7 +2794,20 @@ window.CompanionLayaControlCenter = (() => {
             changes: fields,
           });
         } else if (bucketKey === "reply_window") {
-          const snap = state.snapshots.replyWindow;
+          let snap = state.snapshots.replyWindow;
+          if ((!snap?.route || !snap.editToken) && resolveEndpoints().replyWindowRoute) {
+            const route = resolveEndpoints().replyWindowRoute;
+            const refreshed = await apiRequest("GET", route, undefined, { layer: "window" });
+            snap = {
+              phase: "ready",
+              settings: refreshed.settings || {},
+              raw: refreshed,
+              editToken: refreshed.edit_token || "",
+              route,
+              layer: "window",
+            };
+            if (currentGeneration === mountGeneration && root) state.snapshots.replyWindow = snap;
+          }
           if (!snap?.route || !snap.editToken) throw new Error("本会话回复覆盖令牌未就绪");
           await apiRequest("POST", snap.route + "/configure", {
             operation_key: createOperationKey("laya-hub-reply-window"),
@@ -2235,6 +2837,14 @@ window.CompanionLayaControlCenter = (() => {
             edit_token: token,
             changes: fields,
           });
+        } else if (bucketKey === "laya_runtime") {
+          const snap = state.snapshots.hostOptions;
+          const token = snap?.editTokens?.laya_runtime;
+          if (!token) throw new Error("Laya 扩展运行项令牌未就绪");
+          await apiRequest("POST", "host-options/laya_runtime", {
+            edit_token: token,
+            changes: fields,
+          });
         } else if (bucketKey === "proactive") {
           const snap = state.snapshots.proactive;
           if (!snap?.route || !snap.editToken) throw new Error("主动联系令牌未就绪");
@@ -2250,6 +2860,15 @@ window.CompanionLayaControlCenter = (() => {
           await apiRequest("POST", snap.route + "/configure", {
             section: "qzone",
             operation_key: createOperationKey("laya-hub-qzone"),
+            edit_token: snap.editToken,
+            changes: fields,
+          });
+        } else if (bucketKey === "image_review") {
+          const snap = state.snapshots.imageReview;
+          if (!snap?.route || !snap.editToken) throw new Error("敏感图审核令牌未就绪");
+          await apiRequest("POST", snap.route + "/configure", {
+            section: "image_review",
+            operation_key: createOperationKey("laya-hub-image-review"),
             edit_token: snap.editToken,
             changes: fields,
           });
@@ -2271,12 +2890,20 @@ window.CompanionLayaControlCenter = (() => {
       }
     };
 
-    const hostKeys = ["qq_reaction", "poke"].filter(key => grouped.has(key));
+    const hostKeys = ["qq_reaction", "poke", "laya_runtime"].filter(key => grouped.has(key));
     const replyKeys = ["reply_role", "reply_window"].filter(key => grouped.has(key));
-    const parallelKeys = [...grouped.keys()].filter(key => !hostKeys.includes(key) && !replyKeys.includes(key));
+    const roleConfigKeys = ["qzone", "image_review"].filter(key => grouped.has(key));
+    const parallelKeys = [...grouped.keys()].filter(
+      key => !hostKeys.includes(key) && !replyKeys.includes(key) && !roleConfigKeys.includes(key)
+    );
 
     await Promise.all([
       ...parallelKeys.map(key => runBucket(key, grouped.get(key))),
+      (async () => {
+        for (const key of roleConfigKeys) {
+          await runBucket(key, grouped.get(key));
+        }
+      })(),
       (async () => {
         for (const key of replyKeys) {
           await runBucket(key, grouped.get(key));
@@ -2298,9 +2925,10 @@ window.CompanionLayaControlCenter = (() => {
         }
       })(),
       (async () => {
-        for (const key of hostKeys) {
+        for (let idx = 0; idx < hostKeys.length; idx += 1) {
+          const key = hostKeys[idx];
           await runBucket(key, grouped.get(key));
-          if (hostKeys.length > 1 && key === hostKeys[0]) {
+          if (idx + 1 < hostKeys.length) {
             try {
               const refreshed = await apiRequest("GET", "host-options");
               if (currentGeneration === mountGeneration && root) {
@@ -2308,6 +2936,8 @@ window.CompanionLayaControlCenter = (() => {
                   phase: "ready",
                   poke: refreshed.poke || null,
                   qq_pre_reply_reaction: refreshed.qq_pre_reply_reaction || null,
+                  laya_runtime: refreshed.laya_runtime && typeof refreshed.laya_runtime === "object" ? refreshed.laya_runtime : null,
+                  dsh_tasks: refreshed.dsh_tasks && typeof refreshed.dsh_tasks === "object" ? refreshed.dsh_tasks : null,
                   editTokens: refreshed.edit_tokens || {},
                 };
               }
@@ -2376,11 +3006,65 @@ window.CompanionLayaControlCenter = (() => {
     return specs;
   }
 
+  async function resetWindowOverrideFields(fields) {
+    const fieldList = Array.isArray(fields) ? fields.filter(f => typeof f === "string" && f) : [];
+    if (!fieldList.length || state.busy) return false;
+    const currentGeneration = mountGeneration;
+    let snap = state.snapshots.replyWindow;
+    const route = snap?.route || resolveEndpoints().replyWindowRoute;
+    if (!route) return false;
+    state.busy = true;
+    state.busyLabel = "正在清除本会话专属覆盖…";
+    state.notice = "";
+    state.bad = false;
+    paint();
+    try {
+      if (!snap?.editToken) {
+        const refreshed = await apiRequest("GET", route, undefined, { layer: "window" });
+        snap = {
+          phase: "ready",
+          settings: refreshed.settings || {},
+          raw: refreshed,
+          editToken: refreshed.edit_token || "",
+          route,
+          layer: "window",
+        };
+      }
+      const body = {
+        operation_key: createOperationKey("laya-hub-reset-window"),
+        fields: fieldList,
+      };
+      if (snap?.editToken) body.edit_token = snap.editToken;
+      await apiRequest("POST", route + "/reset-window", body);
+      if (currentGeneration !== mountGeneration || !root) return false;
+      state.busy = false;
+      state.busyLabel = "";
+      await loadAll({ preserveDraft: false });
+      if (currentGeneration !== mountGeneration || !root) return false;
+      state.bad = false;
+      state.notice = `已清除 ${fieldList.length} 项本会话覆盖，当前会话现已自动继承「角色默认」。`;
+      notifyToast(state.notice);
+      state.onSaved?.();
+      paint();
+      return true;
+    } catch (error) {
+      if (currentGeneration !== mountGeneration || !root) return false;
+      state.busy = false;
+      state.busyLabel = "";
+      state.bad = true;
+      state.notice = `清除本会话覆盖失败：${translateReason(error?.message, "请稍后重试")}`;
+      notifyToast(state.notice);
+      paint();
+      return false;
+    }
+  }
+
   async function requestPresetApply(presetId) {
     if (state.busy || state.loading) return;
     const preset = PRESETS.find(item => item.id === presetId);
     if (!preset) return;
-    const resolved = resolveSwitchStates(state.snapshots, {}, currentContext());
+    const capturedContext = currentContext();
+    const resolved = resolveSwitchStates(state.snapshots, {}, capturedContext);
     const availableCount = Object.values(resolved).filter(item => item.status === "available").length;
     if (!availableCount) {
       state.bad = true;
@@ -2398,34 +3082,15 @@ window.CompanionLayaControlCenter = (() => {
       paint();
       return;
     }
-    const presetApi = window.CompanionPresetDiffUndo;
-    if (presetApi?.isInteractive?.()) {
-      const currentValues = Object.fromEntries(diff.map(item => [item.id, item.from]));
-      const targetValues = Object.fromEntries(diff.map(item => [item.id, item.to]));
-      await presetApi.applyPresetWithDiff({
-        scope: "laya",
-        presetId: preset.id,
-        presetLabel: preset.label,
-        presetDesc: preset.description,
-        currentValues,
-        targetValues,
-        fieldSpecs: layaFieldSpecs(),
-        triggerElement: null,
-        notify: msg => {
-          state.notice = msg;
-          notifyToast(msg);
-          paint();
-        },
-        onApply: async patch => saveChangesMap(patch, `已应用「${preset.label}」`),
-        onRestore: async restorePatch => saveChangesMap(restorePatch, `已撤销「${preset.label}」预设`),
-      });
-      return;
-    }
+    /* 始终走本页 renderPresetModal()：完整保留全局/角色/本会话分层汇总徽章、受遮蔽提醒与无障碍焦点回归 */
     modalReturnSelector = `[data-laya-hub-preset="${preset.id}"]`;
+    const shadowedInDiff = diff.filter(item => resolved[item.id]?.shadowedByWindow).map(item => item.spec.title);
     state.pendingPreset = {
       preset,
       diff,
       summary: summarizeLayerChanges(diff),
+      capturedContext,
+      shadowedInDiff,
     };
     state.notice = "";
     state.bad = false;
@@ -2448,11 +3113,38 @@ window.CompanionLayaControlCenter = (() => {
 
   async function confirmPendingPreset() {
     if (!state.pendingPreset || state.busy) return;
-    const { preset, diff } = state.pendingPreset;
+    const { preset, diff, capturedContext } = state.pendingPreset;
     const changeMap = Object.fromEntries(diff.map(item => [item.id, item.to]));
+    const returnSelector = modalReturnSelector;
     modalReturnSelector = "";
     state.pendingPreset = null;
-    await saveChangesMap(changeMap, `已应用「${preset.label}」`);
+    const ok = await saveChangesMap(changeMap, `已应用「${preset.label}」`, { contextOverride: capturedContext });
+    if (ok && window.CompanionPresetDiffUndo?.recordAppliedSnapshot) {
+      const undoDiff = diff.map(item => ({
+        field: item.id,
+        label: item.spec.title,
+        before: item.from,
+        after: item.to,
+        beforeText: formatSwitchValue(item.spec, item.from, item.options),
+        afterText: formatSwitchValue(item.spec, item.to, item.options),
+      }));
+      const restoreContext = { ...capturedContext };
+      window.CompanionPresetDiffUndo.recordAppliedSnapshot({
+        scope: "laya",
+        presetId: preset.id,
+        presetLabel: preset.label,
+        diff: undoDiff,
+        meta: { capturedContext: restoreContext },
+        onRestore: async restorePatch => saveChangesMap(
+          restorePatch,
+          `已撤销「${preset.label}」预设`,
+          { contextOverride: restoreContext }
+        ),
+      });
+    }
+    if (returnSelector) {
+      root?.querySelector?.(returnSelector)?.focus?.({ preventScroll: true });
+    }
   }
 
   async function retryFailedChanges() {
@@ -2509,6 +3201,12 @@ window.CompanionLayaControlCenter = (() => {
       const entry = resolvedAdv[spec.id];
       if (entry && entry.status === "available" && entry.dirty) {
         changeMap[spec.id] = entry.value;
+      }
+    }
+    for (const id of Object.keys(COMPANION_SUB_SPECS)) {
+      const sub = resolveCompanionSubValue(id);
+      if (sub.available && sub.dirty) {
+        changeMap[id] = sub.value;
       }
     }
     return saveChangesMap(changeMap, "已保存自定义决策组合");
@@ -2622,18 +3320,85 @@ window.CompanionLayaControlCenter = (() => {
       return `<span class="laya-hub-pill ${tone}" title="${esc(reason)}">${esc(reason)}</span>`;
     }
     const disabled = state.busy ? "disabled" : "";
+    if (spec.kind === "talk_value") {
+      const numeric = Number.isFinite(Number(value)) ? Number(value) : 0;
+      return `<div class="laya-hub-talk-wrap">
+        <div class="laya-hub-seg" role="radiogroup" aria-label="${esc(spec.title)}">${opts.map(opt => {
+          const active = Math.abs(numeric - Number(opt.value)) < 1e-6;
+          return `<button type="button" role="radio" class="laya-hub-seg-btn${active ? " is-active" : ""}"
+            aria-checked="${active}" data-laya-hub-switch="${esc(spec.id)}" data-laya-hub-value="${esc(opt.value)}"
+            title="${esc(opt.title)}" ${disabled}>${esc(opt.label)}</button>`;
+        }).join("")}</div>
+        <label class="laya-hub-talk-num-box" title="自由微调活跃度（0.00–1.00）">
+          <input type="number" class="laya-hub-talk-num" min="${esc(spec.min ?? 0)}" max="${esc(spec.max ?? 1)}" step="${esc(spec.step ?? 0.05)}"
+            value="${esc(numeric.toFixed(2))}" data-laya-talk-number="${esc(spec.id)}" aria-label="${esc(spec.title)}数值" ${disabled}>
+        </label>
+      </div>`;
+    }
     return `<div class="laya-hub-seg" role="radiogroup" aria-label="${esc(spec.title)}">${opts.map(opt => {
       const active = value === opt.value;
       const serialized = typeof opt.value === "boolean" ? String(opt.value) : opt.value;
       const optionUnready = spec.id === "private_debounce_semantic_mode" && opt.value === "onnx" && onnxUnavailable;
       const optTitle = optionUnready
-        ? "本地 ONNX 模型未安装或未配置目录，当前不可用（点击查看原因）"
+        ? "本地 ONNX 模型未安装或未配置目录（需在插件配置 private_debounce_semantic.model_dir 中提供 model.onnx 与 tokenizer.json），点击查看原因"
         : opt.title;
       return `<button type="button" role="radio" class="laya-hub-seg-btn${active ? " is-active" : ""}${optionUnready ? " is-unready" : ""}"
         aria-checked="${active}" data-laya-hub-switch="${esc(spec.id)}" data-laya-hub-value="${esc(serialized)}"
         ${optionUnready ? 'data-laya-hub-unready="onnx"' : ""}
         title="${esc(optTitle)}" ${disabled}>${esc(opt.label)}${optionUnready ? ' <em class="laya-hub-unready-mark">未就绪</em>' : ""}</button>`;
     }).join("")}</div>`;
+  }
+
+  function renderRowCompanionStrip(entry) {
+    const { spec } = entry;
+    if (spec.id === "voice_gate_engine") {
+      const replySettings = resolveReplySnapshotForLayer(state.snapshots, entry.layerInfo.replySlot)?.settings
+        || state.snapshots.replyRole?.settings
+        || null;
+      if (!replySettings || (!Object.hasOwn(replySettings, "voice_asmr_enabled") && !Object.hasOwn(replySettings, "voice_asmr_mode"))) {
+        return "";
+      }
+      const asmrOn = replySettings.voice_asmr_enabled === true;
+      const rawMode = String(replySettings.voice_asmr_mode || "auto").trim().toLowerCase();
+      const modeText = VOICE_ASMR_MODE_LABELS[rawMode] || rawMode;
+      const badgeText = asmrOn ? `ASMR 贴耳轻语：已开启 · ${modeText}` : `ASMR 贴耳轻语：未开启（默认 ${modeText}）`;
+      return `<div class="laya-hub-substrip" data-laya-asmr-card="true">
+        <span class="laya-hub-subchip${asmrOn ? " is-ok" : ""}" title="语音回复开启后，遇到深夜轻哄或对方想听耳语/ASMR 时，自动放轻语速、保留完整长语音并切换柔和贴耳听感"><b>${esc(badgeText)}</b></span>
+        <span>${renderJumpButton({ next: "manage", tab: "expression", subtab: "voice", label: "前往语音页调整 ASMR" })}</span>
+      </div>`;
+    }
+    if (spec.id === "qq_pre_reply_reaction.picker_mode") {
+      const ch = resolveCompanionSubValue("qq_pre_reply_reaction.channel_scope");
+      const tn = resolveCompanionSubValue("qq_pre_reply_reaction.turn_note_enabled");
+      if (!ch.available && !tn.available) return "";
+      const disabled = state.busy ? "disabled" : "";
+      const parts = [];
+      if (ch.available) {
+        const nextScope = ch.value === "all" ? "group_only" : "all";
+        parts.push(`<button type="button" class="laya-hub-subtoggle" data-laya-sub-toggle="qq_pre_reply_reaction.channel_scope" data-laya-sub-next="${esc(nextScope)}" title="切换适用渠道：仅群聊或群聊与私聊通用" ${disabled}>适用渠道：<b>${esc(QQ_CHANNEL_SCOPE_LABELS[ch.value] || ch.value)}</b>${ch.dirty ? " *" : ""}</button>`);
+      }
+      if (tn.available) {
+        const nextNote = !tn.value;
+        parts.push(`<button type="button" class="laya-hub-subtoggle" data-laya-sub-toggle="qq_pre_reply_reaction.turn_note_enabled" data-laya-sub-next="${esc(String(nextNote))}" title="贴上情感气泡表情后，在用户尾注里顺口告知主模型（不破坏缓存）" ${disabled}>告知主模型已贴表情：<b>${tn.value ? "开启" : "关闭"}</b>${tn.dirty ? " *" : ""}</button>`);
+      }
+      return `<div class="laya-hub-substrip" data-laya-qq-substrip="true">${parts.join("")}</div>`;
+    }
+    if (spec.id === "poke.poke_decision_engine") {
+      const poke = state.snapshots.hostOptions?.phase === "ready" ? state.snapshots.hostOptions.poke : null;
+      if (!poke || !Object.hasOwn(poke, "poke_response_mode")) return "";
+      const modeRaw = String(poke.poke_response_mode || "independent").trim().toLowerCase();
+      const modeLabel = POKE_RESPONSE_MODE_LABELS[modeRaw] || modeRaw;
+      return `<div class="laya-hub-substrip" data-laya-poke-substrip="true">
+        <span class="laya-hub-subchip">响应组合模式：<b>${esc(modeLabel)}</b></span>
+        <span>${renderJumpButton(spec.jump, "调整响应模式")}</span>
+      </div>`;
+    }
+    if (spec.id === "private_debounce_semantic_mode" && entry.onnxUnavailable) {
+      return `<div class="laya-hub-substrip">
+        <span class="laya-hub-subchip">本地 ONNX 目录未就绪：请在插件配置 <code>private_debounce_semantic.model_dir</code> 指定含 <code>model.onnx</code> 与 <code>tokenizer.json</code> 的目录，或直接选用「复用 Laya」。</span>
+      </div>`;
+    }
+    return "";
   }
 
   function renderHealthPulse(meta) {
@@ -2703,7 +3468,7 @@ window.CompanionLayaControlCenter = (() => {
     </div>`;
   }
 
-  function renderScopeBar() {
+  function renderScopeBar(resolvedSwitches, resolvedAdv) {
     const isWindowMode = state.scopeWriteMode === "window" && state.concreteWindowSelected;
     const scopeHint = isWindowMode
       ? `当前处于「仅当前会话覆盖」：仅适用于${state.scopeKind === "group" ? "本群" : "本私聊"}的回复策略写入本会话覆盖，跨作用域与全局模块仍自动写回对应层，绝不产生无效覆盖。`
@@ -2715,18 +3480,38 @@ window.CompanionLayaControlCenter = (() => {
         </div>`
       : `<span class="laya-hub-layer-badge is-role">全局与角色默认（推荐）</span>`;
 
+    const shadowedSwitchFields = !isWindowMode && state.concreteWindowSelected
+      ? [
+          ...ALL_SWITCHES.filter(spec => resolvedSwitches?.[spec.id]?.shadowedByWindow).map(spec => spec.field),
+          ...ADVANCED_CONTROLS.filter(spec => resolvedAdv?.[spec.id]?.shadowedByWindow).map(spec => spec.field),
+        ]
+      : [];
+    const uniqueShadowed = [...new Set(shadowedSwitchFields)];
+    const shadowBanner = uniqueShadowed.length
+      ? `<div class="laya-hub-shadow-banner" role="note" data-laya-hub-shadow-banner data-shadow-count="${uniqueShadowed.length}">
+          <span class="laya-hub-shadow-copy">${icon("alert-triangle")}<span>当前会话对 <strong>${uniqueShadowed.length}</strong> 项决策设置留有专属窗口覆盖，会优先盖住「角色默认」的修改。</span></span>
+          <span class="laya-hub-shadow-actions">
+            <button type="button" class="button small" data-laya-hub-scope-mode="window" ${state.busy ? "disabled" : ""}>切到本会话编辑</button>
+            <button type="button" class="laya-hub-shadow-reset" data-laya-hub-reset-all-window="${esc(uniqueShadowed.join(","))}" ${state.busy ? "disabled" : ""}>一键清除本会话覆盖</button>
+          </span>
+        </div>`
+      : "";
+
     return `<div class="laya-hub-scope-bar" data-laya-hub-scope-bar data-scope-write-mode="${isWindowMode ? "window" : "role"}">
       <div class="laya-hub-scope-copy">
         <span class="laya-hub-scope-label">${icon("layers")}<strong>写入范围</strong>${state.scopeTargetLabel ? `<em>${esc(state.scopeTargetLabel)}</em>` : ""}</span>
         <small>${esc(scopeHint)}</small>
       </div>
       ${toggleMarkup}
-    </div>`;
+    </div>${shadowBanner}`;
   }
 
   function renderPresetModal() {
     if (!state.pendingPreset) return "";
-    const { preset, diff, summary } = state.pendingPreset;
+    const { preset, diff, summary, shadowedInDiff } = state.pendingPreset;
+    const shadowNote = Array.isArray(shadowedInDiff) && shadowedInDiff.length
+      ? `<p class="laya-hub-shadow-banner" role="note">${icon("alert-triangle")}<span>提醒：其中「${esc(shadowedInDiff.slice(0, 3).join("、"))}${shadowedInDiff.length > 3 ? ` 等 ${shadowedInDiff.length} 项` : ""}」当前存在本会话专属覆盖，写入「角色默认」后需清除窗口覆盖或切到「仅当前会话覆盖」才会对当前窗口生效。</span></p>`
+      : "";
     return `<div class="laya-hub-modal-backdrop" data-laya-hub-preset-modal role="dialog" aria-modal="true" aria-labelledby="layaPresetModalTitle">
       <div class="laya-hub-modal-card">
         <header class="laya-hub-modal-head">
@@ -2737,6 +3522,7 @@ window.CompanionLayaControlCenter = (() => {
           <button type="button" class="laya-hub-icon-close" data-laya-hub-preset-cancel aria-label="关闭确认弹窗">${icon("x")}</button>
         </header>
         <p class="laya-hub-modal-summary" data-laya-hub-preset-summary>${esc(summary.text)}</p>
+        ${shadowNote}
         <ul class="laya-hub-modal-diff">
           ${diff.map(item => `<li>
             <span class="laya-hub-modal-diff-name">
@@ -2908,12 +3694,13 @@ window.CompanionLayaControlCenter = (() => {
             <span class="laya-hub-adv-readout" data-laya-adv-display="${esc(spec.id)}">${esc(formatAdvancedValue(spec, value))}</span>
           </div>`;
 
-    return `<div class="laya-hub-adv-item${dirty ? " is-dirty" : ""}${status !== "available" ? " is-passive" : ""}" data-laya-adv-field="${esc(spec.id)}">
+    return `<div class="laya-hub-adv-item${dirty ? " is-dirty" : ""}${status !== "available" ? " is-passive" : ""}" data-laya-adv-field="${esc(spec.id)}" data-search-key="${esc(spec.id)}">
       <div class="laya-hub-adv-copy">
         <div class="laya-hub-row-title">
           <strong>${esc(spec.title)}</strong>
           ${layerBadge}
           ${dirty ? '<span class="laya-hub-dirty-dot">待保存</span>' : ""}
+          ${entry.shadowedByWindow ? `<span class="laya-hub-shadow-badge" data-laya-hub-shadowed="${esc(spec.field)}">${icon("alert-triangle")}已被本会话覆盖</span><button type="button" class="laya-hub-shadow-reset" data-laya-hub-reset-field="${esc(spec.field)}" ${state.busy ? "disabled" : ""}>清除覆盖</button>` : ""}
           ${renderJumpButton(spec.jump)}
         </div>
         <p>${esc(spec.description)}</p>
@@ -2922,12 +3709,101 @@ window.CompanionLayaControlCenter = (() => {
     </div>`;
   }
 
+  function renderMemoryCompanionCard(snapshots) {
+    const layaData = snapshots.laya?.phase === "ready" ? snapshots.laya.data : null;
+    const mc = layaData?.memory_companion_laya;
+    const detected = mc?.detected === true;
+    const statusPill = snapshots.laya?.phase === "loading"
+      ? '<span class="laya-hub-auto-pill is-unknown">探测中…</span>'
+      : detected
+        ? '<span class="laya-hub-auto-pill is-active">已联动 · 只读摘要</span>'
+        : '<span class="laya-hub-auto-pill is-off">未检测到记忆插件</span>';
+
+    const recallModeText = mc?.recall_gate_mode
+      ? (MC_RECALL_MODE_LABELS[String(mc.recall_gate_mode).toLowerCase()] || String(mc.recall_gate_mode))
+      : "未配置 / 默认";
+    const timeoutVal = Number(mc?.recall_gate_timeout_seconds);
+    const timeoutText = Number.isFinite(timeoutVal) ? `${timeoutVal.toFixed(1)} 秒` : "默认 1.2 秒";
+    const writeGateText = mc?.write_gate_engine
+      ? (MC_WRITE_GATE_LABELS[String(mc.write_gate_engine).toLowerCase()] || String(mc.write_gate_engine))
+      : "未配置 / 默认";
+    const strictTokenText = mc?.enable_p5_b1_recall_gate === true
+      ? "严格校验已开启"
+      : mc?.enable_p5_b1_recall_gate === false
+        ? "默认宽松模式（关闭）"
+        : "未配置 / 默认";
+
+    const bodyHtml = detected
+      ? `<div class="laya-hub-mc-grid">
+          <div class="laya-hub-mc-item" data-laya-mc-key="recall_gate.mode">
+            <div class="laya-hub-mc-item-top">
+              <strong>回忆检索与摘要筛选模式</strong>
+              <span class="laya-hub-auto-pill ${mc.recall_gate_mode === "off" || mc.recall_gate_mode === "rules_only" ? "is-off" : "is-active"}">${esc(recallModeText)}</span>
+            </div>
+            <small>判断当前对话需不需要翻找过往记忆，并自动跳过纯表情、水群等无需总结的片段</small>
+            <code>recall_gate.mode</code>
+          </div>
+          <div class="laya-hub-mc-item" data-laya-mc-key="recall_gate.timeout_seconds">
+            <div class="laya-hub-mc-item-top">
+              <strong>记忆判断等待上限</strong>
+              <span class="laya-hub-adv-pill">${esc(timeoutText)}</span>
+            </div>
+            <small>超过该秒数未返回时立即切回本地规则，不拖慢聊天回复</small>
+            <code>recall_gate.timeout_seconds</code>
+          </div>
+          <div class="laya-hub-mc-item" data-laya-mc-key="memory_capture.write_gate_engine">
+            <div class="laya-hub-mc-item-top">
+              <strong>新记忆入库把关方式</strong>
+              <span class="laya-hub-auto-pill ${mc.write_gate_engine === "auto_jev" ? "is-active" : "is-off"}">${esc(writeGateText)}</span>
+            </div>
+            <small>决定记录新印象与敏感心事时，是否借 Laya 做一层轻量细腻筛选</small>
+            <code>memory_capture.write_gate_engine</code>
+          </div>
+          <div class="laya-hub-mc-item" data-laya-mc-key="private_companion_bridge.enable_p5_b1_recall_gate">
+            <div class="laya-hub-mc-item-top">
+              <strong>跨插件单轮回忆凭证校验</strong>
+              <span class="laya-hub-auto-pill ${mc.enable_p5_b1_recall_gate === true ? "is-active" : "is-unknown"}">${esc(strictTokenText)}</span>
+            </div>
+            <small>严格核对陪伴小屋每轮下发的回忆信号，避免跨轮误翻旧账</small>
+            <code>private_companion_bridge.enable_p5_b1_recall_gate</code>
+          </div>
+        </div>
+        <div class="laya-hub-mc-foot">
+          <span>为保持插件解耦，上述 4 项参数归属「我会牢牢记住你（memory_companion）」插件配置页管理，此处实时同步只读状态。</span>
+          ${renderJumpButton({ next: "manage", tab: "memory", label: "查看记忆设置" })}
+        </div>`
+      : `<p class="laya-hub-mc-empty">尚未检测到「我会牢牢记住你（astrbot_plugin_memory_companion）」运行实例；安装并启用后，将自动共享本页 Laya 通道，无需重复配置连接。</p>`;
+
+    return `<section class="laya-hub-mc-card" data-laya-mc-card data-search-key="memory_companion_laya" aria-label="记忆伴侣（我会牢牢记住你）联动状态">
+      <header class="laya-hub-mc-head">
+        <div class="laya-hub-mc-head-copy">
+          <span class="laya-hub-group-icon">${icon("brain")}</span>
+          <div>
+            <h3>记忆伴侣（我会牢牢记住你）联动状态</h3>
+            <p>与记忆插件共享同一套 Laya 轻量决策通道，自动帮你在「要不要翻旧记忆」「闲聊值不值得总结入库」与「新记忆写入把关」上省下大模型开销（详细参数归属记忆插件页管理）。</p>
+          </div>
+        </div>
+        ${statusPill}
+      </header>
+      ${bodyHtml}
+    </section>`;
+  }
+
   function renderAdvancedDrawer(resolvedAdv) {
     const isOpen = Boolean(state.collapsibleOpen?.advanced_thresholds);
     const advEntries = ADVANCED_CONTROLS.map(spec => resolvedAdv[spec.id]).filter(Boolean);
     const advDirtyCount = advEntries.filter(entry => entry.status === "available" && entry.dirty).length;
     const harassmentEntry = resolvedAdv["harassment.judge_threshold"];
     const followupEntry = resolvedAdv["followup_confidence_threshold"];
+    const timeoutEntry = resolvedAdv["laya.timeout_seconds"];
+    const debMaxWait = resolvedAdv["private_debounce_semantic.maximum_wait_ms"];
+    const debThreshold = resolvedAdv["private_debounce_semantic.threshold"];
+    const debTimeout = resolvedAdv["private_debounce_semantic.inference_timeout_ms"];
+    const stickerMinScore = resolvedAdv["runtime.post_reply_sticker_min_score"];
+    const stickerProb = resolvedAdv["runtime.post_reply_sticker_probability"];
+    const proactiveJudge = resolvedAdv["proactive_persona_judge_threshold"];
+    const imgMinConf = resolvedAdv["group_nsfw_image_review_min_confidence"];
+    const imgTimeout = resolvedAdv["group_nsfw_image_review_timeout_seconds"];
     const prdConf = resolvedAdv["private_reply_decision_min_confidence"];
     const prdWait = resolvedAdv["private_reply_decision_wait_seconds"];
     const prdSilent = resolvedAdv["private_reply_decision_max_silent_per_hour"];
@@ -2936,6 +3812,7 @@ window.CompanionLayaControlCenter = (() => {
     const readyDims = dimEntries.filter(entry => entry.status === "available").length;
 
     const previewPills = [
+      timeoutEntry?.status === "available" ? `超时 ${formatAdvancedValue(timeoutEntry.spec, timeoutEntry.value)}` : "",
       harassmentEntry?.status === "available" ? `防骚扰 ${formatAdvancedValue(harassmentEntry.spec, harassmentEntry.value)}` : "",
       readyDims > 0 ? `核心维度 ${activeDims}/${readyDims}` : "",
       followupEntry?.status === "available" ? `续接阈值 ${formatAdvancedValue(followupEntry.spec, followupEntry.value)}` : "",
@@ -2944,7 +3821,7 @@ window.CompanionLayaControlCenter = (() => {
     const decisionFieldGrid = dimEntries.map(entry => {
       const { spec, status, value, dirty, reason } = entry;
       const disabled = state.busy || status !== "available" ? "disabled" : "";
-      return `<label class="laya-hub-dim-tile${dirty ? " is-dirty" : ""}${status !== "available" ? " is-passive" : ""}" data-laya-adv-field="${esc(spec.id)}" title="${esc(spec.description)}">
+      return `<label class="laya-hub-dim-tile${dirty ? " is-dirty" : ""}${status !== "available" ? " is-passive" : ""}" data-laya-adv-field="${esc(spec.id)}" data-search-key="${esc(spec.id)}" title="${esc(spec.description)}">
         <span class="laya-hub-dim-copy">
           <strong>${esc(spec.title)}</strong>
           <small>${esc(status === "available" ? spec.description : reason)}</small>
@@ -2960,7 +3837,7 @@ window.CompanionLayaControlCenter = (() => {
           <span class="laya-hub-group-icon">${icon("sliders-horizontal")}</span>
           <span class="laya-hub-advanced-title">
             <strong>进阶阈值与分类维度</strong>
-            <small>按需微调防骚扰灵敏度、私聊接话 3 参数、连续接话置信阈值与 7 维核心分类开关</small>
+            <small>按需微调 Laya 超时、语义补话等待、表情补片阈值、防骚扰与审图门槛、私聊接话 3 参数与 7 维核心分类开关</small>
           </span>
         </span>
         <span class="laya-hub-advanced-badges">
@@ -2970,14 +3847,39 @@ window.CompanionLayaControlCenter = (() => {
         </span>
       </summary>
       <div class="laya-hub-advanced-body">
-        <section class="laya-hub-adv-block" aria-label="防骚扰与群聊续接阈值">
+        <section class="laya-hub-adv-block" aria-label="Laya 超时与语义补话参数">
           <header class="laya-hub-adv-block-head">
-            <h4>边界灵敏度与续接门槛</h4>
-            <small>控制防骚扰语义分诊阈值（0.05–0.99）与群聊非点名连续接话门槛（0–100%）</small>
+            <h4>Laya 超时与语义补话参数</h4>
+            <small>控制 Laya 单次推理超时与私聊语义补话等待上限（最长等待同时作用于 Laya 与本地 ONNX）</small>
+          </header>
+          <div class="laya-hub-adv-list">
+            ${timeoutEntry ? renderAdvancedNumericRow(timeoutEntry) : ""}
+            ${debMaxWait ? renderAdvancedNumericRow(debMaxWait) : ""}
+            ${debThreshold ? renderAdvancedNumericRow(debThreshold) : ""}
+            ${debTimeout ? renderAdvancedNumericRow(debTimeout) : ""}
+          </div>
+        </section>
+        <section class="laya-hub-adv-block" aria-label="边界灵敏度、续接与审图门槛">
+          <header class="laya-hub-adv-block-head">
+            <h4>边界灵敏度、续接与审图门槛</h4>
+            <small>统一调节防骚扰分诊、群聊续接、主动开场自检及格分与敏感图审核置信度/超时</small>
           </header>
           <div class="laya-hub-adv-list">
             ${harassmentEntry ? renderAdvancedNumericRow(harassmentEntry) : ""}
             ${followupEntry ? renderAdvancedNumericRow(followupEntry) : ""}
+            ${proactiveJudge ? renderAdvancedNumericRow(proactiveJudge) : ""}
+            ${imgMinConf ? renderAdvancedNumericRow(imgMinConf) : ""}
+            ${imgTimeout ? renderAdvancedNumericRow(imgTimeout) : ""}
+          </div>
+        </section>
+        <section class="laya-hub-adv-block" aria-label="回复后表情补片阈值">
+          <header class="laya-hub-adv-block-head">
+            <h4>群聊回复后表情补片阈值</h4>
+            <small>与上方「群聊回复后顺手配表情包」开关联动，控制语义契合度门槛与补发概率</small>
+          </header>
+          <div class="laya-hub-adv-list">
+            ${stickerMinScore ? renderAdvancedNumericRow(stickerMinScore) : ""}
+            ${stickerProb ? renderAdvancedNumericRow(stickerProb) : ""}
           </div>
         </section>
         <section class="laya-hub-adv-block" aria-label="私聊接话判断参数">
@@ -3002,7 +3904,7 @@ window.CompanionLayaControlCenter = (() => {
     </details>`;
   }
 
-  function renderBundleSubsystemsStrip(resolvedSwitches, meta) {
+  function renderBundleSubsystemsStrip(resolvedSwitches, meta, intentHeadCount) {
     const bundleEntry = resolvedSwitches.turn_intent_bundle_enabled;
     const bundleOn = meta.enabled && meta.ready && bundleEntry?.value === true;
     const statusText = !meta.enabled
@@ -3014,12 +3916,15 @@ window.CompanionLayaControlCenter = (() => {
           : "连接未就绪";
     const statusTone = bundleOn ? "is-active" : (meta.enabled ? "is-parent_off" : "is-off");
     const isOpen = Boolean(state.collapsibleOpen?.bundle_subsystems);
+    const headCount = Number.isFinite(Number(intentHeadCount)) && Number(intentHeadCount) > 0
+      ? Math.round(Number(intentHeadCount))
+      : DEFAULT_INTENT_HEAD_COUNT;
     return `<details class="laya-hub-bundle-strip" data-laya-collapsible="bundle_subsystems" data-wb-group="laya_bundle_subsystems"${isOpen ? " open" : ""}>
       <summary class="laya-hub-bundle-summary">
         <span class="laya-hub-bundle-copy">
           ${icon("layers")}
           <strong>单次意图汇总下游联动（${TURN_INTENT_SUBSYSTEMS.length} 类内置子系统）</strong>
-          <small>开启「单次意图汇总加速」后，同次推理并行输出 16 个语义头并自动驱动以下子系统</small>
+          <small>开启「单次意图汇总加速」后，同次推理并行输出全部 ${headCount} 个语义判断维度并自动驱动以下子系统</small>
         </span>
         <span class="laya-hub-bundle-meta">
           <span class="laya-hub-auto-pill ${statusTone}">${esc(statusText)}</span>
@@ -3047,11 +3952,14 @@ window.CompanionLayaControlCenter = (() => {
     const activePreset = detectActivePreset(resolved);
     const meta = layaSummaryMeta(state.snapshots.laya);
     const autoGates = buildAutoGatesState(state.snapshots);
+    const intentHeadCount = intentHeadCountFromSnapshots(state.snapshots);
     const availableEntries = ALL_SWITCHES.map(spec => resolved[spec.id]).filter(item => item?.status === "available");
     const availableAdvEntries = ADVANCED_CONTROLS.map(spec => resolvedAdv[spec.id]).filter(item => item?.status === "available");
+    const companionDirtyCount = Object.keys(COMPANION_SUB_SPECS).filter(id => resolveCompanionSubValue(id).dirty).length;
     const switchCount = Object.keys(resolved).length;
     const dirtyCount = availableEntries.filter(item => item.dirty).length
-      + availableAdvEntries.filter(item => item.dirty).length;
+      + availableAdvEntries.filter(item => item.dirty).length
+      + companionDirtyCount;
     const failedCount = state.failedChanges ? Object.keys(state.failedChanges).length : 0;
     const disabled = state.busy || state.loading;
 
@@ -3072,26 +3980,34 @@ window.CompanionLayaControlCenter = (() => {
         if (!entry) return "";
         const layerBadge = `<span class="laya-hub-layer-badge is-${esc(entry.layerInfo.tone)}" data-laya-hub-layer="${esc(entry.layerInfo.id)}" title="${esc(entry.layerInfo.hint)}">${esc(entry.layerInfo.label)}</span>`;
         const parentBadge = entry.parentWarning
-          ? renderJumpButton(entry.parentWarning.jump, entry.parentWarning.label, "laya-hub-parent-warn")
+          ? (entry.parentWarning.scrollRow
+              ? `<button type="button" class="laya-hub-parent-warn" data-laya-scroll-row="${esc(entry.parentWarning.scrollRow)}" title="${esc(entry.parentWarning.detail)}">${esc(entry.parentWarning.label)}</button>`
+              : renderJumpButton(entry.parentWarning.jump, entry.parentWarning.label, "laya-hub-parent-warn"))
           : "";
         const semanticsBadge = entry.semanticsWarning
           ? `<span class="laya-hub-semantics-warn" data-laya-hub-semantics-warn="${esc(entry.semanticsWarning.mode)}" title="${esc(entry.semanticsWarning.detail)}">${icon("alert-triangle")}<span>${esc(entry.semanticsWarning.label)}</span></span>`
           : "";
+        const shadowBadge = entry.shadowedByWindow
+          ? `<span class="laya-hub-shadow-badge" data-laya-hub-shadowed="${esc(spec.field)}" title="当前会话留有专属窗口覆盖${entry.windowOverrideValue !== null ? `（当前窗口值：${formatSwitchValue(spec, entry.windowOverrideValue, entry.options)}）` : ""}，优先于角色默认生效">${icon("alert-triangle")}已被本会话覆盖</span><button type="button" class="laya-hub-shadow-reset" data-laya-hub-reset-field="${esc(spec.field)}" ${state.busy ? "disabled" : ""}>清除覆盖</button>`
+          : "";
         const tooltipMarkup = spec.tooltip
           ? `<span class="laya-hub-help-tip" title="${esc(spec.tooltip)}" aria-label="${esc(spec.tooltip)}">${icon("info")}</span>`
           : "";
-        return `<article class="laya-hub-row${entry.dirty ? " is-dirty" : ""}${entry.status !== "available" ? " is-passive" : ""}" data-laya-hub-row="${esc(spec.id)}" data-laya-hub-write-layer="${esc(entry.layerInfo.id)}">
+        const companionStrip = renderRowCompanionStrip(entry);
+        return `<article class="laya-hub-row${entry.dirty ? " is-dirty" : ""}${entry.status !== "available" ? " is-passive" : ""}" data-laya-hub-row="${esc(spec.id)}" data-search-key="${esc(spec.id)}" data-laya-hub-write-layer="${esc(entry.layerInfo.id)}">
           <div class="laya-hub-row-copy">
             <div class="laya-hub-row-title">
               <strong>${esc(spec.title)}</strong>
               ${tooltipMarkup}
               ${layerBadge}
               ${entry.dirty ? '<span class="laya-hub-dirty-dot">待保存</span>' : ""}
+              ${shadowBadge}
               ${parentBadge}
               ${semanticsBadge}
               ${renderJumpButton(spec.jump)}
             </div>
             <p>${esc(spec.description)}</p>
+            ${companionStrip}
           </div>
           <div class="laya-hub-row-control">${renderSwitchControl(entry)}</div>
         </article>`;
@@ -3109,7 +4025,9 @@ window.CompanionLayaControlCenter = (() => {
                     ? renderJumpButton(gate.actionJump, "去开启", "laya-hub-auto-jump")
                     : gate.actionDrawer
                       ? `<button type="button" class="laya-hub-auto-jump" data-laya-open-advanced>查看维度 ${icon("arrow-down-right")}</button>`
-                      : "")
+                      : gate.actionScrollRow
+                        ? `<button type="button" class="laya-hub-auto-jump" data-laya-scroll-row="${esc(gate.actionScrollRow)}">去调整 ${icon("arrow-up-right")}</button>`
+                        : "")
                 : "";
               return `<div class="laya-hub-auto-item is-${esc(gate.state)}" data-laya-auto-gate="${esc(gate.id)}" title="${esc(gate.detail)}">
                 <div class="laya-hub-auto-top">
@@ -3123,7 +4041,7 @@ window.CompanionLayaControlCenter = (() => {
               </div>`;
             }).join("")}
             </div>
-            ${renderBundleSubsystemsStrip(resolved, meta)}
+            ${renderBundleSubsystemsStrip(resolved, meta, intentHeadCount)}
           </div>`
         : "";
 
@@ -3144,13 +4062,13 @@ window.CompanionLayaControlCenter = (() => {
         </div>`
       : "";
 
-    root.innerHTML = `<div class="laya-hub" data-laya-preset="${esc(activePreset)}" data-laya-readiness="${esc(meta.readinessKind)}">
+    root.innerHTML = `<div class="laya-hub" data-pip-auto-compact="true" data-laya-preset="${esc(activePreset)}" data-laya-readiness="${esc(meta.readinessKind)}" data-laya-intent-heads="${esc(intentHeadCount)}">
       <section class="laya-hub-hero" aria-label="Laya 全局状态与一键预设">
         <div class="laya-hub-hero-head">
           <div class="laya-hub-hero-copy">
             <span class="laya-hub-eyebrow">统一语义决策调度</span>
             <h2>Laya 决策控制中心</h2>
-            <p>集中管理全站 ${switchCount} 项模块决策开关、${autoGates.length} 项内置联动门控与 ${TURN_INTENT_SUBSYSTEMS.length} 类意图包下游联动；分层写入更清晰，支持零副作用实时试测。</p>
+            <p>集中打理全站 ${switchCount} 项决策开关、${autoGates.length} 项自动联动把关与 ${TURN_INTENT_SUBSYSTEMS.length} 类单轮意图分发（覆盖全部 ${intentHeadCount} 个语义判断维度）；写入层级一目了然，支持零副作用试测一句话。</p>
           </div>
           <div class="laya-hub-hero-actions">
             ${meta.loaded ? `<label class="laya-hub-master" title="切换全局 Laya 决策总开关">
@@ -3178,7 +4096,7 @@ window.CompanionLayaControlCenter = (() => {
           <span>${esc(meta.warnBanner)}</span>
           <button type="button" class="button small" data-go="manage" data-manage="models" data-manage-subtab="laya">配置并测试连接 ›</button>
         </div>` : ""}
-        ${renderScopeBar()}
+        ${renderScopeBar(resolved, resolvedAdv)}
         <div class="laya-hub-presets" role="group" aria-label="一键全局预设">
           ${PRESETS.map(preset => {
             const isCurrent = activePreset === preset.id;
@@ -3195,9 +4113,11 @@ window.CompanionLayaControlCenter = (() => {
 
       <div class="laya-hub-matrix" aria-label="全部模块决策矩阵">${groupsHtml}</div>
 
+      ${renderMemoryCompanionCard(state.snapshots)}
+
       ${renderAdvancedDrawer(resolvedAdv)}
 
-      <footer class="laya-hub-dirty-bar" data-laya-hub-dirty-bar ${dirtyCount ? "" : "hidden"}>
+      <footer class="laya-hub-dirty-bar" data-laya-hub-dirty-bar data-sticky-action-bar ${dirtyCount ? "" : "hidden"}>
         <span>已调整 <strong data-laya-hub-dirty-count>${dirtyCount}</strong> 项模块策略或阈值，保存后同步写回对应层级配置。</span>
         <div class="laya-hub-dirty-actions">
           <button type="button" class="button small" data-laya-hub-discard ${state.busy ? "disabled" : ""}>撤销更改</button>
@@ -3217,6 +4137,52 @@ window.CompanionLayaControlCenter = (() => {
   }
 
   function onClick(event) {
+    const presetUndoBtn = event.target?.closest?.("[data-preset-undo]");
+    if (presetUndoBtn) {
+      const undoScope = presetUndoBtn.dataset?.presetUndo || presetUndoBtn.getAttribute?.("data-preset-undo") || "laya";
+      void window.CompanionPresetDiffUndo?.undoLast?.(undoScope);
+      return;
+    }
+    const resetFieldBtn = event.target?.closest?.("[data-laya-hub-reset-field]");
+    if (resetFieldBtn) {
+      const field = resetFieldBtn.dataset?.layaHubResetField || "";
+      if (field) void resetWindowOverrideFields([field]);
+      return;
+    }
+    const resetAllWinBtn = event.target?.closest?.("[data-laya-hub-reset-all-window]");
+    if (resetAllWinBtn) {
+      const raw = resetAllWinBtn.dataset?.layaHubResetAllWindow || "";
+      const fields = raw.split(",").map(s => s.trim()).filter(Boolean);
+      if (fields.length) void resetWindowOverrideFields(fields);
+      return;
+    }
+    const subToggleBtn = event.target?.closest?.("[data-laya-sub-toggle]");
+    if (subToggleBtn && !state.busy) {
+      const id = subToggleBtn.dataset?.layaSubToggle;
+      const spec = COMPANION_SUB_SPECS[id];
+      if (!spec) return;
+      const rawNext = subToggleBtn.dataset?.layaSubNext;
+      const parsed = spec.kind === "bool" ? rawNext === "true" : spec.normalize(rawNext);
+      const cur = resolveCompanionSubValue(id);
+      if (parsed === cur.savedValue) {
+        delete state.draft[id];
+      } else {
+        state.draft[id] = parsed;
+      }
+      state.failedChanges = null;
+      state.notice = "";
+      state.bad = false;
+      paint();
+      return;
+    }
+    const scrollRowBtn = event.target?.closest?.("[data-laya-scroll-row]");
+    if (scrollRowBtn) {
+      const rowId = scrollRowBtn.dataset?.layaScrollRow || "";
+      const safeId = globalThis.CSS?.escape?.(rowId) || String(rowId).replace(/["\\]/g, "\\$&");
+      const targetRow = root?.querySelector?.(`[data-laya-hub-row="${safeId}"]`);
+      targetRow?.scrollIntoView?.({ behavior: "smooth", block: "center" });
+      return;
+    }
     if (event.target?.closest?.("[data-laya-hub-preset-confirm]")) {
       void confirmPendingPreset();
       return;
@@ -3284,7 +4250,11 @@ window.CompanionLayaControlCenter = (() => {
       const spec = SWITCH_BY_ID[id];
       if (!spec) return;
       const raw = switchBtn.dataset.layaHubValue;
-      const parsed = spec.kind === "bool" ? raw === "true" : raw;
+      const parsed = spec.kind === "bool"
+        ? raw === "true"
+        : spec.kind === "talk_value"
+          ? normalizeSwitchValue(spec, raw)
+          : raw;
       const resolved = resolveSwitchStates(state.snapshots, {}, currentContext());
       const entry = resolved[id];
       if (switchBtn.dataset.layaHubUnready === "onnx" && entry?.savedValue !== "onnx") {
@@ -3384,6 +4354,23 @@ window.CompanionLayaControlCenter = (() => {
     const advNumber = event.target?.closest?.("[data-laya-adv-number]");
     if (advNumber && advNumber.value !== "") {
       applyAdvancedDraft(advNumber.dataset.layaAdvNumber, advNumber.value, { repaint: false });
+      return;
+    }
+    const talkNumber = event.target?.closest?.("[data-laya-talk-number]");
+    if (talkNumber && talkNumber.value !== "" && !state.busy) {
+      const id = talkNumber.dataset.layaTalkNumber;
+      const spec = SWITCH_BY_ID[id];
+      if (!spec) return;
+      const resolved = resolveSwitchStates(state.snapshots, {}, currentContext());
+      const entry = resolved[id];
+      if (!entry || entry.status !== "available") return;
+      const nextVal = normalizeSwitchValue(spec, talkNumber.value);
+      if (Math.abs(nextVal - Number(entry.savedValue)) < 1e-6) {
+        delete state.draft[id];
+      } else {
+        state.draft[id] = nextVal;
+      }
+      syncDirtyBarInPlace();
     }
   }
 
@@ -3396,6 +4383,26 @@ window.CompanionLayaControlCenter = (() => {
     const compare = event.target?.closest?.("[data-laya-sandbox-compare]");
     if (compare) {
       state.sandbox.compareBundle = Boolean(compare.checked);
+      return;
+    }
+    const talkNumber = event.target?.closest?.("[data-laya-talk-number]");
+    if (talkNumber && !state.busy) {
+      const id = talkNumber.dataset.layaTalkNumber;
+      const spec = SWITCH_BY_ID[id];
+      if (!spec) return;
+      const resolved = resolveSwitchStates(state.snapshots, {}, currentContext());
+      const entry = resolved[id];
+      if (!entry || entry.status !== "available") return;
+      const nextVal = normalizeSwitchValue(spec, talkNumber.value);
+      if (Math.abs(nextVal - Number(entry.savedValue)) < 1e-6) {
+        delete state.draft[id];
+      } else {
+        state.draft[id] = nextVal;
+      }
+      state.failedChanges = null;
+      state.notice = "";
+      state.bad = false;
+      paint();
       return;
     }
     const advRange = event.target?.closest?.("[data-laya-adv-range]");
@@ -3487,15 +4494,34 @@ window.CompanionLayaControlCenter = (() => {
     if (!event?.detail?.scope || event.detail.scope === "laya") paint();
   }
 
+  function emitPipLayoutChange() {
+    try {
+      if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
+        if (typeof CustomEvent === "function") {
+          window.dispatchEvent(new CustomEvent("companion:pip-layout-change"));
+        } else if (typeof Event === "function") {
+          window.dispatchEvent(new Event("companion:pip-layout-change"));
+        }
+      }
+    } catch {}
+  }
+
   function mount(node, options = {}) {
     if (!node) return;
     const sameNode = root === node;
     const nextScope = typeof options.scopeKind === "string" ? options.scopeKind : "";
     const nextHarassment = typeof options.harassmentApi === "string" ? options.harassmentApi : "";
+    const endpointsNow = resolveEndpoints();
+    const nextTargetId = typeof options.targetId === "string"
+      ? options.targetId
+      : String(endpointsNow.selection?.target_id || "");
+    const nextRoleId = typeof options.roleId === "string"
+      ? options.roleId
+      : String(endpointsNow.selection?.role_id || "");
     if (!sameNode) {
       unmount();
       root = node;
-      state = createInitialState(options);
+      state = createInitialState({ ...options, targetId: nextTargetId, roleId: nextRoleId });
       root.addEventListener?.("click", onClick);
       root.addEventListener?.("input", onInput);
       root.addEventListener?.("change", onChange);
@@ -3517,14 +4543,24 @@ window.CompanionLayaControlCenter = (() => {
         }
       ) || null;
       paint();
+      emitPipLayoutChange();
       void loadAll();
       return;
     }
-    const scopeChanged = state.scopeKind !== nextScope || state.harassmentApi !== nextHarassment;
+    const scopeChanged = state.scopeKind !== nextScope
+      || state.harassmentApi !== nextHarassment
+      || state.targetId !== nextTargetId
+      || state.roleId !== nextRoleId;
     state.scopeKind = nextScope;
     state.harassmentApi = nextHarassment;
+    state.targetId = nextTargetId;
+    state.roleId = nextRoleId;
     if (typeof options.onSaved === "function") state.onSaved = options.onSaved;
-    if (scopeChanged || (options.refreshOnReenter && !isDirty())) {
+    if (scopeChanged) {
+      window.CompanionPresetDiffUndo?.clearUndo?.("laya");
+      void loadAll({ preserveDraft: false });
+      emitPipLayoutChange();
+    } else if (options.refreshOnReenter && !isDirty()) {
       void loadAll({ preserveDraft: false });
     } else {
       paint();
@@ -3554,10 +4590,75 @@ window.CompanionLayaControlCenter = (() => {
     window.CompanionPresetDiffUndo?.clearUndo?.("laya");
     root = null;
     state = createInitialState();
+    emitPipLayoutChange();
   }
 
   function searchEntries() {
     const counts = summaryCounts();
+    const dedicatedSwitchIds = new Set(["judge_enabled", "multimodal_gate_engine"]);
+    const switchEntries = ALL_SWITCHES
+      .filter(spec => !dedicatedSwitchIds.has(spec.id))
+      .map(spec => ({
+        group: "decision.laya",
+        groupTitle: "决策 · Laya 控制中心",
+        section: "laya",
+        sectionTitle: "模块决策开关",
+        field: spec.id,
+        label: `${spec.title}（Laya 控制中心）`,
+        help: spec.description,
+        aliases: [
+          spec.title,
+          spec.id,
+          spec.field,
+          ...(spec.codeLabel ? [spec.codeLabel] : []),
+          ...(spec.id === "group_talk_value" ? ["talk_value", "自然看群", "群聊活跃度", "旁听活跃度"] : []),
+          ...(spec.id === "runtime.post_reply_sticker_enabled" ? ["回复后表情", "表情补片", "顺手配表情", "post_reply_sticker_enabled"] : []),
+          ...(spec.id === "qq_pre_reply_reaction.semantics_mode" ? ["贴表情语义模式", "processing_ack", "emotional_keep"] : []),
+          ...(spec.id === "poke.context_reply_enabled" ? ["拍一拍上下文接话", "戳一戳接话", "poke_context_gate"] : []),
+          "laya",
+          "jev",
+          "决策模型",
+        ],
+        location: {
+          next: "manage",
+          tab: "decision",
+          subtab: "laya",
+          decisionView: "laya",
+          root: "#layaControlCenter",
+          selector: `[data-search-key="${spec.id}"], [data-laya-hub-row="${spec.id}"], #layaControlCenter`,
+        },
+      }));
+
+    const dedicatedAdvIds = new Set(["harassment.judge_threshold", "followup_confidence_threshold"]);
+    const extraAdvancedEntries = ADVANCED_CONTROLS
+      .filter(spec => spec.source !== "laya_decision_field" && !dedicatedAdvIds.has(spec.id))
+      .map(spec => ({
+        group: "decision.laya",
+        groupTitle: "决策 · Laya 控制中心",
+        section: "laya",
+        sectionTitle: "进阶阈值与分类维度",
+        field: spec.id,
+        label: `${spec.title}（Laya 进阶阈值）`,
+        help: spec.description,
+        aliases: [
+          spec.title,
+          spec.id,
+          spec.field,
+          "进阶阈值",
+          "laya",
+          "jev",
+          "决策模型",
+        ],
+        location: {
+          next: "manage",
+          tab: "decision",
+          subtab: "laya",
+          decisionView: "laya",
+          root: "#layaControlCenter",
+          selector: `[data-search-key="${spec.id}"], [data-laya-adv-field="${spec.id}"], [data-laya-collapsible="advanced_thresholds"], #layaControlCenter`,
+        },
+      }));
+
     return [
       {
         group: "decision.laya",
@@ -3566,7 +4667,7 @@ window.CompanionLayaControlCenter = (() => {
         sectionTitle: "Laya 决策控制中心",
         field: "laya_control_center",
         label: "Laya 决策控制中心（统一管理全部模块开关、进阶阈值与一键预设）",
-        help: `一屏查看与切换全部 ${counts.switches} 项 Laya / JEV 模块决策引擎、一键全局预设、${counts.advancedControls} 项进阶阈值维度，以及 ${counts.autoGates} 项内置联动门控与 ${counts.bundleSubsystems} 类意图包下游联动。`,
+        help: `一屏查看与切换全部 ${counts.switches} 项 Laya / JEV 模块决策引擎、一键全局预设、${counts.advancedControls} 项进阶阈值维度，以及 ${counts.autoGates} 项内置联动门控与 ${counts.bundleSubsystems} 类意图包下游联动（覆盖 ${counts.intentHeads} 个语义判断维度）。`,
         aliases: [
           "Laya 控制中心", "Laya 决策控制中心", "控制中心", "决策中心", "决策控制中心",
           "统一配置", "Laya 统一配置", "JEV 控制中心", "一键预设", "laya", "jev", "决策模型",
@@ -3604,9 +4705,31 @@ window.CompanionLayaControlCenter = (() => {
         groupTitle: "决策",
         section: "laya",
         sectionTitle: "Laya 决策控制中心",
+        field: "memory_companion_laya",
+        label: "记忆伴侣（我会牢牢记住你）Laya 联动状态",
+        help: "只读查看记忆伴侣的回忆检索与摘要筛选模式、等待上限、新记忆入库把关方式与单轮回忆凭证校验状态。",
+        aliases: [
+          "记忆插件 Laya 联动", "记忆伴侣", "recall_gate.mode", "recall_gate.timeout_seconds",
+          "memory_capture.write_gate_engine", "enable_p5_b1_recall_gate", "summary_worthiness_gate",
+          "laya", "jev", "决策模型",
+        ],
+        location: {
+          next: "manage",
+          tab: "decision",
+          subtab: "laya",
+          decisionView: "laya",
+          root: "#layaControlCenter",
+          selector: '[data-search-key="memory_companion_laya"], [data-laya-mc-card], #layaControlCenter',
+        },
+      },
+      {
+        group: "decision.laya",
+        groupTitle: "决策",
+        section: "laya",
+        sectionTitle: "Laya 决策控制中心",
         field: "laya_advanced_thresholds",
-        label: "Laya 进阶阈值与分类维度（防骚扰阈值 / 私聊接话参数 / 7 维分类）",
-        help: "折叠抽屉集中调节防骚扰判定灵敏度、私聊接话 3 参数、连续接话置信阈值与 7 维核心分类开关。",
+        label: "Laya 进阶阈值与分类维度（超时 / 补话 / 表情补片 / 防骚扰 / 审图 / 7 维分类）",
+        help: "折叠抽屉集中调节 Laya 超时、语义补话等待、表情补片阈值、防骚扰与审图门槛、私聊接话 3 参数与 7 维核心分类开关。",
         aliases: ["进阶阈值", "分类维度", "进阶阈值与分类维度", "Laya 阈值", "JEV 阈值", "决策维度", "laya", "jev", "决策模型"],
         location: {
           next: "manage",
@@ -3617,6 +4740,7 @@ window.CompanionLayaControlCenter = (() => {
           selector: '[data-laya-collapsible="advanced_thresholds"], #layaControlCenter',
         },
       },
+      ...switchEntries,
       {
         group: "decision.harassment",
         groupTitle: "决策 · 防骚扰",
@@ -3655,7 +4779,7 @@ window.CompanionLayaControlCenter = (() => {
           subtab: "laya",
           decisionView: "laya",
           root: "#layaControlCenter",
-          selector: '[data-laya-hub-row="judge_enabled"], #layaControlCenter',
+          selector: '[data-search-key="judge_enabled"], [data-laya-hub-row="judge_enabled"], #layaControlCenter',
         },
       },
       {
@@ -3677,7 +4801,7 @@ window.CompanionLayaControlCenter = (() => {
           subtab: "laya",
           decisionView: "laya",
           root: "#layaControlCenter",
-          selector: '[data-laya-adv-field="harassment.judge_threshold"], [data-laya-collapsible="advanced_thresholds"], #layaControlCenter',
+          selector: '[data-search-key="harassment.judge_threshold"], [data-laya-adv-field="harassment.judge_threshold"], [data-laya-collapsible="advanced_thresholds"], #layaControlCenter',
         },
       },
       {
@@ -3695,9 +4819,10 @@ window.CompanionLayaControlCenter = (() => {
           subtab: "laya",
           decisionView: "laya",
           root: "#layaControlCenter",
-          selector: '[data-laya-adv-field="followup_confidence_threshold"], [data-laya-collapsible="advanced_thresholds"], #layaControlCenter',
+          selector: '[data-search-key="followup_confidence_threshold"], [data-laya-adv-field="followup_confidence_threshold"], [data-laya-collapsible="advanced_thresholds"], #layaControlCenter',
         },
       },
+      ...extraAdvancedEntries,
       ...DECISION_FIELD_SPECS.map(dim => ({
         group: "decision.laya",
         groupTitle: "决策 · Laya 控制中心",
@@ -3723,7 +4848,7 @@ window.CompanionLayaControlCenter = (() => {
           subtab: "laya",
           decisionView: "laya",
           root: "#layaControlCenter",
-          selector: `[data-laya-adv-field="decision_fields.${dim.key}"], [data-laya-collapsible="advanced_thresholds"], #layaControlCenter`,
+          selector: `[data-search-key="decision_fields.${dim.key}"], [data-laya-adv-field="decision_fields.${dim.key}"], [data-laya-collapsible="advanced_thresholds"], #layaControlCenter`,
         },
       })),
     ];
@@ -3745,12 +4870,15 @@ window.CompanionLayaControlCenter = (() => {
       PRESETS,
       SWITCH_GROUPS,
       ALL_SWITCHES,
+      COMPANION_SUB_SPECS,
       ADVANCED_CONTROLS,
       DECISION_FIELD_SPECS,
       AUTO_PIGGYBACK_GATES,
       TURN_INTENT_SUBSYSTEMS,
       PICKER_OPTIONS_LEGACY,
       PICKER_OPTIONS_HYBRID,
+      QQ_SEMANTICS_OPTIONS,
+      GROUP_TALK_VALUE_OPTIONS,
       LAYA_SOURCE_LABELS,
       VERDICT_LABELS,
       STATUS_LABELS,
@@ -3760,6 +4888,9 @@ window.CompanionLayaControlCenter = (() => {
       normalizeSwitchValue,
       normalizeAdvancedValue,
       formatAdvancedValue,
+      presetTargetForEntry,
+      collectWindowOverrideFields,
+      intentHeadCountFromSnapshots,
       resolveSwitchLayer,
       resolveParentWarning,
       resolveSwitchStates,

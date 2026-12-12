@@ -123,8 +123,8 @@ function createModernHubHarness({
         scope: "all",
         semantics_mode: semanticsMode,
         clear_after_reply: true,
-        picker_mode: hybridQqPicker ? "hybrid" : "auto_jev",
-        ...(hybridQqPicker ? { supported_picker_modes: ["hybrid", "embedding", "laya_only", "static"] } : {}),
+        picker_mode: "auto_jev",
+        ...(hybridQqPicker ? { supported_picker_modes: ["auto_jev", "hybrid", "embedding", "static"] } : {}),
       },
       edit_tokens: {
         poke: "p".repeat(64),
@@ -324,7 +324,7 @@ test("private_reply_decision_enabled is in Laya Control Center matrix, ALL prese
   const html = h.root.innerHTML;
   assert.match(html, /data-laya-hub-row="private_reply_decision_enabled"/);
   assert.match(html, /私聊决定是否回复 \/ 等待/);
-  assert.match(html, /本页可控：<b>14 \/ 14 项<\/b>/);
+  assert.match(html, /本页可控：<b>15 \/ 19 项<\/b>/);
   assert.match(html, /data-laya-preset="auto_laya"/);
   // 24h health pulse renders human-readable Chinese labels for private_reply_decision, dsh_completion & renamed state_background_gate
   assert.match(html, /私聊接话判断<\/span><b>40%<\/b>/);
@@ -342,22 +342,22 @@ test("private_reply_decision_enabled is in Laya Control Center matrix, ALL prese
   assert.equal(h.stateStore["host-options"].qq_pre_reply_reaction.picker_mode, "static");
   assert.match(h.root.innerHTML, /data-laya-preset="rules_only"/);
 
-  // Apply light_llm preset on 4-mode backend -> keeps private_reply_decision_enabled=false and sets picker_mode="embedding"
+  // Apply light_llm preset on 4-mode backend -> keeps private_reply_decision_enabled=false and sets picker_mode="static" (never pretends embedding is an LLM)
   h.root.click("[data-laya-hub-preset]", { layaHubPreset: "light_llm" });
   h.root.click("[data-laya-hub-preset-confirm]");
   await drain(12);
 
   assert.equal(h.stateStore["targets/t1/roles/r1/reply?layer=role"].settings.private_reply_decision_enabled, false);
-  assert.equal(h.stateStore["host-options"].qq_pre_reply_reaction.picker_mode, "embedding");
+  assert.equal(h.stateStore["host-options"].qq_pre_reply_reaction.picker_mode, "static");
   assert.match(h.root.innerHTML, /data-laya-preset="light_llm"/);
 
-  // Apply auto_laya preset on 4-mode backend -> restores private_reply_decision_enabled=true and picker_mode="hybrid"
+  // Apply auto_laya preset on 4-mode backend -> restores private_reply_decision_enabled=true and canonical picker_mode="auto_jev" (no forced Embedding dependency)
   h.root.click("[data-laya-hub-preset]", { layaHubPreset: "auto_laya" });
   h.root.click("[data-laya-hub-preset-confirm]");
   await drain(12);
 
   assert.equal(h.stateStore["targets/t1/roles/r1/reply?layer=role"].settings.private_reply_decision_enabled, true);
-  assert.equal(h.stateStore["host-options"].qq_pre_reply_reaction.picker_mode, "hybrid");
+  assert.equal(h.stateStore["host-options"].qq_pre_reply_reaction.picker_mode, "auto_jev");
   assert.match(h.root.innerHTML, /data-laya-preset="auto_laya"/);
 
   h.hub.unmount();
@@ -370,17 +370,17 @@ test("QQ pre-reply reaction row supports 4-mode hybrid picker, legacy 2-mode fal
   await drain();
 
   const html4 = h4.root.innerHTML;
-  for (const mode of ["hybrid", "embedding", "laya_only", "static"]) {
+  for (const mode of ["auto_jev", "hybrid", "embedding", "static"]) {
     assert.match(html4, new RegExp(`data-laya-hub-switch="qq_pre_reply_reaction\\.picker_mode" data-laya-hub-value="${mode}"`));
   }
   assert.match(html4, /data-laya-hub-semantics-warn="processing_ack"/);
   assert.match(html4, /处理中提示已覆盖动态选表情/);
 
-  // Non-blocking: user can still switch to laya_only and save cleanly
-  h4.root.click("[data-laya-hub-switch]", { layaHubSwitch: "qq_pre_reply_reaction.picker_mode", layaHubValue: "laya_only" });
+  // Non-blocking: user can still switch to hybrid and save cleanly
+  h4.root.click("[data-laya-hub-switch]", { layaHubSwitch: "qq_pre_reply_reaction.picker_mode", layaHubValue: "hybrid" });
   h4.root.click("[data-laya-hub-save]");
   await drain(12);
-  assert.equal(h4.stateStore["host-options"].qq_pre_reply_reaction.picker_mode, "laya_only");
+  assert.equal(h4.stateStore["host-options"].qq_pre_reply_reaction.picker_mode, "hybrid");
   h4.hub.unmount();
 
   // 2) Legacy 2-mode backend: only renders auto_jev & static, never posts hybrid/embedding
@@ -500,13 +500,14 @@ test("10 built-in auto-linked gates, 11 turn_intent_bundle subsystems, and fixed
   await drain();
 
   const html = h.root.innerHTML;
-  // 10 built-in gates + 11 bundle subsystems
-  assert.match(html, /自动随 Laya 启用的 10 项内置门控/);
-  assert.match(html, /单次意图汇总下游联动（11 类内置子系统）/);
+  // 13 built-in gates + 17 bundle subsystems
+  assert.match(html, /自动随 Laya 启用的 13 项内置门控/);
+  assert.match(html, /单次意图汇总下游联动（17 类内置子系统）/);
   for (const gateId of [
     "private_closing", "followup_guard", "group_repeat", "image_review_gate",
     "proactive_judge_prescreen", "role_intervention", "conversation",
-    "expression_style_preseal", "dsh_completion", "external_plugin",
+    "expression_style_preseal", "dsh_completion", "group_view_rhythm",
+    "post_reply_sticker_guard", "memory_companion_gates", "external_plugin",
   ]) {
     assert.match(html, new RegExp(`data-laya-auto-gate="${gateId}"`));
   }

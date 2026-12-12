@@ -1,6 +1,7 @@
 /* Laya 决策控制中心：全令牌化、暖色极简、自适应窄宽与全部 6 套小屋主题。 */
 .laya-hub-host{min-width:0}
 .laya-hub{display:grid;gap:var(--sp-4);min-width:0;padding-bottom:calc(var(--shell-pip-avoid-h, 112px) + var(--sp-6));color:var(--t-text)}
+.laya-hub:has(.laya-hub-dirty-bar:not([hidden])){padding-bottom:calc(var(--shell-pip-avoid-h, 112px) + var(--shell-dirty-bar-avoid-h, 72px) + var(--sp-6))}
 #homeShell[data-away="true"]:has(.stage-region[data-role-card-docked="true"]) .laya-hub{padding-bottom:var(--sp-4)}
 .laya-hub [hidden]{display:none!important}
 
@@ -73,6 +74,16 @@
 .laya-hub-scope-label em{padding:0 var(--sp-2);border-radius:var(--r-pill);background:var(--t-surface);border:1px solid var(--t-line);color:var(--t-text-soft);font-size:var(--fs-micro);font-style:normal}
 .laya-hub-scope-copy small{color:var(--t-text-faint);font-size:var(--fs-micro);line-height:1.5}
 .laya-hub-scope-seg{flex:none}
+.laya-hub-shadow-banner{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:var(--sp-2) var(--sp-3);padding:var(--sp-2) var(--sp-3);border:1px solid color-mix(in srgb,var(--t-warn) 38%,var(--t-line));border-radius:var(--r-sm);background:var(--t-warn-quiet);color:var(--t-warn-ink);font-size:var(--fs-tiny);line-height:1.5}
+.laya-hub-shadow-copy{display:inline-flex;align-items:center;gap:var(--sp-2);min-width:0;flex:1 1 260px}
+.laya-hub-shadow-copy svg{width:15px;height:15px;flex:none}
+.laya-hub-shadow-actions{display:inline-flex;align-items:center;flex-wrap:wrap;gap:var(--sp-2);flex:none}
+.laya-hub-shadow-badge{display:inline-flex;align-items:center;gap:var(--sp-1);padding:1px var(--sp-2);border:1px solid color-mix(in srgb,var(--t-warn) 40%,var(--t-line));border-radius:var(--r-xs);background:var(--t-warn-quiet);color:var(--t-warn-ink);font-size:var(--fs-micro);font-weight:600;white-space:nowrap}
+.laya-hub-shadow-badge svg{width:11px;height:11px;flex:none}
+.laya-hub-shadow-reset{appearance:none;display:inline-flex;align-items:center;gap:var(--sp-1);padding:1px var(--sp-2);border:1px solid color-mix(in srgb,var(--t-warn) 44%,var(--t-line-firm));border-radius:var(--r-xs);background:var(--t-surface-raised);color:var(--t-warn-ink);font:inherit;font-size:var(--fs-micro);font-weight:650;cursor:pointer;white-space:nowrap;transition:border-color var(--dur-fast) ease,background var(--dur-fast) ease}
+.laya-hub-shadow-reset:hover:not(:disabled){border-color:var(--t-warn);background:var(--t-surface)}
+.laya-hub-shadow-reset:focus-visible{outline:2px solid var(--t-focus);outline-offset:2px}
+.laya-hub-shadow-reset:disabled{opacity:.6;cursor:not-allowed}
 
 .laya-hub-banner-warn{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:var(--sp-2);padding:var(--sp-2) var(--sp-3);border:1px solid color-mix(in srgb,var(--t-warn) 34%,var(--t-line));border-radius:var(--r-sm);background:var(--t-warn-quiet);color:var(--t-warn-ink);font-size:var(--fs-tiny);line-height:1.55}
 
@@ -127,6 +138,35 @@
 .laya-hub-origin-link:hover{opacity:1;text-decoration:underline}
 .laya-hub-origin-link svg{width:12px;height:12px;flex:none}
 .laya-hub-row-control{display:flex;align-items:center;flex:none;max-width:100%}
+.laya-hub-talk-wrap{display:flex;align-items:center;flex-wrap:wrap;gap:var(--sp-2);max-width:100%}
+.laya-hub-talk-num-box{display:inline-flex;align-items:center;gap:var(--sp-1);padding:var(--sp-1) var(--sp-2);border:1px solid var(--t-line-firm);border-radius:var(--r-sm);background:var(--t-surface)}
+.laya-hub-talk-num-box:focus-within{border-color:var(--t-accent);box-shadow:var(--focus-ring)}
+.laya-hub-talk-num{width:52px;border:0;padding:0;background:transparent;color:var(--t-text-strong);font:inherit;font-size:var(--fs-micro);font-weight:650;font-variant-numeric:tabular-nums;text-align:right}
+.laya-hub-talk-num:focus-visible{outline:none}
+.laya-hub-substrip{display:flex;align-items:center;flex-wrap:wrap;gap:var(--sp-1) var(--sp-2);margin-top:var(--sp-1);padding-top:var(--sp-1);border-top:1px dashed var(--t-line);font-size:var(--fs-micro);color:var(--t-text-soft)}
+.laya-hub-subchip{display:inline-flex;align-items:center;gap:var(--sp-1);padding:1px var(--sp-2);border:1px solid var(--t-line);border-radius:var(--r-xs);background:var(--t-surface-raised);color:var(--t-text-soft);font-size:var(--fs-micro);line-height:1.45}
+.laya-hub-subchip b{color:var(--t-text-strong);font-weight:600}
+.laya-hub-subchip.is-ok{border-color:color-mix(in srgb,var(--t-ok) 30%,var(--t-line));background:var(--t-ok-quiet);color:var(--t-ok-ink)}
+.laya-hub-subchip.is-ok b{color:var(--t-ok-ink)}
+.laya-hub-subtoggle{appearance:none;display:inline-flex;align-items:center;gap:var(--sp-1);padding:1px var(--sp-2);border:1px solid color-mix(in srgb,var(--t-accent) 28%,var(--t-line));border-radius:var(--r-xs);background:var(--t-surface-raised);color:var(--t-accent-ink);font:inherit;font-size:var(--fs-micro);font-weight:600;cursor:pointer;transition:border-color var(--dur-fast) ease,background var(--dur-fast) ease}
+.laya-hub-subtoggle:hover:not(:disabled){border-color:var(--t-accent);background:var(--t-accent-quiet)}
+.laya-hub-subtoggle:focus-visible{outline:2px solid var(--t-focus);outline-offset:2px}
+.laya-hub-subtoggle:disabled{opacity:.6;cursor:not-allowed}
+
+/* 跨插件记忆伴侣（我会牢牢记住你）只读联动卡 */
+.laya-hub-mc-card{display:grid;gap:var(--sp-3);min-width:0;padding:var(--sp-4) var(--sp-5);border:1px solid var(--t-line);border-radius:var(--r-md);background:var(--t-surface-raised);box-shadow:var(--t-shadow);scroll-margin-top:var(--shell-scroll-pad-top,calc(var(--shell-sticky-top,0px) + var(--sp-4)))}
+.laya-hub-mc-head{display:flex;align-items:flex-start;justify-content:space-between;flex-wrap:wrap;gap:var(--sp-2) var(--sp-3);min-width:0}
+.laya-hub-mc-head-copy{display:flex;align-items:flex-start;gap:var(--sp-3);min-width:0;flex:1 1 280px}
+.laya-hub-mc-head-copy h3{margin:0;color:var(--t-text-strong);font-size:var(--fs-lead);font-weight:650}
+.laya-hub-mc-head-copy p{margin:var(--sp-1) 0 0;color:var(--t-text-faint);font-size:var(--fs-tiny);line-height:1.55}
+.laya-hub-mc-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--sp-2);min-width:0}
+.laya-hub-mc-item{display:grid;gap:var(--sp-1);align-content:start;min-width:0;padding:var(--sp-3);border:1px solid var(--t-line);border-radius:var(--r-sm);background:var(--t-surface-soft)}
+.laya-hub-mc-item-top{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:var(--sp-1) var(--sp-2)}
+.laya-hub-mc-item-top strong{color:var(--t-text-strong);font-size:var(--fs-tiny);font-weight:650}
+.laya-hub-mc-item small{color:var(--t-text-soft);font-size:var(--fs-micro);line-height:1.5;overflow-wrap:anywhere}
+.laya-hub-mc-item code{color:var(--t-text-faint);font-size:var(--fs-micro);word-break:break-all}
+.laya-hub-mc-empty{margin:0;padding:var(--sp-3);border:1px dashed var(--t-line-firm);border-radius:var(--r-sm);background:var(--t-surface-soft);color:var(--t-text-soft);font-size:var(--fs-tiny);line-height:1.6}
+.laya-hub-mc-foot{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:var(--sp-2);padding-top:var(--sp-1);color:var(--t-text-faint);font-size:var(--fs-micro)}
 
 .laya-hub-seg{display:inline-flex;flex-wrap:wrap;gap:var(--sp-1);padding:var(--sp-1);border:1px solid var(--t-line);border-radius:var(--r-sm);background:var(--t-surface)}
 .laya-hub-seg-btn{appearance:none;border:1px solid transparent;border-radius:var(--r-xs);padding:var(--sp-1) var(--sp-2);background:transparent;color:var(--t-text-soft);font:inherit;font-size:var(--fs-micro);font-weight:550;white-space:nowrap;cursor:pointer;transition:background var(--dur-fast) ease,color var(--dur-fast) ease,border-color var(--dur-fast) ease}
@@ -218,8 +258,8 @@ details[open]>.laya-hub-advanced-summary .laya-hub-chevron{transform:rotate(180d
 .laya-hub-dim-copy small{color:var(--t-text-faint);font-size:var(--fs-micro);line-height:1.45;overflow-wrap:anywhere}
 .laya-hub-dim-check{flex:none;width:18px;height:18px;margin:0;accent-color:var(--t-accent);cursor:pointer}
 
-/* 底部吸底未保存变更条：毛玻璃浮层 + 自动避让 3D 小屋画中画与收起头像浮标 */
-.laya-hub-dirty-bar{position:sticky;bottom:var(--sp-3);z-index:14;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:var(--sp-3);padding:var(--sp-3) var(--sp-4);border:1px solid color-mix(in srgb,var(--t-accent) 44%,var(--t-line-firm));border-radius:var(--r-md);background:color-mix(in srgb,var(--t-surface-raised) 90%,transparent);backdrop-filter:blur(12px);box-shadow:var(--t-shadow-lift);font-size:var(--fs-tiny);color:var(--t-text-soft)}
+/* 底部吸底未保存变更条：z-index 20 高于体素小屋浮窗(15) + 自动避让 3D 小屋画中画与收起头像浮标 */
+.laya-hub-dirty-bar{position:sticky;bottom:var(--sp-3);z-index:20;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:var(--sp-3);padding:var(--sp-3) var(--sp-4);border:1px solid color-mix(in srgb,var(--t-accent) 44%,var(--t-line-firm));border-radius:var(--r-md);background:color-mix(in srgb,var(--t-surface-raised) 92%,transparent);backdrop-filter:blur(12px);box-shadow:var(--t-shadow-lift);font-size:var(--fs-tiny);color:var(--t-text-soft)}
 .laya-hub-dirty-bar strong{color:var(--t-accent-ink);font-variant-numeric:tabular-nums}
 .laya-hub-dirty-actions{display:flex;align-items:center;gap:var(--sp-2)}
 
@@ -325,7 +365,7 @@ details[open]>.laya-hub-advanced-summary .laya-hub-chevron{transform:rotate(180d
   .laya-hub-hero-actions .button{min-height:44px}
   .laya-hub-seg-btn{min-height:44px}
   .laya-hub-origin-link{min-height:44px;padding:var(--sp-1) var(--sp-2)}
-  .laya-hub-parent-warn,.laya-hub-auto-jump{min-height:44px;padding:var(--sp-1) var(--sp-2)}
+  .laya-hub-parent-warn,.laya-hub-auto-jump,.laya-hub-shadow-reset,.laya-hub-subtoggle{min-height:44px;padding:var(--sp-1) var(--sp-2)}
   .laya-hub-jump-btn{min-height:44px;padding:var(--sp-1) var(--sp-3)}
   .laya-hub-advanced-summary,.laya-hub-bundle-summary,.laya-hub-dim-tile{min-height:44px}
   .laya-hub-dirty-actions .button{min-height:44px}
@@ -334,10 +374,10 @@ details[open]>.laya-hub-advanced-summary .laya-hub-chevron{transform:rotate(180d
   #homeShell[data-away="true"] .laya-hub-dirty-bar{bottom:calc(var(--shell-pip-avoid-h, 0px) + env(safe-area-inset-bottom, 0px) + var(--sp-2))}
 }
 @media (max-width:680px){
-  .laya-hub-hero,.laya-hub-group,.laya-hub-modal-card{padding:var(--sp-3)}
+  .laya-hub-hero,.laya-hub-group,.laya-hub-mc-card,.laya-hub-modal-card{padding:var(--sp-3)}
   .laya-hub-advanced-summary,.laya-hub-advanced-body{padding:var(--sp-3)}
   .laya-hub-drawer-head,.laya-hub-drawer-body{padding:var(--sp-3)}
-  .laya-hub-auto-grid,.laya-hub-bundle-grid,.laya-hub-dim-grid,.laya-sandbox-compare-grid{grid-template-columns:minmax(0,1fr)}
+  .laya-hub-auto-grid,.laya-hub-bundle-grid,.laya-hub-dim-grid,.laya-hub-mc-grid,.laya-sandbox-compare-grid{grid-template-columns:minmax(0,1fr)}
   .laya-hub-row,.laya-hub-adv-item{align-items:stretch}
   .laya-hub-row-control,.laya-hub-adv-control,.laya-hub-adv-slider-wrap{width:100%}
   .laya-hub-adv-range{flex:1 1 120px}
@@ -351,7 +391,7 @@ details[open]>.laya-hub-advanced-summary .laya-hub-chevron{transform:rotate(180d
 }
 @media (prefers-reduced-motion:reduce){
   .laya-hub-modal-backdrop,.laya-hub-drawer-backdrop,.laya-hub-drawer{animation:none}
-  .laya-hub-preset,.laya-hub-row,.laya-hub-seg-btn,.laya-sandbox-chip,.laya-hub-chevron,.laya-hub-adv-item,.laya-hub-dim-tile{transition:none}
+  .laya-hub-preset,.laya-hub-row,.laya-hub-seg-btn,.laya-sandbox-chip,.laya-hub-chevron,.laya-hub-adv-item,.laya-hub-dim-tile,.laya-hub-shadow-reset,.laya-hub-subtoggle{transition:none}
 }
 :root:is([data-motion="low"],[data-motion="off"]) .laya-hub-modal-backdrop,
 :root:is([data-motion="low"],[data-motion="off"]) .laya-hub-drawer-backdrop,

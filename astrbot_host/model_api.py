@@ -73,6 +73,7 @@ from .service_balance import configured_balance_port, display_amount
 from .token_sources import read_token_sources
 from .host_token_usage import read_astrbot_token_usage
 from .laya_client import astrbot_decision_catalog
+from .laya_manifest import decorate_laya_payload
 from .stale_model_service import replace_stale_provider, scan_stale_providers
 from .voice import _read_audio
 from .fish_audio import MODEL_OPTIONS as FISH_AUDIO_MODEL_OPTIONS
@@ -2189,7 +2190,7 @@ class ModelWebAPI:
             def _load(*_args):
                 payload = self._laya_service().status()
                 payload.setdefault("astrbot_decision", astrbot_decision_catalog(getattr(self.controller, "context", None)))
-                return payload
+                return decorate_laya_payload(payload, astrbot_context=getattr(self.controller, "context", None))
 
             payload = await self._run_authorized_read(_load)
             return self._response(Outcome.success(payload))
@@ -2210,7 +2211,7 @@ class ModelWebAPI:
                 service.save(data["revision"], data["changes"])
                 payload = service.status()
                 payload.setdefault("astrbot_decision", astrbot_decision_catalog(getattr(self.controller, "context", None)))
-                return payload
+                return decorate_laya_payload(payload, astrbot_context=getattr(self.controller, "context", None))
 
             payload = await self._run_authorized_read(_save)
             invalidate_perception_cache(self.controller, "model")
@@ -2325,6 +2326,7 @@ class ModelWebAPI:
                     compare_bundle=compare_bundle,
                     client_factory=LayaDecisionClient,
                     astrbot_context=getattr(self.controller, "context", None),
+                    plugin_config=getattr(self.controller, "config", None),
                 )
             return self._response(Outcome.success(result))
         except TaskError as error:
