@@ -2588,6 +2588,106 @@ class CepV1ResilienceFixesTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0.05)
         self.assertEqual(cancelled_count, 20)
 
+    def test_v760_cep_capability_contract_preserved_and_readonly_snapshot_enriched(self):
+        from companion_v2.role_work.state.snapshot_projection import (
+            _normalize_weather_entry,
+            _project_calendar_occurrence,
+            project_role_state,
+            read_timezone_policy_projection,
+        )
+
+        _controller, _host_ctx, api = _make_stub_controller()
+        caps = api.capabilities()
+        self.assertEqual(caps["cep_protocol_version"], CEP_PROTOCOL_VERSION)
+        # Released v7.6.0 CEP v1 capability list remains strictly intact (no unauthenticated write primitives)
+        self.assertEqual(
+            caps["cep_primitives"],
+            [
+                "context_providers",
+                "event_bus",
+                "gateway_extensions",
+                "ui_cards",
+                "mobile_game_providers",
+                "media_resolvers",
+                "mobile_actions",
+                "mobile_extension_catalog",
+                "mobile_event_push",
+            ],
+        )
+
+        # Enriched read-only role state projection
+        projected_state = project_role_state({
+            "revision": 3,
+            "updated_at": "2026-12-11T08:00:00Z",
+            "values": {
+                "location": "窗边书桌",
+                "room_category": "study",
+                "outing_kind": "indoor",
+                "energy": 82,
+            },
+        })
+        self.assertIsNotNone(projected_state)
+        self.assertEqual(projected_state["room_category"], "study")
+        self.assertEqual(projected_state["outing_kind"], "indoor")
+
+        # Enriched read-only calendar occurrence projection
+        now = datetime(2026, 12, 11, 9, 30, tzinfo=timezone.utc)
+        occ = _project_calendar_occurrence(
+            {
+                "id": "cal-1",
+                "title": "散步买咖啡",
+                "start": "2026-12-11T09:00:00Z",
+                "end": "2026-12-11T10:00:00Z",
+                "planning": {
+                    "activity_kind": "walk",
+                    "room_category": "outdoor",
+                    "outing_kind": "errand",
+                    "location": "街角咖啡店",
+                },
+            },
+            observed_at=now,
+        )
+        self.assertIsNotNone(occ)
+        _, _, cal_doc = occ
+        self.assertEqual(cal_doc["activity_kind"], "walk")
+        self.assertEqual(cal_doc["room_category"], "outdoor")
+        self.assertEqual(cal_doc["outing_kind"], "errand")
+        self.assertEqual(cal_doc["location"], "街角咖啡店")
+
+        # Enriched weather entry with WMO code + canonical English condition group
+        weather_pair = _normalize_weather_entry(
+            provider="open_meteo",
+            condition="小雨",
+            temperature_c=14.2,
+            humidity_pct=78,
+            wind_kph=9.5,
+            observed_at="2026-12-11T09:00:00Z",
+            location_name="上海",
+            weather_code=61,
+        )
+        self.assertIsNotNone(weather_pair)
+        _, weather_doc = weather_pair
+        self.assertEqual(weather_doc["weather_code"], 61)
+        self.assertEqual(weather_doc["code"], "rain")
+
+        # Dual-key timezone policy projection
+        stub_ctx = NS(
+            scope=NS(installation_id="inst-1", kind=ScopeKind.PRIVATE, native_scope_id="u-1", bot_id="b-1"),
+            role_binding=NS(role=NS(subject_id="role-1")),
+        )
+        tz_doc = read_timezone_policy_projection(None, None, stub_ctx)
+        self.assertIsNotNone(tz_doc)
+        self.assertEqual(tz_doc["effective_role_timezone"], "Asia/Shanghai")
+        self.assertEqual(tz_doc["effective_timezone"], "Asia/Shanghai")
+        self.assertIn(tz_doc["timezone_mode"], ("follow_user", "fixed"))
+        self.assertEqual(tz_doc["mode"], tz_doc["timezone_mode"])
+
+        # Empty/terminated snapshot includes timezone_policy key cleanly
+        _controller._terminated = True
+        empty_snap = api.get_companion_snapshot()
+        self.assertIn("timezone_policy", empty_snap)
+        self.assertIsNone(empty_snap["timezone_policy"])
+
 
 if __name__ == "__main__":
     unittest.main()

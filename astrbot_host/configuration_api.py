@@ -204,7 +204,7 @@ class ConfigurationWebAPI:
             result = await asyncio.to_thread(_execute_phone_task)
             return outcome_response(Outcome.success(result))
         except (TaskError, ConfigurationError) as error:
-            return outcome_response(Outcome.failed(error.code, str(error)))
+            return outcome_response(Outcome.failed(error.code, str(error), details=getattr(error, "details", None)))
         except (ValueError, TypeError, KeyError, UnicodeError, RecursionError):
             return outcome_response(Outcome.failed("phone_task_request_invalid", "invalid UTF-8 phone task request"))
 
@@ -301,7 +301,7 @@ class ConfigurationWebAPI:
                 payload = await asyncio.to_thread(run_behavior_command)
                 return outcome_response(Outcome.success(payload))
         except (TaskError, ConfigurationError) as error:
-            return outcome_response(Outcome.failed(error.code, str(error)))
+            return outcome_response(Outcome.failed(error.code, str(error), details=getattr(error, "details", None)))
         except StorageOpenError:
             return outcome_response(Outcome.failed("configuration_storage_unavailable", "the configuration store is not available"))
         except (ValueError, TypeError, KeyError, UnicodeError):
@@ -381,7 +381,7 @@ class ConfigurationWebAPI:
             payload = await asyncio.to_thread(read_live)
             return outcome_response(Outcome.success(payload))
         except (TaskError, ConfigurationError) as error:
-            return outcome_response(Outcome.failed(error.code, str(error)))
+            return outcome_response(Outcome.failed(error.code, str(error), details=getattr(error, "details", None)))
         except StorageOpenError:
             return outcome_response(Outcome.failed(
                 "configuration_storage_unavailable", "the configuration store is not available"))
@@ -530,7 +530,7 @@ class ConfigurationWebAPI:
                     raise TaskError("configuration_payload_too_large",
                                     "configuration request exceeds 96 KB limit")
                 data = _document(raw, expected={"section", "operation_key", "edit_token", "changes"},
-                                 optional=("reset", "target_id", "role_id"))
+                                 optional=("reset", "target_id", "role_id", "allow_partial"))
                 if data["section"] != "role_profile" and len(raw) > 32768:
                     raise TaskError("configuration_payload_too_large",
                                     "configuration request exceeds 32 KB limit")
@@ -541,6 +541,7 @@ class ConfigurationWebAPI:
                         or len(data["operation_key"]) > 128 or type(data["edit_token"]) is not str
                         or len(data["edit_token"]) != 64 or type(data["changes"]) is not dict
                         or (not data["changes"] and not reset)
+                        or ("allow_partial" in data and type(data["allow_partial"]) is not bool)
                         or type(reset) is not list or any(type(name) is not str for name in reset)
                         or len(set(reset)) != len(reset)):
                     raise ValueError("provide a stable operation key, edit token and explicit changes")
@@ -589,6 +590,8 @@ class ConfigurationWebAPI:
                     body = {key: data[key] for key in ("operation_key", "edit_token", "changes")}
                     if reset:
                         body["reset_to_inherit"] = reset
+                    if "allow_partial" in data:
+                        body["allow_partial"] = data["allow_partial"]
                     if self.setup_context is not None:
                         saved = editor.configure(operator, body,
                             allow_unstarted=setup_session_allows_unstarted(controller, session))
@@ -636,7 +639,7 @@ class ConfigurationWebAPI:
                                    data["section"], elapsed_ms)
             return outcome_response(result)
         except (TaskError, ConfigurationError) as error:
-            return outcome_response(Outcome.failed(error.code, str(error)))
+            return outcome_response(Outcome.failed(error.code, str(error), details=getattr(error, "details", None)))
         except StorageOpenError:
             # 写入改到工作线程后，插件可能在两次取用之间完成重载并关掉运行时。
             # 这时给一个可重试的明确结果，而不是让异常冒成 500。
@@ -905,7 +908,7 @@ class ConfigurationWebAPI:
             invalidate_perception_cache(self.controller)
             return outcome_response(result)
         except (TaskError, ConfigurationError) as error:
-            return outcome_response(Outcome.failed(error.code, str(error)))
+            return outcome_response(Outcome.failed(error.code, str(error), details=getattr(error, "details", None)))
         except StorageOpenError:
             return outcome_response(Outcome.failed(
                 "configuration_storage_unavailable", "the configuration store is not available"))
@@ -1064,7 +1067,7 @@ class ConfigurationWebAPI:
             invalidate_perception_cache(self.controller)
             return outcome_response(result)
         except (TaskError, ConfigurationError) as error:
-            return outcome_response(Outcome.failed(error.code, str(error)))
+            return outcome_response(Outcome.failed(error.code, str(error), details=getattr(error, "details", None)))
         except StorageOpenError:
             return outcome_response(Outcome.failed(
                 "configuration_storage_unavailable", "the configuration store is not available"))
@@ -1102,7 +1105,7 @@ class ConfigurationWebAPI:
             invalidate_perception_cache(self.controller)
             return outcome_response(result)
         except (TaskError, ConfigurationError) as error:
-            return outcome_response(Outcome.failed(error.code, str(error)))
+            return outcome_response(Outcome.failed(error.code, str(error), details=getattr(error, "details", None)))
         except StorageOpenError:
             return outcome_response(Outcome.failed(
                 "configuration_storage_unavailable", "the configuration store is not available"))

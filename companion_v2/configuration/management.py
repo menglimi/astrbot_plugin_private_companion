@@ -8,6 +8,8 @@ adding a second save mechanism: every write goes through
 idempotency rules as the rest of the cottage.
 """
 
+from contextlib import ExitStack
+import json
 import re
 from dataclasses import asdict
 
@@ -245,23 +247,38 @@ class GroupEditor:
                     "fields": self._field_contract(),
                     **self._extra_status(operator, snapshot)}
 
+    def _partition_partial_changes(self, current_values, changes):
+        return None
+
+    def _supports_partial_changes(self) -> bool:
+        return type(self)._partition_partial_changes is not GroupEditor._partition_partial_changes
+
     @outcome
     def configure(self, operator, data, *, allow_unstarted=False):
         if (type(data) is not dict or not {"operation_key", "edit_token", "changes"} <= set(data)
-                or set(data) - {"operation_key", "edit_token", "changes", "reset_to_inherit"}
+                or set(data) - {"operation_key", "edit_token", "changes", "reset_to_inherit", "allow_partial"}
                 or type(data["operation_key"]) is not str or not data["operation_key"].strip()
                 or len(data["operation_key"]) > 128 or type(data["edit_token"]) is not str
                 or len(data["edit_token"]) != 64 or type(data["changes"]) is not dict
                 or (not data["changes"] and not data.get("reset_to_inherit"))
                 or ("reset_to_inherit" in data and (type(data["reset_to_inherit"]) is not list
                     or any(type(name) is not str for name in data["reset_to_inherit"])))
+                or ("allow_partial" in data and type(data["allow_partial"]) is not bool)
                 or any(type(key) is not str for key in data["changes"])):
             raise TaskError(self._code("configuration_invalid"), "provide explicit setting changes and an edit token")
         resets = data.get("reset_to_inherit", [])
         if (set(data["changes"]).union(resets) - self.short_names
                 or set(data["changes"]).intersection(resets) or len(set(resets)) != len(resets)):
             raise TaskError(self._code("configuration_invalid"), "unknown setting for this group")
-        with self.runtime.transaction():
+        partial_errors = []
+        effective_changes = dict(data["changes"])
+        allow_partial = data.get("allow_partial", True)
+        supports_partial = self._supports_partial_changes()
+        config_store = getattr(self.app.configuration, "store", self.runtime)
+        with ExitStack() as stack:
+            stack.enter_context(self.runtime.transaction())
+            if config_store is not self.runtime:
+                stack.enter_context(config_store.transaction())
             target = self._authorize(operator, "configuration.write")
             # The first-run wizard saves settings on the current, assembled host
             # before starting any task workers. Its API holds the lifecycle lock.
@@ -269,18 +286,115 @@ class GroupEditor:
                 require(self.app.tasks.check_generation())
             op_id = (self.operation_prefix or f"{self.group}-config:") + digest(
                 [operator.subject, target.key, data["operation_key"]])
-            try:
-                receipt = require(self.app.configuration.patch(operator, target=target, group_id=self.group,
-                    operation=OperationRef(op_id, self.owner, target.authorization_scope,
-                                           VersionRef(op_id, 1), op_id),
-                    expected_edit_token=data["edit_token"],
-                    changes={self.group + "." + name: value for name, value in data["changes"].items()},
-                    reset_to_inherit=tuple(self.group + "." + name for name in resets),
-                    observed_at=self.app.now()))
-            except ConfigurationError as error:
-                raise TaskError(error.code, str(error)) from error
-            result = {"replayed": receipt.replayed, "operation_id": op_id}
-            self._after_configure(operator, data, result)
+            raw_request_fp = ""
+            replayed_partial_result = None
+            existing_op = None
+            if supports_partial:
+                raw_request_fp = fingerprint({
+                    "target": target.document(),
+                    "group": self.group,
+                    "schema": self.app.configuration.registry.fingerprint,
+                    "actor": [
+                        operator.principal.host_id,
+                        operator.principal.platform,
+                        operator.principal.native_account_id,
+                        operator.binding_id,
+                        operator.binding_revision,
+                    ],
+                    "requested_changes": data["changes"],
+                    "reset": sorted(resets),
+                    "expected": data["edit_token"],
+                    "allow_partial": allow_partial,
+                })
+                existing_op = self.app.configuration.operations.get(op_id)
+                if existing_op.is_success:
+                    row = config_store.read_one(
+                        "SELECT result_json FROM configuration_changes WHERE operation_id = ?",
+                        (op_id,),
+                    )
+                    if row is not None:
+                        try:
+                            stored_doc = json.loads(row["result_json"])
+                        except (TypeError, ValueError):
+                            stored_doc = None
+                        stored_meta = stored_doc.get("partial_meta") if isinstance(stored_doc, dict) else None
+                        if isinstance(stored_meta, dict):
+                            if stored_meta.get("request_fingerprint") != raw_request_fp:
+                                raise TaskError(
+                                    "idempotency_key_conflict",
+                                    "operation key was already used with different configuration changes",
+                                )
+                            replayed_partial_result = {
+                                "replayed": True,
+                                "operation_id": op_id,
+                                "partial": True,
+                                "saved_fields": list(stored_meta.get("saved_fields") or ()),
+                                "skipped_fields": list(stored_meta.get("skipped_fields") or ()),
+                                "field_errors": list(stored_meta.get("field_errors") or ()),
+                            }
+            if replayed_partial_result is not None:
+                result = replayed_partial_result
+                self._after_configure(operator, data, result)
+            else:
+                if supports_partial and not (existing_op is not None and existing_op.is_success):
+                    # Verify optimistic lock edit_token BEFORE partial partitioning so
+                    # stale tokens always fail with configuration_revision_conflict and
+                    # never partition or leak validation errors against a drifted snapshot.
+                    current_snap = require(self.app.configuration.read(
+                        operator, target=target, group_id=self.group, observed_at=self.app.now()))
+                    if current_snap.edit_token != data["edit_token"]:
+                        raise TaskError(
+                            "configuration_revision_conflict",
+                            "configuration, inheritance, binding, or policy changed",
+                        )
+                    if allow_partial and effective_changes:
+                        prefix = self.group + "."
+                        current_values = {
+                            field_id.removeprefix(prefix): item.value
+                            for field_id, item in current_snap.fields.items()
+                        }
+                        partitioned = self._partition_partial_changes(current_values, effective_changes)
+                        if partitioned is not None:
+                            valid_changes, field_errors = partitioned
+                            if field_errors:
+                                if not valid_changes and not resets:
+                                    raise TaskError(
+                                        self._code("configuration_invalid"),
+                                        field_errors[0]["message"],
+                                        details={"field_errors": field_errors},
+                                    )
+                                effective_changes = valid_changes
+                                partial_errors = field_errors
+                result_extra = None
+                if partial_errors:
+                    result_extra = {
+                        "partial_meta": {
+                            "request_fingerprint": raw_request_fp,
+                            "saved_fields": sorted(effective_changes),
+                            "skipped_fields": [item["field"] for item in partial_errors],
+                            "field_errors": partial_errors,
+                        },
+                    }
+                try:
+                    receipt = require(self.app.configuration.patch(operator, target=target, group_id=self.group,
+                        operation=OperationRef(op_id, self.owner, target.authorization_scope,
+                                               VersionRef(op_id, 1), op_id),
+                        expected_edit_token=data["edit_token"],
+                        changes={self.group + "." + name: value for name, value in effective_changes.items()},
+                        reset_to_inherit=tuple(self.group + "." + name for name in resets),
+                        observed_at=self.app.now(),
+                        result_extra=result_extra))
+                except ConfigurationError as error:
+                    raise TaskError(error.code, str(error), details=getattr(error, "details", None)) from error
+                result = {"replayed": receipt.replayed, "operation_id": op_id}
+                if partial_errors:
+                    result.update({
+                        "partial": True,
+                        "saved_fields": sorted(effective_changes),
+                        "skipped_fields": [item["field"] for item in partial_errors],
+                        "field_errors": partial_errors,
+                    })
+                self._after_configure(operator, data, result)
         # Mint the next token after the write transaction has committed, so the
         # editor does not pay for a second full section projection and the write
         # lock is released first.  A failed token read is a slow-path fallback,
@@ -877,6 +991,10 @@ class RoleProfileManagement(GroupEditor):
             contract[name]["maximum_chars"] = maximum
         return contract
 
+    def _partition_partial_changes(self, current_values, changes):
+        from companion_v2.role_profile.configuration import partition_profile_changes
+        return partition_profile_changes(current_values, changes)
+
 
 class SystemPromptManagement(GroupEditor):
     """Fixed system prompt blocks, editable per role with restore-to-default."""
@@ -993,6 +1111,10 @@ class RelationshipProfileManagement(GroupEditor):
         for name, maximum in RELATIONSHIP_PROFILE_FIELD_LIMITS.items():
             contract[name]["maximum_chars"] = maximum
         return contract
+
+    def _partition_partial_changes(self, current_values, changes):
+        from companion_v2.relationships.profile import partition_profile_changes
+        return partition_profile_changes(current_values, changes)
 
 
 class DiaryAndRestManagement(GroupEditor):

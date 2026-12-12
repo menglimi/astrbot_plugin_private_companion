@@ -235,6 +235,8 @@ def project_role_state(
     busy = _clean_text(raw_values.get("busy"), limit=256)
     health = _clean_text(raw_values.get("health"), limit=256)
     hunger = _clean_text(raw_values.get("hunger"), limit=256)
+    room_category = _clean_text(raw_values.get("room_category"), limit=64)
+    outing_kind = _clean_text(raw_values.get("outing_kind"), limit=64)
 
     raw_energy = raw_values.get("energy")
     if isinstance(raw_energy, bool) or not isinstance(raw_energy, (int, float)):
@@ -252,7 +254,8 @@ def project_role_state(
         mood_summary = _clean_text(mood_doc.get("mood_summary"), limit=256)
 
     has_any_value = any(
-        val is not None for val in (location, busy, energy, health, hunger, mood_summary)
+        val is not None
+        for val in (location, busy, energy, health, hunger, mood_summary, room_category, outing_kind)
     )
     if revision <= 0 and not has_any_value:
         return None
@@ -261,6 +264,8 @@ def project_role_state(
         "revision": revision,
         "updated_at": updated_at,
         "location": location,
+        "room_category": room_category,
+        "outing_kind": outing_kind,
         "busy": busy,
         "energy": energy,
         "health": health,
@@ -350,6 +355,11 @@ def _project_calendar_occurrence(
     if not title:
         return None
     duration_minutes = max(1, int(round((end_dt - start_dt).total_seconds() / 60.0)))
+    planning_meta = item.get("planning") if isinstance(item.get("planning"), Mapping) else {}
+    activity_kind = _clean_text(item.get("activity_kind") or planning_meta.get("activity_kind"), limit=64)
+    room_category = _clean_text(item.get("room_category") or planning_meta.get("room_category"), limit=64)
+    outing_kind = _clean_text(item.get("outing_kind") or planning_meta.get("outing_kind"), limit=64)
+    location = _clean_text(item.get("location") or planning_meta.get("location"), limit=160)
     projected = {
         "id": str(item.get("id") or "").strip()[:160],
         "title": title,
@@ -360,8 +370,60 @@ def _project_calendar_occurrence(
         "presence": _clean_str(item.get("presence"), limit=32),
         "interruptibility": _normalize_interruptibility(item),
         "status": _occurrence_status(start_dt, end_dt, observed_at),
+        "activity_kind": activity_kind,
+        "room_category": room_category,
+        "outing_kind": outing_kind,
+        "location": location,
     }
     return start_dt, end_dt, projected
+
+
+def read_timezone_policy_projection(
+    application: Any,
+    runtime: Any,
+    context: Any,
+) -> dict[str, Any] | None:
+    """Project role timezone policy with dual keys for downstream extensions.
+
+    Emits both ``effective_role_timezone`` / ``effective_timezone`` and
+    ``timezone_mode`` / ``mode`` so consumers reading either naming convention
+    always obtain the authoritative timezone without fallback probes.
+    """
+    if context is None:
+        return None
+    planning_tz = "Asia/Shanghai"
+    role_state_svc = getattr(application, "role_state", None) if application is not None else None
+    if role_state_svc is not None and callable(getattr(role_state_svc, "settings", None)):
+        try:
+            raw_settings = role_state_svc.settings(context)[0]
+            if isinstance(raw_settings, Mapping):
+                from companion_v2.agenda.planning_config import resolve_planning_timezone
+                planning_tz = resolve_planning_timezone(raw_settings) or planning_tz
+        except Exception:
+            pass
+    try:
+        from companion_v2.role_work.life.timezone_policy import resolve_role_timezone_policy
+        policy = resolve_role_timezone_policy(runtime, context, planning_timezone=planning_tz)
+        doc = dict(policy.document())
+        eff = str(doc.get("effective_role_timezone") or planning_tz).strip() or "Asia/Shanghai"
+        mode = str(doc.get("timezone_mode") or "fixed").strip() or "fixed"
+        doc["effective_role_timezone"] = eff
+        doc["effective_timezone"] = eff
+        doc["timezone_mode"] = mode
+        doc["mode"] = mode
+        return doc
+    except Exception:
+        pass
+    eff = str(planning_tz or "Asia/Shanghai").strip() or "Asia/Shanghai"
+    return {
+        "timezone_mode": "fixed",
+        "mode": "fixed",
+        "role_timezone": eff,
+        "user_timezone": None,
+        "effective_role_timezone": eff,
+        "effective_timezone": eff,
+        "following_user": False,
+    }
 
 
 def _fallback_calendar_occurrences(
@@ -534,6 +596,8 @@ def _normalize_weather_entry(
     wind_kph: Any,
     observed_at: Any,
     location_name: Any,
+    weather_code: Any = None,
+    code: Any = None,
 ) -> tuple[datetime, dict[str, Any]] | None:
     obs_dt = _parse_iso_utc(observed_at)
     temp = _finite_float(temperature_c)
@@ -544,7 +608,20 @@ def _normalize_weather_entry(
     humidity = _finite_float(humidity_pct)
     wind = _finite_float(wind_kph)
     loc_name = _clean_text(location_name, limit=64)
-    return obs_dt, {
+    wmo_code: int | None = None
+    canonical_code = _clean_text(code, limit=32)
+    try:
+        from companion_v2.foundation.weather_codes import (
+            normalize_wmo_weather_code,
+            wmo_condition_group,
+        )
+        wmo_code = normalize_wmo_weather_code(weather_code)
+        if wmo_code is not None and not canonical_code:
+            canonical_code = wmo_condition_group(wmo_code)
+    except Exception:
+        if isinstance(weather_code, int) and not isinstance(weather_code, bool) and 0 <= weather_code <= 99:
+            wmo_code = weather_code
+    entry: dict[str, Any] = {
         "provider": prov,
         "condition": cond,
         "temperature_c": temp,
@@ -552,7 +629,10 @@ def _normalize_weather_entry(
         "wind_kph": round(wind, 1) if wind is not None else None,
         "observed_at": stamp(obs_dt),
         "location_name": loc_name,
+        "weather_code": wmo_code,
+        "code": canonical_code,
     }
+    return obs_dt, entry
 
 
 def read_local_weather_projection(
@@ -609,6 +689,8 @@ def read_local_weather_projection(
                 wind_kph=getattr(snapshot, "wind_kph", None),
                 observed_at=getattr(snapshot, "observed_at", None),
                 location_name=getattr(snapshot, "location", None) or getattr(loc_key, "name", None),
+                weather_code=getattr(snapshot, "weather_code", None),
+                code=getattr(snapshot, "condition_group", None) or getattr(snapshot, "code", None),
             )
             if normalized is not None:
                 candidates.append(normalized)
@@ -629,6 +711,8 @@ def read_local_weather_projection(
                     wind_kph=material.get("wind_kph"),
                     observed_at=material.get("observed_at"),
                     location_name=mat_loc or expected_name,
+                    weather_code=material.get("weather_code"),
+                    code=material.get("code") or material.get("condition_group"),
                 )
                 if normalized is not None:
                     candidates.append(normalized)
@@ -660,6 +744,8 @@ def read_local_weather_projection(
                             wind_kph=sample.get("wind_kph"),
                             observed_at=sample.get("observed_at") or row["observed_at"],
                             location_name=sample_loc or expected_name,
+                            weather_code=sample.get("weather_code"),
+                            code=sample.get("code") or sample.get("condition_group"),
                         )
                         if normalized is not None:
                             candidates.append(normalized)

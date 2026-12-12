@@ -21,7 +21,11 @@ from companion_v2.agenda.background import AgendaBackground, AgendaDispatchPolic
 from companion_v2.agenda.service import AgendaService
 from companion_v2.agenda.calendar import CalendarService
 from companion_v2.agenda.planning import CalendarPlanning
-from companion_v2.role_work.soul_profile import PersonaSoulProfileStore
+from companion_v2.role_work.soul_profile import (
+    PersonaSoulProfileStore,
+    SoulConfigurationOwner,
+    soul_configuration_fields,
+)
 from companion_v2.role_work.state.configuration import (
     StateConfigurationOwner, configuration_fields as state_configuration_fields, migrate_presence_to_role,
 )
@@ -330,6 +334,7 @@ class CompanionApplication:
                                  *skill_configuration_fields(), *role_profile_configuration_fields(),
                                  *relationship_profile_configuration_fields(),
                                  *state_configuration_fields(),
+                                 *soul_configuration_fields(),
             *reply_configuration_fields(segmentation, streaming, policy.part_gap_seconds, voice_policy),
             *perception_configuration_fields(), *person_configuration_fields(),
             *person_learning_configuration_fields(),
@@ -360,6 +365,7 @@ class CompanionApplication:
                 SkillConfigurationOwner(runtime), RoleProfileConfigurationOwner(runtime),
                 RelationshipProfileConfigurationOwner(runtime),
                 StateConfigurationOwner(runtime),
+                    SoulConfigurationOwner(runtime),
                     LifeConfigurationOwner(runtime),
                     ReplyConfigurationOwner(runtime, voice_policy, group_debounce=group_debounce),
                     PerceptionConfigurationOwner(runtime), ImageQuotaConfigurationOwner(runtime),

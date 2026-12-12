@@ -17,26 +17,38 @@ Security & concurrency invariants:
 from __future__ import annotations
 
 import asyncio
+from contextlib import ExitStack
+from dataclasses import replace
 import json
 import logging
 from typing import Any
 
 from astrbot.api.web import request
 from companion_v2.configuration.models import ConfigurationError
-from companion_v2.execution.models import TaskError
+from companion_v2.execution.models import TaskError, digest, require
 from companion_v2.foundation.outcome import Outcome
-from companion_v2.foundation.refs import ScopeKind
+from companion_v2.foundation.refs import OperationRef, ScopeKind, VersionRef
 from companion_v2.role_work.soul_presets import SoulPresetService
 from companion_v2.role_work.soul_profile import (
     DEFAULT_ALLOWANCE_METAPHORS,
+    SOUL_CONFIG_GROUP,
+    SOUL_CONFIG_OWNER,
+    SOUL_PROFILE_ENABLED_FIELD,
     TRAIT_FIELDS,
     VALID_WORLDVIEW_ERAS,
     WORLDVIEW_ERA_LABELS,
     PersonaSoulProfileStore,
     adaptation_for_worldview_era,
     build_soul_extraction_prompt,
+    extract_soul_profile_async,
+    persona_text_hash,
+    read_soul_profile_config_state,
+    soul_config_target,
     soul_owner_key,
+    soul_profile_edit_token,
 )
+from companion_v2.storage.models import OperationState
+from companion_v2.storage.repositories import OperationRepository
 
 from .backup_api import MAX_REQUEST_BYTES
 from .bootstrap_provider import supported_text_provider, text_provider_predicate
@@ -437,11 +449,15 @@ class SoulWebAPI:
         *,
         revision: int,
         edit_token: str,
+        profile_enabled: bool = False,
         refreshed: bool | None = None,
         needs_refresh: bool | None = None,
+        replayed: bool | None = None,
     ) -> dict[str, Any]:
         payload = {
             "profile": profile.to_dict(),
+            "profile_enabled": bool(profile_enabled),
+            "profile_enabled_field": SOUL_PROFILE_ENABLED_FIELD,
             "revision": int(revision),
             "edit_token": str(edit_token),
             "style": profile.proactive_style(),
@@ -467,7 +483,73 @@ class SoulWebAPI:
             payload["refreshed"] = refreshed
         if needs_refresh is not None:
             payload["needs_refresh"] = needs_refresh
+        if replayed is not None:
+            payload["replayed"] = replayed
         return payload
+
+    @staticmethod
+    def _api_edit_token(
+        owner_key: str,
+        profile: Any,
+        revision: int,
+        *,
+        profile_enabled: bool,
+        config_revision: int,
+    ) -> str:
+        persisted_profile = profile if int(revision) > 0 else None
+        return soul_profile_edit_token(
+            owner_key,
+            persisted_profile,
+            int(revision),
+            profile_enabled=bool(profile_enabled),
+            config_revision=int(config_revision),
+        )
+
+    def _write_profile_enabled(
+        self,
+        application: Any,
+        context: Any,
+        operator: Any,
+        enabled: bool,
+        now: Any,
+        *,
+        operation_seed: str = "",
+    ) -> tuple[bool, int]:
+        target = soul_config_target(context)
+        configuration = getattr(application, "configuration", None)
+        if target is None or configuration is None:
+            raise ConfigurationError("soul_profile_config_unavailable", "role.soul configuration is unavailable")
+        preview = require(configuration.preview_changes(
+            operator,
+            target=target,
+            group_id=SOUL_CONFIG_GROUP,
+            changes={SOUL_PROFILE_ENABLED_FIELD: bool(enabled)},
+            observed_at=now,
+        ))
+        current_val = bool(preview.snapshot.values.get(SOUL_PROFILE_ENABLED_FIELD, False))
+        if current_val == bool(enabled):
+            return read_soul_profile_config_state(configuration, context)
+        op_id = (
+            "soul-profile-enabled:"
+            + digest([target.key, str(operation_seed or preview.snapshot.edit_token), bool(enabled)])[:24]
+        )
+        operation = OperationRef(
+            op_id,
+            SOUL_CONFIG_OWNER,
+            target.authorization_scope,
+            VersionRef(digest([SOUL_CONFIG_GROUP, target.key]), 1),
+            op_id,
+        )
+        require(configuration.patch(
+            operator,
+            target=target,
+            group_id=SOUL_CONFIG_GROUP,
+            operation=operation,
+            expected_edit_token=preview.snapshot.edit_token,
+            changes={SOUL_PROFILE_ENABLED_FIELD: bool(enabled)},
+            observed_at=now,
+        ))
+        return read_soul_profile_config_state(configuration, context)
 
     async def get_profile(self):
         from .web_api import outcome_response
@@ -487,13 +569,24 @@ class SoulWebAPI:
                 persona_text = _resolve_persona_text(self.controller, session, context)
                 now = application.now()
                 # Strictly pure read-only: ZERO SQLite writes on GET.
-                profile, revision, edit_token, needs_refresh = store.preview_for_persona(
+                profile, revision, _store_token, needs_refresh = store.preview_for_persona(
                     owner_key, persona_text, role_id=effective_role_id, observed_at=now,
+                )
+                profile_enabled, cfg_rev = read_soul_profile_config_state(
+                    getattr(application, "configuration", None), context,
+                )
+                edit_token = self._api_edit_token(
+                    owner_key,
+                    profile,
+                    revision,
+                    profile_enabled=profile_enabled,
+                    config_revision=cfg_rev,
                 )
                 return self._profile_payload(
                     profile,
                     revision=revision,
                     edit_token=edit_token,
+                    profile_enabled=profile_enabled,
                     needs_refresh=needs_refresh,
                 )
 
@@ -507,15 +600,30 @@ class SoulWebAPI:
     async def update_profile(self):
         from .web_api import outcome_response
         try:
-            await self._authenticate()
+            operator = await self._authenticate()
             raw = await request.body()
             data = _parse_json_body(raw)
             target_id = str(data.pop("target_id", "") or "").strip()
             role_id = str(data.pop("role_id", "") or "").strip()
             expected_edit_token = _require_edit_token(data.pop("edit_token", None))
+            raw_op_key = data.pop("operation_key", None)
+            operation_key = ""
+            if raw_op_key is not None:
+                if type(raw_op_key) is not str or not raw_op_key.strip() or len(raw_op_key) > 128:
+                    raise ValueError("operation_key must be a bounded non-empty string")
+                operation_key = raw_op_key.strip()
+            top_has_enabled = "profile_enabled" in data
+            top_enabled = data.pop("profile_enabled", None) if top_has_enabled else None
             updates = data.get("updates") if isinstance(data.get("updates"), dict) else data
             if not isinstance(updates, dict):
                 raise ValueError("updates must be a JSON object")
+            updates = dict(updates)
+            nested_has_enabled = "profile_enabled" in updates
+            nested_enabled = updates.pop("profile_enabled", None) if nested_has_enabled else None
+            has_enabled_update = top_has_enabled or nested_has_enabled
+            next_enabled = nested_enabled if nested_has_enabled else top_enabled
+            if has_enabled_update and type(next_enabled) is not bool:
+                raise ValueError("profile_enabled must be boolean")
 
             def _write():
                 session, application, context = self._resolve_session_and_context_sync(
@@ -527,15 +635,122 @@ class SoulWebAPI:
                 effective_role_id = str(getattr(role_ref, "subject_id", "") or role_id)
                 persona_text = _resolve_persona_text(self.controller, session, context)
                 now = application.now()
-                profile, revision, edit_token = store.update_manual_checked(
-                    owner_key,
-                    updates,
-                    role_id=effective_role_id,
-                    persona_text=persona_text,
-                    observed_at=now,
-                    expected_edit_token=expected_edit_token,
-                )
-                return self._profile_payload(profile, revision=revision, edit_token=edit_token)
+                configuration = getattr(application, "configuration", None)
+                config_store = getattr(configuration, "store", None) if configuration is not None else None
+
+                # Enforce global runtime -> configuration.store lock ordering so
+                # persona_soul_profiles and role.soul.profile_enabled commit or
+                # roll back atomically inside one dual-store transaction.
+                with ExitStack() as stack:
+                    stack.enter_context(application.runtime.transaction())
+                    if config_store is not None and config_store is not application.runtime:
+                        stack.enter_context(config_store.transaction())
+
+                    op_repo = None
+                    op_id = ""
+                    if operation_key:
+                        op_target = soul_config_target(context)
+                        op_scope = op_target.authorization_scope if op_target is not None else context.scope
+                        op_id = "soul-profile-update:" + digest([operator.subject, owner_key, operation_key])
+                        param_hash = digest([
+                            "soul-profile-update.v1",
+                            owner_key,
+                            expected_edit_token,
+                            updates,
+                            bool(has_enabled_update),
+                            bool(next_enabled) if has_enabled_update else None,
+                        ])
+                        op_repo = OperationRepository(application.runtime)
+                        reserved = require(op_repo.reserve(
+                            OperationRef(op_id, "role.soul.profile", op_scope, VersionRef(op_id, 1), op_id),
+                            parameter_hash=param_hash,
+                            observed_at=now,
+                        ))
+                        if reserved.replayed:
+                            cur_profile, cur_rev, _, _ = store.preview_for_persona(
+                                owner_key, persona_text, role_id=effective_role_id, observed_at=now,
+                            )
+                            cur_enabled, cur_cfg_rev = read_soul_profile_config_state(configuration, context)
+                            cur_token = self._api_edit_token(
+                                owner_key,
+                                cur_profile,
+                                cur_rev,
+                                profile_enabled=cur_enabled,
+                                config_revision=cur_cfg_rev,
+                            )
+                            return self._profile_payload(
+                                cur_profile,
+                                revision=cur_rev,
+                                edit_token=cur_token,
+                                profile_enabled=cur_enabled,
+                                replayed=True,
+                            )
+
+                    found = store.get_with_revision(owner_key)
+                    current_profile = found[0] if found is not None else None
+                    current_rev = found[1] if found is not None else 0
+                    live_enabled, live_cfg_rev = read_soul_profile_config_state(configuration, context)
+                    live_token = self._api_edit_token(
+                        owner_key,
+                        current_profile,
+                        current_rev,
+                        profile_enabled=live_enabled,
+                        config_revision=live_cfg_rev,
+                    )
+                    if str(expected_edit_token) != live_token:
+                        raise ConfigurationError(
+                            "configuration_revision_conflict",
+                            "soul profile was updated concurrently; refresh and retry",
+                        )
+
+                    if updates or not has_enabled_update:
+                        profile, revision, _ = store.update_manual_checked(
+                            owner_key,
+                            updates,
+                            role_id=effective_role_id,
+                            persona_text=persona_text,
+                            observed_at=now,
+                            expected_edit_token=None,
+                        )
+                    else:
+                        profile, revision, _, _ = store.preview_for_persona(
+                            owner_key, persona_text, role_id=effective_role_id, observed_at=now,
+                        )
+
+                    if has_enabled_update:
+                        profile_enabled, cfg_rev = self._write_profile_enabled(
+                            application,
+                            context,
+                            operator,
+                            bool(next_enabled),
+                            now,
+                            operation_seed=operation_key or expected_edit_token,
+                        )
+                    else:
+                        profile_enabled, cfg_rev = live_enabled, live_cfg_rev
+
+                    if op_repo is not None:
+                        require(op_repo.transition(
+                            op_id,
+                            expected_state=OperationState.ACCEPTED,
+                            next_state=OperationState.COMPLETED,
+                            observed_at=now,
+                        ))
+
+                    next_token = self._api_edit_token(
+                        owner_key,
+                        profile,
+                        revision,
+                        profile_enabled=profile_enabled,
+                        config_revision=cfg_rev,
+                    )
+                    return self._profile_payload(
+                        profile,
+                        revision=revision,
+                        edit_token=next_token,
+                        profile_enabled=profile_enabled,
+                        replayed=False if operation_key else None,
+                    )
 
             payload = await asyncio.to_thread(_write)
             return outcome_response(Outcome.success(payload))
@@ -566,29 +781,109 @@ class SoulWebAPI:
                 effective_role_id = str(getattr(role_ref, "subject_id", "") or role_id)
                 persona_text = _resolve_persona_text(self.controller, session, context)
                 llm_caller = _build_offline_llm_caller(self.controller, session) if use_llm else None
-                return store, owner_key, effective_role_id, persona_text, llm_caller, application.now()
+                configuration = getattr(application, "configuration", None)
+                found = store.get_with_revision(owner_key)
+                stored = found[0] if found is not None else None
+                revision = found[1] if found is not None else 0
+                profile_enabled, cfg_rev = read_soul_profile_config_state(configuration, context)
+                live_token = self._api_edit_token(
+                    owner_key,
+                    stored,
+                    revision,
+                    profile_enabled=profile_enabled,
+                    config_revision=cfg_rev,
+                )
+                if str(expected_edit_token) != live_token:
+                    raise ConfigurationError(
+                        "configuration_revision_conflict",
+                        "soul profile was updated concurrently; refresh and retry",
+                    )
+                compiled_card = store._lookup_compiled_card(
+                    owner_key,
+                    persona_text_hash(persona_text),
+                    persona_text=persona_text,
+                    role_id=effective_role_id,
+                )
+                return (
+                    application, context, store, owner_key, effective_role_id, persona_text,
+                    llm_caller, application.now(), stored, revision, profile_enabled, cfg_rev,
+                    live_token, compiled_card,
+                )
 
-            store, owner_key, effective_role_id, persona_text, llm_caller, now = await asyncio.to_thread(_prepare)
-            profile, revision, edit_token, refreshed = await store.refresh_from_persona(
-                owner_key,
-                persona_text,
-                role_id=effective_role_id,
-                force=force,
-                llm_caller=llm_caller,
-                observed_at=now,
-                expected_edit_token=expected_edit_token,
-            )
-            return outcome_response(
-                Outcome.success(
-                    self._profile_payload(
-                        profile,
-                        revision=revision,
-                        edit_token=edit_token,
-                        refreshed=refreshed,
-                        needs_refresh=False,
+            (
+                application, context, store, owner_key, effective_role_id, persona_text,
+                llm_caller, now, stored, revision, profile_enabled, cfg_rev,
+                live_token, compiled_card,
+            ) = await asyncio.to_thread(_prepare)
+
+            if stored is not None and stored.manual_override_lock and not force:
+                return outcome_response(
+                    Outcome.success(
+                        self._profile_payload(
+                            stored,
+                            revision=revision,
+                            edit_token=live_token,
+                            profile_enabled=profile_enabled,
+                            refreshed=False,
+                            needs_refresh=False,
+                        )
                     )
                 )
+
+            extracted = await extract_soul_profile_async(
+                persona_text,
+                role_id=effective_role_id or (stored.role_id if stored else ""),
+                llm_caller=llm_caller,
+                observed_at=now,
+                compiled_card=compiled_card,
             )
+
+            def _commit():
+                configuration = getattr(application, "configuration", None)
+                config_store = getattr(configuration, "store", None) if configuration is not None else None
+                with ExitStack() as stack:
+                    stack.enter_context(application.runtime.transaction())
+                    if config_store is not None and config_store is not application.runtime:
+                        stack.enter_context(config_store.transaction())
+                    found_now = store.get_with_revision(owner_key)
+                    cur_stored = found_now[0] if found_now is not None else None
+                    cur_rev = found_now[1] if found_now is not None else 0
+                    cur_enabled, cur_cfg_rev = read_soul_profile_config_state(configuration, context)
+                    cur_token = self._api_edit_token(
+                        owner_key,
+                        cur_stored,
+                        cur_rev,
+                        profile_enabled=cur_enabled,
+                        config_revision=cur_cfg_rev,
+                    )
+                    if str(expected_edit_token) != cur_token:
+                        raise ConfigurationError(
+                            "configuration_revision_conflict",
+                            "soul profile was updated concurrently; refresh and retry",
+                        )
+                    saved, next_rev, _ = store.save_checked(
+                        owner_key,
+                        replace(extracted, manual_override_lock=False),
+                        expected_edit_token=None,
+                    )
+                    next_token = self._api_edit_token(
+                        owner_key,
+                        saved,
+                        next_rev,
+                        profile_enabled=cur_enabled,
+                        config_revision=cur_cfg_rev,
+                    )
+                    return self._profile_payload(
+                        saved,
+                        revision=next_rev,
+                        edit_token=next_token,
+                        profile_enabled=cur_enabled,
+                        refreshed=True,
+                        needs_refresh=False,
+                    )
+
+            payload = await asyncio.to_thread(_commit)
+            return outcome_response(Outcome.success(payload))
         except (TaskError, ConfigurationError) as error:
             return outcome_response(Outcome.failed(error.code, str(error)))
         except (ValueError, TypeError, KeyError, UnicodeError):

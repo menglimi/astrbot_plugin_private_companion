@@ -49,6 +49,7 @@ from companion_v2.relationships.private_access import REVOCABLE_ABSENCE_CODES
 from companion_v2.role_work.soul_profile import (
     PersonaSoulProfile,
     extract_soul_profile_heuristic,
+    read_soul_profile_enabled,
     should_decoupled_auto_voice,
     should_decoupled_pre_poke,
     soul_owner_key,
@@ -533,6 +534,10 @@ class ProactiveContacts:
         if reader is not None and not callable(reader):
             raise ValueError("external memory reader must be callable or None")
         self.external_memory_reader = reader
+
+    def is_soul_profile_enabled(self, context) -> bool:
+        """Return True ONLY when ``role.soul.profile_enabled`` is explicitly enabled (default False)."""
+        return read_soul_profile_enabled(self.configuration, context)
 
     @staticmethod
     def _cache_sharing_eligible(preferences, *, purpose: str, administrator_test: bool, is_official_alert: bool) -> bool:
@@ -3409,6 +3414,19 @@ class ProactiveContacts:
                 document["emotional_spill_used"] = True
             def _commit_generated_contact_sync():
                 nonlocal body, offered, segments, generated, judge_task
+                # Resolve persona soul profile before opening any read-only
+                # validation_batch snapshot or write transaction: soul_profiles.resolve()
+                # may persist a newly derived profile in its own write transaction, and
+                # read snapshots cannot promote to write transactions.
+                soul_profile = (
+                    self.soul_profile_for(job.context, job.role_instruction)
+                    if (
+                        body is not None
+                        and not job.administrator_test
+                        and self.is_soul_profile_enabled(job.context)
+                    )
+                    else None
+                )
                 # Perform read-only task validation, live preference checks, and
                 # history dedup scans outside the write transaction so heavy reads
                 # never hold StorageRuntime._lock across the database.
@@ -3492,9 +3510,6 @@ class ProactiveContacts:
                             job.context, preferences, body, decision_data, self.tasks.now(),
                             policy=job.voice_policy, voice_instructions=outfit_voice_cue,
                         )
-                        soul_profile = None
-                        if body is not None and not job.administrator_test:
-                            soul_profile = self.soul_profile_for(job.context, job.role_instruction)
                         now_at = self.tasks.now()
                         is_alert_origin = bool(source_origin and "official_alert_event" in source_origin)
                         if (voice is None and body is not None and soul_profile is not None

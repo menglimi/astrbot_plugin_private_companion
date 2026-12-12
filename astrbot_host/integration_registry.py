@@ -1604,6 +1604,7 @@ class UnifiedCompanionExtensionAPI:
             read_last_dream_projection,
             read_local_weather_projection,
             read_role_state_projection,
+            read_timezone_policy_projection,
             read_today_calendar_projection,
         )
 
@@ -1617,6 +1618,7 @@ class UnifiedCompanionExtensionAPI:
             "role_id": None,
             "role_name": None,
             "role_state": None,
+            "timezone_policy": None,
             "active_calendar_item": None,
             "today_calendar_items": [],
             "weather": None,
@@ -1667,6 +1669,7 @@ class UnifiedCompanionExtensionAPI:
         daily_outfit = read_daily_outfit_projection(app, runtime, target_ctx, now=observed_at)
         body_clock = read_body_clock_projection(app, runtime, target_ctx, now=observed_at)
         last_dream = read_last_dream_projection(app, runtime, target_ctx, now=observed_at)
+        timezone_policy = read_timezone_policy_projection(app, runtime, target_ctx)
         canonical_role_id = self._context_role_id(target_ctx) or None
         role_name = self._resolve_role_display_name(runtime, target_ctx)
 
@@ -1689,6 +1692,7 @@ class UnifiedCompanionExtensionAPI:
             "role_id": canonical_role_id,
             "role_name": role_name,
             "role_state": role_state,
+            "timezone_policy": timezone_policy,
             "active_calendar_item": active_calendar_item,
             "today_calendar_items": today_calendar_items,
             "weather": weather,

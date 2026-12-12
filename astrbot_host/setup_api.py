@@ -848,6 +848,20 @@ class SetupWebAPI:
                                   ("relationships", "relationship_profile_saved")):
             if profile_step in completed and profile_summary.get(key) is False:
                 completed.remove(profile_step)
+        data_warnings = []
+        if confirmed:
+            if profile_summary.get("role_profile_saved") is False:
+                data_warnings.append({
+                    "code": "role_profile_empty",
+                    "step": "knowledge",
+                    "message": "角色档案当前为空，建议补充基本人设资料。",
+                })
+            if profile_summary.get("relationship_profile_saved") is False:
+                data_warnings.append({
+                    "code": "relationship_profile_empty",
+                    "step": "relationships",
+                    "message": "关系档案当前为空，建议补充对主人的称呼与相处说明。",
+                })
         if not confirmed:
             step = "binding"
         elif state["ready"]:
@@ -876,6 +890,7 @@ class SetupWebAPI:
                           "vision_providers": vision_providers},
                 "capabilities": capabilities,
                 "profile_summary": profile_summary,
+                "data_warnings": data_warnings,
                 "preset_summary": preset_summary,
                 "pending_preset_count": len(pending_presets),
                 "pending_preset_sections": [item["section"] for item in pending_presets],
