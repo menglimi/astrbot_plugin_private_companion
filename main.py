@@ -3893,6 +3893,7 @@ class PrivateCompanionV2StagingPlugin(Star):
                 now=self.staging.now,
                 cache=state,
                 internal_report=internal_report,
+                dsh_service=getattr(self, "_dsh_tasks", None),
             )
             # Stage 2: Strictly serial, deterministic Apply preserving original block order
             # and KV-cache prefix byte identity across turns.
@@ -3997,7 +3998,12 @@ class PrivateCompanionV2StagingPlugin(Star):
                 except Exception as error:
                     logger.warning("[CompanionV2] 核心回复统计暂不可用，继续回复 error_type=%s", type(error).__name__)
             from .astrbot_host.dsh.tools import inject_tools as inject_dsh_tools
-            inject_dsh_tools(getattr(self, "_dsh_tasks", None), event, req)
+            inject_dsh_tools(
+                getattr(self, "_dsh_tasks", None),
+                event,
+                req,
+                prefetched=unwrap_prefetch(prefetched.dsh_tools),
+            )
             from .astrbot_host.qq_emoji_react import inject_qq_emoji_react_tool
             inject_qq_emoji_react_tool(event, req, config=getattr(self, "config", None))
             from .astrbot_host.qq_pre_reply_reaction import inject_pre_reply_reaction_turn_note
