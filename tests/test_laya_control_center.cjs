@@ -761,8 +761,8 @@ test("prose notices use block-flow .laya-hub-subnote with inline <code> pills; s
   assert.match(note, /overflow-wrap:anywhere/);
   const code = rule(".laya-hub-subnote code");
   assert.match(code, /(?:^|;)display:inline(?:;|$)/);
-  assert.match(code, /padding:1px 6px/);
-  assert.match(code, /border-radius:5px/);
+  assert.match(code, /padding:1px var\(--sp-1\)/);
+  assert.match(code, /border-radius:var\(--r-micro\)/);
   assert.match(code, /word-break:break-all/);
   assert.match(code, /box-decoration-break:clone/);
   for (const sel of [".laya-hub-subchip", ".laya-hub-subtoggle"]) {

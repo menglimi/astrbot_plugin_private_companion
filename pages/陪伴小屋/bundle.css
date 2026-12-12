@@ -10147,7 +10147,7 @@ body.reduce-motion [role="button"].is-refreshing svg{
 .laya-hub-subtoggle-text{min-width:0}
 /* 长句提示（含 <code> 等内联标记）走块级文本流：subchip 只承载短标签，避免 inline-flex 把裸文本拆成单字竖列 */
 .laya-hub-subnote{display:block;flex:1 1 100%;min-width:0;max-width:100%;margin:0;padding:var(--sp-1) var(--sp-2);border:1px solid color-mix(in srgb,var(--t-warn) 28%,var(--t-line));border-radius:var(--r-xs);background:var(--t-warn-quiet);color:var(--t-warn-ink);font-size:var(--fs-micro);line-height:1.65;overflow-wrap:anywhere;word-break:normal}
-.laya-hub-subnote code{display:inline;padding:1px 6px;border:1px solid color-mix(in srgb,var(--t-warn) 22%,var(--t-line));border-radius:5px;background:var(--t-surface-raised);color:var(--t-text-strong);font-family:var(--numeric-font,ui-monospace,monospace);font-size:.95em;line-height:inherit;word-break:break-all;-webkit-box-decoration-break:clone;box-decoration-break:clone}
+.laya-hub-subnote code{display:inline;padding:1px var(--sp-1);border:1px solid color-mix(in srgb,var(--t-warn) 22%,var(--t-line));border-radius:var(--r-micro);background:var(--t-surface-raised);color:var(--t-text-strong);font-family:var(--numeric-font,ui-monospace,monospace);font-size:.95em;line-height:inherit;word-break:break-all;-webkit-box-decoration-break:clone;box-decoration-break:clone}
 
 /* 跨插件记忆伴侣（我会牢牢记住你）只读联动卡 */
 .laya-hub-mc-card{display:grid;gap:var(--sp-3);min-width:0;padding:var(--sp-4) var(--sp-5);border:1px solid var(--t-line);border-radius:var(--r-md);background:var(--t-surface-raised);box-shadow:var(--t-shadow);scroll-margin-top:var(--shell-scroll-pad-top,calc(var(--shell-sticky-top,0px) + var(--sp-4)))}
