@@ -48,6 +48,7 @@ from companion_v2.model_gateway.models import ModelCompletion, ModelEnvelope, Mo
 from companion_v2.relationships.private_access import REVOCABLE_ABSENCE_CODES
 from companion_v2.role_work.soul_profile import (
     PersonaSoulProfile,
+    _is_legacy_polluted_heuristic,
     extract_soul_profile_heuristic,
     read_soul_profile_enabled,
     should_decoupled_auto_voice,
@@ -620,7 +621,15 @@ class ProactiveContacts:
                 return self.soul_profiles.resolve(
                     owner_key, role_instruction, role_id=role_id, observed_at=at,
                 )
-            existing = self.soul_profiles.get(owner_key)
+            resolver = getattr(self.soul_profiles, "resolve_stored", None)
+            if callable(resolver):
+                existing = resolver(owner_key, role_id=role_id, observed_at=at)
+            else:
+                existing = self.soul_profiles.get(owner_key)
+                if existing is not None and _is_legacy_polluted_heuristic(existing):
+                    existing = extract_soul_profile_heuristic(
+                        "", role_id=role_id or existing.role_id, observed_at=at,
+                    )
             if existing is not None:
                 return existing
             return extract_soul_profile_heuristic("", role_id=role_id, observed_at=at)

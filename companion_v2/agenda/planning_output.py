@@ -21,12 +21,12 @@ from .planning_config import (
 )
 
 ACTIVITY_KINDS = (
-    "sleep", "wake", "meal", "post_meal", "reading", "writing", "music",
+    "sleep", "wake", "meal", "post_meal", "rest", "reading", "writing", "music",
     "focus", "leisure", "outing", "chore",
 )
 ACTIVITY_KIND_HINT = (
     '事项种类明确时可加 activity_kind，取值 ' + " / ".join(ACTIVITY_KINDS)
-    + "。正在用餐的计划用 meal，饭后休息等用 post_meal。无法确定时可以省略。"
+    + "。正在用餐的计划用 meal，饭后休息用 post_meal，短暂休整用 rest。无法确定时可以省略。"
 )
 
 
@@ -61,8 +61,9 @@ MODE_INSTRUCTIONS = {
     ),
     "refine": (
         "当前为临近事项（即时）细化：针对即将开始的这一期计划，结合角色此刻的精力、心情、天气与近期进展"
-        "（若提供 adjacent_occurrences，可接住上一段的余绪，给下一段留出时间），"
-        "用第一人称写出当下的准备动作与具体细节，把稍晚的活动留到对应时段。"
+        "（若提供 adjacent_occurrences 或 settled_routine_receipts，须与刚结束的前一段保持单调一致，"
+        "前一段正常结束用餐/起居后不要再写成刚起床或还没吃早饭，并给下一段留出时间），"
+        "统一用第一人称写出当下的准备动作与具体细节，把稍晚的活动留到对应时段。"
     ),
 }
 

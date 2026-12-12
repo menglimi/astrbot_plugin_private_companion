@@ -668,9 +668,35 @@ def _role_continuity_summary(app, context, at, zone, *, current_weather=None, re
     return summary
 
 
-def _adjacent_occurrences(inventory_items, occurrence, zone):
+def _elapsed_day_occurrences(inventory_items, at, zone):
+    """Expand today's accepted role_plan occurrences ending at or before ``at``."""
+    from .calendar import CalendarService
+
+    at_utc = at.astimezone(timezone.utc)
+    local_day = at.astimezone(zone).date()
+    day_start = datetime.combine(local_day, time.min, zone)
+    window_start = min(day_start.astimezone(timezone.utc), at_utc - timedelta(hours=4))
+    occurrences = []
+    for record in inventory_items or ():
+        if not isinstance(record, dict):
+            continue
+        if record.get("kind") != "role_plan" or record.get("state") != "accepted":
+            continue
+        try:
+            expanded = CalendarService._window_occurrences(record, window_start, at_utc)
+        except Exception:
+            continue
+        for sequence, start_dt, duration in expanded:
+            end_dt = start_dt + duration
+            if end_dt <= at_utc:
+                occurrences.append(CalendarService._occurrence_entry(record, sequence, start_dt, duration))
+    return occurrences
+
+
+def _adjacent_occurrences(inventory_items, occurrence, zone, *, settled_receipts=()):
     """Collect the preceding context and next time boundary on the same local day."""
     from .calendar import CalendarService
+    from companion_v2.role_work.state.routine_settlement import classify_routine_kind
 
     if not occurrence or not occurrence.get("start") or not occurrence.get("end"):
         return None
@@ -681,6 +707,11 @@ def _adjacent_occurrences(inventory_items, occurrence, zone):
         return None
     if target_start.tzinfo is None or target_end.tzinfo is None:
         return None
+    settled_keys = {
+        (str(r.get("occurrence_id") or ""), r.get("sequence"))
+        for r in (settled_receipts or ())
+        if isinstance(r, dict) and r.get("status") == "settled"
+    }
     local_day = target_start.astimezone(zone).date()
     day_start = datetime.combine(local_day, time.min, zone)
     day_end = datetime.combine(local_day + timedelta(days=1), time.min, zone)
@@ -708,6 +739,11 @@ def _adjacent_occurrences(inventory_items, occurrence, zone):
                         "end": end_dt.astimezone(zone).isoformat(),
                         "tail_summary": str(details.get(str(sequence)) or record.get("detail") or "").strip()[:120],
                     }
+                    routine_kind = classify_routine_kind(record)
+                    if routine_kind is not None:
+                        previous_item["activity_kind"] = routine_kind
+                    if (str(record.get("id") or ""), sequence) in settled_keys:
+                        previous_item["routine_settled"] = True
             elif start_dt >= target_end:
                 if next_start is None or start_dt < next_start:
                     next_start = start_dt
@@ -1044,12 +1080,7 @@ def capture(planner, context, instruction, mode, slot, occurrence=None, *, weath
         "coverage": coverage, "occurrence_to_refine": ({key: occurrence[key] for key in
             ("id", "revision", "sequence", "kind", "state", "title", "start", "end")} if occurrence else None)}
     if mode == "refine" and occurrence is not None:
-        adjacent = _adjacent_occurrences(inventory["items"], occurrence, zone)
-        if adjacent is not None:
-            size = len(json.dumps(adjacent, ensure_ascii=False, separators=(",", ":")))
-            if used_chars + size <= MATERIAL_CHARS:
-                material["adjacent_occurrences"] = adjacent
-                used_chars += size
+        pass
     if current_weather is not None:
         material["current_weather"] = current_weather
     if today_scheduled or in_progress_end > at_utc:
@@ -1057,6 +1088,37 @@ def capture(planner, context, instruction, mode, slot, occurrence=None, *, weath
         material["free_from"] = free_from_iso
     sleep_schedule = _sleep_schedule_summary(app, context)
     sleep_execution = _sleep_execution_summary(app, context, at)
+    from companion_v2.role_work.state.continuity import read_active_life_lease
+    from companion_v2.role_work.state.routine_settlement import (
+        build_settled_routine_receipts,
+        reconcile_monotonic_planning_state,
+    )
+    try:
+        raw_activities = app.role_state.activity_context(context)
+    except Exception:
+        raw_activities = None
+    settled_routines = build_settled_routine_receipts(
+        _elapsed_day_occurrences(inventory["items"], at, zone),
+        at=at,
+        timezone_name=effective_tz,
+        sleep_execution=sleep_execution,
+        activities=raw_activities,
+        active_life_lease=read_active_life_lease(app.runtime, context, now=at),
+    )
+    if mode == "refine" and occurrence is not None:
+        adjacent = _adjacent_occurrences(
+            inventory["items"], occurrence, zone, settled_receipts=settled_routines,
+        )
+        if adjacent is not None:
+            size = len(json.dumps(adjacent, ensure_ascii=False, separators=(",", ":")))
+            if used_chars + size <= MATERIAL_CHARS:
+                material["adjacent_occurrences"] = adjacent
+                used_chars += size
+    if settled_routines and mode in ("refine", "daily"):
+        size = len(json.dumps(settled_routines, ensure_ascii=False, separators=(",", ":")))
+        if used_chars + size <= MATERIAL_CHARS:
+            material["settled_routine_receipts"] = settled_routines
+            used_chars += size
     active_sleep_window = None
     if sleep_execution is not None:
         if (sleep_execution.get("state") == "sleeping"
@@ -1107,18 +1169,21 @@ def capture(planner, context, instruction, mode, slot, occurrence=None, *, weath
             material["sleep_execution"] = sleep_execution
             used_chars += size
     role_state = _role_state_summary(app, context, at, role_global=role_global)
+    state_signals = _structural_state_signals(app, context) if (mode == "refine" and role_global) else None
+    if settled_routines and mode in ("refine", "daily"):
+        role_state, state_signals = reconcile_monotonic_planning_state(
+            role_state, state_signals, settled_routines, at=at,
+        )
     if role_state is not None:
         size = len(json.dumps(role_state, ensure_ascii=False, separators=(",", ":")))
         if used_chars + size <= MATERIAL_CHARS:
             material["role_state"] = role_state
             used_chars += size
-    if mode == "refine" and role_global:
-        state_signals = _structural_state_signals(app, context)
-        if state_signals is not None:
-            size = len(json.dumps(state_signals, ensure_ascii=False, separators=(",", ":")))
-            if used_chars + size <= MATERIAL_CHARS:
-                material["state_signals"] = state_signals
-                used_chars += size
+    if mode == "refine" and role_global and state_signals is not None:
+        size = len(json.dumps(state_signals, ensure_ascii=False, separators=(",", ":")))
+        if used_chars + size <= MATERIAL_CHARS:
+            material["state_signals"] = state_signals
+            used_chars += size
     recent_life = None if role_global else _recent_life_summary(app, context, at)
     if recent_life is not None:
         size = len(json.dumps(recent_life, ensure_ascii=False, separators=(",", ":")))
