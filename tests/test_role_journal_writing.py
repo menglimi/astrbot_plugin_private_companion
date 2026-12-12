@@ -411,6 +411,35 @@ class JournalWritingTests(HostFixture, unittest.IsolatedAsyncioTestCase):
         service = RoleJournalService(self.open_runtime(), now=self.clock.now)
         self.assertEqual(service.head(self.target().key).state, JournalState.ABSENT)
 
+    async def test_writing_recent_scan_and_commit_run_off_event_loop(self):
+        import threading
+        from unittest.mock import patch
+
+        await self.setup_writer()
+        # Seed a prior journal entry so _recent scans real archive rows.
+        (await self.write(target=self.target("2026-09-20"), request="seed-prior")).unwrap()
+        loop_thread = threading.get_ident()
+        observed_threads: list[tuple[str, int]] = []
+        orig_recent = self.writer._recent
+        orig_prepare = self.writer._prepare_generation
+        orig_commit = self.writer._commit_writing
+
+        def track(name, fn):
+            def wrapped(*args, **kwargs):
+                observed_threads.append((name, threading.get_ident()))
+                return fn(*args, **kwargs)
+            return wrapped
+
+        with (
+            patch.object(self.writer, "_recent", track("_recent", orig_recent)),
+            patch.object(self.writer, "_prepare_generation", track("_prepare_generation", orig_prepare)),
+            patch.object(self.writer, "_commit_writing", track("_commit_writing", orig_commit)),
+        ):
+            result = (await self.write(target=self.target("2026-09-21"), request="off-loop")).unwrap().task
+        self.assertEqual(result.state, "succeeded")
+        self.assertEqual([name for name, _ in observed_threads], ["_recent", "_prepare_generation", "_commit_writing"])
+        self.assertTrue(all(tid != loop_thread for _, tid in observed_threads))
+
 
 if __name__ == "__main__":
     unittest.main()

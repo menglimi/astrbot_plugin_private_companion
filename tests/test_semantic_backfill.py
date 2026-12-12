@@ -163,6 +163,58 @@ class SemanticBackfillTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(error.exception.code, "embedding_provider_changed")
         self.assertEqual(self.index.vectors, {})
 
+    async def test_prepare_advances_past_leading_unreadable_orphan_rows(self):
+        # Simulate 10 leading orphan rows (larger than batch_size=2) before a valid row.
+        self.rows[:] = [
+            {"id": f"doc-{i:03d}", "owner": "partition", "hash": f"h-{i}",
+             "document_json": json.dumps({"text": f"text-{i}"})}
+            for i in range(11)
+        ]
+
+        def selective_read(context, row):
+            self.access.check(context)
+            if row["id"] != "doc-010":
+                raise TaskError("memory_source_unavailable", "expired orphan")
+            return row
+
+        self.objects.read = selective_read
+        self.recall = MemorySemanticRecall(self.memory, self.gateway, lambda: {
+            "enabled": True, "memory_enabled": True, "embedding_provider": "provider",
+            "batch_size": 2,
+        })
+        # First call advances across _PREPARE_MAX_SKIP_PAGES=4 pages (8 rows),
+        # second call reaches doc-010 and embeds it instead of starving on doc-000..001.
+        first = await self.recall.prepare(self.context, {"query_intent": "hello", "kind": "sources"})
+        self.assertIn("vector", first)
+        self.assertEqual(self.index.vectors, {})
+        second = await self.recall.prepare(self.context, {"query_intent": "hello", "kind": "sources"})
+        self.assertIn("vector", second)
+        self.assertEqual(set(self.index.vectors), {"doc-010"})
+
+    async def test_backfill_yields_and_honors_optional_batch_delay(self):
+        self.rows[:] = [
+            {"id": f"doc-{i:02d}", "owner": "partition", "hash": f"h-{i}",
+             "document_json": json.dumps({"text": f"text-{i}"})}
+            for i in range(3)
+        ]
+        sleeps = []
+        original_sleep = asyncio.sleep
+
+        async def record_sleep(delay):
+            sleeps.append(delay)
+            await original_sleep(0)
+
+        self.recall = MemorySemanticRecall(self.memory, self.gateway, lambda: {
+            "enabled": True, "memory_enabled": True, "embedding_provider": "provider",
+            "batch_size": 1, "backfill_batch_delay_ms": 5,
+        })
+        from unittest.mock import patch
+        with patch("companion_v2.memory.semantic.asyncio.sleep", side_effect=record_sleep):
+            await self.recall.backfill(self.context, "sources")
+        self.assertEqual(set(self.index.vectors), {"doc-00", "doc-01", "doc-02"})
+        self.assertGreaterEqual(len(sleeps), 3)
+        self.assertTrue(all(abs(delay - 0.005) < 1e-6 for delay in sleeps))
+
 
 class ConfirmedReplyReadConcurrencyTests(unittest.TestCase):
     def test_parallel_reads_of_the_same_reply_keep_separate_cycle_stacks(self):

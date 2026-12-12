@@ -2588,7 +2588,7 @@ def tariff_resolver_for(runtime_root: Path):
         cluster_id: str | None = None,
     ) -> UsageTariff:
         settings = settings_store.read_safe()
-        catalog = catalog_store.read_safe()
+        catalog = catalog_store.read_safe(copy=False)
         resolved = resolve_tariff(
             provider_id,
             model,

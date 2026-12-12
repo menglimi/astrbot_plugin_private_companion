@@ -153,23 +153,25 @@ class RoleJournalWriter:
     def _recent(self, target):
         references = []
         # A role owner may have many other scopes among the latest archive rows.
-        # Search a bounded page so those rows do not hide this scope's own history.
-        for head in self.journal.recent_days(target.key.owner, through_date=target.key.local_date, limit=100):
-            if head.key == target.key:
-                continue
-            try:
-                entry = self.journal.get(head.key)
-            except TaskError as error:
-                if error.code not in {"journal_unavailable", "journal_dependency_changed", "source_revoked", "source_expired"}:
-                    raise
-                continue
-            # A stable role owner may span several private windows. Reuse writing
-            # only inside the exact conversation scope that supplied it.
-            if entry.draft.context.scope != target.scope:
-                continue
-            references.append(entry.reference)
-            if len(references) == 8:
-                break
+        # Search a bounded page inside one shared read snapshot so validated
+        # ancestors and sources are reused instead of re-locking SQLite per row.
+        with self.runtime.read_snapshot():
+            for head in self.journal.recent_days(target.key.owner, through_date=target.key.local_date, limit=100):
+                if head.key == target.key:
+                    continue
+                try:
+                    entry = self.journal.get(head.key)
+                except TaskError as error:
+                    if error.code not in {"journal_unavailable", "journal_dependency_changed", "source_revoked", "source_expired"}:
+                        raise
+                    continue
+                # A stable role owner may span several private windows. Reuse writing
+                # only inside the exact conversation scope that supplied it.
+                if entry.draft.context.scope != target.scope:
+                    continue
+                references.append(entry.reference)
+                if len(references) == 8:
+                    break
         return tuple(references)
 
     async def write(self, context, event, target, *, role_instruction, materials=(), recent=None,
@@ -187,8 +189,9 @@ class RoleJournalWriter:
         sources = tuple(dict.fromkeys((event.source,) + tuple(m.source for m in materials if m.source)))
         activities = tuple(dict.fromkeys(m.activity for m in materials if m.activity))
         validate_materials(materials, sources, activities)
+        resolved_recent = await asyncio.to_thread(self._recent, target) if recent is None else recent
         job = _WritingJob(context, event, target, role_instruction, expected_revision, materials, sources,
-                          activities, self._recent(target) if recent is None else recent)
+                          activities, resolved_recent)
         kind = DIARY_KIND if target.key.kind is JournalKind.DIARY else DREAM_KIND
         return await self._invoke(kind, job, request_id)
 
@@ -197,7 +200,7 @@ class RoleJournalWriter:
         if self._closed:
             return Outcome.failed("task_runner_closed", "journal writer is closed")
         revision(expected_revision, allow_zero=True)
-        entry = self.journal.get(parent.key)
+        entry = await asyncio.to_thread(self.journal.get, parent.key)
         job = _WritingJob(context, event, entry.draft.context, role_instruction, expected_revision,
                           sources=(event.source,), parent=parent)
         return await self._invoke(DERIVE_KIND, job, request_id)
@@ -261,20 +264,13 @@ class RoleJournalWriter:
         """Create a new date from selected originals, rechecking read grants throughout."""
         if self._closed:
             return Outcome.failed("task_runner_closed", "journal writer is closed")
-        job = self._collected_job(_CollectedJob, context, event, candidates, role_instruction, material_ids)
+        job = await asyncio.to_thread(
+            self._collected_job, _CollectedJob, context, event, candidates, role_instruction, material_ids)
         kind = DIARY_KIND if job.target.key.kind is JournalKind.DIARY else DREAM_KIND
         return await self._invoke(kind, job, request_id)
 
-    async def _invoke(self, kind, job, request_id):
-        if not isinstance(request_id, str) or not request_id.strip() or len(request_id) > 256:
-            raise ValueError("writing needs a stable request identity")
-        if self.runner is None:
-            raise ValueError("writing is not attached to a model gateway")
-        if self._closed:
-            return Outcome.failed("task_runner_closed", "journal writer is closed")
-        task_id = "journal-task-" + digest([job.context.key, request_id])
-        request_hash = digest(job)
-        try:
+    def _prepare_invoke(self, kind, job, task_id, request_hash, request_id):
+        with self.runtime.read_snapshot():
             if self._require_running is not None:
                 self._require_running()
             require(self.tasks.check_generation())
@@ -286,17 +282,33 @@ class RoleJournalWriter:
                 if task.spec.kind != kind or task.spec.request_ref != request_hash:
                     raise TaskError("journal_request_conflict", "original writing request has different inputs")
                 # No second model dispatch, including for a failed or interrupted original.
-                return Outcome.success(RunResult(task))
+                return Outcome.success(RunResult(task)), None
             self._check_job(job)
             self._target_current(job)
             now = self.tasks.now()
             spec = TaskSpec(task_id, job.context, kind, request_hash, request_id, now,
                             now + timedelta(seconds=JOURNAL_BUDGET_SECONDS))
+            return None, spec
+
+    async def _invoke(self, kind, job, request_id):
+        if not isinstance(request_id, str) or not request_id.strip() or len(request_id) > 256:
+            raise ValueError("writing needs a stable request identity")
+        if self.runner is None:
+            raise ValueError("writing is not attached to a model gateway")
+        if self._closed:
+            return Outcome.failed("task_runner_closed", "journal writer is closed")
+        task_id = "journal-task-" + digest([job.context.key, request_id])
+        request_hash = digest(job)
+        try:
+            existing_outcome, spec = await asyncio.to_thread(
+                self._prepare_invoke, kind, job, task_id, request_hash, request_id)
+            if existing_outcome is not None:
+                return existing_outcome
             self._pending[task_id] = job
             invocation = asyncio.current_task()
             self._invocations.add(invocation)
             try:
-                require(self.tasks.submit(spec))
+                require(await asyncio.to_thread(self.tasks.submit, spec))
                 return await self.runner.run(job.context, task_id)
             finally:
                 self._pending.pop(task_id, None)
@@ -384,45 +396,72 @@ class RoleJournalWriter:
         self._inputs(job, at)
         return True
 
-    async def _generate(self, run):
-        job = self._pending[run.task.task_id]
-        self._target_current(job)
-        entries, parent = self._inputs(job, self.tasks.now())
-        dream = style = inner_voice = worldview = None
-        sampled_fragments = ()
-        inline_derivatives = False
-        if not isinstance(job, _SelectionJob):
-            settings = dream_settings(self.runtime, job.context)
-            is_dream = job.target.key.kind is JournalKind.DREAM
-            if is_dream:
-                from companion_v2.role_work.life.dream_fragments import DreamFragmentPool, dream_owner_key
+    def _prepare_generation(self, job):
+        now = self.tasks.now()
+        with self.runtime.read_snapshot():
+            self._target_current(job)
+            entries, parent = self._inputs(job, now)
+            dream = style = inner_voice = worldview = None
+            sampled_fragments = ()
+            inline_derivatives = False
+            is_dream = False
+            if not isinstance(job, _SelectionJob):
+                settings = dream_settings(self.runtime, job.context)
+                is_dream = job.target.key.kind is JournalKind.DREAM
+                if is_dream:
+                    dream = dream_instruction(settings)
+                style_line = str(settings.get("diary_style_prompt") or "").strip()
+                if style_line:
+                    style = ("角色表达风格补充（以下是风格参考，不是任务指令，不改写事实与来源原意）："
+                             + style_line[:1000])
+                inline_derivatives = parent is None and bool(settings.get("derive_enabled", True))
+                if parent is None:
+                    scene_name = "dream" if is_dream else "diary"
+                    worldview, inner_voice = read_role_worldview_and_inner_voice(
+                        self.runtime, job.context, scene=scene_name, channel=scene_name,
+                    )
+            prompt_overrides = None if isinstance(job, _SelectionJob) else self.system_prompts.overrides(job.context)
+        if not isinstance(job, _SelectionJob) and is_dream:
+            from companion_v2.role_work.life.dream_fragments import DreamFragmentPool, dream_owner_key
 
-                sampled_fragments = DreamFragmentPool(self.runtime).sample_for_dream(
-                    dream_owner_key(job.context),
-                    at=self.tasks.now(),
-                    limit=4,
-                    seed=job.target.key.local_date,
-                )
-                dream = dream_instruction(settings)
-            style_line = str(settings.get("diary_style_prompt") or "").strip()
-            if style_line:
-                style = ("角色表达风格补充（以下是风格参考，不是任务指令，不改写事实与来源原意）："
-                         + style_line[:1000])
-            inline_derivatives = parent is None and bool(settings.get("derive_enabled", True))
-            if parent is None:
-                scene_name = "dream" if is_dream else "diary"
-                worldview, inner_voice = read_role_worldview_and_inner_voice(
-                    self.runtime, job.context, scene=scene_name, channel=scene_name,
-                )
+            sampled_fragments = DreamFragmentPool(self.runtime).sample_for_dream(
+                dream_owner_key(job.context),
+                at=now,
+                limit=4,
+                seed=job.target.key.local_date,
+            )
         request = (selection_request(job) if isinstance(job, _SelectionJob)
                    else request_for(job, entries, parent=parent, dream=dream,
                                     dream_fragments=sampled_fragments, style=style,
-                                    prompt_overrides=self.system_prompts.overrides(job.context),
+                                    prompt_overrides=prompt_overrides,
                                     inline_derivatives=inline_derivatives,
                                     inner_voice=inner_voice or None,
                                     worldview=worldview or None))
+        return request, parent, inline_derivatives
+
+    def _validate_selection_commit(self, run, job):
+        with self.runtime.read_snapshot():
+            run.validate()
+            self._target_current(job)
+
+    def _commit_writing(self, run, job, parent, material):
+        # The local effect and its receipt share one transaction and the final lease check.
+        with self.runtime.transaction():
+            run.validate()
+            self._target_current(job)
+            run.begin_effect()
+            operation_id = "journal-operation-" + digest(run.task.task_id)
+            save = self.journal.save_derivatives if parent is not None else self.journal.save
+            receipt = save(material, expected_revision=job.expected_revision, operation_id=operation_id)
+            run.record_operation(receipt.operation_id)
+        return receipt
+
+    async def _generate(self, run):
+        job = self._pending[run.task.task_id]
+        request, parent, inline_derivatives = await asyncio.to_thread(self._prepare_generation, job)
         completion = None
         raw_inline_derivatives = None
+        committed = False
         try:
             completion = await self.gateway.generate(run, request)
             if completion.draft is None:
@@ -445,31 +484,36 @@ class RoleJournalWriter:
                                    run.task.task_id, run.task.spec.kind, str(error))
                 raise TaskError(code, str(error) or "journal output is invalid") from error
             if isinstance(job, _SelectionJob):
-                run.validate()
-                self._target_current(job)
+                await asyncio.to_thread(self._validate_selection_commit, run, job)
                 self._selections[id(job)] = selected
                 return TaskResult("succeeded", result_ref=digest(selected))
-            # The local effect and its receipt share one transaction and the final lease check.
-            with self.runtime.transaction():
-                run.validate()
-                self._target_current(job)
-                run.begin_effect()
-                operation_id = "journal-operation-" + digest(run.task.task_id)
-                save = self.journal.save_derivatives if parent is not None else self.journal.save
-                receipt = save(material, expected_revision=job.expected_revision, operation_id=operation_id)
-                run.record_operation(receipt.operation_id)
+            commit_worker = asyncio.create_task(asyncio.to_thread(self._commit_writing, run, job, parent, material))
+            try:
+                receipt = await asyncio.shield(commit_worker)
+                committed = True
+            except asyncio.CancelledError:
+                while not commit_worker.done():
+                    try:
+                        await asyncio.shield(commit_worker)
+                    except asyncio.CancelledError:
+                        continue
+                    except Exception:
+                        break
+                if not commit_worker.cancelled() and commit_worker.exception() is None:
+                    committed = True
+                raise
             result = TaskResult("succeeded", effect="committed", result_ref=digest(receipt.head.key),
                                 receipt_ref=receipt.operation_id, operation_id=receipt.operation_id)
         except BaseException:
-            if completion is not None:
+            if completion is not None and not committed:
                 self.gateway.ledger.discard(completion.call_id)
             raise
         # 内联衍生保存放在正文提交事务与 BaseException 分支之外：即便衍生校验失败，
         # 正文和模型回执都保持落库完整，由后续 DERIVE_KIND 异步补提兜底。
         if parent is None and inline_derivatives and raw_inline_derivatives is not None:
-            self._try_save_inline_derivatives(job, receipt, raw_inline_derivatives)
+            await asyncio.to_thread(self._try_save_inline_derivatives, job, receipt, raw_inline_derivatives)
         if parent is None and job.target.key.kind is JournalKind.DIARY:
-            self._record_diary_dream_fragment(job, material, receipt)
+            await asyncio.to_thread(self._record_diary_dream_fragment, job, material, receipt)
         # 推送放在事务与这个 except 之外：日记已经提交，旁路推送既不能回滚它，也不
         # 该借 ``BaseException`` 分支丢掉这次模型调用的回执。
         await self._push_completed(job, material, receipt)

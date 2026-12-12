@@ -1620,6 +1620,52 @@ class PricingCatalogServiceTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(det_fb["currency"], "CNY")
             self.assertEqual(det_fb["models"], 1)
 
+    async def test_tariff_resolver_and_daily_sync_use_zero_copy_catalog_reads(self):
+        from companion_v2.model_gateway.pricing import tariff_resolver_for
+
+        with TemporaryDirectory(prefix="companion-cat-nocopy-") as tmp:
+            root = Path(tmp)
+            settings_store = PricingSettingsStore(root)
+            catalog_store = PriceCatalogStore(root)
+            catalog_store.save_source_result(
+                SourceStatus(
+                    source_id="openrouter",
+                    kind="public",
+                    label="OpenRouter",
+                    url="https://openrouter.ai/api/v1/models",
+                    enabled=True,
+                    status="ok",
+                    model_count=1,
+                ),
+                [CatalogPrice(
+                    price_key="openrouter:openai/gpt-4o",
+                    source_id="openrouter",
+                    source_label="OpenRouter",
+                    model_id="openai/gpt-4o",
+                    vendor="OpenAI",
+                    display_name="GPT-4o",
+                    rule={"mode": "per_token", "currency": "USD", "input": 2.5, "output": 10.0},
+                )],
+            )
+            seen_copy_flags: list[bool] = []
+            original_read = PriceCatalogStore.read_safe
+
+            def spy_read(store_self, *, copy: bool = True):
+                seen_copy_flags.append(copy)
+                return original_read(store_self, copy=copy)
+
+            with patch.object(PriceCatalogStore, "read_safe", spy_read):
+                resolver = tariff_resolver_for(root)
+                tariff = resolver("p1", "openai/gpt-4o")
+                self.assertTrue(tariff.configured)
+                self.assertEqual(seen_copy_flags[-1], False)
+
+                svc = PricingCatalogService(settings_store, catalog_store)
+                seen_copy_flags.clear()
+                with patch.object(pricing_sources, "is_catalog_sync_due", return_value=False):
+                    self.assertFalse(svc.maybe_schedule_daily_sync())
+                self.assertEqual(seen_copy_flags, [False])
+
 
 if __name__ == "__main__":
     unittest.main()
