@@ -1224,6 +1224,7 @@ class AstrBotStagingController:
                 scope_kind=scope_kind,
                 at=self.now(),
                 voice_policy=voice_policy,
+                host_context=getattr(self, "context", None),
                 include_group_decision=(scope_kind == "group"),
             )
         except asyncio.CancelledError:

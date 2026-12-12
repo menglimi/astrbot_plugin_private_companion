@@ -2197,6 +2197,7 @@ class MultiHostSession:
                 at=now,
                 voice_policy=voice_hint,
                 rest_or_busy_active=True,
+                host_context=getattr(getattr(self, "bridge", None), "context", None),
                 include_group_decision=False,
             )
             return (
@@ -2530,6 +2531,7 @@ class MultiHostSession:
                                     scope_kind=channel,
                                     at=self.now(),
                                     voice_policy=voice_hint,
+                                    host_context=getattr(getattr(self, "bridge", None), "context", None),
                                     group_admission=group_admission,
                                     group_trigger=group_trigger,
                                     include_group_decision=(channel == "group"),
@@ -2638,6 +2640,11 @@ class MultiHostSession:
                         # 组装提示词要遍历来源依赖并逐节点读库；放在事件循环上会
                         # 让整条消息（以及同进程的群聊）一起卡住十几秒。
                         # 这一步是纯读：放到工作线程，锁仍是同一把，顺序不变。
+                        from .core_reply_context import extract_style_laya_selected_ids
+                        style_laya_selected_ids = (
+                            extract_style_laya_selected_ids(laya_turn_bundle)
+                            or extract_style_laya_selected_ids(presealed_laya_decision)
+                        )
                         prompt = await build_core_reply_prompt_async(
                             self.application, context, captured, at=prompt_at,
                             keyword_materials=keyword_entries,
@@ -2648,7 +2655,8 @@ class MultiHostSession:
                             official_knowledge_hits=official_knowledge_hits,
                             laya_decision=presealed_laya_decision,
                             prewarm=prewarm,
-                            style_query_vector=style_query_vector)
+                            style_query_vector=style_query_vector,
+                            style_laya_selected_ids=style_laya_selected_ids)
                         prompt_instruction = getattr(prompt, "context_instruction", prompt.instruction)
                         prompt_context_instruction = prompt_instruction
                         prompt_context_blocks = getattr(prompt, "context_blocks", ())

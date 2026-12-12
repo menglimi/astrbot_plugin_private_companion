@@ -426,6 +426,32 @@ def has_narrow_expression_style_candidates(application, context, at) -> bool:
         return False
 
 
+def extract_style_laya_selected_ids(source) -> tuple[str, ...] | None:
+    """Extract optional Laya-selected expression style signal IDs (None when absent/empty)."""
+    if source is None:
+        return None
+    raw = None
+    for key in ("style_laya_selected_ids", "laya_selected_ids", "selected_style_ids", "style_selected_ids"):
+        if isinstance(source, Mapping):
+            val = source.get(key)
+        else:
+            val = getattr(source, key, None)
+        if val is not None:
+            raw = val
+            break
+    if raw is None or isinstance(raw, (str, bytes)):
+        return None
+    try:
+        items = tuple(
+            item.strip()
+            for item in raw
+            if isinstance(item, str) and item.strip()
+        )
+    except TypeError:
+        return None
+    return items or None
+
+
 def _narrow_expression_style_contributions(contributions, style_decision, *, max_rules):
     """Narrow candidate-pool expression style rules by Laya reply_intent/reply_style."""
     if not contributions:
@@ -855,14 +881,14 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
         if valid_prewarm is not None and valid_prewarm.expression_preferences_block is not None:
             return valid_prewarm.expression_preferences_block
         from companion_v2.conversation.reply_settings import GROUP
-        from companion_v2.conversation.text_processing import text_policy
+        from companion_v2.conversation.text_processing import EXPRESSION_PREFERENCE_FIELDS, text_policy
         snapshot = application.reply_settings.snapshot(context.actor, context, at)
         settings = {name: snapshot.values[GROUP + "." + name]
-                    for name in ("style_prompt", "prompt_style_mode", "enable_humanized_expression",
-                                 "humanized_expression_prompt", "reply_length_preference",
-                                 "attention_drift_level")
+                    for name in EXPRESSION_PREFERENCE_FIELDS
                     if (GROUP + "." + name) in snapshot.values}
-        instruction = text_policy(settings).instruction
+        scope_kind = getattr(getattr(context, "scope", None), "kind", None)
+        scope_value = getattr(scope_kind, "value", "private") or "private"
+        instruction = text_policy(settings).instruction_for_scope(scope_value)
         return "\n\n【表达偏好】\n" + instruction if instruction else ""
 
     optional("expression_preferences", expression_preferences, stable=True)
@@ -1566,6 +1592,11 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                     pool = owner.contributions(snapshot, context, at, policy=policy, candidate_pool=True)
                     usage_map = owner.usage_map_for(context)
                 decay_hours = getattr(policy, "rotation_decay_hours", None)
+                resolved_style_laya_ids = (
+                    style_laya_selected_ids
+                    if style_laya_selected_ids is not None
+                    else extract_style_laya_selected_ids(laya_decision)
+                )
                 narrowed, selected_ids = select_semantic_style_contributions(
                     pool,
                     owner_key=owner_key,
@@ -1576,7 +1607,7 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                     decay_hours=decay_hours,
                     max_rules=rule_limit or 2,
                     style_decision=style_decision,
-                    laya_selected_ids=style_laya_selected_ids,
+                    laya_selected_ids=resolved_style_laya_ids,
                 )
                 if selected_ids:
                     expression_signal_ids.extend(selected_ids)

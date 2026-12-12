@@ -100,24 +100,19 @@ def read_recent_private_dialogue(application: Any, context: Any, *, at: Any, lim
     return tuple(result[-limit:])
 
 
-def _build_expression_preferences_block(reply_snapshot: Any) -> str | None:
+def _build_expression_preferences_block(reply_snapshot: Any, *, scope: str = "private") -> str | None:
     if reply_snapshot is None:
         return None
     try:
+        from companion_v2.conversation.text_processing import EXPRESSION_PREFERENCE_FIELDS
+
         values = reply_snapshot.values
         settings = {
             name: values[REPLY_SETTINGS_GROUP + "." + name]
-            for name in (
-                "style_prompt",
-                "prompt_style_mode",
-                "enable_humanized_expression",
-                "humanized_expression_prompt",
-                "reply_length_preference",
-                "attention_drift_level",
-            )
+            for name in EXPRESSION_PREFERENCE_FIELDS
             if (REPLY_SETTINGS_GROUP + "." + name) in values
         }
-        instruction = text_policy(settings).instruction
+        instruction = text_policy(settings).instruction_for_scope(scope)
         return "\n\n【表达偏好】\n" + instruction if instruction else ""
     except Exception:
         return None
@@ -176,7 +171,11 @@ def _sync_prewarm_core_reads(
             except Exception:
                 reply_snapshot = None
     out["reply_settings_snapshot"] = reply_snapshot
-    out["expression_preferences_block"] = _build_expression_preferences_block(reply_snapshot)
+    scope_kind = getattr(getattr(context, "scope", None), "kind", None)
+    scope_value = getattr(scope_kind, "value", "private") or "private"
+    out["expression_preferences_block"] = _build_expression_preferences_block(
+        reply_snapshot, scope=scope_value
+    )
     out["task_prompt_block"] = _build_task_prompt_block(application, context, at)
 
     runtime = getattr(application, "runtime", None)
