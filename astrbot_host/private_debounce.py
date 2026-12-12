@@ -661,6 +661,7 @@ class PrivateDebounce:
             deferral_satisfied=pending.deferral_satisfied,
             settle_override_seconds=pending.settle_override_seconds,
             image_only_burst=pending.is_pure_image_burst,
+            debounce_hold=True if pending.deferral_cue_active else None,
         )
 
     def _timing(self, pending):
@@ -733,6 +734,9 @@ class PrivateDebounce:
         initial_entries: tuple[tuple[Any, str, Any], ...] | list[tuple[Any, str, Any]] = (),
         initial_attachments: tuple[Any, ...] | list[Any] = (),
         prewarm_bundle: Any = None,
+        debounce_hold: bool | None = None,
+        prototype_router: Any = None,
+        query_vector: Any = None,
     ):
         """Register an event before the handler's first await.
 
@@ -776,7 +780,12 @@ class PrivateDebounce:
             pending = None
 
         incoming_has_image = any(_attachment_kind(part) == "Image" for part in incoming_attachments)
-        incoming_has_cue = has_deferral_or_media_cue(text)
+        incoming_has_cue = has_deferral_or_media_cue(
+            text,
+            debounce_hold=debounce_hold,
+            prototype_router=prototype_router,
+            query_vector=query_vector,
+        )
         incoming_pure_image = _is_pure_image_input(text, incoming_attachments)
         incoming_is_sticker = bool(
             incoming_pure_image and is_sticker_or_animated_image(event, incoming_attachments)

@@ -1,23 +1,26 @@
-"""Hybrid multimodal trigger gating for voice, reaction stickers, and proactive images.
+"""Zero-wordlist hybrid multimodal trigger gating for voice, stickers, and proactive images.
 
-Two-tier architecture:
-- Tier 1 (0ms deterministic rules):
-  * Always preserves explicit user requests (voice, singing, stickers, images)
-    and respects explicit text-only requests.
-  * Detects code blocks, stack traces, technical troubleshooting, serious
-    conflict / grief / crisis, and lengthy structured explanations to suppress
-    inappropriate random stickers and random voice flips.
-  * Evaluates visual-scene salience for proactive T2I thoughts/prompts so
-    purely abstract or logistical thoughts skip wasted image rolls and quota.
+Two-tier architecture (ZERO hardcoded natural-language keyword/regex wordlists):
+- Tier 1 (0ms deterministic structural guards + semantic routing):
+  * Preserves explicit user requests (voice, singing, stickers, images) and
+    respects explicit text-only requests strictly via ``TurnIntentBundle``
+    (``media_request``, ``turn_posture``, ``sticker_pref_signal``) with
+    offline ``<0.3 ms`` :class:`SemanticPrototypeRouter` Fail-Open fallback.
+  * Detects pure syntax/structural markers (fenced code blocks, code lines,
+    JSON/config blocks, stack traces, Markdown lists/headings/tables) and
+    enforces the A-class hard crisis floor (``has_hard_crisis_signal``).
+  * Evaluates visual-scene salience for proactive T2I thoughts/prompts via
+    compose JSON hitchhiking ``visual_worthy: bool``, falling back to a 2-class
+    ``SemanticPrototypeRouter`` (``visual_concrete`` vs ``abstract_logistical``,
+    ``<0.3 ms``, Fail-Open).
 - Tier 2 (3-mode semantic gate: ``multimodal_gate_engine``):
   * ``auto_jev`` (default): wires Laya's ``reply_form`` / ``reply_style`` and
     runs lightweight single-head Laya/JEV micro-checks (``sticker_appropriate``
-    before sticker Embedding + VLM review; ``visual_scene_worthy`` before
-    proactive T2I quota reservation), silently falling back to Tier 1 when
-    Laya/JEV is unconfigured or unavailable.
+    and ``visual_scene_worthy``), silently falling back to Tier 1 when
+    unconfigured or unavailable.
   * ``llm``: reuses the existing Task Model Router for compact JSON micro-checks
     with tight timeouts and fail-open fallback to Tier 1.
-  * ``rules_only``: 0ms Tier 1 suppressors only (zero model calls).
+  * ``rules_only``: 0ms Tier 1 structural + local prototype routing (zero LLM calls).
 """
 
 from __future__ import annotations
@@ -33,6 +36,12 @@ from types import SimpleNamespace
 from typing import Any
 
 from companion_v2.conversation.text_processing import mask_markdown_code
+from companion_v2.decision.prototype_router import (
+    DEFAULT_PROTOTYPE_THRESHOLD,
+    OFFLINE_MULTIMODAL_INTENT_ROUTES,
+    OFFLINE_VISUAL_SALIENCE_ROUTES,
+    SemanticPrototypeRouter,
+)
 from companion_v2.decision.turn_intent_bundle import (
     coerce_turn_intent_bundle,
     has_hard_crisis_signal,
@@ -58,51 +67,34 @@ LLM_MICRO_CHECK_MAX_TOKENS = 64
 
 NON_VISUAL_PROACTIVE_PURPOSES = frozenset({"reminder", "appointment", "balance"})
 
-# ---------------------------------------------------------------------------
-# Explicit user request & text-only detectors
-# ---------------------------------------------------------------------------
+_DEFAULT_INTENT_ROUTER: SemanticPrototypeRouter | None = None
+_DEFAULT_VISUAL_ROUTER: SemanticPrototypeRouter | None = None
 
-_TEXT_ONLY_RE = re.compile(
-    r"(?:^|[。！？!?，,；;\n])\s*(?:请|这次)?\s*(?:"
-    r"(?:只(?:用|要|发|回)?|仅(?:用|要)?|纯)\s*(?:文字|文本)"
-    r"|(?:不要|别|不用)\s*(?:发|用)?(?:语音|音频|tts)"
-    r"|\btext\s*only\b)",
-    re.IGNORECASE,
-)
 
-_NEGATED_VOICE_RE = re.compile(
-    r"(?:不要|别|不用).{0,6}(?:语音|音频|tts|唱歌)"
-    r"|\b(?:don't|do not|no)\s+(?:use\s+|send\s+)?(?:voice|audio|tts|sing)\b",
-    re.IGNORECASE,
-)
+def set_default_multimodal_intent_router(router: SemanticPrototypeRouter | None) -> None:
+    """Install (or clear) the offline embedding prototype router for multimodal intent fallback."""
+    global _DEFAULT_INTENT_ROUTER
+    _DEFAULT_INTENT_ROUTER = router
 
-_EXPLICIT_VOICE_REQUEST_RE = re.compile(
-    r"(?:发|来|给|用).{0,4}语音"
-    r"|唱一?[首段]歌"
-    r"|\b(?:send|reply\s+with)\s+(?:a\s+)?voice\s+(?:message|note|reply)\b",
-    re.IGNORECASE,
-)
 
-_NEGATED_STICKER_RE = re.compile(
-    r"(?:不要|别|不用).{0,6}(?:表情包|贴纸|sticker|meme)"
-    r"|\b(?:no|don't|do not)\s+(?:send\s+)?(?:stickers?|memes?)\b",
-    re.IGNORECASE,
-)
+def get_default_multimodal_intent_router() -> SemanticPrototypeRouter | None:
+    """Return the installed offline multimodal intent prototype router, if built."""
+    return _DEFAULT_INTENT_ROUTER
 
-_EXPLICIT_STICKER_REQUEST_RE = re.compile(
-    r"(?:发|来|给).{0,4}(?:表情包|斗图|贴纸)"
-    r"|\b(?:send|drop)\s+(?:a\s+)?(?:sticker|meme)\b",
-    re.IGNORECASE,
-)
 
-_NEGATED_IMAGE_RE = re.compile(
-    r"(?:不要|别|不用).{0,6}(?:画图|生图|配图)"
-    r"|\b(?:no|don't|do not)\s+(?:draw|generate)\s+(?:an?\s+)?(?:image|picture)\b",
-    re.IGNORECASE,
-)
+def set_default_visual_scene_router(router: SemanticPrototypeRouter | None) -> None:
+    """Install (or clear) the 2-class embedding prototype router for proactive visual salience."""
+    global _DEFAULT_VISUAL_ROUTER
+    _DEFAULT_VISUAL_ROUTER = router
+
+
+def get_default_visual_scene_router() -> SemanticPrototypeRouter | None:
+    """Return the installed offline 2-class visual salience prototype router, if built."""
+    return _DEFAULT_VISUAL_ROUTER
+
 
 # ---------------------------------------------------------------------------
-# Tier 1 (0ms) Hard Suppressors
+# Tier 1 (0ms) Pure Syntax / Structural Suppressors (ZERO natural-language wordlists)
 # ---------------------------------------------------------------------------
 
 _FENCED_CODE_RE = re.compile(r"```[\s\S]*?```|~~~[\s\S]*?~~~")
@@ -138,79 +130,9 @@ _STACK_TRACE_RE = re.compile(
     re.IGNORECASE | re.MULTILINE,
 )
 
-_TECH_STRONG_RE = re.compile(
-    r"(?:报错信息|错误日志|崩溃日志|堆栈信息|\bstack\s*trace\b|\bsegfault\b|\bmerge\s*conflict\b|\boom\b)",
-    re.IGNORECASE,
-)
-
-_TECH_TOKEN_RE = re.compile(
-    r"\b(?:python|typescript|rust|docker|compose|k8s|nginx|redis|postgres|sqlite|pytest|git|asyncio|fastapi|http|tcp|ssh|ssl|jwt|oom|cuda|api|endpoint|404|500|502|503|504)\b",
-    re.IGNORECASE,
-)
-
-_TECH_PROBLEM_RE = re.compile(
-    r"(?:报错|崩溃|死锁|\b(?:debug|error|exception|crash|failed)\b)",
-    re.IGNORECASE,
-)
-
-# Offline-only fallback when Laya turn_posture is unavailable; acute self-harm is
-# always enforced unconditionally by ``has_hard_crisis_signal`` (A-class safety).
-_SERIOUS_CONFLICT_RE = re.compile(
-    r"(?:我们.{0,2}谈谈|很生气|抢救|葬礼"
-    r"|\b(?:we need to talk|be serious|passed away|funeral)\b)",
-    re.IGNORECASE,
-)
-
-_DISCLAIMER_CLAUSE_RE = re.compile(
-    r"(?:不适合|避免|不要用于|勿用于|切勿用于)[^。！？!?\n；;]{0,60}",
-    re.IGNORECASE,
-)
-
 _LIST_ITEM_RE = re.compile(r"^\s*(?:\d+[.、)）]|[-*•])\s+\S", re.MULTILINE)
 _MD_HEADING_RE = re.compile(r"^\s*#{1,4}\s+\S", re.MULTILINE)
 _MD_TABLE_SEP_RE = re.compile(r"^\s*\|?(?:\s*:?-+:?\s*\|)+\s*:?-+:?\s*\|?\s*$", re.MULTILINE)
-_DISCOURSE_STRUCTURE_RE = re.compile(
-    r"(?:首先|其次|第三|最后|第一步|第二步|第三步|步骤如下|原因如下|解决方案|注意事项|总结如下|对比如下|综上|要点如下)",
-)
-
-# ---------------------------------------------------------------------------
-# Tier 1 Visual-Scene Salience (Proactive T2I)
-# ---------------------------------------------------------------------------
-
-_VISUAL_SCENE_ZH_RE = re.compile(
-    r"(?:窗边|窗台|窗口|阳光|夕阳|晚霞|晨光|日出|日落|月光|月亮|星空|夜景|霓虹|街灯|路灯|"
-    r"雨滴|雨天|下雨|雪景|下雪|云朵|天空|海边|沙滩|森林|山顶|公园|花园|樱花|落叶|花瓣|花束|"
-    r"咖啡|奶茶|热茶|茶杯|杯子|早餐|午餐|晚饭|晚餐|蛋糕|甜点|面包|拉面|火锅|水果|餐桌|厨房|"
-    r"书桌|木桌|桌面|卧室|客厅|阳台|书房|咖啡馆|书店|电影院|街景|巷子|地铁|车站|校园|操场|"
-    r"小猫|猫咪|小狗|狗狗|宠物|植物|绿植|盆栽|水彩|插画|手绘|静物|风景|画面|光影|暖光|柔光|"
-    r"镜头|特写|自拍|合照|穿搭|裙子|外套|毛衣|围巾|帽子|雨伞|风铃|台灯|蜡烛|壁炉|画布|相机|"
-    r"书本|打开的书|笔记本|耳机|吉他|钢琴|涂鸦|照片|拍下|拍了一张|画下来|风景照)",
-)
-
-_VISUAL_SCENE_EN_RE = re.compile(
-    r"\b(?:sunlight|sunset|sunrise|golden\s+hour|twilight|moonlight|starry|sky|clouds|window|"
-    r"desk|table|wooden|coffee|tea|latte|cup|mug|cake|dessert|breakfast|dinner|book|bedroom|"
-    r"balcony|cafe|bookstore|street|alley|park|garden|beach|ocean|forest|mountain|rain|rainy|"
-    r"snow|snowy|cherry\s+blossom|flower|flowers|petal|cat|kitten|dog|puppy|lighting|warm\s+light|"
-    r"soft\s+light|neon|bokeh|cinematic|illustration|watercolor|still\s+life|scenery|landscape|"
-    r"portrait|selfie|outfit|dress|coat|sweater|scarf|umbrella|lamp|candle|camera|aesthetic|"
-    r"cozy\s+room|wearing|holding|sitting\s+by|walking\s+along|looking\s+out)\b",
-    re.IGNORECASE,
-)
-
-_ABSTRACT_NON_VISUAL_ZH_RE = re.compile(
-    r"(?:提醒(?:对方|一下|他|她|你)?|吃药|喝水|早点睡|按时|待办|日程|安排|开会|会议|打卡|"
-    r"核对|确认一下|问一下|打个招呼|在不在|睡了吗|起床了吗|干嘛呢|忙吗|忙不忙|怎么样了|"
-    r"思路|方案|架构|边界|沟通方式|关系维护|情绪调节|心理建设|复盘|反思|总结一下|规划一下|"
-    r"计划一下|整理一下|预算|余额|账单|账号|设置|配置|权限|效率|习惯养成|抽象|哲理|逻辑)",
-)
-
-_ABSTRACT_NON_VISUAL_EN_RE = re.compile(
-    r"\b(?:remind(?:er)?|todo|to-do|schedule|appointment|meeting|check[\s-]?in|follow[\s-]?up|"
-    r"confirm|verify|abstract|reflection|planning|summary|summarize|budget|balance|account|"
-    r"settings?|configuration|boundary|boundaries|architecture|workflow|productivity|ping)\b",
-    re.IGNORECASE,
-)
 
 
 @dataclass(frozen=True)
@@ -302,14 +224,40 @@ def _strip_code_for_intent(text: str) -> str:
     return _FENCED_CODE_RE.sub(" ", text)
 
 
-def is_text_only_request(text: Any, *, turn_intent_bundle: Any = None) -> bool:
+def _route_offline_multimodal_intent(
+    *,
+    prototype_router: SemanticPrototypeRouter | None = None,
+    query_vector: Any = None,
+    threshold: float | None = None,
+) -> str | None:
+    """Zero-wordlist ``<0.3 ms`` offline prototype fallback (strict Fail-Open)."""
+    router = prototype_router if prototype_router is not None else _DEFAULT_INTENT_ROUTER
+    if router is None or not router.is_ready or query_vector is None:
+        return None
+    hit = router.route_vector(
+        query_vector,
+        threshold=DEFAULT_PROTOTYPE_THRESHOLD if threshold is None else threshold,
+    )
+    return hit.route if hit.matched else None
+
+
+def is_text_only_request(
+    text: Any,
+    *,
+    turn_intent_bundle: Any = None,
+    prototype_router: SemanticPrototypeRouter | None = None,
+    query_vector: Any = None,
+) -> bool:
+    """Return True strictly from ``TurnIntentBundle`` or offline ``SemanticPrototypeRouter`` (Fail-Open)."""
+    del text
     bundle = coerce_turn_intent_bundle(turn_intent_bundle)
-    if bundle is not None and bundle.is_laya_bundle and bundle.has_head("media_request"):
+    if bundle is not None and bundle.is_authoritative and bundle.has_head("media_request"):
         return bundle.media_request == "text_only"
-    if not isinstance(text, str) or not text.strip():
-        return False
-    prose = _strip_code_for_intent(text)
-    return bool(_TEXT_ONLY_RE.search(prose))
+    route = _route_offline_multimodal_intent(
+        prototype_router=prototype_router,
+        query_vector=query_vector,
+    )
+    return route == "text_only"
 
 
 def is_explicit_voice_request(
@@ -318,15 +266,17 @@ def is_explicit_voice_request(
     policy=None,
     primary_mention: bool = False,
     turn_intent_bundle: Any = None,
+    prototype_router: SemanticPrototypeRouter | None = None,
+    query_vector: Any = None,
 ) -> bool:
     """Return True when the user explicitly asks for voice or singing.
 
-    Explicit user voice requests MUST NEVER be blocked by heuristic or semantic gates.
-    When Laya ``media_request`` is present in ``turn_intent_bundle``, trust it
-    authoritatively instead of running regexes.
+    Authoritatively consumes ``TurnIntentBundle`` (``media_request``, ``voice_lang``),
+    falling back offline to ``SemanticPrototypeRouter`` (Fail-Open) and operator-configured
+    custom ``policy.keywords()`` — zero hardcoded natural-language regexes.
     """
     bundle = coerce_turn_intent_bundle(turn_intent_bundle)
-    if bundle is not None and bundle.is_laya_bundle and bundle.has_head("media_request"):
+    if bundle is not None and bundle.is_authoritative and bundle.has_head("media_request"):
         if bundle.media_request == "text_only":
             return False
         if bundle.media_request in {"voice", "voice_sing"}:
@@ -334,36 +284,42 @@ def is_explicit_voice_request(
         if bundle.has_head("voice_lang") and bundle.voice_lang != "auto":
             return True
         return bool(primary_mention)
-    if not isinstance(text, str) or not text.strip():
-        return bool(primary_mention)
-    prose = _strip_code_for_intent(text).strip()
-    if not prose:
-        return False
-    if is_text_only_request(prose, turn_intent_bundle=bundle) or _NEGATED_VOICE_RE.search(prose):
+    if is_text_only_request(
+        text,
+        turn_intent_bundle=bundle,
+        prototype_router=prototype_router,
+        query_vector=query_vector,
+    ):
         return False
     if primary_mention:
         return True
-    if _EXPLICIT_VOICE_REQUEST_RE.search(prose):
+    route = _route_offline_multimodal_intent(
+        prototype_router=prototype_router,
+        query_vector=query_vector,
+    )
+    if route == "voice_request":
         return True
-    try:
-        from companion_v2.conversation.voice_reply import requested_voice_language
-
-        if requested_voice_language(prose, turn_intent_bundle=bundle):
-            return True
-    except Exception:
-        pass
-    if policy is not None and callable(getattr(policy, "keywords", None)):
-        custom_keywords = policy.keywords()
-        lowered = prose.casefold()
-        if custom_keywords and any(word in lowered for word in custom_keywords):
-            return True
+    if isinstance(text, str) and text.strip():
+        prose = _strip_code_for_intent(text).strip()
+        if prose and policy is not None and callable(getattr(policy, "keywords", None)):
+            custom_keywords = policy.keywords()
+            lowered = prose.casefold()
+            if custom_keywords and any(word in lowered for word in custom_keywords):
+                return True
     return False
 
 
-def is_explicit_sticker_request(text: Any, *, turn_intent_bundle: Any = None) -> bool:
-    """Return True when the user explicitly requests a sticker/meme in this turn."""
+def is_explicit_sticker_request(
+    text: Any,
+    *,
+    turn_intent_bundle: Any = None,
+    prototype_router: SemanticPrototypeRouter | None = None,
+    query_vector: Any = None,
+) -> bool:
+    """Return True when the user explicitly requests a sticker/meme via bundle or prototype router."""
+    del text
     bundle = coerce_turn_intent_bundle(turn_intent_bundle)
-    if bundle is not None and bundle.is_laya_bundle:
+    if bundle is not None and bundle.is_authoritative:
         if bundle.has_head("media_request") and bundle.media_request == "text_only":
             return False
         if bundle.has_head("sticker_pref_signal"):
@@ -373,12 +329,11 @@ def is_explicit_sticker_request(text: Any, *, turn_intent_bundle: Any = None) ->
                 return True
         if bundle.has_head("media_request"):
             return bundle.media_request == "sticker"
-    if not isinstance(text, str) or not text.strip():
-        return False
-    prose = _strip_code_for_intent(text).strip()
-    if not prose or _NEGATED_STICKER_RE.search(prose) or is_text_only_request(prose, turn_intent_bundle=bundle):
-        return False
-    return bool(_EXPLICIT_STICKER_REQUEST_RE.search(prose))
+    route = _route_offline_multimodal_intent(
+        prototype_router=prototype_router,
+        query_vector=query_vector,
+    )
+    return route == "sticker_request"
 
 
 def is_explicit_image_request(
@@ -386,29 +341,21 @@ def is_explicit_image_request(
     *,
     has_images: bool = False,
     turn_intent_bundle: Any = None,
+    prototype_router: SemanticPrototypeRouter | None = None,
+    query_vector: Any = None,
 ) -> bool:
+    """Return True when the user explicitly requests image generation/editing via bundle or prototype router."""
+    del text, has_images
     bundle = coerce_turn_intent_bundle(turn_intent_bundle)
-    if isinstance(text, str) and text.strip():
-        prose = _strip_code_for_intent(text).strip()
-    else:
-        prose = ""
-    if prose and (_NEGATED_IMAGE_RE.search(prose) or is_text_only_request(prose, turn_intent_bundle=bundle)):
-        return False
-    if bundle is not None and bundle.is_laya_bundle and bundle.has_head("media_request"):
+    if bundle is not None and bundle.is_authoritative and bundle.has_head("media_request"):
+        if bundle.media_request == "text_only":
+            return False
         return bundle.media_request in {"image_gen", "image_edit"}
-    if not prose:
-        return False
-    try:
-        from companion_v2.conversation.media.output_settings import is_rule_image_request
-
-        return bool(is_rule_image_request(
-            prose,
-            has_images=has_images,
-            turn_intent_bundle=bundle,
-            explicit_only=True,
-        ))
-    except Exception:
-        return False
+    route = _route_offline_multimodal_intent(
+        prototype_router=prototype_router,
+        query_vector=query_vector,
+    )
+    return route == "image_request"
 
 
 def _has_code_block(text: str) -> bool:
@@ -419,17 +366,6 @@ def _has_code_block(text: str) -> bool:
     if len(_CODE_LINE_RE.findall(text)) >= 2:
         return True
     if len(_JSON_OR_CONFIG_LINE_RE.findall(text)) >= 4 and ("{" in text and "}" in text):
-        return True
-    return False
-
-
-def _has_technical_troubleshooting(text: str) -> bool:
-    if not text:
-        return False
-    if _TECH_STRONG_RE.search(text):
-        return True
-    tech_tokens = {match.group(0).casefold() for match in _TECH_TOKEN_RE.finditer(text)}
-    if len(tech_tokens) >= 2 and _TECH_PROBLEM_RE.search(text):
         return True
     return False
 
@@ -446,9 +382,8 @@ def _has_lengthy_structured_explanation(reply_text: str) -> bool:
     has_table = bool(_MD_TABLE_SEP_RE.search(stripped))
     if length >= 120 and (list_count >= 3 or has_heading or has_table):
         return True
-    if length >= 360:
-        if stripped.count("\n") >= 4 or len(_DISCOURSE_STRUCTURE_RE.findall(stripped)) >= 2:
-            return True
+    if length >= 360 and stripped.count("\n") >= 4:
+        return True
     return False
 
 
@@ -458,23 +393,24 @@ def detect_suppressor_signals(
     reply_text: str = "",
     intent_text: str = "",
     turn_intent_bundle: Any = None,
+    prototype_router: SemanticPrototypeRouter | None = None,
+    query_vector: Any = None,
 ) -> tuple[str, ...]:
-    """Tier 1 (0ms) hard suppressor detector for inappropriate stickers / random voice flips.
+    """Tier 1 (0ms) zero-wordlist suppressor detector for stickers / random voice flips.
 
-    Structural guards (fenced code blocks, stack traces, markdown tables, lengthy
-    structured replies) and the extreme self-harm safety floor always run
-    deterministically. When Laya ``turn_posture`` is available in
-    ``turn_intent_bundle``, it takes precedence over ``_SERIOUS_CONFLICT_RE`` so
-    playful banter is not misclassified as a serious conflict.
+    Runs ONLY:
+    1. Pure syntax/structural checks (fenced code, code lines, JSON blocks, stack traces,
+       lengthy structured Markdown replies).
+    2. A-class hard safety crisis floor (``has_hard_crisis_signal``).
+    3. ``TurnIntentBundle.turn_posture`` (``serious``/``distressed``/``hostile``),
+       falling back offline to ``SemanticPrototypeRouter`` (Fail-Open).
     """
     user = str(user_text or "").strip()
     reply = str(reply_text or "").strip()
-    # Strip negative disclaimer clauses inside sticker intents (e.g. "不适合严肃、悲伤、冲突语境")
-    # so policy descriptions do not trigger false positives.
-    intent_clean = _DISCLAIMER_CLAUSE_RE.sub(" ", str(intent_text or "").strip())
+    intent_clean = str(intent_text or "").strip()
     combined_primary = "\n".join(part for part in (user, reply) if part)
     combined_all = "\n".join(part for part in (user, reply, intent_clean) if part)
-    if not combined_all:
+    if not combined_all and turn_intent_bundle is None and query_vector is None:
         return ()
 
     tags: list[str] = []
@@ -482,17 +418,20 @@ def detect_suppressor_signals(
         tags.append("code_block")
     if _STACK_TRACE_RE.search(combined_all):
         tags.append("stack_trace")
-    if _has_technical_troubleshooting(combined_all):
-        tags.append("technical_troubleshooting")
 
     bundle = coerce_turn_intent_bundle(turn_intent_bundle)
     if has_hard_crisis_signal(combined_primary or intent_clean):
         tags.append("serious_conflict")
-    elif bundle is not None and bundle.is_laya_bundle and bundle.has_head("turn_posture"):
+    elif bundle is not None and bundle.is_authoritative and bundle.has_head("turn_posture"):
         if bundle.turn_posture in {"serious", "distressed", "hostile"}:
             tags.append("serious_conflict")
-    elif _SERIOUS_CONFLICT_RE.search(combined_primary or intent_clean):
-        tags.append("serious_conflict")
+    else:
+        route = _route_offline_multimodal_intent(
+            prototype_router=prototype_router,
+            query_vector=query_vector,
+        )
+        if route == "serious_conflict":
+            tags.append("serious_conflict")
 
     if _has_lengthy_structured_explanation(reply):
         tags.append("lengthy_structured_explanation")
@@ -555,6 +494,8 @@ def evaluate_voice_turn_gate(
     primary_mention: bool = False,
     laya_decision: Mapping[str, Any] | None = None,
     turn_intent_bundle: Any = None,
+    prototype_router: SemanticPrototypeRouter | None = None,
+    query_vector: Any = None,
     engine: str = DEFAULT_MULTIMODAL_GATE_ENGINE,
     random_flip: bool = False,
     channel: str | None = None,
@@ -565,7 +506,12 @@ def evaluate_voice_turn_gate(
     elapsed = lambda: round((perf_counter() - started) * 1000)
     active_bundle = turn_intent_bundle if resolved_engine != "rules_only" else None
 
-    if is_text_only_request(user_text, turn_intent_bundle=active_bundle):
+    if is_text_only_request(
+        user_text,
+        turn_intent_bundle=active_bundle,
+        prototype_router=prototype_router,
+        query_vector=query_vector,
+    ):
         return GateDecision(False, "user_text_only_request", "tier1_rule", resolved_engine, elapsed_ms=elapsed())
 
     if is_explicit_voice_request(
@@ -573,6 +519,8 @@ def evaluate_voice_turn_gate(
         policy=policy,
         primary_mention=primary_mention,
         turn_intent_bundle=active_bundle,
+        prototype_router=prototype_router,
+        query_vector=query_vector,
     ):
         return GateDecision(True, "explicit_voice_request", "explicit_override", resolved_engine, elapsed_ms=elapsed())
 
@@ -590,7 +538,12 @@ def evaluate_voice_turn_gate(
             elapsed_ms=elapsed(),
         )
 
-    tags = detect_suppressor_signals(user_text=user_text, turn_intent_bundle=active_bundle)
+    tags = detect_suppressor_signals(
+        user_text=user_text,
+        turn_intent_bundle=active_bundle,
+        prototype_router=prototype_router,
+        query_vector=query_vector,
+    )
     if tags:
         return GateDecision(
             False,
@@ -642,6 +595,8 @@ def evaluate_voice_delivery_gate(
     singing: bool = False,
     laya_decision: Mapping[str, Any] | None = None,
     turn_intent_bundle: Any = None,
+    prototype_router: SemanticPrototypeRouter | None = None,
+    query_vector: Any = None,
     engine: str = DEFAULT_MULTIMODAL_GATE_ENGINE,
     authored_spans: bool = False,
 ) -> GateDecision:
@@ -653,13 +608,20 @@ def evaluate_voice_delivery_gate(
 
     if singing:
         return GateDecision(True, "singing_override", "explicit_override", resolved_engine, elapsed_ms=elapsed())
-    if is_text_only_request(user_text, turn_intent_bundle=active_bundle):
+    if is_text_only_request(
+        user_text,
+        turn_intent_bundle=active_bundle,
+        prototype_router=prototype_router,
+        query_vector=query_vector,
+    ):
         return GateDecision(False, "user_text_only_request", "tier1_rule", resolved_engine, elapsed_ms=elapsed())
     if is_explicit_voice_request(
         user_text,
         policy=policy,
         primary_mention=primary_mention,
         turn_intent_bundle=active_bundle,
+        prototype_router=prototype_router,
+        query_vector=query_vector,
     ):
         return GateDecision(True, "explicit_voice_request", "explicit_override", resolved_engine, elapsed_ms=elapsed())
 
@@ -677,7 +639,11 @@ def evaluate_voice_delivery_gate(
         )
 
     tags = detect_suppressor_signals(
-        user_text=user_text, reply_text=reply_text, turn_intent_bundle=active_bundle,
+        user_text=user_text,
+        reply_text=reply_text,
+        turn_intent_bundle=active_bundle,
+        prototype_router=prototype_router,
+        query_vector=query_vector,
     )
     if tags:
         # Preserve explicitly authored spoken spans outside fenced code ONLY when the
@@ -728,6 +694,8 @@ def evaluate_sticker_turn_gate(
     user_text: str = "",
     laya_decision: Mapping[str, Any] | None = None,
     turn_intent_bundle: Any = None,
+    prototype_router: SemanticPrototypeRouter | None = None,
+    query_vector: Any = None,
     engine: str = DEFAULT_MULTIMODAL_GATE_ENGINE,
     explicit_request: bool = False,
 ) -> GateDecision:
@@ -737,12 +705,27 @@ def evaluate_sticker_turn_gate(
     elapsed = lambda: round((perf_counter() - started) * 1000)
     active_bundle = turn_intent_bundle if resolved_engine != "rules_only" else None
 
-    if explicit_request or is_explicit_sticker_request(user_text, turn_intent_bundle=active_bundle):
+    if explicit_request or is_explicit_sticker_request(
+        user_text,
+        turn_intent_bundle=active_bundle,
+        prototype_router=prototype_router,
+        query_vector=query_vector,
+    ):
         return GateDecision(True, "explicit_sticker_request", "explicit_override", resolved_engine, elapsed_ms=elapsed())
-    if is_text_only_request(user_text, turn_intent_bundle=active_bundle):
+    if is_text_only_request(
+        user_text,
+        turn_intent_bundle=active_bundle,
+        prototype_router=prototype_router,
+        query_vector=query_vector,
+    ):
         return GateDecision(False, "user_text_only_request", "tier1_rule", resolved_engine, elapsed_ms=elapsed())
 
-    tags = detect_suppressor_signals(user_text=user_text, turn_intent_bundle=active_bundle)
+    tags = detect_suppressor_signals(
+        user_text=user_text,
+        turn_intent_bundle=active_bundle,
+        prototype_router=prototype_router,
+        query_vector=query_vector,
+    )
     if tags:
         return GateDecision(False, tags[0], "tier1_rule", resolved_engine, suppressor_tags=tags, elapsed_ms=elapsed())
 
@@ -778,10 +761,22 @@ def evaluate_visual_scene_tier1(
     body_text: str = "",
     purpose: str = "",
     visual_worthy: bool | None = None,
+    prototype_router: SemanticPrototypeRouter | None = None,
+    query_vector: Any = None,
     diagnostic: bool = False,
     engine: str = DEFAULT_MULTIMODAL_GATE_ENGINE,
 ) -> GateDecision:
-    """0ms visual-scene salience check for proactive generated images."""
+    """Zero-wordlist visual-scene salience check for proactive generated images.
+
+    Precedence:
+    1. ``diagnostic=True`` -> explicit bypass.
+    2. Pure structural / A-class hard-crisis suppressors (code/stack_trace/crisis).
+    3. Authoritative compose JSON hitchhike ``visual_worthy: bool``.
+    4. Offline 2-class ``SemanticPrototypeRouter`` (``visual_concrete`` vs
+       ``abstract_logistical``, ``<0.3 ms``, Fail-Open).
+    5. Structural metadata (``purpose in NON_VISUAL_PROACTIVE_PURPOSES`` or
+       ultra-short prompt ``< 8`` chars) -> skip; otherwise Fail-Open allow.
+    """
     started = perf_counter()
     resolved_engine = normalize_gate_engine(engine)
     elapsed = lambda: round((perf_counter() - started) * 1000)
@@ -794,12 +789,11 @@ def evaluate_visual_scene_tier1(
     body = str(body_text or "").strip()
     purpose_clean = str(purpose or "").strip().lower()
 
-    if not thought and not prompt and not body and not purpose_clean and type(visual_worthy) is not bool:
+    if not thought and not prompt and not body and not purpose_clean and type(visual_worthy) is not bool and query_vector is None:
         return GateDecision(True, "no_text_context", "default_allow", resolved_engine, elapsed_ms=elapsed())
 
-    combined = "\n".join(part for part in (thought, body, prompt) if part)
     tags = detect_suppressor_signals(user_text=thought, reply_text=body or prompt)
-    if any(tag in {"code_block", "stack_trace", "technical_troubleshooting", "serious_conflict"} for tag in tags):
+    if any(tag in {"code_block", "stack_trace", "serious_conflict"} for tag in tags):
         return GateDecision(
             False,
             "non_visual_serious_or_technical",
@@ -814,25 +808,19 @@ def evaluate_visual_scene_tier1(
             return GateDecision(True, "compose_visual_worthy_true", "compose_schema", resolved_engine, elapsed_ms=elapsed())
         return GateDecision(False, "compose_visual_worthy_false", "compose_schema", resolved_engine, elapsed_ms=elapsed())
 
-    def _has_visual(text: str) -> bool:
-        return bool(text and (_VISUAL_SCENE_ZH_RE.search(text) or _VISUAL_SCENE_EN_RE.search(text)))
+    active_visual_router = prototype_router if prototype_router is not None else _DEFAULT_VISUAL_ROUTER
+    if active_visual_router is not None and active_visual_router.is_ready and query_vector is not None:
+        hit = active_visual_router.route_vector(query_vector)
+        if hit.matched and hit.route == "visual_concrete":
+            return GateDecision(True, "visual_scene_salient", "prototype_router", resolved_engine, elapsed_ms=elapsed())
+        if hit.matched and hit.route == "abstract_logistical":
+            return GateDecision(False, "non_visual_abstract_prototype", "prototype_router", resolved_engine, elapsed_ms=elapsed())
 
-    def _has_abstract(text: str) -> bool:
-        return bool(text and (_ABSTRACT_NON_VISUAL_ZH_RE.search(text) or _ABSTRACT_NON_VISUAL_EN_RE.search(text)))
-
-    if prompt:
-        if _has_visual(prompt) or _has_visual(body) or _has_visual(thought):
-            return GateDecision(True, "visual_scene_salient", "tier1_rule", resolved_engine, elapsed_ms=elapsed())
-        if _has_abstract(combined) or purpose_clean in NON_VISUAL_PROACTIVE_PURPOSES or len(prompt) < 8:
-            return GateDecision(False, "non_visual_abstract_prompt", "tier1_rule", resolved_engine, elapsed_ms=elapsed())
-        return GateDecision(True, "tier1_visual_pass", "default_allow", resolved_engine, elapsed_ms=elapsed())
-
-    # Preflight stage (before model composes an image_prompt): suppress only clearly
-    # non-visual logistical/abstract thoughts without concrete scene cues.
-    if purpose_clean in NON_VISUAL_PROACTIVE_PURPOSES and not _has_visual(thought):
+    if purpose_clean in NON_VISUAL_PROACTIVE_PURPOSES:
         return GateDecision(False, "non_visual_purpose", "tier1_rule", resolved_engine, elapsed_ms=elapsed())
-    if _has_abstract(thought) and not _has_visual(thought):
-        return GateDecision(False, "non_visual_abstract_thought", "tier1_rule", resolved_engine, elapsed_ms=elapsed())
+    combined_len = len(prompt) + len(thought) + len(body)
+    if combined_len < 4:
+        return GateDecision(False, "non_visual_short_prompt", "tier1_rule", resolved_engine, elapsed_ms=elapsed())
     return GateDecision(True, "tier1_visual_pass", "default_allow", resolved_engine, elapsed_ms=elapsed())
 
 
@@ -1042,6 +1030,8 @@ async def evaluate_sticker_gate(
     intent_text: str = "",
     laya_decision: Mapping[str, Any] | None = None,
     turn_intent_bundle: Any = None,
+    prototype_router: SemanticPrototypeRouter | None = None,
+    query_vector: Any = None,
     engine: str = DEFAULT_MULTIMODAL_GATE_ENGINE,
     application=None,
     context=None,
@@ -1059,9 +1049,19 @@ async def evaluate_sticker_gate(
 
     if diagnostic:
         return GateDecision(True, "diagnostic_bypass", "explicit_override", resolved_engine, elapsed_ms=elapsed())
-    if explicit_request or is_explicit_sticker_request(user_text, turn_intent_bundle=active_bundle):
+    if explicit_request or is_explicit_sticker_request(
+        user_text,
+        turn_intent_bundle=active_bundle,
+        prototype_router=prototype_router,
+        query_vector=query_vector,
+    ):
         return GateDecision(True, "explicit_sticker_request", "explicit_override", resolved_engine, elapsed_ms=elapsed())
-    if is_text_only_request(user_text, turn_intent_bundle=active_bundle):
+    if is_text_only_request(
+        user_text,
+        turn_intent_bundle=active_bundle,
+        prototype_router=prototype_router,
+        query_vector=query_vector,
+    ):
         return GateDecision(False, "user_text_only_request", "tier1_rule", resolved_engine, elapsed_ms=elapsed())
 
     tags = detect_suppressor_signals(
@@ -1069,6 +1069,8 @@ async def evaluate_sticker_gate(
         reply_text=reply_text,
         intent_text=intent_text,
         turn_intent_bundle=active_bundle,
+        prototype_router=prototype_router,
+        query_vector=query_vector,
     )
     if tags:
         return GateDecision(
@@ -1152,6 +1154,8 @@ async def evaluate_visual_scene_gate(
     body_text: str = "",
     purpose: str = "",
     visual_worthy: bool | None = None,
+    prototype_router: SemanticPrototypeRouter | None = None,
+    query_vector: Any = None,
     engine: str = DEFAULT_MULTIMODAL_GATE_ENGINE,
     application=None,
     context=None,
@@ -1181,6 +1185,8 @@ async def evaluate_visual_scene_gate(
         body_text=body_text,
         purpose=purpose,
         visual_worthy=visual_worthy,
+        prototype_router=prototype_router,
+        query_vector=query_vector,
         diagnostic=False,
         engine=resolved_engine,
     )

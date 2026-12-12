@@ -660,11 +660,131 @@ REACTION_EMOTION_ROUTES: tuple[PrototypeRoute, ...] = (
     ),
 )
 
+OFFLINE_VISUAL_SALIENCE_ROUTES: tuple[PrototypeRoute, ...] = (
+    PrototypeRoute(
+        name="visual_concrete",
+        threshold=0.60,
+        anchors=(
+            "夕阳柔和地照在靠窗的木桌上，桌角放着一杯冒热气的茶和一本摊开的书。",
+            "雨后的街巷灯光倒映在湿润石板路上，一只慵懒的小猫正蜷缩在咖啡馆窗台边。",
+            "刚搭配好今天出门的浅色针织穿搭，站在温暖自然光下想拍一张静物或风景照分享。",
+            "A cozy sunlit desk by the window with warm afternoon light, a steaming cup of coffee, and blooming flowers.",
+            "Concrete visual scenery, lighting, food, outfit, pet, or physical still-life moment worth illustrating as an image.",
+        ),
+        description="Concrete visual scene/object/lighting worth generating a proactive image",
+    ),
+    PrototypeRoute(
+        name="abstract_logistical",
+        threshold=0.60,
+        anchors=(
+            "只是提醒对方按时休息、吃药喝水，或者核对一下明天的待办日程、会议和账单余额。",
+            "梳理最近的沟通方式、关系边界、情绪调节思路或抽象的复盘总结与计划安排。",
+            "随口打个招呼问一句在不在、忙不忙、起床了吗或睡了吗，没有任何具体的画面场景。",
+            "A purely logistical reminder, schedule check-in, account status, abstract reflection, or casual ping with no visual scene.",
+            "Abstract reasoning, workflow planning, settings discussion, or administrative notification without tangible imagery.",
+        ),
+        description="Abstract, logistical, or administrative thought without concrete visual imagery",
+    ),
+)
+
+OFFLINE_MULTIMODAL_INTENT_ROUTES: tuple[PrototypeRoute, ...] = (
+    PrototypeRoute(
+        name="text_only",
+        anchors=(
+            "我现在不方便听音频，这次请只用文字回复，不要发语音或附带图片表情。",
+            "现在在开会或者安静场合，请纯文字说明清楚就好，别发语音消息。",
+            "Please reply with text only this time, do not send any voice notes, audio, or stickers.",
+            "只需要简洁的纯文本答复，不用发语音也不用配图或表情包。",
+        ),
+        description="User explicitly requests text-only response without voice or visual media",
+    ),
+    PrototypeRoute(
+        name="voice_request",
+        anchors=(
+            "能不能发一条语音消息给我听呀，想直接听你用声音把这句话念出来。",
+            "请用语音回复我，或者顺便清唱一小段歌给我听好不好。",
+            "Please send a voice message or read this aloud to me with audio.",
+            "用你温柔的声音发段语音说晚安，我想听你开口说话。",
+        ),
+        description="User explicitly asks for a voice message or singing",
+    ),
+    PrototypeRoute(
+        name="sticker_request",
+        anchors=(
+            "快发一张搞笑的表情包或者梗图过来，咱们来斗图玩玩吧。",
+            "请给我配一张贴合气氛的表情图或贴纸，想看看你图库里的表情包。",
+            "Drop a funny reaction sticker or meme to match this vibe.",
+            "帮我挑一张可爱的反应图发出来应景一下。",
+        ),
+        description="User explicitly asks for a sticker or reaction meme",
+    ),
+    PrototypeRoute(
+        name="image_request",
+        anchors=(
+            "帮我画一张具体的插画或配图，把刚刚描述的画面生成图片给我看。",
+            "能不能拍一张照片或者按这个要求重新画一张图，顺便改一下背景细节。",
+            "Please draw or generate an illustration of this scene, or edit the attached picture for me.",
+            "来生成一张符合这个场景设定的完整画面图片发给我。",
+        ),
+        description="User explicitly asks to generate or edit an image",
+    ),
+    PrototypeRoute(
+        name="serious_conflict",
+        anchors=(
+            "我现在真的很生气也很认真，我们需要郑重谈谈这个问题，请不要敷衍或开玩笑。",
+            "家里突发严重变故有人住院抢救或者离世了，我现在非常难受崩溃需要认真陪伴。",
+            "We need to have a serious talk right now; I am genuinely upset and dealing with a painful real-life loss.",
+            "这件事触碰到了我的严肃底线，请收起玩笑态度认真听我说完。",
+        ),
+        description="Serious conflict, real-life grief/emergency, or solemn discussion",
+    ),
+    PrototypeRoute(
+        name="casual_chat",
+        abstain_route=True,
+        anchors=(
+            "哈哈哈笑死我了，今晚下班要不要去吃碗热腾腾的拉面呀。",
+            "早安呀，今天外面天气真舒服，顺手分享一件好玩的小日常。",
+            "我朋友刚才跟我吐槽说他不想听语音，但那是在说他自己的事不是说你。",
+            "Just chatting casually about dinner, movies, jokes, or everyday trivia with a relaxed mood.",
+        ),
+        description="Ordinary relaxed chat, playful banter, or third-party anecdotes",
+    ),
+)
+
+OFFLINE_DEBOUNCE_HOLD_ROUTES: tuple[PrototypeRoute, ...] = (
+    PrototypeRoute(
+        name="deferral_hold",
+        threshold=0.60,
+        anchors=(
+            "先等一下别急着回复，我马上翻一下相册截张图发给你看。",
+            "稍等我一会儿，我话还没说完，紧接着还有几张图片和补充内容要发。",
+            "Hold on a second before replying, I am grabbing a screenshot and typing the rest right now.",
+            "先别动先听我把后面半句打完，我找一下刚才拍的照片立刻传上来。",
+            "稍等片刻，我正在整理要发给你的截图和细节，马上就发过来。",
+        ),
+        description="User signals a pause, upcoming attachment/image, or unfinished multi-part turn",
+    ),
+    PrototypeRoute(
+        name="complete_turn",
+        abstain_route=True,
+        anchors=(
+            "明天上午十点我们在地铁口碰面吃早午饭好不好？",
+            "我刚刚已经安全到家洗完澡准备休息了，今天玩得特别开心。",
+            "刚才路过书店买了一本很喜欢的小说，晚上打算配着热茶慢慢看。",
+            "Here is my complete question about tomorrow's schedule, let me know what you think.",
+        ),
+        description="Self-contained completed turn ready for immediate response",
+    ),
+)
+
 
 __all__ = [
     "DEFAULT_PROTOTYPE_THRESHOLD",
     "OFFLINE_AFFECT_CUE_ROUTES",
+    "OFFLINE_DEBOUNCE_HOLD_ROUTES",
+    "OFFLINE_MULTIMODAL_INTENT_ROUTES",
     "OFFLINE_PRIVATE_CLOSING_ROUTES",
+    "OFFLINE_VISUAL_SALIENCE_ROUTES",
     "OFFLINE_WAKE_URGENCY_ROUTES",
     "PrototypeMatch",
     "PrototypeRoute",
