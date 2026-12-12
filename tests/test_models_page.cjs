@@ -4581,3 +4581,108 @@ test('model-note uses block flow for prose+code while .cfg keeps flex, and reado
     h.page.unmount();
   }
 });
+
+test('voiceChanges, searchDirty, and layaChanges stay clean when optional backend fields are omitted or null', async () => {
+  const h = harness(), node = h.root();
+  h.page.mount(node);
+  try {
+    h.requests[0].resolve(status());
+    await flush();
+
+    // 1. Voice: omitted/null lang.bind and channel bindings must not trigger false-positive dirty state.
+    node.click('[data-model-tab]', {modelTab: 'voice'});
+    const voiceGet = h.requests.find(r => r.method === 'GET' && r.route === 'model/voice');
+    assert.ok(voiceGet, 'voice tab should request model/voice');
+    voiceGet.resolve({
+      languages: [
+        {k: 'zh', n: '中文'},
+        {k: 'ja', n: '日语', bind: null},
+        {k: 'en', n: '英语', bind: ''},
+      ],
+      channels: [
+        {k: 'private', n: '私聊', bindings: {zh: undefined, ja: null}},
+      ],
+      providers: [{id: 'tts-1', model: 'fish', voice: 'v1'}],
+      timeout_seconds: 30,
+      voice_enabled: true,
+      edit_token: TOKEN,
+    });
+    await flush();
+    assert.equal(h.page.isDirty(), false, 'omitted/null voice bindings must not report dirty on load');
+    assert.deepEqual(Array.from(h.page.changedFields()), []);
+    assert.match(node.innerHTML, /data-voice-save[^>]*disabled/);
+
+    // Real user edit marks dirty; reverting back to "" clears dirty cleanly.
+    node.change('[data-voice-provider]', {value: 'tts-1'});
+    assert.equal(h.page.isDirty(), true, 'selecting a voice provider should mark dirty');
+    node.change('[data-voice-provider]', {value: ''});
+    assert.equal(h.page.isDirty(), false, 'reverting voice provider back to empty should clear dirty');
+
+    // 2. Search: omitted/null deepseek_provider_id and source_priority must not trigger false-positive dirty state.
+    node.click('[data-model-tab]', {modelTab: 'search'});
+    const searchGet = h.requests.find(r => r.method === 'GET' && r.route === 'model/search');
+    assert.ok(searchGet, 'search tab should request model/search');
+    searchGet.resolve({
+      providers: [{id: 'ds-main', name: 'DeepSeek'}],
+      revision: 'search-r1',
+      provider_available: true,
+    });
+    await flush();
+    assert.equal(h.page.isDirty(), false, 'omitted deepseek_provider_id must not report dirty on load');
+    assert.deepEqual(Array.from(h.page.changedFields()), []);
+    assert.match(node.innerHTML, /data-search-save[^>]*disabled/);
+
+    // Real edit marks dirty; reverting clears dirty cleanly.
+    node.change('[data-search-provider]', {value: 'ds-main'});
+    assert.equal(h.page.isDirty(), true, 'selecting a search provider should mark dirty');
+    node.change('[data-search-provider]', {value: ''});
+    assert.equal(h.page.isDirty(), false, 'reverting search provider to empty should clear dirty');
+
+    // 3. Laya: omitted optional fields (endpoint/mode/enabled/timeout_seconds/remote_model/proxy) stay clean.
+    node.click('[data-model-tab]', {modelTab: 'laya'});
+    const layaGet = h.requests.find(r => r.method === 'GET' && r.route === 'model/laya');
+    const layaLogsGet = h.requests.find(r => r.method === 'GET' && r.route === 'model/laya/logs');
+    assert.ok(layaGet, 'laya tab should request model/laya');
+    layaGet.resolve({revision: 'laya-r1', package_installed: true});
+    layaLogsGet?.resolve({events: [], available: true});
+    await flush();
+    assert.equal(h.page.isDirty(), false, 'omitted optional laya fields must not report dirty on load');
+    assert.deepEqual(Array.from(h.page.changedFields()), []);
+    assert.match(node.innerHTML, /data-laya-save[^>]*disabled/);
+  } finally {
+    h.page.unmount();
+  }
+});
+
+test('models-page.css contains workspace, tabs, and Laya header on mobile to prevent horizontal overflow', () => {
+  const css = fs.readFileSync(path.resolve(__dirname, '../pages/陪伴小屋/models-page.css'), 'utf8');
+
+  for (const [label, pattern] of [
+    ['#modelWorkspace', /#modelWorkspace\{[^}]*min-width:0[^}]*max-width:100%/],
+    ['.model-workspace', /\.model-workspace,\.perception-scope\{[^}]*min-width:0;max-width:100%/],
+    ['.model-workspace-main', /\.model-workspace-main\{[^}]*min-width:0;max-width:100%/],
+    ['.model-tabs-wrap', /\.model-tabs-wrap\{[^}]*min-width:0;max-width:100%/],
+    ['.model-tabs', /\.model-tabs\{[^}]*min-width:0;max-width:100%;overflow-x:auto/],
+    ['.model-subpane', /\.model-subpane\{[^}]*min-width:0;max-width:100%/],
+    ['.model-card', /\.model-card\{[^}]*min-width:0;max-width:100%/],
+    ['.model-laya-section', /\.model-laya-section\{[^}]*grid-template-columns:minmax\(0,1fr\)[^}]*min-width:0;max-width:100%/],
+    ['.model-laya-deploy-body', /\.model-laya-deploy-body\{[^}]*grid-template-columns:minmax\(0,1fr\)[^}]*min-width:0/],
+    ['.model-laya-envbar', /\.model-laya-envbar\{[^}]*grid-template-columns:minmax\(0,1fr\)[^}]*min-width:0/],
+  ]) {
+    assert.match(css, pattern, `${label} must declare min-width:0 / max-width:100% containment`);
+  }
+
+  // Narrow-screen Laya header stacks in a non-wrapping column so flex-basis:100% on .model-phead>.model-grow
+  // never wraps .model-laya-head-actions into a second horizontal column past the panel width.
+  const media640 = css.slice(css.indexOf('@media(max-width:640px){'), css.indexOf('@media(max-width:480px){'));
+  assert.match(media640, /\.model-laya-head\{flex-direction:column;flex-wrap:nowrap;align-items:stretch\}/);
+  assert.match(media640, /\.model-phead\.model-laya-head>\.model-grow\{flex:0 0 auto;width:100%\}/);
+
+  const container560 = css.slice(css.indexOf('@container model-workspace (max-width:560px){'), css.lastIndexOf('@media(max-width:760px){'));
+  assert.match(container560, /\.model-laya-head\{flex-direction:column;flex-wrap:nowrap;align-items:stretch\}/);
+  assert.match(container560, /\.model-phead\.model-laya-head>\.model-grow\{flex:0 0 auto;width:100%\}/);
+
+  const mobile760 = css.slice(css.lastIndexOf('@media(max-width:760px){'));
+  assert.match(mobile760, /\.model-laya-head\{flex-direction:column;flex-wrap:nowrap;align-items:stretch\}/);
+  assert.match(mobile760, /\.model-phead\.model-laya-head>\.model-grow\{flex:0 0 auto;width:100%\}/);
+});

@@ -3956,21 +3956,23 @@ window.CompanionModelsPage = (() => {
     if (action === "retry") { retry(s, kind); return; } }
   /* ---------- voice model ---------- */
   const voiceCurrent = v => v.data.languages.find(l => l.k === v.ui.lang) || v.data.languages[0];
-  const voiceBinding = (v, lang) => v.draft.bindings[lang.k] ?? "";
-  const voiceChannelBinding = (v, channel, lang) => v.draft.channels?.[channel]?.[lang.k] ?? "";
+  const voiceBinding = (v, lang) => String(v.draft.bindings[lang.k] ?? "");
+  const voiceChannelBinding = (v, channel, lang) => String(v.draft.channels?.[channel]?.[lang.k] ?? "");
   const voiceChanges = v => { const changes = {};
-    for (const lang of v.data.languages) { const name = `voice_${lang.k}_provider_id`;
-      if (voiceBinding(v, lang) !== lang.bind) changes[name] = voiceBinding(v, lang); }
-    for (const channel of v.data.channels || []) for (const lang of v.data.languages) {
+    if (!v.data || !v.draft) return changes;
+    for (const lang of v.data.languages || []) { const name = `voice_${lang.k}_provider_id`;
+      const current = voiceBinding(v, lang), saved = String(lang.bind ?? "");
+      if (current !== saved) changes[name] = current; }
+    for (const channel of v.data.channels || []) for (const lang of v.data.languages || []) {
       const name = `voice_${channel.k}_${lang.k}_provider_id`;
-      const current = voiceChannelBinding(v, channel.k, lang), saved = channel.bindings?.[lang.k] ?? "";
+      const current = voiceChannelBinding(v, channel.k, lang), saved = String(channel.bindings?.[lang.k] ?? "");
       if (current !== saved) changes[name] = current;
     }
     if (v.draft.timeout_seconds !== v.data.timeout_seconds) changes.voice_timeout_seconds = v.draft.timeout_seconds;
     return changes; };
-  const voiceDirty = v => !!v.draft && Object.keys(voiceChanges(v)).length > 0;
-  const voiceDraft = data => ({bindings: Object.fromEntries(data.languages.map(lang => [lang.k, lang.bind])),
-    channels: Object.fromEntries((data.channels || []).map(channel => [channel.k, {...(channel.bindings || {})}])),
+  const voiceDirty = v => !!v.data && !!v.draft && Object.keys(voiceChanges(v)).length > 0;
+  const voiceDraft = data => ({bindings: Object.fromEntries((data.languages || []).map(lang => [lang.k, String(lang.bind ?? "")])),
+    channels: Object.fromEntries((data.channels || []).map(channel => [channel.k, Object.fromEntries(Object.entries(channel.bindings || {}).map(([k, val]) => [k, String(val ?? "")]))])),
     timeout_seconds: data.timeout_seconds});
   async function voiceRefresh(s) { const v = s.voice, ticket = version; if (v.loading) return; v.loading = true; v.notice = "正在读取语音配置…"; render();
     try { const data = await api("GET", path + "/voice"); if (!current(ticket, s)) return;
@@ -4336,28 +4338,25 @@ window.CompanionModelsPage = (() => {
     ["tool_need", "判断能力需求", "只提供能力提示，不负责授权或发起工具"],
   ];
   const layaDraftFrom = data => ({enabled: !!data.enabled, mode: data.mode || "local",
-    astrbot_provider_id: data.astrbot_provider_id || "",
-    request_format: data.request_format || "native", remote_model: data.remote_model || "",
-    endpoint: data.endpoint || "", local_model_path: data.local_model_path || "",
-    api_key: "", proxy: data.proxy || "", timeout_seconds: Number(data.timeout_seconds) || 20,
+    astrbot_provider_id: String(data.astrbot_provider_id ?? ""),
+    request_format: data.request_format || "native", remote_model: String(data.remote_model ?? ""),
+    endpoint: String(data.endpoint ?? ""), local_model_path: String(data.local_model_path ?? ""),
+    api_key: "", proxy: String(data.proxy ?? ""), timeout_seconds: Number(data.timeout_seconds) || 20,
     followup_confidence_threshold: Math.max(0, Math.min(100, Number(data.followup_confidence_threshold) || 0)),
     turn_intent_bundle_enabled: data.turn_intent_bundle_enabled === true,
     decision_fields: Object.fromEntries(LAYA_DECISION_FIELDS.map(([key]) => [key, data.decision_fields?.[key] !== false]))});
   const layaProxyValue = l => String(l.draft?.proxy ?? "").trim();
   const layaChanges = l => { const changes = {};
+    if (!l.data || !l.draft) return changes;
+    const saved = layaDraftFrom(l.data);
     ["enabled", "mode", "astrbot_provider_id", "request_format", "remote_model", "endpoint", "timeout_seconds", "local_model_path", "followup_confidence_threshold", "turn_intent_bundle_enabled"].forEach(key => {
-      const current = key === "request_format" ? l.data[key] || "native"
-        : key === "remote_model" || key === "local_model_path" || key === "astrbot_provider_id" ? l.data[key] || ""
-        : key === "followup_confidence_threshold" ? Math.max(0, Math.min(100, Number(l.data[key]) || 0))
-        : key === "turn_intent_bundle_enabled" ? l.data[key] === true
-        : l.data[key];
-      if (l.draft[key] !== current) changes[key] = l.draft[key]; });
-    if (LAYA_DECISION_FIELDS.some(([key]) => l.draft.decision_fields[key] !== (l.data.decision_fields?.[key] !== false)))
+      if (l.draft[key] !== saved[key]) changes[key] = l.draft[key]; });
+    if (LAYA_DECISION_FIELDS.some(([key]) => l.draft.decision_fields[key] !== saved.decision_fields[key]))
       changes.decision_fields = l.draft.decision_fields;
     if (l.draft.api_key) changes.api_key = l.draft.api_key;
     /* 代理不是密钥：清空输入框就是「直连」，所以空串也要能提交；只有与已保存地址
        不同才算改动，否则保存按钮会一直亮着。 */
-    if (layaProxyValue(l) !== String(l.data.proxy || "").trim()) changes.proxy = layaProxyValue(l);
+    if (layaProxyValue(l) !== String(l.data.proxy ?? "").trim()) changes.proxy = layaProxyValue(l);
     return changes; };
   const layaDirty = l => !!l.data && !!l.draft && Object.keys(layaChanges(l)).length > 0;
   const layaEndpointPath = value => String(value || "").trim().split(/[?#]/)[0].replace(/\/+$/, "");
@@ -4487,22 +4486,22 @@ window.CompanionModelsPage = (() => {
     else s.laya.logsError = true; }
   /* ---------- DeepSeek search binding ---------- */
   const searchDirty = x => !!x.data && !!x.draft
-    && (x.draft.deepseek_provider_id !== x.data.deepseek_provider_id
-        || (x.draft.source_priority || "auto") !== (x.data.source_priority || "auto"));
+    && (String(x.draft.deepseek_provider_id ?? "") !== String(x.data.deepseek_provider_id ?? "")
+        || String(x.draft.source_priority || "auto") !== String(x.data.source_priority || "auto"));
   async function searchRefresh(s) { const x = s.search, ticket = version; if (x.loading || x.busy) return;
     x.loading = true; x.notice = "正在读取搜索服务配置…"; render();
     try { const data = await api("GET", path + "/search"); if (!current(ticket, s)) return;
-      if (!searchDirty(x) || x.stale) x.draft = {deepseek_provider_id: data.deepseek_provider_id || "", source_priority: data.source_priority || "auto"};
+      if (!searchDirty(x) || x.stale) x.draft = {deepseek_provider_id: String(data.deepseek_provider_id ?? ""), source_priority: data.source_priority || "auto"};
       x.data = data; x.loaded = true; x.stale = false; x.bad = false;
       x.notice = data.provider_available ? "已读取 DeepSeek 搜索 Provider。" : "当前选择的 Provider 未加载或已失效；搜索会改用 AstrBot 里配置的搜索服务。";
     } catch (err) { if (!current(ticket, s)) return; x.bad = true; x.notice = fail(err, "无法读取搜索服务配置。"); }
     finally { x.loading = false; if (current(ticket, s)) render(); } }
   async function searchSave(s) { const x = s.search; if (x.busy || x.loading || !x.data || x.stale || !searchDirty(x)) return;
-    const ticket = version, changes = {deepseek_provider_id: x.draft.deepseek_provider_id,
+    const ticket = version, changes = {deepseek_provider_id: String(x.draft.deepseek_provider_id ?? ""),
       source_priority: x.draft.source_priority || "auto"};
     x.busy = true; x.notice = "正在保存搜索服务配置…"; render();
     try { const data = await api("POST", path + "/search/save", {revision: x.data.revision, changes}); if (!current(ticket, s)) return;
-      x.data = data; x.draft = {deepseek_provider_id: data.deepseek_provider_id || "", source_priority: data.source_priority || "auto"}; x.stale = false; x.bad = false;
+      x.data = data; x.draft = {deepseek_provider_id: String(data.deepseek_provider_id ?? ""), source_priority: data.source_priority || "auto"}; x.stale = false; x.bad = false;
       x.notice = data.provider_available ? "搜索 Provider 已保存，后续搜索立即生效。" : "配置已保存，但 Provider 当前不可用；搜索会改用 AstrBot 里配置的搜索服务。";
     } catch (err) { if (!current(ticket, s)) return; x.bad = true; x.notice = fail(err, "搜索服务配置保存未完成。"); }
     finally { x.busy = false; if (current(ticket, s)) render(); } }
