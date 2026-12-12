@@ -326,7 +326,7 @@ def guard_main_thread_sync_sqlite(mode: str = "raise") -> Iterator[str]:
         _SYNC_SQLITE_GUARD_OVERRIDE.reset(token)
 
 
-def _format_sync_sqlite_caller(*, max_frames: int = 4) -> tuple[str, str]:
+def _format_sync_sqlite_caller(*, max_frames: int = 10) -> tuple[str, str]:
     frame = sys._getframe(1)
     while frame is not None and Path(frame.f_code.co_filename).name in {"runtime.py", "contextlib.py"}:
         frame = frame.f_back
@@ -1510,8 +1510,18 @@ class StorageRuntime:
         if not emit:
             return
         detail_suffix = " " + details if details else ""
+        if operation in {"read_one", "read_all", "read_snapshot"}:
+            owner = "loop" if _running_task_key() is not None else "sync"
+            writer_owned = self._write_owner_thread_id == get_ident()
+            detail_suffix += f" owner={owner} writer_owned={int(writer_owned)}"
         if statement:
-            collapsed = " ".join(statement.split())
+            # Only log the unbound template. Also remove inline literals and
+            # comments before truncation so a cut cannot reveal half a value.
+            template = re.sub(
+                r"""'(?:''|[^'])*'|"(?:""|[^"])*"|--[^\n]*|/\*[\s\S]*?\*/|\b\d+\b""",
+                "?", statement,
+            )
+            collapsed = " ".join(template.split())
             if len(collapsed) > self.SLOW_OPERATION_STATEMENT_CHARS:
                 collapsed = collapsed[:self.SLOW_OPERATION_STATEMENT_CHARS] + "…"
             detail_suffix += f" sql={collapsed!r}"
@@ -1774,6 +1784,11 @@ class StorageRuntime:
                         snapshot_epoch = self._write_epoch
                     diagnostic = {
                         "slow_child": False,
+                        "read_count": 0,
+                        "read_seconds": 0.0,
+                        "read_wait_seconds": 0.0,
+                        "max_read_seconds": 0.0,
+                        "max_read_statement": "",
                         "writer_owned": writer_owned,
                         "snapshot_epoch": snapshot_epoch,
                         "snapshot_data_version": (self._read_cache.snapshot_data_version()
@@ -1789,8 +1804,21 @@ class StorageRuntime:
             finished = time.perf_counter()
             if owns_diagnostic and diagnostic is not None:
                 try:
-                    if not diagnostic["slow_child"]:
-                        self._report_slow_operation("read_snapshot", started, lock_acquired, finished)
+                    if not diagnostic["slow_child"] and finished - started >= self.SLOW_OPERATION_SECONDS:
+                        reads = diagnostic["read_seconds"]
+                        waits = diagnostic["read_wait_seconds"]
+                        # Direct cursor use, BEGIN/ROLLBACK and user code are all
+                        # outside the measured read_one/read_all intervals.
+                        other = max(0.0, finished - lock_acquired - reads - waits)
+                        self._report_slow_operation(
+                            "read_snapshot", started, lock_acquired, finished,
+                            details=(
+                                f"read_count={diagnostic['read_count']} read_ms={round(reads * 1000)}"
+                                f" read_wait_ms={round(waits * 1000)} other_ms={round(other * 1000)}"
+                                f" max_read_ms={round(diagnostic['max_read_seconds'] * 1000)}"
+                            ),
+                            statement=diagnostic["max_read_statement"],
+                        )
                 finally:
                     diag_state, diag_map = self._snapshot_diagnostic_map()
                     diag_map.pop(_running_task_key(), None)
@@ -1966,47 +1994,50 @@ class StorageRuntime:
                 connection.execute("ROLLBACK")
             raise
 
+    def _finish_read(self, operation, statement, started, acquired, fetched):
+        finished = time.perf_counter()
+        if acquired is None:
+            acquired = finished
+        diagnostic = self._current_snapshot_diagnostic()
+        if diagnostic is not None:
+            duration = (fetched if fetched is not None else finished) - acquired
+            diagnostic["read_count"] += 1
+            diagnostic["read_seconds"] += duration
+            diagnostic["read_wait_seconds"] += acquired - started
+            if duration > diagnostic["max_read_seconds"]:
+                diagnostic["max_read_seconds"] = duration
+                diagnostic["max_read_statement"] = statement
+            if finished - started >= self.SLOW_OPERATION_SECONDS:
+                diagnostic["slow_child"] = True
+        self._report_slow_operation(operation, started, acquired, finished, statement=statement)
+
     def read_one(self, statement: str, parameters: tuple[object, ...]) -> sqlite3.Row | None:
         _guard_main_thread_sync_sqlite("read_one")
         started = time.perf_counter()
-        lock_acquired = started
-        finished = None
+        lock_acquired = fetched = None
         try:
             with ExitStack() as stack:
                 connection = self._read_connection(stack)
                 lock_acquired = time.perf_counter()
                 result = connection.execute(statement, parameters).fetchone()
-            finished = time.perf_counter()
+                fetched = time.perf_counter()
             return result
         finally:
-            if finished is None:
-                finished = time.perf_counter()
-            diagnostic = self._current_snapshot_diagnostic()
-            if diagnostic is not None and finished - started >= self.SLOW_OPERATION_SECONDS:
-                diagnostic["slow_child"] = True
-            self._report_slow_operation("read_one", started, lock_acquired, finished,
-                                        statement=statement)
+            self._finish_read("read_one", statement, started, lock_acquired, fetched)
 
     def read_all(self, statement: str, parameters: tuple[object, ...]) -> tuple[sqlite3.Row, ...]:
         _guard_main_thread_sync_sqlite("read_all")
         started = time.perf_counter()
-        lock_acquired = started
-        finished = None
+        lock_acquired = fetched = None
         try:
             with ExitStack() as stack:
                 connection = self._read_connection(stack)
                 lock_acquired = time.perf_counter()
                 result = tuple(connection.execute(statement, parameters).fetchall())
-            finished = time.perf_counter()
+                fetched = time.perf_counter()
             return result
         finally:
-            if finished is None:
-                finished = time.perf_counter()
-            diagnostic = self._current_snapshot_diagnostic()
-            if diagnostic is not None and finished - started >= self.SLOW_OPERATION_SECONDS:
-                diagnostic["slow_child"] = True
-            self._report_slow_operation("read_all", started, lock_acquired, finished,
-                                        statement=statement)
+            self._finish_read("read_all", statement, started, lock_acquired, fetched)
 
     async def read_one_async(self, statement: str, parameters: tuple[object, ...] = ()) -> sqlite3.Row | None:
         """Run ``read_one`` on a worker thread so large SQLite scans never freeze the event loop."""

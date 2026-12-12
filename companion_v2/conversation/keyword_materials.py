@@ -88,7 +88,8 @@ class KeywordMaterials:
         self._generations[owner] = self._generations.get(owner, 0) + 1
 
     def matches(self, context, text, at: datetime = None) -> tuple[KeywordMaterialSpec, ...]:
-        chosen = [spec for spec in self.specs if spec.usable(context) and spec.matches(text)]
+        # Availability can resolve grants and read settings from SQLite.
+        chosen = [spec for spec in self.specs if spec.matches(text) and spec.usable(context)]
         return tuple(chosen[:MAX_MATERIALS])
 
     def _fresh(self, spec: KeywordMaterialSpec, at: datetime):

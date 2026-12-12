@@ -1,12 +1,15 @@
 """Core reply admission remains outside V2 batch generation and delivery."""
 
+import asyncio
 import json
+import threading
 from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
 from companion_v2.conversation.foreground import ContextContribution, ContributionState
 from companion_v2.foundation.outcome import Outcome
+from astrbot_host.astrbot_compat import resolve_main_agent_api
 from astrbot_host.core_reply import CORE_REPLY_CONTEXT_EXTRA
 from astrbot_host.core_reply_perception import inject_core_reply_perception_context
 from tests.group_host_support import GroupFixture, group_config
@@ -14,9 +17,68 @@ from tests.multi_host_support import MultiFixture
 from tests.native_adapter_support import FakeEvent
 
 
+async def read_native_conversation(event, native):
+    """Use the host's selected conversation API for both supported layouts."""
+    _, _, get_session_conv = resolve_main_agent_api()
+    manager = native.conversation_manager
+    manager.db = NS(get_conversation_by_id=lambda cid: manager.get_conversation(event.unified_msg_origin, cid))
+    return await get_session_conv(event=event, plugin_context=native)
+
+
 class PrivateCoreReplyAdmissionTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.app = await self.start_host()
+
+    async def test_cold_selection_and_send_access_run_off_the_event_loop(self):
+        session = self.controller.session
+        event = self.event(identifier="core-reply-worker")
+        target = self.controller.target_for_event(event)
+        loop_thread = threading.get_ident()
+        calls = []
+
+        def observe(operation):
+            def run(*args):
+                calls.append((operation.__name__, threading.get_ident()))
+                return operation(*args)
+            return run
+
+        with patch.object(session, "_select_core_reply_context", observe(session._select_core_reply_context)), \
+             patch.object(session, "_check_reply_access", observe(session._check_reply_access)):
+            plan = (await self.controller.prepare_core_reply_context(event, target)).unwrap()
+            prepared = (await self.controller.prepare_core_reply(event, target, plan=plan)).unwrap()
+            (await self.controller.authorize_core_reply(event, target, prepared)).unwrap()
+        self.assertEqual([name for name, _ in calls], [
+            "_select_core_reply_context", "_select_core_reply_context", "_check_reply_access",
+        ])
+        self.assertNotIn(loop_thread, [thread for _, thread in calls])
+
+    async def test_cancelled_intake_keeps_route_locked_until_worker_exits(self):
+        session = self.controller.session
+        event = self.event(identifier="core-reply-cancel-worker")
+        target = self.controller.target_for_event(event)
+        loop = asyncio.get_running_loop()
+        entered = asyncio.Event()
+        release = threading.Event()
+
+        def blocked_selection(*args):
+            with self.app.runtime.transaction():
+                loop.call_soon_threadsafe(entered.set)
+                if not release.wait(5):
+                    raise TimeoutError("event loop did not respond during the transaction")
+
+        with patch.object(session, "_select_core_reply_context", blocked_selection):
+            task = asyncio.create_task(self.controller.prepare_core_reply(event, target))
+            try:
+                await asyncio.wait_for(entered.wait(), 5)
+                task.cancel()
+                await asyncio.sleep(0)
+                self.assertFalse(task.done())
+                self.assertTrue(session._intake[target.target_id].locked())
+            finally:
+                release.set()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+            self.assertFalse(session._intake[target.target_id].locked())
 
     async def test_prepare_and_authorize_do_not_start_v2_generation_or_delivery(self):
         event = self.event(identifier="core-reply-private")
@@ -69,8 +131,6 @@ class PrivateCoreReplyAdmissionTests(MultiFixture, unittest.IsolatedAsyncioTestC
         })
 
     async def test_first_native_conversation_is_created_before_core_build_and_authorization(self):
-        from astrbot.core.astr_main_agent import _get_session_conv
-
         self.native.conversations["qq-main"] = None
         manager = self.native.conversation_manager
 
@@ -86,7 +146,7 @@ class PrivateCoreReplyAdmissionTests(MultiFixture, unittest.IsolatedAsyncioTestC
         event = self.event(identifier="core-first-native-window")
 
         prepared = (await self.controller.prepare_core_reply(event)).unwrap()
-        core_conversation = await _get_session_conv(event, self.native)
+        core_conversation = await read_native_conversation(event, self.native)
         authorized = await self.controller.authorize_core_reply(event, prepared)
 
         manager.new_conversation.assert_awaited_once_with(event.unified_msg_origin, "qq-main")
@@ -284,7 +344,7 @@ class PrivateCoreReplyAdmissionTests(MultiFixture, unittest.IsolatedAsyncioTestC
             self.event(identifier="core-drama-direction"))).unwrap()
         self.assertEqual(prepared["voice_provider_instruction"], DRAMA_DIRECTION)
 
-    async def test_untriggered_voice_configuration_still_reaches_model_perception(self):
+    async def test_untriggered_voice_configuration_reaches_explicit_route_diagnostics(self):
         from astrbot_host.core_reply import CORE_REPLY_CONTEXT_EXTRA
         from astrbot_host.core_reply_perception import inject_core_reply_perception_context
         from companion_v2.conversation.reply_settings import (
@@ -313,7 +373,7 @@ class PrivateCoreReplyAdmissionTests(MultiFixture, unittest.IsolatedAsyncioTestC
         self.assertIsNone(prepared["voice_reply_policy"])
         self.assertEqual(prepared["configured_voice_reply_policy"], policy)
         self.assertEqual(prepared["voice_provider_instruction"], "")
-        event.set_extra(CORE_REPLY_CONTEXT_EXTRA, {"prepared": prepared})
+        event.set_extra(CORE_REPLY_CONTEXT_EXTRA, {"prepared": {**prepared, "diagnostic_route_enabled": True}})
         request = NS(extra_user_content_parts=[])
         await inject_core_reply_perception_context(event, request, native_context=self.native)
         route = perception_payload(request)["environment"]["tts_route"]
@@ -699,8 +759,6 @@ class GroupCoreReplyAdmissionTests(GroupFixture, unittest.IsolatedAsyncioTestCas
         self.assertNotEqual(authorized.failure.code, "core_reply_context_changed")
 
     async def test_first_group_candidate_and_core_reply_share_created_native_conversation(self):
-        from astrbot.core.astr_main_agent import _get_session_conv
-
         event = self.group_event(identifier="first-group-native-cid", text="小星看看")
         event.message_obj.message.insert(0, NS(type="At", qq="100"))
         self.native.conversations[event.unified_msg_origin] = None
@@ -717,7 +775,7 @@ class GroupCoreReplyAdmissionTests(GroupFixture, unittest.IsolatedAsyncioTestCas
         manager.get_conversation = conversation
         candidate = (await self.controller.group_reply_candidate(event)).unwrap()
         prepared = (await self.controller.prepare_core_reply(event, group_admission=candidate)).unwrap()
-        core_conversation = await _get_session_conv(event, self.native)
+        core_conversation = await read_native_conversation(event, self.native)
         authorized = await self.controller.authorize_core_reply(event, prepared)
 
         manager.new_conversation.assert_awaited_once_with(event.unified_msg_origin, "qq-main")

@@ -262,6 +262,25 @@ class StorageRuntimeTests(unittest.TestCase):
                 self.assertEqual(len(captured.output), 1)
                 self.assertIn("operation=read_one", captured.output[0])
 
+                with self.assertLogs("companion_v2.storage.runtime", level="WARNING") as captured:
+                    with runtime.transaction(), runtime.read_snapshot():
+                        runtime.SLOW_OPERATION_SECONDS = 60
+                        runtime.read_one("SELECT ? AS value", ("never-log-this-value",))
+                        with runtime.read_snapshot():
+                            runtime.read_all("SELECT 'private-inline' AS value", ())
+                        runtime.SLOW_OPERATION_SECONDS = 0
+                summary = captured.output[0]
+                self.assertIn("operation=read_snapshot", summary)
+                self.assertIn("read_count=2", summary)
+                self.assertIn("read_ms=", summary)
+                self.assertIn("read_wait_ms=", summary)
+                self.assertIn("other_ms=", summary)
+                self.assertIn("max_read_ms=", summary)
+                self.assertIn("writer_owned=1", summary)
+                self.assertIn("sql='SELECT ? AS value'", summary)
+                self.assertNotIn("never-log-this-value", summary)
+                self.assertNotIn("private-inline", summary)
+
                 with self.assertLogs("companion_v2.storage.runtime", level="INFO") as captured:
                     with runtime.transaction():
                         pass

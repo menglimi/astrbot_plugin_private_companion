@@ -134,6 +134,32 @@ async def _current_native_role(bridge, account, umo):
     return bridge._conversation_key(umo, cid), projection.role, instruction
 
 
+async def _run_intake_work(operation, *args, **kwargs):
+    """Keep a cancelled intake's lock until its SQLite work has settled."""
+    worker = asyncio.create_task(asyncio.to_thread(operation, *args, **kwargs))
+    try:
+        return await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        # A second cancellation must not release the route while the original
+        # worker can still commit. Observe failures but propagate cancellation.
+        while not worker.done():
+            try:
+                await asyncio.shield(worker)
+            except asyncio.CancelledError:
+                continue
+            except Exception:
+                break
+        if not worker.cancelled():
+            worker.exception()
+        raise
+
+
+async def _verify_current_binding(bridge, scope, binding):
+    resolved = await asyncio.to_thread(bridge.authority.personas.resolve, scope, observed_at=bridge.now())
+    if require(resolved).binding != binding:
+        raise TaskError("role_binding_changed", "the native role context was replaced")
+
+
 class MultiPrivateBridge(NativePrivateBridge):
     def __init__(self, *args, settings, authority, group_quote_loader=None, group_forward_loader=None,
                  group_component_reader=None, **kwargs):
@@ -216,6 +242,10 @@ class MultiPrivateBridge(NativePrivateBridge):
             pieces.append(sticker)
         return redact(event, "".join(pieces))
 
+    def _resolve_core_actor(self, target, principal, at):
+        self.authority.ensure_actor(target)
+        return require(self.identities.resolve_authenticated(principal, observed_at=at))
+
     async def capture_core_reply(self, event):
         """Authenticate a private route for AstrBot's reply path without reading attachments."""
         try:
@@ -247,8 +277,8 @@ class MultiPrivateBridge(NativePrivateBridge):
             at = datetime.fromtimestamp(event.created_at, timezone.utc)
             principal = AuthenticatedHostPrincipal(self.installation_id, self.host_id, platform_id,
                                                    sender, account.bot_id, login)
-            self.authority.ensure_actor(target)
-            actor = require(self.identities.resolve_authenticated(principal, observed_at=at))
+            actor = await _run_intake_work(self._resolve_core_actor, target, principal, at)
+            self.connections.assert_current(connection_lease)
             self.remember_private_session(event)
             conversation_id, role, instruction = await self._role(account, sender)
             self.connections.assert_current(connection_lease)
@@ -383,18 +413,14 @@ class MultiPrivateBridge(NativePrivateBridge):
         if scope.kind is ScopeKind.GROUP:
             return await self.groups.verify_role(scope, binding, instruction)
         result = await super().verify_role(scope, binding, instruction)
-        current = require(self.authority.personas.resolve(scope, observed_at=self.now())).binding
-        if current != binding:
-            raise TaskError("role_binding_changed", "the native role context was replaced")
+        await _verify_current_binding(self, scope, binding)
         return result
 
     async def verified_persona(self, scope, binding):
         if scope.kind is ScopeKind.GROUP:
             return await self.groups.verified_persona(scope, binding)
         persona = await super().verified_persona(scope, binding)
-        current = require(self.authority.personas.resolve(scope, observed_at=self.now())).binding
-        if current != binding:
-            raise TaskError("role_binding_changed", "the native role context was replaced")
+        await _verify_current_binding(self, scope, binding)
         return persona
 
 
@@ -420,8 +446,7 @@ class MultiGroupBridge(NativeGroupBridge):
 
     async def verify_role(self, scope, binding, instruction=None):
         result = await super().verify_role(scope, binding, instruction)
-        if require(self.authority.personas.resolve(scope, observed_at=self.now())).binding != binding:
-            raise TaskError("role_binding_changed", "the native group role context was replaced")
+        await _verify_current_binding(self, scope, binding)
         return result
 
     def _confirm_persona_projection(self, account, selected, projection, instruction):
@@ -429,8 +454,7 @@ class MultiGroupBridge(NativeGroupBridge):
 
     async def verified_persona(self, scope, binding):
         persona = await super().verified_persona(scope, binding)
-        if require(self.authority.personas.resolve(scope, observed_at=self.now())).binding != binding:
-            raise TaskError("role_binding_changed", "the native group role context was replaced")
+        await _verify_current_binding(self, scope, binding)
         return persona
 
 
@@ -1218,6 +1242,9 @@ class MultiHostSession:
 
     def assert_connection_current(self, prepared):
         self.application.require_running()
+        self._assert_reply_lease(prepared)
+
+    def _assert_reply_lease(self, prepared):
         lease = prepared.get("connection_lease")
         if lease is not None:
             self.bridge.connections.assert_current(lease)
@@ -1242,7 +1269,8 @@ class MultiHostSession:
         self.bridge.connections.assert_current(connection_lease)
         scope = self.scope(target, cid)
         self.bridge.client(scope)
-        context = self.authority.select(target, scope, role)
+        context = await _run_intake_work(self.authority.select, target, scope, role)
+        self.bridge.connections.assert_current(connection_lease)
         if self.application.presence is not None:
             self.application.presence.bind(context)
         return context, instruction
@@ -1411,7 +1439,7 @@ class MultiHostSession:
         if settings_owner is None:
             return ""
         try:
-            values = settings_owner.read(context)
+            values = await asyncio.to_thread(settings_owner.read, context)
         except Exception:
             return ""
         mode = str(values.get("person.private_group_context_mode") or "base").strip().lower()
@@ -1444,7 +1472,7 @@ class MultiHostSession:
                 authority = getattr(self, "authority", None)
                 if authority is not None and role_id:
                     try:
-                        stored = authority.read("host.multi.active:" + private_target.target_id)
+                        stored = await asyncio.to_thread(authority.read, "host.multi.active:" + private_target.target_id)
                         if stored:
                             doc = json.loads(stored) if isinstance(stored, str) else stored
                             private_scope = ScopeRef.restore(doc)
@@ -1454,7 +1482,7 @@ class MultiHostSession:
                                     or private_scope.account_id != account_id
                                     or private_scope.bot_id != bot_id):
                                 return ""
-                            res = authority.personas.resolve(private_scope, observed_at=self.now())
+                            res = await asyncio.to_thread(authority.personas.resolve, private_scope, observed_at=self.now())
                             if res.failure is not None:
                                 return ""
                             active_role = res.unwrap().binding.role.subject_id
@@ -1687,8 +1715,13 @@ class MultiHostSession:
                 # Keep this transaction independent from the later source and
                 # batch transaction.  The role binding must already be visible
                 # when AstrBotInboundAdapter resolves the persona a second time.
-                with self.runtime.transaction():
-                    context = self.authority.groups.select(target, captured)
+                def select_group():
+                    with self.runtime.transaction():
+                        return self.authority.groups.select(target, captured)
+
+                context = await _run_intake_work(select_group)
+                self.bridge.connections.assert_current(connection_lease)
+                self._require_core_reply_target(target, captured)
                 participation = getattr(getattr(self.application, "tools", None), "group_participation", None)
                 reply_snapshot = None
                 if needs_courtesy_settings:
@@ -1978,7 +2011,7 @@ class MultiHostSession:
         can then reuse the returned plan while the quiet timer runs.
         """
         try:
-            self.application.require_running()
+            await asyncio.to_thread(self.application.require_running)
             connection_lease = self.bridge.connections.acquire((target.platform_id, target.account_id))
             captured = require(await (
                 self.bridge.capture_text_only(event)
@@ -1988,15 +2021,17 @@ class MultiHostSession:
             captured = await self._materialize_core_conversation(event, target, captured)
             self.bridge.connections.assert_current(connection_lease)
             self._require_core_reply_target(target, captured)
-            context = self._select_core_reply_context(target, captured)
+            context = await _run_intake_work(self._select_core_reply_context, target, captured)
+            self.bridge.connections.assert_current(connection_lease)
+            self._require_core_reply_target(target, captured)
             self._validate_core_group_admission(group_admission, context, captured)
             debounce = None
             private_reply_decision = None
             reply_snapshot = None
             recent_dialogue: tuple[dict[str, str], ...] = ()
             try:
-                reply_snapshot = self.application.reply_settings.snapshot(
-                    context.actor, context, self.now())
+                reply_snapshot = await asyncio.to_thread(
+                    self.application.reply_settings.snapshot, context.actor, context, self.now())
                 values = {name: reply_snapshot.values[GROUP + "." + name]
                           for name in PRIVATE_DEBOUNCE_DEFAULTS
                           if (GROUP + "." + name) in reply_snapshot.values}
@@ -2021,6 +2056,8 @@ class MultiHostSession:
                     )
                 except Exception:
                     recent_dialogue = ()
+            self.bridge.connections.assert_current(connection_lease)
+            self._require_core_reply_target(target, captured)
             return CoreReplyOutcome.success(CoreReplyPlan(
                 captured, context, debounce, connection_lease,
                 private_reply_decision=private_reply_decision,
@@ -2039,7 +2076,8 @@ class MultiHostSession:
         if context.scope.kind is not ScopeKind.PRIVATE:
             return None
         try:
-            settings = self.application.perception_settings.capture(context, at)["settings"]
+            snapshot = await asyncio.to_thread(self.application.perception_settings.capture, context, at)
+            settings = snapshot["settings"]
             if settings.get("health_enabled") is not True:
                 return None
             service = self.huawei_health
@@ -2184,7 +2222,7 @@ class MultiHostSession:
             presence, typing_context, typing_turn, prepared_ok = None, None, None, False
             inflight_context_key, inflight_turn_id = None, None
             try:
-                self.application.require_running()
+                await asyncio.to_thread(self.application.require_running)
                 connection_lease = (plan.connection_lease if plan is not None and plan.connection_lease is not None
                                     else self.bridge.connections.acquire((target.platform_id, target.account_id)))
                 self.bridge.connections.assert_current(connection_lease)
@@ -2196,17 +2234,19 @@ class MultiHostSession:
                     else:
                         captured = require(await self.bridge.capture_core_reply(event))
                     captured = await self._materialize_core_conversation(event, target, captured)
-                    self._require_core_reply_target(target, captured)
-                    context = self._select_core_reply_context(target, captured)
                 else:
-                    captured, context = plan.captured, plan.context
-                    # A short debounce window can cross a persona/window change:
-                    # re-resolve under the intake lock instead of trusting the plan.
-                    self._require_core_reply_target(target, captured)
-                    context = self._select_core_reply_context(target, captured)
+                    captured = plan.captured
+                # Debounce may cross a persona/window change. Always re-resolve
+                # under the intake lock and keep the whole transaction together.
                 self.bridge.connections.assert_current(connection_lease)
+                self._require_core_reply_target(target, captured)
+                context = await _run_intake_work(self._select_core_reply_context, target, captured)
+                self.bridge.connections.assert_current(connection_lease)
+                self._require_core_reply_target(target, captured)
                 self._validate_core_group_admission(group_admission, context, captured)
-                if self._is_recall_silenced(context, captured.event_id, captured.principal.native_account_id):
+                if await asyncio.to_thread(
+                    self._is_recall_silenced, context, captured.event_id, captured.principal.native_account_id
+                ):
                     raise TaskError("message_withdrawn", "the trigger message was withdrawn before admission")
                 turn_id = "core-reply:" + digest([context.key, captured.event_id])
                 early_turn_bundle_result = None
@@ -2237,8 +2277,8 @@ class MultiHostSession:
                             )
                             sleep_bundle = early_turn_bundle_result[0]
                             self.bridge.connections.assert_current(connection_lease)
-                            if self._is_recall_silenced(
-                                context, captured.event_id, captured.principal.native_account_id
+                            if await asyncio.to_thread(
+                                self._is_recall_silenced, context, captured.event_id, captured.principal.native_account_id
                             ):
                                 raise TaskError(
                                     "message_withdrawn",
@@ -2321,7 +2361,8 @@ class MultiHostSession:
                         snapshot = (
                             prewarm.reply_settings_snapshot
                             if prewarm is not None and prewarm.reply_settings_snapshot is not None
-                            else self.application.reply_settings.snapshot(context.actor, context, self.now())
+                            else await asyncio.to_thread(
+                                self.application.reply_settings.snapshot, context.actor, context, self.now())
                         )
                         presentation_settings = {name: snapshot.values[GROUP + "." + name]
                                                  for name in OUTPUT_TEXT_FIELDS
@@ -2366,7 +2407,8 @@ class MultiHostSession:
                                 simulation = (
                                     prewarm.role_state_simulation
                                     if prewarm is not None and isinstance(prewarm.role_state_simulation, dict)
-                                    else self.application.role_state.read(context, at=self.now(), injection=True)
+                                    else await asyncio.to_thread(
+                                        self.application.role_state.read, context, at=self.now(), injection=True)
                                 )
                                 values = simulation.get("values") if isinstance(simulation.get("values"), dict) else {}
                                 if isinstance(values.get("energy"), int):
@@ -2624,7 +2666,8 @@ class MultiHostSession:
                 if not group_admission or group_admission.get("reason") != "repeat":
                     try:
                         from .core_reply_reaction_delivery import prepare_reaction_turn
-                        reaction_reply_enabled = prepare_reaction_turn(
+                        reaction_reply_enabled = await _run_intake_work(
+                            prepare_reaction_turn,
                             getattr(self.application.tools, "semantic", None), context, captured, turn_id,
                             **({"turn_intent_bundle": laya_turn_bundle} if laya_turn_bundle is not None else {}))
                     except Exception as error:
@@ -2650,7 +2693,7 @@ class MultiHostSession:
                         configured_voice_policy = (common_settings.voice_reply_policy
                                                    if common_settings.voice_reply_enabled else None)
                     admin_override = None
-                    if self._actor_is_core(context):
+                    if await asyncio.to_thread(self._actor_is_core, context):
                         from .voice import admin_voice_override, tts_provider_catalog
                         admin_override = admin_voice_override(
                             configured_voice_policy, captured.text,
@@ -2741,8 +2784,12 @@ class MultiHostSession:
                         pre_active, _ = _decision_advice(pre_result)
                         if pre_active.get("action") in ("wait", "silent"):
                             stage_expression_signal_ids = ()
-                if self._is_recall_silenced(context, captured.event_id, captured.principal.native_account_id):
+                if await asyncio.to_thread(
+                    self._is_recall_silenced, context, captured.event_id, captured.principal.native_account_id
+                ):
                     raise TaskError("message_withdrawn", "the trigger message was withdrawn before admission")
+                self.bridge.connections.assert_current(connection_lease)
+                self._require_core_reply_target(target, captured)
                 source_future = None
                 maintenance_future = None
                 from .dsh.provenance import is_internal
@@ -2888,19 +2935,77 @@ class MultiHostSession:
                 continue
         return False
 
+    def _check_reply_availability(self, target):
+        self.application.require_running()
+        if isinstance(target, GroupTarget):
+            from companion_v2.conversation.group_llm_block import GroupLLMBlock
+            if GroupLLMBlock(self.application.runtime, now=self.now()).status_for_target(target) is not None:
+                raise TaskError("group_llm_blocked",
+                                "model replies are temporarily blocked in this group")
+
+    def _check_reply_access(self, target, captured, prepared):
+        """Resolve identity, withdrawals and delivery grants on one worker."""
+        self.application.require_running()
+        actor = require(self.authority.identities.resolve_authenticated(
+            captured.principal, observed_at=self.now()))
+        persona = require(self.authority.personas.resolve(
+            captured.route.scope, observed_at=self.now()))
+        if persona.binding.role != captured.role:
+            raise TaskError("host_persona_changed", "current native persona differs from the captured role")
+        current = TaskContext(actor, persona.binding, captured.recipients)
+        original = prepared.get("context")
+        if not isinstance(original, TaskContext) or current.key != original.key:
+            raise TaskError("core_reply_context_changed", "identity, route or role changed after admission")
+        turn_event_ids = []
+        surviving_ids = prepared.get("surviving_event_ids")
+        if isinstance(surviving_ids, (list, tuple)):
+            for item in surviving_ids:
+                if isinstance(item, str) and item.strip() and item.strip() not in turn_event_ids:
+                    turn_event_ids.append(item.strip())
+        else:
+            if captured.event_id:
+                turn_event_ids.append(captured.event_id)
+            merged_ids = prepared.get("merged_event_ids")
+            if isinstance(merged_ids, (list, tuple)):
+                for item in merged_ids:
+                    if isinstance(item, str) and item.strip() and item.strip() not in turn_event_ids:
+                        turn_event_ids.append(item.strip())
+        sender_id = captured.principal.native_account_id
+        recalls = self.application.messages.recalls
+        live_event_ids = [
+            eid for eid in turn_event_ids
+            if not recalls.recalled(current.scope, eid, sender_id)
+        ]
+        if not live_event_ids and (turn_event_ids or recalls.recalled(
+                current.scope, captured.event_id, sender_id)):
+            silence = True
+            if self.application.reply_settings is not None:
+                try:
+                    silence = self.application.reply_settings.capture(
+                        current, self.now())["settings"].get("recall_silence_enabled", True)
+                except Exception:
+                    silence = True
+            if silence:
+                raise TaskError("message_withdrawn",
+                                "the trigger message was withdrawn before delivery")
+        if current.scope.kind is ScopeKind.PRIVATE:
+            if self.application.private_access_gate.denied(current, at=self.now()):
+                raise TaskError("private_access_dialogue_denied",
+                                "this private user no longer has dialogue permission")
+            self.authority.delivery_access(target)
+        else:
+            require(self.application.tasks.check_context_access(
+                current, action="conversation.reply", observed_at=self.now()))
+            self.authority.group_delivery.access(target)
+
     async def authorize_core_reply(self, event, target, prepared):
         """Re-capture the live route and permission immediately before core send."""
         async with self._intake[target.target_id]:
             try:
-                self.application.require_running()
-                if isinstance(target, GroupTarget):
-                    from companion_v2.conversation.group_llm_block import GroupLLMBlock
-                    if GroupLLMBlock(self.application.runtime, now=self.now()).status_for_target(target) is not None:
-                        raise TaskError("group_llm_blocked",
-                                        "model replies are temporarily blocked in this group")
+                await asyncio.to_thread(self._check_reply_availability, target)
                 if not isinstance(prepared, Mapping):
                     raise TaskError("core_reply_context_invalid", "prepared core reply context is unavailable")
-                self.assert_connection_current(prepared)
+                self._assert_reply_lease(prepared)
                 if prepared.get("target_id") != target.target_id:
                     raise TaskError("core_reply_target_changed", "core reply target changed after admission")
                 captured = require(await (
@@ -2908,7 +3013,7 @@ class MultiHostSession:
                     if isinstance(target, GroupTarget)
                     else self.bridge.capture_core_reply(event)
                 ))
-                self.assert_connection_current(prepared)
+                self._assert_reply_lease(prepared)
                 current_target = self.bridge.target_for_scope(captured.route.scope)
                 if current_target != target:
                     raise TaskError("host_target_mismatch", "core reply route changed after admission")
@@ -2917,58 +3022,10 @@ class MultiHostSession:
                 if prepared.get("instruction") != captured.instruction:
                     raise TaskError("core_reply_instruction_changed", "core reply persona instruction changed after admission")
 
-                actor = require(self.authority.identities.resolve_authenticated(
-                    captured.principal, observed_at=self.now()))
-                persona = require(self.authority.personas.resolve(
-                    captured.route.scope, observed_at=self.now()))
-                if persona.binding.role != captured.role:
-                    raise TaskError("host_persona_changed", "current native persona differs from the captured role")
-                current = TaskContext(actor, persona.binding, captured.recipients)
-                original = prepared.get("context")
-                if not isinstance(original, TaskContext) or current.key != original.key:
-                    raise TaskError("core_reply_context_changed", "identity, route or role changed after admission")
-                turn_event_ids = []
-                surviving_ids = prepared.get("surviving_event_ids")
-                if isinstance(surviving_ids, (list, tuple)):
-                    for item in surviving_ids:
-                        if isinstance(item, str) and item.strip() and item.strip() not in turn_event_ids:
-                            turn_event_ids.append(item.strip())
-                else:
-                    if captured.event_id:
-                        turn_event_ids.append(captured.event_id)
-                    merged_ids = prepared.get("merged_event_ids")
-                    if isinstance(merged_ids, (list, tuple)):
-                        for item in merged_ids:
-                            if isinstance(item, str) and item.strip() and item.strip() not in turn_event_ids:
-                                turn_event_ids.append(item.strip())
-                sender_id = captured.principal.native_account_id
-                recalls = self.application.messages.recalls
-                live_event_ids = [
-                    eid for eid in turn_event_ids
-                    if not recalls.recalled(current.scope, eid, sender_id)
-                ]
-                if not live_event_ids and (turn_event_ids or recalls.recalled(
-                        current.scope, captured.event_id, sender_id)):
-                    silence = True
-                    if self.application.reply_settings is not None:
-                        try:
-                            silence = self.application.reply_settings.capture(
-                                current, self.now())["settings"].get("recall_silence_enabled", True)
-                        except Exception:
-                            silence = True
-                    if silence:
-                        raise TaskError("message_withdrawn",
-                                        "the trigger message was withdrawn before delivery")
-                # capture_* above already resolves the live role for this authorization pass.
-                if current.scope.kind is ScopeKind.PRIVATE:
-                    if self.application.private_access_gate.denied(current, at=self.now()):
-                        raise TaskError("private_access_dialogue_denied",
-                                        "this private user no longer has dialogue permission")
-                    self.authority.delivery_access(target)
-                else:
-                    require(self.application.tasks.check_context_access(
-                        current, action="conversation.reply", observed_at=self.now()))
-                    self.authority.group_delivery.access(target)
+                await _run_intake_work(self._check_reply_access, target, captured, prepared)
+                self.assert_connection_current(prepared)
+                self._require_core_reply_target(target, captured)
+                if isinstance(target, GroupTarget):
                     require_group_courtesy(event)
                 return Outcome.success(True)
             except TaskError as error:

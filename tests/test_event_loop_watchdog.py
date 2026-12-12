@@ -222,3 +222,11 @@ class DaemonWatchdogStackSamplerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(fallback), 2)
         self.assertIn("asyncio/base_events.py:99(_run_once)", fallback[0])
         self.assertIn("<internal>:12(_load)", fallback[1])
+
+    def test_default_sample_reaches_past_tracked_sqlite_frames(self):
+        frame = NS(f_code=NS(co_filename="/plugin/identity_policy/personas.py", co_name="_load_route"),
+                   f_lineno=268, f_back=None)
+        for name in ("read_one", "execute", "execute", "_run_tracked"):
+            frame = NS(f_code=NS(co_filename="/plugin/storage/runtime.py", co_name=name), f_lineno=1, f_back=frame)
+        self.assertIn("identity_policy/personas.py:268(_load_route)", extract_blocker_stack(frame))
+        self.assertEqual(len(extract_blocker_stack(frame, max_frames=4)), 4)

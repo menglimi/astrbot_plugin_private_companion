@@ -12,7 +12,7 @@ heartbeat without depending on the blocked loop to resume:
   cold-boot ``startup_grace_seconds`` window (default ``20.0s``), the daemon
   thread immediately captures the live event-loop thread stack via
   ``sys._current_frames().get(loop_thread_id)`` *before* the blocking call even
-  returns, extracts a compact top-4 application frame summary, and emits a
+  returns, extracts a compact application frame summary, and emits a
   rate-limited ``[WARN]`` (default ``30.0s`` cooldown).
 """
 
@@ -40,7 +40,8 @@ DEFAULT_DEBUG_THRESHOLD_SECONDS = 0.5
 DEFAULT_MIN_LOG_INTERVAL_SECONDS = 30.0
 DEFAULT_STARTUP_GRACE_SECONDS = 20.0
 DEFAULT_MAX_RECORDS = 64
-_MAX_STACK_FRAMES = 4
+# A tracked SQLite call alone can use four frames. Keep the business caller too.
+_MAX_STACK_FRAMES = 10
 _MAX_STACK_WALK = 64
 _MAX_DEBUG_LAGS = 32
 _LAUNCHER_FRAME_BASENAMES = frozenset({"main.py", "launch_backend.py", "runpy.py"})

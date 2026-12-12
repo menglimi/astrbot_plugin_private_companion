@@ -33,10 +33,17 @@ def spec(calls, *, owner="service.balance", keywords=("余额",), available=None
 class KeywordMaterialsTests(unittest.TestCase):
     def test_only_the_current_message_triggers_a_fetch(self):
         calls = []
-        registry = KeywordMaterials((spec(calls),))
+        availability = []
+        def available(context):
+            availability.append(context)
+            return True
+
+        registry = KeywordMaterials((spec(calls, available=available),))
         asyncio.run(registry.prepare(Context(), "今天天气怎么样", at=NOW))
         self.assertEqual(calls, [])
+        self.assertEqual(availability, [])
         entries = asyncio.run(registry.prepare(Context(), "看看还有多少余额", at=NOW))
+        self.assertEqual(len(availability), 1)
         self.assertEqual(len(calls), 1)
         self.assertEqual(entries[0]["owner"], "service.balance")
         self.assertEqual(entries[0]["payload"]["balance"], "12.34")
