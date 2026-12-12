@@ -1267,11 +1267,17 @@ window.CompanionConfigEditors = (() => {
       },
       helps: {
         enabled: "开启后，只有明确要求创作并留存作品时才会调用；关闭不会影响已经保存的 Content 作品。",
-        direction_prompt: "写角色创作时长期遵循的题材、语气或表达偏好；会与每次具体要求一起提供。",
+        direction_prompt: "留空则顺着角色原本的性格与近期心境自由落笔；填写后会作为长期的写作底色温和引导题材与文风。",
         /* 说明按 content/content/cover_assets.py 的实际行为写：
            关掉开关不是清空历史，而是不再接受新的封面关联；超限时新的那张不保存。 */
         cover_enabled: "封面与它所属的作品版本绑定。关闭只会停止新的封面：已经存下的封面仍可查看，也不会被删除。",
         max_covers_per_work: "同一篇作品的同一版本最多几张封面（1–8）。达到上限后新的封面不会保存，旧的照旧；作品换到新版本后，旧封面记为历史版本，不占这个名额。",
+      },
+      placeholders: {
+        direction_prompt: "写下她平时偏爱的体裁、笔触或想慢慢写下去的母题（选填）。例如：偏爱安静克制的日常随笔与带一点晚风余韵的短篇故事，少用宏大说教，多留生活里的细小光影…",
+      },
+      softMaxChars: {
+        direction_prompt: 1200,
       },
       choices: {},
       order: ["enabled", "direction_prompt", "cover_enabled", "max_covers_per_work"],
@@ -1302,6 +1308,14 @@ window.CompanionConfigEditors = (() => {
         prompt_max_items: "只限制一次写进提示词的件数，不删改已保存的条目。",
         image_max_count: "一次穿搭请求最多处理几张图，多出的图片不会被处理。",
         image_prompt: "识图入库时对衣物的额外要求，最多 800 字。",
+      },
+      placeholders: {
+        tendency: "例如：平时偏爱柔软针织衫与浅色系裙装，秋冬常备暖色调长外套，避免过于花哨的装饰…",
+        image_prompt: "例如：优先记录版型、材质与主色调，忽略背景杂物与人物姿势…",
+      },
+      softMaxChars: {
+        tendency: 800,
+        image_prompt: 800,
       },
       choices: {},
       order: ["enabled", "tendency", "prompt_enabled", "prompt_max_items",
@@ -2314,7 +2328,7 @@ window.CompanionConfigEditors = (() => {
         for (const key of ["title", "note", "scopeNote", "scopeBadge", "restrictionAction", "navigationLimit", "segmentedChoices", "onStatus", "presentation", "embedded", "sectionTabPrefix", "initialSection", "query", "requestSection", "savePath", "resetKey", "normalizeDraft", "quotaNoZero", "quotaUnits"]) {
           if (Object.hasOwn(view, key)) current = {...current, [key]:view[key]};
         }
-        for (const key of ["labels", "helps", "rows", "inputs", "catalogs", "listFields", "visibility", "pausedWhen", "fieldNotes"]) {
+        for (const key of ["labels", "helps", "rows", "placeholders", "softMaxChars", "inputs", "catalogs", "listFields", "visibility", "pausedWhen", "fieldNotes"]) {
           if (view[key]) current = {...current, [key]:{...current[key], ...view[key]}};
         }
       }
@@ -2363,6 +2377,8 @@ window.CompanionConfigEditors = (() => {
       visibility: current.visibility || {},
       pausedWhen: current.pausedWhen || {},
       rows: current.rows || {},
+      placeholders: current.placeholders || {},
+      softMaxChars: current.softMaxChars || {},
       /* 分段条、词条限制与词条快选同样由 spec/view 声明；漏传时内核退回默认值或普通文本框。 */
       segmentedChoices: current.segmentedChoices || [],
       listFields: current.listFields || {},

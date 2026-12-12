@@ -1235,10 +1235,12 @@ window.CompanionWorkbench = (() => {
       }
       const rows = item.rows || 3;
       const autogrow = container?.presentation === "journal" ? ` data-wb-autogrow="area"` : "";
-      const textarea = `<textarea data-wb-field="${e(item.name)}"${autogrow} rows="${rows}"${dis}>${e(value)}</textarea>`;
-      if (item.maximumChars == null) return textarea;
+      const placeholder = item.placeholder ? ` placeholder="${e(item.placeholder)}"` : "";
+      const textarea = `<textarea data-wb-field="${e(item.name)}"${autogrow}${placeholder} rows="${rows}"${dis}>${e(value)}</textarea>`;
+      const counterLimit = item.maximumChars ?? item.softMaxChars;
+      if (counterLimit == null) return textarea;
       const count = Array.from(String(value ?? "")).length;
-      return `<div class="wb-textarea-wrap">${textarea}<span class="wb-text-length${count > item.maximumChars ? " is-over-limit" : ""}" data-wb-counter="${e(item.name)}">${count} / ${e(item.maximumChars)} 字</span></div>`;
+      return `<div class="wb-textarea-wrap">${textarea}<span class="wb-text-length${count > counterLimit ? " is-over-limit" : ""}" data-wb-counter="${e(item.name)}">${count} / ${e(counterLimit)} 字</span></div>`;
     }
     const formatBoundDisplay = bound => {
       if (typeof bound !== "number" || !Number.isFinite(bound)) return String(bound ?? "");
@@ -1427,6 +1429,8 @@ window.CompanionWorkbench = (() => {
     const writeLayer = item.writeLayer || container.writeLayer;
     const windowOverridden = provenance.explicit === true && provenance.layer === "window"
       && writeLayer === "window" && container.layers.length > 1;
+    const layerOverridden = provenance.explicit === true && provenance.layer === writeLayer
+      && container.layers.length > 1;
     const layerEditable = !item.editable.length || item.editable.includes(writeLayer);
     const pausedMeta = resolvePausedMeta(item, state.draft);
     const locked = state.locked() || !layerEditable || Boolean(pausedMeta);
@@ -1440,7 +1444,7 @@ window.CompanionWorkbench = (() => {
         + ` title="清除本会话覆盖，立即恢复跟随角色默认">${icon("undo-2")}恢复跟随角色</button>`
       : windowOverridden && !locked && container.resettable
         ? `<button type="button" class="wb-reset" data-wb-reset="${e(name)}">${icon("undo-2")}恢复跟随角色</button>`
-        : inherited && !locked
+        : layerOverridden && !locked && container.resettable
           ? `<button type="button" class="wb-reset" data-wb-reset="${e(name)}">${icon("undo-2")}恢复继承</button>` : "";
     const dirty = state.base && value !== state.base[name] ? " is-dirty" : "";
     const inheritClass = inherited ? " is-inherited" : "";
@@ -1464,7 +1468,7 @@ window.CompanionWorkbench = (() => {
       const overridden = provenance.explicit === true && provenance.layer === writeLayer
         && container.layers.length > 1;
       const pendingReset = Array.isArray(state.resetFields) && state.resetFields.includes(name);
-      const policyReset = !locked && (overridden || pendingReset)
+      const policyReset = !locked && container.resettable && (overridden || pendingReset)
         ? `<button type="button" class="wb-reset wb-policy-reset${pendingReset ? " is-pending" : ""}" data-wb-reset="${e(name)}">${icon("undo-2")}<span>${pendingReset ? "已标记恢复继承" : "恢复继承"}</span></button>` : "";
       return `<div class="wb-field${dirty}${inheritClass}${overridden ? " is-overridden" : ""}${pendingReset ? " is-reset-pending" : ""}${layerEditable ? "" : " is-layer-locked"}${pausedClass}" data-wb-row="${e(name)}"${pausedAttr}${visible ? "" : " hidden"}>`
         + `<div class="wb-field-main"><div class="wb-field-head"><span class="wb-label">${label}${tierBadge}${provBadge}${pausedBadge}${fieldScopeMarkup(state, name, item, state.status?.provenance, container)}${glossary}</span>${policyReset}</div>`
@@ -1745,7 +1749,7 @@ window.CompanionWorkbench = (() => {
   function create(spec) {
     const {
       group, title, note = "", labels = {}, helps = {}, choices = {}, sections = null,
-      catalogs = {}, fieldNotes = {}, rows = {}, inputs = {}, suggestions = {}, segmentedChoices = [],
+      catalogs = {}, fieldNotes = {}, rows = {}, placeholders = {}, softMaxChars = {}, inputs = {}, suggestions = {}, segmentedChoices = [],
       visibility = {}, pausedWhen = {}, listFields = {}, chipOptions = {}, navigationLimit = 8,
       presentation = "", embedded = false, sectionTabPrefix = "", initialSection = null,
       quotaNoZero = [], quotaUnits = {},
@@ -1917,6 +1921,8 @@ window.CompanionWorkbench = (() => {
         if (typeof catalogs[name] === "function") fields[name].catalog = catalogs[name];
         if (typeof fieldNotes[name] === "function") fields[name].note = fieldNotes[name];
         if (rows[name]) fields[name].rows = rows[name];
+        if (placeholders[name]) fields[name].placeholder = placeholders[name];
+        if (softMaxChars[name] != null) fields[name].softMaxChars = softMaxChars[name];
         /* 控件类型：默认按 kind 决定，`inputs` 覆盖成 time / line。
            time 值仍是字符串（'23:50'），所以 kind 保持 text，只换控件。 */
        if (inputs[name]) fields[name].input = inputs[name];
@@ -2558,14 +2564,15 @@ window.CompanionWorkbench = (() => {
         if (count) count.textContent = `${words.length} / ${policy.maxItems || 80} 项 · 每行一个，<newline> 表示换行`;
         el.setAttribute("aria-invalid", String(!valid(item, raw)));
       }
-      if (row && item.maximumChars != null) {
+      const counterLimit = item.maximumChars ?? item.softMaxChars;
+      if (row && counterLimit != null) {
         const count = Array.from(String(raw ?? "")).length;
         const counter = row.querySelector("[data-wb-counter]");
         if (counter) {
-          counter.textContent = `${count} / ${item.maximumChars} 字`;
-          counter.classList.toggle("is-over-limit", count > item.maximumChars);
+          counter.textContent = `${count} / ${counterLimit} 字`;
+          counter.classList.toggle("is-over-limit", count > counterLimit);
         }
-        el.setAttribute("aria-invalid", String(count > item.maximumChars));
+        if (item.maximumChars != null) el.setAttribute("aria-invalid", String(count > item.maximumChars));
       }
       const toggle = el.closest(".wb-switch")?.querySelector(".wb-switch-state");
       if (toggle) toggle.textContent = raw ? "已开启" : "已关闭";
