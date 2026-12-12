@@ -1092,12 +1092,20 @@ async def _call_text_chat_provider(
     text_chat = getattr(provider, "text_chat", None)
     if not callable(text_chat):
         return None
+    from companion_v2.model_gateway.aux_dispatch import resolve_aux_text_chat_max_tokens
+
     kwargs: dict[str, Any] = {
         "prompt": user_text,
         "system_prompt": system_prompt,
         "contexts": [],
-        "max_tokens": max(64, int(max_tokens)),
     }
+    effective_tokens = resolve_aux_text_chat_max_tokens(
+        provider,
+        max(64, int(max_tokens)),
+        model_name=model_override,
+    )
+    if effective_tokens is not None:
+        kwargs["max_tokens"] = effective_tokens
     if model_override:
         try:
             sig = inspect.signature(text_chat)

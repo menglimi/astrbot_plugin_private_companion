@@ -1517,20 +1517,35 @@ class SetupWebAPI:
         protocol = str(config_dict.get("type") or "").lower()
         client = getattr(provider, "client", None)
         if looks_like_text_provider(provider):
+            from companion_v2.model_gateway.aux_dispatch import (
+                adapt_aux_llm_output_tokens,
+                is_thinking_model_provider,
+            )
+
+            probe_tokens = (
+                adapt_aux_llm_output_tokens(
+                    PROBE_OUTPUT_TOKENS,
+                    provider,
+                    model_name=model,
+                    reasoning_policy="inherit",
+                )
+                if is_thinking_model_provider(provider, model)
+                else PROBE_OUTPUT_TOKENS
+            )
             with_options = getattr(client, "with_options", None)
             if callable(with_options):
                 native.client = with_options(max_retries=0)
             if "responses" in protocol and callable(getattr(native, "_prepare_chat_payload", None)):
                 payload, _ = await native._prepare_chat_payload(
                     prompt="Reply OK.", contexts=[], model=model)
-                payload["max_output_tokens"] = PROBE_OUTPUT_TOKENS
+                payload["max_output_tokens"] = probe_tokens
                 result = await native._query(payload, None, request_max_retries=1)
             else:
                 output_key = self._probe_output_key(model, protocol)
                 payload = {
                     "model": model,
                     "messages": [{"role": "user", "content": "Reply OK."}],
-                    output_key: PROBE_OUTPUT_TOKENS,
+                    output_key: probe_tokens,
                 }
                 result = await native._query(payload, None, request_max_retries=1)
         elif callable(getattr(native, "text_chat", None)):

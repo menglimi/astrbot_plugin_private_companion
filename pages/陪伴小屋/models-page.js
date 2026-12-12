@@ -610,6 +610,7 @@ window.CompanionModelsPage = (() => {
         conversation_temperature: raw.conversation_temperature == null ? null : Number(raw.conversation_temperature),
         background_temperature_locked: raw.background_temperature_locked === true,
         background_reasoning_policy: normalizeReasoningPolicy(raw.background_reasoning_policy),
+        background_thinking_max_output_tokens: normalizeThinkingOutputCap(raw.background_thinking_max_output_tokens),
         editable: raw.editable === true,
       };
     }
@@ -624,6 +625,7 @@ window.CompanionModelsPage = (() => {
       conversation_temperature: null,
       background_temperature_locked: false,
       background_reasoning_policy: "inherit",
+      background_thinking_max_output_tokens: null,
       editable: false,
     };
   }
@@ -647,11 +649,54 @@ window.CompanionModelsPage = (() => {
     return temperatureDraft(s.globalDraft.conversation_temperature) !== g.conversation_temperature
       || Boolean(s.globalDraft.background_temperature_locked) !== g.background_temperature_locked;
   }
-  /* 后台思考强度卡也有独立未保存状态，避免与全局默认或温度互相干扰。 */
-  function reasoningPolicyDirty(s) {
+  const THINKING_OUTPUT_CAP_MIN = 256;
+  const THINKING_OUTPUT_CAP_MAX = 1048576;
+  function parseThinkingOutputCap(value) {
+    if (value === null || value === undefined) return { valid: true, value: null, error: "" };
+    if (typeof value === "boolean") {
+      return { valid: false, value: null, error: "请留空、填 0（自动），或填写 256–1048576 之间的正整数。" };
+    }
+    const text = String(value).trim();
+    if (text === "" || text === "0") return { valid: true, value: null, error: "" };
+    if (!/^\d+$/.test(text)) {
+      return { valid: false, value: null, error: "请留空、填 0（自动），或填写 256–1048576 之间的正整数。" };
+    }
+    const parsed = Number(text);
+    if (!Number.isSafeInteger(parsed) || parsed < THINKING_OUTPUT_CAP_MIN || parsed > THINKING_OUTPUT_CAP_MAX) {
+      return {
+        valid: false,
+        value: null,
+        error: `自定义封顶需在 ${THINKING_OUTPUT_CAP_MIN}–${THINKING_OUTPUT_CAP_MAX} 之间，或留空/填 0 自动沿用提供商上限。`,
+      };
+    }
+    return { valid: true, value: parsed, error: "" };
+  }
+  function normalizeThinkingOutputCap(value) {
+    const res = parseThinkingOutputCap(value);
+    return res.valid ? res.value : null;
+  }
+  function thinkingOutputCapState(s) {
+    const g = globalDefaultsInfo(s);
+    const raw = s.globalDraft
+      ? s.globalDraft.background_thinking_max_output_tokens
+      : (g.background_thinking_max_output_tokens === null ? "" : String(g.background_thinking_max_output_tokens));
+    return parseThinkingOutputCap(raw);
+  }
+  function thinkingOutputCapDirty(s) {
+    const g = globalDefaultsInfo(s);
+    if (!g.editable || !s.globalDraft) return false;
+    const parsed = thinkingOutputCapState(s);
+    if (!parsed.valid) return true;
+    return parsed.value !== g.background_thinking_max_output_tokens;
+  }
+  function reasoningPolicyOnlyDirty(s) {
     const g = globalDefaultsInfo(s);
     if (!g.editable || !s.globalDraft) return false;
     return normalizeReasoningPolicy(s.globalDraft.background_reasoning_policy) !== g.background_reasoning_policy;
+  }
+  /* 后台思考强度卡也有独立未保存状态，避免与全局默认或温度互相干扰。 */
+  function reasoningPolicyDirty(s) {
+    return reasoningPolicyOnlyDirty(s) || thinkingOutputCapDirty(s);
   }
   function makeGlobalDraft(g) {
     return {
@@ -660,6 +705,9 @@ window.CompanionModelsPage = (() => {
       conversation_temperature: g.conversation_temperature === null ? "" : String(g.conversation_temperature),
       background_temperature_locked: g.background_temperature_locked,
       background_reasoning_policy: g.background_reasoning_policy,
+      background_thinking_max_output_tokens: g.background_thinking_max_output_tokens === null
+        ? ""
+        : String(g.background_thinking_max_output_tokens),
     };
   }
   function syncGlobalDraft(s, force = false) {
@@ -2611,8 +2659,8 @@ window.CompanionModelsPage = (() => {
             </div>
           </div></div>
       </div>` : `<div class="model-global-readonly">
-        <span class="model-global-ro-item"><i>后台任务温度锁 0</i>${lockedOn ? "已开启" : "已关闭"}</span>
-        <span class="model-global-ro-item"><i>对话温度</i>${temperatureDraft(value) === null ? "沿用 Provider 默认" : esc(String(temperatureDraft(value)))}</span>
+        <span class="model-global-ro-item"><i>后台任务温度锁 0</i><span class="model-global-ro-val">${lockedOn ? "已开启" : "已关闭"}</span></span>
+        <span class="model-global-ro-item"><i>对话温度</i><span class="model-global-ro-val">${temperatureDraft(value) === null ? "沿用 Provider 默认" : esc(String(temperatureDraft(value)))}</span></span>
       </div>`}
       <div class="model-alert" role="note">不确定这是什么，就保持现在的默认，不要动。
         <small>这里留空、开关关闭时，插件完全不向请求里写 temperature，用 Provider 自己的默认值，行为与升级前一致；
@@ -2627,6 +2675,15 @@ window.CompanionModelsPage = (() => {
     const dirty = reasoningPolicyDirty(s);
     const activeVal = normalizeReasoningPolicy(draft.background_reasoning_policy);
     const activeOpt = reasoningPolicyOption(activeVal);
+    const capText = draft.background_thinking_max_output_tokens == null
+      ? ""
+      : String(draft.background_thinking_max_output_tokens);
+    const capParsed = parseThinkingOutputCap(capText);
+    const capBadge = !capParsed.valid
+      ? '<span class="model-tag r">数值超出范围</span>'
+      : (capParsed.value === null
+        ? '<span class="model-tag g">自动沿用提供商上限</span>'
+        : `<span class="model-tag a">封顶 ${esc(String(capParsed.value))} token</span>`);
     const statusBadge = dirty
       ? '<span class="model-tag a">有未保存改动</span>'
       : `<span class="model-tag${activeOpt.badgeTone ? " " + activeOpt.badgeTone : ""}">${esc(activeOpt.label)}</span>`;
@@ -2639,7 +2696,7 @@ window.CompanionModelsPage = (() => {
         </div>
         ${g.editable ? `<div class="model-global-actions">
           <button type="button" class="button small" data-reasoning-reset ${locked || !dirty ? "disabled" : ""}>重置</button>
-          <button type="button" class="button small primary" data-reasoning-save ${locked || !dirty ? "disabled" : ""}>${s.globalBusy ? "保存中…" : "保存思考强度"}</button>
+          <button type="button" class="button small primary" data-reasoning-save ${locked || !dirty || !capParsed.valid ? "disabled" : ""}>${s.globalBusy ? "保存中…" : "保存思考设置"}</button>
         </div>` : ""}
       </div>
       ${g.editable ? `<div class="model-reasoning-grid" role="radiogroup" aria-label="后台任务思考强度模式">
@@ -2648,6 +2705,7 @@ window.CompanionModelsPage = (() => {
           return `<label class="model-reasoning-opt${selected ? " is-selected" : ""}" data-reasoning-opt="${esc(opt.value)}">
             <input type="radio" name="background_reasoning_policy" value="${esc(opt.value)}"
               data-global-default-field="background_reasoning_policy"
+              data-config-field="model.background_reasoning_policy"
               aria-label="${esc(opt.label)}" ${selected ? "checked" : ""} ${locked ? "disabled" : ""}>
             <span class="model-reasoning-copy">
               <span class="model-reasoning-title">
@@ -2658,8 +2716,30 @@ window.CompanionModelsPage = (() => {
             </span>
           </label>`;
         }).join("")}
+      </div>
+      <div class="model-reasoning-cap-box" data-reasoning-cap-box>
+        <div class="model-reasoning-cap-head">
+          <label class="model-reasoning-cap-label" for="bgThinkingMaxOutputTokens">
+            <strong>后台思考模型输出上限覆盖</strong>
+            ${capBadge}
+          </label>
+          <div class="model-reasoning-cap-input">
+            <span class="model-unit"><input id="bgThinkingMaxOutputTokens" type="number" min="0" max="${THINKING_OUTPUT_CAP_MAX}" step="256" inputmode="numeric"
+              data-global-default-field="background_thinking_max_output_tokens"
+              data-config-field="model.background_thinking_max_output_tokens"
+              aria-label="后台思考模型输出上限覆盖"
+              placeholder="留空或 0 = 自动"
+              value="${esc(capText)}" ${locked ? "disabled" : ""}></span>
+            ${capText.trim() !== "" && capText.trim() !== "0"
+              ? `<button type="button" class="button small" data-thinking-cap-clear ${locked ? "disabled" : ""}>恢复自动</button>`
+              : ""}
+          </div>
+        </div>
+        <p class="model-reasoning-cap-hint">留空或填 0（推荐）：后台辅助任务命中思考模型时，自动沿用模型提供商自身的输出上限（未声明上限时保底 16384，且不低于已配思考预算 + 正文余量），避免思考过程被中途截断导致空回复浪费 Token。仅当需要硬性封顶单次后台总输出（思考 + 正文）时填写正整数（如 4096 / 8192）。</p>
+        ${!capParsed.valid ? `<div class="model-notice error" role="alert">${esc(capParsed.error)}</div>` : ""}
       </div>` : `<div class="model-global-readonly">
-        <span class="model-global-ro-item"><i>当前策略</i>${esc(activeOpt.label)}（${esc(activeOpt.value)}）</span>
+        <span class="model-global-ro-item"><i>当前策略</i><span class="model-global-ro-val">${esc(activeOpt.label)}（${esc(activeOpt.value)}）</span></span>
+        <span class="model-global-ro-item"><i>后台思考模型输出上限覆盖</i><span class="model-global-ro-val">${capParsed.value === null ? "自动沿用提供商上限" : `${esc(String(capParsed.value))} token`}</span></span>
       </div>`}
       <div class="model-alert" role="note">默认「跟随模型提供商设置」，100% 尊重你在 AstrBot 模型提供商页面的思考强度配置。
         <small>如果后台任务全部复用了一个高思考主对话模型、觉得响应慢或 Token 消耗高，可一键切为「智能省流」或「低思考省流」；保存后下一次后台任务立即生效，无需重启插件。</small></div>
@@ -3213,6 +3293,13 @@ window.CompanionModelsPage = (() => {
       render();
       return;
     }
+    const capState = parseThinkingOutputCap(draft.background_thinking_max_output_tokens);
+    if (!capState.valid) {
+      s.globalBad = true;
+      s.globalNotice = capState.error;
+      render();
+      return;
+    }
     const ticket = version;
     s.globalBusy = true; s.globalBad = false; s.globalNotice = "正在保存陪伴通用模型…"; render();
     try {
@@ -3225,6 +3312,7 @@ window.CompanionModelsPage = (() => {
         conversation_temperature: temperatureDraft(draft.conversation_temperature) ?? "",
         background_temperature_locked: Boolean(draft.background_temperature_locked),
         background_reasoning_policy: normalizeReasoningPolicy(draft.background_reasoning_policy),
+        background_thinking_max_output_tokens: capState.value ?? 0,
       }, TASK_CONFIG_TIMEOUT_MS);
       if (!current(ticket, s)) return;
       if (result?.global_defaults && s.status) s.status.global_defaults = result.global_defaults;
@@ -3693,12 +3781,21 @@ window.CompanionModelsPage = (() => {
       s.globalDraft.fallback_provider_id = g.fallback_provider_id;
       s.globalNotice = ""; s.globalBad = false; render(); return;
     }
-    /* 后台思考强度卡独立保存/重置：重置只恢复思考强度，不动全局默认与温度草稿。 */
+    /* 后台思考强度卡独立保存/重置：重置只恢复思考强度与输出上限覆盖，不动全局默认与温度草稿。 */
     if (event.target.closest("[data-reasoning-save]")) { void saveGlobalDefaults(s); return; }
     if (event.target.closest("[data-reasoning-reset]")) {
       const g = globalDefaultsInfo(s);
       s.globalDraft ||= makeGlobalDraft(g);
       s.globalDraft.background_reasoning_policy = g.background_reasoning_policy;
+      s.globalDraft.background_thinking_max_output_tokens = g.background_thinking_max_output_tokens === null
+        ? ""
+        : String(g.background_thinking_max_output_tokens);
+      s.globalNotice = ""; s.globalBad = false; render(); return;
+    }
+    if (event.target.closest("[data-thinking-cap-clear]")) {
+      const g = globalDefaultsInfo(s);
+      s.globalDraft ||= makeGlobalDraft(g);
+      s.globalDraft.background_thinking_max_output_tokens = "";
       s.globalNotice = ""; s.globalBad = false; render(); return;
     }
     /* 温度卡自己的保存/重置：重置只丢弃温度改动，不动已选好的主/备用模型与思考强度。 */
@@ -3859,21 +3956,23 @@ window.CompanionModelsPage = (() => {
     if (action === "retry") { retry(s, kind); return; } }
   /* ---------- voice model ---------- */
   const voiceCurrent = v => v.data.languages.find(l => l.k === v.ui.lang) || v.data.languages[0];
-  const voiceBinding = (v, lang) => v.draft.bindings[lang.k] ?? "";
-  const voiceChannelBinding = (v, channel, lang) => v.draft.channels?.[channel]?.[lang.k] ?? "";
+  const voiceBinding = (v, lang) => String(v.draft.bindings[lang.k] ?? "");
+  const voiceChannelBinding = (v, channel, lang) => String(v.draft.channels?.[channel]?.[lang.k] ?? "");
   const voiceChanges = v => { const changes = {};
-    for (const lang of v.data.languages) { const name = `voice_${lang.k}_provider_id`;
-      if (voiceBinding(v, lang) !== lang.bind) changes[name] = voiceBinding(v, lang); }
-    for (const channel of v.data.channels || []) for (const lang of v.data.languages) {
+    if (!v.data || !v.draft) return changes;
+    for (const lang of v.data.languages || []) { const name = `voice_${lang.k}_provider_id`;
+      const current = voiceBinding(v, lang), saved = String(lang.bind ?? "");
+      if (current !== saved) changes[name] = current; }
+    for (const channel of v.data.channels || []) for (const lang of v.data.languages || []) {
       const name = `voice_${channel.k}_${lang.k}_provider_id`;
-      const current = voiceChannelBinding(v, channel.k, lang), saved = channel.bindings?.[lang.k] ?? "";
+      const current = voiceChannelBinding(v, channel.k, lang), saved = String(channel.bindings?.[lang.k] ?? "");
       if (current !== saved) changes[name] = current;
     }
     if (v.draft.timeout_seconds !== v.data.timeout_seconds) changes.voice_timeout_seconds = v.draft.timeout_seconds;
     return changes; };
-  const voiceDirty = v => !!v.draft && Object.keys(voiceChanges(v)).length > 0;
-  const voiceDraft = data => ({bindings: Object.fromEntries(data.languages.map(lang => [lang.k, lang.bind])),
-    channels: Object.fromEntries((data.channels || []).map(channel => [channel.k, {...(channel.bindings || {})}])),
+  const voiceDirty = v => !!v.data && !!v.draft && Object.keys(voiceChanges(v)).length > 0;
+  const voiceDraft = data => ({bindings: Object.fromEntries((data.languages || []).map(lang => [lang.k, String(lang.bind ?? "")])),
+    channels: Object.fromEntries((data.channels || []).map(channel => [channel.k, Object.fromEntries(Object.entries(channel.bindings || {}).map(([k, val]) => [k, String(val ?? "")]))])),
     timeout_seconds: data.timeout_seconds});
   async function voiceRefresh(s) { const v = s.voice, ticket = version; if (v.loading) return; v.loading = true; v.notice = "正在读取语音配置…"; render();
     try { const data = await api("GET", path + "/voice"); if (!current(ticket, s)) return;
@@ -4239,28 +4338,25 @@ window.CompanionModelsPage = (() => {
     ["tool_need", "判断能力需求", "只提供能力提示，不负责授权或发起工具"],
   ];
   const layaDraftFrom = data => ({enabled: !!data.enabled, mode: data.mode || "local",
-    astrbot_provider_id: data.astrbot_provider_id || "",
-    request_format: data.request_format || "native", remote_model: data.remote_model || "",
-    endpoint: data.endpoint || "", local_model_path: data.local_model_path || "",
-    api_key: "", proxy: data.proxy || "", timeout_seconds: Number(data.timeout_seconds) || 20,
+    astrbot_provider_id: String(data.astrbot_provider_id ?? ""),
+    request_format: data.request_format || "native", remote_model: String(data.remote_model ?? ""),
+    endpoint: String(data.endpoint ?? ""), local_model_path: String(data.local_model_path ?? ""),
+    api_key: "", proxy: String(data.proxy ?? ""), timeout_seconds: Number(data.timeout_seconds) || 20,
     followup_confidence_threshold: Math.max(0, Math.min(100, Number(data.followup_confidence_threshold) || 0)),
     turn_intent_bundle_enabled: data.turn_intent_bundle_enabled === true,
     decision_fields: Object.fromEntries(LAYA_DECISION_FIELDS.map(([key]) => [key, data.decision_fields?.[key] !== false]))});
   const layaProxyValue = l => String(l.draft?.proxy ?? "").trim();
   const layaChanges = l => { const changes = {};
+    if (!l.data || !l.draft) return changes;
+    const saved = layaDraftFrom(l.data);
     ["enabled", "mode", "astrbot_provider_id", "request_format", "remote_model", "endpoint", "timeout_seconds", "local_model_path", "followup_confidence_threshold", "turn_intent_bundle_enabled"].forEach(key => {
-      const current = key === "request_format" ? l.data[key] || "native"
-        : key === "remote_model" || key === "local_model_path" || key === "astrbot_provider_id" ? l.data[key] || ""
-        : key === "followup_confidence_threshold" ? Math.max(0, Math.min(100, Number(l.data[key]) || 0))
-        : key === "turn_intent_bundle_enabled" ? l.data[key] === true
-        : l.data[key];
-      if (l.draft[key] !== current) changes[key] = l.draft[key]; });
-    if (LAYA_DECISION_FIELDS.some(([key]) => l.draft.decision_fields[key] !== (l.data.decision_fields?.[key] !== false)))
+      if (l.draft[key] !== saved[key]) changes[key] = l.draft[key]; });
+    if (LAYA_DECISION_FIELDS.some(([key]) => l.draft.decision_fields[key] !== saved.decision_fields[key]))
       changes.decision_fields = l.draft.decision_fields;
     if (l.draft.api_key) changes.api_key = l.draft.api_key;
     /* 代理不是密钥：清空输入框就是「直连」，所以空串也要能提交；只有与已保存地址
        不同才算改动，否则保存按钮会一直亮着。 */
-    if (layaProxyValue(l) !== String(l.data.proxy || "").trim()) changes.proxy = layaProxyValue(l);
+    if (layaProxyValue(l) !== String(l.data.proxy ?? "").trim()) changes.proxy = layaProxyValue(l);
     return changes; };
   const layaDirty = l => !!l.data && !!l.draft && Object.keys(layaChanges(l)).length > 0;
   const layaEndpointPath = value => String(value || "").trim().split(/[?#]/)[0].replace(/\/+$/, "");
@@ -4390,22 +4486,22 @@ window.CompanionModelsPage = (() => {
     else s.laya.logsError = true; }
   /* ---------- DeepSeek search binding ---------- */
   const searchDirty = x => !!x.data && !!x.draft
-    && (x.draft.deepseek_provider_id !== x.data.deepseek_provider_id
-        || (x.draft.source_priority || "auto") !== (x.data.source_priority || "auto"));
+    && (String(x.draft.deepseek_provider_id ?? "") !== String(x.data.deepseek_provider_id ?? "")
+        || String(x.draft.source_priority || "auto") !== String(x.data.source_priority || "auto"));
   async function searchRefresh(s) { const x = s.search, ticket = version; if (x.loading || x.busy) return;
     x.loading = true; x.notice = "正在读取搜索服务配置…"; render();
     try { const data = await api("GET", path + "/search"); if (!current(ticket, s)) return;
-      if (!searchDirty(x) || x.stale) x.draft = {deepseek_provider_id: data.deepseek_provider_id || "", source_priority: data.source_priority || "auto"};
+      if (!searchDirty(x) || x.stale) x.draft = {deepseek_provider_id: String(data.deepseek_provider_id ?? ""), source_priority: data.source_priority || "auto"};
       x.data = data; x.loaded = true; x.stale = false; x.bad = false;
       x.notice = data.provider_available ? "已读取 DeepSeek 搜索 Provider。" : "当前选择的 Provider 未加载或已失效；搜索会改用 AstrBot 里配置的搜索服务。";
     } catch (err) { if (!current(ticket, s)) return; x.bad = true; x.notice = fail(err, "无法读取搜索服务配置。"); }
     finally { x.loading = false; if (current(ticket, s)) render(); } }
   async function searchSave(s) { const x = s.search; if (x.busy || x.loading || !x.data || x.stale || !searchDirty(x)) return;
-    const ticket = version, changes = {deepseek_provider_id: x.draft.deepseek_provider_id,
+    const ticket = version, changes = {deepseek_provider_id: String(x.draft.deepseek_provider_id ?? ""),
       source_priority: x.draft.source_priority || "auto"};
     x.busy = true; x.notice = "正在保存搜索服务配置…"; render();
     try { const data = await api("POST", path + "/search/save", {revision: x.data.revision, changes}); if (!current(ticket, s)) return;
-      x.data = data; x.draft = {deepseek_provider_id: data.deepseek_provider_id || "", source_priority: data.source_priority || "auto"}; x.stale = false; x.bad = false;
+      x.data = data; x.draft = {deepseek_provider_id: String(data.deepseek_provider_id ?? ""), source_priority: data.source_priority || "auto"}; x.stale = false; x.bad = false;
       x.notice = data.provider_available ? "搜索 Provider 已保存，后续搜索立即生效。" : "配置已保存，但 Provider 当前不可用；搜索会改用 AstrBot 里配置的搜索服务。";
     } catch (err) { if (!current(ticket, s)) return; x.bad = true; x.notice = fail(err, "搜索服务配置保存未完成。"); }
     finally { x.busy = false; if (current(ticket, s)) render(); } }
@@ -7651,8 +7747,11 @@ window.CompanionModelsPage = (() => {
       if (s.globalDraft.provider_id !== g.provider_id) changed.push('陪伴通用模型 · 全局主模型提供方');
       if (s.globalDraft.fallback_provider_id !== g.fallback_provider_id) changed.push('陪伴通用模型 · 全局备用模型提供方');
     }
-    if (reasoningPolicyDirty(s)) {
+    if (reasoningPolicyOnlyDirty(s)) {
       changed.push('陪伴通用模型 · 后台任务思考强度');
+    }
+    if (thinkingOutputCapDirty(s)) {
+      changed.push('陪伴通用模型 · 后台思考模型输出上限覆盖');
     }
     /* 温度卡是独立的框，未保存项也单列：只改温度时上面那组不该出现。 */
     if (temperatureDirty(s)) {
@@ -7760,6 +7859,24 @@ window.CompanionModelsPage = (() => {
         next: "manage", tab: "models", modelsTab: "fn", modelsSub: "cfg",
         root: "#modelWorkspace",
         selector: '[data-reasoning-policy-card], [data-global-default-field="background_reasoning_policy"]',
+      },
+    },
+    {
+      group: "models.surface",
+      groupTitle: "模型与连接 · 功能模型",
+      section: "reasoning",
+      sectionTitle: "后台思考模型输出上限覆盖",
+      field: "background_thinking_max_output_tokens",
+      label: "后台思考模型输出上限覆盖（留空/0 自动沿用提供商上限）",
+      help: "留空或填 0（推荐）自动沿用模型提供商输出上限，避免思考过程被中途截断导致空回复；仅需硬性封顶单次后台输出时填写正整数。",
+      aliases: [
+        "思考模型输出上限", "后台思考输出上限", "输出上限覆盖", "思考截断", "空回复",
+        "thinking_output_cap", "background_thinking_max_output_tokens", "max_output_tokens",
+      ],
+      location: {
+        next: "manage", tab: "models", modelsTab: "fn", modelsSub: "cfg",
+        root: "#modelWorkspace",
+        selector: '[data-global-default-field="background_thinking_max_output_tokens"], [data-reasoning-cap-box], [data-reasoning-policy-card]',
       },
     },
     {

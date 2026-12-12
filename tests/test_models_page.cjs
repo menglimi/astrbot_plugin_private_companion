@@ -3384,7 +3384,7 @@ test('global defaults card edits, validates collision, tracks dirty state, and s
     assert.ok(post, 'should POST to model/defaults');
     assert.deepEqual({...post.values}, {provider_id: 'primary', fallback_provider_id: 'secondary',
       conversation_temperature: '', background_temperature_locked: false,
-      background_reasoning_policy: 'inherit'});
+      background_reasoning_policy: 'inherit', background_thinking_max_output_tokens: 0});
     assert.equal(h.page.isBusy(), true);
     post.resolve({
       saved: true,
@@ -3457,7 +3457,7 @@ test('the temperature card is its own panel, defaults off, and only saves what t
     assert.ok(post, '温度卡自己的保存按钮应 POST 到 model/defaults');
     assert.deepEqual({...post.values}, {provider_id: 'primary', fallback_provider_id: '',
       conversation_temperature: '', background_temperature_locked: true,
-      background_reasoning_policy: 'inherit'});
+      background_reasoning_policy: 'inherit', background_thinking_max_output_tokens: 0});
     post.resolve({saved: true, restart_required: false, fallback_cleared_duplicate: false,
       global_defaults: {...data.global_defaults, background_temperature_locked: true}});
     await flush();
@@ -3623,6 +3623,88 @@ test('background reasoning policy card defaults to inherit, tracks dirty indepen
     refreshedOff.global_defaults = {...data.global_defaults, background_reasoning_policy: 'off'};
     h.requests.filter(r => r.method === 'GET' && r.route === 'model').at(-1)?.resolve(refreshedOff);
     assert.equal(await leavePromise, true);
+    assert.equal(h.page.isDirty(), false);
+  } finally {
+    h.page.unmount();
+  }
+});
+
+test('background thinking max output tokens override defaults to auto, validates bounds, saves, and clears back to auto', async () => {
+  const h = harness(), node = h.root(), data = status();
+  data.global_defaults = {
+    provider_id: 'primary',
+    fallback_provider_id: '',
+    effective_provider_id: 'primary',
+    effective_fallback_provider_id: '',
+    conversation_temperature: null,
+    background_temperature_locked: false,
+    background_reasoning_policy: 'inherit',
+    background_thinking_max_output_tokens: null,
+    editable: true,
+  };
+  h.page.mount(node);
+  try {
+    h.requests[0].resolve(data);
+    await flush();
+    assert.match(node.innerHTML, /data-reasoning-cap-box/);
+    assert.match(node.innerHTML, /data-global-default-field="background_thinking_max_output_tokens"/);
+    assert.match(node.innerHTML, /data-config-field="model\.background_thinking_max_output_tokens"/);
+    assert.match(node.innerHTML, /后台思考模型输出上限覆盖/);
+    assert.match(node.innerHTML, /自动沿用提供商上限/);
+    assert.equal(h.page.isDirty(), false);
+
+    // Entering "0" normalizes to auto (null), so it stays non-dirty.
+    node.change('[data-global-default-field]', {globalDefaultField: 'background_thinking_max_output_tokens', value: '0'});
+    assert.equal(h.page.isDirty(), false);
+
+    // Out-of-range value marks dirty, shows inline validation error, and keeps save disabled.
+    node.change('[data-global-default-field]', {globalDefaultField: 'background_thinking_max_output_tokens', value: '100'});
+    assert.equal(h.page.isDirty(), true);
+    assert.match(node.innerHTML, /数值超出范围/);
+    assert.match(node.innerHTML, /data-reasoning-save[^>]*disabled/);
+
+    // Valid positive override enables save and posts integer cap.
+    node.change('[data-global-default-field]', {globalDefaultField: 'background_thinking_max_output_tokens', value: '4096'});
+    assert.deepEqual([...h.page.changedFields()], ['陪伴通用模型 · 后台思考模型输出上限覆盖']);
+    assert.match(node.innerHTML, /封顶 4096 token/);
+    assert.doesNotMatch(node.innerHTML, /data-reasoning-save[^>]*disabled/);
+    node.click('[data-reasoning-save]');
+    const post = h.requests.find(r => r.method === 'POST' && r.route === 'model/defaults');
+    assert.ok(post, 'should POST background_thinking_max_output_tokens to model/defaults');
+    assert.equal(post.values.background_thinking_max_output_tokens, 4096);
+    assert.equal(post.values.background_reasoning_policy, 'inherit');
+    post.resolve({
+      saved: true,
+      restart_required: false,
+      fallback_cleared_duplicate: false,
+      global_defaults: {...data.global_defaults, background_thinking_max_output_tokens: 4096},
+    });
+    await flush();
+    const refreshed = status();
+    refreshed.global_defaults = {...data.global_defaults, background_thinking_max_output_tokens: 4096};
+    h.requests.filter(r => r.method === 'GET' && r.route === 'model').at(-1)?.resolve(refreshed);
+    await flush();
+    assert.equal(h.page.isDirty(), false);
+    assert.match(node.innerHTML, /data-thinking-cap-clear/);
+
+    // Clicking "恢复自动" clears back to auto and posts 0.
+    node.click('[data-thinking-cap-clear]');
+    assert.equal(h.page.isDirty(), true);
+    assert.match(node.innerHTML, /自动沿用提供商上限/);
+    node.click('[data-reasoning-save]');
+    const postClear = h.requests.filter(r => r.method === 'POST' && r.route === 'model/defaults').at(-1);
+    assert.equal(postClear.values.background_thinking_max_output_tokens, 0);
+    postClear.resolve({
+      saved: true,
+      restart_required: false,
+      fallback_cleared_duplicate: false,
+      global_defaults: {...data.global_defaults, background_thinking_max_output_tokens: null},
+    });
+    await flush();
+    const refreshedAuto = status();
+    refreshedAuto.global_defaults = {...data.global_defaults, background_thinking_max_output_tokens: null};
+    h.requests.filter(r => r.method === 'GET' && r.route === 'model').at(-1)?.resolve(refreshedAuto);
+    await flush();
     assert.equal(h.page.isDirty(), false);
   } finally {
     h.page.unmount();
@@ -4437,4 +4519,170 @@ test('ComfyUI idle_unload_seconds, workflow slot mutual-exclusion reminders, and
   } finally {
     h.page.unmount();
   }
+});
+
+test('model-note uses block flow for prose+code while .cfg keeps flex, and readonly global rows wrap without column squish', async () => {
+  const css = fs.readFileSync(path.resolve(__dirname, '../pages/陪伴小屋/models-page.css'), 'utf8');
+  const noteRule = css.match(/(?:^|\n)\.model-note\{([^}]*)\}/);
+  assert.ok(noteRule, 'missing .model-note CSS rule');
+  assert.match(noteRule[1], /(?:^|;)display:block(?:;|$)/);
+  assert.doesNotMatch(noteRule[1], /display:(?:inline-)?flex/);
+  assert.match(noteRule[1], /overflow-wrap:anywhere/);
+
+  const noteCodeRule = css.match(/(?:^|\n)\.model-note code\{([^}]*)\}/);
+  assert.ok(noteCodeRule, 'missing .model-note code CSS rule');
+  assert.match(noteCodeRule[1], /(?:^|;)display:inline(?:;|$)/);
+  assert.match(noteCodeRule[1], /box-decoration-break:clone/);
+
+  const noteCfgRule = css.match(/(?:^|\n)\.model-note\.cfg\{([^}]*)\}/);
+  assert.ok(noteCfgRule, 'missing .model-note.cfg CSS rule');
+  assert.match(noteCfgRule[1], /display:flex/);
+  assert.match(noteCfgRule[1], /justify-content:space-between/);
+
+  const roItemRule = css.match(/(?:^|\n)\.model-global-ro-item\{([^}]*)\}/);
+  assert.ok(roItemRule, 'missing .model-global-ro-item CSS rule');
+  assert.match(roItemRule[1], /flex-wrap:wrap/);
+  assert.match(roItemRule[1], /min-width:0/);
+  assert.match(roItemRule[1], /max-width:100%/);
+
+  const mobile760 = css.slice(css.lastIndexOf('@media(max-width:760px){'));
+  assert.match(mobile760, /\.model-global-readonly\{[^}]*flex-direction:column/);
+  assert.match(mobile760, /\.model-global-ro-item\{[^}]*justify-content:space-between[^}]*width:100%/);
+
+  // Render readonly global defaults and verify every readonly item wraps its value in .model-global-ro-val (zero bare text in inline-flex).
+  const h = harness(), node = h.root(), data = status();
+  data.global_defaults = {
+    ...data.global_defaults,
+    writable: false,
+    background_reasoning_policy: 'inherit',
+    background_thinking_max_output_tokens: null,
+  };
+  h.page.mount(node);
+  try {
+    h.requests[0].resolve(data);
+    await flush();
+    assert.match(
+      node.innerHTML,
+      /<span class="model-global-ro-item"><i>后台思考模型输出上限覆盖<\/i><span class="model-global-ro-val">自动沿用提供商上限<\/span><\/span>/,
+    );
+    assert.match(
+      node.innerHTML,
+      /<span class="model-global-ro-item"><i>当前策略<\/i><span class="model-global-ro-val">/,
+    );
+    assert.match(
+      node.innerHTML,
+      /<span class="model-global-ro-item"><i>后台任务温度锁 0<\/i><span class="model-global-ro-val">/,
+    );
+    assert.match(
+      node.innerHTML,
+      /<span class="model-global-ro-item"><i>对话温度<\/i><span class="model-global-ro-val">/,
+    );
+  } finally {
+    h.page.unmount();
+  }
+});
+
+test('voiceChanges, searchDirty, and layaChanges stay clean when optional backend fields are omitted or null', async () => {
+  const h = harness(), node = h.root();
+  h.page.mount(node);
+  try {
+    h.requests[0].resolve(status());
+    await flush();
+
+    // 1. Voice: omitted/null lang.bind and channel bindings must not trigger false-positive dirty state.
+    node.click('[data-model-tab]', {modelTab: 'voice'});
+    const voiceGet = h.requests.find(r => r.method === 'GET' && r.route === 'model/voice');
+    assert.ok(voiceGet, 'voice tab should request model/voice');
+    voiceGet.resolve({
+      languages: [
+        {k: 'zh', n: '中文'},
+        {k: 'ja', n: '日语', bind: null},
+        {k: 'en', n: '英语', bind: ''},
+      ],
+      channels: [
+        {k: 'private', n: '私聊', bindings: {zh: undefined, ja: null}},
+      ],
+      providers: [{id: 'tts-1', model: 'fish', voice: 'v1'}],
+      timeout_seconds: 30,
+      voice_enabled: true,
+      edit_token: TOKEN,
+    });
+    await flush();
+    assert.equal(h.page.isDirty(), false, 'omitted/null voice bindings must not report dirty on load');
+    assert.deepEqual(Array.from(h.page.changedFields()), []);
+    assert.match(node.innerHTML, /data-voice-save[^>]*disabled/);
+
+    // Real user edit marks dirty; reverting back to "" clears dirty cleanly.
+    node.change('[data-voice-provider]', {value: 'tts-1'});
+    assert.equal(h.page.isDirty(), true, 'selecting a voice provider should mark dirty');
+    node.change('[data-voice-provider]', {value: ''});
+    assert.equal(h.page.isDirty(), false, 'reverting voice provider back to empty should clear dirty');
+
+    // 2. Search: omitted/null deepseek_provider_id and source_priority must not trigger false-positive dirty state.
+    node.click('[data-model-tab]', {modelTab: 'search'});
+    const searchGet = h.requests.find(r => r.method === 'GET' && r.route === 'model/search');
+    assert.ok(searchGet, 'search tab should request model/search');
+    searchGet.resolve({
+      providers: [{id: 'ds-main', name: 'DeepSeek'}],
+      revision: 'search-r1',
+      provider_available: true,
+    });
+    await flush();
+    assert.equal(h.page.isDirty(), false, 'omitted deepseek_provider_id must not report dirty on load');
+    assert.deepEqual(Array.from(h.page.changedFields()), []);
+    assert.match(node.innerHTML, /data-search-save[^>]*disabled/);
+
+    // Real edit marks dirty; reverting clears dirty cleanly.
+    node.change('[data-search-provider]', {value: 'ds-main'});
+    assert.equal(h.page.isDirty(), true, 'selecting a search provider should mark dirty');
+    node.change('[data-search-provider]', {value: ''});
+    assert.equal(h.page.isDirty(), false, 'reverting search provider to empty should clear dirty');
+
+    // 3. Laya: omitted optional fields (endpoint/mode/enabled/timeout_seconds/remote_model/proxy) stay clean.
+    node.click('[data-model-tab]', {modelTab: 'laya'});
+    const layaGet = h.requests.find(r => r.method === 'GET' && r.route === 'model/laya');
+    const layaLogsGet = h.requests.find(r => r.method === 'GET' && r.route === 'model/laya/logs');
+    assert.ok(layaGet, 'laya tab should request model/laya');
+    layaGet.resolve({revision: 'laya-r1', package_installed: true});
+    layaLogsGet?.resolve({events: [], available: true});
+    await flush();
+    assert.equal(h.page.isDirty(), false, 'omitted optional laya fields must not report dirty on load');
+    assert.deepEqual(Array.from(h.page.changedFields()), []);
+    assert.match(node.innerHTML, /data-laya-save[^>]*disabled/);
+  } finally {
+    h.page.unmount();
+  }
+});
+
+test('models-page.css contains workspace, tabs, and Laya header on mobile to prevent horizontal overflow', () => {
+  const css = fs.readFileSync(path.resolve(__dirname, '../pages/陪伴小屋/models-page.css'), 'utf8');
+
+  for (const [label, pattern] of [
+    ['#modelWorkspace', /#modelWorkspace\{[^}]*min-width:0[^}]*max-width:100%/],
+    ['.model-workspace', /\.model-workspace,\.perception-scope\{[^}]*min-width:0;max-width:100%/],
+    ['.model-workspace-main', /\.model-workspace-main\{[^}]*min-width:0;max-width:100%/],
+    ['.model-tabs-wrap', /\.model-tabs-wrap\{[^}]*min-width:0;max-width:100%/],
+    ['.model-tabs', /\.model-tabs\{[^}]*min-width:0;max-width:100%;overflow-x:auto/],
+    ['.model-subpane', /\.model-subpane\{[^}]*min-width:0;max-width:100%/],
+    ['.model-card', /\.model-card\{[^}]*min-width:0;max-width:100%/],
+    ['.model-laya-section', /\.model-laya-section\{[^}]*grid-template-columns:minmax\(0,1fr\)[^}]*min-width:0;max-width:100%/],
+    ['.model-laya-deploy-body', /\.model-laya-deploy-body\{[^}]*grid-template-columns:minmax\(0,1fr\)[^}]*min-width:0/],
+    ['.model-laya-envbar', /\.model-laya-envbar\{[^}]*grid-template-columns:minmax\(0,1fr\)[^}]*min-width:0/],
+  ]) {
+    assert.match(css, pattern, `${label} must declare min-width:0 / max-width:100% containment`);
+  }
+
+  // Narrow-screen Laya header stacks in a non-wrapping column so flex-basis:100% on .model-phead>.model-grow
+  // never wraps .model-laya-head-actions into a second horizontal column past the panel width.
+  const media640 = css.slice(css.indexOf('@media(max-width:640px){'), css.indexOf('@media(max-width:480px){'));
+  assert.match(media640, /\.model-laya-head\{flex-direction:column;flex-wrap:nowrap;align-items:stretch\}/);
+  assert.match(media640, /\.model-phead\.model-laya-head>\.model-grow\{flex:0 0 auto;width:100%\}/);
+
+  const container560 = css.slice(css.indexOf('@container model-workspace (max-width:560px){'), css.lastIndexOf('@media(max-width:760px){'));
+  assert.match(container560, /\.model-laya-head\{flex-direction:column;flex-wrap:nowrap;align-items:stretch\}/);
+  assert.match(container560, /\.model-phead\.model-laya-head>\.model-grow\{flex:0 0 auto;width:100%\}/);
+
+  const mobile760 = css.slice(css.lastIndexOf('@media(max-width:760px){'));
+  assert.match(mobile760, /\.model-laya-head\{flex-direction:column;flex-wrap:nowrap;align-items:stretch\}/);
+  assert.match(mobile760, /\.model-phead\.model-laya-head>\.model-grow\{flex:0 0 auto;width:100%\}/);
 });

@@ -839,6 +839,13 @@ class ContactSchedule:
             raise TaskError(automatic_reason, "automatic opportunities are disabled")
         if "bound_role" in origin:
             self.bound_role(context, at, origin=origin)
+            ext_event = origin.get("external_extension_event")
+            if (isinstance(ext_event, dict)
+                    and set(origin) == {"bound_role", "role_hash", "external_extension_event"}
+                    and set(ext_event) == {"extension_id"}
+                    and type(ext_event.get("extension_id")) is str
+                    and 1 <= len(ext_event["extension_id"].strip()) <= 64):
+                return origin
             markers = [key for key in ROLE_EVENT_PRODUCERS if key in origin]
             if len(markers) != 1 or set(origin) != {"bound_role", "role_hash", markers[0]}:
                 raise TaskError("contact_role_event_invalid", "a bound role contact requires its original event")
@@ -963,6 +970,17 @@ class ContactSchedule:
         if origin is not None and (origin["bound_role"] != context.key or origin["role_hash"] != digest(binding[1])):
             raise TaskError("contact_persona_changed", "the bound role's persona changed after selection")
         return binding[1], binding[2]
+
+    def bound_role_origin(self, context, at, *, extension_id: str = "external"):
+        """Build an authorized bound-role ``automatic_origin`` for trusted external extensions."""
+        instruction, _ = self.bound_role(context, at)
+        ext_id = str(extension_id or "external").strip()[:64] or "external"
+        origin = {
+            "bound_role": context.key,
+            "role_hash": digest(instruction),
+            "external_extension_event": {"extension_id": ext_id},
+        }
+        return origin, instruction
 
     def _planning_preferences(self, context, at, cache):
         if cache is None:

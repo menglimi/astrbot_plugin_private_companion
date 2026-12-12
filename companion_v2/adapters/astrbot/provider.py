@@ -784,6 +784,21 @@ class AstrBotTextProvider:
         self._current()
         native = copy(self.native)
         native.provider_config = deepcopy(self.config)
+        from companion_v2.model_gateway.aux_dispatch import (
+            adapt_aux_llm_output_tokens,
+            is_thinking_model_provider,
+        )
+
+        probe_tokens = (
+            adapt_aux_llm_output_tokens(
+                PROBE_OUTPUT_TOKENS,
+                self,
+                model_name=self.model,
+                reasoning_policy="inherit",
+            )
+            if is_thinking_model_provider(self, self.model)
+            else PROBE_OUTPUT_TOKENS
+        )
         if self.kind == "compat":
             result = await native.text_chat(prompt="Reply OK.", request_max_retries=1)
             self._current()
@@ -796,12 +811,12 @@ class AstrBotTextProvider:
                 raise ValueError("native probe retries could not be disabled")
             payload, _ = await native._prepare_chat_payload(
                 prompt="Reply OK.", contexts=[], model=self.model)
-            payload["max_output_tokens"] = PROBE_OUTPUT_TOKENS
+            payload["max_output_tokens"] = probe_tokens
             result = await native._query(payload, None, request_max_retries=1)
         elif self.kind != "openai":
             # Gemini 客户端没有 OpenAI 的 with_options；重试次数由 request_max_retries 控制。
             payload = {"model": self.model, "messages": [{"role": "user", "content": "Reply OK."}],
-                       "max_tokens": PROBE_OUTPUT_TOKENS}
+                       "max_tokens": probe_tokens}
             result = await native._query(payload, None, request_max_retries=1)
         else:
             native.client = self.client.with_options(max_retries=0)
@@ -810,7 +825,7 @@ class AstrBotTextProvider:
             # AstrBot 的 `_query` 固定以 stream=False 调用原生 client；payload 里
             # 再带 stream 会触发 `multiple values for keyword argument 'stream'`。
             payload = {"model": self.model, "messages": [{"role": "user", "content": "Reply OK."}],
-                       self.output_parameter: PROBE_OUTPUT_TOKENS}
+                       self.output_parameter: probe_tokens}
             result = await native._query(payload, None, request_max_retries=1)
         self._current()
         if result is None:
@@ -1252,8 +1267,18 @@ class AstrBotTextProvider:
                     async def keep_original_images(contexts):
                         return deepcopy(contexts)
                     native._materialize_context_image_parts = keep_original_images
+                from companion_v2.model_gateway.aux_dispatch import adapt_aux_llm_output_tokens
+
+                target_model = envelope.model_override or self.model
+                effective_output_tokens = adapt_aux_llm_output_tokens(
+                    envelope.max_output_tokens,
+                    self,
+                    model_name=target_model,
+                    reasoning_policy=envelope.reasoning_policy,
+                    thinking_output_cap=envelope.thinking_output_cap,
+                )
                 payload, _ = await native._prepare_chat_payload(prompt=None, contexts=deepcopy(wire.messages),
-                                                              model=envelope.model_override or self.model)
+                                                              model=target_model)
                 if self.kind == "openai_responses":
                     lossy = _unsupported_media(wire.messages)
                     if lossy:
@@ -1266,25 +1291,35 @@ class AstrBotTextProvider:
                         raise ValueError("native Responses preparation returned no input")
                     if _responses_image_urls(input_items) != _chat_image_urls(wire.messages):
                         raise ValueError("native preparation changed original images or their coverage and attribution")
-                    payload["max_output_tokens"] = envelope.max_output_tokens
+                    payload["max_output_tokens"] = effective_output_tokens
                 else:
                     if envelope.original.images or envelope.original.audios or envelope.original.videos:
                         def image_materials(messages):
                             return [message for message in messages if isinstance(message.get("content"), list)]
                         if image_materials(payload["messages"]) != image_materials(wire.messages):
                             raise ValueError("native preparation changed original images or their coverage and attribution")
-                    payload[self.output_key] = envelope.max_output_tokens
+                    payload[self.output_key] = effective_output_tokens
                 # 后台结构化任务锁 0 换取解析稳定性；对话用模型页设置的温度，
                 # 留空则不写这个键（沿用 provider 默认）。
                 temperature = self._request_temperature(envelope.original.output_format)
                 if temperature is not None:
                     payload["temperature"] = temperature
             else:
+                from companion_v2.model_gateway.aux_dispatch import adapt_aux_llm_output_tokens
+
+                target_model = envelope.model_override or self.model
+                effective_output_tokens = adapt_aux_llm_output_tokens(
+                    envelope.max_output_tokens,
+                    self,
+                    model_name=target_model,
+                    reasoning_policy=envelope.reasoning_policy,
+                    thinking_output_cap=envelope.thinking_output_cap,
+                )
                 # 原生 Gemini 接受 OpenAI 形状的 messages，由宿主转换为 generate_content；
                 # 输出上限使用 Gemini 认得的 max_tokens。
-                payload = {"model": envelope.model_override or self.model,
+                payload = {"model": target_model,
                            "messages": deepcopy(_gemini_messages(wire.messages)),
-                           "max_tokens": envelope.max_output_tokens}
+                           "max_tokens": effective_output_tokens}
                 # 同上：后台结构化任务锁 0，对话不写这个键时沿用 provider 默认。
                 temperature = self._request_temperature(envelope.original.output_format)
                 if temperature is not None:

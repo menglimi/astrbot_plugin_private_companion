@@ -229,6 +229,14 @@ async def summarize_original_video(
     call_timeout = max(wait_seconds, config_ceiling) if use_flight else remaining
 
     async def execute_call():
+        from companion_v2.model_gateway.aux_dispatch import adapt_aux_llm_output_tokens
+
+        effective_max_tokens = adapt_aux_llm_output_tokens(
+            max_tokens,
+            provider,
+            model_name=effective_model,
+            reasoning_policy="inherit",
+        )
         if not is_gemini_provider(provider) and is_openai_compat_video_provider(provider):
             text = await relay_video_with_openai_compat(
                 provider,
@@ -237,14 +245,14 @@ async def summarize_original_video(
                 mime_type=mime_type,
                 prompt=prompt,
                 wait_seconds=call_timeout,
-                max_tokens=max_tokens,
+                max_tokens=effective_max_tokens,
             )
             return text[:max_chars]
 
         async def generate():
             try:
                 config = await _prepare_generation_config(
-                    provider, {"model": effective_model, "max_tokens": max_tokens}, None, "auto", None, ["TEXT"], 0
+                    provider, {"model": effective_model, "max_tokens": effective_max_tokens}, None, "auto", None, ["TEXT"], 0
                 )
                 result = await provider.client.models.generate_content(
                     model=effective_model,

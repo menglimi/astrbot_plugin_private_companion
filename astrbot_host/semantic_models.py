@@ -245,7 +245,12 @@ class NativeSemanticModels:
 
     @staticmethod
     async def _invoke_analysis(provider, prompt, images, *, max_tokens):
-        kwargs = {"prompt": prompt, "max_tokens": max_tokens}
+        from .aux_llm import resolve_aux_text_chat_max_tokens
+
+        kwargs = {"prompt": prompt}
+        effective_tokens = resolve_aux_text_chat_max_tokens(provider, max_tokens)
+        if effective_tokens is not None:
+            kwargs["max_tokens"] = effective_tokens
         if images:
             kwargs["image_urls"] = list(images)
         response = await awaited(provider.text_chat(**kwargs))

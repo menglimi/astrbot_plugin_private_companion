@@ -592,6 +592,32 @@ class KVPrefixDriftGuard:
         with self._lock:
             self._entries.clear()
 
+    def forget_window(
+        self,
+        window_key: str,
+        *,
+        scope_kind: str | None = None,
+    ) -> int:
+        """Evict cached prefix baseline(s) for *window_key* (e.g. after ``/reset``)."""
+        normalized = window_key.strip() if isinstance(window_key, str) else ""
+        if not normalized:
+            return 0
+        normalized_scope = (
+            scope_kind.strip()
+            if isinstance(scope_kind, str) and scope_kind.strip()
+            else None
+        )
+        removed = 0
+        with self._lock:
+            if normalized_scope is not None:
+                if self._entries.pop((normalized, normalized_scope), None) is not None:
+                    removed = 1
+            else:
+                for entry_key in [key for key in self._entries if key[0] == normalized]:
+                    self._entries.pop(entry_key, None)
+                    removed += 1
+        return removed
+
     def window_count(self) -> int:
         with self._lock:
             return len(self._entries)
@@ -832,6 +858,47 @@ def observe_core_request_kv_prefix_drift(
         return obs
     except Exception:
         return None
+
+
+def forget_core_request_kv_prefix_window(
+    guard: KVPrefixDriftGuard | None,
+    *,
+    target: Any = None,
+    event: Any = None,
+) -> int:
+    """Clear cached KV-prefix baseline(s) for a window after an explicit context reset."""
+    if guard is None:
+        return 0
+    try:
+        candidates: list[str] = []
+        if isinstance(target, str) and target.strip():
+            candidates.append(target.strip())
+        elif target is not None:
+            for attr in ("target_id", "profile_id"):
+                val = getattr(target, attr, None)
+                if isinstance(val, str) and val.strip():
+                    candidates.append(val.strip())
+        if event is not None:
+            getter = getattr(event, "get_extra", None)
+            state = getter(CORE_REPLY_CONTEXT_EXTRA) if callable(getter) else None
+            if isinstance(state, Mapping):
+                last_window = state.get("_kv_prefix_last_window")
+                if isinstance(last_window, str) and last_window.strip():
+                    candidates.append(last_window.strip())
+                prepared = state.get("prepared")
+                if isinstance(prepared, Mapping):
+                    win_key, _ = _resolve_window_identity(event, prepared)
+                    if win_key:
+                        candidates.append(win_key)
+            umo = getattr(event, "unified_msg_origin", None)
+            if isinstance(umo, str) and umo.strip():
+                candidates.append(umo.strip())
+        removed = 0
+        for window_key in dict.fromkeys(candidates):
+            removed += guard.forget_window(window_key)
+        return removed
+    except Exception:
+        return 0
 
 
 def verify_agent_begin_system_prefix_invariant(

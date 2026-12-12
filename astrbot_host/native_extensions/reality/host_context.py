@@ -158,9 +158,19 @@ class RealityHostContext:
         await self.verified_persona(original, user_id, umo=umo)
         response, success, started = None, False, time.monotonic()
         try:
-            response = await asyncio.wait_for(provider.text_chat(prompt=str(prompt), contexts=[],
-                system_prompt=str(system_prompt), max_tokens=max(1, min(4096, int(max_tokens)))),
-                timeout=max(1, min(120, float(timeout_seconds))))
+            from astrbot_host.aux_llm import safe_aux_text_chat
+
+            response = await asyncio.wait_for(
+                safe_aux_text_chat(
+                    provider,
+                    prompt=str(prompt),
+                    contexts=[],
+                    system_prompt=str(system_prompt),
+                    max_tokens=max(1, min(4096, int(max_tokens))),
+                    controller=self.controller,
+                ),
+                timeout=max(1, min(120, float(timeout_seconds))),
+            )
             await self.verified_persona(original, user_id, umo=umo)
             if (getattr(response, "role", "assistant") != "assistant"
                     or getattr(response, "tools_call_name", ())):

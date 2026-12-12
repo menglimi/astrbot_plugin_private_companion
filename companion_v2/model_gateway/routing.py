@@ -66,11 +66,13 @@ class ModelRouter:
     def __init__(self, configuration: ConfigurationService, profiles: tuple[ModelTaskProfile, ...],
                  providers: tuple[LocalProvider, ...], *, default_provider_resolver=None,
                  default_fallback_resolver=None, reasoning_policy_resolver=None,
+                 thinking_output_cap_resolver=None,
                  provider_lookup=None, live_provider_ids=None, catalog_signature=None):
         self.configuration = configuration
         self.default_provider_resolver = default_provider_resolver
         self.default_fallback_resolver = default_fallback_resolver
         self.reasoning_policy_resolver = reasoning_policy_resolver
+        self.thinking_output_cap_resolver = thinking_output_cap_resolver
         self.provider_lookup = provider_lookup
         self.live_provider_ids = live_provider_ids
         self.catalog_signature = catalog_signature
@@ -389,6 +391,17 @@ class ModelRouter:
         if policy == "smart" and dedicated_background_provider:
             return "inherit"
         return policy
+
+    def _effective_thinking_output_cap(self, context, profile) -> int | None:
+        if self.thinking_output_cap_resolver is None:
+            return None
+        try:
+            resolved = self.thinking_output_cap_resolver(context, profile)
+        except Exception:
+            resolved = None
+        if type(resolved) is int and resolved > 0:
+            return resolved
+        return None
 
     @staticmethod
     def _can_inherit_host_fallback(profile, routed_snapshot, values, primary) -> bool:
@@ -789,6 +802,7 @@ class ModelRouter:
             profile,
             dedicated_background_provider=dedicated_bg,
         )
+        effective_thinking_output_cap = self._effective_thinking_output_cap(context, profile)
         raw_prompt = values.get("prompt")
         effective_prompt = (
             raw_prompt if isinstance(raw_prompt, str) and raw_prompt.strip()
@@ -842,7 +856,8 @@ class ModelRouter:
         return ResolvedModelPlan(ModelEnvelope(effective_request, task_prompt, values["max_output_tokens"],
                                               snapshot.resolution_token, model_override=match.model if match else "",
                                               refusal_terms=parse_refusal_terms(values["refusal_terms"]),
-                                              reasoning_policy=effective_reasoning_policy),
+                                              reasoning_policy=effective_reasoning_policy,
+                                              thinking_output_cap=effective_thinking_output_cap),
                                  snapshot, tuple(selected), self.generation, audit)
 
     def validate_plan(self, plan: ResolvedModelPlan):

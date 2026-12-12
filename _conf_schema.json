@@ -570,6 +570,12 @@
         ],
         "default": "inherit"
       },
+      "background_thinking_max_output_tokens": {
+        "description": "后台思考模型输出上限覆盖",
+        "hint": "留空或填 0（推荐）：后台辅助任务命中思考模型时，自动沿用模型提供商自身的输出上限（未声明上限时保底 16384，且不低于已配思考预算 + 正文余量），避免思考过程被中途截断导致空回复浪费 Token。仅当需要硬性封顶单次后台总输出（思考 + 正文）时填写正整数（如 4096 / 8192）。",
+        "type": "int",
+        "default": 0
+      },
       "maximum_input_estimate": {
         "description": "最大输入估算 Token",
         "type": "int",

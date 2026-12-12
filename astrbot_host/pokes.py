@@ -761,8 +761,17 @@ async def _run_llm_poke_action(controller, application, context, facts: dict, al
         separators=(",", ":"),
     )
     try:
+        from .aux_llm import safe_aux_text_chat
+
         response = await asyncio.wait_for(
-            provider.text_chat(prompt=prompt, system_prompt=system_prompt, contexts=[], max_tokens=64),
+            safe_aux_text_chat(
+                provider,
+                prompt=prompt,
+                system_prompt=system_prompt,
+                contexts=[],
+                max_tokens=64,
+                controller=controller,
+            ),
             timeout=LLM_POKE_GATE_TIMEOUT_SECONDS,
         )
     except Exception:
@@ -793,8 +802,17 @@ async def _run_llm_context_gate(controller, application, context, facts: dict) -
         separators=(",", ":"),
     )
     try:
+        from .aux_llm import safe_aux_text_chat
+
         response = await asyncio.wait_for(
-            provider.text_chat(prompt=prompt, system_prompt=system_prompt, contexts=[], max_tokens=32),
+            safe_aux_text_chat(
+                provider,
+                prompt=prompt,
+                system_prompt=system_prompt,
+                contexts=[],
+                max_tokens=32,
+                controller=controller,
+            ),
             timeout=LLM_POKE_GATE_TIMEOUT_SECONDS,
         )
     except Exception:

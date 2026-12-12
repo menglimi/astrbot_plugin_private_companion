@@ -1063,10 +1063,12 @@ class ProactiveContacts:
                          selected_kind, type(error).__name__)
             return ""
         from companion_v2.model_gateway.aux_dispatch import (
+            adapt_aux_llm_output_tokens,
             adapt_aux_llm_timeout,
             build_live_aux_fence,
             prefer_fast_non_thinking_providers,
             resolve_aux_reasoning_policy,
+            resolve_aux_thinking_output_cap,
         )
         task_prompt = "按要求只输出紧凑 JSON 对象，不添加多余解释。"
         config_token = digest([selected_kind, provider_id, stage, task_prompt])
@@ -1078,13 +1080,25 @@ class ProactiveContacts:
             selected_provider_id=provider_id,
             at=at,
         )
+        thinking_output_cap = resolve_aux_thinking_output_cap(
+            router,
+            job.context,
+            selected_kind,
+        )
         ordered = prefer_fast_non_thinking_providers(
             providers,
             primary_model=model_override,
             reasoning_policy=effective_reasoning_policy,
         )
         for provider, cand_model in ordered:
-            budget = max(1, min(int(max_output_tokens), int(getattr(provider, "maximum_output_tokens", max_output_tokens))))
+            target_model = cand_model or getattr(provider, "model", "")
+            budget = adapt_aux_llm_output_tokens(
+                max_output_tokens,
+                provider,
+                model_name=target_model,
+                reasoning_policy=effective_reasoning_policy,
+                thinking_output_cap=thinking_output_cap,
+            )
             effective_override = cand_model if cand_model != getattr(provider, "model", "") else ""
             envelope = ModelEnvelope(
                 assist_request,
@@ -1099,7 +1113,7 @@ class ProactiveContacts:
             effective_timeout = adapt_aux_llm_timeout(
                 timeout_seconds,
                 provider,
-                model_name=cand_model or getattr(provider, "model", ""),
+                model_name=target_model,
                 thinking_floor=25.0,
             )
             try:
@@ -1692,6 +1706,16 @@ class ProactiveContacts:
 
             def _admit_contact_sync():
                 nonlocal admitted_pending_key
+                # Fail fast before preflight reads or proactive.compose LLM calls
+                # if an unanchored external contact requires persona judgement but
+                # has no resolvable bound role on this window.
+                if (not administrator_test and not explicit_reminder
+                        and automatic_origin is None and diagnostic_origin is None
+                        and initial_preferences.values.get("enable_llm_proactive_persona_judge")
+                        and JUDGE_KIND in self.gateway.router.profiles):
+                    exempt = exempt_purposes(initial_preferences)
+                    if any(intent.purpose not in exempt for intent in intents):
+                        self._resolve_unanchored_bound_role(context, self.tasks.now())
                 # Keep per-window quota checks and task admission atomic so
                 # concurrent opportunities cannot reserve the same allowance.
                 pending_key = plan_task_id or task_id
@@ -4228,6 +4252,28 @@ class ProactiveContacts:
             raise TaskError("contact_conversation_changed", "new private input superseded the contact draft")
         return True
 
+    def _resolve_unanchored_bound_role(self, context, at):
+        """Resolve the authoritative private bound role for an unanchored contact.
+
+        External trusted extensions (such as proactive shares arriving right
+        after a private ``/reset`` when no post-reset batch exists yet) may
+        submit ``automatic_origin=None``. Matching PC's own role-event path,
+        resolve the live ``bound_role`` persona from ``self.schedule`` and raise
+        ``contact_judge_persona_unavailable`` whenever no valid binding exists.
+        """
+        if self.schedule is None:
+            raise TaskError(
+                "contact_judge_persona_unavailable",
+                "judgement needs the original accepted persona",
+            )
+        try:
+            return self.schedule.bound_role(context, at)
+        except TaskError as error:
+            raise TaskError(
+                "contact_judge_persona_unavailable",
+                "judgement needs the original accepted persona",
+            ) from error
+
     async def _judge_generate(self, run):
         context, at = run.task.spec.context, self.tasks.now()
         contact_id = run.task.spec.idempotency_key
@@ -4266,6 +4312,10 @@ class ProactiveContacts:
                     elif isinstance(orig, dict) and orig.get("batch_id"):
                         self.schedule.validate_origin(context, orig, at)
                         _, b, _ = self.schedule._origin(context, orig["batch_id"], at)
+                    elif orig is None and not doc.get("administrator_test"):
+                        instruction, guard = self._resolve_unanchored_bound_role(context, at)
+                        guard_check = (guard, instruction)
+                        b = {"role_instruction": instruction}
                     else:
                         raise TaskError("contact_judge_persona_unavailable", "judgement needs the original accepted persona")
                 refs = tuple(source_from_document(item) for item in doc.get("sources", ()))
