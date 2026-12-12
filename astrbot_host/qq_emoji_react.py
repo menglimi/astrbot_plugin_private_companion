@@ -478,24 +478,30 @@ def read_emoji_react_limits(config: Any = None, prepared: Mapping[str, Any] | No
     return read_settings(config, prepared)
 
 
+def _nonempty_id_str(value: Any) -> str:
+    if value is None or isinstance(value, bool):
+        return ""
+    cleaned = str(value).strip()
+    return "" if cleaned in ("", "0") else cleaned
+
+
 def _event_group_key(event: Any) -> str:
-    """Resolve canonical group identifier for whitelist isolation and rate limiting."""
+    """Resolve canonical group identifier invariant across pre- and post-context stages."""
     if event is None:
         return ""
     getter = getattr(event, "get_extra", None)
     state = getter(CORE_REPLY_CONTEXT_EXTRA) if callable(getter) else None
     prepared = state.get("prepared") if isinstance(state, Mapping) else None
+    scope = None
     if isinstance(prepared, Mapping):
-        if prepared.get("channel") == "private":
+        if str(prepared.get("channel") or "").strip().lower() == "private":
             return ""
         context = prepared.get("context")
         scope = getattr(context, "scope", None)
-        if scope is not None and getattr(getattr(scope, "kind", None), "value", None) == "group":
-            platform = str(getattr(scope, "platform", "") or "").strip()
-            account = str(getattr(scope, "account_id", "") or "").strip()
-            native = str(getattr(scope, "native_scope_id", "") or "").strip()
-            if native:
-                return f"group:{platform}:{account}:{native}"
+        if scope is not None:
+            scope_kind = getattr(getattr(scope, "kind", None), "value", getattr(scope, "kind", None))
+            if str(scope_kind or "").strip().lower() == "private":
+                return ""
     msg_obj = getattr(event, "message_obj", None)
     msg_type = getattr(getattr(msg_obj, "type", None), "value", getattr(msg_obj, "type", None))
     if isinstance(msg_type, str) and msg_type.lower() == "friendmessage":
@@ -508,28 +514,126 @@ def _event_group_key(event: Any) -> str:
         except Exception:
             pass
     raw = getattr(msg_obj, "raw_message", None)
-    if isinstance(raw, Mapping):
-        if raw.get("message_type") == "private":
-            return ""
-        gid = raw.get("group_id")
-        if gid not in (None, "", 0, "0"):
-            self_id = str(raw.get("self_id") or "").strip()
-            return f"group:onebot:{self_id}:{gid}"
-    get_gid = getattr(event, "get_group_id", None)
-    if callable(get_gid):
-        try:
-            gid = get_gid()
-            if gid not in (None, "", 0, "0"):
-                return f"group:onebot::{gid}"
-        except Exception:
-            pass
-    gid_attr = getattr(msg_obj, "group_id", None)
-    if gid_attr not in (None, "", 0, "0"):
-        return f"group:onebot::{gid_attr}"
+    if isinstance(raw, Mapping) and str(raw.get("message_type") or "").strip().lower() == "private":
+        return ""
+
+    group_id = ""
+    self_id = ""
+    if scope is not None:
+        scope_kind = getattr(getattr(scope, "kind", None), "value", getattr(scope, "kind", None))
+        if str(scope_kind or "").strip().lower() == "group":
+            group_id = _nonempty_id_str(getattr(scope, "native_scope_id", None))
+            self_id = _nonempty_id_str(getattr(scope, "account_id", None))
+
+    if not group_id and isinstance(raw, Mapping):
+        group_id = _nonempty_id_str(raw.get("group_id"))
+    if not group_id:
+        get_gid = getattr(event, "get_group_id", None)
+        if callable(get_gid):
+            try:
+                group_id = _nonempty_id_str(get_gid())
+            except Exception:
+                group_id = ""
+    if not group_id:
+        group_id = _nonempty_id_str(getattr(msg_obj, "group_id", None))
+
+    if not self_id and isinstance(raw, Mapping):
+        self_id = _nonempty_id_str(raw.get("self_id"))
+    if not self_id:
+        self_id = _nonempty_id_str(getattr(msg_obj, "self_id", None))
+    if not self_id:
+        get_sid = getattr(event, "get_self_id", None)
+        if callable(get_sid):
+            try:
+                self_id = _nonempty_id_str(get_sid())
+            except Exception:
+                self_id = ""
+
+    if group_id:
+        return f"group:onebot:{self_id}:{group_id}"
     umo = str(getattr(event, "unified_msg_origin", "") or "").strip()
     if "GroupMessage" in umo:
         return umo
     return ""
+
+
+def _multitarget_slots_raw(event: Any) -> tuple[Mapping[str, Any], ...]:
+    if event is None:
+        return ()
+    getter = getattr(event, "get_extra", None)
+    if not callable(getter):
+        return ()
+    try:
+        from .core_reply_followup_guard import GROUP_MULTITARGET_EXTRA
+        bundle = getter(GROUP_MULTITARGET_EXTRA)
+    except Exception:
+        return ()
+    if not isinstance(bundle, Mapping):
+        return ()
+    raw_slots = bundle.get("slots")
+    if not isinstance(raw_slots, (list, tuple)):
+        return ()
+    return tuple(slot for slot in raw_slots if isinstance(slot, Mapping))
+
+
+def _active_multitarget_slots(event: Any) -> tuple[Mapping[str, Any], ...]:
+    """Return active (non-recalled) multi-target batch slots attached to ``event``."""
+    return tuple(slot for slot in _multitarget_slots_raw(event) if not slot.get("recalled"))
+
+
+def _recalled_multitarget_message_ids(event: Any) -> set[int]:
+    """Return all OneBot message IDs belonging to recalled batch slots on ``event``."""
+    recalled: set[int] = set()
+    for slot in _multitarget_slots_raw(event):
+        if not slot.get("recalled"):
+            continue
+        for candidate in (slot.get("quote_msg_id"), *(slot.get("message_ids") or ())):
+            mid = parse_onebot_message_id(candidate)
+            if mid is not None:
+                recalled.add(mid)
+    return recalled
+
+
+def _slot_message_ids(slot: Mapping[str, Any]) -> tuple[int, ...]:
+    """Return deduplicated valid OneBot message IDs for a batch slot (primary first)."""
+    mids: list[int] = []
+    primary = parse_onebot_message_id(slot.get("quote_msg_id"))
+    if primary is not None:
+        mids.append(primary)
+    for raw_mid in slot.get("message_ids") or ():
+        mid = parse_onebot_message_id(raw_mid)
+        if mid is not None and mid not in mids:
+            mids.append(mid)
+    return tuple(mids)
+
+
+def _slot_quoted_message_ids(slot: Mapping[str, Any]) -> tuple[int, ...]:
+    """Return deduplicated valid OneBot quoted message IDs captured for a batch slot."""
+    mids: list[int] = []
+    for raw_mid in slot.get("quoted_message_ids") or ():
+        mid = parse_onebot_message_id(raw_mid)
+        if mid is not None and mid not in mids:
+            mids.append(mid)
+    return tuple(mids)
+
+
+def _slot_primary_message_id(slot: Mapping[str, Any]) -> int | None:
+    mids = _slot_message_ids(slot)
+    return mids[0] if mids else None
+
+
+def _slot_clean_name(slot: Mapping[str, Any]) -> str:
+    raw = slot.get("display_name") or slot.get("sender_id") or ""
+    cleaned = " ".join(str(raw).split()).strip()[:16]
+    if cleaned:
+        return cleaned
+    slot_num = str(slot.get("slot") or "").strip()
+    return f"成员{slot_num}" if slot_num else "成员"
+
+
+def _slot_clean_snippet(raw_text: Any) -> str:
+    clean = " ".join(str(raw_text or "").split()).replace("|", " ").replace("[", "(").replace("]", ")")
+    return clean[:_RECENT_SNIPPET_MAX_CHARS]
 
 
 def _event_sender_display(event: Any) -> tuple[str, str]:
@@ -688,28 +792,56 @@ class RecentGroupMessageRegistry:
         if not key:
             return ""
         current_mid = _inbound_message_id(event)
+        raw_mt_slots = _multitarget_slots_raw(event)
+        active_slots = _active_multitarget_slots(event)
+        recalled_mids = _recalled_multitarget_message_ids(event)
         entries = self.recent_for_group(key, limit=limit)
-        if not entries and current_mid is None:
+        if not entries and current_mid is None and not active_slots:
             return ""
+        entry_by_mid = {item.message_id: item for item in entries}
         tokens: list[str] = []
         seen: set[int] = set()
-        if current_mid is not None:
-            _sid, sname = _event_sender_display(event)
-            tokens.append(f"当前:{current_mid}({sname})")
-            seen.add(current_mid)
+        is_multitarget_multi = len(active_slots) >= 2
+        if raw_mt_slots:
+            for slot in active_slots:
+                slot_num = str(slot.get("slot") or "").strip()
+                sname = _slot_clean_name(slot)
+                slot_mids = _slot_message_ids(slot)
+                slot_fallback_snippet = _slot_clean_snippet(slot.get("text"))
+                for mid_idx, mid in enumerate(slot_mids):
+                    if mid in seen or mid in recalled_mids:
+                        continue
+                    seen.add(mid)
+                    entry = entry_by_mid.get(mid)
+                    snippet = entry.snippet if entry and entry.snippet else (slot_fallback_snippet if mid_idx == 0 else "")
+                    prefix = f"slot{slot_num}:" if slot_num else ""
+                    if snippet:
+                        tokens.append(f"{prefix}{mid}({sname}:{snippet})")
+                    else:
+                        tokens.append(f"{prefix}{mid}({sname})")
+            effective_limit = max(limit, len(tokens) + 4) if is_multitarget_multi else limit
+        else:
+            effective_limit = limit
+            if current_mid is not None and current_mid not in recalled_mids:
+                _sid, sname = _event_sender_display(event)
+                tokens.append(f"当前:{current_mid}({sname})")
+                seen.add(current_mid)
         for item in entries:
-            if item.message_id in seen:
+            if item.message_id in seen or item.message_id in recalled_mids:
                 continue
             seen.add(item.message_id)
             if item.snippet:
                 tokens.append(f"{item.message_id}({item.sender_name}:{item.snippet})")
             else:
                 tokens.append(f"{item.message_id}({item.sender_name})")
-            if len(tokens) >= limit:
+            if len(tokens) >= effective_limit:
                 break
         if not tokens:
             return ""
-        return f"{_RECENT_NOTE_PREFIX} " + " | ".join(tokens)
+        note = f"{_RECENT_NOTE_PREFIX} " + " | ".join(tokens)
+        if is_multitarget_multi:
+            note += " (多目标批次请显式传入目标 slot 对应的 message_id)"
+        return note
 
     def clear(self) -> None:
         self._groups.clear()
@@ -1083,17 +1215,36 @@ class QQEmojiReactTool(FunctionTool):
 
     def _allowed_message_ids(self) -> tuple[int | None, set[int]]:
         current_mid = _inbound_message_id(self._event)
+        recalled_mids = _recalled_multitarget_message_ids(self._event)
         allowed: set[int] = set()
-        if current_mid is not None:
+        if current_mid is not None and current_mid not in recalled_mids:
             allowed.add(current_mid)
-        captured = self._prepared.get("native_input") if isinstance(self._prepared, Mapping) else None
-        for quote in getattr(captured, "quotes", ()):
-            q_mid = parse_onebot_message_id(getattr(quote, "message_id", None))
-            if q_mid is not None:
+        if isinstance(self._prepared, Mapping):
+            captured = self._prepared.get("native_input")
+            for quote in getattr(captured, "quotes", ()):
+                q_mid = parse_onebot_message_id(getattr(quote, "message_id", None))
+                if q_mid is not None:
+                    allowed.add(q_mid)
+            surviving = self._prepared.get("surviving_event_ids")
+            if isinstance(surviving, (list, tuple)) and surviving:
+                extra_event_ids = surviving
+            else:
+                merged = self._prepared.get("merged_event_ids")
+                extra_event_ids = merged if isinstance(merged, (list, tuple)) else ()
+            for raw_eid in extra_event_ids:
+                e_mid = parse_onebot_message_id(raw_eid)
+                if e_mid is not None:
+                    allowed.add(e_mid)
+        for slot in _active_multitarget_slots(self._event):
+            for s_mid in _slot_message_ids(slot):
+                allowed.add(s_mid)
+            for q_mid in _slot_quoted_message_ids(slot):
                 allowed.add(q_mid)
         group_key = _event_group_key(self._event)
         if group_key:
             allowed.update(self._recent_registry.allowed_message_ids(group_key, limit=RECENT_GROUP_EXPOSED_MAX))
+        if recalled_mids:
+            allowed.difference_update(recalled_mids)
         return current_mid, allowed
 
     def _parse_batch_requests(
@@ -1299,6 +1450,22 @@ class QQEmojiReactTool(FunctionTool):
 
         current_mid, allowed_mids = self._allowed_message_ids()
         group_key = _event_group_key(self._event)
+        raw_mt_slots = _multitarget_slots_raw(self._event)
+        active_slots = _active_multitarget_slots(self._event)
+        active_slots_payload = [
+            {
+                "slot": str(slot.get("slot") or "").strip(),
+                "sender": _slot_clean_name(slot),
+                "message_id": str(slot_mid),
+            }
+            for slot in active_slots
+            if (slot_mid := _slot_primary_message_id(slot)) is not None
+        ]
+        default_target_mid = current_mid
+        if raw_mt_slots and len(active_slots) == 1:
+            sole_mid = _slot_primary_message_id(active_slots[0])
+            if sole_mid is not None:
+                default_target_mid = sole_mid
 
         # Resolve and validate every item before touching the network.
         planned: list[_PlannedReaction] = []
@@ -1331,7 +1498,30 @@ class QQEmojiReactTool(FunctionTool):
             emoji_id, emoji_type = resolved
 
             if raw_mid is None or (isinstance(raw_mid, str) and not raw_mid.strip()):
-                if current_mid is None:
+                if len(active_slots) >= 2:
+                    ambiguous_error = (
+                        "本轮合并了多位成员的消息，请明确传入目标槽位对应的 message_id，避免误贴到其他成员气泡。"
+                    )
+                    if single_mode:
+                        return json.dumps(
+                            {
+                                "ok": False,
+                                "code": "ambiguous_multitarget_message_id",
+                                "error": ambiguous_error,
+                                "active_slots": active_slots_payload,
+                            },
+                            ensure_ascii=False,
+                        )
+                    pre_results.append({
+                        "ok": False,
+                        "status": "ambiguous_multitarget_message_id",
+                        "code": "ambiguous_multitarget_message_id",
+                        "emoji_id": emoji_id,
+                        "error": ambiguous_error,
+                        "active_slots": active_slots_payload,
+                    })
+                    continue
+                if default_target_mid is None:
                     if single_mode:
                         return json.dumps(
                             {"ok": False, "code": "missing_message_id", "error": "当前触发消息缺少有效的 OneBot message_id，无法贴表情。"},
@@ -1345,7 +1535,7 @@ class QQEmojiReactTool(FunctionTool):
                         "error": "当前触发消息缺少有效 message_id。",
                     })
                     continue
-                target_mid = current_mid
+                target_mid = default_target_mid
             else:
                 target_mid = parse_onebot_message_id(raw_mid)
                 if target_mid is None:
@@ -1385,6 +1575,21 @@ class QQEmojiReactTool(FunctionTool):
                 continue
             batch_seen.add(dedup_key)
             planned.append(_PlannedReaction(target_mid, emoji_id, emoji_type, item_set, raw_emoji))
+
+        if (
+            not planned
+            and pre_results
+            and all(item.get("code") == "ambiguous_multitarget_message_id" for item in pre_results)
+        ):
+            return json.dumps(
+                {
+                    "ok": False,
+                    "code": "ambiguous_multitarget_message_id",
+                    "error": "本轮合并了多位成员的消息，请明确传入目标槽位对应的 message_id，避免误贴到其他成员气泡。",
+                    "active_slots": active_slots_payload,
+                },
+                ensure_ascii=False,
+            )
 
         try:
             self._assert_current()

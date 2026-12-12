@@ -500,6 +500,80 @@ def _event_quoted_text(event: Any) -> str:
     return ""
 
 
+def _event_quoted_message_ids(event: Any) -> tuple[str, ...]:
+    """Extract deduplicated non-zero quoted Reply message IDs from ``event``."""
+    found: list[str] = []
+    for part in _event_messages(event):
+        if _component_kind(part) not in REPLY_COMPONENT_KINDS:
+            continue
+        rid = _attr_or_key(part, "id")
+        if _nonempty_identifier(rid):
+            normalized = str(rid).strip()
+            if normalized not in found:
+                found.append(normalized)
+    getter = getattr(event, "get_extra", None)
+    if callable(getter):
+        try:
+            core = getter("_companion_v2_core_reply_context")
+        except Exception:
+            core = None
+        prepared = core.get("prepared") if isinstance(core, Mapping) else None
+        captured = prepared.get("native_input") if isinstance(prepared, Mapping) else None
+        for quote in getattr(captured, "quotes", ()):
+            rid = getattr(quote, "message_id", None)
+            if _nonempty_identifier(rid):
+                normalized = str(rid).strip()
+                if normalized not in found:
+                    found.append(normalized)
+    return tuple(found)
+
+
+def _event_quoted_image_locators(event: Any) -> tuple[Any, ...]:
+    """Capture quoted image locators so absorbed ``reply_image`` slots remain accessible."""
+    try:
+        from .core_reply_media import _QuotedImages, frozen_image_locators
+        locators = frozen_image_locators(event, include_recent=False, include_multitarget=False)
+    except Exception:
+        return ()
+    return tuple(item for item in locators if isinstance(item, _QuotedImages))
+
+
+def _event_slot_gate_context(event: Any) -> dict[str, Any]:
+    """Snapshot per-speaker turn gate inputs from an event before batch absorption."""
+    result: dict[str, Any] = {}
+    getter = getattr(event, "get_extra", None)
+    if not callable(getter):
+        return result
+    bundle = None
+    try:
+        from .turn_intent_router import TURN_INTENT_BUNDLE_EXTRA
+        bundle = getter(TURN_INTENT_BUNDLE_EXTRA)
+    except Exception:
+        bundle = None
+    core = None
+    try:
+        core = getter("_companion_v2_core_reply_context")
+    except Exception:
+        core = None
+    prepared = core.get("prepared") if isinstance(core, Mapping) else None
+    if isinstance(prepared, Mapping):
+        if bundle is None:
+            bundle = prepared.get("laya_turn_bundle") or prepared.get("turn_intent_bundle")
+        if prepared.get("laya_decision") is not None:
+            result["laya_decision"] = prepared.get("laya_decision")
+        if prepared.get("voice_reply_policy") is not None:
+            result["voice_reply_policy"] = prepared.get("voice_reply_policy")
+        if prepared.get("voice_explicit_request"):
+            result["voice_explicit_request"] = True
+        if prepared.get("voice_primary_mention"):
+            result["voice_primary_mention"] = True
+        if "reaction_reply_enabled" in prepared:
+            result["reaction_reply_enabled"] = bool(prepared.get("reaction_reply_enabled"))
+    if bundle is not None:
+        result["laya_turn_bundle"] = bundle
+    return result
+
+
 def _runner_event(runner: Any) -> Any:
     run_context = getattr(runner, "run_context", None)
     context = getattr(run_context, "context", None)
@@ -603,6 +677,8 @@ class _QueuedWaiter:
     text: str = ""
     event_ref: str = ""
     quoted_text: str = ""
+    quoted_message_ids: tuple[str, ...] = ()
+    image_locators: tuple[Any, ...] = ()
     channel: str = ""
     image_fingerprints: tuple[str, ...] = ()
     absorbed_by_leader: bool = False
@@ -1520,20 +1596,55 @@ class CoreReplyFollowUpGuard:
                     all_mids.append(w.message_id)
                 all_mids.extend(mid for mid in w.folded_message_ids if mid)
             mids = tuple(dict.fromkeys(all_mids))
+            quoted_mids = tuple(dict.fromkeys(
+                qid for w in spk_waiters for qid in w.quoted_message_ids if qid
+            ))
+            locators: list[Any] = []
+            seen_loc_mids: set[str] = set()
+            for w in spk_waiters:
+                for loc in w.image_locators:
+                    loc_mid = str(getattr(loc, "message_id", "") or "").strip()
+                    if loc_mid and loc_mid in seen_loc_mids:
+                        continue
+                    if loc_mid:
+                        seen_loc_mids.add(loc_mid)
+                    locators.append(loc)
+            gate_ctx: dict[str, Any] = {}
+            for w in spk_waiters:
+                ctx = _event_slot_gate_context(w.event)
+                if ctx.get("laya_turn_bundle") is not None:
+                    gate_ctx["laya_turn_bundle"] = ctx["laya_turn_bundle"]
+                if ctx.get("laya_decision") is not None:
+                    gate_ctx["laya_decision"] = ctx["laya_decision"]
+                if ctx.get("voice_reply_policy") is not None:
+                    gate_ctx["voice_reply_policy"] = ctx["voice_reply_policy"]
+                if ctx.get("voice_explicit_request"):
+                    gate_ctx["voice_explicit_request"] = True
+                if ctx.get("voice_primary_mention"):
+                    gate_ctx["voice_primary_mention"] = True
+                if ctx.get("reaction_reply_enabled"):
+                    gate_ctx["reaction_reply_enabled"] = True
+                elif "reaction_reply_enabled" in ctx and "reaction_reply_enabled" not in gate_ctx:
+                    gate_ctx["reaction_reply_enabled"] = False
             quote_msg_id = mids[-1] if mids else ""
             display_name = next((w.display_name for w in spk_waiters if w.display_name), spk)
             quoted_text = next((w.quoted_text for w in spk_waiters if w.quoted_text), "")
-            slots.append({
+            slot_entry: dict[str, Any] = {
                 "slot": str(idx),
                 "sender_id": spk,
                 "display_name": display_name,
                 "quote_msg_id": quote_msg_id,
                 "message_ids": mids,
+                "quoted_message_ids": quoted_mids,
+                "image_locators": tuple(locators),
                 "text": "\n".join(texts).strip(),
                 "quoted_text": quoted_text,
                 "event_ref": spk_waiters[0].event_ref,
                 "recalled": False,
-            })
+            }
+            if gate_ctx:
+                slot_entry.update(gate_ctx)
+            slots.append(slot_entry)
 
         for cand in absorbed:
             cand.absorbed_by_leader = True
@@ -1704,6 +1815,8 @@ class CoreReplyFollowUpGuard:
             text=_event_plain_text(event),
             event_ref=event_ref,
             quoted_text=_event_quoted_text(event),
+            quoted_message_ids=_event_quoted_message_ids(event),
+            image_locators=_event_quoted_image_locators(event) if "reply_image" in media_kinds else (),
             channel="group",
             image_fingerprints=image_fingerprints,
         )

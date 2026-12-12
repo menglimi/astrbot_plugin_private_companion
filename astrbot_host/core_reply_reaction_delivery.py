@@ -96,7 +96,52 @@ def prepare_reaction_turn(semantic, context, original, turn_id, *, turn_intent_b
     return semantic.reaction_available(context, turn_id)
 
 
-def _reaction_turn_note(capable, enabled, *, voice_policy=None):
+def _active_multitarget_slots_for_reaction(event) -> tuple[dict, ...]:
+    if event is None:
+        return ()
+    getter = getattr(event, "get_extra", None)
+    if not callable(getter):
+        return ()
+    try:
+        from .core_reply_followup_guard import GROUP_MULTITARGET_EXTRA
+        bundle = getter(GROUP_MULTITARGET_EXTRA)
+    except Exception:
+        return ()
+    if not isinstance(bundle, dict) and not hasattr(bundle, "get"):
+        return ()
+    raw_slots = bundle.get("slots")
+    if not isinstance(raw_slots, (list, tuple)):
+        return ()
+    return tuple(slot for slot in raw_slots if isinstance(slot, dict) and not slot.get("recalled"))
+
+
+def _resolve_reaction_multitarget_slot(event, target_slot):
+    """Resolve an explicit ``<pc_reply slot='...'>`` target dict against ``GROUP_MULTITARGET_EXTRA``."""
+    if event is None or not target_slot:
+        return None
+    getter = getattr(event, "get_extra", None)
+    if not callable(getter):
+        return None
+    try:
+        from .core_reply_followup_guard import GROUP_MULTITARGET_EXTRA
+        bundle = getter(GROUP_MULTITARGET_EXTRA)
+    except Exception:
+        return None
+    if not isinstance(bundle, dict) and not hasattr(bundle, "get"):
+        return None
+    slot_id = str(target_slot.get("slot") or "").strip() if hasattr(target_slot, "get") else str(target_slot).strip()
+    if not slot_id:
+        return None
+    slot_map = bundle.get("slot_map")
+    if isinstance(slot_map, dict) and isinstance(slot_map.get(slot_id), dict):
+        return slot_map[slot_id]
+    for slot in bundle.get("slots") or ():
+        if isinstance(slot, dict) and str(slot.get("slot") or "").strip() == slot_id:
+            return slot
+    return None
+
+
+def _reaction_turn_note(capable, enabled, *, voice_policy=None, allowed_slots=(), blocked_slots=()):
     """Tell the model this turn's choice without touching the cached prefix."""
     if not capable:
         return ""
@@ -109,6 +154,11 @@ def _reaction_turn_note(capable, enabled, *, voice_policy=None):
                      '<pc_tts>おやすみ。ゆっくり休んでね。</pc_tts>晚安，好好休息呀。'
                      '<pc_reaction_expression>{"intent":"温柔道晚安，关心对方休息"}</pc_reaction_expression>。'
                      '实际回复按本轮语境和角色语气生成，不照抄示例。')
+        if allowed_slots and blocked_slots:
+            note += (
+                f"\n多目标槽位表情包隔离：仅可在 {'、'.join(allowed_slots)} 回复块内附带 "
+                f"<pc_reaction_expression>；{'、'.join(blocked_slots)} 禁止附带表情包。"
+            )
         return note
     return "本轮不使用图库表情。直接给出面向用户的回复。"
 
@@ -176,11 +226,57 @@ def inject_core_reaction_instruction(event, request, semantic, turn_id, *, preco
                 "[CompanionV2][media] stage=gate event_ref=%s media=reaction state=turn_activated reply_form=image",
                 prepared.get("event_ref", "unknown"),
             )
+    allowed_mt_slots: list[str] = []
+    blocked_mt_slots: list[str] = []
+    active_mt_slots = _active_multitarget_slots_for_reaction(event)
+    if capable and len(active_mt_slots) >= 2:
+        for idx, slot in enumerate(active_mt_slots):
+            slot_text = str(slot.get("text") or "").strip()
+            slot_bundle = slot.get("laya_turn_bundle")
+            slot_laya = slot.get("laya_decision")
+            if idx == 0:
+                if not slot_text:
+                    slot_text = user_text
+                if slot_bundle is None:
+                    slot_bundle = prepared.get("laya_turn_bundle") or prepared.get("turn_intent_bundle")
+                if slot_laya is None:
+                    slot_laya = prepared.get("laya_decision")
+            slot_gate = evaluate_sticker_turn_gate(
+                user_text=slot_text,
+                laya_decision=slot_laya,
+                turn_intent_bundle=slot_bundle,
+                engine=engine,
+            )
+            slot["reaction_gate"] = slot_gate.to_dict()
+            slot["reaction_allowed"] = bool(slot_gate.allow)
+            label = f"slot{slot.get('slot')}"
+            if slot_gate.allow:
+                allowed_mt_slots.append(label)
+            else:
+                blocked_mt_slots.append(label)
+        if allowed_mt_slots and not enabled:
+            if allowed_override is None:
+                prefs = getattr(semantic, "reaction_preferences", None)
+                allowed_fn = getattr(prefs, "allowed", None)
+                allowed_override = bool(callable(allowed_fn) and allowed_fn(context, turn_id))
+            if allowed_override or any(bool(s.get("reaction_reply_enabled")) for s in active_mt_slots if s.get("reaction_allowed")):
+                enabled = True
+                reason = "multitarget_isolated"
+                logger.info(
+                    "[CompanionV2][media] stage=gate event_ref=%s media=reaction state=multitarget_isolated allowed_slots=%s",
+                    prepared.get("event_ref", "unknown"), ",".join(allowed_mt_slots),
+                )
+        elif not allowed_mt_slots and enabled:
+            enabled = False
+            reason = "multimodal_gate:all_slots_suppressed"
+
     core["_reaction_reply"] = previous | {
         "semantic": semantic, "context": context, "turn_id": turn_id,
         "capable": capable, "enabled": enabled,
         "user_text": user_text,
         "multimodal_gate": turn_gate.to_dict(),
+        "allowed_slots": tuple(allowed_mt_slots),
+        "blocked_slots": tuple(blocked_mt_slots),
         # Kept here so an attempted/deferred turn still has a readable reason;
         # the response observer logs it before any capture can run.
         "reason": reason}
@@ -197,10 +293,16 @@ def inject_core_reaction_instruction(event, request, semantic, turn_id, *, preco
     )
     notes = core.setdefault("_turn_notes", {})
     if isinstance(notes, dict):
-        notes["reactions"] = _reaction_turn_note(capable, enabled, voice_policy=voice_policy)
+        notes["reactions"] = _reaction_turn_note(
+            capable,
+            enabled,
+            voice_policy=voice_policy,
+            allowed_slots=tuple(allowed_mt_slots),
+            blocked_slots=tuple(blocked_mt_slots),
+        )
 
 
-def capture_core_reaction_intent(event, message):
+def capture_core_reaction_intent(event, message, *, target_slot=None):
     core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
     if not isinstance(core, dict):
         return
@@ -209,7 +311,11 @@ def capture_core_reaction_intent(event, message):
     reaction = core.get("_reaction_reply")
     if (isinstance(reaction, dict) and reaction.get("enabled") and not reaction.get("intent")
             and reaction.get("reason") != "model_declined"):
-        _capture_reply_intent(core, text)
+        resolved_slot = _resolve_reaction_multitarget_slot(event, target_slot) if target_slot else None
+        if isinstance(resolved_slot, dict):
+            if resolved_slot.get("recalled") or resolved_slot.get("reaction_allowed") is False:
+                return
+        _capture_reply_intent(core, text, target_slot=resolved_slot)
 
 
 def _trailing_meta_reaction(core):
@@ -223,7 +329,7 @@ def _trailing_meta_reaction(core):
     return reaction if isinstance(reaction, dict) else None
 
 
-def _capture_reply_intent(core, text):
+def _capture_reply_intent(core, text, *, target_slot=None):
     reaction = core.get("_reaction_reply")
     if not isinstance(reaction, dict) or not reaction.get("enabled") or reaction.get("attempted"):
         return
@@ -237,7 +343,12 @@ def _capture_reply_intent(core, text):
     reaction["review_reply"] = not decided
     prepared = core["prepared"]
     visible, _ = separate_spoken(clean, prepared.get("voice_reply_policy"))
-    original = getattr(prepared.get("native_input"), "text", "") or prepared.get("text", "")
+    if isinstance(target_slot, dict):
+        original = str(target_slot.get("text") or "")
+        reaction["target_slot"] = target_slot
+        reaction["quote_msg_id"] = str(target_slot.get("quote_msg_id") or "")
+    else:
+        original = getattr(prepared.get("native_input"), "text", "") or prepared.get("text", "")
     reaction["reply_text"] = visible
     reaction["user_text"] = original
     if type(appropriate) is bool:
@@ -271,11 +382,33 @@ def observe_core_reaction_response(event, response):
                 part.text = extract_reply_intent(part.text)[0]
     reaction = core.get("_reaction_reply")
     try:
-        if (intent and appropriate is not False and isinstance(reaction, dict) and reaction.get("enabled")
-                and not getattr(response, "tools_call_name", ())):
-            reaction["intent"] = intent
         if isinstance(reaction, dict) and reaction.get("enabled") and not getattr(response, "tools_call_name", ()):
-            _capture_reply_intent(core, source)
+            resolved_slot = None
+            mt_slots = _active_multitarget_slots_for_reaction(event)
+            if mt_slots and "<pc_reply" in source:
+                from companion_v2.conversation.text_processing import split_reply_target_blocks
+                matched_block_source = None
+                for block in split_reply_target_blocks(source):
+                    b_text = str(block.get("text") or "")
+                    _b_clean, b_intent, b_appropriate, b_decided = extract_reply_reaction_meta(b_text)
+                    if not (b_intent or b_decided):
+                        continue
+                    cand_slot = _resolve_reaction_multitarget_slot(event, block.get("attrs"))
+                    if isinstance(cand_slot, dict) and (cand_slot.get("recalled") or cand_slot.get("reaction_allowed") is False):
+                        continue
+                    resolved_slot = cand_slot
+                    matched_block_source = b_text
+                    if b_intent and b_appropriate is not False:
+                        reaction["intent"] = b_intent
+                    break
+                if matched_block_source is not None:
+                    _capture_reply_intent(core, matched_block_source, target_slot=resolved_slot)
+                elif not intent and not decided:
+                    _capture_reply_intent(core, source)
+            else:
+                if intent and appropriate is not False:
+                    reaction["intent"] = intent
+                _capture_reply_intent(core, source)
             authored = bool(intent) or (decided and appropriate is False) or bool(_trailing_meta_reaction(core))
             logger.info("[CompanionV2][media] stage=response event_ref=%s media=reaction authored_intent=%s lookup=%s reason=%s",
                         core["prepared"].get("event_ref", "unknown"), authored,
@@ -300,14 +433,30 @@ async def _retrieve_core_reaction_image(event, reaction, *, authorize, delivery_
         reaction["attempted"] = True
         await authorize()
         prepared = core["prepared"]
+        target_slot = reaction.get("target_slot")
+        if isinstance(target_slot, dict):
+            if target_slot.get("recalled") or target_slot.get("reaction_allowed") is False:
+                reaction["reason"] = "multimodal_gate:slot_suppressed"
+                logger.info(
+                    "[CompanionV2][media] stage=gate event_ref=%s media=reaction state=suppressed reason=slot_suppressed slot=%s",
+                    prepared.get("event_ref", "unknown"), target_slot.get("slot", "-"),
+                )
+                return None
+            gate_user_text = str(target_slot.get("text") or reaction.get("user_text") or "")
+            gate_laya_decision = target_slot.get("laya_decision")
+            gate_turn_bundle = target_slot.get("laya_turn_bundle")
+        else:
+            gate_user_text = reaction.get("user_text") or getattr(prepared.get("native_input"), "text", "") or prepared.get("text", "")
+            gate_laya_decision = prepared.get("laya_decision")
+            gate_turn_bundle = prepared.get("laya_turn_bundle") or prepared.get("turn_intent_bundle")
         app = getattr(semantic, "app", None)
         engine = resolve_gate_engine(getattr(app, "runtime", None), context, prepared=prepared, field="sticker_gate_engine")
         gate = await evaluate_sticker_gate(
-            user_text=reaction.get("user_text") or getattr(prepared.get("native_input"), "text", "") or prepared.get("text", ""),
+            user_text=gate_user_text,
             reply_text=reaction.get("reply_text", ""),
             intent_text=reaction["intent"],
-            laya_decision=prepared.get("laya_decision"),
-            turn_intent_bundle=prepared.get("laya_turn_bundle") or prepared.get("turn_intent_bundle"),
+            laya_decision=gate_laya_decision,
+            turn_intent_bundle=gate_turn_bundle,
             engine=engine,
             application=app,
             context=context,

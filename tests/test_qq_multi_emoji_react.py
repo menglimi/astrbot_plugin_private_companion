@@ -668,6 +668,242 @@ class QQMultiEmojiReactTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(res2["counts"]["failed"], 0)
             mock_warn.assert_not_called()
 
+    async def test_pre_and_post_context_group_key_parity_across_platform_names(self):
+        """Canonical group key stays identical before and after CORE_REPLY_CONTEXT_EXTRA regardless of adapter ID."""
+        from astrbot_host.qq_emoji_react import _event_group_key
+        from companion_v2.foundation.refs import ScopeKind, ScopeRef
+
+        bot = _FakeBot()
+
+        for platform_id in ("onebot_qq", "aiocqhttp", "napcat_primary"):
+            with self.subTest(platform_id=platform_id):
+                registry = RecentGroupMessageRegistry()
+                ev_pre = _FakeGroupEvent(
+                    bot,
+                    message_id=-161890123,
+                    group_id="90011",
+                    sender_id="20003",
+                    sender_name="成员C",
+                    text="给这条消息贴几个表情",
+                )
+                ev_pre.message_obj.raw_message["self_id"] = 10001
+                # Pre-context stage: CORE_REPLY_CONTEXT_EXTRA has not been attached yet.
+                ev_pre._extras.pop(CORE_REPLY_CONTEXT_EXTRA, None)
+
+                pre_key = _event_group_key(ev_pre)
+                self.assertEqual(pre_key, "group:onebot:10001:90011")
+                self.assertTrue(
+                    registry.record(
+                        pre_key,
+                        message_id=-161890123,
+                        sender_id="20003",
+                        sender_name="成员C",
+                        snippet="给这条消息贴几个表情",
+                    )
+                )
+
+                # Post-context stage: leader event has CORE_REPLY_CONTEXT_EXTRA with adapter-specific scope.platform.
+                ev_post = _FakeGroupEvent(
+                    bot,
+                    message_id=166183101,
+                    group_id="90011",
+                    sender_id="20001",
+                    sender_name="成员A",
+                    text="有点失望",
+                )
+                ev_post.message_obj.raw_message["self_id"] = 10001
+                scope = ScopeRef(
+                    installation_id="inst-test",
+                    platform=platform_id,
+                    bot_id="bot-test",
+                    account_id="10001",
+                    kind=ScopeKind.GROUP,
+                    native_scope_id="90011",
+                    conversation_id="conv-90011",
+                    session_id="90011",
+                )
+                ev_post.get_extra(CORE_REPLY_CONTEXT_EXTRA)["prepared"]["context"] = NS(scope=scope)
+
+                post_key = _event_group_key(ev_post)
+                self.assertEqual(post_key, pre_key)
+
+                note = registry.format_turn_note(ev_post)
+                self.assertIn("-161890123", note)
+                self.assertIn("成员C", note)
+
+                tool = QQEmojiReactTool(
+                    ev_post,
+                    config={"qq_emoji_react": {"pacing_min_ms": 0, "pacing_max_ms": 0}},
+                    recent_registry=registry,
+                    rate_limiter=GroupEmojiRateLimiter(),
+                    sleep_fn=AsyncMock(),
+                )
+                _, allowed = tool._allowed_message_ids()
+                self.assertIn(-161890123, allowed)
+                self.assertIn(166183101, allowed)
+
+                res = json.loads(
+                    await tool.call(
+                        NS(context=NS(event=ev_post)),
+                        message_id="-161890123",
+                        emoji="赞",
+                    )
+                )
+                self.assertTrue(res["ok"], res)
+                self.assertEqual(res["message_id"], -161890123)
+
+        # Private chat always resolves to empty group key both pre- and post-context.
+        priv = _FakeGroupEvent(bot, message_id=-123, channel="private")
+        self.assertEqual(_event_group_key(priv), "")
+        priv._extras.pop(CORE_REPLY_CONTEXT_EXTRA, None)
+        self.assertEqual(_event_group_key(priv), "")
+
+    async def test_multitarget_batch_pins_slots_under_eviction_guards_omitted_mid_and_respects_recall(self):
+        """Multi-target batches pin all active slots, block omitted message_id ambiguity, and evict recalled slots."""
+        from astrbot_host.core_reply_followup_guard import GROUP_MULTITARGET_EXTRA
+        from companion_v2.foundation.refs import ScopeKind, ScopeRef
+
+        registry = RecentGroupMessageRegistry()
+        bot = _FakeBot()
+        ev = _FakeGroupEvent(
+            bot,
+            message_id=166183101,
+            group_id="90012",
+            sender_id="20001",
+            sender_name="成员A",
+            text="有点失望",
+        )
+        ev.message_obj.raw_message["self_id"] = 10001
+        scope = ScopeRef(
+            installation_id="inst-test",
+            platform="onebot_qq",
+            bot_id="bot-test",
+            account_id="10001",
+            kind=ScopeKind.GROUP,
+            native_scope_id="90012",
+            conversation_id="conv-90012",
+            session_id="90012",
+        )
+        prepared = ev.get_extra(CORE_REPLY_CONTEXT_EXTRA)["prepared"]
+        prepared["context"] = NS(scope=scope)
+        prepared["surviving_event_ids"] = ("166183101", "166183199")
+
+        # Flood registry with 20 intervening messages so older batch IDs are evicted from ring buffer.
+        group_key = "group:onebot:10001:90012"
+        for i in range(20):
+            registry.record(
+                group_key,
+                message_id=200000 + i,
+                sender_id=f"990{i}",
+                sender_name=f"路人{i}",
+                snippet=f"插话{i}",
+            )
+
+        slots = [
+            {
+                "slot": "1",
+                "sender_id": "20001",
+                "display_name": "成员A",
+                "quote_msg_id": "166183101",
+                "message_ids": ("166183101",),
+                "quoted_message_ids": (),
+                "text": "有点失望",
+                "recalled": False,
+            },
+            {
+                "slot": "2",
+                "sender_id": "20002",
+                "display_name": "成员B",
+                "quote_msg_id": "68395493",
+                "message_ids": ("-690660463", "68395493"),
+                "quoted_message_ids": ("-990002",),
+                "text": "那家伙是谁啊\n霸道",
+                "recalled": False,
+            },
+            {
+                "slot": "3",
+                "sender_id": "20003",
+                "display_name": "成员C",
+                "quote_msg_id": "-161890123",
+                "message_ids": ("-161890123",),
+                "quoted_message_ids": ("-990003",),
+                "text": "给这条消息贴几个表情",
+                "recalled": False,
+            },
+        ]
+        ev.set_extra(
+            GROUP_MULTITARGET_EXTRA,
+            {"slots": tuple(slots), "slot_map": {s["slot"]: s for s in slots}, "speaker_count": 3},
+        )
+
+        # 1. Zone-C turn note pins slot1/slot2/slot3 without mutating system_prompt.
+        req_single = NS(func_tool=None, system_prompt="static-sys", extra_user_content_parts=[])
+        self.assertTrue(inject_qq_emoji_react_tool(ev, req_single, recent_registry=registry))
+        sys_prompt_with_batch = req_single.system_prompt
+        self.assertNotIn("-161890123", sys_prompt_with_batch)
+        self.assertNotIn("slot1:", sys_prompt_with_batch)
+
+        note_text = req_single.extra_user_content_parts[0].text
+        self.assertIn("slot1:166183101(成员A:有点失望)", note_text)
+        self.assertIn("slot2:68395493(成员B:", note_text)
+        self.assertIn("slot2:-690660463(成员B)", note_text)
+        self.assertIn("slot3:-161890123(成员C:给这条消息贴几个表情)", note_text)
+        self.assertIn("多目标批次请显式传入目标 slot 对应的 message_id", note_text)
+        # Slot tokens appear ahead of intervening recent messages.
+        self.assertLess(note_text.index("slot3:-161890123"), note_text.index("200019"))
+
+        tool = QQEmojiReactTool(
+            ev,
+            config={"qq_emoji_react": {"pacing_min_ms": 0, "pacing_max_ms": 0}},
+            recent_registry=registry,
+            rate_limiter=GroupEmojiRateLimiter(),
+            sleep_fn=AsyncMock(),
+        )
+        ctx = NS(context=NS(event=ev))
+
+        # 2. Omitting message_id in a >=2 slot batch returns ambiguous_multitarget_message_id (0 network calls).
+        for kwargs in ({"emoji": "赞"}, {"emojis": ["赞", "可爱", "✨"]}):
+            ambig = json.loads(await tool.call(ctx, **kwargs))
+            self.assertFalse(ambig["ok"], ambig)
+            self.assertEqual(ambig["code"], "ambiguous_multitarget_message_id")
+            self.assertEqual(
+                [item["slot"] for item in ambig["active_slots"]],
+                ["1", "2", "3"],
+            )
+            self.assertEqual(
+                [item["message_id"] for item in ambig["active_slots"]],
+                ["166183101", "68395493", "-161890123"],
+            )
+            self.assertEqual(bot.calls, [])
+
+        # 3. Explicit message_id for Slot 3, folded Slot 2 message, Slot 3 quoted target, and surviving folded ID succeed.
+        res_slot3 = json.loads(await tool.call(ctx, message_id="-161890123", emojis=["赞", "可爱", "✨", "🌟"]))
+        self.assertTrue(res_slot3["ok"], res_slot3)
+        self.assertEqual(res_slot3["counts"]["applied"], 4)
+        self.assertTrue(all(params["message_id"] == -161890123 for _, params in bot.calls))
+
+        res_folded = json.loads(await tool.call(ctx, message_id="-690660463", emoji="爱心"))
+        self.assertTrue(res_folded["ok"], res_folded)
+        res_quoted = json.loads(await tool.call(ctx, message_id="-990003", emoji="比心"))
+        self.assertTrue(res_quoted["ok"], res_quoted)
+        res_surviving = json.loads(await tool.call(ctx, message_id="166183199", emoji="ok"))
+        self.assertTrue(res_surviving["ok"], res_surviving)
+
+        # 4. Forged/cross-group ID remains rejected.
+        forged = json.loads(await tool.call(ctx, message_id="-777777", emoji="赞"))
+        self.assertFalse(forged["ok"])
+        self.assertEqual(forged["code"], "message_out_of_scope")
+
+        # 5. Mid-turn recall of Slot 3 immediately rejects Slot 3 and omits it from turn note.
+        slots[2]["recalled"] = True
+        recalled_res = json.loads(await tool.call(ctx, message_id="-161890123", emoji="🔥"))
+        self.assertFalse(recalled_res["ok"])
+        self.assertEqual(recalled_res["code"], "message_out_of_scope")
+        updated_note = registry.format_turn_note(ev)
+        self.assertNotIn("-161890123", updated_note)
+        self.assertIn("slot1:166183101", updated_note)
+        self.assertIn("slot2:68395493", updated_note)
+
 
 if __name__ == "__main__":
     unittest.main()

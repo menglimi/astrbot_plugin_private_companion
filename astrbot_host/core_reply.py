@@ -1445,7 +1445,7 @@ def prepare_core_reply_event(
                 if is_voice:
                     release_pending_voice_claim(event)
                 return False
-            if is_voice:
+            if is_voice or (is_reaction and quote_msg_id):
                 anchor_id = _resolve_deferred_voice_quote_id(quote_msg_id)
                 raw_items = getattr(chain, "chain", None)
                 if (anchor_id and isinstance(raw_items, (list, tuple))
@@ -1553,17 +1553,23 @@ def prepare_core_reply_event(
 
             if voice_spec is not None and callable(voice_spec.get("renderer")) and not use_multitarget_voice:
                 single_quote_override = str(voice_spec.get("quote_msg_id") or "")
+                single_slot_context = voice_spec.get("slot_context")
+                single_synth_kwargs = {
+                    "visible_text": voice_spec.get("visible_text", ""),
+                    "spans": voice_spec.get("spans", ()),
+                    "singing": bool(voice_spec.get("singing", False)),
+                    "renderer": voice_spec["renderer"],
+                    "delivery": voice_spec.get("delivery"),
+                    "authorize": authorize_delivery,
+                    "repair_fn": voice_spec.get("repair_fn"),
+                }
+                if isinstance(single_slot_context, Mapping):
+                    single_synth_kwargs["slot_context"] = single_slot_context
                 voice_task = asyncio.create_task(
                     synthesize_deferred_whole_voice(
                         event,
                         state["prepared"],
-                        visible_text=voice_spec.get("visible_text", ""),
-                        spans=voice_spec.get("spans", ()),
-                        singing=bool(voice_spec.get("singing", False)),
-                        renderer=voice_spec["renderer"],
-                        delivery=voice_spec.get("delivery"),
-                        authorize=authorize_delivery,
-                        repair_fn=voice_spec.get("repair_fn"),
+                        **single_synth_kwargs,
                     )
                 )
             else:
@@ -1577,7 +1583,8 @@ def prepare_core_reply_event(
 
             try:
                 if use_multitarget_voice:
-                    for slot_index, slot_item in enumerate(slot_specs):
+                    claimed_any_slot_voice = False
+                    for slot_item in slot_specs:
                         if state.get("silent_suppressed") or state.get("recall_aborted"):
                             break
                         slot_repair_fn = None
@@ -1595,8 +1602,9 @@ def prepare_core_reply_event(
                                 renderer=voice_spec["renderer"],
                                 delivery=voice_spec.get("delivery"),
                                 authorize=authorize_delivery,
-                                skip_cooldown_claim=(slot_index > 0),
+                                skip_cooldown_claim=claimed_any_slot_voice,
                                 repair_fn=slot_repair_fn,
+                                slot_context=slot_item,
                             )
                         except asyncio.CancelledError:
                             raise
@@ -1610,6 +1618,7 @@ def prepare_core_reply_event(
                             )
                             slot_chain = None
                         if slot_chain is not None:
+                            claimed_any_slot_voice = True
                             try:
                                 await _send_deferred_media_chain(
                                     slot_chain,
@@ -1670,9 +1679,21 @@ def prepare_core_reply_event(
                         reaction_chain = None
                     if reaction_chain is not None:
                         signal = state.get("_private_input_signal")
-                        if signal is None or not signal.is_set():
+                        reaction_meta = state.get("_reaction_reply")
+                        target_slot = reaction_meta.get("target_slot") if isinstance(reaction_meta, Mapping) else None
+                        slot_recalled = bool(isinstance(target_slot, Mapping) and target_slot.get("recalled"))
+                        reaction_quote_id = (
+                            str(reaction_meta.get("quote_msg_id") or "").strip()
+                            if isinstance(reaction_meta, Mapping)
+                            else ""
+                        )
+                        if (signal is None or not signal.is_set()) and not slot_recalled:
                             try:
-                                await _send_deferred_media_chain(reaction_chain, is_reaction=True)
+                                await _send_deferred_media_chain(
+                                    reaction_chain,
+                                    is_reaction=True,
+                                    quote_msg_id=reaction_quote_id,
+                                )
                             except asyncio.CancelledError:
                                 raise
                             except Exception as error:
@@ -2509,7 +2530,7 @@ def inject_core_reply_prompt(event: Any, req: Any) -> None:
         state["_voice_prompt_instruction"] = voice_instruction
     notes = state.setdefault("_turn_notes", {})
     if isinstance(notes, dict):
-        notes["voice"] = voice_turn_note(prepared)
+        notes["voice"] = voice_turn_note(prepared, event=event)
         # Breeze model-tag 回合把硬格式 reminder 贴进本轮用户尾注（不进 system prompt，
         # 因此 sys_hash 不变）；非 Breeze / 非语音回合这里一个字都不加。
         reminder = breeze_format_reminder(prepared)
