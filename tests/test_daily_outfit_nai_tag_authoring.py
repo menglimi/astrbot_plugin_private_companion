@@ -545,6 +545,16 @@ class PromptAuthoringUnitTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(build_deterministic_scene_tags("no humans, chair, indoors, 居家服"),
                          "no humans, chair, indoors")
 
+    async def test_english_scene_filters_persona_tags_after_choosing_an_outfit(self):
+        result = await author_scene_image_prompt(
+            app=None, port=_nai_port_stub(), context=None, include_character=True,
+            scene_prompt="1girl, selfie, indoors", persona="<Appearance>amber eyes, halloween costume</Appearance>",
+            selected_outfit={"prompt": "cardigan", "local_date": "2026-12-12"})
+        self.assertEqual(result.strategy, "passthrough_tag")
+        self.assertIn("amber eyes", result.prompt)
+        self.assertIn("cardigan", result.prompt)
+        self.assertNotIn("halloween", result.prompt.lower())
+
     async def test_scene_fallback_respects_the_selected_outfits_local_season(self):
         for day, outfit, expect_holiday in (
             ("2026-12-12", "米白针织开衫", False),

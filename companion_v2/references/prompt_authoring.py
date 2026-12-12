@@ -1787,6 +1787,12 @@ async def author_scene_image_prompt(
         return (not outfit or has_halloween_marker(outfit["prompt"])
                 or allows_daily_outfit(outfit["local_date"], text))
 
+    def seasonal_tags(tags: str) -> str:
+        # Persona or scene tags can reintroduce holiday clothing after validation.
+        if allowed(tags):
+            return tags
+        return ", ".join(tag for tag in _split_tag_candidates(tags) if allowed(tag)) or "solo, portrait"
+
     # If the prompt is already pure English Danbooru tags and does not need character injection, reuse directly.
     if not _has_cjk(scene) and not _looks_like_raw_json_blob(scene):
         already_tags = normalize_and_validate_tag_prompt(
@@ -1808,7 +1814,7 @@ async def author_scene_image_prompt(
                     max_chars=MAX_LLM_TAG_PROMPT_CHARS,
                 )
             return AuthoredPrompt(
-                prompt=already_tags,
+                prompt=seasonal_tags(already_tags),
                 mode="tag",
                 backend=backend_profile.backend,
                 strategy="passthrough_tag",
@@ -1856,7 +1862,7 @@ async def author_scene_image_prompt(
                     max_chars=MAX_LLM_TAG_PROMPT_CHARS,
                 )
             return AuthoredPrompt(
-                prompt=validated,
+                prompt=seasonal_tags(validated),
                 mode="tag",
                 backend=backend_profile.backend,
                 strategy="llm_tag",
@@ -1873,11 +1879,8 @@ async def author_scene_image_prompt(
         role_profile=role_profile,
         max_chars=MAX_FALLBACK_TAG_PROMPT_CHARS,
     )
-    # Scene and persona tags can reintroduce a holiday marker rejected above.
-    if not allowed(fallback):
-        fallback = ", ".join(tag for tag in _split_tag_candidates(fallback) if allowed(tag)) or "solo, portrait"
     return AuthoredPrompt(
-        prompt=fallback,
+        prompt=seasonal_tags(fallback),
         mode="tag",
         backend=backend_profile.backend,
         strategy="fallback_tag",
