@@ -16,6 +16,11 @@ from .storage_api import storage_request_lock
 logger = logging.getLogger(__name__)
 CHECK_SECONDS = 30
 FAILURE_RETRY_SECONDS = 300
+STRUCTURAL_FAILURE_CODES = frozenset({
+    "backup_snapshot_broken_references",
+    "backup_snapshot_corrupt",
+})
+STRUCTURAL_BACKOFF_SECONDS = (300, 900, 3600, 21600)
 
 
 def _run_due(lock, runtime, directory, at, interval, policy, cached_latest):
@@ -49,6 +54,8 @@ class AutomaticBackup:
         self._task = None
         self._key = self._cached_latest = None
         self._retry_at = 0.0
+        self._structural_failure_code = None
+        self._structural_failure_count = 0
 
     def start(self):
         if self._task is None and not self._stop.is_set():
@@ -93,21 +100,52 @@ class AutomaticBackup:
             key = (runtime, directory, interval, policy)
             if key != self._key:
                 self._key, self._cached_latest, self._retry_at = key, None, 0.0
+                self._structural_failure_code = None
+                self._structural_failure_count = 0
             if loop.time() < self._retry_at:
                 return
             try:
                 self._cached_latest, result = await asyncio.to_thread(_run_due, lock, runtime, directory,
                                                                       at, interval, policy, self._cached_latest)
             except Exception as error:
+                self._structural_failure_code = None
+                self._structural_failure_count = 0
                 logger.warning("[CompanionV2] 自动滚动备份失败 error_type=%s", type(error).__name__)
                 self._retry_at = loop.time() + FAILURE_RETRY_SECONDS
                 return
             if result is None:
                 return
             if not result.is_success:
-                logger.warning("[CompanionV2] 自动滚动备份失败 code=%s", result.failure.code)
+                code = result.failure.code
+                reason = (getattr(result.failure, "reason", "") or "").strip()
+                if code in STRUCTURAL_FAILURE_CODES:
+                    if self._structural_failure_code == code:
+                        self._structural_failure_count += 1
+                    else:
+                        self._structural_failure_code = code
+                        self._structural_failure_count = 1
+                    delay = STRUCTURAL_BACKOFF_SECONDS[
+                        min(self._structural_failure_count - 1, len(STRUCTURAL_BACKOFF_SECONDS) - 1)
+                    ]
+                    if self._structural_failure_count == 1:
+                        logger.warning(
+                            "[CompanionV2] 自动滚动备份失败 code=%s detail=%s next_retry_seconds=%d",
+                            code, reason or "none", delay,
+                        )
+                    else:
+                        logger.warning(
+                            "[CompanionV2] 自动滚动备份持续失败 code=%s consecutive=%d next_retry_seconds=%d",
+                            code, self._structural_failure_count, delay,
+                        )
+                    self._retry_at = loop.time() + delay
+                    return
+                self._structural_failure_code = None
+                self._structural_failure_count = 0
+                logger.warning("[CompanionV2] 自动滚动备份失败 code=%s", code)
                 self._retry_at = loop.time() + FAILURE_RETRY_SECONDS
                 return
+            self._structural_failure_code = None
+            self._structural_failure_count = 0
             document = result.unwrap()
             retention = document["retention"]
             logger.info("[CompanionV2] 自动滚动备份完成 snapshot_id=%s removed_count=%s",

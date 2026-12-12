@@ -3025,11 +3025,14 @@ class StorageRuntime:
                 raise StorageOpenError("V2 data root is missing required schema objects")
             _validate_table_shapes(connection, V69_SCHEMA_STATEMENTS, V69_REQUIRED_TABLES,
                                    allow_extra=forward_compatible)
-            # Each schema migration runs a full integrity check at its boundary.
-            # Rechecking every page and foreign key on every normal startup makes
-            # open time grow with the data store, even when the schema is current.
+            # Each schema migration runs a full integrity check (PRAGMA quick_check
+            # + foreign keys) at its boundary. Steady-state opens skip the full-page
+            # quick_check scan, but still run a lightweight PRAGMA foreign_key_check
+            # so dangling child rows are quarantined before breaking automatic backups.
             if not current_schema_on_open:
                 _validate_integrity(connection)
+            else:
+                _validate_foreign_keys(connection)
             self._validate_v2_migration_record(connection)
             self._validate_v3_migration_record(connection)
             self._validate_v4_migration_record(connection)
@@ -4730,6 +4733,33 @@ def _quarantine_value(value: object) -> object:
     return value
 
 
+def summarize_foreign_key_violations(
+    violations: list[tuple] | tuple[tuple, ...],
+    *,
+    max_tables: int = 6,
+    max_sample_rowids: int = 5,
+) -> str:
+    """Format a privacy-safe summary of PRAGMA foreign_key_check rows (table names, counts, rowids)."""
+    grouped: dict[str, list[int | None]] = {}
+    for row in violations:
+        child = str(row[0])
+        rowid = int(row[1]) if len(row) > 1 and row[1] is not None else None
+        grouped.setdefault(child, []).append(rowid)
+    parts: list[str] = []
+    sorted_items = sorted(grouped.items(), key=lambda item: (-len(item[1]), item[0]))
+    for table_name, rowids in sorted_items[:max_tables]:
+        concrete = [rid for rid in rowids if rid is not None]
+        if concrete:
+            sample = ",".join(str(rid) for rid in concrete[:max_sample_rowids])
+            suffix = ",..." if len(concrete) > max_sample_rowids else ""
+            parts.append(f"{table_name}:{len(rowids)}(rowids={sample}{suffix})")
+        else:
+            parts.append(f"{table_name}:{len(rowids)}")
+    if len(sorted_items) > max_tables:
+        parts.append(f"+{len(sorted_items) - max_tables} more table(s)")
+    return "; ".join(parts)
+
+
 def _quarantine_broken_references(connection: sqlite3.Connection) -> int:
     """Drop child rows whose parent row disappeared, keeping a JSONL record.
 
@@ -4739,6 +4769,7 @@ def _quarantine_broken_references(connection: sqlite3.Connection) -> int:
     copied out first and then deleted in place.
     """
     removed: list[dict[str, object]] = []
+    by_table: dict[str, int] = {}
     passes = 0
     while passes < 10:
         violations = list(connection.execute("PRAGMA foreign_key_check"))
@@ -4754,8 +4785,10 @@ def _quarantine_broken_references(connection: sqlite3.Connection) -> int:
             row = connection.execute(f"SELECT * FROM {quoted} WHERE rowid = ?", (rowid,)).fetchone()
             if row is None:
                 continue
+            table_name = str(child)
+            by_table[table_name] = by_table.get(table_name, 0) + 1
             removed.append({
-                "table": str(child),
+                "table": table_name,
                 "rowid": int(rowid),
                 "row": {key: _quarantine_value(row[key]) for key in row.keys()},
             })
@@ -4776,22 +4809,34 @@ def _quarantine_broken_references(connection: sqlite3.Connection) -> int:
             logging.getLogger(__name__).warning(
                 "V2 SQLite could not persist the foreign-key quarantine file: %s", error)
             quarantine = None
+    table_summary = ", ".join(f"{name}:{count}" for name, count in sorted(by_table.items()))
     logging.getLogger(__name__).warning(
-        "V2 SQLite quarantined %d orphaned row(s) while opening the store%s",
-        len(removed), f" (rows saved to {quarantine})" if quarantine else "")
+        "V2 SQLite quarantined %d orphaned row(s) while opening the store tables=%s%s",
+        len(removed), table_summary, f" (rows saved to {quarantine})" if quarantine else "")
     return len(removed)
+
+
+def _validate_foreign_keys(connection: sqlite3.Connection) -> int:
+    if connection.execute("PRAGMA foreign_key_check").fetchone() is None:
+        return 0
+    # Orphaned child rows are unusable, yet a single one is enough to keep
+    # upgrades or automatic backups failing. Quarantine them in place.
+    quarantined = _quarantine_broken_references(connection)
+    remaining = list(connection.execute("PRAGMA foreign_key_check"))
+    if remaining:
+        summary = summarize_foreign_key_violations(remaining)
+        raise StorageOpenError(
+            f"V2 SQLite contains broken references ({summary})"
+            if summary
+            else "V2 SQLite contains broken references"
+        )
+    return quarantined
 
 
 def _validate_integrity(connection: sqlite3.Connection) -> None:
     if [tuple(row) for row in connection.execute("PRAGMA quick_check")] != [("ok",)]:
         raise StorageOpenError("V2 SQLite integrity check failed")
-    if connection.execute("PRAGMA foreign_key_check").fetchone() is None:
-        return
-    # Orphaned child rows are unusable, but one of them is enough to keep the whole
-    # store closed.  Quarantine them instead of failing the upgrade outright.
-    _quarantine_broken_references(connection)
-    if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
-        raise StorageOpenError("V2 SQLite contains broken references")
+    _validate_foreign_keys(connection)
 
 
 def _validate_data_root(value: Path) -> Path:
