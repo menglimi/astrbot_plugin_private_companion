@@ -4,6 +4,7 @@ from copy import deepcopy
 from dataclasses import replace
 from datetime import date
 import json
+import re
 
 from companion_v2.execution.models import TaskError, digest, encode, require
 from companion_v2.foundation.outcome import Outcome
@@ -212,11 +213,31 @@ class RoleLifeManagement:
             for item in sorted(keys, key=lambda item: (item.local_date, item.kind.value))
         ]
 
-    def status(self, operator, *, before=None, after_activity=None, after_reading=None, after_sleep=None):
+    @staticmethod
+    def _reading_shelf(groups, page):
+        # A single import can span more than the legacy 30-activity cursor.
+        # Source identity, not the display title, determines membership.
+        books = sorted(groups.values(), key=lambda parts: parts[0].started_at, reverse=True)
+        per_page = 3
+        pages = max(1, (len(books) + per_page - 1) // per_page)
+        page = min(page, pages)
+        start = (page - 1) * per_page
+        titles = [re.sub(r" · \d+–\d+ / \d+ 字符$", "", parts[0].description) for parts in books]
+        visible, cards = [], []
+        for index, parts in enumerate(books[start:start + per_page], start):
+            parts.sort(key=lambda a: (a.work.start_offset or 0, a.activity_id))
+            visible.extend(parts)
+            cards.append({"title": titles[index], "parts": [a.activity_id for a in parts]})
+        return visible, {"page": page, "pages": pages, "titles": titles, "books": cards}
+
+    def status(self, operator, *, before=None, after_activity=None, after_reading=None, after_sleep=None,
+               reading_page=None):
         access = self.authorize(operator)
         # Cursor pages include unavailable/deleted records; a damaged source never hides the rest of the archive.
         if before is not None:
             date.fromisoformat(before)
+        if reading_page is not None and (type(reading_page) is not int or reading_page < 1 or after_reading):
+            raise ValueError("invalid reading page")
         for cursor_value in (after_activity, after_reading, after_sleep):
             if cursor_value is not None and (not isinstance(cursor_value, str) or len(cursor_value) > 512):
                 raise ValueError("invalid activity cursor")
@@ -224,7 +245,7 @@ class RoleLifeManagement:
         if self.life._workers or self.life.results:
             with self.runtime.read_snapshot(), validation_batch(self.runtime, now):
                 return self._status_in_snapshot(operator, access, now, before=before, after_activity=after_activity,
-                                                after_reading=after_reading, after_sleep=after_sleep)
+                                                after_reading=after_reading, after_sleep=after_sleep, reading_page=reading_page)
         daily = self.app.journal_schedule._schedules.get(self.life.schedule_id)
         daily_next = daily.next_at.isoformat() if daily else None
         cache_key = (
@@ -235,6 +256,7 @@ class RoleLifeManagement:
             before,
             after_activity,
             after_reading,
+            reading_page,
             after_sleep,
             self.app.state,
             self.life.failure_code,
@@ -246,7 +268,7 @@ class RoleLifeManagement:
         def _load_status():
             with self.runtime.read_snapshot(), validation_batch(self.runtime, now):
                 return self._status_in_snapshot(operator, access, now, before=before, after_activity=after_activity,
-                                                after_reading=after_reading, after_sleep=after_sleep)
+                                                after_reading=after_reading, after_sleep=after_sleep, reading_page=reading_page)
 
         return deepcopy(
             cached_dual_read(
@@ -259,7 +281,7 @@ class RoleLifeManagement:
         )
 
     def _status_in_snapshot(self, operator, access, now, *, before=None, after_activity=None,
-                            after_reading=None, after_sleep=None):
+                            after_reading=None, after_sleep=None, reading_page=None):
         config = require(self.app.configuration.read(operator, target=target_for(self.context), group_id=GROUP,
                                                       observed_at=now))
         rows = self.runtime.read_all("""SELECT * FROM role_journals WHERE owner_key = ?
@@ -302,10 +324,14 @@ class RoleLifeManagement:
                                                        after_id=after_activity, limit=31)
         activities = archive[:30]
         cursor = activities[-1].activity_id if len(archive) > 30 else None
-        reading_archive = self.app.role_life.archive_activities(self.owner, self.context.scope,
-                                                               after_id=after_reading, limit=31, kind="reading")
-        reading_activities = reading_archive[:30]
-        next_reading_activity = reading_activities[-1].activity_id if len(reading_archive) > 30 else None
+        shelf = None
+        if reading_page is None:
+            reading_archive = self.app.role_life.archive_activities(self.owner, self.context.scope,
+                                                                   after_id=after_reading, limit=31, kind="reading")
+            reading_activities = reading_archive[:30]
+            next_reading_activity = reading_activities[-1].activity_id if len(reading_archive) > 30 else None
+        else:
+            reading_activities, next_reading_activity = [], None
         sleep_archive = self.app.role_life.archive_activities(self.owner, self.context.scope,
                                                              after_id=after_sleep, limit=31, kind="sleep")
         sleep_activities = sleep_archive[:30]
@@ -315,9 +341,14 @@ class RoleLifeManagement:
             a.work.source for a in (*activities, *reading_activities)
             if a.work.kind == "reading" and a.work.source is not None
         }
-        if sources:
+        if sources or reading_page is not None:
+            groups = {}
             for activity in self._activities():
-                if activity.work.source in sources:
+                if activity.work.kind != "reading":
+                    continue
+                if reading_page is not None:
+                    groups.setdefault(activity.work.source or activity.activity_id, []).append(activity)
+                if activity.work.source is not None and (reading_page is not None or activity.work.source in sources):
                     progress = books.setdefault(activity.work.source, {"total": 0, "completed": 0})
                     progress["total"] += 1
                     if (activity.state is State.COMPLETED and activity.reading is not None
@@ -326,6 +357,8 @@ class RoleLifeManagement:
                             and (activity.reading.start_offset, activity.reading.end_offset)
                                 == (activity.work.start_offset, activity.work.end_offset)):
                         progress["completed"] += 1
+            if reading_page is not None:
+                reading_activities, shelf = self._reading_shelf(groups, reading_page)
         receipts = []
         for key, result in self.life.results.items():
             if result is None:
@@ -382,6 +415,7 @@ class RoleLifeManagement:
             "reading_activities": [{**self._project_activity(a, operator, access, now=now),
                                     "book_progress": books.get(a.work.source)} for a in reading_activities],
             "next_reading_activity": next_reading_activity,
+            **({"reading_shelf": shelf} if shelf is not None else {}),
             "sleep_activities": [self._project_activity(a, operator, access, now=now) for a in sleep_activities],
             "next_sleep_activity": next_sleep_activity,
             "journals": journals,

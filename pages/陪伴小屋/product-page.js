@@ -1546,7 +1546,7 @@ window.CompanionProduct = (() => {
       relationships:"#manage/identity-feelings",identity:"#manage/identity",persona:"#manage/governance/questionnaire",designer:"#manage/governance/questionnaire"}[name]||"";
   }
   let activeReadingSource = null;
-  function openReadingSource(owner, context, viewToken) {
+  function openReadingSource(owner, context, viewToken, titles) {
     const dialog = document.getElementById("readingSourceDialog");
     if (typeof dialog?.showModal !== "function") return Promise.resolve(null);
     if (activeReadingSource) return Promise.resolve(false);
@@ -1560,6 +1560,26 @@ window.CompanionProduct = (() => {
     const listeners = new AbortController();
     const eventOptions = {signal: listeners.signal};
     const operations = context.lifetime.readingSourceOperations ??= new Map();
+    const shelf = form.querySelector(".reading-source-shelf");
+    const search = form.querySelector("[data-reading-search]");
+    const list = form.querySelector("[data-reading-titles]");
+    if (shelf && search && list && Array.isArray(titles) && titles.length) {
+      shelf.hidden = false;
+      const filter = () => {
+        const query = search.value.trim().toLowerCase();
+        const matches = titles.filter(name => typeof name === "string" && name.toLowerCase().includes(query));
+        list.replaceChildren();
+        for (const name of matches.length ? matches : ["没有匹配的书名"]) {
+          const row = document.createElement("li");
+          row.textContent = name;
+          list.append(row);
+        }
+        list.scrollTop = 0;
+      };
+      search.addEventListener("input", filter, eventOptions);
+      search.addEventListener("keydown", event => { if (event.key === "Enter") event.preventDefault(); }, eventOptions);
+      filter();
+    }
     let saving = false;
 
     return new Promise(resolve => {
@@ -1575,6 +1595,8 @@ window.CompanionProduct = (() => {
         listeners.abort();
         if (dialog.open) dialog.close();
         form.reset();
+        if (shelf) shelf.hidden = true;
+        list?.replaceChildren();
         status.hidden = true;
         setSaving(false);
         resolve(saved);
@@ -1970,7 +1992,7 @@ window.CompanionProduct = (() => {
       try {
         valid();
         if (typeof message.viewToken === "string" && message.viewToken) {
-          saved = await openReadingSource(owner, context, message.viewToken);
+          saved = await openReadingSource(owner, context, message.viewToken, message.titles);
         }
       } catch (error) {
         if (error?.code !== "scope_changed") console.warn("[CompanionV2] Reading source dialog could not open");

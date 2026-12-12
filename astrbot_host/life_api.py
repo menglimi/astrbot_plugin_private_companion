@@ -100,12 +100,13 @@ class LifeWebAPI:
         from .web_api import outcome_response
         try:
             query = request.query
-            if set(query.keys()) - {"before", "after_activity", "after_reading", "after_sleep"} or any(len(query.getlist(k)) != 1 for k in query.keys()):
+            if set(query.keys()) - {"before", "after_activity", "after_reading", "after_sleep", "reading_page"} or any(len(query.getlist(k)) != 1 for k in query.keys()):
                 raise ValueError("invalid query")
             username = request.username
             before = query.get("before") or None
             after_activity = query.get("after_activity") or None
             after_reading = query.get("after_reading") or None
+            reading_page = int(query["reading_page"]) if "reading_page" in query else None
             after_sleep = query.get("after_sleep") or None
             async with self.controller._control_lock:
                 session, runtime, observed_at, profile_id, target_id, resolved_username = self._snapshot(username)
@@ -123,6 +124,7 @@ class LifeWebAPI:
                     before,
                     after_activity,
                     after_reading,
+                    reading_page,
                     after_sleep,
                     int(observed_at.timestamp() // int(LIFE_STATUS_CACHE_SECONDS)),
                 )
@@ -137,7 +139,7 @@ class LifeWebAPI:
             def load():
                 manager, operator = self._build_manager(session, runtime, resolved_username, observed_at)
                 return manager.status(operator, before=before, after_activity=after_activity,
-                                      after_reading=after_reading, after_sleep=after_sleep)
+                                      after_reading=after_reading, after_sleep=after_sleep, reading_page=reading_page)
 
             async with self._status_lock:
                 cached = self._status_cache

@@ -12,6 +12,8 @@
   let bridge, state, selected, dialogAction, dialogItem, busy = false, loading = false, loadSeq = 0, dirty = false, tab = "archive";
   let datePages = [null], datePage = 0, activityCursor = null, readingCursor = null, sleepCursor = null, polling = null;
   let openingReadingSource = false;
+  let readingPage = 1;
+  const selectedPassages = new Map();
   let embedded = false, sleepOverviewUserToggled = false, settingSleepOverview = false;
   const formatClock = (date = new Date()) => `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}:${String(date.getSeconds()).padStart(2, "0")}`;
   function setRefreshState(active) {
@@ -180,6 +182,12 @@
     $("newer").disabled = value || datePage === 0; $("older").disabled = value || !state?.next_date;
     $("more-activities").disabled = value || !nextActivityCursorForTab();
     $("first-activities").disabled = value || !activeActivityCursor();
+    const shelf = state?.reading_shelf;
+    $("activity-pages").hidden = tab !== "sleep" && (tab !== "reading" || Boolean(shelf));
+    $("shelf-pages").hidden = !shelf || shelf.pages <= 1;
+    $("shelf-prev").disabled = value || !shelf || shelf.page <= 1;
+    $("shelf-next").disabled = value || !shelf || shelf.page >= shelf.pages;
+    $("shelf-page").textContent = shelf ? `第 ${shelf.page} / ${shelf.pages} 页` : "";
     $("start-host").disabled = value || state?.host_state === "running";
     $("stop-host").disabled = value || !state || ["new", "stopped"].includes(state.host_state);
     ["write-diary", "start-sleep"].forEach(id => { $(id).disabled = value || !state?.config.enabled || state?.host_state !== "running"; });
@@ -210,6 +218,7 @@
       const result = await api("POST", pending.get(signature));
       pending.delete(signature);
       if (action === "configure") dirty = false;
+      if (action === "add_text") readingPage = 1;
       $("editor").close();
       const retryOf = action === "diary" ? String(args.retry_of || "") : "";
       if (retryOf && result.state === "unknown") blockedRetries.add(retryOf);
@@ -281,6 +290,31 @@
     }
     detail.append(actions);
   }
+  function readingCards(items, shelf) {
+    const byId = new Map(items.map(item => [item.activity_id, item]));
+    return shelf.books.map(book => {
+      const parts = book.parts.map(id => byId.get(id)).filter(Boolean);
+      const selectedId = selectedPassages.get(book.parts[0]);
+      const item = parts.find(part => part.activity_id === selectedId)
+        || parts.find(part => part.state === "active") || parts.find(part => part.reflection) || parts[0];
+      return {item, title: book.title, parts};
+    }).filter(card => card.item);
+  }
+  function passageSelect(parts, item, title) {
+    const select = node("select", undefined, "reading-part");
+    select.setAttribute("aria-label", `${title}的阅读片段`);
+    parts.forEach((part, index) => {
+      const range = `${part.start_offset + 1}–${part.end_offset} 字符`;
+      select.append(new Option(`片段 ${index + 1} · ${range} · ${names[part.state] || "状态待核对"}`, part.activity_id));
+    });
+    select.value = item.activity_id;
+    select.addEventListener("change", () => {
+      selectedPassages.set(parts[0].activity_id, select.value);
+      renderedKeys.reading = null;
+      renderActivities(true);
+    });
+    return select;
+  }
   function renderActivities(background = false) {
     for (const type of ["reading", "sleep"]) {
       const dedicated = type === "reading" ? state.reading_activities : state.sleep_activities;
@@ -294,9 +328,12 @@
       applyEntranceClass(list, type + "-list", items.length > 0, background);
       list.replaceChildren();
       if (!items.length) list.append(node("p", type === "reading" ? "本批暂无阅读片段。" : "本批没有睡眠记录。", "empty"));
-      for (const item of items) {
+      const rows = type === "reading" && state.reading_shelf
+        ? readingCards(items, state.reading_shelf) : items.map(item => ({item, title: item.title}));
+      for (const {item, title, parts} of rows) {
         const card = node("article", undefined, "activity");
-        card.append(node("h3", item.title), node("span", names[item.state] || "状态待核对", "badge"));
+        card.append(node("h3", title), node("span", names[item.state] || "状态待核对", "badge"));
+        if (parts?.length > 1) card.append(passageSelect(parts, item, title));
         card.append(node("p", `${date(item.started_at)}${item.due_at ? " · 计划醒来 " + date(item.due_at) : ""}`, "muted"));
         if (type === "reading" && item.book_progress && !item.unavailable_reason) {
           const {completed, total} = item.book_progress;
@@ -440,11 +477,12 @@
       const next = await api("GET", {
         ...(datePages[datePage] ? { before: datePages[datePage] } : {}),
         ...(activityCursor ? { after_activity: activityCursor } : {}),
-        ...(readingCursor ? { after_reading: readingCursor } : {}),
+        ...(readingCursor ? { after_reading: readingCursor } : { reading_page: readingPage }),
         ...(sleepCursor ? { after_sleep: sleepCursor } : {}),
       });
       if (seq !== loadSeq) return;
       state = next;
+      readingPage = state.reading_shelf?.page || 1;
       if (!preserveNotice) notice(manual ? `刚刚已刷新 ${formatClock()}` : "");
       render(background);
       schedulePolling();
@@ -484,9 +522,10 @@
     if (!state || busy || openingReadingSource) return;
     openingReadingSource = true;
     try {
-      const saved = await bridge?.addReadingSource?.(state.view_token);
+      const saved = await bridge?.addReadingSource?.(state.view_token, state.reading_shelf?.titles || []);
       if (saved == null && state) open("add_text");
       if (saved === true) {
+        readingPage = 1;
         notice("操作已完成。");
         await load(true);
       }
@@ -564,6 +603,8 @@
   $("start-host").addEventListener("click", () => hostControl("start"));
   $("stop-host").addEventListener("click", () => hostControl("stop"));
   $("add-text").addEventListener("click", openReadingSource);
+  $("shelf-prev").addEventListener("click", () => { readingPage = state.reading_shelf.page - 1; load(); });
+  $("shelf-next").addEventListener("click", () => { readingPage = state.reading_shelf.page + 1; load(); });
   $("start-sleep").addEventListener("click", () => open("sleep"));
   $("write-diary").addEventListener("click", () => send("diary"));
   $("older").addEventListener("click", () => { datePages[++datePage] = state.next_date; load(); });

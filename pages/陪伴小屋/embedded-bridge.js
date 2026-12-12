@@ -143,11 +143,11 @@
     pendingConfirms.set(requestId,{resolve});
     send({kind:"confirm",requestId,request});
   });}
-  function addReadingSource(viewToken){return new Promise(resolve=>{
+  function addReadingSource(viewToken,titles){return new Promise(resolve=>{
     if(context?.readingSource!==true){resolve(null);return;}
     const requestId="reading-source-"+(++count);
     readingSources.set(requestId,resolve);
-    send({kind:"reading-source",requestId,viewToken});
+    send({kind:"reading-source",requestId,viewToken,titles});
   });}
   window.AstrBotPluginPage={ready:()=>ready,getContext:()=>context,
     addReadingSource,

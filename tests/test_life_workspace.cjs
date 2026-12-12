@@ -111,9 +111,14 @@ test("reading source dialog refreshes the book list after a host save", async ()
   const sourcePath = path.join(__dirname, "..", "pages", "日记与生活", "app.js");
   const source = fs.readFileSync(sourcePath, "utf8");
   const ids = new Set([...source.matchAll(/\$\("([^"]+)"\)/g)].map(match => match[1]));
+  ids.add("reading-list");
   const elements = new Map([...ids].map(id => [id, new Element()]));
   const status = {
     role_id: "role-modal", host_state: "running", view_token: "view-test",
+    reading_shelf: {page: 1, pages: 2, titles: ["长篇", "书二", "书三", "书四"],
+      books: [{title: "长篇", parts: ["part1", "part2"]}]},
+    reading_activities: [1, 2].map(n => ({activity_id: "part" + n, kind: "reading", state: "completed",
+      start_offset: (n - 1) * 10, end_offset: n * 10, title: "长篇", reflection: "读后感" + n})),
     config: {enabled: true, sleep_minutes: 480, timezone: "UTC", diary_time: "22:00", sleep_time: "23:00"},
     journals: [], activities: [], receipts: [], running: [],
   };
@@ -125,7 +130,11 @@ test("reading source dialog refreshes the book list after a host save", async ()
     getContext: () => ({display: {role_name: "测试角色"}}),
     apiGet: async () => { reads += 1; return status; },
     apiPost: async () => assert.fail("the cottage already saved the reading source"),
-    addReadingSource: async token => { tokens.push(token); return saved; },
+    addReadingSource: async (token, titles) => {
+      assert.deepEqual(titles, status.reading_shelf.titles);
+      tokens.push(token);
+      return saved;
+    },
   };
   const sandbox = {
     window: {AstrBotPluginPage: bridge},
@@ -137,6 +146,14 @@ test("reading source dialog refreshes the book list after a host save", async ()
   vm.runInNewContext(source, sandbox, {filename: sourcePath});
   await new Promise(setImmediate);
 
+  const shelf = elements.get("reading-list");
+  assert.equal(shelf.children.length, 1);
+  const selector = shelf.children[0].children.find(child => child.className === "reading-part");
+  selector.value = "part2";
+  selector.listeners.get("change")();
+  assert.ok(shelf.children[0].children.some(child => child.textContent === "读后感2"));
+  assert.equal(elements.get("shelf-prev").disabled, true);
+  assert.equal(elements.get("shelf-next").disabled, false);
   const addSource = elements.get("add-text").listeners.get("click");
   await addSource();
   assert.deepEqual(tokens, ["view-test"]);

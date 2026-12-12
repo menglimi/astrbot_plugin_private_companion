@@ -38,6 +38,32 @@ class LifeAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.request(query="before=invalid"))["data"]["code"], "life_query_invalid")
         self.assertEqual((await self.request(username="api_key:42"))["data"]["code"], "dashboard_identity_required")
 
+    async def test_shelf_pages_keep_long_imports_intact_and_same_titles_separate(self):
+        (await self.controller.initialize_profile()).unwrap()
+        status = (await self.request())["data"]
+        for index, title in enumerate(["同名", "同名", "书三", "长篇"]):
+            result = await self.request(data={
+                "action": "add_text", "operation_key": f"book-{index}", "view_token": status["view_token"],
+                "title": title, "text": "文" * (180001 if title == "长篇" else 10),
+            })
+            self.assertEqual(result["status"], "ok", result)
+        first = (await self.request(query="reading_page=1"))["data"]
+        second = (await self.request(query="reading_page=2"))["data"]
+        self.assertEqual(first["reading_shelf"]["pages"], 2)
+        self.assertEqual(len(first["reading_shelf"]["books"]), 3)
+        self.assertEqual(len(second["reading_shelf"]["books"]), 1)
+        self.assertEqual(first["reading_shelf"]["titles"].count("同名"), 2)
+        cards = first["reading_shelf"]["books"] + second["reading_shelf"]["books"]
+        long_book = next(book for book in cards if book["title"] == "长篇")
+        self.assertEqual(len(long_book["parts"]), 31)
+        activities = first["reading_activities"] + second["reading_activities"]
+        offsets = {item["activity_id"]: item["start_offset"] for item in activities}
+        self.assertEqual([offsets[key] for key in long_book["parts"]], list(range(0, 180001, 6000)))
+        self.assertEqual((await self.request(query="reading_page=0"))["data"]["code"], "life_query_invalid")
+        legacy = (await self.request())["data"]
+        self.assertEqual(len(legacy["reading_activities"]), 30)
+        self.assertTrue(legacy["next_reading_activity"])
+
     async def test_native_read_diary_and_stopped_archive(self):
         (await self.controller.initialize_profile()).unwrap()
         status = (await self.request())["data"]

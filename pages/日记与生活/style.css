@@ -869,6 +869,9 @@ aside {
   box-shadow: var(--shadow);
 }
 .activity h3 { margin-bottom: 6px; display: inline-block; margin-right: 10px; }
+.activity .reading-part { display: block; width: 100%; margin: 8px 0; }
+#reading-list .prose { max-height: 12em; overflow: auto; overscroll-behavior: contain; }
+#shelf-pages { align-items: center; color: var(--ink-soft); }
 .activity .prose { font-size: 14px; margin-top: 10px; }
 .activity .code { font-size: 11.5px; color: var(--ink-soft); margin-top: 8px; }
 .pagination { display: flex; justify-content: space-between; gap: 10px; padding: 10px 12px; }

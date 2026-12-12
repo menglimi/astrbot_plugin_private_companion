@@ -261,10 +261,14 @@ test("the cottage reading form retains failed input and cancels on a role change
   const title = {value: "", focus() {}};
   const text = {value: "", focus() {}};
   const status = {hidden: true};
+  const shelf = {hidden: true};
+  const search = Object.assign(new EventTarget(), {value: ""});
+  const list = {rows: [], replaceChildren() { this.rows = []; }, append(row) { this.rows.push(row.textContent); }};
   const form = Object.assign(new EventTarget(), {
     elements: {namedItem: key => ({title, text})[key]},
     querySelector: selector => ({"[data-reading-source-cancel]": new EventTarget(),
-      "[type=submit]": {}, "[role=alert]": status})[selector],
+      "[type=submit]": {}, "[role=alert]": status, ".reading-source-shelf": shelf,
+      "[data-reading-search]": search, "[data-reading-titles]": list})[selector],
     setAttribute() {},
     reset() { title.value = text.value = ""; },
   });
@@ -277,10 +281,14 @@ test("the cottage reading form retains failed input and cancels on a role change
   h.document.getElementById = id => id === "readingSourceDialog" ? dialog : null;
   h.product.mountWorkspace();
   const open = requestId => h.events.message({source: life.contentWindow, data: {
-    channel: "companion-workspace", kind: "reading-source", requestId, viewToken: "view-test",
+    channel: "companion-workspace", kind: "reading-source", requestId, viewToken: "view-test", titles: ["旧书", "诗集"],
   }});
   const opening = open("reading-one");
   assert.equal(dialog.open, true);
+  assert.deepEqual(list.rows, ["旧书", "诗集"]);
+  search.value = "诗";
+  search.dispatchEvent(new Event("input"));
+  assert.deepEqual(list.rows, ["诗集"]);
   title.value = "想读的书";
   text.value = "第一章原文";
   form.dispatchEvent(new Event("submit", {cancelable: true}));
@@ -292,6 +300,7 @@ test("the cottage reading form retains failed input and cancels on a role change
   form.dispatchEvent(new Event("submit", {cancelable: true}));
   await opening;
   assert.equal(dialog.open, false);
+  assert.deepEqual(list.rows, []);
   assert.equal(life.messages.at(-1).saved, true);
   const writes = h.calls.filter(call => call.endpoint.endsWith("/life/command"));
   assert.equal(writes.length, 2);
