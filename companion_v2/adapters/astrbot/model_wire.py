@@ -194,29 +194,36 @@ def build_wire(envelope, *, model_name=""):
             "statement 必须是 text 的逐字连续原文，observed 使用提供的 evidence 句柄，"
             "subjective/question 的 evidence 为 null。" + stream_contract
             if request.output_format == "conversation" else BACKGROUND_OUTPUT_NOTES.get(request.output_format, "")))
-    if request.output_format in ("proactive_contact", "proactive_plan"):
-        # Cache-friendly ordering: place static/semi-static contact profile,
-        # expression rules, memory, and slim round_guidance BEFORE volatile
-        # dynamic dialogue/trigger materials so KV-cache prefix hits stay high.
+    use_shared_prefix = bool(request.shared_system_prefix) and request.output_format != "conversation"
+    if request.output_format in ("proactive_contact", "proactive_plan") or use_shared_prefix:
+        # Cache-friendly ordering: place static/semi-static profile, expression
+        # rules, memory, and slim round_guidance BEFORE volatile dynamic
+        # dialogue/trigger materials so KV-cache prefix hits stay high across
+        # proactive, state maintenance, agenda, expression learning, and journal channels.
         static_purposes = frozenset({
             "relationship_profile", "person_card", "expression_style_rule", "learned_style",
-            "pinned_memory", "current_memory", "external_memory",
+            "pinned_memory", "current_memory", "external_memory", "writing_date", "recent_journal",
         })
         trigger_purposes = frozenset({
             "contact_evidence", "communication_state", "contact_intent", "proactive_draft", "contact_brief",
+            "intervention_dialogue", "maintenance_basis", "planning_material", "writing_materials",
+            "material_candidates", "role_expression_samples", "role_self_review_evidence",
+            "expression_review_input",
         })
         static_mats = [m for m in materials if m["purpose"] in static_purposes]
         dialogue_mats = [m for m in materials if m["purpose"] not in static_purposes and m["purpose"] not in trigger_purposes]
         trigger_mats = [m for m in materials if m["purpose"] in trigger_purposes]
         ordered_materials = [*static_mats, *dialogue_mats, *trigger_mats]
         user_document = {}
-        if request.shared_system_prefix:
-            # Opt-in cache-sharing proactive path: keep messages[0] byte-identical
-            # to the pure sanitized role prefix (shared across foreground / plan /
-            # compose / judge), carry ALL request.context.materials and task/output
-            # contracts in the trailing user payload (zero capability loss), and
-            # enforce strict user/assistant alternation (zero consecutive same-role
-            # messages / HTTP 400).
+        if use_shared_prefix:
+            # Dual-zone cache-sharing path (Zone A system + Zone B user tail):
+            # keep messages[0] byte-identical to the pure sanitized role prefix
+            # across all background/structured-output channels (proactive plan /
+            # compose / judge, role.state.maintain, calendar.plan,
+            # role.expression.learn, role.journal.*), carry ALL materials and
+            # channel/output contracts in the trailing user payload (zero
+            # capability loss), and enforce strict user/assistant alternation
+            # when multi_turn_history is present.
             shared_guidance_parts = [
                 part for part in (
                     request.instruction,
@@ -236,7 +243,7 @@ def build_wire(envelope, *, model_name=""):
         user_document["deferred"] = [{"owner": c.owner, "purpose": c.purpose} for c in request.context.deferred]
         user_document["unavailable"] = [{"owner": c.owner, "purpose": c.purpose} for c in request.context.unavailable]
         user_content = json.dumps(user_document, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
-        if request.shared_system_prefix:
+        if use_shared_prefix:
             from companion_v2.proactive.cache_sharing import (
                 PROACTIVE_SESSION_START_ANCHOR,
                 normalize_multi_turn_messages,

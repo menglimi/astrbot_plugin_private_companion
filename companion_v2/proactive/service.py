@@ -600,15 +600,20 @@ class ProactiveContacts:
             cache.schedule_persist(snapshot, submit=submit)
 
     async def _foreground_prefix_for_async(self, context, *, role_instruction: str | None) -> str | None:
-        cache = self.foreground_prefix_cache
-        if cache is None or context is None:
+        if context is None:
             return None
         if not isinstance(role_instruction, str) or not role_instruction.strip():
             return None
-        snapshot = await asyncio.to_thread(cache.get, context, role_instruction=role_instruction)
-        if snapshot is None or not snapshot.system_prompt:
-            return None
-        return snapshot.system_prompt
+        cache = self.foreground_prefix_cache
+        if cache is not None:
+            snapshot = await asyncio.to_thread(cache.get, context, role_instruction=role_instruction)
+            if snapshot is not None and snapshot.system_prompt:
+                return snapshot.system_prompt
+        from companion_v2.role_work.background_prefix import build_background_zone_a
+        bundle, _suffix = build_background_zone_a(getattr(context, "role_binding", None), role_instruction)
+        if bundle is not None and bundle.rendered_system_text:
+            return bundle.rendered_system_text
+        return None
     def soul_profile_for(self, context, role_instruction: str | None = None) -> PersonaSoulProfile:
         """Resolve the role's static ``PersonaSoulProfile`` (controls program behavior only)."""
         at = self.tasks.now() if self.tasks is not None else None

@@ -395,6 +395,37 @@ PHONE_TASK_INSTRUCTION = (
     "state=queued 表示任务已登记，可以回复已接到任务，等后台回执。"
     "工具未调用、失败或仍排队时，如实说明当前状态。商品、规格、红包、配送和付款状态以手机任务回执为准。"
 )
+def _phone_statically_configured(phone, context) -> bool:
+    """Return True when phone tools belong to this private window's static manifest.
+
+    Uses only static role/window configuration (never live device/heartbeat
+    availability) so ``companion_v2_phone_screen_read`` (``phone.screen.read``)
+    and ``companion_v2_phone_task_start`` (``phone.task.start``) stay statically
+    registered and never bust provider KV-Cache ``tools_hash`` when a device
+    locks or disconnects (desktop ``screen.capture`` is already statically
+    registered via ``external.catalog_for()``).
+    """
+    if phone is None or context is None:
+        return False
+    scope = getattr(context, "scope", None)
+    if getattr(scope, "kind", None) is not ScopeKind.PRIVATE:
+        return False
+    static_checker = getattr(phone, "statically_configured", None)
+    if callable(static_checker):
+        try:
+            return bool(static_checker(context))
+        except Exception:
+            return False
+    settings_reader = getattr(phone, "settings", None)
+    if callable(settings_reader):
+        try:
+            cfg = settings_reader(context)
+            return bool(getattr(cfg, "enabled", False) and cfg.permits(context))
+        except Exception:
+            return False
+    return True
+
+
 PHONE_TASK_SPEC = ToolSpec(
     "phone.task.start",
     "登记当前私聊交办的手机任务，由后台逐步执行。登记回执为 queued。"
@@ -844,7 +875,7 @@ class CoreReplyToolSession:
         grp_people_external = self._group_people_delegated_to_external() if scope.kind is ScopeKind.GROUP else False
         platform_name = getattr(getattr(getattr(self, "event", None), "platform_meta", None), "name", "")
         phone = getattr(app, "phone_actions", None)
-        phone_available = bool(phone.available(context)) if (scope.kind is ScopeKind.PRIVATE and phone is not None) else False
+        phone_configured = _phone_statically_configured(phone, context)
         tools_catalog_actions = tuple(
             getattr(spec, "action", "") for spec in (getattr(tools, "catalog", ()) or ())
         )
@@ -866,7 +897,7 @@ class CoreReplyToolSession:
             getattr(tools, "authoring", None) is not None,
             getattr(app, "life_runtime", None) is not None,
             getattr(app, "relay_settings", None) is not None,
-            phone_available,
+            phone_configured,
         )
         return (
             epoch_token,
@@ -959,7 +990,7 @@ class CoreReplyToolSession:
                     )
                 )
             phone = getattr(app, "phone_actions", None)
-            if phone is not None and phone.available(context):
+            if _phone_statically_configured(phone, context):
                 offered.append(_OfferedTool(PHONE_TASK_SPEC, "phone"))
                 offered.append(_OfferedTool(PHONE_SCREEN_SPEC, "phone"))
             memory = getattr(tools, "memory", None)
@@ -1895,7 +1926,17 @@ class CoreReplyToolSession:
         app, context = self.application, self.context
         service = getattr(app, "phone_actions", None)
         if service is None or not service.available(context):
-            raise TaskError("phone_disabled", "the phone channel is not enabled for this window")
+            return {
+                "state": "unavailable",
+                "available": False,
+                "effect": "none",
+                "code": "phone_screen_unavailable" if action == PHONE_SCREEN_ACTION else "phone_unavailable",
+                "reason": (
+                    "当前手机屏幕通道暂不可用或设备离线，无法读取实时手机画面。"
+                    if action == PHONE_SCREEN_ACTION
+                    else "当前手机操作通道暂不可用或设备离线，无法登记手机任务。"
+                ),
+            }
         if action == PHONE_SCREEN_ACTION:
             document = service.create_screen_read(context, arguments["question"], request_id=self.turn_id)
             if document["state"] != "active":

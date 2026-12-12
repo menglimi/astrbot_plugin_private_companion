@@ -66,8 +66,16 @@ def selection_request(job):
     )
     limit = getattr(job, "selection_limit", MAX_JOURNAL_MATERIALS)
     instruction = COMMON + SELECT + f"\n本轮最多选 {limit} 条；为后续写作保留最值得记的一小部分。"
-    return PromptRequest(job.event, job.role_instruction, SealedForegroundContext(values, (), ()),
-                         instruction, job.context.role_binding, output_format="journal_selection")
+    request = PromptRequest(job.event, job.role_instruction, SealedForegroundContext(values, (), ()),
+                            instruction, job.context.role_binding, output_format="journal_selection")
+    from companion_v2.role_work.background_prefix import PrefixChannel, apply_background_zone_prefix
+    from .models import JournalKind
+    channel = PrefixChannel.JOURNAL_DIARY if job.target.key.kind is JournalKind.DIARY else PrefixChannel.JOURNAL_DREAM
+    return apply_background_zone_prefix(
+        request,
+        channel=channel,
+        role_instruction=job.role_instruction,
+    )
 
 
 def selection_output(text, materials, *, limit=MAX_JOURNAL_MATERIALS):

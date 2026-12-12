@@ -185,6 +185,12 @@ class ExpressionDraftReview:
             context.actor.principal, context.scope, self.tasks.now()), job["request"].role_instruction,
             SealedForegroundContext((PromptMaterial(OWNER, "expression_review_input", encode_prompt(material)),), (), ()),
             PROMPT, context.role_binding, output_format="role_expression_review")
+        from companion_v2.role_work.background_prefix import PrefixChannel, apply_background_zone_prefix
+        request = apply_background_zone_prefix(
+            request,
+            channel=PrefixChannel.STATE_MAINTENANCE,
+            role_instruction=job["request"].role_instruction,
+        )
         completion = None
         succeeded = False
         try:

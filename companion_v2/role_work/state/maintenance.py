@@ -2384,6 +2384,12 @@ class StateMaintenance:
             context.role_binding, output_format="role_state", response_format="json_object",
             user_instruction=full_user_instruction,
             role_guard_instruction=job["instruction"])
+        from companion_v2.role_work.background_prefix import PrefixChannel, apply_background_zone_prefix
+        request = apply_background_zone_prefix(
+            request,
+            channel=PrefixChannel.STATE_MAINTENANCE,
+            role_instruction=job["instruction"],
+        )
         logger.debug("[CompanionV2][开发者追踪] 状态维护提示词 task=%s instruction=%r role_instruction=%r materials=%r",
                      run.task.task_id, request.instruction, request.role_instruction,
                      tuple(material.payload for material in request.context.materials))
