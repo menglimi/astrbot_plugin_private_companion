@@ -925,14 +925,17 @@ class ReplyConfigurationOwner(RoleSharedSettingsOwner):
 
     @staticmethod
     def _normalize_group_debounce_changes(normalized):
+        # A named preset expands into every concrete debounce parameter it owns,
+        # including ``group_debounce_enabled``: choosing "off" must persist
+        # enabled=False so the stored switch and the preset label never disagree.
+        # Explicit keys sent alongside the preset (e.g. a lossless undo that
+        # restores custom timings) always win over the preset template.
         group_preset_key = GROUP + ".group_debounce_preset"
         if group_preset_key in normalized:
             preset_value = normalized[group_preset_key]
             preset_cfg = GROUP_DEBOUNCE_PRESET_CONFIGS.get(preset_value)
             if isinstance(preset_cfg, dict):
                 for short_key, preset_field_value in preset_cfg.items():
-                    if preset_value == "off" and short_key == "group_debounce_enabled":
-                        continue
                     full_key = GROUP + "." + short_key
                     if full_key not in normalized:
                         normalized[full_key] = preset_field_value

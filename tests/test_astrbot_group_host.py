@@ -73,6 +73,11 @@ class GroupHostTests(GroupFixture, unittest.IsolatedAsyncioTestCase):
                      if target["scope_kind"] == "group" and target["bot_id"] == "bot-a")
         role = next(item for item in group["roles"] if item["role_id"] == "role-a")
         self.assertRegex(role["config_api"], r"/targets/first/roles/[0-9a-f]+/config$")
+        # The borrowed private-window route is labelled so batch writers (one-click
+        # presets) can skip window-only fields instead of silently editing a private chat.
+        self.assertIs(role["config_api_borrowed"], True)
+        private = next(target for target in inventory if target["scope_kind"] == "private")
+        self.assertTrue(all(item["config_api_borrowed"] is False for item in private["roles"]))
 
     def test_group_only_role_keeps_its_own_role_config_route(self):
         config = group_config(targets=[], accounts=[
@@ -85,6 +90,7 @@ class GroupHostTests(GroupFixture, unittest.IsolatedAsyncioTestCase):
         role = group["roles"][0]
         self.assertRegex(role["config_api"], rf"/targets/{group['target_id']}/roles/[0-9a-f]+/config$")
         self.assertEqual(role["config_api"], role["role_config_api"])
+        self.assertIs(role["config_api_borrowed"], False)
 
     async def test_group_only_installation_and_configuration_conflicts(self):
         config = group_config(targets=[], accounts=[

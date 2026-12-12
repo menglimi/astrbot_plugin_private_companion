@@ -133,6 +133,22 @@ class StateAPITests(unittest.IsolatedAsyncioTestCase):
             "edit_token":role_status["edit_token"],
             "changes":{"maintenance_minutes":20, "typing_enabled":True}}))["data"]["replayed"])
 
+    async def test_configure_role_returns_the_next_edit_tokens_for_chained_saves(self):
+        await self.initialize()
+        before = (await self.request())["data"]
+        saved = await self.request(data=dict(action="configure_role", operation_key="planning-density",
+            role_edit_token=before["role_edit_token"], changes={"planning_density": "full_day"}))
+        self.assertEqual(saved["status"], "ok", saved)
+        after = (await self.request())["data"]
+        self.assertNotEqual(saved["data"]["role_edit_token"], before["role_edit_token"])
+        self.assertEqual(saved["data"]["role_edit_token"], after["role_edit_token"])
+        self.assertEqual(saved["data"]["edit_token"], after["edit_token"])
+        # The returned token is immediately usable: an undo can chain without a full status read.
+        undone = await self.request(data=dict(action="configure_role", operation_key="planning-density-undo",
+            role_edit_token=saved["data"]["role_edit_token"], changes={"planning_density": "balanced"}))
+        self.assertEqual(undone["status"], "ok", undone)
+        self.assertEqual((await self.request())["data"]["settings"]["planning_density"], "balanced")
+
     async def test_configuration_and_human_edit_with_cas_and_idempotency(self):
         session = await self.initialize()
         status = await self.request()

@@ -756,6 +756,42 @@ class GroupMaxToolStepsTests(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(bad.exception.code, "host_options_invalid")
 
+    def test_host_options_api_group_tool_economy_round_trip(self):
+        saved_configs: list[dict] = []
+        controller = NS(
+            config={"runtime": {"group_max_tool_steps": 4, "tool_result_compaction_preset": "legacy-typo"}},
+            settings=NS(group_max_tool_steps=4),
+            settings_error=None,
+            refresh_settings=lambda: None,
+            save_plugin_config=lambda cfg: (saved_configs.append(deepcopy(cfg)), controller.config.update(cfg)),
+            context=None,
+            session=None,
+            last_session=None,
+            runtime=NS(installation_id="inst-test"),
+        )
+        api = HostOptionsWebAPI(controller)
+        view = api._view()
+        # Unknown legacy values read as "off" exactly like the runtime parser, instead of
+        # taking the whole host-options page down.
+        self.assertEqual(view["group_tool_budget"], {"group_max_tool_steps": 4,
+                                                     "group_tool_discovery_enabled": False,
+                                                     "tool_result_compaction_preset": "off"})
+        updated = api._configure("admin", "group_tool_budget", {
+            "edit_token": view["edit_tokens"]["group_tool_budget"],
+            "changes": {"group_tool_discovery_enabled": True, "tool_result_compaction_preset": "conservative_lossless"},
+        })
+        self.assertEqual(updated["group_tool_budget"]["group_tool_discovery_enabled"], True)
+        self.assertEqual(updated["group_tool_budget"]["tool_result_compaction_preset"], "conservative_lossless")
+        self.assertEqual(updated["group_tool_budget"]["group_max_tool_steps"], 4, "partial saves keep the step cap")
+        self.assertEqual(saved_configs[-1]["runtime"]["group_tool_discovery_enabled"], True)
+        for bad_changes in ({"group_tool_discovery_enabled": "yes"},
+                            {"tool_result_compaction_preset": "aggressive"},
+                            {"post_reply_sticker_enabled": True}):
+            with self.assertRaises(TaskError) as bad:
+                api._configure("admin", "group_tool_budget", {
+                    "edit_token": updated["edit_tokens"]["group_tool_budget"], "changes": bad_changes})
+            self.assertIn(bad.exception.code, {"host_options_invalid", "host_options_request_invalid"})
+
 
 class FollowupGuardQueueAndFoldingTests(unittest.IsolatedAsyncioTestCase):
     """Test 5: Active live runner preserves multitarget_batch + same-speaker queued folding."""

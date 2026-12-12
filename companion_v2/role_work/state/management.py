@@ -255,7 +255,8 @@ class StateManagement:
         if reserved.replayed:
             if reserved.state is not OperationState.COMPLETED:
                 raise TaskError("configuration_operation_incomplete", "the original settings save is not complete")
-            return {"operation_id": op_id, "replayed": True}
+            return {"operation_id": op_id, "replayed": True,
+                    **self._fresh_edit_tokens(operator, role_target, window_target)}
 
         if role_changes:
             role_before = require(self.app.configuration.read(operator, target=role_target,
@@ -328,7 +329,24 @@ class StateManagement:
             self.app.presence.bind(self.context, active=False)
         require(OperationRepository(self.app.configuration.store).transition(op_id,
             expected_state=OperationState.ACCEPTED, next_state=OperationState.COMPLETED, observed_at=observed_at))
-        return {"operation_id": op_id, "replayed": False}
+        return {"operation_id": op_id, "replayed": False,
+                **self._fresh_edit_tokens(operator, role_target, window_target)}
+
+    def _fresh_edit_tokens(self, operator, role_target, window_target):
+        """Mint the next optimistic-lock tokens so editors can chain or undo a save
+        without paying for a full state projection (calendar, health, presence).
+
+        A failed token read is a slow-path fallback for the caller, never a failed save.
+        """
+        tokens = {}
+        observed_at = self.app.now()
+        for name, target in (("role_edit_token", role_target), ("edit_token", window_target)):
+            try:
+                tokens[name] = require(self.app.configuration.read(
+                    operator, target=target, group_id=GROUP, observed_at=observed_at)).edit_token
+            except (TaskError, ConfigurationError):
+                tokens[name] = ""
+        return tokens
 
     def _maintain(self, operator, data):
         self.app.require_running()
