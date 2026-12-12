@@ -6,11 +6,22 @@
 
 第三方扩展以独立 AstrBot 插件运行，使用 AstrBot 支持的 Star 生命周期及宿主 API。陪伴插件不要求第三方继承其内部类、写入其 SQLite 表或复制内置模块目录。
 
-目前本文覆盖的稳定第三方接口包括：
+目前本文覆盖的稳定第三方接口（**Companion Extension Protocol v2 / CEP v2**）包括：
 
+- 能力矩阵发现：`extension_api.capabilities()` 返回所有协议版本号（`cep == "cep.v2"`）；
 - 外部记忆 Provider：位于 `extension_api`，版本标识 `memory_provider_api_version == "companion.external-memory.v1"`；
 - 只读角色上下文与主动投递状态：位于 `extension_api`，版本标识 `readonly_context_api_version == "companion.readonly-context.v1"`；
-- 移动游戏 Provider：通过 extension_api.register_mobile_game_provider(...) 注册到 CEP；
+- 移动游戏 Provider：通过 `extension_api.register_mobile_game_provider(...)` 注册到 CEP；
+- 外部状态槽、共同活动租约与事件余韵：`external_state_api_version == "companion.external-state.v1"`；
+- 外部主动信号与声明式主动能力：`external_proactive_api_version == "companion.external-proactive.v1"`；
+- 角色公开身份、UI 卡片、移动网关反代与游戏会话：`game_session_api_version == "companion.game-session.v1"`；
+- 只读产物字节与元数据门面：`artifact_read_api_version == "companion.extension-artifact.v1"`。
+
+### 纯字典契约与许可证隔离（MIT-Safe Boundary）
+
+所有跨插件通信**仅通过** `star.star_cls.extension_api` 暴露的方法与纯 JSON 兼容 `dict` / 基础标量 / 标准回调完成，**绝不要求**外部插件 `import` 本插件内部类或直接读写 SQLite 文件（例如 `native_image.sqlite3`）。采用 MIT 等宽松许可证的第三方插件仅通过运行时能力探测与纯字典载荷对接，可保持完全松耦合与清晰边界。
+
+无第三方扩展注册时，微内核全部路径均为 **O(1) 短路**（零轮询、零额外提示词字节、零后台任务）。
 
 调用第三方接口前应检查对应版本标识或 CEP 能力声明。随包内置的 Content、Image、Screen、Reality、Together、Live 是陪伴插件自身的模块管理单元。共同游玩（Game）由独立外部插件提供，并通过 CEP Provider 接入。未在本文或专门接口文档中列出的内部模块、注册表、HTTP 路由和数据库结构不作为兼容接口。
 
@@ -106,6 +117,146 @@ Provider 至少实现同步、零副作用的 mobile_status(user_id, *, via_mobi
 移动网关代理房间资源时会调用可选的 local_base_url() -> str。它应返回 HTTP 或 HTTPS 的本机回环地址，且路径、查询和片段为空，例如 http://127.0.0.1:6331。Provider 的大厅页面及资源应使用 /room/、/api/room/、/assets/ 路径。
 
 宿主只从活动的 CEP 注册项发现游戏 Provider，不扫描第三方插件模块或 Star 对象。Provider ID 应稳定且具备插件唯一性；注册的 is_active 回调应快速返回严格布尔值。手机会话与 V2 私聊目标由宿主绑定和复核，Provider 仍需检查游戏自身的用户授权与房间归属。
+
+## CEP v2 能力探测、客户端协商与宿主授权凭证
+
+推荐先通过 `api.capabilities()` 与 `api.negotiate_cep(...)`（或纯字典辅助函数 `negotiate_cep_capabilities(caps, ...)`）探测并协商协议矩阵，不要使用 `sys.modules` 或反射读取内部模块：
+
+```python
+caps = api.capabilities()
+# {
+#   "api_version": "companion.product.v1",
+#   "cep_protocol_version": "cep.v1",        # 保持旧版 CEP v1 字段兼容
+#   "cep": "cep.v2",
+#   "cep_v2_version": "cep.v2",
+#   "supported_cep_versions": ["cep.v1", "cep.v2"],
+#   "external_memory": "companion.external-memory.v1",
+#   "readonly_context": "companion.readonly-context.v1",
+#   "external_state": "companion.external-state.v1",
+#   "external_proactive": "companion.external-proactive.v1",
+#   "game_session": "companion.game-session.v1",
+#   "artifact_read": "companion.extension-artifact.v1",
+#   ...
+# }
+neg = api.negotiate_cep(
+    client_versions=("cep.v2", "cep.v1"),
+    required_primitives=("register_extension", "get_role_public_identity"),
+    required_capabilities=("role_identity.read",),
+)
+```
+
+所有 CEP v2 跨插件数据面调用（制品读取、设备上下文、主动信号、外部状态、活动租约、余韵、主动能力、房间同步、相册/媒体动态与公开角色身份）均采用 **宿主授予账号范围 + 每次数据调用扩展凭证（fail-closed）**：
+
+- 扩展先调用 `ext_token = api.register_extension(extension_id, *, capabilities=(...), plugin_id="", enabled=True, is_active=None)` 登记自身身份与声明所需能力，并获取不透明的**扩展凭证 `extension_token`**；扩展**不可**在注册时自声明账号/角色/窗口权限（传入非空 `authorized_accounts` / `authorized_roles` / `authorized_windows` 会直接抛出 `PermissionError("host_account_grant_required")`），且不可抢注已活跃的 `extension_id`；
+- 账号、角色与窗口访问范围**只能由宿主授予**（通过宿主配置或宿主权限句柄调用 `grant_extension_accounts` / `revoke_extension_accounts`），扩展自身无法调用 `bind_extension_accounts` 自提权；宿主撤销授权后数据面与主动能力立即失效；
+- **每次** CEP v2 数据面调用必须同时传入 `extension_id` 与当次凭证 `extension_token`：未注册或已停用返回 `unregistered_extension`，缺少凭证返回 `extension_credential_required`，凭证不匹配或已轮换返回 `extension_credential_mismatch`，缺少能力授权（或超出宿主授权能力上限）返回 `capability_denied`，目标不在宿主授予的账号/角色/窗口范围内返回 `account_not_authorized`；
+- 所有引用的 `user_id` / `account_id` / `window_id`、`role_id`、`contact_id`、`artifact_id` 与 `lease_id` 均先在宿主存储中严格校验存在性，不存在时立即 fail-closed 返回 `target_not_found` / `role_not_found` / `contact_not_found` / `artifact_not_found`，绝不静默接受幽灵 ID 或创建悬空状态。
+- 现有 CEP v1 扩展（`cep_protocol_version == "cep.v1"`、移动端目录 `cep_version == "cep.v1"`、上下文 Provider、事件总线、UI 卡片/地球仪遥测、网关扩展、`MediaResolverRegistry`、`MobileActionRegistry`）及独立外部游戏扩展（`register_mobile_game_provider`）保持 100% 向后兼容。
+
+## 外部状态外接注入：`companion.external-state.v1`
+
+所有状态槽、共同活动租约与事件余韵均带**强制 TTL 自动过期**、**每次调用扩展凭证与宿主授予账号范围校验**、**严格目标存在性校验**与**群聊 `desensitize_for_group` 自动脱敏**，仅注入对话尾部 Zone C `<companion_scene>`（绝不改动 Layer-1 系统提示词 KV 前缀）：
+
+1. **声明式外部状态槽**（需要 `external_state.write` / `external_state.read`）：
+   - `api.put_external_state(namespace, slot, payload, *, extension_id, extension_token, user_id="", account_id="", role_id="", window_id="", scope="private", ttl_seconds=900, priority=50, token=None)`
+   - `api.clear_external_state(namespace=None, slot=None, *, extension_id, extension_token, user_id="", account_id="", role_id="", window_id="", scope=None, token=None)`
+   - `api.list_external_states(*, extension_id, extension_token, user_id="", account_id="", role_id="", window_id="", scope="private", action=None, usage_hint=None, namespace=None)`
+   - `payload` 支持：`summary`（`<=160` 字）、有界 `facts` 字典、`room_category`、`busy_hint`（`none | soft | hard`）、`usage_hints`、`exclude_actions`（如 `["image.edit", "cosplay"]`，避免环境简报污染换装或改图提示词）与 `revision`。变更自动发射 `external.state.updated`。
+2. **实时共同活动租约**（需要 `activity_lease.manage`；自动喂给主动引擎避让门控与 Zone C 现场感，TTL 钳制在 `60..1800` 秒，断心跳自动过期）：
+   - `api.begin_activity_lease(lease_id, *, extension_id, extension_token, user_id, role_id="", source_plugin="", kind, label, ttl_seconds=300, metadata=None)`
+   - `api.heartbeat_activity_lease(lease_id, *, extension_id, extension_token, ttl_seconds=None, metadata=None)`
+   - `api.end_activity_lease(lease_id, *, extension_id, extension_token, outcome="completed", summary="")`
+   - `api.active_activity_leases(*, extension_id, extension_token, user_id="", role_id="", source_plugin="", kind="", scope="private")`
+   - 状态变化发射 `external.activity.changed`。
+3. **短期事件余韵**（需要 `afterglow.record`；按 `(source_plugin, event_id)` 幂等去重，随时间自然衰减，供前台接话与主动素材参考）：
+   - `api.record_external_afterglow(event_id, *, extension_id, extension_token, user_id, role_id="", source_plugin="", kind, summary, mood_cue="", invite_interest=None, ttl_seconds=7200, metadata=None)`
+   - `api.recent_external_afterglows(*, extension_id, extension_token, user_id="", role_id="", source_plugin="", kind="", scope="private", limit=8)`
+   - `summary <= 300` 字、`mood_cue <= 80` 字、`ttl_seconds <= 86400`；当 `kind == "game"` 时额外发射 `game.session.ended`。
+
+## 只读产物读取与设备上下文：`companion.extension-artifact.v1`
+
+- `api.read_extension_artifact(artifact_id, *, extension_id, extension_token, user_id="", account_id="", role_id="", window_id="", scope="private")`（需要 `artifacts.read`）：受扩展凭证、宿主授予账号范围与私聊归属校验保护的只读接口，返回 `{ok, schema, artifact_id, media_type, width, height, size_bytes, sha256, content, metadata}`。外部插件无需也禁止直接扫描或打开主插件的私有 SQLite 数据库。
+- `api.get_device_context(user_id="", *, extension_id, extension_token, account_id="", role_id="", window_id="")`（需要 `device_context.read`）：仅返回宿主授予该扩展访问权限且在宿主中存在的目标账号的无密钥实时设备与定位上下文，绝不跨账号回退。
+
+## 外部主动消息接口：`companion.external-proactive.v1`
+
+所有外部主动触发**100% 走宿主统一门控**（睡眠、免打扰、活动租约/前台忙碌、车载驾驶静默盾、日配额与人设起草），外部只提交客观素材而非原始系统指令：
+
+1. **事件推送（Push Signal，需要 `proactive.signal`）**：
+   - `await api.submit_proactive_signal(signal_id, *, extension_id, extension_token, user_id, source_plugin="", purpose, summary, facts=None, urgency="ambient", media_ref=None, ttl_seconds=1800, idempotency_key=None)`
+   - `urgency` 仅允许 `"ambient"`（严格守所有软门控）与 `"timely"`（可唤醒调度但仍守睡眠/免打扰/忙碌/配额）。**外部扩展绝不允许声明 `user_explicit`**（无论是 `urgency="user_explicit"`、`user_explicit=True` 还是 `facts["user_explicit"]=True`），一律 fail-closed 拒绝并返回 `forbidden_privilege_claim`，且所有外接主动信号固定强制 `user_explicit=False`。
+   - 返回 `{ok, accepted, signal_id, contact_id, reason}`；随后可直接用 `await api.get_proactive_contact_status(user_id, contact_id, extension_id=..., extension_token=...)` 轮询投递结果。
+2. **声明式主动能力注册（Pull Ability，需要 `proactive.ability`）**：
+   - `token = api.register_proactive_ability(ability_id, *, extension_id, extension_token, plugin=None, label, purpose, description, when, avoid="", cooldown_hours=6, probability=0.3, is_available, build_material, is_active=None)`
+   - `api.unregister_proactive_ability(token)` / `api.list_proactive_abilities()`
+   - 仅在扩展凭证有效且位于宿主授予的账号范围内时评估，`is_available(readonly_ctx)` 与 `build_material(readonly_ctx)` 均带超时与异常隔离；注销、凭证轮换、宿主撤销账号授权或停用后即刻失效。
+
+## 游戏 / 小组件通信协议：`companion.game-session.v1`
+
+- `await api.get_role_public_identity(user_id="", platform_id="", account_id="", *, extension_id, extension_token, role_id="", window_id="")`（需要 `role_identity.read`） -> `{schema, ok, available, role_id, display_name, persona_name, avatar_url}`（仅公开身份，绝不泄露原始人设提示词）。
+- UI 卡片 / 3D 家具锚点：`api.register_ui_extension_card(card_spec)`；
+- 移动网关受限前缀反代：`api.register_gateway_extension(namespace, prefix=..., http_handler=..., ws_handler=...)`；
+- 手机游戏房间提供方：`api.register_mobile_game_provider(provider_id, provider)`；
+- 标准事件总线主题（`STANDARD_EVENT_TOPICS`）：`device.context_updated`、`moment.created`、`role.state_changed`、`activity.interaction`、`media.generated`、`world.presence_changed`、`external.state.updated`、`external.activity.changed`、`external.afterglow.recorded`、`game.session.ended`、`proactive.contact.delivered`、`turn.semantics_resolved`、`room.state_synced`、`extension.media_moment.active_chat`。
+
+### 四步接入示例（< 60 行纯字典胶水）
+
+```python
+class ExampleWidgetExtension:
+    async def bind_companion(self, context):
+        # 1. 通过 extension_api 协商 CEP v2 并登记扩展身份获取扩展凭证（账号范围由宿主授予，零内部 import）
+        api = next((
+            getattr(getattr(s, "star_cls", None), "extension_api", None)
+            for s in context.get_all_stars()
+            if (getattr(s, "root_dir_name", None) or getattr(s, "name", None))
+               == "astrbot_plugin_private_companion" and getattr(s, "activated", False)
+        ), None)
+        if api is None or not api.negotiate_cep(client_versions=("cep.v2",)).get("ok"):
+            return
+        self._api = api
+        self._ext_token = api.register_extension(
+            "example_widget",
+            capabilities=("role_identity.read", "proactive.ability", "activity_lease.manage", "afterglow.record"),
+            is_active=lambda: self._enabled,
+        )
+
+        # 2. 携带扩展凭证读取角色公开身份（受宿主账号授权保护，不泄露人设原文）
+        identity = await api.get_role_public_identity(
+            extension_id="example_widget", extension_token=self._ext_token,
+        )
+        self._role_name = identity.get("display_name") or "伙伴"
+
+        # 3. 携带扩展凭证注册主动邀约能力（仅对宿主已授权账号评估，由宿主统一节律/睡眠/免打扰/配额门控）
+        self._ability_token = api.register_proactive_ability(
+            "example_coop_invite",
+            extension_id="example_widget",
+            extension_token=self._ext_token,
+            label="邀约一起玩一局",
+            purpose="invitation",
+            description="空闲时自然提议再来一局轻松小游戏",
+            when="双方闲暇且角色心情轻松时",
+            cooldown_hours=6,
+            probability=0.3,
+            is_available=lambda ro: ro.get("proactive_status", {}).get("share_channel_available") is True,
+            build_material=lambda ro: {"summary": f"{self._role_name}想顺手问问要不要再来一局轻松对局"},
+            is_active=lambda: self._enabled,
+        )
+
+    async def on_match_lifecycle(self, user_id: str, match_id: str, summary: str):
+        # 4. 对局期间挂活动租约（自动避让冲突主动消息），赛后写入余韵（每次调用均携带 extension_token）
+        self._api.begin_activity_lease(
+            match_id, extension_id="example_widget", extension_token=self._ext_token, user_id=user_id,
+            kind="shared_game", label="双人棋局进行中", ttl_seconds=300,
+        )
+        # ... 对局心跳: self._api.heartbeat_activity_lease(match_id, extension_id="example_widget", extension_token=self._ext_token) ...
+        self._api.end_activity_lease(
+            match_id, extension_id="example_widget", extension_token=self._ext_token, outcome="completed", summary=summary,
+        )
+        self._api.record_external_afterglow(
+            f"after:{match_id}", extension_id="example_widget", extension_token=self._ext_token, user_id=user_id,
+            kind="game", summary=summary, mood_cue="意犹未尽", invite_interest=0.7,
+        )
+```
 
 ## 版本兼容与发布
 

@@ -318,7 +318,10 @@ def normalize_life_signal_card(
     category = sanitize_mobile_untrusted_text(raw.get("category") or kind or "custom_app", 40).lower()
     if not kind:
         kind = category or "custom_app"
-    stage = sanitize_mobile_untrusted_text(raw.get("stage") or raw.get("status") or "active", 40).lower()
+    stage = sanitize_mobile_untrusted_text(
+        raw.get("stage") or raw.get("status") or raw.get("phase") or raw.get("current_phase") or "active",
+        40,
+    ).lower()
     app_package = sanitize_mobile_untrusted_text(raw.get("app_package") or raw.get("package"), 120)
     app_label = sanitize_mobile_untrusted_text(raw.get("app_label") or raw.get("app_name"), 60)
     detail_level = normalize_detail_tier(raw.get("detail_level"), default=default_detail_level)
@@ -342,7 +345,7 @@ def normalize_life_signal_card(
 
     expires_at = None if (persist or ttl_seconds <= 0) else round(captured_at + ttl_seconds, 3)
 
-    raw_card_key = sanitize_mobile_untrusted_text(raw.get("card_key") or raw.get("id"), 120)
+    raw_card_key = sanitize_mobile_untrusted_text(raw.get("card_key") or raw.get("key") or raw.get("id"), 120)
     if not raw_card_key:
         ident = (
             sanitize_mobile_untrusted_text(raw.get("train_or_flight_no") or raw.get("flight_no") or raw.get("train_no"), 24)
@@ -372,7 +375,9 @@ def normalize_life_signal_card(
     eta_minutes = _finite_int(raw.get("eta_minutes"))
     if eta_minutes is not None and 0 <= eta_minutes <= 24 * 60:
         card["eta_minutes"] = eta_minutes
-    progress_percent = _finite_int(raw.get("progress_percent"))
+    progress_percent = _finite_int(
+        raw.get("progress_percent") if raw.get("progress_percent") is not None else raw.get("progress_pct")
+    )
     if progress_percent is not None:
         card["progress_percent"] = max(0, min(100, progress_percent))
     delay_minutes = _finite_int(raw.get("delay_minutes"))
@@ -406,6 +411,13 @@ def normalize_life_signal_card(
         ("summary", 160),
         ("raw_title", 200),
         ("raw_text", 400),
+        ("mode", 32),
+        ("transport_mode", 32),
+        ("eta_at", 48),
+        ("eta_source", 40),
+        ("source", 40),
+        ("provider", 40),
+        ("departure_at", 48),
     )
     for field_name, limit in str_fields:
         cleaned = sanitize_mobile_untrusted_text(raw.get(field_name), limit)
@@ -637,6 +649,104 @@ class LifeSignalBuffer:
                 )[:MAX_ACTIVE_CARDS_PER_USER]
                 self._cards[uid] = dict(keep)
             return [dict(item) for item in self._cards.get(uid, {}).values()]
+
+    def remove_cards(
+        self,
+        user_id: str,
+        card_keys: list[Any] | tuple[Any, ...],
+        *,
+        now: float | None = None,
+    ) -> int:
+        """Remove ended/dismissed cards by ``card_key`` immediately."""
+        uid = sanitize_mobile_untrusted_text(user_id, 120)
+        if not uid or not isinstance(card_keys, (list, tuple, set, frozenset)):
+            return 0
+        now_ts = float(now if now is not None else time.time())
+        removed = 0
+        with self._lock:
+            self._prune_user_locked(uid, now_ts)
+            bucket = self._cards.get(uid)
+            if not bucket:
+                return 0
+            for raw_key in list(card_keys)[:64]:
+                key = sanitize_mobile_untrusted_text(raw_key, 120)
+                if key and bucket.pop(key, None) is not None:
+                    removed += 1
+            if not bucket:
+                self._cards.pop(uid, None)
+        return removed
+
+    def apply_update(
+        self,
+        user_id: str,
+        *,
+        raw_cards: list[Any] | tuple[Any, ...] = (),
+        removed_card_keys: list[Any] | tuple[Any, ...] = (),
+        system_context: Any = None,
+        now: float | None = None,
+        default_detail_level: str = DEFAULT_LIFE_SIGNAL_DETAIL_TIER,
+    ) -> dict[str, Any]:
+        """Atomically process explicit removals, terminal stages, card upserts, and system context."""
+        uid = sanitize_mobile_untrusted_text(user_id, 120)
+        if not uid:
+            return {
+                "cards": [],
+                "system_context": None,
+                "active_count": 0,
+                "removed_count": 0,
+                "driving_quiet_shield": False,
+                "car_bluetooth_connected": False,
+            }
+        now_ts = float(now if now is not None else time.time())
+        removed_count = 0
+        with self._lock:
+            self._prune_user_locked(uid, now_ts)
+            bucket = self._cards.setdefault(uid, {})
+            if isinstance(removed_card_keys, (list, tuple, set, frozenset)):
+                for raw_key in list(removed_card_keys)[:64]:
+                    key = sanitize_mobile_untrusted_text(raw_key, 120)
+                    if key and bucket.pop(key, None) is not None:
+                        removed_count += 1
+            if isinstance(raw_cards, (list, tuple)):
+                for raw in raw_cards[:MAX_ACTIVE_CARDS_PER_USER]:
+                    card = normalize_life_signal_card(raw, now=now_ts, default_detail_level=default_detail_level)
+                    if card is None:
+                        continue
+                    if card["stage"] in _TERMINAL_STAGES:
+                        if bucket.pop(card["card_key"], None) is not None:
+                            removed_count += 1
+                        continue
+                    if card.get("expires_at") is not None and float(card["expires_at"]) <= now_ts:
+                        if bucket.pop(card["card_key"], None) is not None:
+                            removed_count += 1
+                        continue
+                    bucket[card["card_key"]] = card
+            if len(bucket) > MAX_ACTIVE_CARDS_PER_USER:
+                keep = sorted(
+                    bucket.items(),
+                    key=lambda pair: (
+                        _CARD_PRIORITY.get(str(pair[1].get("kind") or ""), 90),
+                        -_finite_float(pair[1].get("captured_at") or 0.0),
+                    ),
+                )[:MAX_ACTIVE_CARDS_PER_USER]
+                self._cards[uid] = dict(keep)
+            elif not bucket:
+                self._cards.pop(uid, None)
+
+            if isinstance(system_context, Mapping) and system_context:
+                norm_ctx = normalize_system_context(system_context, now=now_ts)
+                if norm_ctx is not None:
+                    self._system_context[uid] = norm_ctx
+            active_cards = [dict(item) for item in self._cards.get(uid, {}).values()]
+            active_ctx = dict(self._system_context[uid]) if uid in self._system_context else None
+        return {
+            "cards": active_cards,
+            "system_context": active_ctx,
+            "active_count": len(active_cards),
+            "removed_count": removed_count,
+            "driving_quiet_shield": bool(active_ctx and active_ctx.get("driving_quiet_shield") is True),
+            "car_bluetooth_connected": bool(active_ctx and active_ctx.get("car_bluetooth_connected") is True),
+        }
 
     def active_cards(self, user_id: str, *, now: float | None = None) -> list[dict[str, Any]]:
         uid = sanitize_mobile_untrusted_text(user_id, 120)

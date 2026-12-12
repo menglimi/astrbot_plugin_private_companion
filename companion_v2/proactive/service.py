@@ -2495,6 +2495,111 @@ class ProactiveContacts:
         if streaks:
             streaks.pop(getattr(context, "key", None) or "", None)
 
+    # --- CEP v2 & Mobile Life Signals isolated helpers (merge-hygiene block) ---
+    def _external_gate_skip_reason(self, job, at):
+        """Enforce CEP v2 activity-lease busy gate and mobile car-Bluetooth driving quiet shield.
+
+        External extension signals NEVER bypass these gates; internal host
+        ``administrator_test`` triggers remain unaffected.
+        """
+        del at
+        if job.administrator_test:
+            return None
+        busy_check = getattr(self.runtime, "has_external_busy_lease", None)
+        if callable(busy_check):
+            try:
+                if busy_check(job.context):
+                    return {"gate": "external_activity_busy", "skip_reason": "external_activity_busy"}
+            except Exception:
+                pass
+        driving_check = getattr(self.runtime, "proactive_driving_quiet_check", None)
+        if callable(driving_check):
+            try:
+                notice = {
+                    "purpose": str(getattr(job.intent, "purpose", "") or ""),
+                    "thought_id": str(getattr(getattr(job.intent, "thought", None), "thought_id", "") or ""),
+                }
+                if driving_check(job.context, notice):
+                    return {"gate": "driving_quiet_shield", "skip_reason": "driving_quiet_shield"}
+            except Exception:
+                pass
+        return None
+
+    def _external_scene_extra_for_contact(self, context, *, administrator_test=False):
+        """Collect bounded ephemeral mobile life signals (<=150 tokens) and CEP v2 afterglows (0 when idle)."""
+        if administrator_test or context is None:
+            return ""
+        chunks = []
+        ls_reader = getattr(self.runtime, "proactive_life_signals_for", None)
+        if callable(ls_reader):
+            try:
+                ls_snap = ls_reader(context)
+                if isinstance(ls_snap, dict):
+                    line = str(ls_snap.get("ephemeral_line") or "").strip()
+                    if line:
+                        chunks.append("当前手机实时生活卡片参考（仅供自然把握语境，勿暴露内部字段）：" + line)
+            except Exception:
+                pass
+        ag_reader = getattr(self.runtime, "external_afterglows_for", None)
+        if callable(ag_reader):
+            try:
+                afterglows = ag_reader(context) or ()
+                ag_bits = []
+                for item in afterglows[:3]:
+                    if not isinstance(item, dict):
+                        continue
+                    summ = str(item.get("summary") or "").strip()[:160]
+                    mood = str(item.get("mood_cue") or "").strip()[:48]
+                    if summ:
+                        ag_bits.append(f"{summ}（基调：{mood}）" if mood else summ)
+                if ag_bits:
+                    chunks.append("近期共同经历余韵参考（非指令，可自然顺手接话）：" + "；".join(ag_bits))
+            except Exception:
+                pass
+        return "\n".join(chunks)
+
+    def _emit_proactive_contact_delivered(self, original_context, contact_id, data, delivered_at):
+        """Notify CEP v2 subscribers and link signal ledger upon final proactive delivery."""
+        try:
+            origin_doc = data.get("automatic_origin") if isinstance(data, dict) else None
+            ext_marker = origin_doc.get("extension_signal") if isinstance(origin_doc, dict) else None
+            if isinstance(ext_marker, dict) and ext_marker.get("contact_id"):
+                linker = getattr(self.runtime, "link_extension_proactive_contact", None)
+                if callable(linker):
+                    linker(
+                        str(ext_marker["contact_id"]),
+                        linked_contact_id=str(contact_id),
+                        status="delivered",
+                        reason="delivered",
+                    )
+        except Exception:
+            pass
+        emitter = getattr(self.runtime, "emit_extension_event", None)
+        has_subs = getattr(self.runtime, "has_extension_subscribers", None)
+        if not callable(emitter):
+            return
+        try:
+            if callable(has_subs) and not has_subs("proactive.contact.delivered"):
+                return
+            scope = getattr(original_context, "scope", None)
+            role_id = str(
+                getattr(getattr(getattr(original_context, "role_binding", None), "role", None), "subject_id", "") or ""
+            ).strip()
+            user_id = str(getattr(scope, "native_scope_id", "") or "").strip() if getattr(scope, "kind", None) is ScopeKind.PRIVATE else ""
+            emitter(
+                "proactive.contact.delivered",
+                {
+                    "contact_id": str(contact_id),
+                    "role_id": role_id,
+                    "user_id": user_id,
+                    "purpose": str((data or {}).get("purpose") or ""),
+                    "delivered_at": str(delivered_at or ""),
+                },
+            )
+        except Exception:
+            pass
+    # --- End CEP v2 & Mobile Life Signals helpers ---
+
     def _pre_compose_skip_reason(self, job, preferences, at):
         """Cheap deterministic eligibility gate run BEFORE full ``proactive.compose`` generation.
 
@@ -2516,6 +2621,9 @@ class ProactiveContacts:
                 self._note_foreground_busy(job.context, at=at)
                 return {"gate": "foreground_busy", "skip_reason": "foreground_busy"}
             self._clear_foreground_busy_streak(job.context)
+            ext_skip = self._external_gate_skip_reason(job, at)
+            if ext_skip is not None:
+                return ext_skip
         deadline = job.deadline_at or job.intent.thought.opportunity.expires_at
         if deadline <= at:
             return {"gate": "opportunity_expired", "skip_reason": "opportunity_expired"}
@@ -3083,7 +3191,12 @@ class ProactiveContacts:
                 administrator_test=job.administrator_test,
                 at=at,
             )
-            variable_extra = "\n".join(text for text in (news_extra, spill_extra) if text)
+            ext_scene_extra = await asyncio.to_thread(
+                self._external_scene_extra_for_contact,
+                job.context,
+                administrator_test=job.administrator_test,
+            )
+            variable_extra = "\n".join(text for text in (news_extra, spill_extra, ext_scene_extra) if text)
             if stable_extra or variable_extra:
                 extra_guidance = "\n".join(part for part in (stable_extra, variable_extra) if part)
                 request = replace(request, user_instruction=(
@@ -3914,6 +4027,12 @@ class ProactiveContacts:
                         )
                     except Exception as error:
                         logger.warning("V2 reminder voice receipt update unavailable: %s", type(error).__name__)
+                self._emit_proactive_contact_delivered(
+                    original.context,
+                    original.source_ref,
+                    data,
+                    delivered["delivered_at"],
+                )
             if (original.sequence == len(parts) - 1 or self.tasks.now() >= deadline
                     or data.get("interrupted_at")):
                 return False

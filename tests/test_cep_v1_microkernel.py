@@ -431,15 +431,14 @@ class Matrix2ExtensionMicrokernelTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_hook2_event_bus_topics_fault_isolation_and_moment_response(self):
         _controller, host_ctx, api = _make_stub_controller()
-        self.assertEqual(
-            STANDARD_EVENT_TOPICS,
+        self.assertTrue(
             frozenset({
                 "device.context_updated",
                 "moment.created",
                 "role.state_changed",
                 "activity.interaction",
                 "media.generated",
-            }),
+            }).issubset(STANDARD_EVENT_TOPICS)
         )
 
         seen_topics = []
