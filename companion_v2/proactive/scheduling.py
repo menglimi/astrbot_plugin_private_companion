@@ -586,7 +586,7 @@ class ContactSchedule:
             from companion_v2.conversation.native_turns import OPEN_TURN_STATES, open_turn_cutoff
             return (row["generation_state"] in ("completed", "failed")
                     or (at is not None and row["generation_state"] in OPEN_TURN_STATES
-                        and row["phase_at"] <= open_turn_cutoff(at)))
+                        and row["phase_at"] <= open_turn_cutoff(at, state=row["generation_state"])))
         if "flow_state" in keys and "state" in keys:
             return row["flow_state"] == "complete" and row["state"] == "ready"
         if "state" in keys:
@@ -690,9 +690,21 @@ class ContactSchedule:
         over, the original turn is remembered in ``previous_batch_id``, and the
         caller still runs every safety check against the new row.
         """
+        return self._resolve_origin(context, batch_id, at, check_foreground=check_foreground, diagnostic=False)
+
+    def _resolve_origin(self, context, batch_id, at, *, check_foreground=True, diagnostic=False):
+        """Resolve and validate the origin conversation for automatic or diagnostic contact.
+
+        When ``diagnostic=True`` (used when starting an administrator diagnostic),
+        distinct pre-check failures raise specific error codes instead of lumping
+        stale contexts, in-flight foreground turns, and empty role instructions
+        into ``contact_conversation_changed``.
+        """
         from companion_v2.conversation.native_turns import foreground_busy, input_event, latest_input, latest_scope
 
         if check_foreground and foreground_busy(self.runtime, context, at=at):
+            if diagnostic:
+                raise TaskError("contact_foreground_reply_in_flight", "a foreground reply is currently in flight")
             raise TaskError("contact_conversation_changed", "a foreground reply is currently in flight")
         row = self.runtime.read_one("""SELECT f.state AS flow_state, b.* FROM conversation_flows f
             JOIN conversation_batches b ON b.batch_id = f.batch_id WHERE f.route_key = ?
@@ -700,8 +712,26 @@ class ContactSchedule:
         native = latest_scope(self.runtime, context.scope)
         fallback_input = False
         if native is not None and (row is None or native["observed_at"] >= row["created_at"]):
-            if (native["context_key"] != context.key or not self._conversation_ready(native, at)
-                    or not native["role_instruction"].strip()):
+            if native["context_key"] != context.key:
+                if diagnostic:
+                    raise TaskError(
+                        "contact_diagnostic_turn_stale_after_context_change",
+                        "latest private conversation belongs to a previous session, persona, or binding revision",
+                    )
+                raise TaskError("contact_conversation_changed", "automatic opportunity requires the latest settled native input")
+            if not self._conversation_ready(native, at):
+                if diagnostic:
+                    raise TaskError(
+                        "contact_foreground_reply_in_flight",
+                        "the latest private turn is still settling",
+                    )
+                raise TaskError("contact_conversation_changed", "automatic opportunity requires the latest settled native input")
+            if not native["role_instruction"].strip():
+                if diagnostic:
+                    raise TaskError(
+                        "contact_role_instruction_empty",
+                        "the bound role instruction is empty",
+                    )
                 raise TaskError("contact_conversation_changed", "automatic opportunity requires the latest settled native input")
             anchor_turn = native
             if not native["input_observation_id"]:
@@ -729,9 +759,30 @@ class ContactSchedule:
             else:
                 latest = anchor_turn
         else:
-            if (row is None or row["origin_key"] != context.key
-                    or row["flow_state"] != "complete" or row["state"] != "ready"
-                    or not row["role_instruction"].strip()):
+            if row is None:
+                if diagnostic:
+                    raise TaskError("contact_diagnostic_source_required", "a completed private conversation is required")
+                raise TaskError("contact_conversation_changed", "automatic opportunity requires the latest completed conversation")
+            if row["origin_key"] != context.key:
+                if diagnostic:
+                    raise TaskError(
+                        "contact_diagnostic_turn_stale_after_context_change",
+                        "latest private conversation belongs to a previous session, persona, or binding revision",
+                    )
+                raise TaskError("contact_conversation_changed", "automatic opportunity requires the latest completed conversation")
+            if row["flow_state"] != "complete" or row["state"] != "ready":
+                if diagnostic:
+                    raise TaskError(
+                        "contact_foreground_reply_in_flight",
+                        "the latest private conversation is still settling",
+                    )
+                raise TaskError("contact_conversation_changed", "automatic opportunity requires the latest completed conversation")
+            if not row["role_instruction"].strip():
+                if diagnostic:
+                    raise TaskError(
+                        "contact_role_instruction_empty",
+                        "the bound role instruction is empty",
+                    )
                 raise TaskError("contact_conversation_changed", "automatic opportunity requires the latest completed conversation")
             self.messages.authorize(context, at)
             item = self.runtime.read_one("""SELECT * FROM conversation_inputs WHERE batch_id = ? AND withdrawn = 0
@@ -1508,7 +1559,10 @@ class ContactSchedule:
         batch_id = latest["batch_id"] if "batch_id" in keys else latest.get("turn_id")
         if not isinstance(batch_id, str) or not batch_id:
             raise TaskError("contact_diagnostic_source_required", "the latest private conversation has no stable identity")
-        origin, batch, event = self._origin(context, batch_id, at)
+        if getattr(self._origin, "__func__", None) is ContactSchedule._origin:
+            origin, batch, event = self._resolve_origin(context, batch_id, at, diagnostic=True)
+        else:
+            origin, batch, event = self._origin(context, batch_id, at)
         receipt = {"_diagnostic": {"route_id": route_id, "purpose": purpose,
             "batch_id": origin.get("batch_id") or batch_id,
             "event_key": origin.get("event_key") or event.scoped_key,
@@ -1732,7 +1786,12 @@ class ContactSchedule:
         at = at or self.tasks.now()
         row = await asyncio.to_thread(self.latest_conversation, context)
         if row is not None:
-            _origin, batch, event = await asyncio.to_thread(self._origin, context, row["batch_id"], at)
+            if getattr(self._origin, "__func__", None) is ContactSchedule._origin:
+                _origin, batch, event = await asyncio.to_thread(
+                    self._resolve_origin, context, row["batch_id"], at, diagnostic=True,
+                )
+            else:
+                _origin, batch, event = await asyncio.to_thread(self._origin, context, row["batch_id"], at)
             role_instruction = batch["role_instruction"]
         elif not isinstance(role_instruction, str) or not role_instruction.strip():
             raise TaskError("contact_diagnostic_source_required",

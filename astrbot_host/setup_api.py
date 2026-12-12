@@ -129,6 +129,16 @@ PROACTIVE_TEST_SUGGESTIONS = {
     "contact_purpose_paused": "检查所选目的的暂停状态和恢复时间。",
     "contact_quiet_hours": "当前处于静默时段；结束后再运行测试。",
     "contact_diagnostic_source_required": "展开技术详情查看本次没有测试机会的原因。关系表达类使用已完成的私聊窗口和用途设置；事件类需要当前有效事件来源。没有候选时不会调用模型。若是首次使用：请用核心管理员账号私聊 bot，完成一次问答后回到这里重试。",
+    "contact_foreground_reply_in_flight": "这个私聊窗口上一轮回复还没收尾（测试已自动等待 15 秒）。请等 Bot 把上一句彻底回完再点测试；若超过 1 分钟仍提示回复中，回私聊随便发一句短消息，或查看宿主日志是否有卡住的对话轮次。",
+    "contact_diagnostic_turn_stale_after_context_change": "刚执行过 /reset、切换过角色人格或更新了会话绑定，最近一条聊天记录仍属于变更前的旧会话。请先用核心管理员账号给 Bot 发一句普通文字私聊，等 Bot 回复完再回来重测。",
+    "contact_role_instruction_empty": "当前绑定角色的人格提示词还是空的。请先在 AstrBot「人格管理」里填好非空提示词，私聊发一句话让新设定生效后再回来重测。",
+    "contact_conversation_changed": "测试运行期间该私聊窗口收到了新消息，或切换了人格与会话；为防止内容串线，本次测试已安全中止。请等私聊安静下来、测试期间先别发新消息，再重新点一次测试。",
+    "conversation_context_reset": "这个私聊窗口刚执行过重置（/reset），重置前的旧聊天记录不能再用作测试来源。请先用核心管理员账号给 Bot 发一句普通文字私聊，等 Bot 回复完再回来重测。",
+    "native_turn_input_unavailable": "最近一条私聊里没有可用的纯文字内容（比如只发了图片、表情包，或记录已被清理）。请用核心管理员账号补发一句普通文字私聊，等 Bot 回复完再重测。",
+    "native_turn_input_changed": "最近一条私聊消息在读取时已发生变化或撤回。请用核心管理员账号新发一句普通文字私聊，等 Bot 回复完再重测。",
+    "contact_input_changed": "用作测试起点的那条私聊消息已发生变化。请用核心管理员账号新发一句普通文字私聊，等 Bot 回复完再重测。",
+    "contact_input_unavailable": "用作测试起点的私聊消息已不可用（可能刚被撤回或清理）。请用核心管理员账号新发一句普通文字私聊，等 Bot 回复完再重测。",
+    "contact_context_mismatch": "测试来源与当前私聊窗口或核心管理员身份对不上。请先刷新顶部收件人并保存，再用当前核心管理员账号私聊 Bot 发一句话后重测。",
     "contact_weather_unavailable": "检查角色地点与天气观测设置，并确认 Open-Meteo 或已配置的和风凭据可访问；刷新后先在状态页确认出现当前观测。",
     "contact_news_unavailable": "检查当前资讯源的网络抓取结果与条目发布时间；真实测试不会用合成新闻替代。",
     "screen_peek_unavailable": "检查当前私聊已配置的截图设备、识屏开关与窥屏授权。",
@@ -193,6 +203,12 @@ PROACTIVE_TEST_FAILURE_LABELS = {
     "contact_diagnostic_source_required": ("trusted_candidate", "当前用途没有可核验的测试机会"),
     "contact_diagnostic_source_changed": ("trusted_candidate", "诊断来源凭据已变化"),
     "contact_diagnostic_variant_invalid": ("trusted_candidate", "测试来源选择无效"),
+    "contact_foreground_reply_in_flight": ("trusted_candidate", "当前私聊窗口正在回复中，暂时无法启动测试"),
+    "contact_diagnostic_turn_stale_after_context_change": ("trusted_candidate", "当前会话或角色设定已更新，尚无新的私聊记录可作为测试来源"),
+    "contact_role_instruction_empty": ("trusted_candidate", "当前角色的人格设定内容为空"),
+    "conversation_context_reset": ("trusted_candidate", "当前私聊窗口已重置，重置后尚无新的私聊记录"),
+    "native_turn_input_unavailable": ("trusted_candidate", "最近一条私聊记录缺少可用的文字原文"),
+    "native_turn_input_changed": ("trusted_candidate", "最近一条私聊原文已变化或不可校验"),
     "contact_conversation_changed": ("trusted_candidate", "诊断来源会话在测试期间发生变化"),
     "contact_input_changed": ("trusted_candidate", "诊断来源原文已变化"),
     "contact_input_unavailable": ("trusted_candidate", "诊断来源原文不可用"),
@@ -291,6 +307,12 @@ PROACTIVE_TEST_STAGE_BY_CODE = {
     "contact_diagnostic_source_required": "trusted_candidate",
     "contact_diagnostic_source_changed": "trusted_candidate",
     "contact_diagnostic_variant_invalid": "trusted_candidate",
+    "contact_foreground_reply_in_flight": "trusted_candidate",
+    "contact_diagnostic_turn_stale_after_context_change": "trusted_candidate",
+    "contact_role_instruction_empty": "trusted_candidate",
+    "conversation_context_reset": "trusted_candidate",
+    "native_turn_input_unavailable": "trusted_candidate",
+    "native_turn_input_changed": "trusted_candidate",
     "contact_conversation_changed": "trusted_candidate",
     "contact_input_changed": "trusted_candidate",
     "contact_input_unavailable": "trusted_candidate",
@@ -313,6 +335,11 @@ PROACTIVE_TEST_STAGE_BY_CODE = {
     "delivery_result_unknown": "delivery",
     "delivery_failed": "delivery",
 }
+
+
+_TRANSIENT_DIAGNOSTIC_ORIGIN_CODES = frozenset({"contact_foreground_reply_in_flight"})
+_DIAGNOSTIC_FOREGROUND_RETRY_ATTEMPTS = 15
+_DIAGNOSTIC_FOREGROUND_RETRY_DELAY_SECONDS = 1.0
 
 
 # A model choice is saved even when the shared installation cannot be created
@@ -2924,16 +2951,30 @@ class SetupWebAPI:
                         if reality is None:
                             raise TaskError("reality_location_unavailable",
                                             "the Reality mobile location service is not active")
-                        _row, _batch, _event, receipt = schedule.diagnostic_receipt(
-                            context, purpose, "reality_location_event", now)
+                        _row, _batch, _event, receipt = await self._retry_diagnostic_foreground(
+                            session,
+                            purpose=purpose,
+                            variant=variant,
+                            fetch=lambda current_now: asyncio.to_thread(
+                                schedule.diagnostic_receipt, context, purpose, "reality_location_event", current_now
+                            ),
+                        )
                         candidate = await reality.v2_api().mobile_location_diagnostic_candidate(
                             context.scope.native_scope_id, test_id=attempt_id, diagnostic_origin=receipt)
                         if not candidate.get("accepted"):
                             code = candidate.get("reason") or "contact_diagnostic_source_required"
                             raise TaskError(code, "the current authorized mobile location is unavailable")
                     else:
-                        candidate = (await producer(context, purpose, at=now, test_id=attempt_id, variant=variant)
-                                     if variant is not None else await producer(context, purpose, at=now, test_id=attempt_id))
+                        candidate = await self._retry_diagnostic_foreground(
+                            session,
+                            purpose=purpose,
+                            variant=variant,
+                            fetch=lambda current_now: (
+                                producer(context, purpose, at=current_now, test_id=attempt_id, variant=variant)
+                                if variant is not None
+                                else producer(context, purpose, at=current_now, test_id=attempt_id)
+                            ),
+                        )
                 except DiagnosticSourceError as error:
                     stages = [{"stage": name, "state": "passed"} for name in
                         ("authorization", "binding", "runtime", "settings", "purpose")]
@@ -3127,6 +3168,26 @@ class SetupWebAPI:
                     data.get("purpose") if "data" in locals() and isinstance(data, dict) else None,
                     None, "execution", "proactive_test_failed", f"{type(error).__name__}: {error}")))
 
+    async def _retry_diagnostic_foreground(self, session, *, purpose, variant, fetch):
+        """Wait briefly for a transient in-flight private reply to settle before failing."""
+        attempts = max(1, int(_DIAGNOSTIC_FOREGROUND_RETRY_ATTEMPTS))
+        for attempt_no in range(attempts):
+            current_now = session.application.now()
+            try:
+                return await fetch(current_now)
+            except TaskError as error:
+                if error.code not in _TRANSIENT_DIAGNOSTIC_ORIGIN_CODES or attempt_no == attempts - 1:
+                    raise
+                active_session = self.controller.session
+                if active_session is None or active_session.application.state != "running":
+                    raise
+                if attempt_no % 5 == 0:
+                    logger.info(
+                        "[CompanionV2] 主动诊断等待当前私聊轮次完成 purpose=%s variant=%s attempt=%s/%s",
+                        purpose, variant or "-", attempt_no + 1, attempts,
+                    )
+                await asyncio.sleep(_DIAGNOSTIC_FOREGROUND_RETRY_DELAY_SECONDS)
+
     @staticmethod
     def _diagnostic_delivery_targets(session, context, task_id):
         getter = getattr(session.application.proactive, "_delivery_rows", None)
@@ -3271,10 +3332,10 @@ class SetupWebAPI:
             try:
                 # The guide asks the administrator to send one private message
                 # immediately before this test.  The new turn can still be
-                # completing when the button is pressed; _origin then correctly
-                # reports contact_conversation_changed.  That is a transient
-                # race, not an unusable test opportunity: wait briefly for the
-                # current turn to settle and retry the same real producer.
+                # completing when the button is pressed; diagnostic origin
+                # resolution then reports contact_foreground_reply_in_flight.
+                # That is a transient race, not an unusable test opportunity:
+                # wait briefly for the current turn to settle and retry.
                 candidate = None
                 for attempt_no in range(30):
                     now = self.controller.now()
@@ -3288,7 +3349,7 @@ class SetupWebAPI:
                             candidate = await synthetic(context, "chat", at=now, test_id=attempt_id,
                                                         role_instruction=instruction)
                             break
-                        if error.code != "contact_conversation_changed" or attempt_no == 29:
+                        if error.code not in _TRANSIENT_DIAGNOSTIC_ORIGIN_CODES or attempt_no == 29:
                             raise
                         if attempt_no % 5 == 0:
                             logger.info(
