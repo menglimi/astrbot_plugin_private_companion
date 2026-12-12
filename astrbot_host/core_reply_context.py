@@ -708,7 +708,9 @@ def _input_received_at(native_input, fallback):
 def build_core_reply_prompt(application, context, native_input, *, at, keyword_materials=(), health_material=None,
                             external_memory=None, private_group_context="", group_trigger=None,
                             official_knowledge_hits=None, include_official_knowledge=None,
-                            laya_decision=None, prewarm=None):
+                            laya_decision=None, prewarm=None,
+                            style_query_vector=None, style_vector_index=None,
+                            style_laya_selected_ids=None):
     """Build optional background independently; no failed section blocks reply."""
     is_group_scope = getattr(getattr(context, "scope", None), "kind", None) is ScopeKind.GROUP
     blocks, stable_blocks, context_blocks, sections, expression_signal_ids = [], [], [], [], []
@@ -1531,6 +1533,7 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
         optional("role_state", role_state)
 
     def expression_style():
+        from companion_v2.conversation.style_context import select_semantic_style_contributions
         from companion_v2.expression.configuration import read_settings
         from .core_reply_decision import extract_style_laya_decision
 
@@ -1540,21 +1543,56 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
         policy = read_settings(application.runtime, context)
         snapshot = owner.capture(context, at, policy=policy)
         style_decision = extract_style_laya_decision(laya_decision)
+        policy_limit = getattr(policy, "rules_per_turn", None)
+        snap_limit = snapshot.get("rules_per_turn") if isinstance(snapshot, Mapping) else None
+        limits = [value for value in (snap_limit, policy_limit) if type(value) is int and value >= 1]
+        rule_limit = min(limits) if limits else None
+
+        # Semantic vector recall path (0 extra API calls via shared query embedding cache).
+        semantic_owner = getattr(getattr(application, "tools", None), "semantic", None)
+        active_index = style_vector_index or getattr(semantic_owner, "style_index", None)
+        owner_key = digest(owner.catalog.role_owner(context))
+        if active_index is not None and active_index.has_index(owner_key):
+            query_vec = style_query_vector
+            if query_vec is None and semantic_owner is not None and callable(
+                getattr(semantic_owner, "peek_style_query_vector", None)
+            ):
+                query_text = str(getattr(native_input, "text", "") or "").strip()
+                query_vec = semantic_owner.peek_style_query_vector(
+                    context, query_text, owner_key=owner_key
+                )
+            if query_vec is not None:
+                with validation_batch(runtime, at):
+                    pool = owner.contributions(snapshot, context, at, policy=policy, candidate_pool=True)
+                    usage_map = owner.usage_map_for(context)
+                decay_hours = getattr(policy, "rotation_decay_hours", None)
+                narrowed, selected_ids = select_semantic_style_contributions(
+                    pool,
+                    owner_key=owner_key,
+                    vector_index=active_index,
+                    query_vector=query_vec,
+                    usage_map=usage_map,
+                    at=at,
+                    decay_hours=decay_hours,
+                    max_rules=rule_limit or 2,
+                    style_decision=style_decision,
+                    laya_selected_ids=style_laya_selected_ids,
+                )
+                if selected_ids:
+                    expression_signal_ids.extend(selected_ids)
+                return _material_section("表达习惯参考", EXPRESSION_STYLE_INSTRUCTION, narrowed)
+
         if style_decision is not None:
             with validation_batch(runtime, at):
                 pool = owner.contributions(snapshot, context, at, policy=policy, candidate_pool=True)
-            policy_limit = getattr(policy, "rules_per_turn", None)
-            snap_limit = snapshot.get("rules_per_turn") if isinstance(snapshot, Mapping) else None
-            limits = [value for value in (snap_limit, policy_limit) if type(value) is int and value >= 1]
-            rule_limit = min(limits) if limits else None
             narrowed, selected_ids = _narrow_expression_style_contributions(
                 pool, style_decision, max_rules=rule_limit,
             )
             if selected_ids:
                 expression_signal_ids.extend(selected_ids)
             return _material_section("表达习惯参考", EXPRESSION_STYLE_INSTRUCTION, narrowed)
-        # Fallback when Laya reply_intent/reply_style is unavailable: pin the
-        # rotation's first ``rules_per_turn`` rules and record exactly those IDs.
+        # Fallback when semantic vector index and Laya reply_intent/reply_style are unavailable:
+        # pin the rotation's first ``rules_per_turn`` rules and record exactly those IDs.
         with validation_batch(runtime, at):
             return _material_section("表达习惯参考", EXPRESSION_STYLE_INSTRUCTION,
                 owner.contributions(snapshot, context, at, policy=policy,
@@ -1625,6 +1663,45 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
     )
 
 
+async def prepare_live_style_recall(application, context, native_input, *, timeout_seconds: float = 3.0):
+    """Lazily build the role's style vector index and resolve the turn query vector (fail-open).
+
+    Reuses ``shared_query_embedding_cache`` so turns whose query text was already
+    embedded by memory/reaction retrieval make zero extra embedding API calls.
+    """
+    semantic = getattr(getattr(application, "tools", None), "semantic", None)
+    style_ctx = getattr(getattr(application, "messages", None), "expression_style_context", None)
+    if semantic is None or style_ctx is None:
+        return None
+    prepare_fn = getattr(semantic, "prepare_style_recall", None)
+    store = getattr(semantic, "store", None)
+    if not callable(prepare_fn) or store is None:
+        return None
+    try:
+        cfg = store.settings()
+        if not isinstance(cfg, Mapping) or not cfg.get("enabled"):
+            return None
+        adopted_rules = await asyncio.to_thread(style_ctx.adopted_rule_descriptors, context)
+        if not adopted_rules:
+            return None
+        owner_key = digest(style_ctx.catalog.role_owner(context))
+        query_text = str(getattr(native_input, "text", "") or "").strip()
+        raw_timeout = cfg.get("timeout_seconds", timeout_seconds)
+        budget = min(
+            float(timeout_seconds),
+            float(raw_timeout) if isinstance(raw_timeout, (int, float)) and raw_timeout > 0 else float(timeout_seconds),
+        )
+        return await asyncio.wait_for(
+            prepare_fn(context, adopted_rules, owner_key=owner_key, query_text=query_text),
+            timeout=max(0.2, budget),
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception as error:
+        logger.debug("[CompanionV2] 表达习惯向量索引准备降级 error_type=%s", type(error).__name__)
+        return None
+
+
 async def build_core_reply_prompt_async(
     application,
     context,
@@ -1641,6 +1718,9 @@ async def build_core_reply_prompt_async(
     laya_decision=None,
     prefetch_readers: Mapping[str, Any] | None = None,
     prewarm=None,
+    style_query_vector=None,
+    style_vector_index=None,
+    style_laya_selected_ids=None,
 ):
     """Async entry point offloading read-only SQLite prefetch and prompt build off the event loop.
 
@@ -1669,4 +1749,7 @@ async def build_core_reply_prompt_async(
         include_official_knowledge=include_official_knowledge,
         laya_decision=laya_decision,
         prewarm=prewarm,
+        style_query_vector=style_query_vector,
+        style_vector_index=style_vector_index,
+        style_laya_selected_ids=style_laya_selected_ids,
     )
