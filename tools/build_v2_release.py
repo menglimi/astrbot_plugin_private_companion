@@ -14,7 +14,7 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 CORE_ID = "astrbot_plugin_private_companion"
-VERSION = "7.6.0"
+VERSION = "7.6.1"
 RELEASE_SCHEMA = "companion.v2.release.v2"
 MARKET_MAX_BYTES = 16 * 1024 * 1024
 NATIVE_EXTENSION_FILES = {
@@ -55,6 +55,7 @@ NATIVE_EXTENSION_FILES = {
              "astrbot_host/native_extensions/live/vendor/soullink_emotion_engine/chunk-WF7NFOHV.mjs",
              "astrbot_host/native_extensions/live/vendor/soullink_emotion_engine/LICENSE"),
 }
+PROVIDER_INTEGRATION = f"{len(NATIVE_EXTENSION_FILES)} native internal extensions are bundled and owned by one plugin"
 NATIVE_ASSEMBLY_FILES = ("astrbot_host/native_extensions/__init__.py",
                          "astrbot_host/native_extensions/builtins.py",
                          "astrbot_host/native_extensions/settings.py",
@@ -405,7 +406,7 @@ def build(output, core_only=False):
         manifest = {"schema": RELEASE_SCHEMA, "product": "我会永远陪着你", "version": VERSION,
                     "astrbot_version": packages[0]["astrbot_version"],
                     "data_policy": "隔离运行数据；仅在用户确认后读取旧版来源并写入新数据根",
-                    "provider_integration": "Seven native internal extensions are bundled and owned by one plugin",
+                    "provider_integration": PROVIDER_INTEGRATION,
                     "native_extensions": sorted(NATIVE_EXTENSION_FILES),
                     "external_plugin_dependencies": [],
                     "packages": packages}

@@ -16,10 +16,10 @@ import zipfile
 
 if __package__:
     from .build_v2_release import (CORE_ID, NATIVE_CAPABILITY_BASELINE, NATIVE_EXTENSION_FILES,
-        RELEASE_SCHEMA, VERSION, native_artifact_hashes, verify_native_baseline, verify_runtime_sources)
+        PROVIDER_INTEGRATION, RELEASE_SCHEMA, VERSION, native_artifact_hashes, verify_native_baseline, verify_runtime_sources)
 else:
     from build_v2_release import (CORE_ID, NATIVE_CAPABILITY_BASELINE, NATIVE_EXTENSION_FILES,
-        RELEASE_SCHEMA, VERSION, native_artifact_hashes, verify_native_baseline, verify_runtime_sources)
+        PROVIDER_INTEGRATION, RELEASE_SCHEMA, VERSION, native_artifact_hashes, verify_native_baseline, verify_runtime_sources)
 
 MIGRATION_ACCEPTANCE_MODULES = (
     "tests.test_storage_runtime",
@@ -209,13 +209,13 @@ def verify(release, destination):
         raise ValueError("not a current self-contained V2 release manifest")
     if (manifest.get("product") != "我会永远陪着你"
             or manifest.get("data_policy") != "隔离运行数据；仅在用户确认后读取旧版来源并写入新数据根"
-            or manifest.get("provider_integration") != "Seven native internal extensions are bundled and owned by one plugin"):
+            or manifest.get("provider_integration") != PROVIDER_INTEGRATION):
         raise ValueError("release product identity or data policy is stale")
     packages = manifest.get("packages", [])
     if len(packages) != 1 or packages[0].get("plugin_id") != CORE_ID:
         raise ValueError("a V2 release must contain exactly one installable V2 plugin")
     if manifest.get("native_extensions") != sorted(NATIVE_EXTENSION_FILES) or manifest.get("external_plugin_dependencies") != []:
-        raise ValueError("release must bundle seven internal extensions without companion plugin dependencies")
+        raise ValueError("release must bundle all native extensions without companion plugin dependencies")
     reports = []
     runtime_contract = None
     for package in packages:
