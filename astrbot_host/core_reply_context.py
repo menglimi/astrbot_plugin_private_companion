@@ -708,7 +708,7 @@ def _input_received_at(native_input, fallback):
 def build_core_reply_prompt(application, context, native_input, *, at, keyword_materials=(), health_material=None,
                             external_memory=None, private_group_context="", group_trigger=None,
                             official_knowledge_hits=None, include_official_knowledge=None,
-                            laya_decision=None, prewarm=None):
+                            laya_decision=None, prewarm=None, focus_stream_entries=None):
     """Build optional background independently; no failed section blocks reply."""
     is_group_scope = getattr(getattr(context, "scope", None), "kind", None) is ScopeKind.GROUP
     blocks, stable_blocks, context_blocks, sections, expression_signal_ids = [], [], [], [], []
@@ -1561,6 +1561,55 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                                     on_injection=expression_signal_ids.extend))
 
     optional("expression_style", expression_style)
+
+    def focus_stream_section():
+        from companion_v2.conversation.awareness_context import FOCUS_STREAM_INSTRUCTION
+        from companion_v2.role_work.awareness.focus_stream import (
+            FOCUS_STREAM_MAX_PROMPT_CHARS,
+            FocusStreamStore,
+            render_focus_stream_json,
+        )
+
+        owner = getattr(messages, "cross_window_context", None)
+        if focus_stream_entries is not None:
+            rendered = render_focus_stream_json(
+                context,
+                focus_stream_entries,
+                at=at,
+                max_chars=FOCUS_STREAM_MAX_PROMPT_CHARS,
+            )
+            if not rendered:
+                return ""
+            material = ContextContribution(
+                "focus-consciousness-stream",
+                "role.awareness",
+                "focus_consciousness_stream",
+                ContributionState.READY,
+                rendered,
+            )
+            return _material_section("近期意识流", FOCUS_STREAM_INSTRUCTION, (material,))
+        if owner is not None and callable(getattr(owner, "focus_stream_contribution", None)):
+            material = owner.focus_stream_contribution(context, at)
+            if material is not None:
+                return _material_section("近期意识流", FOCUS_STREAM_INSTRUCTION, (material,))
+        if runtime is not None:
+            payload = FocusStreamStore(runtime).project(
+                context,
+                at=at,
+                max_chars=FOCUS_STREAM_MAX_PROMPT_CHARS,
+            )
+            if payload:
+                material = ContextContribution(
+                    "focus-consciousness-stream",
+                    "role.awareness",
+                    "focus_consciousness_stream",
+                    ContributionState.READY,
+                    json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False),
+                )
+                return _material_section("近期意识流", FOCUS_STREAM_INSTRUCTION, (material,))
+        return ""
+
+    optional("focus_stream", focus_stream_section)
     # 关键词材料：用户这轮问到余额这类需要现查的信息时，由调用方在异步阶段取好再传进来。
     # 这里只负责渲染，不发起请求——上下文构建是同步的，取数放在外面才不会阻塞事件循环。
     if keyword_materials:
@@ -1641,6 +1690,7 @@ async def build_core_reply_prompt_async(
     laya_decision=None,
     prefetch_readers: Mapping[str, Any] | None = None,
     prewarm=None,
+    focus_stream_entries=None,
 ):
     """Async entry point offloading read-only SQLite prefetch and prompt build off the event loop.
 
@@ -1669,4 +1719,5 @@ async def build_core_reply_prompt_async(
         include_official_knowledge=include_official_knowledge,
         laya_decision=laya_decision,
         prewarm=prewarm,
+        focus_stream_entries=focus_stream_entries,
     )

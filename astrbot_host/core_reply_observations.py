@@ -496,6 +496,27 @@ class CoreReplyObservations:
                               and not prepared.get("_life_lease_applied"))
         if should_apply_lease:
             prepared["_life_lease_applied"] = True
+        focus_meta = False
+        if state == "send_returned" and isinstance(text, str) and text.strip():
+            if not prepared.get("_focus_moment_recorded"):
+                prepared["_focus_moment_recorded"] = True
+                turn_bundle = prepared.get("laya_turn_bundle") or prepared.get("turn_intent_bundle")
+                mood = ""
+                if isinstance(state_delta, dict) and isinstance(state_delta.get("mood"), str):
+                    mood = state_delta["mood"].strip()
+                if not mood and turn_bundle is not None:
+                    affect = str(getattr(turn_bundle, "user_affect", "") or "").strip()
+                    if affect and affect.lower() != "neutral":
+                        mood = affect
+                hook = ""
+                if isinstance(life_lease, dict) and isinstance(life_lease.get("activity"), str):
+                    hook = life_lease["activity"].strip()
+                focus_meta = {
+                    "summary": " ".join(text.split()).strip()[:80],
+                    "active_mood": mood[:24],
+                    "unresolved_hook": hook[:80],
+                    "visibility": "private_pair" if context.scope.kind is ScopeKind.PRIVATE else "group_public",
+                }
         trailing_meta_active = (
             prepared.get("trailing_meta_enabled")
             if type(prepared.get("trailing_meta_enabled")) is bool
@@ -506,8 +527,16 @@ class CoreReplyObservations:
             self.session.authorize(context)
             if should_finalize_feedback:
                 self._apply_deferred_feedback_sync(prepared)
-            reference = self.owner.capture_output(context, turn_id=prepared["turn_id"], event_id=prepared["event_id"],
-                                                  text=text, at=at, state=state)
+            try:
+                reference = self.owner.capture_output(
+                    context, turn_id=prepared["turn_id"], event_id=prepared["event_id"],
+                    text=text, at=at, state=state, focus_meta=focus_meta,
+                )
+            except TypeError:
+                reference = self.owner.capture_output(
+                    context, turn_id=prepared["turn_id"], event_id=prepared["event_id"],
+                    text=text, at=at, state=state,
+                )
             if should_apply_lease:
                 try:
                     from companion_v2.role_work.state.continuity import apply_life_lease
