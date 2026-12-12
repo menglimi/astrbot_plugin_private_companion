@@ -881,6 +881,46 @@ class PersonaSoulProfileStore:
         found = self.get_with_revision(owner_key)
         return found[0] if found is not None else None
 
+    def resolve_stored(
+        self,
+        owner_key: str,
+        *,
+        role_id: str = "",
+        observed_at: datetime | None = None,
+        allow_write: bool = True,
+    ) -> PersonaSoulProfile | None:
+        """Return the effective stored profile, upgrading legacy polluted heuristic rows.
+
+        Callers without ``role_instruction`` (e.g. balance events) must still pass
+        through ``_is_legacy_polluted_heuristic`` so old keyword-polluted rows
+        (such as adult personas misclassified as ``campus`` / ``饭卡``) never leak.
+        Never promotes a read-only SQLite snapshot to a write transaction.
+        """
+        stored = self.get(owner_key)
+        if stored is None:
+            return None
+        if stored.manual_override_lock or stored.source != "heuristic":
+            return stored
+        effective_role_id = role_id or stored.role_id
+        compiled_card = self._lookup_compiled_card(
+            owner_key,
+            stored.persona_hash,
+            role_id=effective_role_id,
+        )
+        if compiled_card is None and not _is_legacy_polluted_heuristic(stored):
+            return stored
+        upgraded = extract_soul_profile_heuristic(
+            "",
+            role_id=effective_role_id,
+            observed_at=observed_at,
+            compiled_card=compiled_card,
+        )
+        if stored.persona_hash:
+            upgraded = replace(upgraded, persona_hash=stored.persona_hash)
+        if allow_write and not self._in_read_snapshot():
+            return self.save(owner_key, upgraded)
+        return upgraded
+
     def _lookup_compiled_card(
         self,
         owner_key: str,

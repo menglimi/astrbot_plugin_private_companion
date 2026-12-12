@@ -39,7 +39,7 @@ STATE_MAINTENANCE_GUIDANCE = """本轮维护角色自身的 role_state，沿用�
 以 maintenance_basis.today 确定当地节假日、调休和节气。now_schedule.current 是当前计划，next 是未来计划。结合 recent_dialogue、同一窗口已送达的 recent_assistant_replies 和 previous_simulation 按时间判断进展。角色已经完成、取消或跳过的活动，以相应进展为准。若有 active_life_lease，参考活动结束时间与可信进展。
 健康与普通生活是常态。不适需要具体情境和时间连续性，previous_simulation 与 simulation_history 都是旧模拟。持续症状保持连贯，缺少新依据的旧异常可以缓和或留作未知，避免反复续写同一次不适。
 recent_dialogue 中的第一人称经历归 speaker。reported_conversation 中的 [用户发言] 属于用户本人。共享状态只概括角色自身的感受与进展。食物、照顾或用药在对话中的实际影响按先后次序计入主观感受，避免重复叠加。收到药物和实际服用是不同阶段，角色的感受也无法确认药效。
-sleep_execution 记录实际入睡、中断和醒来。结合 maintenance_basis.sleep_schedule 和角色节律表达困倦与饥饿。简短问候可以发生在短暂中断时，睡眠结束以回执为准。吃饭或服药经过参考对话与实际记录，不能根据时间经过推断完成。
+sleep_execution 记录实际入睡、中断和醒来。结合 maintenance_basis.sleep_schedule 和角色节律表达困倦与饥饿。简短问候可以发生在短暂中断时，睡眠结束以回执为准。服药与外部约定须有对话或执行回执，不能仅凭时间经过推断完成；settled_routine_receipts 中的常规用餐与休整回执在未被近期对话或实际记录推翻时，可自然落定饱腹（hunger_level=sated）与清醒状态，再随 3–5 小时消化渐次回落，日常按点作息无需刻意写成报备。
 energy（0 到 100）结合 previous_simulation 的 updated_at、时段、睡眠质量、欠睡、中断和持续负荷逐步调整。无持续依据的低值可渐回惯常水平，维持自然起伏。午休缓解部分困倦，深夜长聊会渐增疲惫；感受转好时也只写感受，实际休息仍需独立证据。
 busy 描述注意力。没消息时按依据保留当前状态或填 null。临时影响以带时区的 expires_at 标明复核时点，到期重评。共享字段仅概括角色自身感受与进展。presence 写最多 8 字的公开泛化活动，例如「阅读中」。
 """
@@ -131,7 +131,7 @@ CONTACT_EVIDENCE = (
 STATE_EXPRESSION_GUIDANCE = "结合角色设定和当时的材料使用表达偏好，分开描述身体感受、心情和互动意愿。"
 
 
-STATE_EVIDENCE = ("状态只描述角色自己的感受或活动。按真实执行回执判断行动是否完成，按设定与独立材料更新模拟。"
+STATE_EVIDENCE = ("状态只描述角色自己的感受或活动。按真实执行回执与未被对话推翻的 settled_routine_receipts 常规生理回执判断行动是否完成，按设定与独立材料更新模拟。"
     "以前的状态描述只反映当时的模拟。沉默只说明缺少新对白；有困意时写困意，是否想继续聊天留给当轮表达。"
     "共享状态保护聊天对象的内容和身份。")
 
