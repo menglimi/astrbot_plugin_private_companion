@@ -1066,11 +1066,23 @@ class ProactiveContacts:
             adapt_aux_llm_timeout,
             build_live_aux_fence,
             prefer_fast_non_thinking_providers,
+            resolve_aux_reasoning_policy,
         )
         task_prompt = "按要求只输出紧凑 JSON 对象，不添加多余解释。"
         config_token = digest([selected_kind, provider_id, stage, task_prompt])
         live_fence = build_live_aux_fence(runtime=self.runtime, tasks=self.tasks)
-        ordered = prefer_fast_non_thinking_providers(providers, primary_model=model_override)
+        effective_reasoning_policy = resolve_aux_reasoning_policy(
+            router,
+            job.context,
+            selected_kind,
+            selected_provider_id=provider_id,
+            at=at,
+        )
+        ordered = prefer_fast_non_thinking_providers(
+            providers,
+            primary_model=model_override,
+            reasoning_policy=effective_reasoning_policy,
+        )
         for provider, cand_model in ordered:
             budget = max(1, min(int(max_output_tokens), int(getattr(provider, "maximum_output_tokens", max_output_tokens))))
             effective_override = cand_model if cand_model != getattr(provider, "model", "") else ""
@@ -1082,6 +1094,7 @@ class ProactiveContacts:
                 model_override=effective_override,
                 provider_capabilities=getattr(provider, "capabilities", ()),
                 before_dispatch=live_fence,
+                reasoning_policy=effective_reasoning_policy,
             )
             effective_timeout = adapt_aux_llm_timeout(
                 timeout_seconds,

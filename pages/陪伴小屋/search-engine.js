@@ -1052,6 +1052,9 @@
     if (path === "model.streaming") {
       return { group: "conversation.presentation", field: "streaming" };
     }
+    if (path === "model.background_reasoning_policy") {
+      return { group: "models.surface", field: "background_reasoning_policy" };
+    }
     if (section === "segmentation") {
       return { group: "conversation.presentation", field };
     }
@@ -1123,6 +1126,12 @@
         return {
           next: "manage", tab: "models", modelsTab: "fn", root: "#modelWorkspace",
           selector: '[data-model-open="conversation.reply"], .model-rrow, .model-tabs',
+        };
+      }
+      if (field === "background_reasoning_policy") {
+        return {
+          next: "manage", tab: "models", modelsTab: "fn", modelsSub: "cfg", root: "#modelWorkspace",
+          selector: '[data-reasoning-policy-card], [data-global-default-field="background_reasoning_policy"]',
         };
       }
       return {
@@ -1556,6 +1565,25 @@
         location: { next: "manage", tab: "models", modelsTab: "image", root: "#modelWorkspace", selector: "[data-img-config-field], [data-img-route-card], #modelWorkspace" },
       },
       /* Eager static manifest for page surfaces so cold-start search never misses entries */
+      {
+        group: "models.surface",
+        groupTitle: "模型与连接 · 功能模型",
+        section: "reasoning",
+        sectionTitle: "后台任务思考强度",
+        field: "background_reasoning_policy",
+        label: "后台任务思考强度（跟随提供商 / 智能省流 / 低思考 / 关闭）",
+        help: "控制后台结构化任务的思考强度：默认跟随 AstrBot 模型提供商页配置，也可按需切为智能省流、低思考或尽量关闭思考。",
+        aliases: [
+          "思考强度", "后台思考", "后台任务思考强度", "后台思考强度", "推理强度",
+          "reasoning", "reasoning_policy", "background_reasoning_policy",
+          "跟随模型提供商", "智能省流", "低思考省流", "关闭思考",
+        ],
+        location: {
+          next: "manage", tab: "models", modelsTab: "fn", modelsSub: "cfg",
+          root: "#modelWorkspace",
+          selector: '[data-reasoning-policy-card], [data-global-default-field="background_reasoning_policy"]',
+        },
+      },
       {
         group: "models.surface",
         groupTitle: "模型与连接 · 功能模型",
@@ -2432,6 +2460,11 @@
      *    under host.workspace with identical field keys to avoid duplicate top rows). */
     const PLUGIN_CONFIG_EXTRA_ALIASES = {
       "trim_historical_reasoning": ["清理历史思考", "思考过程剥离", "reasoning", "reasoning_content", "省 Token"],
+      "model.background_reasoning_policy": [
+        "思考强度", "后台思考", "后台任务思考强度", "后台思考强度", "推理强度",
+        "reasoning", "reasoning_policy", "background_reasoning_policy",
+        "跟随模型提供商", "智能省流", "低思考省流", "关闭思考",
+      ],
       "model.fallback_provider_ids": ["多备选模型链", "备选模型列表", "全局多备用模型", "fallback_provider_ids"],
       "voice_reply.fallback_provider_ids": ["多TTS故障转移", "TTS故障转移", "语音备用链", "语音失败备用", "TTS容灾", "备用语音切换"],
       "voice_reply.ja_fallback_provider_ids": ["日语TTS故障转移", "日语语音备用链", "日语多TTS容灾", "日语语音失败备用"],

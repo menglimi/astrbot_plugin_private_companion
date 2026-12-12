@@ -493,6 +493,13 @@ def _configured_temperature(model_cfg):
     return value if 0.0 <= value <= 2.0 else None
 
 
+def _configured_background_reasoning_policy(model_cfg):
+    """插件级后台任务思考强度；默认 inherit，完全尊重 AstrBot 模型提供商页配置。"""
+    from .model_settings import normalize_background_reasoning_policy
+
+    return normalize_background_reasoning_policy(model_cfg.get("background_reasoning_policy"))
+
+
 def read_global_model_defaults(controller):
     """Read the plugin-wide primary and ordered backup providers."""
     from .model_settings import configured_fallback_ids
@@ -532,6 +539,7 @@ def read_global_model_defaults(controller):
         "effective_fallback_provider_ids": list(effective_backups),
         "conversation_temperature": _configured_temperature(model_cfg),
         "background_temperature_locked": model_cfg.get("background_temperature_locked", False) is True,
+        "background_reasoning_policy": _configured_background_reasoning_policy(model_cfg),
         "editable": editable,
     }
 
@@ -646,6 +654,15 @@ async def save_global_model_defaults(controller, data, *, allowed_provider_ids=N
         if type(raw_locked) is not bool:
             raise TaskError("model_defaults_invalid", "background temperature switch must be a boolean")
         locked = raw_locked
+    raw_reasoning_policy = data.get("background_reasoning_policy", sentinel)
+    reasoning_policy = sentinel
+    if raw_reasoning_policy is not sentinel:
+        from .model_settings import normalize_background_reasoning_policy
+
+        try:
+            reasoning_policy = normalize_background_reasoning_policy(raw_reasoning_policy, strict=True)
+        except ValueError as error:
+            raise TaskError("model_defaults_invalid", str(error)) from error
     config = getattr(base, "config", None)
     save = getattr(base, "save_plugin_config", None)
     if not isinstance(config, dict) or not callable(save):
@@ -669,6 +686,8 @@ async def save_global_model_defaults(controller, data, *, allowed_provider_ids=N
         model_settings["conversation_temperature"] = temperature
     if locked is not sentinel:
         model_settings["background_temperature_locked"] = locked
+    if reasoning_policy is not sentinel:
+        model_settings["background_reasoning_policy"] = reasoning_policy
     profiles = model_settings.get("additional_providers")
     if provider_id and type(profiles) is list:
         model_settings["additional_providers"] = [
@@ -1498,7 +1517,8 @@ class ModelWebAPI:
         try:
             data = _document_optional(await request.body(), {"provider_id"},
                 optional=("fallback_provider_id", "fallback_provider_ids",
-                          "conversation_temperature", "background_temperature_locked"), limit=32768)
+                          "conversation_temperature", "background_temperature_locked",
+                          "background_reasoning_policy"), limit=32768)
             async with self.controller._control_lock:
                 _session, _operator, _manager, status = self._authorized(include_status=True)
                 allowed_ids = {item["id"] for item in status.get("providers", [])

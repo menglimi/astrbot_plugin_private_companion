@@ -12551,7 +12551,7 @@ body.reduce-motion .home-agenda-card.is-entering :is(.home-agenda-progress,.home
 :root:not([data-motion="low"]) body.reduce-motion .model-collapse-shell,:root:not([data-motion="low"]) body.reduce-motion .model-rgroup-body,:root:not([data-motion="low"]) body.reduce-motion .model-adv-shell,
 :root:not([data-motion="low"]) body.reduce-motion .model-tres,:root:not([data-motion="low"]) body.reduce-motion .model-queue,:root:not([data-motion="low"]) body.reduce-motion .model-sc.is-flash{transition:none!important;transition-delay:0s!important;animation:none!important}
 @media(prefers-reduced-motion:reduce){
-  .model-sp,.model-drawer,.model-drawer.on,.model-mask,.model-mask.on,.model-dock,.model-dock.is-open,.model-collapse-shell,.is-open>.model-collapse-shell,.model-collapse-shell.is-open,.model-rgroup-body,.model-rgroup.is-collapsed .model-rgroup-body,.model-adv-shell,.model-adv.is-open>.model-adv-shell,.model-adv[open]>.model-adv-shell,.model-tres,.model-queue,.model-sc.is-flash,:root[data-motion] .model-drawer,:root[data-motion] .model-drawer.on,:root[data-motion] .model-mask,:root[data-motion] .model-mask.on,:root[data-motion] .model-dock,:root[data-motion] .model-dock.is-open,:root[data-motion] .model-collapse-shell,:root[data-motion] .model-rgroup-body,:root[data-motion] .model-adv-shell,.model-bar i,.model-pill.m,.model-tabs button,.model-laya-master,.model-laya-option,.model-vtabs button,.model-quick-toggle,.model-quick-toggle-state,.model-quick-chev,.model-mlgd-toggle,.model-mlgd-chev,.model-rgroup,.model-rgroup-head,.model-rgroup-chev,.model-rrow,.model-rrow-edit,.model-inh-btn,.model-adv-sum,.model-adv-chev,.model-exp-chev,.model-seg button,.model-filters button,.model-switches button{transition:none!important;transition-delay:0s!important;animation:none!important}
+  .model-sp,.model-drawer,.model-drawer.on,.model-mask,.model-mask.on,.model-dock,.model-dock.is-open,.model-collapse-shell,.is-open>.model-collapse-shell,.model-collapse-shell.is-open,.model-rgroup-body,.model-rgroup.is-collapsed .model-rgroup-body,.model-adv-shell,.model-adv.is-open>.model-adv-shell,.model-adv[open]>.model-adv-shell,.model-tres,.model-queue,.model-sc.is-flash,:root[data-motion] .model-drawer,:root[data-motion] .model-drawer.on,:root[data-motion] .model-mask,:root[data-motion] .model-mask.on,:root[data-motion] .model-dock,:root[data-motion] .model-dock.is-open,:root[data-motion] .model-collapse-shell,:root[data-motion] .model-rgroup-body,:root[data-motion] .model-adv-shell,.model-bar i,.model-pill.m,.model-tabs button,.model-laya-master,.model-laya-option,.model-reasoning-opt,.model-vtabs button,.model-quick-toggle,.model-quick-toggle-state,.model-quick-chev,.model-mlgd-toggle,.model-mlgd-chev,.model-rgroup,.model-rgroup-head,.model-rgroup-chev,.model-rrow,.model-rrow-edit,.model-inh-btn,.model-adv-sum,.model-adv-chev,.model-exp-chev,.model-seg button,.model-filters button,.model-switches button{transition:none!important;transition-delay:0s!important;animation:none!important}
 }
 /* ---- 补充：Provider 视图 / 策略任务选择 / 工具条分组 ---- */
 .model-workspace .model-field{display:flex;flex-direction:column;gap:var(--sp-1);min-width:0}
@@ -12866,6 +12866,19 @@ body.reduce-motion .home-agenda-card.is-entering :is(.home-agenda-progress,.home
 .model-global-readonly{display:flex;align-items:center;gap:var(--sp-2);flex-wrap:wrap;padding:var(--sp-2) var(--sp-3);border:1px solid var(--m-line);border-radius:var(--r-sm);background:var(--m-card2)}
 .model-global-ro-item{display:inline-flex;align-items:center;gap:var(--sp-2);font-size:var(--fs-tiny);color:var(--m-ink3)}
 .model-global-ro-item i{font-style:normal}
+/* ---- 后台任务思考强度：四档清晰单选卡片 ---- */
+.model-reasoning-card{border-color:var(--m-line);background:var(--m-card)}
+.model-reasoning-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--sp-2);min-width:0}
+.model-reasoning-opt{display:flex;align-items:flex-start;gap:var(--sp-2);min-width:0;padding:var(--sp-3);border:1px solid var(--m-line);border-radius:var(--r-sm);background:var(--m-card2);cursor:pointer;transition:border-color 200ms var(--m-ease-out),background-color 200ms var(--m-ease-out),box-shadow 200ms var(--m-ease-out),transform 200ms var(--m-ease-out)}
+.model-reasoning-opt:hover{border-color:color-mix(in srgb,var(--m-accent3) 42%,var(--m-line));background:color-mix(in srgb,var(--m-sel) 36%,var(--m-card))}
+.model-reasoning-opt.is-selected,.model-reasoning-opt:has(input:checked){border-color:color-mix(in srgb,var(--m-accent3) 56%,var(--m-line));background:color-mix(in srgb,var(--m-sel) 55%,var(--m-card));box-shadow:var(--m-shadow)}
+.model-reasoning-opt:focus-within{outline:2px solid var(--t-focus);outline-offset:2px}
+.model-reasoning-opt input[type="radio"]{flex:none;width:16px;height:16px;margin:var(--sp-1) 0 0;accent-color:var(--m-accent2);cursor:pointer}
+.model-reasoning-copy{display:grid;gap:var(--sp-1);flex:1;min-width:0}
+.model-reasoning-title{display:flex;align-items:center;gap:var(--sp-2);flex-wrap:wrap;min-width:0}
+.model-reasoning-title strong{font-size:var(--fs-body);font-weight:650;color:var(--m-ink);line-height:1.35}
+.model-reasoning-copy small{font-size:var(--fs-micro);line-height:1.55;color:var(--m-ink2);overflow-wrap:anywhere}
+:root[data-motion="off"] .model-reasoning-opt,body.reduce-motion .model-reasoning-opt{transition:none!important;transform:none!important}
 /* ---- 温度高级设置：复用全局卡片的壳 / .model-switch 拨动开关 / Laya 滑块 / .model-alert 提示 ---- */
 .model-temp-card{border-color:var(--m-line);background:var(--m-card)}
 .model-temp-list{display:grid;gap:var(--sp-3);padding:var(--sp-3);border:1px solid var(--m-line);border-radius:var(--r-sm);background:var(--m-card2);min-width:0}
@@ -13439,6 +13452,8 @@ body.reduce-motion :is(.model-stale-banner,.model-stale-body,.model-stale-toggle
 /* ===== 移动端与窄容器模型页精修：防碰撞回退顺位、满宽全局头、4×6 避峰触控网格 ===== */
 @container model-workspace (max-width:560px){
   .model-global-card{padding:var(--sp-3)}
+  .model-reasoning-grid{grid-template-columns:minmax(0,1fr)}
+  .model-reasoning-opt{min-height:44px}
   .model-global-head{flex-direction:column;align-items:stretch;gap:var(--sp-2)}
   .model-global-head>.model-grow{flex:0 0 auto;width:100%}
   .model-phead>.model-grow{flex:1 1 100%;width:100%}
@@ -13470,6 +13485,8 @@ body.reduce-motion :is(.model-stale-banner,.model-stale-body,.model-stale-toggle
   .model-hrl>.model-grow,.model-kwc>.model-grow{display:none}
 }
 @media(max-width:760px){
+  .model-reasoning-grid{grid-template-columns:minmax(0,1fr)}
+  .model-reasoning-opt{min-height:44px}
   .model-global-head{flex-direction:column;align-items:stretch;gap:var(--sp-2)}
   .model-global-head>.model-grow{flex:0 0 auto;width:100%}
   .model-phead>.model-grow{flex:1 1 100%;width:100%}

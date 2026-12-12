@@ -560,6 +560,43 @@ window.CompanionModelsPage = (() => {
     typeof task.kind !== "string" || typeof task.edit_token !== "string" || task.edit_token.length !== 64
     || !task.fields || routing.some(name => !task.fields[name]) || routing.some(name => !Object.hasOwn(task.fields[name], "value")))) throw failure("invalid_response"); return data; }
   const globalTextProviders = s => (s?.status?.providers || []).filter(p => (p.capabilities || []).includes("text"));
+  const REASONING_POLICY_OPTIONS = [
+    {
+      value: "inherit",
+      label: "跟随模型提供商设置",
+      badge: "推荐 · 默认",
+      badgeTone: "g",
+      desc: "后台任务完全沿用 AstrBot 模型提供商页面配置，绝不擅自降低或修改思考强度，也不重排用户指定的思考模型优先级。",
+    },
+    {
+      value: "smart",
+      label: "智能省流",
+      badge: "尊重显式配置",
+      badgeTone: "",
+      desc: "仅当后台任务自动复用主对话模型、且提供商页未显式手配思考键时才轻度降低思考强度；单独指定后台模型或手配思考参数的 100% 尊重绝不覆盖。",
+    },
+    {
+      value: "low",
+      label: "低思考省流",
+      badge: "覆盖提供商页",
+      badgeTone: "a",
+      desc: "后台结构化任务统一低思考（Gemini LOW / OpenAI low），显著降低后台延迟与 Token 消耗。",
+    },
+    {
+      value: "off",
+      label: "尽量关闭思考",
+      badge: "覆盖提供商页",
+      badgeTone: "a",
+      desc: "后台结构化任务尽量关闭或降至最低思考以节省 Token 与延迟（日记、梦境、写作等创作型任务仍沿用原配置）。",
+    },
+  ];
+  const REASONING_POLICY_SET = new Set(REASONING_POLICY_OPTIONS.map(o => o.value));
+  const normalizeReasoningPolicy = value => {
+    const raw = String(value ?? "").trim().toLowerCase();
+    if (raw === "minimal") return "low";
+    return REASONING_POLICY_SET.has(raw) ? raw : "inherit";
+  };
+  const reasoningPolicyOption = value => REASONING_POLICY_OPTIONS.find(o => o.value === normalizeReasoningPolicy(value)) || REASONING_POLICY_OPTIONS[0];
   function globalDefaultsInfo(s) {
     const raw = s.status?.global_defaults;
     if (raw && typeof raw === "object") {
@@ -572,6 +609,7 @@ window.CompanionModelsPage = (() => {
         /* null 表示留空：不写 temperature，沿用 Provider 默认。 */
         conversation_temperature: raw.conversation_temperature == null ? null : Number(raw.conversation_temperature),
         background_temperature_locked: raw.background_temperature_locked === true,
+        background_reasoning_policy: normalizeReasoningPolicy(raw.background_reasoning_policy),
         editable: raw.editable === true,
       };
     }
@@ -585,6 +623,7 @@ window.CompanionModelsPage = (() => {
       effective_fallback_provider_id: inferredFb === inferred ? "" : inferredFb,
       conversation_temperature: null,
       background_temperature_locked: false,
+      background_reasoning_policy: "inherit",
       editable: false,
     };
   }
@@ -608,12 +647,25 @@ window.CompanionModelsPage = (() => {
     return temperatureDraft(s.globalDraft.conversation_temperature) !== g.conversation_temperature
       || Boolean(s.globalDraft.background_temperature_locked) !== g.background_temperature_locked;
   }
+  /* 后台思考强度卡也有独立未保存状态，避免与全局默认或温度互相干扰。 */
+  function reasoningPolicyDirty(s) {
+    const g = globalDefaultsInfo(s);
+    if (!g.editable || !s.globalDraft) return false;
+    return normalizeReasoningPolicy(s.globalDraft.background_reasoning_policy) !== g.background_reasoning_policy;
+  }
+  function makeGlobalDraft(g) {
+    return {
+      provider_id: g.provider_id,
+      fallback_provider_id: g.fallback_provider_id,
+      conversation_temperature: g.conversation_temperature === null ? "" : String(g.conversation_temperature),
+      background_temperature_locked: g.background_temperature_locked,
+      background_reasoning_policy: g.background_reasoning_policy,
+    };
+  }
   function syncGlobalDraft(s, force = false) {
     const g = globalDefaultsInfo(s);
-    if (force || !s.globalDraft || (!globalDefaultsDirty(s) && !temperatureDirty(s))) {
-      s.globalDraft = { provider_id: g.provider_id, fallback_provider_id: g.fallback_provider_id,
-        conversation_temperature: g.conversation_temperature === null ? "" : String(g.conversation_temperature),
-        background_temperature_locked: g.background_temperature_locked };
+    if (force || !s.globalDraft || (!globalDefaultsDirty(s) && !temperatureDirty(s) && !reasoningPolicyDirty(s))) {
+      s.globalDraft = makeGlobalDraft(g);
     }
   }
   function setStatus(s, data) { s.status = validateStatus(normalize(data));
@@ -2435,9 +2487,7 @@ window.CompanionModelsPage = (() => {
     if (!s.status) return "";
     const g = globalDefaultsInfo(s);
     const providers = (s.status.providers || []).filter(p => (p.capabilities || []).includes("text"));
-    const draft = s.globalDraft || { provider_id: g.provider_id, fallback_provider_id: g.fallback_provider_id,
-      conversation_temperature: g.conversation_temperature === null ? "" : String(g.conversation_temperature),
-      background_temperature_locked: g.background_temperature_locked };
+    const draft = s.globalDraft || makeGlobalDraft(g);
     const dirtyGlobal = globalDefaultsDirty(s);
     const effPrimary = draft.provider_id || g.effective_provider_id;
     const chain = supportsFallbackChain(s);
@@ -2513,9 +2563,7 @@ window.CompanionModelsPage = (() => {
   function temperatureCard(s) {
     if (!s.status) return "";
     const g = globalDefaultsInfo(s);
-    const draft = s.globalDraft || { provider_id: g.provider_id, fallback_provider_id: g.fallback_provider_id,
-      conversation_temperature: g.conversation_temperature === null ? "" : String(g.conversation_temperature),
-      background_temperature_locked: g.background_temperature_locked };
+    const draft = s.globalDraft || makeGlobalDraft(g);
     const locked = s.globalBusy || s.loading || s.denied;
     const dirty = temperatureDirty(s);
     const value = draft.conversation_temperature == null ? "" : String(draft.conversation_temperature);
@@ -2569,6 +2617,52 @@ window.CompanionModelsPage = (() => {
       <div class="model-alert" role="note">不确定这是什么，就保持现在的默认，不要动。
         <small>这里留空、开关关闭时，插件完全不向请求里写 temperature，用 Provider 自己的默认值，行为与升级前一致；
         只有确实想调输出风格（更稳定 / 更随机）时才需要打开。Provider 配置里的「自定义请求体参数」优先级更高，会把这里的值覆盖掉。</small></div>
+    </section>`;
+  }
+  function reasoningPolicyCard(s) {
+    if (!s.status) return "";
+    const g = globalDefaultsInfo(s);
+    const draft = s.globalDraft || makeGlobalDraft(g);
+    const locked = s.globalBusy || s.loading || s.denied;
+    const dirty = reasoningPolicyDirty(s);
+    const activeVal = normalizeReasoningPolicy(draft.background_reasoning_policy);
+    const activeOpt = reasoningPolicyOption(activeVal);
+    const statusBadge = dirty
+      ? '<span class="model-tag a">有未保存改动</span>'
+      : `<span class="model-tag${activeOpt.badgeTone ? " " + activeOpt.badgeTone : ""}">${esc(activeOpt.label)}</span>`;
+    return `<section class="model-global-card model-reasoning-card" data-reasoning-policy-card aria-label="后台任务思考强度">
+      <div class="model-global-head">
+        <div class="model-grow">
+          <div class="model-eb">高级设置 · 后台任务思考强度<span class="st">${statusBadge}</span></div>
+          <h3>后台任务思考强度</h3>
+          <p class="model-global-desc">控制状态维护、日常安排、主动判定与后台整理等结构化任务的模型思考强度；主对话与日记、梦境、写作等创作型任务始终沿用模型提供商原配置。</p>
+        </div>
+        ${g.editable ? `<div class="model-global-actions">
+          <button type="button" class="button small" data-reasoning-reset ${locked || !dirty ? "disabled" : ""}>重置</button>
+          <button type="button" class="button small primary" data-reasoning-save ${locked || !dirty ? "disabled" : ""}>${s.globalBusy ? "保存中…" : "保存思考强度"}</button>
+        </div>` : ""}
+      </div>
+      ${g.editable ? `<div class="model-reasoning-grid" role="radiogroup" aria-label="后台任务思考强度模式">
+        ${REASONING_POLICY_OPTIONS.map(opt => {
+          const selected = activeVal === opt.value;
+          return `<label class="model-reasoning-opt${selected ? " is-selected" : ""}" data-reasoning-opt="${esc(opt.value)}">
+            <input type="radio" name="background_reasoning_policy" value="${esc(opt.value)}"
+              data-global-default-field="background_reasoning_policy"
+              aria-label="${esc(opt.label)}" ${selected ? "checked" : ""} ${locked ? "disabled" : ""}>
+            <span class="model-reasoning-copy">
+              <span class="model-reasoning-title">
+                <strong>${esc(opt.label)}</strong>
+                <span class="model-tag${opt.badgeTone ? " " + opt.badgeTone : ""}">${esc(opt.badge)}</span>
+              </span>
+              <small>${esc(opt.desc)}</small>
+            </span>
+          </label>`;
+        }).join("")}
+      </div>` : `<div class="model-global-readonly">
+        <span class="model-global-ro-item"><i>当前策略</i>${esc(activeOpt.label)}（${esc(activeOpt.value)}）</span>
+      </div>`}
+      <div class="model-alert" role="note">默认「跟随模型提供商设置」，100% 尊重你在 AstrBot 模型提供商页面的思考强度配置。
+        <small>如果后台任务全部复用了一个高思考主对话模型、觉得响应慢或 Token 消耗高，可一键切为「智能省流」或「低思考省流」；保存后下一次后台任务立即生效，无需重启插件。</small></div>
     </section>`;
   }
   function fallbackPills(value, primary, empty, hover) {
@@ -3109,12 +3203,10 @@ window.CompanionModelsPage = (() => {
   async function retry(s, kind) { return saveTasks(s, [kind]); }
   async function saveGlobalDefaults(s) {
     const g = globalDefaultsInfo(s);
-    /* 两张卡共用同一个保存接口，所以"有没有改动"要合并判断。 */
+    /* 全局默认 / 后台思考强度 / 温度卡共用同一个保存接口，合并判断是否有未保存改动。 */
     if (!g.editable || s.globalBusy || s.loading || s.denied) return;
-    if (!globalDefaultsDirty(s) && !temperatureDirty(s)) return;
-    const draft = s.globalDraft || { provider_id: g.provider_id, fallback_provider_id: g.fallback_provider_id,
-      conversation_temperature: g.conversation_temperature === null ? "" : String(g.conversation_temperature),
-      background_temperature_locked: g.background_temperature_locked };
+    if (!globalDefaultsDirty(s) && !temperatureDirty(s) && !reasoningPolicyDirty(s)) return;
+    const draft = s.globalDraft || makeGlobalDraft(g);
     if (!supportsFallbackChain(s) && draft.provider_id && draft.fallback_provider_id === draft.provider_id) {
       s.globalBad = true;
       s.globalNotice = "全局备用模型不能与全局主模型相同，请更换备用模型或清空。";
@@ -3132,6 +3224,7 @@ window.CompanionModelsPage = (() => {
         /* 留空/无效一律按"沿用 Provider 默认"清除，避免把 NaN 送进配置。 */
         conversation_temperature: temperatureDraft(draft.conversation_temperature) ?? "",
         background_temperature_locked: Boolean(draft.background_temperature_locked),
+        background_reasoning_policy: normalizeReasoningPolicy(draft.background_reasoning_policy),
       }, TASK_CONFIG_TIMEOUT_MS);
       if (!current(ticket, s)) return;
       if (result?.global_defaults && s.status) s.status.global_defaults = result.global_defaults;
@@ -3402,9 +3495,7 @@ window.CompanionModelsPage = (() => {
     if (target.matches("[data-temp-range]")) {
       if (s.globalBusy) return;
       const g = globalDefaultsInfo(s);
-      s.globalDraft ||= { provider_id: g.provider_id, fallback_provider_id: g.fallback_provider_id,
-        conversation_temperature: g.conversation_temperature === null ? "" : String(g.conversation_temperature),
-        background_temperature_locked: g.background_temperature_locked };
+      s.globalDraft ||= makeGlobalDraft(g);
       s.globalDraft.conversation_temperature = String(target.value);
       s.globalNotice = ""; s.globalBad = false;
       syncTemperatureInputs(s);
@@ -3415,13 +3506,13 @@ window.CompanionModelsPage = (() => {
     if (target.matches("[data-global-default-field]")) {
       if (event.type !== "change" || s.globalBusy) return;
       const g = globalDefaultsInfo(s);
-      s.globalDraft ||= { provider_id: g.provider_id, fallback_provider_id: g.fallback_provider_id,
-        conversation_temperature: g.conversation_temperature === null ? "" : String(g.conversation_temperature),
-        background_temperature_locked: g.background_temperature_locked };
+      s.globalDraft ||= makeGlobalDraft(g);
       /* 开关读 checked，其余读 value：两者混用会把 false 写成字符串 "on"。 */
       const field = target.dataset.globalDefaultField;
       const isSwitch = field === "background_temperature_locked" || target.type === "checkbox";
-      s.globalDraft[field] = isSwitch ? Boolean(target.checked) : target.value;
+      s.globalDraft[field] = isSwitch
+        ? Boolean(target.checked)
+        : (field === "background_reasoning_policy" ? normalizeReasoningPolicy(target.value) : target.value);
       s.globalNotice = ""; s.globalBad = false;
       if (field === "conversation_temperature" && event.type === "input") { syncTemperatureInputs(s); return; }
       if (field === "provider_id" && supportsFallbackChain(s) && target.value) {
@@ -3595,12 +3686,26 @@ window.CompanionModelsPage = (() => {
     if (topAction === "refresh") { refresh(); return; }
     if (s.sub === "pol") { ruleClick(s, event); return; }
     if (event.target.closest("[data-global-default-save]")) { void saveGlobalDefaults(s); return; }
-    if (event.target.closest("[data-global-default-reset]")) { syncGlobalDraft(s, true); s.globalNotice = ""; s.globalBad = false; render(); return; }
-    /* 温度卡自己的保存/重置：重置只丢弃温度改动，不动已选好的主/备用模型。 */
+    if (event.target.closest("[data-global-default-reset]")) {
+      const g = globalDefaultsInfo(s);
+      s.globalDraft ||= makeGlobalDraft(g);
+      s.globalDraft.provider_id = g.provider_id;
+      s.globalDraft.fallback_provider_id = g.fallback_provider_id;
+      s.globalNotice = ""; s.globalBad = false; render(); return;
+    }
+    /* 后台思考强度卡独立保存/重置：重置只恢复思考强度，不动全局默认与温度草稿。 */
+    if (event.target.closest("[data-reasoning-save]")) { void saveGlobalDefaults(s); return; }
+    if (event.target.closest("[data-reasoning-reset]")) {
+      const g = globalDefaultsInfo(s);
+      s.globalDraft ||= makeGlobalDraft(g);
+      s.globalDraft.background_reasoning_policy = g.background_reasoning_policy;
+      s.globalNotice = ""; s.globalBad = false; render(); return;
+    }
+    /* 温度卡自己的保存/重置：重置只丢弃温度改动，不动已选好的主/备用模型与思考强度。 */
     if (event.target.closest("[data-temp-save]")) { void saveGlobalDefaults(s); return; }
     if (event.target.closest("[data-temp-reset]")) {
       const g = globalDefaultsInfo(s);
-      s.globalDraft ||= { provider_id: g.provider_id, fallback_provider_id: g.fallback_provider_id };
+      s.globalDraft ||= makeGlobalDraft(g);
       s.globalDraft.conversation_temperature = g.conversation_temperature === null ? "" : String(g.conversation_temperature);
       s.globalDraft.background_temperature_locked = g.background_temperature_locked;
       s.globalNotice = ""; s.globalBad = false; render(); return;
@@ -3608,7 +3713,7 @@ window.CompanionModelsPage = (() => {
     /* 对话温度的开关只切换"要不要写这个键"，数值留在输入框里不丢。 */
     if (event.target.closest("[data-conversation-temperature-switch]")) {
       const g = globalDefaultsInfo(s);
-      s.globalDraft ||= { provider_id: g.provider_id, fallback_provider_id: g.fallback_provider_id };
+      s.globalDraft ||= makeGlobalDraft(g);
       if (event.target.checked) {
         const kept = s.globalDraft.conversation_temperature == null ? "" : String(s.globalDraft.conversation_temperature);
         s.globalDraft.conversation_temperature = temperatureDraft(kept) === null ? "0.75" : kept;
@@ -6334,7 +6439,7 @@ window.CompanionModelsPage = (() => {
       ? `<section class="model-mlgd-box${s.legendOpen ? " is-open" : ""}"${s.legendOpen ? " open" : ""}><button type="button" class="model-mlgd-toggle" data-model-legend-toggle aria-expanded="${!!s.legendOpen}"><span class="model-mlgd-chev" aria-hidden="true">▸</span><span>模型提供方图例</span><small>${s.status.providers.length} 个 · ${s.legendOpen ? "收起" : "点击展开"}</small></button><div class="model-collapse-shell"><div class="model-collapse-inner"${s.legendOpen ? "" : ' aria-hidden="true" inert'}><div class="model-mlgd legend">${legend}</div></div></div></section>`
       : "";
     const inlineDock = useLiveDom() ? "" : selectionDock(s);
-    return `<div class="model-subpane">${globalDefaultsCard(s)}${temperatureCard(s)}${staleHealthBanner(s)}<div class="model-kpis">${fnKpis(s)}</div>${!(s.bad || s.denied) ? notice(s) : ""}<div class="model-queue-slot">${queue(s)}</div>${quickConfig(s)}${toolbar(s)}${legendBox}${body(s)}${inlineDock}</div>`; }
+    return `<div class="model-subpane">${globalDefaultsCard(s)}${reasoningPolicyCard(s)}${temperatureCard(s)}${staleHealthBanner(s)}<div class="model-kpis">${fnKpis(s)}</div>${!(s.bad || s.denied) ? notice(s) : ""}<div class="model-queue-slot">${queue(s)}</div>${quickConfig(s)}${toolbar(s)}${legendBox}${body(s)}${inlineDock}</div>`; }
   /* ---------- replacement policy: mutations ---------- */
   const ruleTarget = ref => { const [kind, index] = String(ref || "").split(":"); return { kind, index: Number(index) }; };
   /* Every rule edit funnels through here so the JSON the gateway reads stays canonical. */
@@ -7546,6 +7651,9 @@ window.CompanionModelsPage = (() => {
       if (s.globalDraft.provider_id !== g.provider_id) changed.push('陪伴通用模型 · 全局主模型提供方');
       if (s.globalDraft.fallback_provider_id !== g.fallback_provider_id) changed.push('陪伴通用模型 · 全局备用模型提供方');
     }
+    if (reasoningPolicyDirty(s)) {
+      changed.push('陪伴通用模型 · 后台任务思考强度');
+    }
     /* 温度卡是独立的框，未保存项也单列：只改温度时上面那组不该出现。 */
     if (temperatureDirty(s)) {
       const g = globalDefaultsInfo(s);
@@ -7598,9 +7706,11 @@ window.CompanionModelsPage = (() => {
       return {error:'模型配置正在处理，请稍后保存。'};
     if ([...s.drafts.values()].some(draft => draft.pending) || s.voice?.pending)
       return {error:'上次保存结果待核对，请回到模型配置中核对原请求。'};
-    if (globalDefaultsDirty(s)) {
+    if (globalDefaultsDirty(s) || reasoningPolicyDirty(s) || temperatureDirty(s)) {
       await saveGlobalDefaults(s);
-      if (globalDefaultsDirty(s)) return {error:s.globalNotice || '陪伴通用模型尚未保存。'};
+      if (globalDefaultsDirty(s) || reasoningPolicyDirty(s) || temperatureDirty(s)) {
+        return {error:s.globalNotice || '陪伴通用模型尚未保存。'};
+      }
     }
     const kinds = snapshot(s).filter(task => {const draft = s.drafts.get(task.kind); return draft && dirty(task, draft);}).map(task => task.kind);
     if (kinds.length) {
@@ -7633,6 +7743,25 @@ window.CompanionModelsPage = (() => {
   const isBusy = () => Boolean(state && (state.busy || state.globalBusy || state.voice?.busy || state.voice?.ttsBusy
     || state.voice?.ttsTesting || state.image?.busy || state.image?.configSaving || state.laya?.busy || state.search?.busy || pricingWorkbench()?.isBusy?.(state.pricing) || quotaWorkbench()?.isBusy?.(state.quota)));
   window.CompanionSearchRegistry?.register?.("module.models", () => [
+    {
+      group: "models.surface",
+      groupTitle: "模型与连接 · 功能模型",
+      section: "reasoning",
+      sectionTitle: "后台任务思考强度",
+      field: "background_reasoning_policy",
+      label: "后台任务思考强度（跟随提供商 / 智能省流 / 低思考 / 关闭）",
+      help: "控制后台结构化任务的思考强度：默认跟随 AstrBot 模型提供商页配置，也可按需切为智能省流、低思考或尽量关闭思考。",
+      aliases: [
+        "思考强度", "后台思考", "后台任务思考强度", "后台思考强度", "推理强度",
+        "reasoning", "reasoning_policy", "background_reasoning_policy",
+        "跟随模型提供商", "智能省流", "低思考省流", "关闭思考",
+      ],
+      location: {
+        next: "manage", tab: "models", modelsTab: "fn", modelsSub: "cfg",
+        root: "#modelWorkspace",
+        selector: '[data-reasoning-policy-card], [data-global-default-field="background_reasoning_policy"]',
+      },
+    },
     {
       group: "models.surface",
       groupTitle: "模型与连接 · 功能模型",

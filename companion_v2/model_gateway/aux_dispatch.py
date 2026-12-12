@@ -4,9 +4,16 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 import re
+from types import SimpleNamespace
 from typing import Any
 
-from companion_v2.execution.models import TaskError
+from companion_v2.execution.models import Lane, TaskError
+from companion_v2.model_gateway.models import DEFAULT_BACKGROUND_REASONING_POLICY, REASONING_POLICIES
+
+_REASONING_CUSTOM_KEYS = frozenset({
+    "thinking", "enable_thinking", "thinking_budget", "thinking_config",
+    "reasoning_effort", "reasoning",
+})
 
 _THINKING_MODEL_RE = re.compile(
     r"(?:^|[/_\-\s:])(?:o1|o3|o4|r1|qwq|thinking|reasoner|deepseek-r1)(?:$|[/_\-\s:.])"
@@ -71,16 +78,89 @@ def is_thinking_model_provider(provider: Any, model_name: str = "") -> bool:
     return False
 
 
+def has_explicit_provider_thinking_config(provider: Any) -> bool:
+    """Return True when the provider explicitly configures thinking/reasoning on the Provider page."""
+    cfg = _provider_config(provider)
+    effort = str(cfg.get("reasoning_effort") or "").strip()
+    if effort:
+        return True
+    if cfg.get("ollama_disable_thinking") is True:
+        return True
+    extra = cfg.get("custom_extra_body")
+    if isinstance(extra, Mapping):
+        for key in _REASONING_CUSTOM_KEYS:
+            if key in extra and extra[key] not in (None, ""):
+                return True
+    gm_thinking = cfg.get("gm_thinking_config")
+    if isinstance(gm_thinking, Mapping):
+        if any(val not in (None, "") for val in gm_thinking.values()):
+            return True
+    anth_thinking = cfg.get("anth_thinking_config")
+    if isinstance(anth_thinking, Mapping):
+        if any(val not in (None, "") for val in anth_thinking.values()):
+            return True
+    return False
+
+
+def resolve_aux_reasoning_policy(
+    router: Any,
+    context: Any,
+    task_kind: str,
+    *,
+    selected_provider_id: str = "",
+    at: Any = None,
+) -> str:
+    """Resolve background reasoning policy for auxiliary routed LLM calls.
+
+    Honors ``router.reasoning_policy_resolver`` (plugin ``background_reasoning_policy``
+    and per-task ``reasoning_policies``) instead of hardcoding ``"off"``, and preserves
+    ``"inherit"`` when the task is pinned to a dedicated background provider under ``"smart"``.
+    """
+    if router is None:
+        return DEFAULT_BACKGROUND_REASONING_POLICY
+    resolver = getattr(router, "reasoning_policy_resolver", None)
+    if not callable(resolver):
+        return DEFAULT_BACKGROUND_REASONING_POLICY
+    probe = SimpleNamespace(kind=str(task_kind or ""), lane=Lane.BACKGROUND, reasoning_policy="off")
+    try:
+        resolved = resolver(context, probe)
+    except Exception:
+        resolved = None
+    policy = (
+        resolved.strip().lower()
+        if isinstance(resolved, str) and resolved.strip().lower() in REASONING_POLICIES
+        else DEFAULT_BACKGROUND_REASONING_POLICY
+    )
+    if policy == "smart":
+        checker = getattr(router, "is_dedicated_background_route", None)
+        if callable(checker):
+            try:
+                if checker(context, task_kind, selected_provider_id=selected_provider_id, at=at):
+                    return "inherit"
+            except Exception:
+                pass
+    return policy
+
+
 def prefer_fast_non_thinking_providers(
     providers: list[Any] | tuple[Any, ...],
     *,
     primary_model: str = "",
+    reasoning_policy: str | None = None,
 ) -> list[tuple[Any, str]]:
-    """Order *(provider, model_override)* pairs so fast non-thinking models run first."""
+    """Order *(provider, model_override)* pairs; respect user order under ``inherit`` or explicit ``smart``."""
+    pairs = [
+        (provider, primary_model if index == 0 else str(getattr(provider, "model", "") or ""))
+        for index, provider in enumerate(providers or ())
+    ]
+    normalized = reasoning_policy.strip().lower() if isinstance(reasoning_policy, str) else ""
+    if normalized == "inherit":
+        return pairs
+    if normalized == "smart" and pairs and has_explicit_provider_thinking_config(pairs[0][0]):
+        return pairs
     fast: list[tuple[Any, str]] = []
     thinking: list[tuple[Any, str]] = []
-    for index, provider in enumerate(providers or ()):
-        model_override = primary_model if index == 0 else str(getattr(provider, "model", "") or "")
+    for provider, model_override in pairs:
         if is_thinking_model_provider(provider, model_override):
             thinking.append((provider, model_override))
         else:
