@@ -179,6 +179,10 @@ class MemoryReflection:
                         remaining.intersection_update(allowed)
                     manifest["repair_item_ids"] = sorted(remaining)
                     manifest["repair_material"]["allowed_item_ids"] = manifest["repair_item_ids"]
+                    if rejected:
+                        # Older repair results can still contain out-of-scope entries.
+                        manifest["repair_material"]["items"] = [
+                            item for item in rejected if item["item_id"] in remaining]
                     # Keep only pending decisions from this repair's input set.
                     pending_ids = {identifier[8:] for identifier in manifest["repair_item_ids"] if identifier.startswith("pending:")}
                     manifest["pending"] = [v for v in manifest["pending"] if v["operation_id"] in pending_ids]

@@ -25,6 +25,7 @@ confidence 填写 0–1 确定度（长期事实需 >= 0.65，拿不准时宁低
 若新事实以不同 predicate 名称取代了一或多条已有旧事实（例如用“现居城市”取代旧的“居住地”），在 supersedes_targets 中填入被取代旧事实的 f 编号列表（无取代填 []），避免新旧矛盾并存。
 新增示例：{"operation":"add","evidence_handles":["s1"],"predicate":"饮用偏好","object":"不喝咖啡","representation":"用户自述平时不喝咖啡。","target":null,"discourse_basis":"stable_preference","confidence":0.92,"predicate_domain":"preference","supersedes_targets":[],"details":[],"item_id":null}。
 身份、编号、权限及默认值由宿主提供。不适用的 predicate/object/representation 用 null。额外语义写入 details，每项为 field/value，可含 subject、polarity、attribution、retention、valid_from、valid_to、single_value、reason、stability_estimate、context_mode 等。subject 使用 self（当前已认证用户）或有来源的 entity: 引用。第三方归因填写 attribution=third_party。valid_from 和 valid_to 使用带时区的 ISO 8601 时间，例如 2026-12-06T23:59:59+08:00。如果日期只是事件本身的日期，用 qualifiers 记录，例如 [{"key":"考试日期","value":"2026-12-06"}]。保留影响含义的条件。置顶不改变事实可信度或权限，纠正原置顶项保留 context_mode，除非用户要求改变。
-format_repair 只修未完成项，按 problem.path 和 problem.detail 核对具体字段。提供 allowed_item_ids 时，每个原编号只对应一项，原样填写一次。有依据但无需变更时可 no_op，不重交已保存项，不猜来源、身份和 revision。previous_output 与待修复项是旧模型输出，同一原编号若有多个候选，回到原始来源核对并合成一项。
+选择 retention=short 时，在 details 中同时填写 valid_to，带时区且晚于 valid_from。来源只给出事件发生日期时，将日期写入 qualifiers，避免猜测到期时间。
+format_repair 只修未完成项，按 problem.path 和 problem.detail 核对具体字段。提供 allowed_item_ids 时，每条提案的 item_id 必须原样填写对应的待修编号，每个编号只提交一次。不要新增条目或把 item_id 留空。有依据但无需变更时可 no_op，不重交已保存项，不猜来源、身份和 revision。previous_output 与待修复项是旧模型输出，同一原编号若有多个候选，回到原始来源核对并合成一项。
 本轮可沉淀提案 defer_until_boundary=false，不修改记忆以外 owner；其他待办可简记于 summary。pending_proposals 尚未成立，可在 pending_decisions 中用原 operation_id 与 accept/discard 决定，每个 operation_id 只提交一次；不可读或过期项不接受，不确定可暂不处理，接受时不再重复 add。
 """ + ADDRESSING_REFLECTION_INSTRUCTION

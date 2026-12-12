@@ -284,6 +284,16 @@ class ReflectionAndScheduleHardeningTests(unittest.TestCase):
         self.assertEqual(rejected[1]["problem"]["code"], "invalid_proposal")
         self.assertIn("confidence must be finite", rejected[1]["problem"]["detail"])
 
+        with patch("companion_v2.memory.reflection_output.decode_proposal", side_effect=ValueError()):
+            fallback = validate_output(reflection, ctx, manifest, output)
+        self.assertIn("evidence_handles", fallback["rejected"][0]["problem"]["detail"])
+        manifest["repair_item_ids"] = ["item-0001"]
+        output["proposals"] = [{"operation": "add"}, {"item_id": "item-2"}]
+        missing = validate_output(reflection, ctx, manifest, output)
+        self.assertEqual([(item["item_id"], item["problem"]["code"]) for item in missing["rejected"]],
+                         [("item-0001", "missing_repair_item")])
+        self.assertEqual(missing["proposals"], [])
+
         material = repair_material({"result_json": '{"rejected": [{"item_id": "item-1"}], "issues": []}'})
         self.assertIn("problem.code", material["instruction"])
         self.assertIn("problem.detail", material["instruction"])
