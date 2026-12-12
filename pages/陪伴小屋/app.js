@@ -5146,11 +5146,11 @@ function renderOutputOriginal(){
                   <span class="output-works-total" data-output-works-total>0</span>
                 </div>
                 <div class="output-works-controls">
-                  <label class="output-works-search">
+                  <div class="output-works-search" role="search">
                     ${I('search')}
                     <input type="search" data-output-works-search placeholder="搜索篇名或体裁…" aria-label="搜索篇名或体裁">
                     <button type="button" class="output-works-search-clear" data-output-native-action="works-search-clear" aria-label="清除搜索" hidden>${I('x')}</button>
-                  </label>
+                  </div>
                   <select class="output-works-sort" data-output-works-sort aria-label="排序方式">
                     <option value="recent">最近落笔</option>
                     <option value="oldest">最早落笔</option>

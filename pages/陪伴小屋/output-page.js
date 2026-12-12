@@ -2383,7 +2383,14 @@ window.CompanionOutputPage=(()=>{
       if(outside){closeWorkDialog();return;}
     }
     const target=event.target?.closest?.("[data-output-native-action]");
-    if(!target||!root?.contains(target)||target.disabled)return;
+    if(!target){
+      const searchBox=event.target?.closest?.(".output-works-search");
+      if(searchBox&&root?.contains(searchBox)&&!event.target?.closest?.("input,button")){
+        searchBox.querySelector?.("[data-output-works-search]")?.focus?.();
+      }
+      return;
+    }
+    if(!root?.contains(target)||target.disabled)return;
     const action=target.dataset.outputNativeAction,identifier=target.dataset.outputEndpoint;
     if(action==="preview-open"){
       if(albumItems.length)openAlbum(0);

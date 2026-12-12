@@ -2495,4 +2495,12 @@ test("Creation top ribbon, policy authoring card, workbench placeholder/override
   assert.match(outputCss, /\.output-work-dialog\[open\]\{display:flex;flex-direction:column/);
   assert.match(outputCss, /\.output-work-scroll\{flex:1 1 auto;min-height:0;overflow-y:auto/);
   assert.match(outputCss, /env\(safe-area-inset-bottom,0px\)/);
+
+  // 4. BUG-1 regression guard: works search wrapper must NOT be <label> (multi-labelable breaks clear button click in Chrome),
+  //    and clear button SVG must ignore pointer events while [hidden] strictly hides the grid button.
+  assert.doesNotMatch(fnBody, /<label\b[^>]*class="output-works-search"/, "works search wrapper must not be <label>");
+  assert.match(fnBody, /<div\s+class="output-works-search"\s+role="search">/, "works search wrapper must be <div class=\"output-works-search\" role=\"search\">");
+  assert.match(outputCss, /\.output-works-search-clear\[hidden\]\{display:none\}/, "[hidden] must hide .output-works-search-clear");
+  assert.match(outputCss, /\.output-works-search-clear\s+svg\{pointer-events:none\}/, "clear button svg must not intercept clicks");
+  assert.match(outputCss, /\.output-works-search\s*>\s*svg\{pointer-events:none\}/, "leading search icon svg must not intercept clicks");
 });
