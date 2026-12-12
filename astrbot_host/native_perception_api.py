@@ -1061,20 +1061,6 @@ class NativePerceptionWebAPI:
                     if _should_abort():
                         raise asyncio.CancelledError()
 
-                    # Compact model route + embedded voice/image projections share the same SQLite snapshot.
-                    model_out = None
-                    model_err = None
-                    try:
-                        mres = model_api.read_overview_projection(
-                            model_session, operator, layer="role", bypass_cache=force_refresh
-                        )
-                        if mres.is_success:
-                            model_out = mres.unwrap()
-                        else:
-                            model_err = mres.failure.code
-                    except Exception as exc:
-                        model_err = getattr(exc, "code", None) or type(exc).__name__
-
                     # Contact settings for materials (reuse from native_status if already loaded).
                     contact_settings = None
                     if native_status is not None and isinstance(native_status.get("contact", {}).get("settings"), dict):
@@ -1087,40 +1073,62 @@ class NativePerceptionWebAPI:
                         except Exception:
                             contact_settings = None
 
-                    # Compact materials reuse the same SQLite read snapshot instead of spawning a 2nd thread hop.
-                    materials_out = None
-                    materials_err = None
-                    if contact_settings is not None:
-                        try:
-                            materials_out = self._load_materials_payload(
-                                controller, session, app.contact_schedule,
-                                observed_at, contact_settings, bypass_cache=force_refresh,
-                                skip_empty_cache=True, compact=True,
-                                cache_scope=sub_cache_scope,
-                            )
-                        except Exception as exc:
-                            materials_err = getattr(exc, "code", None) or type(exc).__name__
+                # Release the SQLite read snapshots before independent host/material/recall projections
+                # so long-lived reader marks cannot starve WAL checkpoints or amplify lock contention.
+                if _should_abort():
+                    raise asyncio.CancelledError()
 
-                    # Recalls (window scope only) reuse the same SQLite snapshot.
-                    recalls_out = None
-                    recalls_err = None
-                    if not role_only:
-                        try:
-                            outcome = RecallManagement(app, context).transcribe(operator, limit=5)
-                            if outcome.is_success:
-                                recalls_out = outcome.unwrap()
-                            elif outcome.failure.code == "recall_transcribe_disabled":
-                                recalls_out = {"enabled": False, "entries": []}
-                            else:
-                                recalls_err = outcome.failure.code
-                        except Exception as exc:
-                            recalls_err = getattr(exc, "code", None) or type(exc).__name__
-
-                    return (
-                        native_status, environment_settings, alert_enabled, rt,
-                        model_out, model_err, contact_settings,
-                        materials_out, materials_err, recalls_out, recalls_err,
+                model_out = None
+                model_err = None
+                try:
+                    mres = model_api.read_overview_projection(
+                        model_session, operator, layer="role", bypass_cache=force_refresh
                     )
+                    if mres.is_success:
+                        model_out = mres.unwrap()
+                    else:
+                        model_err = mres.failure.code
+                except Exception as exc:
+                    model_err = getattr(exc, "code", None) or type(exc).__name__
+
+                if _should_abort():
+                    raise asyncio.CancelledError()
+
+                materials_out = None
+                materials_err = None
+                if contact_settings is not None:
+                    try:
+                        materials_out = self._load_materials_payload(
+                            controller, session, app.contact_schedule,
+                            observed_at, contact_settings, bypass_cache=force_refresh,
+                            skip_empty_cache=True, compact=True,
+                            cache_scope=sub_cache_scope,
+                        )
+                    except Exception as exc:
+                        materials_err = getattr(exc, "code", None) or type(exc).__name__
+
+                if _should_abort():
+                    raise asyncio.CancelledError()
+
+                recalls_out = None
+                recalls_err = None
+                if not role_only:
+                    try:
+                        outcome = RecallManagement(app, context).transcribe(operator, limit=5)
+                        if outcome.is_success:
+                            recalls_out = outcome.unwrap()
+                        elif outcome.failure.code == "recall_transcribe_disabled":
+                            recalls_out = {"enabled": False, "entries": []}
+                        else:
+                            recalls_err = outcome.failure.code
+                    except Exception as exc:
+                        recalls_err = getattr(exc, "code", None) or type(exc).__name__
+
+                return (
+                    native_status, environment_settings, alert_enabled, rt,
+                    model_out, model_err, contact_settings,
+                    materials_out, materials_err, recalls_out, recalls_err,
+                )
 
             def _read_bundle_and_host_views():
                 bundle_tuple = _read_bundle()

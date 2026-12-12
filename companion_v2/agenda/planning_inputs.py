@@ -11,7 +11,11 @@ from companion_v2.identity_policy.private_domain import source_ref
 from companion_v2.memory.models import AtomRef
 from companion_v2.memory.pinned import visible_fact
 from companion_v2.role_work.growth.configuration import INFLUENCE_NOTES, skill_settings, skills_enabled
-from companion_v2.role_work.life.scheduling import sleep_schedule_summary
+from companion_v2.role_work.life.scheduling import (
+    bedtime_at,
+    project_sleep_occurrence,
+    sleep_schedule_summary,
+)
 from companion_v2.sources.privacy import redact_public_text
 from .calendar import event_data
 from .models import Schedule
@@ -164,6 +168,84 @@ def _sleep_schedule_summary(app, context):
         return None
 
 
+def _projected_sleep_windows(app, context, *, at, end, active_sleep_window=None, sleep_execution=None):
+    """Project upcoming scheduled night sleep windows including natural variation wake margin."""
+    body_clock = getattr(getattr(app, "role_state", None), "body_clock", None)
+    if body_clock is None:
+        return ()
+    try:
+        settings = body_clock.sleep_settings(context)
+    except Exception:
+        return ()
+    if not isinstance(settings, dict) or not settings.get("sleep_enabled"):
+        return ()
+    sleep_time = settings.get("sleep_time")
+    sleep_timezone = settings.get("sleep_timezone")
+    sleep_minutes = settings.get("sleep_minutes")
+    if not isinstance(sleep_time, str) or not isinstance(sleep_timezone, str) or type(sleep_minutes) is not int:
+        return ()
+    try:
+        bedtime = time.fromisoformat(sleep_time)
+        sleep_zone = ZoneInfo(sleep_timezone)
+    except (ValueError, KeyError):
+        return ()
+    duration = max(1, min(1440, sleep_minutes))
+    raw_variation = settings.get("sleep_variation_minutes", 0)
+    variation = max(0, min(120, raw_variation)) if type(raw_variation) is int else 0
+    at_utc = at.astimezone(timezone.utc)
+    end_utc = end.astimezone(timezone.utc)
+    active_utc = (
+        (active_sleep_window[0].astimezone(timezone.utc), active_sleep_window[1].astimezone(timezone.utc))
+        if active_sleep_window is not None else None
+    )
+    completed_start_utc = None
+    completed_end_utc = None
+    if isinstance(sleep_execution, dict) and sleep_execution.get("state") == "awake":
+        try:
+            raw_s = sleep_execution.get("started_at")
+            raw_e = sleep_execution.get("ended_at")
+            if isinstance(raw_s, str) and raw_s and isinstance(raw_e, str) and raw_e:
+                cs = datetime.fromisoformat(raw_s)
+                ce = datetime.fromisoformat(raw_e)
+                if cs.tzinfo is not None and ce.tzinfo is not None and ce.astimezone(timezone.utc) <= at_utc:
+                    completed_start_utc = cs.astimezone(timezone.utc)
+                    completed_end_utc = ce.astimezone(timezone.utc)
+        except (ValueError, TypeError):
+            pass
+    from companion_v2.foundation.refs import RoleOwnerRef
+    owner = RoleOwnerRef(
+        context.scope.installation_id,
+        context.scope.bot_id,
+        context.role_binding.role.subject_id,
+    )
+    try:
+        first_day, first_due = project_sleep_occurrence(body_clock, context, owner, settings, at_utc)
+    except Exception:
+        return ()
+    windows = []
+    for day_offset in (0, 1):
+        schedule_day = first_day + timedelta(days=day_offset)
+        exact_start = (
+            first_due.astimezone(timezone.utc)
+            if day_offset == 0
+            else bedtime_at(owner, schedule_day, sleep_timezone, bedtime, variation)
+        )
+        nominal_start = datetime.combine(schedule_day, bedtime, tzinfo=sleep_zone).astimezone(timezone.utc)
+        nominal_end = nominal_start + timedelta(minutes=duration)
+        exact_end = exact_start + timedelta(minutes=duration)
+        proj_start = min(nominal_start, exact_start)
+        proj_end = max(exact_end, nominal_end + timedelta(minutes=variation))
+        if proj_end <= at_utc or proj_start >= end_utc:
+            continue
+        if active_utc is not None and proj_start < active_utc[1] and active_utc[0] < proj_end:
+            continue
+        if completed_start_utc is not None and completed_end_utc is not None:
+            if proj_start - timedelta(hours=4) <= completed_start_utc <= proj_end:
+                continue
+        windows.append((proj_start, proj_end))
+    return tuple(windows)
+
+
 def _sleep_execution_summary(app, context, at):
     """Privacy-safe live sleep execution facts (no chat or window-private text)."""
     body_clock = getattr(getattr(app, "role_state", None), "body_clock", None)
@@ -193,7 +275,7 @@ def _sleep_execution_summary(app, context, at):
     return summary
 
 
-def _projected_sleep_windows(sleep_schedule, sleep_execution, active_sleep_window, at, end, zone):
+def _scheduled_sleep_windows(sleep_schedule, sleep_execution, active_sleep_window, at, end, zone):
     """Project nominal sleep windows intersecting ``[at, end)`` in UTC.
 
     Skips windows already superseded by an active sleep execution receipt (which
@@ -988,14 +1070,33 @@ def capture(planner, context, instruction, mode, slot, occurrence=None, *, weath
             except (ValueError, TypeError):
                 active_sleep_window = None
     scheduled_sleep_windows = (
-        _projected_sleep_windows(sleep_schedule, sleep_execution, active_sleep_window, at, end, zone)
+        _scheduled_sleep_windows(sleep_schedule, sleep_execution, active_sleep_window, at, end, zone)
         if mode in ("daily", "intervention") else ()
+    )
+    projected_sleep_windows = (
+        _projected_sleep_windows(
+            app,
+            context,
+            at=at,
+            end=end,
+            active_sleep_window=active_sleep_window,
+            sleep_execution=sleep_execution,
+        )
+        if mode == "daily" else ()
     )
     if sleep_schedule is not None:
         sleep_schedule_doc = dict(sleep_schedule)
         if scheduled_sleep_windows:
             sleep_schedule_doc["next_sleep_start"] = scheduled_sleep_windows[0][0].astimezone(zone).isoformat()
             sleep_schedule_doc["next_sleep_end"] = scheduled_sleep_windows[0][1].astimezone(zone).isoformat()
+        if projected_sleep_windows:
+            sleep_schedule_doc["projected_sleep_windows"] = [
+                {
+                    "start": max(p_start, at_utc).astimezone(zone).isoformat(),
+                    "end": min(p_end, end.astimezone(timezone.utc)).astimezone(zone).isoformat(),
+                }
+                for p_start, p_end in projected_sleep_windows
+            ]
         size = len(json.dumps(sleep_schedule_doc, ensure_ascii=False, separators=(",", ":")))
         if used_chars + size <= MATERIAL_CHARS:
             material["sleep_schedule"] = sleep_schedule_doc
@@ -1136,6 +1237,7 @@ def capture(planner, context, instruction, mode, slot, occurrence=None, *, weath
          "fixed_weekly_windows": tuple(fixed_weekly_windows),
          "active_sleep_window": active_sleep_window,
          "scheduled_sleep_windows": scheduled_sleep_windows,
+         "projected_sleep_windows": projected_sleep_windows,
          "occupied_intervals": occupied_intervals, "occupied_occurrences": occupied_summaries,
          "free_from": in_progress_end,
          "calendar_active_since": active_since,

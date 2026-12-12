@@ -129,15 +129,25 @@ def sleep_schedule_summary(settings: dict | None) -> dict | None:
     except ValueError:
         return None
     start_minutes = parsed.hour * 60 + parsed.minute
-    wake_minutes = (start_minutes + max(1, min(1440, sleep_minutes))) % (24 * 60)
+    duration = max(1, min(1440, sleep_minutes))
+    wake_minutes = (start_minutes + duration) % (24 * 60)
     expected_wake = f"{wake_minutes // 60:02d}:{wake_minutes % 60:02d}"
-    return {
+    summary = {
         "enabled": bool(settings.get("sleep_enabled", False)),
         "sleep_time": sleep_time,
         "timezone": sleep_timezone,
         "duration_minutes": sleep_minutes,
         "expected_wake_time": expected_wake,
     }
+    raw_variation = settings.get("sleep_variation_minutes")
+    if type(raw_variation) is int and raw_variation > 0:
+        variation = min(120, raw_variation)
+        latest_wake_minutes = (wake_minutes + variation) % (24 * 60)
+        summary["variation_minutes"] = variation
+        summary["latest_expected_wake_time"] = (
+            f"{latest_wake_minutes // 60:02d}:{latest_wake_minutes % 60:02d}"
+        )
+    return summary
 
 
 def sleep_rhythm(now: datetime, next_sleep_at: datetime | None, body_sleep: dict | None) -> dict:

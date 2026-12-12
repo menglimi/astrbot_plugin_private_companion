@@ -506,68 +506,87 @@ class CalendarPlanning:
                 weather = await asyncio.wait_for(self.weather_port.fetch(location), timeout=6)
             except Exception as error:
                 logger.warning("V2 planning weather fetch failed: %s", type(error).__name__)
+
         dedup_key = None
-        with self.runtime.transaction() as connection:
-            if automatic:
-                claimed, prior_task_id = self._claim_automatic(connection, context, slot, identifier)
-                if not claimed:
-                    return {"state": "already_attempted", "mode": mode,
-                            "task_id": prior_task_id or identifier, "replayed": True}
-            job = capture(self, context, instruction, mode, slot, occurrence,
-                          weather=weather, weather_location=location, manual=manual, refresh=refresh,
-                          role_global=automatic)
-            if intervention:
-                job["intervention"] = True
-                job["input_epoch"] = (expected_input_epoch if expected_input_epoch is not None
-                                       else self.app.state_maintenance._input_epochs.get(context.key, 0))
-            role_key = self.app.calendar.records.role_key(context)
-            context_hash = _planning_context_hash(role_key, mode, job)
-            if not refresh:
-                dedup_key = _planning_context_dedup_key(role_key, mode, context_hash, job["at"])
-                dedup_row = connection.execute(
-                    "SELECT value FROM runtime_metadata WHERE key = ?",
-                    (dedup_key,),
-                ).fetchone()
-                if dedup_row is not None:
-                    prior_dedup_id = json.loads(dedup_row["value"]).get("task_id") or identifier
-                    if automatic:
-                        marker_key = self._automatic_marker_key(context, slot)
-                        marker = connection.execute(
-                            "SELECT value FROM runtime_metadata WHERE key = ?",
-                            (marker_key,),
-                        ).fetchone()
-                        if marker is not None and json.loads(marker["value"]).get("task_id") == identifier:
-                            connection.execute("DELETE FROM runtime_metadata WHERE key = ?", (marker_key,))
-                    return {
-                        "state": "already_attempted",
-                        "mode": mode,
-                        "task_id": prior_dedup_id,
-                        "replayed": True,
-                        "dedup_reason": "context_hash_15m_bucket",
-                    }
-            reservation = require(self.operations.reserve(OperationRef(identifier, OWNER, context.scope,
-                VersionRef(identifier, 1), identifier), parameter_hash=digest([role_key, mode, slot]),
-                observed_at=job["at"]))
-            if reservation.replayed:
-                return {"state": "already_attempted", "mode": mode, "task_id": identifier, "replayed": True}
-            if dedup_key is not None:
-                connection.execute(
-                    """INSERT INTO runtime_metadata(key, value) VALUES (?, ?)
-                    ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
-                    (dedup_key, encode({
-                        "task_id": identifier,
-                        "context_hash": context_hash,
-                        "mode": mode,
-                        "at": stamp(job["at"]),
-                    })),
-                )
-            self.pending[identifier] = job
-            try:
-                require(self.tasks.submit(TaskSpec(identifier, context, KIND, digest(job), identifier,
-                    job["at"], min(job["end"], job["at"] + timedelta(seconds=PLANNING_BUDGET_SECONDS)))))
-            except BaseException:
+
+        def _submit_planning_tx():
+            nonlocal dedup_key
+            with self.runtime.transaction() as connection:
+                if automatic:
+                    claimed, prior_task_id = self._claim_automatic(connection, context, slot, identifier)
+                    if not claimed:
+                        return {"state": "already_attempted", "mode": mode,
+                                "task_id": prior_task_id or identifier, "replayed": True}
+                job = capture(self, context, instruction, mode, slot, occurrence,
+                              weather=weather, weather_location=location, manual=manual, refresh=refresh,
+                              role_global=automatic)
+                if intervention:
+                    job["intervention"] = True
+                    job["input_epoch"] = (expected_input_epoch if expected_input_epoch is not None
+                                           else self.app.state_maintenance._input_epochs.get(context.key, 0))
+                role_key = self.app.calendar.records.role_key(context)
+                context_hash = _planning_context_hash(role_key, mode, job)
+                if not refresh:
+                    dedup_key = _planning_context_dedup_key(role_key, mode, context_hash, job["at"])
+                    dedup_row = connection.execute(
+                        "SELECT value FROM runtime_metadata WHERE key = ?",
+                        (dedup_key,),
+                    ).fetchone()
+                    if dedup_row is not None:
+                        prior_dedup_id = json.loads(dedup_row["value"]).get("task_id") or identifier
+                        if automatic:
+                            marker_key = self._automatic_marker_key(context, slot)
+                            marker = connection.execute(
+                                "SELECT value FROM runtime_metadata WHERE key = ?",
+                                (marker_key,),
+                            ).fetchone()
+                            if marker is not None and json.loads(marker["value"]).get("task_id") == identifier:
+                                connection.execute("DELETE FROM runtime_metadata WHERE key = ?", (marker_key,))
+                        return {
+                            "state": "already_attempted",
+                            "mode": mode,
+                            "task_id": prior_dedup_id,
+                            "replayed": True,
+                            "dedup_reason": "context_hash_15m_bucket",
+                        }
+                reservation = require(self.operations.reserve(OperationRef(identifier, OWNER, context.scope,
+                    VersionRef(identifier, 1), identifier), parameter_hash=digest([role_key, mode, slot]),
+                    observed_at=job["at"]))
+                if reservation.replayed:
+                    return {"state": "already_attempted", "mode": mode, "task_id": identifier, "replayed": True}
+                if dedup_key is not None:
+                    connection.execute(
+                        """INSERT INTO runtime_metadata(key, value) VALUES (?, ?)
+                        ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
+                        (dedup_key, encode({
+                            "task_id": identifier,
+                            "context_hash": context_hash,
+                            "mode": mode,
+                            "at": stamp(job["at"]),
+                        })),
+                    )
+                self.pending[identifier] = job
+                try:
+                    require(self.tasks.submit(TaskSpec(identifier, context, KIND, digest(job), identifier,
+                        job["at"], min(job["end"], job["at"] + timedelta(seconds=PLANNING_BUDGET_SECONDS)))))
+                except BaseException:
+                    self.pending.pop(identifier, None)
+                    raise
+            return None
+
+        # A cancelled to_thread await cannot stop an active SQLite transaction.
+        # Keep the job until its reservation has either committed or rolled back.
+        submission = asyncio.create_task(asyncio.to_thread(_submit_planning_tx))
+        try:
+            replayed_report = await asyncio.shield(submission)
+        except asyncio.CancelledError:
+            if await submission is None:
                 self.pending.pop(identifier, None)
-                raise
+                await asyncio.to_thread(self._deferred_admission, context, slot, identifier,
+                                        automatic=automatic, dedup_key=dedup_key)
+            raise
+        if replayed_report is not None:
+            return replayed_report
         try:
             result = require(await self.runner.run(context, identifier))
             task = result.task
@@ -576,7 +595,8 @@ class CalendarPlanning:
                 report["code"] = result.failure_code
             if result.retry_at is not None:
                 report.update(state="deferred", retry_at=result.retry_at.isoformat())
-                self._deferred_admission(context, slot, identifier, automatic=automatic, dedup_key=dedup_key)
+                await asyncio.to_thread(self._deferred_admission, context, slot, identifier,
+                                        automatic=automatic, dedup_key=dedup_key)
             if identifier in self.committed:
                 saved_result = self.results.get(self.app.calendar.records.role_key(context),
                                                 self.results.get(context.key, {}))
@@ -737,217 +757,228 @@ class CalendarPlanning:
         )
         try:
             await self.guard(context, job["instruction"])
-            receipts = []
-            replaced = 0
-            cancelled_foreign_tz = False
-            with self.runtime.transaction() as connection:
-                run.validate()
-                run.begin_effect()
-                if planned_queries:
-                    from companion_v2.proactive.exploration import store_planned_queries
-                    store_planned_queries(connection, context, planned_queries, at=job["at"])
-                if outfit:
-                    day = job["at"].astimezone(ZoneInfo(effective_tz)).date().isoformat()
-                    connection.execute(
-                        "INSERT INTO runtime_metadata(key, value) VALUES (?, ?) "
-                        "ON CONFLICT(key) DO UPDATE SET value = excluded.value "
-                        "WHERE (CASE WHEN json_valid(runtime_metadata.value) "
-                        "THEN json_extract(runtime_metadata.value, '$.planned_at') END) IS NULL "
-                        "OR json_extract(runtime_metadata.value, '$.planned_at') <= "
-                        "json_extract(excluded.value, '$.planned_at')",
-                        (self._outfit_key(context, role_global=job["role_global"]),
-                         encode({"local_date": day, "planned_at": stamp(job["at"]), **outfit})),
-                    )
-                reference_hints = list(job.get("reference_hints") or ())
-                if job.get("intervention"):
-                    for index, change in enumerate(items):
-                        if change["action"] == "create":
-                            identifier = "planned-intervention-" + digest([run.task.task_id, index])
-                            planning_meta = {"mode": "intervention", "slot": job["slot"]}
-                            for field in ("interruptibility", "room_category", "outing_kind", "activity_kind"):
-                                if field in change:
-                                    planning_meta[field] = change[field]
-                            if reference_hints:
-                                planning_meta["reference_hints"] = reference_hints
-                            self.app.calendar.command(context, identifier=identifier, action="create",
-                                expected_revision=0, operation_key=run.task.task_id + ":" + str(index),
-                                data=change["data"], sources=(),
-                                planning=planning_meta)
-                        else:
-                            self.app.calendar.command(context, identifier=change["id"],
-                                action={"move": "exception", "refine": "refine", "cancel": "cancel"}[change["action"]],
-                                expected_revision=change["expected_revision"],
-                                operation_key=run.task.task_id + ":" + str(index),
-                                data=change["data"], sources=())
-                elif job["mode"] == "refine":
-                    selected = job["occurrence"]
-                    receipts.append(self.app.calendar.command(context, identifier=selected["id"], action="refine",
-                        expected_revision=selected["revision"], operation_key=run.task.task_id + ":detail",
-                        data={"sequence": selected["sequence"], "detail": items}, sources=()))
-                else:
-                    cutover = self.tasks.now()
-                    cutover_utc = cutover.astimezone(timezone.utc)
-                    if job["refresh_plans"]:
-                        items = [
-                            (event, basis) for event, basis in items
-                            if (datetime.fromisoformat(event["schedule"]["anchor"]) >= cutover
-                                or ((basis.get("fixed") is True or basis.get("source") == "weekly_schedule")
-                                    and datetime.fromisoformat(event["schedule"]["anchor"])
-                                    + timedelta(minutes=event["duration_minutes"]) > cutover))
-                        ]
-                    cancelled_ids = set()
-                    if job["refresh_plans"] and items:
-                        for selected in job["refresh_plans"]:
-                            is_foreign = bool(selected.get("foreign_timezone"))
-                            if not is_foreign and (not items or datetime.fromisoformat(selected["start"]) < cutover):
-                                continue
-                            receipts.append(self.app.calendar.command(context, identifier=selected["id"],
-                                action="cancel", expected_revision=selected["revision"],
-                                operation_key=run.task.task_id + ":replace:" + selected["id"],
-                                sources=()))
-                            cancelled_ids.add(selected["id"])
-                            if is_foreign:
-                                cancelled_foreign_tz = True
-                            replaced += 1
-                    if job["mode"] == "horizon" and items:
-                        zone = ZoneInfo(resolve_planning_timezone(job["settings"]))
-                        deduped_horizon = []
-                        for event, basis in items:
-                            item_day = datetime.fromisoformat(event["schedule"]["anchor"]).astimezone(zone).date().isoformat()
-                            duplicate_idx = next(
-                                (idx for idx, (kept_event, _kept_basis) in enumerate(deduped_horizon)
-                                 if datetime.fromisoformat(kept_event["schedule"]["anchor"]).astimezone(zone).date().isoformat() == item_day
-                                 and themes_similar(kept_event["title"], event["title"])),
-                                None,
-                            )
-                            if duplicate_idx is not None:
-                                kept_detail = str(deduped_horizon[duplicate_idx][0].get("detail") or "")
-                                new_detail = str(event.get("detail") or "")
-                                if len(new_detail) >= len(kept_detail):
-                                    deduped_horizon[duplicate_idx] = (event, basis)
+
+            def _commit_planning_tx():
+                nonlocal items, rejected
+                receipts = []
+                replaced_count = 0
+                cancelled_foreign = False
+                with self.runtime.transaction() as connection:
+                    run.validate()
+                    run.begin_effect()
+                    if planned_queries:
+                        from companion_v2.proactive.exploration import store_planned_queries
+                        store_planned_queries(connection, context, planned_queries, at=job["at"])
+                    if outfit:
+                        day = job["at"].astimezone(ZoneInfo(effective_tz)).date().isoformat()
+                        connection.execute(
+                            "INSERT INTO runtime_metadata(key, value) VALUES (?, ?) "
+                            "ON CONFLICT(key) DO UPDATE SET value = excluded.value "
+                            "WHERE (CASE WHEN json_valid(runtime_metadata.value) "
+                            "THEN json_extract(runtime_metadata.value, '$.planned_at') END) IS NULL "
+                            "OR json_extract(runtime_metadata.value, '$.planned_at') <= "
+                            "json_extract(excluded.value, '$.planned_at')",
+                            (self._outfit_key(context, role_global=job["role_global"]),
+                             encode({"local_date": day, "planned_at": stamp(job["at"]), **outfit})),
+                        )
+                    reference_hints = list(job.get("reference_hints") or ())
+                    if job.get("intervention"):
+                        for index, change in enumerate(items):
+                            if change["action"] == "create":
+                                identifier = "planned-intervention-" + digest([run.task.task_id, index])
+                                planning_meta = {"mode": "intervention", "slot": job["slot"]}
+                                for field in ("interruptibility", "room_category", "outing_kind", "activity_kind"):
+                                    if field in change:
+                                        planning_meta[field] = change[field]
+                                if reference_hints:
+                                    planning_meta["reference_hints"] = reference_hints
+                                self.app.calendar.command(context, identifier=identifier, action="create",
+                                    expected_revision=0, operation_key=run.task.task_id + ":" + str(index),
+                                    data=change["data"], sources=(),
+                                    planning=planning_meta)
                             else:
-                                deduped_horizon.append((event, basis))
-                        items = deduped_horizon
-                        for event, _basis in items:
-                            item_day = datetime.fromisoformat(event["schedule"]["anchor"]).astimezone(zone).date().isoformat()
-                            for candidate in (job.get("horizon_candidates") or ()):
-                                if candidate["id"] in cancelled_ids:
+                                self.app.calendar.command(context, identifier=change["id"],
+                                    action={"move": "exception", "refine": "refine", "cancel": "cancel"}[change["action"]],
+                                    expected_revision=change["expected_revision"],
+                                    operation_key=run.task.task_id + ":" + str(index),
+                                    data=change["data"], sources=())
+                    elif job["mode"] == "refine":
+                        selected = job["occurrence"]
+                        receipts.append(self.app.calendar.command(context, identifier=selected["id"], action="refine",
+                            expected_revision=selected["revision"], operation_key=run.task.task_id + ":detail",
+                            data={"sequence": selected["sequence"], "detail": items}, sources=()))
+                    else:
+                        cutover = self.tasks.now()
+                        cutover_utc = cutover.astimezone(timezone.utc)
+                        if job["refresh_plans"]:
+                            items = [
+                                (event, basis) for event, basis in items
+                                if (datetime.fromisoformat(event["schedule"]["anchor"]) >= cutover
+                                    or ((basis.get("fixed") is True or basis.get("source") == "weekly_schedule")
+                                        and datetime.fromisoformat(event["schedule"]["anchor"])
+                                        + timedelta(minutes=event["duration_minutes"]) > cutover))
+                            ]
+                        cancelled_ids = set()
+                        if job["refresh_plans"] and items:
+                            for selected in job["refresh_plans"]:
+                                is_foreign = bool(selected.get("foreign_timezone"))
+                                if not is_foreign and (not items or datetime.fromisoformat(selected["start"]) < cutover):
                                     continue
-                                if candidate["local_date"] != item_day:
+                                receipts.append(self.app.calendar.command(context, identifier=selected["id"],
+                                    action="cancel", expected_revision=selected["revision"],
+                                    operation_key=run.task.task_id + ":replace:" + selected["id"],
+                                    sources=()))
+                                cancelled_ids.add(selected["id"])
+                                if is_foreign:
+                                    cancelled_foreign = True
+                                replaced_count += 1
+                        if job["mode"] == "horizon" and items:
+                            zone = ZoneInfo(resolve_planning_timezone(job["settings"]))
+                            deduped_horizon = []
+                            for event, basis in items:
+                                item_day = datetime.fromisoformat(event["schedule"]["anchor"]).astimezone(zone).date().isoformat()
+                                duplicate_idx = next(
+                                    (idx for idx, (kept_event, _kept_basis) in enumerate(deduped_horizon)
+                                     if datetime.fromisoformat(kept_event["schedule"]["anchor"]).astimezone(zone).date().isoformat() == item_day
+                                     and themes_similar(kept_event["title"], event["title"])),
+                                    None,
+                                )
+                                if duplicate_idx is not None:
+                                    kept_detail = str(deduped_horizon[duplicate_idx][0].get("detail") or "")
+                                    new_detail = str(event.get("detail") or "")
+                                    if len(new_detail) >= len(kept_detail):
+                                        deduped_horizon[duplicate_idx] = (event, basis)
+                                else:
+                                    deduped_horizon.append((event, basis))
+                            items = deduped_horizon
+                            for event, _basis in items:
+                                item_day = datetime.fromisoformat(event["schedule"]["anchor"]).astimezone(zone).date().isoformat()
+                                for candidate in (job.get("horizon_candidates") or ()):
+                                    if candidate["id"] in cancelled_ids:
+                                        continue
+                                    if candidate["local_date"] != item_day:
+                                        continue
+                                    if datetime.fromisoformat(candidate["start"]) < cutover:
+                                        continue
+                                    if themes_similar(event["title"], candidate["title"]):
+                                        receipts.append(self.app.calendar.command(
+                                            context,
+                                            identifier=candidate["id"],
+                                            action="cancel",
+                                            expected_revision=candidate["revision"],
+                                            operation_key=run.task.task_id + ":horizon-replace:" + candidate["id"],
+                                            sources=(),
+                                        ))
+                                        cancelled_ids.add(candidate["id"])
+                                        replaced_count += 1
+                        saved_items = []
+                        commit_rejected = list(rejected)
+                        if items:
+                            cand_windows = [
+                                (
+                                    datetime.fromisoformat(event["schedule"]["anchor"]).astimezone(timezone.utc),
+                                    datetime.fromisoformat(event["schedule"]["anchor"]).astimezone(timezone.utc)
+                                    + timedelta(minutes=event["duration_minutes"]),
+                                )
+                                for event, _ in items
+                            ]
+                            span_start = min(s for s, _ in cand_windows)
+                            span_end = min(max(e for _, e in cand_windows), span_start + timedelta(days=31))
+                            live_occurrences = []
+                            if span_start < span_end:
+                                live_page = self.app.calendar.occurrences(
+                                    context, start=span_start, end=span_end, kinds=("role_plan",),
+                                )
+                                for occ in live_page.get("items", ()):
+                                    if occ.get("kind") != "role_plan" or occ.get("state") != "accepted":
+                                        continue
+                                    if occ.get("id") in cancelled_ids:
+                                        continue
+                                    live_occurrences.append((
+                                        occ,
+                                        datetime.fromisoformat(occ["start"]).astimezone(timezone.utc),
+                                        datetime.fromisoformat(occ["end"]).astimezone(timezone.utc),
+                                    ))
+                            committed_spans = []
+                            for index, ((event, basis), (cand_start, cand_end)) in enumerate(zip(items, cand_windows)):
+                                if any(cand_start < cs_e and cs_s < cand_end for cs_s, cs_e in committed_spans):
+                                    commit_rejected.append({"index": index, "code": "overlapping_plan"})
                                     continue
-                                if datetime.fromisoformat(candidate["start"]) < cutover:
+                                overlapping = [
+                                    (occ, occ_s, occ_e)
+                                    for occ, occ_s, occ_e in live_occurrences
+                                    if occ["id"] not in cancelled_ids and cand_start < occ_e and occ_s < cand_end
+                                ]
+                                stale_to_cancel = []
+                                blocked_by_immutable = False
+                                for occ, occ_s, _occ_e in overlapping:
+                                    record = self.app.calendar.records.get(context, occ["id"])
+                                    replaceable = (
+                                        record is not None
+                                        and occ_s >= cutover_utc
+                                        and record.get("state") == "accepted"
+                                        and (record.get("planning") or {}).get("mode") == "daily"
+                                        and (record.get("schedule") or {}).get("frequency") == "once"
+                                        and not record.get("exceptions")
+                                        and not record.get("reminder_id")
+                                        and (record.get("changed_by") or {}).get("kind") != "human"
+                                    )
+                                    if replaceable:
+                                        stale_to_cancel.append(record)
+                                    else:
+                                        blocked_by_immutable = True
+                                        break
+                                if blocked_by_immutable:
+                                    commit_rejected.append({"index": index, "code": "overlapping_plan"})
                                     continue
-                                if themes_similar(event["title"], candidate["title"]):
+                                for stale_rec in stale_to_cancel:
+                                    if stale_rec["id"] in cancelled_ids:
+                                        continue
                                     receipts.append(self.app.calendar.command(
-                                        context,
-                                        identifier=candidate["id"],
-                                        action="cancel",
-                                        expected_revision=candidate["revision"],
-                                        operation_key=run.task.task_id + ":horizon-replace:" + candidate["id"],
+                                        context, identifier=stale_rec["id"], action="cancel",
+                                        expected_revision=stale_rec["revision"],
+                                        operation_key=run.task.task_id + ":overlap:" + stale_rec["id"],
                                         sources=(),
                                     ))
-                                    cancelled_ids.add(candidate["id"])
-                                    replaced += 1
-                    saved_items = []
-                    commit_rejected = list(rejected)
-                    if items:
-                        cand_windows = [
-                            (
-                                datetime.fromisoformat(event["schedule"]["anchor"]).astimezone(timezone.utc),
-                                datetime.fromisoformat(event["schedule"]["anchor"]).astimezone(timezone.utc)
-                                + timedelta(minutes=event["duration_minutes"]),
-                            )
-                            for event, _ in items
-                        ]
-                        span_start = min(s for s, _ in cand_windows)
-                        span_end = min(max(e for _, e in cand_windows), span_start + timedelta(days=31))
-                        live_occurrences = []
-                        if span_start < span_end:
-                            live_page = self.app.calendar.occurrences(
-                                context, start=span_start, end=span_end, kinds=("role_plan",),
-                            )
-                            for occ in live_page.get("items", ()):
-                                if occ.get("kind") != "role_plan" or occ.get("state") != "accepted":
-                                    continue
-                                if occ.get("id") in cancelled_ids:
-                                    continue
-                                live_occurrences.append((
-                                    occ,
-                                    datetime.fromisoformat(occ["start"]).astimezone(timezone.utc),
-                                    datetime.fromisoformat(occ["end"]).astimezone(timezone.utc),
-                                ))
-                        committed_spans = []
-                        for index, ((event, basis), (cand_start, cand_end)) in enumerate(zip(items, cand_windows)):
-                            if any(cand_start < cs_e and cs_s < cand_end for cs_s, cs_e in committed_spans):
-                                commit_rejected.append({"index": index, "code": "overlapping_plan"})
-                                continue
-                            overlapping = [
-                                (occ, occ_s, occ_e)
-                                for occ, occ_s, occ_e in live_occurrences
-                                if occ["id"] not in cancelled_ids and cand_start < occ_e and occ_s < cand_end
-                            ]
-                            stale_to_cancel = []
-                            blocked_by_immutable = False
-                            for occ, occ_s, _occ_e in overlapping:
-                                record = self.app.calendar.records.get(context, occ["id"])
-                                replaceable = (
-                                    record is not None
-                                    and occ_s >= cutover_utc
-                                    and record.get("state") == "accepted"
-                                    and (record.get("planning") or {}).get("mode") == "daily"
-                                    and (record.get("schedule") or {}).get("frequency") == "once"
-                                    and not record.get("exceptions")
-                                    and not record.get("reminder_id")
-                                    and (record.get("changed_by") or {}).get("kind") != "human"
-                                )
-                                if replaceable:
-                                    stale_to_cancel.append(record)
-                                else:
-                                    blocked_by_immutable = True
-                                    break
-                            if blocked_by_immutable:
-                                commit_rejected.append({"index": index, "code": "overlapping_plan"})
-                                continue
-                            for stale_rec in stale_to_cancel:
-                                if stale_rec["id"] in cancelled_ids:
-                                    continue
-                                receipts.append(self.app.calendar.command(
-                                    context, identifier=stale_rec["id"], action="cancel",
-                                    expected_revision=stale_rec["revision"],
-                                    operation_key=run.task.task_id + ":overlap:" + stale_rec["id"],
-                                    sources=(),
-                                ))
-                                cancelled_ids.add(stale_rec["id"])
-                                replaced += 1
-                            identifier = "planned-" + digest([run.task.task_id, index])
-                            plan_meta = dict(basis)
-                            if reference_hints and event.get("kind") == "role_plan":
-                                plan_meta["reference_hints"] = reference_hints
-                            receipts.append(self.app.calendar.command(context, identifier=identifier, action="create",
-                                expected_revision=0, operation_key=run.task.task_id + ":" + str(index),
-                                data=event, sources=(), planning=plan_meta))
-                            committed_spans.append((cand_start, cand_end))
-                            saved_items.append((event, basis))
-                    items = saved_items
-                    rejected = tuple(commit_rejected)
-                require(self.operations.transition(run.task.task_id, expected_state=OperationState.ACCEPTED,
-                    next_state=OperationState.COMPLETED, observed_at=self.tasks.now()))
-                self.committed.add(run.task.task_id)
-                run.record_operation(run.task.task_id)
+                                    cancelled_ids.add(stale_rec["id"])
+                                    replaced_count += 1
+                                identifier = "planned-" + digest([run.task.task_id, index])
+                                plan_meta = dict(basis)
+                                if reference_hints and event.get("kind") == "role_plan":
+                                    plan_meta["reference_hints"] = reference_hints
+                                receipts.append(self.app.calendar.command(context, identifier=identifier, action="create",
+                                    expected_revision=0, operation_key=run.task.task_id + ":" + str(index),
+                                    data=event, sources=(), planning=plan_meta))
+                                committed_spans.append((cand_start, cand_end))
+                                saved_items.append((event, basis))
+                        items = saved_items
+                        rejected = tuple(commit_rejected)
+                    require(self.operations.transition(run.task.task_id, expected_state=OperationState.ACCEPTED,
+                        next_state=OperationState.COMPLETED, observed_at=self.tasks.now()))
+                    self.committed.add(run.task.task_id)
+                    run.record_operation(run.task.task_id)
+                return replaced_count, cancelled_foreign
+
+            commit = asyncio.create_task(asyncio.to_thread(_commit_planning_tx))
+            try:
+                replaced, cancelled_foreign_tz = await asyncio.shield(commit)
+            except asyncio.CancelledError:
+                await commit
+                raise
             self._set_result(context, {"state": "succeeded", "mode": job["mode"], "task_id": run.task.task_id,
                                        "saved": len(items), "replaced": replaced, "rejected": list(rejected)})
             if cancelled_foreign_tz:
                 mark_stale = getattr(getattr(self.app, "state_maintenance", None), "mark_state_stale", None)
                 if callable(mark_stale):
                     try:
-                        mark_stale(context, reason="timezone_changed", at=self.tasks.now())
+                        await asyncio.to_thread(mark_stale, context, reason="timezone_changed", at=self.tasks.now())
                     except Exception:
                         pass
             if job["mode"] in ("refine", "intervention") or (job["mode"] == "daily" and items):
                 mark_cal = getattr(getattr(self.app, "state_maintenance", None), "mark_calendar_changed", None)
                 if callable(mark_cal):
                     try:
-                        mark_cal(context, at=self.tasks.now())
+                        await asyncio.to_thread(mark_cal, context, at=self.tasks.now())
                     except Exception:
                         pass
             emitter = (

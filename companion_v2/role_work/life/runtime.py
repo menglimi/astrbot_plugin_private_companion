@@ -3,9 +3,11 @@
 import asyncio
 from collections import Counter
 from dataclasses import replace
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, time, timedelta, timezone
 import json
 from zoneinfo import ZoneInfo
+
+from companion_v2.agenda.models import Schedule
 
 from companion_v2.agenda.planning_config import (
     configured_annual_calendars,
@@ -63,6 +65,36 @@ _WAKE_RETRY_BACKOFF_SECONDS = (15, 60, 300)
 _DREAM_RECENT_WINDOW = timedelta(hours=24)
 _SLEEP_ALARM_META_PREFIX = "role.life.sleep-alarm.v1:"
 _FIXED_ALARM_BUFFER = timedelta(minutes=45)
+_MIN_TRIMMED_MORNING_PLAN_MINUTES = 15
+_MIN_SHIFTED_MORNING_PLAN_MINUTES = 10
+
+
+def _ceil_minute_utc(dt: datetime) -> datetime:
+    utc = dt.astimezone(timezone.utc)
+    if utc.second == 0 and utc.microsecond == 0:
+        return utc
+    return utc.replace(second=0, microsecond=0) + timedelta(minutes=1)
+
+
+def _is_auto_planned_mutable_role_plan(record: dict | None) -> bool:
+    if not isinstance(record, dict):
+        return False
+    if record.get("kind") != "role_plan" or record.get("state") != "accepted":
+        return False
+    planning = record.get("planning")
+    if not isinstance(planning, dict) or planning.get("mode") not in ("daily", "horizon"):
+        return False
+    if planning.get("fixed") is True or planning.get("source") == "weekly_schedule":
+        return False
+    schedule = record.get("schedule")
+    if not isinstance(schedule, dict) or schedule.get("frequency") != "once":
+        return False
+    if record.get("exceptions") or record.get("reminder_id") or record.get("sources"):
+        return False
+    changed_by = record.get("changed_by")
+    if isinstance(changed_by, dict) and changed_by.get("kind") == "human":
+        return False
+    return True
 _OVERSLEEP_ALARM_HORIZON = timedelta(minutes=45)
 _BEDTIME_QUIET_LEAD = timedelta(minutes=15)
 _RESUME_EXTENDED_OVERSLEEP_CUTOFF = timedelta(minutes=15)
@@ -690,6 +722,8 @@ class RoleLifeRuntime:
             work=work, sleep=receipt))
         if alarm_at is not None and due_at == alarm_at:
             self._mark_sleep_alarm_capped(saved.activity_id, alarm_at=due_at, natural_due_at=natural_due)
+        if sleep_kind == "night":
+            self._nudge_morning_plans_past_sleep_end(now, due_at, sleep_activity_id=saved.activity_id)
         self.app.notify()
         emitter = getattr(self.app, "emit_extension_event", None) or getattr(self.runtime, "emit_extension_event", None)
         if callable(emitter):
@@ -708,6 +742,134 @@ class RoleLifeRuntime:
             except Exception:
                 pass
         return saved
+
+    def _nudge_morning_plans_past_sleep_end(
+        self,
+        sleep_start: datetime,
+        sleep_end: datetime,
+        *,
+        sleep_activity_id: str,
+    ) -> int:
+        """Nudge/trim auto-planned morning wake-up blocks overlapped by physical sleep variation.
+
+        Never touches human-edited plans, fixed weekly schedules, reminders, recurring series,
+        or evidence-backed commitments.
+        """
+        calendar = getattr(self.app, "calendar", None)
+        if calendar is None or self.context is None or sleep_end <= sleep_start:
+            return 0
+        sleep_start_utc = sleep_start.astimezone(timezone.utc)
+        sleep_end_utc = sleep_end.astimezone(timezone.utc)
+        query_end = min(sleep_end_utc + timedelta(hours=6), sleep_start_utc + timedelta(days=2))
+        try:
+            page = calendar.occurrences(
+                self.context,
+                start=sleep_start_utc,
+                end=query_end,
+                kinds=("role_plan", "commitment"),
+            )
+        except TaskError:
+            return 0
+        parsed = []
+        for item in page.get("items", ()):
+            if item.get("state") != "accepted":
+                continue
+            try:
+                occ_start = datetime.fromisoformat(item["start"]).astimezone(timezone.utc)
+                occ_end = datetime.fromisoformat(item["end"]).astimezone(timezone.utc)
+            except (KeyError, TypeError, ValueError):
+                continue
+            parsed.append((item, occ_start, occ_end))
+        parsed.sort(key=lambda entry: (entry[1], entry[2], entry[0].get("id", "")))
+        overlapping = [
+            (item, occ_start, occ_end)
+            for item, occ_start, occ_end in parsed
+            if item.get("kind") == "role_plan" and sleep_start_utc < occ_start < sleep_end_utc
+        ]
+        if not overlapping:
+            return 0
+        try:
+            calendar.access.check(self.context, "calendar.write")
+        except TaskError:
+            return 0
+        adjusted = 0
+        cursor_end = _ceil_minute_utc(sleep_end_utc)
+        handled_ids: set[str] = set()
+        for item, occ_start, occ_end in overlapping:
+            rec_id = item.get("id")
+            if not rec_id or rec_id in handled_ids:
+                continue
+            record = calendar.records.get(self.context, rec_id)
+            if not _is_auto_planned_mutable_role_plan(record):
+                continue
+            handled_ids.add(rec_id)
+            new_start = max(cursor_end, _ceil_minute_utc(sleep_end_utc))
+            tz_name = record["schedule"]["timezone_name"]
+            try:
+                zone = ZoneInfo(tz_name)
+                local_day_end = datetime.combine(
+                    new_start.astimezone(zone).date() + timedelta(days=1),
+                    time.min,
+                    tzinfo=zone,
+                ).astimezone(timezone.utc)
+            except (KeyError, ValueError):
+                local_day_end = new_start + timedelta(hours=6)
+            later_starts = [
+                other_start
+                for other, other_start, _other_end in parsed
+                if other.get("id") != rec_id
+                and other.get("id") not in handled_ids
+                and other_start >= occ_end
+            ]
+            next_boundary = min(later_starts, default=local_day_end)
+            if local_day_end < next_boundary:
+                next_boundary = local_day_end
+            orig_minutes = int(record["duration_minutes"])
+            trimmed_minutes = int((occ_end - new_start).total_seconds() // 60)
+            if trimmed_minutes >= _MIN_TRIMMED_MORNING_PLAN_MINUTES and occ_end <= next_boundary:
+                new_minutes = trimmed_minutes
+            else:
+                available_minutes = int((next_boundary - new_start).total_seconds() // 60)
+                if available_minutes < _MIN_SHIFTED_MORNING_PLAN_MINUTES:
+                    try:
+                        calendar.command(
+                            self.context,
+                            identifier=rec_id,
+                            action="cancel",
+                            expected_revision=record["revision"],
+                            operation_key=f"sleep-nudge-cancel:{sleep_activity_id}:{rec_id}",
+                            sources=(),
+                        )
+                        adjusted += 1
+                    except TaskError:
+                        continue
+                    continue
+                new_minutes = min(orig_minutes, available_minutes)
+            detail_text = (record.get("details") or {}).get("0") or record["detail"]
+            updated_data = {
+                "kind": "role_plan",
+                "title": record["title"],
+                "detail": detail_text,
+                "schedule": json.loads(encode(Schedule(new_start, tz_name))),
+                "duration_minutes": new_minutes,
+                "presence": record.get("presence", ""),
+            }
+            try:
+                calendar.command(
+                    self.context,
+                    identifier=rec_id,
+                    action="revise",
+                    expected_revision=record["revision"],
+                    operation_key=f"sleep-nudge:{sleep_activity_id}:{rec_id}",
+                    data=updated_data,
+                    sources=(),
+                    planning=record.get("planning"),
+                )
+            except TaskError:
+                continue
+            cursor_end = new_start + timedelta(minutes=new_minutes)
+            adjusted += 1
+        return adjusted
 
     def _start_due_night_sleep(self, now):
         due = self._next_sleep
