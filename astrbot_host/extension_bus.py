@@ -3115,6 +3115,8 @@ def negotiate_cep_capabilities(
         return _fail(prim_err or "invalid_required_primitives")
     if req_prims:
         raw_host_prims = host_capabilities.get("cep_primitives")
+        if chosen == CEP_V2_PROTOCOL_VERSION:
+            raw_host_prims = host_capabilities.get("cep_v2_primitives", raw_host_prims)
         host_prims = (
             {str(p).strip() for p in raw_host_prims if isinstance(p, str) and p.strip()}
             if isinstance(raw_host_prims, (list, tuple, set, frozenset))
@@ -3135,7 +3137,8 @@ def negotiate_cep_capabilities(
     if cap_err or req_caps is None:
         return _fail(cap_err or "invalid_required_capabilities")
     if req_caps:
-        raw_host_caps = host_capabilities.get("extension_data_capabilities")
+        raw_host_caps = (host_capabilities.get("extension_data_capabilities")
+                         if chosen == CEP_V2_PROTOCOL_VERSION else ())
         host_caps = (
             {str(c).strip().lower() for c in raw_host_caps if isinstance(c, str) and c.strip()}
             if isinstance(raw_host_caps, (list, tuple, set, frozenset))

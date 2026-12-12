@@ -278,6 +278,14 @@ class CepV1BackwardCompatibilityTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(neg_host_v1["ok"])
         self.assertEqual(neg_host_v1["negotiated_version"], "cep.v1")
         self.assertEqual(neg_host_v1["legacy_version"], "cep.v1")
+        self.assertEqual(
+            api.negotiate_cep(client_versions=("cep.v1",), required_primitives=("read_extension_artifact",))["error"],
+            "missing_primitives",
+        )
+        self.assertEqual(
+            api.negotiate_cep(client_versions=("cep.v1",), required_capabilities=("artifacts.read",))["error"],
+            "missing_capabilities",
+        )
 
         neg_host_v2 = api.negotiate_cep(
             client_versions=("cep.v2", "cep.v1"),

@@ -118,6 +118,25 @@ class SleepVariationSummaryAndPlanningTests(LifeFixture, unittest.IsolatedAsynci
         self.assertEqual(rejected, ({"index": 0, "code": "overlaps_projected_sleep"},))
         await self.app.close()
 
+    async def test_another_tick_advancing_the_sleep_schedule_does_not_skip_tomorrow(self):
+        await self.setup_life()
+        self.addAsyncCleanup(self.app.close)
+        await self.configure(sleep_enabled=True, sleep_time="02:00", sleep_timezone="UTC",
+                             sleep_minutes=420, sleep_variation_minutes=0)
+        routine = self.app.life_runtime.for_context(self.task_context)
+        routine.refresh()
+        due = routine._next_sleep
+        tomorrow = due + timedelta(days=1)
+
+        def advance_during_owner_selection(candidate):
+            candidate._next_sleep_day = tomorrow.date()
+            candidate._next_sleep = tomorrow
+            return True
+
+        with patch.object(self.app.life_runtime, "owns_sleep_schedule", side_effect=advance_during_owner_selection):
+            self.assertFalse(routine._start_due_night_sleep(due))
+        self.assertEqual((routine._next_sleep_day, routine._next_sleep), (tomorrow.date(), tomorrow))
+
     async def test_start_sleep_nudges_auto_planned_morning_block_and_preserves_human_edited_plans(self):
         await self.setup_life()
         await self._enable_calendar()

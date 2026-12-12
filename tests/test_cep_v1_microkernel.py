@@ -24,7 +24,7 @@ from astrbot_host.core_reply_perception import (
     prefetch_core_reply_perception_io,
 )
 from astrbot_host.extension_bus import (
-    CEP_PROTOCOL_VERSION,
+    CEP_V1_PROTOCOL_VERSION,
     CompanionExtensionBus,
     STANDARD_EVENT_TOPICS,
     desensitize_for_group,
@@ -2597,7 +2597,7 @@ class CepV1ResilienceFixesTests(unittest.IsolatedAsyncioTestCase):
 
         _controller, _host_ctx, api = _make_stub_controller()
         caps = api.capabilities()
-        self.assertEqual(caps["cep_protocol_version"], CEP_PROTOCOL_VERSION)
+        self.assertEqual(caps["cep_protocol_version"], CEP_V1_PROTOCOL_VERSION)
         # Released v7.6.0 CEP v1 capability list remains strictly intact (no unauthenticated write primitives)
         self.assertEqual(
             caps["cep_primitives"],

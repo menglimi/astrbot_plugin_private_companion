@@ -3161,6 +3161,17 @@ class UnifiedCompanionExtensionAPI:
             "game_session": self.game_session_api_version,
             "artifact_read": self.artifact_read_api_version,
         }
+        legacy_primitives = [
+            "context_providers",
+            "event_bus",
+            "gateway_extensions",
+            "ui_cards",
+            "mobile_game_providers",
+            "media_resolvers",
+            "mobile_actions",
+            "mobile_extension_catalog",
+            "mobile_event_push",
+        ]
         return {
             "api_version": self.api_version,
             "product_id": PRODUCT_ID,
@@ -3172,18 +3183,11 @@ class UnifiedCompanionExtensionAPI:
             "extension_data_capabilities": sorted(ALLOWED_EXTENSION_DATA_CAPABILITIES),
             **protocols,
             "protocols": dict(protocols),
-            "cep_primitives": [
+            "cep_primitives": legacy_primitives,
+            "cep_v2_primitives": [
+                *legacy_primitives,
                 "register_extension",
                 "negotiate_cep",
-                "context_providers",
-                "event_bus",
-                "gateway_extensions",
-                "ui_cards",
-                "mobile_game_providers",
-                "media_resolvers",
-                "mobile_actions",
-                "mobile_extension_catalog",
-                "mobile_event_push",
                 "record_external_album_image",
                 "submit_extension_media_moment",
                 "sync_room_state",

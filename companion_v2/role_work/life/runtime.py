@@ -872,15 +872,18 @@ class RoleLifeRuntime:
         return adjusted
 
     def _start_due_night_sleep(self, now):
-        due = self._next_sleep
+        schedule_day, due = self._next_sleep_day, self._next_sleep
         if due is None or due > now or not self.app.life_runtime.owns_sleep_schedule(self):
+            return False
+        # Selecting the owner can refresh this routine or overlap another tick.
+        # Keep the nominal day paired with the due time from that same scan.
+        if (schedule_day, due) != (self._next_sleep_day, self._next_sleep):
             return False
         settings = self.settings
         timezone_id = settings["sleep_timezone"]
         bedtime = time.fromisoformat(settings["sleep_time"])
         variation = settings["sleep_variation_minutes"]
         window_minutes = settings["sleep_window_minutes"]
-        schedule_day = self._next_sleep_day
         if schedule_day is None:
             schedule_day, _ = next_bedtime_occurrence(due, self.owner, timezone_id, bedtime, variation)
         request_id = "daily-sleep-" + schedule_day.isoformat()

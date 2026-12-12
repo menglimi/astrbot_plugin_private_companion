@@ -525,15 +525,19 @@ class CalendarPlanning:
                     job["input_epoch"] = (expected_input_epoch if expected_input_epoch is not None
                                            else self.app.state_maintenance._input_epochs.get(context.key, 0))
                 role_key = self.app.calendar.records.role_key(context)
-                context_hash = _planning_context_hash(role_key, mode, job)
-                if not refresh:
+                if not refresh and not intervention:
+                    context_hash = _planning_context_hash(role_key, mode, job)
                     dedup_key = _planning_context_dedup_key(role_key, mode, context_hash, job["at"])
                     dedup_row = connection.execute(
                         "SELECT value FROM runtime_metadata WHERE key = ?",
                         (dedup_key,),
                     ).fetchone()
-                    if dedup_row is not None:
-                        prior_dedup_id = json.loads(dedup_row["value"]).get("task_id") or identifier
+                    prior_dedup_id = json.loads(dedup_row["value"])["task_id"] if dedup_row else None
+                    # A failed attempt with no committed effect must not consume
+                    # the next scheduled retry in the same 15-minute window.
+                    if prior_dedup_id and not planning_observation.needs_review(
+                        planning_observation.task_result(self, context, prior_dedup_id)
+                    ):
                         if automatic:
                             marker_key = self._automatic_marker_key(context, slot)
                             marker = connection.execute(

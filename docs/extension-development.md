@@ -129,6 +129,8 @@ caps = api.capabilities()
 #   "cep_protocol_version": "cep.v1",        # 保持旧版 CEP v1 字段兼容
 #   "cep": "cep.v2",
 #   "cep_v2_version": "cep.v2",
+#   "cep_primitives": [...],             # 7.6.0 的 CEP v1 能力清单
+#   "cep_v2_primitives": [...],          # CEP v2 协商使用的完整清单
 #   "supported_cep_versions": ["cep.v1", "cep.v2"],
 #   "external_memory": "companion.external-memory.v1",
 #   "readonly_context": "companion.readonly-context.v1",
