@@ -644,3 +644,58 @@ class RoleStateService:
         if references is not None and len(rows) != len(records):
             raise TaskError("state_activity_scope", "activity belongs to another scope")
         return {"items": items, "partial": partial if references is not None else len(records) == 100 or len(rows) > 16}
+
+
+_TERMINAL_ACTIVITY_STATES = frozenset({"completed", "cancelled", "canceled", "aborted", "expired"})
+
+
+def project_foreground_activities(
+    activities: dict | None,
+    *,
+    max_completed: int = 2,
+) -> dict:
+    """Compact activity ledger for foreground prompts without exposing internal source JSON.
+
+    Keeps all in-progress activities plus at most ``max_completed`` newest completed
+    summaries, stripping raw ``sources`` references (server-side provenance is already
+    attached by ``ConversationStateContext`` before calling this projection).
+    """
+    if not isinstance(activities, dict):
+        return {"items": [], "partial": False}
+    if activities.get("state") == "unavailable":
+        return {"items": [], "partial": False, "state": "unavailable"}
+    raw_items = activities.get("items")
+    if not isinstance(raw_items, list) or not raw_items:
+        return {"items": [], "partial": bool(activities.get("partial", False))}
+
+    cap_completed = max(0, int(max_completed))
+    projected = []
+    completed_kept = 0
+    omitted_completed = 0
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        state = str(item.get("state") or "").strip().lower()
+        is_terminal = state in _TERMINAL_ACTIVITY_STATES
+        if is_terminal:
+            if completed_kept >= cap_completed:
+                omitted_completed += 1
+                continue
+            completed_kept += 1
+        compact = {
+            "id": item.get("id"),
+            "state": item.get("state"),
+            "kind": item.get("kind"),
+            "description": item.get("description"),
+            "updated_at": item.get("updated_at"),
+        }
+        if not is_terminal:
+            if item.get("started_at"):
+                compact["started_at"] = item["started_at"]
+            if item.get("due_at"):
+                compact["due_at"] = item["due_at"]
+        projected.append(compact)
+    return {
+        "items": projected,
+        "partial": bool(activities.get("partial", False) or omitted_completed > 0),
+    }
