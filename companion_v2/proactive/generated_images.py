@@ -116,12 +116,9 @@ class ProactiveImages:
             elif subject_mode not in ("character", "scene_only", "edit_preserve"):
                 subject_mode = None if infer_scene_includes_character(prompt) else "scene_only"
             include_character = subject_mode != "scene_only"
-            outfit = (self._outfit(app, context, at, prepare=True)
-                      if include_character and subject_mode != "edit_preserve" else None)
+            use_outfit = include_character and subject_mode != "edit_preserve"
+            outfit = self._outfit(app, context, at, prepare=True) if use_outfit else None
             if detect_image_prompt_mode(app=app, port=self.port, context=context, operation="generate").is_tag_based:
-                if outfit:
-                    # The tag author bounds its input from the start of the scene.
-                    effective_prompt = f"{outfit['prompt']}, {prompt}"
                 role_profile, persona = (
                     ({}, "") if not include_character else await self._character_visuals(app, context, at)
                 )
@@ -129,7 +126,8 @@ class ProactiveImages:
                     app=app,
                     port=self.port,
                     context=context,
-                    scene_prompt=effective_prompt,
+                    scene_prompt=prompt,
+                    selected_outfit=outfit,
                     include_character=include_character,
                     role_profile=role_profile,
                     persona=persona,
@@ -148,7 +146,7 @@ class ProactiveImages:
                 if reservation is None:
                     with self.runtime.transaction():
                         now = run.supervisor.now()
-                        if outfit and self._outfit(app, context, now, prepare=False) != outfit:
+                        if use_outfit and self._outfit(app, context, now, prepare=False) != outfit:
                             raise TaskError("proactive_image_outfit_changed", "the selected outfit changed before dispatch")
                         slot = self.quota.reserve_proactive_message(context, now, limit)
                         run.begin_effect()

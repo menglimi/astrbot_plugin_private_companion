@@ -4,6 +4,7 @@ from datetime import timedelta
 import json
 from types import SimpleNamespace as NS
 import unittest
+from unittest.mock import AsyncMock, patch
 
 from tests import astrbot_data_root as _astrbot_test_root  # Isolate SDK caches before any host imports.
 from astrbot_host.core_reply_tools import native_tool_name
@@ -27,6 +28,14 @@ from companion_v2.references.models import ReferenceState
 from companion_v2.references.wardrobe import WardrobeConfigurationOwner, configuration_fields
 
 
+def enable_wardrobe(runtime, target, at, **overrides):
+    owner = WardrobeConfigurationOwner(runtime)
+    fields = configuration_fields()
+    settings = {"enabled": True, "prompt_enabled": True, **overrides}
+    owner.write(target, fields, changes={"wardrobe." + key: value for key, value in settings.items()},
+                reset=(), expected_revision=owner.read(target, fields).revision, observed_at=at)
+
+
 class WardrobeToolTests(NativeOwnerCalls, MultiFixture, unittest.IsolatedAsyncioTestCase):
     controller: AstrBotMultiController
 
@@ -34,7 +43,7 @@ class WardrobeToolTests(NativeOwnerCalls, MultiFixture, unittest.IsolatedAsyncio
         self.app = await self.start_host()
         self.controller.authority.ensure_core_admin_tier(self.controller.settings.target("first"))
         self.context = self.controller.authority.context("first", "role-a")
-        self.configure_wardrobe(enabled=True, prompt_enabled=True)
+        self.configure_wardrobe()
 
     async def restart_host(self):
         await self.controller.terminate()
@@ -43,11 +52,8 @@ class WardrobeToolTests(NativeOwnerCalls, MultiFixture, unittest.IsolatedAsyncio
         self.context = self.controller.authority.context("first", "role-a")
 
     def configure_wardrobe(self, **changes):
-        owner = WardrobeConfigurationOwner(self.app.runtime)
         target = self.app.wardrobe_settings.target(self.context)
-        fields = configuration_fields()
-        owner.write(target, fields, changes={"wardrobe." + k: v for k, v in changes.items()},
-                    reset=(), expected_revision=owner.read(target, fields).revision, observed_at=self.clock.now())
+        enable_wardrobe(self.app.runtime, target, self.clock.now(), **changes)
 
     def register(self, name, *, description="", tags=()):
         # Use the dashboard API to ensure the model sees the very same items.
@@ -57,11 +63,11 @@ class WardrobeToolTests(NativeOwnerCalls, MultiFixture, unittest.IsolatedAsyncio
         self.clock.advance(timedelta(seconds=1))
         return result["item_id"]
 
-    def enable_daily_outfit(self):
+    def enable_daily_outfit(self, *, photos=True):
         settings = self.app.reference_settings
         target = settings.target(self.context)
         fields = reference_fields()
-        settings.owner.write(target, fields, changes={"photo.reference.enabled": True,
+        settings.owner.write(target, fields, changes={"photo.reference.enabled": photos,
                                                       "photo.reference.daily_outfit_enabled": True},
                              reset=(), expected_revision=settings.owner.read(target, fields).revision,
                              observed_at=self.clock.now())
@@ -135,7 +141,7 @@ class WardrobeToolTests(NativeOwnerCalls, MultiFixture, unittest.IsolatedAsyncio
         prepared, _ = await self.bind(switch)
         self.context = prepared["context"]
         self.assertEqual(self.context.role_binding.role.subject_id, "role-b")
-        self.configure_wardrobe(enabled=True, prompt_enabled=True)
+        self.configure_wardrobe()
         event = self.event(identifier="own-closet", text="查看我的衣柜")
         _, request = await self.bind(event)
         result = await self.call(event, request, "wardrobe.manage", {"action": "list"})
@@ -240,6 +246,19 @@ class WardrobeToolTests(NativeOwnerCalls, MultiFixture, unittest.IsolatedAsyncio
         inventory = ReferenceMaterialManagement(self.app).inventory(self.context.actor, self.context, at=self.clock.now())
         self.assertIsNone(inventory["daily_outfit"])
 
+    async def test_list_still_reports_the_text_outfit_when_new_photo_selections_are_disabled(self):
+        self.enable_daily_outfit()
+        home = self.register("居家服")
+        ReferenceMaterialManagement(self.app).select_daily_outfit(
+            self.context.actor, self.context, home, at=self.clock.now())
+        self.enable_daily_outfit(photos=False)
+        event = self.event(text="今天穿的是什么？")
+        _, request = await self.bind(event)
+        listed = await self.call(event, request, "wardrobe.manage", {"action": "list"})
+        self.assertFalse(listed["payload"]["wear_enabled"])
+        self.assertEqual(listed["payload"]["today_item_id"], home)
+        self.assertIn("居家服", await self.proactive_prompt("窗边自拍"))
+
     async def test_delayed_wear_does_not_overwrite_a_newer_dashboard_choice(self):
         self.enable_daily_outfit()
         jacket = self.register("外套")
@@ -265,6 +284,17 @@ class WardrobeToolTests(NativeOwnerCalls, MultiFixture, unittest.IsolatedAsyncio
             manager.select_daily_outfit(self.context.actor, self.context, home, at=self.clock.now())
 
         await self.proactive_prompt("坐在窗边自拍", before_dispatch=change)
+        self.assertIn("居家服", await self.proactive_prompt("坐在窗边自拍"))
+
+    async def test_first_selection_during_a_selfie_also_stops_the_outdated_prompt(self):
+        self.enable_daily_outfit()
+
+        def choose_first_outfit():
+            home = self.register("居家服")
+            ReferenceMaterialManagement(self.app).select_daily_outfit(
+                self.context.actor, self.context, home, at=self.clock.now())
+
+        await self.proactive_prompt("坐在窗边自拍", before_dispatch=choose_first_outfit)
         self.assertIn("居家服", await self.proactive_prompt("坐在窗边自拍"))
 
     async def test_proactive_selfies_follow_changes_and_withdrawals_without_dressing_a_scene(self):
@@ -311,6 +341,34 @@ class WardrobeToolTests(NativeOwnerCalls, MultiFixture, unittest.IsolatedAsyncio
         self.assertIn("selfie", prompt)
         self.assertTrue(prompt.isascii(), prompt)
 
+    async def test_english_selfie_tags_keep_the_selected_chinese_garment_and_color(self):
+        self.enable_daily_outfit()
+        self.register("米色开衫")
+        prompt = await self.proactive_prompt("1girl, selfie, window, indoors", backend="tag")
+        self.assertIn("beige", prompt)
+        self.assertIn("cardigan", prompt)
+        self.assertIn("selfie", prompt)
+        self.assertTrue(prompt.isascii(), prompt)
+
+    async def test_optional_tag_author_cannot_omit_the_december_outfit_or_restore_halloween(self):
+        self.enable_daily_outfit()
+        now = self.clock.now()
+        self.clock.advance(now.replace(month=12, day=11) - now)
+        self.register("米色开衫")
+        for tags in ("1girl, solo, selfie, halloween costume, witch hat, window",
+                     "1girl, solo, selfie, indoors, window, warm lighting"):
+            with self.subTest(tags=tags):
+                author = NS(generate=AsyncMock(return_value=NS(status="generated", draft=NS(text=tags))))
+                router = NS(profiles={"image.prompt_authoring": {}},
+                            selected_route=lambda *a, **kw: ("test", "", [author]))
+                with patch.object(self.app, "router", router):
+                    prompt = await self.proactive_prompt("窗边自拍", backend="tag")
+                author.generate.assert_awaited_once()
+                self.assertNotIn("halloween", prompt)
+                self.assertIn("beige", prompt)
+                self.assertIn("cardigan", prompt)
+                self.assertIn("selfie", prompt)
+
 
 class GroupWardrobeTests(NativeOwnerCalls, GroupFixture, unittest.IsolatedAsyncioTestCase):
     async def test_group_member_cannot_use_the_same_roles_private_wardrobe_tool(self):
@@ -318,9 +376,7 @@ class GroupWardrobeTests(NativeOwnerCalls, GroupFixture, unittest.IsolatedAsynci
         self.controller.authority.ensure_core_admin_tier(self.controller.settings.target("first"))
         context = self.controller.authority.context("first", "role-a")
         target = self.app.wardrobe_settings.target(context)
-        owner, fields = WardrobeConfigurationOwner(self.app.runtime), configuration_fields()
-        owner.write(target, fields, changes={"wardrobe.enabled": True, "wardrobe.prompt_enabled": True},
-                    reset=(), expected_revision=owner.read(target, fields).revision, observed_at=self.clock.now())
+        enable_wardrobe(self.app.runtime, target, self.clock.now())
         _, private = await self.bind(self.event())
         _, group = await self.bind(self.group_event())
         self.assertIsNotNone(private.func_tool.get_tool(native_tool_name("wardrobe.manage")))
@@ -331,9 +387,7 @@ class GroupWardrobeTests(NativeOwnerCalls, GroupFixture, unittest.IsolatedAsynci
         authority = self.controller.authority
         context = authority.context("first", "role-a")
         target = self.app.wardrobe_settings.target(context)
-        owner, fields = WardrobeConfigurationOwner(self.app.runtime), configuration_fields()
-        owner.write(target, fields, changes={"wardrobe.enabled": True, "wardrobe.prompt_enabled": True},
-                    reset=(), expected_revision=owner.read(target, fields).revision, observed_at=self.clock.now())
+        enable_wardrobe(self.app.runtime, target, self.clock.now())
 
         def grant(scope, action):
             identities = authority.identities
@@ -353,10 +407,7 @@ class LocalWardrobeToolTests(HostFixture, unittest.IsolatedAsyncioTestCase):
         target = ConfigTarget(SCOPE.installation_id, ConfigLayer.ROLE, ROLE, bot_id=SCOPE.bot_id)
         self.policy.set_tier(self.important.subject, AuthorizationTier.CORE,
                              expected_revision=self.policy.revision, observed_at=self.clock.now())
-        owner = WardrobeConfigurationOwner(self.runtime)
-        fields = configuration_fields()
-        owner.write(target, fields, changes={"wardrobe.enabled": True, "wardrobe.prompt_enabled": True},
-                    reset=(), expected_revision=owner.read(target, fields).revision, observed_at=self.clock.now())
+        enable_wardrobe(self.runtime, target, self.clock.now())
 
         async def model(envelope):
             if not envelope.tool_history:

@@ -1237,6 +1237,16 @@ def _daily_outfit_material(material: Mapping[str, Any]) -> tuple[dict[str, Any],
     return result, False
 
 
+def _garment_tags_from_text(text: str) -> list[str]:
+    tags = ["halloween"] if has_halloween_marker(text) else []
+    for part in _split_tag_candidates(text):
+        normalized = part.replace("_", " ").strip()
+        if _is_valid_english_tag(normalized):
+            tags.append(normalized)
+    tags.extend(_translate_lexicon(text, _GARMENT_LEXICON, limit=14))
+    return _dedupe_tags(tags)
+
+
 def build_deterministic_daily_outfit_tags(
     material: Mapping[str, Any],
     *,
@@ -1276,13 +1286,7 @@ def build_deterministic_daily_outfit_tags(
         garment_sources.append(role["clothing"].strip())
     garment_text = " , ".join(garment_sources)
 
-    garment_tags: list[str] = ["halloween"] if has_halloween_marker(garment_text) else []
-    for part in _split_tag_candidates(garment_text):
-        normalized = part.replace("_", " ").strip()
-        if _is_valid_english_tag(normalized):
-            garment_tags.append(normalized)
-    garment_tags.extend(_translate_lexicon(garment_text, _GARMENT_LEXICON, limit=14))
-    garment_tags = _dedupe_tags(garment_tags)
+    garment_tags = _garment_tags_from_text(garment_text)
     if not garment_tags:
         garment_tags = _temperature_outfit_fallback(weather)
 
@@ -1316,13 +1320,15 @@ def build_deterministic_scene_tags(
 ) -> str:
     """Zero-token deterministic Danbooru tag fallback for scene/life/proactive images."""
     cleaned = _clean_text(scene_prompt, max_chars=1500)
-    homewear = (_translate_lexicon(cleaned, _HOMEWEAR)
+    # Translate before English tag validation can discard the selected garment.
+    # Keep explicit homewear ahead of the color cues in a crowded scene.
+    garments = (_translate_lexicon(cleaned, _HOMEWEAR + _GARMENT_LEXICON, limit=6)
                 if include_character and not _looks_like_raw_json_blob(cleaned) else [])
 
     def bounded(tags):
         # Keep ordinary tag order, but give explicit clothing priority over a long scene.
-        if homewear and len(", ".join(tags)) > max_chars:
-            tags = [*homewear, *tags]
+        if garments and len(", ".join(tags)) > max_chars:
+            tags = [*garments, *tags]
         return _join_tags_bounded(tags, max_chars=max_chars)
 
     # Validation can keep the English tags while dropping an explicit Chinese garment.
@@ -1332,8 +1338,8 @@ def build_deterministic_scene_tags(
             appearance = extract_appearance_tags(persona, role_profile, max_tags=12)
             existing_lower = existing.casefold()
             extra = [tag for tag in appearance if tag.casefold() not in existing_lower]
-            if extra or homewear:
-                return bounded([*extra[:8], *_split_tag_candidates(existing), *homewear])
+            if extra or garments:
+                return bounded([*extra[:8], *_split_tag_candidates(existing), *garments])
         return existing
 
     # Extract any valid English fragments + translate Chinese visual/scene/garment/appearance cues.
@@ -1343,7 +1349,6 @@ def build_deterministic_scene_tags(
         if _is_valid_english_tag(part.replace("_", " "))
     ]
     scene_tags = _translate_lexicon(cleaned, _SCENE_LEXICON, limit=14)
-    garment_tags = _translate_lexicon(cleaned, _GARMENT_LEXICON, limit=8) if include_character else []
 
     tags: list[str] = []
     if include_character:
@@ -1352,7 +1357,7 @@ def build_deterministic_scene_tags(
         subject = _infer_subject_tag(role, appearance_tags)
         tags.extend((subject, "solo"))
         tags.extend(appearance_tags[:12])
-        tags.extend(_dedupe_tags([*homewear, *garment_tags])[:6])
+        tags.extend(garments)
     else:
         still_life_hint = any(k in cleaned for k in ("静物", "木桌", "书桌", "热茶", "热牛奶", "咖啡", "打开的书", "摊开的书"))
         tags.append("no humans")
@@ -1433,6 +1438,7 @@ _SCENE_TAG_SYSTEM_PROMPT = (
     "NO commentary, and NO full sentences.\n"
     "4. If include_character is true, include the character's appearance tags and natural pose/action; "
     "if include_character is false, include \"no humans\" and focus purely on scenery/still-life/lighting.\n"
+    "When selected_outfit is provided, keep that garment and its colors over other clothing cues.\n"
     "5. End with clean composition/lighting tags and \"no text\"."
 )
 
@@ -1739,6 +1745,7 @@ async def author_scene_image_prompt(
     port: Any,
     context: Any,
     scene_prompt: str,
+    selected_outfit: Mapping[str, str] | None = None,
     include_character: bool | None = None,
     role_profile: Mapping[str, Any] | None = None,
     persona: str = "",
@@ -1772,10 +1779,18 @@ async def author_scene_image_prompt(
         include_character if type(include_character) is bool
         else infer_scene_includes_character(cleaned)
     )
+    outfit = selected_outfit if effective_include_char else None
+    scene = f"{outfit['prompt']}, {cleaned}"[:1500] if outfit else cleaned
+
+    def allowed(text: str) -> bool:
+        # Keep an explicitly chosen holiday outfit even outside October.
+        return (not outfit or has_halloween_marker(outfit["prompt"])
+                or allows_daily_outfit(outfit["local_date"], text))
 
     # If the prompt is already pure English Danbooru tags and does not need character injection, reuse directly.
-    if not _has_cjk(cleaned) and not _looks_like_raw_json_blob(cleaned):
-        already_tags = normalize_and_validate_tag_prompt(cleaned, min_tags=3, max_chars=MAX_LLM_TAG_PROMPT_CHARS)
+    if not _has_cjk(scene) and not _looks_like_raw_json_blob(scene):
+        already_tags = normalize_and_validate_tag_prompt(
+            scene, min_tags=3, max_chars=MAX_LLM_TAG_PROMPT_CHARS, accept_text=allowed)
         if already_tags is not None:
             if effective_include_char:
                 appearance = extract_appearance_tags(persona, role_profile, max_tags=10)
@@ -1807,6 +1822,8 @@ async def author_scene_image_prompt(
         "scene_description": cleaned[:800],
         "extracted_appearance_tags": appearance_tags,
     }
+    if outfit:
+        llm_payload["selected_outfit"] = outfit["prompt"]
     raw = await _invoke_prompt_authoring_llm(
         app=app,
         port=port,
@@ -1818,8 +1835,17 @@ async def author_scene_image_prompt(
         author_llm=author_llm,
     )
     if raw:
-        validated = normalize_and_validate_tag_prompt(raw)
+        validated = normalize_and_validate_tag_prompt(raw, accept_text=allowed)
         if validated is not None:
+            if outfit:
+                # The optional author can return a well-formed scene but omit the clothes.
+                lowered = validated.casefold()
+                missing = [tag for tag in _garment_tags_from_text(outfit["prompt"]) if tag.casefold() not in lowered]
+                if missing:
+                    validated = _join_tags_bounded(
+                        [*missing[:14], *_split_tag_candidates(validated)][:MAX_TAG_COUNT],
+                        max_chars=MAX_LLM_TAG_PROMPT_CHARS,
+                    )
             if (
                 not effective_include_char
                 and not _NON_CHARACTER_SCENE_RE.search(validated)
@@ -1841,7 +1867,7 @@ async def author_scene_image_prompt(
         )
 
     fallback = build_deterministic_scene_tags(
-        cleaned,
+        scene,
         include_character=effective_include_char,
         persona=persona,
         role_profile=role_profile,

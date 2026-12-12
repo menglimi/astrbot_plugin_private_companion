@@ -6,7 +6,6 @@ from companion_v2.execution.models import TaskError, digest, encode
 from companion_v2.model_gateway.models import ToolSpec
 from companion_v2.storage.reference_asset_schema import reference_limit
 
-from .daily_outfit import outfit_local_date
 from .models import MAX_TAG, MAX_WARDROBE_DESCRIPTION, MAX_WARDROBE_NAME, MAX_WARDROBE_TAGS
 from .outfit_season import allows_daily_garment
 from .service import WARDROBE_ACTION
@@ -40,7 +39,11 @@ class WardrobeTools:
         self.max_result_bytes = max_result_bytes
 
     def require_access(self, context):
-        return self.manager.wardrobe_tool_options(context, at=self.messages.tasks.now())
+        self.manager.require_wardrobe_tool(context, at=self.messages.tasks.now())
+
+    @staticmethod
+    def is_mutation(arguments):
+        return not isinstance(arguments, dict) or arguments.get("action") != "list"
 
     def catalog_for(self, context):
         try:
@@ -49,20 +52,17 @@ class WardrobeTools:
             return ()
         return self.catalog
 
-    def _list(self, context, offset, options):
+    def _list(self, context, offset):
         if type(offset) is not int or not 0 <= offset < reference_limit():
             raise TaskError("invalid_tool_arguments", "invalid wardrobe offset")
-        items = self.references.list_items(context, allow_disabled=True)
-        end = offset + options["prompt_max_items"]
-        day = outfit_local_date(self.references.daily_outfit, context, self.messages.tasks.now(),
-                                fallback_timezone=self.messages.timezone_name)
-        selected = None
-        if options["wear_enabled"]:
-            selected = self.references.assets.daily_outfit_item(self.references.owner(context), day)
+        listing = self.references.wardrobe_listing(context, self.messages.tasks.now(),
+                                                   fallback_timezone=self.messages.timezone_name)
+        items, day = listing["items"], listing["local_date"]
+        end = offset + listing["prompt_max_items"]
         page = [{"item_id": item.item_id, "name": item.name, "description": item.description[:200],
                  "tags": item.tags, "eligible_today": allows_daily_garment(day, item)} for item in items[offset:end]]
         payload = {"items": page,
-                   "wear_enabled": options["wear_enabled"], "today_item_id": selected.item_id if selected else None,
+                   "wear_enabled": listing["wear_enabled"], "today_item_id": listing["today_item_id"],
                    "next_offset": end if end < len(items) else None}
         result = {"state": "succeeded", "effect": "none", "payload": payload}
         # Bound the encoded receipt too. Escaped Unicode tags can fill the budget before the item cap.
@@ -75,10 +75,10 @@ class WardrobeTools:
         from companion_v2.conversation.native_tool_sources import input_row, native_turn, validate_tool_turn
 
         command = arguments.get("action")
-        options = self.require_access(context)
+        self.require_access(context)
         if command == "list" and not set(arguments) - {"action", "offset"}:
             validate_tool_turn(self.messages, context, batch_id, evidence=False)
-            return self._list(context, arguments.get("offset", 0), options)
+            return self._list(context, arguments.get("offset", 0))
         # Never take a write's authority or timestamp from model arguments or a quoted message.
         if native_turn(batch_id):
             row = input_row(self.messages, context, batch_id)

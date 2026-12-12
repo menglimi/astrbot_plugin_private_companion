@@ -940,7 +940,7 @@ class LocalRoleTools:
         if self.calendar is not None and action in self.calendar.actions:
             return action == "calendar.command"
         if self.wardrobe is not None and action in self.wardrobe.actions:
-            return not isinstance(arguments, dict) or arguments.get("action") != "list"
+            return self.wardrobe.is_mutation(arguments)
         if self.growth is not None and action in self.growth.actions:
             from companion_v2.role_work.growth.tools import MUTATIONS as GROWTH_MUTATIONS
             return action in GROWTH_MUTATIONS

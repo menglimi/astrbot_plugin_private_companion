@@ -987,13 +987,13 @@ class CoreReplyToolSession:
                 result = self._phone_task(action, arguments)
             elif offered.owner == "wardrobe":
                 wardrobe = self.application.tools.wardrobe
-                if arguments["action"] == "list":
-                    result, _ = wardrobe.execute(self.context, self.turn_id, "read", arguments)
-                else:
+                if wardrobe.is_mutation(arguments):
                     call_id = native_call_id(wrapper, action, arguments)
                     await self.wait_source()
                     result = executor_for(self.application).local(self, call_id, action, arguments,
                         lambda _: wardrobe.execute(self.context, self.turn_id, call_id, arguments)[0])
+                else:
+                    result, _ = wardrobe.execute(self.context, self.turn_id, "read", arguments)
             elif offered.owner == "state_review":
                 maintenance = self.application.state_maintenance
                 if arguments["action"] == "status":

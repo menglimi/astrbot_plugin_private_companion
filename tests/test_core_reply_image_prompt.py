@@ -7,8 +7,13 @@ import unittest
 from unittest.mock import Mock, patch
 
 from tests import astrbot_data_root
-from astrbot.core.agent.message import Message, TextPart, dump_messages_with_checkpoints
+from astrbot.core.agent.message import Message, TextPart
 from astrbot.core.provider.entities import ProviderRequest
+
+try:
+    from astrbot.core.agent.message import dump_messages
+except ImportError:  # AstrBot 4.29 stores turn boundaries as checkpoint segments.
+    from astrbot.core.agent.message import dump_messages_with_checkpoints as dump_messages
 
 from astrbot_host.core_reply import CORE_REPLY_CONTEXT_EXTRA
 from astrbot_host.core_reply_image_prompt import (core_image_tool_contract, core_image_tools,
@@ -303,7 +308,7 @@ class CoreReplyImagePromptTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.request.extra_user_content_parts[0].text, "其他插件的材料")
         self.assertTrue(self.state["_perception_material_injected"])
         content = [TextPart(text="来张自拍看看"), *self.request.extra_user_content_parts]
-        saved = dump_messages_with_checkpoints([Message(role="user", content=content)])
+        saved = dump_messages([Message(role="user", content=content)])
         self.assertNotIn("new-face", json.dumps(saved, ensure_ascii=False))
         self.assertIn("来张自拍看看", json.dumps(saved, ensure_ascii=False))
 

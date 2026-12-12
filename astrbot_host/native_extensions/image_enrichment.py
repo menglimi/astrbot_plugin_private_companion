@@ -164,7 +164,7 @@ async def collect_fields(registry, invocation, request, session, *, guard):
         fields.get("role_profile", {}).pop("clothing", None)
         fields.get("current_state", {}).pop("outfit", None)
     references = getattr(registry.application, "references", None)
-    automatic = bool(prepared) or invocation.tool_call_id == DAILY_OUTFIT_CALL_ID
+    automatic = bool(prepared) or invocation.tool_call_id in (DAILY_OUTFIT_CALL_ID, "proactive-image")
     if references is not None or automatic:
         name = getattr(messages, "timezone_name", None) or "Asia/Shanghai"
         settings = getattr(registry.application, "perception_settings", None)

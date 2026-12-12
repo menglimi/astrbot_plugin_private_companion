@@ -124,6 +124,24 @@ class ImageEnrichmentTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("紫色披风", self.request["image_prompt"]["positive"])
         self.assertIn("半身穿红衣", self.request["image_prompt"]["positive"])
 
+    async def test_proactive_selfie_enrichment_keeps_the_december_choice_free_of_halloween(self):
+        self.at = datetime(2026, 12, 11, 6, tzinfo=timezone.utc)
+        self.invocation.deadline_at = self.at + timedelta(minutes=5)
+        self.invocation.tool_call_id = "proactive-image"
+        self.weather.execute.return_value = {"state": "unavailable"}
+        home = {"name": "居家服"}
+        holiday = {"name": "万圣节魔女"}
+        self.app.references.prompt_material.return_value = {
+            "daily_outfit": home, "wardrobe": {"items": [holiday, home]},
+        }
+        self.request["arguments"]["prompt"] = self.request["image_prompt"]["positive"] = "穿着居家服在窗边自拍"
+        self.provider.text_chat.return_value = NS(completion_text="穿上万圣节魔女裙。")
+        await self.enrich()
+        self.assertEqual(self.fields()["current_outfit"], home)
+        self.assertEqual(self.fields()["available_outfits"]["items"], [home])
+        self.assertIn("居家服", self.request["image_prompt"]["positive"])
+        self.assertNotIn("万圣节", self.request["image_prompt"]["positive"])
+
     async def test_change_for_this_selfie_does_not_restore_the_daily_outfit_during_enrichment(self):
         text = "这次换成蓝色睡衣，给我拍一张自拍"
         self.messages.role_profile_context.capture.return_value["fields"]["clothing"] = "冬季大衣"
