@@ -46,6 +46,7 @@ from companion_v2.conversation.open_items_context import INSTRUCTION as OPEN_ITE
 from companion_v2.conversation.participation_prompts import (
     STATIC_GROUP_PARTICIPATION_RULES,
     STATIC_GROUP_PARTICIPATION_RULES_PRE_SETTLED,
+    STATIC_GROUP_PARTICIPATION_RULES_PRE_SETTLED_COMPACT,
 )
 from companion_v2.conversation.phone_context import PHONE_CONTEXT_INSTRUCTION
 from companion_v2.conversation.private_reply_context import INSTRUCTION as PRIVATE_REPLY_INSTRUCTION
@@ -209,7 +210,13 @@ _LEGACY_RULE_STRIP_PAIRS: dict[str, tuple[str, ...]] = {
     "desktop_presence": (DESKTOP_PRESENCE_INSTRUCTION,),
     "desktop_live_capture": (DESKTOP_LIVE_CAPTURE_INSTRUCTION,),
     "legacy_memory": (LEGACY_MEMORY_INSTRUCTION,),
-    "group_core": (GROUP_INSTRUCTION, STATIC_GROUP_PARTICIPATION_RULES, STATIC_GROUP_PARTICIPATION_RULES_PRE_SETTLED),
+    "group_core": (
+        GROUP_INSTRUCTION,
+        STATIC_GROUP_PARTICIPATION_RULES,
+        STATIC_GROUP_PARTICIPATION_RULES_PRE_SETTLED,
+        STATIC_GROUP_PARTICIPATION_RULES_PRE_SETTLED_COMPACT,
+        SLIM_GROUP_PARTICIPATION_RULES_PRE_SETTLED,
+    ),
     "private_group_context": (PRIVATE_GROUP_CONTEXT_INSTRUCTION,),
     "group_behavior_tools": (GROUP_BEHAVIOR_INSTRUCTION, SLIM_GROUP_BEHAVIOR_RULE),
 }
@@ -282,6 +289,7 @@ _GROUP_HOISTED_RULES = tuple(sorted(set(_COMMON_HOISTED_RULES + (
     PRIVATE_GROUP_CONTEXT_INSTRUCTION,
     STATIC_GROUP_PARTICIPATION_RULES,
     STATIC_GROUP_PARTICIPATION_RULES_PRE_SETTLED,
+    STATIC_GROUP_PARTICIPATION_RULES_PRE_SETTLED_COMPACT,
     GROUP_BEHAVIOR_INSTRUCTION,
 )), key=len, reverse=True))
 
@@ -414,6 +422,21 @@ def build_static_contract(scope_kind, features=None, *, material_rules=None):
             enabled = bool(features.get(flag, True))
         if not enabled:
             continue
+        if pre_settled_group and flag == "group_core":
+            # In pre-settled mode (Laya pre-gate active), hoist ONLY the <=350-char
+            # compact contract instead of both the verbose GROUP_INSTRUCTION (which
+            # mentions skip) and SLIM_GROUP_PARTICIPATION_RULES, keeping Layer-1
+            # 100% KV-cache stable while eliminating attention dilution & skip cues.
+            if rule == GROUP_INSTRUCTION:
+                for legacy_str in _LEGACY_RULE_STRIP_PAIRS.get(flag, ()):
+                    hoisted.append(legacy_str)
+                continue
+            if rule == SLIM_GROUP_PARTICIPATION_RULES:
+                effective_rule = STATIC_GROUP_PARTICIPATION_RULES_PRE_SETTLED_COMPACT
+                selected.append(effective_rule)
+                for legacy_str in _LEGACY_RULE_STRIP_PAIRS.get(flag, ()):
+                    hoisted.append(legacy_str)
+                continue
         effective_rule = (
             SLIM_GROUP_PARTICIPATION_RULES_PRE_SETTLED
             if (pre_settled_group and rule == SLIM_GROUP_PARTICIPATION_RULES)
