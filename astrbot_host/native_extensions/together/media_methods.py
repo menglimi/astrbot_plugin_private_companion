@@ -10,74 +10,101 @@ class TogetherMediaMethods:
         primary_user = _single_line(self._resolve_primary_user_id(), 80)
         return not primary_user or primary_user == _single_line(room.user_id, 80)
 
-    def _bilibili_bot_runtime(self) -> Any | None:
+    def _bilibili_cookie_providers(self) -> list[tuple[str, Any]]:
         getter = getattr(getattr(self, 'context', None), 'get_registered_star', None)
         if not callable(getter):
-            return None
-        for name in ('astrbot_plugin_bilibili_ai_bot', 'astrbot_plugin_bilibili_bot'):
+            return []
+        providers: list[tuple[str, Any]] = []
+        for name in ('astrbot_plugin_video_watch', 'astrbot_plugin_bilibili_ai_bot', 'astrbot_plugin_bilibili_bot'):
             try:
                 metadata = getter(name)
             except Exception:
                 continue
             instance = getattr(metadata, 'star_cls', None) if metadata is not None else None
-            if instance is not None and callable(getattr(instance, 'check_cookie', None)):
-                return instance
-        return None
+            if instance is not None and (callable(getattr(instance, 'get_bilibili_media_headers', None)) or callable(getattr(instance, 'check_cookie', None))):
+                providers.append((name, instance))
+        return providers
+
+    def _bilibili_bot_runtime(self) -> Any | None:
+        providers = self._bilibili_cookie_providers()
+        return providers[0][1] if providers else None
 
     @staticmethod
-    def _bilibili_bot_headers(runtime: Any) -> dict[str, str]:
-        getter = getattr(runtime, '_headers', None)
-        if not callable(getter):
-            return {}
-        raw_headers = getter()
+    def _sanitize_bilibili_headers(raw_headers: Any) -> dict[str, str]:
         if not isinstance(raw_headers, dict):
             return {}
         allowed = {'cookie', 'user-agent', 'referer', 'accept', 'accept-encoding'}
         canonical_keys = {'cookie': 'Cookie', 'user-agent': 'User-Agent', 'referer': 'Referer', 'accept': 'Accept', 'accept-encoding': 'Accept-Encoding'}
         return {canonical_keys.get(str(key).strip().lower(), str(key).strip()): re.sub('[\\r\\n]', '', str(value or '')).strip() for key, value in raw_headers.items() if str(key or '').strip().lower() in allowed and str(value or '').strip()}
 
+    @classmethod
+    def _bilibili_bot_headers(cls, runtime: Any) -> dict[str, str]:
+        getter = getattr(runtime, '_headers', None)
+        if not callable(getter):
+            return {}
+        return cls._sanitize_bilibili_headers(getter())
+
     async def _sync_bilibili_bot_cookie(self) -> dict[str, Any]:
         cache = getattr(self, '_bilibili_runtime_state', None)
         now = time.monotonic()
         if isinstance(cache, dict) and now - float(cache.get('at') or 0.0) < 120 and cache.get('linked') and ('headers' in cache):
             return dict(cache)
-        runtime = self._bilibili_bot_runtime()
-        result: dict[str, Any] = {'at': now, 'linked': runtime is not None, 'valid': None, 'refreshed': False, 'headers': {}}
-        if runtime is None:
+        providers = self._bilibili_cookie_providers()
+        result: dict[str, Any] = {'at': now, 'linked': bool(providers), 'valid': None, 'refreshed': False, 'headers': {}, 'source': ''}
+        if not providers:
             self._bilibili_runtime_state = result
             return result
-        try:
-            result['headers'] = self._bilibili_bot_headers(runtime)
-        except Exception as exc:
-            logger.debug('[TogetherCompanion] 读取 B站 Bot 请求头失败: %s', _single_line(exc, 160))
-        checker = getattr(runtime, 'check_cookie', None)
-        refresher = getattr(runtime, 'refresh_cookie', None)
-        try:
-            checked = await asyncio.wait_for(checker(), timeout=15)
-            valid = bool(checked[0]) if isinstance(checked, tuple) and checked else bool(checked)
-        except Exception as exc:
-            logger.debug('[TogetherCompanion] B站 Bot 登录状态检查失败: %s', _single_line(exc, 160))
-            self._bilibili_runtime_state = result
-            return result
-        result['valid'] = valid
-        if valid or not callable(refresher):
-            self._bilibili_runtime_state = result
-            return result
-        try:
-            refreshed = await asyncio.wait_for(refresher(), timeout=40)
-            refresh_ok = bool(refreshed[0]) if isinstance(refreshed, tuple) and refreshed else bool(refreshed)
-            result['refreshed'] = refresh_ok
-            result['valid'] = refresh_ok
-            if refresh_ok:
-                logger.info('[TogetherCompanion] 已通过 B站 Bot 刷新登录 Cookie，将使用账号可用清晰度')
-            else:
-                logger.info('[TogetherCompanion] B站 Bot Cookie 刷新未成功，将使用未登录可用清晰度')
-        except Exception as exc:
-            logger.info('[TogetherCompanion] B站 Bot Cookie 刷新失败，将使用未登录可用清晰度: %s', _single_line(exc, 160))
-        try:
-            result['headers'] = self._bilibili_bot_headers(runtime)
-        except Exception as exc:
-            logger.debug('[TogetherCompanion] 读取刷新后的 B站 Bot 请求头失败: %s', _single_line(exc, 160))
+        fallback_headers: dict[str, str] = {}
+        fallback_source = ''
+        for source_name, runtime in providers:
+            media_headers_fn = getattr(runtime, 'get_bilibili_media_headers', None)
+            if callable(media_headers_fn):
+                try:
+                    raw = await asyncio.wait_for(media_headers_fn(auto_refresh=True), timeout=40)
+                    headers = self._sanitize_bilibili_headers(raw)
+                except Exception as exc:
+                    logger.debug('[TogetherCompanion] 读取 %s 媒体请求头失败: %s', source_name, _single_line(exc, 160))
+                    continue
+                if headers and not fallback_headers:
+                    fallback_headers, fallback_source = headers, source_name
+                if 'SESSDATA=' in headers.get('Cookie', ''):
+                    result.update({'valid': True, 'headers': headers, 'source': source_name})
+                    self._bilibili_runtime_state = result
+                    return result
+                continue
+            try:
+                headers = self._bilibili_bot_headers(runtime)
+            except Exception as exc:
+                logger.debug('[TogetherCompanion] 读取 %s 请求头失败: %s', source_name, _single_line(exc, 160))
+                headers = {}
+            if headers and not fallback_headers:
+                fallback_headers, fallback_source = headers, source_name
+            checker = getattr(runtime, 'check_cookie', None)
+            refresher = getattr(runtime, 'refresh_cookie', None)
+            try:
+                checked = await asyncio.wait_for(checker(), timeout=15)
+                valid = bool(checked[0]) if isinstance(checked, tuple) and checked else bool(checked)
+            except Exception as exc:
+                logger.debug('[TogetherCompanion] %s 登录状态检查失败: %s', source_name, _single_line(exc, 160))
+                continue
+            if valid:
+                result.update({'valid': True, 'headers': headers, 'source': source_name})
+                self._bilibili_runtime_state = result
+                return result
+            if callable(refresher):
+                try:
+                    refreshed = await asyncio.wait_for(refresher(), timeout=40)
+                    refresh_ok = bool(refreshed[0]) if isinstance(refreshed, tuple) and refreshed else bool(refreshed)
+                    if refresh_ok:
+                        logger.info('[TogetherCompanion] 已通过 %s 刷新登录 Cookie，将使用账号可用清晰度', source_name)
+                        refreshed_headers = self._bilibili_bot_headers(runtime)
+                        result.update({'valid': True, 'refreshed': True, 'headers': refreshed_headers, 'source': source_name})
+                        self._bilibili_runtime_state = result
+                        return result
+                    logger.info('[TogetherCompanion] %s Cookie 刷新未成功，将尝试后续来源或降级画质', source_name)
+                except Exception as exc:
+                    logger.info('[TogetherCompanion] %s Cookie 刷新失败，将尝试后续来源或降级画质: %s', source_name, _single_line(exc, 160))
+        result.update({'valid': False, 'headers': fallback_headers, 'source': fallback_source})
         self._bilibili_runtime_state = result
         return result
 
