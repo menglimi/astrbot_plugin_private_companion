@@ -1036,6 +1036,9 @@
   const HOST_ONLY_VOICE_FALLBACK_FIELDS = new Set([
     "fallback_provider_ids", "ja_fallback_provider_ids",
   ]);
+  const HOST_ONLY_VOICE_BRIDGE_FIELDS = new Set([
+    "drift_bridge_mode", "group_ambient_max_stale_seconds", "stream_read_idle_timeout_seconds",
+  ]);
 
   /* Resolve the canonical in-cottage entry that already edits a given `_conf_schema.json`
    * key, so global search merges schema aliases onto the real workspace entry instead of
@@ -1060,7 +1063,7 @@
     }
     if (section === "voice_reply") {
       if (HOST_OPTION_VOICE_FIELDS.has(field)) return { group: "voice_reply", field };
-      if (HOST_ONLY_VOICE_COOLDOWN_FIELDS.has(field) || HOST_ONLY_VOICE_FALLBACK_FIELDS.has(field)) {
+      if (HOST_ONLY_VOICE_COOLDOWN_FIELDS.has(field) || HOST_ONLY_VOICE_FALLBACK_FIELDS.has(field) || HOST_ONLY_VOICE_BRIDGE_FIELDS.has(field)) {
         return null;
       }
       return { group: "conversation.presentation", field: `voice_${field}` };
@@ -1159,6 +1162,13 @@
           next: "manage", tab: "expression", subtab: "voice", expressionModule: "expression-voice", root: "#replyWorkspace",
           selector: '[data-wb-field="voice_cooldown_seconds"], #voiceReplyPolicyWorkspace',
           hostConfigHint: "私聊/群聊独立语音冷却覆盖在 AstrBot 后台「插件配置 → 回复｜语音强化」中修改；此处可编辑会话基础冷却秒数。",
+        };
+      }
+      if (HOST_ONLY_VOICE_BRIDGE_FIELDS.has(field)) {
+        return {
+          next: "manage", tab: "expression", subtab: "voice", expressionModule: "expression-voice", root: "#replyWorkspace",
+          selector: '[data-wb-field="voice_timeout_seconds"], #voiceReplyPolicyWorkspace',
+          hostConfigHint: "群聊语音插楼衔接、自发语音超时放弃与流式空闲超时在 AstrBot 后台「插件配置 → 回复｜语音强化」中修改；此处可编辑语音超时等基础参数。",
         };
       }
       return { next: "manage", tab: "expression", subtab: "voice", expressionModule: "expression-voice", root: "#replyWorkspace", targetField: `voice_${field}` };

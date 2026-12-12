@@ -1,6 +1,7 @@
 """Validated voice presentation policy and model-authored spoken spans."""
 
 from dataclasses import dataclass, replace
+from enum import Enum
 from datetime import timedelta
 from difflib import SequenceMatcher
 import json
@@ -403,6 +404,10 @@ class VoiceReplyPolicy:
     asmr_ear_motion: str = "auto"
     asmr_qq_stereo_mode: str = "voice_bubble_mono_safe"
     asmr_room_tone: str = "off"
+    # 群聊语音漂移衔接方式（persona_llm / minimal / off）、群聊自发语音超时放弃秒数与流式读取空闲超时秒数。
+    drift_bridge_mode: str = "persona_llm"
+    group_ambient_max_stale_seconds: int = 55
+    stream_read_idle_timeout_seconds: int = 20
 
     def __post_init__(self):
         if type(self.asmr_enabled) is not bool:
@@ -420,7 +425,8 @@ class VoiceReplyPolicy:
                    (self.asmr_dsp_profile, {"off", "close_whisper", "binaural_ear"}),
                    (self.asmr_ear_motion, {"auto", "gentle_sway", "center_close"}),
                    (self.asmr_qq_stereo_mode, {"voice_bubble_mono_safe", "stereo_file"}),
-                   (self.asmr_room_tone, {"off", "night_quiet"}))
+                   (self.asmr_room_tone, {"off", "night_quiet"}),
+                   (self.drift_bridge_mode, {"persona_llm", "minimal", "off"}))
         if any(value not in options for value, options in choices):
             raise ValueError("voice reply mode is unsupported")
         for value in (self.probability, self.private_probability, self.group_probability,
@@ -432,7 +438,9 @@ class VoiceReplyPolicy:
         for value, low, high in ((self.cooldown_seconds, 0, 86400),
                                  (self.private_cooldown_seconds, -1, 86400),
                                  (self.group_cooldown_seconds, -1, 86400),
-                                 (self.max_speech_chars, 1, 10000), (self.timeout_seconds, 1, 300)):
+                                 (self.max_speech_chars, 1, 10000), (self.timeout_seconds, 1, 300),
+                                 (self.group_ambient_max_stale_seconds, 0, 600),
+                                 (self.stream_read_idle_timeout_seconds, 0, 180)):
             if type(value) is not int or not low <= value <= high:
                 raise ValueError("voice reply limit is invalid")
         for value, limit in ((self.trigger_keywords, 2000), (self.primary_mention_keywords, 2000),
@@ -520,18 +528,24 @@ class VoiceReplyPolicy:
         # for the lyrics (or an honest refusal) instead of a false claim.
         prompt += ("用户本轮明确要求唱歌时，把实际要唱的内容（歌词，至少副歌几句）写进语音标签本身，"
                    "不要只在正文里声称已经唱过；不会唱或没有把握就直说，不要假称唱过。")
+        if self.trigger_mode in {"always", "adaptive"} and self.uses_model_tags:
+            prompt += (
+                "若本轮正文是长篇故事、多步教程或大段讲解，且对方并未要求朗读全文或 ASMR，"
+                "此处豁免逐段全量朗读：长文主体直接写自然可读正文，<pc_tts> 只需顺手挑出开头、收尾或最有情绪的一两句感言来念（外语译文模式下仅该朗读句紧接对应中文译文），不必机械逐字通读整篇长文；"
+                "但只要对方明确想听语音、朗读、唱歌或长 ASMR，就请沉下心来把每一段要说的话完整、细腻、气息充沛地写进 <pc_tts>，绝不敷衍缩写。"
+            )
         if self.asmr_enabled:
             if self.asmr_mode == "manual":
                 prompt += (
                     '对方要求轻柔耳语或 ASMR 时，可在 <pc_tts> 标 mode="asmr"'
                     ' 及可选 ear="center|left|right|pan_lr|pan_rl"、closeness="close|whisper"、pace="slow"，'
-                    '压低放慢用气声，属性不写进可见文字。'
+                    '放轻放慢、贴耳低语，属性不写进可见文字。'
                 )
             else:
                 prompt += (
-                    '语境自然进入深夜轻哄或耳边低语时，可在 <pc_tts> 标 mode="asmr"'
+                    '氛围自然进入深夜轻哄或贴耳低语时，可在 <pc_tts> 标 mode="asmr"'
                     ' 及可选 ear="center|left|right|pan_lr|pan_rl"、closeness="close|whisper"、pace="slow"，'
-                    '压低放慢用气声，属性不写进可见文字。'
+                    '放轻放慢、带一点温热气声，属性不写进可见文字。'
                 )
         if self.extra_prompt.strip():
             prompt += "\n" + self.extra_prompt.strip()
@@ -1678,30 +1692,133 @@ def estimate_speech_seconds(text):
     return (cjk_count / cjk_rate) + (latin_words / latin_rate) + (pauses * 0.7) + (newlines * 0.35)
 
 
-def speech_chunks(text, maximum, *, max_estimated_seconds=None, _depth=0):
-    """Split at spoken pauses while keeping performance directions intact."""
+HEAD_START_THRESHOLD_CHARS = 300
+HEAD_START_FIRST_CHUNK_CHARS = 180
+HEAD_START_MIN_CHUNK_CHARS = 120
+
+
+class VoiceIntentTier(str, Enum):
+    """Two-tier voice handling separating explicit voice/ASMR requests from ambient voice."""
+
+    EXPLICIT = "explicit"
+    AMBIENT = "ambient"
+
+
+_ASMR_MARKUP_CUE_RE = re.compile(
+    r"""<(?:whisper|soft)\b|\bmode\s*=\s*["']?asmr["']?|\bcloseness\s*=\s*["']?(?:close|whisper)["']?|\bstyle\s*=\s*["']?sing["']?""",
+    re.IGNORECASE,
+)
+
+
+def classify_voice_intent_tier(
+    *,
+    turn_intent_bundle=None,
+    explicit_request: bool = False,
+    primary_mention: bool = False,
+    singing: bool = False,
+    speech: str = "",
+    spans=(),
+    policy=None,
+    slot_context=None,
+) -> VoiceIntentTier:
+    """Classify a voice turn into EXPLICIT vs AMBIENT using strictly structured signals (zero wordlists)."""
+    if explicit_request or primary_mention or singing:
+        return VoiceIntentTier.EXPLICIT
+    if isinstance(policy, VoiceReplyPolicy) and policy.trigger_mode == "request":
+        return VoiceIntentTier.EXPLICIT
+
+    from companion_v2.decision.turn_intent_bundle import coerce_turn_intent_bundle
+
+    bundle = coerce_turn_intent_bundle(turn_intent_bundle)
+    if bundle is not None and bundle.is_authoritative:
+        if bundle.has_head("media_request") and bundle.media_request in {"voice", "voice_sing"}:
+            return VoiceIntentTier.EXPLICIT
+        if bundle.has_head("voice_lang") and bundle.voice_lang not in {"", "auto"}:
+            return VoiceIntentTier.EXPLICIT
+
+    if isinstance(slot_context, dict):
+        if slot_context.get("voice_explicit_request") or slot_context.get("voice_primary_mention"):
+            return VoiceIntentTier.EXPLICIT
+        slot_gate = slot_context.get("voice_gate") or slot_context.get("slot_voice_gate")
+        if isinstance(slot_gate, dict) and slot_gate.get("tier") == "explicit_override":
+            return VoiceIntentTier.EXPLICIT
+        slot_bundle = coerce_turn_intent_bundle(slot_context.get("laya_turn_bundle"))
+        if slot_bundle is not None and slot_bundle.is_authoritative:
+            if slot_bundle.has_head("media_request") and slot_bundle.media_request in {"voice", "voice_sing"}:
+                return VoiceIntentTier.EXPLICIT
+
+    # Inspect structured delivery cues / ASMR markup tags on authored speech.
+    candidates = [speech] if isinstance(speech, str) and speech else []
+    for item in spans or ():
+        span_text = item[1] if isinstance(item, tuple) and len(item) >= 2 else item
+        if isinstance(span_text, str) and span_text:
+            candidates.append(span_text)
+    for text_item in candidates:
+        cue = speech_delivery_cue(text_item)
+        if (
+            getattr(cue, "is_asmr", False)
+            or getattr(cue, "mode", "normal") == "asmr"
+            or getattr(cue, "closeness", "normal") in {"close", "whisper"}
+            or getattr(cue, "ear", "center") not in {"", "center"}
+        ):
+            return VoiceIntentTier.EXPLICIT
+        if _ASMR_MARKUP_CUE_RE.search(text_item):
+            return VoiceIntentTier.EXPLICIT
+
+    return VoiceIntentTier.AMBIENT
+
+
+def speech_chunks(
+    text,
+    maximum,
+    *,
+    max_estimated_seconds=None,
+    first_chunk_max=None,
+    head_start_threshold=HEAD_START_THRESHOLD_CHARS,
+    _depth=0,
+):
+    """Split at spoken pauses while keeping performance directions intact.
+
+    When ``first_chunk_max`` is given (for example ``180`` chars in progressive
+    streaming) and the full utterance exceeds ``head_start_threshold`` (``300``),
+    the first chunk uses the smaller ceiling so clip 1 ships quickly while
+    subsequent chunks keep the full immersive ``maximum``.
+    """
     explicit_cue = speech_delivery_cue(text) if isinstance(text, str) else DEFAULT_VOICE_DELIVERY_CUE
     chunks = []
     source = strip_turn_instructions(text).strip()
     remaining = visible_speech(source)
     if not source:
         return ()
-    if len(remaining) <= maximum:
+    use_head_start = (
+        _depth == 0
+        and isinstance(first_chunk_max, int)
+        and 40 <= first_chunk_max < maximum
+        and len(remaining) > max(first_chunk_max, int(head_start_threshold or 0))
+    )
+    if len(remaining) <= maximum and not use_head_start:
         chunks = [source]
     else:
         start = 0
-        while len(remaining) > maximum:
-            pauses = tuple(re.finditer(r"[。！？!?；;\n]|[.](?=\s|$)|[，,](?=\s|[\u4e00-\u9fff\u3040-\u30ff])", remaining[:maximum]))
-            boundary = pauses[-1].end() if pauses else remaining.rfind(" ", 0, maximum + 1)
+        chunk_index = 0
+        while remaining:
+            limit = first_chunk_max if (chunk_index == 0 and use_head_start) else maximum
+            if len(remaining) <= limit:
+                chunks.append(slice_speech(source, start, start + len(remaining)).strip())
+                break
+            pauses = tuple(re.finditer(r"[。！？!?；;\n]|[.](?=\s|$)|[，,](?=\s|[\u4e00-\u9fff\u3040-\u30ff])", remaining[:limit]))
+            boundary = pauses[-1].end() if pauses else remaining.rfind(" ", 0, limit + 1)
+            if chunk_index == 0 and use_head_start and 0 < boundary < min(HEAD_START_MIN_CHUNK_CHARS, limit // 2):
+                # Avoid a tiny 20-char first clip if a later clause pause exists inside limit.
+                boundary = limit
             if boundary <= 0:
-                boundary = maximum
+                boundary = limit
             chunks.append(slice_speech(source, start, start + boundary).strip())
             start += boundary
             tail = remaining[boundary:]
             start += len(tail) - len(tail.lstrip())
             remaining = tail.lstrip()
-        if remaining:
-            chunks.append(slice_speech(source, start, start + len(remaining)).strip())
+            chunk_index += 1
     chunks = [wrap_authored_speech(chunk, cue=explicit_cue) for chunk in chunks if chunk]
     if max_estimated_seconds is None or max_estimated_seconds <= 0 or _depth >= 4:
         return tuple(chunks)
@@ -1715,6 +1832,24 @@ def speech_chunks(text, maximum, *, max_estimated_seconds=None, _depth=0):
         else:
             bounded.append(chunk)
     return tuple(bounded)
+
+
+def progressive_speech_chunks(
+    text,
+    maximum,
+    *,
+    max_estimated_seconds=None,
+    head_start_threshold=HEAD_START_THRESHOLD_CHARS,
+    first_chunk_max=HEAD_START_FIRST_CHUNK_CHARS,
+):
+    """Split long utterances with a fast head-start first chunk (160-200 chars) for progressive TTS."""
+    return speech_chunks(
+        text,
+        maximum,
+        max_estimated_seconds=max_estimated_seconds,
+        first_chunk_max=first_chunk_max,
+        head_start_threshold=head_start_threshold,
+    )
 
 
 class VoiceReplyDelivery:
