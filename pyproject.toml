@@ -18,3 +18,7 @@ dependencies = {file = ["requirements.txt"]}
 
 [tool.setuptools.packages.find]
 include = ["companion_v2*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+norecursedirs = ["verification", ".git", ".pytest_cache", "__pycache__"]

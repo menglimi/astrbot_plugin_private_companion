@@ -4,7 +4,7 @@
 
 ## 插件贡献者
 
-- [贡献指南](../CONTRIBUTING.md)：环境、目录边界、测试、提交和 PR 要求。
+- [贡献指南](CONTRIBUTING.md)介绍开发环境、目录边界、测试和提交要求。
 - [仓库布局与依赖](REPOSITORY_LAYOUT.md)：模块职责、依赖方向、源文件和生成文件边界。
 - [陪伴小屋前端说明](../pages/陪伴小屋/README.md)：Dashboard 页面源文件与界面开发约定。
 - [开发者日志规范](DEVELOPER_LOGGING.md)：日志字段和调试信息边界。

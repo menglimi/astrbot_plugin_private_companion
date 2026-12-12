@@ -76,7 +76,7 @@ LEGACY_PROVIDER_IDS = frozenset("astrbot_plugin_" + name + "_companion" for name
     ("content", "image", "reality", "screen", "together", "game", "live_stream"))
 CORE_DIRS = ("companion_v2", "astrbot_host", "pages", "docs", "fixtures", "tools", "skills")
 ROOT_FILES = {
-    "metadata.yaml", "_conf_schema.json", "README.md", "CHANGELOG.md", "CONTRIBUTING.md",
+    "metadata.yaml", "_conf_schema.json", "README.md", "CHANGELOG.md", "THIRD_PARTY_NOTICES.md",
     "requirements.txt", "requirements-optional-input.txt", "requirements-optional-mic.txt",
     "pyproject.toml", "LICENSE", "NOTICE", "logo.png", ".editorconfig",
 }

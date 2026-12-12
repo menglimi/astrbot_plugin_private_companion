@@ -44,7 +44,7 @@ WeChat Native 接入沿用 AstrBot 核心普通回复与适配器的原事件发
 
 - 使用说明：[插件 Wiki](https://vue.syuan.org)
 - 服务余额：[NewAPI 与高级请求／提取脚本](docs/service-balance.md)
-- 开发者入口：[开发文档索引](docs/README.md) · [贡献指南](CONTRIBUTING.md) · [第三方扩展开发规范](docs/extension-development.md)
+- 开发者入口：[开发文档索引](docs/README.md) · [贡献指南](docs/CONTRIBUTING.md) · [第三方扩展开发规范](docs/extension-development.md)
 - 源代码：[GitHub 仓库](https://github.com/menglimi/astrbot_plugin_private_companion)
 - 6.7.x 稳定版备份：[只读备份仓库](https://github.com/menglimi/astrbot_plugin_private_companion_v2)
 - 问题反馈/交流群：QQ 群 `1097283005`
@@ -605,7 +605,7 @@ python -X utf8 tools/build_v2_release.py --output <安装目录以外的交付�
 & '<AstrBot>/backend/python/python.exe' -X utf8 tools/verify_v2_release.py --release <交付目录> --extract-to <新的验收目录> --host-check
 ```
 
-贡献流程见 [贡献指南](CONTRIBUTING.md)；第三方作者请从[开发文档索引](docs/README.md)进入，并阅读[扩展开发规范](docs/extension-development.md)与[外部记忆 Provider 接口](docs/external-memory-provider.md)。架构参考见 [仓库布局说明](docs/REPOSITORY_LAYOUT.md)、[核心回复管线设计](docs/V2_CORE_REPLY_PATH_DESIGN.md) 与 [陪伴小屋前端说明](pages/陪伴小屋/README.md)。
+贡献流程见 [贡献指南](docs/CONTRIBUTING.md)。第三方作者请从[开发文档索引](docs/README.md)进入，并阅读[扩展开发规范](docs/extension-development.md)与[外部记忆 Provider 接口](docs/external-memory-provider.md)。架构参考见 [仓库布局说明](docs/REPOSITORY_LAYOUT.md)、[核心回复管线设计](docs/V2_CORE_REPLY_PATH_DESIGN.md) 与 [陪伴小屋前端说明](pages/陪伴小屋/README.md)。
 
 ### 8.3 致谢
 
@@ -613,7 +613,7 @@ python -X utf8 tools/build_v2_release.py --output <安装目录以外的交付�
 
 ### 许可证
 
-本项目使用 **GNU Affero General Public License v3.0（AGPL-3.0-only）**。完整文本见 [LICENSE](LICENSE)。
+本项目使用 **GNU Affero General Public License v3.0（AGPL-3.0-only）**。详见 [LICENSE](LICENSE) 和[第三方声明](THIRD_PARTY_NOTICES.md)。
 
 ### Star History
 
