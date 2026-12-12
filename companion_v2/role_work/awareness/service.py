@@ -18,6 +18,7 @@ import unicodedata
 
 from companion_v2.foundation.refs import ScopeKind, ScopeRef, SourceRef, VersionRef, normalize_utc
 
+from .focus_stream import FOCUS_STREAM_MAX_PROMPT_CHARS, FocusStreamStore
 from .models import (
     ATTENTION_MINUTES, MAX_ALLOWED_PROMPT_ITEMS, MAX_PROMPT_ITEMS, RETENTION_HOURS, WINDOW_HOURS,
     valid_document,
@@ -72,11 +73,43 @@ def _source_ref(value):
 
 
 class RoleAwareness:
-    def __init__(self, runtime, *, acquaintance=None, store=None, source_validator=None):
+    def __init__(self, runtime, *, acquaintance=None, store=None, source_validator=None, focus_stream=None):
         self.runtime = runtime
         self.acquaintance = acquaintance
         self.store = store or RoleAwarenessStore(runtime)
+        self.focus_stream = focus_stream or FocusStreamStore(runtime)
         self.source_validator = source_validator
+
+    def record_focus_moment(
+        self,
+        context,
+        *,
+        at,
+        summary: str,
+        active_mood: str = "",
+        unresolved_hook: str = "",
+        visibility: str | None = None,
+        connection=None,
+    ):
+        """Record one bounded rolling consciousness moment for this role."""
+        return self.focus_stream.append(
+            context,
+            at=at,
+            summary=summary,
+            active_mood=active_mood,
+            unresolved_hook=unresolved_hook,
+            visibility=visibility,
+            connection=connection,
+        )
+
+    def focus_stream_snapshot(self, context, at, *, max_entries: int = 4, max_chars: int = FOCUS_STREAM_MAX_PROMPT_CHARS):
+        """Project L3-filtered focus stream JSON dict for ``context`` (<= 220 chars)."""
+        return self.focus_stream.project(
+            context,
+            at=at,
+            max_entries=max_entries,
+            max_chars=max_chars,
+        )
 
     def enabled(self, context) -> bool:
         return self._enabled(context, self._values(context))
