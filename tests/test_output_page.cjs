@@ -2871,3 +2871,50 @@ test("创作与作品 integrates CompanionAutoScroll for automatic infinite scro
   windowObj.CompanionOutputPage.unmount();
   assert.equal(obsFinal.disconnected, true);
 });
+
+test("Wave 2F polish contracts: P0-3 capabilities overview/CTA/upscaler paths, P1-1 paint/spotlight balance, P1-3 materials switch labels, P1-2 global shell PiP bottom clearance", () => {
+  const outputCss = fs.readFileSync(path.resolve(__dirname, "../pages/陪伴小屋/output-page.css"), "utf8");
+  const outputJs = fs.readFileSync(path.resolve(__dirname, "../pages/陪伴小屋/output-page.js"), "utf8");
+  const shellCss = fs.readFileSync(path.resolve(__dirname, "../pages/陪伴小屋/shell.css"), "utf8");
+
+  // P0-3: .output-native-route-summary uses horizontal 2-column grid with compact right CTA and stacked copy gap
+  assert.match(outputCss, /\.output-native-route-summary\{[^}]*grid-template-columns:minmax\(0,1fr\) auto;align-items:center;gap:var\(--sp-3\)/);
+  assert.match(outputCss, /\.output-native-route-summary>div\{display:grid;gap:var\(--sp-1\);min-width:0\}/);
+  assert.match(outputCss, /\.output-native-route-summary>\.button\{flex:none;justify-self:end;white-space:nowrap\}/);
+
+  // P0-3: .output-backend-overview* editorial styling removes raw browser <dl>/<ul> defaults
+  for (const selector of [
+    ".output-backend-overview",
+    ".output-backend-route-facts",
+    ".output-backend-overview-list",
+    ".output-backend-overview-item",
+    ".output-backend-overview-copy",
+    ".output-backend-overview-actions",
+  ]) {
+    assert.ok(outputCss.includes(selector), `missing CSS rule for ${selector}`);
+  }
+  assert.match(outputCss, /\.output-backend-overview-list\{[^}]*list-style:none/);
+  assert.match(outputCss, /\.output-backend-route-facts\{[^}]*grid-template-columns:repeat\(2,minmax\(0,1fr\)\)/);
+  assert.match(outputCss, /\.output-backend-overview-copy\{display:grid;gap:var\(--sp-1\);min-width:0;flex:1 1 auto\}/);
+
+  // P0-3: local upscaler path pair uses equal 2-column .output-local-paths instead of 4fr 1fr .output-endpoint-address
+  assert.match(outputJs, /<div class="output-local-paths">\$\{field\("CLI 可执行文件绝对路径","postprocess\.executable"/);
+  assert.doesNotMatch(outputJs, /<div class="output-endpoint-address">\$\{field\("CLI 可执行文件绝对路径"/);
+  assert.match(outputCss, /\.output-local-paths\{display:grid;grid-template-columns:repeat\(2,minmax\(0,1fr\)\)/);
+
+  // P1-1: no content-visibility:auto on album/work cards; spotlight grid uses auto-fit + data-count="2" balanced 2-col
+  assert.doesNotMatch(outputCss, /content-visibility\s*:\s*auto/, "content-visibility:auto must be removed from output cards");
+  assert.match(outputCss, /\.output-work-spotlight-grid\{grid-template-columns:repeat\(auto-fit,minmax\(min\(320px,100%\),1fr\)\)\}/);
+  assert.match(outputCss, /\.output-work-spotlight-grid\[data-count="2"\]:not\(\.is-list\)\{grid-template-columns:repeat\(2,minmax\(0,1fr\)\)\}/);
+  assert.match(outputJs, /output-work-spotlight-grid\$\{worksViewMode==="list"\?" is-list":""\}" data-count="\$\{spotlightRows\.length\}"/);
+
+  // P1-3: materials switch cards keep 2-col layout at 1280/1440 (4-col only >=78rem) and .wb-label keeps ⓘ inline (not flex-wrapped orphan)
+  assert.match(outputCss, /@container output-materials \(min-width:78rem\)\{/);
+  assert.match(outputCss, /\.output-page \.wb-policy \.wb-label\{display:block;/);
+  assert.match(outputCss, /\.output-page \.wb-label \.wb-context\{display:inline-flex;align-items:center;vertical-align:middle;margin-left:var\(--sp-1\)\}/);
+
+  // P1-2: global shell scroll-bottom clearance covers .shell-view / .shell-panel-body / #shellPanel with --shell-pip-avoid-h (>=128px + --sp-6) and lifted sticky-bar avoidance
+  assert.match(shellCss, /#homeShell\[data-away="true"\] \.shell-view,\s*\r?\n#homeShell\[data-away="true"\] \.shell-panel-body \{[^}]*padding-bottom:\s*calc\(max\(var\(--shell-pip-avoid-h, 128px\), var\(--shell-pip-h, 128px\), 128px\) \+ var\(--sp-6\) \+ var\(--shell-pad\)\)/);
+  assert.match(shellCss, /#homeShell\[data-away="true"\] #shellPanel \{[^}]*scroll-padding-bottom:\s*calc\(max\(var\(--shell-pip-avoid-h, 128px\)/);
+  assert.match(shellCss, /--shell-dirty-bar-avoid-h, 72px\) \+ var\(--sp-6\) \+ var\(--shell-pad\)/);
+});
