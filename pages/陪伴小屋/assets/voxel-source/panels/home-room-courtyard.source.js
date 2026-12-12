@@ -1,19 +1,22 @@
 import * as THREE from "../vendor/three.module.min.js";
+import { buildCity, streetLevel } from "./home-room-city.source.js";
+import { createWater, streamDepth, pondDepth, coast, lighthouse, seaStacks } from "./home-room-water.source.js";
 
 // Deterministic world scenery per houseStyle:
 // - classic:  林间花园庭院 (layered meadow, stepped stone path, pergola arbor, flowerbeds, glowing lanterns, fireflies)
 // - cabin:    幽林秘境森林 (dense spruce & birch pines, mossy boulders, woodland brook with wooden footbridge, mushroom rings, floating forest motes)
-// - coastal:  临海白屋岬角 (terraced cliffside deck, shimmering turquoise ocean waves, sand & tidepool rocks, white-red lighthouse, sailboats, gulls)
+// - coastal:  临海白屋岬角 (terraced deck, waves, sand & tidepool rocks, white-red lighthouse, sailboats)
 // - french:   山巅云海观景台 (alpine stone terrace, layered distant snow-capped peaks, drifting cloud sea, cypress & mountain pines, observatory balustrade)
-// - loft:     城市天台暮景 (rooftop parapet & water tower, multi-depth illuminated city skyline, warm amber/cyan windows, neon billboard glow, distant highway lights)
+// - loft:     城市天台暮景 (rooftop garden, water tank, relay tower and layered city blocks)
 // - washitsu: 竹林枯山水庭院 (raked zen gravel waves, stepping stones, bamboo grove, red torii/wood bridge over koi pond, stone tsukubai lantern)
-export function createCourtyard(scene) {
+export function createCourtyard(scene, lightBloom) {
   const root = new THREE.Group();
   root.name = "preview-courtyard";
   scene.add(root);
 
   const unitBox = new THREE.BoxGeometry(1, 1, 1);
   const groundY = -0.735;
+  const water = createWater(root, groundY + .048);
   const noise = (x, z, salt = 0) => {
     const n = Math.sin(x * 127.1 + z * 311.7 + salt * 73.9) * 43758.5453;
     return n - Math.floor(n);
@@ -45,15 +48,15 @@ export function createCourtyard(scene) {
 
   const textures = {
     meadow: makeCanvasTexture(512, (ctx, S) => {
-      const c = new THREE.Color(), a = new THREE.Color("#637c51"), b = new THREE.Color("#93a978");
+      const c = new THREE.Color(), a = new THREE.Color("#285d4d"), b = new THREE.Color("#83a854");
       for (let px = 0; px < S; px += 4) for (let pz = 0; pz < S; pz += 4) {
         const x = px / S * 54, z = pz / S * 54;
-        const v = 0.45 + Math.sin(x * 0.22 + z * 0.16) * 0.2 + Math.cos(z * 0.29 - x * 0.12) * 0.14 + noise(x, z) * 0.08;
+        const v = .43 + Math.sin(x * .47 + z * .16) * .18 + Math.cos(z * .37 - x * .29) * .13 + noise(x, z) * .14;
         c.copy(a).lerp(b, THREE.MathUtils.clamp(v, 0, 1));
         ctx.fillStyle = "#" + c.getHexString();
         ctx.fillRect(px, pz, 4, 4);
       }
-    }, 3),
+    }, 6),
     forest: makeCanvasTexture(512, (ctx, S) => {
       const c = new THREE.Color(), a = new THREE.Color("#3b5239"), b = new THREE.Color("#677d50");
       for (let px = 0; px < S; px += 4) for (let pz = 0; pz < S; pz += 4) {
@@ -64,18 +67,6 @@ export function createCourtyard(scene) {
         ctx.fillRect(px, pz, 4, 4);
       }
     }, 3),
-    ocean: makeCanvasTexture(512, (ctx, S) => {
-      const c = new THREE.Color(), deep = new THREE.Color("#2b6e84"), shallow = new THREE.Color("#63b2bc"), foam = new THREE.Color("#cce8ea");
-      for (let px = 0; px < S; px += 4) for (let pz = 0; pz < S; pz += 4) {
-        const x = px / S * 42, z = pz / S * 42;
-        const wave = Math.sin(x * 0.45 + Math.sin(z * 0.25) * 1.4) * 0.5 + 0.5;
-        const ripple = noise(px, pz, 3) * 0.15;
-        c.copy(deep).lerp(shallow, THREE.MathUtils.clamp(wave * 0.78 + ripple, 0, 1));
-        if (wave > 0.92) c.lerp(foam, (wave - 0.92) * 5.5);
-        ctx.fillStyle = "#" + c.getHexString();
-        ctx.fillRect(px, pz, 4, 4);
-      }
-    }, 4),
     alpine: makeCanvasTexture(512, (ctx, S) => {
       const c = new THREE.Color(), a = new THREE.Color("#b4c4d0"), b = new THREE.Color("#e8eff4");
       for (let px = 0; px < S; px += 4) for (let pz = 0; pz < S; pz += 4) {
@@ -133,11 +124,11 @@ export function createCourtyard(scene) {
     g.name = `world-${id}`;
     g.visible = false;
     root.add(g);
-    const solid = [];
+    const solid = [], lanterns = [];
     const glow = [];
     const animated = []; // { mesh, update(t, light) }
     const box = (x, y, z, w, h, d, tint, angle = 0, snowCap = false) => solid.push({ x, y, z, w, h, d, tint, angle, snowCap });
-    const glowBox = (x, y, z, w, h, d, tint = "#ffe0a1") => glow.push({ x, y, z, w, h, d, tint });
+    const glowBox = (x, y, z, w, h, d, tint = "#ffe0a1", daylight) => glow.push({ x, y, z, w, h, d, tint, daylight });
 
     // Shared architectural motifs used across worlds
     function foundationBorder(stoneA, stoneB) {
@@ -169,53 +160,102 @@ export function createCourtyard(scene) {
 
     function stoneLantern(x, z, s = 1, stone = "#9d9a84", cap = "#5f4a35", glowColor = "#ffe0a1") {
       const y = groundY;
-      box(x, y + 0.12 * s, z, 0.44 * s, 0.24 * s, 0.44 * s, stone, 0, true);
-      box(x, y + 0.44 * s, z, 0.17 * s, 0.44 * s, 0.17 * s, cap, 0, true);
-      box(x, y + 0.61 * s, z, 0.36 * s, 0.24 * s, 0.36 * s, stone, 0, true);
-      glowBox(x, y + 0.67 * s, z, 0.22 * s, 0.21 * s, 0.22 * s, glowColor);
-      box(x, y + 0.79 * s, z, 0.48 * s, 0.065 * s, 0.48 * s, cap, 0, true);
-      box(x, y + 0.86 * s, z, 0.24 * s, 0.1 * s, 0.24 * s, stone, 0, true);
+      box(x, y + .10 * s, z, .49 * s, .2 * s, .49 * s, stone, 0, true);
+      box(x, y + .4 * s, z, .22 * s, .50 * s, .22 * s, cap);
+      for (const h of [.62, 1.08]) box(x, y + h * s, z, .5 * s, .09 * s, .5 * s, cap, 0, true);
+      for (const dx of [-.18, .18]) for (const dz of [-.18, .18]) {
+        box(x + dx * s, y + .85 * s, z + dz * s, .055 * s, .42 * s, .055 * s, cap);
+      }
+      glowBox(x, y + .85 * s, z, .33 * s, .39 * s, .33 * s, glowColor);
+      lanterns.push([x, y + .85 * s, z]);
+      box(x, y + 1.17 * s, z, .36 * s, .115 * s, .36 * s, stone, 0, true);
+      box(x, y + 1.27 * s, z, .14 * s, .11 * s, .14 * s, cap, 0, true);
     }
 
-    function broadleafTree(x, z, s, seed, palette = ["#567b53", "#6d8c59", "#7e9a69", "#4e704d", "#94a777"], trunk = "#8a7860") {
-      box(x, groundY + 1.38 * s, z, 0.28 * s, 2.76 * s, 0.28 * s, trunk);
-      box(x - 0.1 * s, groundY + 0.22 * s, z + 0.1 * s, 0.42 * s, 0.44 * s, 0.42 * s, trunk);
-      box(x + 0.32 * s, groundY + 1.94 * s, z, 0.7 * s, 0.18 * s, 0.18 * s, trunk, -0.28);
-      for (let ix = -3; ix <= 3; ix++) for (let iz = -3; iz <= 3; iz++) for (let iy = 0; iy < 5; iy++) {
-        if (ix * ix + iz * iz + (iy - 2) * (iy - 2) * 1.32 > 11.4 || noise(ix + seed, iz, iy) < 0.08) continue;
-        const unit = 0.37 * s;
-        box(x + ix * unit, groundY + (2.15 + iy * 0.33) * s, z + iz * unit, unit * 1.03, 0.36 * s, unit * 1.03,
-          palette[Math.floor(noise(ix, iz + seed, iy) * palette.length)], 0, true);
+    // Build foliage in overlapping stepped masses. The lit tips and shaded
+    // undersides follow the shape of each crown instead of random checkerboards.
+    const leaves = ["#214f41", "#326946", "#4a8654", "#79a448", "#a5bc5d"];
+    function crown(x, y, z, r, seed, palette) {
+      const tip = palette.length - 1;
+      for (let k = 0; k < 3; k++) {
+        const half = [ .73, .92, .63 ][k] * r;
+        const cx = x + (noise(seed, k) - .5) * r * .34;
+        const cz = z + (noise(k, seed) - .5) * r * .26;
+        const cy = y + k * .39 * r;
+        const tint = palette[Math.min(tip, k + (seed % 3 === 0 ? 1 : 0))];
+        box(cx, cy, cz, half * 2, r * .49, half * 1.27, tint, 0, true);
+        box(cx, cy + .014, cz, half * 1.32, r * .47, half * 2, tint, 0, true);
+        for (let i = 0; i < 6; i++) {
+          const a = i * Math.PI / 3 + seed + k;
+          const px = cx + Math.cos(a) * half, pz = cz + Math.sin(a) * half;
+          const size = (.29 + noise(seed + i, k) * .33) * r;
+          const tone = Math.min(tip, k + Math.floor(noise(seed, i, k) * 2.8));
+          box(px, cy + r * (noise(i, k, seed) - .35) * .3, pz, size, size * .85, size, palette[tone], 0, true);
+        }
       }
+      box(x, y + r * 1.05, z, .86 * r, .24 * r, .92 * r, palette[tip - 1], 0, true);
+    }
+    function broadleafTree(x, z, s, seed, palette = leaves, trunk = "#714733") {
+      box(x, groundY + 1.47 * s, z, .39 * s, 2.94 * s, .39 * s, trunk);
+      box(x, groundY + .37 * s, z, .53 * s, .74 * s, .53 * s, trunk);
+      for (let branch = 0; branch < 4; branch++) {
+        const angle = branch * Math.PI / 2 + seed;
+        const dx = Math.cos(angle) * s, dz = Math.sin(angle) * s;
+        const start = groundY + (1.23 + branch * .26) * s;
+        for (let k = 0; k < 3; k++) {
+          box(x + dx * (.15 + k * .28), start + k * .29 * s, z + dz * (.15 + k * .28),
+            .39 * s, .42 * s, .39 * s, trunk);
+        }
+        crown(x + dx * .92, start + s * .87, z + dz * .92, s * (.68 + noise(seed, branch) * .42), seed + branch, palette);
+      }
+      crown(x, groundY + 3.02 * s, z, 1.14 * s, seed + 7, palette);
     }
 
     function pineTree(x, z, s, seed, palette = ["#2d4e3e", "#386049", "#477255", "#244033", "#568160"], trunk = "#5d4736") {
       box(x, groundY + 1.5 * s, z, 0.26 * s, 3.0 * s, 0.26 * s, trunk);
-      const tiers = 6;
-      for (let tier = 0; tier < tiers; tier++) {
-        const radius = Math.max(0.35, (2.15 - tier * 0.32)) * s;
-        const y = groundY + (1.45 + tier * 0.66) * s;
-        const step = 0.42 * s;
-        for (let dx = -radius; dx <= radius; dx += step) for (let dz = -radius; dz <= radius; dz += step) {
-          const dist = Math.hypot(dx, dz);
-          if (dist > radius * (0.86 + noise(dx + seed, dz, tier) * 0.24)) continue;
-          const tint = palette[Math.floor(noise(dx * 3 + seed, dz * 3, tier) * palette.length)];
-          box(x + dx, y, z + dz, step * 1.04, 0.48 * s, step * 1.04, tint, 0, true);
+      // Solid green cores connect the skirts even when seen from below.
+      for (let tier = 0; tier < 7; tier++) {
+        const r = (1.88 - tier * .244) * s;
+        const y = groundY + (1.22 + tier * .64) * s;
+        const tint = palette[tier % 3];
+        box(x, y, z, 1.8 * r, .82 * s, 1.18 * r, tint, 0, true);
+        box(x, y + .048, z, 1.2 * r, .78 * s, 1.85 * r, tint, 0, true);
+        for (let i = 0; i < 10; i++) {
+          const angle = i * Math.PI / 5 + seed + tier;
+          const px = x + Math.cos(angle) * r * .81, pz = z + Math.sin(angle) * r * .81;
+          const width = r * (.32 + .3 * noise(i, seed, tier));
+          box(px, y - noise(seed, tier, i) * .24, pz, width, .49 * s, width, palette[(i + tier) % palette.length], 0, true);
         }
       }
-      box(x, groundY + (1.45 + tiers * 0.66) * s, z, 0.32 * s, 0.56 * s, 0.32 * s, palette[2], 0, true);
+      box(x, groundY + 5.65 * s, z, .32 * s, .65 * s, .32 * s, palette[2], 0, true);
     }
 
-    function flowerCluster(x, z, s = 1, seed = 0, petals = ["#e7c7a0", "#ddb2b0", "#d4ad76"]) {
+    function flowerCluster(x, z, s = 1, seed = 0, petals = ["#fff1c7", "#ff9c84", "#ffc342"], base = groundY) {
       for (let i = 0; i < 3; i++) {
-        const px = x + (noise(i, seed, 2) - 0.5) * 0.32 * s, pz = z + (noise(i, 3, seed) - 0.5) * 0.26 * s;
-        const h = (0.1 + noise(i, seed, 4) * 0.14) * s;
-        box(px, groundY + h / 2, pz, 0.044 * s, h, 0.044 * s, i % 2 ? "#739064" : "#88a474", 0, true);
-        if (i !== 2) box(px, groundY + h + 0.032 * s, pz, 0.088 * s, 0.075 * s, 0.088 * s, petals[(i + Math.floor(seed)) % petals.length], 0, true);
+        const px = x + (noise(i, seed, 2) - .5) * .58 * s, pz = z + (noise(i, 3, seed) - .5) * .48 * s;
+        const h = (.25 + noise(i, seed, 4) * .27) * s, y = base + h;
+        box(px, base + h / 2, pz, .043 * s, h, .043 * s, "#578446");
+        box(px - .058 * s, base + h * .44, pz, .17 * s, .08 * s, .103 * s, "#90b349", seed + i);
+        const tint = petals[(i + Math.floor(seed)) % petals.length];
+        box(px, y, pz, .23 * s, .1 * s, .1 * s, tint, 0, true);
+        box(px, y + .009, pz, .1 * s, .104 * s, .23 * s, tint, 0, true);
+        box(px, y + .068 * s, pz, .09 * s, .058 * s, .09 * s, "#f8ad2e");
       }
     }
 
+    function shrub(x, z, size, seed, base = groundY, palette = leaves) {
+      const y = base + .11 * size;
+      box(x, y, z, size, .32 * size, .85 * size, palette[0], 0, true);
+      for (let i = 0; i < 7; i++) {
+        const a = i * 2.4 + seed, r = i * size * .082;
+        const w = (.28 + noise(seed, i) * .28) * size;
+        const h = (1.18 - i * .105) * w;
+        box(x + Math.sin(a) * r, y + h * .55, z + Math.cos(a) * r, w, h, .89 * w,
+          palette[1 + Math.floor(noise(i, seed) * (palette.length - 1))], 0, true);
+      }
+    }
     function finalize(meta) {
+      if (lanterns.length) lightBloom?.(g, lanterns, id === "loft" ? 4.25 : 5.6);
       const mat = new THREE.MeshStandardMaterial({ roughness: meta.roughness ?? 0.96, metalness: meta.metalness ?? 0.02 });
       disposableMats.push(mat);
       const mesh = new THREE.InstancedMesh(unitBox, mat, Math.max(1, solid.length));
@@ -234,7 +274,7 @@ export function createCourtyard(scene) {
       g.add(mesh);
       disposableMeshes.push(mesh);
 
-      let glowMesh = null, glowMat = null;
+      let glowMesh = null, glowMat = null, setWindows = null;
       if (glow.length) {
         glowMat = new THREE.MeshBasicMaterial({ color: "#ffffff", toneMapped: false });
         disposableMats.push(glowMat);
@@ -249,6 +289,22 @@ export function createCourtyard(scene) {
         glowMesh.computeBoundingSphere();
         g.add(glowMesh);
         disposableMeshes.push(glowMesh);
+        if (id === "loft") {
+          const colors = glowMesh.instanceColor;
+          const lit = colors.array.slice();
+          glow.forEach((b, i) => {
+            if (b.daylight) glowMesh.setColorAt(i, tint.set(b.daylight));
+          });
+          const day = colors.array.slice();
+          let previous;
+          setWindows = light => {
+            if (previous === light) return;
+            previous = light;
+            const power = { day: 0, dawn: .28, dusk: .73, night: 1 }[light];
+            for (let i = 0; i < day.length; i++) colors.array[i] = THREE.MathUtils.lerp(day[i], lit[i], power);
+            colors.needsUpdate = true;
+          };
+        }
       }
 
       // Per-world snow caps on exposed upward faces
@@ -279,6 +335,8 @@ export function createCourtyard(scene) {
         material: mat,
         glowMesh,
         glowMat,
+        setWindows,
+        lanterns,
         snowCaps,
         animated,
         textureKey: meta.textureKey,
@@ -289,7 +347,7 @@ export function createCourtyard(scene) {
       };
     }
 
-    return { group: g, box, glowBox, animated, foundationBorder, windowBox, stoneLantern, broadleafTree, pineTree, flowerCluster, finalize };
+    return { group: g, box, glowBox, lanterns, animated, foundationBorder, windowBox, stoneLantern, broadleafTree, pineTree, flowerCluster, shrub, finalize };
   }
 
   // =========================================================================
@@ -297,11 +355,15 @@ export function createCourtyard(scene) {
   // =========================================================================
   {
     const w = createWorldBuilder("classic");
-    w.foundationBorder("#c4c2a8", "#b5b69f");
-    for (let x = 7.2; x < 19.5; x += 0.46) for (let z = -0.2; z < 17; z += 0.46) {
-      if (pathDistance(x, z) > 1.02 || inHouse(x, z, 0.1)) continue;
-      const colors = ["#cbc6ac", "#d6d1ba", "#c3c0a7", "#dfd8bf"];
-      w.box(x, groundY + 0.024, z, 0.44, 0.07, 0.44, colors[Math.floor(noise(x, z, 1) * colors.length)], 0, noise(x, z) > 0.45);
+    w.foundationBorder("#a09579", "#8a836d");
+    const stoneTints = ["#d3b998", "#e5cda8", "#b3aaa0", "#d9c8ac"];
+    for (let x = 7.2; x < 19.5; x += .54) for (let z = -.2; z < 17; z += .49) {
+      const distance = pathDistance(x, z);
+      if (distance > 1.24 || inHouse(x, z, .1)) continue;
+      const edge = distance > .96;
+      const size = edge ? .15 + noise(x, z) * .21 : .48 + noise(x, z) * .05;
+      const tint = stoneTints[Math.floor(noise(x, z, 1) * stoneTints.length)];
+      w.box(x, groundY + .028, z, size, .076, size * .91, tint, (noise(x, z, 23) - .5) * .18, true);
     }
     // Timber pergola archway framing the stone path entrance
     for (const dx of [-1.25, 1.25]) {
@@ -310,51 +372,90 @@ export function createCourtyard(scene) {
       w.box(9.2 + dx, groundY + 2.72, 3.85, 0.18, 0.18, 1.5, "#8f6c49", 0, true);
     }
     for (let i = 0; i < 5; i++) w.box(9.2, groundY + 2.86, 3.15 + i * 0.35, 3.1, 0.12, 0.14, "#9d7954", 0, true);
-    for (let i = 0; i < 16; i++) {
-      const t = i / 15;
-      w.box(7.9 + t * 2.6, groundY + 2.96 + (i % 2) * 0.07, 3.25 + (i % 3) * 0.45, 0.26, 0.16, 0.24, i % 3 ? "#6c8c5c" : "#89a570", 0, true);
-      if (i % 3 === 1) w.box(7.95 + t * 2.5, groundY + 3.04, 3.45 + (i % 2) * 0.5, 0.14, 0.12, 0.14, "#e7b9b5", 0, true);
+    for (let i = 0; i < 27; i++) {
+      const x = 7.84 + (i % 9) * .34, z = 3.24 + Math.floor(i / 9) * .54;
+      const s = .33 + noise(i, 78) * .29;
+      w.box(x, groundY + 2.94, z, s, .21 + s * .23, s, i % 3 ? "#598342" : "#87ae4b", 0, true);
+      if (i % 3 !== 0) w.box(x, groundY + 3.16, z, .21, .16, .21, i % 2 ? "#db6883" : "#ffa19e", 0, true);
+      if (i < 17) continue;
+      for (let j = 0; j < 2 + noise(i, 2) * 4; j++) {
+        w.box(x + Math.sin(j) * .056, groundY + 2.92 - j * .17, z + .22, .17, .21, .16,
+          j % 3 ? "#538044" : "#d77796");
+      }
     }
     // Hanging warm lantern under the pergola
     w.box(9.2, groundY + 2.54, 3.85, 0.05, 0.32, 0.05, "#4b3b2d");
-    w.glowBox(9.2, groundY + 2.34, 3.85, 0.18, 0.22, 0.18, "#ffe2a2");
+    w.glowBox(9.2, groundY + 2.34, 3.85, .21, .27, .21, "#ffe2a2");
+    w.lanterns.push([9.2, groundY + 2.34, 3.85]);
     w.box(9.2, groundY + 2.46, 3.85, 0.24, 0.05, 0.24, "#5d4834");
 
-    // Grass tufts, shrubs & flower borders
-    for (let i = 0; i < 180; i++) {
-      const x = noise(i, 1) * 34 - 17, z = noise(i, 2) * 32 - 15;
-      if (inHouse(x, z, 0.65) || pathDistance(x, z) < 1.2) continue;
-      const s = 0.65 + noise(i, 3) * 0.7;
-      for (let k = 0; k < 3; k++) {
-        const px = x + (k - 1) * 0.095 * s, h = (0.17 + noise(x, z, k) * 0.15) * s;
-        w.box(px, groundY + h / 2, z + (k % 2) * 0.08, 0.055 * s, h, 0.05 * s, noise(x, z) > 0.5 ? "#6f8c66" : "#8ca276", (k - 1) * 0.25);
+    // Two loose banks of woodland give the yard a horizon in either orbit direction.
+    const cherry = ["#914852", "#c55e77", "#e78389", "#f7aba1", "#ffd1b2"];
+    const golden = ["#765a2f", "#b5722b", "#e9a735", "#ffca49", "#ffda72"];
+    const pine = ["#174144", "#235852", "#286957", "#438567", "#60965e"];
+    for (let i = 0; i < 16; i++) {
+      const d = -20 + (i % 8) * 4.75, r = -15 - noise(i, 91) * 6;
+      w.broadleafTree(i < 8 ? d : r, i < 8 ? r : d, 1.35 + noise(i, 73) * .82, i + 14, pine);
+    }
+    for (const [x, z, s, seed, palette] of [
+      [-9.7, -4.8, 1.22, 1], [-5.7, -10.8, 1.32, 2], [-9.1, -9.2, 1.55, 11, pine],
+      [.3, -10.4, 1.26, 8], [5.7, -10.5, 1.36, 3, pine], [8.9, -5.5, 1.56, 4],
+      [-10.7, 1.5, 1.62, 6, cherry], [-13.1, 6.2, 1.24, 5], [13.1, -.4, 1.58, 9],
+      [-8.8, 4.6, .91, 10], [7.8, -6.4, 1.05, 41, golden], [-8.6, -1.1, 1.06, 42],
+    ]) w.broadleafTree(x, z, s, seed, palette);
+    for (let i = 0; i < 72; i++) {
+      const along = -10 + (i % 24) * .91;
+      const across = 7.72 + noise(i, 44) * 3.5;
+      const x = i < 24 ? along : i < 48 ? -across : across;
+      const z = i < 24 ? -across : along;
+      if (pathDistance(x, z) < 1.5 || (x < -6 && z > 5)) continue;
+      w.shrub(x, z, 1.1 + noise(i, 61) * 1.75, i, groundY, i % 3 ? undefined : pine);
+    }
+    // A scalloped bed hugs the plinth, with low openings between taller clusters.
+    for (let i = 0; i < 55; i++) {
+      const front = i < 28;
+      const x = front ? -6.38 + i * .47 : i < 42 ? -6.72 : 6.73;
+      const z = front ? 6.59 : -4.71 + (i < 42 ? i - 28 : i - 42) * .8;
+      if (!front && x > 0 && z > -.9 && z < 3.23) continue;
+      const s = .54 + noise(i, 37) * .79;
+      const dx = x + (noise(i, 6) - .5) * .36, dz = z + (noise(i, 2) - .5) * .29;
+      w.shrub(dx, dz, s, i);
+      w.flowerCluster(dx, dz, .84 + noise(i, 53) * .35, i, i % 4 ? undefined : ["#8f79d9", "#e3c8ff", "#b38bde"], groundY + .28 * s);
+      if (front && i % 3 === 0) w.shrub(x, z + .6, .54 + noise(i, 52) * .6, i + 30, groundY, pine);
+    }
+    // Irregular foreground patches frame the open edge without obscuring furniture.
+    for (const [x, z, s] of [[-4.2, 9.4, 1.38], [.4, 11.1, 1.25], [5.3, 8.68, .8], [11.56, 6.4, 1.48]]) {
+      for (let k = 0; k < 12; k++) {
+        const px = x + (noise(k, 73) - .5) * 3.7, pz = z + (noise(k, 74) - .5) * 2.3;
+        w.shrub(px, pz, s * (.6 + noise(k, 47)), k, groundY, k % 2 ? pine : undefined);
+        w.flowerCluster(px, pz, 1.15, k, undefined, groundY + s * .33);
       }
-      if (i % 5 === 0) w.flowerCluster(x, z, 0.72, i);
     }
-    for (let i = 0; i < 36; i++) {
-      const x = -5.9 + noise(i, 30) * 11.8;
-      const z = i % 2 ? -5.22 - noise(i, 31) * 0.22 : 6.38 + noise(i, 32) * 0.22;
-      if (pathDistance(x, z) < 1.1) continue;
-      w.flowerCluster(x, z, 0.7 + noise(i, 33) * 0.25, i);
+    for (let i = 0; i < 320; i++) {
+      const x = noise(i, 1) * 26 - 12, z = noise(i, 2) * 22 - 9;
+      if (inHouse(x, z, .62) || pathDistance(x, z) < 1.25) continue;
+      if (i % 4 === 0) w.flowerCluster(x, z, .61, i);
+      for (let k = 0; k < 3; k++) {
+        const h = .08 + noise(x, z, k) * .15;
+        w.box(x + k * .1, groundY + h / 2, z + (k % 2) * .09, .075, h, .088, k % 2 ? "#92ad58" : "#577f48");
+      }
     }
-    // Trees framing the vista & behind the window
-    for (const [x, z, s, seed] of [
-      [-8.8, -4.7, 1.22, 1], [-5.3, -9.2, 1.28, 2], [-7.1, -8.7, 0.98, 11], [4.1, -9.4, 1.38, 3],
-      [9.4, -5.4, 1.1, 4], [-13.5, 2.5, 1.18, 5], [-15, -13, 1.85, 6], [0, -18, 1.85, 7],
-      [12.8, -15.5, 1.75, 8], [-20, -2, 1.55, 9], [21, -7, 1.82, 10],
-    ]) w.broadleafTree(x, z, s, seed);
-
-    // Garden bench & stone lanterns
-    const bx = -7.65, bz = 6.85;
-    w.box(bx, groundY + 0.025, bz, 2.3, 0.055, 1.42, "#bcb9a0", -0.18, true);
-    for (let i = 0; i < 3; i++) w.box(bx + (i - 1) * 0.33, groundY + 0.5, bz, 0.3, 0.085, 1.12, i % 2 ? "#a9855e" : "#b89469", -0.18, true);
-    for (const dx of [-0.93, 0.93]) {
-      w.box(bx + dx, groundY + 0.25, bz - 0.39, 0.12, 0.5, 0.12, "#72583e", -0.18, true);
-      w.box(bx + dx, groundY + 0.25, bz + 0.39, 0.12, 0.5, 0.12, "#72583e", -0.18, true);
-      w.box(bx + dx, groundY + 0.8, bz - 0.42, 0.1, 0.62, 0.1, "#72583e", -0.18, true);
+    // Slatted garden bench with a cushion, on its own stone pad.
+    const bx = -7.63, bz = 6.94;
+    w.box(bx, groundY + .025, bz, 2.45, .055, 1.42, "#aaa58f", 0, true);
+    for (let i = 0; i < 3; i++) w.box(bx, groundY + .5, bz + (i - 1) * .31, 2.11, .095, .29, i % 2 ? "#ad7550" : "#cb9463", 0, true);
+    for (const dx of [-.91, .91]) {
+      w.box(bx + dx, groundY + .65, bz - .41, .13, 1.3, .13, "#674132");
+      w.box(bx + dx, groundY + .39, bz + .38, .13, .74, .13, "#674132");
+      w.box(bx + dx, groundY + .79, bz, .18, .09, .98, "#bd8453", 0, true);
     }
-    for (let i = 0; i < 4; i++) w.box(bx, groundY + 0.84 + i * 0.14, bz - 0.42, 1.94, 0.1, 0.1, i % 2 ? "#a9855e" : "#b89469", -0.18, true);
-
+    for (let i = 0; i < 3; i++) w.box(bx, groundY + .86 + i * .18, bz - .42, 2.12, .136, .11, "#c58b5b", 0, true);
+    w.box(bx + .45, groundY + .63, bz, .58, .16, .61, "#cc6c4a", 0, true);
+    w.stoneLantern(-5.64, 7.24, 1.24);
+    w.stoneLantern(.05, 7.16, 1.04);
+    w.stoneLantern(5.68, 6.55, 1.08);
+    w.stoneLantern(7.24, -1.1, 1.2);
+    w.stoneLantern(-7.1, 3.6, 1.3);
     w.stoneLantern(-10.55, 4.05, 1.0);
     w.stoneLantern(8.55, 2.1, 0.92);
     w.stoneLantern(11.95, 11.45, 0.88);
@@ -386,39 +487,40 @@ export function createCourtyard(scene) {
     const w = createWorldBuilder("cabin");
     // Mossy log foundation rim
     w.foundationBorder("#73795e", "#5b624b");
-    // Winding woodland stream flowing past the right/front side of the cabin
-    const streamPoints = [[-16, -9.5], [-11, -8.2], [-6.5, -8.8], [3, -8.5], [8.8, -5.8], [11.6, -1.2], [11.9, 4.5], [9.8, 9.6], [6.2, 13.5], [2.5, 17.5]];
-    const streamDist = (x, z) => {
-      let d = Infinity;
-      for (let i = 1; i < streamPoints.length; i++) {
-        const [ax, az] = streamPoints[i - 1], [bx, bz] = streamPoints[i];
-        const dx = bx - ax, dz = bz - az;
-        const t = Math.max(0, Math.min(1, ((x - ax) * dx + (z - az) * dz) / (dx * dx + dz * dz)));
-        d = Math.min(d, Math.hypot(x - ax - dx * t, z - az - dz * t));
-      }
-      return d;
-    };
-    for (let x = -15; x <= 15; x += 0.55) for (let z = -11; z <= 16; z += 0.55) {
-      if (inHouse(x, z, 0.8)) continue;
-      const d = streamDist(x, z);
-      if (d < 1.15) {
-        const waterTint = d < 0.65 ? (noise(x, z, 5) > 0.5 ? "#4a848c" : "#56959c") : "#6ba8ad";
-        w.box(x, groundY + 0.012, z, 0.54, 0.04, 0.54, waterTint);
-      } else if (d < 1.65 && noise(x, z, 8) > 0.35) {
-        const h = 0.09 + noise(x, z, 9) * 0.14;
-        w.box(x, groundY + h / 2, z, 0.42, h, 0.42, noise(x, z, 4) > 0.5 ? "#7a8072" : "#67725c", 0, true);
+    // Mossy banks, stepping stones and small riffles around the bridge.
+    for (let i = -40; i <= 40; i++) for (let j = -35; j <= 35; j++) {
+      const x = i * .41, z = j * .41;
+      const depth = streamDepth(x, z);
+      if (depth < -.36 || depth > .21 || (x > 6 && Math.abs(z - 1.25) < 1.2)) continue;
+      const seed = noise(i, j, 12);
+      if (seed < .18) continue;
+      const h = .12 + seed * .32, tint = seed > .75 ? "#747d6c" : "#515f55";
+      w.box(x, groundY + h / 2, z, .435, h, .435, tint, 0, true);
+      if (depth <= 0 && seed > .57) {
+        w.box(x, groundY + h, z, .407, .085, .414, "#779a41", 0, true);
+        if (seed > .78) w.shrub(x, z, .46, i, groundY + h);
       }
     }
-    // Arched timber footbridge over the brook from the front door
-    for (let i = 0; i < 11; i++) {
-      const bx = 7.4 + i * 0.55;
-      const arch = Math.sin((i / 10) * Math.PI) * 0.46;
-      w.box(bx, groundY + 0.16 + arch, 1.25, 0.46, 0.1, 2.2, i % 2 ? "#7a583b" : "#896444", 0, true);
-      if (i % 2 === 0) for (const side of [-1.02, 1.02]) {
-        w.box(bx, groundY + 0.62 + arch, 1.25 + side, 0.12, 0.86, 0.12, "#5c422c", 0, true);
+    for (const [x, z] of [[-5.68, 8.33], [-3.91, 9.54], [-1.9, 8.26], [.45, 9], [9.15, 4.47], [9.22, -.75]]) {
+      for (let i = 0; i < 3; i++) {
+        const size = .51 - i * .109;
+        w.box(x + i * .28, groundY + .07, z - i * .18, size, size * .63, size, i ? "#586460" : "#8d968b", 0, true);
+        w.box(x + i * .28, groundY + .054, z - i * .18 + size * .49, size * 1.1, .024, .065, "#c8f5e6");
       }
     }
-    for (const side of [-1.02, 1.02]) w.box(10.15, groundY + 1.15, 1.25 + side, 5.6, 0.1, 0.12, "#6c4e35", 0, true);
+    // The rails follow the same arch as the planks. Keep a clear gap to the water.
+    for (let i = 0; i < 15; i++) {
+      const x = 7.09 + i * .337;
+      const y = groundY + .18 + Math.sin((i / 14) * Math.PI) * .41;
+      w.box(x, y, 1.25, .324, .15, 1.93, i % 3 ? "#aa6a3e" : "#bb8551", 0, true);
+      for (const z of [.35, 2.15]) {
+        if (i % 2 === 0) {
+          w.box(x, y + .236, z, .111, .829, .116, "#633c2a");
+          w.box(x, y + .67, z, .163, .088, .171, "#cc8944", 0, true);
+        }
+        w.box(x, y + .52, z, .349, .114, .128, "#864a2c", 0, true);
+      }
+    }
 
     // Dense tiered alpine pines + silver birch trunks surrounding the cabin
     for (const [x, z, s, seed] of [
@@ -432,18 +534,36 @@ export function createCourtyard(scene) {
     w.broadleafTree(-7.6, -7.8, 1.05, 21, ["#658852", "#88a45c", "#c8a45a", "#527345", "#a99953"], "#d7d0be");
     w.broadleafTree(7.8, -6.2, 0.95, 22, ["#587d4b", "#779759", "#bd9852", "#47693f"], "#d7d0be");
 
-    // Mossy woodland boulders, felled log, and glowing forest mushrooms
-    for (const [x, z, s] of [[-8.2, 1.8, 1.2], [-8.6, 5.8, 1.4], [-3.8, 7.6, 1.1], [3.5, 7.9, 1.25], [8.5, 5.4, 1.15], [-2.0, -6.6, 1.3]]) {
-      w.box(x, groundY + 0.32 * s, z, 0.95 * s, 0.64 * s, 0.82 * s, "#6b7068", noise(x, z) * 0.5, true);
-      w.box(x + 0.1 * s, groundY + 0.66 * s, z - 0.05 * s, 0.72 * s, 0.12 * s, 0.64 * s, "#5a7c4b", 0, true);
+    // Forest floor: staggered moss banks, bright mushrooms and a pile of split logs.
+    const moss = ["#203d35", "#2e5b40", "#4a743f", "#6d8e45", "#8ba44d"];
+    for (let i = 0; i < 38; i++) {
+      const x = -7.5 + i * .41, z = 6.25 + noise(i, 7) * .68;
+      w.shrub(x, z, .6 + noise(i, 93) * .49, i, groundY, moss);
+      if (i % 3 === 0) w.flowerCluster(x, z, .76, i, ["#ecc16b", "#d7ddac", "#ffa57b"], groundY + .25);
     }
-    // Red-cap & glowing forest mushrooms
-    for (const [x, z] of [[-7.2, 3.2], [-6.8, 3.6], [-4.4, 6.8], [2.4, 7.1], [7.8, 4.4], [-7.4, -3.2]]) {
-      w.box(x, groundY + 0.12, z, 0.08, 0.24, 0.08, "#e6dec8");
-      w.box(x, groundY + 0.27, z, 0.24, 0.12, 0.24, "#b85549", 0, true);
-      w.box(x + 0.06, groundY + 0.34, z + 0.05, 0.05, 0.03, 0.05, "#f5ecd9");
+    for (let i = 0; i < 32; i++) {
+      const x = i % 2 ? -7.8 : 7.83, z = i * .46 - 8;
+      if ((x > 0 && z > -.6 && z < 2.97) || streamDepth(x, z) > -.33) continue;
+      w.shrub(x, z, (x > 0 ? .67 : 1.24) + noise(i, 117) * .72, i, groundY, moss);
     }
-    // Woodland lanterns & camp woodpile
+    for (const [x, z] of [[-7.2, 3.2], [-6.8, 3.6], [-4.4, 6.61], [2.4, 6.97], [7.4, 4.4], [-7.4, -3.2]]) {
+      for (let j = 0; j < 3; j++) {
+        const px = x + j * .31, pz = z + (j % 2) * .29, h = .47 + noise(j, z) * .43;
+        w.box(px, groundY + h / 2, pz, .112, h, .12, "#e6dec8");
+        w.box(px, groundY + h, pz, .38, .16, .38, "#d33e28", 0, true);
+        w.box(px, groundY + h + .116, pz, .256, .112, .256, "#ef6941", 0, true);
+        w.box(px + .054, groundY + h + .18, pz + .048, .082, .045, .071, "#fff3d8");
+      }
+    }
+    for (let row = 0; row < 3; row++) for (let j = 0; j < 5 - row; j++) {
+      const x = -7.69 + (j + row * .5) * .32, y = groundY + .17 + row * .32;
+      w.box(x, y, 5.1, .315, .31, 1.41, "#774332", 0, true);
+      w.box(x, y, 5.817, .25, .25, .035, "#c19961");
+      w.box(x, y, 5.849, .108, .12, .033, "#965933");
+    }
+    w.stoneLantern(-3.1, 6.81, 1.23, "#64513a", "#322824", "#ffb147");
+    w.stoneLantern(4.7, 6.89, 1.3, "#64513a", "#322824", "#ffb147");
+    // Woodland lanterns
     w.stoneLantern(-7.4, 6.2, 0.95, "#7d8274", "#4f4030", "#ffd98a");
     w.stoneLantern(7.7, -0.4, 0.9, "#7d8274", "#4f4030", "#ffd98a");
     w.stoneLantern(12.6, 2.7, 0.9, "#7d8274", "#4f4030", "#ffd98a");
@@ -453,7 +573,7 @@ export function createCourtyard(scene) {
     // Forest ferns & undergrowth
     for (let i = 0; i < 160; i++) {
       const x = noise(i, 41) * 30 - 15, z = noise(i, 42) * 28 - 13;
-      if (inHouse(x, z, 0.7) || streamDist(x, z) < 1.3) continue;
+      if (inHouse(x, z, 0.7) || streamDepth(x, z) > -.18) continue;
       const h = 0.2 + noise(i, 43) * 0.28;
       w.box(x, groundY + h / 2, z, 0.22, h, 0.22, i % 3 ? "#4b6f47" : "#648653", noise(i, 44), true);
       if (i % 9 === 0) w.flowerCluster(x, z, 0.65, i, ["#f0dca8", "#e5c19c", "#d8e5b8"]);
@@ -467,13 +587,14 @@ export function createCourtyard(scene) {
   {
     const w = createWorldBuilder("coastal");
     // Pale limestone coastal headland island under the white house
-    for (let x = -8.6; x <= 9.6; x += 0.95) for (let z = -7.4; z <= 8.6; z += 0.95) {
-      const rx = (x - 0.4) / 9.2, rz = (z - 0.5) / 8.2;
-      const edge = Math.hypot(rx, rz) + (noise(x, z, 15) - 0.5) * 0.16;
-      if (edge > 1.05) continue;
-      const isSand = edge > 0.82;
-      const h = isSand ? 0.22 : 0.42;
-      w.box(x, groundY + h / 2, z, 0.96, h, 0.96, isSand ? (noise(x, z) > 0.5 ? "#e5d9bc" : "#d9cca9") : (noise(x, z) > 0.5 ? "#e6e3d3" : "#d6d4c3"), 0, true);
+    for (let i = -19; i <= 19; i++) for (let j = -16; j <= 16; j++) {
+      const x = i * .49, z = j * .49;
+      const edge = coast(x, z);
+      const deck = inHouse(x, z, .32) || (x < -5 && x > -8.16 && z > 4.18 && z < 6.77);
+      if (edge > .18 && !deck) continue;
+      const h = deck || edge < -.95 ? .42 : edge < -.24 ? .235 : .133;
+      const sand = edge < -.24 ? "#ebd19e" : "#d3ac79";
+      w.box(x, groundY + h / 2, z, .49, h, .49, h < .4 ? sand : (noise(x, z) > .5 ? "#e6e3d3" : "#d6d4c3"), 0, true);
     }
     w.foundationBorder("#dcdad0", "#c9cfc7");
 
@@ -490,51 +611,62 @@ export function createCourtyard(scene) {
     for (const dz of [-1.05, 1.05]) w.box(11.1, groundY + 0.86, 1.25 + dz, 8.2, 0.05, 0.05, "#dfd3b8");
 
     // White & blue Mediterranean low terrace balustrade on the cliff edge
-    for (let x = -7.4; x <= 7.8; x += 1.45) {
+    for (let x = -4.35; x <= 4.4; x += 1.45) {
       w.box(x, groundY + 0.78, -6.2, 0.24, 0.76, 0.24, "#f4f3ea", 0, true);
-      if (x < 7.0) w.box(x + 0.72, groundY + 1.12, -6.2, 1.46, 0.12, 0.22, "#4e869c", 0, true);
+      if (x < 4.2) w.box(x + 0.72, groundY + 1.12, -6.2, 1.46, 0.12, 0.22, "#4e869c", 0, true);
     }
 
-    // Iconic red-and-white voxel lighthouse on a rocky sea stack behind the window
-    const lx = -11.5, lz = -13.5;
+    // Keep the striped beacon and its sea stack in the left bay of the overview.
+    const [lx, lz] = lighthouse;
     for (let ix = -2; ix <= 2; ix++) for (let iz = -2; iz <= 2; iz++) {
-      if (Math.hypot(ix, iz) > 2.4) continue;
-      const rh = 0.7 + (2.5 - Math.hypot(ix, iz)) * 0.55;
-      w.box(lx + ix * 0.95, groundY + rh / 2, lz + iz * 0.95, 0.98, rh, 0.98, (ix + iz) % 2 ? "#7f8689" : "#6c757a", 0, true);
+      const r = Math.hypot(ix, iz);
+      if (r > 2.35) continue;
+      const h = .3 + (2.5 - r) * .34;
+      w.box(lx + ix * .73, groundY + h / 2, lz + iz * .73, .747, h, .747, (ix + iz) % 2 ? "#7f8689" : "#6c757a", 0, true);
     }
-    for (let tier = 0; tier < 9; tier++) {
-      const s = 1.85 - tier * 0.1;
-      w.box(lx, groundY + 1.7 + tier * 0.78, lz, s, 0.78, s, tier % 2 ? "#c95b52" : "#f4f1e6", 0, tier === 8);
+    for (let tier = 0; tier < 7; tier++) {
+      const size = 1.3 - tier * .074;
+      w.box(lx, groundY + 1.04 + tier * .526, lz, size, .53, size, tier % 2 ? "#ca3935" : "#fff2d5");
+      if (tier === 2 || tier === 4) w.box(lx, groundY + 1.04 + tier * .526, lz + size / 2, .22, .3, .04, "#344e5c");
     }
-    w.box(lx, groundY + 8.85, lz, 1.55, 0.18, 1.55, "#3e5f70", 0, true);
-    w.glowBox(lx, groundY + 9.45, lz, 0.95, 0.95, 0.95, "#fff0b0");
-    w.box(lx, groundY + 10.1, lz, 1.35, 0.35, 1.35, "#c95b52", 0, true);
-    w.box(lx, groundY + 10.5, lz, 0.65, 0.45, 0.65, "#c95b52", 0, true);
-
+    w.box(lx, groundY + 4.49, lz, 1.46, .143, 1.46, "#34536a", 0, true);
+    w.glowBox(lx, groundY + 4.89, lz, .75, .64, .75, "#ffe898");
+    w.lanterns.push([lx, groundY + 4.89, lz]);
+    for (const side of [-1, 1]) for (const dz of [-.39, .39]) {
+      w.box(lx + side * .39, groundY + 4.89, lz + dz, .068, .68, .068, "#22455a");
+    }
+    w.box(lx, groundY + 5.31, lz, 1.21, .23, 1.21, "#bd3b35", 0, true);
+    w.box(lx, groundY + 5.53, lz, .74, .26, .74, "#d94d3b", 0, true);
+    w.box(lx, groundY + 5.81, lz, .19, .36, .19, "#34536a", 0, true);
     // Coastal sea stacks & rocky outcrops
-    for (const [rx, rz, rs] of [[11.5, -11.8, 1.4], [-14.2, -3.5, 1.1], [15.5, 9.8, 1.2], [-10.5, 10.5, 1.0]]) {
+    for (const [rx, rz, rs] of seaStacks) {
       w.box(rx, groundY + 0.65 * rs, rz, 2.2 * rs, 1.3 * rs, 1.8 * rs, "#818a8e", 0.3, true);
       w.box(rx + 0.4 * rs, groundY + 1.2 * rs, rz - 0.3 * rs, 1.2 * rs, 0.9 * rs, 1.2 * rs, "#949ca0", 0.2, true);
     }
 
     // Coastal pine / olive trees & bougainvillea shrubs on the terrace
-    for (const [x, z, s, seed] of [[-7.2, -4.6, 0.95, 31], [-7.5, 4.8, 0.9, 32], [6.6, -5.2, 1.0, 33]]) {
+    for (const [x, z, s, seed] of [[-6.76, -3.62, 0.95, 31], [-7.5, 4.8, 0.9, 32], [6.6, -4.24, 1.0, 33]]) {
       w.broadleafTree(x, z, s, seed, ["#58856d", "#6e9a81", "#85ab92", "#476e5c"], "#9c8d74");
     }
-    for (let i = 0; i < 22; i++) {
-      const a = (i / 22) * Math.PI * 2;
-      const px = Math.cos(a) * 7.2, pz = Math.sin(a) * 6.5;
-      if (inHouse(px, pz, 0.5) || (px > 5.5 && Math.abs(pz - 1.25) < 2.2)) continue;
-      w.flowerCluster(px, pz, 0.85, i + 70, ["#e37c8b", "#f4ede0", "#7fb5c7"]);
+    const coastalHedge = ["#21535c", "#328478", "#54a17d", "#76b092"];
+    for (let i = 0; i < 23; i++) {
+      const px = i * .49 - 5.27, pz = 6.57 - .018 * px * px;
+      w.box(px, groundY + .192, pz, .49, .384, .61, "#dab988", 0, true);
+      w.shrub(px, pz, .56 + .32 * noise(i, 74), i, groundY + .426, coastalHedge);
+      w.flowerCluster(px, pz, .86, i + 70, ["#ee4973", "#fff0dd", "#ee778e"], groundY + .58);
+    }
+    for (const px of [-3.67, 3.92, 6.8]) {
+      const z = px > 5 ? -1.42 : 6.37 - .018 * px * px;
+      w.stoneLantern(px, z, 1.34, "#f3ebda", "#28566a", "#ffe5a2");
     }
     // Sun deck lounger & beach umbrella
     w.box(-7.1, groundY + 0.55, 6.2, 1.9, 0.12, 0.9, "#f3eee2", -0.22, true);
     w.box(-7.8, groundY + 0.78, 6.05, 0.5, 0.42, 0.88, "#568fa4", -0.22, true);
-    w.box(-6.6, groundY + 1.45, 7.1, 0.1, 2.3, 0.1, "#c7ab82");
+    w.box(-6.6, groundY + 1.45, 6.36, 0.1, 2.3, 0.1, "#c7ab82");
     for (let i = -3; i <= 3; i++) for (let j = -3; j <= 3; j++) {
       if (Math.hypot(i, j) > 3.3) continue;
       const drop = Math.hypot(i, j) * 0.08;
-      w.box(-6.6 + i * 0.34, groundY + 2.65 - drop, 7.1 + j * 0.34, 0.34, 0.1, 0.34, (Math.abs(i) + Math.abs(j)) % 2 ? "#f6f2e8" : "#4b8ea4", 0, true);
+      w.box(-6.6 + i * 0.34, groundY + 2.65 - drop, 6.36 + j * 0.34, 0.34, 0.1, 0.34, (Math.abs(i) + Math.abs(j)) % 2 ? "#f6f2e8" : "#4b8ea4", 0, true);
     }
 
     w.stoneLantern(7.8, -0.35, 0.9, "#ebe8dc", "#4a7f94", "#ffe7a8");
@@ -548,12 +680,17 @@ export function createCourtyard(scene) {
       const bMat = new THREE.MeshStandardMaterial({ roughness: 0.7 });
       disposableMats.push(bMat);
       const parts = [
-        [0, 0.12, 0, 1.8, 0.32, 0.76, hullColor],
-        [0, 0.32, 0, 1.45, 0.12, 0.6, "#4c8398"],
-        [0.05, 1.25, 0, 0.08, 1.9, 0.08, "#8b6d4c"],
-        [0.45, 1.3, 0, 0.75, 1.25, 0.06, sailColor],
-        [-0.32, 1.1, 0, 0.55, 0.9, 0.06, "#f2ebd9"],
+        [0, .12, 0, 1.76, .35, .71, hullColor],
+        [0, .28, 0, 1.99, .2, .74, "#a44332"],
+        [0, .42, 0, 1.63, .1, .68, "#efd3a0"],
+        [.035, 1.5, 0, .074, 2.25, .074, "#8b6d4c"],
+        [.24, 2.54, 0, .39, .139, .08, "#e6502c"],
       ];
+      for (let i = 0; i < 8; i++) {
+        const width = .89 - i * .107;
+        parts.push([.119 + width / 2, .643 + i * .239, 0, width, .24, .088, sailColor]);
+        if (i < 6) parts.push([-.06 - width * .44, .642 + i * .239, 0, width * .88, .24, .088, i === 1 ? "#297d98" : "#f3cc87"]);
+      }
       const m = new THREE.InstancedMesh(unitBox, bMat, parts.length);
       const mat4 = new THREE.Matrix4(), p = new THREE.Vector3(), q = new THREE.Quaternion(), sc = new THREE.Vector3(), c = new THREE.Color();
       parts.forEach((pt, idx) => {
@@ -568,42 +705,17 @@ export function createCourtyard(scene) {
       disposableMeshes.push(m);
       w.animated.push({
         update(t) {
-          boat.position.y = groundY + 0.14 + Math.sin(t * 1.4 + phase) * 0.1;
+          boat.position.y = groundY + .034 + Math.sin(t * 1.4 + phase) * .043;
           boat.rotation.z = Math.sin(t * 1.1 + phase) * 0.06;
-          boat.rotation.y = Math.sin(t * 0.25 + phase) * 0.15 + 0.4;
+          boat.rotation.y = Math.sin(t * 0.25 + phase) * .15 + .27;
         },
       });
     }
-    addSailboat(-3.5, -13.2, 1.15, 0.4);
-    addSailboat(16.8, -5.2, 1.0, 2.2, "#c86c5a", "#faf5ea");
+    addSailboat(-18.7, -9.35, .97, .4);
+    addSailboat(5.46, -15.71, 1.18, 2.2, "#c86c5a", "#faf5ea");
     addSailboat(9.5, 13.8, 0.92, 4.1);
 
-    // Shimmering foam crest strips that gently oscillate
-    const foamMat = new THREE.MeshBasicMaterial({ color: "#eaf7f8", transparent: true, opacity: 0.46, depthWrite: false });
-    disposableMats.push(foamMat);
-    const foamCount = 44;
-    const foamMesh = new THREE.InstancedMesh(unitBox, foamMat, foamCount);
-    const foamSeeds = Array.from({ length: foamCount }, (_, i) => {
-      const ang = (i / foamCount) * Math.PI * 2;
-      const dist = 10.2 + noise(i, 91) * 14;
-      return { x: Math.cos(ang) * dist, z: Math.sin(ang) * dist, w: 1.1 + noise(i, 92) * 1.8, phase: noise(i, 93) * 6.28 };
-    });
-    w.group.add(foamMesh);
-    disposableMeshes.push(foamMesh);
-    const fM = new THREE.Matrix4(), fP = new THREE.Vector3(), fQ = new THREE.Quaternion(), fS = new THREE.Vector3();
-    w.animated.push({
-      update(t) {
-        foamSeeds.forEach((s, i) => {
-          const drift = Math.sin(t * 0.9 + s.phase) * 0.55;
-          fP.set(s.x + drift, groundY + 0.03, s.z + Math.cos(t * 0.6 + s.phase) * 0.25);
-          fS.set(s.w * (0.75 + 0.25 * Math.sin(t * 1.3 + s.phase)), 0.03, 0.16);
-          foamMesh.setMatrixAt(i, fM.compose(fP, fQ, fS));
-        });
-        foamMesh.instanceMatrix.needsUpdate = true;
-      },
-    });
-
-    w.finalize({ textureKey: "ocean", roughness: 0.72, ambientParticleColor: "#e8fbff", ambientAlwaysOn: true });
+    w.finalize({ roughness: 0.72, ambientParticleColor: "#e8fbff", ambientAlwaysOn: true });
   }
 
   // =========================================================================
@@ -621,6 +733,18 @@ export function createCourtyard(scene) {
     }
     w.foundationBorder("#d9d2c3", "#c8c0b0");
 
+    // Dwarf blue spruces and a narrow balustrade above the sea of clouds.
+    const alpine = ["#243858", "#2e515b", "#447075", "#6c9895"];
+    for (const x of [-4.8, -3.51, -.35, .94, 2.23, 3.52, 4.81]) {
+      const z = 6.57 - x * x * .017;
+      w.box(x, groundY + .67, z, .18, .77, .23, "#ded4ba", 0, true);
+      w.box(x, groundY + 1.086, z, .289, .107, .31, "#b19568", 0, true);
+      w.shrub(x + .164, z + .171, .82, x, groundY + .33, alpine);
+      w.flowerCluster(x, z + .174, .867, x + 8, ["#ffeaec", "#cf80a3", "#9898ff"], groundY + .56);
+      if (x === -3.51 || x === 4.81) continue;
+      w.box(x + .645, groundY + .963, z - .022 * x, 1.31, .112, .169, "#eae0c8", .034 * x, true);
+    }
+    for (const x of [-2.72, 3.43]) w.stoneLantern(x, 6.94, 1.52, "#e6dfd0", "#7f684d", "#ffe390");
     // Classical alpine stone balustrade & brass telescope on the terrace
     for (let x = -7.2; x <= 7.4; x += 1.2) {
       w.box(x, groundY + 0.82, -5.9, 0.22, 0.84, 0.22, "#eee7d8", 0, true);
@@ -658,11 +782,11 @@ export function createCourtyard(scene) {
         }
       }
     }
-    mountainPeak(-16.5, -18.5, 8.2, 13.5, 1);
-    mountainPeak(-3.2, -23.5, 9.8, 16.5, 2);
-    mountainPeak(12.8, -19.5, 8.8, 14.5, 3);
-    mountainPeak(-22.5, -4.5, 7.2, 10.8, 4);
-    mountainPeak(22.5, -7.2, 7.6, 11.4, 5);
+    mountainPeak(-16.5, -18.5, 8.2, 7.5, 1);
+    mountainPeak(-3.2, -23.5, 9.8, 10.4, 2);
+    mountainPeak(12.8, -19.5, 8.8, 12.5, 3);
+    mountainPeak(-19.6, -3.25, 7.2, 7.32, 4);
+    mountainPeak(15.7, -7.2, 7.6, 9.47, 5);
 
     // Alpine pines & cypress on the cliff corners
     for (const [x, z, s, seed] of [[-7.2, -4.8, 1.05, 51], [-7.5, 4.6, 0.95, 52], [7.2, -5.2, 1.1, 53], [-5.2, -8.2, 0.85, 54]]) {
@@ -682,7 +806,7 @@ export function createCourtyard(scene) {
       const dist = 10.8 + noise(i, 101) * 14;
       cloudSeeds.push({
         x: Math.cos(ang) * dist,
-        y: groundY + 0.2 + (noise(i, 102) - 0.3) * 2.2,
+        y: groundY + .08 + (noise(i, 102) - .37) * (Math.sin(ang) > 0 ? .94 : 2.2),
         z: Math.sin(ang) * dist,
         sx: 3.4 + noise(i, 103) * 3.8,
         sy: 0.7 + noise(i, 104) * 0.8,
@@ -711,90 +835,11 @@ export function createCourtyard(scene) {
   }
 
   // =========================================================================
-  // 5. LOFT — 城市天台暮景 (Rooftop Terrace, Illuminated City Skyline, Neon & Water Tower)
+  // 5. LOFT — Build the large city batch only on the first visit to the roof.
   // =========================================================================
-  {
+  function buildLoft() {
     const w = createWorldBuilder("loft");
-    // Concrete rooftop terrace slab & steel perimeter parapet
-    for (let x = -8.4; x <= 9.4; x += 1.2) for (let z = -6.8; z <= 8.2; z += 1.2) {
-      w.box(x, groundY + 0.18, z, 1.18, 0.36, 1.18, (Math.round(x + z) % 2) ? "#6d747c" : "#626972");
-    }
-    w.foundationBorder("#596068", "#4d545c");
-    // Parapet wall & steel railings
-    for (let x = -8.4; x <= 9.4; x += 1.2) {
-      w.box(x, groundY + 0.64, -6.9, 1.18, 0.56, 0.34, "#7a7068", 0, true);
-      w.box(x, groundY + 0.96, -6.9, 1.22, 0.1, 0.42, "#979ba0", 0, true);
-    }
-    for (let z = -6.4; z <= 8.0; z += 1.2) {
-      w.box(-8.5, groundY + 0.64, z, 0.34, 0.56, 1.18, "#7a7068", 0, true);
-      w.box(-8.5, groundY + 0.96, z, 0.42, 0.1, 1.22, "#979ba0", 0, true);
-    }
-    // Rooftop string-light poles & warm festoon bulbs
-    const poles = [[-7.6, 7.2], [7.8, 7.2], [8.2, -5.8], [-7.6, -5.8]];
-    poles.forEach(([px, pz]) => {
-      w.box(px, groundY + 1.9, pz, 0.1, 3.2, 0.1, "#333b42");
-      w.glowBox(px, groundY + 3.45, pz, 0.16, 0.16, 0.16, "#ffd28a");
-    });
-    for (let i = 1; i < 8; i++) {
-      const t = i / 8;
-      const sag = Math.sin(t * Math.PI) * 0.42;
-      w.glowBox(-7.6 + t * 15.4, groundY + 3.4 - sag, 7.2, 0.12, 0.12, 0.12, i % 2 ? "#ffcf82" : "#ffe6b3");
-      w.glowBox(8.2, groundY + 3.4 - sag, -5.8 + t * 13.0, 0.12, 0.12, 0.12, i % 2 ? "#ffe6b3" : "#ffcf82");
-    }
-
-    // Classic timber rooftop water tower on steel legs
-    const wx = -9.6, wz = -8.6;
-    for (const dx of [-0.65, 0.65]) for (const dz of [-0.65, 0.65]) w.box(wx + dx, groundY + 1.4, wz + dz, 0.16, 2.8, 0.16, "#394248");
-    w.box(wx, groundY + 2.85, wz, 2.1, 0.16, 2.1, "#444d54");
-    w.box(wx, groundY + 4.05, wz, 1.85, 2.2, 1.85, "#8a684e");
-    for (const y of [3.4, 4.05, 4.7]) w.box(wx, groundY + y, wz, 1.92, 0.09, 1.92, "#394248");
-    w.box(wx, groundY + 5.3, wz, 2.1, 0.25, 2.1, "#4b555c", 0, true);
-    w.box(wx, groundY + 5.6, wz, 1.3, 0.35, 1.3, "#4b555c", 0, true);
-
-    // Multi-layered voxel city skyline with glowing apartment windows & neon accents
-    const towers = [
-      [-15.5, -15.2, 4.0, 12.8, 3.8, "#47515e", "#ffcf87"],
-      [-10.2, -17.5, 4.6, 16.5, 4.2, "#3b4654", "#8ce4f2"],
-      [-4.2, -16.8, 4.4, 14.2, 3.8, "#525a66", "#ffd694"],
-      [2.2, -18.8, 5.2, 18.4, 4.6, "#394452", "#ffca80"],
-      [8.8, -16.2, 4.2, 13.6, 4.0, "#4c5460", "#9ae3eb"],
-      [15.2, -14.8, 4.8, 15.8, 4.2, "#414a57", "#ffcf87"],
-      [-18.5, -6.5, 4.0, 11.4, 4.4, "#4b5461", "#ffd694"],
-      [-19.2, 1.8, 4.4, 10.2, 4.2, "#3f4956", "#8ce4f2"],
-      [18.8, -5.5, 4.2, 12.6, 4.4, "#454f5d", "#ffcf87"],
-      [19.6, 3.8, 4.6, 10.6, 4.0, "#3b4654", "#ffd694"],
-    ];
-    towers.forEach(([tx, tz, tw, th, td, bodyTint, winTint], ti) => {
-      w.box(tx, groundY + th / 2, tz, tw, th, td, bodyTint, 0, true);
-      w.box(tx, groundY + th + 0.45, tz, tw * 0.62, 0.9, td * 0.62, "#313942", 0, true);
-      // Aviation beacon on tall skyscrapers
-      if (th > 14) {
-        w.box(tx, groundY + th + 1.6, tz, 0.14, 1.8, 0.14, "#6f7782");
-        w.glowBox(tx, groundY + th + 2.55, tz, 0.24, 0.24, 0.24, "#ff6b6b");
-      }
-      // Illuminated voxel windows on inner-facing facades
-      const cols = Math.floor(tw / 0.85), rows = Math.floor((th - 1.5) / 1.15);
-      for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) {
-        if (noise(c + ti * 7, r, 19) < 0.42) continue;
-        const wxp = tx - tw / 2 + 0.55 + c * 0.82;
-        const wyp = groundY + 1.4 + r * 1.12;
-        const col = noise(c, r + ti, 23) > 0.78 ? "#9be4f0" : winTint;
-        if (tz < -8) w.glowBox(wxp, wyp, tz + td / 2 + 0.04, 0.42, 0.58, 0.06, col);
-        if (tx < -12) w.glowBox(tx + tw / 2 + 0.04, wyp, tz - td / 2 + 0.55 + (c % 4) * 0.9, 0.06, 0.58, 0.42, col);
-        if (tx > 12) w.glowBox(tx - tw / 2 - 0.04, wyp, tz - td / 2 + 0.55 + (c % 4) * 0.9, 0.06, 0.58, 0.42, col);
-      }
-      // Subtle rooftop neon sign on select buildings
-      if (ti === 1 || ti === 3) {
-        w.glowBox(tx, groundY + th + 0.6, tz + td / 2 + 0.08, tw * 0.55, 0.42, 0.08, ti === 1 ? "#ff8b7b" : "#7ad8e8");
-      }
-    });
-
-    // Rooftop planter boxes & AC unit for industrial loft authenticity
-    for (const [px, pz] of [[-7.4, 2.2], [-7.4, 5.2], [7.4, 4.4], [2.4, 7.1]]) {
-      w.box(px, groundY + 0.58, pz, 1.35, 0.52, 0.72, "#7e5d4b", 0, true);
-      w.box(px, groundY + 0.98, pz, 1.15, 0.44, 0.54, "#587954", 0, true);
-    }
-    w.windowBox(-3.6, -4.78, "#4b555c", "#343c42", "#597b58", "#74926c", "#e49d6a", "#eed29d");
+    buildCity(w, noise, lightBloom);
     w.finalize({ textureKey: "city", roughness: 0.88, metalness: 0.06, ambientParticleColor: "#ffd892", ambientAlwaysOn: true });
   }
 
@@ -809,19 +854,52 @@ export function createCourtyard(scene) {
       const sx = 7.4 + i * 0.72, sz = 1.25 + Math.sin(i * 0.55) * 0.9;
       w.box(sx, groundY + 0.04, sz, 0.58, 0.09, 0.48, i % 2 ? "#8b8d83" : "#7c7f76", i * 0.2, true);
     }
-    // Tranquil koi pond on the front-right courtyard with arched red-lacquer bridge
-    for (let x = 3.5; x <= 12.2; x += 0.55) for (let z = 6.2; z <= 12.4; z += 0.55) {
-      const d = Math.hypot((x - 7.8) / 4.2, (z - 9.2) / 3.0);
-      if (d > 1.0) continue;
-      if (d > 0.84) {
-        const rh = 0.12 + noise(x, z, 31) * 0.22;
-        w.box(x, groundY + rh / 2, z, 0.54, rh, 0.54, noise(x, z) > 0.5 ? "#7a7d73" : "#666b63", 0, true);
-      } else {
-        w.box(x, groundY + 0.02, z, 0.55, 0.04, 0.55, d < 0.45 ? "#3d7474" : "#4d8784");
-        // Floating lily pads & koi accents
-        if (noise(x, z, 33) > 0.86) w.box(x, groundY + 0.055, z, 0.34, 0.03, 0.34, "#5d8754");
-        if (noise(x, z, 34) > 0.94) w.box(x, groundY + 0.045, z, 0.22, 0.03, 0.09, "#e67c4c", 0.5);
+    // Raked gravel gives way to a dark rim of stone at the two pools.
+    for (let i = -22; i <= 26; i++) for (let j = 10; j <= 27; j++) {
+      const x = i * .405, z = j * .405, depth = pondDepth(x, z);
+      if (depth < -.42 || depth > .142 || inHouse(x, z, .3) || (x > .79 && x < 2.89)) continue;
+      const seed = noise(i, j, 31);
+      const rh = .12 + seed * .29;
+      w.box(x, groundY + rh / 2, z, .401, rh, .399, seed < .48 ? "#757e76" : "#565e59", 0, true);
+      if (depth < -.13 && seed > .56) w.shrub(x, z, .67, i, groundY + rh);
+    }
+    for (const [x, z, s] of [[-6.36, 8.4, .97], [-5.79, 8.07, .65], [-2.98, 7.61, 1.06], [-2.36, 7.37, .62],
+      [-1.05, 9.25, .92], [3.8, 8.4, .84], [7.85, 6.96, 1.24], [8.51, 6.51, .85], [6.67, 8.72, 1]]) {
+      for (let j = -1; j <= 1; j++) {
+        const wPad = (j ? .37 : .57) * s;
+        w.box(x, groundY + .063, z + j * .175 * s, wPad, .024, .182 * s, "#619747");
       }
+      if (s < .9) continue;
+      for (const side of [-1, 1]) {
+        w.box(x + side * .087, groundY + .135, z, .129, .11, .13, "#f57d91");
+        w.box(x, groundY + .152, z + side * .09, .129, .122, .109, "#ffc0bb");
+      }
+      w.box(x, groundY + .19, z, .1, .082, .096, "#ffcf5c");
+    }
+
+    // The bridge crosses the narrow neck between the two pools.
+    for (let i = 0; i <= 16; i++) {
+      const t = i / 16, z = 6.31 + t * 4.76;
+      const y = groundY + .237 + 2.03 * t * (1 - t);
+      if (i === 0 || i === 16) w.box(1.82, groundY + .098, z, 1.84, .196, .61, "#767569", 0, true);
+      w.box(1.82, y, z, 1.61, .159, .287, i % 3 ? "#ac3723" : "#c64628", 0, true);
+      for (const x of [1.06, 2.58]) {
+        if (i % 4 === 0) {
+          w.box(x, y + .255, z, .113, .817, .118, "#982f25");
+          w.box(x, y + .688, z, .164, .126, .164, "#332e30", 0, true);
+          w.box(x, y + .776, z, .078, .077, .078, "#e7b451");
+        }
+        w.box(x, y + .475, z, .127, .142, .324, "#d8502a", 0, true);
+      }
+    }
+    for (let i = 0; i < 30; i++) {
+      const x = -10.2 + (i % 15) * 1.35;
+      const z = i < 15 ? -7.21 : -10.5;
+      w.shrub(x, z, 2.37, i);
+    }
+    for (let i = 0; i < 17; i++) {
+      const x = i * .701 - 6.9;
+      if (x < .5 || x > 3.14) w.shrub(x, 6.14, .56 + .44 * noise(i, 29), i);
     }
     // Tall bamboo grove framing the back window & left wall
     function bamboo(x, z, h, seed) {
@@ -829,10 +907,13 @@ export function createCourtyard(scene) {
       for (let i = 0; i < segs; i++) {
         w.box(x, groundY + 0.32 + i * 0.65, z, 0.14, 0.61, 0.14, i % 2 ? "#698a52" : "#77995e");
         w.box(x, groundY + 0.62 + i * 0.65, z, 0.17, 0.05, 0.17, "#93ad76");
-        if (i > segs - 4) {
-          for (let k = 0; k < 3; k++) {
-            const a = seed + k * 2.1 + i;
-            w.box(x + Math.cos(a) * 0.36, groundY + 0.5 + i * 0.65, z + Math.sin(a) * 0.36, 0.42, 0.08, 0.24, "#587d47", a, true);
+        if (i > segs - 5) {
+          for (let k = 0; k < 4; k++) {
+            const a = seed + k * Math.PI / 2 + i;
+            for (const r of [.24, .52, .81]) {
+              w.box(x + Math.cos(a) * r, groundY + .52 + i * .65 - r * .32, z + Math.sin(a) * r,
+                .437, .137, r < .8 ? .315 : .197, k % 2 ? "#588044" : "#96ae50", -a, true);
+            }
           }
         }
       }
@@ -846,16 +927,18 @@ export function createCourtyard(scene) {
       bamboo(bx, bz, 3.8 + noise(i, 67) * 3.4, i);
     }
     // Red-maple (Momiji) accent tree visible beyond the shoji window
-    w.broadleafTree(-6.5, -8.5, 1.15, 77, ["#b84f3f", "#cc664b", "#d98256", "#9a3f34", "#e3a26b"], "#5c4738");
-    w.broadleafTree(8.2, -6.5, 1.0, 78, ["#b84f3f", "#cc664b", "#d98256", "#9a3f34"], "#5c4738");
+    w.broadleafTree(-10.7, 1.23, 1.34, 77, ["#b84f3f", "#cc664b", "#d98256", "#9a3f34", "#e3a26b"], "#5c4738");
+    w.broadleafTree(8.2, -5.56, 1.38, 78, ["#b84f3f", "#cc664b", "#d98256", "#9a3f34"], "#5c4738");
 
     // Zen mossy rocks & stone lanterns
-    for (const [x, z, s] of [[-4.2, 7.8, 1.2], [-1.2, 8.6, 0.9], [-8.2, 7.2, 1.15]]) {
+    for (const [x, z, s] of [[-3.34, 6.25, .64], [-7.1, 7.02, .9], [-8.2, 7.2, 1.15]]) {
       w.box(x, groundY + 0.36 * s, z, 1.1 * s, 0.72 * s, 0.85 * s, "#777b74", 0.3, true);
       w.box(x, groundY + 0.74 * s, z, 0.8 * s, 0.1 * s, 0.62 * s, "#658454", 0.3, true);
     }
-    w.stoneLantern(-7.4, 5.4, 1.0, "#a8a596", "#7a796e", "#ffdfa2");
+    w.stoneLantern(-4.19, 6.35, 1.17, "#969688", "#55564d", "#ffdaa0");
+    w.stoneLantern(3.35, 6.71, 1.3, "#969688", "#55564d", "#ffdaa0");
     w.stoneLantern(8.5, 4.6, 0.95, "#a8a596", "#7a796e", "#ffdfa2");
+    w.stoneLantern(-7.4, 5.4, 1.0, "#a8a596", "#7a796e", "#ffdfa2");
     w.stoneLantern(-4.5, -5.6, 0.88, "#a8a596", "#7a796e", "#ffdfa2");
     w.windowBox(-3.6, -4.78, "#997b4c", "#635b3e", "#5d7d4b", "#789862", "#d96b52", "#f0e2c6");
     w.finalize({ textureKey: "zen", roughness: 0.97, ambientParticleColor: "#ffdca0" });
@@ -989,31 +1072,33 @@ export function createCourtyard(scene) {
     }
     const snowing = condition === "snow", wet = ["rain", "storm"].includes(condition), night = light === "night";
     const cloudy = ["cloudy", "rain", "storm", "snow", "mist"].includes(condition);
-    const isOcean = worldStyle === "coastal";
+    const isOcean = worldStyle === "coastal", isCity = worldStyle === "loft";
+    lawn.position.y = isCity ? streetLevel : groundY;
 
-    lawnMaterial.map = snowing && !isOcean ? textures.snow : textures[activeTheme.textureKey];
+    water.setWorld(worldStyle, activeTheme, light, condition, elapsed);
+    lawn.visible = !isOcean;
+    lawnMaterial.map = snowing ? textures.snow : textures[activeTheme.textureKey] || null;
     lawnMaterial.needsUpdate = true;
-    const baseLawnTint = snowing && !isOcean ? "#ffffff"
-      : wet ? (isOcean ? "#6e9aa8" : "#a2b9bc")
+    const baseLawnTint = snowing ? "#ffffff"
+      : wet ? "#a2b9bc"
       : condition === "mist" ? "#d7e2db"
-      : night && isOcean ? "#436d82"
       : night && worldStyle === "french" ? "#6c7f99"
-      : night && worldStyle === "loft" ? "#4e5663"
-      : light === "dusk" && isOcean ? "#d8b4a6"
+      : night && isCity ? "#4e5663"
       : activeTheme.lawnTint;
     lawnMaterial.color.set(baseLawnTint);
-    lawnMaterial.roughness = isOcean ? 0.28 : wet ? 0.62 : 0.96;
-    lawnMaterial.metalness = isOcean ? 0.16 : 0;
+    lawnMaterial.roughness = wet ? 0.62 : 0.96;
 
     activeTheme.material.color.set(wet ? "#b5c5ca" : "#ffffff");
     activeTheme.material.roughness = wet ? Math.max(0.55, activeTheme.roughness - 0.25) : activeTheme.roughness;
     activeTheme.snowCaps.visible = snowing;
     if (activeTheme.glowMesh) {
       activeTheme.glowMesh.visible = true;
-      activeTheme.glowMat.color.set(night ? "#ffffff" : light === "dusk" ? "#fff2d8" : "#d8d0be");
+      activeTheme.glowMat.color.set(night || isCity ? "#ffffff" : light === "dusk" ? "#fff2d8" : "#d8d0be");
+      activeTheme.setWindows?.(light);
     }
 
     puddles.visible = wet && !isOcean;
+    puddles.position.y = isCity ? streetLevel - groundY : 0;
     cloudBanks.visible = cloudy || worldStyle === "french";
     cloudMaterial.color.set(night ? "#748799" : condition === "storm" ? "#8c9da7" : condition === "rain" ? "#becdd2" : light === "dusk" ? "#f2cfc0" : "#e9f0f0");
     cloudMaterial.opacity = condition === "mist" ? 0.35 : 0.68;
@@ -1032,6 +1117,7 @@ export function createCourtyard(scene) {
   }
 
   function setWorld(nextStyle) {
+    if (nextStyle === "loft" && !themeGroups.loft) buildLoft();
     const resolved = Object.hasOwn(themeGroups, nextStyle) ? nextStyle : "classic";
     if (resolved === worldStyle && themeGroups[resolved].group.visible) return;
     worldStyle = resolved;
@@ -1050,10 +1136,12 @@ export function createCourtyard(scene) {
   return {
     setWorld,
     setWeather,
+    captureWater: water.capture,
     tick(time) {
       const activeTheme = themeGroups[worldStyle] || themeGroups.classic;
       const hasAnimated = activeTheme.animated.length > 0;
-      if (!particleCount && !fireflies.visible && !hasAnimated) return false;
+      const rippling = water.tick(time);
+      if (!particleCount && !fireflies.visible && !hasAnimated && !rippling) return false;
       elapsed = time;
       if (particleCount) poseParticles(time);
       if (fireflies.visible) poseFireflies(time);
@@ -1076,6 +1164,7 @@ export function createCourtyard(scene) {
     },
     dispose() {
       root.removeFromParent();
+      water.dispose();
       disposableMeshes.forEach(m => m.dispose());
       disposableGeos.forEach(g => g.dispose());
       disposableMats.forEach(m => m.dispose());

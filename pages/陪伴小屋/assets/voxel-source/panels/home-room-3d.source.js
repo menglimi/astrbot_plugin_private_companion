@@ -2,6 +2,8 @@ import * as THREE from "../vendor/three.module.min.js";
 import { OrbitControls } from "../vendor/OrbitControls.js";
 import { createRoomResident } from "./home-room-resident-3d.source.js";
 import { createCourtyard } from "./home-room-courtyard.source.js";
+import { streetLevel } from "./home-room-city.source.js";
+import { createRoomLens } from "./home-room-lens.source.js";
 
 // Individually coloured blocks are instanced per furniture group. Geometry is
 // deterministic; the resident uses a separate, replaceable local avatar rig.
@@ -60,12 +62,12 @@ window.PrivateCompanionHomeRoom3D = (() => {
     cabin: { label: "森林木屋", materials: "深林松杉 · 溪流木桥 · 外露木梁", note: "隐于深林松涛与林间溪畔的横木小屋，窗外萤光点点。" },
     coastal: { label: "海畔白屋", materials: "碧海灯塔 · 蓝白花砖 · 百叶窗", note: "坐落海角崖边的白灰小屋，木栈道伸向波光粼粼的海面。" },
     french: { label: "山巅云屋", materials: "雪峰云海 · 法式线板 · 拱形观景窗", note: "云海与雪峰环绕的山巅石台，晨昏时分云雾在窗沿流动。" },
-    loft: { label: "城市天台", materials: "天际霓虹 · 红砖水泥 · 钢格窗", note: "俯瞰城市天际线的红砖阁楼天台，夜幕降临时万家灯火亮起。" },
+    loft: { label: "城市天台", materials: "天际霓虹 · 红砖原木 · 钢格窗", note: "从花栏边望向街区，水塔和信号塔之间，写字楼的灯随着暮色亮起。" },
     washitsu: { label: "竹林和室", materials: "竹影红枫 · 枯山水 · 榻榻米纸窗", note: "细木格与柔光纸窗，窗外是竹林、锦鲤池与静谧枯山水。" },
   };
   const HOUSE_FINISHES = {
     washitsu: { wall: "#e4dfc9", lower: "#d2c9aa", wood: "#a88855", edge: "#635b3e", accent: "#788369", floor: ["#b7b185", "#c9c39a", "#c1bb90"] },
-    loft: { wall: "#b87961", lower: "#a96e57", wood: "#796955", edge: "#3e4b4d", accent: "#617a7b", floor: ["#a7aaa1", "#b5b7ad", "#aeb2a7"] },
+    loft: { wall: "#ad5f47", lower: "#994d3a", wood: "#99694b", edge: "#313c4c", accent: "#ba8152", floor: ["#b18a68", "#be936d", "#a87955"] },
     french: { wall: "#f2e9da", lower: "#e4d8c2", wood: "#d9c7a9", edge: "#b59b77", accent: "#b8b89e", floor: ["#bf9870", "#d1b18b", "#c8a67f"] },
     coastal: { wall: "#f0f0df", lower: "#e3e9dd", wood: "#5e8d9b", edge: "#3d6f84", accent: "#74a0ad", floor: ["#e5dfc7", "#f0e9d6", "#dcd5bd"] },
     cabin: { wall: "#b28b60", lower: "#ac8056", wood: "#7e5c3f", edge: "#543f30", accent: "#799079", floor: ["#b88d5f", "#c6a173", "#ac8257"] },
@@ -111,12 +113,12 @@ window.PrivateCompanionHomeRoom3D = (() => {
     },
     loft: {
       // 城市天台：高楼天际线紫蓝暮光、霓虹冷暖反差、室内暖黄台灯
-      sky: { day: "#aebbc7", dawn: "#d6c4c6", dusk: "#7e7894", night: "#141a2b" },
-      fog: [22, 64],
+      sky: { day: "#88b7e4", dawn: "#f2b2aa", dusk: "#875fa5", night: "#463877" },
+      fog: [21, 53],
       hemiSky: { day: "#d4dde6", dawn: "#e8d6d8", dusk: "#b6a9cf", night: "#7b91c4" },
       hemiGround: { day: "#585a64", dawn: "#625861", dusk: "#5a4d5c", night: "#33364a" },
       sunColor: { day: "#ffe2be", dawn: "#ffcaa6", dusk: "#ff8c66", night: "#8cb3e8" },
-      sunScale: 0.9, hemiScale: 0.9, fillTint: "#9eb8d6", rimTint: "#c8a3d9", lampBoost: 1.55, exposure: 1.04,
+      sunScale: .95, hemiScale: 1.04, fillTint: "#adc1ef", rimTint: "#f694ad", lampBoost: 1.28, exposure: 1.08,
     },
     washitsu: {
       // 竹林和室：淡青烟雨、温润纸窗柔光、静谧禅院氛围
@@ -146,9 +148,9 @@ window.PrivateCompanionHomeRoom3D = (() => {
     { label: "06 / 一间生活 · 螺旋拉远", points: [[0, 8, 7], [-1, 16, 9], [12.9, 12.2, 15.1]], target: [0, 1.15, 0], fovs: [48, 44, 38], bank: .06, seconds: 7 },
   ];
   const C = {
-    wood: "#a9764f", edge: "#77553f", oak: "#d0a574", cream: "#f5ecd9", paper: "#fff6df",
-    teal: "#507e7a", tealLight: "#7bada1", tealDark: "#365f5a", rose: "#c47465", mustard: "#d6ad55",
-    navy: "#435369", green: "#657c45", leaf: "#91a768", dark: "#303e3d", brass: "#d7b66c",
+    wood: "#ad6a40", edge: "#684032", oak: "#cea06b", cream: "#f6e7ca", paper: "#fff4d8",
+    teal: "#397c79", tealLight: "#8ab6a1", tealDark: "#234c4c", rose: "#d15b42", mustard: "#eca638",
+    navy: "#384969", green: "#458052", leaf: "#a6bf5d", dark: "#2b3036", brass: "#efb754",
   };
   // A tiny sRGB hex blend keeps the new trim colours close to the existing palette.
   const mix = (a, b, t) => {
@@ -172,6 +174,7 @@ window.PrivateCompanionHomeRoom3D = (() => {
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.05;
+    const lens = createRoomLens(renderer, camera);
     container.replaceChildren(renderer.domElement);
     renderer.domElement.setAttribute("aria-label", "体素小屋。可拖动旋转、滚轮缩放，也可使用下方家具按钮浏览内容。");
     const controls = new OrbitControls(camera, renderer.domElement);
@@ -181,22 +184,57 @@ window.PrivateCompanionHomeRoom3D = (() => {
     // The two open sides of this dollhouse are the useful viewing hemisphere.
     controls.minAzimuthAngle = -.17; controls.maxAzimuthAngle = Math.PI * .59;
     const geometry = new THREE.BoxGeometry(1, 1, 1);
-    const material = new THREE.MeshStandardMaterial({ roughness: .94, metalness: .02 });
+    const material = new THREE.MeshStandardMaterial({ roughness: .79, metalness: .015, fog: false });
+    const shadeMaterial = new THREE.MeshStandardMaterial({ roughness: 1, emissive: "#ffad45", fog: false });
+    const bulbMaterial = new THREE.MeshBasicMaterial({ color: "#fff2be", toneMapped: false, fog: false });
+    // Local, depth-tested light halos. One point batch per moving fixture or strand.
+    const haloCanvas = document.createElement("canvas");
+    haloCanvas.width = haloCanvas.height = 64;
+    const haloPainter = haloCanvas.getContext("2d");
+    const haloGradient = haloPainter.createRadialGradient(32, 32, 0, 32, 32, 32);
+    for (const [r, alpha] of [[0, 1], [.12, .7], [.32, .28], [.65, .06], [1, 0]]) {
+      haloGradient.addColorStop(r, `rgba(255,255,255,${alpha})`);
+    }
+    haloPainter.fillStyle = haloGradient;
+    haloPainter.fillRect(0, 0, 64, 64);
+    const haloMap = new THREE.CanvasTexture(haloCanvas);
+    const halos = [];
+    function lightBloom(parent, points, diameter, color = "#ff9d40") {
+      const geometry = new THREE.BufferGeometry();
+      geometry.setAttribute("position", new THREE.Float32BufferAttribute(points.flat(), 3));
+      const glow = new THREE.PointsMaterial({
+        map: haloMap, color, size: diameter, transparent: true, opacity: 0,
+        blending: THREE.AdditiveBlending, depthWrite: false, toneMapped: false, fog: false,
+      });
+      // Put the glow just in front of its solid bulb, even when orbiting from behind.
+      glow.onBeforeCompile = shader => {
+        shader.uniforms.haloOffset = { value: diameter * .07 };
+        shader.vertexShader = "uniform float haloOffset;\n" + shader.vertexShader.replace("#include <project_vertex>", `
+          vec4 mvPosition = modelViewMatrix * vec4(transformed, 1.0);
+          mvPosition.xyz -= normalize(mvPosition.xyz) * haloOffset;
+          gl_Position = projectionMatrix * mvPosition;
+        `);
+      };
+      const halo = new THREE.Points(geometry, glow);
+      halo.renderOrder = 4;
+      parent.add(halo);
+      halos.push(halo);
+    }
     // A cheap studio contact shadow: one shared radial-alpha plane per floor item.
     // It follows the furniture group, but never joins allMeshes or the collision box.
     const contactCanvas = document.createElement("canvas");
     contactCanvas.width = contactCanvas.height = 128;
     const contactPainter = contactCanvas.getContext("2d");
     const contactGradient = contactPainter.createRadialGradient(64, 64, 5, 64, 64, 64);
-    contactGradient.addColorStop(0, "rgba(0,0,0,.58)");
-    contactGradient.addColorStop(.52, "rgba(0,0,0,.30)");
-    contactGradient.addColorStop(.82, "rgba(0,0,0,.08)");
+    contactGradient.addColorStop(0, "rgba(0,0,0,.97)");
+    contactGradient.addColorStop(.48, "rgba(0,0,0,.81)");
+    contactGradient.addColorStop(.75, "rgba(0,0,0,.32)");
     contactGradient.addColorStop(1, "rgba(0,0,0,0)");
     contactPainter.fillStyle = contactGradient;
     contactPainter.fillRect(0, 0, 128, 128);
     const contactTexture = new THREE.CanvasTexture(contactCanvas);
     const contactMaterial = new THREE.MeshBasicMaterial({
-      map: contactTexture, color: "#2c2118", transparent: true, opacity: .26, depthWrite: false, toneMapped: false,
+      map: contactTexture, color: "#2c2118", transparent: true, depthWrite: false, toneMapped: false, fog: false,
     });
     const contactGeometry = new THREE.PlaneGeometry(1, 1);
     const constructionPlane = new THREE.Plane(new THREE.Vector3(0, -1, 0), -1.05);
@@ -221,16 +259,29 @@ window.PrivateCompanionHomeRoom3D = (() => {
       batches.get(g).push({ x, y, z, w, h, d, tint, ry, rz }); voxelCount++;
     }
     function cube(g, x, y, z, size, tint) { block(g, x, y, z, size, size, size, tint); }
-    function plant(g, x, y, z, s = 1) {
-      for (let i = 0; i < 4; i++) block(g, x, y + (.08 + i * .13) * s, z, (.36 + i * .055) * s, .13 * s, (.36 + i * .055) * s, i === 3 ? C.cream : C.rose);
-      block(g, x, y + .48 * s, z, .37 * s, .055 * s, .37 * s, C.edge);
+    function plant(g, x, y, z, s = 1, pot = C.rose, blossom = null) {
+      for (let i = 0; i < 4; i++) {
+        const w = (.36 + i * .055) * s;
+        block(g, x, y + (.08 + i * .13) * s, z, w, .13 * s, w, i === 3 ? C.cream : pot);
+      }
+      block(g, x, y + .54 * s, z, .43 * s, .024 * s, .43 * s, C.edge);
       for (let b = 0; b < 7; b++) {
         const a = b * 2.4, height = .72 + (b % 3) * .22;
-        for (let t = 0; t < 5; t++) {
-          const v = t / 4;
-          cube(g, x + Math.cos(a) * v * .34 * s, y + (.48 + height * v * .64) * s, z + Math.sin(a) * v * .34 * s, .105 * s, C.tealDark);
+        const dx = Math.cos(a) * .34, dz = Math.sin(a) * .34;
+        for (let j = 0; j < 5; j++) {
+          const t = j / 4;
+          block(g, x + dx * t * s, y + (.57 + height * t * .51) * s, z + dz * t * s, .086 * s, .18 * s, .088 * s, C.tealDark);
         }
-        for (let u = -1; u <= 1; u++) for (let v = 0; v < 3; v++) cube(g, x + (Math.cos(a) * .34 + u * .1) * s, y + (.48 + height * .64 + v * .085) * s, z + (Math.sin(a) * .34 + v * .025) * s, .13 * s, (b + v) % 2 ? C.green : C.leaf);
+        const py = y + (.48 + height * .64) * s;
+        // Match the original leaf envelope so saved plant stands still fit against a wall.
+        for (let j = 0; j < 3; j++) {
+          const px = x + dx * s, pz = z + (dz + .025) * s;
+          block(g, px, py + j * .085 * s, pz, .205 * s, .13 * s, .18 * s, j === 2 ? C.leaf : C.green);
+          if (j === 1) for (const side of [-1, 1]) cube(g, x + (dx + side * .1) * s, py + .085 * s, pz, .13 * s, C.green);
+        }
+        if (!blossom || b % 3 === 0) continue;
+        block(g, x + dx * s, py + .18 * s, z + (dz + .025) * s, .26 * s, .088 * s, .177 * s, blossom);
+        block(g, x + dx * s, py + .206 * s, z + (dz + .025) * s, .1 * s, .058 * s, .10 * s, C.mustard);
       }
     }
     function book(g, x, y, z, tint, h = .64, w = .16) {
@@ -242,58 +293,135 @@ window.PrivateCompanionHomeRoom3D = (() => {
     function lamp(g, x, y, z, s = 1) {
       block(g, x, y + .06 * s, z, .48 * s, .12 * s, .48 * s, C.brass);
       block(g, x, y + .4 * s, z, .075 * s, .65 * s, .075 * s, C.edge);
+      const shade = group(g.userData.station, x, y, z, 0, g);
+      shade.userData.material = shadeMaterial;
       for (let i = 0; i < 5; i++) {
         const w = (.68 - i * .075) * s;
-        block(g, x, y + (.6 + i * .085) * s, z, w, .087 * s, w, i % 2 ? "#e8ca87" : "#f9dc9f");
+        block(shade, 0, (.6 + i * .085) * s, 0, w, .087 * s, w, i === 0 ? "#e59342" : "#ffe4a7");
       }
+      block(g, x, y + .968 * s, z, .26 * s, .029 * s, .26 * s, C.brass);
+      lightBloom(g, [[x, y + .8 * s, z]], 5.3 * s);
     }
-    // Linen panels soften the window and add a second, vertical rhythm beside
-    // the desk. The panel geometry follows the clickable window frame group.
+    // The tied fabric narrows at the waist, leaving the view through the panes open.
     function curtains(parent, z, fabric = C.cream, tie = C.teal, rod = C.oak) {
-      block(parent, 0, 1.43, z + .06, 3.96, .07, .075, rod);
-      for (const side of [-1, 1]) for (let i = 0; i < 5; i++) cube(parent, side * (1.20 + i * .20), 1.43, z + .12, .045, C.brass);
+      block(parent, 0, 1.48, z, 3.96, .068, .075, rod);
       for (const side of [-1, 1]) {
-        for (let i = 0; i < 3; i++) {
-          const x = side * (1.31 + i * .145);
-          block(parent, x, -.02, z + .13 + (i % 2) * .012, .145, 2.52 - i * .035, .072, i % 2 ? fabric : C.paper);
-          block(parent, x - .078, -.62, z + .17, .022, 2.40, .012, mix(C.edge, fabric, .35));
+        cube(parent, side * 1.99, 1.48, z, .14, C.brass);
+        for (let fold = 0; fold < 6; fold++) {
+          cube(parent, side * (1.12 + fold * .15), 1.45, z, .072, C.brass);
+          for (let j = 0; j < 13; j++) {
+            const width = .34 + .57 * Math.pow(Math.abs(j - 9) / 9, 1.4);
+            const x = side * (1.91 - width * (fold + .5) / 6);
+            const front = z + (fold % 2 ? .10 : .05);
+            const tint = fold % 2 ? fabric : mix(fabric, rod, .24);
+            block(parent, x, 1.28 - j * .212, front, width / 6 + .012, .215, .09, j === 12 ? tie : tint);
+          }
         }
-        block(parent, side * 1.43, -1.30, z + .15, .53, .065, .10, fabric);
-        block(parent, side * 1.43, -1.34, z + .16, .55, .04, .11, mix(C.edge, fabric, .30));
-        block(parent, side * 1.43, -.55, z + .17, .47, .075, .13, tie);
-        block(parent, side * 1.43, -.51, z + .20, .13, .16, .04, C.brass);
+        block(parent, side * 1.73, -.59, z + .1, .44, .13, .2, tie);
+        block(parent, side * 1.73, -.59, z + .21, .45, .034, .025, C.brass);
+        block(parent, side * 1.56, -.78, z + .18, .052, .31, .052, C.brass);
+        cube(parent, side * 1.56, -.95, z + .18, .11, tie);
       }
     }
-    // Raised plinth, staggered parquet and fine grain, built from blocks.
-    block(structure, 0, -.43, .6, 12.05, .54, 10.45, C.tealDark);
-    block(structure, 0, -.14, .6, 12.14, .13, 10.52, C.edge);
-    for (let row = 0; row < 34; row++) for (let col = 0; col < 9; col++) {
-      const x = -5.98 + col * 1.51 + (row % 2 ? -.74 : 0);
-      const left = Math.max(-5.98, x), right = Math.min(5.98, x + 1.49);
+    function cornice(parent, width, timber, tile, trim) {
+      block(parent, 0, 4.67, 0, width, .16, .4, timber);
+      block(parent, 0, 4.77, 0, width + .06, .065, .49, trim);
+      block(parent, 0, 4.86, 0, width + .16, .13, .56, timber);
+      const count = Math.round(width / .36), pitch = width / count;
+      for (let i = 0; i < count; i++) {
+        const x = (i - (count - 1) / 2) * pitch;
+        block(parent, x, 4.967, -.045, pitch - .009, .12, .55, i % 3 ? tile : mix(tile, trim, .15));
+        block(parent, x, 4.88, -.38, pitch - .009, .11, .22, tile);
+        if (i % 3 === 1) block(parent, x, 4.57, .07, .13, .17, .32, timber);
+      }
+    }
+    function pendantStrand(parent, length, bulbs, sag) {
+      const lights = group("", 0, 0, 0, 0, parent), points = [];
+      lights.userData.material = bulbMaterial;
+      const pitch = length / bulbs;
+      const height = t => -sag * 4 * t * (1 - t);
+      for (let i = 0; i < bulbs; i++) {
+        const x = (i + .5) * pitch - length / 2, y = height((i + .5) / bulbs);
+        const dy = height((i + 1) / bulbs) - height(i / bulbs);
+        block(parent, x, y, 0, Math.hypot(pitch, dy) + .012, .025, .025, C.edge, 0, Math.atan2(dy, pitch));
+        block(parent, x, y - .054, 0, .065, .115, .065, C.brass);
+        block(lights, x, y - .16, 0, .12, .13, .12, C.paper);
+        points.push([x, y - .16, 0]);
+      }
+      lightBloom(parent, points, 2.55);
+    }
+    function trailingIvy(parent, x, y, z, length) {
+      for (let i = 0; i < length; i++) {
+        const dx = Math.sin(i * 1.24) * .063, side = i % 2 ? 1 : -1;
+        block(parent, x + dx, y - i * .128, z, .071, .17, .074, "#365442");
+        block(parent, x + dx + side * .077, y - i * .128, z + .04, .162, .126, .117,
+          ["#488052", "#659646", "#a6b741", "#377358"][i % 4], 0, .37 * side);
+      }
+    }
+
+    // Layered cutaway base with an inlaid lip and mortised corner blocks.
+    block(structure, 0, -.49, .6, 12.05, .44, 10.45, C.tealDark);
+    block(structure, 0, -.23, .6, 12.14, .31, 10.52, C.edge);
+    block(structure, 0, -.33, .6, 12.19, .055, 10.57, C.oak);
+    block(structure, 0, -.112, .6, 12.23, .086, 10.61, C.wood);
+    for (const x of [-5.88, 5.88]) for (const z of [-4.45, 5.65]) {
+      block(structure, x, -.43, z, .46, .59, .46, C.edge);
+      block(structure, x, -.26, z, .48, .13, .48, C.brass);
+    }
+    const floorBoards = ["#be8156", "#cf9561", "#dca675", "#dfa969", "#d19b69", "#cf8f60", "#d99d6b"];
+    for (let row = 0; row < 27; row++) for (let col = 0; col < 7; col++) {
+      const x = -5.98 + col * 2.15 - (row * .85) % 2.15;
+      const left = Math.max(-5.98, x), right = Math.min(5.98, x + 2.14);
       if (right <= left) continue;
-      const z = -4.43 + row * .3;
-      const tint = ["#cda374", "#d6af82", "#c49b6d", "#dfbb90", "#d1a97a"][(row * 3 + col) % 5];
-      block(floorG, (left + right) / 2, -.043, z, right - left, .065, .286, tint);
-      for (let grain = 0; grain < 3; grain++) block(floorG, (left + right) / 2 + (grain - 1) * .07, -.008, z + (grain - 1) * .063, (right - left) * .68, .003, .008, row % 2 ? "#bb9365" : "#c59e72");
+      const z = -4.39 + row * .378, width = right - left;
+      const seed = row * 37 + col * 11 + row * col;
+      const tint = floorBoards[seed % floorBoards.length];
+      block(floorG, (left + right) / 2, -.043, z, width, .065, .369, tint);
+      for (let j = 0; j < 3; j++) {
+        const u = ((seed + j * 7) % 19) / 19;
+        block(floorG, left + (.24 + u * .52) * width, -.009, z + (j - 1) * .081, width * (.18 + u * .27), .003, .013,
+          mix(tint, j === 1 ? C.edge : C.cream, .18));
+      }
     }
-    // Stacked wall courses leave a genuine window opening.
-    for (let x = -5.7; x < 5.9; x += .3) for (let y = .16; y < 4.8; y += .3) {
-      if (x > -5.2 && x < -1.95 && y > 1.6 && y < 4.25) continue;
-      block(wallBack, x, y, -4.47, .294, .294, .22, y < 1.45 ? "#7d9b90" : ["#e6dfca", "#eae3d0", "#e2dbc7"][Math.abs(Math.round(x * 10 + y * 10)) % 3]);
+    // Full plaster panels prevent the sky leaking between hairline brick joints.
+    block(wallBack, 0, .79, -4.47, 12, 1.58, .22, "#598578");
+    block(wallBack, -5.62, 3.16, -4.47, .76, 3.2, .22, "#f0d6ae");
+    block(wallBack, 2.02, 3.16, -4.47, 7.96, 3.2, .22, "#f0d6ae");
+    block(wallBack, -3.6, 4.49, -4.47, 3.29, .53, .22, "#f0d6ae");
+    block(wallLeft, -5.9, .78, .6, .22, 1.56, 10.18, "#598578");
+    block(wallLeft, -5.9, 3.15, -1.35, .22, 3.2, 6.3, "#ebcda7");
+    for (let x = -5.5; x < 5.8; x += .52) block(wallBack, x, .83, -4.31, .065, 1.28, .1, "#92afa0");
+    for (let z = -4.2; z < 5.7; z += .52) block(wallLeft, -5.74, .83, z, .1, 1.28, .065, "#92afa0");
+    for (const [y, tint] of [[.19, C.tealDark], [1.45, C.tealDark], [1.55, C.oak]]) {
+      block(wallBack, 0, y, -4.29, 12, .10, .19, tint);
+      block(wallLeft, -5.72, y, .6, .19, .1, 10.2, tint);
     }
-    for (let z = -4.4; z < 5.7; z += .3) for (let y = .15; y < (z > 1.7 ? 1.48 : 4.8); y += .3) block(wallLeft, -5.9, y, z, .22, .293, .294, y < 1.5 ? "#76948c" : "#e5dfcd");
-    for (const y of [.18, 1.48, 4.8]) block(wallBack, 0, y, -4.29, 12, .1, .13, y === 4.8 ? C.cream : C.tealDark);
-    for (const y of [.18, 1.48]) block(wallLeft, -5.72, y, .6, .13, .1, 10.2, C.tealDark);
-    block(wallLeft, -5.88, 4.8, -1.35, .33, .12, 6.1, C.cream);
-    for (let x = -5.5; x < 5.8; x += .55) block(wallBack, x, .83, -4.27, .05, 1.16, .08, "#adc0aa");
-    for (let z = -4.2; z < 5.7; z += .55) block(wallLeft, -5.74, .83, z, .08, 1.16, .05, "#adc0aa");
+    for (const x of [-5.8, -1.65, 5.84]) block(wallBack, x, 2.39, -4.36, .22, 4.76, .38, C.wood);
+    for (const [z, height] of [[1.72, 4.7], [5.62, 1.55]]) block(wallLeft, -5.87, height / 2, z, .4, height, .21, C.wood);
+    block(wallLeft, -5.85, 1.59, 3.72, .47, .1, 4.04, C.wood);
+    // Small woven lozenges on the plaster behind the bed.
+    for (let j = 0; j < 6; j++) for (let i = 0; i < 12; i++) {
+      const x = -1.25 + i * .59 + (j % 2) * .295;
+      block(wallBack, x, 1.9 + j * .47, -4.353, .085, .085, .016, "#dbb688", 0, Math.PI / 4);
+    }
+    cornice(group("", 0, 0, -4.46, 0, wallBack), 12.24, C.edge, C.tealDark, C.oak);
+    cornice(group("", -5.9, 0, -1.27, Math.PI / 2, wallLeft), 6.14, C.edge, C.tealDark, C.oak);
+    pendantStrand(group("", 3.59, 4.58, -4.04), 4.36, 9, .42);
+    pendantStrand(group("", -5.52, 4.55, -1.35, Math.PI / 2), 5.86, 11, .34);
+    for (const [x, n] of [[5.73, 9], [5.4, 5], [-1.82, 6], [-5.38, 8]]) trailingIvy(trimG, x, 4.65, -4.03, n);
+    for (const [z, n] of [[1.56, 9], [1.25, 5]]) trailingIvy(trimG, -5.52, 4.62, z, n);
     const windowG = group("", -3.6, 2.94, -4.45);
     const windowFrame = group("", 0, 0, 0, 0, windowG);
-    for (const x of [-1.65, 0, 1.65]) block(windowFrame, x, 0, .06, .11, 2.83, .23, C.cream);
-    for (const y of [-1.39, 0, 1.39]) block(windowFrame, 0, y, .07, 3.43, .11, .24, C.cream);
-    block(windowFrame, 0, -1.48, .29, 3.7, .14, .68, C.oak);
-    for (const side of [-1, 1]) for (let i = 0; i < 6; i++) block(windowFrame, side * (1.46 + i * .085), -.02, .3 + (i % 2) * .065, .095, 3.1 - i * .025, .12, i % 2 ? "#ecd8b8" : "#fff0d0");
-    curtains(windowFrame, .34, C.cream, C.teal, C.oak);
+    for (const x of [-1.65, 1.65]) block(windowFrame, x, 0, .06, .16, 2.83, .32, C.wood);
+    for (const y of [-1.39, 1.39]) block(windowFrame, 0, y, .07, 3.49, .14, .34, C.wood);
+    for (const x of [-.54, .54]) block(windowFrame, x, 0, .13, .074, 2.72, .14, C.cream);
+    for (const y of [-.31, .72]) block(windowFrame, 0, y, .13, 3.24, .078, .14, C.cream);
+    block(windowFrame, 0, -1.48, .29, 3.78, .14, .68, C.oak);
+    for (const x of [-1.08, 0, 1.08]) {
+      block(windowFrame, x, 1.03, .17, .35, .35, .045, C.brass, 0, Math.PI / 4);
+      block(windowFrame, x, 1.03, .197, .23, .23, .022, C.teal, 0, Math.PI / 4);
+    }
+    curtains(windowFrame, .34, "#fff0d1", C.rose, C.edge);
     plant(windowG, -1.05, -1.4, .33, .48);
     const sill = group("", 0, 0, 0, 0, windowG);
     block(sill, .70, -1.38, .41, .16, .30, .12, C.brass);
@@ -305,7 +433,7 @@ window.PrivateCompanionHomeRoom3D = (() => {
     // One real glass pane in the reveal. It is intentionally outside allMeshes:
     // it tints the courtyard view but must not intercept furniture picking.
     const glassMaterial = new THREE.MeshStandardMaterial({
-      color: "#d7e9e7", roughness: .16, metalness: 0, transparent: true,
+      color: "#d7e9e7", roughness: .16, metalness: 0, transparent: true, fog: false,
       opacity: .13, depthWrite: false, side: THREE.DoubleSide,
     });
     const glassGeometry = new THREE.PlaneGeometry(3.16, 2.62);
@@ -346,23 +474,20 @@ window.PrivateCompanionHomeRoom3D = (() => {
     block(trimG, clock.x, clock.y + .25, clock.z, .026, .09, .022, C.brass);
     // The low return wall is a natural ledge for a few pots; the back wall gets
     // two narrow shelves that frame the existing botanical print.
-    for (const z of [2.00, 4.35, 5.28]) {
-      block(trimG, -5.66, 1.61, z, .18, .16, .18, "#b46f4f");
-      block(trimG, -5.66, 1.70, z, .14, .022, .14, "#594331");
-      for (let i = 0; i < 3; i++) block(trimG, -5.70 + i * .04, 1.77 + i * .055, z, .075, .10, .075, i % 2 ? C.leaf : C.tealLight);
-      if (z !== 4.35) block(trimG, -5.66, 1.87, z, .10, .05, .10, C.rose);
+    for (const [z, s, tint] of [[2.12, .4, C.rose], [4.46, .57, C.teal], [5.32, .41, C.oak]]) {
+      plant(trimG, -5.77, 1.63, z, s, tint, z === 4.46 ? C.cream : C.rose);
     }
-    for (const [sx, sw] of [[2.22, .92], [5.12, .84]]) {
-      block(trimG, sx, 3.20, -4.30, sw, .055, .20, C.oak);
-      for (const side of [-1, 1]) block(trimG, sx + side * (sw / 2 - .07), 3.08, -4.33, .05, .18, .06, C.edge);
+    for (const [sx, sw] of [[2.42, 1.37], [5.12, 1.04]]) {
+      block(trimG, sx, 3.005, -4.195, sw, .104, .326, C.oak);
+      for (const side of [-1, 1]) block(trimG, sx + side * (sw / 2 - .115), 2.847, -4.25, .076, .22, .164, C.edge);
     }
-    for (let i = 0; i < 4; i++) block(trimG, 1.88 + i * .16, 3.31, -4.30, .13, .17 - i * .018, .18, [C.teal, C.rose, C.mustard, C.paper][i]);
-    block(trimG, 2.50, 3.35, -4.30, .16, .14, .16, "#b46f4f");
-    block(trimG, 2.50, 3.45, -4.30, .22, .05, .22, C.leaf);
-    block(trimG, 5.12, 3.31, -4.30, .22, .16, .18, "#b46f4f");
-    block(trimG, 5.12, 3.43, -4.30, .26, .07, .22, C.leaf);
-    block(trimG, 5.36, 3.32, -4.30, .11, .22, .12, C.brass);
-    block(trimG, 5.36, 3.45, -4.30, .08, .08, .08, C.mustard);
+    for (let i = 0; i < 4; i++) book(trimG, 1.943 + i * .145, 3.055, -4.21,
+      [C.teal, C.rose, C.mustard, C.navy][i], .478 - i * .043, .124);
+    plant(trimG, 2.866, 3.052, -4.178, .434, C.teal);
+    plant(trimG, 4.963, 3.052, -4.178, .52, C.rose, C.cream);
+    trailingIvy(trimG, 4.782, 3.17, -3.974, 5);
+    block(trimG, 5.385, 3.221, -4.16, .156, .321, .176, C.cream);
+    cube(trimG, 5.385, 3.42, -4.16, .085, C.mustard);
 
     // Window desk, wall bookcase, clear wardrobe opening, and a rear bed.
     // The centre/right aisle stays open from the cutaway entry to all stations.
@@ -420,7 +545,12 @@ window.PrivateCompanionHomeRoom3D = (() => {
         block(shelf, .7, 2.42, .1, .35, .13, .3, C.brass);
       }
     }
-    plant(shelf, .87, 3.6, 0, .68);
+    plant(shelf, .87, 3.6, 0, .68, C.teal);
+    for (const edge of [-1, 1]) {
+      for (const y of [.19, 3.54]) block(shelfFrame, edge * 1.36, y, 0, .17, .18, .84, C.wood);
+      for (const y of [.18, 1.02, 1.86, 2.7, 3.54]) cube(shelfFrame, edge * 1.363, y, .382, .081, C.brass);
+    }
+    for (let row = 0; row < 5; row++) block(shelfFrame, 0, .128 + row * .84, .395, 2.79, .053, .059, C.wood);
     for (let i = 0; i < 3; i++) block(shelf, -.67, 3.67 + i * .12, 0, .66, .1, .47, [C.teal, C.paper, C.rose][i]);
     const wardrobe = groups.wardrobe = group("wardrobe", -.25, 0, -3.63);
     block(wardrobe, 0, 1.68, -.39, 2.55, 3.25, .1, C.tealDark);
@@ -439,43 +569,110 @@ window.PrivateCompanionHomeRoom3D = (() => {
       const door = group("wardrobe", side * 1.31, 0, .56, 0, wardrobe); doors.push({ group: door, side });
       const doorBody = furnitureBody(door);
       block(doorBody, -side * .647, 1.84, 0, 1.28, 2.92, .095, C.teal);
-      for (let i = 0; i < 7; i++) block(doorBody, -side * (.1 + i * .175), 1.84, .052, .025, 2.68, .025, "#6b9890");
-      for (const y of [.51, 3.16]) block(doorBody, -side * .65, y, .075, 1.12, .055, .035, C.tealLight);
-      block(door, -side * 1.15, 1.74, .11, .054, .23, .07, C.brass);
+      const cx = -side * .647;
+      for (const dx of [-.538, .538]) block(doorBody, cx + dx, 1.84, .078, .082, 2.69, .056, C.tealDark);
+      for (const y of [.51, 1.17, 3.16]) block(doorBody, cx, y, .078, 1.12, .082, .06, C.tealDark);
+      for (const [y, h] of [[.84, .465], [2.165, 1.806]]) {
+        block(doorBody, cx, y, .065, .918, h, .06, "#498985");
+        for (const dx of [-.415, .415]) block(doorBody, cx + dx, y, .099, .021, h - .08, .018, C.tealLight);
+        for (const dy of [-1, 1]) block(doorBody, cx, y + dy * (h / 2 - .04), .1, .85, .023, .018, C.tealLight);
+      }
+      // A small inlaid sun on each front panel.
+      block(doorBody, cx, 2.42, .104, .313, .313, .022, C.tealDark, 0, Math.PI / 4);
+      block(doorBody, cx, 2.42, .12, .212, .212, .02, C.brass, 0, Math.PI / 4);
+      for (let i = 0; i < 8; i++) {
+        const angle = i * Math.PI / 4;
+        block(doorBody, cx + Math.cos(angle) * .298, 2.42 + Math.sin(angle) * .298, .11, i % 2 ? .079 : .112, .03, .021, C.brass, 0, angle);
+      }
+      for (const y of [1.56, 1.91]) block(door, -side * 1.142, y, .102, .112, .091, .073, C.brass);
+      block(door, -side * 1.142, 1.74, .117, .054, .37, .056, C.brass);
     }
-    for (let i = 0; i < 2; i++) block(wardrobe, -.48 + i * 1.1, 3.7, -.05, .85, .43, .73, i ? C.mustard : C.cream);
+    // Lidded storage trunks and a trailing vine.
+    for (const [x, w, outer] of [[-.58, 1.04, C.wood], [.56, .88, C.mustard]]) {
+      block(wardrobe, x, 3.69, -.05, w, .38, .73, outer);
+      block(wardrobe, x, 3.88, -.05, w + .042, .073, .774, mix(outer, C.cream, .3));
+      for (const dx of [-.28, .28]) block(wardrobe, x + dx * w, 3.71, -.05, .067, .439, .79, C.edge);
+      block(wardrobe, x, 3.78, .34, .14, .14, .048, C.brass);
+    }
     block(wardrobe, .88, 3.99, .18, .18, .16, .18, C.edge);
     block(wardrobe, .88, 4.10, .18, .23, .045, .23, C.brass);
     for (let i = 0; i < 4; i++) block(wardrobe, .80 + i * .055, 4.15 + i * .055, .18, .12, .10, .12, i % 2 ? C.leaf : C.tealDark);
-    for (let i = 0; i < 3; i++) block(wardrobe, .97, 4.02 - i * .12, .43, .055, .13, .055, i % 2 ? C.leaf : C.tealLight);
+    trailingIvy(wardrobe, .89, 4.09, .444, 5);
+    trailingIvy(wardrobe, 1.136, 3.92, .45, 3);
     const bed = groups.bed = group("bed", 3.9, 0, -2.2);
     for (const x of [-1.18, 1.18]) for (const z of [-1.64, 1.64]) block(bed, x, .21, z, .17, .43, .17, C.edge);
     block(bed, 0, .43, 0, 2.81, .24, 3.78, C.oak);
     const headboard = furnitureBody(bed);
-    for (let i = 0; i < 13; i++) block(headboard, -1.27 + i * .212, 1.05, -1.86, .18, 1.44 - Math.abs(i - 6) * .023, .15, C.teal);
-    for (let layer = 0; layer < 4; layer++) block(bed, 0, .57 + layer * .07, 0, 2.65 - (layer === 3 ? .12 : 0), .072, 3.59, layer % 2 ? C.paper : "#e1d5b9");
-    for (let ix = 0; ix < 22; ix++) for (let iz = 0; iz < 24; iz++) {
-      const x = -1.32 + ix * .126, z = -.87 + iz * .115;
-      const y = .9 - Math.max(0, Math.abs(x) - 1.12) * 1.5 + Math.sin(ix * .68) * .024;
-      cube(bed, x, y, z, .126, iz % 8 === 0 || ix % 8 === 0 ? "#a9c3ac" : (ix + iz) % 3 ? "#6e9990" : "#82a89a");
+    // Raised walnut surround and a scalloped padded headboard.
+    block(headboard, 0, 1.01, -1.89, 2.7, 1.18, .09, C.edge);
+    for (let i = -6; i <= 6; i++) {
+      const h = 1.34 - Math.abs(i) * .035;
+      block(headboard, i * .198, .39 + h / 2, -1.82, .193, h, .15, C.teal);
+      block(headboard, i * .198, .39 + h, -1.82, .196, .07, .18, C.oak);
+      if (i % 2 === 0) cube(headboard, i * .198, 1.22, -1.739, .04, C.brass);
     }
-    for (const px of [-.68, .67]) for (let x = 0; x < 9; x++) for (let z = 0; z < 5; z++) cube(bed, px - .44 + x * .11, .96 + (x > 0 && x < 8 && z > 0 && z < 4 ? .07 : 0), -1.51 + z * .11, .118, px < 0 ? C.paper : "#d6bd99");
-    for (let x = 0; x < 24; x++) block(bed, -1.39 + x * .12, .94, 1.39, .115, .055, .48, x % 4 < 2 ? C.rose : "#dc9b79");
-    for (let i = 0; i < 4; i++) block(bed, -1.14 + i * .57, 1.01, .66, .54, .06, .48, i % 2 ? C.rose : "#dc9b79");
-    block(bed, -1.16, 1.055, 1.36, .28, .035, .10, C.paper);
-    block(bed, -.12, 1.055, 1.36, .28, .035, .10, C.paper);
-    block(bed, .28, 1.045, .68, .38, .045, .30, C.paper);
-    block(bed, .28, 1.09, .68, .34, .025, .26, C.tealDark);
-    block(bed, .02, 1.05, -1.42, .48, .30, .17, mix(C.mustard, C.cream, .26));
-    block(bed, .02, 1.21, -1.40, .20, .045, .13, C.brass);
-    block(bed, -1.98, .5, -1.09, .75, .94, .85, C.oak);
-    block(bed, -1.98, .52, -.637, .57, .65, .07, C.cream); cube(bed, -1.98, .59, -.576, .075, C.brass);
+    for (const side of [-1, 1]) {
+      block(headboard, side * 1.317, 1.06, -1.83, .15, 1.37, .2, C.wood);
+      block(headboard, side * 1.317, 1.74, -1.83, .17, .08, .21, C.brass);
+    }
+    block(bed, 0, .325, 0, 2.72, .075, 3.64, C.edge);
+    block(bed, 0, .68, 0, 2.65, .28, 3.59, C.paper);
+    block(bed, 0, .645, 0, 2.68, .048, 3.61, "#dabd98");
+    // A raised diamond stitch, piping, and a folded throw continuing down both sides.
+    for (let ix = -11; ix <= 11; ix++) for (let iz = 0; iz < 24; iz++) {
+      const z = -.87 + iz * .115;
+      const edge = Math.abs(ix) === 11;
+      const top = .995 - (edge ? .06 : 0) + .019 * Math.cos(ix * 1.19) - (iz === 23 ? .055 : 0);
+      const bottom = edge || iz === 23 ? .57 : .805;
+      const dx = Math.abs((ix + 15) % 6 - 3), dz = Math.abs((iz + 2) % 6 - 3);
+      const hem = iz === 0 || iz === 1 || iz === 22;
+      const tint = hem || dx + dz === 3 ? "#a9c3ac" : dx + dz === 0 ? C.paper : dx + dz < 3 ? "#6e9990" : C.teal;
+      block(bed, ix * .12, (bottom + top) / 2, z, .12, top - bottom, .115, tint);
+    }
+    for (const side of [-1, 1]) {
+      const x = side * .67;
+      block(bed, x, .93, -1.38, 1.12, .17, .61, C.cream);
+      block(bed, x, 1.03, -1.38, .98, .16, .55, C.paper);
+      block(bed, x, 1.12, -1.38, .74, .055, .44, C.paper);
+      for (const end of [-1, 1]) block(bed, x + end * .47, 1.04, -1.38, .05, .15, .58, C.tealLight);
+    }
+    block(bed, .02, 1.19, -1.16, .55, .5, .22, C.mustard, 0, -.13);
+    block(bed, .02, 1.2, -1.04, .22, .22, .03, C.cream, 0, .68);
+    for (let i = 0; i < 24; i++) {
+      const x = -1.39 + i * .12, seam = i % 6 === 2;
+      const width = i === 23 ? .115 : .12;
+      const y = 1.056 + Math.sin(i * 1.45) * .014;
+      block(bed, x, y, 1.26, width, .106, .76, seam ? "#dc9b79" : C.rose);
+      for (const side of [-1, 1]) block(bed, x, y + .056, 1.26 + side * .27, width, .016, .039, C.cream);
+      if (i % 2) block(bed, x, y - .045, 1.712, .056, .045, .16, C.cream);
+      if (i === 0 || i === 23) block(bed, x, .82, 1.26, width, .48, .76, C.rose);
+    }
+    block(bed, .62, 1.058, .28, .41, .062, .53, C.navy, -.26);
+    block(bed, .62, 1.097, .28, .33, .036, .47, C.paper, -.26);
+    block(bed, .62, 1.128, .28, .41, .026, .53, C.tealDark, -.26);
+    block(bed, .62, 1.145, .24, .23, .012, .092, C.brass, -.26);
+    for (const x of [-2.25, -1.71]) for (const z of [-1.4, -.78]) block(bed, x, .12, z, .09, .24, .09, C.edge);
+    block(bed, -1.98, .535, -1.09, .69, .76, .76, C.wood);
+    block(bed, -1.98, .953, -1.09, .75, .102, .85, C.oak);
+    for (const y of [.36, .707]) {
+      block(bed, -1.98, y, -.687, .59, .297, .076, C.cream);
+      block(bed, -1.98, y, -.606, .17, .052, .09, C.brass);
+    }
     lamp(bed, -1.98, 1.01, -1.09, .79);
     const rug = furnitureBody(groups.rug = group("rug", -1.65, 0, 1.62));
     for (let x = -22; x <= 22; x++) for (let z = -16; z <= 16; z++) {
-      if ((x / 23) ** 2 + (z / 17) ** 2 > 1) continue;
-      const edge = (x / 23) ** 2 + (z / 17) ** 2 > .78;
-      block(rug, x * .115, .025, z * .115, .112, .036, .112, edge ? ((x + z) % 3 ? C.rose : C.mustard) : (x + z) % 4 ? "#e5d8b8" : "#dbcaab");
+      const radius = Math.hypot(x / 23, z / 17);
+      if (radius > 1) continue;
+      const petal = Math.cos(Math.atan2(z, x) * 10);
+      const diamond = Math.abs((x + 27) % 9 - 4) + Math.abs((z + 18) % 9 - 4);
+      let tint = "#e5d8b8";
+      if (radius > .951) tint = C.tealDark;
+      else if (radius > .845) tint = petal > .46 ? C.mustard : C.rose;
+      else if (radius > .78) tint = C.paper;
+      else if (radius > .725 + petal * .038) tint = C.teal;
+      else if (diamond === 2) tint = "#dbcaab";
+      else if (diamond === 0) tint = C.rose;
+      block(rug, x * .115, .025, z * .115, .112, .036, .112, tint);
     }
     const radio = groups.radio = group("radio", -5.12, 0, 3.0, Math.PI / 2);
     const radioBody = furnitureBody(radio);
@@ -486,6 +683,10 @@ window.PrivateCompanionHomeRoom3D = (() => {
     block(radio, -.55, 1.38, .25, .69, .44, .035, C.cream);
     for (let x = 0; x < 7; x++) for (let y = 0; y < 4; y++) cube(radio, -.81 + x * .088, 1.24 + y * .091, .278, .027, C.edge);
     block(radio, .055, 1.45, .253, .24, .15, .04, C.mustard);
+    for (let i = 0; i < 6; i++) block(radio, -.036 + i * .036, 1.46, .278, .012, i % 2 ? .042 : .081, .018, C.edge);
+    block(radio, -.35, 1.667, -.02, 1.3, .06, .5, C.wood);
+    for (const x of [-.68, -.021]) block(radio, x, 1.767, -.039, .078, .171, .086, C.brass);
+    block(radio, -.35, 1.84, -.039, .736, .083, .103, C.edge);
     for (const x of [-.01, .13]) cube(radio, x, 1.23, .29, .09, C.brass);
     block(radio, -.86, 1.99, -.09, .027, .72, .027, C.brass, 0, -.22);
     for (let i = 0; i < 4; i++) block(radio, .73, 1.09 + i * .075, .04, .49, .057, .51, i % 2 ? C.paper : C.rose);
@@ -496,23 +697,37 @@ window.PrivateCompanionHomeRoom3D = (() => {
       const y = .18 + i * .26, x = -.62 + i * .55;
       block(gardenFrame, x, y, -.13, .62, .09, .8, C.oak);
       for (const z of [-.45, .17]) block(gardenFrame, x, y / 2, z, .07, y, .07, C.edge);
-      plant(garden, x, y + .05, -.11, [.73, .92, 1.15][i]);
+      plant(garden, x, y + .05, -.11, [.73, .92, 1.15][i], [C.teal, C.rose, C.oak][i], [C.cream, "#e9605c", "#faf2cb"][i]);
     }
     // Reading chair faces its side table; neither occupies the main aisle.
     const lounge = furnitureBody(groups.lounge = group("lounge", -2.85, 0, 1.3, Math.PI / 2));
     for (const x of [-.57, .57]) for (const z of [-.5, .5]) block(lounge, x, .17, z, .13, .34, .13, C.edge);
     block(lounge, 0, .46, 0, 1.44, .25, 1.5, C.oak);
     for (let x = 0; x < 10; x++) for (let z = 0; z < 9; z++) cube(lounge, -.58 + x * .13, .69 + (x > 0 && x < 9 && z > 0 && z < 8 ? .04 : 0), -.48 + z * .13, .132, (x + z) % 4 ? "#c89669" : "#d4a87a");
-    for (let i = 0; i < 11; i++) block(lounge, -.65 + i * .13, 1.16, -.64, .125, 1.03, .2, i % 3 ? "#bd895d" : "#c89669");
-    for (const x of [-.76, .76]) {
-      block(lounge, x, .8, 0, .2, .75, 1.45, C.oak);
-      block(lounge, x, 1.2, .02, .24, .11, 1.51, C.edge);
+    for (let i = -5; i <= 5; i++) {
+      const h = 1.24 - Math.abs(i) * .039;
+      block(lounge, i * .13, .53 + h / 2, -.64, .129, h, .2, i % 2 ? C.rose : "#c97149");
     }
-    for (let x = 0; x < 5; x++) for (let y = 0; y < 5; y++) cube(lounge, -.25 + x * .115, .92 + y * .115, -.4, .118, (x + y) % 3 ? C.cream : C.mustard);
-    block(lounge, 0, 1.86, -.60, 1.30, .055, .24, C.rose);
-    block(lounge, 0, 1.55, -.72, 1.22, .48, .055, mix(C.rose, C.cream, .34));
-    block(lounge, -.18, .86, -.20, .36, .045, .27, C.paper);
-    block(lounge, -.18, .905, -.20, .30, .022, .22, C.tealDark);
+    for (const side of [-1, 1]) {
+      const x = side * .76;
+      block(lounge, x, .8, 0, .2, .75, 1.45, C.wood);
+      block(lounge, x, 1.2, .02, .24, .11, 1.51, C.edge);
+      block(lounge, x, 1.234, .02, .2, .067, 1.45, C.oak);
+      block(lounge, side * .862, .823, .03, .023, .47, 1.08, C.oak);
+      for (let i = 0; i < 8; i++) block(lounge, side * .875, .82, -.435 + i * .134, .008, .37, .038, C.wood);
+    }
+    for (let x = -2; x <= 2; x++) for (let y = -2; y <= 2; y++) {
+      const d = Math.abs(x) + Math.abs(y);
+      block(lounge, x * .125, 1.12 + y * .125, -.397, .125, .125, d >= 3 ? .16 : .238, d === 2 ? C.cream : C.mustard);
+    }
+    block(lounge, 0, 1.668, -.64, 1.304, .133, .217, C.wood);
+    block(lounge, -.36, 1.811, -.6, .46, .153, .28, C.teal);
+    for (let i = 0; i < 6; i++) {
+      block(lounge, -.55 + i * .078, 1.47, -.47, .076, .55, .09, i % 3 ? C.teal : C.tealLight);
+      block(lounge, -.55 + i * .078, 1.16, -.47, .035, .096, .06, C.paper);
+    }
+    block(lounge, .19, .833, .26, .42, .06, .45, C.paper, .26);
+    block(lounge, .19, .874, .26, .45, .021, .47, C.tealDark, .26);
     const readingLamp = furnitureBody(groups.readingLamp = group("readingLamp", -4.1, 0, .16));
     lamp(readingLamp, 0, 1.13, 0, 1.08);
     block(readingLamp, 0, .61, 0, .07, 1.25, .07, C.edge);
@@ -521,32 +736,75 @@ window.PrivateCompanionHomeRoom3D = (() => {
     for (let i = 0; i < 5; i++) block(stool, 0, .16 + i * .095, 0, .95 - Math.abs(i - 2) * .09, .095, .83, i % 2 ? "#c89963" : "#d9b486");
     block(stool, 0, .67, 0, 1.25, .1, 1.0, C.edge); block(stool, -.14, .75, .03, .74, .045, .56, C.oak);
     for (const x of [-.32, .02]) {
-      block(groups.stool, x, .83, .02, .19, .13, .19, C.paper); block(groups.stool, x, .90, .02, .13, .015, .13, C.edge);
+      block(groups.stool, x, .796, .02, .256, .032, .258, C.cream);
+      block(groups.stool, x, .85, .02, .17, .102, .17, C.paper);
+      block(groups.stool, x, .9, .02, .13, .015, .13, C.edge);
+      block(groups.stool, x + .104, .87, .02, .067, .066, .041, C.paper);
     }
+    block(groups.stool, .343, .801, -.106, .244, .055, .263, C.teal);
+    for (let i = 0; i < 3; i++) block(groups.stool, .343, .837 + i * .027, -.106, .166, .027, .185, C.mustard, i * .4);
     const art = groups.art = group("art", 3.92, 2.99, -4.25);
     block(art, 0, 0, 0, .58, .82, .08, C.edge); block(art, 0, 0, .05, .46, .68, .04, C.paper);
-    for (let i = 0; i < 6; i++) cube(art, -.12 + (i % 3) * .09, -.2 + i * .075, .087, .09, i % 2 ? C.green : C.mustard);
+    block(art, 0, -.03, .074, .024, .41, .014, C.tealDark, 0, -.13);
+    for (let i = 0; i < 4; i++) {
+      const side = i % 2 ? -1 : 1;
+      block(art, side * .067, -.136 + i * .068, .084, .153, .069, .022, i % 2 ? C.green : C.teal, 0, side * .55);
+    }
+    block(art, .038, .185, .097, .142, .142, .032, C.rose);
+    block(art, .038, .185, .118, .067, .067, .028, C.mustard);
 
     // A real opening on the short right return wall. The leaf swings inward
     // from the rear jamb, leaving the bed and central walking aisle clear.
     const entrance = groups.entrance = group("entrance", 5.89, 0, 1.25, -Math.PI / 2);
     const entranceFrame = group("entrance", 0, 0, 0, 0, entrance);
-    for (const x of [-1.25, 1.25]) {
-      for (let y = .15; y < 3.6; y += .3) block(entranceFrame, x, y, 0, .3, .294, .24, y < 1.5 ? "#7d9b90" : "#eae3d0");
-      block(entranceFrame, x * .87, 1.65, .02, .13, 3.35, .33, C.cream);
+    for (const side of [-1, 1]) {
+      block(entranceFrame, side * 1.21, 1.72, 0, .29, 3.45, .35, C.edge);
+      block(entranceFrame, side * 1.22, 1.72, -.18, .17, 3.42, .08, C.oak);
+      for (const y of [.22, 3.14]) block(entranceFrame, side * 1.21, y, 0, .37, .19, .52, C.tealDark);
     }
-    block(entranceFrame, 0, 3.48, 0, 2.8, .3, .28, C.cream);
-    block(entranceFrame, 0, 3.29, .02, 2.28, .13, .33, C.oak);
+    block(entranceFrame, 0, 3.33, 0, 2.82, .22, .52, C.edge);
+    block(entranceFrame, 0, 3.43, 0, 3.0, .092, .64, C.oak);
+    for (let i = -5; i <= 5; i++) {
+      block(entranceFrame, i * .28, 3.53, -.06, .273, .12, .66, C.tealDark);
+      block(entranceFrame, i * .28, 3.45, -.49, .273, .11, .24, C.tealDark);
+    }
     block(entranceFrame, 0, .025, -.16, 2.2, .05, .58, C.edge);
-    for (let i = 0; i < 3; i++) block(entranceFrame, 0, -.13 - i * .17, -.54 - i * .36, 2.48, .17, .4, "#c6cab9");
+    for (let i = 0; i < 3; i++) {
+      const y = -.13 - i * .17, z = -.54 - i * .36;
+      block(entranceFrame, 0, y, z, 2.48, .17, .4, "#c6cab9");
+      block(entranceFrame, 0, y + .061, z, 2.56, .06, .43, C.oak);
+    }
+    const porchLantern = group("entrance", 1.2, 2.6, -.48, 0, entranceFrame);
+    block(porchLantern, 0, .38, .14, .08, .08, .54, C.edge);
+    block(porchLantern, 0, .25, 0, .045, .29, .045, C.brass);
+    for (const y of [-.21, .21]) block(porchLantern, 0, y, 0, .37, .065, .37, C.edge);
+    const lanternGlass = group("entrance", 0, 0, 0, 0, porchLantern);
+    lanternGlass.userData.material = shadeMaterial;
+    block(lanternGlass, 0, 0, 0, .28, .37, .28, "#ffe095");
+    lightBloom(porchLantern, [[0, 0, 0]], 5.1);
     const entranceLeaf = group("entrance", -1.04, 0, .03, 0, entrance);
     const entranceDoorBody = group("entrance", 0, 0, 0, 0, entranceLeaf);
-    block(entranceDoorBody, 1.025, 1.63, 0, 2.03, 3.2, .13, C.tealDark);
-    for (const x of [.17, 1.88]) block(entranceDoorBody, x, 1.63, .08, .095, 2.94, .045, C.oak);
-    for (const y of [.25, 1.33, 3.02]) block(entranceDoorBody, 1.025, y, .08, 1.8, .08, .04, C.oak);
-    for (let i = 0; i < 8; i++) block(entranceDoorBody, .32 + i * .2, 2.18, .075, .14, 1.47, .025, "#537e73");
-    block(entranceLeaf, 1.74, 1.54, .15, .08, .28, .07, C.brass);
-    block(entranceLeaf, 1.63, 1.61, .23, .3, .055, .07, C.brass);
+    // A glazed upper leaf keeps the sleeping alcove visible from the cutaway side.
+    const doorPane = new THREE.Mesh(glassGeometry, glassMaterial);
+    doorPane.scale.set(1.65 / 3.16, 1.86 / 2.62, 1);
+    doorPane.position.set(1.025, 2.065, 0);
+    doorPane.userData.station = "entrance";
+    entranceLeaf.add(doorPane);
+    function panelDoor(parent, panel, wood, bars, panes = 3, rows = 2) {
+      block(parent, 1.025, .59, 0, 2.03, 1.12, .13, panel);
+      block(parent, 1.025, 3.11, 0, 2.03, .24, .13, panel);
+      for (const x of [.11, 1.94]) block(parent, x, 2.07, 0, .2, 1.86, .13, panel);
+      for (let i = 1; i < panes; i++) block(parent, .21 + i * 1.63 / panes, 2.07, 0, .052, 1.87, .075, bars);
+      for (let i = 1; i < rows; i++) block(parent, 1.025, 1.15 + i * 1.84 / rows, 0, 1.65, .058, .081, bars);
+      for (const side of [-1, 1]) {
+        for (const x of [.18, 1.87]) block(parent, x, 1.62, side * .08, .067, 2.91, .046, wood);
+        for (const y of [.19, 1.14, 3.02]) block(parent, 1.025, y, side * .08, 1.76, .076, .052, wood);
+        for (let i = 0; i < 7; i++) block(parent, .34 + i * .228, .66, side * .075, .185, .77, .04, mix(panel, wood, .19));
+        block(parent, 1.85, 1.54, side * .14, .105, .31, .07, C.brass);
+        block(parent, 1.73, 1.6, side * .19, .31, .064, .087, C.brass);
+      }
+    }
+    panelDoor(entranceDoorBody, C.tealDark, C.oak, C.tealDark);
     block(entrance, 0, .06, .63, 1.76, .045, .66, C.rose);
     for (let i = 0; i < 10; i++) block(entrance, -.76 + i * .169, .086, .63, .02, .006, .54, C.cream);
 
@@ -757,14 +1015,14 @@ window.PrivateCompanionHomeRoom3D = (() => {
           const a = Math.max(-5.98, x), b = Math.min(5.99, x + brickWidth), bottom = y - course / 2, top = y + course / 2;
           const pieces = top > 1.6 && bottom < 4.29 ? [[a, Math.min(b, -5.25)], [Math.max(a, -1.93), b]] : [[a, b]];
           for (const [left, right] of pieces) if (right - left > .018) {
-            const tint = loft ? [f.wall, f.lower, "#c08b70", "#aa725e"][Math.abs(row + Math.round(x * 10 + 60)) % 4] : cabin ? [f.wall, f.lower, "#bc956e"][(row + 60 + Math.round(x)) % 3] : y < 1.48 ? f.lower : f.wall;
+            const tint = loft ? [f.wall, f.lower, "#c17a56", "#a95947"][Math.abs(row + Math.round(x * 10 + 60)) % 4] : cabin ? [f.wall, f.lower, "#bc956e"][(row + 60 + Math.round(x)) % 3] : y < 1.48 ? f.lower : f.wall;
             block(house, (left + right) / 2, y, -4.47, right - left - .012, course - .012, cabin ? .27 : .22, tint);
           }
         }
         for (let z = -4.5 + (loft && row % 2 ? -brickWidth / 2 : 0); z < 5.7; z += brickWidth) {
           const a = Math.max(-4.5, z), b = Math.min(5.7, z + brickWidth);
           if (y > 1.48 && (a + b) / 2 > 1.7) continue;
-          const tint = loft ? [f.wall, f.lower, "#c08b70"][(row + Math.round(z * 10 + 60)) % 3] : y < 1.48 ? f.lower : f.wall;
+          const tint = loft ? [f.wall, f.lower, "#ba704d"][(row + Math.round(z * 10 + 60)) % 3] : y < 1.48 ? f.lower : f.wall;
           block(house, -5.9, y, (a + b) / 2, cabin ? .27 : .22, course - .012, b - a - .012, tint);
         }
       }
@@ -778,7 +1036,17 @@ window.PrivateCompanionHomeRoom3D = (() => {
       if (loft) {
         // Riveted lintels and slim exterior braces stay clear of the room aisle.
         for (const x of [-5.78, -1.73, 5.78]) for (let y = .35; y < 4.65; y += .52) cube(house, x, y, -4.16, .065, "#a1a69c");
-        for (const y of [4.44, 4.65]) block(house, 0, y, -4.29, 11.84, .055, .18, f.edge);
+        // Recessed mortar keeps the lights from neighbouring buildings out of brick seams.
+        block(house, 0, .76, -4.47, 11.96, 1.52, .16, "#67433e");
+        for (const [x, width] of [[-5.62, .72], [2.03, 7.91]]) block(house, x, 3.12, -4.47, width, 3.2, .16, "#67433e");
+        block(house, -3.6, 4.53, -4.47, 3.32, .46, .16, "#67433e");
+        block(house, -5.9, .76, .59, .16, 1.52, 10.17, "#67433e");
+        block(house, -5.9, 3.1, -1.4, .16, 3.2, 6.2, "#67433e");
+        for (const y of [4.44, 4.65]) block(house, 0, y, -4.29, 11.84, .055, .18, y > 4.5 ? f.edge : f.accent);
+        for (const x of [-5.77, -1.73, 5.79]) {
+          block(house, x, 2.44, -4.15, .059, 4.75, .047, f.accent);
+          for (const y of [.24, 1.65, 3.01, 4.6]) block(house, x, y, -4.137, .118, .081, .09, f.edge);
+        }
       }
       if (french) {
         for (const y of [.25, 1.48, 4.54, 4.7]) { block(house, 0, y, -4.28, 11.85, .07, .08, "#fff4df"); block(house, -5.71, Math.min(y, 1.48), .6, .08, .07, 10.06, "#fff4df"); }
@@ -803,11 +1071,26 @@ window.PrivateCompanionHomeRoom3D = (() => {
           block(house, x, -.006, z, 2.81, .012, 1.285, f.floor[(row + col) % 3]);
           for (let grain = 0; grain < 11; grain++) block(house, x, .001, z - .55 + grain * .11, 2.76, .004, .018, "#a9a578");
         }
-      } else if (loft || coastal) {
-        const size = loft ? 1.49 : .596;
-        for (let row = 0; row < (loft ? 7 : 17); row++) for (let col = 0; col < (loft ? 8 : 20); col++) {
+      } else if (loft) {
+        // Wide oak boards, with an iron threshold flush to the cutaway.
+        for (let row = 0; row < 21; row++) {
+          const z = -4.47 + (row + .5) * .483;
+          for (let i = 0; i <= 5; i++) {
+            const start = -5.94 + i * 2.38 - (row % 3) * .793;
+            const left = Math.max(-5.94, start), right = Math.min(5.94, start + 2.364);
+            if (right <= left) continue;
+            const x = (left + right) / 2;
+            block(house, x, -.032, z, right - left, .054, .472, f.floor[(row * 7 + i * 5) % 3]);
+            block(house, x, -.004, z + .103, (right - left) * .62, .003, .017, f.wood);
+          }
+        }
+        for (const x of [-5.98, 5.98]) block(house, x, -.03, .6, .138, .063, 10.35, f.edge);
+        for (const z of [-4.51, 5.72]) block(house, 0, -.03, z, 12.02, .063, .14, f.edge);
+      } else if (coastal) {
+        const size = .596;
+        for (let row = 0; row < 17; row++) for (let col = 0; col < 20; col++) {
           const x = -5.96 + size / 2 + col * size, z = -4.47 + size / 2 + row * size;
-          const border = coastal && (row === 0 || row === 16 || col === 0 || col === 19);
+          const border = row === 0 || row === 16 || col === 0 || col === 19;
           const depth = Math.min(size, 5.68 - (z - size / 2));
           block(house, x, -.032, z - (size - depth) / 2, size - .017, .05, depth - .017, border ? f.edge : f.floor[(row * 2 + col) % 3]);
           if (border) block(house, x, -.004, z, .2, .006, .2, "#eee9d5", Math.PI / 4);
@@ -853,21 +1136,12 @@ window.PrivateCompanionHomeRoom3D = (() => {
       if (!japanese) curtains(win, .34,
         french ? "#fff6e6" : coastal ? "#f3f0dd" : cabin ? "#d8c29f" : loft ? "#d8cbb7" : f.wall,
         coastal ? f.wood : f.accent, f.wood);
-      // Only the leaf skin changes. Handle, hinge, animation and extension event stay shared.
-      block(door, 1.025, 1.63, 0, 2.03, 3.2, .13, japanese ? "#e2ddbe" : loft ? f.edge : french ? f.wall : f.wood);
-      for (const x of [.08, 1.97]) block(door, x, 1.63, .08, .09, 3.12, .06, f.edge);
-      for (const y of [.11, 3.16]) block(door, 1.025, y, .08, 1.95, .09, .06, f.edge);
-      if (japanese) lattice(door, 1.025, 1.67, .087, 1.77, 2.83, f.wood);
-      else if (french) for (const [cy, h] of [[.76, .96], [2.19, 1.36]]) {
-        for (const x of [.27, 1.77]) block(door, x, cy, .09, .045, h, .04, f.wood);
-        for (const y of [cy - h / 2, cy + h / 2]) block(door, 1.02, y, .09, 1.55, .045, .04, f.wood);
-      } else if (loft) {
-        for (const x of [.21, 1.84]) for (let y = .32; y < 3.1; y += .43) cube(door, x, y, .09, .075, "#a9b3a7");
-        for (let i = 0; i < 5; i++) block(door, 1.025, 2.28 + i * .13, .075, 1.24, .038, .025, f.accent);
-      } else {
-        for (let i = 0; i < 8; i++) block(door, .24 + i * .223, 1.63, .079, .026, 2.94, .028, f.edge);
-        if (cabin) { for (const y of [.58, 2.73]) block(door, 1.025, y, .12, 1.8, .13, .08, f.edge); beam(door, [.27, .68, .12], [1.8, 2.63, .12], .1, f.edge); }
-      }
+      const panel = japanese ? "#e2ddbe" : loft ? f.edge : french ? f.wall : f.wood;
+      panelDoor(door, panel, f.edge, japanese ? f.wood : f.edge, japanese ? 6 : loft ? 4 : 3, japanese ? 6 : french ? 3 : 2);
+      const roof = loft ? "#485464" : french ? "#688080" : coastal ? "#477f98" : cabin ? "#3c594c" : "#595455";
+      cornice(group("", 0, 0, -4.46, 0, house), 12.24, f.edge, roof, f.wood);
+      cornice(group("", -5.9, 0, -1.27, Math.PI / 2, house), 6.14, f.edge, roof, f.wood);
+      block(house, -5.85, 1.59, 3.72, .47, .1, 4.04, f.wood);
       flushBatches();
     }
     function makeObjectModel(id, model) {
@@ -875,6 +1149,12 @@ window.PrivateCompanionHomeRoom3D = (() => {
       (modelGroups[id] ||= {})[model] = g;
       const plinth = (w = 1.15) => {
         block(g, 0, .76, 0, w, .12, .8, C.oak);
+        block(g, 0, .694, 0, w - .038, .045, .777, C.wood);
+        if (model === "telephone" || model === "instant") {
+          block(g, 0, .479, 0, w - .265, .42, .61, C.wood);
+          block(g, 0, .49, .32, w - .338, .329, .05, C.cream);
+          block(g, 0, .533, .367, .168, .04, .046, C.brass);
+        }
         for (const x of [-1, 1]) for (const z of [-1, 1]) block(g, x * (w / 2 - .12), .37, z * .28, .12, .74, .12, C.edge);
       };
       const screen = (y, z, w = 1.45, h = .9) => {
@@ -884,20 +1164,38 @@ window.PrivateCompanionHomeRoom3D = (() => {
       };
       const phone = (y, wall) => {
         block(g, 0, y, 0, .8, wall ? .94 : .19, wall ? .22 : .57, C.teal);
+        if (!wall) {
+          block(g, 0, y - .143, 0, .74, .108, .52, C.tealDark);
+          block(g, 0, y + .097, .07, .41, .036, .37, C.cream);
+          block(g, 0, y + .12, .07, .17, .028, .16, C.tealDark);
+        }
         for (let i = 0; i < 10; i++) {
           const a = i * Math.PI / 5;
-          cube(g, Math.cos(a) * .16, wall ? y - .07 + Math.sin(a) * .16 : y + .13, wall ? .14 : Math.sin(a) * .16, .065, C.brass);
+          cube(g, Math.cos(a) * .16, wall ? y - .07 + Math.sin(a) * .16 : y + .13, wall ? .14 : .07 + Math.sin(a) * .16, .065, C.brass);
         }
-        block(g, 0, y + (wall ? .3 : .23), wall ? .23 : -.1, .84, .13, .15, C.rose);
-        for (const x of [-.34, .34]) block(g, x, y + (wall ? .25 : .19), wall ? .25 : -.1, .2, .23, .24, C.rose);
+        const z = wall ? .23 : -.146;
+        block(g, 0, y + (wall ? .3 : .23), z, .72, .11, .125, C.rose);
+        for (const x of [-.34, .34]) {
+          block(g, x, y + (wall ? .25 : .19), wall ? .25 : z, .184, .23, .225, C.rose);
+          block(g, x, y + (wall ? .223 : .105), wall ? .25 : z, .2, .042, .24, C.edge);
+        }
         for (let i = 0; i < 16; i++) cube(g, .44 + (i % 2) * .06, y - .04 - i * .035, .1, .06, C.dark);
       };
       if (model === "chess") {
         plinth(1.55); block(g, 0, .87, 0, 1.5, .12, 1.3, C.edge);
         for (let x = 0; x < 8; x++) for (let z = 0; z < 8; z++) block(g, -.56 + x * .16, .94, -.56 + z * .16, .155, .025, .155, (x + z) % 2 ? C.cream : C.tealDark);
-        for (let x = 0; x < 8; x++) for (const z of [-.56, .56]) {
-          block(g, -.56 + x * .16, 1.01, z, .09, .12, .09, z < 0 ? C.cream : C.rose);
-          cube(g, -.56 + x * .16, 1.1 + (x % 3) * .015, z, .08, z < 0 ? C.cream : C.rose);
+        for (let x = 0; x < 8; x++) for (const side of [-1, 1]) {
+          const px = -.56 + x * .16, z = side * .56, tint = side < 0 ? C.cream : C.rose;
+          block(g, px, .978, z, .122, .049, .122, tint);
+          block(g, px, 1.044, z, .07, .12, .07, tint);
+          cube(g, px, 1.1 + (x % 3) * .015, z, .08, tint);
+          block(g, px, .982, side * .4, .093, .058, .093, tint);
+          cube(g, px, 1.046, side * .4, .072, tint);
+        }
+        for (const side of [-1, 1]) {
+          block(g, side * .689, .933, 0, .032, .018, 1.27, C.brass);
+          block(g, 0, .627, side * .292, 1.25, .183, .072, C.wood);
+          block(g, 0, .612, side * .358, .217, .051, .093, C.brass);
         }
       } else if (model === "arcade") {
         block(g, 0, .64, 0, 1.14, 1.28, .95, C.teal); block(g, 0, 1.43, -.26, 1.14, 1.62, .44, C.teal);
@@ -918,7 +1216,18 @@ window.PrivateCompanionHomeRoom3D = (() => {
           for (const [x, z] of [[-.5, .32], [.5, .32], [0, -.5]]) beam(g, [0, 1.25, 0], [x, .07, z], .065, C.edge);
         }
         block(g, 0, y, 0, .88, .57, .37, model === "instant" ? C.cream : C.teal);
-        block(g, -.06, y, .26, .37, .37, .23, C.dark); block(g, -.06, y, .39, .23, .23, .045, C.tealLight);
+        // Silver trim, stepped lens barrel and a small catchlight in the glass.
+        for (const side of [-1, 1]) block(g, 0, y + side * .222, 0, .88, .078, .38, C.oak);
+        block(g, -.06, y, .225, .412, .412, .131, C.dark);
+        block(g, -.06, y, .305, .352, .352, .056, C.brass);
+        block(g, -.06, y, .356, .286, .286, .079, C.navy);
+        block(g, -.06, y, .395, .183, .183, .035, C.tealDark);
+        block(g, -.108, y + .053, .409, .057, .057, .007, C.paper);
+        block(g, .286, y + .103, .203, .133, .098, .048, C.cream);
+        if (model === "camera") {
+          block(g, 0, 1.319, 0, .387, .106, .295, C.brass);
+          block(g, 0, 1.225, 0, .192, .083, .161, C.navy);
+        }
         block(g, -.21, y + .33, -.02, .28, .11, .2, C.dark); cube(g, .28, y + .3, 0, .12, C.rose);
         if (model === "instant") { block(g, 0, y - .36, .23, .6, .025, .45, C.paper); block(g, 0, y - .34, .23, .45, .012, .29, C.tealLight); }
       } else if (model === "gallery") {
@@ -1024,32 +1333,37 @@ window.PrivateCompanionHomeRoom3D = (() => {
     }
     function flushBatches() {
       for (const [g, blocks] of batches) {
-      const mesh = new THREE.InstancedMesh(geometry, material, blocks.length);
-      blocks.forEach((b, i) => {
-        position.set(b.x, b.y, b.z); scale.set(b.w, b.h, b.d);
-        quaternion.setFromEuler(new THREE.Euler(0, b.ry, b.rz)); matrix.compose(position, quaternion, scale);
-        mesh.setMatrixAt(i, matrix); mesh.setColorAt(i, color.set(b.tint));
-      });
-      mesh.castShadow = true; mesh.receiveShadow = true; mesh.userData.station = g.userData.station;
-      mesh.userData.baseColors = blocks.map(b => b.tint);
-      mesh.userData.variant = g.userData.variant || "";
-      g.add(mesh); allMeshes.push(mesh);
+        const mesh = new THREE.InstancedMesh(geometry, g.userData.material || material, blocks.length);
+        blocks.forEach((b, i) => {
+          position.set(b.x, b.y, b.z); scale.set(b.w, b.h, b.d);
+          quaternion.setFromEuler(new THREE.Euler(0, b.ry, b.rz)); matrix.compose(position, quaternion, scale);
+          mesh.setMatrixAt(i, matrix); mesh.setColorAt(i, color.set(b.tint));
+        });
+        mesh.castShadow = true; mesh.receiveShadow = true; mesh.userData.station = g.userData.station;
+        mesh.userData.baseColors = blocks.map(b => b.tint);
+        mesh.userData.variant = g.userData.variant || "";
+        g.add(mesh); allMeshes.push(mesh);
       }
       batches.clear(); container.dataset.voxelCount = String(voxelCount);
     }
     flushBatches();
-    const hemi = new THREE.HemisphereLight("#e9f2ef", "#6d5c46", 1.95);
-    const sun = new THREE.DirectionalLight("#ffe0b0", 5.0); sun.position.set(-2.5, 7.5, 8.2);
-    sun.castShadow = true; sun.shadow.mapSize.set(2048, 2048);
-    Object.assign(sun.shadow.camera, { left: -16, right: 16, top: 17, bottom: -16, near: .5, far: 48 });
-    sun.shadow.normalBias = .02; sun.shadow.bias = -.00015; sun.shadow.radius = 2.2;
-    const fill = new THREE.DirectionalLight("#cfe3e7", .55); fill.position.set(7, 5, -1);
-    const rim = new THREE.DirectionalLight("#c9e0e2", .32); rim.position.set(-8, 6, -6);
-    const bedsideLight = new THREE.PointLight("#ffd094", 10, 7, 2); bedsideLight.position.set(-1.98, 1.7, -1.09); bed.add(bedsideLight);
-    const deskLight = new THREE.PointLight("#ffcd83", 7, 5, 2); deskLight.position.set(-1.13, 2, -.24); desk.add(deskLight);
+    const hemi = new THREE.HemisphereLight();
+    const sun = new THREE.DirectionalLight();
+    sun.castShadow = true;
+    sun.shadow.mapSize.set(2048, 2048);
+    Object.assign(sun.shadow.camera, { left: -15, right: 15, top: 15, bottom: -15, near: .5, far: 52 });
+    sun.shadow.normalBias = .023; sun.shadow.bias = -.00012; sun.shadow.radius = 3.5;
+    const fill = new THREE.DirectionalLight(); fill.position.set(5, 6, 10);
+    const rim = new THREE.DirectionalLight(); rim.position.set(-8, 3, 3);
     scene.add(hemi, sun, fill, rim);
-    const ground = new THREE.Mesh(new THREE.PlaneGeometry(180, 180), new THREE.MeshStandardMaterial({ color: "#d8dfd2", roughness: 1 }));
-    ground.rotation.x = -Math.PI / 2; ground.position.y = -.74; ground.receiveShadow = true; scene.add(ground);
+    const bedsideLight = new THREE.PointLight("#ffad5f", 1, 6, 1.6);
+    bedsideLight.position.set(-1.98, 1.78, -.97); bed.add(bedsideLight);
+    const deskLight = new THREE.PointLight("#ffb663", 1, 5, 1.6);
+    deskLight.position.set(-1.13, 2.07, -.11); desk.add(deskLight);
+    const readingLight = new THREE.PointLight("#ffb459", 1, 6, 1.6);
+    readingLight.position.set(.15, 2, .12); groups.readingLamp.add(readingLight);
+    const porchLight = new THREE.PointLight("#ffb05b", 1, 6.75, 1.7);
+    porchLight.position.set(1.13, 2.65, -.37); entrance.add(porchLight);
     // Baked-looking wall/floor contact: two very soft alpha wedges under the
     // cutaway walls. They are visual only, never rays or layout geometry.
     const aoCanvas = document.createElement("canvas"); aoCanvas.width = aoCanvas.height = 64;
@@ -1072,7 +1386,7 @@ window.PrivateCompanionHomeRoom3D = (() => {
     const aoSideMesh = new THREE.Mesh(aoGeometry, aoMaterialSide);
     aoSideMesh.rotation.x = -Math.PI / 2; aoSideMesh.position.set(-5.29, .012, .62); aoSideMesh.scale.set(1.05, 10.02, 1); aoSideMesh.renderOrder = 1;
     scene.add(aoBackMesh, aoSideMesh);
-    const courtyard = createCourtyard(scene);
+    const courtyard = createCourtyard(scene, lightBloom);
     container.dataset.environment = "courtyard";
     const selection = new THREE.Box3Helper(new THREE.Box3(), "#dfb55d");
     selection.material.depthTest = true; selection.material.transparent = true; selection.material.opacity = .32;
@@ -1111,12 +1425,14 @@ window.PrivateCompanionHomeRoom3D = (() => {
     hoverTitle.addEventListener("pointerleave", onHoverCardLeave);
     hoverTitle.addEventListener("pointerdown", onHoverCardDown);
     hoverTitle.addEventListener("click", onHoverCardClick);
+    selection.material.fog = false;
     const grid = new THREE.GridHelper(12, 48, "#547d71", "#8ba698");
+    grid.material.fog = false;
     grid.position.set(0, .04, .6); grid.scale.z = .85; grid.visible = false;
     grid.material.transparent = true; grid.material.opacity = .3; scene.add(grid);
     let disposed = false, active = false, frameId = 0, selected = "overview", hovered = "", renderDirty = true;
     let tourRunning = false, shotIndex = -1, tween = null, lastTime = 0, scripted = false;
-    let width = 1, height = 1, wardrobeOpen = 0, entranceOpen = false, entranceAmount = 0;
+    let width = 0, height = 0, wardrobeOpen = 0, entranceOpen = false, entranceAmount = 0;
     let editing = false, editId = "lounge", history = [], future = [], drag = null;
     let houseStyle = "classic";
     let themeTransition = null;
@@ -1159,19 +1475,29 @@ window.PrivateCompanionHomeRoom3D = (() => {
       defaults[id] = { x: root.position.x, y: root.position.y, z: root.position.z, rotation: root.rotation.y * 180 / Math.PI, style: "oak", model: models[id], surface: surfaces[id] };
       styles[id] = "oak";
     }
-    // One shared soft contact plane per floor item, parented to the furniture so
-    // it follows drags and rotations without touching the visual-only pick list.
-    for (const id of Object.keys(CATALOG)) {
-      if (id === "rug" || surfaces[id] !== "floor") continue;
+    // Refit contact shadows when the user swaps or rotates a furniture model.
+    // A wall-mounted variant must not carry its floor shadow up the wall.
+    function fitContactShade(id, surface) {
+      if (id === "rug") return;
+      const root = groups[id];
+      let shade = root.userData.contactShade;
+      if (surface !== "floor") {
+        if (shade) shade.visible = false;
+        return;
+      }
       const bounds = localBounds[id];
-      if (!bounds || bounds.isEmpty()) continue;
-      const center = bounds.getCenter(new THREE.Vector3()), size = bounds.getSize(new THREE.Vector3());
-      const shade = new THREE.Mesh(contactGeometry, contactMaterial);
-      shade.rotation.x = -Math.PI / 2;
-      shade.position.set(center.x, .006, center.z);
-      shade.scale.set(Math.max(.32, size.x * 1.14), Math.max(.32, size.z * 1.08), 1);
-      shade.renderOrder = 2;
-      groups[id].add(shade);
+      if (bounds.isEmpty()) return;
+      if (!shade) {
+        shade = new THREE.Mesh(contactGeometry, contactMaterial);
+        shade.rotation.x = -Math.PI / 2;
+        shade.renderOrder = 2;
+        root.add(shade);
+        root.userData.contactShade = shade;
+      }
+      const center = bounds.getCenter(position), size = bounds.getSize(scale);
+      shade.visible = true;
+      shade.position.set(center.x, .053, center.z);
+      shade.scale.set(size.x * 1.33 + .46, size.z * 1.33 + .46, 1);
     }
     // Decorative meshes are deliberately outside the furniture/picking batches.
     // They follow their parent furniture but never change its collision box.
@@ -1336,13 +1662,22 @@ window.PrivateCompanionHomeRoom3D = (() => {
         house.visible = id === next; house.userData.parts.forEach(part => { part.visible = house.visible; });
       }
       const f = HOUSE_FINISHES[next];
-      const palette = f ? { [C.tealDark]: f.edge, [C.edge]: f.edge, [C.oak]: f.wood, [C.cream]: f.wall, "#7d9b90": f.lower, "#eae3d0": f.wall, "#c6cab9": f.floor[1] } : {};
+      const palette = f ? {
+        [C.tealDark]: f.edge, [C.edge]: f.edge, [C.wood]: f.wood, [C.oak]: f.wood, "#c6cab9": f.floor[1],
+      } : {};
       for (const root of [structure, entranceFrame]) root.traverse(obj => {
-        if (!obj.isInstancedMesh) return;
+        if (!obj.isInstancedMesh || obj.material !== material) return;
         obj.userData.baseColors.forEach((base, i) => { obj.setColorAt(i, color.set(palette[base] || base)); });
         obj.instanceColor.needsUpdate = true;
       });
       scene.updateMatrixWorld(true); hovered = ""; renderDirty = true; renderer.shadowMap.needsUpdate = true;
+      if (scripted && selected === "overview" && !editing && !tourRunning && !tween && entranceProgress === null) {
+        const shot = overview();
+        camera.position.fromArray(shot.position);
+        controls.target.fromArray(shot.target);
+        camera.fov = shot.fov;
+        camera.updateProjectionMatrix();
+      }
       setLight(lightMode, true);
     }
     function startHouseTransition(targetStyle, onCommitted) {
@@ -1420,7 +1755,7 @@ window.PrivateCompanionHomeRoom3D = (() => {
         "#d8b68b": finish.wood, "#c9a779": finish.light, "#dc9b79": finish.rose,
       } : {};
       if (style === "oak" && registeredFurniture.has(id)) maps[C.teal] = registeredFurniture.get(id).accent;
-      const fabric = ["#6e9990", "#82a89a", "#a9c3ac", "#c89669", "#d4a87a", "#bd895d", "#e5d8b8", "#dbcaab", "#6b9890"];
+      const fabric = ["#6e9990", "#82a89a", "#a9c3ac", "#c89669", "#d4a87a", "#bd895d", "#e5d8b8", "#dbcaab", "#6b9890", "#498985", "#c97149"];
       groups[id].traverse(obj => {
         if (!obj.isInstancedMesh || obj.userData.variant) return;
         obj.userData.baseColors.forEach((base, i) => {
@@ -1468,6 +1803,7 @@ window.PrivateCompanionHomeRoom3D = (() => {
       const allowed = allowedSurfaces(id);
       surfaces[id] = allowed.includes(item.surface) ? item.surface : allowed.includes(initial.surface) ? initial.surface : allowed[0];
       const surface = surfaces[id], wall = surface !== "floor";
+      fitContactShade(id, surface);
       root.rotation.y = wall ? (surface === "left-wall" ? Math.PI / 2 : 0) : THREE.MathUtils.degToRad(((number(item.rotation, initial.rotation) % 360) + 360) % 360);
       const bounds = localBounds[id].clone().applyMatrix4(new THREE.Matrix4().makeRotationY(root.rotation.y));
       root.position.x = rounded(THREE.MathUtils.clamp(number(item.x, initial.x), ROOM.minX - bounds.min.x, ROOM.maxX - bounds.max.x));
@@ -1755,7 +2091,7 @@ window.PrivateCompanionHomeRoom3D = (() => {
       clearTrace(kind);
       texture.colorSpace = THREE.SRGBColorSpace;
       const photo = kind === "photo";
-      const mesh = new THREE.Mesh(new THREE.PlaneGeometry(photo ? .47 : .78, photo ? .69 : .62), new THREE.MeshBasicMaterial({ map: texture, side: THREE.DoubleSide }));
+      const mesh = new THREE.Mesh(new THREE.PlaneGeometry(photo ? .47 : .78, photo ? .69 : .62), new THREE.MeshBasicMaterial({ map: texture, side: THREE.DoubleSide, fog: false }));
       mesh.userData = { station: photo ? "art" : "desk", roomObject: structuredClone(value.ref), title: value.title };
       if (photo) { mesh.position.set(0, 0, .16); groups.art.add(mesh); }
       else { mesh.rotation.x = -Math.PI / 2; mesh.rotation.z = -.12; mesh.position.set(.96, 1.45, .27); groups.desk.add(mesh); }
@@ -1837,7 +2173,14 @@ window.PrivateCompanionHomeRoom3D = (() => {
       const from = redo ? future : history, to = redo ? history : future;
       if (from.length) { to.push(getLayout()); applyLayout(from.pop()); }
     }
-    function overview() { return { position: [13.5, 12.8, 16.2], target: [0, 1.15, .5], fov: 38 }; }
+    function overview() {
+      // Widen the lens in a narrow stage without pushing the house into distant fog.
+      const fit = Math.max(1, 1.23 / camera.aspect);
+      const waterside = ["coastal", "washitsu", "cabin"].includes(houseStyle);
+      const angle = waterside ? 17.34 : 15.6;
+      const fov = THREE.MathUtils.radToDeg(2 * Math.atan(Math.tan(THREE.MathUtils.degToRad(angle)) * fit));
+      return { position: [11.6, 14.7, 20.43], target: [0, .72, waterside ? 1.86 : .63], fov, framed: true };
+    }
     // The page supplies one progress value for both the camera and its container.
     // At zero the first rendered frame is already a close view of the room centre;
     // at one it is exactly the regular overview, independent of furniture layout.
@@ -1854,7 +2197,13 @@ window.PrivateCompanionHomeRoom3D = (() => {
       } else {
         // Cover tall background scenery (lighthouse, mountain peaks, city skyline) during world transitions.
         const maxSlice = themeTransition ? 18.5 : 5.05;
-        constructionPlane.constant = THREE.MathUtils.lerp(-1.05, maxSlice, progress);
+        // Reveal the street below the terrace first, preserving the time
+        // allotted to the room itself during the entrance.
+        const city = houseStyle === "loft";
+        const floorStart = city ? .16 : 0;
+        constructionPlane.constant = progress < floorStart
+          ? THREE.MathUtils.lerp(streetLevel - .05, -1.05, progress / floorStart)
+          : THREE.MathUtils.lerp(-1.05, maxSlice, (progress - floorStart) / (1 - floorStart));
         renderer.clippingPlanes = [constructionPlane];
         if (renderer.shadowMap.enabled) renderer.shadowMap.enabled = false;
       }
@@ -1877,18 +2226,18 @@ window.PrivateCompanionHomeRoom3D = (() => {
       if (id === "overview") return editing ? { position: [7.8, 17, 12.8], target: [0, 0, 0], fov: 40 } : overview();
       const root = groups[id]; if (!root || !root.visible) return overview();
       const center = localBounds[id]?.getCenter(new THREE.Vector3()) || new THREE.Vector3(0, 1.6, 0);
-      const target = root.localToWorld(center), offset = new THREE.Vector3(2.7, 3.4, 7.2).applyAxisAngle(new THREE.Vector3(0, 1, 0), root.rotation.y);
+      const target = root.localToWorld(center), offset = new THREE.Vector3(id === "bed" ? -2.55 : 2.7, 3.4, 7.2).applyAxisAngle(new THREE.Vector3(0, 1, 0), root.rotation.y);
       return { position: safeCameraPoint(target.clone().add(offset)).toArray(), target: target.toArray(), fov: 40, focusId: id };
     }
     function visibleMeshes() {
-      return [...allMeshes, ...Object.values(traceMeshes), ...(!editing ? resident.meshes : [])].filter(mesh => {
+      return [...allMeshes, doorPane, ...Object.values(traceMeshes), ...(!editing ? resident.meshes : [])].filter(mesh => {
         for (let obj = mesh; obj; obj = obj.parent) if (!obj.visible) return false;
         return true;
       });
     }
     function destination(shot) {
       const p = new THREE.Vector3(...shot.position), t = new THREE.Vector3(...shot.target);
-      if (camera.aspect < 1.25) p.sub(t).multiplyScalar(1 + (1.25 - camera.aspect) * .64).add(t);
+      if (!shot.framed && camera.aspect < 1.25) p.sub(t).multiplyScalar(1 + (1.25 - camera.aspect) * .64).add(t);
       if (shot.focusId) {
         scene.updateMatrixWorld(true);
         const meshes = visibleMeshes(), offset = p.clone().sub(t);
@@ -2042,7 +2391,8 @@ window.PrivateCompanionHomeRoom3D = (() => {
       }
     }
     function draw(force = true) {
-      if (disposed) return;
+      // The initial layout and sky are applied before the first measured frame.
+      if (disposed || !width || !height) return;
       const changed = !scripted && controls.enabled ? controls.update() : false;
       if (!force && !changed && !renderDirty) return;
       renderDirty = false;
@@ -2052,7 +2402,16 @@ window.PrivateCompanionHomeRoom3D = (() => {
       selection.material.color.set(placementBlocked && editing ? "#ca6859" : "#dfb55d");
       if (highlight) selection.box.copy(localBounds[highlightId] ? footprint(highlightId) : new THREE.Box3().setFromObject(highlight)).expandByScalar(.035);
       if (scripted) camera.lookAt(controls.target);
-      renderer.render(scene, camera); updateHoverTitle();
+      // Keep the fog bank beyond the focus plane even on narrow and zoomed views.
+      const distance = camera.position.distanceTo(controls.target);
+      if (scene.fog) {
+        scene.fog.near = Math.max(.1, distance + fogStart);
+        scene.fog.far = scene.fog.near + fogDepth;
+      }
+      courtyard.captureWater(renderer, camera);
+      if (lens) lens.render(scene, distance, editing, houseStyle);
+      else renderer.render(scene, camera);
+      updateHoverTitle();
     }
     function animate(now) {
       if (!active || disposed) return;
@@ -2141,95 +2500,64 @@ window.PrivateCompanionHomeRoom3D = (() => {
       else { cancelDrag(); dismissHoverCard(); cancelAnimationFrame(frameId); frameId = 0; }
       updateAmbient(0); options.onAtmosphereChange?.();
     }
-    // Smooth transition state for lighting
-    let lightTransition = null;
-
+    let fogStart = 0, fogDepth = 24;
     const WEATHER_MODIFIERS = {
-      sunny: { hemi: 1.0, sun: 1.0, fog: 1.0, exp: 1.0, tint: "#ffffff" },
-      cloudy: { hemi: 1.15, sun: 0.7, fog: 0.85, exp: 0.95, tint: "#e0e8e8" },
-      rain: { hemi: 0.85, sun: 0.4, fog: 0.5, exp: 0.85, tint: "#b0c4de" },
-      storm: { hemi: 0.65, sun: 0.25, fog: 0.35, exp: 0.75, tint: "#708090" },
-      snow: { hemi: 1.3, sun: 0.85, fog: 0.6, exp: 1.1, tint: "#f0f8ff" },
-      mist: { hemi: 0.75, sun: 0.45, fog: 0.25, exp: 0.9, tint: "#d1ded9" }
+      clear:  { hemi: 1,    sun: 1,   fog: 1,   tint: "#ffffff", mix: 0,   lamp: 0 },
+      cloudy: { hemi: 1.1,  sun: .54, fog: .7,  tint: "#c2d8f0", mix: .3,  lamp: .1 },
+      rain:   { hemi: .9,   sun: .32, fog: .48, tint: "#92abc8", mix: .45, lamp: .4 },
+      storm:  { hemi: .66,  sun: .16, fog: .38, tint: "#6577a4", mix: .55, lamp: .6 },
+      snow:   { hemi: 1.06, sun: .61, fog: .6,  tint: "#d3e6fa", mix: .47, lamp: .24 },
+      mist:   { hemi: 1.05, sun: .4,  fog: .29, tint: "#c0d9db", mix: .55, lamp: .28 },
     };
-
     function setLight(mode, force = false) {
       const next = ["night", "dusk", "dawn"].includes(mode) ? mode : "day";
       if (!force && next === lightMode && scene.background) return;
       if (next !== lightMode && moment) endMoment();
-
       lightMode = next;
-      const world = WORLD_ATMOSPHERES[houseStyle] || WORLD_ATMOSPHERES.classic;
-      const wp = WEATHER_MODIFIERS[weatherCondition] || WEATHER_MODIFIERS.sunny;
-
-      // 1. Atmosphere (Background & Fog)
-      let background = new THREE.Color(world.sky[next] || world.sky.day);
-      if (weatherCondition !== "sunny") background.lerp(new THREE.Color(wp.tint), 0.3);
-      scene.background = background;
-
-      const [baseFogNear, baseFogFar] = world.fog;
-      scene.fog = new THREE.Fog(scene.background, baseFogNear * wp.fog, baseFogFar * wp.fog);
-      renderer.toneMappingExposure = world.exposure * wp.exp * (next === "night" ? 0.9 : 1);
-
-      // 2. Lights
       const night = next === "night", dusk = next === "dusk", dawn = next === "dawn";
-      
-      // Hemi
-      const baseHemi = night ? .92 : dusk ? 1.35 : dawn ? 1.50 : 1.95;
-      hemi.intensity = baseHemi * world.hemiScale * wp.hemi;
-      hemi.color.set(world.hemiSky[next]).lerp(new THREE.Color(wp.tint), 0.2);
+      const world = WORLD_ATMOSPHERES[houseStyle];
+      const weather = WEATHER_MODIFIERS[weatherCondition] || WEATHER_MODIFIERS.clear;
+      const weatherTint = new THREE.Color(weather.tint);
+      const sky = new THREE.Color(world.sky[next]);
+      sky.lerp(new THREE.Color(night ? "#1e2351" : dusk ? "#ea8475" : dawn ? "#f8beb1" : "#99dbeb"), .46);
+      sky.lerp(weatherTint, weather.mix * (night ? .08 : dusk ? .47 : .9));
+      scene.background = sky;
+      scene.fog = new THREE.Fog(sky);
+      fogStart = (world.fog[0] - 24) * .55 - 4 * (1 - weather.fog);
+      fogDepth = (world.fog[1] - world.fog[0]) * .63 * weather.fog + 5;
+      renderer.toneMappingExposure = world.exposure * (night ? .96 : .91);
+
+      hemi.intensity = (night ? 1.32 : dusk ? 1.67 : dawn ? 1.82 : 2.04) * world.hemiScale * weather.hemi;
+      hemi.color.set(world.hemiSky[next]).lerp(new THREE.Color(night ? "#7086e8" : "#cadbff"), night ? .83 : .42);
       hemi.groundColor.set(world.hemiGround[next]);
-
-      // Sun
-      const baseSun = night ? .55 : dusk ? 3.20 : dawn ? 3.40 : 5.00;
-      sun.intensity = baseSun * world.sunScale * wp.sun;
-      sun.position.set(...(dawn ? [6, 6, -3.8] : dusk ? [-8, 6, 3.5] : night ? [-4, 8, -2] : [-2.5, 7.5, 8.2]));
-      sun.color.set(world.sunColor[next]).lerp(new THREE.Color(wp.tint), 0.3);
-
-      // 3. Interiors
-      fill.intensity = (night ? .4 : .55) * world.lampBoost * wp.hemi;
-      fill.color.set(world.fillTint);
-      rim.intensity = (night ? .24 : .34) * (houseStyle === "loft" ? 1.3 : 1) * wp.hemi;
+      sun.intensity = (night ? 1.22 : dusk ? 5.3 : dawn ? 4.6 : 5.25) * world.sunScale * weather.sun;
+      sun.position.set(...(dawn ? [14, 10, -11] : dusk ? [-12, 8, -14] : night ? [12, 17, -9] : [-10, 16, -14]));
+      sun.color.set(world.sunColor[next]).lerp(weatherTint, weather.mix);
+      if (night) sun.color.set("#889aff");
+      fill.intensity = (night ? .93 : dusk ? 1.19 : 1.54) * weather.hemi;
+      fill.color.set(world.fillTint).lerp(new THREE.Color(night ? "#c1b5f9" : dusk ? "#ff9762" : "#ffe1c7"), .8);
+      rim.intensity = (night ? .46 : .62) * weather.hemi;
       rim.color.set(world.rimTint);
 
-      bedsideLight.intensity = (night ? 24 : 5) * world.lampBoost;
-      deskLight.intensity = (night ? 18 : 4) * world.lampBoost;
-      
-      // 4. Materials & Courtyard
-      contactMaterial.opacity = night ? .12 : .26;
-      aoMaterialBack.opacity = aoMaterialSide.opacity = night ? .32 : .62;
-      glassMaterial.opacity = houseStyle === "coastal" ? (night ? .08 : .11) : (night ? .09 : .13);
-      
+      const warmth = Math.max(weather.lamp, night ? 1 : dusk ? .76 : dawn ? .42 : .08);
+      const power = warmth * world.lampBoost;
+      bedsideLight.intensity = 8.6 * power;
+      deskLight.intensity = 6.4 * power;
+      readingLight.intensity = 8 * power;
+      porchLight.intensity = 8.45 * power;
+      shadeMaterial.emissiveIntensity = .23 + warmth * 2.65;
+      bulbMaterial.color.set(warmth > .35 ? "#fff2bb" : "#ffdb8b");
+      for (const halo of halos) {
+        halo.material.opacity = warmth * .88;
+        halo.visible = warmth > .12;
+      }
+      contactMaterial.opacity = lens ? .61 : .47;
+      aoMaterialBack.opacity = aoMaterialSide.opacity = .92;
+      glassMaterial.opacity = night ? .08 : .13;
       courtyard.setWeather(weatherCondition, lightMode);
       for (const gid of globeSpinners.keys()) updateGlobeDayNight(gid);
       container.dataset.weather = weatherCondition; container.dataset.light = lightMode;
       renderer.shadowMap.needsUpdate = true; draw();
-    }
-
-    function updateLightTransition(dt) {
-      if (!lightTransition) return;
-      lightTransition.elapsed += dt;
-      const t = Math.min(lightTransition.elapsed / lightTransition.duration, 1);
-      const ease = t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
-
-      // Recalculate target values based on current lightMode
-      const night = lightTransition.mode === "night", dusk = lightTransition.mode === "dusk", dawn = lightTransition.mode === "dawn";
-      const overcast = ["rain", "storm", "snow", "mist", "cloudy"].includes(weatherCondition);
-      const misty = weatherCondition === "mist", stormy = weatherCondition === "storm", snowing = weatherCondition === "snow";
-      const world = WORLD_ATMOSPHERES[houseStyle] || WORLD_ATMOSPHERES.classic;
-
-      // Interpolate colors and intensities using the target logic
-      // This is a simplified approach; in a full implementation we'd pre-calculate the target object
-      // Here, just apply the target logic directly
-      const targetBackground = new THREE.Color(night ? (overcast ? "#293a4a" : "#253a49") : dusk ? (overcast ? "#bab9c1" : "#dcc8bb") : dawn ? (overcast ? "#c4ced0" : "#e0dacc") : misty ? "#d1ded9" : snowing ? "#d2e0e5" : stormy ? "#93a8b2" : overcast ? "#bdcec9" : "#c7d6d8");
-      
-      scene.background.lerp(targetBackground, ease);
-      
-      // ... (interpolate other parameters: hemi, sun, intensities)
-      // For brevity in this step, I will finalize the structure.
-      
-      if (t >= 1) lightTransition = null;
-      renderDirty = true;
     }
     function hit(event) {
       const rect = renderer.domElement.getBoundingClientRect();
@@ -2346,7 +2674,13 @@ window.PrivateCompanionHomeRoom3D = (() => {
         tourRunning = true; selected = "overview"; hovered = ""; options.onTourChange?.(true); nextShot(); return true;
       },
       getLayout, setEditing, selectFurniture, updateFurniture, setFurnitureStored, updateHouseStyle, undoEdit, toggleDoor, setFurnitureCatalog, setRoomTraces,
-      setResident(value) { resident.setContext(value); resident.tick(0, { paused: editing, reduced: reducedMotion }); renderDirty = true; renderer.shadowMap.needsUpdate = true; draw(); },
+      setResident(value) {
+        resident.setContext(value);
+        // Both the voxel and paper rigs are indoors, in front of the garden fog.
+        for (const mesh of resident.meshes) mesh.material.fog = false;
+        resident.tick(0, { paused: editing, reduced: reducedMotion });
+        renderDirty = true; renderer.shadowMap.needsUpdate = true; draw();
+      },
       getResidentState() { return resident.getState(); },
       focusResident() {
         if (editing || !resident.getState().visible) return;
@@ -2378,14 +2712,16 @@ window.PrivateCompanionHomeRoom3D = (() => {
         hoverTitle.removeEventListener("pointerenter", onHoverCardEnter); hoverTitle.removeEventListener("pointermove", onHoverCardMove); hoverTitle.removeEventListener("pointerleave", onHoverCardLeave);
         hoverTitle.removeEventListener("pointerdown", onHoverCardDown); hoverTitle.removeEventListener("click", onHoverCardClick);
         allMeshes.forEach(mesh => mesh.dispose()); geometry.dispose(); material.dispose();
+        halos.forEach(halo => { halo.geometry.dispose(); halo.material.dispose(); });
+        haloMap.dispose(); bulbMaterial.dispose(); shadeMaterial.dispose(); sun.shadow.dispose();
         for (const rec of globeSpinners.values()) disposeGlobeOverlay(rec);
         globeSpinners.clear(); globeTelemetryCache.clear();
         ambientMaterials.forEach(mat => mat.dispose());
         contactGeometry.dispose(); contactMaterial.dispose(); contactTexture.dispose();
         aoGeometry.dispose(); aoMaterialBack.dispose(); aoMaterialSide.dispose(); aoTextureBack.dispose(); aoTextureSide.dispose();
         glassGeometry.dispose(); glassMaterial.dispose();
-        ground.geometry.dispose(); ground.material.dispose(); selection.geometry.dispose(); selection.material.dispose(); grid.geometry.dispose(); grid.material.dispose();
-        renderer.dispose(); container.replaceChildren(); controllers.delete(container);
+        selection.geometry.dispose(); selection.material.dispose(); grid.geometry.dispose(); grid.material.dispose();
+        lens?.dispose(); renderer.dispose(); container.replaceChildren(); controllers.delete(container);
       },
     };
   }

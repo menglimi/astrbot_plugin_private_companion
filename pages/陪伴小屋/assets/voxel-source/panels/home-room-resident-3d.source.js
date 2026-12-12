@@ -8,7 +8,8 @@ export function createRoomResident(scene, getWorld, changed) {
   const root = new THREE.Group(); scene.add(root); root.visible = false;
   let rig = null, appearanceKey = "", presentationKey = "", context = null, worldKey = "";
   let position = { x: .8, z: 2 }, route = [], goal = "idle", phase = "idle", rest = 4;
-  let seating = 0, height = 1, radius = .25, desiredAngle = Math.PI, blocked = false, turn = 0;
+  // The open edge and overview camera are on the positive Z side of the room.
+  let seating = 0, height = 1, radius = .25, desiredAngle = 0, blocked = false, turn = 0;
   let world = null, checkIn = 0, salute = 0, speed = 0, viewer = null, statusKey = "";
   function rebuild(value) {
     const previousHeight = height;
