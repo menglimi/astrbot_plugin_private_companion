@@ -61,23 +61,14 @@ MAX_TURN_DEADLINE_EXTENSION_SECONDS = 900
 # A batch must keep room for one further quiet window before its own deadline.
 DEADLINE_MARGIN_SECONDS = 1.0
 
-# V1 ``BusyReplyGateMixin._BUSY_ACTIVITY_PATTERN`` as literal keywords.
-DEFAULT_ACTIVITY_KEYWORDS = (
-    "上课", "课堂", "听课", "自习", "学习", "复习", "预习", "写作业", "做作业", "赶作业", "做题",
-    "考试", "测验", "开会", "会议", "工作", "办公", "值班", "实习", "训练", "排练", "实验", "赶稿",
-    "写稿", "编程", "写代码", "处理事情", "处理任务", "处理工作", "专注", "集中精神", "忙着", "忙碌",
-    "忙工作", "忙学习", "通勤", "赶路",
-)
-# V1 ``BusyReplyGateMixin._BUSY_ACTIVITY_EXCLUSION_PATTERN`` as literal keywords.
-DEFAULT_EXCLUDE_KEYWORDS = (
-    "睡觉", "睡眠", "午睡", "午休", "补觉", "休息", "发呆", "摸鱼", "放松", "吃饭", "用餐", "散步",
-    "刷视频", "看番", "打游戏", "玩游戏", "聊天", "自由时间", "准备睡", "洗漱", "刚醒", "起床",
-)
-# V1 ``BusyReplyGateMixin._BUSY_URGENT_PATTERN`` as literal keywords.
-DEFAULT_URGENT_KEYWORDS = (
-    "救命", "出事", "紧急", "急事", "报警", "医院", "受伤", "流血", "疼得", "不舒服", "呼吸困难",
-    "害怕", "崩溃", "自杀", "不想活", "马上回", "立刻回", "快回", "现在就回", "十万火急",
-)
+# Structured schedule ``interruptibility`` (``free | busy | do_not_disturb``) and
+# Laya ``TurnIntentBundle.wake_urgency`` + ``has_hard_crisis_signal()`` replace
+# the legacy 127-word hardcoded Chinese keyword defaults. Keyword fields remain
+# empty by default and act only as an optional operator override for legacy
+# untagged calendar records.
+DEFAULT_ACTIVITY_KEYWORDS: tuple[str, ...] = ()
+DEFAULT_EXCLUDE_KEYWORDS: tuple[str, ...] = ()
+DEFAULT_URGENT_KEYWORDS: tuple[str, ...] = ()
 # V1 bypassed the platform command shape and the "陪伴…" management shape.
 COMMAND_PREFIX_PATTERN = re.compile(r"^[!！/／]")
 MANAGEMENT_PATTERN = re.compile(
@@ -334,17 +325,34 @@ def _busy_interval(item, now, settings):
     detail = _single_line(raw_detail, 1024)
     presence = _single_line(item.get("presence"), 8)
     planning = item.get("planning") if type(item.get("planning")) is dict else {}
-    interruptibility = str(planning.get("interruptibility") or "").strip().lower()
+    raw_interruptibility = item.get("interruptibility")
+    if not raw_interruptibility:
+        raw_interruptibility = planning.get("interruptibility")
+    interruptibility = str(raw_interruptibility or "").strip().lower().replace("-", "_")
     if interruptibility == "free":
         return None
-    if interruptibility != "busy" and not is_busy_text(f"{title} {detail} {presence}", settings):
+    if interruptibility in ("busy", "do_not_disturb"):
+        label = " ".join(part for part in (title, presence) if part) or detail
+        reason = "schedule_do_not_disturb" if interruptibility == "do_not_disturb" else "schedule_interruptibility"
+        return matched_start + duration, _single_line(label, 220) or "role_plan", reason, interruptibility
+    if not is_busy_text(f"{title} {detail} {presence}", settings):
         return None
     label = " ".join(part for part in (title, presence) if part) or detail
-    return matched_start + duration, _single_line(label, 220) or "role_plan"
+    return matched_start + duration, _single_line(label, 220) or "role_plan", "schedule_keyword", ""
 
 
 def busy_items(items, *, now, settings):
     """Every accepted ``role_plan`` occurrence that covers ``now`` and reads as busy."""
+    now = normalize_utc(now, field="busy gate time")
+    result = []
+    for item in items:
+        found = _busy_interval(item, now, settings)
+        if found is not None:
+            result.append((found[0], found[1]))
+    return tuple(result)
+
+
+def _busy_item_records(items, *, now, settings):
     now = normalize_utc(now, field="busy gate time")
     result = []
     for item in items:
@@ -355,8 +363,10 @@ def busy_items(items, *, now, settings):
 
 
 def is_busy_text(text, settings=None):
-    """V1 excluded leisure first, then required one activity keyword (substring)."""
+    """Legacy compat matcher for untagged calendar records when operator configured keywords."""
     settings = settings or Settings.from_values(DEFAULTS)
+    if not settings.busy_activity_keywords:
+        return False
     compact = re.sub(r"\s+", "", str(text or ""))
     if not compact:
         return False
@@ -371,11 +381,14 @@ def busy_context(items, *, now, settings=None):
     if not settings.busy_reply_gate_enabled:
         return {"busy": False, "reason": "disabled", "until": None, "schedule": ""}
     now = normalize_utc(now, field="busy gate time")
-    matches = busy_items(items, now=now, settings=settings)
+    matches = _busy_item_records(items, now=now, settings=settings)
     if not matches:
         return {"busy": False, "reason": "schedule_not_busy", "until": None, "schedule": ""}
-    until, schedule = min(matches)
-    return {"busy": True, "reason": "schedule_keyword", "until": until, "schedule": schedule}
+    until, schedule, reason, interruptibility = min(matches, key=lambda row: (row[0], row[1]))
+    out = {"busy": True, "reason": reason, "until": until, "schedule": schedule}
+    if interruptibility:
+        out["interruptibility"] = interruptibility
+    return out
 
 
 def scope_busy_context(runtime, context, *, now, settings=None, items=None):

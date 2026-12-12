@@ -31,6 +31,7 @@ from companion_v2.conversation.humanized_expression import (
 )
 from companion_v2.conversation.text_processing import strip_internal_expression_protocol
 from companion_v2.conversation.voice_reply import strip_voice_markup
+from companion_v2.decision.turn_intent_bundle import coerce_turn_intent_bundle
 
 
 ENGINES = frozenset({"auto_jev", "llm", "rules_only"})
@@ -69,17 +70,17 @@ _SERVICE_CLOSER_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("请随时提问", re.compile(r"请随时(?:提问|告知|联系|发问)")),
     ("很高兴为您服务", re.compile(r"很高兴为您服务|祝您(?:生活|工作|今天)愉快")),
 )
-_PRACTICAL_TASK_RE = re.compile(
-    r"(?:为什么|为何|怎么(?:做|办|用|写|配|装|修|解|查|算|选|弄|排查|解决|实现|部署|转换|区分)|"
-    r"如何(?:做|用|写|配|装|修|解|查|算|选|排查|解决|实现|部署|理解)|"
-    r"区别是什么|有什么区别|对比一下|对比|原理|步骤|教程|指南|清单|攻略|方案|"
-    r"解释(?:一下|下)?|总结(?:一下|下)?|概括|归纳|提炼|翻译|改写|润色|校对|润饰|"
-    r"帮我(?:写|查|算|看|改|排|分析|整理|生成|设计|拟|列)|"
-    r"代码|报错|错误|异常|崩溃|故障|日志|堆栈|调试|配置|命令|脚本|接口|算法|公式|正则|"
-    r"python|javascript|typescript|java|rust|golang|sql|docker|git|nginx|linux|http|https|api|json|yaml|bug|error|traceback)",
-    re.IGNORECASE,
+# Pure syntax/structural practical detector (zero hardcoded Chinese NLP keyword lists).
+# Semantic posture classification is handled upstream by Laya ``TurnIntentBundle`` / JEV.
+_STRUCTURAL_PRACTICAL_RE = re.compile(
+    r"```|https?://|www\.|Traceback\s*\(most recent call last\)|"
+    r'File\s+"[^"]+",\s+line\s+\d+|'
+    r"\b[A-Za-z_][A-Za-z0-9_]*(?:Error|Exception)\s*:|"
+    r"(?:^|\s)--[a-z][a-z0-9-]{1,30}\b|"
+    r"\b[A-Z]{2,}(?:[0-9/_.-]+[A-Z0-9]+)?\b",
 )
 _URL_OR_CODE_RE = re.compile(r"```|https?://|www\.", re.IGNORECASE)
+_ASCII_TECH_TOKEN_RE = re.compile(r"\b[A-Za-z][A-Za-z0-9_.-]{2,}\b")
 _TRAILING_NON_CORE_CHARS = frozenset(" \t\r\n\"'”’」』）)】》>~～·•!！。.,，;；:：…—-")
 
 LLM_POSTURE_SYSTEM_PROMPT = (
@@ -188,14 +189,40 @@ def matched_service_closers(raw: str) -> tuple[str, ...]:
     return tuple(hits)
 
 
-def looks_like_practical_request(raw: str) -> bool:
-    """Fast 0ms heuristic recognizing practical, technical, or instructional prompts."""
+def _posture_from_turn_bundle(turn_intent_bundle) -> str | None:
+    """Map Laya ``TurnIntentBundle`` posture/tone heads to passive-cadence posture."""
+    bundle = coerce_turn_intent_bundle(turn_intent_bundle)
+    if bundle is None or not bundle.is_laya_bundle:
+        return None
+    if bundle.has_head("turn_posture"):
+        posture = str(bundle.turn_posture or "").strip().lower()
+        if posture == "serious":
+            return "practical_task"
+        if posture == "distressed":
+            return "emotional_comfort"
+        if posture in ("playful", "casual"):
+            return "casual_banter"
+    if bundle.has_head("turn_tone"):
+        tone = str(bundle.turn_tone or "").strip().lower()
+        if tone in ("sad", "anxious", "vulnerable", "distressed"):
+            return "emotional_comfort"
+    return None
+
+
+def looks_like_practical_request(raw: str, *, turn_intent_bundle=None) -> bool:
+    """Prefer Laya ``TurnIntentBundle`` posture; offline fallback uses pure syntax features."""
+    bundle_posture = _posture_from_turn_bundle(turn_intent_bundle)
+    if bundle_posture is not None:
+        return bundle_posture == "practical_task"
     text = visible_text(raw)
     if not text:
         return False
     if _URL_OR_CODE_RE.search(text):
         return True
-    return _PRACTICAL_TASK_RE.search(text) is not None
+    if _STRUCTURAL_PRACTICAL_RE.search(text) is not None:
+        return True
+    # Pure syntax offline heuristic: substantive question containing an ASCII identifier token.
+    return ends_with_question(text) and len(text) >= 6 and _ASCII_TECH_TOKEN_RE.search(text) is not None
 
 
 @dataclass(frozen=True)
@@ -276,6 +303,7 @@ def detect_passive_cadence_streaks(
     recent_user_turns=(),
     window: int = INSPECT_ASSISTANT_TURNS,
     reply_length_preference: str = DEFAULT_REPLY_LENGTH_PREFERENCE,
+    turn_intent_bundle=None,
 ) -> CadenceSignals:
     """Inspect the last 3-5 sent assistant turns in 0ms for monotony streaks."""
     length_spec = resolve_reply_length_policy(reply_length_preference).spec()
@@ -290,7 +318,7 @@ def detect_passive_cadence_streaks(
     ][-cap:]
     current_clean = visible_text(current_user_text)
     current_user_chars = visible_char_count(current_clean)
-    looks_practical = looks_like_practical_request(current_clean)
+    looks_practical = looks_like_practical_request(current_clean, turn_intent_bundle=turn_intent_bundle)
 
     if not assistant_clean:
         return CadenceSignals(

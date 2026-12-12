@@ -7,6 +7,12 @@ import re
 
 from companion_v2.conversation.foreground import PromptMaterial
 from companion_v2.conversation.messages import source_from_document
+from companion_v2.decision.prototype_router import (
+    DEFAULT_PROTOTYPE_THRESHOLD,
+    PrototypeRoute,
+    PrototypeRouterCache,
+    SemanticPrototypeRouter,
+)
 from companion_v2.execution.models import TaskContext, TaskError, digest, encode, require, stamp
 from companion_v2.foundation.refs import ScopeKind, SourceRef, VersionRef
 from companion_v2.model_gateway.models import ToolSpec
@@ -35,34 +41,96 @@ UNAVAILABLE_INSTRUCTION = (
     "对方问近期 AI 资讯，但本轮没有取得可验证来源；不用模型记忆冒充最新消息，不编标题、日期、媒体或链接，自然说明暂时缺少可靠材料，可问对方想换个方向或稍后再试。"
 )
 
-_NEWS_CUES = ("ai新闻", "ai资讯", "ai早报", "ai动态", "ai消息", "人工智能新闻", "人工智能资讯",
-              "人工智能早报", "大模型新闻", "大模型资讯", "模型动态")
-_CURRENT_CUES = ("最新", "最近", "近期", "今日", "今天", "这两天", "本周", "刚刚", "新发布", "有什么新", "latest", "recent", "today")
-_AI_TOPICS = ("ai", "人工智能", "大模型", "生成式", "openai", "gpt", "claude", "gemini",
-              "anthropic", "deepseek", "llm", "机器学习")
-_SOURCE_FOLLOWUP_CUES = ("来源", "出处", "原文", "链接", "网址", "哪里看", "哪看到", "哪儿看到",
-                         "在哪看", "从哪", "哪来的", "哪儿来", "网页发")
-_SHARED_NEWS_CUES = ("这条", "那条", "前面", "刚才", "你说", "你分享", "你发", "你刚", "提到",
-                    "之前", "上次", "earlier", "you shared", "you said")
+# Embedding Semantic Prototype routes replacing the legacy 49-word news/source
+# keyword tables (zero hardcoded NLP keyword lists; strict Fail-Open when
+# embeddings are unavailable).
+NEWS_PROTOTYPE_ROUTES: tuple[PrototypeRoute, ...] = (
+    PrototypeRoute(
+        name="ai_news_lookup",
+        threshold=DEFAULT_PROTOTYPE_THRESHOLD,
+        anchors=(
+            "最近人工智能和大模型领域有什么最新新闻、新模型发布或行业动态？",
+            "帮我看看今日的 AI 资讯早报，最近这几天有没有值得关注的新技术进展。",
+            "What is the latest AI news or recent LLM release announcement today?",
+        ),
+        description="User asks for recent AI / LLM industry news or new releases",
+    ),
+    PrototypeRoute(
+        name="shared_source_followup",
+        threshold=DEFAULT_PROTOTYPE_THRESHOLD,
+        anchors=(
+            "你刚才分享的那条新闻出处是什么，能把原文链接发给我看看吗？",
+            "前面你提到的那条资讯是在哪个网站看到的，有来源网址吗？",
+            "Where did you see that news article you shared earlier? Can you send the original link?",
+        ),
+        description="User asks for the original source or URL of a previously shared news item",
+    ),
+    PrototypeRoute(
+        name="ordinary_chat",
+        abstain_route=True,
+        anchors=(
+            "今晚打算吃什么呀，外面风好大记得多穿一点衣服。",
+            "刚下班好累，聊点轻松日常或者听听音乐放松一下吧。",
+            "Just chatting casually about daily life, hobbies, dinner, or feelings.",
+        ),
+        description="Ordinary everyday chat unrelated to live AI news or citation follow-ups",
+    ),
+)
+
+_DEFAULT_NEWS_ROUTER: SemanticPrototypeRouter | None = None
 
 
-def requests_news(text):
-    if not isinstance(text, str):
+def set_default_news_router(router: SemanticPrototypeRouter | None) -> None:
+    """Install (or clear) the active embedding-backed news query prototype router."""
+    global _DEFAULT_NEWS_ROUTER
+    _DEFAULT_NEWS_ROUTER = router
+
+
+def get_default_news_router() -> SemanticPrototypeRouter | None:
+    """Return the active embedding-backed news query prototype router, if built."""
+    return _DEFAULT_NEWS_ROUTER
+
+
+def classify_news_intent(
+    vector,
+    *,
+    router: SemanticPrototypeRouter | None = None,
+    threshold: float = DEFAULT_PROTOTYPE_THRESHOLD,
+) -> str | None:
+    """Route a query embedding against ``NEWS_PROTOTYPE_ROUTES`` in ``<0.3 ms`` (Fail-Open)."""
+    active = router if router is not None else _DEFAULT_NEWS_ROUTER
+    if active is None or not active.is_ready or vector is None:
+        return None
+    match = active.route_vector(vector, threshold=threshold)
+    if not match.matched:
+        return None
+    return match.route
+
+
+def requests_news(
+    text,
+    *,
+    vector=None,
+    router: SemanticPrototypeRouter | None = None,
+    threshold: float = DEFAULT_PROTOTYPE_THRESHOLD,
+) -> bool:
+    """Return True when the query vector matches the ``ai_news_lookup`` semantic prototype."""
+    if not isinstance(text, str) or not text.strip():
         return False
-    query = text.casefold()
-    return any(cue in query for cue in _NEWS_CUES) or (
-        any(cue in query for cue in _CURRENT_CUES) and any(topic in query for topic in _AI_TOPICS)
-    )
+    return classify_news_intent(vector, router=router, threshold=threshold) == "ai_news_lookup"
 
 
-def requests_shared_source(text):
-    query = text.casefold()
-    source_cue = (any(cue in query for cue in _SOURCE_FOLLOWUP_CUES)
-                  or re.search(r"\b(?:source|original|link)\b", query) is not None)
-    # A request for new current news with citations still uses the live lookup.
-    # Referring back to a share must never fetch a replacement for missing history.
-    current_lookup = requests_news(query) and any(cue in query for cue in _CURRENT_CUES)
-    return source_cue and (not current_lookup or any(cue in query for cue in _SHARED_NEWS_CUES))
+def requests_shared_source(
+    text,
+    *,
+    vector=None,
+    router: SemanticPrototypeRouter | None = None,
+    threshold: float = DEFAULT_PROTOTYPE_THRESHOLD,
+) -> bool:
+    """Return True when the query vector matches the ``shared_source_followup`` prototype."""
+    if not isinstance(text, str) or not text.strip():
+        return False
+    return classify_news_intent(vector, router=router, threshold=threshold) == "shared_source_followup"
 
 
 def _terms(text):
@@ -83,12 +151,53 @@ class ConversationNewsContext:
         self.sources = app.proactive.sources
         self.references = {}
         self.requested = {}
+        self._news_routers = PrototypeRouterCache()
         self.guard = bind(self.runtime, OWNER, self._validate_source)
 
     def close(self):
         self.guard.close()
+        self._news_routers.clear()
         self.references.clear()
         self.requested.clear()
+
+    async def _resolve_semantic_route(self, context, query: str) -> str | None:
+        """Classify ``query`` via ``SemanticPrototypeRouter`` reusing shared EmbeddingGateway."""
+        if not isinstance(query, str) or not query.strip():
+            return None
+        semantic = getattr(getattr(self.app, "tools", None), "semantic", None)
+        gateway = getattr(semantic, "gateway", None)
+        store = getattr(semantic, "store", None)
+        if gateway is None or store is None:
+            return None
+        try:
+            cfg = store.settings()
+            if not cfg.get("enabled", True):
+                return None
+            provider_id = cfg.get("embedding_provider", "")
+            model_id = gateway.port.binding(provider_id, "embedding")
+            if not model_id:
+                return None
+
+            async def embed_anchors(texts):
+                binding, vectors = await gateway.embed("news-query-prototypes", texts, provider_id)
+                if binding != model_id:
+                    raise TaskError("embedding_provider_changed", "news prototype embedding provider changed")
+                return vectors
+
+            router = await self._news_routers.get_or_build(
+                model_id=model_id,
+                routes=NEWS_PROTOTYPE_ROUTES,
+                embed_fn=embed_anchors,
+                min_margin=0.02,
+            )
+            if not router.is_ready:
+                return None
+            binding, (qvec,) = await gateway.embed(context.key, [query[:2000]], provider_id)
+            if binding != model_id or len(qvec) != router.dims:
+                return None
+            return classify_news_intent(qvec, router=router)
+        except Exception:
+            return None
 
     def _latest_input(self, run, at):
         rows = self.runtime.read_all(
@@ -165,8 +274,11 @@ class ConversationNewsContext:
             raise TaskError("conversation_news_changed", "the original lookup result changed")
         return result
 
-    async def _prepare_lookup(self, context, task_id, query, at, *, explicit=False):
-        if (not (explicit or requests_news(query)) or context.scope.kind not in (ScopeKind.PRIVATE, ScopeKind.GROUP)
+    async def _prepare_lookup(self, context, task_id, query, at, *, explicit=False, semantic_route=None):
+        is_news = explicit or semantic_route == "ai_news_lookup"
+        if not is_news and semantic_route is None:
+            is_news = (await self._resolve_semantic_route(context, query)) == "ai_news_lookup"
+        if (not is_news or context.scope.kind not in (ScopeKind.PRIVATE, ScopeKind.GROUP)
                 or self.app.contact_schedule is None):
             return False
         self.requested[task_id] = "requested"
@@ -246,10 +358,11 @@ class ConversationNewsContext:
 
     async def prepare_turn(self, run, at):
         query = self._latest_input(run, at)
+        route = await self._resolve_semantic_route(run.task.spec.context, query)
         # The per-window list is read only on a source follow-up. Ordinary
         # conversation history remains just the text actually sent.
         if (run.task.spec.context.scope.kind is ScopeKind.PRIVATE
-                and requests_shared_source(query)):
+                and route == "shared_source_followup"):
             snapshot = self.app.proactive.inspirations.capture(run.task.spec.context, at)
             self.app.proactive.inspirations.read(snapshot, run.task.spec.context, at)
             # Persist references with this reply, so delivery and inherited
@@ -268,10 +381,12 @@ class ConversationNewsContext:
                     connection.execute("UPDATE conversation_batches SET contributions_json = ? WHERE batch_id = ?",
                                        (encode(saved), row["batch_id"]))
             return True
-        if not requests_news(query):
+        if route != "ai_news_lookup":
             return False
         try:
-            return await self.prepare(run, query, at)
+            return await self._prepare_lookup(
+                run.task.spec.context, run.task.task_id, query, at, semantic_route=route,
+            )
         finally:
             if len(self.requested) > 1024:
                 for old_task in tuple(self.requested)[:512]:
