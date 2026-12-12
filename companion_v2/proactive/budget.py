@@ -292,6 +292,98 @@ class ContactBudget:
                 "deliveries": self.delivery_usage(context, preferences, at),
                 "model": self.model_usage(context, preferences, at)}
 
+    def _group_delivery_counts(self, contexts, preferences, at, *, exclude_contact_id=""):
+        """Group-wide daily delivery quota across all linked member origin_keys (deduplicated by contact_id)."""
+        origin_keys = sorted({ctx.key for ctx in contexts if getattr(ctx, "key", None)})
+        if not origin_keys:
+            return 0, 0, 0
+        if len(origin_keys) == 1:
+            return self._session_delivery_counts(contexts[0], preferences, at, exclude_contact_id=exclude_contact_id)
+        timezone_name = preferences.values["quiet_timezone"]
+        now_utc = normalize_utc(at, field="contact budget time")
+        cutoff = stamp(local_day_start(now_utc, timezone_name))
+        unresolved_cutoff = stamp(now_utc - UNRESOLVED_LOOKBACK)
+        earliest = min(cutoff, unresolved_cutoff)
+        marks = ",".join("?" for _ in origin_keys)
+        direct = self.runtime.read_one(
+            f"""SELECT
+                COUNT(DISTINCT CASE
+                    WHEN (d.state = 'pending' AND c.created_at >= ?)
+                      OR (d.state IN ('dispatched', 'accepted', 'unknown')
+                          AND COALESCE(d.dispatched_at, c.created_at) >= ?)
+                      OR (d.state = 'delivered' AND d.delivered_at >= ?)
+                    THEN c.contact_id END) AS occupied,
+                COUNT(DISTINCT CASE
+                    WHEN d.state = 'delivered' AND d.delivered_at >= ?
+                    THEN c.contact_id END) AS delivered,
+                COUNT(DISTINCT CASE
+                    WHEN (d.state = 'pending' AND c.created_at >= ?)
+                      OR (d.state IN ('dispatched', 'accepted', 'unknown')
+                          AND COALESCE(d.dispatched_at, c.created_at) >= ?)
+                    THEN c.contact_id END) AS unresolved
+            FROM proactive_contacts c
+            JOIN background_deliveries d ON json_extract(d.request_json, '$.source_ref') = c.contact_id
+            WHERE c.origin_key IN ({marks}) AND d.owner = 'proactive.contact' AND c.contact_id != ?
+                AND COALESCE(json_extract(c.record_json, '$.administrator_test'), 0) = 0
+                AND (c.created_at >= ? OR d.delivered_at >= ? OR d.dispatched_at >= ?)""",
+            (
+                cutoff, unresolved_cutoff, cutoff,
+                cutoff,
+                cutoff, unresolved_cutoff,
+                *origin_keys, exclude_contact_id,
+                earliest, cutoff, unresolved_cutoff,
+            ),
+        )
+        # Also include any routed delivery whose source_key was outside this key list
+        # (e.g. a sibling that was temporarily unresolvable) without double-counting
+        # deliveries whose source_key is already in origin_keys.
+        routed = self.runtime.read_one(
+            f"""SELECT
+                COUNT(DISTINCT CASE
+                    WHEN (json_extract(value, '$.state') IN ('dispatching', 'accepted', 'unknown')
+                          AND json_extract(value, '$.at') >= ?)
+                      OR (json_extract(value, '$.state') = 'delivered'
+                          AND json_extract(value, '$.at') >= ?)
+                    THEN json_extract(value, '$.logical_key') END) AS occupied,
+                COUNT(DISTINCT CASE
+                    WHEN json_extract(value, '$.state') = 'delivered'
+                         AND json_extract(value, '$.at') >= ?
+                    THEN json_extract(value, '$.logical_key') END) AS delivered,
+                COUNT(DISTINCT CASE
+                    WHEN json_extract(value, '$.state') IN ('dispatching', 'accepted', 'unknown')
+                         AND json_extract(value, '$.at') >= ?
+                    THEN json_extract(value, '$.logical_key') END) AS unresolved
+            FROM runtime_metadata
+            WHERE key >= 'account-link-delivery:' AND key < 'account-link-delivery;'
+                AND json_valid(value)
+                AND json_extract(value, '$.target_key') IN ({marks})
+                AND json_extract(value, '$.source_key') NOT IN ({marks})
+                AND json_extract(value, '$.at') >= ?
+                AND json_extract(value, '$.logical_key') != ?
+                AND NOT EXISTS (SELECT 1 FROM proactive_contacts c
+                    WHERE c.contact_id = json_extract(runtime_metadata.value, '$.logical_key')
+                    AND COALESCE(json_extract(c.record_json, '$.administrator_test'), 0) = 1)""",
+            (
+                unresolved_cutoff, cutoff,
+                cutoff,
+                unresolved_cutoff,
+                *origin_keys, *origin_keys, earliest, exclude_contact_id,
+            ),
+        )
+        return (
+            int(direct["occupied"] or 0) + int(routed["occupied"] or 0),
+            int(direct["delivered"] or 0) + int(routed["delivered"] or 0),
+            int(direct["unresolved"] or 0) + int(routed["unresolved"] or 0),
+        )
+
+    def group_contacts(self, contexts, preferences, at, *, exclude_contact_id=""):
+        """Enforce the daily contact delivery allowance across an entire linked account group."""
+        occupied, _, _ = self._group_delivery_counts(
+            tuple(contexts), preferences, at, exclude_contact_id=exclude_contact_id,
+        )
+        if occupied >= preferences.values["max_contacts_24h"]:
+            raise TaskError("contact_delivery_budget", "contact delivery allowance is exhausted")
+
     def contacts(self, context, preferences, at, *, exclude_contact_id=""):
         # Pending drafts reserve a place. Unresolved wire effects reserve a
         # place only within UNRESOLVED_LOOKBACK so historical stuck unknowns

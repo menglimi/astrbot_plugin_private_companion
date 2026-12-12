@@ -116,6 +116,7 @@ from .astrbot_host.core_reply_forwards import (
 from .astrbot_host.core_reply_native_send import inject_core_reply_send_tool
 from .astrbot_host.core_reply_perception import (
     inject_core_reply_perception_context, inject_core_reply_perception_policy,
+    schedule_post_turn_proactive_persist, sync_proactive_history_before_turn,
 )
 from .astrbot_host.relationship_authority_bridge import attach_v2_relationship_authority_async
 from .astrbot_host.native_extensions.host_events import (
@@ -3632,6 +3633,21 @@ class PrivateCompanionV2StagingPlugin(Star):
             elif channel == "private":
                 # A turn running concurrently behind an active turn should not keep a fold window open.
                 self._finish_private_followup_event(event, reason="concurrent_turn")
+            if (application is not None
+                    and not guard_outcome.get("had_active_turn")
+                    and event_will_enter_astrbot_llm(event)):
+                try:
+                    await sync_proactive_history_before_turn(
+                        event,
+                        prepared,
+                        native_context=getattr(self.staging, "context", None),
+                        application=application,
+                    )
+                except Exception as error:
+                    logger.debug(
+                        "[CompanionV2] 轮前主动消息历史预同步跳过 event_ref=%s error_type=%s",
+                        event_ref, type(error).__name__,
+                    )
         except asyncio.CancelledError:
             reason = "soft_barge_in" if is_soft_barge_in_aborted(event) else "prepare_cancelled"
             self._cleanup_captured_core_followup(
@@ -4464,6 +4480,11 @@ class PrivateCompanionV2StagingPlugin(Star):
         followup_guard = getattr(self, "_core_followup_guard", None)
         if followup_guard is not None:
             followup_guard.finish_turn(event)
+        schedule_post_turn_proactive_persist(
+            event,
+            native_context=getattr(self.staging, "context", None),
+            application=getattr(getattr(self.staging, "session", None), "application", None),
+        )
         self._watch_empty_core_reply(event, state, prepared, response)
 
     def _watch_empty_core_reply(self, event, state, prepared, response):
@@ -4672,6 +4693,11 @@ class PrivateCompanionV2StagingPlugin(Star):
         self._finish_private_turn_lifecycle(event)
         restore_core_voice_authoring(event)
         await close_core_reply_turn(event)
+        schedule_post_turn_proactive_persist(
+            event,
+            native_context=getattr(self.staging, "context", None),
+            application=getattr(getattr(self.staging, "session", None), "application", None),
+        )
         state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
         if isinstance(state, dict):
             getter = getattr(event, "get_result", None)

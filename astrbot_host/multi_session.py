@@ -734,10 +734,16 @@ class MultiHostSession:
         self.application = self.host.application
         self.application.group_roster = self.group_roster
         self.application.host_context = native_context
-        from .external_memory import background_external_memory_reader
+        from .external_memory import (
+            background_external_memory_reader,
+            resolve_default_persona_id,
+            resolve_linked_memory_scope_checked,
+            resolve_linked_memory_scope_for_application,
+        )
         self.application.proactive.attach_external_memory(
             background_external_memory_reader(native_context, self.application)
         )
+        self.application.proactive.attach_application(self.application)
         from .core_reply_perception import eager_append_background_delivery_to_conversation
         self.application.on_background_delivery_confirmed = (
             lambda delivery: eager_append_background_delivery_to_conversation(
@@ -751,10 +757,48 @@ class MultiHostSession:
         self.application.agenda_background.bind_connection_gate(connection_guard.available)
         self.application.outbound.bind_connection_gate(connection_guard.available)
         from companion_v2.relationships.account_link_context import persona_for
-        self.application.private_account_link_persona = lambda member: persona_for(self.settings, member)
+        self._resolve_default_persona = lambda member: resolve_default_persona_id(
+            native_context, member, umo=self._linked_member_umo(member),
+        )
+        self.application.private_account_link_default_persona = self._resolve_default_persona
+        self.application.private_account_link_persona = lambda member: persona_for(
+            self.settings, member, resolve_default_persona=self._resolve_default_persona,
+        )
         self.application.private_account_link_resolve = self._linked_private_context
+        self.application.private_account_link_active_binding = self._linked_active_binding
         self.application.private_account_link_memory_identity = self._linked_memory_identity
-        self.application.runtime.private_account_link_persona = lambda member: self.application.private_account_link_persona(member)
+        self.application.runtime.private_account_link_persona = (
+            lambda member: self.application.private_account_link_persona(member)
+        )
+        self.application.runtime.private_account_link_resolve = self._linked_private_context
+        from companion_v2.proactive.linked_group import LinkedProactiveCoordinator
+        linked_coordinator = LinkedProactiveCoordinator(
+            self.runtime,
+            resolve_context=self._linked_private_context,
+            check_persona=self.application.private_account_link_persona,
+            account_available=connection_guard.available,
+        )
+        self.application.contact_schedule.bind_linked_coordinator(linked_coordinator)
+        self.application.proactive.bind_linked_coordinator(linked_coordinator)
+        from companion_v2.adapters.astrbot.memory_providers import memory_provider_registry
+        registry = memory_provider_registry(native_context)
+        if registry is not None and callable(getattr(registry, "bind_linked_scope_resolver", None)):
+            registry.bind_linked_scope_resolver(
+                lambda session_id, *, purpose="recall", account_id="", role_id="": resolve_linked_memory_scope_for_application(
+                    self.application,
+                    session_id,
+                    purpose=purpose,
+                    account_id=account_id,
+                    role_id=role_id,
+                ),
+                checked_resolver=lambda session_id, *, purpose="recall", account_id="", role_id="": resolve_linked_memory_scope_checked(
+                    self.application,
+                    session_id,
+                    purpose=purpose,
+                    account_id=account_id,
+                    role_id=role_id,
+                ),
+            )
         from companion_v2.relationships.account_link_delivery import PrivateAccountDelivery
         self.application.outbound.private_account_router = PrivateAccountDelivery(
             self.application, self._linked_private_context, available=self._linked_private_available)
@@ -2836,6 +2880,136 @@ class MultiHostSession:
         if member_for(context) != member:
             raise TaskError("account_link_route_changed", "current identity no longer matches the associated account")
         return context
+
+    def _linked_member_umo(self, member):
+        """Resolve the host-confirmed conversation UMO for one linked private member."""
+        if not isinstance(member, Mapping):
+            return None
+        explicit_sid = member.get("session_id")
+        if isinstance(explicit_sid, str) and ":FriendMessage:" in explicit_sid.strip():
+            return explicit_sid.strip()
+        platform = str(member.get("platform") or "").strip()
+        account_id = str(member.get("account_id") or "").strip()
+        native_account_id = str(member.get("native_account_id") or "").strip()
+        bot_id = str(member.get("bot_id") or "").strip()
+        if not platform or not account_id or not native_account_id:
+            return None
+        target = self.settings.private_target(platform, account_id, native_account_id)
+        if target is not None and (not bot_id or target.bot_id == bot_id):
+            active = self.authority.read("host.multi.active:" + target.target_id)
+            if isinstance(active, dict):
+                try:
+                    scope = ScopeRef.restore(active)
+                except Exception:
+                    scope = None
+                if (
+                    scope is not None
+                    and scope.kind is ScopeKind.PRIVATE
+                    and scope.platform == platform
+                    and scope.account_id == account_id
+                    and scope.native_scope_id == native_account_id
+                    and scope.session_id
+                ):
+                    return f"{scope.platform}:FriendMessage:{scope.session_id}"
+            role_id = str(member.get("role_id") or "").strip()
+            if role_id:
+                try:
+                    context = self.authority.context(target.target_id, role_id)
+                    if context.scope.kind is ScopeKind.PRIVATE and context.scope.session_id:
+                        return f"{context.scope.platform}:FriendMessage:{context.scope.session_id}"
+                except Exception:
+                    pass
+        account = self.bridge.accounts.get((platform, account_id))
+        if account is not None:
+            try:
+                session_id = self.bridge.private_session_id(account, native_account_id)
+                if session_id:
+                    return f"{platform}:FriendMessage:{session_id}"
+            except Exception:
+                return None
+        return f"{platform}:FriendMessage:{native_account_id}"
+
+    def _linked_active_binding(self, member):
+        """Return the host-verified active session, live account instance, and current role."""
+        target = self.settings.private_target(member["platform"], member["account_id"], member["native_account_id"])
+        if target is None or target.bot_id != member["bot_id"] or target.account_id != member["account_id"]:
+            return None
+        active = self.authority.read("host.multi.active:" + target.target_id)
+        if not isinstance(active, dict):
+            return None
+        try:
+            scope = ScopeRef.restore(active)
+        except Exception:
+            return None
+        if (
+            scope.kind is not ScopeKind.PRIVATE
+            or scope.installation_id != self.runtime.installation_id
+            or scope.platform != member["platform"]
+            or scope.account_id != member["account_id"]
+            or scope.bot_id != member["bot_id"]
+            or scope.native_scope_id != member["native_account_id"]
+            or not scope.session_id
+            or not scope.conversation_id
+        ):
+            return None
+        confirmed_sid = f"{scope.platform}:FriendMessage:{scope.session_id}"
+        try:
+            account = self.bridge.account(scope)
+            self.bridge.platform(scope)
+            conn_lease = self.bridge.connections.acquire(account)
+        except TaskError:
+            return {"ok": False, "reason": "account_instance_unavailable", "session_id": confirmed_sid}
+        except Exception:
+            return {"ok": False, "reason": "account_instance_unavailable", "session_id": confirmed_sid}
+
+        resolution = self.authority.personas.resolve(scope, observed_at=self.now())
+        if resolution.failure is not None:
+            return None
+        binding = resolution.unwrap().binding
+        role_id = self.settings.canonical_role_id(binding.role.subject_id)
+        try:
+            context = self.authority.context(target.target_id, role_id)
+        except Exception:
+            return None
+        if (
+            context.scope != scope
+            or context.role_binding.role != binding.role
+            or context.role_binding.revision != binding.revision
+        ):
+            return {"ok": False, "reason": "persona_switched", "session_id": confirmed_sid}
+
+        gate = getattr(self.application, "private_access_gate", None)
+        if gate is not None and callable(getattr(gate, "denied", None)):
+            try:
+                if gate.denied(context, at=self.now()):
+                    return {"ok": False, "reason": "access_denied", "session_id": confirmed_sid}
+            except Exception:
+                return {"ok": False, "reason": "access_denied", "session_id": confirmed_sid}
+
+        try:
+            mem_identity = self._linked_memory_identity(context)
+        except Exception:
+            return {"ok": False, "reason": "account_instance_unavailable", "session_id": confirmed_sid}
+        owner_bot_id = str(mem_identity.get("owner_bot_id") or "").strip() if isinstance(mem_identity, Mapping) else ""
+        if not owner_bot_id or owner_bot_id == "self":
+            return {"ok": False, "reason": "account_instance_unavailable", "session_id": confirmed_sid}
+
+        return {
+            "ok": True,
+            "session_id": confirmed_sid,
+            "platform": scope.platform,
+            "account_id": scope.account_id,
+            "bot_id": scope.bot_id,
+            "owner_bot_id": owner_bot_id,
+            "platform_name": str(mem_identity.get("platform_name") or ""),
+            "native_account_id": scope.native_scope_id,
+            "role_id": role_id,
+            "role_binding_revision": binding.revision,
+            "scope_key": scope.key,
+            "conversation_id": scope.conversation_id,
+            "target_id": target.target_id,
+            "connection_generation": conn_lease.generation,
+        }
 
     def _linked_memory_identity(self, context):
         # Resolve the live adapter, including its account-qualified session check.

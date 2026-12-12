@@ -439,6 +439,26 @@ class UnifiedCompanionExtensionAPI:
                 read_group_roster=self._read_group_roster_bridge,
                 read_group_person_clues=self._read_group_person_clues_bridge,
             )
+            from .external_memory import (
+                resolve_linked_memory_scope_for_session,
+                resolve_linked_memory_scope_for_session_checked,
+            )
+            self._memory_providers.bind_linked_scope_resolver(
+                lambda session_id, *, purpose="recall", account_id="", role_id="": resolve_linked_memory_scope_for_session(
+                    self.controller,
+                    session_id,
+                    purpose=purpose,
+                    account_id=account_id,
+                    role_id=role_id,
+                ),
+                checked_resolver=lambda session_id, *, purpose="recall", account_id="", role_id="": resolve_linked_memory_scope_for_session_checked(
+                    self.controller,
+                    session_id,
+                    purpose=purpose,
+                    account_id=account_id,
+                    role_id=role_id,
+                ),
+            )
         bus_host = getattr(self.controller, "context", None)
         if bus_host is None:
             bus_host = self.controller
@@ -1119,6 +1139,50 @@ class UnifiedCompanionExtensionAPI:
 
     def list_memory_providers(self):
         return self._memory_providers.snapshot()
+
+    def acquire_linked_memory_scope(
+        self,
+        session_id: str,
+        *,
+        purpose: str = "recall",
+        caller_provider_id: str = "",
+        registration_id: str = "",
+        account_id: str = "",
+        role_id: str = "",
+    ):
+        """Pull-based pure-dict revocable linked memory scope lease (<=30s TTL) for registered memory providers."""
+        if getattr(self.controller, "_terminated", False):
+            return None
+        return self._memory_providers.acquire_linked_memory_scope(
+            session_id,
+            purpose=purpose,
+            caller_provider_id=caller_provider_id,
+            registration_id=registration_id,
+            account_id=account_id,
+            role_id=role_id,
+        )
+
+    def validate_linked_memory_scope(
+        self,
+        lease_id: str,
+        *,
+        caller_provider_id: str = "",
+        registration_id: str = "",
+        session_id: str = "",
+        account_id: str = "",
+        role_id: str = "",
+    ):
+        """Re-verify an issued linked memory scope lease against live caller & host authorization."""
+        if getattr(self.controller, "_terminated", False):
+            return None
+        return self._memory_providers.validate_linked_memory_scope(
+            lease_id,
+            caller_provider_id=caller_provider_id,
+            registration_id=registration_id,
+            session_id=session_id,
+            account_id=account_id,
+            role_id=role_id,
+        )
 
     def close_memory_providers(self):
         # A stale facade may shut down after a replacement registry is installed.

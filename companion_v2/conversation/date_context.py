@@ -155,8 +155,15 @@ ALMANAC_INSTRUCTION = (
 )
 
 
-def project_interaction_gap(at: datetime, previous_at: datetime | str | None,
-                            timezone_name: str = "Asia/Shanghai") -> dict[str, object] | None:
+def project_interaction_gap(
+    at: datetime,
+    previous_at: datetime | str | None,
+    timezone_name: str = "Asia/Shanghai",
+    *,
+    awaiting_proactive_reply: bool = False,
+    intervening_messages: int | None = None,
+    thread_state: str | None = None,
+) -> dict[str, object] | None:
     """Classify the elapsed gap since the previous turn in this conversation window."""
     if previous_at is None:
         return None
@@ -188,11 +195,16 @@ def project_interaction_gap(at: datetime, previous_at: datetime | str | None,
         band = "same_day_pause"
     else:
         band = "in_flow"
-    return {
+    result: dict[str, object] = {
         "band": band,
         "elapsed_minutes": elapsed_minutes,
         "days_apart": max(0, day_diff),
     }
+    if awaiting_proactive_reply or thread_state is not None:
+        result["thread_state"] = thread_state or "awaiting_reply_to_proactive"
+        result["last_proactive_sent_local"] = local_prev.strftime("%Y-%m-%d %H:%M")
+        result["intervening_messages"] = 0 if intervening_messages is None else max(0, int(intervening_messages))
+    return result
 
 
 def _format_lunar(year: object, month: object, lunar_day: object, leap: object = False) -> str | None:

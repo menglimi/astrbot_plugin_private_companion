@@ -336,6 +336,7 @@ EXTERNAL_MEMORY_TIMEOUT_SECONDS = 8.0
 EXTERNAL_MEMORY_LIMIT = 8
 EXTERNAL_MEMORY_MAX_CHARS = 2400
 EXTERNAL_MEMORY_QUERY_MAX_CHARS = 360
+LINKED_ACCOUNT_CONTEXT_MAX_CHARS = 2000
 _EXTERNAL_MEMORY_ITEM_FIELDS = (
     "id", "content", "occurred_at", "source",
     "source_session_id", "source_user_id", "source_bot_id", "source_original_bot_id",
@@ -473,6 +474,8 @@ class ProactiveContacts:
         # message the user may be waiting for.
         self.memory_context = None
         self.external_memory_reader = None
+        self._application = None
+        self._linked_coordinator = None
         self.role_state = self.life_context = self.calendar = None
         self.expression_context = self.expression_review = None
         self.foreground_prefix_cache = None
@@ -538,6 +541,36 @@ class ProactiveContacts:
     def is_soul_profile_enabled(self, context) -> bool:
         """Return True ONLY when ``role.soul.profile_enabled`` is explicitly enabled (default False)."""
         return read_soul_profile_enabled(self.configuration, context)
+
+    def attach_application(self, application):
+        """Bind optional host application reference for linked-account context reads."""
+        self._application = application
+
+    def bind_linked_coordinator(self, coordinator):
+        """Bind optional LinkedProactiveCoordinator for group-wide admission/compose gates."""
+        self._linked_coordinator = coordinator
+
+    def _linked_coordinator_instance(self):
+        coordinator = getattr(self, "_linked_coordinator", None)
+        if coordinator is not None:
+            return coordinator
+        schedule = getattr(self, "schedule", None)
+        if schedule is not None and callable(getattr(schedule, "_linked_coordinator_instance", None)):
+            return schedule._linked_coordinator_instance()
+        from .linked_group import LinkedProactiveCoordinator
+        return LinkedProactiveCoordinator(self.runtime)
+
+    def _linked_group_contexts(self, context):
+        coordinator = self._linked_coordinator_instance()
+        group = coordinator.active_group(context)
+        if group is None:
+            return None, None, (context,)
+        known = ()
+        schedule = getattr(self, "schedule", None)
+        if schedule is not None and callable(getattr(schedule, "_known_linked_contexts", None)):
+            known = schedule._known_linked_contexts()
+        resolved = coordinator.resolve_member_contexts(context, group, known_contexts=known)
+        return coordinator, group, tuple(ctx for _, ctx in resolved) or (context,)
 
     @staticmethod
     def _cache_sharing_eligible(preferences, *, purpose: str, administrator_test: bool, is_official_alert: bool) -> bool:
@@ -680,17 +713,54 @@ class ProactiveContacts:
             ),
         )
 
+    def _linked_account_context_materials(self, context, at, *, max_chars=LINKED_ACCOUNT_CONTEXT_MAX_CHARS):
+        """Read bounded cross-account recent context (observations + proactive deliveries), fail-open."""
+        if context is None or getattr(getattr(context, "scope", None), "kind", None) is not ScopeKind.PRIVATE:
+            return ()
+        app_ref = self._application
+        if app_ref is None:
+            persona_fn = getattr(self.runtime, "private_account_link_persona", None)
+            if not callable(persona_fn):
+                return ()
+            from types import SimpleNamespace
+            app_ref = SimpleNamespace(
+                runtime=self.runtime,
+                tasks=self.tasks,
+                private_account_link_persona=persona_fn,
+                outbound=getattr(self, "delivery", None),
+                background_history=getattr(getattr(self, "history", None), "background", None),
+            )
+        try:
+            from companion_v2.relationships.account_link_context import linked_context
+            text = linked_context(app_ref, context, at=at, max_chars=max_chars)
+        except Exception as error:
+            logger.warning("V2 proactive linked-account context unavailable: %s", type(error).__name__)
+            return ()
+        if not isinstance(text, str) or not text.strip():
+            return ()
+        return (
+            ContextContribution(
+                "linked-account-context:" + digest([context.key, text]),
+                GROUP,
+                "linked_account_context",
+                ContributionState.READY,
+                text,
+            ),
+        )
+
     async def _all_memory_materials(self, context, records, *, session_key, deadline_at,
                                     local_fields, purpose, thought_summary, dialogue):
-        """Combine internal V2 memory and read-only external memory outside any DB transaction."""
+        """Combine internal V2 memory, bounded linked-account context, and external memory outside any DB transaction."""
         internal = self._internal_memory_materials(
             context, records, session_key=session_key, deadline_at=deadline_at,
         )
+        at = self.tasks.now() if self.tasks is not None else deadline_at
+        linked = self._linked_account_context_materials(context, at)
         if self.external_memory_reader is None:
-            return internal
+            return tuple(internal) + tuple(linked)
         query = _proactive_memory_query(local_fields, purpose, thought_summary, records, dialogue)
         external = await self._external_memory_materials(context, query=query)
-        return tuple(internal) + tuple(external)
+        return tuple(internal) + tuple(linked) + tuple(external)
 
     def _capture_expression(self, context, at):
         if self.expression_context is None:
@@ -1163,7 +1233,11 @@ class ProactiveContacts:
         if token is not None and preferences.snapshot.resolution_token != token:
             raise TaskError("contact_preferences_changed", "prepared contact belongs to earlier preferences")
         if not administrator_test and not explicit_reminder:
-            self.budget.contacts(context, preferences, at, exclude_contact_id=contact_id)
+            _coord, linked_group, group_contexts = self._linked_group_contexts(context)
+            if linked_group is not None:
+                self.budget.group_contacts(group_contexts, preferences, at, exclude_contact_id=contact_id)
+            else:
+                self.budget.contacts(context, preferences, at, exclude_contact_id=contact_id)
         return preferences
 
     @staticmethod
@@ -1666,20 +1740,45 @@ class ProactiveContacts:
                                     kill_reason = preferences.kill_switch_reason()
                                     if kill_reason:
                                         raise TaskError(kill_reason, "proactive contact is disabled")
-                                self.budget.contacts(context, preferences, at)
-                                if automatic_origin is not None:
-                                    if self.has_inflight_contact(context, at, exclude_task_id=task_id):
-                                        raise TaskError("contact_in_flight",
-                                                        "another proactive contact is still in flight for this window")
-                                    if not is_cooldown_exempt_origin(automatic_origin):
-                                        cooldown = cross_trigger_cooldown(preferences, automatic_origin)
-                                        if self.recent_contact_cooldown_blocking(
-                                            context, at, cooldown, exclude_task_id=task_id,
+                                coordinator, linked_group, group_contexts = self._linked_group_contexts(context)
+                                if linked_group is not None:
+                                    self.budget.group_contacts(group_contexts, preferences, at)
+                                    if automatic_origin is not None:
+                                        if coordinator.group_has_inflight_contact(
+                                            group_contexts, at=at, contacts=self, exclude_task_id=task_id,
                                         ):
                                             raise TaskError(
-                                                "contact_recent_cooldown",
-                                                "another proactive contact ran within the mutual cooldown window",
+                                                "contact_in_flight",
+                                                "another proactive contact is still in flight for this linked group",
                                             )
+                                        if not is_cooldown_exempt_origin(automatic_origin):
+                                            cooldown = cross_trigger_cooldown(preferences, automatic_origin)
+                                            if coordinator.group_recent_attempt_blocking(
+                                                group_contexts,
+                                                at=at,
+                                                cooldown=cooldown,
+                                                check_fn=self.recent_contact_cooldown_blocking,
+                                                exclude_task_id=task_id,
+                                            ):
+                                                raise TaskError(
+                                                    "contact_recent_cooldown",
+                                                    "another proactive contact ran within the linked group cooldown window",
+                                                )
+                                else:
+                                    self.budget.contacts(context, preferences, at)
+                                    if automatic_origin is not None:
+                                        if self.has_inflight_contact(context, at, exclude_task_id=task_id):
+                                            raise TaskError("contact_in_flight",
+                                                            "another proactive contact is still in flight for this window")
+                                        if not is_cooldown_exempt_origin(automatic_origin):
+                                            cooldown = cross_trigger_cooldown(preferences, automatic_origin)
+                                            if self.recent_contact_cooldown_blocking(
+                                                context, at, cooldown, exclude_task_id=task_id,
+                                            ):
+                                                raise TaskError(
+                                                    "contact_recent_cooldown",
+                                                    "another proactive contact ran within the mutual cooldown window",
+                                                )
                             if automatic_origin is not None and automatic_origin.get("role_hash") != digest(role_instruction):
                                 raise TaskError("contact_persona_changed", "automatic contact must keep its original role instruction")
                             history_verified_at_epoch = False
@@ -2407,7 +2506,13 @@ class ProactiveContacts:
         reminder_marker = reminder_voice_marker(job.automatic_origin)
         from companion_v2.conversation.native_turns import foreground_busy
         if reminder_marker is None or reminder_marker["kind"] != "reminder_due":
-            if foreground_busy(self.runtime, job.context, at=at):
+            coordinator, linked_group, group_contexts = self._linked_group_contexts(job.context)
+            busy = (
+                coordinator.group_foreground_busy(group_contexts, at=at)
+                if linked_group is not None
+                else foreground_busy(self.runtime, job.context, at=at)
+            )
+            if busy:
                 self._note_foreground_busy(job.context, at=at)
                 return {"gate": "foreground_busy", "skip_reason": "foreground_busy"}
             self._clear_foreground_busy_streak(job.context)
