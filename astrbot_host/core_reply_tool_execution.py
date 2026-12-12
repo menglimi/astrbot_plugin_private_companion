@@ -20,11 +20,35 @@ from companion_v2.execution.service import TaskSupervisor, outcome
 from companion_v2.conversation.messages import source_from_document
 from companion_v2.conversation.native_tool_media import publish_native_images, read_native_images
 from companion_v2.conversation.media.generated import IMAGE_ACTIONS
-from companion_v2.conversation.tool_failures import failure_guidance, retry_disposition_for
+from companion_v2.conversation.tool_failures import (
+    failure_guidance,
+    retry_disposition_for,
+    sanitize_upstream_detail,
+)
 from companion_v2.sources.dependencies import link
 
 
 logger = logging.getLogger(__name__)
+_GENERIC_PROXY_CALL_IDS = frozenset({"astrbot_invoke_tool", "astrbot_tool_search"})
+
+
+def _is_generic_tool_call_id(call_id, action: str) -> bool:
+    """Return True when the provider reused a generic tool/proxy name as call_id."""
+    if not isinstance(call_id, str):
+        return False
+    normalized = call_id.strip()
+    if not normalized:
+        return True
+    if normalized in _GENERIC_PROXY_CALL_IDS or normalized == action:
+        return True
+    if normalized.startswith("companion_v2_"):
+        return True
+    expected_native = "companion_v2_" + re.sub(r"[^a-zA-Z0-9_]", "_", str(action or ""))
+    if len(expected_native) > 64:
+        expected_native = expected_native[:47] + "_" + digest(str(action or ""))[:16]
+    return normalized == expected_native
+
+
 def supports_native_external(action):
     return True
 
@@ -72,20 +96,52 @@ class CoreReplyToolExecutor:
                 "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (self._key(row["invocation_id"]), encode(row)))
 
     def _existing(self, session, call_id, action, arguments, *, external=False):
-        identifier = "native-tool-" + digest([session.turn_id, call_id])
-        saved = self.runtime.read_one("SELECT value FROM runtime_metadata WHERE key = ?", (self._key(identifier),))
-        if saved is not None:
-            row = json.loads(saved["value"])
-            if (row["origin_key"], row["action"], row["arguments_json"]) != (session.context.key, action, encode(arguments)):
-                raise TaskError("tool_call_conflict", "a native call ID cannot change its original arguments")
-            return identifier, row
+        canonical_args = encode(arguments)
+        if _is_generic_tool_call_id(call_id, action):
+            existing = self.runtime.read_one(
+                """SELECT value FROM runtime_metadata WHERE key LIKE ?
+                AND json_extract(value, '$.origin_key') = ?
+                AND json_extract(value, '$.turn_id') = ?
+                AND json_extract(value, '$.call_id') = ?
+                AND json_extract(value, '$.action') = ?
+                AND json_extract(value, '$.arguments_json') = ?
+                LIMIT 1""",
+                (PREFIX + "%", session.context.key, session.turn_id, call_id, action, canonical_args),
+            )
+            if existing is not None:
+                row = json.loads(existing["value"])
+                return row["invocation_id"], row
+            prior_count_row = self.runtime.read_one(
+                """SELECT COUNT(*) AS n FROM runtime_metadata WHERE key LIKE ?
+                AND json_extract(value, '$.origin_key') = ?
+                AND json_extract(value, '$.turn_id') = ?
+                AND json_extract(value, '$.call_id') = ?""",
+                (PREFIX + "%", session.context.key, session.turn_id, call_id),
+            )
+            seq = int(prior_count_row["n"]) if prior_count_row is not None and prior_count_row["n"] is not None else 0
+            args_digest = digest([action, canonical_args])
+            identifier = "native-tool-" + digest([session.turn_id, call_id, seq, action, args_digest])
+            saved = self.runtime.read_one("SELECT value FROM runtime_metadata WHERE key = ?", (self._key(identifier),))
+            if saved is not None:
+                row = json.loads(saved["value"])
+                if (row["origin_key"], row["action"], row["arguments_json"]) != (session.context.key, action, canonical_args):
+                    raise TaskError("tool_call_conflict", "a native call ID cannot change its original arguments")
+                return identifier, row
+        else:
+            identifier = "native-tool-" + digest([session.turn_id, call_id])
+            saved = self.runtime.read_one("SELECT value FROM runtime_metadata WHERE key = ?", (self._key(identifier),))
+            if saved is not None:
+                row = json.loads(saved["value"])
+                if (row["origin_key"], row["action"], row["arguments_json"]) != (session.context.key, action, canonical_args):
+                    raise TaskError("tool_call_conflict", "a native call ID cannot change its original arguments")
+                return identifier, row
         if external:
             return identifier, None
         unresolved = self.runtime.read_one("""SELECT value FROM runtime_metadata WHERE key LIKE ?
             AND json_extract(value, '$.origin_key') = ? AND json_extract(value, '$.action') = ?
             AND json_extract(value, '$.arguments_json') = ?
             AND json_extract(value, '$.state') IN ('queued', 'running', 'unknown') LIMIT 1""",
-            (PREFIX + "%", session.context.key, action, encode(arguments)))
+            (PREFIX + "%", session.context.key, action, canonical_args))
         if unresolved is not None:
             raise TaskError("external_effect_unresolved", "resolve the original unknown operation before repeating it")
         return identifier, None
@@ -302,10 +358,17 @@ class CoreReplyToolExecutor:
             if code is None and response.state != "succeeded":
                 code = "external_not_started" if response.state == "failed" else "external_result_unknown"
             retry_disposition = response.retry_disposition or retry_disposition_for(code, response.state)
+            result_doc = {
+                "state": response.state, "effect": response.effect, "invocation_id": invocation.invocation_id,
+                "operation_id": response.operation_id, "receipt_ref": response.receipt_ref,
+                "code": code, "retry_disposition": retry_disposition,
+            }
+            if response.state == "failed":
+                upstream_detail = sanitize_upstream_detail(getattr(response, "error_detail", None))
+                if upstream_detail:
+                    result_doc["upstream_detail"] = upstream_detail
             row.update(state=response.state, effect=response.effect,
-                result={"state": response.state, "effect": response.effect, "invocation_id": invocation.invocation_id,
-                        "operation_id": response.operation_id, "receipt_ref": response.receipt_ref,
-                        "code": code, "retry_disposition": retry_disposition},
+                result=result_doc,
                 source=json.loads(encode(source.reference)) if source is not None else None,
                 source_hash=digest(source) if source is not None else None, images=images)
             self._save(row)
@@ -320,7 +383,23 @@ class CoreReplyToolExecutor:
                                   else "external_result_unknown")
             if result.get("retry_disposition") is None:
                 result["retry_disposition"] = retry_disposition_for(result.get("code"), result["state"])
-            result.update(failure_guidance(result.get("code"), result["state"], action=row["action"]))
+            upstream_detail = (
+                sanitize_upstream_detail(result.get("upstream_detail"))
+                if result.get("state") == "failed"
+                else ""
+            )
+            if upstream_detail:
+                result["upstream_detail"] = upstream_detail
+            else:
+                result.pop("upstream_detail", None)
+            result.update(
+                failure_guidance(
+                    result.get("code"),
+                    result["state"],
+                    action=row["action"],
+                    upstream_detail=upstream_detail,
+                )
+            )
         if row["state"] == "succeeded":
             task = require(self.tasks.read(context, row["task_id"]))
             task_row = self.runtime.read_one("SELECT record_json FROM execution_tasks WHERE task_id = ?",

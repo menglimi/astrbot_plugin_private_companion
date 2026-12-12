@@ -192,6 +192,7 @@ class ExternalToolResponse:
     dependencies: tuple[SourceRef, ...] = field(default=(), repr=False)
     error_code: str | None = None
     retry_disposition: str | None = None
+    error_detail: str | None = None
 
     def __post_init__(self):
         for name in ("invocation_id", "origin_key", "arguments_hash"):

@@ -1042,7 +1042,8 @@ class NativeExtensionRegistry(AstrBotToolPort):
         native = parse_result(raw, request=request, side_effect=invocation.descriptor.side_effect)
         if native.state != "succeeded":
             return self._source_response(invocation, native,
-                                         error_code=self._native_error_code(port, request, native))
+                                         error_code=self._native_error_code(port, request, native),
+                                         error_detail=self._native_error_detail(port, request, native))
         try:
             if not guarded:
                 raise TaskError("native_guard_unused", "the native provider omitted its dispatch check")
@@ -1138,7 +1139,24 @@ class NativeExtensionRegistry(AstrBotToolPort):
                 code = None
         return _normalize_error_code(code, native.state)
 
-    def _source_response(self, invocation, native, *, unavailable_code=None, error_code=None):
+    @staticmethod
+    def _native_error_detail(port, request, native):
+        if native.state != "failed" or not native.operation_id:
+            return None
+        reader = getattr(port, "operation_error_detail", None)
+        if not callable(reader):
+            return None
+        try:
+            detail = reader(request, native.operation_id)
+        except Exception:
+            return None
+        if not isinstance(detail, str) or not detail.strip():
+            return None
+        from companion_v2.conversation.tool_failures import sanitize_upstream_detail
+        cleaned = sanitize_upstream_detail(detail)
+        return cleaned or None
+
+    def _source_response(self, invocation, native, *, unavailable_code=None, error_code=None, error_detail=None):
         source = None
         if native.state == "succeeded":
             metadata = {"native": native.metadata(invocation.descriptor.binding)}
@@ -1151,9 +1169,14 @@ class NativeExtensionRegistry(AstrBotToolPort):
                                   GovernanceState.REVOKED if unavailable_code else GovernanceState.ACTIVE)
         resolved_error = (_normalize_error_code(error_code, native.state) if native.state != "succeeded"
                           else unavailable_code if unavailable_code == "host_image_limit" else None)
+        resolved_detail = None
+        if native.state == "failed" and isinstance(error_detail, str) and error_detail.strip():
+            from companion_v2.conversation.tool_failures import sanitize_upstream_detail
+            resolved_detail = sanitize_upstream_detail(error_detail) or None
         return ExternalToolResponse(invocation.invocation_id, invocation.context.key, invocation.arguments_hash,
             invocation.descriptor.binding, native.state, native.effect, source=source,
-            operation_id=native.operation_id, receipt_ref=native.receipt_ref, error_code=resolved_error)
+            operation_id=native.operation_id, receipt_ref=native.receipt_ref, error_code=resolved_error,
+            error_detail=resolved_detail)
 
     def executor(self, runtime):
         return map_tools(runtime, self) if self.declarations() else None
