@@ -46,6 +46,8 @@ class ImageMaterialsWebAPI:
             (PREFIX + "/album/open-folder", self.open_album_folder, ["POST"], "Open the role-scoped generated album folder"),
             (PREFIX + "/album/copies/preview", self.preview_album_copies, ["POST"], "Preview removal of unchanged album copies"),
             (PREFIX + "/album/copies/cleanup", self.cleanup_album_copies, ["POST"], "Remove confirmed unchanged album copies"),
+            (PREFIX + "/album/purge/preview", self.preview_album_purge, ["POST"], "Preview physical deletion of selected album images"),
+            (PREFIX + "/album/purge", self.purge_album, ["POST"], "Physically purge confirmed album images across stores"),
             (PREFIX + "/references/image", self.reference_image, ["GET"], "Read one full-resolution reference image"),
             (PREFIX + "/references/upload", self.upload_reference, ["POST"], "Upload one role-owned reference image"),
             (PREFIX + "/references", self.register_reference, ["POST"], "Register one explicit album image reference"),
@@ -155,6 +157,10 @@ class ImageMaterialsWebAPI:
                     if action == "cleanup_album_copies" and type(body["confirmation_token"]) is not str:
                         raise TaskError("generated_album_copy_preview_stale", "preview the album copies before removing them")
                     return manager.album_copy_cleanup(operator, ctx, at=observed_at, **body)
+                if action in {"preview_album_purge", "purge_album"}:
+                    if action == "purge_album" and type(body["confirmation_token"]) is not str:
+                        raise TaskError("generated_album_purge_preview_stale", "preview the album purge before deleting files")
+                    return manager.purge_album_images(operator, ctx, at=observed_at, **body)
                 if action == "register_reference":
                     return manager.register_from_album(operator, ctx, at=observed_at, **body)
                 if action == "upload_reference":
@@ -354,6 +360,12 @@ class ImageMaterialsWebAPI:
 
     async def cleanup_album_copies(self):
         return await self._post("cleanup_album_copies", {"image_ids", "confirmation_token"})
+
+    async def preview_album_purge(self):
+        return await self._post("preview_album_purge", {"image_ids"})
+
+    async def purge_album(self):
+        return await self._post("purge_album", {"image_ids", "confirmation_token"})
 
     async def register_reference(self):
         return await self._post("register_reference", {"image_id", "label", "roles", "operation_key"})

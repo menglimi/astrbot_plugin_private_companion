@@ -13,7 +13,7 @@ from companion_v2.conversation.native_tool_results import (
     PREFIX, PREFIX_END, match_core_tool_definition, operation_row,
 )
 from companion_v2.sources.models import GovernanceState
-from companion_v2.storage.image_payloads import load_image
+from companion_v2.storage.image_payloads import is_purged_marker, load_image
 
 
 class _RoleAlbumSourceAccess:
@@ -78,7 +78,8 @@ def _payload_images(owner, row):
             """SELECT * FROM conversation_image_payloads
                WHERE parent_id=? AND parent_lineage=? AND parent_revision=? AND position=?""",
             (parent.source_id, parent.version.lineage_id, parent.version.revision, descriptor.position))
-        if (record is None or record["descriptor_json"] != encode(descriptor)
+        if (record is None or is_purged_marker(record["content"])
+                or record["descriptor_json"] != encode(descriptor)
                 or not _active(owner, "sources", id_value=record["source_id"],
                                lineage_value=record["source_lineage"], revision_value=record["source_revision"],
                                id_column="source_id", lineage_column="lineage_id",
@@ -607,7 +608,7 @@ def count(owner, context, *, hidden_ids=(), include_groups=False, origin_kind=No
         active_positions = {
             item["position"]
             for item in owner.runtime.read_all(
-                """SELECT p.position FROM conversation_image_payloads p
+                """SELECT p.position, p.content FROM conversation_image_payloads p
                    JOIN sources s
                      ON s.source_id = p.source_id
                     AND s.lineage_id = p.source_lineage
@@ -621,6 +622,7 @@ def count(owner, context, *, hidden_ids=(), include_groups=False, origin_kind=No
                    WHERE p.parent_id = ? AND p.parent_lineage = ? AND p.parent_revision = ?""",
                 (parent.source_id, parent.version.lineage_id, parent.version.revision),
             )
+            if not is_purged_marker(item["content"])
         }
         for document in images:
             if not isinstance(document, dict):

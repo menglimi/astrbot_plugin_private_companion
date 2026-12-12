@@ -8,7 +8,7 @@ from companion_v2.sources.dependencies import key, link
 from companion_v2.sources.models import AssetRecord, SourceRecord
 from companion_v2.sources.repositories import AssetRepository
 from companion_v2.conversation.models import InboundConversationEvent
-from companion_v2.storage.image_payloads import load_image, store_image
+from companion_v2.storage.image_payloads import is_purged_marker, load_image, store_image
 
 from .models import CapturedImage, OWNER, PromptImage, fits_budget
 from .animation import AnimationDescriptor, AnimationFrameEvent, CapturedAnimation, PromptAnimation
@@ -112,7 +112,7 @@ class ConversationImages:
                 row = self.runtime.read_one("""SELECT * FROM conversation_image_payloads
                     WHERE parent_id = ? AND parent_lineage = ? AND parent_revision = ? AND position = ?""",
                     (*key(event.source), descriptor.position))
-                if row is None:
+                if row is None or is_purged_marker(row["content"]):
                     raise TaskError("image_original_unavailable", "original image bytes are unavailable")
                 if ((row["source_id"], row["source_lineage"], row["source_revision"]) != key(reference)
                         or (row["asset_id"], row["asset_lineage"], row["asset_revision"]) != (

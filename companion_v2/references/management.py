@@ -759,6 +759,39 @@ class ReferenceMaterialManagement:
             raise TaskError("generated_album_copy_preview_stale", "the album copies changed since they were previewed")
         return result
 
+    def purge_album_images(self, operator, context, *, at, image_ids, confirmation_token=None):
+        """Two-step confirmed physical deletion across all 3 image stores with ref-count GC."""
+        from companion_v2.storage.album_gc import preview_or_purge_album_images
+
+        identifiers = self._album_selection(image_ids)
+        owner = self._admit(operator, context, at)
+        if confirmation_token is not None and (
+            type(confirmation_token) is not str or not _HEX64_RE.fullmatch(confirmation_token)
+        ):
+            raise TaskError("generated_album_purge_preview_stale", "preview the album purge before deleting files")
+        scope_key = digest([context.key, operator.principal, operator.binding_id,
+                            operator.binding_revision, sorted(identifiers)])
+        role_id = getattr(getattr(getattr(context, "role_binding", None), "role", None), "subject_id", None)
+        try:
+            result = preview_or_purge_album_images(
+                self.runtime,
+                context,
+                owner=owner,
+                role_id=role_id,
+                scope_key=scope_key,
+                image_ids=identifiers,
+                resolver=lambda img_id: self._resolve_album_item(owner, context, at, img_id),
+                at=at,
+                confirmation_token=confirmation_token,
+            )
+        except TaskError:
+            raise
+        except (OSError, ValueError) as error:
+            raise TaskError("generated_album_purge_failed", "the album image stores could not be updated") from error
+        if result is None:
+            raise TaskError("generated_album_purge_preview_stale", "the selected album images changed since preview")
+        return result
+
     def _iter_album_items(self, context, at, *, owner=None):
         hidden = self._hidden_album_ids(context)
         cursor = None
