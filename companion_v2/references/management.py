@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import base64
 from collections import OrderedDict
-from datetime import datetime
 from hashlib import sha256
 import inspect
 from io import BytesIO
@@ -1179,6 +1178,13 @@ class ReferenceMaterialManagement:
         return {"withdrawn": bool(self.repository.withdraw(
             owner, asset_id, updated_at=at, expected_revision=expected_revision))}
 
+    def require_wardrobe_tool(self, context, *, at):
+        """The model may manage a private wardrobe only for its authorized operator."""
+        options = self.application.references.wardrobe_prompt_options(context)
+        if options is None:
+            raise TaskError("wardrobe_disabled", "enable the wardrobe and its prompt material for this role")
+        self._admit(context.actor, context, at)
+
     def register_wardrobe_item(self, operator, context, *, at, operation_key, name,
                                description="", tags=(), asset_id=None, unique_name=False):
         owner = self._admit(operator, context, at)
@@ -1236,10 +1242,6 @@ class ReferenceMaterialManagement:
         if requested_at is not None and requested_at < at:
             if self._local_date(self.application, context, requested_at) != local_date:
                 raise TaskError("wardrobe_choice_expired", "the command was sent on a previous local day")
-            previous = self.runtime.read_one(
-                "SELECT created_at FROM wardrobe_daily_outfits WHERE owner_key=? AND local_date=?", (owner, local_date))
-            if previous and datetime.fromisoformat(previous["created_at"]) > requested_at:
-                raise TaskError("wardrobe_choice_stale", "a newer outfit has already been chosen")
         # Compare chat commands by authenticated send time, even when both were queued.
         selected = self.repository.select_daily_item(owner, local_date, item_id,
                                                      created_at=min(at, requested_at) if requested_at else at)

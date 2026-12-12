@@ -123,6 +123,7 @@ from companion_v2.library.provider import (CATALOG_CAPABILITY as LIBRARY_CATALOG
 from companion_v2.references.configuration import (ReferenceConfigurationOwner, ReferenceSettings,
     configuration_fields as reference_configuration_fields)
 from companion_v2.references.daily_outfit import DailyOutfitPhotos
+from companion_v2.references.management import ReferenceMaterialManagement
 from companion_v2.references.service import ReferenceAssetService
 from companion_v2.references.wardrobe import (WardrobeConfigurationOwner, WardrobeSettings,
     configuration_fields as wardrobe_configuration_fields)
@@ -621,6 +622,7 @@ class CompanionApplication:
                     "game.xiangqi.move"} & external.actions:
                 self.memory.attach_game(external, require_running=self.require_running)
         self.tools = LocalRoleTools(self.messages, diagnostics=self.diagnostics, external=external, memory=self.memory,
+                                   reference_management=ReferenceMaterialManagement(self),
                                    growth=self.role_growth_context.reader, timeline=self.role_timeline, calendar=self.calendar,
                                    relationships=self.relationship_memories, weather_port=weather_port,
                                    role_state=self.role_state, authoring=self.authoring,

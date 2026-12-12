@@ -7,10 +7,16 @@ import unittest
 from unittest.mock import Mock, patch
 
 from tests import astrbot_data_root
-from astrbot.core.agent.message import Message, TextPart, dump_messages_with_checkpoints
+from astrbot.core.agent.message import Message, TextPart
 from astrbot.core.provider.entities import ProviderRequest
 
+try:
+    from astrbot.core.agent.message import dump_messages
+except ImportError:  # AstrBot 4.29 stores turn boundaries as checkpoint segments.
+    from astrbot.core.agent.message import dump_messages_with_checkpoints as dump_messages
+
 from astrbot_host.core_reply import CORE_REPLY_CONTEXT_EXTRA
+from companion_v2.references.prompts import _WEAR_RECEIPT
 from astrbot_host.core_reply_image_prompt import (core_image_tool_contract, core_image_tools,
                                                   inject_core_image_prompt, resolve_identity_reference_call)
 from astrbot_host.core_reply_image_prompt import (append_image_scene_context,
@@ -285,6 +291,7 @@ class CoreReplyImagePromptTests(unittest.IsolatedAsyncioTestCase):
     async def test_reference_changes_only_update_temporary_user_context(self):
         self.inject()
         first_system = self.request.system_prompt
+        self.assertIn(_WEAR_RECEIPT, first_system)
         self.references.prompt_material.assert_called_once_with(self.session.context, local_date="2026-10-20")
         prepare_native_host_request(NS(), self.event, self.request)
         await inject_core_reply_perception_context(self.event, self.request)
@@ -302,7 +309,7 @@ class CoreReplyImagePromptTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.request.extra_user_content_parts[0].text, "其他插件的材料")
         self.assertTrue(self.state["_perception_material_injected"])
         content = [TextPart(text="来张自拍看看"), *self.request.extra_user_content_parts]
-        saved = dump_messages_with_checkpoints([Message(role="user", content=content)])
+        saved = dump_messages([Message(role="user", content=content)])
         self.assertNotIn("new-face", json.dumps(saved, ensure_ascii=False))
         self.assertIn("来张自拍看看", json.dumps(saved, ensure_ascii=False))
 
@@ -353,6 +360,7 @@ class CoreReplyImagePromptTests(unittest.IsolatedAsyncioTestCase):
 
     def test_generate_only_provider_does_not_offer_unavailable_edit_or_reference_tools(self):
         self.inject(offered=self.offered[:2])
+        self.assertIn(_WEAR_RECEIPT, self.request.system_prompt)
         self.assertIn(native_tool_name("image.generate"), self.request.system_prompt)
         self.assertNotIn(native_tool_name("image.edit"), self.request.system_prompt)
         self.assertNotIn("reference_ids", self.request.system_prompt)

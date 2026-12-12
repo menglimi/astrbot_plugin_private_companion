@@ -302,8 +302,25 @@ class ReferenceAssetService:
 
     # --- wardrobe prompt material -------------------------------------------------
 
-    def selected_outfit_prompt(self, context, at, *, fallback_timezone):
-        """Private text-only plan, independent of the Image catalog or any generated photo."""
+    def _outfit_on_role_day(self, context, at, fallback_timezone):
+        day = outfit_local_date(self.daily_outfit, context, at, fallback_timezone=fallback_timezone)
+        return day, self.assets.daily_outfit_item(self.owner(context), day)
+
+    def wardrobe_listing(self, context, at, *, fallback_timezone):
+        """Read all active clothes and the current choice together, without starting a rotation."""
+        with self.runtime.read_snapshot():
+            now, options = self._admit(context, USE_ACTION, require_enabled=False)
+            wardrobe = self.wardrobe.read(context, now) if self.wardrobe is not None else None
+            if context.scope.kind is not ScopeKind.PRIVATE or not wardrobe or not _wardrobe_prompt_enabled(wardrobe):
+                raise TaskError("wardrobe_disabled", "the private wardrobe is unavailable")
+            day, selected = self._outfit_on_role_day(context, at, fallback_timezone)
+            daily = options["daily_outfit_enabled"]
+            return {"items": self.assets.list_items(self.owner(context)), "local_date": day,
+                    "prompt_max_items": wardrobe["prompt_max_items"], "wear_enabled": daily and options["enabled"],
+                    "today_item_id": selected.item_id if daily and selected else None}
+
+    def selected_outfit_prompt(self, context, at, *, fallback_timezone, prepare=False):
+        """Read the private plan. Only a new character image may request rotation on an empty day."""
         now, options = self._admit(context, USE_ACTION, require_enabled=False)
         if (context.scope.kind is not ScopeKind.PRIVATE or not options["daily_outfit_enabled"]
                 or self.wardrobe is None):
@@ -311,8 +328,9 @@ class ReferenceAssetService:
         wardrobe = self.wardrobe.read(context, now)
         if not _wardrobe_prompt_enabled(wardrobe):
             return None
-        local_date = outfit_local_date(self.daily_outfit, context, at, fallback_timezone=fallback_timezone)
-        selected = self.assets.daily_outfit_item(self.owner(context), local_date)
+        local_date, selected = self._outfit_on_role_day(context, at, fallback_timezone)
+        if selected is None and prepare:
+            selected = self.prepare_daily_outfit(context, local_date=local_date)
         if selected is None:
             return None
         return {"local_date": local_date, "prompt": selected_outfit_text(selected)}

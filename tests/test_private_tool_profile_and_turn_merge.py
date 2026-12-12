@@ -104,6 +104,7 @@ class PrivateToolProfileSettingsTests(unittest.TestCase):
             _OfferedTool(_dummy_spec("role.timeline.query"), "timeline"),
             _OfferedTool(_dummy_spec("interaction.poke"), "interaction"),
             _OfferedTool(_dummy_spec("image.generate"), "external"),
+            _OfferedTool(_dummy_spec("wardrobe.manage"), "wardrobe"),
             _OfferedTool(_dummy_spec("content.authoring.plan"), "authoring"),
             _OfferedTool(_dummy_spec("content.work.create"), "external"),
             _OfferedTool(_dummy_spec("diagnostics.inspect"), "diagnostics"),
@@ -119,7 +120,7 @@ class PrivateToolProfileSettingsTests(unittest.TestCase):
         self.assertEqual(private_tool_group("phone", "phone.task.start"), "extensions")
 
         media_only = {item.spec.action for item in private_tool_manifest(offered, "custom", "media")}
-        self.assertEqual(media_only, {"image.generate"})
+        self.assertEqual(media_only, {"image.generate", "wardrobe.manage"})
         extensions_only = {item.spec.action for item in private_tool_manifest(offered, "custom", "extensions")}
         self.assertEqual(extensions_only, {"content.authoring.plan", "content.work.create", "phone.task.start"})
 
