@@ -1007,6 +1007,33 @@
         ],
         "default": "off",
         "hint": "off 关闭；night_quiet 叠加极轻 -52 dBFS 夜室微风底噪，避免气声停顿处显得像被突然静音。"
+      },
+      "drift_bridge_mode": {
+        "description": "群聊语音插楼衔接方式",
+        "type": "string",
+        "options": [
+          "persona_llm",
+          "minimal",
+          "off"
+        ],
+        "default": "persona_llm",
+        "hint": "群聊语音合成较慢、期间已有新消息刷过时，先借一条超短引用文字锚定原话再发语音气泡。persona_llm（贴合人设短引子，推荐）由轻量模型按角色语气随手写 3–12 字短引子，超时自动回退为极简短句；minimal（极简通用短句，零模型开销）；off（不发文字引子，直接发语音）。"
+      },
+      "group_ambient_max_stale_seconds": {
+        "description": "群聊自发语音超时放弃秒数",
+        "type": "int",
+        "default": 55,
+        "min": 0,
+        "max": 600,
+        "hint": "仅针对群友未主动要求、由角色自发附带的群聊语音：若文字早已发出且等待合成超过此秒数（期间群内已聊开新话题），则安静放弃补发过时语音，避免隔太久突兀插楼。设为 0 表示永不放弃；群友明确要求的语音、ASMR 与私聊语音不受此限制。"
+      },
+      "stream_read_idle_timeout_seconds": {
+        "description": "流式语音单块读取空闲超时秒数",
+        "type": "int",
+        "default": 20,
+        "min": 0,
+        "max": 180,
+        "hint": "流式 TTS 接收音频数据期间，若单次等待下一块字节超过此秒数仍无响应，则立即中止挂死连接并释放会话语音锁（触发备选 Provider 切换），避免卡满整轮总超时；设为 0 表示跟随合成总超时。"
       }
     }
   },

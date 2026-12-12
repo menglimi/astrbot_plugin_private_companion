@@ -404,6 +404,10 @@ class VoiceReplyPolicy:
     asmr_ear_motion: str = "auto"
     asmr_qq_stereo_mode: str = "voice_bubble_mono_safe"
     asmr_room_tone: str = "off"
+    # 群聊语音漂移衔接方式（persona_llm / minimal / off）、群聊自发语音超时放弃秒数与流式读取空闲超时秒数。
+    drift_bridge_mode: str = "persona_llm"
+    group_ambient_max_stale_seconds: int = 55
+    stream_read_idle_timeout_seconds: int = 20
 
     def __post_init__(self):
         if type(self.asmr_enabled) is not bool:
@@ -421,7 +425,8 @@ class VoiceReplyPolicy:
                    (self.asmr_dsp_profile, {"off", "close_whisper", "binaural_ear"}),
                    (self.asmr_ear_motion, {"auto", "gentle_sway", "center_close"}),
                    (self.asmr_qq_stereo_mode, {"voice_bubble_mono_safe", "stereo_file"}),
-                   (self.asmr_room_tone, {"off", "night_quiet"}))
+                   (self.asmr_room_tone, {"off", "night_quiet"}),
+                   (self.drift_bridge_mode, {"persona_llm", "minimal", "off"}))
         if any(value not in options for value, options in choices):
             raise ValueError("voice reply mode is unsupported")
         for value in (self.probability, self.private_probability, self.group_probability,
@@ -433,7 +438,9 @@ class VoiceReplyPolicy:
         for value, low, high in ((self.cooldown_seconds, 0, 86400),
                                  (self.private_cooldown_seconds, -1, 86400),
                                  (self.group_cooldown_seconds, -1, 86400),
-                                 (self.max_speech_chars, 1, 10000), (self.timeout_seconds, 1, 300)):
+                                 (self.max_speech_chars, 1, 10000), (self.timeout_seconds, 1, 300),
+                                 (self.group_ambient_max_stale_seconds, 0, 600),
+                                 (self.stream_read_idle_timeout_seconds, 0, 180)):
             if type(value) is not int or not low <= value <= high:
                 raise ValueError("voice reply limit is invalid")
         for value, limit in ((self.trigger_keywords, 2000), (self.primary_mention_keywords, 2000),

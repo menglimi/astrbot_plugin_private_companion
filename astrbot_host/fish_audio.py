@@ -234,6 +234,52 @@ class S3ProHTTPError(RuntimeError):
 
 
 _S3_PRO_RETRYABLE_STATUSES = frozenset({429, 502, 503, 504})
+DEFAULT_STREAM_READ_IDLE_TIMEOUT_SECONDS = 20.0
+
+
+class StreamReadIdleTimeoutError(TimeoutError):
+    """Raised when an upstream TTS audio stream stalls mid-body with zero bytes arriving."""
+
+
+def _build_stream_httpx_timeout(total_timeout, read_idle_timeout):
+    """Build an httpx.Timeout enforcing a bounded per-read idle timeout on streaming TTS."""
+    import httpx
+
+    try:
+        total = float(total_timeout) if total_timeout is not None else 60.0
+    except (TypeError, ValueError):
+        total = 60.0
+    if total <= 0:
+        total = 60.0
+    try:
+        idle = float(read_idle_timeout) if read_idle_timeout is not None else 0.0
+    except (TypeError, ValueError):
+        idle = 0.0
+    effective_read = min(total, idle) if idle > 0 else total
+    connect_budget = min(10.0, total)
+    return httpx.Timeout(connect=connect_budget, read=effective_read, write=connect_budget, pool=connect_budget)
+
+
+async def iter_bytes_with_idle_timeout(response, *, read_idle_timeout: float | None = None):
+    """Yield chunks from ``response.aiter_bytes()``, aborting if a chunk stalls past ``read_idle_timeout``."""
+    try:
+        idle = float(read_idle_timeout) if read_idle_timeout is not None else 0.0
+    except (TypeError, ValueError):
+        idle = 0.0
+    aiter = response.aiter_bytes().__aiter__()
+    while True:
+        try:
+            if idle > 0:
+                chunk = await asyncio.wait_for(aiter.__anext__(), timeout=idle)
+            else:
+                chunk = await aiter.__anext__()
+        except StopAsyncIteration:
+            return
+        except TimeoutError as error:
+            raise StreamReadIdleTimeoutError(
+                f"TTS stream read idle timeout after {idle:.1f}s"
+            ) from error
+        yield chunk
 
 
 async def close_s3_pro_client(provider) -> None:
@@ -253,12 +299,18 @@ async def close_s3_pro_client(provider) -> None:
                 pass
 
 
-def _get_or_create_s3_pro_client(provider, async_client_cls):
+def _get_or_create_s3_pro_client(provider, async_client_cls, *, read_idle_timeout: float | None = None):
     loop = asyncio.get_running_loop()
+    effective_idle = (
+        float(read_idle_timeout)
+        if isinstance(read_idle_timeout, (int, float)) and read_idle_timeout > 0
+        else 0.0
+    )
     key = (
         str(getattr(provider, "api_base", "") or ""),
         str(getattr(provider, "proxy", "") or ""),
         getattr(provider, "timeout", None),
+        effective_idle,
         id(loop),
     )
     entry = getattr(provider, "_s3_pro_client_entry", None)
@@ -270,10 +322,15 @@ def _get_or_create_s3_pro_client(provider, async_client_cls):
         and not getattr(entry[1], "is_closed", False)
     ):
         return entry[1], False
+    timeout_cfg = (
+        _build_stream_httpx_timeout(getattr(provider, "timeout", None), effective_idle)
+        if effective_idle > 0
+        else getattr(provider, "timeout", None)
+    )
     client = async_client_cls(
         base_url=provider.api_base,
         proxy=provider.proxy or None,
-        timeout=provider.timeout,
+        timeout=timeout_cfg,
     )
     try:
         setattr(provider, "_s3_pro_client_entry", (key, client))
@@ -282,8 +339,16 @@ def _get_or_create_s3_pro_client(provider, async_client_cls):
     return client, False
 
 
-async def synthesize_s3_pro(provider, text, *, model, language, max_bytes):
-    """Send the S3 request with pooled connection reuse and 429/5xx/connect retries."""
+async def synthesize_s3_pro(
+    provider,
+    text,
+    *,
+    model,
+    language,
+    max_bytes,
+    read_idle_timeout: float | None = DEFAULT_STREAM_READ_IDLE_TIMEOUT_SECONDS,
+):
+    """Send the S3 request with pooled connection reuse, per-chunk idle timeout, and retries."""
     import httpx
     from httpx import AsyncClient, Headers
     import ormsgpack
@@ -302,8 +367,11 @@ async def synthesize_s3_pro(provider, text, *, model, language, max_bytes):
         httpx.ConnectTimeout,
         httpx.ReadTimeout,
         httpx.RemoteProtocolError,
+        StreamReadIdleTimeoutError,
     )
-    client, ephemeral = _get_or_create_s3_pro_client(provider, AsyncClient)
+    client, ephemeral = _get_or_create_s3_pro_client(
+        provider, AsyncClient, read_idle_timeout=read_idle_timeout
+    )
     try:
         for retry_delay in (0.4, 0.8, None):
             try:
@@ -313,7 +381,9 @@ async def synthesize_s3_pro(provider, text, *, model, language, max_bytes):
                         if not response.headers.get("content-type", "").lower().startswith("audio/"):
                             raise ValueError("Fish Audio S3 Pro returned an unexpected content type")
                         audio = bytearray()
-                        async for chunk in response.aiter_bytes():
+                        async for chunk in iter_bytes_with_idle_timeout(
+                            response, read_idle_timeout=read_idle_timeout
+                        ):
                             audio.extend(chunk[:max_bytes + 1 - len(audio)])
                             if len(audio) > max_bytes:
                                 break
@@ -327,6 +397,58 @@ async def synthesize_s3_pro(provider, text, *, model, language, max_bytes):
     finally:
         if ephemeral:
             await client.aclose()
+
+
+async def synthesize_fishaudio_stream(
+    provider,
+    text,
+    *,
+    max_bytes,
+    read_idle_timeout: float | None = DEFAULT_STREAM_READ_IDLE_TIMEOUT_SECONDS,
+    total_timeout: float | None = None,
+):
+    """Stream a FishAudio TTS API request with a per-chunk read-idle timeout.
+
+    Prevents wedged mid-stream relays (e.g. Drama 3 stalling after partial WAV bytes)
+    from holding the per-session voice turn lock until the full request timeout expires.
+    """
+    import sys
+    import httpx
+    import ormsgpack
+
+    request = await provider._generate_request(text)
+    tts_headers = {**dict(getattr(provider, "headers", {}) or {}), "content-type": "application/msgpack"}
+    effective_total = total_timeout if total_timeout is not None else getattr(provider, "timeout", 60)
+    timeout_cfg = _build_stream_httpx_timeout(effective_total, read_idle_timeout)
+    proxy = getattr(provider, "proxy", "") or None
+    body = ormsgpack.packb(request, option=ormsgpack.OPT_SERIALIZE_PYDANTIC)
+    provider_mod = sys.modules.get(getattr(type(provider), "__module__", ""))
+    mod_client = getattr(provider_mod, "AsyncClient", None) if provider_mod is not None else None
+    async_client_cls = (
+        mod_client
+        if mod_client is not None and mod_client is not httpx.AsyncClient
+        else httpx.AsyncClient
+    )
+    async with (
+        async_client_cls(base_url=provider.api_base, timeout=timeout_cfg, proxy=proxy) as client,
+        client.stream("POST", "/tts", headers=tts_headers, content=body) as response,
+    ):
+        status = response.status_code
+        content_type = str(response.headers.get("content-type", "") or "").lower()
+        if status == 200 and content_type.startswith("audio/"):
+            audio = bytearray()
+            async for chunk in iter_bytes_with_idle_timeout(
+                response, read_idle_timeout=read_idle_timeout
+            ):
+                audio.extend(chunk[:max_bytes + 1 - len(audio)])
+                if len(audio) > max_bytes:
+                    break
+            return bytes(audio)
+        error_bytes = await response.aread()
+        raw_err = error_bytes.decode("utf-8", errors="replace")[:256]
+        sanitizer = getattr(provider, "_sanitize_error_snippet", None)
+        snippet = sanitizer(raw_err, max_chars=200) if callable(sanitizer) else " ".join(raw_err.split())[:200]
+        raise RuntimeError(f"Fish Audio API请求失败: 状态码 {status}, 响应内容: {snippet}")
 
 
 def supports_singsing(provider):

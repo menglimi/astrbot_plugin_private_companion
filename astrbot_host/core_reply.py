@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import asyncio
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import is_dataclass
+from dataclasses import dataclass, is_dataclass
 from inspect import isawaitable
 import json
 import logging
@@ -64,29 +64,143 @@ _IN_MANAGED_CORE_DELIVERY: ContextVar[Any] = ContextVar(
 # and separate-after reaction stickers) always deliver in turn order without
 # holding AstrBot's session lock across synthesis latency.
 _SESSION_POST_DELIVERY_CHAINS: dict[str, asyncio.Task[Any]] = {}
-# Per-session FIFO lock guaranteeing zero cross-turn interleaving of streamed voice clips.
+# Per-session FIFO voice queue guaranteeing zero cross-turn interleaving while
+# allowing stale queued AMBIENT voice turns to be preempted by newer turns
+# (STRICTLY NEVER preempting EXPLICIT / ASMR / singing turns).
+@dataclass
+class _QueuedVoiceWaiter:
+    event_ref: str
+    tier: Any
+    cancel_event: asyncio.Event
+    cancelled: bool = False
+    reason: str = ""
+
+
+class _SessionVoiceTurnQueue:
+    """Per-session voice turn serializer with ambient-only queued preemption."""
+
+    def __init__(self) -> None:
+        self.lock = asyncio.Lock()
+        self.waiting: list[_QueuedVoiceWaiter] = []
+
+    def preempt_queued_ambient(self, *, reason: str = "preempted_by_newer_turn") -> int:
+        """Cancel queued (not yet running) AMBIENT waiters; never touch EXPLICIT waiters."""
+        from companion_v2.conversation.voice_reply import VoiceIntentTier
+
+        preempted = 0
+        for waiter in list(self.waiting):
+            if waiter.tier is VoiceIntentTier.AMBIENT and not waiter.cancelled:
+                waiter.cancelled = True
+                waiter.reason = reason
+                waiter.cancel_event.set()
+                preempted += 1
+        return preempted
+
+    async def acquire(self, *, tier: Any, event_ref: str = "") -> bool:
+        from companion_v2.conversation.voice_reply import VoiceIntentTier
+
+        self.preempt_queued_ambient()
+        has_active_ahead = any(not w.cancelled for w in self.waiting)
+        if not self.lock.locked() and not has_active_ahead:
+            await self.lock.acquire()
+            return True
+
+        waiter = _QueuedVoiceWaiter(
+            event_ref=event_ref,
+            tier=tier,
+            cancel_event=asyncio.Event(),
+        )
+        self.waiting.append(waiter)
+        try:
+            if tier is VoiceIntentTier.EXPLICIT:
+                await self.lock.acquire()
+                return True
+
+            acquire_task = asyncio.create_task(self.lock.acquire())
+            cancel_task = asyncio.create_task(waiter.cancel_event.wait())
+            try:
+                done, pending = await asyncio.wait(
+                    (acquire_task, cancel_task),
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
+
+                if waiter.cancelled:
+                    if (
+                        acquire_task.done()
+                        and not acquire_task.cancelled()
+                        and acquire_task.exception() is None
+                        and acquire_task.result() is True
+                    ):
+                        self.lock.release()
+                    return False
+
+                if acquire_task in done:
+                    acquire_task.result()
+                    return True
+                return False
+            except BaseException:
+                for task in (acquire_task, cancel_task):
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(acquire_task, cancel_task, return_exceptions=True)
+                if (
+                    acquire_task.done()
+                    and not acquire_task.cancelled()
+                    and acquire_task.exception() is None
+                    and acquire_task.result() is True
+                ):
+                    self.lock.release()
+                raise
+        finally:
+            try:
+                self.waiting.remove(waiter)
+            except ValueError:
+                pass
+
+    def release(self) -> None:
+        if self.lock.locked():
+            self.lock.release()
+
+
+_SESSION_VOICE_TURN_QUEUES: OrderedDict[str, _SessionVoiceTurnQueue] = OrderedDict()
 _SESSION_VOICE_TURN_LOCKS: OrderedDict[str, asyncio.Lock] = OrderedDict()
 _MAX_VOICE_TURN_LOCKS = 512
 # Bounded O(1) monotonic per-group message counter for drift-aware voice bridging.
 _GROUP_ACTIVITY_SEQ: OrderedDict[str, int] = OrderedDict()
 _MAX_GROUP_ACTIVITY_TRACKED = 512
+# Bounded per-session self-echo message_id ring buffer for OneBot v11 [Reply] anchor correlation.
+_BOT_SELF_SENT_MSG_IDS: OrderedDict[str, deque[tuple[float, str, str]]] = OrderedDict()
+_MAX_BOT_SELF_SENT_PER_SESSION = 16
 VOICE_DRIFT_BRIDGE_MIN_INTERVENING = 2
 VOICE_SYNTHESIS_PRESENCE_PULSE_SECONDS = 4.5
+VOICE_SELF_ECHO_CORRELATION_WINDOW_SECONDS = 15.0
+
+
+def _session_voice_turn_queue(session_key: str) -> _SessionVoiceTurnQueue:
+    queue = _SESSION_VOICE_TURN_QUEUES.get(session_key)
+    if queue is not None:
+        _SESSION_VOICE_TURN_QUEUES.move_to_end(session_key)
+        _SESSION_VOICE_TURN_LOCKS[session_key] = queue.lock
+        _SESSION_VOICE_TURN_LOCKS.move_to_end(session_key)
+        return queue
+    queue = _SessionVoiceTurnQueue()
+    _SESSION_VOICE_TURN_QUEUES[session_key] = queue
+    _SESSION_VOICE_TURN_LOCKS[session_key] = queue.lock
+    while len(_SESSION_VOICE_TURN_QUEUES) > _MAX_VOICE_TURN_LOCKS:
+        oldest_key, oldest_queue = next(iter(_SESSION_VOICE_TURN_QUEUES.items()))
+        if oldest_queue.lock.locked() or oldest_queue.waiting:
+            break
+        _SESSION_VOICE_TURN_QUEUES.pop(oldest_key, None)
+        _SESSION_VOICE_TURN_LOCKS.pop(oldest_key, None)
+    return queue
 
 
 def _session_voice_turn_lock(session_key: str) -> asyncio.Lock:
-    lock = _SESSION_VOICE_TURN_LOCKS.get(session_key)
-    if lock is not None:
-        _SESSION_VOICE_TURN_LOCKS.move_to_end(session_key)
-        return lock
-    lock = asyncio.Lock()
-    _SESSION_VOICE_TURN_LOCKS[session_key] = lock
-    while len(_SESSION_VOICE_TURN_LOCKS) > _MAX_VOICE_TURN_LOCKS:
-        oldest_key, oldest_lock = next(iter(_SESSION_VOICE_TURN_LOCKS.items()))
-        if oldest_lock.locked():
-            break
-        _SESSION_VOICE_TURN_LOCKS.pop(oldest_key, None)
-    return lock
+    return _session_voice_turn_queue(session_key).lock
 
 
 def _group_activity_key(target: Any) -> str:
@@ -127,6 +241,63 @@ def group_chat_activity_seq(target: Any) -> int:
     return _GROUP_ACTIVITY_SEQ.get(key, 0)
 
 
+def record_bot_self_sent_message_id(
+    target: Any,
+    message_id: str,
+    *,
+    text: str = "",
+    now: float | None = None,
+) -> bool:
+    """Record a bot self-echo message_id for short-window [Reply] anchor correlation."""
+    key = _group_activity_key(target)
+    mid = str(message_id or "").strip()
+    if not key or not mid:
+        return False
+    ts = float(now) if isinstance(now, (int, float)) else time.monotonic()
+    preview = " ".join(str(text or "").split()).strip()[:120]
+    bucket = _BOT_SELF_SENT_MSG_IDS.get(key)
+    if bucket is None:
+        bucket = deque(maxlen=_MAX_BOT_SELF_SENT_PER_SESSION)
+        _BOT_SELF_SENT_MSG_IDS[key] = bucket
+    else:
+        _BOT_SELF_SENT_MSG_IDS.move_to_end(key)
+    bucket.append((ts, mid, preview))
+    while len(_BOT_SELF_SENT_MSG_IDS) > _MAX_GROUP_ACTIVITY_TRACKED:
+        _BOT_SELF_SENT_MSG_IDS.popitem(last=False)
+    return True
+
+
+def lookup_recent_bot_self_sent_message_id(
+    target: Any,
+    *,
+    since_monotonic: float = 0.0,
+    expected_text: str = "",
+    window_seconds: float = VOICE_SELF_ECHO_CORRELATION_WINDOW_SECONDS,
+) -> str:
+    """Correlate a bot self-echo message_id sent near ``since_monotonic``."""
+    key = _group_activity_key(target)
+    if not key:
+        return ""
+    bucket = _BOT_SELF_SENT_MSG_IDS.get(key)
+    if not bucket:
+        return ""
+    anchor_ts = float(since_monotonic or 0.0)
+    horizon = max(1.0, float(window_seconds or VOICE_SELF_ECHO_CORRELATION_WINDOW_SECONDS))
+    expected_clean = " ".join(str(expected_text or "").split()).strip()[:80]
+    fallback_mid = ""
+    for ts, mid, preview in reversed(bucket):
+        if anchor_ts > 0.0:
+            if ts < anchor_ts - 1.0:
+                continue
+            if ts > anchor_ts + horizon:
+                continue
+        if expected_clean and preview and (expected_clean in preview or preview in expected_clean):
+            return mid
+        if not fallback_mid:
+            fallback_mid = mid
+    return fallback_mid
+
+
 def _extract_sent_message_id(send_result: Any) -> str:
     """Extract a OneBot v11 message_id from ``send_result`` when the adapter returns it."""
     if isinstance(send_result, Mapping):
@@ -139,6 +310,102 @@ def _extract_sent_message_id(send_result: Any) -> str:
             if mid:
                 return mid
     return ""
+
+
+def _is_onebot_direct_group_text_chain(wire: Any) -> bool:
+    """Return True when ``wire`` can be sent in a single OneBot v11 ``send_group_msg`` call."""
+    chain = getattr(wire, "chain", None)
+    if not chain:
+        return False
+    for comp in chain:
+        name = type(comp).__name__
+        if name in {"Record", "Node", "Nodes", "File"}:
+            return False
+    return True
+
+
+async def _send_with_onebot_mid_capture(
+    event: Any,
+    wire: Any,
+    original_send: Any,
+    *args: Any,
+    capture_onebot_mid: bool = False,
+    **kwargs: Any,
+) -> tuple[Any, str]:
+    """Send ``wire`` while capturing OneBot v11 ``send_group_msg`` ``message_id`` when available.
+
+    ``AiocqhttpMessageEvent.send()`` discards the dict returned by ``bot.send_group_msg()``.
+    When sending a normal group text bubble through an unmodified ``AiocqhttpMessageEvent``,
+    dispatching through ``bot.call_action("send_group_msg", ...)`` + ``super().send(wire)``
+    preserves identical OneBot wire payloads and AstrBot bookkeeping while capturing the
+    exact self-sent ``message_id`` for group voice ``[Reply]`` anchoring.
+    """
+    if capture_onebot_mid and not args and not kwargs and _is_onebot_direct_group_text_chain(wire):
+        platform_getter = getattr(event, "get_platform_name", None)
+        platform_name = ""
+        if callable(platform_getter):
+            try:
+                platform_name = str(platform_getter() or "").strip().lower()
+            except Exception:
+                platform_name = ""
+        group_getter = getattr(event, "get_group_id", None)
+        group_id = ""
+        if callable(group_getter):
+            try:
+                group_id = str(group_getter() or "").strip()
+            except Exception:
+                group_id = ""
+        bot = getattr(event, "bot", None)
+        parser = getattr(event, "_parse_onebot_json", None)
+        bound_func = getattr(original_send, "__func__", None)
+        class_send = getattr(type(event), "send", None)
+        call_action = getattr(bot, "call_action", None)
+        send_group_msg = getattr(bot, "send_group_msg", None)
+        if (
+            platform_name == "aiocqhttp"
+            and group_id.isdigit()
+            and bot is not None
+            and (callable(call_action) or callable(send_group_msg))
+            and callable(parser)
+            and bound_func is class_send
+        ):
+            segments = await parser(wire)
+            if not segments:
+                return None, ""
+            routing_params: dict[str, Any] = {}
+            raw_msg = getattr(getattr(event, "message_obj", None), "raw_message", None)
+            if isinstance(raw_msg, Mapping) and raw_msg.get("self_id"):
+                routing_params["self_id"] = raw_msg["self_id"]
+            if callable(call_action):
+                raw_resp = await call_action(
+                    "send_group_msg",
+                    group_id=int(group_id),
+                    message=segments,
+                    **routing_params,
+                )
+            else:
+                raw_resp = await send_group_msg(
+                    group_id=int(group_id),
+                    message=segments,
+                    **routing_params,
+                )
+            sent_mid = _extract_sent_message_id(raw_resp)
+            try:
+                super_send = getattr(super(type(event), event), "send", None)
+                if callable(super_send):
+                    await super_send(wire)
+                elif hasattr(event, "_has_send_oper"):
+                    setattr(event, "_has_send_oper", True)
+            except Exception:
+                if hasattr(event, "_has_send_oper"):
+                    try:
+                        setattr(event, "_has_send_oper", True)
+                    except Exception:
+                        pass
+            return raw_resp, sent_mid
+
+    send_result = await original_send(wire, *args, **kwargs)
+    return send_result, _extract_sent_message_id(send_result)
 
 
 _DEFINITE_REJECTION_CLASS_NAMES = frozenset({
@@ -1617,10 +1884,11 @@ def prepare_core_reply_event(
             from . import core_reply_voice as voice_mod
             from .core_reply_reaction_delivery import prepare_deferred_core_reaction_image
             from .core_reply_voice import (
-                build_group_drift_bridge_text,
                 build_voice_failure_feedback_text,
                 prepare_deferred_whole_voice_stream,
                 release_pending_voice_claim,
+                resolve_group_drift_bridge_text,
+                resolve_voice_intent_tier,
                 stream_deferred_whole_voice,
             )
 
@@ -1637,6 +1905,17 @@ def prepare_core_reply_event(
                 if type(raw_baseline) is int and raw_baseline >= 0
                 else group_chat_activity_seq(session_key or event)
             )
+            raw_text_delivered_at = (
+                voice_spec.get("text_delivered_at")
+                if isinstance(voice_spec, Mapping)
+                else None
+            )
+            if isinstance(raw_text_delivered_at, (int, float)) and raw_text_delivered_at > 0:
+                text_delivered_at = float(raw_text_delivered_at)
+            elif isinstance(state.get("_last_text_sent_monotonic"), (int, float)):
+                text_delivered_at = float(state["_last_text_sent_monotonic"])
+            else:
+                text_delivered_at = time.monotonic()
 
             def _resolve_bridge_anchor_id(explicit_quote_id: str = "") -> str:
                 explicit = str(explicit_quote_id or "").strip()
@@ -1645,7 +1924,34 @@ def prepare_core_reply_event(
                 sent_mid = str(state.get("_last_sent_text_msg_id") or "").strip()
                 if sent_mid:
                     return sent_mid
+                if channel == "group":
+                    echo_mid = lookup_recent_bot_self_sent_message_id(
+                        session_key or event,
+                        since_monotonic=float(state.get("_last_text_sent_monotonic") or text_delivered_at),
+                        expected_text=str(state.get("_last_sent_text_preview") or ""),
+                    )
+                    if echo_mid:
+                        state["_last_sent_text_msg_id"] = echo_mid
+                        return echo_mid
                 return str(prepared_ctx.get("event_id") or "").strip()
+
+            def _should_drop_stale_group_ambient(
+                *,
+                tier: Any,
+                policy: Any,
+                intervening: int,
+                elapsed: float,
+            ) -> bool:
+                if channel != "group" or tier is not VoiceIntentTier.AMBIENT:
+                    return False
+                if policy is None:
+                    return False
+                if getattr(policy, "delivery_mode", "voice_and_text") == "voice_only":
+                    return False
+                max_stale = int(getattr(policy, "group_ambient_max_stale_seconds", 55) or 0)
+                if max_stale <= 0:
+                    return False
+                return elapsed >= max_stale and intervening >= VOICE_DRIFT_BRIDGE_MIN_INTERVENING
 
             def _current_intervening_group_messages(spec_override: Mapping[str, Any] | None = None) -> int:
                 if channel != "group":
@@ -1741,10 +2047,33 @@ def prepare_core_reply_event(
                 )
                 if plan is None:
                     return False
+                pre_synth_intervening = _current_intervening_group_messages(spec_for_drift)
+                pre_synth_elapsed = max(0.0, time.monotonic() - text_delivered_at)
+                if _should_drop_stale_group_ambient(
+                    tier=plan.tier,
+                    policy=plan.policy,
+                    intervening=pre_synth_intervening,
+                    elapsed=pre_synth_elapsed,
+                ):
+                    plan.note["state"] = "ambient_stale_dropped"
+                    plan.note["stale_elapsed_seconds"] = round(pre_synth_elapsed, 2)
+                    plan.note["intervening_group_messages"] = pre_synth_intervening
+                    if plan.claim is not None:
+                        plan.delivery.release(plan.claim, plan.claim["part_id"])
+                    release_pending_voice_claim(event)
+                    logger.info(
+                        "[CompanionV2] 群聊自发语音排队超时且话题已漂移，已安静放弃合成 "
+                        "event_ref=%s elapsed=%.1fs intervening=%d",
+                        prepared_ctx.get("event_ref", "unknown"),
+                        pre_synth_elapsed,
+                        pre_synth_intervening,
+                    )
+                    return False
                 pulse_task = _start_long_voice_presence_pulse(plan)
                 stream_report: dict[str, Any] = {}
                 delivered_clips = 0
                 bridge_sent = False
+                stale_dropped = False
                 try:
                     async for _idx, _total, chunk_chain, _lang in stream_deferred_whole_voice(
                         event,
@@ -1760,6 +2089,26 @@ def prepare_core_reply_event(
                             break
                         if delivered_clips == 0 and channel == "group":
                             intervening = _current_intervening_group_messages(spec_for_drift)
+                            elapsed_since_text = max(0.0, time.monotonic() - text_delivered_at)
+                            if _should_drop_stale_group_ambient(
+                                tier=plan.tier,
+                                policy=plan.policy,
+                                intervening=intervening,
+                                elapsed=elapsed_since_text,
+                            ):
+                                stale_dropped = True
+                                plan.note["state"] = "ambient_stale_dropped"
+                                plan.note["stale_elapsed_seconds"] = round(elapsed_since_text, 2)
+                                plan.note["intervening_group_messages"] = intervening
+                                release_pending_voice_claim(event)
+                                logger.info(
+                                    "[CompanionV2] 群聊自发语音合成滞后且话题已漂移，已安静放弃发送 "
+                                    "event_ref=%s elapsed=%.1fs intervening=%d",
+                                    prepared_ctx.get("event_ref", "unknown"),
+                                    elapsed_since_text,
+                                    intervening,
+                                )
+                                break
                             anchor_id = _resolve_bridge_anchor_id(unit_quote_id)
                             need_bridge = bool(
                                 anchor_id
@@ -1769,15 +2118,24 @@ def prepare_core_reply_event(
                                 )
                             )
                             if need_bridge:
-                                bridge_text = build_group_drift_bridge_text(
+                                bridge_text, bridge_source = await resolve_group_drift_bridge_text(
                                     plan.tier,
+                                    policy=plan.policy,
                                     prepared=prepared_ctx,
+                                    application=state.get("application"),
+                                    speech=plan.speech,
                                     slot_context=unit_slot_context,
                                 )
-                                bridge_sent = await _send_text_bridge_or_feedback(
-                                    bridge_text,
-                                    anchor_id=anchor_id,
+                                plan.note["drift_bridge_mode"] = getattr(
+                                    plan.policy, "drift_bridge_mode", "persona_llm"
                                 )
+                                plan.note["drift_bridge_source"] = bridge_source
+                                plan.note["drift_bridge_anchor_id"] = anchor_id
+                                if bridge_text:
+                                    bridge_sent = await _send_text_bridge_or_feedback(
+                                        bridge_text,
+                                        anchor_id=anchor_id,
+                                    )
                                 plan.note["drift_bridge_sent"] = bridge_sent
                                 plan.note["intervening_group_messages"] = intervening
                         sent_ok = await _send_deferred_media_chain(
@@ -1788,6 +2146,8 @@ def prepare_core_reply_event(
                         if sent_ok:
                             delivered_clips += 1
                     plan.note["delivered_clips"] = delivered_clips
+                    if stale_dropped:
+                        return False
                     aborted = bool(
                         state.get("silent_suppressed")
                         or state.get("recall_aborted")
@@ -1844,148 +2204,200 @@ def prepare_core_reply_event(
 
             try:
                 if voice_spec is not None and callable(voice_spec.get("renderer")):
-                    voice_lock = _session_voice_turn_lock(session_key)
-                    async with voice_lock:
-                        if use_multitarget_voice:
-                            claimed_any_slot_voice = False
-                            for slot_item in slot_specs:
-                                if state.get("silent_suppressed") or state.get("recall_aborted"):
-                                    break
-                                slot_repair_fn = None
-                                base_repair_fn = voice_spec.get("repair_fn")
-                                if callable(base_repair_fn):
-                                    slot_vis = slot_item.get("visible_text", "")
+                    if use_multitarget_voice:
+                        queued_tier = (
+                            VoiceIntentTier.EXPLICIT
+                            if any(
+                                resolve_voice_intent_tier(
+                                    prepared_ctx,
+                                    speech=str(item.get("visible_text") or ""),
+                                    spans=item.get("spans", ()),
+                                    singing=bool(item.get("singing", False)),
+                                    slot_context=item,
+                                )
+                                is VoiceIntentTier.EXPLICIT
+                                for item in slot_specs
+                            )
+                            else VoiceIntentTier.AMBIENT
+                        )
+                    else:
+                        queued_tier = resolve_voice_intent_tier(
+                            prepared_ctx,
+                            speech=str(voice_spec.get("visible_text") or ""),
+                            spans=voice_spec.get("spans", ()),
+                            singing=bool(voice_spec.get("singing", False)),
+                            slot_context=(
+                                voice_spec.get("slot_context")
+                                if isinstance(voice_spec.get("slot_context"), Mapping)
+                                else None
+                            ),
+                        )
+                    voice_queue = _session_voice_turn_queue(session_key)
+                    acquired_voice_turn = await voice_queue.acquire(
+                        tier=queued_tier,
+                        event_ref=str(prepared_ctx.get("event_ref") or ""),
+                    )
+                    if not acquired_voice_turn:
+                        diagnostics = state.setdefault("_voice_reply_diagnostics", [])
+                        diagnostics.append(
+                            {
+                                "segment": 1,
+                                "state": "ambient_preempted",
+                                "intent_tier": queued_tier.value,
+                                "deferred_whole": True,
+                                "progressive": True,
+                            }
+                        )
+                        release_pending_voice_claim(event)
+                        logger.info(
+                            "[CompanionV2] 排队中的自发语音已被更新轮次抢占取消 event_ref=%s session=%s",
+                            prepared_ctx.get("event_ref", "unknown"),
+                            session_key or "-",
+                        )
+                    else:
+                        try:
+                            if use_multitarget_voice:
+                                claimed_any_slot_voice = False
+                                for slot_item in slot_specs:
+                                    if state.get("silent_suppressed") or state.get("recall_aborted"):
+                                        break
+                                    slot_repair_fn = None
+                                    base_repair_fn = voice_spec.get("repair_fn")
+                                    if callable(base_repair_fn):
+                                        slot_vis = slot_item.get("visible_text", "")
 
-                                    def _slot_repair(_v=slot_vis, _fn=base_repair_fn):
-                                        return _fn(_v)
+                                        def _slot_repair(_v=slot_vis, _fn=base_repair_fn):
+                                            return _fn(_v)
 
-                                    slot_repair_fn = _slot_repair
-                                try:
-                                    if use_patched_legacy_synth:
-                                        slot_chain = await voice_mod.synthesize_deferred_whole_voice(
+                                        slot_repair_fn = _slot_repair
+                                    try:
+                                        if use_patched_legacy_synth:
+                                            slot_chain = await voice_mod.synthesize_deferred_whole_voice(
+                                                event,
+                                                state["prepared"],
+                                                visible_text=slot_item.get("visible_text", ""),
+                                                spans=slot_item.get("spans", ()),
+                                                singing=bool(slot_item.get("singing", False)),
+                                                renderer=voice_spec["renderer"],
+                                                delivery=voice_spec.get("delivery"),
+                                                authorize=authorize_delivery,
+                                                skip_cooldown_claim=claimed_any_slot_voice,
+                                                repair_fn=slot_repair_fn,
+                                                slot_context=slot_item,
+                                            )
+                                            if slot_chain is not None:
+                                                claimed_any_slot_voice = True
+                                                await _send_deferred_media_chain(
+                                                    slot_chain,
+                                                    is_voice=True,
+                                                    quote_msg_id=str(slot_item.get("quote_msg_id") or ""),
+                                                )
+                                        else:
+                                            delivered_slot = await _deliver_streamed_voice_unit(
+                                                unit_visible=slot_item.get("visible_text", ""),
+                                                unit_spans=slot_item.get("spans", ()),
+                                                unit_singing=bool(slot_item.get("singing", False)),
+                                                unit_renderer=voice_spec["renderer"],
+                                                unit_delivery=voice_spec.get("delivery"),
+                                                unit_repair_fn=slot_repair_fn,
+                                                unit_quote_id=str(slot_item.get("quote_msg_id") or ""),
+                                                unit_slot_context=slot_item,
+                                                skip_cooldown_claim=claimed_any_slot_voice,
+                                                force_multitarget_bridge=True,
+                                                spec_for_drift=voice_spec,
+                                            )
+                                            if delivered_slot:
+                                                claimed_any_slot_voice = True
+                                    except asyncio.CancelledError:
+                                        raise
+                                    except Exception as error:
+                                        release_pending_voice_claim(event)
+                                        logger.warning(
+                                            "[CompanionV2] 异步多目标分槽语音发送跳过 event_ref=%s slot=%s error_type=%s",
+                                            prepared_ctx.get("event_ref", "unknown"),
+                                            slot_item.get("slot", "-"),
+                                            type(error).__name__,
+                                        )
+                            else:
+                                single_quote_override = str(voice_spec.get("quote_msg_id") or "")
+                                single_slot_context = voice_spec.get("slot_context")
+                                if use_patched_legacy_synth:
+                                    single_synth_kwargs = {
+                                        "visible_text": voice_spec.get("visible_text", ""),
+                                        "spans": voice_spec.get("spans", ()),
+                                        "singing": bool(voice_spec.get("singing", False)),
+                                        "renderer": voice_spec["renderer"],
+                                        "delivery": voice_spec.get("delivery"),
+                                        "authorize": authorize_delivery,
+                                        "repair_fn": voice_spec.get("repair_fn"),
+                                    }
+                                    if isinstance(single_slot_context, Mapping):
+                                        single_synth_kwargs["slot_context"] = single_slot_context
+                                    voice_task = asyncio.create_task(
+                                        voice_mod.synthesize_deferred_whole_voice(
                                             event,
                                             state["prepared"],
-                                            visible_text=slot_item.get("visible_text", ""),
-                                            spans=slot_item.get("spans", ()),
-                                            singing=bool(slot_item.get("singing", False)),
-                                            renderer=voice_spec["renderer"],
-                                            delivery=voice_spec.get("delivery"),
-                                            authorize=authorize_delivery,
-                                            skip_cooldown_claim=claimed_any_slot_voice,
-                                            repair_fn=slot_repair_fn,
-                                            slot_context=slot_item,
+                                            **single_synth_kwargs,
                                         )
-                                        if slot_chain is not None:
-                                            claimed_any_slot_voice = True
+                                    )
+                                    try:
+                                        voice_chain = await voice_task
+                                    except asyncio.CancelledError:
+                                        raise
+                                    except Exception as error:
+                                        release_pending_voice_claim(event)
+                                        logger.warning(
+                                            "[CompanionV2] 异步整轮语音准备跳过 event_ref=%s error_type=%s",
+                                            prepared_ctx.get("event_ref", "unknown"),
+                                            type(error).__name__,
+                                        )
+                                        voice_chain = None
+                                    if voice_chain is not None:
+                                        try:
                                             await _send_deferred_media_chain(
-                                                slot_chain,
+                                                voice_chain,
                                                 is_voice=True,
-                                                quote_msg_id=str(slot_item.get("quote_msg_id") or ""),
+                                                quote_msg_id=single_quote_override,
                                             )
-                                    else:
-                                        delivered_slot = await _deliver_streamed_voice_unit(
-                                            unit_visible=slot_item.get("visible_text", ""),
-                                            unit_spans=slot_item.get("spans", ()),
-                                            unit_singing=bool(slot_item.get("singing", False)),
+                                        except asyncio.CancelledError:
+                                            raise
+                                        except Exception as error:
+                                            release_pending_voice_claim(event)
+                                            logger.warning(
+                                                "[CompanionV2] 异步整轮语音发送跳过 event_ref=%s error_type=%s",
+                                                prepared_ctx.get("event_ref", "unknown"),
+                                                type(error).__name__,
+                                            )
+                                else:
+                                    try:
+                                        await _deliver_streamed_voice_unit(
+                                            unit_visible=voice_spec.get("visible_text", ""),
+                                            unit_spans=voice_spec.get("spans", ()),
+                                            unit_singing=bool(voice_spec.get("singing", False)),
                                             unit_renderer=voice_spec["renderer"],
                                             unit_delivery=voice_spec.get("delivery"),
-                                            unit_repair_fn=slot_repair_fn,
-                                            unit_quote_id=str(slot_item.get("quote_msg_id") or ""),
-                                            unit_slot_context=slot_item,
-                                            skip_cooldown_claim=claimed_any_slot_voice,
-                                            force_multitarget_bridge=True,
+                                            unit_repair_fn=voice_spec.get("repair_fn"),
+                                            unit_quote_id=single_quote_override,
+                                            unit_slot_context=(
+                                                single_slot_context
+                                                if isinstance(single_slot_context, Mapping)
+                                                else None
+                                            ),
+                                            skip_cooldown_claim=False,
+                                            force_multitarget_bridge=False,
                                             spec_for_drift=voice_spec,
-                                        )
-                                        if delivered_slot:
-                                            claimed_any_slot_voice = True
-                                except asyncio.CancelledError:
-                                    raise
-                                except Exception as error:
-                                    release_pending_voice_claim(event)
-                                    logger.warning(
-                                        "[CompanionV2] 异步多目标分槽语音发送跳过 event_ref=%s slot=%s error_type=%s",
-                                        prepared_ctx.get("event_ref", "unknown"),
-                                        slot_item.get("slot", "-"),
-                                        type(error).__name__,
-                                    )
-                        else:
-                            single_quote_override = str(voice_spec.get("quote_msg_id") or "")
-                            single_slot_context = voice_spec.get("slot_context")
-                            if use_patched_legacy_synth:
-                                single_synth_kwargs = {
-                                    "visible_text": voice_spec.get("visible_text", ""),
-                                    "spans": voice_spec.get("spans", ()),
-                                    "singing": bool(voice_spec.get("singing", False)),
-                                    "renderer": voice_spec["renderer"],
-                                    "delivery": voice_spec.get("delivery"),
-                                    "authorize": authorize_delivery,
-                                    "repair_fn": voice_spec.get("repair_fn"),
-                                }
-                                if isinstance(single_slot_context, Mapping):
-                                    single_synth_kwargs["slot_context"] = single_slot_context
-                                voice_task = asyncio.create_task(
-                                    voice_mod.synthesize_deferred_whole_voice(
-                                        event,
-                                        state["prepared"],
-                                        **single_synth_kwargs,
-                                    )
-                                )
-                                try:
-                                    voice_chain = await voice_task
-                                except asyncio.CancelledError:
-                                    raise
-                                except Exception as error:
-                                    release_pending_voice_claim(event)
-                                    logger.warning(
-                                        "[CompanionV2] 异步整轮语音准备跳过 event_ref=%s error_type=%s",
-                                        prepared_ctx.get("event_ref", "unknown"),
-                                        type(error).__name__,
-                                    )
-                                    voice_chain = None
-                                if voice_chain is not None:
-                                    try:
-                                        await _send_deferred_media_chain(
-                                            voice_chain,
-                                            is_voice=True,
-                                            quote_msg_id=single_quote_override,
                                         )
                                     except asyncio.CancelledError:
                                         raise
                                     except Exception as error:
                                         release_pending_voice_claim(event)
                                         logger.warning(
-                                            "[CompanionV2] 异步整轮语音发送跳过 event_ref=%s error_type=%s",
+                                            "[CompanionV2] 渐进式整轮语音发送跳过 event_ref=%s error_type=%s",
                                             prepared_ctx.get("event_ref", "unknown"),
                                             type(error).__name__,
                                         )
-                            else:
-                                try:
-                                    await _deliver_streamed_voice_unit(
-                                        unit_visible=voice_spec.get("visible_text", ""),
-                                        unit_spans=voice_spec.get("spans", ()),
-                                        unit_singing=bool(voice_spec.get("singing", False)),
-                                        unit_renderer=voice_spec["renderer"],
-                                        unit_delivery=voice_spec.get("delivery"),
-                                        unit_repair_fn=voice_spec.get("repair_fn"),
-                                        unit_quote_id=single_quote_override,
-                                        unit_slot_context=(
-                                            single_slot_context
-                                            if isinstance(single_slot_context, Mapping)
-                                            else None
-                                        ),
-                                        skip_cooldown_claim=False,
-                                        force_multitarget_bridge=False,
-                                        spec_for_drift=voice_spec,
-                                    )
-                                except asyncio.CancelledError:
-                                    raise
-                                except Exception as error:
-                                    release_pending_voice_claim(event)
-                                    logger.warning(
-                                        "[CompanionV2] 渐进式整轮语音发送跳过 event_ref=%s error_type=%s",
-                                        prepared_ctx.get("event_ref", "unknown"),
-                                        type(error).__name__,
-                                    )
+                        finally:
+                            voice_queue.release()
 
                 if reaction_task is not None:
                     try:
@@ -2205,7 +2617,14 @@ def prepare_core_reply_event(
                 observe_generated_image_send(image_delivery, part, "started")
                 observe_core_behavior_delivery(event, part, "started")
                 try:
-                    send_result = await state["_original_send"](wire, *args, **kwargs)
+                    send_result, captured_mid = await _send_with_onebot_mid_capture(
+                        event,
+                        wire,
+                        state["_original_send"],
+                        *args,
+                        capture_onebot_mid=not current_has_record,
+                        **kwargs,
+                    )
                 except BaseException as error:
                     if is_definite_platform_rejection(error):
                         release_pending_voice_claim(event)
@@ -2231,9 +2650,13 @@ def prepare_core_reply_event(
                     raise TaskError("core_reply_platform_unavailable", "the platform did not accept this reply")
                 result = send_result
                 if not current_has_record:
-                    sent_mid = _extract_sent_message_id(send_result)
+                    sent_mid = captured_mid or _extract_sent_message_id(send_result)
                     if sent_mid:
                         state["_last_sent_text_msg_id"] = sent_mid
+                    state["_last_text_sent_monotonic"] = time.monotonic()
+                    preview_txt = sent_core_text(part).strip()
+                    if preview_txt:
+                        state["_last_sent_text_preview"] = preview_txt[:120]
                 _record_qq_send(had_record=current_has_record)
                 state["send_returns"] += 1
                 record_core_reply_delivery(event, part)

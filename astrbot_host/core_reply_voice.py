@@ -1008,6 +1008,12 @@ async def _render_chunk(
         render_options["chunk_index"] = chunk_index
     if chunk_count > 1 and _callable_accepts_kwarg(renderer, "chunk_count"):
         render_options["chunk_count"] = chunk_count
+    idle_timeout = getattr(policy, "stream_read_idle_timeout_seconds", None)
+    if (
+        isinstance(idle_timeout, (int, float))
+        and _callable_accepts_kwarg(renderer, "stream_read_idle_timeout_seconds")
+    ):
+        render_options["stream_read_idle_timeout_seconds"] = idle_timeout
     if singing:
         render_options["singing"] = True
         umo = getattr(event, "unified_msg_origin", "")
@@ -1227,21 +1233,264 @@ def resolve_voice_intent_tier(
     )
 
 
+VOICE_DRIFT_BRIDGE_SYSTEM_PROMPT = (
+    "你在群聊里刚录好一条语音，但群里已经刷过几条新消息。"
+    "因为语音气泡本身不能直接挂引用回复，你要先引用刚才那条消息、随手敲一句极短的中文聊天引子，紧接着把语音发出去。\n"
+    "要求：\n"
+    "1. 只输出这一句引子本身，严格控制在 3 到 12 个汉字以内（可含自然句末标点，不换行）。\n"
+    "2. 必须是角色本人在群里随手打字的第一人称口吻，彻底贴合人设摘要的冷暖、脾气与说话习惯（高冷就简练克制，温柔就轻软自然，嘴硬就略带傲娇）；人设摘要为空时保持平实自然。\n"
+    "3. tier=explicit 表示群友刚才主动想听你发语音、念台词、唱歌或耳语，可顺势示意录好了、拿去听；"
+    "tier=ambient 表示没人点单、只是你自己顺手把刚聊的内容念了一段，像真人随口补条语音那样自然带过。\n"
+    "4. 即使语音片段本身是日语或其他外语，这句群聊文字引子也用自然中文（除非人设明确规定日常打字只用外语）。\n"
+    "5. 严禁出现引号、书名号、括号动作描写、星号旁白、颜文字堆砌，严禁使用“刚才那段话的语音”“语音已生成”“补发语音如下”这类第三人称播报或客服腔，也不要复读整段语音原文。"
+)
+
+VOICE_DRIFT_BRIDGE_USER_TEMPLATE = (
+    "tier: {tier}\n"
+    "人设语气摘要: {persona_brief}\n"
+    "即将发出的语音片段: {spoken_excerpt}"
+)
+
+VOICE_DRIFT_BRIDGE_MINIMAL_EXPLICIT = "刚录好，听吧。"
+VOICE_DRIFT_BRIDGE_MINIMAL_AMBIENT = "顺手录了一段。"
+VOICE_DRIFT_BRIDGE_LLM_TIMEOUT_SECONDS = 2.5
+_VOICE_DRIFT_STAGE_MARKERS = frozenset("[]()（）*<>")
+_VOICE_DRIFT_LIGHT_TASK_KINDS = (
+    "conversation.expression",
+    "proactive.cadence",
+    "state.review",
+    "conversation.reply",
+)
+
+
+def sanitize_voice_drift_bridge_line(raw: Any) -> str:
+    """Validate an auxiliary-LLM drift bridge line with pure structural checks (zero wordlist)."""
+    if not isinstance(raw, str):
+        return ""
+    if "\n" in raw or "\r" in raw:
+        return ""
+    cleaned = raw.strip().strip("\"'“”‘’「」『』").strip()
+    cleaned = " ".join(cleaned.split())
+    if not cleaned:
+        return ""
+    if any(ch in _VOICE_DRIFT_STAGE_MARKERS for ch in cleaned):
+        return ""
+    if len(cleaned) < 2 or len(cleaned) > 16:
+        return ""
+    return cleaned
+
+
+def _extract_voice_drift_persona_brief(
+    prepared: Mapping[str, Any] | None = None,
+    application: Any = None,
+) -> str:
+    """Extract a short persona tone brief (<=240 chars) without touching main session KV cache."""
+    if isinstance(prepared, Mapping):
+        for key in ("voice_drift_persona_brief", "persona_brief", "role_persona_brief"):
+            val = prepared.get(key)
+            if isinstance(val, str) and val.strip():
+                return " ".join(val.split()).strip()[:240]
+        parts: list[str] = []
+        role_name = str(prepared.get("role_display_name") or prepared.get("role_name") or "").strip()
+        if role_name:
+            parts.append(f"角色：{role_name}")
+        style_hint = str(prepared.get("style_prompt") or "").strip()
+        if style_hint:
+            parts.append(style_hint)
+        if parts:
+            return "；".join(parts)[:240]
+    context = prepared.get("context") if isinstance(prepared, Mapping) else None
+    role_obj = getattr(getattr(context, "role_binding", None), "role", None)
+    role_label = str(getattr(role_obj, "display_name", "") or getattr(role_obj, "subject_id", "") or "").strip()
+    if role_label and application is not None:
+        personas = getattr(getattr(application, "settings", None), "personas", None)
+        if isinstance(personas, Mapping):
+            persona_cfg = personas.get(role_label)
+            if isinstance(persona_cfg, Mapping):
+                summary = str(persona_cfg.get("summary") or persona_cfg.get("style_prompt") or "").strip()
+                if summary:
+                    return " ".join(summary.split())[:240]
+    return f"角色：{role_label}"[:240] if role_label else ""
+
+
+def _resolve_voice_drift_aux_provider(application: Any, context: Any = None):
+    """Best-effort resolve a lightweight auxiliary LLM provider from the V2 Task Model Router."""
+    if application is None:
+        return None
+    host_context = (
+        getattr(application, "host_context", None)
+        or getattr(application, "context", None)
+        or getattr(getattr(application, "controller", None), "context", None)
+    )
+    get_provider = getattr(host_context, "get_provider_by_id", None) if host_context is not None else None
+    if not callable(get_provider):
+        return None
+    router = getattr(application, "router", None) or getattr(getattr(application, "gateway", None), "router", None)
+    configuration = getattr(application, "configuration", None) or getattr(router, "configuration", None)
+    candidate_ids: list[str] = []
+    if router is not None and configuration is not None and context is not None:
+        try:
+            from companion_v2.configuration.models import ConfigLayer, ConfigTarget
+            target = ConfigTarget(
+                context.scope.installation_id,
+                ConfigLayer.WINDOW,
+                context.role_binding.role,
+                context.scope,
+            )
+        except Exception:
+            target = None
+        profiles = getattr(router, "profiles", None) or {}
+        if target is not None:
+            for kind in _VOICE_DRIFT_LIGHT_TASK_KINDS:
+                profile = profiles.get(kind)
+                if profile is None:
+                    continue
+                try:
+                    outcome = configuration.read(context.actor, target=target, group_id=profile.group)
+                    snapshot = outcome.unwrap() if getattr(outcome, "is_success", False) else None
+                    if snapshot is not None:
+                        for suffix in (".provider", ".fallback"):
+                            field = snapshot.fields.get(profile.group + suffix)
+                            pid = str(getattr(field, "value", "") or "").strip()
+                            if pid and pid not in candidate_ids:
+                                candidate_ids.append(pid)
+                except Exception:
+                    pass
+                default_pid = str(getattr(profile, "default_provider", "") or "").strip()
+                if default_pid and default_pid not in candidate_ids:
+                    candidate_ids.append(default_pid)
+    for provider_id in candidate_ids:
+        try:
+            provider = get_provider(provider_id)
+        except Exception:
+            provider = None
+        if provider is not None and callable(getattr(provider, "text_chat", None)):
+            return provider
+    get_using = getattr(host_context, "get_using_provider", None)
+    if callable(get_using):
+        try:
+            provider = get_using()
+            if provider is not None and callable(getattr(provider, "text_chat", None)):
+                return provider
+        except Exception:
+            pass
+    return None
+
+
+def _extract_llm_response_text(result: Any) -> str:
+    if isinstance(result, str):
+        return result
+    for attr in ("completion_text", "text", "content"):
+        val = getattr(result, attr, None)
+        if isinstance(val, str) and val.strip():
+            return val
+    if isinstance(result, Mapping):
+        for key in ("completion_text", "text", "content"):
+            val = result.get(key)
+            if isinstance(val, str) and val.strip():
+                return val
+    return ""
+
+
 def build_group_drift_bridge_text(
     tier: VoiceIntentTier,
     *,
     prepared: Mapping[str, Any] | None = None,
     slot_context: Mapping[str, Any] | None = None,
 ) -> str:
-    """Build one ultra-short contextual anchor line before clip 1 when group chat drifted."""
+    """Build one ultra-short natural minimal anchor line before clip 1 (Mode B / fallback)."""
     del slot_context
     if isinstance(prepared, Mapping):
         custom = prepared.get("voice_drift_bridge_text")
         if isinstance(custom, str) and custom.strip():
             return custom.strip()[:48]
     if tier is VoiceIntentTier.EXPLICIT:
-        return "刚才那段语音录好了"
-    return "刚才那段话的语音"
+        return VOICE_DRIFT_BRIDGE_MINIMAL_EXPLICIT
+    return VOICE_DRIFT_BRIDGE_MINIMAL_AMBIENT
+
+
+async def resolve_group_drift_bridge_text(
+    tier: VoiceIntentTier,
+    *,
+    policy: VoiceReplyPolicy | None = None,
+    prepared: Mapping[str, Any] | None = None,
+    application: Any = None,
+    speech: str = "",
+    slot_context: Mapping[str, Any] | None = None,
+    timeout_seconds: float = VOICE_DRIFT_BRIDGE_LLM_TIMEOUT_SECONDS,
+) -> tuple[str, str]:
+    """Resolve Mode A (persona_llm) / Mode B (minimal) / Mode C (off) group voice drift bridge.
+
+    Returns ``(bridge_text, source)`` where ``source`` is one of ``"off"``, ``"custom"``,
+    ``"minimal"``, ``"persona_llm"``, or ``"minimal_fallback"``. Never raises.
+    """
+    mode = str(getattr(policy, "drift_bridge_mode", "persona_llm") or "persona_llm").strip().lower()
+    if mode == "off":
+        return "", "off"
+    if isinstance(prepared, Mapping):
+        custom = prepared.get("voice_drift_bridge_text")
+        if isinstance(custom, str) and custom.strip():
+            return custom.strip()[:48], "custom"
+    minimal = build_group_drift_bridge_text(tier, prepared=prepared, slot_context=slot_context)
+    if mode == "minimal":
+        return minimal, "minimal"
+
+    persona_brief = _extract_voice_drift_persona_brief(prepared, application)
+    spoken_excerpt = " ".join(visible_speech(speech or "").split()).strip()[:80]
+    user_prompt = VOICE_DRIFT_BRIDGE_USER_TEMPLATE.format(
+        tier=tier.value,
+        persona_brief=persona_brief or "（未提供，保持自然平实）",
+        spoken_excerpt=spoken_excerpt or "（一段刚录好的语音）",
+    )
+
+    aux_callable = None
+    if isinstance(prepared, Mapping) and callable(prepared.get("voice_drift_bridge_llm")):
+        aux_callable = prepared["voice_drift_bridge_llm"]
+    elif application is not None and callable(getattr(application, "voice_drift_bridge_llm", None)):
+        aux_callable = getattr(application, "voice_drift_bridge_llm")
+
+    budget = max(0.2, float(timeout_seconds or VOICE_DRIFT_BRIDGE_LLM_TIMEOUT_SECONDS))
+    try:
+        raw_out = None
+        if aux_callable is not None:
+            call = aux_callable(
+                system_prompt=VOICE_DRIFT_BRIDGE_SYSTEM_PROMPT,
+                user_prompt=user_prompt,
+                tier=tier.value,
+                persona_brief=persona_brief,
+                spoken_excerpt=spoken_excerpt,
+            )
+            raw_out = await asyncio.wait_for(call, timeout=budget) if inspect.isawaitable(call) else call
+        else:
+            context = prepared.get("context") if isinstance(prepared, Mapping) else None
+            provider = _resolve_voice_drift_aux_provider(application, context)
+            if provider is not None:
+                text_chat = getattr(provider, "text_chat", None)
+                if callable(text_chat):
+                    call_kwargs: dict[str, Any] = {
+                        "prompt": user_prompt,
+                        "system_prompt": VOICE_DRIFT_BRIDGE_SYSTEM_PROMPT,
+                    }
+                    try:
+                        sig = inspect.signature(text_chat)
+                        if "temperature" in sig.parameters:
+                            call_kwargs["temperature"] = 0.45
+                        if "max_tokens" in sig.parameters:
+                            call_kwargs["max_tokens"] = 24
+                    except (TypeError, ValueError):
+                        pass
+                    raw_out = await asyncio.wait_for(text_chat(**call_kwargs), timeout=budget)
+        candidate = sanitize_voice_drift_bridge_line(_extract_llm_response_text(raw_out))
+        if candidate:
+            return candidate, "persona_llm"
+    except asyncio.CancelledError:
+        raise
+    except Exception as error:
+        logger.debug(
+            "[CompanionV2] 群聊语音人设桥接轻量调用降级至极简短句 error_type=%s",
+            type(error).__name__,
+        )
+    return minimal, "minimal_fallback"
 
 
 def build_voice_failure_feedback_text(

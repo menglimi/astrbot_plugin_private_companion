@@ -464,6 +464,9 @@ def validate(values):
         "voice_asmr_ear_motion",
         "voice_asmr_qq_stereo_mode",
         "voice_asmr_room_tone",
+        "voice_drift_bridge_mode",
+        "voice_group_ambient_max_stale_seconds",
+        "voice_stream_read_idle_timeout_seconds",
     }
     air = set(GROUP_AIR_DEFAULTS)
     air_core = air - GROUP_AIR_OPTIONAL_FIELDS
@@ -627,6 +630,8 @@ def configuration_fields(segmentation, streaming, gap, voice=None):
               "part_gap_min_ms": (100, 60000), "part_gap_max_ms": (100, 60000),
               "part_gap_log_base": (1.1, 5.0),
               "voice_max_speech_chars": (1, 10000), "voice_timeout_seconds": (1, 300),
+              "voice_group_ambient_max_stale_seconds": (0, 600),
+              "voice_stream_read_idle_timeout_seconds": (0, 180),
               "reply_diagnostic_limit": (10, 300),
               **GROUP_AIR_LIMITS, **GROUP_CONTINUATION_LIMITS, **GROUP_DEBOUNCE_LIMITS, **PRIVATE_CLOSING_LIMITS,
               **PRIVATE_DEBOUNCE_LIMITS, **PRIVATE_REPLY_DECISION_LIMITS, **GROUP_WAKEUP_LIMITS, **OUTBOUND_LIMITS}
