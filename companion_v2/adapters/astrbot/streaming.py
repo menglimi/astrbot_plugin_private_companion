@@ -13,6 +13,13 @@ from types import SimpleNamespace
 from .native import native_id
 
 
+def _response_id(chunk):
+    value = getattr(chunk, "id", None)
+    if type(value) not in (str, int) or (isinstance(value, str) and not value.strip()):
+        return None
+    return native_id(value)
+
+
 class StreamTranscript:
     def __init__(self, client, on_content=None):
         self.client = client
@@ -46,10 +53,12 @@ class StreamTranscript:
             self.first_chunk_ms = round((perf_counter() - self._started_at) * 1000, 1)
         if self.chunks > 262144:
             raise ValueError("stream has too many chunks")
-        identifier = native_id(chunk.id)
+        # Some relays omit the ID on content or usage frames. Only a real ID
+        # can bind the stream, and a later blank frame cannot reset that binding.
+        identifier = _response_id(chunk)
         if self.response_id is None:
             self.response_id = identifier
-        if identifier != self.response_id or len(chunk.choices) > 1:
+        if (identifier is not None and identifier != self.response_id) or len(chunk.choices) > 1:
             raise ValueError("stream changed response identity or choice")
         choice = chunk.choices[0] if chunk.choices else None
         usage = getattr(chunk, "usage", None) or getattr(choice, "usage", None)
@@ -67,7 +76,7 @@ class StreamTranscript:
                     cache_creation_tokens=usage.get("cache_creation_tokens"),
                     cache_creation=SimpleNamespace(**usage["cache_creation"])
                         if isinstance(usage.get("cache_creation"), dict) else usage.get("cache_creation"))
-            self.usage_receipt = SimpleNamespace(id=identifier, usage=usage)
+            self.usage_receipt = SimpleNamespace(id=self.response_id, usage=usage)
         if choice is None:
             return
         if choice.index != 0:
@@ -135,7 +144,10 @@ class StreamTranscript:
         if not self.ended or self.finish is None or len(raw.choices) != 1:
             raise ValueError("stream never completed")
         choice = raw.choices[0]
-        if (raw.id != self.response_id or choice.finish_reason != self.finish
+        # The SDK may keep the first frame's blank ID in the assembled response.
+        assembled_id = _response_id(raw)
+        if ((assembled_id is not None and assembled_id != self.response_id)
+                or choice.finish_reason != self.finish
                 or (choice.message.content or "") != "".join(self.content)):
             raise ValueError("native stream assembly lost or changed content")
         calls = choice.message.tool_calls or ()

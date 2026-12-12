@@ -80,6 +80,25 @@ class AstrBotReplyStreamingTests(StreamingFixture, unittest.IsolatedAsyncioTestC
         self.assertTrue(all(c["stream_options"] == {"include_usage": True} for c in self.client_state.calls[1:]))
         self.assertEqual(self.native.provider.client.max_retries, 2)
 
+    async def test_blank_stream_ids_preserve_usage_and_only_bind_real_ids(self):
+        envelope = await self.envelope()
+        fallback_receipts = set()
+        for first, last in (("", ""), ("   ", ""), ("", "real-id"), ("real-id", "")):
+            async def respond(_):
+                return [chunk(final_text(), identifier=first), chunk(finish="stop", identifier=last),
+                        chunk(usage=USAGE, identifier="")]
+            self.client_state.behavior = respond
+            with self.subTest(first=first, last=last):
+                result = await self.native_model.generate(envelope)
+                self.assertEqual(result.status, "generated", result.failure)
+                self.assertEqual(result.usage, EXPECTED_USAGE)
+                if "real-id" in (first, last):
+                    self.assertTrue(result.receipt_ref.endswith(":real-id"))
+                else:
+                    fallback_receipts.add(result.receipt_ref)
+        self.assertEqual(len(fallback_receipts), 2)
+        self.assertEqual(len(self.client_state.calls), 4)
+
     async def test_incremental_tool_arguments_are_executed_only_after_full_round(self):
         alias = tool_alias("memo.list")
         async def respond(_):
@@ -105,6 +124,7 @@ class AstrBotReplyStreamingTests(StreamingFixture, unittest.IsolatedAsyncioTestC
             "malformed_json": text_chunks(valid[:-2]),
             "midstream_error": [chunk(valid[:12]), TimeoutError("synthetic private endpoint")],
             "changed_id": [chunk(valid[:5]), chunk(valid[5:], identifier="stream-2"), chunk(finish="stop")],
+            "changed_id_after_blank": [chunk(valid), chunk(identifier=""), chunk(finish="stop", identifier="stream-2")],
             "late_text": text_chunks(valid) + [chunk("late")],
             "duplicate_final_text": text_chunks(valid) + [chunk(valid)],
             "refusal": [chunk(refusal="拒绝"), *text_chunks(valid)],
@@ -161,7 +181,7 @@ class AstrBotReplyStreamingTests(StreamingFixture, unittest.IsolatedAsyncioTestC
         for field in ("persona", "provider"):
             async def change():
                 if field == "persona":
-                    self.native.selected = "other"
+                    self.select_window_persona("other")
                 else:
                     self.native.provider.model_name = "other"
             async def respond(_):
@@ -172,15 +192,25 @@ class AstrBotReplyStreamingTests(StreamingFixture, unittest.IsolatedAsyncioTestC
                 self.assertEqual(result.status, "unknown")
                 self.assertEqual(result.usage, EXPECTED_USAGE)
                 self.assertIsNone(result.draft)
-            self.native.selected = "original"
+            self.select_window_persona("original")
             self.native.provider.model_name = "fixture"
 
-    async def test_background_structured_writing_retains_original_transport(self):
+    async def test_background_writing_with_blank_ids_and_explicit_stream_opt_out(self):
         self.client_state.text = '{"body":"私人日记"}'
+
+        async def respond(_):
+            return [chunk(self.client_state.text, identifier=""), chunk(finish="stop", identifier=""),
+                    chunk(usage=USAGE, identifier="")]
+
+        self.client_state.behavior = respond
         envelope = await self.envelope()
-        result = await self.native_model.generate(replace(envelope, original=replace(envelope.original, output_format="journal")))
-        self.assertEqual(result.status, "generated", result.failure)
-        self.assertFalse(self.client_state.calls[0]["stream"])
+        request = replace(envelope.original, output_format="journal")
+        for enabled in (True, False):
+            provider = self.real_model(streaming=enabled)
+            result = await provider.generate(replace(envelope, original=request, keepalive_streaming=enabled))
+            self.assertEqual(result.status, "generated", result.failure)
+            self.assertEqual(result.usage, EXPECTED_USAGE)
+        self.assertEqual([call["stream"] for call in self.client_state.calls], [True, False])
 
     async def test_swallowed_native_accumulator_error_cannot_silently_change_valid_json(self):
         from astrbot.core.provider.sources.openai_source import ChatCompletionStreamState
