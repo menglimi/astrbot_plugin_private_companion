@@ -4,6 +4,7 @@ from collections import OrderedDict
 from collections.abc import Mapping
 from datetime import datetime, timezone
 import logging
+import re
 import time
 
 from astrbot.core.message.components import At, AtAll, Image, Plain, Record, Reply
@@ -24,6 +25,32 @@ GROUP_INBOUND_MONOTONIC_EXTRA = "_companion_v2_group_inbound_monotonic"
 DEFAULT_GROUP_AUTO_QUOTE_DISTANCE_THRESHOLD = 2
 DEFAULT_GROUP_AUTO_QUOTE_ELAPSED_SECONDS = 25.0
 _SCROLL_TRACKER_MAX_GROUPS = 512
+
+# Purely structural skip protocol controls (Message #46 design lock-in):
+# NEVER inspect, regex-match, or censor free-form natural-language prose or RP
+# inner monologue (内心戏). Only exact standalone protocol sentinels or exact
+# standalone ``<pc_reply action="skip"/>`` control tags are recognized as skip.
+STRUCTURAL_SKIP_SENTINELS = frozenset({"<pc_skip/>", "<pc_skip></pc_skip>", "[[PC_SKIP]]"})
+_STANDALONE_STRUCTURAL_SKIP_TAG_RE = re.compile(
+    r"""^\s*<pc_reply\b[^>]*\b(?:action|mode)\s*=\s*["']skip["'][^>]*(?:/>|>\s*</pc_reply>)\s*$""",
+    re.IGNORECASE,
+)
+
+
+def is_structural_skip_control(text: str | None) -> bool:
+    """Return True ONLY when the entire stripped output is an exact structural skip sentinel/tag.
+
+    Natural-language prose and RP inner monologue (even mentioning waiting,
+    staying quiet, or internal thoughts) ALWAYS return False.
+    """
+    if not isinstance(text, str):
+        return False
+    stripped = text.strip()
+    if not stripped:
+        return False
+    if stripped in STRUCTURAL_SKIP_SENTINELS:
+        return True
+    return bool(_STANDALONE_STRUCTURAL_SKIP_TAG_RE.match(stripped))
 
 
 class GroupScrollDistanceTracker:
@@ -128,6 +155,15 @@ def resolve_multitarget_route(bundle, attrs):
             }
         return None
     if not has_bundle:
+        parsed_single = attrs if isinstance(attrs, Mapping) else {}
+        if str(parsed_single.get("action") or parsed_single.get("mode") or "").strip().lower() == "skip":
+            return {
+                "valid": False,
+                "structural_skip": True,
+                "slot": "",
+                "sender_id": "",
+                "quote_msg_id": "",
+            }
         slot_label = str((attrs or {}).get("slot") or (attrs or {}).get("to") or "").strip()
         logger.warning(
             "[CompanionV2] 群聊单目标回复出现未声明的 <pc_reply> 槽位，已降级纯文本防误引用 slot=%s",
@@ -142,6 +178,14 @@ def resolve_multitarget_route(bundle, attrs):
     slot_map = bundle.get("slot_map") if isinstance(bundle.get("slot_map"), Mapping) else {}
     slots = tuple(bundle.get("slots") or ())
     parsed = attrs if isinstance(attrs, Mapping) else {}
+    if str(parsed.get("action") or parsed.get("mode") or "").strip().lower() == "skip":
+        return {
+            "valid": False,
+            "structural_skip": True,
+            "slot": str(parsed.get("slot") or "").strip(),
+            "sender_id": "",
+            "quote_msg_id": "",
+        }
     slot_key = str(parsed.get("slot") or "").strip()
     matched = None
     recalled_match = None
@@ -316,6 +360,21 @@ def prepare_core_reply_outbound_message(
         return message
 
     text = message if isinstance(message, str) else sent_core_text(message)
+    # Purely structural skip sentinel guard: suppresses ONLY exact standalone
+    # protocol controls (e.g. ``<pc_skip/>`` or ``<pc_reply action="skip"/>``)
+    # and NEVER censors free-form prose or RP inner monologue.
+    if (
+        prepared.get("channel") == "group"
+        and is_structural_skip_control(text)
+        and all(isinstance(part, Plain) for part in chain)
+    ):
+        try:
+            core_state = event.get_extra("_companion_v2_core_reply_context")
+            if isinstance(core_state, dict):
+                core_state["_structural_skip_suppressed"] = True
+        except Exception:
+            pass
+        return "" if isinstance(message, str) else _derive(message, [])
     route = None
     core = None
     try:
