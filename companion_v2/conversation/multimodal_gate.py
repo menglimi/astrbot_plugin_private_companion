@@ -112,7 +112,7 @@ _CODE_LINE_RE = re.compile(
     r")",
     re.MULTILINE,
 )
-_JSON_OR_CONFIG_LINE_RE = re.compile(r'^\s*(?:"[^"]+"\s*:|\{|\}|\[|\])\s*,?\s*$', re.MULTILINE)
+_JSON_OR_CONFIG_LINE_RE = re.compile(r'^\s*(?:"[^"]+"\s*:\s*\S.*|\{|\}|\[|\])\s*,?\s*$', re.MULTILINE)
 
 _STACK_TRACE_RE = re.compile(
     r"(?:Traceback\s*\(most recent call last\):"
@@ -133,6 +133,7 @@ _STACK_TRACE_RE = re.compile(
 _LIST_ITEM_RE = re.compile(r"^\s*(?:\d+[.、)）]|[-*•])\s+\S", re.MULTILINE)
 _MD_HEADING_RE = re.compile(r"^\s*#{1,4}\s+\S", re.MULTILINE)
 _MD_TABLE_SEP_RE = re.compile(r"^\s*\|?(?:\s*:?-+:?\s*\|)+\s*:?-+:?\s*\|?\s*$", re.MULTILINE)
+_SPLIT_MARKER_RE = re.compile(r"\s*<<PRIVATE_COMPANION_SPLIT>>\s*")
 
 
 @dataclass(frozen=True)
@@ -370,19 +371,29 @@ def _has_code_block(text: str) -> bool:
     return False
 
 
+def _normalize_gate_text(text: str) -> str:
+    """Strip internal bubble-split control markers before evaluating document geometry."""
+    if not text:
+        return ""
+    return _SPLIT_MARKER_RE.sub("\n", text).strip()
+
+
 def _has_lengthy_structured_explanation(reply_text: str) -> bool:
-    if not reply_text:
+    """Detect structured document formatting geometry without suppressing multi-paragraph prose."""
+    normalized = _normalize_gate_text(reply_text)
+    if len(normalized) < 120:
         return False
-    stripped = reply_text.strip()
-    length = len(stripped)
-    if length < 120:
-        return False
-    list_count = len(_LIST_ITEM_RE.findall(stripped))
-    has_heading = bool(_MD_HEADING_RE.search(stripped))
-    has_table = bool(_MD_TABLE_SEP_RE.search(stripped))
-    if length >= 120 and (list_count >= 3 or has_heading or has_table):
+    if _FENCED_CODE_RE.search(normalized):
         return True
-    if length >= 360 and stripped.count("\n") >= 4:
+    if _MD_TABLE_SEP_RE.search(normalized):
+        return True
+    if _STACK_TRACE_RE.search(normalized):
+        return True
+    if len(_JSON_OR_CONFIG_LINE_RE.findall(normalized)) >= 4 and ("{" in normalized and "}" in normalized):
+        return True
+    if len(_MD_HEADING_RE.findall(normalized)) >= 3:
+        return True
+    if len(_LIST_ITEM_RE.findall(normalized)) >= 4:
         return True
     return False
 
@@ -405,8 +416,8 @@ def detect_suppressor_signals(
     3. ``TurnIntentBundle.turn_posture`` (``serious``/``distressed``/``hostile``),
        falling back offline to ``SemanticPrototypeRouter`` (Fail-Open).
     """
-    user = str(user_text or "").strip()
-    reply = str(reply_text or "").strip()
+    user = _normalize_gate_text(str(user_text or ""))
+    reply = _normalize_gate_text(str(reply_text or ""))
     intent_clean = str(intent_text or "").strip()
     combined_primary = "\n".join(part for part in (user, reply) if part)
     combined_all = "\n".join(part for part in (user, reply, intent_clean) if part)
@@ -650,9 +661,9 @@ def evaluate_voice_delivery_gate(
         # sole signal is a code block in a model-tagged reply (e.g. prose + short example),
         # while still suppressing stack traces, technical troubleshooting, serious conflict,
         # and lengthy structured explanations or plain-mode code reading.
-        if authored_spans and tags == ("code_block",):
-            masked_prose = mask_markdown_code(reply_text).strip()
-            if masked_prose and not _has_lengthy_structured_explanation(reply_text):
+        if authored_spans and set(tags) <= {"code_block", "lengthy_structured_explanation"}:
+            masked_prose = _normalize_gate_text(mask_markdown_code(reply_text))
+            if masked_prose and not _has_lengthy_structured_explanation(masked_prose):
                 return GateDecision(True, "authored_prose_with_code_example", "tier1_rule", resolved_engine, elapsed_ms=elapsed())
         return GateDecision(
             False,

@@ -2271,8 +2271,13 @@ async def send_managed_core_stream(event, generator):
                             }
                         else:
                             slot_specs = tuple(built_specs) if len(built_specs) >= 2 else ()
+                            normalized_visible = re.sub(
+                                r"\s*" + re.escape(LLM_SEGMENT_MARKER) + r"\s*",
+                                "\n",
+                                protocol.visible_text or "",
+                            ).strip()
                             voice_spec = {
-                                "visible_text": protocol.visible_text,
+                                "visible_text": normalized_visible,
                                 "spans": spans,
                                 "singing": bool(singsing and protocol.voice_singing),
                                 "renderer": renderer,
