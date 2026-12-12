@@ -46,6 +46,7 @@ from companion_v2.foundation.refs import ScopeKind, ScopeRef
 from companion_v2.knowledge.configuration import KnowledgeSettings
 from companion_v2.model_gateway.maintenance_cache import has_active_write_transaction
 from companion_v2.relationships.account_links import KEY as ACCOUNT_LINKS_KEY
+from companion_v2.storage.read_cache import RevisionReadCache
 from companion_v2.storage.runtime import StorageOpenError
 
 from .knowledge_sources import AstrBotKnowledgeSources
@@ -56,6 +57,24 @@ from .management_identity import current_request_username, dashboard_operator
 PREFIX = "/astrbot_plugin_private_companion/config"
 SECTION_CACHE_MAX_ENTRIES = 128
 SECTION_CACHE_TTL_SECONDS = 30.0
+_CONFIG_MAIN_CACHE_TABLES = frozenset({
+    "identity_policy_metadata",
+    "identity_bindings",
+    "identity_grants",
+    "role_bindings",
+    "object_policy_metadata",
+    "subject_access_tiers",
+    "access_objects",
+    "object_access_shares",
+    "persona_binding_events",
+    "capability_settings",
+})
+_CONFIG_STORE_CACHE_TABLES = frozenset({
+    "configuration_targets",
+    "configuration_changes",
+    "configuration_values",
+    "runtime_metadata",
+})
 logger = logging.getLogger(__name__)
 SECTIONS = {"quota": ImageQuotaManagement, "image_review": ImageReviewManagement,
             "image.output": ImageOutputManagement,
@@ -116,6 +135,7 @@ class ConfigurationWebAPI:
         self.setup_context = setup_context
         self._section_cache = OrderedDict()
         self._section_cache_lock = threading.Lock()
+        self._status_inflight = {}
         if allowed_sections is None:
             self.sections = SECTIONS
         else:
@@ -501,7 +521,11 @@ class ConfigurationWebAPI:
                          target.group_id, target.bot_id, target.account_id, conversation_id, target.group_id)
         if bridge.target_for_scope(scope) != target:
             raise TaskError("configuration_target_changed", "the selected group route changed")
-        resolved = session.application.tasks.identity.resolve_role(scope, observed_at=controller.now())
+        resolved = await asyncio.to_thread(
+            session.application.tasks.identity.resolve_role,
+            scope,
+            observed_at=controller.now(),
+        )
         binding = resolved.unwrap() if resolved.is_success else SimpleNamespace(role=role, revision=0)
         if binding.role != role:
             raise TaskError("configuration_target_changed", "the group role binding changed")
@@ -576,7 +600,19 @@ class ConfigurationWebAPI:
                     operator = dashboard_operator(runtime, username, at=observed_at)
                     return self._read_sections_sync(application, context, operator, requested)
 
-                sections, section_errors = await asyncio.to_thread(read_all)
+                flight_key = (id(application), getattr(context, "key", None), username)
+                flight = self._status_inflight.get(flight_key)
+                if flight is None:
+                    flight = [asyncio.Lock(), 0]
+                    self._status_inflight[flight_key] = flight
+                flight[1] += 1
+                try:
+                    async with flight[0]:
+                        sections, section_errors = await asyncio.to_thread(read_all)
+                finally:
+                    flight[1] -= 1
+                    if flight[1] <= 0 and self._status_inflight.get(flight_key) is flight:
+                        self._status_inflight.pop(flight_key, None)
                 await self._enrich_knowledge_section(sections, host_context=controller.context)
                 result = Outcome.success({"sections": sections, "section_errors": section_errors})
             else:
@@ -677,6 +713,21 @@ class ConfigurationWebAPI:
         if runtime is None or has_active_write_transaction(runtime):
             return None
         store = config_store if config_store is not None else runtime
+        registry = getattr(getattr(app, "configuration", None), "registry", None)
+        schema_fp = getattr(registry, "fingerprint", None)
+        main_cache = getattr(runtime, "_read_cache", None)
+        cfg_cache = getattr(store, "_read_cache", None)
+        if isinstance(main_cache, RevisionReadCache) and isinstance(cfg_cache, RevisionReadCache):
+            if store is runtime:
+                tok = main_cache.epoch_token(_CONFIG_MAIN_CACHE_TABLES | _CONFIG_STORE_CACHE_TABLES)
+                if tok is None:
+                    return None
+                return ("epoch", tok, schema_fp)
+            main_tok = main_cache.epoch_token(_CONFIG_MAIN_CACHE_TABLES)
+            cfg_tok = cfg_cache.epoch_token(_CONFIG_STORE_CACHE_TABLES)
+            if main_tok is None or cfg_tok is None:
+                return None
+            return ("epoch", main_tok, cfg_tok, schema_fp)
         read_main = getattr(runtime, "read_one", None)
         read_cfg = getattr(store, "read_one", None)
         if not callable(read_main) or not callable(read_cfg):
@@ -700,8 +751,6 @@ class ConfigurationWebAPI:
             )
         except Exception:
             return None
-        registry = getattr(getattr(app, "configuration", None), "registry", None)
-        schema_fp = getattr(registry, "fingerprint", None)
         return (
             tuple(main_row) if main_row is not None else None,
             tuple(cfg_row) if cfg_row is not None else None,

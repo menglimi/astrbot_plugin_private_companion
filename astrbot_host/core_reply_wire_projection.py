@@ -75,6 +75,7 @@ from .core_reply_history_guard import (
     _trim_assistant_reasoning,
 )
 from .core_reply_tool_guard import (
+    DEFERRED_TOOL_META_NAMES,
     _call_name,
     _has_content,
     _value,
@@ -573,7 +574,12 @@ def _project_drop_undeclared_companion_calls(
 
 def _resolve_declared_tools(req: Any, func_tool: Any) -> frozenset[str] | None:
     if func_tool is not _UNSET:
-        return declared_tool_names(SimpleNamespace(func_tool=func_tool))
+        wire_declared = declared_tool_names(SimpleNamespace(func_tool=func_tool))
+        if wire_declared and (wire_declared & DEFERRED_TOOL_META_NAMES):
+            req_declared = declared_tool_names(req)
+            if req_declared is not None:
+                return wire_declared | req_declared
+        return wire_declared
     return declared_tool_names(req)
 
 

@@ -106,6 +106,42 @@ def planning_profile(provider, *, max_output_tokens=4096,
         reasoning_policy=reasoning_policy)
 
 
+PLANNING_CONTEXT_DEDUP_WINDOW_MINUTES = 15
+
+
+def _strip_volatile_planning_fields(value):
+    if isinstance(value, dict):
+        return {
+            key: _strip_volatile_planning_fields(item)
+            for key, item in value.items()
+            if key not in ("now", "local_now", "local_time", "minutes_until_midnight", "at")
+        }
+    if isinstance(value, list):
+        return [_strip_volatile_planning_fields(item) for item in value]
+    return value
+
+
+def _planning_context_hash(role_key, mode, job):
+    occurrence = job.get("occurrence")
+    occurrence_key = (
+        (occurrence.get("id"), occurrence.get("sequence"))
+        if isinstance(occurrence, dict)
+        else None
+    )
+    return digest([
+        role_key,
+        mode,
+        bool(job.get("intervention", False)),
+        occurrence_key,
+        _strip_volatile_planning_fields(job.get("material")),
+    ])
+
+
+def _planning_context_dedup_key(role_key, mode, context_hash, at):
+    bucket = int(at.astimezone(timezone.utc).timestamp()) // (PLANNING_CONTEXT_DEDUP_WINDOW_MINUTES * 60)
+    return "calendar.context-dedup.v1:" + digest([role_key, mode, context_hash, bucket])
+
+
 class CalendarPlanning:
     def __init__(self, runtime, *, weather_port=None):
         self.runtime = runtime
@@ -364,7 +400,7 @@ class CalendarPlanning:
             (key, encode({"task_id": identifier, "context_key": context.key, "status": "claimed"})))
         return True, identifier
 
-    def _deferred_admission(self, context, slot, identifier, *, automatic=False):
+    def _deferred_admission(self, context, slot, identifier, *, automatic=False, dedup_key=None):
         # Only a refusal with no provider dispatch permits a fresh planning task.
         # Unknown outcomes keep their original operation and are never retried.
         base = self._base_identifier(context, slot)
@@ -385,6 +421,11 @@ class CalendarPlanning:
                                             (marker_key,)).fetchone()
                 if marker is not None and json.loads(marker["value"]).get("task_id") == identifier:
                     connection.execute("DELETE FROM runtime_metadata WHERE key = ?", (marker_key,))
+            if dedup_key:
+                drow = connection.execute("SELECT value FROM runtime_metadata WHERE key = ?",
+                                          (dedup_key,)).fetchone()
+                if drow is not None and json.loads(drow["value"]).get("task_id") == identifier:
+                    connection.execute("DELETE FROM runtime_metadata WHERE key = ?", (dedup_key,))
 
     def attempted(self, context, slot, *, automatic=False):
         if automatic:
@@ -465,6 +506,7 @@ class CalendarPlanning:
                 weather = await asyncio.wait_for(self.weather_port.fetch(location), timeout=6)
             except Exception as error:
                 logger.warning("V2 planning weather fetch failed: %s", type(error).__name__)
+        dedup_key = None
         with self.runtime.transaction() as connection:
             if automatic:
                 claimed, prior_task_id = self._claim_automatic(connection, context, slot, identifier)
@@ -479,11 +521,46 @@ class CalendarPlanning:
                 job["input_epoch"] = (expected_input_epoch if expected_input_epoch is not None
                                        else self.app.state_maintenance._input_epochs.get(context.key, 0))
             role_key = self.app.calendar.records.role_key(context)
+            context_hash = _planning_context_hash(role_key, mode, job)
+            if not refresh:
+                dedup_key = _planning_context_dedup_key(role_key, mode, context_hash, job["at"])
+                dedup_row = connection.execute(
+                    "SELECT value FROM runtime_metadata WHERE key = ?",
+                    (dedup_key,),
+                ).fetchone()
+                if dedup_row is not None:
+                    prior_dedup_id = json.loads(dedup_row["value"]).get("task_id") or identifier
+                    if automatic:
+                        marker_key = self._automatic_marker_key(context, slot)
+                        marker = connection.execute(
+                            "SELECT value FROM runtime_metadata WHERE key = ?",
+                            (marker_key,),
+                        ).fetchone()
+                        if marker is not None and json.loads(marker["value"]).get("task_id") == identifier:
+                            connection.execute("DELETE FROM runtime_metadata WHERE key = ?", (marker_key,))
+                    return {
+                        "state": "already_attempted",
+                        "mode": mode,
+                        "task_id": prior_dedup_id,
+                        "replayed": True,
+                        "dedup_reason": "context_hash_15m_bucket",
+                    }
             reservation = require(self.operations.reserve(OperationRef(identifier, OWNER, context.scope,
                 VersionRef(identifier, 1), identifier), parameter_hash=digest([role_key, mode, slot]),
                 observed_at=job["at"]))
             if reservation.replayed:
                 return {"state": "already_attempted", "mode": mode, "task_id": identifier, "replayed": True}
+            if dedup_key is not None:
+                connection.execute(
+                    """INSERT INTO runtime_metadata(key, value) VALUES (?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
+                    (dedup_key, encode({
+                        "task_id": identifier,
+                        "context_hash": context_hash,
+                        "mode": mode,
+                        "at": stamp(job["at"]),
+                    })),
+                )
             self.pending[identifier] = job
             try:
                 require(self.tasks.submit(TaskSpec(identifier, context, KIND, digest(job), identifier,
@@ -499,7 +576,7 @@ class CalendarPlanning:
                 report["code"] = result.failure_code
             if result.retry_at is not None:
                 report.update(state="deferred", retry_at=result.retry_at.isoformat())
-                self._deferred_admission(context, slot, identifier, automatic=automatic)
+                self._deferred_admission(context, slot, identifier, automatic=automatic, dedup_key=dedup_key)
             if identifier in self.committed:
                 saved_result = self.results.get(self.app.calendar.records.role_key(context),
                                                 self.results.get(context.key, {}))

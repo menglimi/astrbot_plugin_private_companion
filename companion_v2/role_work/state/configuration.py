@@ -7,6 +7,7 @@ from companion_v2.foundation.refs import ScopeKind
 from companion_v2.identity_policy.models import AuthorizationTier, GrantState
 from companion_v2.identity_policy.personas import PersonaDirectory
 from companion_v2.identity_policy.repository import PersistentIdentityDirectory
+from companion_v2.storage.read_cache import RevisionReadCache
 from .cycle import DEFAULTS as CYCLE_DEFAULTS, validate_settings
 from .humanized import DEFAULTS as HUMANIZED_DEFAULTS, LIMITS as HUMANIZED_LIMITS
 from .humanized import validate_settings as validate_humanized
@@ -196,24 +197,83 @@ def migrate_presence_to_role(runtime):
     return promote_values_to_role(runtime, fields)
 
 
+_GRANT_MEMO_MAIN_TABLES = frozenset({
+    "identity_grants",
+    "identity_policy_metadata",
+    "identity_bindings",
+    "role_bindings",
+})
+_GRANT_MEMO_CONFIG_TABLES = frozenset({
+    "configuration_values",
+    "configuration_targets",
+})
+_GRANT_MEMO_MAX_ENTRIES = 256
+
+
+def _grants_memo_token(runtime):
+    main_cache = getattr(runtime, "_read_cache", None)
+    if not isinstance(main_cache, RevisionReadCache):
+        return None
+    config_store = getattr(runtime, "configuration_store", None)
+    if config_store is None:
+        config_store = getattr(runtime, "_configuration_store", None)
+    if config_store is None or config_store is runtime:
+        return main_cache.epoch_token(_GRANT_MEMO_MAIN_TABLES | _GRANT_MEMO_CONFIG_TABLES)
+    cfg_cache = getattr(config_store, "_read_cache", None)
+    if not isinstance(cfg_cache, RevisionReadCache):
+        return None
+    main_tok = main_cache.epoch_token(_GRANT_MEMO_MAIN_TABLES)
+    cfg_tok = cfg_cache.epoch_token(_GRANT_MEMO_CONFIG_TABLES)
+    if main_tok is None or cfg_tok is None:
+        return None
+    return (main_tok, cfg_tok)
+
+
+def _grants_memo_store(runtime):
+    memo = getattr(runtime, "_state_grants_memo", None)
+    if not isinstance(memo, dict):
+        memo = {}
+        try:
+            setattr(runtime, "_state_grants_memo", memo)
+        except Exception:
+            return None
+    return memo
+
+
 def ensure_window_presentation_grants(runtime, context, observed_at):
     """Issue missing grants for a private window after role-level presence changes."""
     if context.scope.kind is not ScopeKind.PRIVATE:
         return
+    memo_token = _grants_memo_token(runtime)
+    memo = _grants_memo_store(runtime) if memo_token is not None else None
+    subject = context.actor.subject
+    memo_key = ("presentation", context.key, subject.kind.value, subject.subject_id)
+    if memo is not None:
+        cached = memo.get(memo_key)
+        if cached is not None and cached[0] == memo_token and observed_at >= cached[1]:
+            return
     target = target_for(context)
     fields = configuration_fields()
     snapshot = StateConfigurationOwner(runtime).read(target, fields)
     settings = {name: snapshot.fields[GROUP + "." + name].value for name in DEFAULTS}
     identity = PersistentIdentityDirectory(runtime)
-    subject = context.actor.subject
     by_action = {}
     for option in ("typing_enabled", "presence_enabled", "online_status_enabled"):
         for action in PERMISSIONS[option]:
             by_action.setdefault(action, set()).add(option)
+    has_time_bounded = False
     for action, options in by_action.items():
         prefix = "state-grant:" + digest([target.key, subject, action]) + ":"
-        matching = tuple(grant for grant in identity.grants_for_subject(subject)
+        subject_grants = (
+            identity.grants_for_subject_capability(subject, action)
+            if callable(getattr(identity, "grants_for_subject_capability", None))
+            else identity.grants_for_subject(subject)
+        )
+        matching = tuple(grant for grant in subject_grants
                          if grant.grant_id.startswith(prefix) and grant.scope == target.scope)
+        for grant in matching:
+            if grant.expires_at is not None or grant.valid_from > observed_at:
+                has_time_bounded = True
         active = tuple(grant for grant in matching if grant.state is GrantState.ACTIVE
                        and grant.valid_from <= observed_at
                        and (grant.expires_at is None or grant.expires_at > observed_at))
@@ -227,6 +287,12 @@ def ensure_window_presentation_grants(runtime, context, observed_at):
         identity.issue_grant(grant_id=prefix + str(identity.revision), subject=subject,
             scope=target.scope, capability=action, tier=AuthorizationTier.STANDARD,
             valid_from=observed_at, expected_revision=identity.revision)
+    if memo is not None and not has_time_bounded:
+        post_token = _grants_memo_token(runtime)
+        if post_token is not None:
+            if len(memo) >= _GRANT_MEMO_MAX_ENTRIES:
+                memo.clear()
+            memo[memo_key] = (post_token, observed_at)
 
 
 def ensure_role_state_grants(runtime, context, observed_at):
@@ -241,24 +307,52 @@ def ensure_role_state_grants(runtime, context, observed_at):
     """
     if context.scope.kind is not ScopeKind.PRIVATE:
         return
+    memo_token = _grants_memo_token(runtime)
+    memo = _grants_memo_store(runtime) if memo_token is not None else None
+    subject = context.actor.subject
+    memo_key = ("role_state", context.key, subject.kind.value, subject.subject_id)
+    if memo is not None and memo.get(memo_key) == memo_token:
+        return
     target = target_for(context)
     fields = configuration_fields()
     snapshot = StateConfigurationOwner(runtime).read(target, fields)
     if snapshot.fields[GROUP + ".maintenance_grant_scope"].value != "role":
+        if memo is not None:
+            post_token = _grants_memo_token(runtime)
+            if post_token is not None:
+                if len(memo) >= _GRANT_MEMO_MAX_ENTRIES:
+                    memo.clear()
+                memo[memo_key] = post_token
         return
     if not bool(snapshot.fields[GROUP + ".enabled"].value):
+        if memo is not None:
+            post_token = _grants_memo_token(runtime)
+            if post_token is not None:
+                if len(memo) >= _GRANT_MEMO_MAX_ENTRIES:
+                    memo.clear()
+                memo[memo_key] = post_token
         return
     identity = PersistentIdentityDirectory(runtime)
-    subject = context.actor.subject
     for action in PERMISSIONS["enabled"]:
         prefix = "state-grant:" + digest([target.key, subject, action]) + ":"
-        matching = tuple(grant for grant in identity.grants_for_subject(subject)
+        subject_grants = (
+            identity.grants_for_subject_capability(subject, action)
+            if callable(getattr(identity, "grants_for_subject_capability", None))
+            else identity.grants_for_subject(subject)
+        )
+        matching = tuple(grant for grant in subject_grants
                          if grant.grant_id.startswith(prefix) and grant.scope == target.scope)
         if matching:
             continue
         identity.issue_grant(grant_id=prefix + str(identity.revision), subject=subject,
             scope=target.scope, capability=action, tier=AuthorizationTier.STANDARD,
             valid_from=observed_at, expected_revision=identity.revision)
+    if memo is not None:
+        post_token = _grants_memo_token(runtime)
+        if post_token is not None:
+            if len(memo) >= _GRANT_MEMO_MAX_ENTRIES:
+                memo.clear()
+            memo[memo_key] = post_token
 
 
 def role_target_for(context):

@@ -9,11 +9,12 @@ from datetime import timedelta
 from astrbot.api.web import request
 from companion_v2.execution.models import TaskError, require
 from companion_v2.foundation.outcome import Outcome
-from companion_v2.role_work.state.management import StateManagement
+from companion_v2.role_work.state.management import StateManagement, _STATE_STATUS_TABLES
 from companion_v2.agenda.planning_config import configured_weather_location, configured_weather_max_age
 from companion_v2.agenda.weather_reading import WeatherReading
 from companion_v2.proactive.weather_alerts import active_official_alerts
 from companion_v2.role_work.state.configuration import GROUP, target_for
+from companion_v2.storage.read_cache import CONFIGURATION_STORE_TABLES, RevisionReadCache
 from companion_v2.storage.runtime import StorageOpenError
 from .growth_api import _source
 from .management_identity import dashboard_operator
@@ -81,6 +82,26 @@ class StateWebAPI:
             raise TaskError("staging_not_initialized", "load an initialized V2 profile first")
         return session, runtime, controller.now(), username
 
+    @staticmethod
+    def _status_cache_epoch(runtime, session):
+        """Return a targeted state+config epoch token immune to unrelated chat/telemetry writes."""
+        main_cache = getattr(runtime, "_read_cache", None)
+        if not isinstance(main_cache, RevisionReadCache):
+            return getattr(runtime, "write_epoch", 0)
+        config_store = getattr(getattr(getattr(session, "application", None), "configuration", None), "store", None)
+        if config_store is None:
+            config_store = getattr(runtime, "configuration_store", None) or getattr(runtime, "_configuration_store", None)
+        if config_store is None or config_store is runtime:
+            return main_cache.epoch_token(_STATE_STATUS_TABLES | CONFIGURATION_STORE_TABLES)
+        cfg_cache = getattr(config_store, "_read_cache", None)
+        if not isinstance(cfg_cache, RevisionReadCache):
+            return getattr(runtime, "write_epoch", 0)
+        main_tok = main_cache.epoch_token(_STATE_STATUS_TABLES)
+        cfg_tok = cfg_cache.epoch_token(CONFIGURATION_STORE_TABLES)
+        if main_tok is None or cfg_tok is None:
+            return None
+        return (main_tok, cfg_tok)
+
     async def _run(self, data=None, **query):
         from .web_api import outcome_response
         controller = self.controller
@@ -89,11 +110,23 @@ class StateWebAPI:
             if data is None:
                 async with controller._control_lock:
                     session, runtime, observed_at, resolved_username = self._snapshot(username)
-                cache_key = (id(runtime), getattr(runtime, "installation_id", ""),
-                             getattr(runtime, "write_epoch", 0), resolved_username,
-                             repr(sorted(query.items())))
+                epoch_token = self._status_cache_epoch(runtime, session)
+                cache_key = (
+                    (
+                        id(runtime),
+                        getattr(runtime, "installation_id", ""),
+                        epoch_token,
+                        getattr(getattr(session, "application", None), "state", None),
+                        resolved_username,
+                        repr(sorted(query.items())),
+                        int(observed_at.timestamp() // int(STATE_STATUS_CACHE_SECONDS)),
+                    )
+                    if epoch_token is not None
+                    else None
+                )
                 cached = self._status_cache
-                if cached is not None and cached[0] == cache_key and cached[1] > time.monotonic():
+                if (cache_key is not None and cached is not None
+                        and cached[0] == cache_key and cached[1] > time.monotonic()):
                     return outcome_response(cached[2])
 
                 def execute():
@@ -113,11 +146,13 @@ class StateWebAPI:
                 # of opening another minutes-long read snapshot.
                 async with self._status_lock:
                     cached = self._status_cache
-                    if cached is not None and cached[0] == cache_key and cached[1] > time.monotonic():
+                    if (cache_key is not None and cached is not None
+                            and cached[0] == cache_key and cached[1] > time.monotonic()):
                         return outcome_response(cached[2])
                     result = await asyncio.to_thread(execute)
-                    self._status_cache = (cache_key,
-                                          time.monotonic() + STATE_STATUS_CACHE_SECONDS, result)
+                    if cache_key is not None and self._status_cache_epoch(runtime, session) == epoch_token:
+                        self._status_cache = (cache_key,
+                                              time.monotonic() + STATE_STATUS_CACHE_SECONDS, result)
                     return outcome_response(result)
             async with controller._control_lock:
                 session, runtime, observed_at, resolved_username = self._snapshot(username)

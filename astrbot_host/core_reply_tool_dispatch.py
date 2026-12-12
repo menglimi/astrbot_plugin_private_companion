@@ -62,8 +62,18 @@ def active_core_runner(event, run_context):
 
 def _cached_images_from_image_parts(image_parts, response):
     """Read early 4.30 cache events using the tool name and call ID from the same batch."""
-    calls = set(zip(getattr(response, "tools_call_name", None) or (),
-                    getattr(response, "tools_call_ids", None) or ()))
+    from .core_reply_tools import unwrap_deferred_tool_call
+
+    raw_names = getattr(response, "tools_call_name", None) or ()
+    raw_args = list(getattr(response, "tools_call_args", None) or ())
+    raw_ids = getattr(response, "tools_call_ids", None) or ()
+    calls = set()
+    for idx, (name, call_id) in enumerate(zip(raw_names, raw_ids)):
+        calls.add((name, call_id))
+        arg_item = raw_args[idx] if idx < len(raw_args) else None
+        resolved_name, _ = unwrap_deferred_tool_call(name, arg_item)
+        if resolved_name != name:
+            calls.add((resolved_name, call_id))
     pending_header = None
     for part in image_parts:
         if getattr(part, "type", None) == "text":

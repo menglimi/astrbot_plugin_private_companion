@@ -737,6 +737,7 @@ def request_for(job, records, preferences, history=(), *, last_reply=None, reply
         CROSS_TIMEZONE_INSTRUCTION if cross_timezone else (
             FOLLOW_USER_TIMEZONE_INSTRUCTION if follow_user_mode else ""
         ),
+        CONTACT_SELF_CHECK_INSTRUCTION if preferences.values.get("enable_llm_proactive_persona_judge") else "",
         diagnostic_instruction.strip(),
     ]
     variable_instruction = "\n".join(part for part in variable_parts if part)
@@ -745,6 +746,12 @@ def request_for(job, records, preferences, history=(), *, last_reply=None, reply
                           context.role_binding, output_format="proactive_contact",
                           user_instruction=variable_instruction)
 
+
+CONTACT_SELF_CHECK_INSTRUCTION = (
+    "若开启主动发送自检，可在顶层附带可选 self_check 对象："
+    '{"in_character":true|false,"intrusive_risk":"low"|"mid"|"high","send_decision":"send"|"defer","reason":"简短说明"}；'
+    "该自检仅用于高打扰或人设冲突时的保守早停（defer / in_character=false），不跳过后续独立主动终审。"
+)
 
 CROSS_TIMEZONE_INSTRUCTION = (
     "当前处于异地时区模式：contact_intent 中的 local_time / period / timezone 表示用户（对方）当地时间，"
@@ -925,6 +932,34 @@ def normalize_contact_decision_data(raw_data, *, required_keys=("decision", "tex
     }
 
 
+SELF_CHECK_RISKS = frozenset({"low", "mid", "high"})
+SELF_CHECK_DECISIONS = frozenset({"send", "defer"})
+
+
+def extract_proactive_self_check(data):
+    """Extract and validate optional hitchhiking ``self_check`` object from compose JSON."""
+    if not isinstance(data, Mapping):
+        return None
+    raw = data.get("self_check")
+    if not isinstance(raw, Mapping):
+        return None
+    in_char = raw.get("in_character")
+    risk = raw.get("intrusive_risk")
+    decision = raw.get("send_decision")
+    reason = raw.get("reason", "")
+    if (type(in_char) is not bool
+            or type(risk) is not str or risk not in SELF_CHECK_RISKS
+            or type(decision) is not str or decision not in SELF_CHECK_DECISIONS
+            or type(reason) is not str or len(reason) > 240):
+        return None
+    return {
+        "in_character": in_char,
+        "intrusive_risk": risk,
+        "send_decision": decision,
+        "reason": reason.strip(),
+    }
+
+
 def contact_output(text, *, official_alert=None, require_confidence=False):
     try:
         raw_data = parse_contact_json_object(text, required_keys=("decision", "text"))
@@ -932,7 +967,7 @@ def contact_output(text, *, official_alert=None, require_confidence=False):
         raise ValueError("contact output must use its explicit decision and bounded text contract") from error
     allowed = {
         "decision", "text", "reaction_intent", "image_prompt", "voice_intent", "voice_text", "poke_intent",
-        "visual_worthy", "visual_scene_worthy", "image_subject_mode", "voice_worthy",
+        "visual_worthy", "visual_scene_worthy", "image_subject_mode", "voice_worthy", "self_check",
     }
     allowed.update(("decision_confidence", "skip_reason"))
     if official_alert is not None:
@@ -951,6 +986,7 @@ def contact_output(text, *, official_alert=None, require_confidence=False):
             or len(data["text"]) > 65536
             or ("skip_reason" in data and (data["decision"] != "skip"
                 or type(data["skip_reason"]) is not str or data["skip_reason"] not in SKIP_REASONS))
+            or ("self_check" in data and extract_proactive_self_check(data) is None)
             or any(type(data[name]) is not bool
                    for name in ("voice_intent", "poke_intent", "visual_worthy", "visual_scene_worthy", "voice_worthy")
                    if name in data)):

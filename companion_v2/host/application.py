@@ -95,6 +95,7 @@ from companion_v2.role_profile.configuration import (RoleProfileConfigurationOwn
 from companion_v2.relationships.profile import (RelationshipProfileConfigurationOwner,
     configuration_fields as relationship_profile_configuration_fields)
 from companion_v2.role_work.growth.progress import GrowthProgressService
+from companion_v2.role_work.night_burst import NightBurstCoalescer
 from companion_v2.role_work.reading import RoleReadingService
 from companion_v2.role_work.reader import RoleReader
 from companion_v2.role_work.life.coordinator import RoleLifeCoordinator
@@ -427,6 +428,7 @@ class CompanionApplication:
         self.work_covers = WorkCoverGenerator(runtime)
         self.growth_progress = GrowthProgressService(runtime)
         self.self_review = SelfReviewService(runtime)
+        self.night_burst = NightBurstCoalescer()
         self.expression_style = ExpressionStyleService(runtime)
         self.expression_draft_review = ExpressionDraftReview(runtime)
         self.agenda = AgendaService(runtime)
@@ -651,6 +653,7 @@ class CompanionApplication:
         self.journal_triggers = JournalTriggers(self.journal_writer, self.journal_material_collector,
                                                 require_running=self.require_running)
         self.journal_schedule = JournalScheduleDriver(self.journal_triggers, notify=self.notify)
+        self.journal_schedule.night_burst = self.night_burst
         self.memory_schedule = MemorySchedule(self.memory_reflection, notify=self.notify)
         self.life_runtime = RoleLifeCoordinator(self)
         self.journal_schedule.invoke = self.life_runtime.scheduled_diary

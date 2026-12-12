@@ -34,10 +34,16 @@ class _ProviderCircuitState:
     reason: str = ""
     signature: str = ""
     consumer_signature: str = ""
+    connect_failures: int = 0
+    connect_backoff_step: int = 0
+    connect_opened_until: datetime | None = None
+    last_connect_failure_at: datetime | None = None
 
 
 class BackgroundProviderCircuitBreaker:
     """In-memory background-lane-only soft-deprioritization breaker."""
+
+    DEFAULT_CONNECT_BACKOFF_SECONDS: tuple[float, ...] = (60.0, 300.0, 900.0)
 
     def __init__(
         self,
@@ -47,14 +53,23 @@ class BackgroundProviderCircuitBreaker:
         cooldown_seconds: float = 240.0,
         permanent_base_cooldown_seconds: float = 300.0,
         permanent_max_cooldown_seconds: float = 3600.0,
+        connect_failure_threshold: int = 2,
+        connect_backoff_seconds: tuple[float, ...] = DEFAULT_CONNECT_BACKOFF_SECONDS,
     ):
         if type(failure_threshold) is not int or failure_threshold < 1:
             raise ValueError("circuit breaker failure_threshold must be a positive integer")
+        if type(connect_failure_threshold) is not int or connect_failure_threshold < 1:
+            raise ValueError("circuit breaker connect_failure_threshold must be a positive integer")
         if failure_window_seconds <= 0 or cooldown_seconds <= 0:
             raise ValueError("circuit breaker window and cooldown must be positive")
         if permanent_base_cooldown_seconds <= 0 or permanent_max_cooldown_seconds < permanent_base_cooldown_seconds:
             raise ValueError("circuit breaker permanent cooldown bounds are invalid")
+        schedule = tuple(float(step) for step in connect_backoff_seconds)
+        if not schedule or any(step <= 0 for step in schedule):
+            raise ValueError("circuit breaker connect_backoff_seconds must be positive")
         self.failure_threshold = failure_threshold
+        self.connect_failure_threshold = connect_failure_threshold
+        self.connect_backoff_seconds = schedule
         self.failure_window = timedelta(seconds=float(failure_window_seconds))
         self.cooldown = timedelta(seconds=float(cooldown_seconds))
         self.permanent_base_cooldown_seconds = float(permanent_base_cooldown_seconds)
@@ -241,6 +256,76 @@ class BackgroundProviderCircuitBreaker:
                 state.opened_until = at + active_cooldown
                 return True
             return False
+
+    def connect_retry_at(self, provider_id: str, *, at: datetime, signature: str = "") -> datetime | None:
+        """Return active transport connect-backoff expiry, or ``None`` when ready to probe."""
+        if not provider_id:
+            return None
+        with self._lock:
+            state = self._states.get(provider_id)
+            if state is None or state.connect_opened_until is None:
+                return None
+            if self._clear_if_recovered(provider_id, state, signature):
+                return None
+            if at < state.connect_opened_until:
+                return state.connect_opened_until
+            return None
+
+    def record_connect_failure(
+        self,
+        provider_id: str,
+        *,
+        at: datetime,
+        reason: str = "ConnectError",
+        signature: str = "",
+    ) -> tuple[bool, float]:
+        """Record a transport connect failure with escalating 60s -> 300s -> 900s backoff.
+
+        Trips after ``connect_failure_threshold`` (default 2) consecutive failures
+        and advances the backoff step on each subsequent failed probe until
+        ``record_success`` resets the circuit.
+        """
+        if not provider_id:
+            return False, 0.0
+        with self._lock:
+            state = self._states.get(provider_id)
+            if state is None or self._clear_if_recovered(provider_id, state, signature):
+                state = _ProviderCircuitState()
+                self._states[provider_id] = state
+            if reason:
+                state.reason = reason
+            if signature:
+                state.signature = signature
+            if state.probe_in_flight or state.connect_backoff_step > 0:
+                state.probe_in_flight = False
+                state.connect_failures += 1
+                state.consecutive_failures += 1
+                state.last_connect_failure_at = at
+                state.last_failure_at = at
+                step_idx = min(state.connect_backoff_step, len(self.connect_backoff_seconds) - 1)
+                delay = self.connect_backoff_seconds[step_idx]
+                state.connect_backoff_step = min(step_idx + 1, len(self.connect_backoff_seconds) - 1)
+                until = at + timedelta(seconds=delay)
+                state.connect_opened_until = until
+                state.opened_until = max(state.opened_until, until) if state.opened_until else until
+                return True, delay
+            if (state.last_connect_failure_at is None
+                    or (at - state.last_connect_failure_at) > self.failure_window):
+                state.connect_failures = 1
+                state.first_failure_at = state.first_failure_at or at
+            else:
+                state.connect_failures += 1
+            state.consecutive_failures += 1
+            state.last_connect_failure_at = at
+            state.last_failure_at = at
+            if state.connect_failures >= self.connect_failure_threshold:
+                delay = self.connect_backoff_seconds[0]
+                state.connect_backoff_step = min(1, len(self.connect_backoff_seconds) - 1)
+                until = at + timedelta(seconds=delay)
+                state.connect_opened_until = until
+                state.opened_until = max(state.opened_until, until) if state.opened_until else until
+                return True, delay
+            return False, 0.0
 
     def release_probe(self, provider_id: str) -> None:
         """Release an unfinished half-open probe slot (e.g. cancelled or preflight error)."""

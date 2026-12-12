@@ -94,9 +94,9 @@ from .platform_circuit import ProactivePlatformCircuit
 from .news_events import SOURCE_OWNER as NEWS_SOURCE_OWNER, news_provenance
 from .planner import ProactivePlanner
 from .preferences import ProactivePreferences
-from .prompts import (_recent_timing, contact_output, dedup_guidance, history_round_groups, local_time_fields,
-                      news_presentation_instruction, normalize_contact_decision_data, parse_contact_json_object,
-                      prompt_sections, request_for)
+from .prompts import (_recent_timing, contact_output, dedup_guidance, extract_proactive_self_check,
+                      history_round_groups, local_time_fields, news_presentation_instruction,
+                      normalize_contact_decision_data, parse_contact_json_object, prompt_sections, request_for)
 from . import rhythm as proactive_rhythm
 from .staged_prompts import plan_output, plan_request_for, write_output, write_request_for
 from .official_alert_events import SOURCE_OWNER as OFFICIAL_ALERT_SOURCE_OWNER, attribution_suffix
@@ -3234,8 +3234,10 @@ class ProactiveContacts:
                             cadence_polished = True
             judge, judge_task = None, None
             if body is not None:
+                compose_self_check = extract_proactive_self_check(decision_data)
                 judge, judge_task = self._judge_plan(
                     job, body, preferences, self.tasks.now(), memory_materials=memory_materials,
+                    self_check=compose_self_check,
                 )
                 if judge is not None and not judge.allowed and not judge.pending:
                     body, reaction_intent = None, None
@@ -3887,12 +3889,17 @@ class ProactiveContacts:
             return turn_id
         return None
 
-    def _judge_plan(self, job, body, preferences, at, *, memory_materials=()):
+    def _judge_plan(self, job, body, preferences, at, *, memory_materials=(), self_check=None):
         """Decide whether this sealed body needs a model judgement before it may leave.
 
         Returns the resolved verdict, or the pending judge task the commit will
         submit. A judge that cannot run for a known reason withholds immediately;
         one that is merely outstanding leaves the draft sealed and undelivered.
+        When ``proactive.compose`` emitted a valid ``self_check`` object that
+        explicitly flags an out-of-character draft or ``defer`` decision, withhold
+        conservatively without spending an extra judge round. Passing ``self_check``
+        with ``send_decision="send"`` never bypasses the independent
+        ``proactive.judge`` final review.
         """
         if reminder_voice_marker(getattr(job, "automatic_origin", None)) is not None:
             return None, None
@@ -3912,8 +3919,8 @@ class ProactiveContacts:
         }
         if ready_memory:
             review_context["memory_digest"] = digest(ready_memory)
-        same_turn_id = None if job.administrator_test else self._same_turn_review_id(
-            job.context, job.automatic_origin, job.intent.purpose, preferences)
+        same_turn_id = None if getattr(job, "administrator_test", False) else self._same_turn_review_id(
+            job.context, getattr(job, "automatic_origin", None), job.intent.purpose, preferences)
         if same_turn_id is not None:
             review_context["same_turn_request"] = job.request_hash
         signature = signature_for(job.intent.purpose, body, review_context=review_context)
@@ -3925,6 +3932,19 @@ class ProactiveContacts:
                 threshold=values["proactive_persona_judge_threshold"])
             if cached is not None:
                 return cached, None
+        if isinstance(self_check, dict):
+            in_char = self_check.get("in_character")
+            send_decision = self_check.get("send_decision")
+            reason = str(self_check.get("reason") or "").strip()
+            if in_char is False or send_decision == "defer":
+                return JudgeVerdict(
+                    "drop",
+                    25,
+                    reason or "主动起草自检判定暂不打扰",
+                    signature,
+                    False,
+                    profile="proactive.compose.self_check",
+                ), None
         if JUDGE_KIND not in self.gateway.router.profiles:
             return PersonaJudge.denied(signature, "judge_profile_unavailable",
                 reason="主动人格判定模型档未注册，本次不发送"), None

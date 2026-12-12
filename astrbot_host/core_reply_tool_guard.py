@@ -47,6 +47,7 @@ COMPANION_TOOL_PREFIX = "companion_v2_"
 # Enough names to recognise the manifest in a log line, few enough to stay one line.
 SUMMARY_LIMIT = 12
 _HOST_COMPUTER_TOOL_PREFIX = "astrbot_"
+DEFERRED_TOOL_META_NAMES = frozenset({"astrbot_tool_search", "astrbot_invoke_tool"})
 _HOST_TOOL_BLOCKED_MARKER = "[TOOL_BLOCKED | 操作未执行]"
 _HOST_TOOL_BLOCKED_GUIDANCE = (
     "实际未执行任何操作。请向用户如实说明本次操作失败及被拦截的原因，"
@@ -233,7 +234,13 @@ def observe_round(event, state, request, response):
     declared = declared_tool_names(request)
     if declared is None:
         return None
-    unknown = list(dict.fromkeys(name for name in names if name not in declared))
+    runner = state.get("runner") if isinstance(state, Mapping) else None
+    deferred_active = (
+        getattr(runner, "tool_schema_mode", None) == "deferred_tool_search"
+        or getattr(runner, "_deferred_tool_session", None) is not None
+    )
+    effective_declared = declared | DEFERRED_TOOL_META_NAMES if deferred_active else declared
+    unknown = list(dict.fromkeys(name for name in names if name not in effective_declared))
     if not unknown:
         return None
     provider = getattr(getattr(state.get("runner"), "provider", None), "provider_config", {}) or {}
@@ -276,17 +283,25 @@ def _host_tool_refusal_reason(content: str) -> str | None:
 
 def _clarify_host_tool_refusal_block(blocks, request, response) -> None:
     """Prepend an explicit execution status before AstrBot computer-tool refusals."""
+    from .core_reply_tools import unwrap_deferred_tool_call
+
     names = getattr(response, "tools_call_name", None) or ()
+    args_list = list(getattr(response, "tools_call_args", None) or ())
     declared = declared_tool_names(request) or ()
     identifiers = getattr(response, "tools_call_ids", None) or ()
-    host_calls = {
-        call_id: name
-        for name, call_id in zip(names, identifiers)
-        if isinstance(name, str)
-        and name.startswith(_HOST_COMPUTER_TOOL_PREFIX)
-        and name in declared
-        and call_id
-    }
+    host_calls = {}
+    for idx, (name, call_id) in enumerate(zip(names, identifiers)):
+        if not isinstance(name, str) or not call_id:
+            continue
+        raw_arg = args_list[idx] if idx < len(args_list) else None
+        resolved_name, _ = unwrap_deferred_tool_call(name, raw_arg)
+        if (
+            isinstance(resolved_name, str)
+            and resolved_name.startswith(_HOST_COMPUTER_TOOL_PREFIX)
+            and resolved_name not in DEFERRED_TOOL_META_NAMES
+            and resolved_name in declared
+        ):
+            host_calls[call_id] = resolved_name
     if not host_calls:
         return
     for block in blocks or ():

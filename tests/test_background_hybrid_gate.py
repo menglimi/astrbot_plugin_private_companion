@@ -127,66 +127,36 @@ class BackgroundGateConfigurationTests(unittest.TestCase):
 
 class Tier1PhaticAndTransitionFilterTests(unittest.TestCase):
     def test_trivial_phatic_smalltalk_is_filtered_at_zero_ms(self):
-        phatic_samples = (
+        # Tier 1 is strictly structural (zero natural-language wordlists): empty,
+        # punctuation-only, neutral emoji, and CQ/bracketed media placeholders.
+        structural_empty_samples = (
             "",
             "   ",
-            "嗯",
-            "嗯嗯",
-            "嗯嗯好呀",
-            "好的",
-            "好的呀～",
-            "哈哈",
-            "哈哈哈哈！",
-            "早安",
-            "早安！",
-            "早上好",
-            "收到",
-            "ok",
-            "OKK",
-            "thanks",
+            "...",
+            "？！",
             "👍",
             "😂",
             "[表情]",
             "[动画表情]",
             "[CQ:face,id=178]",
-            "嗯，好的",
-            "哈哈哈 收到",
+            "[图片] 👍",
         )
-        for sample in phatic_samples:
-            self.assertTrue(is_trivial_phatic_dialogue(sample), f"Expected phatic: {sample!r}")
+        for sample in structural_empty_samples:
+            self.assertTrue(is_trivial_phatic_dialogue(sample), f"Expected structural empty: {sample!r}")
             self.assertFalse(has_explicit_state_transition(sample), f"Unexpected transition: {sample!r}")
 
     def test_explicit_state_transitions_and_clues_are_never_filtered(self):
-        explicit_transitions = (
+        substantive_samples = (
             "刚起床喝水",
             "准备睡了，晚安",
-            "昨晚失眠了今天好困",
-            "今天累瘫了精力耗尽",
             "突然发烧有点不舒服",
-            "感冒了刚吃完药",
-            "好饿啊还没吃晚饭",
-            "刚到家把衣服晾完了",
-            "准备出门去超市",
-            "今天下班路上堵车",
-            "下午的会取消了改期到明天",
-            "临时有事现在很忙",
-            "刚吵架气死了心情不好",
-            "早安，刚起床有点头疼",
-            "好的，我去洗澡准备睡了",
-        )
-        for sample in explicit_transitions:
-            self.assertFalse(is_trivial_phatic_dialogue(sample), f"Must NOT filter transition: {sample!r}")
-            self.assertTrue(has_explicit_state_transition(sample), f"Must detect explicit transition: {sample!r}")
-
-        non_phatic_substantive = (
             "今天聊得挺开心的",
-            "晚安",
             "外面下雨了有点冷",
             "帮我看看这段 Python 代码为什么会死锁",
             "你觉得红楼梦里最打动你的是哪一段？",
         )
-        for sample in non_phatic_substantive:
-            self.assertFalse(is_trivial_phatic_dialogue(sample), f"Must NOT filter substantive text: {sample!r}")
+        for sample in substantive_samples:
+            self.assertFalse(is_trivial_phatic_dialogue(sample), f"Must NOT filter prose: {sample!r}")
 
 
 class JournalSelectionPrefilterUnitTests(unittest.TestCase):
@@ -217,9 +187,9 @@ class JournalSelectionPrefilterUnitTests(unittest.TestCase):
             "2026-09-21", source=self._source("read-src"), activity=VersionRef("read-act", 1),
         )
         items = (
-            self._conv(1, "嗯"),
-            self._conv(2, "好的"),
-            self._conv(3, "哈哈哈哈"),
+            self._conv(1, "   "),
+            self._conv(2, "..."),
+            self._conv(3, "👍"),
             self._conv(4, "[表情]"),
             self._conv(5, "收到了一条没有可读取文本的消息。"),
             self._conv(6, "今天在河边散步看到了特别漂亮的晚霞"),
@@ -237,7 +207,7 @@ class JournalSelectionPrefilterUnitTests(unittest.TestCase):
         self.assertEqual(ids, ["conv-007", "conv-008", "conv-009", "act-1", "act-2", "read-1"])
 
     def test_needs_selection_bypasses_llm_when_prefilter_brings_inventory_within_budget(self):
-        fillers = tuple(self._conv(i, ("嗯", "好的", "哈哈", "早安", "[表情]")[i % 5]) for i in range(60))
+        fillers = tuple(self._conv(i, ("👍", "[表情]", "[动画表情]", "[CQ:face,id=1]", "...")[i % 5]) for i in range(60))
         near_dups = tuple(
             self._conv(100 + i, "今天下午在阳台给绿植浇水换土，顺便修剪了枯叶" + ("！" if i % 2 else ""))
             for i in range(15)
@@ -260,9 +230,9 @@ class JournalSelectionTriggerIntegrationTests(JournalTriggerFixture, unittest.Is
 
     async def test_daily_trigger_skips_selection_llm_when_prefilter_removes_filler_and_duplicates(self):
         await self.setup_triggers()
-        # 70 total conversation materials: 55 phatic fillers + 10 near-duplicate pings + 5 real items.
+        # 70 total conversation materials: 55 structural fillers + 10 near-duplicate pings + 5 real items.
         for i in range(55):
-            self._ingest_chat(i, ("嗯", "好的", "哈哈", "早安", "[表情]")[i % 5])
+            self._ingest_chat(i, ("👍", "[表情]", "[动画表情]", "[CQ:face,id=1]", "...")[i % 5])
         for i in range(10):
             self._ingest_chat(100 + i, "今天傍晚沿着湖边慢跑了一圈感觉很轻松" + ("！" if i % 2 else ""))
         for i in range(5):
@@ -357,18 +327,18 @@ class StateMaintenanceHybridGateTests(StateFixture, unittest.IsolatedAsyncioTest
                 (far_next, schedule_key),
             )
 
-        # Pure phatic messages must be ignored even after >= 15 min!
-        for phatic in ("嗯", "好的", "哈哈", "早安", "👍", "[表情]"):
+        # Pure structural placeholders / neutral emoji must be ignored even after >= 15 min!
+        for phatic in ("   ", "...", "👍", "😂", "[表情]", "[CQ:face,id=178]"):
             self.assertFalse(
                 app.state_maintenance.mark_dialogue_stale(context, text=phatic, source="dialogue"),
-                f"Phatic turn should not mark stale: {phatic!r}",
+                f"Structural empty turn should not mark stale: {phatic!r}",
             )
         self.assertIsNone(app.state_maintenance._read_dialogue_stale(context))
 
-        # Even if phatic turns were captured into native observations, idle check still skips!
-        self._capture_dialogue(app, context, "phatic-1", "嗯")
+        # Even if structural placeholders were captured into native observations, idle check still skips!
+        self._capture_dialogue(app, context, "phatic-1", "[表情]")
         self.clock.advance(timedelta(seconds=5))
-        self._capture_dialogue(app, context, "phatic-2", "哈哈")
+        self._capture_dialogue(app, context, "phatic-2", "👍")
         with self.runtime.transaction() as connection:
             connection.execute(
                 "UPDATE role_state_schedules SET next_at = ? WHERE context_key = ?",
@@ -378,8 +348,15 @@ class StateMaintenanceHybridGateTests(StateFixture, unittest.IsolatedAsyncioTest
         await asyncio.sleep(0.05)
         self.assertEqual(self._state_calls(), 1)
 
-        # Explicit illness/fatigue/sleep/schedule/location/mood transitions ALWAYS mark stale immediately!
-        self.assertTrue(app.state_maintenance.mark_dialogue_stale(context, text="突然有点发烧好难受", source="dialogue"))
+        # Authoritative semantic state_delta ALWAYS marks stale immediately!
+        self.assertTrue(
+            app.state_maintenance.mark_dialogue_stale(
+                context,
+                text="突然有点发烧好难受",
+                source="dialogue",
+                state_delta={"needs_maintain": True, "mood_shift": "不适", "activity": "休息"},
+            )
+        )
         marker = app.state_maintenance._read_dialogue_stale(context)
         self.assertTrue(marker["transition"])
 
@@ -420,11 +397,14 @@ class StateMaintenanceHybridGateTests(StateFixture, unittest.IsolatedAsyncioTest
         self.assertEqual(self._state_calls(), 1)  # Full 3k-6k token LLM call SAVED!
         self.assertIsNone(app.state_maintenance._read_dialogue_stale(context))
 
-        # 2) Explicit state transition MUST bypass JEV even if JEV would say "no"!
+        # 2) Authoritative trailing state_delta bypasses JEV even if JEV would say "no"!
         self.clock.advance(timedelta(minutes=2))
         self._capture_dialogue(app, context, "trans-1", "我突然有点发烧头疼，准备躺下睡一会儿")
         self.assertTrue(app.state_maintenance.mark_dialogue_stale(
-            context, text="我突然有点发烧头疼，准备躺下睡一会儿", source="dialogue",
+            context,
+            text="我突然有点发烧头疼，准备躺下睡一会儿",
+            source="dialogue",
+            state_delta={"needs_maintain": True, "mood_shift": "不适", "activity": "休息"},
         ))
         self.clock.advance(timedelta(seconds=DIALOGUE_REFRESH_DEBOUNCE_SECONDS))
         res_trans = await app.state_maintenance.run(context, "原角色人格提示", "jev-bypass-transition")
@@ -464,6 +444,7 @@ class StateMaintenanceHybridGateTests(StateFixture, unittest.IsolatedAsyncioTest
         async def _model(env):
             if self._is_gate_llm_call(env):
                 self.assertLessEqual(env.max_output_tokens, 64)
+                self.assertEqual(env.reasoning_policy, "inherit")
                 return answered(gate_decision["answer"])
             return answered(encode(state_data(energy=74)))
 

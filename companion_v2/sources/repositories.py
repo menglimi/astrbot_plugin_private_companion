@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import replace
 from datetime import datetime
 import json
@@ -49,12 +50,19 @@ class SourceRepository:
                     return Outcome.success(cached)
         src_key = _source_key(reference)
         if batch is not None:
-            row = self._runtime.read_one(
-                """SELECT source_id, lineage_id, source_revision, owner, installation_id, platform, scope_kind,
-                          native_scope_id, bot_id, account_id, conversation_id, session_id, issued_at, expires_at,
-                          state, recipients_json, content_hash
-                   FROM sources WHERE source_id = ? AND lineage_id = ? AND source_revision = ?""", src_key,
-            )
+            meta_rows = batch.extras.get("sources.meta_rows")
+            if meta_rows is not None and src_key in meta_rows:
+                row = meta_rows[src_key]
+            else:
+                row = self._runtime.read_one(
+                    """SELECT source_id, lineage_id, source_revision, owner, installation_id, platform, scope_kind,
+                              native_scope_id, bot_id, account_id, conversation_id, session_id, issued_at, expires_at,
+                              state, recipients_json, content_hash
+                       FROM sources WHERE source_id = ? AND lineage_id = ? AND source_revision = ?""", src_key,
+                )
+                if batch.active:
+                    batch.extras.setdefault("sources.meta_rows", {})[src_key] = row
+                    batch.rows.setdefault(src_key, row)
         else:
             row = self._runtime.read_one(
                 """SELECT source_id, lineage_id, source_revision, owner, installation_id, platform, scope_kind,
@@ -64,6 +72,7 @@ class SourceRepository:
         if row is None:
             return Outcome.failed("source_not_found", "exact evidence version does not exist")
         if batch is not None and batch.active:
+            batch.rows.setdefault(src_key, row)
             batch.extras.setdefault("sources.audience_meta", {})[src_key] = (
                 row["recipients_json"], row["content_hash"],
             )
@@ -116,7 +125,9 @@ class SourceRepository:
                 cached = aud_cache.get(aud_key)
                 if cached is not None:
                     return Outcome.success(cached)
-        with self._runtime.read_snapshot():
+        # An active validation_batch already pins a read_snapshot on this thread/task.
+        snap_ctx = nullcontext() if (batch is not None and batch.active) else self._runtime.read_snapshot()
+        with snap_ctx:
             current = self.validate_reference(reference, observed_at=normalized_at)
             if not current.is_success:
                 return Outcome(failure=current.failure)

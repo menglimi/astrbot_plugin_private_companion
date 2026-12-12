@@ -731,6 +731,7 @@ class ModelWebAPI:
         self.controller = controller
         self._balance_lock = asyncio.Lock()
         self._laya_lock = asyncio.Lock()
+        self._status_lock = asyncio.Lock()
         self._quota_api = QuotaWebEndpoints(self)
 
     def routes(self):
@@ -1155,9 +1156,12 @@ class ModelWebAPI:
                     res = self.read_status_projection(sess, op, layer=layer)
                     return sess, op, mgr, st, res
 
-                _session, operator, manager, _status, result = (
-                    await asyncio.to_thread(_run_status_core)
-                )
+                # Single-flight: concurrent WebUI tabs coalesce and hit the
+                # short-TTL model projection cache instead of running parallel snapshots.
+                async with self._status_lock:
+                    _session, operator, manager, _status, result = (
+                        await asyncio.to_thread(_run_status_core)
+                    )
             elif action == "maintenance":
                 def _run_maintenance_core():
                     sess, op, mgr, st = self._authorized(

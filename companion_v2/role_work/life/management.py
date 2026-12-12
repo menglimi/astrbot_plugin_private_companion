@@ -1,5 +1,6 @@
 """Core-only, versioned management of one original private role and participant."""
 
+from copy import deepcopy
 from dataclasses import replace
 from datetime import date
 import json
@@ -9,9 +10,14 @@ from companion_v2.foundation.outcome import Outcome
 from companion_v2.foundation.refs import OperationRef, RoleOwnerRef, ScopeKind, SourceRef, VersionRef
 from companion_v2.identity_policy.models import AuthorizationTier, GrantState
 from companion_v2.identity_policy.object_access import ObjectAccessPolicy
-from companion_v2.sources.dependencies import active_validation_batch, validation_batch
+from companion_v2.sources.dependencies import (
+    active_validation_batch,
+    prefetch_sources_in_batch,
+    validation_batch,
+)
 from companion_v2.sources.models import SourceRecord
 from companion_v2.storage.models import OperationState
+from companion_v2.storage.read_cache import cached_dual_read, mutate_table
 from companion_v2.storage.repositories import OperationRepository
 from companion_v2.role_work.models import (RoleActivity, RoleActivityState as State, RoleArtifact,
     RoleArtifactKind, RoleArtifactJournalMeaning)
@@ -21,6 +27,31 @@ from companion_v2.role_work.journal.models import (DreamRecall, JournalContext, 
     JournalKind, JournalOrigin, JournalRef, JournalState)
 
 from .configuration import DEFAULTS, GROUP, OWNER as CONFIGURATION_OWNER, target_for, values
+
+
+_LIFE_STATUS_TABLES = frozenset({
+    "role_journals",
+    "role_journal_derivatives",
+    "role_activities",
+    "role_activity_revisions",
+    "role_artifacts",
+    "operations",
+    mutate_table("sources"),
+    "source_dependencies",
+    "identity_policy_metadata",
+    "identity_bindings",
+    "identity_grants",
+    "role_bindings",
+    "object_policy_metadata",
+    "subject_access_tiers",
+    "access_objects",
+    "object_access_shares",
+    "conversation_inputs",
+    "conversation_batches",
+    "conversation_native_observations",
+    "runtime_metadata",
+})
+_LIFE_STATUS_CACHE_BUCKET_SECONDS = 15
 
 
 class RoleLifeManagement:
@@ -190,9 +221,42 @@ class RoleLifeManagement:
             if cursor_value is not None and (not isinstance(cursor_value, str) or len(cursor_value) > 512):
                 raise ValueError("invalid activity cursor")
         now = self.app.now()
-        with self.runtime.read_snapshot(), validation_batch(self.runtime, now):
-            return self._status_in_snapshot(operator, access, now, before=before, after_activity=after_activity,
-                                            after_reading=after_reading, after_sleep=after_sleep)
+        if self.life._workers or self.life.results:
+            with self.runtime.read_snapshot(), validation_batch(self.runtime, now):
+                return self._status_in_snapshot(operator, access, now, before=before, after_activity=after_activity,
+                                                after_reading=after_reading, after_sleep=after_sleep)
+        daily = self.app.journal_schedule._schedules.get(self.life.schedule_id)
+        daily_next = daily.next_at.isoformat() if daily else None
+        cache_key = (
+            "role_life.status",
+            self.context.key,
+            operator.subject.subject_id,
+            access.policy_revision,
+            before,
+            after_activity,
+            after_reading,
+            after_sleep,
+            self.app.state,
+            self.life.failure_code,
+            daily_next,
+            self.life.next_reading_at,
+            int(now.timestamp() // _LIFE_STATUS_CACHE_BUCKET_SECONDS),
+        )
+
+        def _load_status():
+            with self.runtime.read_snapshot(), validation_batch(self.runtime, now):
+                return self._status_in_snapshot(operator, access, now, before=before, after_activity=after_activity,
+                                                after_reading=after_reading, after_sleep=after_sleep)
+
+        return deepcopy(
+            cached_dual_read(
+                self.runtime,
+                cache_key,
+                _LIFE_STATUS_TABLES,
+                _load_status,
+                singleflight=True,
+            )
+        )
 
     def _status_in_snapshot(self, operator, access, now, *, before=None, after_activity=None,
                             after_reading=None, after_sleep=None):
@@ -296,6 +360,14 @@ class RoleLifeManagement:
         sleep_schedule = self.app.life_runtime.sleep_schedule_status(self.life, config, body_sleep=body_sleep, now=now)
         scope = self.context.scope
         window_label = f"{scope.platform} · 会话 {scope.native_scope_id}"
+        if batch is not None:
+            activity_sources = [
+                a.work.source
+                for a in (*activities, *reading_activities, *sleep_activities)
+                if a.work is not None and a.work.source is not None
+            ]
+            if activity_sources:
+                prefetch_sources_in_batch(self.runtime, batch, activity_sources)
         return {"role_id": self.owner.persona_id, "participant": scope.native_scope_id,
             "window_label": window_label,
             "host_state": self.app.state, "config": values(config), "edit_token": config.edit_token,

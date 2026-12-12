@@ -120,9 +120,7 @@ class PersistentIdentityDirectory:
         grants: tuple[CapabilityGrant, ...] = ()
         if subject is not None and capability is not None:
             self._installation(subject.installation_id)
-            grants = tuple(
-                grant for grant in self.grants_for_subject(subject) if grant.capability == capability
-            )
+            grants = self.grants_for_subject_capability(subject, capability)
         return IdentityDirectory(
             bindings=bindings,
             grants=grants, policy_revision=self.revision,
@@ -151,6 +149,24 @@ class PersistentIdentityDirectory:
                     """SELECT payload_json FROM identity_grants
                        WHERE subject_kind = ? AND subject_id = ? ORDER BY grant_id""",
                     (subject.kind.value, subject.subject_id),
+                )
+                return tuple(_grant(row["payload_json"]) for row in rows)
+
+        return cached_read(self.runtime, key, _GRANT_TABLES, _load)
+
+    def grants_for_subject_capability(
+        self, subject: SubjectRef, capability: str,
+    ) -> tuple[CapabilityGrant, ...]:
+        """Read one subject's indexed grants for a single capability via identity_grants_subject_idx."""
+        self._installation(subject.installation_id)
+        key = ("identity.grants.cap", subject.kind.value, subject.subject_id, capability)
+
+        def _load() -> tuple[CapabilityGrant, ...]:
+            with self.runtime.read_snapshot():
+                rows = self.runtime.read_all(
+                    """SELECT payload_json FROM identity_grants
+                       WHERE subject_kind = ? AND subject_id = ? AND capability = ? ORDER BY grant_id""",
+                    (subject.kind.value, subject.subject_id, capability),
                 )
                 return tuple(_grant(row["payload_json"]) for row in rows)
 

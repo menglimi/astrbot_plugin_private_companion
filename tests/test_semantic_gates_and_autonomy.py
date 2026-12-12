@@ -223,7 +223,7 @@ class BackgroundGateLayaFirstTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(meta_skip.tier, "trailing_meta")
         self.assertEqual(len(jev_calls), 1)
 
-        # Offline fallback when Laya is unavailable still honors STATE_TRANSITION_RE.
+        # Offline fallback when Laya is unavailable fails open for substantive prose (zero wordlist!).
         offline = await evaluate_state_maintenance_gate(
             app=NS(laya_decision_resolver=None),
             gateway=None,
@@ -235,7 +235,7 @@ class BackgroundGateLayaFirstTests(unittest.IsolatedAsyncioTestCase):
             dialogue_slice=dialogue_slice,
         )
         self.assertTrue(offline.should_run)
-        self.assertEqual(offline.reason, "explicit_state_transition")
+        self.assertEqual(offline.tier, "tier1_fallback")
 
     def test_sync_state_maintain_gate_prefers_laya_posture_over_transition_regex(self):
         playful_bundle = _laya_bundle(turn_posture="playful", turn_tone="playful")
@@ -246,13 +246,14 @@ class BackgroundGateLayaFirstTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(res.should_run)
         self.assertEqual(res.source, "laya_bundle")
 
-        # Concrete objective state transitions still trigger even when turn_posture is playful!
+        # Authoritative trailing state_delta triggers even when turn_posture is playful (zero wordlist!).
         res_concrete = evaluate_state_maintain_gate(
             text="哈哈溜去洗个澡马上回来～",
             turn_intent_bundle=playful_bundle,
+            state_delta={"needs_maintain": True, "activity": "洗澡"},
         )
         self.assertTrue(res_concrete.should_run)
-        self.assertEqual(res_concrete.reason, "state_transition_re")
+        self.assertEqual(res_concrete.source, "trailing_meta")
 
         distressed_bundle = _laya_bundle(turn_posture="distressed", turn_tone="upset")
         res_sad = evaluate_state_maintain_gate(

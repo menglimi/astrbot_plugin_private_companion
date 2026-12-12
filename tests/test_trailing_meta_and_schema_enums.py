@@ -383,18 +383,17 @@ class StateDeltaBackgroundGateTests(StateFixture, unittest.IsolatedAsyncioTestCa
                 fallback = evaluate_state_maintain_gate(text=text, state_delta=None)
                 self.assertFalse(fallback.should_run)
 
-        # Multi-character clue mentions in third-party prose still fire offline, but
-        # authoritative state_delta.needs_maintain=False suppresses them cleanly.
+        # With zero hardcoded wordlists, third-party clue prose never false-triggers
+        # offline, and authoritative state_delta.needs_maintain=False suppresses cleanly.
         third_party_clue_texts = (
             "小说里主角在窗边慢慢喝咖啡",
             "电影里那个小镇一直在下雨",
         )
         for text in third_party_clue_texts:
             with self.subTest(text=text):
-                self.assertIsNotNone(STATE_CLUE_RE.search(text))
+                self.assertIsNone(STATE_CLUE_RE.search(text))
                 fallback = evaluate_state_maintain_gate(text=text, state_delta=None)
-                self.assertTrue(fallback.should_run)
-                self.assertEqual(fallback.reason, "state_clue_re")
+                self.assertFalse(fallback.should_run)
 
                 decision = evaluate_state_maintain_gate(
                     text=text,
@@ -1233,8 +1232,10 @@ class OnLlmResponseTrailingMetaIntegrationTests(MultiFixture, unittest.IsolatedA
         )
         self.assertEqual(row_after_send["next_at"], far_future)
 
-        # 2. Without state_delta (legacy reply without <pc_meta>), post-LLM send_returned regex fallback marks stale!
-        self.clock.advance(timedelta(seconds=10))
+        # 2. Without state_delta (legacy reply without <pc_meta>), post-LLM send_returned
+        # marks stale once DIALOGUE_STALE_FALLBACK_MINUTES elapses (zero-wordlist fallback),
+        # while intake still never marks stale prematurely.
+        self.clock.advance(timedelta(minutes=16))
         ev_real = self.event(identifier="pc58-stale-fallback", text="我刚吃完早饭回来")
         prep_real = (await self.controller.prepare_core_reply(ev_real)).unwrap()
         await self._drain_observer()
