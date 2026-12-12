@@ -41,6 +41,10 @@ _STRUCTURED_ID_RE = re.compile(
 )
 
 
+CONSERVATIVE_LOSSLESS_THRESHOLD_CHARS = 3500
+CONSERVATIVE_LOSSLESS_MAX_CONDENSED_CHARS = 800
+
+
 @dataclass(frozen=True)
 class ToolCondenserConfig:
     """Opt-in configuration for condensing oversized tool results."""
@@ -84,6 +88,26 @@ class ToolCondenserConfig:
         if "ttl_seconds" in raw and raw["ttl_seconds"] is not None:
             kwargs["ttl_seconds"] = float(raw["ttl_seconds"])
         return cls(**kwargs)
+
+    @classmethod
+    def conservative_lossless(
+        cls,
+        *,
+        threshold_chars: int = CONSERVATIVE_LOSSLESS_THRESHOLD_CHARS,
+        max_condensed_chars: int = CONSERVATIVE_LOSSLESS_MAX_CONDENSED_CHARS,
+        ttl_seconds: float = 1800.0,
+        max_handles: int = 128,
+        max_payload_chars: int = 200_000,
+    ) -> "ToolCondenserConfig":
+        """Conservative lossless preset: high >=3500 char floor + 800 char summary + handle recovery."""
+        return cls(
+            enabled=True,
+            threshold_chars=max(CONSERVATIVE_LOSSLESS_THRESHOLD_CHARS, int(threshold_chars)),
+            max_condensed_chars=int(max_condensed_chars),
+            ttl_seconds=float(ttl_seconds),
+            max_handles=int(max_handles),
+            max_payload_chars=int(max_payload_chars),
+        )
 
 
 @dataclass(frozen=True)

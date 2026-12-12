@@ -708,7 +708,7 @@ def _input_received_at(native_input, fallback):
 def build_core_reply_prompt(application, context, native_input, *, at, keyword_materials=(), health_material=None,
                             external_memory=None, private_group_context="", group_trigger=None,
                             official_knowledge_hits=None, include_official_knowledge=None,
-                            laya_decision=None, prewarm=None):
+                            laya_decision=None, prewarm=None, group_topic_card=None):
     """Build optional background independently; no failed section blocks reply."""
     is_group_scope = getattr(getattr(context, "scope", None), "kind", None) is ScopeKind.GROUP
     blocks, stable_blocks, context_blocks, sections, expression_signal_ids = [], [], [], [], []
@@ -1561,6 +1561,31 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                                     on_injection=expression_signal_ids.extend))
 
     optional("expression_style", expression_style)
+
+    def group_topic_card_section():
+        if not is_group_scope or group_topic_card is None:
+            return ""
+        from companion_v2.conversation.history_compaction import (
+            MAX_GROUP_TOPIC_CARD_CHARS,
+            RollingContextSummary,
+            RollingGroupTopicCard,
+            render_compact_topic_card,
+        )
+        if isinstance(group_topic_card, (RollingGroupTopicCard, RollingContextSummary)):
+            rendered = render_compact_topic_card(group_topic_card, max_chars=MAX_GROUP_TOPIC_CARD_CHARS)
+        elif isinstance(group_topic_card, str):
+            rendered = group_topic_card.strip()[:MAX_GROUP_TOPIC_CARD_CHARS]
+        else:
+            return ""
+        if not rendered:
+            return ""
+        return (
+            '\n\n<group_topic_card note="本群近期刚滑出窗口的话题脉络（仅作接话背景，不复述清单，已翻篇的旧话不强行翻回）">\n'
+            + rendered
+            + "\n</group_topic_card>"
+        )
+
+    optional("group_topic_card", group_topic_card_section)
     # 关键词材料：用户这轮问到余额这类需要现查的信息时，由调用方在异步阶段取好再传进来。
     # 这里只负责渲染，不发起请求——上下文构建是同步的，取数放在外面才不会阻塞事件循环。
     if keyword_materials:
@@ -1641,6 +1666,7 @@ async def build_core_reply_prompt_async(
     laya_decision=None,
     prefetch_readers: Mapping[str, Any] | None = None,
     prewarm=None,
+    group_topic_card=None,
 ):
     """Async entry point offloading read-only SQLite prefetch and prompt build off the event loop.
 
@@ -1669,4 +1695,5 @@ async def build_core_reply_prompt_async(
         include_official_knowledge=include_official_knowledge,
         laya_decision=laya_decision,
         prewarm=prewarm,
+        group_topic_card=group_topic_card,
     )

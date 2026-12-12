@@ -1822,6 +1822,18 @@ def prepare_core_reply_event(
                                    state.get("voice_segment_count", 1))
                 if isawaitable(message):
                     message = await message
+            try:
+                from .core_reply_outbound import attach_post_reply_sticker_to_message
+                message = attach_post_reply_sticker_to_message(
+                    event,
+                    state["prepared"],
+                    message,
+                    application=state.get("application"),
+                    segment_index=state.get("voice_segment_index", 0),
+                    segment_count=state.get("voice_segment_count", 1),
+                )
+            except Exception as error:
+                logger.debug("[CompanionV2] 群聊回复后表情补片降级 error_type=%s", type(error).__name__)
             from .core_reply_media_delivery import is_optional_singing_message, native_reply_messages, native_wire_message
             from .core_reply_voice import commit_pending_voice_claim, release_pending_voice_claim
             from .core_reply_image_delivery import observe_generated_image_send
