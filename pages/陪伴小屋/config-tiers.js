@@ -582,6 +582,47 @@
 
   /* === 分类与纯函数过滤引擎 === */
 
+  const REGISTERED_GROUP_ALIASES = Object.freeze({
+    "conversation.image_output": "image.output",
+    "role.life": "life",
+  });
+  const registeredFieldTiers = new Map();
+
+  function registerFieldTiers(table = {}) {
+    if (!table || typeof table !== "object") return 0;
+    let count = 0;
+    for (const [rawGroup, fields] of Object.entries(table)) {
+      const group = String(rawGroup || "").trim();
+      if (!group || !fields || typeof fields !== "object") continue;
+      const canonical = REGISTERED_GROUP_ALIASES[group] || group;
+      let bucket = registeredFieldTiers.get(canonical);
+      if (!bucket) {
+        bucket = new Map();
+        registeredFieldTiers.set(canonical, bucket);
+      }
+      for (const [rawField, rawTier] of Object.entries(fields)) {
+        const field = String(rawField || "").trim();
+        const tier = normalizeTier(rawTier);
+        if (!field || !tier) continue;
+        bucket.set(field, tier);
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  function lookupRegisteredFieldTier(group, field) {
+    if (!group || !field || !registeredFieldTiers.size) return "";
+    const direct = registeredFieldTiers.get(group);
+    if (direct && direct.has(field)) return direct.get(field);
+    const canonical = REGISTERED_GROUP_ALIASES[group];
+    if (canonical) {
+      const aliased = registeredFieldTiers.get(canonical);
+      if (aliased && aliased.has(field)) return aliased.get(field);
+    }
+    return "";
+  }
+
   function classifyNavSection(sectionId) {
     if (typeof sectionId !== "string" || !sectionId) return "expert";
     return NAV_SECTION_TIERS[sectionId] || "expert";
@@ -591,15 +632,26 @@
     const g = String(group || "").trim();
     const s = String(section || "").trim();
     const f = String(field || "").trim();
+    const canonical = REGISTERED_GROUP_ALIASES[g] || g;
 
+    const registered = lookupRegisteredFieldTier(g, f);
+    if (registered) {
+      return registered;
+    }
     if (g && f && FIELD_TIERS[g] && Object.prototype.hasOwnProperty.call(FIELD_TIERS[g], f)) {
       return FIELD_TIERS[g][f];
+    }
+    if (canonical !== g && f && FIELD_TIERS[canonical] && Object.prototype.hasOwnProperty.call(FIELD_TIERS[canonical], f)) {
+      return FIELD_TIERS[canonical][f];
     }
     if (g && s && SECTION_TIERS[g] && Object.prototype.hasOwnProperty.call(SECTION_TIERS[g], s)) {
       return SECTION_TIERS[g][s];
     }
     if (g && Object.prototype.hasOwnProperty.call(GROUP_DEFAULT_TIERS, g)) {
       return GROUP_DEFAULT_TIERS[g];
+    }
+    if (canonical !== g && Object.prototype.hasOwnProperty.call(GROUP_DEFAULT_TIERS, canonical)) {
+      return GROUP_DEFAULT_TIERS[canonical];
     }
     if (navTab) {
       return classifyNavSection(navTab);
@@ -1111,6 +1163,7 @@
     onChange,
     classifyNavSection,
     classifyField,
+    registerFieldTiers,
     evaluateFieldVisibility,
     filterFields,
     evaluateNavVisibility,
@@ -1131,6 +1184,7 @@
       memoryFallback.clear();
       penetratedTargets.clear();
       temporarilyExpandedGroups.clear();
+      registeredFieldTiers.clear();
       coreSixExpanded = true;
       currentTierCache = null;
       activeIdentityCache = null;
@@ -1138,6 +1192,9 @@
   };
 
   global.CompanionConfigTiers = api;
+  if (typeof global.CompanionExperiencePresets?.registerExperienceFieldTiers === "function") {
+    try { global.CompanionExperiencePresets.registerExperienceFieldTiers(api); } catch (_) {}
+  }
   if (typeof module !== "undefined" && module.exports) {
     module.exports = api;
   }
