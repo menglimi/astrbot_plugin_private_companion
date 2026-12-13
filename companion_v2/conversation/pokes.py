@@ -15,22 +15,38 @@ from companion_v2.model_gateway.models import ModelTaskProfile
 
 
 logger = getLogger(__name__)
-DEFAULT_REPLIES = ("在呢，怎么啦？", "收到你的戳戳啦。", "我在这里。")
+DEFAULT_REPLIES = (
+    "嗯？怎么了？",
+    "在呢，说吧。",
+    "刚看到，找我有事？",
+    "我在，直说就行。",
+    "唔，刚回过神，怎么啦？",
+    "这会儿刚好有空，聊两句？",
+    "收到信号，什么事？",
+    "刚忙完手头这点事，你说。",
+    "嗯哼，突然敲我干嘛？",
+    "在听呢。",
+    "怎么突然想起来找我了？",
+    "人还在，没睡着呢。",
+)
 MAX_BACK_TIMES = 5
 SUPER_POKE_DEFAULT_PROBABILITY = 0.01
 SUPER_POKE_DEFAULT_TIMES = 5
 SUPER_POKE_DEFAULT_COOLDOWN_SECONDS = 300
 SUPER_POKE_MIN_SCOPE_GAP_SECONDS = 60
 SUPER_POKE_MAX_TRACKED_KEYS = 256
+RECENT_POKE_TTL_SECONDS = 1800
+RECENT_POKE_MAX_PER_SCOPE = 6
+RECENT_POKE_MAX_SCOPES = 256
 POKE_FLAVOR_HINTS = (
-    "带一点俏皮打趣的嗔怪，像被熟人轻轻戳了胳膊那样自然接住。",
-    "带一点小小害羞或被吓一跳的可爱反应，短促鲜活，不端着。",
-    "带一点傲娇或不服气的反将一军，嘴硬里藏着亲近感。",
-    "带一点慵懒犯困或刚回过神来的松弛感，随口搭一句。",
-    "带一点好奇凑近、逗对方开口的俏皮劲儿，像眨着眼反问。",
-    "带一点坏笑和准备反戳回去的跃跃欲试，生动又轻快。",
-    "带一点温柔宠溺的笑意，自然接住这份小互动。",
-    "带一点一本正经装严肃的小幽默，反差感轻松好玩。",
+    "顺口带一句自己手头正在做的小事或眼前画面，自然把话头接过来。",
+    "带着轻快的好奇随口一问，看看对方是不是刚想到什么有意思的事。",
+    "带一点刚从走神里回过味来、或微微犯困的松弛慵懒劲儿，随口应一声。",
+    "像熟识老友打照面那样带着淡淡笑意稳稳接住，温润自然不客套。",
+    "故意端起一点一本正经的冷幽默小反差，轻巧好玩又不显刻意。",
+    "先给一个三五个字的短促真实反应，像手机刚震了一下随手敲出来的字。",
+    "带一点嘴硬、微嗔或熟人间的俏皮回敬，表面嫌弃里透着亲近。",
+    "顺手抛一个眼下时段的轻巧小念头或日常小槽点，把聊天节奏带活。",
 )
 SUPER_POKE_FLAVOR_HINT = (
     "触发了超稀有的「五连反戳暴击」彩蛋！你准备连续反戳回去五下，"
@@ -52,21 +68,20 @@ POKE_ACTIONS = ("ignore", "poke_back_only", "reply_only", "reply_and_poke_back")
 MODEL_REPLY_KIND = "conversation.poke_reply"
 MODEL_REPLY_OWNER = "conversation.pokes"
 MODEL_REPLY_PROMPT = (
-    "有人刚刚轻轻戳了你一下！完全按角色真实的性格、口吻和当下心情接住这一下——"
-    "活泼调皮的可以笑着反逗或顺口说「干嘛戳我，那我也要戳回去」；害羞或温柔的可以轻声嗔怪、歪头问怎么啦；"
-    "傲娇别扭的可以嘴硬回怼一句再轻轻反戳；犯困或慵懒时就迷糊应一声。"
-    "写一条鲜活简短、像随手发出的聊天短句，不解释规则，也不编造没发生的事。\n"
+    "聊天窗口里刚传来对方的一次轻触互动。顺着角色真实的脾气、说话习惯、此刻状态与本轮风味提示随手回一句——"
+    "完全不必围着这个提醒动作本身打转，可以顺嘴提手头的事、反问一句、迷糊应一声、冷幽默接招，或按角色性子傲娇回敬、顺势反戳。"
+    "只写一条鲜活简短、像真人随手发出的单行聊天短句，不写动作括号旁白，不解释规则，也不编造没发生的事。\n"
     "输出必须是 JSON 对象，格式：{\"text\": \"回复正文\", \"claims\": [{\"id\": \"c1\", \"kind\": \"subjective\", \"statement\": \"与正文相同的一句话\", \"evidence\": null}]}。"
     "不要输出 JSON 之外的任何文字。"
 )
 CONTEXT_STREAM_PROMPT = (
-    "对方刚戳了你一下，附上了刚才几十秒里的几条群聊记录（标有「戳你的人」的是这次戳你的群友，标有「我」的是你自己刚说过的话）。"
-    "按下面几点决定要不要顺势接话：\n"
-    "1. 只看拍一拍前后几十秒内还没接住的新话，不翻更早已经聊完的旧账；\n"
-    "2. 分清说话人，别把别人的话当成戳你的人说的；\n"
-    "3. 如果正有人抛话头、问问题、点你名字，或者戳你就是想拉你凑热闹，就按角色真实性格回一句鲜活简短的话（也可以顺口打趣反戳）；\n"
-    "4. 如果话题已经接住或跟自己无关，直接输出 [SKIP]。\n"
-    "回复保持一条简短自然、单行不换行的聊天短句，不解释规则。\n"
+    "对方刚向你发起了一次互动提醒，附上了最近几十秒内的几条群聊记录（标有「戳你的人」的是发起互动的群友，标有「我」的是你自己刚说过的话）。"
+    "按下面四点决定要不要顺势接话：\n"
+    "1. 只看最近几十秒内还没接住的新话头，不翻更早已经聊完的旧账；\n"
+    "2. 认准说话人，别把旁人的话安到发起互动的群友头上；\n"
+    "3. 如果正有人抛话头、问问题、提到你，或者对方就是想拉你一起凑个热闹，就按角色真实性格随口接一句简短鲜活的群聊短句；\n"
+    "4. 如果话题已经收住或与你无关，直接输出 [SKIP]。\n"
+    "回复保持单行简短自然，像群里熟人随口搭话，不解释规则。\n"
     "输出必须是 JSON 对象，格式：{\"text\": \"回复正文\", \"claims\": [{\"id\": \"c1\", \"kind\": \"subjective\", \"statement\": \"与正文相同的一句话\", \"evidence\": null}]}。"
     "决定不接话时输出：{\"text\": \"[SKIP]\", \"claims\": [{\"id\": \"c1\", \"kind\": \"subjective\", \"statement\": \"[SKIP]\", \"evidence\": null}]}。"
     "不要输出 JSON 之外的任何文字。"
@@ -352,6 +367,54 @@ class SuperPokeRateLimiter:
         return True
 
 
+class RecentPokeReplyBuffer:
+    """Bounded per-scope TTL ring buffer of recent poke replies to prevent mode collapse."""
+
+    def __init__(self, *, ttl_seconds: int = RECENT_POKE_TTL_SECONDS,
+                 max_per_scope: int = RECENT_POKE_MAX_PER_SCOPE,
+                 max_scopes: int = RECENT_POKE_MAX_SCOPES):
+        self._ttl_seconds = max(1, int(ttl_seconds))
+        self._max_per_scope = max(1, int(max_per_scope))
+        self._max_scopes = max(8, int(max_scopes))
+        self._entries: dict[str, list[tuple[float, str]]] = {}
+
+    @staticmethod
+    def _ts(at) -> float:
+        return at.timestamp() if hasattr(at, "timestamp") else float(at)
+
+    def _prune_scope(self, scope_key: str, now_ts: float) -> list[tuple[float, str]]:
+        items = self._entries.get(scope_key)
+        if not items:
+            return []
+        cutoff = now_ts - self._ttl_seconds
+        alive = [(ts, text) for ts, text in items if ts >= cutoff]
+        if alive:
+            self._entries[scope_key] = alive[-self._max_per_scope:]
+        else:
+            self._entries.pop(scope_key, None)
+        return self._entries.get(scope_key, [])
+
+    def recent(self, scope_key: str, *, at) -> tuple[str, ...]:
+        key = str(scope_key or "").strip()
+        if not key:
+            return ()
+        alive = self._prune_scope(key, self._ts(at))
+        return tuple(text for _, text in alive)
+
+    def record(self, scope_key: str, text: str, *, at) -> None:
+        key = str(scope_key or "").strip()
+        clean = " ".join(str(text or "").split()).strip()
+        if not key or not clean:
+            return
+        now_ts = self._ts(at)
+        alive = list(self._prune_scope(key, now_ts))
+        alive.append((now_ts, clean[:120]))
+        self._entries.pop(key, None)
+        self._entries[key] = alive[-self._max_per_scope:]
+        while len(self._entries) > self._max_scopes:
+            self._entries.pop(next(iter(self._entries)))
+
+
 @dataclass(frozen=True)
 class PokeReplyJob:
     context: TaskContext
@@ -373,6 +436,7 @@ class PokeReplyModel:
         self.results = {}
         self.invocations = set()
         self.closed = False
+        self._recent_replies = RecentPokeReplyBuffer()
         self.registrations = (TaskRegistration(TaskDefinition(
             MODEL_REPLY_KIND, MODEL_REPLY_OWNER, "conversation.reply", Lane.BACKGROUND,
             timeout_seconds=POKE_BUDGET_SECONDS, max_attempts=1, concurrency=4), self.validate),)
@@ -479,10 +543,18 @@ class PokeReplyModel:
         if recent_text:
             notice_text += "\n" + recent_text
         context_mode = job.mode == "context"
+        scope_key = str(getattr(job.context.scope, "key", None) or job.context.key)
         if not context_mode:
             flavor_hint = PokePolicy.pick_flavor_hint(
                 job.event_key, super_poke=bool(getattr(job, "super_poke", False)))
             notice_text += "\n本轮互动风味参考：" + flavor_hint
+        recent_used = self._recent_replies.recent(scope_key, at=at)
+        if recent_used:
+            history_summary = " / ".join(f"「{item}」" for item in recent_used)
+            notice_text += (
+                "\n刚才已用过的回应（请换不同的开头、句式和角度，不要复读）："
+                + history_summary
+            )
         material = PromptMaterial(MODEL_REPLY_OWNER, "native_poke_notice", notice_text)
         prompt_text = CONTEXT_STREAM_PROMPT if context_mode else MODEL_REPLY_PROMPT
         request = PromptRequest(trigger, job.role_instruction,
@@ -517,6 +589,7 @@ class PokeReplyModel:
                 self.gateway.ledger.discard(completion.call_id)
             raise TaskError("poke_model_output_invalid", "the poke response was empty or too long")
         run.validate()
+        self._recent_replies.record(scope_key, text, at=at)
         self.results[run.task.task_id] = text
         return TaskResult("succeeded", result_ref=digest(text))
 
