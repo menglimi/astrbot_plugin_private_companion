@@ -21,6 +21,6 @@ test("产出页 Content 卡片在未装配时也提供装配按钮", () => {
   assert.match(source, /function contentAssembleButton\(\)\{/);
   assert.match(source, /装配 Content 拓展/);
   assert.match(source, /data-builtin-extension="content" data-builtin-extension-action="assemble"/);
-  assert.match(source, /outputProviderLine\('content','Content 授权'\)\}\$\{contentAssembleButton\(\)\}/);
+  assert.match(source, /outputProviderLine\('content','作品库状态'\)\}\$\{contentAssembleButton\(\)\}/);
   assert.match(source, /else if\(action==='assemble'\)render\(\);/);
 });

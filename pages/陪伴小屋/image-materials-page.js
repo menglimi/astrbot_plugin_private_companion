@@ -88,6 +88,15 @@ window.CompanionImageMaterialsPage = (() => {
     return ({"image/png": "PNG", "image/jpeg": "JPEG", "image/webp": "WEBP", "image/gif": "GIF"})[value]
       || (value ? value.replace(/^image\//, "").toUpperCase() : "图片");
   }
+  function formatAlbumTime(value) {
+    if (!value) return "时间未记录";
+    const raw = String(value).trim();
+    if (!raw) return "时间未记录";
+    const time = new Date(raw);
+    if (Number.isNaN(time.getTime())) return raw;
+    const pad = n => String(n).padStart(2, "0");
+    return `${pad(time.getMonth() + 1)}/${pad(time.getDate())} ${pad(time.getHours())}:${pad(time.getMinutes())}`;
+  }
   const makeError = code => Object.assign(new Error(ERRORS[code] || "请求没有完成，请刷新后重试。"), {code});
   const product = () => window.CompanionProduct;
   const live = ticket => state.root?.isConnected && ticket === state.ticket
@@ -277,9 +286,11 @@ window.CompanionImageMaterialsPage = (() => {
       body = `<div class="image-materials-album-grid">${items.map(item => {
         const selected = item.image_id === state.selectedImage;
         const action = item.action ? ` · ${item.action}` : "";
-        return `<button type="button" class="image-materials-album-item${selected ? " is-selected" : ""}" data-im-select="${esc(item.image_id)}" aria-pressed="${selected}" aria-label="选择${esc(item.created_at || "生成图片")}">
-          <img src="${esc(item.thumbnail)}" alt="${esc(item.created_at || "生成图片")}" loading="lazy">
-          <span class="image-materials-album-meta"><b>${esc(item.width || "—")} × ${esc(item.height || "—")}</b><small>${esc((item.created_at || "时间未记录") + action)}</small></span>
+        const timeLabel = formatAlbumTime(item.created_at);
+        const titleAttr = item.created_at ? ` title="${esc(item.created_at)}"` : "";
+        return `<button type="button" class="image-materials-album-item${selected ? " is-selected" : ""}" data-im-select="${esc(item.image_id)}" aria-pressed="${selected}" aria-label="选择${esc(item.created_at ? timeLabel : "生成图片")}">
+          <img src="${esc(item.thumbnail)}" alt="${esc(item.created_at ? timeLabel : "生成图片")}" loading="lazy">
+          <span class="image-materials-album-meta"><b>${esc(item.width || "—")} × ${esc(item.height || "—")}</b><small${titleAttr}>${esc(timeLabel + action)}</small></span>
         </button>`;
       }).join("")}</div>`;
       if (window.CompanionAutoScroll) {
@@ -303,8 +314,10 @@ window.CompanionImageMaterialsPage = (() => {
     const selected = state.album.find(item => item.image_id === state.selectedImage);
     if (!selected) return statusCard("先选择一张产出图", "选中后可以为它登记参考用途；未登记的相册图片不会参与后续生图。", "empty");
     const disabled = !referencesEnabled() || writesLocked();
+    const selectedTime = formatAlbumTime(selected.created_at);
+    const selectedTitle = selected.created_at ? ` title="${esc(selected.created_at)}"` : "";
     return `<div class="image-materials-editor image-materials-reference-editor">
-      <div class="image-materials-selected"><img src="${esc(selected.thumbnail)}" alt="已选择的产出图"><div><strong>已选择一张产出图</strong><span>${esc(selected.created_at || "时间未记录")}</span></div></div>
+      <div class="image-materials-selected"><img src="${esc(selected.thumbnail)}" alt="已选择的产出图"><div><strong>已选择一张产出图</strong><span${selectedTitle}>${esc(selectedTime)}</span></div></div>
       <label class="image-materials-field"><span>名称（可选）</span><input type="text" maxlength="120" data-im-reference-label value="${esc(state.referenceLabel)}" placeholder="例如：春日头像"></label>
       <fieldset class="image-materials-roles"><legend>允许的参考用途</legend><div class="image-materials-role-grid">${renderRoles()}</div></fieldset>
        <button type="button" class="button primary" data-im-register ${disabled || !state.selectedRoles.size ? "disabled" : ""}>${state.action === "register-reference" ? "正在登记…" : "登记为参考素材"}</button>

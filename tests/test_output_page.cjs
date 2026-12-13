@@ -2085,3 +2085,836 @@ test("Work preview dialog blocks XSS in cover dimensions, deduplicates in-flight
 
   windowObj.CompanionOutputPage.unmount();
 });
+
+test("Editorial bookshelf: pure-CSS monogram bookplates, spotlight strip, toolbar filters, sort, grid/list toggle, progressive load-more, and error banner", async () => {
+  const thumbDataUrl = "data:image/png;base64,iVBORw0KGgo=";
+  const worksData = [
+    {
+      work_id: "w-active",
+      title: "海风书信",
+      work_type: "短篇小说",
+      state: "writing",
+      revision: 2,
+      head_version: "v-1",
+      candidate_version: "v-2",
+      candidate_finished: true,
+      candidate_at: "2026-12-11T13:00:00Z",
+      created_at: "2026-12-10T10:00:00Z",
+      excerpt: "海风穿过百叶窗，信纸边角微微卷起。",
+      char_count: 1420,
+      cover: {asset_id: "cov-1", available: true, thumbnail: thumbDataUrl, width: 768, height: 1024},
+      covers: [
+        {asset_id: "cov-1", available: true, thumbnail: thumbDataUrl, width: 768, height: 1024},
+        {asset_id: "cov-2", available: true, thumbnail: thumbDataUrl, width: 768, height: 1024},
+      ],
+    },
+    ...Array.from({length: 22}, (_, i) => ({
+      work_id: `w-fin-${i + 1}`,
+      title: i === 0 ? "五度的阳光" : `窗台札记 ${String(i + 1).padStart(2, "0")}`,
+      work_type: i % 3 === 0 ? "随笔/散文" : i % 3 === 1 ? "诗歌" : "短篇小说",
+      state: "finished",
+      revision: 1,
+      head_version: `v-fin-${i + 1}`,
+      created_at: `2026-11-${String(25 - i).padStart(2, "0")}T10:00:00Z`,
+      excerpt: i === 0 ? "冬日午后的阳台上，光影静静停在茶杯边缘。" : `第 ${i + 1} 篇静谧片段`,
+      char_count: 680 + i * 35,
+      cover: null,
+      covers: [],
+    })),
+  ];
+
+  const worksHost = {innerHTML: "", textContent: "", querySelectorAll: () => []};
+  const filterHost = {innerHTML: "", hidden: true};
+  const totalBadge = {textContent: "0"};
+  const searchClearBtn = {hidden: true};
+  const searchInput = {value: "", focus() {}};
+  const viewBtns = [
+    {dataset: {worksView: "grid"}, classList: {toggle() {}}, setAttribute() {}},
+    {dataset: {worksView: "list"}, classList: {toggle() {}}, setAttribute() {}},
+  ];
+  const listeners = new Map();
+  const nodes = new Map([
+    ...selectors.map(selector => [selector, [{textContent: "", hidden: false, classList: {toggle() {}}}]]),
+    ['[data-output-native-action="works-view"]', viewBtns],
+    ['[data-output-content-kpi="candidates"]', [{classList: {toggle() {}}}]],
+  ]);
+  const single = new Map([
+    ["#outputAlbumWorkspace", {innerHTML: "", hidden: false}],
+    ["#outputAlbumLightbox", {innerHTML: "", hidden: true}],
+    ["#output-panel-creation", {hidden: false}],
+    ["[data-output-works-list]", worksHost],
+    ["[data-output-works-filters]", filterHost],
+    ["[data-output-works-total]", totalBadge],
+    ["[data-output-works-search]", searchInput],
+    ['[data-output-native-action="works-search-clear"]', searchClearBtn],
+    ["[data-output-preview-image]", {hidden: true, src: "", alt: "", removeAttribute() {}}],
+    [".output-image-frame", {dataset: {}}],
+    [".output-image-status span", {textContent: ""}],
+    ["[data-output-native-selector]", {innerHTML: ""}],
+    ["#outputNaiWorkspace", {innerHTML: ""}],
+    ["#outputObservationWorkspace", {innerHTML: ""}],
+  ]);
+  const windowObj = {
+    CompanionConfirm: async () => true,
+    CompanionProduct: {
+      scopeKey: () => "role-a",
+      role: () => ({role_id: "role-a", model_api: "model", image_material_api: "image-materials"}),
+      roleTarget: () => ({target_id: "t-1", scope_kind: "private"}),
+      targets: () => [],
+      relative: v => v,
+      async request(method, endpoint) {
+        if (endpoint === "works/library") {
+          return {
+            works: worksData,
+            authoring_status: {state: "failed", code: "content_authoring_capacity", window_title: "晚间写作", retryable: true},
+          };
+        }
+        if (endpoint === "model/image/output") return {settings: {backend: "auto", enabled: false, endpoints: [], comfyui: {}, sd_webui: {}, operation_routes: {generate: [], edit: []}}, nai: null, revision: "r1", host_registered: false};
+        if (endpoint === "model/image/observability") return {images: {total: 0, items: []}, content: {available: true, works_count: worksData.length, candidate_count: 1, updated_at: "2026-12-11T13:00:00Z"}};
+        if (endpoint === "model/image/review/providers") return {providers: []};
+        if (endpoint === "image-materials/album") return {items: [], next_cursor: null};
+        if (endpoint === "model/image/prompts") return {enabled: false, retention: 40, items: []};
+        throw new Error(`unexpected ${method} ${endpoint}`);
+      },
+    },
+    dispatchEvent() {},
+    document: {createElement: () => ({click() {}, remove() {}}), body: {appendChild() {}}},
+  };
+  const root = {
+    isConnected: true,
+    addEventListener(t, fn) { listeners.set(t, fn); },
+    removeEventListener() {},
+    contains: () => true,
+    querySelector: sel => single.get(sel) || null,
+    querySelectorAll: sel => nodes.get(sel) || [],
+  };
+  const ctx = {window: windowObj, document: windowObj.document, crypto: {randomUUID: () => "op"}, console, AbortController, Event, setTimeout, clearTimeout, Promise, Math, Date, JSON, Object, String, Array, Map, Set, Error, Number};
+  vm.runInNewContext(source, ctx, {filename: "output-page.js"});
+  const settle = async () => { for (let i = 0; i < 6; i++) await new Promise(resolve => setImmediate(resolve)); };
+  const fireClick = (action, dataset = {}) => listeners.get("click")?.({target: {closest: () => ({disabled: false, dataset: {outputNativeAction: action, ...dataset}})}});
+
+  windowObj.CompanionOutputPage.mount(root);
+  await settle();
+
+  // 1. Error banner isolated above spotlight/archive; total count updated; dynamic filters built.
+  assert.equal(totalBadge.textContent, "23");
+  assert.equal(filterHost.hidden, false);
+  assert.match(filterHost.innerHTML, /正在续写<b>1<\/b>/);
+  assert.match(filterHost.innerHTML, /待采用<b>1<\/b>/);
+  assert.match(filterHost.innerHTML, /随笔\/散文<b>8<\/b>/);
+  assert.match(worksHost.innerHTML, /class="output-authoring-alert"/);
+  assert.match(worksHost.innerHTML, /class="output-works-section output-works-spotlight"/);
+  assert.match(worksHost.innerHTML, /审阅新稿 →/);
+  assert.match(worksHost.innerHTML, /output-work-cover-count[^>]*>2<\/span>/);
+  assert.match(worksHost.innerHTML, /output-work-bookplate" data-tone=/);
+  assert.match(worksHost.innerHTML, /冬日午后的阳台上/);
+
+  // 2. Progressive pagination caps archive at 18 initially, then loads all on works-more.
+  assert.match(worksHost.innerHTML, /已展示 18 \/ 22 部作品/);
+  fireClick("works-more");
+  assert.doesNotMatch(worksHost.innerHTML, /已展示 18 \/ 22 部作品/);
+
+  // 3. Search filters cleanly; no match renders the literary empty state.
+  listeners.get("input")?.({target: {matches: s => s === "[data-output-works-search]", value: "五度"}});
+  assert.equal(searchClearBtn.hidden, false);
+  assert.match(worksHost.innerHTML, /五度的阳光/);
+  assert.doesNotMatch(worksHost.innerHTML, /海风书信/);
+  listeners.get("input")?.({target: {matches: s => s === "[data-output-works-search]", value: "不存在的篇章"}});
+  assert.match(worksHost.innerHTML, /没有找到符合筛选条件的作品/);
+  fireClick("works-reset-filters");
+  assert.match(worksHost.innerHTML, /海风书信/);
+
+  // 4. Genre filter & Grid/List view toggle update layout cleanly.
+  fireClick("works-genre", {worksGenre: "诗歌"});
+  assert.doesNotMatch(worksHost.innerHTML, /五度的阳光/);
+  assert.match(worksHost.innerHTML, /output-work-bookplate-seal">诗歌/);
+  fireClick("works-view", {worksView: "list"});
+  assert.match(worksHost.innerHTML, /output-work-grid is-list/);
+
+  windowObj.CompanionOutputPage.unmount();
+});
+
+test("3-zone literary reading studio: serif toggle, multi-cover switcher, lightbox zoom, TOC, copy/export, prev/next, keyboard nav, and backdrop close", async () => {
+  const thumbA = "data:image/png;base64,iVBORw0KGgo=";
+  const thumbB = "data:image/jpeg;base64,/9j/4AAQSkZJRg==";
+  const fullB = "data:image/png;base64,R0lGODlhAQABAAAAACw=";
+  const storeMap = new Map();
+  const localStorageMock = {getItem: k => storeMap.get(k) ?? null, setItem: (k, v) => storeMap.set(k, String(v))};
+  const docClasses = new Set();
+  const clipboardWrites = [];
+  const downloads = [];
+
+  const worksData = [
+    {
+      work_id: "w-1",
+      title: "五度的阳光",
+      work_type: "随笔/散文",
+      state: "finished",
+      revision: 1,
+      head_version: "v-1",
+      created_at: "2026-12-11T10:00:00Z",
+      cover: {asset_id: "cov-a", available: true, width: 832, height: 1216, mime_type: "image/webp", thumbnail: thumbA},
+      covers: [
+        {asset_id: "cov-a", available: true, width: 832, height: 1216, mime_type: "image/webp", thumbnail: thumbA},
+        {asset_id: "cov-b", available: true, width: 1024, height: 1024, mime_type: "image/png", thumbnail: thumbB},
+      ],
+    },
+    {
+      work_id: "w-2",
+      title: "晚风与茶",
+      work_type: "短篇小说",
+      state: "finished",
+      revision: 1,
+      head_version: "v-2",
+      created_at: "2026-12-10T10:00:00Z",
+      cover: null,
+      covers: [],
+    },
+  ];
+
+  const submeta = {innerHTML: ""};
+  const toc = {innerHTML: "", hidden: true};
+  const progress = {innerHTML: ""};
+  const prevBtn = {disabled: true, title: ""};
+  const nextBtn = {disabled: true, title: ""};
+  const fontLabel = {textContent: "衬线"};
+  const fontBtn = {
+    ariaPressed: "false",
+    setAttribute(k, v) { if (k === "aria-pressed") this.ariaPressed = v; },
+    classList: {toggle() {}},
+    querySelector: () => fontLabel,
+  };
+  const scroller = {scrollTop: 99};
+  const coverHero = {hidden: true, innerHTML: "", querySelectorAll: () => []};
+  const workTitle = {textContent: ""};
+  const workActions = {innerHTML: "", querySelector: () => null};
+  const workText = {innerHTML: "", textContent: "", children: [], replaceChildren() { this.children = []; }, append(el) { this.children.push(el); }};
+  const lightboxHost = {innerHTML: "", hidden: true, classList: {add() {}, remove() {}, contains: () => false}, removeAttribute() {}};
+  const dialog = {
+    open: false,
+    dataset: {readerFont: "sans"},
+    showModal() { this.open = true; },
+    close() { this.open = false; },
+    addEventListener() {},
+    contains: () => false,
+    querySelector(sel) {
+      if (sel === "[data-output-work-cover]") return coverHero;
+      if (sel === "[data-output-work-title]") return workTitle;
+      if (sel === "[data-output-work-submeta]") return submeta;
+      if (sel === "[data-output-work-toc]") return toc;
+      if (sel === "[data-output-work-actions]") return workActions;
+      if (sel === "[data-output-work-text]") return workText;
+      if (sel === "[data-output-work-scroll]") return scroller;
+      if (sel === "[data-output-work-progress]") return progress;
+      if (sel === '[data-output-native-action="work-prev"]') return prevBtn;
+      if (sel === '[data-output-native-action="work-next"]') return nextBtn;
+      if (sel === '[data-output-native-action="work-font-toggle"]') return fontBtn;
+      return null;
+    },
+  };
+
+  const listeners = new Map();
+  let keydownHandler = null;
+  const requests = [];
+  const worksHost = {innerHTML: "", textContent: "", querySelectorAll: () => []};
+  const nodes = new Map(selectors.map(selector => [selector, [{textContent: "", hidden: false, classList: {toggle() {}}}]] ));
+  const single = new Map([
+    ["#outputAlbumWorkspace", {innerHTML: "", hidden: false}],
+    ["#outputAlbumLightbox", lightboxHost],
+    ["#output-panel-creation", {hidden: false}],
+    ["[data-output-works-list]", worksHost],
+    ["[data-output-work-dialog]", dialog],
+    ["[data-output-preview-image]", {hidden: true, src: "", alt: "", removeAttribute() {}}],
+    [".output-image-frame", {dataset: {}}],
+    [".output-image-status span", {textContent: ""}],
+    ["[data-output-native-selector]", {innerHTML: ""}],
+    ["#outputNaiWorkspace", {innerHTML: ""}],
+    ["#outputObservationWorkspace", {innerHTML: ""}],
+  ]);
+  const windowObj = {
+    addEventListener(type, fn) { if (type === "keydown") keydownHandler = fn; },
+    CompanionConfirm: async () => true,
+    CompanionProduct: {
+      scopeKey: () => "role-a",
+      role: () => ({role_id: "role-a", model_api: "model", image_material_api: "image-materials"}),
+      roleTarget: () => ({target_id: "t-1", scope_kind: "private"}),
+      targets: () => [],
+      relative: v => v,
+      async request(method, endpoint, body) {
+        requests.push({method, endpoint, body});
+        if (endpoint === "works/library") return {works: worksData, authoring_status: null};
+        if (endpoint === "works/preview") {
+          if (body.work_id === "w-1") {
+            return {
+              chapters: [
+                {title: "第一章 窗边微光", text: "第一段文字内容。\n\n第二段慢慢展开。"},
+                {title: "第二章 午后余温", text: "第三段温暖的收尾。"},
+              ],
+              cover: worksData[0].cover,
+              covers: worksData[0].covers,
+            };
+          }
+          return {chapters: [{title: "晚风与茶", text: "晚风轻拂茶香。"}], cover: null, covers: []};
+        }
+        if (endpoint === "works/cover") {
+          return {asset_id: body.asset_id, data_url: fullB, mime_type: "image/png", width: 1024, height: 1024};
+        }
+        if (endpoint === "model/image/output") return {settings: {backend: "auto", enabled: false, endpoints: [], comfyui: {}, sd_webui: {}, operation_routes: {generate: [], edit: []}}, nai: null, revision: "r1", host_registered: false};
+        if (endpoint === "model/image/observability") return {images: {total: 0, items: []}, content: {available: true, works_count: 2, candidate_count: 0, updated_at: "2026-12-11T10:00:00Z"}};
+        if (endpoint === "model/image/review/providers") return {providers: []};
+        if (endpoint === "image-materials/album") return {items: [], next_cursor: null};
+        if (endpoint === "model/image/prompts") return {enabled: false, retention: 40, items: []};
+        throw new Error(`unexpected ${method} ${endpoint}`);
+      },
+    },
+    dispatchEvent() {},
+    document: {
+      documentElement: {classList: {add: c => docClasses.add(c), remove: c => docClasses.delete(c)}},
+      createElement: tag => {
+        const el = {tag, textContent: "", href: "", download: "", children: [], setAttribute() {}, append(c) { this.children.push(c); }, click() { if (tag === "a") downloads.push({href: this.href, download: this.download}); }, remove() {}};
+        return el;
+      },
+      body: {appendChild() {}},
+    },
+  };
+  const root = {
+    isConnected: true,
+    addEventListener(t, fn) { listeners.set(t, fn); },
+    removeEventListener() {},
+    contains: () => true,
+    querySelector: sel => single.get(sel) || null,
+    querySelectorAll: sel => nodes.get(sel) || [],
+  };
+  const ctx = {
+    window: windowObj, document: windowObj.document, localStorage: localStorageMock,
+    navigator: {clipboard: {writeText: async text => { clipboardWrites.push(text); }}},
+    crypto: {randomUUID: () => "op"}, console, AbortController, Event, setTimeout, clearTimeout,
+    Promise, Math, Date, JSON, Object, String, Array, Map, Set, Error, Number, encodeURIComponent,
+  };
+  vm.runInNewContext(source, ctx, {filename: "output-page.js"});
+  const settle = async () => { for (let i = 0; i < 6; i++) await new Promise(resolve => setImmediate(resolve)); };
+  const fireClick = (action, dataset = {}, extra = {}) => listeners.get("click")?.({target: {closest: () => ({disabled: false, dataset: {outputNativeAction: action, ...dataset}, ...extra})}});
+
+  windowObj.CompanionOutputPage.mount(root);
+  await settle();
+
+  // 1. Open work 1 -> locks body scroll, resets scrollTop, renders multi-chapter TOC, submeta, multi-cover strip & collapsed specs.
+  fireClick("work-preview", {workIndex: "0"});
+  await settle();
+  assert.equal(dialog.open, true);
+  assert.equal(docClasses.has("has-work-dialog-open"), true);
+  assert.equal(scroller.scrollTop, 0);
+  assert.equal(toc.hidden, false);
+  assert.match(toc.innerHTML, /第一章 窗边微光/);
+  assert.match(toc.innerHTML, /第二章 午后余温/);
+  assert.match(submeta.innerHTML, /字/);
+  assert.match(submeta.innerHTML, /约 1 分钟读完/);
+  assert.match(coverHero.innerHTML, /同版本书封（1\/2）/);
+  assert.match(coverHero.innerHTML, /<details class="output-work-cover-details"><summary>书封画面规格<\/summary>/);
+  assert.equal(prevBtn.disabled, true);
+  assert.equal(nextBtn.disabled, false);
+  assert.match(progress.innerHTML, /第 1 \/ 2 篇/);
+
+  // 2. Serif / Sans toggle persists cleanly.
+  fireClick("work-font-toggle");
+  assert.equal(dialog.dataset.readerFont, "serif");
+  assert.equal(localStorageMock.getItem("companion.works.readerFont"), "serif");
+  assert.equal(fontLabel.textContent, "无衬线");
+
+  // 3. Multi-cover switcher selects cover 2 and upgrades via works/cover.
+  fireClick("work-cover-select", {coverIndex: "1"});
+  await settle();
+  assert.match(coverHero.innerHTML, /同版本书封（2\/2）/);
+  assert.ok(requests.some(r => r.endpoint === "works/cover" && r.body.asset_id === "cov-b"));
+
+  // 4. Clicking cover opens unified HD lightbox with both covers.
+  fireClick("work-cover-zoom");
+  await settle();
+  assert.equal(lightboxHost.hidden, false);
+  assert.match(lightboxHost.innerHTML, /五度的阳光/);
+  assert.match(lightboxHost.innerHTML, /2 \/ 2/);
+  fireClick("album-close");
+  await settle();
+  assert.equal(lightboxHost.hidden, true);
+  assert.equal(dialog.open, true);
+
+  // 5. Copy full text & Export Markdown.
+  const copyLabel = {textContent: "复制全文"};
+  fireClick("work-copy", {}, {classList: {add() {}, remove() {}}, querySelector: () => copyLabel});
+  await settle();
+  assert.equal(clipboardWrites.length, 1);
+  assert.match(clipboardWrites[0], /^# 五度的阳光/);
+  assert.match(clipboardWrites[0], /第一段文字内容/);
+  assert.equal(copyLabel.textContent, "✓ 已复制全文");
+  fireClick("work-export");
+  assert.equal(downloads.length, 1);
+  assert.equal(downloads[0].download, "五度的阳光.md");
+
+  // 6. Keyboard ArrowRight steps to next work, backdrop click closes & releases scroll lock.
+  keydownHandler?.({key: "ArrowRight", target: {tagName: "BODY"}, preventDefault() {}});
+  await settle();
+  assert.equal(workTitle.textContent, "晚风与茶");
+  assert.equal(prevBtn.disabled, false);
+  assert.equal(nextBtn.disabled, true);
+  listeners.get("click")?.({target: dialog});
+  assert.equal(dialog.open, false);
+  assert.equal(docClasses.has("has-work-dialog-open"), false);
+
+  windowObj.CompanionOutputPage.unmount();
+});
+
+test("Creation top ribbon, policy authoring card, workbench placeholder/override fix, materials balance, and PiP avoidance CSS contracts", () => {
+  const appJs = fs.readFileSync(path.resolve(__dirname, "../pages/陪伴小屋/app.js"), "utf8");
+  const outputCss = fs.readFileSync(path.resolve(__dirname, "../pages/陪伴小屋/output-page.css"), "utf8");
+  const workbenchJs = fs.readFileSync(path.resolve(__dirname, "../pages/陪伴小屋/workbench-page.js"), "utf8");
+  const configEditorJs = fs.readFileSync(path.resolve(__dirname, "../pages/陪伴小屋/config-editor.js"), "utf8");
+
+  // 1. outputConfigView no longer wipes helps; save dock covers content.authoring + photo.reference + wardrobe; duplicate route note removed.
+  const fnBody = appJs.slice(appJs.indexOf("function renderOutputOriginal()"), appJs.indexOf("function mountOutputPreviewImage()"));
+  assert.doesNotMatch(fnBody, /output-route-note/, "duplicate bottom .output-route-note must be removed");
+  assert.match(fnBody, /output-content-ribbon/);
+  assert.match(fnBody, /data-output-authoring-summary/);
+  assert.match(fnBody, /data-output-works-search/);
+  assert.match(fnBody, /data-output-work-scroll/);
+  assert.match(fnBody, /data-output-work-foot/);
+  assert.doesNotMatch(appJs, /helps:Object\.fromEntries\(Object\.keys\(definition\.helps/, "outputConfigView must preserve helps");
+  assert.match(appJs, /new Set\(\['image\.output','quota','image_review','content\.authoring','photo\.reference','wardrobe'\]\)/);
+
+  // 2. workbench-page.js supports textarea placeholder + softMaxChars counter and fixes inverted inherited && !locked reset check.
+  assert.match(workbenchJs, /const placeholder = item\.placeholder \? ` placeholder="\$\{e\(item\.placeholder\)\}"` : ""/);
+  assert.match(workbenchJs, /const counterLimit = item\.maximumChars \?\? item\.softMaxChars/);
+  assert.match(workbenchJs, /const layerOverridden = provenance\.explicit === true && provenance\.layer === writeLayer/);
+  assert.doesNotMatch(workbenchJs, /: inherited && !locked\s*\n\s*\? `<button type="button" class="wb-reset"/);
+  assert.match(configEditorJs, /placeholders:\s*\{[\s\S]*direction_prompt:/);
+
+  // 3. CSS enforces PiP bottom avoidance, tabular non-wrapping KPIs, balanced materials tab, pure-CSS bookplates, 3-zone reader, and mobile bottom sheet.
+  assert.match(outputCss, /\.output-page\{[^}]*padding-bottom:calc\(var\(--shell-pip-avoid-h,104px\) \+ var\(--sp-7\)\)/);
+  assert.match(outputCss, /\.output-content-kpi strong\{[^}]*font-variant-numeric:tabular-nums;white-space:nowrap/);
+  assert.match(outputCss, /\.output-material-settings\{display:grid!important;grid-template-columns:minmax\(0,1fr\)/);
+  assert.match(outputCss, /\.output-work-bookplate\{/);
+  assert.match(outputCss, /\.output-work-dialog\[open\]\{display:flex;flex-direction:column/);
+  assert.match(outputCss, /\.output-work-scroll\{flex:1 1 auto;min-height:0;overflow-y:auto/);
+  assert.match(outputCss, /env\(safe-area-inset-bottom,0px\)/);
+
+  // 4. BUG-1 regression guard: works search wrapper must NOT be <label> (multi-labelable breaks clear button click in Chrome),
+  //    and clear button SVG must ignore pointer events while [hidden] strictly hides the grid button.
+  assert.doesNotMatch(fnBody, /<label\b[^>]*class="output-works-search"/, "works search wrapper must not be <label>");
+  assert.match(fnBody, /<div\s+class="output-works-search"\s+role="search">/, "works search wrapper must be <div class=\"output-works-search\" role=\"search\">");
+  assert.match(outputCss, /\.output-works-search-clear\[hidden\]\{display:none\}/, "[hidden] must hide .output-works-search-clear");
+  assert.match(outputCss, /\.output-works-search-clear\s+svg\{pointer-events:none\}/, "clear button svg must not intercept clicks");
+  assert.match(outputCss, /\.output-works-search\s*>\s*svg\{pointer-events:none\}/, "leading search icon svg must not intercept clicks");
+
+  // 5. R2/R3 regression guards: switch fields use 2-row CSS Grid (never row-flex that crushes labels),
+  //    #outputVisualSaveDock carries data-sticky-action-bar, and PiP avoidance vars are wired cleanly.
+  assert.match(
+    outputCss,
+    /\.output-page \.wb-field:has\(\.wb-switch\) \.wb-field-main\{display:grid;grid-template-columns:minmax\(0,1fr\) auto;/,
+    "switch fields in .output-page must use 2-row CSS Grid",
+  );
+  assert.match(
+    outputCss,
+    /\.output-page \.wb-field:has\(\.wb-switch\) \.wb-field-main>\.wb-help\{grid-column:1 \/ -1;grid-row:2\}/,
+    "switch field help text must span row 2 full-width",
+  );
+  assert.doesNotMatch(
+    outputCss,
+    /\.output-page \.wb-field:has\(\.wb-switch\) \.wb-field-main\{display:flex/,
+    "switch fields must never revert to row-flex",
+  );
+  assert.match(
+    fnBody,
+    /<div id="outputVisualSaveDock" class="output-floating-dock" data-sticky-action-bar\b/,
+    "#outputVisualSaveDock must carry data-sticky-action-bar so shell.css PiP lift fires",
+  );
+  assert.match(
+    outputCss,
+    /#homeShell\[data-away="true"\] \.output-floating-dock\{padding-right:calc\(var\(--shell-pip-avoid-w, 0px\) \+ var\(--sp-2\)\)\}/,
+    "output floating dock must reserve right PiP clearance when away",
+  );
+});
+
+test("Sandboxed iframe SecurityError on localStorage/sessionStorage never bricks output-page.js mount, routes, album, or works load-more/expand-all", async () => {
+  const worksData = Array.from({length: 32}, (_, i) => ({
+    work_id: `w-sb-${i + 1}`,
+    title: `沙盒作品 ${String(i + 1).padStart(2, "0")}`,
+    work_type: i % 2 === 0 ? "随笔/散文" : "短篇小说",
+    state: "finished",
+    revision: 1,
+    head_version: `v-${i + 1}`,
+    created_at: `2026-12-${String(Math.max(1, 31 - i)).padStart(2, "0")}T10:00:00Z`,
+    excerpt: `沙盒测试摘录 ${i + 1}`,
+    char_count: 520 + i * 10,
+    cover: null,
+    covers: [],
+  }));
+
+  const requests = [];
+  const worksHost = {innerHTML: "", textContent: "", querySelectorAll: () => []};
+  const albumHost = {innerHTML: "", hidden: false};
+  const selectorHost = {innerHTML: ""};
+  const localHost = {innerHTML: ""};
+  const naiHost = {innerHTML: ""};
+  const obsHost = {innerHTML: ""};
+  const filterHost = {innerHTML: "", hidden: true};
+  const totalBadge = {textContent: "0"};
+  const listeners = new Map();
+  const nodes = new Map([
+    ...selectors.map(selector => [selector, [{textContent: "", hidden: false, classList: {toggle() {}}}]]),
+    ['[data-output-native-action="works-view"]', []],
+    ['[data-output-content-kpi="candidates"]', [{classList: {toggle() {}}}]],
+  ]);
+  const single = new Map([
+    ["#outputAlbumWorkspace", albumHost],
+    ["#outputAlbumLightbox", {innerHTML: "", hidden: true}],
+    ["#output-panel-creation", {hidden: false}],
+    ["[data-output-works-list]", worksHost],
+    ["[data-output-works-filters]", filterHost],
+    ["[data-output-works-total]", totalBadge],
+    ["[data-output-works-search]", {value: "", focus() {}}],
+    ['[data-output-native-action="works-search-clear"]', {hidden: true}],
+    ["[data-output-preview-image]", {hidden: true, src: "", alt: "", removeAttribute() {}}],
+    [".output-image-frame", {dataset: {}}],
+    [".output-image-status span", {textContent: ""}],
+    ["[data-output-native-selector]", selectorHost],
+    ["#outputLocalWorkspace", localHost],
+    ["#outputNaiWorkspace", naiHost],
+    ["#outputObservationWorkspace", obsHost],
+  ]);
+
+  const windowObj = {
+    CompanionConfirm: async () => true,
+    CompanionProduct: {
+      scopeKey: () => "role-sb",
+      role: () => ({role_id: "role-sb", model_api: "model", image_material_api: "image-materials"}),
+      roleTarget: () => ({target_id: "t-sb", scope_kind: "private"}),
+      targets: () => [],
+      relative: v => v,
+      async request(method, endpoint) {
+        requests.push(`${method} ${endpoint}`);
+        if (endpoint === "works/library") return {works: worksData, authoring_status: null};
+        if (endpoint === "model/image/output") {
+          return {
+            settings: {backend: "local", enabled: true, endpoints: [], comfyui: {}, sd_webui: {}, operation_routes: {generate: ["local"], edit: []}},
+            nai: {installed: false, available: false},
+            revision: "r-sb",
+            host_registered: true,
+          };
+        }
+        if (endpoint === "model/image/observability") {
+          return {images: {total: 1, items: []}, content: {available: true, works_count: worksData.length, candidate_count: 0, updated_at: "2026-12-12T10:00:00Z"}};
+        }
+        if (endpoint === "model/image/review/providers") return {providers: []};
+        if (endpoint === "image-materials/album") {
+          return {
+            items: [{image_id: "img-sb-1", kind: "selfie", created_at: "2026-12-12T10:00:00Z", thumbnail: "data:image/png;base64,iVBORw0KGgo=", width: 512, height: 512}],
+            total: 1,
+            next_cursor: null,
+          };
+        }
+        if (endpoint === "model/image/prompts") return {enabled: false, retention: 40, items: []};
+        throw new Error(`unexpected ${method} ${endpoint}`);
+      },
+    },
+    dispatchEvent() {},
+    addEventListener() {},
+    removeEventListener() {},
+    document: {createElement: () => ({click() {}, remove() {}}), body: {appendChild() {}}},
+  };
+  const root = {
+    isConnected: true,
+    addEventListener(t, fn) { listeners.set(t, fn); },
+    removeEventListener() {},
+    contains: () => true,
+    querySelector: sel => single.get(sel) || null,
+    querySelectorAll: sel => nodes.get(sel) || [],
+  };
+
+  // Exact Chromium sandboxed iframe (missing allow-same-origin) simulation:
+  // even evaluating `typeof localStorage` or `globalThis.localStorage` throws DOMException SecurityError!
+  const ctx = {
+    window: windowObj,
+    document: windowObj.document,
+    crypto: {randomUUID: () => "op-sb"},
+    console,
+    AbortController,
+    Event,
+    setTimeout,
+    clearTimeout,
+    Promise,
+    Math,
+    Date,
+    JSON,
+    Object,
+    String,
+    Array,
+    Map,
+    Set,
+    Error,
+    Number,
+  };
+  const throwSecurityError = name => () => {
+    const err = new Error(`Failed to read the '${name}' property from 'Window': The document is sandboxed and lacks the 'allow-same-origin' flag.`);
+    err.name = "SecurityError";
+    throw err;
+  };
+  Object.defineProperty(ctx, "localStorage", {configurable: true, enumerable: true, get: throwSecurityError("localStorage")});
+  Object.defineProperty(ctx, "sessionStorage", {configurable: true, enumerable: true, get: throwSecurityError("sessionStorage")});
+  Object.defineProperty(windowObj, "localStorage", {configurable: true, enumerable: true, get: throwSecurityError("localStorage")});
+  Object.defineProperty(windowObj, "sessionStorage", {configurable: true, enumerable: true, get: throwSecurityError("sessionStorage")});
+
+  vm.runInNewContext(source, ctx, {filename: "output-page.js"});
+  const settle = async () => { for (let i = 0; i < 8; i++) await new Promise(resolve => setImmediate(resolve)); };
+  const fireClick = (action, dataset = {}) => listeners.get("click")?.({target: {closest: () => ({disabled: false, dataset: {outputNativeAction: action, ...dataset}})}});
+
+  assert.doesNotThrow(() => windowObj.CompanionOutputPage.mount(root));
+  await settle();
+
+  // Mount attached listeners & loaded summary, routes, album, and works.
+  assert.equal(typeof listeners.get("click"), "function");
+  assert.ok(requests.includes("GET model/image/output"), "refresh() must run");
+  assert.ok(requests.includes("GET image-materials/album"), "loadAlbum() must run");
+  assert.ok(requests.includes("GET model/image/observability"), "refreshObservability() must run");
+  assert.ok(requests.includes("GET works/library"), "loadWorks() must run");
+  assert.ok(selectorHost.innerHTML.length > 0, "native route selector must render");
+  assert.ok(albumHost.innerHTML.length > 0, "album workspace must render");
+
+  // Initial visible count is 18 / 32; clicking works-more advances 18 -> 32 cleanly.
+  assert.equal((worksHost.innerHTML.match(/data-output-native-action="work-preview"/g) || []).length, 18);
+  assert.match(worksHost.innerHTML, /已展示 18 \/ 32 部作品/);
+  assert.doesNotThrow(() => fireClick("works-more"));
+  assert.equal((worksHost.innerHTML.match(/data-output-native-action="work-preview"/g) || []).length, 32);
+
+  // Storage-backed click handlers must also never throw under SecurityError.
+  assert.doesNotThrow(() => fireClick("authoring-toggle"));
+  assert.doesNotThrow(() => fireClick("work-font-toggle"));
+
+  // Re-mount and verify works-more-all also jumps straight 18 -> 32.
+  windowObj.CompanionOutputPage.mount(root);
+  await settle();
+  assert.equal((worksHost.innerHTML.match(/data-output-native-action="work-preview"/g) || []).length, 18);
+  assert.doesNotThrow(() => fireClick("works-more-all"));
+  assert.equal((worksHost.innerHTML.match(/data-output-native-action="work-preview"/g) || []).length, 32);
+
+  windowObj.CompanionOutputPage.unmount();
+});
+
+test("创作与作品 integrates CompanionAutoScroll for automatic infinite scroll, manual load-more/expand-all, filter reset, and tab/unmount cleanup", async () => {
+  const autoScrollSource = fs.readFileSync(path.resolve(__dirname, "../pages/陪伴小屋/auto-scroll-loader.js"), "utf8");
+  const worksData = Array.from({length: 40}, (_, i) => ({
+    work_id: `w-auto-${i + 1}`,
+    title: `自动滚动篇章 ${String(i + 1).padStart(2, "0")}`,
+    work_type: i % 2 === 0 ? "随笔/散文" : "诗歌",
+    state: "finished",
+    revision: 1,
+    head_version: `v-${i + 1}`,
+    created_at: `2026-12-${String(Math.max(1, 31 - (i % 28))).padStart(2, "0")}T10:00:00Z`,
+    excerpt: `正文摘录 ${i + 1}`,
+    char_count: 600 + i * 5,
+    cover: null,
+    covers: [],
+  }));
+
+  let loaderEl = null;
+  let lastObserver = null;
+  const worksHost = {
+    _html: "",
+    get innerHTML() { return this._html; },
+    set innerHTML(val) {
+      this._html = String(val || "");
+      if (this._html.includes("data-output-works-loader")) {
+        const hostListeners = new Map();
+        loaderEl = {
+          innerHTML: "",
+          addEventListener(type, fn) { hostListeners.set(type, fn); },
+          removeEventListener(type) { hostListeners.delete(type); },
+          querySelector(sel) {
+            if (sel === "[data-casl-sentinel]" && this.innerHTML.includes("data-casl-sentinel")) {
+              return {dataset: {caslSentinel: ""}};
+            }
+            return null;
+          },
+          _listeners: hostListeners,
+        };
+      } else {
+        loaderEl = null;
+      }
+    },
+    textContent: "",
+    querySelectorAll: () => [],
+  };
+
+  class FakeIO {
+    constructor(cb, opts) {
+      this.cb = cb;
+      this.opts = opts;
+      this.observed = [];
+      this.disconnected = false;
+      lastObserver = this;
+    }
+    observe(target) { this.observed.push(target); }
+    disconnect() { this.disconnected = true; }
+  }
+
+  const listeners = new Map();
+  const single = new Map([
+    ["#outputAlbumWorkspace", {innerHTML: "", hidden: false}],
+    ["#outputAlbumLightbox", {innerHTML: "", hidden: true}],
+    ["#output-panel-creation", {hidden: false}],
+    ["[data-output-works-list]", worksHost],
+    ["[data-output-works-filters]", {innerHTML: "", hidden: true}],
+    ["[data-output-works-total]", {textContent: "0"}],
+    ["[data-output-works-search]", {value: "", focus() {}}],
+    ['[data-output-native-action="works-search-clear"]', {hidden: true}],
+    ["[data-output-preview-image]", {hidden: true, src: "", alt: "", removeAttribute() {}}],
+    [".output-image-frame", {dataset: {}}],
+    [".output-image-status span", {textContent: ""}],
+    ["[data-output-native-selector]", {innerHTML: ""}],
+    ["#outputNaiWorkspace", {innerHTML: ""}],
+    ["#outputObservationWorkspace", {innerHTML: ""}],
+  ]);
+  const windowObj = {
+    IntersectionObserver: FakeIO,
+    matchMedia: () => ({matches: false}),
+    addEventListener() {},
+    removeEventListener() {},
+    setTimeout,
+    clearTimeout,
+    CompanionConfirm: async () => true,
+    CompanionProduct: {
+      scopeKey: () => "role-auto",
+      role: () => ({role_id: "role-auto", model_api: "model", image_material_api: "image-materials"}),
+      roleTarget: () => ({target_id: "t-auto", scope_kind: "private"}),
+      targets: () => [],
+      relative: v => v,
+      async request(method, endpoint) {
+        if (endpoint === "works/library") return {works: worksData, authoring_status: null};
+        if (endpoint === "model/image/output") return {settings: {backend: "auto", enabled: false, endpoints: [], comfyui: {}, sd_webui: {}, operation_routes: {generate: [], edit: []}}, nai: null, revision: "r1", host_registered: false};
+        if (endpoint === "model/image/observability") return {images: {total: 0, items: []}, content: {available: true, works_count: worksData.length, candidate_count: 0}};
+        if (endpoint === "model/image/review/providers") return {providers: []};
+        if (endpoint === "image-materials/album") return {items: [], next_cursor: null};
+        if (endpoint === "model/image/prompts") return {enabled: false, retention: 40, items: []};
+        throw new Error(`unexpected ${method} ${endpoint}`);
+      },
+    },
+    dispatchEvent() {},
+    document: {createElement: () => ({click() {}, remove() {}}), body: {appendChild() {}}},
+  };
+  const root = {
+    isConnected: true,
+    addEventListener(t, fn) { listeners.set(t, fn); },
+    removeEventListener() {},
+    contains: () => true,
+    querySelector: sel => sel === "[data-output-works-loader]" ? loaderEl : (single.get(sel) || null),
+    querySelectorAll: sel => sel === '[data-output-native-action="works-view"]' ? [] : (selectors.includes(sel) ? [{textContent: "", hidden: false, classList: {toggle() {}}}] : []),
+  };
+  const ctx = {
+    window: windowObj,
+    document: windowObj.document,
+    IntersectionObserver: FakeIO,
+    crypto: {randomUUID: () => "op-auto"},
+    console,
+    AbortController,
+    Event,
+    setTimeout,
+    clearTimeout,
+    Promise,
+    Math,
+    Date,
+    JSON,
+    Object,
+    String,
+    Array,
+    Map,
+    Set,
+    Error,
+    Number,
+  };
+  Object.defineProperty(windowObj, "localStorage", {configurable: true, get() { throw new Error("SecurityError"); }});
+  Object.defineProperty(ctx, "localStorage", {configurable: true, get() { throw new Error("SecurityError"); }});
+  Object.defineProperty(ctx, "sessionStorage", {configurable: true, get() { throw new Error("SecurityError"); }});
+
+  vm.runInNewContext(autoScrollSource, ctx, {filename: "auto-scroll-loader.js"});
+  vm.runInNewContext(source, ctx, {filename: "output-page.js"});
+  const settle = async () => { for (let i = 0; i < 8; i++) await new Promise(resolve => setImmediate(resolve)); };
+
+  windowObj.CompanionOutputPage.mount(root);
+  await settle();
+
+  // Loader host mounted with sentinel + manual fallback + 展开全部 button + toggle.
+  assert.ok(loaderEl, "works loader host must be created");
+  assert.match(loaderEl.innerHTML, /data-output-works-sentinel/);
+  assert.match(loaderEl.innerHTML, /data-output-native-action="works-more"/);
+  assert.match(loaderEl.innerHTML, /data-output-native-action="works-more-all"/);
+  assert.match(loaderEl.innerHTML, /data-casl-toggle/);
+  assert.equal((worksHost.innerHTML.match(/data-output-native-action="work-preview"/g) || []).length, 18);
+  assert.ok(lastObserver && lastObserver.observed.length === 1, "IntersectionObserver must observe works sentinel");
+
+  // Intersecting sentinel automatically advances 18 -> 36!
+  lastObserver.cb([{isIntersecting: true}]);
+  await settle();
+  assert.equal((worksHost.innerHTML.match(/data-output-native-action="work-preview"/g) || []).length, 36);
+  assert.match(loaderEl.innerHTML, /加载更多（\+4）/);
+
+  // Switching away disconnects observer cleanly via hideWorks(), and unmount destroys cleanly.
+  const obsBeforeHide = lastObserver;
+  windowObj.CompanionOutputPage.hideWorks();
+  assert.equal(obsBeforeHide.disconnected, true, "hideWorks() must disconnect IntersectionObserver on tab switch");
+
+  // Re-entering creation tab re-attaches cleanly, then clicking 展开全部 loads all 40 and enters complete state.
+  windowObj.CompanionOutputPage.showWorks();
+  assert.equal(lastObserver.disconnected, false);
+  listeners.get("click")?.({target: {closest: () => ({disabled: false, dataset: {outputNativeAction: "works-more-all"}})}});
+  assert.equal((worksHost.innerHTML.match(/data-output-native-action="work-preview"/g) || []).length, 40);
+  assert.match(loaderEl.innerHTML, /已加载全部 40 部/);
+
+  const obsFinal = lastObserver;
+  windowObj.CompanionOutputPage.unmount();
+  assert.equal(obsFinal.disconnected, true);
+});
+
+test("Wave 2F polish contracts: P0-3 capabilities overview/CTA/upscaler paths, P1-1 paint/spotlight balance, P1-3 materials switch labels, P1-2 global shell PiP bottom clearance", () => {
+  const outputCss = fs.readFileSync(path.resolve(__dirname, "../pages/陪伴小屋/output-page.css"), "utf8");
+  const outputJs = fs.readFileSync(path.resolve(__dirname, "../pages/陪伴小屋/output-page.js"), "utf8");
+  const shellCss = fs.readFileSync(path.resolve(__dirname, "../pages/陪伴小屋/shell.css"), "utf8");
+
+  // P0-3: .output-native-route-summary uses horizontal 2-column grid with compact right CTA and stacked copy gap
+  assert.match(outputCss, /\.output-native-route-summary\{[^}]*grid-template-columns:minmax\(0,1fr\) auto;align-items:center;gap:var\(--sp-3\)/);
+  assert.match(outputCss, /\.output-native-route-summary>div\{display:grid;gap:var\(--sp-1\);min-width:0\}/);
+  assert.match(outputCss, /\.output-native-route-summary>\.button\{flex:none;justify-self:end;white-space:nowrap\}/);
+
+  // P0-3: .output-backend-overview* editorial styling removes raw browser <dl>/<ul> defaults
+  for (const selector of [
+    ".output-backend-overview",
+    ".output-backend-route-facts",
+    ".output-backend-overview-list",
+    ".output-backend-overview-item",
+    ".output-backend-overview-copy",
+    ".output-backend-overview-actions",
+  ]) {
+    assert.ok(outputCss.includes(selector), `missing CSS rule for ${selector}`);
+  }
+  assert.match(outputCss, /\.output-backend-overview-list\{[^}]*list-style:none/);
+  assert.match(outputCss, /\.output-backend-route-facts\{[^}]*grid-template-columns:repeat\(2,minmax\(0,1fr\)\)/);
+  assert.match(outputCss, /\.output-backend-overview-copy\{display:grid;gap:var\(--sp-1\);min-width:0;flex:1 1 auto\}/);
+
+  // P0-3: local upscaler path pair uses equal 2-column .output-local-paths instead of 4fr 1fr .output-endpoint-address
+  assert.match(outputJs, /<div class="output-local-paths">\$\{field\("CLI 可执行文件绝对路径","postprocess\.executable"/);
+  assert.doesNotMatch(outputJs, /<div class="output-endpoint-address">\$\{field\("CLI 可执行文件绝对路径"/);
+  assert.match(outputCss, /\.output-local-paths\{display:grid;grid-template-columns:repeat\(2,minmax\(0,1fr\)\)/);
+
+  // P1-1: no content-visibility:auto on album/work cards; spotlight grid uses auto-fit + data-count="2" balanced 2-col
+  assert.doesNotMatch(outputCss, /content-visibility\s*:\s*auto/, "content-visibility:auto must be removed from output cards");
+  assert.match(outputCss, /\.output-work-spotlight-grid\{grid-template-columns:repeat\(auto-fit,minmax\(min\(320px,100%\),1fr\)\)\}/);
+  assert.match(outputCss, /\.output-work-spotlight-grid\[data-count="2"\]:not\(\.is-list\)\{grid-template-columns:repeat\(2,minmax\(0,1fr\)\)\}/);
+  assert.match(outputJs, /output-work-spotlight-grid\$\{worksViewMode==="list"\?" is-list":""\}" data-count="\$\{spotlightRows\.length\}"/);
+
+  // P1-3: materials switch cards keep 2-col layout at 1280/1440 (4-col only >=78rem) and .wb-label keeps ⓘ inline (not flex-wrapped orphan)
+  assert.match(outputCss, /@container output-materials \(min-width:78rem\)\{/);
+  assert.match(outputCss, /\.output-page \.wb-policy \.wb-label\{display:block;/);
+  assert.match(outputCss, /\.output-page \.wb-label \.wb-context\{display:inline-flex;align-items:center;vertical-align:middle;margin-left:var\(--sp-1\)\}/);
+
+  // P1-2: global shell scroll-bottom clearance covers .shell-view / .shell-panel-body / #shellPanel with --shell-pip-avoid-h (>=128px + --sp-6) and lifted sticky-bar avoidance
+  assert.match(shellCss, /#homeShell\[data-away="true"\] \.shell-view,\s*\r?\n#homeShell\[data-away="true"\] \.shell-panel-body \{[^}]*padding-bottom:\s*calc\(max\(var\(--shell-pip-avoid-h, 128px\), var\(--shell-pip-h, 128px\), 128px\) \+ var\(--sp-6\) \+ var\(--shell-pad\)\)/);
+  assert.match(shellCss, /#homeShell\[data-away="true"\] #shellPanel \{[^}]*scroll-padding-bottom:\s*calc\(max\(var\(--shell-pip-avoid-h, 128px\)/);
+  assert.match(shellCss, /--shell-dirty-bar-avoid-h, 72px\) \+ var\(--sp-6\) \+ var\(--shell-pad\)/);
+});

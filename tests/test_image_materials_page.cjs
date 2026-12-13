@@ -558,3 +558,30 @@ test("参考图库展示可读尺寸并点击放大调用统一列表灯箱", as
   assert.equal(capturedList[1]._queryId, "asset-v2");
   assert.equal(typeof capturedList[1]._onEdit, "function");
 });
+
+test("产出相册缩略图卡片将 ISO 时间戳格式化为紧凑 MM/DD HH:mm 并保留原值 tooltip（P2-2）", async () => {
+  const iso = "2026-12-12T20:10:00+08:00";
+  const parsed = new Date(iso);
+  const pad = n => String(n).padStart(2, "0");
+  const expected = `${pad(parsed.getMonth() + 1)}/${pad(parsed.getDate())} ${pad(parsed.getHours())}:${pad(parsed.getMinutes())}`;
+  const items = [
+    {image_id: "img-iso-1", created_at: iso, action: "generate", width: 1216, height: 832, thumbnail: "data:image/jpeg;base64,ZmFrZQ=="},
+    {image_id: "img-raw-2", created_at: "非标准时间", action: "", width: 832, height: 1216, thumbnail: "data:image/jpeg;base64,ZmFrZQ=="},
+    {image_id: "img-empty-3", created_at: "", action: "", width: 832, height: 1216, thumbnail: "data:image/jpeg;base64,ZmFrZQ=="},
+  ];
+  const fixture = harness({response: request => Promise.resolve(ok(
+    request.pathname.endsWith("/album") ? {items, next_cursor: null} : inventory({enabled: true}),
+  ))});
+  fixture.page.mount(fixture.node);
+  await tick();
+
+  // Thumbnail card displays compact MM/DD HH:mm (not raw ISO string inside <small> body), while keeping title tooltip
+  assert.match(fixture.node.innerHTML, new RegExp(`<small title="2026-12-12T20:10:00\\+08:00">${expected.replace("/", "\\/")} · generate</small>`));
+  assert.doesNotMatch(fixture.node.innerHTML, />2026-12-12T20:10:00\+08:00/);
+  assert.match(fixture.node.innerHTML, /<small title="非标准时间">非标准时间<\/small>/);
+  assert.match(fixture.node.innerHTML, /<small>时间未记录<\/small>/);
+
+  // Selected preview editor also formats ISO timestamp cleanly
+  fixture.node.click("[data-im-select]", {imSelect: "img-iso-1"});
+  assert.match(fixture.node.innerHTML, new RegExp(`<span title="2026-12-12T20:10:00\\+08:00">${expected.replace("/", "\\/")}</span>`));
+});

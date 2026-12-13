@@ -57,6 +57,25 @@ window.CompanionOutputPage=(()=>{
   let albumReferenceOpen=false,albumReferenceImageId="",albumReferenceLabel="",albumReferenceRoles=new Set(["identity"]),albumReferenceError="";
   let naiStatus=null;
   let works=[],worksLoaded=false,worksBusy=false,workTicket=0,workSelection=null,authoringStatus=null;
+  const WORKS_PAGE_SIZE=18;
+  const WORK_FONT_STORAGE_KEY="companion.works.readerFont";
+  const AUTHORING_COLLAPSE_KEY="companion.output.authoringCollapsed";
+  const storageArea=name=>{
+    try{
+      if(name==="localStorage"){
+        if(typeof localStorage!=="undefined")return localStorage;
+      }else if(name==="sessionStorage"){
+        if(typeof sessionStorage!=="undefined")return sessionStorage;
+      }
+      if(typeof window!=="undefined"&&window&&window[name])return window[name];
+      return typeof globalThis!=="undefined"?globalThis[name]??null:null;
+    }catch{return null;}
+  };
+  const safeStorageGet=(store,key,fallback="")=>{try{return store?.getItem?.(key)??fallback;}catch{return fallback;}};
+  const safeStorageSet=(store,key,value)=>{try{store?.setItem?.(key,String(value));}catch{}};
+  let worksSearch="",worksStatusFilter="all",worksGenreFilter="all",worksSort="recent",worksViewMode="grid",worksVisibleLimit=WORKS_PAGE_SIZE,worksNavOrder=[],worksArchiveShown=0,worksArchiveTotal=0,worksFilterSignature="",worksAutoLoader=null,worksObserver=null;
+  let workReaderFont="sans",workDialogTrigger=null,workDialogCovers=[],workDialogCoverIdx=0,workDialogChapters=[],workDialogCopyTimer=null,workDialogResumeOnLightboxClose=false,workDialogResumeScroll=0;
+  let authoringCollapsed=false,authoringStatusCache=null;
   const AUTHORING_ERROR_LABELS={
     content_authoring_output:"模型未返回合法的创作 JSON 格式，可等待自动重试或检查写作模型路由。",
     content_authoring_disabled:"创作开关当前未开启。",
@@ -135,6 +154,11 @@ window.CompanionOutputPage=(()=>{
     if(!value)return "—";
     const time=new Date(value);
     return Number.isNaN(time.getTime())?"—":new Intl.DateTimeFormat("zh-CN",{month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit"}).format(time);
+  }
+  function formatFullTime(value){
+    if(!value)return "";
+    const time=new Date(value);
+    return Number.isNaN(time.getTime())?"":new Intl.DateTimeFormat("zh-CN",{year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit"}).format(time);
   }
   function updatePreviewFromAlbum(){
     const image=root?.querySelector("[data-output-preview-image]");
@@ -273,6 +297,77 @@ window.CompanionOutputPage=(()=>{
       return {url:URL.createObjectURL(blob),isBlobUrl:true};
     }catch{
       return {url:dataUrl,isBlobUrl:false};
+    }
+  }
+  function disconnectWorksObserver(){
+    try{worksObserver?.disconnect?.();}catch{}
+    worksObserver=null;
+  }
+  function destroyWorksAutoLoader(){
+    try{worksAutoLoader?.destroy?.();}catch{}
+    worksAutoLoader=null;
+  }
+  function advanceWorksPage(){
+    if(worksArchiveShown>=worksArchiveTotal)return;
+    worksVisibleLimit+=WORKS_PAGE_SIZE;
+    renderWorks();
+  }
+  function bindWorksSentinel(){
+    disconnectWorksObserver();
+    if(!albumAutoLoad||worksArchiveShown>=worksArchiveTotal)return;
+    if(typeof IntersectionObserver!=="function")return;
+    const sentinel=root?.querySelector?.("[data-output-works-sentinel]");
+    if(!sentinel)return;
+    worksObserver=new IntersectionObserver(entries=>{
+      if(entries.some(entry=>entry.isIntersecting)&&albumAutoLoad&&worksArchiveShown<worksArchiveTotal){
+        advanceWorksPage();
+      }
+    },{rootMargin:"300px 0px"});
+    worksObserver.observe(sentinel);
+  }
+  function syncWorksAutoLoader(){
+    const loaderHost=root?.querySelector?.("[data-output-works-loader]");
+    if(!window.CompanionAutoScroll){destroyWorksAutoLoader();bindWorksSentinel();return;}
+    disconnectWorksObserver();
+    if(!loaderHost){
+      if(worksAutoLoader)worksAutoLoader.refresh(null);
+      return;
+    }
+    if(!worksAutoLoader){
+      worksAutoLoader=window.CompanionAutoScroll.mount({
+        host:loaderHost,
+        rootMargin:"300px 0px",
+        sentinelAttr:"data-output-works-sentinel",
+        hasMore:()=>worksArchiveShown<worksArchiveTotal,
+        isLoading:()=>Boolean(worksBusy),
+        hasError:()=>false,
+        loadedCount:()=>worksArchiveShown,
+        totalCount:()=>worksArchiveTotal,
+        cursor:()=>`${worksVisibleLimit}|${worksFilterSignature}`,
+        itemLabel:"部",
+        showToggle:true,
+        showTopThreshold:WORKS_PAGE_SIZE,
+        manualButtonAttrs:()=>({"data-output-native-action":"works-more"}),
+        manualButtonLabel:()=>{
+          const remaining=Math.max(0,worksArchiveTotal-worksArchiveShown);
+          return remaining>0?`加载更多（+${Math.min(WORKS_PAGE_SIZE,remaining)}）`:"加载更多";
+        },
+        extraActionsHtml:()=>{
+          const remaining=Math.max(0,worksArchiveTotal-worksArchiveShown);
+          return remaining>0
+            ?`<button type="button" class="button small" data-output-native-action="works-more-all">展开全部（${worksArchiveTotal}）</button>`
+            :"";
+        },
+        scrollTopTarget:()=>root?.querySelector?.("#output-panel-creation"),
+        onLoadMore:()=>advanceWorksPage(),
+        onToggle:next=>{
+          albumAutoLoad=Boolean(next);
+          const checkbox=root?.querySelector?.("[data-output-album-autoload]");
+          if(checkbox)checkbox.checked=albumAutoLoad;
+        },
+      });
+    }else{
+      worksAutoLoader.refresh(loaderHost);
     }
   }
   function disconnectAlbumObserver(){
@@ -660,15 +755,33 @@ window.CompanionOutputPage=(()=>{
       &&!window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches
     );
   }
+  function restoreWorkDialogAfterLightbox(){
+    if(!workDialogResumeOnLightboxClose)return;
+    workDialogResumeOnLightboxClose=false;
+    const dialog=root?.querySelector?.("[data-output-work-dialog]");
+    if(dialog&&workSelection&&!dialog.open&&typeof dialog.showModal==="function"){
+      dialog.showModal();
+      if(typeof document!=="undefined")document.documentElement?.classList?.add?.("has-work-dialog-open");
+      const scroller=dialog.querySelector?.("[data-output-work-scroll]");
+      if(scroller)scroller.scrollTop=workDialogResumeScroll;
+    }
+  }
+  function cleanupLightboxPopover(host){
+    if(!host)return;
+    try{if(host.matches?.(":popover-open"))host.hidePopover?.();}catch{}
+    host.removeAttribute?.("popover");
+  }
   function closeAlbumLightbox(){
     if(albumLightboxCloseTimer)return;
     externalLightboxItems=[];albumSelectedId="";albumSelected=-1;albumZoomed=false;albumCopyFeedback="";
     clearTimeout(albumCopyTimer);
     const host=ensureLightboxHost();
-    if(!host)return;
+    if(!host){restoreWorkDialogAfterLightbox();return;}
     if(!canAnimateLightbox(host)||host.hidden){
+      cleanupLightboxPopover(host);
       host.classList?.remove?.("is-open","is-closing");
       host.hidden=true;host.innerHTML="";
+      restoreWorkDialogAfterLightbox();
       return;
     }
     if(host.contains?.(document.activeElement))document.activeElement?.blur?.();
@@ -680,9 +793,11 @@ window.CompanionOutputPage=(()=>{
     albumLightboxCloseTimer=setTimeout(()=>{
       albumLightboxCloseTimer=null;
       if(live(myTicket)&&!currentLightboxItem()){
+        cleanupLightboxPopover(host);
         host.removeAttribute?.("inert");
         host.classList?.remove?.("is-open","is-closing");
         host.hidden=true;host.innerHTML="";
+        restoreWorkDialogAfterLightbox();
       }
     },delay);
   }
@@ -708,7 +823,8 @@ window.CompanionOutputPage=(()=>{
     const fullError=albumFullError.get(item.image_id)||"";
     const meta=fullEntry||item;
     const isReference=item._kind==="reference";
-    const isOutfit=!isReference&&meta.action==="wardrobe.outfit";
+    const isWorkCover=item._kind==="work-cover";
+    const isOutfit=!isReference&&!isWorkCover&&meta.action==="wardrobe.outfit";
     const generationPrompt=meta.generation_prompt||item.generation_prompt;
     const filename=meta.filename||item.filename||fallbackAlbumFilename(item);
     const imageSrc=fullEntry?.url||item.thumbnail;
@@ -739,7 +855,7 @@ window.CompanionOutputPage=(()=>{
     ].filter(Boolean).join(" · ");
     const badge=isLoadingFull
       ?'<span class="output-album-full-badge is-loading" role="status"><span class="output-album-mini-spinner" aria-hidden="true"></span>加载原图中…</span>'
-      :fullEntry?'<span class="output-album-full-badge is-ready">高清原图</span>'
+      :(fullEntry||isWorkCover&&item._fullReady)?'<span class="output-album-full-badge is-ready">高清原图</span>'
       :fullError?`<button type="button" class="output-album-full-badge is-error" data-output-native-action="album-retry-full" title="${esc(fullError)}">预览图 · 重试加载原图</button>`
       :"";
     const hasRemoteFull=Boolean(item._imageEndpoint||item._albumEndpoint);
@@ -754,18 +870,34 @@ window.CompanionOutputPage=(()=>{
     const showNav=list.length>1;
     const posChip=showNav?`<span class="output-album-lightbox-pos">${position+1} / ${list.length}</span>`
       :(localDate?`<span class="output-album-lightbox-pos">${esc(localDate)}</span>`:`<span class="output-album-lightbox-pos">1 / 1</span>`);
-    const headingTitle=isReference?(meta.label||item.label||"未命名参考图"):(isOutfit?"每日穿搭图":"产出图片");
-    const ariaTitle=isReference?`参考原图预览：${headingTitle}`:(isOutfit?"每日穿搭原图预览":"产出原图预览");
+    const headingTitle=isReference?(meta.label||item.label||"未命名参考图"):(isWorkCover?(meta.label||item.label||"作品书封"):(isOutfit?"每日穿搭图":"产出图片"));
+    const ariaTitle=isReference?`参考原图预览：${headingTitle}`:(isWorkCover?`作品书封预览：${headingTitle}`:(isOutfit?"每日穿搭原图预览":"产出原图预览"));
     host.hidden=false;
     host.removeAttribute?.("inert");
     host.classList?.remove?.("is-closing");
+    if(isWorkCover){
+      const workDialog=root?.querySelector?.("[data-output-work-dialog]");
+      if(workDialog?.open){
+        if(typeof host.showPopover==="function"){
+          try{
+            host.setAttribute?.("popover","manual");
+            if(!host.matches?.(":popover-open"))host.showPopover();
+          }catch{}
+        }else{
+          const scroller=workDialog.querySelector?.("[data-output-work-scroll]");
+          workDialogResumeScroll=scroller?.scrollTop||0;
+          workDialogResumeOnLightboxClose=true;
+          workDialog.close?.();
+        }
+      }
+    }
     host.innerHTML=`<button type="button" class="output-album-lightbox-mask" data-output-native-action="album-close" aria-label="关闭"></button>
       <section class="output-album-lightbox-card" role="dialog" aria-modal="true" aria-label="${esc(ariaTitle)}">
         <header>
           <div class="output-album-lightbox-head-copy">
             <strong>${esc(headingTitle)}</strong>
             ${posChip}
-            ${isReference?refRoleTags:`${(meta.origin_kind==="group"||meta.origin_kind==="qzone")?`<span class="output-album-lightbox-origin is-${esc(meta.origin_kind)}">${esc(meta.origin_kind==="group"&&meta.origin_scope_id?groupScopeDisplayName(meta.origin_scope_id):albumOriginLabel(meta))}</span>`:""}
+            ${isReference?refRoleTags:isWorkCover?`<span class="output-album-lightbox-tag">${esc(item.work_type||"作品书封")}</span>`:`${(meta.origin_kind==="group"||meta.origin_kind==="qzone")?`<span class="output-album-lightbox-origin is-${esc(meta.origin_kind)}">${esc(meta.origin_kind==="group"&&meta.origin_scope_id?groupScopeDisplayName(meta.origin_scope_id):albumOriginLabel(meta))}</span>`:""}
             <span class="output-album-lightbox-tag">${esc(albumActionLabel(meta.action))}</span>`}
           </div>
           <div class="output-album-lightbox-head-actions">
@@ -1164,6 +1296,8 @@ window.CompanionOutputPage=(()=>{
       const markError=()=>{
         if(frame)frame.hidden=true;
         if(card?.classList)card.classList.remove("has-cover");
+        const bookplate=card?.querySelector?.(".output-work-bookplate");
+        if(bookplate)bookplate.hidden=false;
         if(hero){hero.hidden=true;hero.innerHTML="";}
       };
       img.addEventListener?.("load",markReady,{once:true});
@@ -1174,49 +1308,284 @@ window.CompanionOutputPage=(()=>{
       }
     });
   }
+  const BOOKPLATE_TONES=["sage","moss","amber","linen"];
+  function workBookplateTone(item){
+    const seed=String(item?.work_type||item?.title||"作品");
+    let hash=0;
+    for(let i=0;i<seed.length;i++)hash=(hash*31+seed.charCodeAt(i))>>>0;
+    return BOOKPLATE_TONES[hash%BOOKPLATE_TONES.length];
+  }
+  function workBookplateGlyph(title){
+    const cleaned=String(title||"").replace(/^[\s《「『【([（"'·—\-]+/,"").trim();
+    const chars=Array.from(cleaned||String(title||"文"));
+    return chars[0]||"文";
+  }
+  function workBookplateSeal(workType){
+    const raw=String(workType||"").trim();
+    if(!raw)return "手稿";
+    const map={"随笔/散文":"散文","散文/随笔":"散文","短篇小说":"短篇","长篇小说":"长篇","中篇小说":"中篇","随笔":"随笔","散文":"散文","诗歌":"诗歌","剧本":"剧本","设定集":"设定","书信":"书信","日记":"札记"};
+    if(map[raw])return map[raw];
+    const head=raw.split(/[/／·\s]/)[0]||raw;
+    return Array.from(head).slice(0,2).join("");
+  }
+  function workBookplateMarkup(item,{hidden=false}={}){
+    const tone=workBookplateTone(item);
+    const glyph=workBookplateGlyph(item?.title||"未命名作品");
+    const seal=workBookplateSeal(item?.work_type);
+    return `<span class="output-work-bookplate" data-tone="${tone}" aria-hidden="true"${hidden?" hidden":""}><span class="output-work-bookplate-glyph">${esc(glyph)}</span><span class="output-work-bookplate-rule"></span><span class="output-work-bookplate-seal">${esc(seal)}</span></span>`;
+  }
+  function workTimestamp(item){
+    const raw=item?.candidate_at||item?.head_created_at||item?.created_at||"";
+    const ms=raw?Date.parse(raw):NaN;
+    return Number.isFinite(ms)?ms:0;
+  }
+  function workStatusMeta(item){
+    if(item?.candidate_finished)return {key:"ready",label:"已写完 · 待采用"};
+    if(item?.candidate_version)return {key:"draft",label:"续写草稿"};
+    if(item?.state==="writing")return {key:"writing",label:"正在续写"};
+    return {key:"finished",label:"已定稿"};
+  }
+  function formatWordCount(count){
+    const n=Number(count);
+    if(!Number.isFinite(n)||n<=0)return "";
+    return `${n.toLocaleString("zh-CN")} 字`;
+  }
+  function readAuthoringSettingsFromDom(){
+    const ws=root?.querySelector?.("#contentAuthoringWorkspace");
+    if(!ws||typeof ws.querySelector!=="function")return null;
+    const enabledEl=ws.querySelector('[data-wb-field="enabled"]');
+    if(!enabledEl)return null;
+    const coverEl=ws.querySelector('[data-wb-field="cover_enabled"]');
+    const maxEl=ws.querySelector('[data-wb-field="max_covers_per_work"]');
+    const dirEl=ws.querySelector('[data-wb-field="direction_prompt"]');
+    return {
+      enabled:Boolean(enabledEl.checked),
+      cover_enabled:coverEl?Boolean(coverEl.checked):true,
+      max_covers_per_work:maxEl?Number(maxEl.value)||3:3,
+      direction_prompt:String(dirEl?.value||""),
+    };
+  }
+  function syncAuthoringSummary(statusPayload){
+    if(statusPayload&&typeof statusPayload==="object"&&statusPayload.settings){
+      authoringStatusCache={...statusPayload.settings};
+    }
+    const card=root?.querySelector?.("[data-output-authoring-card]");
+    if(!card)return;
+    const settings=readAuthoringSettingsFromDom()||authoringStatusCache;
+    const summaryEl=card.querySelector?.("[data-output-authoring-summary]");
+    const dirtyEditors=window.CompanionWorkbench?.dirtyEditors?.()||[];
+    const hasDirty=dirtyEditors.some(entry=>entry.group==="content.authoring");
+    const effectiveCollapsed=authoringCollapsed&&!hasDirty&&(settings?settings.enabled!==false:true);
+    card.classList?.toggle?.("is-collapsed",effectiveCollapsed);
+    const body=card.querySelector?.("[data-output-authoring-body]");
+    if(body)body.hidden=effectiveCollapsed;
+    const toggleBtn=card.querySelector?.('[data-output-native-action="authoring-toggle"]');
+    if(toggleBtn){
+      toggleBtn.setAttribute?.("aria-expanded",String(!effectiveCollapsed));
+      const labelSpan=toggleBtn.querySelector?.("span");
+      if(labelSpan)labelSpan.textContent=effectiveCollapsed?"展开设置":"收起设置";
+    }
+    if(summaryEl){
+      if(!settings){
+        summaryEl.hidden=true;
+        summaryEl.textContent="";
+      }else if(settings.enabled===false){
+        summaryEl.textContent="日常创作未开启 · 展开后可允许角色在聊天与独处时留存随笔与故事";
+        summaryEl.hidden=!effectiveCollapsed;
+      }else{
+        const maxCovers=Number(settings.max_covers_per_work)||3;
+        const coverText=settings.cover_enabled===false?"未开启封面配绘":`允许配绘封面（每版最多 ${maxCovers} 张）`;
+        const dirText=String(settings.direction_prompt||"").trim()?"已设定创作偏好":"自由题材方向";
+        summaryEl.textContent=`日常创作已开启 · ${coverText} · ${dirText}`;
+        summaryEl.hidden=!effectiveCollapsed;
+      }
+    }
+  }
+  function workCardMarkup({item,index},{spotlight=false}={}){
+    const title=item.title||"未命名作品";
+    const status=workStatusMeta(item);
+    const coverSrc=safeWorkCoverSrc(item.cover,item.cover_url);
+    const coverCount=Array.isArray(item.covers)?item.covers.filter(c=>safeWorkCoverSrc(c)).length:0;
+    const multiBadge=coverCount>1?`<span class="output-work-cover-count" aria-label="共 ${coverCount} 张书封">${coverCount}</span>`:"";
+    const coverMarkup=coverSrc
+      ?`<span class="output-work-cover" data-cover-state="loading"><img data-output-work-cover-img src="${esc(coverSrc)}" alt="${esc(title)} 封面" loading="lazy" decoding="async">${multiBadge}</span>${workBookplateMarkup(item,{hidden:true})}`
+      :workBookplateMarkup(item);
+    const showStatusBadge=status.key!=="finished";
+    const statusBadge=showStatusBadge?`<span class="output-work-state is-${status.key}">${esc(status.label)}</span>`:"";
+    const genreBadge=item.work_type?`<span class="output-work-genre">${esc(item.work_type)}</span>`:"";
+    const excerpt=String(item.excerpt||"").trim();
+    const excerptMarkup=excerpt?`<span class="output-work-excerpt">${esc(excerpt)}</span>`:"";
+    const stampRaw=item.candidate_at||item.head_created_at||item.created_at;
+    const stamp=formatTime(stampRaw);
+    const wordsLabel=formatWordCount(item.char_count||item.target_chars);
+    const cue=spotlight&&item.candidate_version?`<span class="output-work-cue">审阅新稿 →</span>`:"";
+    return `<li><button type="button" class="output-work-card${coverSrc?" has-cover":""}"${spotlight?' data-spotlight="true"':""} data-output-native-action="work-preview" data-work-index="${index}">
+      ${coverMarkup}<span class="output-work-meta">
+        <strong class="output-work-title">${esc(title)}</strong>
+        <span class="output-work-badges">${genreBadge}${statusBadge}</span>
+        ${excerptMarkup}
+        <span class="output-work-foot"><small><time title="${esc(formatFullTime(stampRaw))}">${esc(stamp)}</time>${wordsLabel?` · ${esc(wordsLabel)}`:""}</small>${cue}</span>
+      </span>
+    </button></li>`;
+  }
+  function renderWorksToolbarState(){
+    const totalBadge=root?.querySelector?.("[data-output-works-total]");
+    if(totalBadge)totalBadge.textContent=String(works.length);
+    const clearBtn=root?.querySelector?.('[data-output-native-action="works-search-clear"]');
+    if(clearBtn)clearBtn.hidden=!worksSearch;
+    root?.querySelectorAll?.('[data-output-native-action="works-view"]')?.forEach?.(btn=>{
+      const active=btn.dataset?.worksView===worksViewMode;
+      btn.classList?.toggle?.("is-active",active);
+      btn.setAttribute?.("aria-pressed",String(active));
+    });
+    const refreshBtn=root?.querySelector?.('[data-output-native-action="works-refresh"]');
+    if(refreshBtn)refreshBtn.classList?.toggle?.("is-loading",worksBusy);
+    const filterHost=root?.querySelector?.("[data-output-works-filters]");
+    if(!filterHost)return;
+    if(!works.length){
+      filterHost.hidden=true;
+      filterHost.innerHTML="";
+      return;
+    }
+    const writingCount=works.filter(item=>item.state==="writing").length;
+    const pendingCount=works.filter(item=>Boolean(item.candidate_version)).length;
+    const finishedCount=works.filter(item=>item.state!=="writing").length;
+    const genreMap=new Map();
+    for(const item of works){
+      const genre=String(item.work_type||"").trim();
+      if(genre)genreMap.set(genre,(genreMap.get(genre)||0)+1);
+    }
+    const genres=[...genreMap.entries()].sort((a,b)=>b[1]-a[1]||a[0].localeCompare(b[0],"zh-CN"));
+    if(worksGenreFilter!=="all"&&!genreMap.has(worksGenreFilter))worksGenreFilter="all";
+    const statusItems=[
+      ["all","全部",works.length],
+      ["writing","正在续写",writingCount],
+      ["pending","待采用",pendingCount],
+      ["finished","已定稿",finishedCount],
+    ];
+    const statusPills=statusItems.map(([key,label,count])=>`<button type="button" class="output-works-chip${worksStatusFilter===key?" is-active":""}${key==="pending"&&count>0?" has-dot":""}" data-output-native-action="works-status" data-works-status="${key}" aria-pressed="${worksStatusFilter===key}">${esc(label)}<b>${count}</b></button>`).join("");
+    const genrePills=genres.length>1
+      ?`<div class="output-works-chip-group is-genres" role="group" aria-label="按体裁筛选"><button type="button" class="output-works-chip${worksGenreFilter==="all"?" is-active":""}" data-output-native-action="works-genre" data-works-genre="all" aria-pressed="${worksGenreFilter==="all"}">全部体裁</button>${genres.map(([genre,count])=>`<button type="button" class="output-works-chip${worksGenreFilter===genre?" is-active":""}" data-output-native-action="works-genre" data-works-genre="${esc(genre)}" aria-pressed="${worksGenreFilter===genre}">${esc(genre)}<b>${count}</b></button>`).join("")}</div>`
+      :"";
+    filterHost.hidden=false;
+    filterHost.innerHTML=`<div class="output-works-chip-group is-status" role="group" aria-label="按状态筛选">${statusPills}</div>${genrePills}`;
+  }
   function renderWorks(){
     const host=root?.querySelector("[data-output-works-list]");
     if(!host)return;
+    renderWorksToolbarState();
     const statusBanner=authoringStatus?.state==="failed"
-      ?`<div class="output-observation-empty" role="status">最近一次定时创作未完成${authoringStatus.window_title?`（${esc(authoringStatus.window_title)}）`:""}：${esc(AUTHORING_ERROR_LABELS[authoringStatus.code]||authoringStatus.code||"未知原因")}${authoringStatus.at?` · ${esc(formatTime(authoringStatus.at))}`:""}${authoringStatus.retryable?" · 稍后将自动重试":""}</div>`
+      ?`<div class="output-authoring-alert" role="status">${icon("alert-circle")}<span>最近一次定时创作未完成${authoringStatus.window_title?`（${esc(authoringStatus.window_title)}）`:""}：${esc(AUTHORING_ERROR_LABELS[authoringStatus.code]||authoringStatus.code||"未知原因")}${authoringStatus.at?` · ${esc(formatTime(authoringStatus.at))}`:""}${authoringStatus.retryable?" · 稍后将自动重试":""}</span></div>`
       :"";
-    const sections=[["writing","正在创作"],["finished","已完成作品"]];
-    host.innerHTML=statusBanner+sections.map(([state,label])=>{
-      const rows=works.map((item,index)=>({item,index})).filter(({item})=>item.state===state);
-      return `<section><h3>${label}</h3><ul class="output-work-list">${rows.map(({item,index})=>{
-        const title=item.title||"未命名作品";
-        const meta=[item.work_type,formatTime(item.candidate_at||item.created_at),item.candidate_finished?"已写完，待采用":item.candidate_version?"有续写候选稿":""].filter(Boolean).join(" · ");
-        const coverSrc=safeWorkCoverSrc(item.cover,item.cover_url);
-        const coverMarkup=coverSrc
-          ?`<span class="output-work-cover" data-cover-state="loading"><img data-output-work-cover-img src="${esc(coverSrc)}" alt="${esc(title)} 封面" loading="lazy" decoding="async"></span>`
-          :"";
-        return `
-        <li><button type="button" class="output-work-card${coverSrc?" has-cover":""}" data-output-native-action="work-preview" data-work-index="${index}">
-          ${coverMarkup}<span class="output-work-meta"><strong>${esc(title)}</strong>
-          <small>${esc(meta)}</small></span>
-        </button></li>`;
-      }).join("")||'<li class="output-work-empty">暂无作品</li>'}</ul></section>`;
-    }).join("");
+    if(!works.length){
+      worksNavOrder=[];worksArchiveShown=0;worksArchiveTotal=0;worksFilterSignature="";
+      host.innerHTML=`${statusBanner}<div class="output-works-empty-state"><span class="output-works-empty-glyph" aria-hidden="true">${icon("book-open")}</span><strong>书架上还没有留存的手稿</strong><p>开启上方「启用原生创作」后，她会在平时独处或与你聊起写作时，把写下的随笔、故事与诗慢慢收录到这里。</p></div>`;
+      syncWorksAutoLoader();
+      window.lucide?.createIcons?.({nodes:host.querySelectorAll?.("[data-lucide]")||[]});
+      return;
+    }
+    const query=worksSearch.trim().toLowerCase();
+    const indexed=works.map((item,index)=>({item,index})).filter(({item})=>{
+      if(worksStatusFilter==="writing"&&item.state!=="writing")return false;
+      if(worksStatusFilter==="pending"&&!item.candidate_version)return false;
+      if(worksStatusFilter==="finished"&&item.state==="writing")return false;
+      if(worksGenreFilter!=="all"&&String(item.work_type||"").trim()!==worksGenreFilter)return false;
+      if(query){
+        const hay=`${item.title||""} ${item.work_type||""} ${item.excerpt||""}`.toLowerCase();
+        if(!hay.includes(query))return false;
+      }
+      return true;
+    });
+    indexed.sort((a,b)=>{
+      if(worksSort==="title")return String(a.item.title||"").localeCompare(String(b.item.title||""),"zh-CN");
+      const diff=workTimestamp(b.item)-workTimestamp(a.item);
+      return worksSort==="oldest"?-diff:diff;
+    });
+    if(!indexed.length){
+      worksNavOrder=[];worksArchiveShown=0;worksArchiveTotal=0;worksFilterSignature=`${worksStatusFilter}|${worksGenreFilter}|${worksSort}|${query}`;
+      host.innerHTML=`${statusBanner}<div class="output-works-empty-state is-filtered"><span class="output-works-empty-glyph" aria-hidden="true">${icon("search")}</span><strong>没有找到符合筛选条件的作品</strong><p>换个关键词，或切回「全部」看看书架上的其他篇章吧。</p><button type="button" class="button small" data-output-native-action="works-reset-filters">重置筛选</button></div>`;
+      syncWorksAutoLoader();
+      window.lucide?.createIcons?.({nodes:host.querySelectorAll?.("[data-lucide]")||[]});
+      return;
+    }
+    const isSpotlightItem=({item})=>item.state==="writing"||Boolean(item.candidate_version);
+    const spotlightRows=worksStatusFilter==="finished"?[]:indexed.filter(isSpotlightItem);
+    const archiveRows=worksStatusFilter==="finished"?indexed:(worksStatusFilter==="writing"||worksStatusFilter==="pending"?[]:indexed.filter(entry=>!isSpotlightItem(entry)));
+    worksNavOrder=[...spotlightRows,...archiveRows];
+    const nextFilterSig=`${worksStatusFilter}|${worksGenreFilter}|${worksSort}|${query}|${archiveRows.length}`;
+    const filterChanged=nextFilterSig!==worksFilterSignature;
+    worksFilterSignature=nextFilterSig;
+    const parts=[];
+    if(statusBanner)parts.push(statusBanner);
+    if(spotlightRows.length){
+      parts.push(`<section class="output-works-section output-works-spotlight" aria-label="案头在写与待审阅"><header class="output-works-section-head"><h3>案头在写与待审阅</h3><span class="output-works-section-count">${spotlightRows.length}</span></header><ul class="output-work-list output-work-spotlight-grid${worksViewMode==="list"?" is-list":""}" data-count="${spotlightRows.length}">${spotlightRows.map(entry=>workCardMarkup(entry,{spotlight:true})).join("")}</ul></section>`);
+    }
+    if(archiveRows.length){
+      const shown=archiveRows.slice(0,worksVisibleLimit);
+      const remaining=archiveRows.length-shown.length;
+      worksArchiveShown=shown.length;
+      worksArchiveTotal=archiveRows.length;
+      const showLoader=remaining>0||archiveRows.length>WORKS_PAGE_SIZE;
+      let moreBar="";
+      if(window.CompanionAutoScroll&&showLoader){
+        moreBar=`<div class="output-works-more is-autoloader" data-output-works-loader></div>`;
+      }else if(remaining>0){
+        moreBar=`<div class="output-works-more"><div class="output-works-sentinel" data-output-works-sentinel aria-hidden="true"></div><span>已展示 ${shown.length} / ${archiveRows.length} 部作品</span><button type="button" class="button small" data-output-native-action="works-more">加载更多（+${Math.min(WORKS_PAGE_SIZE,remaining)}）</button><button type="button" class="button small" data-output-native-action="works-more-all">展开全部</button></div>`;
+      }
+      parts.push(`<section class="output-works-section output-works-archive" aria-label="已定稿作品"><header class="output-works-section-head"><h3>已定稿作品</h3><span class="output-works-section-count">${archiveRows.length}</span></header><ul class="output-work-list output-work-grid${worksViewMode==="list"?" is-list":""}">${shown.map(entry=>workCardMarkup(entry)).join("")}</ul>${moreBar}</section>`);
+    }else{
+      worksArchiveShown=0;
+      worksArchiveTotal=0;
+    }
+    host.innerHTML=parts.join("");
+    if(filterChanged)worksAutoLoader?.reset?.();
+    syncWorksAutoLoader();
     bindWorkCoverImages(host);
+    window.lucide?.createIcons?.({nodes:host.querySelectorAll?.("[data-lucide]")||[]});
   }
   async function loadWorks(){
     const host=root?.querySelector("[data-output-works-list]");
     if(!host||worksBusy)return;
     const id=ticket;
-    worksBusy=true;host.textContent="正在读取作品…";
+    worksBusy=true;renderWorksToolbarState();host.textContent="正在读取作品…";
     try{
       const data=await product().request("GET","works/library",worksTarget());
       if(!live(id))return;
       works=Array.isArray(data.works)?data.works:[];
       authoringStatus=data.authoring_status&&typeof data.authoring_status==="object"?data.authoring_status:null;
       worksLoaded=true;
+      worksBusy=false;
       renderWorks();
-      const dates=works.map(item=>item.candidate_at||item.created_at).sort();
+      const dates=works.map(item=>item.candidate_at||item.head_created_at||item.created_at).filter(Boolean).sort();
       updateContentSummary({available:true,works_count:works.length,
         candidate_count:works.filter(item=>item.candidate_version).length,updated_at:dates.at(-1)});
     }catch{
-      if(live(id)){worksLoaded=false;host.textContent="暂时无法读取作品。请核对当前私聊角色，然后刷新。";}
-    }finally{if(live(id))worksBusy=false;}
+      if(live(id)){worksLoaded=false;worksBusy=false;renderWorksToolbarState();host.textContent="暂时无法读取作品。请核对当前私聊角色，然后刷新。";}
+    }finally{if(live(id)&&worksBusy){worksBusy=false;renderWorksToolbarState();}}
+  }
+  function collectSafeWorkCovers(primaryCover,fallbackUrl,coversList){
+    const list=[];
+    const seen=new Set();
+    const pushCover=(cover,fallback="")=>{
+      if(!cover||typeof cover!=="object"){
+        if(fallback&&safeWorkCoverSrc(null,fallback)&&!seen.has(`url:${fallback}`)){
+          seen.add(`url:${fallback}`);
+          list.push({cover_url:fallback,available:true});
+        }
+        return;
+      }
+      const src=safeWorkCoverSrc(cover,fallback);
+      if(!src)return;
+      const dedupeKey=cover.asset_id?`id:${cover.asset_id}`:`src:${src}`;
+      if(seen.has(dedupeKey))return;
+      seen.add(dedupeKey);
+      list.push(cover);
+    };
+    pushCover(primaryCover,fallbackUrl);
+    if(Array.isArray(coversList)){
+      for(const item of coversList)pushCover(item,item?.cover_url||"");
+    }
+    return list;
   }
   async function upgradeWorkDialogCover(dialog,cover,item,versionId,id,serial){
     const key=workCoverKey(cover?.asset_id);
@@ -1244,6 +1613,8 @@ window.CompanionOutputPage=(()=>{
     }
     const dataUrl=await pending;
     if(!dataUrl||!live(id)||serial!==workTicket||!dialog.open)return;
+    const activeCover=workDialogCovers[workDialogCoverIdx]||cover;
+    if(activeCover?.asset_id&&cover?.asset_id&&activeCover.asset_id!==cover.asset_id)return;
     const img=dialog.querySelector?.("[data-output-work-cover] img[data-output-work-cover-img]");
     if(img){
       img.src=dataUrl;
@@ -1251,69 +1622,287 @@ window.CompanionOutputPage=(()=>{
       if(frame?.dataset)frame.dataset.coverState="ready";
     }
   }
-  function renderWorkDialogCover(dialog,cover,fallbackUrl,item,candidate,versionId,id,serial){
+  function renderWorkDialogCover(dialog,cover,fallbackUrl,item,candidate,versionId,id,serial,coversList=null,activeIdx=0){
     const coverHost=dialog.querySelector?.("[data-output-work-cover]");
     if(!coverHost)return;
-    const src=safeWorkCoverSrc(cover,fallbackUrl);
+    const list=collectSafeWorkCovers(cover,fallbackUrl,coversList);
+    workDialogCovers=list;
+    const idx=Math.max(0,Math.min(list.length-1,Number.isInteger(activeIdx)?activeIdx:0));
+    workDialogCoverIdx=idx;
+    const active=list[idx]||null;
+    const src=active?safeWorkCoverSrc(active,idx===0?fallbackUrl:(active.cover_url||"")):"";
     if(!src){
       coverHost.hidden=true;
       coverHost.innerHTML="";
       return;
     }
     const title=item.title||"未命名作品";
-    const coverW=typeof cover?.width==="boolean"?NaN:Number(cover?.width);
-    const coverH=typeof cover?.height==="boolean"?NaN:Number(cover?.height);
-    const dims=Number.isInteger(coverW)&&Number.isInteger(coverH)&&coverW>0&&coverH>0?`<small class="output-work-cover-dims">${coverW} × ${coverH}</small>`:"";
+    const coverW=typeof active?.width==="boolean"?NaN:Number(active?.width);
+    const coverH=typeof active?.height==="boolean"?NaN:Number(active?.height);
+    const validDims=Number.isInteger(coverW)&&Number.isInteger(coverH)&&coverW>0&&coverH>0;
+    const mimeLabel=formatMimeLabel(active?.mime_type);
+    const specsDetails=validDims
+      ?`<details class="output-work-cover-details"><summary>书封画面规格</summary><small class="output-work-cover-dims">画面尺寸 ${coverW} × ${coverH}${mimeLabel?` · ${esc(mimeLabel)}`:""}</small></details>`
+      :"";
     const type=item.work_type?`<span class="output-work-cover-type">${esc(item.work_type)}</span>`:"";
+    const thumbsMarkup=list.length>1
+      ?`<div class="output-work-cover-gallery"><span class="output-work-cover-gallery-label">同版本书封（${idx+1}/${list.length}）</span><div class="output-work-cover-thumbs">${list.map((entry,thumbIdx)=>{
+        const thumbSrc=safeWorkCoverSrc(entry,entry?.cover_url||"");
+        if(!thumbSrc)return "";
+        return `<button type="button" class="output-work-cover-thumb${thumbIdx===idx?" is-active":""}" data-output-native-action="work-cover-select" data-cover-index="${thumbIdx}" aria-pressed="${thumbIdx===idx}" title="切换查看第 ${thumbIdx+1} 张书封"><img src="${esc(thumbSrc)}" alt="${esc(title)} 第 ${thumbIdx+1} 张书封" loading="lazy" decoding="async"></button>`;
+      }).join("")}</div></div>`
+      :"";
     coverHost.hidden=false;
-    coverHost.innerHTML=`<figure class="output-work-cover-frame" data-cover-state="loading"><img data-output-work-cover-img src="${esc(src)}" alt="${esc(title)} 作品封面" decoding="async"></figure><div class="output-work-cover-caption"><span class="output-work-cover-badge">${candidate?"续写候选稿封面":"当前版本封面"}</span>${type}${dims}</div>`;
+    coverHost.innerHTML=`<button type="button" class="output-work-cover-trigger" data-output-native-action="work-cover-zoom" title="点击查看高清书封原图" aria-label="点击查看高清书封原图"><figure class="output-work-cover-frame" data-cover-state="loading"><img data-output-work-cover-img src="${esc(src)}" alt="${esc(title)} 作品封面" decoding="async"><span class="output-work-cover-zoom-hint">${icon("maximize-2")}<span>查看大图</span></span></figure></button><div class="output-work-cover-caption"><div class="output-work-cover-headline"><span class="output-work-cover-badge">${candidate?"续写候选稿封面":"当前版本封面"}</span>${type}</div>${thumbsMarkup}${specsDetails}</div>`;
     bindWorkCoverImages(coverHost);
-    if(cover?.asset_id&&cover.available!==false)void upgradeWorkDialogCover(dialog,cover,item,versionId,id,serial);
+    window.lucide?.createIcons?.({nodes:coverHost.querySelectorAll?.("[data-lucide]")||[]});
+    if(active?.asset_id&&active.available!==false)void upgradeWorkDialogCover(dialog,active,item,versionId,id,serial);
+  }
+  function openWorkCoverLightbox(){
+    if(!workSelection||!workDialogCovers.length)return;
+    const {item,candidate}=workSelection;
+    const title=item.title||"未命名作品";
+    const items=workDialogCovers.map((cover,idx)=>{
+      const key=workCoverKey(cover?.asset_id);
+      const cached=key?workCoverCache.get(key):"";
+      const src=cached||safeWorkCoverSrc(cover,cover?.cover_url||"");
+      const ext=(formatMimeLabel(cover?.mime_type)||"PNG").toLowerCase();
+      return {
+        _kind:"work-cover",
+        _fullReady:Boolean(cached),
+        image_id:`work-cover:${item.work_id}:${cover?.asset_id||idx}`,
+        label:`${title} · ${candidate?"续写新稿书封":"当前定稿书封"}`,
+        filename:`${title.replace(/[\\/:*?"<>|]+/g,"_")}-cover-${idx+1}.${ext}`,
+        work_type:item.work_type||"作品书封",
+        width:Number.isInteger(Number(cover?.width))?Number(cover.width):undefined,
+        height:Number.isInteger(Number(cover?.height))?Number(cover.height):undefined,
+        mime_type:cover?.mime_type||"image/png",
+        thumbnail:src,
+      };
+    }).filter(entry=>entry.thumbnail);
+    if(items.length)openLightboxList(items,Math.min(workDialogCoverIdx,items.length-1));
+  }
+  function applyWorkReaderFont(dialog){
+    if(!dialog)return;
+    if(dialog.dataset)dialog.dataset.readerFont=workReaderFont;
+    const btn=dialog.querySelector?.('[data-output-native-action="work-font-toggle"]');
+    if(btn){
+      const isSerif=workReaderFont==="serif";
+      btn.setAttribute?.("aria-pressed",String(isSerif));
+      btn.classList?.toggle?.("is-active",isSerif);
+      const label=btn.querySelector?.("span");
+      if(label)label.textContent=isSerif?"无衬线":"衬线";
+    }
+  }
+  function syncWorkDialogSubmeta(dialog,item,chapters,candidate){
+    const host=dialog?.querySelector?.("[data-output-work-submeta]");
+    if(!host||!item)return;
+    const charCount=Array.isArray(chapters)&&chapters.length
+      ?chapters.reduce((sum,ch)=>sum+String(ch?.text||"").replace(/\s+/g,"").length,0)
+      :(Number(item.char_count)||0);
+    const minutes=charCount>0?Math.max(1,Math.round(charCount/450)):0;
+    const parts=[];
+    if(item.work_type)parts.push(`<span class="output-reader-pill">${esc(item.work_type)}</span>`);
+    const status=workStatusMeta(item);
+    if(candidate)parts.push(`<span class="output-reader-pill is-candidate">${item.candidate_finished?"已写完 · 待采用":"续写草稿"}</span>`);
+    else if(status.key==="writing")parts.push(`<span class="output-reader-pill is-writing">正在续写</span>`);
+    if(charCount>0)parts.push(`<span>${esc(charCount.toLocaleString("zh-CN"))} 字</span>`);
+    if(minutes>0)parts.push(`<span>约 ${minutes} 分钟读完</span>`);
+    const updated=formatTime(candidate?(item.candidate_at||item.created_at):(item.head_created_at||item.created_at));
+    if(updated&&updated!=="—")parts.push(`<span>${esc(updated)}</span>`);
+    host.innerHTML=parts.join('<span class="output-reader-sep" aria-hidden="true">·</span>');
+  }
+  function syncWorkDialogNav(dialog,item){
+    if(!dialog||!item)return;
+    const list=worksNavOrder.length?worksNavOrder:works.map((w,idx)=>({item:w,index:idx}));
+    const pos=list.findIndex(entry=>entry.item.work_id===item.work_id);
+    const prevBtn=dialog.querySelector?.('[data-output-native-action="work-prev"]');
+    const nextBtn=dialog.querySelector?.('[data-output-native-action="work-next"]');
+    const progress=dialog.querySelector?.("[data-output-work-progress]");
+    const prevEntry=pos>0?list[pos-1]:null;
+    const nextEntry=pos>=0&&pos<list.length-1?list[pos+1]:null;
+    if(prevBtn){
+      prevBtn.disabled=!prevEntry;
+      prevBtn.title=prevEntry?`上一篇：${prevEntry.item.title||"未命名作品"}`:"已是书架第一篇";
+    }
+    if(nextBtn){
+      nextBtn.disabled=!nextEntry;
+      nextBtn.title=nextEntry?`下一篇：${nextEntry.item.title||"未命名作品"}`:"已是书架最后一篇";
+    }
+    if(progress){
+      progress.innerHTML=pos>=0
+        ?`<span>第 ${pos+1} / ${list.length} 篇</span><small class="output-reader-kbd-hint">支持键盘 ← → 翻篇</small>`
+        :"";
+    }
+  }
+  function stepWorkPreview(delta){
+    if(!workSelection?.item)return;
+    const list=worksNavOrder.length?worksNavOrder:works.map((w,idx)=>({item:w,index:idx}));
+    const pos=list.findIndex(entry=>entry.item.work_id===workSelection.item.work_id);
+    if(pos<0)return;
+    const next=list[pos+delta];
+    if(!next)return;
+    void previewWork(next.item,Boolean(next.item?.candidate_version));
+  }
+  function composeWorkMarkdown(){
+    if(!workSelection?.item)return "";
+    const {item,candidate}=workSelection;
+    const title=item.title||"未命名作品";
+    const meta=[item.work_type,candidate?"续写候选稿":"正式定稿",formatFullTime(candidate?item.candidate_at:(item.head_created_at||item.created_at))].filter(Boolean).join(" · ");
+    const sections=workDialogChapters.map(ch=>{
+      const head=ch.title&&ch.title!==title?`## ${ch.title}\n\n`:"";
+      return `${head}${String(ch.text||"").trim()}`;
+    }).filter(Boolean);
+    return `# ${title}${meta?`\n\n> ${meta}`:""}\n\n${sections.join("\n\n---\n\n")}\n`;
+  }
+  async function copyWorkText(button){
+    const markdown=composeWorkMarkdown();
+    if(!markdown)return;
+    let copied=false;
+    try{
+      if(navigator?.clipboard?.writeText){await navigator.clipboard.writeText(markdown);copied=true;}
+    }catch{}
+    if(!copied&&typeof document?.createElement==="function"){
+      try{
+        const area=document.createElement("textarea");
+        area.value=markdown;
+        area.style.position="fixed";area.style.opacity="0";
+        document.body.appendChild(area);
+        area.select?.();
+        copied=Boolean(document.execCommand?.("copy"));
+        area.remove();
+      }catch{}
+    }
+    if(!button)return;
+    clearTimeout(workDialogCopyTimer);
+    const label=button.querySelector?.("span");
+    button.classList?.add?.("is-copied");
+    if(label)label.textContent=copied?"✓ 已复制全文":"复制失败";
+    workDialogCopyTimer=setTimeout(()=>{
+      workDialogCopyTimer=null;
+      button.classList?.remove?.("is-copied");
+      if(label)label.textContent="复制全文";
+    },1600);
+  }
+  function exportWorkMarkdown(){
+    const markdown=composeWorkMarkdown();
+    if(!markdown||!workSelection?.item)return;
+    const title=(workSelection.item.title||"未命名作品").replace(/[\\/:*?"<>|]+/g,"_");
+    const suffix=workSelection.candidate?"-续写稿":"";
+    const filename=`${title}${suffix}.md`;
+    if(typeof Blob==="function"&&typeof URL?.createObjectURL==="function"){
+      const blob=new Blob([markdown],{type:"text/markdown;charset=utf-8"});
+      const url=URL.createObjectURL(blob);
+      downloadDataUrl(url,filename);
+      setTimeout(()=>URL.revokeObjectURL?.(url),1000);
+    }else{
+      downloadDataUrl(`data:text/markdown;charset=utf-8,${encodeURIComponent(markdown)}`,filename);
+    }
+  }
+  function closeWorkDialog({restoreFocus=true}={}){
+    const dialog=root?.querySelector?.("[data-output-work-dialog]");
+    if(dialog?.open)dialog.close?.();
+    if(typeof document!=="undefined")document.documentElement?.classList?.remove?.("has-work-dialog-open");
+    clearTimeout(workDialogCopyTimer);workDialogCopyTimer=null;
+    workDialogResumeOnLightboxClose=false;
+    if(restoreFocus&&workDialogTrigger?.isConnected){
+      workDialogTrigger.focus?.({preventScroll:true});
+    }
+    workDialogTrigger=null;
   }
   async function previewWork(item, candidate){
     const dialog=root?.querySelector("[data-output-work-dialog]");
     if(!dialog||!item)return;
     const id=ticket,serial=++workTicket;
+    if(!dialog.open&&typeof document!=="undefined"&&document.activeElement&&!dialog.contains?.(document.activeElement)){
+      workDialogTrigger=document.activeElement;
+    }
     workSelection={item,candidate};
+    workDialogChapters=[];
     const versionId=candidate?item.candidate_version:item.head_version;
     const body=dialog.querySelector("[data-output-work-text]");
     const actions=dialog.querySelector("[data-output-work-actions]");
+    const toc=dialog.querySelector?.("[data-output-work-toc]");
+    const scroller=dialog.querySelector?.("[data-output-work-scroll]");
+    if(scroller)scroller.scrollTop=0;
+    if(toc){toc.hidden=true;toc.innerHTML="";}
+    applyWorkReaderFont(dialog);
     dialog.querySelector("[data-output-work-title]").textContent=item.title||"未命名作品";
-    actions.innerHTML=item.candidate_version?`
-      <button class="button small" type="button" data-output-native-action="work-head" aria-pressed="${!candidate}">当前正文</button>
-      <button class="button small" type="button" data-output-native-action="work-candidate" aria-pressed="${candidate}">续写候选稿</button>
-      ${candidate&&(item.candidate_append_only?'<span>旧版续写片段，请等待完整候选稿。</span>':'<button class="button small primary" type="button" data-output-native-action="work-adopt" disabled>采用这份稿</button>')||""}`:"";
+    syncWorkDialogSubmeta(dialog,item,[],candidate);
+    syncWorkDialogNav(dialog,item);
+    const actionHint=candidate
+      ?(item.candidate_append_only?"旧版续写片段，请等待完整候选稿。":item.candidate_finished?"这篇新稿已经写完，通读满意后即可采用并收入正式书架":"这是正在推进中的续写片段，可随时预览最新落笔进度")
+      :"当前正在阅读正式定稿，可切到「最新续写稿」审阅新内容";
+    actions.innerHTML=item.candidate_version?`<div class="output-work-version-tabs" role="group" aria-label="切换阅读版本"><button class="button small" type="button" data-output-native-action="work-head" aria-pressed="${!candidate}">当前定稿</button><button class="button small" type="button" data-output-native-action="work-candidate" aria-pressed="${candidate}">最新续写稿</button></div><span class="output-work-version-hint">${esc(actionHint)}</span>${candidate&&!item.candidate_append_only?'<button class="button small primary output-work-adopt-btn" type="button" data-output-native-action="work-adopt" disabled>采用为正式稿</button>':""}`:"";
     const initialCover=candidate?item.candidate_cover:item.cover;
     const initialFallback=candidate?(item.candidate_cover?.cover_url||""):(item.cover_url||"");
+    const initialCovers=candidate?(initialCover?[initialCover]:[]):(Array.isArray(item.covers)?item.covers:[]);
     const initialSrc=safeWorkCoverSrc(initialCover,initialFallback);
-    renderWorkDialogCover(dialog,initialCover,initialFallback,item,candidate,versionId,id,serial);
-    body.textContent="正在读取正文…";
-    if(!dialog.open)dialog.showModal();
+    renderWorkDialogCover(dialog,initialCover,initialFallback,item,candidate,versionId,id,serial,initialCovers,0);
+    body.innerHTML='<div class="output-work-skeleton" aria-hidden="true"><span></span><span></span><span></span><span></span></div>';
+    if(!dialog.open){
+      dialog.showModal();
+      if(typeof document!=="undefined")document.documentElement?.classList?.add?.("has-work-dialog-open");
+      if(typeof dialog.addEventListener==="function"&&!dialog._companionCloseBound){
+        dialog._companionCloseBound=true;
+        dialog.addEventListener("close",()=>{
+          if(!workDialogResumeOnLightboxClose&&typeof document!=="undefined")document.documentElement?.classList?.remove?.("has-work-dialog-open");
+        });
+      }
+    }
     try{
       const params={...worksTarget(),work_id:item.work_id,version_id:versionId};
       const data=await product().request("GET","works/preview",params);
       if(!live(id)||serial!==workTicket||!dialog.open)return;
-      if("cover" in data||"cover_url" in data){
+      if("cover" in data||"cover_url" in data||"covers" in data){
         const nextCover=data.cover;
         const nextFallback=data.cover_url||"";
+        const nextCovers=Array.isArray(data.covers)?data.covers:initialCovers;
         const nextSrc=safeWorkCoverSrc(nextCover,nextFallback);
         const initialKey=workCoverKey(initialCover?.asset_id);
         const upgradedSrc=initialKey?workCoverCache.get(initialKey):"";
-        const sameCover=(!initialSrc&&!nextSrc)||(!!initialCover?.asset_id&&nextCover?.asset_id===initialCover.asset_id&&!!nextSrc&&(nextSrc===initialSrc||(!!upgradedSrc&&nextSrc===upgradedSrc)));
-        if(!sameCover){
-          renderWorkDialogCover(dialog,nextCover,nextFallback,item,candidate,versionId,id,serial);
+        const samePrimary=(!initialSrc&&!nextSrc)||(!!initialCover?.asset_id&&nextCover?.asset_id===initialCover.asset_id&&!!nextSrc&&(nextSrc===initialSrc||(!!upgradedSrc&&nextSrc===upgradedSrc)));
+        const nextSafeCount=collectSafeWorkCovers(nextCover,nextFallback,nextCovers).length;
+        const sameGallery=samePrimary&&nextSafeCount===workDialogCovers.length;
+        if(!sameGallery){
+          renderWorkDialogCover(dialog,nextCover,nextFallback,item,candidate,versionId,id,serial,nextCovers,0);
         }
       }
       body.replaceChildren();
       const chapters=Array.isArray(data.chapters)?data.chapters:[];
-      for(const chapter of chapters){
+      workDialogChapters=chapters;
+      syncWorkDialogSubmeta(dialog,item,chapters,candidate);
+      if(toc&&chapters.length>=2){
+        toc.hidden=false;
+        toc.innerHTML=`<span class="output-work-toc-label">章节目录</span>${chapters.map((ch,idx)=>`<button type="button" class="output-work-toc-pill" data-output-native-action="work-toc-jump" data-chapter-index="${idx}">${esc(ch.title||`第 ${idx+1} 章`)}</button>`).join("")}`;
+      }
+      for(let idx=0;idx<chapters.length;idx+=1){
+        const chapter=chapters[idx];
         const section=document.createElement("section");
+        section.id=`output-work-ch-${idx}`;
         if(chapter.title&&chapter.title!==item.title){
           const heading=document.createElement("h3");heading.textContent=chapter.title;section.append(heading);
         }
-        const text=document.createElement("p");text.textContent=chapter.text||"";section.append(text);body.append(section);
+        const rawText=String(chapter.text||"");
+        const paragraphs=rawText.split(/\n{2,}/).filter(part=>part.trim().length>0);
+        if(paragraphs.length){
+          for(const para of paragraphs){
+            const p=document.createElement("p");p.textContent=para;section.append(p);
+          }
+        }else{
+          const text=document.createElement("p");text.textContent=rawText;section.append(text);
+        }
+        body.append(section);
       }
-      if(!chapters.length)body.textContent="这个版本没有正文。";
+      if(!chapters.length){
+        body.textContent="这个版本没有正文。";
+      }else{
+        const endmark=document.createElement("div");
+        endmark.className="output-work-endmark";
+        endmark.setAttribute?.("aria-hidden","true");
+        endmark.textContent="· 终 ·";
+        body.append(endmark);
+      }
       const adopt=actions.querySelector('[data-output-native-action="work-adopt"]');
       if(adopt&&chapters.length)adopt.disabled=false;
     }catch{
@@ -1326,16 +1915,19 @@ window.CompanionOutputPage=(()=>{
     const dialog=button.closest("dialog");
     if(!live(id)||serial!==workTicket||!dialog.open)return;
     button.disabled=true;
+    button.textContent="正在收录…";
     try{
       await product().request("POST","works/adopt",{...worksTarget(),
         work_id:item.work_id,version_id:item.candidate_version,expected_revision:item.revision});
       if(live(id)){
-        dialog.close();
+        closeWorkDialog({restoreFocus:false});
         await loadWorks();
         void refreshObservability();
       }
     }catch(error){
       if(live(id)&&serial===workTicket){
+        button.disabled=false;
+        button.textContent="采用为正式稿";
         const message=document.createElement("span");
         message.setAttribute("role","alert");
         message.textContent=["revision_conflict","stale_candidate"].includes(error.code)
@@ -1346,16 +1938,18 @@ window.CompanionOutputPage=(()=>{
   }
   function updateContentSummary(content){
     const available=content?.available===true;
-    const works=available?Number(content.works_count)||0:null;
+    const worksCount=available?Number(content.works_count)||0:null;
     const candidates=available?Number(content.candidate_count)||0:null;
     const updated=available?formatTime(content.updated_at):"—";
-    root?.querySelectorAll('[data-output-content-stat="works"]').forEach(node=>{node.textContent=works===null?"—":String(works);});
+    const fullUpdated=available?formatFullTime(content.updated_at):"";
+    root?.querySelectorAll('[data-output-content-stat="works"]').forEach(node=>{node.textContent=worksCount===null?"—":String(worksCount);});
     root?.querySelectorAll('[data-output-content-stat="candidates"]').forEach(node=>{node.textContent=candidates===null?"—":String(candidates);});
-    root?.querySelectorAll('[data-output-content-stat="updated"]').forEach(node=>{node.textContent=updated;});
-    const body=available?`${works} 部已关联作品 · ${candidates} 份续写候选稿`:"Content 作品数据暂不可用";
-    const meta=available?`最近更新 ${updated}`:"—";
+    root?.querySelectorAll('[data-output-content-kpi="candidates"]').forEach(node=>{node.classList?.toggle?.("is-pending",Boolean(candidates&&candidates>0));});
+    root?.querySelectorAll('[data-output-content-stat="updated"]').forEach(node=>{node.textContent=updated;if(fullUpdated)node.title=fullUpdated;});
+    const body=available?`${worksCount} 部已关联作品 · ${candidates} 份续写候选稿`:"Content 作品数据暂不可用";
+    const meta=available?`最近落笔 ${updated}`:"—";
     for(const selector of ["[data-output-content-preview]","[data-output-content-teaser]"])root?.querySelectorAll(selector).forEach(node=>{node.textContent=body;});
-    for(const selector of ["[data-output-content-preview-count]","[data-output-content-teaser-meta]"])root?.querySelectorAll(selector).forEach(node=>{node.textContent=available?`${works} 部已关联`:"—";});
+    for(const selector of ["[data-output-content-preview-count]","[data-output-content-teaser-meta]"])root?.querySelectorAll(selector).forEach(node=>{node.textContent=available?`${worksCount} 部已关联`:"—";});
     root?.querySelectorAll("[data-output-content-preview-updated]").forEach(node=>{node.textContent=meta;});
   }
   function selector(){
@@ -1405,7 +1999,7 @@ window.CompanionOutputPage=(()=>{
   function upscale(){
     if(!draft)return "";
     const item=draft.postprocess||{mode:"off",target_long_edge:2048,timeout_seconds:60,executable:"",models_dir:"",model:"realesrgan-x4plus"};
-    return `<section class="output-capability-card"><header><h2>可选本地放大</h2></header><p class="output-native-help">默认关闭，仅用于文生图。普通改图与蒙版改图保持原图；失败、超时或超出投递预算时保留原图。</p><div class="output-local-grid"><label class="output-native-field"><span>放大方式</span><select data-output-native-field="postprocess.mode"${busy?" disabled":""}>${options({off:"关闭",lanczos:"Lanczos 普通放大（非 AI）",ncnn:"Real-ESRGAN ncnn AI 超分"},item.mode)}</select></label>${field("目标长边（像素）","postprocess.target_long_edge",item.target_long_edge,"number",'min="1" max="4096" step="1"',"默认 2048，最大 4096；只放大，不缩小原图。")}${field("AI 等待秒数","postprocess.timeout_seconds",item.timeout_seconds,"number",'min="1" max="300" step="1"')}</div><p class="output-native-help">AI 模式需管理员手动安装 Real-ESRGAN-ncnn-vulkan CLI 及模型，不自动下载。需要可用的 Vulkan GPU；资源不可用时保留原图。</p><div class="output-endpoint-address">${field("CLI 可执行文件绝对路径","postprocess.executable",item.executable,"text")}${field("模型目录绝对路径","postprocess.models_dir",item.models_dir,"text")}</div><label class="output-native-field"><span>AI 模型</span><select data-output-native-field="postprocess.model"${busy?" disabled":""}>${options({"realesrgan-x4plus":"Real-ESRGAN x4plus（通用）","realesrgan-x4plus-anime":"Real-ESRGAN x4plus anime（插画）"},item.model)}</select></label>${actions()}</section>`;
+    return `<section class="output-capability-card output-local-upscale"><header><h2>可选本地放大</h2></header><p class="output-native-help">默认关闭，仅用于文生图。普通改图与蒙版改图保持原图；失败、超时或超出投递预算时保留原图。</p><div class="output-local-grid"><label class="output-native-field"><span>放大方式</span><select data-output-native-field="postprocess.mode"${busy?" disabled":""}>${options({off:"关闭",lanczos:"Lanczos 普通放大（非 AI）",ncnn:"Real-ESRGAN ncnn AI 超分"},item.mode)}</select></label>${field("目标长边（像素）","postprocess.target_long_edge",item.target_long_edge,"number",'min="1" max="4096" step="1"',"默认 2048，最大 4096；只放大，不缩小原图。")}${field("AI 等待秒数","postprocess.timeout_seconds",item.timeout_seconds,"number",'min="1" max="300" step="1"')}</div><p class="output-native-help">AI 模式需管理员手动安装 Real-ESRGAN-ncnn-vulkan CLI 及模型，不自动下载。需要可用的 Vulkan GPU；资源不可用时保留原图。</p><div class="output-local-paths">${field("CLI 可执行文件绝对路径","postprocess.executable",item.executable,"text")}${field("模型目录绝对路径","postprocess.models_dir",item.models_dir,"text")}</div><label class="output-native-field"><span>AI 模型</span><select data-output-native-field="postprocess.model"${busy?" disabled":""}>${options({"realesrgan-x4plus":"Real-ESRGAN x4plus（通用）","realesrgan-x4plus-anime":"Real-ESRGAN x4plus anime（插画）"},item.model)}</select></label>${actions()}</section>`;
   }
   function findNaiWeights(text){
     if(typeof text!=="string"||!text.includes("::"))return [];
@@ -1815,6 +2409,21 @@ window.CompanionOutputPage=(()=>{
   }
   function input(event){
     const target=event.target;
+    if(target.matches?.("[data-output-works-search]")){
+      worksSearch=String(target.value||"");
+      worksVisibleLimit=WORKS_PAGE_SIZE;
+      renderWorks();
+      return;
+    }
+    if(target.matches?.("[data-output-works-sort]")){
+      const next=String(target.value||"recent");
+      if(["recent","oldest","title"].includes(next)){
+        worksSort=next;
+        worksVisibleLimit=WORKS_PAGE_SIZE;
+        renderWorks();
+      }
+      return;
+    }
     if(target.matches("[data-output-reference-label]")){albumReferenceLabel=target.value;return;}
     if(target.matches("[data-output-reference-role]")){
       if(target.checked)albumReferenceRoles.add(target.dataset.outputReferenceRole);
@@ -1835,7 +2444,11 @@ window.CompanionOutputPage=(()=>{
       if(window.CompanionAutoScroll){
         window.CompanionAutoScroll.setEnabled(albumAutoLoad);
         syncAlbumAutoLoader();
-      }else if(albumAutoLoad)bindAlbumSentinel();else disconnectAlbumObserver();
+        syncWorksAutoLoader();
+      }else{
+        if(albumAutoLoad){bindAlbumSentinel();bindWorksSentinel();}
+        else{disconnectAlbumObserver();disconnectWorksObserver();}
+      }
       return;
     }
     if(target.matches("[data-output-album-select-all]")){selectAllAlbums(target.checked);return;}
@@ -1847,7 +2460,7 @@ window.CompanionOutputPage=(()=>{
       return;
     }
     if(target.matches('[data-wb-field="scene_presets_json"]')){renderScenePresets();return;}
-    if(target.matches('[data-wb-field]')){renderPromptCaptures();return;}
+    if(target.matches('[data-wb-field]')){renderPromptCaptures();syncAuthoringSummary();return;}
     if(!target.matches("[data-output-native-field]")||!draft||busy)return;
     const path=target.dataset.outputNativeField.split(".");let object=draft;
     for(const key of path.slice(0,-1)){object[key]??={};object=object[key];}
@@ -1865,14 +2478,27 @@ window.CompanionOutputPage=(()=>{
     if(target.dataset.outputNativeField==="enabled")render();
   }
   function click(event){
-    const target=event.target.closest("[data-output-native-action]");
-    if(!target||!root?.contains(target)||target.disabled)return;
+    const openWorkDialog=root?.querySelector?.("[data-output-work-dialog]");
+    if(openWorkDialog?.open&&event.target===openWorkDialog){
+      const rect=typeof openWorkDialog.getBoundingClientRect==="function"?openWorkDialog.getBoundingClientRect():null;
+      const outside=!rect||event.clientX<rect.left||event.clientX>rect.right||event.clientY<rect.top||event.clientY>rect.bottom;
+      if(outside){closeWorkDialog();return;}
+    }
+    const target=event.target?.closest?.("[data-output-native-action]");
+    if(!target){
+      const searchBox=event.target?.closest?.(".output-works-search");
+      if(searchBox&&root?.contains(searchBox)&&!event.target?.closest?.("input,button")){
+        searchBox.querySelector?.("[data-output-works-search]")?.focus?.();
+      }
+      return;
+    }
+    if(!root?.contains(target)||target.disabled)return;
     const action=target.dataset.outputNativeAction,identifier=target.dataset.outputEndpoint;
     if(action==="preview-open"){
       if(albumItems.length)openAlbum(0);
       return;
     }
-    if(busy&&!action.startsWith("album-")&&!['works-refresh','work-preview','work-head','work-candidate','work-adopt'].includes(action))return;
+    if(busy&&!action.startsWith("album-")&&!action.startsWith("work")&&action!=="authoring-toggle")return;
     if(action==="refresh"){refresh();return;}
     if(action==="capture-refresh"){void loadPromptCaptures();return;}
     if(action==="preview-scenario"){
@@ -1891,6 +2517,63 @@ window.CompanionOutputPage=(()=>{
     if(action==="refresh-preferences"){void refreshPreferences();return;}
     if(action==="observability"){refreshObservability(true);return;}
     if(action==="works-refresh"){void loadWorks();return;}
+    if(action==="authoring-toggle"){
+      authoringCollapsed=!authoringCollapsed;
+      safeStorageSet(storageArea("sessionStorage"),AUTHORING_COLLAPSE_KEY,authoringCollapsed?"1":"0");
+      syncAuthoringSummary();
+      return;
+    }
+    if(action==="works-search-clear"){
+      worksSearch="";
+      worksVisibleLimit=WORKS_PAGE_SIZE;
+      const inputEl=root?.querySelector?.("[data-output-works-search]");
+      if(inputEl){inputEl.value="";inputEl.focus?.();}
+      renderWorks();
+      return;
+    }
+    if(action==="works-status"){
+      const next=target.dataset.worksStatus||"all";
+      if(["all","writing","pending","finished"].includes(next)&&next!==worksStatusFilter){
+        worksStatusFilter=next;
+        worksVisibleLimit=WORKS_PAGE_SIZE;
+        renderWorks();
+      }
+      return;
+    }
+    if(action==="works-genre"){
+      const next=target.dataset.worksGenre||"all";
+      if(next!==worksGenreFilter){
+        worksGenreFilter=next;
+        worksVisibleLimit=WORKS_PAGE_SIZE;
+        renderWorks();
+      }
+      return;
+    }
+    if(action==="works-view"){
+      const next=target.dataset.worksView||"grid";
+      if(["grid","list"].includes(next)&&next!==worksViewMode){
+        worksViewMode=next;
+        renderWorks();
+      }
+      return;
+    }
+    if(action==="works-more"){
+      worksVisibleLimit+=WORKS_PAGE_SIZE;
+      renderWorks();
+      return;
+    }
+    if(action==="works-more-all"){
+      worksVisibleLimit=Math.max(works.length,WORKS_PAGE_SIZE);
+      renderWorks();
+      return;
+    }
+    if(action==="works-reset-filters"){
+      worksSearch="";worksStatusFilter="all";worksGenreFilter="all";worksVisibleLimit=WORKS_PAGE_SIZE;
+      const inputEl=root?.querySelector?.("[data-output-works-search]");
+      if(inputEl)inputEl.value="";
+      renderWorks();
+      return;
+    }
     if(action==="work-preview"){
       const item=works[Number(target.dataset.workIndex)];
       void previewWork(item,!!item?.candidate_version);return;
@@ -1899,6 +2582,39 @@ window.CompanionOutputPage=(()=>{
       void previewWork(workSelection?.item,action==="work-candidate");return;
     }
     if(action==="work-adopt"){void adoptWork(target);return;}
+    if(action==="work-close"){closeWorkDialog();return;}
+    if(action==="work-prev"){stepWorkPreview(-1);return;}
+    if(action==="work-next"){stepWorkPreview(1);return;}
+    if(action==="work-font-toggle"){
+      workReaderFont=workReaderFont==="serif"?"sans":"serif";
+      safeStorageSet(storageArea("localStorage"),WORK_FONT_STORAGE_KEY,workReaderFont);
+      applyWorkReaderFont(root?.querySelector?.("[data-output-work-dialog]"));
+      return;
+    }
+    if(action==="work-copy"){void copyWorkText(target);return;}
+    if(action==="work-export"){exportWorkMarkdown();return;}
+    if(action==="work-cover-zoom"){openWorkCoverLightbox();return;}
+    if(action==="work-cover-select"){
+      const nextIdx=Number(target.dataset.coverIndex);
+      const dialog=root?.querySelector?.("[data-output-work-dialog]");
+      if(dialog?.open&&workSelection&&Number.isInteger(nextIdx)&&nextIdx>=0&&nextIdx<workDialogCovers.length&&nextIdx!==workDialogCoverIdx){
+        const {item,candidate}=workSelection;
+        const versionId=candidate?item.candidate_version:item.head_version;
+        renderWorkDialogCover(dialog,workDialogCovers[0],item.cover_url||"",item,candidate,versionId,ticket,workTicket,workDialogCovers,nextIdx);
+      }
+      return;
+    }
+    if(action==="work-toc-jump"){
+      const idx=Number(target.dataset.chapterIndex);
+      const dialog=root?.querySelector?.("[data-output-work-dialog]");
+      const section=dialog?.querySelector?.(`#output-work-ch-${idx}`);
+      if(section&&typeof section.scrollIntoView==="function"){
+        const reduced=typeof matchMedia==="function"&&matchMedia("(prefers-reduced-motion: reduce)").matches
+          ||(typeof document!=="undefined"&&["low","off"].includes(document.documentElement?.dataset?.motion));
+        section.scrollIntoView({behavior:reduced?"instant":"smooth",block:"start"});
+      }
+      return;
+    }
     if(action==="jump-observability"){
       root.querySelector('#output-tab-capabilities')?.click();
       requestAnimationFrame(()=>root.querySelector("#outputObservationSection")?.scrollIntoView({behavior:"smooth",block:"start"}));
@@ -2037,19 +2753,31 @@ window.CompanionOutputPage=(()=>{
     render();
   }
   function keydown(event){
-    if(!currentLightboxItem()||!root?.isConnected)return;
+    if(!root?.isConnected)return;
     const tag=String(event.target?.tagName||"").toUpperCase();
     if(tag==="INPUT"||tag==="TEXTAREA"||tag==="SELECT"||event.target?.isContentEditable)return;
-    if(event.key==="Escape"){event.preventDefault?.();closeAlbumLightbox();return;}
-    if(event.key==="ArrowLeft"){event.preventDefault?.();stepAlbum(-1);return;}
-    if(event.key==="ArrowRight"){event.preventDefault?.();stepAlbum(1);}
+    if(currentLightboxItem()){
+      if(event.key==="Escape"){event.preventDefault?.();closeAlbumLightbox();return;}
+      if(event.key==="ArrowLeft"){event.preventDefault?.();stepAlbum(-1);return;}
+      if(event.key==="ArrowRight"){event.preventDefault?.();stepAlbum(1);}
+      return;
+    }
+    const workDialog=root?.querySelector?.("[data-output-work-dialog]");
+    if(workDialog?.open){
+      if(event.key==="Escape"){event.preventDefault?.();closeWorkDialog();return;}
+      if(event.key==="ArrowLeft"){event.preventDefault?.();stepWorkPreview(-1);return;}
+      if(event.key==="ArrowRight"){event.preventDefault?.();stepWorkPreview(1);}
+    }
   }
   function unmount(){
-    ticket++;abort?.abort();abort=null;disconnectAlbumObserver();destroyAlbumAutoLoader();clearFullImageCache();clearTimeout(albumCopyTimer);albumCopyTimer=null;clearTimeout(albumLightboxCloseTimer);albumLightboxCloseTimer=null;
+    ticket++;abort?.abort();abort=null;disconnectAlbumObserver();destroyAlbumAutoLoader();disconnectWorksObserver();destroyWorksAutoLoader();clearFullImageCache();clearTimeout(albumCopyTimer);albumCopyTimer=null;clearTimeout(albumLightboxCloseTimer);albumLightboxCloseTimer=null;
+    clearTimeout(workDialogCopyTimer);workDialogCopyTimer=null;
+    if(typeof document!=="undefined")document.documentElement?.classList?.remove?.("has-work-dialog-open");
     root=null;draft=base=null;naiStatus=null;busy="";scope="";observation=null;observationBusy=false;observationSeq++;observationRefreshedAt="";sceneEditorOpen=false;sceneDraft=null;sceneSaving=false;
     albumSources=[];albumItems=[];albumCursor=null;albumTotal=null;albumLoaded=false;albumLoading=false;albumBatchLoading=false;albumBatchStep=0;albumBatchTotal=0;albumError="";externalLightboxItems=[];albumSelected=-1;albumSelectedId="";albumSelectedIds=new Set();albumNotice="";albumBusy="";albumFilter="all";albumOrigin="all";albumOriginScope="";albumKnownGroupScopes=new Set();albumZoomed=false;albumCopyFeedback="";
     albumReferenceOpen=false;albumReferenceImageId="";albumReferenceLabel="";albumReferenceRoles=new Set(["identity"]);albumReferenceError="";
-    authoringStatus=null;workCoverCache.clear();workCoverPending.clear();promptCaptures=null;promptCaptureDetail=null;promptCaptureBusy=false;promptCaptureError="";promptCaptureNotice="";promptCaptureSeq++;
+    authoringStatus=null;authoringStatusCache=null;worksSearch="";worksStatusFilter="all";worksGenreFilter="all";worksSort="recent";worksViewMode="grid";worksVisibleLimit=WORKS_PAGE_SIZE;worksNavOrder=[];worksArchiveShown=0;worksArchiveTotal=0;worksFilterSignature="";workDialogTrigger=null;workDialogCovers=[];workDialogCoverIdx=0;workDialogChapters=[];workDialogResumeOnLightboxClose=false;workDialogResumeScroll=0;
+    workCoverCache.clear();workCoverPending.clear();promptCaptures=null;promptCaptureDetail=null;promptCaptureBusy=false;promptCaptureError="";promptCaptureNotice="";promptCaptureSeq++;
   }
   function mount(node){
     unmount();root=node;scope=product()?.scopeKey?.()||"";albumAutoLoad=window.CompanionAutoScroll?window.CompanionAutoScroll.isEnabled():true;works=[];worksLoaded=false;worksBusy=false;workSelection=null;authoringStatus=null;expanded=new Set();tests=new Map();testKeys=new Map();notice="";bad=false;observation=null;observationError="";observationRefreshedAt="";sceneError="";
@@ -2058,13 +2786,26 @@ window.CompanionOutputPage=(()=>{
     root.addEventListener("input",input,{signal:abort.signal});
     root.addEventListener("change",input,{signal:abort.signal});
     root.addEventListener("click",click,{signal:abort.signal});
-    if(typeof window.addEventListener==="function")window.addEventListener("keydown",keydown,{signal:abort.signal});
+    if(typeof window.addEventListener==="function"){
+      window.addEventListener("keydown",keydown,{signal:abort.signal});
+      window.addEventListener("companion:workbench-state",()=>syncAuthoringSummary(),{signal:abort.signal});
+    }
+    workReaderFont=safeStorageGet(storageArea("localStorage"),WORK_FONT_STORAGE_KEY,"sans")==="serif"?"serif":"sans";
+    authoringCollapsed=safeStorageGet(storageArea("sessionStorage"),AUTHORING_COLLAPSE_KEY,"0")==="1";
+    syncAuthoringSummary();
     refresh();
     void loadPromptCaptures();
     loadAlbum(false);
     refreshObservability();
     if(!root.querySelector("#output-panel-creation")?.hidden)showWorks();
   }
-  function showWorks(){if(!worksLoaded)void loadWorks();}
-  return {mount,unmount,refresh,refreshAlbum:()=>loadAlbum(false),openLightbox,openLightboxList,refreshObservability,showWorks,configUpdated:renderScenePresets};
+  function showWorks(){
+    if(!worksLoaded){void loadWorks();return;}
+    syncWorksAutoLoader();
+  }
+  function hideWorks(){
+    disconnectWorksObserver();
+    if(worksAutoLoader)worksAutoLoader.refresh(null);
+  }
+  return {mount,unmount,refresh,refreshAlbum:()=>loadAlbum(false),openLightbox,openLightboxList,refreshObservability,showWorks,hideWorks,syncAuthoringSummary,configUpdated:renderScenePresets};
 })();

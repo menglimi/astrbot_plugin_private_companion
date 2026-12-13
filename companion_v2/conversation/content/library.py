@@ -4,6 +4,7 @@ from contextlib import closing
 from datetime import datetime, timezone
 import json
 from pathlib import Path
+import re
 import sqlite3
 
 from companion_v2.content.models import WorkOwner, digest as manuscript_hash, identifier
@@ -162,6 +163,40 @@ def summarize_role_works(
     }
 
 
+_MARKDOWN_STRIP_RE = re.compile(r"[#>*`~_]+")
+_WHITESPACE_RE = re.compile(r"\s+")
+
+
+def _summarize_manuscript(raw_json, *, max_excerpt_chars: int = 88) -> tuple[str, int, int]:
+    """Extract a clean plain-text excerpt, non-whitespace char count, and chapter count."""
+    if not isinstance(raw_json, str) or not raw_json:
+        return "", 0, 0
+    try:
+        chapters = json.loads(raw_json)
+    except (TypeError, ValueError):
+        return "", 0, 0
+    if not isinstance(chapters, list):
+        return "", 0, 0
+    chapter_count = len(chapters)
+    char_count = 0
+    excerpt = ""
+    for chapter in chapters:
+        if not isinstance(chapter, dict):
+            continue
+        text = chapter.get("text")
+        if not isinstance(text, str) or not text:
+            continue
+        char_count += len(_WHITESPACE_RE.sub("", text))
+        if not excerpt:
+            cleaned = _WHITESPACE_RE.sub(" ", _MARKDOWN_STRIP_RE.sub("", text)).strip()
+            if cleaned:
+                if len(cleaned) > max_excerpt_chars:
+                    excerpt = cleaned[: max(1, max_excerpt_chars - 1)].rstrip() + "…"
+                else:
+                    excerpt = cleaned
+    return excerpt, char_count, chapter_count
+
+
 def catalogue(path, access, context, *, limit=100):
     owner = WorkOwner(**owner_for(context))
     with closing(sqlite3.connect(readonly_uri(path), uri=True, timeout=2)) as db:
@@ -170,6 +205,7 @@ def catalogue(path, access, context, *, limit=100):
         rows = db.execute(
             """SELECT w.*, v.sources_json AS head_sources,
                 v.created_at AS head_created_at,
+                v.manuscript_json AS head_manuscript,
                 json_extract(v.origin_json, '$.request.finished') AS finished_at_head,
                 json_extract(v.origin_json, '$.request.schema') AS head_schema
             FROM content_v2_works w JOIN content_v2_versions v
@@ -219,6 +255,9 @@ def catalogue(path, access, context, *, limit=100):
                 )
                 status = "writing"
                 break
+            excerpt, char_count, chapter_count = _summarize_manuscript(
+                row["head_manuscript"]
+            )
             result.append(
                 {
                     "work_id": row["work_id"],
@@ -235,6 +274,9 @@ def catalogue(path, access, context, *, limit=100):
                     "candidate_append_only": candidate_append_only,
                     "needs_writing": status == "writing" and not candidate_finished,
                     "target_chars": origin.get("legacy_target_chars"),
+                    "excerpt": excerpt,
+                    "char_count": char_count,
+                    "chapter_count": chapter_count,
                 }
             )
     return result
