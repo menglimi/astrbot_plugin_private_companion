@@ -8,6 +8,7 @@ and scrubs expired or revoked state automatically.
 from __future__ import annotations
 import asyncio
 import base64
+from collections import OrderedDict
 import contextvars
 import functools
 import hashlib
@@ -63,6 +64,136 @@ MOBILE_MAX_BODY_BYTES = 256 * 1024
 MOBILE_MOMENT_MAX_BODY_BYTES = 10 * 1024 * 1024
 MOBILE_EXTENSION_MAX_BODY_BYTES = 10 * 1024 * 1024
 MOBILE_EXT_COOKIE_DEFAULT_TTL_SECONDS = 86400
+MOBILE_LOCATION_FRESH_TTL_DEFAULT = 1800
+MOBILE_LOCATION_GRACE_TTL_DEFAULT = 14400
+MOBILE_MOMENT_DEDUP_TTL_SECONDS = 600.0
+MOBILE_MOMENT_DEDUP_MAX_ENTRIES = 256
+_SLOW_TELEMETRY_MEASUREMENT_TYPES = frozenset({
+    'resting_heart_rate',
+    'resting_hr',
+    'hrv',
+    'hrv_sdnn_ms',
+    'sleep_duration',
+    'steps',
+    'daily_steps',
+    'active_energy_kcal',
+    'blood_pressure_systolic',
+    'blood_pressure_diastolic',
+    'weight',
+    'body_weight',
+})
+_STAY_MODES = frozenset({'at_home', 'local_out', 'traveling_away'})
+
+
+def _haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    r_km = 6371.0
+    phi1, phi2 = math.radians(lat1), math.radians(lat2)
+    dphi = math.radians(lat2 - lat1)
+    dlambda = math.radians(lon2 - lon1)
+    a = math.sin(dphi / 2.0) ** 2 + math.cos(phi1) * math.cos(phi2) * math.sin(dlambda / 2.0) ** 2
+    return 2.0 * r_km * math.atan2(math.sqrt(a), math.sqrt(max(0.0, 1.0 - a)))
+
+
+def _normalize_city_name(value: Any) -> str:
+    cleaned = _clean(value, 48)
+    if not cleaned:
+        return ''
+    for suffix in ('特别行政区', '自治区', '市'):
+        if cleaned.endswith(suffix) and len(cleaned) > len(suffix):
+            return cleaned[:-len(suffix)]
+    return cleaned
+
+
+def _normalize_home_base(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    city = _clean(raw.get('city') or raw.get('home_city') or raw.get('name'), 48)
+    label = _clean(raw.get('label') or raw.get('display_label'), 80)
+    raw_lat = raw.get('latitude') if raw.get('latitude') is not None else raw.get('lat')
+    raw_lon = raw.get('longitude') if raw.get('longitude') is not None else raw.get('lng')
+    lat = _number(raw_lat, float('nan')) if raw_lat is not None and not isinstance(raw_lat, bool) else float('nan')
+    lon = _number(raw_lon, float('nan')) if raw_lon is not None and not isinstance(raw_lon, bool) else float('nan')
+    has_coords = math.isfinite(lat) and math.isfinite(lon) and (-90.0 <= lat <= 90.0) and (-180.0 <= lon <= 180.0)
+    if not city and not label and not has_coords:
+        return None
+    out: dict[str, Any] = {}
+    if city:
+        out['city'] = city
+    if label:
+        out['label'] = label
+    if has_coords:
+        out['latitude'] = round(lat, 6)
+        out['longitude'] = round(lon, 6)
+    return out
+
+
+def _wifi_anchor_state(wifi_anchor: Any) -> tuple[bool, str]:
+    """Return ``(is_anchored, kind)`` for dict, string, or bool ``wifi_anchor`` payloads."""
+    if isinstance(wifi_anchor, bool):
+        return (wifi_anchor, 'saved' if wifi_anchor else '')
+    if isinstance(wifi_anchor, str):
+        kind = _clean(wifi_anchor, 24).lower()
+        if not kind or kind in ('none', 'off', 'false', 'unknown', 'unanchored', 'other'):
+            return (False, '')
+        return (True, kind)
+    if isinstance(wifi_anchor, dict):
+        kind = _clean(
+            wifi_anchor.get('kind') or wifi_anchor.get('anchor_type') or wifi_anchor.get('type'),
+            24,
+        ).lower()
+        if wifi_anchor.get('at_home') is True:
+            return (True, 'home')
+        if wifi_anchor.get('at_work') is True:
+            return (True, 'work')
+        anchored_raw = wifi_anchor.get('anchored')
+        if isinstance(anchored_raw, bool):
+            return (anchored_raw, kind if anchored_raw else '')
+        if kind and kind not in ('none', 'off', 'false', 'unknown', 'unanchored', 'other'):
+            return (True, kind)
+    return (False, '')
+
+
+def _derive_stay_context(
+    item: dict[str, Any],
+    *,
+    home_base: dict[str, Any] | None = None,
+    wifi_anchor: Any = None,
+) -> tuple[str, float | None]:
+    """Derive ``stay_mode`` (at_home | local_out | traveling_away) and home distance purely via geometry/anchor."""
+    place = item.get('place') if isinstance(item.get('place'), dict) else {}
+    amap = item.get('amap') if isinstance(item.get('amap'), dict) else {}
+    explicit_mode = _clean(item.get('stay_mode'), 24).lower()
+    wifi_anchored, wifi_kind = _wifi_anchor_state(wifi_anchor)
+    anchor_home = wifi_anchored and wifi_kind == 'home'
+    place_home = place.get('matched') is True and _clean(place.get('kind'), 24).lower() == 'home'
+
+    distance_km: float | None = None
+    if isinstance(home_base, dict) and home_base.get('latitude') is not None and home_base.get('longitude') is not None:
+        lat = _number(item.get('latitude'), float('nan'))
+        lon = _number(item.get('longitude'), float('nan'))
+        h_lat = _number(home_base.get('latitude'), float('nan'))
+        h_lon = _number(home_base.get('longitude'), float('nan'))
+        if all(math.isfinite(v) for v in (lat, lon, h_lat, h_lon)):
+            distance_km = round(_haversine_km(lat, lon, h_lat, h_lon), 1)
+
+    if anchor_home or place_home:
+        return 'at_home', distance_km
+    if explicit_mode in _STAY_MODES:
+        return explicit_mode, distance_km
+
+    home_city_norm = _normalize_city_name(home_base.get('city') if isinstance(home_base, dict) else '')
+    current_city_norm = _normalize_city_name(amap.get('city') or amap.get('province') or item.get('city'))
+    if distance_km is not None:
+        if distance_km < 5.0:
+            return 'at_home', distance_km
+        if distance_km >= 50.0 and (not home_city_norm or not current_city_norm or home_city_norm != current_city_norm):
+            return 'traveling_away', distance_km
+        return 'local_out', distance_km
+    if home_city_norm and current_city_norm:
+        if home_city_norm != current_city_norm:
+            return 'traveling_away', None
+        return 'local_out', None
+    return '', None
 MOBILE_STATUS_DISCOVERY_TIMEOUT_SECONDS = 4.0
 MOBILE_GAME_CREATE_TIMEOUT_SECONDS = 60.0
 MOBILE_AMAP_NOTIFY_WAIT_SECONDS = 5.0
@@ -536,7 +667,54 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         return next(iter(candidates)) if len(candidates) == 1 else ''
 
     def _mobile_location_ttl(self) -> int:
-        return max(60, min(24 * 60 * 60, self._cfg_int('mobile.location_ttl_seconds', 900, 60, 24 * 60 * 60)))
+        return max(
+            60,
+            min(24 * 60 * 60, self._cfg_int('mobile.location_ttl_seconds', MOBILE_LOCATION_FRESH_TTL_DEFAULT, 60, 24 * 60 * 60)),
+        )
+
+    def _mobile_location_grace_ttl(self) -> int:
+        fresh = self._mobile_location_ttl()
+        cfg_int = getattr(self, '_cfg_int', None)
+        if not callable(cfg_int):
+            return max(fresh, MOBILE_LOCATION_GRACE_TTL_DEFAULT)
+        cfg = getattr(self, '_cfg', None)
+        if callable(cfg):
+            has_primary = cfg('mobile.location_grace_ttl_seconds', None) is not None
+            has_legacy = cfg('mobile.location_heartbeat_grace_seconds', None) is not None
+        elif isinstance(cfg, dict):
+            has_primary = cfg.get('mobile.location_grace_ttl_seconds') is not None
+            has_legacy = cfg.get('mobile.location_heartbeat_grace_seconds') is not None
+        else:
+            has_primary, has_legacy = True, False
+        if has_primary:
+            grace = cfg_int('mobile.location_grace_ttl_seconds', MOBILE_LOCATION_GRACE_TTL_DEFAULT, 60, 24 * 60 * 60)
+        elif has_legacy:
+            grace = cfg_int('mobile.location_heartbeat_grace_seconds', MOBILE_LOCATION_GRACE_TTL_DEFAULT, 60, 24 * 60 * 60)
+        else:
+            grace = MOBILE_LOCATION_GRACE_TTL_DEFAULT
+        return max(fresh, grace)
+
+    def _mobile_home_base_for(self, user_id: str) -> dict[str, Any] | None:
+        uid = _clean(user_id, 120)
+        if not uid:
+            return None
+        home_bases = getattr(self, '_mobile_home_bases', None)
+        if isinstance(home_bases, dict):
+            stored = home_bases.get(uid)
+            if isinstance(stored, dict):
+                return dict(stored)
+        return None
+
+    def _mobile_set_home_base(self, user_id: str, home_base: dict[str, Any]) -> None:
+        uid = _clean(user_id, 120)
+        normalized = _normalize_home_base(home_base)
+        if not uid or normalized is None:
+            return
+        home_bases = getattr(self, '_mobile_home_bases', None)
+        if not isinstance(home_bases, dict):
+            home_bases = {}
+            self._mobile_home_bases = home_bases
+        home_bases[uid] = normalized
 
     def _mobile_amap_api_key(self) -> str:
         return self._cfg_str('mobile.amap_api_key', '')
@@ -643,13 +821,14 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             ('travel_mode', 32),
             ('motion_state', 32),
             ('geofence_event', 32),
+            ('stay_mode', 24),
             ('destination', 80),
             ('dest_city', 80),
             ('eta_source', 40),
         ):
             val = _clean(payload.get(flat_key), limit)
             if val:
-                out[flat_key] = val.lower() if flat_key in ('travel_phase', 'travel_mode', 'motion_state', 'geofence_event', 'eta_source') else val
+                out[flat_key] = val.lower() if flat_key in ('travel_phase', 'travel_mode', 'motion_state', 'geofence_event', 'stay_mode', 'eta_source') else val
         raw_eta_at = payload.get('eta_at')
         if isinstance(raw_eta_at, str) and _clean(raw_eta_at, 64):
             out['eta_at'] = _clean(raw_eta_at, 64)
@@ -1214,7 +1393,7 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
                 'snapshot_context_key': _clean(rt_item.get('snapshot_context_key'), 160),
             }
 
-        location_ttl = self._mobile_location_ttl()
+        location_grace_ttl = self._mobile_location_grace_ttl()
         locations_out: dict[str, dict[str, Any]] = {}
         all_locations: dict[str, Any] = {}
         all_locations.update(getattr(self, '_mobile_pending_locations', {}))
@@ -1224,7 +1403,7 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             if not uid or not isinstance(loc, dict):
                 continue
             received_at = _number(loc.get('received_at') or loc.get('captured_at'))
-            if not received_at or now - received_at > location_ttl:
+            if not received_at or now - received_at > location_grace_ttl:
                 continue
             source_ref = _clean(loc.get('_source_session_ref'), 120)
             if not source_ref:
@@ -1252,10 +1431,13 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             }
             if isinstance(loc.get('amap'), dict):
                 entry['amap'] = dict(loc['amap'])
-            for flat_key in ('motion_state', 'geofence_event', 'travel_phase', 'travel_mode'):
+            for flat_key in ('motion_state', 'geofence_event', 'travel_phase', 'travel_mode', 'stay_mode'):
                 val = _clean(loc.get(flat_key), 32).lower()
                 if val:
                     entry[flat_key] = val
+            hb = _normalize_home_base(loc.get('home_base')) or self._mobile_home_base_for(uid)
+            if hb:
+                entry['home_base'] = hb
             report_travel = self._copy_mobile_report_travel(loc)
             if report_travel:
                 entry['report_travel_payload'] = report_travel
@@ -1536,7 +1718,7 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
                 if callable(restore_fn):
                     restore_fn(user_id)
 
-            location_ttl = self._mobile_location_ttl()
+            location_grace_ttl = self._mobile_location_grace_ttl()
             for raw_uid, entry in raw_locations.items():
                 user_id = _clean(raw_uid, 120)
                 if not user_id or user_id in self._mobile_locations or not isinstance(entry, dict):
@@ -1547,7 +1729,7 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
                     continue
                 received_at = _number(entry.get('received_at') or entry.get('captured_at'))
                 captured_at = _number(entry.get('captured_at'), received_at)
-                if not received_at or now - received_at > location_ttl:
+                if not received_at or now - received_at > location_grace_ttl:
                     continue
                 source_ref = _clean(entry.get('_source_session_ref'), 120)
                 matching_sessions = [
@@ -1582,10 +1764,14 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
                 }
                 if isinstance(entry.get('amap'), dict):
                     loc_item['amap'] = dict(entry['amap'])
-                for flat_key in ('motion_state', 'geofence_event', 'travel_phase', 'travel_mode'):
+                for flat_key in ('motion_state', 'geofence_event', 'travel_phase', 'travel_mode', 'stay_mode'):
                     val = _clean(entry.get(flat_key), 32).lower()
                     if val:
                         loc_item[flat_key] = val
+                restored_hb = _normalize_home_base(entry.get('home_base'))
+                if restored_hb:
+                    loc_item['home_base'] = restored_hb
+                    self._mobile_set_home_base(user_id, restored_hb)
                 restored_travel = self._extract_mobile_report_travel_payload(entry.get('report_travel_payload'))
                 if restored_travel:
                     loc_item['_report_travel_payload'] = restored_travel
@@ -1630,7 +1816,11 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             ]
             for key in expired_qr:
                 self._mobile_qr_codes.pop(key, None)
-            stale_locations = [user_id for user_id, item in self._mobile_locations.items() if not isinstance(item, dict) or now - _number(item.get('received_at') or item.get('captured_at')) > self._mobile_location_ttl()]
+            location_grace_ttl = self._mobile_location_grace_ttl()
+            stale_locations = [
+                user_id for user_id, item in self._mobile_locations.items()
+                if not isinstance(item, dict) or now - _number(item.get('received_at') or item.get('captured_at')) > location_grace_ttl
+            ]
             for user_id in stale_locations:
                 self._mobile_locations.pop(user_id, None)
                 self._mobile_snapshot_owner.invalidate(user_id, ('location',))
@@ -1770,17 +1960,36 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
 
     def _mobile_location_snapshot(self, user_id: str, *, prompt_safe: bool=False, precise_location: bool = False) -> dict[str, Any]:
         self._mobile_cleanup_sessions()
+        uid = _clean(user_id, 120)
         with self._mobile_state_lock:
-            stored = self._mobile_locations.get(_clean(user_id, 120))
+            stored = self._mobile_locations.get(uid)
             item = dict(stored) if isinstance(stored, dict) else None
+            stored_dev = self._mobile_device_status.get(uid) if isinstance(self._mobile_device_status.get(uid), dict) else {}
+            report_travel = item.get('_report_travel_payload') if isinstance(item, dict) and isinstance(item.get('_report_travel_payload'), dict) else {}
+            wifi_anchor = (
+                item.get('wifi_anchor')
+                if isinstance(item, dict) and item.get('wifi_anchor') is not None
+                else (
+                    report_travel.get('wifi_anchor')
+                    if report_travel.get('wifi_anchor') is not None
+                    else (stored_dev.get('wifi_anchor') if isinstance(stored_dev, dict) else None)
+                )
+            )
+            home_base = _normalize_home_base(item.get('home_base')) if isinstance(item, dict) else None
+            if home_base is None:
+                home_base = self._mobile_home_base_for(uid)
         if not isinstance(item, dict):
             return {'available': False, 'reason': 'no_recent_location'}
         captured_at = _number(item.get('captured_at'))
         received_at = _number(item.get('received_at') or captured_at)
-        age = max(0, int(time.time() - captured_at)) if captured_at else 0
-        retention_age = max(0, int(time.time() - received_at)) if received_at else 0
-        if not captured_at or not received_at or retention_age > self._mobile_location_ttl():
+        now_ts = time.time()
+        age = max(0, int(now_ts - captured_at)) if captured_at else 0
+        retention_age = max(0, int(now_ts - received_at)) if received_at else 0
+        fresh_ttl = self._mobile_location_ttl()
+        grace_ttl = self._mobile_location_grace_ttl()
+        if not captured_at or not received_at or retention_age > grace_ttl:
             return {'available': False, 'reason': 'location_expired', 'age_seconds': age}
+        in_grace = retention_age > fresh_ttl
         place = item.get('place') if isinstance(item.get('place'), dict) else {}
         prompt_place = {'matched': bool(place.get('matched')), 'name': _clean(place.get('name'), 40), 'kind': _clean(place.get('kind'), 24), 'distance_m': round(max(0.0, _number(place.get('distance_m'))), 0), 'radius_m': round(max(0.0, _number(place.get('radius_m'))), 0)}
         confidence = _clean(place.get('confidence'), 32)
@@ -1828,6 +2037,10 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         stay_seconds = max(0, int(time.time() - arrived_at)) if arrived_at else 0
         use_exact = (not prompt_safe) or precise_location
         coord_digits = 6 if use_exact else 3
+        wifi_anchored, _wifi_kind = _wifi_anchor_state(wifi_anchor)
+        stay_mode, distance_from_home_km = _derive_stay_context(
+            item, home_base=home_base, wifi_anchor=wifi_anchor,
+        )
         snapshot = {
             'available': True,
             'latitude': round(_number(item.get('latitude')), coord_digits),
@@ -1844,11 +2057,29 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             'arrived_at': arrived_at,
             'stay_seconds': stay_seconds,
             'age_seconds': age,
+            'stale': in_grace,
+            'freshness': 'grace' if in_grace else 'fresh',
+            'fresh_ttl_seconds': fresh_ttl,
+            'grace_ttl_seconds': grace_ttl,
+            'grace_remaining_seconds': max(0, grace_ttl - retention_age),
             'source': 'android_foreground_location',
         }
+        if stay_mode:
+            snapshot['stay_mode'] = stay_mode
+        if distance_from_home_km is not None:
+            snapshot['distance_from_home_km'] = distance_from_home_km
+        if home_base:
+            if prompt_safe:
+                if home_base.get('city'):
+                    snapshot['home_city'] = home_base['city']
+            else:
+                snapshot['home_base'] = dict(home_base)
+                if home_base.get('city'):
+                    snapshot['home_city'] = home_base['city']
         if precise_location and isinstance(item.get('trajectory'), list) and item['trajectory']:
             snapshot['trajectory'] = list(item['trajectory'])[-8:]
         if not prompt_safe:
+            snapshot['wifi_anchored'] = wifi_anchored
             for extra_key in ('motion_state', 'geofence_event', 'travel_phase', 'travel_mode', 'coord_system', 'provider', 'baro_hpa', 'airplane_mode'):
                 if item.get(extra_key) not in (None, ''):
                     snapshot[extra_key] = item[extra_key]
@@ -1933,6 +2164,7 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
                 'telemetry_short_lived': True,
                 'telemetry_prompt_safe_projection': True,
                 'expires_after_seconds': self._mobile_location_ttl(),
+                'grace_expires_after_seconds': self._mobile_location_grace_ttl(),
                 'telemetry_expires_after_seconds': self._mobile_telemetry_ttl(),
                 'activity_expires_after_seconds': self._mobile_activity_ttl(),
             },
@@ -2150,7 +2382,12 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             value = _number(raw.get('value'), float('nan'))
             unit = _clean(raw.get('unit'), 16)
             sample_at = _number(raw.get('captured_at'), captured_at)
-            if not name or not math.isfinite(value) or (not unit) or (not sample_at) or (sample_at - now > 10 * 60) or (now - sample_at > self._mobile_telemetry_ttl()):
+            sample_max_age = (
+                max(self._mobile_telemetry_ttl(), 7 * 24 * 60 * 60)
+                if name in _SLOW_TELEMETRY_MEASUREMENT_TYPES
+                else self._mobile_telemetry_ttl()
+            )
+            if not name or not math.isfinite(value) or (not unit) or (not sample_at) or (sample_at - now > 10 * 60) or (now - sample_at > sample_max_age):
                 continue
             measurements.append({'type': name, 'value': round(value, 3), 'unit': unit, 'captured_at': sample_at, 'label': _telemetry_label(raw.get('label'))})
         measurements.sort(key=lambda entry: entry['type'])
@@ -2158,7 +2395,7 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         activity_state = _clean(activity.get('state'), 24).lower()
         activity_duration = _number(activity.get('duration_minutes'), 0.0)
         summary_parts: list[str] = []
-        labels = {'heart_rate': '心率', 'steps': '步数', 'sleep_duration': '睡眠时长', 'active_calories': '活动消耗', 'body_temperature': '体温', 'oxygen_saturation': '血氧', 'weight': '体重', 'exercise_minutes': '运动时长'}
+        labels = {'heart_rate': '心率', 'resting_heart_rate': '静息心率', 'resting_hr': '静息心率', 'steps': '步数', 'sleep_duration': '睡眠时长', 'active_calories': '活动消耗', 'body_temperature': '体温', 'oxygen_saturation': '血氧', 'weight': '体重', 'exercise_minutes': '运动时长'}
         for entry in measurements[:MOBILE_TELEMETRY_MAX_MEASUREMENTS]:
             label = entry.get('label') or labels.get(entry['type'], entry['type'])
             summary_parts.append(f"{label} {entry['value']} {entry['unit']}")
@@ -2645,6 +2882,38 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
                 except OSError:
                     pass
 
+    def _mobile_moment_dedup_lookup(self, user_id: str, idempotency_key: str, *, now: float) -> dict[str, Any] | None:
+        if not user_id or not idempotency_key:
+            return None
+        with self._mobile_state_lock:
+            cache = getattr(self, '_mobile_moment_dedup', None)
+            if not isinstance(cache, OrderedDict):
+                return None
+            expired_keys = [
+                key for key, (ts, _data) in cache.items()
+                if now - ts > MOBILE_MOMENT_DEDUP_TTL_SECONDS
+            ]
+            for key in expired_keys:
+                cache.pop(key, None)
+            entry = cache.get((user_id, idempotency_key))
+            if entry is None:
+                return None
+            cache.move_to_end((user_id, idempotency_key))
+            return dict(entry[1])
+
+    def _mobile_moment_dedup_store(self, user_id: str, idempotency_key: str, data: dict[str, Any], *, now: float) -> None:
+        if not user_id or not idempotency_key:
+            return
+        with self._mobile_state_lock:
+            cache = getattr(self, '_mobile_moment_dedup', None)
+            if not isinstance(cache, OrderedDict):
+                cache = OrderedDict()
+                self._mobile_moment_dedup = cache
+            cache[(user_id, idempotency_key)] = (now, dict(data))
+            cache.move_to_end((user_id, idempotency_key))
+            while len(cache) > MOBILE_MOMENT_DEDUP_MAX_ENTRIES:
+                cache.popitem(last=False)
+
     async def mobile_moment(self) -> tuple[dict[str, Any], int]:
         """Accept a mobile moment payload, label voice/photo accurately, and fan out to subscribers."""
         auth = self._mobile_authorize()
@@ -2653,6 +2922,12 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         payload = await self._mobile_request_payload()
         user_id = _clean(auth.get('user_id'), 120)
         raw_payload = dict(payload) if isinstance(payload, dict) else {}
+        received_at = time.time()
+        idempotency_key = _clean(raw_payload.get('idempotency_key'), 128)
+        if idempotency_key:
+            cached = self._mobile_moment_dedup_lookup(user_id, idempotency_key, now=received_at)
+            if cached is not None:
+                return ({'ok': True, 'data': {**cached, 'deduplicated': True}}, 200)
         media_kind, media_b64, media_mime = self._classify_mobile_moment_media(raw_payload)
         caption = _clean(raw_payload.get('caption') or raw_payload.get('text'), 1000)
         transcript = _clean(
@@ -2670,11 +2945,20 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             summary_parts.append(media_label)
         if media_kind == 'voice' and transcript:
             summary_parts.append(f'转写：{transcript}')
-        duration_sec = _number(raw_payload.get('duration_seconds'))
+        duration_sec: float | None = None
+        for duration_key in ('duration_seconds', 'audio_duration_sec'):
+            raw_dur = raw_payload.get(duration_key)
+            if raw_dur is not None and not isinstance(raw_dur, bool):
+                parsed_dur = _number(raw_dur, float('nan'))
+                if math.isfinite(parsed_dur) and parsed_dur > 0:
+                    duration_sec = round(parsed_dur, 1)
+                    break
         if duration_sec is None:
-            dur_ms = _number(raw_payload.get('duration_ms'))
-            if dur_ms is not None and dur_ms > 0:
-                duration_sec = round(dur_ms / 1000.0, 1)
+            raw_ms = raw_payload.get('duration_ms')
+            if raw_ms is not None and not isinstance(raw_ms, bool):
+                dur_ms = _number(raw_ms, float('nan'))
+                if math.isfinite(dur_ms) and dur_ms > 0:
+                    duration_sec = round(dur_ms / 1000.0, 1)
         if media_kind == 'voice' and duration_sec is not None and duration_sec > 0:
             summary_parts.append(f'{int(round(duration_sec))}秒')
         loc = raw_payload.get('location')
@@ -2691,19 +2975,28 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             if summary_parts
             else f'[手机此刻动态/{kind_tag}]'
         )
+        moment_id = _clean(raw_payload.get('moment_id'), 80) or f'mom_{uuid4().hex[:16]}'
+        wants_deliver_to_chat = raw_payload.get('deliver_to_chat') is True
 
         bus = self._mobile_extension_bus()
         emitted: dict[str, Any] = {'results': [], 'merged': {}}
         if bus is not None and bus.events.has_subscribers('moment.created'):
             event_payload: dict[str, Any] = {
                 **raw_payload,
+                'moment_id': moment_id,
                 'user_id': user_id,
                 'media_kind': media_kind,
                 'media_label': media_label,
                 'summary_text': summary_text,
+                'deliver_to_chat': wants_deliver_to_chat,
                 'payload': raw_payload,
-                'created_at': time.time(),
+                'created_at': received_at,
+                'received_at': received_at,
             }
+            if idempotency_key:
+                event_payload['idempotency_key'] = idempotency_key
+            if duration_sec is not None:
+                event_payload['duration_seconds'] = duration_sec
             if transcript:
                 event_payload['transcript'] = transcript
             if caption:
@@ -2720,36 +3013,47 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             emitted = await bus.emit_event('moment.created', event_payload)
 
         delivered_to_chat = False
-        if raw_payload.get('deliver_to_chat') is True:
+        if wants_deliver_to_chat:
             try:
                 api = self.v2_host_api() if callable(getattr(self, 'v2_host_api', None)) else None
                 rec_fn = getattr(api, 'record_reality_touch_output', None) if api is not None else None
                 if callable(rec_fn):
-                    rec = rec_fn(user_id, summary_text, source='mobile_moment', delivered_at=time.time())
+                    rec = rec_fn(user_id, summary_text, source='mobile_moment', delivered_at=received_at)
                     if inspect.isawaitable(rec):
                         rec = await rec
                     if isinstance(rec, dict) and (rec.get('recorded') is True or rec.get('ok') is True):
                         delivered_to_chat = True
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning('[RealityCompanion] 手机此刻动态回写对话失败: %s', _clean(exc, 160))
 
         merged = emitted.get('merged') if isinstance(emitted.get('merged'), dict) else {}
         results = emitted.get('results') if isinstance(emitted.get('results'), list) else []
         pinned = bool(merged.get('pinned') or merged.get('pinned_to_map'))
         pin_id = str(merged.get('pin_id') or merged.get('map_pin_id') or '')
+        final_moment_id = _clean(merged.get('moment_id'), 80) or moment_id
+        moment_kind = _clean(raw_payload.get('kind'), 32).lower() or (media_kind if media_kind != 'none' else 'text')
         data: dict[str, Any] = {
             **merged,
+            'moment_id': final_moment_id,
+            'received_at': received_at,
+            'deduplicated': False,
+            'kind': moment_kind,
             'media_kind': media_kind,
             'media_label': media_label,
             'transcript': transcript,
             'summary_text': summary_text,
-            'delivered_to_chat': delivered_to_chat,
+            'delivered_to_chat': bool(delivered_to_chat or merged.get('delivered_to_chat')),
             'pinned': pinned,
             'pin_id': pin_id,
             'pinned_to_map': pinned,
             'map_pin_id': pin_id,
             'extension_results': results,
         }
+        if duration_sec is not None:
+            data['duration_seconds'] = duration_sec
+        if idempotency_key:
+            data['idempotency_key'] = idempotency_key
+            self._mobile_moment_dedup_store(user_id, idempotency_key, data, now=received_at)
         return ({'ok': True, 'data': data}, 200)
     async def mobile_snapshot(self) -> tuple[dict[str, Any], int]:
         if not self._mobile_authorize():
@@ -3855,12 +4159,16 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             ('geofence_event', 32),
             ('travel_phase', 32),
             ('travel_mode', 32),
+            ('stay_mode', 24),
             ('coord_system', 24),
             ('provider', 32),
         ):
             val = _clean(payload.get(flat_key), limit).lower()
             if val:
                 item[flat_key] = val
+        explicit_home_base = _normalize_home_base(payload.get('home_base'))
+        if explicit_home_base is not None:
+            item['home_base'] = explicit_home_base
         if payload.get('baro_hpa') is not None:
             baro = _number(payload.get('baro_hpa'), float('nan'))
             if math.isfinite(baro) and 300.0 <= baro <= 1200.0:
@@ -3875,10 +4183,19 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             if not auth:
                 return self._mobile_json_error('未授权的移动端请求', 401)
             previous = self._mobile_locations.get(user_id)
+            if explicit_home_base is not None:
+                self._mobile_set_home_base(user_id, explicit_home_base)
+            else:
+                preserved_home = (
+                    _normalize_home_base(previous.get('home_base'))
+                    if isinstance(previous, dict) else None
+                ) or self._mobile_home_base_for(user_id)
+                if preserved_home is not None:
+                    item['home_base'] = preserved_home
             arrived_at = captured_at
             if isinstance(previous, dict):
                 prev_received = _number(previous.get('received_at') or previous.get('captured_at'))
-                if prev_received and now - prev_received <= self._mobile_location_ttl():
+                if prev_received and now - prev_received <= self._mobile_location_grace_ttl():
                     prev_place = previous.get('place') if isinstance(previous.get('place'), dict) else {}
                     same_geofence = (
                         bool(place.get('matched')) and bool(prev_place.get('matched'))
@@ -4123,7 +4440,12 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
                 continue
             if len(normalized) >= MOBILE_TELEMETRY_MAX_TYPES and name not in normalized:
                 continue
-            sample_time = self._normalize_telemetry_timestamp(raw.get('captured_at'), captured_at, now)
+            measurement_max_age = (
+                7 * 24 * 60 * 60 if name in _SLOW_TELEMETRY_MEASUREMENT_TYPES else 10 * 60
+            )
+            sample_time = self._normalize_telemetry_timestamp(
+                raw.get('captured_at'), captured_at, now, max_age=measurement_max_age
+            )
             if not sample_time:
                 continue
             previous = normalized.get(name)
@@ -4343,8 +4665,9 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             item['received_at'] = now
             rv1 = item.get('_rv1')
             if isinstance(rv1, dict):
-                expires_at = _number(origin.get('expires_at'), now + self._mobile_location_ttl())
-                rv1['retain_until'] = min(now + self._mobile_location_ttl(), expires_at)
+                grace_ttl = self._mobile_location_grace_ttl()
+                expires_at = _number(origin.get('expires_at'), now + grace_ttl)
+                rv1['retain_until'] = min(now + grace_ttl, expires_at)
             report_travel = self._copy_mobile_report_travel(item)
         await self._mobile_save_persisted_state_async()
         snapshot = self._mobile_location_snapshot(user_id)
@@ -4371,7 +4694,7 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
                 loc_item = self._mobile_locations.get(uid)
                 if isinstance(loc_item, dict):
                     rec_at = _number(loc_item.get('received_at') or loc_item.get('captured_at'))
-                    if rec_at and (time.time() - rec_at) <= self._mobile_location_ttl():
+                    if rec_at and (time.time() - rec_at) <= self._mobile_location_grace_ttl():
                         loc_received_at = rec_at
                         fallback_travel = self._copy_mobile_report_travel(loc_item)
                         if fallback_travel:

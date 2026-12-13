@@ -773,6 +773,11 @@ class UnifiedCompanionExtensionAPI:
         ev = str(event_type or "").strip().lower()
         if not ns or not ev or not isinstance(data, dict):
             return 0
+        prefix = f"ext.{ns}."
+        if ev.startswith(prefix):
+            ev = ev[len(prefix):].strip()
+        if not ev:
+            return 0
         if not self._extension_bus.has_active_namespace(ns):
             return 0
         native_ext = getattr(self.controller, "native_extensions", None)
