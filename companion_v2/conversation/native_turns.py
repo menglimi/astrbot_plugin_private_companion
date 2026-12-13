@@ -36,7 +36,8 @@ from .reset import source_current
 TABLE = "conversation_native_turns"
 TERMINAL_TURN_STATES = ("completed", "failed", "absorbed")
 VALID_TURN_STATES = ("prepared", "running", "completed", "failed", "absorbed")
-_INFLIGHT_TTL_SECONDS = 600.0
+_INFLIGHT_TTL_SECONDS = 240.0
+_PREPARED_TURN_TTL_SECONDS = 90.0
 _INFLIGHT_LOCK = threading.Lock()
 
 
@@ -470,7 +471,7 @@ def latest_role_contexts(runtime, *, kind, limit=8):
     return resolve_rows_context(runtime, rows)
 
 
-def has_open_turn(runtime, context_key, *, scope_kind=None, after=None):
+def has_open_turn(runtime, context_key, *, scope_kind=None, after=None, prepared_after=None):
     """True when an open turn for this context advanced after the given cutoff."""
     if not turns_available(runtime):
         return False
@@ -478,27 +479,38 @@ def has_open_turn(runtime, context_key, *, scope_kind=None, after=None):
     def _load():
         if scope_kind:
             row = runtime.read_one(
-                """SELECT MAX(phase_at) AS active_at FROM conversation_native_turns
+                """SELECT
+                       MAX(CASE WHEN generation_state = 'running' THEN phase_at END) AS running_at,
+                       MAX(CASE WHEN generation_state = 'prepared' THEN phase_at END) AS prepared_at
+                   FROM conversation_native_turns
                    WHERE scope_kind = ? AND context_key = ?
                      AND generation_state IN ('prepared', 'running')""",
                 (scope_kind, context_key),
             )
         else:
             row = runtime.read_one(
-                """SELECT MAX(phase_at) AS active_at FROM conversation_native_turns
-               WHERE context_key = ?
-                 AND generation_state IN ('prepared', 'running')""",
+                """SELECT
+                       MAX(CASE WHEN generation_state = 'running' THEN phase_at END) AS running_at,
+                       MAX(CASE WHEN generation_state = 'prepared' THEN phase_at END) AS prepared_at
+                   FROM conversation_native_turns
+                   WHERE context_key = ?
+                     AND generation_state IN ('prepared', 'running')""",
                 (context_key,),
             )
-        return row["active_at"] if row is not None else None
+        if row is None:
+            return (None, None)
+        return (row["running_at"], row["prepared_at"])
 
-    active_at = cached_read(
+    running_at, prepared_at = cached_read(
         runtime,
         ("native_turns.has_open_turn", scope_kind or "", context_key),
         _NATIVE_TURN_TABLES,
         _load,
     )
-    return bool(active_at and (after is None or active_at > after))
+    if running_at and (after is None or running_at > after):
+        return True
+    effective_prepared_after = prepared_after if prepared_after is not None else after
+    return bool(prepared_at and (effective_prepared_after is None or prepared_at > effective_prepared_after))
 
 
 def latest_turn_activity(runtime, context_key, *, end=None, after=None):
@@ -549,11 +561,12 @@ def latest_assistant_reply_at(runtime, context_key, *, end=None):
         return None
 
 
-def open_turn_cutoff(at):
-    return stamp(at - timedelta(seconds=_INFLIGHT_TTL_SECONDS))
+def open_turn_cutoff(at, *, state=None):
+    ttl = _PREPARED_TURN_TTL_SECONDS if state == "prepared" else _INFLIGHT_TTL_SECONDS
+    return stamp(at - timedelta(seconds=ttl))
 
 
-def has_open_turn_for_role(runtime, context, *, after=None):
+def has_open_turn_for_role(runtime, context, *, after=None, prepared_after=None):
     """True when ANY private or group native turn for this role is still prepared or running.
 
     Scans only open rows via ``conversation_native_open_turn_idx`` (typically 0-3 rows)
@@ -566,46 +579,107 @@ def has_open_turn_for_role(runtime, context, *, after=None):
 
     def _load():
         rows = runtime.read_all(
-            """SELECT context_json, role_binding_key, phase_at
+            """SELECT context_json, role_binding_key, generation_state, phase_at
                FROM conversation_native_turns
                WHERE generation_state IN ('prepared', 'running')""",
             (),
         )
-        latest_active = None
+        latest_running = None
+        latest_prepared = None
         for row in rows:
             candidate = _role_owner_from_json(row["role_binding_key"])
             if candidate is None:
                 candidate = _role_owner_from_json(resolve_context_json(runtime, row["context_json"]))
             if candidate == owner_key:
-                phase_at = row["phase_at"]
-                if latest_active is None or (phase_at and phase_at > latest_active):
-                    latest_active = phase_at or ""
-        return latest_active
+                phase_at = row["phase_at"] or ""
+                if row["generation_state"] == "prepared":
+                    if latest_prepared is None or phase_at > latest_prepared:
+                        latest_prepared = phase_at
+                else:
+                    if latest_running is None or phase_at > latest_running:
+                        latest_running = phase_at
+        return (latest_running, latest_prepared)
 
-    active_at = cached_read(
+    running_at, prepared_at = cached_read(
         runtime,
         ("native_turns.has_open_turn_for_role", owner_key),
         _NATIVE_SCOPE_TABLES,
         _load,
     )
-    if active_at is None:
-        return False
-    return bool(after is None or (active_at and active_at > after))
+    if running_at is not None and (after is None or (running_at and running_at > after)):
+        return True
+    effective_prepared_after = prepared_after if prepared_after is not None else after
+    return bool(prepared_at is not None
+                and (effective_prepared_after is None or (prepared_at and prepared_at > effective_prepared_after)))
+
+
+def _reconcile_inflight_turns(runtime, context_key):
+    """Drop in-memory inflight entries whose persisted native turn already reached a terminal phase."""
+    if runtime is None or not context_key or not turns_available(runtime):
+        return
+    with _INFLIGHT_LOCK:
+        mapping = getattr(runtime, "_native_inflight_turns", None)
+        turn_ids = tuple((mapping.get(context_key) or {}).keys()) if mapping else ()
+    if not turn_ids:
+        return
+    marks = ",".join("?" for _ in turn_ids)
+    rows = runtime.read_all(
+        f"SELECT turn_id, generation_state FROM conversation_native_turns WHERE turn_id IN ({marks})",
+        turn_ids,
+    )
+    for row in rows:
+        if row["generation_state"] in TERMINAL_TURN_STATES:
+            end_inflight_turn(runtime, context_key, row["turn_id"])
+
+
+def _reconcile_inflight_role_turns(runtime, context):
+    """Drop role-wide in-memory inflight entries whose persisted turn already reached a terminal phase."""
+    owner_key = _role_owner_key(context)
+    if runtime is None or owner_key is None or not turns_available(runtime):
+        return
+    with _INFLIGHT_LOCK:
+        role_map = getattr(runtime, "_native_inflight_role_turns", None)
+        pairs = tuple((role_map.get(owner_key) or {}).keys()) if role_map else ()
+    if not pairs:
+        return
+    turn_ids = tuple({turn_id for _, turn_id in pairs})
+    marks = ",".join("?" for _ in turn_ids)
+    rows = runtime.read_all(
+        f"SELECT turn_id, generation_state FROM conversation_native_turns WHERE turn_id IN ({marks})",
+        turn_ids,
+    )
+    terminal_ids = {row["turn_id"] for row in rows if row["generation_state"] in TERMINAL_TURN_STATES}
+    for ctx_key, turn_id in pairs:
+        if turn_id in terminal_ids:
+            end_inflight_turn(runtime, ctx_key, turn_id, role_owner=owner_key)
 
 
 def foreground_busy(runtime, context, *, at=None, role_wide=False):
     if has_inflight_turn(runtime, context.key):
-        return True
+        _reconcile_inflight_turns(runtime, context.key)
+        if has_inflight_turn(runtime, context.key):
+            return True
     if role_wide and has_inflight_turn_for_role(runtime, context):
-        return True
+        _reconcile_inflight_role_turns(runtime, context)
+        if has_inflight_turn_for_role(runtime, context):
+            return True
     cutoff = open_turn_cutoff(at) if at is not None else None
-    if has_open_turn(runtime, context.key, scope_kind=context.scope.kind.value, after=cutoff):
+    prepared_cutoff = open_turn_cutoff(at, state="prepared") if at is not None else None
+    if has_open_turn(
+        runtime,
+        context.key,
+        scope_kind=context.scope.kind.value,
+        after=cutoff,
+        prepared_after=prepared_cutoff,
+    ):
         return True
-    if role_wide and has_open_turn_for_role(runtime, context, after=cutoff):
+    if role_wide and has_open_turn_for_role(runtime, context, after=cutoff, prepared_after=prepared_cutoff):
         return True
     row = latest_scope(runtime, context.scope)
-    return bool(row is not None and row["generation_state"] in OPEN_TURN_STATES
-                and (cutoff is None or row["phase_at"] > cutoff))
+    if row is None or row["generation_state"] not in OPEN_TURN_STATES:
+        return False
+    row_cutoff = prepared_cutoff if row["generation_state"] == "prepared" else cutoff
+    return bool(row_cutoff is None or row["phase_at"] > row_cutoff)
 
 
 def input_event(messages, row, at):
