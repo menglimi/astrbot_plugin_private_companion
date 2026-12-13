@@ -1826,6 +1826,37 @@ class UnifiedCompanionExtensionAPI:
 
     role_activity_api_version = "companion.role_activities.v1"
 
+    @staticmethod
+    def _role_activity_sources(runtime, activity):
+        """Use persisted dispatch provenance, never descriptions or private chat text."""
+        work = activity.work
+        if work is None:
+            return "unknown", "unknown"
+        request = work.request_id
+        if work.kind == "sleep":
+            if request.startswith(("daily-sleep-", "daily-nap-")):
+                return "system", "unknown"
+            if request.startswith("life-command-"):
+                return "user", "unknown"
+        if work.kind == "reading":
+            if request.startswith("scheduled-read-"):
+                return "system", "unknown"
+            if request.startswith("life-command-"):
+                return "user", "user"
+            if request.startswith("native-tool-"):
+                import json
+                from companion_v2.conversation.external_tools import CORE_TOOL_KIND_PREFIX
+                receipt = runtime.read_one("""SELECT json_extract(value, '$.arguments_json') AS args
+                    FROM runtime_metadata WHERE key = ? AND json_extract(value, '$.origin_key') = ?
+                    AND json_extract(value, '$.action') = 'role.bookshelf.start'
+                    AND json_extract(value, '$.state') = 'succeeded'""",
+                    (CORE_TOOL_KIND_PREFIX + request, work.context_key))
+                if receipt:
+                    args = json.loads(receipt["args"])
+                    if args.get("activity_id") == activity.activity_id:
+                        return args.get("schedule_source", "unknown"), args.get("selection_source", "unknown")
+        return "unknown", "unknown"
+
     def list_role_activities(
         self, *, extension_id: str, extension_token: str = "", user_id: str = "",
         account_id: str = "", role_id: str = "", window_id: str = "", limit: int = 32,
@@ -1868,17 +1899,19 @@ class UnifiedCompanionExtensionAPI:
                             source, recipient=context.actor.subject, observed_at=at,
                             expected_content_hash=work.content_hash if work else activity.reading.content_hash,
                         )
+                        if check.failure and check.failure.code != "source_revoked":
+                            continue
                         withdrawn = not check.is_success
                     kind = work.kind if work else "reading" if activity.reading else "unknown"
-                    # The automatic night scheduler owns this request namespace.
-                    scheduled = kind == "sleep" and work.request_id.startswith("daily-sleep-")
+                    if activity.is_video_watch:
+                        kind = "video_watch"
+                    schedule, selection = self._role_activity_sources(reader.runtime, activity)
                     items.append({
                         "activity_id": activity.activity_id, "revision": activity.revision,
                         "started_at": activity.started_at.isoformat(),
                         "updated_at": activity.updated_at.isoformat(),
                         "kind": kind, "state": activity.state.value,
-                        "schedule_source": "system" if scheduled else "unknown",
-                        "selection_source": "unknown",
+                        "schedule_source": schedule, "selection_source": selection,
                         "source_id": source.source_id if source and not withdrawn else None,
                         "withdrawn": withdrawn,
                     })

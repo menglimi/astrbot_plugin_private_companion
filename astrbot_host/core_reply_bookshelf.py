@@ -20,9 +20,14 @@ LIST = ToolSpec(
 )
 START = ToolSpec(
     "role.bookshelf.start",
-    "自己想现在阅读时，用书架查到的 next_activity_id 开读下一段。成功后可说已开始，读完以书架进度为准。",
-    encode({"type": "object", "properties": {"activity_id": {"type": "string", "minLength": 1, "maxLength": 128}},
-            "required": ["activity_id"], "additionalProperties": False}),
+    "决定现在阅读时，用书架查到的 next_activity_id 开读下一段。成功后可说已开始，读完以书架进度为准。"
+    "按本轮真实约定标明谁决定现在读、谁选了这本书。自己主动决定填 role，对方明确要求填 user，"
+    "无法判断填 unknown。对方把书放上书架本身不代表要求你阅读。",
+    encode({"type": "object", "properties": {
+        "activity_id": {"type": "string", "minLength": 1, "maxLength": 128},
+        "schedule_source": {"type": "string", "enum": ["role", "user", "unknown"], "description": "谁决定现在开读。"},
+        "selection_source": {"type": "string", "enum": ["role", "user", "unknown"], "description": "谁选定这本书。"},
+    }, "required": ["activity_id"], "additionalProperties": False}),
 )
 SHELF_LIMIT = 8
 

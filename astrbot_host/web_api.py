@@ -125,7 +125,7 @@ def http_handler(handler):
                 return {"status": "error", "message": "storage_busy",
                         "reason": "the local store is busy; retry shortly",
                         "data": {"code": "storage_busy"}}
-            logger.warning("[CompanionV2] 面板接口未处理异常 handler=%s error_type=%s",
+            logger.exception("[CompanionV2] 面板接口未处理异常 handler=%s error_type=%s",
                            getattr(handler, "__name__", "unknown"), type(error).__name__)
             return {"status": "error", "message": "plugin_web_internal_error",
                     "reason": "the panel request failed", "data": {"code": "plugin_web_internal_error"}}

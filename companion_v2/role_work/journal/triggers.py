@@ -7,11 +7,14 @@ are never resumed implicitly, even when no child task was created before a crash
 import asyncio
 from dataclasses import dataclass, replace
 import json
+import logging
+import sqlite3
 from zoneinfo import ZoneInfo
 
 from companion_v2.execution.models import TaskError, TERMINAL, digest, require
 from companion_v2.foundation.outcome import Outcome
 from companion_v2.foundation.refs import OperationRef, RoleOwnerRef, VersionRef, normalize_utc
+from companion_v2.storage.codec import decode_timestamp, encode_timestamp
 from companion_v2.storage.models import OperationState
 
 from .materials import JournalMaterial, MAX_JOURNAL_MATERIALS, MaterialKind, source_origin
@@ -217,6 +220,35 @@ class JournalTriggers:
             expected_state=OperationState.ACCEPTED,
             next_state=OperationState.UNKNOWN if unknown else OperationState.COMPLETED, observed_at=self.tasks.now()))
 
+    def _recover_manual_admission(self, context, target, operation, restore_revision):
+        """Reclaim a prior host's abandoned admission only before any writing work."""
+        identifier = operation.operation.operation_id
+        with self.runtime.transaction() as connection:
+            generation = require(self.tasks.check_generation())
+            supervisor = connection.execute(
+                "SELECT started_at FROM task_supervisor WHERE singleton = 1 AND generation = ?", (generation,)
+            ).fetchone()
+            current = require(self.journal.operations.get(identifier))
+            if (current.state is not OperationState.ACCEPTED or supervisor is None
+                    or current.updated_at >= decode_timestamp(supervisor["started_at"])):
+                return current
+            head = self.journal.head(target.key)
+            if restore_revision:
+                if head.state is not JournalState.DELETED or head.revision != restore_revision:
+                    raise TaskError("journal_revision_conflict", "deleted journal changed")
+            elif head.state is not JournalState.ABSENT:
+                return current
+            children = self._tasks_for(context, identifier) + self._selection_batches(context, identifier)
+            if self._unresolved(children):
+                return current
+            if any(children):
+                # A terminal child has a durable receipt. Preserve it for explicit retry.
+                return replace(self._settle(context, current), replayed=True)
+            now = self.tasks.now()
+            connection.execute("UPDATE operations SET updated_at = ? WHERE operation_id = ?",
+                               (encode_timestamp(now), identifier))
+            return replace(current, replayed=False, updated_at=now)
+
     async def _trigger(self, context, event, target, role_instruction, *, material_ids, extra=(), retry_of, retry_id, regenerate=False):
         operation = None
         invocation = asyncio.current_task()
@@ -231,6 +263,8 @@ class JournalTriggers:
                                     restore_revision=restore_revision)
             if isinstance(operation, JournalTriggerReceipt):
                 return Outcome.success(operation)
+            if regenerate and operation.replayed and operation.state is OperationState.ACCEPTED:
+                operation = self._recover_manual_admission(context, target, operation, restore_revision)
             if operation.replayed:
                 return Outcome.success(self._receipt(context, operation, replayed=True))
             self._invocations.add(invocation)
@@ -260,8 +294,12 @@ class JournalTriggers:
                 except TaskError:
                     pass  # A replaced host cannot mutate the new host's ledger.
             raise
-        except (TaskError, ValueError) as error:
-            code = error.code if isinstance(error, TaskError) else "journal_trigger_input_invalid"
+        except (TaskError, ValueError, sqlite3.IntegrityError) as error:
+            if isinstance(error, sqlite3.IntegrityError):
+                logging.getLogger(__name__).exception("Journal trigger failed its storage integrity check")
+                code = "journal_storage_conflict"
+            else:
+                code = error.code if isinstance(error, TaskError) else "journal_trigger_input_invalid"
             if operation is not None and not isinstance(operation, JournalTriggerReceipt) and not operation.replayed:
                 try:
                     return Outcome.success(self._receipt(context, self._settle(context, operation), failure_code=code))
