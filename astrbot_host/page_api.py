@@ -40,9 +40,9 @@ PREFIX = "/astrbot_plugin_private_companion"
 DISPLAY_PREFERENCES_FILE = "dashboard_display_preferences.json"
 DISPLAY_PREFERENCES_KEYS = frozenset(("appearance", "followLight", "largeText"))
 OPTIONAL_DISPLAY_PREFERENCES_KEYS = frozenset(
-    ("liteRoom3D", "simplePrivate", "railHidden", "railOrder"))
+    ("liteRoom3D", "simplePrivate", "simplePrivateShowGroup", "railHidden", "railOrder"))
 # 可选键里布尔与布局两类，校验方式不同：布尔必须严格为 bool，布局是结构化的。
-BOOLEAN_DISPLAY_PREFERENCES_KEYS = frozenset(("liteRoom3D", "simplePrivate"))
+BOOLEAN_DISPLAY_PREFERENCES_KEYS = frozenset(("liteRoom3D", "simplePrivate", "simplePrivateShowGroup"))
 # 左栏导航的分组 id 与项 id 白名单。项 id 与前端 shell.js 的 RAIL_GROUPS 一致；
 # 这里只校验形状不校验具体取值，新增导航项时不必同步改后端。
 RAIL_GROUP_IDS = frozenset(("topic", "capability", "settings"))

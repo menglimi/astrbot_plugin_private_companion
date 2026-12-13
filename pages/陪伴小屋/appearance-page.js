@@ -106,7 +106,7 @@ window.CompanionAppearancePage = (() => {
   function blank() {
     return { ready: false, theme: "courtyard", density: "standard", radius: "standard",
              typeScale: "m", motion: "full", followLight: false, largeText: false,
-             liteRoom3D: false, simplePrivate: false, railHidden: [], railOrder: {},
+             liteRoom3D: false, simplePrivate: false, simplePrivateShowGroup: false, railHidden: [], railOrder: {},
              systemReduced: false, memoryCompanionHintDismissed: false, notice: "" };
   }
 
@@ -122,6 +122,7 @@ window.CompanionAppearancePage = (() => {
       motion: current.motion || next.motion });
     if (api && typeof api.followLight === "function") next.followLight = !!api.followLight();
     next.simplePrivate = api?.viewMode?.() === "simple_private";
+    next.simplePrivateShowGroup = api?.simplePrivateShowGroup?.() === true;
     next.largeText = !!window.CompanionDisplayPreferences?.largeText?.();
     next.liteRoom3D = !!(
       typeof window.CompanionDisplayPreferences?.liteRoom3D === "function"
@@ -215,6 +216,11 @@ window.CompanionAppearancePage = (() => {
         <span><b>精简私聊视图</b><small>收起群聊、手机和高阶设置入口。可在这里切回完整视图。</small></span>
         <button type="button" class="ap-switch${state.simplePrivate ? " on" : ""}" role="switch"
           aria-checked="${state.simplePrivate}" data-ap-simple-private aria-label="精简私聊视图"></button>
+      </div>
+      <div class="ap-switch-row">
+        <span><b>精简视图保留群聊总开关</b><small>开启精简私聊视图时，仍在左侧保留「决策（含群聊自主参与总开关）」与「群聊」入口。</small></span>
+        <button type="button" class="ap-switch${state.simplePrivateShowGroup ? " on" : ""}" role="switch"
+          aria-checked="${state.simplePrivateShowGroup}" data-ap-simple-private-group aria-label="精简视图保留群聊总开关"></button>
       </div>
       <div class="ap-switch-row">
         <span><b>放大辅助文字</b><small>放大说明与详情文字。</small></span>
@@ -694,6 +700,12 @@ window.CompanionAppearancePage = (() => {
       syncViewMode();
       return;
     }
+    const privateGroup = target.closest("[data-ap-simple-private-group]");
+    if (privateGroup) {
+      product()?.setSimplePrivateShowGroup?.(!state.simplePrivateShowGroup);
+      syncViewMode();
+      return;
+    }
     if (target.closest("[data-ap-large]")) {
       /* 外壳持有该偏好，页面只同步它的值与开关状态。 */
       toggleLargeText();
@@ -789,8 +801,11 @@ window.CompanionAppearancePage = (() => {
   function syncViewMode() {
     if (!state || !root) return;
     state.simplePrivate = product()?.viewMode?.() === "simple_private";
+    state.simplePrivateShowGroup = product()?.simplePrivateShowGroup?.() === true;
     const node = root.querySelector("[data-ap-simple-private]");
     if (node) setSwitch(node, state.simplePrivate);
+    const groupNode = root.querySelector("[data-ap-simple-private-group]");
+    if (groupNode) setSwitch(groupNode, state.simplePrivateShowGroup);
   }
 
   function mount(node) {
@@ -863,6 +878,14 @@ window.CompanionAppearancePage = (() => {
       aliases: ["精简私聊", "最小配置", "完整视图"],
       inlineAction: "simple_private",
       location: { next: "manage", tab: "appearance", root: "#appearanceWorkspace", selector: "[data-ap-simple-private]" },
+    },
+    {
+      group: "appearance.surface", groupTitle: "外观与设置 · 可读性",
+      section: "readability", sectionTitle: "精简视图保留群聊总开关",
+      field: "appearance_simple_private_group", label: "精简视图保留群聊总开关",
+      help: "开启精简私聊视图时，仍在左侧保留「决策（含群聊自主参与总开关）」与「群聊」入口。",
+      aliases: ["精简视图保留群聊", "保留群聊总开关", "群聊总开关", "simplePrivateShowGroup"],
+      location: { next: "manage", tab: "appearance", root: "#appearanceWorkspace", selector: "[data-ap-simple-private-group]" },
     },
     {
       group: "appearance.surface",
