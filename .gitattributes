@@ -22,4 +22,7 @@ pages/陪伴小屋/assets/voxel-room.js -whitespace
 
 # Keep these development files out of the source ZIP used by AstrBot Market.
 /docs/design-previews export-ignore
+/docs/V1_CONFIG_BY_SEGMENT_20260925.csv export-ignore
+/docs/V1_V2_CONFIG_VERIFIED_20260927.csv export-ignore
+/docs/V2_CONFIG_SURFACE_20260928.csv export-ignore
 /tests export-ignore
