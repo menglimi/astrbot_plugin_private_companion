@@ -43,7 +43,9 @@ except Exception:  # pragma: no cover - pure-Python offline fallback
 
 from companion_v2.conversation.history_compaction import (
     CompactionConfig,
+    GroupTopicCardCache,
     RollingContextSummary,
+    RollingGroupTopicCard,
     StepBatchHistoryCompactor,
     VALID_SUMMARY_ROLES,
     find_complete_turn_spans,
@@ -190,6 +192,7 @@ class WireCompactionRuntime:
         ttl_seconds: float = 1800.0,
         max_handles: int = 256,
         clock=time.monotonic,
+        group_topic_cards: GroupTopicCardCache | None = None,
     ) -> None:
         self._max_sessions = max(1, int(max_sessions))
         self._lock = threading.RLock()
@@ -199,6 +202,17 @@ class WireCompactionRuntime:
             max_handles=max_handles,
             clock=clock,
         )
+        self.group_topic_cards = group_topic_cards if group_topic_cards is not None else GroupTopicCardCache(max_groups=max_sessions)
+
+    def record_group_topic_card(
+        self,
+        group_key: str,
+        evicted_messages: Sequence[Mapping[str, Any]],
+    ) -> RollingGroupTopicCard | None:
+        return self.group_topic_cards.update(group_key, evicted_messages)
+
+    def get_group_topic_card(self, group_key: str) -> RollingGroupTopicCard | None:
+        return self.group_topic_cards.get(group_key)
 
     def cursor_for(
         self,
@@ -967,6 +981,8 @@ def _compact_completed_history(
     *,
     session_key: str,
     sample_messages: Sequence[Any],
+    is_group: bool = False,
+    group_key: str = "",
 ) -> tuple[list[Any], int, bool]:
     """Run KV-cache-friendly 20% step-batch compaction strictly on complete completed turns."""
     if not history_cfg.enabled or not completed_body:
@@ -1026,6 +1042,10 @@ def _compact_completed_history(
             new_through = cursor.compacted_through + split_idx
             cursor.compacted_through = new_through
             cursor.compacted_prefix_hash = history_prefix_digest(canonical_body, up_to=new_through)
+            if is_group and split_idx > 0:
+                target_group_key = str(group_key or session_key).strip()
+                if target_group_key:
+                    runtime.record_group_topic_card(target_group_key, working_canonical[:split_idx])
             summary_msg = _build_summary_wire_message(result.summary, history_cfg, sample_messages)
             return [summary_msg, *retained_original], result.compacted_count, True
 
@@ -1044,6 +1064,8 @@ def _project_compact_completed_turns(
     session_key: str,
     current_prompt: Any = None,
     declared_tools: frozenset[str] | None = None,
+    is_group: bool = False,
+    group_key: str = "",
 ) -> tuple[list[Any], int, int, int, bool]:
     """Apply opt-in tool-result and step-batch compaction strictly to completed turns."""
     if not settings.any_enabled or not messages:
@@ -1075,6 +1097,8 @@ def _project_compact_completed_turns(
         runtime,
         session_key=session_key,
         sample_messages=messages,
+        is_group=is_group,
+        group_key=group_key,
     )
     if not tool_condensed and not history_compacted and not summary_active:
         return messages, 0, 0, 0, False
@@ -1195,6 +1219,22 @@ def project_wire_messages(
         event, req, config, compaction_runtime,
     )
     if compaction_settings.any_enabled and active_runtime is not None:
+        is_group_turn = False
+        topic_group_key = ""
+        if event is not None and callable(getattr(event, "get_extra", None)):
+            from .core_reply import CORE_REPLY_CONTEXT_EXTRA
+            core_extra = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+            prep = core_extra.get("prepared") if isinstance(core_extra, Mapping) else None
+            if isinstance(prep, Mapping) and prep.get("channel") == "group":
+                is_group_turn = True
+                ctx = prep.get("context")
+                scope = getattr(ctx, "scope", None)
+                topic_group_key = str(
+                    getattr(scope, "key", "")
+                    or getattr(ctx, "key", "")
+                    or getattr(event, "unified_msg_origin", "")
+                    or session_key
+                ).strip()
         try:
             (
                 working,
@@ -1209,6 +1249,8 @@ def project_wire_messages(
                 session_key=session_key,
                 current_prompt=getattr(req, "prompt", None),
                 declared_tools=declared,
+                is_group=is_group_turn,
+                group_key=topic_group_key,
             )
             if tool_results_condensed or history_compacted:
                 logger.info(

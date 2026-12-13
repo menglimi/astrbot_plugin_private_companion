@@ -10,6 +10,8 @@ from companion_v2.foundation.refs import ScopeKind
 from companion_v2.model_gateway.fallbacks import fallback_ids
 from companion_v2.model_gateway.models import (
     BACKGROUND_REASONING_POLICIES,
+    BACKGROUND_STREAMING_POLICIES,
+    DEFAULT_BACKGROUND_STREAMING_POLICY,
     DEFAULT_BACKGROUND_REASONING_POLICY,
     MAX_MODEL_OUTPUT_TOKENS,
     REASONING_POLICIES,
