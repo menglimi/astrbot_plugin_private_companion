@@ -13,7 +13,7 @@ from typing import Any
 from jsonschema.exceptions import ValidationError
 from mcp.types import CallToolResult, ImageContent, TextContent
 
-from astrbot.core.agent.tool import FunctionTool, ToolSet
+from astrbot.core.agent.tool import FunctionTool
 
 from companion_v2.adapters.astrbot.native import event_platform_name
 from companion_v2.agenda.models import AgendaError, AgendaTarget, MemoCursor
@@ -45,6 +45,7 @@ from .core_reply_tool_consolidation import (
     resolve_game_open_call,
 )
 from .core_reply_tool_execution import executor_for, supports_native_external
+from .tool_validation import init_validated_tool, toolset_of
 
 
 logger = logging.getLogger(__name__)
@@ -437,8 +438,8 @@ class CoreReplyFunctionTool(FunctionTool):
         # Final gate for this request's declarations: the image contract above
         # rewrites parameters, and only what is handed to AstrBot reaches a
         # provider client.
-        super().__init__(name=native_tool_name(offered.spec.action), description=description,
-                         parameters=portable_tool_schema(parameters))
+        init_validated_tool(self, FunctionTool, name=native_tool_name(offered.spec.action),
+                            description=description, parameters=portable_tool_schema(parameters))
         self._session, self._action = session, offered.spec.action
 
     async def call(self, context, **kwargs):
@@ -1393,7 +1394,7 @@ def inject_core_reply_tools(event, req, *, application, provision_image_access: 
         # AstrBot only canonicalises the OpenAI schema; the Gemini and Anthropic
         # serialisers keep insertion order.  Sort here so every provider sees the
         # same declaration order no matter how the host registered its tools.
-        req.func_tool = ToolSet(tools=sorted([*existing, *appended], key=lambda tool: tool.name))
+        req.func_tool = toolset_of(sorted([*existing, *appended], key=lambda tool: tool.name))
         if session.group_tool_profile == "lean" and session.context.scope.kind is ScopeKind.GROUP:
             use_settled = (
                 session._group_pre_gate_configured()
@@ -1426,7 +1427,7 @@ def inject_core_reply_tools(event, req, *, application, provision_image_access: 
             if QZONE_CONVERSATION_GUIDANCE not in req.system_prompt:
                 req.system_prompt += "\n\n" + QZONE_CONVERSATION_GUIDANCE
     elif getattr(req, "func_tool", None) is not None:
-        req.func_tool = ToolSet(tools=sorted(existing, key=lambda tool: tool.name))
+        req.func_tool = toolset_of(sorted(existing, key=lambda tool: tool.name))
     mounted_tools = getattr(getattr(req, "func_tool", None), "tools", ())
     if (any(getattr(tool, "name", "") == "astr_kb_search" for tool in mounted_tools)
             and KB_TOOL_INSTRUCTION not in (getattr(req, "system_prompt", "") or "")):
