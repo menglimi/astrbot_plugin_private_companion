@@ -1939,6 +1939,17 @@ OPTIONAL_TEXT_FIELDS = frozenset((
     "group_attention_drift_level",
     "group_attention_anchor_policy",
 ))
+EXPRESSION_PREFERENCE_FIELDS = (
+    "style_prompt",
+    "prompt_style_mode",
+    "enable_humanized_expression",
+    "humanized_expression_prompt",
+    "reply_length_preference",
+    "attention_drift_level",
+    "attention_anchor_policy",
+    "group_attention_drift_level",
+    "group_attention_anchor_policy",
+)
 OUTPUT_TEXT_FIELDS = tuple(key for key in TEXT_DEFAULTS
                            if key.startswith(("content_cleanup_", "content_replacement"))) + (
     "framework_error_guard_enabled",

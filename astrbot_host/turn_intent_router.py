@@ -225,6 +225,60 @@ def _detect_narrow_style_rules_present(application, context, *, at: datetime) ->
         return False
 
 
+def _detect_memory_provider_active(application, context, *, host_context=None) -> bool:
+    """Return True when an external or delegated memory recall provider is active."""
+    resolved_host = (
+        host_context
+        or getattr(application, "host_context", None)
+        or getattr(getattr(application, "controller", None), "context", None)
+    )
+    if resolved_host is not None:
+        try:
+            from companion_v2.adapters.astrbot.memory_providers import memory_provider_registry
+
+            registry = memory_provider_registry(resolved_host)
+            if registry is not None:
+                if registry.select(handles_model_memory=True) is not None or registry.select("read") is not None:
+                    return True
+        except Exception:
+            pass
+    if application is not None:
+        messages = getattr(application, "messages", None)
+        mem_ctx = getattr(messages, "memory_context", None)
+        if mem_ctx is not None:
+            delegated = getattr(mem_ctx, "delegated", None)
+            if callable(delegated):
+                try:
+                    if delegated(context):
+                        return True
+                except TypeError:
+                    try:
+                        if delegated():
+                            return True
+                    except Exception:
+                        pass
+                except Exception:
+                    pass
+            ownership = getattr(mem_ctx, "ownership", None)
+            if callable(ownership):
+                try:
+                    info = ownership() or {}
+                    if isinstance(info, Mapping) and (info.get("provider") or info.get("module")):
+                        return True
+                except Exception:
+                    pass
+        tools = getattr(application, "tools", None)
+        for attr in ("_memory_is_external", "_group_memory_is_external"):
+            checker = getattr(tools, attr, None)
+            if callable(checker) and context is not None:
+                try:
+                    if checker(context):
+                        return True
+                except Exception:
+                    pass
+    return False
+
+
 def _detect_pending_host_signals(application, context, *, event=None) -> tuple[str, ...]:
     del event
     if application is None or context is None:
@@ -372,7 +426,8 @@ async def prepare_turn_intent_bundle(
     has_recent_sticker: bool | None = None,
     narrow_style_rules_present: bool | None = None,
     pending_host_signals: Collection[str] | Mapping[str, bool] | None = None,
-    memory_provider_active: bool = False,
+    memory_provider_active: bool | None = None,
+    include_temporal_recall_scope: bool | None = None,
     affect_tracking_active: bool = False,
     active_extension_mode: str = "",
     host_context: Any = None,
@@ -435,13 +490,13 @@ async def prepare_turn_intent_bundle(
                         logger.debug("[CompanionV2] Laya 意图路由解析降级 error_type=%s", type(error).__name__)
                         return (
                             None, False, None, "resolver_error", type(error).__name__,
-                            None, None, False, False, False, False, (),
+                            None, None, False, False, False, False, (), False,
                         )
             allowed_val, store_vals, reason_val = _should_run_bundle(local_service, client, enabled=enabled)
             if not allowed_val:
                 return (
                     local_service, False, store_vals, reason_val, reason_val,
-                    None, None, False, False, False, False, (),
+                    None, None, False, False, False, False, (), False,
                 )
 
             if event is not None and application is not None and (captured is not None or isinstance(prepared, Mapping)):
@@ -471,7 +526,7 @@ async def prepare_turn_intent_bundle(
             if _bundle_skip_reason(facts_val) is not None:
                 return (
                     local_service, False, store_vals, "rule_skipped", "rule_skipped",
-                    facts_val, None, False, False, False, False, (),
+                    facts_val, None, False, False, False, False, (), False,
                 )
 
             caps_val = (
@@ -506,6 +561,11 @@ async def prepare_turn_intent_bundle(
                 if pending_host_signals is not None
                 else _detect_pending_host_signals(application, context, event=event)
             )
+            memory_active_val = (
+                bool(memory_provider_active)
+                if memory_provider_active is not None
+                else _detect_memory_provider_active(application, context, host_context=host_context)
+            )
             return (
                 local_service,
                 True,
@@ -519,6 +579,7 @@ async def prepare_turn_intent_bundle(
                 recent_sticker_val,
                 narrow_style_val,
                 host_signals_val,
+                memory_active_val,
             )
 
         if callable(read_snapshot):
@@ -555,6 +616,7 @@ async def prepare_turn_intent_bundle(
         recent_sticker,
         narrow_style,
         host_signals,
+        effective_memory_active,
     ) = await asyncio.to_thread(_collect_turn_bundle_inputs_sync)
 
     if not allowed or facts is None:
@@ -567,6 +629,12 @@ async def prepare_turn_intent_bundle(
             _mark_outcome(skip_reason, skip_detail or skip_reason)
         return None
 
+    effective_temporal_recall_scope = (
+        bool(include_temporal_recall_scope)
+        if include_temporal_recall_scope is not None
+        else effective_memory_active
+    )
+
     questions = compose_turn_intent_questions(
         scope_kind=scope_kind,
         active_capabilities=caps,
@@ -575,7 +643,8 @@ async def prepare_turn_intent_bundle(
         has_recent_sticker=recent_sticker,
         narrow_style_rules_present=narrow_style,
         pending_host_signals=host_signals,
-        memory_provider_active=memory_provider_active,
+        include_temporal_recall_scope=effective_temporal_recall_scope,
+        memory_provider_active=effective_memory_active,
         affect_tracking_active=affect_tracking_active,
         active_extension_mode=active_extension_mode,
         has_recent_group_image=bool(
