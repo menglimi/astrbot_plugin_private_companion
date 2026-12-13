@@ -277,6 +277,35 @@ class NativeImageProvider:
         code = operation.get("error") if isinstance(operation, dict) else None
         return code if isinstance(code, str) and code else None
 
+    def operation_error_detail(self, request: dict, operation_id: str) -> str | None:
+        """Read one sanitized upstream rejection reason for confirmed pre-billing refusals."""
+        if not isinstance(request, dict) or not isinstance(operation_id, str) or not operation_id:
+            return None
+        context = request.get("context")
+        if not isinstance(context, dict) or not context:
+            return None
+        try:
+            operation = self.owner.store.get(scope_key(context), operation_id)
+        except Exception:
+            return None
+        if not isinstance(operation, dict) or operation.get("state") not in {"failed", "stopped"}:
+            return None
+        code = operation.get("error")
+        if code not in {"nai_upstream_policy_blocked", "nai_request_rejected"}:
+            return None
+        receipt = operation.get("receipt")
+        diagnostics = receipt.get("diagnostics") if isinstance(receipt, dict) else None
+        if not isinstance(diagnostics, list):
+            return None
+        from companion_v2.conversation.tool_failures import sanitize_upstream_detail
+        for item in diagnostics:
+            if not isinstance(item, dict) or item.get("scope") != "endpoint":
+                continue
+            cleaned = sanitize_upstream_detail(item.get("detail"))
+            if cleaned:
+                return cleaned
+        return None
+
     def _read_background_operation(self, context, *, origin_key, task_id, invocation_id, call_id,
                                    operation_id, receipt_ref):
         operation = self.owner.store.get(scope_key(context), operation_id)

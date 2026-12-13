@@ -1,5 +1,42 @@
 """Bounded failure decisions shared by stored and native tool results."""
 
+import re
+
+
+_UPSTREAM_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+_UPSTREAM_SECRET_RE = re.compile(
+    r"(?:Bearer\s+[A-Za-z0-9._~+/=-]{6,}|(?:sk|pk|pst|key|token)[_-][A-Za-z0-9._-]{8,}|"
+    r"(?:api[_-]?key|access[_-]?token|auth(?:orization)?|token|secret|password|cookie)\s*[=:]\s*[^\s,;\"'&]+)",
+    re.IGNORECASE,
+)
+_UPSTREAM_AUTH_BLOCK_RE = re.compile(
+    r"(?:\b(?:401|403|unauthorized|forbidden)\b|p_skey|qzonetoken)",
+    re.IGNORECASE,
+)
+_UPSTREAM_PREFIX_RE = re.compile(
+    r"^(?:[🚫❌⚠️⏱📭🖼💥🔥❓]+\s*)?(?:(?:NAI\s*)?(?:上游返回|上游接口返回|接口返回)?\s*(?:HTTP\s*\d{3})?\s*[:：\-—]*\s*)",
+    re.IGNORECASE,
+)
+_UPSTREAM_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]+")
+
+
+def sanitize_upstream_detail(detail, *, max_chars: int = 80) -> str:
+    """Extract a bounded, non-secret upstream refusal reason safe for model guidance."""
+    if not isinstance(detail, str) or not detail.strip():
+        return ""
+    cleaned = _UPSTREAM_CONTROL_RE.sub(" ", detail)
+    if _UPSTREAM_AUTH_BLOCK_RE.search(cleaned):
+        return ""
+    cleaned = _UPSTREAM_URL_RE.sub("", cleaned)
+    cleaned = _UPSTREAM_SECRET_RE.sub("", cleaned)
+    cleaned = " ".join(cleaned.split()).strip()
+    cleaned = _UPSTREAM_PREFIX_RE.sub("", cleaned).strip(" :：-—;；")
+    if not cleaned:
+        return ""
+    if len(cleaned) > max_chars:
+        return cleaned[: max(1, max_chars - 1)].rstrip() + "…"
+    return cleaned
+
 
 _INPUT_CODES = frozenset({
     "qzone_topic_required", "qzone_topic_invalid", "qzone_scene_required",
@@ -58,11 +95,12 @@ def blocks_repeat(*, action, state, disposition, effectful, same_arguments, same
     return same_arguments
 
 
-def failure_guidance(error_code, state, *, action):
-    """Only static messages reach the model; provider exception text stays private."""
+def failure_guidance(error_code, state, *, action, upstream_detail=""):
+    """Only static messages and sanitized refusal reasons reach the model."""
     if state == "succeeded":
         return {}
     disposition = retry_disposition_for(error_code, state)
+    clean_detail = sanitize_upstream_detail(upstream_detail) if state == "failed" else ""
     if action.startswith("image."):
         if error_code in ("missing_edit_source", "native_reference_missing"):
             return {
@@ -84,10 +122,30 @@ def failure_guidance(error_code, state, *, action):
                 "reason": "NAI 生图上游服务当前暂时不可用（如网关 502/503/504 故障），本次请求未生成图片。",
                 "next_step": "请如实告知用户生图服务暂时波动未出图，不要声称已生成或仍在等待确认；如用户需要可稍后重试。",
             }
-        if error_code == "nai_request_rejected":
+        if error_code == "nai_upstream_policy_blocked":
+            detail_clause = f"（上游说明：{clean_detail}）" if clean_detail else ""
             return {
-                "reason": "NAI 生图插件拒绝了本次参数或参考图模式，尚未生成图片。",
-                "next_step": "请核对当前参数与参考图设置后再试，必要时提示用户在 NAI 插件面板检查模型与参考图配置。",
+                "reason": (
+                    f"NAI 上游生图渠道当前限制了点数（Anlas）、收费参考图或生成规格{detail_clause}，"
+                    "本次请求已被上游退回，未生成图片。"
+                ),
+                "next_step": (
+                    "本轮请停止调用生图或改图工具，不要换参数自动重试。"
+                    "顺着角色平时说话的语气自然、坦诚地告诉对方：生图上游渠道眼下暂时限制了参考图或点数消耗，所以这张没能画出来；"
+                    "不要把原因归咎于本地插件、模型或参考图配置，也不要假装图片已经发出。若对方愿意，可询问是否先改试不带参考图的普通生图或稍后再看。"
+                ),
+            }
+        if error_code == "nai_request_rejected":
+            detail_clause = f"（接口返回：{clean_detail}）" if clean_detail else ""
+            return {
+                "reason": (
+                    f"NAI 生图接口拒绝了本次生成请求{detail_clause}，尚未生成图片。"
+                ),
+                "next_step": (
+                    "本轮请停止重复调用生图或改图工具。"
+                    "按角色口吻如实告诉对方这次生图请求被上游接口退回了（若有明确的参考图、分辨率或渠道限制说明，用日常话语顺口带出即可），"
+                    "不必断言是本地模型或参考图设置出错，等对方决定是否换个画法或稍后再试。"
+                ),
             }
         if error_code in _IMAGE_UNCONFIGURED_CODES:
             return {
@@ -122,7 +180,7 @@ def failure_guidance(error_code, state, *, action):
         if error_code in _IMAGE_BACKEND_REJECTED_CODES:
             return {
                 "reason": "生图后端拒绝了本次请求，未生成图片。",
-                "next_step": "请结合当前参数调整后再试，必要时在陪伴小屋检查生图端点配置与回执诊断。",
+                "next_step": "本轮请停止自动重试，如实告知对方生图后端退回了本次请求；如需排查可在陪伴小屋查看生图端点与回执诊断。",
             }
         if disposition == "input_invalid":
             return {
