@@ -32,6 +32,7 @@ _is_definite_platform_rejection = is_definite_platform_rejection
 from .core_reply_image_delivery import observe_generated_image_send
 from .core_reply_presentation import present_core_reply_message
 from .core_reply_media_delivery import native_reply_messages, native_wire_message
+from .fast_toolset import build_fast_toolset as _build_fast_toolset, clone_json_value as _clone_json_value
 
 
 class _CurrentReplyContext:
@@ -454,30 +455,6 @@ def clear_core_reply_send_tool_cache() -> None:
     """Clear cached CurrentReplySendTool prototypes (primarily for test isolation)."""
     with _SEND_TOOL_PROTOTYPE_LOCK:
         _SEND_TOOL_PROTOTYPES.clear()
-
-
-def _clone_json_value(value):
-    """Fast deep copy for JSON-like tool schemas so callers cannot mutate cached prototypes."""
-    value_type = type(value)
-    if value_type is dict:
-        return {k: _clone_json_value(v) for k, v in value.items()}
-    if value_type is list:
-        return [_clone_json_value(item) for item in value]
-    if value_type is tuple:
-        return tuple(_clone_json_value(item) for item in value)
-    if isinstance(value, Mapping):
-        return {k: _clone_json_value(v) for k, v in value.items()}
-    return value
-
-
-def _build_fast_toolset(tools) -> ToolSet:
-    from astrbot.core.agent.tool import FunctionTool
-    items = list(tools)
-    if all(isinstance(tool, FunctionTool) for tool in items):
-        toolset = object.__new__(ToolSet)
-        object.__setattr__(toolset, "tools", items)
-        return toolset
-    return ToolSet(tools=items)
 
 
 def inject_core_reply_send_tool(event, req, *, submit=None):

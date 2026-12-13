@@ -41,6 +41,7 @@ from companion_v2.storage.read_cache import capability_config_epoch_token
 
 from .core_reply import CORE_REPLY_CONTEXT_EXTRA
 from .core_reply_tool_execution import executor_for, supports_native_external
+from .fast_toolset import build_fast_toolset, clone_json_value as _clone_json_value
 
 
 logger = logging.getLogger(__name__)
@@ -51,20 +52,6 @@ _STATIC_TOOL_TEMPLATE_CACHE_MAX = 512
 _MANIFEST_CACHE_LOCK = threading.Lock()
 _MANIFEST_CACHE_BY_APP: WeakKeyDictionary = WeakKeyDictionary()
 _MANIFEST_CACHE_MAX_PER_APP = 128
-
-
-def _clone_json_value(value: Any) -> Any:
-    """Fast deep copy for JSON-like tool schemas so callers cannot mutate cached prototypes."""
-    value_type = type(value)
-    if value_type is dict:
-        return {k: _clone_json_value(v) for k, v in value.items()}
-    if value_type is list:
-        return [_clone_json_value(item) for item in value]
-    if value_type is tuple:
-        return tuple(_clone_json_value(item) for item in value)
-    if isinstance(value, Mapping):
-        return {k: _clone_json_value(v) for k, v in value.items()}
-    return value
 
 
 def _manifest_cache_bucket(app, *, create: bool = False):
@@ -93,16 +80,6 @@ def _clear_manifest_cache(app) -> None:
                 continue
 
 
-def build_fast_toolset(tools: list[Any]) -> ToolSet:
-    """Build a fresh ToolSet without re-running Pydantic validation on already-validated FunctionTools."""
-    items = list(tools)
-    if all(isinstance(tool, FunctionTool) for tool in items):
-        toolset = object.__new__(ToolSet)
-        object.__setattr__(toolset, "tools", items)
-        return toolset
-    return ToolSet(tools=items)
-
-
 def clear_core_reply_tool_caches() -> None:
     """Clear static tool template, manifest, send-tool, and image-access caches."""
     with _STATIC_TOOL_TEMPLATE_LOCK:
@@ -127,6 +104,26 @@ def clear_core_reply_tool_caches() -> None:
     try:
         from .model_route_material import clear_image_configuration_cache
         clear_image_configuration_cache()
+    except Exception:
+        pass
+    try:
+        from .dsh.tools import clear_dsh_tool_cache
+        clear_dsh_tool_cache()
+    except Exception:
+        pass
+    try:
+        from .qq_emoji_react import clear_qq_emoji_react_tool_cache
+        clear_qq_emoji_react_tool_cache()
+    except Exception:
+        pass
+    try:
+        from .native_extensions.reality.host_tools import clear_reality_tool_caches
+        clear_reality_tool_caches()
+    except Exception:
+        pass
+    try:
+        from .native_extensions.reality.host_events import clear_reality_reminder_tool_cache
+        clear_reality_reminder_tool_cache()
     except Exception:
         pass
 

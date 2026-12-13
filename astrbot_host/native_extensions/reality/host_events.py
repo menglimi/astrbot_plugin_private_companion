@@ -2,16 +2,28 @@
 
 from __future__ import annotations
 
+from copy import copy
 import logging
+import threading
 
-from astrbot.core.agent.tool import FunctionTool, ToolSet
+from astrbot.core.agent.tool import FunctionTool
 from companion_v2.execution.models import TaskError
 
+from ...fast_toolset import build_fast_toolset, clone_json_value
 from ..reality_camera import ACTION, explicit_camera_request
 from ..request_context import set_turn_context
 from .host_tools import RealityAudioCommandTool, RealityPrivateManagerTool, private_command, private_management_requested
 
 logger = logging.getLogger(__name__)
+
+_REALITY_REMINDER_PROTOTYPE_LOCK = threading.Lock()
+_REALITY_REMINDER_PROTOTYPES: dict[type, FunctionTool] = {}
+
+
+def clear_reality_reminder_tool_cache() -> None:
+    """Clear cached RealityReminderTool prototypes (primarily for test isolation)."""
+    with _REALITY_REMINDER_PROTOTYPE_LOCK:
+        _REALITY_REMINDER_PROTOTYPES.clear()
 
 
 class RealityReminderTool(FunctionTool):
@@ -21,6 +33,24 @@ class RealityReminderTool(FunctionTool):
             parameters={"type": "object", "properties": {"text": {"type": "string"}},
                         "required": ["text"], "additionalProperties": False})
         self._owner, self._event = owner, event
+
+    @classmethod
+    def bind_cached(cls, owner, event) -> "RealityReminderTool":
+        """Clone a cached Pydantic-validated prototype and bind only per-event state."""
+        with _REALITY_REMINDER_PROTOTYPE_LOCK:
+            prototype = _REALITY_REMINDER_PROTOTYPES.get(cls)
+        if prototype is None:
+            constructed = cls(owner, event)
+            cached_proto = copy(constructed)
+            cached_proto.parameters = clone_json_value(constructed.parameters)
+            cached_proto._owner = cached_proto._event = None
+            with _REALITY_REMINDER_PROTOTYPE_LOCK:
+                _REALITY_REMINDER_PROTOTYPES[cls] = cached_proto
+            return constructed
+        bound = copy(prototype)
+        bound.parameters = clone_json_value(prototype.parameters)
+        bound._owner, bound._event = owner, event
+        return bound
 
     async def call(self, context, **kwargs):
         if (not self._owner.current() or getattr(context.context, "event", None) is not self._event
@@ -67,7 +97,7 @@ class RealityHostEvents:
         if metadata:
             # A cancelled or duplicate Cron event must not acquire another sending tool.
             executable = reminder is not None and reminder.get("status") in {"scheduled", "triggered"}
-            req.func_tool = ToolSet(tools=[RealityReminderTool(self, event)] if executable else [])
+            req.func_tool = build_fast_toolset([RealityReminderTool.bind_cached(self, event)] if executable else [])
             if not executable:
                 req.system_prompt = (str(getattr(req, "system_prompt", "") or "")
                     + "\n\n该 V2 现实提醒已取消、已结束或不再有效。结束此任务，不发送消息或播放音频。")
@@ -105,13 +135,13 @@ class RealityHostEvents:
         # enforces exact command authorization at execution time.
         tools = list(getattr(getattr(req, "func_tool", None), "tools", ()) or ())
         existing_names = {getattr(item, "name", None) for item in tools}
-        audio_tool = RealityAudioCommandTool(self, event, command)
-        manager_tool = RealityPrivateManagerTool(self, event)
+        audio_tool = RealityAudioCommandTool.bind_cached(self, event, command)
+        manager_tool = RealityPrivateManagerTool.bind_cached(self, event)
         for static_tool in (audio_tool, manager_tool):
             if static_tool.name not in existing_names:
                 tools.append(static_tool)
                 existing_names.add(static_tool.name)
-        req.func_tool = ToolSet(tools=sorted(tools, key=lambda item: str(getattr(item, "name", "") or "")))
+        req.func_tool = build_fast_toolset(sorted(tools, key=lambda item: str(getattr(item, "name", "") or "")))
         if command is not None or private_management_requested(event):
             active_name = audio_tool.name if command is not None else manager_tool.name
             set_turn_context(req, "reality_management", "本轮可使用 " + active_name + " 管理发言者本人的 V2 现实触及。"

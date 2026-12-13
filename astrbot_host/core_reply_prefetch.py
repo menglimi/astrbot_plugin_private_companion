@@ -30,6 +30,7 @@ from typing import Any
 from .core_reply_cadence import prefetch_core_reply_passive_cadence_io
 from .core_reply_perception import prefetch_core_reply_perception_io
 from .core_reply_tools import prefetch_core_reply_tools_io, prefetch_group_turn_notes_io
+from .dsh.tools import prefetch_dsh_tools_io
 from .relationship_authority_bridge import prefetch_v2_relationship_authority_io
 
 UNSET = object()
@@ -44,6 +45,7 @@ class HotpathPrefetchBundle:
     passive_cadence: Any = UNSET
     group_turn_notes: Any = UNSET
     perception: Any = UNSET
+    dsh_tools: Any = UNSET
     debounced_inputs_snapshot: tuple[Any, ...] = ()
     prompt_snapshot: Any = None
 
@@ -67,6 +69,7 @@ async def prefetch_core_reply_hotpath_io(
     now: Callable[[], Any] | None = None,
     cache: Mapping[str, Any] | None = None,
     internal_report: bool = False,
+    dsh_service: Any = None,
 ) -> HotpathPrefetchBundle:
     """Run independent Stage 1 read-only IO prefetches concurrently via ``asyncio.gather``."""
     debounced_snapshot = (
@@ -94,6 +97,10 @@ async def prefetch_core_reply_hotpath_io(
             tasks["group_turn_notes"] = prefetch_group_turn_notes_io(
                 event, prepared, application=application, now=now,
             )
+        if dsh_service is not None:
+            tasks["dsh_tools"] = prefetch_dsh_tools_io(
+                dsh_service, event, prepared,
+            )
 
     keys = tuple(tasks.keys())
     results = await asyncio.gather(*(tasks[key] for key in keys), return_exceptions=True)
@@ -107,6 +114,7 @@ async def prefetch_core_reply_hotpath_io(
         passive_cadence=resolved.get("passive_cadence", UNSET),
         group_turn_notes=resolved.get("group_turn_notes", UNSET),
         perception=resolved.get("perception", UNSET),
+        dsh_tools=resolved.get("dsh_tools", UNSET),
         debounced_inputs_snapshot=debounced_snapshot,
         prompt_snapshot=prompt_snapshot,
     )
