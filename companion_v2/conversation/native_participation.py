@@ -10,6 +10,7 @@ from .group_interjection import (ACKNOWLEDGED_STEP, IGNORED_STEP, INTERJECTION, 
                                  interjection_state, openings)
 from .group_observation import observe, parse_moment
 from .group_timing import strip_address_markers
+from .group_view_rhythm import UnifiedTranscriptResult, build_unified_group_transcript
 from .participation import INSTRUCTION, group_participation_settings
 from .participation_prompts import (
     compact_group_hints_facts, compact_interjection_facts, compact_observation_facts,
@@ -18,7 +19,10 @@ from .participation_prompts import (
 from .reply_settings import group_safety_settings, group_wakeup_settings
 
 
-AUTONOMOUS_REASONS = frozenset({"interjection", "repeat", "interest", "context_word", "image_interest", "cold_group", "behavior"})
+AUTONOMOUS_REASONS = frozenset({
+    "interjection", "repeat", "interest", "context_word", "image_interest",
+    "cold_group", "behavior", "natural_view", "silent_view",
+})
 
 
 def _act(turn):
@@ -77,20 +81,42 @@ def speaker_history_instruction(items, current_speaker):
             + f"\n本轮 current_group_speaker={current_speaker}；只代表本轮，不代表上面每一个人。")
 
 
-def compact_speaker_history(items):
-    """Compact account-attributed recent lines for <companion_v2_context>."""
-    entries = []
-    for item in tuple(items or ())[-8:]:
-        speaker = str(item.get("speaker_id") or "").strip()
-        text = " ".join(str(item.get("text") or "").split())
-        if not speaker or not text:
-            continue
-        entries.append({"speaker_id": speaker, "text": text[:160]})
-    return entries
+def compact_speaker_history(items, *, bot_turns=(), display_names=None, timezone_name="Asia/Shanghai"):
+    """Compact unified chatroom transcript entries for <companion_v2_context>."""
+    transcript = build_unified_group_transcript(
+        tuple(items or ())[-16:],
+        bot_turns=bot_turns,
+        display_names=display_names,
+        timezone_name=timezone_name,
+    )
+    return list(transcript.entries)
+
+
+def unified_transcript_instruction(
+    transcript: UnifiedTranscriptResult,
+    current_speaker: str,
+    *,
+    current_display_name: str = "",
+) -> str:
+    """Render unified ``[HH:MM][mN][nickname]`` transcript with interleaved ``[我]`` turns."""
+    if not transcript.lines:
+        return ""
+    tail = current_speaker[-4:] if len(current_speaker) > 4 else current_speaker
+    current_label = (
+        f"{current_display_name}(*{tail})"
+        if current_display_name and tail
+        else (current_display_name or f"群友(*{tail})" if tail else current_speaker)
+    )
+    return (
+        "\n群聊近期时间线（按时间与发言人区分，[mN] 为消息短别名，[我] 为本角色已发回复；不同成员互不串台）：\n"
+        + "\n".join(transcript.lines)
+        + f"\n本轮当前发言者：{current_label}；只代表本轮发言，不代表上面所有人。"
+    )
 
 
 def native_participation_turn(participation, context, native_input, settings, *, group_trigger=None,
-                              turn_intent_bundle=None):
+                              turn_intent_bundle=None, display_names=None, bot_messages=(),
+                              timezone_name=None):
     """Read effective references; the model remains responsible for participation."""
     if turn_intent_bundle is None:
         turn_intent_bundle = getattr(native_input, "turn_intent_bundle", None)
@@ -153,12 +179,27 @@ def native_participation_turn(participation, context, native_input, settings, *,
         compact["repeat_follow"] = True
     if behavior_text and behavior_text.strip():
         compact["behavior"] = behavior_text.strip()
-    speakers = compact_speaker_history(recent_visible)
-    if speakers:
-        compact["recent_speakers"] = speakers
-    compact["current_speaker"] = context.actor.principal.native_account_id
+    tz_name = timezone_name or getattr(getattr(participation, "messages", None), "timezone_name", "Asia/Shanghai") or "Asia/Shanghai"
+    transcript = build_unified_group_transcript(
+        recent_visible,
+        bot_turns=bot_messages or turns,
+        display_names=display_names,
+        timezone_name=tz_name,
+    )
+    if transcript.entries:
+        compact["recent_speakers"] = list(transcript.entries)
+        compact["group_transcript"] = list(transcript.lines)
+    current_sid = context.actor.principal.native_account_id
+    current_name = (display_names or {}).get(current_sid, "") if isinstance(display_names, dict) else ""
+    compact["current_speaker"] = current_sid
     return {"instruction": INSTRUCTION + hints
-                + speaker_history_instruction(recent_visible, context.actor.principal.native_account_id)
+                + unified_transcript_instruction(
+                    transcript,
+                    current_sid,
+                    current_display_name=current_name,
+                )
                 + "\n这里的发送记录只证明 AstrBot 发送调用正常返回，不等于平台确认送达；缺失记录不能证明此前无人发言。",
             "compact_facts": compact,
+            "message_alias_map": dict(transcript.alias_to_message_id),
+            "message_alias_meta": dict(transcript.alias_to_meta),
             "act": act, "signature": ""}

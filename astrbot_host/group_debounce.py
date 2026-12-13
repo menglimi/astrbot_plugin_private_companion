@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections import OrderedDict, deque
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from html import escape
 import logging
 from math import isfinite
@@ -1387,3 +1389,217 @@ class RecentBareImageCache:
 
     def clear(self) -> None:
         self._store.clear()
+
+
+class GroupRhythmRuntime:
+    """Host-level coordinator hosting ``GroupWaitWatchScheduler`` and cancellable ``silent_view`` timers.
+
+    Manages at most one active Laya ``wait`` watch timer and at most one one-shot
+    ``silent_view`` prediction timer per group key. Any incoming external group
+    message immediately cancels both timers for that group (preemption).
+    """
+
+    def __init__(
+        self,
+        admission: Any,
+        *,
+        now: Callable[[], datetime] | None = None,
+        on_wake: Callable[..., Awaitable[Any]] | None = None,
+    ) -> None:
+        from companion_v2.conversation.group_view_rhythm import GroupWaitWatchScheduler
+
+        self.admission = admission
+        self.wait_scheduler = GroupWaitWatchScheduler(admission.rhythm)
+        self._now = now or (lambda: datetime.now(timezone.utc))
+        self._on_wake = on_wake
+        self._silent_tasks: dict[str, asyncio.Task[Any]] = {}
+
+    def bind_wake_handler(self, handler: Callable[..., Awaitable[Any]] | None) -> None:
+        self._on_wake = handler
+
+    def _rhythm_key(self, context_or_key: Any) -> str:
+        if isinstance(context_or_key, str):
+            return context_or_key.strip()
+        key_fn = getattr(self.admission, "_rhythm_key", None)
+        if callable(key_fn):
+            return str(key_fn(context_or_key)).strip()
+        return str(getattr(context_or_key, "key", "") or "").strip()
+
+    def _cancel_silent(self, rhythm_key: str) -> bool:
+        task = self._silent_tasks.pop(rhythm_key, None)
+        if task is not None and not task.done():
+            task.cancel()
+            return True
+        return False
+
+    def preempt_on_message(
+        self,
+        context_or_key: Any,
+        *,
+        timestamp: float,
+        already_observed: bool = False,
+    ) -> dict[str, Any]:
+        """Cancel any pending wait/silent timers when a new group message arrives."""
+        key = self._rhythm_key(context_or_key)
+        self._cancel_silent(key)
+        if already_observed:
+            self.wait_scheduler.cancel(key)
+            return self.admission.rhythm.state_snapshot(key)
+        return self.wait_scheduler.on_new_message(key, timestamp=timestamp)
+
+    def schedule_wait(
+        self,
+        context: Any,
+        *,
+        now_ts: float,
+        talk_value: Any = 0.0,
+        wait_seconds: float | None = None,
+        max_consecutive_waits: int | None = None,
+        event: Any = None,
+        prepared: Mapping[str, Any] | None = None,
+        on_due: Callable[..., Awaitable[Any]] | None = None,
+    ):
+        """Register a preemptible short watch timer when Laya returns ``action == 'wait'``."""
+        from companion_v2.conversation.group_view_rhythm import (
+            DEFAULT_WAIT_WATCH_SECONDS,
+            MAX_CONSECUTIVE_WAITS,
+            resolve_talk_value,
+        )
+
+        key = self._rhythm_key(context)
+        self._cancel_silent(key)
+        resolved_wait = DEFAULT_WAIT_WATCH_SECONDS if wait_seconds is None else float(wait_seconds)
+        resolved_max = MAX_CONSECUTIVE_WAITS if max_consecutive_waits is None else int(max_consecutive_waits)
+        resolved_talk = resolve_talk_value(talk_value, default=0.0)
+        # An explicit Laya 'wait' on an admitted turn still matures once even when
+        # passive natural_view talk_value is 0.0; debt and preemption still guard it.
+        recheck_talk = resolved_talk if resolved_talk > 0.0 else 1.0
+        callback = on_due or self._on_wake
+
+        async def _on_wait_due(gkey: str, watch) -> None:
+            now_dt = self._now()
+            decision = self.admission.rhythm.check_wait_due(
+                gkey,
+                now_ts=now_dt.timestamp(),
+                talk_value=recheck_talk,
+            )
+            if not decision.admit or callback is None:
+                return
+            try:
+                await callback(
+                    context,
+                    decision,
+                    reason="wait_recheck",
+                    event=event,
+                    prepared=prepared,
+                    watch=watch,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                logger.debug(
+                    "[CompanionV2] 群聊 wait 复核回调跳过 key=%s error_type=%s",
+                    gkey[:32],
+                    type(error).__name__,
+                )
+
+        return self.wait_scheduler.schedule(
+            key,
+            now_ts=now_ts,
+            wait_seconds=resolved_wait,
+            max_consecutive_waits=resolved_max,
+            on_due=_on_wait_due,
+        )
+
+    def schedule_silent_view(
+        self,
+        context: Any,
+        *,
+        talk_value: Any,
+        event: Any = None,
+        settings: Mapping[str, Any] | None = None,
+        on_due: Callable[..., Awaitable[Any]] | None = None,
+        min_seconds: float = 15.0,
+        max_seconds: float = 300.0,
+    ) -> float | None:
+        """Schedule a single cancellable ``silent_view`` check after the predicted quiet gap."""
+        from companion_v2.conversation.group_view_rhythm import resolve_talk_value
+
+        resolved_talk = resolve_talk_value(talk_value, default=0.0)
+        key = self._rhythm_key(context)
+        self._cancel_silent(key)
+        if resolved_talk <= 0.0:
+            return None
+        predicted = self.admission.rhythm.predicted_silence_seconds(
+            key,
+            min_seconds=min_seconds,
+            max_seconds=max_seconds,
+        )
+        if predicted is None:
+            return None
+        callback = on_due or self._on_wake
+
+        async def _silent_runner() -> None:
+            try:
+                await asyncio.sleep(max(0.0, float(predicted)))
+                now_dt = self._now()
+                decision = self.admission.check_silent_view(
+                    context,
+                    at=now_dt,
+                    settings=dict(settings) if isinstance(settings, Mapping) else None,
+                    talk_value=resolved_talk,
+                    min_seconds=min_seconds,
+                    max_seconds=max_seconds,
+                )
+                if decision.admit and callback is not None:
+                    await callback(
+                        context,
+                        decision,
+                        reason="silent_view",
+                        event=event,
+                        prepared=None,
+                        watch=None,
+                    )
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                logger.debug(
+                    "[CompanionV2] 群聊 silent_view 检查跳过 key=%s error_type=%s",
+                    key[:32],
+                    type(error).__name__,
+                )
+            finally:
+                if self._silent_tasks.get(key) is asyncio.current_task():
+                    self._silent_tasks.pop(key, None)
+
+        self._silent_tasks[key] = asyncio.create_task(
+            _silent_runner(),
+            name=f"group-silent-view:{key[:32]}",
+        )
+        return predicted
+
+    def has_pending_wait(self, context_or_key: Any) -> bool:
+        key = self._rhythm_key(context_or_key)
+        task = self.wait_scheduler._tasks.get(key)
+        return task is not None and not task.done()
+
+    def has_pending_silent(self, context_or_key: Any) -> bool:
+        key = self._rhythm_key(context_or_key)
+        task = self._silent_tasks.get(key)
+        return task is not None and not task.done()
+
+    def cancel(self, context_or_key: Any) -> bool:
+        key = self._rhythm_key(context_or_key)
+        w = self.wait_scheduler.cancel(key)
+        s = self._cancel_silent(key)
+        return w or s
+
+    async def close(self) -> None:
+        tasks = tuple(self._silent_tasks.values())
+        self._silent_tasks.clear()
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        await self.wait_scheduler.close()
