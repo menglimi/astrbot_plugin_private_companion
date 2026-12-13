@@ -2,11 +2,17 @@
 
 from dataclasses import replace
 import json
+from threading import get_ident
 
 from companion_v2.execution.models import AudienceRef, TaskContext, TaskError, digest, encode, require
 from companion_v2.execution.service import outcome
 from companion_v2.foundation.refs import ScopeKind, SourceRef, VersionRef
-from companion_v2.sources.dependencies import link
+from companion_v2.sources.dependencies import (
+    active_validation_batch,
+    link,
+    prefetch_sources_in_batch,
+    validation_batch,
+)
 from companion_v2.sources.governance import bind
 from companion_v2.sources.models import SourceRecord
 from companion_v2.sources.repositories import _source_from_row
@@ -175,92 +181,158 @@ class MemoryActivityIngestion:
         except (KeyError, TypeError, ValueError) as error:
             raise TaskError("memory_activity_source_changed", "original role receipt cannot attest this source") from error
 
+    def _in_write_transaction(self) -> bool:
+        depth = int(getattr(self.runtime, "_write_depth", 0) or 0)
+        if depth <= 0:
+            return False
+        owner_tid = getattr(self.runtime, "_write_owner_thread_id", None)
+        return owner_tid is None or owner_tid == get_ident()
+
+    def _prepare_record(self, context, *, stream, operation_id, now):
+        self._authorize(context, write=True, at=now)
+        experience = self.reader.read(context, stream, operation_id, now)
+        if experience is None:
+            return None
+        identity = self._identity(context, stream, operation_id)
+        reference = SourceRef(identity, OWNER, context.scope, VersionRef(identity, 1), experience.occurred_at)
+        payload, offset = self._payload(context, stream, operation_id, experience)
+        row = self.runtime.read_one("""SELECT * FROM sources WHERE source_id = ?
+            AND lineage_id = ? AND source_revision = 1""", (identity, identity))
+        existing_source = False
+        if row is not None:
+            original = _source_from_row(row)
+            require(self.memory.writer.sources.validate_reference(original.reference, observed_at=now))
+            experience = self._match_existing_projection(original, context, stream, operation_id, experience, now)
+            payload = original.payload
+            offset = original.payload.index("\n") + 1
+            existing_source = True
+        else:
+            batch = active_validation_batch(self.runtime, now)
+            if batch is not None and len(experience.sources) > 1:
+                prefetch_sources_in_batch(self.runtime, batch, experience.sources)
+        statements = []
+        for statement in experience.statements:
+            evidence = Evidence(reference, digest(payload), offset, offset + len(statement), digest(statement),
+                context.role_binding.role.subject_id, "observation")
+            statements.append({"text": statement, "evidence": (evidence,), "atoms": ()})
+            offset += len(statement) + 1
+        return experience, identity, reference, payload, tuple(statements), existing_source
+
     @outcome
     def record(self, context, *, stream, operation_id):
         """Trusted owner receipt IDs only; no inferred intention or model JSON input."""
-        with self.runtime.transaction():
-            now = self.tasks.now()
-            self._authorize(context, write=True, at=now)
-            experience = self.reader.read(context, stream, operation_id, now)
-            if experience is None:
+        prepared = None
+        prepared_at = None
+        prepared_epoch = None
+        # Perform read-heavy authorization, receipt decoding, and journal/source
+        # ancestry validation on a read-only WAL snapshot outside the write lock.
+        if not self._in_write_transaction():
+            prepared_at = self.tasks.now()
+            epoch_before = getattr(self.runtime, "_write_epoch", None)
+            with self.runtime.read_snapshot(), validation_batch(self.runtime, prepared_at):
+                prepared = self._prepare_record(context, stream=stream, operation_id=operation_id, now=prepared_at)
+            epoch_after = getattr(self.runtime, "_write_epoch", None)
+            if prepared is None:
                 return {"state": "not_completed", "view_id": None}
-            identity = self._identity(context, stream, operation_id)
-            reference = SourceRef(identity, OWNER, context.scope, VersionRef(identity, 1), experience.occurred_at)
-            payload, offset = self._payload(context, stream, operation_id, experience)
-            row = self.runtime.read_one("""SELECT * FROM sources WHERE source_id = ?
-                AND lineage_id = ? AND source_revision = 1""", (identity, identity))
-            if row is not None:
-                original = _source_from_row(row)
-                require(self.memory.writer.sources.validate_reference(original.reference, observed_at=now))
-                experience = self._match_existing_projection(original, context, stream, operation_id, experience, now)
-                payload = original.payload
-                offset = original.payload.index("\n") + 1
+            if epoch_before is not None and epoch_before == epoch_after:
+                prepared_epoch = epoch_after
+
+        with self.runtime.transaction():
+            current_epoch = getattr(self.runtime, "_write_epoch", None)
+            if prepared is not None and prepared_epoch is not None and current_epoch == prepared_epoch:
+                now = prepared_at
+                self._active()
             else:
-                require(self.memory.writer.sources.publish(SourceRecord(reference, context.audience,
-                    digest(payload), payload), observed_at=now))
-                link(self.runtime, reference, experience.sources, now)
-            statements = []
-            for statement in experience.statements:
-                evidence = Evidence(reference, digest(payload), offset, offset + len(statement), digest(statement),
-                    context.role_binding.role.subject_id, "observation")
-                statements.append({"text": statement, "evidence": (evidence,), "atoms": ()})
-                offset += len(statement) + 1
-            return require(self.memory.experiences.save(context, view_id=identity, expected_revision=0,
-                title=experience.title, statements=tuple(statements), entities=experience.entities,
-                occurred_at=experience.occurred_at, operation_key=identity))
+                now = self.tasks.now()
+                with validation_batch(self.runtime, now):
+                    prepared = self._prepare_record(context, stream=stream, operation_id=operation_id, now=now)
+                if prepared is None:
+                    return {"state": "not_completed", "view_id": None}
+            experience, identity, reference, payload, statements, existing_source = prepared
+            with validation_batch(self.runtime, now):
+                if not existing_source:
+                    require(self.memory.writer.sources.publish(SourceRecord(reference, context.audience,
+                        digest(payload), payload), observed_at=now))
+                    link(self.runtime, reference, experience.sources, now)
+                return require(self.memory.experiences.save(context, view_id=identity, expected_revision=0,
+                    title=experience.title, statements=statements, entities=experience.entities,
+                    occurred_at=experience.occurred_at, operation_key=identity))
 
     def _cursor_key(self, context):
         return CURSOR_PREFIX + digest([owner_key(context), context.scope])
 
+    @staticmethod
+    def _parse_cursor(saved):
+        cursor = json.loads(saved["value"]) if saved else {stream: 0 for stream in TABLES}
+        if (type(cursor) is not dict or set(cursor) != set(TABLES)
+                or any(type(value) is not int or value < 0 for value in cursor.values())):
+            raise TaskError("memory_activity_cursor_invalid", "receipt ingestion cursor is invalid")
+        return cursor
+
     @outcome
     def advance(self, context):
-        """Seek one finite page per stream; commit projections and cursor together.
+        """Seek one finite page per stream; keep read prep outside the write lock.
 
         Reading a global rowid page before owner filtering bounds database work
         even when other roles have many records. No per-wake history-sized scan.
         A transient missing owner stops that stream at its original receipt.
         """
-        with self.runtime.transaction() as connection:
+        key = self._cursor_key(context)
+        with self.runtime.read_snapshot() as connection:
             now = self.tasks.now()
             self._authorize(context, write=True, at=now)
-            key = self._cursor_key(context)
             saved = connection.execute("SELECT value FROM runtime_metadata WHERE key = ?", (key,)).fetchone()
-            cursor = json.loads(saved["value"]) if saved else {stream: 0 for stream in TABLES}
-            if (type(cursor) is not dict or set(cursor) != set(TABLES)
-                    or any(type(value) is not int or value < 0 for value in cursor.values())):
-                raise TaskError("memory_activity_cursor_invalid", "receipt ingestion cursor is invalid")
-            report = {"state": "ready", "examined": 0, "saved": 0, "skipped": 0, "more": False, "blocked": []}
+            cursor = self._parse_cursor(saved)
+            initial_cursor = dict(cursor)
             role_key = digest(self.reader.life.owner(context))
-            for stream, table in TABLES.items():
-                rows = connection.execute(f"SELECT rowid AS scan_id, * FROM {table} WHERE rowid > ? ORDER BY rowid LIMIT ?",
-                    (cursor[stream], self.page_size + 1)).fetchall()
-                report["more"] |= len(rows) > self.page_size
-                for row in rows[:self.page_size]:
-                    report["examined"] += 1
-                    if row["owner_key"] != role_key:
-                        report["skipped"] += 1
-                    else:
+            stream_pages = {
+                stream: connection.execute(
+                    f"SELECT rowid AS scan_id, * FROM {table} WHERE rowid > ? ORDER BY rowid LIMIT ?",
+                    (cursor[stream], self.page_size + 1),
+                ).fetchall()
+                for stream, table in TABLES.items()
+            }
+
+        report = {"state": "ready", "examined": 0, "saved": 0, "skipped": 0, "more": False, "blocked": []}
+        for stream, rows in stream_pages.items():
+            report["more"] |= len(rows) > self.page_size
+            for row in rows[:self.page_size]:
+                report["examined"] += 1
+                if row["owner_key"] != role_key:
+                    report["skipped"] += 1
+                else:
+                    with self.runtime.read_snapshot():
                         operation = require(self.reader.life.life.operations.get(row["operation_id"]))
                         target_context = self._operation_context(context, operation.operation.scope, now)
-                        if target_context is None:
+                    if target_context is None:
+                        report["skipped"] += 1
+                    else:
+                        result = self.record(target_context, stream=stream, operation_id=row["operation_id"])
+                        if result.is_success:
+                            report["saved" if result.unwrap()["view_id"] else "skipped"] += 1
+                        elif result.failure.code in TERMINAL_UNAVAILABLE or (
+                                target_context is not context and result.failure.code == "life_context_scope"):
                             report["skipped"] += 1
                         else:
-                            result = self.record(target_context, stream=stream, operation_id=row["operation_id"])
-                            if result.is_success:
-                                report["saved" if result.unwrap()["view_id"] else "skipped"] += 1
-                            elif result.failure.code in TERMINAL_UNAVAILABLE or (
-                                    target_context is not context and result.failure.code == "life_context_scope"):
-                                report["skipped"] += 1
-                            else:
-                                report["blocked"].append({"stream": stream, "operation_id": row["operation_id"],
-                                    "code": result.failure.code})
-                                report["state"] = "blocked"
-                                report["more"] = True
-                                break
-                    cursor[stream] = row["scan_id"]
-            connection.execute("""INSERT INTO runtime_metadata(key, value) VALUES (?, ?)
-                ON CONFLICT(key) DO UPDATE SET value = excluded.value""", (key, encode(cursor)))
-            return report
+                            report["blocked"].append({"stream": stream, "operation_id": row["operation_id"],
+                                "code": result.failure.code})
+                            report["state"] = "blocked"
+                            report["more"] = True
+                            break
+                cursor[stream] = row["scan_id"]
+
+        if saved is None or cursor != initial_cursor:
+            with self.runtime.transaction() as connection:
+                self._authorize(context, write=True, at=self.tasks.now())
+                current_saved = connection.execute("SELECT value FROM runtime_metadata WHERE key = ?", (key,)).fetchone()
+                if current_saved is not None:
+                    current_cursor = self._parse_cursor(current_saved)
+                    committed_cursor = {stream: max(current_cursor[stream], cursor[stream]) for stream in TABLES}
+                else:
+                    committed_cursor = cursor
+                connection.execute("""INSERT INTO runtime_metadata(key, value) VALUES (?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value = excluded.value""", (key, encode(committed_cursor)))
+        return report
 
     def close(self):
         self.closed = True
