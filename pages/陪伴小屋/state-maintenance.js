@@ -104,6 +104,12 @@ window.CompanionStateMaintenance = (() => {
     mood_update_probability:{label:"每轮更新心情的概率",type:"probability"},
     mood_update_max_delta:{label:"单轮最大变化幅度",type:"number",min:1,max:4},
     mood_decay_half_life_minutes:{label:"回归基线半衰期（分钟）",type:"number",min:5,max:1440},
+    mood_cross_window:{label:"跨窗口共享角色心情",type:"boolean",
+      help:"角色在私聊与群聊窗口间共享连续心绪状态（当前角色始终保持跨窗口连续）。"},
+    mood_interest_window_minutes:{label:"高关注事件影响时长（分钟）",type:"number",min:5,max:1440,
+      help:"刚聊完让角色在意的话题后，这段时间内情绪更易延续并受其影响（5–1440 分钟）。"},
+    mood_neutral_band:{label:"平稳心绪缓冲区半径",type:"number",min:1,max:4,
+      help:"心绪偏离基线不超过该幅度时视作自然平稳，避免轻微波动就被过度放大（1–4）。"},
     /* 每日巡视：V1 的日检节奏与保留天数，V2 由 humanized.py 消费。*/
     daily_state_patrol_enabled:{label:"启用每日状态巡视",type:"boolean"},
     daily_state_patrol_time:{label:"巡视时刻（HH:MM，本地时间）",type:"time"},
@@ -142,7 +148,8 @@ window.CompanionStateMaintenance = (() => {
       ...Object.keys(phases).map(key=>"cycle_"+key+"_days"),"cycle_expression_prompt","cycle_link_intensity","cycle_discomfort_chance","cycle_discomfort_types",
       ...Object.keys(phases).flatMap(key=>["cycle_"+key+"_energy","cycle_"+key+"_prompt","cycle_"+key+"_mood"]),
       "reply_cycle_hint_mode"],
-    mood:["mood_enabled","mood_update_probability","mood_update_max_delta","mood_decay_half_life_minutes"],
+    mood:["mood_enabled","mood_update_probability","mood_update_max_delta","mood_decay_half_life_minutes",
+      "mood_cross_window","mood_interest_window_minutes","mood_neutral_band"],
     patrol:["daily_state_patrol_enabled","daily_state_patrol_time","daily_state_patrol_retention_days","background_gate_engine"]};
   const fields=kind=>groups[kind]||[];
   const isTimezone=name=>name==="cycle_timezone"||name==="planning_timezone";
@@ -409,6 +416,9 @@ window.CompanionStateMaintenance = (() => {
       if(name==="maintenance_dialogue_max_chars"&&value===undefined)value=4000;
       if(name==="humanized_state_max_facets"&&value===undefined)value=0;
       if(name==="humanized_state_max_chars"&&value===undefined)value=0;
+      if(name==="mood_cross_window"&&value===undefined)value=true;
+      if(name==="mood_interest_window_minutes"&&value===undefined)value=120;
+      if(name==="mood_neutral_band"&&value===undefined)value=3;
       if(name==="planning_weather_location"&&locationParts)value=weatherLocationValue(locationParts);
       if(field.type==="number"||field.type==="range")value=Number(value);
       if(field.type==="probability")value=Number(value);
@@ -479,6 +489,9 @@ window.CompanionStateMaintenance = (() => {
       :name==="maintenance_dialogue_limit"&&rawVal===undefined?16
       :name==="maintenance_dialogue_max_chars"&&rawVal===undefined?4000
       :(name==="humanized_state_max_facets"||name==="humanized_state_max_chars")&&rawVal===undefined?0
+      :name==="mood_cross_window"&&rawVal===undefined?true
+      :name==="mood_interest_window_minutes"&&rawVal===undefined?120
+      :name==="mood_neutral_band"&&rawVal===undefined?3
       :rawVal;
     const text=title||spec.label;
     const base=`id="${id}" data-state-field="${name}"${ariaLabel?` aria-label="${e(ariaLabel)}"`:""}`;
@@ -697,7 +710,13 @@ window.CompanionStateMaintenance = (() => {
       return `${viewTabs}<div id="state-cycle-view-panel" class="state-cycle-view-panel" role="tabpanel" tabindex="0" aria-labelledby="state-cycle-view-${selectedCycleView}">${selectedCycleView==="expression"?expressionView:planView}</div>`;
     }
     if(draft.kind==="mood")return configGroup(1,"心情动力学","概率决定这一轮情绪是否变化，幅度决定一次最多变化多少，半衰期决定多久回归基线。",
-      configField("mood_enabled",values,e)+configField("mood_update_probability",values,e,{help:"取值 0–1；例如 0.35 表示 35%。"})+configField("mood_update_max_delta",values,e,{help:"取值 1–4；控制单轮的最大变化。"})+configField("mood_decay_half_life_minutes",values,e,{help:"取值 5–1440 分钟；半衰期越短，越快回归基线。"}));
+      configField("mood_enabled",values,e)
+      +configField("mood_update_probability",values,e,{help:"取值 0–1；例如 0.35 表示 35%。"})
+      +configField("mood_update_max_delta",values,e,{help:"取值 1–4；控制单轮的最大变化。"})
+      +configField("mood_decay_half_life_minutes",values,e,{help:"取值 5–1440 分钟；半衰期越短，越快回归基线。"})
+      +configField("mood_cross_window",values,e,{help:definitions.mood_cross_window.help})
+      +configField("mood_interest_window_minutes",values,e,{help:definitions.mood_interest_window_minutes.help})
+      +configField("mood_neutral_band",values,e,{help:definitions.mood_neutral_band.help}));
     if(draft.kind==="patrol")return '<aside class="laya-hub-jump-banner is-compact" role="note" aria-label="Laya 决策控制中心入口"><span class="laya-hub-jump-copy"><span>所有 Laya / JEV 开关（含每日巡检与后台预筛）现已汇总至「决策 → Laya 控制中心」，可一键统调</span></span><button type="button" class="laya-hub-jump-btn" data-laya-hub-jump data-go="manage" data-manage="decision" data-manage-subtab="laya" data-decision-view="laya">前往控制中心 ›</button></aside>'
       +configGroup(1,"每日状态巡视","只查看并记录，不推进数值（推进见「后台状态维护」）；使用角色本地时区，超过保留天数的报告会清除。",
       configField("daily_state_patrol_enabled",values,e)+configField("daily_state_patrol_time",values,e,{title:"巡视时刻",help:"按角色本地时区执行；建议在对话最少的时段运行。"})+configField("daily_state_patrol_retention_days",values,e,{title:"报告保留天数",stepper:true,help:"超过天数自动清除，取值范围 3–180 天。"}))
@@ -855,6 +874,9 @@ window.CompanionStateMaintenance = (() => {
     maintenance_dialogue_max_chars:["状态维护对话字数","后台状态对话上限","状态上下文预算"],
     humanized_state_max_facets:["状态表达维度","体感侧面上限","状态表达预算"],
     humanized_state_max_chars:["状态表达字数","状态表达上限","状态表达预算"],
+    mood_cross_window:["跨窗口共享心情","心情跨窗口","mood_cross_window","role.state.mood_cross_window"],
+    mood_interest_window_minutes:["心情关注窗口","高关注事件影响时长","mood_interest_window_minutes","role.state.mood_interest_window_minutes"],
+    mood_neutral_band:["心情平稳缓冲区","中性缓冲区","mood_neutral_band","role.state.mood_neutral_band"],
   };
   const SEARCH_CANONICAL_SECTION_OVERRIDES={
     background_gate_engine:"home",

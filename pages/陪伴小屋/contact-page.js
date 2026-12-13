@@ -1245,7 +1245,7 @@ window.CompanionContactPage = (() => {
         ${fieldBlock("免打扰 · 外圈", [
           toggle("quiet_enabled", "启用免打扰时段", "免打扰只决定「现在不开口」，不改动已登记的日程。"),
           timeRow("quiet_start", "开始", "quiet_end", "结束", span && span.from > span.to ? "跨午夜：" + hm(span.from) + " 至次日 " + hm(span.to) : "", {muted: !quietOn}),
-          `<details class="ct-timezone-override"${timezoneOpen ? " open" : ""}>
+          `<details class="ct-timezone-override" data-collapsible-id="contact.quiet-timezone"${(timezoneOpen || window.CompanionCollapsibleState?.isOpen?.("contact.quiet-timezone", false)) ? " open" : ""}>
             <summary>免打扰时区 · ${e(value("quiet_timezone") || "未设置")}</summary>
             ${textRow("quiet_timezone", "免打扰时区", "Asia/Shanghai", "节律盘、免打扰时段和小时活跃曲线使用此时区。同频陪伴可从这里读取用户时区。")}
           </details>`,
@@ -2033,7 +2033,7 @@ window.CompanionContactPage = (() => {
           : status === "available" ? `<span class="ct-chip is-ok">全局默认开启</span>`
           : `<span class="ct-chip">待配置</span>`}
       </div>
-      <details class="ct-purpose-guidance${guidanceDirty ? " is-dirty" : ""}"${guidanceMode !== "default" || guidanceDirty ? " open" : ""}>
+      <details class="ct-purpose-guidance${guidanceDirty ? " is-dirty" : ""}" data-collapsible-id="contact.purpose-guidance:${e(name)}"${(guidanceMode !== "default" || guidanceDirty || window.CompanionCollapsibleState?.isOpen?.(`contact.purpose-guidance:${name}`, false)) ? " open" : ""}>
         <summary class="ct-purpose-guidance-summary">
           <span>本轮表达指导（round_guidance）</span>
           <span class="ct-purpose-guidance-pill is-${e(guidanceMode)}">${e(PURPOSE_GUIDANCE_LABELS[guidanceMode])}</span>

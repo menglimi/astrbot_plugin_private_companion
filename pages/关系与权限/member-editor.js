@@ -458,6 +458,9 @@
     const input = element(rows ? "textarea" : options ? "select" : "input");
     input.name = name;
     input.setAttribute("aria-label", label);
+    if (section === "person_learning") {
+      input.setAttribute("data-search-key", `person.learning.${name}`);
+    }
     input.disabled = state.busy || state.loading || !!state.sectionErrors[section] || !!state.settingsError
       || !!state.pendingSave || !state.sections[section];
     if (boolean) { input.type = "checkbox"; input.checked = value; input.setAttribute("role", "switch"); }

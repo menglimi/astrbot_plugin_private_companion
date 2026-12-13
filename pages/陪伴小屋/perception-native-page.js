@@ -588,7 +588,8 @@ window.CompanionNativePerceptionPage = (() => {
     const title=section==="calendar"?"日期与历法":({model:"来源标识与表达偏好"})[section];
     const budgetSpecs = section === "model"
       ? contextBudgetFields.filter(([name]) => Object.hasOwn(draft.values, name)) : [];
-    const budgetsOpen = node.querySelector?.("[data-native-context-budgets]")?.open;
+    const budgetsOpen = Boolean(node.querySelector?.("[data-native-context-budgets]")?.open
+      || window.CompanionCollapsibleState?.isOpen?.("perception-native.context-budgets", false));
     const disabled = pending || busy ? "disabled" : "";
     const followUserBanner = section === "calendar" && status?.timezone_policy?.timezone_mode === "follow_user"
       ? `<div class="native-tz-callout" role="status" data-native-tz-callout="follow_user">`
@@ -600,12 +601,13 @@ window.CompanionNativePerceptionPage = (() => {
         <div class="perception-settings-heading-actions">${refreshButton("刷新")}${draft.stale ? `<button class="button small" type="button" data-native-action="rebase" data-native-section="${sourceSection}" ${busy ? "disabled" : ""}>采用最新版本</button>` : ""}<button class="button primary small" type="submit" ${busy ? "disabled" : ""}>${pending ? "核对原保存" : "保存设置"}</button></div></div>
       ${sourceSection === "model" ? modelLayerBanner(section) : ""}${followUserBanner}
       <fieldset class="perception-settings-grid native-perception-fieldset" ${disabled}>${specs.filter(([name]) => !contextBudgetNames.has(name)).map(spec => field(sourceSection, spec, draft)).join("")}</fieldset>
-      ${budgetSpecs.length ? `<details data-native-context-budgets ${budgetsOpen ? "open" : ""}><summary>私聊上下文取量（12 模块统一受安全上限约束）</summary>
+      ${budgetSpecs.length ? `<details data-native-context-budgets data-collapsible-id="perception-native.context-budgets" ${budgetsOpen ? "open" : ""}><summary>私聊上下文取量（12 模块统一受安全上限约束）</summary>
         <p class="native-budget-caption">策略值与安全上限分离：你的设置会在超过安全上限或父级总预算时自动收敛，下方实时显示「你的设置 / 安全上限 / 实际生效」。</p>
         <fieldset class="perception-settings-grid native-perception-fieldset" ${disabled}>${budgetSpecs.map(spec => field(sourceSection, spec, draft)).join("")}</fieldset></details>` : ""}
       <p class="perception-save-status ${draft.stale ? "native-perception-warning" : ""}" role="status" aria-live="polite">${esc(message)}</p>
     </form>`;
-    node.innerHTML = `${context(section)}<details class="perception-settings-disclosure" open><summary><span>${title}</span></summary>${formMarkup}</details>`;
+    const disclosureOpenAttr = window.CompanionCollapsibleState?.openAttr?.(`perception-native.section:${section}`, true) ?? " open";
+    node.innerHTML = `${context(section)}<details class="perception-settings-disclosure" data-collapsible-id="perception-native.section:${esc(section)}"${disclosureOpenAttr}><summary><span>${title}</span></summary>${formMarkup}</details>`;
   }
   function render(options) { for (const section of ["environment","calendar","model","news"]) renderSection(section, options); }
   async function load(options = {}) {
