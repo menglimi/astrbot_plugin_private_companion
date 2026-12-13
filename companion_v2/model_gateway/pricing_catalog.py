@@ -2185,9 +2185,9 @@ class PriceCatalogStore:
         if isinstance(data.get("sources"), dict):
             for sid, status in data["sources"].items():
                 if type(sid) is str and type(status) is dict:
-                    base["sources"][sid] = deepcopy(status)
+                    base["sources"][sid] = status
         if isinstance(data.get("prices"), dict):
-            base["prices"] = deepcopy(data["prices"])
+            base["prices"] = data["prices"]
         base["updated_at"] = data.get("updated_at") if type(data.get("updated_at")) is str else None
         return base
 

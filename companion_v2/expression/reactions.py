@@ -881,7 +881,7 @@ class ReactionLibrary:
         laya_service=None,
         llm_caller=None,
     ):
-        if not self.service.reaction_available(context, turn_id):
+        if not await asyncio.to_thread(self.service.reaction_available, context, turn_id):
             raise TaskError("reaction_unavailable", "reaction search is unavailable for this turn")
         accepted, result = await self._select(
             context,
@@ -899,11 +899,15 @@ class ReactionLibrary:
             laya_service=laya_service,
             llm_caller=llm_caller,
         )
-        if not self.service.reaction_available(context, turn_id):
-            raise TaskError("reaction_unavailable", "reaction search is unavailable for this turn")
         payload = {"kind": "reaction", "items": accepted,
                    "retrieval": {key: value for key, value in result.items() if key != "items"}}
-        self.store.offer(turn_id, call_id, self.service.ensure_reaction_catalog(context), payload)
+
+        def _commit_offer_sync():
+            if not self.service.reaction_available(context, turn_id):
+                raise TaskError("reaction_unavailable", "reaction search is unavailable for this turn")
+            self.store.offer(turn_id, call_id, self.service.ensure_reaction_catalog(context), payload)
+
+        await asyncio.to_thread(_commit_offer_sync)
         return payload
 
     def native_images(self, context, turn_id, call_id, payload):
@@ -1012,7 +1016,7 @@ class ReactionLibrary:
         use_softmax=None,
         rng=None,
     ):
-        check(context)
+        await asyncio.to_thread(check, context)
         if not gate_checked:
             app = getattr(self.service, "app", None)
             runtime = getattr(app, "runtime", None)

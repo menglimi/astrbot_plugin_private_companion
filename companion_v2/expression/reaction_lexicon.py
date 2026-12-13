@@ -101,6 +101,9 @@ def shared_clusters(
     return tuple(sorted(q_clusters & d_clusters))
 
 
+shared_clusters.is_active = lambda: _DEFAULT_ROUTER is not None and bool(_DEFAULT_ROUTER.is_ready)
+
+
 def query_terms(value: Any) -> tuple[str, ...]:
     """Clean deduplicated search bigrams without any hand-maintained synonym table."""
     return tuple(dict.fromkeys(terms(value)))

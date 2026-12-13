@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Mapping
 from copy import copy
 from dataclasses import dataclass
@@ -103,12 +104,54 @@ def build_fast_toolset(tools: list[Any]) -> ToolSet:
     return ToolSet(tools=items)
 
 
+_COMPILED_TOOL_VALIDATORS_LOCK = threading.Lock()
+_COMPILED_TOOL_VALIDATORS: OrderedDict[str, Any] = OrderedDict()
+_COMPILED_TOOL_VALIDATORS_MAX = 256
+
+
+def _get_or_compile_tool_validator(parameters_json: str) -> Any:
+    """Compile and cache a ``jsonschema`` validator for one static tool schema string."""
+    with _COMPILED_TOOL_VALIDATORS_LOCK:
+        cached = _COMPILED_TOOL_VALIDATORS.get(parameters_json)
+        if cached is not None:
+            _COMPILED_TOOL_VALIDATORS.move_to_end(parameters_json)
+            return cached
+    from jsonschema.validators import validator_for
+
+    schema = json.loads(parameters_json)
+    validator_cls = validator_for(schema)
+    validator_cls.check_schema(schema)
+    validator = validator_cls(schema)
+    with _COMPILED_TOOL_VALIDATORS_LOCK:
+        existing = _COMPILED_TOOL_VALIDATORS.get(parameters_json)
+        if existing is not None:
+            _COMPILED_TOOL_VALIDATORS.move_to_end(parameters_json)
+            return existing
+        _COMPILED_TOOL_VALIDATORS[parameters_json] = validator
+        while len(_COMPILED_TOOL_VALIDATORS) > _COMPILED_TOOL_VALIDATORS_MAX:
+            _COMPILED_TOOL_VALIDATORS.popitem(last=False)
+    return validator
+
+
+async def _validate_tool_arguments_async(parameters_json: str, arguments: Any) -> None:
+    """Validate tool arguments without blocking the event loop on cold metaschema lookup."""
+    with _COMPILED_TOOL_VALIDATORS_LOCK:
+        validator = _COMPILED_TOOL_VALIDATORS.get(parameters_json)
+        if validator is not None:
+            _COMPILED_TOOL_VALIDATORS.move_to_end(parameters_json)
+    if validator is None:
+        validator = await asyncio.to_thread(_get_or_compile_tool_validator, parameters_json)
+    validator.validate(arguments)
+
+
 def clear_core_reply_tool_caches() -> None:
-    """Clear static tool template, manifest, send-tool, and image-access caches."""
+    """Clear static tool template, manifest, compiled validator, send-tool, and image-access caches."""
     with _STATIC_TOOL_TEMPLATE_LOCK:
         _STATIC_TOOL_TEMPLATE_CACHE.clear()
     with _MANIFEST_CACHE_LOCK:
         _MANIFEST_CACHE_BY_APP.clear()
+    with _COMPILED_TOOL_VALIDATORS_LOCK:
+        _COMPILED_TOOL_VALIDATORS.clear()
     try:
         from .core_reply_native_send import clear_core_reply_send_tool_cache
         clear_core_reply_send_tool_cache()
@@ -1475,9 +1518,7 @@ class CoreReplyToolSession:
                 arguments = {k: v for k, v in arguments.items() if k != "caption"}
                 if isinstance(raw_caption, str):
                     hitchhike_caption = " ".join(raw_caption.split()).strip()[:300]
-            schema = json.loads(offered.spec.parameters_json)
-            from jsonschema import validate
-            validate(arguments, schema)
+            await _validate_tool_arguments_async(offered.spec.parameters_json, arguments)
             image_call_id = native_call_id(wrapper, action, arguments) if action in IMAGE_ACTIONS else None
             if action in {"image.generate", "image.edit"}:
                 from .core_reply_image_prompt import resolve_identity_reference_call
@@ -1485,7 +1526,7 @@ class CoreReplyToolSession:
                 offered = next((item for item in self.catalog() if item.spec.action == action), None)
                 if offered is None:
                     raise TaskError("core_tool_unavailable", "the identity-reference image route is unavailable")
-                validate(arguments, json.loads(offered.spec.parameters_json))
+                await _validate_tool_arguments_async(offered.spec.parameters_json, arguments)
             if offered.owner == "participation":
                 result = self.choose_participation(wrapper, arguments)
             elif action not in ANNOTATIONS:

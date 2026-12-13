@@ -422,14 +422,18 @@ async def _retrieve_core_reaction_image(event, reaction, *, authorize, delivery_
     core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
     semantic, context, turn_id = reaction["semantic"], reaction["context"], reaction["turn_id"]
     try:
-        settings = semantic.store.settings()
-        reaction_cfg = None
-        get_reaction_settings = getattr(semantic, "reaction_settings", None)
-        if callable(get_reaction_settings):
-            try:
-                reaction_cfg, _ = get_reaction_settings(context)
-            except Exception:
-                reaction_cfg = None
+        def _load_reaction_settings_sync():
+            store_settings = semantic.store.settings()
+            cfg_val = None
+            get_reaction_settings = getattr(semantic, "reaction_settings", None)
+            if callable(get_reaction_settings):
+                try:
+                    cfg_val, _ = get_reaction_settings(context)
+                except Exception:
+                    cfg_val = None
+            return store_settings, cfg_val
+
+        settings, reaction_cfg = await asyncio.to_thread(_load_reaction_settings_sync)
         reaction["attempted"] = True
         await authorize()
         prepared = core["prepared"]
@@ -450,7 +454,13 @@ async def _retrieve_core_reaction_image(event, reaction, *, authorize, delivery_
             gate_laya_decision = prepared.get("laya_decision")
             gate_turn_bundle = prepared.get("laya_turn_bundle") or prepared.get("turn_intent_bundle")
         app = getattr(semantic, "app", None)
-        engine = resolve_gate_engine(getattr(app, "runtime", None), context, prepared=prepared, field="sticker_gate_engine")
+        engine = await asyncio.to_thread(
+            resolve_gate_engine,
+            getattr(app, "runtime", None),
+            context,
+            prepared=prepared,
+            field="sticker_gate_engine",
+        )
         gate = await evaluate_sticker_gate(
             user_text=gate_user_text,
             reply_text=reaction.get("reply_text", ""),

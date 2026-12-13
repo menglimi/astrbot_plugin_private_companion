@@ -272,7 +272,10 @@ class SemanticService:
                 return False
             if item["kind"] == "reaction" and not self.reaction_enabled(context, cfg):
                 return False
-        current = self.store.get(item["owner"], item["kind"], item["id"])
+        try:
+            current = self.store.get(item["owner"], item["kind"], item["id"], include_content=False)
+        except TypeError:
+            current = self.store.get(item["owner"], item["kind"], item["id"])
         if not current["enabled"] or current["revision"] != item["revision"]:
             return False
         return self.slang.validate(item, context) if item["kind"] == "slang" else True
