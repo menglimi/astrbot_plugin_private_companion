@@ -665,6 +665,33 @@ class RoleLifeRuntime:
         horizon = activity.work.due_at + _OVERSLEEP_ALARM_HORIZON + timedelta(seconds=1)
         return self.calendar_wake_alarm(context, activity.started_at, horizon) is None
 
+    def _reconcile_wake_schedule(self, context, completed_activities, at: datetime) -> None:
+        from companion_v2.agenda.wake_reconciliation import reconcile_schedule_after_wake
+
+        if not completed_activities:
+            return
+        activities = (
+            completed_activities
+            if isinstance(completed_activities, (list, tuple))
+            else (completed_activities,)
+        )
+        for activity in activities:
+            work = getattr(activity, "work", None)
+            if getattr(work, "kind", None) != "sleep":
+                continue
+            started_at = getattr(activity, "started_at", None)
+            if started_at is None:
+                continue
+            try:
+                reconcile_schedule_after_wake(
+                    self.app,
+                    context,
+                    sleep_started_at=started_at,
+                    actual_wake_at=at,
+                )
+            except Exception:
+                continue
+
     def _schedule_wake_state_refresh(self, context, at: datetime | None = None) -> bool:
         sm = getattr(self.app, "state_maintenance", None)
         if sm is not None and hasattr(sm, "schedule_wake_refresh"):
@@ -940,6 +967,7 @@ class RoleLifeRuntime:
         now = self.app.now()
         saved = self.app.role_state.body_clock.finish(self.context, a, operation_id=operation_id,
             observed_at=now, checkpoint="已醒来，梦境由独立任务记录")
+        self._reconcile_wake_schedule(self.context, (saved,), now)
         self._schedule_wake_state_refresh(self.context, now)
         self.app.notify()
         emitter = getattr(self.app, "emit_extension_event", None) or getattr(self.runtime, "emit_extension_event", None)
@@ -1231,7 +1259,9 @@ class RoleLifeRuntime:
             self.authorize()
             now = self.app.now()
             resumed = self.app.role_state.body_clock.resume_due(self.context, observed_at=now)
-            if any(item.state is State.COMPLETED for item in resumed):
+            completed_resumed = tuple(item for item in resumed if item.state is State.COMPLETED)
+            if completed_resumed:
+                self._reconcile_wake_schedule(self.context, completed_resumed, now)
                 self._schedule_wake_state_refresh(self.context, now)
             self.sync_active_sleep_alarm(self.context, now)
             for sleeping in self.app.role_state.body_clock.active(self.context, "sleep"):
@@ -1390,6 +1420,7 @@ class RoleLifeRuntime:
                 allow_oversleep=lambda activity: self.should_allow_oversleep(self.context, activity, now),
             )
             if completed:
+                self._reconcile_wake_schedule(self.context, completed, now)
                 self._schedule_wake_state_refresh(self.context, now)
 
         await asyncio.to_thread(finish)

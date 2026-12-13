@@ -62,6 +62,12 @@ from .ownership import role_owner, role_schedule_key
 from . import humanized
 from . import mood
 from .continuity import read_active_life_lease
+from .routine_settlement import (
+    RECENTLY_ENDED_LOOKBACK,
+    SETTLED_ROUTINE_LOOKBACK,
+    build_settled_routine_receipts,
+    classify_routine_kind,
+)
 from .cycle_prompts import (
     MAINTENANCE as CYCLE_MAINTENANCE,
     PHASE_HINTS as CYCLE_PHASE_HINTS,
@@ -182,13 +188,25 @@ def _schedule_at(calendar, at, timezone_name):
         zone = ZoneInfo(timezone_name or "Asia/Shanghai")
     except (ZoneInfoNotFoundError, ValueError, TypeError):
         zone = at.tzinfo
-    current, upcoming = [], []
+    current, upcoming, recently_ended = [], [], []
+    recent_cutoff = at - RECENTLY_ENDED_LOOKBACK
     for item in calendar.get("items", ()):
         if item["kind"] not in ("role_plan", "commitment") or item["state"] != "accepted":
             continue
         start = _parse_iso_moment(item["start"])
         end = _parse_iso_moment(item["end"])
         if end <= at:
+            if end >= recent_cutoff:
+                ended_entry = {
+                    "title": item["title"],
+                    "start": start.astimezone(zone).isoformat(timespec="minutes"),
+                    "end": end.astimezone(zone).isoformat(timespec="minutes"),
+                    "ended_minutes_ago": max(0, int((at - end).total_seconds() // 60)),
+                }
+                routine_kind = classify_routine_kind(item)
+                if routine_kind is not None:
+                    ended_entry["activity_kind"] = routine_kind
+                recently_ended.append((end, ended_entry))
             continue
         period = {"title": item["title"],
                   "start": start.astimezone(zone).isoformat(timespec="minutes"),
@@ -198,9 +216,12 @@ def _schedule_at(calendar, at, timezone_name):
         else:
             upcoming.append((start, period))
     next_start = min((start for start, _ in upcoming), default=None)
+    recently_ended.sort(key=lambda pair: pair[0], reverse=True)
     return {"now_local": at.astimezone(zone).isoformat(timespec="minutes"),
             "partial": calendar.get("partial", False) or calendar.get("state") == "unavailable",
-            "current": current, "next": [period for start, period in upcoming if start == next_start]}
+            "current": current,
+            "next": [period for start, period in upcoming if start == next_start],
+            "recently_ended": [entry for _, entry in recently_ended[:4]]}
 
 
 CALENDAR_BOUNDARY_CUSHION_SECONDS = 90
@@ -1394,10 +1415,22 @@ class StateMaintenance:
             if isinstance(active_life_lease, dict) else None
         )
         idle_tz = self._idle_timezone(settings, context)
+        settled_nodes = [
+            (r["occurrence_id"], r["sequence"], r["activity_kind"], r["ended_at_utc"])
+            for r in build_settled_routine_receipts(
+                calendar,
+                at=now,
+                timezone_name=idle_tz,
+                sleep_execution=sleep_execution,
+                activities=activities,
+                active_life_lease=active_life_lease,
+            )
+        ]
         return digest({
             "settings_token": token,
             "effective_timezone": idle_tz,
             "calendar": calendar_nodes,
+            "settled_routines": settled_nodes,
             "activities": activity_nodes,
             "sleep": sleep_node,
             "cycle": cycle_node,
@@ -1982,6 +2015,11 @@ class StateMaintenance:
         skill_materials, growth_refs, skills_partial = self._skills(context, now)
         materials = materials + skill_materials
         calendar, activities = self._calendar(context, now), self.service.activity_context(context)
+        recent_calendar = (
+            calendar
+            if calendar.get("state") == "unavailable"
+            else self._calendar(context, now, start=now - SETTLED_ROUTINE_LOOKBACK)
+        )
         dependencies = list(record["sources"]) if record and previous["state"] != "unavailable" and self.service.evidence.visible(context, record["sources"]) else []
         cycle_timeline, cycle_sources = self.service.cycles.preview(context, settings, now)
         dependencies.extend(json.loads(encode(cycle_sources)))
@@ -1999,7 +2037,8 @@ class StateMaintenance:
             "previous": previous,
             "review_appointment": review,
             "settings": settings, "token": token, "sources": sources, "materials": materials,
-            "calendar": calendar, "activities": activities, "cycle_timeline": cycle_timeline,
+            "calendar": calendar, "recent_calendar": recent_calendar,
+            "activities": activities, "cycle_timeline": cycle_timeline,
             "today": self._today(settings, now, context),
             "mood_round": mood_round,
             "sleep_execution": self.service.body_clock.read(context, now=now, sleep_enabled=sleep_enabled),
@@ -2081,6 +2120,10 @@ class StateMaintenance:
                 raise TaskError("state_changed", "state changed during maintenance")
             if self._calendar(spec.context, job["at"]) != job["calendar"] or self.service.activity_context(spec.context) != job["activities"]:
                 raise TaskError("state_material_changed", "calendar or actual activity changed during maintenance")
+            if ("recent_calendar" in job
+                    and job["calendar"].get("state") != "unavailable"
+                    and self._calendar(spec.context, job["at"], start=job["at"] - SETTLED_ROUTINE_LOOKBACK) != job["recent_calendar"]):
+                raise TaskError("state_material_changed", "recent calendar changed during maintenance")
             if self.service.body_clock.read(spec.context, now=job["at"]) != job["sleep_execution"]:
                 raise TaskError("state_material_changed", "physical sleep changed in another window")
             if self._skills_changed(job, spec.context, at):
@@ -2295,8 +2338,17 @@ class StateMaintenance:
             job["cycle_timeline"], enabled=job["settings"]["cycle_enabled"],
             default_guidance="state_cycle" not in overrides,
         )
+        schedule_source = job.get("recent_calendar") or job["calendar"]
+        settled_routine_receipts = build_settled_routine_receipts(
+            schedule_source,
+            at=job["at"],
+            timezone_name=tz_policy.effective_role_timezone,
+            sleep_execution=sleep_execution,
+            activities=job["activities"],
+            active_life_lease=job.get("active_life_lease"),
+        )
         now_schedule = {
-            **_schedule_at(job["calendar"], job["at"], tz_policy.effective_role_timezone),
+            **_schedule_at(schedule_source, job["at"], tz_policy.effective_role_timezone),
             "timezone": tz_policy.effective_role_timezone,
             "timezone_mode": tz_policy.effective_mode,
             "is_cross_timezone": tz_policy.is_cross_timezone,
@@ -2311,6 +2363,7 @@ class StateMaintenance:
             "previous_simulation": previous, "settings": _maintenance_settings(job["settings"]),
             "cycle_timeline": job["cycle_timeline"], "calendar_plans": job["calendar"],
             "now_schedule": now_schedule,
+            "settled_routine_receipts": settled_routine_receipts,
             "mood_settlement": {
                 "axes_initialized": bool(mood_round["axes"]),
                 "gate": mood_round["gate"],

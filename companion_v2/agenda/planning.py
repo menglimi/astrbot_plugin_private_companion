@@ -1065,22 +1065,59 @@ class CalendarPlanning:
             state_record = service.records.get(context, "current")
         except TaskError:
             return False
-        if not isinstance(state_record, dict):
-            return False
-        values = state_record.get("values")
-        if not isinstance(values, dict) or values.get("hunger_level") not in ("sated", "full"):
-            return False
-        raw_updated = state_record.get("updated_at")
-        if not isinstance(raw_updated, str) or not raw_updated:
+        if isinstance(state_record, dict):
+            values = state_record.get("values")
+            if isinstance(values, dict) and values.get("hunger_level") in ("sated", "full"):
+                raw_updated = state_record.get("updated_at")
+                if isinstance(raw_updated, str) and raw_updated:
+                    try:
+                        updated_at = datetime.fromisoformat(raw_updated)
+                    except ValueError:
+                        updated_at = None
+                    if updated_at is not None and updated_at.tzinfo is not None and at.tzinfo is not None:
+                        age = at - updated_at
+                        if timedelta(0) <= age <= _SATED_REFINE_SUPPRESS_WINDOW:
+                            return True
+        return self._recently_settled_meal_suppresses_refine(context, item, at)
+
+    def _recently_settled_meal_suppresses_refine(self, context, item, at) -> bool:
+        """Suppress refining a duplicate meal right after an earlier meal block settled."""
+        from companion_v2.role_work.state.routine_settlement import (
+            build_settled_routine_receipts,
+            latest_settled_receipt,
+        )
+
+        if at.tzinfo is None:
             return False
         try:
-            updated_at = datetime.fromisoformat(raw_updated)
-        except ValueError:
+            window_start = at - _SATED_REFINE_SUPPRESS_WINDOW
+            page = self.app.calendar.occurrences(context, start=window_start, end=at, kinds=("role_plan",))
+            prior_items = [
+                occ for occ in (page.get("items") or ())
+                if isinstance(occ, dict) and occ.get("id") != item.get("id")
+            ]
+            if not prior_items:
+                return False
+            body_clock = getattr(self.app.role_state, "body_clock", None)
+            sleep_exec = body_clock.read(context, now=at) if body_clock is not None else None
+            activities = self.app.role_state.activity_context(context)
+            settled = build_settled_routine_receipts(
+                prior_items,
+                at=at,
+                timezone_name="UTC",
+                sleep_execution=sleep_exec,
+                activities=activities,
+                active_life_lease=read_active_life_lease(self.runtime, context, now=at),
+                lookback=_SATED_REFINE_SUPPRESS_WINDOW,
+            )
+            return latest_settled_receipt(
+                settled,
+                activity_kind="meal",
+                at=at,
+                max_age=_SATED_REFINE_SUPPRESS_WINDOW,
+            ) is not None
+        except Exception:
             return False
-        if updated_at.tzinfo is None or at.tzinfo is None:
-            return False
-        age = at - updated_at
-        return timedelta(0) <= age <= _SATED_REFINE_SUPPRESS_WINDOW
 
     def _should_auto_refine(self, context, item, series, at):
         """Coalesce automatic per-slot refine calls to sparse, recurring, or event-changed items.
