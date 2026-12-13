@@ -2,7 +2,6 @@
 
 from copy import copy, deepcopy
 
-from astrbot.core.agent.tool import ToolSet
 from astrbot.core.message.components import Image
 from astrbot.core.message.message_event_result import MessageChain
 from astrbot.core.platform.message_session import MessageSession
@@ -24,6 +23,7 @@ from .core_reply import CORE_REPLY_CONTEXT_EXTRA, assert_core_reply_connection, 
 from .core_reply_image_delivery import observe_generated_image_send
 from .core_reply_presentation import present_core_reply_message
 from .core_reply_media_delivery import native_reply_messages, native_wire_message
+from .tool_validation import init_validated_tool, toolset_of
 
 
 async def native_send_result(event, message, sending):
@@ -226,9 +226,9 @@ class CurrentReplySendTool(SendMessageToUserTool):
                             "需要投递媒体或单独发送进度时，可使用此工具。")
         description += ("\n最终回复不要复述已送达的正文或语音，只补充对方还没收到的新内容。"
                         "已经答完整时可以直接结束，避免换几个字再说一遍。")
-        super().__init__(name=original.name, description=description,
-                         parameters=deepcopy(original.parameters), active=original.active,
-                         handler_module_path=original.handler_module_path)
+        init_validated_tool(self, SendMessageToUserTool, name=original.name, description=description,
+                            parameters=deepcopy(original.parameters), active=original.active,
+                            handler_module_path=original.handler_module_path)
         self._original, self._event, self._state = original, event, state
         self._prepared, self._origin, self._submit = state["prepared"], event.unified_msg_origin, submit
 
@@ -279,6 +279,6 @@ def inject_core_reply_send_tool(event, req, *, submit=None):
         replacements.append(CurrentReplySendTool(original, event, state, submit)
                             if isinstance(original, SendMessageToUserTool) and original.handler is None else tool)
     if any(new is not old for new, old in zip(replacements, tools)):
-        req.func_tool = ToolSet(tools=replacements)
+        req.func_tool = toolset_of(replacements)
         return True
     return False
