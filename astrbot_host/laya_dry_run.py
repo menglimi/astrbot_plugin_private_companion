@@ -17,6 +17,74 @@ from time import perf_counter
 from typing import Any
 
 from companion_v2.conversation import private_closing
+try:
+    from companion_v2.conversation.group_view_rhythm import (
+        DEFAULT_WAIT_WATCH_SECONDS,
+        MAX_CONSECUTIVE_WAITS,
+        deterministic_view_draw,
+        regular_turn_budget,
+        resolve_talk_value,
+        view_probability,
+    )
+except ImportError:
+    from companion_v2.execution.models import digest as _rhythm_digest
+
+    _GROUP_TALK_VALUE_PRESETS = {
+        "off": 0.0,
+        "quiet": 0.15,
+        "normal": 0.35,
+        "active": 0.60,
+    }
+    DEFAULT_WAIT_WATCH_SECONDS = 12.0
+    MAX_CONSECUTIVE_WAITS = 3
+
+    def resolve_talk_value(raw: Any, *, default: float = 0.0) -> float:
+        def _clamp(value: float) -> float:
+            return max(0.0, min(1.0, value))
+
+        if raw is None or isinstance(raw, bool):
+            return _clamp(float(default))
+        if isinstance(raw, str):
+            key = raw.strip().lower()
+            if not key:
+                return _clamp(float(default))
+            if key in _GROUP_TALK_VALUE_PRESETS:
+                return _GROUP_TALK_VALUE_PRESETS[key]
+            try:
+                parsed = float(key)
+            except ValueError:
+                return _clamp(float(default))
+            return _clamp(parsed) if math.isfinite(parsed) else _clamp(float(default))
+        if isinstance(raw, (int, float)):
+            parsed = float(raw)
+            return _clamp(parsed) if math.isfinite(parsed) else _clamp(float(default))
+        return _clamp(float(default))
+
+    def view_probability(talk_value: Any) -> float:
+        v = resolve_talk_value(talk_value)
+        return round(v * v, 6)
+
+    def regular_turn_budget(talk_value: Any) -> int:
+        v = resolve_talk_value(talk_value)
+        if v <= 0.0:
+            return 0
+        cap = 8 if v < 0.5 else 16
+        return min(cap, max(1, math.ceil(16.0 * v)))
+
+    def deterministic_view_draw(
+        scope_key: str,
+        event_id: str,
+        probability: float,
+        *,
+        salt: str = "natural_view",
+    ) -> bool:
+        if probability <= 0.0:
+            return False
+        if probability >= 1.0:
+            return True
+        token = _rhythm_digest(["group-view-rhythm.v1", salt, str(scope_key), str(event_id)])
+        sample = int(token[:16], 16) / float(1 << 64)
+        return sample < probability
 from companion_v2.conversation.multimodal_gate import evaluate_sticker_gate
 from companion_v2.conversation.private_closing import closing_categories
 from companion_v2.decision import LayaDecisionService, LayaSettingsStore
@@ -30,13 +98,26 @@ from companion_v2.decision.prompt import (
     render_private_closing_state,
     render_qq_pre_reply_reaction_state,
 )
+from companion_v2.decision.schemas import TEMPORAL_RECALL_SCOPE_CHOICES
 from companion_v2.decision.turn_intent_bundle import (
+    TurnIntentBundle,
     compose_turn_intent_questions,
     parse_turn_intent_bundle,
     render_turn_intent_state,
 )
+try:
+    from companion_v2.expression.post_reply_sticker import (
+        DEFAULT_POST_REPLY_STICKER_MIN_SCORE,
+        DEFAULT_POST_REPLY_STICKER_PROBABILITY,
+        SUPPRESSED_TURN_POSTURES,
+    )
+except ImportError:
+    DEFAULT_POST_REPLY_STICKER_MIN_SCORE = 0.74
+    DEFAULT_POST_REPLY_STICKER_PROBABILITY = 0.38
+    SUPPRESSED_TURN_POSTURES = frozenset({"serious", "distressed", "hostile"})
 
 from .laya_client import LayaDecisionClient
+from .laya_manifest import memory_companion_laya_status
 from .private_reply_decision import (
     HEAD as _PRIVATE_REPLY_HEAD,
     QUESTIONS as _PRIVATE_REPLY_QUESTIONS,
@@ -98,6 +179,18 @@ _QQ_EMOJI_LABELS = {
     "surprised": "贴 😲 惊讶",
     "smile": "贴 😊 可爱微笑",
     "skip": "严肃或不适语境，跳过贴表情",
+}
+_TEMPORAL_RECALL_SUMMARIES = {
+    "none": "未提及特定历史时间窗，走常规混合记忆检索",
+    "recent_moments": "指向刚才/几分钟内，优先缩窄到极近期片段",
+    "today_morning": "指向今天早上/上午时段记忆",
+    "today_noon": "指向今天中午/午休时段记忆",
+    "today_afternoon": "指向今天下午时段记忆",
+    "today_evening": "指向今天晚上/傍晚时段记忆",
+    "today_all": "指向今天全天范围记忆",
+    "yesterday": "指向昨天/昨晚范围记忆",
+    "recent_days": "指向这几天/近一周范围记忆",
+    "specific_past": "指向更早历史时段或明确往事",
 }
 
 
@@ -167,7 +260,7 @@ def _backend_ready(service: LayaDecisionService, values: Mapping[str, Any]) -> t
     return True, ""
 
 
-async def _run_turn_intent_bundle(
+async def _evaluate_turn_intent_bundle(
     service: LayaDecisionService,
     values: Mapping[str, Any],
     *,
@@ -175,7 +268,7 @@ async def _run_turn_intent_bundle(
     scope_kind: str,
     ready: bool,
     not_ready_reason: str,
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], TurnIntentBundle | None]:
     label = "单次意图汇总"
     started = perf_counter()
     if not values.get("turn_intent_bundle_enabled", True):
@@ -188,7 +281,7 @@ async def _run_turn_intent_bundle(
             latency_ms=0,
             engine="skipped",
             skipped_reason="turn_intent_bundle_disabled",
-        )
+        ), None
     if not ready:
         return _card(
             module="turn_intent_bundle",
@@ -199,7 +292,7 @@ async def _run_turn_intent_bundle(
             latency_ms=0,
             engine="skipped",
             skipped_reason=not_ready_reason,
-        )
+        ), None
     facts = {"scope_kind": scope_kind, "message_kind": "text", "user_text": text}
     questions = compose_turn_intent_questions(
         scope_kind=scope_kind,
@@ -226,7 +319,7 @@ async def _run_turn_intent_bundle(
             latency_ms=round((perf_counter() - started) * 1000),
             engine="rules",
             fallback_reason=str(getattr(error, "code", None) or type(error).__name__),
-        )
+        ), None
     elapsed = round((perf_counter() - started) * 1000)
     if res.get("status") != "ok":
         return _card(
@@ -238,7 +331,7 @@ async def _run_turn_intent_bundle(
             latency_ms=elapsed,
             engine="skipped",
             skipped_reason=str(res.get("reason") or "laya_skipped"),
-        )
+        ), None
     answers = res.get("answers") or {}
     bundle = parse_turn_intent_bundle(answers, asked_questions=questions, scope_kind=scope_kind)
     confs = [c for a in answers.values() if (c := _extract_answer_confidence(a)) is not None]
@@ -258,7 +351,27 @@ async def _run_turn_intent_bundle(
         confidence=avg_conf,
         latency_ms=elapsed,
         engine="laya",
+    ), bundle
+
+
+async def _run_turn_intent_bundle(
+    service: LayaDecisionService,
+    values: Mapping[str, Any],
+    *,
+    text: str,
+    scope_kind: str,
+    ready: bool,
+    not_ready_reason: str,
+) -> dict[str, Any]:
+    card, _bundle = await _evaluate_turn_intent_bundle(
+        service,
+        values,
+        text=text,
+        scope_kind=scope_kind,
+        ready=ready,
+        not_ready_reason=not_ready_reason,
     )
+    return card
 
 
 async def _run_private_debounce(
@@ -925,6 +1038,337 @@ async def _run_group_repeat(
     )
 
 
+def _runtime_section(plugin_config: Mapping[str, Any] | None) -> Mapping[str, Any]:
+    if not isinstance(plugin_config, Mapping):
+        return {}
+    section = plugin_config.get("runtime")
+    return section if isinstance(section, Mapping) else {}
+
+
+def _safe_unit_float(value: Any, default: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        return default
+    num = float(value)
+    if not math.isfinite(num) or not 0.0 <= num <= 1.0:
+        return default
+    return num
+
+
+def _build_group_view_rhythm_card(
+    *,
+    text: str,
+    wakeup_card: Mapping[str, Any],
+    plugin_config: Mapping[str, Any] | None,
+    ready: bool,
+    not_ready_reason: str,
+) -> dict[str, Any]:
+    """Zero-side-effect preview of group natural-view draw and Laya wait-observe timer."""
+    label = "群聊自然看群观望节奏"
+    runtime_cfg = _runtime_section(plugin_config)
+    talk_value = resolve_talk_value(runtime_cfg.get("group_talk_value", 0.0))
+    prob = view_probability(talk_value)
+    budget = regular_turn_budget(talk_value)
+    wait_sec = int(DEFAULT_WAIT_WATCH_SECONDS)
+
+    if wakeup_card.get("engine") == "laya" and wakeup_card.get("verdict") == "wait":
+        if talk_value > 0.0:
+            summary = (
+                f"Laya 判定先观望：触发 {wait_sec}s 观望计时（最多连等 {MAX_CONSECUTIVE_WAITS} 次）；"
+                f"当前活跃度 talk_value={talk_value:.2f}（看群概率 {prob * 100:.1f}%，周期预算 {budget} 轮）"
+            )
+        else:
+            summary = (
+                f"Laya 判定先观望：触发 {wait_sec}s 观望计时（最多连等 {MAX_CONSECUTIVE_WAITS} 次；"
+                "全局 talk_value=0.00，仅在角色/窗口开启活跃度后启用自然抽样）"
+            )
+        return _card(
+            module="group_view_rhythm",
+            label=label,
+            verdict="wait_observe",
+            tone="wait",
+            summary=summary,
+            confidence=_safe_confidence(wakeup_card.get("confidence")),
+            latency_ms=int(wakeup_card.get("latency_ms") or 0),
+            engine="laya",
+        )
+
+    if talk_value <= 0.0:
+        return _card(
+            module="group_view_rhythm",
+            label=label,
+            verdict="disabled",
+            tone="neutral",
+            summary="全局群聊自然活跃度为 0.00，仅保留显式 @ 与既有唤醒策略（若角色/窗口单独设置了 talk_value 将在实聊生效）",
+            latency_ms=0,
+            engine="skipped",
+            skipped_reason="group_talk_value_disabled",
+        )
+
+    admit = deterministic_view_draw("dry_run:group", text, prob, salt="natural_view")
+    fallback = not_ready_reason if not ready else ""
+    if admit:
+        summary = (
+            f"talk_value={talk_value:.2f}（P_view={prob * 100:.1f}%，周期预算 {budget} 轮）："
+            + (
+                "本句命中自然看群抽样，进入 Laya 观望/插话评估"
+                if ready
+                else "本句命中自然看群抽样，但 Laya 未就绪，仅在开启无 Laya 回退时生效"
+            )
+        )
+        return _card(
+            module="group_view_rhythm",
+            label=label,
+            verdict="natural_view",
+            tone="allow",
+            summary=summary,
+            confidence=round(prob, 4),
+            latency_ms=0,
+            engine="rules",
+            fallback_reason=fallback,
+        )
+
+    summary = (
+        f"talk_value={talk_value:.2f}（P_view={prob * 100:.1f}%，周期预算 {budget} 轮）："
+        "本句未命中自然看群抽样，安静跳过不耗模型"
+    )
+    return _card(
+        module="group_view_rhythm",
+        label=label,
+        verdict="skip_quiet",
+        tone="silence",
+        summary=summary,
+        confidence=round(1.0 - prob, 4),
+        latency_ms=0,
+        engine="rules",
+        fallback_reason=fallback,
+    )
+
+
+async def _build_post_reply_sticker_card(
+    *,
+    text: str,
+    bundle: TurnIntentBundle | None,
+    bundle_card: Mapping[str, Any],
+    plugin_config: Mapping[str, Any] | None,
+    ready: bool,
+    not_ready_reason: str,
+) -> dict[str, Any]:
+    """Zero-side-effect preview of the post-reply sticker guard (never sends or mutates cooldowns)."""
+    label = "回复后极速表情补片护栏"
+    runtime_cfg = _runtime_section(plugin_config)
+    enabled = runtime_cfg.get("post_reply_sticker_enabled") is True
+    min_score = _safe_unit_float(runtime_cfg.get("post_reply_sticker_min_score"), DEFAULT_POST_REPLY_STICKER_MIN_SCORE)
+    send_prob = _safe_unit_float(runtime_cfg.get("post_reply_sticker_probability"), DEFAULT_POST_REPLY_STICKER_PROBABILITY)
+
+    has_bundle = bundle is not None and bundle.source != "fallback"
+    pref = str(bundle.sticker_pref_signal or "none").strip().lower() if has_bundle else "none"
+    posture = str(bundle.turn_posture or "casual").strip().lower() if has_bundle else "casual"
+    bundle_latency = int(bundle_card.get("latency_ms") or 0) if has_bundle else 0
+
+    if not enabled:
+        extra = ""
+        if has_bundle and (pref == "opt_out" or posture in SUPPRESSED_TURN_POSTURES):
+            extra = f"；同时本轮意图包护栏也会抑制补发（posture={posture}，pref={pref}）"
+        return _card(
+            module="post_reply_sticker",
+            label=label,
+            verdict="disabled",
+            tone="neutral",
+            summary=f"群聊回复后表情补片当前未开启，不会补发表情{extra}",
+            latency_ms=0,
+            engine="skipped",
+            skipped_reason="post_reply_sticker_disabled",
+        )
+
+    if has_bundle:
+        if pref == "opt_out":
+            return _card(
+                module="post_reply_sticker",
+                label=label,
+                verdict="suppress_sticker",
+                tone="silence",
+                summary="意图包识别到用户拒收表情（sticker_pref_signal=opt_out），护栏拦截补发（不实际发送）",
+                latency_ms=bundle_latency,
+                engine="laya",
+            )
+        if posture in SUPPRESSED_TURN_POSTURES:
+            return _card(
+                module="post_reply_sticker",
+                label=label,
+                verdict="suppress_sticker",
+                tone="silence",
+                summary=f"当前交流姿态偏严肃或敏感（turn_posture={posture}），护栏拦截补发（不实际发送）",
+                latency_ms=bundle_latency,
+                engine="laya",
+            )
+        if send_prob <= 0.0:
+            return _card(
+                module="post_reply_sticker",
+                label=label,
+                verdict="suppress_sticker",
+                tone="neutral",
+                summary=f"护栏放行（posture={posture}），但触发概率设为 0%，不会补发（契合度阈值 {min_score:.2f}）",
+                latency_ms=bundle_latency,
+                engine="rules",
+            )
+        return _card(
+            module="post_reply_sticker",
+            label=label,
+            verdict="allow_sticker",
+            tone="allow",
+            summary=(
+                f"护栏放行（posture={posture}，pref={pref}）：回复后按最低契合度 {min_score:.2f}、"
+                f"触发概率 {send_prob * 100:.0f}% 预览匹配（不实际发送）"
+            ),
+            latency_ms=bundle_latency,
+            engine="laya",
+        )
+
+    started = perf_counter()
+    tier1 = await evaluate_sticker_gate(user_text=text, engine="rules_only")
+    elapsed = round((perf_counter() - started) * 1000)
+    fallback = not_ready_reason or str(bundle_card.get("skipped_reason") or bundle_card.get("fallback_reason") or "")
+    if not tier1.allow:
+        return _card(
+            module="post_reply_sticker",
+            label=label,
+            verdict="suppress_sticker",
+            tone="silence",
+            summary=f"0ms 规则护栏抑制补发（{tier1.reason}），未实际发送",
+            latency_ms=elapsed,
+            engine="rules",
+            fallback_reason=fallback,
+        )
+    if send_prob <= 0.0:
+        return _card(
+            module="post_reply_sticker",
+            label=label,
+            verdict="suppress_sticker",
+            tone="neutral",
+            summary=f"触发概率设为 0%，不会补发（契合度阈值 {min_score:.2f}）",
+            latency_ms=elapsed,
+            engine="rules",
+            fallback_reason=fallback,
+        )
+    return _card(
+        module="post_reply_sticker",
+        label=label,
+        verdict="allow_sticker",
+        tone="allow",
+        summary=(
+            f"意图包未就绪，0ms 规则暂放行：回复后按最低契合度 {min_score:.2f}、"
+            f"触发概率 {send_prob * 100:.0f}% 预览匹配（不实际发送）"
+        ),
+        latency_ms=elapsed,
+        engine="rules",
+        fallback_reason=fallback,
+    )
+
+
+async def _run_temporal_recall_scope(
+    service: LayaDecisionService,
+    *,
+    text: str,
+    ready: bool,
+    not_ready_reason: str,
+    astrbot_context: Any = None,
+) -> dict[str, Any]:
+    """Zero-side-effect preview of the ``temporal_recall_scope`` bundle head."""
+    label = "时间回溯跨度识别"
+    started = perf_counter()
+    if not ready:
+        return _card(
+            module="temporal_recall_scope",
+            label=label,
+            verdict="skipped",
+            tone="neutral",
+            summary="Laya 尚未就绪，时间回溯跨度识别跳过（回退记忆插件本地时间规则）",
+            latency_ms=0,
+            engine="skipped",
+            skipped_reason=not_ready_reason,
+        )
+    question = compose_turn_intent_questions(
+        scope_kind="private",
+        include_temporal_recall_scope=True,
+    ).get("temporal_recall_scope")
+    if not isinstance(question, Mapping):
+        return _card(
+            module="temporal_recall_scope",
+            label=label,
+            verdict="skipped",
+            tone="neutral",
+            summary="当前意图包未注册时间回溯语义头，已跳过",
+            latency_ms=0,
+            engine="skipped",
+            skipped_reason="temporal_recall_scope_unavailable",
+        )
+    questions = {"temporal_recall_scope": question}
+    facts = {"scope_kind": "private", "message_kind": "text", "user_text": text}
+    try:
+        res = await service.classify_questions(
+            render_turn_intent_state(facts, questions),
+            questions,
+            logical_source="dry_run_temporal_recall_scope",
+            timeout_seconds=_DRY_RUN_TIMEOUT_SECONDS,
+        )
+    except Exception as error:
+        return _card(
+            module="temporal_recall_scope",
+            label=label,
+            verdict="skipped",
+            tone="neutral",
+            summary="时间回溯跨度识别暂不可用，已安全跳过",
+            latency_ms=round((perf_counter() - started) * 1000),
+            engine="skipped",
+            skipped_reason=str(getattr(error, "code", None) or type(error).__name__),
+        )
+    elapsed = round((perf_counter() - started) * 1000)
+    if res.get("status") != "ok":
+        return _card(
+            module="temporal_recall_scope",
+            label=label,
+            verdict="skipped",
+            tone="neutral",
+            summary="时间回溯跨度识别跳过，回退本地时间解析",
+            latency_ms=elapsed,
+            engine="skipped",
+            skipped_reason=str(res.get("reason") or "temporal_recall_scope_unavailable"),
+        )
+    answer = (res.get("answers") or {}).get("temporal_recall_scope") or {}
+    choice = str(answer.get("choice") or "").strip()
+    if choice not in TEMPORAL_RECALL_SCOPE_CHOICES:
+        return _card(
+            module="temporal_recall_scope",
+            label=label,
+            verdict="skipped",
+            tone="neutral",
+            summary="返回时间范围超出约定集合，已安全跳过",
+            latency_ms=elapsed,
+            engine="skipped",
+            skipped_reason="laya_contract_invalid",
+        )
+    summary = _TEMPORAL_RECALL_SUMMARIES.get(choice, choice)
+    if astrbot_context is not None and (
+        callable(getattr(astrbot_context, "get_all_stars", None))
+        or callable(getattr(astrbot_context, "get_registered_star", None))
+    ):
+        mc = memory_companion_laya_status(astrbot_context)
+        if not mc.get("detected"):
+            summary += "（未检测到 memory_companion 插件，实时对话暂不消费此时间窗）"
+        elif mc.get("recall_gate_mode") in {"off", "rules_only"}:
+            summary += f"（记忆插件当前门控为 {mc['recall_gate_mode']}，此处仅作 Laya 预览）"
+    return _card(
+        module="temporal_recall_scope",
+        label=label,
+        verdict=choice,
+        tone="neutral" if choice == "none" else "allow",
+        summary=summary,
+        confidence=_extract_answer_confidence(answer),
+        latency_ms=elapsed,
+        engine="laya",
+    )
+
+
 async def _run_bundle_comparison(
     service: LayaDecisionService,
     *,
@@ -1042,6 +1486,7 @@ async def run_laya_dry_run(
     compare_bundle: bool = False,
     client_factory=LayaDecisionClient,
     astrbot_context=None,
+    plugin_config: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run all scope-relevant Laya decision modules in zero-side-effect dry-run mode."""
     cleaned_text = str(text or "").strip()
@@ -1075,18 +1520,50 @@ async def run_laya_dry_run(
             _run_multimodal_gate(service, text=cleaned_text, ready=ready, not_ready_reason=not_ready_reason),
             _run_qq_reaction(service, text=cleaned_text, scope_kind=scope, ready=ready, not_ready_reason=not_ready_reason),
             _run_private_closing(service, text=cleaned_text, ready=ready, not_ready_reason=not_ready_reason),
+            _run_temporal_recall_scope(
+                service,
+                text=cleaned_text,
+                ready=ready,
+                not_ready_reason=not_ready_reason,
+                astrbot_context=astrbot_context,
+            ),
         ]
+        modules = list(await asyncio.gather(*coros))
     else:
-        coros = [
-            _run_turn_intent_bundle(service, values, text=cleaned_text, scope_kind=scope, ready=ready, not_ready_reason=not_ready_reason),
+        bundle_result, wakeup_card, passive_card, multimodal_card, qq_card, repeat_card = await asyncio.gather(
+            _evaluate_turn_intent_bundle(service, values, text=cleaned_text, scope_kind=scope, ready=ready, not_ready_reason=not_ready_reason),
             _run_group_wakeup_review(service, text=cleaned_text, ready=ready, not_ready_reason=not_ready_reason),
             _run_passive_cadence(service, text=cleaned_text, scope_kind=scope, ready=ready, not_ready_reason=not_ready_reason),
             _run_multimodal_gate(service, text=cleaned_text, ready=ready, not_ready_reason=not_ready_reason),
             _run_qq_reaction(service, text=cleaned_text, scope_kind=scope, ready=ready, not_ready_reason=not_ready_reason),
             _run_group_repeat(service, text=cleaned_text, ready=ready, not_ready_reason=not_ready_reason),
+        )
+        bundle_card, bundle = bundle_result
+        rhythm_card = _build_group_view_rhythm_card(
+            text=cleaned_text,
+            wakeup_card=wakeup_card,
+            plugin_config=plugin_config,
+            ready=ready,
+            not_ready_reason=not_ready_reason,
+        )
+        sticker_card = await _build_post_reply_sticker_card(
+            text=cleaned_text,
+            bundle=bundle,
+            bundle_card=bundle_card,
+            plugin_config=plugin_config,
+            ready=ready,
+            not_ready_reason=not_ready_reason,
+        )
+        modules = [
+            bundle_card,
+            wakeup_card,
+            passive_card,
+            multimodal_card,
+            qq_card,
+            repeat_card,
+            rhythm_card,
+            sticker_card,
         ]
-
-    modules = list(await asyncio.gather(*coros))
     comparison = (
         await _run_bundle_comparison(
             service, text=cleaned_text, scope_kind=scope, ready=ready, not_ready_reason=not_ready_reason,

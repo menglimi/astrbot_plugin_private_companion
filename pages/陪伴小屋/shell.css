@@ -1065,6 +1065,7 @@ body:not(.room-editing) #homeShell[data-away="true"] {
   --shell-pip-h: var(--shell-pip-card-h);
   --shell-pip-avoid-w: var(--shell-pip-card-w);
   --shell-pip-avoid-h: var(--shell-pip-card-h);
+  --shell-dirty-bar-avoid-h: 72px;
 }
 body:not(.room-editing) #homeShell[data-away="true"][data-pip-collapsed="true"],
 body:not(.room-editing) #homeShell[data-away="true"]:has(.stage-region[data-role-card-docked="true"]) {
@@ -1092,7 +1093,12 @@ body:not(.room-editing) #homeShell[data-away="true"] .stage-region {
   visibility: visible;
   pointer-events: auto;
   opacity: .96;
-  transition: opacity var(--dur-fast, .16s ease);
+  transition: opacity var(--dur-fast, .16s ease), transform var(--dur-fast, .16s) cubic-bezier(.22, 1, .36, 1);
+}
+@media (min-width: 761px) {
+  body:not(.room-editing) #homeShell[data-away="true"]:has(.laya-hub-dirty-bar:not([hidden]), [data-sticky-action-bar]:not([hidden])) .stage-region:not([data-role-card-docked="true"]):not([data-role-card-dragging="true"]) {
+    transform: translateY(calc(-1 * var(--shell-dirty-bar-avoid-h, 72px)));
+  }
 }
 body:not(.room-editing) #homeShell[data-away="true"] .stage-region .room-stage {
   height: min(var(--shell-pip-card-h), var(--role-card-max-height, 100dvh));
@@ -1486,6 +1492,7 @@ body:not(.room-editing) #homeShell[data-away="true"] .stage-role-card-pill:not([
   #homeShell[data-away="true"] .stage-region .room-stage::after { opacity: 1; }
 }
 @media (prefers-reduced-motion: reduce) {
+  body:not(.room-editing) #homeShell[data-away="true"] .stage-region,
   .stage-role-card-pill,
   .stage-role-card-pill-media,
   .stage-role-card-pill-label { transition: none; }
@@ -1493,6 +1500,7 @@ body:not(.room-editing) #homeShell[data-away="true"] .stage-role-card-pill:not([
     transform: none;
   }
 }
+:root:is([data-motion="low"], [data-motion="off"]) #homeShell[data-away="true"] .stage-region,
 :root:is([data-motion="low"], [data-motion="off"]) .stage-role-card-pill,
 :root:is([data-motion="low"], [data-motion="off"]) .stage-role-card-pill-media,
 :root:is([data-motion="low"], [data-motion="off"]) .stage-role-card-pill-label { transition: none; }

@@ -10,13 +10,15 @@ window.CompanionRoleCard = (() => {
   const PREFIX = "/astrbot_plugin_private_companion/";
   const SAFE_AVATAR_DATA_URL = /^data:image\/(?:jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/i;
 
-  function readDesktopPipCollapsed() {
+  function readDesktopPipChoice() {
     try {
       const value = typeof localStorage !== "undefined" && localStorage
         ? localStorage.getItem(DESKTOP_PIP_STORAGE_KEY) : null;
-      return value === "1" || value === "true" || value === "collapsed";
+      if (value === "1" || value === "true" || value === "collapsed") return true;
+      if (value === "0" || value === "false" || value === "expanded") return false;
+      return null;
     } catch (_) {
-      return false;
+      return null;
     }
   }
 
@@ -83,7 +85,7 @@ window.CompanionRoleCard = (() => {
     let docked = false;
     let collapsed = false;
     let mobilePipChoice = readMobilePipChoice();
-    let desktopPipCollapsed = readDesktopPipCollapsed();
+    let desktopPipChoice = readDesktopPipChoice();
     let slide = null;
     let preferenceIdentity = null;
     let preferencePosition = "null";
@@ -322,10 +324,10 @@ window.CompanionRoleCard = (() => {
       if (identityChanged || nextCollapsed !== preferenceCollapsed) {
         preferenceCollapsed = nextCollapsed;
         if (storedCollapsed !== null) {
-          desktopPipCollapsed = storedCollapsed;
+          desktopPipChoice = storedCollapsed;
           writeDesktopPipCollapsed(storedCollapsed);
         } else if (identityChanged) {
-          desktopPipCollapsed = readDesktopPipCollapsed();
+          desktopPipChoice = readDesktopPipChoice();
         }
       }
       preferenceIdentity = nextIdentity;
@@ -351,7 +353,7 @@ window.CompanionRoleCard = (() => {
           mobilePipChoice = next ? "collapsed" : "expanded";
           writeMobilePipChoice(mobilePipChoice);
         } else {
-          desktopPipCollapsed = next;
+          desktopPipChoice = next;
           writeDesktopPipCollapsed(next);
           saveDesktopCollapsedPreference(next);
         }
@@ -395,6 +397,21 @@ window.CompanionRoleCard = (() => {
       return !docked && !anchoredPosition;
     }
 
+    function hasDenseDesktopLayout() {
+      if (typeof root.querySelector !== "function") return false;
+      const dense = root.querySelector('[data-pip-auto-compact="true"], .laya-hub-presets');
+      if (!dense) return false;
+      if (typeof dense.closest === "function" && dense.closest("[hidden]")) return false;
+      return true;
+    }
+
+    function shouldCollapseDesktop() {
+      if (!pill || isMobileViewport()) return false;
+      if (desktopPipChoice === true) return true;
+      if (desktopPipChoice === false) return false;
+      return hasDenseDesktopLayout();
+    }
+
     function fitPosition({enteringAway = false} = {}) {
       const awayNow = isAway();
       if (!awayNow) {
@@ -410,7 +427,7 @@ window.CompanionRoleCard = (() => {
       stopSlide();
       if (!isMobileViewport()) {
         startedOnMobile = false;
-        if (desktopPipCollapsed && pill) {
+        if (shouldCollapseDesktop()) {
           if (!collapsed) setCollapsed(true);
           return;
         }
@@ -517,7 +534,7 @@ window.CompanionRoleCard = (() => {
       select.disabled = choices.length < 2;
       status.textContent = product.browserPreferencesNotice()
         || (choices.length ? "角色设置与资料跟随这里的选择。" : "尚无可选角色。");
-      if (isAway() && (shouldDefaultMobileCollapse() || (!isMobileViewport() && desktopPipCollapsed))) setCollapsed(true);
+      if (isAway() && (shouldDefaultMobileCollapse() || shouldCollapseDesktop())) setCollapsed(true);
       requestAnimationFrame(() => fitPosition());
     }
 
@@ -575,7 +592,7 @@ window.CompanionRoleCard = (() => {
       const hadSavedCollapsed = typeof product.browserPreferences?.()?.room_card_collapsed === "boolean";
       if (isMobileViewport()) mobilePipChoice = "expanded";
       writeMobilePipChoice(null);
-      desktopPipCollapsed = false;
+      desktopPipChoice = false;
       writeDesktopPipCollapsed(null);
       if (hadSavedCollapsed) preferenceCollapsed = "null";
       setCollapsed(false);
@@ -690,6 +707,7 @@ window.CompanionRoleCard = (() => {
     if (rail) layoutObserver.observe(rail);
     window.addEventListener("companion:scope-changed", render);
     window.addEventListener("companion:browser-preferences-changed", render);
+    window.addEventListener("companion:pip-layout-change", onViewportChange);
     document.addEventListener("companion:role-profile-updated", () => {
       avatarCache.delete(avatarCacheKey());
       syncPillAvatar({force: true});
@@ -718,7 +736,7 @@ window.CompanionRoleCard = (() => {
       render,
       resetPosition: () => {
         const hadSavedCollapsed = typeof product.browserPreferences?.()?.room_card_collapsed === "boolean";
-        desktopPipCollapsed = false;
+        desktopPipChoice = false;
         writeDesktopPipCollapsed(null);
         if (hadSavedCollapsed) preferenceCollapsed = "null";
         setCollapsed(false);

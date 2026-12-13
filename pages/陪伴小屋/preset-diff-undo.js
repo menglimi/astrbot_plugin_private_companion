@@ -159,12 +159,28 @@
       kind: "enum",
       choices: Object.freeze({
         auto_jev: "优先 Laya 动态选",
+        laya_only: "优先 Laya 动态选",
+        hybrid: "向量+Laya 混合",
+        embedding: "仅向量匹配",
         static: "固定表情",
       }),
     }),
+    "qq_pre_reply_reaction.semantics_mode": Object.freeze({
+      label: "回复前贴表情语义模式",
+      kind: "enum",
+      choices: Object.freeze({
+        auto: "自动判定",
+        emotional_keep: "情感保留",
+        processing_ack: "处理中提示",
+      }),
+    }),
+    group_talk_value: Object.freeze({ label: "群聊自然旁听与搭话活跃度", kind: "number" }),
+    group_natural_view_without_laya_enabled: Object.freeze({ label: "未开 Laya 时也保留低频自然看群", kind: "bool" }),
+    "runtime.post_reply_sticker_enabled": Object.freeze({ label: "群聊回复后顺手配表情包", kind: "bool" }),
     qzone_gate_engine: Object.freeze({ label: "QQ 空间互动评估引擎", kind: "enum" }),
     background_gate_engine: Object.freeze({ label: "后台状态与日程辅助引擎", kind: "enum" }),
     "poke.poke_decision_engine": Object.freeze({ label: "戳一戳意图判定引擎", kind: "enum" }),
+    "poke.context_reply_enabled": Object.freeze({ label: "群聊拍一拍上下文接话", kind: "bool" }),
   });
 
   /* 面向小白与日常用户的精选场景预设 */
@@ -801,6 +817,35 @@
     return { applied: true, reason: "applied", diff, snapshot };
   }
 
+  function recordAppliedSnapshot({
+    scope = "default",
+    presetId = "",
+    presetLabel = "场景预设",
+    diff = [],
+    dirtyFields = null,
+    onRestore = null,
+    meta = null,
+    showFloating = true,
+  } = {}) {
+    if (!Array.isArray(diff) || !diff.length) return null;
+    const snapshot = captureSnapshot({
+      scope,
+      presetId,
+      presetLabel,
+      diff,
+      dirtyFields,
+      onRestore,
+    });
+    if (meta && typeof meta === "object") {
+      snapshot.meta = cloneValue(meta);
+    }
+    undoSnapshots.set(snapshot.scope, snapshot);
+    latestUndoScope = snapshot.scope;
+    emitUndoChange(snapshot.scope);
+    if (showFloating) showFloatingUndoBar(snapshot);
+    return snapshot;
+  }
+
   async function undoLast(scope) {
     const key = String(scope || latestUndoScope || "default");
     const snapshot = undoSnapshots.get(key);
@@ -874,6 +919,7 @@
     openDiffDialog,
     closeDiffDialog,
     captureSnapshot,
+    recordAppliedSnapshot,
     applyPresetWithDiff,
     undoLast,
     getUndoState,

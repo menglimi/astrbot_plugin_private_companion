@@ -33,6 +33,9 @@ class GroupLayaAPITests(unittest.IsolatedAsyncioTestCase):
                 status = await api.laya_status()
                 logs = await api.laya_logs()
             self.assertEqual(status["status"], "ok")
+            self.assertEqual(status["data"]["intent_bundle_manifest"]["head_count"], 17)
+            self.assertIn("memory_companion_laya", status["data"])
+            self.assertFalse(status["data"]["memory_companion_laya"]["detected"])
             self.assertEqual(logs["data"], {"events": [], "available": False})
 
             body = json.dumps({"revision": status["data"]["revision"],
@@ -41,6 +44,8 @@ class GroupLayaAPITests(unittest.IsolatedAsyncioTestCase):
                 saved = await api.laya_save()
             self.assertEqual(saved["status"], "ok")
             self.assertEqual(saved["data"]["followup_confidence_threshold"], 40)
+            self.assertEqual(saved["data"]["intent_bundle_manifest"]["head_count"], 17)
+            self.assertIn("memory_companion_laya", saved["data"])
             self.assertEqual(api._prepare.await_count, 3)
 
     async def test_group_laya_rejects_an_operator_without_model_management_access(self):
