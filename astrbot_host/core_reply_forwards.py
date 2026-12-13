@@ -121,14 +121,24 @@ def event_will_enter_astrbot_llm(event: Any) -> bool:
     return event_has_media_or_reply(event)
 
 
-def private_debounce_input(event: Any) -> tuple[str, bool] | None:
-    """Extract ``(plain_text, has_forward)`` for private-debounce-eligible messages.
+@dataclass(frozen=True)
+class PrivateDebounceInput:
+    """Unified extraction result for private-debounce-eligible messages."""
 
-    Accepts private messages made solely of ``Plain``, top-level
-    ``Forward``/``Node``/``Nodes``, and QQ Official's synthetic bot ``At``
-    header, provided at least one non-empty text or forward component exists.
-    Messages containing photos, audio, video, files, replies, stickers, or other
-    mentions return ``None`` to preserve their existing immediate path.
+    plain_text: str
+    has_forward: bool = False
+    attachments: tuple[Any, ...] = ()
+    has_face: bool = False
+
+
+def extract_private_debounce_input(event: Any) -> PrivateDebounceInput | None:
+    """Extract text, forwards, inline QQ faces, and Image/Reply attachments in one pass.
+
+    Accepts private ``FriendMessage`` events composed of any combination of
+    ``Plain``, ``Face`` (QQ small-face emoji), top-level ``Forward``/``Node``/``Nodes``,
+    ``Image``, ``Reply``, and QQ Official's synthetic bot ``At`` header.
+    Messages carrying ``Record`` (voice), ``Video``, ``File``, or other mentions
+    return ``None`` so they take their dedicated immediate / non-text path.
     """
     message_obj = getattr(event, "message_obj", None)
     msg_type = getattr(getattr(message_obj, "type", None), "value",
@@ -141,21 +151,48 @@ def private_debounce_input(event: Any) -> tuple[str, bool] | None:
     getter = getattr(event, "get_platform_name", None)
     official = callable(getter) and getter() in {"qq_official", "qq_official_webhook"}
     texts: list[str] = []
+    attachments: list[Any] = []
     has_forward = False
+    has_face = False
     for part in parts:
         kind = component_kind(part)
         if kind == "Plain" and isinstance(getattr(part, "text", None), str):
             texts.append(part.text)
         elif kind in _TOP_LEVEL_FORWARD_KINDS:
             has_forward = True
+        elif kind in ("Image", "Reply"):
+            attachments.append(part)
+        elif kind == "Face":
+            has_face = True
         elif official and kind == "At" and getattr(part, "qq", None) == "qq_official":
             continue
         else:
             return None
     plain_text = "".join(texts)
-    if not has_forward and not plain_text.strip():
+    if not has_forward and not attachments and not plain_text.strip() and not has_face:
         return None
-    return (plain_text, has_forward)
+    return PrivateDebounceInput(
+        plain_text=plain_text,
+        has_forward=has_forward,
+        attachments=tuple(attachments),
+        has_face=has_face,
+    )
+
+
+def private_debounce_input(event: Any) -> tuple[str, bool] | None:
+    """Extract ``(plain_text, has_forward)`` for text/forward/face private messages.
+
+    Thin compatibility wrapper over :func:`extract_private_debounce_input` for
+    callers that handle text/forward/QQ-``Face`` messages separately from
+    ``Image``/``Reply`` attachments. Messages containing ``Image`` or ``Reply``
+    return ``None`` here and are handled via :func:`extract_private_debounce_input`
+    (or ``PrivateDebounce.private_trailing_media``); ``Record``, ``Video``,
+    ``File``, and non-official mentions return ``None`` from both.
+    """
+    parsed = extract_private_debounce_input(event)
+    if parsed is None or parsed.attachments:
+        return None
+    return (parsed.plain_text, parsed.has_forward)
 
 
 def forward_burst_debounce_policy(policy: Any, *, has_forwards: bool) -> Any:
@@ -1392,22 +1429,88 @@ def merge_followup_forwards(
     return merged
 
 
+def _extract_raw_image_segments(event: Any) -> tuple[dict[str, Any], ...]:
+    """Extract raw OneBot ``image`` segments from ``event.message_obj.raw_message``."""
+    message_obj = getattr(event, "message_obj", None)
+    raw = getattr(message_obj, "raw_message", None)
+    original = raw.get("message") if isinstance(raw, Mapping) else None
+    if not isinstance(original, list):
+        return ()
+    return tuple(
+        dict(seg)
+        for seg in original
+        if isinstance(seg, Mapping) and str(seg.get("type") or "").strip().lower() == "image"
+    )
+
+
+def _raw_image_segment_key(seg: Mapping[str, Any]) -> str:
+    data = seg.get("data")
+    payload = data if isinstance(data, Mapping) else seg
+    for key in ("file", "path", "url", "file_id"):
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return json.dumps(dict(seg), ensure_ascii=False, sort_keys=True, default=str)
+
+
+def sync_raw_message_images(
+    event: Any,
+    source_events: tuple[Any, ...] | list[Any] = (),
+) -> int:
+    """Sync image segments from prior merged events into ``event.message_obj.raw_message``."""
+    message_obj = getattr(event, "message_obj", None)
+    raw = getattr(message_obj, "raw_message", None)
+    if not isinstance(raw, Mapping) or not isinstance(raw.get("message"), list):
+        return 0
+    existing_chain = list(raw["message"])
+    seen_keys: set[str] = {
+        _raw_image_segment_key(seg)
+        for seg in existing_chain
+        if isinstance(seg, Mapping) and str(seg.get("type") or "").strip().lower() == "image"
+    }
+    carried: list[dict[str, Any]] = []
+    for source in source_events:
+        if source is None or source is event:
+            continue
+        for seg in _extract_raw_image_segments(source):
+            seg_key = _raw_image_segment_key(seg)
+            if seg_key not in seen_keys:
+                seen_keys.add(seg_key)
+                carried.append(seg)
+    if not carried:
+        return 0
+    message_obj.raw_message = {
+        **raw,
+        "message": [*existing_chain, *carried],
+    }
+    return len(carried)
+
+
 def apply_debounced_private_merge(
     event: Any,
     merged_text: str,
     *,
     has_forwards: bool = False,
     attachments: tuple[Any, ...] | list[Any] = (),
+    source_events: tuple[Any, ...] | list[Any] = (),
+    preserve_existing_media: bool = False,
 ) -> bool:
-    """Apply the merged text and incoming native attachments to the latest event."""
-    if not has_forwards and not attachments:
+    """Apply the merged text, preserved Face parts, and native attachments to the latest event."""
+    if not has_forwards and not attachments and not preserve_existing_media:
         from .private_debounce import PrivateDebounce
         return PrivateDebounce.replace_private_plain_text(event, merged_text)
     message_obj = getattr(event, "message_obj", None)
     if message_obj is None:
         return False
-    parts = tuple(part for part in _message_components(event)
-                  if not attachments or component_kind(part) not in {"Image", "Reply"})
+    raw_parts = _message_components(event)
+    if preserve_existing_media:
+        existing_ids = {id(part) for part in raw_parts}
+        parts = tuple(raw_parts)
+        attachments_to_append = tuple(part for part in attachments if id(part) not in existing_ids)
+    else:
+        parts = tuple(part for part in raw_parts
+                      if not attachments or component_kind(part) not in {"Image", "Reply"})
+        attachments_to_append = tuple(attachments)
     try:
         if merged_text.strip():
             output: list[Any] = []
@@ -1431,15 +1534,18 @@ def apply_debounced_private_merge(
                 insert_at = 1 if (output and component_kind(output[0]) == "At"
                                   and getattr(output[0], "qq", None) == "qq_official") else 0
                 output.insert(insert_at, plain_part)
-            output.extend(attachments)
+            output.extend(attachments_to_append)
             message_obj.message = output
             message_obj.message_str = merged_text
             event.message_str = merged_text
         else:
-            if attachments:
-                message_obj.message = [*parts, *attachments]
-            message_obj.message_str = ""
-            event.message_str = ""
+            if attachments_to_append:
+                message_obj.message = [*parts, *attachments_to_append]
+            if not preserve_existing_media:
+                message_obj.message_str = ""
+                event.message_str = ""
+        if source_events and attachments:
+            sync_raw_message_images(event, source_events)
         return True
     except (AttributeError, TypeError):
         return False

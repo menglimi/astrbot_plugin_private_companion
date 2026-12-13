@@ -27,6 +27,7 @@ SEMANTIC_MODES = frozenset({"off", "onnx", "laya"})
 PRESET_MODES = frozenset({"fast", "balanced", "patient", "custom"})
 IMAGE_MODES = frozenset({"timed", "infinite"})
 DEFAULT_IMAGE_WAIT_MS = 1800
+DEFAULT_IMAGE_HOLD_TTL_MINUTES = 15
 
 PRESET_CONFIGS: dict[str, dict[str, object]] = {
     "fast": {
@@ -61,6 +62,7 @@ DEFAULTS = {
     "private_debounce_image_enabled": True,
     "private_debounce_image_mode": "timed",
     "private_debounce_image_wait_ms": DEFAULT_IMAGE_WAIT_MS,
+    "private_debounce_image_hold_ttl_minutes": DEFAULT_IMAGE_HOLD_TTL_MINUTES,
 }
 # Defaults stay adaptive; the wider range also preserves fixed legacy windows.
 LIMITS = {
@@ -68,6 +70,7 @@ LIMITS = {
     "private_debounce_max_ms": (10, 120000),
     "private_debounce_total_ms": (10, 120000),
     "private_debounce_image_wait_ms": (10, 120000),
+    "private_debounce_image_hold_ttl_minutes": (0, 1440),
 }
 MAX_MERGED_CHARS = 8000
 BARE_IMAGE_CAPTION_WAIT_SECONDS = 4.0
@@ -141,6 +144,7 @@ class Policy:
     image_enabled: bool = True
     image_mode: str = "timed"
     image_wait_seconds: float | None = None
+    image_hold_ttl_minutes: int = DEFAULT_IMAGE_HOLD_TTL_MINUTES
 
     def __post_init__(self):
         if (
@@ -159,6 +163,8 @@ class Policy:
                 or not 0.01 <= self.image_wait_seconds <= 120
             ):
                 raise ValueError("private debounce image timing is out of range")
+        if type(self.image_hold_ttl_minutes) is not int or not 0 <= self.image_hold_ttl_minutes <= 1440:
+            raise ValueError("private debounce image hold ttl is out of range")
         if self.semantic_mode is _UNSET:
             if self.semantic_enabled is _UNSET:
                 resolved_mode = "off"
@@ -199,6 +205,10 @@ class Policy:
         return bool(self.enabled and (self.text_enabled or self.image_enabled))
 
     @property
+    def image_hold_ttl_seconds(self) -> float | None:
+        return None if self.image_hold_ttl_minutes <= 0 else float(self.image_hold_ttl_minutes * 60)
+
+    @property
     def effective_image_wait_seconds(self) -> float:
         if self.image_wait_seconds is not None:
             return float(self.image_wait_seconds)
@@ -220,6 +230,7 @@ class Policy:
         image_enabled=True,
         image_mode="timed",
         image_wait_ms=None,
+        image_hold_ttl_minutes=DEFAULT_IMAGE_HOLD_TTL_MINUTES,
     ):
         mode = resolve_semantic_mode(
             semantic_mode=semantic_mode, semantic_enabled=semantic_enabled
@@ -242,6 +253,7 @@ class Policy:
             image_enabled=image_enabled,
             image_mode=image_mode,
             image_wait_seconds=None if image_wait_ms is None else image_wait_ms / 1000,
+            image_hold_ttl_minutes=image_hold_ttl_minutes,
         )
 
 
@@ -410,7 +422,8 @@ def quiet_seconds(
             if settle_override_seconds is not None:
                 ceiling = max(policy.total_seconds, image_wait)
                 return min(ceiling, max(0.01, float(settle_override_seconds)))
-            if (policy.preset in BARE_IMAGE_WAIT_PRESETS
+            if (policy.image_wait_seconds is None
+                    and policy.preset in BARE_IMAGE_WAIT_PRESETS
                     and policy.total_seconds >= BARE_IMAGE_CAPTION_WAIT_SECONDS):
                 return min(policy.total_seconds, max(BARE_IMAGE_CAPTION_WAIT_SECONDS, policy.max_seconds))
             return image_wait

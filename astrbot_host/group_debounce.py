@@ -330,15 +330,15 @@ def _is_sticker_raw_segment(seg: Mapping[str, Any]) -> bool:
     data = seg.get("data")
     if not isinstance(data, Mapping):
         return False
+    from .private_debounce import is_sticker_image_subtype
     sub = data.get("sub_type", data.get("subType"))
-    return str(sub if sub is not None else "").strip() == "1"
+    return is_sticker_image_subtype(sub)
 
 
 def _is_sticker_image_part(part: Any) -> bool:
+    from .private_debounce import is_sticker_image_subtype
     sub = getattr(part, "subType", getattr(part, "sub_type", None))
-    if str(sub if sub is not None else "").strip() == "1":
-        return True
-    return False
+    return is_sticker_image_subtype(sub)
 
 
 def group_bare_image_attachments(event, *, account_id=None):

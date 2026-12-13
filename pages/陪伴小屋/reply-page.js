@@ -196,6 +196,7 @@ window.CompanionReplyPage = (() => {
       private_debounce_image_enabled: "启用纯图片防抖",
       private_debounce_image_mode: "纯图片防抖模式",
       private_debounce_image_wait_ms: "纯图片防抖等待（毫秒）",
+      private_debounce_image_hold_ttl_minutes: "无限图片暂存有效期（分钟）",
       group_conversation_followup_enabled: "允许非点名续接",
       group_conversation_followup_seconds: "续接有效时间（秒）",
       group_conversation_followup_max_turns: "每次唤醒最多自动续接轮数",
@@ -421,9 +422,10 @@ window.CompanionReplyPage = (() => {
       private_debounce_min_ms: "完整句子的基础等待时间；与最长静默相同时使用固定等待，推荐 900–1800 毫秒。",
       private_debounce_max_ms: "极短消息、单标点或未完半句的静默上限；实际窗口还受单轮总上限约束，默认 3000 毫秒。",
       private_debounce_total_ms: "从第一条消息开始计算，达到该时间后不再等待新消息；默认 10000 毫秒，不能小于最长静默。含发图提示或语义延长也不会超过这个总上限。",
-      private_debounce_image_enabled: "仅针对私聊单独发出的普通静态图片生效（不影响群聊）。开启后收到纯图会先等待你补发文字或多图，再合并为一轮回复；表情包、贴纸与 GIF 动图始终直接放行，不会被挂起。",
-      private_debounce_image_mode: "「限时等待」按下方独立等待时长收齐后自动送入对话；「无限图片防抖」会持续暂存普通静态图，直到你补发文字、引用回复或合并转发，或累计凑满 8 张普通静态图时自动触发回复。表情包、贴纸与 GIF 动图自动直通且不影响已暂存图片；撤回已暂存图片或执行会话重置（/new、/reset、「陪伴 全部重置」）会自动清空对应暂存。",
-      private_debounce_image_wait_ms: "仅在纯图片防抖选择「限时等待」时生效，独立于上方文本防抖的毫秒设置（默认 1800 毫秒，范围 10–120000 毫秒）；等待期间补发文字会立即合并进入回复。",
+      private_debounce_image_enabled: "仅针对私聊单独发出的普通静态图片生效（不影响群聊）。开启后收到纯图会先等待你补发文字、表情、语音或多图，再合并为一轮回复；表情包、贴纸与 GIF 动图始终直接放行，不会被挂起。",
+      private_debounce_image_mode: "「限时等待」按下方独立等待时长收齐后自动送入对话；「无限图片防抖」会持续暂存普通静态图，直到你补发文字、语音、引用回复或合并转发，或累计凑满 8 张普通静态图时自动触发回复。表情包、贴纸与 GIF 动图自动直通且不影响已暂存图片；撤回已暂存图片、超出暂存有效期或执行会话重置（/new、/reset、「陪伴 全部重置」）会自动清空对应暂存。",
+      private_debounce_image_wait_ms: "仅在纯图片防抖选择「限时等待」时生效，独立于上方文本防抖的毫秒与预设设置（默认 1800 毫秒，范围 10–120000 毫秒）；等待期间补发文字、小黄脸表情或语音会立即合并进入回复。",
+      private_debounce_image_hold_ttl_minutes: "仅在纯图片防抖选择「无限图片防抖」时生效（默认 15 分钟，范围 0–1440 分钟；设为 0 表示永不过期）。超过该时长仍未补发文字或语音时，自动清理过期暂存图片与临时文件，避免隔时段旧图混入新对话。",
       group_conversation_followup_enabled: "开启后，可由决策模型判断是否回应上一轮互动后的非点名发言；关闭后仅按独立唤醒策略参与。",
       group_conversation_followup_seconds: "距上次实际回复多久内可以续接，默认 120 秒。等待补充或选择旁听不会延长已回复链的有效时间。",
       group_conversation_followup_max_turns: "默认最多自动续接 3 轮，最初唤醒的回复不计入。按宿主发送调用正常返回的回复事件计数，分段与工具循环只算一轮；等待、旁听、失败或结果未知不消耗轮数。到限后停止自动续接及弱触发，明确 @、引用或直呼可重新开启；仅调整窗口时不影响其他群。",
@@ -517,7 +519,8 @@ window.CompanionReplyPage = (() => {
        fields: ["private_debounce_enabled", "private_debounce_text_enabled", "private_debounce_preset",
                 "private_debounce_semantic_mode", "private_debounce_min_ms", "private_debounce_max_ms",
                 "private_debounce_total_ms", "private_debounce_image_enabled",
-                "private_debounce_image_mode", "private_debounce_image_wait_ms"]},
+                "private_debounce_image_mode", "private_debounce_image_wait_ms",
+                "private_debounce_image_hold_ttl_minutes"]},
       {id: "private_reply_decision", title: "私聊接话判断",
        fields: ["private_reply_decision_enabled", "private_reply_decision_min_confidence",
                 "private_reply_decision_wait_seconds", "private_reply_decision_max_silent_per_hour"]},
@@ -653,6 +656,7 @@ window.CompanionReplyPage = (() => {
       private_debounce_image_enabled: {private_debounce_enabled: true},
       private_debounce_image_mode: {private_debounce_enabled: true, private_debounce_image_enabled: true},
       private_debounce_image_wait_ms: {private_debounce_enabled: true, private_debounce_image_enabled: true, private_debounce_image_mode: "timed"},
+      private_debounce_image_hold_ttl_minutes: {private_debounce_enabled: true, private_debounce_image_enabled: true, private_debounce_image_mode: "infinite"},
       multimodal_gate_engine: {voice_gate_engine: undefined, sticker_gate_engine: undefined, visual_gate_engine: undefined},
       voice_asmr_mode: {voice_asmr_enabled: true},
       voice_asmr_reference_id: {voice_asmr_enabled: true},
@@ -753,6 +757,10 @@ window.CompanionReplyPage = (() => {
       private_debounce_image_wait_ms: [
         "图片防抖等待", "纯图片防抖等待", "图片等待时长", "发图等待毫秒",
         "private_debounce_image_wait_ms",
+      ],
+      private_debounce_image_hold_ttl_minutes: [
+        "无限图片暂存有效期", "图片暂存过期", "暂存图片超时", "图片防抖过期", "旧图清理",
+        "private_debounce_image_hold_ttl_minutes",
       ],
       private_reply_decision_enabled: [
         "私聊接话判断", "私聊决定是否回复", "私聊决定等待", "接话判断", "私聊等待静默",
@@ -1770,10 +1778,13 @@ window.CompanionReplyPage = (() => {
   function debounceImageModeStatusMeta(mode, draft) {
     const resolved = mode === "infinite" ? "infinite" : "timed";
     if (resolved === "infinite") {
+      const rawTtl = Number(draft?.private_debounce_image_hold_ttl_minutes);
+      const ttlMin = Number.isFinite(rawTtl) && rawTtl >= 0 ? Math.round(rawTtl) : 15;
+      const ttlText = ttlMin === 0 ? "永不过期" : `超过 ${ttlMin} 分钟自动清理过期暂存`;
       return {
         tone: "ok",
         iconName: "infinity",
-        text: "无限图片防抖：普通静态图持续暂存，等你补发文字、引用或合并转发，或凑满 8 张时自动送入对话；表情包、贴纸与 GIF 动图立即直通，撤回或会话重置自动清空暂存。",
+        text: `无限图片防抖：普通静态图持续暂存，等你补发文字、语音、引用或合并转发，或凑满 8 张时自动送入对话（${ttlText}）；表情包、贴纸与 GIF 动图立即直通，撤回或会话重置自动清空暂存。`,
       };
     }
     const rawWait = Number(draft?.private_debounce_image_wait_ms);
@@ -1781,7 +1792,7 @@ window.CompanionReplyPage = (() => {
     return {
       tone: "muted",
       iconName: "clock-3",
-      text: `限时等待：纯静态图独立等待 ${formatSecondsText(waitMs)} 秒（${waitMs} 毫秒），超时后送入对话，期间补发文字立即合并；表情包、贴纸与 GIF 动图直接放行，凑满 8 张自动触发。`,
+      text: `限时等待：纯静态图独立等待 ${formatSecondsText(waitMs)} 秒（${waitMs} 毫秒），超时后送入对话，期间补发文字或语音立即合并；表情包、贴纸与 GIF 动图直接放行，凑满 8 张自动触发。`,
     };
   }
 
@@ -2635,7 +2646,8 @@ window.CompanionReplyPage = (() => {
                  || el.dataset.wbField === "private_debounce_text_enabled") {
         refreshDebounceOrderNote("private");
       } else if (el.dataset.wbField === "private_debounce_image_mode"
-                 || el.dataset.wbField === "private_debounce_image_wait_ms") {
+                 || el.dataset.wbField === "private_debounce_image_wait_ms"
+                 || el.dataset.wbField === "private_debounce_image_hold_ttl_minutes") {
         refreshDebounceImageModeBadge();
       } else if (el.dataset.wbField === "group_debounce_enabled") {
         const draft = instance?.state?.draft;
