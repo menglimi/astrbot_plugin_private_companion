@@ -677,12 +677,13 @@ class Pillar4SharedPrefixCoalescingAndConcurrencyTests(StateFixture, unittest.Is
         self.assertEqual(pl_res["state"], "succeeded", pl_res)
         plan_wire = build_wire(self.called[-1])
 
-        # 3. Wire-level system message MUST be 100% BYTE-IDENTICAL!
+        # 3. Wire-level system message (Zone A) MUST be 100% BYTE-IDENTICAL across background channels!
         self.assertEqual(state_wire.messages[0]["content"], plan_wire.messages[0]["content"])
         self.assertIn("【角色稳定档案】", state_wire.messages[0]["content"])
         self.assertNotIn("【回复表达】", state_wire.messages[0]["content"])
-        self.assertIn(BACKGROUND_ROLE_WORK_SYSTEM_INSTRUCTION, state_wire.messages[0]["content"])
-        self.assertIn(BACKGROUND_ROLE_WORK_TASK_PROMPT, state_wire.messages[0]["content"])
+        # Task-specific & role-work contracts ride in Zone B user tail (round_guidance).
+        self.assertIn(BACKGROUND_ROLE_WORK_SYSTEM_INSTRUCTION, state_wire.messages[-1]["content"])
+        self.assertIn(BACKGROUND_ROLE_WORK_TASK_PROMPT, state_wire.messages[-1]["content"])
         # System hashes match identically!
         st_sig = signature_for_payload("bg-model", state_wire.messages, [])
         pl_sig = signature_for_payload("bg-model", plan_wire.messages, [])

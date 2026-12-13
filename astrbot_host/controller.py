@@ -498,6 +498,7 @@ class AstrBotStagingController:
         from .model_settings import (
             background_reasoning_policy_resolver,
             background_thinking_output_cap_resolver,
+            background_streaming_policy_resolver,
             conversation_provider_resolver,
             host_fallback_provider_resolver,
             live_global_auto_provider,
@@ -530,6 +531,8 @@ class AstrBotStagingController:
                                      reasoning_policy_resolver=background_reasoning_policy_resolver(
                                          lambda: self.config),
                                      thinking_output_cap_resolver=background_thinking_output_cap_resolver(
+                                         lambda: self.config),
+                                     streaming_policy_resolver=background_streaming_policy_resolver(
                                          lambda: self.config),
                                      weather_port=weather_port,
                                      weather_alert_port=weather_alert_port,

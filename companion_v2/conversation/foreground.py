@@ -332,8 +332,8 @@ class PromptRequest:
                     or not self.shared_system_prefix.strip()
                     or len(self.shared_system_prefix) > 131072):
                 raise ReferenceValidationError("shared system prefix must be bounded nonempty text")
-            if self.output_format not in ("proactive_contact", "proactive_plan"):
-                raise ReferenceValidationError("shared system prefix is only supported for proactive tasks")
+            if self.output_format == "conversation":
+                raise ReferenceValidationError("shared system prefix is only supported for background tasks")
         if (type(self.multi_turn_history) is not tuple
                 or len(self.multi_turn_history) > 32
                 or any(

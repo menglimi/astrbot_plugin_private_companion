@@ -95,6 +95,7 @@ from .model_settings import (
     PROVIDER_OUTPUT_FLOOR,
     background_reasoning_policy_resolver,
     background_thinking_output_cap_resolver,
+    background_streaming_policy_resolver,
     conversation_provider_resolver,
     host_fallback_provider_resolver,
     live_global_auto_provider,
@@ -732,6 +733,11 @@ class MultiHostSession:
             ),
             thinking_output_cap_resolver=(
                 background_thinking_output_cap_resolver(config_reader)
+                if config_reader is not None
+                else None
+            ),
+            streaming_policy_resolver=(
+                background_streaming_policy_resolver(config_reader)
                 if config_reader is not None
                 else None
             ),

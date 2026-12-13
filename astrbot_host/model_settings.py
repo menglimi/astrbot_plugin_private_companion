@@ -346,6 +346,68 @@ def background_thinking_output_cap_resolver(config_reader):
     return resolve
 
 
+def normalize_background_streaming_policy(
+    value,
+    *,
+    default: str = DEFAULT_BACKGROUND_STREAMING_POLICY,
+    strict: bool = False,
+) -> str:
+    """Normalize plugin-level ``background_streaming_policy`` (default ``inherit``).
+
+    Accepts ``inherit`` (default), ``on`` / ``True``, and ``off`` / ``False``.
+    """
+    if value is None:
+        return default
+    if type(value) is bool:
+        return "on" if value else "off"
+    if type(value) is not str:
+        if strict:
+            raise ValueError("background streaming policy must be inherit, on, or off")
+        return default
+    cleaned = value.strip().lower()
+    if not cleaned:
+        return default
+    if cleaned in ("true", "1", "enabled"):
+        return "on"
+    if cleaned in ("false", "0", "disabled"):
+        return "off"
+    if cleaned in BACKGROUND_STREAMING_POLICIES:
+        return cleaned
+    if strict:
+        raise ValueError("background streaming policy must be inherit, on, or off")
+    return default
+
+
+def background_streaming_policy_resolver(config_reader):
+    """Resolve opt-in per-channel background streaming policy (defaults to ``inherit``).
+
+    - Foreground tasks always return ``None`` (never altered).
+    - Explicit per-task overrides in ``model.streaming_policies[kind]`` win.
+    - Global ``model.background_streaming_policy`` defaults to ``"inherit"``,
+      strictly preserving user/provider streaming settings unless opted in.
+    """
+    def resolve(_context, profile):
+        if getattr(profile, "lane", None) is None or profile.lane.value != "background":
+            return None
+        config = config_reader() if callable(config_reader) else config_reader
+        model_cfg = config.get("model", {}) if isinstance(config, Mapping) else {}
+        if isinstance(model_cfg, Mapping):
+            per_task = model_cfg.get("streaming_policies")
+            if isinstance(per_task, Mapping) and profile.kind in per_task:
+                resolved_task = normalize_background_streaming_policy(
+                    per_task.get(profile.kind), default="",
+                )
+                if resolved_task in BACKGROUND_STREAMING_POLICIES:
+                    return resolved_task
+            if "background_streaming_policy" in model_cfg:
+                return normalize_background_streaming_policy(
+                    model_cfg.get("background_streaming_policy"),
+                    default=DEFAULT_BACKGROUND_STREAMING_POLICY,
+                )
+        return DEFAULT_BACKGROUND_STREAMING_POLICY
+    return resolve
+
+
 def conversation_provider_resolver(native_context, *, global_auto_provider=None):
     """Follow AstrBot's per-session model for replies and proactive dialogue.
 

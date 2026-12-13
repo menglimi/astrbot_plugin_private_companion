@@ -30,6 +30,8 @@ class StreamTranscript:
         self.content = []
         self.calls = {}
         self.chars = 0
+        self.visible_chars = 0
+        self.on_content_called = False
         self.chunks = 0
         self.first_chunk_ms = None
         self._started_at = None
@@ -92,6 +94,8 @@ class StreamTranscript:
             if self.finish is not None and (content or calls or refusal or reasoning):
                 raise ValueError("stream continued after its completion")
             self.content.append(content)
+            if content:
+                self.visible_chars += len(content)
             for position, call in enumerate(calls):
                 index = getattr(call, "index", None)
                 # Match the native adapter's Gemini/proxy compatibility rule.
@@ -124,6 +128,7 @@ class StreamTranscript:
                 choice = chunk.choices[0] if chunk.choices else None
                 if (self.on_content is not None and choice is not None and choice.delta is not None
                         and choice.delta.content and not self.calls and not self.refusal):
+                    self.on_content_called = True
                     await self.on_content(choice.delta.content)
                 yield chunk
             self.ended = True
@@ -193,6 +198,8 @@ class NativeStreamAccumulator:
         self.on_content = on_content
         self.chunks = 0
         self.chars = 0
+        self.visible_chars = 0
+        self.on_content_called = False
         self.first_chunk_ms = None
         self._started_at = None
         self.emitted = False
@@ -320,10 +327,12 @@ class NativeStreamAccumulator:
                     delta = self._chunk_text(item)
                     if delta:
                         self.chars += len(delta)
+                        self.visible_chars += len(delta)
                         if self.chars > 1048576:
                             raise ValueError("stream exceeds the bounded transcript")
                         text_parts.append(delta)
                         if self.on_content is not None:
+                            self.on_content_called = True
                             await self.on_content(delta)
                     reasoning = getattr(item, "reasoning_content", None)
                     if isinstance(reasoning, str) and reasoning:

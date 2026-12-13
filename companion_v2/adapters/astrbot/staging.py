@@ -251,6 +251,7 @@ class AstrBotStagingSession:
                  bootstrap_receipt_validated=False, default_provider_resolver=None,
                  default_fallback_resolver=None, reasoning_policy_resolver=None,
                  thinking_output_cap_resolver=None,
+                 streaming_policy_resolver=None,
                  relay_tool_port_factory=None, search_port_factory=None,
                  external_memory_reader=None):
         if runtime.installation_id != profile.target.scope.installation_id:
@@ -387,6 +388,7 @@ class AstrBotStagingSession:
             default_fallback_resolver=default_fallback_resolver,
             reasoning_policy_resolver=reasoning_policy_resolver,
             thinking_output_cap_resolver=thinking_output_cap_resolver,
+            streaming_policy_resolver=streaming_policy_resolver,
             sender=sender, policy=profile.policy, limits=profile.limits, now=now,
             tool_port=tool_port, segmentation=profile.segmentation, voice_policy=voice_policy,
             configuration_store=configuration_store,
