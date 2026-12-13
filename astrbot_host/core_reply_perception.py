@@ -2593,7 +2593,7 @@ def _structured_background(prepared, turn_context, private_context=None, *,
         if materials:
             section["materials"] = materials
             sections.append(section)
-        elif folded_contact and (section.get("instruction") or section.get("text")):
+        elif folded_contact and section.get("text"):
             section.pop("materials")
             sections.append(section)
     additional = current[len(prefix):].strip()
@@ -3046,6 +3046,16 @@ async def inject_core_reply_perception_context(event, request, *, native_context
         except (TypeError, ValueError):
             decoded = None
         if isinstance(decoded, Mapping):
+            decoded = dict(decoded)
+            from .core_reply_context import DAILY_CALENDAR_PIN_HEADER, _DYNAMIC_CLOCK_KEYS
+            sys_prompt = getattr(request, "system_prompt", "") or ""
+            if DAILY_CALENDAR_PIN_HEADER in sys_prompt:
+                cal = decoded.get("local_calendar_context")
+                if isinstance(cal, Mapping):
+                    decoded["local_calendar_context"] = {
+                        k: v for k, v in cal.items() if k in _DYNAMIC_CLOCK_KEYS
+                    }
+                decoded.pop("personal_date_context", None)
             details["conversation"] = decoded
             timeline = details.get("private_reply_context")
             clock = decoded.get("current_local_time") or decoded.get("local_calendar_context")

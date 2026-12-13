@@ -442,6 +442,7 @@ class ConversationStateContext:
         if all_calendar_items:
             self._authorize_calendar_items(all_calendar_items, context, at)
         from companion_v2.foundation.refs import ScopeKind
+        from companion_v2.role_work.state.service import project_foreground_activities
         from companion_v2.sources.privacy import PrivacyBoundaryEnforcer
 
         scope_kind = getattr(getattr(context, "scope", None), "kind", None)
@@ -455,17 +456,21 @@ class ConversationStateContext:
             feeling_projector=project_feeling_only_simulation,
             cycle_off_projector=project_cycle_hint_off_simulation,
         )
+        foreground_activities = project_foreground_activities(
+            activities,
+            max_completed=1 if (projection_style == STATE_PROJECTION_STYLE_EMBODIED_PROSE or feeling_only) else 2,
+        )
         if projection_style == STATE_PROJECTION_STYLE_EMBODIED_PROSE or feeling_only:
             role_state_payload = {
                 "simulation": projected_simulation,
-                **({"activities": activities} if activities.get("items") else {}),
+                **({"activities": foreground_activities} if foreground_activities.get("items") else {}),
                 **({"observed_at": snapshot["captured_at"]}
                    if snapshot.get("projection_version") in (2, 3) else {}),
             }
         else:
             role_state_payload = {
                 "simulation": projected_simulation,
-                "activities": activities,
+                "activities": foreground_activities,
                 **({"observed_at": snapshot["captured_at"]}
                    if snapshot.get("projection_version") in (2, 3) else {}),
             }
