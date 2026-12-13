@@ -12,6 +12,7 @@ rotation is read at capture time and used without further reads while the turn
 re-resolves its material, which keeps a sealed turn byte-stable.
 """
 
+from dataclasses import replace
 from datetime import datetime
 import json
 import logging
@@ -22,6 +23,13 @@ from companion_v2.expression import learning as style_learning
 from companion_v2.expression import style_rotation
 from companion_v2.expression import rule_details
 from companion_v2.expression.style_evidence import evidence_snapshot
+from companion_v2.expression.style_vector_index import (
+    DEFAULT_STYLE_MIN_SIMILARITY,
+    DEFAULT_STYLE_TOP_K,
+    StyleRuleDescriptor,
+    rotation_penalty_factor,
+    rule_index_text,
+)
 from companion_v2.expression.window_scope import handles_allowed
 from companion_v2.foundation.refs import ScopeKind
 
@@ -121,7 +129,7 @@ class ConversationExpressionStyleContext:
         """Adopted rules of exactly these windows, bounded like the pool scan."""
         placeholders = ",".join("?" * len(scope_keys))
         return self.runtime.read_all(f"""SELECT s.signal_id, s.run_id, s.scope_key,
-                s.applicability_json, s.evidence_json, r.sample_json
+                s.proposal, s.applicability_json, s.evidence_json, r.sample_json
             FROM expression_style_signals s JOIN expression_style_runs r ON r.run_id = s.run_id
             WHERE s.owner_key = ? AND s.state = 'adopted'
               AND s.scope_key IN ({placeholders})
@@ -524,3 +532,181 @@ class ConversationExpressionStyleContext:
             ContextContribution("expression-style:" + digest(reference["signal_id"]), "role.expression",
                 "expression_style_rule", ContributionState.READY, payload)
             for reference, payload in materials)
+
+    def usage_map_for(self, context, scopes=None):
+        """Return combined rotation usage map for this conversation's scope family."""
+        owner_key = digest(self.catalog.role_owner(context))
+        target_scopes = tuple(sorted(set(scopes))) if scopes is not None else tuple(sorted(self._family(context)))
+        if not target_scopes:
+            target_scopes = tuple(sorted(self._own_scope_keys(context)))
+        usage_map = {}
+        for source_scope in target_scopes:
+            for identifier, (injections, last) in style_rotation.usage(
+                    self.runtime, owner_key, source_scope).items():
+                previous = usage_map.get(identifier, (0, None))
+                usage_map[identifier] = (
+                    previous[0] + injections,
+                    max((item for item in (previous[1], last) if item is not None), default=None),
+                )
+        return usage_map
+
+    def adopted_rule_descriptors(self, context, *, channel=None):
+        """Return ``StyleRuleDescriptor`` entries for adopted rules visible to ``context``."""
+        owner_key = digest(self.catalog.role_owner(context))
+        own = self._own_scope_keys(context)
+        own_keys = tuple(sorted(own))
+        if context.scope.kind is ScopeKind.GROUP:
+            rows = list(self._adopted_rows(owner_key, own_keys))
+            if self._has_family_rules(owner_key, own_keys):
+                rest = tuple(key for key in self._family(context) if key not in own)
+                if rest:
+                    rows.extend(self._adopted_rows(owner_key, rest))
+        else:
+            rows = list(self.runtime.read_all("""SELECT s.signal_id, s.run_id, s.scope_key,
+                    s.proposal, s.applicability_json, s.evidence_json, r.sample_json
+                FROM expression_style_signals s JOIN expression_style_runs r ON r.run_id = s.run_id
+                WHERE s.owner_key = ? AND s.state = 'adopted'
+                ORDER BY s.signal_id LIMIT ?""", (owner_key, MAX_POOL_SCAN)))
+        signal_ids = [row["signal_id"] for row in rows]
+        forms_by_id = rule_details.read_many(self.runtime, signal_ids)
+        active_channel = channel or context.scope.kind.value
+        descriptors = []
+        seen = set()
+        for row in rows:
+            signal_id = row["signal_id"]
+            if signal_id in seen:
+                continue
+            seen.add(signal_id)
+            try:
+                applicability = style_learning.normalize_applicability(json.loads(row["applicability_json"]))
+                if not style_learning.applicability_matches_channel(applicability, active_channel):
+                    continue
+            except (TypeError, ValueError):
+                continue
+            record = forms_by_id.get(signal_id)
+            form = record.get("form") if isinstance(record, dict) else None
+            proposal = row["proposal"] if "proposal" in row.keys() else ""
+            text = rule_index_text(form=form, proposal=proposal, applicability=applicability)
+            if not text:
+                continue
+            descriptors.append(StyleRuleDescriptor(
+                signal_id=signal_id,
+                run_id=row["run_id"],
+                index_text=text,
+                scope_key=row["scope_key"],
+            ))
+        return tuple(descriptors)
+
+
+def select_semantic_style_contributions(
+    contributions,
+    *,
+    owner_key,
+    vector_index,
+    query_vector,
+    usage_map=None,
+    at=None,
+    decay_hours=None,
+    max_rules=DEFAULT_RULES_PER_TURN,
+    candidate_top_k=DEFAULT_STYLE_TOP_K,
+    min_similarity=DEFAULT_STYLE_MIN_SIMILARITY,
+    style_decision=None,
+    laya_selected_ids=None,
+):
+    """Select expression style rules via semantic vector cosine * rotation decay with fail-empty.
+
+    1. Filters candidate-pool contributions by ``style_decision`` (if present).
+    2. Ranks surviving rules against ``query_vector`` via ``vector_index`` using
+       ``cosine * rotation_penalty_factor`` with strict fail-empty below ``min_similarity``.
+    3. Optionally narrows the Top-K semantic candidates using ``laya_selected_ids``.
+    4. Caps output at ``max_rules`` (default 2) and updates the summary contribution.
+    """
+    if not contributions or vector_index is None or query_vector is None:
+        return (), ()
+    summary = None
+    non_rule = []
+    rules_by_id = {}
+    for item in contributions:
+        if item.purpose == "expression_style_context":
+            summary = item
+            continue
+        if item.purpose != "expression_style_rule":
+            non_rule.append(item)
+            continue
+        if item.state is not ContributionState.READY or not item.payload:
+            continue
+        try:
+            payload = json.loads(item.payload)
+            applicability = style_learning.normalize_applicability(payload.get("applicability"))
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if style_decision is not None and not style_learning.laya_intent_matches(applicability, style_decision):
+            continue
+        signal_id = payload.get("signal_id")
+        if isinstance(signal_id, str) and signal_id:
+            rules_by_id[signal_id] = item
+    if not rules_by_id:
+        if summary is not None and summary.state is not ContributionState.READY:
+            return (summary, *non_rule), ()
+        return tuple(non_rule), ()
+
+    penalties = {}
+    if usage_map and at is not None:
+        for signal_id in rules_by_id:
+            penalties[signal_id] = rotation_penalty_factor(
+                usage_map.get(signal_id),
+                at=at,
+                decay_hours=decay_hours,
+            )
+
+    ranked = vector_index.rank_candidates(
+        owner_key,
+        query_vector,
+        rotation_penalties=penalties,
+        allowed_signal_ids=frozenset(rules_by_id),
+        top_k=max(1, int(candidate_top_k)),
+        min_similarity=min_similarity,
+    )
+    if not ranked:
+        # Strict Fail-Empty: never inject irrelevant style rules when nothing clears min_similarity.
+        if summary is not None and summary.state is not ContributionState.READY:
+            return (summary, *non_rule), ()
+        return tuple(non_rule), ()
+
+    ranked_ids = [match.signal_id for match in ranked if match.signal_id in rules_by_id]
+    if laya_selected_ids is not None:
+        ranked_set = set(ranked_ids)
+        chosen_ids = []
+        seen = set()
+        for sid in laya_selected_ids:
+            if isinstance(sid, str) and sid in ranked_set and sid not in seen:
+                seen.add(sid)
+                chosen_ids.append(sid)
+        ranked_ids = chosen_ids
+
+    limit = max_rules if type(max_rules) is int and max_rules >= 1 else DEFAULT_RULES_PER_TURN
+    selected_ids = tuple(ranked_ids[:limit])
+    if not selected_ids:
+        if summary is not None and summary.state is not ContributionState.READY:
+            return (summary, *non_rule), ()
+        return tuple(non_rule), ()
+
+    selected_rules = [rules_by_id[sid] for sid in selected_ids]
+    narrowed = []
+    if summary is not None:
+        if summary.state is ContributionState.READY and summary.payload:
+            try:
+                details = json.loads(summary.payload)
+                details["rules_injected"] = len(selected_rules)
+                details["selection_partial"] = len(selected_rules) < details.get("rules_available", len(selected_rules))
+                details["selection_mode"] = "semantic_vector"
+                summary = replace(
+                    summary,
+                    payload=json.dumps(details, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
+                )
+            except (TypeError, ValueError):
+                pass
+        narrowed.append(summary)
+    narrowed.extend(non_rule)
+    narrowed.extend(selected_rules)
+    return tuple(narrowed), selected_ids

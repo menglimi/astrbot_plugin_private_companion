@@ -2485,7 +2485,10 @@ class MultiHostSession:
                 presealed_laya_cache = None
                 presealed_style_decision = None
                 try:
-                    from .core_reply_context import build_core_reply_prompt_async
+                    from .core_reply_context import (
+                        build_core_reply_prompt_async,
+                        prepare_live_style_recall,
+                    )
                     if not group_admission or group_admission.get("reason") != "repeat":
                         build_started_at = self.now()
                         from .external_memory import prepare_external_memory
@@ -2616,12 +2619,18 @@ class MultiHostSession:
                                 self.bridge.context, self.application, context, captured,
                             )
 
+                        async def _prepare_style_vector():
+                            return await prepare_live_style_recall(
+                                self.application, context, captured,
+                            )
+
                         (
                             keyword_entries,
                             health_material,
                             external_memory,
                             official_knowledge_hits,
                             private_group_context,
+                            style_query_vector,
                         ) = await asyncio.gather(
                             _load_keywords(),
                             self._huawei_health_material(context, self.now()),
@@ -2629,6 +2638,7 @@ class MultiHostSession:
                             prepare_official_knowledge_hits(
                                 self.application, context, getattr(captured, "text", "") or ""),
                             self._private_group_context(context, captured),
+                            _prepare_style_vector(),
                         )
                         prompt_at = self.now()
                         # 组装提示词要遍历来源依赖并逐节点读库；放在事件循环上会
@@ -2643,7 +2653,8 @@ class MultiHostSession:
                             private_group_context=private_group_context,
                             official_knowledge_hits=official_knowledge_hits,
                             laya_decision=presealed_laya_decision,
-                            prewarm=prewarm)
+                            prewarm=prewarm,
+                            style_query_vector=style_query_vector)
                         prompt_instruction = getattr(prompt, "context_instruction", prompt.instruction)
                         prompt_context_instruction = prompt_instruction
                         prompt_context_blocks = getattr(prompt, "context_blocks", ())

@@ -25,6 +25,7 @@ from .reaction_configuration import read_settings as read_reaction_settings
 from .reaction_configuration import read_snapshot as read_reaction_configuration
 from .reactions import ReactionLibrary, INSTRUCTION
 from .reaction_preferences import ReactionPreferences
+from .style_vector_index import StyleVectorIndex
 logger = logging.getLogger(__name__)
 
 
@@ -87,6 +88,7 @@ class SemanticService:
         )
         self._qq_reaction_routers = PrototypeRouterCache()
         self._reaction_emotion_routers = PrototypeRouterCache()
+        self.style_index = StyleVectorIndex()
         self.memory = MemorySemanticRecall(app.memory, self.gateway, self.store.settings)
         self.slang = GroupSlang(self)
         self.reactions = ReactionLibrary(self)
@@ -1048,6 +1050,7 @@ class SemanticService:
         self._qq_reaction_routers.clear()
         await self._reaction_emotion_routers.cancel_pending()
         self._reaction_emotion_routers.clear()
+        self.style_index.invalidate()
         self.reactions.clear_lookups()
         self.news_context.close()
         self.gateway.clear()
@@ -1063,6 +1066,7 @@ class SemanticService:
         await self._qq_reaction_routers.cancel_pending()
         await self._reaction_emotion_routers.cancel_pending()
         self._reaction_emotion_routers.clear()
+        self.style_index.invalidate()
         self.gateway.clear()
         self.gateway.timeout = result["timeout_seconds"]
         self.memory.continuations.clear()
@@ -1073,6 +1077,48 @@ class SemanticService:
         self._record_reaction_collection_success()
         self._clear_provider_circuits()
         return result
+
+    def peek_style_query_vector(self, context, query_text, *, owner_key=None):
+        """Synchronously read a cached query embedding for style recall with zero API calls."""
+        if not isinstance(query_text, str) or not query_text.strip():
+            return None
+        cfg = self.store.settings()
+        if not cfg.get("enabled"):
+            return None
+        provider_id = str(cfg.get("embedding_provider") or "").strip()
+        primary_owner = owner_key or self.owner(context)
+        alternates = () if primary_owner == self.owner(context) else (self.owner(context),)
+        return self.style_index.peek_cached_query_vector(
+            self.gateway,
+            primary_owner,
+            query_text,
+            provider_id=provider_id,
+            alternate_owners=alternates,
+        )
+
+    async def prepare_style_recall(self, context, rules, *, owner_key=None, query_text=""):
+        """Index adopted expression rules and resolve the query vector reusing shared cache."""
+        cfg = self.store.settings()
+        if not cfg.get("enabled"):
+            return None
+        provider_id = str(cfg.get("embedding_provider") or "").strip()
+        primary_owner = owner_key or self.owner(context)
+        indexed = await self.style_index.ensure_indexed(
+            primary_owner,
+            rules,
+            gateway=self.gateway,
+            provider_id=provider_id,
+        )
+        if not indexed or not isinstance(query_text, str) or not query_text.strip():
+            return None
+        alternates = () if primary_owner == self.owner(context) else (self.owner(context),)
+        return await self.style_index.embed_query_reusing_cache(
+            self.gateway,
+            primary_owner,
+            query_text,
+            provider_id=provider_id,
+            alternate_owners=alternates,
+        )
 
     def status(self):
         cfg = self.store.settings()
