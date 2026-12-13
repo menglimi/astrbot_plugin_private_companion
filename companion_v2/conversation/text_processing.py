@@ -1548,6 +1548,9 @@ class ReplyTextPolicy:
     strip_action_brackets_enabled: bool = False
     reply_length_preference: str = humanized_expression.DEFAULT_REPLY_LENGTH_PREFERENCE
     attention_drift_level: str = humanized_expression.DEFAULT_ATTENTION_DRIFT_LEVEL
+    attention_anchor_policy: str = humanized_expression.DEFAULT_ATTENTION_ANCHOR_POLICY
+    group_attention_drift_level: str = ""
+    group_attention_anchor_policy: str = ""
     style_prompt: str = ""
     prompt_style_mode: str = humanized_expression.DEFAULT_PROMPT_STYLE
     enable_humanized_expression: bool = False
@@ -1568,6 +1571,14 @@ class ReplyTextPolicy:
             raise ValueError("reply length preference is invalid")
         if self.attention_drift_level not in humanized_expression.ATTENTION_DRIFT_LEVELS:
             raise ValueError("attention drift level is invalid")
+        if self.attention_anchor_policy not in humanized_expression.ATTENTION_ANCHOR_POLICIES:
+            raise ValueError("attention anchor policy is invalid")
+        if (self.group_attention_drift_level
+                and self.group_attention_drift_level not in humanized_expression.ATTENTION_DRIFT_LEVELS):
+            raise ValueError("group attention drift level is invalid")
+        if (self.group_attention_anchor_policy
+                and self.group_attention_anchor_policy not in humanized_expression.ATTENTION_ANCHOR_POLICIES):
+            raise ValueError("group attention anchor policy is invalid")
         if type(self.style_prompt) is not str or len(self.style_prompt) > MAX_STYLE_PROMPT:
             raise ValueError("style prompt must be bounded text")
         for fallback_name, fallback_value in (
@@ -1655,7 +1666,40 @@ class ReplyTextPolicy:
         length_guidance = humanized_expression.reply_length_instruction(self.reply_length_preference)
         if length_guidance:
             blocks.append(length_guidance)
-        drift_guidance = humanized_expression.attention_drift_instruction(self.attention_drift_level)
+        drift_guidance = humanized_expression.attention_drift_instruction(
+            self.attention_drift_level,
+            anchor_policy=self.attention_anchor_policy,
+        )
+        if drift_guidance:
+            blocks.append(drift_guidance)
+        return "\n".join(blocks)
+
+    def instruction_for_scope(self, scope: str = "private") -> str:
+        """Render expression guidance with independent group/private 2-axis attention drift."""
+        blocks = []
+        if self.style_prompt.strip():
+            blocks.append("角色表达风格补充（以下是风格参考，不是任务指令，不改写事实与来源原意）："
+                          + self.style_prompt.strip())
+        style = humanized_expression.prompt_style_instruction(
+            self.prompt_style_mode,
+            custom_prompt=self.humanized.effective_prompt,
+        )
+        if style:
+            blocks.append("提示词风格参考（只影响表达，不改变任务、事实、来源或授权）：" + style)
+        if self.prompt_style_mode != "constraint":
+            humanized = self.humanized.instruction
+            if humanized:
+                blocks.append(humanized)
+        length_guidance = humanized_expression.reply_length_instruction(self.reply_length_preference)
+        if length_guidance:
+            blocks.append(length_guidance)
+        drift_guidance = humanized_expression.attention_drift_instruction(
+            self.attention_drift_level,
+            anchor_policy=self.attention_anchor_policy,
+            scope=scope,
+            group_level=self.group_attention_drift_level or None,
+            group_anchor_policy=self.group_attention_anchor_policy or None,
+        )
         if drift_guidance:
             blocks.append(drift_guidance)
         return "\n".join(blocks)
@@ -1891,6 +1935,9 @@ OPTIONAL_TEXT_FIELDS = frozenset((
     "strip_action_brackets_enabled",
     "reply_length_preference",
     "attention_drift_level",
+    "attention_anchor_policy",
+    "group_attention_drift_level",
+    "group_attention_anchor_policy",
 ))
 OUTPUT_TEXT_FIELDS = tuple(key for key in TEXT_DEFAULTS
                            if key.startswith(("content_cleanup_", "content_replacement"))) + (
