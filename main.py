@@ -4865,16 +4865,19 @@ class PrivateCompanionV2StagingPlugin(Star):
             else True
         )
         compaction = parse_runtime_compaction_settings(raw_config, strict=False)
+        trim_signed = isinstance(raw_config, dict) and raw_config.get("trim_signed_historical_reasoning") is True
         if install_core_reply_wire_projection(
             event,
             run_context,
             trim_historical_reasoning=trim_historical_reasoning,
+            trim_signed_historical_reasoning=trim_signed,
             config=compaction,
             compaction_runtime=self._wire_compaction_runtime() if compaction.any_enabled else None,
         ):
             return
         from .astrbot_host.core_reply_history_guard import repair_run_context_history
-        repair_run_context_history(event, run_context, trim_historical_reasoning=trim_historical_reasoning)
+        repair_run_context_history(event, run_context, trim_historical_reasoning=trim_historical_reasoning,
+                                   trim_signed_historical_reasoning=trim_signed)
 
     @filter.after_message_sent(priority=1000000)
     async def observe_companion_core_reply_sent(self, event: AstrMessageEvent):

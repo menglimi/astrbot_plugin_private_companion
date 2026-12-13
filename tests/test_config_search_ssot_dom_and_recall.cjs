@@ -312,8 +312,9 @@ test("Tier 3: multi-mode jump accuracy (temperature, streaming, runtime config k
   if (schemaPaths.has("runtime.post_reply_sticker_enabled")) {
     const sticker = findEntry(r => r.entry.field === "runtime.post_reply_sticker_enabled");
     assert.ok(sticker);
-    assert.equal(sticker.location.tab, "expression");
-    assert.equal(sticker.location.expressionModule, "expression-reaction");
+    assert.equal(sticker.location.tab, "decision");
+    assert.equal(sticker.location.decisionView, "laya");
+    assert.match(sticker.location.selector, /runtime\.post_reply_sticker_enabled/);
     assert.doesNotMatch(String(sticker.location.hostConfigHint || ""), /任务槽位上限/);
   }
 

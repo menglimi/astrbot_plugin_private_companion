@@ -14,7 +14,7 @@ from companion_v2.foundation.outcome import Outcome
 from companion_v2.foundation.refs import OperationRef, RoleOwnerRef, VersionRef, normalize_utc
 from companion_v2.storage.models import OperationState
 
-from .materials import JournalMaterial, MaterialKind, source_origin
+from .materials import JournalMaterial, MAX_JOURNAL_MATERIALS, MaterialKind, source_origin
 from .models import JournalContext, JournalKey, JournalKind, JournalState
 
 
@@ -75,16 +75,16 @@ class JournalTriggers:
             raise TaskError("journal_source_changed", "trigger no longer matches its authenticated source")
 
     async def daily(self, context, event, *, local_date, timezone, role_instruction,
-                    material_ids=None, retry_of=None, retry_id=None):
+                    material_ids=None, retry_of=None, retry_id=None, regenerate=False):
         target = self.target(context, JournalKind.DIARY, local_date, timezone)
         today = JournalKey.at(target.key.owner, JournalKind.DIARY, self.tasks.now(), timezone=timezone).local_date
         if local_date > today:
             return Outcome.failed("journal_trigger_in_future", "daily writing cannot run for a future date")
         return await self._trigger(context, event, target, role_instruction, material_ids=material_ids,
-                                   retry_of=retry_of, retry_id=retry_id)
+                                   retry_of=retry_of, retry_id=retry_id, regenerate=regenerate)
 
     async def sleep_completed(self, context, event, *, started_at, completed_at, timezone, role_instruction,
-                              material_ids=None, retry_of=None, retry_id=None):
+                              material_ids=None, retry_of=None, retry_id=None, activity_ref=None):
         """A trusted life executor reports sleep; clock time or chat text never infers it."""
         start = normalize_utc(started_at, field="sleep started at")
         end = normalize_utc(completed_at, field="sleep completed at")
@@ -98,7 +98,7 @@ class JournalTriggers:
         local_end = end.astimezone(local_zone).strftime("%H:%M")
         sleep = JournalMaterial("sleep-" + event.scoped_key, MaterialKind.ACTION,
             f"刚睡醒（约 {local_start} 到 {local_end} 睡了一觉），意识还留着刚醒来的余温，脑海里或许浮着几片没散尽的梦境光影与体感。",
-            source_origin(event.source), target.key.local_date, event.source)
+            source_origin(event.source), target.key.local_date, event.source, activity=activity_ref)
         return await self._trigger(context, event, target, role_instruction, material_ids=material_ids,
                                    extra=(sleep,), retry_of=retry_of, retry_id=retry_id)
 
@@ -176,7 +176,7 @@ class JournalTriggers:
             raise TaskError("journal_context_mismatch", "trigger receipt belongs to another role or scope")
         return self._receipt(context, operation, replayed=True)
 
-    def _admit(self, context, target, role_instruction, retry_of, retry_id):
+    def _admit(self, context, target, role_instruction, retry_of, retry_id, *, restore_revision=0):
         if (retry_of is None) != (retry_id is None):
             raise ValueError("explicit retry needs both its original operation and a new request ID")
         parameters = digest([context.key, target, role_instruction])
@@ -190,7 +190,10 @@ class JournalTriggers:
                     or (original_tasks[1] is not None and original_tasks[1].state == "succeeded")):
                 raise TaskError("journal_trigger_unresolved", "only a settled unsuccessful trigger permits an explicit retry")
         # One first attempt per role/kind/date, across schedules and private windows.
-        identifier = "journal-trigger-" + digest([target.key, retry_of])
+        identity = [target.key, retry_of]
+        if restore_revision:
+            identity.extend(("restore", restore_revision))
+        identifier = "journal-trigger-" + digest(identity)
         operation = OperationRef(identifier, self.OWNER, target.scope, VersionRef(digest(target.key), 1),
                                  identifier + ":" + context.key)
         parameter_hash = digest([parameters, retry_id])
@@ -198,7 +201,10 @@ class JournalTriggers:
             existing = self.runtime.read_one("SELECT 1 FROM operations WHERE operation_id = ?", (identifier,))
             if not existing:
                 head = self.journal.head(target.key)
-                if head.state is not JournalState.ABSENT:
+                if restore_revision:
+                    if head.state is not JournalState.DELETED or head.revision != restore_revision:
+                        raise TaskError("journal_revision_conflict", "deleted journal changed")
+                elif head.state is not JournalState.ABSENT:
                     return JournalTriggerReceipt(None, head.state.value)
             return require(self.journal.operations.reserve(operation, parameter_hash=parameter_hash,
                                                            observed_at=self.tasks.now()))
@@ -211,20 +217,27 @@ class JournalTriggers:
             expected_state=OperationState.ACCEPTED,
             next_state=OperationState.UNKNOWN if unknown else OperationState.COMPLETED, observed_at=self.tasks.now()))
 
-    async def _trigger(self, context, event, target, role_instruction, *, material_ids, extra=(), retry_of, retry_id):
+    async def _trigger(self, context, event, target, role_instruction, *, material_ids, extra=(), retry_of, retry_id, regenerate=False):
         operation = None
         invocation = asyncio.current_task()
         try:
             self.authorize(context, event, role_instruction=role_instruction)
-            operation = self._admit(context, target, role_instruction, retry_of, retry_id)
+            restore_revision = 0
+            if regenerate:
+                head = self.journal.head(target.key)
+                if head.state is JournalState.DELETED:
+                    restore_revision = head.revision
+            operation = self._admit(context, target, role_instruction, retry_of, retry_id,
+                                    restore_revision=restore_revision)
             if isinstance(operation, JournalTriggerReceipt):
                 return Outcome.success(operation)
             if operation.replayed:
                 return Outcome.success(self._receipt(context, operation, replayed=True))
             self._invocations.add(invocation)
             candidates = self.collector.for_day(context, target)
-            if extra:
-                candidates = replace(candidates, materials=candidates.materials + extra)
+            if extra or restore_revision:
+                candidates = replace(candidates, materials=candidates.materials + extra,
+                                     restore_revision=restore_revision)
             identifier = operation.operation.operation_id
             if candidates.requires_selection and material_ids is None:
                 selected = require(await self.writer.select(context, event, candidates,
@@ -232,6 +245,10 @@ class JournalTriggers:
                 if selected.run.task.state != "succeeded" or selected.material_ids is None:
                     return Outcome.success(self._receipt(context, self._settle(context, operation)))
                 material_ids = selected.material_ids
+                # The sleep receipt is evidence for this particular dream even when
+                # the model prefers other material from the same day.
+                if extra and extra[0].activity and extra[0].material_id not in material_ids:
+                    material_ids = (extra[0].material_id, *material_ids[:MAX_JOURNAL_MATERIALS - 1])
             # Selection changes neither content nor references; the writer reads the original candidates.
             require(await self.writer.write_collected(context, event, candidates, role_instruction=role_instruction,
                                                       material_ids=material_ids, request_id=identifier + ":write"))

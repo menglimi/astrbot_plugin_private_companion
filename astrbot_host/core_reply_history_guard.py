@@ -151,8 +151,8 @@ def _current_turn_start(messages, current_prompt=None):
     return last_user_index if last_user_index is not None else len(messages)
 
 
-def _trim_assistant_reasoning(message):
-    """Return a copy without unsigned think parts, preserving signatures and calls."""
+def _trim_assistant_reasoning(message, *, trim_signed=False):
+    """Remove historical reasoning on a copy, preserving tool protocol data."""
     from astrbot.core.agent.message import Message
 
     if not isinstance(message, (Mapping, Message)) or _value(message, "role") != "assistant":
@@ -165,16 +165,21 @@ def _trim_assistant_reasoning(message):
     think_parts = [part for part in content if _value(part, "type") == "think"]
     if not think_parts:
         return message, 0, False
-    if any(_value(part, "encrypted") or _value(part, "signature") for part in think_parts):
-        return message, 0, False
-
     updated = [part for part in content if _value(part, "type") != "think"]
+    if any(_value(part, "encrypted") or _value(part, "signature") for part in think_parts):
+        if not trim_signed or _value(message, "tool_calls") or _value(message, "function_call"):
+            return message, 0, False
+        if not updated or any(_value(part, "type") != "text" for part in updated):
+            return message, 0, False
+        if not any(str(_value(part, "text") or "").strip() for part in updated):
+            return message, 0, False
     if len(updated) == len(content):
         return message, 0, False
     removed_chars = sum(
         len(text)
         for part in think_parts
-        if isinstance((text := _value(part, "think")), str)
+        for field in ("think", "encrypted", "signature")
+        if isinstance((text := _value(part, field)), str)
     )
     # `None` is the normal assistant tool-call shape when no visible content
     # remains. It also avoids serializing an empty reasoning-only message.
@@ -182,13 +187,15 @@ def _trim_assistant_reasoning(message):
     return replacement, removed_chars, True
 
 
-def _trim_history_reasoning(messages, event, *, where, current_prompt=None):
+def _trim_history_reasoning(messages, event, *, where, current_prompt=None, trim_signed=False):
     if not isinstance(messages, list):
         return
     current_turn_start = _current_turn_start(messages, current_prompt)
     trimmed = saved_chars = 0
     for index, message in enumerate(messages[:current_turn_start]):
-        updated, removed_chars, changed = _trim_assistant_reasoning(message)
+        updated, removed_chars, changed = _trim_assistant_reasoning(
+            message, trim_signed=trim_signed and current_turn_start < len(messages),
+        )
         if changed:
             messages[index] = updated
             trimmed += 1
@@ -282,6 +289,7 @@ def repair_request_history(event: Any, req: Any) -> ToolPairingRepair:
 
 def repair_run_context_history(
     event: Any, run_context: Any, *, trim_historical_reasoning: bool = True,
+    trim_signed_historical_reasoning: bool = False,
 ) -> ToolPairingRepair:
     """Repair the messages the runner will actually send, if a hook got there first."""
     if not _is_companion_turn(event):
@@ -296,6 +304,7 @@ def repair_run_context_history(
     if trim_historical_reasoning:
         _trim_history_reasoning(
             messages, event, where="run_context", current_prompt=getattr(request, "prompt", None),
+            trim_signed=trim_signed_historical_reasoning,
         )
     _normalize_history_pc_instructions(messages, event, where="run_context")
     report = _repair(messages, event, where="run_context")

@@ -194,7 +194,7 @@ GROUP_READ_ACTIONS = frozenset({"group.memory.query", "group.memory.legacy.query
 TOOL_MANIFEST_VERSION = "2026-12-11.2"
 LEAN_GROUP_TOOL_ORDER = ("group.participation.choose", "group.memory.query",
                          "group.memory.remember", "acquaintance.recall",
-                         "reaction.search", "slang.search", "group.people")
+                         "reaction.search", "slang.search", "group.people", "group.behavior.learn")
 LEAN_GROUP_ACTIONS = frozenset(LEAN_GROUP_TOOL_ORDER)
 LEAN_PRESERVED_HOST_TOOLS = frozenset({"astr_kb_search"})
 LEAN_PRESERVED_HOST_TOOL_EXACT = frozenset({
@@ -238,7 +238,7 @@ def is_lean_preserved_host_tool(name: object) -> bool:
         return True
     return False
 STANDARD_GROUP_ACTIONS = LEAN_GROUP_ACTIONS | frozenset((
-    "group.behavior.learn", "group.behavior.feedback", "slang.learn", "turn.evidence",
+    "group.behavior.feedback", "slang.learn", "turn.evidence",
     POKE_ACTION))
 LEAN_GROUP_INSTRUCTION = ("【群聊精简工具】本轮工具集固定且很小。决定接话时直接写出回复，不要先调用 "
     "group.participation.choose；只有决定旁听或等待时才调用 choose(mode=skip)。"

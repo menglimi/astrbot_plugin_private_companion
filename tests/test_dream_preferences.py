@@ -16,6 +16,15 @@ def life_settings(**changes):
 
 
 class DreamPreferenceTests(unittest.TestCase):
+    def test_dream_switch_only_disables_dream_scheduling(self):
+        from companion_v2.role_work.life.runtime import RoleLifeRuntime
+
+        self.assertTrue(values(life_settings())["dream_enabled"])
+        settings = values(life_settings(dream_enabled=False, sleep_enabled=True))
+        self.assertTrue(settings["sleep_enabled"])
+        self.assertTrue(settings["diary_enabled"])
+        self.assertTrue(RoleLifeRuntime.dream_already_handled(SimpleNamespace(settings=settings), None))
+
     def test_instruction_combinations(self):
         self.assertEqual(dream_instruction({}), "")
         base = dream_instruction({"dream_theme_candidates": "飞行、旧教室， 走廊"})

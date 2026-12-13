@@ -26,6 +26,7 @@ class JournalDayMaterials:
     collected_at: datetime
     materials: tuple[JournalMaterial, ...]
     page_counts: tuple[tuple[str, int], ...]
+    restore_revision: int = 0
 
     @property
     def requires_selection(self):

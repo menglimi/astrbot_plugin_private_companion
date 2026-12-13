@@ -456,17 +456,22 @@ def _clone_message_drop(message: Any, key: str) -> Any:
     return message
 
 
-def _project_trim_reasoning(messages: list[Any], *, current_prompt=None) -> tuple[list[Any], int]:
+def _project_trim_reasoning(messages: list[Any], *, current_prompt=None, trim_signed=False) -> tuple[list[Any], int]:
     working: list[Any] | None = None
-    trimmed = 0
+    trimmed = removed_chars = 0
     current_turn_start = _current_turn_start(messages, current_prompt)
     for index, message in enumerate(messages[:current_turn_start]):
-        updated, _removed_chars, changed = _trim_assistant_reasoning(message)
+        updated, removed, changed = _trim_assistant_reasoning(
+            message, trim_signed=trim_signed and current_turn_start < len(messages),
+        )
+        removed_chars += removed
         if changed:
             if working is None:
                 working = list(messages)
             working[index] = updated
             trimmed += 1
+    if trimmed:
+        logger.info("[CompanionV2] 历史思考裁剪 removed_chars=%s", removed_chars)
     return (working if working is not None else messages), trimmed
 
 
@@ -1121,6 +1126,7 @@ def project_wire_messages(
     func_tool: Any = _UNSET,
     include_orphan_pairing: bool = True,
     trim_historical_reasoning: bool = True,
+    trim_signed_historical_reasoning: bool = False,
     where: str = "wire_projection",
     config: Any = None,
     compaction_runtime: WireCompactionRuntime | None = None,
@@ -1146,6 +1152,7 @@ def project_wire_messages(
     if trim_historical_reasoning:
         working, reasoning_trimmed = _project_trim_reasoning(
             working, current_prompt=getattr(req, "prompt", None),
+            trim_signed=trim_signed_historical_reasoning,
         )
     if reasoning_trimmed:
         logger.info(
@@ -1310,6 +1317,7 @@ def install_core_reply_wire_projection(
     run_context: Any,
     *,
     trim_historical_reasoning: bool = True,
+    trim_signed_historical_reasoning: bool = False,
     config: Any = None,
     compaction_runtime: WireCompactionRuntime | None = None,
 ) -> bool:
@@ -1347,6 +1355,7 @@ def install_core_reply_wire_projection(
                 event=event,
                 req=getattr(runner, "req", None),
                 trim_historical_reasoning=trim_historical_reasoning,
+                trim_signed_historical_reasoning=trim_signed_historical_reasoning,
                 func_tool=func_tool,
                 where="runner._recorded_responses",
                 config=config,
@@ -1389,6 +1398,7 @@ def install_core_reply_wire_projection(
                 event=event,
                 req=getattr(runner, "req", None),
                 trim_historical_reasoning=trim_historical_reasoning,
+                trim_signed_historical_reasoning=trim_signed_historical_reasoning,
                 where="runner._sanitize_contexts_for_provider",
                 config=config,
                 compaction_runtime=compaction_runtime,

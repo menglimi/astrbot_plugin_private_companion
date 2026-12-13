@@ -580,7 +580,8 @@ class RoleLifeManagement:
             if action in ("diary", "dream", "derive"):
                 await self.life.preflight()
                 if action == "diary":
-                    result = await self.life.diary(local_date=data.get("local_date"), retry_of=data.get("retry_of"), request_id=key)
+                    result = await self.life.diary(local_date=data.get("local_date"), retry_of=data.get("retry_of"),
+                                                   request_id=key, regenerate=True)
                 elif action == "dream":
                     activity = self._activity(identifier)
                     if activity.work.kind != "sleep" or activity.state is not State.COMPLETED or activity.revision != revision:

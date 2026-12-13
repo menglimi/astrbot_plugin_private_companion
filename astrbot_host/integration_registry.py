@@ -45,6 +45,7 @@ from .extension_bus import (
     EXTENSION_CAPABILITY_AFTERGLOW_RECORD,
     EXTENSION_CAPABILITY_ALBUM_WRITE,
     EXTENSION_CAPABILITY_ARTIFACTS_READ,
+    EXTENSION_CAPABILITY_ROLE_ACTIVITIES_READ,
     EXTENSION_CAPABILITY_DEVICE_CONTEXT_READ,
     EXTENSION_CAPABILITY_EXTERNAL_STATE_READ,
     EXTENSION_CAPABILITY_EXTERNAL_STATE_WRITE,
@@ -1822,6 +1823,71 @@ class UnifiedCompanionExtensionAPI:
                 if store is not None and callable(getattr(store, "artifact", None)):
                     return store
         return None
+
+    role_activity_api_version = "companion.role_activities.v1"
+
+    def list_role_activities(
+        self, *, extension_id: str, extension_token: str = "", user_id: str = "",
+        account_id: str = "", role_id: str = "", window_id: str = "", limit: int = 32,
+    ) -> dict[str, Any]:
+        """Current activity metadata for a single authorized private window (CEP v2)."""
+        from companion_v2.execution.models import TaskError
+
+        schema = self.role_activity_api_version
+        if type(limit) is not int or not 1 <= limit <= 100:
+            return {"ok": False, "schema": schema, "error": "invalid_limit"}
+        resolved, error = self._resolve_cep_v2_target(
+            extension_id=extension_id, extension_token=extension_token,
+            capability=EXTENSION_CAPABILITY_ROLE_ACTIVITIES_READ,
+            user_id=user_id, account_id=account_id, role_id=role_id, window_id=window_id,
+            scope="private", allow_group=False,
+        )
+        if error or not resolved or resolved.get("context") is None:
+            return {"ok": False, "schema": schema, "error": error or "target_not_found"}
+        context = resolved["context"]
+        reader = getattr(resolved["application"], "life_context", None)
+        if reader is None:
+            return {"ok": False, "schema": schema, "error": "activity_reader_unavailable"}
+        try:
+            at = reader.tasks.now()
+            with reader.runtime.read_snapshot():
+                reader.authorize(context, at)
+                owner = reader.owner(context)
+                activities = reader.life.context_activities(owner, context.scope, observed_at=at, limit=limit)
+                items = []
+                for activity in activities:
+                    work = activity.work
+                    if activity.scope != context.scope or activity.owner != owner:
+                        continue
+                    if work and work.context_key != context.key:
+                        continue
+                    source = activity.reading.source if activity.reading else work.source if work else None
+                    withdrawn = False
+                    if source:
+                        check = reader.journal.sources.validate_reference_for_audience(
+                            source, recipient=context.actor.subject, observed_at=at,
+                            expected_content_hash=work.content_hash if work else activity.reading.content_hash,
+                        )
+                        withdrawn = not check.is_success
+                    kind = work.kind if work else "reading" if activity.reading else "unknown"
+                    # The automatic night scheduler owns this request namespace.
+                    scheduled = kind == "sleep" and work.request_id.startswith("daily-sleep-")
+                    items.append({
+                        "activity_id": activity.activity_id, "revision": activity.revision,
+                        "started_at": activity.started_at.isoformat(),
+                        "updated_at": activity.updated_at.isoformat(),
+                        "kind": kind, "state": activity.state.value,
+                        "schedule_source": "system" if scheduled else "unknown",
+                        "selection_source": "unknown",
+                        "source_id": source.source_id if source and not withdrawn else None,
+                        "withdrawn": withdrawn,
+                    })
+        except TaskError as exc:
+            return {"ok": False, "schema": schema, "error": exc.code}
+        return {
+            "ok": True, "schema": schema, "role_id": resolved["role_id"],
+            "window_id": resolved["window_id"], "activities": items,
+        }
 
     def read_extension_artifact(
         self,

@@ -155,6 +155,7 @@
 .is-entrance .rail,
 .is-entrance .shell-side,
 .is-entrance .shell-panel,
+.is-entrance .stage-region .home-environment,
 .is-entrance .stage-region .stage-role,
 .is-entrance .stage-region .stage-furniture-strip,
 .is-entrance .stage-region .stage-overlay,
@@ -165,6 +166,7 @@
 .is-entrance.entrance-reveal .rail,
 .is-entrance.entrance-reveal .shell-side,
 .is-entrance.entrance-reveal .shell-panel,
+.is-entrance.entrance-reveal .stage-region .home-environment,
 .is-entrance.entrance-reveal .stage-region .stage-role,
 .is-entrance.entrance-reveal .stage-region .stage-furniture-strip,
 .is-entrance.entrance-reveal .stage-region .stage-overlay,
@@ -174,6 +176,7 @@
 }
 .is-entrance .rail{--entrance-delay:0ms;--entrance-from-x:-12px;--entrance-from-y:0px}
 .is-entrance .stage-region .stage-role{--entrance-delay:70ms;--entrance-from-y:6px}
+.is-entrance .stage-region .home-environment{--entrance-delay:110ms;--entrance-from-y:4px}
 .is-entrance .shell-side{--entrance-delay:110ms;--entrance-from-x:12px;--entrance-from-y:4px}
 .is-entrance .shell-panel{--entrance-delay:170ms;--entrance-from-y:16px}
 .is-entrance .stage-region .stage-furniture-strip{--entrance-delay:210ms;--entrance-from-y:10px}
@@ -187,6 +190,7 @@
 .entrance-settled .rail,
 .entrance-settled .shell-side,
 .entrance-settled .shell-panel,
+.entrance-settled .stage-region .home-environment,
 .entrance-settled .stage-region .stage-role,
 .entrance-settled .stage-region .stage-furniture-strip,
 .entrance-settled .stage-region .stage-overlay,
@@ -203,7 +207,7 @@
   .is-entrance-pull .stage-region .room-stage{
     overflow:hidden;background:var(--t-surface-soft);border-color:var(--t-line);
   }
-  .is-entrance :is(.rail,.shell-side,.shell-panel,.stage-role,.stage-furniture-strip,.stage-overlay,.voxel-hint){
+  .is-entrance :is(.rail,.shell-side,.shell-panel,.home-environment,.stage-role,.stage-furniture-strip,.stage-overlay,.voxel-hint){
     animation:none;opacity:1;transform:none;
   }
   .is-entrance .stage-region .voxel-room{pointer-events:auto}
@@ -215,7 +219,7 @@
 :root:is([data-motion="low"],[data-motion="off"]) .is-entrance-pull .stage-region .room-stage{
   overflow:hidden;background:var(--t-surface-soft);border-color:var(--t-line);
 }
-:root:is([data-motion="low"],[data-motion="off"]) .is-entrance :is(.rail,.shell-side,.shell-panel,.stage-role,.stage-furniture-strip,.stage-overlay,.voxel-hint){
+:root:is([data-motion="low"],[data-motion="off"]) .is-entrance :is(.rail,.shell-side,.shell-panel,.home-environment,.stage-role,.stage-furniture-strip,.stage-overlay,.voxel-hint){
   animation:none;opacity:1;transform:none;
 }
 :root:is([data-motion="low"],[data-motion="off"]) .is-entrance .stage-region .voxel-room{pointer-events:auto}

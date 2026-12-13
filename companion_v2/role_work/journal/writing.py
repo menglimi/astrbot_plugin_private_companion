@@ -214,7 +214,8 @@ class RoleJournalWriter:
             materials = candidates.select(material_ids).materials
         sources = tuple(dict.fromkeys((event.source,) + tuple(m.source for m in materials if m.source)))
         activities = tuple(dict.fromkeys(m.activity for m in materials if m.activity))
-        return job_type(context, event, candidates.context, role_instruction, 0, materials, sources, activities,
+        return job_type(context, event, candidates.context, role_instruction, candidates.restore_revision,
+                        materials, sources, activities,
                         () if job_type is _SelectionJob else self._recent(candidates.context))
 
     async def select(self, context, event, candidates, *, role_instruction, request_id):
@@ -341,7 +342,10 @@ class RoleJournalWriter:
     def _target_current(self, job):
         if job.parent is None:
             head = self.journal.head(job.target.key)
-            if head.state is JournalState.DELETED:
+            restoring = isinstance(job, _CollectedJob) and job.expected_revision > 0
+            if restoring and head.state is not JournalState.DELETED:
+                raise TaskError("journal_revision_conflict", "deleted journal changed during regeneration")
+            if not restoring and head.state is JournalState.DELETED:
                 raise TaskError("journal_deleted", "automatic writing cannot restore a deleted date")
             if head.revision != job.expected_revision:
                 raise TaskError("journal_revision_conflict", "journal was edited after writing was prepared")
@@ -452,6 +456,8 @@ class RoleJournalWriter:
             run.begin_effect()
             operation_id = "journal-operation-" + digest(run.task.task_id)
             save = self.journal.save_derivatives if parent is not None else self.journal.save
+            if isinstance(job, _CollectedJob) and job.expected_revision > 0:
+                save = self.journal.restore
             receipt = save(material, expected_revision=job.expected_revision, operation_id=operation_id)
             run.record_operation(receipt.operation_id)
         return receipt

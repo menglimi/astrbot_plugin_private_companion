@@ -419,6 +419,18 @@ def unwrap_core_forward_node(event, message):
     return derive(list(content)) if callable(derive) else MessageChain(chain=list(content))
 
 
+def _unspoken_components(core, part):
+    """Keep attachments after a previous bubble delivered the entire reading."""
+    plan = core.get("_voice_segment_prefetch")
+    if not plan or not plan.get("whole_covered"):
+        return part
+    kept = [item for item in getattr(part, "chain", ()) if not isinstance(item, Plain)]
+    if not kept:
+        return None
+    derive = getattr(part, "derive", None)
+    return derive(kept) if callable(derive) else MessageChain(chain=kept)
+
+
 def _already_native_parts(event, message):
     getter = getattr(event, "get_result", None)
     result = getter() if callable(getter) else None
@@ -534,6 +546,10 @@ def prepare_core_reply_segmentation(event):
             core["outbound_first_text_segment"] = 0
             attempts = core["send_attempts"]
             try:
+                message = _unspoken_components(core, message)
+                if message is None:
+                    state["sent"] += 1
+                    return None
                 result = await state["send"](mark_native_tool_checked(message), *args, **kwargs)
                 if core["send_attempts"] > attempts:
                     state["sent"] += 1
@@ -661,6 +677,9 @@ def prepare_core_reply_segmentation(event):
                     state["stopped"] = True
                     break
                 if group_channel and should_drop_native_tool_response(event, part):
+                    continue
+                part = _unspoken_components(core, part)
+                if part is None:
                     continue
                 core["voice_segment_index"], core["voice_segment_count"] = index, len(parts)
                 core["outbound_first_text_segment"] = first_text_segment

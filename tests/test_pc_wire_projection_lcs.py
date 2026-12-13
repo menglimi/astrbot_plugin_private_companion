@@ -118,6 +118,22 @@ class _FakeRunner429:
 
 
 class WireProjectionZeroRebaseTests(unittest.IsolatedAsyncioTestCase):
+    def test_signed_reasoning_only_trimmed_for_completed_chat_when_enabled(self):
+        from astrbot_host.core_reply_wire_projection import _project_trim_reasoning
+        from astrbot_host.core_reply_history_guard import _trim_assistant_reasoning
+
+        think = {"type": "think", "encrypted": "xyz", "signature": "ab"}
+        reply = {"role": "assistant", "content": [think, {"type": "text", "text": "ok"}]}
+        tool = dict(reply, tool_calls=[{"id": "call"}])
+        history = [reply, tool, {"role": "user", "content": "now"}, reply]
+        self.assertEqual(_project_trim_reasoning(history)[1], 0)
+        projected, count = _project_trim_reasoning(history, trim_signed=True)
+        self.assertEqual(count, 1)
+        self.assertEqual(projected[0]["content"], reply["content"][1:])
+        self.assertEqual(projected[1:], history[1:])
+        self.assertEqual(len(reply["content"]), 2)
+        self.assertEqual(_trim_assistant_reasoning(reply, trim_signed=True)[1], 5)
+
     def test_wire_projection_trims_completed_tool_reasoning_and_keeps_current_tool_loop(self):
         event = _FakeEvent()
         mark_managed_turn(event, channel="private", event_ref="ev-history-think")

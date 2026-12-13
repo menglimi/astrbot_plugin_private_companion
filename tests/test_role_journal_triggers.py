@@ -247,6 +247,20 @@ class JournalTriggerTests(JournalTriggerFixture, unittest.IsolatedAsyncioTestCas
         self.assertEqual(invalid.failure.code, "journal_sleep_time_invalid")
         self.assertEqual(len(self.called), 1)
 
+    async def test_manual_regeneration_replaces_only_the_deleted_revision(self):
+        await self.setup_triggers()
+        first = (await self.daily()).unwrap()
+        self.assertEqual(first.state, "written")
+        journal = self.app.role_journal
+        journal.delete(self.target(), expected_revision=1, operation_id="remove-first")
+        await self.daily()
+        self.assertEqual(journal.head(self.target().key).state.value, "deleted")
+        result = (await self.daily(regenerate=True)).unwrap()
+        self.assertEqual(result.state, "written")
+        self.assertNotEqual(result.operation_id, first.operation_id)
+        self.assertEqual(journal.head(self.target().key).revision, 3)
+        self.assertEqual(len(self.called), 2)
+
     async def test_existing_and_deleted_dates_are_skipped_before_collection(self):
         await self.setup_triggers()
         self.app.role_journal.save(JournalDraft(self.target(), body="人工正文"), expected_revision=0, operation_id="manual")

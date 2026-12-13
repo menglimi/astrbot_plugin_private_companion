@@ -1975,7 +1975,10 @@ def init_core_voice_segment_prefetch(core, prepared, parts, *, event=None, nativ
         platform = getattr(event, "get_platform_name", None)
         get_result = getattr(event, "get_result", None)
         result = get_result() if callable(get_result) else None
-        if (prepared.get("channel") != "private" or not callable(platform) or platform() != "aiocqhttp"
+        if prepared.get("channel") == "private" and policy.delivery_mode == "voice_only":
+            # The complete private reply is known before the first bubble.
+            pass
+        elif (prepared.get("channel") != "private" or not callable(platform) or platform() != "aiocqhttp"
                 or policy.delivery_mode != "voice_and_text" or policy.cooldown("private")
                 or getattr(getattr(result, "result_content_type", None), "name", None) != "LLM_RESULT"):
             return None
@@ -2036,10 +2039,8 @@ def _join_whole_speech_parts(speech_parts, *, singsing=False):
     return wrap_authored_speech(joined, cue=merge_voice_delivery_cues(speech_parts)) if joined else ""
 
 
-def _schedule_whole_reply_prefetch(
-    prefetch, event, core, prepared, policy, *, bucket, singsing, renderer, authorize,
-):
-    """Synthesize a preview of the complete turn without moving its send position."""
+def _preview_whole_reply(parts, event, core, prepared, policy, *, bucket, singsing):
+    """Read ahead without consuming the live cursor for tagged speech."""
     preview = core.copy()
     authored = core.get("_voice_authored")
     if isinstance(authored, dict):
@@ -2048,7 +2049,6 @@ def _schedule_whole_reply_prefetch(
         preview["_voice_authored"] = dict(authored, used=authored["used"].copy())
     visible_parts = list(bucket["visible"])
     speech_parts = list(bucket["speech"])
-    parts = prefetch["parts"]
     for part in parts[1:]:
         _turn_instructions(event, part)
         extracted = _extract_segment_speech(
@@ -2063,9 +2063,21 @@ def _schedule_whole_reply_prefetch(
     speech = _join_whole_speech_parts(speech_parts, singsing=singsing)
     if not speech:
         return
+    return "\n".join(visible_parts).strip(), speech
+
+
+def _schedule_whole_reply_prefetch(
+    prefetch, event, core, prepared, policy, *, bucket, singsing, renderer, authorize,
+):
+    """Synthesize a preview of the complete turn without moving its send position."""
+    parts = prefetch["parts"]
+    preview = _preview_whole_reply(parts, event, core, prepared, policy, bucket=bucket, singsing=singsing)
+    if not preview:
+        return
+    visible, speech = preview
     prefetch_gate = _evaluate_prepared_voice_delivery_gate(
         prepared,
-        reply_text="\n".join(visible_parts).strip(),
+        reply_text=visible,
         policy=policy,
         singing=False,
         authored_spans=bool(isinstance(core, dict) and core.get("_voice_authored")),
@@ -2348,6 +2360,8 @@ async def prepare_core_reply_voice_message(
     # below: bailing out here dropped the speech collected so far and the turn
     # ended silently.
     whole = policy.segment_mode == "whole" and isinstance(core, dict)
+    if whole and isinstance(prefetch, dict) and prefetch.get("whole_attempted"):
+        return message if checked_code else _clean_plain_runs(message, policy, singsing=singsing)[2]
     if whole and core.get("_voice_async_whole_deferred"):
         # Managed incremental streaming sends text bubbles immediately and runs
         # one whole-reply TTS synthesis in the per-session post-text background
@@ -2367,6 +2381,7 @@ async def prepare_core_reply_voice_message(
     singing = extracted["singing"]
     if extracted["fallback_plain"]:
         note["fallback_plain_speech"] = True
+    preflight = False
     if whole:
         # Whole-reply voice waits until every text segment has been prepared,
         # then synthesizes the joined speech once.  Per-segment TTS cuts the
@@ -2377,8 +2392,19 @@ async def prepare_core_reply_voice_message(
         if segment_speech:
             bucket["speech"].append(segment_speech)
             bucket["singing"] = bucket.get("singing", False) and singing
-        if segment_index < segment_count - 1:
+        if (segment_index == 0 and policy.delivery_mode == "voice_only" and not singing
+                and isinstance(prefetch, dict) and segment_count == len(prefetch["parts"])):
+            preview = _preview_whole_reply(
+                prefetch["parts"], event, core, prepared, policy, bucket=bucket, singsing=singsing,
+            )
+            if preview and _should_hide_text(
+                event, cleaned_message, *preview, policy, singing=False, segment_count=1,
+            )[0]:
+                preflight = prefetch["whole_attempted"] = True
+                visible, speech = preview
+        if not preflight and segment_index < segment_count - 1:
             if (segment_index == 0 and isinstance(prefetch, dict)
+                    and policy.delivery_mode == "voice_and_text"
                     and segment_count == len(prefetch["parts"])):
                 _schedule_whole_reply_prefetch(
                     prefetch, event, core, prepared, policy, bucket=bucket,
@@ -2387,9 +2413,10 @@ async def prepare_core_reply_voice_message(
                 )
             note["state"] = "segment_deferred"
             return cleaned_message
-        visible = "\n".join(bucket["visible"]).strip()
-        speech = _join_whole_speech_parts(bucket["speech"], singsing=singsing)
-        singing = bucket.get("singing", False)
+        if not preflight:
+            visible = "\n".join(bucket["visible"]).strip()
+            speech = _join_whole_speech_parts(bucket["speech"], singsing=singsing)
+            singing = bucket.get("singing", False)
         core.pop("_voice_whole_segments", None)
         if not speech:
             note["state"] = "no_authored_speech"
@@ -2500,7 +2527,7 @@ async def prepare_core_reply_voice_message(
     failed_chunks = int(chunk_report.get("failed", 0))
     if failed_chunks:
         note["failed_chunks"] = failed_chunks
-    if not records:
+    if not records or (preflight and failed_chunks):
         note["state"] = "synthesis_failed"
         logger.warning("[CompanionV2] 核心回复 TTS 未产出有效语音，降级为文字 event_ref=%s failed_chunks=%s",
                        prepared.get("event_ref", "unknown"), failed_chunks)
@@ -2512,8 +2539,10 @@ async def prepare_core_reply_voice_message(
         core["_voice_reply_pending_claim"] = (delivery, claim)
     hide_text, hide_reason = _should_hide_text(
         event, cleaned_message, visible, speech, policy,
-        singing=singing, segment_count=segment_count, failed_chunks=failed_chunks,
+        singing=singing, segment_count=1 if preflight else segment_count, failed_chunks=failed_chunks,
     )
+    if preflight and hide_text:
+        prefetch["whole_covered"] = True
     note["hide_text"] = hide_text
     note["hide_reason"] = hide_reason
     logger.info("[CompanionV2] 核心回复 TTS 已合成 event_ref=%s language=%s chars=%s segment=%s/%s "

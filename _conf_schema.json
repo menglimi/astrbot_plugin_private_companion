@@ -144,6 +144,12 @@
     "type": "bool",
     "default": true
   },
+  "trim_signed_historical_reasoning": {
+    "description": "同时裁剪历史纯聊天中的签名思考",
+    "hint": "需开启历史思考裁剪。仅清理已结束、带可见正文且没有工具调用的历史助手消息。当前轮次及工具链保留签名。",
+    "type": "bool",
+    "default": false
+  },
   "host_fault_notice_enabled": {
     "description": "宿主故障时通知核心管理员",
     "hint": "正常运行的后台循环用尽恢复次数后，向「主动联系」中的测试收件人私聊发送一次故障通知。只有一位核心管理员时可直接使用该私聊。",
@@ -1361,22 +1367,6 @@
         "min": 120,
         "max": 8000
       },
-      "post_reply_sticker_min_score": {
-        "description": "顺手配表情最低契合度",
-        "hint": "默认 0.74（0.0–1.0）。群聊回复后补表情时，回复文本与表情包的语义契合度达到该分数才允许补发；越低越容易配图，越高越克制。仅在开启「群聊回复后零额外轮次表情补片」时生效。",
-        "type": "float",
-        "default": 0.74,
-        "min": 0.0,
-        "max": 1.0
-      },
-      "post_reply_sticker_probability": {
-        "description": "顺手配表情触发概率",
-        "hint": "默认 0.38（0.0–1.0）。契合度达标后仍按该概率随机决定是否真的补发，避免每条回复都带表情刷屏；设为 1.0 表示达标即发，0.0 表示永不补发。",
-        "type": "float",
-        "default": 0.38,
-        "min": 0.0,
-        "max": 1.0
-      },
       "tool_result_compaction_preset": {
         "description": "工具结果折叠预设档位",
         "hint": "默认 off（保持原有独立开关行为）；选择 conservative_lossless 时自动采用 3500 字高阈值与 800 字无损可回查折叠，并配合 companion_v2_read_tool_result 随时按句柄回读原文。",
@@ -1392,6 +1382,22 @@
         "hint": "默认关闭。开启后在群聊纯文本回复末尾复用本轮缓存向量与本地已嵌入表情库进行 <10ms 纯数值匹配，零额外模型往返、防连续复读，并自动尊重用户拒收与严肃语境。",
         "type": "bool",
         "default": false
+      },
+      "post_reply_sticker_min_score": {
+        "description": "顺手配表情最低契合度",
+        "hint": "默认 0.74（0.0–1.0）。群聊回复后补表情时，回复文本与表情包的语义契合度达到该分数才允许补发；越低越容易配图，越高越克制。仅在开启「群聊回复后零额外轮次表情补片」时生效。",
+        "type": "float",
+        "default": 0.74,
+        "min": 0.0,
+        "max": 1.0
+      },
+      "post_reply_sticker_probability": {
+        "description": "顺手配表情触发概率",
+        "hint": "默认 0.38（0.0–1.0）。契合度达标后仍按该概率随机决定是否真的补发，避免每条回复都带表情刷屏；设为 1.0 表示达标即发，0.0 表示永不补发。",
+        "type": "float",
+        "default": 0.38,
+        "min": 0.0,
+        "max": 1.0
       },
       "group_tool_discovery_enabled": {
         "description": "启用群聊 KV 缓存安全延迟工具检索",

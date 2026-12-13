@@ -659,6 +659,31 @@ class CepV2SecurityAndBoundaryMatrixTests(unittest.IsolatedAsyncioTestCase):
             host_grant_authority=api.controller._cep_v2_grant_authority,
         )
 
+    def test_role_activity_read_is_window_bound_and_omits_content(self):
+        from companion_v2.role_work.life.context import RoleLifeContextReader
+        from companion_v2.role_work.models import RoleActivity, RoleActivityState
+
+        api, _, _ = self._build_full_security_harness()
+        credential = api.register_extension("growth", capabilities=("role_activities.read",))
+        self._grant_host_scope(api, "growth", ("u-a",), authorized_roles=("role-a1",),
+                               authorized_windows=(self.priv_a1.key,))
+        query = dict(extension_id="growth", extension_token=credential, user_id="u-a", role_id="role-a1")
+        self.assertFalse(api.list_role_activities(**{**query, "user_id": "u-b"})["ok"])
+        self.assertFalse(api.list_role_activities(**{**query, "role_id": "role-a2"})["ok"])
+        app = api.mobile_target_context("u-a")[1]
+        activity = RoleActivity("a-1", "role-a1", self.priv_a1.scope, NOW,
+                                RoleActivityState.COMPLETED, description="private contents")
+        app.life_context = NS(
+            runtime=self.rt, tasks=NS(now=lambda: NOW),
+            authorize=lambda ctx, at: self.assertEqual(ctx, self.priv_a1),
+            owner=RoleLifeContextReader.owner,
+            life=NS(context_activities=lambda *args, **kwargs: [activity]),
+        )
+        result = api.list_role_activities(**query)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["activities"][0]["selection_source"], "unknown")
+        self.assertNotIn("private contents", str(result))
+
     def test_extension_registration_rejects_self_grant_wildcards_hijack_and_hides_tokens(self):
         api, _, _ = self._build_full_security_harness()
         with self.assertRaises(ValueError):

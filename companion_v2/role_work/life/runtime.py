@@ -293,6 +293,8 @@ class RoleLifeRuntime:
         return None
 
     def dream_already_handled(self, activity) -> bool:
+        if not self.settings.get("dream_enabled", True):
+            return True
         if activity.sleep is not None and activity.sleep.kind == "nap":
             return True
         if self._existing_dream_receipt(activity) is not None:
@@ -1082,13 +1084,13 @@ class RoleLifeRuntime:
         self.results["derive"] = result
         return result
 
-    async def diary(self, *, local_date=None, retry_of=None, request_id=None):
+    async def diary(self, *, local_date=None, retry_of=None, request_id=None, regenerate=False):
         await self.preflight()
         zone = self.settings["timezone"]
         day = local_date or self.app.now().astimezone(ZoneInfo(zone)).date().isoformat()
         event = self.event("diary-" + day, "夜深安静下来了，想写下今天的私人日记。")
         result = await self.app.journal_triggers.daily(self.context, event, local_date=day, timezone=zone,
-            role_instruction=self.instruction, retry_of=retry_of, retry_id=request_id if retry_of else None)
+            regenerate=regenerate, role_instruction=self.instruction, retry_of=retry_of, retry_id=request_id if retry_of else None)
         if result.is_success and result.unwrap().state == "written":
             target = self.app.journal_triggers.target(self.context, JournalKind.DIARY, day, zone)
             await self.derive(target, event)
@@ -1096,6 +1098,8 @@ class RoleLifeRuntime:
 
     async def dream(self, activity, *, retry_of=None, request_id=None):
         await self.preflight()
+        if not self.settings.get("dream_enabled", True):
+            return Outcome.success(JournalTriggerReceipt(None, "disabled"))
         if retry_of is None:
             existing = await asyncio.to_thread(self._existing_dream_receipt, activity)
             if existing is not None:
@@ -1109,6 +1113,7 @@ class RoleLifeRuntime:
         )
         result = await self.app.journal_triggers.sleep_completed(self.context, event,
             started_at=activity.started_at, completed_at=activity.updated_at, timezone=zone,
+            activity_ref=VersionRef(activity.activity_id, activity.revision),
             role_instruction=self.instruction, retry_of=retry_of, retry_id=request_id if retry_of else None)
         if result.is_success and result.unwrap().state == "written":
             target = self.app.journal_triggers.target(self.context, JournalKind.DREAM,

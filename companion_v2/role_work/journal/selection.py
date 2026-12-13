@@ -75,9 +75,6 @@ def selection_request(job, *, prompt_overrides=None):
         instruction = "\n".join(parts) + f"\n本轮最多选 {limit} 条；为后续写作保留最值得记的一小部分。"
     else:
         instruction = COMMON + SELECT + f"\n本轮最多选 {limit} 条；为后续写作保留最值得记的一小部分。"
-    return PromptRequest(job.event, job.role_instruction, SealedForegroundContext(values, (), ()),
-                         instruction, job.context.role_binding, output_format="journal_selection")
-    instruction = COMMON + SELECT + f"\n本轮最多选 {limit} 条；为后续写作保留最值得记的一小部分。"
     request = PromptRequest(job.event, job.role_instruction, SealedForegroundContext(values, (), ()),
                             instruction, job.context.role_binding, output_format="journal_selection")
     from companion_v2.role_work.background_prefix import PrefixChannel, apply_background_zone_prefix

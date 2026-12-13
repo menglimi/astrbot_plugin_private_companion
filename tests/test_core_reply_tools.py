@@ -102,7 +102,8 @@ class CoreReplyToolsTests(CoreReplyToolFixture, unittest.IsolatedAsyncioTestCase
             "news.lookup", "group.memory.query", "slang.search",
             "group.participation.choose", "group.behavior.learn", "turn.evidence"))
         lean = [item.spec.action for item in group_tool_manifest(offered, "lean")]
-        self.assertEqual(lean, ["group.participation.choose", "group.memory.query", "slang.search"])
+        self.assertEqual(lean, ["group.participation.choose", "group.memory.query", "slang.search",
+                                "group.behavior.learn"])
         standard = [item.spec.action for item in group_tool_manifest(offered, "standard")]
         self.assertEqual(standard, ["group.participation.choose", "group.memory.query", "slang.search",
                                     "group.behavior.learn", "turn.evidence"])

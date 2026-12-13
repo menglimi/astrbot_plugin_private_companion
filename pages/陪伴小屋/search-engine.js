@@ -223,6 +223,8 @@
       if (!m || !m.joined) return 0;
       if (m.joined === query) return 1.0;
       if (m.initials === query) return 0.96;
+      // Full, abbreviated and mixed matches all start at a syllable boundary.
+      if (!m.initials.includes(query[0])) return 0;
       if (m.joined.startsWith(query)) {
         /* Prefer full syllable boundary or prefix of a syllable starting at 0 */
         return 0.88;
@@ -240,6 +242,7 @@
       /* Mixed syllable + next-initials shorthand (e.g. "beiyongmx" -> bei+yong+m+x) */
       if (query.length >= 3 && m.syllables.length >= 2) {
         for (let startIdx = 0; startIdx < m.syllables.length; startIdx += 1) {
+          if (m.syllables[startIdx][0] !== query[0]) continue;
           let qi = 0;
           let matched = 0;
           let ok = true;
