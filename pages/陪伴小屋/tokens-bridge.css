@@ -54,12 +54,5 @@
 }
 
 /* === 维度作用到既有排版 === */
-/* body 的字号规则由 tokens.css 声明（它乘的是 --font-scale，即用户字号偏好 × 版式疏密）。
-   这里不再重复——排在后面会覆盖掉密度那一维。 */
-:root[data-motion] *,:root[data-motion] *::before,:root[data-motion] *::after{
-  transition-duration:var(--dur)!important;
-}
-:root[data-motion="low"] *,:root[data-motion="low"] *::before,:root[data-motion="low"] *::after,
-:root[data-motion="off"] *,:root[data-motion="off"] *::before,:root[data-motion="off"] *::after{
-  animation-duration:0s!important;
-}
+/* body 的字号规则与 data-motion 动效规则均由 tokens.css 单源声明，
+   这里不再重复，避免覆盖各组件自身的 --dur-fast / --dur-theme 节奏。 */
