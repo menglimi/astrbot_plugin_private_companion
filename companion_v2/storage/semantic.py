@@ -129,6 +129,10 @@ def batch_semantic_dots(query_vector, candidate_vectors):
                     valid_indices.append(idx)
                     f16_blobs.append(bytes(mv[4:]))
                     continue
+            if isinstance(raw, np.ndarray) and raw.dtype == np.float32:
+                if raw.ndim == 1 and raw.shape[0] == dims and np.all(np.isfinite(raw)):
+                    fallback_rows.append((idx, raw))
+                continue
             arr = decode_vector_f32(raw)
             if arr is not None and arr.ndim == 1 and arr.shape[0] == dims:
                 fallback_rows.append((idx, arr))
@@ -393,11 +397,15 @@ class SemanticStore:
         except OSError as error:
             raise TaskError("reaction_media_missing", "reaction media file is unavailable") from error
 
-    def _decode_item_row(self, row) -> dict:
+    _METADATA_COLUMNS = "owner, kind, id, revision, payload, enabled"
+
+    def _decode_item_row(self, row, *, include_content: bool = True) -> dict:
         record = dict(row)
         record.pop("_rowid", None)
         record["payload"] = json.loads(record["payload"])
-        if record.get("content") is not None and self.is_reaction_file_marker(record["content"]):
+        if not include_content:
+            record["content"] = None
+        elif record.get("content") is not None and self.is_reaction_file_marker(record["content"]):
             record["content"] = self._load_reaction_bytes(record["content"])
         return record
 
@@ -619,18 +627,20 @@ class SemanticStore:
                 raise TaskError("semantic_conflict", "settings changed; refresh before saving")
         return self.settings()
 
-    def get(self, owner, kind, identifier):
+    def get(self, owner, kind, identifier, *, include_content: bool = True):
+        cols = "*" if include_content else self._METADATA_COLUMNS
         with self.db(read_only=True) as db:
-            row = db.execute("SELECT * FROM items WHERE owner=? AND kind=? AND id=?", (owner, kind, identifier)).fetchone()
+            row = db.execute(f"SELECT {cols} FROM items WHERE owner=? AND kind=? AND id=?", (owner, kind, identifier)).fetchone()
             if row is None:
                 raise TaskError("semantic_item_missing", "catalog item is unavailable")
-            return self._decode_item_row(row)
+            return self._decode_item_row(row, include_content=include_content)
 
-    def list(self, owner, kind, *, after="", limit=64):
+    def list(self, owner, kind, *, after="", limit=64, include_content: bool = True):
+        cols = "*" if include_content else self._METADATA_COLUMNS
         with self.db(read_only=True) as db:
-            rows = db.execute("SELECT * FROM items WHERE owner=? AND kind=? AND id>? ORDER BY id LIMIT ?",
+            rows = db.execute(f"SELECT {cols} FROM items WHERE owner=? AND kind=? AND id>? ORDER BY id LIMIT ?",
                               (owner, kind, after, limit)).fetchall()
-            return [self._decode_item_row(r) for r in rows]
+            return [self._decode_item_row(r, include_content=include_content) for r in rows]
 
     def list_recent_page(self, owner, kind, *, after="", limit=24, collection_filter="all"):
         """Return up to ``limit`` items newest-first plus the next opaque cursor."""
@@ -1059,7 +1069,7 @@ class SemanticStore:
         return matched
 
     def put_vector(self, item, model, vector):
-        current = self.get(item["owner"], item["kind"], item["id"])
+        current = self.get(item["owner"], item["kind"], item["id"], include_content=False)
         if current["revision"] != item["revision"] or current["payload"] != item["payload"] or not current["enabled"]:
             return False
         encoded_blob = encode_vector_blob(vector)
