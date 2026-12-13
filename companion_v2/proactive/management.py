@@ -38,8 +38,8 @@ class ContactManagement:
         snapshot = require(self.app.configuration.read(operator, target=target_for(self.context),
                                                         group_id=GROUP, observed_at=now))
         settings = {key.removeprefix(GROUP + "."): value for key, value in snapshot.values.items()}
-        preferences = ContactPreferences(snapshot, settings, now)
         access = self.app.proactive.preferences.read(self.context, observed_at=now)
+        preferences = access.unwrap() if access.is_success else ContactPreferences(snapshot, settings, now)
         text_access = self.app.tasks.identity.authorize(self.context.actor, scope=self.context.scope,
                                                          capability="text", observed_at=now)
         registered = CONTACT_KIND in self.app.gateway.router.profiles

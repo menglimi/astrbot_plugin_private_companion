@@ -71,7 +71,7 @@ class CoreReplyToolFixture(ExternalFixture):
         self.authorize_result = Outcome.success(True)
         self.native_event, self.request = self.prepare()
 
-    def prepare(self, event_id="native-event"):
+    def prepare(self, event_id="native-event", *, native_input=None):
         event = FakeEvent()
 
         async def authorize(_prepared):
@@ -79,6 +79,8 @@ class CoreReplyToolFixture(ExternalFixture):
             return self.authorize_result
 
         prepared = {"context": self.context, "event_id": event_id}
+        if native_input is not None:
+            prepared["native_input"] = native_input
         prepare_core_reply_event(event, prepared, authorize=authorize)
         request = NS(func_tool=None, system_prompt="original persona")
         inject_core_reply_tools(event, request, application=self.app)
@@ -165,6 +167,21 @@ class CoreReplyToolsTests(CoreReplyToolFixture, unittest.IsolatedAsyncioTestCase
                                                          "changes": {"body": "饭后出去"}}, "edit-memo")
         self.assertEqual(changed["payload"]["revision"], 2)
         self.assertEqual(self.runtime.read_one("SELECT COUNT(*) n FROM conversation_batches", ())["n"], 0)
+
+    async def test_native_contact_agreement_replays_without_reapplying_cancelled_pause(self):
+        self.grant(self.important, SCOPE, "proactive.contact")
+        self.app.proactive = NS(preferences=object())
+        original = NS(event_id="recording", text="我去录音，等我找你", at=self.tasks.now())
+        event, request = self.prepare(original.event_id, native_input=original)
+
+        async def call(action):
+            return await self.call_native("pause_proactive_contact", {"action": action}, action, request, event)
+
+        created = await call("until_message")
+        self.assertEqual(created["payload"]["agreement"]["mode"], "until_message")
+        self.assertEqual((await call("cancel"))["effect"], "committed")
+        self.assertTrue((await call("until_message"))["replayed"])
+        self.assertIsNone((await call("status"))["payload"]["agreement"])
 
     async def test_native_state_review_set_replays_and_status_reads_latest_appointment(self):
         service = StateMaintenance(self.runtime)
