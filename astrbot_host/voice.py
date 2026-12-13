@@ -38,8 +38,16 @@ from companion_v2.runtime.windows_job_object import attach_process_to_host_job
 
 from .breeze_audio import is_breeze
 from .fish_audio import (
-    S3ProHTTPError, fish_provider_model, normalize_fish_emotion_cues,
-    provider_model_name, s3_pro_model, supports_singsing, synthesize_s3_pro,
+    DEFAULT_STREAM_READ_IDLE_TIMEOUT_SECONDS,
+    S3ProHTTPError,
+    StreamReadIdleTimeoutError,
+    fish_provider_model,
+    normalize_fish_emotion_cues,
+    provider_model_name,
+    s3_pro_model,
+    supports_singsing,
+    synthesize_fishaudio_stream,
+    synthesize_s3_pro,
 )
 from .live_provider_catalog import get_live_provider, list_live_tts_providers, provider_id_of
 
@@ -1030,19 +1038,72 @@ def _read_audio(path_value, *, allow_data=False):
                 logger.debug("[CompanionV2] 清理一次性 TTS 临时文件失败 path=%s", path.name, exc_info=True)
 
 
-async def _s3_pro_audio(provider, text, *, model):
+async def _s3_pro_audio(provider, text, *, model, read_idle_timeout=DEFAULT_STREAM_READ_IDLE_TIMEOUT_SECONDS):
     normalized = normalize_fish_emotion_cues(text.strip(), model)
     speech = prepare_s3_pro_speech(normalized)
     if not speech:
         return None
-    audio = await synthesize_s3_pro(provider, speech, model=model, language=getattr(text, "lang", ""),
-                                    max_bytes=MAX_RAW_AUDIO_BYTES)
+    audio = await synthesize_s3_pro(
+        provider,
+        speech,
+        model=model,
+        language=getattr(text, "lang", ""),
+        max_bytes=MAX_RAW_AUDIO_BYTES,
+        read_idle_timeout=read_idle_timeout,
+    )
     if len(audio) > MAX_RAW_AUDIO_BYTES:
         raise VoiceAudioTooLargeError(len(audio), MAX_RAW_AUDIO_BYTES, audio_format="wav",
                                      detail="raw_audio_exceeds_read_limit")
     audio = _finalize_streamed_wav(audio)
     if not _wav_duration_seconds(audio):
         return None
+    return await asyncio.to_thread(_prepare_audio_bytes, audio)
+
+
+def _supports_direct_fishaudio_stream(provider) -> bool:
+    """Return True when ``provider`` is a live streaming FishAudio API provider without a mocked get_audio."""
+    if not fish_provider_model(provider):
+        return False
+    if not callable(getattr(provider, "_generate_request", None)):
+        return False
+    api_base = getattr(provider, "api_base", "")
+    if not isinstance(api_base, str) or not api_base.startswith(("http://", "https://")):
+        return False
+    if not isinstance(getattr(provider, "headers", None), Mapping):
+        return False
+    if "get_audio" in getattr(provider, "__dict__", {}):
+        return False
+    if getattr(provider, "_companion_stream_direct", False):
+        return True
+    return type(provider).__name__ == "ProviderFishAudioTTSAPI"
+
+
+async def _fishaudio_stream_audio(
+    provider,
+    text,
+    *,
+    read_idle_timeout=DEFAULT_STREAM_READ_IDLE_TIMEOUT_SECONDS,
+    total_timeout=None,
+):
+    spoken = text.strip()
+    if not spoken:
+        return None
+    audio = await synthesize_fishaudio_stream(
+        provider,
+        spoken,
+        max_bytes=MAX_RAW_AUDIO_BYTES,
+        read_idle_timeout=read_idle_timeout,
+        total_timeout=total_timeout,
+    )
+    if not audio:
+        return None
+    if len(audio) > MAX_RAW_AUDIO_BYTES:
+        raise VoiceAudioTooLargeError(
+            len(audio),
+            MAX_RAW_AUDIO_BYTES,
+            audio_format=_audio_format_label(audio),
+            detail="raw_audio_exceeds_read_limit",
+        )
     return await asyncio.to_thread(_prepare_audio_bytes, audio)
 
 
@@ -1183,6 +1244,7 @@ class NativeVoiceReply:
                      instructions=None, mimo_voice_name="", mimo_style_prompt="", mimo_tool_name="",
                      asmr_config=None, chunk_index=None, chunk_count=1,
                      explicit_voice_override=False,
+                     stream_read_idle_timeout_seconds=None,
                      retry_backoff_seconds=DEFAULT_CHUNK_RETRY_BACKOFF_SECONDS):
         scope = task_context.scope
         kind = "GroupMessage" if scope.kind is ScopeKind.GROUP else "FriendMessage"
@@ -1305,18 +1367,43 @@ class NativeVoiceReply:
                     started = perf_counter()
                     try:
                         with _OverrideCloneGuard(provider, raw_provider):
+                            effective_read_idle = (
+                                DEFAULT_STREAM_READ_IDLE_TIMEOUT_SECONDS
+                                if stream_read_idle_timeout_seconds is None
+                                else float(stream_read_idle_timeout_seconds)
+                            )
                             model = s3_pro_model(provider)
                             if model and callable(getattr(provider, "_generate_request", None)):
                                 audio = await asyncio.wait_for(
-                                    _s3_pro_audio(provider, render_text, model=model),
+                                    _s3_pro_audio(
+                                        provider,
+                                        render_text,
+                                        model=model,
+                                        read_idle_timeout=effective_read_idle,
+                                    ),
                                     timeout=timeout_seconds,
                                 )
                             else:
                                 fish_model = fish_provider_model(provider) if not singing else ""
                                 spoken = normalize_fish_emotion_cues(render_text, fish_model) if fish_model else render_text
-                                audio = await self._synthesize(
-                                    provider, spoken, timeout_seconds, extra_params=attempt_extra_params
-                                )
+                                if (
+                                    effective_read_idle > 0
+                                    and not attempt_extra_params
+                                    and _supports_direct_fishaudio_stream(provider)
+                                ):
+                                    audio = await asyncio.wait_for(
+                                        _fishaudio_stream_audio(
+                                            provider,
+                                            spoken,
+                                            read_idle_timeout=effective_read_idle,
+                                            total_timeout=timeout_seconds,
+                                        ),
+                                        timeout=timeout_seconds,
+                                    )
+                                else:
+                                    audio = await self._synthesize(
+                                        provider, spoken, timeout_seconds, extra_params=attempt_extra_params
+                                    )
                         break
                     except VoiceAudioTooLargeError as error:
                         logger.warning(
