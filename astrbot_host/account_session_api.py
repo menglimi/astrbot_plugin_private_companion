@@ -342,16 +342,18 @@ class AccountSessionWebAPI:
         try:
             self._admin()
             body = await self._body()
-            if (set(body) - {"session_key", "llm_enabled", "session_enabled", "persona_id"} or len(body) < 2
-                    or type(body.get("session_key")) is not str):
+            if (set(body) - {"session_key", "llm_enabled", "tts_enabled", "session_enabled", "persona_id"}
+                    or len(body) < 2 or type(body.get("session_key")) is not str):
                 raise TaskError("account_config_invalid", "select a native session and its settings")
-            if any(field in body and type(body[field]) is not bool for field in ("llm_enabled", "session_enabled")):
+            if any(field in body and type(body[field]) is not bool
+                   for field in ("llm_enabled", "tts_enabled", "session_enabled")):
                 raise TaskError("account_config_invalid", "session switches must be booleans")
             async with self.controller._control_lock:
                 if self.controller._terminated:
                     raise TaskError("staging_host_terminated", "the plugin has stopped")
                 topology = self.controller.session_topology
                 context = self.controller.context
+                host_version = getattr(getattr(self.controller, "native_types", None), "version", None)
             row = await topology.select(body["session_key"])
             if row is None or not row["native"]:
                 raise TaskError("account_session_unavailable", "the selected native session is no longer available")
@@ -367,20 +369,18 @@ class AccountSessionWebAPI:
                             for item in view["personas"]):
                         raise TaskError("account_session_persona_unmapped", "add this persona to the Bot bindings first")
             umo = row["unified_msg_origin"]
-            services = dict(await sp.get_async(scope="umo", scope_id=umo,
-                                               key="session_service_config", default={}) or {})
-            for field in ("llm_enabled", "session_enabled"):
-                if field in body:
-                    services[field] = body[field]
-            if "persona_id" in body:
-                if body["persona_id"]:
-                    services["persona_id"] = body["persona_id"]
-                else:
-                    services.pop("persona_id", None)
+            changes = {
+                field: body[field]
+                for field in ("llm_enabled", "tts_enabled", "session_enabled", "persona_id")
+                if field in body
+            }
             async with self.controller._control_lock:
                 if self.controller._terminated:
                     raise TaskError("staging_host_terminated", "the plugin has stopped")
-            await sp.put_async(scope="umo", scope_id=umo, key="session_service_config", value=services)
+            from .astrbot_compat import SessionOverridesCompat
+            services = await SessionOverridesCompat.write(
+                umo, changes, context=context, sp_client=sp, host_version=host_version,
+            )
             remember_session_settings(umo, services)
             return {"status": "ok", "data": {"saved": True, "requires_reload": False}}
         except (TaskError, HostControlError) as error:

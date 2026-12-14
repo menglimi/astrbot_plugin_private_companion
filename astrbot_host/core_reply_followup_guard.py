@@ -268,11 +268,8 @@ def _event_stopped_or_suppressed(event: Any) -> bool:
 
 
 def _default_active_runners() -> Mapping[str, Any] | None:
-    try:
-        from astrbot.core.pipeline.process_stage.follow_up import _ACTIVE_AGENT_RUNNERS
-    except Exception:
-        return None
-    return _ACTIVE_AGENT_RUNNERS if isinstance(_ACTIVE_AGENT_RUNNERS, Mapping) else None
+    from .astrbot_compat import active_host_runners
+    return active_host_runners()
 
 
 def _default_host_serializes_media() -> bool:

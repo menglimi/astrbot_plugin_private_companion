@@ -1,6 +1,7 @@
 """Read AstrBot's persisted internal-agent usage, independently of V2 budgets."""
 
 from collections import OrderedDict
+import datetime as _dt
 from datetime import datetime, timedelta, timezone
 import os
 from pathlib import Path
@@ -73,6 +74,73 @@ def _bucket(row):
     }
 
 
+def _coerce_utc_datetime(value):
+    if value is None:
+        return None
+    if isinstance(value, str):
+        try:
+            value = _dt.datetime.fromisoformat(value)
+        except ValueError:
+            return None
+    if isinstance(value, _dt.datetime):
+        return value
+    return None
+
+
+def _build_usage_subquery(provider_stat, chat_request_stat, existing_tables):
+    from sqlalchemy import case, func, literal, select, union_all
+
+    branches = []
+    if chat_request_stat is not None and (
+        existing_tables is None or "chat_request_stats" in existing_tables
+    ):
+        duration_known = chat_request_stat.duration > 0
+        branches.append(
+            select(
+                chat_request_stat.id.label("row_id"),
+                literal(1).label("source_rank"),
+                chat_request_stat.created_at.label("created_at"),
+                chat_request_stat.provider_id.label("provider_id"),
+                chat_request_stat.provider_model.label("provider_model"),
+                chat_request_stat.status.label("status"),
+                func.coalesce(chat_request_stat.token_input_other, 0).label("token_input_other"),
+                func.coalesce(chat_request_stat.token_input_cached, 0).label("token_input_cached"),
+                func.coalesce(chat_request_stat.token_output, 0).label("token_output"),
+                case((duration_known, 1), else_=0).label("latency_known"),
+                case((duration_known, chat_request_stat.duration * 1000.0), else_=0.0).label("elapsed_ms"),
+            )
+        )
+    if provider_stat is not None and (
+        existing_tables is None or "provider_stats" in existing_tables
+    ):
+        duration_known = (provider_stat.start_time > 0) & (
+            provider_stat.end_time >= provider_stat.start_time
+        )
+        branches.append(
+            select(
+                provider_stat.id.label("row_id"),
+                literal(0).label("source_rank"),
+                provider_stat.created_at.label("created_at"),
+                provider_stat.provider_id.label("provider_id"),
+                provider_stat.provider_model.label("provider_model"),
+                provider_stat.status.label("status"),
+                func.coalesce(provider_stat.token_input_other, 0).label("token_input_other"),
+                func.coalesce(provider_stat.token_input_cached, 0).label("token_input_cached"),
+                func.coalesce(provider_stat.token_output, 0).label("token_output"),
+                case((duration_known, 1), else_=0).label("latency_known"),
+                case(
+                    (duration_known, (provider_stat.end_time - provider_stat.start_time) * 1000.0),
+                    else_=0.0,
+                ).label("elapsed_ms"),
+            ).where(provider_stat.agent_type == "internal")
+        )
+    if not branches:
+        return None
+    if len(branches) == 1:
+        return branches[0].subquery("host_chat_usage")
+    return union_all(*branches).subquery("host_chat_usage")
+
+
 async def read_astrbot_token_usage(controller, *, now=None):
     """Use the host DB API; select only counters, never conversation content."""
     context = getattr(controller, "context", None)
@@ -80,8 +148,12 @@ async def read_astrbot_token_usage(controller, *, now=None):
     if not callable(getter):
         return _unavailable("当前宿主未提供全局用量数据库接口。")
     try:
-        from sqlalchemy import case, func, select
-        from astrbot.core.db.po import ProviderStat
+        from sqlalchemy import case, func, select, text
+        from .astrbot_compat import host_usage_models
+
+        provider_stat, chat_request_stat = host_usage_models()
+        if provider_stat is None and chat_request_stat is None:
+            raise ImportError("no compatible host usage models available")
 
         explicit_now = now is not None
         now = now or datetime.now().astimezone()
@@ -110,50 +182,70 @@ async def read_astrbot_token_usage(controller, *, now=None):
         start = (now.replace(hour=0, minute=0, second=0, microsecond=0)
                  - timedelta(days=365)).astimezone(timezone.utc).replace(tzinfo=None)
         offset = f"{tz_offset_seconds} seconds"
-        day = func.strftime("%Y-%m-%d", ProviderStat.created_at, offset)
-        hour = func.strftime("%Y-%m-%dT%H", ProviderStat.created_at, offset)
-        token_count = (ProviderStat.token_input_other + ProviderStat.token_input_cached
-                       + ProviderStat.token_output)
-        duration_known = ((ProviderStat.start_time > 0)
-                          & (ProviderStat.end_time >= ProviderStat.start_time))
-        counters = [func.count().label("calls"),
-            func.sum(ProviderStat.token_input_other).label("input_other"),
-            func.sum(ProviderStat.token_input_cached).label("input_cached"),
-            func.sum(ProviderStat.token_output).label("output_tokens"),
-            func.sum(case((token_count == 0, 1), else_=0)).label("unconfirmed_calls"),
-            func.sum(case((ProviderStat.status == "error", 1), else_=0)).label("failures"),
-            func.sum(case((ProviderStat.token_input_cached > 0, 1), else_=0)).label("cache_samples"),
-            func.sum(case((duration_known, 1), else_=0)).label("latency_samples"),
-            func.sum(case((duration_known, (ProviderStat.end_time - ProviderStat.start_time) * 1000),
-                          else_=0)).label("elapsed_ms")]
-        internal_stats = ProviderStat.agent_type == "internal"
-        conditions = (internal_stats, ProviderStat.created_at <= end)
         next_stat_at = None
         async with db_helper.get_db() as session:
-            totals = _bucket((await session.execute(select(*counters).where(*conditions))).mappings().one())
-            providers = (await session.execute(select(ProviderStat.provider_id.label("key"), *counters)
-                .where(*conditions).group_by(ProviderStat.provider_id)
-                .order_by(func.sum(token_count).desc(), ProviderStat.provider_id).limit(32))).mappings().all()
-            days = (await session.execute(select(day.label("key"), *counters)
-                .where(*conditions, ProviderStat.created_at >= start)
-                .group_by(day).order_by(day))).mappings().all()
-            day_providers = (await session.execute(select(day.label("day"),
-                ProviderStat.provider_id.label("key"), *counters)
-                .where(*conditions, ProviderStat.created_at >= start)
-                .group_by(day, ProviderStat.provider_id)
-                .order_by(day, func.sum(token_count).desc()))).mappings().all()
-            hours = (await session.execute(select(hour.label("key"), *counters)
-                .where(*conditions, ProviderStat.created_at >= start)
-                .group_by(hour).order_by(hour.desc()).limit(72))).mappings().all()
-            recent = (await session.execute(select(ProviderStat.id, ProviderStat.created_at,
-                ProviderStat.provider_id, ProviderStat.provider_model, ProviderStat.status,
-                ProviderStat.token_input_other, ProviderStat.token_input_cached, ProviderStat.token_output,
-                ProviderStat.start_time, ProviderStat.end_time)
-                .where(*conditions).order_by(ProviderStat.created_at.desc(), ProviderStat.id.desc())
-                .limit(80))).mappings().all()
-            if cache_key is not None:
-                next_stat_at = (await session.execute(select(func.min(ProviderStat.created_at))
-                    .where(internal_stats, ProviderStat.created_at > end))).scalar_one()
+            try:
+                table_rows = (await session.execute(
+                    text(
+                        "SELECT name FROM sqlite_master WHERE type = 'table' "
+                        "AND name IN ('provider_stats', 'chat_request_stats')"
+                    )
+                )).scalars().all()
+                existing_tables = set(table_rows)
+            except Exception:
+                existing_tables = None
+            usage = _build_usage_subquery(provider_stat, chat_request_stat, existing_tables)
+            if usage is None:
+                totals = _bucket({})
+                providers = ()
+                days = ()
+                day_providers = ()
+                hours = ()
+                recent = ()
+            else:
+                day = func.strftime("%Y-%m-%d", usage.c.created_at, offset)
+                hour = func.strftime("%Y-%m-%dT%H", usage.c.created_at, offset)
+                token_count = (usage.c.token_input_other + usage.c.token_input_cached
+                               + usage.c.token_output)
+                counters = [func.count().label("calls"),
+                    func.sum(usage.c.token_input_other).label("input_other"),
+                    func.sum(usage.c.token_input_cached).label("input_cached"),
+                    func.sum(usage.c.token_output).label("output_tokens"),
+                    func.sum(case((token_count == 0, 1), else_=0)).label("unconfirmed_calls"),
+                    func.sum(case((usage.c.status == "error", 1), else_=0)).label("failures"),
+                    func.sum(case((usage.c.token_input_cached > 0, 1), else_=0)).label("cache_samples"),
+                    func.sum(usage.c.latency_known).label("latency_samples"),
+                    func.sum(usage.c.elapsed_ms).label("elapsed_ms")]
+                conditions = (usage.c.created_at <= end,)
+                totals = _bucket((await session.execute(select(*counters).where(*conditions))).mappings().one())
+                providers = (await session.execute(select(usage.c.provider_id.label("key"), *counters)
+                    .where(*conditions).group_by(usage.c.provider_id)
+                    .order_by(func.sum(token_count).desc(), usage.c.provider_id).limit(32))).mappings().all()
+                days = (await session.execute(select(day.label("key"), *counters)
+                    .where(*conditions, usage.c.created_at >= start)
+                    .group_by(day).order_by(day))).mappings().all()
+                day_providers = (await session.execute(select(day.label("day"),
+                    usage.c.provider_id.label("key"), *counters)
+                    .where(*conditions, usage.c.created_at >= start)
+                    .group_by(day, usage.c.provider_id)
+                    .order_by(day, func.sum(token_count).desc()))).mappings().all()
+                hours = (await session.execute(select(hour.label("key"), *counters)
+                    .where(*conditions, usage.c.created_at >= start)
+                    .group_by(hour).order_by(hour.desc()).limit(72))).mappings().all()
+                recent = (await session.execute(select(
+                    usage.c.row_id, usage.c.source_rank, usage.c.created_at,
+                    usage.c.provider_id, usage.c.provider_model, usage.c.status,
+                    usage.c.token_input_other, usage.c.token_input_cached, usage.c.token_output,
+                    usage.c.latency_known, usage.c.elapsed_ms)
+                    .where(*conditions)
+                    .order_by(usage.c.created_at.desc(), usage.c.source_rank.desc(), usage.c.row_id.desc())
+                    .limit(80))).mappings().all()
+                if cache_key is not None:
+                    raw_next = (await session.execute(select(func.min(usage.c.created_at))
+                        .where(usage.c.created_at > end))).scalar_one()
+                    next_stat_at = _coerce_utc_datetime(raw_next)
+                    if next_stat_at is not None and next_stat_at.tzinfo is not None:
+                        next_stat_at = next_stat_at.astimezone(timezone.utc).replace(tzinfo=None)
 
         by_day = {}
         for item in days:
@@ -166,16 +258,18 @@ async def read_astrbot_token_usage(controller, *, now=None):
                 target.append({"key": item["key"] or "未知 Provider", **_bucket(item)})
         recent_rows = []
         for item in recent:
-            created = item["created_at"]
+            created = _coerce_utc_datetime(item["created_at"]) or end
             if created.tzinfo is None:
                 created = created.replace(tzinfo=timezone.utc)
+            in_other = int(item["token_input_other"] or 0)
+            in_cached = int(item["token_input_cached"] or 0)
+            out_tok = int(item["token_output"] or 0)
             bucket = _bucket({"calls": 1,
-                "input_other": item["token_input_other"], "input_cached": item["token_input_cached"],
-                "output_tokens": item["token_output"],
-                "unconfirmed_calls": int(not (item["token_input_other"] + item["token_input_cached"]
-                                              + item["token_output"])),
-                "latency_samples": int(item["start_time"] > 0 and item["end_time"] >= item["start_time"]),
-                "elapsed_ms": max(0, item["end_time"] - item["start_time"]) * 1000})
+                "input_other": in_other, "input_cached": in_cached,
+                "output_tokens": out_tok,
+                "unconfirmed_calls": int(not (in_other + in_cached + out_tok)),
+                "latency_samples": int(item["latency_known"] or 0),
+                "elapsed_ms": float(item["elapsed_ms"] or 0.0)})
             recent_rows.append({**bucket, "at": created.astimezone(now.tzinfo).isoformat(timespec="seconds"),
                 "kind": "conversation.reply", "provider": item["provider_id"] or "未知 Provider",
                 "model": item["provider_model"] or "", "latency_ms": bucket["avg_latency_ms"],
