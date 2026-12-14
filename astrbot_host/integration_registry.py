@@ -794,6 +794,7 @@ class UnifiedCompanionExtensionAPI:
         extension_id: str,
         *,
         capabilities=(),
+        together_tools=(),
         authorized_accounts=(),
         authorized_roles=(),
         authorized_windows=(),
@@ -808,6 +809,7 @@ class UnifiedCompanionExtensionAPI:
         return self._extension_bus.register_extension(
             extension_id,
             capabilities=capabilities,
+            together_tools=together_tools,
             authorized_accounts=authorized_accounts,
             authorized_roles=authorized_roles,
             authorized_windows=authorized_windows,

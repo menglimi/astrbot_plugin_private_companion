@@ -38,6 +38,21 @@ def _text(text):
     return {"type": "text", "text": text}
 
 
+def test_old_room_labels_are_removed_on_copies_of_assistant_history_only():
+    prefix = "【一起房间 · 正在和主要用户协同处理“计划表”】\r\n"
+    original = {"role": "assistant", "content": [_text(prefix + "刚整理完。"), _text(prefix + "原文")]}
+    user = {"role": "user", "content": prefix + "好了？"}
+    quoted = {"role": "assistant", "content": "原文是" + prefix + "好了。"}
+    messages = _run([user, original, quoted])
+    assert messages[0] is user
+    assert messages[1]["content"] == [_text("刚整理完。"), _text(prefix + "原文")]
+    assert original["content"][0] == _text(prefix + "刚整理完。")
+    assert messages[2] is quoted
+    run = SimpleNamespace(messages=[{"role": "assistant", "content": prefix * 2 + "嗯。"}])
+    guard.repair_run_context_history(object(), run, trim_historical_reasoning=False)
+    assert run.messages[0]["content"] == "嗯。"
+
+
 def test_outside_note_is_kept_verbatim():
     raw = "<pc_instr>声音偏低，语速慢一点。</pc_instr>\n<pc_tts>嗯，我在。</pc_tts>"
     messages = _run([{"role": "assistant", "content": [_text(raw)]}])

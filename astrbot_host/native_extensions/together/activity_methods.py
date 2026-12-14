@@ -1,5 +1,6 @@
 """V2 together activity services."""
 from __future__ import annotations
+from companion_v2.conversation.text_processing import strip_legacy_room_label
 from .common import *
 from .native_context import existing_host_conversation
 from .native_transcripts import delivered_output
@@ -329,7 +330,8 @@ class TogetherActivityMethods:
                 if value:
                     parts.append(value)
             content = '\n'.join(parts)
-        return (role, str(content or '').strip())
+        text = str(content or '').strip()
+        return (role, strip_legacy_room_label(text) if role == 'assistant' else text)
 
     async def _resolve_astrbot_conversation(self, room: RoomSession, *, create: bool=True) -> tuple[Any, str, str]:
         if room.native_v2 is not None:

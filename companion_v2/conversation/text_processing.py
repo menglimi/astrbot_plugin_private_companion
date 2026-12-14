@@ -26,6 +26,17 @@ from .voice_markup import (
 
 logger = logging.getLogger(__name__)
 
+_LEGACY_ROOM_LABEL = re.compile(
+    r"^(?:【一起房间 · 正在和主要用户(?:进行工作协同|通话|一起看视频|一起阅读"
+    r"|一起[看读]《[^\r\n]{1,100}》|协同处理“[^\r\n]{1,100}”)】\r?\n)+"
+)
+
+
+def strip_legacy_room_label(text: str) -> str:
+    """Remove only the leading activity lines formerly added to assistant history."""
+    return _LEGACY_ROOM_LABEL.sub("", text, count=1)
+
+
 MAX_TEXT = 65536
 MAX_STYLE_PROMPT = 4000
 REGEX_SECONDS = 0.5

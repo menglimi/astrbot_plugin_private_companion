@@ -32,6 +32,7 @@ from companion_v2.conversation.history_legality import (
     ToolPairingRepair,
     repair_tool_call_pairing,
 )
+from companion_v2.conversation.text_processing import strip_legacy_room_label
 from companion_v2.conversation.voice_markup import (
     extract_pc_instructions,
     strip_pc_instructions,
@@ -207,6 +208,35 @@ def _trim_history_reasoning(messages, event, *, where, current_prompt=None, trim
         )
 
 
+def _strip_legacy_room_labels(messages):
+    if not isinstance(messages, list):
+        return
+    for index, message in enumerate(messages):
+        if _value(message, "role") != "assistant":
+            continue
+        content = _value(message, "content")
+        if isinstance(content, str):
+            cleaned = strip_legacy_room_label(content)
+            if cleaned != content:
+                messages[index] = _copy_with(message, "content", cleaned)
+        elif isinstance(content, list):
+            updated = content.copy()
+            changed = False
+            for pos, part in enumerate(content):
+                if _value(part, "type") != "text":
+                    continue
+                text = _value(part, "text")
+                if not isinstance(text, str):
+                    continue
+                cleaned = strip_legacy_room_label(text)
+                if cleaned != text:
+                    updated[pos] = _copy_with(part, "text", cleaned)
+                    changed = True
+                    break
+            if changed:
+                messages[index] = _copy_with(message, "content", updated)
+
+
 def _normalize_history_pc_instructions(messages, event, *, where):
     """Rewrite Breeze performance notes in assistant history into the asked shape.
 
@@ -281,6 +311,7 @@ def repair_request_history(event: Any, req: Any) -> ToolPairingRepair:
     _trim_history_reasoning(
         messages, event, where="request", current_prompt=getattr(req, "prompt", None),
     )
+    _strip_legacy_room_labels(messages)
     _normalize_history_pc_instructions(messages, event, where="request")
     report = _repair(messages, event, where="request")
     drop_undeclared_companion_history(messages, req, event, where="request")
@@ -306,6 +337,7 @@ def repair_run_context_history(
             messages, event, where="run_context", current_prompt=getattr(request, "prompt", None),
             trim_signed=trim_signed_historical_reasoning,
         )
+    _strip_legacy_room_labels(messages)
     _normalize_history_pc_instructions(messages, event, where="run_context")
     report = _repair(messages, event, where="run_context")
     if runner is not None:

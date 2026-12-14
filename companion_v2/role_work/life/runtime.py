@@ -1100,7 +1100,8 @@ class RoleLifeRuntime:
         await self.preflight()
         if not self.settings.get("dream_enabled", True):
             return Outcome.success(JournalTriggerReceipt(None, "disabled"))
-        if retry_of is None:
+        manual = request_id is not None
+        if not manual and retry_of is None:
             existing = await asyncio.to_thread(self._existing_dream_receipt, activity)
             if existing is not None:
                 return Outcome.success(existing)
@@ -1113,7 +1114,7 @@ class RoleLifeRuntime:
         )
         result = await self.app.journal_triggers.sleep_completed(self.context, event,
             started_at=activity.started_at, completed_at=activity.updated_at, timezone=zone,
-            activity_ref=VersionRef(activity.activity_id, activity.revision),
+            activity_ref=VersionRef(activity.activity_id, activity.revision), regenerate=manual,
             role_instruction=self.instruction, retry_of=retry_of, retry_id=request_id if retry_of else None)
         if result.is_success and result.unwrap().state == "written":
             target = self.app.journal_triggers.target(self.context, JournalKind.DREAM,

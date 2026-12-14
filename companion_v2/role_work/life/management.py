@@ -2,7 +2,8 @@
 
 from copy import deepcopy
 from dataclasses import replace
-from datetime import date
+from datetime import date, timedelta
+from zoneinfo import ZoneInfo
 import json
 import re
 
@@ -359,6 +360,21 @@ class RoleLifeManagement:
                         progress["completed"] += 1
             if reading_page is not None:
                 reading_activities, shelf = self._reading_shelf(groups, reading_page)
+        # Receipts store the journal key as a digest. Match the actual key, never
+        # the date of the retry request (which can be after local midnight).
+        settings = values(config)
+        zone = ZoneInfo((self.life.settings or {}).get("timezone") or settings["timezone"])
+        sleep_days = {a.activity_id: a.updated_at.astimezone(zone).date().isoformat()
+                      for a in sleep_activities}
+        known_targets = {}
+
+        def index_day(day):
+            for kind in JournalKind:
+                key = JournalKey(self.owner, kind, day)
+                known_targets[digest(key)] = {"kind": kind.value, "local_date": day}
+
+        for day in distinct_dates.union(sleep_days.values()):
+            index_day(day)
         receipts = []
         for key, result in self.life.results.items():
             if result is None:
@@ -380,7 +396,13 @@ class RoleLifeManagement:
             if (operation.operation.scope == self.context.scope
                     and operation.operation.idempotency_key == row["operation_id"] + ":" + self.context.key):
                 receipt = self.app.journal_triggers._receipt(self.context, operation)
-                receipts.append({"key": row["operation_id"], "state": receipt.state,
+                lineage = operation.operation.version.lineage_id
+                if lineage not in known_targets:
+                    created = operation.created_at.astimezone(zone).date()
+                    index_day(created.isoformat())
+                    index_day((created - timedelta(days=1)).isoformat())
+                receipts.append({**known_targets.get(lineage, {}),
+                    "key": row["operation_id"], "state": receipt.state,
                     "code": receipt.failure_code, "operation_id": row["operation_id"],
                     "retryable": receipt.retryable})
         # 只要还有一次书写没有结论（unknown/处理中/已受理），就不该再让人从页面
@@ -403,7 +425,7 @@ class RoleLifeManagement:
                 prefetch_sources_in_batch(self.runtime, batch, activity_sources)
         return {"role_id": self.owner.persona_id, "participant": scope.native_scope_id,
             "window_label": window_label,
-            "host_state": self.app.state, "config": values(config), "edit_token": config.edit_token,
+            "host_state": self.app.state, "config": settings, "edit_token": config.edit_token,
             "view_token": self.token(operator, access), "failure_code": self.life.failure_code,
             "next_diary_at": daily.next_at.isoformat() if daily else None,
             "next_sleep_at": sleep_schedule["next_sleep_at"], "sleep_schedule": sleep_schedule,
@@ -416,7 +438,8 @@ class RoleLifeManagement:
                                     "book_progress": books.get(a.work.source)} for a in reading_activities],
             "next_reading_activity": next_reading_activity,
             **({"reading_shelf": shelf} if shelf is not None else {}),
-            "sleep_activities": [self._project_activity(a, operator, access, now=now) for a in sleep_activities],
+            "sleep_activities": [{**self._project_activity(a, operator, access, now=now),
+                                  "dream_date": sleep_days[a.activity_id]} for a in sleep_activities],
             "next_sleep_activity": next_sleep_activity,
             "journals": journals,
             "next_date": last_local_date if len(distinct_dates) == 50 else None,

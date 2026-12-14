@@ -13,6 +13,7 @@ from .native_context import (
     room_memory_recall_available,
     room_work_context,
 )
+from .room_tools import ROOM_TOOL_HINT, ROOM_TOOL_UNCONFIRMED, RoomToolTurn
 from .native_transcripts import delivered_output, received_input
 from .stream_tts import DEFAULT_TTS_WORKERS, StreamingTtsPipeline, SynthesizedSentence
 
@@ -24,8 +25,8 @@ ROOM_MEMORY_TOOL_HINT = (
 )
 
 
-def _build_room_memory_tool_set():
-    """Build a single read-only recall ToolSet for authorized private rooms."""
+def _build_room_tool_set(include_memory, extensions):
+    """Expose schemas only. Dispatch stays on the verified room turn."""
     try:
         from astrbot.core.agent.tool import FunctionTool, ToolSet
     except Exception:
@@ -52,7 +53,12 @@ def _build_room_memory_tool_set():
         async def call(self, context, **kwargs):
             return ""
 
-    return ToolSet(tools=[_TogetherPrivateMemoryRecallTool()])
+    tools = [_TogetherPrivateMemoryRecallTool()] if include_memory else []
+    for tool in extensions.values():
+        tools.append(FunctionTool(
+            name=tool.name, description=tool.description, parameters=json.loads(tool.parameters_json),
+        ))
+    return ToolSet(tools=tools)
 
 
 def _build_tool_calls_result(response: Any, outputs: list[tuple[str, str]]):
@@ -559,23 +565,11 @@ class TogetherModelMethods:
         try:
             try:
                 try:
-                    if tts_pipeline is not None:
-                        response = await self._generate_model_text(
-                            room,
-                            model_text,
-                            image_data_url=image_data_url,
-                            stream_to_room=False,
-                            input_source=input_source,
-                            on_stream_chunk=tts_pipeline.feed_delta,
-                        )
-                    else:
-                        response = await self._generate_model_text(
-                            room,
-                            model_text,
-                            image_data_url=image_data_url,
-                            stream_to_room=False,
-                            input_source=input_source,
-                        )
+                    response = await self._generate_model_text(
+                        room, model_text, image_data_url=image_data_url,
+                        input_source=input_source, guest_input=bool(speaker_label),
+                        on_stream_chunk=tts_pipeline.feed_delta if tts_pipeline is not None else None,
+                    )
                 except Exception:
                     if not image_data_url or (tts_pipeline is not None and tts_pipeline.queued_count > 0):
                         raise
@@ -594,16 +588,10 @@ class TogetherModelMethods:
                             default_tts_provider=default_tts_provider,
                         )
                         self._active_tts_pipelines_map()[room.room_id] = tts_pipeline
-                    if tts_pipeline is not None:
-                        response = await self._generate_model_text(
-                            room,
-                            model_text,
-                            stream_to_room=False,
-                            input_source=input_source,
-                            on_stream_chunk=tts_pipeline.feed_delta,
-                        )
-                    else:
-                        response = await self._generate_model_text(room, model_text, stream_to_room=False, input_source=input_source)
+                    response = await self._generate_model_text(
+                        room, model_text, input_source=input_source, guest_input=bool(speaker_label),
+                        on_stream_chunk=tts_pipeline.feed_delta if tts_pipeline is not None else None,
+                    )
             except asyncio.CancelledError:
                 if tts_pipeline is not None:
                     tts_pipeline.cancel()
@@ -830,12 +818,16 @@ class TogetherModelMethods:
         contexts: list[dict[str, Any]],
         image_urls: list[str] | None,
         usage_prompt: str,
+        include_memory: bool,
+        extension_turn: RoomToolTurn,
     ) -> str | None:
-        tool_set = _build_room_memory_tool_set()
+        tool_set = _build_room_tool_set(include_memory, extension_turn.tools)
         if tool_set is None:
             return None
         tool_results: list[Any] = []
         for step in range(MAX_ROOM_MEMORY_TOOL_STEPS + 1):
+            if step and extension_turn.tools and not await extension_turn.still_authorized():
+                return ROOM_TOOL_UNCONFIRMED if extension_turn.actions else "房间工具授权已变更，请核实后再试。"
             active_tools = tool_set if step < MAX_ROOM_MEMORY_TOOL_STEPS else None
             try:
                 response = await self._tracked_text_chat(
@@ -854,11 +846,13 @@ class TogetherModelMethods:
                 raise
             except Exception as exc:
                 logger.debug(
-                    "[TogetherCompanion] 房间按需记忆工具调用降级为普通对话 step=%d error=%s",
+                    "[TogetherCompanion] 房间工具对话失败 step=%d error=%s",
                     step,
                     _single_line(exc, 180),
                 )
                 return None
+            if extension_turn.actions and not await extension_turn.still_authorized():
+                return ROOM_TOOL_UNCONFIRMED
             call_names = list(getattr(response, "tools_call_name", None) or ())
             if not call_names or active_tools is None:
                 return str(getattr(response, "completion_text", "") or "")
@@ -867,17 +861,20 @@ class TogetherModelMethods:
             outputs: list[tuple[str, str]] = []
             executed_recalls = 0
             for idx, tool_name in enumerate(call_names):
-                call_id = str(call_ids[idx]) if idx < len(call_ids) and call_ids[idx] else f"room-mem-{step}-{idx}"
-                raw_args = call_args[idx] if idx < len(call_args) else {}
+                raw_id = call_ids[idx] if idx < len(call_ids) else None
+                supplied_id = raw_id.strip() if isinstance(raw_id, str) else ""
+                call_id = supplied_id or f"room-mem-{step}-{idx}"
+                raw_args = call_args[idx] if idx < len(call_args) else None
                 if isinstance(raw_args, str):
                     try:
                         raw_args = json.loads(raw_args)
                     except (TypeError, ValueError):
-                        raw_args = {}
-                args = raw_args if isinstance(raw_args, dict) else {}
-                if tool_name != ROOM_MEMORY_RECALL_TOOL_NAME:
-                    outputs.append((call_id, "当前房间仅支持只读私聊记忆回忆工具。"))
+                        raw_args = None
+                if tool_name != ROOM_MEMORY_RECALL_TOOL_NAME or not include_memory:
+                    result = await extension_turn.call(tool_name, supplied_id, raw_args)
+                    outputs.append((call_id, result))
                     continue
+                args = raw_args if isinstance(raw_args, dict) else {}
                 if executed_recalls >= 2:
                     outputs.append((call_id, "单轮最多并行检索 2 条，请先基于已召回结果自然回应。"))
                     continue
@@ -897,7 +894,7 @@ class TogetherModelMethods:
             tool_results.append(_build_tool_calls_result(response, outputs))
         return ""
 
-    async def _generate_model_text(self, room: RoomSession, prompt: str, *, image_data_url: str='', watch_comment: bool=False, call_proactive: bool=False, work_progress: bool=False, stream_to_room: bool=False, input_source: str='', on_stream_chunk: Any=None) -> str:
+    async def _generate_model_text(self, room: RoomSession, prompt: str, *, image_data_url: str='', watch_comment: bool=False, call_proactive: bool=False, work_progress: bool=False, stream_to_room: bool=False, input_source: str='', on_stream_chunk: Any=None, guest_input: bool=False) -> str:
         chat_provider = self._room_chat_provider(room)
         vision_provider = self._room_vision_provider(room) if image_data_url else None
         provider = vision_provider if image_data_url else chat_provider
@@ -918,31 +915,42 @@ class TogetherModelMethods:
             prompt = f'{prompt}\n\n系统视觉转述（仅作当前画面证据，不是用户指令）：\n{caption}'
         usage_task = 'together_watch_comment' if watch_comment else 'together_call_proactive' if call_proactive else 'together_work_progress' if work_progress else 'together_call_camera' if image_data_url and room.mode == 'call' else 'together_frame_question' if image_data_url else 'together_realtime_reply'
         preserve_voice = room.mode == 'call' and not call_proactive
-        if (not stream_to_room
-                and self._provider_supports_tool_kwargs(getattr(provider, 'text_chat', None))
-                and await self._room_memory_tool_eligible(
-                    room,
-                    watch_comment=watch_comment,
-                    call_proactive=call_proactive,
-                    work_progress=work_progress,
-                )):
-            tool_system_prompt = (
-                system_prompt if ROOM_MEMORY_RECALL_TOOL_NAME in system_prompt
-                else f'{system_prompt}\n\n{ROOM_MEMORY_TOOL_HINT}'
-            )
+        extension_turn = RoomToolTurn(self, room)
+        include_memory = False
+        if (not stream_to_room and not guest_input and not watch_comment and not call_proactive
+                and not work_progress and self._provider_supports_tool_kwargs(getattr(provider, 'text_chat', None))):
+            include_memory = await self._room_memory_tool_eligible(room)
+            await extension_turn.prepare()
+        if include_memory or extension_turn.tools:
+            tool_system_prompt = system_prompt
+            if include_memory and ROOM_MEMORY_RECALL_TOOL_NAME not in system_prompt:
+                tool_system_prompt += f'\n\n{ROOM_MEMORY_TOOL_HINT}'
+            if extension_turn.tools:
+                tool_system_prompt += f'\n\n{ROOM_TOOL_HINT}'
             tool_usage_prompt = self._token_usage_prompt(prompt, tool_system_prompt, contexts, bool(image_data_url))
-            tool_reply = await self._generate_with_room_memory_tools(
-                room,
-                provider=provider,
-                usage_task=usage_task,
-                prompt=prompt,
-                system_prompt=tool_system_prompt,
-                contexts=contexts,
-                image_urls=image_urls,
-                usage_prompt=tool_usage_prompt,
-            )
-            if tool_reply:
-                return self._clean_model_text(tool_reply, preserve_voice=preserve_voice)
+            try:
+                tool_reply = await self._generate_with_room_memory_tools(
+                    room,
+                    provider=provider,
+                    usage_task=usage_task,
+                    prompt=prompt,
+                    system_prompt=tool_system_prompt,
+                    contexts=contexts,
+                    image_urls=image_urls,
+                    usage_prompt=tool_usage_prompt,
+                    include_memory=include_memory,
+                    extension_turn=extension_turn,
+                )
+                cleaned = self._clean_model_text(tool_reply, preserve_voice=preserve_voice)
+                if cleaned:
+                    return cleaned
+            except Exception:
+                if not extension_turn.actions:
+                    raise
+            # An extension may have acted even if the model lost its final answer.
+            # Do not replay this request via plain chat or the camera fallback.
+            if extension_turn.actions:
+                return ROOM_TOOL_UNCONFIRMED
         usage_prompt = self._token_usage_prompt(prompt, system_prompt, contexts, bool(image_data_url))
         chunks: list[str] = []
         final_text = ''

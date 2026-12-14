@@ -272,6 +272,18 @@ class JournalTriggerTests(JournalTriggerFixture, unittest.IsolatedAsyncioTestCas
         self.assertEqual(invalid.failure.code, "journal_sleep_time_invalid")
         self.assertEqual(len(self.called), 1)
 
+    async def test_missing_original_retry_is_limited_to_same_empty_day(self):
+        await self.setup_triggers()
+        from companion_v2.execution.models import digest
+        missing = "journal-trigger-" + digest([self.target().key, None])
+        wrong = await self.daily(local_date="2026-09-20", retry_of=missing, retry_id="stale")
+        self.assertEqual(wrong.failure.code, "operation_not_found")
+        written = (await self.daily(retry_of=missing, retry_id="manual", regenerate=True)).unwrap()
+        self.assertEqual(written.state, "written")
+        wrong = await self.daily(local_date="2026-09-20", retry_of=written.operation_id, retry_id="other")
+        self.assertEqual(wrong.failure.details["field"], "kind_or_date")
+        self.assertEqual(len(self.called), 1)
+
     async def test_manual_regeneration_replaces_only_the_deleted_revision(self):
         await self.setup_triggers()
         first = (await self.daily()).unwrap()
@@ -337,7 +349,9 @@ class JournalTriggerTests(JournalTriggerFixture, unittest.IsolatedAsyncioTestCas
         await self.setup_triggers()
         original = self.trigger
         self.trigger = replace(original, principal=self.standard.principal)
-        self.assertEqual((await self.daily()).failure.code, "journal_context_mismatch")
+        failure = (await self.daily()).failure
+        self.assertEqual(failure.code, "journal_context_mismatch")
+        self.assertEqual(failure.details["field"], "principal")
         self.trigger = replace(original, input_hash="wrong")
         self.assertEqual((await self.daily()).failure.code, "journal_source_changed")
         self.trigger = original

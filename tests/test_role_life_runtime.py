@@ -224,6 +224,25 @@ class LifeRuntimeTests(LifeFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.manager.life.activity(sleep).state, State.COMPLETED)
         self.assertEqual(self.sent, [])
 
+    async def test_manual_dream_restores_deleted_day_with_original_sleep(self):
+        await self.setup_life()
+        sleep_id = (await self.command("sleep", minutes=1)).unwrap()["activity_id"]
+        self.advance(self.app, 61)
+        await self.until(lambda: any(j["kind"] == "dream" for j in self.status()["journals"]))
+        await self.settle()
+        status = self.status()
+        dream = next(j for j in status["journals"] if j["kind"] == "dream")
+        activity = next(a for a in status["sleep_activities"] if a["activity_id"] == sleep_id)
+        self.assertEqual(activity["dream_date"], dream["local_date"])
+        self.assertTrue(any(r.get("kind") == "dream" and r["local_date"] == activity["dream_date"]
+                            for r in status["receipts"]))
+        self.assertTrue((await self.command("delete", dream)).is_success)
+        restored = (await self.command("dream", activity)).unwrap()
+        self.assertEqual(restored.state, "written")
+        key = JournalKey(self.manager.owner, JournalKind.DREAM, dream["local_date"])
+        draft = self.app.role_journal.get(key).draft
+        self.assertIn(sleep_id, [ref.lineage_id for ref in draft.activities])
+
     async def test_automatic_queue_covers_all_original_characters(self):
         await self.setup_life()
         original = "甲" * 6000 + "乙" * 111

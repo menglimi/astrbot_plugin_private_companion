@@ -79,6 +79,7 @@ PROACTIVE_SIGNAL_LEDGER_MAX = 512
 
 EXTENSION_CAPABILITY_ARTIFACTS_READ = "artifacts.read"
 EXTENSION_CAPABILITY_ROLE_ACTIVITIES_READ = "role_activities.read"
+EXTENSION_CAPABILITY_TOGETHER_TOOLS = "together.tools"
 EXTENSION_CAPABILITY_DEVICE_CONTEXT_READ = "device_context.read"
 EXTENSION_CAPABILITY_PROACTIVE_SIGNAL = "proactive.signal"
 EXTENSION_CAPABILITY_EXTERNAL_STATE_WRITE = "external_state.write"
@@ -94,6 +95,7 @@ EXTENSION_CAPABILITY_ROLE_IDENTITY_READ = "role_identity.read"
 ALLOWED_EXTENSION_DATA_CAPABILITIES = frozenset({
     EXTENSION_CAPABILITY_ARTIFACTS_READ,
     EXTENSION_CAPABILITY_ROLE_ACTIVITIES_READ,
+    EXTENSION_CAPABILITY_TOGETHER_TOOLS,
     EXTENSION_CAPABILITY_DEVICE_CONTEXT_READ,
     EXTENSION_CAPABILITY_PROACTIVE_SIGNAL,
     EXTENSION_CAPABILITY_EXTERNAL_STATE_WRITE,
@@ -2512,11 +2514,44 @@ def _normalize_capability_set(raw: Any) -> frozenset[str]:
 
 
 @dataclass(frozen=True)
+class TogetherTool:
+    """A CEP extension's explicit offer to one-to-one Together rooms."""
+
+    name: str
+    description: str
+    parameters_json: str
+    handler: Callable[..., Any] = field(repr=False)
+
+    @classmethod
+    def from_spec(cls, spec):
+        if not isinstance(spec, Mapping):
+            raise ValueError("a room tool must be a mapping")
+        name = spec.get("name")
+        description = spec.get("description")
+        parameters = spec.get("parameters")
+        handler = spec.get("handler")
+        if not isinstance(name, str) or not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_-]{0,53}", name):
+            raise ValueError("invalid room tool name")
+        if not isinstance(description, str) or not description.strip():
+            raise ValueError("room tool description required")
+        if not isinstance(parameters, dict) or parameters.get("type") != "object":
+            raise ValueError("room tool parameters must be an object schema")
+        if not inspect.iscoroutinefunction(handler):
+            raise ValueError("room tools require an async handler")
+        from jsonschema.validators import validator_for
+
+        validator_for(parameters).check_schema(parameters)
+        schema = json.dumps(parameters, ensure_ascii=False, allow_nan=False)
+        return cls("room_tool_" + name, description.strip(), schema, handler)
+
+
+@dataclass(frozen=True)
 class ExtensionRegistration:
     extension_id: str
     token: str
     plugin_id: str = ""
     capabilities: frozenset[str] = frozenset()
+    together_tools: tuple[TogetherTool, ...] = ()
     enabled: bool = True
     is_active: Callable[[], Any] | None = None
     registered_at: float = 0.0
@@ -2557,6 +2592,7 @@ class ExtensionRegistry:
         extension_id: str,
         *,
         capabilities: Any = (),
+        together_tools=(),
         authorized_accounts: Any = (),
         authorized_roles: Any = (),
         authorized_windows: Any = (),
@@ -2575,6 +2611,11 @@ class ExtensionRegistry:
         clean_id = extension_id.strip()
         clean_plugin = _normalize_optional_id(plugin_id, label="plugin_id", max_len=120) if plugin_id else ""
         caps = _normalize_capability_set(capabilities)
+        room_tools = tuple(TogetherTool.from_spec(spec) for spec in together_tools)
+        if room_tools and EXTENSION_CAPABILITY_TOGETHER_TOOLS not in caps:
+            raise ValueError("room tools require the together.tools capability")
+        if len({tool.name for tool in room_tools}) != len(room_tools):
+            raise ValueError("duplicate room tool name")
         accounts = _normalize_id_set(authorized_accounts, label="authorized_accounts")
         roles = _normalize_id_set(authorized_roles, label="authorized_roles")
         windows = _normalize_id_set(authorized_windows, label="authorized_windows")
@@ -2596,6 +2637,7 @@ class ExtensionRegistry:
                 token=token,
                 plugin_id=clean_plugin,
                 capabilities=caps,
+                together_tools=room_tools,
                 enabled=enabled,
                 is_active=is_active,
                 registered_at=now_ts,
@@ -2666,6 +2708,7 @@ class ExtensionRegistry:
                 token=existing.token,
                 plugin_id=existing.plugin_id,
                 capabilities=existing.capabilities,
+                together_tools=existing.together_tools,
                 enabled=enabled,
                 is_active=existing.is_active,
                 registered_at=existing.registered_at,
@@ -2840,6 +2883,33 @@ class ExtensionRegistry:
             if self._closed:
                 return None
             return self._entries.get(extension_id.strip())
+
+    def has_together_tools(self) -> bool:
+        with self._lock:
+            return any(entry.enabled and entry.together_tools for entry in self._entries.values())
+
+    def together_tools_for(self, *, user_id: str, role_id: str, window_ids: tuple[str, ...]):
+        """Only explicitly scoped grants may offer tools, with ambiguous names omitted."""
+        with self._lock:
+            offers = [entry for entry in self._entries.values() if entry.together_tools]
+        tools = {}
+        duplicates = set()
+        for entry in offers:
+            grant = self.get_grant(entry.extension_id)
+            if not grant or not grant.authorized_roles or not grant.authorized_windows:
+                continue
+            if (grant.granted_capabilities is not None
+                    and EXTENSION_CAPABILITY_TOGETHER_TOOLS not in grant.granted_capabilities):
+                continue
+            allowed, _ = self.authorize_target(entry, account_id=user_id, role_id=role_id,
+                                               window_ids=window_ids)
+            if not allowed or self.get_grant(entry.extension_id) is not grant:
+                continue
+            for tool in entry.together_tools:
+                if tool.name in tools:
+                    duplicates.add(tool.name)
+                tools[tool.name] = tool
+        return {name: tool for name, tool in tools.items() if name not in duplicates}
 
     def get_grant(self, extension_id: str) -> ExtensionAccountGrant | None:
         if not isinstance(extension_id, str) or not extension_id.strip():
@@ -4968,6 +5038,7 @@ class CompanionExtensionBus:
         extension_id: str,
         *,
         capabilities: Any = (),
+        together_tools=(),
         authorized_accounts: Any = (),
         authorized_roles: Any = (),
         authorized_windows: Any = (),
@@ -4980,6 +5051,7 @@ class CompanionExtensionBus:
         return self.extensions.register(
             extension_id,
             capabilities=capabilities,
+            together_tools=together_tools,
             authorized_accounts=authorized_accounts,
             authorized_roles=authorized_roles,
             authorized_windows=authorized_windows,
@@ -5596,6 +5668,7 @@ __all__ = [
     "EXTENSION_CAPABILITY_ALBUM_WRITE",
     "EXTENSION_CAPABILITY_ARTIFACTS_READ",
     "EXTENSION_CAPABILITY_ROLE_ACTIVITIES_READ",
+    "EXTENSION_CAPABILITY_TOGETHER_TOOLS",
     "EXTENSION_CAPABILITY_DEVICE_CONTEXT_READ",
     "EXTENSION_CAPABILITY_EXTERNAL_STATE_READ",
     "EXTENSION_CAPABILITY_EXTERNAL_STATE_WRITE",
