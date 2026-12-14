@@ -88,8 +88,10 @@ def observe_core_tool_dispatch_begin(event, run_context):
     if not callable(original_tools) or not callable(original_step):
         return None
     state = {"runner": runner, "run_context": run_context, "methods": {}, "finished": [],
-             "restored": False, "batch_active": False, "silent_pending": False}
+             "restored": False, "batch_active": False, "silent_pending": False,
+             "deferred_append_follow_ups": False}
     original_consume = getattr(runner, "_consume_follow_up_notice", None)
+    original_append_follow_ups = getattr(runner, "_append_pending_follow_ups", None)
     original_prepare = getattr(runner, "prepare_tool_result", None)
     batch_calls = {}
 
@@ -133,6 +135,16 @@ def observe_core_tool_dispatch_begin(event, run_context):
         if state["batch_active"] or state["silent_pending"]:
             return ""
         return original_consume()
+
+    async def append_pending_follow_ups(*args, **kwargs):
+        # AstrBot 4.30+: pause async follow-up consumption during a tool batch
+        # or after a listening decision declines this turn.
+        if state["silent_pending"]:
+            return None
+        if state["batch_active"]:
+            state["deferred_append_follow_ups"] = True
+            return None
+        return await original_append_follow_ups(*args, **kwargs)
 
     def cleanup_dispatch():
         # Cancellation or a failed done hook can bypass the normal close sequence.
@@ -179,6 +191,7 @@ def observe_core_tool_dispatch_begin(event, run_context):
             logger.warning("[CompanionV2] 核心工具调用绑定暂不可用 error_type=%s", type(error).__name__)
         blocks = None
         state["batch_active"] = True
+        state["deferred_append_follow_ups"] = False
         try:
             async for item in original_tools(*args, **kwargs):
                 assert_core_reply_connection(event)
@@ -199,6 +212,7 @@ def observe_core_tool_dispatch_begin(event, run_context):
                 assert_core_reply_connection(event)
             if discard_skipped_core_reply(event):
                 state["silent_pending"] = True
+                state["deferred_append_follow_ups"] = False
                 state["budget_max"] = getattr(runner, "_step_budget_max", None)
                 state["tool_set"] = runner.req.func_tool
                 # The native step still has to append this batch to both histories.
@@ -213,6 +227,9 @@ def observe_core_tool_dispatch_begin(event, run_context):
                         last.content += notice
                     else:
                         last.content = [*(last.content or ()), TextPart(text=notice)]
+            elif state.get("deferred_append_follow_ups") and callable(original_append_follow_ups):
+                state["deferred_append_follow_ups"] = False
+                await original_append_follow_ups()
         except (asyncio.CancelledError, GeneratorExit):
             cleanup_dispatch()
             raise
@@ -255,7 +272,10 @@ def observe_core_tool_dispatch_begin(event, run_context):
         runner._transition_state(AgentState.DONE)
         runner.stats.end_time = time.time()
         try:
-            await runner.agent_hooks.on_agent_done(run_context, runner.final_llm_resp)
+            if not getattr(runner, "_done_hook_called", False):
+                if hasattr(runner, "_done_hook_called"):
+                    runner._done_hook_called = True
+                await runner.agent_hooks.on_agent_done(run_context, runner.final_llm_resp)
         except Exception:
             logger.exception("[CompanionV2] 群聊旁听结束回调失败")
         finally:
@@ -295,6 +315,8 @@ def observe_core_tool_dispatch_begin(event, run_context):
         wrappers = [("_handle_function_tools", bound_tools), ("step", observed_step)]
         if callable(original_consume):
             wrappers.append(("_consume_follow_up_notice", consume_follow_up))
+        if callable(original_append_follow_ups):
+            wrappers.append(("_append_pending_follow_ups", append_pending_follow_ups))
         if callable(original_prepare):
             wrappers.append(("prepare_tool_result", prepare_tool_result))
         for name, wrapper in wrappers:

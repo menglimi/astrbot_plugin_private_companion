@@ -31,10 +31,16 @@ from tests import astrbot_data_root  # noqa: F401  (must precede astrbot imports
 from astrbot.core.agent.hooks import BaseAgentRunHooks
 from astrbot.core.agent.runners.tool_loop_agent_runner import ToolLoopAgentRunner
 from astrbot.core.agent.tool import FunctionTool, ToolSet
-from astrbot.core.astr_agent_run_util import run_agent
-from astrbot.core.astr_agent_tool_exec import FunctionToolExecutor
-from astrbot.core.pipeline.process_stage.follow_up import _ACTIVE_AGENT_RUNNERS
 from astrbot.core.provider.entities import ProviderRequest
+
+from tests.astrbot_test_compat import (
+    bind_active_core_runner,
+    import_function_tool_executor,
+    import_run_agent,
+)
+
+run_agent = import_run_agent()
+FunctionToolExecutor = import_function_tool_executor()
 
 from astrbot_host.core_reply_history_guard import repair_request_history
 from astrbot_host.core_reply_tool_guard import (
@@ -153,14 +159,10 @@ class GuardRunnerTests(unittest.IsolatedAsyncioTestCase):
         runner = ToolLoopAgentRunner()
         await runner.reset(provider, request, wrapper, FunctionToolExecutor(), Hooks(),
                            streaming=False)
-        _ACTIVE_AGENT_RUNNERS[event.unified_msg_origin] = runner
-        self.addCleanup(_ACTIVE_AGENT_RUNNERS.pop, event.unified_msg_origin, None)
         chains = []
-        try:
+        with bind_active_core_runner(event, wrapper, runner):
             async for chain in run_agent(runner, max_step, False, False):
                 chains.append(chain)
-        finally:
-            _ACTIVE_AGENT_RUNNERS.pop(event.unified_msg_origin, None)
         return {"event": event, "runner": runner, "provider": provider,
                 "messages": wrapper.messages, "guard": state.get("guard"),
                 "model_contexts": model_contexts, "text": "".join(plain_text(chain) for chain in chains if chain is not None)}

@@ -11,11 +11,17 @@ from tests import astrbot_data_root  # noqa: F401
 from astrbot.core.agent.hooks import BaseAgentRunHooks
 from astrbot.core.agent.runners.tool_loop_agent_runner import ToolLoopAgentRunner
 from astrbot.core.agent.tool import FunctionTool, ToolSet
-from astrbot.core.astr_agent_run_util import run_agent
-from astrbot.core.astr_agent_tool_exec import FunctionToolExecutor
-from astrbot.core.pipeline.process_stage.follow_up import _ACTIVE_AGENT_RUNNERS
-from astrbot.core.pipeline.process_stage.method.agent_sub_stages.internal import InternalAgentSubStage
 from astrbot.core.provider.entities import ProviderRequest
+
+from tests.astrbot_test_compat import (
+    bind_active_core_runner,
+    import_function_tool_executor,
+    import_run_agent,
+    save_agent_history_compat,
+)
+
+run_agent = import_run_agent()
+FunctionToolExecutor = import_function_tool_executor()
 
 from astrbot_host.core_reply import CORE_REPLY_CONTEXT_EXTRA, prepare_core_reply_event
 from astrbot_host.core_reply_tool_dispatch import (
@@ -137,36 +143,40 @@ class SilentCompletionTests(unittest.IsolatedAsyncioTestCase):
         await runner.reset(provider, request, wrapper, FunctionToolExecutor(), Hooks(), streaming=streaming)
         if external_completion:
             runner.request_silent_completion = Mock(side_effect=AssertionError("Host API must not be used"))
-        _ACTIVE_AGENT_RUNNERS[event.unified_msg_origin] = runner
-        self.addCleanup(_ACTIVE_AGENT_RUNNERS.pop, event.unified_msg_origin, None)
         chains = []
         try:
-            if direct_runner:
-                async for response in runner.step_until_done(max_step):
-                    if response.type in ("llm_result", "streaming_delta"):
-                        chain = response.data["chain"]
-                        if chain.chain and chain.type != "reasoning":
+            with bind_active_core_runner(event, wrapper, runner):
+                if direct_runner:
+                    async for response in runner.step_until_done(max_step):
+                        if response.type in ("llm_result", "streaming_delta"):
+                            chain = response.data["chain"]
+                            if chain.chain and chain.type != "reasoning":
+                                chains.append(chain)
+                                await event.send(chain)
+                        elif response.type == "text.delta" and getattr(response, "text", ""):
+                            chains.append(NS(get_plain_text=lambda t=response.text: t))
+                            await event.send(response.text)
+                        elif response.type == "message.completed":
+                            text = "".join(
+                                getattr(part, "text", "") or ""
+                                for part in getattr(response, "content", ()) or ()
+                                if getattr(part, "type", None) != "reasoning"
+                            )
+                            if text:
+                                chains.append(NS(get_plain_text=lambda t=text: t))
+                                await event.send(text)
+                else:
+                    async for chain in run_agent(runner, max_step, False, False,
+                                                 buffer_intermediate_messages=buffered):
+                        if chain is not None and chain.chain:
                             chains.append(chain)
                             await event.send(chain)
-            else:
-                async for chain in run_agent(runner, max_step, False, False,
-                                             buffer_intermediate_messages=buffered):
-                    if chain is not None and chain.chain:
-                        chains.append(chain)
-                        await event.send(chain)
         except asyncio.CancelledError:
             if not cancel_tool:
                 raise
             return NS(runner=runner, observation=observation, gate=gate, event=event)
-        finally:
-            _ACTIVE_AGENT_RUNNERS.pop(event.unified_msg_origin, None)
 
-        storage = NS(conv_manager=NS(update_conversation=AsyncMock()))
-        await InternalAgentSubStage._save_to_history(
-            storage, event, request, runner.get_final_llm_resp(), wrapper.messages, runner.stats,
-        )
-        storage.conv_manager.update_conversation.assert_awaited_once()
-        history = storage.conv_manager.update_conversation.await_args.kwargs["history"]
+        history = await save_agent_history_compat(event, request, runner, wrapper.messages)
         return NS(runner=runner, provider=provider, event=event, core=core, gate=gate,
                   request=request, observation=observation, host=host, learning=learning,
                   history=history, messages=wrapper.messages,
@@ -179,7 +189,8 @@ class SilentCompletionTests(unittest.IsolatedAsyncioTestCase):
         dispatch = result.event.get_extra(CORE_TOOL_DISPATCH_EXTRA)
         self.assertTrue(dispatch["silently_completed"])
         self.assertTrue(dispatch["restored"])
-        for name in ("_handle_function_tools", "step", "_consume_follow_up_notice"):
+        for name in ("_handle_function_tools", "step", "_consume_follow_up_notice",
+                     "_append_pending_follow_ups", "prepare_tool_result"):
             self.assertNotIn(name, vars(result.runner))
         self.assertEqual(result.observation["done"], 1)
         self.assertEqual(result.runner.get_final_llm_resp().completion_text, "")
@@ -282,9 +293,11 @@ class SilentCompletionTests(unittest.IsolatedAsyncioTestCase):
         ticket, = result.observation["tickets"]
         self.assertTrue(ticket.resolved.is_set())
         self.assertFalse(ticket.consumed)
-        self.assertEqual(result.observation["done"], 0)
+        expected_done = 1 if hasattr(result.runner, "_finish_run") else 0
+        self.assertEqual(result.observation["done"], expected_done)
         self.assertTrue(result.gate["closed"])
         for name in ("_handle_function_tools", "step", "_consume_follow_up_notice",
+                     "_append_pending_follow_ups", "prepare_tool_result",
                      "_iter_llm_responses_with_fallback"):
             self.assertNotIn(name, vars(result.runner))
 
