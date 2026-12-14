@@ -1742,11 +1742,11 @@ class ExpressionStyleService:
                     # and spend the remaining family budget on it.
                     family_keys = tuple(job.get("family_keys") or self._family_keys(context))
                     placeholders = ",".join("?" for _ in family_keys)
-                    if policy.demoted_release_days:
+                    if policy.demoted_release_hours:
                         # Feedback demotion is a cooling-off period rather than a
                         # permanent ban: once the mark has stood for the configured
-                        # number of days, clear it so the rule can be adopted again.
-                        cutoff = stamp(self.tasks.now() - timedelta(days=policy.demoted_release_days))
+                        # number of hours, clear it so the rule can be adopted again.
+                        cutoff = stamp(self.tasks.now() - timedelta(hours=policy.demoted_release_hours))
                         connection.execute(f"""UPDATE expression_style_signals
                             SET decided_by = NULL, decided_at = NULL, decision_key = NULL
                             WHERE owner_key = ? AND scope_key IN ({placeholders})
