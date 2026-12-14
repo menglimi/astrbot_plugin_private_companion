@@ -6,7 +6,7 @@ import base64
 import json
 from types import SimpleNamespace as NS
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from tests import test_astrbot_staging_host as _host_import
 from astrbot.core.agent.message import Message, ToolCall
@@ -32,7 +32,7 @@ except ImportError:  # pragma: no cover - the real host installs it
 
 from astrbot_host.core_reply import CORE_REPLY_CONTEXT_EXTRA, prepare_core_reply_event
 from astrbot_host.core_reply_tools import (CoreReplyToolSession, close_core_reply_tools, group_tool_manifest,
-                                           inject_core_reply_tools, native_tool_name)
+                                           inject_core_reply_tools, native_tool_name, observe_core_tool_calls)
 from astrbot_host.core_reply_telemetry import observe_core_agent_begin, prepare_core_reply_telemetry
 from astrbot_host.core_reply_tool_dispatch import observe_core_tool_dispatch_begin, restore_core_tool_dispatch
 from companion_v2.agenda.service import AgendaService
@@ -390,6 +390,39 @@ class CoreReplyToolsTests(CoreReplyToolFixture, unittest.IsolatedAsyncioTestCase
         state["delivery_guard_active"] = True
         await event.send("不应发送")
         self.assertEqual(event.sent, [])
+
+    async def test_portrait_uses_the_native_generate_id_before_edit_rewrites(self):
+        state = self.native_event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+        session = state["_tool_session"]
+        state["_image_reference_material"] = {
+            "references": [{"id": "base-face", "roles": ["identity"], "usage": {"base_identity": True}}],
+        }
+        schema = '{"type":"object","properties":{"prompt":{"type":"string"}},"required":["prompt"]}'
+        catalog = tuple(NS(owner="external", spec=NS(action=action, parameters_json=schema))
+                        for action in ("image.generate", "image.edit"))
+        for caption in ("", "拍了一张"):
+            with self.subTest(caption=caption):
+                arguments = {"prompt": "窗边自拍", "subject_mode": "character"}
+                native_arguments = {**arguments, "caption": caption} if caption else arguments
+                wrapper = self.wrapper("image.generate", native_arguments, "portrait-call")
+                response = NS(tools_call_name=[native_tool_name("image.generate")],
+                              tools_call_args=[native_arguments], tools_call_ids=["portrait-call"])
+                execute = AsyncMock(return_value={"state": "succeeded"})
+                with patch.object(session, "catalog", return_value=catalog), patch(
+                    "astrbot_host.core_reply_tools.executor_for", return_value=NS(execute=execute),
+                ):
+                    self.assertTrue(observe_core_tool_calls(self.native_event, response, wrapper))
+                    result = json.loads(await session.call("image.generate", wrapper, native_arguments))
+
+                self.assertEqual(result, {"state": "succeeded"})
+                execute.assert_awaited_once()
+                self.assertEqual(execute.await_args.args[:3], (session, "portrait-call", "image.edit"))
+                dispatched = execute.await_args.args[3]
+                self.assertTrue(dispatched["prompt"].startswith(arguments["prompt"]))
+                self.assertEqual(dispatched["reference_ids"], ["base-face"])
+                self.assertEqual(dispatched["reference_indices"], [])
+                self.assertEqual(dispatched["reference_roles"], ["identity"])
+                self.assertNotIn("caption", dispatched)
 
     async def test_images_use_native_mcp_contract_and_original_generation_is_reused(self):
         async def with_image(invocation):

@@ -71,7 +71,7 @@ class SinglePageTests(PageRequests, unittest.IsolatedAsyncioTestCase):
                ("memory", "state", "life", "relationships", "growth", "reply", "model", "config",
                 # V1 迁移写的是角色设置，所以它的地址也在角色这一层：
                 # 单目标是固定路径，多目标由 target_inventory 每角色各生成一份。
-                "legacy", "persona")},
+                "legacy", "persona", "soul")},
             "perception_native_api": PREFIX + "/perception-native",
             "reality_access_api": PREFIX + "/reality-access",
             "screen_access_api": PREFIX + "/screen-access",
@@ -603,7 +603,11 @@ class MultiPageTests(PageRequests, MultiFixture, unittest.IsolatedAsyncioTestCas
         screen_paths = [role["screen_access_api"] for target in private for role in target["roles"]]
         self.assertEqual(len(set(screen_paths)), 4)
         self.assertTrue(all(path in routes and path + "/configure" in routes for path in screen_paths))
+        soul_paths = [role["soul_api"] for target in private for role in target["roles"]]
+        self.assertEqual(len(set(soul_paths)), 4)
+        self.assertTrue(all(path and path + "/profile" in routes for path in soul_paths))
         group = next(target for target in targets if target["scope_kind"] == "group")
+        self.assertTrue(all(role["soul_api"] is None for role in group["roles"]))
         self.assertTrue(all(role["memory_api"] is None for role in group["roles"]))
         group_model_paths = [role["model_api"] for role in group["roles"]]
         self.assertTrue(all(path and path in routes and path + "/configure" in routes

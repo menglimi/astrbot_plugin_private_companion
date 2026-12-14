@@ -212,6 +212,18 @@ class NativeTogetherContextTests(MultiFixture, unittest.IsolatedAsyncioTestCase)
         self.assertTrue(any(item["text"] == "这本书的星图真漂亮" for item in lines))
         self.assertEqual(self._core_counts(), self.before_tables)
 
+    async def test_empty_work_reply_points_to_private_chat_for_host_tools(self):
+        self.room.mode = "work"
+        prompt = await self.runtime._build_system_prompt(self.room, query="请调用宿主工具")
+        self.assertIn("普通私聊中继续", prompt)
+        with patch.object(self.runtime, "_generate_model_text", AsyncMock(return_value="")), patch.object(
+            self.runtime, "send_room_error", AsyncMock(),
+        ) as send_error:
+            await self.runtime._reply_to_user(self.room, "请帮我调用那个宿主工具")
+        send_error.assert_awaited_once()
+        self.assertIn("普通私聊", send_error.await_args.args[1])
+        self.assertEqual(send_error.await_args.kwargs["code"], "empty_reply")
+
     async def test_sync_uses_existing_native_id_and_never_creates_conversation(self):
         pairs = []
 
@@ -224,13 +236,28 @@ class NativeTogetherContextTests(MultiFixture, unittest.IsolatedAsyncioTestCase)
         await self.drain()
         self.assertEqual(pairs[0][0], "conversation-a")
         self.assertIn("一起房间", pairs[0][1]["content"])
-        self.assertIn("一起房间", pairs[0][2]["content"])
+        self.assertEqual(pairs[0][2], {"role": "assistant", "content": "房间中的回复"})
         self.assertNotEqual(pairs[0][0], self.context.scope.conversation_id)
         self.native.conversations["qq-main"] = None
         manager, _, identifier = await existing_host_conversation(self.runtime, self.room)
         self.assertIsNone(manager)
         self.assertEqual(identifier, "")
         self.assertEqual(len(pairs), 1)
+
+    async def test_sync_without_user_text_keeps_the_assistant_message_plain(self):
+        manager = self.native.conversation_manager
+        earlier_history = [{"role": "assistant", "content": "已经说过的话"}]
+        self.runtime.sync_astrbot_conversation = True
+        with patch("astrbot_host.native_extensions.together.activity_methods.existing_host_conversation",
+                   AsyncMock(return_value=(manager, "qq-main:FriendMessage:200", "conversation-a"))), patch.object(
+            manager, "get_conversation", AsyncMock(return_value=NS(history=earlier_history)),
+        ), patch.object(
+            manager, "update_conversation", AsyncMock(), create=True,
+        ) as update:
+            self.assertTrue(await self.runtime._record_astrbot_turns(self.room, "", "房间主动说的话"))
+        self.assertEqual(update.await_args.kwargs["history"], [
+            *earlier_history, {"role": "assistant", "content": "房间主动说的话"},
+        ])
 
     def register_map_whisper(self):
         registrar = Mock()

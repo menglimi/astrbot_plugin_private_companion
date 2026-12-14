@@ -831,7 +831,7 @@ class PageWebAPI:
                                        "legacy",
                                        # 人格工坊按角色挂在同一张目录上：草稿属于「角色 + 宿主人格」，
                                        # 会话窗口重绑不应该让它消失。
-                                       "persona")},
+                                       "persona", "soul")},
                                    "perception_native_api": PREFIX + "/perception-native",
                                    "reality_access_api": PREFIX + "/reality-access",
                                    "screen_access_api": PREFIX + "/screen-access",
@@ -854,7 +854,7 @@ class PageWebAPI:
                                  **{name + "_api": role.get(name + "_api") for name in
                                     ("memory", "state", "life", "relationships", "growth", "reply", "model",
                                      "config", "perception_native", "reality_access", "screen_access", "persona", "legacy",
-                                     "qzone_extension", "image_material")}}
+                                     "qzone_extension", "image_material", "soul")}}
                                  for role in target["roles"]]} for target in targets]
                 return operator, GroupRemarks(runtime).apply(public), raw_targets
 

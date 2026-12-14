@@ -1591,6 +1591,7 @@ class CoreReplyToolSession:
                     )
             if offered is None:
                 raise TaskError("core_tool_unavailable", "this tool is no longer authorized for this event")
+            native_arguments = arguments
             hitchhike_caption = ""
             if action in IMAGE_ACTIONS and isinstance(arguments, dict) and "caption" in arguments:
                 raw_caption = arguments.get("caption")
@@ -1598,7 +1599,7 @@ class CoreReplyToolSession:
                 if isinstance(raw_caption, str):
                     hitchhike_caption = " ".join(raw_caption.split()).strip()[:300]
             await _validate_tool_arguments_async(offered.spec.parameters_json, arguments)
-            image_call_id = native_call_id(wrapper, action, arguments) if action in IMAGE_ACTIONS else None
+            image_call_id = native_call_id(wrapper, action, native_arguments) if action in IMAGE_ACTIONS else None
             if action in {"image.generate", "image.edit"}:
                 from .core_reply_image_prompt import resolve_identity_reference_call
                 action, arguments = resolve_identity_reference_call(self, action, arguments)

@@ -620,7 +620,10 @@ class TogetherModelMethods:
                 self._update_work_state(room, work_state)
                 await self._send_work_state(room)
             if not response:
-                await self.send_room_error(room, '模型没有返回可用回复', code='empty_reply')
+                message = '模型没有返回可用回复'
+                if room.mode in {'work', 'call'}:
+                    message += '。如果本次操作需要宿主插件工具，可以在普通私聊中继续。'
+                await self.send_room_error(room, message, code='empty_reply')
                 return
             _spoken_response, visible_response = self._split_tts_payload(response)
             visible_response = visible_response or self._clean_model_text(response)
@@ -1046,6 +1049,8 @@ class TogetherModelMethods:
             parts.append('涉及小说事实时，在句末用“（第 N 章）”标出最相关的出处。' if self.novel_answer_with_sources else '除非用户询问出处，否则不必主动标注章节号。')
         elif room.mode == 'call':
             parts.append(CALL_CONNECTED_CONTEXT_PROMPT if room.call_active else CALL_ROOM_CONTEXT_PROMPT)
+        if room.mode in {'work', 'call'} and not call_proactive:
+            parts.append('房间工具以本轮提供的清单为准。需要调用当前不可用的宿主插件时，用一句自然的话说明可以在普通私聊中继续。根据本轮工具回执描述执行结果。')
         direct_speech_prompt = self._call_proactive_language_prompt(room) if call_proactive else self._call_direct_speech_prompt(room)
         if direct_speech_prompt:
             parts.append(direct_speech_prompt)
