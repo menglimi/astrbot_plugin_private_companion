@@ -32,6 +32,96 @@ _QQ_PACE_PLATFORMS = frozenset({"aiocqhttp", "qq_official", "qq_official_webhook
 QQ_RECORD_PART_PACE_SECONDS = 0.65
 
 
+_DEFINITE_REJECTION_CLASS_NAMES = frozenset({
+    "ActionFailed",
+    "BadRequest",
+    "Forbidden",
+    "Unauthorized",
+    "PermissionDenied",
+    "NotFound",
+    "InvalidRequestError",
+})
+_DEFINITE_REJECTION_TASK_CODES = frozenset({
+    "core_reply_platform_unavailable",
+    "core_reply_tool_target_changed",
+    "core_reply_text_removed",
+    "group_participation_skipped",
+    "group_image_review_blocked",
+})
+_INDETERMINATE_ERROR_CLASS_NAMES = frozenset({
+    "NetworkError",
+    "TimingError",
+    "TimeoutError",
+    "ReadTimeout",
+    "ConnectTimeout",
+    "WriteTimeout",
+    "PoolTimeout",
+    "ServerDisconnectedError",
+    "ClientConnectionError",
+    "RemoteProtocolError",
+})
+
+
+def _http_status_rejection(holder: Any) -> bool | None:
+    for attr in ("status_code", "status"):
+        code = getattr(holder, attr, None)
+        if type(code) is int:
+            if 400 <= code < 500 and code != 408:
+                return True
+            if code >= 500 or code == 408:
+                return False
+    return None
+
+
+def is_definite_platform_rejection(error: BaseException, *, event: Any = None, chain: Any = None) -> bool:
+    """Return True only when the platform confirmed the send was NOT delivered.
+
+    Indeterminate transport or lifecycle errors stay ``send_unknown``. A Telegram
+    refusal is definite only for a single Bot API call (see ``_telegram_refusal``):
+    ``send_by_session`` may already have shown earlier components or text chunks.
+    """
+    if not isinstance(error, Exception):
+        return False
+    if isinstance(error, TaskError):
+        return error.code in _DEFINITE_REJECTION_TASK_CODES
+    if getattr(getattr(event, "platform_meta", None), "name", None) == "telegram":
+        # telegram.error.BadRequest inherits NetworkError: decide before the name sets.
+        if chain is None:
+            return False
+        try:
+            from companion_v2.adapters.astrbot.platform_sender import _telegram_refusal
+            return bool(_telegram_refusal(error, chain))
+        except Exception:
+            return False
+    if isinstance(error, (TimeoutError, asyncio.TimeoutError, ConnectionError)):
+        return False
+    mro_names = {cls.__name__ for cls in type(error).__mro__}
+    if mro_names & _INDETERMINATE_ERROR_CLASS_NAMES:
+        return False
+    result = getattr(error, "result", None)
+    if "ActionFailed" in mro_names:
+        if not isinstance(result, Mapping):
+            return True
+        status = str(result.get("status", "") or "").strip().lower()
+        if status == "failed":
+            return True
+        if not status and result.get("retcode") not in (None, 0):
+            return True
+    if isinstance(result, Mapping):
+        status = str(result.get("status", "") or "").strip().lower()
+        if status == "failed" and result.get("retcode") not in (None, 0):
+            return True
+    for holder in (error, getattr(error, "response", None)):
+        if holder is None:
+            continue
+        verdict = _http_status_rejection(holder)
+        if verdict is not None:
+            return verdict
+    if isinstance(error, PermissionError):
+        return True
+    return bool(mro_names & _DEFINITE_REJECTION_CLASS_NAMES)
+
+
 def _is_silent_send_denial(error: BaseException) -> bool:
     return isinstance(error, TaskError) and error.code in SILENT_SEND_DENIAL_CODES
 
@@ -787,7 +877,13 @@ def prepare_core_reply_event(
             observe_core_behavior_delivery(event, part, "started")
             try:
                 send_result = await state["_original_send"](wire, *args, **kwargs)
-            except BaseException:
+            except BaseException as error:
+                if is_definite_platform_rejection(error, event=event, chain=wire):
+                    release_pending_voice_claim(event)
+                    state["send_failed"] += 1
+                    notify_delivery("failed")
+                    observe_core_behavior_delivery(event, part, "failed")
+                    raise
                 state["send_unknown"] += 1
                 notify_delivery("unknown")
                 observe_core_behavior_delivery(event, part, "unknown")
@@ -929,7 +1025,13 @@ def prepare_core_reply_event(
                 observe_core_behavior_delivery(event, part, "started")
                 try:
                     send_result = await state["_original_send"](wire, *args, **kwargs)
-                except BaseException:
+                except BaseException as error:
+                    if is_definite_platform_rejection(error, event=event, chain=wire):
+                        release_pending_voice_claim(event)
+                        state["send_failed"] += 1
+                        notify_delivery("failed")
+                        observe_core_behavior_delivery(event, part, "failed")
+                        raise
                     state["send_unknown"] += 1
                     notify_delivery("unknown")
                     observe_core_behavior_delivery(event, part, "unknown")
@@ -1045,6 +1147,7 @@ def prepare_core_reply_event(
             attempts_before = state["send_attempts"]
             returned_before = state["send_returns"]
             unknown_before = state["send_unknown"]
+            failed_before = state["send_failed"]
             chunks = []
             stream_started = False
             original_args = list(args)
@@ -1120,11 +1223,18 @@ def prepare_core_reply_event(
                     else:
                         with presented_stream(prepared_stream):
                             result = await state["_original_send_streaming"](*original_args, **original_kwargs)
-                except BaseException:
+                except BaseException as error:
                     if (stream_started and state["send_unknown"] == unknown_before
                             and not state.get("denial_notified")):
-                        state["send_unknown"] += 1
-                        notify_delivery("unknown")
+                        # A per-segment send below may already have classified this refusal.
+                        if state["send_failed"] > failed_before:
+                            pass
+                        elif is_definite_platform_rejection(error, event=event):
+                            state["send_failed"] += 1
+                            notify_delivery("failed")
+                        else:
+                            state["send_unknown"] += 1
+                            notify_delivery("unknown")
                     raise
                 if stream_started and state["send_returns"] == returned_before:
                     state["send_returns"] += 1

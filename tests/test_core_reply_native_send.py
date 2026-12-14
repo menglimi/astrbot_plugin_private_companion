@@ -231,6 +231,26 @@ class CoreReplyNativeSendTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(event.get_extra(CORE_REPLY_CONTEXT_EXTRA)["send_unknown"], 1)
         self.assertEqual(self.observed, [])
 
+    def test_telegram_refusal_is_definite_only_for_a_single_call_send(self):
+        from astrbot.core.message.components import Image, Plain, Reply
+        from astrbot.core.message.message_event_result import MessageChain
+        from telegram.error import BadRequest, Forbidden, NetworkError
+        from astrbot_host.core_reply import is_definite_platform_rejection
+
+        telegram = NS(platform_meta=NS(name="telegram"))
+        refused = BadRequest("Chat not found")
+        self.assertIsInstance(refused, NetworkError)
+        single = MessageChain(chain=[Reply(id="1"), Plain("你好")])
+        self.assertTrue(is_definite_platform_rejection(refused, event=telegram, chain=single))
+        self.assertTrue(is_definite_platform_rejection(Forbidden("bot was blocked by the user"),
+                                                       event=telegram, chain=single))
+        for chain in (MessageChain(chain=[Plain("你好"), Image.fromURL("https://example.invalid/a.png")]),
+                      MessageChain(chain=[Plain("长" * 4097)])):
+            self.assertFalse(is_definite_platform_rejection(refused, event=telegram, chain=chain))
+        self.assertFalse(is_definite_platform_rejection(refused, event=telegram))
+        self.assertFalse(is_definite_platform_rejection(NetworkError("reset"), event=telegram, chain=single))
+        self.assertFalse(is_definite_platform_rejection(TimeoutError(), event=NS(platform_meta=NS(name="aiocqhttp"))))
+
     async def test_missing_platform_is_known_failure_not_success_or_unknown(self):
         event, wrapper, tool = self.prepare(platform=False)
         with self.assertRaises(TaskError) as missing:
