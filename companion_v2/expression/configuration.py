@@ -49,7 +49,7 @@ LIMITS = {
     "group_scan_interval_minutes": (5, 10080),
     "group_daily_batch_limit": (1, 50),
     "group_new_messages": (5, 80),
-    "demoted_release_days": (1, 365),
+    "demoted_release_hours": (1, 8760),
 }
 PROBABILITY_LIMITS = {"minimum_confidence": (0.0, 1.0), "auto_adopt_min_confidence": (0.0, 1.0)}
 DEFAULTS = {
@@ -79,7 +79,7 @@ DEFAULTS = {
     "group_member_ids": "",
     "auto_adopt_enabled": False,
     "auto_adopt_min_confidence": 0.85,
-    "demoted_release_days": 5,
+    "demoted_release_hours": 120,
 }
 PRIVATE_DEFAULTS = {"private_learning_enabled": DEFAULTS["private_learning_enabled"]}
 GROUP_DEFAULTS = {"group_learning_enabled": DEFAULTS["group_learning_enabled"],
@@ -483,7 +483,7 @@ class ExpressionLearningSettings:
     minimum_confidence: float = 0.65
     auto_adopt_enabled: bool = False
     auto_adopt_min_confidence: float = 0.85
-    demoted_release_days: int = 5
+    demoted_release_hours: int = 120
 
     def __post_init__(self):
         if any(type(getattr(self, name)) is not bool for name in BOOLEAN_FIELDS):
