@@ -1742,6 +1742,17 @@ class ExpressionStyleService:
                     # and spend the remaining family budget on it.
                     family_keys = tuple(job.get("family_keys") or self._family_keys(context))
                     placeholders = ",".join("?" for _ in family_keys)
+                    if policy.demoted_release_days:
+                        # Feedback demotion is a cooling-off period rather than a
+                        # permanent ban: once the mark has stood for the configured
+                        # number of days, clear it so the rule can be adopted again.
+                        cutoff = stamp(self.tasks.now() - timedelta(days=policy.demoted_release_days))
+                        connection.execute(f"""UPDATE expression_style_signals
+                            SET decided_by = NULL, decided_at = NULL, decision_key = NULL
+                            WHERE owner_key = ? AND scope_key IN ({placeholders})
+                              AND state = 'pending' AND COALESCE(decided_by, '') = 'expression_feedback'
+                              AND decided_at IS NOT NULL AND decided_at <= ?""",
+                            (owner_key, *family_keys, cutoff))
                     active_count = active_rule_count(self.runtime, context, owner_key, family_keys,
                                                      samples=self.samples, at=self.tasks.now(),
                                                      connection=connection)
@@ -1857,15 +1868,23 @@ class ExpressionStyleService:
                         (?, ?, ?, ?, ?, ?, 'pending', ?, NULL)""",
                         (committed_run_id, owner_key, digest(context.scope), encode(run_document),
                          job["material_hash"], output.summary, at))
+                    auto_adopt_enabled = bool(policy.auto_adopt_enabled)
                     for ordinal, item in enumerate(accepted):
+                        adopt_now = (auto_adopt_enabled
+                                     and item.confidence >= policy.auto_adopt_min_confidence)
                         connection.execute("""INSERT INTO expression_style_signals
                             (signal_id, run_id, owner_key, scope_key, dimension, observation, proposal,
                              applicability_json, confidence, evidence_json, state, created_at, decided_at,
                              decided_by, decision_key, ordinal)
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, NULL, NULL, NULL, ?)""",
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                             (committed_run_id + ":signal:" + str(ordinal), committed_run_id, owner_key, digest(context.scope),
                              item.dimension, item.observation, item.proposal, encode(item.applicability),
-                             item.confidence, encode(sorted(item.evidence_handles)), at, ordinal))
+                             item.confidence, encode(sorted(item.evidence_handles)),
+                             "adopted" if adopt_now else "pending", at,
+                             at if adopt_now else None,
+                             "auto_adopt" if adopt_now else None,
+                             "auto_adopt" if adopt_now else None,
+                             ordinal))
                         if item.expression is not None:
                             rule_details.write(self.runtime, committed_run_id + ":signal:" + str(ordinal), item.expression,
                                 at=self.tasks.now(), actor="learning_model", operation_key=committed_run_id)
