@@ -107,14 +107,6 @@ def resolve_main_agent_api():
     raise ImportError("no AstrBot main-agent builder is available") from last_error
 
 
-def _main_agent_api():
-    """Return ``(MainAgentBuildConfig, build_main_agent)`` from the first host
-    layout that provides the public builder.
-    """
-    config, builder, _ = resolve_main_agent_api()
-    return config, builder
-
-
 def callable_accepts_kwarg(func: Any, name: str) -> bool:
     """Return whether ``func`` accepts keyword argument ``name`` (or ``**kwargs``)."""
     try:
@@ -326,13 +318,6 @@ def active_host_runners(context: Any = None) -> Mapping[str, Any] | None:
     if not runtimes:
         return None
     return _RuntimeActiveRunnersView(tuple(runtimes))
-
-
-async def is_session_tts_enabled(context: Any, umo: str) -> bool:
-    """Return whether TTS is enabled for ``umo`` across AstrBot <=4.29 and 4.30+."""
-    if not umo:
-        return False
-    return await SessionOverridesCompat.is_tts_enabled(umo, context=context) is True
 
 
 def import_web_search_tools() -> Any:
@@ -834,7 +819,6 @@ __all__ = [
     "host_usage_models",
     "import_web_search_tools",
     "is_local_agent_runtime",
-    "is_session_tts_enabled",
     "load_session_conversation",
     "provider_supports_modality",
     "resolve_main_agent_api",
