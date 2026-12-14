@@ -648,3 +648,31 @@ def _production_prepare_send(event, renderer):
             event, current, message, segment_index=segment_index)
 
     return prepare
+
+
+class SynthesizeChunksEmptyRecordsTests(unittest.IsolatedAsyncioTestCase):
+    async def test_synthesize_chunks_empty_without_errors_does_not_raise_index_error(self):
+        from unittest.mock import AsyncMock, patch
+        from astrbot_host.core_reply_voice import _synthesize_chunks
+
+        policy = VoiceReplyPolicy(generation_mode="model_tag", trigger_mode="always", segment_mode="whole")
+        report: dict = {}
+        with patch(
+            "astrbot_host.core_reply_voice._render_chunk_with_retry",
+            new=AsyncMock(return_value=([], "zh")),
+        ):
+            records, lang = await _synthesize_chunks(
+                NS(),
+                None,
+                ["第一句", "第二句"],
+                policy,
+                kind="private",
+                singing=False,
+                renderer=AsyncMock(),
+                segment_index=0,
+                segment_count=1,
+                whole=True,
+                report=report,
+            )
+        self.assertEqual(records, [])
+        self.assertEqual(lang, "zh")

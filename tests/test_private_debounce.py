@@ -316,6 +316,21 @@ class PrivateDebounceStateTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(last.pending.attachments, [image])
 
 
+    async def test_attachment_cap_flushes_the_window_and_later_text_starts_fresh(self):
+        manager = self.make_manager()
+        owner, quoted, overflow, later = object(), object(), object(), object()
+        first = manager.reserve("target", owner, "你看这个")
+        joined = manager.reserve("target", quoted, "", attachments=(SimpleNamespace(type="Reply"),))
+        waiter = asyncio.create_task(manager.wait_for_quiet(joined, quoted))
+        await asyncio.sleep(0)
+
+        self.assertIsNone(manager.reserve("target", overflow, "", attachments=(SimpleNamespace(type="Reply"),)))
+        self.assertTrue(first.pending.force_ready)
+        self.assertIsNone(manager.reserve("target", later, "补一句"))
+        self.assertEqual(await asyncio.wait_for(waiter, 0.2), "ready")
+        merged = await manager.finish(joined, quoted)
+        self.assertEqual([item[1] for item in merged], ["你看这个", ""])
+
 class PrivateDeliveryDedupTests(unittest.TestCase):
     def test_same_key_is_duplicate_within_the_window_and_expires(self):
         now = [0.0]

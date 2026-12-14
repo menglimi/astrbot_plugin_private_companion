@@ -200,10 +200,13 @@ class PrivateDebounce:
             self._pending[key] = pending
             return Reservation(pending, ticket)
 
+        if pending.force_ready:
+            return None
         if attachments:
             combined_types = [getattr(part.type, "value", part.type)
                               for part in (*pending.attachments, *attachments)]
             if combined_types.count("Image") > MAX_INPUT_IMAGES or combined_types.count("Reply") > 1:
+                self.flush(key)
                 return None
         if pending.attachments and pending.state == "active" and pending.owner is not event:
             self._transfer_attachment_files(pending.attachments, pending.owner, event)
@@ -547,9 +550,9 @@ class PrivateDebounce:
             return True
 
     def flush(self, key):
-        """End a collecting window at the next event-loop turn without dropping it."""
+        """End a collecting or active window at the next event-loop turn without dropping it."""
         pending = self._pending.get(key)
-        if pending is None or pending.state != "active":
+        if pending is None or pending.state not in {"active", "collecting"}:
             return False
         pending.force_ready = True
         pending.wake.set()
