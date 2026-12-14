@@ -738,7 +738,8 @@ async def send_managed_core_stream(event, generator):
                 if not isinstance(chunk, MessageChain):
                     continue
                 if buffered is None:
-                    buffered = chunk.derive(list(chunk.chain))
+                    derive = getattr(chunk, "derive", None)
+                    buffered = derive(list(chunk.chain)) if callable(derive) else MessageChain(chain=list(chunk.chain))
                 else:
                     buffered.chain.extend(chunk.chain)
             if buffered is None or not buffered.chain:
