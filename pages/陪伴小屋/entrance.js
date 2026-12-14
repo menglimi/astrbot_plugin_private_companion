@@ -12,15 +12,15 @@ window.CompanionEntrance = (() => {
     || ["low", "off"].includes(document.documentElement?.dataset?.motion);
 
   /* UI 由实际落位事件启动；留一小段呼吸，再按视觉层级依次浮现。 */
-  const UI_REVEAL = {pause: 90, duration: 620, stagger: 240};
+  const UI_REVEAL = {pause: 40, duration: 380, stagger: 150};
   /* 中央近景同步写入。prime 留出启动幕消退的时间，首帧近景可见后再拉远。 */
   const TIMING = {
-    prime: 220,
-    pullBack: 1600,
+    prime: 180,
+    pullBack: 1350,
     settle: UI_REVEAL.pause + UI_REVEAL.duration + UI_REVEAL.stagger + 60,
   };
-  const BUILD_DURATION = 2600;
-  const TOTAL = Object.values(TIMING).reduce((sum, value) => sum + value, 0);
+  const BUILD_DURATION = 1350;
+  const TOTAL = TIMING.prime + Math.max(TIMING.pullBack, BUILD_DURATION) + TIMING.settle;
   /* 保留体素包默认 focus 的时长，供诊断和兼容调用参考。 */
   const FLIGHT = 1450;
   /* 预计 UI 起点供调试读取；呈现由 settle 事件启动，不依赖绝对时间。 */
@@ -46,9 +46,8 @@ window.CompanionEntrance = (() => {
     });
   }
 
-  /* 把首屏闸门交给浏览器先画一帧，再开始拉远。
-     若在 resolve ready 的同一个任务里调用 overview，首个可见帧仍可能已经
-     进入拉远段；等待一个 rAF 能确保用户先看到稳定的中央近景。 */
+  /* 控制器已经为本轮场景变更登记了绘制回调。排在它之后放行首屏，
+     让启动幕淡出时，画布里已经有第一帧。 */
   function frameOrSkip(signal) {
     if (signal.skipped) return Promise.resolve();
     return new Promise(resolve => {
@@ -306,12 +305,14 @@ window.CompanionEntrance = (() => {
        全屏那一拍也一并跳过——否则减弱动效的用户会看到一次满屏闪现。 */
     if (!controller || options.reducedMotion || REDUCED()) {
       log.push("degrade", {reason: !controller ? "no-controller" : "reduced-motion"});
-      finishStage();
-      markReady();
-      return {skipped: true, skip: () => {}, ready: Promise.resolve(false), done: Promise.resolve(true), log};
+      const done = (controller ? frameOrSkip(signal) : Promise.resolve()).then(() => {
+        finishStage();
+        return true;
+      });
+      return {skipped: true, skip: () => {}, ready: done.then(() => false), done, log};
     }
 
-    const tiers = tiersFor(controller);
+    const tiers = buildFromBottom ? null : tiersFor(controller);
     log.push("start", {
       furniture: tiers ? Object.keys(tiers.full.items || {}).length : 0,
       thresholds: tiers ? [tiers.low.length, tiers.mid.length, tiers.high.length] : null,
@@ -395,7 +396,7 @@ window.CompanionEntrance = (() => {
       }
       sampler = requestAnimationFrame(sample);
     };
-    sampler = requestAnimationFrame(sample);
+    if (log.enabled) sampler = requestAnimationFrame(sample);
 
     /* 显形的家具集合。用 Set 累加而不是按批次取切片：
        跳过或异常时都能一眼看出「此刻该看见几件」，重建布局也用同一份真值。 */
@@ -418,7 +419,7 @@ window.CompanionEntrance = (() => {
         /* 0 是中央近景和建造起点，1 是默认全景和完整小屋。 */
         refreshGeometry(raw);
         const progress = pullCurve(raw);
-        if (buildFromBottom) controller.setConstructionProgress?.(progress);
+        if (buildFromBottom) controller.setConstructionProgress?.(raw * raw * (3 - 2 * raw));
         controller.setEntranceProgress?.(progress);
         if (stage && geometry) applyGeometry(stage, geometry, progress);
         /* 落点记一次就够，不然 90 帧会淹掉遥测。 */
@@ -498,8 +499,8 @@ window.CompanionEntrance = (() => {
           if (controller.setEntranceProgress) controller.setEntranceProgress(0);
           else controller.focus?.("overview");
         }
-        markReady();
         await frameOrSkip(signal);
+        markReady();
         await waitOrSkip(TIMING.prime, signal);
         if (signal.skipped) return;
 
@@ -530,7 +531,7 @@ window.CompanionEntrance = (() => {
         log.push("phase", {name: "settle"});
         if (live()) {
           if (tiers && !buildFromBottom) controller.setLayout(tiers.full);
-          if (options.light) controller.setLight?.(options.light);
+          // 入场期间可能已按角色所在时区更新光照，收尾时沿用最新时段。
           await waitOrSkip(TIMING.settle, signal);
         }
       } catch (error) {
@@ -560,7 +561,7 @@ window.CompanionEntrance = (() => {
         document.removeEventListener("pointerdown", onPointer);
         dom.layer?.remove();
         /* 收尾时补最后一次采样，把最终位姿记下来。 */
-        const final = controller.getState?.();
+        const final = log.enabled && !signal.skipped ? controller.getState?.() : null;
         if (final?.camera) {
           log.push("final", {
             pos: final.camera.position.map(value => Math.round(value * 100) / 100),

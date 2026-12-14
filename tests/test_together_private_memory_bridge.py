@@ -7,6 +7,7 @@ from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import patch
 
+from astrbot_host.integration_registry import UnifiedCompanionExtensionAPI
 from astrbot_host.mobile_together import MobileTogetherBridge
 from astrbot_host.native_extensions.together.activity_methods import TogetherActivityMethods
 from astrbot_host.native_extensions.together.media_methods import TogetherMediaMethods
@@ -167,6 +168,107 @@ class TogetherPrivateMemoryBridgeTests(MultiFixture, unittest.IsolatedAsyncioTes
 
     def _install_memory_companion(self, bridge):
         sys.modules[MEMORY_OWNER_MODULE_NAMES[0]] = FakeModule(bridge)
+
+    def test_room_import_keeps_source_only_on_user_history(self):
+        label = "【一起房间 · 正在和主要用户一起看《某部作品》】\n"
+        for role in ("user", "assistant"):
+            item = {"role": role, "content": [{"text": label + "接着看吧。"}]}
+            expected = label + "接着看吧。" if role == "user" else "接着看吧。"
+            self.assertEqual(self.runtime._unpack_conversation_message(item), (role, expected))
+
+    def _register_room_tool(self, handler):
+        self.room.mode = "work"
+        self.runtime.enable_memory_context = False
+        api = UnifiedCompanionExtensionAPI(self.controller, claim=True)
+        api.register_extension(
+            "room.demo", capabilities=["together.tools"],
+            together_tools=[{
+                "name": "demo", "description": "查询任务",
+                "parameters": {
+                    "type": "object", "properties": {"task": {"type": "string"}},
+                    "required": ["task"], "additionalProperties": False,
+                },
+                "handler": handler,
+            }],
+        )
+        return api
+
+    def _grant_room_tool(self, api, *, window=None):
+        api.grant_extension_accounts(
+            "room.demo", [self.context.scope.native_scope_id],
+            authorized_roles=[self.context.role_binding.role.subject_id],
+            authorized_windows=[window or self.context.key], capabilities=["together.tools"],
+            replace=True, host_grant_authority=self.controller._cep_v2_grant_authority,
+        )
+
+    async def test_cep_room_tool_scope_guest_revoke_and_non_user_turns(self):
+        seen = []
+        executed = []
+
+        async def handler(**kwargs):
+            executed.append(kwargs)
+            return "已完成"
+
+        api = self._register_room_tool(handler)
+        authority = self.controller._cep_v2_grant_authority
+
+        async def chat(*, func_tool=None, **kwargs):
+            seen.append([t.name for t in func_tool.tools] if func_tool else [])
+            if func_tool:
+                api.revoke_extension_accounts("room.demo", host_grant_authority=authority)
+                return _FakeToolResponse(tool_names=["room_tool_demo"], tool_args=[{"task": "a"}], tool_ids=["A"])
+            return _FakeToolResponse("普通回复")
+
+        self.runtime._room_chat_provider = lambda _: NS(text_chat=chat)
+        generate = self.runtime._generate_model_text
+        await generate(self.room, "未授权")
+        self._grant_room_tool(api, window="another")
+        await generate(self.room, "其它窗口")
+        self._grant_room_tool(api)
+        await generate(self.room, "进度", work_progress=True)
+        await generate(self.room, "已离开的访客", guest_input=True)
+        self.room.members["guest"] = RoomMember("guest", "guest")
+        await generate(self.room, "访客在场")
+        self.room.members.pop("guest")
+        self.room.mode = "call"
+        await generate(self.room, "主动", call_proactive=True)
+        api.set_extension_enabled("room.demo", False, host_grant_authority=authority)
+        await generate(self.room, "禁用")
+        api.set_extension_enabled("room.demo", True, host_grant_authority=authority)
+        self.assertFalse(any(seen))
+        await generate(self.room, "调用前撤权")
+        self.assertEqual(seen[-1], ["room_tool_demo"])
+        self.assertEqual(executed, [])
+
+    async def test_room_tool_checks_arguments_and_never_replays_after_lost_answer(self):
+        executed = []
+        steps = []
+
+        async def handler(**kwargs):
+            executed.append(kwargs)
+            return {"status": "已完成"}
+
+        api = self._register_room_tool(handler)
+        self._grant_room_tool(api)
+
+        async def chat(*, func_tool=None, tool_calls_result=None, **kwargs):
+            steps.append(func_tool)
+            if not tool_calls_result:
+                return _FakeToolResponse(
+                    tool_names=["room_tool_demo"] * 6,
+                    tool_args=[[], {"task": 1}, {"task": "a"}, {"task": "b"}, '{"task":"a"}', {"task": "c"}],
+                    tool_ids=["bad", "invalid", "A", "A", "B", ""],
+                )
+            raise RuntimeError("lost reply")
+
+        self.runtime._room_chat_provider = lambda _: NS(text_chat=chat)
+        reply = await self.runtime._generate_model_text(self.room, "查询任务")
+        self.assertIn("核对实际状态", reply)
+        self.assertEqual(len(steps), 2)
+        self.assertEqual(executed, [{
+            "arguments": {"task": "a"}, "user_id": self.context.scope.native_scope_id,
+            "role_id": self.context.role_binding.role.subject_id, "window_id": self.context.key, "call_id": "A",
+        }])
 
     def test_canonical_private_session_id(self):
         self.assertEqual(canonical_private_session_id("onebot_qq", "123456"), "onebot_qq:FriendMessage:123456")

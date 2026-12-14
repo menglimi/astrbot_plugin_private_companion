@@ -106,7 +106,7 @@ window.CompanionAppearancePage = (() => {
   function blank() {
     return { ready: false, theme: "courtyard", density: "standard", radius: "standard",
              typeScale: "m", motion: "full", followLight: false, largeText: false,
-             liteRoom3D: false, simplePrivate: false, railHidden: [], railOrder: {},
+             liteRoom3D: false, simplePrivate: false, simplePrivateShowGroup: false, railHidden: [], railOrder: {},
              systemReduced: false, memoryCompanionHintDismissed: false, notice: "" };
   }
 
@@ -122,6 +122,7 @@ window.CompanionAppearancePage = (() => {
       motion: current.motion || next.motion });
     if (api && typeof api.followLight === "function") next.followLight = !!api.followLight();
     next.simplePrivate = api?.viewMode?.() === "simple_private";
+    next.simplePrivateShowGroup = api?.simplePrivateShowGroup?.() === true;
     next.largeText = !!window.CompanionDisplayPreferences?.largeText?.();
     next.liteRoom3D = !!(
       typeof window.CompanionDisplayPreferences?.liteRoom3D === "function"
@@ -217,14 +218,27 @@ window.CompanionAppearancePage = (() => {
           aria-checked="${state.simplePrivate}" data-ap-simple-private aria-label="精简私聊视图"></button>
       </div>
       <div class="ap-switch-row">
+        <span><b>精简视图保留群聊总开关</b><small>开启精简私聊视图时，仍在左侧保留「决策（含群聊自主参与总开关）」与「群聊」入口。</small></span>
+        <button type="button" class="ap-switch${state.simplePrivateShowGroup ? " on" : ""}" role="switch"
+          aria-checked="${state.simplePrivateShowGroup}" data-ap-simple-private-group aria-label="精简视图保留群聊总开关"></button>
+      </div>
+      <div class="ap-switch-row">
         <span><b>放大辅助文字</b><small>放大说明与详情文字。</small></span>
         <button type="button" class="ap-switch${state.largeText ? " on" : ""}" role="switch"
           aria-checked="${state.largeText}" data-ap-large aria-label="放大辅助文字"></button>
       </div>
       <div class="ap-switch-row">
+        <span><b>小屋角色动画</b><small>角色功能尚处于探索阶段，目前效果不佳。</small></span>
+        <button type="button" class="button small" data-room-animation>角色工作台</button>
+      </div>
+      <div class="ap-switch-row">
         <span><b>关闭 3D 小屋场景渲染（仅保留轻量文字入口）</b><small>仅在当前浏览器关闭首页 3D 画布，全部设置页与管理接口照常可用，随时可恢复、无需重载插件。</small></span>
         <button type="button" class="ap-switch${state.liteRoom3D ? " on" : ""}" role="switch"
           aria-checked="${state.liteRoom3D}" data-ap-lite-3d aria-label="关闭 3D 小屋场景渲染（仅保留轻量文字入口）"></button>
+      </div>
+      <div class="ap-switch-row">
+        <span><b>可选模块</b><small>下载、更新或移除角色动画工作台和 MiSans 字体。</small></span>
+        <button type="button" class="button small" data-ap-modules>管理模块</button>
       </div>
       <div class="ap-switch-row static">
         <span><b>尊重系统减少动态效果</b><small>与动效设置取更严格的一项。</small></span>
@@ -694,12 +708,22 @@ window.CompanionAppearancePage = (() => {
       syncViewMode();
       return;
     }
+    const privateGroup = target.closest("[data-ap-simple-private-group]");
+    if (privateGroup) {
+      product()?.setSimplePrivateShowGroup?.(!state.simplePrivateShowGroup);
+      syncViewMode();
+      return;
+    }
     if (target.closest("[data-ap-large]")) {
       /* 外壳持有该偏好，页面只同步它的值与开关状态。 */
       toggleLargeText();
       if (!window.CompanionDisplayPreferences?.setLargeText) state.largeText = !state.largeText;
       setSwitch(target.closest("[data-ap-large]"), state.largeText);
       refreshSummary();
+      return;
+    }
+    if (target.closest("[data-ap-modules]")) {
+      window.CompanionOptionalModules.open();
       return;
     }
     const lite3dSwitch = target.closest("[data-ap-lite-3d]");
@@ -789,8 +813,11 @@ window.CompanionAppearancePage = (() => {
   function syncViewMode() {
     if (!state || !root) return;
     state.simplePrivate = product()?.viewMode?.() === "simple_private";
+    state.simplePrivateShowGroup = product()?.simplePrivateShowGroup?.() === true;
     const node = root.querySelector("[data-ap-simple-private]");
     if (node) setSwitch(node, state.simplePrivate);
+    const groupNode = root.querySelector("[data-ap-simple-private-group]");
+    if (groupNode) setSwitch(groupNode, state.simplePrivateShowGroup);
   }
 
   function mount(node) {
@@ -865,6 +892,14 @@ window.CompanionAppearancePage = (() => {
       location: { next: "manage", tab: "appearance", root: "#appearanceWorkspace", selector: "[data-ap-simple-private]" },
     },
     {
+      group: "appearance.surface", groupTitle: "外观与设置 · 可读性",
+      section: "readability", sectionTitle: "精简视图保留群聊总开关",
+      field: "appearance_simple_private_group", label: "精简视图保留群聊总开关",
+      help: "开启精简私聊视图时，仍在左侧保留「决策（含群聊自主参与总开关）」与「群聊」入口。",
+      aliases: ["精简视图保留群聊", "保留群聊总开关", "群聊总开关", "simplePrivateShowGroup"],
+      location: { next: "manage", tab: "appearance", root: "#appearanceWorkspace", selector: "[data-ap-simple-private-group]" },
+    },
+    {
       group: "appearance.surface",
       groupTitle: "外观与设置 · 可读性",
       section: "readability",
@@ -909,6 +944,28 @@ window.CompanionAppearancePage = (() => {
       help: "控制是否在记忆与管理面板中展示记忆搭档扩展的引导提示条。",
       aliases: ["记忆搭档提醒", "我会牢牢记住你", "提示与引导", "memoryCompanion"],
       location: { next: "manage", tab: "appearance", root: "#appearanceWorkspace", selector: '[data-ap-hint="memoryCompanion"]' },
+    },
+    {
+      group: "appearance.surface",
+      groupTitle: "外观与设置 · 提示与引导",
+      section: "hints",
+      sectionTitle: "新手交互导览",
+      field: "appearance_onboarding_tour",
+      label: "重新观看新手交互导览",
+      help: "30 秒交互式高光引导，快速熟悉陪伴小屋、全局搜索与三层配置范围。",
+      aliases: ["新手导览", "新手引导", "交互导览", "重看导览", "onboarding"],
+      location: { next: "manage", tab: "appearance", root: "#appearanceWorkspace", selector: "[data-ap-start-tour], .ap-guidance-panel" },
+    },
+    {
+      group: "appearance.surface",
+      groupTitle: "外观与设置 · 左栏导航",
+      section: "rail",
+      sectionTitle: "自定义左侧导航栏",
+      field: "appearance_rail_layout",
+      label: "自定义左侧导航栏（隐藏条目与调整顺序）",
+      help: "按账号自定义左侧导航栏的显示/隐藏与分组排序；被隐藏的页面仍可通过全局搜索直达。",
+      aliases: ["左栏导航", "自定义导航栏", "隐藏导航项", "调整导航顺序", "railHidden", "railOrder"],
+      location: { next: "manage", tab: "appearance", root: "#appearanceWorkspace", selector: ".ap-rail-panel, [data-ap-rail-reset]" },
     },
   ]);
 

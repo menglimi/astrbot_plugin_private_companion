@@ -46,6 +46,45 @@ class FakeEvent:
 
 
 class CoreReplyVoiceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_segmented_whole_voice_only_waits_before_sending_and_falls_back(self):
+        for native in (True, False):
+            for succeeds in (True, False):
+                with self.subTest(native=native, succeeds=succeeds):
+                    event = FakeEvent()
+                    parts = [Plain("第一段。"), Plain("第二段。")]
+                    if native:
+                        event.get_result = lambda: NS(chain=parts, result_content_type=NS(name="LLM_RESULT"))
+                    prepared = {
+                        "context": object(), "channel": "private", "event_id": "whole-only",
+                        "voice_reply_policy": VoiceReplyPolicy(segment_mode="whole", delivery_mode="voice_only"),
+                        "segmentation_settings": {**asdict(SegmentationPolicy(min_segment_chars=1)), "part_gap_ms": 0},
+                    }
+                    calls = []
+
+                    async def render(_, text, **kwargs):
+                        calls.append((text, len(event.sent)))
+                        if succeeds:
+                            return {"type": "record", "data": {"file": "base64://YQ=="}}
+
+                    prepare_core_reply_event(event, prepared, authorize=_allow,
+                                             prepare_send=_production_prepare_send(event, render))
+                    prepare_core_reply_segmentation(event)
+                    activate_core_reply_delivery_guard(event)
+                    if native:
+                        for part in parts:
+                            await event.send(MessageChain(chain=[part]))
+                    else:
+                        await event.send(MessageChain(chain=[Plain("第一段。第二段。"), Image(file="x")]))
+                    core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+                    self.assertTrue(calls, core.get("_voice_reply_diagnostics"))
+                    self.assertEqual(calls[0][1], 0)
+                    self.assertIn("第二段", calls[0][0])
+                    components = [item for message in event.sent for item in message.chain]
+                    self.assertEqual(sum(isinstance(item, Record) for item in components), int(succeeds))
+                    self.assertEqual(sum(isinstance(item, Image) for item in components), int(not native))
+                    texts = [item.text for item in components if isinstance(item, Plain)]
+                    self.assertEqual(texts, [] if succeeds else ["第一段。", "第二段。"])
+
     async def test_reply_chain_keeps_code_examples_across_adjacent_components(self):
         event = FakeEvent()
         prepared = {"voice_reply_policy": VoiceReplyPolicy(trigger_mode="adaptive"),

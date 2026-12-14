@@ -239,7 +239,14 @@ def observe_round(event, state, request, response):
         getattr(runner, "tool_schema_mode", None) == "deferred_tool_search"
         or getattr(runner, "_deferred_tool_session", None) is not None
     )
-    effective_declared = declared | DEFERRED_TOOL_META_NAMES if deferred_active else declared
+    effective_declared = declared | DEFERRED_TOOL_META_NAMES if deferred_active else set(declared)
+    getter = getattr(event, "get_extra", None) if event is not None else None
+    if callable(getter):
+        from .core_reply import CORE_REPLY_CONTEXT_EXTRA
+        core_state = getter(CORE_REPLY_CONTEXT_EXTRA)
+        reg = core_state.get("_deferred_tool_registry") if isinstance(core_state, Mapping) else None
+        if reg is not None and isinstance(getattr(reg, "deferred_by_name", None), Mapping):
+            effective_declared = effective_declared | set(reg.deferred_by_name.keys())
     unknown = list(dict.fromkeys(name for name in names if name not in effective_declared))
     if not unknown:
         return None

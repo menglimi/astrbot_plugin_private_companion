@@ -13,6 +13,7 @@ from companion_v2.storage.core_reply_telemetry_schema import (
     TABLE as CORE_OBS_TABLE,
     ensure_core_reply_telemetry_schema,
 )
+from companion_v2.storage.hot_indexes import ensure_archive_and_native_indexes
 from companion_v2.storage.read_cache import CONFIGURATION_STORE_TABLES, cached_dual_read
 from companion_v2.storage.runtime import StorageRuntime
 from companion_v2.storage.telemetry_archive import (
@@ -209,6 +210,96 @@ class SqliteCacheAndArchiveRetentionTests(unittest.TestCase):
                     runtime.read_one(f"SELECT COUNT(*) AS n FROM {CORE_OBS_TABLE}", ())["n"],
                     4,
                 )
+            finally:
+                runtime.close()
+
+    def test_covering_and_expression_hot_indexes_eliminate_table_scans(self):
+        with TemporaryDirectory(prefix="pc-perf-hot-idx-") as tmp:
+            runtime = StorageRuntime.open(data_root=Path(tmp) / "v2", installation_id="inst-idx")
+            try:
+                ensure_core_reply_telemetry_schema(runtime)
+                with runtime.transaction() as conn:
+                    conn.execute(
+                        """CREATE TABLE IF NOT EXISTS conversation_batches (
+                            batch_id TEXT PRIMARY KEY,
+                            context_json TEXT NOT NULL,
+                            created_at TEXT NOT NULL
+                        )"""
+                    )
+                    conn.execute(
+                        """CREATE TABLE IF NOT EXISTS execution_tasks (
+                            task_id TEXT PRIMARY KEY,
+                            kind TEXT NOT NULL,
+                            origin_key TEXT NOT NULL
+                        )"""
+                    )
+                    conn.execute(
+                        """CREATE TABLE IF NOT EXISTS source_dependencies (
+                            dependent_id TEXT NOT NULL,
+                            dependent_lineage TEXT NOT NULL,
+                            dependent_revision INTEGER NOT NULL,
+                            input_id TEXT NOT NULL,
+                            input_lineage TEXT NOT NULL,
+                            input_revision INTEGER NOT NULL
+                        )"""
+                    )
+                    conn.execute(
+                        """CREATE TABLE IF NOT EXISTS role_journals (
+                            journal_id TEXT PRIMARY KEY,
+                            owner_key TEXT NOT NULL,
+                            state TEXT NOT NULL,
+                            updated_at TEXT NOT NULL,
+                            local_date TEXT NOT NULL,
+                            kind TEXT NOT NULL
+                        )"""
+                    )
+                    ensure_archive_and_native_indexes(conn)
+
+                    plan_batches = " ".join(
+                        str(r["detail"])
+                        for r in conn.execute(
+                            """EXPLAIN QUERY PLAN
+                               SELECT batch_id FROM conversation_batches
+                               WHERE json_extract(context_json, '$.role_binding.scope.kind') = 'private'
+                                 AND json_extract(context_json, '$.role_binding.role.subject_id') = 'r1'
+                                 AND json_extract(context_json, '$.role_binding.scope.bot_id') = 'b1'
+                                 AND json_extract(context_json, '$.role_binding.scope.installation_id') = 'i1'
+                               ORDER BY created_at DESC LIMIT 10"""
+                        ).fetchall()
+                    )
+                    self.assertIn("idx_conv_batches_private_role_created", plan_batches)
+
+                    plan_tasks = " ".join(
+                        str(r["detail"])
+                        for r in conn.execute(
+                            """EXPLAIN QUERY PLAN
+                               SELECT task_id FROM execution_tasks
+                               WHERE kind = 'reply' AND origin_key = 'k1'"""
+                        ).fetchall()
+                    )
+                    self.assertIn("USING COVERING INDEX idx_execution_tasks_kind_origin_task", plan_tasks)
+
+                    plan_dep = " ".join(
+                        str(r["detail"])
+                        for r in conn.execute(
+                            """EXPLAIN QUERY PLAN
+                               SELECT input_id, input_lineage, input_revision
+                               FROM source_dependencies
+                               WHERE dependent_id = 's1' AND dependent_lineage = 'l1' AND dependent_revision = 1"""
+                        ).fetchall()
+                    )
+                    self.assertIn("USING COVERING INDEX idx_source_dependencies_dependent_covering", plan_dep)
+
+                    plan_journals = " ".join(
+                        str(r["detail"])
+                        for r in conn.execute(
+                            """EXPLAIN QUERY PLAN
+                               SELECT local_date, kind FROM role_journals
+                               WHERE owner_key = 'o1' AND state = 'active'
+                               ORDER BY updated_at DESC LIMIT 10"""
+                        ).fetchall()
+                    )
+                    self.assertIn("USING COVERING INDEX idx_role_journals_owner_active_updated", plan_journals)
             finally:
                 runtime.close()
 

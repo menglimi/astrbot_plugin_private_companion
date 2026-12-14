@@ -964,6 +964,25 @@ class ProviderRouteTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(bad_res["status"], "error", bad_mode)
             self.assertEqual(bad_res["data"]["code"], "model_defaults_invalid")
 
+        # 后台思考模型输出上限覆盖：默认 None（自动沿用提供商上限），支持正整数与 0/空串恢复自动。
+        self.assertIsNone(defaults["background_thinking_max_output_tokens"])
+        for raw_cap, expected_cap in ((4096, 4096), ("8192", 8192), (0, None), ("0", None), ("", None), (None, None)):
+            cap_res = await self.call(PREFIX + "/defaults", payload=json.dumps(
+                {"provider_id": "native-model", "fallback_provider_id": "",
+                 "background_thinking_max_output_tokens": raw_cap}).encode("utf-8"))
+            self.assertEqual(cap_res["status"], "ok", (raw_cap, cap_res))
+            self.assertEqual(cap_res["data"]["global_defaults"]["background_thinking_max_output_tokens"], expected_cap)
+            self.assertEqual(
+                saved_configs[-1]["model"]["background_thinking_max_output_tokens"],
+                0 if expected_cap is None else expected_cap,
+            )
+        for bad_cap in (-1, 100, 2_000_000, True, "abc", 4096.5):
+            bad_res = await self.call(PREFIX + "/defaults", payload=json.dumps(
+                {"provider_id": "native-model", "fallback_provider_id": "",
+                 "background_thinking_max_output_tokens": bad_cap}).encode("utf-8"))
+            self.assertEqual(bad_res["status"], "error", bad_cap)
+            self.assertEqual(bad_res["data"]["code"], "model_defaults_invalid")
+
 
 class MultiCoreReplyConfigurationTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
     call = ProviderRouteTests.call

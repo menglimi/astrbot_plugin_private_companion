@@ -42,6 +42,8 @@ _MAX_REPORTED_ITEMS = 8
 _BRACKET_HEADER_RE = re.compile(r"^【([^】]{1,24})】")
 _XML_OPEN_TAG_RE = re.compile(r"^<([A-Za-z][A-Za-z0-9_.:-]{0,47})(?:\s[^>]*)?>")
 _SAFE_TOOL_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.:-]{0,127}$")
+_SAFE_KV_PREFIX_RE = re.compile(r"^([A-Za-z][A-Za-z0-9_.-]{1,31})\s*[:=]")
+_ISO_TS_LIKE_RE = re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}")
 
 # Strictly allowlisted structural section titles produced by Companion V2 / AstrBot.
 # Any non-allowlisted heading (for example user-authored persona headers) is folded
@@ -118,6 +120,7 @@ class DriftObservation:
     tools_drifted: bool = False
     changed_blocks: tuple[str, ...] = ()
     first_diff_line: int | None = None
+    diff_attribution: str = ""
     added_tools: tuple[str, ...] = ()
     removed_tools: tuple[str, ...] = ()
     modified_tools: tuple[str, ...] = ()
@@ -243,6 +246,36 @@ def fingerprint_tools(toolset: Any) -> tuple[str, tuple[tuple[str, str], ...]]:
     if not fingerprints:
         return "empty", ()
     return hasher.hexdigest(), tuple(fingerprints)
+
+
+def _classify_diff_line_attribution(prompt_text: str, diff_line: int | None) -> str:
+    """Return a privacy-safe structural attribution tag for the first differing line.
+
+    Never returns raw user prose, custom headers, secrets, or timestamps; emits
+    only allowlisted XML/section tags, safe ASCII key names, timestamp shape
+    markers, or character length metadata so KV drift is immediately actionable.
+    """
+    if diff_line is None or diff_line < 1:
+        return ""
+    lines = prompt_text.splitlines()
+    if diff_line > len(lines):
+        return f"line_removed(total={len(lines)})"
+    line = lines[diff_line - 1].strip()
+    if not line:
+        return "blank_line"
+    header = _classify_header_line(line)
+    if header is not None:
+        return f"header:{header}"
+    tags: list[str] = []
+    kv_match = _SAFE_KV_PREFIX_RE.match(line)
+    if kv_match is not None:
+        tags.append(f"kv:{kv_match.group(1)}")
+    else:
+        tags.append("text_line")
+    if _ISO_TS_LIKE_RE.search(line):
+        tags.append("iso_ts")
+    tags.append(f"len={len(line)}")
+    return "|".join(tags)
 
 
 def _classify_header_line(stripped: str) -> str | None:
@@ -437,21 +470,13 @@ _STATIC_REVISION_KEYS = (
     "group_tool_profile",
     "private_tool_profile",
     "private_tool_groups",
-    "static_contract_features",
-    "configured_voice_reply_policy",
-    "configured_voice_singsing_enabled",
-    "configured_voice_provider_instruction",
-    "voice_rules_instruction",
-    "perception_options",
-    "perception_style",
-    "perception_policy",
 )
-_STABLE_PRESENTATION_KEYS = (
-    "style_prompt",
-    "prompt_style_mode",
-    "enable_humanized_expression",
-    "humanized_expression_prompt",
-)
+# Runtime presentation/feature flags (style_prompt, voice/perception/reaction
+# toggles, static_contract_features) are intentionally EXCLUDED from
+# ``expected_revision_signature``: any mid-day flip in those flags mutates the
+# rendered KV-Cache prefix on the same persona & calendar day and MUST be
+# reported as real drift instead of silently masked as ``rollover_revision``.
+_STABLE_PRESENTATION_KEYS = ()
 
 
 def extract_expected_revision_signature(
@@ -460,12 +485,12 @@ def extract_expected_revision_signature(
     *,
     state: Mapping[str, Any] | None = None,
 ) -> str:
-    """Compute a read-only revision signature from persona & static window config metadata.
+    """Compute a read-only revision signature strictly from persona & static profile identity.
 
-    Deliberately excludes rendered V2 prompt sections (such as
-    ``stable_prompt_instruction``) so an accidental dynamic timestamp injected
-    into a V2 prompt block is caught as drift rather than disguised as a config
-    upgrade.
+    Deliberately excludes rendered V2 prompt sections AND mutable runtime
+    presentation/feature/reaction toggles so an accidental mid-day system_prompt
+    or tool-manifest mutation is caught as real drift rather than silently
+    masked as ``rollover_revision``.
     """
     if not isinstance(prepared, Mapping):
         return "default"
@@ -511,22 +536,6 @@ def extract_expected_revision_signature(
             hasher.update(key.encode("ascii"))
             hasher.update(b":")
             _feed_hash_value(hasher, val)
-            any_part = True
-
-    presentation = prepared.get("presentation_settings")
-    if isinstance(presentation, Mapping):
-        for key in _STABLE_PRESENTATION_KEYS:
-            if key in presentation:
-                hasher.update(b"ps.")
-                hasher.update(key.encode("ascii"))
-                hasher.update(b":")
-                _feed_hash_value(hasher, presentation[key])
-                any_part = True
-
-    if isinstance(state, Mapping):
-        reaction_state = state.get("_reaction_reply")
-        if isinstance(reaction_state, Mapping) and "capable" in reaction_state:
-            hasher.update(b"rc:1;" if reaction_state.get("capable") else b"rc:0;")
             any_part = True
 
     return hasher.hexdigest() if any_part else "default"
@@ -587,10 +596,53 @@ class KVPrefixDriftGuard:
         self._logger = guard_logger or logger
         self._lock = threading.Lock()
         self._entries: OrderedDict[tuple[str, str], _WindowPrefixState] = OrderedDict()
+        self._counts: dict[str, int] = {
+            "baseline": 0,
+            "stable": 0,
+            "rollover_day": 0,
+            "rollover_revision": 0,
+            "drift": 0,
+            "drift_suppressed": 0,
+            "same_day_revision_rollovers": 0,
+            "revision_rollovers_with_prefix_change": 0,
+        }
 
     def clear(self) -> None:
         with self._lock:
             self._entries.clear()
+            for key in self._counts:
+                self._counts[key] = 0
+
+    def stats(self) -> dict[str, int]:
+        """Return an atomic snapshot of observation & rollover counters."""
+        with self._lock:
+            return dict(self._counts)
+
+    def forget_window(
+        self,
+        window_key: str,
+        *,
+        scope_kind: str | None = None,
+    ) -> int:
+        """Evict cached prefix baseline(s) for *window_key* (e.g. after ``/reset``)."""
+        normalized = window_key.strip() if isinstance(window_key, str) else ""
+        if not normalized:
+            return 0
+        normalized_scope = (
+            scope_kind.strip()
+            if isinstance(scope_kind, str) and scope_kind.strip()
+            else None
+        )
+        removed = 0
+        with self._lock:
+            if normalized_scope is not None:
+                if self._entries.pop((normalized, normalized_scope), None) is not None:
+                    removed = 1
+            else:
+                for entry_key in [key for key in self._entries if key[0] == normalized]:
+                    self._entries.pop(entry_key, None)
+                    removed += 1
+        return removed
 
     def window_count(self) -> int:
         with self._lock:
@@ -622,6 +674,7 @@ class KVPrefixDriftGuard:
                 and prev.tools_hash == tools_hash
             ):
                 self._entries.move_to_end(key)
+                self._counts["stable"] += 1
                 return DriftObservation(
                     status="stable",
                     window_key=window_key,
@@ -642,6 +695,24 @@ class KVPrefixDriftGuard:
                 if prev is None
                 else ("rollover_day" if prev.calendar_day != calendar_day else "rollover_revision")
             )
+            system_drifted = False
+            tools_drifted = False
+            changed_blocks: tuple[str, ...] = ()
+            diff_line: int | None = None
+            added_tools: tuple[str, ...] = ()
+            removed_tools: tuple[str, ...] = ()
+            modified_tools: tuple[str, ...] = ()
+            tools_reordered = False
+            if status == "rollover_revision" and prev is not None:
+                system_drifted = system_hash != prev.system_hash
+                tools_drifted = tools_hash != prev.tools_hash
+                if system_drifted:
+                    changed_blocks = _diff_blocks(prev.block_hashes, block_hashes)
+                    diff_line = _first_diff_line(prev.line_hashes, line_hashes)
+                if tools_drifted:
+                    added_tools, removed_tools, modified_tools, tools_reordered = _diff_tools(
+                        prev.tool_fingerprints, tool_fps,
+                    )
             fresh = _WindowPrefixState(
                 calendar_day=calendar_day,
                 expected_revision_signature=expected_revision_signature,
@@ -657,6 +728,26 @@ class KVPrefixDriftGuard:
                 self._entries.move_to_end(key)
                 while len(self._entries) > self._max_windows:
                     self._entries.popitem(last=False)
+                self._counts[status] += 1
+                if status == "rollover_revision":
+                    self._counts["same_day_revision_rollovers"] += 1
+                    if system_drifted or tools_drifted:
+                        self._counts["revision_rollovers_with_prefix_change"] += 1
+            if status == "rollover_revision" and (system_drifted or tools_drifted):
+                self._logger.info(
+                    "[CompanionV2] KV-Cache 前缀同日版本切换 window=%s scope=%s day=%s rev=%s->%s "
+                    "system_drifted=%s tools_drifted=%s changed_blocks=[%s] added_tools=[%s] removed_tools=[%s]",
+                    _safe_window_label(window_key),
+                    scope_kind,
+                    calendar_day,
+                    prev.expected_revision_signature[:12] if prev is not None else "-",
+                    expected_revision_signature[:12],
+                    system_drifted,
+                    tools_drifted,
+                    ",".join(changed_blocks) if changed_blocks else "-",
+                    ",".join(added_tools) if added_tools else "-",
+                    ",".join(removed_tools) if removed_tools else "-",
+                )
             return DriftObservation(
                 status=status,
                 window_key=window_key,
@@ -665,6 +756,15 @@ class KVPrefixDriftGuard:
                 expected_revision_signature=expected_revision_signature,
                 system_hash=system_hash,
                 tools_hash=tools_hash,
+                system_drifted=system_drifted,
+                tools_drifted=tools_drifted,
+                changed_blocks=changed_blocks,
+                first_diff_line=diff_line,
+                added_tools=added_tools,
+                removed_tools=removed_tools,
+                modified_tools=modified_tools,
+                tools_reordered=tools_reordered,
+                alert_emitted=False,
             )
 
         # Unexpected same-day, same-revision prefix drift!
@@ -672,6 +772,11 @@ class KVPrefixDriftGuard:
         tools_drifted = tools_hash != prev.tools_hash
         changed_blocks = _diff_blocks(prev.block_hashes, block_hashes) if system_drifted else ()
         diff_line = _first_diff_line(prev.line_hashes, line_hashes) if system_drifted else None
+        diff_attribution = (
+            _classify_diff_line_attribution(prompt_text, diff_line)
+            if system_drifted
+            else ""
+        )
         added_tools, removed_tools, modified_tools, tools_reordered = (
             _diff_tools(prev.tool_fingerprints, tool_fps) if tools_drifted else ((), (), (), False)
         )
@@ -733,6 +838,7 @@ class KVPrefixDriftGuard:
             self._entries.move_to_end(key)
             while len(self._entries) > self._max_windows:
                 self._entries.popitem(last=False)
+            self._counts["drift" if alert_emitted else "drift_suppressed"] += 1
 
         if alert_emitted:
             details: list[str] = []
@@ -742,7 +848,8 @@ class KVPrefixDriftGuard:
                     f"system_hash={prev_sys_hash}->{system_hash} "
                     f"changed_blocks=[{blocks_text}] "
                     f"first_diff_line={diff_line if diff_line is not None else '-'} "
-                    f"lines={prev_line_count}->{len(line_hashes)} "
+                    + (f"diff_attr={diff_attribution} " if diff_attribution else "")
+                    + f"lines={prev_line_count}->{len(line_hashes)} "
                     f"chars={prev_chars}->{system_chars}"
                 )
             if tools_drifted:
@@ -779,6 +886,7 @@ class KVPrefixDriftGuard:
             tools_drifted=tools_drifted,
             changed_blocks=changed_blocks,
             first_diff_line=diff_line,
+            diff_attribution=diff_attribution,
             added_tools=added_tools,
             removed_tools=removed_tools,
             modified_tools=modified_tools,
@@ -832,6 +940,47 @@ def observe_core_request_kv_prefix_drift(
         return obs
     except Exception:
         return None
+
+
+def forget_core_request_kv_prefix_window(
+    guard: KVPrefixDriftGuard | None,
+    *,
+    target: Any = None,
+    event: Any = None,
+) -> int:
+    """Clear cached KV-prefix baseline(s) for a window after an explicit context reset."""
+    if guard is None:
+        return 0
+    try:
+        candidates: list[str] = []
+        if isinstance(target, str) and target.strip():
+            candidates.append(target.strip())
+        elif target is not None:
+            for attr in ("target_id", "profile_id"):
+                val = getattr(target, attr, None)
+                if isinstance(val, str) and val.strip():
+                    candidates.append(val.strip())
+        if event is not None:
+            getter = getattr(event, "get_extra", None)
+            state = getter(CORE_REPLY_CONTEXT_EXTRA) if callable(getter) else None
+            if isinstance(state, Mapping):
+                last_window = state.get("_kv_prefix_last_window")
+                if isinstance(last_window, str) and last_window.strip():
+                    candidates.append(last_window.strip())
+                prepared = state.get("prepared")
+                if isinstance(prepared, Mapping):
+                    win_key, _ = _resolve_window_identity(event, prepared)
+                    if win_key:
+                        candidates.append(win_key)
+            umo = getattr(event, "unified_msg_origin", None)
+            if isinstance(umo, str) and umo.strip():
+                candidates.append(umo.strip())
+        removed = 0
+        for window_key in dict.fromkeys(candidates):
+            removed += guard.forget_window(window_key)
+        return removed
+    except Exception:
+        return 0
 
 
 def verify_agent_begin_system_prefix_invariant(

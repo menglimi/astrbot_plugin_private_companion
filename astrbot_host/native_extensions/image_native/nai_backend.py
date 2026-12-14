@@ -21,6 +21,26 @@ _NAI_SECRET_RE = re.compile(
 )
 _NAI_NOTE_PREFIXES = ("🚫", "❌", "⏱", "📭", "🖼", "💥", "🔥", "⚠️", "❓", "NAI ", "提示词为空", "图片已生成但保存失败")
 _MAYBE_BILLED_MARKERS = ("可能计费", "可能已计费", "可能已扣费")
+_UPSTREAM_POLICY_REASONS = frozenset({
+    "http_402",
+    "policy_blocked",
+    "quota_exceeded",
+    "insufficient_balance",
+    "anlas_disabled",
+    "billing_restricted",
+})
+_UPSTREAM_POLICY_MARKERS = (
+    "anlas",
+    "禁止消耗",
+    "收费参考图",
+    "余额不足",
+    "点数不足",
+    "额度不足",
+    "insufficient balance",
+    "payment required",
+    "quota exceeded",
+    "insufficient credit",
+)
 _SUBJECT_MODES = frozenset(("character", "scene_only", "edit_preserve"))
 
 
@@ -339,16 +359,27 @@ class NAIImageBackend:
             return "backend_rate_limited", 429, detail, True, True
 
         # Definitive pre-billing rejections: empty prompt, missing reference,
-        # unsupported reference/director mode, or confirmed HTTP 400/422 refusal.
-        if (
-            raw_reason == "no_reference_image"
+        # unsupported reference/director mode, upstream billing/policy blocks,
+        # or confirmed HTTP 400/402/422 refusal.
+        is_policy_reason = (
+            status == 402
+            or raw_reason in _UPSTREAM_POLICY_REASONS
+            or raw_reason.startswith("http_402")
+        )
+        is_confirmed_rejection = (
+            is_policy_reason
+            or raw_reason == "no_reference_image"
             or raw_reason.startswith(("reference_model_unsupported", "director_ref_rejected", "http_400", "http_422"))
             or "提示词为空，未发起生图" in raw_note
             or "需要输入一张源图片" in raw_note
             or "精准参考（director）被上游拒绝" in raw_note
             or ("参考" in raw_note and "不支持" in raw_note and raw_note.startswith("🚫"))
             or (status in (400, 422) and (raw_note.startswith("🚫") or explicit_status in (400, 422)))
-        ):
+        )
+        if is_confirmed_rejection:
+            folded = f"{raw_reason} {raw_note}".casefold()
+            if is_policy_reason or any(marker in folded for marker in _UPSTREAM_POLICY_MARKERS):
+                return "nai_upstream_policy_blocked", status or 400, detail, True, False
             return "nai_request_rejected", status or 400, detail, True, False
 
         # Confirmed transient upstream errors (HTTP 502/503/504, gateway/network

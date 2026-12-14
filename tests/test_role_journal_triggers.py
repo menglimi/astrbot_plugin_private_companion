@@ -4,6 +4,7 @@ import asyncio
 from dataclasses import replace
 from datetime import timedelta
 import json
+import sqlite3
 import unittest
 from unittest.mock import patch
 
@@ -230,6 +231,30 @@ class JournalTriggerTests(JournalTriggerFixture, unittest.IsolatedAsyncioTestCas
         self.assertEqual(retry.failure.code, "journal_trigger_unresolved")
         self.assertEqual(len(self.called), 1)
 
+    async def test_manual_retry_recovers_prior_host_before_any_child_and_fences_duplicate(self):
+        await self.setup_triggers()
+        admitted = self.app.journal_triggers._admit(self.task_context, self.target(), "原角色人格", None, None)
+        self.clock.advance(timedelta(minutes=10))
+        self.assertEqual((await self.daily(regenerate=True)).unwrap().state, "accepted")
+        await self.reopen()
+        self.assertEqual((await self.daily()).unwrap().state, "accepted")
+        first, second = await asyncio.gather(self.daily(regenerate=True), self.daily(regenerate=True))
+        self.assertEqual(first.unwrap().operation_id, admitted.operation.operation_id)
+        self.assertEqual(first.unwrap().state, "written")
+        self.assertTrue(second.unwrap().replayed)
+        self.assertEqual(len(self.called), 1)
+
+    async def test_storage_error_while_collecting_leaves_a_retryable_receipt(self):
+        await self.setup_triggers()
+        with patch.object(self.app.journal_material_collector, "for_day", side_effect=sqlite3.IntegrityError()):
+            with self.assertLogs("companion_v2.role_work.journal.triggers", level="ERROR"):
+                result = (await self.daily(regenerate=True)).unwrap()
+        self.assertTrue(result.retryable)
+        self.assertEqual(result.failure_code, "journal_storage_conflict")
+        self.assertEqual((await self.daily(retry_of=result.operation_id, retry_id="again")).unwrap().state,
+                         "written")
+        self.assertEqual(len(self.called), 1)
+
     async def test_sleep_completion_uses_completion_local_date_and_never_creates_activities(self):
         await self.setup_triggers()
         result = (await self.app.journal_triggers.sleep_completed(self.task_context, self.trigger,
@@ -246,6 +271,32 @@ class JournalTriggerTests(JournalTriggerFixture, unittest.IsolatedAsyncioTestCas
             role_instruction="原角色人格")
         self.assertEqual(invalid.failure.code, "journal_sleep_time_invalid")
         self.assertEqual(len(self.called), 1)
+
+    async def test_missing_original_retry_is_limited_to_same_empty_day(self):
+        await self.setup_triggers()
+        from companion_v2.execution.models import digest
+        missing = "journal-trigger-" + digest([self.target().key, None])
+        wrong = await self.daily(local_date="2026-09-20", retry_of=missing, retry_id="stale")
+        self.assertEqual(wrong.failure.code, "operation_not_found")
+        written = (await self.daily(retry_of=missing, retry_id="manual", regenerate=True)).unwrap()
+        self.assertEqual(written.state, "written")
+        wrong = await self.daily(local_date="2026-09-20", retry_of=written.operation_id, retry_id="other")
+        self.assertEqual(wrong.failure.details["field"], "kind_or_date")
+        self.assertEqual(len(self.called), 1)
+
+    async def test_manual_regeneration_replaces_only_the_deleted_revision(self):
+        await self.setup_triggers()
+        first = (await self.daily()).unwrap()
+        self.assertEqual(first.state, "written")
+        journal = self.app.role_journal
+        journal.delete(self.target(), expected_revision=1, operation_id="remove-first")
+        await self.daily()
+        self.assertEqual(journal.head(self.target().key).state.value, "deleted")
+        result = (await self.daily(regenerate=True)).unwrap()
+        self.assertEqual(result.state, "written")
+        self.assertNotEqual(result.operation_id, first.operation_id)
+        self.assertEqual(journal.head(self.target().key).revision, 3)
+        self.assertEqual(len(self.called), 2)
 
     async def test_existing_and_deleted_dates_are_skipped_before_collection(self):
         await self.setup_triggers()
@@ -298,7 +349,9 @@ class JournalTriggerTests(JournalTriggerFixture, unittest.IsolatedAsyncioTestCas
         await self.setup_triggers()
         original = self.trigger
         self.trigger = replace(original, principal=self.standard.principal)
-        self.assertEqual((await self.daily()).failure.code, "journal_context_mismatch")
+        failure = (await self.daily()).failure
+        self.assertEqual(failure.code, "journal_context_mismatch")
+        self.assertEqual(failure.details["field"], "principal")
         self.trigger = replace(original, input_hash="wrong")
         self.assertEqual((await self.daily()).failure.code, "journal_source_changed")
         self.trigger = original

@@ -7,14 +7,17 @@ are never resumed implicitly, even when no child task was created before a crash
 import asyncio
 from dataclasses import dataclass, replace
 import json
+import logging
+import sqlite3
 from zoneinfo import ZoneInfo
 
 from companion_v2.execution.models import TaskError, TERMINAL, digest, require
 from companion_v2.foundation.outcome import Outcome
 from companion_v2.foundation.refs import OperationRef, RoleOwnerRef, VersionRef, normalize_utc
+from companion_v2.storage.codec import decode_timestamp, encode_timestamp
 from companion_v2.storage.models import OperationState
 
-from .materials import JournalMaterial, MaterialKind, source_origin
+from .materials import JournalMaterial, MAX_JOURNAL_MATERIALS, MaterialKind, source_origin
 from .models import JournalContext, JournalKey, JournalKind, JournalState
 
 
@@ -39,6 +42,10 @@ class _ChildStatus:
     reason: str
 
 
+def _context_mismatch(field):
+    return TaskError("journal_context_mismatch", "journal context mismatch: " + field, details={"field": field})
+
+
 class JournalTriggers:
     OWNER = "role.journal.trigger"
 
@@ -61,10 +68,14 @@ class JournalTriggers:
             raise TaskError("task_runner_closed", "journal triggers are closed")
         self.require_running()
         require(self.tasks.authorize_context(context, action="role.journal.write", observed_at=self.tasks.now()))
-        if (event.scope != context.scope or event.principal != context.actor.principal
-                or event.received_at > self.tasks.now()
-                or (event.runtime_scope is not None and event.runtime_scope.persona != context.role_binding)):
-            raise TaskError("journal_context_mismatch", "trigger must retain its authenticated private route and time")
+        if event.scope != context.scope:
+            raise _context_mismatch("scope")
+        if event.principal != context.actor.principal:
+            raise _context_mismatch("principal")
+        if event.received_at > self.tasks.now():
+            raise _context_mismatch("received_at")
+        if event.runtime_scope is not None and event.runtime_scope.persona != context.role_binding:
+            raise _context_mismatch("runtime_scope")
         if not isinstance(role_instruction, str) or not role_instruction.strip() or len(role_instruction) > 65536:
             raise ValueError("journal trigger requires the original persona instruction")
         record = require(self.journal.sources.read(event.source, resolved=context.actor,
@@ -75,16 +86,16 @@ class JournalTriggers:
             raise TaskError("journal_source_changed", "trigger no longer matches its authenticated source")
 
     async def daily(self, context, event, *, local_date, timezone, role_instruction,
-                    material_ids=None, retry_of=None, retry_id=None):
+                    material_ids=None, retry_of=None, retry_id=None, regenerate=False):
         target = self.target(context, JournalKind.DIARY, local_date, timezone)
         today = JournalKey.at(target.key.owner, JournalKind.DIARY, self.tasks.now(), timezone=timezone).local_date
         if local_date > today:
             return Outcome.failed("journal_trigger_in_future", "daily writing cannot run for a future date")
         return await self._trigger(context, event, target, role_instruction, material_ids=material_ids,
-                                   retry_of=retry_of, retry_id=retry_id)
+                                   retry_of=retry_of, retry_id=retry_id, regenerate=regenerate)
 
     async def sleep_completed(self, context, event, *, started_at, completed_at, timezone, role_instruction,
-                              material_ids=None, retry_of=None, retry_id=None):
+                              material_ids=None, retry_of=None, retry_id=None, activity_ref=None, regenerate=False):
         """A trusted life executor reports sleep; clock time or chat text never infers it."""
         start = normalize_utc(started_at, field="sleep started at")
         end = normalize_utc(completed_at, field="sleep completed at")
@@ -98,9 +109,9 @@ class JournalTriggers:
         local_end = end.astimezone(local_zone).strftime("%H:%M")
         sleep = JournalMaterial("sleep-" + event.scoped_key, MaterialKind.ACTION,
             f"刚睡醒（约 {local_start} 到 {local_end} 睡了一觉），意识还留着刚醒来的余温，脑海里或许浮着几片没散尽的梦境光影与体感。",
-            source_origin(event.source), target.key.local_date, event.source)
+            source_origin(event.source), target.key.local_date, event.source, activity=activity_ref)
         return await self._trigger(context, event, target, role_instruction, material_ids=material_ids,
-                                   extra=(sleep,), retry_of=retry_of, retry_id=retry_id)
+                                   extra=(sleep,), retry_of=retry_of, retry_id=retry_id, regenerate=regenerate)
 
     @staticmethod
     def _task_id(context, operation_id, phase):
@@ -112,7 +123,7 @@ class JournalTriggers:
             task_id = self._task_id(context, operation_id, phase)
             row = self.runtime.read_one("SELECT * FROM execution_tasks WHERE task_id = ?", (task_id,))
             if row is not None and row["origin_key"] != context.key:
-                raise TaskError("journal_context_mismatch", "trigger task belongs to another authority")
+                raise _context_mismatch("task_origin")
             data = json.loads(row["record_json"]) if row is not None else None
             # Trusted accounting must settle even when the actor was revoked during generation.
             tasks.append(_ChildStatus(task_id, row["state"], data["effect"], data["reason"]) if data else None)
@@ -169,28 +180,45 @@ class JournalTriggers:
         require(self.tasks.authorize_context(context, action="role.journal.write", observed_at=self.tasks.now()))
         operation = require(self.journal.operations.get(operation_id))
         expected = self.target(context, target.key.kind, target.key.local_date, target.timezone)
-        if (expected != target or operation.operation.owner != self.OWNER
-                or operation.operation.scope != context.scope
-                or operation.operation.version.lineage_id != digest(target.key)
-                or operation.operation.idempotency_key != operation_id + ":" + context.key):
-            raise TaskError("journal_context_mismatch", "trigger receipt belongs to another role or scope")
+        if expected != target or operation.operation.owner != self.OWNER:
+            raise _context_mismatch("target")
+        if operation.operation.scope != context.scope:
+            raise _context_mismatch("scope")
+        if operation.operation.idempotency_key != operation_id + ":" + context.key:
+            raise _context_mismatch("task_origin")
+        if operation.operation.version.lineage_id != digest(target.key):
+            raise _context_mismatch("kind_or_date")
         return self._receipt(context, operation, replayed=True)
 
-    def _admit(self, context, target, role_instruction, retry_of, retry_id):
+    def _admit(self, context, target, role_instruction, retry_of, retry_id, *, restore_revision=0):
         if (retry_of is None) != (retry_id is None):
             raise ValueError("explicit retry needs both its original operation and a new request ID")
         parameters = digest([context.key, target, role_instruction])
         if retry_of is not None:
             if not isinstance(retry_id, str) or not retry_id.strip() or len(retry_id) > 256:
                 raise ValueError("retry requires a stable bounded request ID")
-            original = require(self.journal.operations.get(retry_of))
-            self.inspect(context, target, retry_of)
+            previous = self.journal.operations.get(retry_of)
             original_tasks = self._tasks_for(context, retry_of) + self._selection_batches(context, retry_of)
-            if (original.state is not OperationState.COMPLETED or self._unresolved(original_tasks)
+            if previous.is_success:
+                self.inspect(context, target, retry_of)
+                settled = previous.unwrap().state is OperationState.COMPLETED
+            else:
+                # A stale page can retain the original ID after a manual cleanup.
+                # Only recreate this exact first attempt when no child remains.
+                first_id = "journal-trigger-" + digest([target.key, None])
+                if (previous.failure.code != "operation_not_found" or retry_of != first_id
+                        or any(original_tasks)):
+                    require(previous)
+                retry_of = retry_id = None
+                settled = True
+            if (not settled or self._unresolved(original_tasks)
                     or (original_tasks[1] is not None and original_tasks[1].state == "succeeded")):
                 raise TaskError("journal_trigger_unresolved", "only a settled unsuccessful trigger permits an explicit retry")
         # One first attempt per role/kind/date, across schedules and private windows.
-        identifier = "journal-trigger-" + digest([target.key, retry_of])
+        identity = [target.key, retry_of]
+        if restore_revision:
+            identity.extend(("restore", restore_revision))
+        identifier = "journal-trigger-" + digest(identity)
         operation = OperationRef(identifier, self.OWNER, target.scope, VersionRef(digest(target.key), 1),
                                  identifier + ":" + context.key)
         parameter_hash = digest([parameters, retry_id])
@@ -198,7 +226,10 @@ class JournalTriggers:
             existing = self.runtime.read_one("SELECT 1 FROM operations WHERE operation_id = ?", (identifier,))
             if not existing:
                 head = self.journal.head(target.key)
-                if head.state is not JournalState.ABSENT:
+                if restore_revision:
+                    if head.state is not JournalState.DELETED or head.revision != restore_revision:
+                        raise TaskError("journal_revision_conflict", "deleted journal changed")
+                elif head.state is not JournalState.ABSENT:
                     return JournalTriggerReceipt(None, head.state.value)
             return require(self.journal.operations.reserve(operation, parameter_hash=parameter_hash,
                                                            observed_at=self.tasks.now()))
@@ -211,20 +242,58 @@ class JournalTriggers:
             expected_state=OperationState.ACCEPTED,
             next_state=OperationState.UNKNOWN if unknown else OperationState.COMPLETED, observed_at=self.tasks.now()))
 
-    async def _trigger(self, context, event, target, role_instruction, *, material_ids, extra=(), retry_of, retry_id):
+    def _recover_manual_admission(self, context, target, operation, restore_revision):
+        """Reclaim a prior host's abandoned admission only before any writing work."""
+        identifier = operation.operation.operation_id
+        with self.runtime.transaction() as connection:
+            generation = require(self.tasks.check_generation())
+            supervisor = connection.execute(
+                "SELECT started_at FROM task_supervisor WHERE singleton = 1 AND generation = ?", (generation,)
+            ).fetchone()
+            current = require(self.journal.operations.get(identifier))
+            if (current.state is not OperationState.ACCEPTED or supervisor is None
+                    or current.updated_at >= decode_timestamp(supervisor["started_at"])):
+                return current
+            head = self.journal.head(target.key)
+            if restore_revision:
+                if head.state is not JournalState.DELETED or head.revision != restore_revision:
+                    raise TaskError("journal_revision_conflict", "deleted journal changed")
+            elif head.state is not JournalState.ABSENT:
+                return current
+            children = self._tasks_for(context, identifier) + self._selection_batches(context, identifier)
+            if self._unresolved(children):
+                return current
+            if any(children):
+                # A terminal child has a durable receipt. Preserve it for explicit retry.
+                return replace(self._settle(context, current), replayed=True)
+            now = self.tasks.now()
+            connection.execute("UPDATE operations SET updated_at = ? WHERE operation_id = ?",
+                               (encode_timestamp(now), identifier))
+            return replace(current, replayed=False, updated_at=now)
+
+    async def _trigger(self, context, event, target, role_instruction, *, material_ids, extra=(), retry_of, retry_id, regenerate=False):
         operation = None
         invocation = asyncio.current_task()
         try:
             self.authorize(context, event, role_instruction=role_instruction)
-            operation = self._admit(context, target, role_instruction, retry_of, retry_id)
+            restore_revision = 0
+            if regenerate:
+                head = self.journal.head(target.key)
+                if head.state is JournalState.DELETED:
+                    restore_revision = head.revision
+            operation = self._admit(context, target, role_instruction, retry_of, retry_id,
+                                    restore_revision=restore_revision)
             if isinstance(operation, JournalTriggerReceipt):
                 return Outcome.success(operation)
+            if regenerate and operation.replayed and operation.state is OperationState.ACCEPTED:
+                operation = self._recover_manual_admission(context, target, operation, restore_revision)
             if operation.replayed:
                 return Outcome.success(self._receipt(context, operation, replayed=True))
             self._invocations.add(invocation)
             candidates = self.collector.for_day(context, target)
-            if extra:
-                candidates = replace(candidates, materials=candidates.materials + extra)
+            if extra or restore_revision:
+                candidates = replace(candidates, materials=candidates.materials + extra,
+                                     restore_revision=restore_revision)
             identifier = operation.operation.operation_id
             if candidates.requires_selection and material_ids is None:
                 selected = require(await self.writer.select(context, event, candidates,
@@ -232,6 +301,10 @@ class JournalTriggers:
                 if selected.run.task.state != "succeeded" or selected.material_ids is None:
                     return Outcome.success(self._receipt(context, self._settle(context, operation)))
                 material_ids = selected.material_ids
+                # The sleep receipt is evidence for this particular dream even when
+                # the model prefers other material from the same day.
+                if extra and extra[0].activity and extra[0].material_id not in material_ids:
+                    material_ids = (extra[0].material_id, *material_ids[:MAX_JOURNAL_MATERIALS - 1])
             # Selection changes neither content nor references; the writer reads the original candidates.
             require(await self.writer.write_collected(context, event, candidates, role_instruction=role_instruction,
                                                       material_ids=material_ids, request_id=identifier + ":write"))
@@ -243,13 +316,19 @@ class JournalTriggers:
                 except TaskError:
                     pass  # A replaced host cannot mutate the new host's ledger.
             raise
-        except (TaskError, ValueError) as error:
-            code = error.code if isinstance(error, TaskError) else "journal_trigger_input_invalid"
+        except (TaskError, ValueError, sqlite3.IntegrityError) as error:
+            if isinstance(error, sqlite3.IntegrityError):
+                logging.getLogger(__name__).exception("Journal trigger failed its storage integrity check")
+                code = "journal_storage_conflict"
+            else:
+                code = error.code if isinstance(error, TaskError) else "journal_trigger_input_invalid"
             if operation is not None and not isinstance(operation, JournalTriggerReceipt) and not operation.replayed:
                 try:
                     return Outcome.success(self._receipt(context, self._settle(context, operation), failure_code=code))
                 except TaskError:
                     pass
+            if isinstance(error, TaskError) and code == "journal_context_mismatch":
+                return Outcome.failed(code, str(error), details=error.details)
             return Outcome.failed(code, "journal trigger did not complete; inspect its original receipt")
         finally:
             self._invocations.discard(invocation)

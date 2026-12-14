@@ -1235,10 +1235,12 @@ window.CompanionWorkbench = (() => {
       }
       const rows = item.rows || 3;
       const autogrow = container?.presentation === "journal" ? ` data-wb-autogrow="area"` : "";
-      const textarea = `<textarea data-wb-field="${e(item.name)}"${autogrow} rows="${rows}"${dis}>${e(value)}</textarea>`;
-      if (item.maximumChars == null) return textarea;
+      const placeholder = item.placeholder ? ` placeholder="${e(item.placeholder)}"` : "";
+      const textarea = `<textarea data-wb-field="${e(item.name)}"${autogrow}${placeholder} rows="${rows}"${dis}>${e(value)}</textarea>`;
+      const counterLimit = item.maximumChars ?? item.softMaxChars;
+      if (counterLimit == null) return textarea;
       const count = Array.from(String(value ?? "")).length;
-      return `<div class="wb-textarea-wrap">${textarea}<span class="wb-text-length${count > item.maximumChars ? " is-over-limit" : ""}" data-wb-counter="${e(item.name)}">${count} / ${e(item.maximumChars)} 字</span></div>`;
+      return `<div class="wb-textarea-wrap">${textarea}<span class="wb-text-length${count > counterLimit ? " is-over-limit" : ""}" data-wb-counter="${e(item.name)}">${count} / ${e(counterLimit)} 字</span></div>`;
     }
     const formatBoundDisplay = bound => {
       if (typeof bound !== "number" || !Number.isFinite(bound)) return String(bound ?? "");
@@ -1427,6 +1429,8 @@ window.CompanionWorkbench = (() => {
     const writeLayer = item.writeLayer || container.writeLayer;
     const windowOverridden = provenance.explicit === true && provenance.layer === "window"
       && writeLayer === "window" && container.layers.length > 1;
+    const layerOverridden = provenance.explicit === true && provenance.layer === writeLayer
+      && container.layers.length > 1;
     const layerEditable = !item.editable.length || item.editable.includes(writeLayer);
     const pausedMeta = resolvePausedMeta(item, state.draft);
     const locked = state.locked() || !layerEditable || Boolean(pausedMeta);
@@ -1440,7 +1444,7 @@ window.CompanionWorkbench = (() => {
         + ` title="清除本会话覆盖，立即恢复跟随角色默认">${icon("undo-2")}恢复跟随角色</button>`
       : windowOverridden && !locked && container.resettable
         ? `<button type="button" class="wb-reset" data-wb-reset="${e(name)}">${icon("undo-2")}恢复跟随角色</button>`
-        : inherited && !locked
+        : layerOverridden && !locked && container.resettable
           ? `<button type="button" class="wb-reset" data-wb-reset="${e(name)}">${icon("undo-2")}恢复继承</button>` : "";
     const dirty = state.base && value !== state.base[name] ? " is-dirty" : "";
     const inheritClass = inherited ? " is-inherited" : "";
@@ -1460,28 +1464,30 @@ window.CompanionWorkbench = (() => {
     };
     const pausedNoteMarkup = pausedMeta?.note
       ? `<p class="wb-paused-note" data-wb-paused-note="${e(name)}">${e(pausedMeta.note)}</p>` : "";
+    const fieldErr = typeof state.fieldErrors?.[name] === "string" ? state.fieldErrors[name] : "";
+    const invalidClass = fieldErr ? " is-invalid" : "";
     if (container.presentation === "policy") {
       const overridden = provenance.explicit === true && provenance.layer === writeLayer
         && container.layers.length > 1;
       const pendingReset = Array.isArray(state.resetFields) && state.resetFields.includes(name);
-      const policyReset = !locked && (overridden || pendingReset)
+      const policyReset = !locked && container.resettable && (overridden || pendingReset)
         ? `<button type="button" class="wb-reset wb-policy-reset${pendingReset ? " is-pending" : ""}" data-wb-reset="${e(name)}">${icon("undo-2")}<span>${pendingReset ? "已标记恢复继承" : "恢复继承"}</span></button>` : "";
-      return `<div class="wb-field${dirty}${inheritClass}${overridden ? " is-overridden" : ""}${pendingReset ? " is-reset-pending" : ""}${layerEditable ? "" : " is-layer-locked"}${pausedClass}" data-wb-row="${e(name)}"${pausedAttr}${visible ? "" : " hidden"}>`
+      return `<div class="wb-field${dirty}${inheritClass}${overridden ? " is-overridden" : ""}${pendingReset ? " is-reset-pending" : ""}${layerEditable ? "" : " is-layer-locked"}${pausedClass}${invalidClass}" data-wb-row="${e(name)}"${pausedAttr}${visible ? "" : " hidden"}>`
         + `<div class="wb-field-main"><div class="wb-field-head"><span class="wb-label">${label}${tierBadge}${provBadge}${pausedBadge}${fieldScopeMarkup(state, name, item, state.status?.provenance, container)}${glossary}</span>${policyReset}</div>`
         + (item.help ? `<p class="wb-help" id="${e(helpId)}" title="${e(item.help)}">${e(item.help)}</p>` : "")
         + `<div class="wb-control">${controlMarkup(item, value, locked, state, container)}</div>`
         + pausedNoteMarkup
         + fieldNoteMarkup(item, value, state)
-        + `<p class="wb-field-error" id="${e(errorId)}" data-wb-field-error></p></div></div>`;
+        + `<p class="wb-field-error" id="${e(errorId)}" data-wb-field-error>${e(fieldErr)}</p></div></div>`;
     }
-    return `<div class="wb-field${dirty}${inheritClass}${overrideClass}${layerEditable ? "" : " is-layer-locked"}${pausedClass}${spanClass}" data-wb-row="${e(name)}"${pausedAttr}${visible ? "" : " hidden"}>`
+    return `<div class="wb-field${dirty}${inheritClass}${overrideClass}${layerEditable ? "" : " is-layer-locked"}${pausedClass}${spanClass}${invalidClass}" data-wb-row="${e(name)}"${pausedAttr}${visible ? "" : " hidden"}>`
       + (container.presentation === "journal" ? "" : railMarkup(state, name, item, state.status?.provenance, container))
       + `<div class="wb-field-main"><span class="wb-label">${label}${tierBadge}${provBadge}${pausedBadge}${fieldScopeMarkup(state, name, item, state.status?.provenance, container)}${glossary}</span>`
       + (item.help && container.presentation !== "journal" ? `<p class="wb-help" id="${e(helpId)}" title="${e(item.help)}">${e(item.help)}</p>` : "")
       + `<div class="wb-control">${controlMarkup(item, value, locked, state, container)}</div>`
       + pausedNoteMarkup
       + fieldNoteMarkup(item, value, state)
-      + `<p class="wb-field-error" id="${e(errorId)}" data-wb-field-error></p></div>`
+      + `<p class="wb-field-error" id="${e(errorId)}" data-wb-field-error>${e(fieldErr)}</p></div>`
       + `<div class="wb-field-side">${reset}</div></div>`;
   }
 
@@ -1724,13 +1730,13 @@ window.CompanionWorkbench = (() => {
      /* 未确认保存已经有一个带操作按钮的待核对块；顶部再画同一句失败提示，
         用户会误以为发生了两次保存问题。真正的原因放进待核对块，保留一个入口。 */
      if (!state.notice || state.pending) return "";
-    const tone = state.bad ? " is-error" : state.ok ? " is-ok" : "";
+    const tone = state.bad ? " is-error" : state.partial ? " is-partial" : state.ok ? " is-ok" : "";
     const extraAction = typeof restrictionAction === "function"
       ? restrictionAction(state.restrictionCode, state)
       : (restrictionAction && (!restrictionAction.code || restrictionAction.code === state.restrictionCode)
         ? restrictionAction : null);
     return `<div class="wb-notice${tone}" role="status" aria-live="polite">`
-      + `${icon(state.bad ? "alert-circle" : state.ok ? "check-circle-2" : "info")}`
+      + `${icon(state.bad ? "alert-circle" : state.partial ? "alert-triangle" : state.ok ? "check-circle-2" : "info")}`
       + `<span>${e(state.notice)}</span>`
       + (state.restrictionCode?.startsWith("configuration_window_selection_")
         ? `<button type="button" class="button small primary" data-wb-action="pick-window">选择窗口</button>` : "")
@@ -1745,7 +1751,7 @@ window.CompanionWorkbench = (() => {
   function create(spec) {
     const {
       group, title, note = "", labels = {}, helps = {}, choices = {}, sections = null,
-      catalogs = {}, fieldNotes = {}, rows = {}, inputs = {}, suggestions = {}, segmentedChoices = [],
+      catalogs = {}, fieldNotes = {}, rows = {}, placeholders = {}, softMaxChars = {}, inputs = {}, suggestions = {}, segmentedChoices = [],
       visibility = {}, pausedWhen = {}, listFields = {}, chipOptions = {}, navigationLimit = 8,
       presentation = "", embedded = false, sectionTabPrefix = "", initialSection = null,
       quotaNoZero = [], quotaUnits = {},
@@ -1767,6 +1773,8 @@ window.CompanionWorkbench = (() => {
       outbound = null,
       /* 旧枚举值在进入表单前归一到当前选项，避免已保存的数据被误判为非法。 */
       normalizeDraft = null,
+      /* 档案等长表单支持后端容错局部保存：合法字段照常落盘，不合法字段标红保留草稿。 */
+      allowPartial = false,
     } = spec;
     const wireName = outbound || (name => name);
     /* 读取快照时先把词条字段收敛成编辑器写出的 JSON 数组串，draft 与 base 都从
@@ -1792,7 +1800,7 @@ window.CompanionWorkbench = (() => {
     const state = {
        status: null, draft: null, base: null, pending: null, pendingReason: "",
       busy: false, loading: false, denied: false, stale: false, conflicts: {},
-      notice: "", bad: false, ok: false, savedState: "", ticket: 0,
+      notice: "", bad: false, ok: false, partial: false, fieldErrors: {}, savedState: "", ticket: 0,
       drawRails: true, container: null, timer: null, restrictionCode: "",
       instanceId: `wb-${++instanceSequence}`, activeGroupId: initialSection, resetFields: [],
       visibleGroupIds: null, navigationLimit, collapsibleOpen: {},
@@ -1917,6 +1925,8 @@ window.CompanionWorkbench = (() => {
         if (typeof catalogs[name] === "function") fields[name].catalog = catalogs[name];
         if (typeof fieldNotes[name] === "function") fields[name].note = fieldNotes[name];
         if (rows[name]) fields[name].rows = rows[name];
+        if (placeholders[name]) fields[name].placeholder = placeholders[name];
+        if (softMaxChars[name] != null) fields[name].softMaxChars = softMaxChars[name];
         /* 控件类型：默认按 kind 决定，`inputs` 覆盖成 time / line。
            time 值仍是字符串（'23:50'），所以 kind 保持 text，只换控件。 */
        if (inputs[name]) fields[name].input = inputs[name];
@@ -2107,6 +2117,31 @@ window.CompanionWorkbench = (() => {
       return `${label}的取值不合法，请核对。`;
     }
 
+    function formatBackendFieldError(item) {
+      if (!item || typeof item !== "object") return "该项取值未通过校验，请核对。";
+      const name = String(item.field || "");
+      const label = state.container?.fields?.[name]?.label || labels[name] || name || "该项";
+      if (item.code === "max_length_exceeded" && item.limit != null) {
+        const actual = item.actual != null ? `（当前 ${item.actual} 字）` : "";
+        return `${label}超过了 ${item.limit} 字上限${actual}，请精简后再保存。`;
+      }
+      if (typeof item.message === "string" && item.message.trim()) {
+        return `${label}：${item.message.trim()}`;
+      }
+      const fieldMeta = state.container?.fields?.[name];
+      if (fieldMeta && state.draft && Object.hasOwn(state.draft, name)) {
+        return explainInvalid(fieldMeta, state.draft[name]);
+      }
+      return `${label}的取值未通过校验，请核对。`;
+    }
+
+    function applyFieldErrorsMap(errorMap, {jumpFirst = true} = {}) {
+      const entries = Object.entries(errorMap || {}).filter(([name]) => Boolean(name));
+      entries.forEach(([name, message], index) => {
+        markInvalid(name, message, {jump: jumpFirst && index === 0});
+      });
+    }
+
     function markInvalid(name, message, {jump = false} = {}) {
       const row = fieldRow(name);
       if (!row) return;
@@ -2128,6 +2163,7 @@ window.CompanionWorkbench = (() => {
     }
 
     function clearInvalid(name) {
+      if (state.fieldErrors && Object.hasOwn(state.fieldErrors, name)) delete state.fieldErrors[name];
       const row = fieldRow(name);
       if (!row || !row.classList.contains("is-invalid")) return;
       row.classList.remove("is-invalid");
@@ -2558,14 +2594,15 @@ window.CompanionWorkbench = (() => {
         if (count) count.textContent = `${words.length} / ${policy.maxItems || 80} 项 · 每行一个，<newline> 表示换行`;
         el.setAttribute("aria-invalid", String(!valid(item, raw)));
       }
-      if (row && item.maximumChars != null) {
+      const counterLimit = item.maximumChars ?? item.softMaxChars;
+      if (row && counterLimit != null) {
         const count = Array.from(String(raw ?? "")).length;
         const counter = row.querySelector("[data-wb-counter]");
         if (counter) {
-          counter.textContent = `${count} / ${item.maximumChars} 字`;
-          counter.classList.toggle("is-over-limit", count > item.maximumChars);
+          counter.textContent = `${count} / ${counterLimit} 字`;
+          counter.classList.toggle("is-over-limit", count > counterLimit);
         }
-        el.setAttribute("aria-invalid", String(count > item.maximumChars));
+        if (item.maximumChars != null) el.setAttribute("aria-invalid", String(count > item.maximumChars));
       }
       const toggle = el.closest(".wb-switch")?.querySelector(".wb-switch-state");
       if (toggle) toggle.textContent = raw ? "已开启" : "已关闭";
@@ -3418,29 +3455,9 @@ window.CompanionWorkbench = (() => {
           invalidDate.querySelector("[data-wb-date-error]")?.focus?.();
           return;
         }
-        const bad = Object.entries(state.draft).find(([name, value]) =>
+        const badEntries = Object.entries(state.draft).filter(([name, value]) =>
           !valid(state.container.fields[name], value));
-        if (bad) {
-          const item = state.container.fields[bad[0]];
-          const message = explainInvalid(item, bad[1]);
-          state.bad = true;
-          /* 提示条画在卡片顶部，而按保存的人通常正停在底部：光写提示等于
-             「点了没反应」。所以重绘之后把第一条不合法的字段标出来、跳过去、
-             把光标放上去——用户下一步就在那一项上，不用自己找。 */
-          state.notice = `${message}改动还在，改好这一项就能保存。`;
-          paint();
-          markInvalid(bad[0], message, {jump: true});
-          return;
-        }
-        /* 组合约束（如「单批取样条数不能小于最低样本数」）不是单字段范围能表达的，
-           由各分区自己声明。返回错误码即拦下，不发请求。 */
-        const combined = audit ? audit({...state.draft}) : null;
-        if (combined) {
-          state.bad = true;
-          state.notice = errors[combined] || "这几项的组合不合法，请调整后再保存。";
-          paint();
-          return;
-        }
+        const badNames = new Set(badEntries.map(([name]) => name));
         const changes = {};
         for (const [name, value] of Object.entries(state.draft)) {
           if (value !== state.base[name]) changes[wireName(name)] = value;
@@ -3449,8 +3466,41 @@ window.CompanionWorkbench = (() => {
            而不是写一份和继承值相同的副本。 */
         const resets = Object.keys(state.draft).filter(name =>
           resets_.includes(name) && state.draft[name] === state.base[name]).map(wireName);
+        const hasValidChanged = allowPartial && (
+          resets.length > 0
+          || Object.keys(state.draft).some(name => state.draft[name] !== state.base[name] && !badNames.has(name))
+        );
+        if (badEntries.length && !hasValidChanged) {
+          const [firstName, firstValue] = badEntries[0];
+          const item = state.container.fields[firstName];
+          const message = explainInvalid(item, firstValue);
+          state.bad = true; state.partial = false;
+          const errorMap = {};
+          for (const [name, value] of badEntries) {
+            errorMap[name] = explainInvalid(state.container.fields[name], value);
+          }
+          state.fieldErrors = errorMap;
+          /* 提示条画在卡片顶部，而按保存的人通常正停在底部：光写提示等于
+             「点了没反应」。所以重绘之后把不合法的字段标出来、跳过去、
+             把光标放上去——用户下一步就在那一项上，不用自己找。 */
+          state.notice = badEntries.length > 1
+            ? `有 ${badEntries.length} 项未通过校验（首项：${message}）。改动已保留，改好标红项就能保存。`
+            : `${message}改动还在，改好这一项就能保存。`;
+          paint();
+          applyFieldErrorsMap(errorMap, {jumpFirst: true});
+          return;
+        }
+        /* 组合约束（如「单批取样条数不能小于最低样本数」）不是单字段范围能表达的，
+           由各分区自己声明。返回错误码即拦下，不发请求。 */
+        const combined = audit ? audit({...state.draft}) : null;
+        if (combined) {
+          state.bad = true; state.partial = false;
+          state.notice = errors[combined] || "这几项的组合不合法，请调整后再保存。";
+          paint();
+          return;
+        }
         if (!Object.keys(changes).length && !resets.length) {
-          state.notice = "设置没有变化。"; state.bad = false; paint(); return;
+          state.notice = "设置没有变化。"; state.bad = false; state.partial = false; paint(); return;
         }
         /* 存进 pending 的是**网线名**：重试要逐字节复用原请求，
            而草稿名与网线名可能不同（见 outbound）。 */
@@ -3460,11 +3510,12 @@ window.CompanionWorkbench = (() => {
           edit_token: state.status.edit_token,
           changes,
           reset_to_inherit: resets,
+          ...(allowPartial ? {allow_partial: true} : {}),
         };
         savePending();
       }
       if (!state.pending) return;
-       state.busy = true; state.bad = false; state.ok = false;
+       state.busy = true; state.bad = false; state.ok = false; state.partial = false;
        if (!retry) state.pendingReason = "";
        state.notice = retry ? "正在核对原保存结果…" : "正在保存…";
       paint();
@@ -3475,6 +3526,7 @@ window.CompanionWorkbench = (() => {
           [writeTokenKey]: request.edit_token,
           changes: request.changes,
           ...(resetKey ? {[resetKey]: request.reset_to_inherit || []} : {}),
+          ...(request.allow_partial ? {allow_partial: true} : {}),
           ...(saveLayer ? {layer: saveLayer} : {}),
         };
         /* /config/configure multiplexes groups and requires `section`; the
@@ -3525,33 +3577,89 @@ window.CompanionWorkbench = (() => {
          *
          * 只有 profile 这两个分区有对应的外部草稿监听者，所以只在这两处派发；
          * 事件名沿用 role-profile-draft 既有的约定，不另造一套词汇。 */
+        const partialSaved = receipt.partial === true
+          || (Array.isArray(receipt.skipped_fields) && receipt.skipped_fields.length > 0);
+        const savedFields = Array.isArray(receipt.saved_fields) ? receipt.saved_fields : [];
+        const skippedFields = Array.isArray(receipt.skipped_fields) ? receipt.skipped_fields : [];
+        const backendFieldErrors = Array.isArray(receipt.field_errors) ? receipt.field_errors : [];
         const updatedEvent = {role_profile: "companion:role-profile-updated",
           relationship_profile: "companion:relationship-profile-updated"}[group];
         if (updatedEvent) document.dispatchEvent(new Event(updatedEvent));
         state.busy = false;
-        /* 服务端只回执、不回带新快照时（配置总线就是这样），本地基线还是
-           保存前的值：底部会继续写「有未保存的改动」，紧接着的补偿读取又会把
-           「已保存」覆盖成「改动已与当前配置一致，无需再次保存」——看起来像
-           根本没保存。回执已经确认写入的正是这些值，先把基线前移，让成功状态
-           立即可见；随后那次读取只负责校准服务端归一化后的值。 */
-        if (!freshValues) state.base = {...state.draft};
-        /* 幂等重放：勾画两遍，视觉上区分「新写入」与「复用旧请求确认」。 */
-        state.savedState = receipt.replayed ? " is-saved is-replayed" : " is-saved";
-        state.ok = true;
-        state.notice = receipt.replayed
-          ? "原保存已确认：这次沿用同一个操作标识，没有重复写入。"
-          : "已保存。按该分区的作用范围生效。";
-        paint();
-        /* 有的分区不回带新快照（记忆分区的保存确认只有操作结果），
-           但写入后 edit_token 已经轮换：不重新读一次，下一次保存会拿着旧令牌
-           去撞版本冲突。这里补一次读取，让令牌与基线跟上。
-           注意要放在 paint() 之后：refresh() 会自己重绘并给出「已读取」提示，
-           先读的话保存成功的动效就看不见了。
-           quiet：这次读取只校准基线，不该把刚给出的「已保存」换成别的提示。 */
-        if (!freshValues) void refresh({quiet: true});
-        setTimeout(() => {
-          if (state.savedState) { state.savedState = ""; paint(); }
-        }, receipt.replayed ? 1800 : 1300);
+        if (partialSaved) {
+          if (typeof receipt.edit_token === "string" && receipt.edit_token.length === 64 && state.status) {
+            state.status = {...state.status, edit_token: receipt.edit_token};
+          }
+          const nextBase = {...(state.base || {})};
+          const skippedSet = new Set(skippedFields);
+          const fieldsToAdvance = savedFields.length
+            ? savedFields
+            : Object.keys(request.changes || {}).filter(name => !skippedSet.has(name));
+          for (const fieldName of fieldsToAdvance) {
+            if (state.draft && Object.hasOwn(state.draft, fieldName)) {
+              nextBase[fieldName] = state.draft[fieldName];
+            }
+          }
+          state.base = nextBase;
+          const errorMap = {};
+          for (const item of backendFieldErrors) {
+            if (item && typeof item.field === "string" && item.field) {
+              errorMap[item.field] = formatBackendFieldError(item);
+            }
+          }
+          for (const skippedName of skippedFields) {
+            if (skippedName && !errorMap[skippedName]) {
+              const fieldMeta = state.container?.fields?.[skippedName];
+              errorMap[skippedName] = fieldMeta && state.draft
+                ? explainInvalid(fieldMeta, state.draft[skippedName])
+                : formatBackendFieldError({field: skippedName});
+            }
+          }
+          state.fieldErrors = errorMap;
+          state.partial = true;
+          state.ok = false;
+          state.bad = false;
+          state.savedState = "";
+          const savedCount = fieldsToAdvance.length;
+          const skippedCount = Object.keys(errorMap).length || skippedFields.length;
+          state.notice = receipt.replayed
+            ? `原局部保存已确认：已保存 ${savedCount} 项有效资料，另有 ${skippedCount} 项需调整（已标红并保留原输入）。`
+            : `已保存 ${savedCount} 项有效资料，另有 ${skippedCount} 项未通过校验（已标红并保留你填写的内容，改好后可再次保存）。`;
+          paint();
+          applyFieldErrorsMap(errorMap, {jumpFirst: true});
+          if (onStatus && state.status) {
+            onStatus({...state.status, settings: {...(state.status.settings || {}), ...nextBase}});
+          }
+        } else {
+          state.partial = false;
+          state.fieldErrors = {};
+          /* 服务端只回执、不回带新快照时（配置总线就是这样），本地基线还是
+             保存前的值：底部会继续写「有未保存的改动」，紧接着的补偿读取又会把
+             「已保存」覆盖成「改动已与当前配置一致，无需再次保存」——看起来像
+             根本没保存。回执已经确认写入的正是这些值，先把基线前移，让成功状态
+             立即可见；随后那次读取只负责校准服务端归一化后的值。 */
+          if (!freshValues) state.base = {...state.draft};
+          if (typeof receipt.edit_token === "string" && receipt.edit_token.length === 64 && state.status) {
+            state.status = {...state.status, edit_token: receipt.edit_token};
+          }
+          /* 幂等重放：勾画两遍，视觉上区分「新写入」与「复用旧请求确认」。 */
+          state.savedState = receipt.replayed ? " is-saved is-replayed" : " is-saved";
+          state.ok = true;
+          state.notice = receipt.replayed
+            ? "原保存已确认：这次沿用同一个操作标识，没有重复写入。"
+            : "已保存。按该分区的作用范围生效。";
+          paint();
+          /* 有的分区不回带新快照（记忆分区的保存确认只有操作结果），
+             但写入后 edit_token 已经轮换：不重新读一次，下一次保存会拿着旧令牌
+             去撞版本冲突。这里补一次读取，让令牌与基线跟上。
+             注意要放在 paint() 之后：refresh() 会自己重绘并给出「已读取」提示，
+             先读的话保存成功的动效就看不见了。
+             quiet：这次读取只校准基线，不该把刚给出的「已保存」换成别的提示。 */
+          if (!freshValues) void refresh({quiet: true});
+          setTimeout(() => {
+            if (state.savedState) { state.savedState = ""; paint(); }
+          }, receipt.replayed ? 1800 : 1300);
+        }
       } catch (problem) {
         state.busy = false;
         state.bad = true;
@@ -3569,9 +3677,22 @@ window.CompanionWorkbench = (() => {
            state.pending = null; state.pendingReason = ""; savePending();
            clearAutoRecovery(request.operation_key);
            state.stale = conflict || fenced;
+           state.partial = false;
+           const backendErrors = Array.isArray(problem?.field_errors)
+             ? problem.field_errors
+             : (Array.isArray(problem?.details?.field_errors) ? problem.details.field_errors : []);
+           const errorMap = {};
+           for (const item of backendErrors) {
+             if (item && typeof item.field === "string" && item.field) {
+               errorMap[item.field] = formatBackendFieldError(item);
+             }
+           }
+           state.fieldErrors = errorMap;
            state.notice = conflict
              ? localized(problem, "配置已经更新。草稿已保留，读取新版本后再核对。")
-             : refusalNotice(problem, problemCode);
+             : Object.keys(errorMap).length
+               ? `有 ${Object.keys(errorMap).length} 项未通过校验（首项：${Object.values(errorMap)[0]}）。改动已保留，修正标红项后可重新保存。`
+               : refusalNotice(problem, problemCode);
         } else {
            state.pendingReason = localized(problem, "连接没有返回保存确认。");
            state.pending.pending_reason = state.pendingReason.slice(0, 512);
@@ -3583,6 +3704,9 @@ window.CompanionWorkbench = (() => {
            state.bad = false;
          }
         paint();
+        if (refused && Object.keys(state.fieldErrors || {}).length) {
+          applyFieldErrorsMap(state.fieldErrors, {jumpFirst: true});
+        }
         if (fenced && refused && dirty()) await refresh({force: true});
       }
     }

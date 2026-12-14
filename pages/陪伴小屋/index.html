@@ -23,7 +23,7 @@
   <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
   <meta http-equiv="Pragma" content="no-cache">
   <meta http-equiv="Expires" content="0">
-  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
   <meta name="theme-color" content="#eef3ec">
   <meta name="color-scheme" content="light">
   <title>我会永远陪着你 · 陪伴小屋</title>
@@ -104,7 +104,7 @@
       var root=document.documentElement;
       var reduceMotion=root.dataset.motion==="low"||root.dataset.motion==="off"
         ||(window.matchMedia&&window.matchMedia("(prefers-reduced-motion: reduce)").matches);
-      if(reduceMotion)return;
+      if(reduceMotion||root.dataset.performanceMode==="lite")return;
       var choices=[
         "assets/room-loading-tea-coffee.webp?v=boot-webp-20261107",
         "assets/room-loading-mug.webp?v=boot-webp-20261107"
@@ -112,65 +112,35 @@
       root.dataset.roomBootGif=choices[Math.floor(Math.random()*choices.length)];
     })();
   </script>
-  <link rel="stylesheet" href="bundle.css?v=adac93096a41bf6b">
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-    <link rel="preload" href="assets/voxel-room.js?v=e3d3a546953a" as="script">
+  <!-- 宿主可改写静态 src。轻量模式仅在启用 3D 或打开布置工具时取用。 -->
+  <template id="roomEngine"><script src="assets/voxel-room.js?v=ea0c18a3a958" data-voxel-engine></script></template>
+  <script>
+    (function(){
+      if(document.documentElement.dataset.performanceMode==="lite"||document.hidden)return;
+      var source=document.getElementById("roomEngine").content.querySelector("script");
+      var preload=document.createElement("link");
+      preload.rel="preload";
+      preload.as="script";
+      preload.href=source.getAttribute("src");
+      document.head.appendChild(preload);
+    })();
+  </script>
+  <link rel="stylesheet" href="bundle.css?v=23c3b4dc88db8f20">
     <script defer src="assets/lucide.min.js"></script>
-    <script defer src="assets/voxel-room.js?v=e3d3a546953a" data-voxel-engine onload="document.documentElement.dataset.roomAsset=''" onerror="document.documentElement.dataset.roomAsset=''"></script>
     <script defer src="theme.js?v=c9edca4a8728"></script>
-    <script defer src="shell.js?v=4f1422d9ea4a"></script>
+    <script defer src="shell.js?v=888341aac8cd"></script>
     <script defer src="page-guards.js?v=2bfc36d9ee90"></script>
     <script defer src="page-motion.js?v=e5bb3f4d61c8"></script>
-    <script defer src="entrance.js?v=1c482db0e24f"></script>
+    <script defer src="entrance.js?v=53fd59b31461"></script>
     <script defer src="config-snapshot.js?v=e53cf7fbc5c8"></script>
     <script defer src="home-sidebar.js?v=af61dd46949a"></script>
     <script defer src="persona-designer-memory.js?v=f450a8230ea3"></script>
-    <script defer src="product-page.js?v=fadf62d232dd"></script>
+    <script defer src="product-page.js?v=4e5d7fa454f3"></script>
     <script defer src="confirmation-dialog.js?v=29af9be97cf0"></script>
     <script defer src="auto-scroll-loader.js?v=ff0b7a16ed6c"></script>
     <script defer src="native-extension-management.js?v=2f8fd2f04d7e"></script>
     <script defer src="local-qr-svg.js"></script>
-    <script defer src="native-extension-panel.js?v=19745e21e7a3"></script>
+    <script defer src="native-extension-panel.js?v=7af1309637d2"></script>
     <script defer src="self-relationship.js?v=935faac0d205"></script>
     <script defer src="home-environment.js?v=570752b6f8fb"></script>
     <script defer src="memory-companion-hint.js?v=ae7c3f32f945"></script>
@@ -178,12 +148,20 @@
     <script defer src="migration-config-review.js?v=c7e63aeab56f"></script>
     <script defer src="migration-config-table.js?v=415a19f08c44"></script>
     <script defer src="legacy-migration-wizard.js?v=7636d3e3fc7d"></script>
-    <script defer src="quickstart-wizard.js?v=9da60972f2e6"></script>
+    <script defer src="quickstart-wizard.js?v=9a2a0ac6ffed"></script>
     <script defer src="companion-tour.js?v=ddddec7889cf"></script>
-    <script defer src="setup-guide.js?v=3d5c3c21239b"></script>
+    <script defer src="setup-guide.js?v=694904d24731"></script>
+    <script defer src="phone-setup.js?v=a521f3a97fe7"></script>
+    <script defer src="search-catalog.generated.js?v=f865957729da"></script>
+    <script defer src="search-engine.js?v=90f29b4a09a1"></script>
+    <script defer src="experience-presets.js?v=f5b7196f574c"></script>
+    <script defer src="config-tiers.js?v=e3bd117278a7"></script>
+    <script defer src="preset-diff-undo.js?v=b9e7f9600917"></script>
+    <!-- 外壳先挂载，独立管理模块注册完成后由 modules-ready 补绘。 -->
+    <script defer src="app.js?v=c676a42d6d91"></script>
     <script defer src="semantic-page.js?v=fdc33a3af2e1"></script>
     <script defer src="perception-page.js?v=6f780a1696ea"></script>
-    <script defer src="perception-native-page.js?v=1aca3c78297f"></script>
+    <script defer src="perception-native-page.js?v=f806c3ecf807"></script>
 <script defer src="huawei-health-page.js?v=2bcb535fa5c0"></script>
     <script defer src="weather-source-page.js?v=052277f1c355"></script>
     <script defer src="perception-overview.js?v=a990619f2e57"></script>
@@ -194,22 +172,15 @@
     <link rel="stylesheet" href="qzone-images.css?v=9aba5513c594">
     <link rel="stylesheet" href="ui-field-align.css?v=3b97184e444d">
     <script defer src="config-port-page.js?v=5005a6f8acbf"></script>
-    <!-- app.js 先于 room-editor.js：体素在首屏就挂载，此时 room-editor 的
-         顶层函数还不存在，mountStage 里的两处回调因此必须惰性解析（见
-         app.js 的注释）。tests/test_voxel_mount_callbacks.cjs 守住这个顺序。 -->
-    <script defer src="phone-setup.js?v=a521f3a97fe7"></script>
-    <script defer src="search-engine.js?v=01a5483c3b54"></script>
-    <script defer src="experience-presets.js?v=88872894826d"></script>
     <script defer src="layers-page.js?v=11cf048c2438"></script>
-    <script defer src="config-tiers.js?v=b14d111ece9e"></script>
-    <script defer src="preset-diff-undo.js?v=85cad5cee3b9"></script>
     <script defer src="soul-panel.js?v=c493b49e7a1e"></script>
-    <script defer src="app.js?v=0ef1e3fa61e8"></script>
-    <script defer src="role-card.js?v=050af82797e8"></script>
-    <script defer src="room-editor.js?v=45f085ac1b99"></script>
+    <script defer src="role-card.js?v=ce7c50d7b458"></script>
+    <script defer src="room-editor.js?v=674d98907b16"></script>
+    <script defer src="optional-modules.js?v=988eddd3414e"></script>
+    <script defer src="room-animation.js?v=db5f93fd5679"></script>
     <script defer src="memory-page.js?v=457d3902fb86"></script>
-    <script defer src="contact-page.js?v=7aa7eb058ca4"></script>
-    <script defer src="learning-page.js?v=e3e866a52744"></script>
+    <script defer src="contact-page.js?v=874d171ea6b7"></script>
+    <script defer src="learning-page.js?v=7e0d1892ee2d"></script>
     <script defer src="behavior-page.js?v=dd4470f94dab"></script>
     <script defer src="learning-overview.js?v=5c6ab58d1a4b"></script>
     <script defer src="learning-review-page.js?v=8f2619b89f5e"></script>
@@ -217,91 +188,39 @@
     <script defer src="expression-samples-page.js?v=e9cf728024a3"></script>
     <script defer src="self-review-page.js?v=3ce1f629b8b6"></script>
     <script defer src="state-weekly-schedule.js?v=fb667989c1f9"></script>
-    <script defer src="state-maintenance.js?v=4153c0066277"></script>
+    <script defer src="state-maintenance.js?v=e6e03d0b5f60"></script>
     <script defer src="state-contact.js?v=42ea6c4d5ee7"></script>
     <script defer src="calendar-editor.js?v=dd4f5937abfd"></script>
     <script defer src="state-editor.js?v=b8ae35188360"></script>
-    <script defer src="state-page.js?v=a6742150281a"></script>
-    <script defer src="reply-page.js?v=a96b3cee89de"></script>
-    <script defer src="host-options-page.js?v=714de61db3aa"></script>
-    <script defer src="workbench-page.js?v=6843a02533b4"></script>
-    <script defer src="memory-settings-section.js?v=d9186484f84c"></script>
-    <script defer src="config-editor.js?v=2b2ba4f80e05"></script>
-    <script defer src="output-page.js?v=181d1cb912e3"></script>
+    <script defer src="state-page.js?v=09bc098c18d2"></script>
+    <script defer src="reply-page.js?v=51770252ac8e"></script>
+    <script defer src="host-options-page.js?v=682f9f4aed00"></script>
+    <script defer src="workbench-page.js?v=d9f660fe7744"></script>
+    <script defer src="memory-settings-section.js?v=5bd535b5f575"></script>
+    <script defer src="config-editor.js?v=95a6f3a4d492"></script>
+    <script defer src="output-page.js?v=bef23e4b42e9"></script>
     <script defer src="role-profile-draft.js?v=e6cc4c3a2e24"></script>
     <script defer src="role-profile-migration.js?v=23c1752f74ee"></script>
     <script defer src="role-profile-transfer.js?v=c2b29c49e1d1"></script>
-    <script defer src="laya-control-center.js?v=4d14da21b634"></script>
-    <script defer src="decision-page.js?v=aae006124562"></script>
-    <script defer src="expression-page.js?v=0f7280c7002c"></script>
+    <script defer src="laya-control-center.js?v=34fb60149510"></script>
+    <script defer src="decision-page.js?v=c36bc5eb48a8"></script>
+    <script defer src="expression-page.js?v=4395c1edac30"></script>
     <script defer src="pricing-workbench.js?v=ab3b9880fb2f"></script>
     <script defer src="quota-currency.js?v=f2d5a4d2dc92"></script>
-    <script defer src="quota-workbench.js?v=62311698f04c"></script>
-    <script defer src="models-page.js?v=9fe2d69f9138"></script>
-    <script defer src="image-materials-page.js?v=d34c31b1b368"></script>
+    <script defer src="quota-workbench.js?v=4143458b2509"></script>
+    <script defer src="models-page.js?v=6250e480f5f6"></script>
+    <script defer src="image-materials-page.js?v=df8be1a1ab0e"></script>
     <script defer src="maintenance-page.js?v=e914697aa2e1"></script>
     <script defer src="soul-sandbox-panel.js?v=41e67e99e143"></script>
     <script defer src="context-editor-panel.js?v=3b7c33442016"></script>
     <script defer src="reply-diagnostics.js?v=96b326e1bb7c"></script>
     <script defer src="delivery-audit-panel.js?v=1077534ab82b"></script>
-    <script defer src="appearance-page.js?v=d8899ddf10c3"></script>
+    <script defer src="appearance-page.js?v=c5d7763f32ca"></script>
     <script defer src="backup-page.js?v=5b6d9db97791"></script>
     <script defer src="storage-page.js?v=fc4e962b37f6"></script>
     <script defer src="tuning-page.js?v=149d21b93e32"></script>
     <script defer src="understanding-page.js?v=d4e90fc4e5f3"></script>
     <script defer src="module-ready.js?v=f8c28a5c4832"></script>
-    <script>
-        (function(){
-          function initBootGif(){
-          var root=document.documentElement;
-          var source=root.dataset.roomBootGif;
-          var image=document.getElementById("roomBootGif");
-          var templates=document.querySelectorAll("template[data-room-boot-gif]");
-          if(!source||!image||templates.length<2)return;
-          var images=[];
-          for(var i=0;i<templates.length;i++){
-            var candidate=templates[i].content&&templates[i].content.firstElementChild;
-            if(candidate)images.push({source:templates[i].getAttribute("data-room-boot-gif"),image:candidate});
-          }
-          var current=images.findIndex(function(item){return item.source===source;});
-          if(current<0)return;
-          var candidate=images[current].image;
-          var preload=document.createElement("link");
-          preload.rel="preload";
-          preload.as="image";
-          preload.href=candidate.src;
-          preload.setAttribute("fetchpriority","low");
-          document.head.appendChild(preload);
-          var clone=candidate.cloneNode(true);
-          clone.id=image.id;
-          clone.hidden=false;
-          image.replaceWith(clone);
-          image=clone;
-          function playNext(){
-            if(root.hasAttribute("data-room-ready"))return;
-            var next=(current+1)%images.length;
-            var candidate=images[next].image;
-            var probe=new Image();
-            probe.onload=function(){
-              if(root.hasAttribute("data-room-ready"))return;
-              var nextImage=candidate.cloneNode(true);
-              nextImage.id="roomBootGif";
-              nextImage.hidden=false;
-              image.replaceWith(nextImage);
-              image=nextImage;
-              current=next;
-              root.dataset.roomBootGif=images[current].source;
-              window.setTimeout(playNext,1900);
-            };
-            probe.onerror=function(){window.setTimeout(playNext,1900);};
-            probe.src=candidate.src;
-          }
-          window.setTimeout(playNext,1900);
-          }
-          if(document.readyState==="loading")document.addEventListener("DOMContentLoaded",initBootGif,{once:true});
-          else initBootGif();
-        })();
-    </script>
 
   <!-- 配置控制台外壳。
        console.css 定义 .console / .console-section / .console-section-head /
@@ -314,14 +233,6 @@
        两边表现一致，一直没被察觉。 -->
   <!-- 外壳布局：小屋常驻 + 左栏 + 右栏 + 下方面板。必须在 styles.css 之后，
        它覆盖旧的固定定位左栏与顶栏栅格。 -->
-  <!-- 小屋就绪闸门（见 tokens.css）。
-       体素包 677 KB，它是首屏唯一一个「到了才能画」的资源：在它解析完之前，
-       app.js 的 mountStage() 不会执行，.room-stage 是个空盒子。所以在这一行
-       上挂 onload 只忆下资源已到，并留一个 7 秒兜底——加载失败时不能让页面一直白着，
-       到期放行，由 mountStage() 的 catch 走降级视图。
-       onload 必须写在这一行本身：defer 脚本按文档顺序执行，换成在末尾统一
-       绑定的话，包可能在监听挂上之前就已经加载完了（缓存命中时几乎必然如此），
-       那放行就永远等不到。 -->
   <!-- 页面桥 SDK 不在这里静态引入。
        `AstrBotPluginPage` 由宿主的页面桥脚本定义，但不同宿主对它的扩展式
        不一样：有的在重写 HTML 时自动补这条脚本，有的要页面自己引。静态引
@@ -332,26 +243,8 @@
        这个字符串，有就跳过注入；而它注入的那条带 asset_token，页面自己猜的候选
        地址不带，端点无 token 直接 401。写在这里会让宿主跳过注入、页面又拉不到，
        整页连不上桥。 -->
-  <!-- 体素包 677 KB，是首屏唯一「到了才画得出小屋」的资源：在它解析完之前
-       mountStage() 不会执行，入场序列也就无从开始。预声明让它与 HTML 同时
-       开始下载，而不是排在 lucide 之后才轮到——代价只是多一条 link。
-       地址（含 ?v=）必须与下面那条 script 完全一致，否则会被当成两个资源，
-       反而下载两遍。 -->
   <script>
-    /* 兜底放行。
-     *
-     * 普通开场约 2830ms，状态页搭建约 3830ms；这里留 7 秒余量。
-     *
-     * 注意「放行」的语义已经在 2026-09-30 改过：它不再由入场**结束**触发，
-     * 而是由入场**启动**触发（见 app.js 的 startEntrance）。现在这条只在
-     * 入场根本没启动时兜底——体素包拦截、尺寸不可测、脚本缺失——那时
-     * 页面已经在启动幕上停着了，所以要给宽，宁可多等两秒也不要卡在看不见
-     * 的界面上。
-     *
-     * 正常路径不走这里：入场启动后 app.js 的 ready 回调会放行，
-     * settleEntrance() 只负责收尾并再次幂等写入。
-     * 这条只在入场根本没启动（体素包没到、尺寸不可测、入口脚本缺失）时兜底，
-     * 所以宁可给宽——卡在一个看不见的界面上比多等两秒糟得多。 */
+    /* 脚本缺失或场景初始化失败时也要放行页面。 */
     setTimeout(function(){document.documentElement.dataset.roomReady="";},7000);
   </script>
   <!-- 外壳状态：选中的家具与配置分区。app.js 依赖它决定下方渲染什么，
@@ -360,12 +253,12 @@
        所以必须排在 app.js 之前。 -->
   <!-- 入场序列：只驱动体素控制器的公开接口，必须在 app.js 之前就位。 -->
   <!-- 工作区采用按需拆包；静态地址留在 inert template 中，运行时才请求。 -->
-  <template data-workspace-bundle="host"><script src="workspace-bundles/host.js?v=ad9d0253ae89"></script></template>
-  <template data-workspace-bundle="life"><script src="workspace-bundles/life.js?v=9f295655593b"></script></template>
-  <template data-workspace-bundle="relationships"><script src="workspace-bundles/relationships.js?v=1ef21409ffc1"></script></template>
-  <template data-workspace-bundle="identity"><script src="workspace-bundles/identity.js?v=fd3be712b194"></script></template>
-  <template data-workspace-bundle="persona"><script src="workspace-bundles/persona.js?v=5570ec3b5397"></script></template>
-  <template data-workspace-bundle="designer"><script src="workspace-bundles/designer.js?v=9c87a3cdedf8"></script></template>
+  <template data-workspace-bundle="host"><script src="workspace-bundles/host.js?v=1c5e799faf9f"></script></template>
+  <template data-workspace-bundle="life"><script src="workspace-bundles/life.js?v=364914a07e87"></script></template>
+  <template data-workspace-bundle="relationships"><script src="workspace-bundles/relationships.js?v=e63f13ac05f1"></script></template>
+  <template data-workspace-bundle="identity"><script src="workspace-bundles/identity.js?v=17227d486ace"></script></template>
+  <template data-workspace-bundle="persona"><script src="workspace-bundles/persona.js?v=afe81f4fa43f"></script></template>
+  <template data-workspace-bundle="designer"><script src="workspace-bundles/designer.js?v=026c8b3f58c4"></script></template>
   <!-- 设置与迁移工作区：依赖 product-page.js 的桥接与错误翻译。 -->
   <!-- 工作台内核必须先于使用它的编辑器加载（config-editor / expression-page
        都依赖 CompanionWorkbench）。 -->
@@ -383,7 +276,13 @@
        样式见 entrance.css 的 .room-boot。 -->
   <div class="room-boot" aria-hidden="true">
     <div class="room-boot-visual" aria-hidden="true">
-      <span class="room-boot-glow"></span>
+      <div class="room-boot-voxel">
+        <span class="boot-island"></span>
+        <span class="boot-tree"></span>
+        <span class="boot-house"></span>
+        <span class="boot-roof"></span>
+        <span class="boot-window"></span>
+      </div>
       <img id="roomBootGif" class="room-boot-gif" alt="" hidden>
       <!-- template 内的静态 src 会由宿主改写；template 本身不会提前请求两张图。 -->
       <template id="roomBootGifTea" data-room-boot-gif="assets/room-loading-tea-coffee.webp?v=boot-webp-20261107">
@@ -395,6 +294,46 @@
     </div>
     <span class="room-boot-text">正在打开小屋…</span>
   </div>
+  <script>
+    (function(){
+      var root=document.documentElement;
+      var boot=document.querySelector(".room-boot");
+      var image=document.getElementById("roomBootGif");
+      var timer,preload;
+      function showBootImage(){
+        var source=root.dataset.roomBootGif;
+        if(!source||document.hidden||root.hasAttribute("data-room-ready"))return;
+        var template=Array.from(boot.querySelectorAll("template")).find(function(item){
+          return item.dataset.roomBootGif===source;
+        });
+        if(!template)return;
+        var candidate=template.content.firstElementChild;
+        preload=document.createElement("link");
+        preload.rel="preload";
+        preload.as="image";
+        preload.href=candidate.src;
+        preload.setAttribute("fetchpriority","low");
+        document.head.appendChild(preload);
+        var clone=candidate.cloneNode(true);
+        clone.id=image.id;
+        clone.hidden=false;
+        clone.onload=function(){boot.classList.add("has-boot-image");};
+        image.replaceWith(clone);
+        image=clone;
+      }
+      function release(){
+        if(!root.hasAttribute("data-room-ready"))return;
+        observer.disconnect();
+        clearTimeout(timer);
+        if(preload)preload.remove();
+        window.setTimeout(function(){boot.remove();},220);
+      }
+      var observer=new MutationObserver(release);
+      observer.observe(root,{attributes:true,attributeFilter:["data-room-ready"]});
+      if(root.dataset.roomBootGif)timer=window.setTimeout(showBootImage,1400);
+      release();
+    })();
+  </script>
   <a class="skip-link" href="#shellSide">跳到主要内容</a>
   <!-- 外壳栅格。小屋在 .stage-region 里，是 #main 的兄弟而不是它的内容——
        首页内的面板切换（点家具、看家具目录）因此不会重挂 3D 场景。
@@ -453,11 +392,12 @@
           <div class="stage-overlay home-only">
             <button class="stage-overlay-button" data-voxel-reset title="镜头复位，回到小屋全景"><i data-lucide="rotate-ccw"></i>重置</button>
             <button class="stage-overlay-button" data-detail="arrange" title="布置房间"><i data-lucide="armchair"></i>布置</button>
+            <button class="stage-overlay-button" data-room-animation title="角色动画与模板库"><i data-lucide="person-standing"></i>角色</button>
           </div>
           <!-- 缩略态不再另放一颗「回到小屋」：小屋本身可点、可聚焦（app.js 给它
                role=button 与 aria-label），面板标题栏里也有一颗带文字的。
                原来这里第三颗按钮压在 196×118 的画中画上，三个入口说同一件事。 -->
-          <div class="voxel-hint home-only"><i data-lucide="mouse"></i>拖动旋转 · 滚轮缩放 · 点击家具查看</div>
+          <div class="voxel-hint home-only"><i data-lucide="mouse"></i><span class="voxel-hint-desktop">拖动旋转 · 滚轮缩放 · 点击家具查看 · 长按抱起角色</span><span class="voxel-hint-touch">单指旋转 · 双指缩放 · 点家具查看 · 长按抱起角色</span></div>
         </div>
         <div class="stage-furniture-strip home-only" id="stageFurniture" aria-label="小屋家具"></div>
         <button class="stage-role-card-handle" type="button" data-role-card-handle hidden aria-label="展开小屋卡片" title="点击展开小屋卡片">

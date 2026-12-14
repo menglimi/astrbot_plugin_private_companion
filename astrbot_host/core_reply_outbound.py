@@ -4,15 +4,26 @@ from collections import OrderedDict
 from collections.abc import Mapping
 from datetime import datetime, timezone
 import logging
+import re
 import time
 
 from astrbot.core.message.components import At, AtAll, Image, Plain, Record, Reply
 from astrbot.core.message.message_event_result import MessageChain
 
 from companion_v2.adapters.astrbot.native import NativeConversationInput
+from companion_v2.conversation.group_view_rhythm import (
+    resolve_short_message_alias,
+    should_attach_probabilistic_quote,
+)
 from companion_v2.conversation.outbound_plan import outbound_plan, resolve_reply_quote_policy
 from companion_v2.delivery.components import order_rank
 from companion_v2.execution.models import TaskError
+from companion_v2.expression.post_reply_sticker import (
+    DEFAULT_POST_REPLY_STICKER_MIN_SCORE,
+    DEFAULT_POST_REPLY_STICKER_PROBABILITY,
+    PostReplyStickerDecision,
+    PostReplyStickerMatcher,
+)
 from .core_reply import sent_core_text
 from .core_reply_presentation import CONTROL_TYPES
 
@@ -23,7 +34,35 @@ GROUP_INBOUND_SEQ_EXTRA = "_companion_v2_group_inbound_seq"
 GROUP_INBOUND_MONOTONIC_EXTRA = "_companion_v2_group_inbound_monotonic"
 DEFAULT_GROUP_AUTO_QUOTE_DISTANCE_THRESHOLD = 2
 DEFAULT_GROUP_AUTO_QUOTE_ELAPSED_SECONDS = 25.0
+RECOMMENDED_GROUP_AUTO_QUOTE_POLICY = "probabilistic"
+GROUP_AUTO_QUOTE_POLICIES = frozenset(("probabilistic", "auto", "always", "never"))
 _SCROLL_TRACKER_MAX_GROUPS = 512
+
+# Purely structural skip protocol controls (Message #46 design lock-in):
+# NEVER inspect, regex-match, or censor free-form natural-language prose or RP
+# inner monologue (内心戏). Only exact standalone protocol sentinels or exact
+# standalone ``<pc_reply action="skip"/>`` control tags are recognized as skip.
+STRUCTURAL_SKIP_SENTINELS = frozenset({"<pc_skip/>", "<pc_skip></pc_skip>", "[[PC_SKIP]]"})
+_STANDALONE_STRUCTURAL_SKIP_TAG_RE = re.compile(
+    r"""^\s*<pc_reply\b[^>]*\b(?:action|mode)\s*=\s*["']skip["'][^>]*(?:/>|>\s*</pc_reply>)\s*$""",
+    re.IGNORECASE,
+)
+
+
+def is_structural_skip_control(text: str | None) -> bool:
+    """Return True ONLY when the entire stripped output is an exact structural skip sentinel/tag.
+
+    Natural-language prose and RP inner monologue (even mentioning waiting,
+    staying quiet, or internal thoughts) ALWAYS return False.
+    """
+    if not isinstance(text, str):
+        return False
+    stripped = text.strip()
+    if not stripped:
+        return False
+    if stripped in STRUCTURAL_SKIP_SENTINELS:
+        return True
+    return bool(_STANDALONE_STRUCTURAL_SKIP_TAG_RE.match(stripped))
 
 
 class GroupScrollDistanceTracker:
@@ -128,6 +167,15 @@ def resolve_multitarget_route(bundle, attrs):
             }
         return None
     if not has_bundle:
+        parsed_single = attrs if isinstance(attrs, Mapping) else {}
+        if str(parsed_single.get("action") or parsed_single.get("mode") or "").strip().lower() == "skip":
+            return {
+                "valid": False,
+                "structural_skip": True,
+                "slot": "",
+                "sender_id": "",
+                "quote_msg_id": "",
+            }
         slot_label = str((attrs or {}).get("slot") or (attrs or {}).get("to") or "").strip()
         logger.warning(
             "[CompanionV2] 群聊单目标回复出现未声明的 <pc_reply> 槽位，已降级纯文本防误引用 slot=%s",
@@ -142,6 +190,14 @@ def resolve_multitarget_route(bundle, attrs):
     slot_map = bundle.get("slot_map") if isinstance(bundle.get("slot_map"), Mapping) else {}
     slots = tuple(bundle.get("slots") or ())
     parsed = attrs if isinstance(attrs, Mapping) else {}
+    if str(parsed.get("action") or parsed.get("mode") or "").strip().lower() == "skip":
+        return {
+            "valid": False,
+            "structural_skip": True,
+            "slot": str(parsed.get("slot") or "").strip(),
+            "sender_id": "",
+            "quote_msg_id": "",
+        }
     slot_key = str(parsed.get("slot") or "").strip()
     matched = None
     recalled_match = None
@@ -155,6 +211,13 @@ def resolve_multitarget_route(bundle, attrs):
     else:
         to_id = str(parsed.get("to") or "").strip()
         quote_id = str(parsed.get("quote") or "").strip()
+        alias_map = bundle.get("message_alias_map") if isinstance(bundle.get("message_alias_map"), Mapping) else None
+        alias_raw = str(parsed.get("alias") or "").strip()
+        if not alias_raw and quote_id.startswith("m") and alias_map:
+            alias_raw = quote_id
+        resolved_alias_id = resolve_short_message_alias(alias_raw, alias_map) if alias_raw else ""
+        if resolved_alias_id:
+            quote_id = resolved_alias_id
         all_candidates = [
             item for item in slots
             if isinstance(item, Mapping)
@@ -316,6 +379,21 @@ def prepare_core_reply_outbound_message(
         return message
 
     text = message if isinstance(message, str) else sent_core_text(message)
+    # Purely structural skip sentinel guard: suppresses ONLY exact standalone
+    # protocol controls (e.g. ``<pc_skip/>`` or ``<pc_reply action="skip"/>``)
+    # and NEVER censors free-form prose or RP inner monologue.
+    if (
+        prepared.get("channel") == "group"
+        and is_structural_skip_control(text)
+        and all(isinstance(part, Plain) for part in chain)
+    ):
+        try:
+            core_state = event.get_extra("_companion_v2_core_reply_context")
+            if isinstance(core_state, dict):
+                core_state["_structural_skip_suppressed"] = True
+        except Exception:
+            pass
+        return "" if isinstance(message, str) else _derive(message, [])
     route = None
     core = None
     try:
@@ -409,8 +487,29 @@ def prepare_core_reply_outbound_message(
             native_mentions = (inputs[0][1],)
 
     # Resolve fallback anchor ID for group media auto_send and scroll-distance auto-quoting.
+    # Also support explicit short message aliases (``m1``..``m16``) strictly against
+    # the turn's immutable ``message_alias_map`` so the model never fabricates IDs.
+    alias_map = prepared.get("message_alias_map") if isinstance(prepared.get("message_alias_map"), Mapping) else None
+    alias_meta = prepared.get("message_alias_meta") if isinstance(prepared.get("message_alias_meta"), Mapping) else None
+    requested_alias = ""
+    if isinstance(route, Mapping) and route.get("quote_alias"):
+        requested_alias = str(route.get("quote_alias")).strip()
+    elif isinstance(core, Mapping) and core.get("quote_alias"):
+        requested_alias = str(core.get("quote_alias")).strip()
+    elif prepared.get("quote_alias"):
+        requested_alias = str(prepared.get("quote_alias")).strip()
+    alias_resolved_id = resolve_short_message_alias(requested_alias, alias_map) if requested_alias else ""
+    alias_distance = None
+    if alias_resolved_id and isinstance(alias_meta, Mapping):
+        clean_alias = requested_alias[1:-1].strip() if requested_alias.startswith("[") and requested_alias.endswith("]") else requested_alias
+        meta_entry = alias_meta.get(clean_alias)
+        if isinstance(meta_entry, Mapping) and type(meta_entry.get("distance_from_latest")) is int:
+            alias_distance = max(0, meta_entry["distance_from_latest"])
+
     anchor_id = ""
-    if inputs and inputs[0][0]:
+    if alias_resolved_id:
+        anchor_id = alias_resolved_id
+    elif inputs and inputs[0][0]:
         anchor_id = str(inputs[0][0]).strip()
     elif (not isinstance(route, Mapping) or route.get("valid")):
         raw_eid = prepared.get("event_id")
@@ -433,10 +532,9 @@ def prepare_core_reply_outbound_message(
     ):
         forced_media_quote = anchor_id
 
-    # Clean-room adaptive scroll-distance auto-quoting: when newer group
-    # messages have scrolled past (>= threshold) or reply latency exceeded
-    # elapsed threshold, automatically attach Reply(id) on the first visible
-    # reply segment so members know which bubble is being answered.
+    # Clean-room adaptive scroll-distance & distance-weighted probabilistic quoting:
+    # supports "probabilistic" (distance-weighted human-like quoting), "auto"
+    # (deterministic scroll/latency threshold), "always", and "never".
     adaptive_quote = ""
     if (
         not forced_media_quote
@@ -460,9 +558,30 @@ def prepare_core_reply_outbound_message(
                 DEFAULT_GROUP_AUTO_QUOTE_ELAPSED_SECONDS,
             )
             scrolled, elapsed = _resolve_scrolled_distance_and_elapsed(event, prepared)
-            if (
-                auto_policy == "always"
-                or (type(dist_threshold) is int and dist_threshold > 0 and scrolled >= dist_threshold)
+            effective_distance = (
+                alias_distance + scrolled if alias_distance is not None else scrolled
+            )
+            if auto_policy == "always":
+                adaptive_quote = anchor_id
+            elif auto_policy == "probabilistic":
+                reply_chars = len("".join(text.split()))
+                prev_was_self = bool(prepared.get("prev_group_message_was_self", False))
+                seed_key = str(
+                    prepared.get("quote_seed_key")
+                    or f"{prepared.get('event_id', '')}:{segment_index}:{requested_alias}"
+                )
+                attach, _prob = should_attach_probabilistic_quote(
+                    seed_key=seed_key,
+                    target_id=anchor_id,
+                    reply_chars=reply_chars,
+                    prev_was_self=prev_was_self,
+                    elapsed_seconds=elapsed,
+                    target_distance=effective_distance,
+                )
+                if attach:
+                    adaptive_quote = anchor_id
+            elif (
+                (type(dist_threshold) is int and dist_threshold > 0 and effective_distance >= dist_threshold)
                 or (type(elapsed_threshold) in (int, float) and elapsed_threshold > 0 and elapsed >= float(elapsed_threshold))
             ):
                 adaptive_quote = anchor_id
@@ -519,3 +638,303 @@ def prepare_core_reply_outbound_message(
     if output == list(chain):
         return message
     return _derive(message, output)
+
+
+_POST_REPLY_STICKER_MATCHER = PostReplyStickerMatcher()
+
+
+def post_reply_sticker_matcher() -> PostReplyStickerMatcher:
+    """Return the process-wide bounded <10ms post-reply sticker matcher."""
+    return _POST_REPLY_STICKER_MATCHER
+
+
+def maybe_select_post_reply_sticker(
+    event,
+    prepared,
+    *,
+    reply_text: str,
+    candidates=(),
+    query_emotion_vector=None,
+    query_content_vector=None,
+    already_has_media: bool = False,
+    matcher: PostReplyStickerMatcher | None = None,
+    settings=None,
+    now: float | None = None,
+    seed=None,
+) -> PostReplyStickerDecision:
+    """Evaluate zero-extra-LLM-round (<10ms) post-reply sticker selection at outbound send.
+
+    Opt-in via ``settings["post_reply_sticker_enabled"]`` (default False for least surprise).
+    Honors ``sticker_pref_signal == "opt_out"`` and serious/distressed/hostile turn postures.
+    Never blocks text delivery and adds zero extra LLM/VLM round-trips.
+    """
+    cfg = settings if isinstance(settings, Mapping) else {}
+    if not bool(cfg.get("post_reply_sticker_enabled", False)):
+        return PostReplyStickerDecision(selected=False, reason="disabled")
+    scope_key = ""
+    sticker_pref_signal = "neutral"
+    turn_posture = "casual"
+    if isinstance(prepared, Mapping):
+        ctx = prepared.get("context")
+        scope_key = str(getattr(ctx, "key", "") or prepared.get("group_scroll_key") or "").strip()
+        bundle = prepared.get("laya_turn_bundle") or prepared.get("turn_intent_bundle")
+        if bundle is not None:
+            pref = getattr(bundle, "sticker_pref_signal", None)
+            if isinstance(pref, str) and pref.strip():
+                sticker_pref_signal = pref.strip()
+            posture = getattr(bundle, "turn_posture", None)
+            if isinstance(posture, str) and posture.strip():
+                turn_posture = posture.strip()
+        if isinstance(prepared.get("sticker_pref_signal"), str) and prepared["sticker_pref_signal"].strip():
+            sticker_pref_signal = prepared["sticker_pref_signal"].strip()
+        if isinstance(prepared.get("turn_posture"), str) and prepared["turn_posture"].strip():
+            turn_posture = prepared["turn_posture"].strip()
+    if not scope_key and event is not None:
+        scope_key = str(getattr(event, "unified_msg_origin", "") or "").strip() or "default"
+    active_matcher = matcher if matcher is not None else _POST_REPLY_STICKER_MATCHER
+    raw_min = cfg.get("post_reply_sticker_min_score", DEFAULT_POST_REPLY_STICKER_MIN_SCORE)
+    min_score = float(raw_min) if isinstance(raw_min, (int, float)) and not isinstance(raw_min, bool) else DEFAULT_POST_REPLY_STICKER_MIN_SCORE
+    raw_prob = cfg.get("post_reply_sticker_probability", DEFAULT_POST_REPLY_STICKER_PROBABILITY)
+    send_prob = float(raw_prob) if isinstance(raw_prob, (int, float)) and not isinstance(raw_prob, bool) else DEFAULT_POST_REPLY_STICKER_PROBABILITY
+    return active_matcher.match(
+        scope_key=scope_key or "default",
+        reply_text=reply_text,
+        candidates=candidates,
+        query_emotion_vector=query_emotion_vector,
+        query_content_vector=query_content_vector,
+        sticker_pref_signal=sticker_pref_signal,
+        turn_posture=turn_posture,
+        already_has_media=already_has_media,
+        min_score=min_score,
+        send_probability=send_prob,
+        now=now,
+        seed=seed,
+    )
+
+
+def _extract_plain_text(message) -> str:
+    if isinstance(message, str):
+        return message.strip()
+    chain = getattr(message, "chain", None)
+    if not isinstance(chain, (list, tuple)):
+        return ""
+    parts = [
+        getattr(part, "text", "").strip()
+        for part in chain
+        if isinstance(part, Plain) and isinstance(getattr(part, "text", None), str)
+    ]
+    return " ".join(part for part in parts if part).strip()
+
+
+def _chain_has_visual_or_audio_media(message) -> bool:
+    chain = getattr(message, "chain", None)
+    if not isinstance(chain, (list, tuple)):
+        return False
+    for part in chain:
+        if isinstance(part, Image):
+            return True
+        kind = getattr(getattr(part, "type", None), "value", getattr(part, "type", None))
+        if str(kind or "") in ("Image", "Record", "Video"):
+            return True
+    return False
+
+
+def _load_local_post_reply_sticker_candidates(semantic, context) -> list[dict]:
+    """Read locally stored pre-embedded reaction stickers with zero network calls."""
+    if semantic is None or context is None:
+        return []
+    store = getattr(semantic, "store", None)
+    owner_fn = getattr(semantic, "owner", None)
+    if store is None or not callable(owner_fn):
+        return []
+    try:
+        owner = owner_fn(context)
+        items = store.list(owner, "reaction", limit=64)
+        if not items:
+            return []
+        cfg = store.settings() if callable(getattr(store, "settings", None)) else {}
+        model = str(cfg.get("embedding_provider") or "").strip() if isinstance(cfg, Mapping) else ""
+        vec_map = {}
+        vectors_fn = getattr(store, "vectors_for_items", None)
+        if callable(vectors_fn) and model:
+            try:
+                vec_map = vectors_fn(owner, "reaction", model, items) or {}
+            except Exception:
+                vec_map = {}
+        candidates = []
+        for item in items:
+            if not isinstance(item, Mapping):
+                continue
+            iid = str(item.get("id") or "").strip()
+            if not iid:
+                continue
+            payload = item.get("payload") if isinstance(item.get("payload"), Mapping) else {}
+            emo_vec = item.get("emotion_vector") or payload.get("emotion_vector") or vec_map.get(iid)
+            cnt_vec = item.get("content_vector") or payload.get("content_vector") or vec_map.get(iid)
+            if emo_vec is None and cnt_vec is None:
+                continue
+            entry = {
+                "id": iid,
+                "emotion_vector": emo_vec,
+                "content_vector": cnt_vec,
+                "content": item.get("content"),
+                "mime_type": item.get("mime_type") or "",
+                "path": payload.get("path") or payload.get("file_path") or "",
+                "url": payload.get("url") or "",
+            }
+            candidates.append(entry)
+        return candidates
+    except Exception:
+        return []
+
+
+def _peek_cached_sticker_query_vector(semantic, context, prepared, reply_text: str):
+    """Synchronously read a cached query embedding (0 API calls)."""
+    if isinstance(prepared, Mapping):
+        for key in ("post_reply_sticker_query_vector", "style_query_vector"):
+            vec = prepared.get(key)
+            if vec is not None:
+                return vec
+    if semantic is None or context is None:
+        return None
+    gateway = getattr(semantic, "gateway", None)
+    cache = getattr(gateway, "cache", None)
+    if cache is None or not callable(getattr(cache, "get", None)):
+        return None
+    try:
+        owner = semantic.owner(context)
+        cfg = semantic.store.settings() if callable(getattr(semantic.store, "settings", None)) else {}
+        provider_id = str(cfg.get("embedding_provider") or "").strip() if isinstance(cfg, Mapping) else ""
+        binding = ""
+        port = getattr(gateway, "port", None)
+        if port is not None and callable(getattr(port, "binding", None)):
+            try:
+                binding = str(port.binding(provider_id, "embedding") or "")
+            except Exception:
+                binding = provider_id
+        native_text = ""
+        if isinstance(prepared, Mapping):
+            native_input = prepared.get("native_input")
+            native_text = str(getattr(native_input, "text", "") or prepared.get("text") or "").strip()
+        for candidate_text in (reply_text, native_text):
+            if not candidate_text:
+                continue
+            for owner_candidate in (owner, ""):
+                hit = cache.get(owner_candidate, binding, candidate_text)
+                if hit is not None:
+                    return hit
+                if binding != provider_id:
+                    hit = cache.get(owner_candidate, provider_id, candidate_text)
+                    if hit is not None:
+                        return hit
+    except Exception:
+        return None
+    return None
+
+
+def _sticker_image_component(decision, semantic=None, context=None):
+    """Build an AstrBot ``Image`` component from a matched sticker decision."""
+    import base64
+
+    cand = decision.candidate if isinstance(decision.candidate, Mapping) else {}
+    raw_bytes = cand.get("content")
+    if not isinstance(raw_bytes, (bytes, bytearray)) and semantic is not None and context is not None and decision.item_id:
+        store = getattr(semantic, "store", None)
+        owner_fn = getattr(semantic, "owner", None)
+        if store is not None and callable(owner_fn):
+            try:
+                loaded = store.get(owner_fn(context), "reaction", decision.item_id)
+                if isinstance(loaded, Mapping) and isinstance(loaded.get("content"), (bytes, bytearray)):
+                    raw_bytes = loaded["content"]
+            except Exception:
+                raw_bytes = None
+    if isinstance(raw_bytes, (bytes, bytearray)) and raw_bytes:
+        return Image.fromBase64(base64.b64encode(bytes(raw_bytes)).decode("ascii"))
+    file_path = str(cand.get("path") or cand.get("file_path") or "").strip()
+    if file_path:
+        return Image.fromFileSystem(file_path)
+    url = str(cand.get("url") or "").strip()
+    if url:
+        return Image.fromURL(url)
+    return None
+
+
+def attach_post_reply_sticker_to_message(
+    event,
+    prepared,
+    message,
+    *,
+    application=None,
+    segment_index: int = 0,
+    segment_count: int = 1,
+    settings=None,
+    matcher: PostReplyStickerMatcher | None = None,
+    now: float | None = None,
+    seed=None,
+):
+    """Live outbound hook attaching a <10ms zero-LLM-round post-reply sticker on group replies."""
+    if not isinstance(prepared, Mapping) or prepared.get("channel") != "group":
+        return message
+    if segment_index < max(0, int(segment_count) - 1):
+        return message
+    from .core_reply import CORE_REPLY_CONTEXT_EXTRA
+    core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA) if event is not None and callable(getattr(event, "get_extra", None)) else None
+    if isinstance(core, dict) and core.get("_post_reply_sticker_attempted"):
+        return message
+    cfg = {}
+    if isinstance(prepared.get("outbound_settings"), Mapping):
+        cfg.update(prepared["outbound_settings"])
+    if isinstance(prepared.get("post_reply_sticker_settings"), Mapping):
+        cfg.update(prepared["post_reply_sticker_settings"])
+    if isinstance(settings, Mapping):
+        cfg.update(settings)
+    if not bool(cfg.get("post_reply_sticker_enabled", False)):
+        return message
+    if isinstance(core, dict):
+        core["_post_reply_sticker_attempted"] = True
+    reply_text = _extract_plain_text(message)
+    if not reply_text:
+        return message
+    already_has_media = _chain_has_visual_or_audio_media(message)
+    if isinstance(core, dict) and (core.get("_pending_auto_send_bundled") or core.get("_reaction_media")):
+        already_has_media = True
+    if already_has_media:
+        return message
+    semantic = getattr(getattr(application, "tools", None), "semantic", None) if application is not None else None
+    context = prepared.get("context")
+    candidates = prepared.get("post_reply_sticker_candidates")
+    if candidates is None:
+        candidates = _load_local_post_reply_sticker_candidates(semantic, context)
+    if not candidates:
+        return message
+    q_emo = prepared.get("post_reply_sticker_emotion_vector")
+    q_cnt = prepared.get("post_reply_sticker_content_vector")
+    if q_emo is None and q_cnt is None:
+        cached_vec = _peek_cached_sticker_query_vector(semantic, context, prepared, reply_text)
+        q_emo = cached_vec
+        q_cnt = cached_vec
+    decision = maybe_select_post_reply_sticker(
+        event,
+        prepared,
+        reply_text=reply_text,
+        candidates=candidates,
+        query_emotion_vector=q_emo,
+        query_content_vector=q_cnt,
+        already_has_media=already_has_media,
+        matcher=matcher,
+        settings=cfg,
+        now=now,
+        seed=seed,
+    )
+    if isinstance(core, dict):
+        core["_post_reply_sticker_decision"] = decision
+    if not decision.selected:
+        return message
+    sticker_img = _sticker_image_component(decision, semantic=semantic, context=context)
+    if sticker_img is None:
+        return message
+    chain = getattr(message, "chain", None)
+    if isinstance(chain, list):
+        output = [*chain, sticker_img]
+        return _derive(message, output)
+    return message

@@ -7,6 +7,15 @@
     host_not_running: "请先启动当前 V2 配置。", life_not_bound: "请先启动当前 V2 配置，以载入原角色。", authorization_revoked: "执行权限已关闭或撤销，请确认生活日程设置。",
     authorization_missing: "请先启用生活日程与执行权限。", life_view_stale: "记录或权限已经变化，请刷新后重新确认。", life_reading_unresolved: "原阅读结果尚未确定，不能重复调用。",
     life_reading_active: "当前片段仍在阅读，请完成或取消后再入睡。", life_sleeping: "角色正在睡眠，请先醒来再阅读。", life_command_invalid: "生活记录或操作信息已变化，请刷新后重新尝试。", journal_trigger_unresolved: "原书写仍在进行、结果未知或已经成功，不能重复执行。",
+    journal_context_mismatch: "书写记录与当前会话不匹配，请核对角色、书写类型和日期。",
+    journal_context_mismatch_scope: "这次书写属于其他会话，请切回原会话重试。",
+    journal_context_mismatch_principal: "书写账号已变化，请切回原账号重试。",
+    journal_context_mismatch_received_at: "书写时间晚于当前时间，请核对服务器时钟。",
+    journal_context_mismatch_runtime_scope: "角色绑定已变化，请刷新后核对当前角色。",
+    journal_context_mismatch_task_origin: "原任务的角色或账号绑定已变化，请在原窗口核对绑定。",
+    journal_context_mismatch_target: "请选择当前角色的书写记录。",
+    journal_context_mismatch_kind_or_date: "记录类型或日期不匹配，请按日记日期或睡眠结束日期选择。",
+    operation_not_found: "原书写记录已失效，请刷新并核对当天的书写状态。",
     configuration_revision_conflict: "设置已变化，请刷新后重新保存。", core_access_required: "当前账号没有本体管理权限。", source_revoked: "原文已撤回，依赖它的内容已停止使用。", life_activity_not_removable: "只有已完成或已取消的阅读记录可以删除。", life_timezone_mode_invalid: "角色时区策略只支持同频陪伴或真实异地时区。",
     journal_realign_stale: "引用版本又有变化，请刷新记录后重新确认。", journal_dependencies_already_aligned: "这篇记录的引用版本已经对齐。", journal_realign_provenance_changed: "上游日记的原始来源已无法核对。"};
   let bridge, state, selected, dialogAction, dialogItem, busy = false, loading = false, loadSeq = 0, dirty = false, tab = "archive";
@@ -143,8 +152,10 @@
       ? name : "当前角色";
   }
   function localizedError(value) {
-    const code = value?.code || value?.data?.code || value?.response?.data?.code || value?.message;
-    return Object.assign(new Error(errors[code] || "操作未完成，请刷新确认记录状态后重试。"), {code});
+    const code = value?.data?.code || value?.code || value?.response?.data?.code || value?.message;
+    const field = value?.data?.field || value?.response?.data?.field;
+    const detail = code === "journal_context_mismatch" && field ? errors[code + "_" + field] : null;
+    return Object.assign(new Error(detail || errors[code] || "操作未完成，请刷新确认记录状态后重试。"), {code});
   }
   function operationKey() {
     const webCrypto = window.crypto;
@@ -358,6 +369,23 @@
     }
   }
   const blockedRetries = new Set();
+  function retryOptions(kind, day) {
+    const receipts = [...new Map(state.receipts.map(r => [r.operation_id || r.key, r])).values()].reverse();
+    return receipts.map((item, index) => ({item, index})).filter(({item}) =>
+      item.state === "failed" && item.operation_id && item.retryable === true &&
+      !blockedRetries.has(item.operation_id) &&
+      (item.kind === kind || (!item.kind && kind === "diary")) &&
+      (!day || item.local_date === day)
+    );
+  }
+  function renderRetryOptions(select, matches, placeholder) {
+    const previous = select.value;
+    const options = matches.map(({item, index}) =>
+      new Option((item.local_date ? item.local_date + " · " : "") + "书写记录 " + (index + 1), item.operation_id)
+    );
+    select.replaceChildren(new Option(placeholder, ""), ...options);
+    select.value = matches.some(({item}) => item.operation_id === previous) ? previous : "";
+  }
   function renderReceipts(background = false) {
     const receipts = [...new Map(state.receipts.map(r => [r.operation_id || r.key, r])).values()].reverse();
     const unresolved = state.journal_unresolved === true;
@@ -376,15 +404,12 @@
     });
     // 只有“已结论的失败”才能重试；unknown/处理中/已受理的那条不能再次提交，
     // 否则同一天会多出第二条书写。retryable=false 由后端按操作状态给出。
-    const failed = receipts.map((item, index) => ({item, index}))
-      .filter(({item}) => item.state === "failed" && item.operation_id && item.retryable !== false);
-    for (const id of ["retry-id", "dream-retry"]) {
-      const select = $(id), previous = select.value;
-      select.replaceChildren(new Option(id === "dream-retry" ? "首次记录" : unresolved ? "有一次书写结果未确定，暂不能重试" : failed.length ? "选择失败的书写" : "暂无已确定失败的书写", ""),
-        ...failed.map(({item, index}) => new Option(`书写记录 ${index + 1} · 失败`, item.operation_id || item.key)));
-      select.value = failed.some(({item}) => (item.operation_id || item.key) === previous) ? previous : "";
+    const diaries = retryOptions("diary");
+    renderRetryOptions($("retry-id"), diaries, "选择失败的日记");
+    $("retry-form").hidden = unresolved || diaries.length === 0;
+    if (dialogAction === "dream" && $("editor").open) {
+      renderRetryOptions($("dream-retry"), retryOptions("dream", dialogItem.dream_date), "首次记录 / 删除后重写");
     }
-    $("retry-form").hidden = unresolved || failed.length === 0;
   }
   function renderSleepPlan() {
     const plan = state.sleep_schedule;
@@ -545,6 +570,9 @@
     $("glow-field").hidden = !["edit", "restore"].includes(action) || item?.kind !== "dream";
     $("minutes-field").hidden = action !== "sleep"; $("retry-field").hidden = action !== "dream";
     $("text-title").value = ""; $("text-body").value = item?.body || ""; $("text-glow").value = item?.afterglow || ""; $("dream-retry").value = "";
+    if (action === "dream") {
+      renderRetryOptions($("dream-retry"), retryOptions("dream", item.dream_date), "首次记录 / 删除后重写");
+    }
     $("text-title").required = action === "add_text"; $("text-body").required = action === "add_text" || (["edit", "restore"].includes(action) && item?.kind !== "dream");
     $("minutes").value = state.config.sleep_minutes; $("dialog-error").hidden = true;
     $("editor").showModal();
@@ -584,6 +612,11 @@
     if (dialogAction === "dream" && $("dream-retry").value.trim()) args.retry_of = $("dream-retry").value.trim();
     if (dialogAction === "realign_journal_dependencies") args.dependency_token = dialogItem.unavailable_details.realign_token;
     send(dialogAction, args, dialogItem);
+  });
+  $("retry-id").addEventListener("change", () => {
+    const chosen = retryOptions("diary").find(({item}) => item.operation_id === $("retry-id").value);
+    $("retry-date").value = chosen?.item.local_date || "";
+    $("retry-date").readOnly = Boolean(chosen?.item.local_date);
   });
   $("retry-form").addEventListener("submit", e => { e.preventDefault(); send("diary", { local_date: $("retry-date").value, retry_of: $("retry-id").value.trim() }); });
   $("close-dialog").addEventListener("click", () => $("editor").close());

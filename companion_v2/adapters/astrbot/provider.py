@@ -176,6 +176,11 @@ def _unsupported_media(messages):
     return tuple(sorted(found))
 
 
+def _is_empty_model_output_error(error) -> bool:
+    """Return True when *error* is an AstrBot/SDK ``EmptyModelOutputError``."""
+    return "EmptyModelOutputError" in {item.__name__ for item in type(error).__mro__}
+
+
 def _responses_failure(error):
     """Classify the host Responses parser's fixed exceptions without importing AstrBot.
 
@@ -184,7 +189,7 @@ def _responses_failure(error):
     content-filter rejection. These are response-stage failures, never transport
     failures; a content filter is a refusal with its own fallback semantics.
     """
-    if "EmptyModelOutputError" in {item.__name__ for item in type(error).__mro__}:
+    if _is_empty_model_output_error(error):
         return ModelFailure.NATIVE_PARSE
     if type(error).__name__ == "RuntimeError":
         message = str(error)
@@ -784,6 +789,21 @@ class AstrBotTextProvider:
         self._current()
         native = copy(self.native)
         native.provider_config = deepcopy(self.config)
+        from companion_v2.model_gateway.aux_dispatch import (
+            adapt_aux_llm_output_tokens,
+            is_thinking_model_provider,
+        )
+
+        probe_tokens = (
+            adapt_aux_llm_output_tokens(
+                PROBE_OUTPUT_TOKENS,
+                self,
+                model_name=self.model,
+                reasoning_policy="inherit",
+            )
+            if is_thinking_model_provider(self, self.model)
+            else PROBE_OUTPUT_TOKENS
+        )
         if self.kind == "compat":
             result = await native.text_chat(prompt="Reply OK.", request_max_retries=1)
             self._current()
@@ -796,12 +816,12 @@ class AstrBotTextProvider:
                 raise ValueError("native probe retries could not be disabled")
             payload, _ = await native._prepare_chat_payload(
                 prompt="Reply OK.", contexts=[], model=self.model)
-            payload["max_output_tokens"] = PROBE_OUTPUT_TOKENS
+            payload["max_output_tokens"] = probe_tokens
             result = await native._query(payload, None, request_max_retries=1)
         elif self.kind != "openai":
             # Gemini 客户端没有 OpenAI 的 with_options；重试次数由 request_max_retries 控制。
             payload = {"model": self.model, "messages": [{"role": "user", "content": "Reply OK."}],
-                       "max_tokens": PROBE_OUTPUT_TOKENS}
+                       "max_tokens": probe_tokens}
             result = await native._query(payload, None, request_max_retries=1)
         else:
             native.client = self.client.with_options(max_retries=0)
@@ -810,7 +830,7 @@ class AstrBotTextProvider:
             # AstrBot 的 `_query` 固定以 stream=False 调用原生 client；payload 里
             # 再带 stream 会触发 `multiple values for keyword argument 'stream'`。
             payload = {"model": self.model, "messages": [{"role": "user", "content": "Reply OK."}],
-                       self.output_parameter: PROBE_OUTPUT_TOKENS}
+                       self.output_parameter: probe_tokens}
             result = await native._query(payload, None, request_max_retries=1)
         self._current()
         if result is None:
@@ -1096,10 +1116,14 @@ class AstrBotTextProvider:
             native.provider_config = deepcopy(self.config)
             has_orig_anth_thinking = self.is_anthropic and hasattr(native, "thinking_config")
             orig_anth_thinking = deepcopy(getattr(native, "thinking_config", None)) if has_orig_anth_thinking else None
-            streaming = self.streaming if envelope.original.streaming is None else envelope.original.streaming
-            if not streaming and envelope.original.streaming is None and envelope.keepalive_streaming is True:
-                if self._can_stream_native(native):
-                    streaming = True
+            if envelope.original.streaming is not None:
+                streaming = envelope.original.streaming
+            elif envelope.keepalive_streaming is False and envelope.original.output_format != "conversation":
+                streaming = False
+            elif envelope.keepalive_streaming is True and not self.streaming:
+                streaming = self._can_stream_native(native)
+            else:
+                streaming = self.streaming
 
             def _build_incremental_prefix_handler():
                 if not (envelope.on_reply_prefix is not None
@@ -1141,6 +1165,21 @@ class AstrBotTextProvider:
                             raise
                         logger.info("[CompanionV2] Compat 模型不支持流式接口，自动回退非流式 provider=%s",
                                     self.provider_id)
+                        native_stream = None
+                        response = await native.text_chat(prompt=None,
+                            contexts=deepcopy(wire.messages),
+                            model=compat_model,
+                            request_max_retries=1)
+                    except Exception as error:
+                        if (not _is_empty_model_output_error(error)
+                                or native_stream.visible_chars > 0
+                                or native_stream.on_content_called):
+                            raise
+                        logger.warning(
+                            "[CompanionV2] Compat 流式触发 EmptyModelOutputError（零可见输出），执行单次非流式重试 "
+                            "provider=%s output_format=%s",
+                            self.provider_id, wire.output_format,
+                        )
                         native_stream = None
                         response = await native.text_chat(prompt=None,
                             contexts=deepcopy(wire.messages),
@@ -1252,8 +1291,18 @@ class AstrBotTextProvider:
                     async def keep_original_images(contexts):
                         return deepcopy(contexts)
                     native._materialize_context_image_parts = keep_original_images
+                from companion_v2.model_gateway.aux_dispatch import adapt_aux_llm_output_tokens
+
+                target_model = envelope.model_override or self.model
+                effective_output_tokens = adapt_aux_llm_output_tokens(
+                    envelope.max_output_tokens,
+                    self,
+                    model_name=target_model,
+                    reasoning_policy=envelope.reasoning_policy,
+                    thinking_output_cap=envelope.thinking_output_cap,
+                )
                 payload, _ = await native._prepare_chat_payload(prompt=None, contexts=deepcopy(wire.messages),
-                                                              model=envelope.model_override or self.model)
+                                                              model=target_model)
                 if self.kind == "openai_responses":
                     lossy = _unsupported_media(wire.messages)
                     if lossy:
@@ -1266,25 +1315,35 @@ class AstrBotTextProvider:
                         raise ValueError("native Responses preparation returned no input")
                     if _responses_image_urls(input_items) != _chat_image_urls(wire.messages):
                         raise ValueError("native preparation changed original images or their coverage and attribution")
-                    payload["max_output_tokens"] = envelope.max_output_tokens
+                    payload["max_output_tokens"] = effective_output_tokens
                 else:
                     if envelope.original.images or envelope.original.audios or envelope.original.videos:
                         def image_materials(messages):
                             return [message for message in messages if isinstance(message.get("content"), list)]
                         if image_materials(payload["messages"]) != image_materials(wire.messages):
                             raise ValueError("native preparation changed original images or their coverage and attribution")
-                    payload[self.output_key] = envelope.max_output_tokens
+                    payload[self.output_key] = effective_output_tokens
                 # 后台结构化任务锁 0 换取解析稳定性；对话用模型页设置的温度，
                 # 留空则不写这个键（沿用 provider 默认）。
                 temperature = self._request_temperature(envelope.original.output_format)
                 if temperature is not None:
                     payload["temperature"] = temperature
             else:
+                from companion_v2.model_gateway.aux_dispatch import adapt_aux_llm_output_tokens
+
+                target_model = envelope.model_override or self.model
+                effective_output_tokens = adapt_aux_llm_output_tokens(
+                    envelope.max_output_tokens,
+                    self,
+                    model_name=target_model,
+                    reasoning_policy=envelope.reasoning_policy,
+                    thinking_output_cap=envelope.thinking_output_cap,
+                )
                 # 原生 Gemini 接受 OpenAI 形状的 messages，由宿主转换为 generate_content；
                 # 输出上限使用 Gemini 认得的 max_tokens。
-                payload = {"model": envelope.model_override or self.model,
+                payload = {"model": target_model,
                            "messages": deepcopy(_gemini_messages(wire.messages)),
-                           "max_tokens": envelope.max_output_tokens}
+                           "max_tokens": effective_output_tokens}
                 # 同上：后台结构化任务锁 0，对话不写这个键时沿用 provider 默认。
                 temperature = self._request_temperature(envelope.original.output_format)
                 if temperature is not None:
@@ -1440,11 +1499,40 @@ class AstrBotTextProvider:
         try:
             reasoning_downgraded = False
             format_downgraded_retry = False
+            empty_stream_nonstream_retried = False
             while True:
                 try:
                     response = await dispatch_once()
                     break
                 except Exception as error:
+                    is_empty_stream_error = _is_empty_model_output_error(error)
+                    stream_visible_sent = bool(
+                        (transcript is not None and (
+                            transcript.visible_chars > 0
+                            or transcript.on_content_called
+                            or bool(transcript.calls)
+                        ))
+                        or (native_stream is not None and (
+                            native_stream.visible_chars > 0
+                            or native_stream.on_content_called
+                        ))
+                    )
+                    if (is_empty_stream_error
+                            and not empty_stream_nonstream_retried
+                            and not stream_visible_sent
+                            and (transcript is not None or native_stream is not None)):
+                        logger.warning(
+                            "[CompanionV2] 流式请求触发 EmptyModelOutputError（零可见输出），执行单次非流式重试 "
+                            "provider=%s kind=%s output_format=%s",
+                            self.provider_id, self.kind, wire.output_format,
+                        )
+                        empty_stream_nonstream_retried = True
+                        transcript = None
+                        native_stream = None
+                        if base_client is not None:
+                            native.client = base_client
+                        observed.clear()
+                        continue
                     stream_active = bool(
                         (transcript is not None and (transcript.stream is not None or transcript.chunks > 0))
                         or (native_stream is not None and native_stream.emitted)
@@ -1569,7 +1657,11 @@ class AstrBotTextProvider:
             raw = (transcript.usage_receipt if transcript is not None and transcript.usage_receipt
                    else native_stream.usage_receipt if native_stream is not None and native_stream.usage_receipt
                    else (observed[-1] if observed else None))
-            native_failure = _responses_failure(error) if self.kind == "openai_responses" else None
+            native_failure = (
+                _responses_failure(error)
+                if self.kind == "openai_responses"
+                else (ModelFailure.NATIVE_PARSE if _is_empty_model_output_error(error) else None)
+            )
             if native_failure is ModelFailure.REFUSAL:
                 try:
                     self._current()

@@ -1,6 +1,7 @@
 """Authenticated page directory; the host supplies every target and API path."""
 
 import asyncio
+import base64
 import inspect
 import json
 import math
@@ -32,6 +33,7 @@ from .browser_preferences import (
 from .display_names import display_names
 from .group_remarks import GroupRemarks
 from .identity_derivation import resolve_role_profile_name, role_display_name
+from .optional_modules import CottageModules
 from .search_catalog import build_search_catalog
 from .settings import HostControlError
 
@@ -40,9 +42,9 @@ PREFIX = "/astrbot_plugin_private_companion"
 DISPLAY_PREFERENCES_FILE = "dashboard_display_preferences.json"
 DISPLAY_PREFERENCES_KEYS = frozenset(("appearance", "followLight", "largeText"))
 OPTIONAL_DISPLAY_PREFERENCES_KEYS = frozenset(
-    ("liteRoom3D", "simplePrivate", "railHidden", "railOrder"))
+    ("liteRoom3D", "simplePrivate", "simplePrivateShowGroup", "railHidden", "railOrder"))
 # 可选键里布尔与布局两类，校验方式不同：布尔必须严格为 bool，布局是结构化的。
-BOOLEAN_DISPLAY_PREFERENCES_KEYS = frozenset(("liteRoom3D", "simplePrivate"))
+BOOLEAN_DISPLAY_PREFERENCES_KEYS = frozenset(("liteRoom3D", "simplePrivate", "simplePrivateShowGroup"))
 # 左栏导航的分组 id 与项 id 白名单。项 id 与前端 shell.js 的 RAIL_GROUPS 一致；
 # 这里只校验形状不校验具体取值，新增导航项时不必同步改后端。
 RAIL_GROUP_IDS = frozenset(("topic", "capability", "settings"))
@@ -164,6 +166,9 @@ class PageWebAPI:
     def __init__(self, controller):
         self.controller = controller
         self._display_preferences_lock = asyncio.Lock()
+        self._animation_lock = asyncio.Lock()
+        self._animation_exports = {}
+        self._modules = CottageModules()
 
     def routes(self):
         return [(PREFIX + "/page/targets", self.targets, ["GET"], "Read authorized Companion page targets"),
@@ -193,6 +198,18 @@ class PageWebAPI:
                   "Read this Dashboard user's saved room layout"),
                  (PREFIX + "/page/room-layout", self.save_room_layout, ["POST"],
                   "Save this Dashboard user's room layout"),
+                (PREFIX + "/page/optional-modules", self.optional_modules, ["GET", "POST"],
+                 "Check, install or remove Cottage modules for this Dashboard user"),
+                (PREFIX + "/page/optional-modules/content", self.optional_modules, ["GET"],
+                 "Load a locally installed Cottage module"),
+                (PREFIX + "/page/room-animation", self.room_animation, ["GET"],
+                 "Read a Cottage animation library document"),
+                (PREFIX + "/page/room-animation", self.save_room_animation, ["POST"],
+                 "Save a versioned Cottage animation library document"),
+                (PREFIX + "/page/room-animation/export", self.stage_room_animation, ["POST"],
+                 "Prepare a temporary animation export for Dashboard download"),
+                (PREFIX + "/page/room-animation/export", self.download_room_animation, ["GET"],
+                 "Download a Cottage animation export"),
                 (PREFIX + "/search/catalog", self.search_catalog, ["GET"],
                  "Read searchable model tasks, plugin schema and native extension metadata")]
 
@@ -545,6 +562,128 @@ class PageWebAPI:
             except OSError:
                 pass
 
+    async def optional_modules(self):
+        from .web_api import outcome_response
+
+        try:
+            root = getattr(self.controller, "data_root", None)
+            if request.method == "POST":
+                username = self._display_preferences_identity()
+                raw = await request.body()
+                if len(raw) > 1024:
+                    raise ValueError("invalid module request")
+                body = json.loads(raw)
+                if type(body) is not dict or set(body) - {"id", "action", "version"}:
+                    raise ValueError("invalid module request")
+                result = await self._modules.change(root, username, body.get("id"),
+                                                    body.get("action"), body.get("version"))
+            elif request.path.endswith("/content"):
+                username = self._display_preferences_identity(query_fields=("id",))
+                result = await self._modules.content(root, username, request.query.get("id"))
+            else:
+                username = self._display_preferences_identity(query_fields=("refresh",))
+                result = await self._modules.status(root, username, refresh=request.query.get("refresh") == "1")
+            return json_response(outcome_response(Outcome.success(result)), headers={"Cache-Control": "no-store"})
+        except TaskError as error:
+            return outcome_response(Outcome.failed(error.code, str(error)))
+        except (ValueError, TypeError, RecursionError):
+            return outcome_response(Outcome.failed("module_invalid", "模块清单或请求格式有误"))
+        except OSError:
+            return outcome_response(Outcome.failed("module_storage_unavailable", "模块存储暂时不可用"))
+
+    def _animation_path(self, username, scope, key):
+        room = self._room_layout_path(username, scope)
+        if type(key) is not str or not re.fullmatch(
+                r"index|resident|template-[a-f0-9]{32}|draft-(?:builtin|[a-f0-9]{32})", key):
+            raise ValueError("invalid animation key")
+        return room.parent.parent / "dashboard_room_animations" / room.stem / (key + ".json")
+
+    @staticmethod
+    def _animation_document(path):
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return {"version": "", "value": None}
+
+    async def room_animation(self):
+        from .web_api import outcome_response
+
+        try:
+            username = self._display_preferences_identity(query_fields=("scope", "key"))
+            path = self._animation_path(username, request.query.get("scope"), request.query.get("key"))
+            document = await asyncio.to_thread(self._animation_document, path)
+            return json_response(outcome_response(Outcome.success(document)), headers={"Cache-Control": "no-store"})
+        except TaskError as error:
+            return outcome_response(Outcome.failed(error.code, str(error)))
+        except (OSError, ValueError, OverflowError, RecursionError):
+            return outcome_response(Outcome.failed("room_animation_unavailable", "无法读取角色动画"))
+
+    async def save_room_animation(self):
+        from .web_api import outcome_response
+
+        try:
+            username = self._display_preferences_identity()
+            raw = await request.body()
+            if len(raw) > 96 * 1024 * 1024:
+                raise ValueError("animation document too large")
+            body = json.loads(raw.decode("utf-8"))
+            if type(body) is not dict or type(body.get("value")) is not dict:
+                raise ValueError("invalid animation document")
+            path = self._animation_path(username, body.get("scope"), body.get("key"))
+            version = uuid4().hex
+
+            def save():
+                if self._animation_document(path)["version"] != body.get("version"):
+                    return False
+                payload = json.dumps({"version": version, "value": body["value"]}, ensure_ascii=False,
+                                     allow_nan=False, separators=(",", ":")).encode("utf-8")
+                self._write_room_layout(path, payload)
+                return True
+
+            async with self._animation_lock:
+                if not await asyncio.to_thread(save):
+                    return outcome_response(Outcome.failed("room_animation_conflict", "其他页面刚更新了动画，请重新打开工作台"))
+            return outcome_response(Outcome.success({"version": version}))
+        except TaskError as error:
+            return outcome_response(Outcome.failed(error.code, str(error)))
+        except (OSError, ValueError, OverflowError, RecursionError):
+            return outcome_response(Outcome.failed("room_animation_unavailable", "保存失败，请检查草稿大小和数据目录"))
+
+    async def stage_room_animation(self):
+        from .web_api import outcome_response
+
+        try:
+            username = self._display_preferences_identity()
+            body = await request.body()
+            if len(body) > 96 * 1024 * 1024:
+                raise ValueError("export is too large")
+            payload = json.loads(body.decode("utf-8"))
+            if type(payload) is not dict or type(payload.get("data")) is not str:
+                raise ValueError("invalid export")
+            content = await asyncio.to_thread(base64.b64decode, payload["data"], validate=True)
+            ticket = uuid4().hex
+            self._animation_exports[(username, ticket)] = content
+            asyncio.get_running_loop().call_later(120, self._animation_exports.pop, (username, ticket), None)
+            return outcome_response(Outcome.success({"ticket": ticket}))
+        except TaskError as error:
+            return outcome_response(Outcome.failed(error.code, str(error)))
+        except (ValueError, OverflowError, RecursionError):
+            return outcome_response(Outcome.failed("room_animation_export_invalid", "请检查导出文件大小"))
+
+    async def download_room_animation(self):
+        from astrbot.api.web import stream_response
+        from .web_api import outcome_response
+
+        try:
+            username = self._display_preferences_identity(query_fields=("ticket",))
+            content = self._animation_exports.pop((username, request.query.get("ticket")), None)
+            if content is None:
+                raise TaskError("room_animation_export_expired", "请重新导出动画")
+            return stream_response(iter([content]), content_type="application/octet-stream",
+                                   headers={"Cache-Control": "no-store", "Content-Disposition": "attachment"})
+        except TaskError as error:
+            return outcome_response(Outcome.failed(error.code, str(error)))
+
     def _display_preferences_path(self):
         root = getattr(self.controller, "data_root", None)
         if root is None:
@@ -831,7 +970,7 @@ class PageWebAPI:
                                        "legacy",
                                        # 人格工坊按角色挂在同一张目录上：草稿属于「角色 + 宿主人格」，
                                        # 会话窗口重绑不应该让它消失。
-                                       "persona")},
+                                       "persona", "soul")},
                                    "perception_native_api": PREFIX + "/perception-native",
                                    "reality_access_api": PREFIX + "/reality-access",
                                    "screen_access_api": PREFIX + "/screen-access",
@@ -854,7 +993,7 @@ class PageWebAPI:
                                  **{name + "_api": role.get(name + "_api") for name in
                                     ("memory", "state", "life", "relationships", "growth", "reply", "model",
                                      "config", "perception_native", "reality_access", "screen_access", "persona", "legacy",
-                                     "qzone_extension", "image_material")}}
+                                     "qzone_extension", "image_material", "soul")}}
                                  for role in target["roles"]]} for target in targets]
                 return operator, GroupRemarks(runtime).apply(public), raw_targets
 

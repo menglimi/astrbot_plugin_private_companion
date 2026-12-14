@@ -45,6 +45,7 @@ from .extension_bus import (
     EXTENSION_CAPABILITY_AFTERGLOW_RECORD,
     EXTENSION_CAPABILITY_ALBUM_WRITE,
     EXTENSION_CAPABILITY_ARTIFACTS_READ,
+    EXTENSION_CAPABILITY_ROLE_ACTIVITIES_READ,
     EXTENSION_CAPABILITY_DEVICE_CONTEXT_READ,
     EXTENSION_CAPABILITY_EXTERNAL_STATE_READ,
     EXTENSION_CAPABILITY_EXTERNAL_STATE_WRITE,
@@ -773,6 +774,11 @@ class UnifiedCompanionExtensionAPI:
         ev = str(event_type or "").strip().lower()
         if not ns or not ev or not isinstance(data, dict):
             return 0
+        prefix = f"ext.{ns}."
+        if ev.startswith(prefix):
+            ev = ev[len(prefix):].strip()
+        if not ev:
+            return 0
         if not self._extension_bus.has_active_namespace(ns):
             return 0
         native_ext = getattr(self.controller, "native_extensions", None)
@@ -788,6 +794,7 @@ class UnifiedCompanionExtensionAPI:
         extension_id: str,
         *,
         capabilities=(),
+        together_tools=(),
         authorized_accounts=(),
         authorized_roles=(),
         authorized_windows=(),
@@ -802,6 +809,7 @@ class UnifiedCompanionExtensionAPI:
         return self._extension_bus.register_extension(
             extension_id,
             capabilities=capabilities,
+            together_tools=together_tools,
             authorized_accounts=authorized_accounts,
             authorized_roles=authorized_roles,
             authorized_windows=authorized_windows,
@@ -1817,6 +1825,104 @@ class UnifiedCompanionExtensionAPI:
                 if store is not None and callable(getattr(store, "artifact", None)):
                     return store
         return None
+
+    role_activity_api_version = "companion.role_activities.v1"
+
+    @staticmethod
+    def _role_activity_sources(runtime, activity):
+        """Use persisted dispatch provenance, never descriptions or private chat text."""
+        work = activity.work
+        if work is None:
+            return "unknown", "unknown"
+        request = work.request_id
+        if work.kind == "sleep":
+            if request.startswith(("daily-sleep-", "daily-nap-")):
+                return "system", "unknown"
+            if request.startswith("life-command-"):
+                return "user", "unknown"
+        if work.kind == "reading":
+            if request.startswith("scheduled-read-"):
+                return "system", "unknown"
+            if request.startswith("life-command-"):
+                return "user", "user"
+            if request.startswith("native-tool-"):
+                import json
+                from companion_v2.conversation.external_tools import CORE_TOOL_KIND_PREFIX
+                receipt = runtime.read_one("""SELECT json_extract(value, '$.arguments_json') AS args
+                    FROM runtime_metadata WHERE key = ? AND json_extract(value, '$.origin_key') = ?
+                    AND json_extract(value, '$.action') = 'role.bookshelf.start'
+                    AND json_extract(value, '$.state') = 'succeeded'""",
+                    (CORE_TOOL_KIND_PREFIX + request, work.context_key))
+                if receipt:
+                    args = json.loads(receipt["args"])
+                    if args.get("activity_id") == activity.activity_id:
+                        return args.get("schedule_source", "unknown"), args.get("selection_source", "unknown")
+        return "unknown", "unknown"
+
+    def list_role_activities(
+        self, *, extension_id: str, extension_token: str = "", user_id: str = "",
+        account_id: str = "", role_id: str = "", window_id: str = "", limit: int = 32,
+    ) -> dict[str, Any]:
+        """Current activity metadata for a single authorized private window (CEP v2)."""
+        from companion_v2.execution.models import TaskError
+
+        schema = self.role_activity_api_version
+        if type(limit) is not int or not 1 <= limit <= 100:
+            return {"ok": False, "schema": schema, "error": "invalid_limit"}
+        resolved, error = self._resolve_cep_v2_target(
+            extension_id=extension_id, extension_token=extension_token,
+            capability=EXTENSION_CAPABILITY_ROLE_ACTIVITIES_READ,
+            user_id=user_id, account_id=account_id, role_id=role_id, window_id=window_id,
+            scope="private", allow_group=False,
+        )
+        if error or not resolved or resolved.get("context") is None:
+            return {"ok": False, "schema": schema, "error": error or "target_not_found"}
+        context = resolved["context"]
+        reader = getattr(resolved["application"], "life_context", None)
+        if reader is None:
+            return {"ok": False, "schema": schema, "error": "activity_reader_unavailable"}
+        try:
+            at = reader.tasks.now()
+            with reader.runtime.read_snapshot():
+                reader.authorize(context, at)
+                owner = reader.owner(context)
+                activities = reader.life.context_activities(owner, context.scope, observed_at=at, limit=limit)
+                items = []
+                for activity in activities:
+                    work = activity.work
+                    if activity.scope != context.scope or activity.owner != owner:
+                        continue
+                    if work and work.context_key != context.key:
+                        continue
+                    source = activity.reading.source if activity.reading else work.source if work else None
+                    withdrawn = False
+                    if source:
+                        check = reader.journal.sources.validate_reference_for_audience(
+                            source, recipient=context.actor.subject, observed_at=at,
+                            expected_content_hash=work.content_hash if work else activity.reading.content_hash,
+                        )
+                        if check.failure and check.failure.code != "source_revoked":
+                            continue
+                        withdrawn = not check.is_success
+                    kind = work.kind if work else "reading" if activity.reading else "unknown"
+                    if activity.is_video_watch:
+                        kind = "video_watch"
+                    schedule, selection = self._role_activity_sources(reader.runtime, activity)
+                    items.append({
+                        "activity_id": activity.activity_id, "revision": activity.revision,
+                        "started_at": activity.started_at.isoformat(),
+                        "updated_at": activity.updated_at.isoformat(),
+                        "kind": kind, "state": activity.state.value,
+                        "schedule_source": schedule, "selection_source": selection,
+                        "source_id": source.source_id if source and not withdrawn else None,
+                        "withdrawn": withdrawn,
+                    })
+        except TaskError as exc:
+            return {"ok": False, "schema": schema, "error": exc.code}
+        return {
+            "ok": True, "schema": schema, "role_id": resolved["role_id"],
+            "window_id": resolved["window_id"], "activities": items,
+        }
 
     def read_extension_artifact(
         self,

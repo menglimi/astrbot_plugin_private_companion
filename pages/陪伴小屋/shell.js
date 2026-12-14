@@ -149,6 +149,7 @@ window.CompanionShell = (() => {
   const SIMPLE_PRIVATE_HIDDEN_SECTIONS = Object.freeze([
     "learning", "phone", "mobile", "perception", "understanding", "decision", "action", "output", "identity-groups",
   ]);
+  const SIMPLE_PRIVATE_GROUP_SECTIONS = Object.freeze(["decision", "identity-groups"]);
 
   /* 组内顺序：用户排过的 id 排前面（只认现在还在的 id），没排过的按内建顺序接在后面。
      于是「新增一个导航项」永远落在它的内建位置、且默认可见——
@@ -164,13 +165,15 @@ window.CompanionShell = (() => {
   }
 
   /* 锚点项不参与隐藏：否则用户藏光了就回不到「外观与设置」自己。 */
-  function visibleRailGroups({simplePrivate = false, order = {}, hidden = []} = {}) {
+  function visibleRailGroups({simplePrivate = false, simplePrivateShowGroup = false, order = {}, hidden = []} = {}) {
     const skip = new Set((Array.isArray(hidden) ? hidden : [])
       .filter((id) => !RAIL_ANCHORS.includes(id)));
     const orderMap = order && typeof order === "object" ? order : {};
     return RAIL_GROUPS.map(([key, group, items]) => [group, orderedItems(items, orderMap[key])
       .filter(([id]) => !skip.has(id))
-      .filter(([id]) => !simplePrivate || !SIMPLE_PRIVATE_HIDDEN_SECTIONS.includes(id))
+      .filter(([id]) => !simplePrivate
+        || !SIMPLE_PRIVATE_HIDDEN_SECTIONS.includes(id)
+        || (simplePrivateShowGroup && SIMPLE_PRIVATE_GROUP_SECTIONS.includes(id)))
       .map(([id, icon, label, kind]) => ({id, icon, label, view: kind === "view"}))])
       .filter(([, items]) => items.length);
   }
@@ -211,11 +214,72 @@ window.CompanionShell = (() => {
 
   return {
     $, $$, I,
-    STAGE_STATIONS, VIEWS, SIMPLE_PRIVATE_HIDDEN_SECTIONS, RAIL_ANCHORS,
+    STAGE_STATIONS, VIEWS, SIMPLE_PRIVATE_HIDDEN_SECTIONS, SIMPLE_PRIVATE_GROUP_SECTIONS, RAIL_ANCHORS,
     onChange, emit, paint, railHTML, railGroups, railCatalog,
     selectFurniture, selectSection, selectView, snapshot,
     get furniture() { return state.furniture; },
     get section() { return state.section; },
     get view() { return state.view; },
   };
+})();
+
+/* Persistent collapsible (<details>) state registry shared across all cottage pages.
+ * Keeps user-expanded and search-jump-expanded disclosures open across async paint()
+ * re-renders (e.g. post-save innerHTML refreshes in host-options-page / models-page). */
+window.CompanionCollapsibleState = (() => {
+  const states = new Map();
+  let listenerBound = false;
+
+  const normalizeId = id => String(id || "").trim();
+  const has = id => {
+    const key = normalizeId(id);
+    return Boolean(key && states.has(key));
+  };
+  const isOpen = (id, defaultOpen = false) => {
+    const key = normalizeId(id);
+    if (!key) return Boolean(defaultOpen);
+    return states.has(key) ? Boolean(states.get(key)) : Boolean(defaultOpen);
+  };
+  const setOpen = (id, open) => {
+    const key = normalizeId(id);
+    if (!key) return false;
+    states.set(key, Boolean(open));
+    return Boolean(open);
+  };
+  const openAttr = (id, defaultOpen = false) => (isOpen(id, defaultOpen) ? " open" : "");
+  const syncElement = details => {
+    const key = normalizeId(details?.dataset?.collapsibleId || details?.getAttribute?.("data-collapsible-id"));
+    if (!key) return false;
+    states.set(key, Boolean(details.open));
+    return true;
+  };
+  const restoreWithin = root => {
+    const scope = root && typeof root.querySelectorAll === "function"
+      ? root
+      : (typeof document !== "undefined" ? document : null);
+    if (!scope || typeof scope.querySelectorAll !== "function") return 0;
+    let count = 0;
+    for (const details of scope.querySelectorAll("details[data-collapsible-id]")) {
+      const key = normalizeId(details.dataset?.collapsibleId || details.getAttribute?.("data-collapsible-id"));
+      if (key && states.has(key)) {
+        details.open = Boolean(states.get(key));
+        count += 1;
+      }
+    }
+    return count;
+  };
+  const bindGlobalToggle = (target = typeof document !== "undefined" ? document : null) => {
+    if (listenerBound || !target || typeof target.addEventListener !== "function") return false;
+    listenerBound = true;
+    target.addEventListener("toggle", event => {
+      const el = event?.target;
+      if (el && (el.tagName === "DETAILS" || el.dataset?.collapsibleId)) {
+        syncElement(el);
+      }
+    }, true);
+    return true;
+  };
+  const clear = () => { states.clear(); };
+  bindGlobalToggle();
+  return { has, isOpen, setOpen, openAttr, syncElement, restoreWithin, bindGlobalToggle, clear };
 })();

@@ -216,8 +216,12 @@ test("入口不重建家具，只在开始与定格各写一次布局", async ()
 test("状态页搭建连续推进建造面，不切换家具布局", async () => {
   const {entrance, host} = stubDom();
   const controller = stubController();
-  const run = entrance.run(controller, host, {buildFromBottom: true});
+  const run = entrance.run(controller, host, {buildFromBottom: true, light: "day"});
+  await run.ready;
+  controller.setLight("night");
   await run.done;
+  assert.deepStrictEqual(controller.calls.filter(call => call.type === "setLight").map(call => call.name),
+    ["day", "night"], "入场结束时覆盖了刚收到的角色时段");
   const builds = controller.calls.filter(call => call.type === "constructionProgress");
   assert.ok(builds.length >= 5, `只有 ${builds.length} 个建造进度，没有连续搭建`);
   assert.strictEqual(builds[0].value, 0, "建造没有从空场景开始");
@@ -280,6 +284,20 @@ test("skip 在序列还在跑的时候就能调用", async () => {
   const elapsed = Date.now() - started;
   assert.ok(elapsed < 1500, `跳过用了 ${elapsed}ms，没有真正打断`);
   assert.strictEqual(phases.at(-1), "done");
+});
+
+test("普通和减少动效模式都等到控制器提交首帧才放行", async () => {
+  for (const reducedMotion of [false, true]) {
+    const {entrance, host} = stubDom({reducedMotion});
+    const controller = stubController();
+    let painted = false;
+    setTimeout(() => { painted = true; }, 16);
+    const run = entrance.run(controller, host, {buildFromBottom: true});
+    await run.ready;
+    assert.equal(painted, true);
+    run.skip();
+    await run.done;
+  }
 });
 
 test("减少动效偏好时不播放", async () => {
@@ -591,7 +609,10 @@ test("启动幕在首屏闸门关闭期间可见", () => {
     "启动幕没有写死在 index.html 里，加载慢时仍是一屏空白");
 });
 
-test("启动幕随机预载一张单次动图并遵从减少动态效果", () => {
+test("启动幕先展示体素小屋，慢加载才随机取一张动图并遵从减少动态效果", () => {
+  assert.match(INDEX, /class="room-boot-voxel"/);
+  assert.match(INDEX, /setTimeout\(showBootImage,1400\)/);
+  assert.match(INDEX, /clearTimeout\(timer\)[\s\S]*?boot\.remove\(\)/);
   const assets = [
     "pages/陪伴小屋/assets/room-loading-tea-coffee.webp",
     "pages/陪伴小屋/assets/room-loading-mug.webp",
@@ -751,16 +772,15 @@ test("首屏在小屋就绪前不显示任何界面", () => {
     "tokens.css 缺少小屋就绪闸门：UI 会先画出来，小屋后到");
 });
 
-test("体素包自己的 onload 只记资源到了，不直接放行首屏", () => {
-  /* 放行太早就是在动画演到一半时亮起。必须写在这一行上是因为 defer 脚本
-     按文档顺序执行，换成在末尾统一绑定的话，包可能在监听挂上之前就加载完了
-     （缓存命中时几乎必然如此），连「资源到了」都记不到。 */
-  const tag = INDEX.match(/<script[^>]*voxel-room\.js[^>]*>/);
-  assert.ok(tag, "index.html 里找不到体素包的 script 标签");
-  assert.match(tag[0], /onload="[^"]*roomAsset/, "体素包加载完没有记下资源已到");
-  assert.match(tag[0], /onerror="[^"]*roomAsset/, "体素包加载失败没有记下资源已到");
-  assert.doesNotMatch(tag[0], /roomReady/,
-    "体素包加载完就放行首屏，会让小屋在入场演到一半时突然出现");
+test("引擎仅由共享加载器启动，脚本就绪后仍等待场景首帧", () => {
+  const app = fs.readFileSync(path.join(__dirname, "..", "pages", "陪伴小屋", "app.js"), "utf8");
+  assert.equal((INDEX.match(/src="app\.js\?/g) || []).length, 1);
+  assert.match(INDEX, /<template id="roomEngine"><script src="assets\/voxel-room\.js\?v=[0-9a-f]{12}" data-voxel-engine><\/script><\/template>/);
+  assert.match(INDEX, /performanceMode==="lite"\|\|document\.hidden\)return;[\s\S]*?preload\.as="script"/);
+  const loader = app.match(/function loadRoomEngine\(\)\{([\s\S]*?)\n\}/)[1];
+  assert.match(loader, /script\.onload=[\s\S]*?roomAsset/);
+  assert.match(loader, /script\.onerror=[\s\S]*?roomAsset/);
+  assert.doesNotMatch(loader, /roomReady/);
 });
 
 test("入场定格处兜底放行首屏", () => {

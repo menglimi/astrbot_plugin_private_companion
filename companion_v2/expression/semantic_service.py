@@ -7,7 +7,7 @@ import logging
 import math
 import time
 
-from companion_v2.decision.prototype_router import PrototypeRouterCache
+from companion_v2.decision.prototype_router import PrototypeRouterCache, REACTION_EMOTION_ROUTES
 from companion_v2.decision.qq_emoji_prototypes import QQ_EMOJI_FOR_ROUTE, QQ_REACTION_ROUTES
 from companion_v2.execution.models import encode_prompt
 from companion_v2.execution.models import TaskContext, TaskError, digest, encode, require
@@ -25,6 +25,7 @@ from .reaction_configuration import read_settings as read_reaction_settings
 from .reaction_configuration import read_snapshot as read_reaction_configuration
 from .reactions import ReactionLibrary, INSTRUCTION
 from .reaction_preferences import ReactionPreferences
+from .style_vector_index import StyleVectorIndex
 logger = logging.getLogger(__name__)
 
 
@@ -86,6 +87,8 @@ class SemanticService:
             cache=shared_query_embedding_cache(cache_namespace),
         )
         self._qq_reaction_routers = PrototypeRouterCache()
+        self._reaction_emotion_routers = PrototypeRouterCache()
+        self.style_index = StyleVectorIndex()
         self.memory = MemorySemanticRecall(app.memory, self.gateway, self.store.settings)
         self.slang = GroupSlang(self)
         self.reactions = ReactionLibrary(self)
@@ -225,6 +228,66 @@ class SemanticService:
             return None
         return QQ_EMOJI_FOR_ROUTE[match.route], match.route
 
+    async def resolve_reaction_emotion_router(self, context=None):
+        """Lazily build/fetch the scoped embedding prototype router for reaction emotions.
+
+        Keyed by active embedding model fingerprint via ``PrototypeRouterCache`` so model
+        switches automatically invalidate stale centroids. Strictly Fails Open to ``None``
+        when semantic retrieval or the embedding provider is unavailable.
+        """
+        if self.closed:
+            return None
+        cfg = self.store.settings()
+        if not cfg["enabled"]:
+            return None
+        provider_id = cfg["embedding_provider"]
+        gateway = self.gateway
+        try:
+            model_id = gateway.port.binding(provider_id, "embedding")
+        except Exception:
+            return None
+        if not model_id:
+            return None
+        batch_size = min(32, max(1, int(cfg.get("batch_size", 24))))
+
+        async def embed_anchors(texts):
+            async def embed_chunk(chunk):
+                binding, vectors = await gateway.embed("reaction-emotion-prototypes", chunk, provider_id)
+                if binding != model_id:
+                    raise TaskError("embedding_provider_changed", "reaction emotion embedding provider changed")
+                return vectors
+
+            tasks = [
+                asyncio.create_task(embed_chunk(texts[start:start + batch_size]))
+                for start in range(0, len(texts), batch_size)
+            ]
+            try:
+                batches = await asyncio.gather(*tasks)
+            finally:
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+            return [vector for batch in batches for vector in batch]
+
+        try:
+            router = await self._reaction_emotion_routers.get_or_build(
+                model_id=model_id,
+                routes=REACTION_EMOTION_ROUTES,
+                embed_fn=embed_anchors,
+            )
+        except Exception as exc:
+            logger.debug(
+                "[CompanionV2] reaction_emotion_router_ready=false reason=%s",
+                getattr(exc, "code", type(exc).__name__),
+            )
+            return None
+        if router is None or not router.is_ready:
+            return None
+        if context is not None:
+            self.check(context)
+        return router
+
     @staticmethod
     def reaction_enabled(context, cfg):
         scope_setting = "reactions_group_enabled" if context.scope.kind is ScopeKind.GROUP else "reactions_private_enabled"
@@ -272,7 +335,10 @@ class SemanticService:
                 return False
             if item["kind"] == "reaction" and not self.reaction_enabled(context, cfg):
                 return False
-        current = self.store.get(item["owner"], item["kind"], item["id"])
+        try:
+            current = self.store.get(item["owner"], item["kind"], item["id"], include_content=False)
+        except TypeError:
+            current = self.store.get(item["owner"], item["kind"], item["id"])
         if not current["enabled"] or current["revision"] != item["revision"]:
             return False
         return self.slang.validate(item, context) if item["kind"] == "slang" else True
@@ -982,6 +1048,9 @@ class SemanticService:
             await asyncio.gather(*tasks, return_exceptions=True)
         await self._qq_reaction_routers.cancel_pending()
         self._qq_reaction_routers.clear()
+        await self._reaction_emotion_routers.cancel_pending()
+        self._reaction_emotion_routers.clear()
+        self.style_index.invalidate()
         self.reactions.clear_lookups()
         self.news_context.close()
         self.gateway.clear()
@@ -995,6 +1064,9 @@ class SemanticService:
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         await self._qq_reaction_routers.cancel_pending()
+        await self._reaction_emotion_routers.cancel_pending()
+        self._reaction_emotion_routers.clear()
+        self.style_index.invalidate()
         self.gateway.clear()
         self.gateway.timeout = result["timeout_seconds"]
         self.memory.continuations.clear()
@@ -1005,6 +1077,48 @@ class SemanticService:
         self._record_reaction_collection_success()
         self._clear_provider_circuits()
         return result
+
+    def peek_style_query_vector(self, context, query_text, *, owner_key=None):
+        """Synchronously read a cached query embedding for style recall with zero API calls."""
+        if not isinstance(query_text, str) or not query_text.strip():
+            return None
+        cfg = self.store.settings()
+        if not cfg.get("enabled"):
+            return None
+        provider_id = str(cfg.get("embedding_provider") or "").strip()
+        primary_owner = owner_key or self.owner(context)
+        alternates = () if primary_owner == self.owner(context) else (self.owner(context),)
+        return self.style_index.peek_cached_query_vector(
+            self.gateway,
+            primary_owner,
+            query_text,
+            provider_id=provider_id,
+            alternate_owners=alternates,
+        )
+
+    async def prepare_style_recall(self, context, rules, *, owner_key=None, query_text=""):
+        """Index adopted expression rules and resolve the query vector reusing shared cache."""
+        cfg = self.store.settings()
+        if not cfg.get("enabled"):
+            return None
+        provider_id = str(cfg.get("embedding_provider") or "").strip()
+        primary_owner = owner_key or self.owner(context)
+        indexed = await self.style_index.ensure_indexed(
+            primary_owner,
+            rules,
+            gateway=self.gateway,
+            provider_id=provider_id,
+        )
+        if not indexed or not isinstance(query_text, str) or not query_text.strip():
+            return None
+        alternates = () if primary_owner == self.owner(context) else (self.owner(context),)
+        return await self.style_index.embed_query_reusing_cache(
+            self.gateway,
+            primary_owner,
+            query_text,
+            provider_id=provider_id,
+            alternate_owners=alternates,
+        )
 
     def status(self):
         cfg = self.store.settings()

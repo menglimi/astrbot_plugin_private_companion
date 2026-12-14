@@ -1362,7 +1362,8 @@ test('knowledge sources are selected from the official AstrBot catalogue', async
   assert.match(painted, /角色资料\.md/);
   assert.match(painted, /data-wb-source-base="kb-1"/);
   assert.match(painted, /data-wb-source-document="kb-1"/);
-  assert.doesNotMatch(painted, /import_paths/);
+  assert.match(painted, /import_enabled/);
+  assert.match(painted, /import_paths/);
   assert.equal(instance.state.container.fields.source_ids.kind, 'text');
   assert.equal(instance.state.container.fields.source_ids.input, 'source-checklist');
 });
@@ -1943,8 +1944,7 @@ test('world knowledge and member clues can live on separate page views of one co
 
   const exposed = [...worldFields, ...clueFields];
   assert.equal(exposed.length, new Set(exposed).size);
-  const visibleKnowledgeFields = Object.keys(NEW_KINDS.knowledge.settings)
-    .filter(name => !['import_enabled', 'import_paths'].includes(name));
+  const visibleKnowledgeFields = Object.keys(NEW_KINDS.knowledge.settings);
   assert.deepEqual([...exposed].sort(), plain(visibleKnowledgeFields).sort());
 });
 

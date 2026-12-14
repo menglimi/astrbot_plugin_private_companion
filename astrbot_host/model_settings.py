@@ -10,6 +10,8 @@ from companion_v2.foundation.refs import ScopeKind
 from companion_v2.model_gateway.fallbacks import fallback_ids
 from companion_v2.model_gateway.models import (
     BACKGROUND_REASONING_POLICIES,
+    BACKGROUND_STREAMING_POLICIES,
+    DEFAULT_BACKGROUND_STREAMING_POLICY,
     DEFAULT_BACKGROUND_REASONING_POLICY,
     MAX_MODEL_OUTPUT_TOKENS,
     REASONING_POLICIES,
@@ -268,6 +270,143 @@ def background_reasoning_policy_resolver(config_reader):
                         return "inherit"
                     return cleaned
         return DEFAULT_BACKGROUND_REASONING_POLICY
+    return resolve
+
+
+MIN_BACKGROUND_THINKING_OUTPUT_CAP = 256
+MAX_BACKGROUND_THINKING_OUTPUT_CAP = 1_048_576
+
+
+def normalize_background_thinking_max_output_tokens(
+    value,
+    *,
+    strict: bool = False,
+) -> int | None:
+    """Normalize optional ``background_thinking_max_output_tokens`` override.
+
+    - ``None``, ``""``, ``0``, and ``"0"`` all normalize to ``None`` (auto: follow
+      provider ceiling without artificial truncation).
+    - Positive integers are validated/clamped to ``[256, 1048576]``.
+    - Raises ``ValueError`` on invalid/out-of-range values when ``strict=True``.
+    """
+    if value is None:
+        return None
+    if type(value) is bool:
+        if strict:
+            raise ValueError("background thinking max output tokens must be 0 (auto) or an integer between 256 and 1048576")
+        return None
+    parsed: int | None = None
+    if type(value) is int:
+        parsed = value
+    elif isinstance(value, str):
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        try:
+            parsed = int(cleaned)
+        except ValueError as error:
+            if strict:
+                raise ValueError("background thinking max output tokens must be 0 (auto) or an integer between 256 and 1048576") from error
+            return None
+    else:
+        if strict:
+            raise ValueError("background thinking max output tokens must be 0 (auto) or an integer between 256 and 1048576")
+        return None
+    if parsed == 0:
+        return None
+    if parsed < 0:
+        if strict:
+            raise ValueError("background thinking max output tokens must be 0 (auto) or an integer between 256 and 1048576")
+        return None
+    if parsed < MIN_BACKGROUND_THINKING_OUTPUT_CAP or parsed > MAX_BACKGROUND_THINKING_OUTPUT_CAP:
+        if strict:
+            raise ValueError(
+                f"background thinking max output tokens must be 0 (auto) or between "
+                f"{MIN_BACKGROUND_THINKING_OUTPUT_CAP} and {MAX_BACKGROUND_THINKING_OUTPUT_CAP}"
+            )
+        return max(MIN_BACKGROUND_THINKING_OUTPUT_CAP, min(MAX_BACKGROUND_THINKING_OUTPUT_CAP, parsed))
+    return parsed
+
+
+def background_thinking_output_cap_resolver(config_reader):
+    """Resolve optional plugin-level thinking output cap override for background tasks.
+
+    Returns ``None`` by default (auto / follow provider ceiling), or a positive int
+    in ``[256, 1048576]`` when ``model.background_thinking_max_output_tokens`` is set.
+    """
+    def resolve(_context, profile):
+        if getattr(profile, "lane", None) is None or profile.lane.value != "background":
+            return None
+        config = config_reader() if callable(config_reader) else config_reader
+        model_cfg = config.get("model", {}) if isinstance(config, Mapping) else {}
+        if isinstance(model_cfg, Mapping) and "background_thinking_max_output_tokens" in model_cfg:
+            return normalize_background_thinking_max_output_tokens(
+                model_cfg.get("background_thinking_max_output_tokens"),
+                strict=False,
+            )
+        return None
+    return resolve
+
+
+def normalize_background_streaming_policy(
+    value,
+    *,
+    default: str = DEFAULT_BACKGROUND_STREAMING_POLICY,
+    strict: bool = False,
+) -> str:
+    """Normalize plugin-level ``background_streaming_policy`` (default ``inherit``).
+
+    Accepts ``inherit`` (default), ``on`` / ``True``, and ``off`` / ``False``.
+    """
+    if value is None:
+        return default
+    if type(value) is bool:
+        return "on" if value else "off"
+    if type(value) is not str:
+        if strict:
+            raise ValueError("background streaming policy must be inherit, on, or off")
+        return default
+    cleaned = value.strip().lower()
+    if not cleaned:
+        return default
+    if cleaned in ("true", "1", "enabled"):
+        return "on"
+    if cleaned in ("false", "0", "disabled"):
+        return "off"
+    if cleaned in BACKGROUND_STREAMING_POLICIES:
+        return cleaned
+    if strict:
+        raise ValueError("background streaming policy must be inherit, on, or off")
+    return default
+
+
+def background_streaming_policy_resolver(config_reader):
+    """Resolve opt-in per-channel background streaming policy (defaults to ``inherit``).
+
+    - Foreground tasks always return ``None`` (never altered).
+    - Explicit per-task overrides in ``model.streaming_policies[kind]`` win.
+    - Global ``model.background_streaming_policy`` defaults to ``"inherit"``,
+      strictly preserving user/provider streaming settings unless opted in.
+    """
+    def resolve(_context, profile):
+        if getattr(profile, "lane", None) is None or profile.lane.value != "background":
+            return None
+        config = config_reader() if callable(config_reader) else config_reader
+        model_cfg = config.get("model", {}) if isinstance(config, Mapping) else {}
+        if isinstance(model_cfg, Mapping):
+            per_task = model_cfg.get("streaming_policies")
+            if isinstance(per_task, Mapping) and profile.kind in per_task:
+                resolved_task = normalize_background_streaming_policy(
+                    per_task.get(profile.kind), default="",
+                )
+                if resolved_task in BACKGROUND_STREAMING_POLICIES:
+                    return resolved_task
+            if "background_streaming_policy" in model_cfg:
+                return normalize_background_streaming_policy(
+                    model_cfg.get("background_streaming_policy"),
+                    default=DEFAULT_BACKGROUND_STREAMING_POLICY,
+                )
+        return DEFAULT_BACKGROUND_STREAMING_POLICY
     return resolve
 
 

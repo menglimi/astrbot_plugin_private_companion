@@ -854,7 +854,9 @@ class RealityTouchCameraMixin:
                 continue
             started = time.time()
             try:
-                call = provider.text_chat(prompt=prompt, image_urls=[data_url], max_tokens=420)
+                from astrbot_host.aux_llm import safe_aux_text_chat
+
+                call = safe_aux_text_chat(provider, prompt=prompt, image_urls=[data_url], max_tokens=420)
                 timeout = _safe_int(getattr(self, "reality_touch_camera_analysis_timeout_seconds", 25), 25, 5, 90)
                 result = await asyncio.wait_for(call, timeout=timeout)
                 completion = str(getattr(result, "completion_text", result) or "").strip()

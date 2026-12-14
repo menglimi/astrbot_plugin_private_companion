@@ -405,13 +405,20 @@ def _select_routed_llm_chain(application: Any, context: Any, at: datetime) -> tu
     return "", "", ()
 
 
-async def _invoke_native_text_chat(native: Any, *, user_prompt: str, model: str = "") -> str:
+async def _invoke_native_text_chat(
+    native: Any,
+    *,
+    user_prompt: str,
+    model: str = "",
+    max_tokens: int = 64,
+) -> str:
     kwargs: dict[str, Any] = {
         "prompt": user_prompt,
         "system_prompt": LLM_POSTURE_SYSTEM_PROMPT,
     }
+    effective_tokens = max(1, int(max_tokens))
     try:
-        response = await native.text_chat(**kwargs, max_tokens=64, **({"model": model} if model else {}))
+        response = await native.text_chat(**kwargs, max_tokens=effective_tokens, **({"model": model} if model else {}))
     except TypeError:
         try:
             response = await native.text_chat(**kwargs)
@@ -425,7 +432,8 @@ async def _invoke_native_text_chat(native: Any, *, user_prompt: str, model: str 
 
 async def _invoke_local_provider(provider: Any, context: TaskContext, *, user_prompt: str,
                                  model: str, at: datetime, application: Any = None,
-                                 reasoning_policy: str = "inherit") -> str:
+                                 reasoning_policy: str = "inherit",
+                                 max_output_tokens: int | None = None) -> str:
     from companion_v2.model_gateway.aux_dispatch import build_live_aux_fence
 
     trigger = BackgroundPromptTrigger(
@@ -450,10 +458,14 @@ async def _invoke_local_provider(provider: Any, context: TaskContext, *, user_pr
         runtime=getattr(application, "runtime", None),
         tasks=getattr(application, "tasks", None),
     )
+    if type(max_output_tokens) is int and max_output_tokens > 0:
+        resolved_budget = max_output_tokens
+    else:
+        resolved_budget = min(128, int(getattr(provider, "maximum_output_tokens", 128) or 128))
     envelope = ModelEnvelope(
         prompt_request,
         LLM_POSTURE_SYSTEM_PROMPT,
-        min(128, int(getattr(provider, "maximum_output_tokens", 128) or 128)),
+        resolved_budget,
         "passive-cadence",
         model_override=model,
         provider_capabilities=getattr(provider, "capabilities", ("text",)),
@@ -496,9 +508,11 @@ async def _classify_posture_via_routed_llm(
         recent_dialogue=recent_dialogue,
     )
     from companion_v2.model_gateway.aux_dispatch import (
+        adapt_aux_llm_output_tokens,
         adapt_aux_llm_timeout,
         prefer_fast_non_thinking_providers,
         resolve_aux_reasoning_policy,
+        resolve_aux_thinking_output_cap,
     )
     router = getattr(application, "router", None) or getattr(getattr(application, "gateway", None), "router", None)
     primary_binding = getattr(providers[0], "binding", None)
@@ -510,6 +524,7 @@ async def _classify_posture_via_routed_llm(
         selected_provider_id=primary_provider_id,
         at=at,
     )
+    thinking_output_cap = resolve_aux_thinking_output_cap(router, context, kind)
     ordered = prefer_fast_non_thinking_providers(
         providers,
         primary_model=primary_model,
@@ -529,17 +544,38 @@ async def _classify_posture_via_routed_llm(
         if remaining <= 0.05:
             break
         native = _unwrap_router_provider(local_provider)
+        target_model = cand_model or getattr(local_provider, "model", "")
         try:
             if native is not None:
+                native_budget = adapt_aux_llm_output_tokens(
+                    64,
+                    local_provider,
+                    model_name=target_model,
+                    reasoning_policy=effective_reasoning_policy,
+                    thinking_output_cap=thinking_output_cap,
+                )
                 raw = await asyncio.wait_for(
-                    _invoke_native_text_chat(native, user_prompt=user_prompt, model=cand_model),
+                    _invoke_native_text_chat(
+                        native,
+                        user_prompt=user_prompt,
+                        model=cand_model,
+                        max_tokens=native_budget,
+                    ),
                     timeout=remaining,
                 )
             elif callable(getattr(local_provider, "generate", None)):
+                local_budget = adapt_aux_llm_output_tokens(
+                    128,
+                    local_provider,
+                    model_name=target_model,
+                    reasoning_policy=effective_reasoning_policy,
+                    thinking_output_cap=thinking_output_cap,
+                )
                 raw = await asyncio.wait_for(
                     _invoke_local_provider(local_provider, context, user_prompt=user_prompt,
                                            model=cand_model, at=at, application=application,
-                                           reasoning_policy=effective_reasoning_policy),
+                                           reasoning_policy=effective_reasoning_policy,
+                                           max_output_tokens=local_budget),
                     timeout=remaining,
                 )
             else:

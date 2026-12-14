@@ -61,5 +61,6 @@
   "soul-panel.css",
   "context-editor-panel.css",
   "config-tiers-preset-diff.css",
-  "experience-presets.css"
+  "experience-presets.css",
+  "room-animation.css"
 ]

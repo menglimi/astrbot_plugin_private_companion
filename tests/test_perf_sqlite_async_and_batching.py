@@ -472,10 +472,11 @@ class JournalBatchingAndDreamCacheTests(LifeContextFixture):
             )
         self.assertEqual(ctx.exception.code, "source_revoked")
 
-    def test_read_last_dream_projection_caches_fallback_past_over_budget_dream(self):
+    def test_read_last_dream_projection_caches_latest_dream_after_a_long_history(self):
         src_ref = self.event("dream-src").source
+        latest_source = self.event("latest-dream-src").source
         prev_ref: JournalRef | None = None
-        # Build 64-node diary chain + 1 valid dream (64 total) + 1 over-budget dream (65 total).
+        # The more recent dream has 65 entries in its dependency graph.
         for i in range(63):
             local_date = (NOW - timedelta(days=80 - i)).date().isoformat()
             key = JournalKey(self.owner, JournalKind.DIARY, local_date)
@@ -490,7 +491,6 @@ class JournalBatchingAndDreamCacheTests(LifeContextFixture):
             r = self.journal.save(draft, operation_id=f"op-d-{i}", expected_revision=0, observed_at=NOW)
             prev_ref = JournalRef(key, r.head.revision)
 
-        # Dream 1: 64 reachable ancestors (valid!).
         d1_date = (NOW - timedelta(days=2)).date().isoformat()
         d1_key = JournalKey(self.owner, JournalKind.DREAM, d1_date)
         d1_draft = JournalDraft(
@@ -506,16 +506,15 @@ class JournalBatchingAndDreamCacheTests(LifeContextFixture):
         d1_r = self.journal.save(d1_draft, operation_id="op-dream-1", expected_revision=0, observed_at=NOW)
         d1_ref = JournalRef(d1_key, d1_r.head.revision)
 
-        # Dream 2: 65 reachable ancestors (exceeds 64 budget -> TaskError journal_dependency_limit).
         d2_date = (NOW - timedelta(days=1)).date().isoformat()
         d2_key = JournalKey(self.owner, JournalKind.DREAM, d2_date)
         d2_draft = JournalDraft(
             context=JournalContext(d2_key, self.context.scope, "UTC"),
             origin=JournalOrigin.GENERATED,
             form="dream",
-            body="too deep dream",
+            body="latest dream",
             recall=DreamRecall.FULL,
-            sources=(src_ref,),
+            sources=(latest_source,),
             journals=(d1_ref,),
         )
         self.journal.save(d2_draft, operation_id="op-dream-2", expected_revision=0, observed_at=NOW)
@@ -523,8 +522,8 @@ class JournalBatchingAndDreamCacheTests(LifeContextFixture):
         app = NS(role_journal=self.journal, now=lambda: NOW)
         first = read_last_dream_projection(app, self.runtime, self.context, now=NOW)
         self.assertIsNotNone(first)
-        self.assertEqual(first["local_date"], d1_date)
-        self.assertEqual(first["summary"], "valid dream summary")
+        self.assertEqual(first["local_date"], d2_date)
+        self.assertEqual(first["summary"], "latest dream")
 
         # Unrelated INSERT INTO sources must NOT invalidate cached dream projection.
         self.event("unrelated-chat-for-dream")
@@ -532,13 +531,17 @@ class JournalBatchingAndDreamCacheTests(LifeContextFixture):
             self.journal, "get_for_audience", side_effect=AssertionError("warm dream cache must not re-validate")
         ):
             second = read_last_dream_projection(app, self.runtime, self.context, now=NOW)
-        self.assertEqual(second["local_date"], d1_date)
+        self.assertEqual(second["local_date"], d2_date)
         # Returned dict must be isolated from cached state.
         second["summary"] = "mutated-by-caller"
         third = read_last_dream_projection(app, self.runtime, self.context, now=NOW)
-        self.assertEqual(third["summary"], "valid dream summary")
+        self.assertEqual(third["summary"], "latest dream")
 
-        # Revoking the dream's source must immediately invalidate the cached projection.
+        # Fall back only when the latest dream has actually become unavailable.
+        self.journal.sources.revoke(latest_source, expected_governance_revision=1, observed_at=NOW).unwrap()
+        fallback = read_last_dream_projection(app, self.runtime, self.context, now=NOW)
+        self.assertEqual(fallback["local_date"], d1_date)
+        self.assertEqual(fallback["summary"], "valid dream summary")
         self.journal.sources.revoke(src_ref, expected_governance_revision=1, observed_at=NOW).unwrap()
         after_revoke = read_last_dream_projection(app, self.runtime, self.context, now=NOW)
         self.assertIsNone(after_revoke)

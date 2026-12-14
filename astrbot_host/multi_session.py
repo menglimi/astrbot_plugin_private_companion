@@ -94,6 +94,8 @@ from .live_provider_catalog import (
 from .model_settings import (
     PROVIDER_OUTPUT_FLOOR,
     background_reasoning_policy_resolver,
+    background_thinking_output_cap_resolver,
+    background_streaming_policy_resolver,
     conversation_provider_resolver,
     host_fallback_provider_resolver,
     live_global_auto_provider,
@@ -729,6 +731,16 @@ class MultiHostSession:
                 if config_reader is not None
                 else None
             ),
+            thinking_output_cap_resolver=(
+                background_thinking_output_cap_resolver(config_reader)
+                if config_reader is not None
+                else None
+            ),
+            streaming_policy_resolver=(
+                background_streaming_policy_resolver(config_reader)
+                if config_reader is not None
+                else None
+            ),
             provider_lookup=self._load_model_provider,
             live_provider_ids=self._live_provider_ids,
             catalog_signature=self._catalog_signature,
@@ -758,6 +770,22 @@ class MultiHostSession:
         self.application = self.host.application
         self.application.group_roster = self.group_roster
         self.application.host_context = native_context
+        from companion_v2.conversation.history_compaction import GroupTopicCardCache
+        self.group_topic_cards = GroupTopicCardCache()
+        self._group_topic_card_cursors: dict[str, int] = {}
+        self.application.group_topic_cards = self.group_topic_cards
+        from .group_debounce import GroupRhythmRuntime
+        participation_owner = getattr(getattr(self.application, "tools", None), "group_participation", None)
+        self.group_rhythm = (
+            GroupRhythmRuntime(
+                participation_owner.admission,
+                now=self.now,
+                on_wake=self._on_group_rhythm_wake,
+            )
+            if participation_owner is not None and getattr(participation_owner, "admission", None) is not None
+            else None
+        )
+        self.application.group_rhythm_runtime = self.group_rhythm
         from .external_memory import (
             background_external_memory_reader,
             resolve_default_persona_id,
@@ -1779,6 +1807,13 @@ class MultiHostSession:
                                   speaker_id=captured.principal.native_account_id,
                                   received_at=captured.at, event_id=captured.event_id,
                                   turn_intent_bundle=existing_event_bundle)
+                rhythm_runtime = getattr(self, "group_rhythm", None)
+                if rhythm_runtime is not None:
+                    rhythm_runtime.preempt_on_message(
+                        context,
+                        timestamp=captured.at.timestamp(),
+                        already_observed=callable(observe_early),
+                    )
                 speaker_text = latest_native_text if isinstance(latest_native_text, str) else captured.text
                 def record_group_observation():
                     self._record_platform_names(event, context)
@@ -1830,6 +1865,8 @@ class MultiHostSession:
                             self.application.reply_settings.snapshot, context.actor, context, self.now(),
                         )
                     settings = {key.removeprefix(GROUP + "."): value for key, value in reply_snapshot.values.items()}
+                    resolved_talk_value = self._resolve_group_talk_value(settings, reply_snapshot)
+                    settings["group_talk_value"] = resolved_talk_value
                     projection = next((persona for persona in self.bridge.groups.personas.values()
                                        if persona.bot_id == context.scope.bot_id and persona.role == captured.role), None)
                     from .core_reply_decision import group_admission_pre_gate_active
@@ -1939,6 +1976,15 @@ class MultiHostSession:
                                     reason, gate.get("decision"), gate.get("score"),
                                     gate.get("pending"), gate.get("replies"))
                                 reason = ""
+                    if not reason and resolved_talk_value > 0.0:
+                        rhythm_runtime = getattr(self, "group_rhythm", None)
+                        if rhythm_runtime is not None:
+                            rhythm_runtime.schedule_silent_view(
+                                context,
+                                talk_value=resolved_talk_value,
+                                event=event,
+                                settings=settings,
+                            )
                     if not reason and facts["has_image"] and self.core_reply_observations is not None:
                         try:
                             self.core_reply_observations.media(event, {
@@ -2197,6 +2243,7 @@ class MultiHostSession:
                 at=now,
                 voice_policy=voice_hint,
                 rest_or_busy_active=True,
+                host_context=getattr(getattr(self, "bridge", None), "context", None),
                 include_group_decision=False,
             )
             return (
@@ -2345,6 +2392,7 @@ class MultiHostSession:
                 private_tool_groups = None
                 captured_voice_policy, voice_settings_available = None, False
                 captured_outbound_settings = None
+                captured_group_talk_value = self._resolve_group_talk_value({})
                 gate_engines = MULTIMODAL_GATE_DEFAULTS
                 astrbot_animated_image_understanding_enabled = False
                 forward_adaptation_enabled = True
@@ -2430,6 +2478,11 @@ class MultiHostSession:
                             captured_outbound_settings = dict(OUTBOUND_DEFAULTS)
                         captured_outbound_settings["image_position"] = snapshot.values.get(
                             GROUP + ".image_position", "after_text")
+                        captured_outbound_settings["group_auto_quote_policy"] = self._resolve_group_auto_quote_policy(snapshot)
+                        captured_group_talk_value = self._resolve_group_talk_value(
+                            {key.removeprefix(GROUP + "."): value for key, value in snapshot.values.items()},
+                            snapshot,
+                        )
                         voice_settings_available = True
                     except Exception as error:
                         logger.warning("[CompanionV2] 核心回复文字设置暂不可读，保留宿主发送 error_type=%s", type(error).__name__)
@@ -2473,13 +2526,18 @@ class MultiHostSession:
                 perception_policy = None
                 static_contract_features = None
                 static_material_rules = None
+                message_alias_map = None
+                message_alias_meta = None
                 native_contact_parts = ()
                 context_materials, preparation_steps = (), ()
                 presealed_laya_decision = None
                 presealed_laya_cache = None
                 presealed_style_decision = None
                 try:
-                    from .core_reply_context import build_core_reply_prompt_async
+                    from .core_reply_context import (
+                        build_core_reply_prompt_async,
+                        prepare_live_style_recall,
+                    )
                     if not group_admission or group_admission.get("reason") != "repeat":
                         build_started_at = self.now()
                         from .external_memory import prepare_external_memory
@@ -2527,6 +2585,7 @@ class MultiHostSession:
                                     scope_kind=channel,
                                     at=self.now(),
                                     voice_policy=voice_hint,
+                                    host_context=getattr(getattr(self, "bridge", None), "context", None),
                                     group_admission=group_admission,
                                     group_trigger=group_trigger,
                                     include_group_decision=(channel == "group"),
@@ -2610,12 +2669,18 @@ class MultiHostSession:
                                 self.bridge.context, self.application, context, captured,
                             )
 
+                        async def _prepare_style_vector():
+                            return await prepare_live_style_recall(
+                                self.application, context, captured,
+                            )
+
                         (
                             keyword_entries,
                             health_material,
                             external_memory,
                             official_knowledge_hits,
                             private_group_context,
+                            style_query_vector,
                         ) = await asyncio.gather(
                             _load_keywords(),
                             self._huawei_health_material(context, self.now()),
@@ -2623,11 +2688,22 @@ class MultiHostSession:
                             prepare_official_knowledge_hits(
                                 self.application, context, getattr(captured, "text", "") or ""),
                             self._private_group_context(context, captured),
+                            _prepare_style_vector(),
                         )
                         prompt_at = self.now()
+                        group_topic_card = (
+                            self._resolve_group_topic_card(context)
+                            if channel == "group"
+                            else None
+                        )
                         # 组装提示词要遍历来源依赖并逐节点读库；放在事件循环上会
                         # 让整条消息（以及同进程的群聊）一起卡住十几秒。
                         # 这一步是纯读：放到工作线程，锁仍是同一把，顺序不变。
+                        from .core_reply_context import extract_style_laya_selected_ids
+                        style_laya_selected_ids = (
+                            extract_style_laya_selected_ids(laya_turn_bundle)
+                            or extract_style_laya_selected_ids(presealed_laya_decision)
+                        )
                         prompt = await build_core_reply_prompt_async(
                             self.application, context, captured, at=prompt_at,
                             keyword_materials=keyword_entries,
@@ -2637,7 +2713,10 @@ class MultiHostSession:
                             private_group_context=private_group_context,
                             official_knowledge_hits=official_knowledge_hits,
                             laya_decision=presealed_laya_decision,
-                            prewarm=prewarm)
+                            prewarm=prewarm,
+                            style_query_vector=style_query_vector,
+                            style_laya_selected_ids=style_laya_selected_ids,
+                            group_topic_card=group_topic_card)
                         prompt_instruction = getattr(prompt, "context_instruction", prompt.instruction)
                         prompt_context_instruction = prompt_instruction
                         prompt_context_blocks = getattr(prompt, "context_blocks", ())
@@ -2655,6 +2734,8 @@ class MultiHostSession:
                         perception_policy = getattr(prompt, "perception_policy", None)
                         static_contract_features = getattr(prompt, "static_contract_features", None)
                         static_material_rules = getattr(prompt, "static_material_rules", None)
+                        message_alias_map = getattr(prompt, "message_alias_map", None)
+                        message_alias_meta = getattr(prompt, "message_alias_meta", None)
                         native_contact_parts = getattr(prompt, "native_contact_parts", ())
                         preparation_steps = ({"name": "context_build", "state": "returned",
                             "started_at": stamp(build_started_at), "finished_at": stamp(self.now()),
@@ -2834,6 +2915,10 @@ class MultiHostSession:
                     "perception_policy": perception_policy,
                     "static_contract_features": static_contract_features,
                     "static_material_rules": static_material_rules,
+                    **({"message_alias_map": dict(message_alias_map)} if isinstance(message_alias_map, Mapping) and message_alias_map else {}),
+                    **({"message_alias_meta": dict(message_alias_meta)} if isinstance(message_alias_meta, Mapping) and message_alias_meta else {}),
+                    **({"group_talk_value": captured_group_talk_value} if channel == "group" else {}),
+                    **({"group_rhythm_runtime": self.group_rhythm} if channel == "group" and getattr(self, "group_rhythm", None) is not None else {}),
                     "context_materials": context_materials,
                     "preparation_steps": preparation_steps,
                     "expression_signal_ids": expression_signal_ids,
@@ -2899,6 +2984,108 @@ class MultiHostSession:
                         end_inflight_turn(self.runtime, inflight_context_key, inflight_turn_id)
                     if presence is not None and typing_context is not None:
                         presence.finish_native_reply(typing_context, typing_turn)
+
+    def _resolve_group_topic_card(self, context):
+        """Return or incrementally update the bounded 5-bucket topic card for a group window."""
+        cache = getattr(self, "group_topic_cards", None)
+        if cache is None or context is None:
+            return None
+        scope = getattr(context, "scope", None)
+        group_key = str(getattr(scope, "key", "") or getattr(context, "key", "") or "").strip()
+        if not group_key:
+            return None
+        try:
+            participation = getattr(getattr(self.application, "tools", None), "group_participation", None)
+            admission = getattr(participation, "admission", None)
+            if admission is not None and hasattr(admission, "observations") and callable(getattr(admission, "_key", None)):
+                obs = tuple(admission.observations.get(admission._key(context), ()) or ())
+                window_size = 16
+                if len(obs) > window_size:
+                    evicted_slice = obs[:-window_size]
+                    cursors = getattr(self, "_group_topic_card_cursors", None)
+                    if not isinstance(cursors, dict):
+                        cursors = {}
+                        self._group_topic_card_cursors = cursors
+                    prev_seen = int(cursors.get(group_key, 0) or 0)
+                    if prev_seen > len(evicted_slice):
+                        prev_seen = 0
+                    newly_evicted = evicted_slice[prev_seen:]
+                    if newly_evicted:
+                        messages = [
+                            {"role": "user", "content": str(item.get("text") or "").strip()}
+                            for item in newly_evicted
+                            if isinstance(item, Mapping) and str(item.get("text") or "").strip()
+                        ]
+                        if messages:
+                            cache.update(group_key, messages)
+                        cursors[group_key] = len(evicted_slice)
+        except Exception as error:
+            logger.debug("[CompanionV2] 群聊话题卡增量更新降级 error_type=%s", type(error).__name__)
+        return cache.get(group_key)
+
+    def _raw_runtime_config(self) -> dict:
+        reader = getattr(self, "_config_reader", None)
+        if not callable(reader):
+            return {}
+        try:
+            raw = reader()
+        except Exception:
+            return {}
+        if not isinstance(raw, Mapping):
+            return {}
+        runtime_cfg = raw.get("runtime")
+        return dict(runtime_cfg) if isinstance(runtime_cfg, Mapping) else {}
+
+    async def _on_group_rhythm_wake(self, context, decision, *, reason="silent_view", event=None,
+                                    prepared=None, watch=None):
+        """Record/review a matured wait-watch or silent-view wake without colliding with live turns."""
+        participation = getattr(getattr(self.application, "tools", None), "group_participation", None)
+        admission = getattr(participation, "admission", None)
+        if admission is not None:
+            has_live = getattr(admission, "has_concurrent_or_newer_core_turn", None)
+            if callable(has_live) and has_live(context, "__rhythm_wake__"):
+                return None
+        logger.info(
+            "[CompanionV2] 群聊节律定时器唤醒 reason=%s decision=%s prob=%.4f scope=%s",
+            reason,
+            getattr(decision, "reason", reason),
+            float(getattr(decision, "probability", 0.0) or 0.0),
+            getattr(getattr(context, "scope", None), "native_scope_id", ""),
+        )
+        handler = getattr(self, "on_group_rhythm_wake_callback", None)
+        if callable(handler):
+            res = handler(context, decision, reason=reason, event=event, prepared=prepared, watch=watch)
+            if asyncio.iscoroutine(res):
+                return await res
+            return res
+        return decision
+
+    def _resolve_group_talk_value(self, settings, snapshot=None):
+        from companion_v2.conversation.group_view_rhythm import resolve_talk_value
+        from companion_v2.conversation.reply_settings import GROUP
+
+        val = resolve_talk_value(
+            settings.get("group_talk_value", 0.0) if isinstance(settings, Mapping) else 0.0,
+            default=0.0,
+        )
+        field = snapshot.fields.get(GROUP + ".group_talk_value") if snapshot is not None else None
+        if val == 0.0 and (field is None or not getattr(field, "explicit", False)):
+            runtime_cfg = self._raw_runtime_config()
+            if "group_talk_value" in runtime_cfg:
+                val = resolve_talk_value(runtime_cfg.get("group_talk_value"), default=0.0)
+        return val
+
+    def _resolve_group_auto_quote_policy(self, snapshot=None):
+        from companion_v2.conversation.reply_settings import GROUP, GROUP_AUTO_QUOTE_POLICIES
+
+        field = snapshot.fields.get(GROUP + ".group_auto_quote_policy") if snapshot is not None else None
+        policy = str(snapshot.values.get(GROUP + ".group_auto_quote_policy", "auto") if snapshot is not None else "auto").strip().lower()
+        if field is None or not getattr(field, "explicit", False):
+            runtime_cfg = self._raw_runtime_config()
+            raw_cfg_policy = runtime_cfg.get("group_auto_quote_policy")
+            if isinstance(raw_cfg_policy, str) and raw_cfg_policy.strip().lower() in GROUP_AUTO_QUOTE_POLICIES:
+                policy = raw_cfg_policy.strip().lower()
+        return policy if policy in GROUP_AUTO_QUOTE_POLICIES else "auto"
 
     def _actor_is_core(self, context):
         try:
@@ -3474,6 +3661,9 @@ class MultiHostSession:
         if hasattr(self, "_extension_bus_tokens"):
             self._extension_bus_tokens.clear()
         await self.account_recovery.close()
+        rhythm_runtime = getattr(self, "group_rhythm", None)
+        if rhythm_runtime is not None:
+            await rhythm_runtime.close()
         await self.core_reply_maintenance.close()
         from .core_reply_tools import close_core_reply_tools
         await close_core_reply_tools(self.application)

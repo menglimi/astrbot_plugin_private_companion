@@ -58,7 +58,9 @@ POKE_FIELDS = frozenset(("enabled", "trigger_probability", "replies", "back_prob
                          "super_poke_enabled", "super_poke_probability",
                          "super_poke_times", "super_poke_cooldown_seconds"))
 FORWARD_FIELDS = frozenset(("max_forwards", "max_nodes", "max_depth", "parse_nested"))
-GROUP_TOOL_BUDGET_FIELDS = frozenset(("group_max_tool_steps",))
+GROUP_TOOL_BUDGET_FIELDS = frozenset(("group_max_tool_steps", "group_tool_discovery_enabled",
+                                      "tool_result_compaction_preset"))
+TOOL_RESULT_COMPACTION_PRESETS = ("off", "conservative_lossless")
 QQ_REACTION_FIELDS = frozenset((
     "enabled",
     "semantics_mode",
@@ -89,6 +91,59 @@ QQ_EMOJI_REACT_INT_BOUNDS = {
     "pacing_min_ms": (QQ_EMOJI_MIN_PACING_MS, QQ_EMOJI_MAX_PACING_MS),
     "pacing_max_ms": (QQ_EMOJI_MIN_PACING_MS, QQ_EMOJI_MAX_PACING_MS),
 }
+# Laya Control Center runtime knobs: flat API key -> (config section, config key, kind, low, high, default).
+# kind: "bool" | "unit" (float in [low, high]) | "open_unit" (float in (low, high]) | "int" (int in [low, high]).
+LAYA_RUNTIME_SPECS = {
+    "post_reply_sticker_enabled": ("runtime", "post_reply_sticker_enabled", "bool", None, None, False),
+    "post_reply_sticker_min_score": ("runtime", "post_reply_sticker_min_score", "unit", 0.0, 1.0, 0.74),
+    "post_reply_sticker_probability": ("runtime", "post_reply_sticker_probability", "unit", 0.0, 1.0, 0.38),
+    "semantic_debounce_maximum_wait_ms": ("private_debounce_semantic", "maximum_wait_ms", "int", 10, 120000, 15000),
+    "semantic_debounce_threshold": ("private_debounce_semantic", "threshold", "open_unit", 0.0, 1.0, 0.8),
+    "semantic_debounce_inference_timeout_ms": ("private_debounce_semantic", "inference_timeout_ms", "int", 10, 10000, 1500),
+}
+LAYA_RUNTIME_FIELDS = frozenset(LAYA_RUNTIME_SPECS)
+
+
+def _laya_runtime_value_ok(kind, value, low, high):
+    if kind == "bool":
+        return type(value) is bool
+    if kind == "int":
+        return type(value) is int and low <= value <= high
+    if type(value) not in (int, float) or not isfinite(value):
+        return False
+    return (low < value <= high) if kind == "open_unit" else (low <= value <= high)
+
+
+def _laya_runtime_view(config):
+    """Read the Laya runtime knobs; malformed stored values fall back to their defaults."""
+    view = {}
+    for name, (section_name, key, kind, low, high, default) in LAYA_RUNTIME_SPECS.items():
+        section = config.get(section_name)
+        value = section.get(key, default) if isinstance(section, dict) else default
+        if not _laya_runtime_value_ok(kind, value, low, high):
+            value = default
+        view[name] = float(value) if kind in ("unit", "open_unit") else value
+    return view
+
+
+def _apply_live_semantic_debounce(controller):
+    """Push saved semantic-debounce knobs into the plugin's cached private debounce manager."""
+    from .private_semantic_debounce import apply_semantic_debounce_options
+
+    options = controller.config.get("private_debounce_semantic")
+    seen = set()
+    for owner in (getattr(controller, "plugin", None),
+                  getattr(getattr(controller, "save_plugin_config", None), "__self__", None)):
+        if owner is None or id(owner) in seen:
+            continue
+        seen.add(id(owner))
+        manager = getattr(owner, "_private_debounce", None)
+        if manager is not None:
+            try:
+                apply_semantic_debounce_options(manager, options)
+            except Exception:
+                # Best effort: the saved config is authoritative and a reload re-reads it.
+                pass
 
 
 def _document(raw):
@@ -126,6 +181,8 @@ class HostOptionsWebAPI:
                  "Save QQ pre-reply reaction settings"),
                 (PREFIX + "/qq_emoji_react", self.qq_emoji_react, ["POST"],
                  "Save QQ emoji react tool settings"),
+                (PREFIX + "/laya_runtime", self.laya_runtime, ["POST"],
+                 "Save Laya Control Center runtime thresholds"),
                 (PREFIX + "/balance", self.balance_status, ["GET"], "Read service balance source status"),
                 (PREFIX + "/balance", self.balance, ["POST"], "Save service balance source"),
                 (PREFIX + "/balance/test", self.balance_test, ["POST"], "Test a service balance source"),
@@ -176,7 +233,17 @@ class HostOptionsWebAPI:
             raw_group_steps = runtime_config.get("group_max_tool_steps", DEFAULT_GROUP_MAX_TOOL_STEPS)
             if type(raw_group_steps) is not int or not 0 <= raw_group_steps <= GROUP_MAX_TOOL_STEPS_MAX:
                 raise ValueError("group_max_tool_steps must be an integer within supported range")
-            group_tool_budget = {"group_max_tool_steps": raw_group_steps}
+            # Mirror settings.parse_runtime_compaction_settings: anything
+            # other than an exact true / "conservative_lossless" behaves as off, so a
+            # hand-edited config never takes the whole host-options page down.
+            discovery = runtime_config.get("group_tool_discovery_enabled", False) is True
+            raw_compaction = runtime_config.get("tool_result_compaction_preset", "off")
+            compaction = ("conservative_lossless"
+                          if isinstance(raw_compaction, str)
+                          and raw_compaction.strip().lower() == "conservative_lossless" else "off")
+            group_tool_budget = {"group_max_tool_steps": raw_group_steps,
+                                 "group_tool_discovery_enabled": discovery,
+                                 "tool_result_compaction_preset": compaction}
         except (TaskError, TypeError, ValueError) as error:
             raise TaskError("host_options_invalid", "check the host voice, received-poke and forward settings") from error
 
@@ -211,6 +278,9 @@ class HostOptionsWebAPI:
         }
         raw_qq_emoji_react = self._config_group(config, "qq_emoji_react")
         qq_emoji_react = read_qq_emoji_react_settings({"qq_emoji_react": raw_qq_emoji_react})
+        laya_runtime = _laya_runtime_view(config)
+        raw_dsh = config.get("dsh_tasks")
+        dsh_tasks = {"enabled": isinstance(raw_dsh, dict) and raw_dsh.get("enabled") is True}
         installation_id = self.controller.runtime.installation_id
         balance_config = self._config_group(config, "service_balance")
         balance_key = balance_config.get("api_key", "")
@@ -254,6 +324,8 @@ class HostOptionsWebAPI:
                 "qq_pre_reply_reaction": qq_pre_reply_reaction,
                 "qq_emoji_react": qq_emoji_react,
                 "service_balance": balance,
+                "laya_runtime": laya_runtime,
+                "dsh_tasks": dsh_tasks,
                 "forward_bounds": {"max_forwards": MAX_FORWARDS, "max_nodes": MAX_NODES, "max_depth": MAX_DEPTH},
                 "group_tool_budget_bounds": {"max_steps": GROUP_MAX_TOOL_STEPS_MAX},
                 "edit_tokens": {"voice": digest([installation_id, "voice_reply", voice]),
@@ -262,12 +334,14 @@ class HostOptionsWebAPI:
                                 "group_tool_budget": digest([installation_id, "group_tool_budget", group_tool_budget]),
                                 "qq_pre_reply_reaction": digest([installation_id, "qq_pre_reply_reaction", qq_pre_reply_reaction]),
                                 "qq_emoji_react": digest([installation_id, "qq_emoji_react", qq_emoji_react]),
+                                "laya_runtime": digest([installation_id, "laya_runtime", laya_runtime]),
                                 "balance": balance["edit_token"]},
                 "apply_modes": {"voice": "restart_host", "poke": "immediate",
                                 "forward_intake": "immediate_next_input",
                                 "group_tool_budget": "immediate_next_input",
                                 "qq_pre_reply_reaction": "immediate",
                                 "qq_emoji_react": "immediate",
+                                "laya_runtime": "immediate_next_input",
                                 "balance": "immediate"}}
 
     def read_balance_config_cached(self, *, bypass_cache: bool = False):
@@ -335,7 +409,8 @@ class HostOptionsWebAPI:
             return outcome_response(Outcome.failed("host_options_save_failed", "the host settings could not be saved"))
 
     def _configure(self, operator, group, data):
-        if group not in {"voice", "poke", "forward_intake", "group_tool_budget", "qq_pre_reply_reaction", "qq_emoji_react", "balance"}:
+        if group not in {"voice", "poke", "forward_intake", "group_tool_budget", "qq_pre_reply_reaction", "qq_emoji_react",
+                         "laya_runtime", "balance"}:
             raise TaskError("host_options_request_invalid", "unknown host settings group")
         current = self._view()
         token = current["edit_tokens"][group]
@@ -344,6 +419,8 @@ class HostOptionsWebAPI:
         changes = data["changes"]
         if group == "balance":
             return self._configure_balance(changes)
+        if group == "laya_runtime":
+            return self._configure_laya_runtime(changes)
         allowed = {"voice": VOICE_FIELDS, "poke": POKE_FIELDS,
                    "forward_intake": FORWARD_FIELDS,
                    "group_tool_budget": GROUP_TOOL_BUDGET_FIELDS,
@@ -385,10 +462,20 @@ class HostOptionsWebAPI:
             section = candidate.setdefault("runtime", {})
             if type(section) is not dict:
                 raise TaskError("host_options_invalid", "the runtime settings section has an invalid shape")
-            steps = changes.get("group_max_tool_steps")
-            if type(steps) is not int or not 0 <= steps <= GROUP_MAX_TOOL_STEPS_MAX:
-                raise TaskError("host_options_invalid", "group_max_tool_steps must be an integer between 0 and 256")
-            section["group_max_tool_steps"] = steps
+            if "group_max_tool_steps" in changes:
+                steps = changes["group_max_tool_steps"]
+                if type(steps) is not int or not 0 <= steps <= GROUP_MAX_TOOL_STEPS_MAX:
+                    raise TaskError("host_options_invalid", "group_max_tool_steps must be an integer between 0 and 256")
+                section["group_max_tool_steps"] = steps
+            if "group_tool_discovery_enabled" in changes:
+                if type(changes["group_tool_discovery_enabled"]) is not bool:
+                    raise TaskError("host_options_invalid", "group_tool_discovery_enabled must be boolean")
+                section["group_tool_discovery_enabled"] = changes["group_tool_discovery_enabled"]
+            if "tool_result_compaction_preset" in changes:
+                if changes["tool_result_compaction_preset"] not in TOOL_RESULT_COMPACTION_PRESETS:
+                    raise TaskError("host_options_invalid",
+                                    "tool_result_compaction_preset must be off or conservative_lossless")
+                section["tool_result_compaction_preset"] = changes["tool_result_compaction_preset"]
             try:
                 self._validate_host_settings(candidate)
             except (TaskError, TypeError, ValueError) as error:
@@ -536,6 +623,36 @@ class HostOptionsWebAPI:
                     if bridge is not None:
                         bridge.forward_intake = policy
         return {"saved": True, "apply_mode": apply_mode, **self._view()}
+
+    def _configure_laya_runtime(self, changes):
+        if set(changes) - LAYA_RUNTIME_FIELDS:
+            raise TaskError("host_options_request_invalid", "only the listed Laya runtime settings can be changed here")
+        candidate = deepcopy(dict(self.controller.config))
+        for name, value in changes.items():
+            section_name, key, kind, low, high, _default = LAYA_RUNTIME_SPECS[name]
+            if not _laya_runtime_value_ok(kind, value, low, high):
+                bounds = "true or false" if kind == "bool" else (
+                    f"an integer between {low} and {high}" if kind == "int"
+                    else f"a number greater than {low} and at most {high}" if kind == "open_unit"
+                    else f"a number between {low} and {high}")
+                raise TaskError("host_options_invalid", f"{name} must be {bounds}")
+            section = candidate.setdefault(section_name, {})
+            if type(section) is not dict:
+                raise TaskError("host_options_invalid", f"the {section_name} settings section has an invalid shape")
+            section[key] = float(value) if kind in ("unit", "open_unit") else value
+        save = getattr(self.controller, "save_plugin_config", None)
+        if not callable(save):
+            raise TaskError("host_options_save_unavailable", "restart with Dashboard configuration support")
+        save(candidate)
+        refresh = getattr(self.controller, "refresh_settings", None)
+        if callable(refresh):
+            refresh()
+        settings_error = getattr(self.controller, "settings_error", None)
+        if settings_error is not None:
+            raise TaskError(settings_error.code, str(settings_error))
+        if any(LAYA_RUNTIME_SPECS[name][0] == "private_debounce_semantic" for name in changes):
+            _apply_live_semantic_debounce(self.controller)
+        return {"saved": True, "apply_mode": "immediate_next_input", **self._view()}
 
     def _configure_balance(self, changes):
         clear = changes.get("clear_configuration", False)
@@ -713,6 +830,9 @@ class HostOptionsWebAPI:
 
     async def qq_emoji_react(self):
         return await self._run("qq_emoji_react")
+
+    async def laya_runtime(self):
+        return await self._run("laya_runtime")
 
     async def balance(self):
         return await self._run("balance")

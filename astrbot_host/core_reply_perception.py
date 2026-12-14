@@ -23,7 +23,10 @@ from companion_v2.agenda.calendar_prompt import (
     ORCHESTRATED_SCHEDULE_RULES,
 )
 from companion_v2.conversation.awareness_context import INSTRUCTION as CROSS_WINDOW_INSTRUCTION
-from companion_v2.conversation.behavior.prompts import INSTRUCTION as GROUP_BEHAVIOR_INSTRUCTION
+from companion_v2.conversation.behavior.prompts import (
+    INSTRUCTION as GROUP_BEHAVIOR_INSTRUCTION,
+    INTERACTION_RULE as SLIM_GROUP_BEHAVIOR_RULE,
+)
 from companion_v2.conversation.date_context import (
     ALMANAC_INSTRUCTION,
     CALENDAR_INSTRUCTION,
@@ -46,6 +49,7 @@ from companion_v2.conversation.open_items_context import INSTRUCTION as OPEN_ITE
 from companion_v2.conversation.participation_prompts import (
     STATIC_GROUP_PARTICIPATION_RULES,
     STATIC_GROUP_PARTICIPATION_RULES_PRE_SETTLED,
+    STATIC_GROUP_PARTICIPATION_RULES_PRE_SETTLED_COMPACT,
 )
 from companion_v2.conversation.phone_context import PHONE_CONTEXT_INSTRUCTION
 from companion_v2.conversation.private_reply_context import INSTRUCTION as PRIVATE_REPLY_INSTRUCTION
@@ -161,9 +165,6 @@ SLIM_GROUP_PARTICIPATION_RULES = (
 SLIM_GROUP_PARTICIPATION_RULES_PRE_SETTLED = (
     "群聊接话分寸：本轮前置判断已确认准入，直接像群里熟人简短自然回应，不解释内部规则、不借复读扩题。"
 )
-SLIM_GROUP_BEHAVIOR_RULE = (
-    "群习惯工具已挂载时，仅在自然互动确需时克制调用，不播报工具机制。"
-)
 
 # Legacy verbose rules emitted by companion_v2 domain modules that must be stripped
 # from Zone C whenever the corresponding slim static rule is hoisted in Zone A.
@@ -209,7 +210,13 @@ _LEGACY_RULE_STRIP_PAIRS: dict[str, tuple[str, ...]] = {
     "desktop_presence": (DESKTOP_PRESENCE_INSTRUCTION,),
     "desktop_live_capture": (DESKTOP_LIVE_CAPTURE_INSTRUCTION,),
     "legacy_memory": (LEGACY_MEMORY_INSTRUCTION,),
-    "group_core": (GROUP_INSTRUCTION, STATIC_GROUP_PARTICIPATION_RULES, STATIC_GROUP_PARTICIPATION_RULES_PRE_SETTLED),
+    "group_core": (
+        GROUP_INSTRUCTION,
+        STATIC_GROUP_PARTICIPATION_RULES,
+        STATIC_GROUP_PARTICIPATION_RULES_PRE_SETTLED,
+        STATIC_GROUP_PARTICIPATION_RULES_PRE_SETTLED_COMPACT,
+        SLIM_GROUP_PARTICIPATION_RULES_PRE_SETTLED,
+    ),
     "private_group_context": (PRIVATE_GROUP_CONTEXT_INSTRUCTION,),
     "group_behavior_tools": (GROUP_BEHAVIOR_INSTRUCTION, SLIM_GROUP_BEHAVIOR_RULE),
 }
@@ -282,6 +289,7 @@ _GROUP_HOISTED_RULES = tuple(sorted(set(_COMMON_HOISTED_RULES + (
     PRIVATE_GROUP_CONTEXT_INSTRUCTION,
     STATIC_GROUP_PARTICIPATION_RULES,
     STATIC_GROUP_PARTICIPATION_RULES_PRE_SETTLED,
+    STATIC_GROUP_PARTICIPATION_RULES_PRE_SETTLED_COMPACT,
     GROUP_BEHAVIOR_INSTRUCTION,
 )), key=len, reverse=True))
 
@@ -414,6 +422,21 @@ def build_static_contract(scope_kind, features=None, *, material_rules=None):
             enabled = bool(features.get(flag, True))
         if not enabled:
             continue
+        if pre_settled_group and flag == "group_core":
+            # In pre-settled mode (Laya pre-gate active), hoist ONLY the <=350-char
+            # compact contract instead of both the verbose GROUP_INSTRUCTION (which
+            # mentions skip) and SLIM_GROUP_PARTICIPATION_RULES, keeping Layer-1
+            # 100% KV-cache stable while eliminating attention dilution & skip cues.
+            if rule == GROUP_INSTRUCTION:
+                for legacy_str in _LEGACY_RULE_STRIP_PAIRS.get(flag, ()):
+                    hoisted.append(legacy_str)
+                continue
+            if rule == SLIM_GROUP_PARTICIPATION_RULES:
+                effective_rule = STATIC_GROUP_PARTICIPATION_RULES_PRE_SETTLED_COMPACT
+                selected.append(effective_rule)
+                for legacy_str in _LEGACY_RULE_STRIP_PAIRS.get(flag, ()):
+                    hoisted.append(legacy_str)
+                continue
         effective_rule = (
             SLIM_GROUP_PARTICIPATION_RULES_PRE_SETTLED
             if (pre_settled_group and rule == SLIM_GROUP_PARTICIPATION_RULES)
@@ -2593,7 +2616,7 @@ def _structured_background(prepared, turn_context, private_context=None, *,
         if materials:
             section["materials"] = materials
             sections.append(section)
-        elif folded_contact and (section.get("instruction") or section.get("text")):
+        elif folded_contact and section.get("text"):
             section.pop("materials")
             sections.append(section)
     additional = current[len(prefix):].strip()
@@ -3046,6 +3069,16 @@ async def inject_core_reply_perception_context(event, request, *, native_context
         except (TypeError, ValueError):
             decoded = None
         if isinstance(decoded, Mapping):
+            decoded = dict(decoded)
+            from .core_reply_context import DAILY_CALENDAR_PIN_HEADER, _DYNAMIC_CLOCK_KEYS
+            sys_prompt = getattr(request, "system_prompt", "") or ""
+            if DAILY_CALENDAR_PIN_HEADER in sys_prompt:
+                cal = decoded.get("local_calendar_context")
+                if isinstance(cal, Mapping):
+                    decoded["local_calendar_context"] = {
+                        k: v for k, v in cal.items() if k in _DYNAMIC_CLOCK_KEYS
+                    }
+                decoded.pop("personal_date_context", None)
             details["conversation"] = decoded
             timeline = details.get("private_reply_context")
             clock = decoded.get("current_local_time") or decoded.get("local_calendar_context")

@@ -5,8 +5,8 @@ Verifies that:
 1. Every visible leaf key in `_conf_schema.json` is exposed by
    `astrbot_host.search_catalog.build_search_catalog()` without leaking
    non-boolean config values.
-2. Every visible leaf key across all four native extension schemas
-   (`game`, `live`, `reality`, `together`) is exposed.
+2. Every visible leaf key across all shipped native extension schemas
+   (`live`, `reality`, `together`) is exposed.
 3. Every model task defined in `pages/陪伴小屋/models-page.js` is exposed.
 4. Loading `search-engine.js`, all six cottage setting providers, `app.js`,
    and the live backend catalog yields 100% coverage of all UI surfaces,
@@ -261,6 +261,7 @@ function makeSandbox() {
   const moduleFiles = [
     "shell.js",
     "page-guards.js",
+    "search-catalog.generated.js",
     "search-engine.js",
     "config-tiers.js",
     "workbench-page.js",
@@ -272,6 +273,9 @@ function makeSandbox() {
     "perception-native-page.js",
     "contact-page.js",
     "appearance-page.js",
+    "expression-page.js",
+    "learning-page.js",
+    "quota-workbench.js",
     "models-page.js",
     "image-materials-page.js",
     "maintenance-page.js",
@@ -279,12 +283,14 @@ function makeSandbox() {
     "decision-page.js",
     "understanding-page.js",
     "role-profile-transfer.js",
+    "soul-panel.js",
   ];
   const eagerFiles = moduleFiles.filter(f => !lazyScriptSet.has(f));
   const lazyFiles = moduleFiles.filter(f => lazyScriptSet.has(f));
   for (const file of eagerFiles) {
     vm.runInContext(readPage(file), ctx, { filename: file });
   }
+  const coldCatalogSource = windowObj.CompanionSearchRegistry.getCatalogSource?.() || "none";
   const coldRegistrySettings = windowObj.CompanionSearchRegistry.collectSettings();
   const coldKeySet = new Set(coldRegistrySettings.map(e => `${e.group}|${e.section}|${e.field}`));
   for (const file of lazyFiles) {
@@ -292,12 +298,12 @@ function makeSandbox() {
   }
   const warmRegistrySettings = windowObj.CompanionSearchRegistry.collectSettings();
   const coldMissingLazy = warmRegistrySettings.filter(e => !coldKeySet.has(`${e.group}|${e.section}|${e.field}`));
-  windowObj.CompanionSearchRegistry.setCatalog(catalog);
+  windowObj.CompanionSearchRegistry.setCatalog(catalog, "live");
   const appSrc = readPage("app.js");
   const cutoff = appSrc.indexOf("document.addEventListener('click'");
   if (cutoff < 0) throw new Error("Could not locate event bootstrap cutoff in app.js");
   vm.runInContext(appSrc.slice(0, cutoff), ctx, { filename: "app.js" });
-  return { ctx, win: windowObj, coldCount: coldRegistrySettings.length, warmCount: warmRegistrySettings.length, coldMissingLazy };
+  return { ctx, win: windowObj, coldCatalogSource, coldCount: coldRegistrySettings.length, warmCount: warmRegistrySettings.length, coldMissingLazy };
 }
 
 function extractIds(html) {
@@ -326,7 +332,7 @@ function parseSectionMap(html, markerRegex) {
   return map;
 }
 
-const { ctx, win, coldCount, warmCount, coldMissingLazy } = makeSandbox();
+const { ctx, win, coldCatalogSource, coldCount, warmCount, coldMissingLazy } = makeSandbox();
 
 /* Blind spot 1: Render REAL cottage templates & map per-panel visible DOM containers */
 const perceptionHtml = vm.runInContext("renderPerceptionOriginal()", ctx);
@@ -353,7 +359,12 @@ const identityHtml = [
 ].join("\n");
 const understandingHtml = vm.runInContext("renderUnderstanding()", ctx);
 const decisionPageHtml = vm.runInContext("renderDecision()", ctx);
-const learningHtml = vm.runInContext("['overview','strategy','behavior','semantic','reflection'].map(t => { learningTab = t; return renderLearningPage(); }).join('\\n')", ctx);
+const learningHtml = vm.runInContext(`(() => {
+  const chunks = ['overview','strategy','behavior','semantic','reflection'].map(t => { learningTab = t; return renderLearningPage(); });
+  chunks.push(renderExpressionLearning());
+  chunks.push('<section id="learningWorkspace"></section>');
+  return chunks.join('\\n');
+})()`, ctx);
 const actionHtml = vm.runInContext("qzoneConfigMarkup()", ctx);
 const maintenanceHtml = vm.runInContext("(() => { const prev = maintenancePane; const chunks = ['', 'patrol', 'reply-diagnostics', 'delivery-audit'].map(p => { maintenancePane = p; return renderMaintenancePageOriginal(); }); maintenancePane = prev; return chunks.join('\\n'); })()", ctx);
 const appearanceHtml = vm.runInContext("renderAppearancePage()", ctx);
@@ -411,7 +422,10 @@ const searchIndex = vm.runInContext("searchIndex", ctx);
 const rankedSearchResults = q => vm.runInContext(`rankedSearchResults(${JSON.stringify(q)})`, ctx);
 const errors = [];
 
-/* Gate 1: Cold-start zero-loss gate (lazy scripts must not hide first-screen search entries) */
+/* Gate 1: Cold-start zero-loss gate (static catalog + eager scripts must cover full search immediately) */
+if (coldCatalogSource !== "static") {
+  errors.push(`Cold-start static catalog did not hydrate synchronously (source="${coldCatalogSource}")`);
+}
 if (coldMissingLazy.length > 0) {
   errors.push(
     `Cold-start search loss: ${coldMissingLazy.length} entries only appear after lazy scripts load: `

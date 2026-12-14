@@ -205,6 +205,7 @@ class BalanceContactEvents:
                         and ("amount" not in prior_event or prior_event["amount"] == str(observation.balance))
                         and ("currency" not in prior_event or prior_event["currency"] ==
                              (observation.unit or preferences.values["balance_currency_label"]))):
+                    prior_event["metaphor"] = self._metaphor(context)
                     event = prior_event
         with self.runtime.transaction() as connection:
             connection.execute("""INSERT INTO proactive_balance_polls

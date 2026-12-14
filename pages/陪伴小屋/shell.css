@@ -1065,6 +1065,7 @@ body:not(.room-editing) #homeShell[data-away="true"] {
   --shell-pip-h: var(--shell-pip-card-h);
   --shell-pip-avoid-w: var(--shell-pip-card-w);
   --shell-pip-avoid-h: var(--shell-pip-card-h);
+  --shell-dirty-bar-avoid-h: 72px;
 }
 body:not(.room-editing) #homeShell[data-away="true"][data-pip-collapsed="true"],
 body:not(.room-editing) #homeShell[data-away="true"]:has(.stage-region[data-role-card-docked="true"]) {
@@ -1092,7 +1093,12 @@ body:not(.room-editing) #homeShell[data-away="true"] .stage-region {
   visibility: visible;
   pointer-events: auto;
   opacity: .96;
-  transition: opacity var(--dur-fast, .16s ease);
+  transition: opacity var(--dur-fast, .16s ease), transform var(--dur-fast, .16s) cubic-bezier(.22, 1, .36, 1);
+}
+@media (min-width: 761px) {
+  body:not(.room-editing) #homeShell[data-away="true"]:has(.laya-hub-dirty-bar:not([hidden]), [data-sticky-action-bar]:not([hidden])) .stage-region:not([data-role-card-docked="true"]):not([data-role-card-dragging="true"]) {
+    transform: translateY(calc(-1 * var(--shell-dirty-bar-avoid-h, 72px)));
+  }
 }
 body:not(.room-editing) #homeShell[data-away="true"] .stage-region .room-stage {
   height: min(var(--shell-pip-card-h), var(--role-card-max-height, 100dvh));
@@ -1117,14 +1123,27 @@ body:not(.room-editing) #homeShell[data-away="true"] .stage-role-card-heading {
 }
 body:not(.room-editing) #homeShell[data-away="true"] .stage-region:hover,
 body:not(.room-editing) #homeShell[data-away="true"] .stage-region:focus-within { opacity: 1; }
+#homeShell[data-away="true"] .shell-view,
 #homeShell[data-away="true"] .shell-panel-body {
-  padding-bottom: calc(var(--sp-6) + max(var(--shell-pip-h, 118px), 118px) + var(--shell-pad));
-  scroll-padding-bottom: calc(var(--sp-6) + max(var(--shell-pip-h, 118px), 118px) + var(--shell-pad));
+  padding-bottom: calc(max(var(--shell-pip-avoid-h, 128px), var(--shell-pip-h, 128px), 128px) + var(--sp-6) + var(--shell-pad));
+  scroll-padding-bottom: calc(max(var(--shell-pip-avoid-h, 128px), var(--shell-pip-h, 128px), 128px) + var(--sp-6) + var(--shell-pad));
 }
+#homeShell[data-away="true"] #shellPanel {
+  scroll-padding-bottom: calc(max(var(--shell-pip-avoid-h, 128px), var(--shell-pip-h, 128px), 128px) + var(--sp-6) + var(--shell-pad));
+}
+@media (min-width: 761px) {
+  #homeShell[data-away="true"]:has(.laya-hub-dirty-bar:not([hidden]), [data-sticky-action-bar]:not([hidden])):not(:has(.stage-region[data-role-card-collapsed="true"], .stage-region[data-role-card-docked="true"])) .shell-view,
+  #homeShell[data-away="true"]:has(.laya-hub-dirty-bar:not([hidden]), [data-sticky-action-bar]:not([hidden])):not(:has(.stage-region[data-role-card-collapsed="true"], .stage-region[data-role-card-docked="true"])) .shell-panel-body {
+    padding-bottom: calc(max(var(--shell-pip-avoid-h, 128px), var(--shell-pip-h, 128px), 128px) + var(--shell-dirty-bar-avoid-h, 72px) + var(--sp-6) + var(--shell-pad));
+    scroll-padding-bottom: calc(max(var(--shell-pip-avoid-h, 128px), var(--shell-pip-h, 128px), 128px) + var(--shell-dirty-bar-avoid-h, 72px) + var(--sp-6) + var(--shell-pad));
+  }
+}
+#homeShell[data-away="true"]:has(.stage-region[data-role-card-collapsed="true"]) .shell-view,
 #homeShell[data-away="true"]:has(.stage-region[data-role-card-collapsed="true"]) .shell-panel-body {
   padding-bottom: calc(var(--sp-6) + var(--shell-pip-avoid-h, 56px) + var(--shell-pad));
   scroll-padding-bottom: calc(var(--sp-6) + var(--shell-pip-avoid-h, 56px) + var(--shell-pad));
 }
+#homeShell[data-away="true"]:has(.stage-region[data-role-card-docked="true"]) .shell-view,
 #homeShell[data-away="true"]:has(.stage-region[data-role-card-docked="true"]) .shell-panel-body {
   padding-bottom: calc(var(--sp-6) + var(--sp-4));
   scroll-padding-bottom: calc(var(--sp-6) + var(--sp-4));
@@ -1416,7 +1435,9 @@ body:not(.room-editing) #homeShell[data-away="true"] .stage-role-card-pill:not([
   body:not(.room-editing) #homeShell[data-away="true"] .stage-role-card-pill {
     display: none !important;
   }
+  #homeShell[data-away="true"] .shell-view,
   #homeShell[data-away="true"] .shell-panel-body,
+  #homeShell[data-away="true"]:has(.stage-region[data-role-card-collapsed="true"]) .shell-view,
   #homeShell[data-away="true"]:has(.stage-region[data-role-card-collapsed="true"]) .shell-panel-body {
     padding-bottom: calc(var(--sp-6) + var(--shell-safe-bottom, env(safe-area-inset-bottom, 0px)));
     scroll-padding-bottom: calc(var(--sp-6) + var(--shell-safe-bottom, env(safe-area-inset-bottom, 0px)));
@@ -1486,6 +1507,7 @@ body:not(.room-editing) #homeShell[data-away="true"] .stage-role-card-pill:not([
   #homeShell[data-away="true"] .stage-region .room-stage::after { opacity: 1; }
 }
 @media (prefers-reduced-motion: reduce) {
+  body:not(.room-editing) #homeShell[data-away="true"] .stage-region,
   .stage-role-card-pill,
   .stage-role-card-pill-media,
   .stage-role-card-pill-label { transition: none; }
@@ -1493,6 +1515,7 @@ body:not(.room-editing) #homeShell[data-away="true"] .stage-role-card-pill:not([
     transform: none;
   }
 }
+:root:is([data-motion="low"], [data-motion="off"]) #homeShell[data-away="true"] .stage-region,
 :root:is([data-motion="low"], [data-motion="off"]) .stage-role-card-pill,
 :root:is([data-motion="low"], [data-motion="off"]) .stage-role-card-pill-media,
 :root:is([data-motion="low"], [data-motion="off"]) .stage-role-card-pill-label { transition: none; }

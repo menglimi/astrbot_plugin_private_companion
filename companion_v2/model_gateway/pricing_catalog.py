@@ -2185,9 +2185,9 @@ class PriceCatalogStore:
         if isinstance(data.get("sources"), dict):
             for sid, status in data["sources"].items():
                 if type(sid) is str and type(status) is dict:
-                    base["sources"][sid] = deepcopy(status)
+                    base["sources"][sid] = status
         if isinstance(data.get("prices"), dict):
-            base["prices"] = deepcopy(data["prices"])
+            base["prices"] = data["prices"]
         base["updated_at"] = data.get("updated_at") if type(data.get("updated_at")) is str else None
         return base
 
@@ -2202,24 +2202,27 @@ class PriceCatalogStore:
                 return empty_catalog()
             sig = (st.st_mtime_ns, st.st_size, st.st_ino)
             if self._cache_value is not None and self._cache_stat == sig:
-                return deepcopy(self._cache_value) if copy else self._cache_value
-            shared = _CATALOG_CACHE.get(self.path)
-            if shared is not None and shared[0] == sig:
-                _CATALOG_CACHE.move_to_end(self.path)
-                self._cache_stat = sig
-                self._cache_value = shared[1]
-                return deepcopy(shared[1]) if copy else shared[1]
-            try:
-                value = self._read_uncached()
-            except (OSError, UnicodeError, ValueError):
-                return empty_catalog()
-            self._cache_stat = sig
-            self._cache_value = value
-            _CATALOG_CACHE[self.path] = (sig, value)
-            _CATALOG_CACHE.move_to_end(self.path)
-            while len(_CATALOG_CACHE) > _CATALOG_CACHE_MAX_ENTRIES:
-                _CATALOG_CACHE.popitem(last=False)
-            return deepcopy(value) if copy else value
+                value = self._cache_value
+            else:
+                shared = _CATALOG_CACHE.get(self.path)
+                if shared is not None and shared[0] == sig:
+                    _CATALOG_CACHE.move_to_end(self.path)
+                    self._cache_stat = sig
+                    self._cache_value = shared[1]
+                    value = shared[1]
+                else:
+                    try:
+                        value = self._read_uncached()
+                    except (OSError, UnicodeError, ValueError):
+                        return empty_catalog()
+                    self._cache_stat = sig
+                    self._cache_value = value
+                    _CATALOG_CACHE[self.path] = (sig, value)
+                    _CATALOG_CACHE.move_to_end(self.path)
+                    while len(_CATALOG_CACHE) > _CATALOG_CACHE_MAX_ENTRIES:
+                        _CATALOG_CACHE.popitem(last=False)
+        # Cached catalog snapshots are copy-on-write immutable; copy outside the lock.
+        return deepcopy(value) if copy else value
 
     def get_price(self, price_key: str) -> CatalogPrice | None:
         if type(price_key) is not str or not price_key:

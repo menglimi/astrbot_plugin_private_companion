@@ -881,7 +881,7 @@ class ReactionLibrary:
         laya_service=None,
         llm_caller=None,
     ):
-        if not self.service.reaction_available(context, turn_id):
+        if not await asyncio.to_thread(self.service.reaction_available, context, turn_id):
             raise TaskError("reaction_unavailable", "reaction search is unavailable for this turn")
         accepted, result = await self._select(
             context,
@@ -899,11 +899,15 @@ class ReactionLibrary:
             laya_service=laya_service,
             llm_caller=llm_caller,
         )
-        if not self.service.reaction_available(context, turn_id):
-            raise TaskError("reaction_unavailable", "reaction search is unavailable for this turn")
         payload = {"kind": "reaction", "items": accepted,
                    "retrieval": {key: value for key, value in result.items() if key != "items"}}
-        self.store.offer(turn_id, call_id, self.service.ensure_reaction_catalog(context), payload)
+
+        def _commit_offer_sync():
+            if not self.service.reaction_available(context, turn_id):
+                raise TaskError("reaction_unavailable", "reaction search is unavailable for this turn")
+            self.store.offer(turn_id, call_id, self.service.ensure_reaction_catalog(context), payload)
+
+        await asyncio.to_thread(_commit_offer_sync)
         return payload
 
     def native_images(self, context, turn_id, call_id, payload):
@@ -1012,7 +1016,7 @@ class ReactionLibrary:
         use_softmax=None,
         rng=None,
     ):
-        check(context)
+        await asyncio.to_thread(check, context)
         if not gate_checked:
             app = getattr(self.service, "app", None)
             runtime = getattr(app, "runtime", None)
@@ -1052,6 +1056,31 @@ class ReactionLibrary:
         logger.debug("[CompanionV2][media-cache] media=reaction_lookup state=%s",
                      "hit" if result is not None else "miss" if cache_key is not None else "disabled")
         if result is None:
+            emotion_router = None
+            resolver = getattr(self.service, "resolve_reaction_emotion_router", None)
+            if callable(resolver):
+                try:
+                    emotion_router = await resolver(context)
+                except Exception:
+                    emotion_router = None
+            if emotion_router is not None:
+                def _scoped_shared_clusters(
+                    query,
+                    document,
+                    *,
+                    query_vector=None,
+                    document_vector=None,
+                    _router=emotion_router,
+                ):
+                    return reaction_lexicon.shared_clusters(
+                        query,
+                        document,
+                        query_vector=query_vector,
+                        document_vector=document_vector,
+                        router=_router,
+                    )
+            else:
+                _scoped_shared_clusters = reaction_lexicon.shared_clusters
             result = await self.service.search.search(owner, "reaction", intent, context=context,
                 limit=settings.candidate_limit, validate=validate,
                 lexical_fallback_weight=0.0,
@@ -1062,7 +1091,7 @@ class ReactionLibrary:
                 vector_led_min_candidates=VECTOR_LED_MIN_CANDIDATES,
                 relevance_floor_delta=RELEVANCE_FLOOR_DELTA,
                 minimum_relevance=MINIMUM_RELEVANCE,
-                shared_clusters=reaction_lexicon.shared_clusters,
+                shared_clusters=_scoped_shared_clusters,
                 query_terms_fn=reaction_lexicon.query_terms)
             await asyncio.to_thread(check, context)
             if cache_key is not None:

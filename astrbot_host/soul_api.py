@@ -222,9 +222,11 @@ def _build_offline_llm_caller(controller: Any, session: Any) -> Any:
         return None
 
     async def _call_offline_llm(persona_text: str) -> str:
+        from .aux_llm import safe_aux_text_chat
+
         prompt = build_soul_extraction_prompt(persona_text)
         response = await asyncio.wait_for(
-            provider.text_chat(prompt=prompt, max_tokens=256),
+            safe_aux_text_chat(provider, prompt=prompt, max_tokens=256),
             timeout=OFFLINE_LLM_TIMEOUT_SECONDS,
         )
         return _extract_provider_text(response)

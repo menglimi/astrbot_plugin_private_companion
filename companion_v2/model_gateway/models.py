@@ -23,6 +23,8 @@ MAX_MODEL_OUTPUT_TOKENS = 65_536
 DEFAULT_BACKGROUND_REASONING_POLICY = "inherit"
 BACKGROUND_REASONING_POLICIES = ("inherit", "smart", "low", "off")
 REASONING_POLICIES = ("inherit", "smart", "low", "minimal", "off")
+DEFAULT_BACKGROUND_STREAMING_POLICY = "inherit"
+BACKGROUND_STREAMING_POLICIES = ("inherit", "on", "off")
 _HEX64 = re.compile(r"\A[0-9a-f]{64}\Z")
 _HEX_BYTES = b"0123456789abcdef"
 _STR_TYPE_SET = {str}
@@ -433,6 +435,7 @@ class ModelEnvelope:
     provider_timeout_seconds: float | None = field(default=None, compare=False, repr=False, metadata={"encode": False})
     keepalive_streaming: bool | None = field(default=None, compare=False, repr=False, metadata={"encode": False})
     reasoning_policy: str = field(default="inherit", compare=False, repr=False, metadata={"encode": False})
+    thinking_output_cap: int | None = field(default=None, compare=False, repr=False, metadata={"encode": False})
 
 
 @dataclass(frozen=True)

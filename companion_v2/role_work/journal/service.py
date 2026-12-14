@@ -71,7 +71,7 @@ class RoleJournalService:
                 return None
         return active_validation_batch(self.runtime, at)
 
-    def _row(self, key, *, batch=None):
+    def _row(self, key, *, batch=None, row_cache=None):
         if not isinstance(key, JournalKey):
             raise ValueError("journal key must be explicit")
         self._owner(key.owner)
@@ -81,21 +81,31 @@ class RoleJournalService:
             if entry_key is None:
                 entry_key = digest(key)
                 key_digests[key] = entry_key
-            row_cache = batch.extras.get("role_journal.rows")
-            if row_cache is not None and entry_key in row_cache:
-                return row_cache[entry_key]
+            target_cache = batch.extras.get("role_journal.rows")
+            if target_cache is not None and entry_key in target_cache:
+                return target_cache[entry_key]
         else:
             entry_key = digest(key)
+            if row_cache is not None and entry_key in row_cache:
+                return row_cache[entry_key]
         row = self.runtime.read_one("SELECT * FROM role_journals WHERE entry_key = ?", (entry_key,))
         if batch is not None:
             batch.extras.setdefault("role_journal.rows", {})[entry_key] = row
+        elif row_cache is not None:
+            row_cache[entry_key] = row
         return row
 
-    def _prefetch_rows(self, candidates, checked, batch):
-        if batch is None or not batch.active:
+    def _prefetch_rows(self, candidates, checked, batch, *, row_cache=None):
+        if batch is not None:
+            if not batch.active:
+                return
+            target_cache = batch.extras.setdefault("role_journal.rows", {})
+            key_digests = batch.extras.setdefault("role_journal.key_digests", {})
+        elif row_cache is not None:
+            target_cache = row_cache
+            key_digests = None
+        else:
             return
-        row_cache = batch.extras.setdefault("role_journal.rows", {})
-        key_digests = batch.extras.setdefault("role_journal.key_digests", {})
         missing_keys = []
         seen = set()
         inst_id = self.runtime.installation_id
@@ -104,28 +114,33 @@ class RoleJournalService:
                     or candidate in checked
                     or candidate.owner.installation_id != inst_id):
                 continue
-            entry_key = key_digests.get(candidate)
-            if entry_key is None:
+            if key_digests is not None:
+                entry_key = key_digests.get(candidate)
+                if entry_key is None:
+                    entry_key = digest(candidate)
+                    key_digests[candidate] = entry_key
+            else:
                 entry_key = digest(candidate)
-                key_digests[candidate] = entry_key
-            if entry_key not in row_cache and entry_key not in seen:
+            if entry_key not in target_cache and entry_key not in seen:
                 seen.add(entry_key)
                 missing_keys.append(entry_key)
         if len(missing_keys) <= 1:
             return
-        placeholders = ",".join("?" for _ in missing_keys)
-        rows = self.runtime.read_all(
-            f"SELECT * FROM role_journals WHERE entry_key IN ({placeholders})",
-            tuple(missing_keys),
-        )
-        found = set()
-        for row in rows:
-            ek = row["entry_key"]
-            found.add(ek)
-            row_cache[ek] = row
-        for ek in missing_keys:
-            if ek not in found:
-                row_cache[ek] = None
+        for start in range(0, len(missing_keys), 200):
+            chunk = missing_keys[start:start + 200]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = self.runtime.read_all(
+                f"SELECT * FROM role_journals WHERE entry_key IN ({placeholders})",
+                tuple(chunk),
+            )
+            found = set()
+            for row in rows:
+                ek = row["entry_key"]
+                found.add(ek)
+                target_cache[ek] = row
+            for ek in chunk:
+                if ek not in found:
+                    target_cache[ek] = None
 
     def head(self, key):
         row = self._row(key)
@@ -162,35 +177,20 @@ class RoleJournalService:
             )
 
         batch = self._read_only_batch(at) if forbidden is None and not realign_direct else None
-        validated_cache = (
-            batch.extras.setdefault("role_journal.validated", {})
-            if (batch is not None and scope is None and recipient is None)
-            else None
-        )
-        audience_cache = (
-            batch.extras.setdefault(("role_journal.validated_audience", scope, recipient), {})
-            if (batch is not None and scope is not None)
-            else None
-        )
+        # Source metadata/edge prefetch uses active_validation_batch (invalidated on
+        # every source/edge write), so even writer-owned validations batch-seek via
+        # chunked IN (...) instead of issuing hundreds of sequential point SELECTs.
+        source_batch = active_validation_batch(self.runtime, at) if forbidden is None and not realign_direct else None
+        local_rows = {} if batch is None else None
+        # A read snapshot fixes the revision of each key. Reuse a completed check
+        # only for the same audience, and still check each incoming reference.
+        cache_key = ("role_journal.validated", scope, recipient)
+        validated_cache = batch.extras.setdefault(cache_key, {}) if batch is not None else None
         entry_cache = batch.extras.setdefault("role_journal.entries", {}) if batch is not None else None
-        if validated_cache is not None:
-            cached_root = validated_cache.get(key)
-            if cached_root is not None:
-                if expected_revision is not None and cached_root.reference.revision != expected_revision:
-                    raise dependency_changed(key, expected_revision, cached_root.reference.revision)
-                return cached_root
-        if audience_cache is not None:
-            cached_audience = audience_cache.get(key)
-            if cached_audience is not None:
-                cached_root, _ = cached_audience
-                if expected_revision is not None and cached_root.reference.revision != expected_revision:
-                    raise dependency_changed(key, expected_revision, cached_root.reference.revision)
-                return cached_root
         pending = [(key, expected_revision)]
         checked = {}
         checked_sources = set()
         visited_entries = {}
-        children_edges = {}
         all_unguarded = True
         result = None
         while pending:
@@ -209,31 +209,7 @@ class RoleJournalService:
                     result = cached_entry
                 checked[current] = cached_entry.reference.revision
                 continue
-            if scope is not None and len(checked) >= 64:
-                raise TaskError("journal_dependency_limit", "foreground journal ancestry exceeds its read budget")
-            if audience_cache is not None and current in audience_cache:
-                cached_entry, cached_ancestry = audience_cache[current]
-                if expected is not None and cached_entry.reference.revision != expected:
-                    raise dependency_changed(current, expected, cached_entry.reference.revision)
-                mismatch = next(
-                    ((dependency_key, checked[dependency_key], revision)
-                     for dependency_key, revision in cached_ancestry.items()
-                     if dependency_key in checked and checked[dependency_key] != revision),
-                    None,
-                )
-                if mismatch is not None:
-                    dependency_key, current_revision, expected_dependency_revision = mismatch
-                    raise dependency_changed(
-                        dependency_key, expected_dependency_revision, current_revision,
-                    )
-                if len(checked.keys() | cached_ancestry.keys()) > 64:
-                    raise TaskError("journal_dependency_limit", "foreground journal ancestry exceeds its read budget")
-                if result is None:
-                    result = cached_entry
-                checked.update(cached_ancestry)
-                children_edges[current] = tuple(cached_ancestry.keys())
-                continue
-            row = self._row(current, batch=batch)
+            row = self._row(current, batch=batch, row_cache=local_rows)
             if row is None or row["state"] != JournalState.ACTIVE.value:
                 raise TaskError("journal_unavailable", "journal date is absent or deleted")
             entry_key = row["entry_key"]
@@ -276,13 +252,13 @@ class RoleJournalService:
                     if activity.reading is not None:
                         sources.append(activity.reading.source)
                         source_hashes[activity.reading.source] = activity.reading.content_hash
-            if batch is not None and sources:
+            if source_batch is not None and sources:
                 uncached_sources = [
                     src for src in sources
                     if (src, source_hashes.get(src)) not in checked_sources
                 ]
                 if uncached_sources:
-                    prefetch_sources_in_batch(self.runtime, batch, uncached_sources)
+                    prefetch_sources_in_batch(self.runtime, source_batch, uncached_sources)
             for source in sources:
                 check_key = (source, source_hashes.get(source))
                 if check_key not in checked_sources:
@@ -294,42 +270,26 @@ class RoleJournalService:
                         require(self.sources.validate_reference_for_audience(source, recipient=recipient, observed_at=at,
                             expected_content_hash=source_hashes.get(source)))
                     checked_sources.add(check_key)
-                    if (validated_cache is not None or audience_cache is not None) and not is_unguarded_checked(self.runtime, source, at):
+                    if validated_cache is not None and not is_unguarded_checked(self.runtime, source, at):
                         all_unguarded = False
-            if audience_cache is not None:
-                children_edges[current] = tuple(ref.key for ref in entry.draft.journals)
-            if batch is not None and len(entry.draft.journals) > 1:
-                self._prefetch_rows((ref.key for ref in entry.draft.journals), checked, batch)
+            if len(entry.draft.journals) > 1:
+                self._prefetch_rows(
+                    (ref.key for ref in entry.draft.journals),
+                    checked,
+                    batch,
+                    row_cache=local_rows,
+                )
             pending.extend((ref.key, ref.revision) for ref in entry.draft.journals)
         if (
             validated_cache is not None
             and all_unguarded
             and batch is not None
             and batch.active
-            and batch.extras.get("role_journal.validated") is validated_cache
+            and batch.extras.get(cache_key) is validated_cache
         ):
-            for validated_key, validated_entry in visited_entries.items():
-                validated_cache[validated_key] = validated_entry
-        if (
-            audience_cache is not None
-            and all_unguarded
-            and batch is not None
-            and batch.active
-            and batch.extras.get(("role_journal.validated_audience", scope, recipient)) is audience_cache
-        ):
-            for validated_key, validated_entry in visited_entries.items():
-                reachable = {validated_key}
-                stack = [validated_key]
-                while stack:
-                    node = stack.pop()
-                    for child in children_edges.get(node, ()):
-                        if child not in reachable:
-                            reachable.add(child)
-                            stack.append(child)
-                audience_cache[validated_key] = (
-                    validated_entry,
-                    {ancestor: checked[ancestor] for ancestor in reachable},
-                )
+            # Publish only after the full graph passes. Each key needs one entry,
+            # not a copy of all its ancestors.
+            validated_cache.update(visited_entries)
         return result
 
     def _current_journal_inputs(self, entry):

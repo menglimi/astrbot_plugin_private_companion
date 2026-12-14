@@ -1288,11 +1288,14 @@ class WorksAPICoverAndSecurityTests(NativeContentFixture, HostFixture, unittest.
             self.assertIsNone(works_api._safe_image_root(self.runtime.data_root))
             self.assertIsNone(works_api._resolve_cover_file(self.runtime, context, same_scope_assoc))
 
-        # (d) library.catalogue() exposes head_created_at for adopted-work cooldown tracking.
+        # (d) library.catalogue() exposes head_created_at + non-breaking excerpt/char_count/chapter_count metadata.
         with patch("astrbot_host.works_api.request", _request_proxy("core-admin", query=lib_query)), \
                 patch("astrbot_host.works_api.dashboard_operator", return_value=self.core):
             lib_after = await api.library()
         self.assertTrue(all(item.get("head_created_at") for item in lib_after["data"]["works"]))
+        self.assertTrue(all("excerpt" in item and isinstance(item["excerpt"], str) for item in lib_after["data"]["works"]))
+        self.assertTrue(all(isinstance(item.get("char_count"), int) and item["char_count"] >= 0 for item in lib_after["data"]["works"]))
+        self.assertTrue(all(isinstance(item.get("chapter_count"), int) and item["chapter_count"] >= 1 for item in lib_after["data"]["works"]))
 
 
 if __name__ == "__main__":

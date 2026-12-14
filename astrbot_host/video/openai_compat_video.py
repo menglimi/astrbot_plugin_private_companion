@@ -328,6 +328,14 @@ async def relay_video_with_openai_compat(
     timeout_s = deadline - time.monotonic()
     if timeout_s <= 0:
         raise TaskError("video_narration_timeout", f"视觉中转视频理解超时（{format_seconds(budget)}）。")
+    from companion_v2.model_gateway.aux_dispatch import adapt_aux_llm_output_tokens
+
+    effective_max_tokens = adapt_aux_llm_output_tokens(
+        max_tokens,
+        provider,
+        model_name=info.model,
+        reasoning_policy="inherit",
+    )
     secrets = (info.api_key,) if info.api_key else ()
     client = getattr(provider, "client", None)
 
@@ -351,7 +359,7 @@ async def relay_video_with_openai_compat(
                 kwargs: dict[str, Any] = {
                     "model": info.model,
                     "input": input_payload,
-                    "max_output_tokens": int(max_tokens),
+                    "max_output_tokens": effective_max_tokens,
                     "timeout": timeout_s,
                 }
                 if info.custom_extra_body:
@@ -364,7 +372,7 @@ async def relay_video_with_openai_compat(
                     {
                         "model": info.model,
                         "input": input_payload,
-                        "max_output_tokens": int(max_tokens),
+                        "max_output_tokens": effective_max_tokens,
                         **info.custom_extra_body,
                     },
                     timeout_s,
@@ -391,7 +399,7 @@ async def relay_video_with_openai_compat(
                 kwargs = {
                     "model": info.model,
                     "messages": messages,
-                    token_key: int(max_tokens),
+                    token_key: effective_max_tokens,
                     "timeout": timeout_s,
                 }
                 if info.custom_extra_body:
@@ -404,7 +412,7 @@ async def relay_video_with_openai_compat(
                     {
                         "model": info.model,
                         "messages": messages,
-                        token_key: int(max_tokens),
+                        token_key: effective_max_tokens,
                         **info.custom_extra_body,
                     },
                     timeout_s,

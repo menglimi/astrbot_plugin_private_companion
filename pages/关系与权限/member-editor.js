@@ -458,6 +458,9 @@
     const input = element(rows ? "textarea" : options ? "select" : "input");
     input.name = name;
     input.setAttribute("aria-label", label);
+    if (section === "person_learning") {
+      input.setAttribute("data-search-key", `person.learning.${name}`);
+    }
     input.disabled = state.busy || state.loading || !!state.sectionErrors[section] || !!state.settingsError
       || !!state.pendingSave || !state.sections[section];
     if (boolean) { input.type = "checkbox"; input.checked = value; input.setAttribute("role", "switch"); }
@@ -859,6 +862,18 @@
       ["每日实际联系上限", contact.max_contacts_24h != null ? contact.max_contacts_24h + " 条" : "跟随全局"],
       ["最小间隔", contact.interval_seconds != null ? Math.round(contact.interval_seconds / 60) + " 分钟" : "跟随全局"],
     ]));
+    const agreement = state.sections?.contact?.contact_agreement;
+    if (agreement) {
+      const section = element("section", undefined, "member-schedule-diagnostic");
+      const condition = agreement.mode === "until_message" ? "等对方下次发消息"
+        : "暂停至 " + diagnosticTime(agreement.until);
+      const resume = element("button", "解除约定", "secondary");
+      resume.type = "button";
+      resume.disabled = state.busy || state.loading || Boolean(state.pendingSave);
+      resume.addEventListener("click", () => resumeContact(activePerson(), state, agreement.revision));
+      section.append(element("h4", "本次私聊的暂停约定"), element("p", condition), resume);
+      pane.append(section);
+    }
     pane.append(contactScheduleDiagnostic(state));
     const switchesBlock = block("主动联系", "仅此用户");
     const switches = element("div", undefined, "member-switches");
@@ -993,6 +1008,26 @@
     return Number.isNaN(date.getTime()) ? "时间无法解析" : new Intl.DateTimeFormat("zh-CN", {
       month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit",
     }).format(date);
+  }
+  async function resumeContact(person, state, revision) {
+    if (state.busy || state.loading || state.pendingSave) return;
+    const services = current.services;
+    state.busy = true;
+    redraw(state);
+    try {
+      const result = unwrap(await services.bridge.apiPost(ROOT + "/settings", {
+        subject_id: person.subject_id, route: routeOf(person), operation_key: operation(),
+        sections: {contact: {resume_agreement: revision}},
+      }, {timeoutMs: MEMBER_SETTINGS_TIMEOUT_MS}));
+      adoptSettings(state, result, true);
+      notify(state, "已解除本次暂停约定。后续联系按现有设置安排。");
+    } catch (error) {
+      await load(person);
+      notify(state, errorText(error, "解除结果待核对，请查看最新的暂停约定。"), true);
+    } finally {
+      state.busy = false;
+      redraw(state);
+    }
   }
   function contactScheduleDiagnostic(state) {
     const section = element("section", undefined, "member-schedule-diagnostic");

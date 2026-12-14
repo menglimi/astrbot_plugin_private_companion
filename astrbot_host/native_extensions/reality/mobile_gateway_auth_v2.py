@@ -564,7 +564,9 @@ class MobileGatewayAuthV2Mixin:
                 pending_loc = self._mobile_pending_locations.pop(user_id, None)
                 if isinstance(pending_loc, dict) and user_id not in self._mobile_locations:
                     received_at = _safe_num(pending_loc.get('received_at') or pending_loc.get('captured_at'))
-                    if received_at and now - received_at <= self._mobile_location_ttl():
+                    grace_fn = getattr(self, '_mobile_location_grace_ttl', None)
+                    grace_ttl = grace_fn() if callable(grace_fn) else self._mobile_location_ttl()
+                    if received_at and now - received_at <= grace_ttl:
                         matching = [
                             s for s in self._mobile_sessions.values()
                             if isinstance(s, dict)
@@ -1511,7 +1513,9 @@ class MobileGatewayAuthV2Mixin:
             raw_loc = dict(stored_loc) if isinstance(stored_loc, dict) else None
         if isinstance(raw_loc, dict):
             received_at = _safe_num(raw_loc.get('received_at') or raw_loc.get('captured_at'))
-            if received_at and now - received_at <= self._mobile_location_ttl():
+            grace_fn = getattr(self, '_mobile_location_grace_ttl', None)
+            grace_ttl = grace_fn() if callable(grace_fn) else self._mobile_location_ttl()
+            if received_at and now - received_at <= grace_ttl:
                 amap = raw_loc.get('amap') if isinstance(raw_loc.get('amap'), dict) else {}
                 user_city = _clean_text(amap.get('city') or amap.get('province'), 40)
 

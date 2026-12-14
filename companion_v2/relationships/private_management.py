@@ -14,6 +14,7 @@ from companion_v2.conversation.reply_settings import GROUP as REPLY_GROUP, OWNER
 from companion_v2.execution.models import TaskError, digest, require
 from companion_v2.execution.service import outcome
 from companion_v2.foundation.refs import OperationRef, ScopeKind, VersionRef
+from companion_v2.proactive import contact_pause
 from companion_v2.proactive.configuration import target_for
 from companion_v2.proactive.rhythm_configuration import relationship_target_for
 from companion_v2.storage.models import OperationState
@@ -49,6 +50,8 @@ PRIVATE_REPLY_FIELDS = frozenset((
     "voice_asmr_enabled", "voice_asmr_mode", "voice_asmr_reference_id",
     "voice_asmr_dsp_profile", "voice_asmr_ear_motion",
     "voice_asmr_qq_stereo_mode", "voice_asmr_room_tone",
+    "voice_drift_bridge_mode", "voice_group_ambient_max_stale_seconds",
+    "voice_stream_read_idle_timeout_seconds",
     "enable_private_image_self_recognition",
     "private_image_self_recognition_hint", "image_understanding_private_enabled",
     "video_understanding_private_enabled", "file_understanding_private_enabled",
@@ -88,6 +91,7 @@ class PrivateContactManagement(ProactiveContactManagement):
     @outcome
     def status(self, operator):
         status = require(super().status(operator))
+        status["contact_agreement"] = contact_pause.current(self.app.runtime, self.context, self.app.now())
         schedule = getattr(self.app, "contact_schedule", None)
         if schedule is not None:
             status["schedule_diagnostic"] = schedule.diagnostic_for(
@@ -432,7 +436,13 @@ class PrivateMemberSettings:
             receipt = require(operations.reserve(operation, parameter_hash=digest([
                 operator.principal, operator.subject, operator.binding_id, operator.binding_revision,
                 self.context.role_binding, command["sections"]]), observed_at=self.app.now()))
+            contact = command["sections"].get("contact")
+            resume = (len(editors) == 1 and type(contact) is dict and set(contact) == {"resume_agreement"}
+                      and type(contact["resume_agreement"]) is str and len(contact["resume_agreement"]) == 64)
             for name, data in command["sections"].items():
+                if resume:
+                    editors[name]._authorize(operator, "configuration.write")
+                    continue
                 allowed_section_keys = {"edit_token", "changes", "reset_to_inherit"} if name in (
                     "reply", "person", "person_learning", "contact") else {
                     "edit_token", "changes"}
@@ -452,7 +462,12 @@ class PrivateMemberSettings:
             for name, data in command["sections"].items():
                 editor = editors[name]
                 section_key = op_id + ":" + name
-                if receipt.replayed:
+                if resume:
+                    if not receipt.replayed:
+                        contact_pause.cancel(self.app.runtime, self.context, revision=data["resume_agreement"])
+                    results[name] = {"replayed": receipt.replayed, "operation_id": op_id,
+                                     "status": require(editor.status(operator))}
+                elif receipt.replayed:
                     results[name] = {"replayed": True, "operation_id":
                         self._replayed_section_operation(name, editor, operator, section_key),
                         "status": require(editor.status(operator))}

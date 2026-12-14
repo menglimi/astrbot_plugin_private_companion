@@ -965,8 +965,10 @@ async def _invoke_vision_classifier(
     timeout_seconds: float,
 ) -> dict[str, Any]:
     async def _call() -> Any:
+        from .aux_llm import safe_aux_text_chat
+
         try:
-            return await provider.text_chat(prompt=prompt, image_urls=[data_url], max_tokens=80)
+            return await safe_aux_text_chat(provider, prompt=prompt, image_urls=[data_url], max_tokens=80)
         except TypeError:
             return await provider.text_chat(prompt=prompt, image_urls=[data_url])
 

@@ -2029,6 +2029,19 @@ class AstrBotMultiController:
             target = None
         if not isinstance(target, GroupTarget):
             return Outcome.failed("host_target_unavailable", "the native group route is not configured")
+        from .core_reply import record_bot_self_sent_message_id, record_group_chat_activity
+        sender_id_getter = getattr(event, "get_sender_id", None)
+        self_id_getter = getattr(event, "get_self_id", None)
+        sender_id = str(sender_id_getter() or "").strip() if callable(sender_id_getter) else ""
+        self_id = str(self_id_getter() or "").strip() if callable(self_id_getter) else ""
+        if sender_id and self_id and sender_id == self_id:
+            msg_obj = getattr(event, "message_obj", None)
+            echo_mid = str(getattr(msg_obj, "message_id", "") or "").strip()
+            if echo_mid:
+                echo_text = str(getattr(event, "message_str", "") or "").strip()
+                record_bot_self_sent_message_id(event, echo_mid, text=echo_text)
+        else:
+            record_group_chat_activity(event)
         self.session.group_courtesy.observe(event, target)
         return await self.session.prepare_group(event, target)
 

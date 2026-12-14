@@ -34,9 +34,11 @@ export function createPaperRig(parent, module) {
   return {
     meshes: [mesh],
     get ready() { return ready; }, get failed() { return failed; },
+    canGreet(sitting = false) { return Boolean(module.actions?.[sitting ? "wave_seated" : "wave"]); },
     pose(dt, intent) {
       const next = intent.sitting > .5 ? (intent.attention > .4 ? "wave_seated" : intent.reading ? "read" : "sit") : intent.attention > .4 ? "wave" : intent.speed > .04 ? "walk" : "idle";
-      if (next !== action) { action = next; time = 0; }
+      const available = module.actions[next] ? next : module.actions.idle ? "idle" : action;
+      if (available !== action) { action = available; time = 0; }
       if (!intent.reduced) time += dt;
       const clip = module.actions[action], nextFrame = intent.reduced ? 0 : Math.floor(time * clip.fps) % clip.frames;
       const previousYaw = group.rotation.y, previousMirror = mirror;

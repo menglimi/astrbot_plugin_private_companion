@@ -455,6 +455,8 @@ def link(runtime, dependent, inputs, at):
     target = key(dependent)
     with runtime.transaction() as connection, validation_batch(runtime, at):
         batch = _BATCH.get()
+        if batch is not None and batch.active and len(inputs) > 1:
+            prefetch_sources_in_batch(runtime, batch, inputs)
         for reference in inputs:
             validate(runtime, reference, at)
             input_key = key(reference)

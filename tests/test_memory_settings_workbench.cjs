@@ -43,6 +43,7 @@ const DEFAULTS = {
   dialogue_episode_refresh_minutes: 90, max_dialogue_episodes: 12,
   habit_learning_enabled: true, food_menu_recommendation_enabled: true,
   habit_min_count: 3, habit_max_items: 24, habit_refresh_minutes: 360,
+  ownership_mode: 'auto', delegate_group_memory: false, pause_background_reflection_when_delegated: false,
 };
 const LIMITS = {context_items: [0, 16], context_chars: [256, 24000], query_items: [1, 50],
   query_chars: [256, 48000], source_chars: [256, 24000], turn_chars: [1024, 200000],
@@ -53,7 +54,7 @@ const LIMITS = {context_items: [0, 16], context_chars: [256, 24000], query_items
   habit_min_count: [2, 20], habit_max_items: [8, 80], habit_refresh_minutes: [30, 4320]};
 const BOOLEAN = new Set(['enabled', 'automatic_context', 'reflection_enabled', 'reflection_auto_repair',
   'group_episode_memory_enabled', 'dialogue_episode_memory_enabled', 'habit_learning_enabled',
-  'food_menu_recommendation_enabled']);
+  'food_menu_recommendation_enabled', 'delegate_group_memory', 'pause_background_reflection_when_delegated']);
 const FIELDS = Object.fromEntries(Object.entries(DEFAULTS).map(([name, value]) => {
   const entry = {kind: BOOLEAN.has(name) ? 'boolean' : typeof value === 'number' ? 'integer' : 'text',
     default: value, apply_mode: 'immediate', editable_layers: ['installation', 'role', 'window']};

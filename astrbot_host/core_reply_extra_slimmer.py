@@ -249,14 +249,28 @@ def window_role_state_schedule(
 
 
 def slim_private_role_state(payload: Any, *, now: datetime) -> Any:
-    """Project the schedule and emit an identical activity lease only once."""
+    """Project the schedule, deduplicate activity lease, and slim solver bloat for foreground chat."""
+    from companion_v2.role_work.state.projection_policy import slim_foreground_simulation
+
     out = window_role_state_schedule(payload, now=now)
     simulation = out.get("simulation") if isinstance(out, dict) else None
-    lease = simulation.get("life_lease") if isinstance(simulation, Mapping) else None
-    if isinstance(lease, Mapping) and lease and simulation.get("active_episode") == lease:
-        slim = dict(simulation)
-        slim.pop("active_episode")
+    if isinstance(simulation, Mapping):
+        slim = slim_foreground_simulation(simulation)
+        lease = slim.get("life_lease")
+        if isinstance(lease, Mapping) and lease and slim.get("active_episode") == lease:
+            slim.pop("active_episode", None)
         out["simulation"] = slim
+    return out
+
+
+def slim_group_role_state(payload: Any, *, now: datetime) -> Any:
+    """Project the schedule and slim solver bloat for group foreground chat."""
+    from companion_v2.role_work.state.projection_policy import slim_foreground_simulation
+
+    out = window_role_state_schedule(payload, now=now)
+    simulation = out.get("simulation") if isinstance(out, dict) else None
+    if isinstance(simulation, Mapping):
+        out["simulation"] = slim_foreground_simulation(simulation)
     return out
 
 

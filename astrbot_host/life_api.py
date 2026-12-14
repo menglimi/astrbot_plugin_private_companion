@@ -206,7 +206,14 @@ class LifeWebAPI:
             manager, operator = await asyncio.to_thread(prepare)
             # Model work uses its own task lifecycle; leave stop/withdraw routes responsive.
             try:
-                return outcome_response(await manager.command(operator, data))
+                result = await manager.command(operator, data)
+                response = outcome_response(result)
+                if result.failure and result.failure.code == "journal_context_mismatch":
+                    field = (result.failure.details or {}).get("field")
+                    if field:
+                        # Older dashboard bridges forward only the message string.
+                        response["message"] = "journal_context_mismatch_" + field
+                return response
             finally:
                 self._status_cache = None
         except TaskError as error:

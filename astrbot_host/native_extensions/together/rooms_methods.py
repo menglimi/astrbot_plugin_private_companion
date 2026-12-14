@@ -780,7 +780,7 @@ class TogetherRoomsMethods:
                     room.call_last_user_activity = time.monotonic()
                     room.call_idle_check_count = 0
                 input_source = _single_line(payload.get('source'), 40).lower()
-                speaker_label = member.display_name if member is not None and member.role == 'guest' else ''
+                speaker_label = (member.display_name or '访客') if member is not None and member.role == 'guest' else ''
                 utterance_id = _single_line(payload.get('utterance_id'), 80) if input_source == 'browser_stt' else ''
                 if input_source == 'browser_stt' and (not utterance_id):
                     utterance_id = uuid.uuid4().hex
@@ -842,7 +842,7 @@ class TogetherRoomsMethods:
             else:
                 frame = ''
             utterance_id = _single_line(payload.get('utterance_id'), 80) or uuid.uuid4().hex
-            self._start_utterance_task(room, utterance_id, self._transcribe_and_reply(room, audio_bytes, mime_type, image_data_url=frame, utterance_id=utterance_id, speaker_label=member.display_name if member is not None and member.role == 'guest' else ''))
+            self._start_utterance_task(room, utterance_id, self._transcribe_and_reply(room, audio_bytes, mime_type, image_data_url=frame, utterance_id=utterance_id, speaker_label=(member.display_name or '访客') if member is not None and member.role == 'guest' else ''))
             return
         if message_type == 'resolve_media':
             page_url = str(payload.get('url') or '').strip()[:2000]

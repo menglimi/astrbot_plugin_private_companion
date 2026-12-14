@@ -43,7 +43,9 @@ except Exception:  # pragma: no cover - pure-Python offline fallback
 
 from companion_v2.conversation.history_compaction import (
     CompactionConfig,
+    GroupTopicCardCache,
     RollingContextSummary,
+    RollingGroupTopicCard,
     StepBatchHistoryCompactor,
     VALID_SUMMARY_ROLES,
     find_complete_turn_spans,
@@ -190,6 +192,7 @@ class WireCompactionRuntime:
         ttl_seconds: float = 1800.0,
         max_handles: int = 256,
         clock=time.monotonic,
+        group_topic_cards: GroupTopicCardCache | None = None,
     ) -> None:
         self._max_sessions = max(1, int(max_sessions))
         self._lock = threading.RLock()
@@ -199,6 +202,17 @@ class WireCompactionRuntime:
             max_handles=max_handles,
             clock=clock,
         )
+        self.group_topic_cards = group_topic_cards if group_topic_cards is not None else GroupTopicCardCache(max_groups=max_sessions)
+
+    def record_group_topic_card(
+        self,
+        group_key: str,
+        evicted_messages: Sequence[Mapping[str, Any]],
+    ) -> RollingGroupTopicCard | None:
+        return self.group_topic_cards.update(group_key, evicted_messages)
+
+    def get_group_topic_card(self, group_key: str) -> RollingGroupTopicCard | None:
+        return self.group_topic_cards.get(group_key)
 
     def cursor_for(
         self,
@@ -442,17 +456,22 @@ def _clone_message_drop(message: Any, key: str) -> Any:
     return message
 
 
-def _project_trim_reasoning(messages: list[Any], *, current_prompt=None) -> tuple[list[Any], int]:
+def _project_trim_reasoning(messages: list[Any], *, current_prompt=None, trim_signed=False) -> tuple[list[Any], int]:
     working: list[Any] | None = None
-    trimmed = 0
+    trimmed = removed_chars = 0
     current_turn_start = _current_turn_start(messages, current_prompt)
     for index, message in enumerate(messages[:current_turn_start]):
-        updated, _removed_chars, changed = _trim_assistant_reasoning(message)
+        updated, removed, changed = _trim_assistant_reasoning(
+            message, trim_signed=trim_signed and current_turn_start < len(messages),
+        )
+        removed_chars += removed
         if changed:
             if working is None:
                 working = list(messages)
             working[index] = updated
             trimmed += 1
+    if trimmed:
+        logger.info("[CompanionV2] 历史思考裁剪 removed_chars=%s", removed_chars)
     return (working if working is not None else messages), trimmed
 
 
@@ -967,6 +986,8 @@ def _compact_completed_history(
     *,
     session_key: str,
     sample_messages: Sequence[Any],
+    is_group: bool = False,
+    group_key: str = "",
 ) -> tuple[list[Any], int, bool]:
     """Run KV-cache-friendly 20% step-batch compaction strictly on complete completed turns."""
     if not history_cfg.enabled or not completed_body:
@@ -1026,6 +1047,10 @@ def _compact_completed_history(
             new_through = cursor.compacted_through + split_idx
             cursor.compacted_through = new_through
             cursor.compacted_prefix_hash = history_prefix_digest(canonical_body, up_to=new_through)
+            if is_group and split_idx > 0:
+                target_group_key = str(group_key or session_key).strip()
+                if target_group_key:
+                    runtime.record_group_topic_card(target_group_key, working_canonical[:split_idx])
             summary_msg = _build_summary_wire_message(result.summary, history_cfg, sample_messages)
             return [summary_msg, *retained_original], result.compacted_count, True
 
@@ -1044,6 +1069,8 @@ def _project_compact_completed_turns(
     session_key: str,
     current_prompt: Any = None,
     declared_tools: frozenset[str] | None = None,
+    is_group: bool = False,
+    group_key: str = "",
 ) -> tuple[list[Any], int, int, int, bool]:
     """Apply opt-in tool-result and step-batch compaction strictly to completed turns."""
     if not settings.any_enabled or not messages:
@@ -1075,6 +1102,8 @@ def _project_compact_completed_turns(
         runtime,
         session_key=session_key,
         sample_messages=messages,
+        is_group=is_group,
+        group_key=group_key,
     )
     if not tool_condensed and not history_compacted and not summary_active:
         return messages, 0, 0, 0, False
@@ -1097,6 +1126,7 @@ def project_wire_messages(
     func_tool: Any = _UNSET,
     include_orphan_pairing: bool = True,
     trim_historical_reasoning: bool = True,
+    trim_signed_historical_reasoning: bool = False,
     where: str = "wire_projection",
     config: Any = None,
     compaction_runtime: WireCompactionRuntime | None = None,
@@ -1122,6 +1152,7 @@ def project_wire_messages(
     if trim_historical_reasoning:
         working, reasoning_trimmed = _project_trim_reasoning(
             working, current_prompt=getattr(req, "prompt", None),
+            trim_signed=trim_signed_historical_reasoning,
         )
     if reasoning_trimmed:
         logger.info(
@@ -1195,6 +1226,22 @@ def project_wire_messages(
         event, req, config, compaction_runtime,
     )
     if compaction_settings.any_enabled and active_runtime is not None:
+        is_group_turn = False
+        topic_group_key = ""
+        if event is not None and callable(getattr(event, "get_extra", None)):
+            from .core_reply import CORE_REPLY_CONTEXT_EXTRA
+            core_extra = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+            prep = core_extra.get("prepared") if isinstance(core_extra, Mapping) else None
+            if isinstance(prep, Mapping) and prep.get("channel") == "group":
+                is_group_turn = True
+                ctx = prep.get("context")
+                scope = getattr(ctx, "scope", None)
+                topic_group_key = str(
+                    getattr(scope, "key", "")
+                    or getattr(ctx, "key", "")
+                    or getattr(event, "unified_msg_origin", "")
+                    or session_key
+                ).strip()
         try:
             (
                 working,
@@ -1209,6 +1256,8 @@ def project_wire_messages(
                 session_key=session_key,
                 current_prompt=getattr(req, "prompt", None),
                 declared_tools=declared,
+                is_group=is_group_turn,
+                group_key=topic_group_key,
             )
             if tool_results_condensed or history_compacted:
                 logger.info(
@@ -1268,6 +1317,7 @@ def install_core_reply_wire_projection(
     run_context: Any,
     *,
     trim_historical_reasoning: bool = True,
+    trim_signed_historical_reasoning: bool = False,
     config: Any = None,
     compaction_runtime: WireCompactionRuntime | None = None,
 ) -> bool:
@@ -1305,6 +1355,7 @@ def install_core_reply_wire_projection(
                 event=event,
                 req=getattr(runner, "req", None),
                 trim_historical_reasoning=trim_historical_reasoning,
+                trim_signed_historical_reasoning=trim_signed_historical_reasoning,
                 func_tool=func_tool,
                 where="runner._recorded_responses",
                 config=config,
@@ -1347,6 +1398,7 @@ def install_core_reply_wire_projection(
                 event=event,
                 req=getattr(runner, "req", None),
                 trim_historical_reasoning=trim_historical_reasoning,
+                trim_signed_historical_reasoning=trim_signed_historical_reasoning,
                 where="runner._sanitize_contexts_for_provider",
                 config=config,
                 compaction_runtime=compaction_runtime,

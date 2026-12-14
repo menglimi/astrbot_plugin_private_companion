@@ -343,8 +343,11 @@ class QzoneHybridGate:
             return None
         system_prompt, prompt = _build_llm_gate_prompt(kind, facts)
         try:
+            from companion_v2.model_gateway.aux_dispatch import safe_aux_text_chat
+
             response = await asyncio.wait_for(
-                provider.text_chat(
+                safe_aux_text_chat(
+                    provider,
                     prompt=prompt,
                     system_prompt=system_prompt,
                     contexts=[],
@@ -484,8 +487,11 @@ class QzoneHybridGate:
             original, profile=profile, style=style, cadence=cadence,
         )
         try:
+            from companion_v2.model_gateway.aux_dispatch import safe_aux_text_chat
+
             response = await asyncio.wait_for(
-                provider.text_chat(
+                safe_aux_text_chat(
+                    provider,
                     prompt=request["prompt"],
                     system_prompt=request["system"],
                     contexts=[],

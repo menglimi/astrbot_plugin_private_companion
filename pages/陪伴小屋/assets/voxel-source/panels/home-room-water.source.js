@@ -68,7 +68,7 @@ const waterShader = `
   varying vec3 vWater;
   varying vec4 vMirror;
   uniform sampler2D reflection;
-  uniform float tide, chop, daylight, sunset, waterKind, rain;
+  uniform float tide, chop, daylight, sunset, waterKind, rain, reflectionStrength;
   uniform vec3 lamps[4];
   uniform vec4 koi[3];
   uniform vec3 deepWater, shallowWater;
@@ -105,7 +105,7 @@ const waterShader = `
     vec2 ripple = vec2(swell - .5, crest - .5) * chop;
     vec3 mirrored = texture2D(reflection, uv + ripple * vec2(.019, .034)).rgb;
     float grazing = 1. - max(0., viewDir.y);
-    float reflectivity = .165 + .48 * grazing * grazing;
+    float reflectivity = (.165 + .48 * grazing * grazing) * reflectionStrength;
     if (waterKind > 1.5) {
       for (int i = 0; i < 3; i++) drawKoi(lit, p + ripple * .09, koi[i], float(i));
     }
@@ -199,6 +199,7 @@ export function createWater(root, level) {
   const uniforms = {
     tide: { value: 0 }, chop: { value: 0 }, waterKind: { value: 0 },
     daylight: { value: 1 }, sunset: { value: 0 }, reflection: { value: target.texture },
+    reflectionStrength: { value: 1 },
     deepWater: { value: new THREE.Color() }, shallowWater: { value: new THREE.Color() },
     lamps: { value: Array.from({ length: 4 }, () => new THREE.Vector3()) },
     koi: { value: Array.from({ length: 3 }, () => new THREE.Vector4()) },
@@ -270,8 +271,10 @@ export function createWater(root, level) {
       dirty = true;
     },
     tick,
-    capture(renderer, camera) {
-      if (!active || renderer.clippingPlanes.length) return;
+    capture(renderer, camera, strength = 1) {
+      if (!active) return;
+      uniforms.reflectionStrength.value = renderer.clippingPlanes.length ? 0 : strength;
+      if (!uniforms.reflectionStrength.value) return;
       camera.updateMatrixWorld();
       if (!dirty && lastView.equals(camera.matrixWorld) && lastProjection.equals(camera.projectionMatrix)) return;
       mirror.matrix.copy(flip).multiply(camera.matrixWorld).scale(reverseX);

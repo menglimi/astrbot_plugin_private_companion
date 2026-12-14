@@ -14,6 +14,7 @@ from unittest.mock import patch
 from astrbot_host.automatic_backup import AutomaticBackup
 from astrbot_host.backup_api import backup_operation_lock
 from astrbot_host.storage_api import storage_request_lock
+from companion_v2.foundation.outcome import Outcome
 from companion_v2.storage.backup import InstallationBackup
 from companion_v2.storage.runtime import StorageRuntime
 
@@ -104,6 +105,23 @@ class AutomaticBackupTests(unittest.IsolatedAsyncioTestCase):
         self.scheduler._retry_at = 0
         await self.scheduler._tick()
         self.assertEqual(self.snapshots()[0]["note"], "自动滚动备份")
+
+    async def test_structural_failures_back_off_and_a_success_resets_the_delay(self):
+        broken = Outcome.failed("backup_snapshot_broken_references", "orphaned rows")
+        loop = asyncio.get_running_loop()
+        for delays in ((300, 900, 3600, 21600, 21600), (300,)):
+            with patch.object(InstallationBackup, "create", return_value=broken) as create:
+                for delay in delays:
+                    self.scheduler._retry_at = 0.0
+                    with self.assertLogs("astrbot_host.automatic_backup", level="WARNING"):
+                        await self.scheduler._tick()
+                    self.assertAlmostEqual(self.scheduler._retry_at - loop.time(), delay, delta=2.0)
+                await self.scheduler._tick()
+                self.assertEqual(create.call_count, len(delays))
+            self.scheduler._retry_at = 0.0
+            await self.scheduler._tick()
+            self.assertTrue(self.snapshots())
+            self.advance(1)
 
     async def test_rechecks_cached_schedule_after_clock_rolls_back_and_keeps_new_backup(self):
         self.settings["retention_count"] = 1

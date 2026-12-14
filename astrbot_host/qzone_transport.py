@@ -50,8 +50,10 @@ def make_host_qzone_vision_resolver(context, *, preferred_provider_ids=()):
             return None
 
         async def _vision_call(payload: str, prompt: str, *, max_tokens: int = 240) -> str:
+            from .aux_llm import safe_aux_text_chat
+
             data_url = f"data:image/jpeg;base64,{payload}"
-            response = await selected.text_chat(prompt=prompt, image_urls=[data_url], max_tokens=max_tokens)
+            response = await safe_aux_text_chat(selected, prompt=prompt, image_urls=[data_url], max_tokens=max_tokens)
             text = getattr(response, "completion_text", response)
             return str(text or "").strip()
 

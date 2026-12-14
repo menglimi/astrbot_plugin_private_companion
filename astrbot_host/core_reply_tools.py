@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Mapping
 from copy import copy
 from dataclasses import dataclass
@@ -29,6 +30,12 @@ from companion_v2.conversation.reply_settings import (
     PRIVATE_TOOL_PROFILES,
     private_tool_groups_set,
 )
+from companion_v2.conversation.tool_discovery import (
+    DeferredToolRegistry,
+    TOOL_SEARCH_DESCRIPTION,
+    TOOL_SEARCH_NAME,
+    TOOL_SEARCH_PARAMETERS,
+)
 from companion_v2.conversation.tool_loop import READ_ACTIONS, consolidated_agenda_specs, specification
 from companion_v2.conversation.native_tool_media import native_image_data
 from companion_v2.execution.models import TaskContext, TaskError, digest, encode, require
@@ -40,7 +47,14 @@ from companion_v2.role_work.state.review_appointment import MAX_MINUTES as STATE
 from companion_v2.storage.read_cache import capability_config_epoch_token
 
 from .core_reply import CORE_REPLY_CONTEXT_EXTRA
+from .core_reply_capability_dispatch import (
+    CAPABILITY_DISPATCH_ACTION,
+    consolidate_low_freq_private_tools,
+    is_low_freq_private_capability,
+    resolve_capability_dispatch_call,
+)
 from .core_reply_tool_execution import executor_for, supports_native_external
+from .fast_toolset import build_fast_toolset, clone_json_value as _clone_json_value
 
 
 logger = logging.getLogger(__name__)
@@ -51,20 +65,6 @@ _STATIC_TOOL_TEMPLATE_CACHE_MAX = 512
 _MANIFEST_CACHE_LOCK = threading.Lock()
 _MANIFEST_CACHE_BY_APP: WeakKeyDictionary = WeakKeyDictionary()
 _MANIFEST_CACHE_MAX_PER_APP = 128
-
-
-def _clone_json_value(value: Any) -> Any:
-    """Fast deep copy for JSON-like tool schemas so callers cannot mutate cached prototypes."""
-    value_type = type(value)
-    if value_type is dict:
-        return {k: _clone_json_value(v) for k, v in value.items()}
-    if value_type is list:
-        return [_clone_json_value(item) for item in value]
-    if value_type is tuple:
-        return tuple(_clone_json_value(item) for item in value)
-    if isinstance(value, Mapping):
-        return {k: _clone_json_value(v) for k, v in value.items()}
-    return value
 
 
 def _manifest_cache_bucket(app, *, create: bool = False):
@@ -93,22 +93,54 @@ def _clear_manifest_cache(app) -> None:
                 continue
 
 
-def build_fast_toolset(tools: list[Any]) -> ToolSet:
-    """Build a fresh ToolSet without re-running Pydantic validation on already-validated FunctionTools."""
-    items = list(tools)
-    if all(isinstance(tool, FunctionTool) for tool in items):
-        toolset = object.__new__(ToolSet)
-        object.__setattr__(toolset, "tools", items)
-        return toolset
-    return ToolSet(tools=items)
+_COMPILED_TOOL_VALIDATORS_LOCK = threading.Lock()
+_COMPILED_TOOL_VALIDATORS: OrderedDict[str, Any] = OrderedDict()
+_COMPILED_TOOL_VALIDATORS_MAX = 256
+
+
+def _get_or_compile_tool_validator(parameters_json: str) -> Any:
+    """Compile and cache a ``jsonschema`` validator for one static tool schema string."""
+    with _COMPILED_TOOL_VALIDATORS_LOCK:
+        cached = _COMPILED_TOOL_VALIDATORS.get(parameters_json)
+        if cached is not None:
+            _COMPILED_TOOL_VALIDATORS.move_to_end(parameters_json)
+            return cached
+    from jsonschema.validators import validator_for
+
+    schema = json.loads(parameters_json)
+    validator_cls = validator_for(schema)
+    validator_cls.check_schema(schema)
+    validator = validator_cls(schema)
+    with _COMPILED_TOOL_VALIDATORS_LOCK:
+        existing = _COMPILED_TOOL_VALIDATORS.get(parameters_json)
+        if existing is not None:
+            _COMPILED_TOOL_VALIDATORS.move_to_end(parameters_json)
+            return existing
+        _COMPILED_TOOL_VALIDATORS[parameters_json] = validator
+        while len(_COMPILED_TOOL_VALIDATORS) > _COMPILED_TOOL_VALIDATORS_MAX:
+            _COMPILED_TOOL_VALIDATORS.popitem(last=False)
+    return validator
+
+
+async def _validate_tool_arguments_async(parameters_json: str, arguments: Any) -> None:
+    """Validate tool arguments without blocking the event loop on cold metaschema lookup."""
+    with _COMPILED_TOOL_VALIDATORS_LOCK:
+        validator = _COMPILED_TOOL_VALIDATORS.get(parameters_json)
+        if validator is not None:
+            _COMPILED_TOOL_VALIDATORS.move_to_end(parameters_json)
+    if validator is None:
+        validator = await asyncio.to_thread(_get_or_compile_tool_validator, parameters_json)
+    validator.validate(arguments)
 
 
 def clear_core_reply_tool_caches() -> None:
-    """Clear static tool template, manifest, send-tool, and image-access caches."""
+    """Clear static tool template, manifest, compiled validator, send-tool, and image-access caches."""
     with _STATIC_TOOL_TEMPLATE_LOCK:
         _STATIC_TOOL_TEMPLATE_CACHE.clear()
     with _MANIFEST_CACHE_LOCK:
         _MANIFEST_CACHE_BY_APP.clear()
+    with _COMPILED_TOOL_VALIDATORS_LOCK:
+        _COMPILED_TOOL_VALIDATORS.clear()
     try:
         from .core_reply_native_send import clear_core_reply_send_tool_cache
         clear_core_reply_send_tool_cache()
@@ -129,6 +161,26 @@ def clear_core_reply_tool_caches() -> None:
         clear_image_configuration_cache()
     except Exception:
         pass
+    try:
+        from .dsh.tools import clear_dsh_tool_cache
+        clear_dsh_tool_cache()
+    except Exception:
+        pass
+    try:
+        from .qq_emoji_react import clear_qq_emoji_react_tool_cache
+        clear_qq_emoji_react_tool_cache()
+    except Exception:
+        pass
+    try:
+        from .native_extensions.reality.host_tools import clear_reality_tool_caches
+        clear_reality_tool_caches()
+    except Exception:
+        pass
+    try:
+        from .native_extensions.reality.host_events import clear_reality_reminder_tool_cache
+        clear_reality_reminder_tool_cache()
+    except Exception:
+        pass
 
 
 MEMORY_READ_ACTIONS = frozenset({
@@ -142,7 +194,7 @@ GROUP_READ_ACTIONS = frozenset({"group.memory.query", "group.memory.legacy.query
 TOOL_MANIFEST_VERSION = "2026-12-11.2"
 LEAN_GROUP_TOOL_ORDER = ("group.participation.choose", "group.memory.query",
                          "group.memory.remember", "acquaintance.recall",
-                         "reaction.search", "slang.search", "group.people")
+                         "reaction.search", "slang.search", "group.people", "group.behavior.learn")
 LEAN_GROUP_ACTIONS = frozenset(LEAN_GROUP_TOOL_ORDER)
 LEAN_PRESERVED_HOST_TOOLS = frozenset({"astr_kb_search"})
 LEAN_PRESERVED_HOST_TOOL_EXACT = frozenset({
@@ -186,7 +238,7 @@ def is_lean_preserved_host_tool(name: object) -> bool:
         return True
     return False
 STANDARD_GROUP_ACTIONS = LEAN_GROUP_ACTIONS | frozenset((
-    "group.behavior.learn", "group.behavior.feedback", "slang.learn", "turn.evidence",
+    "group.behavior.feedback", "slang.learn", "turn.evidence",
     POKE_ACTION))
 LEAN_GROUP_INSTRUCTION = ("【群聊精简工具】本轮工具集固定且很小。决定接话时直接写出回复，不要先调用 "
     "group.participation.choose；只有决定旁听或等待时才调用 choose(mode=skip)。"
@@ -228,7 +280,7 @@ def private_tool_group(owner: str, action: str) -> str:
         return "evidence"
     if owner == "agenda":
         return "agenda"
-    if owner in ("calendar", "state_review"):
+    if owner in ("calendar", "state_review", "contact_pause"):
         return "calendar"
     if owner == "memory":
         return "memory"
@@ -395,6 +447,37 @@ PHONE_TASK_INSTRUCTION = (
     "state=queued 表示任务已登记，可以回复已接到任务，等后台回执。"
     "工具未调用、失败或仍排队时，如实说明当前状态。商品、规格、红包、配送和付款状态以手机任务回执为准。"
 )
+def _phone_statically_configured(phone, context) -> bool:
+    """Return True when phone tools belong to this private window's static manifest.
+
+    Uses only static role/window configuration (never live device/heartbeat
+    availability) so ``companion_v2_phone_screen_read`` (``phone.screen.read``)
+    and ``companion_v2_phone_task_start`` (``phone.task.start``) stay statically
+    registered and never bust provider KV-Cache ``tools_hash`` when a device
+    locks or disconnects (desktop ``screen.capture`` is already statically
+    registered via ``external.catalog_for()``).
+    """
+    if phone is None or context is None:
+        return False
+    scope = getattr(context, "scope", None)
+    if getattr(scope, "kind", None) is not ScopeKind.PRIVATE:
+        return False
+    static_checker = getattr(phone, "statically_configured", None)
+    if callable(static_checker):
+        try:
+            return bool(static_checker(context))
+        except Exception:
+            return False
+    settings_reader = getattr(phone, "settings", None)
+    if callable(settings_reader):
+        try:
+            cfg = settings_reader(context)
+            return bool(getattr(cfg, "enabled", False) and cfg.permits(context))
+        except Exception:
+            return False
+    return True
+
+
 PHONE_TASK_SPEC = ToolSpec(
     "phone.task.start",
     "登记当前私聊交办的手机任务，由后台逐步执行。登记回执为 queued。"
@@ -424,6 +507,18 @@ PHONE_SCREEN_SPEC = ToolSpec(
     encode({"type": "object", "properties": {
         "question": {"type": "string", "minLength": 1, "maxLength": 500, "description": "用户对手机当前画面的具体问题。"},
     }, "required": ["question"], "additionalProperties": False}))
+
+CONTACT_PAUSE_SPEC = ToolSpec(
+    "pause_proactive_contact",
+    "在私聊中明确约好先别主动打扰时，随本次回复设置或改期。等对方回来找你用 until_message，"
+    "约好具体时间后再聊用 until_time。到时恢复正常调度，已预约的提醒照常。"
+    "对方只是去忙、允许随时联系或只想搁置某个话题时，照常聊天。"
+    "用 status 查看约定，对方明确提前结束暂停时用 cancel。只管理这个私聊里的约定。",
+    encode({"type": "object", "properties": {
+        "action": {"type": "string", "enum": ["until_message", "until_time", "status", "cancel"]},
+        "until": {"type": "string", "description": "仅 until_time 提供，按约定时区填写带偏移的 ISO 8601 日期时间。"},
+    }, "required": ["action"], "additionalProperties": False}))
+
 
 STATE_REVIEW_SPEC = ToolSpec(
     "schedule_state_review",
@@ -457,8 +552,8 @@ _DEFERRED_TOOL_INVOKE_NAME = "astrbot_invoke_tool"
 
 
 def unwrap_deferred_tool_call(name, arguments):
-    """Unwrap AstrBot deferred_tool_search proxy calls into (target_name, target_args)."""
-    if name != _DEFERRED_TOOL_INVOKE_NAME:
+    """Unwrap AstrBot or Companion deferred tool proxy calls into (target_name, target_args)."""
+    if name not in (_DEFERRED_TOOL_INVOKE_NAME, TOOL_SEARCH_NAME):
         return name, arguments
     parsed_outer = arguments
     if isinstance(parsed_outer, str):
@@ -471,10 +566,14 @@ def unwrap_deferred_tool_call(name, arguments):
             return name, arguments
     if not isinstance(parsed_outer, Mapping):
         return name, arguments
-    raw_target = parsed_outer.get("name")
+    if name == TOOL_SEARCH_NAME:
+        raw_target = parsed_outer.get("invoke_name")
+        raw_target_args = parsed_outer.get("invoke_arguments")
+    else:
+        raw_target = parsed_outer.get("name")
+        raw_target_args = parsed_outer.get("arguments")
     if not isinstance(raw_target, str) or not raw_target.strip():
         return name, arguments
-    raw_target_args = parsed_outer.get("arguments")
     if raw_target_args is None:
         parsed_inner: Any = {}
     elif isinstance(raw_target_args, str):
@@ -815,7 +914,7 @@ class CoreReplyToolSession:
         from .group_roster import external_handles_group_people
         return external_handles_group_people(self.application, self.event)
 
-    def _manifest_cache_key(self):
+    def _manifest_cache_key(self, *, include_folded_capabilities: bool = False):
         runtime = getattr(self.application, "runtime", None)
         epoch_token = capability_config_epoch_token(runtime)
         if epoch_token is None:
@@ -844,7 +943,7 @@ class CoreReplyToolSession:
         grp_people_external = self._group_people_delegated_to_external() if scope.kind is ScopeKind.GROUP else False
         platform_name = getattr(getattr(getattr(self, "event", None), "platform_meta", None), "name", "")
         phone = getattr(app, "phone_actions", None)
-        phone_available = bool(phone.available(context)) if (scope.kind is ScopeKind.PRIVATE and phone is not None) else False
+        phone_configured = _phone_statically_configured(phone, context)
         tools_catalog_actions = tuple(
             getattr(spec, "action", "") for spec in (getattr(tools, "catalog", ()) or ())
         )
@@ -858,6 +957,7 @@ class CoreReplyToolSession:
             getattr(tools, "memory", None) is not None,
             getattr(tools, "calendar", None) is not None,
             getattr(app, "state_maintenance", None) is not None,
+            getattr(getattr(app, "proactive", None), "preferences", None) is not None,
             getattr(tools, "group_participation", None) is not None,
             getattr(tools, "group_memory", None) is not None,
             getattr(tools, "acquaintance", None) is not None,
@@ -866,7 +966,7 @@ class CoreReplyToolSession:
             getattr(tools, "authoring", None) is not None,
             getattr(app, "life_runtime", None) is not None,
             getattr(app, "relay_settings", None) is not None,
-            phone_available,
+            phone_configured,
         )
         return (
             epoch_token,
@@ -880,6 +980,8 @@ class CoreReplyToolSession:
             self.private_tool_profile,
             self.private_tool_groups,
             omit_choose,
+            include_folded_capabilities,
+            bool(_field(self.prepared, "consolidate_low_freq_tools", False)),
             platform_name,
             ext_key,
             tools_catalog_actions,
@@ -890,21 +992,28 @@ class CoreReplyToolSession:
             _field(self.prepared, "native_input") is not None,
         )
 
-    def catalog(self):
+    def catalog(self, *, include_folded_capabilities: bool = False):
         turn_cache = getattr(self, "_catalog_cache", None)
-        if turn_cache is not None:
-            return turn_cache
+        cache_slot = bool(include_folded_capabilities)
+        if isinstance(turn_cache, dict) and cache_slot in turn_cache:
+            return turn_cache[cache_slot]
         app = self.application
         app.require_running()
-        cache_key = self._manifest_cache_key()
+        cache_key = self._manifest_cache_key(
+            include_folded_capabilities=include_folded_capabilities,
+        )
         if cache_key is not None:
             with _MANIFEST_CACHE_LOCK:
                 app_bucket = _manifest_cache_bucket(app, create=False)
                 cached = app_bucket.get(cache_key) if app_bucket is not None else None
             if cached is not None:
-                self._catalog_cache = cached
+                if not isinstance(turn_cache, dict):
+                    self._catalog_cache = {}
+                self._catalog_cache[cache_slot] = cached
                 return cached
-        result = self._build_catalog()
+        result = self._build_catalog(
+            include_folded_capabilities=include_folded_capabilities,
+        )
         if cache_key is not None:
             with _MANIFEST_CACHE_LOCK:
                 app_bucket = _manifest_cache_bucket(app, create=True)
@@ -913,10 +1022,12 @@ class CoreReplyToolSession:
                         oldest = next(iter(app_bucket))
                         app_bucket.pop(oldest, None)
                     app_bucket[cache_key] = result
-        self._catalog_cache = result
+        if not isinstance(turn_cache, dict):
+            self._catalog_cache = {}
+        self._catalog_cache[cache_slot] = result
         return result
 
-    def _build_catalog(self):
+    def _build_catalog(self, *, include_folded_capabilities: bool = False):
         app, context = self.application, self.context
         tools = app.tools
         offered = []
@@ -959,7 +1070,7 @@ class CoreReplyToolSession:
                     )
                 )
             phone = getattr(app, "phone_actions", None)
-            if phone is not None and phone.available(context):
+            if _phone_statically_configured(phone, context):
                 offered.append(_OfferedTool(PHONE_TASK_SPEC, "phone"))
                 offered.append(_OfferedTool(PHONE_SCREEN_SPEC, "phone"))
             memory = getattr(tools, "memory", None)
@@ -976,6 +1087,9 @@ class CoreReplyToolSession:
                     pass
                 else:
                     offered.append(_OfferedTool(STATE_REVIEW_SPEC, "state_review"))
+            if (_field(self.prepared, "native_input") is not None
+                    and getattr(getattr(app, "proactive", None), "preferences", None) is not None):
+                offered.append(_OfferedTool(CONTACT_PAUSE_SPEC, "contact_pause"))
             for owner in ("growth", "relationships", "timeline"):
                 reader = getattr(tools, owner, None)
                 if reader is not None:
@@ -1045,7 +1159,9 @@ class CoreReplyToolSession:
             offered = self._prune_disabled_private_relay(offered)
             offered = self._prune_disabled_private_qzone(offered)
             if self.private_tool_profile != "full":
-                return private_tool_manifest(offered, self.private_tool_profile, self.private_tool_groups)
+                offered = list(private_tool_manifest(offered, self.private_tool_profile, self.private_tool_groups))
+            if not include_folded_capabilities and bool(_field(self.prepared, "consolidate_low_freq_tools", False)):
+                offered, _ = consolidate_low_freq_private_tools(offered, wrap_offered=_OfferedTool)
         return tuple(offered)
 
     def _prune_disabled_private_qzone(self, offered):
@@ -1467,25 +1583,30 @@ class CoreReplyToolSession:
             if offered is None:
                 if action in TOOL_FIELDS and self._legacy_agenda_allowed(action):
                     offered = _OfferedTool(specification(action, *TOOL_FIELDS[action]), "agenda")
+                elif is_low_freq_private_capability(action) and bool(_field(self.prepared, "consolidate_low_freq_tools", False)):
+                    offered = next(
+                        (item for item in self.catalog(include_folded_capabilities=True)
+                         if item.spec.action == action),
+                        None,
+                    )
             if offered is None:
                 raise TaskError("core_tool_unavailable", "this tool is no longer authorized for this event")
+            native_arguments = arguments
             hitchhike_caption = ""
             if action in IMAGE_ACTIONS and isinstance(arguments, dict) and "caption" in arguments:
                 raw_caption = arguments.get("caption")
                 arguments = {k: v for k, v in arguments.items() if k != "caption"}
                 if isinstance(raw_caption, str):
                     hitchhike_caption = " ".join(raw_caption.split()).strip()[:300]
-            schema = json.loads(offered.spec.parameters_json)
-            from jsonschema import validate
-            validate(arguments, schema)
-            image_call_id = native_call_id(wrapper, action, arguments) if action in IMAGE_ACTIONS else None
+            await _validate_tool_arguments_async(offered.spec.parameters_json, arguments)
+            image_call_id = native_call_id(wrapper, action, native_arguments) if action in IMAGE_ACTIONS else None
             if action in {"image.generate", "image.edit"}:
                 from .core_reply_image_prompt import resolve_identity_reference_call
                 action, arguments = resolve_identity_reference_call(self, action, arguments)
                 offered = next((item for item in self.catalog() if item.spec.action == action), None)
                 if offered is None:
                     raise TaskError("core_tool_unavailable", "the identity-reference image route is unavailable")
-                validate(arguments, json.loads(offered.spec.parameters_json))
+                await _validate_tool_arguments_async(offered.spec.parameters_json, arguments)
             if offered.owner == "participation":
                 result = self.choose_participation(wrapper, arguments)
             elif action not in ANNOTATIONS:
@@ -1499,6 +1620,15 @@ class CoreReplyToolSession:
                 result = await self.evidence()
             elif offered.owner == "phone":
                 result = self._phone_task(action, arguments)
+            elif offered.owner == "contact_pause":
+                from companion_v2.proactive.contact_pause import command as pause_contact
+                original = _field(self.prepared, "native_input")
+                if arguments["action"] == "status":
+                    result = pause_contact(self.application, self.context, original, **arguments)
+                else:
+                    result = executor_for(self.application).local(
+                        self, native_call_id(wrapper, action, arguments), action, arguments,
+                        lambda _: pause_contact(self.application, self.context, original, **arguments))
             elif offered.owner == "state_review":
                 maintenance = self.application.state_maintenance
                 if arguments["action"] == "status":
@@ -1513,6 +1643,17 @@ class CoreReplyToolSession:
                 compact_json = await self._group_people(arguments)
                 await self.authorize(wrapper)
                 return compact_json
+            elif offered.owner == "capability_dispatch":
+                full_offered = self.catalog(include_folded_capabilities=True)
+                allowed_actions = frozenset(
+                    item.spec.action for item in full_offered
+                    if is_low_freq_private_capability(item.spec.action)
+                )
+                target_action, target_args = resolve_capability_dispatch_call(
+                    arguments,
+                    allowed_actions=allowed_actions,
+                )
+                return await self.call(target_action, wrapper, target_args)
             elif offered.owner == "agenda":
                 try:
                     canonical_action, canonical_args = resolve_agenda_action(action, arguments)
@@ -1895,7 +2036,17 @@ class CoreReplyToolSession:
         app, context = self.application, self.context
         service = getattr(app, "phone_actions", None)
         if service is None or not service.available(context):
-            raise TaskError("phone_disabled", "the phone channel is not enabled for this window")
+            return {
+                "state": "unavailable",
+                "available": False,
+                "effect": "none",
+                "code": "phone_screen_unavailable" if action == PHONE_SCREEN_ACTION else "phone_unavailable",
+                "reason": (
+                    "当前手机屏幕通道暂不可用或设备离线，无法读取实时手机画面。"
+                    if action == PHONE_SCREEN_ACTION
+                    else "当前手机操作通道暂不可用或设备离线，无法登记手机任务。"
+                ),
+            }
         if action == PHONE_SCREEN_ACTION:
             document = service.create_screen_read(context, arguments["question"], request_id=self.turn_id)
             if document["state"] != "active":
@@ -2103,7 +2254,26 @@ def inject_core_reply_tools(event, req, *, application, provision_image_access: 
         # AstrBot only canonicalises the OpenAI schema; the Gemini and Anthropic
         # serialisers keep insertion order.  Sort here so every provider sees the
         # same declaration order no matter how the host registered its tools.
-        req.func_tool = build_fast_toolset(sorted([*existing, *appended], key=lambda tool: tool.name))
+        combined_tools = sorted([*existing, *appended], key=lambda tool: tool.name)
+        discovery_enabled = (
+            session.context.scope.kind is ScopeKind.GROUP
+            and isinstance(session.prepared, Mapping)
+            and bool(
+                session.prepared.get("group_tool_discovery_enabled")
+                or session.prepared.get("deferred_tool_discovery_enabled")
+            )
+        )
+        if discovery_enabled:
+            wire_toolset, deferred_registry = apply_kv_safe_tool_discovery(
+                combined_tools,
+                event=event,
+                enabled=True,
+            )
+            req.func_tool = wire_toolset
+            state["_deferred_tool_registry"] = deferred_registry
+        else:
+            req.func_tool = build_fast_toolset(combined_tools)
+            state.pop("_deferred_tool_registry", None)
         current = getattr(req, "system_prompt", "") or ""
         if TOOL_INSTRUCTION not in current:
             req.system_prompt = (current.rstrip() + "\n\n" + TOOL_INSTRUCTION).lstrip()
@@ -2123,19 +2293,49 @@ def inject_core_reply_tools(event, req, *, application, provision_image_access: 
                 )
             if lean_instruction not in req.system_prompt:
                 req.system_prompt = (req.system_prompt.rstrip() + "\n\n" + lean_instruction).lstrip()
-        if any(item.owner == "phone" for item in offered) and PHONE_TASK_INSTRUCTION not in req.system_prompt:
-            req.system_prompt += "\n\n" + PHONE_TASK_INSTRUCTION
-        if any(item.spec.action == PHONE_SCREEN_ACTION for item in offered) and PHONE_SCREEN_INSTRUCTION not in req.system_prompt:
-            req.system_prompt += "\n\n" + PHONE_SCREEN_INSTRUCTION
+        live_families = set()
+        if any(item.owner == "phone" for item in offered):
+            live_families.add("phone")
+        if any(item.spec.action == PHONE_SCREEN_ACTION for item in offered):
+            live_families.add("phone_screen")
         if any(item.owner == "authoring" for item in offered):
+            live_families.add("authoring")
+        if any(item.owner == "diagnostics" for item in offered):
+            live_families.add("diagnostics")
+        if any(item.spec.action == "qzone.post.publish" for item in offered):
+            live_families.add("qzone")
+        if any(item.spec.action == CAPABILITY_DISPATCH_ACTION for item in offered):
+            unfolded = session.catalog(include_gated_games=False, include_folded_capabilities=True)
+            if any(item.owner == "authoring" for item in unfolded):
+                live_families.add("authoring")
+            if any(item.owner == "diagnostics" for item in unfolded):
+                live_families.add("diagnostics")
+        raw_static_families = _field(session.prepared, "static_window_tool_families", None)
+        static_families = (
+            frozenset(str(f) for f in raw_static_families if isinstance(f, str))
+            if isinstance(raw_static_families, (set, frozenset, list, tuple))
+            else None
+        )
+        prompt_families = (live_families | static_families) if static_families is not None else live_families
+        if static_families is not None:
+            unavailable_now = sorted(static_families - live_families)
+            if unavailable_now and isinstance(state.get("_turn_notes"), dict):
+                state["_turn_notes"]["tool_availability"] = (
+                    "本轮暂不可用的工具能力组（跳过调用，勿假设已生效）：" + ", ".join(unavailable_now)
+                )
+        if "phone" in prompt_families and PHONE_TASK_INSTRUCTION not in req.system_prompt:
+            req.system_prompt += "\n\n" + PHONE_TASK_INSTRUCTION
+        if "phone_screen" in prompt_families and PHONE_SCREEN_INSTRUCTION not in req.system_prompt:
+            req.system_prompt += "\n\n" + PHONE_SCREEN_INSTRUCTION
+        if "authoring" in prompt_families:
             from companion_v2.conversation.content.authoring_workflow import INSTRUCTION as AUTHORING_INSTRUCTION
             if AUTHORING_INSTRUCTION not in req.system_prompt:
                 req.system_prompt += "\n\n" + AUTHORING_INSTRUCTION
-        if any(item.owner == "diagnostics" for item in offered):
+        if "diagnostics" in prompt_families:
             from companion_v2.conversation.diagnostic_tools import DIAGNOSTIC_INSTRUCTION
             if DIAGNOSTIC_INSTRUCTION not in req.system_prompt:
                 req.system_prompt += "\n\n" + DIAGNOSTIC_INSTRUCTION
-        if any(item.spec.action == "qzone.post.publish" for item in offered):
+        if "qzone" in prompt_families:
             from companion_v2.qzone.topic_prompt import CONVERSATION_GUIDANCE as QZONE_CONVERSATION_GUIDANCE
             if QZONE_CONVERSATION_GUIDANCE not in req.system_prompt:
                 req.system_prompt += "\n\n" + QZONE_CONVERSATION_GUIDANCE
@@ -2448,3 +2648,165 @@ async def close_core_reply_tools(application):
     executor = getattr(application, "_core_reply_tool_executor", None)
     if executor is not None:
         await executor.close()
+
+
+class DeferredAwareToolSet(ToolSet):
+    """ToolSet whose wire declarations stay constant while resolving deferred tools by name.
+
+    ``self.tools`` holds ONLY the static wire tools (core + ``companion_tool_search``),
+    so ``openai_schema()``, ``anthropic_schema()``, ``google_schema()``, and
+    ``tools_schema_hash(self.tools)`` stay 100% invariant across turns.
+    ``get_tool(name)`` and ``get_func(name)`` additionally resolve deferred tools from
+    ``_deferred_registry`` so discovered tools execute seamlessly in the tool loop.
+    """
+
+    def get_tool(self, name: str):
+        found = super().get_tool(name)
+        if found is not None:
+            return found
+        registry = getattr(self, "_deferred_registry", None)
+        if registry is not None:
+            return registry.deferred_by_name.get(name)
+        return None
+
+    def get_func(self, name: str):
+        return self.get_tool(name)
+
+
+def _build_deferred_toolset(wire_tools: list[Any], registry: DeferredToolRegistry) -> ToolSet:
+    items = list(wire_tools)
+    if all(isinstance(tool, FunctionTool) for tool in items):
+        toolset = object.__new__(DeferredAwareToolSet)
+        object.__setattr__(toolset, "tools", items)
+    else:
+        toolset = DeferredAwareToolSet(tools=items)
+    object.__setattr__(toolset, "_deferred_registry", registry)
+    return toolset
+
+
+class CompanionToolSearchTool(FunctionTool):
+    """KV-cache-safe event-scoped tool returning deferred schemas and proxying execution."""
+
+    def __init__(self, event: Any, *, registry: DeferredToolRegistry) -> None:
+        super().__init__(
+            name=TOOL_SEARCH_NAME,
+            description=TOOL_SEARCH_DESCRIPTION,
+            parameters=_clone_json_value(TOOL_SEARCH_PARAMETERS),
+        )
+        self._event = event
+        self._registry = registry
+
+    async def call(self, context: Any, **kwargs: Any) -> Any:
+        native_event = getattr(getattr(context, "context", None), "event", None)
+        if self._event is not None and native_event is not None and native_event is not self._event:
+            return json.dumps(
+                {
+                    "ok": False,
+                    "code": "event_mismatch",
+                    "tools_hash_unchanged": True,
+                    "matches": [],
+                },
+                ensure_ascii=False,
+            )
+        invoke_name = str(kwargs.get("invoke_name") or "").strip()
+        if invoke_name:
+            target = self._registry.deferred_by_name.get(invoke_name)
+            if target is None:
+                return json.dumps(
+                    {
+                        "ok": False,
+                        "code": "deferred_tool_not_found",
+                        "tool": invoke_name,
+                        "tools_hash_unchanged": True,
+                    },
+                    ensure_ascii=False,
+                )
+            raw_args = kwargs.get("invoke_arguments")
+            if raw_args is None:
+                parsed_args: dict[str, Any] = {}
+            elif isinstance(raw_args, str):
+                try:
+                    loaded = json.loads(raw_args) if raw_args.strip() else {}
+                except (TypeError, ValueError):
+                    return json.dumps(
+                        {
+                            "ok": False,
+                            "code": "invalid_invoke_arguments",
+                            "tool": invoke_name,
+                            "tools_hash_unchanged": True,
+                        },
+                        ensure_ascii=False,
+                    )
+                if not isinstance(loaded, dict):
+                    return json.dumps(
+                        {
+                            "ok": False,
+                            "code": "invalid_invoke_arguments",
+                            "tool": invoke_name,
+                            "tools_hash_unchanged": True,
+                        },
+                        ensure_ascii=False,
+                    )
+                parsed_args = loaded
+            elif isinstance(raw_args, Mapping):
+                parsed_args = dict(raw_args)
+            else:
+                return json.dumps(
+                    {
+                        "ok": False,
+                        "code": "invalid_invoke_arguments",
+                        "tool": invoke_name,
+                        "tools_hash_unchanged": True,
+                    },
+                    ensure_ascii=False,
+                )
+            from inspect import isawaitable
+            call_fn = getattr(target, "call", None)
+            if not callable(call_fn):
+                return json.dumps(
+                    {
+                        "ok": False,
+                        "code": "deferred_tool_not_callable",
+                        "tool": invoke_name,
+                        "tools_hash_unchanged": True,
+                    },
+                    ensure_ascii=False,
+                )
+            result = call_fn(context, **parsed_args)
+            if isawaitable(result):
+                return await result
+            return result
+        query = str(kwargs.get("query") or "").strip()
+        raw_limit = kwargs.get("limit", 5)
+        limit = raw_limit if type(raw_limit) is int else 5
+        result = self._registry.search(query, limit=limit)
+        return json.dumps(result, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def apply_kv_safe_tool_discovery(
+    tools: list[Any],
+    *,
+    event: Any = None,
+    enabled: bool = False,
+    core_names: frozenset[str] | set[str] | None = None,
+    core_actions: frozenset[str] | set[str] | None = None,
+) -> tuple[ToolSet, DeferredToolRegistry | None]:
+    """Optionally split tools into core wire tools + constant ``companion_tool_search``.
+
+    When ``enabled=False`` (default), returns all ``tools`` unchanged for least surprise.
+    When ``enabled=True``, keeps only static core tools plus ``companion_tool_search`` on
+    the wire so ``tools_hash`` stays 100% constant across turns while shrinking tool
+    schema bytes by >= 40%, AND resolves deferred tools for execution via both
+    ``DeferredAwareToolSet.get_tool()`` and ``companion_tool_search(invoke_name=...)``.
+    """
+    if not enabled:
+        return build_fast_toolset(list(tools)), None
+    registry = DeferredToolRegistry(
+        tools,
+        core_names=core_names,
+        core_actions=core_actions,
+    )
+    wire_tools = list(registry.core_tools)
+    if registry.deferred_tools:
+        wire_tools.append(CompanionToolSearchTool(event, registry=registry))
+    return _build_deferred_toolset(wire_tools, registry), registry

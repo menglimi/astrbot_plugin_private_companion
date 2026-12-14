@@ -32,9 +32,14 @@ async def model_json(service, system, payload):
     provider = service.context.get_provider_by_id(identifier) if identifier else None
     if provider is None:
         raise ValueError("DSH summary provider unavailable")
-    response = await asyncio.wait_for(provider.text_chat(
+    from astrbot_host.aux_llm import safe_aux_text_chat
+
+    response = await asyncio.wait_for(safe_aux_text_chat(
+        provider,
         prompt=json.dumps(payload, ensure_ascii=False), system_prompt=system,
-        contexts=[], max_tokens=1200), timeout=45)
+        contexts=[], max_tokens=1200,
+        config=getattr(getattr(service, "plugin", None), "config", None),
+    ), timeout=45)
     if getattr(response, "tools_call_name", None):
         raise ValueError("unexpected summary tools")
     return decode(getattr(response, "completion_text", ""))

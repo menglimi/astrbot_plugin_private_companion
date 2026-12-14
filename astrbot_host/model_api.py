@@ -73,6 +73,7 @@ from .service_balance import configured_balance_port, display_amount
 from .token_sources import read_token_sources
 from .host_token_usage import read_astrbot_token_usage
 from .laya_client import astrbot_decision_catalog
+from .laya_manifest import decorate_laya_payload
 from .stale_model_service import replace_stale_provider, scan_stale_providers
 from .voice import _read_audio
 from .fish_audio import MODEL_OPTIONS as FISH_AUDIO_MODEL_OPTIONS
@@ -500,6 +501,50 @@ def _configured_background_reasoning_policy(model_cfg):
     return normalize_background_reasoning_policy(model_cfg.get("background_reasoning_policy"))
 
 
+def _configured_background_thinking_max_output_tokens(model_cfg):
+    """后台思考模型输出上限覆盖；None 表示留空/0，自动沿用模型提供商上限。"""
+    from .model_settings import normalize_background_thinking_max_output_tokens
+
+    return normalize_background_thinking_max_output_tokens(
+        model_cfg.get("background_thinking_max_output_tokens"),
+        strict=False,
+    )
+
+
+def _normalize_background_streaming_policy(value, *, strict: bool = False) -> str:
+    """Delegate to ``model_settings.normalize_background_streaming_policy`` when present."""
+    from . import model_settings as _ms
+
+    normalizer = getattr(_ms, "normalize_background_streaming_policy", None)
+    if callable(normalizer):
+        return normalizer(value, strict=strict)
+    if value is None:
+        return "inherit"
+    if type(value) is bool:
+        return "on" if value else "off"
+    if type(value) is not str:
+        if strict:
+            raise ValueError("background streaming policy must be inherit, on, or off")
+        return "inherit"
+    cleaned = value.strip().lower()
+    if not cleaned:
+        return "inherit"
+    if cleaned in ("true", "1", "enabled"):
+        return "on"
+    if cleaned in ("false", "0", "disabled"):
+        return "off"
+    if cleaned in ("inherit", "on", "off"):
+        return cleaned
+    if strict:
+        raise ValueError("background streaming policy must be inherit, on, or off")
+    return "inherit"
+
+
+def _configured_background_streaming_policy(model_cfg):
+    """插件级后台任务流式传输策略；默认 inherit，完全尊重当前 Provider 与网关设置。"""
+    return _normalize_background_streaming_policy(model_cfg.get("background_streaming_policy"))
+
+
 def read_global_model_defaults(controller):
     """Read the plugin-wide primary and ordered backup providers."""
     from .model_settings import configured_fallback_ids
@@ -540,6 +585,8 @@ def read_global_model_defaults(controller):
         "conversation_temperature": _configured_temperature(model_cfg),
         "background_temperature_locked": model_cfg.get("background_temperature_locked", False) is True,
         "background_reasoning_policy": _configured_background_reasoning_policy(model_cfg),
+        "background_thinking_max_output_tokens": _configured_background_thinking_max_output_tokens(model_cfg),
+        "background_streaming_policy": _configured_background_streaming_policy(model_cfg),
         "editable": editable,
     }
 
@@ -663,6 +710,22 @@ async def save_global_model_defaults(controller, data, *, allowed_provider_ids=N
             reasoning_policy = normalize_background_reasoning_policy(raw_reasoning_policy, strict=True)
         except ValueError as error:
             raise TaskError("model_defaults_invalid", str(error)) from error
+    raw_thinking_cap = data.get("background_thinking_max_output_tokens", sentinel)
+    thinking_cap = sentinel
+    if raw_thinking_cap is not sentinel:
+        from .model_settings import normalize_background_thinking_max_output_tokens
+
+        try:
+            thinking_cap = normalize_background_thinking_max_output_tokens(raw_thinking_cap, strict=True)
+        except ValueError as error:
+            raise TaskError("model_defaults_invalid", str(error)) from error
+    raw_streaming_policy = data.get("background_streaming_policy", sentinel)
+    streaming_policy = sentinel
+    if raw_streaming_policy is not sentinel:
+        try:
+            streaming_policy = _normalize_background_streaming_policy(raw_streaming_policy, strict=True)
+        except ValueError as error:
+            raise TaskError("model_defaults_invalid", str(error)) from error
     config = getattr(base, "config", None)
     save = getattr(base, "save_plugin_config", None)
     if not isinstance(config, dict) or not callable(save):
@@ -688,6 +751,10 @@ async def save_global_model_defaults(controller, data, *, allowed_provider_ids=N
         model_settings["background_temperature_locked"] = locked
     if reasoning_policy is not sentinel:
         model_settings["background_reasoning_policy"] = reasoning_policy
+    if thinking_cap is not sentinel:
+        model_settings["background_thinking_max_output_tokens"] = 0 if thinking_cap is None else thinking_cap
+    if streaming_policy is not sentinel:
+        model_settings["background_streaming_policy"] = streaming_policy
     profiles = model_settings.get("additional_providers")
     if provider_id and type(profiles) is list:
         model_settings["additional_providers"] = [
@@ -807,6 +874,10 @@ class ModelWebAPI:
             (PREFIX + "/image/prompts/detail", self.image_prompt_capture_detail, ["POST"], "Read one current-role prompt capture"),
             (PREFIX + "/image/prompts/clear", self.image_prompt_capture_clear, ["POST"], "Clear current-role prompt captures"),
             (PREFIX + "/image/output", self.image_output, ["GET"], "Read the executing V2 image backend configuration"),
+            (PREFIX + "/image/animation-studio/models", self.image_animation_studio_models, ["GET"],
+             "List registered image routes that support animation-sheet editing"),
+            (PREFIX + "/image/animation-studio/generate", self.image_animation_studio_generate, ["POST"],
+             "Generate one reviewed animation-sheet edit through a registered image route"),
             (PREFIX + "/image/output/save", self.image_output_save, ["POST"], "Save the executing V2 image backend configuration"),
             (PREFIX + "/image/output/test", self.image_output_test, ["POST"], "Test one saved image API endpoint"),
             (PREFIX + "/image/output/reconnect", self.image_output_reconnect, ["POST"], "Reload the active V2 session's native providers"),
@@ -1518,7 +1589,8 @@ class ModelWebAPI:
             data = _document_optional(await request.body(), {"provider_id"},
                 optional=("fallback_provider_id", "fallback_provider_ids",
                           "conversation_temperature", "background_temperature_locked",
-                          "background_reasoning_policy"), limit=32768)
+                          "background_reasoning_policy", "background_thinking_max_output_tokens",
+                          "background_streaming_policy"), limit=32768)
             async with self.controller._control_lock:
                 _session, _operator, _manager, status = self._authorized(include_status=True)
                 allowed_ids = {item["id"] for item in status.get("providers", [])
@@ -2189,7 +2261,7 @@ class ModelWebAPI:
             def _load(*_args):
                 payload = self._laya_service().status()
                 payload.setdefault("astrbot_decision", astrbot_decision_catalog(getattr(self.controller, "context", None)))
-                return payload
+                return decorate_laya_payload(payload, astrbot_context=getattr(self.controller, "context", None))
 
             payload = await self._run_authorized_read(_load)
             return self._response(Outcome.success(payload))
@@ -2210,7 +2282,7 @@ class ModelWebAPI:
                 service.save(data["revision"], data["changes"])
                 payload = service.status()
                 payload.setdefault("astrbot_decision", astrbot_decision_catalog(getattr(self.controller, "context", None)))
-                return payload
+                return decorate_laya_payload(payload, astrbot_context=getattr(self.controller, "context", None))
 
             payload = await self._run_authorized_read(_save)
             invalidate_perception_cache(self.controller, "model")
@@ -2325,6 +2397,7 @@ class ModelWebAPI:
                     compare_bundle=compare_bundle,
                     client_factory=LayaDecisionClient,
                     astrbot_context=getattr(self.controller, "context", None),
+                    plugin_config=getattr(self.controller, "config", None),
                 )
             return self._response(Outcome.success(result))
         except TaskError as error:
@@ -3177,6 +3250,150 @@ class ModelWebAPI:
                 return False
             registered_actions += 1
         return registered_actions > 0
+
+    def _image_animation_studio_model_catalog(self):
+        api = self._image_extension_api()
+        configuration = api.output_configuration()
+        settings = configuration.get("settings", {})
+        provider = api.companion_v2_native()
+        if (settings.get("enabled") is not True or not configuration.get("live")
+                or provider is None or provider._closed or not self._image_host_registered()):
+            return []
+
+        endpoints = {item.get("id"): item for item in settings.get("endpoints", [])
+                     if isinstance(item, dict) and isinstance(item.get("id"), str)}
+        choices = []
+        for route_id, _backend in provider.owner.backend.available_routes("edit"):
+            if route_id.startswith("online:"):
+                endpoint = endpoints.get(route_id[7:], {})
+                platform = str(endpoint.get("platform") or "在线模型")
+                model = str(endpoint.get("model") or endpoint.get("name") or "在线图像模型")
+                label = model + " · " + platform
+            elif route_id == "comfyui":
+                label = "ComfyUI 本地工作流"
+            elif route_id == "sd_webui":
+                label = "Stable Diffusion WebUI 本地模型"
+            elif route_id == "nai":
+                label = "NovelAI"
+            else:
+                continue
+            choices.append({"id": route_id, "name": label})
+        return choices
+
+    async def image_animation_studio_models(self):
+        try:
+            models = await self._run_authorized_read(
+                lambda *_args: self._image_animation_studio_model_catalog())
+            return self._response(Outcome.success({"models": models}))
+        except TaskError as error:
+            return self._response(Outcome.failed(error.code, str(error)))
+        except Exception:
+            return self._response(Outcome.failed(
+                "model_image_studio_unavailable", "registered image-edit routes could not be read"))
+
+    async def image_animation_studio_generate(self):
+        try:
+            data = _document(await request.body(),
+                             {"request_id", "model_id", "prompt", "images"},
+                             limit=48 * 1024 * 1024)
+            request_id = data["request_id"]
+            model_id = data["model_id"]
+            prompt = data["prompt"]
+            images = data["images"]
+            if (type(request_id) is not str or not request_id.strip() or len(request_id) > 128
+                    or "\x00" in request_id or type(model_id) is not str or len(model_id) > 160
+                    or type(prompt) is not str or not prompt.strip() or len(prompt) > 24000
+                    or type(images) is not list or not 1 <= len(images) <= MAX_REFERENCE_IMAGES):
+                raise ValueError("invalid animation image request")
+
+            session, *_ = await self._run_authorized_read()
+            api = self._image_extension_api()
+            provider = api.companion_v2_native()
+            if provider is None or provider._closed:
+                raise TaskError("model_image_output_unavailable", "the registered image provider is not active")
+            model_ids = {item["id"] for item in self._image_animation_studio_model_catalog()}
+            if model_id not in model_ids:
+                raise TaskError("model_image_route_unavailable", "the selected image-edit route is no longer available")
+
+            from companion_v2.execution.models import encode
+            from .native_extensions.image_native.adapter import scope_key
+            from .native_extensions.image_native.types import ImageInvocation, ReferenceImage, inspect_image
+
+            context = json.loads(encode(session.profile.target))
+            scope = scope_key(context)
+            references = []
+            total_bytes = 0
+            allowed_roles = {"edit_source", "identity", "outfit", "pose", "style", "background", "continuity"}
+            for index, item in enumerate(images):
+                if (type(item) is not dict or set(item) != {"role", "data_url"}
+                        or item["role"] not in allowed_roles or type(item["data_url"]) is not str
+                        or len(item["data_url"]) > 14 * 1024 * 1024):
+                    raise ValueError("invalid animation image reference")
+                match = re.fullmatch(
+                    r"data:(image/(?:png|jpeg|webp));base64,([A-Za-z0-9+/]*={0,2})",
+                    item["data_url"])
+                if not match:
+                    raise ValueError("unsupported animation image reference")
+                raw = base64.b64decode(match.group(2), validate=True)
+                total_bytes += len(raw)
+                if len(raw) > 10 * 1024 * 1024 or total_bytes > 32 * 1024 * 1024:
+                    raise ValueError("animation image references exceed the size limit")
+                metadata = inspect_image(raw)
+                references.append(ReferenceImage(
+                    reference_id="studio-" + request_id + "-" + str(index), data=raw,
+                    source_key="animation-studio", sha256=metadata["sha256"], role=item["role"]))
+            if references[0].role != "edit_source" or sum(
+                    reference.role == "edit_source" for reference in references) != 1:
+                raise ValueError("the animation sheet must be the only edit-source reference")
+
+            invocation = ImageInvocation(
+                scope_key=scope, request_id=request_id, invocation_id=request_id,
+                origin_key="animation-studio:" + scope, operation="edit", prompt=prompt,
+                parameters={"aspect_ratio": "16:9"},
+                reference_ids=tuple(reference.reference_id for reference in references),
+                envelope={"animation_studio_route_id": model_id})
+
+            async def authorize_route():
+                current, *_ = await self._run_authorized_read()
+                if (getattr(current.profile.target, "key", "")
+                        != getattr(session.profile.target, "key", "")
+                        or self._image_extension_api() is not api
+                        or api.companion_v2_native() is not provider):
+                    raise TaskError("model_image_studio_context_changed", "the active role or image provider changed")
+
+            result = await provider.owner.execute(
+                invocation, references=tuple(references), before_dispatch=authorize_route)
+            deadline = monotonic() + min(300.0, max(1.0, float(provider.wait_budget_seconds)))
+            while result.get("state") == "pending" and monotonic() < deadline:
+                await asyncio.sleep(min(float(provider.poll_interval_seconds), 1.0))
+                result = await provider.owner.recover(
+                    scope, result["id"], authorize=authorize_route)
+
+            status = str(result.get("state") or "unknown")
+            payload = {"status": status, "operation_id": result.get("id", ""), "model_id": model_id,
+                       "error": str(result.get("error") or "")}
+            if status == "succeeded":
+                artifacts = result.get("receipt", {}).get("artifacts", [])
+                if not artifacts:
+                    raise TaskError("model_image_studio_output_missing", "the image provider returned no image")
+                artifact, raw = provider.owner.store.artifact(scope, artifacts[0]["artifact_id"])
+                payload["data_url"] = "data:" + artifact["media_type"] + ";base64," + base64.b64encode(raw).decode("ascii")
+            elif status == "pending":
+                payload["error"] = "图片仍在生成。再次检查会继续读取同一任务，不会重新提交。"
+            elif status == "unknown":
+                payload["error"] = "模型任务结果尚未确认。请先查看生图记录，再决定是否重新生成。"
+            elif status == "failed":
+                payload["error"] = "模型拒绝或未能完成本次改图。可以修改设置后重新提交。"
+            return self._response(Outcome.success(payload))
+        except TaskError as error:
+            return self._response(Outcome.failed(error.code, str(error)))
+        except (ValueError, TypeError, KeyError, UnicodeError, RecursionError, OverflowError):
+            return self._response(Outcome.failed(
+                "model_request_invalid", "invalid animation image generation request"))
+        except Exception:
+            logger.exception("animation studio image generation failed")
+            return self._response(Outcome.failed(
+                "model_image_studio_failed", "animation image generation did not complete"))
 
     def _image_has_unregistered_ready_actions(self) -> bool:
         registry = self.controller.native_extensions

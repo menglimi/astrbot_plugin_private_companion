@@ -360,6 +360,21 @@ ARCHIVE_AND_NATIVE_INDEX_SPECS: tuple[HotIndexSpec, ...] = (
         requires_json1=True,
     ),
     HotIndexSpec(
+        table="conversation_batches",
+        name="idx_conv_batches_private_role_created",
+        statement=(
+            "CREATE INDEX IF NOT EXISTS idx_conv_batches_private_role_created "
+            "ON conversation_batches("
+            "json_extract(context_json, '$.role_binding.role.subject_id'), "
+            "json_extract(context_json, '$.role_binding.scope.bot_id'), "
+            "json_extract(context_json, '$.role_binding.scope.installation_id'), "
+            "created_at) "
+            "WHERE json_extract(context_json, '$.role_binding.scope.kind') = 'private'"
+        ),
+        min_sqlite_version=MIN_SQLITE_EXPRESSION_INDEX,
+        requires_json1=True,
+    ),
+    HotIndexSpec(
         table="model_call_accounts",
         name="idx_model_call_accounts_account_call",
         statement=(
@@ -376,6 +391,24 @@ ARCHIVE_AND_NATIVE_INDEX_SPECS: tuple[HotIndexSpec, ...] = (
         ),
     ),
     HotIndexSpec(
+        table="execution_tasks",
+        name="idx_execution_tasks_kind_origin_task",
+        statement=(
+            "CREATE INDEX IF NOT EXISTS idx_execution_tasks_kind_origin_task "
+            "ON execution_tasks(kind, origin_key, task_id)"
+        ),
+    ),
+    HotIndexSpec(
+        table="source_dependencies",
+        name="idx_source_dependencies_dependent_covering",
+        statement=(
+            "CREATE INDEX IF NOT EXISTS idx_source_dependencies_dependent_covering "
+            "ON source_dependencies("
+            "dependent_id, dependent_lineage, dependent_revision, "
+            "input_id, input_lineage, input_revision)"
+        ),
+    ),
+    HotIndexSpec(
         table="role_journals",
         name="idx_role_journals_owner_active_local_date",
         statement=(
@@ -385,12 +418,76 @@ ARCHIVE_AND_NATIVE_INDEX_SPECS: tuple[HotIndexSpec, ...] = (
         min_sqlite_version=MIN_SQLITE_PARTIAL_INDEX,
     ),
     HotIndexSpec(
+        table="role_journals",
+        name="idx_role_journals_owner_active_updated",
+        statement=(
+            "CREATE INDEX IF NOT EXISTS idx_role_journals_owner_active_updated "
+            "ON role_journals(owner_key, state, updated_at DESC, local_date DESC, kind)"
+        ),
+    ),
+    HotIndexSpec(
         table="astrbot_core_reply_observations",
         name="idx_core_reply_obs_received_at",
         statement=(
             "CREATE INDEX IF NOT EXISTS idx_core_reply_obs_received_at "
             "ON astrbot_core_reply_observations(received_at)"
         ),
+    ),
+    # --- role_activities JSON expression & sparse partial indexes -----------
+    # Eliminates full-role scans in ledger.context_activities / context_reading_activities / archive_activities.
+    HotIndexSpec(
+        table="role_activities",
+        name="idx_role_activities_owner_scope_updated",
+        statement=(
+            "CREATE INDEX IF NOT EXISTS idx_role_activities_owner_scope_updated "
+            "ON role_activities("
+            "owner_key, json_extract(record_json, '$.scope'), updated_at DESC, activity_id DESC)"
+        ),
+        min_sqlite_version=MIN_SQLITE_EXPRESSION_INDEX,
+        requires_json1=True,
+    ),
+    # Point-seek index for RoleBodyClock.scheduled_sleep() (owner + private + work.kind + work.request_id).
+    HotIndexSpec(
+        table="role_activities",
+        name="idx_role_activities_owner_private_kind_request",
+        statement=(
+            "CREATE INDEX IF NOT EXISTS idx_role_activities_owner_private_kind_request "
+            "ON role_activities("
+            "owner_key, json_extract(record_json, '$.work.kind'), "
+            "json_extract(record_json, '$.work.request_id'), updated_at DESC, activity_id DESC) "
+            "WHERE json_extract(record_json, '$.scope.kind') = 'private' "
+            "AND json_extract(record_json, '$.work.request_id') IS NOT NULL"
+        ),
+        min_sqlite_version=MIN_SQLITE_EXPRESSION_INDEX,
+        requires_json1=True,
+    ),
+    # Ultra-sparse partial index for active/paused private activities (body_clock.active/pending_sleep & rest_gate).
+    HotIndexSpec(
+        table="role_activities",
+        name="idx_role_activities_owner_active_private_kind",
+        statement=(
+            "CREATE INDEX IF NOT EXISTS idx_role_activities_owner_active_private_kind "
+            "ON role_activities("
+            "owner_key, json_extract(record_json, '$.work.kind'), updated_at DESC, activity_id DESC) "
+            "WHERE state IN ('active', 'paused') "
+            "AND json_extract(record_json, '$.scope.kind') = 'private'"
+        ),
+        min_sqlite_version=MIN_SQLITE_EXPRESSION_INDEX,
+        requires_json1=True,
+    ),
+    # Sparse reading-source index accelerating ledger.book_progress_for_sources during activity ingestion.
+    HotIndexSpec(
+        table="role_activities",
+        name="idx_role_activities_owner_reading_source",
+        statement=(
+            "CREATE INDEX IF NOT EXISTS idx_role_activities_owner_reading_source "
+            "ON role_activities("
+            "owner_key, json_extract(record_json, '$.work.source.source_id'), updated_at DESC) "
+            "WHERE json_extract(record_json, '$.work.kind') = 'reading' "
+            "AND json_extract(record_json, '$.work.source.source_id') IS NOT NULL"
+        ),
+        min_sqlite_version=MIN_SQLITE_EXPRESSION_INDEX,
+        requires_json1=True,
     ),
 )
 

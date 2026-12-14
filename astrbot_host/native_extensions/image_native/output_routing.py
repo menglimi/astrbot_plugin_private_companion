@@ -1597,7 +1597,7 @@ class OutputRoutingBackend:
                      if operation in getattr(backend, "operations", ())}
         return tuple(operation for operation in ("generate", "edit", "mask_edit") if operation in available)
 
-    def _routes(self, operation=None):
+    def _routes(self, operation=None, *, selected_route=None):
         route_operation = "generate" if operation == "generate" else "edit"
         operation_routes = self.config.get("operation_routes")
         if operation is not None and isinstance(operation_routes, dict):
@@ -1606,6 +1606,10 @@ class OutputRoutingBackend:
             routes = operation_routes.get(route_operation, ())
             if not isinstance(routes, (list, tuple)):
                 return
+            if selected_route is not None:
+                if not isinstance(selected_route, str) or selected_route not in routes:
+                    return
+                routes = (selected_route,)
             for route in routes:
                 if not isinstance(route, str):
                     continue
@@ -1632,6 +1636,9 @@ class OutputRoutingBackend:
                         continue
             return
 
+        if selected_route is not None:
+            return
+
         selected = self.backend
         if selected == "nai":
             yield NAIImageBackend(self.context, self.directory / "nai")
@@ -1654,6 +1661,20 @@ class OutputRoutingBackend:
                 except NativeImageError:
                     continue
 
+    def available_routes(self, operation):
+        """Return configured routes that can serve the requested image operation."""
+        route_operation = "generate" if operation == "generate" else "edit"
+        configured = self.config.get("operation_routes", {}).get(route_operation, ())
+        if not isinstance(configured, (list, tuple)):
+            return []
+        result = []
+        for route_id in configured:
+            backend = next((candidate for candidate in self._routes(
+                operation, selected_route=route_id) if operation in candidate.operations), None)
+            if backend is not None:
+                result.append((route_id, backend))
+        return result
+
     async def execute(self, invocation, references, before_dispatch):
         if self._closed or not self.config["enabled"]:
             raise NativeImageError("image_provider_stopped", unconfirmed=False)
@@ -1665,12 +1686,16 @@ class OutputRoutingBackend:
         pre_fence_local_codes: list[str] = []
         rate_budget = RATE_LIMIT_ATTEMPTS
         arguments = invocation.envelope.get("arguments", {})
+        selected_route = invocation.envelope.get("animation_studio_route_id")
+        if selected_route is not None and (
+                not isinstance(selected_route, str) or len(selected_route) > 160):
+            raise NativeImageError("invalid_image_route", unconfirmed=False)
         fallback_characters = ()
         if invocation.operation == "generate":
             fallback_characters = invocation.parameters.get("characters", ())
             if not fallback_characters and isinstance(arguments, dict) and "characters" in arguments:
                 fallback_characters = normalize_characters(arguments["characters"])
-        for backend in self._routes(invocation.operation):
+        for backend in self._routes(invocation.operation, selected_route=selected_route):
             routed = True
             operations = backend.operations
             if invocation.operation not in operations:

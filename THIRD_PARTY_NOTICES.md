@@ -42,3 +42,16 @@ compatible with third-party open-source audio specifications and libraries.
   pipes (`pipe:0` -> `pipe:1`) when present on the host; not bundled or statically
   linked. When FFmpeg is unavailable, the DSP pipeline falls back transparently to
   pure-NumPy mastering.
+
+## 3. Conceptual Architecture Acknowledgments
+
+- **MaiBot / MaiSaka** (<https://github.com/Mai-with-u/MaiBot>, **GPL-3.0**):
+  Referenced strictly at the conceptual architecture level for group-chat social
+  rhythm patterns (probabilistic view rhythm, turn-debt pacing, silent-interval
+  check-ins, distance-weighted quoting, unified chatroom transcripts with short
+  message aliases), standalone-vs-contextual jargon contrast filtering and
+  automaton passive matching, vector-indexed expression-style recall, deferred
+  tool discovery, rolling 5-bucket topic cards, and audience-scoped cross-window
+  awareness streams. All code, data structures, and prompt wording in
+  `companion_v2` and `astrbot_host` are original clean-room implementations; no
+  GPL-3.0 source files or prompt templates are copied verbatim.

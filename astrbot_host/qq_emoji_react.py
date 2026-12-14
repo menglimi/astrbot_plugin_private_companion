@@ -27,15 +27,18 @@ from __future__ import annotations
 import asyncio
 from collections import OrderedDict, deque
 from collections.abc import Awaitable, Callable, Mapping
+from copy import copy
 from dataclasses import dataclass
 import json
 import logging
 import random
+import threading
 import time
 from typing import Any
 
 try:  # 在 AstrBot 内使用原生 Tool 基类；纯 Python 离线测试退回轻量桩
     from astrbot.core.agent.tool import FunctionTool, ToolSet
+    from .fast_toolset import build_fast_toolset, clone_json_value
 except Exception:  # pragma: no cover - 仅在无 AstrBot 依赖的离线单元测试走这里
     class FunctionTool:  # type: ignore[no-redef]
         def __init__(self, *, name: str, description: str, parameters: dict[str, Any]):
@@ -46,6 +49,18 @@ except Exception:  # pragma: no cover - 仅在无 AstrBot 依赖的离线单元�
     class ToolSet:  # type: ignore[no-redef]
         def __init__(self, *, tools: list[Any]):
             self.tools = list(tools)
+
+    def build_fast_toolset(tools: Any) -> ToolSet:  # type: ignore[no-redef]
+        return ToolSet(tools=list(tools))
+
+    def clone_json_value(value: Any) -> Any:  # type: ignore[no-redef]
+        if type(value) is dict:
+            return {k: clone_json_value(v) for k, v in value.items()}
+        if type(value) is list:
+            return [clone_json_value(item) for item in value]
+        if type(value) is tuple:
+            return tuple(clone_json_value(item) for item in value)
+        return value
 
 from companion_v2.execution.models import TaskError
 
@@ -1147,6 +1162,17 @@ class _PlannedReaction:
     raw_emoji: Any
 
 
+_QQ_EMOJI_TOOL_PROTOTYPE_LOCK = threading.Lock()
+_QQ_EMOJI_TOOL_PROTOTYPES: dict[tuple[Any, ...], "QQEmojiReactTool"] = {}
+_QQ_EMOJI_TOOL_PROTOTYPES_MAX = 16
+
+
+def clear_qq_emoji_react_tool_cache() -> None:
+    """Clear cached QQEmojiReactTool prototypes (primarily for test isolation)."""
+    with _QQ_EMOJI_TOOL_PROTOTYPE_LOCK:
+        _QQ_EMOJI_TOOL_PROTOTYPES.clear()
+
+
 class QQEmojiReactTool(FunctionTool):
     """Event-scoped OneBot v11 tool for single, multi-emoji, and batch QQ reactions."""
 
@@ -1166,9 +1192,30 @@ class QQEmojiReactTool(FunctionTool):
             description=TOOL_DESCRIPTION,
             parameters=TOOL_PARAMETERS,
         )
+        self._bind_event_state(
+            event,
+            config=config,
+            recent_registry=recent_registry,
+            rate_limiter=rate_limiter,
+            unsupported_cache=unsupported_cache,
+            jitter_range=jitter_range,
+            sleep_fn=sleep_fn,
+        )
+
+    def _bind_event_state(
+        self,
+        event: Any,
+        *,
+        config: Any = None,
+        recent_registry: RecentGroupMessageRegistry | None = None,
+        rate_limiter: GroupEmojiRateLimiter | None = None,
+        unsupported_cache: ChannelUnsupportedCache | None = None,
+        jitter_range: tuple[float, float] | None = None,
+        sleep_fn: Callable[[float], Awaitable[Any]] = asyncio.sleep,
+    ) -> None:
         self._event = event
         self._config = config
-        self._state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+        self._state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA) if event is not None else None
         self._prepared = self._state.get("prepared") if isinstance(self._state, Mapping) else None
         self._recent_registry = recent_registry if recent_registry is not None else _RECENT_GROUP_MESSAGES
         self._rate_limiter = rate_limiter if rate_limiter is not None else _GROUP_RATE_LIMITER
@@ -1180,6 +1227,61 @@ class QQEmojiReactTool(FunctionTool):
         else:
             self._explicit_jitter_range = None
         self._sleep_fn = sleep_fn
+
+    @classmethod
+    def bind_cached(
+        cls,
+        event: Any,
+        *,
+        config: Any = None,
+        recent_registry: RecentGroupMessageRegistry | None = None,
+        rate_limiter: GroupEmojiRateLimiter | None = None,
+        unsupported_cache: ChannelUnsupportedCache | None = None,
+        jitter_range: tuple[float, float] | None = None,
+        sleep_fn: Callable[[float], Awaitable[Any]] = asyncio.sleep,
+    ) -> "QQEmojiReactTool":
+        """Clone a cached Pydantic-validated QQEmojiReactTool prototype and bind per-event state."""
+        try:
+            params_key = json.dumps(TOOL_PARAMETERS, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        except (TypeError, ValueError):
+            params_key = id(TOOL_PARAMETERS)
+        cache_key = (cls, TOOL_NAME, TOOL_DESCRIPTION, params_key)
+        with _QQ_EMOJI_TOOL_PROTOTYPE_LOCK:
+            prototype = _QQ_EMOJI_TOOL_PROTOTYPES.get(cache_key)
+        if prototype is None:
+            constructed = cls(
+                event,
+                config=config,
+                recent_registry=recent_registry,
+                rate_limiter=rate_limiter,
+                unsupported_cache=unsupported_cache,
+                jitter_range=jitter_range,
+                sleep_fn=sleep_fn,
+            )
+            cached_proto = copy(constructed)
+            cached_proto.parameters = clone_json_value(constructed.parameters)
+            cached_proto._event = cached_proto._config = cached_proto._state = cached_proto._prepared = None
+            cached_proto._recent_registry = cached_proto._rate_limiter = cached_proto._unsupported_cache = None
+            cached_proto._explicit_jitter_range = None
+            cached_proto._sleep_fn = asyncio.sleep
+            with _QQ_EMOJI_TOOL_PROTOTYPE_LOCK:
+                if len(_QQ_EMOJI_TOOL_PROTOTYPES) >= _QQ_EMOJI_TOOL_PROTOTYPES_MAX:
+                    oldest = next(iter(_QQ_EMOJI_TOOL_PROTOTYPES))
+                    _QQ_EMOJI_TOOL_PROTOTYPES.pop(oldest, None)
+                _QQ_EMOJI_TOOL_PROTOTYPES[cache_key] = cached_proto
+            return constructed
+        bound = copy(prototype)
+        bound.parameters = clone_json_value(prototype.parameters)
+        bound._bind_event_state(
+            event,
+            config=config,
+            recent_registry=recent_registry,
+            rate_limiter=rate_limiter,
+            unsupported_cache=unsupported_cache,
+            jitter_range=jitter_range,
+            sleep_fn=sleep_fn,
+        )
+        return bound
 
     def _compute_pacing_delay(
         self,
@@ -2095,14 +2197,14 @@ def inject_qq_emoji_react_tool(
         if not isinstance(tool, QQEmojiReactTool) and getattr(tool, "name", None) != TOOL_NAME
     ]
     existing.append(
-        QQEmojiReactTool(
+        QQEmojiReactTool.bind_cached(
             event,
             config=config,
             recent_registry=recent_registry,
             unsupported_cache=cache,
         )
     )
-    request.func_tool = ToolSet(tools=sorted(existing, key=lambda tool: getattr(tool, "name", "")))
+    request.func_tool = build_fast_toolset(sorted(existing, key=lambda tool: getattr(tool, "name", "")))
     current_prompt = getattr(request, "system_prompt", "") or ""
     if TOOL_INSTRUCTION not in current_prompt:
         request.system_prompt = (

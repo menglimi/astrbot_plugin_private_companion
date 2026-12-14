@@ -1,5 +1,6 @@
 """V2 together activity services."""
 from __future__ import annotations
+from companion_v2.conversation.text_processing import strip_legacy_room_label
 from .common import *
 from .native_context import existing_host_conversation
 from .native_transcripts import delivered_output
@@ -329,7 +330,8 @@ class TogetherActivityMethods:
                 if value:
                     parts.append(value)
             content = '\n'.join(parts)
-        return (role, str(content or '').strip())
+        text = str(content or '').strip()
+        return (role, strip_legacy_room_label(text) if role == 'assistant' else text)
 
     async def _resolve_astrbot_conversation(self, room: RoomSession, *, create: bool=True) -> tuple[Any, str, str]:
         if room.native_v2 is not None:
@@ -381,7 +383,7 @@ class TogetherActivityMethods:
             try:
                 manager, unified_origin, conversation_id = await self._resolve_astrbot_conversation(room)
                 add_pair = getattr(manager, 'add_message_pair', None) if manager is not None else None
-                if not unified_origin or not conversation_id or (not callable(add_pair)):
+                if not unified_origin or not conversation_id:
                     logger.debug('[TogetherCompanion] 当前 AstrBot 版本不支持房间对话记录同步')
                     return False
                 recorded_user_text = str(user_text or '').strip()
@@ -399,19 +401,22 @@ class TogetherActivityMethods:
                         'work': '【屏幕协作画面上下文】本轮回答结合了已授权的桌面协作画面摘要。',
                     }.get(room.mode, '【视频通话视觉上下文】本轮回答结合了用户主动开启的实时镜头画面。')
                     recorded_user_text = f'{fallback_label}\n用户：{recorded_user_text}' if recorded_user_text else fallback_label
-                if room.native_v2 is not None:
+                if room.native_v2 is not None and recorded_user_text:
                     label = f'【一起房间 · {self._room_activity_label(room)}】\n'
-                    recorded_user_text = label + recorded_user_text if recorded_user_text else ''
-                    bot_text = label + str(bot_text or '').strip()
+                    recorded_user_text = label + recorded_user_text
+                assistant_message = {'role': 'assistant', 'content': str(bot_text or '').strip()}
                 if room.native_v2 is not None and not recorded_user_text:
                     conversation = await manager.get_conversation(unified_origin, conversation_id, create_if_not_exists=False)
                     if conversation is None:
                         return False
                     history = self._conversation_history_items(conversation)
                     await manager.update_conversation(unified_origin, conversation_id,
-                        history=[*history, {'role': 'assistant', 'content': str(bot_text or '').strip()}])
+                        history=[*history, assistant_message])
                 else:
-                    await add_pair(conversation_id, {'role': 'user', 'content': recorded_user_text}, {'role': 'assistant', 'content': str(bot_text or '').strip()})
+                    if not callable(add_pair):
+                        logger.debug('[TogetherCompanion] 当前 AstrBot 版本不支持成对房间对话记录同步')
+                        return False
+                    await add_pair(conversation_id, {'role': 'user', 'content': recorded_user_text}, assistant_message)
                 logger.info('[TogetherCompanion] 已同步 AstrBot 对话记录: room=%s conversation=%s user=%s', room.room_id[:10], conversation_id[:10], room.user_id)
                 return True
             except asyncio.CancelledError:

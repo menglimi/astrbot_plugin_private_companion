@@ -497,6 +497,8 @@ class AstrBotStagingController:
         weather_port, weather_alert_port = configured_weather_ports(self.config)
         from .model_settings import (
             background_reasoning_policy_resolver,
+            background_thinking_output_cap_resolver,
+            background_streaming_policy_resolver,
             conversation_provider_resolver,
             host_fallback_provider_resolver,
             live_global_auto_provider,
@@ -527,6 +529,10 @@ class AstrBotStagingController:
                                      default_fallback_resolver=host_fallback_provider_resolver(
                                          self.context, config_reader=lambda: self.config),
                                      reasoning_policy_resolver=background_reasoning_policy_resolver(
+                                         lambda: self.config),
+                                     thinking_output_cap_resolver=background_thinking_output_cap_resolver(
+                                         lambda: self.config),
+                                     streaming_policy_resolver=background_streaming_policy_resolver(
                                          lambda: self.config),
                                      weather_port=weather_port,
                                      weather_alert_port=weather_alert_port,
@@ -1224,6 +1230,7 @@ class AstrBotStagingController:
                 scope_kind=scope_kind,
                 at=self.now(),
                 voice_policy=voice_policy,
+                host_context=getattr(self, "context", None),
                 include_group_decision=(scope_kind == "group"),
             )
         except asyncio.CancelledError:

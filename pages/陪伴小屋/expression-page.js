@@ -89,5 +89,72 @@ window.CompanionExpressionLearningPage = (() => {
     instance.mount();
   }
 
+  window.CompanionSearchRegistry?.register?.("module.expressionLearning", () => [
+    {
+      group: "expression.learning.private",
+      groupTitle: "学习与反思 · 私聊表达学习",
+      section: "private",
+      sectionTitle: "私聊学习",
+      field: "private_learning_enabled",
+      label: "允许从此用户的私聊中学习",
+      help: "控制当前选中私聊对象是否允许参与说话习惯与表达风格学习。",
+      aliases: ["私聊窗口表达学习", "允许从此用户私聊学习", "expression.learning.private.private_learning_enabled"],
+      location: {
+        next: "manage", tab: "learning", subtab: "expression",
+        root: "#expressionWorkspace",
+        targetField: "private_learning_enabled",
+        selector: '#expressionWorkspace [data-wb-field="private_learning_enabled"], #expressionWorkspace',
+      },
+    },
+    {
+      group: "expression.learning.group",
+      groupTitle: "学习与反思 · 群聊表达学习",
+      section: "group",
+      sectionTitle: "本群学习",
+      field: "group_learning_enabled",
+      label: "启用本群表达学习",
+      help: "控制当前选中的群聊是否参与表达观察与习惯提炼。",
+      aliases: ["本群表达学习", "群表达学习开关", "expression.learning.group.group_learning_enabled"],
+      location: {
+        next: "manage", tab: "learning", subtab: "expression",
+        root: "#expressionWorkspace",
+        targetField: "group_learning_enabled",
+        selector: '#expressionWorkspace [data-wb-field="group_learning_enabled"], #expressionWorkspace',
+      },
+    },
+    {
+      group: "expression.learning.group",
+      groupTitle: "学习与反思 · 群聊表达学习",
+      section: "group",
+      sectionTitle: "本群学习",
+      field: "group_member_mode",
+      label: "学习成员范围（全部群成员 / 指定成员）",
+      help: "决定群聊表达学习是采样全部群成员，还是仅限下方指定的成员账号。",
+      aliases: ["表达学习成员范围", "指定群成员学习", "group_member_mode", "expression.learning.group.group_member_mode"],
+      location: {
+        next: "manage", tab: "learning", subtab: "expression",
+        root: "#expressionWorkspace",
+        targetField: "group_member_mode",
+        selector: '#expressionWorkspace [data-wb-field="group_member_mode"], #expressionWorkspace',
+      },
+    },
+    {
+      group: "expression.learning.group",
+      groupTitle: "学习与反思 · 群聊表达学习",
+      section: "group",
+      sectionTitle: "本群学习",
+      field: "group_member_ids",
+      label: "指定成员账号（群聊表达学习名单）",
+      help: "当学习成员范围设为「指定成员」时，仅学习这些成员账号的群内表达。",
+      aliases: ["表达学习指定成员", "学习成员账号", "group_member_ids", "expression.learning.group.group_member_ids"],
+      location: {
+        next: "manage", tab: "learning", subtab: "expression",
+        root: "#expressionWorkspace",
+        targetField: "group_member_ids",
+        selector: '#expressionWorkspace [data-wb-field="group_member_ids"], #expressionWorkspace',
+      },
+    },
+  ]);
+
   return {mount, unmount, get state() { return {instance}; }};
 })();

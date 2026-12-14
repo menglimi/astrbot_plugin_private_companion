@@ -38,11 +38,25 @@ const initial = {
   diary:'下午的阳光落在书页上，刚好照亮了那句读了两遍的话。\n\n我把杯子挪到窗边，继续读了几页。没有急着读完，喜欢的句子就留在便签里。\n\n晚一些想出去走走。也许会路过那家还没进去过的小书店。',
   activityPaused:false,
 };
+function safeStorageArea(name){
+  try{
+    if(name==='localStorage'){
+      if(typeof localStorage!=='undefined')return localStorage;
+    }else if(name==='sessionStorage'){
+      if(typeof sessionStorage!=='undefined')return sessionStorage;
+    }
+    if(typeof window!=='undefined'&&window&&window[name])return window[name];
+    return typeof globalThis!=='undefined'?globalThis[name]??null:null;
+  }catch{return null;}
+}
 function safeLocalGet(key){
-  try{const store=typeof localStorage!=='undefined'?localStorage:window.localStorage;return store&&typeof store.getItem==='function'?store.getItem(key):null;}catch{return null;}
+  try{const store=safeStorageArea('localStorage');return store&&typeof store.getItem==='function'?store.getItem(key):null;}catch{return null;}
 }
 function safeLocalSet(key,value){
-  try{const store=typeof localStorage!=='undefined'?localStorage:window.localStorage;if(!store||typeof store.setItem!=='function')return false;store.setItem(key,String(value));return true;}catch{return false;}
+  try{const store=safeStorageArea('localStorage');if(!store||typeof store.setItem!=='function')return false;store.setItem(key,String(value));return true;}catch{return false;}
+}
+function safeLocalRemove(key){
+  try{const store=safeStorageArea('localStorage');if(!store||typeof store.removeItem!=='function')return false;store.removeItem(key);return true;}catch{return false;}
 }
 let state = structuredClone(initial);
 try {
@@ -232,6 +246,12 @@ function updateAppearance(){
   /* 动效维度取「用户设置」与「系统偏好」中更严格的一方：关闭 / 减弱不override回完整。 */
   const dims=product.appearance();
   document.body.classList.toggle('reduce-motion',litePerformanceMode||state.reduceMotion||dims.motion!=='full');
+  const reduced=roomMotionReduced();
+  if(reduced)entranceHandle?.skip();
+  voxelController?.setReducedMotion?.(reduced);
+}
+function roomMotionReduced(){
+  return litePerformanceMode||state.reduceMotion||['low','off'].includes(document.documentElement?.dataset?.motion);
 }
 /* 左栏布局：隐藏项 + 组内顺序覆盖。服务端按 Dashboard 账号存（page/display-preferences），
    这里只是内存态；不跟 state 一起进 localStorage，免得两处真源打架。 */
@@ -276,15 +296,11 @@ window.CompanionDisplayPreferences={
       if(next)rootEl.dataset.performanceMode='lite';
       else delete rootEl.dataset.performanceMode;
     }
-    try{localStorage.setItem('companion-v2-lite-room-3d',next?'1':'0');}catch{}
+    safeLocalSet('companion-v2-lite-room-3d',next?'1':'0');
     updateAppearance();
     if(changed){
       if(next){
-        if(!arrangementDraft&&voxelController){
-          try{voxelController.dispose?.();}catch{}
-          voxelController=null;
-          stageMounted=false;
-        }
+        if(!arrangementDraft)disposeStage();
         if(rootEl?.dataset)rootEl.dataset.roomReady='';
       }else if(!arrangementDraft&&!stageMounted&&$('[data-voxel-room]')){
         mountStage();
@@ -322,16 +338,21 @@ function navigationButton([next,tab,icon,label]){
 function isSimplePrivateView(){
   return product.viewMode?.()==='simple_private';
 }
+function keepsGroupInSimplePrivate(){
+  return product.simplePrivateShowGroup?.()===true;
+}
 function navigationGroups(){
   const groups=[];
-  const rail=window.CompanionShell?.railGroups?.({simplePrivate:isSimplePrivateView(),...railLayoutParams()})||[];
+  const simplePrivate=isSimplePrivateView();
+  const simplePrivateShowGroup=keepsGroupInSimplePrivate();
+  const rail=window.CompanionShell?.railGroups?.({simplePrivate,simplePrivateShowGroup,...railLayoutParams()})||[];
   for(const [title,items] of rail){
     groups.push([title,items.map(item=>item.view
       ?['life',item.id,item.icon,item.label]
       :['manage',item.id,item.icon,item.label])]);
   }
   const directoryLinks=[['manage','identity-people','users-round','用户']];
-  if(!isSimplePrivateView())directoryLinks.push(['manage','identity-groups','messages-square','群聊']);
+  if(!simplePrivate||simplePrivateShowGroup)directoryLinks.push(['manage','identity-groups','messages-square','群聊']);
   groups.push(['人物与群聊',directoryLinks]);
   return groups;
 }
@@ -663,7 +684,7 @@ function onProductChanged(reason){
   }
   if(reason?.kind==='integration-refresh'){
     discardStalePerceptionPanelCache({unmount:false});
-    syncMountedStageIntegrations();renderStageBar();syncFurnitureScene();renderShellSide();syncFurniturePanelStatus();
+    syncMountedStageIntegrations();renderStageBar();renderShellSide();syncFurniturePanelStatus();
     const grid=$('#directoryGrid');if(grid)grid.innerHTML=directoryCards();
     window.CompanionNativeExtensionPanel?.refreshStatus();
     icons();
@@ -1030,28 +1051,33 @@ function syncFurnitureScene(){
   voxelController.setStationLabels(Object.fromEntries(labelEntries));
   syncWorldGlobeTelemetry();
 }
-function syncMountedStageIntegrations(){
-  if(!voxelController)return false;
+function stageLayout(){
+  const saved=state.roomLayouts[layoutKey()];
+  // 角色布局到达前沿用本地主题，家具只从当前角色的布局读取。
+  if(roomHouseStyles.includes(saved?.houseStyle))return saved;
+  if(saved)return {...saved,houseStyle:state.roomHouseStyle};
+  return state.roomHouseStyle==='classic'?null:{version:1,houseStyle:state.roomHouseStyle,items:{}};
+}
+function syncMountedStageIntegrations(signature=stageSignatureNow()){
+  window.CompanionRoomAnimation?.sync();
+  if(!voxelController||!stageMounted||arrangementDraft)return false;
+  const prev=JSON.parse(stageSignature);
+  const next=JSON.parse(signature);
+  // 宿主首次接入后，目录和已保存的布局可能分两次到达。只在切换已有角色或窗口时重建。
+  const connecting=!prev.scoped&&next.scoped;
+  if(prev.role!==next.role||(!connecting&&prev.key!==next.key))return false;
+  if(JSON.stringify(prev.layout)!==JSON.stringify(next.layout))voxelController.setLayout(next.layout);
+  if(prev.scene!==next.scene)voxelController.setLight(next.scene==='evening'?'dusk':next.scene);
+  if(prev.weather!==next.weather)voxelController.setAtmosphere({condition:next.weather});
   syncFurnitureScene();
-  if(!stageMounted)return false;
-  try{
-    const prev=JSON.parse(stageSignature||'{}');
-    const next=JSON.parse(stageSignatureNow());
-    if(prev.key===next.key&&JSON.stringify(prev.layout)===JSON.stringify(next.layout)
-      &&prev.scene===next.scene&&prev.weather===next.weather
-      &&prev.role===next.role&&prev.hosted===next.hosted){
-      stageSignature=JSON.stringify(next);
-      return true;
-    }
-  }catch{}
-  return false;
+  stageSignature=signature;
+  return true;
 }
 /* === 外壳：小屋常驻 + 面板切换 ===
  *
  * 旧结构里小屋是 life/home 路由的内容，切到别的分区就会 dispose 控制器，
  * 回来再 mount 一次——相机位姿丢掉、加载成本重付。新结构把小屋提到外壳里，
- * 只有两种情况会重挂：首次进入，以及布局数据变了（state.roomLayouts 更新）。
- * 面板切换完全不动它。
+ * 首次连接与布局回填都复用当前场景。切到另一个角色或窗口时重新挂载。
  *
  * 「选中的家具」与「选中的配置分区」是两个独立维度，各自记住：
  *   点家具 → 镜头飞过去 + 右栏换成它的状态 + 下方面板换成它的用途
@@ -1064,59 +1090,89 @@ let stageSignature='';               // 已挂载时的场景签名，用于判�
 let shellRenderedView=null;
 let shellViewInitialized=false;
 
-/* 小屋场景的签名。变化时说明布局或光照变了，需要重挂。
+/* 小屋场景的签名。变化时同步布局、光照和拓展家具。
    刻意不含「选中的家具」——那只是相机移动，不该重挂场景。 */
 function stageSignatureNow(){
   return JSON.stringify({
     key:layoutKey(),
-    layout:state.roomLayouts[layoutKey()]||null,
+    layout:stageLayout(),
     scene:state.scene,
     weather:state.weather,
     role:state.role,
-    /* 语义是「桥可用」：陈设编辑器用它决定改动要不要落回宿主。 */
-    hosted:product.hosted(),
+    scoped:Boolean(product.roomLayoutScope?.()),
     activeIntegrations:activeIntegrationSignature(),
   });
 }
 
+function disposeStage(){
+  entranceHandle?.skip();
+  entranceHandle=null;
+  voxelController?.dispose?.();
+  voxelController=null;
+  stageMounted=false;
+  stageSignature='';
+}
 function refreshStageForScope(){
   if(!stageMounted||arrangementDraft)return;
   const signature=stageSignatureNow();
-  if(signature===stageSignature)return;
-  if(syncMountedStageIntegrations()&&stageSignatureNow()===stageSignature)return;
-  entranceHandle?.skip();
-  entranceHandle=null;
-  voxelController?.dispose();
-  voxelController=null;
-  stageMounted=false;
+  if(signature===stageSignature||syncMountedStageIntegrations(signature))return;
+  disposeStage();
   mountStage();
 }
 
+// The first full view and the lite editor share one request, including the host-rewritten URL.
+let roomEngineLoad=null, stageLoading=false;
+function loadRoomEngine(){
+  if(window.PrivateCompanionHomeRoom3D)return Promise.resolve();
+  if(roomEngineLoad)return roomEngineLoad;
+  const template=document.querySelector('#roomEngine');
+  const source=template?.content?.querySelector('script')?.getAttribute('src')
+    ||document.querySelector('script[data-voxel-engine]')?.src;
+  if(!source)return Promise.reject(new Error('房间布置资源尚未发布'));
+  roomEngineLoad=new Promise((resolve,reject)=>{
+    const script=document.createElement('script');
+    script.src=source;
+    script.onload=()=>{
+      document.documentElement.dataset.roomAsset='';
+      if(window.PrivateCompanionHomeRoom3D)resolve();
+      else reject(new Error('体素引擎未就绪'));
+    };
+    script.onerror=()=>{
+      document.documentElement.dataset.roomAsset='';
+      script.remove();
+      reject(new Error('房间布置资源加载失败'));
+    };
+    document.head.appendChild(script);
+  }).finally(()=>{roomEngineLoad=null;});
+  return roomEngineLoad;
+}
 function mountVoxelScene(mount){
   if(!window.PrivateCompanionHomeRoom3D)throw new Error('体素场景资源未加载');
-  const saved=state.roomLayouts[layoutKey()];
-  const savedTheme=roomHouseStyles.includes(saved?.houseStyle)?saved.houseStyle:null;
-  const globalTheme=!product.roomLayoutScope?.()&&roomHouseStyles.includes(state.roomHouseStyle)?state.roomHouseStyle:null;
-  const houseStyle=savedTheme||globalTheme;
   voxelController=window.PrivateCompanionHomeRoom3D.mount(mount,{
-    layout:saved?{...saved, ...(houseStyle?{houseStyle}:{})}:null,
+    layout:stageLayout(),
     light:state.scene==='evening'?'dusk':state.scene,
-    reducedMotion:litePerformanceMode||state.reduceMotion,
+    weather:state.weather,
+    reducedMotion:roomMotionReduced(),
     onSelect:openVoxelStation,
-    onResidentSelect:()=>showDetail('profile'),
+    onResidentSelect:()=>window.CompanionRoomAnimation?.open?.(),
     onTourChange:updateVoxelTour,
     // room-editor.js loads after app.js. Resolve its callbacks only when invoked.
     onEditorChange:editor=>{if(typeof updateRoomEditor==='function')updateRoomEditor(editor);},
     onError:message=>{
       if(arrangementDraft&&typeof finishRoomEditor==='function')finishRoomEditor(false);
-      if(!litePerformanceMode)showVoxelFallback(mount);
+      if(!litePerformanceMode){
+        disposeStage();
+        showVoxelFallback(mount);
+      }
       toast(message);
     },
   });
-  if(!saved&&globalTheme&&globalTheme!=='classic')voxelController.setTheme(globalTheme);
+  mount.classList.remove('voxel-scene-failed');
+  $$('.voxel-action').forEach(button=>button.disabled=false);
   syncFurnitureScene();
   voxelController.setAtmosphere({condition:state.weather});
-  voxelController.setActive(true);
+  window.CompanionRoomAnimation?.sync();
+  voxelController.setActive(!window.CompanionShell?.section&&!document.hidden&&!window.CompanionRoomAnimation?.opened);
   updateFurnitureDirectory();
 }
 function mountStage(){
@@ -1124,6 +1180,21 @@ function mountStage(){
   if(litePerformanceMode||!mount){
     // Lite uses the furniture links directly. Only the editor requests a WebGL scene.
     document.documentElement.dataset.roomReady="";
+    return;
+  }
+  if(stageLoading||stageMounted||document.hidden)return;
+  if(!window.PrivateCompanionHomeRoom3D){
+    stageLoading=true;
+    loadRoomEngine().then(()=>{
+      stageLoading=false;
+      if(!litePerformanceMode&&!arrangementDraft)mountStage();
+    },error=>{
+      stageLoading=false;
+      if(litePerformanceMode)return;
+      showVoxelFallback(mount);
+      document.documentElement.dataset.roomReady="";
+      console.warn('体素引擎加载失败',error);
+    });
     return;
   }
   try{
@@ -1136,14 +1207,15 @@ function mountStage(){
     /* renderShell() 在本轮 render 的末尾才填标题、家具条和状态面板。
        等同一任务的 DOM 工作完成后测量，否则会量到栅格尚未落位的矩形。 */
     const mountedController=voxelController;
-      queueMicrotask(()=>{
-        if(voxelController!==mountedController)return;
-        const shell=window.CompanionShell;
-        if(shell?.view==='state')scheduleStatusBuild(mount);
-        else if(!shell?.section)startEntrance(mount,true);
-        else document.documentElement.dataset.roomReady="";
-      });
+    queueMicrotask(()=>{
+      if(voxelController!==mountedController)return;
+      const shell=window.CompanionShell;
+      if(shell?.view==='state')scheduleStatusBuild(mount);
+      else if(!shell?.section)startEntrance(mount,true);
+      else document.documentElement.dataset.roomReady="";
+    });
   }catch(error){
+    disposeStage();
     showVoxelFallback(mount);
     /* 挂不上也要放行首屏：catch 分支不会走到 startEntrance，闸门就没人开，
        页面会一直停在启动幕上。降级视图（showVoxelFallback）本身是为了
@@ -2244,13 +2316,14 @@ function renderShellNavigation(){
   const nav=$('#shellNav');
   if(nav){
     const simplePrivate=isSimplePrivateView();
+    const simplePrivateShowGroup=keepsGroupInSimplePrivate();
     const viewMode=simplePrivate?'simple_private':'full';
     /* 重建缓存键必须带上布局（隐藏项 + 顺序）：
        只认 viewMode 的话，用户在「外观与设置」里改了导航，左栏不会跟着变。 */
-    const railKey=viewMode+'|'+JSON.stringify(railLayoutParams());
+    const railKey=viewMode+'|'+String(simplePrivateShowGroup)+'|'+JSON.stringify(railLayoutParams());
     /* 导航保留同一批按钮，切页时只更新选中态，键盘焦点与悬停不被重绘抹掉。 */
     if(!nav.querySelector('[data-shell-section]')||nav.dataset.railKey!==railKey){
-      nav.innerHTML=shell?.railHTML({simplePrivate,...railLayoutParams()})||'';
+      nav.innerHTML=shell?.railHTML({simplePrivate,simplePrivateShowGroup,...railLayoutParams()})||'';
       nav.dataset.railKey=railKey;
       nav.dataset.viewMode=viewMode;
       delete nav.dataset.selectionKey;
@@ -2293,6 +2366,7 @@ function renderShellNavigation(){
 }
 
 function renderShell(){
+  window.CompanionRoomAnimation?.sync();
   renderShellNavigation();
   const shell=window.CompanionShell;
   /* 首页的主要内容在小屋右栏，配置分区的主要内容在面板。 */
@@ -2322,7 +2396,8 @@ function renderShell(){
   shellRenderedView=shellView;
   shellViewInitialized=true;
   const away=Boolean(window.CompanionShell?.section);
-  voxelController?.setActive?.(!away);
+  voxelController?.setActive?.(!away&&!window.CompanionRoomAnimation?.opened);
+  if(away)entranceHandle?.skip();
   /* 缩略态下小屋是个返回按钮，所以要可聚焦、要有语义；
      首页时它是场景，不该出现在 Tab 序列里。 */
   const scene=$('#stageScene');
@@ -2531,19 +2606,12 @@ function render(){
    * 把最主要的开销掐掉（它内部是 cancelAnimationFrame），剩下的只有一个
    * 静态 canvas；这是「保留取景」与「零开销」之间刻意的取舍。
    *
-   * 只有场景本身变了才重建：布局、光照、天气、角色或宿主连接状态。
+   * 宿主分批返回的布局和环境数据直接更新当前场景。
    * 帧循环的开关不在这里，统一由 renderShell() 负责（它也是 backHome()
    * 唯一会走的路径）——两处各写一遍迟早会漏掉其中一条。
    */
-  if(stageMounted&&stageSignatureNow()!==stageSignature){
-    if(!syncMountedStageIntegrations()||stageSignatureNow()!==stageSignature){
-      entranceHandle?.skip();
-      entranceHandle=null;
-      voxelController?.dispose();voxelController=null;
-      stageMounted=false;
-    }
-  }
-  if(!stageMounted)mountStage();
+  if(stageMounted)refreshStageForScope();
+  else mountStage();
 
   /* #main 承载「事实与经历」——它不是小屋的家具，也不是某一项分区配置，
      放面板里层级不对。其余路由（life / manage）都交给外壳面板渲染，
@@ -2577,7 +2645,7 @@ let entrancePlayed=false, entranceHandle=null, entranceRunId=0;
 let entranceRegion=null;
 let statusBuildScheduled=false;
 function scheduleStatusBuild(mount){
-  if(litePerformanceMode||!mount||entrancePlayed||statusBuildScheduled)return;
+  if(litePerformanceMode||!mount||!stageMounted||entrancePlayed||statusBuildScheduled)return;
   statusBuildScheduled=true;
   queueMicrotask(()=>{
     statusBuildScheduled=false;
@@ -2636,7 +2704,7 @@ function startEntranceRun(mount,buildFromBottom){
       light:state.scene==='evening'?'dusk':state.scene,
       /* 首页同步缩放容器；状态页保持画布尺寸，只驱动镜头和体素建造面。 */
       stage:buildFromBottom?null:mount,
-      reducedMotion:state.reduceMotion,
+      reducedMotion:roomMotionReduced(),
       /* 拉远途中改变窗口大小时，仍从占位的场景框测量目标，不能量 fixed 层。 */
       measureRest:()=>{
         const rect=stage.getBoundingClientRect(),css=getComputedStyle(stage);
@@ -5106,26 +5174,97 @@ function renderOutputOriginal(){
           </section>
           <section class="output-config-panel" id="output-panel-creation" role="tabpanel" aria-labelledby="output-tab-creation" tabindex="0" data-output-panel hidden>
             <div class="output-creation-grid">
-              <article class="output-content-library"><header><h2>Content 作品库</h2><button type="button" class="output-inline-link" data-go="manage" data-manage="models">模型与连接 ${I('arrow-up-right')}</button></header><div class="output-content-status">${outputProviderLine('content','Content 授权')}${contentAssembleButton()}</div><div class="output-content-stats"><div><strong data-output-content-stat="works">—</strong><span>已关联作品</span></div><div><strong data-output-content-stat="candidates">—</strong><span>续写候选稿</span></div><div><strong data-output-content-stat="updated">—</strong><span>最近更新</span></div></div></article>
-              <article class="output-authoring-card output-workbench-block"><header><h2>原生创作</h2><span class="output-status-chip">按角色生效 · 私聊</span></header><div id="contentAuthoringWorkspace" data-output-config aria-label="原生创作与方向">${consoleLoading('正在读取原生创作设置…')}</div></article>
+              <article class="output-content-library output-content-ribbon" aria-label="角色作品库概览">
+                <div class="output-content-ribbon-brand">
+                  <div class="output-content-ribbon-title">
+                    ${I('book-open')}
+                    <h2>角色作品库</h2>
+                  </div>
+                  <div class="output-content-status">${outputProviderLine('content','作品库状态')}${contentAssembleButton()}</div>
+                </div>
+                <div class="output-content-stats output-content-kpis">
+                  <div class="output-content-kpi"><strong data-output-content-stat="works">—</strong><span>已收录作品</span></div>
+                  <div class="output-content-kpi" data-output-content-kpi="candidates"><strong data-output-content-stat="candidates">—</strong><span>待审阅新稿</span></div>
+                  <div class="output-content-kpi is-date"><strong data-output-content-stat="updated">—</strong><span>最近落笔</span></div>
+                </div>
+                <div class="output-content-ribbon-actions">
+                  <button type="button" class="output-inline-link" data-go="manage" data-manage="models">模型与连接 ${I('arrow-up-right')}</button>
+                </div>
+              </article>
+              <article class="output-authoring-card output-workbench-block" data-output-authoring-card>
+                <header class="output-authoring-head">
+                  <div class="output-authoring-titlewrap">
+                    <h2>原生创作</h2>
+                    <span class="output-status-chip">按角色生效 · 私聊</span>
+                    <p class="output-authoring-summary" data-output-authoring-summary hidden></p>
+                  </div>
+                  <button type="button" class="output-authoring-toggle" data-output-native-action="authoring-toggle" aria-expanded="true" aria-controls="outputAuthoringBody">
+                    <span>收起设置</span>${I('chevron-up')}
+                  </button>
+                </header>
+                <div id="outputAuthoringBody" class="output-authoring-body" data-output-authoring-body>
+                  <div id="contentAuthoringWorkspace" data-output-config aria-label="原生创作与方向">${consoleLoading('正在读取原生创作设置…')}</div>
+                </div>
+              </article>
             </div>
             <section class="output-works" aria-labelledby="output-works-title">
-              <header class="output-panel-heading"><h2 id="output-works-title">作品预览</h2><button type="button" class="button small" data-output-native-action="works-refresh">刷新作品</button></header>
+              <header class="output-works-head">
+                <div class="output-works-titlegroup">
+                  <h2 id="output-works-title">作品书架</h2>
+                  <span class="output-works-total" data-output-works-total>0</span>
+                </div>
+                <div class="output-works-controls">
+                  <div class="output-works-search" role="search">
+                    ${I('search')}
+                    <input type="search" data-output-works-search placeholder="搜索篇名或体裁…" aria-label="搜索篇名或体裁">
+                    <button type="button" class="output-works-search-clear" data-output-native-action="works-search-clear" aria-label="清除搜索" hidden>${I('x')}</button>
+                  </div>
+                  <select class="output-works-sort" data-output-works-sort aria-label="排序方式">
+                    <option value="recent">最近落笔</option>
+                    <option value="oldest">最早落笔</option>
+                    <option value="title">按篇名排序</option>
+                  </select>
+                  <div class="output-works-view-toggle" role="group" aria-label="切换书架视图">
+                    <button type="button" class="output-works-view-btn is-active" data-output-native-action="works-view" data-works-view="grid" aria-pressed="true" title="书架视图">${I('layout-grid')}<span>书架</span></button>
+                    <button type="button" class="output-works-view-btn" data-output-native-action="works-view" data-works-view="list" aria-pressed="false" title="目录视图">${I('list')}<span>目录</span></button>
+                  </div>
+                  <button type="button" class="button small output-works-refresh" data-output-native-action="works-refresh">${I('refresh-cw')}<span>刷新作品</span></button>
+                </div>
+              </header>
+              <div class="output-works-filters" data-output-works-filters hidden></div>
               <div data-output-works-list>正在读取作品…</div>
-              <dialog class="output-work-dialog" aria-label="作品正文" data-output-work-dialog>
-                <header class="output-panel-heading"><h2 data-output-work-title></h2><form method="dialog"><button class="button small">关闭</button></form></header>
+              <dialog class="output-work-dialog" aria-label="作品正文" data-output-work-dialog data-reader-font="sans">
+                <header class="output-work-dialog-head">
+                  <div class="output-work-dialog-titlewrap">
+                    <h2 data-output-work-title></h2>
+                    <div class="output-work-dialog-submeta" data-output-work-submeta></div>
+                  </div>
+                  <div class="output-work-dialog-tools">
+                    <button type="button" class="output-reader-tool" data-output-native-action="work-font-toggle" aria-pressed="false" title="切换书卷宋体（衬线）与清晰无衬线排版">${I('type')}<span>衬线</span></button>
+                    <button type="button" class="output-reader-tool" data-output-native-action="work-copy" title="复制整篇作品标题与正文到剪贴板">${I('copy')}<span>复制全文</span></button>
+                    <button type="button" class="output-reader-tool" data-output-native-action="work-export" title="将当前版本导出为 Markdown 文稿保存">${I('download')}<span>导出 .md</span></button>
+                    <button type="button" class="output-reader-close" data-output-native-action="work-close" aria-label="合上作品阅读窗" title="关闭阅读窗 (Esc)">${I('x')}</button>
+                  </div>
+                </header>
                 <div class="output-work-actions" data-output-work-actions></div>
-                <div class="output-work-cover-hero" data-output-work-cover hidden></div>
-                <div class="output-work-text" data-output-work-text></div>
+                <div class="output-work-scroll" data-output-work-scroll>
+                  <div class="output-work-cover-hero" data-output-work-cover hidden></div>
+                  <nav class="output-work-toc" data-output-work-toc aria-label="章节目录" hidden></nav>
+                  <article class="output-work-text" data-output-work-text></article>
+                </div>
+                <footer class="output-work-dialog-foot" data-output-work-foot>
+                  <button type="button" class="output-reader-nav" data-output-native-action="work-prev" disabled>${I('chevron-left')}<span>上一篇</span></button>
+                  <div class="output-reader-progress" data-output-work-progress></div>
+                  <button type="button" class="output-reader-nav" data-output-native-action="work-next" disabled><span>下一篇</span>${I('chevron-right')}</button>
+                </footer>
               </dialog>
             </section>
-            <div class="output-route-note"><strong>模型路线</strong><button type="button" class="output-inline-link" data-go="manage" data-manage="models">打开模型与连接 ${I('arrow-up-right')}</button></div>
           </section>
           <section class="output-config-panel" id="output-panel-capabilities" role="tabpanel" aria-labelledby="output-tab-capabilities" tabindex="0" data-output-panel hidden>${renderOutputCapabilitiesPanel()}</section>
         </div>
       </section>
     </div>
-    <div id="outputVisualSaveDock" class="output-floating-dock" role="region" aria-label="未保存修改" hidden></div>
+    <div id="outputVisualSaveDock" class="output-floating-dock" data-sticky-action-bar role="region" aria-label="未保存修改" hidden></div>
   </div>`;
 }
 
@@ -5178,6 +5317,7 @@ function activateOutputTab(id,{focus=false,scroll=false}={}){
     page.querySelector('.output-config-tabs').hidden=false;
   }
   if(id==='creation')window.CompanionOutputPage?.showWorks?.();
+  else window.CompanionOutputPage?.hideWorks?.();
   if(focus)target.focus();
   if(scroll){
     const reduced=state.reduceMotion||window.matchMedia('(prefers-reduced-motion: reduce)').matches
@@ -5516,8 +5656,7 @@ function mountSelfRelationshipEditor(root){
   window.CompanionSelfRelationship?.mount(root);
 }
 function outputConfigView(kind,overrides={}){
-  const definition=window.CompanionConfigEditors?.spec?.[kind]||{};
-  return {note:'',embedded:true,navigationLimit:0,helps:Object.fromEntries(Object.keys(definition.helps||{}).map(key=>[key,''])),...overrides};
+  return {note:'',embedded:true,navigationLimit:0,...overrides};
 }
 let learningPolicyDockCleanup=null;
 let outputVisualDockCleanup=null;
@@ -5533,7 +5672,7 @@ function unmountConfigEditors(){
 function mountOutputVisualSaveDock(){
   const dock=$('#outputVisualSaveDock');
   if(!dock)return;
-  const groups=new Set(['image.output','quota','image_review']);
+  const groups=new Set(['image.output','quota','image_review','content.authoring','photo.reference','wardrobe']);
   let busy=false,inner=null,countEl=null,namesEl=null,discardBtn=null,saveBtn=null;
   const dirtyVisual=()=>(window.CompanionWorkbench?.dirtyEditors?.()||[]).filter(item=>groups.has(item.group));
   const ensureInner=()=>{
@@ -5859,11 +5998,19 @@ function renderConfigEditors(){
   }));
   if($('#libraryConfigWorkspace'))configEditorMounts.push(mountConfigEditor('libraryConfigWorkspace',['library']));
   if($('#contentAuthoringWorkspace'))configEditorMounts.push(mountConfigEditor('contentAuthoringWorkspace',['content.authoring'],{
-    'content.authoring':outputConfigView('content.authoring',{rows:{direction_prompt:2}}),
+    'content.authoring':{
+      presentation:'policy',
+      embedded:true,
+      note:'',
+      navigationLimit:0,
+      resetKey:'reset',
+      rows:{direction_prompt:2},
+      onStatus:status=>window.CompanionOutputPage?.syncAuthoringSummary?.(status),
+    },
   }));
   if($('#materialControlWorkspace'))configEditorMounts.push(mountConfigEditor('materialControlWorkspace',['photo.reference','wardrobe'],{
-    'photo.reference':outputConfigView('photo.reference',{onStatus:()=>window.CompanionImageMaterialsPage?.reload?.()}),
-    wardrobe:outputConfigView('wardrobe',{rows:{tendency:2,image_prompt:2},onStatus:()=>window.CompanionImageMaterialsPage?.reload?.()}),
+    'photo.reference':outputConfigView('photo.reference',{presentation:'policy',resetKey:'reset',onStatus:()=>window.CompanionImageMaterialsPage?.reload?.()}),
+    wardrobe:outputConfigView('wardrobe',{presentation:'policy',resetKey:'reset',rows:{tendency:2,image_prompt:2},onStatus:()=>window.CompanionImageMaterialsPage?.reload?.()}),
   }));
   if($('#groupParticipationConfigWorkspace'))configEditorMounts.push(mountConfigEditor('groupParticipationConfigWorkspace',['group_participation'],{
     group_participation:{sectionIds:['topics','atmosphere','joke_guard','repeat','history'],navigationLimit:0,
@@ -6716,8 +6863,9 @@ function renderAllFeatureExtensionsStrip(rawQuery=''){
   }).filter(Boolean).join('');
   if(!cards)return '';
   const totalExtBools=ALL_FEATURE_NATIVE_EXTENSIONS.reduce((sum,ext)=>sum+(extMeta.get(ext.id)?.bool_count||ext.defaultBoolCount),0);
+  const extCount=ALL_FEATURE_NATIVE_EXTENSIONS.length;
   return `<section class="all-feature-extensions" aria-label="原生扩展独立设置">
-    <header><div><b>原生扩展功能</b><p>4 项原生扩展共含 ${totalExtBools} 个细项开关，各自在专属面板管理，不计入上方功能开关总数。</p></div><small>4 项扩展</small></header>
+    <header><div><b>原生扩展功能</b><p>${extCount} 项原生扩展共含 ${totalExtBools} 个细项开关，各自在专属面板管理，不计入上方功能开关总数。</p></div><small>${extCount} 项扩展</small></header>
     <div class="all-feature-ext-grid">${cards}</div>
   </section>`;
 }
@@ -7474,7 +7622,11 @@ function capabilitySurface(key){
   return '';
 }
 function definitions(rows){return `<dl class="definition-list">${rows.map(([label,value])=>`<div class="definition-row"><dt>${label}</dt><dd>${value}</dd></div>`).join('')}</dl>`;}
-function closeDetail(){const d=$('#detailDialog');if(d.open)d.close();}
+function closeDetail(){
+  const d=$('#detailDialog');
+  if(d.open)d.close();
+  if(d.hasAttribute?.('data-resident-desk'))window.CompanionRoomAnimation?.sync();
+}
 function worldGlobeDetailMarkup(){
   const prov=primaryWorldProvider();
   const wg=typeof product.worldGlobe==='function'?product.worldGlobe():null;
@@ -7544,7 +7696,12 @@ function showDetail(id){
   if(lifeEntries[id]){
     if(product.workspace('life',lifeEntries[id])){openLife(lifeEntries[id]);return;}
     const detail=waiting(({desk:'日记与便签',diary:'日记与生活','diary-edit':'日记与生活',sleep:'睡眠与梦境',bed:'睡眠与梦境',reading:'阅读记录',lounge:'阅读记录'})[id],lifeEntries[id]);
-    openDetailDialog(detail.title,detail.body);return;
+    openDetailDialog(detail.title,detail.body);
+    if(id==='desk'){
+      $('#detailDialog').setAttribute('data-resident-desk','');
+      window.CompanionRoomAnimation?.sync();
+    }
+    return;
   }
   if(id==='growth'){navigate('manage','learning','chain');return;}
   if(id==='profile'||id==='person-self'){navigate('manage','governance','profile');return;}
@@ -7573,6 +7730,10 @@ let detailCloseTimer=0;
 function openDetailDialog(title,body){
   const dialog=$('#detailDialog');
   if(!dialog||!dialog.classList||!$('#dialogContent'))return false;
+  if(dialog.hasAttribute?.('data-resident-desk')){
+    dialog.removeAttribute('data-resident-desk');
+    window.CompanionRoomAnimation?.sync();
+  }
   if(detailCloseTimer){clearTimeout(detailCloseTimer);detailCloseTimer=0;}
   identityDialogMount?.unmount?.();
   identityDialogMount=null;
@@ -7599,7 +7760,7 @@ const searchIndex=[
   ['状态与日程','身体与心情状态、生理期、睡眠与日程规划细化','activity','life','state',{aliases:['角色状态','日程','生理期','能量','健康','心情','日程细化','日程密度']}],
   ['日记与生活','日记、睡眠、阅读与作息配置','notebook-pen','life','diary',{aliases:['日记','睡眠','阅读','作息','梦境']}],
   ['生活观察','日记、梦境、生活轨迹、状态与交互影响','scan-eye','home-section','observation',{aliases:['轨迹','观察']}],
-  ['家具与能力','基础生活与拓展家具，启用状态和连接','armchair','home-section','furniture',{aliases:['能力目录','拓展','一起活动','共读','棋桌']}],
+  ['家具与能力','基础生活与拓展家具，启用状态和连接','armchair','home-section','furniture',{aliases:['能力目录','拓展','一起活动','共读']}],
   ['自我','角色档案、外貌口吻、相处资料与世界知识','user-round','manage','governance',{subtab:'profile',aliases:['角色档案','人设','角色设定','人设工坊','配置层级','窗口覆盖']}],
   ['相处资料','核心用户称呼、关系定位与相处方式','heart-handshake','manage','governance',{subtab:'relationship',aliases:['关系资料','核心用户']}],
   ['人格处理','规范人格、创建人格与拟人优化','notebook-pen','manage','governance',{subtab:'questionnaire',aliases:['人格问卷','创建人格','拟人优化','人设工坊','长人设']}],
@@ -7826,8 +7987,7 @@ function getAvailableSearchQuickActions(){
 }
 function readSearchRecent(){
   try{
-    if(typeof localStorage==='undefined'||typeof localStorage.getItem!=='function')return [];
-    const raw=localStorage.getItem(SEARCH_RECENT_STORAGE_KEY);
+    const raw=safeLocalGet(SEARCH_RECENT_STORAGE_KEY);
     if(!raw)return [];
     const parsed=JSON.parse(raw);
     if(!Array.isArray(parsed))return [];
@@ -7835,10 +7995,7 @@ function readSearchRecent(){
   }catch{return [];}
 }
 function writeSearchRecent(list){
-  try{
-    if(typeof localStorage==='undefined'||typeof localStorage.setItem!=='function')return;
-    localStorage.setItem(SEARCH_RECENT_STORAGE_KEY,JSON.stringify(list.slice(0,SEARCH_RECENT_MAX)));
-  }catch{}
+  safeLocalSet(SEARCH_RECENT_STORAGE_KEY,JSON.stringify(list.slice(0,SEARCH_RECENT_MAX)));
 }
 function recordSearchRecent(result){
   if(!result||!result.kind)return;
@@ -7858,9 +8015,7 @@ function recordSearchRecent(result){
   writeSearchRecent(next);
 }
 function clearSearchRecent(){
-  try{
-    if(typeof localStorage!=='undefined'&&typeof localStorage.removeItem==='function')localStorage.removeItem(SEARCH_RECENT_STORAGE_KEY);
-  }catch{}
+  safeLocalRemove(SEARCH_RECENT_STORAGE_KEY);
 }
 function resolveSearchRecentResults(){
   const saved=readSearchRecent();
@@ -7883,6 +8038,11 @@ function isCollapsedBySimplePrivate(tab){
     const prod=typeof product!=='undefined'?product:window.CompanionProduct;
     const simple=typeof isSimplePrivateView==='function'?isSimplePrivateView():(prod?.viewMode?.()==='simple_private');
     if(!simple)return false;
+    const keepGroup=typeof keepsGroupInSimplePrivate==='function'
+      ?keepsGroupInSimplePrivate()
+      :(prod?.simplePrivateShowGroup?.()===true);
+    const groupSections=window.CompanionShell?.SIMPLE_PRIVATE_GROUP_SECTIONS||['decision','identity-groups'];
+    if(keepGroup&&groupSections.includes(tab))return false;
     const hiddenList=window.CompanionShell?.SIMPLE_PRIVATE_HIDDEN_SECTIONS||[];
     return hiddenList.includes(tab)||tab==='identity-groups';
   }catch{return false;}
@@ -8118,11 +8278,14 @@ function searchableConfigEntries(){
     seen.add(key);
     const breadcrumb=[entry.groupTitle||SEARCH_PAGE_LABELS[location.tab]||location.tab,entry.sectionTitle].filter((part,idx,arr)=>part&&arr.indexOf(part)===idx).join(' › ');
     const aliases=Array.isArray(entry.aliases)?[...entry.aliases]:[];
-    const wrapped={kind:'setting',entry:{...entry,aliases},location,breadcrumb,
-      schemaPaths:String(entry.field||'').includes('.')?[entry.field]:[],
+    const dottedKey=(entry.group&&entry.field&&!String(entry.field).includes('.')&&!String(entry.group).startsWith('plugin_config.'))
+      ?`${entry.group}.${entry.field}`:'';
+    if(dottedKey&&!aliases.includes(dottedKey))aliases.push(dottedKey);
+    const wrapped={kind:'setting',entry:{...entry,aliases,dottedKey:dottedKey||entry.field},location,breadcrumb,
+      schemaPaths:String(entry.field||'').includes('.')?[entry.field]:(dottedKey?[dottedKey]:[]),
       texts:{
         label:normalizeSearchText(entry.label),
-        field:normalizeSearchText(entry.field),
+        field:normalizeSearchText(dottedKey?`${entry.field} ${dottedKey}`:entry.field),
         sectionTitle:normalizeSearchText(entry.sectionTitle),
         groupTitle:normalizeSearchText(entry.groupTitle),
         help:normalizeSearchText(entry.help),
@@ -8238,7 +8401,7 @@ function rankedSearchResults(query){
       searchPreparedSettingsCache=engine.prepare(allSettings,{
         getTitle:r=>r.entry.label,
         getDesc:r=>r.entry.help,
-        getKey:r=>r.entry.field,
+        getKey:r=>r.entry.dottedKey&&r.entry.dottedKey!==r.entry.field?`${r.entry.field} ${r.entry.dottedKey}`:r.entry.field,
         getAliases:r=>Array.isArray(r.entry.aliases)?r.entry.aliases:[],
         getGroup:r=>`${r.entry.groupTitle||''} ${r.entry.sectionTitle||''}`.trim(),
         getBreadcrumb:r=>r.breadcrumb||'',
@@ -8585,6 +8748,10 @@ function expandAncestorDetails(node){
         window.CompanionReplyPage?.openCollapsibleGroup?.(groupId);
       }
     }
+    const collapsibleId=details.dataset?.collapsibleId||details.getAttribute?.('data-collapsible-id')||'';
+    if(collapsibleId){
+      window.CompanionCollapsibleState?.setOpen?.(collapsibleId,true);
+    }
     if(!details.open)details.open=true;
     if(!wasOpen&&details.open)expanded=true;
   };
@@ -8900,6 +9067,27 @@ function showSimplePrivateSearchBanner(tab){
 }
 function clearSimplePrivateSearchBanner(){
   document.querySelector?.('[data-search-simple-private-banner]')?.remove?.();
+  document.querySelector?.('[data-search-rail-hidden-banner]')?.remove?.();
+}
+function showRailHiddenSearchBanner(tab){
+  if(!tab||!Array.isArray(railHidden)||!railHidden.includes(tab)||isCollapsedBySimplePrivate(tab))return false;
+  const host=$('#shellPanel');
+  if(!host||typeof document==='undefined'||typeof host.querySelector!=='function')return false;
+  host.querySelector('[data-search-rail-hidden-banner]')?.remove?.();
+  const label=SEARCH_PAGE_LABELS[tab]||(typeof manageTabs!=='undefined'&&manageTabs.find(([t])=>t===tab)?.[2])||tab;
+  const markup=`<aside class="search-simple-private-banner" data-search-rail-hidden-banner role="status" aria-live="polite">
+    <div class="search-simple-private-copy"><strong>此页面已在左栏隐藏</strong><span>已通过搜索直接打开「${escapeHTML(label)}」，可正常修改设置或前往「外观与设置 → 左栏导航」恢复显示。</span></div>
+    <div class="search-simple-private-actions">
+      <button type="button" class="button small" data-go="manage" data-manage="appearance">管理左栏显示</button>
+      <button type="button" class="icon-button" data-search-dismiss-banner aria-label="关闭提示">${I('x')}</button>
+    </div>
+  </aside>`;
+  const body=host.querySelector(':scope > .shell-panel-body')||host.querySelector('.shell-panel-body')||host.querySelector('.role-context')||host.querySelector('.shell-panel-head');
+  if(body&&body.classList?.contains?.('shell-panel-body'))body.insertAdjacentHTML('afterbegin',markup);
+  else if(body)body.insertAdjacentHTML('afterend',markup);
+  else host.insertAdjacentHTML('afterbegin',markup);
+  icons(host.querySelector('[data-search-rail-hidden-banner]')||host);
+  return true;
 }
 function lookupFieldDependency(fieldName,preferredGroup=''){
   if(!fieldName)return null;
@@ -9138,8 +9326,8 @@ function focusTokenTaskElement(element,{highlight=false,scopeHost=null,fieldName
   }
   return true;
 }
-const SEARCH_EXTENDED_FIELD_SELECTOR='[data-self-relationship-field],[data-self-contact-field],[data-self-affect-field],[data-soul-slider],[data-native-field],[data-perception-field],[data-field],[data-state-field],[data-guard-field],[data-balance-field],[data-hw-perception-field],[data-output-native-field],[data-output-scene-field],[data-native-wake-field],[data-qw-field],[data-qw-aw-field],[data-tuning-field],[data-model-field],[data-tts-field],[data-img-config-field],[data-laya-field],[data-laya-decision],[data-calendar-field],[data-profile-field]';
-const SEARCH_EXTENDED_FIELD_DATA_KEYS=['selfRelationshipField','selfContactField','selfAffectField','soulSlider','nativeField','perceptionField','field','stateField','guardField','balanceField','hwPerceptionField','outputNativeField','outputSceneField','nativeWakeField','qwField','qwAwField','tuningField','modelField','ttsField','imgConfigField','layaField','layaDecision','calendarField','profileField'];
+const SEARCH_EXTENDED_FIELD_SELECTOR='[data-search-key],[data-global-default-field],[data-im-retention-field],[data-access],[data-self-relationship-field],[data-self-contact-field],[data-self-affect-field],[data-soul-slider],[data-native-field],[data-perception-field],[data-field],[data-state-field],[data-guard-field],[data-balance-field],[data-hw-perception-field],[data-output-native-field],[data-output-scene-field],[data-native-wake-field],[data-qw-field],[data-qw-aw-field],[data-tuning-field],[data-model-field],[data-tts-field],[data-img-config-field],[data-laya-field],[data-laya-decision],[data-calendar-field],[data-profile-field]';
+const SEARCH_EXTENDED_FIELD_DATA_KEYS=['searchKey','globalDefaultField','imRetentionField','access','selfRelationshipField','selfContactField','selfAffectField','soulSlider','nativeField','perceptionField','field','stateField','guardField','balanceField','hwPerceptionField','outputNativeField','outputSceneField','nativeWakeField','qwField','qwAwField','tuningField','modelField','ttsField','imgConfigField','layaField','layaDecision','calendarField','profileField'];
 function matchSearchField(host,fieldName,fieldAttr=''){
   if(!host||!fieldName)return null;
   const safe=globalThis.CSS?.escape?.(fieldName)||String(fieldName).replace(/["\\]/g,'\\$&');
@@ -9277,14 +9465,21 @@ function waitAndFocusTarget(spec,jump,attempt=0){
         const matchedTargetField=spec.targetField&&(
           directNode.dataset?.balanceField===spec.targetField
           ||directNode.dataset?.imgConfigField===spec.targetField
+          ||directNode.dataset?.globalDefaultField===spec.targetField
+          ||directNode.dataset?.outputNativeField===spec.targetField
+          ||directNode.dataset?.imRetentionField===spec.targetField
+          ||directNode.dataset?.searchKey===spec.targetField
           ||directNode.dataset?.wbField===spec.targetField
           ||directNode.dataset?.field===spec.targetField
           ||directNode.getAttribute?.('data-img-config-field')===spec.targetField
           ||directNode.getAttribute?.('data-balance-field')===spec.targetField
+          ||directNode.getAttribute?.('data-global-default-field')===spec.targetField
+          ||directNode.getAttribute?.('data-output-native-field')===spec.targetField
+          ||directNode.getAttribute?.('data-search-key')===spec.targetField
         );
         if(spec.conditionalParentHint&&spec.targetField&&!matchedTargetField){
           toast(spec.conditionalParentHint);
-        }else if(spec.hostConfigHint){
+        }else if(spec.hostConfigHint&&!(spec.hostConfigHintOnlyWhenMissing&&matchedTargetField)){
           toast(spec.hostConfigHint);
         }
       }
@@ -9349,6 +9544,7 @@ async function openSearchPage(data){
   requestAnimationFrame(()=>{
     if(jump!==tokenTaskSettingsJump)return;
     if(penetration.collapsedBySimplePrivate)showSimplePrivateSearchBanner(tab);
+    else showRailHiddenSearchBanner(tab);
     if(opts.modelsTab)window.CompanionModelsPage?.selectTab?.(opts.modelsTab,{notify:false});
     if(opts.modelsSub)window.CompanionModelsPage?.selectSub?.(opts.modelsSub,opts.modelsPolMode?{mode:opts.modelsPolMode}:undefined);
     if(opts.outputTab)activateOutputTab(opts.outputTab,{focus:true,scroll:true});
@@ -9402,6 +9598,7 @@ async function openSearchSetting(result){
       if(allowed===false)return false;
       requestAnimationFrame(()=>{
         if(penetration.collapsedBySimplePrivate)showSimplePrivateSearchBanner('mobile');
+        else showRailHiddenSearchBanner('mobile');
         window.CompanionNativeExtensionPanel?.focusField?.(extId,extField,{onlyGroup:extId==='reality'?'mobile':''});
       });
       return true;
@@ -9441,6 +9638,7 @@ async function openSearchSetting(result){
   requestAnimationFrame(()=>{
     if(jump!==tokenTaskSettingsJump)return;
     if(penetration.collapsedBySimplePrivate)showSimplePrivateSearchBanner(location.tab);
+    else showRailHiddenSearchBanner(location.tab);
     /* 嵌入工作区 iframe（如账号与会话中的陪伴通用模型 / 备用模型）：发消息滚动高亮。 */
     if(location.workspaceFocus){
       product?.focusWorkspace?.(location.workspaceFocus.workspace,location.workspaceFocus.selector,{highlight:true});
@@ -9663,33 +9861,35 @@ function openTokenTaskSettings(kind){
 let searchCatalogPromise=null;
 function ensureSearchCatalog(){
   const existing=window.CompanionSearchRegistry?.getCatalog?.();
-  if(existing)return Promise.resolve(existing);
+  const source=window.CompanionSearchRegistry?.getCatalogSource?.()||(existing?'live':'none');
+  if(existing&&source==='live')return Promise.resolve(existing);
   if(searchCatalogPromise)return searchCatalogPromise;
   if(!window.CompanionProduct?.hosted?.()||typeof window.CompanionProduct?.request!=='function'){
-    return Promise.resolve(null);
+    return Promise.resolve(existing||null);
   }
   searchCatalogPromise=window.CompanionProduct.request('GET','search/catalog')
     .then(data=>{
       if(data&&typeof data==='object'){
-        window.CompanionSearchRegistry?.setCatalog?.(data);
+        window.CompanionSearchRegistry?.setCatalog?.(data,'live');
         invalidateSearchCache();
       }
-      return data||null;
+      return data||existing||null;
     })
-    .catch(()=>null)
+    .catch(()=>existing||null)
     .finally(()=>{
       searchCatalogPromise=null;
       if($('#searchDialog')?.open)renderSearch();
     });
-  if($('#searchDialog')?.open){
+  if($('#searchDialog')?.open&&!existing){
     const syncEl=$('[data-search-catalog-sync]');
     if(syncEl)syncEl.hidden=false;
   }
   return searchCatalogPromise;
 }
 function warmSearchCatalogWhenIdle(){
-  if(litePerformanceMode||document.hidden)return;
-  if(window.CompanionSearchRegistry?.getCatalog?.()||searchCatalogPromise)return;
+  if(document.hidden||!product?.hosted?.()||typeof product.request!=='function')return;
+  const source=window.CompanionSearchRegistry?.getCatalogSource?.();
+  if(source==='live'||searchCatalogPromise)return;
   const run=()=>{
     if(!document.hidden)void ensureSearchCatalog();
   };
@@ -10529,7 +10729,9 @@ window.addEventListener('companion:state-route',()=>{if(route==='life'&&lifeTab=
    把它重新唤醒，等于白付一场渲染。 */
 document.addEventListener('visibilitychange',()=>{
   const away=Boolean(window.CompanionShell?.section);
-  voxelController?.setActive?.(!document.hidden&&!away);
+  voxelController?.setActive?.(!document.hidden&&!away&&!window.CompanionRoomAnimation?.opened);
+  if(document.hidden)entranceHandle?.skip();
+  else if(!stageMounted&&!litePerformanceMode&&!arrangementDraft)mountStage();
   if(litePerformanceMode){
     renderHomeEnvironment();
     // A home panel opened or changed while hidden has no current sidebar to refresh yet.

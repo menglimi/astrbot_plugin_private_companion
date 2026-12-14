@@ -310,7 +310,18 @@ async def tracked_text_chat(owner, provider, *, task: str, timeout: float | None
     response = None
     error_type = ""
     try:
-        operation = provider.text_chat(**kwargs)
+        from astrbot_host.aux_llm import resolve_aux_text_chat_max_tokens
+
+        call_kwargs = dict(kwargs)
+        if "max_tokens" in call_kwargs:
+            effective_tokens = resolve_aux_text_chat_max_tokens(
+                provider,
+                call_kwargs.pop("max_tokens"),
+                model_name=str(call_kwargs.get("model") or ""),
+            )
+            if effective_tokens is not None:
+                call_kwargs["max_tokens"] = effective_tokens
+        operation = provider.text_chat(**call_kwargs)
         response = await operation if timeout is None else await asyncio.wait_for(operation, timeout=timeout)
         return response
     except asyncio.CancelledError:

@@ -2109,7 +2109,7 @@ class PricingSettingsStore:
         with _SETTINGS_LOCK:
             return self._read()
 
-    def read_safe(self) -> dict[str, Any]:
+    def read_safe(self, *, copy: bool = True) -> dict[str, Any]:
         """Read with stat caching; degrade to defaults on corrupted file without crashing chats."""
         with _SETTINGS_LOCK:
             try:
@@ -2120,14 +2120,14 @@ class PricingSettingsStore:
                 return default_pricing_settings()
             sig = (st.st_mtime_ns, st.st_size, st.st_ino)
             if self._cache_value is not None and self._cache_stat == sig:
-                return deepcopy(self._cache_value)
+                return deepcopy(self._cache_value) if copy else self._cache_value
             try:
                 value = self._read()
             except PricingSettingsError:
                 return default_pricing_settings()
             self._cache_stat = sig
-            self._cache_value = deepcopy(value)
-            return value
+            self._cache_value = value
+            return deepcopy(value) if copy else value
 
     def update(self, revision: object, changes: object) -> dict[str, Any]:
         with _SETTINGS_LOCK:
@@ -2587,8 +2587,8 @@ def tariff_resolver_for(runtime_root: Path):
         timestamp: object = None,
         cluster_id: str | None = None,
     ) -> UsageTariff:
-        settings = settings_store.read_safe()
-        catalog = catalog_store.read_safe()
+        settings = settings_store.read_safe(copy=False)
+        catalog = catalog_store.read_safe(copy=False)
         resolved = resolve_tariff(
             provider_id,
             model,

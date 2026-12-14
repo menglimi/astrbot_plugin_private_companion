@@ -340,6 +340,50 @@ class ReplyConfigurationGroupDebounceLayerTests(unittest.TestCase):
             finally:
                 runtime.close()
 
+    def test_off_preset_persists_disabled_switch_and_explicit_restore_is_lossless(self):
+        fields = configuration_fields(SegmentationPolicy(), False, 0)
+        role = SubjectRef("inst-gd", SubjectKind.BOT, "role-1")
+        group = ConfigTarget(
+            "inst-gd", ConfigLayer.WINDOW, role,
+            ScopeRef("inst-gd", "qq", ScopeKind.GROUP, "10003", "bot-1", "acc-1", "10003", "10003"),
+            bot_id="bot-1",
+        )
+        concrete = tuple(key for key in DEFAULTS if key != "group_debounce_preset")
+        with TemporaryDirectory(prefix="companion-gd-off-") as tmp:
+            runtime = StorageRuntime.open(data_root=Path(tmp), installation_id="inst-gd")
+            try:
+                owner = ReplyConfigurationOwner(runtime)
+                snap = owner.read(group, fields)
+                # "off" now writes the disabled switch instead of leaving enabled=True behind.
+                owner.write(group, fields, changes={GROUP + ".group_debounce_preset": "off"},
+                            reset=(), expected_revision=snap.revision, observed_at=NOW)
+                snap = owner.read(group, fields)
+                self.assertEqual(snap.fields[GROUP + ".group_debounce_preset"].value, "off")
+                self.assertIs(snap.fields[GROUP + ".group_debounce_enabled"].value, False)
+
+                # A user's hand-tuned timings survive a preset round trip when the undo
+                # restores every concrete key alongside the preset label.
+                owner.write(group, fields, changes={GROUP + ".group_debounce_preset": "standard",
+                                                    GROUP + ".group_debounce_min_ms": 1200,
+                                                    GROUP + ".group_debounce_max_ms": 2400},
+                            reset=(), expected_revision=snap.revision, observed_at=NOW)
+                custom = owner.read(group, fields)
+                self.assertEqual(custom.fields[GROUP + ".group_debounce_preset"].value, "custom")
+                before = {key: custom.fields[GROUP + "." + key].value for key in concrete}
+                owner.write(group, fields, changes={GROUP + ".group_debounce_preset": "smart_natural"},
+                            reset=(), expected_revision=custom.revision, observed_at=NOW)
+                upgraded = owner.read(group, fields)
+                self.assertEqual(upgraded.fields[GROUP + ".group_debounce_min_ms"].value, 2000)
+                owner.write(group, fields,
+                            changes={GROUP + ".group_debounce_preset": "custom",
+                                     **{GROUP + "." + key: value for key, value in before.items()}},
+                            reset=(), expected_revision=upgraded.revision, observed_at=NOW)
+                restored = owner.read(group, fields)
+                self.assertEqual({key: restored.fields[GROUP + "." + key].value for key in concrete}, before)
+                self.assertEqual(restored.fields[GROUP + ".group_debounce_preset"].value, "custom")
+            finally:
+                runtime.close()
+
 
 class GroupDebounceMultiGroupIsolationTests(unittest.IsolatedAsyncioTestCase):
     async def test_group_a_speaker_burst_and_group_b_off_isolated_in_single_instance(self):

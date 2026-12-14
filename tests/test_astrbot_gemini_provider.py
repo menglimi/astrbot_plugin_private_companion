@@ -127,7 +127,9 @@ class GeminiTextProviderTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(tools)
         self.assertEqual(retries, 1)
         self.assertEqual(payload["model"], "gemini-3.8-flash")
-        self.assertEqual(payload["max_tokens"], 256)
+        # Thinking-capable Gemini 3.x probes follow provider.maximum_output_tokens (1024)
+        # under default reasoning_policy="inherit" to prevent hidden-thought truncation.
+        self.assertEqual(payload["max_tokens"], 1024)
         self.assertEqual(payload["messages"], [{"role": "user", "content": "Reply OK."}])
 
     async def test_token_usage_is_rated_like_openai_usage(self):

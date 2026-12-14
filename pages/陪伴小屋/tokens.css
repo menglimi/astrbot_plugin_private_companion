@@ -488,8 +488,8 @@
    所以这里要显式写出复合情况，否则「放大辅助文字」一开，字号设置就失效。 */
 :root[data-type-scale] body{font-size:calc(14px * var(--font-scale))}
 :root[data-type-scale] body.large-text{font-size:calc(16px * var(--font-scale))}
-:root[data-motion] *,:root[data-motion] *::before,:root[data-motion] *::after{
-  transition-duration:var(--dur)!important;
+:root[data-motion="off"] *,:root[data-motion="off"] *::before,:root[data-motion="off"] *::after{
+  transition-duration:0s!important;
 }
 :root[data-motion="low"] *,:root[data-motion="low"] *::before,:root[data-motion="low"] *::after,
 :root[data-motion="off"] *,:root[data-motion="off"] *::before,:root[data-motion="off"] *::after{

@@ -49,10 +49,13 @@ class GroupBehaviorTests(GroupFixture, unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(tool)
         return json.loads(await tool.call(wrapper, **arguments))
 
-    async def seed(self):
+    async def seed(self, *, mention=True):
         await self.controller.observe_group_early(self.event("human-one", "忙完啦，摸摸大家", sender="201"))
         self.clock.advance(timedelta(seconds=1))
-        event = self.event("human-two", "摸摸，今天大家都辛苦啦", mention=True)
+        text = "摸摸，今天大家都辛苦啦"
+        if not mention:
+            text += "。这个问题有人知道怎么处理吗？"
+        event = self.event("human-two", text, mention=mention)
         prepared = await self.core_turn(event)
         frame = self.behavior.frame(prepared["context"], prepared["native_input"])
         arguments = {"label": "互相安慰", "situation": "熟人忙完或感到累时，且当前气氛适合接话",
@@ -71,7 +74,7 @@ class GroupBehaviorTests(GroupFixture, unittest.IsolatedAsyncioTestCase):
         return event, prepared, frame, habit, result["payload"]["attempt_id"]
 
     async def test_learning_can_end_in_silent_listening_without_model_budget_or_send(self):
-        event, prepared, _, _, _ = await self.seed()
+        event, prepared, _, _, _ = await self.seed(mention=False)
         result = await self.choose(event, "skip")
         self.assertEqual(result["state"], "succeeded", result)
         await self.core_send(event, "不会发送的占位文字")
@@ -81,8 +84,20 @@ class GroupBehaviorTests(GroupFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(document["attempts"], [])
         self.assert_no_v2_generation()
 
+    async def test_lean_turn_exposes_the_evidence_used_by_silent_learning(self):
+        await self.configure(group_tool_profile="lean")
+        event, prepared, _, arguments, habit_id = await self.seed(mention=False)
+        self.assertEqual(prepared["group_tool_profile"], "lean")
+        materials = "\n".join(getattr(part, "text", "") for part in event.core_request.extra_user_content_parts)
+        self.assertIn(native_tool_name(LEARN), materials)
+        self.assertIn("忙完啦，摸摸大家", materials)
+        for handle in arguments["evidence_handles"]:
+            self.assertIn(handle, materials)
+        self.assertEqual(self.behavior.store.read(prepared["context"])["habits"][0]["habit_id"], habit_id)
+        self.assertEqual(event.sent, [])
+
     async def test_learning_metadata_can_share_a_batch_with_skip(self):
-        event, _, _, arguments, _ = await self.seed()
+        event, _, _, arguments, _ = await self.seed(mention=False)
         note = ToolCall(id="quiet-note", function=ToolCall.FunctionBody(
             name=native_tool_name(LEARN), arguments=json.dumps(arguments, ensure_ascii=False)))
         decision = await self.choose(event, "skip", extra_calls=(note,))

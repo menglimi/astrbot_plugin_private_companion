@@ -293,6 +293,8 @@ class RoleLifeRuntime:
         return None
 
     def dream_already_handled(self, activity) -> bool:
+        if not self.settings.get("dream_enabled", True):
+            return True
         if activity.sleep is not None and activity.sleep.kind == "nap":
             return True
         if self._existing_dream_receipt(activity) is not None:
@@ -665,6 +667,33 @@ class RoleLifeRuntime:
         horizon = activity.work.due_at + _OVERSLEEP_ALARM_HORIZON + timedelta(seconds=1)
         return self.calendar_wake_alarm(context, activity.started_at, horizon) is None
 
+    def _reconcile_wake_schedule(self, context, completed_activities, at: datetime) -> None:
+        from companion_v2.agenda.wake_reconciliation import reconcile_schedule_after_wake
+
+        if not completed_activities:
+            return
+        activities = (
+            completed_activities
+            if isinstance(completed_activities, (list, tuple))
+            else (completed_activities,)
+        )
+        for activity in activities:
+            work = getattr(activity, "work", None)
+            if getattr(work, "kind", None) != "sleep":
+                continue
+            started_at = getattr(activity, "started_at", None)
+            if started_at is None:
+                continue
+            try:
+                reconcile_schedule_after_wake(
+                    self.app,
+                    context,
+                    sleep_started_at=started_at,
+                    actual_wake_at=at,
+                )
+            except Exception:
+                continue
+
     def _schedule_wake_state_refresh(self, context, at: datetime | None = None) -> bool:
         sm = getattr(self.app, "state_maintenance", None)
         if sm is not None and hasattr(sm, "schedule_wake_refresh"):
@@ -940,6 +969,7 @@ class RoleLifeRuntime:
         now = self.app.now()
         saved = self.app.role_state.body_clock.finish(self.context, a, operation_id=operation_id,
             observed_at=now, checkpoint="已醒来，梦境由独立任务记录")
+        self._reconcile_wake_schedule(self.context, (saved,), now)
         self._schedule_wake_state_refresh(self.context, now)
         self.app.notify()
         emitter = getattr(self.app, "emit_extension_event", None) or getattr(self.runtime, "emit_extension_event", None)
@@ -1054,13 +1084,13 @@ class RoleLifeRuntime:
         self.results["derive"] = result
         return result
 
-    async def diary(self, *, local_date=None, retry_of=None, request_id=None):
+    async def diary(self, *, local_date=None, retry_of=None, request_id=None, regenerate=False):
         await self.preflight()
         zone = self.settings["timezone"]
         day = local_date or self.app.now().astimezone(ZoneInfo(zone)).date().isoformat()
         event = self.event("diary-" + day, "夜深安静下来了，想写下今天的私人日记。")
         result = await self.app.journal_triggers.daily(self.context, event, local_date=day, timezone=zone,
-            role_instruction=self.instruction, retry_of=retry_of, retry_id=request_id if retry_of else None)
+            regenerate=regenerate, role_instruction=self.instruction, retry_of=retry_of, retry_id=request_id if retry_of else None)
         if result.is_success and result.unwrap().state == "written":
             target = self.app.journal_triggers.target(self.context, JournalKind.DIARY, day, zone)
             await self.derive(target, event)
@@ -1068,7 +1098,10 @@ class RoleLifeRuntime:
 
     async def dream(self, activity, *, retry_of=None, request_id=None):
         await self.preflight()
-        if retry_of is None:
+        if not self.settings.get("dream_enabled", True):
+            return Outcome.success(JournalTriggerReceipt(None, "disabled"))
+        manual = request_id is not None
+        if not manual and retry_of is None:
             existing = await asyncio.to_thread(self._existing_dream_receipt, activity)
             if existing is not None:
                 return Outcome.success(existing)
@@ -1081,6 +1114,7 @@ class RoleLifeRuntime:
         )
         result = await self.app.journal_triggers.sleep_completed(self.context, event,
             started_at=activity.started_at, completed_at=activity.updated_at, timezone=zone,
+            activity_ref=VersionRef(activity.activity_id, activity.revision), regenerate=manual,
             role_instruction=self.instruction, retry_of=retry_of, retry_id=request_id if retry_of else None)
         if result.is_success and result.unwrap().state == "written":
             target = self.app.journal_triggers.target(self.context, JournalKind.DREAM,
@@ -1231,7 +1265,9 @@ class RoleLifeRuntime:
             self.authorize()
             now = self.app.now()
             resumed = self.app.role_state.body_clock.resume_due(self.context, observed_at=now)
-            if any(item.state is State.COMPLETED for item in resumed):
+            completed_resumed = tuple(item for item in resumed if item.state is State.COMPLETED)
+            if completed_resumed:
+                self._reconcile_wake_schedule(self.context, completed_resumed, now)
                 self._schedule_wake_state_refresh(self.context, now)
             self.sync_active_sleep_alarm(self.context, now)
             for sleeping in self.app.role_state.body_clock.active(self.context, "sleep"):
@@ -1390,6 +1426,7 @@ class RoleLifeRuntime:
                 allow_oversleep=lambda activity: self.should_allow_oversleep(self.context, activity, now),
             )
             if completed:
+                self._reconcile_wake_schedule(self.context, completed, now)
                 self._schedule_wake_state_refresh(self.context, now)
 
         await asyncio.to_thread(finish)

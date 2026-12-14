@@ -25,6 +25,10 @@ window.CompanionDecisionPage = (() => {
      同一个槽，后到的角色层上报就会把本群覆盖值打回角色层默认。 */
   let roleStatus = null;
   let windowStatus = null;
+  let groupMasterBusy = false;
+  let groupMasterNotice = "";
+  let groupMasterBad = false;
+  let groupMasterSnapshot = null;
   const reportedStatus = mount => mount === "window" ? windowStatus : roleStatus;
   const harassment = {endpoint: "", data: null, draft: null, loading: false, busy: false,
     notice: "", bad: false, missing: false, tab: "detect", manual: {scope: "", user: "", hours: 24},
@@ -72,13 +76,14 @@ window.CompanionDecisionPage = (() => {
     role: root?.querySelector?.("#groupParticipationConfigWorkspace")?.companionConfigEditor || null,
     window: root?.querySelector?.("#groupInterjectionConfigWorkspace")?.companionConfigEditor || null,
   });
-  const instanceState = editor => {
+  const instanceOf = editor => {
     const list = Array.isArray(editor?.state?.instances) ? editor.state.instances : [];
     for (const instance of list) {
-      if (instance?.state && typeof instance.state === "object") return instance.state;
+      if (instance?.state && typeof instance.state === "object") return instance;
     }
     return null;
   };
+  const instanceState = editor => instanceOf(editor)?.state || null;
   const instanceSettings = state => {
     const value = state?.draft || state?.base || state?.status?.settings;
     return value && typeof value === "object" ? value : null;
@@ -171,6 +176,167 @@ window.CompanionDecisionPage = (() => {
       : `基础 ${minS}–${maxS} 秒 · 高峰合并关闭`;
   };
 
+  const GROUP_MASTER_ROLE_KEYS = ["enable_group_topic_threads", "enable_group_social_context", "enable_group_repeat_follow"];
+  const GROUP_MASTER_WINDOW_KEYS = ["enable_group_interjection"];
+  function editableKeysFor(instance, keys) {
+    const fields = instance?.state?.container?.fields;
+    const defaultLayer = instance?.state?.container?.writeLayer || "";
+    if (!fields || typeof fields !== "object") return [];
+    return keys.filter(key => {
+      const item = fields[key];
+      if (!item) return false;
+      const layer = item.writeLayer || defaultLayer;
+      return !Array.isArray(item.editable) || !item.editable.length || item.editable.includes(layer);
+    });
+  }
+  function groupMasterSummary() {
+    const roleSrc = participationSource("role");
+    const winSrc = participationSource("window");
+    const editors = participationEditors();
+    const roleInst = instanceOf(editors.role);
+    const winInst = instanceOf(editors.window);
+    const g = participation();
+    const roleReady = roleSrc.phase === "ready";
+    const winReady = winSrc.phase === "ready";
+    const anyReady = roleReady || winReady;
+    const anyLoading = roleSrc.phase === "loading" || winSrc.phase === "loading";
+    const tracked = [];
+    if (roleReady) {
+      for (const key of GROUP_MASTER_ROLE_KEYS) tracked.push({ key, on: on(g, key) });
+    }
+    if (winReady || (roleReady && Object.hasOwn(g, "enable_group_interjection"))) {
+      tracked.push({ key: "enable_group_interjection", on: on(g, "enable_group_interjection") });
+    }
+    const activeCount = tracked.filter(item => item.on).length;
+    const canEdit = Boolean(
+      (roleReady && roleInst && editableKeysFor(roleInst, GROUP_MASTER_ROLE_KEYS).length)
+      || (winReady && winInst && editableKeysFor(winInst, GROUP_MASTER_WINDOW_KEYS).length)
+      || (roleReady && roleInst && editableKeysFor(roleInst, GROUP_MASTER_WINDOW_KEYS).length)
+    );
+    return {
+      ready: anyReady,
+      loading: !anyReady && anyLoading,
+      total: tracked.length,
+      activeCount,
+      masterOn: activeCount > 0,
+      canEdit,
+    };
+  }
+  function groupMasterCardMarkup() {
+    const info = groupMasterSummary();
+    const toneClass = !info.ready ? "" : info.masterOn ? " is-on" : " is-paused";
+    const badgeText = !info.ready
+      ? (info.loading ? "正在读取配置…" : "未读取到群聊参与配置")
+      : info.masterOn
+        ? `自主参与已开启 · ${info.activeCount} / ${info.total} 项`
+        : "自主参与已暂停 · 仅回应 @ 与点名";
+    const btnLabel = groupMasterBusy
+      ? "正在保存…"
+      : info.masterOn ? "一键暂停自主参与" : "一键开启自主参与";
+    const btnPrimary = !info.masterOn && info.ready ? " primary" : "";
+    const disabled = groupMasterBusy || !info.ready || !info.canEdit;
+    return `<section class="decision-group-master${toneClass}" data-decision-group-master-card aria-label="群聊自主参与总开关">
+      <div class="decision-group-master-copy">
+        <div class="decision-group-master-head">
+          <strong>群聊自主参与总开关</strong>
+          <span class="decision-group-master-pill${info.ready && info.masterOn ? " is-on" : ""}">${badgeText}</span>
+        </div>
+        <p>一键控制话题线、氛围参考、主动插话与复读跟读；关闭后仅暂停自主参与，群友 @ 或直接点名时仍正常回复。</p>
+        ${groupMasterNotice ? `<small class="decision-group-master-note${groupMasterBad ? " is-bad" : ""}" role="status">${guardEscape(groupMasterNotice)}</small>` : ""}
+      </div>
+      <div class="decision-group-master-actions">
+        <button type="button" class="button small${btnPrimary}" data-decision-group-master aria-pressed="${info.masterOn}" ${disabled ? "disabled" : ""}>${btnLabel}</button>
+      </div>
+    </section>`;
+  }
+  async function toggleGroupParticipationMaster() {
+    if (groupMasterBusy) return;
+    const summary = groupMasterSummary();
+    if (!summary.ready) return;
+    const editors = participationEditors();
+    const roleInst = instanceOf(editors.role);
+    const winInst = instanceOf(editors.window);
+    const turningOff = summary.masterOn;
+    const roleEditable = roleInst ? editableKeysFor(roleInst, GROUP_MASTER_ROLE_KEYS) : [];
+    const winEditable = winInst ? editableKeysFor(winInst, GROUP_MASTER_WINDOW_KEYS) : [];
+    const roleInterjectEditable = !winEditable.length && roleInst
+      ? editableKeysFor(roleInst, GROUP_MASTER_WINDOW_KEYS) : [];
+    const roleKeys = [...roleEditable, ...roleInterjectEditable];
+    const roleCurrent = roleInst?.state?.draft || roleInst?.state?.base || {};
+    const winCurrent = winInst?.state?.draft || winInst?.state?.base || {};
+    const roleChanges = {};
+    const winChanges = {};
+    if (turningOff) {
+      const snap = { role: [], window: [] };
+      for (const key of roleKeys) {
+        if (roleCurrent[key] === true) { snap.role.push(key); roleChanges[key] = false; }
+      }
+      for (const key of winEditable) {
+        if (winCurrent[key] === true) { snap.window.push(key); winChanges[key] = false; }
+      }
+      groupMasterSnapshot = (snap.role.length || snap.window.length) ? snap : null;
+    } else {
+      const snapRole = Array.isArray(groupMasterSnapshot?.role) && groupMasterSnapshot.role.length
+        ? groupMasterSnapshot.role : roleKeys;
+      const snapWin = Array.isArray(groupMasterSnapshot?.window) && groupMasterSnapshot.window.length
+        ? groupMasterSnapshot.window : winEditable;
+      for (const key of roleKeys) {
+        if (snapRole.includes(key) && roleCurrent[key] !== true) roleChanges[key] = true;
+      }
+      for (const key of winEditable) {
+        if (snapWin.includes(key) && winCurrent[key] !== true) winChanges[key] = true;
+      }
+    }
+    const jobs = [];
+    if (Object.keys(roleChanges).length && roleInst) jobs.push({ inst: roleInst, changes: roleChanges, label: "角色层群聊参与" });
+    if (Object.keys(winChanges).length && winInst) jobs.push({ inst: winInst, changes: winChanges, label: "本群主动插话" });
+    if (!jobs.length) {
+      groupMasterBad = false;
+      groupMasterNotice = turningOff ? "群聊自主参与已处于暂停状态。" : "群聊自主参与已处于开启状态。";
+      renderPanels(["group"]);
+      return;
+    }
+    groupMasterBusy = true;
+    groupMasterBad = false;
+    groupMasterNotice = turningOff ? "正在暂停群聊自主参与…" : "正在开启群聊自主参与…";
+    renderPanels(["group"]);
+    const failed = [];
+    try {
+      for (const job of jobs) {
+        if (typeof job.inst.stageFields === "function") {
+          const staged = job.inst.stageFields(job.changes);
+          if (!staged) {
+            failed.push(`${job.label}（请先核对冲突或未确认保存）`);
+            continue;
+          }
+        } else if (job.inst.state?.draft) {
+          Object.assign(job.inst.state.draft, job.changes);
+        }
+        if (typeof job.inst.save === "function") {
+          await job.inst.save();
+          if (job.inst.state?.bad || job.inst.state?.pending) {
+            failed.push(`${job.label}（${job.inst.state?.notice || "保存未完成"}）`);
+          }
+        }
+      }
+      if (failed.length) {
+        groupMasterBad = true;
+        groupMasterNotice = `部分设置未保存：${failed.join("；")}`;
+      } else {
+        if (!turningOff) groupMasterSnapshot = null;
+        groupMasterBad = false;
+        groupMasterNotice = turningOff
+          ? "已暂停群聊自主参与（被 @ 或直接点名时仍正常回应）。"
+          : "已开启群聊自主参与。";
+      }
+    } catch (error) {
+      groupMasterBad = true;
+      groupMasterNotice = `操作未完成：${guardErrorText(error)}`;
+    } finally {
+      groupMasterBusy = false;
+      renderPanels(["group"]);
+    }
+  }
   function overviewMarkup() {
     const s = setting();
     const g = participation();
@@ -309,7 +475,8 @@ window.CompanionDecisionPage = (() => {
       "enable_group_moments", "enable_group_moment_portrait"].filter(key => on(g, key)).length;
     /* 四张卡各自的来源（与配置分区声明一致）：话题线、氛围、复读来自角色层
        默认挂载点；主动插话整段挂在本群窗口挂载点（那里只上报 5 个插话键）。 */
-    return `<div class="decision-stats decision-stats-four">
+    return `${groupMasterCardMarkup()}
+    <div class="decision-stats decision-stats-four">
       ${card("群聊话题线", "role", flag(g, "enable_group_topic_threads"),
         on(g, "enable_group_topic_threads")
           ? `最多保留 ${shown(g.group_topic_thread_max)} 条 · 90 分钟无更新后失效` : "该能力未开启")}
@@ -419,6 +586,10 @@ window.CompanionDecisionPage = (() => {
       window.CompanionExperiencePresets?.syncHost?.(root);
       renderPanels();
     }})) return;
+    if (event.target?.closest?.("[data-decision-group-master]")) {
+      void toggleGroupParticipationMaster();
+      return;
+    }
     const retry = event.target?.closest?.("[data-participation-retry]");
     if (retry) {
       /* 只重读这一张卡的来源：读失败的那一处才需要重新发起，另一处不该被连带
@@ -919,6 +1090,10 @@ window.CompanionDecisionPage = (() => {
     replyStatus = null;
     roleStatus = null;
     windowStatus = null;
+    groupMasterBusy = false;
+    groupMasterNotice = "";
+    groupMasterBad = false;
+    groupMasterSnapshot = null;
   }
 
   return {mount, unmount, setView, currentView: () => activeView, updateReplyStatus, updateParticipationStatus, VALID_VIEWS};

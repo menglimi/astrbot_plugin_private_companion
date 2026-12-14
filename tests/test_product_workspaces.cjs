@@ -594,6 +594,18 @@ test("a missing role API reads the directory once and then says what to fix", as
   assert.equal(h.persona.messages.at(-1).code, "workspace_api_missing");
 });
 
+test("module requests preserve a missing AstrBot route through both bridge formats", async () => {
+  const path = "page/optional-modules/content";
+  const h = await harness(null, [], {getFailureEndpoint: path, getFailure: Error("未找到该路由")});
+  const missing = error => error.code === "route_not_found" && error.confirmed === true;
+  await assert.rejects(h.product.request("GET", path, {}, {bypassCache: true}), missing);
+  h.window.AstrBotPluginPage.apiGet = async () => ({status: "error", message: "未找到该路由", data: {}});
+  await assert.rejects(h.product.request("GET", path, {}, {bypassCache: true}), missing);
+  h.window.AstrBotPluginPage.apiGet = async () => ({});
+  const next = await h.product.request("GET", path, {}, {bypassCache: true});
+  assert.deepEqual(next, {});
+});
+
 test("server rejection envelopes stay confirmed through the product and workspace bridges", async () => {
   const direct = await harness(null, [], {summaryErrors: {"host/status": "core_access_required"}});
   await assert.rejects(direct.product.request("GET", "host/status"), error =>

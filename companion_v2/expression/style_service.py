@@ -1481,11 +1481,17 @@ class ExpressionStyleService:
                     "existing_rules": rules, "output_schema": learning.schema(limit)}
         if resolved_index:
             material["existing_pattern_index"] = resolved_index
-        return PromptRequest(BackgroundPromptTrigger(job["request_key"], context.actor.principal,
+        request = PromptRequest(BackgroundPromptTrigger(job["request_key"], context.actor.principal,
             context.scope, job["at"]), job["instruction"], SealedForegroundContext(
                 (PromptMaterial(OWNER, "role_expression_samples", encode_prompt(material)),), (), ()),
             learning_instruction(job["policy"].learning_mode, limit),
             context.role_binding, output_format="role_expression_learning")
+        from companion_v2.role_work.background_prefix import PrefixChannel, apply_background_zone_prefix
+        return apply_background_zone_prefix(
+            request,
+            channel=PrefixChannel.STATE_MAINTENANCE,
+            role_instruction=job["instruction"],
+        )
 
     def _request_fits(self, run, request):
         """Ask the gateway whether this request fits, without sending it.

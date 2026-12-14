@@ -2,21 +2,8 @@
    3D 部分由 entrance.js 通过体素控制器的公开接口驱动，
    这里只管启动幕、波纹光晕与 UI 浮现——纯 DOM，不碰 canvas。 */
 
-/* === 启动幕 ===
- *
- * 体素包 677 KB，是首屏唯一一个「到了才画得出小屋」的资源。在它解析完
- * 之前 app.js 的 mountStage() 不会执行，而首屏闸门（tokens.css 的
- * `data-room-ready`）把 body 设成 visibility:hidden——于是那段时间用户
- * 面对的是一整屏空白，然后所有东西一起冒出来。这正是用户报的
- * 「小屋加载过慢，UI 全部显示后小屋对应的卡片才生硬地补齐」。
- *
- * 这一层幕把它填掉：一个铺满视口的软底、一段只播一遍的角色动图和一行提示。
- * 减少动态效果时不加载动图，只留下静态光晕。它不假装是小屋（那样反而更像加载失败），
- * 只是让这段等待看起来是「正在打开」，而不是「页面坏了」。
- *
- * visibility:visible 是这里的关键：首屏闸门把 body 设成 hidden，
- * visibility 会继承，但子元素可以自己改回 visible——靠这一条，
- * 幕才能在闸门关闭期间照常显示。 */
+/* 启动幕在 body 隐藏期间独立可见。先用 CSS 搭建小屋，
+   加载较慢时再淡入一张角色动图。轻量和减少动效模式使用静态小屋。 */
 .room-boot{
   position:fixed;
   inset:0;
@@ -37,51 +24,107 @@
   visibility:hidden;
   pointer-events:none;
 }
-.room-boot-glow{
-  position:absolute;
-  inset:0;
-  margin:auto;
-  width:min(220px,90%);
-  aspect-ratio:1;
-  border-radius:50%;
-  background:radial-gradient(circle,var(--t-accent-quiet) 0%,transparent 70%);
-  animation:room-boot-breathe 1.9s ease-in-out infinite;
-}
 .room-boot-visual{
   position:relative;
   display:grid;
   place-items:center;
-  width:min(300px,68vw);
-  height:min(300px,38svh);
+  width:min(224px,65vw);
+  height:min(188px,38svh);
 }
 .room-boot-gif{
-  position:relative;
-  z-index:1;
+  position:absolute;
   width:100%;
   height:100%;
   object-fit:contain;
+  opacity:0;
+  transition:opacity .2s ease;
 }
-/* 只动 opacity 与 transform：等待期间不该有重排。 */
-@keyframes room-boot-breathe{
-  0%,100%{opacity:.35;transform:scale(.72)}
-  50%{opacity:.9;transform:scale(1)}
+.has-boot-image .room-boot-gif{opacity:1}
+.has-boot-image .room-boot-voxel{opacity:0}
+.room-boot-voxel{
+  position:relative;
+  width:160px;
+  height:136px;
+  transition:opacity .2s ease;
+  filter:drop-shadow(0 9px 7px rgb(27 57 45 / .13));
+}
+.room-boot-voxel span{
+  position:absolute;
+  animation:room-boot-build .42s cubic-bezier(.2,.8,.3,1) backwards;
+}
+.boot-island{
+  left:4px;top:49px;width:152px;height:86px;
+  background:linear-gradient(90deg,#ad794b 50%,#84593d 50%);
+  clip-path:polygon(50% 0,100% 42%,100% 58%,50% 100%,0 58%,0 42%);
+}
+.boot-island::before,.boot-house::after,.boot-tree::before,.boot-roof::before{
+  content:"";
+  position:absolute;
+}
+.boot-island::before{
+  inset:0 0 14px;
+  background:#8eba73;
+  clip-path:polygon(50% 0,100% 50%,50% 100%,0 50%);
+}
+.room-boot-voxel .boot-tree{
+  left:34px;top:50px;width:8px;height:36px;
+  background:#85563d;
+  animation-delay:80ms;
+}
+.boot-tree::before{
+  left:-12px;bottom:9px;width:32px;height:50px;
+  background:linear-gradient(90deg,#539863 50%,#2f6d50 50%);
+  clip-path:polygon(37% 0,63% 0,63% 20%,82% 20%,82% 45%,100% 45%,100% 90%,50% 100%,0 90%,0 45%,18% 45%,18% 20%,37% 20%);
+}
+.room-boot-voxel .boot-house{
+  left:51px;top:31px;width:78px;height:80px;
+  background:linear-gradient(90deg,#ffe4ad 52%,#c9956a 52%);
+  clip-path:polygon(26% 0,100% 23%,100% 77%,52% 100%,0 76%,0 24%);
+  animation-delay:150ms;
+}
+.boot-house::after{
+  left:45px;top:38px;width:14px;height:38px;
+  background:#734e3e;
+  transform:skewY(-26deg);
+}
+.room-boot-voxel .boot-roof{
+  left:43px;top:9px;width:94px;height:64px;
+  background:#215d57;
+  clip-path:polygon(0 59%,10% 59%,10% 44%,20% 44%,20% 31%,30% 31%,30% 23%,65% 0,65% 7%,75% 7%,75% 20%,85% 20%,85% 34%,95% 34%,95% 47%,100% 47%,100% 62%,56% 100%,56% 86%,45% 86%,45% 71%,35% 71%,35% 57%,26% 57%,26% 52%,18% 64%,18% 77%,0 70%);
+  animation-delay:240ms;
+}
+.boot-roof::before{
+  inset:0;
+  background:repeating-linear-gradient(150deg,#54a28d 0 9px,#407f73 9px 13px);
+  clip-path:polygon(27% 30%,65% 0,100% 44%,100% 52%,56% 91%);
+}
+.room-boot-voxel .boot-window{
+  left:64px;top:65px;width:8px;height:8px;
+  color:#ffce62;
+  background:currentColor;
+  box-shadow:10px 0 currentColor,0 10px currentColor,10px 10px currentColor,5px 5px 0 7px #936143;
+  transform:skewY(25deg);
+  animation:room-boot-light 1.55s .44s ease-in-out infinite alternate;
+}
+@keyframes room-boot-build{
+  from{opacity:0;transform:translateY(-12px)}
+  to{opacity:1;transform:translateY(0)}
+}
+@keyframes room-boot-light{
+  from{color:#f9ac4f}
+  to{color:#fffac1;filter:drop-shadow(0 0 6px #ffcb5d)}
 }
 .room-boot-text{
-  /* 这里原来写的是 `var(--fs-1,13px)` —— --fs-1 这个令牌不存在。
-     字号尺度重做时令牌改名成了语义档位（micro/tiny/body/…），
-     这一页没跟着改，于是它一直吃 fallback 的 13px：
-     表面上显示正常，实际上字号设置与密度两维对这一行完全无效。
-     等价替换为 --fs-body（13.5px，与 fallback 同一级），并去掉 fallback——
-     留着 fallback 会让将来再写错名字时继续静默生效，而不是当场暴露。 */
   font-size:var(--fs-body);
-  letter-spacing:.04em;
   color:var(--t-text-soft);
 }
-/* 减少动效：不呼吸，只留静态提示。 */
 @media (prefers-reduced-motion: reduce){
-  .room-boot-glow{animation:none;opacity:.7;transform:none}
+  .room-boot,.room-boot-visual *{animation:none!important;transition:none!important}
 }
-:root:is([data-motion="low"],[data-motion="off"]) .room-boot-glow{animation:none;opacity:.7;transform:none}
+:root:is([data-motion="low"],[data-motion="off"],[data-performance-mode="lite"]) .room-boot-voxel span{
+  animation:none;
+}
+:root[data-room-ready] .room-boot-voxel span{animation-play-state:paused}
 
 /* === 波纹 ===
    三层同心光环从容器中心摊开，错开 160ms 出发。
@@ -132,6 +175,7 @@
   bottom:0;
   width:var(--entrance-w,100vw);
   height:var(--entrance-h,100vh);
+  height:var(--entrance-h,100dvh);
   margin:0;
   border-radius:var(--entrance-radius,0px);
   transform-origin:bottom center;
@@ -147,13 +191,14 @@
 
 /* === UI 浮现 ===
  * 由实际拉远完成后的 entrance-reveal 启动，不按页面加载时间猜测。
- * 先留 90ms 的落定缓冲，导航轻移入，状态和内容面板依次上浮，
+ * 镜头落定后导航轻移入，状态和内容面板依次上浮，
  * 最后才出现小屋操作面；没有缩放字体或弹簧过冲。
  * 隐藏期间仍保留所有布局空间，落场不会改变小屋的目标矩形。
  */
 .is-entrance .rail,
 .is-entrance .shell-side,
 .is-entrance .shell-panel,
+.is-entrance .stage-region .home-environment,
 .is-entrance .stage-region .stage-role,
 .is-entrance .stage-region .stage-furniture-strip,
 .is-entrance .stage-region .stage-overlay,
@@ -164,20 +209,22 @@
 .is-entrance.entrance-reveal .rail,
 .is-entrance.entrance-reveal .shell-side,
 .is-entrance.entrance-reveal .shell-panel,
+.is-entrance.entrance-reveal .stage-region .home-environment,
 .is-entrance.entrance-reveal .stage-region .stage-role,
 .is-entrance.entrance-reveal .stage-region .stage-furniture-strip,
 .is-entrance.entrance-reveal .stage-region .stage-overlay,
 .is-entrance.entrance-reveal .stage-region .voxel-hint{
-  animation:entrance-ui var(--entrance-ui-duration,620ms) cubic-bezier(.22,1,.36,1) both;
-  animation-delay:calc(var(--entrance-ui-pause,90ms) + var(--entrance-delay,0ms));
+  animation:entrance-ui var(--entrance-ui-duration,380ms) cubic-bezier(.22,1,.36,1) both;
+  animation-delay:calc(var(--entrance-ui-pause,40ms) + var(--entrance-delay,0ms));
 }
 .is-entrance .rail{--entrance-delay:0ms;--entrance-from-x:-12px;--entrance-from-y:0px}
-.is-entrance .stage-region .stage-role{--entrance-delay:70ms;--entrance-from-y:6px}
-.is-entrance .shell-side{--entrance-delay:110ms;--entrance-from-x:12px;--entrance-from-y:4px}
-.is-entrance .shell-panel{--entrance-delay:170ms;--entrance-from-y:16px}
-.is-entrance .stage-region .stage-furniture-strip{--entrance-delay:210ms;--entrance-from-y:10px}
+.is-entrance .stage-region .stage-role{--entrance-delay:40ms;--entrance-from-y:6px}
+.is-entrance .stage-region .home-environment{--entrance-delay:70ms;--entrance-from-y:4px}
+.is-entrance .shell-side{--entrance-delay:70ms;--entrance-from-x:8px;--entrance-from-y:4px}
+.is-entrance .shell-panel{--entrance-delay:100ms;--entrance-from-y:10px}
+.is-entrance .stage-region .stage-furniture-strip{--entrance-delay:130ms;--entrance-from-y:6px}
 .is-entrance .stage-region .stage-overlay,
-.is-entrance .stage-region .voxel-hint{--entrance-delay:240ms;--entrance-from-y:4px}
+.is-entrance .stage-region .voxel-hint{--entrance-delay:150ms;--entrance-from-y:4px}
 @keyframes entrance-ui{
   from{opacity:0;transform:translate3d(var(--entrance-from-x,0px),var(--entrance-from-y,10px),0)}
   to{opacity:1;transform:translate3d(0,0,0)}
@@ -186,6 +233,7 @@
 .entrance-settled .rail,
 .entrance-settled .shell-side,
 .entrance-settled .shell-panel,
+.entrance-settled .stage-region .home-environment,
 .entrance-settled .stage-region .stage-role,
 .entrance-settled .stage-region .stage-furniture-strip,
 .entrance-settled .stage-region .stage-overlay,
@@ -202,7 +250,7 @@
   .is-entrance-pull .stage-region .room-stage{
     overflow:hidden;background:var(--t-surface-soft);border-color:var(--t-line);
   }
-  .is-entrance :is(.rail,.shell-side,.shell-panel,.stage-role,.stage-furniture-strip,.stage-overlay,.voxel-hint){
+  .is-entrance :is(.rail,.shell-side,.shell-panel,.home-environment,.stage-role,.stage-furniture-strip,.stage-overlay,.voxel-hint){
     animation:none;opacity:1;transform:none;
   }
   .is-entrance .stage-region .voxel-room{pointer-events:auto}
@@ -214,7 +262,7 @@
 :root:is([data-motion="low"],[data-motion="off"]) .is-entrance-pull .stage-region .room-stage{
   overflow:hidden;background:var(--t-surface-soft);border-color:var(--t-line);
 }
-:root:is([data-motion="low"],[data-motion="off"]) .is-entrance :is(.rail,.shell-side,.shell-panel,.stage-role,.stage-furniture-strip,.stage-overlay,.voxel-hint){
+:root:is([data-motion="low"],[data-motion="off"]) .is-entrance :is(.rail,.shell-side,.shell-panel,.home-environment,.stage-role,.stage-furniture-strip,.stage-overlay,.voxel-hint){
   animation:none;opacity:1;transform:none;
 }
 :root:is([data-motion="low"],[data-motion="off"]) .is-entrance .stage-region .voxel-room{pointer-events:auto}
