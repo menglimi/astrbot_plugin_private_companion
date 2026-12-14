@@ -46,8 +46,9 @@ export function createCourtyard(scene, lightBloom) {
     return tex;
   }
 
-  const textures = {
-    meadow: makeCanvasTexture(512, (ctx, S) => {
+  const textures = {};
+  const groundPainters = {
+    meadow: () => makeCanvasTexture(512, (ctx, S) => {
       const c = new THREE.Color(), a = new THREE.Color("#285d4d"), b = new THREE.Color("#83a854");
       for (let px = 0; px < S; px += 4) for (let pz = 0; pz < S; pz += 4) {
         const x = px / S * 54, z = pz / S * 54;
@@ -57,7 +58,7 @@ export function createCourtyard(scene, lightBloom) {
         ctx.fillRect(px, pz, 4, 4);
       }
     }, 6),
-    forest: makeCanvasTexture(512, (ctx, S) => {
+    forest: () => makeCanvasTexture(512, (ctx, S) => {
       const c = new THREE.Color(), a = new THREE.Color("#3b5239"), b = new THREE.Color("#677d50");
       for (let px = 0; px < S; px += 4) for (let pz = 0; pz < S; pz += 4) {
         const x = px / S * 64, z = pz / S * 64;
@@ -67,7 +68,7 @@ export function createCourtyard(scene, lightBloom) {
         ctx.fillRect(px, pz, 4, 4);
       }
     }, 3),
-    alpine: makeCanvasTexture(512, (ctx, S) => {
+    alpine: () => makeCanvasTexture(512, (ctx, S) => {
       const c = new THREE.Color(), a = new THREE.Color("#b4c4d0"), b = new THREE.Color("#e8eff4");
       for (let px = 0; px < S; px += 4) for (let pz = 0; pz < S; pz += 4) {
         const x = px / S * 30, z = pz / S * 30;
@@ -77,7 +78,7 @@ export function createCourtyard(scene, lightBloom) {
         ctx.fillRect(px, pz, 4, 4);
       }
     }, 2),
-    city: makeCanvasTexture(256, (ctx, S) => {
+    city: () => makeCanvasTexture(256, (ctx, S) => {
       const c = new THREE.Color(), a = new THREE.Color("#3b414a"), b = new THREE.Color("#525a66");
       for (let px = 0; px < S; px += 4) for (let pz = 0; pz < S; pz += 4) {
         const grid = (px % 32 === 0 || pz % 32 === 0) ? 0.18 : 0;
@@ -86,7 +87,7 @@ export function createCourtyard(scene, lightBloom) {
         ctx.fillRect(px, pz, 4, 4);
       }
     }, 6),
-    zen: makeCanvasTexture(512, (ctx, S) => {
+    zen: () => makeCanvasTexture(512, (ctx, S) => {
       const c = new THREE.Color(), a = new THREE.Color("#cfc9b7"), b = new THREE.Color("#e3decb");
       for (let px = 0; px < S; px += 2) for (let pz = 0; pz < S; pz += 4) {
         const rake = Math.sin((pz / S) * Math.PI * 36 + Math.sin((px / S) * Math.PI * 4) * 1.4) * 0.5 + 0.5;
@@ -95,7 +96,7 @@ export function createCourtyard(scene, lightBloom) {
         ctx.fillRect(px, pz, 2, 4);
       }
     }, 4),
-    snow: makeCanvasTexture(256, (ctx, S) => {
+    snow: () => makeCanvasTexture(256, (ctx, S) => {
       const c = new THREE.Color();
       for (let x = 0; x < S; x += 4) for (let z = 0; z < S; z += 4) {
         c.set("#d8e3e8").lerp(new THREE.Color("#f6f9f7"), 0.4 + noise(x, z) * 0.6);
@@ -106,7 +107,7 @@ export function createCourtyard(scene, lightBloom) {
   };
 
   const lawnGeometry = new THREE.PlaneGeometry(210, 210);
-  const lawnMaterial = new THREE.MeshStandardMaterial({ map: textures.meadow, roughness: 0.96 });
+  const lawnMaterial = new THREE.MeshStandardMaterial({ roughness: 0.96 });
   const lawn = new THREE.Mesh(lawnGeometry, lawnMaterial);
   lawn.rotation.x = -Math.PI / 2;
   lawn.position.y = groundY;
@@ -353,7 +354,7 @@ export function createCourtyard(scene, lightBloom) {
   // =========================================================================
   // 1. CLASSIC — 林间暖阳花园庭院 (Refined lush garden courtyard with arbor)
   // =========================================================================
-  {
+  function buildClassic() {
     const w = createWorldBuilder("classic");
     w.foundationBorder("#a09579", "#8a836d");
     const stoneTints = ["#d3b998", "#e5cda8", "#b3aaa0", "#d9c8ac"];
@@ -483,7 +484,7 @@ export function createCourtyard(scene, lightBloom) {
   // =========================================================================
   // 2. CABIN — 幽林秘境森林 (Deep Pine Forest, Woodland Brook, Moss & Lanterns)
   // =========================================================================
-  {
+  function buildCabin() {
     const w = createWorldBuilder("cabin");
     // Mossy log foundation rim
     w.foundationBorder("#73795e", "#5b624b");
@@ -584,7 +585,7 @@ export function createCourtyard(scene, lightBloom) {
   // =========================================================================
   // 3. COASTAL — 临海白屋岬角 (Cliffside Terrace, Turquoise Ocean, Lighthouse & Sailboats)
   // =========================================================================
-  {
+  function buildCoastal() {
     const w = createWorldBuilder("coastal");
     // Pale limestone coastal headland island under the white house
     for (let i = -19; i <= 19; i++) for (let j = -16; j <= 16; j++) {
@@ -721,7 +722,7 @@ export function createCourtyard(scene, lightBloom) {
   // =========================================================================
   // 4. FRENCH — 山巅云海观景台 (Alpine Summit Terrace, Snow Peaks, Sea of Clouds)
   // =========================================================================
-  {
+  function buildFrench() {
     const w = createWorldBuilder("french");
     // Stepped stone summit cliff plateau beneath the house
     for (let x = -8.2; x <= 9.2; x += 0.92) for (let z = -7.0; z <= 8.2; z += 0.92) {
@@ -846,7 +847,7 @@ export function createCourtyard(scene, lightBloom) {
   // =========================================================================
   // 6. WASHITSU — 竹林枯山水庭院 (Zen Raked Gravel, Bamboo Grove, Koi Pond & Red Bridge)
   // =========================================================================
-  {
+  function buildWashitsu() {
     const w = createWorldBuilder("washitsu");
     w.foundationBorder("#9c9884", "#8c8875");
     // Stepping stones from the entrance door
@@ -1046,7 +1047,11 @@ export function createCourtyard(scene, lightBloom) {
     return { x, z, phase: noise(i, 13), size: 0.72 + noise(i, 14) * 0.55 };
   });
 
-  let condition = "clear", light = "day", worldStyle = "classic", elapsed = 0, particleCount = 0;
+  const builders = {
+    classic: buildClassic, cabin: buildCabin, coastal: buildCoastal,
+    french: buildFrench, loft: buildLoft, washitsu: buildWashitsu,
+  };
+  let condition = "clear", light = "day", worldStyle = "", elapsed = 0, particleCount = 0;
 
   function poseParticles(time) {
     const snowing = condition === "snow", speed = snowing ? 0.072 : condition === "storm" ? 0.94 : 0.66;
@@ -1077,8 +1082,12 @@ export function createCourtyard(scene, lightBloom) {
 
     water.setWorld(worldStyle, activeTheme, light, condition, elapsed);
     lawn.visible = !isOcean;
-    lawnMaterial.map = snowing ? textures.snow : textures[activeTheme.textureKey] || null;
-    lawnMaterial.needsUpdate = true;
+    const textureKey = snowing ? "snow" : activeTheme.textureKey;
+    if (lawn.visible && groundPainters[textureKey]) {
+      textures[textureKey] ??= groundPainters[textureKey]();
+      if (!lawnMaterial.map) lawnMaterial.needsUpdate = true;
+      lawnMaterial.map = textures[textureKey];
+    }
     const baseLawnTint = snowing ? "#ffffff"
       : wet ? "#a2b9bc"
       : condition === "mist" ? "#d7e2db"
@@ -1116,26 +1125,19 @@ export function createCourtyard(scene, lightBloom) {
     poseParticles(elapsed);
   }
 
-  function setWorld(nextStyle) {
-    if (nextStyle === "loft" && !themeGroups.loft) buildLoft();
-    const resolved = Object.hasOwn(themeGroups, nextStyle) ? nextStyle : "classic";
-    if (resolved === worldStyle && themeGroups[resolved].group.visible) return;
-    worldStyle = resolved;
-    applyWorldVisuals();
-  }
-
-  function setWeather(nextCondition, nextLight) {
+  // Build just the selected landscape. Revisiting it reuses its batches and ground map.
+  function setEnvironment(style, nextCondition, nextLight) {
+    const next = Object.hasOwn(builders, style) ? style : "classic";
+    if (worldStyle === next && condition === nextCondition && light === nextLight) return;
+    if (!themeGroups[next]) builders[next]();
+    worldStyle = next;
     condition = nextCondition;
     light = nextLight;
     applyWorldVisuals();
   }
 
-  setWorld("classic");
-  setWeather("clear", "day");
-
   return {
-    setWorld,
-    setWeather,
+    setEnvironment,
     captureWater: water.capture,
     tick(time) {
       const activeTheme = themeGroups[worldStyle] || themeGroups.classic;

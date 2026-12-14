@@ -1,7 +1,5 @@
-@font-face{font-family:MiSans;src:url("assets/MiSans-Regular.woff2") format("woff2");font-weight:400;font-display:swap}
 /* 右侧滚动条槽位常驻：切页内容高度变化时不再引起整页抖动；统一粘性顶栏滚屏安全区 */
 html{scrollbar-gutter:stable;scroll-padding-top:var(--shell-scroll-pad-top,var(--sp-4));scroll-padding-bottom:calc(var(--sp-6) + var(--shell-safe-bottom,env(safe-area-inset-bottom,0px)))}
-@font-face{font-family:MiSans;src:url("assets/MiSans-Demibold.woff2") format("woff2");font-weight:600;font-display:swap}
 :root{font-family:MiSans,"Microsoft YaHei","PingFang SC",system-ui,sans-serif;font-size:var(--fs-lead);color:var(--ink);background:var(--bg);font-synthesis:none}
 /* 色板不在这里声明。这里曾有四套硬编码色板（mist/night/grove/coral）把 --bg/--ink/--accent
    这些旧变量名重新赋值，优先级高于 tokens.css，于是 tokens-bridge.css 里那条

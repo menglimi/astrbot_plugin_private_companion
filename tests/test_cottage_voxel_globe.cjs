@@ -544,7 +544,8 @@ test("interactive 3D globe hover card: hover-to-click works, pointerdown dismiss
   assert.match(HOME_3D_SRC, /hoverTitle\.addEventListener\("pointerleave", onHoverCardLeave\)/);
   assert.match(HOME_3D_SRC, /hoverTitle\.removeEventListener\("pointermove", onHoverCardMove\)/);
   assert.match(HOME_3D_SRC, /hoverTitle\.addEventListener\("click", onHoverCardClick\)/);
-  assert.match(HOME_3D_SRC, /dismissHoverCard\(\); renderDirty = true;/, "canvas pointerdown must dismiss hover card immediately");
+  const pointerDown = HOME_3D_SRC.slice(HOME_3D_SRC.indexOf("function pointerDown("), HOME_3D_SRC.indexOf("function pointerMove("));
+  assert.match(pointerDown, /dismissHoverCard\(\); draw\(\);/, "canvas pointerdown must dismiss the card and wake a paused view");
 
   // Behavioral simulation of the interactive hover card grace timer & action click state machine
   const timers = new Map();
@@ -645,7 +646,7 @@ test("43ee0c4b bed collision geometry proof, 0 shadowMap redraw during spin, and
 
   // Ensure globe spin block never marks shadowMap.needsUpdate
   const spinBlockStart = HOME_3D_SRC.indexOf("if (!editing && globeSpinners.size)");
-  const spinBlockEnd = HOME_3D_SRC.indexOf("draw(false); frameId = requestAnimationFrame(animate);", spinBlockStart);
+  const spinBlockEnd = HOME_3D_SRC.indexOf("paint();", spinBlockStart);
   assert.ok(spinBlockStart > 0 && spinBlockEnd > spinBlockStart);
   const spinBlock = HOME_3D_SRC.slice(spinBlockStart, spinBlockEnd);
   assert.ok(!spinBlock.includes("shadowMap.needsUpdate = true"), "globe spin loop must never trigger shadowMap redraw");

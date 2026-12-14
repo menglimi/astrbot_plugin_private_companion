@@ -942,6 +942,10 @@ def render_companion_scene(
     for g_title in _SCENE_GROUP_SECTION_TITLES:
         for content in sections_by_title.pop(g_title, ()):
             if isinstance(content, Mapping):
+                # Tool references must survive the short scene summary intact.
+                if g_title == "群聊参与参考" and content.get("behavior"):
+                    behavior = canonical_json(content["behavior"]).replace("<", r"\u003c")
+                    lines.append("[群聊互动习惯] behavior=" + behavior)
                 spk = content.get("speaker_id")
                 if spk:
                     group_bits.append(f"发言者 id={spk}")

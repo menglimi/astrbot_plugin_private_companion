@@ -166,6 +166,7 @@ window.PrivateCompanionHomeRoom3D = (() => {
     const scene = new THREE.Scene();
     const camera = new THREE.PerspectiveCamera(38, 1, .1, 110);
     const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: "high-performance" });
+    const gl = renderer.getContext();
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.65));
     renderer.shadowMap.enabled = true;
     renderer.shadowMap.type = THREE.PCFShadowMap;
@@ -238,8 +239,8 @@ window.PrivateCompanionHomeRoom3D = (() => {
     });
     const contactGeometry = new THREE.PlaneGeometry(1, 1);
     const constructionPlane = new THREE.Plane(new THREE.Vector3(0, -1, 0), -1.05);
+    const constructionPlanes = [constructionPlane];
     const originalClippingPlanes = renderer.clippingPlanes.slice();
-    const originalShadowEnabled = renderer.shadowMap.enabled;
     let constructionProgress = 1;
     const batches = new Map(), allMeshes = [], groups = {}, doors = [], styleGroups = {}, baseBodies = {}, houseGroups = {}, modelGroups = {};
     const matrix = new THREE.Matrix4(), quaternion = new THREE.Quaternion();
@@ -1431,6 +1432,8 @@ window.PrivateCompanionHomeRoom3D = (() => {
     grid.position.set(0, .04, .6); grid.scale.z = .85; grid.visible = false;
     grid.material.transparent = true; grid.material.opacity = .3; scene.add(grid);
     let disposed = false, active = false, frameId = 0, selected = "overview", hovered = "", renderDirty = true;
+    let previewPending = true, sizeDirty = true, pendingFrame = null;
+    let nextAmbientFrame = 0, controlsMoving = false, idleTimer = 0;
     let tourRunning = false, shotIndex = -1, tween = null, lastTime = 0, scripted = false;
     let width = 0, height = 0, wardrobeOpen = 0, entranceOpen = false, entranceAmount = 0;
     let editing = false, editId = "lounge", history = [], future = [], drag = null;
@@ -1536,8 +1539,8 @@ window.PrivateCompanionHomeRoom3D = (() => {
       bird: "窗沿落下一只小鸟，歪着脑袋看了看。",
       fireflies: "叶片间亮起几粒萤火，像藏起来的小星星。",
     };
-    let lightMode = "day", weatherCondition = "unknown", ambientMotion = true, ambientEvents = true;
-    let ambientElapsed = 0, ambientStep = 0, eventElapsed = 0, eventTimeLeft = 0, moment = "", previousMoment = "";
+    let lightMode = options.light || "day", weatherCondition = options.weather || "unknown", ambientMotion = true, ambientEvents = true;
+    let ambientElapsed = 0, eventElapsed = 0, eventTimeLeft = 0, moment = "", previousMoment = "";
     let nextMomentIn = 40 + Math.random() * 35;
     function ambientPaused() { return !active || editing || tourRunning; }
     function getAmbientState() {
@@ -1580,7 +1583,7 @@ window.PrivateCompanionHomeRoom3D = (() => {
         p.position.set(Math.sin(i * 2.4 + t * .3) * .65, (i % 3) * .24 + Math.sin(t * .6 + i) * .10, Math.cos(i * 2.4 + t * .3) * .6);
       });
     }
-    function updateAmbient(dt) {
+    function updateAmbient(dt, animateEffects = false) {
       const paused = ambientPaused();
       // Hide visits while editing/touring, keeping their remaining active time.
       for (const [id, g] of Object.entries(eventGroups)) {
@@ -1588,7 +1591,7 @@ window.PrivateCompanionHomeRoom3D = (() => {
         if (g.visible !== visible) { g.visible = visible; renderDirty = true; }
       }
       if (!active || editing) return;
-      const step = Math.min(dt, .1);
+      const step = Math.min(dt, reducedMotion ? .5 : .1);
       if (moment && !paused) {
         eventTimeLeft -= step;
         if (eventTimeLeft <= 0) endMoment();
@@ -1597,12 +1600,9 @@ window.PrivateCompanionHomeRoom3D = (() => {
         if (nextMomentIn <= 0) encounter(true);
       }
       if (!ambientMotion || reducedMotion) return;
-      ambientElapsed += step; ambientStep += step;
+      ambientElapsed += step;
       if (moment && !paused) eventElapsed += step;
-      // Ambient-only renders are limited to 24 fps. Camera/door motion keeps
-      // its existing cadence; no shadows are recalculated for these effects.
-      if (ambientStep < 1 / 24) return;
-      ambientStep = 0;
+      if (!animateEffects) return;
       if (courtyard.tick(ambientElapsed)) renderDirty = true;
       if (moment && !paused) { poseMoment(eventElapsed); renderDirty = true; }
     }
@@ -1653,7 +1653,6 @@ window.PrivateCompanionHomeRoom3D = (() => {
     function applyHouseStyle(value) {
       const next = resolveHouseStyle(value);
       container.dataset.houseStyle = next;
-      courtyard.setWorld(next);
       if (next === houseStyle) { setLight(lightMode, true); return; }
       if (next !== "classic" && !houseGroups[next]) makeHouseStyle(next);
       houseStyle = next;
@@ -1702,7 +1701,7 @@ window.PrivateCompanionHomeRoom3D = (() => {
         startProgress,
         onCommitted,
       };
-      renderDirty = true;
+      draw();
     }
     function updateThemeTransition(dt) {
       if (!themeTransition) return;
@@ -2025,11 +2024,12 @@ window.PrivateCompanionHomeRoom3D = (() => {
     }
     function setGlobeTelemetry(id, telemetry) {
       if (disposed || !id) return;
+      if (!telemetry && !globeTelemetryCache.get(id)) return;
       globeTelemetryCache.set(id, telemetry ? structuredClone(telemetry) : null);
       if (globeSpinners.has(id)) {
         rebuildGlobeOverlay(id, telemetry || null);
         updateGlobeDayNight(id);
-        draw(false);
+        draw();
       }
     }
     function removeRegisteredFurniture(id) {
@@ -2185,29 +2185,37 @@ window.PrivateCompanionHomeRoom3D = (() => {
     // At zero the first rendered frame is already a close view of the room centre;
     // at one it is exactly the regular overview, independent of furniture layout.
     let entranceProgress = null;
+    // The camera keeps moving after the last roof tile. Use that tail to bring in
+    // the shadow map and reflections together, without a second animation clock.
+    const entranceBuilt = .70;
     function setConstructionProgress(value) {
       if (disposed) return;
       const progress = THREE.MathUtils.clamp(Number(value) || 0, 0, 1);
-      if (progress >= 1) {
+      const slice = themeTransition ? progress : Math.min(1, progress / entranceBuilt);
+      if (slice >= 1) {
         renderer.clippingPlanes = originalClippingPlanes;
-        if (constructionProgress < 1) {
-          renderer.shadowMap.enabled = originalShadowEnabled;
+        if (!renderer.shadowMap.enabled) {
+          renderer.shadowMap.enabled = true;
           renderer.shadowMap.needsUpdate = true;
         }
       } else {
-        // Cover tall background scenery (lighthouse, mountain peaks, city skyline) during world transitions.
-        const maxSlice = themeTransition ? 18.5 : 5.05;
-        // Reveal the street below the terrace first, preserving the time
-        // allotted to the room itself during the entrance.
-        const city = houseStyle === "loft";
-        const floorStart = city ? .16 : 0;
-        constructionPlane.constant = progress < floorStart
-          ? THREE.MathUtils.lerp(streetLevel - .05, -1.05, progress / floorStart)
-          : THREE.MathUtils.lerp(-1.05, maxSlice, (progress - floorStart) / (1 - floorStart));
-        renderer.clippingPlanes = [constructionPlane];
+        // Open on the foundation. Leave the last stretch for tall trees and the skyline.
+        if (themeTransition) {
+          const floorStart = houseStyle === "loft" ? .16 : 0;
+          constructionPlane.constant = progress < floorStart
+            ? THREE.MathUtils.lerp(streetLevel - .05, -1.05, progress / floorStart)
+            : THREE.MathUtils.lerp(-1.05, 18.5, (progress - floorStart) / (1 - floorStart));
+        } else {
+          const roof = .78;
+          constructionPlane.constant = slice < roof
+            ? THREE.MathUtils.lerp(.06, 5.05, slice / roof)
+            : THREE.MathUtils.lerp(5.05, 18.5, (slice - roof) / (1 - roof));
+        }
+        renderer.clippingPlanes = constructionPlanes;
         if (renderer.shadowMap.enabled) renderer.shadowMap.enabled = false;
       }
       constructionProgress = progress;
+      updateBuildLighting();
       renderDirty = true;
     }
     function setEntranceProgress(value) {
@@ -2218,7 +2226,8 @@ window.PrivateCompanionHomeRoom3D = (() => {
       selected = "overview"; hovered = ""; tween = null;
       neutralizeControls(); scripted = true;
       const to = destination(overview());
-      camera.position.copy(to.t).lerp(to.p, .38 + .62 * progress);
+      const start = constructionProgress < 1 ? .66 : .38;
+      camera.position.copy(to.t).lerp(to.p, start + (1 - start) * progress);
       controls.target.copy(to.t); camera.fov = to.fov; camera.updateProjectionMatrix();
       draw();
     }
@@ -2390,11 +2399,33 @@ window.PrivateCompanionHomeRoom3D = (() => {
         hoverTitle.style.top = `${pos.top}px`;
       }
     }
-    function draw(force = true) {
-      // The initial layout and sky are applied before the first measured frame.
-      if (disposed || !width || !height) return;
-      const changed = !scripted && controls.enabled ? controls.update() : false;
-      if (!force && !changed && !renderDirty) return;
+    function requestFrame() {
+      if (disposed || !width || frameId || document.hidden || (!active && !previewPending)) return;
+      clearTimeout(idleTimer);
+      frameId = requestAnimationFrame(animate);
+    }
+    // Layout, furniture, weather and the entrance can all change in the same task.
+    function draw() {
+      renderDirty = true;
+      requestFrame();
+    }
+    function paint() {
+      controlsMoving = !scripted && controls.enabled && controls.update();
+      if (!controlsMoving && !renderDirty) return;
+      // Poll without blocking. Keep the latest camera and layout while the GPU
+      // finishes the previous frame instead of queueing obsolete views.
+      if (pendingFrame) {
+        if (gl.clientWaitSync(pendingFrame, 0, 0) === gl.TIMEOUT_EXPIRED) {
+          renderDirty = true;
+          return;
+        }
+        gl.deleteSync(pendingFrame);
+        pendingFrame = null;
+      }
+      if (sizeDirty) {
+        renderer.setSize(width, height, false);
+        sizeDirty = false;
+      }
       renderDirty = false;
       const highlightId = editing ? editId : hovered, highlight = groups[highlightId];
       selection.visible = Boolean(highlight?.visible) && !tourRunning && !tween && (editing || !down);
@@ -2408,13 +2439,44 @@ window.PrivateCompanionHomeRoom3D = (() => {
         scene.fog.near = Math.max(.1, distance + fogStart);
         scene.fog.far = scene.fog.near + fogDepth;
       }
-      courtyard.captureWater(renderer, camera);
-      if (lens) lens.render(scene, distance, editing, houseStyle);
-      else renderer.render(scene, camera);
+      try {
+        courtyard.captureWater(renderer, camera, sun.shadow.intensity);
+        if (lens) lens.render(scene, distance, editing, houseStyle);
+        else renderer.render(scene, camera);
+      } catch (error) {
+        console.warn("小屋绘制失败", error);
+        previewPending = false;
+        setActive(false);
+        options.onError?.("小屋绘制失败，请重试加载");
+        return;
+      }
+      pendingFrame = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+      // A thumbnail must show a finished room even when navigation skips the build.
+      previewPending = active && entranceProgress !== null;
       updateHoverTitle();
     }
     function animate(now) {
-      if (!active || disposed) return;
+      if (disposed || document.hidden || !active) {
+        frameId = 0;
+        if (!disposed && !document.hidden && previewPending) {
+          paint();
+          if (renderDirty) requestFrame();
+        }
+        return;
+      }
+      const moving = tween || themeTransition || down || controlsMoving || entranceProgress !== null
+        || Math.abs(entranceAmount - Number(entranceOpen)) > .001
+        || Math.abs(wardrobeOpen - Number(selected === "wardrobe")) > .001;
+      const ambientDue = now >= nextAmbientFrame - .5;
+      if (!moving && !renderDirty && !ambientDue) {
+        frameId = requestAnimationFrame(animate);
+        return;
+      }
+      // One clock for ambient draws and water, particles and light animation.
+      if (ambientDue) {
+        const interval = 1000 / 24;
+        nextAmbientFrame = (now - nextAmbientFrame >= interval ? now : nextAmbientFrame) + interval;
+      }
       // Camera timing follows elapsed active time even on a slower GPU. Time
       // spent on another page is excluded by setActive's lastTime reset.
       const dt = Math.max(0, (now - lastTime) / 1000); lastTime = now;
@@ -2442,7 +2504,7 @@ window.PrivateCompanionHomeRoom3D = (() => {
       entranceLeaf.rotation.y = entranceAmount === 0 ? 0 : -entranceAmount * Math.PI * .55;
       if (Math.abs(oldEntrance - entranceAmount) > .0001) { renderDirty = true; renderer.shadowMap.needsUpdate = true; }
       updateThemeTransition(dt);
-      updateAmbient(dt);
+      updateAmbient(dt, ambientDue);
       residentShadowTime += dt;
       if (resident.tick(dt, { paused: editing, reduced: reducedMotion, viewer: camera.position })) {
         renderDirty = true;
@@ -2480,24 +2542,45 @@ window.PrivateCompanionHomeRoom3D = (() => {
           if (animated) renderDirty = true;
         }
       }
-      draw(false); frameId = requestAnimationFrame(animate);
+      paint();
+      frameId = 0;
+      if (!active || disposed) return;
+      // Static views still check the resident and event timers. Input wakes the next frame immediately.
+      if ((reducedMotion || editing) && !moving && !controlsMoving && !renderDirty) idleTimer = setTimeout(requestFrame, 250);
+      else requestFrame();
     }
     function resize() {
-      if (disposed) return;
+      if (disposed || (!active && !previewPending)) return;
       // CSS transforms must not resize the drawing buffer or reset a camera flight.
       const w = Math.max(1, container.clientWidth), h = Math.max(1, container.clientHeight);
       if (w === width && h === height) return;
-      width = w; height = h; camera.aspect = width / height; camera.updateProjectionMatrix(); renderer.setSize(width, height, false);
+      width = w; height = h; sizeDirty = true;
+      camera.aspect = width / height; camera.updateProjectionMatrix();
       if (entranceProgress !== null) { setEntranceProgress(entranceProgress); return; }
       if (!tourRunning) { const to = destination(focusShot(selected)); camera.position.copy(to.p); controls.target.copy(to.t); camera.up.set(0, 1, 0); camera.fov = to.fov; camera.updateProjectionMatrix(); scripted = true; tween = null; }
       draw();
     }
     function setActive(next) {
       const value = Boolean(next) && !document.hidden;
-      if (disposed || value === active) return;
+      if (disposed) return;
+      if (value === active) {
+        if (!active && previewPending) requestFrame();
+        return;
+      }
       active = value;
-      if (active) { resize(); lastTime = performance.now(); frameId = requestAnimationFrame(animate); }
-      else { cancelDrag(); dismissHoverCard(); cancelAnimationFrame(frameId); frameId = 0; }
+      if (active) {
+        resize();
+        lastTime = performance.now();
+        nextAmbientFrame = 0;
+        draw();
+      } else {
+        cancelDrag();
+        dismissHoverCard();
+        clearTimeout(idleTimer);
+        cancelAnimationFrame(frameId);
+        frameId = 0;
+        if (previewPending) requestFrame();
+      }
       updateAmbient(0); options.onAtmosphereChange?.();
     }
     let fogStart = 0, fogDepth = 24;
@@ -2509,6 +2592,26 @@ window.PrivateCompanionHomeRoom3D = (() => {
       snow:   { hemi: 1.06, sun: .61, fog: .6,  tint: "#d3e6fa", mix: .47, lamp: .24 },
       mist:   { hemi: 1.05, sun: .4,  fog: .29, tint: "#c0d9db", mix: .55, lamp: .28 },
     };
+    let sunPower = 0, lampWarmth = 0;
+    function updateBuildLighting() {
+      const progress = themeTransition ? 1 : constructionProgress;
+      const shadows = THREE.MathUtils.smoothstep(progress, entranceBuilt, 1);
+      const lamps = THREE.MathUtils.smoothstep(progress, .24, .91);
+      // Keep the unshadowed floor from flashing white before the sun is occluded.
+      sun.shadow.intensity = shadows;
+      sun.intensity = sunPower * (.56 + .44 * shadows);
+      const warmth = lampWarmth * (.42 + .58 * lamps);
+      const power = warmth * WORLD_ATMOSPHERES[houseStyle].lampBoost;
+      bedsideLight.intensity = 8.6 * power;
+      deskLight.intensity = 6.4 * power;
+      readingLight.intensity = 8 * power;
+      porchLight.intensity = 8.45 * power;
+      shadeMaterial.emissiveIntensity = .23 + warmth * 2.65;
+      for (const halo of halos) {
+        halo.material.opacity = warmth * .88;
+        halo.visible = lampWarmth > .12;
+      }
+    }
     function setLight(mode, force = false) {
       const next = ["night", "dusk", "dawn"].includes(mode) ? mode : "day";
       if (!force && next === lightMode && scene.background) return;
@@ -2530,7 +2633,7 @@ window.PrivateCompanionHomeRoom3D = (() => {
       hemi.intensity = (night ? 1.32 : dusk ? 1.67 : dawn ? 1.82 : 2.04) * world.hemiScale * weather.hemi;
       hemi.color.set(world.hemiSky[next]).lerp(new THREE.Color(night ? "#7086e8" : "#cadbff"), night ? .83 : .42);
       hemi.groundColor.set(world.hemiGround[next]);
-      sun.intensity = (night ? 1.22 : dusk ? 5.3 : dawn ? 4.6 : 5.25) * world.sunScale * weather.sun;
+      sunPower = (night ? 1.22 : dusk ? 5.3 : dawn ? 4.6 : 5.25) * world.sunScale * weather.sun;
       sun.position.set(...(dawn ? [14, 10, -11] : dusk ? [-12, 8, -14] : night ? [12, 17, -9] : [-10, 16, -14]));
       sun.color.set(world.sunColor[next]).lerp(weatherTint, weather.mix);
       if (night) sun.color.set("#889aff");
@@ -2539,22 +2642,13 @@ window.PrivateCompanionHomeRoom3D = (() => {
       rim.intensity = (night ? .46 : .62) * weather.hemi;
       rim.color.set(world.rimTint);
 
-      const warmth = Math.max(weather.lamp, night ? 1 : dusk ? .76 : dawn ? .42 : .08);
-      const power = warmth * world.lampBoost;
-      bedsideLight.intensity = 8.6 * power;
-      deskLight.intensity = 6.4 * power;
-      readingLight.intensity = 8 * power;
-      porchLight.intensity = 8.45 * power;
-      shadeMaterial.emissiveIntensity = .23 + warmth * 2.65;
-      bulbMaterial.color.set(warmth > .35 ? "#fff2bb" : "#ffdb8b");
-      for (const halo of halos) {
-        halo.material.opacity = warmth * .88;
-        halo.visible = warmth > .12;
-      }
+      lampWarmth = Math.max(weather.lamp, night ? 1 : dusk ? .76 : dawn ? .42 : .08);
+      updateBuildLighting();
+      bulbMaterial.color.set(lampWarmth > .35 ? "#fff2bb" : "#ffdb8b");
       contactMaterial.opacity = lens ? .61 : .47;
       aoMaterialBack.opacity = aoMaterialSide.opacity = .92;
       glassMaterial.opacity = night ? .08 : .13;
-      courtyard.setWeather(weatherCondition, lightMode);
+      courtyard.setEnvironment(houseStyle, weatherCondition, lightMode);
       for (const gid of globeSpinners.keys()) updateGlobeDayNight(gid);
       container.dataset.weather = weatherCondition; container.dataset.light = lightMode;
       renderer.shadowMap.needsUpdate = true; draw();
@@ -2575,6 +2669,22 @@ window.PrivateCompanionHomeRoom3D = (() => {
       const plane = surface === "back-wall" ? new THREE.Plane(new THREE.Vector3(0, 0, 1), -root.position.z) : surface === "left-wall" ? new THREE.Plane(new THREE.Vector3(1, 0, 0), -root.position.x) : floorPlane;
       return raycaster.ray.intersectPlane(plane, new THREE.Vector3());
     }
+    function screenPointOnFloor(event) {
+      const rect = renderer.domElement.getBoundingClientRect();
+      pointer.set((event.clientX - rect.left) / rect.width * 2 - 1, -(event.clientY - rect.top) / rect.height * 2 + 1);
+      raycaster.setFromCamera(pointer, camera);
+      const point = raycaster.ray.intersectPlane(floorPlane, new THREE.Vector3());
+      return point ? { x: point.x, z: point.z } : null;
+    }
+    function startResidentPickup(press) {
+      if (down !== press || press.moved || !resident.canPickUp()) return;
+      press.residentHeld = resident.pickUp();
+      if (!press.residentHeld) return;
+      controls.enabled = false;
+      renderer.domElement.style.cursor = "grabbing";
+      if (!renderer.domElement.hasPointerCapture(press.id)) renderer.domElement.setPointerCapture(press.id);
+      draw();
+    }
     function pointerDown(event) {
       if (event.button !== 0) return;
       if (editing) {
@@ -2586,11 +2696,29 @@ window.PrivateCompanionHomeRoom3D = (() => {
           renderer.domElement.setPointerCapture(event.pointerId);
         }
       }
-      down = { x: event.clientX, y: event.clientY, id: event.pointerId, moved: false };
-      hovered = ""; dismissHoverCard(); renderDirty = true;
+      const pressedId = !editing ? hit(event) : "";
+      const press = down = {
+        x: event.clientX, y: event.clientY, id: event.pointerId, moved: false,
+        residentPress: pressedId === "resident" && resident.canPickUp(),
+        residentHeld: false, pickupTimer: null,
+      };
+      if (press.residentPress) {
+        renderer.domElement.style.cursor = "grab";
+        press.pickupTimer = setTimeout(() => startResidentPickup(press), 440);
+      }
+      hovered = ""; dismissHoverCard(); draw();
     }
     function pointerMove(event) {
-      if (down && Math.hypot(event.clientX - down.x, event.clientY - down.y) > 7) down.moved = true;
+      if (down && Math.hypot(event.clientX - down.x, event.clientY - down.y) > 7) {
+        down.moved = true;
+        if (!down.residentHeld && down.pickupTimer) { clearTimeout(down.pickupTimer); down.pickupTimer = null; }
+      }
+      if (down?.residentHeld && event.pointerId === down.id) {
+        const point = screenPointOnFloor(event);
+        if (point) resident.moveHeld(point);
+        draw();
+        return;
+      }
       if (drag && event.pointerId === drag.pointerId) {
         const point = placementPoint(event, drag.id);
         if (point && down?.moved) { point.add(drag.offset); putFurniture(drag.id, { ...getLayout().items[drag.id], x: Math.round(point.x * 4) / 4, y: Math.round(point.y * 4) / 4, z: Math.round(point.z * 4) / 4 }); emitEditor(); draw(); }
@@ -2600,7 +2728,7 @@ window.PrivateCompanionHomeRoom3D = (() => {
         const rect = renderer.domElement.getBoundingClientRect();
         hoverPosition.x = event.clientX - rect.left; hoverPosition.y = event.clientY - rect.top;
         const id = hit(event);
-        if (hovered !== id) renderDirty = true;
+        if (hovered !== id) draw();
         hovered = id; renderer.domElement.style.cursor = hovered ? "pointer" : "grab"; updateHoverTitle();
       }
     }
@@ -2609,6 +2737,19 @@ window.PrivateCompanionHomeRoom3D = (() => {
         const before = drag.before; drag = null; down = null; controls.enabled = true;
         if (renderer.domElement.hasPointerCapture(event.pointerId)) renderer.domElement.releasePointerCapture(event.pointerId);
         finishChange(before); draw(); return;
+      }
+      if (down?.residentPress && down.id === event.pointerId) {
+        const press = down;
+        if (press.pickupTimer) clearTimeout(press.pickupTimer);
+        down = null;
+        if (press.residentHeld) {
+          resident.putDown(camera.position);
+          setTimeout(() => { controls.enabled = !editing; draw(); }, 0);
+          draw();
+          return;
+        }
+        if (!press.moved && hit(event) === "resident") select("resident");
+        return;
       }
       if (down && down.id === event.pointerId && !down.moved) {
         const id = hit(event);
@@ -2623,8 +2764,20 @@ window.PrivateCompanionHomeRoom3D = (() => {
       }
       down = null;
     }
-    function cancelPointer(event) { if (drag && event.type === "pointerleave") return; cancelDrag(); hovered = ""; renderDirty = true; updateHoverTitle(); }
-    function manualControl() { stopTour(); tween = null; scripted = false; camera.up.set(0, 1, 0); hovered = ""; dismissHoverCard(); }
+    function cancelPointer(event) {
+      if (drag && event.type === "pointerleave") return;
+      if (down?.residentPress) {
+        const press = down;
+        if (press.pickupTimer) clearTimeout(press.pickupTimer);
+        down = null;
+        if (press.residentHeld) {
+          resident.putDown(camera.position);
+          setTimeout(() => { controls.enabled = !editing; draw(); }, 0);
+        }
+      }
+      cancelDrag(); hovered = ""; draw(); updateHoverTitle();
+    }
+    function manualControl() { stopTour(); tween = null; scripted = false; camera.up.set(0, 1, 0); hovered = ""; dismissHoverCard(); draw(); }
     function toggleDoor(force, notify = true) {
       const next = typeof force === "boolean" ? force : !entranceOpen;
       if (next === entranceOpen) return entranceOpen;
@@ -2634,14 +2787,22 @@ window.PrivateCompanionHomeRoom3D = (() => {
       return next;
     }
     function motionChange(event) { reducedMotion = userReducedMotion || event.matches; if (reducedMotion) { stopTour(); tween = null; if (themeTransition) { const pending = themeTransition; themeTransition = null; setConstructionProgress(1); applyHouseStyle(pending.target); pending.onCommitted?.(); } focus(selected); poseMoment(0); } renderDirty = true; draw(); options.onAtmosphereChange?.(); }
-    function contextLost(event) { event.preventDefault(); setActive(false); options.onError?.("显卡连接中断，请重试加载小屋"); }
+    function contextLost(event) {
+      event.preventDefault();
+      pendingFrame = null;
+      previewPending = false;
+      setActive(false);
+      options.onError?.("显卡连接中断，请重试加载小屋");
+    }
     const canvas = renderer.domElement;
     canvas.addEventListener("pointerdown", pointerDown, true); canvas.addEventListener("pointermove", pointerMove); canvas.addEventListener("pointerup", pointerUp);
     canvas.addEventListener("pointercancel", cancelPointer); canvas.addEventListener("pointerleave", cancelPointer); canvas.addEventListener("webglcontextlost", contextLost);
     controls.addEventListener("start", manualControl); media?.addEventListener?.("change", motionChange);
     const observer = new ResizeObserver(resize); observer.observe(container);
     const to = destination(overview()); camera.position.copy(to.p); controls.target.copy(to.t);
-    setLight(options.light); applyLayout(options.layout); resize(); options.onTourChange?.(false); options.onShotChange?.("自由观察");
+    applyLayout(options.layout);
+    resize();
+    options.onTourChange?.(false); options.onShotChange?.("自由观察");
     container.dataset.doorOpen = "false";
     return {
       setTheme(themeName) {
@@ -2667,7 +2828,11 @@ window.PrivateCompanionHomeRoom3D = (() => {
         renderDirty = true; draw();
       },
       setGlobeTelemetry,
-      setReducedMotion(value) { userReducedMotion = Boolean(value); motionChange({ matches: Boolean(media?.matches) }); },
+      setReducedMotion(value) {
+        if (userReducedMotion === Boolean(value)) return;
+        userReducedMotion = Boolean(value);
+        motionChange({ matches: Boolean(media?.matches) });
+      },
       setAtmosphere, getAmbientState, resetAtmosphere, encounter,
       nextShot() {
         if (editing || reducedMotion) return false;
@@ -2695,7 +2860,16 @@ window.PrivateCompanionHomeRoom3D = (() => {
       getCatalog() { return { furniture: { ...CATALOG }, styles: { ...STYLES }, surfaces: { ...SURFACES }, objectModels: structuredClone(OBJECT_MODELS), houseStyles: Object.fromEntries(Object.entries(HOUSE_STYLES).map(([id, style]) => [id, { ...style }])), styleDetails: Object.fromEntries(Object.entries(STYLE_DETAILS).map(([id, detail]) => [id, {
         note: detail.note, models: Object.fromEntries(Object.keys(CATALOG).map((key, i) => [key, detail.models[i]])),
       }])) }; },
-      setLayout(layout) { cancelDrag(); themeTransition = null; setConstructionProgress(1); history = []; future = []; applyLayout(layout); },
+      setLayout(layout) {
+        cancelDrag();
+        themeTransition = null;
+        history = []; future = [];
+        // Late host layouts can arrive midway through the entrance.
+        if (entranceProgress === null) setConstructionProgress(1);
+        if (!active) previewPending = true;
+        applyLayout(layout);
+        if (entranceProgress !== null) setEntranceProgress(entranceProgress);
+      },
       restoreDefaults() { if (!editing) return; const before = getLayout(); applyLayout({ version: 1, items: defaults }); finishChange(before); },
       reset() { cancelDrag(); focus("overview"); },
       // Read-only state also lets extensions inspect the scene without touching Three objects.
@@ -2703,6 +2877,9 @@ window.PrivateCompanionHomeRoom3D = (() => {
       dispose() {
         if (disposed) return;
         setActive(false); disposed = true; observer.disconnect(); media?.removeEventListener?.("change", motionChange);
+        cancelAnimationFrame(frameId);
+        clearTimeout(idleTimer);
+        if (pendingFrame) gl.deleteSync(pendingFrame);
         traceEpoch++; clearTrace("photo"); clearTrace("work");
         resident.dispose(); courtyard.dispose();
         controls.removeEventListener("start", manualControl); controls.dispose();
@@ -2721,7 +2898,10 @@ window.PrivateCompanionHomeRoom3D = (() => {
         aoGeometry.dispose(); aoMaterialBack.dispose(); aoMaterialSide.dispose(); aoTextureBack.dispose(); aoTextureSide.dispose();
         glassGeometry.dispose(); glassMaterial.dispose();
         selection.geometry.dispose(); selection.material.dispose(); grid.geometry.dispose(); grid.material.dispose();
-        lens?.dispose(); renderer.dispose(); container.replaceChildren(); controllers.delete(container);
+        lens?.dispose();
+        renderer.dispose();
+        if (!gl.isContextLost()) renderer.forceContextLoss();
+        container.replaceChildren(); controllers.delete(container);
       },
     };
   }

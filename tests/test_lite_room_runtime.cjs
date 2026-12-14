@@ -19,21 +19,21 @@ function element() {
 
 // Run the real app, shell and editor (in their published order) with recorded timers, navigation,
 // and a substitute only for the host/data and WebGL APIs. No open tab can leak IO into the tests.
-function cottage({mode = 'lite', hash = '#life', engineLoaded = false, hidden = false, hostedLayouts} = {}) {
+function cottage({mode = 'lite', hash = '#life', engineLoaded = false, hidden = false, hostedLayouts, initialScope = 'role-a'} = {}) {
   const names = ['navigationList','main','shellPanel','shellSide','stageFurniture','stageScene','detailDialog',
     'searchDialog','globalSearch','searchButton','toast','homeShell'];
   const nodes = Object.fromEntries(names.map(name => ['#' + name, element()]));
   for (const selector of ['[data-home-environment]', '[data-voxel-room]']) nodes[selector] = element();
   const editor = element(), canvas = element(), directoryCount = element();
   const timers = new Map(), microtasks = [], frames = [], warnings = [], scripts = [], listeners = {};
-  let nextId = 0, scope = 'role-a';
+  let nextId = 0, scope = initialScope;
   const events = {mounts: 0, disposals: 0, entrances: 0, summaries: 0, scopes: 0, workspaces: 0};
   const document = {
     documentElement: {dataset: {performanceMode: mode}}, body: element(), hidden,
     addEventListener(name, cb) { (listeners[name] ||= []).push(cb); },
     getElementById(id) { return nodes['#' + id] || null; },
     querySelector(s) {
-      if (s === 'script[data-voxel-engine]') return {src: engineURL};
+      if (s === '#roomEngine') return {content: {querySelector: () => ({getAttribute: () => engineURL})}};
       if (s === '.room-stage canvas') return events.mounts > events.disposals ? canvas : null;
       if (s === '#roomEditor') return nodes['#shellSide'].innerHTML.includes('id="roomEditor"') ? editor : null;
       if (s === '[data-home-agenda-clock]') return nodes['#shellSide'].innerHTML.includes('data-home-agenda-clock') ? directoryCount : null;
@@ -43,7 +43,7 @@ function cottage({mode = 'lite', hash = '#life', engineLoaded = false, hidden = 
   };
   const window = {addEventListener() {}, scrollTo() {}, matchMedia: () => ({matches: false}),
     CompanionProduct: {connect: () => new Promise(() => {}), scopeKey: () => scope, hosted: () => Boolean(hostedLayouts),
-      roomLayoutScope: () => hostedLayouts ? JSON.stringify(["installation", "bot", null, scope]) : null,
+      roomLayoutScope: () => hostedLayouts && scope ? JSON.stringify(["installation", "bot", null, scope]) : null,
       request: async (method, endpoint, data) => {
         assert.equal(endpoint, "page/room-layout");
         if (method === "GET") return {layout: hostedLayouts.get(data.scope) || null};
@@ -62,8 +62,9 @@ function cottage({mode = 'lite', hash = '#life', engineLoaded = false, hidden = 
       assert.equal(options.reducedMotion, true);
     }
     events.mounts++;
-    const layout = options.layout || {items: {}};
-    return {setFurnitureCatalog() {}, getLayout: () => layout, setLayout() {}, setStationLabels() {}, setAtmosphere() {}, setLight() {},
+    let layout = options.layout || {items: {}};
+    return {setFurnitureCatalog() {}, getLayout: () => layout, setLayout(next) { layout = next || {items: {}}; },
+      setStationLabels() {}, setAtmosphere() {}, setLight() {},
       setActive() {}, resize() {}, setEditing() {}, getState: () => ({storedFurniture: [], houseStyle: 'classic'}),
       getCatalog: () => ({houseStyles: {}, styles: {}, surfaces: {}}), dispose() { events.disposals++; }};
   }};
@@ -229,6 +230,46 @@ test('lite 后台打开没有时钟或加载请求，恢复可见时补上首页
   assert.equal(c.events.summaries, 1);
   assert.equal(c.timers.size, 2);
   assert.equal(c.events.mounts, 0);
+});
+
+test('完整模式复用同一次引擎下载，切到轻量模式后迟到的脚本不会挂载场景', async () => {
+  const c = cottage({mode: 'full', hidden: true});
+  assert.equal(c.scripts.length, 0);
+  c.setHidden(false);
+  c.run('render()');
+  assert.equal(c.scripts.length, 1);
+  assert.equal(c.scripts[0].src, engineURL);
+  c.window.CompanionDisplayPreferences.setLiteRoom3D(true);
+  c.loaded();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(c.events.mounts, 0);
+  c.window.CompanionDisplayPreferences.setLiteRoom3D(false);
+  assert.equal(c.scripts.length, 1);
+  assert.equal(c.events.mounts, 1);
+});
+
+test('首次连接和稍后返回的宿主布局复用画布，切到另一角色时清空原布置', async () => {
+  const saved = {version: 1, houseStyle: 'loft', items: {desk: {x: 7}}};
+  const layouts = new Map([['["installation","bot",null,"role-a"]', saved]]);
+  const c = cottage({mode: 'full', hostedLayouts: layouts, initialScope: null});
+  c.run("state.roomHouseStyle='coastal'");
+  c.loaded();
+  await new Promise(resolve => setImmediate(resolve));
+  for (const task of c.microtasks.splice(0)) task();
+  assert.equal(c.run('voxelController.getLayout().houseStyle'), 'coastal');
+  c.setScope('role-a');
+  c.run('refreshStageForScope()');
+  assert.equal(c.run('voxelController.getLayout().houseStyle'), 'coastal');
+  await c.run('loadRoomLayout()');
+  assert.equal(c.run('voxelController.getLayout().houseStyle'), 'loft');
+  assert.equal(c.run('voxelController.getLayout().items.desk.x'), 7);
+  assert.deepEqual([c.events.mounts, c.events.disposals, c.events.entrances], [1, 0, 1]);
+  c.setScope('role-b');
+  c.run('refreshStageForScope()');
+  await c.run('loadRoomLayout()');
+  assert.equal(c.run('voxelController.getLayout().houseStyle'), 'coastal');
+  assert.equal(c.run('voxelController.getLayout().items.desk'), undefined);
+  assert.deepEqual([c.events.mounts, c.events.disposals], [2, 1]);
 });
 
 test('full 模式继续挂载场景、安排入场并保持 15 秒摘要刷新', () => {

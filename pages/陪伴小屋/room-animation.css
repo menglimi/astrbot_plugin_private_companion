@@ -1,0 +1,71 @@
+dialog.cottage-animation {
+  position:fixed; inset:0; box-sizing:border-box; padding:0; margin:auto; overflow:hidden;
+  width:100%; max-width:100%; height:100dvh; max-height:100dvh; background:white;
+  border:0; border-radius:0;
+}
+dialog.cottage-animation::backdrop {background:#142e2b66}
+.cottage-animation iframe {border:0;width:100%;height:100%;display:block}
+.stage-overlay.home-only [data-room-animation][aria-pressed="true"] {color:var(--accent,#21705c)}
+.stage-role-card-heading:has(~ .stage-overlay [data-room-animation]) {max-width:calc(100% - 222px)}
+@media(max-width:600px){
+  .stage-role-card-heading:has(~ .stage-overlay [data-room-animation]) {max-width:calc(100% - 176px)}
+  .stage-overlay.home-only .stage-overlay-button {padding:0 7px;gap:3px}
+  .stage-overlay.home-only [data-voxel-reset] {font-size:0;gap:0}
+}
+
+dialog.cottage-role-picker{overflow:auto;overscroll-behavior:contain;color:var(--t-text,#263a36);background:var(--t-canvas,#f6f8f4)}
+.role-hub{box-sizing:border-box;min-height:100%;padding:clamp(18px,4vw,52px);background:radial-gradient(ellipse at 88% 7%,#c9e8d766,transparent 38%),linear-gradient(145deg,#f8faf5,#edf5ee)}
+.role-hub-content{width:min(960px,100%);margin:0 auto}
+.role-hub-header{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-bottom:clamp(28px,6vh,64px)}
+.role-hub-header>p{margin:0;color:#526d63;font-size:13px;letter-spacing:.055em}
+.role-hub-close{width:42px;min-width:42px;height:42px;border:1px solid #d8e5dc;border-radius:50%;background:#ffffffc7;color:#41584f;font-size:25px;line-height:1}
+.role-hub-status{padding:clamp(21px,3.5vw,36px);border:1px solid #d9e9de;border-radius:22px;background:#ffffffc9;box-shadow:0 14px 48px #3853420d}
+.role-hub-status.has-character{background:linear-gradient(110deg,#eef8ef,#fff 80%)}
+.role-hub-status.is-empty{background:linear-gradient(110deg,#f7f3e8,#fff 80%)}
+.role-hub-kicker{margin:0 0 10px;color:#678375;font-size:12px;font-weight:650;letter-spacing:.08em}
+.role-hub-status h1{margin:0;font-size:clamp(24px,4vw,36px);letter-spacing:-.03em}
+.role-hub-status>p:last-child{margin:10px 0 0;color:#62746a;font-size:14px;line-height:1.7}
+.role-hub-section-title{margin:28px 0 12px}
+.role-hub-section-title h2{margin:0;color:#273b34;font-size:16px}
+.role-hub-section-title p{margin:5px 0 0;color:#697a71;font-size:12px;line-height:1.65}
+.role-hub-actions{display:grid;grid-template-columns:minmax(0,1fr);gap:12px}
+.role-hub-generation{grid-template-columns:repeat(2,minmax(0,1fr))}
+.role-action-card{display:flex;min-height:148px;flex-direction:column;align-items:flex-start;gap:8px;padding:clamp(17px,2.7vw,26px);border:1px solid #dae6de;border-radius:18px;background:#ffffffd9}
+.role-action-card.is-primary{border-color:#bddbca;background:linear-gradient(145deg,#f2f8ef,#fff)}
+.role-action-card h3{margin:0;color:#2e4138;font-size:16px}
+.role-action-card p{margin:0;max-width:52ch;color:#65766c;font-size:12px;line-height:1.7}
+.role-action-button{margin-top:auto;min-height:38px;padding:0 14px;border:1px solid #d7e4da;border-radius:10px;background:#f8faf7;color:#344a3d;font-size:13px;font-weight:650}
+.role-action-button.is-primary{border-color:#216e55;background:#216e55;color:white}
+.role-action-button:hover,.role-hub-close:hover{filter:brightness(.97)}
+.role-hub-modules{display:flex;align-items:center;justify-content:space-between;gap:18px;margin-top:28px;padding:18px 20px;border:1px solid #dce7dd;border-radius:16px;background:#ffffffb8}
+.role-hub-modules h2{margin:0;color:#2e4138;font-size:14px}
+.role-hub-modules p{margin:5px 0 0;color:#697a71;font-size:12px;line-height:1.6}
+@media(max-width:620px){.role-hub{padding:16px}.role-hub-header{margin-bottom:23px}.role-hub-generation{grid-template-columns:1fr}.role-action-card{min-height:128px}.role-hub-section-title{margin-top:21px}}
+@media(max-width:540px){.role-hub-modules{align-items:flex-start;flex-direction:column;margin-top:20px;padding:15px}}
+
+.cottage-module-dialog{box-sizing:border-box;width:min(720px,calc(100% - 24px));max-width:720px;max-height:min(88dvh,860px);padding:0;border:1px solid #dce8de;border-radius:22px;background:#f7faf6;color:#273b34;box-shadow:0 22px 80px #173c2c32}
+.cottage-module-dialog::backdrop{background:#142e2b88;backdrop-filter:blur(4px)}
+.cottage-module-shell{display:grid;gap:14px;padding:clamp(18px,4vw,30px)}
+.cottage-module-header{display:flex;align-items:flex-start;justify-content:space-between;gap:18px}
+.cottage-module-header h2{margin:0;font-size:clamp(20px,3vw,25px)}
+.cottage-module-header p{margin:6px 0 0;color:#62766a;font-size:13px;line-height:1.6}
+.cottage-module-close{width:38px;height:38px;flex:0 0 38px;border:1px solid #dbe5dc;border-radius:50%;background:white;color:#40564b;font-size:24px;line-height:1}
+.cottage-module-list{display:grid;gap:10px;padding:2px}
+.cottage-module-card{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:14px;align-items:center;padding:16px;border:1px solid #dce6de;border-radius:16px;background:#fff}
+.cottage-module-card h3{margin:0;font-size:15px}
+.cottage-module-card p{margin:6px 0 0;color:#687a70;font-size:12px;line-height:1.65}
+.cottage-module-status{margin-top:9px;color:#55715f;font-size:12px}
+.cottage-module-feedback.is-error{color:#a33b3b}
+.cottage-module-action{min-height:38px;padding:0 14px;border:1px solid #216e55;border-radius:10px;background:#216e55;color:white;font-size:13px;font-weight:650;white-space:nowrap}
+.cottage-module-action.is-muted{border-color:#d6e2d8;background:#f5f8f4;color:#40564b}
+.cottage-module-action:disabled{opacity:.65}
+.cottage-module-feedback{margin:0;color:#55715f;font-size:12px;line-height:1.6}
+.cottage-module-footer{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.cottage-module-footer small{color:#748379;font-size:11px;line-height:1.5}
+.cottage-module-refresh{min-height:34px;padding:0 12px;border:1px solid #d6e2d8;border-radius:9px;background:#fff;color:#40564b;font-size:12px}
+@media(max-width:540px){.cottage-module-card{grid-template-columns:1fr}.cottage-module-action{justify-self:start}.cottage-module-footer{align-items:flex-start;flex-direction:column}}
+.cottage-module-actions{display:flex;flex-wrap:wrap;gap:8px}
+.cottage-module-feedback:empty{display:none}
+.cottage-module-refresh,.role-hub-modules button{flex-shrink:0}
+.role-hub-message{color:#9c3d32;font-size:14px}
+.role-hub-message:empty{display:none}

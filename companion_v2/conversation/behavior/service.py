@@ -1,11 +1,12 @@
 """Main-chain habit learning, authenticated targets and receipt-backed feedback."""
 
 from datetime import timedelta
-import json
 
 from companion_v2.execution.models import TaskError, digest, encode, stamp
 from companion_v2.model_gateway.models import ToolSpec
 from ..group_observation import parse_moment
+from ..group_timing import strip_address_markers
+from ..passive_cadence import visible_text
 from . import prompts
 from .store import BehaviorStore, MAX_HABITS, owner_key
 
@@ -14,6 +15,7 @@ LEARN = "group.behavior.learn"
 PLAN = "group.behavior.plan"
 FEEDBACK = "group.behavior.feedback"
 ANNOTATIONS = frozenset({LEARN, FEEDBACK})
+MAX_TURN_EVIDENCE = 24
 
 
 def _spec(action, description, properties, required):
@@ -94,10 +96,14 @@ class GroupBehavior:
         document = self.store.read(context)
         at = native_input.at
         observations = [item for item in self.store.observations(context)
-                        if at - timedelta(hours=48) <= parse_moment(item["received_at"]) <= at][-16:]
-        members = {"member-" + digest([key, item["speaker_id"]])[:20]: item["speaker_id"] for item in observations}
+                        if at - timedelta(hours=48) <= parse_moment(item["received_at"]) <= at]
+        # Keep addressable members even if their only message was a media placeholder.
+        useful = [item for item in observations
+                  if visible_text(strip_address_markers(item["text"]))][-MAX_TURN_EVIDENCE:]
+        speakers = dict.fromkeys(item["speaker_id"] for item in (*useful, *observations[-MAX_TURN_EVIDENCE:]))
+        members = {"m-" + digest([key, account])[:16]: account for account in speakers}
         handles = {account: handle for handle, account in members.items()}
-        evidence = {"behavior-evidence-" + digest([key, item["key"]])[:20]: item for item in observations}
+        evidence = {"e-" + digest([key, item["key"]])[:16]: item for item in useful}
         frame = {"key": key, "members": members, "evidence": evidence,
                  "habits": [dict(item) for item in document["habits"][-12:]],
                  "attempts": [dict(item) for item in document["attempts"][-6:]], "handles": handles}
@@ -106,27 +112,40 @@ class GroupBehavior:
         self._frames[key] = frame
         return frame
 
-    def instruction(self, context, native_input):
+    def prompt_data(self, context, native_input, *, profile="full"):
+        """Expose the same turn-scoped references used by the mounted native tools."""
         settings = self.settings(context)
-        if not any(settings[name] for name in ("enable_group_behavior_learning", "enable_group_behavior_imitation",
-                                               "enable_group_behavior_feedback")):
-            return ""
+        learning = settings["enable_group_behavior_learning"]
+        imitation = settings["enable_group_behavior_imitation"] and profile == "full"
+        feedback = settings["enable_group_behavior_feedback"] and profile != "lean"
+        if not (learning or imitation or feedback):
+            return {}
         frame = self.frame(context, native_input)
         payload = {
-            "learning_enabled": settings["enable_group_behavior_learning"],
-            "imitation_enabled": settings["enable_group_behavior_imitation"],
-            "feedback_enabled": settings["enable_group_behavior_feedback"],
+            "learning_enabled": learning,
+            "imitation_enabled": imitation,
+            "feedback_enabled": feedback,
             "members": [{"handle": handle, "speaker_id": account} for handle, account in frame["members"].items()],
-            "human_evidence": [{"handle": handle, "speaker_handle": frame["handles"][item["speaker_id"]],
-                                "text": item["text"][:320], "received_at": item["received_at"]}
-                               for handle, item in frame["evidence"].items()],
-            "habits": [{key: item[key] for key in ("habit_id", "label", "situation", "action", "boundaries",
-                       "member_id", "updated_at", "enabled", "member_feedback")} for item in frame["habits"]],
+            "habits": [{key: item[key] for key in ("habit_id", "label", "situation", "action", "boundaries", "cues",
+                       "member_id", "updated_at", "enabled", "member_feedback") if key in item} for item in frame["habits"]],
             "recent_attempts": frame["attempts"],
         }
-        guidance = settings["group_behavior_guidance"]
-        return prompts.INSTRUCTION + ("\n管理员互动偏好：" + guidance if guidance else "") + "\n" + json.dumps(
-            payload, ensure_ascii=False, separators=(",", ":"))
+        if learning or (feedback and frame["attempts"]):
+            payload["human_evidence"] = [
+                {"handle": handle, "speaker_handle": frame["handles"][item["speaker_id"]],
+                 "text": item["text"][:320], "received_at": item["received_at"]}
+                for handle, item in frame["evidence"].items()
+            ]
+        if learning:
+            payload["learning_guidance"] = prompts.LEARNING_RULE
+        if imitation:
+            payload["imitation_guidance"] = prompts.IMITATION_RULE
+        if settings["group_behavior_guidance"]:
+            payload["admin_guidance"] = settings["group_behavior_guidance"]
+        return payload
+
+    def instruction(self, context, native_input):
+        return prompts.render(self.prompt_data(context, native_input))
 
     def _evidence(self, frame, arguments):
         handles = arguments.get("evidence_handles", ())
@@ -140,22 +159,27 @@ class GroupBehavior:
             raise TaskError("invalid_tool_arguments", "habit descriptions must not be blank")
         evidence = self._evidence(frame, arguments)
         member = frame["members"].get(arguments.get("member_handle"), "")
-        if arguments.get("member_handle") and (not member or member not in {item["speaker_id"] for item in evidence}):
-            raise TaskError("group_behavior_member_invalid", "a personal habit needs that member's own evidence")
+        if arguments.get("member_handle") and not member:
+            raise TaskError("group_behavior_member_invalid", "choose a member offered to this turn")
         with self.runtime.transaction() as connection:
             document = self.store.read(context)
             identifier = arguments.get("habit_id")
             previous = next((item for item in document["habits"] if item["habit_id"] == identifier), None)
             if identifier and previous is None:
                 raise TaskError("group_behavior_habit_missing", "the habit does not belong to this role and group")
-            if previous is not None and not arguments.get("member_handle"):
+            if previous is not None:
+                if member and member != previous["member_id"]:
+                    raise TaskError("group_behavior_member_invalid", "a revision must keep the original habit owner")
                 member = previous["member_id"]
+            if member and not any(item["speaker_id"] == member for item in evidence):
+                raise TaskError("group_behavior_member_invalid", "a personal habit needs that member's own evidence")
             if previous is None:
                 previous = next((item for item in document["habits"] if item["label"].casefold() == arguments["label"].strip().casefold()
                                  and item["member_id"] == member), None)
             if previous is None and len(document["habits"]) >= MAX_HABITS:
                 raise TaskError("group_behavior_storage_full", "review existing habits before adding more")
-            identifier = previous["habit_id"] if previous else "habit-" + digest([owner_key(context), frame["key"], arguments["label"]])[:24]
+            identifier = previous["habit_id"] if previous else "habit-" + digest(
+                [owner_key(context), frame["key"], member, arguments["label"]])[:24]
             item = {"habit_id": identifier, "member_id": member, "updated_at": stamp(at),
                     "enabled": previous.get("enabled", True) if previous else True,
                     "member_feedback": previous.get("member_feedback", {}) if previous else {},

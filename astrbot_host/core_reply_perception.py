@@ -23,7 +23,10 @@ from companion_v2.agenda.calendar_prompt import (
     ORCHESTRATED_SCHEDULE_RULES,
 )
 from companion_v2.conversation.awareness_context import INSTRUCTION as CROSS_WINDOW_INSTRUCTION
-from companion_v2.conversation.behavior.prompts import INSTRUCTION as GROUP_BEHAVIOR_INSTRUCTION
+from companion_v2.conversation.behavior.prompts import (
+    INSTRUCTION as GROUP_BEHAVIOR_INSTRUCTION,
+    INTERACTION_RULE as SLIM_GROUP_BEHAVIOR_RULE,
+)
 from companion_v2.conversation.date_context import (
     ALMANAC_INSTRUCTION,
     CALENDAR_INSTRUCTION,
@@ -161,9 +164,6 @@ SLIM_GROUP_PARTICIPATION_RULES = (
 )
 SLIM_GROUP_PARTICIPATION_RULES_PRE_SETTLED = (
     "群聊接话分寸：本轮前置判断已确认准入，直接像群里熟人简短自然回应，不解释内部规则、不借复读扩题。"
-)
-SLIM_GROUP_BEHAVIOR_RULE = (
-    "回复或旁听前，若已开启学习且挂载对应工具，检查 behavior.human_evidence。发现反复出现的互动或本人明确的长期偏好，静默调用 companion_v2_group_behavior_learn，引用本轮真实 evidence_handles，记录何时回应和何时停止。单次玩笑先观察。"
 )
 
 # Legacy verbose rules emitted by companion_v2 domain modules that must be stripped

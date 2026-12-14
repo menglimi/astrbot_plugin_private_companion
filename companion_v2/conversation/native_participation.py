@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 from companion_v2.memory.group.access import owner_key
 from companion_v2.execution.models import stamp
+from .behavior import prompts as behavior_prompts
 from .group_interjection import (ACKNOWLEDGED_STEP, IGNORED_STEP, INTERJECTION, REPEAT_FOLLOW, REPEAT_INTERRUPT,
                                  WEIGHT_MAX, WEIGHT_MIN, WEIGHT_START, addresses_role, day_key,
                                  interjection_state, openings)
@@ -162,8 +163,8 @@ def native_participation_turn(participation, context, native_input, settings, *,
     if values["enable_group_repeat_follow"]:
         hints += ("\n群聊复读有独立的跟读和打断动作，由系统按管理员配置直接发送。"
                   "本轮是普通会话，按当前发言意图回应；不要借可见的复读内容扩展话题、解释其中的事实或自行启动复读动作。")
-    behavior_text = participation.behavior.instruction(context, native_input)
-    hints += behavior_text
+    behavior = participation.behavior.prompt_data(context, native_input, profile=settings.get("group_tool_profile", "full"))
+    hints += behavior_prompts.render(behavior)
     act = INTERJECTION if facts["enabled"] and facts["initiative"] else ""
     compact = compact_group_hints_facts(request, context, settings, recent, {}, native=True,
                                         current_text=current_text, group_trigger=group_trigger)
@@ -177,8 +178,8 @@ def native_participation_turn(participation, context, native_input, settings, *,
         compact["interjection"] = interject_compact
     if values["enable_group_repeat_follow"]:
         compact["repeat_follow"] = True
-    if behavior_text and behavior_text.strip():
-        compact["behavior"] = behavior_text.strip()
+    if behavior:
+        compact["behavior"] = behavior
     tz_name = timezone_name or getattr(getattr(participation, "messages", None), "timezone_name", "Asia/Shanghai") or "Asia/Shanghai"
     transcript = build_unified_group_transcript(
         recent_visible,

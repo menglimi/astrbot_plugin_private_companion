@@ -246,6 +246,12 @@ function updateAppearance(){
   /* 动效维度取「用户设置」与「系统偏好」中更严格的一方：关闭 / 减弱不override回完整。 */
   const dims=product.appearance();
   document.body.classList.toggle('reduce-motion',litePerformanceMode||state.reduceMotion||dims.motion!=='full');
+  const reduced=roomMotionReduced();
+  if(reduced)entranceHandle?.skip();
+  voxelController?.setReducedMotion?.(reduced);
+}
+function roomMotionReduced(){
+  return litePerformanceMode||state.reduceMotion||['low','off'].includes(document.documentElement?.dataset?.motion);
 }
 /* 左栏布局：隐藏项 + 组内顺序覆盖。服务端按 Dashboard 账号存（page/display-preferences），
    这里只是内存态；不跟 state 一起进 localStorage，免得两处真源打架。 */
@@ -294,11 +300,7 @@ window.CompanionDisplayPreferences={
     updateAppearance();
     if(changed){
       if(next){
-        if(!arrangementDraft&&voxelController){
-          try{voxelController.dispose?.();}catch{}
-          voxelController=null;
-          stageMounted=false;
-        }
+        if(!arrangementDraft)disposeStage();
         if(rootEl?.dataset)rootEl.dataset.roomReady='';
       }else if(!arrangementDraft&&!stageMounted&&$('[data-voxel-room]')){
         mountStage();
@@ -682,7 +684,7 @@ function onProductChanged(reason){
   }
   if(reason?.kind==='integration-refresh'){
     discardStalePerceptionPanelCache({unmount:false});
-    syncMountedStageIntegrations();renderStageBar();syncFurnitureScene();renderShellSide();syncFurniturePanelStatus();
+    syncMountedStageIntegrations();renderStageBar();renderShellSide();syncFurniturePanelStatus();
     const grid=$('#directoryGrid');if(grid)grid.innerHTML=directoryCards();
     window.CompanionNativeExtensionPanel?.refreshStatus();
     icons();
@@ -1049,28 +1051,33 @@ function syncFurnitureScene(){
   voxelController.setStationLabels(Object.fromEntries(labelEntries));
   syncWorldGlobeTelemetry();
 }
-function syncMountedStageIntegrations(){
-  if(!voxelController)return false;
+function stageLayout(){
+  const saved=state.roomLayouts[layoutKey()];
+  // 角色布局到达前沿用本地主题，家具只从当前角色的布局读取。
+  if(roomHouseStyles.includes(saved?.houseStyle))return saved;
+  if(saved)return {...saved,houseStyle:state.roomHouseStyle};
+  return state.roomHouseStyle==='classic'?null:{version:1,houseStyle:state.roomHouseStyle,items:{}};
+}
+function syncMountedStageIntegrations(signature=stageSignatureNow()){
+  window.CompanionRoomAnimation?.sync();
+  if(!voxelController||!stageMounted||arrangementDraft)return false;
+  const prev=JSON.parse(stageSignature);
+  const next=JSON.parse(signature);
+  // 宿主首次接入后，目录和已保存的布局可能分两次到达。只在切换已有角色或窗口时重建。
+  const connecting=!prev.scoped&&next.scoped;
+  if(prev.role!==next.role||(!connecting&&prev.key!==next.key))return false;
+  if(JSON.stringify(prev.layout)!==JSON.stringify(next.layout))voxelController.setLayout(next.layout);
+  if(prev.scene!==next.scene)voxelController.setLight(next.scene==='evening'?'dusk':next.scene);
+  if(prev.weather!==next.weather)voxelController.setAtmosphere({condition:next.weather});
   syncFurnitureScene();
-  if(!stageMounted)return false;
-  try{
-    const prev=JSON.parse(stageSignature||'{}');
-    const next=JSON.parse(stageSignatureNow());
-    if(prev.key===next.key&&JSON.stringify(prev.layout)===JSON.stringify(next.layout)
-      &&prev.scene===next.scene&&prev.weather===next.weather
-      &&prev.role===next.role&&prev.hosted===next.hosted){
-      stageSignature=JSON.stringify(next);
-      return true;
-    }
-  }catch{}
-  return false;
+  stageSignature=signature;
+  return true;
 }
 /* === 外壳：小屋常驻 + 面板切换 ===
  *
  * 旧结构里小屋是 life/home 路由的内容，切到别的分区就会 dispose 控制器，
  * 回来再 mount 一次——相机位姿丢掉、加载成本重付。新结构把小屋提到外壳里，
- * 只有两种情况会重挂：首次进入，以及布局数据变了（state.roomLayouts 更新）。
- * 面板切换完全不动它。
+ * 首次连接与布局回填都复用当前场景。切到另一个角色或窗口时重新挂载。
  *
  * 「选中的家具」与「选中的配置分区」是两个独立维度，各自记住：
  *   点家具 → 镜头飞过去 + 右栏换成它的状态 + 下方面板换成它的用途
@@ -1083,59 +1090,89 @@ let stageSignature='';               // 已挂载时的场景签名，用于判�
 let shellRenderedView=null;
 let shellViewInitialized=false;
 
-/* 小屋场景的签名。变化时说明布局或光照变了，需要重挂。
+/* 小屋场景的签名。变化时同步布局、光照和拓展家具。
    刻意不含「选中的家具」——那只是相机移动，不该重挂场景。 */
 function stageSignatureNow(){
   return JSON.stringify({
     key:layoutKey(),
-    layout:state.roomLayouts[layoutKey()]||null,
+    layout:stageLayout(),
     scene:state.scene,
     weather:state.weather,
     role:state.role,
-    /* 语义是「桥可用」：陈设编辑器用它决定改动要不要落回宿主。 */
-    hosted:product.hosted(),
+    scoped:Boolean(product.roomLayoutScope?.()),
     activeIntegrations:activeIntegrationSignature(),
   });
 }
 
+function disposeStage(){
+  entranceHandle?.skip();
+  entranceHandle=null;
+  voxelController?.dispose?.();
+  voxelController=null;
+  stageMounted=false;
+  stageSignature='';
+}
 function refreshStageForScope(){
   if(!stageMounted||arrangementDraft)return;
   const signature=stageSignatureNow();
-  if(signature===stageSignature)return;
-  if(syncMountedStageIntegrations()&&stageSignatureNow()===stageSignature)return;
-  entranceHandle?.skip();
-  entranceHandle=null;
-  voxelController?.dispose();
-  voxelController=null;
-  stageMounted=false;
+  if(signature===stageSignature||syncMountedStageIntegrations(signature))return;
+  disposeStage();
   mountStage();
 }
 
+// The first full view and the lite editor share one request, including the host-rewritten URL.
+let roomEngineLoad=null, stageLoading=false;
+function loadRoomEngine(){
+  if(window.PrivateCompanionHomeRoom3D)return Promise.resolve();
+  if(roomEngineLoad)return roomEngineLoad;
+  const template=document.querySelector('#roomEngine');
+  const source=template?.content?.querySelector('script')?.getAttribute('src')
+    ||document.querySelector('script[data-voxel-engine]')?.src;
+  if(!source)return Promise.reject(new Error('房间布置资源尚未发布'));
+  roomEngineLoad=new Promise((resolve,reject)=>{
+    const script=document.createElement('script');
+    script.src=source;
+    script.onload=()=>{
+      document.documentElement.dataset.roomAsset='';
+      if(window.PrivateCompanionHomeRoom3D)resolve();
+      else reject(new Error('体素引擎未就绪'));
+    };
+    script.onerror=()=>{
+      document.documentElement.dataset.roomAsset='';
+      script.remove();
+      reject(new Error('房间布置资源加载失败'));
+    };
+    document.head.appendChild(script);
+  }).finally(()=>{roomEngineLoad=null;});
+  return roomEngineLoad;
+}
 function mountVoxelScene(mount){
   if(!window.PrivateCompanionHomeRoom3D)throw new Error('体素场景资源未加载');
-  const saved=state.roomLayouts[layoutKey()];
-  const savedTheme=roomHouseStyles.includes(saved?.houseStyle)?saved.houseStyle:null;
-  const globalTheme=!product.roomLayoutScope?.()&&roomHouseStyles.includes(state.roomHouseStyle)?state.roomHouseStyle:null;
-  const houseStyle=savedTheme||globalTheme;
   voxelController=window.PrivateCompanionHomeRoom3D.mount(mount,{
-    layout:saved?{...saved, ...(houseStyle?{houseStyle}:{})}:null,
+    layout:stageLayout(),
     light:state.scene==='evening'?'dusk':state.scene,
-    reducedMotion:litePerformanceMode||state.reduceMotion,
+    weather:state.weather,
+    reducedMotion:roomMotionReduced(),
     onSelect:openVoxelStation,
-    onResidentSelect:()=>showDetail('profile'),
+    onResidentSelect:()=>window.CompanionRoomAnimation?.open?.(),
     onTourChange:updateVoxelTour,
     // room-editor.js loads after app.js. Resolve its callbacks only when invoked.
     onEditorChange:editor=>{if(typeof updateRoomEditor==='function')updateRoomEditor(editor);},
     onError:message=>{
       if(arrangementDraft&&typeof finishRoomEditor==='function')finishRoomEditor(false);
-      if(!litePerformanceMode)showVoxelFallback(mount);
+      if(!litePerformanceMode){
+        disposeStage();
+        showVoxelFallback(mount);
+      }
       toast(message);
     },
   });
-  if(!saved&&globalTheme&&globalTheme!=='classic')voxelController.setTheme(globalTheme);
+  mount.classList.remove('voxel-scene-failed');
+  $$('.voxel-action').forEach(button=>button.disabled=false);
   syncFurnitureScene();
   voxelController.setAtmosphere({condition:state.weather});
-  voxelController.setActive(true);
+  window.CompanionRoomAnimation?.sync();
+  voxelController.setActive(!window.CompanionShell?.section&&!document.hidden&&!window.CompanionRoomAnimation?.opened);
   updateFurnitureDirectory();
 }
 function mountStage(){
@@ -1143,6 +1180,21 @@ function mountStage(){
   if(litePerformanceMode||!mount){
     // Lite uses the furniture links directly. Only the editor requests a WebGL scene.
     document.documentElement.dataset.roomReady="";
+    return;
+  }
+  if(stageLoading||stageMounted||document.hidden)return;
+  if(!window.PrivateCompanionHomeRoom3D){
+    stageLoading=true;
+    loadRoomEngine().then(()=>{
+      stageLoading=false;
+      if(!litePerformanceMode&&!arrangementDraft)mountStage();
+    },error=>{
+      stageLoading=false;
+      if(litePerformanceMode)return;
+      showVoxelFallback(mount);
+      document.documentElement.dataset.roomReady="";
+      console.warn('体素引擎加载失败',error);
+    });
     return;
   }
   try{
@@ -1155,14 +1207,15 @@ function mountStage(){
     /* renderShell() 在本轮 render 的末尾才填标题、家具条和状态面板。
        等同一任务的 DOM 工作完成后测量，否则会量到栅格尚未落位的矩形。 */
     const mountedController=voxelController;
-      queueMicrotask(()=>{
-        if(voxelController!==mountedController)return;
-        const shell=window.CompanionShell;
-        if(shell?.view==='state')scheduleStatusBuild(mount);
-        else if(!shell?.section)startEntrance(mount,true);
-        else document.documentElement.dataset.roomReady="";
-      });
+    queueMicrotask(()=>{
+      if(voxelController!==mountedController)return;
+      const shell=window.CompanionShell;
+      if(shell?.view==='state')scheduleStatusBuild(mount);
+      else if(!shell?.section)startEntrance(mount,true);
+      else document.documentElement.dataset.roomReady="";
+    });
   }catch(error){
+    disposeStage();
     showVoxelFallback(mount);
     /* 挂不上也要放行首屏：catch 分支不会走到 startEntrance，闸门就没人开，
        页面会一直停在启动幕上。降级视图（showVoxelFallback）本身是为了
@@ -2313,6 +2366,7 @@ function renderShellNavigation(){
 }
 
 function renderShell(){
+  window.CompanionRoomAnimation?.sync();
   renderShellNavigation();
   const shell=window.CompanionShell;
   /* 首页的主要内容在小屋右栏，配置分区的主要内容在面板。 */
@@ -2342,7 +2396,8 @@ function renderShell(){
   shellRenderedView=shellView;
   shellViewInitialized=true;
   const away=Boolean(window.CompanionShell?.section);
-  voxelController?.setActive?.(!away);
+  voxelController?.setActive?.(!away&&!window.CompanionRoomAnimation?.opened);
+  if(away)entranceHandle?.skip();
   /* 缩略态下小屋是个返回按钮，所以要可聚焦、要有语义；
      首页时它是场景，不该出现在 Tab 序列里。 */
   const scene=$('#stageScene');
@@ -2551,19 +2606,12 @@ function render(){
    * 把最主要的开销掐掉（它内部是 cancelAnimationFrame），剩下的只有一个
    * 静态 canvas；这是「保留取景」与「零开销」之间刻意的取舍。
    *
-   * 只有场景本身变了才重建：布局、光照、天气、角色或宿主连接状态。
+   * 宿主分批返回的布局和环境数据直接更新当前场景。
    * 帧循环的开关不在这里，统一由 renderShell() 负责（它也是 backHome()
    * 唯一会走的路径）——两处各写一遍迟早会漏掉其中一条。
    */
-  if(stageMounted&&stageSignatureNow()!==stageSignature){
-    if(!syncMountedStageIntegrations()||stageSignatureNow()!==stageSignature){
-      entranceHandle?.skip();
-      entranceHandle=null;
-      voxelController?.dispose();voxelController=null;
-      stageMounted=false;
-    }
-  }
-  if(!stageMounted)mountStage();
+  if(stageMounted)refreshStageForScope();
+  else mountStage();
 
   /* #main 承载「事实与经历」——它不是小屋的家具，也不是某一项分区配置，
      放面板里层级不对。其余路由（life / manage）都交给外壳面板渲染，
@@ -2597,7 +2645,7 @@ let entrancePlayed=false, entranceHandle=null, entranceRunId=0;
 let entranceRegion=null;
 let statusBuildScheduled=false;
 function scheduleStatusBuild(mount){
-  if(litePerformanceMode||!mount||entrancePlayed||statusBuildScheduled)return;
+  if(litePerformanceMode||!mount||!stageMounted||entrancePlayed||statusBuildScheduled)return;
   statusBuildScheduled=true;
   queueMicrotask(()=>{
     statusBuildScheduled=false;
@@ -2656,7 +2704,7 @@ function startEntranceRun(mount,buildFromBottom){
       light:state.scene==='evening'?'dusk':state.scene,
       /* 首页同步缩放容器；状态页保持画布尺寸，只驱动镜头和体素建造面。 */
       stage:buildFromBottom?null:mount,
-      reducedMotion:state.reduceMotion,
+      reducedMotion:roomMotionReduced(),
       /* 拉远途中改变窗口大小时，仍从占位的场景框测量目标，不能量 fixed 层。 */
       measureRest:()=>{
         const rect=stage.getBoundingClientRect(),css=getComputedStyle(stage);
@@ -7574,7 +7622,11 @@ function capabilitySurface(key){
   return '';
 }
 function definitions(rows){return `<dl class="definition-list">${rows.map(([label,value])=>`<div class="definition-row"><dt>${label}</dt><dd>${value}</dd></div>`).join('')}</dl>`;}
-function closeDetail(){const d=$('#detailDialog');if(d.open)d.close();}
+function closeDetail(){
+  const d=$('#detailDialog');
+  if(d.open)d.close();
+  if(d.hasAttribute?.('data-resident-desk'))window.CompanionRoomAnimation?.sync();
+}
 function worldGlobeDetailMarkup(){
   const prov=primaryWorldProvider();
   const wg=typeof product.worldGlobe==='function'?product.worldGlobe():null;
@@ -7644,7 +7696,12 @@ function showDetail(id){
   if(lifeEntries[id]){
     if(product.workspace('life',lifeEntries[id])){openLife(lifeEntries[id]);return;}
     const detail=waiting(({desk:'日记与便签',diary:'日记与生活','diary-edit':'日记与生活',sleep:'睡眠与梦境',bed:'睡眠与梦境',reading:'阅读记录',lounge:'阅读记录'})[id],lifeEntries[id]);
-    openDetailDialog(detail.title,detail.body);return;
+    openDetailDialog(detail.title,detail.body);
+    if(id==='desk'){
+      $('#detailDialog').setAttribute('data-resident-desk','');
+      window.CompanionRoomAnimation?.sync();
+    }
+    return;
   }
   if(id==='growth'){navigate('manage','learning','chain');return;}
   if(id==='profile'||id==='person-self'){navigate('manage','governance','profile');return;}
@@ -7673,6 +7730,10 @@ let detailCloseTimer=0;
 function openDetailDialog(title,body){
   const dialog=$('#detailDialog');
   if(!dialog||!dialog.classList||!$('#dialogContent'))return false;
+  if(dialog.hasAttribute?.('data-resident-desk')){
+    dialog.removeAttribute('data-resident-desk');
+    window.CompanionRoomAnimation?.sync();
+  }
   if(detailCloseTimer){clearTimeout(detailCloseTimer);detailCloseTimer=0;}
   identityDialogMount?.unmount?.();
   identityDialogMount=null;
@@ -9826,7 +9887,7 @@ function ensureSearchCatalog(){
   return searchCatalogPromise;
 }
 function warmSearchCatalogWhenIdle(){
-  if(document.hidden)return;
+  if(document.hidden||!product?.hosted?.()||typeof product.request!=='function')return;
   const source=window.CompanionSearchRegistry?.getCatalogSource?.();
   if(source==='live'||searchCatalogPromise)return;
   const run=()=>{
@@ -10668,7 +10729,9 @@ window.addEventListener('companion:state-route',()=>{if(route==='life'&&lifeTab=
    把它重新唤醒，等于白付一场渲染。 */
 document.addEventListener('visibilitychange',()=>{
   const away=Boolean(window.CompanionShell?.section);
-  voxelController?.setActive?.(!document.hidden&&!away);
+  voxelController?.setActive?.(!document.hidden&&!away&&!window.CompanionRoomAnimation?.opened);
+  if(document.hidden)entranceHandle?.skip();
+  else if(!stageMounted&&!litePerformanceMode&&!arrangementDraft)mountStage();
   if(litePerformanceMode){
     renderHomeEnvironment();
     // A home panel opened or changed while hidden has no current sidebar to refresh yet.

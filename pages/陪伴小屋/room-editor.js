@@ -73,23 +73,6 @@ function syncRoomThemeButtons(theme) {
   });
 }
 
-let roomEngineLoad = null;
-function loadRoomEditorEngine() {
-  if (window.PrivateCompanionHomeRoom3D) return Promise.resolve();
-  if (roomEngineLoad) return roomEngineLoad;
-  // Use the published URL, including the host's asset token and cache version.
-  const source = document.querySelector('script[data-voxel-engine]')?.src;
-  if (!source) return Promise.reject(new Error('房间布置资源尚未发布'));
-  roomEngineLoad = new Promise((resolve, reject) => {
-    const script = document.createElement('script');
-    script.src = source;
-    script.onload = () => window.PrivateCompanionHomeRoom3D ? resolve() : reject(new Error('体素引擎未就绪'));
-    script.onerror = () => { script.remove(); reject(new Error('房间布置资源加载失败')); };
-    document.head.appendChild(script);
-  }).finally(() => { roomEngineLoad = null; });
-  return roomEngineLoad;
-}
-
 async function openLiteRoomEditor(station) {
   if (window.CompanionShell?.section && !await backHome()) return;
   const ticket = navigationIntent, key = layoutKey();
@@ -100,8 +83,8 @@ async function openLiteRoomEditor(station) {
       return;
     }
     if (!window.PrivateCompanionHomeRoom3D && !roomEngineLoad) toast('正在加载房间布置工具…');
-    await loadRoomEditorEngine();
-    if (!stillCurrent() || arrangementDraft || roomEditorClosing) return;
+    await loadRoomEngine();
+    if (!stillCurrent() || !litePerformanceMode || arrangementDraft || roomEditorClosing) return;
     const mount = $('[data-voxel-room]');
     if (!mount || !$('#shellSide')) return;
     // The compact stage expands before the engine measures the canvas.

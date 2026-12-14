@@ -135,6 +135,17 @@ https://github.com/menglimi/astrbot_plugin_private_companion
 - 使用官方发布的完整交付包 ZIP 在 AstrBot WebUI 中选择「从本地上传」安装。
 - 手动安装时，将完整插件目录放入 AstrBot 插件目录，并确保目录名为 `astrbot_plugin_private_companion`（例如 `C:\Users\<用户名>\.astrbot\data\plugins\astrbot_plugin_private_companion`）。
 
+#### 小屋角色与可选模块
+
+> **陪伴小屋的角色功能尚处于探索阶段，目前效果不佳。**
+
+在「陪伴小屋 → 外观与设置 → 可选模块」或「角色工坊 → 管理模块」中，可以单独下载、更新和移除模块。
+
+- **角色动画工作台**用于选择动作模板、生成角色和服装形象、审核结果。小屋可以直接展示已保存的形象，长按角色可将其抱起，松手放下。
+- **MiSans 字体**提供常规和半粗字重。小屋默认使用系统字体。
+
+AstrBot 按 Dashboard 账号保存模块，逐文件校验大小和 SHA-256 后更新。移除工作台会保留模板、角色和草稿。[模块仓库](https://github.com/menglimi/astrbot_plugin_private_companion_modules)
+
 #### 低配浏览与性能调优
 
 如果浏览器设备配置较低或远程访问首页 3D 小屋感到卡顿，可在陪伴小屋「资料与维护 → 性能调优」或「外观与设置」中随时开启 **「关闭 3D 小屋场景渲染（仅保留轻量文字入口）」**：

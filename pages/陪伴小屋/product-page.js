@@ -28,6 +28,7 @@ window.CompanionProduct = (() => {
   const states = {planned:"待开始", active:"进行中", paused:"已暂停", completed:"已完成", cancelled:"已取消",
     written:"已保存", proposed:"待确认", achieved:"已达成", retired:"已归档", running:"运行中", new:"尚未启动", stopped:"已停止"};
   const errors = {staging_not_initialized:"角色数据尚未就绪，请在「账号与会话」保存角色映射；首次设置已保留，已保存可重新读取状态。", staging_host_terminated:"角色已停止，重新打开插件页面即可恢复。",
+    route_not_found:"AstrBot 尚未加载此接口，请在插件管理中重载陪伴插件。",
     dashboard_identity_required:"请从已登录的 AstrBot 管理界面打开陪伴小屋。", core_access_required:"当前账号没有管理权限。",
     perception_request_invalid:"感知设置内容无效，请核对当前设置后再保存。",
     perception_provider_unavailable:"感知服务尚未就绪，请核对模块运行状态。",
@@ -820,8 +821,14 @@ window.CompanionProduct = (() => {
      只转发 message、会丢掉信封其余字段。所以取码要看两处，不能只认 data.code；
      下面 api() 里的英文措辞兜底只是老桥接形态的退路。 */
   const CODE = /^[a-z][a-z0-9_]{2,60}$/;
-  const codeOf = wrapped => wrapped?.data?.code
-    || (CODE.test(wrapped?.message || "") ? wrapped.message : "") || "";
+  function responseCode(message) {
+    if (typeof message !== "string") return "";
+    if (/^(未找到该路由|route (?:was )?not found|no matching route)[。.]?$/i.test(message.trim())) {
+      return "route_not_found";
+    }
+    return CODE.test(message) ? message : "";
+  }
+  const codeOf = wrapped => wrapped?.data?.code || responseCode(wrapped?.message);
   /* The current Dashboard bridge resolves the inner ``data`` object.  Older
      bridges can still return the whole envelope, while some legitimate inner
      payloads use ``status: "ok"`` for their own diagnostic state.  Envelope
@@ -959,7 +966,7 @@ window.CompanionProduct = (() => {
          机器码本身是一份服务端回执：除连接层/宿主内部错误外，都按 confirmed
          交给调用方；否则一次明确回绝会被当成「结果未知」反复核对。 */
       const code = (typeof error?.code === "string" && error.code)
-        ? error.code : (CODE.test(error?.message || "") ? error.message : "");
+        ? error.code : responseCode(error?.message);
       if (code) {
         const confirmed = error.confirmed === true || !isUncertainCode(code);
         const details = error?.details && typeof error.details === "object" ? error.details : undefined;

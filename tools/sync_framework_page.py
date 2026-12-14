@@ -149,7 +149,8 @@ def publish(*, check=False, preview=None):
     files = {p.relative_to(SOURCE).as_posix(): normalized_payload(p, p.read_bytes())
              for p in sorted(SOURCE.rglob("*"))
              if p.is_file() and p.name not in {"index.html", "page-build.json", "shell-preview.html", "shell-preview-mock.html"}
-             and p.suffix.lower() not in {".bak", ".backup"} and "__pycache__" not in p.parts}
+             and p.suffix.lower() not in {".bak", ".backup"}
+             and "__pycache__" not in p.parts and "node_modules" not in p.parts}
     files.update(projected)
     asset_hashes = {name: hashlib.sha256(payload).hexdigest() for name, payload in sorted(files.items())}
 

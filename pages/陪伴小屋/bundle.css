@@ -543,10 +543,8 @@
 }
 
 /* styles.css */
-@font-face{font-family:MiSans;src:url("assets/MiSans-Regular.woff2") format("woff2");font-weight:400;font-display:swap}
 /* 右侧滚动条槽位常驻：切页内容高度变化时不再引起整页抖动；统一粘性顶栏滚屏安全区 */
 html{scrollbar-gutter:stable;scroll-padding-top:var(--shell-scroll-pad-top,var(--sp-4));scroll-padding-bottom:calc(var(--sp-6) + var(--shell-safe-bottom,env(safe-area-inset-bottom,0px)))}
-@font-face{font-family:MiSans;src:url("assets/MiSans-Demibold.woff2") format("woff2");font-weight:600;font-display:swap}
 :root{font-family:MiSans,"Microsoft YaHei","PingFang SC",system-ui,sans-serif;font-size:var(--fs-lead);color:var(--ink);background:var(--bg);font-synthesis:none}
 /* 色板不在这里声明。这里曾有四套硬编码色板（mist/night/grove/coral）把 --bg/--ink/--accent
    这些旧变量名重新赋值，优先级高于 tokens.css，于是 tokens-bridge.css 里那条
@@ -31859,21 +31857,8 @@ button.maint-ranking-row:hover .maint-ranking-label { color: var(--t-text-strong
    3D 部分由 entrance.js 通过体素控制器的公开接口驱动，
    这里只管启动幕、波纹光晕与 UI 浮现——纯 DOM，不碰 canvas。 */
 
-/* === 启动幕 ===
- *
- * 体素包 677 KB，是首屏唯一一个「到了才画得出小屋」的资源。在它解析完
- * 之前 app.js 的 mountStage() 不会执行，而首屏闸门（tokens.css 的
- * `data-room-ready`）把 body 设成 visibility:hidden——于是那段时间用户
- * 面对的是一整屏空白，然后所有东西一起冒出来。这正是用户报的
- * 「小屋加载过慢，UI 全部显示后小屋对应的卡片才生硬地补齐」。
- *
- * 这一层幕把它填掉：一个铺满视口的软底、一段只播一遍的角色动图和一行提示。
- * 减少动态效果时不加载动图，只留下静态光晕。它不假装是小屋（那样反而更像加载失败），
- * 只是让这段等待看起来是「正在打开」，而不是「页面坏了」。
- *
- * visibility:visible 是这里的关键：首屏闸门把 body 设成 hidden，
- * visibility 会继承，但子元素可以自己改回 visible——靠这一条，
- * 幕才能在闸门关闭期间照常显示。 */
+/* 启动幕在 body 隐藏期间独立可见。先用 CSS 搭建小屋，
+   加载较慢时再淡入一张角色动图。轻量和减少动效模式使用静态小屋。 */
 .room-boot{
   position:fixed;
   inset:0;
@@ -31894,51 +31879,107 @@ button.maint-ranking-row:hover .maint-ranking-label { color: var(--t-text-strong
   visibility:hidden;
   pointer-events:none;
 }
-.room-boot-glow{
-  position:absolute;
-  inset:0;
-  margin:auto;
-  width:min(220px,90%);
-  aspect-ratio:1;
-  border-radius:50%;
-  background:radial-gradient(circle,var(--t-accent-quiet) 0%,transparent 70%);
-  animation:room-boot-breathe 1.9s ease-in-out infinite;
-}
 .room-boot-visual{
   position:relative;
   display:grid;
   place-items:center;
-  width:min(300px,68vw);
-  height:min(300px,38svh);
+  width:min(224px,65vw);
+  height:min(188px,38svh);
 }
 .room-boot-gif{
-  position:relative;
-  z-index:1;
+  position:absolute;
   width:100%;
   height:100%;
   object-fit:contain;
+  opacity:0;
+  transition:opacity .2s ease;
 }
-/* 只动 opacity 与 transform：等待期间不该有重排。 */
-@keyframes room-boot-breathe{
-  0%,100%{opacity:.35;transform:scale(.72)}
-  50%{opacity:.9;transform:scale(1)}
+.has-boot-image .room-boot-gif{opacity:1}
+.has-boot-image .room-boot-voxel{opacity:0}
+.room-boot-voxel{
+  position:relative;
+  width:160px;
+  height:136px;
+  transition:opacity .2s ease;
+  filter:drop-shadow(0 9px 7px rgb(27 57 45 / .13));
+}
+.room-boot-voxel span{
+  position:absolute;
+  animation:room-boot-build .42s cubic-bezier(.2,.8,.3,1) backwards;
+}
+.boot-island{
+  left:4px;top:49px;width:152px;height:86px;
+  background:linear-gradient(90deg,#ad794b 50%,#84593d 50%);
+  clip-path:polygon(50% 0,100% 42%,100% 58%,50% 100%,0 58%,0 42%);
+}
+.boot-island::before,.boot-house::after,.boot-tree::before,.boot-roof::before{
+  content:"";
+  position:absolute;
+}
+.boot-island::before{
+  inset:0 0 14px;
+  background:#8eba73;
+  clip-path:polygon(50% 0,100% 50%,50% 100%,0 50%);
+}
+.room-boot-voxel .boot-tree{
+  left:34px;top:50px;width:8px;height:36px;
+  background:#85563d;
+  animation-delay:80ms;
+}
+.boot-tree::before{
+  left:-12px;bottom:9px;width:32px;height:50px;
+  background:linear-gradient(90deg,#539863 50%,#2f6d50 50%);
+  clip-path:polygon(37% 0,63% 0,63% 20%,82% 20%,82% 45%,100% 45%,100% 90%,50% 100%,0 90%,0 45%,18% 45%,18% 20%,37% 20%);
+}
+.room-boot-voxel .boot-house{
+  left:51px;top:31px;width:78px;height:80px;
+  background:linear-gradient(90deg,#ffe4ad 52%,#c9956a 52%);
+  clip-path:polygon(26% 0,100% 23%,100% 77%,52% 100%,0 76%,0 24%);
+  animation-delay:150ms;
+}
+.boot-house::after{
+  left:45px;top:38px;width:14px;height:38px;
+  background:#734e3e;
+  transform:skewY(-26deg);
+}
+.room-boot-voxel .boot-roof{
+  left:43px;top:9px;width:94px;height:64px;
+  background:#215d57;
+  clip-path:polygon(0 59%,10% 59%,10% 44%,20% 44%,20% 31%,30% 31%,30% 23%,65% 0,65% 7%,75% 7%,75% 20%,85% 20%,85% 34%,95% 34%,95% 47%,100% 47%,100% 62%,56% 100%,56% 86%,45% 86%,45% 71%,35% 71%,35% 57%,26% 57%,26% 52%,18% 64%,18% 77%,0 70%);
+  animation-delay:240ms;
+}
+.boot-roof::before{
+  inset:0;
+  background:repeating-linear-gradient(150deg,#54a28d 0 9px,#407f73 9px 13px);
+  clip-path:polygon(27% 30%,65% 0,100% 44%,100% 52%,56% 91%);
+}
+.room-boot-voxel .boot-window{
+  left:64px;top:65px;width:8px;height:8px;
+  color:#ffce62;
+  background:currentColor;
+  box-shadow:10px 0 currentColor,0 10px currentColor,10px 10px currentColor,5px 5px 0 7px #936143;
+  transform:skewY(25deg);
+  animation:room-boot-light 1.55s .44s ease-in-out infinite alternate;
+}
+@keyframes room-boot-build{
+  from{opacity:0;transform:translateY(-12px)}
+  to{opacity:1;transform:translateY(0)}
+}
+@keyframes room-boot-light{
+  from{color:#f9ac4f}
+  to{color:#fffac1;filter:drop-shadow(0 0 6px #ffcb5d)}
 }
 .room-boot-text{
-  /* 这里原来写的是 `var(--fs-1,13px)` —— --fs-1 这个令牌不存在。
-     字号尺度重做时令牌改名成了语义档位（micro/tiny/body/…），
-     这一页没跟着改，于是它一直吃 fallback 的 13px：
-     表面上显示正常，实际上字号设置与密度两维对这一行完全无效。
-     等价替换为 --fs-body（13.5px，与 fallback 同一级），并去掉 fallback——
-     留着 fallback 会让将来再写错名字时继续静默生效，而不是当场暴露。 */
   font-size:var(--fs-body);
-  letter-spacing:.04em;
   color:var(--t-text-soft);
 }
-/* 减少动效：不呼吸，只留静态提示。 */
 @media (prefers-reduced-motion: reduce){
-  .room-boot-glow{animation:none;opacity:.7;transform:none}
+  .room-boot,.room-boot-visual *{animation:none!important;transition:none!important}
 }
-:root:is([data-motion="low"],[data-motion="off"]) .room-boot-glow{animation:none;opacity:.7;transform:none}
+:root:is([data-motion="low"],[data-motion="off"],[data-performance-mode="lite"]) .room-boot-voxel span{
+  animation:none;
+}
+:root[data-room-ready] .room-boot-voxel span{animation-play-state:paused}
 
 /* === 波纹 ===
    三层同心光环从容器中心摊开，错开 160ms 出发。
@@ -32005,7 +32046,7 @@ button.maint-ranking-row:hover .maint-ranking-label { color: var(--t-text-strong
 
 /* === UI 浮现 ===
  * 由实际拉远完成后的 entrance-reveal 启动，不按页面加载时间猜测。
- * 先留 90ms 的落定缓冲，导航轻移入，状态和内容面板依次上浮，
+ * 镜头落定后导航轻移入，状态和内容面板依次上浮，
  * 最后才出现小屋操作面；没有缩放字体或弹簧过冲。
  * 隐藏期间仍保留所有布局空间，落场不会改变小屋的目标矩形。
  */
@@ -32028,17 +32069,17 @@ button.maint-ranking-row:hover .maint-ranking-label { color: var(--t-text-strong
 .is-entrance.entrance-reveal .stage-region .stage-furniture-strip,
 .is-entrance.entrance-reveal .stage-region .stage-overlay,
 .is-entrance.entrance-reveal .stage-region .voxel-hint{
-  animation:entrance-ui var(--entrance-ui-duration,620ms) cubic-bezier(.22,1,.36,1) both;
-  animation-delay:calc(var(--entrance-ui-pause,90ms) + var(--entrance-delay,0ms));
+  animation:entrance-ui var(--entrance-ui-duration,380ms) cubic-bezier(.22,1,.36,1) both;
+  animation-delay:calc(var(--entrance-ui-pause,40ms) + var(--entrance-delay,0ms));
 }
 .is-entrance .rail{--entrance-delay:0ms;--entrance-from-x:-12px;--entrance-from-y:0px}
-.is-entrance .stage-region .stage-role{--entrance-delay:70ms;--entrance-from-y:6px}
-.is-entrance .stage-region .home-environment{--entrance-delay:110ms;--entrance-from-y:4px}
-.is-entrance .shell-side{--entrance-delay:110ms;--entrance-from-x:12px;--entrance-from-y:4px}
-.is-entrance .shell-panel{--entrance-delay:170ms;--entrance-from-y:16px}
-.is-entrance .stage-region .stage-furniture-strip{--entrance-delay:210ms;--entrance-from-y:10px}
+.is-entrance .stage-region .stage-role{--entrance-delay:40ms;--entrance-from-y:6px}
+.is-entrance .stage-region .home-environment{--entrance-delay:70ms;--entrance-from-y:4px}
+.is-entrance .shell-side{--entrance-delay:70ms;--entrance-from-x:8px;--entrance-from-y:4px}
+.is-entrance .shell-panel{--entrance-delay:100ms;--entrance-from-y:10px}
+.is-entrance .stage-region .stage-furniture-strip{--entrance-delay:130ms;--entrance-from-y:6px}
 .is-entrance .stage-region .stage-overlay,
-.is-entrance .stage-region .voxel-hint{--entrance-delay:240ms;--entrance-from-y:4px}
+.is-entrance .stage-region .voxel-hint{--entrance-delay:150ms;--entrance-from-y:4px}
 @keyframes entrance-ui{
   from{opacity:0;transform:translate3d(var(--entrance-from-x,0px),var(--entrance-from-y,10px),0)}
   to{opacity:1;transform:translate3d(0,0,0)}
@@ -40686,3 +40727,76 @@ html[data-brand-icon-state="custom"] #homeShell .rail-brand .brand-symbol > [dat
     transform:none;
   }
 }
+
+/* room-animation.css */
+dialog.cottage-animation {
+  position:fixed; inset:0; box-sizing:border-box; padding:0; margin:auto; overflow:hidden;
+  width:100%; max-width:100%; height:100dvh; max-height:100dvh; background:white;
+  border:0; border-radius:0;
+}
+dialog.cottage-animation::backdrop {background:#142e2b66}
+.cottage-animation iframe {border:0;width:100%;height:100%;display:block}
+.stage-overlay.home-only [data-room-animation][aria-pressed="true"] {color:var(--accent,#21705c)}
+.stage-role-card-heading:has(~ .stage-overlay [data-room-animation]) {max-width:calc(100% - 222px)}
+@media(max-width:600px){
+  .stage-role-card-heading:has(~ .stage-overlay [data-room-animation]) {max-width:calc(100% - 176px)}
+  .stage-overlay.home-only .stage-overlay-button {padding:0 7px;gap:3px}
+  .stage-overlay.home-only [data-voxel-reset] {font-size:0;gap:0}
+}
+
+dialog.cottage-role-picker{overflow:auto;overscroll-behavior:contain;color:var(--t-text,#263a36);background:var(--t-canvas,#f6f8f4)}
+.role-hub{box-sizing:border-box;min-height:100%;padding:clamp(18px,4vw,52px);background:radial-gradient(ellipse at 88% 7%,#c9e8d766,transparent 38%),linear-gradient(145deg,#f8faf5,#edf5ee)}
+.role-hub-content{width:min(960px,100%);margin:0 auto}
+.role-hub-header{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-bottom:clamp(28px,6vh,64px)}
+.role-hub-header>p{margin:0;color:#526d63;font-size:13px;letter-spacing:.055em}
+.role-hub-close{width:42px;min-width:42px;height:42px;border:1px solid #d8e5dc;border-radius:50%;background:#ffffffc7;color:#41584f;font-size:25px;line-height:1}
+.role-hub-status{padding:clamp(21px,3.5vw,36px);border:1px solid #d9e9de;border-radius:22px;background:#ffffffc9;box-shadow:0 14px 48px #3853420d}
+.role-hub-status.has-character{background:linear-gradient(110deg,#eef8ef,#fff 80%)}
+.role-hub-status.is-empty{background:linear-gradient(110deg,#f7f3e8,#fff 80%)}
+.role-hub-kicker{margin:0 0 10px;color:#678375;font-size:12px;font-weight:650;letter-spacing:.08em}
+.role-hub-status h1{margin:0;font-size:clamp(24px,4vw,36px);letter-spacing:-.03em}
+.role-hub-status>p:last-child{margin:10px 0 0;color:#62746a;font-size:14px;line-height:1.7}
+.role-hub-section-title{margin:28px 0 12px}
+.role-hub-section-title h2{margin:0;color:#273b34;font-size:16px}
+.role-hub-section-title p{margin:5px 0 0;color:#697a71;font-size:12px;line-height:1.65}
+.role-hub-actions{display:grid;grid-template-columns:minmax(0,1fr);gap:12px}
+.role-hub-generation{grid-template-columns:repeat(2,minmax(0,1fr))}
+.role-action-card{display:flex;min-height:148px;flex-direction:column;align-items:flex-start;gap:8px;padding:clamp(17px,2.7vw,26px);border:1px solid #dae6de;border-radius:18px;background:#ffffffd9}
+.role-action-card.is-primary{border-color:#bddbca;background:linear-gradient(145deg,#f2f8ef,#fff)}
+.role-action-card h3{margin:0;color:#2e4138;font-size:16px}
+.role-action-card p{margin:0;max-width:52ch;color:#65766c;font-size:12px;line-height:1.7}
+.role-action-button{margin-top:auto;min-height:38px;padding:0 14px;border:1px solid #d7e4da;border-radius:10px;background:#f8faf7;color:#344a3d;font-size:13px;font-weight:650}
+.role-action-button.is-primary{border-color:#216e55;background:#216e55;color:white}
+.role-action-button:hover,.role-hub-close:hover{filter:brightness(.97)}
+.role-hub-modules{display:flex;align-items:center;justify-content:space-between;gap:18px;margin-top:28px;padding:18px 20px;border:1px solid #dce7dd;border-radius:16px;background:#ffffffb8}
+.role-hub-modules h2{margin:0;color:#2e4138;font-size:14px}
+.role-hub-modules p{margin:5px 0 0;color:#697a71;font-size:12px;line-height:1.6}
+@media(max-width:620px){.role-hub{padding:16px}.role-hub-header{margin-bottom:23px}.role-hub-generation{grid-template-columns:1fr}.role-action-card{min-height:128px}.role-hub-section-title{margin-top:21px}}
+@media(max-width:540px){.role-hub-modules{align-items:flex-start;flex-direction:column;margin-top:20px;padding:15px}}
+
+.cottage-module-dialog{box-sizing:border-box;width:min(720px,calc(100% - 24px));max-width:720px;max-height:min(88dvh,860px);padding:0;border:1px solid #dce8de;border-radius:22px;background:#f7faf6;color:#273b34;box-shadow:0 22px 80px #173c2c32}
+.cottage-module-dialog::backdrop{background:#142e2b88;backdrop-filter:blur(4px)}
+.cottage-module-shell{display:grid;gap:14px;padding:clamp(18px,4vw,30px)}
+.cottage-module-header{display:flex;align-items:flex-start;justify-content:space-between;gap:18px}
+.cottage-module-header h2{margin:0;font-size:clamp(20px,3vw,25px)}
+.cottage-module-header p{margin:6px 0 0;color:#62766a;font-size:13px;line-height:1.6}
+.cottage-module-close{width:38px;height:38px;flex:0 0 38px;border:1px solid #dbe5dc;border-radius:50%;background:white;color:#40564b;font-size:24px;line-height:1}
+.cottage-module-list{display:grid;gap:10px;padding:2px}
+.cottage-module-card{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:14px;align-items:center;padding:16px;border:1px solid #dce6de;border-radius:16px;background:#fff}
+.cottage-module-card h3{margin:0;font-size:15px}
+.cottage-module-card p{margin:6px 0 0;color:#687a70;font-size:12px;line-height:1.65}
+.cottage-module-status{margin-top:9px;color:#55715f;font-size:12px}
+.cottage-module-feedback.is-error{color:#a33b3b}
+.cottage-module-action{min-height:38px;padding:0 14px;border:1px solid #216e55;border-radius:10px;background:#216e55;color:white;font-size:13px;font-weight:650;white-space:nowrap}
+.cottage-module-action.is-muted{border-color:#d6e2d8;background:#f5f8f4;color:#40564b}
+.cottage-module-action:disabled{opacity:.65}
+.cottage-module-feedback{margin:0;color:#55715f;font-size:12px;line-height:1.6}
+.cottage-module-footer{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.cottage-module-footer small{color:#748379;font-size:11px;line-height:1.5}
+.cottage-module-refresh{min-height:34px;padding:0 12px;border:1px solid #d6e2d8;border-radius:9px;background:#fff;color:#40564b;font-size:12px}
+@media(max-width:540px){.cottage-module-card{grid-template-columns:1fr}.cottage-module-action{justify-self:start}.cottage-module-footer{align-items:flex-start;flex-direction:column}}
+.cottage-module-actions{display:flex;flex-wrap:wrap;gap:8px}
+.cottage-module-feedback:empty{display:none}
+.cottage-module-refresh,.role-hub-modules button{flex-shrink:0}
+.role-hub-message{color:#9c3d32;font-size:14px}
+.role-hub-message:empty{display:none}
