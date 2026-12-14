@@ -4,6 +4,7 @@ Offsets refer to the stored, redacted text. A keyed input fingerprint preserves
 replay conflicts even when different credentials produce the same visible text.
 """
 
+from collections.abc import Mapping
 from dataclasses import replace
 import hashlib
 import hmac
@@ -11,6 +12,7 @@ import re
 import secrets
 
 from companion_v2.execution.models import encode
+from companion_v2.foundation.refs import ScopeKind
 
 
 PROFILE = "redacted-text.v1"
@@ -27,6 +29,10 @@ _URL = re.compile(r"((?:https?|ftp|postgres(?:ql)?|mysql|redis|mongodb(?:\+srv)?
 _ASSIGN = re.compile(
     r"""(?P<prefix>["']?(?:password|passwd|secret|api[_-]?key|access[_-]?token|refresh[_-]?token|authorization|client[_-]?secret|private[_-]?key|token|密码|口令|验证码|令牌|密钥|秘钥)["']?\s*(?:[:：=]|是|为)\s*)"""
     r"""(?P<value>"(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\.)*'|\[REDACTED\]|[^\s,;，。；&"'{}\[\]\r\n]+)""", re.I)
+
+_PRIVATE_ROLE_STATE_FIELDS = frozenset(("cycle", "health"))
+_PRIVATE_ROLE_STATE_TOP_KEYS = frozenset(("cycle_timeline", "cycle_feeling", "cycle_clock", "cycle_sources"))
+_PRIVATE_CONDITION_KINDS = frozenset(("cycle", "health"))
 
 
 def redact_text(value):
@@ -49,6 +55,31 @@ def redact_text(value):
         return match["prefix"] + replacement
     return _ASSIGN.sub(assignment, value)
 
+
+class PrivacyBoundaryEnforcer:
+    """Scope-aware privacy boundary helpers for group channels."""
+
+    @staticmethod
+    def strip_private_role_state(projected: Mapping, *, scope_kind) -> dict:
+        """Remove cycle and private health dimensions when projecting into a public group."""
+        result = dict(projected)
+        if scope_kind is not ScopeKind.GROUP:
+            return result
+        for key in _PRIVATE_ROLE_STATE_TOP_KEYS:
+            result.pop(key, None)
+        raw_values = result.get("values")
+        if isinstance(raw_values, Mapping):
+            values = dict(raw_values)
+            for field in _PRIVATE_ROLE_STATE_FIELDS:
+                values.pop(field, None)
+            conditions = values.get("conditions")
+            if isinstance(conditions, list):
+                values["conditions"] = [
+                    item for item in conditions
+                    if not (isinstance(item, Mapping) and item.get("kind") in _PRIVATE_CONDITION_KINDS)
+                ]
+            result["values"] = values
+        return result
 
 def prepare_message(runtime, record):
     safe = redact_text(record.payload)
