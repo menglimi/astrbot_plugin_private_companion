@@ -148,6 +148,23 @@ def has_state_clue(text: object) -> bool:
     return False
 
 
+_PROACTIVE_ACTIVITY_SHIFT_RE = re.compile(
+    r"(?:我去|先去|准备去|正往|正在往|刚到|到了|回到|刚回|进宿舍|回宿舍|上楼|下楼|出门|"
+    r"去食堂|在食堂|打饭|去图书馆|在图书馆|去教室|去超市|去洗澡|冲个?热水澡|洗完澡|吹干?头发|"
+    r"去洗漱|钻进?被窝|准备睡|先睡啦|泡了?杯|热了?杯)"
+)
+
+
+def has_proactive_activity_shift(text: object) -> bool:
+    """Lightweight transition detector strictly for delivered proactive messages (which carry no ``<pc_meta>``)."""
+    if not isinstance(text, str):
+        return False
+    cleaned = _ZERO_WIDTH_RE.sub("", text).strip()
+    if not cleaned:
+        return False
+    return _PROACTIVE_ACTIVITY_SHIFT_RE.search(cleaned) is not None
+
+
 def is_trivial_phatic_dialogue(text: object) -> bool:
     """0ms purely structural pre-filter (zero natural-language wordlists).
 
@@ -676,7 +693,8 @@ def evaluate_state_maintain_gate(
     if isinstance(state_delta, Mapping):
         needs = state_delta.get("needs_maintain")
         mood_shift = _bounded_str(state_delta.get("mood_shift"))
-        activity = _bounded_str(state_delta.get("activity"))
+        activity = _bounded_str(state_delta.get("activity") or state_delta.get("busy"))
+        location = _bounded_str(state_delta.get("location") or state_delta.get("room"), limit=120)
         if type(needs) is bool:
             if not needs:
                 return StateMaintainGateDecision(
@@ -689,7 +707,15 @@ def evaluate_state_maintain_gate(
                 reason="state_delta_true",
                 source="trailing_meta",
                 mood_shift=mood_shift,
-                activity=activity,
+                activity=activity or location,
+            )
+        if mood_shift or activity or location:
+            return StateMaintainGateDecision(
+                should_run=True,
+                reason="state_delta_true",
+                source="trailing_meta",
+                mood_shift=mood_shift,
+                activity=activity or location,
             )
 
     if isinstance(laya_state_delta, str):

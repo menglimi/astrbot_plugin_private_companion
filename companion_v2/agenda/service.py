@@ -7,12 +7,12 @@ an accepted claim can therefore be recovered without assuming an external attemp
 from __future__ import annotations
 
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timedelta
 import json
 from typing import Callable, Mapping
 
 from companion_v2.foundation.outcome import Outcome
-from companion_v2.foundation.refs import OperationRef, ReferenceValidationError, SubjectKind, SubjectRef
+from companion_v2.foundation.refs import OperationRef, ReferenceValidationError, SubjectKind, SubjectRef, normalize_utc
 from companion_v2.identity_policy.models import AuthorizationTier, ResolvedIdentity
 from companion_v2.identity_policy.object_access import ObjectAccessPolicy
 from companion_v2.identity_policy.repository import PersistentIdentityDirectory
@@ -22,10 +22,13 @@ from companion_v2.storage.repositories import OperationRepository
 from companion_v2.storage.runtime import StorageRuntime
 
 from .models import (
-    AgendaError, AgendaReceipt, AgendaTarget, DueClaim, DueCursor, DuePage, LocalPreparation,
+    AgendaError, AgendaReceipt, AgendaTarget, DueClaim, DueCursor, DuePage, Frequency, LocalPreparation,
     Memo, MemoCursor, Reminder, Schedule, encode, fingerprint, open_item_expiry, opaque, stamp,
 )
 from .repository import AgendaRepository
+
+
+PROMISED_CALLBACK_MEMO_PREFIX = "promise-cb-"
 
 
 def require(result: Outcome):
@@ -194,6 +197,57 @@ class AgendaService:
             return AgendaReceipt("", "", memo_id, 1, "active")
         return self._command(actor, target, "memo.create", operation, expected_role_revision,
                              [memo_id, title, body, schedule, purpose], observed_at, mutate)
+
+    def register_promised_open_loop(
+        self,
+        *,
+        target: AgendaTarget,
+        creator: ResolvedIdentity,
+        activity: str,
+        minutes: int,
+        timezone_name: str = "Asia/Shanghai",
+        observed_at: datetime,
+        source_excerpt: str = "",
+    ) -> Memo:
+        """Trusted internal registration for role-promised timely callback ``open_loop`` memos."""
+        now = normalize_utc(observed_at, field="promised callback observed_at")
+        clean_act = " ".join(str(activity or "").split())[:60]
+        if not clean_act:
+            raise AgendaError("invalid_agenda_text", "promised callback activity cannot be blank")
+        bounded_minutes = max(5, min(180, int(minutes)))
+        tz_name = str(timezone_name or "Asia/Shanghai").strip() or "Asia/Shanghai"
+        try:
+            sched = Schedule(now + timedelta(minutes=bounded_minutes), tz_name, Frequency.ONCE)
+        except AgendaError:
+            sched = Schedule(now + timedelta(minutes=bounded_minutes), "Asia/Shanghai", Frequency.ONCE)
+        expires_at = sched.anchor + timedelta(minutes=45)
+        memo_id = PROMISED_CALLBACK_MEMO_PREFIX + fingerprint([target.key, stamp(now), clean_act])[:20]
+        title = f"约定回访：{clean_act}"
+        excerpt = " ".join(str(source_excerpt or "").split())[:160]
+        body = excerpt or f"角色在私聊中约定去{clean_act}，预计约{bounded_minutes}分钟后主动回访。"
+        with self.runtime.transaction() as connection:
+            existing_rows = connection.execute(
+                "SELECT memo_id FROM agenda_memos WHERE target_key = ? AND state = 'active' AND memo_id LIKE ?",
+                (target.key, PROMISED_CALLBACK_MEMO_PREFIX + "%"),
+            ).fetchall()
+            for row in existing_rows:
+                old_id = row["memo_id"]
+                if old_id == memo_id:
+                    continue
+                old_memo = self.repository.memo(old_id)
+                if old_memo is not None and old_memo.followup_count == 0:
+                    retired = replace(old_memo, revision=old_memo.revision + 1, state="completed")
+                    self.repository.save_memo(retired, expected_revision=old_memo.revision, now=now)
+            existing = self.repository.memo(memo_id)
+            if existing is not None:
+                return existing
+            memo = Memo(
+                memo_id, target, 1, "active", title, body, False, sched, 0, 0, creator,
+                purpose="open_loop", expires_at=expires_at, created_at=now,
+            )
+            self.repository.save_memo(memo, expected_revision=0, now=now)
+            self._register("memo", memo_id, target)
+            return memo
 
     def change_memo(
         self, actor: ResolvedIdentity, *, target: AgendaTarget, memo_id: str, action: str,

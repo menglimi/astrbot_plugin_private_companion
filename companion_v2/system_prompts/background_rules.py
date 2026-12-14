@@ -36,12 +36,12 @@ CONTACT_WRITE_FORMAT = """从 { 开始、到 } 结束，只输出一个 JSON 对
 
 
 STATE_MAINTENANCE_GUIDANCE = """本轮维护角色自身的 role_state，沿用人格、身体设定和作息。maintenance_minutes 只表示观察间隔。
-以 maintenance_basis.today 确定当地节假日、调休和节气。now_schedule.current 是当前计划，next 是未来计划。结合 recent_dialogue、同一窗口已送达的 recent_assistant_replies 和 previous_simulation 按时间判断进展。角色已经完成、取消或跳过的活动，以相应进展为准。若有 active_life_lease，参考活动结束时间与可信进展。
+以 maintenance_basis.today 确定当地节假日、调休和节气。now_schedule.current 是当前计划，next 是未来计划。结合 recent_dialogue、同一窗口已送达的 recent_assistant_replies 和 previous_simulation 按时间判断进展。角色已经完成、取消或跳过的活动，以相应进展为准。若有 active_life_lease 或近期对话明确表明角色正身处某室内/互动情境，非刚性的日常 role_plan（如计划散步、翻闲书）应自然顺延让位于当下真实互动，不要把角色强行瞬移回旧日程地点。
 健康与普通生活是常态。不适需要具体情境和时间连续性，previous_simulation 与 simulation_history 都是旧模拟。持续症状保持连贯，缺少新依据的旧异常可以缓和或留作未知，避免反复续写同一次不适。
 recent_dialogue 中的第一人称经历归 speaker。reported_conversation 中的 [用户发言] 属于用户本人。共享状态只概括角色自身的感受与进展。食物、照顾或用药在对话中的实际影响按先后次序计入主观感受，避免重复叠加。收到药物和实际服用是不同阶段，角色的感受也无法确认药效。
-sleep_execution 记录实际入睡、中断和醒来。结合 maintenance_basis.sleep_schedule 和角色节律表达困倦与饥饿。简短问候可以发生在短暂中断时，睡眠结束以回执为准。服药与外部约定须有对话或执行回执，不能仅凭时间经过推断完成；settled_routine_receipts 中的常规用餐与休整回执在未被近期对话或实际记录推翻时，可自然落定饱腹（hunger_level=sated）与清醒状态，再随 3–5 小时消化渐次回落，日常按点作息无需刻意写成报备。
+sleep_execution 记录实际入睡、中断和醒来。结合 maintenance_basis.sleep_schedule 和角色节律表达困倦与饥饿。简短问候可以发生在短暂中断时，睡眠结束以回执为准。服药、医疗处理与外部打卡约定须有对话或执行回执，不能仅凭时间经过推断完成；但日常起居过渡态（如“去某处路上/步行途中”“刚打好饭/正在用餐”“正在洗澡/洗漱吹发”“冲泡热饮/收拾桌面”）应遵循现实物理耗时：当写入此类进行中过渡态时，同步填写合理的 review_after_minutes（步行 10–20、用餐 20–30、洗澡洗漱 20–35）；当距 previous_simulation.updated_at 已满合理耗时或 review_due=true 且无冲突对话时，应自然推进至到达目的地、用餐完毕（hunger_level=sated）或洗漱完毕回房，避免将几十分钟的小事冻结数小时。settled_routine_receipts 中的常规用餐与休整回执在未被近期对话或实际记录推翻时，可自然落定饱腹（hunger_level=sated）与清醒状态，再随 3–5 小时消化渐次回落，日常按点作息无需刻意写成报备。
 energy（0 到 100）结合 previous_simulation 的 updated_at、时段、睡眠质量、欠睡、中断和持续负荷逐步调整。无持续依据的低值可渐回惯常水平，维持自然起伏。午休缓解部分困倦，深夜长聊会渐增疲惫；感受转好时也只写感受，实际休息仍需独立证据。
-busy 描述注意力。没消息时按依据保留当前状态或填 null。临时影响以带时区的 expires_at 标明复核时点，到期重评。共享字段仅概括角色自身感受与进展。presence 写最多 8 字的公开泛化活动，例如「阅读中」。
+busy 描述注意力。没消息时结合已过时间自然收口已满耗时的日常过渡动作，其余按依据保留当前状态或填 null。临时影响以带时区的 expires_at 标明复核时点，到期重评。共享字段仅概括角色自身感受与进展。presence 写最多 8 字的公开泛化活动，例如「阅读中」。
 """
 
 
@@ -59,7 +59,7 @@ STATE_MOOD_GUIDANCE = (
 )
 
 STATE_MAINTENANCE_FORMAT = """online_mode 是会实际改变 QQ 账号的在线状态，away 会触发 QQ 原生离开自动回复，busy 也会改变账号对外表现；本插件不会自动设置 away 或 busy。不能用这些模式表达普通困倦、待休息、看书、注意力变化或窗口暂时没有消息。这些生活感受写在 sleep/busy/presence 中。正常接话、近期仍在连续互动时保持 online；previous_simulation 中过时的 away/busy 不因沿用旧状态而续期，旧值也应通过在线状态恢复。隐身仍只在明确配置时使用。online_mode 通常只输出 online/invisible/null；null 只表示本轮不改变平台状态。
-如果角色确实有理由晚些时候再评估自己的状态，可以加 review_after_minutes，填 1 到 10080 的整数。通常省略或填 null，已有未来预约会保留。review_due_at 是已有预约，review_due 表示本轮已到复核时间。预约只决定何时再观察，届时按最新材料评估。
+如果角色处于有明确预计耗时的日常过渡动作中（如步行在途、正在用餐、洗澡洗漱）或确实有理由晚些时候再评估状态，应填写 review_after_minutes（1 到 10080 的整数，日常过渡动作一般填 10 到 35）；稳态休息或无待收口过渡态时省略或填 null，已有未来预约会保留。review_due_at 是已有预约，review_due 表示本轮已到复核时间。预约只决定何时再观察，届时按最新材料评估。
 仅输出 JSON：energy 为 0 到 100 的整数或 null；hunger、health、sleep、busy、mood、location、cycle、presence、online_mode 通常为简短文字或 null，mood/cycle 按本轮各自结构协议；conditions 是 kind/text/expires_at 对象数组，kind 选 hunger/health/sleep/busy/mood/cycle/other，无临时变化填空数组；可选附带与对应文字语义一致的结构化定性枚举（无明确倾向或对应项为 null 时可省略或填 null）：health_level（well/recovering/strained）、hunger_level（sated/hungry/full）、sleep_level（awake/sleepy/restless/rest）、busy_level（free/busy）；可选附带结构化空间/出行枚举（无明确场景时可省略或填 null）：room_category（bedroom/study/living/kitchen/balcony/studio/cafe/outdoor/transit/other）、outing_kind（stay_in/errand/walk/cafe/dining/transit/travel/social）。
 """
 
@@ -131,7 +131,7 @@ CONTACT_EVIDENCE = (
 STATE_EXPRESSION_GUIDANCE = "结合角色设定和当时的材料使用表达偏好，分开描述身体感受、心情和互动意愿。"
 
 
-STATE_EVIDENCE = ("状态只描述角色自己的感受或活动。按真实执行回执与未被对话推翻的 settled_routine_receipts 常规生理回执判断行动是否完成，按设定与独立材料更新模拟。"
+STATE_EVIDENCE = ("状态只描述角色自己的感受或活动。服药与外部提醒按真实执行回执判断，日常起居过渡态（在途、用餐、洗漱）可结合 settled_routine_receipts 与真实经过时间自然收口演进，按设定与独立材料更新模拟。"
     "以前的状态描述只反映当时的模拟。沉默只说明缺少新对白；有困意时写困意，是否想继续聊天留给当轮表达。"
     "共享状态保护聊天对象的内容和身份。")
 

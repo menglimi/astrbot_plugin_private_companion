@@ -484,6 +484,7 @@ class CoreReplyObservations:
         context, at = prepared["context"], self.session.now()
         trailing_meta = prepared.get("trailing_meta")
         state_delta = trailing_meta.get("state_delta") if isinstance(trailing_meta, dict) else None
+        room_hint = trailing_meta.get("room_hint") if isinstance(trailing_meta, dict) else None
         life_lease = trailing_meta.get("life_lease") if isinstance(trailing_meta, dict) else None
         if isinstance(state_delta, dict) and type(state_delta.get("needs_maintain")) is bool:
             epochs = getattr(getattr(self.session.application, "state_maintenance", None), "_input_epochs", None)
@@ -521,6 +522,65 @@ class CoreReplyObservations:
                 except Exception as error:
                     logger.debug("[CompanionV2] 活动租约写入跳过 error_type=%s", type(error).__name__)
             if state == "send_returned" and context.scope.kind is ScopeKind.PRIVATE:
+                effective_state_delta = state_delta
+                try:
+                    from companion_v2.role_work.state.continuity import (
+                        apply_foreground_state_overlay,
+                        extract_promised_callback_directive,
+                    )
+                    overlay_loc = ""
+                    if isinstance(room_hint, dict) and isinstance(room_hint.get("room"), str):
+                        overlay_loc = room_hint["room"].strip()
+                    elif isinstance(state_delta, dict) and isinstance(state_delta.get("location"), str):
+                        overlay_loc = state_delta["location"].strip()
+                    overlay_act = ""
+                    if isinstance(life_lease, dict) and not life_lease.get("done") and isinstance(life_lease.get("activity"), str):
+                        overlay_act = life_lease["activity"].strip()
+                    elif (
+                        isinstance(state_delta, dict)
+                        and state_delta.get("needs_maintain") is not False
+                        and isinstance(state_delta.get("activity"), str)
+                    ):
+                        overlay_act = state_delta["activity"].strip()
+                    if overlay_loc or overlay_act:
+                        apply_foreground_state_overlay(
+                            self.session.runtime,
+                            context,
+                            location=overlay_loc,
+                            activity=overlay_act,
+                            at=at,
+                        )
+                        if effective_state_delta is None:
+                            effective_state_delta = {
+                                "needs_maintain": True,
+                                "mood_shift": "",
+                                "activity": overlay_act or overlay_loc,
+                            }
+                    promise_dir = extract_promised_callback_directive(text, life_lease=life_lease)
+                    if promise_dir is not None:
+                        from companion_v2.agenda.models import AgendaTarget
+                        from companion_v2.agenda.service import AgendaService
+                        tz_name = "Asia/Shanghai"
+                        try:
+                            state_svc = getattr(self.session.application, "role_state", None)
+                            if state_svc is not None:
+                                st_vals, _ = state_svc.settings(context)
+                                if isinstance(st_vals, dict) and isinstance(st_vals.get("planning_timezone"), str) and st_vals["planning_timezone"]:
+                                    tz_name = st_vals["planning_timezone"]
+                        except Exception:
+                            pass
+                        target = AgendaTarget(context.scope, context.role_binding.role, context.actor.subject)
+                        AgendaService(self.session.runtime).register_promised_open_loop(
+                            target=target,
+                            creator=context.actor,
+                            activity=promise_dir["activity"],
+                            minutes=promise_dir["minutes"],
+                            timezone_name=tz_name,
+                            observed_at=at,
+                            source_excerpt=text,
+                        )
+                except Exception as error:
+                    logger.debug("[CompanionV2] 前台即时状态叠加或约定回访登记跳过 error_type=%s", type(error).__name__)
                 entry = self._deferred_inputs.get(prepared.get("turn_id"))
                 if entry is not None:
                     entry["stale_done"] = True
@@ -534,7 +594,7 @@ class CoreReplyObservations:
                     part for part in (user_text, text)
                     if isinstance(part, str) and part.strip()
                 )
-                if combined_text or isinstance(state_delta, dict):
+                if combined_text or isinstance(effective_state_delta, dict):
                     mark_stale = getattr(self.session.application.state_maintenance, "mark_dialogue_stale", None)
                     if callable(mark_stale):
                         turn_bundle = prepared.get("laya_turn_bundle") or prepared.get("turn_intent_bundle")
@@ -545,12 +605,12 @@ class CoreReplyObservations:
                                     text=combined_text,
                                     source="dialogue",
                                     at=at,
-                                    state_delta=state_delta,
+                                    state_delta=effective_state_delta,
                                     turn_intent_bundle=turn_bundle,
                                 )
                             except TypeError:
                                 try:
-                                    mark_stale(context, text=combined_text, source="dialogue", at=at, state_delta=state_delta)
+                                    mark_stale(context, text=combined_text, source="dialogue", at=at, state_delta=effective_state_delta)
                                 except TypeError:
                                     mark_stale(context, text=combined_text, source="dialogue", at=at)
                         except Exception as error:

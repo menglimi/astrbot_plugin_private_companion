@@ -266,6 +266,17 @@ def frame_active_sleep_state(result, sleep, *, at):
         if values.get("busy") is not None:
             values["busy"] = None
             values.pop("busy_level", None)
+        hunger_text = values.get("hunger")
+        if isinstance(hunger_text, str) and any(
+            kw in hunger_text for kw in ("睡前", "钻被窝", "准备喝", "还没喝", "温牛奶", "热牛奶")
+        ):
+            values["hunger"] = None
+        raw_conditions = values.get("conditions")
+        if isinstance(raw_conditions, (list, tuple)):
+            values["conditions"] = [
+                c for c in raw_conditions
+                if not (isinstance(c, dict) and c.get("kind") in ("sleep", "busy"))
+            ]
         framed_result = {**result, "values": values}
 
     if slept_minutes is not None:

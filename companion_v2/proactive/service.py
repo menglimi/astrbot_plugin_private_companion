@@ -278,7 +278,10 @@ def role_state_for_prompt(summary, purpose, *, injection_mode="full", intensity=
         if isinstance(sleep, dict):
             exec_state = sleep.get("state")
             if isinstance(exec_state, str) and exec_state in ("awake", "sleeping", "interrupted"):
-                result["sleep_execution"] = {"state": exec_state}
+                slim_sleep = {"state": exec_state}
+                if isinstance(sleep.get("sleep_progress_note"), str) and sleep["sleep_progress_note"].strip():
+                    slim_sleep["sleep_progress_note"] = sleep["sleep_progress_note"].strip()
+                result["sleep_execution"] = slim_sleep
             else:
                 result.pop("sleep_execution", None)
     return result or None
@@ -800,15 +803,40 @@ class ProactiveContacts:
     def _role_state_summary(self, context, at):
         if self.role_state is None:
             return None
+        state = None
+        framed_via_injection = False
         try:
-            state = self.role_state.read(context, at=at)
+            state = self.role_state.read(context, at=at, injection=True)
+            framed_via_injection = True
         except Exception:
-            return None
+            try:
+                state = self.role_state.read(context, at=at)
+            except Exception:
+                return None
         if not isinstance(state, dict) or state.get("state") in ("disabled", "unknown"):
             return None
+        if not framed_via_injection and isinstance(state.get("sleep_execution"), dict):
+            from companion_v2.role_work.state.service import frame_active_sleep_state
+            state, framed_sleep = frame_active_sleep_state(state, state["sleep_execution"], at=at)
+            state = {**state, "sleep_execution": framed_sleep}
         values = state.get("values") or {}
         if not isinstance(values, dict):
             return None
+        sleep_exec = state.get("sleep_execution")
+        if not (isinstance(sleep_exec, dict) and sleep_exec.get("state") == "sleeping"):
+            try:
+                from companion_v2.role_work.state.continuity import read_active_foreground_state_overlay
+                overlay = read_active_foreground_state_overlay(
+                    self.runtime, context, after_updated_at=state.get("updated_at"), now=at,
+                )
+            except Exception:
+                overlay = None
+            if overlay is not None:
+                values = dict(values)
+                if overlay.get("location"):
+                    values["location"] = overlay["location"]
+                if overlay.get("activity"):
+                    values["busy"] = overlay["activity"]
         summary = {}
         if isinstance(values.get("energy"), int):
             summary["energy"] = values["energy"]
@@ -833,7 +861,9 @@ class ProactiveContacts:
         sleep = state.get("sleep_execution")
         if isinstance(sleep, dict):
             summary["sleep_execution"] = {key: sleep[key] for key in (
-                "state", "awake_minutes", "sleep_pressure", "sleep_debt_minutes") if key in sleep}
+                "state", "awake_minutes", "slept_minutes", "minutes_until_wake",
+                "sleep_progress_note", "pre_bedtime_state_stale",
+                "sleep_pressure", "sleep_debt_minutes") if key in sleep}
         if summary:
             updated_at = state.get("updated_at")
             if isinstance(updated_at, str) and updated_at.strip():

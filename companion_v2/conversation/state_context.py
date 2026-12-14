@@ -447,9 +447,49 @@ class ConversationStateContext:
 
         scope_kind = getattr(getattr(context, "scope", None), "kind", None)
         feeling_only = injection_mode == "feeling_only" or intensity == 0
+        observe_dt = (
+            datetime.fromisoformat(snapshot["captured_at"])
+            if "captured_at" in snapshot
+            else at
+        )
+        state_for_projection = state
+        if (
+            not historical
+            and scope_kind is ScopeKind.PRIVATE
+            and isinstance(state, dict)
+            and not (isinstance(state.get("sleep_execution"), dict) and state["sleep_execution"].get("state") == "sleeping")
+        ):
+            try:
+                from companion_v2.role_work.state.continuity import read_active_foreground_state_overlay
+                overlay = read_active_foreground_state_overlay(
+                    self.service.runtime,
+                    context,
+                    after_updated_at=state.get("updated_at"),
+                    now=observe_dt,
+                )
+            except Exception:
+                overlay = None
+            if overlay is not None:
+                overlaid_vals = dict(state.get("values") or {})
+                if overlay.get("location"):
+                    overlaid_vals["location"] = overlay["location"]
+                    if overlay.get("room_category"):
+                        overlaid_vals["room_category"] = overlay["room_category"]
+                    if overlay.get("outing_kind"):
+                        overlaid_vals["outing_kind"] = overlay["outing_kind"]
+                    elif overlay.get("room_category") in ("bedroom", "study"):
+                        overlaid_vals.pop("outing_kind", None)
+                if overlay.get("activity"):
+                    overlaid_vals["busy"] = overlay["activity"]
+                state_for_projection = {
+                    **state,
+                    "values": overlaid_vals,
+                    "updated_at": overlay["recorded_at"],
+                }
+
         projection_policy = resolve_state_projection_policy(projection_style)
         projected_simulation = projection_policy.project(
-            state,
+            state_for_projection,
             scope_kind=scope_kind,
             cycle_hint_mode=cycle_hint_mode,
             feeling_only=feeling_only,
@@ -468,11 +508,29 @@ class ConversationStateContext:
                    if snapshot.get("projection_version") in (2, 3) else {}),
             }
         else:
+            state_age_minutes = None
+            raw_updated = state_for_projection.get("updated_at") if isinstance(state_for_projection, dict) else None
+            if isinstance(raw_updated, str) and raw_updated.strip():
+                try:
+                    upd_dt = datetime.fromisoformat(raw_updated)
+                    if upd_dt.tzinfo is not None and observe_dt.tzinfo is not None:
+                        state_age_minutes = max(0, round((observe_dt - upd_dt).total_seconds() / 60))
+                except (TypeError, ValueError):
+                    state_age_minutes = None
+            active_timing = self._build_active_activity_timing(
+                state_for_projection,
+                calendar_items,
+                observe_dt=observe_dt,
+                timezone_name=snapshot.get("schedule_timezone") or "Asia/Shanghai",
+                scope_kind=scope_kind,
+            )
             role_state_payload = {
                 "simulation": projected_simulation,
                 "activities": foreground_activities,
                 **({"observed_at": snapshot["captured_at"]}
                    if snapshot.get("projection_version") in (2, 3) else {}),
+                **({"state_age_minutes": state_age_minutes} if state_age_minutes is not None else {}),
+                **({"active_activity_timing": active_timing} if active_timing is not None else {}),
             }
         dial_payload = {"intensity": intensity}
         if humanized_max_facets:
@@ -500,6 +558,85 @@ class ConversationStateContext:
             result += (self._schedule_contribution(schedule_snapshot, context, at,
                 fallback_source=fallback_source),)
         return result
+
+    @staticmethod
+    def _build_active_activity_timing(
+        state_obj,
+        calendar_items,
+        *,
+        observe_dt: datetime,
+        timezone_name: str,
+        scope_kind,
+    ) -> dict | None:
+        from companion_v2.foundation.refs import ScopeKind
+        from zoneinfo import ZoneInfo
+
+        if scope_kind is not ScopeKind.PRIVATE or not isinstance(state_obj, dict):
+            return None
+        sleep_exec = state_obj.get("sleep_execution")
+        if isinstance(sleep_exec, dict) and sleep_exec.get("state") == "sleeping":
+            return None
+        try:
+            tz_obj = ZoneInfo(str(timezone_name or "Asia/Shanghai"))
+        except Exception:
+            tz_obj = ZoneInfo("Asia/Shanghai")
+
+        lease = state_obj.get("life_lease")
+        if isinstance(lease, dict) and lease.get("source_scope") != "group":
+            act = str(lease.get("activity") or "").strip()
+            raw_start = lease.get("updated_at")
+            rem = lease.get("remaining_minutes")
+            if act and isinstance(raw_start, str) and isinstance(rem, int) and rem > 0:
+                try:
+                    start_dt = datetime.fromisoformat(raw_start)
+                    if start_dt.tzinfo is None and observe_dt.tzinfo is not None:
+                        start_dt = start_dt.replace(tzinfo=observe_dt.tzinfo)
+                    elapsed_m = max(0, int((observe_dt - start_dt).total_seconds() // 60))
+                    hint = (
+                        f"该活动刚开始 {elapsed_m} 分钟（预计还需约 {rem} 分钟），现实中远未结束，本轮切勿直接快进收尾或瞬移到下一场所。"
+                        if elapsed_m <= 5 and rem >= 10
+                        else f"该活动已进行 {elapsed_m} 分钟（预计剩余约 {rem} 分钟），请按真实时间流速自然推进。"
+                    )
+                    return {
+                        "source": "life_lease",
+                        "activity": act,
+                        "started_at_local": start_dt.astimezone(tz_obj).strftime("%H:%M"),
+                        "elapsed_minutes": elapsed_m,
+                        "expected_remaining_minutes": rem,
+                        "pace_hint": hint,
+                    }
+                except (TypeError, ValueError):
+                    pass
+
+        for item in calendar_items or ():
+            if not isinstance(item, dict):
+                continue
+            title = str(item.get("title") or "").strip()
+            raw_s = item.get("start") or item.get("start_at")
+            raw_e = item.get("end") or item.get("end_at")
+            if not title or not isinstance(raw_s, str) or not isinstance(raw_e, str):
+                continue
+            try:
+                s_dt = datetime.fromisoformat(raw_s)
+                e_dt = datetime.fromisoformat(raw_e)
+                if s_dt.tzinfo is None and observe_dt.tzinfo is not None:
+                    s_dt = s_dt.replace(tzinfo=observe_dt.tzinfo)
+                if e_dt.tzinfo is None and observe_dt.tzinfo is not None:
+                    e_dt = e_dt.replace(tzinfo=observe_dt.tzinfo)
+                if s_dt <= observe_dt < e_dt:
+                    elapsed_m = max(0, int((observe_dt - s_dt).total_seconds() // 60))
+                    rem_m = max(1, int(round((e_dt - observe_dt).total_seconds() / 60.0)))
+                    return {
+                        "source": "schedule",
+                        "activity": title,
+                        "started_at_local": s_dt.astimezone(tz_obj).strftime("%H:%M"),
+                        "elapsed_minutes": elapsed_m,
+                        "expected_remaining_minutes": rem_m,
+                        "pace_hint": f"当前日程段已进行 {elapsed_m} 分钟（距计划结束约 {rem_m} 分钟）；若对话中已切换到其他场所或互动，以当前对话实况为准。",
+                    }
+            except (TypeError, ValueError):
+                continue
+        return None
 
     @staticmethod
     def _split_orchestrated_calendar(raw_calendar, *, focus_end, local_day_end):

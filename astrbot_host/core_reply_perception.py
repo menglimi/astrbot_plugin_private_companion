@@ -148,7 +148,10 @@ SLIM_EXPRESSION_STYLE_RULE = (
 SLIM_CROSS_WINDOW_RULE = "跨窗在场仅保持角色时空连续感，不跨窗泄露隐私。"
 SLIM_MEMBER_CLUE_RULE = "成员资料仅归属对应账号本人，按公开事实自然接话。"
 SLIM_TRAILING_META_RULE = (
-    "台词写完后，仅在确有收尾、越界或生活变化约定时，末尾附单行 <pc_meta>{closing,boundary,room_hint,life_lease}</pc_meta>。"
+    "台词写完后，仅在确有收尾、越界、场所切换或开始持续活动/约定时，在回复最末行附单行不可见 <pc_meta>{...}</pc_meta>（无信号则省略）："
+    "closing:true|false；boundary:\"push\"|\"harassment\"；room_hint:{\"room\":\"当前场所\"}；"
+    "state_delta:{\"needs_maintain\":true|false,\"activity\":\"当前动作\",\"mood_shift\":\"可选\"}；"
+    "life_lease:{\"activity\":\"正在/去做的事\",\"minutes\":5~240整数,\"callback\":true|false}（仅明确答应做完回来找对方时 callback:true）或结束时 {\"done\":true}。"
 )
 SLIM_SENT_CONTINUATION_RULE = (
     "已送达主动消息按序承接最近未完话头或邀约，只回最新一句、不补答旧消息，不加时间戳括号外壳。"
@@ -3110,6 +3113,31 @@ async def inject_core_reply_perception_context(event, request, *, native_context
                             gap["continuity_hint"] = _PROACTIVE_CONTINUITY_HINT
                     if gap is not None:
                         decoded["interaction_gap"] = gap
+                if prepared.get("zone_c_format") != "scene":
+                    source_before = (
+                        raw_private_context.get("before_input")
+                        if isinstance(raw_private_context, Mapping) and isinstance(raw_private_context.get("before_input"), list)
+                        else timeline["before_input"]
+                    )
+                    try:
+                        from zoneinfo import ZoneInfo
+                        tz_obj = ZoneInfo(str(clock["timezone"]))
+                        recv_dt = datetime.fromisoformat(timeline["input_received_at"])
+                        recent_clock = []
+                        for item in source_before[-4:]:
+                            if not isinstance(item, Mapping) or not isinstance(item.get("at"), str):
+                                continue
+                            item_dt = datetime.fromisoformat(item["at"])
+                            delta_m = max(0, round((recv_dt - item_dt).total_seconds() / 60))
+                            recent_clock.append({
+                                "speaker": str(item.get("speaker") or "unknown"),
+                                "local_time": item_dt.astimezone(tz_obj).strftime("%H:%M:%S"),
+                                "elapsed_minutes": delta_m,
+                            })
+                        if recent_clock:
+                            decoded["recent_turn_clock"] = recent_clock
+                    except Exception:
+                        pass
 
     proactive_slot = _extract_recent_proactive_slot(
         raw_private_context,

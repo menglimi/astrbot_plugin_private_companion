@@ -104,6 +104,7 @@ IDLE_REFRESH_MAX_MINUTES = 360
 DIALOGUE_STALE_PREFIX = "role.state.dialogue-stale.v1:"
 STATE_STALE_PREFIX = "role.state.stale.v1:"
 DIALOGUE_REFRESH_DEBOUNCE_SECONDS = 240
+EXPLICIT_TRANSITION_DEBOUNCE_SECONDS = 15
 DIALOGUE_STALE_FALLBACK_MINUTES = 15
 _REPORTED_USER_SPEECH_PREFIX = "[用户发言] "
 PROMPT = STATE_MAINTENANCE_GUIDANCE + STATE_MAINTENANCE_FORMAT
@@ -629,11 +630,17 @@ class StateMaintenance:
         return isinstance(saved, dict) and saved.get("state") == "queued"
 
     def _dialogue_debounce_until(self, context, now):
-        """Defer automatic state refresh until the 240s sliding quiet window expires after recent input."""
+        """Defer automatic state refresh until the sliding quiet window expires after recent input."""
         last_at = self._last_input_at.get(role_schedule_key(context))
         if last_at is None:
             return None
-        quiet_at = last_at + timedelta(seconds=DIALOGUE_REFRESH_DEBOUNCE_SECONDS)
+        stale = self._read_dialogue_stale(context)
+        debounce_seconds = (
+            EXPLICIT_TRANSITION_DEBOUNCE_SECONDS
+            if isinstance(stale, dict) and stale.get("transition") is True
+            else DIALOGUE_REFRESH_DEBOUNCE_SECONDS
+        )
+        quiet_at = last_at + timedelta(seconds=debounce_seconds)
         return quiet_at if quiet_at > now else None
 
     def _schedule_trailing_refresh(self, context, dirty_at):
@@ -910,6 +917,9 @@ class StateMaintenance:
     def _next_periodic_due(self, context, interval_minutes, now, *, calendar=None):
         """Schedule the next periodic check at the nearest calendar boundary inside the interval."""
         default_due = now + timedelta(minutes=interval_minutes)
+        lease_defer = self._life_lease_defer_until(context, now)
+        if lease_defer is not None and lease_defer > now:
+            return min(default_due, lease_defer) if lease_defer < default_due else lease_defer
         cal = calendar if calendar is not None else self._calendar(context, now)
         boundary_due = _next_calendar_boundary(cal, now=now, window_end=default_due)
         return boundary_due if boundary_due is not None else default_due
@@ -1637,6 +1647,10 @@ class StateMaintenance:
         transition_hit = gate.should_run and gate.source in (
             "trailing_meta", "laya_bundle", "laya_state_delta", "heuristic",
         )
+        if not transition_hit and source == "proactive":
+            from companion_v2.role_work.background_gate import has_proactive_activity_shift
+            if not is_trivial_phatic_dialogue(text) and has_proactive_activity_shift(text):
+                transition_hit = True
         if not force and not transition_hit:
             if source != "dialogue":
                 return False
@@ -1659,7 +1673,8 @@ class StateMaintenance:
                     stale_elapsed = True
             if not stale_elapsed:
                 return False
-        due_at = stamp(now + timedelta(seconds=DIALOGUE_REFRESH_DEBOUNCE_SECONDS))
+        debounce_sec = EXPLICIT_TRANSITION_DEBOUNCE_SECONDS if (transition_hit or force) else DIALOGUE_REFRESH_DEBOUNCE_SECONDS
+        due_at = stamp(now + timedelta(seconds=debounce_sec))
         already_marked = self._read_dialogue_stale(context) is not None
         pulled_earlier = row["next_at"] > due_at
         marker_doc = {

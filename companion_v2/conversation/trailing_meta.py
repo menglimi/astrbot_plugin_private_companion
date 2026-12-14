@@ -52,7 +52,8 @@ TRAILING_META_STATIC_INSTRUCTION = (
     "state_delta（{\"needs_maintain\":true/false,\"mood_shift\":\"简短变化\",\"activity\":\"简短活动\"}，普通闲聊/谐音/冷笑话/热搜等非真实状态变化可标 needs_maintain=false）、"
     "user_feedback（{\"target\":\"sticker|style|address\",\"polarity\":\"pos|neg\"}，仅用户认真评价本角色表情/说话风格/称呼时填写，玩笑打趣如“你闭嘴啦哈哈”或评述他人不填）、"
     "room_hint（{\"room\":\"房间或地点\",\"mood\":\"氛围\",\"surprise\":\"小意外\"}，可选轻提示）、"
-    "life_lease（{\"activity\":\"简短活动\",\"minutes\":5到240整数}或结束时{\"done\":true}，仅当本轮明确说明自己正在/正准备进行有自然持续时间的活动时填写，普通闲聊省略）。"
+    "life_lease（{\"activity\":\"简短活动\",\"minutes\":5到240整数,\"callback\":true/false}或结束时{\"done\":true}，"
+    "仅当本轮明确说明自己正在/正准备进行有自然持续时间的活动时填写，明确答应做完回来找对方时标 callback=true，普通闲聊省略）。"
 )
 
 _META_BLOCK = re.compile(
@@ -136,14 +137,25 @@ def _normalize_state_delta(raw: Any) -> dict[str, Any] | None:
         return None
     needs_maintain = raw.get("needs_maintain") if type(raw.get("needs_maintain")) is bool else None
     mood_shift = _clean_text(raw.get("mood_shift"), limit=160)
-    activity = _clean_text(raw.get("activity"), limit=160)
-    if needs_maintain is None and not mood_shift and not activity:
+    activity = _clean_text(
+        raw.get("activity") if isinstance(raw.get("activity"), str) and raw.get("activity").strip() else raw.get("busy"),
+        limit=160,
+    )
+    location = _clean_text(
+        raw.get("location") if isinstance(raw.get("location"), str) and raw.get("location").strip() else raw.get("room"),
+        limit=120,
+        redact=True,
+    )
+    if needs_maintain is None and not mood_shift and not activity and not location:
         return None
-    return {
+    payload: dict[str, Any] = {
         "needs_maintain": needs_maintain,
         "mood_shift": mood_shift,
         "activity": activity,
     }
+    if location:
+        payload["location"] = location
+    return payload
 
 
 def _normalize_user_feedback(raw: Any) -> dict[str, str] | None:
@@ -289,6 +301,9 @@ def extract_trailing_meta(text: str) -> tuple[str, TrailingMeta]:
             norm_lease = _normalize_life_lease(parsed["life_lease"])
             if norm_lease is not None:
                 life_lease = norm_lease
+
+    if room_hint is None and isinstance(state_delta, dict) and state_delta.get("location"):
+        room_hint = {"room": str(state_delta["location"]), "mood": "", "surprise": ""}
 
     # Backward compatibility with legacy fragmented trailing tags.
     if reaction is None:

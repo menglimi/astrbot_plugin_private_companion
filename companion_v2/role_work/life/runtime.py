@@ -749,6 +749,11 @@ class RoleLifeRuntime:
         saved = self.app.role_life.add_activity(RoleActivity(identifier, self.owner.persona_id,
             self.context.scope, now, State.ACTIVE, description=label, checkpoint=checkpoint,
             work=work, sleep=receipt))
+        try:
+            from companion_v2.role_work.state.continuity import clear_life_lease
+            clear_life_lease(self.runtime, self.context)
+        except Exception:
+            pass
         if alarm_at is not None and due_at == alarm_at:
             self._mark_sleep_alarm_capped(saved.activity_id, alarm_at=due_at, natural_due_at=natural_due)
         if sleep_kind == "night":
