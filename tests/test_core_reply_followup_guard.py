@@ -272,6 +272,53 @@ class MediaDetectionTests(unittest.TestCase):
 
 
 class CoreReplyFollowUpGuardTests(unittest.IsolatedAsyncioTestCase):
+    async def test_interrupted_private_reply_finishes_before_text_followup_enters(self):
+        target_event = _stub_event(channel="private", message_id="interrupted-turn")
+        interrupt_signal = asyncio.Event()
+        interrupt_signal.set()
+        target_event.set_extra(
+            CORE_REPLY_CONTEXT_EXTRA,
+            {
+                "prepared": {"private_interrupt_mode": "text_only"},
+                "_private_input_signal": interrupt_signal,
+            },
+        )
+        runner = _FakeRunner(target_event)
+        guard = CoreReplyFollowUpGuard(
+            active_runners_getter=lambda: {target_event.unified_msg_origin: runner},
+            wait_timeout_seconds=0.03,
+            host_poll_interval_seconds=0.005,
+        )
+        followup = _stub_event(channel="private", message_id="followup")
+
+        waiting = asyncio.create_task(
+            guard.enter(followup, event_ref="followup", channel="private")
+        )
+        await asyncio.sleep(0.06)
+        self.assertFalse(waiting.done())
+
+        runner.finish()
+        outcome = await asyncio.wait_for(waiting, timeout=0.2)
+
+        self.assertEqual(outcome["reason"], "prior_turn_finished")
+        self.assertFalse(outcome["had_active_turn"])
+        guard.finish_turn(followup)
+
+    async def test_uninterrupted_private_runner_keeps_native_text_followup(self):
+        target_event = _stub_event(channel="private", message_id="active-turn")
+        runner = _FakeRunner(target_event)
+        guard = CoreReplyFollowUpGuard(
+            active_runners_getter=lambda: {target_event.unified_msg_origin: runner},
+        )
+        followup = _stub_event(channel="private", message_id="followup")
+
+        outcome = await guard.enter(followup, event_ref="followup", channel="private")
+
+        self.assertFalse(outcome["waited"])
+        self.assertTrue(outcome["had_active_turn"])
+        self.assertEqual(outcome["reason"], "immediate")
+        guard.finish_turn(followup)
+
     async def test_native_session_runner_reports_same_origin_active_followup(self):
         active = _stub_event(message_id="active")
         same_sender = _stub_event(message_id="followup")
