@@ -51,6 +51,39 @@ def _inflight_map(runtime):
     return mapping
 
 
+def _role_owner_key(context):
+    scope = getattr(context, "scope", None)
+    role = getattr(getattr(context, "role_binding", None), "role", None)
+    inst = getattr(scope, "installation_id", None)
+    bot = getattr(scope, "bot_id", None)
+    role_id = getattr(role, "subject_id", None)
+    if not (inst and bot and role_id):
+        return None
+    return (str(inst), str(bot), str(role_id))
+
+
+def _role_owner_from_json(raw_json):
+    if not isinstance(raw_json, str) or not raw_json:
+        return None
+    try:
+        doc = json.loads(raw_json)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(doc, dict):
+        return None
+    rb = doc.get("role_binding") if "role_binding" in doc else doc
+    if not isinstance(rb, dict):
+        return None
+    scope = rb.get("scope") if isinstance(rb.get("scope"), dict) else {}
+    role = rb.get("role") if isinstance(rb.get("role"), dict) else {}
+    inst = scope.get("installation_id")
+    bot = scope.get("bot_id")
+    role_id = role.get("subject_id")
+    if not (inst and bot and role_id):
+        return None
+    return (str(inst), str(bot), str(role_id))
+
+
 def begin_inflight_turn(runtime, context_key, turn_id):
     """Record an in-memory foreground admission before background SQLite writes land."""
     if runtime is None or not context_key or not turn_id:
