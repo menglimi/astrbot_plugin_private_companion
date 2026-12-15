@@ -155,6 +155,23 @@ neg = api.negotiate_cep(
 - 所有引用的 `user_id` / `account_id` / `window_id`、`role_id`、`contact_id`、`artifact_id` 与 `lease_id` 均先在宿主存储中严格校验存在性，不存在时立即 fail-closed 返回 `target_not_found` / `role_not_found` / `contact_not_found` / `artifact_not_found`，绝不静默接受幽灵 ID 或创建悬空状态。
 - 现有 CEP v1 扩展（`cep_protocol_version == "cep.v1"`、移动端目录 `cep_version == "cep.v1"`、上下文 Provider、事件总线、UI 卡片/地球仪遥测、网关扩展、`MediaResolverRegistry`、`MobileActionRegistry`）及独立外部游戏扩展（`register_mobile_game_provider`）保持 100% 向后兼容。
 
+### 管理员授权读取角色活动
+
+管理员在 AstrBot 的陪伴插件配置中打开「第三方扩展 · 角色活动只读授权」，添加一项，填入扩展注册 ID `growth`、私聊参与者 ID `123456` 和「账号与会话」中映射的角色 ID `role-a`。有多个匹配窗口时，可填 `window_id` 限定其中一个。每个扩展 ID 只填一项，重复项会被跳过。保存后重载陪伴插件，扩展重新取得 API 并注册。删除该项并重载即可撤销。
+
+```python
+api = get_private_companion_api()
+credential = api.register_extension("growth", capabilities=("role_activities.read",))
+result = api.list_role_activities(
+    extension_id="growth", extension_token=credential,
+    user_id="123456", role_id="role-a", limit=10,
+)
+if result["ok"]:
+    activities = result["activities"]
+```
+
+该配置只授权读取角色活动元数据。每次宿主重载后须重新注册，同一代宿主内复用注册返回的凭证。
+
 ## 外部状态外接注入：`companion.external-state.v1`
 
 所有状态槽、共同活动租约与事件余韵均带**强制 TTL 自动过期**、**每次调用扩展凭证与宿主授予账号范围校验**、**严格目标存在性校验**与**群聊 `desensitize_for_group` 自动脱敏**，仅注入对话尾部 Zone C `<companion_scene>`（绝不改动 Layer-1 系统提示词 KV 前缀）：

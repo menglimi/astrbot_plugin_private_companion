@@ -668,9 +668,11 @@ class CepV2SecurityAndBoundaryMatrixTests(unittest.IsolatedAsyncioTestCase):
         from companion_v2.role_work.work_models import RoleWorkSpec
 
         api, _, _ = self._build_full_security_harness()
+        api.controller.config = {"cep_v2_activity_grants": [
+            {"extension_id": "growth", "user_id": "u-a", "role_id": "role-a1", "window_id": self.priv_a1.key}
+        ]}
+        UnifiedCompanionExtensionAPI(api.controller, claim=True)
         credential = api.register_extension("growth", capabilities=("role_activities.read",))
-        self._grant_host_scope(api, "growth", ("u-a",), authorized_roles=("role-a1",),
-                               authorized_windows=(self.priv_a1.key,))
         query = dict(extension_id="growth", extension_token=credential, user_id="u-a", role_id="role-a1")
         self.assertFalse(api.list_role_activities(**{**query, "user_id": "u-b"})["ok"])
         self.assertFalse(api.list_role_activities(**{**query, "role_id": "role-a2"})["ok"])
@@ -715,6 +717,29 @@ class CepV2SecurityAndBoundaryMatrixTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(result["activities"][-1]["source_id"])
         self.assertNotIn("other-audience", str(result))
         self.assertNotIn("private contents", str(result))
+
+    def test_activity_config_is_read_only_rejects_ambiguous_entries_and_revokes_on_reload(self):
+        api, _, _ = self._build_full_security_harness()
+        row = {"extension_id": "growth", "user_id": "u-a", "role_id": "role-a1",
+               "capabilities": ["external_state.write"]}
+        api.controller.config = {"cep_v2_activity_grants": [row]}
+        UnifiedCompanionExtensionAPI(api.controller, claim=True)
+        registry = api.extension_bus.extensions
+        grant = registry.get_grant("growth")
+        self.assertEqual(grant.authorized_accounts, {"u-a"})
+        self.assertEqual(grant.authorized_roles, {"role-a1"})
+        self.assertEqual(grant.granted_capabilities, {"role_activities.read"})
+        api.revoke_extension_accounts("growth", host_grant_authority=api.controller._cep_v2_grant_authority)
+        UnifiedCompanionExtensionAPI(api.controller)
+        self.assertIsNone(registry.get_grant("growth"))
+        for invalid in ([], [row, {**row, "role_id": "role-b"}], [{**row, "role_id": ""}],
+                        [{**row, "user_id": "*"}], [{**row, "window_id": "*"}]):
+            api.controller.config["cep_v2_activity_grants"] = [row]
+            UnifiedCompanionExtensionAPI(api.controller, claim=True)
+            self.assertIsNotNone(registry.get_grant("growth"))
+            api.controller.config["cep_v2_activity_grants"] = invalid
+            UnifiedCompanionExtensionAPI(api.controller, claim=True)
+            self.assertIsNone(registry.get_grant("growth"))
 
     def test_extension_registration_rejects_self_grant_wildcards_hijack_and_hides_tokens(self):
         api, _, _ = self._build_full_security_harness()

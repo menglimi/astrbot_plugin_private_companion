@@ -512,17 +512,49 @@ class UnifiedCompanionExtensionAPI:
             claim=claim,
             grant_authority=authority,
         )
-        self._sync_host_configured_extension_grants(authority)
+        if claim:
+            self._sync_host_configured_extension_grants(authority)
 
     def _sync_host_configured_extension_grants(self, authority: Any) -> None:
         """Apply optional host-configured CEP v2 account grants owned by the controller."""
         from collections.abc import Mapping
 
-        raw_grants = getattr(self.controller, "cep_v2_extension_grants", None)
-        if not isinstance(raw_grants, Mapping) or not raw_grants:
-            return
         if not self._extension_bus.extensions._is_host_authorized(authority):
             return
+        configured = getattr(self.controller, "cep_v2_extension_grants", None)
+        raw_grants = dict(configured) if isinstance(configured, Mapping) else {}
+        config = getattr(self.controller, "config", None)
+        rows = config.get("cep_v2_activity_grants") if isinstance(config, Mapping) else None
+        for ext_id in getattr(self.controller, "_cep_activity_grant_ids", ()):
+            self._extension_bus.revoke_extension_accounts(ext_id, grant_authority=authority)
+        activity_ids = set()
+        duplicates = set()
+        for row in rows if isinstance(rows, list) else ():
+            if not isinstance(row, Mapping) or not isinstance(row.get("extension_id"), str):
+                continue
+            ext_id = row["extension_id"].strip()
+            if not ext_id:
+                continue
+            if ext_id in activity_ids:
+                duplicates.add(ext_id)
+                raw_grants.pop(ext_id, None)
+                continue
+            if ext_id in raw_grants:
+                continue
+            activity_ids.add(ext_id)
+            window = row.get("window_id", "")
+            if not isinstance(window, str):
+                continue
+            raw_grants[ext_id] = {
+                "authorized_accounts": (row.get("user_id"),),
+                "authorized_roles": (row.get("role_id"),),
+                "authorized_windows": (window,) if window.strip() else (),
+                "capabilities": (EXTENSION_CAPABILITY_ROLE_ACTIVITIES_READ,),
+            }
+        if duplicates:
+            logger.warning("[CEP v2] 已跳过重复的角色活动授权，请为每个扩展仅保留一条记录：%s", sorted(duplicates))
+        if activity_ids or hasattr(self.controller, "_cep_activity_grant_ids"):
+            self.controller._cep_activity_grant_ids = activity_ids
         for ext_id, spec in raw_grants.items():
             if not isinstance(ext_id, str) or not ext_id.strip():
                 continue
