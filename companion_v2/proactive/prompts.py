@@ -14,7 +14,6 @@ from companion_v2.conversation.date_context import WEEKDAYS, period_label, proje
 from companion_v2.conversation.foreground import (BackgroundPromptTrigger, ContributionState, PromptMaterial,
                                                    PromptRequest, SealedForegroundContext)
 from companion_v2.delivery.history import CONTEXT_INSTRUCTION
-from companion_v2.execution.sap_json_repair import parse_json_dict_tolerant
 from companion_v2.conversation.private_history import INSTRUCTION as DIALOGUE_INSTRUCTION
 from companion_v2.conversation.segment_control import LLM_SEGMENT_MARKER
 from companion_v2.conversation.style_context import EXPRESSION_STYLE_INSTRUCTION
@@ -742,29 +741,79 @@ def is_proactive_visual_scene_worthy(body, image_prompt=None, *, visual_scene_wo
     return False
 
 
-_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.IGNORECASE | re.DOTALL)
-_UNCLOSED_THINK_RE = re.compile(r"<think>.*\Z", re.IGNORECASE | re.DOTALL)
+_REASONING_BLOCK_RE = re.compile(r"<(think|thinking)>.*?</\1>", re.IGNORECASE | re.DOTALL)
+_ORPHAN_REASONING_CLOSE_RE = re.compile(r"\A.*</(?:think|thinking)>", re.IGNORECASE | re.DOTALL)
+_UNCLOSED_REASONING_RE = re.compile(r"<(?:think|thinking)>.*\Z", re.IGNORECASE | re.DOTALL)
+_TRAILING_COMMA_RE = re.compile(r",(\s*[}\]])")
+
+
+def _top_level_objects(text):
+    """Yield every top-level ``{...}`` span; None marks one left unclosed."""
+    depth = 0
+    start = None
+    in_string = escaped = False
+    for index, char in enumerate(text):
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+        elif char == '"' and depth:
+            in_string = True
+        elif char == "{":
+            if depth == 0:
+                start = index
+            depth += 1
+        elif char == "}" and depth:
+            depth -= 1
+            if depth == 0:
+                yield text[start:index + 1]
+    if depth:
+        yield None
+
+
+def _strict_object(span):
+    """Parse one object, tolerating only trailing commas; duplicate keys are refused."""
+    def pairs(items):
+        keys = [key for key, _ in items]
+        if len(keys) != len(set(keys)):
+            raise ValueError("duplicate key")
+        return dict(items)
+
+    result = None
+    for candidate in (span, _TRAILING_COMMA_RE.sub(r"\1", span)):
+        try:
+            result = json.loads(candidate, object_pairs_hook=pairs)
+            break
+        except ValueError:
+            continue
+    return result if type(result) is dict else None
 
 
 def repair_decision_json(text, required_keys):
-    """Recover a decision object from slightly malformed output, failing closed.
+    """Recover the single decision object from wrapped output, failing closed.
 
-    Only the answer outside reasoning blocks is considered, truncated values are
-    never completed, duplicate keys are rejected, and an answer naming the first
-    required key more than once is treated as ambiguous. Any doubt returns None,
-    so a drop or skip can never be repaired into a send.
+    Reasoning blocks and code fences are ignored, and only top-level objects are
+    read, so a nested or quoted example can never stand in for the answer. The
+    only repair is dropping trailing commas. Every object must parse, and exactly
+    one may carry the decision; any doubt returns None, so a drop or skip can
+    never be repaired into a send.
     """
-    visible = _UNCLOSED_THINK_RE.sub("", _THINK_BLOCK_RE.sub("", text)).strip()
-    if not visible:
+    visible = _REASONING_BLOCK_RE.sub("", text)
+    visible = _ORPHAN_REASONING_CLOSE_RE.sub("", visible)
+    visible = _UNCLOSED_REASONING_RE.sub("", visible)
+    answers = []
+    for span in _top_level_objects(visible):
+        parsed = None if span is None else _strict_object(span)
+        if parsed is None:
+            return None
+        if not required_keys or required_keys[0] in parsed:
+            answers.append(parsed)
+    if len(answers) != 1 or not set(required_keys) <= set(answers[0]):
         return None
-    if required_keys and len(re.findall(r'"%s"\s*:' % re.escape(required_keys[0]), visible)) > 1:
-        return None
-    schema_hint = {"type": "object", "required": list(required_keys)} if required_keys else {"type": "object"}
-    sap = parse_json_dict_tolerant(visible, schema_hint=schema_hint,
-                                   allow_truncation_repair=False, reject_duplicate_keys=True)
-    if not sap.ok or type(sap.value) is not dict:
-        return None
-    return sap.value
+    return answers[0]
 
 
 def parse_contact_json_object(text, *, required_keys=("decision", "text")):

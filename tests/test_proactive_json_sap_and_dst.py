@@ -200,6 +200,11 @@ class PersonaJudgeOutputSapAndNullToleranceTests(unittest.TestCase):
             f"<think>也许 {send}？再想想",  # unclosed reasoning
             f'先想 {send}\n最终 {{"decision": "drop", "score": 10, "reason": "spam"}}',  # two answers
             '{"decision": "drop", "score": 1, "reason": "x", "decision": "send",}',  # duplicate key
+            '{"meta": %s, "final": "drop' % send,  # nested answer in a truncated object
+            '```json\n{"example": %s, "verdict": "drop"}\n```' % send,  # nested example
+            "初稿 {'decision': 'send', 'score': 90, 'reason': 'ok'}\n最终 {'decision': 'drop', 'score': 10, 'reason': 'x'}",
+            f"<thinking>也许 {send}</thinking>\n不发了。",
+            f"也许 {send}\n</think>\n不发了。",  # orphan closing tag after a prefilled <think>
         ):
             with self.subTest(raw=raw), self.assertRaises(ValueError):
                 judge_output(raw)
