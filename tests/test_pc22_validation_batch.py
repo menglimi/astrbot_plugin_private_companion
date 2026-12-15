@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -121,96 +122,70 @@ class Pc22LifeContextBatchTests(LifeContextFixture):
         self.assertEqual(after_revoke.variants, ())
         self.assertEqual(after_revoke.skipped, 6)
 
-    def test_audience_cache_enforces_64_entry_dependency_limit_across_cached_subdags(self):
-        src_ref = self.event("src-limit").source
-        next_day_offset = 1
+    def test_long_journal_chains_check_every_ancestor_even_when_branches_are_cached(self):
+        oldest_source = self.event("oldest-source").source
+        day = NOW - timedelta(days=90)
 
-        def save_diary(label: str, journals: tuple[JournalRef, ...] = ()) -> JournalRef:
-            nonlocal next_day_offset
-            local_date = (NOW - timedelta(days=next_day_offset)).date().isoformat()
-            next_day_offset += 1
-            key = JournalKey(self.owner, JournalKind.DIARY, local_date)
+        def save_diary(journals=(), sources=()):
+            nonlocal day
+            day += timedelta(days=1)
+            key = JournalKey(self.owner, JournalKind.DIARY, day.date().isoformat())
             draft = JournalDraft(
                 context=JournalContext(key, self.context.scope, "UTC"),
                 origin=JournalOrigin.GENERATED,
                 form="diary",
-                body=f"diary {label}",
-                sources=(src_ref,),
+                body=f"diary {key.local_date}",
+                sources=sources,
                 journals=journals,
             )
             receipt = self.journal.save(
-                draft,
-                operation_id=f"op-limit-{label}-{next_day_offset}",
-                expected_revision=0,
-                observed_at=NOW,
+                draft, operation_id=f"op-{key.local_date}", expected_revision=0, observed_at=NOW,
             )
             return JournalRef(key, receipt.head.revision)
 
-        def build_chain(prefix: str, length: int) -> list[JournalRef]:
-            refs: list[JournalRef] = []
-            prev: JournalRef | None = None
-            for i in range(length):
-                ref = save_diary(f"{prefix}-{i}", (prev,) if prev is not None else ())
-                refs.append(ref)
-                prev = ref
-            return refs
+        def read(ref):
+            return self.journal.get_for_audience(
+                ref.key, scope=self.context.scope, recipient=self.context.actor.subject, observed_at=NOW,
+            )
 
-        # Disjoint chains A (40 nodes) and B (40 nodes) -> Root -> [A, B] has 81 ancestors (> 64).
-        chain_a = build_chain("a", 40)
-        chain_b = build_chain("b", 40)
-        root_ab = save_diary("root-ab", (chain_a[-1], chain_b[-1]))
-
-        # Chain C (63 nodes) + 2 fresh leaves -> Root -> [C1, C2, Chain63] has 66 ancestors (> 64).
-        chain_63 = build_chain("c63", 63)
-        fresh_1 = save_diary("fresh-1")
-        fresh_2 = save_diary("fresh-2")
-        root_66 = save_diary("root-66", (fresh_1, fresh_2, chain_63[-1]))
-
-        # Small child (2 ancestors) from Chain63 combined with disjoint 50-node chain -> 53 <= 64.
-        chain_50 = build_chain("d50", 50)
-        root_53 = save_diary("root-53", (chain_63[1], chain_50[-1]))
-
-        # Exact boundary: 32 + 31 + 1 = 64 ancestors (<= 64).
-        root_64 = save_diary("root-64", (chain_a[31], chain_b[30]))
-
+        # Two branches share a single source at their common ancestor, 80 entries back.
+        oldest = save_diary(sources=(oldest_source,))
+        left = right = oldest
+        for _ in range(40):
+            left = save_diary((left,))
+            right = save_diary((right,))
+        root = save_diary((left, right))
+        self.assertEqual(read(root).reference, root)
         with self.runtime.read_snapshot(), validation_batch(self.runtime, NOW):
-            # Warm cache with A (40) and B (40).
-            self.journal.get_for_audience(
-                chain_a[-1].key, scope=self.context.scope, recipient=self.context.actor.subject, observed_at=NOW
-            )
-            self.journal.get_for_audience(
-                chain_b[-1].key, scope=self.context.scope, recipient=self.context.actor.subject, observed_at=NOW
-            )
-            # Repro A: composing two cached sub-DAGs totaling 81 (> 64) must fail closed every time.
-            for _ in range(2):
-                with self.assertRaises(TaskError) as err_ab:
-                    self.journal.get_for_audience(
-                        root_ab.key, scope=self.context.scope, recipient=self.context.actor.subject, observed_at=NOW
-                    )
-                self.assertEqual(err_ab.exception.code, "journal_dependency_limit")
+            read(left)
+            read(right)
+            with patch.object(self.journal, "_row", wraps=self.journal._row) as load_row:
+                self.assertEqual(read(root).reference, root)
+                self.assertEqual(read(root).reference, root)
+                self.assertEqual(load_row.call_count, 1)
 
-            # Warm cache with 63-node chain; verify Repro B (66 > 64) fails closed.
-            self.journal.get_for_audience(
-                chain_63[-1].key, scope=self.context.scope, recipient=self.context.actor.subject, observed_at=NOW
-            )
-            with self.assertRaises(TaskError) as err_66:
-                self.journal.get_for_audience(
-                    root_66.key, scope=self.context.scope, recipient=self.context.actor.subject, observed_at=NOW
-                )
-            self.assertEqual(err_66.exception.code, "journal_dependency_limit")
+        self.journal.sources.revoke(oldest_source, expected_governance_revision=1, observed_at=NOW).unwrap()
+        with self.assertRaises(TaskError) as revoked:
+            read(root)
+        self.assertEqual(revoked.exception.code, "source_revoked")
 
-            # Small child cached under the 63-node root must retain only its exact 2 ancestors,
-            # so combining it with a 50-node chain (total 53 <= 64) must NOT falsely reject.
-            entry_53 = self.journal.get_for_audience(
-                root_53.key, scope=self.context.scope, recipient=self.context.actor.subject, observed_at=NOW
-            )
-            self.assertEqual(entry_53.reference.key, root_53.key)
-
-            # Exact 64-node boundary across two cached sub-DAGs (32 + 31 + 1 = 64) must succeed.
-            entry_64 = self.journal.get_for_audience(
-                root_64.key, scope=self.context.scope, recipient=self.context.actor.subject, observed_at=NOW
-            )
-            self.assertEqual(entry_64.reference.key, root_64.key)
+        # A reference to an older revision must also fail when the new one is cached.
+        self.journal.save(
+            JournalDraft(
+                context=JournalContext(oldest.key, self.context.scope, "UTC"),
+                origin=JournalOrigin.GENERATED,
+                form="diary",
+                body="corrected diary",
+            ),
+            operation_id="correct-oldest",
+            expected_revision=oldest.revision,
+            observed_at=NOW,
+        )
+        with self.runtime.read_snapshot(), validation_batch(self.runtime, NOW):
+            self.assertEqual(read(oldest).reference, replace(oldest, revision=2))
+            with self.assertRaises(TaskError) as changed:
+                read(root)
+            self.assertEqual(changed.exception.code, "journal_dependency_changed")
 
 
 class Pc22ValidationBatchCallerTests(unittest.TestCase):
