@@ -22,7 +22,8 @@ from companion_v2.proactive.configuration import PURPOSES
 from companion_v2.role_profile.context import ConversationRoleProfileContext
 from companion_v2.role_work.models import RoleActivityState
 from companion_v2.role_work.state.continuity import (
-    continuity_snapshot,
+    read_active_life_lease,
+    read_private_activity_label,
     read_recent_self_utterances,
 )
 from companion_v2.sources.dependencies import validation_batch
@@ -62,21 +63,16 @@ def _clean_text(value: Any, *, limit: int) -> str:
 
 
 def _sanitize_life_lease(lease: Mapping[str, Any]) -> dict[str, Any] | None:
-    activity = _clean_text(lease.get("activity"), limit=80)
-    if not activity:
-        return None
-    out: dict[str, Any] = {"activity": activity}
+    out: dict[str, Any] = {}
     for key in ("locked_until", "updated_at"):
         val = _clean_text(lease.get(key), limit=64)
         if val:
             out[key] = val
-    scope_kind = _clean_text(lease.get("source_scope"), limit=16)
-    if scope_kind:
-        out["source_scope"] = scope_kind
-    rem = lease.get("remaining_minutes")
-    if type(rem) is int and rem >= 0:
-        out["remaining_minutes"] = rem
-    return out
+    for key in ("elapsed_minutes", "remaining_minutes"):
+        minutes = lease.get(key)
+        if type(minutes) is int and minutes >= 0:
+            out[key] = minutes
+    return out if "locked_until" in out else None
 
 
 def _valid_token(value: Any, *, max_len: int = 160) -> str:
@@ -400,15 +396,18 @@ def read_role_context_snapshot(
                                 result["timezone"] = sleep_tz
 
                         lease = raw_state.get("life_lease") or raw_state.get("active_episode")
-                        if isinstance(lease, Mapping) and lease.get("activity"):
+                        if isinstance(lease, Mapping):
                             result["life_lease"] = _sanitize_life_lease(lease)
 
-            if result["life_lease"] is None and runtime is not None:
+            if runtime is not None:
                 try:
-                    cont = continuity_snapshot(runtime, context, now=at)
-                    lease = cont.get("life_lease") or cont.get("active_episode")
-                    if isinstance(lease, Mapping) and lease.get("activity"):
-                        result["life_lease"] = _sanitize_life_lease(lease)
+                    if result["life_lease"] is None:
+                        result["life_lease"] = read_active_life_lease(runtime, context, now=at)
+                    lease = result["life_lease"]
+                    if lease:
+                        activity = read_private_activity_label(runtime, context, lease)
+                        if activity:
+                            lease.update(activity=activity, source_scope="private")
                 except Exception:
                     pass
 

@@ -3290,6 +3290,7 @@ class UnifiedCompanionExtensionAPI:
         return _deny("no_recent_location")
 
     def capabilities(self):
+        bus = getattr(self, "_extension_bus", None)
         protocols = {
             "cep": self.cep_version,
             "external_memory": self.memory_provider_api_version,
@@ -3315,9 +3316,9 @@ class UnifiedCompanionExtensionAPI:
             "product_id": PRODUCT_ID,
             "implemented_domains": [item["id"] for item in CORE_COMPONENTS],
             "lifecycle_state": "stopped" if getattr(self.controller, "_terminated", False) else "ready",
-            "cep_protocol_version": self._extension_bus.legacy_protocol_version,
-            "cep_v2_version": self._extension_bus.protocol_version,
-            "supported_cep_versions": list(self._extension_bus.supported_protocol_versions),
+            "cep_protocol_version": getattr(bus, "legacy_protocol_version", CEP_V1_PROTOCOL_VERSION),
+            "cep_v2_version": getattr(bus, "protocol_version", CEP_PROTOCOL_VERSION),
+            "supported_cep_versions": list(getattr(bus, "supported_protocol_versions", SUPPORTED_CEP_VERSIONS)),
             "extension_data_capabilities": sorted(ALLOWED_EXTENSION_DATA_CAPABILITIES),
             **protocols,
             "protocols": dict(protocols),

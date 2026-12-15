@@ -1,15 +1,4 @@
-"""LLM-native life continuity primitives: generic activity leases and cross-channel self-utterance memory.
-
-Design principles:
-- Zero hardcoded activity-duration tables and zero brittle regex dictionaries.
-  Activity labels and durations are decided by the foreground LLM in ``<pc_meta>``
-  and stored as one generic, bounded lease record in ``runtime_metadata``.
-- Cross-channel continuity without privacy leakage: the rolling ring buffer keeps
-  ONLY the character's own recent sent replies (last 3 within 20 minutes) across
-  private and group chats, stripped of protocol tags and redacted — never storing
-  user IDs, group IDs, or third-party chat text.
-- Pure ``companion_v2`` module: never imports host packages.
-"""
+"""Share activity timing across a role and keep text in its original conversation."""
 
 from __future__ import annotations
 
@@ -26,7 +15,8 @@ from .ownership import role_schedule_key
 
 
 LIFE_LEASE_PREFIX = "role.state.life_lease.v1:"
-SELF_UTTERANCES_PREFIX = "role.state.recent_self_utterances.v1:"
+_PRIVATE_ACTIVITY_PREFIX = "window.state.life_lease.v1:"
+SELF_UTTERANCES_PREFIX = "window.state.recent_self_utterances.v2:"
 
 LIFE_LEASE_MIN_MINUTES = 5
 LIFE_LEASE_MAX_MINUTES = 240
@@ -71,7 +61,18 @@ def life_lease_key(context: Any) -> str:
 
 
 def self_utterances_key(context: Any) -> str:
-    return SELF_UTTERANCES_PREFIX + role_schedule_key(context)
+    # Legacy role-wide excerpts carry no proof of their originating window.
+    return SELF_UTTERANCES_PREFIX + context.key
+
+
+def _lease_record(row: Any) -> dict[str, Any]:
+    if row is None:
+        return {}
+    try:
+        saved = json.loads(row["value"])
+    except (TypeError, ValueError):
+        return {}
+    return saved if isinstance(saved, dict) else {}
 
 
 def normalize_life_lease(raw: Any) -> dict[str, Any] | None:
@@ -117,27 +118,33 @@ def apply_life_lease(
         return None
     now = normalize_utc(at, field="life lease timestamp")
     key = life_lease_key(context)
-    if normalized.get("done") is True:
-        with runtime.transaction() as connection:
-            deleted = connection.execute(
-                "DELETE FROM runtime_metadata WHERE key = ?",
-                (key,),
-            ).rowcount
-        return {"released": bool(deleted), "done": True, "updated_at": stamp(now)}
-    locked_until = now + timedelta(minutes=normalized["minutes"])
-    record = {
-        "activity": normalized["activity"],
-        "locked_until": stamp(locked_until),
-        "updated_at": stamp(now),
-        "source_scope": _scope_kind_label(context, source_scope),
-    }
+    done = normalized.get("done") is True
+    record = {"updated_at": stamp(now)}
+    if done:
+        # Preserve the end time so a late delivery cannot reopen this activity.
+        record["done"] = True
+    else:
+        record["locked_until"] = stamp(now + timedelta(minutes=normalized["minutes"]))
     with runtime.transaction() as connection:
-        connection.execute(
-            """INSERT INTO runtime_metadata(key, value) VALUES (?, ?)
-               ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
-            (key, encode(record)),
-        )
-    return dict(record)
+        previous = _lease_record(connection.execute(
+            "SELECT value FROM runtime_metadata WHERE key = ?", (key,),
+        ).fetchone())
+        last_update = _parse_iso_utc(previous.get("updated_at"), fallback_tz=now.tzinfo)
+        if last_update is not None and (now < last_update or (now == last_update and not done)):
+            return None
+        upsert = """INSERT INTO runtime_metadata(key, value) VALUES (?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value = excluded.value"""
+        connection.execute(upsert, (key, encode(record)))
+        if context.scope.kind is ScopeKind.PRIVATE:
+            label_key = _PRIVATE_ACTIVITY_PREFIX + context.key
+            if done:
+                connection.execute("DELETE FROM runtime_metadata WHERE key = ?", (label_key,))
+            elif _scope_kind_label(context, source_scope) == "private":
+                label = {**record, "activity": normalized["activity"]}
+                connection.execute(upsert, (label_key, encode(label)))
+    if done:
+        return {**record, "released": bool(previous.get("locked_until"))}
+    return record
 
 
 def clear_life_lease(runtime: Any, context: Any) -> bool:
@@ -149,6 +156,8 @@ def clear_life_lease(runtime: Any, context: Any) -> bool:
             "DELETE FROM runtime_metadata WHERE key = ?",
             (life_lease_key(context),),
         ).rowcount
+        if context.scope.kind is ScopeKind.PRIVATE:
+            connection.execute("DELETE FROM runtime_metadata WHERE key = ?", (_PRIVATE_ACTIVITY_PREFIX + context.key,))
     return bool(deleted)
 
 
@@ -166,27 +175,35 @@ def read_active_life_lease(
         "SELECT value FROM runtime_metadata WHERE key = ?",
         (life_lease_key(context),),
     )
-    if row is None or not row["value"]:
-        return None
-    try:
-        saved = json.loads(row["value"])
-    except (TypeError, ValueError):
-        return None
-    if not isinstance(saved, dict):
-        return None
-    activity = _clean_single_line(saved.get("activity"), limit=LIFE_LEASE_ACTIVITY_MAX_CHARS)
+    saved = _lease_record(row)
+    # Older role records also contained unattributed text. Project only the clock.
     locked_until = _parse_iso_utc(saved.get("locked_until"), fallback_tz=current.tzinfo)
     updated_at = _parse_iso_utc(saved.get("updated_at"), fallback_tz=current.tzinfo)
-    if not activity or locked_until is None or current >= locked_until:
+    if saved.get("done") or locked_until is None or current >= locked_until:
         return None
-    remaining_seconds = max(0.0, (locked_until - current).total_seconds())
+    started = updated_at or current
+    if current < started:
+        return None
+    remaining_seconds = (locked_until - current).total_seconds()
     return {
-        "activity": activity,
         "locked_until": stamp(locked_until),
-        "updated_at": stamp(updated_at) if updated_at is not None else stamp(current),
-        "source_scope": _scope_kind_label(context, saved.get("source_scope")),
+        "updated_at": stamp(started),
+        "elapsed_minutes": (current - started) // timedelta(minutes=1),
         "remaining_minutes": max(1, int(round(remaining_seconds / 60.0))),
     }
+
+
+def read_private_activity_label(runtime: Any, context: Any, lease: Mapping[str, Any]) -> str:
+    """Return the label for the original private window and this exact interval."""
+    if context.scope.kind is not ScopeKind.PRIVATE:
+        return ""
+    row = runtime.read_one(
+        "SELECT value FROM runtime_metadata WHERE key = ?", (_PRIVATE_ACTIVITY_PREFIX + context.key,),
+    )
+    label = _lease_record(row)
+    if any(not lease.get(key) or label.get(key) != lease[key] for key in ("updated_at", "locked_until")):
+        return ""
+    return _clean_single_line(label.get("activity"), limit=LIFE_LEASE_ACTIVITY_MAX_CHARS)
 
 
 def life_lease_guards_external_override(
@@ -209,12 +226,7 @@ def record_self_utterance(
     max_items: int = SELF_UTTERANCE_MAX_ITEMS,
     window_minutes: int = SELF_UTTERANCE_WINDOW_MINUTES,
 ) -> tuple[dict[str, str], ...]:
-    """Append the character's own sent reply excerpt to the cross-channel rolling buffer.
-
-    Stores ONLY ``{at, scope_kind, text}`` (never user IDs, group IDs, or user text)
-    so ``role.state.maintain`` sees what the character herself just stated in either
-    private or group chat.
-    """
+    """Append a delivered reply excerpt to this window's rolling buffer."""
     if runtime is None or context is None:
         return ()
     excerpt = _clean_single_line(text, limit=SELF_UTTERANCE_MAX_CHARS)
@@ -271,7 +283,7 @@ def read_recent_self_utterances(
     max_age_minutes: int = SELF_UTTERANCE_WINDOW_MINUTES,
     limit: int = SELF_UTTERANCE_MAX_ITEMS,
 ) -> tuple[dict[str, str], ...]:
-    """Read the character's own recent cross-channel replies within ``max_age_minutes``."""
+    """Read recent replies delivered in this window."""
     if runtime is None or context is None:
         return ()
     current = normalize_utc(now, field="self utterance read time")
@@ -332,6 +344,7 @@ __all__ = [
     "life_lease_key",
     "normalize_life_lease",
     "read_active_life_lease",
+    "read_private_activity_label",
     "read_recent_self_utterances",
     "record_self_utterance",
     "self_utterances_key",

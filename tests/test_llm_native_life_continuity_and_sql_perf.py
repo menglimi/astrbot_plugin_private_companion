@@ -43,7 +43,7 @@ from companion_v2.conversation.trailing_meta import (
     TRAILING_META_STATIC_INSTRUCTION,
     extract_trailing_meta,
 )
-from companion_v2.execution.models import TaskContext, digest, encode, stamp
+from companion_v2.execution.models import TaskContext, TaskError, digest, encode, stamp
 from companion_v2.foundation.refs import AudienceRef, ScopeKind, ScopeRef, SubjectKind, SubjectRef
 from companion_v2.host.application import CompanionApplication
 from companion_v2.identity_policy.models import AuthenticatedHostPrincipal, ResolvedIdentity, RoleBinding
@@ -162,6 +162,7 @@ class Pillar1LifeContinuityUnitTests(unittest.TestCase):
         active = read_active_life_lease(self.runtime, self.priv_ctx, now=NOW + timedelta(minutes=10))
         self.assertIsNotNone(active)
         self.assertNotIn("边听黑胶边等晚饭", encode(active))
+        self.assertEqual(active["elapsed_minutes"], 10)
         self.assertEqual(active["remaining_minutes"], 20)
         self.assertTrue(life_lease_guards_external_override(self.runtime, self.priv_ctx, now=NOW + timedelta(minutes=10)))
 
@@ -177,6 +178,22 @@ class Pillar1LifeContinuityUnitTests(unittest.TestCase):
             self.runtime, self.grp_ctx, {"activity": "洗澡", "minutes": 20}, at=NOW + timedelta(minutes=4),
         ))
         self.assertIsNone(read_active_life_lease(self.runtime, self.priv_ctx, now=NOW + timedelta(minutes=7)))
+
+    def test_legacy_role_metadata_only_projects_timing_and_rejects_stale_release(self):
+        legacy = {"activity": "旧群的活动", "source_scope": "group", "updated_at": stamp(NOW),
+                  "locked_until": stamp(NOW + timedelta(minutes=15))}
+        with self.runtime.transaction() as conn:
+            conn.executemany("INSERT INTO runtime_metadata(key, value) VALUES (?, ?)", [
+                (continuity.life_lease_key(self.grp_ctx), encode(legacy)),
+                ("role.state.recent_self_utterances.v1:" + role_schedule_key(self.grp_ctx),
+                 encode([{"scope_kind": "group", "at": stamp(NOW), "text": "旧群的回复"}])),
+            ])
+        self.assertIsNone(apply_life_lease(
+            self.runtime, self.priv_ctx, {"done": True}, at=NOW - timedelta(seconds=1)))
+        snap = continuity.continuity_snapshot(self.runtime, self.priv_ctx, now=NOW + timedelta(minutes=3))
+        self.assertEqual(snap["life_lease"]["remaining_minutes"], 12)
+        self.assertEqual(snap["recent_self_utterances"], [])
+        self.assertNotIn("旧群", encode(snap))
 
     def test_cross_channel_foreground_busy_blocks_mid_group_turn(self):
         NativeConversationTurns(self.runtime)
@@ -377,6 +394,24 @@ class Pillar1MaintenanceIntegrationTests(StateFixture, unittest.IsolatedAsyncioT
 
 
 class Pillar2ScheduleDedupAndSlimmerTests(StateFixture, unittest.IsolatedAsyncioTestCase):
+    async def test_chat_seals_elapsed_time_and_rechecks_release_before_reuse(self):
+        _, app, context, manager = self.setup_state()
+        self.configure(manager, enabled=True)
+        apply_life_lease(self.runtime, context, {"activity": "喝茶", "minutes": 20}, at=NOW)
+        consumer = ConversationStateContext(app.role_state, app.calendar)
+        snapshot = consumer.capture(context, NOW + timedelta(minutes=3))
+        materials = consumer.contributions(snapshot, context, NOW + timedelta(minutes=4))
+        payload = next(json.loads(item.payload) for item in materials if item.purpose == "role_state")
+        self.assertEqual(payload["simulation"]["life_lease"]["elapsed_minutes"], 3)
+        self.assertEqual(payload["simulation"]["life_lease"]["remaining_minutes"], 17)
+        self.assertNotIn("喝茶", encode(payload))
+        apply_life_lease(self.runtime, context, {"done": True}, at=NOW + timedelta(minutes=5))
+        later = NOW + timedelta(minutes=6)
+        with self.assertRaises(TaskError) as failed:
+            consumer.contributions(snapshot, context, later)
+        self.assertEqual(failed.exception.code, "role_state_changed")
+        self.assertEqual(consumer.contributions(snapshot, context, later, historical=True), materials)
+
     async def test_role_schedule_single_injection_and_nested_windowing(self):
         _, app, context, manager = self.setup_state()
         self.configure(manager, enabled=True, calendar_enabled=True, schedule_simulation_mode="continuous")

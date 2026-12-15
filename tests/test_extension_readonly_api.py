@@ -242,6 +242,10 @@ class RoleContextSnapshotTests(unittest.TestCase):
         self.assertEqual([item["id"] for item in snap["active_activities"]], ["act-1"])
         self.assertEqual(len(snap["recent_self_utterances"]), 1)
         self.assertEqual(snap["recent_self_utterances"][0]["text"], "刚泡好一杯热茶")
+        other = read_role_context_snapshot(fake_app, _private_context("20002"), now=NOW)
+        self.assertEqual(other["life_lease"]["elapsed_minutes"], 5)
+        self.assertNotIn("activity", other["life_lease"])
+        self.assertEqual(other["recent_self_utterances"], [])
 
         pstat = snap["proactive_status"]
         self.assertEqual(pstat["daily_used"], 1)

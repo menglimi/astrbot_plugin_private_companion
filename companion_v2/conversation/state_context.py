@@ -195,7 +195,7 @@ class ConversationStateContext:
             except TaskError:
                 state = None
         if state is None or state["state"] == "disabled" or (
-                state["state"] == "unknown" and "sleep_execution" not in state):
+                state["state"] == "unknown" and "sleep_execution" not in state and "life_lease" not in state):
             if schedule_mode != SCHEDULE_MODE_CONTINUOUS and not has_schedule_items:
                 return None
             return {
@@ -267,6 +267,7 @@ class ConversationStateContext:
             "projection_version": 3,
             "storage": captured["storage"],
             "sleep": captured["sleep"],
+            **({"life_lease": state["life_lease"]} if state.get("life_lease") else {}),
             "source": state_source,
             "captured_at": stamp(at),
             "activities": [{"id": a["id"], "revision": a["revision"]} for a in activities["items"]],
@@ -376,6 +377,7 @@ class ConversationStateContext:
         sealed_fields.discard("calendar_remaining")
         sealed_fields.discard("schedule_timezone")
         sealed_fields.discard("state_projection_style")
+        sealed_fields.discard("life_lease")
         intensity = snapshot.get("humanized_intensity")
         humanized_max_facets = snapshot.get("humanized_max_facets", 0)
         humanized_max_chars = snapshot.get("humanized_max_chars", 0)
@@ -423,6 +425,17 @@ class ConversationStateContext:
             state = self.service.read(context, at=at, cycle_at=(datetime.fromisoformat(snapshot["captured_at"])
                 if snapshot.get("projection_version") in (2, 3) else None), injection=True)
             activities = self.service.activity_context(context)
+        if "life_lease" in snapshot:
+            # The minute counters belong to the capture, like the mood and sleep projections.
+            lease = snapshot["life_lease"]
+            if (snapshot.get("projection_version") != 3 or type(lease) is not dict
+                    or set(lease) != {"updated_at", "locked_until", "elapsed_minutes", "remaining_minutes"}):
+                raise TaskError("state_snapshot_invalid", "invalid activity timing")
+            current = state.get("life_lease")
+            if not historical and (not current or any(
+                    current[key] != lease[key] for key in ("updated_at", "locked_until"))):
+                raise TaskError("role_state_changed", "activity ended or changed after capture")
+            state = {**state, "life_lease": lease, "active_episode": lease}
         if state.get("revision") != snapshot["revision"] or digest(state) != snapshot["hash"] or digest(activities) != snapshot["activity_hash"]:
             raise TaskError("role_state_changed", "original role state or actual activity changed")
         record = self.service.records.version(context, "current", snapshot["revision"], storage=snapshot.get("storage", "window")) if snapshot["revision"] else None
