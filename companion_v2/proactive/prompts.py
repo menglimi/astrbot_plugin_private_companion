@@ -739,6 +739,8 @@ def request_for(job, records, preferences, history=(), *, last_reply=None, reply
         ),
         CONTACT_SELF_CHECK_INSTRUCTION if preferences.values.get("enable_llm_proactive_persona_judge") else "",
         diagnostic_instruction.strip(),
+        "每次回复都只返回一个完整 JSON 对象，含 decision、text 和 decision_confidence。"
+        "同一阵念头的后续短句也要独立判断 send 或 skip，长度要求只针对 text。",
     ]
     variable_instruction = "\n".join(part for part in variable_parts if part)
     return PromptRequest(trigger, stable_role_instruction, SealedForegroundContext(tuple(materials), (), ()),

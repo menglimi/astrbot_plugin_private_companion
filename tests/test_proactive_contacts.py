@@ -19,7 +19,8 @@ from companion_v2.identity_policy.models import AuthorizationTier
 from companion_v2.proactive.configuration import GROUP, target_for
 from companion_v2.proactive.prompts import contact_output, history_round_materials
 from companion_v2.proactive.service import CONTACT_KIND
-from companion_v2.model_gateway.models import Amount, BudgetPolicy
+from companion_v2.model_gateway.failures import ModelFailure
+from companion_v2.model_gateway.models import Amount, BudgetPolicy, ProviderResponse
 from companion_v2.adapters.astrbot.model_wire import build_wire
 from tests.proactive_support import ContactFixture
 from tests.test_management_access import INSTALLATION, NOW, ROLE, SCOPE
@@ -663,6 +664,36 @@ class ProactiveContactTests(ContactFixture, unittest.IsolatedAsyncioTestCase):
         await self.until(lambda: len(self.sent) == 1)
         self.assertEqual(self.sent[0].text, "按原约定提醒喝水")
         self.assertEqual(self.called, [])
+
+    async def test_rejected_contact_wire_retries_once_with_known_usage_before_delivery(self):
+        app = await self.enabled()
+        async def recover(envelope):
+            if len(self.called) == 1:
+                return ProviderResponse("unknown", usage=Amount(12, 30), failure=ModelFailure.WIRE_DECODE,
+                                        receipt_ref="contact-invalid-wire")
+            return answered('{"decision":"send","text":"刚才那本书，还有个细节想跟你说。","decision_confidence":0.9}')
+        self.model_behavior = recover
+        task = (await self.contact(app)).unwrap().task
+        self.assertEqual(len(self.called), 2)
+        first, second = self.called
+        self.assertIn("后续短句", first.original.user_instruction)
+        self.assertEqual(first.original.instruction, second.original.instruction)
+        self.assertIn("校验错误", second.original.user_instruction)
+        await self.delivery_state(app, task.task_id, "delivered")
+        self.assertEqual(len(self.sent), 1)
+        calls = self.runtime.read_all("SELECT position, actual_tokens FROM model_calls WHERE task_id=? ORDER BY position",
+                                      (task.task_id,))
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0]["actual_tokens"], 12)
+
+    async def test_malformed_wire_never_converts_prose_to_send_or_retries_unknown_usage(self):
+        app = await self.enabled()
+        async def unknown(envelope):
+            return ProviderResponse("unknown", failure=ModelFailure.WIRE_DECODE, receipt_ref="unknown-usage")
+        self.model_behavior = unknown
+        await self.contact(app)
+        self.assertEqual(len(self.called), 1)
+        self.assertFalse(self.sent)
 
     async def test_invalid_model_contract_keeps_usage_and_cannot_be_sent(self):
         app = await self.enabled()

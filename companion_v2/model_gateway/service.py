@@ -103,7 +103,10 @@ BACKGROUND_TRANSIENT_TRANSPORT_ERRORS = frozenset({
     "APIConnectionError", "RemoteProtocolError",
 })
 BACKGROUND_EMPTY_PARSE_ERRORS = frozenset({"EmptyModelOutputError"})
-BACKGROUND_VALIDATION_RETRY_FORMATS = frozenset({"calendar_planning", "role_state", "phone_action"})
+BACKGROUND_WIRE_RETRY_FORMATS = frozenset({"proactive_contact", "role_expression_learning"})
+BACKGROUND_VALIDATION_RETRY_FORMATS = frozenset({
+    "calendar_planning", "role_state", "phone_action", *BACKGROUND_WIRE_RETRY_FORMATS,
+})
 MAX_BACKGROUND_VALIDATION_RETRIES = 1
 VALIDATION_RETRY_MIN_SECONDS = 5
 
@@ -323,10 +326,12 @@ class LocalModelGateway:
         # open_session may replace the captured persona with the task role
         # reference. Continue with the exact request frozen into the plan so
         # ModelSession's first-round context check compares like with like.
-        if allow_ceiling_retry is None:
-            return await session.generate(session.plan.envelope.original)
-        return await session.generate(session.plan.envelope.original,
-                                      allow_ceiling_retry=allow_ceiling_retry)
+        original = session.plan.envelope.original
+        retry_format = (original.output_format in BACKGROUND_WIRE_RETRY_FORMATS
+                        and isinstance(original.event, BackgroundPromptTrigger)
+                        and session.plan.audit["profile"]["lane"] == Lane.BACKGROUND.value)
+        return await session.generate(original, allow_ceiling_retry=allow_ceiling_retry,
+                                      allow_background_format_retry=retry_format)
 
     async def generate_with_validation_retry(
         self,
@@ -679,16 +684,14 @@ class LocalModelGateway:
         except _BackgroundFormatRejected as error:
             retry_round = round_no + 1
             request = envelope.original
-            feedback = format_validation_feedback(
-                "response could not be parsed as a valid JSON object after response_format downgrade"
-            )
+            feedback = format_validation_feedback("上次返回缺少有效的 JSON 对象。按本轮字段要求重新输出完整 JSON，正文只能写在对应字段里。")
             retry_user_instruction = (
                 (request.user_instruction + "\n\n" + feedback)
                 if request.user_instruction else feedback
             )
             retry = replace(envelope, original=replace(request, user_instruction=retry_user_instruction))
             logger.warning(
-                "[CompanionV2] 后台结构化降级输出无法解析 JSON，附校验反馈重试 1 次 task=%s output_format=%s",
+                "[CompanionV2] 后台结构化输出无法解析 JSON，附校验反馈重试 1 次 task=%s output_format=%s",
                 run.task.task_id, request.output_format,
             )
             return await self._generate_chain(

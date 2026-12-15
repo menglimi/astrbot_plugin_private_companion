@@ -242,6 +242,7 @@ def write_request_for(base, job, records, preferences, *, reactions_available, v
         CONTACT_SELF_CHECK_INSTRUCTION if preferences.values.get("enable_llm_proactive_persona_judge") else "",
         _diagnostic_guidance(job, writing=True),
         "官方预警正文还须输出 coverage=covered 与从预警原文摘录的 coverage_quote。" if official_alert else "",
+        "每次写作都只返回一个含 text 的完整 JSON 对象，续写短句也一样。长度要求只针对 text，发送决定由前一步负责。",
     ) if part)
     return replace(base, context=SealedForegroundContext(materials, (), ()),
                    instruction=PROACTIVE_SHARED_SYSTEM_INSTRUCTION, user_instruction=variable_instruction,
