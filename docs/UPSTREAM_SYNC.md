@@ -66,6 +66,5 @@ git diff --stat upstream-reviewed/v7.6.3 upstream/main
 ## 已知后续事项
 
 - AstrBot 4.30 下 `_invoke_event_runner_abort` 把 stop 回调集合当成单个可调用对象，排队中的回合撤回不会触发；上游 52315755 已修复，未在本次范围内。
-- `main.py` 在 agent 完成路径上连续调用两次 `followup_guard.finish_turn(event)`（本次之前已存在）。
 - 原型 TTS Provider 自身的 S3 Pro 连接只在对象被回收时释放（AstrBot 关闭 Provider 时不会调用插件的关闭逻辑，上游相同）。
 - 部分测试文件在 `main` 上已失败或超时（例如 `test_telegram_platform`、`test_telegram_quotes`、`test_telegram_media`、`test_core_reply_voice_authoring`），本次同步未改变这些失败。

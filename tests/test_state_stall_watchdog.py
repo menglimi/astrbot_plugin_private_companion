@@ -227,6 +227,11 @@ class StateStallWatchdogTests(StateFixture, unittest.IsolatedAsyncioTestCase):
         sm.workers["orphan-failed"] = failed_worker
         sm.worker_schedules["orphan-failed"] = (schedule_key, 1, True)
         sm._watchdog._observed_worker_started["orphan-failed"] = mono.now
+        # The live background driver from ready() would otherwise reap the
+        # finished orphan before the watchdog thread counts it (1 != 2).
+        reaper = patch.object(sm, "collect_reaped_workers", return_value=())
+        reaper.start()
+        self.addCleanup(reaper.stop)
 
         self.clock.advance(timedelta(minutes=50))
         mono.advance(50 * 60.0)
