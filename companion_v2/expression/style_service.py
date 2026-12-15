@@ -2,7 +2,7 @@
 
 A run reads authorized inbound text from one private relationship or one group
 and asks the bound role model for reusable expression patterns. The result is a
-candidate set: nothing changes until an operator adopts an individual signal.
+candidate set. Automatic adoption requires an explicit opt-in and confidence threshold.
 Adopted signals are reversible and are never treated as conclusions about
 identity, personality, facts or stable preference.
 
@@ -1599,7 +1599,7 @@ class ExpressionStyleService:
                     task_id, str(job.get("material_hash") or "")[:12], job["policy"].learning_mode,
                     proposed, counters.get("invalid", 0), counters["signature"], counters["form"],
                     counters["capacity"], counters.get("confidence", 0), counters["inserted"],
-                    counters["inserted"], 0, counters["support"])
+                    counters["inserted"] - counters.get("adopted", 0), counters.get("adopted", 0), counters["support"])
 
     def _checkpoint_state(self, context):
         """Whether this window holds a scan checkpoint; read-only, log-only.
@@ -1756,7 +1756,7 @@ class ExpressionStyleService:
                     current_scope_key = digest(context.scope)
                     raw_existing_rows = connection.execute(f"""SELECT s.signal_id, s.dimension,
                             s.observation, s.proposal, s.applicability_json, s.evidence_json, s.state,
-                            s.scope_key, r.sample_json
+                            s.scope_key, s.decided_by, r.sample_json
                         FROM expression_style_signals s JOIN expression_style_runs r ON r.run_id = s.run_id
                         WHERE s.owner_key = ? AND s.scope_key IN ({placeholders})
                         ORDER BY CASE s.state WHEN 'adopted' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END,
@@ -1798,6 +1798,7 @@ class ExpressionStyleService:
                         if stored_form is not None:
                             dedupe_entries.append((row, stored_form, tuple(stored_handles), row["scope_key"]))
                     accepted = []
+                    release_before = stamp(now_commit - timedelta(hours=policy.demoted_release_hours))
                     for item in output.signals:
                         if item.confidence < confidence_floor:
                             # A one-off form the model itself barely believes is not a
@@ -1829,11 +1830,22 @@ class ExpressionStyleService:
                                     and matched_prior["state"] in ("pending", "adopted")
                                     and job["sample_document"].get("source_kind") == INPUT_SAMPLE_SOURCE
                                     and json.loads(matched_prior["sample_json"]).get("source_kind") == INPUT_SAMPLE_SOURCE):
-                                rule_support.record(self.runtime, matched_prior["signal_id"],
+                                new_support = rule_support.record(self.runtime, matched_prior["signal_id"],
                                     window={**job["sample_document"], "context_key": job["sample_context_key"]},
                                     handles=item.evidence_handles,
                                     original_handles=json.loads(matched_prior["evidence_json"]),
                                     connection=connection)
+                                # Time alone never reverses feedback. Require fresh
+                                # evidence for the same rule, never a manual rejection.
+                                if (new_support and policy.auto_adopt_enabled
+                                        and matched_prior["decided_by"] == "expression_feedback"
+                                        and item.confidence >= policy.auto_adopt_min_confidence):
+                                    connection.execute("""UPDATE expression_style_signals
+                                        SET state = 'adopted', decided_by = 'auto_adopt', decided_at = ?, decision_key = ?
+                                        WHERE signal_id = ? AND state = 'pending' AND decided_by = 'expression_feedback'
+                                          AND decided_at <= ? AND confidence >= ?""",
+                                        (stamp(now_commit), digest([job["request_key"], matched_prior["signal_id"]]),
+                                         matched_prior["signal_id"], release_before, policy.auto_adopt_min_confidence))
                                 counters["support"] += 1
                             counters["form"] += 1
                             continue
@@ -1863,17 +1875,24 @@ class ExpressionStyleService:
                         (?, ?, ?, ?, ?, ?, 'pending', ?, NULL)""",
                         (committed_run_id, owner_key, digest(context.scope), encode(run_document),
                          job["material_hash"], output.summary, at))
+                    counters["adopted"] = 0
                     for ordinal, item in enumerate(accepted):
+                        adopt = policy.auto_adopt_enabled and item.confidence >= policy.auto_adopt_min_confidence
+                        if adopt:
+                            counters["adopted"] += 1
+                        signal_id = committed_run_id + ":signal:" + str(ordinal)
                         connection.execute("""INSERT INTO expression_style_signals
                             (signal_id, run_id, owner_key, scope_key, dimension, observation, proposal,
                              applicability_json, confidence, evidence_json, state, created_at, decided_at,
                              decided_by, decision_key, ordinal)
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, NULL, NULL, NULL, ?)""",
-                            (committed_run_id + ":signal:" + str(ordinal), committed_run_id, owner_key, digest(context.scope),
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                            (signal_id, committed_run_id, owner_key, digest(context.scope),
                              item.dimension, item.observation, item.proposal, encode(item.applicability),
-                             item.confidence, encode(sorted(item.evidence_handles)), at, ordinal))
+                             item.confidence, encode(sorted(item.evidence_handles)), "adopted" if adopt else "pending",
+                             at, at if adopt else None, "auto_adopt" if adopt else None,
+                             digest(["auto_adopt", signal_id]) if adopt else None, ordinal))
                         if item.expression is not None:
-                            rule_details.write(self.runtime, committed_run_id + ":signal:" + str(ordinal), item.expression,
+                            rule_details.write(self.runtime, signal_id, item.expression,
                                 at=self.tasks.now(), actor="learning_model", operation_key=committed_run_id)
                     # The batch slot and the new-message checkpoint are part of the
                     # same commit as the candidates. A run that raised above never

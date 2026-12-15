@@ -3,7 +3,7 @@
 import json
 import unittest
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -67,6 +67,34 @@ class ExpressionFormTests(ExpressionFixture, HostFixture, unittest.IsolatedAsync
         await self.learn_now(app, context)
         self.assertEqual(manager.list(operator=self.core, context=context, state="adopted").unwrap()["items"], [])
         self.assertEqual(manager.list(operator=self.core, context=context).unwrap()["items"], [])
+
+    async def test_auto_adopt_requires_new_support_after_negative_feedback_cooldown(self):
+        host = await self.start()
+        app = host.application
+        context = await pipeline.ExpressionReplyPipelineTests.seed(self, host)
+        self.configure_expression(app, {"private_learning_enabled": True, "auto_adopt_enabled": True,
+                                        "auto_adopt_min_confidence": 0.8, "demoted_release_hours": 1})
+        manager = await self.learn_now(app, context)
+        def active():
+            return manager.list(operator=self.core, context=context, state="adopted").unwrap()["items"]
+
+        signal_id = active()[0]["signal_id"]
+        with app.runtime.transaction() as connection:
+            connection.execute("""UPDATE expression_style_signals SET state='pending',
+                decided_by='expression_feedback', decided_at=? WHERE signal_id=?""",
+                (stamp(self.clock.now()), signal_id))
+        for index in range(2):
+            self.configure_expression(app, {"private_learning_enabled": False})
+            batch = host.receive(self.event(f"feedback-new-{index}", text=f"这第{index}回也懂的都懂。")).unwrap()
+            self.advance(app)
+            await self.done(app, batch)
+            self.configure_expression(app, {"private_learning_enabled": True})
+            await self.learn_now(app, context)
+            if index == 0:
+                self.assertEqual(active(), [])
+                self.clock.advance(timedelta(seconds=3601))
+                self.assertEqual(active(), [])
+        self.assertEqual([row["signal_id"] for row in active()], [signal_id])
 
     async def test_new_samples_do_not_duplicate_a_form_when_only_the_notes_change(self):
         host = await self.start()

@@ -49,8 +49,9 @@ LIMITS = {
     "group_scan_interval_minutes": (5, 10080),
     "group_daily_batch_limit": (1, 50),
     "group_new_messages": (5, 80),
+    "demoted_release_hours": (1, 8760),
 }
-PROBABILITY_LIMITS = {"minimum_confidence": (0.0, 1.0)}
+PROBABILITY_LIMITS = {"minimum_confidence": (0.0, 1.0), "auto_adopt_min_confidence": (0.0, 1.0)}
 DEFAULTS = {
     "private_learning_enabled": True,
     "group_learning_enabled": False,
@@ -76,6 +77,9 @@ DEFAULTS = {
     "group_new_messages": 20,
     "group_member_mode": "all",
     "group_member_ids": "",
+    "auto_adopt_enabled": False,
+    "auto_adopt_min_confidence": 0.85,
+    "demoted_release_hours": 120,
 }
 PRIVATE_DEFAULTS = {"private_learning_enabled": DEFAULTS["private_learning_enabled"]}
 GROUP_DEFAULTS = {"group_learning_enabled": DEFAULTS["group_learning_enabled"],
@@ -90,7 +94,8 @@ ROLE_SCOPE_DEFAULTS = {
 SCOPED_FIELDS = frozenset(("group_member_mode", "group_member_ids"))
 ROLE_DEFAULTS = {name: value for name, value in DEFAULTS.items() if name not in SCOPED_FIELDS}
 BOOLEAN_FIELDS = ("private_learning_enabled", "group_learning_enabled", "private_application_enabled",
-                  "group_application_enabled", "sample_review_enabled", "style_review_enabled")
+                  "group_application_enabled", "sample_review_enabled", "style_review_enabled",
+                  "auto_adopt_enabled")
 ROLE_BOOLEAN_FIELDS = tuple(name for name in BOOLEAN_FIELDS if name not in SCOPED_FIELDS)
 TEXT_FIELDS = {"learning_mode": 16}
 GROUP_TEXT_FIELDS = {"group_member_mode": 16, "group_member_ids": 4000}
@@ -476,6 +481,9 @@ class ExpressionLearningSettings:
     group_member_mode: str = "all"
     group_member_ids: str = ""
     minimum_confidence: float = 0.65
+    auto_adopt_enabled: bool = False
+    auto_adopt_min_confidence: float = 0.85
+    demoted_release_hours: int = 120
 
     def __post_init__(self):
         if any(type(getattr(self, name)) is not bool for name in BOOLEAN_FIELDS):
@@ -491,9 +499,11 @@ class ExpressionLearningSettings:
             if type(value) is not int or not minimum <= value <= maximum:
                 raise ConfigurationError("expression_settings_invalid",
                                          f"{name} is outside its registered range")
-        if type(self.minimum_confidence) not in (int, float) or not 0 <= self.minimum_confidence <= 1:
-            raise ConfigurationError("expression_settings_invalid",
-                                     "minimum_confidence must be between 0 and 1")
+        for name, (minimum, maximum) in PROBABILITY_LIMITS.items():
+            value = getattr(self, name)
+            if type(value) not in (int, float) or not minimum <= value <= maximum:
+                raise ConfigurationError("expression_settings_invalid",
+                                         f"{name} must be between {minimum} and {maximum}")
         if self.sample_limit < max(self.min_samples, self.group_min_samples):
             raise ConfigurationError("expression_settings_invalid",
                                      "the sample batch cannot be smaller than either scope's minimum sample count")
