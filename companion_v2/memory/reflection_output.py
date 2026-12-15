@@ -297,10 +297,15 @@ def _normalize_validity(data, zone):
             continue
         path = "details." + name
         try:
-            iso_value = value[:-1] + "+00:00" if isinstance(value, str) and value.endswith("Z") else value
+            raw_value = value.strip() if isinstance(value, str) else value
+            iso_value = (
+                raw_value[:-1] + "+00:00"
+                if isinstance(raw_value, str) and raw_value.endswith(("Z", "z"))
+                else raw_value
+            )
             moment = datetime.fromisoformat(iso_value)
             if moment.tzinfo is None:
-                if name == "valid_to" and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+                if name == "valid_to" and isinstance(raw_value, str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", raw_value):
                     # Validity is an exclusive upper bound, so keep the full local day.
                     moment += timedelta(days=1)
                 local = moment.replace(tzinfo=zone)
@@ -550,9 +555,11 @@ def validate_output(reflection, context, manifest, output):
             if error.detail:
                 problem["detail"] = error.detail
         except TaskError as error:
-            problem = {"code": error.code, "path": "proposal"}
-        except (ValueError, TypeError, KeyError):
-            problem = {"code": "invalid_proposal", "path": "proposal"}
+            detail = redact_text(" ".join(str(error).split()))[:240]
+            problem = {"code": error.code, "path": "proposal", **({"detail": detail} if detail else {})}
+        except (ValueError, TypeError, KeyError) as error:
+            detail = redact_text(" ".join(str(error).split()))[:240]
+            problem = {"code": "invalid_proposal", "path": "proposal", **({"detail": detail} if detail else {})}
         if (type(identifier) is not str or not identifier.strip() or len(identifier) > 128
                 or problem and problem["code"] == "invalid_item_id"):
             identifier = "item-" + str(index + 1).zfill(4)
