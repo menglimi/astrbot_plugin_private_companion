@@ -124,6 +124,21 @@ class SemanticBackfillTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(set(self.index.vectors), {"doc-1"})
         self.assertTrue(all(thread_id != threading.get_ident() for thread_id in self.objects.read_threads))
 
+    async def test_projection_catchup_does_not_skip_ids_before_the_scan_cursor(self):
+        self.rows[0]["id"] = "doc-z"
+        rounds = 0
+
+        def advance(*args):
+            nonlocal rounds
+            rounds += 1
+            if rounds == 2:
+                self.rows.insert(0, {**self.rows[0], "id": "doc-a", "hash": "hash-2"})
+            return {"partition": "partition", "ready": rounds >= 2}
+
+        self.query.recall_index.advance = advance
+        await self.recall.backfill(self.context, "sources")
+        self.assertEqual(set(self.index.vectors), {"doc-a", "doc-z"})
+
     async def test_embedding_failure_does_not_write_vectors(self):
         self.gateway.fail = True
         with self.assertRaisesRegex(RuntimeError, "embedding failed"):
