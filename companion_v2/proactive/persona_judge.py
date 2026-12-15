@@ -17,14 +17,13 @@ from companion_v2.decision.prompt import (
 )
 from companion_v2.delivery.history import CONTEXT_INSTRUCTION
 from companion_v2.execution.models import digest, encode, stamp
-from companion_v2.execution.sap_json_repair import parse_json_dict_tolerant
 from companion_v2.system_prompts.background_rules import (
     PROACTIVE_JUDGE_FORMAT,
     PROACTIVE_JUDGE_GUIDANCE,
 )
 
 from .configuration import GROUP, PURPOSES, judge_exempt_purposes
-from .prompts import (MEMORY_INSTRUCTION, TIMING_ANCHOR_INSTRUCTION, TOPIC_CONTINUITY_INSTRUCTION,
+from .prompts import (MEMORY_INSTRUCTION, repair_decision_json, TIMING_ANCHOR_INSTRUCTION, TOPIC_CONTINUITY_INSTRUCTION,
                       _recent_timing, evidence_materials, history_materials)
 
 
@@ -269,13 +268,9 @@ def judge_output(text):
     try:
         raw_data = json.loads(text)
     except ValueError as strict_error:
-        sap = parse_json_dict_tolerant(
-            text,
-            schema_hint={"type": "object", "required": ["decision", "score", "reason"]},
-        )
-        if not sap.ok or type(sap.value) is not dict:
+        raw_data = repair_decision_json(text, ("decision", "score", "reason"))
+        if raw_data is None:
             raise ValueError("judgement must use its explicit decision, score and reason contract") from strict_error
-        raw_data = sap.value
     required = {"decision", "score", "reason"}
     if not isinstance(raw_data, dict) or not required <= set(raw_data) <= required | {"category", "text"}:
         raise ValueError("judgement must use its explicit decision, score and reason contract")

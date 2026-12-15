@@ -189,6 +189,25 @@ class PersonaJudgeOutputSapAndNullToleranceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             judge_output("我觉得可以发")
 
+    def test_repair_fails_closed_instead_of_turning_a_drop_into_a_send(self):
+        send = '{"decision": "send", "score": 90, "reason": "ok"}'
+        # A decision quoted inside reasoning never outranks the visible answer.
+        self.assertEqual(
+            judge_output(f'<think>例如 {send}，但还是算了。</think>\n{{"decision": "drop", "score": 15, "reason": "太突兀",}}')[0],
+            "drop")
+        for raw in (
+            f"<think>如果可以就 {send}；不，不发。</think>\n我觉得不该发。",  # visible prose only
+            f"<think>也许 {send}？再想想",  # unclosed reasoning
+            f'先想 {send}\n最终 {{"decision": "drop", "score": 10, "reason": "spam"}}',  # two answers
+            '{"decision": "drop", "score": 1, "reason": "x", "decision": "send",}',  # duplicate key
+        ):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                judge_output(raw)
+        # Truncated output is never completed into a cut-off message.
+        for raw in ('{"decision": "send", "text": "我刚想跟你说', '{"decision": "send", "text": "嗨", "decision_confidence": 0.'):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                contact_output(raw)
+
 
 class CorruptHistoryRecordJsonToleranceTests(unittest.TestCase):
     def test_rhythm_and_persona_judge_tolerate_corrupt_or_non_dict_record_json(self):

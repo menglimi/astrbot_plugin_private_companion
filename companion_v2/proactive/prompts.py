@@ -742,27 +742,47 @@ def is_proactive_visual_scene_worthy(body, image_prompt=None, *, visual_scene_wo
     return False
 
 
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.IGNORECASE | re.DOTALL)
+_UNCLOSED_THINK_RE = re.compile(r"<think>.*\Z", re.IGNORECASE | re.DOTALL)
+
+
+def repair_decision_json(text, required_keys):
+    """Recover a decision object from slightly malformed output, failing closed.
+
+    Only the answer outside reasoning blocks is considered, truncated values are
+    never completed, duplicate keys are rejected, and an answer naming the first
+    required key more than once is treated as ambiguous. Any doubt returns None,
+    so a drop or skip can never be repaired into a send.
+    """
+    visible = _UNCLOSED_THINK_RE.sub("", _THINK_BLOCK_RE.sub("", text)).strip()
+    if not visible:
+        return None
+    if required_keys and len(re.findall(r'"%s"\s*:' % re.escape(required_keys[0]), visible)) > 1:
+        return None
+    schema_hint = {"type": "object", "required": list(required_keys)} if required_keys else {"type": "object"}
+    sap = parse_json_dict_tolerant(visible, schema_hint=schema_hint,
+                                   allow_truncation_repair=False, reject_duplicate_keys=True)
+    if not sap.ok or type(sap.value) is not dict:
+        return None
+    return sap.value
+
+
 def parse_contact_json_object(text, *, required_keys=("decision", "text")):
-    """Decode a proactive JSON object with SAP fallback when strict json.loads fails.
+    """Decode a proactive JSON object with a fail-closed SAP fallback.
 
     Re-raises the original ``json.JSONDecodeError`` (a ``ValueError`` subclass) when
-    no recoverable JSON object exists so callers that degrade unreadable prose keep
-    exact error semantics.
+    no unambiguous JSON object can be recovered, so callers that degrade unreadable
+    prose keep exact error semantics.
     """
     if not isinstance(text, str):
         raise ValueError("contact output must use its explicit decision and bounded text contract")
     try:
         return json.loads(text)
     except json.JSONDecodeError as strict_error:
-        schema_hint = (
-            {"type": "object", "required": list(required_keys)}
-            if required_keys
-            else {"type": "object"}
-        )
-        sap = parse_json_dict_tolerant(text, schema_hint=schema_hint)
-        if not sap.ok or type(sap.value) is not dict:
+        repaired = repair_decision_json(text, tuple(required_keys or ()))
+        if repaired is None:
             raise strict_error
-        return sap.value
+        return repaired
 
 
 def normalize_contact_decision_data(raw_data, *, required_keys=("decision", "text")):
