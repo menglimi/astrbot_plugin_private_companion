@@ -13,9 +13,26 @@ logger = logging.getLogger(__name__)
 
 
 class MemorySemanticRecall:
+    _PREPARE_CURSOR_LIMIT = 256
+    _PREPARE_MAX_SKIP_PAGES = 4
+
     def __init__(self, memory, gateway, settings):
         self.memory, self.gateway, self.settings = memory, gateway, settings
         self.continuations = {}
+        self._prepare_cursors: dict[tuple[str, str, str, str], str] = {}
+
+    def _remember_prepare_cursor(self, key: tuple[str, str, str, str], after: str) -> None:
+        self._prepare_cursors.pop(key, None)
+        self._prepare_cursors[key] = after
+        while len(self._prepare_cursors) > self._PREPARE_CURSOR_LIMIT:
+            self._prepare_cursors.pop(next(iter(self._prepare_cursors)))
+
+    @staticmethod
+    def _backfill_batch_delay_seconds(cfg) -> float:
+        raw = cfg.get("backfill_batch_delay_ms", 0) if isinstance(cfg, dict) else 0
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)) or raw <= 0:
+            return 0.0
+        return float(raw) / 1000.0
 
     async def prepare_query(self, context, arguments):
         """Embed the current intent once without filling document indexes."""
@@ -46,10 +63,34 @@ class MemorySemanticRecall:
         cfg, query = self.settings(), self.memory.query
         owner, model = owner_key(context), prepared["model"]
         namespace, kind = arguments.get("namespace", "personal"), arguments.get("kind", "facts")
+        cursor_key = (owner, namespace, kind, model)
+        after = self._prepare_cursors.get(cursor_key, "")
+        batch_size = cfg["batch_size"]
         try:
-            _, _, eligible = await self._offload(
-                self._scan_batch, context, namespace, kind, model, "", cfg["batch_size"])
-            query.access.check(context)
+            eligible = []
+            wrapped = False
+            for _ in range(self._PREPARE_MAX_SKIP_PAGES):
+                snapshot, rows, eligible = await self._offload(
+                    self._scan_batch, context, namespace, kind, model, after, batch_size)
+                query.access.check(context)
+                if not snapshot or not snapshot["ready"]:
+                    break
+                if rows:
+                    if len(rows) >= batch_size:
+                        after = rows[-1]["id"]
+                        self._remember_prepare_cursor(cursor_key, after)
+                    else:
+                        self._prepare_cursors.pop(cursor_key, None)
+                        after = ""
+                    if eligible or not after:
+                        break
+                elif after and not wrapped:
+                    self._prepare_cursors.pop(cursor_key, None)
+                    after = ""
+                    wrapped = True
+                else:
+                    self._prepare_cursors.pop(cursor_key, None)
+                    break
             if eligible:
                 binding, embedded = await self.gateway.embed(owner,
                     [json.loads(r["document_json"])["text"][:8000] for r in eligible], cfg["embedding_provider"])
@@ -66,6 +107,7 @@ class MemorySemanticRecall:
         if not cfg["enabled"] or not cfg["memory_enabled"]:
             return
         model = self.gateway.port.binding(cfg["embedding_provider"], "embedding")
+        batch_delay = self._backfill_batch_delay_seconds(cfg)
         after = ""
         checked = skipped = 0
         while True:
@@ -90,6 +132,8 @@ class MemorySemanticRecall:
                 break
             else:
                 after = ""
+            # Always yield between backfill batches; optional pacing avoids saturating local CPU.
+            await asyncio.sleep(batch_delay)
 
     async def _offload(self, operation, *args):
         cancelled = threading.Event()
