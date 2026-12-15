@@ -1,10 +1,11 @@
 """Small model-facing reflection format and independent candidate validation."""
 
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 import json
 import re
 from itertools import count
+from zoneinfo import ZoneInfo
 
 from companion_v2.execution.models import TaskError, digest, encode, stamp
 from companion_v2.relationships import anniversaries
@@ -16,6 +17,7 @@ from .models import (DISCOURSE_BASES, MAX_SUPERSEDES_TARGETS, MIN_DURABLE_CONFID
 from .tools import PROPOSAL_PROPERTIES, decode_proposal
 
 MAX_REFLECTION_PROPOSALS = 16
+DEFAULT_REFLECTION_TIMEZONE = "Asia/Shanghai"
 
 
 DETAIL_FIELDS = tuple(k for k in PROPOSAL_PROPERTIES if k not in (
@@ -82,9 +84,9 @@ GROUP_REFLECTION_SCHEMA = object_schema({
 
 
 class OutputProblem(ValueError):
-    def __init__(self, code, path="$"):
+    def __init__(self, code, path="$", *, detail=None):
         super().__init__(code)
-        self.code, self.path = code, path
+        self.code, self.path, self.detail = code, path, detail
 
 
 def redact_output(body):
@@ -224,7 +226,7 @@ def _coerce_soft_details(data):
     """Keep a model's soft qualifier from discarding the whole proposal.
 
     ``details`` is free-form for the model, but the written proposal validates a
-    few enums, a number and two timestamps. One stray word such as
+    few enums and a number. One stray word such as
     ``context_mode="轻松私聊…"`` used to raise and turn an otherwise valid fact into
     ``invalid_proposal``. Unknown values are dropped here (the dataclass default
     applies), while known aliases and numeric strings are folded into the value
@@ -285,20 +287,36 @@ def _coerce_soft_details(data):
         # memory contract stores text.  Normalize it instead of rejecting the
         # whole proposal as invalid_proposal.
         data["stability_estimate"] = str(value)
+    return data
+
+
+def _normalize_validity(data, zone):
     for name in ("valid_from", "valid_to"):
         value = data.get(name)
         if value is None:
             continue
-        if isinstance(value, str):
-            try:
-                from datetime import datetime
-                datetime.fromisoformat(value)
-            except ValueError:
-                data.pop(name, None)
-    return data
+        path = "details." + name
+        try:
+            iso_value = value[:-1] + "+00:00" if isinstance(value, str) and value.endswith("Z") else value
+            moment = datetime.fromisoformat(iso_value)
+            if moment.tzinfo is None:
+                if name == "valid_to" and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+                    # Validity is an exclusive upper bound, so keep the full local day.
+                    moment += timedelta(days=1)
+                local = moment.replace(tzinfo=zone)
+                if (local.utcoffset() != local.replace(fold=1).utcoffset()
+                        or local.astimezone(timezone.utc).astimezone(zone).replace(tzinfo=None) != moment):
+                    raise ValueError("ambiguous or nonexistent local time")
+                moment = local
+            data[name] = stamp(moment)
+        except (ValueError, TypeError, OverflowError):
+            raise OutputProblem("invalid_proposal", path,
+                                detail="请填写带时区的 ISO 8601 时间，例如 2026-12-06T23:59:59+08:00。") from None
+    if data.get("valid_from") and data.get("valid_to") and data["valid_from"] >= data["valid_to"]:
+        raise OutputProblem("invalid_proposal", "details.valid_to", detail="结束时间必须晚于开始时间。")
 
 
-def normalize_proposal(raw, manifest):
+def normalize_proposal(raw, manifest, *, zone=None):
     if type(raw) is not dict:
         raise OutputProblem("invalid_proposal")
     data = dict(raw)
@@ -373,6 +391,8 @@ def normalize_proposal(raw, manifest):
     for key in ("predicate", "object", "representation"):
         if data.get(key, "") is None:
             data.pop(key)
+    if any(data.get(key) is not None for key in ("valid_from", "valid_to")):
+        _normalize_validity(data, zone or ZoneInfo(DEFAULT_REFLECTION_TIMEZONE))
     return _coerce_soft_details(data)
 
 
@@ -480,6 +500,12 @@ def validate_output(reflection, context, manifest, output):
     resolver = ManifestResolver(reflection, manifest)
     allowed = manifest.get("repair_item_ids")
     now = reflection.tasks.now()
+    zone = ZoneInfo(DEFAULT_REFLECTION_TIMEZONE)
+    try:
+        settings = reflection.memory.settings.read(context)[0] if reflection.memory.settings else {}
+        zone = ZoneInfo(settings.get("memory.reflection_timezone", DEFAULT_REFLECTION_TIMEZONE))
+    except Exception:
+        pass
     for index, entry in enumerate(output["proposals"]):
         identifier, raw, normalized = "item-" + str(index + 1).zfill(4), entry, entry
         problem, proposal, skipped_reason = None, None, None
@@ -498,11 +524,18 @@ def validate_output(reflection, context, manifest, output):
                 raise OutputProblem("invalid_item_id")
             if allowed is not None and identifier not in allowed:
                 raise OutputProblem("unexpected_repair_item")
-            normalized = normalize_proposal(raw, manifest)
+            normalized = normalize_proposal(raw, manifest, zone=zone)
+            subject = normalized.get("subject", "self")
+            if not isinstance(subject, str) or (subject != "self" and not subject.startswith("entity:")):
+                raise OutputProblem("invalid_proposal", "details.subject",
+                                    detail="subject 使用 self 或有来源的 entity: 引用，第三方归因写在 attribution。")
             if (normalized.get("discourse_basis") == "temporary_state"
                     and normalized.get("retention") == "short"
                     and normalized.get("valid_to") is None):
                 normalized["valid_to"] = stamp(now + timedelta(days=TEMPORARY_STATE_TTL_DAYS))
+            if normalized.get("retention") == "short" and normalized.get("valid_to") is None:
+                raise OutputProblem("invalid_proposal", "details.valid_to",
+                                    detail="短期记忆需要填写带时区的到期时间。")
             proposal = decode_proposal(resolver, context, "", normalized)
             proposal = reflection.memory.writer.prepare_proposal(proposal)
             proposal, skipped_reason = _apply_epistemic_guardrail(proposal, now=now)
@@ -514,6 +547,8 @@ def validate_output(reflection, context, manifest, output):
                     reflection.memory.writer._head(context, proposal.target)
         except OutputProblem as error:
             problem = {"code": error.code, "path": error.path}
+            if error.detail:
+                problem["detail"] = error.detail
         except TaskError as error:
             problem = {"code": error.code, "path": "proposal"}
         except (ValueError, TypeError, KeyError):
@@ -527,16 +562,10 @@ def validate_output(reflection, context, manifest, output):
         candidates.append(candidate)
         identifiers.setdefault(identifier, []).append(candidate)
     rejected = []
-    timezone_name = "Asia/Shanghai"
-    try:
-        settings = reflection.memory.settings.read(context)[0] if reflection.memory.settings else {}
-        timezone_name = settings.get("memory.reflection_timezone", timezone_name)
-    except Exception:
-        pass
     anniversary_candidates, anniversary_rejected = anniversaries.validate_candidates(
         output.get("anniversaries", []), context=context,
         resolve_evidence=lambda handle: resolver.resolve(context, None, handle),
-        timezone_name=timezone_name, at=reflection.tasks.now())
+        timezone_name=zone.key, at=now)
     rejected.extend(anniversary_rejected)
     pending = {v["operation_id"]: v for v in manifest.get("pending", [])}
     for index, decision in enumerate(output.get("pending_decisions", [])):

@@ -633,7 +633,7 @@ class StateMaintenance:
 
     def foreground_busy(self, context):
         from companion_v2.conversation.native_turns import foreground_busy
-        if foreground_busy(self.runtime, context):
+        if foreground_busy(self.runtime, context, at=self.tasks.now()):
             return True
         return self.runtime.read_one("""SELECT 1 FROM conversation_flows f JOIN conversation_batches b USING(batch_id)
             WHERE f.state IN ('collecting','generating','delivering')
