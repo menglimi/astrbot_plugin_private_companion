@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -15,7 +16,7 @@ from astrbot_host.automatic_backup import AutomaticBackup
 from astrbot_host.backup_api import backup_operation_lock
 from astrbot_host.storage_api import storage_request_lock
 from companion_v2.foundation.outcome import Outcome
-from companion_v2.storage.backup import InstallationBackup
+from companion_v2.storage.backup import BackupError, InstallationBackup, _database_details
 from companion_v2.storage.runtime import StorageRuntime
 
 
@@ -105,6 +106,23 @@ class AutomaticBackupTests(unittest.IsolatedAsyncioTestCase):
         self.scheduler._retry_at = 0
         await self.scheduler._tick()
         self.assertEqual(self.snapshots()[0]["note"], "自动滚动备份")
+
+    def test_broken_reference_summary_does_not_include_payloads_or_modify_rows(self):
+        path = Path(self.runtime.data_root) / "diagnostic.sqlite"
+        connection = sqlite3.connect(path)
+        self.addCleanup(connection.close)
+        connection.executescript("""
+            PRAGMA foreign_keys = OFF;
+            CREATE TABLE parent (id INTEGER PRIMARY KEY);
+            CREATE TABLE child (id INTEGER REFERENCES parent(id), payload TEXT);
+            INSERT INTO child VALUES (1, 'private-text'), (2, 'more-private-text');
+        """)
+        with self.assertRaises(BackupError) as caught:
+            _database_details(path, foreign_keys=True)
+        self.assertEqual(caught.exception.code, "backup_snapshot_broken_references")
+        self.assertIn("child=2", str(caught.exception))
+        self.assertNotIn("private-text", str(caught.exception))
+        self.assertEqual(connection.execute("SELECT COUNT(*) FROM child").fetchone()[0], 2)
 
     async def test_structural_failures_back_off_and_a_success_resets_the_delay(self):
         broken = Outcome.failed("backup_snapshot_broken_references", "orphaned rows")

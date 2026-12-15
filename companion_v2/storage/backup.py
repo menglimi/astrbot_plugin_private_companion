@@ -65,6 +65,7 @@ backup page — never applied without a visible warning.
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import errno
@@ -468,8 +469,12 @@ def _database_details(path: Path, *, installation_id: str | None = None,
             if schema_version is not None and metadata["schema_version"] != schema_version:
                 raise BackupError("backup_snapshot_schema_mismatch",
                                   "the snapshot schema revision differs from this data root")
-        if foreign_keys and connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
-            raise BackupError("backup_snapshot_broken_references", "the snapshot contains broken references")
+        if foreign_keys:
+            violations = Counter(row[0] for row in connection.execute("PRAGMA foreign_key_check"))
+            if violations:
+                detail = ", ".join(f"{table[:80]}={count}" for table, count in violations.most_common(6))
+                raise BackupError("backup_snapshot_broken_references",
+                                  f"the snapshot contains {violations.total()} broken references ({detail})")
         table_count = connection.execute(
             "SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
         ).fetchone()["n"]
