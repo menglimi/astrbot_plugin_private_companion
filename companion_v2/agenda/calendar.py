@@ -70,7 +70,10 @@ class CalendarService:
             current_record = self.records.get(context, identifier)
             write_kind = (event_data(data)["kind"] if action == "create" else
                           current_record["kind"] if current_record else "user_report")
-            storage_key = self.records.storage_key_for_change(context, identifier, write_kind)
+            private_phone_plan = (action == "create" and write_kind == "role_plan"
+                                  and planning is not None and planning.get("phone_context") == context.key)
+            storage_key = (self.records.conversation_key(context) if private_phone_plan else
+                           self.records.storage_key_for_change(context, identifier, write_kind))
 
             def transform(current):
                 if action == "create":

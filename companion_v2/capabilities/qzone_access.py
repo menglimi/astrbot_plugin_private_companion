@@ -210,8 +210,9 @@ class QzoneAccess:
                     require(self.repository.set_role_enabled(extension_id=EXTENSION,
                         role=context.role_binding.role, bot_id=context.scope.bot_id, enabled=True,
                         expected_revision=selection.revision if selection else 0, observed_at=at))
-                binding = next(item for item in self.identities.snapshot().bindings
-                               if item.binding_id == context.actor.binding_id)
+                binding = self.identities.binding_by_id(context.actor.binding_id)
+                if binding is None:
+                    raise TaskError("identity_binding_missing", "the participant binding is unavailable")
                 for capability in (INVOKE_CAPABILITY, *CAPABILITIES):
                     if self.identities.authorize(context.actor, scope=context.scope,
                             capability=capability, observed_at=at).is_success:
@@ -232,7 +233,7 @@ class QzoneAccess:
                         expected_revision=row["revision"] if row else 0, observed_at=at))
             if not enabled:
                 owned_capabilities = {*CAPABILITIES, INVOKE_CAPABILITY}
-                for grant in self.identities.snapshot().grants:
+                for grant in self.identities.grants_for_subject(context.actor.subject):
                     if (grant.grant_id.startswith(("qzone-invoke:", "qzone-access:"))
                             and grant.subject == context.actor.subject and grant.scope == context.scope
                             and grant.capability in owned_capabilities and grant.state is GrantState.ACTIVE):

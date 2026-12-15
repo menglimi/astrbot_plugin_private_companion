@@ -63,6 +63,7 @@ class CalendarRecords(VersionedRecords):
                 AND h.record_id = r.record_id AND h.revision = r.revision
             JOIN operations AS o ON o.operation_id = h.operation_id
             WHERE r.owner_key != ? AND json_extract(r.record_json, '$.kind') = 'role_plan'
+                AND json_extract(r.record_json, '$.planning.phone_context') IS NULL
             ORDER BY r.record_id""", (role_key,))
         personas = PersonaDirectory(self.runtime)
         matches = []
@@ -415,7 +416,8 @@ class CalendarRecords(VersionedRecords):
             return role_key
         legacy = super().get(context, identifier, storage_key=local_key)
         if legacy is not None and legacy.get("kind") == "role_plan":
-            if legacy.get("reminder_id") and not legacy.get("reminder_context_key"):
+            if ((legacy.get("planning") or {}).get("phone_context")
+                    or legacy.get("reminder_id") and not legacy.get("reminder_context_key")):
                 return local_key
             self._move_to_role(local_key, role_key, identifier)
         return role_key

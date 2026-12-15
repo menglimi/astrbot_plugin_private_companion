@@ -101,6 +101,17 @@ def failure_guidance(error_code, state, *, action, upstream_detail=""):
         return {}
     disposition = retry_disposition_for(error_code, state)
     clean_detail = sanitize_upstream_detail(upstream_detail) if state == "failed" else ""
+    if action == "phone.task.start" and state == "failed":
+        reason = {
+            "phone_busy": "手机已有任务或订单在处理中。",
+            "phone_checkout_pending": "当前订单正在等待单独确认，请查看原确认单。",
+            "phone_checkout_in_progress": "原订单已进入付款核对，请先等核对结果。",
+            "phone_checkout_review_required": "上一笔付款结果待核对，请先查看原订单记录。",
+            "phone_revision_unavailable": "本私聊当前没有正在执行或待修改的手机任务。",
+            "phone_continuation_unavailable": "本私聊没有可直接接续的中断任务，请重新说明目标。",
+            "phone_checkout_unavailable": "本私聊没有可接续的结账任务。",
+        }.get(error_code, "本次手机任务登记失败。")
+        return {"reason": reason, "next_step": "这次没有登记新任务。按实际原因说明，避免承诺已接续或让用户等待新回执。"}
     if action.startswith("image."):
         if error_code in ("missing_edit_source", "native_reference_missing"):
             return {

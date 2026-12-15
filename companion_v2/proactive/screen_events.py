@@ -227,17 +227,22 @@ class ScreenContactEvents:
             return None
         after = timedelta(minutes=preferences.values["screen_glance_followup_after_minutes"])
         cooldown = timedelta(minutes=preferences.values["screen_glance_followup_cooldown_minutes"])
+        # Each part has its own send task. Use the contact reference and wait
+        # for the last part of the most recent delivery before timing silence.
         row = self.runtime.read_one("""SELECT c.contact_id, d.delivered_at,
-                json_extract(c.record_json, '$.purpose') AS purpose
+                json_extract(c.record_json, '$.purpose') AS purpose,
+                COALESCE(json_extract(d.request_json, '$.sequence'), 0)
+                    = COALESCE(json_extract(d.request_json, '$.part_count'), 1) - 1 AS last_part
             FROM background_deliveries d JOIN proactive_contacts c
-                ON c.task_id = d.task_id
+                ON c.contact_id = json_extract(d.request_json, '$.source_ref') AND c.origin_key = d.origin_key
             WHERE d.origin_key = ? AND d.owner = 'proactive.contact'
               AND d.state = 'delivered' AND d.delivered_at IS NOT NULL
-            ORDER BY d.delivered_at DESC LIMIT 1""", (context.key,))
-        if row is None or row["purpose"] == "screen":
+            ORDER BY d.delivered_at DESC, d.rowid DESC LIMIT 1""", (context.key,))
+        if row is None or not row["last_part"] or row["purpose"] == "screen":
             return None
         delivered = datetime.fromisoformat(row["delivered_at"])
-        if at < delivered + after or self._user_spoke_after(context, delivered):
+        task_id = FOLLOWUP_PREFIX + digest([context.key, row["contact_id"]])
+        if at < delivered + after or self._attempted(task_id) or self._user_spoke_after(context, delivered):
             return None
         previous = self._latest_attempt(context, FOLLOWUP_PREFIX)
         if previous is not None and at < previous + cooldown:
@@ -245,8 +250,7 @@ class ScreenContactEvents:
         if self._cooling_down(context, preferences, at):
             return None
         # V1 exempted this chain from the daily count but kept every cooldown.
-        return {"purpose": "followup", "episode_at": delivered,
-                "task_id": FOLLOWUP_PREFIX + digest([context.key, row["contact_id"]])}
+        return {"purpose": "followup", "episode_at": delivered, "task_id": task_id}
 
     def _known(self, context, opportunity):
         task_id = self.contacts.task_id(context, opportunity)

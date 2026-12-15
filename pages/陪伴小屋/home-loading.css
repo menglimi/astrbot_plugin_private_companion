@@ -19,6 +19,56 @@
   60% { content: "··"; }
   80%, 100% { content: "···"; }
 }
+@keyframes home-environment-sheen {
+  from { transform: translateX(-110%); }
+  to { transform: translateX(110%); }
+}
+@keyframes home-environment-progress {
+  0% { opacity: .28; transform: translateX(-110%); }
+  45% { opacity: .9; }
+  100% { opacity: .36; transform: translateX(245%); }
+}
+@keyframes home-environment-arrive {
+  from { opacity: 0; transform: translateY(5px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+.home-environment {
+  position: relative;
+  isolation: isolate;
+  transition: border-color .22s ease, background-color .22s ease;
+}
+.home-environment > * {
+  position: relative;
+  z-index: 1;
+}
+.home-environment.is-loading::before {
+  position: absolute;
+  z-index: 0;
+  inset: 0;
+  border-radius: inherit;
+  background: linear-gradient(105deg, transparent 22%,
+    color-mix(in srgb, var(--t-accent-quiet) 42%, transparent) 50%, transparent 78%);
+  content: "";
+  animation: home-environment-sheen 2.2s ease-in-out infinite;
+  pointer-events: none;
+}
+.home-environment.is-loading::after {
+  position: absolute;
+  z-index: 0;
+  bottom: 0;
+  left: 0;
+  width: 30%;
+  height: 2px;
+  border-radius: 2px;
+  background: linear-gradient(90deg, transparent, var(--t-accent-ink), transparent);
+  content: "";
+  animation: home-environment-progress 1.8s ease-in-out infinite;
+  pointer-events: none;
+}
+.home-environment.is-arriving .home-environment-copy {
+  animation: home-environment-arrive .38s cubic-bezier(.2, .7, .2, 1) both;
+}
 
 .home-environment.is-loading .home-environment-icon svg,
 .home-environment.is-loading .home-environment-icon i {
@@ -106,6 +156,9 @@
   .home-environment.is-loading .home-environment-icon i,
   .home-environment.is-loading .home-environment-copy strong::after,
   .home-environment.is-loading .home-environment-copy small,
+  .home-environment.is-loading::before,
+  .home-environment.is-loading::after,
+  .home-environment.is-arriving .home-environment-copy,
   .home-state-point[data-visual="loading"] .home-state-glyph svg,
   .home-state-point[data-visual="loading"] .home-state-glyph i,
   .home-state-row[data-visual="loading"] .home-state-row-icon svg,
@@ -125,6 +178,9 @@
 :root[data-motion="off"] .home-environment.is-loading .home-environment-icon i,
 :root[data-motion="off"] .home-environment.is-loading .home-environment-copy strong::after,
 :root[data-motion="off"] .home-environment.is-loading .home-environment-copy small,
+:root[data-motion="off"] .home-environment.is-loading::before,
+:root[data-motion="off"] .home-environment.is-loading::after,
+:root[data-motion="off"] .home-environment.is-arriving .home-environment-copy,
 :root[data-motion="off"] .home-state-point[data-visual="loading"] .home-state-glyph svg,
 :root[data-motion="off"] .home-state-point[data-visual="loading"] .home-state-glyph i,
 :root[data-motion="off"] .home-state-row[data-visual="loading"] .home-state-row-icon svg,

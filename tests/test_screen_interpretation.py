@@ -21,7 +21,7 @@ from companion_v2.conversation.flow import ConversationPolicy
 from companion_v2.configuration.models import ConfigLayer, ConfigTarget
 from companion_v2.configuration.registry import FieldRegistry
 from companion_v2.execution.models import TaskError, digest, stamp
-from companion_v2.foundation.refs import (AssetRef, AudienceRef, OperationRef, RoleOwnerRef, SourceRef, VersionRef)
+from companion_v2.foundation.refs import (AssetRef, AudienceRef, RoleOwnerRef, SourceRef, VersionRef)
 from companion_v2.identity_policy.models import AuthorizationTier
 from companion_v2.model_gateway.models import Amount, ProviderBinding, LocalProvider, ProviderResponse
 from companion_v2.model_gateway.routing import configuration_fields
@@ -33,7 +33,7 @@ from companion_v2.screen.models import (SCREEN_EXTENSION, SCREEN_PROCESS, SCREEN
                                         ScreenCapture, ScreenCaptureRef, ScreenCoverage, ScreenMediaKind)
 from companion_v2.screen.originals import ScreenImage
 from companion_v2.screen.peek import KIND as PEEK_KIND
-from companion_v2.storage.repositories import OperationRepository
+from companion_v2.screen.review import ScreenObservationReview
 from tests.g6_support import descriptor
 from tests.proactive_support import ContactFixture
 from tests.test_management_access import INSTALLATION, NOW, ROLE, SCOPE
@@ -140,21 +140,6 @@ class ScreenChainFixture(ContactFixture):
             (batch, SCOPE.key, stamp(at), stamp(at), stamp(at)))
         self.sql("""INSERT INTO conversation_inputs(event_key, batch_id, position, event_json, event_hash, withdrawn)
             VALUES ('later-input', ?, 1, '{}', 'h', 0)""", (batch,))
-
-    def delivered_contact(self, at, purpose="chat"):
-        context_key = self.contact_context().key
-        operation = OperationRepository(self.runtime).reserve(
-            OperationRef("operation-fixture-contact", "proactive.contact", SCOPE,
-                         VersionRef("operation-fixture-contact", 1), "operation-fixture-contact"),
-            parameter_hash="h", observed_at=at).unwrap()
-        self.sql("""INSERT INTO proactive_contacts(contact_id, task_id, origin_key, record_json, body, payload_hash,
-                operation_id, created_at)
-            VALUES ('contact-1', 'contact-task-1', ?, ?, 'body', 'h', ?, ?)""",
-            (context_key, json.dumps({"purpose": purpose}), operation.operation.operation_id, stamp(at)))
-        self.sql("""INSERT INTO background_deliveries(delivery_id, owner, origin_key, request_json, payload_hash,
-                sender_json, task_id, state, delivered_at)
-            VALUES ('delivery-1', 'proactive.contact', ?, '{}', 'h', '{}', 'contact-task-1', 'delivered', ?)""",
-            (context_key, stamp(at)))
 
 
 class ScreenInterpretationTests(ScreenChainFixture, unittest.IsolatedAsyncioTestCase):
@@ -333,6 +318,17 @@ class ScreenInterpretationTests(ScreenChainFixture, unittest.IsolatedAsyncioTest
 
 
 class ScreenPeekDecisionTests(ScreenChainFixture, unittest.IsolatedAsyncioTestCase):
+    async def test_empty_review_reports_disabled_interpretation_in_this_window(self):
+        self.make_core()
+        app = (await self.start()).application
+        review = ScreenObservationReview(app, self.contact_context())
+        empty = review.latest(self.core, self.clock.now())
+        self.assertIsNone(empty["latest_attempt"])
+        self.assertEqual(empty["reason"], "screen_interpretation_disabled")
+        self.window_settings(app, {"interpretation_enabled": True}).unwrap()
+        self.assertIsNone(review.latest(self.core, self.clock.now()).get("reason"))
+        self.assertEqual(self.called, [])
+
     def test_legacy_goodnight_text_is_bounded_and_questions_do_not_match(self):
         from companion_v2.proactive.screen_events import ScreenContactEvents
 
@@ -368,15 +364,47 @@ class ScreenPeekDecisionTests(ScreenChainFixture, unittest.IsolatedAsyncioTestCa
                             "screen_glance_followup_enabled": True}).unwrap()
         context = self.contact_context()
         events = app.contact_schedule.screen_events
-        self.delivered_contact(self.clock.now() - timedelta(hours=2))
+        task = (await self.contact(app)).unwrap().task
+        delivery = await self.delivery_state(app, task.task_id, "delivered")
+        self.assertNotEqual(delivery["task_id"], task.task_id)
+        self.assertIsNone(events.peek_due(context, self.preferences(app, context), self.clock.now()))
+        self.advance(app, 46 * 60)
 
         decision = events.peek_due(context, self.preferences(app, context), self.clock.now())
         self.assertEqual(decision["purpose"], "followup")
+        self.assertEqual(stamp(decision["episode_at"]), delivery["delivered_at"])
         self.sql("""INSERT INTO execution_tasks(task_id, origin_key, kind, lane, dedupe_key, request_hash, revision,
                 state, generation, attempt_no, next_run_at, deadline_at, created_at, updated_at, record_json)
             VALUES (?, ?, ?, 'background', ?, 'h', 1, 'created', 1, 0, ?, ?, ?, ?, '{}')""",
             (decision["task_id"], context.key, PEEK_KIND, decision["task_id"], stamp(self.clock.now()),
              stamp(self.clock.now() + timedelta(minutes=1)), stamp(self.clock.now()), stamp(self.clock.now())))
+        self.assertIsNone(events.peek_due(context, self.preferences(app, context), self.clock.now()))
+        self.advance(app, 181 * 60)
+        self.assertIsNone(events.peek_due(context, self.preferences(app, context), self.clock.now()))
+
+    async def test_followup_waits_for_the_last_part_and_stops_on_reply(self):
+        self.make_core()
+        app = (await self.start()).application
+        self.settings(app, {"enabled": True, "automatic_enabled": True, "screen_glance_enabled": True,
+                            "screen_glance_followup_enabled": True}).unwrap()
+        context = self.contact_context()
+        events = app.contact_schedule.screen_events
+        task = (await self.contact(app)).unwrap().task
+        delivery = await self.delivery_state(app, task.task_id, "delivered")
+        self.sql("""UPDATE background_deliveries SET request_json = json_set(request_json,
+            '$.sequence', 0, '$.part_count', 2) WHERE delivery_id = ?""", (delivery["delivery_id"],))
+        self.advance(app, 46 * 60)
+        self.assertIsNone(events.peek_due(context, self.preferences(app, context), self.clock.now()))
+        self.sql("""INSERT INTO background_deliveries(delivery_id, owner, origin_key, request_json, payload_hash,
+                sender_json, task_id, state, delivered_at)
+            SELECT 'last-part', owner, origin_key, json_set(request_json, '$.sequence', 1), payload_hash,
+                sender_json, 'send-last-part', state, ? FROM background_deliveries WHERE delivery_id = ?""",
+            (stamp(self.clock.now()), delivery["delivery_id"]))
+        self.assertIsNone(events.peek_due(context, self.preferences(app, context), self.clock.now()))
+        self.advance(app, 46 * 60)
+        self.assertEqual(events.peek_due(context, self.preferences(app, context), self.clock.now())["purpose"],
+                         "followup")
+        self.user_returns(self.clock.now())
         self.assertIsNone(events.peek_due(context, self.preferences(app, context), self.clock.now()))
 
 

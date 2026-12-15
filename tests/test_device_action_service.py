@@ -205,7 +205,7 @@ class PhoneCheckoutFlowTests(HostFixture, unittest.IsolatedAsyncioTestCase):
             status = service.status(context, replaced_task["task_id"])
             self.assertEqual((status["state"], status["code"]), ("cancelled", "phone_task_revised"))
 
-    async def test_two_invalid_phone_decisions_leave_the_screen_untouched(self):
+    async def test_invalid_decisions_recheck_the_screen_once_without_acting(self):
         app = (await self.start()).application
         service, context, client, screen = self.phone_fixture(app)
 
@@ -215,11 +215,16 @@ class PhoneCheckoutFlowTests(HostFixture, unittest.IsolatedAsyncioTestCase):
         self.model_behavior = decide
         with patch.object(PhoneSession, "observe", return_value=screen) as observe:
             task_id = service.create(context, "打开应用")["task_id"]
+            await self.until(lambda: service._read(task_id).decision_retry)
+            self.assertEqual(len(self.called), 2)
+            client.tap.assert_not_called()
+            self.clock.advance(timedelta(seconds=3))
+            app.notify()
             await self.until(lambda: service._read(task_id).state == "failed")
 
         self.assertEqual(service.status(context, task_id)["code"], "phone_decision_invalid")
-        self.assertEqual(len(self.called), 2)
-        observe.assert_called_once()
+        self.assertEqual(len(self.called), 4)
+        self.assertEqual(observe.call_count, 2)
         client.tap.assert_not_called()
 
     async def test_revised_task_waits_for_an_adb_action_already_in_progress(self):
@@ -328,7 +333,7 @@ class PhoneCheckoutFlowTests(HostFixture, unittest.IsolatedAsyncioTestCase):
                 second = service.create(context, "检查淘宝是否安装")["task_id"]
                 await self.until(lambda: len(self.sent) == 2)
             self.assertEqual(len(deferred), 1)
-            self.assertIn("手机任务已完成", self.sent[1].text)
+            self.assertEqual(self.sent[1].text, "已核对安装状态。")
             self.assertEqual(service._read(second).state, "done")
             client.tap.assert_called_once_with(90, 275)
             service.advance().unwrap()
@@ -566,6 +571,12 @@ class PhoneCheckoutFlowTests(HostFixture, unittest.IsolatedAsyncioTestCase):
                 await self.until(lambda: service._read(task_id).step >= step)
                 self.clock.advance(timedelta(seconds=10))
                 app.notify()
+            if not paid:
+                from companion_v2.device.action_service import MAX_PAYMENT_CHECKS, PAYMENT_CHECK_INTERVAL
+                for check in range(1, MAX_PAYMENT_CHECKS):
+                    await self.until(lambda: (service._read(task_id).checkout or {}).get("payment_checks") == check)
+                    self.clock.advance(PAYMENT_CHECK_INTERVAL)
+                    app.notify()
             await self.until(lambda: service._read(task_id).state != "active")
             await self.until(lambda: len(self.sent) == 2)
             self.assertEqual([call.args for call in client.tap.call_args_list],
@@ -577,7 +588,7 @@ class PhoneCheckoutFlowTests(HostFixture, unittest.IsolatedAsyncioTestCase):
                 self.assertIn("等待商家接单", self.sent[1].text)
             else:
                 self.assertEqual(service.status(context, task_id)["code"], "phone_checkout_outcome_unknown")
-                self.assertIn("当前画面无法确认付款结果", self.sent[1].text)
+                self.assertIn("看不到这笔订单的付款结果", self.sent[1].text)
 
     async def test_meituan_cutlery_and_submission_use_one_order_confirmation(self):
         await self.meituan_checkout_with_cutlery(paid=True)
@@ -608,7 +619,7 @@ class PhoneCheckoutFlowTests(HostFixture, unittest.IsolatedAsyncioTestCase):
             prompt = envelope.original.instruction
             if "从手机当前结账页接续" not in prompt:
                 return answered(json.dumps(decision, ensure_ascii=False))
-            label = "专人直送" if "adb_text_not_found" in prompt else "1对1急送"
+            label = "专人直送" if "曾找不到的文字节点：「1对1急送」" in prompt else "1对1急送"
             return answered(json.dumps({"action": "tap_text", "text": label}, ensure_ascii=False))
 
         self.model_behavior = decide

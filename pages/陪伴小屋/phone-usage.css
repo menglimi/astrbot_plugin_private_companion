@@ -1,0 +1,420 @@
+.phone-usage-page [data-phone-view][hidden],
+.phone-usage-page [data-phone-refresh][hidden] { display: none; }
+
+.phone-diary-header,
+.phone-diary-card,
+.phone-diary-tabs {
+  min-width: 0;
+  border: 1px solid var(--t-line);
+  border-radius: var(--r-md);
+  background: var(--t-surface-raised);
+}
+.phone-diary-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3);
+  padding: var(--sp-4);
+  background: linear-gradient(120deg, var(--t-accent-quiet), var(--t-surface-raised) 74%);
+}
+.phone-diary-identity { display: flex; align-items: center; gap: var(--sp-3); min-width: 0; }
+.phone-diary-identity h2 {
+  margin: 0;
+  font-size: var(--fs-display);
+  line-height: 1.15;
+  color: var(--t-text-strong);
+}
+.phone-diary-identity p,
+.phone-diary-note { margin: var(--sp-1) 0 0; color: var(--t-text-soft); font-size: var(--fs-tiny); }
+.phone-diary-identity p { overflow-wrap: anywhere; }
+.phone-diary-icon,
+.phone-diary-symbol {
+  display: grid;
+  place-items: center;
+  flex: none;
+  border-radius: var(--r-sm);
+  background: var(--t-accent-quiet);
+  color: var(--t-accent-ink);
+}
+.phone-diary-icon { width: 2.85rem; height: 2.85rem; }
+.phone-diary-icon svg { width: 1.45rem; height: 1.45rem; }
+.phone-diary-symbol { width: 2rem; height: 2rem; }
+.phone-diary-symbol svg,
+.phone-diary-refresh svg,
+.phone-diary-tabs svg,
+.phone-diary-status-list svg,
+.phone-diary-link svg,
+.phone-diary-insight svg { width: 1rem; height: 1rem; flex: none; }
+.phone-diary-refresh,
+.phone-diary-link { flex: none; display: inline-flex; align-items: center; gap: var(--sp-2); }
+
+.phone-diary-tabs { display: flex; flex-wrap: wrap; gap: var(--sp-1); padding: var(--sp-1); }
+.phone-diary-tabs button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--sp-2);
+  min-width: 0;
+  min-height: 2.6rem;
+  padding: var(--sp-1) var(--sp-3);
+  border: 1px solid transparent;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--t-text-soft);
+  font: inherit;
+  font-size: var(--fs-tiny);
+  line-height: 1.3;
+  cursor: pointer;
+}
+.phone-diary-tabs button:hover { color: var(--t-accent-ink); background: var(--t-surface-soft); }
+.phone-diary-tabs button[aria-selected="true"] {
+  border-color: var(--t-line);
+  background: var(--t-accent-quiet);
+  color: var(--t-accent-ink);
+  font-weight: 650;
+}
+.phone-usage-page :is([role="tab"], [role="tabpanel"], .phone-diary-link, .phone-diary-steps summary, [data-phone-filter]):focus-visible {
+  outline: 2px solid var(--t-focus);
+  outline-offset: 2px;
+}
+.phone-usage-page [data-phone-view] { min-width: 0; }
+.phone-usage-page [data-phone-view="settings"] { display: grid; gap: var(--sp-4); }
+
+.phone-diary-overview { display: grid; grid-template-columns: minmax(0, 1.55fr) minmax(0, 1fr); align-items: start; gap: var(--sp-4); }
+.phone-diary-card { padding: var(--sp-4); overflow-wrap: anywhere; }
+.phone-diary-card-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: var(--sp-2) var(--sp-3); }
+.phone-diary-card-head h3 { margin: 0; color: var(--t-text-strong); font-size: var(--fs-title); line-height: 1.4; }
+.phone-diary-card-head :is(time, span), .phone-diary-card small { color: var(--t-text-soft); font-size: var(--fs-tiny); }
+.phone-diary-stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--sp-2); margin: var(--sp-4) 0 0; }
+.phone-diary-stats > div {
+  display: flex;
+  flex-direction: column-reverse;
+  gap: var(--sp-1);
+  padding: var(--sp-3);
+  border: 1px solid var(--t-line);
+  border-radius: var(--r-sm);
+  background: var(--t-surface-soft);
+}
+.phone-diary-stats dt { color: var(--t-text-soft); font-size: var(--fs-tiny); }
+.phone-diary-stats dd { margin: 0; color: var(--t-text-strong); font-size: var(--fs-display); line-height: 1.08; font-variant-numeric: tabular-nums; font-weight: 650; }
+.phone-diary-stats > :first-child dd { color: var(--t-accent-ink); }
+.phone-diary-empty {
+  margin: var(--sp-3) 0 0;
+  padding: var(--sp-4);
+  border: 1px dashed var(--t-line-firm);
+  border-radius: var(--r-sm);
+  color: var(--t-text-soft);
+  font-size: var(--fs-body);
+  line-height: 1.6;
+}
+.phone-diary-card .phone-diary-link { max-width: 100%; margin-top: var(--sp-3); padding-inline: 0; }
+.phone-diary-links { display: flex; flex-wrap: wrap; gap: var(--sp-3); }
+.phone-diary-recent,
+.phone-diary-skills,
+.phone-diary-status-list,
+.phone-diary-day > ol { list-style: none; padding: 0; margin: var(--sp-3) 0 0; }
+.phone-diary-recent li,
+.phone-diary-skills li,
+.phone-diary-status-list li { padding: var(--sp-3) 0; border-bottom: 1px solid var(--t-line); }
+.phone-diary-status-list li,
+.phone-diary-skills li { display: flex; align-items: flex-start; gap: var(--sp-3); }
+.phone-diary-status-list li svg { margin-top: var(--sp-1); color: var(--t-accent-ink); }
+.phone-diary-status-list li > div { display: grid; justify-items: start; gap: var(--sp-1); min-width: 0; }
+.phone-usage-page [data-phone-live-error][hidden] { display: none; }
+.phone-diary-live { display: grid; justify-items: start; min-width: 0; gap: var(--sp-1); }
+.phone-diary-status-list .phone-diary-link { margin-top: 0; font-size: var(--fs-tiny); }
+.phone-diary-live-summary {
+  display: grid;
+  gap: var(--sp-1);
+  margin: var(--sp-3) 0 0;
+  padding: var(--sp-3);
+  border: 1px solid var(--t-line);
+  border-radius: var(--r-sm);
+  background: var(--t-surface-soft);
+}
+.phone-diary-live-steps h4 { margin: var(--sp-3) 0 0; color: var(--t-text-strong); }
+.phone-diary-live-steps li { padding-block: var(--sp-2); }
+.phone-diary-phase, .phone-diary-last-step p, .phone-diary-steps li p {
+  margin: 0; color: var(--t-text-soft); font-size: var(--fs-tiny); line-height: 1.6;
+}
+.phone-diary-last-step {
+  display: grid;
+  gap: var(--sp-1);
+  margin-top: var(--sp-1);
+  padding: var(--sp-2) var(--sp-3);
+  border-inline-start: 2px solid var(--t-accent);
+  border-radius: var(--r-xs);
+  background: var(--t-surface-soft);
+}
+.phone-diary-status-list li > div > span:first-child { color: var(--t-text-soft); font-size: var(--fs-tiny); }
+.phone-diary-card strong { color: var(--t-text-strong); font-size: var(--fs-body); font-weight: 650; }
+.phone-diary-receipt-head { display: flex; justify-content: space-between; flex-wrap: wrap; gap: var(--sp-1) var(--sp-3); align-items: baseline; }
+.phone-diary-recent li > small, .phone-diary-skills small { display: block; margin-top: var(--sp-1); }
+.phone-diary-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 var(--sp-2);
+  min-height: 1.5rem;
+  width: fit-content;
+  border-radius: var(--r-pill);
+  background: var(--t-surface-soft);
+  color: var(--t-text-soft);
+  border: 1px solid var(--t-line);
+  font-size: var(--fs-micro);
+  white-space: nowrap;
+}
+.phone-diary-pill[data-tone="ok"] { color: var(--t-ok-ink); background: var(--t-ok-quiet); }
+.phone-diary-pill[data-tone="accent"] { color: var(--t-accent-ink); background: var(--t-accent-quiet); }
+.phone-diary-pill[data-tone="risk"] { color: var(--t-risk-ink); background: var(--t-risk-quiet); }
+.phone-diary-findings { display: grid; gap: var(--sp-1); margin: var(--sp-2) 0 0; }
+.phone-diary-findings > div { display: grid; grid-template-columns: minmax(5.4em, max-content) minmax(0, 1fr); gap: var(--sp-2); font-size: var(--fs-body); line-height: 1.65; }
+.phone-diary-findings dt { color: var(--t-text-soft); font-size: var(--fs-tiny); }
+.phone-diary-findings dd { margin: 0; color: var(--t-text); }
+.phone-diary-insight,
+.phone-diary-error {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  margin: var(--sp-3) 0;
+  padding: var(--sp-3);
+  border-radius: var(--r-sm);
+  background: var(--t-accent-quiet);
+  color: var(--t-accent-ink);
+  font-size: var(--fs-body);
+}
+.phone-diary-error { margin-top: 0; justify-content: space-between; background: var(--t-risk-quiet); color: var(--t-risk-ink); overflow-wrap: anywhere; }
+.phone-diary-recent li > p { margin: var(--sp-2) 0 0; font-size: var(--fs-body); }
+.phone-diary-tags { display: flex; flex-wrap: wrap; gap: var(--sp-2); margin-top: var(--sp-2); }
+.phone-diary-tags > span { border-radius: var(--r-xs); background: var(--t-surface-soft); color: var(--t-text-soft); padding: var(--sp-1) var(--sp-2); font-size: var(--fs-tiny); }
+
+.phone-diary-history-head { align-items: center; }
+.phone-diary-history-filter { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); min-width: 0; }
+.phone-diary-history-filter label { display: flex; align-items: center; gap: var(--sp-2); font-size: var(--fs-tiny); color: var(--t-text-soft); }
+.phone-diary-history-filter input {
+  min-width: 0;
+  min-height: 2.25rem;
+  max-width: 100%;
+  padding: var(--sp-1) var(--sp-2);
+  border: 1px solid var(--t-line-firm);
+  border-radius: var(--r-xs);
+  background: var(--t-surface-soft);
+  color: var(--t-text);
+  font: inherit;
+}
+.phone-diary-management {
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2);
+  margin-top: var(--sp-3);
+  padding: var(--sp-2) var(--sp-3);
+  border-radius: var(--r-sm);
+  background: var(--t-surface-soft);
+  color: var(--t-text-soft);
+}
+.phone-diary-delete, .phone-diary-receipt-select { display: inline-flex; align-items: center; gap: var(--sp-2); }
+.phone-diary-delete:not(:disabled) { color: var(--t-risk-ink); }
+.phone-diary-delete svg { width: 1rem; height: 1rem; }
+.phone-diary-receipt-select { min-width: 0; cursor: pointer; }
+.phone-diary-receipt-select input { margin: 0; flex: none; accent-color: var(--t-accent); }
+.phone-diary-day { margin-top: var(--sp-4); }
+.phone-diary-day h4 { display: flex; gap: var(--sp-2); align-items: center; margin: 0; color: var(--t-text-strong); font-size: var(--fs-body); }
+.phone-diary-day h4 > span { color: var(--t-accent-ink); font-size: var(--fs-tiny); font-weight: 600; }
+.phone-diary-day > ol { margin-top: var(--sp-2); }
+.phone-diary-receipt { display: grid; grid-template-columns: 3.4rem minmax(0, 1fr); gap: var(--sp-2); padding: var(--sp-3) 0; border-top: 1px solid var(--t-line); }
+.phone-diary-receipt > time { color: var(--t-text-soft); font-size: var(--fs-tiny); font-variant-numeric: tabular-nums; }
+.phone-diary-goal { margin: var(--sp-1) 0 0; color: var(--t-text-soft); font-size: var(--fs-tiny); }
+.phone-diary-steps { margin-top: var(--sp-2); font-size: var(--fs-tiny); }
+.phone-diary-steps summary { width: fit-content; color: var(--t-accent-ink); cursor: pointer; }
+.phone-diary-steps ol { margin: var(--sp-1) 0 0; padding-inline-start: var(--sp-4); }
+.phone-diary-steps li { padding-inline-start: var(--sp-1); }
+.phone-diary-steps li small { margin-inline-start: var(--sp-2); }
+.phone-diary-screenshot { margin-block: var(--sp-1) var(--sp-2); }
+.phone-diary-screenshot img {
+  display: block;
+  max-inline-size: 100%;
+  max-block-size: min(70vh, 38rem);
+  margin-block-start: var(--sp-2);
+  border: 1px solid var(--t-line);
+  border-radius: var(--r-sm);
+}
+.phone-diary-more { margin-top: var(--sp-2); }
+
+.phone-diary-skill-sections { display: grid; gap: var(--sp-4); }
+.phone-flow-dialog {
+  box-sizing: border-box;
+  max-inline-size: calc(100% - 1rem);
+  inline-size: 52rem;
+  max-block-size: calc(100dvh - 1rem);
+  padding: 0;
+  overflow: auto;
+  border: 1px solid var(--t-line-firm);
+  border-radius: var(--r-md);
+  color: var(--t-text);
+  background: var(--t-surface-raised);
+  overflow-wrap: anywhere;
+}
+.phone-flow-dialog::backdrop { background: var(--scrim); }
+.phone-flow-header, .phone-flow-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2) var(--sp-4);
+  padding: var(--sp-3) var(--sp-4);
+}
+.phone-flow-header {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 1;
+  border-block-end: 1px solid var(--t-line);
+  background: var(--t-surface-raised);
+}
+.phone-flow-header > div { flex: 1; min-inline-size: min(14rem, 100%); }
+.phone-flow-header h3, .phone-flow-inspector h4 {
+  margin: 0;
+  color: var(--t-text-strong);
+  font-size: var(--fs-title);
+  line-height: 1.45;
+}
+.phone-flow-header p, .phone-flow-footer p {
+  margin: var(--sp-1) 0 0;
+  color: var(--t-text-soft);
+  font-size: var(--fs-tiny);
+}
+.phone-flow-header [data-phone-flow-close] { flex: none; }
+.phone-flow-content {
+  display: grid;
+  grid-template-columns: minmax(0, .85fr) minmax(0, 1.15fr);
+  align-items: start;
+  gap: var(--sp-4);
+  padding: var(--sp-3) var(--sp-4);
+}
+.phone-flow-content > p { grid-column: 1 / -1; margin: 0; }
+.phone-flow-chain {
+  margin: 0;
+  padding: var(--sp-1);
+  list-style: none;
+  max-block-size: 55dvh;
+  overflow: auto;
+}
+.phone-flow-chain li + li { position: relative; padding-block-start: 1.25rem; }
+.phone-flow-chain li + li::before {
+  content: "↓";
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline-start: 1rem;
+  color: var(--t-text-soft);
+  font-size: var(--fs-tiny);
+}
+.phone-flow-practice-chain {
+  max-block-size: 55dvh;
+  overflow: auto;
+}
+.phone-flow-practice-chain .phone-flow-chain { max-block-size: none; }
+.phone-flow-practice-chain .phone-flow-chain > :first-child { padding-block-start: var(--sp-2); }
+.phone-flow-avoid {
+  display: grid;
+  gap: var(--sp-2);
+  list-style: none;
+  margin: var(--sp-2) var(--sp-1) var(--sp-1);
+  padding: 0 0 0 var(--sp-2);
+  border-inline-start: 1px dashed var(--t-risk-ink);
+}
+.phone-flow-node {
+  --node-ink: var(--t-text-soft);
+  --node-surface: var(--t-surface-soft);
+  display: flex;
+  gap: var(--sp-2);
+  align-items: start;
+  inline-size: 100%;
+  padding: var(--sp-2) var(--sp-3);
+  border: 1px solid var(--t-line);
+  border-inline-start: .2rem solid var(--node-ink);
+  border-radius: var(--r-sm);
+  color: var(--t-text-strong);
+  background: var(--node-surface);
+  text-align: start;
+  font: inherit;
+}
+.phone-flow-node[data-tone="ok"] { --node-ink: var(--t-ok-ink); --node-surface: var(--t-ok-quiet); }
+.phone-flow-node[data-tone="risk"] { --node-ink: var(--t-risk-ink); --node-surface: var(--t-risk-quiet); }
+.phone-flow-node[data-tone="accent"] { --node-ink: var(--t-accent-ink); --node-surface: var(--t-accent-quiet); }
+button.phone-flow-node { cursor: pointer; }
+button.phone-flow-node:is(:hover, [aria-current="step"]) { border-color: var(--node-ink); }
+.phone-flow-node small { display: block; color: var(--node-ink); font-size: var(--fs-tiny); line-height: 1.5; }
+.phone-flow-number {
+  flex: 0 0 1.5rem;
+  color: var(--node-ink);
+  font-size: var(--fs-tiny);
+  font-variant-numeric: tabular-nums;
+}
+.phone-flow-inspector {
+  min-inline-size: 0;
+  max-block-size: 55dvh;
+  overflow: auto;
+  padding: var(--sp-1) var(--sp-2);
+}
+.phone-flow-automatic { display: flex; align-items: center; gap: var(--sp-2); margin: var(--sp-2) 0; }
+.phone-flow-inspector dl { margin: var(--sp-2) 0; }
+.phone-flow-inspector dt, .phone-flow-automatic small { color: var(--t-text-soft); font-size: var(--fs-tiny); }
+.phone-flow-inspector dd { margin: 0; font-size: var(--fs-body); }
+.phone-flow-inspector form { margin-block-start: var(--sp-3); }
+.phone-flow-inspector fieldset {
+  display: grid;
+  gap: var(--sp-2);
+  min-inline-size: 0;
+  margin: 0;
+  padding: var(--sp-2) var(--sp-3) var(--sp-3);
+  border: 1px solid var(--t-line);
+  border-radius: var(--r-sm);
+}
+.phone-flow-inspector fieldset > button { justify-self: start; }
+.phone-flow-inspector label { display: grid; gap: var(--sp-1); font-size: var(--fs-tiny); }
+.phone-flow-inspector :is(input, textarea, select) {
+  box-sizing: border-box;
+  inline-size: 100%;
+  min-inline-size: 0;
+  padding: var(--sp-2);
+  border: 1px solid var(--t-line-firm);
+  border-radius: var(--r-xs);
+  background: var(--t-surface-soft);
+  color: var(--t-text);
+  font: inherit;
+}
+.phone-flow-inspector textarea { resize: vertical; }
+.phone-flow-inspector summary { color: var(--t-accent-ink); cursor: pointer; }
+.phone-flow-dialog :is(button, input, textarea, select, summary):focus-visible {
+  outline: 2px solid var(--t-focus);
+  outline-offset: 2px;
+}
+.phone-flow-footer { border-block-start: 1px solid var(--t-line); }
+.phone-flow-footer label { display: flex; align-items: center; gap: var(--sp-1); font-size: var(--fs-tiny); }
+.phone-flow-footer label[hidden], .phone-flow-footer [data-phone-flow-status]:empty { display: none; }
+.phone-flow-footer [data-phone-flow-status] { flex-basis: 100%; }
+.phone-flow-footer [data-error="true"] { color: var(--t-risk-ink); }
+.phone-flow-actions { display: flex; flex-wrap: wrap; gap: var(--sp-2); }
+
+@media (max-width: 40rem) {
+  .phone-flow-content { grid-template-columns: minmax(0, 1fr); gap: var(--sp-2); }
+  .phone-flow-chain { max-block-size: 32dvh; }
+  .phone-flow-practice-chain { max-block-size: none; }
+  .phone-flow-inspector { max-block-size: none; }
+  .phone-flow-footer, .phone-flow-header, .phone-flow-content { padding-inline: var(--sp-3); }
+}
+
+@container phone-page (max-width: 46rem) {
+  .phone-diary-overview { grid-template-columns: minmax(0, 1fr); }
+}
+@container phone-page (max-width: 34rem) {
+  .phone-diary-tabs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .phone-diary-tabs button { gap: var(--sp-1); padding-inline: var(--sp-1); }
+  .phone-diary-receipt { grid-template-columns: minmax(0, 1fr); gap: var(--sp-1); }
+}
+@container phone-page (max-width: 22rem) {
+  .phone-diary-header, .phone-diary-card { padding: var(--sp-3); }
+  .phone-diary-tabs svg { display: none; }
+  .phone-diary-stats > div { padding: var(--sp-2); }
+  .phone-diary-findings > div { grid-template-columns: minmax(0, 1fr); gap: 0; }
+}

@@ -147,11 +147,11 @@ _CORE_QUESTIONS: dict[str, dict[str, Any]] = {
     },
     "memory_recall_need": {
         "type": "choice",
-        "instructions": "判断本轮回应是否需要检索历史长期记忆，避免纯寒暄触发重检索。",
+        "instructions": "追问过去的具体事实选 deep，问候或新请求选 none，普通续聊选 light。",
         "criteria": {
-            "none": "纯寒暄、附和、道别或仅凭当前句就能自然回应，无需查长期记忆。",
-            "light": "日常续聊或提及近况，轻量背景记忆有助于连贯回应。",
-            "deep": "明确追问往事、约定、长期偏好、人际细节或要求回忆具体历史事件。",
+            "deep": "你给我点了什么、上次说过什么、还记得我们约好去哪吗。追问共同经历、承诺或偏好。",
+            "light": "日常续聊、近况、先前提过的人和事。",
+            "none": "问候、道别、致谢、常识问答或提出新请求。",
         },
     },
 }
@@ -281,7 +281,7 @@ _MEMORY_QUERY_FOCUS_QUESTION: dict[str, Any] = {
         "self_profile": "明确询问自己的姓名、喜好、画像或长期习惯。",
         "bot_current_state": "询问角色当下状态、今日穿搭、刚吃了什么或在做什么。",
         "open_loop_followup": "追问未完待办或上次那件事的后续进展。",
-        "past_episode_why": "追问某段往事细节、原因或称呼由来。",
+        "past_episode_why": "追问某段往事的具体内容、已经做过的选择、原因或称呼由来。",
         "memory_correction": "明确纠正或否认机器人记错的内容。",
     },
 }

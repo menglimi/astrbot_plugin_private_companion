@@ -12,6 +12,7 @@ import asyncio
 from collections import OrderedDict
 from contextlib import nullcontext
 from copy import deepcopy
+from datetime import date
 import json
 import logging
 import threading
@@ -180,7 +181,113 @@ class ConfigurationWebAPI:
         if "device.phone" in self.sections:
             routes.append((PREFIX + "/phone-connection", self.phone_connection, ["POST"], "Set up an Android phone for this role"))
             routes.append((PREFIX + "/phone-task", self.phone_task, ["POST"], "Start or inspect a private phone task"))
+            routes.append((PREFIX + "/phone-activity", self.phone_activity, ["GET"], "Read the phone diary for this window"))
+            routes.append((PREFIX + "/phone-activity/delete", self.delete_phone_activity, ["POST"],
+                           "Remove selected phone diary records for this window"))
+            routes.append((PREFIX + "/phone-activity/manage", self.manage_phone_activity, ["POST"],
+                           "Review an archived phone step or edit a learned practice"))
         return routes
+
+    async def delete_phone_activity(self):
+        return await self._write_phone_activity(delete=True)
+
+    async def manage_phone_activity(self):
+        return await self._write_phone_activity(delete=False)
+
+    async def _write_phone_activity(self, *, delete):
+        from .web_api import outcome_response
+
+        try:
+            username = request.username
+            if type(username) is not str or not username.strip() or username.startswith("api_key:"):
+                raise TaskError("dashboard_identity_required", "sign in to the AstrBot Dashboard")
+            raw = await request.body()
+            if request.query or len(raw) > 16384:
+                raise ValueError("invalid phone diary edit request")
+            if delete:
+                data = _document(raw, expected={"record_ids"})
+                identifiers = data["record_ids"]
+                if (type(identifiers) is not list or not 1 <= len(identifiers) <= 100
+                        or any(type(item) is not str or not item.startswith("phone-") or len(item) > 64
+                               for item in identifiers)
+                        or len(set(identifiers)) != len(identifiers)):
+                    raise ValueError("provide distinct phone task IDs")
+            else:
+                data = _document(raw, expected={"kind", "id", "revision"},
+                                 optional={"step", "judgment", "note", "state", "condition", "steps", "check", "avoid"})
+            controller = self.controller
+            async with controller._control_lock:
+                if controller._terminated:
+                    raise TaskError("staging_host_terminated", "plugin is stopped")
+                session, runtime = controller.session or controller.last_session, controller.runtime
+                if session is None or runtime is None:
+                    raise TaskError("staging_not_initialized", "load the V2 profile first")
+                context = await self._management_context(controller, session, "", "")
+
+                def edit():
+                    operator = dashboard_operator(runtime, username, at=controller.now())
+                    management = PhoneManagement(session.application, context)
+                    return (management.delete_activity(operator, identifiers) if delete
+                            else management.manage_activity(operator, data))
+
+                return outcome_response(await asyncio.to_thread(edit))
+        except (TaskError, ConfigurationError) as error:
+            return outcome_response(Outcome.failed(error.code, str(error)))
+        except StorageOpenError:
+            return outcome_response(Outcome.failed("configuration_storage_unavailable", "the configuration store is not available"))
+        except (ValueError, TypeError, KeyError, RecursionError):
+            return outcome_response(Outcome.failed("phone_activity_request_invalid", "invalid phone diary edit request"))
+
+    async def phone_activity(self):
+        from .web_api import outcome_response
+
+        try:
+            username = request.username
+            if type(username) is not str or not username.strip() or username.startswith("api_key:"):
+                raise TaskError("dashboard_identity_required", "sign in to the AstrBot Dashboard")
+            query = request.query
+            keys = set(query.keys())
+            view = query.get("view", "overview")
+            before, day = query.get("before", ""), query.get("day", "")
+            if any(len(query.getlist(key)) != 1 for key in keys):
+                raise ValueError("duplicate phone diary query field")
+            record_id, step = "", 0
+            if view == "record":
+                record_id = query.get("record", "")
+                if keys != {"view", "record"} or type(record_id) is not str or len(record_id) > 64:
+                    raise ValueError("invalid phone diary record query")
+            elif view == "screenshot":
+                record_id, step_text = query.get("record", ""), query.get("step", "")
+                if (keys != {"view", "record", "step"} or type(record_id) is not str or len(record_id) > 64
+                        or type(step_text) is not str or not step_text.isascii() or not step_text.isdecimal()
+                        or not 1 <= len(step_text) <= 2 or int(step_text) < 1):
+                    raise ValueError("invalid phone screenshot query")
+                step = int(step_text)
+            elif (keys - {"view", "before", "day"} or view not in ("overview", "live", "skills", "experience", "history")
+                  or type(before) is not str or len(before) > 64 or type(day) is not str
+                  or ((before or day) and view != "history")
+                  or (day and (len(day) != 10 or date.fromisoformat(day).isoformat() != day))):
+                raise ValueError("invalid phone diary query")
+            controller = self.controller
+            if controller._terminated:
+                raise TaskError("staging_host_terminated", "plugin is stopped")
+            session, runtime = controller.session or controller.last_session, controller.runtime
+            if session is None or runtime is None:
+                raise TaskError("staging_not_initialized", "load the V2 profile first")
+            context = await self._management_context(controller, session, "", "")
+
+            def read():
+                operator = dashboard_operator(runtime, username, at=controller.now())
+                return PhoneManagement(session.application, context).activity(
+                    operator, view=view, before=before, day=day, record_id=record_id, step=step)
+
+            return outcome_response(await asyncio.to_thread(read))
+        except (TaskError, ConfigurationError) as error:
+            return outcome_response(Outcome.failed(error.code, str(error)))
+        except StorageOpenError:
+            return outcome_response(Outcome.failed("configuration_storage_unavailable", "the configuration store is not available"))
+        except (ValueError, TypeError, KeyError, OverflowError):
+            return outcome_response(Outcome.failed("phone_activity_request_invalid", "invalid phone diary query"))
 
     async def phone_task(self):
         from companion_v2.capabilities.privacy import is_core

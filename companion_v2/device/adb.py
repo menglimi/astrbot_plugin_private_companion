@@ -16,11 +16,13 @@ from dataclasses import dataclass
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import threading
 import time
 from typing import Callable, Sequence
+from weakref import WeakValueDictionary
 
 DEFAULT_TIMEOUT = 20.0
 SCREENSHOT_TIMEOUT = 30.0
@@ -36,9 +38,17 @@ KEY_EVENTS = frozenset({
     "TAB", "WAKEUP", "VOLUME_UP", "VOLUME_DOWN", "MUTE",
 })
 _DEVICES_HEADER = "List of devices attached"
-_WINDOW_DISPLAY = re.compile(r"^[ \t]*Display:[ \t]*mDisplayId=(\d+)\b[^\r\n]*", re.M)
+PACKAGE_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+")
+_ACTIVITY_NAME = re.compile(r"(" + PACKAGE_NAME.pattern + r")/[A-Za-z0-9_.$]+")
 _WINDOW_FOCUS = re.compile(r"^[ \t]*mCurrentFocus=Window\{[^}\r\n]+?\s+([^ }\r\n]+)\}", re.M)
-_ACTIVITY_PACKAGE = re.compile(r"([A-Za-z0-9_.]+)/[A-Za-z0-9_.$]+")
+_WINDOW_DISPLAY = re.compile(r"^[ \t]*Display:[ \t]*mDisplayId=(\d+)\b[^\r\n]*", re.M)
+_USER_ACTIVITY = re.compile(r"^\s*mLastUserActivityTime(?:NoChangeLights)?=(\d+)\s+\(([^)]*)\)", re.M)
+_RECENT_TOUCH = re.compile(r"(\d+) ms ago")
+LOCKSCREEN_COMMAND_TIMEOUT = 8.0
+LOCKSCREEN_SETTLE_SECONDS = 0.35
+_MAIN = "android.intent.action.MAIN"
+_LAUNCHER = "android.intent.category.LAUNCHER"
+_HOME = "android.intent.category.HOME"
 _BOUNDS = re.compile(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]")
 _STATUS_BAR_INSET = re.compile(
     r"\b(?:mType|type)=(?:statusBars|ITYPE_STATUS_BAR|TYPE_STATUS_BAR|TYPE_TOP_BAR)\b"
@@ -77,6 +87,7 @@ class UiElement:
     enabled: bool
     bounds: tuple[int, int, int, int]
     index: int = 0
+    password: bool = False
     checked: bool = False
     selected: bool = False
 
@@ -213,6 +224,7 @@ def parse_ui_hierarchy(document: str) -> tuple[UiElement, ...]:
             clickable=node.attrib.get("clickable") == "true",
             enabled=node.attrib.get("enabled") != "false",
             bounds=bounds, index=len(elements),
+            password=node.attrib.get("password") == "true",
             checked=node.attrib.get("checked") == "true",
             selected=node.attrib.get("selected") == "true",
         ))
@@ -355,19 +367,6 @@ class AdbClient:
         }
         return candidates.pop() if len(candidates) == 1 else None
 
-    def foreground_package(self) -> str:
-        """Read the Android package whose window currently has input focus."""
-        focus = _WINDOW_FOCUS.search(self.shell("dumpsys", "window", "windows", timeout=5))
-        if focus is None:
-            displays = _WINDOW_DISPLAY.split(self.shell("dumpsys", "window", "displays", timeout=5))
-            default_display = next((body for number, body in zip(displays[1::2], displays[2::2])
-                                    if number == "0"), "")
-            focus = _WINDOW_FOCUS.search(default_display)
-        activity = _ACTIVITY_PACKAGE.fullmatch(focus[1]) if focus else None
-        if activity is None:
-            raise AdbError("adb_foreground_unknown", "the focused Android app could not be identified")
-        return activity[1]
-
     def screenshot(self) -> bytes:
         """Return one PNG original; never a path the caller can swap afterwards."""
         result = self._device("exec-out", "screencap", "-p", timeout=SCREENSHOT_TIMEOUT, binary=True)
@@ -415,9 +414,8 @@ class AdbClient:
             document = _check_text(read)
         return parse_ui_hierarchy(document)
 
-    def display_state(self) -> dict:
-        """Read both signals: ``mWakefulness`` alone lies on always-on displays."""
-        output = self.shell("dumpsys", "power", timeout=SCREENSHOT_TIMEOUT)
+    @staticmethod
+    def _display_state(output: str) -> dict:
         wake = re.search(r"mWakefulness=(\w+)", output)
         display = (re.search(r"Display Power:\s*state=(\w+)", output)
                    or re.search(r"mScreenState=(\w+)", output))
@@ -431,46 +429,145 @@ class AdbClient:
             on = None
         return {"wakefulness": wakefulness, "display": display_power, "on": on}
 
-    def ensure_awake(self) -> dict:
+    def display_state(self) -> dict:
+        """Read both signals: mWakefulness alone lies on always-on displays."""
+        return self._display_state(self.shell("dumpsys", "power", timeout=LOCKSCREEN_COMMAND_TIMEOUT))
+
+    @staticmethod
+    def _display_is_awake(state: dict) -> bool:
+        return state["on"] is True and state["wakefulness"] not in ("asleep", "dozing")
+
+    def ensure_awake(self, *, state: dict | None = None) -> dict:
         """Wake with KEYCODE_WAKEUP, never POWER (POWER toggles a screen that is on)."""
-        state = self.display_state()
-        if state["on"] is False:
-            self.shell("input", "keyevent", "WAKEUP")
-            time.sleep(0.6)
+        if state is None:
             state = self.display_state()
-            if state["on"] is False:
-                raise AdbError("adb_screen_off", "the screen did not wake before the operation")
-        return state
+        if self._display_is_awake(state):
+            return state
+        self.shell("input", "keyevent", "WAKEUP", timeout=LOCKSCREEN_COMMAND_TIMEOUT)
+        # Some displays take longer to leave always-on mode. Only poll after the single wake request.
+        for delay in (LOCKSCREEN_SETTLE_SECONDS, LOCKSCREEN_SETTLE_SECONDS, 0.7, 1.0):
+            time.sleep(delay)
+            state = self.display_state()
+            if self._display_is_awake(state):
+                return state
+        raise AdbError("adb_screen_off", "the phone display could not be confirmed awake")
 
     def _keyguard(self) -> tuple[str, str]:
-        policy = self.shell("dumpsys", "window", "policy", timeout=SCREENSHOT_TIMEOUT)
+        policy = self.shell("dumpsys", "window", "policy", timeout=LOCKSCREEN_COMMAND_TIMEOUT)
         delegate = policy.partition("KeyguardServiceDelegate")[2]
         showing = (re.search(r"^\s*mIsShowing=(true|false)\b", delegate, re.M)
                    or re.search(r"^\s*showing=(true|false)\b", delegate, re.M))
         secure = re.search(r"^\s*secure=(true|false)\b", delegate, re.M)
         return (showing.group(1) if showing else "", secure.group(1) if secure else "")
 
-    def require_readable_screen(self) -> None:
+    def require_readable_screen(self, *, state: dict | None = None) -> None:
         """Check the current screen without waking or dismissing the keyguard."""
-        display = self.display_state()
-        if display["on"] is False or display["wakefulness"] in ("asleep", "dozing"):
-            raise AdbError("adb_screen_off", "the phone screen is off")
-        if self._keyguard()[0] == "true":
-            raise AdbError("adb_unlock_required", "the phone screen is locked")
+        if state is None:
+            state = self.display_state()
+        if not self._display_is_awake(state):
+            raise AdbError("adb_screen_off", "the phone display could not be confirmed awake")
+        if self._keyguard()[0] != "false":
+            raise AdbError("adb_unlock_required", "the phone is locked or could not be confirmed unlocked")
 
-    def ensure_interactive(self) -> None:
-        """Wake the display and dismiss a confirmed swipe-only lock screen."""
-        state = self.ensure_awake()
-        showing, secure = self._keyguard()
+    @staticmethod
+    def _input_timestamps(power, *, idle_seconds=0) -> tuple[int, ...]:
+        activity = _USER_ACTIVITY.findall(power)
+        if not activity:
+            raise AdbError("adb_recent_input", "the phone's last input time is unavailable")
+        if idle_seconds:
+            ages = [_RECENT_TOUCH.fullmatch(age) for _, age in activity]
+            if any(age is None or int(age[1]) < idle_seconds * 1000 for age in ages):
+                raise AdbError("adb_recent_input", "the phone was recently in use or idle time is unavailable")
+        return tuple(int(ticks) for ticks, _ in activity)
+
+    def prepare_idle_screen(self, *, idle_seconds: int) -> tuple[int, ...]:
+        """Check the phone was idle before sending our own wake or unlock input."""
+        power = self.shell("dumpsys", "power", timeout=LOCKSCREEN_COMMAND_TIMEOUT)
+        last_input = self._input_timestamps(power, idle_seconds=idle_seconds)
+        if self.ensure_interactive(state=self._display_state(power)):
+            # Our own wake and swipe can update Android's last input timestamp.
+            # Use the new snapshot to detect further input during this step.
+            power = self.shell("dumpsys", "power", timeout=LOCKSCREEN_COMMAND_TIMEOUT)
+            return self._input_timestamps(power)
+        return last_input
+
+    def idle_foreground(self, *, last_input: tuple[int, ...]) -> str:
+        """Read the focused app if the prepared phone has received no new input."""
+        power = self.shell("dumpsys", "power", timeout=LOCKSCREEN_COMMAND_TIMEOUT)
+        self.require_readable_screen(state=self._display_state(power))
+        if self._input_timestamps(power) != last_input:
+            raise AdbError("adb_recent_input", "the phone received input during the scheduled step")
+        return self.foreground_package()
+
+    def foreground_package(self) -> str:
+        """Identify the app that currently owns the focused window."""
+        window = self.shell("dumpsys", "window", "windows", timeout=8)
+        focus = _WINDOW_FOCUS.search(window)
+        if focus is None:
+            # Some Android builds report focus per display, outside the windows dump.
+            displays = self.shell("dumpsys", "window", "displays", timeout=8)
+            layout = _WINDOW_DISPLAY.split(displays)
+            phone_display = next((body for display, body in zip(layout[1::2], layout[2::2])
+                                  if display == "0"), "")
+            focus = _WINDOW_FOCUS.search(phone_display)
+        component = _ACTIVITY_NAME.fullmatch(focus[1]) if focus else None
+        if component is None:
+            raise AdbError("adb_foreground_unknown", "the focused Android app could not be identified")
+        return component[1]
+
+    def _resolve_activity(self, category: str, package: str = "") -> tuple[str, str]:
+        args = ("-p", package) if package else ()
+        output = self.shell("cmd", "package", "resolve-activity", "--brief", "-a", _MAIN,
+                            "-c", category, *args, timeout=8)
+        component = _ACTIVITY_NAME.fullmatch(output.strip().rsplit("\n", 1)[-1].strip())
+        if component is None or (package and component[1] != package):
+            raise AdbError("adb_launch_failed", "no matching Android activity could be resolved")
+        return component[1], component[0]
+
+    def home_package(self) -> str:
+        return self._resolve_activity(_HOME)[0]
+
+    def launch_main_activity(self, package: str) -> None:
+        if not PACKAGE_NAME.fullmatch(package):
+            raise AdbError("adb_package_invalid", "a full package name is required")
+        _, component = self._resolve_activity(_LAUNCHER, package)
+        output = self.shell("am", "start", "-a", _MAIN, "-c", _LAUNCHER, "-n", shlex.quote(component), timeout=8)
+        if not output.lstrip().startswith("Starting:") or re.search(r"^Error", output, re.M):
+            raise AdbError("adb_launch_failed", "Android did not accept opening the app")
+
+    def _settled_keyguard(self) -> tuple[str, str]:
+        for _ in range(3):
+            time.sleep(LOCKSCREEN_SETTLE_SECONDS)
+            showing, secure = self._keyguard()
+            if showing == "false":
+                break
+        return showing, secure
+
+    def ensure_interactive(self, *, state: dict | None = None) -> bool:
+        """Prepare the phone through Android and report whether we sent input."""
+        if state is None:
+            state = self.display_state()
+        was_awake = self._display_is_awake(state)
+        self.ensure_awake(state=state)
+        showing, _ = self._keyguard()
+        if showing == "false":
+            return not was_awake
         if showing != "true":
-            return
-        if secure == "false" and state["on"] is True:
+            raise AdbError("adb_unlock_required", "the phone's lock state could not be verified")
+        try:
+            self.shell("wm", "dismiss-keyguard", timeout=LOCKSCREEN_COMMAND_TIMEOUT)
+        except AdbError as error:
+            if error.code != "adb_failed":
+                raise
+        showing, secure = self._settled_keyguard()
+        if showing == "false":
+            return True
+        if (showing, secure) == ("true", "false"):
             width, height = self.screen_size()
             self.swipe(width // 2, height * 85 // 100, width // 2, height * 24 // 100, duration_ms=380)
-            time.sleep(0.7)
-            if self._keyguard()[0] == "false":
-                return
-        raise AdbError("adb_unlock_required", "unlock the phone before continuing")
+            if self._settled_keyguard()[0] == "false":
+                return True
+        raise AdbError("adb_unlock_required", "Android still requires the phone owner to unlock the screen")
 
     def tap(self, x: int, y: int) -> None:
         width, height = self.screen_size()
@@ -539,7 +636,7 @@ class AdbClient:
 
     def launch(self, package: str) -> str:
         package = (package or "").strip()
-        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+", package):
+        if not PACKAGE_NAME.fullmatch(package):
             raise AdbError("adb_package_invalid", "a full package name is required")
         output = self.shell("monkey", "-p", package, "-c", "android.intent.category.LAUNCHER", "1",
                             timeout=SCREENSHOT_TIMEOUT)
@@ -554,7 +651,7 @@ class AdbClient:
         normal step can never reach it by default.
         """
         package = (package or "").strip()
-        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+", package):
+        if not PACKAGE_NAME.fullmatch(package):
             raise AdbError("adb_package_invalid", "a full package name is required")
         self.shell("am", "force-stop", package, timeout=SCREENSHOT_TIMEOUT)
         return f"已强制停止 {package}"
@@ -591,6 +688,7 @@ def _check_text(result: subprocess.CompletedProcess) -> str:
 
 
 _IME_RESTORE_LOCK = threading.Lock()
+_IME_OPERATION_LOCKS = WeakValueDictionary()
 _IME_RESTORE_TIMERS: dict[tuple[str, str], threading.Timer] = {}
 _IME_RESTORE_TOKENS: dict[tuple[str, str], object] = {}
 _IME_PENDING_RESTORE: dict[tuple[str, str], str] = {}
@@ -599,6 +697,16 @@ _IME_RESTORE_ERRORS: dict[tuple[str, str], AdbError] = {}
 
 def _ime_key(client: "AdbClient") -> tuple[str, str]:
     return (str(client.executable), client.serial or "")
+
+
+def _ime_operation_lock(client: "AdbClient"):
+    key = _ime_key(client)
+    with _IME_RESTORE_LOCK:
+        lock = _IME_OPERATION_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _IME_OPERATION_LOCKS[key] = lock
+        return lock
 
 
 def _restore_input_method(client: "AdbClient", previous: str) -> None:
@@ -626,15 +734,17 @@ def schedule_ime_restore(client: "AdbClient", previous: str, delay: float, *, sc
         return
     key = _ime_key(client)
     token = object()
+    operation_lock = _ime_operation_lock(client)
 
     def fire():
-        with _IME_RESTORE_LOCK:
-            if _IME_RESTORE_TOKENS.get(key) is not token:
-                return
-            _IME_RESTORE_TOKENS.pop(key, None)
-            _IME_RESTORE_TIMERS.pop(key, None)
-            _IME_PENDING_RESTORE.pop(key, None)
-        _restore_input_method(client, previous)
+        with operation_lock:
+            with _IME_RESTORE_LOCK:
+                if _IME_RESTORE_TOKENS.get(key) is not token:
+                    return
+                _IME_RESTORE_TOKENS.pop(key, None)
+                _IME_RESTORE_TIMERS.pop(key, None)
+                _IME_PENDING_RESTORE.pop(key, None)
+            _restore_input_method(client, previous)
 
     with _IME_RESTORE_LOCK:
         old = _IME_RESTORE_TIMERS.pop(key, None)
@@ -681,6 +791,18 @@ class ImeTextInput:
     def available(self) -> bool:
         return self.ime_id in self.client.ime_list()
 
+    def _wait_for_editor(self) -> None:
+        # 'ime set' returns before the IME has registered its receiver and received startInput.
+        deadline = time.monotonic() + 3.0
+        while (remaining := deadline - time.monotonic()) > 0:
+            status = self.client.shell("dumpsys", "activity", "service", self.ime_id,
+                                       timeout=remaining)
+            if (re.search(r"(?m)^[ \t]*mInputStarted=true\b", status)
+                    and re.search(r"(?m)^[ \t]*m(?:Started)?InputConnection=(?!null\b)\S+", status)):
+                return
+            time.sleep(0.15)
+        raise AdbError("adb_ime_not_ready", "ADBKeyboard 尚未连接到输入框，请先确认输入框有焦点。")
+
     def type(self, value: str, *, clear_first: bool = False) -> str:
         import base64
 
@@ -688,31 +810,34 @@ class ImeTextInput:
             raise AdbError("adb_text_empty", "typed text cannot be empty")
         if len(value) > 500:
             raise AdbError("adb_text_too_long", "typed text exceeds the bounded length")
-        if self.ime_id not in self.client.ime_list():
+        if not self.available():
             raise AdbError("adb_ime_missing",
                            "ADBKeyboard is not installed or not registered as an input method")
-        with _IME_RESTORE_LOCK:
-            pending = _IME_PENDING_RESTORE.get(_ime_key(self.client))
-        previous = pending or self.client.ime_current()
-        switched = previous != self.ime_id
-        try:
-            if switched:
-                self.client.ime_set(self.ime_id)
-            if clear_first:
-                self.client.shell("am", "broadcast", "-a", "ADB_CLEAR_TEXT", timeout=SCREENSHOT_TIMEOUT)
-            encoded = base64.b64encode(value.encode("utf-8")).decode("ascii")
-            self.client.shell("am", "broadcast", "-a", "ADB_INPUT_B64", "--es", "msg", encoded,
-                              timeout=SCREENSHOT_TIMEOUT)
-        except AdbError:
-            # Nothing committed, so there is no character loss to wait for.
-            if switched and previous:
-                try:
-                    self.client.ime_set(previous)
-                except AdbError as restore_error:
-                    raise AdbError(
-                        "adb_ime_restore_failed",
-                        "the phone is left on ADBKeyboard; restore the previous input method manually",
-                    ) from restore_error
-            raise
-        schedule_ime_restore(self.client, previous, self.restore_seconds, scheduler=self._scheduler)
-        return f"输入 {len(value)} 个字符（ADBKeyboard）"
+        package = self.ime_id.split("/", 1)[0]
+        encoded = base64.b64encode(value.encode("utf-8")).decode("ascii")
+        with _ime_operation_lock(self.client):
+            with _IME_RESTORE_LOCK:
+                pending = _IME_PENDING_RESTORE.get(_ime_key(self.client))
+            current = self.client.ime_current()
+            switched = current != self.ime_id
+            try:
+                if switched:
+                    self.client.ime_set(self.ime_id)
+                self._wait_for_editor()
+                if clear_first:
+                    self.client.shell("am", "broadcast", "-a", "ADB_CLEAR_TEXT", "-p", package,
+                                      timeout=SCREENSHOT_TIMEOUT)
+                self.client.shell("am", "broadcast", "-a", "ADB_INPUT_B64", "-p", package,
+                                  "--es", "msg", encoded, timeout=SCREENSHOT_TIMEOUT)
+            except AdbError:
+                if switched:
+                    try:
+                        self.client.ime_set(current)
+                    except AdbError as restore_error:
+                        raise AdbError(
+                            "adb_ime_restore_failed",
+                            "the phone is left on ADBKeyboard; restore the previous input method manually",
+                        ) from restore_error
+                raise
+            schedule_ime_restore(self.client, pending or current, self.restore_seconds, scheduler=self._scheduler)
+        return f"已发送 {len(value)} 个字符（ADBKeyboard），请核对输入框"

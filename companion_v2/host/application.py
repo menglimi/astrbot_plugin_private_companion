@@ -441,7 +441,7 @@ class CompanionApplication:
             DeliveryOwner(CONTACT_GROUP, CONTACT_GROUP, self.proactive.delivery_text, self.proactive.history_text),
             DeliveryOwner(FALLBACK_OWNER, "conversation.reply", lambda request, at: self.image_fallback.read(request, at)),
             DeliveryOwner(PHONE_NOTICE_OWNER, PHONE_KIND, self.phone_actions.delivery_content,
-                self.phone_actions.history_text),
+                self.phone_actions.history_text, history_keys=self.phone_actions.current_notice_keys),
         ), concurrency=limits.background_slots)
         self.outbound.on_delivered = self._mark_contact_sent
         self.outbound.on_receipt = self._record_contact_delivery_receipt

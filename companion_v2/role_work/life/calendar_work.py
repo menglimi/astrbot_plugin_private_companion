@@ -20,6 +20,8 @@ def routine_for(occurrence):
     if occurrence["kind"] != "role_plan" or occurrence["state"] != "accepted":
         return None
     routine = (occurrence.get("planning") or {}).get("routine")
+    if routine == "phone":
+        return None
     if routine in ("reading", "writing"):
         return routine
     title = occurrence["title"]
@@ -32,7 +34,7 @@ def routine_for(occurrence):
     return None
 
 
-def require_window(calendar, context, window, at):
+def require_window(calendar, context, window, at, *, classify=routine_for):
     record = calendar.read(context, window["id"])
     sequence = window["sequence"]
     schedule = Schedule.restore(record["schedule"])
@@ -41,13 +43,13 @@ def require_window(calendar, context, window, at):
     if str(sequence) in record["exceptions"]:
         moved = record["exceptions"][str(sequence)]
         due = datetime.fromisoformat(moved) if moved else None
-    routine = routine_for(record)
+    routine = classify(record)
     if (
         due is None
         or stamp(due) != window["start"]
         or stamp(due + duration) != window["end"]
         or routine is None
-        or routine != routine_for(window)
+        or routine != classify(window)
         or not due <= at < due + duration
     ):
         raise TaskError(

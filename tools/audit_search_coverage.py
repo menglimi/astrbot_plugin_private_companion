@@ -272,6 +272,7 @@ function makeSandbox() {
     "memory-settings-section.js",
     "perception-native-page.js",
     "contact-page.js",
+    "phone-usage.js",
     "appearance-page.js",
     "expression-page.js",
     "learning-page.js",

@@ -627,7 +627,7 @@ window.CompanionConfigEditors = (() => {
         reply_auto_capture_cooldown_seconds: "入站截屏最小冷却时长（秒）",
       },
       helps: {
-        interpretation_enabled: "关闭时截图仍会保存，但不做模型解读。",
+        interpretation_enabled: "主动识屏需要开启解读。关闭后，聊天中按需采集的截图仍可保存。",
         journal_material_enabled: "仍受日记本身的授权约束；关闭时不会绕过日记权限。",
         background_presence_enabled: "仅轮询电脑活跃、观影、空闲、挂机、锁屏与熄屏状态及脱敏应用、媒体、电源与近期活动轨迹（不传截图、零视觉模型消耗），仅存内存并在私聊回复时参考。",
         background_poll_interval_seconds: "轮询采集端在场状态的间隔，范围 30 至 600 秒；仅在开启后台电脑在场感知后生效。",
@@ -1391,11 +1391,13 @@ window.CompanionConfigEditors = (() => {
         payment_confirmation: "付款确认方式",
         allowed_actions: "允许的动作",
         allowed_subjects: "允许使用的对象（逗号分隔）",
+        proactive_enabled: "允许角色按日程查看手机",
+        proactive_packages: "允许主动查看的应用",
       },
       helps: {
         enabled: "关闭后，角色停止新建和启动手机操作任务。",
         adb_path: "留空时依次查 ANDROID_HOME、ANDROID_SDK_ROOT、Windows 默认 SDK 目录和 PATH。",
-        serial: "同时连接多台设备时必须填；只连一台可留空。",
+        serial: "多台设备或按日程使用时，需要明确选择一台手机。",
         connect: "Android 无线调试页面显示的 IP 地址和端口。",
         max_steps: "单个任务最多走几步。步数越多越慢，也越容易在界面变化时走偏。",
         unicode_input: "关闭时只接受可打印 ASCII；中文/emoji 需要手机端安装并启用 ADBKeyboard。",
@@ -1403,6 +1405,8 @@ window.CompanionConfigEditors = (() => {
         payment_confirmation: "每次确认是默认选项。自行决定时，角色可按当前任务决定是否先问你，例如在授权范围内准备惊喜。无需确认时，订单复核通过便可提交。本单明确提出的付款前确认要求优先生效。",
         allowed_actions: "点击下方标签快捷开关；done 与 fail 为必选项。force_stop 默认关闭，仅在需要强行结束卡死应用时开启。",
         allowed_subjects: "留空表示所有能私聊这个角色的对象都可以使用；建议填写你自己的 subject id。",
+        proactive_enabled: "开启后，角色会在日程开始时唤醒空闲手机，请 Android 解除锁屏，再打开获准的应用读取页面。系统要求验证时，本次活动会跳过。",
+        proactive_packages: "填写 Android 应用包名，用逗号或换行分隔，例如 org.example.reader。安排日程时只会使用这里的应用。",
       },
       choices: {
         unicode_input: {off: "关闭（仅 ASCII）", adbkeyboard: "ADBKeyboard"},
@@ -1410,13 +1414,16 @@ window.CompanionConfigEditors = (() => {
       },
       segmentedChoices: ["unicode_input"],
       inputs: {adb_path: "line", serial: "line", connect: "line"},
-      rows: {allowed_actions: 2, allowed_subjects: 3},
-      order: ["enabled", "adb_path", "serial", "connect", "max_steps",
-        "unicode_input", "ime_restore_seconds", "payment_confirmation", "allowed_actions", "allowed_subjects"],
+      rows: {allowed_actions: 2, allowed_subjects: 3, proactive_packages: 2},
+      order: ["enabled", "adb_path", "serial", "connect", "proactive_enabled", "proactive_packages",
+        "max_steps", "unicode_input", "ime_restore_seconds", "payment_confirmation", "allowed_actions", "allowed_subjects"],
       sections: [
         {id: "master", title: "连接与设备",
          help: "控制当前角色的手机操作总开关，并指定 ADB 程序路径、目标设备或无线调试地址。",
          fields: ["enabled", "adb_path", "serial", "connect"]},
+        {id: "proactive", title: "按日程使用",
+         help: "允许角色在日程中查看指定应用的当前页面，并把已确认的操作结果记录到手机使用页。",
+         fields: ["proactive_enabled", "proactive_packages"]},
         {id: "typing", title: "输入方式与步数上限",
          help: "控制中文输入法切换延迟，以及单次手机操作任务最多执行的步骤数。",
          fields: ["unicode_input", "ime_restore_seconds", "max_steps"]},
@@ -2566,5 +2573,3 @@ window.CompanionConfigEditors = (() => {
 
   return {create, spec, searchEntries, sleepMuteBannerMarkup, focusSleepMuteCard, dependencyOf, sectionOfField, sectionIdsFor, collapsibleGroupIds, get errors() { return window.CompanionWorkbench?.errors || {}; }, endpointFor};
 })();
-
-

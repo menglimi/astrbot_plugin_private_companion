@@ -631,6 +631,13 @@ class CalendarPlanning:
                               else INSTRUCTION + ("\n" + mode_note if mode_note else ""))
         if job.get("allow_share_seed"):
             prompt_instruction += "\n" + SHARE_SEED_INSTRUCTION
+        if job["material"].get("phone_use"):
+            prompt_instruction += (
+                '\n如果角色今天适合看一会儿手机，可以加一项 routine="phone"，附 '
+                '"phone":{"package":"phone_use.packages 里的一个包名","goal":"当前页即可确认的一个具体目标"}。'
+                '留出几分钟实际执行，只安排打开获准应用、阅读当前页面的活动。标题和目标使用可公开的内容，'
+                '省略私聊、账户信息和个人资料。已有相同安排或没有具体目标时省略。'
+            )
         from companion_v2.role_work.worldview import read_worldview_instruction
         worldview_note = read_worldview_instruction(self.runtime, context, scene="schedule")
         if worldview_note:

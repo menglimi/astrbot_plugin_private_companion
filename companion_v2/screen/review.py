@@ -74,6 +74,8 @@ class ScreenObservationReview:
         with self.runtime.read_snapshot():
             last, latest_attempt = self._last_capture()
             if last is None:
+                if latest_attempt is None and not self.app.screen_settings.read(self.context, at)["interpretation_enabled"]:
+                    return {"observation": None, "latest_attempt": None, "reason": "screen_interpretation_disabled"}
                 return {"observation": None, "latest_attempt": latest_attempt}
             peek, reference = last
             capture, _ = require(self.screens.read_retained_capture(reference,

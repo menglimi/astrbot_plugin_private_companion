@@ -24,7 +24,7 @@ from companion_v2.execution.models import require
 from companion_v2.foundation.refs import SubjectKind, SubjectRef
 from companion_v2.storage.codec import encode_timestamp
 
-from .adb import AdbClient, discover_adb
+from .adb import PACKAGE_NAME, AdbClient, discover_adb
 
 GROUP = "device.phone"
 OWNER = "device.phone.settings"
@@ -47,11 +47,13 @@ DEFAULTS = {
     "payment_confirmation": "always",
     "allowed_actions": DEFAULT_ALLOWED,
     "allowed_subjects": "",
+    "proactive_enabled": False,
+    "proactive_packages": "",
 }
 LIMITS = {"max_steps": (1, MAX_STEPS), "ime_restore_seconds": (5, 120)}
 TEXT_LIMITS = {"adb_path": 4096, "serial": 256, "connect": 256,
                "allowed_actions": 512, "allowed_subjects": 1024, "unicode_input": 16,
-               "payment_confirmation": 24}
+               "proactive_packages": 1024, "payment_confirmation": 24}
 
 
 def _actions(value: str) -> tuple[str, ...]:
@@ -74,11 +76,21 @@ def _subjects(value: str) -> tuple[str, ...]:
     return parts
 
 
+def _packages(value: str) -> tuple[str, ...]:
+    parts = tuple(part.strip() for part in value.replace("，", ",").replace("\n", ",").split(",") if part.strip())
+    if len(parts) > 12 or len(set(parts)) != len(parts) or any(
+            len(part) > 160 or not PACKAGE_NAME.fullmatch(part) for part in parts):
+        raise ConfigurationError("device_phone_configuration_invalid",
+                                 "proactive_packages must list up to 12 unique Android package names")
+    return parts
+
+
 def validate(values):
     if type(values) is not dict or set(values) != set(DEFAULTS):
         raise ConfigurationError("device_phone_configuration_invalid", "provide the declared phone settings")
-    if type(values["enabled"]) is not bool:
-        raise ConfigurationError("device_phone_configuration_invalid", "enabled must be boolean")
+    for flag in ("enabled", "proactive_enabled"):
+        if type(values[flag]) is not bool:
+            raise ConfigurationError("device_phone_configuration_invalid", f"{flag} must be boolean")
     for name, maximum in TEXT_LIMITS.items():
         value = values[name]
         if type(value) is not str or len(value) > maximum:
@@ -94,6 +106,7 @@ def validate(values):
                                      f"{name} must be an integer from {low} to {high}")
     _actions(values["allowed_actions"])
     _subjects(values["allowed_subjects"])
+    _packages(values["proactive_packages"])
     return values
 
 
@@ -131,6 +144,7 @@ def settings_from_values(values) -> "PhoneSettings":
         allowed_subjects=_subjects(values["allowed_subjects"]),
         unicode_input=values["unicode_input"],
         ime_restore_seconds=values["ime_restore_seconds"],
+        proactive_enabled=values["proactive_enabled"], proactive_packages=_packages(values["proactive_packages"]),
         payment_confirmation=values["payment_confirmation"],
     )
 
@@ -146,11 +160,19 @@ class PhoneSettings:
     allowed_subjects: tuple[str, ...] = ()
     unicode_input: str = "off"
     ime_restore_seconds: int = 30
+    proactive_enabled: bool = False
+    proactive_packages: tuple[str, ...] = ()
     payment_confirmation: str = "always"
 
     def __post_init__(self) -> None:
         if type(self.enabled) is not bool:
             raise ValueError("phone settings enabled must be boolean")
+        if (type(self.proactive_enabled) is not bool or type(self.proactive_packages) is not tuple
+                or len(self.proactive_packages) > 12
+                or any(type(item) is not str or len(item) > 160 or not PACKAGE_NAME.fullmatch(item)
+                       for item in self.proactive_packages)
+                or len(set(self.proactive_packages)) != len(self.proactive_packages)):
+            raise ValueError("phone settings need a switch and a bounded list of unique packages")
         for name in ("adb", "serial", "connect"):
             value = getattr(self, name)
             if type(value) is not str or len(value) > 4096:
@@ -319,7 +341,7 @@ def load_settings(root: str | Path) -> PhoneSettings:
     if type(payload) is not dict:
         raise ValueError("phone.json must contain one object")
     allowed_keys = {"enabled", "adb", "serial", "connect", "max_steps", "allowed", "allowed_subjects",
-                    "unicode_input", "ime_restore_seconds", "payment_confirmation"}
+                    "unicode_input", "ime_restore_seconds", "proactive_enabled", "proactive_packages", "payment_confirmation"}
     unknown = set(payload) - allowed_keys
     if unknown:
         raise ValueError("phone.json contains unknown fields: " + ", ".join(sorted(unknown)))
@@ -329,6 +351,9 @@ def load_settings(root: str | Path) -> PhoneSettings:
     subjects = payload.get("allowed_subjects", [])
     if type(subjects) is not list or any(type(item) is not str for item in subjects):
         raise ValueError("phone.json allowed_subjects must be a list of subject ids")
+    packages = payload.get("proactive_packages", [])
+    if type(packages) is not list:
+        raise ValueError("phone.json proactive_packages must be a list of package names")
     return PhoneSettings(
         enabled=payload.get("enabled", False),
         adb=str(payload.get("adb") or ""),
@@ -339,6 +364,8 @@ def load_settings(root: str | Path) -> PhoneSettings:
         allowed_subjects=tuple(subjects),
         unicode_input=payload.get("unicode_input", "off"),
         ime_restore_seconds=payload.get("ime_restore_seconds", 30),
+        proactive_enabled=payload.get("proactive_enabled", False),
+        proactive_packages=tuple(packages),
         payment_confirmation=payload.get("payment_confirmation", "always"),
     )
 

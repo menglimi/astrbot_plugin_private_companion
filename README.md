@@ -30,7 +30,7 @@
 | --- | --- |
 | 插件名 | `astrbot_plugin_private_companion` |
 | 显示名 | 我会永远陪着你 |
-| 本仓库版本 | `7.6.3`（7.x 架构线，内部领域标识 `private_companion.v2`） |
+| 本仓库版本 | `7.6.4`（7.x 架构线，内部领域标识 `private_companion.v2`） |
 | AstrBot 版本 | `>= 4.27.2` |
 | 声明支持平台 | `aiocqhttp`（OneBot v11）、`qq_official`、`qq_official_webhook`、`weixin_oc`（个人微信）、`wechat_native`（WeChat Native）、`telegram`（私聊）、`douyin`（抖音） |
 | 管理入口 | AstrBot 插件扩展页「陪伴小屋」（支持一键关闭首页 3D 场景渲染并保留完整设置） |
@@ -509,6 +509,7 @@ flowchart LR
 
 - **通用 Provider 接口**：第三方插件可通过 `extension_api.register_memory_provider()` 注册召回、写入与统计回调，支持优先级、生命周期检查和注销。默认补充私聊记忆，并接收已完成的日记、梦境及主动消息记录；详见[接入文档与示例](docs/external-memory-provider.md)。
 - **我会牢牢记住你（MemoryCompanion）**：7.x 对外同时提供 **P6 只读状态契约**（固定 schema、契约指纹与有界计数）和正式 **Memory Page 接口**（能力描述、快照与相册语义），安装「我会牢牢记住你」时会自动识别为已连接并协同工作。
+- 关联账号共享、授权边界、重载后的 provider 注册恢复和双插件验收见[共享联动说明](docs/linked-account-memory.md)。
 
 ---
 

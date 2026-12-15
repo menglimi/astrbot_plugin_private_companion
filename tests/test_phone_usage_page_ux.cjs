@@ -170,9 +170,9 @@ test("手机使用页面 CSS 布局契约：取消不对称双列跨行并改为
 test("device.phone 配置契约包含三档付款确认方式和风险", () => {
   const phoneSpec = loadConfigEditorSpec()["device.phone"];
   assert.ok(phoneSpec);
-  assert.equal(phoneSpec.order.length, 10);
+  assert.equal(phoneSpec.order.length, 12);
   assert.deepEqual(plain(phoneSpec.segmentedChoices), ["unicode_input"]);
-  assert.equal(phoneSpec.sections.length, 4);
+  assert.equal(phoneSpec.sections.length, 5);
   assert.deepEqual(plain(phoneSpec.choices.payment_confirmation), {
     always: "每次确认", assistant_decides: "自行决定", never: "无需确认",
   });
@@ -182,6 +182,7 @@ test("device.phone 配置契约包含三档付款确认方式和风险", () => {
   }
   assert.deepEqual(plain(phoneSpec.sections.map(s => s.fields)), [
     ["enabled", "adb_path", "serial", "connect"],
+    ["proactive_enabled", "proactive_packages"],
     ["unicode_input", "ime_restore_seconds", "max_steps"],
     ["payment_confirmation"],
     ["allowed_actions", "allowed_subjects"],

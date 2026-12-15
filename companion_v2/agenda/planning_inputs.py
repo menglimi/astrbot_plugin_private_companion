@@ -1263,6 +1263,13 @@ def capture(planner, context, instruction, mode, slot, occurrence=None, *, weath
                 coverage["recent_daily_plans_partial"] = True
                 break
         material["recent_daily_plans"] = recent_daily_plans
+        scheduled_phone = getattr(getattr(app, "phone_actions", None), "scheduled", None)
+        phone_use = scheduled_phone.planning_material(context, at) if scheduled_phone is not None else None
+        if phone_use is not None:
+            size = len(json.dumps(phone_use, ensure_ascii=False, separators=(",", ":")))
+            if used_chars + size <= MATERIAL_CHARS:
+                material["phone_use"] = phone_use
+                used_chars += size
     if role_global and mode in ("daily", "horizon"):
         role_continuity = _role_continuity_summary(
             app,

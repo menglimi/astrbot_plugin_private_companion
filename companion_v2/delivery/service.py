@@ -7,6 +7,7 @@ only trusted receipts can establish delivery, including after cancellation.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 import json
@@ -76,6 +77,7 @@ class DeliveryOwner:
     action: str
     read: object
     history_read: object = None
+    history_keys: Callable[[set[str]], set[str]] | None = None
 
     def __post_init__(self):
         _opaque(self.name, field="delivery owner")
@@ -84,6 +86,8 @@ class DeliveryOwner:
             raise ValueError("delivery owners must revalidate and read their original source")
         if self.history_read is not None and not callable(self.history_read):
             raise ValueError("historical text requires its original owner's read boundary")
+        if self.history_keys is not None and not callable(self.history_keys):
+            raise ValueError("historical keys require an owner lookup")
 
     @property
     def kind(self):

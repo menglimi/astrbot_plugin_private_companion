@@ -5,6 +5,7 @@ import json
 import re
 from zoneinfo import ZoneInfo
 
+from companion_v2.device.calendar_use import PhoneActivity
 from companion_v2.execution.models import TaskError, encode
 from companion_v2.execution.sap_json_repair import (
     parse_json_value_tolerant,
@@ -712,9 +713,19 @@ def parse_output(text, job, *, outfit=None, exploration_queries=None):
         try:
             if (type(item) is not dict or not {"title", "start", "minutes"}.issubset(item)
                     or set(item) - {"title", "start", "minutes", "detail", "goal_id", "parent_id", "routine", "presence",
-                                    "interruptibility", "room_category", "outing_kind", "activity_kind", "share_seed"}
-                    or item.get("routine") not in (None, "reading", "writing")):
+                                    "interruptibility", "room_category", "outing_kind", "activity_kind", "share_seed", "phone"}
+                    or item.get("routine") not in (None, "reading", "writing", "phone")):
                 raise ValueError("invalid fields")
+            phone = {}
+            if item.get("routine") == "phone":
+                activity = PhoneActivity.parse(item.get("phone"))
+                packages = job["material"].get("phone_use", {}).get("packages", ())
+                if job["mode"] != "daily" or activity.package not in packages:
+                    raise ValueError("phone activity is unavailable in this plan")
+                phone = {"phone": {"package": activity.package, "goal": activity.goal},
+                         "phone_context": job["context"].key}
+            elif "phone" in item:
+                raise ValueError("phone details need a phone activity")
             interruptibility = _normalize_interruptibility(item.get("interruptibility"))
             room_category = _normalize_location_enum(item.get("room_category"), kind="room_category")
             outing_kind = _normalize_location_enum(item.get("outing_kind"), kind="outing_kind")
@@ -763,13 +774,14 @@ def parse_output(text, job, *, outfit=None, exploration_queries=None):
             accepted_indexes.append(index)
             occupied.append((cand_start, cand_end))
             share_seed = item.get("share_seed")
-            if allow_share_seed and isinstance(share_seed, str):
+            if allow_share_seed and not phone and isinstance(share_seed, str):
                 share_seed = " ".join(redact_public_text(share_seed).split())[:48]
             else:
                 share_seed = ""
             accepted.append((event, {"mode": job["mode"], "slot": job["slot"],
                 "goal": job["goal_refs"].get(goal), "parent": job["calendar_refs"].get(parent),
                 **({"routine": item["routine"]} if item.get("routine") else {}),
+                **phone,
                 **({"interruptibility": interruptibility} if interruptibility else {}),
                 **({"room_category": room_category} if room_category else {}),
                 **({"activity_kind": activity_kind} if activity_kind else {}),

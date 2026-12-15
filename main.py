@@ -1913,6 +1913,12 @@ class PrivateCompanionV2StagingPlugin(Star):
             return not retry
         self._startup_failure_key = None
         self._ensure_event_loop_watchdog()
+        data_root = getattr(self.staging, "data_root", None)
+        if data_root is not None:
+            from companion_v2.decision import LayaSettingsStore
+            from .astrbot_host.laya_client import start_laya_warmup
+
+            start_laya_warmup(LayaSettingsStore(data_root))
         logger.info("[CompanionV2] staging profile %s并开始接收入站消息",
                     "已自动初始化" if initialized_profile else "已加载")
         return True
@@ -4079,17 +4085,18 @@ class PrivateCompanionV2StagingPlugin(Star):
                         logger.debug("[CompanionV2] 群聊近期裸图候选核验跳过 error_type=%s", type(error).__name__)
             # Stage 1: Concurrent read-only / non-mutating IO prefetch (no req/state writes,
             # no 300ms tool skip timeout, no detached orphan tasks).
-            prefetched = await prefetch_core_reply_hotpath_io(
-                event,
-                req,
-                prepared,
-                application=application,
-                native_context=getattr(self.staging, "context", None),
-                now=self.staging.now,
-                cache=state,
-                internal_report=internal_report,
-                dsh_service=getattr(self, "_dsh_tasks", None),
-            )
+            with measure_core_preparation(event, "parallel_prefetch", now=self.staging.now):
+                prefetched = await prefetch_core_reply_hotpath_io(
+                    event,
+                    req,
+                    prepared,
+                    application=application,
+                    native_context=getattr(self.staging, "context", None),
+                    now=self.staging.now,
+                    cache=state,
+                    internal_report=internal_report,
+                    dsh_service=getattr(self, "_dsh_tasks", None),
+                )
             # Stage 2: Strictly serial, deterministic Apply preserving original block order
             # and KV-cache prefix byte identity across turns.
             try:

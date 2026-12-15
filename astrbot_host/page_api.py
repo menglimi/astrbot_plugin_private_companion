@@ -8,7 +8,7 @@ import math
 import os
 from pathlib import Path
 import re
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 from uuid import uuid4
 
 from astrbot.api import logger
@@ -160,6 +160,51 @@ def read_user_hint_preferences(data_root, username: str) -> dict[str, bool]:
     if not _valid_hint_preferences(row):
         return defaults
     return {key: bool(row.get(key, False)) for key in HINT_PREFERENCE_KEYS}
+
+
+def _attach_expression_groups(runtime, settings, targets):
+    """Expose shared group sessions under their own role's wildcard route."""
+    templates = {target["target_id"]: target for target in targets
+                 if target.get("scope_kind") == "group" and target.get("group_id") == "*"}
+    if not templates:
+        return
+    from companion_v2.adapters.astrbot.native import route_id
+    from companion_v2.expression.style_service import group_learning_contexts
+
+    roles = {}
+    for template_id, template in templates.items():
+        for role in template["roles"]:
+            role["expression_groups"] = []
+            roles[template_id, role["role_id"]] = role
+
+    seen = set()
+    for context in group_learning_contexts(runtime):
+        scope = context.scope
+        group_id = scope.native_scope_id
+        # This page reads shared group sessions. A member's private session
+        # cannot stand in for the group's shared conversation.
+        if (scope.installation_id != runtime.installation_id or scope.session_id != group_id
+                or group_id in {"*", ".", ".."}):
+            continue
+        try:
+            route_id(group_id)
+        except ValueError:
+            continue
+        selected = settings.group_target(scope.platform, scope.account_id, group_id)
+        if selected is None or selected.bot_id != scope.bot_id or selected.route_key in seen:
+            continue
+        seen.add(selected.route_key)
+        template = settings.template_for(selected)
+        if template is None or template.target_id not in templates:
+            continue
+        role = roles.get((template.target_id, context.role_binding.role.subject_id))
+        if role is None or not role.get("reply_api"):
+            continue
+        prefix = role["reply_api"].removesuffix("/reply")
+        role["expression_groups"].append({
+            "target_id": selected.target_id, "group_id": group_id,
+            "reply_api": f"{prefix}/groups/{quote(group_id, safe='')}/reply",
+        })
 
 
 class PageWebAPI:
@@ -995,6 +1040,7 @@ class PageWebAPI:
                                      "config", "perception_native", "reality_access", "screen_access", "persona", "legacy",
                                      "qzone_extension", "image_material", "soul")}}
                                  for role in target["roles"]]} for target in targets]
+                _attach_expression_groups(runtime, settings_snapshot, public)
                 return operator, GroupRemarks(runtime).apply(public), raw_targets
 
             operator, remarked, raw_targets = await asyncio.to_thread(prepare_targets)

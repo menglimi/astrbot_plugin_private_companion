@@ -5,6 +5,7 @@ window.CompanionHomeEnvironment = (() => {
     "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;",
   }[char]));
   let host = null, input = {}, context = "", sequence = 0, loading = false, weather = null, clockTimer = null;
+  let wasWaiting = false, arrivalTimer = null;
 
   function validZone(value) {
     if (typeof value !== "string" || !value.trim()) return "";
@@ -132,6 +133,20 @@ window.CompanionHomeEnvironment = (() => {
     const alertLabel = alert ? (eventName && eventName !== "其他预警" ? eventName
       : headline && headline !== "其他预警" ? headline : "天气预警") : "";
     const waiting = Boolean(input.loading) && !input.state?.settings;
+    const justFinishedWaiting = wasWaiting && !waiting;
+    wasWaiting = waiting;
+    if (waiting) {
+      clearTimeout(arrivalTimer);
+      arrivalTimer = null;
+      host.classList?.remove?.("is-arriving");
+    } else if (justFinishedWaiting) {
+      clearTimeout(arrivalTimer);
+      host.classList?.add?.("is-arriving");
+      arrivalTimer = setTimeout(() => {
+        host?.classList?.remove?.("is-arriving");
+        arrivalTimer = null;
+      }, 460);
+    }
     const summary = waiting ? "正在准备地点与天气"
       : weatherText(settings, location) + (alert ? ` · ${alertLabel}` : "");
     const condition = weather?.condition || "";
@@ -184,6 +199,12 @@ window.CompanionHomeEnvironment = (() => {
       clearTimeout(clockTimer);
       clockTimer = null;
     }
+    if (arrivalTimer != null) {
+      clearTimeout(arrivalTimer);
+      arrivalTimer = null;
+      host?.classList?.remove?.("is-arriving");
+    }
+    wasWaiting = false;
     if (loading) {
       sequence += 1;
       loading = false;

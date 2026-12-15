@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timezone
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 from astrbot_host.model_route_material import (build_summary, image_edit_reference_limit,
-                                               image_route_snapshot, route_snapshot, scope_umo)
+                                               image_route_snapshot, model_route_keyword_material,
+                                               route_snapshot, scope_umo)
+from companion_v2.conversation.keyword_materials import KeywordMaterials
 from companion_v2.foundation.outcome import Outcome
 from companion_v2.foundation.refs import ScopeKind, ScopeRef, SubjectKind, SubjectRef
 
@@ -61,6 +64,68 @@ NOW = datetime(2026, 10, 25, 10, 0, tzinfo=timezone.utc)
 
 
 class ModelRouteMaterialTests(unittest.TestCase):
+    def test_route_keyword_material_refreshes_after_a_window_change(self):
+        application = SimpleNamespace(runtime=object())
+        with patch("companion_v2.expression.configuration.source_subject_allowed_for_context",
+                   return_value=True) as allowed:
+            registry = KeywordMaterials((model_route_keyword_material(application, object()),))
+
+        def private_context(native_scope_id):
+            return SimpleNamespace(scope=SimpleNamespace(
+                kind=ScopeKind.PRIVATE, platform="qq", native_scope_id=native_scope_id))
+
+        def summary(_application, _host, _umo, current_context, _at, native_tool_port=None):
+            return {"对话": {"provider": current_context.scope.native_scope_id}}
+
+        with patch("astrbot_host.model_route_material.build_summary", side_effect=summary) as build:
+            first = asyncio.run(registry.prepare(
+                private_context("route-a"), "你现在用的是什么模型？", at=NOW))
+            second = asyncio.run(registry.prepare(
+                private_context("route-b"), "你现在用的是什么模型？", at=NOW))
+
+            group = private_context("group")
+            group.scope.kind = ScopeKind.GROUP
+            self.assertEqual(asyncio.run(registry.prepare(group, "模型", at=NOW)), ())
+            allowed.return_value = False
+            self.assertEqual(asyncio.run(registry.prepare(private_context("route-a"), "模型", at=NOW)), ())
+            self.assertEqual(build.call_count, 2)
+
+        self.assertEqual(first[0]["payload"]["models"]["对话"]["provider"], "route-a")
+        self.assertEqual(second[0]["payload"]["models"]["对话"]["provider"], "route-b")
+
+    def test_keyword_summary_respects_route_switch_and_survives_compact_scene(self):
+        from astrbot_host.core_reply_context import build_core_reply_prompt
+        from astrbot_host.core_reply_zone_c_delta import render_companion_scene
+
+        settings = {"calendar_enabled": False, "model_route_enabled": True}
+        app = SimpleNamespace(
+            messages=SimpleNamespace(
+                role_profile_context=None, acquaintance=None, knowledge=None, proactive_inspirations=None,
+                relationship_profile_context=None, memory_context=None, relationship_context=None,
+                life_context=None, role_growth_context=None, role_self_review_context=None,
+                open_items_context=None, role_state_context=None, expression_style_context=None,
+            ),
+            perception_settings=SimpleNamespace(capture=lambda *_: {"settings": settings}),
+        )
+        ctx = route_context()
+        query = SimpleNamespace(text="生图模型和余额", event_id="model-test")
+        material = model_route_keyword_material(app, object())
+        entries = (
+            {"owner": "service.balance", "title": "余额", "payload": {"state": "ok"}},
+            {"owner": material.owner, "title": material.title, "instruction": material.instruction,
+             "payload": {"models": {"生图": {"model": "image-actual"}}}},
+        )
+        prompt = build_core_reply_prompt(app, ctx, query, at=NOW, keyword_materials=entries)
+        scene = render_companion_scene({"companion_background": {"sections": prompt.context_blocks}})
+        self.assertIn("image-actual", scene)
+        self.assertNotIn("image-actual", prompt.stable_instruction)
+
+        settings["model_route_enabled"] = False
+        disabled = build_core_reply_prompt(app, ctx, query, at=NOW, keyword_materials=entries)
+        self.assertNotIn("image-actual", disabled.instruction)
+        self.assertNotIn("image-actual", str(disabled.context_blocks))
+        self.assertIn("余额", disabled.context_instruction)
+
     def test_the_same_snapshot_as_the_dashboard_card_drives_every_category(self):
         # 扩展页那张卡读的就是这份快照；回复链路直接复用，避免"页面看得到、聊天看不到"。
         host = Host(tts=Provider({"id": "fishaudio", "model": "s2.1-pro-free"}))

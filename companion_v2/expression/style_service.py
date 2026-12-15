@@ -541,6 +541,35 @@ class _ScanBudget:
         self.served += 1
 
 
+def group_learning_contexts(runtime, *, limit=None):
+    """Reconstruct the latest admitted context per exact group role binding."""
+    rows = runtime.read_all("""SELECT b.context_json FROM conversation_batches b
+        WHERE b.rowid IN (
+            SELECT MAX(b2.rowid)
+            FROM conversation_batches b2
+            WHERE json_extract(b2.context_json, '$.audience.scope.kind') = 'group'
+            GROUP BY json_extract(b2.context_json, '$.role_binding')
+            ORDER BY MAX(b2.rowid) DESC LIMIT ?
+        )
+        ORDER BY b.rowid DESC""", (-1 if limit is None else limit,))
+    candidates = []
+    from companion_v2.conversation.native_turns import latest_role_contexts
+    native = latest_role_contexts(runtime, kind=ScopeKind.GROUP.value, limit=limit)
+    seen = set()
+    for row in (*native, *rows):
+        try:
+            context = TaskContext.restore(json.loads(row["context_json"]))
+        except (TypeError, ValueError, KeyError):
+            continue
+        binding_key = encode(context.role_binding)
+        if context.scope.kind is ScopeKind.GROUP and binding_key not in seen:
+            seen.add(binding_key)
+            candidates.append(context)
+            if limit is not None and len(candidates) >= limit:
+                break
+    return tuple(candidates)
+
+
 class ExpressionStyleService:
     page_size = 16
     # The bounds of the discovery pass being served, or ``None`` when a single
@@ -2187,32 +2216,7 @@ class ExpressionStyleService:
             ON CONFLICT(key) DO UPDATE SET value = excluded.value""", (key, value))
 
     def _group_candidates(self, at, limit=8):
-        """Reconstruct the latest admitted context per exact group role binding."""
-        rows = self.runtime.read_all("""SELECT b.context_json FROM conversation_batches b
-            WHERE b.rowid IN (
-                SELECT MAX(b2.rowid)
-                FROM conversation_batches b2
-                WHERE json_extract(b2.context_json, '$.audience.scope.kind') = 'group'
-                GROUP BY json_extract(b2.context_json, '$.role_binding')
-                ORDER BY MAX(b2.rowid) DESC LIMIT ?
-            )
-            ORDER BY b.rowid DESC""", (limit,))
-        candidates = []
-        from companion_v2.conversation.native_turns import latest_role_contexts
-        native = latest_role_contexts(self.runtime, kind=ScopeKind.GROUP.value, limit=limit)
-        seen = set()
-        for row in (*native, *rows):
-            try:
-                context = TaskContext.restore(json.loads(row["context_json"]))
-            except (TypeError, ValueError, KeyError):
-                continue
-            binding_key = encode(context.role_binding)
-            if context.scope.kind is ScopeKind.GROUP and binding_key not in seen:
-                seen.add(binding_key)
-                candidates.append(context)
-                if len(candidates) >= limit:
-                    break
-        return tuple(candidates)
+        return group_learning_contexts(self.runtime, limit=limit)
 
     def _private_discovery_token(self):
         """O(1) revision watermark covering private-scope discovery tables and policies."""

@@ -120,7 +120,7 @@ class PersistentIdentityDirectory:
         grants: tuple[CapabilityGrant, ...] = ()
         if subject is not None and capability is not None:
             self._installation(subject.installation_id)
-            grants = self.grants_for_subject_capability(subject, capability)
+            grants = self.grants_for_subject(subject, capability=capability)
         return IdentityDirectory(
             bindings=bindings,
             grants=grants, policy_revision=self.revision,
@@ -138,18 +138,27 @@ class PersistentIdentityDirectory:
                 )),
             )
 
-    def grants_for_subject(self, subject: SubjectRef) -> tuple[CapabilityGrant, ...]:
+    def binding_by_id(self, binding_id: str) -> IdentityBinding | None:
+        row = self.runtime.read_one(
+            "SELECT payload_json FROM identity_bindings WHERE binding_id = ?", (binding_id,),
+        )
+        return _binding(row["payload_json"]) if row is not None else None
+
+    def grants_for_subject(
+        self, subject: SubjectRef, *, capability: str | None = None,
+    ) -> tuple[CapabilityGrant, ...]:
         """Read one subject's indexed grants without materializing the whole directory."""
         self._installation(subject.installation_id)
-        key = ("identity.grants", subject.kind.value, subject.subject_id)
+        params = (subject.kind.value, subject.subject_id)
+        query = "SELECT payload_json FROM identity_grants WHERE subject_kind = ? AND subject_id = ?"
+        if capability is not None:
+            query += " AND capability = ?"
+            params += (capability,)
+        key = ("identity.grants", *params)
 
         def _load() -> tuple[CapabilityGrant, ...]:
             with self.runtime.read_snapshot():
-                rows = self.runtime.read_all(
-                    """SELECT payload_json FROM identity_grants
-                       WHERE subject_kind = ? AND subject_id = ? ORDER BY grant_id""",
-                    (subject.kind.value, subject.subject_id),
-                )
+                rows = self.runtime.read_all(query + " ORDER BY grant_id", params)
                 return tuple(_grant(row["payload_json"]) for row in rows)
 
         return cached_read(self.runtime, key, _GRANT_TABLES, _load)
@@ -157,20 +166,7 @@ class PersistentIdentityDirectory:
     def grants_for_subject_capability(
         self, subject: SubjectRef, capability: str,
     ) -> tuple[CapabilityGrant, ...]:
-        """Read one subject's indexed grants for a single capability via identity_grants_subject_idx."""
-        self._installation(subject.installation_id)
-        key = ("identity.grants.cap", subject.kind.value, subject.subject_id, capability)
-
-        def _load() -> tuple[CapabilityGrant, ...]:
-            with self.runtime.read_snapshot():
-                rows = self.runtime.read_all(
-                    """SELECT payload_json FROM identity_grants
-                       WHERE subject_kind = ? AND subject_id = ? AND capability = ? ORDER BY grant_id""",
-                    (subject.kind.value, subject.subject_id, capability),
-                )
-                return tuple(_grant(row["payload_json"]) for row in rows)
-
-        return cached_read(self.runtime, key, _GRANT_TABLES, _load)
+        return self.grants_for_subject(subject, capability=capability)
 
     def resolve_authenticated(
         self, principal: AuthenticatedHostPrincipal, *, observed_at: datetime,

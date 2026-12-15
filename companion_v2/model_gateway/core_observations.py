@@ -25,6 +25,7 @@ DECLARED_PREPARATION_STAGES: frozenset[str] = frozenset({
     "context_build",
     "request_authorization",
     "prompt_injection",
+    "parallel_prefetch",
     "tool_injection",
     "passive_cadence",
     "group_turn_notes",

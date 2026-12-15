@@ -216,6 +216,9 @@ function createFurnitureAppHarness(initial = {}) {
   const panelStart = source.indexOf("function panelHead(");
   const panelEnd = source.indexOf("/* 默认面板（没选家具也没选分区）");
   const panelBlock = source.slice(panelStart, panelEnd);
+  const shortcutStart = source.indexOf("function extensionShortcut(");
+  const shortcutEnd = source.indexOf("function bundledCapabilitySurface(", shortcutStart);
+  const shortcutBlock = source.slice(shortcutStart, shortcutEnd);
 
   const chipNode = {
     dataset: {},
@@ -261,6 +264,7 @@ function createFurnitureAppHarness(initial = {}) {
     I: name => `<i data-lucide="${name}"></i>`,
     button: (label, attrs = "") => `<button type="button" ${attrs}>${label}</button>`,
     chip: (text, type = "") => `<span class="pill ${type}">${text}</span>`,
+    configEditors: (id, kinds) => `<section id="${id}" data-test-config="${kinds.join(",")}"></section>`,
     renderRoleState: (_section, feature) => `<section id="roleStateWorkspace" data-state-feature="${feature}"></section>`,
     renderHomePanel: () => "",
     outfitImageSrc: () => stateData.outfitImage,
@@ -268,7 +272,7 @@ function createFurnitureAppHarness(initial = {}) {
   };
 
   vm.runInNewContext(
-    `${directoryBlock}\n${integrationBlock}\n${capBlock}\n${panelBlock}\n` +
+    `${directoryBlock}\n${integrationBlock}\n${capBlock}\n${panelBlock}\n${shortcutBlock}\n` +
     `globalThis.exports = { furniturePanelStatus, syncFurniturePanelStatus, renderFurniturePanel, setIntegration(m){ integrationSnapshot = m; } };`,
     sandbox
   );
@@ -498,6 +502,40 @@ test("全部 7 个家具面板顶栏状态映射准确（消除错误「配置�
   const unknownHarness = createFurnitureAppHarness({ catalog: null, role: null, data: {}, connectionState: "unavailable", hosted: false, manifest: null });
   assert.deepEqual([...unknownHarness.furniturePanelStatus("desk")], ["配置未知", "gray"]);
   assert.deepEqual([...unknownHarness.furniturePanelStatus("radio")], ["配置未知", "gray"]);
+});
+
+test("屏幕台家具详情聚合屏幕开关、主动观察和设备授权入口", () => {
+  const app = read("pages", "陪伴小屋", "app.js");
+  const config = read("pages", "陪伴小屋", "config-editor.js");
+  const h = createFurnitureAppHarness();
+  const html = h.renderFurniturePanel("ext-000000000000000000000001");
+
+  assert.match(html, /屏幕读取与桌面感知/);
+  assert.match(html, /主动观察/);
+  assert.match(html, /id="voxelScreenConfigWorkspace" data-test-config="screen"/);
+  assert.match(html, /id="voxelScreenContactWorkspace" data-test-config="proactive\.contact"/);
+  assert.match(html, /屏幕授权与最近观察/);
+  assert.match(app, /mountConfigEditor\('voxelScreenConfigWorkspace',\['screen'\]\)/);
+  assert.match(app, /sectionIds:\['master','screen'\]/);
+  assert.match(config, /screen_glance_enabled/);
+  assert.match(config, /interpretation_enabled/);
+});
+
+test("其他拓展家具优先直达现有工作区，并保留能力与授权入口", () => {
+  const h = createFurnitureAppHarness();
+  const image = h.renderFurniturePanel("image");
+  const reality = h.renderFurniturePanel("ext-000000000000000000000002");
+
+  assert.match(image, /data-output-target="visual"/);
+  assert.match(image, /data-output-target="capabilities"/);
+  assert.match(image, /data-output-target="gallery"/);
+  assert.match(image, /data-output-target="materials"/);
+  assert.match(image, /拓展状态与装配/);
+  assert.doesNotMatch(image, /voxelScreenConfigWorkspace/);
+
+  assert.match(reality, /data-detail="cap-reality"/);
+  assert.match(reality, /手机与摄像头授权/);
+  assert.match(reality, /data-perception-tab-target="config-screen:perception-detail-reality-access"/);
 });
 
 test("成长花架（product-page.js）、product-page.css 零硬编码色与生活挂历容器响应式契约", () => {

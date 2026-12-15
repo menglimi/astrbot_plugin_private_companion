@@ -432,8 +432,11 @@ window.CompanionNativeExtensionPanel = (() => {
       if (focusAudio) this.managementState = {...(this.managementState || {}), audioOpen:true};
       const heading = mobileOnly ? ""
         : `<header class="native-extension-head"><div><span class="native-extension-kicker">V2 内置能力</span><h3>${escape(names[this.name])}</h3><p>${escape(descriptions[this.name])}</p></div><div data-native-runtime></div></header><div class="native-extension-lifecycle" data-native-lifecycle></div>`;
-      const mobileLink = this.name === "reality" && !mobileOnly && this.record.schema.mobile
-        ? '<button class="button small native-extension-device-link" type="button" data-go="manage" data-manage="mobile"><i data-lucide="link-2" aria-hidden="true"></i>手机端连接</button>' : "";
+      const deviceLinks = this.name === "reality" && !mobileOnly
+        ? `<div class="native-extension-device-links">
+            ${this.record.schema.mobile ? `<button class="button small" type="button" data-go="manage" data-manage="mobile"><i data-lucide="smartphone" aria-hidden="true"></i>手机端连接</button>` : ""}
+            <button class="button small" type="button" data-go="manage" data-manage="perception" data-perception-tab-target="config-screen:perception-detail-reality-access"><i data-lucide="shield-check" aria-hidden="true"></i>手机与摄像头授权</button>
+          </div>` : "";
       const management = !mobileOnly && ["reality", "live"].includes(this.name)
         ? '<div data-native-management></div>' : "";
       const searchLabel = mobileOnly ? "查找手机端连接设置项" : `查找${names[this.name]}设置项`;
@@ -442,7 +445,7 @@ window.CompanionNativeExtensionPanel = (() => {
         : `<label class="native-extension-search"><input type="search" placeholder="查找设置项" aria-label="${escape(searchLabel)}" data-native-search value="${escape(this.query)}"></label>`;
       const navigation = this.onlyGroup ? "" : `<nav class="native-extension-nav" aria-label="${escape(names[this.name])}设置分组">${this.groups.map(group => `<button type="button" data-native-group="${escape(group.id)}" aria-pressed="${group.id === this.group}">${escape(group.title)}</button>`).join("")}</nav>`;
       this.root.innerHTML = `<div class="native-extension-panel${mobileOnly ? " is-mobile-connection" : ""}">
-        ${mobile?.overview || ""}${mobile?.devices || ""}${heading}${mobileLink}${management}
+        ${mobile?.overview || ""}${mobile?.devices || ""}${heading}${deviceLinks}${management}
         <form data-native-form>
           ${mobileOnly ? `<header class="mobile-config-heading"><div class="mobile-config-heading-copy"><h3>连接设置</h3></div>${search}</header><div class="mobile-search-top-matches" data-mobile-search-top-matches hidden></div>` : search}
           <div class="native-extension-workspace${this.onlyGroup ? " is-single" : ""}">${navigation}<div class="native-extension-settings">${controls}<p class="native-extension-no-results" hidden>没有匹配的设置项，换个关键词试试。</p></div></div>
@@ -1086,7 +1089,20 @@ window.CompanionNativeExtensionPanel = (() => {
       const button = event.target.closest?.("button");
       if (!button || !this.root.contains(button) || button.disabled) return;
       if (button.hasAttribute("data-native-reload")) { this.load({force: true}); return; }
-      if (button.dataset.nativeGroup) { this.group = button.dataset.nativeGroup; this.filter(); return; }
+      if (button.dataset.nativeGroup) {
+        this.group = button.dataset.nativeGroup;
+        this.filter();
+        // 长分组滚到底再切页时，把新分组的开头带回视野。
+        const settings = this.root.querySelector(".native-extension-settings");
+        const nav = button.closest(".native-extension-nav");
+        if (nav && settings) {
+          const menu = nav.getBoundingClientRect();
+          const panel = settings.getBoundingClientRect();
+          const visibleTop = menu.right <= panel.left ? menu.top : menu.bottom;
+          if (panel.top < visibleTop) settings.scrollIntoView({block:"start"});
+        }
+        return;
+      }
       if (button.dataset.nativeLifecycleAction) { this.lifecycle(button.dataset.nativeLifecycleAction); return; }
       if (button.dataset.mobileTokenAction) { this.mobileToken(button.dataset.mobileTokenAction); return; }
       if (button.hasAttribute("data-mobile-refresh")) { this.refreshMobileStatus(button); return; }

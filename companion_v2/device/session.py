@@ -205,14 +205,15 @@ class PhoneSession:
         self.ime_restore_seconds = ime_restore_seconds
         self._started = 0.0
 
-    def observe(self, step: int, *, read_only: bool = False) -> PhoneObservation:
-        if read_only:
-            self.client.require_readable_screen()
-        else:
+    def observe(self, step: int, *, read_only: bool = False, wake_for_read: bool = False) -> PhoneObservation:
+        if not read_only:
             error = take_ime_restore_error(self.client)
             if error is not None:
                 raise error
+        if not read_only or wake_for_read:
             self.client.ensure_interactive()
+        else:
+            self.client.require_readable_screen()
         width, height = self.client.screen_size()
         first = self.client.screenshot()
         second = first
@@ -228,8 +229,7 @@ class PhoneSession:
                     third = self.client.screenshot()
                     stable = third == second
                     second = third
-        if read_only:
-            self.client.require_readable_screen()
+        self.client.require_readable_screen()
         return PhoneObservation(step, width, height, elements,
                                 hashlib.sha256(second).hexdigest(), len(second), second, stable,
                                 ui_dump_degraded=bool(ui_dump_error), ui_dump_error=ui_dump_error)

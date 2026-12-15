@@ -20,6 +20,7 @@ from mcp.types import CallToolResult, ImageContent, TextContent
 from astrbot.core.agent.tool import FunctionTool, ToolSet
 
 from companion_v2.agenda.models import AgendaError, AgendaTarget, MemoCursor
+from companion_v2.capabilities.privacy import group_sensitive_tools_allowed
 from companion_v2.conversation.agenda_tools import AgendaRoleSession, TOOL_FIELDS, resolve_agenda_action
 from companion_v2.conversation.interaction_tools import POKE_ACTION, POKE_SPEC
 from companion_v2.conversation.media.generated import IMAGE_ACTIONS
@@ -432,20 +433,31 @@ GROUP_PEOPLE_SPEC = ToolSpec(
 EVIDENCE_SPEC = ToolSpec("turn.evidence", "读取本轮已认证发言的证据句柄，供记忆、日历、成长和关系提案使用。",
                         encode({"type": "object", "properties": {}, "additionalProperties": False}))
 
+PHONE_QUEUED_NEXT_STEP = (
+    "这次登记还没有返回新画面或查询结果。本轮对手机请求只用角色口吻简短回应已接到请求，到此为止。"
+    "后台会另发结果。不要续写执行过程、推测配送进度或仿写后台回执。"
+)
 PHONE_TASK_INSTRUCTION = (
     "调用 phone.task.start 时，目标要保留用户交办的全部细节，包括数量、规格、配送方式、红包和优惠条件、明确要求填写的备注和停止条件。"
     "用户交办手机操作或调整当前订单时，先调用此工具，再根据回执回复。"
     "同一私聊正在执行任务时，对方补充条件、改选目标，或确认刚商定的替代方案，使用 revise_current=true 更新原任务。"
     "把新目标、明确排除项和仍有效的原要求写全。只在从当前结账页或其选项弹层接续时同时设置 resume_checkout=true。"
-    "只是问进度时沿用回执。工具返回 phone_busy 时只解释当前占用，避免同一轮重复登记或承诺继续重试。"
+    "问你上次的手机任务做到哪一步时，只引用那次真实回执，有时间记录就注明。"
+    "「看看送餐进度」「查一下物流」要打开应用查最新状态，用 phone.task.start 新建普通查询，"
+    "shopping=false，省略所有接续和修改参数。旧订单信息只用于定位，goal 写明只查询，不下单、不付款。"
+    "工具返回 phone_busy 时只解释当前占用，避免同一轮重复登记或承诺继续重试。"
     "phone_revision_unavailable 表示当前私聊已没有待改任务。phone_checkout_in_progress 表示需要先核对原订单的付款结果。"
-    "结账暂停后的「继续」「改一对一配送」「记得用红包」都是当前订单的接续请求，设置 resume_checkout=true，"
+    "上次因步数用完、视觉判断失败或付款前复核未通过而中断，只有对方明确要求继续原任务时才设置 continue_previous=true。"
+    "此时 goal 可填「继续」。查配送状态是新任务，省略 continue_previous。"
+    "只说「继续」不代表确认支付。结账暂停后补充「改一对一配送」「记得用红包」等要求时，设置 resume_checkout=true，"
     "保留原订单和最新要求。结账设置改动后会重新核对。若新回执请求确认，用户可单独回复「确认支付」。"
     "单独要求唤醒手机或解锁时，登记普通手机任务，shopping 和 resume_checkout 都设为 false。"
     "若工具返回 phone_checkout_unavailable，说明当前私聊没有可接续订单，按回执准确回应。"
     "收到「点击极速支付」等说法时，按现有结账和确认状态处理；需要新回执时先接续订单，只有后台回执能确认是否实际支付。"
-    "state=queued 表示任务已登记，可以回复已接到任务，等后台回执。"
-    "工具未调用、失败或仍排队时，如实说明当前状态。商品、规格、红包、配送和付款状态以手机任务回执为准。"
+    "只有收到 state=queued 才能说已登记或已接续。state=failed、effect=none 表示登记失败，"
+    "按 reason 和 next_step 说明卡点，避免回复「这就继续」「稍等」或承诺后台会重试。"
+    "state=queued 时，effect=committed 和 payload.state=active 仅表示登记成功，payload.goal 是待办。"
+    "这轮只简短确认收到手机请求，结果由后台另发。读屏失败就说明本次未查到，不能用历史回执补全当前状态。"
 )
 def _phone_statically_configured(phone, context) -> bool:
     """Return True when phone tools belong to this private window's static manifest.
@@ -481,8 +493,9 @@ def _phone_statically_configured(phone, context) -> bool:
 PHONE_TASK_SPEC = ToolSpec(
     "phone.task.start",
     "登记当前私聊交办的手机任务，由后台逐步执行。登记回执为 queued。"
+    "查最新配送或物流用新的普通查询，shopping=false，省略接续和修改参数。"
     "点餐、购买等任务用 shopping=true，付款按角色的付款确认方式处理。用户要求先确认时写入 goal。"
-    "变更本私聊正在执行的同一任务时设置 revise_current=true。"
+    "继续中断的原任务用 continue_previous=true。修改仍在执行的任务用 revise_current=true。"
     "仅从当前结账页接续时设置 resume_checkout=true。",
     encode({"type": "object", "properties": {
         "goal": {"type": "string", "minLength": 1, "maxLength": 500,
@@ -492,13 +505,14 @@ PHONE_TASK_SPEC = ToolSpec(
         "max_steps": {"type": "integer", "minimum": 1, "maximum": 20,
                       "description": "最多允许几步操作，默认按手机配置（最多 20 步）。"},
         "shopping": {"type": "boolean", "description": "用户交办点餐、购物或其他涉及付款的任务时设为 true。"},
+        "continue_previous": {"type": "boolean", "description": "仅要求接续本私聊上次中断的任务时设为 true。沿用原目标，重新核对画面。"},
         "revise_current": {"type": "boolean", "description": "修改本私聊正在执行或待确认的同一手机任务时设为 true。goal 填更新后的完整要求。"},
         "resume_checkout": {"type": "boolean", "description": "从现有结账页或配送、红包等结账选项接续时设为 true。导航或更换商家时按新目标继续。"},
     }, "required": ["goal"], "additionalProperties": False}))
 PHONE_SCREEN_ACTION = "phone.screen.read"
 PHONE_SCREEN_INSTRUCTION = (
     "用户问 Android 手机上当前显示什么、App 是否已打开或页面写了什么时，调用 phone.screen.read。"
-    "question 保留用户原问题。只在用户明确询问当前手机画面时使用。工具返回 queued 表示正在读取，"
+    "question 保留用户原问题。只在用户明确询问当前手机画面时使用。工具返回 queued 表示已排队等待观察，"
     "后台会把画面解读发回当前私聊。按回执说明结果，别用桌面屏幕或旧的手机场景摘要替代当前画面。"
 )
 PHONE_SCREEN_SPEC = ToolSpec(
@@ -982,6 +996,8 @@ class CoreReplyToolSession:
             omit_choose,
             include_folded_capabilities,
             bool(_field(self.prepared, "consolidate_low_freq_tools", False)),
+            # Group opt-in lives in runtime_metadata, outside the configuration epoch.
+            group_sensitive_tools_allowed(runtime, context) if scope.kind is ScopeKind.GROUP else False,
             platform_name,
             ext_key,
             tools_catalog_actions,
@@ -2053,20 +2069,26 @@ class CoreReplyToolSession:
                 return {"state": document["state"], "effect": "none", "payload": document,
                         "reason": "本轮已登记过读屏请求，请查看原回执。"}
             return {"state": "queued", "effect": "committed", "payload": document,
+                    "next_step": PHONE_QUEUED_NEXT_STEP,
                     "reason": "读屏请求已登记，解读结果会发回当前私聊。"}
         goal = arguments.get("goal")
         if not isinstance(goal, str) or not goal.strip():
             raise TaskError("invalid_tool_arguments", "a phone task needs a goal")
+        original = _field(self.prepared, "native_input")
+        message = str(_field(original, "text", "")).strip().rstrip("。！!")
         resumed = arguments.get("resume_checkout") is True
         revised = arguments.get("revise_current") is True
         delay = arguments.get("delay_minutes")
-        revision = {"revise_current": True} if revised else {}
+        options = {"revise_current": True} if revised else {}
+        if arguments.get("continue_previous") is True or message in ("继续", "重试"):
+            options = {"continue_previous": True}
         document = service.create(context, goal,
                                   delay_minutes=delay if revised else int(delay or 0),
                                   max_steps=arguments.get("max_steps"),
                                   shopping=arguments.get("shopping") is True or resumed,
-                                  resume_checkout=resumed, **revision)
+                                  resume_checkout=resumed, **options)
         return {"state": "queued", "effect": "committed", "payload": document,
+                "next_step": PHONE_QUEUED_NEXT_STEP,
                 "reason": ("已更新手机任务的目标。后续进展以新的回执为准。" if document.get("revised")
                            else "手机任务已登记，后续进展以手机回执为准。")}
 

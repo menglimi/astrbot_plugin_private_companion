@@ -340,7 +340,7 @@ window.CompanionProduct = (() => {
   const unsavedBrowserPreferences = new Map();
   let bridgeReady = false;
   let releaseAppearanceContext = null;
-  let generation = 0, changed = () => {}, loading = false, notice = "";
+  let generation = 0, changed = () => {}, loading = false, summaryLoading = false, summaryLoadingToken = 0, notice = "";
   const workspaceFrames = new Map();
   const pendingWorkspaceFocus = new Map();
   const workspaceDraftRequests = new Map();
@@ -1126,38 +1126,47 @@ window.CompanionProduct = (() => {
     changed({kind:"state-refresh"});
   }
   async function loadSummary(ticket, {force=false} = {}) {
-    const key = summaryCacheKey();
-    const cached = force ? null : readSummaryCache(key);
-    if (cached) {
-      paintCachedSummary(cached);
-      setTimeout(() => {
-        if (ticket !== generation) return;
-        loadSummary(ticket, {force:true}).then(ok => { if (ok && ticket === generation) changed({kind:"state-refresh"}); }).catch(() => {});
-      }, 0);
-      return true;
-    }
-    const request = ++summaryRequest;
-    const current = role();
-    const names = ["life","state","growth"].filter(name => current?.[name+"_api"]);
-    if (target()?.scope_kind === "private") {
-      names.push(...["memory","relationships"].filter(name => current?.[name+"_api"]));
-    }
-    const results = await Promise.allSettled(names.map(name => api("GET",relative(current[name+"_api"]),["memory","relationships","growth"].includes(name)?{limit:3}:undefined,{bypassCache:force})));
-    if (ticket !== generation || request !== summaryRequest) return false;
-    const fresh = {}, rejected = {}, rejectedCodes = {};
-    results.forEach((result,index) => {
-      if(result.status === "fulfilled") fresh[names[index]] = result.value;
-      else {
-        const code = result.reason?.code || "";
-        rejected[names[index]] = errors[code] || "暂不可读取";
-        rejectedCodes[names[index]] = code;
+    const loadingToken = ++summaryLoadingToken;
+    summaryLoading = true;
+    try {
+      const key = summaryCacheKey();
+      const cached = force ? null : readSummaryCache(key);
+      if (cached) {
+        paintCachedSummary(cached);
+        setTimeout(() => {
+          if (ticket !== generation) return;
+          loadSummary(ticket, {force:true}).then(ok => { if (ok && ticket === generation) changed({kind:"state-refresh"}); }).catch(() => {});
+        }, 0);
+        return true;
       }
-    });
-    data = fresh; failures = rejected; failureCodes = rejectedCodes;
-    if (Object.keys(fresh).length) {
-      writeSummaryCache(key, {at: Date.now(), data: fresh, failures: rejected, failureCodes: rejectedCodes});
+      const request = ++summaryRequest;
+      const current = role();
+      const names = ["life","state","growth"].filter(name => current?.[name+"_api"]);
+      if (target()?.scope_kind === "private") {
+        names.push(...["memory","relationships"].filter(name => current?.[name+"_api"]));
+      }
+      const results = await Promise.allSettled(names.map(name => api("GET",relative(current[name+"_api"]),["memory","relationships","growth"].includes(name)?{limit:3}:undefined,{bypassCache:force})));
+      if (ticket !== generation || request !== summaryRequest) return false;
+      const fresh = {}, rejected = {}, rejectedCodes = {};
+      results.forEach((result,index) => {
+        if(result.status === "fulfilled") fresh[names[index]] = result.value;
+        else {
+          const code = result.reason?.code || "";
+          rejected[names[index]] = errors[code] || "暂不可读取";
+          rejectedCodes[names[index]] = code;
+        }
+      });
+      data = fresh; failures = rejected; failureCodes = rejectedCodes;
+      if (Object.keys(fresh).length) {
+        writeSummaryCache(key, {at: Date.now(), data: fresh, failures: rejected, failureCodes: rejectedCodes});
+      }
+      return true;
+    } finally {
+      if (ticket === generation && loadingToken === summaryLoadingToken) {
+        summaryLoading = false;
+        changed({kind:"state-refresh"});
+      }
     }
-    return true;
   }
   async function refreshSummary() {
     if(!bridgeReady||!catalog||!role())return false;
@@ -1170,7 +1179,7 @@ window.CompanionProduct = (() => {
   async function connect(callback) {
     if (callback) changed = callback;
     const ticket = ++generation;
-    loading = true; notice = "正在读取角色与会话…"; data = {}; failures = {}; failureCodes = {};
+    loading = true; summaryLoading = false; notice = "正在读取角色与会话…"; data = {}; failures = {}; failureCodes = {};
     catalog = manifest = null; growthPage = null; bridgeReady = false;
     changed();
     try {
@@ -1213,6 +1222,7 @@ window.CompanionProduct = (() => {
         if (!Array.isArray(directory.targets) || !directory.installation_id || directory.targets.some(t => !Array.isArray(t.roles))) throw fail("invalid_response");
         catalog = directory; await chooseDefault(browserPreferencesResult); notice = "";
         if (ticket !== generation) return;
+        summaryLoading = true;
         loading = false; changed();
         summaryTask = loadSummary(ticket);
       } else notice = errors[directoryResult.reason?.code] || "暂时无法读取授权对象。请在账号与会话中检查连接。";
@@ -1234,6 +1244,7 @@ window.CompanionProduct = (() => {
   async function refreshDirectoryAfterMapping() {
     if (!bridgeReady || !bridge) return;
     const ticket = ++generation;
+    summaryLoading = false;
     invalidateGetCache();
     const results = await Promise.allSettled([api("GET", "page/targets", undefined, {bypassCache:true}), api("GET", "integration/manifest", undefined, {bypassCache:true}),
       api("GET", "page/browser-preferences", undefined, {bypassCache:true})]);
@@ -1248,6 +1259,7 @@ window.CompanionProduct = (() => {
     if (ticket !== generation) return;
     growthPage = null; growthCursor = null;
     rebindWorkspaceContexts();
+    summaryLoading = true;
     loading = false; changed();
     await loadSummary(ticket);
     if (ticket !== generation) return;
@@ -1352,6 +1364,7 @@ window.CompanionProduct = (() => {
     const preferencesSave = persistSelection();
     data = {}; failures = {}; failureCodes = {}; growthPage = null; growthCursor = null;
     rebindWorkspaceContexts();
+    summaryLoading = true;
     loading = false;
     notifyScope();
     if (!quiet) changed();
@@ -2361,13 +2374,12 @@ window.CompanionProduct = (() => {
   }
   function providerLinks(item) {
     if(item.capability_id === "content") return `<div class="dialog-actions"><button type="button" class="button small" data-go="manage" data-manage="output" data-output-target="creation">创作与作品</button></div>`;
-    if(["reality","together","live"].includes(item.capability_id)) return `<div class="dialog-actions"><button type="button" class="button small" data-product-provider="${e(item.capability_id)}">设置与运行</button></div>`;
+    if(["reality","together","live"].includes(item.capability_id)) return "";
     const bundled = item.owner === "companion_v2" || Boolean(bundledExtensions[item.capability_id]);
     if(!bundled && !item.installed)return "";
     const pages=Array.isArray(item.pages)?item.pages.filter(page=>typeof page==="string"&&page.trim()):[];
-    if(!pages.length&&["content","image"].includes(item.capability_id)) {
-      const image=item.capability_id==="image";
-      return `<div class="dialog-actions"><button type="button" class="button small" data-go="manage" data-manage="output" data-output-target="${image?"materials":"creation"}"><i data-lucide="${image?"images":"notebook-pen"}" aria-hidden="true"></i>${image?"产出相册与衣柜":"创作与作品"}</button></div>`;
+    if(!pages.length&&item.capability_id==="image") {
+      return '<div class="dialog-actions"><button type="button" class="button small" data-go="manage" data-manage="output" data-output-target="materials"><i data-lucide="shirt" aria-hidden="true"></i>参考素材与衣柜</button></div>';
     }
     const entries=pages.length?pages:[""];
     return entries.map((page,index)=>{
@@ -2376,10 +2388,27 @@ window.CompanionProduct = (() => {
       return address?`<div class="perception-address"><label for="${e(id)}">${page?e(page):"插件管理"}页面地址</label><div><input id="${e(id)}" readonly value="${e(address)}" aria-label="${page?e(page):"插件管理"}页面地址"><button type="button" class="button small" data-copy-address="${e(id)}" title="复制页面地址"><i data-lucide="copy" aria-hidden="true"></i><span>复制地址</span></button></div></div>`:"";
     }).join("");
   }
-  function providerDetail(id) {
-    const item=manifest?.extensions?.find(p=>p.capability_id===id) || manifest?.providers?.find(p=>p.capability_id===id);
-    const bundled=Boolean(manifest?.extensions?.some(p=>p.capability_id===id));
-    return {title:item?.label||"拓展能力",body:item?`<p>${e(item.description)}</p><p class="product-muted">${e(item.reason)}</p><dl class="definition-list"><div><dt>${bundled?"V2 内置版本":"插件版本"}</dt><dd>${e(item.version||"尚未读取")}</dd></div>${bundled?`<div><dt>装配版本</dt><dd>${e(item.installed_package_version||"未装配")}</dd></div>`:""}<div><dt>配置开关</dt><dd>${item.enabled===true?"开启":item.enabled===false?"关闭":"尚未读取"}</dd></div><div><dt>运行状态</dt><dd>${item.runtime_ready===true?"已就绪":item.runtime_ready===false?"尚未就绪":"请重新读取"}</dd></div></dl>${providerLinks(item)}`:empty("尚未读取此能力状态，请刷新能力目录。")};
+  function providerDetail(id, {embedded = false} = {}) {
+    const extension = manifest?.extensions?.find(item => item.capability_id === id);
+    const item = extension || manifest?.providers?.find(item => item.capability_id === id);
+    const title = item?.label || "拓展能力";
+    if (!item) return {title, body: empty("尚未读取此能力状态，请刷新能力目录。")};
+
+    const settings = item.enabled === true ? "开启" : item.enabled === false ? "关闭" : "尚未读取";
+    const runtime = item.runtime_ready === true ? "已就绪" : item.runtime_ready === false ? "尚未就绪" : "请重新读取";
+    const facts = `<dl class="definition-list">
+      <div><dt>${extension ? "V2 内置版本" : "插件版本"}</dt><dd>${e(item.version || "尚未读取")}</dd></div>
+      ${extension ? `<div><dt>装配版本</dt><dd>${e(item.installed_package_version || "未装配")}</dd></div>` : ""}
+      <div><dt>配置开关</dt><dd>${settings}</dd></div>
+      <div><dt>运行状态</dt><dd>${runtime}</dd></div>
+    </dl>`;
+    if (embedded) {
+      return {title, body: `<details class="extension-facts">
+        <summary>版本与配置<i data-lucide="chevron-down" aria-hidden="true"></i></summary>
+        ${facts}
+      </details>`};
+    }
+    return {title, body: `<p>${e(item.description)}</p><p class="product-muted">${e(item.reason)}</p>${facts}${providerLinks(item)}`};
   }
   function growthMarkup() {
     const page=growthPage||data.growth;
@@ -2472,7 +2501,7 @@ window.CompanionProduct = (() => {
     roleSelection,windowRole,roleChoiceKey,selectionNotice:()=>selectionNotice,
     browserPreferences:()=>JSON.parse(JSON.stringify(browserPreferenceValues)),saveBrowserPreferences,
     browserPreferencesIdentity:()=>browserPreferenceIdentity,browserPreferencesNotice:()=>browserPreferenceNotice,
-    scopeKey,roomLayoutScope,role,target,roleTarget,roleChoices,identity,connection,renderScope,scopeVisible,
+    scopeKey,roomLayoutScope,role,target,roleTarget,roleChoices,identity,connection,summaryPending:()=>summaryLoading,renderScope,scopeVisible,
     /* 首次使用引导走同一套桥接与错误翻译，别让它自己再实现一遍超时与判据。 */
     request:api,dedupGet,invalidateGetCache,getMutationEpoch:()=>getMutationEpoch,acquaintanceDirectory,refreshDirectory:refreshDirectoryAfterMapping,
     errorLabel:code=>errors[code]||"当前设置未能确认，请刷新并核对账号、人格与模型。",

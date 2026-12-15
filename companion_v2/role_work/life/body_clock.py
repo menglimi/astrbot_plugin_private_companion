@@ -591,6 +591,11 @@ class RoleBodyClock:
 
     def resume_due(self, context, *, observed_at=None):
         at = observed_at or self.tasks.now()
+        # Most turns have no paused episode. Recheck due work under the write lock.
+        if not any(item.state is State.PAUSED and item.sleep is not None
+                   and item.sleep.wake_until is not None and item.sleep.wake_until <= at
+                   for item in self.pending_sleep(context)):
+            return ()
         resumed = []
         with self.runtime.transaction():
             for activity in self.pending_sleep(context):
@@ -632,6 +637,8 @@ class RoleBodyClock:
     def finish_due(self, context, allow_oversleep=True):
         # The caller has checked current role.life.run authority. Dream writing remains window-owned.
         at = self.tasks.now()
+        if not any(item.work.due_at <= at for item in self.active(context, "sleep")):
+            return ()
         finished = []
         with self.runtime.transaction():
             for activity in self.active(context, "sleep"):

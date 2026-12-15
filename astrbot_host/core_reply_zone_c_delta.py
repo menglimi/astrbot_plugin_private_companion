@@ -966,6 +966,11 @@ def render_companion_scene(
     if mem_bits:
         lines.append("[相关记忆] " + "；".join(mem_bits[:4]))
 
+    # The model names follow the guidance, beyond the generic background snippet limit.
+    for summary in sections_by_title.pop("当前模型", ()):
+        if isinstance(summary, str):
+            lines.append(summary)
+
     # Remaining custom sections (if any).
     for rem_title, rem_contents in sections_by_title.items():
         if rem_title == "表达习惯参考":

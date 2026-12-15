@@ -409,6 +409,7 @@ class SemanticWebAPI:
                   "reject_reaction": ("id", "revision"),
                   "batch_confirm_reactions": ("items", "ids", "all_awaiting"),
                   "batch_reject_reactions": ("items", "ids", "all_awaiting"),
+                  "batch_delete_reactions": ("items",),
                   "reset_collection_failures": (),
                   "scan_reaction_duplicates": ("include_similar",),
                   "cleanup_reaction_duplicates": ("edit_token", "mode", "remove_awaiting_ids", "merge_pairs"),
@@ -672,6 +673,61 @@ class SemanticWebAPI:
             "missing": missing,
         }
 
+    def _batch_delete_reactions_sync(self, service, owner, data, validate):
+        mode, targets = self._parse_batch_targets(data)
+        if mode != "items":
+            raise ValueError("batch deletion requires versioned items")
+        validate()
+        deleted_ids, conflicts, missing, failed, tombstone_failed = [], [], [], [], []
+        for item_id, revision in targets:
+            try:
+                item = service.store.get(owner, "reaction", item_id)
+            except TaskError as error:
+                if error.code == "semantic_item_missing":
+                    missing.append(item_id)
+                    continue
+                raise
+            except sqlite3.Error:
+                failed.append(item_id)
+                continue
+            if item["revision"] != revision:
+                conflicts.append(item_id)
+                continue
+            fingerprint = service.reactions.compute_item_fingerprint(item)
+            try:
+                service.store.delete(owner, "reaction", item_id, expected=revision)
+            except TaskError as error:
+                if error.code == "semantic_conflict":
+                    conflicts.append(item_id)
+                    continue
+                if error.code == "semantic_item_missing":
+                    missing.append(item_id)
+                    continue
+                raise
+            except sqlite3.Error:
+                failed.append(item_id)
+                continue
+            deleted_ids.append(item_id)
+            if fingerprint is not None:
+                try:
+                    service.store.put_reaction_tombstone(
+                        owner,
+                        fingerprint,
+                        reason="manual_delete",
+                        ttl_seconds=TOMBSTONE_TTL_MANUAL_DELETE,
+                        now=service.reactions._now_timestamp(),
+                    )
+                except sqlite3.Error:
+                    tombstone_failed.append(item_id)
+        return {
+            "deleted_ids": deleted_ids,
+            "deleted_count": len(deleted_ids),
+            "conflicts": conflicts,
+            "missing": missing,
+            "failed_ids": failed,
+            "tombstone_failed_ids": tombstone_failed,
+        }
+
     @staticmethod
     def _verify_dedup_edit_token(service, owner, data):
         token = data.get("edit_token")
@@ -920,6 +976,7 @@ class SemanticWebAPI:
                 return self.response(result)
             is_reaction_action = (action in ("import", "analyze", "confirm_reaction", "reject_reaction",
                                              "batch_confirm_reactions", "batch_reject_reactions",
+                                             "batch_delete_reactions",
                                              "scan_reaction_duplicates", "cleanup_reaction_duplicates",
                                              "ignore_reaction_similar_pair", "clear_reaction_tombstones")
                                   or (action in ("edit", "delete", "search") and data.get("kind") == "reaction"))
@@ -949,6 +1006,8 @@ class SemanticWebAPI:
                 result = await asyncio.to_thread(self._batch_confirm_reactions_sync, service, owner, data, validate)
             elif action == "batch_reject_reactions":
                 result = await asyncio.to_thread(self._batch_reject_reactions_sync, service, owner, data, validate)
+            elif action == "batch_delete_reactions":
+                result = await asyncio.to_thread(self._batch_delete_reactions_sync, service, owner, data, validate)
             elif action == "scan_reaction_duplicates":
                 result = await asyncio.to_thread(self._scan_reaction_duplicates_sync, service, owner, data, validate)
             elif action == "cleanup_reaction_duplicates":

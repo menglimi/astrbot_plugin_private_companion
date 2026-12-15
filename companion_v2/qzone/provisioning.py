@@ -297,7 +297,7 @@ def _matching_route_grants(runtime, subject, scope, capability: str):
     identities = PersistentIdentityDirectory(runtime)
     return identities, tuple(
         grant
-        for grant in identities.grants_for_subject(subject)
+        for grant in identities.grants_for_subject(subject, capability=capability)
         if grant.capability == capability
         and replace(grant.scope, conversation_id=scope.conversation_id) == scope
     )
@@ -340,7 +340,7 @@ def _ensure_route_grant(runtime, context, subject, scope, capability: str, obser
     if expires_at is None:
         binding_id = getattr(getattr(context, "actor", None), "binding_id", None)
         if binding_id:
-            binding = next((item for item in identities.snapshot().bindings if item.binding_id == binding_id), None)
+            binding = identities.binding_by_id(binding_id)
             if binding is not None:
                 expires_at = binding.expires_at
     prefix = "qzone-invoke:" if capability == INVOKE_CAPABILITY else "qzone-access:"

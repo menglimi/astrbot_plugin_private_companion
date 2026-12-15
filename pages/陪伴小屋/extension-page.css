@@ -1,0 +1,272 @@
+.extension-page-body {
+  padding: clamp(var(--sp-3), 2.4vw, var(--sp-5));
+}
+
+.extension-page-content {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: start;
+  gap: clamp(var(--sp-3), 1.8vw, var(--sp-4));
+  width: min(100%, 1200px);
+  margin-inline: auto;
+}
+
+.extension-page-content > :only-child {
+  grid-column: 1 / -1;
+}
+
+.extension-page-title {
+  width: fit-content;
+  max-width: 100%;
+}
+
+.extension-page-content.has-native-extension {
+  grid-template-columns: minmax(0, 1fr);
+  width: 100%;
+}
+
+.extension-page-status {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: var(--sp-1);
+  min-height: 32px;
+  padding: 0 var(--sp-2);
+  border: 1px solid var(--t-line-firm);
+  border-radius: var(--r-xs);
+  background: var(--t-surface-raised);
+  color: var(--t-text-soft);
+  font-size: var(--fs-micro);
+  line-height: 1.35;
+  white-space: nowrap;
+}
+
+.extension-page-status svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
+}
+
+.extension-page-status.is-gray {
+  border-color: var(--t-line);
+  background: var(--t-surface-soft);
+  color: var(--t-text-faint);
+}
+
+.extension-page-status.is-gray svg { color: var(--t-text-faint); }
+
+.extension-page-status.is-amber {
+  border-color: color-mix(in srgb, var(--t-warn) 34%, var(--t-line));
+  background: var(--t-warn-quiet);
+  color: var(--t-warn-ink);
+}
+
+.extension-page-status:not(.is-gray):not(.is-amber) {
+  border-color: color-mix(in srgb, var(--t-ok) 34%, var(--t-line));
+  background: var(--t-ok-quiet);
+  color: var(--t-ok-ink);
+}
+
+.extension-page-content > .extension-live-panel {
+  display: grid;
+  align-content: start;
+  gap: var(--sp-3);
+  min-width: 0;
+  padding: clamp(var(--sp-3), 2.2vw, var(--sp-5));
+  border: 1px solid var(--t-line);
+  border-radius: var(--r-sm);
+  background: var(--t-surface-raised);
+  box-shadow: var(--t-shadow);
+}
+
+.extension-page-content > .extension-live-panel:first-child:nth-last-child(3) {
+  grid-column: 1 / -1;
+}
+
+.extension-page-content .extension-live-panel h3 {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  margin: 0;
+  color: var(--t-text-strong);
+  font-size: var(--fs-lead);
+  font-weight: 650;
+  line-height: 1.45;
+}
+
+.extension-page-content > .extension-provider-overview {
+  gap: 0;
+  padding: 0;
+  overflow: hidden;
+}
+
+.extension-provider-overview > h3 {
+  min-height: 52px;
+  padding: var(--sp-3) var(--sp-4);
+  border-bottom: 1px solid var(--t-line);
+  background: var(--t-surface-soft);
+}
+
+.extension-provider-overview-copy {
+  display: grid;
+  align-content: start;
+  gap: var(--sp-3);
+  min-width: 0;
+  padding: clamp(var(--sp-3), 2vw, var(--sp-4));
+}
+
+.extension-provider-overview-copy > p {
+  margin: 0;
+  color: var(--t-text-soft);
+  font-size: var(--fs-tiny);
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+
+.extension-provider-overview-copy .definition-list {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--sp-2);
+  margin: 0;
+}
+
+.extension-provider-overview-copy .definition-row {
+  min-width: 0;
+}
+
+.extension-provider-overview-copy .perception-address {
+  min-width: 0;
+}
+
+.extension-provider-overview-copy .dialog-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2);
+  margin: 0;
+}
+
+.extension-page-content .extension-live-panel > p {
+  margin: 0;
+  color: var(--t-text-soft);
+  font-size: var(--fs-tiny);
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+
+.extension-page-content .extension-live-panel .dialog-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2);
+  margin: 0;
+}
+
+.extension-page-content .extension-live-panel .button {
+  min-height: 42px;
+  white-space: normal;
+}
+
+.extension-page-content .extension-live-panel .definition-list {
+  margin: 0;
+}
+
+.extension-page-content .world-globe-card {
+  display: grid;
+  align-content: start;
+  gap: var(--sp-4);
+  min-width: 0;
+  padding: clamp(var(--sp-3), 2.2vw, var(--sp-5));
+  border: 1px solid var(--t-line);
+  border-radius: var(--r-sm);
+  background: var(--t-surface-raised);
+  box-shadow: var(--t-shadow);
+}
+
+.extension-page-content .world-globe-card > p {
+  margin: 0;
+  color: var(--t-text-soft);
+  font-size: var(--fs-tiny);
+  line-height: 1.7;
+}
+
+.extension-page-content .world-globe-kpis {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--sp-2);
+}
+
+.extension-page-content .world-globe-kpi {
+  display: grid;
+  align-content: start;
+  gap: var(--sp-1);
+  min-width: 0;
+  padding: var(--sp-3);
+  border: 1px solid var(--t-line);
+  border-radius: var(--r-xs);
+  background: var(--t-surface-soft);
+}
+
+.extension-page-content .world-globe-kpi span {
+  color: var(--t-text-faint);
+  font-size: var(--fs-micro);
+}
+
+.extension-page-content .world-globe-kpi strong {
+  color: var(--t-text-strong);
+  font-size: var(--fs-body);
+  overflow-wrap: anywhere;
+}
+
+.extension-page .native-extension-panel {
+  display: grid;
+  gap: var(--sp-4);
+}
+
+.extension-page .native-extension-head {
+  padding: 0 0 var(--sp-3);
+  border: 0;
+  border-bottom: 1px solid var(--t-line);
+  background: transparent;
+}
+
+.extension-page.has-native-extension .native-extension-kicker,
+.extension-page.has-native-extension .native-extension-head h3 {
+  display: none;
+}
+
+.extension-page .native-extension-workspace {
+  max-width: 1200px;
+}
+
+.extension-page-content :is(button, a, input, select, textarea):focus-visible {
+  outline: 2px solid var(--t-focus);
+  outline-offset: 2px;
+}
+
+@media (max-width: 900px) {
+  .extension-page-content {
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--sp-3);
+  }
+
+  .extension-page-content > .extension-live-panel:first-child:nth-last-child(3) {
+    grid-column: auto;
+  }
+}
+
+@media (max-width: 680px) {
+  .extension-page-body { padding: var(--sp-2) var(--sp-3) var(--sp-4); }
+  .extension-page-content { gap: var(--sp-2); }
+  .extension-page-content > .extension-live-panel,
+  .extension-page-content .world-globe-card { padding: var(--sp-3); }
+  .extension-page-content .world-globe-kpis { grid-template-columns: minmax(0, 1fr); }
+  .extension-provider-overview-copy .definition-list { grid-template-columns: minmax(0, 1fr); }
+  .extension-page-content .extension-live-panel .dialog-actions { align-items: stretch; }
+  .extension-page-content .extension-live-panel .button { flex: 1 1 auto; }
+  .extension-page-status { min-height: 36px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .extension-page-content :is(button, a, input, select, textarea) { scroll-behavior: auto; }
+}

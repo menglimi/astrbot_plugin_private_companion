@@ -43,7 +43,7 @@ window.CompanionShell = (() => {
   };
 
   /* 合法的整页视图。清单固定，避免拼错的名字静默渲染出首页。 */
-  const VIEWS = ["directory", "observation", "state", "diary"];
+  const VIEWS = ["directory", "observation", "state", "diary", "extension"];
 
   const subscribers = new Set();
   function onChange(handler) {
@@ -82,7 +82,7 @@ window.CompanionShell = (() => {
     return {changed, section: state.section};
   }
 
-  /* 打开展整页视图（家具目录、生活观察、日程、日记）。 */
+  /* 打开展整页视图（家具目录、生活观察、日程、日记与拓展工作台）。 */
   function selectView(name) {
     const next = VIEWS.includes(name) ? name : null;
     const changed = next !== state.view;

@@ -594,6 +594,65 @@ class PhoneManagement(GroupEditor):
             return app.phone_settings.target_for(self.context)
         return phone_target_for(self.context)
 
+    def _authorize_activity(self, operator, action, at):
+        if (self.context.scope.kind is not ScopeKind.PRIVATE
+                or self.context.audience.recipients != (self.context.actor.subject,)):
+            raise TaskError("phone_private_required", "select the private window for these records")
+        target = self._authorize(operator, action)
+        require(self.app.tasks.check_context_binding(self.context, observed_at=at))
+        if self.app.private_access_gate.denied(self.context, at=at):
+            raise TaskError("private_access_dialogue_denied", "the target private route is unavailable")
+        return target
+
+    @outcome
+    def delete_activity(self, operator, identifiers):
+        now = self.app.now()
+        self._authorize_activity(operator, "configuration.write", now)
+        require(self.app.tasks.check_generation())
+        return {"deleted": self.app.phone_actions.remove_archive(self.context, identifiers, now)}
+
+    @outcome
+    def manage_activity(self, operator, data):
+        from ..device.activity import PhoneActivityDiary
+
+        now = self.app.now()
+        self._authorize_activity(operator, "configuration.write", now)
+        require(self.app.tasks.check_generation())
+        kind = data["kind"]
+        base = {"kind", "id", "revision"}
+        if kind == "step" and set(data) == base | {"step", "judgment", "note"}:
+            return PhoneActivityDiary(self.app, self.context).edit_step(
+                data["id"], data["revision"], step=data["step"], judgment=data["judgment"], note=data["note"])
+        if kind == "practice" and set(data) == base | {"state", "condition", "steps", "check", "avoid"}:
+            return {"item": self.app.phone_actions.skills.edit_practice(
+                self.context, data["id"], data["revision"], state=data["state"],
+                condition=data["condition"], steps=data["steps"], check=data["check"], avoid=data["avoid"])}
+        raise TaskError("phone_activity_request_invalid", "invalid phone activity edit")
+
+    @outcome
+    def activity(self, operator, *, view, before="", day="", record_id="", step=0):
+        from ..device.activity import PhoneActivityDiary
+
+        now = self.app.now()
+        target = self._authorize_activity(operator, "configuration.read", now)
+        diary = PhoneActivityDiary(self.app, self.context)
+        if view == "screenshot":
+            return diary.screenshot(record_id, step)
+        if view == "record":
+            result = {"item": diary.detail(record_id)}
+        elif view == "overview":
+            settings = self.app.phone_settings.read_for(operator, target, now)
+            result = diary.overview(settings)
+        elif view == "live":
+            result = diary.live()
+        elif view == "skills":
+            result = diary.skills()
+        elif view == "experience":
+            result = diary.experience()
+        else:
+            result = diary.history(before=before, day=day)
+        return {"date": diary.today.isoformat(), "timezone": diary.zone.key, **result}
+
     @staticmethod
     def _adb_diagnostic(settings, *, config_source, target, available=False):
         from ..device.adb import diagnose_adb_not_found
@@ -686,7 +745,9 @@ class PhoneManagement(GroupEditor):
             "connect": connect, "adb_path": settings.adb, "max_steps": settings.max_steps,
             "unicode_input": settings.unicode_input, "ime_restore_seconds": settings.ime_restore_seconds,
             "allowed_actions": ",".join(settings.allowed), "allowed_subjects": ",".join(settings.allowed_subjects),
-            "payment_confirmation": settings.payment_confirmation}}))
+            "payment_confirmation": settings.payment_confirmation,
+            "proactive_enabled": settings.proactive_enabled,
+            "proactive_packages": ",".join(settings.proactive_packages)}}))
 
 
 class ContentAuthoringManagement(GroupEditor):

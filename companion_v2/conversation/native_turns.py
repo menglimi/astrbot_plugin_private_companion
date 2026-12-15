@@ -433,8 +433,12 @@ def latest_role_contexts(runtime, *, kind, limit=8):
     so group and private discovery never scan table pages or large
     ``role_instruction`` blobs, and never shadow ``conversation_native_open_turn_idx``.
     """
-    if not turns_available(runtime) or limit <= 0:
+    if not turns_available(runtime) or (limit is not None and limit <= 0):
         return ()
+    # The dashboard needs all distinct bindings, including quiet groups outside
+    # the scheduler's most recent discovery batch.
+    if limit is None:
+        limit = -1
     rows = runtime.read_all("""WITH RECURSIVE roles(rb) AS (
             SELECT MIN(role_binding_key)
             FROM conversation_native_turns

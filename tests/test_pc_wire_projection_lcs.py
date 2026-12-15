@@ -348,6 +348,78 @@ class WireProjectionZeroRebaseTests(unittest.IsolatedAsyncioTestCase):
         restore_core_reply_wire_projection(event, runner.run_context)
         self.assertIsNone(event.get_extra(CORE_WIRE_PROJECTION_EXTRA))
 
+    async def test_model_perception_tracks_actual_attempt_without_changing_history(self):
+        from astrbot.core.provider.sources.openai_source import ProviderOpenAIOfficial
+
+        event = _FakeEvent()
+        turn = {"perception_options": (True, True, True), "zone_c_format": "scene",
+                "context": NS(scope=NS(platform="qq")),
+                "perception_context": '{"current_local_time":{"local_time":"20:00"}}'}
+        event.set_extra(CORE_REPLY_CONTEXT_EXTRA, {"prepared": turn})
+        req = ProviderRequest(prompt="那现在呢？", model="selected-model")
+        await inject_core_reply_perception_context(event, req)
+        provider = object.__new__(ProviderOpenAIOfficial)
+        provider.provider_config = {"id": "private-route", "modalities": ["text", "image"]}
+        provider.model_name = "provider-default"
+        provider.client = NS(base_url=NS(host="example.test"))
+        assembled = await provider.assemble_context(req.prompt, extra_user_content_parts=req.extra_user_content_parts)
+        messages = [Message(role="system", content="人格"), Message.model_validate(assembled)]
+        before = dump_messages(messages, include_temporary=True)
+        runner = _FakeRunner430(event, req, messages)
+        runner.provider = provider
+        self.assertTrue(install_core_reply_wire_projection(event, runner.run_context))
+        self.addCleanup(restore_core_reply_wire_projection, event, runner.run_context)
+
+        async def send(payload):
+            async for _ in runner._recorded_responses(payload, contexts=messages, streaming=False):
+                pass
+            return runner.wire_snapshots[-1]
+
+        first = await send({"model": req.model})
+        payload, _ = await provider._prepare_chat_payload(None, contexts=first, model=req.model)
+        body = json.dumps(payload["messages"], ensure_ascii=False)
+        self.assertIn("<companion_scene>", body)
+        self.assertEqual(body.count("selected-model"), 1)
+        self.assertIn("image", body)
+        self.assertIn("平台为 qq", body)
+        self.assertNotIn("private-route", body)
+        self.assertNotIn("provider-default", body)
+        self.assertNotIn("tts_route", body)
+        self.assertTrue(first[-1].content[-1]._no_save)
+
+        runner.provider = NS(get_model=lambda: "fallback-model", provider_config={"modalities": ["audio"]})
+        fallback = await send({})
+        self.assertIn("fallback-model", fallback[-1].content[-1].text)
+        self.assertIn("audio", fallback[-1].content[-1].text)
+        self.assertNotIn("selected-model", fallback[-1].content[-1].text)
+        self.assertEqual(dump_messages(messages, include_temporary=True), before)
+        self.assertEqual(dump_messages(fallback), dump_messages(messages))
+
+    def test_model_perception_switches_are_independent_on_legacy_runner(self):
+        event = _FakeEvent()
+        prepared = {"channel": "group", "context": NS(scope=NS(platform="qq"))}
+        event.set_extra(CORE_REPLY_CONTEXT_EXTRA, {"prepared": prepared})
+        messages = [{"role": "user", "content": "你能看图片吗？"}]
+        runner = _FakeRunner429(event, NS(model=None), messages)
+        runner.provider = NS(provider_config={"model_config": {"model": "nested-model"},
+                                              "modalities": ["text", "image"]})
+        self.assertTrue(install_core_reply_wire_projection(event, runner.run_context))
+        self.addCleanup(restore_core_reply_wire_projection, event, runner.run_context)
+        for platform, route, modalities in (
+            (False, False, False), (True, False, False), (False, True, False), (False, False, True),
+            (True, True, False), (True, False, True), (False, True, True), (True, True, True),
+        ):
+            with self.subTest(platform=platform, route=route, modalities=modalities):
+                prepared["perception_options"] = (platform, route, modalities)
+                wire = runner._sanitize_contexts_for_provider(messages)
+                self.assertEqual("nested-model" in wire[0]["content"], route)
+                self.assertEqual("image" in wire[0]["content"], modalities)
+                self.assertEqual("平台为 qq" in wire[0]["content"], platform)
+                self.assertEqual(messages[0]["content"], "你能看图片吗？")
+        prepared["perception_options"] = (False, False, False)
+        runner.provider = NS(provider_config={"id": "private-provider"})
+        self.assertEqual(runner._sanitize_contexts_for_provider(messages), messages)
+
     async def test_projection_forwards_native_runner_options(self):
         messages = [Message(role="user", content="本轮")]
         request = NS(func_tool=ToolSet(tools=[]))

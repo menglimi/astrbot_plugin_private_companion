@@ -226,3 +226,81 @@ body.room-editing .product-scope{display:none}
 @media(prefers-reduced-motion:reduce){
   .furniture-brief-tile{transition:none}
 }
+
+/* 拓展详情共用小屋的入口样式，按面板实际宽度换行。 */
+.extension-overview {
+  grid-column: 1 / -1;
+  display: grid;
+  gap: var(--sp-4);
+  min-width: 0;
+  container: extension-overview / inline-size;
+}
+.extension-shortcuts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr));
+  gap: var(--sp-3);
+}
+.extension-shortcuts .furniture-brief-tile {
+  min-height: 68px;
+  background: var(--t-surface-raised);
+}
+.extension-shortcuts .furniture-brief-tile:hover { background: var(--t-accent-quiet); }
+.extension-shortcuts .furniture-brief-tile-copy strong { font-size: var(--fs-body); }
+.extension-shortcuts svg, .extension-facts svg { width: 17px; height: 17px; }
+.extension-controls {
+  display: grid;
+  gap: var(--sp-2);
+  min-width: 0;
+  padding: var(--sp-3) var(--sp-4);
+  border: 1px solid var(--t-line);
+  border-radius: var(--r-sm);
+  background: var(--t-surface-raised);
+}
+.extension-toolbar, .extension-commands, .native-extension-device-links {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2);
+}
+.extension-toolbar { justify-content: space-between; }
+.extension-state { display: grid; gap: var(--sp-1); }
+.extension-controls .extension-toolbar h3 { margin: 0; font-size: var(--fs-body); }
+.extension-commands .button { min-height: 36px; padding-inline: var(--sp-3); }
+.extension-controls p { margin: 0; font-size: var(--fs-tiny); overflow-wrap: anywhere; }
+.extension-notice { color: var(--t-text-strong); }
+.extension-facts { min-width: 0; border-top: 1px solid var(--t-line); }
+.extension-facts summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 40px;
+  color: var(--t-text-soft);
+  font-size: var(--fs-tiny);
+  cursor: pointer;
+}
+.extension-facts summary::-webkit-details-marker { display: none; }
+.extension-facts[open] summary svg { transform: rotate(180deg); }
+.extension-facts .definition-list {
+  display: grid;
+  gap: var(--sp-3);
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 310px), 1fr));
+  margin: var(--sp-1) 0;
+  font-size: var(--fs-tiny);
+}
+.extension-facts dt { color: var(--t-text-soft); }
+.extension-facts dd { margin: var(--sp-1) 0 0; overflow-wrap: anywhere; }
+.extension-works { grid-column: 1 / -1; }
+.dialog-body .extension-works { margin-top: var(--sp-4); }
+.native-extension-device-links { margin-bottom: var(--sp-3); }
+.native-extension-settings { scroll-margin-top: var(--sp-4); }
+@container extension-overview (max-width: 840px) {
+  .extension-shortcuts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@container extension-overview (max-width: 465px) {
+  .extension-shortcuts { grid-template-columns: minmax(0, 1fr); gap: var(--sp-2); }
+  .extension-shortcuts .furniture-brief-tile { min-height: 52px; padding: var(--sp-2) var(--sp-3); }
+  .extension-controls { padding: var(--sp-3); }
+}
+@media (max-width: 680px) {
+  .native-extension-settings { scroll-margin-top: calc(var(--shell-sticky-top, 58px) + 68px); }
+}

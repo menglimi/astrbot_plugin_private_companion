@@ -836,6 +836,28 @@ def _local_router(local_model_path=""):
         return cached
 
 
+def _load_router_agent(router, lock, local_model_path):
+    """Called with the per-model lock held, both at startup and after a model switch."""
+    loader = getattr(router, "load", None)
+    try:
+        return router, loader(DEFAULT_MODEL) if callable(loader) else None
+    except ImportError as error:
+        # AstrBot may put another plugin's huggingface_hub ahead of the bundled
+        # transformers installation. Leave the shared interpreter untouched.
+        if sys.flags.isolated or (error.name or "").split(".")[0] != "huggingface_hub":
+            raise
+        from .laya_worker import IsolatedLayaRouter
+
+        source = _source_key(local_model_path)
+        with _LOCAL_ROUTER_LOCK:
+            if _LOCAL_ROUTERS.get(source) != (router, lock):
+                raise
+            router = IsolatedLayaRouter(local_model_path)
+            _LOCAL_ROUTERS[source] = (router, lock)
+        logger.info("[CompanionV2] Laya 检测到 huggingface_hub 依赖冲突，切换到独立本地推理进程")
+        return router, router.load(DEFAULT_MODEL)
+
+
 def _local_predict(state: str, questions: dict, *, local_model_path="", raw_state: bool = False):
     router_started = perf_counter()
     router, lock = _local_router(local_model_path)
@@ -844,9 +866,8 @@ def _local_predict(state: str, questions: dict, *, local_model_path="", raw_stat
     try:
         with lock:
             lock_wait_ms = round((perf_counter() - lock_started) * 1000)
-            loader = getattr(router, "load", None)
             model_load_started = perf_counter()
-            agent = loader(DEFAULT_MODEL) if callable(loader) else None
+            router, agent = _load_router_agent(router, lock, local_model_path)
             model_load_ms = round((perf_counter() - model_load_started) * 1000)
             if not str(getattr(agent, "device", "")).lower().startswith("cuda"):
                 raise LayaClientError("laya_gpu_unavailable", "Laya 模型没有加载到 CUDA 设备，已跳过本地推理")
@@ -939,7 +960,7 @@ def _load_local_model(local_model_path=""):
     _require_cuda()
     router, lock = _local_router(local_model_path)
     with lock:
-        agent = router.load(DEFAULT_MODEL)
+        router, agent = _load_router_agent(router, lock, local_model_path)
         device = str(getattr(agent, "device", "unknown"))
         if not device.lower().startswith("cuda"):
             raise LayaClientError("laya_gpu_unavailable", "Laya 模型没有加载到 CUDA 设备，已跳过本地预热")
@@ -990,12 +1011,7 @@ def start_laya_warmup(store):
             return None
         local_model_path = values["local_model_path"]
         source = _source_key(local_model_path)
-        if not _cuda_available():
-            logger.info("[CompanionV2] Laya 本地预热跳过 reason=cuda_unavailable")
-            return None
-        if not local_model_path.strip() and cached_multilingual_model() is None:
-            return None
-        if local_runtime_status(local_model_path=local_model_path)["local_runtime_state"] == "ready":
+        if source in _LOCAL_READY and source in _LOCAL_ROUTERS:
             return None
         loop = asyncio.get_running_loop()
     except Exception as error:
@@ -1006,8 +1022,13 @@ def start_laya_warmup(store):
         return task
 
     async def warmup():
-        logger.info("[CompanionV2] Laya 本地模型预热开始 model=%s source=%s", DEFAULT_MODEL, source)
         try:
+            if not await asyncio.to_thread(_cuda_available_cached):
+                logger.info("[CompanionV2] Laya 本地预热跳过 reason=cuda_unavailable")
+                return
+            if not local_model_path.strip() and await asyncio.to_thread(cached_multilingual_model) is None:
+                return
+            logger.info("[CompanionV2] Laya 本地模型预热开始 model=%s custom=%s", DEFAULT_MODEL, bool(local_model_path))
             initialization_started = perf_counter()
             device = await _run_local_load(local_model_path)
             initialization_ms = round((perf_counter() - initialization_started) * 1000)
@@ -1030,7 +1051,10 @@ def start_laya_warmup(store):
         except asyncio.CancelledError:
             raise
         except Exception as error:
-            logger.warning("[CompanionV2] Laya 本地模型预热失败 code=%s", getattr(error, "code", type(error).__name__))
+            cause = error.__cause__ or error
+            logger.warning("[CompanionV2] Laya 本地模型预热失败 code=%s cause=%s module=%s",
+                           getattr(error, "code", type(error).__name__), type(cause).__name__,
+                           getattr(cause, "name", None) or "-")
         else:
             logger.info("[CompanionV2] Laya 本地模型就绪 model=%s device=%s initialization_ms=%s inference_warmup_ms=%s",
                         DEFAULT_MODEL, device, initialization_ms, inference_warmup_ms)
@@ -1841,11 +1865,12 @@ class LayaDecisionClient:
         raw_result = None
         local_runtime = None
         if self.mode == "local":
-            await asyncio.to_thread(_require_cuda)
             source = _source_key(self.local_model_path)
             warmup = _LOCAL_WARMUP_TASKS.get(source)
             if warmup is not None and not warmup.done():
                 raise LayaClientError("laya_initializing", "Laya 本地模型正在预热，本轮继续普通回复流程")
+            if source not in _LOCAL_READY:
+                await asyncio.to_thread(_require_cuda)
             try:
                 self.last_trace["request"]["sent"] = True
                 options = {"local_model_path": self.local_model_path} if self.local_model_path.strip() else {}

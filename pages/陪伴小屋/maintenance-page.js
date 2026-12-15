@@ -4449,6 +4449,7 @@ window.CompanionMaintenancePage = (() => {
         context_build: "素材准备",
         request_authorization: "请求授权",
         prompt_injection: "提示词注入",
+        parallel_prefetch: "并行预取",
         tool_injection: "工具注入",
         passive_cadence: "对话节奏检测",
         group_turn_notes: "群聊轮次语境",

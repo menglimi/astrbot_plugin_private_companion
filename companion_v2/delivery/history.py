@@ -206,11 +206,21 @@ class BackgroundHistory:
         bounds = (context.key, stamp(at), reset["background_sequence"] if reset is not None else 0,
                   stamp(since) if since is not None else "")
         rounds = self.runtime.read_all("""SELECT owner, json_extract(request_json, '$.logical_key') AS logical_key,
-                MAX(delivered_at) AS latest_at
+                json_extract(request_json, '$.source_ref') AS source_ref, MAX(delivered_at) AS latest_at
             FROM background_deliveries
             WHERE origin_key = ? AND state = 'delivered' AND delivered_at <= ? AND rowid > ? AND delivered_at >= ?
             GROUP BY owner, logical_key ORDER BY latest_at DESC, owner, logical_key LIMIT ?""",
             (*bounds, scan_limit))
+        # A mutable source can outlive several delivered versions. Filter only new
+        # snapshots; reading a sealed reference must still check its exact version.
+        for owner in self.delivery.owners.values():
+            if owner.history_keys is None:
+                continue
+            sources = {row["source_ref"] for row in rounds if row["owner"] == owner.name}
+            if sources:
+                current = owner.history_keys(sources)
+                rounds = [row for row in rounds
+                          if row["owner"] != owner.name or row["logical_key"] in current]
         if not rounds:
             return snapshot
         clauses = " OR ".join("(owner = ? AND json_extract(request_json, '$.logical_key') = ?)"

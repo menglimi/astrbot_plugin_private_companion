@@ -71,15 +71,12 @@ def image_configuration_fingerprint(native_tool_port):
 
 KEYWORDS = ("模型", "视觉", "生图", "画图", "语音", "tts", "provider")
 INSTRUCTION = (
-    "这是当前角色窗口实际生效的模型摘要，只列名称，不含密钥、额度或费用。"
-    "被问到「你在用什么模型」时按摘要中的 provider 和 model 回答；摘要里有 model 就不要回答看不到。"
-    "摘要只有 provider 而没有 model 时，只说明已公开的 provider，并明确具体型号未提供，"
-    "不要把 provider 名当成模型名。"
-    "某一项标成 unavailable 时，照实说明那一项读不到、并指到「模型与连接」页，"
-    "不要拿别的项顶替，也不要猜模型名。")
+    "这里列出窗口的模型配置。询问当前对话型号时以【本轮接入】为准，摘要中的对话项仅作默认配置参考。"
+    "按所问用途回答 model。只有 provider 时说明具体型号未提供，unavailable 表示该项未读到。")
 
 VISION_KIND = "conversation.context_image_caption"
 VISION_KINDS = ("screen.interpretation", VISION_KIND, "conversation.image_review")
+SUMMARY_KINDS = frozenset(("conversation.reply", *VISION_KINDS, "vision.review", "image.generate"))
 
 
 def _label(meta) -> str:
@@ -287,6 +284,8 @@ def _route_snapshot_from_router(application, context):
     observed_at = _now(application)
     tasks = []
     for profile in profiles.values() if hasattr(profiles, "values") else profiles:
+        if getattr(profile, "kind", None) not in SUMMARY_KINDS:
+            continue
         snapshot = None
         if (configuration is not None and callable(getattr(configuration, "read", None)
                 ) and actor is not None and target is not None and observed_at is not None):
@@ -457,5 +456,6 @@ def model_route_keyword_material(application, host_context, native_tool_port=Non
         except Exception:
             return False
 
+    # KeywordMaterials caches by owner, but each window and turn can use different routes.
     return KeywordMaterialSpec(owner="model.route", title="当前模型", instruction=INSTRUCTION,
-        keywords=KEYWORDS, prepare=prepare, available=available, ttl_seconds=600)
+        keywords=KEYWORDS, prepare=prepare, available=available, ttl_seconds=0)

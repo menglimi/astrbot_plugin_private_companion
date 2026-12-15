@@ -3,7 +3,7 @@
 window.CompanionScreenObservation = (() => {
   const product = window.CompanionProduct;
   const escape = value => String(value ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-  const states = {succeeded:"识屏完成", failed:"识屏失败", uncertain:"识屏结果未确认", cancelled:"识屏已取消",
+  const states = {created:"等待识屏", retry_scheduled:"等待识屏", succeeded:"识屏完成", failed:"识屏失败", uncertain:"识屏结果未确认", cancelled:"识屏已取消",
     expired:"识屏已超时", dead_letter:"识屏未完成", held:"等待识屏", running:"正在识屏", ready:"等待识屏", not_started:"尚未完成识屏"};
   /* 屏幕域文案与同页「屏幕读取权限」卡保持同一口径。未装配、角色未启用、
      能力暂停都会让读取失败或返回空记录，之前它们全落进「请核对当前私聊授权」
@@ -18,6 +18,7 @@ window.CompanionScreenObservation = (() => {
     screen_observation_changed:"已取得更新的画面，请重新读取。",
     screen_original_unavailable:"保存的原件当前不可用。", screen_private_required:"请选择已绑定的私聊窗口。",
     screen_capture_not_found:"还没有保存过主动识屏记录。",
+    screen_interpretation_disabled:"当前私聊尚无主动识屏任务。「解读屏幕画面」已关闭。",
     capability_not_installed:"当前尚未装配屏幕陪伴。",
     capability_not_admissible:"屏幕陪伴能力已暂停或移除，需要先恢复能力。",
     capability_not_active:"屏幕陪伴能力已暂停或移除，需要先恢复能力。",
@@ -31,6 +32,12 @@ window.CompanionScreenObservation = (() => {
       || `暂时无法查看保存记录${code ? `（${code}）` : ""}，请重新读取。`;
   }
   function time(value) { const date = new Date(value); return Number.isNaN(date.getTime()) ? "时间未记录" : date.toLocaleString("zh-CN", {hour12:false}); }
+  function emptyMessage() {
+    if (busy) return "正在读取保存记录…";
+    const attempt = record?.latest_attempt;
+    if (attempt) return `最近尝试 · ${time(attempt.created_at)} · ${states[attempt.state] || "状态未确认"}，暂无原件。`;
+    return attempt === null ? "当前私聊尚无主动识屏任务。" : "尚无已保存的主动识屏原件。";
+  }
   function render() {
     if (!node?.isConnected) return;
     const item = record?.observation, analysis = item?.analysis;
@@ -48,7 +55,9 @@ window.CompanionScreenObservation = (() => {
         <button type="button" class="button small" data-screen-review="original" ${busy ? "disabled" : ""}>${original ? "收起" : "查看"}${label}原件</button>
         ${original ? video ? `<video class="screen-observation-media" controls preload="metadata" src="${escape(original)}"></video>`
           : `<img class="screen-observation-media" src="${escape(original)}" alt="最近一次主动识屏截图原件">` : ""}`
-        : !notice ? `<p>${busy ? "正在读取保存记录…" : "尚无已保存的主动识屏原件。"}</p>` : ""}
+        : !notice ? `<p>${escape(emptyMessage())}</p>` : ""}
+      ${!item && !busy && (!notice || noticeCode === "screen_interpretation_disabled")
+        ? '<button type="button" class="button small" data-perception-focus="config-screen:perception-detail-screen">查看识屏设置</button>' : ""}
     </section>`;
   }
   async function load(showOriginal = false) {

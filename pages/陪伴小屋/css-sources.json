@@ -31,6 +31,7 @@
   "quota-workbench.css",
   "product-page.css",
   "native-extension-panel.css",
+  "extension-page.css",
   "semantic-page.css",
   "perception-subpages.css",
   "understanding-page.css",
@@ -62,5 +63,6 @@
   "context-editor-panel.css",
   "config-tiers-preset-diff.css",
   "experience-presets.css",
+  "phone-usage.css",
   "room-animation.css"
 ]

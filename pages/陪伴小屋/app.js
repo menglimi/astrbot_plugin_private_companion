@@ -109,6 +109,7 @@ let configEditorMounts=[];
 let identityDialogMount=null;
 let allFeatureDialogMount=null;
 let roleProfileConfigMount=null;
+let activeExtensionPage=null;
 let toastTimer, arrangementDraft=null, dialogReturnFocus=null, dialogReturnFurniture='', lastDetail='', voxelController=null;
 let draftConfirmation=null;
 const configuredRoleName=()=>escapeHTML(configSnapshot.identity?.botName||'当前角色');
@@ -1006,10 +1007,11 @@ function openFurniture(id,triggerEl=null){
  * 函数会静默返回。散落在深链接、搜索、家具卡片上的八处调用会全部失效，
  * 而且没有任何报错——点「能力目录」什么也不会发生。
  */
-function goHomeSection(section){
+async function goHomeSection(section){
   const view={overview:null,observation:'observation',furniture:'directory'}[section];
   if(section!=='overview'&&!view)return;
-  navigate('life',view||'home');
+  const allowed=await navigate('life',view||'home');
+  if(!allowed)return;
   const body=$('.shell-panel-body');
   body?.scrollIntoView({behavior:state.reduceMotion||matchMedia('(prefers-reduced-motion: reduce)').matches?'instant':'smooth',block:'start'});
 }
@@ -1387,8 +1389,9 @@ function armHomeAgendaClock(){
  * 文案（「群聊中判断何时回应、如何参与并守住边界。」之类）全是死数据，
  * 于是每个配置页的标题栏只剩一个名词——「决策」「表达」「理解」，
  * 看不出这页到底在管什么。现在补上。 */
-function panelHead(title,subtitle,icon,extra='',titleActions=''){
-  const copy=`<div class="shell-panel-copy"><h2>${title}</h2>${subtitle?`<p>${subtitle}</p>`:''}</div>`;
+function panelHead(title,subtitle,icon,extra='',titleActions='',headingClass=''){
+  const headingClasses=headingClass?` class="${escapeHTML(headingClass)}"`:'';
+  const copy=`<div class="shell-panel-copy"><h2${headingClasses}>${title}</h2>${subtitle?`<p>${subtitle}</p>`:''}</div>`;
   const actions=`${titleActions}${extra}`;
   return `<header class="shell-panel-head">${I(icon)}${copy}${actions?`<div class="shell-panel-actions">${actions}</div>`:''}</header>`;
 }
@@ -1568,6 +1571,103 @@ function renderRadioFurnitureBrief(entry,actions){
     <div class="furniture-brief-actions">${actions.join('')}</div>
   </div>`;
 }
+function renderScreenFurnitureBrief(entry){
+  const accessLink=extensionLinks.screen[0];
+  return `<div class="extension-overview screen-furniture-overview">
+    <div class="furniture-brief furniture-brief-structured">
+      <div class="furniture-brief-card">
+        <div class="furniture-brief-lead">
+          <span class="furniture-brief-symbol" aria-hidden="true">${I(entry.icon)}</span>
+          <div class="furniture-brief-copy">
+            <h3>屏幕观察设置</h3>
+            <p>开关集中在此页，设备授权与最近观察记录保留入口。</p>
+          </div>
+        </div>
+        <nav class="extension-shortcuts" aria-label="屏幕设备管理">
+          ${extensionShortcut(accessLink)}
+        </nav>
+      </div>
+    </div>
+    <section aria-label="屏幕读取与桌面感知">
+      ${configEditors('voxelScreenConfigWorkspace',['screen'],'屏幕解读、桌面在场、入站看屏与日记素材')}
+    </section>
+    <section aria-label="屏幕主动观察">
+      ${configEditors('voxelScreenContactWorkspace',['proactive.contact'],'屏幕观察')}
+    </section>
+    <div class="furniture-brief-actions">
+      <button type="button" data-detail="arrange">在房间里移动它 ${I('arrow-right')}</button>
+    </div>
+  </div>`;
+}
+function renderImageFurnitureBrief(entry){
+  return `<div class="extension-overview image-furniture-overview">
+    <div class="furniture-brief furniture-brief-structured">
+      <div class="furniture-brief-card">
+        <div class="furniture-brief-lead">
+          <span class="furniture-brief-symbol" aria-hidden="true">${I(entry.icon)}</span>
+          <div class="furniture-brief-copy">
+            <h3>画面工作室</h3>
+            <p>生图、审核、模型路线、图库与参考素材从这里进入。</p>
+          </div>
+        </div>
+      </div>
+    </div>
+    <nav class="extension-shortcuts" aria-label="生图工作区">
+      ${extensionLinks.image.map(extensionShortcut).join('')}
+    </nav>
+    <div class="furniture-brief-actions">
+      <button type="button" data-detail="${entry.detail}">${I('settings-2')}<span>拓展状态与装配</span>${I('arrow-up-right')}</button>
+      <button type="button" data-detail="arrange">在房间里移动它 ${I('arrow-right')}</button>
+    </div>
+  </div>`;
+}
+function renderRealityFurnitureBrief(entry){
+  const accessLink=extensionLinks.reality[0];
+  return `<div class="extension-overview reality-furniture-overview">
+    <div class="furniture-brief furniture-brief-structured">
+      <div class="furniture-brief-card">
+        <div class="furniture-brief-lead">
+          <span class="furniture-brief-symbol" aria-hidden="true">${I(entry.icon)}</span>
+          <div class="furniture-brief-copy">
+            <h3>现实设备</h3>
+            <p>设备设置与授权入口放在同一处，连接范围可直接核对。</p>
+          </div>
+        </div>
+      </div>
+    </div>
+    <nav class="extension-shortcuts" aria-label="现实设备台设置">
+      <button type="button" class="furniture-brief-tile" data-detail="${entry.detail}">
+        <span class="furniture-brief-tile-icon" aria-hidden="true">${I('settings-2')}</span>
+        <span class="furniture-brief-tile-copy"><strong>设备功能与连接设置</strong><small>设备开关、连接状态与运行设置</small></span>
+        <span class="furniture-brief-tile-arrow" aria-hidden="true">${I('chevron-right')}</span>
+      </button>
+      ${extensionShortcut(accessLink)}
+    </nav>
+    <div class="furniture-brief-actions">
+      <button type="button" data-detail="arrange">在房间里移动它 ${I('arrow-right')}</button>
+    </div>
+  </div>`;
+}
+/* 家具的快捷按钮沿用拓展详情的第一项。 */
+const extensionLinks={
+  image:[
+    {icon:'image',label:'生图与审核',attrs:'data-manage="output" data-output-target="visual"'},
+    {icon:'route',label:'模型路线',attrs:'data-manage="output" data-output-target="capabilities"'},
+    {icon:'images',label:'产出图库',attrs:'data-manage="output" data-output-target="gallery"'},
+    {icon:'shirt',label:'参考素材与衣柜',attrs:'data-manage="output" data-output-target="materials"'},
+  ],
+  screen:[
+    {icon:'shield-check',label:'屏幕授权与最近观察',attrs:'data-manage="perception" data-perception-tab-target="config-screen:perception-detail-device-access"'},
+    {icon:'monitor-dot',label:'屏幕解读与观察契机',attrs:'data-manage="perception" data-perception-tab-target="config-screen:perception-detail-screen"'},
+  ],
+  content:[
+    {icon:'book-open',label:'创作与作品',attrs:'data-manage="output" data-output-target="creation"'},
+    {icon:'messages-square',label:'QQ 空间',attrs:'data-manage="action" data-page-anchor="action-qzone"'},
+  ],
+  reality:[
+    {icon:'shield-check',label:'手机与摄像头授权',attrs:'data-manage="perception" data-perception-tab-target="config-screen:perception-detail-reality-access"'},
+  ],
+};
 function renderFurniturePanel(id){
   if(id==='wardrobe')return renderWardrobeFurniturePanel();
   const entry=directory.find(item=>item.station===id);
@@ -1575,6 +1675,9 @@ function renderFurniturePanel(id){
   const [statusLabel,statusTone]=furniturePanelStatus(id,entry);
   const head=panelHead(entry.name,entry.text,entry.icon,
     furnitureStatusChip(id,statusLabel,statusTone)+button('回到小屋','data-shell-home'));
+  if(entry.cap==='screen')return head+`<div class="shell-panel-body">${renderScreenFurnitureBrief(entry)}</div>`;
+  if(entry.cap==='image')return head+`<div class="shell-panel-body">${renderImageFurnitureBrief(entry)}</div>`;
+  if(entry.cap==='reality')return head+`<div class="shell-panel-body">${renderRealityFurnitureBrief(entry)}</div>`;
   if(id==='calendar')return head+`<div class="shell-panel-body">${renderRoleState('','planning')}</div>`;
   if(id==='garden')return head+`<div class="shell-panel-body">${product.growthMarkup()}</div>`;
   const ws=FURNITURE_WORKSPACES[id]?product.workspace(...FURNITURE_WORKSPACES[id]):'';
@@ -1582,16 +1685,34 @@ function renderFurniturePanel(id){
   const actions=[];
   if(entry.tab)actions.push(`<button type="button" data-life="${entry.tab}">打开${entry.name} ${I('arrow-up-right')}</button>`);
   else if(entry.detail)actions.push(`<button type="button" class="primary" data-detail="${entry.detail}">打开${entry.name} ${I('arrow-up-right')}</button>`);
-  if(entry.cap&&['screen','reality','image','together','live','content'].includes(entry.cap)){
-    const section=({content:'output',image:'output',screen:'perception',reality:'perception'})[entry.cap]||'action';
-    const targetAttr=entry.cap==='content'?' data-output-target="creation"':'';
-    actions.push(`<button type="button" data-go="manage" data-manage="${section}"${targetAttr}>相关配置 ${I('arrow-up-right')}</button>`);
-  }
+  const shortcut=extensionLinks[entry.cap]?.[0];
+  if(shortcut)actions.push(`<button type="button" data-go="manage" ${shortcut.attrs}>${shortcut.label} ${I('arrow-up-right')}</button>`);
   actions.push(`<button type="button" data-detail="arrange">在房间里移动它 ${I('arrow-right')}</button>`);
   const body=id==='shelf'?renderShelfFurnitureBrief(entry,actions)
     :id==='radio'?renderRadioFurnitureBrief(entry,actions)
       :`<div class="furniture-brief"><div class="furniture-brief-actions">${actions.join('')}</div></div>`;
   return head+`<div class="shell-panel-body">${body}</div>`;
+}
+
+function extensionPageStatus(page){
+  try{
+    return page.status?.()||['可配置',''];
+  }catch{
+    return ['状态待检查','amber'];
+  }
+}
+function renderExtensionPage(page=activeExtensionPage){
+  if(!page)return renderHomePanel();
+  const [label,tone]=extensionPageStatus(page);
+  const statusIcon=tone==='amber'?'circle-alert':tone==='gray'?'circle-minus':'circle-check';
+  const status=`<span class="extension-page-status${tone?` is-${escapeHTML(tone)}`:''}" role="status">${I(statusIcon)}<span>${escapeHTML(label)}</span></span>`;
+  const body=typeof page.render==='function'?page.render():page.body||'';
+  const className=page.native?' has-native-extension':'';
+  return panelHead(escapeHTML(page.title),escapeHTML(page.description??'查看运行状态、连接与可用设置。'),page.icon||'puzzle',
+    lifeTab==='directory'&&route==='life'
+      ?button('返回家具与能力','data-home-section="furniture"')
+      :button('回到小屋','data-shell-home'),status,'extension-page-title')
+    +`<main class="shell-panel-body extension-page extension-page-body${className}" data-extension-page="${escapeHTML(page.key)}" aria-label="${escapeHTML(page.title)}"><div class="extension-page-content${className}">${body}</div></main>`;
 }
 
 /* 默认面板（没选家具也没选分区）：小屋总览。
@@ -1630,7 +1751,7 @@ function renderSectionPanel(id){
     +`<div class="shell-panel-body">${renderer()}</div>`;
 }
 
-/* 整页视图：家具目录、生活观察、日程、日记。
+/* 整页视图：家具目录、生活观察、日程、日记与拓展工作台。
    它们不属于任何一件家具、也不属于某一项配置分区，是「从小屋入口点进来的
    整页内容」。旧结构里这些内容挂在 life 路由的 renderHome() 里，
    外壳重排后 renderHome 不再被任何路由调用——内容搬到这里，
@@ -1665,6 +1786,7 @@ function renderViewPanel(name){
       button('回到小屋','data-shell-home'))
       +`<div class="shell-panel-body">${renderLifeWorkspace()}<div class="life-routine-config">${configEditors('lifeConfigWorkspace',['life'],'生活例程')}${configEditors('libraryConfigWorkspace',['library'],'阅读资料与偏好')}</div></div>`;
   }
+  if(name==='extension')return renderExtensionPage();
   return renderHomePanel();
 }
 
@@ -1849,6 +1971,16 @@ function unmountNonPerceptionPanelWorkspaces(){
   window.CompanionAppearancePage?.unmount?.();
   unmountSetupGuide();
 }
+function mountInlineExtensionPanel(host){
+  const panel=host?.querySelector?.('[data-extension-page] [data-native-extension-host]');
+  if(panel)return window.CompanionNativeExtensionPanel?.mount(panel,{extensionId:panel.dataset.nativeExtensionHost});
+}
+function unmountInlineExtensionPanels(host){
+  if(!host?.querySelectorAll)return;
+  for(const nativeHost of host.querySelectorAll('[data-extension-page] [data-native-extension-host]')){
+    window.CompanionNativeExtensionPanel?.unmount(nativeHost);
+  }
+}
 function isHiddenPerceptionHost(node){
   if(!node)return false;
   const workspace=document.getElementById('perceptionConfigWorkspace');
@@ -1893,6 +2025,7 @@ function paintPanel(){
       unmountConfigEditors();
       destroyQzoneAlbumAutoLoader();
       unmountNonPerceptionPanelWorkspaces();
+      unmountInlineExtensionPanels(host);
       host.textContent='';
       host.appendChild(parked.fragment);
       host.hidden=false;
@@ -1918,6 +2051,7 @@ function paintPanel(){
     product.unmountWorkspace?.();
     unmountConfigEditors();
     destroyQzoneAlbumAutoLoader();
+    unmountInlineExtensionPanels(host);
     host.innerHTML=furniture?renderFurniturePanel(furniture)
       :section?renderSectionPanel(section)
       :view?renderViewPanel(view)
@@ -2203,6 +2337,7 @@ function mountPanelWorkspaces(){
         scopeKey:semanticScope.key})
       :window.CompanionSemanticPage?.unmount());
   guarded('内置能力面板',()=>window.CompanionNativeExtensionPanel?.prune());
+  guarded('拓展设置工作台',()=>mountInlineExtensionPanel($('#shellPanel')));
   if($('#perceptionOverviewWorkspace'))guarded('感知上下文',()=>window.CompanionPerceptionOverviewPage?.mount($('#perceptionOverviewWorkspace')));
   else if(!cachedPerceptionPanel)guarded('感知上下文卸载',()=>window.CompanionPerceptionOverviewPage?.unmount?.());
   mountPerceptionSubpanels();
@@ -2424,6 +2559,7 @@ function renderHomeEnvironment(){
     return;
   }
   const current=product.role();
+  const connection=product.connection();
   window.CompanionHomeEnvironment.render(host,{
     state:product.data.state,life:product.data.life,scopeKey:product.scopeKey(),
     autoScene:state.sceneMode==='auto',currentScene:state.scene,
@@ -2431,7 +2567,7 @@ function renderHomeEnvironment(){
       if(arrangementDraft)return false;
       state.scene=scene;syncEnvironment(state);return true;
     },
-    loading:product.connection().state==='checking',
+    loading:connection.state==='checking'||product.summaryPending(),
     requestWeather:(force=false)=>current?.state_api
       ?product.request('GET',product.relative(current.state_api)+'/weather',force?{refresh:'1'}:undefined)
       :Promise.resolve({state:'unavailable'}),
@@ -3296,7 +3432,8 @@ function activatePerceptionTab(destination,{focus=false,scroll=false,modelTab=''
   if(scroll){
     const reduced=state.reduceMotion||window.matchMedia('(prefers-reduced-motion: reduce)').matches
       ||['low','off'].includes(document.documentElement.dataset.motion);
-    (workspace||anchor).scrollIntoView({behavior:reduced?'instant':'smooth',block:'start'});
+    const scrollTarget=id==='config-screen'&&subpanelId&&!single?anchor:workspace||anchor;
+    scrollTarget.scrollIntoView({behavior:reduced?'instant':'smooth',block:'start'});
   }
   icons();
   window.CompanionPageMotion?.reveal(page,{enabled:entering});
@@ -5584,12 +5721,13 @@ function renderModelsPage(){return `<div class="models-management-page"><section
 /* 治理与维护 = 账号与会话运行状态 + 备份与还原。风控与用量那两块本来就没有可写端点，
    旧版各放一张 boundaryCard 解释「为什么没有开关」；按「接不上就删」直接去掉。 */
 function renderPhoneUsage(){
-  const guide=typeof product.role()?.config_api==='string'?'':pageNeedsTarget('手机使用');
-  return `<div class="phone-usage-page">${guide||
-    `<section id="phoneSetupWorkspace" class="phone-setup" aria-labelledby="phoneSetupTitle"></section>
-    <details class="phone-advanced"><summary><span class="phone-advanced-summary-main">${I('sliders-horizontal')}<span class="phone-advanced-summary-copy"><strong>高级设置</strong><small>设备路径、中文输入方式、步数上限与操作授权</small></span></span><span class="phone-advanced-summary-meta"><span class="mobile-config-count">3 组 · 9 项</span></span></summary>
+  if(typeof product.role()?.config_api!=='string')return pageNeedsTarget('手机使用')||
+    `<div class="page-guide">${I('info')}<p>当前角色的手机使用工作区不可用。</p></div>`;
+  return window.CompanionPhoneUsage.markup(`
+    <section id="phoneSetupWorkspace" class="phone-setup" aria-labelledby="phoneSetupTitle"></section>
+    <details class="phone-advanced"><summary><span class="phone-advanced-summary-main">${I('sliders-horizontal')}<span class="phone-advanced-summary-copy"><strong>高级设置</strong><small>日程使用、设备路径与操作授权</small></span></span></summary>
       <section id="phoneAdbWorkspace" aria-label="手机使用设置">${consoleLoading('正在读取手机使用设置…')}</section>
-    </details>`}</div>`;
+    </details>`);
 }
 function renderMobileConnection(){
   return `<div class="mobile-connection-page">
@@ -5927,6 +6065,14 @@ function renderConfigEditors(){
   if($('#busyGateWorkspace'))configEditorMounts.push(mountConfigEditor('busyGateWorkspace',['busy_gate']));
   if($('#recallConfigWorkspace')&&!isHiddenPerceptionHost($('#recallConfigWorkspace'))){mountedPerceptionHosts.add($('#recallConfigWorkspace'));configEditorMounts.push(mountConfigEditor('recallConfigWorkspace',['recall']));}
   if($('#screenConfigWorkspace')&&!isHiddenPerceptionHost($('#screenConfigWorkspace'))){mountedPerceptionHosts.add($('#screenConfigWorkspace'));configEditorMounts.push(mountConfigEditor('screenConfigWorkspace',['screen']));}
+  if($('#voxelScreenConfigWorkspace'))configEditorMounts.push(mountConfigEditor('voxelScreenConfigWorkspace',['screen']));
+  if($('#voxelScreenContactWorkspace'))configEditorMounts.push(mountConfigEditor('voxelScreenContactWorkspace',['proactive.contact'],{
+    'proactive.contact':{
+      sectionIds:['master','screen'],
+      title:'屏幕主动观察',
+      note:'需同时开启“允许主动联系”和“后台自动联系”。这两项是全局总开关，也影响其他主动联系来源。',
+    },
+  }));
   if($('#webUnderstandingWorkspace'))configEditorMounts.push(mountConfigEditor('webUnderstandingWorkspace',['web_understanding']));
   if($('#perceptionDatesWorkspace')&&!isHiddenPerceptionHost($('#perceptionDatesWorkspace'))){mountedPerceptionHosts.add($('#perceptionDatesWorkspace'));configEditorMounts.push(mountConfigEditor('perceptionDatesWorkspace',['proactive.contact'],{
     'proactive.contact':{sectionIds:['meal','date'],title:'重要日子与饭点',note:'日期和饭点只提供联系素材，是否主动联系仍受主动联系总开关与免打扰规则约束。'}
@@ -6031,10 +6177,20 @@ function renderConfigEditors(){
     group_participation:{sectionIds:['denoise'],title:'群聊表达去噪',note:'只影响群聊回复的表达腔调。'}
   }));
   if($('#phoneAdbWorkspace')){
+    const workspace=$('#phoneUsageWorkspace');
     const setup=$('#phoneSetupWorkspace');
     const adbRoot=$('#phoneAdbWorkspace');
+    const roleTarget=product.roleTarget();
+    const label=[product.roleLabel(),roleTarget?.scope_kind==='private'&&product.subjectLabel(roleTarget)].filter(Boolean).join(' · ');
+    const diary=window.CompanionPhoneUsage.mount(workspace,{
+      configApi:product.role().config_api,scope:product.scopeKey(),label
+    });
+    if(diary)configEditorMounts.push(diary);
     const editor=mountConfigEditor('phoneAdbWorkspace',['device.phone'],{
-      'device.phone':{navigationLimit:0,onStatus:status=>setup?.phoneSetup?.syncStatus(status)}
+      'device.phone':{navigationLimit:0,onStatus:status=>{
+        setup?.phoneSetup?.syncStatus(status);
+        diary?.settingsChanged();
+      }}
     });
     if(editor)configEditorMounts.push(editor);
     const phoneSetup=window.CompanionPhoneSetup?.mount(setup,{editor,adbRoot});
@@ -7304,11 +7460,24 @@ function learningRecordLabel(product,target,role,index){
   const roleName=product.roleLabel?.(role,index)||role.role_name||role.role_id;
   return `${owner} · ${subject||target.target_id} · ${roleName}`;
 }
+function learningRecordTargets(product,includeGroups=true){
+  return (product?.targets?.()||[]).flatMap(target=>{
+    if(target.scope_kind!=='group')return [target];
+    if(!includeGroups)return [];
+    if(target.group_id!=='*')return [target];
+    // A wildcard is an admission rule. Each readable group has its own
+    // server-issued endpoint, also used for decisions and imports.
+    return (target.roles||[]).flatMap(role=>(role.expression_groups||[]).map(group=>({
+      ...target,target_id:group.target_id,group_id:group.group_id,
+      display_name:group.display_name||'',group_name:group.group_name||'',
+      roles:[{...role,reply_api:group.reply_api}]
+    })));
+  });
+}
 function learningReviewSources({includeGroups=false,scopeKey=null}={}){
   const product=window.CompanionProduct;
-  const sources=(product?.targets?.()||[]).flatMap(target=>{
+  const sources=learningRecordTargets(product,includeGroups).flatMap(target=>{
     const group=target.scope_kind==='group';
-    if(group&&!includeGroups)return [];
     return (target.roles||[]).filter(role=>matchesCottageRole(target,role)&&typeof role.reply_api==='string'&&role.reply_api
       &&(group||typeof role.growth_api==='string'&&role.growth_api))
       .map((role,index)=>({api:group?'':(role.growth_api||''),growthApi:group?'':(role.growth_api||''),replyApi:role.reply_api,
@@ -7323,7 +7492,7 @@ function learningReviewSources({includeGroups=false,scopeKey=null}={}){
 }
 function learningExpressionSources(){
   const product=window.CompanionProduct;
-  const sources=(product?.targets?.()||[]).flatMap(target=>(target.roles||[])
+  const sources=learningRecordTargets(product).flatMap(target=>(target.roles||[])
     .filter(role=>matchesCottageRole(target,role)&&typeof role.reply_api==='string'&&role.reply_api)
     .map((role,index)=>({key:JSON.stringify([target.target_id,role.role_id]),
       scopeKey:JSON.stringify([target.target_id,role.role_id]),replyApi:role.reply_api,target,role,
@@ -7358,7 +7527,8 @@ function renderLearningPage(){
   }else if(learningTab==='review'){
     content=`<section id="learningReviewWorkspace" class="learning-review-workspace" aria-label="学习审阅中心">${consoleLoading('正在汇总待审阅内容…')}</section>`;
   }else if(learningTab==='expression'){
-    const group=learningScope('expression',product.selection())?.target.scope_kind==='group';
+    const selectedTarget=learningScope('expression',product.selection())?.target;
+    const group=selectedTarget?.scope_kind==='group'&&selectedTarget.group_id!=='*';
     content=learningExpressionSources().length?`
         ${group?renderExpressionLearning():''}
         <section id="expressionSignalsWorkspace" class="expression-signals-workspace" aria-label="表达规则库">${consoleLoading('正在读取表达规则…')}</section>
@@ -7517,7 +7687,9 @@ async function runBundledExtensionAction(capabilityId,action){
   if(bundledExtensionBusy.has(capabilityId))return;
   if(!pendingExtensionOperations.has(signature))pendingExtensionOperations.set(signature,newExtensionOperationKey());
   bundledExtensionBusy.add(capabilityId);
-  if($('#detailDialog')?.open)showDetail(`cap-${capabilityId}`);
+  const pageIsOpen=activeExtensionPage?.capabilityId===capabilityId&&window.CompanionShell?.view==='extension';
+  if(pageIsOpen)renderShell();
+  else if($('#detailDialog')?.open)showDetail(`cap-${capabilityId}`);
   try{
     await product.manageExtension(capabilityId,action,revision,pendingExtensionOperations.get(signature));
     pendingExtensionOperations.delete(signature);
@@ -7531,8 +7703,15 @@ async function runBundledExtensionAction(capabilityId,action){
     syncFurnitureScene();
     renderShell();
     if($('#detailDialog')?.open)showDetail(`cap-${capabilityId}`);
-    else if(action==='assemble')render();
+    else if(action==='assemble'&&!pageIsOpen)render();
   }
+}
+function extensionShortcut({icon,label,attrs}){
+  return `<button type="button" class="furniture-brief-tile" data-go="manage" ${attrs}>
+    <span class="furniture-brief-tile-icon" aria-hidden="true">${I(icon)}</span>
+    <span class="furniture-brief-tile-copy"><strong>${label}</strong></span>
+    <span class="furniture-brief-tile-arrow" aria-hidden="true">${I('chevron-right')}</span>
+  </button>`;
 }
 function bundledCapabilitySurface(key){
   const item=product.extension(key);
@@ -7549,17 +7728,32 @@ function bundledCapabilitySurface(key){
     :paused
       ?command('resume','恢复使用')+command('uninstall','卸载')
       :command('pause','暂停')+command('uninstall','卸载');
-  const destinations=key==='content'?'' :key==='image'
-    ?button('生成与审核设置','data-go="manage" data-manage="output" data-output-target="visual"','small')
-      +button('参考素材与相册','data-go="manage" data-manage="output" data-output-target="materials"','small')
-    :button('屏幕采集与会话授权','data-go="manage" data-manage="perception" data-perception-tab-target="config-screen"','small');
-  return `<section class="extension-live-panel"><h3>V2 内置能力</h3><p>${escapeHTML(item.reason||'由陪伴插件 V2 本体提供；调用时使用当前角色和会话授权。')}</p><div class="dialog-actions">${lifecycle}</div><p class="product-muted">卸载会解除装配并保留 V2 中的数据；重新装配后可继续使用。</p></section>${destinations?`<section class="extension-live-panel"><h3>${key==='image'?'图像设置':'设备与授权'}</h3><div class="dialog-actions">${destinations}</div></section>`:''}`;
+  const info=product.providerDetail(key,{embedded:true});
+  const notice=item.reason&&(item.integration_state!=='connected'||item.runtime_ready!==true||item.update_available)
+    ?`<p class="extension-notice">${escapeHTML(item.reason)}</p>`:'';
+  return `<div class="extension-overview">
+    <nav class="extension-shortcuts" aria-label="${escapeHTML(info.title)}">${extensionLinks[key].map(extensionShortcut).join('')}</nav>
+    <section class="extension-controls">
+      <div class="extension-toolbar">
+        <div class="extension-state">
+          <h3>V2 内置能力</h3>
+          ${assembled?'<p class="product-muted">卸载后保留已有数据。</p>':''}
+        </div>
+        <div class="extension-commands">${lifecycle}</div>
+      </div>
+      ${notice}
+      ${info.body}
+    </section>
+  </div>`;
 }
 function contentWorkspaceSurface(){
   const surface=bundledCapabilitySurface('content');
-  const open=button('打开 Content 作品库','data-go="manage" data-manage="output" data-output-target="creation"','small');
-  if(!surface)return `<p>能力目录暂未读到，先到「模型与连接」核对 Content 内置能力。</p><div class="dialog-actions">${open}${button('模型与连接','data-go="manage" data-manage="models"','small')}</div>`;
-  return surface+`<section class="extension-live-panel"><h3>作品列表</h3><p>只列出当前角色仍在架的作品标题与类型，不读取正文。</p><div id="contentWorksList">${button('读取作品列表','data-content-works','small')}</div></section><section class="extension-live-panel"><h3>作品库</h3><p>装配后可打开原稿、作品与续写候选；未装配时仍保留已有数据。</p><div class="dialog-actions">${open}</div></section>`;
+  if(!surface)return `<section class="extension-live-panel"><p>尚未读取创作能力。</p>
+    <div class="dialog-actions">${button('打开 Content 作品库','data-go="manage" data-manage="output" data-output-target="creation"','small')}${button('模型与连接','data-go="manage" data-manage="models"','small')}</div></section>`;
+  return surface+`<section class="extension-live-panel extension-works">
+    <h3>在架作品</h3>
+    <div id="contentWorksList">${button('读取作品列表','data-content-works','small')}</div>
+  </section>`;
 }
 function contentWorkTypeLabel(type){
   const raw=String(type||'').trim();
@@ -7617,7 +7811,8 @@ function contentAssembleButton(){
   return button('装配 Content 拓展','data-builtin-extension="content" data-builtin-extension-action="assemble"','small primary');
 }
 function capabilitySurface(key){
-  if(['content','image','screen'].includes(key))return bundledCapabilitySurface(key);
+  if(key==='content')return contentWorkspaceSurface();
+  if(key==='image'||key==='screen')return bundledCapabilitySurface(key);
   if(['reality','together','live'].includes(key))return `<div data-native-extension-host="${key}">${consoleLoading('正在读取内置能力设置…')}</div>`;
   return '';
 }
@@ -7665,10 +7860,33 @@ function worldGlobeDetailMarkup(){
     </div>
   </div>`;
 }
+function openExtensionPage(page){
+  activeExtensionPage=page;
+  closeDetail();
+  const shell=window.CompanionShell;
+  if(!shell?.selectView)return false;
+  shell.selectView('extension');
+  renderShell();
+  requestAnimationFrame(()=>{
+    const host=$('#shellPanel');
+    const heading=host?.querySelector('.shell-panel-head h2');
+    if(heading){heading.tabIndex=-1;heading.focus({preventScroll:true});}
+    if(host&&!host.hidden){
+      const behavior=state.reduceMotion||matchMedia('(prefers-reduced-motion: reduce)').matches?'instant':'smooth';
+      host.scrollIntoView({behavior,block:'nearest'});
+    }
+  });
+  return true;
+}
 function showDetail(id){
   if(id==='world-globe'){
     const prov=primaryWorldProvider();
-    openDetailDialog(prov?(prov.furniture?.label||prov.display_name||prov.title||'世界地球仪'):'世界地球仪 · 天文昼夜',worldGlobeDetailMarkup());
+    const title=prov?(prov.furniture?.label||prov.display_name||prov.title||'世界地球仪'):'世界地球仪 · 天文昼夜';
+    openExtensionPage({key:'world-globe',title,icon:'globe-2',description:'查看当地时间、世界连接与昼夜状态。',
+      status:()=>{
+        const current=typeof product.worldGlobe==='function'?product.worldGlobe():null;
+        return current?.connected?['已连接','']:primaryWorldProvider()?['已配置','amber']:['离线天文模式','gray'];
+      },render:worldGlobeDetailMarkup});
     return;
   }
   if(id==='arrange'){
@@ -7676,7 +7894,7 @@ function showDetail(id){
     else toast('布置工具正在加载，请稍后再试。');
     return;
   }
-  /* 详情弹窗的**两种去向**，没有第三种：
+  /* 详情入口的**两种去向**，没有第三种：
        1. 这件事有真实工作区（life / identity / memory / 内置能力设置）
           → 关掉弹窗、跳到那一页，把标签也带上。
        2. 本页只有一个入口（「去哪儿做这件事」）
@@ -7709,18 +7927,31 @@ function showDetail(id){
   if(id==='roles'||id==='permissions'||id.startsWith('person-')){navigate('manage','identity');return;}
   if(id==='discoveries'){navigate('manage','perception');activatePerceptionTab('config-news',{scroll:true});return;}
   if(id==='album'){navigate('manage','output');activateOutputTab('materials',{focus:true,scroll:true});return;}
-  /* 创作书架和其他家具走同一条路：先给「装配 / 暂停 / 卸载」的真实状态弹层，
-     装好之后才提供进入作品库的入口。直接跳产出页会让未装配的用户落在
-     一张只有「Content 授权：未装配」的静态卡片上，再也找不到装配按钮。 */
-  if(id==='books'){openDetailDialog('创作书架',contentWorkspaceSurface());return;}
-  const cap=id==='books'?'content':id==='album'?'image':id==='discoveries'?'news':id.startsWith('cap-')?id.slice(4):null;
-  if(['reality','together','live'].includes(cap)){
-    const label=product.capability(cap)?.label||({reality:'现实触及',together:'一起房间',live:'直播与表演'})[cap];
-    openDetailDialog(label,capabilitySurface(cap));return;
-  }
-  if(cap&&![].includes(cap)){
+  /* 书架和目录共用作品列表和装配操作。 */
+  const cap=id==='books'?'content':id.startsWith('cap-')?id.slice(4):'';
+  if(cap){
+    const item=product.capability(cap);
+    const icon=({content:'book-open',image:'image',screen:'monitor-dot',reality:'shield-check',together:'users-round',live:'mic-vocal',news:'newspaper'})[cap]||'puzzle';
+    const native=['reality','together','live'].includes(cap);
+    if(native||cap==='content'||(extensionLinks[cap]&&product.extension(cap))){
+      const title=cap==='content'?'创作书架':item?.label||({reality:'现实触及',together:'一起房间',live:'直播与表演'})[cap];
+      openExtensionPage({key:cap,capabilityId:cap,title,icon,native,
+        description:'',status:()=>capabilityStatus(cap),render:()=>{
+          const panel=capabilitySurface(cap);
+          return native&&product.extension(cap)?panel+product.providerDetail(cap,{embedded:true}).body:panel;
+        }});
+      return;
+    }
     const provider=product.providerDetail(cap);
-    if(provider){openDetailDialog(provider.title,provider.body+capabilitySurface(cap));return;}
+    if(provider){
+      openExtensionPage({key:cap,capabilityId:cap,title:provider.title,icon,
+        description:'查看运行状态、连接与拓展提供的设置。',status:()=>capabilityStatus(cap),
+        render:()=>`<section class="extension-live-panel extension-provider-overview" aria-label="拓展概况">
+          <h3>运行与版本</h3>
+          <div class="extension-provider-overview-copy">${product.providerDetail(cap)?.body||provider.body}</div>
+        </section>`});
+      return;
+    }
   }
   /* 兜底：说清这件事在哪做，而不是编一段内容。 */
   openDetailDialog('这件事在别处',`<p>这个入口指向的工作区还没有读到。可以先去下面这几处：</p><div class="dialog-actions">${button('日记与生活','data-life="diary"')}${button('事实与经历','data-go="memories"')}${button('能力目录','data-home-section="furniture"')}</div>`);
@@ -9799,6 +10030,7 @@ async function openSearchSetting(result){
       if(!location.understandingTab)window.CompanionReplyPage?.selectSection?.(entry.section,{scroll:false});
     }
     if(entry.group==='device.phone'){
+      $('#phoneUsageWorkspace')?.phoneUsage?.select('settings');
       const details=$('.phone-advanced');
       if(details)details.open=true;
     }
@@ -10362,7 +10594,8 @@ document.addEventListener('click',event=>{
     const anchorTarget=el.dataset.pageAnchor||'';
     const anchorFallback=el.dataset.pageAnchorFallback||'';
     const runPostNav=()=>{
-      if(outputTarget)activateOutputTab(outputTarget,{focus:true,scroll:true});
+      // 跨页导航已经回到页首，继续滚到配置区会把分区标签推到屏幕外。
+      if(outputTarget)activateOutputTab(outputTarget,{focus:true});
       if(decisionView)requestAnimationFrame(()=>window.CompanionDecisionPage?.setView?.(decisionView));
       if(contactView)requestAnimationFrame(()=>{
         if(!window.CompanionContactPage?.selectView?.(contactView)){
@@ -10766,5 +10999,3 @@ window.addEventListener("companion:modules-ready", () => {
   warmSearchCatalogWhenIdle();
 }, {once: true});
 warmSearchCatalogWhenIdle();
-
-

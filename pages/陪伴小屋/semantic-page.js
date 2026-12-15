@@ -722,16 +722,22 @@ window.CompanionSemanticPage = (() => {
         html+='<div class="semantic-catalog-tools"><label class="semantic-import button"><span>导入素材</span><input id="semanticFile" type="file" multiple accept="image/png,image/jpeg,image/webp,image/gif" '+(busy?"disabled":"")+'></label>'+batchAnalyzeButton()+'<button class="button" type="button" data-semantic="scan-duplicates" '+(busy?'disabled':'')+'>扫描去重</button></div>';
         if(!dedupScan)html+=renderSoftMergeToast();
         html+=renderDedupPanel();
-        if(collectionFilter==="awaiting_confirmation"&&(state.items||[]).length){
-          const pageIds=(state.items||[]).map(item=>String(item.id));
-          const selectedCount=pageIds.filter(id=>selectedReactionIds.has(id)).length;
-          const allSelected=pageIds.length>0&&selectedCount===pageIds.length;
-          html+='<div class="semantic-batch-bar" role="region" aria-label="批量审批操作">'
-            +'<label class="semantic-batch-select-all"><input type="checkbox" data-semantic-select-all '+(allSelected?'checked':'')+' '+(busy?'disabled':'')+'><span>全选当前页 ('+selectedCount+'/'+pageIds.length+')</span></label>'
+        if((state.items||[]).length){
+          const loadedIds=(state.items||[]).map(item=>String(item.id));
+          const selectedCount=loadedIds.filter(id=>selectedReactionIds.has(id)).length;
+          const allSelected=loadedIds.length>0&&selectedCount===loadedIds.length;
+          html+='<div class="semantic-batch-bar" role="region" aria-label="批量表情操作">'
+            +'<label class="semantic-batch-select-all"><input type="checkbox" data-semantic-select-all '+(allSelected?'checked':'')+' '+(busy?'disabled':'')+'><span>全选已加载 ('+selectedCount+'/'+loadedIds.length+')</span></label>'
             +'<div class="semantic-batch-actions">'
-            +'<button class="button small primary" type="button" data-semantic="batch-confirm" '+(busy||!selectedCount?'disabled':'')+'>批量通过所选'+(selectedCount?' ('+selectedCount+')':'')+'</button>'
-            +'<button class="button small danger" type="button" data-semantic="batch-reject" '+(busy||!selectedCount?'disabled':'')+'>批量拒绝所选'+(selectedCount?' ('+selectedCount+')':'')+'</button>'
-            +(reactionAwaiting>pageIds.length?'<button class="button small" type="button" data-semantic="batch-confirm-all" '+(busy?'disabled':'')+'>全量通过 ('+reactionAwaiting+')</button>':'')
+            +(collectionFilter==="awaiting_confirmation"
+              ?'<button class="button small primary" type="button" data-semantic="batch-confirm" '+(busy||!selectedCount?'disabled':'')+'>批量通过所选'+(selectedCount?' ('+selectedCount+')':'')+'</button>'
+                +'<button class="button small danger" type="button" data-semantic="batch-reject" '+(busy||!selectedCount?'disabled':'')+'>批量拒绝并删除所选'+(selectedCount?' ('+selectedCount+')':'')+'</button>'
+              :'<button class="button small danger" type="button" data-semantic="batch-delete" '+(busy||!selectedCount?'disabled':'')+'>批量删除所选'+(selectedCount?' ('+selectedCount+')':'')+'</button>')
+            +(selectedCount?'<button class="button small" type="button" data-semantic="clear-selected" '+(busy?'disabled':'')+'>清除选择</button>':'')
+            +(collectionFilter==="awaiting_confirmation"&&reactionAwaiting>loadedIds.length
+              ?'<button class="button small" type="button" data-semantic="batch-confirm-all" '+(busy?'disabled':'')+'>全部通过 ('+reactionAwaiting+')</button>'
+                +'<button class="button small danger" type="button" data-semantic="batch-reject-all" '+(busy?'disabled':'')+'>全部拒绝并删除 ('+reactionAwaiting+')</button>'
+              :'')
             +'</div></div>';
         }
       }
@@ -748,7 +754,7 @@ window.CompanionSemanticPage = (() => {
         const detail=payload.description||payload.meaning||"待标注";
         const stateClass=awaiting?"is-awaiting":item.enabled?"is-enabled":"is-disabled";
         const stateText=awaiting?"待确认":item.enabled?"已启用":"已停用";
-        const checkBox=kind==="reaction"&&collectionFilter==="awaiting_confirmation"
+        const checkBox=kind==="reaction"
           ?'<label class="semantic-row-check"><input type="checkbox" data-semantic-select="'+escape(item.id)+'" '+(selectedReactionIds.has(String(item.id))?'checked':'')+' aria-label="选择 '+escape(title)+'"></label>'
           :'';
         const actions=awaiting
@@ -1796,7 +1802,30 @@ window.CompanionSemanticPage = (() => {
         return;
       }
       if(command==="batch-confirm-all"){
+        const count=Number(state?.catalog?.reaction?.awaiting_confirmation||0);
+        if(!count)return;
+        const ticket=generation;
+        const accepted=typeof window.CompanionConfirm==="function"
+          ? await window.CompanionConfirm({title:"全部通过并启用",message:`确认通过并启用全部 ${count} 条待确认表情？`,confirmText:"全部通过",danger:false})
+          : true;
+        if(!accepted||ticket!==generation)return;
         run("batch_confirm_reactions",{all_awaiting:true});
+        return;
+      }
+      if(command==="batch-reject-all"){
+        const count=Number(state?.catalog?.reaction?.awaiting_confirmation||0);
+        if(!count)return;
+        const ticket=generation;
+        const accepted=typeof window.CompanionConfirm==="function"
+          ? await window.CompanionConfirm({title:"全部拒绝并删除",message:`确认永久删除全部 ${count} 条待确认表情？可识别的图片指纹会记入拒绝记录，同一图片之后重新出现时可跳过。`,confirmText:"全部拒绝并删除",danger:true})
+          : true;
+        if(!accepted||ticket!==generation)return;
+        run("batch_reject_reactions",{all_awaiting:true});
+        return;
+      }
+      if(command==="clear-selected"){
+        selectedReactionIds.clear();
+        render();
         return;
       }
       if(command==="batch-reject"){
@@ -1807,6 +1836,20 @@ window.CompanionSemanticPage = (() => {
           ? await window.CompanionConfirm({title:"批量拒绝并删除",message:`确认拒绝并永久删除已选中的 ${selected.length} 条待确认表情？`,confirmText:"批量拒绝删除",danger:true})
           : true;
         if(accepted&&ticket===generation)run("batch_reject_reactions",{items:selected});
+        return;
+      }
+      if(command==="batch-delete"){
+        if(pendingSoftMerge&&!pendingSoftMerge.committing){
+          const ok=await commitPendingSoftMerge({skipReload:true});
+          if(!ok||!current())return;
+        }
+        const selected=(state?.items||[]).filter(row=>selectedReactionIds.has(String(row.id))).map(row=>({id:row.id,revision:row.revision}));
+        if(!selected.length)return;
+        const ticket=generation;
+        const accepted=typeof window.CompanionConfirm==="function"
+          ? await window.CompanionConfirm({title:"批量删除表情素材",message:`确认从表情库永久删除所选的 ${selected.length} 张表情？可识别的图片指纹会记入删除记录，同一图片之后重新出现时可跳过。`,confirmText:"批量删除",danger:true})
+          : true;
+        if(accepted&&ticket===generation)await deleteSelectedReactionItems(selected);
         return;
       }
       if(command==="delete"&&editing&&kind==="reaction"){
@@ -1865,9 +1908,9 @@ window.CompanionSemanticPage = (() => {
         return;
       }
       if(event.target?.dataset && "semanticSelectAll" in event.target.dataset){
-        const pageIds=(state?.items||[]).map(item=>String(item.id));
-        if(event.target.checked)pageIds.forEach(id=>selectedReactionIds.add(id));
-        else pageIds.forEach(id=>selectedReactionIds.delete(id));
+        const loadedIds=(state?.items||[]).map(item=>String(item.id));
+        if(event.target.checked)loadedIds.forEach(id=>selectedReactionIds.add(id));
+        else loadedIds.forEach(id=>selectedReactionIds.delete(id));
         render();
         return;
       }
@@ -1879,6 +1922,100 @@ window.CompanionSemanticPage = (() => {
       importFiles(files);
     },{signal:abort.signal});
     load();
+  }
+  async function deleteReactionChunk(items,onLegacyProgress=()=>{}) {
+    try{
+      return await api("POST",{...selection(),action:"batch_delete_reactions",items});
+    }catch(error){
+      const code=String(error?.code||error?.message||"");
+      if(code!=="semantic_request_invalid")throw error;
+      const result={deleted_ids:[],conflicts:[],missing:[],failed_ids:[],tombstone_failed_ids:[],error:null};
+      for(let index=0;index<items.length;index++){
+        const item=items[index];
+        try{
+          const deleted=await api("POST",{...selection(),action:"delete",kind:"reaction",id:item.id,revision:item.revision});
+          if(deleted?.deleted!==true){
+            result.failed_ids.push(item.id);
+            result.error=new Error("invalid_response");
+          }else{
+            result.deleted_ids.push(item.id);
+            if(deleted.tombstone_recorded===false)result.tombstone_failed_ids.push(item.id);
+          }
+        }catch(itemError){
+          const itemCode=String(itemError?.code||itemError?.message||"");
+          if(itemCode==="semantic_conflict")result.conflicts.push(item.id);
+          else if(itemCode==="semantic_item_missing")result.missing.push(item.id);
+          else{
+            result.failed_ids.push(item.id);
+            result.error=itemError;
+          }
+        }
+        onLegacyProgress(index+1);
+        if(result.error)break;
+      }
+      return result;
+    }
+  }
+  async function deleteSelectedReactionItems(items) {
+    if(busy||!current()||!items.length)return;
+    const ticket=++generation;
+    const removedIds=[],conflicts=[],missing=[],failed=[],tombstoneFailed=[];
+    let lastError=null;
+    busy=true;conflict=false;
+    for(let offset=0;offset<items.length;offset+=200){
+      if(!active(ticket))return;
+      const chunk=items.slice(offset,offset+200);
+      message=`正在批量删除第 ${Math.floor(offset/200)+1}/${Math.ceil(items.length/200)} 批表情…`;
+      render();
+      try{
+        const data=await deleteReactionChunk(chunk,completed=>{
+          message=`正在删除表情素材 ${Math.min(offset+completed,items.length)}/${items.length}…`;
+          render();
+        });
+        if(!active(ticket))return;
+        if(!["deleted_ids","conflicts","missing","failed_ids","tombstone_failed_ids"]
+          .every(key=>Array.isArray(data?.[key])))throw new Error("invalid_response");
+        removedIds.push(...data.deleted_ids);
+        conflicts.push(...data.conflicts);
+        missing.push(...data.missing);
+        failed.push(...data.failed_ids);
+        tombstoneFailed.push(...data.tombstone_failed_ids);
+        if(data.error){
+          lastError=data.error;
+          break;
+        }
+      }catch(error){
+        if(!active(ticket))return;
+        lastError=error;
+        break;
+      }
+    }
+    if(!active(ticket))return;
+    const removedSet=new Set(removedIds.map(String));
+    for(const id of removedSet){
+      deletedIds.add(id);
+      selectedReactionIds.delete(id);
+    }
+    if(state&&removedSet.size){
+      state={...state,items:(state.items||[]).filter(item=>!removedSet.has(String(item.id)))};
+    }
+    if(dedupScan&&removedSet.size){
+      patchDedupScan({removedIds:[...removedSet],cleanedCount:removedSet.size});
+      dedupNotice=`已删除 ${removedSet.size} 张表情素材`;
+    }
+    busy=false;
+    const parts=[];
+    if(removedIds.length)parts.push(`已删除 ${removedIds.length} 张`);
+    if(conflicts.length)parts.push(`${conflicts.length} 张版本已变化，未删除`);
+    if(missing.length)parts.push(`${missing.length} 张已不存在`);
+    if(failed.length)parts.push(`${failed.length} 张删除失败`);
+    if(tombstoneFailed.length)parts.push(`${tombstoneFailed.length} 张已删除但拒绝指纹未能记录`);
+    if(lastError)parts.push(removedIds.length
+      ?"后续批次中断，请刷新核对剩余素材"
+      :localized(lastError,"批量删除失败，请刷新后重试。"));
+    message=parts.join("，")||"没有表情素材需要删除";
+    render();
+    await load({mode:"refresh",preserveDedupAnchor:Boolean(dedupScan)});
   }
   async function analyzePending() {
     if(busy||!current())return;

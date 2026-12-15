@@ -974,12 +974,51 @@ def _provider_metadata(provider, request):
     if not model:
         model = _single_line(getattr(meta, "model", "") or config.get("model", ""))
 
-    modalities = config.get("modalities")
-    declared = None
+    return provider_id, model, _configured_input_modalities(provider)
+
+
+def _configured_input_modalities(provider):
+    config = getattr(provider, "provider_config", None)
+    modalities = config.get("modalities") if isinstance(config, Mapping) else None
     if isinstance(modalities, list):
-        declared = tuple(dict.fromkeys(
+        return tuple(dict.fromkeys(
             _single_line(value, 40) for value in modalities if _single_line(value, 40)))[:12]
-    return provider_id, model, declared
+    return None
+
+
+def current_model_hint(event, provider, model_override=None) -> str:
+    """Use the actual outbound attempt, without looking up another window or provider."""
+    state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+    prepared = state.get("prepared") if isinstance(state, Mapping) else None
+    if not isinstance(prepared, Mapping) or _diagnostic_routes_requested(prepared):
+        return ""
+    options = prepared.get("perception_options")
+    if not isinstance(options, tuple) or len(options) != 3:
+        return ""
+    platform_enabled, route_enabled, modalities_enabled = options
+    if not any(value is True for value in options):
+        return ""
+
+    facts = []
+    context = prepared.get("context")
+    scope = getattr(context, "scope", None)
+    platform = _single_line(getattr(scope, "platform", ""), 80) if platform_enabled else ""
+    if platform:
+        facts.append(f"当前会话平台为 {platform}")
+    if route_enabled is True:
+        from .bootstrap_provider import provider_model_name
+        model = _single_line(model_override) or _single_line(provider_model_name(provider))
+        if not model:
+            _, model, _ = _provider_metadata(provider, None)
+        if model:
+            facts.append(f"对话模型 {model}")
+    if modalities_enabled is True:
+        declared = _configured_input_modalities(provider)
+        if declared:
+            facts.append("配置能力 " + "、".join(declared))
+    if not facts:
+        return ""
+    return "【本轮接入】" + "，".join(facts) + "。仅在问及时按本轮配置回答，勿猜底层型号。"
 
 
 def _tts_config(native_context, event):
@@ -2488,7 +2527,8 @@ def _use_companion_scene_wire_format(prepared, details) -> bool:
     if not isinstance(prepared, Mapping):
         return False
     environment = details.get("environment") if isinstance(details, Mapping) else None
-    if _diagnostic_routes_requested(prepared) and isinstance(environment, Mapping) and "chat_route" in environment:
+    if (_diagnostic_routes_requested(prepared) and isinstance(environment, Mapping)
+            and ("chat_route" in environment or "configured_input_modalities" in environment)):
         return False
     fmt = str(prepared.get("zone_c_format") or "").strip().lower()
     if fmt == "scene":
@@ -3171,10 +3211,7 @@ async def inject_core_reply_perception_context(event, request, *, native_context
                     provider = None if isinstance(cand, BaseException) else cand
                 else:
                     provider = await _selected_provider(native_context, event)
-            if provider is not None:
-                provider_id, model, declared = _provider_metadata(provider, request)
-            else:
-                provider_id, model, declared = "", _single_line(getattr(request, "model", None)), None
+            provider_id, model, declared = _provider_metadata(provider, request)
 
             if route_enabled:
                 route = {"status": "available" if provider_id or model else "unavailable",

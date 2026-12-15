@@ -116,6 +116,9 @@ GROUP_INSTRUCTION = (
     "当前是群聊，回复面向本群。当前发言者只代表本人，群公共记忆中的旧话保留各自账号和时间，"
     "不当作当前成员的新发言或全群共识。熟人卡、已归属的成员资料和近期互动可帮助延续本群的相处方式，"
     "互动边不证明现实关系、私聊关系或权限；私人关系资料不用于替代当前发言者的明确表达。"
+    "被问到过去做过什么时，用本群可见的消息或获准在此提及的记忆回答具体问题。"
+    "对方说收到了东西、你之前接过话，都不足以确认品名、冷热或谁选的。"
+    "细节没依据时直说这会儿拿不准，可以请对方给个线索，别用玩笑搪塞或把猜测接成事实。"
     "current_person_card 只属于 current_group_speaker 的 native_account_id，不是群里其他人的资料；"
     "current_group_speaker 只代表本轮发言者，不是群历史里所有消息的说话人；不同 speaker_id 就是不同的人，"
     "不能把上一位的称呼、昵称、话头或情绪安到当前发言者身上。"
@@ -494,9 +497,11 @@ def _window_static_contract_features(application, context, settings, at) -> dict
             None,
         )
         features["group_behavior_tools"] = False
+        features["group_behavior_learning"] = False
         if behavior is not None:
             try:
                 behavior_settings = behavior.settings(context)
+                features["group_behavior_learning"] = behavior_settings.get("enable_group_behavior_learning") is True
                 features["group_behavior_tools"] = any(
                     behavior_settings.get(name) is True
                     for name in (
@@ -2008,18 +2013,34 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
     optional("group_topic_card", group_topic_card_section)
     # 关键词材料：用户这轮问到余额这类需要现查的信息时，由调用方在异步阶段取好再传进来。
     # 这里只负责渲染，不发起请求——上下文构建是同步的，取数放在外面才不会阻塞事件循环。
+    options = perception.get("options") if isinstance(perception, dict) else None
+    if (type(options) is not tuple or len(options) != 3
+            or any(type(value) is not bool for value in options)):
+        options = None
     if keyword_materials:
         from companion_v2.conversation.keyword_materials import render as render_keyword_materials
-        keyword_block = render_keyword_materials(keyword_materials)
+        rendered_entries = []
+        for entry in keyword_materials:
+            if not isinstance(entry, Mapping):
+                continue
+            is_model_summary = entry.get("owner") == "model.route"
+            if is_model_summary and (not options or not options[1]):
+                continue
+            text = render_keyword_materials((entry,))
+            rendered_entries.append(text)
+            if is_model_summary:
+                context_blocks.append({"title": "当前模型", "text": text})
+            else:
+                context_blocks.append({"text": text})
+        keyword_block = "\n\n".join(rendered_entries)
         if keyword_block:
             blocks.append(keyword_block)
-            context_blocks.append({"text": keyword_block.strip()})
             section_snapshots.append({
                 "section": "keyword_materials",
                 "title": "关键词实时材料",
                 "stable": False,
                 "chars": len(keyword_block),
-                "item_count": len(keyword_materials),
+                "item_count": len(rendered_entries),
             })
             sections.append("keyword_materials")
             measured.append({"owner": "private_companion.v2", "purpose": "keyword_materials",
@@ -2028,10 +2049,6 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
     instruction = system_text("background", BACKGROUND_INSTRUCTION) + "\n" + "\n".join(complete_blocks) if complete_blocks else ""
     stable_instruction = "\n\n".join(stable_blocks)
     context_instruction = "\n".join(blocks)
-    options = perception.get("options") if isinstance(perception, dict) else None
-    if (type(options) is not tuple or len(options) != 3
-            or any(type(value) is not bool for value in options)):
-        options = None
     static_contract_features = None
     if valid_prewarm is not None and isinstance(valid_prewarm.static_contract_features, dict):
         static_contract_features = dict(valid_prewarm.static_contract_features)

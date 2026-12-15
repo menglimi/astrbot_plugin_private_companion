@@ -19,6 +19,17 @@ function harness({withReplyPage = false} = {}) {
     const match = this.innerHTML.match(/<div data-native-extension-host="([^"]+)"/);
     return match ? {dataset: {nativeExtensionHost: match[1]}} : null;
   }};
+  const panel = {innerHTML: "", hidden: false, scrollIntoView() {},
+    querySelector(selector) {
+      if (selector !== "[data-extension-page] [data-native-extension-host]") return null;
+      return dialogContent.querySelector.call(this, "[data-native-extension-host]");
+    },
+    querySelectorAll(selector) {
+      const host = this.querySelector(selector);
+      return host ? [host] : [];
+    },
+  };
+  targets.set("#shellPanel", panel);
   const outputTab = {dataset: {outputTab: "creation"}, attributes: {}, tabIndex: -1,
     setAttribute(name, value) {this.attributes[name] = value;}, focus() {this.focused = true;}};
   const outputPanel = {hidden: true};
@@ -59,10 +70,18 @@ function harness({withReplyPage = false} = {}) {
   vm.runInContext(`render=()=>{
     if(route==='manage')window.CompanionShell.selectSection(manageTab);
     renders.push(currentNavigationHref());
-  };renderShell=()=>renders.push(currentNavigationHref());`, context);
+  };renderShell=()=>{
+    renders.push(currentNavigationHref());
+    if (window.CompanionShell.view === "extension") {
+      const panel = $("#shellPanel");
+      unmountInlineExtensionPanels(panel);
+      panel.innerHTML = renderViewPanel("extension");
+      mountInlineExtensionPanel(panel);
+    }
+  };`, context);
   const run = code => vm.runInContext(code, context);
   return {window, manifest, writes, renders, scrolls, dialog, dialogContent, outputTab, outputPanel,
-    nativeMounts, nativeUnmounts, run,
+    nativeMounts, nativeUnmounts, panel, run,
     target(selector, target) {targets.set(selector, target);},
     visit(hash) {location.hash = hash; return run("syncFromHash()");},
     anchor(id) {
@@ -677,9 +696,9 @@ test("native companion furniture opens its real workbench or settings surface", 
      直接跳产出页只剩一张静态卡片，用户再也找不到装配按钮。 */
   h.dialog.classList = {add() {}, remove() {}};
   h.run("showDetail('books')");
-  assert.equal(h.dialog.open, true, "Content's bookshelf entry opens its real assembly state");
-  assert.match(h.dialogContent.innerHTML, /创作书架/);
-  assert.match(h.dialogContent.innerHTML,
+  assert.equal(h.window.CompanionShell.view, "extension");
+  assert.match(h.panel.innerHTML, /创作书架/);
+  assert.match(h.panel.innerHTML,
     /data-go="manage" data-manage="output" data-output-target="creation"/,
     "the shelf entry still points at the creation workspace");
   h.run("activateOutputTab('creation')");
@@ -689,18 +708,20 @@ test("native companion furniture opens its real workbench or settings surface", 
 
   for (const id of ids) {
     h.run(`showDetail('cap-${id}')`);
-    assert.equal(h.dialog.open, true, `${id} opens its capability detail`);
+    assert.equal(h.window.CompanionShell.view, "extension");
+    assert.match(h.panel.innerHTML, new RegExp(`data-extension-page="${id}"`));
     if (id === "image") {
-      assert.match(h.dialogContent.innerHTML, /V2 内置能力/);
-      assert.match(h.dialogContent.innerHTML, /data-output-target="visual"/);
-      assert.match(h.dialogContent.innerHTML, /data-output-target="materials"/);
+      assert.match(h.panel.innerHTML, /V2 内置能力/);
+      const tabs = [...h.panel.innerHTML.matchAll(/data-output-target="([^"]+)"/g)].map(match => match[1]);
+      assert.deepEqual(tabs, ["visual", "capabilities", "gallery", "materials"]);
     } else if (id === "screen") {
-      assert.match(h.dialogContent.innerHTML, /V2 内置能力/);
-      assert.match(h.dialogContent.innerHTML, /data-perception-tab-target="config-screen"/);
+      assert.match(h.panel.innerHTML, /V2 内置能力/);
+      assert.match(h.panel.innerHTML, /data-perception-tab-target="config-screen:perception-detail-device-access"/);
+      assert.match(h.panel.innerHTML, /data-perception-tab-target="config-screen:perception-detail-screen"/);
     } else if (["reality", "together", "live"].includes(id)) {
-      assert.match(h.dialogContent.innerHTML, new RegExp(`data-native-extension-host="${id}"`));
+      assert.match(h.panel.innerHTML, new RegExp(`data-native-extension-host="${id}"`));
       assert.equal(h.nativeMounts.at(-1), id, `${id} mounts its settings panel`);
-    } else assert.match(h.dialogContent.innerHTML, /V2 内置能力/);
+    } else assert.match(h.panel.innerHTML, /V2 内置能力/);
   }
   assert.deepEqual(h.nativeMounts, ["reality", "together", "live"]);
   assert.deepEqual(h.nativeUnmounts, ["reality", "together"]);
@@ -760,9 +781,9 @@ test("the video understanding card opens its external provider detail", () => {
   assert.match(row, /观影机[\s\S]{0,200}?可选外部视频扩展；本插件已原生理解视频/);
   assert.doesNotMatch(row, /undefined/, "卡片被消费的字段必须都有值");
   h.run("openFurniture('video-vision')");
-  assert.equal(h.dialog.open, true, "the card opens a detail dialog");
-  assert.match(h.dialogContent.innerHTML, /video_vision capability status/,
-    "the dialog comes from providerDetail(), not the 这件事在别处 fallback");
+  assert.equal(h.window.CompanionShell.view, "extension");
+  assert.match(h.panel.innerHTML, /data-extension-page="video_vision"/);
+  assert.match(h.panel.innerHTML, /video_vision capability status/);
   assert.deepEqual(h.nativeMounts, [], "an external provider mounts no native settings panel");
 });
 

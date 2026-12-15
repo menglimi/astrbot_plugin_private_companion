@@ -74,6 +74,21 @@ test("完全未知的错误只报中性提示并带出错误码", async () => {
   assert.match(h.node.innerHTML, /暂时无法查看保存记录/);
   assert.doesNotMatch(h.node.innerHTML, /私聊授权/);
 });
+test("空记录区分当前窗口未开解读、没有任务和已尝试但没有原件", async () => {
+  for (const [status, text] of [
+    [{latest_attempt:null, reason:"screen_interpretation_disabled"}, /解读屏幕画面.*已关闭/],
+    [{latest_attempt:null}, /当前私聊尚无主动识屏任务/],
+    [{latest_attempt:{state:"failed", created_at:"2026-12-10T01:23:00Z"}}, /最近尝试.*识屏失败/],
+    [{latest_attempt:{state:"running", created_at:"2026-12-10T01:23:00Z"}}, /正在识屏/],
+  ]) {
+    const h = harness(async () => ({observation:null, ...status}));
+    h.page.mount(h.node); await settle();
+    assert.match(h.node.innerHTML, text);
+    assert.match(h.node.innerHTML, /data-perception-focus="config-screen:perception-detail-screen"/);
+    assert.doesNotMatch(h.node.innerHTML, /data-screen-review="original"/);
+    assert.equal(h.calls.length, 1);
+  }
+});
 test("未装配时以后端原因展示，并给出装配入口", async () => {
   const h = harness(async () => ({observation:null,
     reason:"capability_not_installed", latest_attempt:null}));

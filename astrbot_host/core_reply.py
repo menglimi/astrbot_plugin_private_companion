@@ -495,6 +495,69 @@ def is_definite_platform_rejection(error: BaseException) -> bool:
 _is_definite_platform_rejection = is_definite_platform_rejection
 
 
+class _ReplyReceipts:
+    """Console receipts for real sends in one admitted reply, including late media."""
+
+    def __init__(self, prepared):
+        if isinstance(prepared, Mapping):
+            self.event_ref = prepared.get("event_ref", "unknown")
+            self.channel = prepared.get("channel", "unknown")
+        else:
+            self.event_ref = getattr(prepared, "event_ref", "unknown")
+            self.channel = getattr(prepared, "channel", "unknown")
+        self.started_at = time.perf_counter()
+        self.pending = {}
+        self.stream_started_at = None
+        self.sequence = 0
+        self.counts = {"returned": 0, "failed": 0, "unknown": 0}
+
+    def observe(self, stage, part=None):
+        if stage == "stream_started":
+            # The adapter may re-enter send() for each bubble. Only count the
+            # outer stream if it ends without any nested native sends.
+            self.stream_started_at = time.perf_counter()
+            return
+        if stage == "started":
+            self.stream_started_at = None
+            self.sequence += 1
+            components = getattr(part, "chain", None) or ()
+            kind = "+".join(dict.fromkeys(type(item).__name__ for item in components))
+            if not kind:
+                kind = "Plain" if isinstance(part, str) else "native"
+            self.pending[asyncio.current_task()] = (self.sequence, time.perf_counter(), kind)
+            return
+        if stage not in self.counts:
+            return
+        pending = self.pending.pop(asyncio.current_task(), None)
+        if pending is not None:
+            sequence, started_at, kind = pending
+        elif self.stream_started_at is not None:
+            self.sequence += 1
+            sequence, started_at, kind = self.sequence, self.stream_started_at, "stream"
+            self.stream_started_at = None
+        else:
+            return
+        self.counts[stage] += 1
+        logger.log(logging.INFO if stage == "returned" else logging.WARNING,
+                   "[CompanionV2] 回复分段投递回执 event_ref=%s channel=%s sequence=%d kind=%s "
+                   "status=%s elapsed_ms=%d platform_confirmed=false",
+                   self.event_ref, self.channel, sequence, kind, stage,
+                   round((time.perf_counter() - started_at) * 1000))
+
+    def finish(self, _task=None):
+        parts = sum(self.counts.values())
+        if not parts:
+            return
+        try:
+            logger.info("[CompanionV2] 核心回复回执 event_ref=%s channel=%s parts=%d "
+                        "returned=%d failed=%d unknown=%d total_elapsed_ms=%d platform_confirmed=false",
+                        self.event_ref, self.channel, parts, self.counts["returned"],
+                        self.counts["failed"], self.counts["unknown"],
+                        round((time.perf_counter() - self.started_at) * 1000))
+        except Exception:
+            pass  # A broken log handler must not interrupt the reply cleanup.
+
+
 def _post_delivery_session_key(event: Any, state: Mapping[str, Any] | None = None) -> str:
     origin = getattr(event, "unified_msg_origin", None)
     if isinstance(origin, str) and origin.strip():
@@ -1714,7 +1777,7 @@ def prepare_core_reply_event(
                 return False, None
             arm_private_reply_interrupt()
             state["send_attempts"] += 1
-            notify_delivery("started")
+            notify_delivery("started", part=wire)
             from .core_reply_behavior import observe_core_behavior_delivery
             observe_core_behavior_delivery(event, part, "started")
             try:
@@ -1823,7 +1886,7 @@ def prepare_core_reply_event(
                         release_pending_voice_claim(event)
                     return delivered_any
                 state["send_attempts"] += 1
-                notify_delivery("started")
+                notify_delivery("started", part=wire)
                 observe_core_behavior_delivery(event, part, "started")
                 try:
                     send_result = await state["_original_send"](wire)
@@ -1843,6 +1906,7 @@ def prepare_core_reply_event(
                     if is_voice and not delivered_any:
                         release_pending_voice_claim(event)
                     if is_optional_singing_message(part):
+                        record_receipt("failed")
                         observe_core_behavior_delivery(event, part, "failed")
                         break
                     state["send_failed"] += 1
@@ -2623,7 +2687,7 @@ def prepare_core_reply_event(
                     break
                 arm_private_reply_interrupt()
                 state["send_attempts"] += 1
-                notify_delivery("started")
+                notify_delivery("started", part=wire)
                 from .core_reply_behavior import observe_core_behavior_delivery
                 image_delivery = state.get("_generated_image_delivery")
                 observe_generated_image_send(image_delivery, part, "started")
@@ -2653,6 +2717,7 @@ def prepare_core_reply_event(
                 if send_result is False:
                     release_pending_voice_claim(event)
                     if is_optional_singing_message(part):
+                        record_receipt("failed")
                         observe_core_behavior_delivery(event, part, "failed")
                         break
                     state["send_failed"] += 1
@@ -2720,7 +2785,14 @@ def prepare_core_reply_event(
                     result = attachment_result
             return result
 
-        def notify_delivery(stage: str) -> None:
+        def record_receipt(stage: str, part=None) -> None:
+            try:
+                state["_reply_receipts"].observe(stage, part)
+            except Exception:
+                pass  # Diagnostics must never change the send result.
+
+        def notify_delivery(stage: str, *, part=None) -> None:
+            record_receipt(stage, part)
             callback = state.get("on_delivery")
             if callback is not None:
                 try:
@@ -2993,6 +3065,7 @@ def prepare_core_reply_event(
         old_task.remove_done_callback(old_callback)
     state.update(
         prepared=prepared,
+        _reply_receipts=_ReplyReceipts(prepared),
         authorize=authorize,
         _require_authorization_result=_require_authorization_result,
         on_denied=on_denied,
@@ -3199,6 +3272,14 @@ def finish_core_reply_presence(event: Any, *, force=False) -> None:
         except Exception:
             pass
     state["_presence_finished"] = True
+    receipts = state.get("_reply_receipts")
+    if receipts is not None:
+        # Whole-reply voice/stickers may run after the streaming wrapper returns.
+        tail = state.get("_post_delivery_task")
+        if tail is not None and not tail.done():
+            tail.add_done_callback(receipts.finish)
+        else:
+            receipts.finish()
     from .core_reply_reaction_delivery import cancel_core_reaction_prefetch
     from .core_reply_voice import cancel_pending_core_voice_segment_prefetch
     cancel_pending_core_voice_segment_prefetch(state)

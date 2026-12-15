@@ -1312,6 +1312,42 @@ def _record_projection_stats(event: Any, stats: WireProjectionStats) -> None:
             state["changed_invocations"] = int(state.get("changed_invocations", 0) or 0) + 1
 
 
+def _project_model_perception(messages, event, runner, *, provider, model):
+    """Attach a short capability hint to the outbound copy of the current input only."""
+    if not isinstance(messages, list) or not messages:
+        return messages
+    from .core_reply_perception import current_model_hint
+
+    try:
+        if provider is None:
+            provider = getattr(runner, "_attempt_provider", None) or getattr(runner, "provider", None)
+        hint = current_model_hint(event, provider, model)
+    except Exception as error:
+        logger.debug("[CompanionV2] 本轮模型感知不可用 error_type=%s", type(error).__name__)
+        return messages
+    if not hint:
+        return messages
+    index = _current_turn_start(messages)
+    if index == len(messages):
+        return messages
+    message = messages[index]
+    content = _value(message, "content")
+    if isinstance(content, str):
+        updated = content + "\n" + hint
+    elif isinstance(content, list):
+        if isinstance(message, Mapping):
+            part = {"type": "text", "text": hint}
+        else:
+            from astrbot.core.agent.message import TextPart
+            part = TextPart(text=hint).mark_as_temp()
+        updated = [*content, part]
+    else:
+        return messages
+    projected = list(messages)
+    projected[index] = _clone_message_update(message, "content", updated)
+    return projected
+
+
 def install_core_reply_wire_projection(
     event: Any,
     run_context: Any,
@@ -1361,6 +1397,10 @@ def install_core_reply_wire_projection(
                 config=config,
                 compaction_runtime=compaction_runtime,
             )
+            # A fallback attempt deliberately omits the primary request's model override.
+            projected = _project_model_perception(
+                projected, event, runner, provider=kwargs.get("provider"), model=payload.get("model"),
+            )
             _record_projection_stats(event, stats)
             async with aclosing(
                 recorded(payload, contexts=projected, streaming=streaming, **kwargs)
@@ -1402,6 +1442,11 @@ def install_core_reply_wire_projection(
                 where="runner._sanitize_contexts_for_provider",
                 config=config,
                 compaction_runtime=compaction_runtime,
+            )
+            request_model = getattr(getattr(runner, "req", None), "model", None)
+            projected = _project_model_perception(
+                projected, event, runner, provider=kwargs.get("provider"),
+                model=kwargs.get("model", args[0] if args else request_model),
             )
             _record_projection_stats(event, stats)
             return sanitizer(projected, *args, **kwargs)

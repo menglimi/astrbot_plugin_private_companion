@@ -62,6 +62,8 @@ class FakeAdb:
             ("-s", "SER123", "shell", "settings", "get", "secure", "default_input_method"):
                 "com.google.android.inputmethod.latin/com.android.inputmethod.latin.LatinIME\n",
             ("-s", "SER123", "shell", "ime", "set", "com.android.adbkeyboard/.AdbIME"): "",
+            ("-s", "SER123", "shell", "dumpsys", "activity", "service", ADB_KEYBOARD_IME):
+                "mInputStarted=true\nmStartedInputConnection=InputConnection\n",
             ("-s", "SER123", "shell", "ime", "set",
              "com.google.android.inputmethod.latin/com.android.inputmethod.latin.LatinIME"): "",
             ("-s", "SER123", "shell", "am", "broadcast", "-a", "ADB_INPUT_B64", "--es", "msg",
@@ -412,7 +414,7 @@ class ImeTextInputTests(unittest.TestCase):
         calls = [call[1:] for call in fake.calls]
         self.assertIn(("-s", "SER123", "shell", "ime", "set", ADB_KEYBOARD_IME), calls)
         self.assertIn(("-s", "SER123", "shell", "am", "broadcast", "-a", "ADB_INPUT_B64",
-                       "--es", "msg", "5L2g5aW9"), calls)
+                       "-p", "com.android.adbkeyboard", "--es", "msg", "5L2g5aW9"), calls)
         sets = [call[-1] for call in calls if "ime" in call and "set" in call]
         self.assertNotIn(self.LATIN, sets)
         scheduler.fires[0]()
@@ -486,7 +488,7 @@ class UnicodeTypingTests(unittest.TestCase):
         calls = [call[1:] for call in fake.calls]
         self.assertIn(("-s", "SER123", "shell", "input", "text", "hello%sworld"), calls)
         self.assertIn(("-s", "SER123", "shell", "am", "broadcast", "-a", "ADB_INPUT_B64",
-                       "--es", "msg", "5L2g5aW9"), calls)
+                       "-p", "com.android.adbkeyboard", "--es", "msg", "5L2g5aW9"), calls)
 
     def test_unicode_without_the_backend_is_refused(self):
         client = AdbClient("adb.exe", serial="SER123", runner=FakeAdb())
