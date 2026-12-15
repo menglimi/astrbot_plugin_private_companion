@@ -389,6 +389,43 @@ class MemoryRecoveryTests(HostFixture, unittest.IsolatedAsyncioTestCase):
         record = json.loads(self.atoms(host.application)[0]["record_json"])
         self.assertEqual(record["proposal"]["qualifiers"], {"情境": "平时"})
 
+    async def test_short_fact_repair_ignores_unbound_extras_and_preserves_real_item_id(self):
+        host, context, prepared = await self.setup_manual()
+        reflection = host.application.memory_reflection
+        proposal = {
+            "operation": "add", "predicate": "饮用偏好", "object": "不喝咖啡",
+            "representation": "暂时不喝咖啡。", "evidence_handles": ["s1"], "target": None,
+            "discourse_basis": "direct_fact", "confidence": 0.9, "supersedes_targets": [],
+            "details": [{"field": "retention", "value": "short"},
+                        {"field": "valid_from", "value": self.clock.now().isoformat()}],
+        }
+
+        async def respond(envelope):
+            repair = next((m for m in envelope.original.context.materials if m.purpose == "format_repair"), None)
+            if not repair:
+                return answered(encode({"summary": "", "proposals": [proposal]}))
+            material = json.loads(repair.payload)
+            self.assertEqual(material["allowed_item_ids"], ["item-0001"])
+            self.assertIn("valid_to", material["items"][0]["problem"]["detail"])
+            expiry = {"field": "valid_to", "value": (self.clock.now() + timedelta(days=1)).isoformat()}
+            return answered(encode({"summary": "", "proposals": [
+                {"operation": "add"}, {"item_id": "extra", "proposal": proposal},
+                {**proposal, "details": [*proposal["details"], expiry], "item_id": "item-0001"},
+            ], "pending_decisions": [{"operation_id": "unrelated", "decision": "accept"}]}))
+
+        self.model_behavior = respond
+        with self.assertLogs("companion_v2.memory.reflection_output", level="WARNING") as logs:
+            first = (await reflection.run(context, prepared["batch_id"])).unwrap()
+        self.assertEqual(first["unresolved_items"][0]["path"], "details.valid_to")
+        self.assertIn("details.valid_to", logs.output[0])
+        self.assertNotIn("咖啡", logs.output[0])
+        repair = reflection.retry(context, first["batch_id"], request_id="short-fact").unwrap()
+        fixed = (await reflection.run(context, repair["batch_id"])).unwrap()
+        self.assertEqual(fixed["state"], "complete", fixed)
+        self.assertEqual(set(fixed["receipts"]), {"item-0001"})
+        self.assertEqual(len(self.atoms(host.application)), 1)
+        self.assertEqual(reflection.status(context, prepared["batch_id"]).unwrap()["state"], "complete")
+
     async def test_repair_scope_cannot_expand_to_an_already_saved_item(self):
         host, context, prepared = await self.setup_manual()
         reflection, original = host.application.memory_reflection, self.model_behavior
@@ -529,14 +566,16 @@ class ReflectionOutputParsingTests(unittest.TestCase):
             "details": [{"field": "context_mode", "value": "轻松私聊、围绕照片的玩笑话题"},
                         {"field": "single_value", "value": "true"},
                         {"field": "polarity", "value": "不明确"},
-                        {"field": "retention", "value": "长期"},
-                        {"field": "valid_to", "value": "下周"}]}, {"fact_handles": {}})
+                        {"field": "retention", "value": "长期"}]}, {"fact_handles": {}})
 
         self.assertNotIn("context_mode", data, "自由文本的 context_mode 应回落到默认 relevant")
         self.assertIs(data["single_value"], True)
         self.assertEqual(data["polarity"], "uncertain")
         self.assertEqual(data["retention"], "durable")
-        self.assertNotIn("valid_to", data, "解析不了的时间不能带进 Proposal")
+        with self.assertRaises(OutputProblem) as invalid:
+            normalize_proposal({"details": [{"field": "valid_to", "value": "下周"}]}, {})
+        self.assertEqual(invalid.exception.path, "details.valid_to")
+        self.assertIn("ISO 8601", invalid.exception.detail)
 
         pinned = normalize_proposal({"operation": "add", "evidence_handles": ["s1"],
             "details": [{"field": "context_mode", "value": "置顶"}]}, {"fact_handles": {}})

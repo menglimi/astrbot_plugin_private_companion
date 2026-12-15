@@ -171,6 +171,11 @@ def repair_material(row):
     result = json.loads(row["result_json"] or "{}")
     rejected = result.get("rejected", [])
     if rejected:
+        for item in rejected:
+            problem = item.get("problem") or {}
+            if problem.get("code") == "invalid_proposal" and not problem.get("detail"):
+                problem["detail"] = ("旧记录缺少字段诊断，请核对提案结构、证据编号和有效期。"
+                                     "retention=short 时在 details 中补充带时区的 valid_to。")
         return {"items": rejected, "issues": result.get("issues", []),
                 "instruction": "只修复这些原编号的待处理项，逐条对照 problem.code 与 problem.detail 修正字段格式或取值；已保存项不在此次范围内。缺失信息回查本批次来源，不猜编号或版本。"}
     return {"previous_output": result.get("raw_output", {}).get("text", ""),
