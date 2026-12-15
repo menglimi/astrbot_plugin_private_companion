@@ -95,7 +95,8 @@ _CONNECT_TIMEOUT_TYPES = frozenset({"ConnectTimeout", "PoolTimeout"})
 _CONNECT_FAILED_TYPES = frozenset({"ConnectError", "UnsupportedProtocol"})
 ACCOUNT_OFFLINE_DEFER_SECONDS = 15.0
 TRANSIENT_UPSTREAM_FALLBACK_STATUSES = frozenset({429, 500, 502, 503, 504, 520, 521, 522, 524, 530})
-CALENDAR_FALLBACK_MIN_SECONDS = 5
+BACKGROUND_FALLBACK_MIN_SECONDS = 5
+BACKGROUND_FALLBACK_RESERVE_SECONDS = 30
 BACKGROUND_VALIDATION_RETRY_FORMATS = frozenset({"calendar_planning", "role_state"})
 MAX_BACKGROUND_VALIDATION_RETRIES = 1
 VALIDATION_RETRY_MIN_SECONDS = 5
@@ -727,9 +728,10 @@ class LocalModelGateway:
                     require(sources.validate_reference(reference, observed_at=at))
 
         not_started_attempts: list[dict] = []
-        calendar_timeout_fallback = (
+        # A tool-less background task has committed nothing yet, so a timeout can try the next provider.
+        background_timeout_fallback = (
             allow_fallback and len(providers) > 1 and round_no == 0
-            and run.task.spec.kind == "calendar.plan" and envelope.original.output_format == "calendar_planning"
+            and plan.audit["profile"]["lane"] == Lane.BACKGROUND.value
             and not envelope.tools and on_reply_prefix is None
         )
         configured_timeout = plan.audit["timeout_seconds"] if timeout_seconds is None else timeout_seconds
@@ -741,14 +743,16 @@ class LocalModelGateway:
             position = round_no * plan.provider_slot_stride + provider_position
             await asyncio.to_thread(before_dispatch)
             provider_timeout = configured_timeout
-            if calendar_timeout_fallback or len(plan.providers) > 2:
+            if background_timeout_fallback or len(plan.providers) > 2:
                 remaining = (run.task.spec.deadline_at - self.tasks.now()).total_seconds()
-                if remaining <= 0 or (provider_position > 0 and remaining < CALENDAR_FALLBACK_MIN_SECONDS):
+                if remaining <= 0 or (provider_position > 0 and remaining < BACKGROUND_FALLBACK_MIN_SECONDS):
                     raise TaskError("model_timeout", "the task has no time remaining for another provider attempt")
                 provider_timeout = min(configured_timeout, remaining)
-                if (calendar_timeout_fallback and provider_position + 1 < len(plan.providers)
-                        and remaining > 2 * CALENDAR_FALLBACK_MIN_SECONDS):
-                    provider_timeout = min(provider_timeout, remaining - CALENDAR_FALLBACK_MIN_SECONDS - 1)
+                if background_timeout_fallback and provider_position + 1 < len(plan.providers):
+                    if remaining > BACKGROUND_FALLBACK_RESERVE_SECONDS + BACKGROUND_FALLBACK_MIN_SECONDS:
+                        provider_timeout = min(provider_timeout, remaining - BACKGROUND_FALLBACK_RESERVE_SECONDS)
+                    elif remaining > 2 * BACKGROUND_FALLBACK_MIN_SECONDS:
+                        provider_timeout = min(provider_timeout, remaining - BACKGROUND_FALLBACK_MIN_SECONDS - 1)
             logger.debug("[CompanionV2][开发者追踪] 模型网关回合开始 task=%s round=%d provider=%s position=%d output_format=%s",
                          run.task.task_id, round_no, provider.binding, position, envelope.original.output_format)
             try:
@@ -846,11 +850,11 @@ class LocalModelGateway:
                     ProviderResponse("unknown", failure=ModelFailure.TIMEOUT),
                     observed_at=self.tasks.now(), latency_ms=(perf_counter() - started) * 1000,
                 )
-                if calendar_timeout_fallback and provider_position + 1 < len(plan.providers):
+                if background_timeout_fallback and provider_position + 1 < len(plan.providers):
                     remaining = (run.task.spec.deadline_at - self.tasks.now()).total_seconds()
-                    if remaining >= CALENDAR_FALLBACK_MIN_SECONDS:
-                        logger.info("[CompanionV2] 日程规划模型等待超时，尝试备用模型 task=%s provider=%s",
-                                    run.task.task_id, provider.binding.provider)
+                    if remaining >= BACKGROUND_FALLBACK_MIN_SECONDS:
+                        logger.info("[CompanionV2] 后台模型等待超时，尝试备用模型 task=%s kind=%s provider=%s",
+                                    run.task.task_id, run.task.spec.kind, provider.binding.provider)
                         continue
                 raise TaskError("model_timeout", "provider wait timed out; original result is unknown") from error
             except asyncio.CancelledError:
