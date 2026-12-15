@@ -11,6 +11,7 @@ from uuid import uuid4
 from companion_v2.execution.models import TaskContext, TaskError, TaskSpec, digest, encode, require, stamp
 from companion_v2.execution.service import TaskSupervisor, outcome
 from companion_v2.agenda.planning_config import configured_annual_calendars
+from companion_v2.proactive.contact_pause import resume_on_input
 from companion_v2.proactive.configuration import GROUP as CONTACT_CONFIGURATION_GROUP
 from companion_v2.proactive.configuration import target_for as contact_configuration_target_for
 from companion_v2.proactive.date_context import INSTRUCTION as IMPORTANT_DATES_INSTRUCTION
@@ -371,6 +372,7 @@ class ConversationMessages:
                 raise TaskError("message_batch_full", "input batch reached its bounded message count")
             connection.execute("INSERT INTO conversation_inputs VALUES (?, ?, ?, ?, ?, 0)",
                                (event.scoped_key, batch_id, count + 1, encode(event), event_hash))
+            resume_on_input(connection, context, event)
             if observers:
                 for observer in observers:
                     try:

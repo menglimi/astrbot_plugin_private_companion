@@ -127,7 +127,7 @@ def private_tool_group(owner: str, action: str) -> str:
         return "evidence"
     if owner == "agenda":
         return "agenda"
-    if owner in ("calendar", "state_review"):
+    if owner in ("calendar", "state_review", "contact_pause"):
         return "calendar"
     if owner == "memory":
         return "memory"
@@ -258,6 +258,18 @@ PHONE_SCREEN_SPEC = ToolSpec(
     encode({"type": "object", "properties": {
         "question": {"type": "string", "minLength": 1, "maxLength": 500, "description": "用户对手机当前画面的具体问题。"},
     }, "required": ["question"], "additionalProperties": False}))
+
+CONTACT_PAUSE_SPEC = ToolSpec(
+    "pause_proactive_contact",
+    "在私聊中明确约好先别主动打扰时，随本次回复设置或改期。等对方回来找你用 until_message，"
+    "约好具体时间后再聊用 until_time。到时恢复正常调度，已预约的提醒照常。"
+    "对方只是去忙、允许随时联系或只想搁置某个话题时，照常聊天。"
+    "用 status 查看约定，对方明确提前结束暂停时用 cancel。只管理这个私聊里的约定。",
+    encode({"type": "object", "properties": {
+        "action": {"type": "string", "enum": ["until_message", "until_time", "status", "cancel"]},
+        "until": {"type": "string", "description": "仅 until_time 提供，按约定时区填写带偏移的 ISO 8601 日期时间。"},
+    }, "required": ["action"], "additionalProperties": False}))
+
 
 STATE_REVIEW_SPEC = ToolSpec(
     "schedule_state_review",
@@ -574,6 +586,9 @@ class CoreReplyToolSession:
                     pass
                 else:
                     offered.append(_OfferedTool(STATE_REVIEW_SPEC, "state_review"))
+            if (_field(self.prepared, "native_input") is not None
+                    and getattr(getattr(app, "proactive", None), "preferences", None) is not None):
+                offered.append(_OfferedTool(CONTACT_PAUSE_SPEC, "contact_pause"))
             for owner in ("growth", "relationships", "timeline"):
                 reader = getattr(tools, owner, None)
                 if reader is not None:
@@ -995,6 +1010,15 @@ class CoreReplyToolSession:
                         lambda _: wardrobe.execute(self.context, self.turn_id, call_id, arguments)[0])
                 else:
                     result, _ = wardrobe.execute(self.context, self.turn_id, "read", arguments)
+            elif offered.owner == "contact_pause":
+                from companion_v2.proactive.contact_pause import command as pause_contact
+                original = _field(self.prepared, "native_input")
+                if arguments["action"] == "status":
+                    result = pause_contact(self.application, self.context, original, **arguments)
+                else:
+                    result = executor_for(self.application).local(
+                        self, native_call_id(wrapper, action, arguments), action, arguments,
+                        lambda _: pause_contact(self.application, self.context, original, **arguments))
             elif offered.owner == "state_review":
                 maintenance = self.application.state_maintenance
                 if arguments["action"] == "status":

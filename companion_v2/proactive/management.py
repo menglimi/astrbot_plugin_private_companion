@@ -37,7 +37,9 @@ class ContactManagement:
         snapshot = require(self.app.configuration.read(operator, target=target_for(self.context),
                                                         group_id=GROUP, observed_at=now))
         settings = {key.removeprefix(GROUP + "."): value for key, value in snapshot.values.items()}
-        preferences = ContactPreferences(snapshot, settings, now)
+        from .contact_pause import current as contact_agreement
+        preferences = ContactPreferences(snapshot, settings, now, paused_by_agreement=contact_agreement(
+            self.app.runtime, self.context, now) is not None)
         access = self.app.proactive.preferences.read(self.context, observed_at=now)
         text_access = self.app.tasks.identity.authorize(self.context.actor, scope=self.context.scope,
                                                          capability="text", observed_at=now)

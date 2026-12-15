@@ -14,6 +14,7 @@ from companion_v2.conversation.reply_settings import GROUP as REPLY_GROUP, OWNER
 from companion_v2.execution.models import TaskError, digest, require
 from companion_v2.execution.service import outcome
 from companion_v2.foundation.refs import OperationRef, ScopeKind, VersionRef
+from companion_v2.proactive import contact_pause
 from companion_v2.proactive.configuration import target_for
 from companion_v2.proactive.rhythm_configuration import relationship_target_for
 from companion_v2.storage.models import OperationState
@@ -72,6 +73,7 @@ class PrivateContactManagement(ProactiveContactManagement):
     @outcome
     def status(self, operator):
         status = require(super().status(operator))
+        status["contact_agreement"] = contact_pause.current(self.app.runtime, self.context, self.app.now())
         schedule = getattr(self.app, "contact_schedule", None)
         if schedule is not None:
             status["schedule_diagnostic"] = schedule.diagnostic_for(

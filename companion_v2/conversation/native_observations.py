@@ -409,6 +409,8 @@ class NativeConversationObservations:
 
     def _observe_input(self, connection, context, event, text, *, awareness_enabled=False, peer_count=0,
                        quote_sender_ids=(), defer_expression_feedback=False):
+        from companion_v2.proactive.contact_pause import resume_on_input
+        resume_on_input(connection, context, event)
         for name in ("acquaintance", "habits"):
             owner = getattr(self.messages, name, None)
             if owner is not None:

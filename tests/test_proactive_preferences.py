@@ -1,17 +1,107 @@
 from dataclasses import replace
 from datetime import timedelta
+from types import SimpleNamespace
 import unittest
 
 from companion_v2.configuration.models import ConfigLayer, ConfigTarget, fingerprint
 from companion_v2.diagnostics.models import restore_target
+from companion_v2.conversation.native_observations import NativeConversationObservations
+from companion_v2.execution.models import TaskError
 from companion_v2.foundation.refs import OperationRef, ReferenceValidationError, SubjectKind, SubjectRef, VersionRef
 from companion_v2.identity_policy.personas import ConversationRoute
 from companion_v2.proactive.configuration import GROUP, PURPOSES, target_for
+from companion_v2.proactive.contact_pause import command
 from tests.proactive_support import ContactFixture
 from tests.test_management_access import INSTALLATION, NOW, ROLE, SCOPE
+from tests.test_proactive_post_reply_cooldown import _native_input
+
+
+def replace_input(item, **changes):
+    return SimpleNamespace(**{**vars(item), **changes})
 
 
 class ContactPreferenceTests(ContactFixture, unittest.IsolatedAsyncioTestCase):
+    async def test_contact_agreement_waits_for_next_real_message_and_rejects_late_tool(self):
+        app = await self.enabled()
+        context = self.contact_context()
+        observations = NativeConversationObservations(app.messages)
+        original = _native_input(context, "recording", "等我回来找你", NOW)
+        observations.capture_input(context, original, turn_id="recording")
+        command(app, context, original, action="until_message")
+        self.clock.advance(timedelta(seconds=5))
+        observations.capture_input(context, original, turn_id="recording")
+        observations.capture_output(context, turn_id="recording", event_id="answer", text="好呀",
+                                    at=self.clock.now(), state="send_returned")
+        self.assertEqual(self.preferences(app).reason("greeting"), "proactive_paused")
+        self.assertFalse(self.preferences(app, self.other_window_context()).paused_by_agreement)
+        self.assertFalse((await self.contact(app)).is_success)
+        self.assertEqual(self.called, [])
+        self.assertTrue(app.proactive._policy(context, "reminder", self.clock.now(),
+                                            explicit_reminder=True).paused_by_agreement)
+        returned = _native_input(context, "returned", "录完了", self.clock.now())
+        observations.capture_input(context, returned, turn_id="returned")
+        self.assertIsNone(self.preferences(app).reason("chat"))
+        with self.assertRaises(TaskError) as stale:
+            command(app, context, original, action="until_message")
+        self.assertEqual(stale.exception.code, "contact_conversation_changed")
+        self.assertIsNone(self.preferences(app).reason("chat"))
+
+    async def test_contact_agreement_time_survives_input_and_restart(self):
+        app = await self.enabled()
+        context = self.contact_context()
+        original = _native_input(context, "meeting", "四点以后再聊", NOW)
+        deadline = NOW + timedelta(hours=1)
+        with self.assertRaises(TaskError):
+            command(app, context, original, action="until_time", until="2026-12-14T16:00")
+        command(app, context, original, action="until_time", until=deadline.isoformat())
+        self.clock.advance(timedelta(minutes=2))
+        question = _native_input(context, "question", "之前那份表在哪", self.clock.now())
+        NativeConversationObservations(app.messages).capture_input(context, question, turn_id="question")
+        await app.close()
+        reopened = self.host(runtime=self.open_runtime()).application
+        self.assertEqual(self.preferences(reopened).reason("chat"), "proactive_paused")
+        self.assertIsNone(self.preferences(reopened, at=deadline).reason("chat"))
+
+    async def test_contact_agreement_set_at_dispatch_stops_generated_message(self):
+        app = await self.enabled()
+        context = self.contact_context()
+        original = _native_input(context, "meeting", "等我再找你", NOW)
+        dispatched = []
+
+        async def checked(envelope):
+            command(app, context, original, action="until_message")
+            try:
+                envelope.before_dispatch()
+            except TaskError as error:
+                self.assertEqual(error.code, "proactive_paused")
+                return self.receipt(envelope, "not_sent")
+            dispatched.append(envelope)
+            return self.receipt(envelope)
+
+        self.send_behavior = checked
+        task = (await self.contact(app)).unwrap().task
+        await self.delivery_state(app, task.task_id, "failed")
+        self.assertEqual(dispatched, [])
+        self.assertTrue(self.preferences(app).paused_by_agreement)
+
+    async def test_contact_agreement_from_telegram_burst_ignores_its_own_items(self):
+        app = await self.enabled()
+        context = self.contact_context()
+        observations = NativeConversationObservations(app.messages)
+        items = tuple(replace_input(_native_input(context, str(100 + index), text, NOW), telegram_burst=())
+                      for index, text in enumerate(("我去开会", "开完再说", "等我找你")))
+        original = replace_input(items[0], event_id="burst-parent", telegram_burst=items,
+                                 merged_event_ids=tuple(item.event_id for item in items))
+        observations.capture_input(context, items[0], turn_id="burst")
+        command(app, context, original, action="until_message")
+        # The burst's other rows are recorded after the agreement commits.
+        observations.capture_input(context, original, turn_id="burst")
+        self.assertTrue(self.preferences(app).paused_by_agreement)
+        command(app, context, original, action="until_message")
+        returned = _native_input(context, "200", "开完了", self.clock.now())
+        observations.capture_input(context, returned, turn_id="returned")
+        self.assertFalse(self.preferences(app).paused_by_agreement)
+
     async def test_four_layers_are_stable_and_old_window_keys_are_unchanged(self):
         context = self.contact_context()
         window = target_for(context)
