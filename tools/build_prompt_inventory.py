@@ -128,6 +128,8 @@ CURATED = {
         "已发主动消息的承接口径", "私聊且有投递记录", "system"),
     ("astrbot_host/fish_audio.py", "DRAMA_DIRECTION"): (
         "Drama 3 表演与语气指令", "fishaudio Provider 且模型 drama-3", "system"),
+    ("companion_v2/system_prompts/catalog.py", "BREEZE_DIRECTION"): (
+        "Breeze 非语言标签与表演说明", "breezeblue_tts_api Provider", "system"),
     ("native_extensions/together/common.py", "BASE_REALTIME_PROMPT"): (
         "实时共处的基础说话规则", "together 房间内任一轮对话", "system"),
     ("native_extensions/together/common.py", "CALL_CONNECTED_CONTEXT_PROMPT"): (

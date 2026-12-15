@@ -271,6 +271,7 @@ def build_preview():
             _setting("voice_drama", "使用 Drama 3 朗读", trigger_condition="本轮朗读引擎为 FishAudio Drama 3 时"),
             _setting("voice_s3_pro", "使用 S3 Pro 朗读", trigger_condition="语音模型为 Fish Audio S3 Pro 时"),
             _setting("voice_indextts", "使用 IndexTTS2 朗读", trigger_condition="本轮朗读引擎为 IndexTTS2 时"),
+            _setting("voice_breeze", "使用 Breeze 朗读", trigger_condition="本轮朗读引擎为 Breeze 时"),
         ),
         _scene(
             "contact",

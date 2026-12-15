@@ -43,12 +43,21 @@ _BOUNDARY_FLAG_STRAY = re.compile(
     rf"(?is){_PROTOCOL_LT}\s*/?\s*{BOUNDARY_FLAG_TAG_NAME}\b[^>]*?{_PROTOCOL_GT}"
 )
 _REASON_ATTR = re.compile(r"""(?:^|\s)reason\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s/>]+))""", re.I)
+# Breeze's <pc_instr>…</pc_instr> is engine-only performance direction: it is
+# never displayed or spoken, so a segmentation or streaming boundary must never
+# land inside it.  The fullwidth and HTML-escaped spellings are protected too,
+# because a provider may normalise the tag without normalising the model's prose.
+_PC_INSTR_LT = r"(?:<|＜|&lt;|&#0*60;|&#x0*3c;)"
+_PC_INSTR_GT = r"(?:>|＞|&gt;|&#0*62;|&#x0*3e;)"
 _LITERALS = re.compile(
     r"(?P<url>(?:https?://|www\.)[^\s<>。！？，]+)"
     r"|<(?P<tag>image|img|video|audio|voice|record|file)\b[^>]*>.*?</(?P=tag)\s*>"
     rf"|{_PROTOCOL_LT}\s*{VOICE_TAG_NAME_PATTERN}\b[^>]*?{_PROTOCOL_GT}.*?"
     rf"{_PROTOCOL_LT}\s*/\s*{VOICE_TAG_NAME_PATTERN}\s*{_PROTOCOL_GT}"
     rf"|{_PROTOCOL_LT}\s*{VOICE_TAG_NAME_PATTERN}\b[^>]*?{_PROTOCOL_GT}"
+    rf"|{_PC_INSTR_LT}\s*pc[\s._-]*instr\b[^>＞]*?{_PC_INSTR_GT}.*?"
+    rf"{_PC_INSTR_LT}\s*/\s*pc[\s._-]*instr\s*{_PC_INSTR_GT}"
+    rf"|{_PC_INSTR_LT}\s*pc[\s._-]*instr\b[^>＞]*?{_PC_INSTR_GT}"
     r"|<(?:image|img|video|audio|voice|record|file|pc_tts|tts)\b[^>]*>",
     re.IGNORECASE | re.DOTALL,
 )
@@ -237,6 +246,10 @@ _CONTROL_TAG_SPECS = (
     ("pc_reaction_expression", True, ()),
     ("pc_meta", True, ()),
     ("pc_member_safety", True, ()),
+    # <pc_instr> is engine-only performance direction: it must never leak as
+    # body text, and an unclosed tail is truncated like the other hidden
+    # control families rather than left for the namespace fallback.
+    ("pc_instr", True, ()),
     ("personality_sync", True, ()),
     ("tts", False, ("pc_tts",)),
     ("thinking", False, ()),

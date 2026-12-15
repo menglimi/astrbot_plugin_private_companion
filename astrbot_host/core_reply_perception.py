@@ -74,6 +74,7 @@ from companion_v2.adapters.astrbot.voice_stt import (
     trusted_stt_extra_with_source,
 )
 
+from .breeze_audio import is_breeze
 from .core_reply import CORE_REPLY_CONTEXT_EXTRA, assert_core_reply_connection
 from .core_reply_context import (
     CURRENT_TIME_MEANING,
@@ -785,9 +786,12 @@ async def _tts_route(native_context, event, prepared):
             route["model"] = model
         route["drama_3_directions"] = (
             provider_type == "fishaudio_tts_api" and model.casefold() == "drama-3")
+        # Breeze 没有 drama-3 那样的模型前置条件，能否用方向只看 Provider 类型。
+        route["breeze_directions"] = is_breeze(provider_type)
     else:
         route["reason"] = reason
         route["drama_3_directions"] = False
+        route["breeze_directions"] = False
     return route
 
 
