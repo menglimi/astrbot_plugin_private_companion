@@ -236,8 +236,58 @@ class S3ProHTTPError(RuntimeError):
         super().__init__(f"Fish Audio S3 Pro HTTP {status_code}")
 
 
+_S3_PRO_RETRYABLE_STATUSES = frozenset({429, 502, 503, 504})
+
+
+async def close_s3_pro_client(provider) -> None:
+    """Close any pooled httpx.AsyncClient cached on ``provider``."""
+    entry = getattr(provider, "_s3_pro_client_entry", None)
+    try:
+        setattr(provider, "_s3_pro_client_entry", None)
+    except Exception:
+        pass
+    if isinstance(entry, tuple) and len(entry) >= 2:
+        client = entry[1]
+        aclose = getattr(client, "aclose", None)
+        if callable(aclose) and not getattr(client, "is_closed", False):
+            try:
+                await aclose()
+            except Exception:
+                pass
+
+
+def _get_or_create_s3_pro_client(provider, async_client_cls):
+    loop = asyncio.get_running_loop()
+    key = (
+        str(getattr(provider, "api_base", "") or ""),
+        str(getattr(provider, "proxy", "") or ""),
+        getattr(provider, "timeout", None),
+        id(loop),
+    )
+    entry = getattr(provider, "_s3_pro_client_entry", None)
+    if (
+        isinstance(entry, tuple)
+        and len(entry) == 2
+        and entry[0] == key
+        and entry[1] is not None
+        and not getattr(entry[1], "is_closed", False)
+    ):
+        return entry[1], False
+    client = async_client_cls(
+        base_url=provider.api_base,
+        proxy=provider.proxy or None,
+        timeout=provider.timeout,
+    )
+    try:
+        setattr(provider, "_s3_pro_client_entry", (key, client))
+    except Exception:
+        return client, True
+    return client, False
+
+
 async def synthesize_s3_pro(provider, text, *, model, language, max_bytes):
-    """Send the S3 request with AstrBot's voice selection and transport settings."""
+    """Send the S3 request with pooled connection reuse and 429/5xx/connect retries."""
+    import httpx
     from httpx import AsyncClient, Headers
     import ormsgpack
 
@@ -250,23 +300,36 @@ async def synthesize_s3_pro(provider, text, *, model, language, max_bytes):
     headers = Headers(provider.headers)
     headers.update({"model": model, "content-type": "application/msgpack"})
     body = ormsgpack.packb(payload)
-    async with AsyncClient(base_url=provider.api_base, proxy=provider.proxy or None,
-                           timeout=provider.timeout) as client:
+    retryable_errors = (
+        httpx.ConnectError,
+        httpx.ConnectTimeout,
+        httpx.ReadTimeout,
+        httpx.RemoteProtocolError,
+    )
+    client, ephemeral = _get_or_create_s3_pro_client(provider, AsyncClient)
+    try:
         for retry_delay in (0.4, 0.8, None):
-            async with client.stream("POST", "/tts", headers=headers, content=body) as response:
-                status = response.status_code
-                if status == 200:
-                    if not response.headers.get("content-type", "").lower().startswith("audio/"):
-                        raise ValueError("Fish Audio S3 Pro returned an unexpected content type")
-                    audio = bytearray()
-                    async for chunk in response.aiter_bytes():
-                        audio.extend(chunk[:max_bytes + 1 - len(audio)])
-                        if len(audio) > max_bytes:
-                            break
-                    return bytes(audio)
-                if status != 429 or retry_delay is None:
-                    raise S3ProHTTPError(status)
+            try:
+                async with client.stream("POST", "/tts", headers=headers, content=body) as response:
+                    status = response.status_code
+                    if status == 200:
+                        if not response.headers.get("content-type", "").lower().startswith("audio/"):
+                            raise ValueError("Fish Audio S3 Pro returned an unexpected content type")
+                        audio = bytearray()
+                        async for chunk in response.aiter_bytes():
+                            audio.extend(chunk[:max_bytes + 1 - len(audio)])
+                            if len(audio) > max_bytes:
+                                break
+                        return bytes(audio)
+                    if status not in _S3_PRO_RETRYABLE_STATUSES or retry_delay is None:
+                        raise S3ProHTTPError(status)
+            except retryable_errors:
+                if retry_delay is None:
+                    raise
             await asyncio.sleep(retry_delay * uniform(0.8, 1.2))
+    finally:
+        if ephemeral:
+            await client.aclose()
 
 
 def supports_singsing(provider):
