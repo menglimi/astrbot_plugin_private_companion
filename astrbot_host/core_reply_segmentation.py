@@ -17,6 +17,7 @@ from companion_v2.conversation.segment_control import (
 )
 from companion_v2.conversation.stream_segments import TextSegmentStream
 from companion_v2.conversation.text_processing import InternalExpressionProtocolFilter
+from companion_v2.conversation.voice_markup import strip_turn_instructions
 from companion_v2.conversation.voice_reply import (
     AuthoredSpeech, VoiceReplyPolicy, strip_breeze_body_cues, strip_voice_markup,
 )
@@ -34,9 +35,11 @@ from .core_reply_presentation import (
     strip_internal_expression_message, strip_plaintext_tool_calls,
 )
 from .core_reply_voice import (
+    _cleanup_voice_policy,
     cancel_core_voice_segment_prefetch,
     capture_core_voice_message,
     init_core_voice_segment_prefetch,
+    remember_core_voice_instructions,
 )
 
 
@@ -204,6 +207,15 @@ def _strip_breeze_body(chain):
     for index, part in enumerate(chain):
         if isinstance(part, Plain) and type(part.text) is str:
             cleaned = strip_breeze_body_cues(part.text)
+            if cleaned != part.text:
+                chain[index] = Plain(cleaned)
+
+
+def _strip_turn_instructions_chain(chain):
+    """Drop <pc_instr> notes and the lines they alone occupied from each Plain part."""
+    for index, part in enumerate(chain):
+        if isinstance(part, Plain) and type(part.text) is str:
+            cleaned = strip_turn_instructions(part.text)
             if cleaned != part.text:
                 chain[index] = Plain(cleaned)
 
@@ -771,6 +783,13 @@ async def send_managed_core_stream(event, generator):
             if callable(squash):
                 squash()
             capture_core_reaction_intent(event, buffered)
+            # pc_instr 属于内部协议标签，下面的协议清洗会把它删掉；先从原文收下整轮说明。
+            # 有语音策略时再按 capture_core_voice_message 自己的语义剥掉说明独占的行，
+            # 免得协议清洗只删标签、留下一个空的首行。
+            remember_core_voice_instructions(
+                event, "".join(part.text for part in buffered.chain if isinstance(part, Plain)))
+            if isinstance(_cleanup_voice_policy(prepared), VoiceReplyPolicy):
+                _strip_turn_instructions_chain(buffered.chain)
             buffered = strip_internal_expression_message(buffered)
             if buffered is None:
                 return None
@@ -778,6 +797,9 @@ async def send_managed_core_stream(event, generator):
             voice_policy = prepared.get("voice_reply_policy")
             if not isinstance(voice_policy, VoiceReplyPolicy):
                 buffered = _strip_stray_voice_markup_chain(buffered)
+            # 流式回复不经过 prepare_core_result_decoration，Breeze 正文标签只能在这里剥。
+            if prepared.get("voice_provider_is_breeze") and isinstance(getattr(buffered, "chain", None), list):
+                _strip_breeze_body(buffered.chain)
             if buffered is None or not has_reply_body(getattr(buffered, "chain", ())):
                 return None
             # Core streaming can bypass decorators; arm segmentation and the
@@ -805,6 +827,8 @@ async def send_managed_core_stream(event, generator):
         def _on_control_block(canonical, _attrs, _body, raw):
             if canonical == "pc_reaction_expression":
                 capture_core_reaction_intent(event, raw)
+            elif canonical == "pc_instr":
+                remember_core_voice_instructions(event, raw)
 
         protocol = InternalExpressionProtocolFilter(on_block=_on_control_block)
 

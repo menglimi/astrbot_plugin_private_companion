@@ -76,6 +76,34 @@ class CoreGroupSegmentationTests(unittest.IsolatedAsyncioTestCase):
             sleep_mock.assert_awaited()
             self.assertEqual(sleep_mock.await_args.args[0], 0.8)
 
+    async def test_buffered_breeze_stream_harvests_pc_instr_and_strips_body_cues(self):
+        from astrbot_host.core_reply_segmentation import send_managed_core_stream
+        from astrbot_host.core_reply_voice import TURN_INSTRUCTIONS_KEY
+        from companion_v2.conversation.voice_reply import VoiceReplyPolicy
+
+        event = self.prepare(channel="private", streaming=True)
+        event.get_platform_name = lambda: "telegram"
+        core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+        core["prepared"]["voice_reply_policy"] = VoiceReplyPolicy(
+            generation_mode="model_tag", trigger_mode="always")
+        core["prepared"]["voice_provider_is_breeze"] = True
+        activate_core_reply_delivery_guard(event)
+
+        # 没有 on_llm_response：流式交付是唯一的出站边界。标签外正文与朗读不同，
+        # 才不会被 separate_spoken 的去重顺手抹掉 [叹气]。
+        async def chunks():
+            yield MessageChain([Plain("<pc_instr>语气轻快</pc_instr>\n[叹气]今天下班了。<pc_tts>好累呀[叹气]</pc_tts>")])
+
+        await send_managed_core_stream(event, chunks())
+        texts = [part.text for args, _ in event.sent for part in args[0].chain if isinstance(part, Plain)]
+        self.assertTrue(texts)
+        sent = "".join(texts)
+        self.assertNotIn("[叹气]", sent)
+        self.assertNotIn("pc_instr", sent)
+        self.assertFalse(sent.startswith("\n"), sent)
+        self.assertIn("今天下班了。", sent)
+        self.assertEqual(core[TURN_INSTRUCTIONS_KEY], "语气轻快")
+
     async def test_concurrent_group_turns_skip_inter_segment_sleep_to_prevent_interleaving(self):
         from unittest.mock import AsyncMock, patch
         from astrbot_host.core_reply_tracking import CORE_REPLY_TRACKING_EXTRA
