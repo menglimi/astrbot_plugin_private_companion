@@ -17,6 +17,7 @@ from companion_v2.decision.prompt import (
 )
 from companion_v2.delivery.history import CONTEXT_INSTRUCTION
 from companion_v2.execution.models import digest, encode, stamp
+from companion_v2.execution.sap_json_repair import parse_json_dict_tolerant
 from companion_v2.system_prompts.background_rules import (
     PROACTIVE_JUDGE_FORMAT,
     PROACTIVE_JUDGE_GUIDANCE,
@@ -263,10 +264,27 @@ def judge_request(job, *, prompt_overrides=None):
 
 def judge_output(text):
     """A strictly bounded judgement; anything else is an unusable answer."""
-    data = json.loads(text)
+    if not isinstance(text, str):
+        raise ValueError("judgement must use its explicit decision, score and reason contract")
+    try:
+        raw_data = json.loads(text)
+    except ValueError as strict_error:
+        sap = parse_json_dict_tolerant(
+            text,
+            schema_hint={"type": "object", "required": ["decision", "score", "reason"]},
+        )
+        if not sap.ok or type(sap.value) is not dict:
+            raise ValueError("judgement must use its explicit decision, score and reason contract") from strict_error
+        raw_data = sap.value
     required = {"decision", "score", "reason"}
-    if (not isinstance(data, dict) or not required <= set(data) <= required | {"category", "text"}
-            or data["decision"] not in DECISIONS or type(data["score"]) is not int
+    if not isinstance(raw_data, dict) or not required <= set(raw_data) <= required | {"category", "text"}:
+        raise ValueError("judgement must use its explicit decision, score and reason contract")
+    data = {
+        key: value
+        for key, value in raw_data.items()
+        if key in required or value is not None
+    }
+    if (data["decision"] not in DECISIONS or type(data["score"]) is not int
             or not 0 <= data["score"] <= 100
             or type(data["reason"]) is not str or not 1 <= len(data["reason"].strip()) <= 200):
         raise ValueError("judgement must use its explicit decision, score and reason contract")
@@ -279,7 +297,10 @@ def judge_output(text):
             raise ValueError("a wording revision requires one bounded body")
         revision = revision.strip()
     elif "text" in data:
-        raise ValueError("only wording revisions may supply body text")
+        if revision is None or (type(revision) is str and not revision.strip()):
+            revision = None
+        else:
+            raise ValueError("only wording revisions may supply body text")
     return decision, data["score"], data["reason"].strip(), category, revision
 
 
@@ -308,7 +329,8 @@ class PersonaJudge:
         if row is None:
             return None
         try:
-            previous = json.loads(row["record_json"])["judge"]
+            record = json.loads(row["record_json"])
+            previous = record["judge"] if isinstance(record, dict) else None
         except (KeyError, TypeError, ValueError):
             return None
         if (not isinstance(previous, dict) or previous.get("failure")
@@ -340,14 +362,18 @@ class PersonaJudge:
                 WHERE contact_id = ?""", (contact_id,)).fetchone()
             if row is None or row["origin_key"] != origin_key:
                 return False
-            data = json.loads(row["record_json"])
-            if data.get("decision") != "judge_pending":
+            try:
+                data = json.loads(row["record_json"])
+            except (TypeError, ValueError):
+                return False
+            if not isinstance(data, dict) or data.get("decision") != "judge_pending":
                 return False
             data["decision"] = "skip"
             data["skip_reason"] = data.get("skip_reason") or (
                 "proactive_disabled" if failure == "proactive_disabled" else "persona_review"
             )
-            data["judge"] = {**(data.get("judge") or {}), "state": "resolved", "decision": "drop",
+            existing_judge = data.get("judge") if isinstance(data.get("judge"), dict) else {}
+            data["judge"] = {**existing_judge, "state": "resolved", "decision": "drop",
                              "score": 0, "allowed": False, "reason": reason, "failure": failure,
                              "cached": False}
             connection.execute("UPDATE proactive_contacts SET record_json = ? WHERE contact_id = ?",

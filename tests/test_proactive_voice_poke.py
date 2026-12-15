@@ -102,10 +102,14 @@ class ProactiveVoicePokeTests(ContactFixture, unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(ValueError):
                     contact_output(json.dumps(decision, ensure_ascii=False))
         for decision in ({"decision": "skip", "text": "", "voice_intent": True},
-                         {"decision": "skip", "text": "", "poke_intent": False}):
+                         {"decision": "skip", "text": "", "poke_intent": True}):
             with self.subTest(decision=decision):
                 with self.assertRaises(ValueError):
                     contact_output(json.dumps(decision, ensure_ascii=False))
+        # Explicit falsy/null flags on skip are tolerated (strict-schema models emit all keys).
+        self.assertEqual(contact_output(json.dumps(
+            {"decision": "skip", "text": "", "voice_intent": False, "poke_intent": False},
+            ensure_ascii=False)), (None, None))
         self.assertEqual(contact_output(json.dumps(
             {"decision": "send", "text": "正文", "voice_intent": True, "poke_intent": False},
             ensure_ascii=False)), ("正文", None))
