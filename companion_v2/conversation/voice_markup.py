@@ -119,10 +119,11 @@ def extract_pc_instructions(text):
     spans = _voice_span_ranges(text)
     heads = _voice_span_heads(text)
     instructions, budget = [], MAX_PC_INSTRUCTION_CHARS
-    for match in _PC_INSTR_RE.finditer(text):
+    # Markdown code is sample text: a tag quoted there is never a note.
+    for match in _PC_INSTR_RE.finditer(_code_masked(text)):
         if _inside_voice_span(match, spans) and match.start() not in heads:
             continue
-        body = " ".join(match.group("instr_body").split())
+        body = " ".join(text[match.start("instr_body"):match.end("instr_body")].split())
         if not body:
             continue
         if len(body) > budget:
@@ -134,39 +135,79 @@ def extract_pc_instructions(text):
     return tuple(instructions)
 
 
+def _code_masked(text):
+    """Same-length copy of ``text`` with Markdown code runs blanked out.
+
+    Imported lazily: text_processing imports this module at load time.
+    """
+    from .text_processing import mask_markdown_code
+
+    return mask_markdown_code(text)
+
+
+def _pc_instruction_spans(text):
+    """Half-open spans of every <pc_instr> note outside Markdown code.
+
+    Pairs are matched on the whole text, so a note may span lines.  An opener
+    counts as dangling (swallowing the rest of the text) only when no unpaired
+    closer follows it; a tag inside inline code or a fence is never touched.
+    """
+    syntax = _code_masked(text)
+    spans = [match.span() for match in _PC_INSTR_RE.finditer(syntax)]
+    if spans:
+        chars = list(syntax)
+        for start, end in spans:
+            chars[start:end] = " " * (end - start)
+        syntax = "".join(chars)
+    dangling = _PC_INSTR_DANGLING_RE.search(syntax)
+    if dangling is not None:
+        spans = [span for span in spans if span[1] <= dangling.start()]
+        spans.append((dangling.start(), len(text)))
+    return spans
+
+
+def _remove_spans(text, spans, *, drop_emptied_lines=False):
+    if not spans:
+        return text
+    removed = bytearray(len(text))
+    for start, end in spans:
+        removed[start:end] = b"\x01" * (end - start)
+    if drop_emptied_lines:
+        offset = 0
+        for line in text.splitlines(keepends=True):
+            end = offset + len(line)
+            body_end = offset + len(line.rstrip("\r\n"))
+            touched = any(removed[offset:end])
+            if touched and all(removed[index] or text[index].isspace()
+                               for index in range(offset, body_end)):
+                # 整行只有说明：这一行连同换行一起丢掉，不留空行。
+                removed[offset:end] = b"\x01" * (end - offset)
+            offset = end
+    return "".join(char for index, char in enumerate(text) if not removed[index])
+
+
 def strip_pc_instructions(text):
     """Remove paired ``<pc_instr>…</pc_instr>`` and an unfinished trailing one.
 
     未闭合的开标签整段吞掉（它是引擎说明，绝不能被当正文念出来）；空体 <pc_instr>
-    </pc_instr> 同样剥掉，但不产生说明。
+    </pc_instr> 同样剥掉，但不产生说明。Markdown 代码里的标签是示例文本，原样保留。
     """
     if not contains_pc_instruction(text):
         return text
-    return _PC_INSTR_DANGLING_RE.sub("", _PC_INSTR_RE.sub("", text))
+    return _remove_spans(text, _pc_instruction_spans(text))
 
 
 def strip_turn_instructions(text):
-    """剥掉 <pc_instr> 标签，并让说明独占的那一行一起消失。
+    """剥掉 <pc_instr> 标签，并让说明独占的那些行一起消失。
 
-    模板要求说明写在 <pc_tts> 之前的单独一行：那一行随说明一起消失，分段/切块
-    看到的文本与「没写说明」逐字节一致。行内写法与块内写法只掉标签，语义与
-    :func:`strip_pc_instructions` 相同；未闭合的说明沿用吞到文本末尾的语义。
+    模板要求说明写在 <pc_tts> 之前的单独一行：那一行（说明跨行时是那几行）随说明
+    一起消失，分段/切块看到的文本与「没写说明」逐字节一致。行内写法与块内写法只掉
+    标签；未闭合的说明只在其后没有闭标签时吞到文本末尾；Markdown 代码里的标签不动。
     """
     if not contains_pc_instruction(text):
         return text
-    if _PC_INSTR_DANGLING_RE.search(text):
-        return strip_pc_instructions(text)
-    lines = []
-    for line in text.splitlines(keepends=True):
-        body = line.rstrip("\r\n")
-        ending = line[len(body):]
-        cleaned = strip_pc_instructions(body)
-        if cleaned == body:
-            lines.append(line)
-        elif cleaned.strip():
-            lines.append(cleaned + ending)
-        # 整行只有说明：这一行随说明一起丢掉，不留空行。
-    return "".join(lines)
+    return _remove_spans(text, _pc_instruction_spans(text), drop_emptied_lines=True)
+
 
 _CONTROLS = re.compile(
     rf"{_PC_INSTR_GROUP}"

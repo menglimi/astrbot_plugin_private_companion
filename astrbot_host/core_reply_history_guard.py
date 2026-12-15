@@ -181,8 +181,8 @@ def _normalize_history_pc_instructions(messages, event, *, where):
     extractor accepts is moved to its own line before the speech tags, so the
     replayed example matches the rule; a stray note (mid/tail of a block, or
     unterminated) is dropped.  <pc_tts> and every other character stay, no other
-    role is touched, and a text part holding a code fence is skipped whole -- a tag
-    there is sample code, not markup.
+    role is touched, a text part holding a code fence is skipped whole, and a tag
+    inside inline code is left alone -- there it is sample code, not markup.
     """
     if not isinstance(messages, list):
         return
@@ -197,7 +197,10 @@ def _normalize_history_pc_instructions(messages, event, *, where):
         changed = False
         for part in content:
             text = _value(part, "text") if _value(part, "type") == "text" else None
-            if isinstance(text, str) and "<pc_instr" in text and "```" not in text:
+            # Only a tag outside Markdown code is a note: inline code and fences
+            # hold sample markup that must be replayed exactly as written.
+            if (isinstance(text, str) and "```" not in text
+                    and "<pc_instr" in mask_markdown_code(text)):
                 notes = extract_pc_instructions(text)
                 cleaned = strip_pc_instructions(text)
                 if len(notes) == 1:

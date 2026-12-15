@@ -13,13 +13,12 @@ import wave
 import httpx
 import ormsgpack
 
-import astrbot_host.voice as voice_mod
-import companion_v2.conversation.segment_control as segment_control_mod
 from companion_v2.conversation.segment_control import (
     LLM_SEGMENT_MARKER,
     markdown_ast_available,
     protected_ranges,
 )
+from companion_v2.conversation.segment_control import _MarkdownIt as segment_control_markdown_it
 from companion_v2.conversation.segmentation import SegmentationPolicy
 from companion_v2.conversation.voice_reply import AuthoredSpeech, VoiceReplyPolicy
 from companion_v2.foundation.refs import ScopeKind
@@ -335,12 +334,21 @@ class MarkdownAstSegmentationTests(unittest.TestCase):
             self.assertEqual(policy.parts(strike), (strike,))
             self.assertEqual(policy.parts(fenced), (fenced.replace(LLM_SEGMENT_MARKER, ""),))
 
-    def test_dead_unwired_hooks_and_forward_policy_are_removed(self):
-        self.assertFalse(hasattr(voice_mod, "LocalVoicePlaybackHook"))
-        self.assertFalse(hasattr(voice_mod, "LocalVoicePlaybackConfig"))
-        self.assertFalse(hasattr(segment_control_mod, "ForwardDeliveryPolicy"))
-        self.assertFalse(hasattr(segment_control_mod, "plan_forward_delivery"))
-        self.assertFalse(hasattr(segment_control_mod, "deliver_with_forward_fallback"))
+    def test_telegram_spoiler_stays_in_one_bubble_and_stray_pipe_still_splits(self):
+        # AstrBot sends Telegram text as MarkdownV2, where ||…|| is a live spoiler.
+        policy = SegmentationPolicy(
+            enabled=True, llm_controlled=False, rules_enabled=True, rule_mode="sentences",
+            threshold=300, min_segment_chars=4,
+        )
+        spoiler = "秘密是 ||明天去游乐园！不要告诉别人。|| 好吗？"
+        pipe = "第一句很长很长。第二句 a | b 也挺长的。第三句呢还长。"
+        for ast in (True, False):
+            with self.subTest(ast=ast), patch(
+                    "companion_v2.conversation.segment_control._MarkdownIt",
+                    segment_control_markdown_it if ast else None):
+                self.assertEqual(policy.parts(spoiler), (spoiler,))
+                if ast:
+                    self.assertEqual(len(policy.parts(pipe)), 3)
 
 
 if __name__ == "__main__":

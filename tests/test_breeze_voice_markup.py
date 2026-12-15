@@ -3,11 +3,11 @@
 import re
 
 from companion_v2.conversation.voice_markup import (
-    BREEZE_BODY_CUES, _BREEZE_CUE_WORDS, slice_speech,
-    strip_performance_controls,
+    BREEZE_BODY_CUES, _BREEZE_CUE_WORDS, extract_pc_instructions, slice_speech,
+    strip_performance_controls, strip_turn_instructions,
 )
 from companion_v2.conversation.voice_reply import (
-    VoiceReplyPolicy, separate_spoken, strip_breeze_body_cues,
+    VoiceReplyPolicy, separate_spoken, strip_breeze_body_cues, strip_voice_markup,
 )
 
 
@@ -138,3 +138,32 @@ def test_breeze_payload_keeps_inline_tags(monkeypatch):
     record = asyncio.run(NativeVoiceReply(_Context()).render(task_context, "[打喷嚏]哈哈。"))
     assert record is not None
     assert seen and "[打喷嚏]" in seen[0]
+
+
+def test_pc_instr_inside_markdown_code_is_left_as_written():
+    # Text-only replies go through strip_voice_markup too: code is sample text.
+    inline = "Example: `<pc_instr>soft</pc_instr>` in prose."
+    unclosed = "Unclosed `<pc_instr>` in backticks.\nImportant paragraph after!"
+    fenced = "```\n<pc_instr>x\n```\n后文。"
+    for text in (inline, unclosed, fenced):
+        assert strip_voice_markup(text) == text
+        assert strip_turn_instructions(text) == text
+        assert extract_pc_instructions(text) == ()
+    assert separate_spoken(unclosed, None)[0] == unclosed
+    # A real note next to a code example is still removed; the example is not.
+    mixed = "<pc_instr>轻一点。</pc_instr>\n写法是 `<pc_instr>…</pc_instr>`。"
+    assert strip_voice_markup(mixed) == "写法是 `<pc_instr>…</pc_instr>`。"
+    assert extract_pc_instructions(mixed) == ("轻一点。",)
+
+
+def test_multiline_pc_instr_never_leaks_into_text_or_speech():
+    raw = "<pc_instr>声音偏清亮，\n压低声音，语速偏慢。</pc_instr>\n<pc_tts>今天真的好累。</pc_tts>"
+    assert strip_voice_markup(raw) == "今天真的好累。"
+    assert strip_turn_instructions(raw) == "<pc_tts>今天真的好累。</pc_tts>"
+    assert extract_pc_instructions(raw) == ("声音偏清亮， 压低声音，语速偏慢。",)
+    policy = VoiceReplyPolicy(generation_mode="model_tag")
+    visible, spoken = separate_spoken(raw, policy)
+    assert "pc_instr" not in visible and "压低" not in visible
+    assert all("pc_instr" not in str(item) and "压低" not in str(item) for item in spoken)
+    # An opener is dangling only when no closer follows it.
+    assert strip_turn_instructions("正文。\n<pc_instr>没写完") == "正文。\n"

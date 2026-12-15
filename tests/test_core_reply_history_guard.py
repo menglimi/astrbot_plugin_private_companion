@@ -87,3 +87,14 @@ def test_text_without_pc_instr_keeps_the_same_objects():
     messages = _run([message])
     assert messages[0] is message
     assert messages[0]["content"][0] is part
+
+
+def test_note_quoted_in_inline_code_is_untouched():
+    inline = "示例：`<pc_instr>x</pc_instr>` 这样写。"
+    unclosed = "别写成 `<pc_instr>` 就不管了。\n后面这段必须保留。"
+    messages = _run([
+        {"role": "assistant", "content": [_text(inline)]},
+        {"role": "assistant", "content": [_text(unclosed)]},
+    ])
+    assert messages[0]["content"] == [_text(inline)]
+    assert messages[1]["content"] == [_text(unclosed)]

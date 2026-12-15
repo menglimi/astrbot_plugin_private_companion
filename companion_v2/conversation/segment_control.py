@@ -48,11 +48,15 @@ _FUZZY_CANDIDATE = re.compile(
     r"(?:<\s*){0,2}<(?P<body>[^<>]{1,96}?)(?:>(?:\s*>)?(?:\s*>)?)", re.DOTALL)
 _PAIRED_STRIKETHROUGH_PATTERN = r"~~(?:[^\s~](?:[^~]|~[^~])*?[^\s~]|[^\s~])~~"
 _PAIRED_STRONG_PATTERN = r"\*\*(?:[^\s*](?:[^*]|\*[^*])*?[^\s*]|[^\s*])\*\*"
+# Telegram MarkdownV2 spoiler (AstrBot sends Telegram text through
+# telegramify_markdown, where `||…||` is live). CommonMark has no spoiler token,
+# so a paired non-empty `||…||` keeps its paragraph whole; a stray `|` does not.
+_PAIRED_SPOILER_PATTERN = r"\|\|(?:[^\s|](?:[^|]|\|[^|])*?[^\s|]|[^\s|])\|\|"
 # CommonMark flanking rules do not close `~~`/`**` when CJK punctuation sits
 # right before the closing delimiter followed by a CJK character (e.g. `！~~下`).
 # Supplement AST inline tokens with paired non-empty `~~…~~` / `**…**` checks.
 _PAIRED_INLINE_MARKUP_RE = re.compile(
-    rf"{_PAIRED_STRIKETHROUGH_PATTERN}|{_PAIRED_STRONG_PATTERN}"
+    rf"{_PAIRED_STRIKETHROUGH_PATTERN}|{_PAIRED_STRONG_PATTERN}|{_PAIRED_SPOILER_PATTERN}"
 )
 _MARKDOWN = re.compile(
     r"(?m)^ {0,3}(?:>|[-+*] |\d+[.)] |#{1,6} |\||<[a-zA-Z!/])|^(?: {4}|\t)\S"
