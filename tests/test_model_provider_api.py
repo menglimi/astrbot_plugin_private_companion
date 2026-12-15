@@ -860,3 +860,19 @@ class MultiCoreReplyConfigurationTests(MultiFixture, unittest.IsolatedAsyncioTes
         target = next(item for item in inventory if item["target_id"] == "first")
         role = next(item for item in target["roles"] if item["role_id"] == "role-a")
         await assert_core_reply_prompt_roundtrip(self, role["model_api"])
+
+
+class TtsTemplateSelectionTests(unittest.TestCase):
+    def test_breeze_create_without_variant_falls_back_to_cloud_template(self):
+        # The fork's unchanged dashboard posts {"type": "breezeblue_tts_api", "id": ...}.
+        from astrbot_host.model_api import _select_tts_template
+
+        local = {"type": "breezeblue_tts_api", "variant": "local", "name": "A local"}
+        cloud = {"type": "breezeblue_tts_api", "variant": "cloud", "name": "B cloud"}
+        host = {"type": "openai_tts_api", "name": "OpenAI"}
+        bundle = {"templates": [host, local, cloud]}
+        self.assertIs(_select_tts_template(bundle, "breezeblue_tts_api", ""), cloud)
+        self.assertIs(_select_tts_template(bundle, "breezeblue_tts_api", "local"), local)
+        self.assertIs(_select_tts_template(bundle, "openai_tts_api", ""), host)
+        self.assertIsNone(_select_tts_template(bundle, "breezeblue_tts_api", "other"))
+        self.assertIsNone(_select_tts_template(bundle, "missing_type", ""))

@@ -29,7 +29,7 @@ from companion_v2.foundation.refs import ScopeKind
 from .breeze_audio import is_breeze
 from .fish_audio import (
     S3ProHTTPError, fish_provider_model, normalize_fish_emotion_cues,
-    s3_pro_model, supports_singsing, synthesize_s3_pro,
+    s3_pro_model, schedule_close_s3_pro_client, supports_singsing, synthesize_s3_pro,
 )
 
 
@@ -315,6 +315,8 @@ def _close_override_clone(clone):
         except Exception:
             pass
         return
+    # An S3 Pro clone pools its own httpx client; close it with the clone.
+    schedule_close_s3_pro_client(clone)
     owner = getattr(clone, "_shared_client_owner", None)
     client = getattr(clone, "client", None)
     if client is not None and owner is not None and client is getattr(owner, "client", None):

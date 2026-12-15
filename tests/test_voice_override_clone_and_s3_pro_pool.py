@@ -25,6 +25,10 @@ class TtsBreezeVoiceTests(unittest.IsolatedAsyncioTestCase):
     async def test_tts_10_concurrent_overrides_zero_session_closed_and_mimo_fallback(self):
         from astrbot_host.voice import NativeVoiceReply, _provider_with_overrides
 
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        tmp_dir = tmp.name
+
         class _FakeClient:
             def __init__(self):
                 self.closed = False
@@ -42,7 +46,7 @@ class TtsBreezeVoiceTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(0.03)
                 if self.client is None or self.client.closed:
                     raise RuntimeError("Session is closed")
-                p = Path(tempfile.gettempdir()) / f"b4_tts_{os.getpid()}_{id(self)}.wav"
+                p = Path(tmp_dir) / f"b4_tts_{os.getpid()}_{id(self)}.wav"
                 buf = io.BytesIO()
                 with wave.open(buf, "wb") as w:
                     w.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
@@ -63,7 +67,7 @@ class TtsBreezeVoiceTests(unittest.IsolatedAsyncioTestCase):
         task = NS(scope=NS(kind=NS(value="private"), platform="test", session_id="u1"))
         reply = NativeVoiceReply(context)
 
-        with patch("astrbot_host.voice.get_astrbot_temp_path", return_value=tempfile.gettempdir()):
+        with patch("astrbot_host.voice.get_astrbot_temp_path", return_value=tmp_dir):
             results = await asyncio.gather(*[
                 reply.render(task, f"第{i}句", provider_id="p1", voice_override=f"voice_{i}")
                 for i in range(10)
@@ -80,7 +84,7 @@ class TtsBreezeVoiceTests(unittest.IsolatedAsyncioTestCase):
 
         class _WorkingMimo:
             async def get_audio(self, _text):
-                p = Path(tempfile.gettempdir()) / f"b4_mimo_{os.getpid()}.wav"
+                p = Path(tmp_dir) / f"b4_mimo_{os.getpid()}.wav"
                 buf = io.BytesIO()
                 with wave.open(buf, "wb") as w:
                     w.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
@@ -91,7 +95,7 @@ class TtsBreezeVoiceTests(unittest.IsolatedAsyncioTestCase):
         ctx2 = NS(get_provider_by_id=lambda _id: _BrokenPrimary(), get_all_tts_providers=lambda: [])
         with patch("astrbot_host.voice._configured_tts_provider", return_value=_BrokenPrimary()), \
                 patch("astrbot_host.voice._find_mimo_voice_clone", return_value=_WorkingMimo()), \
-                patch("astrbot_host.voice.get_astrbot_temp_path", return_value=tempfile.gettempdir()):
+                patch("astrbot_host.voice.get_astrbot_temp_path", return_value=tmp_dir):
             fallback_res = await NativeVoiceReply(ctx2).render(task, "你好", provider_id="p1")
         self.assertIsNotNone(fallback_res)
         self.assertEqual(fallback_res["type"], "record")
@@ -204,6 +208,54 @@ class TtsBreezeVoiceTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(created_clients, 1, "S3 Pro must reuse one pooled httpx.AsyncClient")
         self.assertEqual(calls, 6, "503 must retry once and succeed, plus 4 more calls")
+
+    async def test_s3_pro_pool_closes_replaced_and_evicted_clients_and_ignores_dead_loops(self):
+        import weakref
+
+        from astrbot_host import fish_audio
+        from astrbot_host.voice import _close_override_clone
+
+        class _Client:
+            def __init__(self, **_kwargs):
+                self.is_closed = False
+
+            async def aclose(self):
+                self.is_closed = True
+
+        provider = NS(api_base="https://api.fish.audio/v1", proxy="", timeout=10)
+        first, ephemeral = fish_audio._get_or_create_s3_pro_client(provider, _Client)
+        self.assertFalse(ephemeral)
+        self.assertIs(fish_audio._get_or_create_s3_pro_client(provider, _Client)[0], first)
+
+        # A transport change replaces the pooled client and closes the old one.
+        provider.timeout = 20
+        second, _ = fish_audio._get_or_create_s3_pro_client(provider, _Client)
+        self.assertIsNot(second, first)
+        await asyncio.sleep(0)
+        self.assertTrue(first.is_closed)
+
+        # An entry bound to another (now closed) loop is never handed back, even
+        # if the key matches; its client is dropped, not awaited on a dead loop.
+        other_loop = asyncio.new_event_loop()
+        other_loop.close()
+        stale = _Client()
+        provider._s3_pro_client_entry = (
+            provider._s3_pro_client_entry[0], weakref.ref(other_loop), stale)
+        third, _ = fish_audio._get_or_create_s3_pro_client(provider, _Client)
+        self.assertIsNot(third, stale)
+        await asyncio.sleep(0)
+        self.assertFalse(stale.is_closed)
+
+        # Evicting an S3 Pro override clone closes the clone's pooled client.
+        clone = NS(api_base="https://api.fish.audio/v1", proxy="", timeout=10)
+        clone_client, _ = fish_audio._get_or_create_s3_pro_client(clone, _Client)
+        _close_override_clone(clone)
+        await asyncio.sleep(0)
+        self.assertTrue(clone_client.is_closed)
+        self.assertIsNone(clone._s3_pro_client_entry)
+
+        await fish_audio.close_s3_pro_client(provider)
+        self.assertTrue(third.is_closed)
 
 
     async def test_voice_transient_error_mimo_fallback_preserves_mimo_config_and_fish_cues(self):

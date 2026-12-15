@@ -3,6 +3,7 @@
 import asyncio
 from random import uniform
 import re
+import weakref
 
 from companion_v2.conversation.voice_markup import VOICE_LANGUAGES
 from companion_v2.system_prompts.catalog import DRAMA_DIRECTION, INDEXTTS_DIRECTION, S3_PRO_DIRECTION
@@ -239,21 +240,77 @@ class S3ProHTTPError(RuntimeError):
 _S3_PRO_RETRYABLE_STATUSES = frozenset({429, 502, 503, 504})
 
 
-async def close_s3_pro_client(provider) -> None:
-    """Close any pooled httpx.AsyncClient cached on ``provider``."""
+# Strong references for fire-and-forget closes, so a pending aclose() task is
+# not garbage-collected before it runs.
+_S3_PRO_CLOSE_TASKS: set = set()
+
+
+def _take_s3_pro_entry(provider):
     entry = getattr(provider, "_s3_pro_client_entry", None)
     try:
         setattr(provider, "_s3_pro_client_entry", None)
     except Exception:
         pass
-    if isinstance(entry, tuple) and len(entry) >= 2:
-        client = entry[1]
-        aclose = getattr(client, "aclose", None)
-        if callable(aclose) and not getattr(client, "is_closed", False):
+    if isinstance(entry, tuple) and len(entry) == 3:
+        return entry
+    return None
+
+
+def _discard_s3_pro_entry(entry, current_loop=None):
+    """Close a pooled client on the loop that owns it, or drop it safely.
+
+    httpx clients are bound to the loop that opened their connections: a client
+    whose loop is gone (or is not running) cannot be awaited anywhere, so it is
+    only dropped.  On the current loop the close is scheduled as a task; on
+    another live, running loop it is handed over thread-safely.
+    """
+    if entry is None:
+        return
+    _key, loop_ref, client = entry
+    aclose = getattr(client, "aclose", None)
+    if not callable(aclose) or getattr(client, "is_closed", False):
+        return
+    loop = loop_ref() if callable(loop_ref) else None
+    if loop is None or loop.is_closed():
+        return
+    try:
+        if loop is current_loop:
+            task = loop.create_task(aclose())
+            _S3_PRO_CLOSE_TASKS.add(task)
+            task.add_done_callback(_S3_PRO_CLOSE_TASKS.discard)
+        elif loop.is_running():
+            asyncio.run_coroutine_threadsafe(aclose(), loop)
+    except Exception:
+        pass
+
+
+def _running_loop():
+    try:
+        return asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+
+
+async def close_s3_pro_client(provider) -> None:
+    """Close any pooled httpx.AsyncClient cached on ``provider``."""
+    entry = _take_s3_pro_entry(provider)
+    if entry is None:
+        return
+    loop = asyncio.get_running_loop()
+    if entry[1]() is loop:
+        client = entry[2]
+        if not getattr(client, "is_closed", False):
             try:
-                await aclose()
+                await client.aclose()
             except Exception:
                 pass
+        return
+    _discard_s3_pro_entry(entry, loop)
+
+
+def schedule_close_s3_pro_client(provider) -> None:
+    """Synchronous variant for callers that cannot await (clone eviction)."""
+    _discard_s3_pro_entry(_take_s3_pro_entry(provider), _running_loop())
 
 
 def _get_or_create_s3_pro_client(provider, async_client_cls):
@@ -262,26 +319,31 @@ def _get_or_create_s3_pro_client(provider, async_client_cls):
         str(getattr(provider, "api_base", "") or ""),
         str(getattr(provider, "proxy", "") or ""),
         getattr(provider, "timeout", None),
-        id(loop),
     )
     entry = getattr(provider, "_s3_pro_client_entry", None)
+    if not (isinstance(entry, tuple) and len(entry) == 3):
+        entry = None
+    # The loop is held weakly and compared by identity: id(loop) can be reused
+    # by a new loop after the old one is collected, which would hand back a
+    # client bound to a dead loop.
     if (
-        isinstance(entry, tuple)
-        and len(entry) == 2
+        entry is not None
         and entry[0] == key
-        and entry[1] is not None
-        and not getattr(entry[1], "is_closed", False)
+        and entry[1]() is loop
+        and entry[2] is not None
+        and not getattr(entry[2], "is_closed", False)
     ):
-        return entry[1], False
+        return entry[2], False
     client = async_client_cls(
         base_url=provider.api_base,
         proxy=provider.proxy or None,
         timeout=provider.timeout,
     )
     try:
-        setattr(provider, "_s3_pro_client_entry", (key, client))
+        setattr(provider, "_s3_pro_client_entry", (key, weakref.ref(loop), client))
     except Exception:
         return client, True
+    _discard_s3_pro_entry(entry, loop)
     return client, False
 
 

@@ -468,7 +468,7 @@ def _engine_kind(api_base) -> str:
             return "cloud"
         if 16 <= second <= 31:
             return "local"
-    if host.startswith(("fe80", "fc", "fd")):  # IPv6 链路本地/唯一本地地址
+    if ":" in host and host.startswith(("fe80", "fc", "fd")):  # IPv6 链路本地/唯一本地地址（"fd.example.com" 不算）
         return "local"
     return "cloud"
 

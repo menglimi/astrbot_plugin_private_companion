@@ -306,11 +306,18 @@ def _select_tts_template(bundle, provider_type, variant=""):
     宿主自带类型没有 variant，按空串匹配。找不到时返回 None（创建接口据此拒绝）。
     """
     wanted = str(variant or "").strip()
+    of_type = []
     for item in (bundle or {}).get("templates", []) or []:
         if not isinstance(item, dict) or str(item.get("type") or "") != provider_type:
             continue
+        of_type.append(item)
         if str(item.get("variant") or "") == wanted:
             return item
+    # 旧版管理页创建 Breeze 时不带 variant：没有空变体模板就退回云端 API 模板
+    # （bundle 按显示名排序，所以显式找 cloud，找不到再取该类型第一份）。
+    # 显式写了未知 variant 仍按不支持处理。
+    if not wanted and of_type:
+        return next((item for item in of_type if item.get("variant") == "cloud"), of_type[0])
     return None
 
 
