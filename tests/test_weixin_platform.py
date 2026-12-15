@@ -6,7 +6,7 @@ from types import SimpleNamespace as NS
 from tests import astrbot_data_root  # noqa: F401 - isolate the SDK before import
 from astrbot_host.binding import event_identity
 from companion_v2.adapters.astrbot.native import (
-    event_account_id, native_user_subject_id, supported_platform_name,
+    event_account_id, event_native_client, native_user_subject_id, platform_client_matches, supported_platform_name,
 )
 
 
@@ -19,6 +19,18 @@ def weixin_event(*, message_type="FriendMessage", sender="o9cq8043@im.wechat"):
 
 
 class WeixinPlatformTests(unittest.TestCase):
+    def test_event_uses_only_the_originating_weixin_adapter(self):
+        client = object()
+        platform = NS(get_client=lambda: client)
+        event = weixin_event()
+        event.platform = platform
+        self.assertTrue(platform_client_matches(platform, event_native_client(platform, event)))
+        event.bot = client
+        event.platform = NS(get_client=lambda: client)
+        self.assertIsNone(event_native_client(platform, event))
+        del event.platform
+        self.assertIs(event_native_client(platform, event), client)
+
     def test_weixin_is_in_the_supported_platform_set(self):
         self.assertTrue(supported_platform_name("weixin_oc"))
 

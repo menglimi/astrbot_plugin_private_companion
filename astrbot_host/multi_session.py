@@ -817,6 +817,7 @@ class MultiHostSession:
             self.settings, member, resolve_default_persona=self._resolve_default_persona,
         )
         self.application.private_account_link_resolve = self._linked_private_context
+        self.application.private_memory_window_persona = self._private_memory_window_persona
         self.application.private_account_link_active_binding = self._linked_active_binding
         self.application.private_account_link_memory_identity = self._linked_memory_identity
         self.application.runtime.private_account_link_persona = (
@@ -3487,6 +3488,26 @@ class MultiHostSession:
             "target_id": target.target_id,
             "connection_generation": conn_lease.generation,
         }
+
+    def _private_memory_window_persona(self, member, context):
+        """Disambiguate a single private read without establishing shared consent."""
+        from companion_v2.relationships.account_link_context import has_legacy_takeover
+
+        lookup = self.bridge.persona_window_snapshot_lookup
+        if not callable(lookup) or has_legacy_takeover(self.settings, member):
+            return None
+        mapped = {row.persona_id for row in self.settings.personas
+                  if row.bot_id == member["bot_id"] and row.role_id == member["role_id"]}
+        if len(mapped) < 2:
+            return None
+        umo = f"{context.scope.platform}:FriendMessage:{context.scope.session_id}"
+        snapshot = lookup(umo, member["account_id"])
+        if (not isinstance(snapshot, Mapping) or snapshot.get("selection_source") not in ("verified", "verified_override")
+                or snapshot.get("unified_msg_origin") != umo
+                or snapshot.get("bot_id") != member["bot_id"] or snapshot.get("role_id") != member["role_id"]):
+            return None
+        selected = snapshot.get("persona_id")
+        return selected if selected in mapped and selected != "[%None]" else None
 
     def _linked_memory_identity(self, context):
         # Resolve the live adapter, including its account-qualified session check.

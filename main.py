@@ -754,7 +754,7 @@ class PrivateCompanionV2StagingPlugin(Star):
             watchdog.start()
         return watchdog
 
-    def _record_silent_group_bare_image(self, event, *, group_target: str, group_sender: str) -> bool:
+    def _record_silent_group_bare_image(self, event, *, group_target: str, group_sender: str, prepared=None) -> bool:
         if not group_target or not group_sender:
             return False
         from .astrbot_host.group_debounce import extract_bare_image_locators
@@ -763,7 +763,7 @@ class PrivateCompanionV2StagingPlugin(Star):
             return False
         msg_obj = getattr(event, "message_obj", None)
         mid = str(getattr(msg_obj, "message_id", "") or "").strip()
-        if not mid:
+        if not mid or self._is_event_id_recalled_silenced(prepared, mid):
             return False
         recorded = self._recent_bare_image_cache().record(
             group_target,
@@ -3671,6 +3671,10 @@ class PrivateCompanionV2StagingPlugin(Star):
                     channel=channel, event_ref=event_ref, stage=stage, turn=prepared.get("turn_id"), expected=private_silent)
                 restore_core_reply_event(event)
                 if decision.get("suppress_reply"):
+                    if channel == "group" and action == "silent" and not prepared.get("debounced_inputs"):
+                        self._record_silent_group_bare_image(
+                            event, group_target=group_target, group_sender=group_sender, prepared=prepared,
+                        )
                     logger.info("[CompanionV2] Laya 决策跳过主模型 event_ref=%s turn_id=%s action=%s wait_scheduled=%s",
                                 event_ref, prepared.get("turn_id"), action, bool(decision.get("wait_scheduled")))
                 elif not private_silent:

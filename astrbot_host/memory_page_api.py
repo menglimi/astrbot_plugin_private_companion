@@ -553,14 +553,17 @@ def _diaries(rows: Any) -> list[dict[str, Any]]:
             continue
         if not isinstance(record, dict):
             continue
-        body = _short(record.get("body"), 8000)
-        summary = _short(record.get("summary"), 180) or body[:80]
+        # V2 stores the journal under draft. Older rows have inline fields.
+        draft = record.get("draft") if isinstance(record.get("draft"), dict) else {}
+        body = _short(draft.get("body"), 520) or _short(record.get("body"), 520)
+        summary = _short(draft.get("summary"), 220) or _short(record.get("summary"), 220) or body[:80]
+        afterglow = _short(draft.get("afterglow"), 180) or _short(record.get("afterglow"), 180)
         kind = str(row["kind"] if "kind" in row.keys() else "")
         diaries.append({
             "date": _short(row["local_date"], 10),
             "summary": summary,
             "body": body,
-            "share_seed": _short(record.get("afterglow"), 400),
+            "share_seed": afterglow,
             "tags": [kind] if kind in ("diary", "dream") else [],
             "today_events": [],
             "proactive_events": [],

@@ -792,6 +792,39 @@ class MainCoreReplyTests(unittest.IsolatedAsyncioTestCase):
         state = event.get_extra("_companion_v2_core_reply_context")
         self.assertEqual(state["prepared"]["channel"], "group")
 
+    async def test_silent_admitted_group_photo_is_kept_for_the_same_speaker(self):
+        from astrbot.core.message.components import Image
+
+        plugin = ENTRY.PrivateCompanionV2StagingPlugin.__new__(ENTRY.PrivateCompanionV2StagingPlugin)
+        target = NS(target_id="group-target", key="group-target")
+        event = CoreReplyEvent()
+        event.message_obj.type = NS(value="GroupMessage")
+        event.message_obj.sender = NS(user_id="200")
+        event.message_obj.message_id = "photo"
+        event.message_obj.message = [Image(file="https://example.invalid/photo.jpg")]
+        event.message_str = ""
+        prepared = {
+            "context": NS(scope=object()), "instruction": "Group persona", "prompt_instruction": "Reply",
+            "target_id": target.target_id, "channel": "group", "event_id": "photo",
+            "native_input": NS(principal=NS(native_account_id="200")),
+        }
+        plugin.staging = NS(
+            runtime=None, now=lambda: None, claims=lambda _: True, target_for_event=lambda _: target,
+            session=NS(profile=NS(target=target)), settings=NS(enabled=True),
+            session_topology=NS(reply_enabled=AsyncMock(return_value=True), schedule_observe=Mock()),
+            group_reply_candidate=AsyncMock(return_value=Outcome.success({"admitted": True, "reason": "candidate"})),
+            prepare_core_reply=AsyncMock(return_value=Outcome.success(prepared)),
+            authorize_core_reply=AsyncMock(return_value=Outcome.success(True)),
+        )
+        decision = {"suppress_reply": True, "applied_decision": {"action": "silent"}}
+        with patch.object(ENTRY, "group_event_route", return_value=NS(sender_id="200", account_id="100")), \
+                patch.object(ENTRY, "prepare_core_reply_decision", AsyncMock(return_value=decision)) as decide:
+            await plugin.receive_companion_message(event)
+        decide.assert_awaited_once()
+        cache = plugin._recent_bare_image_cache()
+        self.assertEqual([item.message_id for item in cache.peek(target.target_id, "200")], ["photo"])
+        self.assertEqual(cache.peek(target.target_id, "201"), ())
+
     async def test_group_text_burst_runs_one_candidate_on_latest_event(self):
         plugin = ENTRY.PrivateCompanionV2StagingPlugin.__new__(ENTRY.PrivateCompanionV2StagingPlugin)
         plugin._group_debounce = GroupDebounce(policy=Policy(

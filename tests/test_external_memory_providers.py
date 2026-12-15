@@ -255,6 +255,44 @@ class ExternalMemoryHostTests(GroupFixture, unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("must not escape", json.dumps(result))
         self.assertEqual(summary.await_args.args[0]["purpose"], "summary")
 
+    async def test_summary_disambiguates_only_the_verified_private_window_and_rechecks_lease(self):
+        from astrbot_host.memory_linkage import read_external_memory_summary
+        from companion_v2.relationships.account_links import member_for
+
+        session = self.controller.session
+        context = (await self.prepared("memory-window"))["context"]
+        member = member_for(context)
+        topology = self.controller.session_topology
+        key = (f"{context.scope.platform}:FriendMessage:{context.scope.session_id}", member["account_id"])
+        selected = topology.persona_selection_snapshot(*key)
+        self.assertEqual(selected["selection_source"], "verified_override")
+        mappings = tuple(replace(row, role_id=member["role_id"]) if row.bot_id == member["bot_id"] else row
+                         for row in session.settings.personas)
+        session.settings = replace(session.settings, personas=mappings)
+        self.assertIsNone(self.app.private_account_link_persona(member))
+        summary = AsyncMock(return_value={"counts": {"total": 1}})
+        self.register(summary=summary, linked_memory_read=True)
+        result = await read_external_memory_summary(self.controller, context)
+        self.assertEqual(result["state"], "ready", result)
+        request = summary.await_args.args[0]
+        registry = memory_provider_registry(self.native)
+        scope = registry.authorize_memory_read(request)
+        self.assertEqual(scope["persona_id"], "original")
+        self.assertEqual(len(scope["members"]), 1)
+        snapshots = topology._persona_role_snapshot
+        snapshots[key] = {**selected, "selection_source": "verified"}
+        self.assertEqual(registry.authorize_memory_read(request), scope)
+        snapshots[key] = {**selected, "persona_id": "second"}
+        with self.assertRaises(TaskError) as changed:
+            registry.authorize_memory_read(request)
+        self.assertEqual(changed.exception.code, "memory_read_authorization_changed")
+        for invalid in ({"selection_source": "configured"}, {"unified_msg_origin": "qq-main:FriendMessage:*"},
+                        {"role_id": "other"}, {"persona_id": "unknown"}):
+            snapshots[key] = {**selected, **invalid}
+            result = await read_external_memory_summary(self.controller, context)
+            self.assertEqual(result["reason"], "account_link_memory_scope_unavailable")
+        summary.assert_awaited_once()
+
     async def test_failed_read_keeps_reply_and_scoped_material_cannot_be_reused(self):
         from astrbot_host.external_memory import external_memory_section, prepare_external_memory
 

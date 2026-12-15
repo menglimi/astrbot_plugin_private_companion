@@ -262,6 +262,11 @@ def event_native_client(platform, event):
     name = event_platform_name(event)
     if name == "telegram":
         return getattr(event, "client", None)
+    if name == "weixin_oc" and hasattr(event, "platform"):
+        # WeixinOCMessageEvent carries the originating adapter, not a bot.
+        if platform is None or event.platform is not platform:
+            return None
+        return safe_platform_client(platform)[0]
     if name != "wechat_native":
         return getattr(event, "bot", None)
     if platform is None or getattr(event, "adapter", None) is not platform:
@@ -736,6 +741,7 @@ class NativePrivateBridge:
                 snapshot = await bounded_native_lookup(snapshot, operation="persona_snapshot", report_slow=False)
         snapshot_persona = (snapshot.get("persona_id") if isinstance(snapshot, dict)
             and snapshot.get("bot_id") == account.bot_id
+            and snapshot.get("selection_source") != "verified_override"
             and self._persona_projection(account, snapshot.get("persona_id")) is not None
             and (snapshot.get("conversation_id") == cid
                  or snapshot.get("selection_source") == "verified")
@@ -810,15 +816,19 @@ class NativePrivateBridge:
             if persona.get("name") != selected:
                 raise TaskError("host_persona_invalid", "AstrBot returned a different persona than the V2 mapping")
         projection = self._persona_projection(account, selected)
-        if (projection is not None and self.persona_window_snapshot_update is not None
-                and not used_override):
-            self.persona_window_snapshot_update(
-                umo, account.self_id, account.bot_id, selected, projection.role.subject_id, cid)
         special = False
         if (not window_snapshot_used
                 and await bounded_native_lookup(manager.get_curr_conversation_id(umo),
                                                 operation="conversation_verify") != cid):
             raise TaskError("host_conversation_changed", "host conversation changed during persona lookup")
+        if projection is not None and self.persona_window_snapshot_update is not None:
+            # Keep an exact verified identity for memory leases. A per-window
+            # override still has to be read anew on the next selection.
+            args = (umo, account.self_id, account.bot_id, selected, projection.role.subject_id, cid)
+            if used_override:
+                self.persona_window_snapshot_update(*args, override=True)
+            else:
+                self.persona_window_snapshot_update(*args)
         return cid, selected, persona, special
 
     async def _selected_role_snapshot(self, account, umo):

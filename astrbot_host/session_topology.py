@@ -331,7 +331,8 @@ class SessionTopology:
         native_kind = "FriendMessage" if kind == "private" else "GroupMessage"
         return self._persona_role_snapshot.get((f"{platform}:{native_kind}:*", account_id))
 
-    def update_persona_selection_snapshot(self, umo, account_id, bot_id, persona_id, role_id, conversation_id):
+    def update_persona_selection_snapshot(self, umo, account_id, bot_id, persona_id, role_id, conversation_id,
+                                          *, override=False):
         """Refresh one verified live window after a native lookup or conversation reset."""
         controller = self.controller
         settings = controller.settings if controller._multi_host else None
@@ -349,7 +350,8 @@ class SessionTopology:
             return
         self._persona_role_snapshot[(umo, account_id)] = {
             "bot_id": bot_id, "persona_id": persona_id, "role_id": role_id,
-            "conversation_id": conversation_id, "selection_source": "verified",
+            "conversation_id": conversation_id, "selection_source": "verified_override" if override else "verified",
+            "unified_msg_origin": umo,
         }
 
     def persona_mapping_snapshot(self, umo, account_id, bot_id):

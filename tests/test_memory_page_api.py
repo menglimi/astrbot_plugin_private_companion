@@ -114,6 +114,24 @@ class _FakeRuntime:
 
 
 class MemoryPageSnapshotDataTests(unittest.IsolatedAsyncioTestCase):
+    async def test_nested_journals_fit_memory_companion_snapshot(self):
+        from types import SimpleNamespace
+
+        date = "2026-10-28"
+        draft = {"body": "画" * 550, "summary": "晴" * 230, "afterglow": "雨" * 200}
+        journals = [
+            {"kind": "diary", "local_date": date, "content_json": json.dumps({"draft": draft, "body": "old"})},
+            {"kind": "dream", "local_date": date, "content_json": json.dumps({"draft": {"body": "梦见海"}})},
+        ]
+        adapter = MemoryPageAPI(SimpleNamespace(runtime=_FakeRuntime([], [], journals)))
+        snapshot = await adapter.export_snapshot(
+            target_plugin_id="astrbot_plugin_memory_companion", selected_date=date)
+        diary, dream = snapshot["day"]["diaries"]
+        self.assertEqual(diary["body"], "画" * 520)
+        self.assertEqual(diary["summary"], "晴" * 220)
+        self.assertEqual(diary["share_seed"], "雨" * 180)
+        self.assertEqual(dream["summary"], "梦见海")
+
     def test_anchor_date_and_clock_follow_the_schedule_timezone(self):
         from astrbot_host.memory_page_api import _calendar_plans, _record_date
         record = {"kind": "role_plan", "state": "accepted", "title": "夜读",

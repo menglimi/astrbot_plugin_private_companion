@@ -436,9 +436,13 @@ window.CompanionMemoryPage = (() => {
       if (!externalOwned) {
         linkageNote = "当前仅启用本插件轻量内置事实库，长期记忆与深度回忆不完整。强烈建议安装配合插件「我会牢牢记住你」（astrbot_plugin_memory_companion），安装后自动协同接管。";
       }
-    } else if (linkage.reason === "unsupported_scope") {
+    } else if (linkage.state === "unsupported_scope" || linkage.reason === "unsupported_scope") {
       linkageTitle = "当前对象不支持外部私聊摘要";
       linkageNote = "切换到已授权的私聊对象后可读取对应摘要。";
+    } else if (["account_link_memory_scope_unavailable", "account_link_memory_scope_changed",
+                "memory_read_authorization_changed"].includes(linkage.reason)) {
+      linkageTitle = "当前窗口摘要暂不可用";
+      linkageNote = "请确认 Bot 账号在线，并核对「账号与会话」里此窗口的人格映射。切换人格后，请在该窗口发一条消息再刷新。";
     } else if (linkage.reason) {
       linkageNote = `读取状态：${String(linkage.reason).replace(/_/g, " ")}。本地事实不受影响。`;
     } else if (!externalOwned && data.ownership?.owner === "self") {

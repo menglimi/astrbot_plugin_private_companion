@@ -265,6 +265,16 @@ test('事实页读取全量统计并展示已授权的外部记忆分类计数',
   assert.equal(h.page.state.data.overview.linkage.counts.total, 11);
 });
 
+test('已登记的记忆插件缺少当前窗口授权时提示核对人格', async () => {
+  const h = harness();
+  await boot(h, [], {'/overview': {
+    local: {}, linkage: {state: 'unavailable', reason: 'account_link_memory_scope_unavailable'},
+  }});
+  assert.match(h.element.innerHTML, /当前窗口摘要暂不可用/);
+  assert.match(h.element.innerHTML, /人格映射/);
+  assert.doesNotMatch(h.element.innerHTML, /未接通/);
+});
+
 test('整理视图可切到全部批次并请求完成与无新增记录', async () => {
   const h = harness();
   await boot(h, []);
