@@ -211,6 +211,7 @@ class PersonaJudgeOutputSapAndNullToleranceTests(unittest.TestCase):
             '"example": %s, "verdict": "drop"}' % send,  # stray closing brace
             f'<think>分析</think>\n{{"decision": "drop", "score": 10, "reason": "x"}}\n</think>\n{send}',
             f"<think>草稿里有<think>标签</think>吗？{send}",  # nested reasoning tag
+            f'<think>分析</thinking>\n{{"decision": "drop", "score": 10, "reason": "x"}}\n</think>\n{send}',  # mismatched close
         ):
             with self.subTest(raw=raw), self.assertRaises(ValueError):
                 judge_output(raw)
@@ -218,6 +219,8 @@ class PersonaJudgeOutputSapAndNullToleranceTests(unittest.TestCase):
         self.assertEqual(
             judge_output('```json\n{"decision": "drop", "score": 10, "reason": "草稿泄露了</think>, }标签",}\n```'),
             ("drop", 10, "草稿泄露了</think>, }标签", None, None))
+        # A fence written with CRLF line endings is still one wrapped answer.
+        self.assertEqual(judge_output('```json\r\n{"decision": "drop", "score": 10, "reason": "x",}\r\n```')[0], "drop")
         # Truncated output is never completed into a cut-off message.
         for raw in ('{"decision": "send", "text": "我刚想跟你说', '{"decision": "send", "text": "嗨", "decision_confidence": 0.'):
             with self.subTest(raw=raw), self.assertRaises(ValueError):

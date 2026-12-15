@@ -742,7 +742,7 @@ def is_proactive_visual_scene_worthy(body, image_prompt=None, *, visual_scene_wo
 
 
 _LEADING_REASONING_RE = re.compile(r"\A<(think|thinking)>(.*?)</\1>", re.IGNORECASE | re.DOTALL)
-_WHOLE_FENCE_RE = re.compile(r"\A```[A-Za-z]*[ \t]*\n(.*)\n[ \t]*```\Z", re.DOTALL)
+_WHOLE_FENCE_RE = re.compile(r"\A```[A-Za-z0-9_-]*[ \t]*\r?\n(.*?)\r?\n[ \t]*```\Z", re.DOTALL)
 
 
 def _without_trailing_commas(text):
@@ -777,7 +777,8 @@ def repair_decision_json(text, required_keys):
     answer = text.strip()
     reasoning = _LEADING_REASONING_RE.match(answer)
     if reasoning:
-        if re.search(r"<think(?:ing)?>", reasoning.group(2), re.IGNORECASE):
+        # Any other reasoning tag inside, opening or closing, means the block is not clean.
+        if re.search(r"</?think(?:ing)?>", reasoning.group(2), re.IGNORECASE):
             return None
         answer = answer[reasoning.end():].strip()
     fence = _WHOLE_FENCE_RE.match(answer)
@@ -790,14 +791,15 @@ def repair_decision_json(text, required_keys):
             raise ValueError("duplicate key")
         return dict(items)
 
-    for candidate in (answer, _without_trailing_commas(answer)):
+    try:
+        parsed = json.loads(answer, object_pairs_hook=unique)
+    except ValueError:
         try:
-            parsed = json.loads(candidate, object_pairs_hook=unique)
+            parsed = json.loads(_without_trailing_commas(answer), object_pairs_hook=unique)
         except ValueError:
-            continue
-        if type(parsed) is dict and set(required_keys) <= set(parsed):
-            return parsed
-        return None
+            return None
+    if type(parsed) is dict and set(required_keys) <= set(parsed):
+        return parsed
     return None
 
 
