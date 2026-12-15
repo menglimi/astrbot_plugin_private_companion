@@ -741,16 +741,13 @@ def is_proactive_visual_scene_worthy(body, image_prompt=None, *, visual_scene_wo
     return False
 
 
-_REASONING_BLOCK_RE = re.compile(r"<(think|thinking)>.*?</\1>", re.IGNORECASE | re.DOTALL)
-_ORPHAN_REASONING_CLOSE_RE = re.compile(r"\A.*</(?:think|thinking)>", re.IGNORECASE | re.DOTALL)
-_UNCLOSED_REASONING_RE = re.compile(r"<(?:think|thinking)>.*\Z", re.IGNORECASE | re.DOTALL)
-_TRAILING_COMMA_RE = re.compile(r",(\s*[}\]])")
+_LEADING_REASONING_RE = re.compile(r"\A<(think|thinking)>(.*?)</\1>", re.IGNORECASE | re.DOTALL)
+_WHOLE_FENCE_RE = re.compile(r"\A```[A-Za-z]*[ \t]*\n(.*)\n[ \t]*```\Z", re.DOTALL)
 
 
-def _top_level_objects(text):
-    """Yield every top-level ``{...}`` span; None marks one left unclosed."""
-    depth = 0
-    start = None
+def _without_trailing_commas(text):
+    """Drop commas that directly precede ``}`` or ``]`` outside JSON strings."""
+    out = []
     in_string = escaped = False
     for index, char in enumerate(text):
         if in_string:
@@ -760,64 +757,52 @@ def _top_level_objects(text):
                 escaped = True
             elif char == '"':
                 in_string = False
-        elif char == '"' and depth:
+        elif char == '"':
             in_string = True
-        elif char == "{":
-            if depth == 0:
-                start = index
-            depth += 1
-        elif char == "}" and depth:
-            depth -= 1
-            if depth == 0:
-                yield text[start:index + 1]
-    if depth:
-        yield None
+        elif char == "," and text[index + 1:].lstrip()[:1] in ("}", "]"):
+            continue
+        out.append(char)
+    return "".join(out)
 
 
-def _strict_object(span):
-    """Parse one object, tolerating only trailing commas; duplicate keys are refused."""
-    def pairs(items):
+def repair_decision_json(text, required_keys):
+    """Recover a decision object from lightly wrapped output, failing closed.
+
+    The only tolerated wrapping is one reasoning block at the very start, one
+    code fence around the whole remaining answer, and trailing commas. What is
+    left must be exactly one JSON object with unique keys; prose, arrays, stray
+    tags or several objects all return None, so a drop or skip can never be
+    repaired into a send.
+    """
+    answer = text.strip()
+    reasoning = _LEADING_REASONING_RE.match(answer)
+    if reasoning:
+        if re.search(r"<think(?:ing)?>", reasoning.group(2), re.IGNORECASE):
+            return None
+        answer = answer[reasoning.end():].strip()
+    fence = _WHOLE_FENCE_RE.match(answer)
+    if fence:
+        answer = fence.group(1).strip()
+
+    def unique(items):
         keys = [key for key, _ in items]
         if len(keys) != len(set(keys)):
             raise ValueError("duplicate key")
         return dict(items)
 
-    result = None
-    for candidate in (span, _TRAILING_COMMA_RE.sub(r"\1", span)):
+    for candidate in (answer, _without_trailing_commas(answer)):
         try:
-            result = json.loads(candidate, object_pairs_hook=pairs)
-            break
+            parsed = json.loads(candidate, object_pairs_hook=unique)
         except ValueError:
             continue
-    return result if type(result) is dict else None
-
-
-def repair_decision_json(text, required_keys):
-    """Recover the single decision object from wrapped output, failing closed.
-
-    Reasoning blocks and code fences are ignored, and only top-level objects are
-    read, so a nested or quoted example can never stand in for the answer. The
-    only repair is dropping trailing commas. Every object must parse, and exactly
-    one may carry the decision; any doubt returns None, so a drop or skip can
-    never be repaired into a send.
-    """
-    visible = _REASONING_BLOCK_RE.sub("", text)
-    visible = _ORPHAN_REASONING_CLOSE_RE.sub("", visible)
-    visible = _UNCLOSED_REASONING_RE.sub("", visible)
-    answers = []
-    for span in _top_level_objects(visible):
-        parsed = None if span is None else _strict_object(span)
-        if parsed is None:
-            return None
-        if not required_keys or required_keys[0] in parsed:
-            answers.append(parsed)
-    if len(answers) != 1 or not set(required_keys) <= set(answers[0]):
+        if type(parsed) is dict and set(required_keys) <= set(parsed):
+            return parsed
         return None
-    return answers[0]
+    return None
 
 
 def parse_contact_json_object(text, *, required_keys=("decision", "text")):
-    """Decode a proactive JSON object with a fail-closed SAP fallback.
+    """Decode a proactive JSON object with a fail-closed repair fallback.
 
     Re-raises the original ``json.JSONDecodeError`` (a ``ValueError`` subclass) when
     no unambiguous JSON object can be recovered, so callers that degrade unreadable

@@ -83,7 +83,9 @@ class ProactiveContactOutputSapAndNullToleranceTests(unittest.TestCase):
             '内部草稿参考：{"draft_score": 0.9}\n'
             '最终结果：{"decision": "send", "text": "午休了吗？", "reaction_intent": "微笑", "poke_intent": null}'
         )
-        self.assertEqual(contact_output(prose_multi_obj), ("午休了吗？", "微笑"))
+        # Prose around several objects is ambiguous; repair fails closed instead of guessing.
+        with self.assertRaises(ValueError):
+            contact_output(prose_multi_obj)
 
         with self.assertRaises(ValueError):
             contact_output("今天还是先不发消息了")
@@ -205,9 +207,17 @@ class PersonaJudgeOutputSapAndNullToleranceTests(unittest.TestCase):
             "初稿 {'decision': 'send', 'score': 90, 'reason': 'ok'}\n最终 {'decision': 'drop', 'score': 10, 'reason': 'x'}",
             f"<thinking>也许 {send}</thinking>\n不发了。",
             f"也许 {send}\n</think>\n不发了。",  # orphan closing tag after a prefilled <think>
+            "```json\n[%s]\n```" % send,  # an array is not an answer object
+            '"example": %s, "verdict": "drop"}' % send,  # stray closing brace
+            f'<think>分析</think>\n{{"decision": "drop", "score": 10, "reason": "x"}}\n</think>\n{send}',
+            f"<think>草稿里有<think>标签</think>吗？{send}",  # nested reasoning tag
         ):
             with self.subTest(raw=raw), self.assertRaises(ValueError):
                 judge_output(raw)
+        # Tags or braces inside a fenced answer's strings are left alone.
+        self.assertEqual(
+            judge_output('```json\n{"decision": "drop", "score": 10, "reason": "草稿泄露了</think>, }标签",}\n```'),
+            ("drop", 10, "草稿泄露了</think>, }标签", None, None))
         # Truncated output is never completed into a cut-off message.
         for raw in ('{"decision": "send", "text": "我刚想跟你说', '{"decision": "send", "text": "嗨", "decision_confidence": 0.'):
             with self.subTest(raw=raw), self.assertRaises(ValueError):
