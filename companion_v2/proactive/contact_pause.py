@@ -97,9 +97,9 @@ def command(app, context, original, *, action, until=None):
         with runtime.transaction() as connection:
             if action == "until_message" and _already_returned(runtime, context, original):
                 raise TaskError("contact_conversation_changed", "the other person has already replied")
-            event_ids, _ = _turn_inputs(original)
+            event_ids, input_at = _turn_inputs(original)
             agreement = {"mode": action, "until": stamp(deadline) if deadline else None,
-                         "created_at": stamp(now), "input_at": stamp(original.at),
+                         "created_at": stamp(now), "input_at": input_at,
                          "input_ids": [digest(event_id) for event_id in event_ids]}
             agreement["revision"] = digest([context.key, agreement])
             connection.execute("""INSERT INTO runtime_metadata(key, value) VALUES (?, ?)

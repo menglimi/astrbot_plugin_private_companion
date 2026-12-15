@@ -853,6 +853,10 @@ class LocalModelGateway:
                 if background_timeout_fallback and provider_position + 1 < len(plan.providers):
                     remaining = (run.task.spec.deadline_at - self.tasks.now()).total_seconds()
                     if remaining >= BACKGROUND_FALLBACK_MIN_SECONDS:
+                        # Keep the timed-out call's unknown audit state, but release its
+                        # reservation so the fallback provider is not starved by it.
+                        await asyncio.to_thread(self.ledger.release, call_id, reason=RELEASE_WITHOUT_USAGE,
+                                                observed_at=self.tasks.now())
                         logger.info("[CompanionV2] 后台模型等待超时，尝试备用模型 task=%s kind=%s provider=%s",
                                     run.task.task_id, run.task.spec.kind, provider.binding.provider)
                         continue
