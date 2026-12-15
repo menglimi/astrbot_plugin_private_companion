@@ -233,5 +233,35 @@ class RealRunnerInstallTests(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_steering_preemption_is_not_a_reply_failure(self):
+        from astrbot_host.core_reply import CORE_REPLY_CONTEXT_EXTRA
+        from astrbot_host.core_reply_tool_dispatch import observe_core_tool_dispatch_begin
+
+        class _ModelInterruptedBySteering(Exception):
+            pass
+
+        async def run():
+            event = _Event(UMO)
+            run_context = _RunContext(event)
+            runner = self._runner()
+            runner.run_context = run_context
+            run_context.context._output_turn = _Turn(runner)
+            event.set_extra(CORE_REPLY_CONTEXT_EXTRA, {"prepared": {}})
+            errors = []
+
+            async def steered():
+                raise _ModelInterruptedBySteering()
+                yield  # pragma: no cover
+
+            runner._iter_llm_responses_with_fallback = steered
+            with patch.dict(sys.modules, {FOLLOW_UP: types.ModuleType(FOLLOW_UP)}):
+                observe_core_tool_dispatch_begin(event, run_context, on_failure=lambda: errors.append("failed"))
+            with self.assertRaises(_ModelInterruptedBySteering):
+                async for _ in runner._iter_llm_responses_with_fallback():
+                    pass
+            self.assertEqual(errors, [])
+
+        asyncio.run(run())
+
 if __name__ == "__main__":
     unittest.main()

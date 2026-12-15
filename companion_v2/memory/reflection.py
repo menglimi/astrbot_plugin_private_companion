@@ -174,8 +174,10 @@ class MemoryReflection:
                     manifest["repair_material"]["allowed_item_ids"] = manifest["repair_item_ids"]
                     if rejected:
                         # Older repair results can still contain out-of-scope entries.
+                        # Filter the enriched items so recovery's fallback details survive.
+                        items = manifest["repair_material"].get("items") or rejected
                         manifest["repair_material"]["items"] = [
-                            item for item in rejected if item["item_id"] in remaining]
+                            item for item in items if item["item_id"] in remaining]
                     # Keep only pending decisions from this repair's input set.
                     pending_ids = {identifier[8:] for identifier in manifest["repair_item_ids"] if identifier.startswith("pending:")}
                     manifest["pending"] = [v for v in manifest["pending"] if v["operation_id"] in pending_ids]

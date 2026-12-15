@@ -6,7 +6,7 @@ import logging
 import time
 
 from .core_reply_turn_gate import (
-    begin_core_reply_tool_batch, discard_skipped_core_reply, restore_core_turn_text,
+    _is_steering_interrupt, begin_core_reply_tool_batch, discard_skipped_core_reply, restore_core_turn_text,
 )
 
 
@@ -313,8 +313,11 @@ def observe_core_tool_dispatch_begin(event, run_context, *, on_failure=None):
                     if getattr(response, "role", None) == "err" and not getattr(response, "is_chunk", False):
                         observe_failure()
                     yield response
-        except Exception:
-            observe_failure()
+        except Exception as error:
+            # AstrBot's steering preemption restarts the step with the follow-up;
+            # the turn is still alive, so it is not a reply failure.
+            if not _is_steering_interrupt(error):
+                observe_failure()
             raise
 
     async def observed_step(*args, **kwargs):
@@ -330,7 +333,7 @@ def observe_core_tool_dispatch_begin(event, run_context, *, on_failure=None):
                 await complete_skipped_turn()
         except BaseException as error:
             failed = True
-            if isinstance(error, Exception):
+            if isinstance(error, Exception) and not _is_steering_interrupt(error):
                 observe_failure()
             cleanup_dispatch()
             raise
