@@ -506,6 +506,7 @@ class NativeConversationInput:
     forward_origin: str = ""
     quote_unavailable: bool = False
     telegram_burst: tuple["NativeConversationInput", ...] = ()
+    observation_media_counts: tuple[tuple[str, int], ...] = ()
 
     @property
     def own_text(self):

@@ -48,6 +48,39 @@ def conversation_owner(context):
                       ensure_ascii=False, separators=(",", ":"))
 
 
+def _media_only_observation_text(native_input) -> str:
+    """Describe media presence without storing native attachment locators."""
+    observed_counts = dict(getattr(native_input, "observation_media_counts", ()))
+    tokens: list[str] = []
+    summaries: list[str] = []
+    for kind, label, attribute in (
+        ("Image", "图片", "images"),
+        ("Record", "语音", "audios"),
+        ("Video", "视频", "videos"),
+        ("File", "文件", "files"),
+        ("Forward", "转发", "forwards"),
+    ):
+        items = getattr(native_input, attribute, ()) or ()
+        count = len(items) or observed_counts.get(kind, 0)
+        if not count:
+            continue
+        tokens.append(f"[{label}]" if count == 1 else f"[{label}×{count}]")
+        for item in items:
+            for attr in ("summary", "transcript", "caption", "description", "text"):
+                val = getattr(item, attr, None)
+                if isinstance(val, str) and val.strip():
+                    cleaned = " ".join(val.split()).strip()[:160]
+                    if cleaned and cleaned not in summaries:
+                        summaries.append(cleaned)
+                    break
+    header = " ".join(tokens)
+    if summaries:
+        detail = "；".join(summaries)
+        combined = f"{header} {detail}".strip()
+        return combined[:400]
+    return header
+
+
 def observations_available(runtime):
     return table_exists(runtime, TABLE)
 
@@ -238,6 +271,9 @@ class NativeConversationObservations:
         self.messages.recalls.check(context.scope, native_input.event_id,
                                    context.actor.principal.native_account_id)
         text = native_input.text
+        media_only = not text.strip()
+        if media_only:
+            text = _media_only_observation_text(native_input)
         from .quotes.models import TelegramQuote
         references = [q.observation_text() for q in getattr(native_input, "quotes", ()) if isinstance(q, TelegramQuote)]
         forwarded = bool(getattr(native_input, "forward_origin", ""))
@@ -255,7 +291,7 @@ class NativeConversationObservations:
                 awareness_enabled=self._awareness_enabled(context),
                 peer_count=self._peer_count(context, native_input.at),
                 quote_sender_ids=tuple(q.sender_id for q in getattr(native_input, "quotes", ())),
-                defer_expression_feedback=defer_expression_feedback)
+                defer_expression_feedback=media_only or defer_expression_feedback)
         return reference
 
     def capture_output(self, context, *, turn_id, event_id, text, at, state="output_observed"):
