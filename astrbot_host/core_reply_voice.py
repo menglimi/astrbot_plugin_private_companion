@@ -777,7 +777,8 @@ def _extract_segment_speech(core, message, policy, *, singsing, whole=False, pre
     if not source.strip() and not whole:
         return {"skip_state": "no_text", "message": message}
     visible, spans, cleaned_message = ((source, (), message) if checked_code
-                                       else _clean_plain_runs(message, policy, singsing=singsing))
+                                       else _clean_plain_runs(message, policy, singsing=singsing,
+                                                              body_cues=_breeze_body_cues(prepared)))
     if not visible.strip() and not whole:
         return {"skip_state": "no_visible_text", "message": cleaned_message}
     voice_source = getattr(message, "_companion_v2_voice_source", source if checked_code else visible)
@@ -1151,7 +1152,8 @@ async def prepare_core_reply_voice_message(
     diagnostics.append(note)
     if not callable(renderer) or not callable(get_extra):
         note["state"] = "renderer_unavailable"
-        return message if checked_code else _clean_plain_runs(message, policy, singsing=singsing)[2]
+        return message if checked_code else _clean_plain_runs(
+            message, policy, singsing=singsing, body_cues=_breeze_body_cues(prepared))[2]
 
     # Lift the turn-wide note before any segment is synthesized so every
     # segment (and the prefetch tasks below) can reuse the same note.
