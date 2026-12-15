@@ -61,8 +61,9 @@ from companion_v2.references.wardrobe import (
     seed_starter_wardrobe,
 )
 from companion_v2.storage.generated_album import (
-    ALBUM_HIDDEN_KEY_PREFIX, album_filename, cleanup_generated_album_copies,
-    hidden_album_ids, prepare_album_folder, sync_generated_album_folder,
+    ALBUM_HIDDEN_KEY_PREFIX, ALBUM_RETENTION_KEY_PREFIX, album_filename, cleanup_generated_album_copies,
+    copy_retention_policy, expired_copy_ids, hidden_album_ids, prepare_album_folder,
+    read_copy_retention, sync_generated_album_folder,
 )
 from companion_v2.storage.local_folder import FolderOpenResult, clean_windows_path, open_local_folder
 from companion_v2.storage.runtime import StorageRuntime
@@ -759,6 +760,45 @@ class ReferenceMaterialManagement:
             raise TaskError("generated_album_copy_preview_stale", "the album copies changed since they were previewed")
         return result
 
+    def album_retention(self, operator, context, *, at, changes=None):
+        owner = self._admit(operator, context, at)
+        if changes is None:
+            return read_copy_retention(self.runtime, owner)
+        policy = copy_retention_policy(**changes)
+        with self.runtime.transaction() as connection:
+            connection.execute(
+                "INSERT INTO runtime_metadata(key,value) VALUES(?,?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (ALBUM_RETENTION_KEY_PREFIX + owner, json.dumps(policy)))
+        return policy
+
+    def cleanup_retention_copies(self, operator, context, *, at, confirmation_token=None):
+        owner = self._admit(operator, context, at)
+        policy = read_copy_retention(self.runtime, owner)
+        expired = expired_copy_ids(self._iter_album_items(context, at, owner=owner), policy, at=at)
+        candidates = expired | self._hidden_album_ids(context)
+        scope_key = digest(["copy-retention", context.key, owner, operator.principal, operator.binding_id,
+                            operator.binding_revision, policy, sorted(candidates)])
+
+        def entries():
+            for image_id in sorted(candidates):
+                try:
+                    item = self._resolve_album_item(owner, context, at, image_id)
+                except TaskError as error:
+                    if error.code == "generated_image_missing":
+                        continue
+                    raise
+                if item.image_id == image_id and item.content:
+                    yield item
+
+        result = cleanup_generated_album_copies(
+            Path(self.runtime.data_root), entries(), role_id=context.role_binding.role.subject_id,
+            owner=owner, scope_key=scope_key, confirmation_token=confirmation_token,
+        )
+        if result is None:
+            raise TaskError("generated_album_copy_preview_stale", "preview the current copies again")
+        return result
+
     def _iter_album_items(self, context, at, *, owner=None):
         hidden = self._hidden_album_ids(context)
         cursor = None
@@ -814,6 +854,12 @@ class ReferenceMaterialManagement:
         try:
             if sync:
                 entries = self._iter_album_items(context, at, owner=owner) if effective_role_id is not None else ()
+                if effective_role_id is not None:
+                    policy = read_copy_retention(self.runtime, owner)
+                    if policy["enabled"]:
+                        expired = expired_copy_ids(entries, policy, at=at)
+                        entries = (entry for entry in self._iter_album_items(context, at, owner=owner)
+                                   if entry.image_id not in expired)
                 result = sync_generated_album_folder(root, entries, role_id=effective_role_id, owner=owner)
             else:
                 folder = prepare_album_folder(root, effective_role_id, owner=owner)

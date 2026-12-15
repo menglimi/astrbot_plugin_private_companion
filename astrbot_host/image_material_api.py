@@ -46,6 +46,10 @@ class ImageMaterialsWebAPI:
             (PREFIX + "/album/open-folder", self.open_album_folder, ["POST"], "Open the role-scoped generated album folder"),
             (PREFIX + "/album/copies/preview", self.preview_album_copies, ["POST"], "Preview removal of unchanged album copies"),
             (PREFIX + "/album/copies/cleanup", self.cleanup_album_copies, ["POST"], "Remove confirmed unchanged album copies"),
+            (PREFIX + "/album/retention", self.album_retention, ["GET"], "Read role album copy retention"),
+            (PREFIX + "/album/retention/save", self.save_album_retention, ["POST"], "Set role album copy retention"),
+            (PREFIX + "/album/retention/preview", self.preview_retention, ["POST"], "Preview eligible album copies"),
+            (PREFIX + "/album/retention/cleanup", self.cleanup_retention, ["POST"], "Recycle confirmed album copies"),
             (PREFIX + "/references/image", self.reference_image, ["GET"], "Read one full-resolution reference image"),
             (PREFIX + "/references/upload", self.upload_reference, ["POST"], "Upload one role-owned reference image"),
             (PREFIX + "/references", self.register_reference, ["POST"], "Register one explicit album image reference"),
@@ -148,6 +152,12 @@ class ImageMaterialsWebAPI:
                     return manager.export_album(operator, ctx, at=observed_at, image_ids=body["image_ids"])
                 if action == "hide_album":
                     return manager.hide_album_images(operator, ctx, at=observed_at, image_ids=body["image_ids"])
+                if action == "album_retention":
+                    return manager.album_retention(operator, ctx, at=observed_at, changes=body)
+                if action in {"preview_retention", "cleanup_retention"}:
+                    if action == "cleanup_retention" and type(body["confirmation_token"]) is not str:
+                        raise TaskError("generated_album_copy_preview_stale", "preview the current copies again")
+                    return manager.cleanup_retention_copies(operator, ctx, at=observed_at, **body)
                 if action == "open_album_folder":
                     return manager.open_album_folder(
                         operator, ctx, at=observed_at, role_id=body.get("role_id"), sync=body.get("sync", True))
@@ -351,6 +361,18 @@ class ImageMaterialsWebAPI:
 
     async def preview_album_copies(self):
         return await self._post("preview_album_copies", {"image_ids"})
+
+    async def album_retention(self):
+        return await self._run("album_retention")
+
+    async def save_album_retention(self):
+        return await self._post("album_retention", {"enabled", "max_age_days", "max_images"})
+
+    async def preview_retention(self):
+        return await self._post("preview_retention", set())
+
+    async def cleanup_retention(self):
+        return await self._post("cleanup_retention", {"confirmation_token"})
 
     async def cleanup_album_copies(self):
         return await self._post("cleanup_album_copies", {"image_ids", "confirmation_token"})

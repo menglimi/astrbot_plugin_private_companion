@@ -8,7 +8,7 @@ under ``media/generated-album/`` with independently editable copies.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
 import json
@@ -26,6 +26,7 @@ from .image_payloads import image_extension
 
 GENERATED_ALBUM_DIRNAME = "generated-album"
 ALBUM_HIDDEN_KEY_PREFIX = "image.album.hidden.v1:"
+ALBUM_RETENTION_KEY_PREFIX = "image.album.copy-retention.v1:"
 _SAFE_ROLE_SLUG_RE = re.compile(r"^[a-z0-9](?:[a-z0-9._-]{0,62}[a-z0-9])?$")
 _SHORT_ID_SUFFIX_RE = re.compile(r"-([0-9a-f]{12})$")
 _ALBUM_SYNC_LOCK = Lock()
@@ -35,6 +36,48 @@ _WINDOWS_RESERVED_NAMES = frozenset({
     *(f"com{index}" for index in range(1, 10)),
     *(f"lpt{index}" for index in range(1, 10)),
 })
+
+
+def copy_retention_policy(*, enabled=False, max_age_days=0, max_images=0):
+    if (type(enabled) is not bool or type(max_age_days) is not int or not 0 <= max_age_days <= 3650
+            or type(max_images) is not int or not 0 <= max_images <= 50000
+            or (enabled and not (max_age_days or max_images))):
+        raise ValueError("invalid album copy retention policy")
+    return {"enabled": enabled, "max_age_days": max_age_days, "max_images": max_images}
+
+
+def read_copy_retention(runtime, owner):
+    row = runtime.read_one("SELECT value FROM runtime_metadata WHERE key=?",
+                           (ALBUM_RETENTION_KEY_PREFIX + owner,))
+    if row is None:
+        return copy_retention_policy()
+    try:
+        return copy_retention_policy(**json.loads(row["value"]))
+    except (TypeError, ValueError):
+        return copy_retention_policy()
+
+
+def expired_copy_ids(entries, policy, *, at):
+    """Rank authorized originals by generation time without retaining their image bytes."""
+    if not policy["enabled"]:
+        return set()
+    cutoff = at - timedelta(days=policy["max_age_days"]) if policy["max_age_days"] else None
+    dated = []
+    expired = set()
+    for entry in entries:
+        try:
+            created = datetime.fromisoformat(entry.created_at)
+        except (TypeError, ValueError):
+            continue
+        if created.tzinfo is None:
+            continue
+        if cutoff and created < cutoff:
+            expired.add(entry.image_id)
+        elif policy["max_images"]:
+            dated.append((created, entry.image_id))
+    dated.sort(reverse=True)
+    expired.update(image_id for _, image_id in dated[policy["max_images"]:])
+    return expired
 
 
 def hidden_album_ids(runtime, context):

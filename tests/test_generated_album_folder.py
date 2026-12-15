@@ -335,7 +335,7 @@ class ReferenceManagementOpenAlbumFolderTests(unittest.TestCase):
                 return self.page_map[cursor]
 
         generated_images = FakeGeneratedImages(pages)
-        runtime = SimpleNamespace(data_root=data_root, installation_id="inst-1")
+        runtime = SimpleNamespace(data_root=data_root, installation_id="inst-1", read_one=lambda *_: None)
         application = SimpleNamespace(
             runtime=runtime,
             messages=SimpleNamespace(generated_images=generated_images),
@@ -673,6 +673,25 @@ class OpenFolderRouteTest(MultiFixture, unittest.IsolatedAsyncioTestCase):
                 # Cleanup stays within the confirmed selection of unchanged files.
                 marker_copy = next(path for path in files if path.suffix == ".png")
                 edited_copy = next(path for path in files if path.suffix == ".jpg")
+                retention = first + "/album/retention"
+                policy = {"enabled": True, "max_age_days": 0, "max_images": 1}
+                self.assertFalse((await call(retention))["data"]["enabled"])
+                self.assertEqual((await call(retention + "/save", policy))["data"], policy)
+                self.assertFalse((await call(other + "/album/retention"))["data"]["enabled"])
+                check = await call(retention + "/preview", {})
+                self.assertEqual(check["data"]["remove_count"], 1, check)
+                token = {"confirmation_token": check["data"]["confirmation_token"]}
+                self.assertTrue(marker_copy.exists())
+                refused = await call(retention + "/cleanup", token, username="other-materials-admin")
+                self.assertEqual(refused["data"]["code"], "generated_album_copy_preview_stale")
+                self.assertEqual((await call(retention + "/cleanup", token))["data"]["removed_count"], 1)
+                self.assertFalse(marker_copy.exists())
+                self.assertTrue(edited_copy.exists())
+                await call(first + "/album/open-folder", {"sync": True})
+                self.assertFalse(marker_copy.exists())
+                await call(retention + "/save", {**policy, "enabled": False})
+                await call(first + "/album/open-folder", {"sync": True})
+                self.assertTrue(marker_copy.exists())
                 edited = b"X" + blob_jpg[1:]
                 edited_copy.write_bytes(edited)
                 unknown_file = expected_dir / "user-art.png"

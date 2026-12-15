@@ -100,6 +100,33 @@ function harness({role = () => ({image_material_api: "image-materials"}), scope 
   return {page: context.window.CompanionImageMaterialsPage, node: makeNode(), requests, deferred, product};
 }
 
+test("当前角色的副本范围保存后预览，确认时携带该次预览凭据", async () => {
+  const {page, node, requests} = harness({response: async ({pathname, body}) => {
+    if (pathname.endsWith("/album/retention")) return ok({enabled: false, max_age_days: 0, max_images: 0});
+    if (pathname.endsWith("/retention/save")) return ok(body);
+    if (pathname.endsWith("/retention/preview")) return ok({confirmation_token: "preview-1", remove_count: 2, remove_bytes: 1024});
+    if (pathname.endsWith("/retention/cleanup")) return ok({removed_count: 2, removed_bytes: 1024});
+    if (pathname.endsWith("/album")) return ok({items: [], next_cursor: null});
+    return ok(inventory());
+  }});
+  page.mount(node);
+  await tick();
+  node.click("[data-im-retention-summary]");
+  await tick();
+  node.change("[data-im-retention-field]", {imRetentionField: "enabled"}, {checked: true});
+  node.change("[data-im-retention-field]", {imRetentionField: "max_images"}, {value: "25"});
+  node.click("[data-im-retention-save]");
+  await tick();
+  assert.equal(requests.at(-1).body.max_images, 25);
+  node.click("[data-im-orphans-preview]");
+  await tick();
+  assert.match(node.innerHTML, /可回收 2 个副本/);
+  node.click("[data-im-orphans-cleanup]");
+  await tick();
+  assert.equal(requests.at(-1).body.confirmation_token, "preview-1");
+  assert.match(node.innerHTML, /已回收 2 个副本/);
+});
+
 test("未绑定角色只显示等待绑定，不发素材请求", () => {
   const fixture = harness({role: () => null, scope: () => ""});
   fixture.page.mount(fixture.node);
