@@ -699,8 +699,13 @@ def core_stream_requires_buffering(event):
     prepared = core.get("prepared")
     prepared = prepared if isinstance(prepared, Mapping) else {}
     voice_policy = prepared.get("voice_reply_policy")
-    if isinstance(voice_policy, VoiceReplyPolicy) and voice_policy.segment_mode == "whole":
-        return True
+    if isinstance(voice_policy, VoiceReplyPolicy):
+        if voice_policy.segment_mode == "whole":
+            return True
+        # Breeze 的标签外正文标签与 <pc_tts> 对齐只在整轮缓冲路径里处理；
+        # 增量过滤器不认识它们，所以 Breeze 回合一律缓冲（同上游 e4e9fe13）。
+        if prepared.get("voice_provider_is_breeze"):
+            return True
     seg_state = core.get("_reply_segmentation") or core.get("_group_segmentation")
     if not isinstance(seg_state, dict):
         return True

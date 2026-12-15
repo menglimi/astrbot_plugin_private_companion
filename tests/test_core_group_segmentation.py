@@ -80,6 +80,7 @@ class CoreGroupSegmentationTests(unittest.IsolatedAsyncioTestCase):
         from astrbot_host.core_reply_segmentation import send_managed_core_stream
         from astrbot_host.core_reply_voice import TURN_INSTRUCTIONS_KEY
         from companion_v2.conversation.voice_reply import VoiceReplyPolicy
+        from tests.test_core_reply_voice import _production_prepare_send
 
         event = self.prepare(channel="private", streaming=True)
         event.get_platform_name = lambda: "telegram"
@@ -87,6 +88,14 @@ class CoreGroupSegmentationTests(unittest.IsolatedAsyncioTestCase):
         core["prepared"]["voice_reply_policy"] = VoiceReplyPolicy(
             generation_mode="model_tag", trigger_mode="always")
         core["prepared"]["voice_provider_is_breeze"] = True
+        core["prepared"]["context"] = object()
+        spoken = []
+
+        async def renderer(_context, text, **_options):
+            spoken.append(str(text))
+            return {"type": "record", "data": {"file": "base64://YQ=="}}
+
+        core["prepare_send"] = _production_prepare_send(event, renderer)
         activate_core_reply_delivery_guard(event)
 
         # 没有 on_llm_response：流式交付是唯一的出站边界。标签外正文与朗读不同，
@@ -103,6 +112,8 @@ class CoreGroupSegmentationTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(sent.startswith("\n"), sent)
         self.assertIn("今天下班了。", sent)
         self.assertEqual(core[TURN_INSTRUCTIONS_KEY], "语气轻快")
+        self.assertEqual(spoken, ["好累呀[叹气]"])
+        self.assertTrue(any(isinstance(part, Record) for args, _ in event.sent for part in args[0].chain))
 
     async def test_concurrent_group_turns_skip_inter_segment_sleep_to_prevent_interleaving(self):
         from unittest.mock import AsyncMock, patch

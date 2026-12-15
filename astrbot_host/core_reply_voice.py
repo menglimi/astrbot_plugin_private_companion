@@ -32,6 +32,7 @@ from companion_v2.conversation.voice_reply import (
 from .core_reply import CORE_REPLY_CONTEXT_EXTRA
 from .core_reply_presentation import core_reply_presentation
 from companion_v2.conversation.voice_markup import (
+    BREEZE_BODY_CUES,
     MAX_PC_INSTRUCTION_CHARS,
     extract_pc_instructions,
     slice_speech,
@@ -275,6 +276,13 @@ def _cleanup_voice_policy(prepared):
     return None
 
 
+def _breeze_body_cues(prepared):
+    """Breeze turns drop their bracket tags from the body while spans are built."""
+    if isinstance(prepared, Mapping) and prepared.get("voice_provider_is_breeze"):
+        return BREEZE_BODY_CUES
+    return None
+
+
 def observe_core_voice_response(event, response, *, final=True):
     """Capture speech before native regex segmentation can break its wrappers."""
     core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
@@ -295,12 +303,14 @@ def observe_core_voice_response(event, response, *, final=True):
     chain = getattr(result_chain, "chain", None)
     if isinstance(chain, list):
         text = _plain_text(result_chain)
-        visible, spans, cleaned = _clean_plain_runs(result_chain, cleanup_policy, unwrap_calls=False, singsing=singsing)
+        visible, spans, cleaned = _clean_plain_runs(result_chain, cleanup_policy, unwrap_calls=False,
+                                                    singsing=singsing, body_cues=_breeze_body_cues(prepared))
         if visible != text:
             chain[:] = cleaned.chain
     else:
         text = getattr(response, "completion_text", "") or ""
-        visible, spans = separate_spoken(text, cleanup_policy, singsing=singsing)
+        visible, spans = separate_spoken(text, cleanup_policy, singsing=singsing,
+                                         body_cues=_breeze_body_cues(prepared))
         if visible != text:
             response.completion_text = visible
     if isinstance(policy, VoiceReplyPolicy):
@@ -388,7 +398,8 @@ def capture_core_voice_message(event, message):
     singsing = bool(isinstance(prepared, Mapping) and (
         prepared.get("voice_singsing_enabled") or prepared.get("configured_voice_singsing_enabled")
     ))
-    visible, spans, cleaned = _clean_plain_runs(message, cleanup_policy, singsing=singsing)
+    visible, spans, cleaned = _clean_plain_runs(message, cleanup_policy, singsing=singsing,
+                                                body_cues=_breeze_body_cues(prepared))
     if spans and isinstance(policy, VoiceReplyPolicy):
         existing_authored = core.get("_voice_authored") if isinstance(core, dict) else None
         singing_flag = bool(
@@ -631,9 +642,10 @@ def _already_checked_code(core, source):
     return bool(segment and segment in authored)
 
 
-def _clean_plain_runs(message, policy, *, unwrap_calls=True, singsing=False):
+def _clean_plain_runs(message, policy, *, unwrap_calls=True, singsing=False, body_cues=None):
     def separate(text):
-        return separate_spoken(unwrap_text_emit_calls(text) if unwrap_calls else text, policy, singsing=singsing)
+        return separate_spoken(unwrap_text_emit_calls(text) if unwrap_calls else text, policy,
+                               singsing=singsing, body_cues=body_cues)
 
     if isinstance(message, str):
         visible, spans = separate(message)

@@ -175,18 +175,22 @@ def tts_wait_budget(policy, *, segment_index, segment_count, whole_reply=False):
     return min(configured, SEGMENTED_TTS_BUDGET_SECONDS) if configured > 0 else SEGMENTED_TTS_BUDGET_SECONDS
 
 
-def strip_voice_markup(text, *, singsing=False):
-    """Remove internal voice wrappers while keeping their authored text visible."""
+def strip_voice_markup(text, *, singsing=False, body_cues=None):
+    """Remove internal voice wrappers while keeping their authored text visible.
+
+    ``body_cues`` widens the bracket cues dropped from text outside the wrappers
+    (``BREEZE_BODY_CUES`` on a Breeze turn); the default is the shared set.
+    """
     if type(text) is not str:
         return text
     # 整轮表演说明在 <pc_tts> 之外，按行剥除后才能得到与「没写说明」一致的正文。
     text = strip_turn_instructions(text)
     body, cursor = [], 0
     for match in _voice_matches(mask_markdown_code(text)):
-        body.append(_body_text(text[cursor:match.start()], singsing=singsing))
+        body.append(_body_text(text[cursor:match.start()], singsing=singsing, cues=body_cues))
         body.append(_visible_wrapped_speech(_voice_payload(text, match, singsing=singsing)))
         cursor = match.end()
-    body.append(_body_text(text[cursor:], singsing=singsing))
+    body.append(_body_text(text[cursor:], singsing=singsing, cues=body_cues))
     return "".join(body)
 
 
@@ -1221,7 +1225,7 @@ def _preceding_restatement_start(body_before, speech):
     return None
 
 
-def separate_spoken(text, policy, *, singsing=False):
+def separate_spoken(text, policy, *, singsing=False, body_cues=None):
     """Return visible text and (offset, speech) pairs before segmentation.
 
     The reply is assembled once, left to right, so each span carries the offset
@@ -1234,9 +1238,12 @@ def separate_spoken(text, policy, *, singsing=False):
     Boundary tokens are part of the reply and stay in the visible text: they are
     what splits it later. Only the comparison that decides a restatement ignores
     them, because a copy is the same statement whether or not a boundary follows.
+
+    ``body_cues`` (``BREEZE_BODY_CUES`` on a Breeze turn) drops provider-only
+    cues from the body while the offsets are built, so they stay aligned.
     """
     if policy is None or not policy.uses_model_tags:
-        return strip_voice_markup(text, singsing=singsing), ()
+        return strip_voice_markup(text, singsing=singsing, body_cues=body_cues), ()
     # 分段之前先剥掉整轮说明（含独占行）：有说明与没说明的分段结果必须一致。
     text = strip_turn_instructions(text)
     translate = policy.language != "zh" and policy.foreign_text_mode == "translation"
@@ -1253,7 +1260,7 @@ def separate_spoken(text, policy, *, singsing=False):
     visible, spoken, cursor = _VisibleText(), [], 0
     prev_was_following_translation = False
     for index, match in enumerate(matches):
-        body_before = _body_text(text[cursor:match.start()], singsing=singsing)
+        body_before = _body_text(text[cursor:match.start()], singsing=singsing, cues=body_cues)
         raw_speech = _voice_payload(text, match, singsing=singsing)
         speech = raw_speech.strip()
         tag_lang = extract_voice_language(match.group("attrs"))
@@ -1328,7 +1335,7 @@ def separate_spoken(text, policy, *, singsing=False):
         repeated = _restatement(speech, lead_prose, text[match.end():]) if lead_prose else 0
         cursor = match.end() + repeated
         prev_was_following_translation = bool(bilingual and _has_chinese_translation(lead_prose, speech=speech))
-    visible.add(_body_text(text[cursor:], singsing=singsing))
+    visible.add(_body_text(text[cursor:], singsing=singsing, cues=body_cues))
     return "".join(visible.parts), tuple(spoken)
 
 
