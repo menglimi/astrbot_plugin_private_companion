@@ -334,13 +334,16 @@ def _busy_interval(item, now, settings):
     detail = _single_line(raw_detail, 1024)
     presence = _single_line(item.get("presence"), 8)
     planning = item.get("planning") if type(item.get("planning")) is dict else {}
-    interruptibility = str(planning.get("interruptibility") or "").strip().lower()
+    raw = planning.get("interruptibility") or item.get("interruptibility")
+    interruptibility = str(raw or "").strip().lower().replace("-", "_")
     if interruptibility == "free":
         return None
-    if interruptibility != "busy" and not is_busy_text(f"{title} {detail} {presence}", settings):
+    if interruptibility not in ("busy", "do_not_disturb"):
+        interruptibility = ""
+    if not interruptibility and not is_busy_text(f"{title} {detail} {presence}", settings):
         return None
     label = " ".join(part for part in (title, presence) if part) or detail
-    return matched_start + duration, _single_line(label, 220) or "role_plan"
+    return matched_start + duration, _single_line(label, 220) or "role_plan", interruptibility
 
 
 def busy_items(items, *, now, settings):
@@ -350,7 +353,7 @@ def busy_items(items, *, now, settings):
     for item in items:
         found = _busy_interval(item, now, settings)
         if found is not None:
-            result.append(found)
+            result.append(found[:2])
     return tuple(result)
 
 
@@ -371,11 +374,13 @@ def busy_context(items, *, now, settings=None):
     if not settings.busy_reply_gate_enabled:
         return {"busy": False, "reason": "disabled", "until": None, "schedule": ""}
     now = normalize_utc(now, field="busy gate time")
-    matches = busy_items(items, now=now, settings=settings)
+    matches = [found for item in items if (found := _busy_interval(item, now, settings))]
     if not matches:
         return {"busy": False, "reason": "schedule_not_busy", "until": None, "schedule": ""}
-    until, schedule = min(matches)
-    return {"busy": True, "reason": "schedule_keyword", "until": until, "schedule": schedule}
+    until, schedule, level = min(matches, key=lambda item: (item[2] != "do_not_disturb", item[0], item[1]))
+    reason = {"busy": "schedule_interruptibility", "do_not_disturb": "schedule_do_not_disturb"}
+    return {"busy": True, "reason": reason.get(level, "schedule_keyword"), "until": until, "schedule": schedule,
+            **({"interruptibility": level} if level else {})}
 
 
 def scope_busy_context(runtime, context, *, now, settings=None, items=None):

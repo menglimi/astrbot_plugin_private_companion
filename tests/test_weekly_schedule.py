@@ -81,6 +81,13 @@ def _sample_timetable(**overrides):
 
 
 class WeeklyScheduleDomainTests(unittest.TestCase):
+    def test_do_not_disturb_survives_weekly_resolution(self):
+        data = _sample_timetable()
+        data["entries"][0]["interruptibility"] = "do-not-disturb"
+        schedule = parse_weekly_schedule(data)
+        day = schedule.resolve_day(date(2026, 9, 7), holiday_enabled=False)
+        self.assertEqual(day.items[0].interruptibility, "do_not_disturb")
+
     def test_parse_and_resolve_parity_weeks_and_term_bounds(self):
         schedule = parse_weekly_schedule(_sample_timetable())
 

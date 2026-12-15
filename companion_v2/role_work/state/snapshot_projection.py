@@ -340,10 +340,12 @@ def read_role_state_projection(
 
 
 def _normalize_interruptibility(item: Mapping[str, Any]) -> str:
+    from companion_v2.agenda.models import INTERRUPTIBILITY_CHOICES
+
     planning = item.get("planning")
-    raw = planning.get("interruptibility") if isinstance(planning, Mapping) else item.get("interruptibility")
-    cleaned = str(raw or "").strip().lower()
-    return cleaned if cleaned in ("busy", "free") else ""
+    raw = planning.get("interruptibility") if isinstance(planning, Mapping) else None
+    cleaned = str(raw or item.get("interruptibility") or "").strip().lower().replace("-", "_")
+    return cleaned if cleaned in INTERRUPTIBILITY_CHOICES else ""
 
 
 def _occurrence_status(start_dt: datetime, end_dt: datetime, observed_at: datetime) -> str:

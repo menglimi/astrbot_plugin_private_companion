@@ -8,6 +8,7 @@ import json
 from typing import Mapping
 
 from .annual_calendar import AnnualCalendar
+from .models import INTERRUPTIBILITY_CHOICES as INTERRUPTIBILITIES
 
 try:
     import chinese_calendar as _chinese_calendar
@@ -23,7 +24,7 @@ MAX_OVERRIDES = 64
 MAX_OVERRIDE_ENTRIES = 32
 
 PARITIES = frozenset(("all", "odd", "even"))
-INTERRUPTIBILITIES = frozenset(("busy", "free"))
+INTERRUPTIBILITY_DEFAULT = "busy"
 OVERRIDE_ACTIONS = frozenset(("cancel", "replace"))
 
 
@@ -301,10 +302,13 @@ def _parse_slot_range(raw: Mapping[str, object], slots: Mapping[str, TimeSlot], 
 
 def _parse_interruptibility(raw: object, field: str) -> str:
     if raw is None:
-        return "busy"
-    if type(raw) is not str or raw.strip().lower() not in INTERRUPTIBILITIES:
+        return INTERRUPTIBILITY_DEFAULT
+    if type(raw) is not str:
         raise ValueError(field)
-    return raw.strip().lower()
+    cleaned = raw.strip().lower().replace("-", "_")
+    if cleaned not in INTERRUPTIBILITIES:
+        raise ValueError(field)
+    return cleaned
 
 
 def _items_overlap(a_start: time, a_end: time, b_start: time, b_end: time) -> bool:

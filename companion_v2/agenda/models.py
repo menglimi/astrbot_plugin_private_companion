@@ -17,6 +17,7 @@ from companion_v2.identity_policy.models import AuthenticatedHostPrincipal, Reso
 OPEN_ITEM_TTL = timedelta(days=30)
 OPEN_ITEM_AFTER_DUE_GRACE = timedelta(days=7)
 OPEN_ITEM_MAX_LIFETIME = timedelta(days=180)
+INTERRUPTIBILITY_CHOICES = frozenset(("free", "busy", "do_not_disturb"))
 
 
 class AgendaError(ValueError):

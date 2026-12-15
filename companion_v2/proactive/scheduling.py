@@ -2205,25 +2205,31 @@ class ContactSchedule:
         calendar_event = origin.get("calendar_event")
         return isinstance(calendar_event, dict) and calendar_event.get("phase") == "role_plan_finished"
 
+    _AMBIENT_SLEEP_EVENTS = frozenset((
+        "reality_location_event", "weather_event", "weather_change_event", "news_event",
+        "meal_event", "balance_event", "journal_event", "reminiscence_event",
+    ))
+
     def _sleep_hold(self, context, origin, at):
         """Resume instant while the role's own active sleep receipt is resting, else None.
 
         Like ``_busy_hold``, this runs at the plan boundary without consuming the
-        task ledger, and exempts event-driven opportunities as well as explicit
+        task ledger, and exempts commitments and urgent alerts as well as explicit
         ``insomnia_night`` greetings unless the user woke the role within the
         active awake-grace window.  Concluded ``role_plan_finished`` transitions
         are held whenever an ``ACTIVE`` sleep receipt is still in progress so
         proactive outreach does not fire contradictory post-plan messages while
         the role is asleep.
         """
-        is_role_plan_finished = self._is_role_plan_finished_origin(origin)
-        if not is_role_plan_finished and busy_exempt_source(origin):
+        wait_for_wake = self._is_role_plan_finished_origin(origin) or (
+            isinstance(origin, dict) and bool(self._AMBIENT_SLEEP_EVENTS.intersection(origin)))
+        if not wait_for_wake and busy_exempt_source(origin):
             return None
         if isinstance(origin, dict):
             greeting = origin.get("greeting_event")
             if isinstance(greeting, dict) and greeting.get("kind") == "insomnia_night":
                 return None
-        if is_role_plan_finished:
+        if wait_for_wake:
             sleep = rest_gate.active_sleep_execution(self.runtime, context, now=at)
         else:
             settings = rest_gate.read_settings(self.runtime, context)

@@ -801,7 +801,7 @@ class ProactiveContacts:
         if self.role_state is None:
             return None
         try:
-            state = self.role_state.read(context, at=at)
+            state = self.role_state.read(context, at=at, injection=True)
         except Exception:
             return None
         if not isinstance(state, dict) or state.get("state") in ("disabled", "unknown"):
@@ -833,7 +833,9 @@ class ProactiveContacts:
         sleep = state.get("sleep_execution")
         if isinstance(sleep, dict):
             summary["sleep_execution"] = {key: sleep[key] for key in (
-                "state", "awake_minutes", "sleep_pressure", "sleep_debt_minutes") if key in sleep}
+                "state", "awake_minutes", "slept_minutes", "minutes_until_wake",
+                "sleep_progress_note", "pre_bedtime_state_stale",
+                "sleep_pressure", "sleep_debt_minutes") if key in sleep}
         if summary:
             updated_at = state.get("updated_at")
             if isinstance(updated_at, str) and updated_at.strip():

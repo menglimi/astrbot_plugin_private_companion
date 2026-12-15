@@ -73,7 +73,10 @@ class SleepHoldAndUnresolvedContactTests(ContactScheduleFixture, unittest.Isolat
 
         # Discretionary proactive contact defers until wake_at while actively sleeping.
         self.assertEqual(app.contact_schedule._sleep_hold(context, {}, now), wake_at)
-        # Event-driven opportunities and explicit insomnia greetings stay exempt.
+        for marker in ("reality_location_event", "weather_event", "news_event", "meal_event"):
+            self.assertEqual(app.contact_schedule._sleep_hold(context, {marker: {}}, now), wake_at)
+        self.assertIsNone(app.contact_schedule._sleep_hold(context, {"official_alert_event": {}}, now))
+        # Commitments and explicit insomnia greetings stay exempt.
         self.assertIsNone(app.contact_schedule._sleep_hold(
             context, {"calendar_event": {"kind": "commitment"}}, now))
         self.assertIsNone(app.contact_schedule._sleep_hold(

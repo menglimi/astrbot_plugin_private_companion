@@ -7,7 +7,7 @@ window.CompanionWeeklySchedule = (() => {
   const weekdays = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
   const parity = {all: "每周", odd: "单周", even: "双周"};
   const actions = {cancel: "取消当天固定安排", replace: "改用当天临时安排"};
-  const interruptibility = {busy: "忙碌", free: "空闲"};
+  const interruptibility = {busy: "忙碌", free: "空闲", do_not_disturb: "勿扰"};
   const textLimits = {title: 96, location: 128, presence: 8, detail: 512};
   const entryKeys = ["slot", "start", "end", "interruptibility", ...Object.keys(textLimits)];
   const object = value => value !== null && typeof value === "object" && !Array.isArray(value);
@@ -75,7 +75,7 @@ window.CompanionWeeklySchedule = (() => {
           || Object.entries(textLimits).some(([key, max]) => !validText(entry[key], max)))
         return {error: `${label}需要有效的安排名称，请检查文字长度。`};
       if (entry.interruptibility != null && (typeof entry.interruptibility !== "string"
-          || !Object.hasOwn(interruptibility, entry.interruptibility.trim().toLowerCase())))
+          || !Object.hasOwn(interruptibility, entry.interruptibility.trim().toLowerCase().replaceAll("-", "_"))))
         return {error: `${label}的忙闲状态无效。`};
       const repeat = Object.hasOwn(entry, "parity") ? entry.parity : "all";
       const weeks = entry.weeks;
@@ -172,7 +172,7 @@ window.CompanionWeeklySchedule = (() => {
         + inputField(`${token}:weekTo`, "结束周（可选）", "number", entry.weeks?.[1], 'min="1" max="53"') : ""}
       ${inputField(`${token}:location`, "地点", "text", entry.location, 'maxlength="128"')}
       ${select(`${token}:interruptibility`, "忙闲状态", interruptibility,
-        typeof entry.interruptibility === "string" ? entry.interruptibility.trim().toLowerCase() : "busy")}
+        typeof entry.interruptibility === "string" ? entry.interruptibility.trim().toLowerCase().replaceAll("-", "_") : "busy")}
       ${inputField(`${token}:presence`, "公开短文案", "text", entry.presence, 'maxlength="8"')}
       ${inputField(`${token}:detail`, "备注", "text", entry.detail, 'maxlength="512"')}</div>`;
     const slotFields = Object.entries(schedule.slots ?? {}).map(([name, time], index) =>

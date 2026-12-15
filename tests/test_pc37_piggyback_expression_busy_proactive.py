@@ -321,6 +321,13 @@ class BusyGateInterruptibilityTests(unittest.TestCase):
         }]}, ensure_ascii=False), int_job)
         self.assertEqual(int_rejected, ())
         self.assertEqual(changes[0]["interruptibility"], "busy")
+        changes, rejected = parse_planning_output(json.dumps({"changes": [{
+            "action": "create", "title": "毕业答辩", "detail": "现场讲解",
+            "start": (NOW + timedelta(minutes=30)).isoformat(), "minutes": 60,
+            "interruptibility": "do_not_disturb",
+        }]}), int_job)
+        self.assertEqual(rejected, ())
+        self.assertEqual(changes[0]["interruptibility"], "do_not_disturb")
 
     def test_busy_gate_prefers_structured_interruptibility_and_preserves_bypasses(self):
         settings = busy_gate.Settings.from_values({**busy_gate.DEFAULTS, "busy_reply_gate_enabled": True})
@@ -337,6 +344,11 @@ class BusyGateInterruptibilityTests(unittest.TestCase):
             now=NOW, settings=settings,
         )
         self.assertTrue(ctx_eat_meet["busy"])
+        dnd = busy_gate.busy_context(
+            self._plan(title="毕业答辩", planning={"interruptibility": "do_not_disturb"}),
+            now=NOW, settings=settings)
+        self.assertEqual(dnd["reason"], "schedule_do_not_disturb")
+        self.assertTrue(dnd["busy"])
         # 3. Has busy word ("开会"), structured free overrides keyword -> NOT busy!
         ctx_free = busy_gate.busy_context(
             self._plan(title="轻松茶话会开会聊天", planning={"mode": "daily", "interruptibility": "free"}),
