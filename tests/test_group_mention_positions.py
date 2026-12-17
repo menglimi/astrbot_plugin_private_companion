@@ -90,7 +90,9 @@ class GroupMentionPositionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(group_trigger_facts(event, "APP")["mentions_others"])
         # A changed Plain body cannot be replaced by an older raw self mention.
         event = await official_message("让 <@BOT> 看看")
-        event.message_obj.message[-1].text = "改写后的正文"
+        event.message_obj.message = [
+            part for part in event.message_obj.message if not isinstance(part, Plain)
+        ] + [Plain("改写后的正文")]
         self.assertEqual(group_message_text(event, "APP"), "<提及自己>改写后的正文")
 
 

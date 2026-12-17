@@ -5,6 +5,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 import re
 from time import monotonic
+from weakref import WeakValueDictionary
 
 from companion_v2.adapters.astrbot.group import group_event_route
 from companion_v2.adapters.astrbot.group_mentions import group_message_parts
@@ -53,6 +54,8 @@ class _Room:
     paused_by: str = ""
     sent_to: OrderedDict = field(default_factory=OrderedDict)
     pending: deque = field(default_factory=lambda: deque(maxlen=256))
+    # Only live, independently retained events can still need their turn.
+    by_id: WeakValueDictionary = field(default_factory=WeakValueDictionary)
 
 
 @dataclass
@@ -67,9 +70,15 @@ class _Turn:
     sent: bool = False
     direct: bool = False
     command_handled: bool = False
+    unsolicited: bool = False
+    answered: bool = False
 
     def hold_reason(self):
-        return QUIET if self.epoch != self.room.epoch else self.reason
+        if self.epoch != self.room.epoch:
+            return QUIET
+        if self.answered and self.unsolicited and not self.sent and not self.direct:
+            return REDIRECTED
+        return self.reason
 
 
 def hold_reason(event):
@@ -102,6 +111,15 @@ class GroupCourtesy:
         direct = facts["mentioned"] or facts["quoted_bot"] or (facts["native_wakeup"] and not facts["mentions_all"])
         turn = _Turn(room, room.epoch, route.sender_id, at, text, facts, direct=direct)
         event.set_extra(EXTRA, turn)
+        # A peer replying to this exact event has taken the floor. Regular
+        # chatter, same-sender corrections and direct requests keep their place.
+        if not direct and (text or facts["has_image"]):
+            for message_id in facts["reply_ids"]:
+                earlier = room.by_id.get(message_id)
+                if earlier is not None and earlier.sender != turn.sender and not earlier.sent:
+                    earlier.answered = True
+        if not direct and not facts["reply_ids"]:
+            room.by_id[route.event_id] = turn
         while room.pending and at - room.pending[0].at > _REDIRECT_SECONDS:
             room.pending.popleft()
         if (facts["mentions_others"] and not facts["mentioned"] and not facts["mentions_all"]

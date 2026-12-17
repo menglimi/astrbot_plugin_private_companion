@@ -158,6 +158,9 @@ class GroupViewRhythmPureDomainTests(unittest.IsolatedAsyncioTestCase):
         blocked = ledger.check_silent_view("g1", now_ts=1200.0, talk_value=1.0)
         self.assertFalse(blocked.admit)
         self.assertEqual(blocked.reason, "debt_blocked")
+        ledger.observe_external_message("g1", timestamp=5000.0)
+        fresh = ledger.state_snapshot("g1")
+        self.assertEqual((fresh["active_turns"], fresh["debt"], fresh["interval_count"]), (0, 0, 0))
 
     async def test_wait_watch_scheduler_early_cancel_and_exhaustion(self):
         ledger = GroupRhythmLedger()
@@ -501,7 +504,10 @@ class LiveHostWiringFix1Fix2Tests(unittest.IsolatedAsyncioTestCase):
                     _interjection_policy=lambda vals, s: GroupParticipation._interjection_policy(
                         vals, s
                     ),
-                    behavior=SimpleNamespace(instruction=lambda *a, **kw: ""),
+                    behavior=SimpleNamespace(
+                        instruction=lambda *a, **kw: "",
+                        prompt_data=lambda *a, **kw: {},
+                    ),
                 )
                 native_in = NativeConversationInput(
                     "ev-next",
@@ -593,6 +599,15 @@ class LiveHostWiringFix1Fix2Tests(unittest.IsolatedAsyncioTestCase):
             # Preemption on incoming external message cancels active wait immediately!
             rhythm_rt.preempt_on_message(ctx, timestamp=(NOW + timedelta(seconds=1)).timestamp())
             self.assertFalse(rhythm_rt.has_pending_wait(ctx))
+
+            # Wait expiry is a single local check even at 0% passive participation.
+            rhythm_rt.schedule_wait(ctx, now_ts=clock[0].timestamp(), wait_seconds=3, talk_value=0.0,
+                                    event=ev, prepared=prepared)
+            clock[0] += timedelta(seconds=4)
+            await asyncio.sleep(3.05)
+            self.assertEqual(wakes, [("wait_recheck", False, "wait_expired")])
+            self.assertFalse(rhythm_rt.has_pending_wait(ctx))
+            self.assertIsNone(admission.rhythm.state_snapshot(admission._rhythm_key(ctx))["wait_until"])
 
             # 2. Live silent_view scheduling fires once after predicted silence interval!
             # Seed external intervals strictly after the previous preemption timestamp.

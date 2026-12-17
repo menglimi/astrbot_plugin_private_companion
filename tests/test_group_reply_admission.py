@@ -54,6 +54,12 @@ class GroupReplyAdmissionTests(GroupFixture, unittest.IsolatedAsyncioTestCase):
             event.message_obj.message.insert(0, NS(type="Reply", id=reply))
         return event
 
+    def public_question(self, identifier, text, **kwargs):
+        event = self.event(identifier, text, **kwargs)
+        event.set_extra(TURN_INTENT_BUNDLE_EXTRA, TurnIntentBundle(
+            source="laya_bundle", group_mood="help_request", evaluated_heads=("group_mood",)))
+        return event
+
     async def candidate(self, event):
         result = await self.controller.group_reply_candidate(event)
         self.assertTrue(result.is_success, result.failure)
@@ -101,7 +107,7 @@ class GroupReplyAdmissionTests(GroupFixture, unittest.IsolatedAsyncioTestCase):
         return context
 
     async def test_delayed_standalone_mention_revokes_unsent_group_reply(self):
-        first = self.event("late-target-question", "这个问题有人知道怎么处理吗")
+        first = self.public_question("late-target-question", "这个问题有人知道怎么处理吗")
         prepared = await self.core_turn(first)
         other_sender = self.event("other-mention", "", sender="201")
         other_sender.message_obj.message = [NS(type="At", qq="202")]
@@ -120,6 +126,27 @@ class GroupReplyAdmissionTests(GroupFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first.sent, [])
         saved = self.admission.recorded_core_reply(prepared["context"], prepared["event_id"])
         self.assertEqual((saved["send_state"], saved["send_returns"]), ("denied", 0))
+
+    async def test_peer_reply_to_exact_question_preempts_before_delivery(self):
+        first = self.public_question("queued-question", "这个问题怎么处理？")
+        prepared = await self.core_turn(first)
+        for sender, target, reply in (("201", "group-a", "other"), ("201", "group-b", "queued-question"),
+                                      ("200", "group-a", "queued-question")):
+            peer = self.event("other-" + target + sender, "补充", sender=sender, target=target, reply=reply)
+            await self.plugin.observe_companion_group_early(peer)
+            self.assertTrue((await self.controller.authorize_core_reply(first, prepared)).is_success)
+        self.clock.advance(timedelta(seconds=82))
+        peer = self.event("peer", "我来处理", sender="201", reply="queued-question")
+        await self.plugin.observe_companion_group_early(peer)
+        outcome = await self.controller.authorize_core_reply(first, prepared)
+        self.assertEqual(outcome.failure.code, "group_addressed_elsewhere")
+        await self.core_send(first)
+        self.assertEqual(first.sent, [])
+
+        direct = self.event("direct", "你也看看", mention=True)
+        prepared = await self.core_turn(direct)
+        await self.plugin.observe_companion_group_early(self.event("next", "我来", sender="201", reply="direct"))
+        self.assertTrue((await self.controller.authorize_core_reply(direct, prepared)).is_success)
 
     async def test_group_pause_wakeup_name_release_owner_and_expiry(self):
         await self.configure(group_wakeup_bot_name="小柚")
@@ -264,7 +291,7 @@ class GroupReplyAdmissionTests(GroupFixture, unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any(reason != "interest" for reason in reasons))
 
     async def test_native_group_skip_is_silent_and_never_counts_as_a_successful_send_or_missing_reply(self):
-        event = self.event("core-skip", "这个问题有人知道怎么处理吗")
+        event = self.public_question("core-skip", "这个问题有人知道怎么处理吗")
         prepared = await self.core_turn(event)
         decision = await self.choose(event, "skip", reason="大家正在接话，先旁听")
         self.assertEqual(decision["state"], "succeeded")
@@ -284,7 +311,7 @@ class GroupReplyAdmissionTests(GroupFixture, unittest.IsolatedAsyncioTestCase):
         self.assert_no_v2_generation()
 
     async def test_native_group_skip_cannot_revoke_prior_business_or_be_mixed_with_business_tools(self):
-        event = self.event("core-skip-order", "有人知道怎么处理吗")
+        event = self.public_question("core-skip-order", "有人知道怎么处理吗")
         await self.core_turn(event)
         other = ToolCall(id="business", function=ToolCall.FunctionBody(name=native_tool_name("turn.evidence"), arguments="{}"))
         denied = await self.choose(event, "skip", extra_calls=(other,))
@@ -388,6 +415,16 @@ class GroupReplyAdmissionTests(GroupFixture, unittest.IsolatedAsyncioTestCase):
         self.clock.advance(timedelta(seconds=1))
         self.assertEqual((await self.candidate(self.event("repeat-trigger", "好", sender="214")))["reason"], "repeat")
 
+    async def test_member_quote_is_not_a_public_invitation(self):
+        await self.configure(group_wakeup_question_enabled=True, group_wakeup_question_threshold=10)
+        for key, sender in (("peer", "222"), ("unknown", None)):
+            event = self.public_question(key, "这条有解决办法吗？", reply="not-mine")
+            event.message_obj.message[0].sender_id = sender
+            self.assertFalse((await self.candidate(event))["admitted"])
+        directed = self.public_question("ask-directly", "你也看下？", mention=True, reply="not-mine")
+        directed.message_obj.message[0].sender_id = "222"
+        self.assertEqual((await self.candidate(directed))["reason"], "mention")
+
     async def test_mentioning_another_member_with_role_name_is_a_participation_candidate(self):
         await self.configure(group_wakeup_bot_name="小星")
         event = self.event("other-at-with-role-name", "小星 小天使")
@@ -402,7 +439,10 @@ class GroupReplyAdmissionTests(GroupFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.candidate(self.event("named", "小星来看看")))["reason"], "direct_word")
         self.assertFalse((await self.candidate(self.event("question-off", "如何修复？")))["admitted"])
         await self.configure(group_wakeup_question_enabled=True)
-        self.assertEqual((await self.candidate(self.event("question-on", "有没有人知道怎么修复")))["reason"], "question")
+        await self.configure(group_wakeup_question_threshold=10)
+        self.assertFalse((await self.candidate(self.event("other-person", "你们明天几点在操场见面？")))["admitted"])
+        question = self.public_question("question-on", "有没有人知道怎么修复")
+        self.assertEqual((await self.candidate(question))["reason"], "question")
         await self.configure(group_wakeup_enabled=False)
         self.assertFalse((await self.candidate(self.event("wake-off", "小星来看看")))["admitted"])
         self.assertTrue((await self.candidate(self.event("at-when-off", "来看看", mention=True)))["admitted"])
@@ -456,7 +496,7 @@ class GroupReplyAdmissionTests(GroupFixture, unittest.IsolatedAsyncioTestCase):
         self.assert_no_v2_generation()
 
     async def test_repeated_core_hooks_keep_one_turn_and_do_not_duplicate_reason_logs(self):
-        event = self.event("help-reply", "如何处理这个问题？")
+        event = self.public_question("help-reply", "如何处理这个问题？")
         with self.assertLogs("astrbot_host.core_reply_tracking", level="INFO") as logs:
             prepared = await self.core_turn(event)
             for _ in range(2):

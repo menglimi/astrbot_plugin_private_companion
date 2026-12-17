@@ -199,8 +199,14 @@ class GroupRhythmLedger:
         ts = float(timestamp)
         if state.last_external_at is not None:
             gap = ts - state.last_external_at
+            if gap < 0.0:
+                return self.state_snapshot(group_key)
             if 0.0 < gap <= 3600.0:
                 state.recent_external_intervals.append(gap)
+            elif gap > 3600.0:
+                # A gap outside the existing cadence horizon is a new conversation.
+                state.recent_external_intervals.clear()
+                state.active_turns = state.debt = 0
         if state.last_external_at is None or ts >= state.last_external_at:
             state.last_external_at = ts
         # New external speech clears any pending silence one-shot and wakes active wait holds.
@@ -370,6 +376,14 @@ class GroupRhythmLedger:
             consecutive_waits=state.consecutive_waits,
             exhausted=False,
         )
+
+    def expire_wait(self, key, *, wake_at, now_ts) -> bool:
+        """Consume this exact watch once without drawing another reply chance."""
+        state = self._groups.get(key)
+        if state is None or state.wait_until != wake_at or wake_at is None or now_ts < wake_at:
+            return False
+        state.wait_until = None
+        return True
 
     def check_wait_due(
         self,

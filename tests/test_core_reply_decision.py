@@ -14,6 +14,8 @@ from companion_v2.conversation.reply_settings import ReplyConfigurationOwner, co
 from companion_v2.conversation.participation import (CONFIG_GROUP, GroupParticipationConfigurationOwner,
                                                     configuration_fields as participation_fields)
 from companion_v2.decision.client import LayaClientError
+from companion_v2.decision.turn_intent_bundle import TurnIntentBundle
+from astrbot_host.turn_intent_router import TURN_INTENT_BUNDLE_EXTRA
 from astrbot_host.laya_client import LayaDecisionClient
 from companion_v2.decision.contract import CONFIGURABLE_DECISION_FIELDS
 from companion_v2.decision.prompt import DECISION_QUESTIONS, decision_questions
@@ -102,6 +104,13 @@ class CoreReplyDecisionTests(GroupFixture, unittest.IsolatedAsyncioTestCase):
         event.is_wake = event.is_at_or_wake_command = False
         return event
 
+    def public_question(self, identifier, text):
+        # Isolate the downstream gate with a confirmed public candidate.
+        event = self.incoming(identifier, text)
+        event.set_extra(TURN_INTENT_BUNDLE_EXTRA, TurnIntentBundle(
+            source="laya_bundle", group_mood="help_request", evaluated_heads=("group_mood",)))
+        return event
+
     async def intake(self, event):
         await self.plugin.receive_companion_message(event)
         await self.flush()
@@ -127,8 +136,9 @@ class CoreReplyDecisionTests(GroupFixture, unittest.IsolatedAsyncioTestCase):
     async def test_group_wakeup_merges_two_members_at_intake(self):
         first = self.incoming("group-merge-at", "今晚几点开会？", sender="201")
         first.message_str = "今晚几点开会？"
+        # Only the second participant wakes the bot. Two explicit calls
+        # have separate buckets, covered by group_multitarget_reply_isolation.
         first.message_obj.raw_message["message"] = [
-            {"type": "at", "data": {"qq": "100"}},
             {"type": "text", "data": {"text": first.message_str}},
         ]
         latest = self.incoming("group-merge-wake", "今晚几点开会？", sender="202")
@@ -219,7 +229,7 @@ class CoreReplyDecisionTests(GroupFixture, unittest.IsolatedAsyncioTestCase):
 
     async def test_silent_candidate_never_wakes_core_or_sends_and_logs_laya_source(self):
         self.prediction = laya_result({"action": "silent"})
-        event = self.incoming("other-member-question", "dsh 有没有什么好玩的插件")
+        event = self.public_question("other-member-question", "dsh 有没有什么好玩的插件")
         with self.assertLogs(ENTRY.prepare_core_reply_tracking.__globals__["logger"], level="INFO") as captured:
             prepared = await self.intake(event)
         self.assertEqual(len(self.calls), 1)
@@ -237,7 +247,7 @@ class CoreReplyDecisionTests(GroupFixture, unittest.IsolatedAsyncioTestCase):
 
     async def test_wait_keeps_follow_up_candidate_for_same_user_and_is_not_a_sent_reply(self):
         self.prediction = laya_result({"action": "wait", "turn_state": "unfinished"})
-        first = self.incoming("unfinished-question", "可以帮我看看吗？我还没说完")
+        first = self.public_question("unfinished-question", "可以帮我看看吗？我还没说完")
         prepared = await self.intake(first)
         self.assertTrue(first.call_llm)
         self.assert_no_provider_or_send(first)
@@ -258,11 +268,34 @@ class CoreReplyDecisionTests(GroupFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(processing["application"]["applied_decision"]["action"], "wait")
         self.assertTrue(processing["application"]["suppress_reply"])
 
+    async def test_wait_expiry_rechecks_only_the_unsent_turn_and_never_replays(self):
+        self.prediction = laya_result({"action": "wait", "turn_state": "unfinished"})
+        event = self.public_question("waiting", "我再说一句")
+        prepared = await self.intake(event)
+        context = prepared["context"]
+        admission = self.app.tools.group_participation.admission
+        turn = admission.recorded_core_reply(context, "waiting")
+        expires = turn["participation"]["wait_until"]
+        watch = NS(wake_at=expires)
+        self.clock.advance(timedelta(seconds=13))
+        close = self.controller.session._on_group_rhythm_wake
+        self.assertFalse(await close(context, None, reason="wait_recheck", prepared={"event_id": "other"}, watch=watch))
+        self.assertTrue(await close(context, None, reason="wait_recheck", prepared={"event_id": "waiting"}, watch=watch))
+        self.assertFalse(await close(context, None, reason="wait_recheck", prepared={"event_id": "waiting"}, watch=watch))
+        closed = admission.recorded_core_reply(context, "waiting")
+        self.assertIn("wait_closed_at", closed["participation"])
+        self.assertFalse(admission._core_continuation(context, closed, self.clock.now()))
+        self.assertEqual(len(self.calls), 1)
+        self.assert_no_provider_or_send(event)
+        followup = self.incoming("request", "帮我设个提醒")
+        followup.message_obj.message.insert(0, NS(type="At", qq="100"))
+        self.assertEqual((await self.controller.group_reply_candidate(followup)).unwrap()["reason"], "mention")
+
     async def test_reply_interject_and_clarify_reach_core_with_enabled_guidance(self):
         for action in ("reply", "interject", "clarify"):
             with self.subTest(action=action):
                 self.prediction = laya_result({"action": action, "reply_style": "brief", "segment_mode": "keep_together"})
-                event = self.incoming("core-advice-" + action, "有没有什么好玩的插件？")
+                event = self.public_question("core-advice-" + action, "有没有什么好玩的插件？")
                 prepared = await self.intake(event)
                 self.assertTrue(event.is_at_or_wake_command)
                 self.assertFalse(getattr(event, "call_llm", False))
@@ -280,7 +313,7 @@ class CoreReplyDecisionTests(GroupFixture, unittest.IsolatedAsyncioTestCase):
     async def test_disabled_action_does_not_apply_neutral_reply_default_or_silence(self):
         self.fields["action"] = self.fields["segment_mode"] = False
         self.prediction = laya_result({"action": "silent", "segment_mode": "single"})
-        event = self.incoming("action-disabled", "有没有好玩的插件？")
+        event = self.public_question("action-disabled", "有没有好玩的插件？")
         prepared = await self.intake(event)
         self.assertTrue(event.is_at_or_wake_command)
         self.assertNotIn("action", self.calls[0][1])
@@ -291,7 +324,7 @@ class CoreReplyDecisionTests(GroupFixture, unittest.IsolatedAsyncioTestCase):
         for name, enabled, fields in (("master", False, self.fields),
                                      ("all-fields", True, dict.fromkeys(self.fields, False))):
             self.enabled, self.fields = enabled, fields
-            event = self.incoming(name, "有没有好玩的插件？")
+            event = self.public_question(name, "有没有好玩的插件？")
             prepared = await self.intake(event)
             self.assertEqual(prepared["laya_decision"]["status"], "skipped")
             self.assertTrue(event.is_at_or_wake_command)
@@ -307,7 +340,7 @@ class CoreReplyDecisionTests(GroupFixture, unittest.IsolatedAsyncioTestCase):
 
     async def test_inference_failure_is_recorded_and_falls_back_to_core(self):
         self.prediction = LayaClientError("laya_inference_failed", "private error text")
-        event = self.incoming("decision-failure", "有没有好玩的插件？")
+        event = self.public_question("decision-failure", "有没有好玩的插件？")
         with self.assertLogs(ENTRY.prepare_core_reply_decision.__globals__["logger"], level="WARNING") as captured:
             prepared = await self.intake(event)
         self.assertNotIn("private error text", "\n".join(captured.output))
@@ -328,7 +361,7 @@ class CoreReplyDecisionTests(GroupFixture, unittest.IsolatedAsyncioTestCase):
                 raise LayaSettingsError("laya_config_invalid", reason)
 
         self.app.attach_laya_decision(lambda _context: Rejected())
-        event = self.incoming("settings-rejected", "有没有好玩的插件？")
+        event = self.public_question("settings-rejected", "有没有好玩的插件？")
         with self.assertLogs(ENTRY.prepare_core_reply_decision.__globals__["logger"], level="WARNING") as captured:
             prepared = await self.intake(event)
         output = "\n".join(captured.output)
