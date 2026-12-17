@@ -277,7 +277,7 @@ def _inspect_core_reply_scenario(
             config_path="conversation.perception.relationship_context_limit",
             config_view="perception",
             override_state=_prompt_override_state(overrides, "relationship"),
-            trigger_reason="私聊窗口开启日级固定缓存（Zone B），日内字节恒定保持 KV-Cache 命中",
+            trigger_reason="固定到当日系统前缀的资料可供模型服务缓存",
             text=overrides.get("relationship") or "【关系画像与人物静态卡】按自然日锁定在系统前缀，日内新增改走尾部增量。",
         ))
 
@@ -290,10 +290,10 @@ def _inspect_core_reply_scenario(
              "命中私聊记忆检索且未完全托管给外部记忆插件时注入"),
             ("角色生活与近期阅读", "astrbot_host.core_reply_context", "perception.life",
              "conversation.perception.life_activity_limit", "perception",
-             "私聊窗口启用角色生活感知时注入（未变轮次走 Zone C 状态指纹差分）"),
+             "按本轮生活记录预算注入，已固定在系统前缀的相同资料会去重"),
             ("角色当前状态", "astrbot_host.core_reply_context", "perception.role_state",
              "role.state.reply_state_injection_mode", "state",
-             "启用角色身心状态注入（未变轮次走 Zone C 状态指纹差分）"),
+             "每轮按当前状态生成临时快照，可选择仅带当前感受或自然体感描写"),
             ("私聊时序上下文（private_reply_context）", "astrbot_host.core_reply_perception", "perception.private_reply_context",
              "conversation.perception.private_reply_before_turns", "perception",
              "保留时间戳并经逆向后缀 LCS 与主历史去重对齐"),

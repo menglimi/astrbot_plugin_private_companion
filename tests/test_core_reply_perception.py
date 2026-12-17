@@ -1,13 +1,14 @@
 import json
 from types import SimpleNamespace as NS
 import unittest
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 from astrbot.core.agent.message import AudioURLPart, ImageURLPart, Message, TextPart
 try:
     from astrbot.core.agent.message import dump_messages_with_checkpoints
 except ImportError:
     from astrbot.core.agent.message import dump_messages as dump_messages_with_checkpoints
+from astrbot.core.provider.entities import ProviderRequest
 from astrbot.core.provider.sources.fishaudio_tts_api_source import ProviderFishAudioTTSAPI
 from astrbot.core.provider.sources.openai_source import ProviderOpenAIOfficial
 from astrbot_host.core_reply import CORE_REPLY_CONTEXT_EXTRA, inject_core_reply_prompt
@@ -18,6 +19,8 @@ from astrbot_host.core_reply_perception import (
     video_placeholder_paths,
     video_request_state,
 )
+from astrbot_host.native_extensions.request_context import clear_turn_contexts, set_turn_context
+from companion_v2.conversation.live_injection_inspector import get_live_injection_inspector
 from companion_v2.conversation.voice_reply import VoiceReplyPolicy
 
 
@@ -223,6 +226,62 @@ class CoreReplyPerceptionTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(payloads[0]["conversation"], payloads[1]["conversation"])
         self.assertNotEqual(payloads[0]["expression_guidance"], payloads[1]["expression_guidance"])
         self.assertNotEqual(payloads[0]["companion_background"], payloads[1]["companion_background"])
+
+    async def test_temporary_snapshot_retries_preserve_history_and_measure_only_perception(self):
+        event = Event()
+        turn = prepared()
+        setattr(turn["context"], "key", "window-1457")
+        turn["turn_id"] = "turn-1457"
+        event.extra[CORE_REPLY_CONTEXT_EXTRA] = {"prepared": turn}
+        app = NS()
+        prompt = "今天呢？🌙"
+        reminder = TextPart(text="<system_reminder>日历</system_reminder>")
+        quoted = TextPart(text="<companion_v2_context>\n引用原文\n</companion_v2_context>")
+        native_quote = TextPart(text="<companion_v2_native_voice>\n引用\n</companion_v2_native_voice>")
+        memory = TextPart(text="<MemoryCompanion-Context>外部记忆</MemoryCompanion-Context>").mark_as_temp()
+        kept = [reminder, quoted, native_quote]
+        req = ProviderRequest(prompt=prompt, extra_user_content_parts=[*kept, memory])
+        set_turn_context(req, "voice", "旧语音提示")
+        clear_turn_contexts(req)
+        set_turn_context(req, "voice", "本轮语音提示")
+        set_turn_context(req, "voice", "更新后的语音提示")
+        prefetched = {
+            "private_bundle": {
+                "now": None, "contacts": (), "eligible_parts": (), "reply_budget": {"before_turns": 0},
+                "private_context": {"before_input": [], "after_input": [], "current_inputs": [{"text": prompt}]},
+            },
+            "companion_scene": {"location": "临时场景"},
+        }
+        hint = "【本轮情绪底色】轻松"
+        for fmt, expected in (("json", ["context", "external_scene", "temperature"]),
+                              ("scene", ["scene", "external_scene"])):
+            turn["zone_c_format"] = fmt
+            with patch("astrbot_host.core_reply_perception._compute_reply_temperature_hint", return_value=hint):
+                await inject_core_reply_perception_context(event, req, application=app, prefetched=prefetched)
+            parts = req.extra_user_content_parts
+            self.assertEqual(parts[:4], [*kept, memory])
+            self.assertIn("更新后的语音提示", parts[4].text)
+            self.assertTrue(all(part._no_save for part in parts[3:]))
+            self.assertEqual(len(parts[5:]), len(expected))
+            inspector = get_live_injection_inspector(app)
+            snapshot, = inspector.recent_turns(turn["context"].key)
+            self.assertEqual(snapshot["perception_parts"], {
+                name: {"chars": len(part.text), "utf8_bytes": len(part.text.encode("utf-8"))}
+                for name, part in zip(expected, parts[5:])
+            })
+            self.assertEqual(snapshot["dynamic_context_chars"], len(parts[5].text) + len(parts[6].text))
+            blocks = {block["block_id"]: block for block in snapshot["blocks"]}
+            self.assertEqual(blocks["private_reply_context"]["jump_target"]["field"], "private_reply_before_turns")
+            snapshot["perception_parts"][expected[0]]["chars"] = 0
+            stored, = inspector.recent_turns(turn["context"].key)
+            self.assertGreater(stored["perception_parts"][expected[0]]["chars"], 0)
+            for private_text in (prompt, "临时场景", "外部记忆", hint):
+                self.assertNotIn(private_text, json.dumps(stored, ensure_ascii=False))
+
+            user = Message.model_validate(await req.assemble_context())
+            history = dump_messages_with_checkpoints([user])
+            self.assertEqual([part["text"] for part in history[0]["content"]],
+                             [prompt, *(part.text for part in kept)])
 
     def test_role_style_replaces_default_and_can_be_disabled(self):
         event = Event()
@@ -594,6 +653,19 @@ class CoreReplyVideoStateTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(video_state(request), "injected")
         self.assertEqual(len(request.extra_user_content_parts), 3)
         self.assertIs(request.extra_user_content_parts[-1], video)
+
+    async def test_late_video_update_ignores_quoted_context_and_extra_scene(self):
+        request = await self.perceived_request(TextPart(text=self.PLACEHOLDER))
+        snapshot = context_part(request)
+        quoted = TextPart(text=snapshot.text)
+        external = {"type": "text", "text": '<companion_scene>\n{"location":"家"}\n</companion_scene>',
+                    "_no_save": True}
+        request.extra_user_content_parts = [quoted, snapshot, external]
+
+        self.assertTrue(rewrite_core_reply_video_state(request))
+        self.assertIn('"video":"absent"', snapshot.text)
+        self.assertIn('"video":"placeholder_only"', quoted.text)
+        self.assertFalse(rewrite_core_reply_video_state(request))
 
     async def test_rewriting_twice_writes_the_same_text_and_adds_no_part(self):
         request = await self.perceived_request(TextPart(text=self.PLACEHOLDER))

@@ -87,12 +87,12 @@ BLOCK_METADATA: dict[str, tuple[str, str, dict[str, str] | None]] = {
     "growth": (
         "角色成长与长期目标",
         "conversation.perception.growth_context_limit",
-        _jump_setting("conversation.perception", "budget", "growth_context_limit", label="角色成长预算"),
+        _jump_setting("conversation.perception", "models", "growth_context_limit", label="角色成长预算"),
     ),
     "self_review": (
         "角色自我提醒",
         "conversation.perception.self_review_context_limit",
-        _jump_setting("conversation.perception", "budget", "self_review_context_limit", label="自我提醒预算"),
+        _jump_setting("conversation.perception", "models", "self_review_context_limit", label="自我提醒预算"),
     ),
     "voice_rules": (
         "语音回复静态规则",
@@ -104,16 +104,16 @@ BLOCK_METADATA: dict[str, tuple[str, str, dict[str, str] | None]] = {
         "system.prompts.background",
         _jump_system_prompt("background"),
     ),
-    # Zone B: dynamic per-turn user context blocks
+    # Zone C: dynamic per-turn user context blocks
     "sent_messages": (
         "本窗口已发主动消息与提醒",
         "conversation.perception.sent_history_round_limit",
-        _jump_setting("conversation.perception", "budget", "sent_history_round_limit", label="已发消息预算"),
+        _jump_setting("conversation.perception", "models", "sent_history_round_limit", label="已发消息预算"),
     ),
     "proactive_inspirations": (
         "本窗口主动灵感清单",
         "conversation.perception.inspirations_context_limit",
-        _jump_setting("conversation.perception", "budget", "inspirations_context_limit", label="灵感清单预算"),
+        _jump_setting("conversation.perception", "models", "inspirations_context_limit", label="灵感清单预算"),
     ),
     "memory": (
         "当前私聊长期记忆",
@@ -133,32 +133,32 @@ BLOCK_METADATA: dict[str, tuple[str, str, dict[str, str] | None]] = {
     "relationship": (
         "相处背景与关系进展",
         "conversation.perception.relationship_context_limit",
-        _jump_setting("conversation.perception", "budget", "relationship_context_limit", label="相处背景预算"),
+        _jump_setting("conversation.perception", "models", "relationship_context_limit", label="相处背景预算"),
     ),
     "life": (
         "角色生活与近期日记",
         "conversation.perception.life_max_chars",
-        _jump_setting("conversation.perception", "budget", "life_max_chars", label="角色生活预算"),
+        _jump_setting("conversation.perception", "models", "life_max_chars", label="角色生活预算"),
     ),
     "public_reading": (
         "角色近期阅读书目",
         "conversation.perception.life_activity_limit",
-        _jump_setting("conversation.perception", "budget", "life_activity_limit", label="生活活动预算"),
+        _jump_setting("conversation.perception", "models", "life_activity_limit", label="生活活动预算"),
     ),
     "open_items": (
         "当前未完成事项",
         "conversation.perception.open_items_context_limit",
-        _jump_setting("conversation.perception", "budget", "open_items_context_limit", label="未完成事项预算"),
+        _jump_setting("conversation.perception", "models", "open_items_context_limit", label="未完成事项预算"),
     ),
     "role_state": (
         "角色当前状态与感受",
-        "role.state.humanized_state_intensity",
-        _jump_setting("role.state", "intensity", "humanized_state_intensity", label="状态表达强度与预算"),
+        "role.state.state_projection_style",
+        _jump_setting("role.state", "home", "state_projection_style", label="普通私聊状态表达方式"),
     ),
     "cross_window": (
         "跨窗口在场感知",
         "conversation.perception.awareness_context_limit",
-        _jump_setting("conversation.perception", "budget", "awareness_context_limit", label="跨窗口感知预算"),
+        _jump_setting("conversation.perception", "models", "awareness_context_limit", label="跨窗口感知预算"),
     ),
     "person_card": (
         "当前相识动态资料",
@@ -183,7 +183,7 @@ BLOCK_METADATA: dict[str, tuple[str, str, dict[str, str] | None]] = {
     "account_links": (
         "关联账号上下文",
         "conversation.perception.awareness_context_limit",
-        _jump_setting("conversation.perception", "budget", "awareness_context_limit", label="跨窗口感知"),
+        _jump_setting("conversation.perception", "models", "awareness_context_limit", label="跨窗口感知"),
     ),
     "keyword_materials": ("关键词实时材料", "", None),
     "group_participation": (
@@ -223,23 +223,23 @@ BLOCK_METADATA: dict[str, tuple[str, str, dict[str, str] | None]] = {
     ),
     "private_reply_context": (
         "私聊对话时序与撤回前文",
-        "conversation.perception.private_reply_before_turn_limit",
-        _jump_setting("conversation.perception", "budget", "private_reply_before_turn_limit", label="私聊时序预算"),
+        "conversation.perception.private_reply_before_turns",
+        _jump_setting("conversation.perception", "models", "private_reply_before_turns", label="私聊时序预算"),
     ),
     "conversation_perception": (
         "时间日历与环境感知",
         "conversation.perception.calendar_enabled",
-        _jump_setting("conversation.perception", "calendar", "calendar_enabled", label="日历与时间感知"),
+        _jump_setting("conversation.perception", "environment", "calendar_enabled", label="日历与时间感知"),
     ),
     "environment": (
         "运行环境与模型模态",
         "conversation.perception.platform_enabled",
-        _jump_setting("conversation.perception", "environment", "platform_enabled", label="环境信息感知"),
+        _jump_setting("conversation.perception", "models", "platform_enabled", label="环境信息感知"),
     ),
     "expression_guidance": (
         "感知表达补充指导",
         "conversation.perception.guidance",
-        _jump_setting("conversation.perception", "guidance", "guidance", label="表达补充指导"),
+        _jump_setting("conversation.perception", "models", "guidance", label="表达补充指导"),
     ),
     "group_participation_hint": (
         "群聊准入与续接提示",
@@ -387,7 +387,7 @@ def _normalize_block(raw: Mapping[str, Any]) -> dict[str, Any]:
         "block_id": block_id,
         "label": label,
         "zone": zone,
-        "zone_label": "静态前缀" if zone == "system_static" else "动态注入",
+        "zone_label": "静态前缀" if zone == "system_static" else "动态材料",
         "injection_slot": "system" if zone == "system_static" else "user_context",
         "chars": chars,
         "estimated_tokens": est_tokens,
@@ -406,6 +406,9 @@ def _copy_turn(turn: Mapping[str, Any]) -> dict[str, Any]:
         "zone_summary": {
             zone: dict(summary)
             for zone, summary in (turn.get("zone_summary") or {}).items()
+        },
+        "perception_parts": {
+            kind: dict(metrics) for kind, metrics in (turn.get("perception_parts") or {}).items()
         },
         "blocks": [
             {
@@ -442,6 +445,7 @@ class LiveInjectionInspector:
         scene: str = "reply",
         system_prompt: str = "",
         dynamic_context_chars: int | None = None,
+        perception_parts: Mapping[str, str] | None = None,
         blocks: tuple[Mapping[str, Any], ...] | list[Mapping[str, Any]] = (),
     ) -> dict[str, Any] | None:
         key = str(window_key or "").strip()
@@ -464,7 +468,17 @@ class LiveInjectionInspector:
         normalized = [_normalize_block(item) for item in list(blocks)[:MAX_BLOCKS_PER_TURN] if isinstance(item, Mapping)]
         static_chars = sum(b["chars"] for b in normalized if b["zone"] == "system_static")
         dynamic_chars = sum(b["chars"] for b in normalized if b["zone"] == "user_dynamic")
-        if type(dynamic_context_chars) is int and dynamic_context_chars >= 0:
+        # Measure only text written by the perception hook. A scene can summarize
+        # several source blocks, whose JSON lengths are only useful for attribution.
+        part_sizes = {}
+        if perception_parts is not None:
+            for kind in ("context", "scene", "external_scene", "temperature"):
+                text = perception_parts.get(kind)
+                if text:
+                    part_sizes[kind] = {"chars": len(text), "utf8_bytes": len(text.encode("utf-8"))}
+            # Preserve the pre-existing context counter (the separate hint is excluded).
+            measured_dynamic_chars = sum(size["chars"] for kind, size in part_sizes.items() if kind != "temperature")
+        elif type(dynamic_context_chars) is int and dynamic_context_chars >= 0:
             measured_dynamic_chars = dynamic_context_chars
         else:
             measured_dynamic_chars = dynamic_chars
@@ -489,6 +503,7 @@ class LiveInjectionInspector:
             "system_prompt_fingerprint": sha256_hex[:12],
             "system_prompt_chars": len(system_text),
             "dynamic_context_chars": measured_dynamic_chars,
+            "perception_parts": part_sizes,
             "total_chars": total_chars,
             "total_estimated_tokens": total_tokens,
             "block_count": len(normalized),
@@ -502,7 +517,7 @@ class LiveInjectionInspector:
                     "share_pct": round((static_chars / total_chars) * 100.0, 1) if total_chars > 0 else 0.0,
                 },
                 "user_dynamic": {
-                    "label": "本轮动态注入",
+                    "label": "动态材料",
                     "chars": dynamic_chars,
                     "estimated_tokens": dynamic_tokens,
                     "block_count": dynamic_count,
@@ -519,6 +534,11 @@ class LiveInjectionInspector:
                 self._windows[key] = bucket
             else:
                 self._windows.move_to_end(key)
+            if record["turn_id"]:
+                for index, previous in enumerate(bucket):
+                    if previous["turn_id"] == record["turn_id"]:
+                        del bucket[index]
+                        break
             bucket.append(record)
             while len(self._windows) > self.max_windows:
                 self._windows.popitem(last=False)
@@ -668,7 +688,7 @@ def build_live_injection_blocks(
         blocks.append(voice_block)
 
     # ------------------------------------------------------------------
-    # Zone B: dynamic per-turn <companion_v2_context> payload
+    # Zone C: dynamic per-turn perception materials
     # ------------------------------------------------------------------
     handled_keys = set()
 
@@ -829,6 +849,7 @@ def record_core_reply_live_injection(
     *,
     state: Mapping[str, Any] | None = None,
     dynamic_context_chars: int | None = None,
+    perception_parts: Mapping[str, str] | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any] | None:
     """Passively record one outgoing core-reply prompt breakdown into memory.
@@ -876,5 +897,6 @@ def record_core_reply_live_injection(
         scene="reply",
         system_prompt=system_prompt,
         dynamic_context_chars=dynamic_context_chars,
+        perception_parts=perception_parts,
         blocks=blocks,
     )

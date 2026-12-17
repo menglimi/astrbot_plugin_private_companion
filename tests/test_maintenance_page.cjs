@@ -3358,6 +3358,7 @@ test('system prompt preview supports live last-3-turns inspector and 12-module b
     turns: [
       {
         turn_id: 't-3',
+        perception_parts: {scene: {chars: 87, utf8_bytes: 192}},
         recorded_at: '2026-12-05T14:35:00+00:00',
         channel: 'private',
         scope_kind: 'private',
@@ -3433,8 +3434,10 @@ test('system prompt preview supports live last-3-turns inspector and 12-module b
   h.root.click('[data-system-preview-tab]', {systemPreviewTab: 'live'});
   await flush();
   assert.ok(h.requests.some(([method, route]) => method === 'GET' && route.includes('/config/live-injection')));
-  assert.match(h.root.innerHTML, /仅驻留内存 · 0 数据库写盘 · 0 修改系统前缀/);
-  assert.match(h.root.innerHTML, /前缀缓存一致 · SHA-256 <code>aaaaaaaaaaaa<\/code>/);
+  assert.match(h.root.innerHTML, /内存仅保留统计与系统前缀指纹/);
+  assert.match(h.root.innerHTML, /感知主块 · 自然场景 <strong>87<\/strong> 字 · 192 字节/);
+  assert.match(h.root.innerHTML, /材料合计 <strong>1,000<\/strong> 字/);
+  assert.match(h.root.innerHTML, /系统前缀与上一轮相同 · SHA-256 <code>aaaaaaaaaaaa<\/code>/);
   assert.match(h.root.innerHTML, /当前私聊长期记忆/);
   assert.match(h.root.innerHTML, /触发预算字符截断/);
   assert.doesNotMatch(h.root.innerHTML, /记住用户喜欢喝热拿铁/);
@@ -3445,7 +3448,7 @@ test('system prompt preview supports live last-3-turns inspector and 12-module b
 
   h.root.click('[data-live-injection-turn]', {liveInjectionTurn: '1'});
   await flush();
-  assert.match(h.root.innerHTML, /前第 2 轮/);
+  assert.match(h.root.innerHTML, /上一轮/);
 
   h.root.click('[data-system-preview-tab]', {systemPreviewTab: 'budgets'});
   await flush();

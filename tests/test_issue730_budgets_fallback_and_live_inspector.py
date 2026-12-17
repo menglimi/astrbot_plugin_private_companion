@@ -484,7 +484,9 @@ def test_live_injection_inspector_causes_zero_system_prompt_byte_change():
 class LiveInjectionWebAPITests(MultiFixture, unittest.IsolatedAsyncioTestCase):
     async def _setup_routes(self):
         self.controller = self.make_controller(multi_config(delivery_mode="onebot_private"))
-        await self.start_host()
+        # The authorizer covers the whole connection, including unrelated scheduled writes.
+        with patch("companion_v2.host.application.CompanionApplication._drive", return_value=None):
+            await self.start_host()
         (await self.controller.authorize_delivery("first")).unwrap()
         self.controller.register_routes()
         handlers = {route: handler for route, handler, _, _ in self.native.registered_web_apis}
@@ -557,7 +559,7 @@ class LiveInjectionWebAPITests(MultiFixture, unittest.IsolatedAsyncioTestCase):
                         req,
                         prepared,
                         {"companion_background": {"sections": [{"title": "角色生活", "materials": [{"kind": "life", "content": f"片段 {idx}"}]}]}},
-                        dynamic_context_chars=40 + idx,
+                        perception_parts={"context": f"本轮感知 {idx}"},
                         now=NOW,
                     )
 
@@ -581,6 +583,8 @@ class LiveInjectionWebAPITests(MultiFixture, unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(data["max_turns"], 3)
                 self.assertEqual([t["turn_id"] for t in data["turns"]], ["api-turn-4", "api-turn-3", "api-turn-2"])
                 self.assertEqual(data["turns"][0]["system_prompt_sha256"], before_sha)
+                self.assertEqual(data["turns"][0]["perception_parts"]["context"], {"chars": 6, "utf8_bytes": 14})
+                self.assertNotIn("本轮感知", json.dumps(data, ensure_ascii=False))
                 self.assertNotIn("片段", json.dumps(data, ensure_ascii=False))
                 self.assertEqual(hashlib.sha256(req.system_prompt.encode("utf-8")).hexdigest(), before_sha)
             finally:

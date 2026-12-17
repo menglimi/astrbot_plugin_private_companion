@@ -13,6 +13,7 @@ from companion_v2.conversation.request_assembly_inspector import (
     VALID_SLOTS,
     inspect_request_assembly,
 )
+from companion_v2.conversation.reply_settings import PROMPT_DIET_DEFAULTS
 from companion_v2.foundation.refs import ScopeKind
 from companion_v2.system_prompts import background_rules, catalog, configuration
 from companion_v2.system_prompts.context import DISABLED_SENTINEL, SystemPromptContext
@@ -111,8 +112,15 @@ class SavedPromptInspectionTests(ManagementFixture):
         self.assertEqual(reply_blocks["knowledge"]["state"], "default")
 
         overrides = reader.overrides(context)
-        state = {"prepared": {"context": context, "perception_policy": overrides["reply_policy"],
-                              "perception_style": overrides["reply_style"], "static_material_rules": overrides}}
+        state = {"prepared": {
+            "context": context,
+            "perception_policy": overrides["reply_policy"],
+            "perception_style": overrides["reply_style"],
+            "static_material_rules": overrides,
+            "static_contract_features": {
+                "minimal_persona_mode": PROMPT_DIET_DEFAULTS["prompt_minimal_persona_mode"],
+            },
+        }}
         event = NS(get_extra=lambda key: state if key == CORE_REPLY_CONTEXT_EXTRA else None)
         request = NS(system_prompt="")
         inject_core_reply_perception_policy(event, request)
@@ -122,14 +130,15 @@ class SavedPromptInspectionTests(ManagementFixture):
             return {segment["editable_key"]: segment for segment in inspection["segments"]}
 
         reply = segments("private")["system.prompts.reply_policy"]
-        for text in (reply["preview"], request.system_prompt):
-            self.assertIn("角色自定义感知规则。", text)
-            self.assertIn(SLIM_PRIVATE_REPLY_INSTRUCTION, text)
-            self.assertNotIn(catalog.CORE_REPLY_STYLE[:40], text)
+        full_policy = request.system_prompt.strip().removeprefix("【陪伴感知与自然表达】\n")
+        self.assertIn("角色自定义感知规则。", reply["preview"])
+        self.assertIn(SLIM_PRIVATE_REPLY_INSTRUCTION, full_policy)
+        self.assertNotIn(catalog.CORE_REPLY_STYLE[:40], full_policy)
+        self.assertEqual(reply["preview"], " ".join(full_policy.split())[:179] + "…")
+        self.assertEqual(reply["chars"], len(full_policy))
         self.assertEqual(request.system_prompt.count(overrides["memory"]), 1)
         self.assertNotIn(catalog.MEMORY_INSTRUCTION, request.system_prompt)
         self.assertIn(overrides["memory"], state["_hoisted_static_rules"])
-        self.assertEqual(reply["chars"], len(request.system_prompt.strip().removeprefix("【陪伴感知与自然表达】\n")))
 
         one_stage = segments("proactive_single")
         two_stage = segments("proactive_staged")

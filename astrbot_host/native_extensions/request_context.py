@@ -9,18 +9,24 @@ from collections.abc import Mapping
 _TURN_PREFIX = "<companion_v2_native_"
 
 
-def _text(part):
+def temporary_text(part) -> str:
+    """Read a host-marked temporary text part, never infer persistence from a tag."""
     if isinstance(part, Mapping):
-        return part.get("text") if part.get("type") == "text" else None
-    return getattr(part, "text", None) if getattr(part, "type", None) == "text" else None
+        if part.get("_no_save") is not True or part.get("type") != "text":
+            return ""
+        text = part.get("text")
+    else:
+        if getattr(part, "_no_save", False) is not True or getattr(part, "type", None) != "text":
+            return ""
+        text = getattr(part, "text", None)
+    return text if isinstance(text, str) else ""
 
 
 def clear_turn_contexts(request):
     """Drop only our prior turn material, including material from paused services."""
     parts = getattr(request, "extra_user_content_parts", None)
     if isinstance(parts, list):
-        parts[:] = [part for part in parts
-                    if not (isinstance(_text(part), str) and _text(part).startswith(_TURN_PREFIX))]
+        parts[:] = [part for part in parts if not temporary_text(part).startswith(_TURN_PREFIX)]
 
 
 def set_turn_context(request, name, text=""):
@@ -28,8 +34,7 @@ def set_turn_context(request, name, text=""):
     prefix = f"{_TURN_PREFIX}{name}>\n"
     parts = getattr(request, "extra_user_content_parts", None)
     if isinstance(parts, list):
-        parts[:] = [part for part in parts
-                    if not (isinstance(_text(part), str) and _text(part).startswith(prefix))]
+        parts[:] = [part for part in parts if not temporary_text(part).startswith(prefix)]
     elif text:
         parts = []
         request.extra_user_content_parts = parts

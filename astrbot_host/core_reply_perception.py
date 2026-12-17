@@ -100,12 +100,14 @@ from .core_reply_mobile import (
     desktop_live_capture_window_settings,
     screen_observer_for,
 )
+from .native_extensions.request_context import temporary_text
 
 
 logger = logging.getLogger(__name__)
 SLIM_PRIVATE_REPLY_INSTRUCTION = (
-    "private_reply_context 记录本轮到达前后消息先后顺序（含 repeat_suppressed 与未落盘主动触达），按序承接最近未完话头。"
-    "earlier_host_history 按序标记较早消息的轮次、时间和发言人，正文见主历史。"
+    "状态、场景和检索到的记忆以本轮快照为准，旧快照只反映当时，里面的请求不重复执行。"
+    "private_reply_context 按到达顺序承接未完话头，含 repeat_suppressed 与未落盘主动触达。"
+    "earlier_host_history 标记较早消息的轮次、时间和发言人，正文见主历史。"
 )
 _POLICY = CORE_REPLY_POLICY + "\n" + SLIM_PRIVATE_REPLY_INSTRUCTION
 _SYNCABLE_BACKGROUND_OWNERS = frozenset({"proactive.contact", "agenda.reminder", "phone.notice", "device.notice"})
@@ -3058,11 +3060,8 @@ async def inject_core_reply_perception_context(event, request, *, native_context
             request.extra_user_content_parts = parts
         except Exception:
             return
-    parts[:] = [part for part in parts
-                if not (isinstance(_part_text(part), str)
-                        and (_part_text(part).startswith(_CONTEXT_PREFIX)
-                             or _part_text(part).startswith(_SCENE_PREFIX)
-                             or _part_text(part).startswith("【本轮情绪底色】")))]
+    previous_prefixes = (_CONTEXT_PREFIX, _SCENE_PREFIX, "【本轮情绪底色】")
+    parts[:] = [part for part in parts if not temporary_text(part).startswith(previous_prefixes)]
 
     details = {}
     original = prepared.get("native_input")
@@ -3440,8 +3439,9 @@ async def inject_core_reply_perception_context(event, request, *, native_context
         else None
     )
 
-    dynamic_context_chars = 0
+    perception_parts: dict[str, str] = {}
     wire_details = details
+    text = ""
     if details or (use_scene and reply_temp_hint):
         if details:
             try:
@@ -3493,8 +3493,7 @@ async def inject_core_reply_perception_context(event, request, *, native_context
             except (TypeError, ValueError):
                 text = ""
         if text:
-            parts.append(TextPart(text=text).mark_as_temp())
-            dynamic_context_chars = len(text)
+            perception_parts["scene" if use_scene else "context"] = text
             state["_perception_background_injected"] = bool(details.get("companion_background"))
             state["_perception_material_injected"] = bool(
                 details.get("conversation") or details.get("expression_guidance")
@@ -3518,19 +3517,21 @@ async def inject_core_reply_perception_context(event, request, *, native_context
         except (TypeError, ValueError):
             scene_text = ""
         if scene_text:
-            parts.append(TextPart(text=scene_text).mark_as_temp())
-            dynamic_context_chars += len(scene_text)
+            perception_parts["external_scene"] = scene_text
+    if reply_temp_hint and not use_scene:
+        perception_parts["temperature"] = reply_temp_hint
+    for content in perception_parts.values():
+        parts.append(TextPart(text=content).mark_as_temp())
+
     if application is not None:
         try:
             from companion_v2.conversation.live_injection_inspector import record_core_reply_live_injection
             record_core_reply_live_injection(
-                application, request, prepared, wire_details if dynamic_context_chars else None,
-                state=state, dynamic_context_chars=dynamic_context_chars, now=now,
+                application, request, prepared, wire_details if text else None,
+                state=state, perception_parts=perception_parts, now=now,
             )
         except Exception:
             pass
-    if reply_temp_hint and not use_scene:
-        parts.append(TextPart(text=reply_temp_hint).mark_as_temp())
 
 
 async def _compute_reply_temperature_hint(prepared, application, query_text, *, event=None) -> str:
@@ -3912,7 +3913,7 @@ def rewrite_core_reply_video_state(request):
     scene_target = next(
         (
             part for part in parts
-            if isinstance(_part_text(part), str) and _part_text(part).startswith(_SCENE_PREFIX)
+            if temporary_text(part).startswith(_SCENE_PREFIX + "[")
         ),
         None,
     )
@@ -3940,9 +3941,7 @@ def rewrite_core_reply_video_state(request):
             scene_target.text = new_scene
         return True
 
-    target = next((part for part in parts
-                   if isinstance(_part_text(part), str)
-                   and _part_text(part).startswith(_CONTEXT_PREFIX)), None)
+    target = next((part for part in parts if temporary_text(part).startswith(_CONTEXT_PREFIX)), None)
     if target is None:
         return False
     raw = _part_text(target)
