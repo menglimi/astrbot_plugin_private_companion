@@ -28,6 +28,12 @@ from companion_v2.adapters.astrbot.native import NativeConversationInput
 from companion_v2.adapters.astrbot.quotes import NativeQuoteLocator, read_private_quote
 from companion_v2.capabilities.models import CapabilityAuthorizationState
 from companion_v2.capabilities.repositories import CapabilityRepository
+from companion_v2.configuration.models import ConfigLayer, ConfigTarget
+from companion_v2.conversation.media.output_settings import (
+    GROUP as OUTPUT_GROUP,
+    ImageOutputConfigurationOwner,
+    configuration_fields as output_fields,
+)
 from companion_v2.conversation.native_tool_sources import native_input_images
 from companion_v2.conversation.recalls import MessageRecall
 from companion_v2.execution.models import TaskContext, TaskError, require
@@ -264,6 +270,18 @@ class BotGeneratedQuotedImageRecoveryTests(NativeImageFixture, HostFixture, unit
             self.numeric_actor,
             require(self.identity.resolve_role(self.numeric_scope, observed_at=NOW)),
             AudienceRef(self.numeric_scope, (self.important.subject,)),
+        )
+        owner = ImageOutputConfigurationOwner(self.runtime)
+        target = ConfigTarget(
+            SCOPE.installation_id, ConfigLayer.ROLE, self.context.role_binding.role, bot_id=SCOPE.bot_id,
+        )
+        owner.write(
+            target,
+            output_fields(),
+            changes={OUTPUT_GROUP + ".image_delivery_mode": "model_review"},
+            reset=(),
+            expected_revision=owner.read(target, output_fields()).revision,
+            observed_at=self.clock.now(),
         )
 
     def bind(self, identifier, parts, *, dispatch=None):

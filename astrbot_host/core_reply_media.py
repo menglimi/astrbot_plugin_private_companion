@@ -1,16 +1,28 @@
 """Capture native image references in background or on an explicit tool need."""
 
 import asyncio
+import base64
+import binascii
+from collections import OrderedDict
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 import hashlib
 import json
 import logging
+import math
+import os
 from pathlib import Path
 import re
+import sqlite3
 import tempfile
+import threading
+from typing import Any
+from urllib.parse import unquote, urlparse
 from uuid import uuid4
 
-from astrbot.core.message.components import Image, Reply
+from astrbot.core.message.components import Image, Plain, Reply
 from astrbot.core.utils.quoted_message.chain_parser import OneBotPayloadParser
 from astrbot.core.utils.quoted_message.image_resolver import ImageResolver
 from astrbot.core.utils.quoted_message.onebot_client import OneBotClient
@@ -19,7 +31,12 @@ from companion_v2.adapters.astrbot.history import fetch_onebot_history_record, p
 from companion_v2.adapters.astrbot.native import NativeImageLocator, event_account_id, event_platform_name
 from companion_v2.adapters.astrbot.quotes import image_locator
 from companion_v2.conversation.media.generated import IMAGE_ACTIONS
-from companion_v2.conversation.media.models import CapturedImage, ImageConversationEvent, MAX_INPUT_IMAGES
+from companion_v2.conversation.media.models import (
+    CapturedImage,
+    ImageConversationEvent,
+    MAX_IMAGE_BYTES,
+    MAX_INPUT_IMAGES,
+)
 from companion_v2.conversation.native_tool_sources import native_input_images
 from companion_v2.execution.models import TaskContext, TaskError, digest, encode, require
 from companion_v2.foundation.refs import ScopeKind, SourceRef, VersionRef
@@ -41,13 +58,65 @@ _MIME_EXTENSIONS = {
     "image/webp": ".webp",
     "image/gif": ".gif",
 }
+_IMAGE_FILE_EXTENSIONS = frozenset({
+    ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".apng",
+})
+_PLACEHOLDER_IMAGE_TEXTS = frozenset({
+    "[图片]", "[image]", "[动画表情]", "[表情]", "[sticker]", "[商城表情]", "[超级表情]",
+})
+_CQ_SEGMENT_RE = re.compile(r"\[CQ:(image|mface),([^\]]+)\]", re.IGNORECASE)
 _LOCAL_MD5_SEARCH_LIMIT = 32
+_REACTION_DELIVERY_SEARCH_LIMIT = 64
+_REACTION_CATALOG_SCAN_LIMIT = 512
+_REACTION_MD5_CACHE_MAX = 2048
+_REACTION_MD5_CACHE_LOCK = threading.RLock()
+_REACTION_MD5_CACHE: OrderedDict[tuple[str, int], str] = OrderedDict()
+
+# Tier 4: Bounded per-session outbound bot image ring cache (covers external
+# plugins such as nai_image / pic_toolbox, stickers, and proactive/core sends).
+_BOT_OUTBOUND_IMAGE_SESSIONS_MAX = 256
+_BOT_OUTBOUND_IMAGES_PER_SESSION = 32
+_BOT_OUTBOUND_IMAGE_GLOBAL_BYTES_MAX = 48 * 1024 * 1024
+_BOT_OUTBOUND_IMAGE_LOCK = threading.RLock()
+
+
+@dataclass(frozen=True, slots=True)
+class _OutboundCachedImage:
+    md5: str
+    mime_type: str
+    content: bytes | None = field(repr=False)
+    local_path: str | None = None
+
+
+_BOT_OUTBOUND_IMAGE_CACHE: OrderedDict[str, OrderedDict[str, _OutboundCachedImage]] = OrderedDict()
+_BOT_OUTBOUND_IMAGE_UMO_INDEX: OrderedDict[str, set[str]] = OrderedDict()
+_BOT_OUTBOUND_IMAGE_TOTAL_BYTES = 0
 
 
 @dataclass(frozen=True)
 class _LocalRecoveredImage:
     position: int
     image: CapturedImage
+
+
+@dataclass(frozen=True)
+class _OneBotRawImageSegment:
+    kind: str  # "image" | "mface" | "file"
+    url: str = ""
+    file_ref: str = ""
+    file_id: str = ""
+    base64_data: str = ""
+    md5: str | None = None
+
+
+@dataclass(frozen=True)
+class _PendingQuotedImage:
+    slot_index: int
+    component: Any
+    effective_ref: str
+    expired_http_url: str
+    bare_md5: str | None
+    file_ref: str
 
 
 def extract_bare_image_md5(value) -> str | None:
@@ -190,6 +259,741 @@ def find_session_generated_image_by_md5(application, context, target_md5: str) -
     return _find_batch_generated_image_by_md5(application, context, normalized, at)
 
 
+def _sniff_image_mime(raw: bytes) -> str | None:
+    """Fast header-only MIME check for outbound send hot paths (zero PIL overhead)."""
+    if not isinstance(raw, (bytes, bytearray)) or len(raw) < 12:
+        return None
+    if raw[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if raw[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if raw[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    if raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+def _file_uri_to_local_path(value: str) -> str | None:
+    if not isinstance(value, str):
+        return None
+    stripped = value.strip()
+    if not stripped.lower().startswith("file://"):
+        return None
+    try:
+        parsed = urlparse(stripped)
+        raw_path = unquote(parsed.path or "")
+        if parsed.netloc and parsed.netloc.lower() != "localhost":
+            raw_path = f"//{parsed.netloc}{raw_path}"
+        elif re.match(r"^/[A-Za-z]:/", raw_path):
+            raw_path = raw_path[1:]
+        return raw_path or None
+    except Exception:
+        return None
+
+
+def _existing_local_file_path(value: Any) -> Path | None:
+    if type(value) is not str:
+        return None
+    stripped = value.strip()
+    if not stripped or stripped.startswith(("http://", "https://", "base64://", "data:")):
+        return None
+    if stripped.lower().startswith("file://"):
+        stripped = _file_uri_to_local_path(stripped) or ""
+        if not stripped:
+            return None
+    try:
+        candidate = Path(stripped)
+        if candidate.is_file():
+            return candidate
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def _apply_path_mappings(ref: str, mappings: Sequence[str]) -> str:
+    """Apply AstrBot ``platform_settings.path_mapping`` rules to a container/remote local path."""
+    if not isinstance(ref, str) or not ref.strip() or not mappings:
+        return ref
+    raw = ref.strip()
+    if raw.startswith(("http://", "https://", "base64://", "data:")):
+        return raw
+    current = _file_uri_to_local_path(raw) if raw.lower().startswith("file://") else raw
+    if not current:
+        return raw
+    for mapping in mappings:
+        if not isinstance(mapping, str) or not mapping.strip():
+            continue
+        item = mapping.strip()
+        drive_source = re.fullmatch(r"([A-Za-z]:[^:]+):(.+)", item)
+        drive_target = re.fullmatch(r"(.+):([A-Za-z]:.+)", item)
+        if drive_source:
+            from_, to_ = drive_source.groups()
+        elif drive_target:
+            from_, to_ = drive_target.groups()
+        else:
+            from_, sep, to_ = item.partition(":")
+            if not sep:
+                continue
+        from_ = from_.rstrip("/\\")
+        to_ = to_.rstrip("/\\")
+        if not from_ or not to_:
+            continue
+        if (current == from_
+                or current.startswith(from_ + "/")
+                or current.startswith(from_ + "\\")):
+            current = to_ + current[len(from_):]
+    return current
+
+
+def _read_host_path_mappings(event: Any, native_context: Any = None) -> tuple[str, ...]:
+    """Read ``platform_settings.path_mapping`` from AstrBot config without hard coupling."""
+    contexts: list[Any] = []
+    if native_context is not None:
+        contexts.append(native_context)
+    getter = getattr(event, "get_extra", None)
+    if callable(getter):
+        try:
+            from .core_reply import CORE_REPLY_CONTEXT_EXTRA
+            state = getter(CORE_REPLY_CONTEXT_EXTRA)
+            if isinstance(state, Mapping) and state.get("astrbot_context") is not None:
+                ctx = state.get("astrbot_context")
+                if ctx not in contexts:
+                    contexts.append(ctx)
+        except Exception:
+            pass
+    umo = str(getattr(event, "unified_msg_origin", "") or "").strip() or None
+    for ctx in contexts:
+        cfg = None
+        get_config = getattr(ctx, "get_config", None)
+        if callable(get_config):
+            try:
+                cfg = get_config(umo=umo) if umo else get_config()
+            except TypeError:
+                try:
+                    cfg = get_config()
+                except Exception:
+                    cfg = None
+            except Exception:
+                cfg = None
+        if not isinstance(cfg, Mapping):
+            acm = getattr(ctx, "astrbot_config_mgr", None)
+            if acm is not None:
+                cfg = getattr(acm, "default_conf", None)
+        if not isinstance(cfg, Mapping):
+            cfg = getattr(ctx, "astrbot_config", None)
+        if isinstance(cfg, Mapping):
+            ps = cfg.get("platform_settings")
+            if isinstance(ps, Mapping):
+                raw_mappings = ps.get("path_mapping")
+                if isinstance(raw_mappings, (list, tuple)):
+                    cleaned = tuple(str(m).strip() for m in raw_mappings if isinstance(m, str) and m.strip())
+                    if cleaned:
+                        return cleaned
+    return ()
+
+
+def _load_local_image_bytes(path: Path) -> CapturedImage | None:
+    """Read and validate a local image file by real magic bytes (accepts extensionless cache files)."""
+    try:
+        if not path.is_file():
+            return None
+        size = path.stat().st_size
+        if size <= 0 or size > MAX_IMAGE_BYTES:
+            return None
+        with path.open("rb") as stream:
+            raw = stream.read(MAX_IMAGE_BYTES + 1)
+        if not raw or len(raw) > MAX_IMAGE_BYTES:
+            return None
+        return inspect_image(raw, 0)
+    except Exception:
+        return None
+
+
+def _decode_base64_image_bytes(value: str) -> CapturedImage | None:
+    """Decode ``base64://``, ``data:image/...;base64,``, or raw base64 into a verified image."""
+    if not isinstance(value, str):
+        return None
+    stripped = value.strip()
+    if not stripped:
+        return None
+    payload = stripped
+    lowered = stripped.lower()
+    if lowered.startswith("base64://"):
+        payload = stripped[len("base64://"):].strip()
+    elif lowered.startswith("data:image/"):
+        comma = stripped.find(",")
+        if comma <= 0 or ";base64" not in lowered[:comma]:
+            return None
+        payload = stripped[comma + 1:].strip()
+    max_b64_len = (MAX_IMAGE_BYTES + 2) // 3 * 4 + 256
+    if not payload or len(payload) > max_b64_len:
+        return None
+    try:
+        raw = base64.b64decode(payload, validate=False)
+    except (binascii.Error, ValueError):
+        return None
+    if not raw or len(raw) > MAX_IMAGE_BYTES:
+        return None
+    try:
+        return inspect_image(raw, 0)
+    except Exception:
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Tier 4: Bounded per-session outbound bot image LRU cache
+# ---------------------------------------------------------------------------
+
+def _outbound_scope_key_from_target(target: Any, installation_id: str | None) -> str | None:
+    if target is None or not isinstance(installation_id, str) or not installation_id.strip():
+        return None
+    platform_id = str(getattr(target, "platform_id", "") or "").strip()
+    bot_id = str(getattr(target, "bot_id", "") or "").strip()
+    account_id = str(getattr(target, "account_id", "") or "").strip()
+    group_id = str(getattr(target, "group_id", "") or "").strip()
+    participant_id = str(getattr(target, "participant_id", "") or "").strip()
+    if group_id:
+        kind_val, native_scope = "group", group_id
+    elif participant_id:
+        kind_val, native_scope = "private", participant_id
+    else:
+        return None
+    if not all((platform_id, bot_id, account_id, native_scope)):
+        return None
+    return "|".join((installation_id.strip(), platform_id, bot_id, account_id, kind_val, native_scope))
+
+
+def _resolve_outbound_scope_key(
+    event: Any = None,
+    *,
+    state: Mapping[str, Any] | None = None,
+    scope: Any = None,
+    target: Any = None,
+    installation_id: str | None = None,
+) -> tuple[str | None, str]:
+    from .core_reply import CORE_REPLY_CONTEXT_EXTRA, core_reply_recall_scope_key
+
+    umo = str(getattr(event, "unified_msg_origin", "") or "").strip() if event is not None else ""
+    if scope is not None:
+        key = core_reply_recall_scope_key(scope)
+        if key:
+            return key, umo
+    if state is None and event is not None:
+        getter = getattr(event, "get_extra", None)
+        if callable(getter):
+            try:
+                extra = getter(CORE_REPLY_CONTEXT_EXTRA)
+                if isinstance(extra, Mapping):
+                    state = extra
+            except Exception:
+                state = None
+    if isinstance(state, Mapping):
+        prepared = state.get("prepared")
+        if isinstance(prepared, Mapping):
+            ctx = prepared.get("context")
+            key = core_reply_recall_scope_key(getattr(ctx, "scope", None)) or core_reply_recall_scope_key(prepared.get("scope_key"))
+            if key:
+                return key, umo
+    if target is not None:
+        key = _outbound_scope_key_from_target(target, installation_id)
+        if key:
+            return key, umo
+    if umo:
+        return f"umo:{umo}", umo
+    return None, ""
+
+
+def _extract_outbound_component_bytes(component: Any) -> tuple[bytes, str, str | None] | None:
+    """Snapshot an outbound Image/_OneBotEmojiImage component with zero network I/O."""
+    cls_name = type(component).__name__
+    ctype_name = getattr(getattr(component, "type", None), "name", None)
+    if not (isinstance(component, Image) or ctype_name == "Image" or cls_name in ("Image", "_OneBotEmojiImage")):
+        return None
+    raw: bytes | None = None
+    local_path: str | None = None
+    for attr in ("file", "url", "path"):
+        val = getattr(component, attr, None)
+        if not isinstance(val, str):
+            continue
+        stripped = val.strip()
+        if not stripped:
+            continue
+        lowered = stripped.lower()
+        if lowered.startswith("base64://"):
+            payload = stripped[len("base64://"):].strip()
+            if payload and len(payload) <= (MAX_IMAGE_BYTES + 2) // 3 * 4 + 256:
+                try:
+                    raw = base64.b64decode(payload, validate=False)
+                except (binascii.Error, ValueError):
+                    raw = None
+            if raw:
+                break
+        elif lowered.startswith("data:image/"):
+            comma = stripped.find(",")
+            if comma > 0 and ";base64" in lowered[:comma]:
+                payload = stripped[comma + 1:].strip()
+                if payload and len(payload) <= (MAX_IMAGE_BYTES + 2) // 3 * 4 + 256:
+                    try:
+                        raw = base64.b64decode(payload, validate=False)
+                    except (binascii.Error, ValueError):
+                        raw = None
+            if raw:
+                break
+        elif not lowered.startswith(("http://", "https://")):
+            local = _existing_local_file_path(stripped)
+            if local is not None:
+                try:
+                    size = local.stat().st_size
+                    if 0 < size <= MAX_IMAGE_BYTES:
+                        raw = local.read_bytes()
+                        local_path = str(local)
+                        break
+                except OSError:
+                    continue
+    if not raw or len(raw) > MAX_IMAGE_BYTES:
+        return None
+    mime = _sniff_image_mime(raw)
+    if mime is None:
+        return None
+    return raw, mime, local_path
+
+
+def _evict_outbound_cache_unlocked() -> None:
+    global _BOT_OUTBOUND_IMAGE_TOTAL_BYTES
+    while len(_BOT_OUTBOUND_IMAGE_CACHE) > _BOT_OUTBOUND_IMAGE_SESSIONS_MAX:
+        old_key, old_bucket = _BOT_OUTBOUND_IMAGE_CACHE.popitem(last=False)
+        for item in old_bucket.values():
+            if item.content is not None:
+                _BOT_OUTBOUND_IMAGE_TOTAL_BYTES = max(0, _BOT_OUTBOUND_IMAGE_TOTAL_BYTES - len(item.content))
+        for umo_keys in list(_BOT_OUTBOUND_IMAGE_UMO_INDEX.values()):
+            umo_keys.discard(old_key)
+    while _BOT_OUTBOUND_IMAGE_TOTAL_BYTES > _BOT_OUTBOUND_IMAGE_GLOBAL_BYTES_MAX and _BOT_OUTBOUND_IMAGE_CACHE:
+        oldest_key, oldest_bucket = next(iter(_BOT_OUTBOUND_IMAGE_CACHE.items()))
+        if not oldest_bucket:
+            _BOT_OUTBOUND_IMAGE_CACHE.pop(oldest_key, None)
+            continue
+        _old_md5, old_entry = oldest_bucket.popitem(last=False)
+        if old_entry.content is not None:
+            _BOT_OUTBOUND_IMAGE_TOTAL_BYTES = max(0, _BOT_OUTBOUND_IMAGE_TOTAL_BYTES - len(old_entry.content))
+        if not oldest_bucket:
+            _BOT_OUTBOUND_IMAGE_CACHE.pop(oldest_key, None)
+            for umo_keys in list(_BOT_OUTBOUND_IMAGE_UMO_INDEX.values()):
+                umo_keys.discard(oldest_key)
+
+
+def record_outbound_bot_images(
+    event: Any,
+    message: Any,
+    *,
+    state: Mapping[str, Any] | None = None,
+    scope: Any = None,
+) -> int:
+    """Record bot-sent images into the bounded same-session LRU (Tier 4 recovery)."""
+    global _BOT_OUTBOUND_IMAGE_TOTAL_BYTES
+    if message is None:
+        return 0
+    scope_key, umo = _resolve_outbound_scope_key(event, state=state, scope=scope)
+    if not scope_key:
+        return 0
+    chain = getattr(message, "chain", None)
+    if isinstance(chain, (list, tuple)):
+        components = chain
+    elif isinstance(message, (list, tuple)):
+        components = message
+    else:
+        components = (message,)
+    recorded = 0
+    for comp in components:
+        snap = _extract_outbound_component_bytes(comp)
+        if snap is None:
+            continue
+        raw, mime, local_path = snap
+        md5_hex = hashlib.md5(raw).hexdigest().lower()
+        entry = _OutboundCachedImage(md5=md5_hex, mime_type=mime, content=raw, local_path=local_path)
+        with _BOT_OUTBOUND_IMAGE_LOCK:
+            bucket = _BOT_OUTBOUND_IMAGE_CACHE.get(scope_key)
+            if bucket is None:
+                bucket = OrderedDict()
+                _BOT_OUTBOUND_IMAGE_CACHE[scope_key] = bucket
+            else:
+                _BOT_OUTBOUND_IMAGE_CACHE.move_to_end(scope_key)
+            prev = bucket.pop(md5_hex, None)
+            if prev is not None and prev.content is not None:
+                _BOT_OUTBOUND_IMAGE_TOTAL_BYTES = max(0, _BOT_OUTBOUND_IMAGE_TOTAL_BYTES - len(prev.content))
+            bucket[md5_hex] = entry
+            _BOT_OUTBOUND_IMAGE_TOTAL_BYTES += len(raw)
+            while len(bucket) > _BOT_OUTBOUND_IMAGES_PER_SESSION:
+                _ev_md5, ev_entry = bucket.popitem(last=False)
+                if ev_entry.content is not None:
+                    _BOT_OUTBOUND_IMAGE_TOTAL_BYTES = max(0, _BOT_OUTBOUND_IMAGE_TOTAL_BYTES - len(ev_entry.content))
+            if umo:
+                keys = _BOT_OUTBOUND_IMAGE_UMO_INDEX.get(umo)
+                if keys is None:
+                    keys = set()
+                    _BOT_OUTBOUND_IMAGE_UMO_INDEX[umo] = keys
+                else:
+                    _BOT_OUTBOUND_IMAGE_UMO_INDEX.move_to_end(umo)
+                keys.add(scope_key)
+                while len(_BOT_OUTBOUND_IMAGE_UMO_INDEX) > _BOT_OUTBOUND_IMAGE_SESSIONS_MAX:
+                    _BOT_OUTBOUND_IMAGE_UMO_INDEX.popitem(last=False)
+            _evict_outbound_cache_unlocked()
+        recorded += 1
+    return recorded
+
+
+def find_session_outbound_image_by_md5(
+    context: Any,
+    target_md5: str,
+    *,
+    event: Any = None,
+) -> CapturedImage | None:
+    """Find a recently sent bot image in the exact same session LRU by 128-bit MD5."""
+    from .core_reply import _scope_matches_umo, core_reply_recall_scope_key
+
+    if not isinstance(context, TaskContext) or not isinstance(target_md5, str) or len(target_md5) != 32:
+        return None
+    normalized = target_md5.lower()
+    scope_key = core_reply_recall_scope_key(context.scope)
+    candidate_keys: list[str] = []
+    if scope_key:
+        candidate_keys.append(scope_key)
+    umo = str(getattr(event, "unified_msg_origin", "") or "").strip() if event is not None else ""
+    if umo and _scope_matches_umo(context.scope, umo):
+        umo_key = f"umo:{umo}"
+        if umo_key not in candidate_keys:
+            candidate_keys.append(umo_key)
+    entry: _OutboundCachedImage | None = None
+    with _BOT_OUTBOUND_IMAGE_LOCK:
+        for key in candidate_keys:
+            bucket = _BOT_OUTBOUND_IMAGE_CACHE.get(key)
+            if bucket is None:
+                continue
+            hit = bucket.get(normalized)
+            if hit is not None:
+                bucket.move_to_end(normalized)
+                _BOT_OUTBOUND_IMAGE_CACHE.move_to_end(key)
+                entry = hit
+                break
+    if entry is None:
+        return None
+    raw = entry.content
+    if raw is None and entry.local_path:
+        path = _existing_local_file_path(entry.local_path)
+        if path is not None:
+            try:
+                if 0 < path.stat().st_size <= MAX_IMAGE_BYTES:
+                    raw = path.read_bytes()
+            except OSError:
+                raw = None
+    if not raw or hashlib.md5(raw).hexdigest().lower() != normalized:
+        return None
+    try:
+        return inspect_image(raw, 0)
+    except Exception:
+        return None
+
+
+def clear_session_bot_sent_images(
+    scope_or_key: Any = None,
+    *,
+    target: Any = None,
+    event: Any = None,
+    installation_id: str | None = None,
+) -> int:
+    """Clear the Tier 4 outbound image LRU for a reset conversation session."""
+    global _BOT_OUTBOUND_IMAGE_TOTAL_BYTES
+    from .core_reply import _scope_matches_umo, core_reply_recall_scope_key
+
+    keys_to_clear: set[str] = set()
+    if scope_or_key is not None:
+        resolved = core_reply_recall_scope_key(scope_or_key)
+        if resolved:
+            keys_to_clear.add(resolved)
+    if target is not None:
+        resolved = _outbound_scope_key_from_target(target, installation_id)
+        if resolved:
+            keys_to_clear.add(resolved)
+    umo = str(getattr(event, "unified_msg_origin", "") or "").strip() if event is not None else ""
+    if umo:
+        keys_to_clear.add(f"umo:{umo}")
+    removed = 0
+    with _BOT_OUTBOUND_IMAGE_LOCK:
+        if umo:
+            indexed = _BOT_OUTBOUND_IMAGE_UMO_INDEX.pop(umo, None)
+            if indexed:
+                keys_to_clear.update(indexed)
+            for existing_key in tuple(_BOT_OUTBOUND_IMAGE_CACHE.keys()):
+                if existing_key != f"umo:{umo}" and _scope_matches_umo(existing_key, umo):
+                    keys_to_clear.add(existing_key)
+        for key in keys_to_clear:
+            bucket = _BOT_OUTBOUND_IMAGE_CACHE.pop(key, None)
+            if bucket is None:
+                continue
+            removed += len(bucket)
+            for item in bucket.values():
+                if item.content is not None:
+                    _BOT_OUTBOUND_IMAGE_TOTAL_BYTES = max(0, _BOT_OUTBOUND_IMAGE_TOTAL_BYTES - len(item.content))
+            for umo_keys in list(_BOT_OUTBOUND_IMAGE_UMO_INDEX.values()):
+                umo_keys.discard(key)
+    return removed
+
+
+# ---------------------------------------------------------------------------
+# Tier 2: Bot self-sent reaction sticker local MD5 exact recovery
+# ---------------------------------------------------------------------------
+
+def _reaction_md5_cache_get(cache_key: tuple[str, int]) -> str | None:
+    with _REACTION_MD5_CACHE_LOCK:
+        val = _REACTION_MD5_CACHE.get(cache_key)
+        if val is not None:
+            _REACTION_MD5_CACHE.move_to_end(cache_key)
+        return val
+
+
+def _reaction_md5_cache_put(cache_key: tuple[str, int], md5_hex: str) -> None:
+    with _REACTION_MD5_CACHE_LOCK:
+        _REACTION_MD5_CACHE[cache_key] = md5_hex
+        _REACTION_MD5_CACHE.move_to_end(cache_key)
+        while len(_REACTION_MD5_CACHE) > _REACTION_MD5_CACHE_MAX:
+            _REACTION_MD5_CACHE.popitem(last=False)
+
+
+def _resolve_semantic_service(application: Any):
+    if application is None:
+        return None
+    return (
+        getattr(application, "semantic", None)
+        or getattr(application, "semantics", None)
+        or getattr(getattr(application, "tools", None), "semantic", None)
+    )
+
+
+def _match_reaction_item_md5(
+    store: Any,
+    row_owner: str,
+    row_id: str,
+    row_rev: int,
+    payload_raw: str | Mapping[str, Any],
+    target_md5: str,
+) -> CapturedImage | None:
+    sha_key = row_id
+    try:
+        payload = json.loads(payload_raw) if isinstance(payload_raw, str) else payload_raw
+        if isinstance(payload, Mapping):
+            desc = payload.get("descriptor")
+            if isinstance(desc, Mapping) and isinstance(desc.get("content_hash"), str) and desc["content_hash"]:
+                sha_key = desc["content_hash"]
+    except Exception:
+        pass
+    cache_key = (str(sha_key), int(row_rev))
+    cached_md5 = _reaction_md5_cache_get(cache_key)
+    if cached_md5 is not None and cached_md5 != target_md5:
+        return None
+    try:
+        loaded = store.get(row_owner, "reaction", row_id, include_content=True)
+    except Exception:
+        return None
+    raw = loaded.get("content") if isinstance(loaded, Mapping) else None
+    if isinstance(raw, (bytearray, memoryview)):
+        raw = bytes(raw)
+    if not isinstance(raw, bytes) or not raw or len(raw) > MAX_IMAGE_BYTES:
+        return None
+    actual_md5 = hashlib.md5(raw).hexdigest().lower()
+    _reaction_md5_cache_put(cache_key, actual_md5)
+    if actual_md5 != target_md5:
+        return None
+    try:
+        return inspect_image(raw, 0)
+    except Exception:
+        return None
+
+
+def find_session_reaction_image_by_md5(
+    application,
+    context,
+    target_md5: str,
+    *,
+    allow_role_catalog_fallback: bool = False,
+) -> CapturedImage | None:
+    """Find a bot-sent reaction sticker in ``semantic.store`` by exact 128-bit MD5.
+
+    Checks recent deliveries strictly scoped to ``(scope_owner, actor)`` (and
+    same-group ``scope_owner`` in group chats) first. Only when
+    ``allow_role_catalog_fallback=True`` (after OneBot scope verification) does
+    it scan this role's ``uses`` and enabled ``items`` using the in-process
+    ``(sha256, revision) -> md5`` cache.
+    """
+    if application is None or not isinstance(context, TaskContext):
+        return None
+    if not isinstance(target_md5, str) or len(target_md5) != 32:
+        return None
+    normalized = target_md5.lower()
+    semantic = _resolve_semantic_service(application)
+    store = getattr(semantic, "store", None)
+    if store is None or not callable(getattr(store, "db", None)):
+        return None
+
+    from companion_v2.expression.reaction_preferences import ReactionPreferences
+    from companion_v2.expression.semantic_service import SemanticService
+
+    owner_fn = getattr(semantic, "owner", None)
+    scope_owner = owner_fn(context) if callable(owner_fn) else SemanticService.owner(context)
+    reaction_owner_fn = getattr(semantic, "reaction_owner", None)
+    catalog_owner = reaction_owner_fn(context) if callable(reaction_owner_fn) else SemanticService.reaction_owner(context)
+    prefs = getattr(semantic, "reaction_preferences", None)
+    actor_fn = getattr(prefs, "actor", None)
+    actor = actor_fn(context) if callable(actor_fn) else ReactionPreferences.actor(context)
+
+    item_owners = tuple(dict.fromkeys(o for o in (catalog_owner, scope_owner) if isinstance(o, str) and o))
+    if not item_owners:
+        return None
+
+    checked_keys: set[tuple[str, str]] = set()
+    delivery_ids: list[str] = []
+    seen_delivery_ids: set[str] = set()
+    use_ids: list[str] = []
+    catalog_rows: list[tuple[str, str, int, Any]] = []
+
+    try:
+        with store.db(read_only=True) as db:
+            # 1) Exact (scope_owner, actor) recent deliveries (LIMIT 64).
+            try:
+                rows = db.execute(
+                    "SELECT id FROM reaction_deliveries WHERE owner=? AND actor=? ORDER BY delivered_at DESC LIMIT ?",
+                    (scope_owner, actor, _REACTION_DELIVERY_SEARCH_LIMIT),
+                ).fetchall()
+                for row in rows:
+                    rid = str(row["id"] or "").strip()
+                    if rid and rid not in seen_delivery_ids:
+                        seen_delivery_ids.add(rid)
+                        delivery_ids.append(rid)
+            except sqlite3.Error:
+                pass
+
+            # 2) Same-group deliveries to any member in this exact group scope_owner.
+            if context.scope.kind is ScopeKind.GROUP:
+                try:
+                    rows = db.execute(
+                        "SELECT id FROM reaction_deliveries WHERE owner=? ORDER BY delivered_at DESC LIMIT ?",
+                        (scope_owner, _REACTION_DELIVERY_SEARCH_LIMIT),
+                    ).fetchall()
+                    for row in rows:
+                        rid = str(row["id"] or "").strip()
+                        if rid and rid not in seen_delivery_ids:
+                            seen_delivery_ids.add(rid)
+                            delivery_ids.append(rid)
+                except sqlite3.Error:
+                    pass
+
+            def _fetch_item_meta(item_id: str, *, require_enabled: bool) -> list[tuple[str, str, int, Any]]:
+                out: list[tuple[str, str, int, Any]] = []
+                enabled_clause = " AND enabled=1" if require_enabled else ""
+                for own in item_owners:
+                    if (own, item_id) in checked_keys:
+                        continue
+                    try:
+                        item_row = db.execute(
+                            f"SELECT owner, id, revision, payload FROM items "
+                            f"WHERE owner=? AND kind='reaction' AND id=?{enabled_clause}",
+                            (own, item_id),
+                        ).fetchone()
+                    except sqlite3.Error:
+                        continue
+                    if item_row is not None:
+                        out.append((item_row["owner"], item_row["id"], int(item_row["revision"]), item_row["payload"]))
+                return out
+
+            delivery_meta: list[tuple[str, str, int, Any]] = []
+            for rid in delivery_ids:
+                delivery_meta.extend(_fetch_item_meta(rid, require_enabled=False))
+
+            if allow_role_catalog_fallback:
+                seen_use_ids: set[str] = set()
+                for own in item_owners:
+                    try:
+                        rows = db.execute(
+                            "SELECT id FROM uses WHERE owner=? ORDER BY used_at DESC LIMIT ?",
+                            (own, _REACTION_DELIVERY_SEARCH_LIMIT),
+                        ).fetchall()
+                        for row in rows:
+                            rid = str(row["id"] or "").strip()
+                            if rid and rid not in seen_delivery_ids and rid not in seen_use_ids:
+                                seen_use_ids.add(rid)
+                                use_ids.append(rid)
+                    except sqlite3.Error:
+                        continue
+                for rid in use_ids:
+                    catalog_rows.extend(_fetch_item_meta(rid, require_enabled=True))
+                for own in item_owners:
+                    try:
+                        rows = db.execute(
+                            "SELECT owner, id, revision, payload FROM items "
+                            "WHERE owner=? AND kind='reaction' AND enabled=1 "
+                            "ORDER BY rowid DESC LIMIT ?",
+                            (own, _REACTION_CATALOG_SCAN_LIMIT),
+                        ).fetchall()
+                        for r in rows:
+                            catalog_rows.append((r["owner"], r["id"], int(r["revision"]), r["payload"]))
+                    except sqlite3.Error:
+                        continue
+    except Exception:
+        return None
+
+    for row_owner, row_id, row_rev, payload_raw in delivery_meta:
+        key = (row_owner, row_id)
+        if key in checked_keys:
+            continue
+        checked_keys.add(key)
+        matched = _match_reaction_item_md5(store, row_owner, row_id, row_rev, payload_raw, normalized)
+        if matched is not None:
+            return matched
+
+    if allow_role_catalog_fallback:
+        for row_owner, row_id, row_rev, payload_raw in catalog_rows:
+            key = (row_owner, row_id)
+            if key in checked_keys:
+                continue
+            checked_keys.add(key)
+            matched = _match_reaction_item_md5(store, row_owner, row_id, row_rev, payload_raw, normalized)
+            if matched is not None:
+                return matched
+    return None
+
+
+def find_session_bot_sent_image_by_md5(
+    application,
+    context,
+    target_md5: str,
+    *,
+    allow_role_catalog_fallback: bool = False,
+    event: Any = None,
+) -> CapturedImage | None:
+    """Shared Tiers 2/3/4 local MD5 lookup for bot-sent images in this exact session.
+
+    Order:
+      - Tier 2: Semantic reaction stickers (``reaction_deliveries`` -> optional verified role catalog)
+      - Tier 3: Governed generated images (``IMAGE_ACTIONS`` in same ``context.key``/scope/audience)
+      - Tier 4: Bounded per-session outbound bot image LRU cache
+    """
+    if not isinstance(context, TaskContext) or not isinstance(target_md5, str) or len(target_md5) != 32:
+        return None
+    normalized = target_md5.lower()
+    if application is not None:
+        matched = find_session_reaction_image_by_md5(
+            application,
+            context,
+            normalized,
+            allow_role_catalog_fallback=allow_role_catalog_fallback,
+        )
+        if matched is not None:
+            return matched
+        matched = find_session_generated_image_by_md5(application, context, normalized)
+        if matched is not None:
+            return matched
+    return find_session_outbound_image_by_md5(context, normalized, event=event)
+
+
 def _materialize_temp_quoted_image(captured: CapturedImage) -> Path:
     try:
         from astrbot.core.utils.astrbot_path import get_astrbot_temp_path
@@ -203,82 +1007,893 @@ def _materialize_temp_quoted_image(captured: CapturedImage) -> Path:
     return path
 
 
+def _track_and_materialize_quoted_image(event: Any, captured: CapturedImage) -> str:
+    temp_path = _materialize_temp_quoted_image(captured)
+    path_str = str(temp_path)
+    tracker = getattr(event, "track_temporary_local_file", None)
+    if callable(tracker):
+        tracker(path_str)
+    return path_str
+
+
 def _image_component_needs_recovery(component) -> str | None:
     """Return bare MD5 when an embedded Reply Image has no resolvable URL or local file."""
-    url = getattr(component, "url", None) or ""
-    file_ref = getattr(component, "file", None) or ""
-    for candidate in (url, file_ref):
-        if type(candidate) is not str or not candidate.strip():
-            continue
-        stripped = candidate.strip()
-        if stripped.startswith(("http://", "https://", "base64://", "data:", "file://")):
-            return None
-        try:
-            if Path(stripped).is_file():
-                return None
-        except OSError:
-            pass
-    return extract_bare_image_md5(url) or extract_bare_image_md5(file_ref)
+    detail = _inspect_image_component_for_recovery(component, slot_index=0)
+    return detail.bare_md5 if detail is not None else None
 
 
-async def repair_quoted_bot_generated_images(event, prepared, *, application) -> int:
-    """Materialize unresolved bare-MD5 bot-sent quoted images for the core LLM.
+def _inspect_image_component_for_recovery(component, *, slot_index: int) -> _PendingQuotedImage | None:
+    """Return pending recovery info if an embedded Reply Image is NOT already localized.
 
-    Runs right before AstrBot's main agent reads ``Reply.chain`` so quoted
-    images generated in this exact session no longer degrade into
-    ``[Image unavailable]`` when the OneBot backend stores empty image URLs on
-    self-sent messages.  Strictly requires:
-      1. ``Reply.sender_id == context.scope.account_id`` (bot-sent only),
-      2. non-self-quoting message ID not withdrawn/recalled, and
-      3. exact 128-bit MD5 byte match against a governed generated image from
-         this same ``context.key`` / ``context.scope`` / ``context.audience``.
+    Zero-RPC fast path: existing local files (including ``file://`` URIs) and
+    inline ``base64://`` / ``data:image/`` payloads return ``None`` immediately.
+    Bare MD5 filenames, container paths missing on host, and ``http(s)://`` URLs
+    that survived ``PreProcessStage`` (e.g. expired QQ rkey) trigger recovery.
     """
-    if application is None or not isinstance(prepared, dict):
+    url = str(getattr(component, "url", None) or "").strip()
+    file_ref = str(getattr(component, "file", None) or "").strip()
+    path_ref = str(getattr(component, "path", None) or "").strip()
+    effective = url or file_ref or path_ref
+    if not effective:
+        return None
+    lowered = effective.lower()
+    if lowered.startswith(("base64://", "data:image/")):
+        return None
+    if _existing_local_file_path(effective) is not None:
+        return None
+    expired_http = effective if lowered.startswith(("http://", "https://")) else ""
+    bare_md5 = extract_bare_image_md5(file_ref) or extract_bare_image_md5(url) or extract_bare_image_md5(path_ref)
+    return _PendingQuotedImage(
+        slot_index=slot_index,
+        component=component,
+        effective_ref=effective,
+        expired_http_url=expired_http,
+        bare_md5=bare_md5,
+        file_ref=file_ref or path_ref,
+    )
+
+
+def _reply_chain_missing_images(chain: Any) -> bool:
+    """True when ``Reply.chain`` is empty or carries only image/sticker placeholders.
+
+    Ordinary pure-text replies (e.g. ``[Plain("你好")]``) return ``False`` so
+    they incur zero OneBot RPC overhead. Empty chains caused by vanilla
+    ``aiocqhttp`` silently dropping ``mface`` segments return ``True``.
+    """
+    if not chain:
+        return True
+    has_image = any(isinstance(item, Image) for item in chain)
+    if has_image:
+        return False
+    for item in chain:
+        if isinstance(item, Plain) or type(item).__name__ == "Plain":
+            text = str(getattr(item, "text", "") or "").strip()
+            if not text:
+                continue
+            if text.lower() in _PLACEHOLDER_IMAGE_TEXTS:
+                continue
+            return False
+        # Non-Plain, non-Image components (e.g. Record, Video, File, At) mean
+        # the host populated a real non-image reply; do not trigger image RPC.
+        return False
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Tier 1: Universal OneBot self-healing (signed-int IDs, self_id, mface, base64, path_mapping)
+# ---------------------------------------------------------------------------
+
+def _onebot_routing_params(event: Any) -> dict[str, Any]:
+    msg_obj = getattr(event, "message_obj", None)
+    self_id = getattr(msg_obj, "self_id", None)
+    if self_id in (None, "", 0, "0"):
+        raw_msg = getattr(msg_obj, "raw_message", None)
+        if isinstance(raw_msg, Mapping):
+            self_id = raw_msg.get("self_id")
+    if self_id not in (None, "", 0, "0"):
+        return {"self_id": self_id}
+    return {}
+
+
+def _is_onebot_action_ok(result: Any) -> bool:
+    if not isinstance(result, Mapping):
+        return False
+    status = str(result.get("status") or "").strip().lower()
+    if status == "failed":
+        return False
+    retcode = result.get("retcode")
+    if retcode is not None and retcode not in (0, "0"):
+        return False
+    return True
+
+
+def _unwrap_onebot_data(result: Any) -> dict[str, Any] | None:
+    if not _is_onebot_action_ok(result):
+        return None
+    if "data" in result:
+        data = result.get("data")
+        return dict(data) if isinstance(data, Mapping) else None
+    return dict(result)
+
+
+async def _onebot_call_with_routing(
+    call_action: Callable[..., Any],
+    event: Any,
+    action: str,
+    params: dict[str, Any],
+    *,
+    timeout: float = 10.0,
+) -> Any:
+    routing = _onebot_routing_params(event)
+    merged = {**routing, **params} if routing and "self_id" not in params else dict(params)
+    try:
+        return await asyncio.wait_for(call_action(action, **merged), timeout=timeout)
+    except TypeError:
+        if routing and "self_id" not in params:
+            return await asyncio.wait_for(call_action(action, **params), timeout=timeout)
+        raise
+
+
+async def _onebot_get_msg(
+    call_action: Callable[..., Any] | None,
+    event: Any,
+    message_id: str | int,
+    *,
+    timeout: float = 10.0,
+) -> dict[str, Any] | None:
+    """Call OneBot ``get_msg`` with signed-int (including negative) ID & ``self_id`` routing."""
+    if not callable(call_action):
+        return None
+    message_id_str = str(message_id).strip()
+    if not message_id_str:
+        return None
+    signed = parse_signed_int(message_id_str)
+    if signed is not None:
+        params_list: list[dict[str, Any]] = [
+            {"message_id": signed},
+            {"message_id": message_id_str},
+            {"id": signed},
+            {"id": message_id_str},
+        ]
+    else:
+        params_list = [
+            {"message_id": message_id_str},
+            {"id": message_id_str},
+        ]
+    for params in params_list:
+        try:
+            response = await _onebot_call_with_routing(call_action, event, "get_msg", params, timeout=timeout)
+        except asyncio.TimeoutError:
+            raise
+        except Exception:
+            continue
+        data = _unwrap_onebot_data(response)
+        if data and any(k in data for k in ("message", "message_id", "sender", "raw_message")):
+            return data
+    return None
+
+
+def _looks_like_image_filename(name: Any) -> bool:
+    if not isinstance(name, str) or not name.strip():
+        return False
+    clean = name.strip().split("?", 1)[0].split("#", 1)[0]
+    _, ext = os.path.splitext(clean.lower())
+    return ext in _IMAGE_FILE_EXTENSIONS
+
+
+def _unescape_cq_value(value: str) -> str:
+    return (
+        value.replace("&amp;", "&")
+        .replace("&#91;", "[")
+        .replace("&#93;", "]")
+        .replace("&#44;", ",")
+    )
+
+
+def _extract_onebot_raw_image_segments(
+    raw: Mapping[str, Any],
+    *,
+    max_items: int = MAX_INPUT_IMAGES,
+) -> tuple[_OneBotRawImageSegment, ...]:
+    """Extract ``image``, ``mface``, and image-like ``file`` segments from verified OneBot ``raw``."""
+    if not isinstance(raw, Mapping):
+        return ()
+    limit = max(1, int(max_items))
+    segments: list[_OneBotRawImageSegment] = []
+    parts = raw.get("message")
+    if isinstance(parts, list):
+        for seg in parts:
+            if not isinstance(seg, Mapping):
+                continue
+            seg_type = str(seg.get("type") or "").strip().lower()
+            data = seg.get("data")
+            if not isinstance(data, Mapping):
+                continue
+            if seg_type == "image":
+                url = str(data.get("url") or "").strip()
+                file_ref = str(data.get("file") or "").strip()
+                file_id = str(data.get("file_id") or "").strip()
+                b64 = str(data.get("base64") or "").strip()
+                md5_hex = (
+                    extract_bare_image_md5(file_ref)
+                    or extract_bare_image_md5(file_id)
+                    or extract_bare_image_md5(url)
+                )
+                if any((url, file_ref, file_id, b64)):
+                    segments.append(_OneBotRawImageSegment(
+                        kind="image",
+                        url=url,
+                        file_ref=file_ref,
+                        file_id=file_id,
+                        base64_data=b64,
+                        md5=md5_hex,
+                    ))
+            elif seg_type == "mface":
+                url = str(data.get("url") or "").strip()
+                file_ref = str(data.get("file") or "").strip()
+                md5_hex = extract_bare_image_md5(file_ref) or extract_bare_image_md5(url)
+                if url or file_ref:
+                    segments.append(_OneBotRawImageSegment(
+                        kind="mface",
+                        url=url,
+                        file_ref=file_ref,
+                        md5=md5_hex,
+                    ))
+            elif seg_type == "file":
+                file_name = data.get("name") or data.get("file_name") or data.get("file") or ""
+                url = str(data.get("url") or "").strip()
+                file_ref = str(data.get("file") or "").strip()
+                file_id = str(data.get("file_id") or "").strip()
+                if _looks_like_image_filename(file_name) or _looks_like_image_filename(url):
+                    segments.append(_OneBotRawImageSegment(
+                        kind="file",
+                        url=url,
+                        file_ref=file_ref,
+                        file_id=file_id,
+                        md5=extract_bare_image_md5(file_ref) or extract_bare_image_md5(file_id),
+                    ))
+            if len(segments) >= limit:
+                break
+    elif isinstance(parts, str) and "[CQ:" in parts:
+        for match in _CQ_SEGMENT_RE.finditer(parts):
+            seg_type = match.group(1).lower()
+            kv_pairs = {}
+            for chunk in match.group(2).split(","):
+                k, sep, v = chunk.partition("=")
+                if sep:
+                    kv_pairs[k.strip()] = _unescape_cq_value(v.strip())
+            url = kv_pairs.get("url", "")
+            file_ref = kv_pairs.get("file", "")
+            file_id = kv_pairs.get("file_id", "")
+            if url or file_ref or file_id:
+                segments.append(_OneBotRawImageSegment(
+                    kind=seg_type,
+                    url=url,
+                    file_ref=file_ref,
+                    file_id=file_id,
+                    md5=extract_bare_image_md5(file_ref) or extract_bare_image_md5(file_id) or extract_bare_image_md5(url),
+                ))
+            if len(segments) >= limit:
+                break
+    if not segments:
+        try:
+            fallback_refs = OneBotPayloadParser().parse_get_msg_payload(dict(raw)).get("image_refs") or ()
+        except Exception:
+            fallback_refs = ()
+        for ref in fallback_refs[:limit]:
+            if not isinstance(ref, str) or not ref.strip():
+                continue
+            cleaned = ref.strip()
+            is_url = cleaned.lower().startswith(("http://", "https://"))
+            is_b64 = cleaned.lower().startswith(("base64://", "data:image/"))
+            segments.append(_OneBotRawImageSegment(
+                kind="image",
+                url=cleaned if is_url else "",
+                file_ref="" if (is_url or is_b64) else cleaned,
+                base64_data=cleaned if is_b64 else "",
+                md5=extract_bare_image_md5(cleaned),
+            ))
+    return tuple(segments[:limit])
+
+
+async def _fetch_image_from_url_safe(url: str, *, timeout: float = 10.0) -> CapturedImage | None:
+    if not isinstance(url, str) or not url.strip():
+        return None
+    cleaned = url.strip()
+    if not cleaned.lower().startswith(("http://", "https://")):
+        return None
+    try:
+        return await asyncio.wait_for(load_native_image(NativeImageLocator(0, cleaned)), timeout=timeout)
+    except Exception:
+        return None
+
+
+async def _resolve_onebot_image_ref(
+    call_action: Callable[..., Any] | None,
+    event: Any,
+    ref: str,
+    *,
+    path_mappings: Sequence[str] = (),
+    skip_url: str = "",
+) -> CapturedImage | None:
+    """Resolve one OneBot image ref via path_mapping / ``get_image`` / ``get_file`` (supports base64, url, local)."""
+    if not isinstance(ref, str) or not ref.strip():
+        return None
+    cleaned = ref.strip()
+    lowered = cleaned.lower()
+    if lowered.startswith(("base64://", "data:image/")):
+        return await asyncio.to_thread(_decode_base64_image_bytes, cleaned)
+    mapped = _apply_path_mappings(cleaned, path_mappings)
+    local_path = _existing_local_file_path(mapped)
+    if local_path is not None:
+        loaded = await asyncio.to_thread(_load_local_image_bytes, local_path)
+        if loaded is not None:
+            return loaded
+    if not callable(call_action):
+        return None
+
+    candidates = [cleaned]
+    base_name, ext = os.path.splitext(cleaned)
+    if ext and base_name and ext.lower() in _IMAGE_FILE_EXTENSIONS and base_name not in candidates:
+        candidates.append(base_name)
+
+    actions: list[tuple[str, dict[str, Any]]] = []
+    for cand in candidates:
+        actions.extend((
+            ("get_image", {"file": cand}),
+            ("get_image", {"file_id": cand}),
+            ("get_file", {"file": cand}),
+            ("get_file", {"file_id": cand}),
+        ))
+
+    for action, params in actions:
+        try:
+            resp = await _onebot_call_with_routing(call_action, event, action, params, timeout=8.0)
+        except Exception:
+            continue
+        data = _unwrap_onebot_data(resp)
+        if not data:
+            continue
+        b64_val = data.get("base64")
+        if isinstance(b64_val, str) and b64_val.strip():
+            decoded = await asyncio.to_thread(_decode_base64_image_bytes, b64_val)
+            if decoded is not None:
+                return decoded
+        file_val = data.get("file")
+        if isinstance(file_val, str) and file_val.strip():
+            f_stripped = file_val.strip()
+            f_lower = f_stripped.lower()
+            if f_lower.startswith(("base64://", "data:image/")):
+                decoded = await asyncio.to_thread(_decode_base64_image_bytes, f_stripped)
+                if decoded is not None:
+                    return decoded
+            elif f_lower.startswith(("http://", "https://")):
+                if f_stripped != skip_url:
+                    fetched = await _fetch_image_from_url_safe(f_stripped)
+                    if fetched is not None:
+                        return fetched
+            else:
+                mapped_file = _apply_path_mappings(f_stripped, path_mappings)
+                local_file = _existing_local_file_path(mapped_file)
+                if local_file is not None:
+                    loaded = await asyncio.to_thread(_load_local_image_bytes, local_file)
+                    if loaded is not None:
+                        return loaded
+        url_val = data.get("url")
+        if isinstance(url_val, str) and url_val.strip():
+            u_stripped = url_val.strip()
+            u_lower = u_stripped.lower()
+            if u_lower.startswith(("http://", "https://")):
+                if u_stripped != skip_url:
+                    fetched = await _fetch_image_from_url_safe(u_stripped)
+                    if fetched is not None:
+                        return fetched
+            elif u_lower.startswith(("base64://", "data:image/")):
+                decoded = await asyncio.to_thread(_decode_base64_image_bytes, u_stripped)
+                if decoded is not None:
+                    return decoded
+            else:
+                mapped_url = _apply_path_mappings(u_stripped, path_mappings)
+                local_url = _existing_local_file_path(mapped_url)
+                if local_url is not None:
+                    loaded = await asyncio.to_thread(_load_local_image_bytes, local_url)
+                    if loaded is not None:
+                        return loaded
+    return None
+
+
+async def _verify_onebot_quote_raw(
+    call_action: Callable[..., Any],
+    event: Any,
+    context: TaskContext,
+    reply_id: str,
+    expected_sender: str | None,
+) -> tuple[dict[str, Any] | None, str | None, bool, bool]:
+    """Fetch and scope-verify one quoted OneBot message.
+
+    Returns ``(verified_raw, verified_sender, scope_verified, scope_mismatch)``.
+    Preserves private-chat peer ownership checks via ``get_friend_msg_history``.
+    """
+    try:
+        raw = await _onebot_get_msg(call_action, event, reply_id, timeout=10.0)
+    except Exception:
+        return None, expected_sender, False, False
+    if not isinstance(raw, dict):
+        return None, expected_sender, False, False
+
+    raw_sender_obj = raw.get("sender")
+    sender = _identifier(raw_sender_obj.get("user_id") if isinstance(raw_sender_obj, Mapping) else None)
+    if sender is None:
+        sender = _identifier(raw.get("user_id"))
+    try:
+        _quote_sender(context, sender)
+    except TaskError:
+        return None, sender, False, True
+
+    expected_kind = context.scope.kind.value
+    if expected_kind == "private" and sender == context.scope.account_id:
+        # Early definite mismatch if get_msg itself names a different recipient.
+        if raw.get("target_id") is not None and _identifier(raw["target_id"]) != context.scope.native_scope_id:
+            return None, sender, False, True
+        peer_int = parse_signed_int(context.scope.native_scope_id)
+        msg_int = parse_signed_int(reply_id)
+        primary_params = {
+            "self_id": context.scope.account_id,
+            "user_id": context.scope.native_scope_id,
+            "message_seq": reply_id,
+            "count": 1,
+            "reverse_order": False,
+            "parse_mult_msg": True,
+        }
+        fallback_params = {
+            "self_id": context.scope.account_id,
+            "user_id": peer_int if peer_int is not None else context.scope.native_scope_id,
+            "message_id": msg_int if msg_int is not None else reply_id,
+            "count": 1,
+            "reverse_order": False,
+        }
+
+        async def _call_history(action: str, params: dict[str, Any]):
+            return await _onebot_call_with_routing(call_action, event, action, params, timeout=10.0)
+
+        try:
+            record, records = await fetch_onebot_history_record(
+                _call_history,
+                "get_friend_msg_history",
+                expected_message_id=reply_id,
+                primary_params=primary_params,
+                fallback_params=fallback_params,
+            )
+        except Exception:
+            return None, sender, False, False
+        if not isinstance(record, dict):
+            # If the backend answered with a history list containing other messages
+            # (none matching reply_id), reject as a peer ownership mismatch.
+            if isinstance(records, list) and len(records) > 0:
+                return None, sender, False, True
+            return None, sender, False, False
+        raw = record
+
+    raw_sender_uid = _identifier(
+        raw.get("sender", {}).get("user_id") if isinstance(raw.get("sender"), Mapping) else None
+    )
+    if (
+        _identifier(raw.get("message_id")) != reply_id
+        or (raw.get("message_type") is not None and raw.get("message_type") != expected_kind)
+        or (raw.get("self_id") is not None and _identifier(raw["self_id"]) != context.scope.account_id)
+        or (expected_kind == "group" and _identifier(raw.get("group_id")) != context.scope.native_scope_id)
+        or (expected_kind == "private" and raw.get("group_id") not in (None, "", 0, "0"))
+        or (
+            expected_kind == "private"
+            and sender == context.scope.account_id
+            and raw.get("target_id") is not None
+            and _identifier(raw["target_id"]) != context.scope.native_scope_id
+        )
+        or raw.get("anonymous") is not None
+        or raw.get("sub_type") == "anonymous"
+        or (raw_sender_uid is not None and raw_sender_uid != sender)
+        or (raw.get("user_id") is not None and _identifier(raw["user_id"]) != sender)
+        or (expected_sender is not None and expected_sender != sender)
+    ):
+        return None, sender, False, True
+    return raw, sender, True, False
+
+
+async def _recover_one_raw_segment_tier1(
+    call_action: Callable[..., Any] | None,
+    event: Any,
+    seg: _OneBotRawImageSegment | None,
+    *,
+    path_mappings: Sequence[str] = (),
+    expired_http_url: str = "",
+    fallback_file_ref: str = "",
+) -> CapturedImage | None:
+    """Attempt Tier 1 recovery for one image / ``mface`` segment."""
+    # 1) Direct base64 payload on the raw segment.
+    if seg is not None and seg.base64_data:
+        decoded = await asyncio.to_thread(_decode_base64_image_bytes, seg.base64_data)
+        if decoded is not None:
+            return decoded
+    # 2) Direct path-mapped local file on the raw segment.
+    if seg is not None and seg.file_ref:
+        mapped = _apply_path_mappings(seg.file_ref, path_mappings)
+        local = _existing_local_file_path(mapped)
+        if local is not None:
+            loaded = await asyncio.to_thread(_load_local_image_bytes, local)
+            if loaded is not None:
+                return loaded
+    # 3) Fresh URL from get_msg (e.g. mface.data.url or refreshed rkey URL).
+    if seg is not None and seg.url and seg.url != expired_http_url:
+        fetched = await _fetch_image_from_url_safe(seg.url)
+        if fetched is not None:
+            return fetched
+    # 4) OneBot get_image / get_file on raw file_ref / file_id / component file_ref.
+    lookup_refs: list[str] = []
+    for candidate in (
+        seg.file_ref if seg is not None else "",
+        seg.file_id if seg is not None else "",
+        fallback_file_ref,
+    ):
+        cleaned = (candidate or "").strip()
+        if cleaned and not cleaned.lower().startswith(("http://", "https://")) and cleaned not in lookup_refs:
+            lookup_refs.append(cleaned)
+    for ref in lookup_refs:
+        resolved = await _resolve_onebot_image_ref(
+            call_action, event, ref, path_mappings=path_mappings, skip_url=expired_http_url,
+        )
+        if resolved is not None:
+            return resolved
+    # 5) Last Tier-1 check: attempt downloading the original URL once (covers
+    #    post-handoff followups or adapters that bypassed PreProcessStage).
+    retry_url = expired_http_url or (seg.url if seg is not None else "")
+    if retry_url:
+        fetched = await _fetch_image_from_url_safe(retry_url)
+        if fetched is not None:
+            return fetched
+    return None
+
+
+def _match_raw_segment_for_pending(
+    pending: _PendingQuotedImage,
+    raw_segments: Sequence[_OneBotRawImageSegment],
+) -> _OneBotRawImageSegment | None:
+    if not raw_segments:
+        return None
+    if pending.bare_md5:
+        for seg in raw_segments:
+            if seg.md5 == pending.bare_md5:
+                return seg
+    if pending.file_ref:
+        for seg in raw_segments:
+            if seg.file_ref == pending.file_ref or seg.file_id == pending.file_ref:
+                return seg
+    if 0 <= pending.slot_index < len(raw_segments):
+        return raw_segments[pending.slot_index]
+    return None
+
+
+async def _repair_reply_components(
+    event: Any,
+    reply_parts: Sequence[Any],
+    *,
+    context: TaskContext,
+    original_event_id: str,
+    application: Any,
+    path_mappings: Sequence[str],
+    track_event: Any = None,
+) -> tuple[int, int, int]:
+    """Repair a list of ``Reply`` components in-place. Returns ``(total, tier1_count, local_md5_count)``."""
+    owner_event = track_event if track_event is not None else event
+    call_action = (
+        None
+        if event_platform_name(event) == "telegram"
+        else OneBotClient._resolve_call_action(event)
+    )
+    recalls = getattr(getattr(application, "messages", None), "recalls", None)
+    repaired_total = 0
+    tier1_count = 0
+    local_md5_count = 0
+
+    for part in reply_parts:
+        if not isinstance(part, Reply):
+            continue
+        reply_id = _identifier(part.id)
+        if reply_id is None or reply_id == original_event_id:
+            continue
+        reply_sender = _identifier(part.sender_id)
+        if reply_sender is not None:
+            try:
+                _quote_sender(context, reply_sender)
+            except TaskError:
+                continue
+            if recalls is not None:
+                try:
+                    recalls.check(context.scope, reply_id, reply_sender)
+                except TaskError:
+                    continue
+
+        chain = list(part.chain) if part.chain else []
+        pending_images: list[_PendingQuotedImage] = []
+        img_slot = 0
+        for item in chain:
+            if isinstance(item, Image):
+                pending = _inspect_image_component_for_recovery(item, slot_index=img_slot)
+                if pending is not None:
+                    pending_images.append(pending)
+                img_slot += 1
+        missing_images = _reply_chain_missing_images(chain)
+
+        # Precision trigger (zero wasted RPCs): already-localized images and pure-text replies skip in O(1).
+        if not pending_images and not missing_images:
+            continue
+
+        # Step 0: Zero-RPC host path_mapping check on pending Reply.chain images.
+        remaining_pending: list[_PendingQuotedImage] = []
+        if path_mappings and pending_images:
+            for pending in pending_images:
+                recovered_local = None
+                for candidate in (pending.effective_ref, pending.file_ref):
+                    if not candidate or candidate.lower().startswith(("http://", "https://")):
+                        continue
+                    mapped = _apply_path_mappings(candidate, path_mappings)
+                    local = _existing_local_file_path(mapped)
+                    if local is not None:
+                        recovered_local = await asyncio.to_thread(_load_local_image_bytes, local)
+                        if recovered_local is not None:
+                            break
+                if recovered_local is not None:
+                    path_str = await asyncio.to_thread(_track_and_materialize_quoted_image, owner_event, recovered_local)
+                    pending.component.file = path_str
+                    pending.component.path = path_str
+                    pending.component.url = path_str
+                    repaired_total += 1
+                    tier1_count += 1
+                else:
+                    remaining_pending.append(pending)
+            pending_images = remaining_pending
+            if not pending_images and not missing_images:
+                continue
+
+        # Step 1 (Tier 1): Universal OneBot self-healing via get_msg / mface / get_image / get_file.
+        verified_raw: dict[str, Any] | None = None
+        verified_sender: str | None = reply_sender
+        scope_verified = False
+        scope_mismatch = False
+        raw_segments: tuple[_OneBotRawImageSegment, ...] = ()
+
+        if call_action is not None:
+            verified_raw, verified_sender, scope_verified, scope_mismatch = await _verify_onebot_quote_raw(
+                call_action, event, context, reply_id, reply_sender,
+            )
+            if scope_mismatch:
+                continue
+            effective_sender = verified_sender or reply_sender
+            if effective_sender is not None and recalls is not None:
+                try:
+                    recalls.check(context.scope, reply_id, effective_sender)
+                except TaskError:
+                    continue
+            if verified_raw is not None:
+                raw_segments = _extract_onebot_raw_image_segments(verified_raw)
+        else:
+            effective_sender = reply_sender
+
+        # Case A: Empty / placeholder Reply.chain (e.g. vanilla aiocqhttp dropped mface).
+        if missing_images and raw_segments:
+            new_components: list[Any] = []
+            for seg in raw_segments[:MAX_INPUT_IMAGES]:
+                recovered = await _recover_one_raw_segment_tier1(
+                    call_action, event, seg, path_mappings=path_mappings,
+                )
+                used_local_md5 = False
+                if (
+                    recovered is None
+                    and effective_sender == context.scope.account_id
+                    and seg.md5 is not None
+                ):
+                    if recalls is not None:
+                        try:
+                            recalls.check(context.scope, reply_id, effective_sender)
+                        except TaskError:
+                            break
+                    recovered = await asyncio.to_thread(
+                        find_session_bot_sent_image_by_md5,
+                        application,
+                        context,
+                        seg.md5,
+                        allow_role_catalog_fallback=scope_verified,
+                        event=event,
+                    )
+                    used_local_md5 = recovered is not None
+                if recovered is not None:
+                    path_str = await asyncio.to_thread(_track_and_materialize_quoted_image, owner_event, recovered)
+                    new_components.append(Image(file=path_str, path=path_str, url=path_str))
+                    repaired_total += 1
+                    if used_local_md5:
+                        local_md5_count += 1
+                    else:
+                        tier1_count += 1
+            if new_components:
+                if part.chain is None or not isinstance(part.chain, list):
+                    part.chain = list(chain)
+                part.chain.extend(new_components)
+
+        # Case B: Reply.chain had one or more unresolved Image components.
+        still_pending: list[tuple[_PendingQuotedImage, str | None]] = []
+        for pending in pending_images:
+            matched_seg = _match_raw_segment_for_pending(pending, raw_segments)
+            recovered = None
+            if call_action is not None and (verified_raw is not None or not (
+                context.scope.kind is ScopeKind.PRIVATE and effective_sender == context.scope.account_id
+            )):
+                recovered = await _recover_one_raw_segment_tier1(
+                    call_action,
+                    event,
+                    matched_seg,
+                    path_mappings=path_mappings,
+                    expired_http_url=pending.expired_http_url,
+                    fallback_file_ref=pending.file_ref,
+                )
+            if recovered is not None:
+                path_str = await asyncio.to_thread(_track_and_materialize_quoted_image, owner_event, recovered)
+                pending.component.file = path_str
+                pending.component.path = path_str
+                pending.component.url = path_str
+                repaired_total += 1
+                tier1_count += 1
+            else:
+                md5_hex = pending.bare_md5 or (matched_seg.md5 if matched_seg is not None else None)
+                still_pending.append((pending, md5_hex))
+
+        # Step 2 (Tiers 2 / 3 / 4): Bot self-sent exact 128-bit MD5 local recovery.
+        if still_pending and effective_sender == context.scope.account_id and not scope_mismatch:
+            if recalls is not None:
+                try:
+                    recalls.check(context.scope, reply_id, effective_sender)
+                except TaskError:
+                    continue
+            for pending, md5_hex in still_pending:
+                if md5_hex is None:
+                    continue
+                recovered = await asyncio.to_thread(
+                    find_session_bot_sent_image_by_md5,
+                    application,
+                    context,
+                    md5_hex,
+                    allow_role_catalog_fallback=scope_verified,
+                    event=event,
+                )
+                if recovered is None:
+                    continue
+                path_str = await asyncio.to_thread(_track_and_materialize_quoted_image, owner_event, recovered)
+                pending.component.file = path_str
+                pending.component.path = path_str
+                pending.component.url = path_str
+                repaired_total += 1
+                local_md5_count += 1
+
+    return repaired_total, tier1_count, local_md5_count
+
+
+async def repair_quoted_images_for_core_llm(
+    event,
+    prepared,
+    *,
+    application,
+    native_context=None,
+    target_replies: Sequence[Any] | None = None,
+) -> int:
+    """Universal 4-tier quoted image self-healing before AstrBot Core reads ``Reply.chain``.
+
+    Materializes every repaired image into an ``event.track_temporary_local_file``
+    temp file (with extension matching real detected MIME type) and rewrites
+    ``item.file = item.path = item.url = temp_path``, completely bypassing
+    vanilla AstrBot Core's ``main_agent/request.py`` fallback starvation bug:
+
+      - Precision trigger (0 RPC for already-localized images and plain-text replies)
+      - Tier 1: Universal OneBot self-healing (negative signed-int IDs, ``self_id``,
+        ``get_msg``/``get_image``/``get_file``, ``base64``, host ``path_mapping``,
+        and ``mface`` recovery)
+      - Tier 2: Bot self-sent reaction stickers in ``semantic.store`` by exact 128-bit MD5
+      - Tier 3: Bot self-sent governed generated images (``IMAGE_ACTIONS``) by exact MD5
+      - Tier 4: Same-session bounded outbound bot image LRU cache by exact MD5
+    """
+    if application is None or not isinstance(prepared, Mapping):
         return 0
     context = prepared.get("context")
     original = prepared.get("native_input")
     if not isinstance(context, TaskContext) or original is None:
         return 0
-    parts = getattr(getattr(event, "message_obj", None), "message", None)
-    if not parts:
-        return 0
-    repaired = 0
-    for part in parts:
-        if type(part) is not Reply or not part.chain:
-            continue
-        reply_id = _identifier(part.id)
-        reply_sender = _identifier(part.sender_id)
-        if (reply_id is None or reply_id == original.event_id
-                or reply_sender != context.scope.account_id):
-            continue
-        pending = []
-        for item in part.chain:
-            if type(item) is Image:
-                md5_hex = _image_component_needs_recovery(item)
-                if md5_hex is not None:
-                    pending.append((item, md5_hex))
-        if not pending:
-            continue
-        try:
-            application.messages.recalls.check(context.scope, reply_id, reply_sender)
-        except TaskError:
-            continue
-        for item, md5_hex in pending:
-            captured = await asyncio.to_thread(find_session_generated_image_by_md5, application, context, md5_hex)
-            if captured is None:
-                continue
-            temp_path = await asyncio.to_thread(_materialize_temp_quoted_image, captured)
-            path_str = str(temp_path)
-            tracker = getattr(event, "track_temporary_local_file", None)
-            if callable(tracker):
-                tracker(path_str)
-            item.file = path_str
-            item.path = path_str
-            item.url = path_str
-            repaired += 1
+    path_mappings = _read_host_path_mappings(event, native_context=native_context)
+    if target_replies is not None:
+        parts = tuple(target_replies)
+    else:
+        parts = tuple(getattr(getattr(event, "message_obj", None), "message", None) or ())
+
+    repaired, tier1_count, local_md5_count = await _repair_reply_components(
+        event,
+        parts,
+        context=context,
+        original_event_id=original.event_id,
+        application=application,
+        path_mappings=path_mappings,
+        track_event=event,
+    )
+
+    # Also repair absorbed group multitarget slot Reply chains so both Core
+    # context and image.edit locators stay consistent across folded group slots.
+    if target_replies is None:
+        getter = getattr(event, "get_extra", None)
+        if callable(getter):
+            try:
+                from .core_reply_followup_guard import GROUP_MULTITARGET_EXTRA
+                mt_bundle = getter(GROUP_MULTITARGET_EXTRA)
+            except Exception:
+                mt_bundle = None
+            if isinstance(mt_bundle, Mapping):
+                repaired_slot_events: set[int] = set()
+                for slot in (mt_bundle.get("slots") or ()):
+                    if not isinstance(slot, Mapping) or slot.get("recalled"):
+                        continue
+                    slot_locators = slot.get("image_locators") or ()
+                    updated_locators = list(slot_locators)
+                    slot_changed = False
+                    for loc_idx, loc in enumerate(slot_locators):
+                        if not isinstance(loc, _QuotedImages):
+                            continue
+                        slot_ev = loc.event
+                        if slot_ev is None or slot_ev is event or id(slot_ev) in repaired_slot_events:
+                            continue
+                        slot_parts = tuple(getattr(getattr(slot_ev, "message_obj", None), "message", None) or ())
+                        matching_replies = tuple(
+                            p for p in slot_parts
+                            if isinstance(p, Reply) and _identifier(p.id) == loc.message_id
+                        )
+                        if not matching_replies:
+                            continue
+                        repaired_slot_events.add(id(slot_ev))
+                        slot_rep, slot_t1, slot_md5 = await _repair_reply_components(
+                            slot_ev,
+                            matching_replies,
+                            context=context,
+                            original_event_id=original.event_id,
+                            application=application,
+                            path_mappings=path_mappings,
+                            track_event=event,
+                        )
+                        if slot_rep > 0:
+                            repaired += slot_rep
+                            tier1_count += slot_t1
+                            local_md5_count += slot_md5
+                            refreshed_embedded = tuple(
+                                image_locator(i, item.file, item.url)
+                                for i, item in enumerate(matching_replies[0].chain or ())
+                                if isinstance(item, Image)
+                            )
+                            if refreshed_embedded:
+                                updated_locators[loc_idx] = replace(loc, images=refreshed_embedded)
+                                slot_changed = True
+                    if slot_changed and isinstance(slot, dict):
+                        slot["image_locators"] = tuple(updated_locators)
+
     if repaired:
-        logger.info("[CompanionV2] 已按本地 MD5 补齐自发引用图用于本轮视觉上下文 count=%d", repaired)
+        logger.info(
+            "[CompanionV2] 已补齐引用图片用于本轮视觉上下文 count=%d tier1=%d local_md5=%d",
+            repaired,
+            tier1_count,
+            local_md5_count,
+        )
     return repaired
+
+
+async def repair_quoted_bot_generated_images(event, prepared, *, application, native_context=None) -> int:
+    """Backwards-compatible alias for :func:`repair_quoted_images_for_core_llm`."""
+    return await repair_quoted_images_for_core_llm(
+        event,
+        prepared,
+        application=application,
+        native_context=native_context,
+    )
 
 
 def _identifier(value):
@@ -497,11 +2112,13 @@ async def _resolve_quoted_images(quote, context, check, *, app=None):
         await check()
         if OneBotClient._resolve_call_action(quote.event) != quote.client._call_action:
             raise TaskError("host_quote_account_changed", "the original quote connection changed")
-        response = await asyncio.wait_for(quote.client.get_msg(quote.message_id), timeout=10)
-        raw = response.get("data", response) if isinstance(response, dict) else None
+        raw = await _onebot_get_msg(quote.client._call_action, quote.event, quote.message_id, timeout=10.0)
         if not isinstance(raw, dict):
             raise TaskError("host_quote_unavailable", "the referenced message could not be read")
-        sender = _identifier(raw.get("sender", {}).get("user_id"))
+        raw_sender_obj = raw.get("sender")
+        sender = _identifier(raw_sender_obj.get("user_id") if isinstance(raw_sender_obj, Mapping) else None)
+        if sender is None:
+            sender = _identifier(raw.get("user_id"))
         _quote_sender(context, sender)
         if context.scope.kind is ScopeKind.PRIVATE and sender == context.scope.account_id:
             # Outgoing get_msg.user_id identifies the bot, not the recipient.
@@ -555,33 +2172,69 @@ async def _resolve_quoted_images(quote, context, check, *, app=None):
         if OneBotClient._resolve_call_action(quote.event) != quote.client._call_action:
             raise TaskError("host_quote_account_changed", "the original quote connection changed")
         await check()
-        raw_references = OneBotPayloadParser().parse_get_msg_payload(raw)["image_refs"]
-        if len(raw_references) > MAX_INPUT_IMAGES:
+        raw_segments = _extract_onebot_raw_image_segments(raw, max_items=MAX_INPUT_IMAGES + 1)
+        if len(raw_segments) > MAX_INPUT_IMAGES:
             raise TaskError("host_image_limit", "quoted images exceed the image intake budget")
-        fallback_md5s = _raw_message_image_md5s(raw)
+        fallback_md5s = tuple(seg.md5 for seg in raw_segments)
         if resolve_from_original:
+            raw_references = [
+                seg.url or seg.file_ref or seg.file_id or seg.base64_data
+                for seg in raw_segments
+                if (seg.url or seg.file_ref or seg.file_id or seg.base64_data)
+            ]
             resolved = await ImageResolver(quote.event, quote.client).resolve_for_llm(raw_references)
-            if (len(resolved) < len(raw_references)
-                    and sender == context.scope.account_id
-                    and app is not None):
-                # Protocol backends such as SnowLuma may store empty image URLs
-                # on bot-sent messages; after scope and recall checks pass,
-                # recover exact same-session generated originals by 32-hex MD5.
-                app.messages.recalls.check(context.scope, quote.message_id, sender)
+            if len(resolved) >= len(raw_references) and len(raw_references) == len(raw_segments):
+                images = tuple(
+                    NativeImageLocator(index, value, host_resolved=True)
+                    for index, value in enumerate(resolved)
+                )
+            else:
+                path_mappings = _read_host_path_mappings(quote.event)
                 raw_set = set(raw_references)
                 resolved_set = set(resolved)
                 extra_resolved_iter = iter(item for item in resolved if item not in raw_set)
                 rebuilt = []
-                for idx, ref in enumerate(raw_references):
-                    if ref in resolved_set:
-                        rebuilt.append(NativeImageLocator(len(rebuilt), ref, host_resolved=True))
+                recall_checked = False
+                for seg in raw_segments:
+                    primary_ref = seg.url or seg.file_ref or seg.file_id or seg.base64_data
+                    if primary_ref and primary_ref in resolved_set:
+                        rebuilt.append(NativeImageLocator(len(rebuilt), primary_ref, host_resolved=True))
                         continue
-                    md5_hex = extract_bare_image_md5(ref)
-                    if md5_hex is None and idx < len(fallback_md5s):
-                        md5_hex = fallback_md5s[idx]
-                    if md5_hex is not None:
+                    if seg.base64_data:
+                        if seg.base64_data.lower().startswith("base64://"):
+                            rebuilt.append(NativeImageLocator(len(rebuilt), seg.base64_data, host_resolved=True))
+                            continue
+                        decoded = await asyncio.to_thread(_decode_base64_image_bytes, seg.base64_data)
+                        if decoded is not None:
+                            rebuilt.append(_LocalRecoveredImage(len(rebuilt), decoded))
+                            continue
+                    lookup_ref = seg.file_ref or seg.file_id or seg.url
+                    resolved_img = None
+                    if lookup_ref:
+                        resolved_img = await _resolve_onebot_image_ref(
+                            quote.client._call_action,
+                            quote.event,
+                            lookup_ref,
+                            path_mappings=path_mappings,
+                        )
+                    if resolved_img is not None:
+                        rebuilt.append(_LocalRecoveredImage(len(rebuilt), resolved_img))
+                        continue
+                    if (
+                        sender == context.scope.account_id
+                        and app is not None
+                        and seg.md5 is not None
+                    ):
+                        if not recall_checked:
+                            app.messages.recalls.check(context.scope, quote.message_id, sender)
+                            recall_checked = True
                         recovered = await asyncio.to_thread(
-                            find_session_generated_image_by_md5, app, context, md5_hex
+                            find_session_bot_sent_image_by_md5,
+                            app,
+                            context,
+                            seg.md5,
+                            allow_role_catalog_fallback=True,
+                            event=quote.event,
                         )
                         if recovered is not None:
                             rebuilt.append(_LocalRecoveredImage(len(rebuilt), recovered))
@@ -590,9 +2243,6 @@ async def _resolve_quoted_images(quote, context, check, *, app=None):
                     if next_resolved is not None:
                         rebuilt.append(NativeImageLocator(len(rebuilt), next_resolved, host_resolved=True))
                 images = tuple(rebuilt)
-            else:
-                images = tuple(NativeImageLocator(index, value, host_resolved=True)
-                               for index, value in enumerate(resolved))
         sent_at = raw.get("time") if type(raw.get("time")) is int and raw["time"] > 0 else sent_at
     _quote_sender(context, sender)
     return images, {"origin": "quoted_message", "original_message_id": quote.message_id,
@@ -700,7 +2350,12 @@ async def _capture_native_images(app, prepared, locators, *, turn_id, authorize_
                             and ref_idx < len(fallback_md5s)
                             and fallback_md5s[ref_idx] is not None):
                         recovered = await asyncio.to_thread(
-                            find_session_generated_image_by_md5, app, context, fallback_md5s[ref_idx]
+                            find_session_bot_sent_image_by_md5,
+                            app,
+                            context,
+                            fallback_md5s[ref_idx],
+                            allow_role_catalog_fallback=True,
+                            event=getattr(locator, "event", None),
                         )
                         if recovered is not None:
                             loaded = await asyncio.to_thread(inspect_image, recovered.content, len(images))
