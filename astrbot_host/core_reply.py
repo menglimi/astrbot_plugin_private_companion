@@ -2918,6 +2918,9 @@ def prepare_core_reply_event(
                                and hasattr(stream, "__aiter__") else None)
             if prepared_stream is not None:
                 stream = present_core_reply_stream(event, stream)
+            if stream is not None and hasattr(stream, "__aiter__"):
+                from .core_reply_thinking_recovery import wrap_managed_stream_with_thinking_recovery
+                stream = wrap_managed_stream_with_thinking_recovery(event, state, stream)
             accounted_by_parts = managed_core_stream or native_bubbles
             state["_stream_send_accounted_by_parts"] = accounted_by_parts
 
@@ -3060,6 +3063,8 @@ def prepare_core_reply_event(
     state.pop("reply_interrupted", None)
     state.pop("_core_request_seen", None)
     state.pop("_active_provider_request", None)
+    state.pop("_thinking_recovery", None)
+    state.pop("_thinking_recovery_tool_invoked", None)
     old_task, old_callback = state.pop("_presence_owner_task", None), state.pop("_presence_task_done", None)
     if old_task is not None and old_callback is not None:
         old_task.remove_done_callback(old_callback)
