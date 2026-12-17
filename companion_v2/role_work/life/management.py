@@ -388,25 +388,38 @@ class RoleLifeManagement:
                     "operation_id": getattr(value, "operation_id", None),
                     "code": getattr(value, "failure_code", None)})
         # Trigger receipts survive restarts and contain no journal body.
+        triggers = self.app.journal_triggers
         persisted = self.runtime.read_all("""SELECT operation_id, state FROM operations
-            WHERE owner = 'role.journal.trigger' AND idempotency_key = operation_id || ':' || ?
-            ORDER BY created_at DESC LIMIT 40""", (self.context.key,))
+            WHERE owner = ? AND idempotency_key = operation_id || ':' || ?
+            ORDER BY created_at DESC, rowid DESC LIMIT 40""", (triggers.OWNER, self.context.key))
+        persisted_ids = {row["operation_id"] for row in persisted}
+        receipts = [r for r in receipts if r.get("operation_id") not in persisted_ids]
+        newest = set()
+        active_journal_targets = {
+            (j["kind"], j["local_date"]) for j in journals if j["state"] == JournalState.ACTIVE.value
+        }
         for row in persisted:
             operation = require(self.operations.get(row["operation_id"]))
-            if (operation.operation.scope == self.context.scope
-                    and operation.operation.idempotency_key == row["operation_id"] + ":" + self.context.key):
-                receipt = self.app.journal_triggers._receipt(self.context, operation)
-                lineage = operation.operation.version.lineage_id
-                if lineage not in known_targets:
-                    created = operation.created_at.astimezone(zone).date()
-                    index_day(created.isoformat())
-                    index_day((created - timedelta(days=1)).isoformat())
-                receipts.append({**known_targets.get(lineage, {}),
-                    "key": row["operation_id"], "state": receipt.state,
-                    "code": receipt.failure_code, "operation_id": row["operation_id"],
-                    "retryable": receipt.retryable})
-        # 只要还有一次书写没有结论（unknown/处理中/已受理），就不该再让人从页面
-        # 选“失败的书写”重试：那会把同一天的第二次提交送进同一条链。
+            if (operation.operation.scope != self.context.scope
+                    or operation.operation.idempotency_key != row["operation_id"] + ":" + self.context.key):
+                continue
+            receipt = triggers._receipt(self.context, operation)
+            lineage = operation.operation.version.lineage_id
+            if lineage not in known_targets:
+                created = operation.created_at.astimezone(zone).date()
+                index_day(created.isoformat())
+                index_day((created - timedelta(days=1)).isoformat())
+            target = dict(known_targets.get(lineage, {}))
+            is_newest = lineage not in newest
+            newest.add(lineage)
+            target_has_body = bool(target) and (target.get("kind"), target.get("local_date")) in active_journal_targets
+            # Only the newest failed/abandoned attempt for this day/kind can be retried.
+            retryable = receipt.retryable and bool(target) and is_newest and not target_has_body
+            abandonable = receipt.abandonable and bool(target) and is_newest and not target_has_body
+            receipts.append({**target, "key": row["operation_id"], "state": receipt.state,
+                "code": receipt.failure_code, "operation_id": row["operation_id"],
+                "retryable": retryable, "abandonable": abandonable})
+        # Retain the aggregate for older clients. Eligibility is target-specific.
         journal_unresolved = any(
             item.get("retryable") is not None and item.get("state") in ("unknown", "uncertain", "accepted")
             for item in receipts)
@@ -581,6 +594,55 @@ class RoleLifeManagement:
             source, now, journal_meaning=RoleArtifactJournalMeaning.READING), owner=self.owner)
         return {"activity_ids": identifiers}
 
+    def _resolve_trigger_target(self, operation_id, data):
+        triggers = self.app.journal_triggers
+        timezone_name = data.get("timezone") or (self.life.settings or {}).get("timezone") or "Asia/Shanghai"
+        ZoneInfo(timezone_name)
+        kind_raw = data.get("kind")
+        local_date = data.get("local_date")
+        if not kind_raw or not local_date:
+            binding_key_fn = getattr(triggers, "binding_key", None)
+            if callable(binding_key_fn):
+                binding_row = self.runtime.read_one(
+                    "SELECT value FROM runtime_metadata WHERE key = ?",
+                    (binding_key_fn(operation_id),),
+                )
+                binding = json.loads(binding_row["value"]) if binding_row is not None else {}
+                kind_raw = kind_raw or binding.get("kind")
+                local_date = local_date or binding.get("local_date")
+        if not kind_raw or not local_date:
+            op = require(self.operations.get(operation_id))
+            zone = ZoneInfo(timezone_name)
+            created = op.created_at.astimezone(zone).date()
+            for candidate_day in (created.isoformat(), (created - timedelta(days=1)).isoformat(),
+                                  (created + timedelta(days=1)).isoformat()):
+                for candidate_kind in JournalKind:
+                    if digest(JournalKey(self.owner, candidate_kind, candidate_day)) == op.operation.version.lineage_id:
+                        kind_raw = candidate_kind.value
+                        local_date = candidate_day
+                        break
+                if kind_raw and local_date:
+                    break
+        if not kind_raw or not local_date:
+            raise TaskError("journal_context_mismatch", "unable to resolve trigger target date and kind")
+        date.fromisoformat(local_date)
+        return triggers.target(self.context, JournalKind(kind_raw), local_date, timezone_name)
+
+    def _latest_abandoned_unknown_operation(self, kind: JournalKind, local_date: str) -> str | None:
+        triggers = self.app.journal_triggers
+        lineage = digest(JournalKey(self.owner, kind, local_date))
+        row = self.runtime.read_one(
+            """SELECT operation_id, state FROM operations
+               WHERE owner = ? AND lineage_id = ? AND idempotency_key = operation_id || ':' || ?
+               ORDER BY created_at DESC, rowid DESC LIMIT 1""",
+            (triggers.OWNER, lineage, self.context.key),
+        )
+        if row is None or row["state"] != OperationState.UNKNOWN.value:
+            return None
+        if triggers._is_abandoned_unknown(row["operation_id"]):
+            return row["operation_id"]
+        return None
+
     async def command(self, operator, data):
         try:
             access = self.authorize(operator)
@@ -602,14 +664,26 @@ class RoleLifeManagement:
             op_id = self.operation_id("life-command-", operator, key)
             if action in ("diary", "dream", "derive"):
                 await self.life.preflight()
+                if self.life.settings is None:
+                    self.life.refresh()
                 if action == "diary":
-                    result = await self.life.diary(local_date=data.get("local_date"), retry_of=data.get("retry_of"),
+                    retry_of = data.get("retry_of")
+                    if retry_of is None:
+                        zone = (self.life.settings or {}).get("timezone") or "Asia/Shanghai"
+                        day = data.get("local_date") or self.app.now().astimezone(ZoneInfo(zone)).date().isoformat()
+                        retry_of = self._latest_abandoned_unknown_operation(JournalKind.DIARY, day)
+                    result = await self.life.diary(local_date=data.get("local_date"), retry_of=retry_of,
                                                    request_id=key, regenerate=True)
                 elif action == "dream":
                     activity = self._activity(identifier)
                     if activity.work.kind != "sleep" or activity.state is not State.COMPLETED or activity.revision != revision:
                         raise TaskError("life_sleep_invalid", "select the unchanged completed sleep")
-                    result = await self.life.dream(activity, retry_of=data.get("retry_of"), request_id=key)
+                    retry_of = data.get("retry_of")
+                    if retry_of is None:
+                        zone = (self.life.settings or {}).get("timezone") or "Asia/Shanghai"
+                        day = activity.updated_at.astimezone(ZoneInfo(zone)).date().isoformat()
+                        retry_of = self._latest_abandoned_unknown_operation(JournalKind.DREAM, day)
+                    result = await self.life.dream(activity, retry_of=retry_of, request_id=key)
                 else:
                     entry = self.app.role_journal.get(journal_target.key)
                     if entry.draft.context.scope != self.context.scope or entry.reference.revision != revision:
@@ -695,6 +769,26 @@ class RoleLifeManagement:
                                 self.app.life_runtime.cancel_activity(related.activity_id)
                     self.app.role_life.delete_activity(identifier, owner=self.owner)
                     result = {"removed": identifier}
+                elif action == "abandon_unknown_trigger":
+                    target_op_id = data.get("operation_id")
+                    if type(target_op_id) is not str or not target_op_id.strip() or len(target_op_id) > 256:
+                        raise ValueError("abandon_unknown_trigger requires a valid operation_id")
+                    trigger_target = self._resolve_trigger_target(target_op_id.strip(), data)
+                    abandoned = self.app.journal_triggers.abandon_unknown(
+                        self.context,
+                        trigger_target,
+                        target_op_id.strip(),
+                        operator_id=operator.subject.subject_id,
+                        now=self.app.now(),
+                        authorize_actor=False,
+                    )
+                    result = {
+                        "abandoned_operation_id": abandoned["operation_id"],
+                        "state": abandoned["state"],
+                        "retryable": abandoned["retryable"],
+                        "already_abandoned": abandoned["already_abandoned"],
+                        "preserved_model_calls": abandoned["preserved_model_calls"],
+                    }
                 elif action == "realign_journal_dependencies":
                     receipt = self.app.role_journal.realign_journal_dependencies(
                         journal_target.key, scope=self.context.scope, recipient=self.context.actor.subject,

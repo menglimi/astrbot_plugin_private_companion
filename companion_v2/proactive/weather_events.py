@@ -68,14 +68,16 @@ class WeatherContactEvents:
             return None
         zone = ZoneInfo(preferences.values["quiet_timezone"])
         wall = local_time(preferences.values["weather_checkin_time"])
+        raw_window = preferences.values.get("weather_event_window_minutes")
+        window = timedelta(minutes=raw_window) if type(raw_window) is int and 5 <= raw_window <= 240 else WINDOW
         day = at.astimezone(zone).date()
         opened = datetime.combine(day, wall, tzinfo=zone).astimezone(timezone.utc)
         resolved = opened.astimezone(zone)
         if (resolved.date() != day or resolved.time().replace(tzinfo=None) != wall
-                or not opened <= at < opened + WINDOW):
+                or not opened <= at < opened + window):
             return None
         opportunity = Opportunity("weather-" + digest([context.key, day.isoformat()]),
-            context.scope, opened, opened + WINDOW)
+            context.scope, opened, opened + window)
         marker = {"local_date": day.isoformat(), "opened_at": stamp(opened),
                   "expires_at": stamp(opportunity.expires_at), "location_hash": digest(location)}
         return opportunity, marker, location

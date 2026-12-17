@@ -172,12 +172,36 @@ class SourceRepository:
         if not isinstance(reference, SourceRef) or not isinstance(recipient, SubjectRef):
             return Outcome.failed("source_reference_invalid", "archived provenance needs explicit identities")
         _ensure_runtime_scope(self._runtime, reference.scope)
-        normalize_utc(observed_at, field="observed_at")
-        with self._runtime.read_snapshot():
-            columns = ", ".join((*SCOPE_COLUMNS, "source_id", "owner", "lineage_id", "source_revision",
-                                 "issued_at", "expires_at", "state", "recipients_json", "content_hash"))
-            row = self._runtime.read_one(f"""SELECT {columns} FROM sources
-                WHERE source_id = ? AND lineage_id = ? AND source_revision = ?""", _source_key(reference))
+        normalized_at = normalize_utc(observed_at, field="observed_at")
+        from .dependencies import active_validation_batch
+        batch = active_validation_batch(self._runtime, normalized_at)
+        src_key = _source_key(reference)
+        val_key = (src_key, recipient, expected_content_hash)
+        if batch is not None and batch.active:
+            cached = batch.extras.get("sources.validated_archived", {}).get(val_key)
+            if cached is not None:
+                return Outcome.success(cached)
+        snap_ctx = nullcontext() if (batch is not None and batch.active) else self._runtime.read_snapshot()
+        with snap_ctx:
+            row = None
+            prefetched_miss = False
+            if batch is not None and batch.active:
+                archived_rows = batch.extras.get("sources.archived_rows")
+                if archived_rows is not None:
+                    row = archived_rows.get(src_key)
+                    if row is None and reference.source_id in batch.extras.get("sources.archived_prefetched_ids", ()):
+                        prefetched_miss = True
+                if row is None and not prefetched_miss:
+                    candidate = batch.rows.get(src_key)
+                    if candidate is not None and "recipients_json" in candidate.keys() and "content_hash" in candidate.keys():
+                        row = candidate
+            if row is None and not prefetched_miss:
+                columns = ", ".join((*SCOPE_COLUMNS, "source_id", "owner", "lineage_id", "source_revision",
+                                     "issued_at", "expires_at", "state", "recipients_json", "content_hash"))
+                row = self._runtime.read_one(f"""SELECT {columns} FROM sources
+                    WHERE source_id = ? AND lineage_id = ? AND source_revision = ?""", src_key)
+                if batch is not None and batch.active and row is not None:
+                    batch.extras.setdefault("sources.archived_rows", {})[src_key] = row
             if row is None:
                 return Outcome.failed("source_not_found", "original attribution source is unavailable")
             stored = SourceRef(row["source_id"], row["owner"], scope_from_row(row),
@@ -187,12 +211,14 @@ class SourceRepository:
                 return Outcome.failed("source_reference_mismatch", "archived attribution identity changed")
             if row["state"] != GovernanceState.ACTIVE.value:
                 return Outcome.failed("source_revoked", "original attribution was revoked")
-            if observed_at < stored.issued_at:
+            if normalized_at < stored.issued_at:
                 return Outcome.failed("source_not_active", "original attribution is not yet available")
             if recipient not in _decode_audience(reference.scope, row["recipients_json"]).recipients:
                 return Outcome.failed("source_audience_denied", "original attribution belongs to another audience")
             if row["content_hash"] != expected_content_hash:
                 return Outcome.failed("source_content_changed", "original attribution content changed")
+            if batch is not None and batch.active:
+                batch.extras.setdefault("sources.validated_archived", {})[val_key] = stored
             return Outcome.success(stored)
 
     def prepare_message(self, record: SourceRecord) -> SourceRecord:
@@ -322,27 +348,55 @@ class SourceRepository:
         authorizer: IdentityAuthorizationPort,
     ) -> Outcome[SourceRecord]:
         _ensure_runtime_scope(self._runtime, reference.scope)
-        checked = self.validate_reference(reference, observed_at=observed_at)
+        normalized_at = normalize_utc(observed_at, field="observed_at")
+        checked = self.validate_reference(reference, observed_at=normalized_at)
         if not checked.is_success:
             return Outcome(failure=checked.failure)
-        access = authorizer.authorize(
-            resolved,
-            scope=reference.scope,
-            capability=capability,
-            observed_at=observed_at,
-        )
+        from .dependencies import active_validation_batch
+        batch = active_validation_batch(self._runtime, normalized_at)
+        access = None
+        auth_cache = None
+        auth_key = None
+        if batch is not None and batch.active:
+            auth_cache = batch.extras.setdefault("sources.auth", {})
+            auth_key = (
+                id(authorizer),
+                resolved.principal.host_id,
+                resolved.principal.platform,
+                resolved.principal.native_account_id,
+                resolved.binding_id,
+                resolved.binding_revision,
+                resolved.subject,
+                reference.scope,
+                capability,
+            )
+            access = auth_cache.get(auth_key)
+        if access is None:
+            access = authorizer.authorize(
+                resolved,
+                scope=reference.scope,
+                capability=capability,
+                observed_at=normalized_at,
+            )
+            if auth_cache is not None and auth_key is not None and access.is_success:
+                auth_cache[auth_key] = access
         if not access.is_success:
             return Outcome(failure=access.failure)
-        row = self._runtime.read_one(
-            """
-            SELECT * FROM sources
-            WHERE source_id = ? AND lineage_id = ? AND source_revision = ?
-            """,
-            _source_key(reference),
-        )
-        if row is None:
-            return Outcome.failed("source_not_found", "source version does not exist")
-        record = _source_from_row(row)
+        src_key = _source_key(reference)
+        record = batch.full_records.get(src_key) if (batch is not None and batch.active) else None
+        if record is None:
+            row = self._runtime.read_one(
+                """
+                SELECT * FROM sources
+                WHERE source_id = ? AND lineage_id = ? AND source_revision = ?
+                """,
+                src_key,
+            )
+            if row is None:
+                return Outcome.failed("source_not_found", "source version does not exist")
+            record = _source_from_row(row)
+            if batch is not None and batch.active:
+                batch.full_records[src_key] = record
         if record.reference != reference:
             return Outcome.failed("source_reference_mismatch", "source identity does not match")
         if resolved.subject not in record.audience.recipients:
@@ -352,7 +406,7 @@ class SourceRepository:
             )
         if record.state is GovernanceState.REVOKED:
             return Outcome.failed("source_revoked", "source is no longer readable")
-        if record.reference.is_expired_at(observed_at):
+        if record.reference.is_expired_at(normalized_at):
             return Outcome.failed("source_expired", "source is no longer current")
         return Outcome.success(record)
 

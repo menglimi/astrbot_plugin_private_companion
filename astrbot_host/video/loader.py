@@ -26,19 +26,22 @@ DECODE_ERRORS = frozenset({"host_video_invalid", "host_video_format_unsupported"
     "host_video_external_reference", "host_video_decoder_unavailable", "host_video_incomplete", "video_manifest_invalid"})
 
 
-async def decode_video(content, position):
+async def decode_video(content, position, *, max_selected_frames=None):
     if type(content) is not bytes or not 0 < len(content) <= MAX_VIDEO_BYTES:
         raise TaskError("host_video_limit", "video exceeds its intake byte budget")
     # The parent owns this directory so a killed native decoder cannot leave
     # an ungoverned original recording behind on disk. SafeTemporaryDirectory
     # tolerates transient Windows handle release delays without masking errors.
     with SafeTemporaryDirectory(prefix="v2-video-worker-") as scratch:
-        return await _decode(content, position, scratch)
+        return await _decode(content, position, scratch, max_selected_frames=max_selected_frames)
 
 
-async def _decode(content, position, scratch):
+async def _decode(content, position, scratch, *, max_selected_frames=None):
+    worker_args = [sys.executable, "-X", "utf8", "-m", "astrbot_host.video.worker", scratch]
+    if max_selected_frames is not None:
+        worker_args.append(str(int(max_selected_frames)))
     managed = await spawn_managed_subprocess_async(
-        sys.executable, "-X", "utf8", "-m", "astrbot_host.video.worker", scratch,
+        *worker_args,
         cwd=Path(__file__).resolve().parents[2],
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
@@ -73,8 +76,12 @@ async def _decode(content, position, scratch):
             await managed.finalize(wait_zero_timeout=1.5)
 
 
-async def load_native_video(locator):
-    return await decode_video(await fetch_native_video_bytes(locator), locator.position)
+async def load_native_video(locator, *, max_selected_frames=None):
+    return await decode_video(
+        await fetch_native_video_bytes(locator),
+        locator.position,
+        max_selected_frames=max_selected_frames,
+    )
 
 
 def _b64decode_strict(encoded: str) -> bytes:

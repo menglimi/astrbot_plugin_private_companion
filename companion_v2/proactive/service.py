@@ -5550,6 +5550,97 @@ class ProactiveContacts:
             return DeliveryContent(part_text, (), voice=voice, poke=poke)
         return part_text
 
+    def prefetch_history(self, requests, context, at):
+        """Batch-load contacts, operations, archived source provenance, and native dialogue for historical reads."""
+        from companion_v2.conversation.native_history import prefetch_references as prefetch_native_references
+        from companion_v2.sources.dependencies import active_validation_batch
+        from companion_v2.sources.repositories import SCOPE_COLUMNS
+        from companion_v2.storage.repositories import _operation_from_row
+
+        batch = active_validation_batch(self.runtime, at)
+        if batch is None or not batch.active or not requests:
+            return
+        in_chunk = 400
+        contacts_map = batch.extras.setdefault("proactive.contacts", {})
+        contacts_loaded = batch.extras.setdefault("proactive.contacts_loaded", set())
+        missing_contacts = tuple(dict.fromkeys(
+            req.source_ref for req in requests
+            if req.owner == GROUP and isinstance(req.source_ref, str) and req.source_ref not in contacts_loaded
+        ))
+        loaded_contacts = []
+        if missing_contacts:
+            for start in range(0, len(missing_contacts), in_chunk):
+                chunk = missing_contacts[start:start + in_chunk]
+                marks = ",".join("?" for _ in chunk)
+                for row in self.runtime.read_all(
+                    f"SELECT * FROM proactive_contacts WHERE contact_id IN ({marks})",
+                    chunk,
+                ):
+                    contacts_map[row["contact_id"]] = row
+                    loaded_contacts.append(row)
+            contacts_loaded.update(missing_contacts)
+
+        if not loaded_contacts:
+            return
+
+        ops_map = batch.extras.setdefault("proactive.operations", {})
+        ops_loaded = batch.extras.setdefault("proactive.operations_loaded", set())
+        missing_ops = tuple(dict.fromkeys(
+            row["operation_id"] for row in loaded_contacts
+            if row["operation_id"] and row["operation_id"] not in ops_loaded
+        ))
+        if missing_ops:
+            for start in range(0, len(missing_ops), in_chunk):
+                chunk = missing_ops[start:start + in_chunk]
+                marks = ",".join("?" for _ in chunk)
+                for op_row in self.runtime.read_all(
+                    f"SELECT * FROM operations WHERE operation_id IN ({marks})",
+                    chunk,
+                ):
+                    ops_map[op_row["operation_id"]] = _operation_from_row(op_row, replayed=False)
+            ops_loaded.update(missing_ops)
+
+        archived_rows = batch.extras.setdefault("sources.archived_rows", {})
+        archived_ids = batch.extras.setdefault("sources.archived_prefetched_ids", set())
+        contact_data_map = batch.extras.setdefault("proactive.contact_data", {})
+        missing_source_ids = []
+        native_obs_ids = []
+        for row in loaded_contacts:
+            try:
+                data = json.loads(row["record_json"])
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            contact_data_map[row["contact_id"]] = data
+            for raw_ref in data.get("sources") or ():
+                if isinstance(raw_ref, dict):
+                    sid = raw_ref.get("source_id")
+                    if isinstance(sid, str) and sid and sid not in archived_ids:
+                        missing_source_ids.append(sid)
+            last_reply = data.get("last_reply")
+            if isinstance(last_reply, dict) and last_reply.get("kind") == "native_reply":
+                oid = last_reply.get("observation_id")
+                if isinstance(oid, str) and oid:
+                    native_obs_ids.append(oid)
+            dialogue = data.get("dialogue_history")
+            if isinstance(dialogue, dict):
+                for ref in dialogue.get("references") or ():
+                    if isinstance(ref, dict) and ref.get("kind") in ("native_input", "native_reply"):
+                        oid = ref.get("observation_id")
+                        if isinstance(oid, str) and oid:
+                            native_obs_ids.append(oid)
+
+        if native_obs_ids or missing_source_ids:
+            prefetch_native_references(
+                self.runtime,
+                native_obs_ids,
+                context,
+                at,
+                historical=True,
+                extra_source_ids=missing_source_ids,
+            )
+
     def _draft(self, request, at, *, historical=False):
         def authorize(action):
             if historical and self.history is not None:
@@ -5558,11 +5649,38 @@ class ProactiveContacts:
                 require(self.tasks.authorize_context(request.context, action=action, observed_at=at))
 
         authorize(GROUP)
-        row = self.runtime.read_one("SELECT * FROM proactive_contacts WHERE contact_id = ?", (request.source_ref,))
+        batch = None
+        draft_cache = None
+        draft_key = None
+        if historical:
+            from companion_v2.sources.dependencies import active_validation_batch
+            batch = active_validation_batch(self.runtime, at)
+            if batch is not None and batch.active:
+                draft_cache = batch.extras.setdefault("proactive.validated_drafts", {})
+                draft_key = (request.source_ref, request.context.key)
+                cached_draft = draft_cache.get(draft_key)
+                if cached_draft is not None:
+                    row, data, voice, poke, parts = cached_draft
+                    if (request.owner != GROUP or request.logical_key != row["contact_id"]
+                            or row["origin_key"] != request.context.key):
+                        raise TaskError("contact_draft_unavailable", "delivery must retain its original contact draft and authority")
+                    if (request.part_count != len(parts) or request.sequence >= len(parts)
+                            or request.payload_hash != parts[request.sequence]["payload_hash"]):
+                        raise TaskError("contact_delivery_changed", "delivery must retain its original contact part")
+                    return row, data, voice, poke, parts
+        if (batch is not None and batch.active
+                and request.source_ref in batch.extras.get("proactive.contacts_loaded", ())):
+            row = batch.extras.get("proactive.contacts", {}).get(request.source_ref)
+        else:
+            row = self.runtime.read_one("SELECT * FROM proactive_contacts WHERE contact_id = ?", (request.source_ref,))
         if (row is None or request.owner != GROUP or request.logical_key != row["contact_id"]
                 or row["origin_key"] != request.context.key):
             raise TaskError("contact_draft_unavailable", "delivery must retain its original contact draft and authority")
-        data = json.loads(row["record_json"])
+        cached_data = (
+            batch.extras.get("proactive.contact_data", {}).get(row["contact_id"])
+            if (batch is not None and batch.active) else None
+        )
+        data = cached_data if cached_data is not None else json.loads(row["record_json"])
         try:
             # A damaged presentation plan is an unavailable draft, never a silent
             # downgrade to text: the recipient either gets the sealed plan or nothing.
@@ -5582,7 +5700,13 @@ class ProactiveContacts:
         if (request.part_count != len(parts) or request.sequence >= len(parts)
                 or request.payload_hash != parts[request.sequence]["payload_hash"]):
             raise TaskError("contact_delivery_changed", "delivery must retain its original contact part")
-        operation = require(self.operations.get(row["operation_id"]))
+        if (batch is not None and batch.active
+                and row["operation_id"] in batch.extras.get("proactive.operations_loaded", ())):
+            operation = batch.extras.get("proactive.operations", {}).get(row["operation_id"])
+            if operation is None:
+                raise TaskError("operation_not_found", "operation does not exist")
+        else:
+            operation = require(self.operations.get(row["operation_id"]))
         if operation.state is not OperationState.COMPLETED:
             raise TaskError("contact_draft_unavailable", "draft publication has no completed local receipt")
         provenance = data.get("news_provenance")
@@ -5624,6 +5748,8 @@ class ProactiveContacts:
             if self.history is None:
                 raise TaskError("delivery_history_unavailable", "contact requires its original conversation history")
             self.history.conversation.read(data["dialogue_history"], request.context, at, historical=historical)
+        if draft_cache is not None and draft_key is not None:
+            draft_cache[draft_key] = (row, data, voice, poke, parts)
         return row, data, voice, poke, parts
 
     @outcome

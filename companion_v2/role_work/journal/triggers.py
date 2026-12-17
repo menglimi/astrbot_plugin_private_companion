@@ -11,7 +11,7 @@ import logging
 import sqlite3
 from zoneinfo import ZoneInfo
 
-from companion_v2.execution.models import TaskError, TERMINAL, digest, require
+from companion_v2.execution.models import TaskError, TERMINAL, digest, encode, require, stamp
 from companion_v2.foundation.outcome import Outcome
 from companion_v2.foundation.refs import OperationRef, RoleOwnerRef, VersionRef, normalize_utc
 from companion_v2.storage.codec import decode_timestamp, encode_timestamp
@@ -19,6 +19,9 @@ from companion_v2.storage.models import OperationState
 
 from .materials import JournalMaterial, MAX_JOURNAL_MATERIALS, MaterialKind, source_origin
 from .models import JournalContext, JournalKey, JournalKind, JournalState
+
+
+ABANDONED_UNKNOWN_PREFIX = "journal.abandoned_unknown."
 
 
 @dataclass(frozen=True)
@@ -29,9 +32,10 @@ class JournalTriggerReceipt:
     selection_task_id: str | None = None
     writing_task_id: str | None = None
     failure_code: str | None = None
-    # 只有“已结论的失败”才允许显式重试。unknown/accepted/已成功都必须挡住，
-    # 页面据此决定要不要把这条放进重试列表，而不是只看 state == failed。
+    # 只有“已结论的失败”或管理员显式审计放弃的 unknown 才允许显式重试。
+    # 未放弃的 unknown/accepted/已成功都必须挡住，页面据此决定按钮状态。
     retryable: bool = False
+    abandonable: bool = False
 
 
 @dataclass(frozen=True)
@@ -40,6 +44,7 @@ class _ChildStatus:
     state: str
     effect: str
     reason: str
+    deadline_at: str = ""
 
 
 def _context_mismatch(field):
@@ -126,8 +131,79 @@ class JournalTriggers:
                 raise _context_mismatch("task_origin")
             data = json.loads(row["record_json"]) if row is not None else None
             # Trusted accounting must settle even when the actor was revoked during generation.
-            tasks.append(_ChildStatus(task_id, row["state"], data["effect"], data["reason"]) if data else None)
+            tasks.append(_ChildStatus(task_id, row["state"], data["effect"], data["reason"],
+                                      row["deadline_at"] if row is not None else "") if data else None)
         return tuple(tasks)
+
+    @staticmethod
+    def abandoned_key(operation_id):
+        return ABANDONED_UNKNOWN_PREFIX + operation_id
+
+    def _abandoned_record(self, operation_id):
+        row = self.runtime.read_one("SELECT value FROM runtime_metadata WHERE key = ?",
+                                    (self.abandoned_key(operation_id),))
+        if row is None:
+            return None
+        try:
+            doc = json.loads(row["value"])
+        except (TypeError, ValueError):
+            return None
+        if isinstance(doc, dict) and doc.get("audit_state") == "abandoned_unknown":
+            return doc
+        return None
+
+    def _is_abandoned_unknown(self, operation_id):
+        return self._abandoned_record(operation_id) is not None
+
+    @staticmethod
+    def _has_running_child(tasks):
+        return any(task is not None and task.state not in TERMINAL for task in tasks)
+
+    def _model_calls_for(self, tasks):
+        task_ids = tuple(dict.fromkeys(task.task_id for task in tasks if task is not None))
+        if not task_ids:
+            return ()
+        marks = ",".join("?" for _ in task_ids)
+        return self.runtime.read_all(
+            f"SELECT call_id, task_id, state, finished_at FROM model_calls WHERE task_id IN ({marks}) ORDER BY call_id",
+            task_ids,
+        )
+
+    def _has_in_flight_model_call(self, tasks, *, now):
+        by_task = {task.task_id: task for task in tasks if task is not None}
+        for call in self._model_calls_for(tasks):
+            state = call["state"]
+            if state not in ("reserved", "dispatched", "unknown"):
+                continue
+            task = by_task.get(call["task_id"])
+            deadline_passed = bool(task and task.deadline_at and decode_timestamp(task.deadline_at) <= now)
+            if state in ("reserved", "dispatched") and not deadline_passed:
+                return True
+            if state == "unknown" and not call["finished_at"] and not deadline_passed:
+                return True
+        return False
+
+    def _can_abandon_unknown(self, context, operation, target=None, *, now=None):
+        """Evaluate the strict safety conditions for explicitly abandoning an unknown trigger."""
+        at = now or self.tasks.now()
+        if operation.state is not OperationState.UNKNOWN:
+            return False, "journal_trigger_not_unknown", "only an unknown journal trigger can be abandoned", ()
+        op_id = operation.operation.operation_id
+        selection, writing = self._tasks_for(context, op_id)
+        batches = self._selection_batches(context, op_id)
+        children = (selection, writing, *batches)
+        if self._has_running_child(children):
+            return False, "journal_trigger_running", "a journal child task is still running", ()
+        if writing is not None and writing.state == "succeeded":
+            return False, "journal_already_written", "journal writing already succeeded", ()
+        if self._has_in_flight_model_call(children, now=at):
+            return False, "journal_trigger_call_in_flight", "original model call has not passed its deadline", ()
+        if target is not None:
+            head = self.journal.head(target.key)
+            if head.state is JournalState.ACTIVE:
+                return False, "journal_already_written", "target date already has a persisted journal body", ()
+        preserved = tuple(call["call_id"] for call in self._model_calls_for(children))
+        return True, None, None, preserved
 
     def _unresolved(self, tasks):
         for task in tasks:
@@ -141,22 +217,30 @@ class JournalTriggers:
         return False
 
     def _selection_batches(self, context, operation_id):
-        rows = self.runtime.read_all("""SELECT task_id, state, record_json FROM execution_tasks
+        rows = self.runtime.read_all("""SELECT task_id, state, deadline_at, record_json FROM execution_tasks
             WHERE origin_key = ? AND kind = 'role.journal.select'
             AND json_extract(record_json, '$.spec.idempotency_key') LIKE ? ORDER BY task_id""",
             (context.key, operation_id + ":select:batch:%"))
         batches = []
         for row in rows:
             data = json.loads(row["record_json"])
-            batches.append(_ChildStatus(row["task_id"], row["state"], data["effect"], data["reason"]))
+            batches.append(_ChildStatus(row["task_id"], row["state"], data["effect"], data["reason"],
+                                        row["deadline_at"] or ""))
         return tuple(batches)
 
     def _receipt(self, context, operation, *, replayed=False, failure_code=None):
-        selection, writing = self._tasks_for(context, operation.operation.operation_id)
-        batches = self._selection_batches(context, operation.operation.operation_id)
+        op_id = operation.operation.operation_id
+        selection, writing = self._tasks_for(context, op_id)
+        batches = self._selection_batches(context, op_id)
         selection = selection or next((task for task in batches if task.state != "succeeded"), None)
+        abandoned = self._abandoned_record(op_id) if operation.state is OperationState.UNKNOWN else None
+        abandonable = False
         if operation.state is OperationState.UNKNOWN:
-            state = "unknown"
+            if abandoned is not None:
+                state = "abandoned_unknown"
+            else:
+                state = "unknown"
+                abandonable, _, _, _ = self._can_abandon_unknown(context, operation)
         elif operation.state is OperationState.ACCEPTED:
             state = "accepted"
         elif writing is not None and writing.state == "succeeded":
@@ -168,16 +252,20 @@ class JournalTriggers:
         retryable = False
         if state == "failed":
             retryable = (operation.state is OperationState.COMPLETED
-                         and not self._unresolved((selection, writing))
+                         and not self._unresolved((selection, writing, *batches))
                          and not (writing is not None and writing.state == "succeeded"))
-        return JournalTriggerReceipt(operation.operation.operation_id, state, replayed,
+        elif state == "abandoned_unknown":
+            retryable = (not self._has_running_child((selection, writing, *batches))
+                         and not self._has_in_flight_model_call((selection, writing, *batches), now=self.tasks.now())
+                         and not (writing is not None and writing.state == "succeeded"))
+        return JournalTriggerReceipt(op_id, state, replayed,
             selection.task_id if selection else None, writing.task_id if writing else None, failure_code,
-            retryable)
+            retryable, abandonable)
 
-    def inspect(self, context, target, operation_id):
-        """Authorized metadata only; this never retries or returns stored prose."""
+    def _verify_operation(self, context, target, operation_id, *, authorize_actor=True):
         self.require_running()
-        require(self.tasks.authorize_context(context, action="role.journal.write", observed_at=self.tasks.now()))
+        if authorize_actor:
+            require(self.tasks.authorize_context(context, action="role.journal.write", observed_at=self.tasks.now()))
         operation = require(self.journal.operations.get(operation_id))
         expected = self.target(context, target.key.kind, target.key.local_date, target.timezone)
         if expected != target or operation.operation.owner != self.OWNER:
@@ -188,7 +276,60 @@ class JournalTriggers:
             raise _context_mismatch("task_origin")
         if operation.operation.version.lineage_id != digest(target.key):
             raise _context_mismatch("kind_or_date")
+        return operation
+
+    def inspect(self, context, target, operation_id):
+        """Authorized metadata only; this never retries or returns stored prose."""
+        operation = self._verify_operation(context, target, operation_id, authorize_actor=True)
         return self._receipt(context, operation, replayed=True)
+
+    def abandon_unknown(self, context, target, operation_id, *, operator_id, now=None, authorize_actor=True):
+        """Mark a stuck unknown trigger as audit-terminal ``abandoned_unknown`` without altering ``model_calls``.
+
+        Unlocks one explicit fresh generation while keeping every original ``model_calls``
+        accounting row untouched and never enabling implicit background auto-retry.
+        """
+        if type(operator_id) is not str or not operator_id.strip() or len(operator_id) > 256:
+            raise ValueError("abandoning an unknown trigger requires an explicit operator identity")
+        if type(operation_id) is not str or not operation_id.strip() or len(operation_id) > 256:
+            raise ValueError("abandoning an unknown trigger requires an explicit operation_id")
+        at = now or self.tasks.now()
+        with self.runtime.transaction() as connection:
+            operation = self._verify_operation(context, target, operation_id, authorize_actor=authorize_actor)
+            existing = self._abandoned_record(operation_id)
+            if existing is not None:
+                return {
+                    "operation_id": operation_id,
+                    "state": "abandoned_unknown",
+                    "retryable": True,
+                    "already_abandoned": True,
+                    "preserved_model_calls": list(existing.get("preserved_model_calls") or ()),
+                }
+            eligible, code, reason, preserved = self._can_abandon_unknown(
+                context, operation, target=target, now=at,
+            )
+            if not eligible:
+                raise TaskError(code or "journal_trigger_unresolved", reason or "unknown trigger cannot be abandoned")
+            audit_doc = {
+                "audit_state": "abandoned_unknown",
+                "operation_id": operation_id,
+                "operator_id": operator_id.strip(),
+                "abandoned_at": stamp(at),
+                "kind": target.key.kind.value,
+                "local_date": target.key.local_date,
+                "preserved_model_calls": list(preserved),
+            }
+            connection.execute(
+                "INSERT OR REPLACE INTO runtime_metadata(key, value) VALUES (?, ?)",
+                (self.abandoned_key(operation_id), encode(audit_doc)),
+            )
+        return {
+            "operation_id": operation_id,
+            "state": "abandoned_unknown",
+            "retryable": True,
+            "already_abandoned": False,
+            "preserved_model_calls": list(preserved),
+        }
 
     def _admit(self, context, target, role_instruction, retry_of, retry_id, *, restore_revision=0):
         if (retry_of is None) != (retry_id is None):
@@ -199,9 +340,12 @@ class JournalTriggers:
                 raise ValueError("retry requires a stable bounded request ID")
             previous = self.journal.operations.get(retry_of)
             original_tasks = self._tasks_for(context, retry_of) + self._selection_batches(context, retry_of)
+            abandoned = False
             if previous.is_success:
                 self.inspect(context, target, retry_of)
-                settled = previous.unwrap().state is OperationState.COMPLETED
+                prev_op = previous.unwrap()
+                abandoned = prev_op.state is OperationState.UNKNOWN and self._is_abandoned_unknown(retry_of)
+                settled = prev_op.state is OperationState.COMPLETED or abandoned
             else:
                 # A stale page can retain the original ID after a manual cleanup.
                 # Only recreate this exact first attempt when no child remains.
@@ -211,7 +355,11 @@ class JournalTriggers:
                     require(previous)
                 retry_of = retry_id = None
                 settled = True
-            if (not settled or self._unresolved(original_tasks)
+            unresolved = (
+                self._has_running_child(original_tasks)
+                or self._has_in_flight_model_call(original_tasks, now=self.tasks.now())
+            ) if abandoned else self._unresolved(original_tasks)
+            if (not settled or unresolved
                     or (original_tasks[1] is not None and original_tasks[1].state == "succeeded")):
                 raise TaskError("journal_trigger_unresolved", "only a settled unsuccessful trigger permits an explicit retry")
         # One first attempt per role/kind/date, across schedules and private windows.

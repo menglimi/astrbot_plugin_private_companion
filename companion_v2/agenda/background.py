@@ -207,6 +207,65 @@ class AgendaBackground:
                 raise TaskError("reminder_preparation_changed", "delivery must retain its exact original reminder preparation")
             return self._resolve_static_delivery_text(reminder, preparation, request)
 
+    def prefetch_history(self, requests, context, at):
+        """Batch-load reminder occurrences and definitions for historical reads."""
+        from companion_v2.sources.dependencies import active_validation_batch
+        from .models import AgendaTarget, Reminder, Schedule
+        from .repository import restore_identity
+
+        batch = active_validation_batch(self.runtime, at)
+        if batch is None or not batch.active or not requests:
+            return
+        occ_map = batch.extras.setdefault("agenda.occurrences", {})
+        occ_loaded = batch.extras.setdefault("agenda.occurrences_loaded", set())
+        missing_occ = tuple(dict.fromkeys(
+            req.logical_key for req in requests
+            if req.owner == OWNER and isinstance(req.logical_key, str) and req.logical_key not in occ_loaded
+        ))
+        loaded_occ = []
+        if missing_occ:
+            for start in range(0, len(missing_occ), 400):
+                chunk = missing_occ[start:start + 400]
+                marks = ",".join("?" for _ in chunk)
+                for row in self.runtime.read_all(
+                    f"SELECT * FROM agenda_occurrences WHERE occurrence_id IN ({marks})",
+                    chunk,
+                ):
+                    occ_map[row["occurrence_id"]] = row
+                    loaded_occ.append(row)
+            occ_loaded.update(missing_occ)
+        if not loaded_occ:
+            return
+        rem_map = batch.extras.setdefault("agenda.reminders", {})
+        rem_loaded = batch.extras.setdefault("agenda.reminders_loaded", set())
+        missing_rem = []
+        for row in loaded_occ:
+            if not row["prepared_json"]:
+                continue
+            try:
+                prep = self.agenda._preparation(row["prepared_json"])
+            except Exception:
+                continue
+            if prep.reminder_id not in rem_loaded:
+                missing_rem.append(prep.reminder_id)
+        if missing_rem:
+            unique_rem = tuple(dict.fromkeys(missing_rem))
+            for start in range(0, len(unique_rem), 400):
+                chunk = unique_rem[start:start + 400]
+                marks = ",".join("?" for _ in chunk)
+                for row in self.runtime.read_all(
+                    f"SELECT * FROM agenda_reminders WHERE reminder_id IN ({marks})",
+                    chunk,
+                ):
+                    data = json.loads(row["record_json"])
+                    rem_map[row["reminder_id"]] = Reminder(
+                        row["reminder_id"], AgendaTarget.restore(json.loads(row["target_json"])),
+                        row["revision"], row["state"], row["memo_id"], data["message"],
+                        Schedule.restore(data["schedule"]), restore_identity(data["requester"]),
+                        data["role_binding_revision"], data["authorization_action"], data["sequence"],
+                    )
+            rem_loaded.update(unique_rem)
+
     @outcome
     def history_text(self, request, at):
         """Read immutable sealed preparation for an already-delivered reminder.
@@ -215,10 +274,17 @@ class AgendaBackground:
         ``prepared_json`` snapshot while explicitly deleted memos erase it;
         live active/calendar state must never retroactively erase delivered history.
         """
+        from companion_v2.sources.dependencies import active_validation_batch
+
         with self.runtime.read_snapshot():
             if request.owner != OWNER:
                 raise TaskError("reminder_preparation_changed", "delivery must retain its original reminder owner")
-            row = self.agenda.repository.occurrence(request.logical_key)
+            batch = active_validation_batch(self.runtime, at)
+            if (batch is not None and batch.active
+                    and request.logical_key in batch.extras.get("agenda.occurrences_loaded", ())):
+                row = batch.extras.get("agenda.occurrences", {}).get(request.logical_key)
+            else:
+                row = self.agenda.repository.occurrence(request.logical_key)
             if row is None or not row["prepared_json"]:
                 raise TaskError("reminder_preparation_unavailable", "original reminder preparation is unavailable")
             try:
@@ -226,7 +292,11 @@ class AgendaBackground:
                 source_parts = json.loads(request.source_ref)
             except (TypeError, ValueError, KeyError) as error:
                 raise TaskError("reminder_preparation_changed", "original reminder preparation metadata is invalid") from error
-            reminder = self.agenda.repository.reminder(preparation.reminder_id)
+            if (batch is not None and batch.active
+                    and preparation.reminder_id in batch.extras.get("agenda.reminders_loaded", ())):
+                reminder = batch.extras.get("agenda.reminders", {}).get(preparation.reminder_id)
+            else:
+                reminder = self.agenda.repository.reminder(preparation.reminder_id)
             if reminder is None:
                 raise TaskError("reminder_preparation_changed", "delivery must retain its original reminder recipient")
             requested_rev = request.context.role_binding.revision

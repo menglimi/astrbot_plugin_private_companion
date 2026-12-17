@@ -128,11 +128,11 @@ window.CompanionConfigEditors = (() => {
               "meal_care_followup_minutes"]},
     {id: "date", title: "生日与纪念日",
      help: "角色生日从人物设定读取，当前私聊对象的生日或纪念日从关系与权限资料读取；每日反思还会从双方有明确原话证据的重要互动中自动记下互动纪念日，可在聊天中用「陪伴 日期列表」查看或删除。固定公历节日由系统提供，这里不再需要填写日期清单，提前天数只决定多早开始留意。",
-     fields: ["date_checkin_enabled", "date_checkin_time",
+     fields: ["date_checkin_enabled", "date_checkin_time", "date_event_window_minutes",
               "important_date_lookahead_days"]},
     {id: "weather", title: "天气与预警",
      help: "定时问候与突变联系是两条独立链路；天气问候、突变与官方预警共用天气去重窗口。数据源与和风凭据在感知页配置。",
-     fields: ["weather_checkin_enabled", "weather_checkin_time", "weather_change_enabled",
+     fields: ["weather_checkin_enabled", "weather_checkin_time", "weather_event_window_minutes", "weather_change_enabled",
               "weather_sample_minutes", "dedup_weather_window_minutes", "official_weather_alert_enabled",
               "official_alert_poll_minutes", "official_alert_min_severity"]},
     {id: "news", title: "外部资讯源",
@@ -1106,6 +1106,9 @@ window.CompanionConfigEditors = (() => {
         sleep_variation_minutes: "自然浮动上限（分钟）",
         sleep_window_minutes: "入睡窗口（分钟）",
         sleep_minutes: "睡眠时长（分钟）",
+        sleepy_minutes: "入睡前犯困过渡时长（分钟）",
+        wind_down_minutes: "睡前放松过渡时长（分钟）",
+        wake_recovery_minutes: "醒后缓神过渡时长（分钟）",
         reading_enabled: "启用阅读角",
         reading_share_in_group: "群聊及其他窗口可提及书目摘要",
         derive_enabled: "从日记提取衍生材料",
@@ -1136,6 +1139,9 @@ window.CompanionConfigEditors = (() => {
         sleep_timezone: "作息默认沿用日记时区。需要为异地角色单独设置作息时，再填写指定的 IANA 时区。",
         sleep_variation_minutes: "这是节律自然变化的最大范围，不是每天重新抽取一次。偏移会沿用前几天的趋势并逐步变化；同一角色、同一天在重启和窗口切换后保持一致。设为 0 即固定，最多 ±120 分钟。",
         sleep_window_minutes: "到达作息时刻后进入观察窗口；窗口内结合睡眠压力和近期负荷决定何时入睡，窗口结束仍未困倦时按计划开始。设为 0 表示到点入睡，最多 360 分钟。",
+        sleepy_minutes: "距离预计入睡还剩这么久时，角色进入「犯困」阶段（还会叠加睡眠欠债，最多额外提前 60 分钟）。默认 60 分钟，允许 10–240。",
+        wind_down_minutes: "距离预计入睡还剩这么久时，角色进入「准备睡了」的放松过渡阶段。默认 20 分钟，允许 5–120。",
+        wake_recovery_minutes: "刚睡醒后保持「刚醒缓神」过渡状态的时长，结束后切回完全清醒。默认 30 分钟，允许 5–180。",
         reading_enabled: "只登记阅读角是否可用；读了什么、读到哪由角色记录。",
         reading_share_in_group: "默认关闭。开启后，角色可在群聊或同一角色的其他私聊窗口自然提及已读书目名与阅读进度；不会透出书中原文、读后感、私聊内容、聊天对象或日记梦境。",
         derive_enabled: "从日记正文提取摘要、梦境一类衍生材料；关闭时只保存原正文。",
@@ -1194,6 +1200,9 @@ window.CompanionConfigEditors = (() => {
         timezone_mode: ["时区模式", "同频陪伴", "跟随用户时区", "独立角色城市", "异地时区"],
         timezone: ["日记时区", "生活例程时区", "日记记在哪一天"],
         sleep_timezone: ["睡眠时区", "作息独立时区", "独立睡眠时区"],
+        sleepy_minutes: ["犯困时长", "困倦过渡", "睡前犯困"],
+        wind_down_minutes: ["睡前放松", "入睡前过渡", "准备睡了"],
+        wake_recovery_minutes: ["醒后缓神", "刚醒过渡", "睡醒恢复"],
         rest_sleep_action: ["真睡眠", "睡着不回", "睡到醒再补看", "醒后补看", "睡着后延迟回复"],
       },
       /* 旧版曾把 llm 写成 model / 模型 / llm_judge；后端写入仍接受这些别名，
@@ -1205,7 +1214,8 @@ window.CompanionConfigEditors = (() => {
       inputs: {diary_time: "time", sleep_time: "time", timezone: "line", sleep_timezone: "line"},
       audit: lifeAudit,
       order: ["enabled", "timezone_mode", "timezone", "diary_enabled", "diary_time",
-              "sleep_enabled", "sleep_time", "sleep_variation_minutes", "sleep_window_minutes", "sleep_minutes", "sleep_timezone",
+              "sleep_enabled", "sleep_time", "sleep_variation_minutes", "sleep_window_minutes", "sleep_minutes",
+              "sleepy_minutes", "wind_down_minutes", "wake_recovery_minutes", "sleep_timezone",
               "reading_enabled", "reading_share_in_group", "derive_enabled",
               "diary_style_prompt", "dream_enabled", "dream_theme_candidates", "dream_mixed_themes_enabled",
               "dream_intimate_theme_enabled", "dream_afterglow_mode",
@@ -1219,7 +1229,8 @@ window.CompanionConfigEditors = (() => {
         {id: "routine", title: "生活例程与时区", help: "关闭总闸时，日记、睡眠与阅读的日程都不再登记。",
          fields: ["enabled", "timezone_mode", "timezone", "diary_enabled", "diary_time", "reading_enabled", "reading_share_in_group", "derive_enabled"]},
         {id: "sleep", title: "睡眠作息", help: "自动执行需开启生活日程总开关，并选择已授权的有效窗口。睡眠状态模拟在角色状态页单独设置。",
-         fields: ["sleep_enabled", "sleep_time", "sleep_variation_minutes", "sleep_window_minutes", "sleep_minutes", "sleep_timezone"]},
+         fields: ["sleep_enabled", "sleep_time", "sleep_variation_minutes", "sleep_window_minutes", "sleep_minutes",
+                  "sleepy_minutes", "wind_down_minutes", "wake_recovery_minutes", "sleep_timezone"]},
         {id: "writing", title: "日记与梦境", help: "写作偏好，只影响日记与梦境的文本，不改变任何权限或事实。",
          fields: ["diary_style_prompt", "dream_enabled", "dream_theme_candidates", "dream_mixed_themes_enabled",
                   "dream_intimate_theme_enabled", "dream_afterglow_mode"]},
@@ -1655,9 +1666,11 @@ window.CompanionConfigEditors = (() => {
         meal_care_followup_minutes: "饭点后可接话窗口（分钟）",
         date_checkin_enabled: "启用生日与纪念日问候",
         date_checkin_time: "重要日子问候时刻",
+        date_event_window_minutes: "重要日子问候有效窗口（分钟）",
         important_date_lookahead_days: "提前几天开始留意",
         weather_checkin_enabled: "定时天气问候",
         weather_checkin_time: "天气问候时刻",
+        weather_event_window_minutes: "定时天气问候有效窗口（分钟）",
         weather_change_enabled: "天气突变时联系",
         weather_sample_minutes: "天气采样间隔（分钟）",
         official_weather_alert_enabled: "转发官方气象预警",
@@ -1804,9 +1817,11 @@ window.CompanionConfigEditors = (() => {
         meal_care_followup_minutes: "这段窗口内角色仍可自然接一句；如果语境不合适，可以直接跳过。",
         date_checkin_enabled: "关闭时不再主动提及生日与纪念日。",
         date_checkin_time: "按免打扰时区解释，24 小时制，形如 09:00。",
+        date_event_window_minutes: "到达重要日子问候时刻后，这段窗口内允许发出问候；超出窗口则当天不再补发。默认 45 分钟，允许 5–240。",
         important_date_lookahead_days: "提前这几天开始留意；0 只在当天问候。生日与纪念日自动读取：角色生日在人物设定中维护，对方生日或纪念日在关系与权限资料中维护，重要互动纪念日由每日反思自动创建。",
         weather_checkin_enabled: "按下面的时刻取一次当前天气并问候；需要先在感知页设置角色地点。",
         weather_checkin_time: "按免打扰时区解释，24 小时制，形如 08:30。",
+        weather_event_window_minutes: "到达定时天气问候时刻后，这段窗口内允许发出天气问候；超出窗口则当天不再补发。默认 45 分钟，允许 5–240。",
         weather_change_enabled: "在两次采样之间天气变化明显时才有机会开口。",
         weather_sample_minutes: "采样越密越容易发现突变，但也会更频繁地读取天气。",
         official_weather_alert_enabled: "只转发角色地点所属区域的官方预警；需要先在感知页设置角色的预警城市与区域。",
@@ -2062,6 +2077,12 @@ window.CompanionConfigEditors = (() => {
       return "life_sleep_variation_invalid";
     if (values.sleep_window_minutes != null && (!Number.isInteger(values.sleep_window_minutes)
         || values.sleep_window_minutes < 0 || values.sleep_window_minutes > 360)) return "life_sleep_window_invalid";
+    if (values.sleepy_minutes != null && (!Number.isInteger(values.sleepy_minutes)
+        || values.sleepy_minutes < 10 || values.sleepy_minutes > 240)) return "life_sleep_rhythm_invalid";
+    if (values.wind_down_minutes != null && (!Number.isInteger(values.wind_down_minutes)
+        || values.wind_down_minutes < 5 || values.wind_down_minutes > 120)) return "life_sleep_rhythm_invalid";
+    if (values.wake_recovery_minutes != null && (!Number.isInteger(values.wake_recovery_minutes)
+        || values.wake_recovery_minutes < 5 || values.wake_recovery_minutes > 180)) return "life_sleep_rhythm_invalid";
     return null;
   }
 

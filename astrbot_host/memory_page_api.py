@@ -1306,6 +1306,81 @@ class MemoryPageAPI:
             self._photos.move_to_end(photo_ref)
         return await asyncio.to_thread(self._read_photo_sync, runtime, photo_ref, record)
 
+    def _recall_index_target(self):
+        session = getattr(self.controller, "session", None) or getattr(self.controller, "last_session", None)
+        application = getattr(session, "application", None)
+        memory = getattr(application, "memory", None)
+        query = getattr(memory, "query", None)
+        recall_index = getattr(query, "recall_index", None)
+        context = getattr(getattr(session, "profile", None), "target", None)
+        if recall_index is None or context is None:
+            return None, None
+        return recall_index, context
+
+    def _recall_index_preview_sync(self) -> dict[str, Any]:
+        recall_index, context = self._recall_index_target()
+        if recall_index is None or context is None:
+            return {
+                "unavailable_source_docs": 0,
+                "unavailable_pruned_count": 0,
+                "total_documents": 0,
+                "partitions_with_unavailable": 0,
+                "truncated": False,
+                "by_producer": {},
+                "by_reason": {},
+                "preview_token": "",
+                "preview_only": True,
+            }
+        try:
+            return recall_index.inspect_unavailable(context)
+        except Exception as error:
+            raise MemoryPageUnavailable("memory_page_recall_diagnostics_unavailable") from error
+
+    def _recall_index_prune_sync(self, expected_preview_token: str) -> dict[str, Any]:
+        recall_index, context = self._recall_index_target()
+        if recall_index is None or context is None:
+            raise MemoryPageUnavailable("memory_page_recall_diagnostics_unavailable")
+        if type(expected_preview_token) is not str or not expected_preview_token.strip():
+            raise MemoryPageUnavailable("memory_page_recall_prune_token_required")
+        from companion_v2.execution.models import TaskError
+        try:
+            return recall_index.prune_unavailable_for_context(
+                context, expected_preview_token=expected_preview_token.strip(),
+            )
+        except TaskError as error:
+            raise MemoryPageUnavailable(error.code) from error
+        except Exception as error:
+            raise MemoryPageUnavailable("memory_page_recall_prune_failed") from error
+
+    async def recall_index_diagnostics(
+        self,
+        *,
+        target_plugin_id: str = MEMORY_PLUGIN_ID,
+    ) -> dict[str, Any]:
+        """Read-only diagnostics exposing ``unavailable_source_docs`` without filesystem paths."""
+        if target_plugin_id != MEMORY_PLUGIN_ID:
+            raise MemoryPageUnavailable("memory_page_recall_diagnostics_unavailable")
+        return await asyncio.to_thread(self._recall_index_preview_sync)
+
+    async def preview_prune_unavailable_recall_docs(
+        self,
+        *,
+        target_plugin_id: str = MEMORY_PLUGIN_ID,
+    ) -> dict[str, Any]:
+        """Read-only preview of permanently sourceless recall projection docs eligible for cleanup."""
+        return await self.recall_index_diagnostics(target_plugin_id=target_plugin_id)
+
+    async def prune_unavailable_recall_docs(
+        self,
+        *,
+        target_plugin_id: str = MEMORY_PLUGIN_ID,
+        expected_preview_token: str = "",
+    ) -> dict[str, Any]:
+        """Confirm pruning of previewed permanently sourceless recall projection docs."""
+        if target_plugin_id != MEMORY_PLUGIN_ID:
+            raise MemoryPageUnavailable("memory_page_recall_diagnostics_unavailable")
+        return await asyncio.to_thread(self._recall_index_prune_sync, expected_preview_token)
+
 
 __all__ = [
     "MEMORY_PAGE_API_FAMILY",

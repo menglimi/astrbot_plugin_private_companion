@@ -152,7 +152,7 @@ def _decode_with_ffmpeg(movie, selected, directory):
     return tuple(frames), decoded_size or (movie.width, movie.height)
 
 
-def inspect_video(content, position, *, scratch=None):
+def inspect_video(content, position, *, scratch=None, max_selected_frames=None):
     if type(content) is not bytes or not 0 < len(content) <= MAX_VIDEO_BYTES:
         invalid("host_video_limit")
     movie = inspect_container(content)
@@ -160,7 +160,11 @@ def inspect_video(content, position, *, scratch=None):
         import cv2
     except (ImportError, OSError):
         cv2 = None
-    selected = selected_indices(movie.frame_count)
+    selected = (
+        selected_indices(movie.frame_count)
+        if max_selected_frames is None
+        else selected_indices(movie.frame_count, max_frames=max_selected_frames)
+    )
     frames, times, decoded_size = [], [], None
     # Only our bounded bytes get a generated local path. Network component
     # paths, covers and external MP4 data references never reach OpenCV.
@@ -418,8 +422,9 @@ def sample_fallback_video_frames(
     total_timeout_s: float = DEFAULT_FALLBACK_TOTAL_TIMEOUT_S,
     cancel_event: threading.Event | None = None,
     scratch=None,
+    max_selected_frames: int | None = None,
 ):
-    """Extract up to ``MAX_SELECTED_FRAMES`` keyframes via bounded ffmpeg ``-ss`` seek.
+    """Extract up to ``max_selected_frames`` (default ``MAX_SELECTED_FRAMES``) keyframes via bounded ffmpeg ``-ss`` seek.
 
     Used only as a fallback when native video understanding failed and the MP4
     exceeds the local full-frame OpenCV budget (e.g. 120s..180s, >3600 frames,
@@ -440,7 +445,11 @@ def sample_fallback_video_frames(
     binary = _ffmpeg_binary()
     if binary is None:
         invalid("host_video_decoder_unavailable")
-    selected = selected_indices(movie.frame_count)
+    selected = (
+        selected_indices(movie.frame_count)
+        if max_selected_frames is None
+        else selected_indices(movie.frame_count, max_frames=max_selected_frames)
+    )
     duration_s = max(0.0, movie.duration_ms / 1000.0)
     max_seek_s = max(0.0, duration_s - 0.1) if duration_s > 0.2 else 0.0
     frames = []

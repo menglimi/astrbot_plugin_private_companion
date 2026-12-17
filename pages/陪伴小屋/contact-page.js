@@ -2268,6 +2268,7 @@ window.CompanionContactPage = (() => {
         {master:srcToggle("weather_checkin_enabled", "定时天气问候", "要等定时点。", {master:true}),
           active:weatherCheckinOn, cols:1, fields:[
             srcText("weather_checkin_time", "问候时刻", "08:30", "本地时间，二十四小时制。", {compact:true}),
+            srcNumber("weather_event_window_minutes", "问候有效窗口", "分钟", 5, 240, "到达问候时刻后这段时间内可发出天气问候，默认 45 分钟。"),
           ]},
         {master:srcToggle("weather_change_enabled", "天气突变时联系", "变化幅度超过阈值时才开口。", {master:true}),
           active:weatherCheckinOn || weatherChangeOn || officialAlertOn, cols:1, fields:[
@@ -2308,6 +2309,7 @@ window.CompanionContactPage = (() => {
         {master:srcToggle("date_checkin_enabled", "生日与纪念日问候", "按本地问候时刻自动触发重要日期关心。", {master:true}),
           active:dateOn, cols:1, fields:[
             srcText("date_checkin_time", "问候时刻", "09:00", "", {compact:true}),
+            srcNumber("date_event_window_minutes", "问候有效窗口", "分钟", 5, 240, "到达问候时刻后这段时间内可发出节日或纪念日问候，默认 45 分钟。"),
             srcNumber("important_date_lookahead_days", "提前几天开始留意", "天", 0, 30, "0 表示只在当天问候；角色生日、对方资料日期和每日反思记下的重要互动纪念日会自动读取，无需再填日期清单；可在聊天中用「陪伴 日期列表」查看或删除。"),
           ]},
       ]},

@@ -47,7 +47,9 @@ class MemoryWebAPI:
                 (PREFIX + "/archive/restore", self.archive_restore, ["POST"], "Return archived facts to the working set"),
                 (PREFIX + "/export", self.memory_export, ["GET"], "Export this relationship's portable memory bundle"),
                 (PREFIX + "/import/preview", self.import_preview, ["POST"], "Validate a portable bundle and show what would land"),
-                (PREFIX + "/import", self.import_commit, ["POST"], "Import the previewed portable bundle")]
+                (PREFIX + "/import", self.import_commit, ["POST"], "Import the previewed portable bundle"),
+                (PREFIX + "/recall-index/preview", self.recall_index_preview, ["GET"], "Preview permanently sourceless recall projection documents"),
+                (PREFIX + "/recall-index/prune", self.recall_index_prune, ["POST"], "Prune previewed permanently sourceless recall projection documents")]
 
     def _snapshot(self, username=None, *, not_initialized_message="load the explicit V2 profile first"):
         controller = self.controller
@@ -438,6 +440,23 @@ class MemoryWebAPI:
         except (ValueError, UnicodeError, RecursionError):
             return outcome_response(Outcome.failed("memory_request_invalid", "invalid memory clear command"))
         return await self._run(arguments, mutation=True, method="clear")
+
+    async def recall_index_preview(self):
+        from .web_api import outcome_response
+        if request.query:
+            return outcome_response(Outcome.failed("memory_request_invalid", "recall cleanup target is supplied by the host"))
+        return await self._run({}, method="recall_index_preview")
+
+    async def recall_index_prune(self):
+        from .web_api import outcome_response
+        try:
+            raw = await request.body()
+            if len(raw) > 4096 or request.query:
+                raise ValueError()
+            arguments = self._bounded_body(raw, {"expected_preview_token", "operation_key"})
+        except (ValueError, UnicodeError, RecursionError):
+            return outcome_response(Outcome.failed("memory_request_invalid", "invalid recall index prune command"))
+        return await self._run(arguments, mutation=True, method="prune_recall_index")
 
     async def settings(self):
         from .web_api import outcome_response

@@ -357,6 +357,9 @@ def configuration_fields():
             # C2-5: how long after a meal checkin the role may follow up. The meal
             # slot width was a hard-coded 45 minutes before this.
             ("meal_care_followup_minutes", 45, 1, 240),
+            # PC #730: configurable date/weather greeting windows (previously hardcoded 45m).
+            ("date_event_window_minutes", 45, 5, 240),
+            ("weather_event_window_minutes", 45, 5, 240),
             ("balance_low_threshold", 10, 0, 1000000000),
             ("balance_critical_threshold", 3, 0, 1000000000),
             ("balance_low_percent_threshold", 15, 0, 100),

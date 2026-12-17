@@ -662,7 +662,7 @@ const CONTACT_FIELDS = {
     "balance_currency_label", "balance_include_amount_in_message",
     "balance_low_percent_threshold", "balance_low_threshold", "balance_message_cooldown_hours",
     "cache_sharing_history_turns", "cache_sharing_proactive",
-    "date_checkin_enabled", "date_checkin_time", "dedup_weather_window_minutes",
+    "date_checkin_enabled", "date_checkin_time", "date_event_window_minutes", "dedup_weather_window_minutes",
     "enable_llm_proactive_persona_judge", "external_event_self_link_enabled",
     "generation_history_limit", "generation_mode", "history_max_chars", "important_date_lookahead_days",
     "meal_care_followup_minutes", "meal_checkin_enabled", "meal_dinner_time",
@@ -681,7 +681,7 @@ const CONTACT_FIELDS = {
     "screen_glance_followup_enabled", "screen_glance_goodnight_delay_minutes",
     "screen_glance_goodnight_enabled", "voice_action_cooldown_minutes", "voice_action_enabled",
     "voice_action_max_chars", "weather_change_enabled", "weather_checkin_enabled",
-    "weather_checkin_time", "weather_sample_minutes", "web_exploration_enabled",
+    "weather_checkin_time", "weather_event_window_minutes", "weather_sample_minutes", "web_exploration_enabled",
     "web_exploration_interests", "web_exploration_min_interval_hours",
     "web_exploration_result_count", "writing_history_material_limit",
   ],
@@ -704,7 +704,7 @@ test('设置视图渲染出的字段清单与本页写出口完全一致', async
     assert.deepEqual(names.slice().sort(), expected.slice(),
       view + ' 的字段清单变了。加字段要连这份清单一起改；少字段说明有控件没接上。');
   }
-  assert.equal(seen.size, 160, '设置视图合起来必须是 160 个 data-field 绑定');
+  assert.equal(seen.size, 162, '设置视图合起来必须是 162 个 data-field 绑定');
   /* 强度档位共用一个字段，走 data-tier 而不是 data-field：
      只数 data-field 会把它整个漏掉。三个问候锚点同理（它们不是控件，是环上的热点）。 */
   h.element.dispatch('click', {target: {closest: sel => sel === '[data-view]' ? {dataset: {view: 'dial'}} : null}});

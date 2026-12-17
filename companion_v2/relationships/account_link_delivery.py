@@ -227,6 +227,32 @@ class PrivateAccountDelivery:
         journal = self._read(PREFIX + delivery_id)
         return TaskContext.restore(journal["target_context"]) if journal and journal.get("target_context") else None
 
+    def prefetch_actual_contexts(self, delivery_ids):
+        """Batch-load linked target contexts for multiple deliveries in one chunked metadata query."""
+        ids = tuple(dict.fromkeys(did for did in delivery_ids if isinstance(did, str) and did))
+        result = {did: None for did in ids}
+        if not ids:
+            return result
+        key_to_id = {PREFIX + did: did for did in ids}
+        keys = tuple(key_to_id.keys())
+        for start in range(0, len(keys), 400):
+            chunk = keys[start:start + 400]
+            marks = ",".join("?" for _ in chunk)
+            for row in self.runtime.read_all(
+                f"SELECT key, value FROM runtime_metadata WHERE key IN ({marks})",
+                chunk,
+            ):
+                did = key_to_id.get(row["key"])
+                if did is None:
+                    continue
+                try:
+                    journal = json.loads(row["value"])
+                except (TypeError, ValueError):
+                    continue
+                if isinstance(journal, dict) and journal.get("target_context"):
+                    result[did] = TaskContext.restore(journal["target_context"])
+        return result
+
     async def send(self, envelope, request, sender):
         if request.owner != GROUP or self._pinned_diagnostic(request):
             # Without explicit forwarding consent, administrator diagnostics stay

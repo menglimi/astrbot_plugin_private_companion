@@ -1,6 +1,7 @@
 """Generate real query vectors and incrementally fill authorized memory documents."""
 
 import asyncio
+from collections import Counter
 from contextlib import closing
 import json
 import logging
@@ -12,6 +13,43 @@ from .models import owner_key
 logger = logging.getLogger(__name__)
 
 
+_UNAVAILABLE_SOURCE_CODES = frozenset({
+    "memory_inactive",
+    "memory_forgotten",
+    "memory_expired",
+    "memory_unavailable",
+    "memory_source_unavailable",
+    "memory_view_unavailable",
+    "memory_evidence_forgotten",
+    "source_revoked",
+    "source_expired",
+    "source_not_found",
+    "conversation_context_reset",
+    "message_withdrawn",
+})
+
+
+def _source_available(query, context, row, counts, *, permanent=None):
+    """Verify live source readability and classify deterministic permanent source loss."""
+    try:
+        query.objects.read(context, row)
+        return True
+    except TaskError as error:
+        # A revoked window ends the entire pass, even on its last document.
+        query.access.check(context)
+        if error.code in {"memory_revision_conflict", "memory_view_conflict", "memory_evidence_changed"}:
+            reason = "changed"
+        elif error.code in _UNAVAILABLE_SOURCE_CODES:
+            reason = "unavailable"
+            if permanent is not None:
+                classifier = getattr(getattr(query, "recall_index", None), "classify_unavailable", None)
+                if callable(classifier) and classifier(context, row, error) is not None:
+                    permanent.append(row)
+        else:
+            reason = "deferred"
+        if counts is not None:
+            counts[reason] += 1
+        return False
 class MemorySemanticRecall:
     _PREPARE_CURSOR_LIMIT = 256
     _PREPARE_MAX_SKIP_PAGES = 4
@@ -109,27 +147,28 @@ class MemorySemanticRecall:
         model = self.gateway.port.binding(cfg["embedding_provider"], "embedding")
         batch_delay = self._backfill_batch_delay_seconds(cfg)
         after = ""
-        checked = skipped = 0
+        counts = Counter(checked=0)
         while True:
             snapshot, rows, eligible = await self._offload(
-                self._scan_batch, context, namespace, kind, model, after, cfg["batch_size"])
+                self._scan_batch, context, namespace, kind, model, after, cfg["batch_size"], counts)
             query.access.check(context)
-            checked += len(rows)
-            skipped += len(rows) - len(eligible)
+            counts["checked"] += len(rows)
             if eligible:
                 binding, vectors = await self.gateway.embed(owner_key(context),
                     [json.loads(r["document_json"])["text"][:8000] for r in eligible], cfg["embedding_provider"])
                 query.access.check(context)
                 if binding != model:
                     raise TaskError("embedding_provider_changed", "memory model changed while indexing")
-                await self._offload(self._write_batch, context, eligible, vectors, model)
+                await self._offload(self._write_batch, context, eligible, vectors, model, counts)
             if rows:
                 after = rows[-1]["id"]
             elif snapshot["ready"]:
-                if skipped:
-                    logger.debug("记忆向量补齐 kind=%s checked=%d source_validation_skipped=%d",
-                                 kind, checked, skipped)
-                break
+                if counts.get("pruned"):
+                    logger.info("记忆召回索引回收永久失源投影 kind=%s pruned=%d checked=%d unavailable=%d",
+                                kind, counts["pruned"], counts["checked"], counts.get("unavailable", 0))
+                if counts["checked"]:
+                    logger.debug("记忆向量补齐 kind=%s counts=%s", kind, dict(counts))
+                return dict(counts)
             else:
                 after = ""
             # Always yield between backfill batches; optional pacing avoids saturating local CPU.
@@ -138,12 +177,12 @@ class MemorySemanticRecall:
     async def _offload(self, operation, *args):
         cancelled = threading.Event()
         try:
-            return await asyncio.to_thread(operation, *args, cancelled)
+            return await asyncio.to_thread(operation, *args, cancelled=cancelled)
         except asyncio.CancelledError:
             cancelled.set()
             raise
 
-    def _scan_batch(self, context, namespace, kind, model, after, batch_size, cancelled):
+    def _scan_batch(self, context, namespace, kind, model, after, batch_size, counts=None, *, cancelled):
         query = self.memory.query
         if cancelled.is_set():
             return None, (), ()
@@ -159,32 +198,44 @@ class MemorySemanticRecall:
                 WHERE d.owner=? AND d.id>? AND v.id IS NULL ORDER BY d.id LIMIT ?""",
                 (model, snapshot["partition"], after, batch_size)).fetchall()
         eligible = []
+        permanent = []
         for row in rows:
             if cancelled.is_set():
                 break
             query.access.check(context)
-            try:
-                query.objects.read(context, row)
+            if _source_available(query, context, row, counts, permanent=permanent):
                 eligible.append(row)
-            except TaskError:
-                continue
+        if permanent and not cancelled.is_set():
+            query.access.check(context)
+            pruner = getattr(query.recall_index, "prune_unavailable", None)
+            if callable(pruner):
+                pruned = pruner(snapshot["partition"], permanent)
+                if counts is not None and pruned:
+                    counts["pruned"] += pruned
         return snapshot, rows, eligible
 
-    def _write_batch(self, context, rows, vectors, model, cancelled):
+    def _write_batch(self, context, rows, vectors, model, counts=None, *, cancelled):
+        if len(vectors) != len(rows):
+            raise TaskError("embedding_count_mismatch", "the embedding batch did not match the requested documents")
         query = self.memory.query
         query.access.check(context)
         for row, vector in zip(rows, vectors):
             if cancelled.is_set():
                 return
             query.access.check(context)
+            if not _source_available(query, context, row, counts):
+                continue
+            if cancelled.is_set():
+                return
             try:
-                query.objects.read(context, row)
-                if cancelled.is_set():
-                    return
                 query.index.put_vector(row["owner"], row["id"], model=model, values=vector,
                                        expected_hash=row["hash"])
-            except (TaskError, ValueError):
-                continue
+            except ValueError:
+                if counts is not None:
+                    counts["changed"] += 1
+            else:
+                if counts is not None:
+                    counts["written"] += 1
 
     def remember_cursor(self, context, result, prepared):
         cursor = result.get("next_cursor")

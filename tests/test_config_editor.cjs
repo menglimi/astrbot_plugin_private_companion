@@ -498,8 +498,10 @@ test('the settings search catalogue exposes field metadata without reading confi
   const {window} = harness(['proactive.contact', 'knowledge']);
   const entries = plain(window.CompanionConfigEditors.searchEntries());
   const contact = entries.filter(item => item.group === 'proactive.contact');
-  assert.equal(contact.length, 214);
-  assert.equal(new Set(contact.map(item => item.field)).size, 214);
+  assert.equal(contact.length, 216);
+  assert.equal(new Set(contact.map(item => item.field)).size, 216);
+  assert.ok(contact.some(item => item.field === 'date_event_window_minutes'));
+  assert.ok(contact.some(item => item.field === 'weather_event_window_minutes'));
   assert.ok(contact.some(item => item.field === 'generation_mode'
     && item.sectionTitle === '生成上下文'));
   assert.ok(contact.some(item => item.field === 'planning_history_material_limit'
