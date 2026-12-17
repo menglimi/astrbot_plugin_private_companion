@@ -25,7 +25,8 @@ from .prompts import (CONTACT_SELF_CHECK_INSTRUCTION, CROSS_TIMEZONE_INSTRUCTION
                       FOLLOW_USER_TIMEZONE_INSTRUCTION, GENERATED_IMAGE_INSTRUCTION, GREETING_INSTRUCTION,
                       INSOMNIA_GREETING_INSTRUCTION,
                       ORIGIN_INSTRUCTIONS, PURPOSE_INSTRUCTIONS, SKIP_REASONS,
-                      SOURCE_ORIGINS, TOPIC_CONTINUITY_INSTRUCTION, extract_proactive_self_check,
+                      SOURCE_ORIGINS, TOPIC_CONTINUITY_INSTRUCTION, coerce_contact_decision_data,
+                      extract_proactive_self_check,
                       normalize_contact_decision_data, parse_contact_json_object, resolve_purpose_guidance,
                       split_proactive_role_instruction)
 
@@ -246,19 +247,35 @@ def write_request_for(base, job, records, preferences, *, reactions_available, v
     ) if part)
     return replace(base, context=SealedForegroundContext(materials, (), ()),
                    instruction=PROACTIVE_SHARED_SYSTEM_INSTRUCTION, user_instruction=variable_instruction,
-                   output_format="proactive_contact")
+                   output_format="proactive_contact", response_format="json_object")
 
 
-def write_output(text, confidence):
+def write_output(text, confidence, *, tolerate_minor=False):
     raw_data = parse_contact_json_object(text, required_keys=("text",))
-    allowed = {"text", "reaction_intent", "image_prompt", "voice_intent", "voice_text", "poke_intent",
-               "visual_worthy", "visual_scene_worthy", "image_subject_mode", "voice_worthy",
-               "coverage", "coverage_quote", "self_check"}
-    if type(raw_data) is not dict or set(raw_data) - allowed:
+    if type(raw_data) is not dict:
         raise ValueError("contact writing requires a body without a send decision")
-    data = normalize_contact_decision_data(raw_data, required_keys=("text",))
-    if "self_check" in data and extract_proactive_self_check(data) is None:
-        raise ValueError("contact writing requires a body without a send decision")
+    if tolerate_minor:
+        raw_decision = raw_data.get("decision")
+        if type(raw_decision) is str and raw_decision.strip().lower() == "skip":
+            raw_reason = raw_data.get("skip_reason")
+            reason_val = raw_reason.strip().lower() if type(raw_reason) is str else ""
+            skip_doc = {
+                "decision": "skip",
+                "text": "",
+                "decision_confidence": confidence,
+                "skip_reason": reason_val if reason_val in SKIP_REASONS else "other",
+            }
+            return skip_doc
+        data = coerce_contact_decision_data(raw_data, staged_write=True)
+    else:
+        allowed = {"text", "reaction_intent", "image_prompt", "voice_intent", "voice_text", "poke_intent",
+                   "visual_worthy", "visual_scene_worthy", "image_subject_mode", "voice_worthy",
+                   "coverage", "coverage_quote", "self_check"}
+        if set(raw_data) - allowed:
+            raise ValueError("contact writing requires a body without a send decision")
+        data = normalize_contact_decision_data(raw_data, required_keys=("text",))
+        if "self_check" in data and extract_proactive_self_check(data) is None:
+            raise ValueError("contact writing requires a body without a send decision")
     if type(data.get("text")) is not str or not data["text"].strip():
         raise ValueError("contact writing requires a body without a send decision")
     return {"decision": "send", "decision_confidence": confidence, **data}

@@ -54,42 +54,50 @@ class SelfReviewOutputTests(unittest.TestCase):
         output = self.parse({"summary": "没有值得记录的", "guidance": []})
         self.assertEqual(output.guidance, ())
 
-    def test_rejects_unknown_evidence_handle(self):
-        with self.assertRaises(ValueError) as caught:
-            self.parse(self.guidance(evidence_handles=[handle("nope")]))
-        self.assertEqual(str(caught.exception), "invalid_evidence")
+    def test_drops_unknown_evidence_handle_without_failing_package(self):
+        output = self.parse(self.guidance(evidence_handles=[handle("nope")]))
+        self.assertEqual(output.summary, "本轮复盘")
+        self.assertEqual(output.guidance, ())
 
-    def test_rejects_duplicate_evidence_handles(self):
-        with self.assertRaises(ValueError):
-            self.parse(self.guidance(evidence_handles=[handle("a"), handle("a")]))
+    def test_deduplicates_duplicate_evidence_handles(self):
+        output = self.parse(self.guidance(evidence_handles=[handle("a"), handle("a")]))
+        self.assertEqual(len(output.guidance), 1)
+        self.assertEqual(output.guidance[0].evidence_handles, (handle("a"),))
 
-    def test_rejects_missing_evidence(self):
-        with self.assertRaises(ValueError):
-            self.parse(self.guidance(evidence_handles=[]))
+    def test_drops_missing_evidence_on_actionable_kind_but_allows_no_change(self):
+        dropped = self.parse(self.guidance(evidence_handles=[]))
+        self.assertEqual(dropped.guidance, ())
+        no_change = self.parse(self.guidance(kind="no_change", evidence_handles=[]))
+        self.assertEqual(len(no_change.guidance), 1)
+        self.assertEqual(no_change.guidance[0].kind, "no_change")
+        self.assertEqual(no_change.guidance[0].evidence_handles, ())
 
-    def test_rejects_unknown_kind(self):
-        with self.assertRaises(ValueError):
-            self.parse(self.guidance(kind="be_nicer"))
+    def test_drops_unknown_kind_without_failing_package(self):
+        output = self.parse(self.guidance(kind="be_nicer"))
+        self.assertEqual(output.guidance, ())
 
-    def test_rejects_out_of_range_confidence(self):
+    def test_drops_out_of_range_confidence_without_failing_package(self):
         for value in (-0.1, 1.1):
-            with self.assertRaises(ValueError):
-                self.parse(self.guidance(confidence=value))
+            output = self.parse(self.guidance(confidence=value))
+            self.assertEqual(output.guidance, ())
 
-    def test_rejects_already_expired_guidance(self):
-        with self.assertRaises(ValueError) as caught:
-            self.parse(self.guidance(expires_at=(NOW - timedelta(seconds=1)).isoformat()))
-        self.assertEqual(str(caught.exception), "invalid_expiry")
+    def test_extends_already_expired_guidance_gently(self):
+        output = self.parse(self.guidance(expires_at=(NOW - timedelta(seconds=1)).isoformat()))
+        self.assertEqual(len(output.guidance), 1)
+        self.assertGreater(output.guidance[0].expires_at, NOW)
 
-    def test_rejects_naive_expiry(self):
-        with self.assertRaises(ValueError):
-            self.parse(self.guidance(expires_at=(NOW + timedelta(hours=1)).replace(tzinfo=None).isoformat()))
+    def test_fills_missing_timezone_on_naive_expiry(self):
+        output = self.parse(self.guidance(expires_at=(NOW + timedelta(hours=1)).replace(tzinfo=None).isoformat()))
+        self.assertEqual(len(output.guidance), 1)
+        self.assertIsNotNone(output.guidance[0].expires_at.tzinfo)
+        self.assertEqual(output.guidance[0].expires_at, NOW + timedelta(hours=1))
 
-    def test_rejects_extra_fields(self):
-        payload = self.guidance()
+    def test_ignores_extra_fields(self):
+        payload = self.guidance(extra_item_key="ignored")
         payload["note"] = "hidden"
-        with self.assertRaises(ValueError):
-            self.parse(payload)
+        output = self.parse(payload)
+        self.assertEqual(output.summary, "本轮复盘")
+        self.assertEqual(len(output.guidance), 1)
 
     def test_rejects_invalid_json(self):
         with self.assertRaises(ValueError) as caught:

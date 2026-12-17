@@ -200,15 +200,16 @@ class ExpressionFeedbackPiggybackTests(unittest.TestCase):
         }, allowed_evidence=allowed, now=NOW, allowed_signal_ids={self.signal_id})
         self.assertEqual(len(with_fb.rule_feedback), 1)
         self.assertEqual(with_fb.rule_feedback[0].signal_id, self.signal_id)
-        # Invalid evidence handle is rejected.
-        with self.assertRaises(ValueError):
-            self_review.parse_output({
-                "summary": "复盘",
-                "guidance": [],
-                "rule_feedback": [
-                    {"signal_id": self.signal_id, "verdict": "negative", "evidence_handle": "reply:missing"},
-                ],
-            }, allowed_evidence=allowed, now=NOW, allowed_signal_ids={self.signal_id})
+        # Invalid evidence handle is dropped individually instead of rejecting the whole review.
+        dropped_fb = self_review.parse_output({
+            "summary": "复盘",
+            "guidance": [],
+            "rule_feedback": [
+                {"signal_id": self.signal_id, "verdict": "negative", "evidence_handle": "reply:missing"},
+            ],
+        }, allowed_evidence=allowed, now=NOW, allowed_signal_ids={self.signal_id})
+        self.assertEqual(dropped_fb.summary, "复盘")
+        self.assertEqual(dropped_fb.rule_feedback, ())
 
 
 class SelfReviewPiggybackEndToEndTests(HostFixture, unittest.IsolatedAsyncioTestCase):

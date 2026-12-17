@@ -52,7 +52,7 @@ from logging import getLogger
 import threading
 from time import perf_counter
 
-from companion_v2.execution.models import encode_prompt
+from companion_v2.execution.models import encode_prompt, encode_prompt_ordered
 from companion_v2.conversation.foreground import (BackgroundPromptTrigger, PromptMaterial, PromptRequest,
     SealedForegroundContext)
 from companion_v2.conversation.scope_family import scope_family_keys
@@ -1505,16 +1505,21 @@ class ExpressionStyleService:
         """
         context = job["context"]
         resolved_index = job.get("existing_pattern_index") if pattern_index is _UNSET else pattern_index
-        material = {"sample_window": job["sample_document"], "source_channel": context.scope.kind.value,
-                    "samples": job["catalogue"],
-                    "existing_rules": rules, "output_schema": learning.schema(limit)}
-        if resolved_index:
-            material["existing_pattern_index"] = resolved_index
+        # Static/slowly-changing prefix first; per-batch volatile samples at tail.
+        material = {
+            "source_channel": context.scope.kind.value,
+            "output_schema": learning.schema(limit),
+            "existing_rules": rules,
+            **({"existing_pattern_index": resolved_index} if resolved_index else {}),
+            "sample_window": job["sample_document"],
+            "samples": job["catalogue"],
+        }
         request = PromptRequest(BackgroundPromptTrigger(job["request_key"], context.actor.principal,
             context.scope, job["at"]), job["instruction"], SealedForegroundContext(
-                (PromptMaterial(OWNER, "role_expression_samples", encode_prompt(material)),), (), ()),
+                (PromptMaterial(OWNER, "role_expression_samples", encode_prompt_ordered(material)),), (), ()),
             learning_instruction(job["policy"].learning_mode, limit),
-            context.role_binding, output_format="role_expression_learning")
+            context.role_binding, output_format="role_expression_learning",
+            response_format="json_object")
         from companion_v2.role_work.background_prefix import PrefixChannel, apply_background_zone_prefix
         return apply_background_zone_prefix(
             request,

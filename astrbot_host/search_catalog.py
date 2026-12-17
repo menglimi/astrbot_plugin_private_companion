@@ -219,8 +219,9 @@ PLUGIN_CONFIG_ALIASES: dict[str, tuple[str, ...]] = {
         "thinking_output_cap", "background_thinking_max_output_tokens", "max_output_tokens",
     ),
     "model.background_streaming_policy": (
-        "后台流式", "后台任务流式", "关闭流式", "后台流式传输", "后台任务流式传输策略",
+        "后台流式", "后台任务流式", "关闭流式", "后台非流式", "后台流式传输", "后台任务流式传输策略",
         "streaming_policy", "background_streaming_policy", "流式保活", "非流式",
+        "后台缓存", "KV缓存", "结构化非流式",
     ),
     "runtime.group_talk_value": (
         "群聊自然活跃度", "看群活跃度", "群聊话痨度", "自然看群", "talk_value",

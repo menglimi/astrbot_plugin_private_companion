@@ -19,9 +19,14 @@ from companion_v2.model_gateway.cache_diagnostics import signature_for_payload
 from companion_v2.model_gateway.failures import ModelFailure
 from companion_v2.model_gateway.models import Amount, CapturedModelOutput, LocalProvider, ProviderResponse
 from companion_v2.model_gateway.pricing import UsageTariff
-from companion_v2.model_gateway.response_diagnostics import ResponseDiagnostics, ResponseTextSummary
+from companion_v2.model_gateway.response_diagnostics import (
+    ResponseDiagnostics, ResponseTextSummary, classify_wire_shape,
+)
 
-from .model_wire import build_wire, decode_response, decode_text_response, estimate_wire_tokens
+from .model_wire import (
+    build_wire, decode_response, decode_text_response, estimate_wire_tokens,
+    salvage_clean_plain_text,
+)
 from .native import check_version, native_id
 from .memory_output import capture, explicit_refusal, response_format, responses_text_format
 from .streaming import NativeStreamAccumulator, StreamTranscript
@@ -429,13 +434,47 @@ def host_capabilities(provider_config):
         ("tool_use", "tools"), ("image", "image"), ("audio", "audio")) if modality in declared)
 
 
-def _wire_parse_state(response, wire, draft, calls):
+def _wire_parse_state(response, wire, draft, calls, *, salvaged_plain_text: bool = False):
     if calls:
         return "tools"
+    if salvaged_plain_text:
+        return "salvaged"
     if (wire.output_format in ("proactive_contact", "calendar_planning", "role_state")
             and draft is not None and draft.text != response.completion_text):
         return "salvaged"
     return "validated"
+
+
+def _decode_with_controlled_fallback(response, wire, envelope, diagnostics, *, verified_refusal: bool):
+    """Decode wire response, allowing controlled clean plain-text fallback strictly on post-retry rounds."""
+    try:
+        draft, calls = decode_response(response, wire)
+        return draft, calls, False
+    except ValueError:
+        mode = getattr(envelope, "plain_text_fallback_mode", "") or ""
+        if (
+            not mode
+            or verified_refusal
+            or diagnostics.finish_reason != "stop"
+            or envelope.tools
+            or getattr(response, "tools_call_ids", None)
+            or getattr(response, "tools_call_name", None)
+            or getattr(response, "tools_call_args", None)
+        ):
+            raise
+        raw_text = getattr(response, "completion_text", None)
+        salvaged = salvage_clean_plain_text(
+            raw_text,
+            mode=mode,
+            refusal_terms=getattr(envelope, "refusal_terms", ()) or (),
+        )
+        if salvaged is None:
+            raise
+        logger.warning(
+            "[CompanionV2] 后台重试后仍返回纯正文，启用受控纯正文兜底 output_format=%s mode=%s raw_chars=%d",
+            wire.output_format, mode, len(raw_text) if isinstance(raw_text, str) else 0,
+        )
+        return salvaged, (), True
 
 
 class AstrBotTextProvider:
@@ -1216,10 +1255,12 @@ class AstrBotTextProvider:
                         captured_output=CapturedModelOutput("", "refusal"), usage=usage,
                         receipt_ref=receipt, diagnostics=replace(diagnostics, parse_state="refusal"),
                         response_format_downgraded=response_format_downgraded)
-                draft, calls = decode_response(response, wire)
+                draft, calls, salvaged_plain = _decode_with_controlled_fallback(
+                    response, wire, envelope, diagnostics, verified_refusal=verified_refusal,
+                )
                 return ProviderResponse("generated", draft=draft, tool_calls=calls, usage=usage,
                     receipt_ref=receipt, diagnostics=replace(diagnostics,
-                        parse_state=_wire_parse_state(response, wire, draft, calls),
+                        parse_state=_wire_parse_state(response, wire, draft, calls, salvaged_plain_text=salvaged_plain),
                         visible=ResponseTextSummary.from_text(draft.text) if draft is not None else None),
                     response_format_downgraded=response_format_downgraded)
             if self.kind in ("openai", "openai_responses"):
@@ -1270,8 +1311,10 @@ class AstrBotTextProvider:
                     return completion
                 try:
                     parsed = await self.provider_type._parse_openai_completion(native, completion, offered)
+                    parsed_text = getattr(parsed, "completion_text", None)
                     diagnostics = replace(diagnostics, parse_state="native_parsed",
-                        parsed=ResponseTextSummary.from_text(getattr(parsed, "completion_text", None)))
+                        parsed=ResponseTextSummary.from_text(parsed_text),
+                        wire_shape=classify_wire_shape(parsed_text) or diagnostics.wire_shape)
                     logger.debug("[CompanionV2][开发者追踪] 原生解析结果 provider=%s completion_text=%r diagnostics=%s",
                                  self.provider_id, getattr(parsed, "completion_text", None), diagnostics.to_record())
                     return parsed
@@ -1643,12 +1686,17 @@ class AstrBotTextProvider:
                             parse_state=_wire_parse_state(response, wire, draft, calls),
                             visible=ResponseTextSummary.from_text(draft.text) if draft is not None else None),
                         response_format_downgraded=response_format_downgraded)
-            draft, calls = decode_response(response, wire)
+            draft, calls, salvaged_plain = _decode_with_controlled_fallback(
+                response, wire, envelope, diagnostics, verified_refusal=verified_refusal,
+            )
             logger.debug("[CompanionV2][开发者追踪] 模型正文处理 provider=%s stage=decoded body=%r claims=%r tool_calls=%r",
                          self.provider_id, draft.text if draft is not None else None,
                          draft.claims if draft is not None else None, calls)
             return ProviderResponse("generated", draft=draft, tool_calls=calls, usage=usage, receipt_ref=receipt,
-                 diagnostics=replace(diagnostics, parse_state=_wire_parse_state(response, wire, draft, calls),
+                 diagnostics=replace(diagnostics,
+                                    parse_state=_wire_parse_state(
+                                        response, wire, draft, calls, salvaged_plain_text=salvaged_plain
+                                    ),
                                     visible=ResponseTextSummary.from_text(draft.text) if draft is not None else None),
                  response_format_downgraded=response_format_downgraded)
         except Exception as error:
@@ -1722,11 +1770,12 @@ class AstrBotTextProvider:
             logger.warning(
                 "[CompanionV2] 模型适配器结果未知 provider=%s phase=%s failure=%s "
                 "error_type=%s task_error_code=%s status_code=%s completion_present=%s "
-                "finish_reason=%s parse_state=%s raw_chars=%s parsed_chars=%s",
+                "finish_reason=%s parse_state=%s wire_shape=%s raw_chars=%s parsed_chars=%s",
                 self.provider_id, final_failure.document()["phase"], final_failure.value,
                 type(error).__name__, task_error_code or "unavailable", status_label,
                 diagnostics.completion_present,
                 diagnostics.finish_reason, diagnostics.parse_state,
+                diagnostics.wire_shape or "unavailable",
                 diagnostics.raw.chars if diagnostics.raw is not None else "unavailable",
                 diagnostics.parsed.chars if diagnostics.parsed is not None else "unavailable")
             return ProviderResponse("unknown", usage=self._usage(raw), receipt_ref=self._receipt(raw, receipt),

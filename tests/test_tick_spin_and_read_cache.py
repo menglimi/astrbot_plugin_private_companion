@@ -356,7 +356,8 @@ class RevisionReadCacheTests(StateFixture, unittest.IsolatedAsyncioTestCase):
         self.assertFalse(has_open_turn(runtime, context.key, scope_kind="private"))
         self.assertFalse(foreground_busy(runtime, context))
 
-        # 7. Recent proactive attempt cache invalidates immediately on execution_tasks insert.
+        # 7. Recent proactive cooldown cache ignores failed/undelivered tasks and
+        # invalidates immediately upon confirmed delivery or cleanly skipped drafts.
         with runtime.transaction() as conn:
             ts_created = stamp(NOW - timedelta(minutes=5))
             ts_now = stamp(NOW)
@@ -365,8 +366,37 @@ class RevisionReadCacheTests(StateFixture, unittest.IsolatedAsyncioTestCase):
                        task_id, origin_key, kind, lane, dedupe_key, request_hash, revision,
                        state, generation, attempt_no, attempt_id, next_run_at, deadline_at,
                        created_at, updated_at, record_json
-                   ) VALUES (?, ?, ?, 'background', ?, 'req-hash', 1, 'succeeded', 1, 1, NULL, ?, ?, ?, ?, '{}')""",
-                ("contact-task-1", context.key, CONTACT_KIND, "dedupe-1", ts_created, ts_now, ts_created, ts_now),
+                   ) VALUES (?, ?, ?, 'background', ?, 'req-hash', 1, 'failed', 1, 1, NULL, ?, ?, ?, ?, '{}')""",
+                ("contact-task-failed", context.key, CONTACT_KIND, "dedupe-failed", ts_created, ts_now, ts_created, ts_now),
+            )
+        # Failed proactive task must NEVER occupy cooldown!
+        self.assertFalse(app.contact_schedule._recent_attempt_blocking(context, NOW, timedelta(minutes=30)))
+        self.assertFalse(app.contact_schedule._recent_attempt_blocking(context, NOW, timedelta(minutes=30), include_skips=True))
+
+        with runtime.transaction() as conn:
+            ts_delivered = stamp(NOW - timedelta(minutes=5))
+            conn.execute(
+                """INSERT INTO operations(
+                       operation_id, owner, installation_id, platform, scope_kind, native_scope_id,
+                       lineage_id, operation_revision, idempotency_key, parameter_hash,
+                       state, commit_state, created_at, updated_at
+                   ) VALUES (?, 'proactive', ?, ?, ?, ?, 'lin-1', 1, 'idem-1', 'param-1', 'completed', 'committed', ?, ?)""",
+                ("op-delivered-1", context.scope.installation_id, context.scope.platform,
+                 context.scope.kind.value, context.scope.native_scope_id, ts_delivered, ts_delivered),
+            )
+            conn.execute(
+                """INSERT INTO proactive_contacts(
+                       contact_id, task_id, origin_key, record_json, body, payload_hash, operation_id, created_at
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                ("contact-delivered-1", "contact-task-1", context.key,
+                 '{"decision":"send","administrator_test":false}', "早呀", "hash-1", "op-delivered-1", ts_delivered),
+            )
+            conn.execute(
+                """INSERT INTO background_deliveries(
+                       delivery_id, owner, origin_key, request_json, payload_hash, sender_json,
+                       task_id, state, delivered_at
+                   ) VALUES (?, 'proactive.contact', ?, ?, 'hash-1', '{}', 'deliv-task-1', 'delivered', ?)""",
+                ("deliv-1", context.key, '{"source_ref":"contact-delivered-1"}', ts_delivered),
             )
         self.assertTrue(app.contact_schedule._recent_attempt_blocking(context, NOW, timedelta(minutes=30)))
         self.assertTrue(app.contact_schedule._recent_attempt_blocking(context, NOW, timedelta(minutes=30), include_skips=True))

@@ -1,7 +1,7 @@
 """Snapshot raw completion metadata before the native parser can modify it."""
 
 from companion_v2.model_gateway.response_diagnostics import (
-    FINISH_REASONS, ResponseDiagnostics, ResponseTextSummary,
+    FINISH_REASONS, ResponseDiagnostics, ResponseTextSummary, classify_wire_shape,
 )
 
 
@@ -96,4 +96,5 @@ def observe_completion(completion):
         text = getattr(message, "content", None)
     return ResponseDiagnostics(completion_present=completion is not None,
         finish_reason=reason, parse_state="raw_observed" if completion is not None else "not_received",
-        raw=ResponseTextSummary.from_text(text))
+        raw=ResponseTextSummary.from_text(text),
+        wire_shape=classify_wire_shape(text) if completion is not None else None)

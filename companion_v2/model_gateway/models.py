@@ -436,6 +436,7 @@ class ModelEnvelope:
     keepalive_streaming: bool | None = field(default=None, compare=False, repr=False, metadata={"encode": False})
     reasoning_policy: str = field(default="inherit", compare=False, repr=False, metadata={"encode": False})
     thinking_output_cap: int | None = field(default=None, compare=False, repr=False, metadata={"encode": False})
+    plain_text_fallback_mode: str = field(default="", compare=False, repr=False, metadata={"encode": False})
 
 
 @dataclass(frozen=True)

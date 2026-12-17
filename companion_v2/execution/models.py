@@ -76,6 +76,28 @@ def encode_prompt(value: object) -> str:
     return _dump(value, ensure_ascii=False)
 
 
+def encode_prompt_ordered(value: object) -> str:
+    """Prompt material preserving top-level key order while canonicalizing nested values.
+
+    Structured background prompt documents place static/daily-stable fields at
+    the top and volatile per-round fields at the tail to maximize KV-cache
+    prefix hits. Each nested value is still serialized with ``sort_keys=True``
+    so unchanged static sections stay byte-identical across rounds.
+    """
+    if not isinstance(value, dict):
+        return encode_prompt(value)
+    parts = []
+    for key, item in value.items():
+        if not isinstance(key, str):
+            raise TypeError("ordered prompt mapping requires string keys")
+        parts.append(
+            json.dumps(key, ensure_ascii=False, allow_nan=False)
+            + ":"
+            + _dump(item, ensure_ascii=False)
+        )
+    return "{" + ",".join(parts) + "}"
+
+
 def digest(value: object) -> str:
     return hashlib.sha256(encode(value).encode("utf-8")).hexdigest()
 
