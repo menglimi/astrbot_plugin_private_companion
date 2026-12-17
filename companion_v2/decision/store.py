@@ -73,6 +73,10 @@ DEFAULTS = {
     # Single-pass multi-head turn intent router when Laya is enabled
     # (ON by default; exposed cleanly in Laya Control Center & settings API).
     "turn_intent_bundle_enabled": True,
+    # Three-lane concurrency & circuit-breaker isolation so background/cross-plugin
+    # timeouts never trip or queue-block foreground real-time chat.
+    "lane_isolation_enabled": True,
+    "foreground_max_concurrency": 8,
     "decision_fields": DEFAULT_DECISION_FIELDS,
 }
 ALLOWED_CHANGES = frozenset(DEFAULTS)
@@ -363,6 +367,11 @@ class LayaSettingsStore:
             raise LayaSettingsError("laya_config_invalid", "followup_confidence_threshold 超出范围")
         if type(values.get("turn_intent_bundle_enabled", False)) is not bool:
             raise LayaSettingsError("laya_config_invalid", "turn_intent_bundle_enabled 必须是布尔值")
+        if type(values.get("lane_isolation_enabled", True)) is not bool:
+            raise LayaSettingsError("laya_config_invalid", "lane_isolation_enabled 必须是布尔值")
+        fg_conc = values.get("foreground_max_concurrency", 8)
+        if type(fg_conc) is not int or isinstance(fg_conc, bool) or not 1 <= fg_conc <= 32:
+            raise LayaSettingsError("laya_config_invalid", "foreground_max_concurrency 超出范围")
         fields = values["decision_fields"]
         if type(fields) is not dict or set(fields) != set(DEFAULT_DECISION_FIELDS) or any(
                 type(value) is not bool for value in fields.values()):
@@ -394,6 +403,8 @@ class LayaSettingsStore:
             "timeout_seconds": values["timeout_seconds"],
             "followup_confidence_threshold": values["followup_confidence_threshold"],
             "turn_intent_bundle_enabled": values["turn_intent_bundle_enabled"],
+            "lane_isolation_enabled": values["lane_isolation_enabled"],
+            "foreground_max_concurrency": values["foreground_max_concurrency"],
             "decision_fields": dict(values["decision_fields"]),
             "package_installed": installed,
             "package_version": version,

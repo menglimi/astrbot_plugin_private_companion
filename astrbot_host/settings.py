@@ -199,6 +199,79 @@ def parse_runtime_compaction_settings(
     )
 
 
+@dataclass(frozen=True)
+class QQEmojiReactSettings:
+    """Validated QQ emoji reaction tool settings aligned with QQ native limits (0 = unlimited)."""
+
+    max_per_turn: int = 0
+    max_per_message: int = 0
+    max_messages_per_turn: int = 0
+    group_rate_limit_per_min: int = 40
+    pacing_min_ms: int = 220
+    pacing_max_ms: int = 450
+    allow_private: bool = False
+
+
+def parse_qq_emoji_react_settings(
+    config: object,
+    *,
+    strict: bool = False,
+) -> QQEmojiReactSettings:
+    """Parse ``qq_emoji_react`` host settings supporting QQ native ~20-emoji burst ceilings."""
+    if isinstance(config, QQEmojiReactSettings):
+        return config
+    from .qq_emoji_react import (
+        DEFAULT_ALLOW_PRIVATE,
+        DEFAULT_GROUP_RATE_LIMIT_PER_MIN,
+        DEFAULT_MAX_MESSAGES_PER_TURN,
+        DEFAULT_MAX_PER_MESSAGE,
+        DEFAULT_MAX_PER_TURN,
+        DEFAULT_PACING_MAX_MS,
+        DEFAULT_PACING_MIN_MS,
+        MAX_GROUP_RATE_LIMIT_PER_MIN,
+        MAX_MAX_MESSAGES_PER_TURN,
+        MAX_MAX_PER_MESSAGE,
+        MAX_MAX_PER_TURN,
+        MAX_PACING_MS,
+        MIN_GROUP_RATE_LIMIT_PER_MIN,
+        MIN_MAX_MESSAGES_PER_TURN,
+        MIN_MAX_PER_MESSAGE,
+        MIN_MAX_PER_TURN,
+        MIN_PACING_MS,
+        read_settings as read_qq_emoji_react_settings,
+    )
+
+    if strict:
+        if not hasattr(config, "get"):
+            return QQEmojiReactSettings()
+        raw = config.get("qq_emoji_react", {})
+        if not isinstance(raw, dict):
+            raise HostControlError("staging_settings_invalid", "staging settings contain an invalid section: qq_emoji_react")
+        p_min = _integer(raw.get("pacing_min_ms", DEFAULT_PACING_MIN_MS), minimum=MIN_PACING_MS, maximum=MAX_PACING_MS)
+        p_max = _integer(raw.get("pacing_max_ms", DEFAULT_PACING_MAX_MS), minimum=MIN_PACING_MS, maximum=MAX_PACING_MS)
+        if p_min > p_max:
+            raise HostControlError("staging_settings_invalid", "qq_emoji_react pacing_min_ms must not exceed pacing_max_ms")
+        return QQEmojiReactSettings(
+            max_per_turn=_integer(raw.get("max_per_turn", DEFAULT_MAX_PER_TURN), minimum=MIN_MAX_PER_TURN, maximum=MAX_MAX_PER_TURN),
+            max_per_message=_integer(raw.get("max_per_message", DEFAULT_MAX_PER_MESSAGE), minimum=MIN_MAX_PER_MESSAGE, maximum=MAX_MAX_PER_MESSAGE),
+            max_messages_per_turn=_integer(
+                raw.get("max_messages_per_turn", DEFAULT_MAX_MESSAGES_PER_TURN),
+                minimum=MIN_MAX_MESSAGES_PER_TURN,
+                maximum=MAX_MAX_MESSAGES_PER_TURN,
+            ),
+            group_rate_limit_per_min=_integer(
+                raw.get("group_rate_limit_per_min", DEFAULT_GROUP_RATE_LIMIT_PER_MIN),
+                minimum=MIN_GROUP_RATE_LIMIT_PER_MIN,
+                maximum=MAX_GROUP_RATE_LIMIT_PER_MIN,
+            ),
+            pacing_min_ms=p_min,
+            pacing_max_ms=p_max,
+            allow_private=_boolean(raw.get("allow_private", DEFAULT_ALLOW_PRIVATE)),
+        )
+    parsed = read_qq_emoji_react_settings(config)
+    return QQEmojiReactSettings(**parsed)
+
+
 def _temperature(value: object) -> float | None:
     """对话温度 0–2；空值或 -1 表示不写这个键，沿用 provider 默认。"""
     if value is None or value == "" or value == -1 or value == "-1":

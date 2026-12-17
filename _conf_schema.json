@@ -165,37 +165,49 @@
         "description": "单轮最多贴表情数",
         "hint": "单轮回复允许贴表情的总数（0–200）。默认 0 表示不限制，随角色心意与 QQ 协议自然上限。",
         "type": "int",
-        "default": 0
+        "default": 0,
+        "min": 0,
+        "max": 200
       },
       "max_per_message": {
         "description": "单条消息最多贴表情数",
         "hint": "单条消息最多贴多少个不同表情（0–50）。默认 0 表示跟随 QQ 协议真实上限（约 20 枚，触发 65001 后自动优雅收口）。",
         "type": "int",
-        "default": 0
+        "default": 0,
+        "min": 0,
+        "max": 50
       },
       "max_messages_per_turn": {
         "description": "单轮最多跨消息数",
         "hint": "单轮最多同时给多少条不同的群聊消息贴表情（0–20）。默认 0 表示不限制（自然受同群最近 12 条消息白名单约束）。",
         "type": "int",
-        "default": 0
+        "default": 0,
+        "min": 0,
+        "max": 20
       },
       "group_rate_limit_per_min": {
         "description": "同群每分钟防风控上限",
         "hint": "单个群聊每分钟最多执行的贴表情次数（0–240）。默认 40（足够一次贴满单条消息并兼顾日常互动）；设为 0 表示关闭插件侧限频。",
         "type": "int",
-        "default": 40
+        "default": 40,
+        "min": 0,
+        "max": 240
       },
       "pacing_min_ms": {
         "description": "连贴最小点击间隔（毫秒）",
         "hint": "连续贴多个表情时的最小自然点击间隔（0–2000 ms），默认 220。长连贴（≥10 枚）会自动温和退避保护账号。",
         "type": "int",
-        "default": 220
+        "default": 220,
+        "min": 0,
+        "max": 2000
       },
       "pacing_max_ms": {
         "description": "连贴最大点击间隔（毫秒）",
         "hint": "连续贴多个表情时的最大自然点击间隔（0–2000 ms），默认 450。与最小间隔均设为 0 可关闭人工停顿。",
         "type": "int",
-        "default": 450
+        "default": 450,
+        "min": 0,
+        "max": 2000
       },
       "allow_private": {
         "description": "允许私聊贴表情",

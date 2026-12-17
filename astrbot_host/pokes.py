@@ -13,7 +13,15 @@ from companion_v2.adapters.astrbot.native import NativeConversationInput, accoun
 from companion_v2.capabilities.privacy import is_core
 from companion_v2.configuration.models import ConfigLayer, ConfigTarget
 from companion_v2.conversation.group_observation import parse_moment
-from companion_v2.conversation.pokes import POKE_ACTIONS, PokeDecision, SuperPokeRateLimiter
+from companion_v2.conversation.pokes import (
+    DEFAULT_POKE_PACING_MAX_MS,
+    DEFAULT_POKE_PACING_MIN_MS,
+    POKE_ACTIONS,
+    POKE_BACK_INTENSITIES,
+    PokeDecision,
+    SuperPokeRateLimiter,
+    sample_poke_pacing_seconds,
+)
 from companion_v2.conversation.quotes.models import message_number
 from companion_v2.conversation.reset import boundary as reset_boundary
 from companion_v2.execution.models import TaskError, digest, require, stamp
@@ -35,6 +43,8 @@ MAX_WATERMARK_IDS = 32
 CONFLICT_LOOKBACK_SECONDS = 2
 INFLIGHT_CONFLICT_WINDOW_SECONDS = 15
 RECENT_POKE_WINDOW_SECONDS = 600
+RECENT_ATMOSPHERE_WINDOW_SECONDS = 180
+MAX_RECENT_ATMOSPHERE_CHARS = 300
 MAX_RECENT_POKE_SCOPES = 128
 LAYA_POKE_TIMEOUT_SECONDS = 2.0
 LLM_POKE_GATE_TIMEOUT_SECONDS = 8.0
@@ -606,6 +616,32 @@ def _poker_is_core(application, context) -> bool:
         return False
 
 
+def _resolve_relationship_tier(application, context, route, *, at: datetime, poker_is_core: bool) -> str:
+    """Resolve read-only relationship tier: core / close / familiar / acquaintance / stranger."""
+    if poker_is_core:
+        return "core"
+    runtime = getattr(application, "runtime", None)
+    role_id = str(getattr(getattr(getattr(context, "role_binding", None), "role", None), "subject_id", "") or "").strip()
+    user_key = str(getattr(getattr(context, "actor", None), "subject", None).subject_id
+                   if getattr(getattr(context, "actor", None), "subject", None) is not None else route.sender or "").strip()
+    bot_id = str(getattr(getattr(context, "scope", None), "bot_id", "") or "").strip()
+    if runtime is not None and role_id and user_key:
+        try:
+            from companion_v2.relationships.affect_dynamics import AffectDynamicsStore
+
+            state = AffectDynamicsStore(runtime).read_state(role_id, user_key, bot_id=bot_id, at=at)
+            pos_level = float(getattr(state, "positive_level", 0.0) or 0.0)
+            if pos_level >= 55.0:
+                return "close"
+            if pos_level >= 25.0:
+                return "familiar"
+            if pos_level > 0.0:
+                return "acquaintance"
+        except Exception:
+            pass
+    return "acquaintance" if route.kind is ScopeKind.PRIVATE else "stranger"
+
+
 def _track_recent_poke_count(application, route, at: datetime, *, record: bool = True) -> int:
     """Count (and optionally record) recent pokes from this sender in this scope."""
     bucket = getattr(application, "_poke_recent_timestamps", None)
@@ -630,21 +666,102 @@ def _track_recent_poke_count(application, route, at: datetime, *, record: bool =
     return len(history)
 
 
+def _track_recent_scope_poke_count(application, scope_rate_key: str, at: datetime, *, record: bool = True) -> int:
+    """Count (and optionally record) recent pokes across the entire group/private scope."""
+    bucket = getattr(application, "_poke_scope_recent_timestamps", None)
+    if not isinstance(bucket, dict):
+        bucket = {}
+        try:
+            setattr(application, "_poke_scope_recent_timestamps", bucket)
+        except Exception:
+            return 1 if record else 0
+    now_ts = at.timestamp() if isinstance(at, datetime) else datetime.now(timezone.utc).timestamp()
+    cutoff = now_ts - RECENT_POKE_WINDOW_SECONDS
+    history = [ts for ts in bucket.get(scope_rate_key, ()) if ts >= cutoff]
+    if record:
+        history.append(now_ts)
+    if history:
+        bucket[scope_rate_key] = history[-64:]
+        while len(bucket) > MAX_RECENT_POKE_SCOPES:
+            bucket.pop(next(iter(bucket)))
+    else:
+        bucket.pop(scope_rate_key, None)
+    return len(history)
+
+
+def _recent_chat_atmosphere(controller, application, context, instruction, route, *, at: datetime) -> str:
+    """Collect 2-4 fresh lines from the last 3 minutes (<= 300 chars, zero full DB scans)."""
+    cutoff = at - timedelta(seconds=RECENT_ATMOSPHERE_WINDOW_SECONDS)
+    upper = at + timedelta(seconds=2)
+    lines: list[str] = []
+    if route.kind is ScopeKind.GROUP:
+        participation = getattr(getattr(application, "tools", None), "group_participation", None)
+        admission = getattr(participation, "admission", None)
+        if admission is not None and callable(getattr(admission, "native_participation_history", None)):
+            try:
+                items, _ = admission.native_participation_history(context, instruction, at=at, max_age_hours=1)
+                for item in (items or ())[-8:]:
+                    when = parse_moment(item.get("received_at"))
+                    body = " ".join(str(item.get("text") or "").split()).strip()
+                    if when is None or not body or not (cutoff <= when <= upper):
+                        continue
+                    speaker = str(item.get("speaker_id") or "群友")[:20]
+                    lines.append(f"{speaker}: {body[:70]}")
+            except Exception:
+                pass
+    else:
+        bg_history = getattr(application, "background_history", None)
+        if bg_history is not None:
+            try:
+                from companion_v2.conversation.private_history import PrivateConversationHistory
+
+                history = PrivateConversationHistory(bg_history)
+                snapshot = history.capture(context, at, limit=4, max_chars=400, action="conversation.reply")
+                items = history.read(snapshot, context, at, action="conversation.reply")
+                for item in (items or ())[-4:]:
+                    when = parse_moment(item.get("received_at") or item.get("delivered_at"))
+                    body = " ".join(str(item.get("text") or "").split()).strip()
+                    if not body or (when is not None and not (cutoff <= when <= upper)):
+                        continue
+                    role = "对方" if item.get("role") == "user" else "我"
+                    lines.append(f"{role}: {body[:70]}")
+            except Exception:
+                pass
+    if not lines:
+        return ""
+    joined = " | ".join(lines[-4:])
+    return joined[:MAX_RECENT_ATMOSPHERE_CHARS]
+
+
 def _collect_poke_context(application, context, route, at: datetime, *,
                           poker_label: str = "", recent_poke_count: int = 1,
+                          recent_scope_poke_count: int | None = None,
+                          recent_chat_atmosphere: str = "",
+                          super_poke_cooldown_ready: bool | None = None,
                           policy=None) -> dict:
     scope_kind = "group" if route.kind is ScopeKind.GROUP else "private"
+    core_flag = _poker_is_core(application, context)
+    tier = _resolve_relationship_tier(application, context, route, at=at, poker_is_core=core_flag)
     facts = {
         "scope_kind": scope_kind,
-        "poker_is_core": _poker_is_core(application, context),
+        "poker_is_core": core_flag,
+        "relationship_tier": tier,
         "recent_poke_count": max(0, int(recent_poke_count)),
+        "recent_scope_poke_count": max(
+            0, int(recent_poke_count if recent_scope_poke_count is None else recent_scope_poke_count)
+        ),
         "poker_label": str(poker_label or "")[:64],
         "role_state_summary": _read_live_role_state(application, context, at),
         "user_text": f"{'群聊' if scope_kind == 'group' else '私聊'}收到来自{poker_label or '对方'}的戳一戳",
     }
+    if recent_chat_atmosphere:
+        facts["recent_chat_atmosphere"] = str(recent_chat_atmosphere)[:MAX_RECENT_ATMOSPHERE_CHARS]
+    if isinstance(super_poke_cooldown_ready, bool):
+        facts["super_poke_cooldown_ready"] = super_poke_cooldown_ready
     if policy is not None:
         facts["poke_response_mode"] = policy.poke_response_mode
         facts["allowed_actions"] = list(policy.allowed_actions())
+        facts["super_poke_enabled"] = bool(getattr(policy, "super_poke_enabled", False))
     return facts
 
 
@@ -741,20 +858,27 @@ def _parse_json_object(raw) -> dict | None:
     return None
 
 
-async def _run_llm_poke_action(controller, application, context, facts: dict, allowed_actions: tuple[str, ...]) -> str | None:
+async def _run_llm_poke_action(
+    controller, application, context, facts: dict, allowed_actions: tuple[str, ...],
+) -> tuple[str | None, str, bool]:
     provider = _resolve_routed_poke_provider(controller, application, context)
     if provider is None:
-        return None
+        return None, "normal", False
     system_prompt = (
-        "你是戳一戳互动决策助手。根据给定场景、关系、近期戳次数与角色状态，从允许动作中选择最自然的一个。"
-        "只输出单行 JSON：{\"action\": \"<allowed>\"}，不要输出任何其他文字。"
+        "你是戳一戳互动决策助手。结合场景、亲密层级、近期被戳次数、角色状态与近期聊天氛围，"
+        "从 allowed_actions 中选最自然的 action，并从 normal（1下）/ playful_burst（2-3下）/ super_burst（4-5下）中选回戳强度 intensity。"
+        '只输出单行 JSON：{"action":"<allowed>","intensity":"normal|playful_burst|super_burst"}。'
     )
     prompt = json.dumps(
         {
             "allowed_actions": list(allowed_actions),
             "scope_kind": facts.get("scope_kind"),
             "poker_is_core": facts.get("poker_is_core"),
+            "relationship_tier": facts.get("relationship_tier"),
             "recent_poke_count": facts.get("recent_poke_count"),
+            "recent_scope_poke_count": facts.get("recent_scope_poke_count"),
+            "super_poke_cooldown_ready": facts.get("super_poke_cooldown_ready"),
+            "recent_chat_atmosphere": facts.get("recent_chat_atmosphere") or "",
             "role_state": facts.get("role_state_summary") or {},
         },
         ensure_ascii=False,
@@ -775,12 +899,17 @@ async def _run_llm_poke_action(controller, application, context, facts: dict, al
             timeout=LLM_POKE_GATE_TIMEOUT_SECONDS,
         )
     except Exception:
-        return None
+        return None, "normal", False
     parsed = _parse_json_object(response)
     if not isinstance(parsed, dict):
-        return None
+        return None, "normal", False
     action = parsed.get("action")
-    return action if isinstance(action, str) and action in POKE_ACTIONS else None
+    if not isinstance(action, str) or action not in POKE_ACTIONS:
+        return None, "normal", False
+    raw_intensity = parsed.get("intensity")
+    if isinstance(raw_intensity, str) and raw_intensity in POKE_BACK_INTENSITIES:
+        return action, raw_intensity, True
+    return action, "normal", False
 
 
 async def _run_llm_context_gate(controller, application, context, facts: dict) -> bool | None:
@@ -830,7 +959,10 @@ async def _run_llm_context_gate(controller, application, context, facts: dict) -
 
 async def _decide_poke_action(controller, application, context, route, *,
                               event_key: str, at: datetime, poker_label: str,
-                              recent_poke_count: int) -> PokeDecision:
+                              recent_poke_count: int,
+                              recent_scope_poke_count: int | None = None,
+                              recent_chat_atmosphere: str = "",
+                              super_poke_cooldown_ready: bool | None = None) -> PokeDecision:
     policy = controller.poke_policy
     local = policy.decide_local(event_key)
     allowed = policy.allowed_actions()
@@ -838,7 +970,12 @@ async def _decide_poke_action(controller, application, context, route, *,
         return local
     facts = _collect_poke_context(
         application, context, route, at,
-        poker_label=poker_label, recent_poke_count=recent_poke_count, policy=policy,
+        poker_label=poker_label,
+        recent_poke_count=recent_poke_count,
+        recent_scope_poke_count=recent_scope_poke_count,
+        recent_chat_atmosphere=recent_chat_atmosphere,
+        super_poke_cooldown_ready=super_poke_cooldown_ready,
+        policy=policy,
     )
     if policy.poke_decision_engine == "auto_jev":
         service = _resolve_laya_service(application, context)
@@ -859,12 +996,31 @@ async def _decide_poke_action(controller, application, context, route, *,
                 if isinstance(result, Mapping) and result.get("status") == "ok":
                     raw_action = result.get("poke_action")
                     if isinstance(raw_action, str) and raw_action in POKE_ACTIONS:
-                        return PokeDecision.from_action(policy.clamp_action(raw_action), source="laya_jev")
+                        raw_intensity = result.get("poke_back_intensity")
+                        has_intensity = isinstance(raw_intensity, str) and raw_intensity in POKE_BACK_INTENSITIES
+                        from_semantic = (
+                            bool(result["intensity_from_semantic"])
+                            if "intensity_from_semantic" in result
+                            else has_intensity
+                        )
+                        return PokeDecision.from_action(
+                            policy.clamp_action(raw_action),
+                            source="laya_jev",
+                            intensity=raw_intensity if has_intensity else "normal",
+                            intensity_from_semantic=from_semantic and has_intensity,
+                        )
         return local
     if policy.poke_decision_engine == "llm":
-        raw_action = await _run_llm_poke_action(controller, application, context, facts, allowed)
+        raw_action, raw_intensity, from_semantic = await _run_llm_poke_action(
+            controller, application, context, facts, allowed,
+        )
         if raw_action is not None:
-            return PokeDecision.from_action(policy.clamp_action(raw_action), source="llm")
+            return PokeDecision.from_action(
+                policy.clamp_action(raw_action),
+                source="llm",
+                intensity=raw_intensity,
+                intensity_from_semantic=from_semantic,
+            )
         return local
     return local
 
@@ -924,13 +1080,32 @@ def _super_poke_limiter(application) -> SuperPokeRateLimiter:
     return limiter
 
 
+def _playful_burst_limiter(application) -> SuperPokeRateLimiter:
+    limiter = getattr(application, "_playful_burst_rate_limiter", None)
+    if not isinstance(limiter, SuperPokeRateLimiter):
+        limiter = SuperPokeRateLimiter(scope_gap_seconds=20)
+        try:
+            setattr(application, "_playful_burst_rate_limiter", limiter)
+        except Exception:
+            pass
+    return limiter
+
+
 async def _execute_poke_back(controller, event, captured, route, *, times: int,
-                             interval_seconds: float = 0.0) -> tuple[bool | str, int]:
-    """Execute bounded native poke-back actions without replaying unknown outcomes."""
+                             interval_seconds: float | None = None,
+                             pacing_min_ms: int = DEFAULT_POKE_PACING_MIN_MS,
+                             pacing_max_ms: int = DEFAULT_POKE_PACING_MAX_MS) -> tuple[bool | str, int]:
+    """Execute bounded native poke-back actions with human finger-tap jitter."""
     back_count = 0
     for idx in range(times):
-        if idx > 0 and interval_seconds > 0:
-            await asyncio.sleep(interval_seconds)
+        if idx > 0:
+            delay = (
+                float(interval_seconds)
+                if interval_seconds is not None
+                else sample_poke_pacing_seconds(pacing_min_ms, pacing_max_ms)
+            )
+            if delay > 0:
+                await asyncio.sleep(delay)
         try:
             api = await _dispatch_guard(controller, event, captured)
         except (TaskError, ValueError, TypeError, AttributeError, KeyError):
@@ -1004,6 +1179,8 @@ async def receive_poke(controller, event):
             context, instruction = await _authorize(controller, route, observed_at)
             poker_label = _poker_identity(route, event)
             recent_poke_count = _track_recent_poke_count(application, route, now, record=True)
+            scope_rate_key = f"{route.platform_id}:{route.login}:{route.kind.value}:{route.peer}"
+            recent_scope_poke_count = _track_recent_scope_poke_count(application, scope_rate_key, now, record=True)
             if route.kind is ScopeKind.GROUP:
                 sleep_mute = await asyncio.to_thread(_group_poke_sleep_mute, controller.session.runtime, context, now)
                 if sleep_mute["muted"]:
@@ -1019,29 +1196,107 @@ async def receive_poke(controller, event):
                         "decision_source": sleep_mute["reason"],
                         "reason": sleep_mute["reason"],
                     })
-            decision = await _decide_poke_action(
-                controller, application, context, route,
-                event_key=key, at=now, poker_label=poker_label,
-                recent_poke_count=recent_poke_count,
-            )
-            scope_rate_key = f"{route.platform_id}:{route.login}:{route.kind.value}:{route.peer}"
-            # The easter egg changes the count only after both actions are selected.
-            super_poke_eligible = (
-                decision.should_reply and decision.should_poke_back
-                and policy.should_super_poke(key)
-            )
-            super_poke_triggered = (
-                super_poke_eligible
+            super_enabled = bool(getattr(policy, "super_poke_enabled", False))
+            super_cooldown_seconds = int(getattr(policy, "super_poke_cooldown_seconds", 300))
+            super_cooldown_ready = (
+                super_enabled
                 and _super_poke_limiter(application).allow(
                     scope_rate_key,
                     route.sender,
                     at=now,
-                    cooldown_seconds=policy.super_poke_cooldown_seconds,
-                    record=True,
+                    cooldown_seconds=super_cooldown_seconds,
+                    record=False,
                 )
             )
-            if super_poke_triggered:
-                decision = PokeDecision.from_action("reply_and_poke_back", source="super_poke_easter_egg")
+            recent_atmosphere = await asyncio.to_thread(
+                _recent_chat_atmosphere, controller, application, context, instruction, route, at=now,
+            )
+            decision = await _decide_poke_action(
+                controller, application, context, route,
+                event_key=key, at=now, poker_label=poker_label,
+                recent_poke_count=recent_poke_count,
+                recent_scope_poke_count=recent_scope_poke_count,
+                recent_chat_atmosphere=recent_atmosphere,
+                super_poke_cooldown_ready=super_cooldown_ready,
+            )
+            # The selected action is authoritative. Combo intensity may only
+            # scale the poke-back count, never add text or turn silence into a poke.
+            back_times = int(getattr(policy, "back_times", 1))
+            super_times = int(getattr(policy, "super_poke_times", 5))
+            combo_eligible = (
+                decision.should_poke_back
+                and (decision.should_reply or bool(getattr(policy, "super_poke_back_only_enabled", False)))
+                and bool(getattr(policy, "enabled", False))
+                and float(getattr(policy, "trigger_probability", 0.0)) > 0.0
+                and float(getattr(policy, "back_probability", 0.0)) > 0.0
+                and super_enabled
+                and super_times > back_times
+            )
+            trigger_mode = getattr(policy, "super_poke_trigger_mode", "laya_semantic")
+            effective_intensity = "normal"
+            super_poke_triggered = False
+            poke_back_times = back_times
+            if combo_eligible:
+                if trigger_mode in ("laya_semantic", "hybrid") and decision.intensity_from_semantic:
+                    if decision.intensity == "super_burst" and _super_poke_limiter(application).allow(
+                        scope_rate_key,
+                        route.sender,
+                        at=now,
+                        cooldown_seconds=policy.super_poke_cooldown_seconds,
+                        record=True,
+                    ):
+                        effective_intensity = "super_burst"
+                        super_poke_triggered = True
+                        poke_back_times = policy.super_poke_times
+                    elif decision.intensity == "playful_burst":
+                        playful_cd = min(60, policy.super_poke_cooldown_seconds // 3) if policy.super_poke_cooldown_seconds > 0 else 0
+                        if _playful_burst_limiter(application).allow(
+                            scope_rate_key,
+                            route.sender,
+                            at=now,
+                            cooldown_seconds=playful_cd,
+                            record=True,
+                        ):
+                            effective_intensity = "playful_burst"
+                            poke_back_times = policy.resolve_playful_burst_times(key)
+                    elif (
+                        trigger_mode == "hybrid"
+                        and policy.should_super_poke(key, decision=decision)
+                        and _super_poke_limiter(application).allow(
+                            scope_rate_key,
+                            route.sender,
+                            at=now,
+                            cooldown_seconds=policy.super_poke_cooldown_seconds,
+                            record=True,
+                        )
+                    ):
+                        effective_intensity = "super_burst"
+                        super_poke_triggered = True
+                        poke_back_times = policy.super_poke_times
+                        decision = PokeDecision.from_action(
+                            decision.action, source="super_poke_easter_egg", intensity="super_burst",
+                        )
+                else:
+                    # Probability mode, rules_only, Laya offline/circuit-open, or legacy single-head stub:
+                    # fall back smoothly to local probability + SuperPokeRateLimiter.
+                    if (
+                        policy.should_super_poke(key, decision=decision)
+                        and _super_poke_limiter(application).allow(
+                            scope_rate_key,
+                            route.sender,
+                            at=now,
+                            cooldown_seconds=policy.super_poke_cooldown_seconds,
+                            record=True,
+                        )
+                    ):
+                        effective_intensity = "super_burst"
+                        super_poke_triggered = True
+                        poke_back_times = policy.super_poke_times
+                        decision = PokeDecision.from_action(
+                            decision.action, source="super_poke_easter_egg", intensity="super_burst",
+                        )
+            pacing_min_ms = getattr(policy, "poke_pacing_min_ms", DEFAULT_POKE_PACING_MIN_MS)
+            pacing_max_ms = getattr(policy, "poke_pacing_max_ms", DEFAULT_POKE_PACING_MAX_MS)
             # Only spawn context stream B when not explicitly ignored by Laya/LLM semantic judgment.
             if not (decision.action == "ignore" and decision.source != "rules"):
                 _spawn_context_stream(controller, route, context, instruction, key, happened_at, poker_label)
@@ -1051,17 +1306,20 @@ async def receive_poke(controller, event):
                     "replayed": False,
                     "poke_back": False,
                     "poke_action": decision.action,
+                    "poke_back_intensity": effective_intensity,
                     "decision_source": decision.source,
                 })
             if not decision.should_reply and decision.should_poke_back:
                 poke_back_status, back_count = await _execute_poke_back(
-                    controller, event, captured, route, times=policy.back_times,
+                    controller, event, captured, route, times=poke_back_times,
+                    pacing_min_ms=pacing_min_ms, pacing_max_ms=pacing_max_ms,
                 )
                 return Outcome.success({
                     "state": "delivered" if (poke_back_status is True or back_count > 0) else "unknown",
                     "replayed": False,
                     "poke_back": poke_back_status,
                     "poke_back_count": back_count,
+                    "poke_back_intensity": effective_intensity,
                     "response_kind": "poke_back_only",
                     "poke_action": decision.action,
                     "decision_source": decision.source,
@@ -1073,7 +1331,10 @@ async def receive_poke(controller, event):
                 try:
                     generated = await application.poke_reply_model.reply(
                         context, instruction, key, poker_label=poker_label,
-                        super_poke=super_poke_triggered)
+                        super_poke=super_poke_triggered, recent_count=recent_poke_count,
+                        poke_back_times=poke_back_times if decision.should_poke_back else 0,
+                        poke_intensity=effective_intensity,
+                    )
                     if generated:
                         reply, response_kind = generated, "model"
                 except (TaskError, ValueError, TypeError, AttributeError, KeyError) as error:
@@ -1092,6 +1353,7 @@ async def receive_poke(controller, event):
                 return Outcome.success({"state": "unknown", "replayed": False, "poke_back": False,
                                         "response_kind": response_kind,
                                         "poke_action": decision.action,
+                                        "poke_back_intensity": effective_intensity,
                                         "decision_source": decision.source,
                                         **({"super_poke": True} if super_poke_triggered else {})})
             identifier = result.get("message_id") if isinstance(result, Mapping) else None
@@ -1101,8 +1363,12 @@ async def receive_poke(controller, event):
                 return Outcome.success({"state": "unknown", "replayed": False, "poke_back": False,
                                         "response_kind": response_kind,
                                         "poke_action": decision.action,
+                                        "poke_back_intensity": effective_intensity,
                                         "decision_source": decision.source,
                                         **({"super_poke": True} if super_poke_triggered else {})})
+            confirm_delivery = getattr(application.poke_reply_model, "confirm_delivery", None)
+            if callable(confirm_delivery):
+                confirm_delivery(context, reply, at=controller.now())
             if route.kind is ScopeKind.GROUP:
                 await asyncio.to_thread(
                     _record_poke_reply, runtime, context,
@@ -1112,14 +1378,15 @@ async def receive_poke(controller, event):
                 return Outcome.success({"state": "delivered", "replayed": False, "poke_back": False,
                                         "message_id": message_id, "response_kind": response_kind,
                                         "poke_action": decision.action,
+                                        "poke_back_intensity": effective_intensity,
                                         "decision_source": decision.source})
-            poke_back_times = policy.super_poke_times if super_poke_triggered else policy.back_times
             poke_back_status, back_count = await _execute_poke_back(
                 controller, event, captured, route, times=poke_back_times,
-                interval_seconds=0.05 if super_poke_triggered else 0.0,
+                pacing_min_ms=pacing_min_ms, pacing_max_ms=pacing_max_ms,
             )
             return Outcome.success({"state": "delivered", "replayed": False,
                                     "poke_back": poke_back_status, "poke_back_count": back_count,
+                                    "poke_back_intensity": effective_intensity,
                                     "message_id": message_id, "response_kind": response_kind,
                                     "poke_action": decision.action,
                                     "decision_source": decision.source,

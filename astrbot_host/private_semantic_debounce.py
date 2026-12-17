@@ -319,7 +319,7 @@ class LayaTurnCompleteness:
         *,
         options=None,
         wait_seconds=None,
-        max_timeout=DEFAULT_LAYA_MAX_TIMEOUT_SECONDS,
+        max_timeout=None,
         unfinished_extension_seconds=LAYA_UNFINISHED_EXTENSION_SECONDS,
         uncertain_extension_seconds=LAYA_UNCERTAIN_EXTENSION_SECONDS,
     ):
@@ -334,7 +334,11 @@ class LayaTurnCompleteness:
             self.wait_seconds = min(120.0, max(0.01, resolved_wait))
         else:
             self.wait_seconds = min(120.0, max(0.01, float(wait_seconds)))
-        self.max_timeout = max(0.1, float(max_timeout))
+        self._explicit_max_timeout = max_timeout is not None
+        self.max_timeout = max(
+            0.1,
+            float(DEFAULT_LAYA_MAX_TIMEOUT_SECONDS if max_timeout is None else max_timeout),
+        )
         self.unfinished_extension_seconds = min(
             self.wait_seconds, max(0.01, float(unfinished_extension_seconds))
         )
@@ -391,23 +395,30 @@ class LayaTurnCompleteness:
         service = self.service_resolver(context) if callable(self.service_resolver) else None
         if service is None:
             return None
-        if remaining is None:
-            budget = self.max_timeout
-        else:
-            try:
-                budget = min(self.max_timeout, max(0.0, float(remaining)))
-            except (TypeError, ValueError):
-                return None
+        configured_timeout = None
         store = getattr(service, "store", None)
         if store is not None and callable(getattr(store, "raw", None)):
             try:
                 values = store.raw()
                 if not values.get("enabled"):
                     return None
-                configured_timeout = values.get("timeout_seconds")
-                if type(configured_timeout) in (int, float) and configured_timeout > 0:
-                    budget = min(budget, float(configured_timeout))
+                raw_configured = values.get("timeout_seconds")
+                if type(raw_configured) in (int, float) and raw_configured > 0:
+                    configured_timeout = float(raw_configured)
             except Exception:
+                return None
+        if self._explicit_max_timeout:
+            base_timeout = self.max_timeout
+        elif configured_timeout is not None:
+            base_timeout = max(0.1, configured_timeout)
+        else:
+            base_timeout = self.max_timeout
+        if remaining is None:
+            budget = base_timeout
+        else:
+            try:
+                budget = min(base_timeout, max(0.0, float(remaining)))
+            except (TypeError, ValueError):
                 return None
         if budget <= 0.05:
             return None

@@ -67,9 +67,11 @@ class _Float32Scalar(float):
 def _isolate_laya_globals():
     reset_laya_circuit_breakers()
     clear_laya_settings_cache()
+    laya_client._LOCAL_READY.clear()
     yield
     reset_laya_circuit_breakers()
     clear_laya_settings_cache()
+    laya_client._LOCAL_READY.clear()
     asyncio.run(close_laya_http_pool())
 
 
@@ -1432,9 +1434,23 @@ def test_invoke_default_post_enforces_wall_clock_timeout_on_slow_drip(monkeypatc
     elapsed = time.perf_counter() - started
     assert err.value.code == "laya_inference_timeout"
     assert elapsed < 0.9, f"Slow-drip response was not capped by wall-clock timeout: {elapsed:.2f}s"
+    # Tight soft deadlines (< 1.0s) are exempt from tripping the circuit breaker.
     snap = get_laya_breaker_status(mode="remote", endpoint=endpoint)
-    assert snap["consecutive_failures"] == 1
-    assert snap["last_error_code"] == "laya_inference_timeout"
+    assert snap["consecutive_failures"] == 0
+    assert snap["state"] == "closed"
+
+    # A real (>= 1.0s) timeout DOES record against the breaker.
+    with pytest.raises(LayaClientError) as err_real:
+        asyncio.run(
+            client.classify_passive_posture(
+                {"scope_kind": "private", "user_text": "测试真实超时"},
+                timeout_seconds=1.0,
+            )
+        )
+    assert err_real.value.code == "laya_inference_timeout"
+    snap_real = get_laya_breaker_status(mode="remote", endpoint=endpoint)
+    assert snap_real["consecutive_failures"] == 1
+    assert snap_real["last_error_code"] == "laya_inference_timeout"
 
 
 def test_classify_questions_allow_partial_preserves_valid_heads(monkeypatch):
@@ -1818,3 +1834,294 @@ def test_offloop_record_application_graceful_shutdown_and_group_laya_logs_scope_
     finally:
         asyncio.run(shutdown_laya_ledger_writer_async(timeout=1.5))
         runtime.close()
+
+
+# ---------------------------------------------------------------------------
+# 10. Three-lane isolation, soft-timeout exemption, anti-probe-hijack & concurrency
+# ---------------------------------------------------------------------------
+
+
+def test_laya_three_lane_isolation_soft_timeout_and_zero_foreground_impact(tmp_path, monkeypatch):
+    from companion_v2.decision.client import (
+        LANE_BACKGROUND_COMPANION,
+        LANE_BACKGROUND_MEMORY,
+        LANE_REALTIME_CHAT,
+        infer_laya_lane,
+    )
+
+    store = LayaSettingsStore(tmp_path, "private", "lane-iso-role")
+    assert DEFAULTS["lane_isolation_enabled"] is True
+    assert DEFAULTS["foreground_max_concurrency"] == 8
+    endpoint = "https://three-lane-iso.example/v1/systemone"
+    store.update(
+        store.raw()["revision"],
+        {"enabled": True, "mode": "remote", "endpoint": endpoint, "timeout_seconds": 6},
+    )
+    assert store.read()["lane_isolation_enabled"] is True
+    assert store.read()["foreground_max_concurrency"] == 8
+
+    # Validation rejects bool / out-of-range foreground_max_concurrency
+    with pytest.raises(Exception):
+        store.update(store.raw()["revision"], {"foreground_max_concurrency": True})
+    with pytest.raises(Exception):
+        store.update(store.raw()["revision"], {"foreground_max_concurrency": 64})
+
+    # Lane inference checks (including cross-plugin memory_companion routing & aliases)
+    assert infer_laya_lane(logical_source="memory_companion.recall_gate") == LANE_REALTIME_CHAT
+    assert infer_laya_lane(logical_source="memory_companion.temporal_recall_scope") == LANE_REALTIME_CHAT
+    assert infer_laya_lane(logical_source="memory_companion.write_gate.summary_narrative_frame") == LANE_BACKGROUND_MEMORY
+    assert infer_laya_lane(logical_source="proactive_cadence") == LANE_BACKGROUND_COMPANION
+    assert infer_laya_lane(lane="foreground_realtime") == LANE_REALTIME_CHAT
+    assert infer_laya_lane(lane="background_memory_write") == LANE_BACKGROUND_MEMORY
+
+    class _SlowThenOkPoolClient:
+        is_closed = False
+
+        def stream(self, _method, _url, *, content=None, headers=None, timeout=None):
+            body = json.loads(content.decode("utf-8"))
+            state_str = str(body.get("state") or "")
+            is_bg = "bg-slow" in state_str
+            is_hard_fail = "bg-hard-fail" in state_str
+
+            class _Resp:
+                status_code = 502 if is_hard_fail else 200
+
+                async def __aenter__(self):
+                    if is_bg:
+                        await asyncio.sleep(0.5)
+                    return self
+
+                async def __aexit__(self, *_args):
+                    return False
+
+                async def aiter_bytes(self):
+                    if is_hard_fail:
+                        yield b'{"error":"bad gateway"}'
+                        return
+                    yield json.dumps({"answers": _answers_for_questions(body["questions"])}).encode("utf-8")
+
+            return _Resp()
+
+    monkeypatch.setattr(laya_client, "_get_httpx_pool_client", lambda _o, _p: _SlowThenOkPoolClient())
+
+    bus_service = LayaDecisionService(
+        store,
+        origin_key="external_plugin_bus",
+        client_factory=LayaDecisionClient,
+        default_lane=LANE_BACKGROUND_MEMORY,
+    )
+    fg_service = LayaDecisionService(
+        store,
+        origin_key="fg-chat",
+        client_factory=LayaDecisionClient,
+        default_lane=LANE_REALTIME_CHAT,
+    )
+    port = LayaDecisionPort(lambda: bus_service)
+
+    async def _run():
+        # 1. Ten consecutive 300ms soft timeouts on background_memory:
+        #    NEVER trip background_memory breaker AND foreground stays 100% healthy!
+        for i in range(10):
+            res = await port.classify_questions(
+                f"bg-slow-{i}",
+                {"narrative_frame": {"type": "choice", "instructions": "判断", "criteria": {"yes": "是", "no": "否"}}},
+                logical_source="memory_companion.write_gate.summary_narrative_frame",
+                timeout_seconds=0.30,
+                lane="background_memory",
+            )
+            assert res["status"] == "failed"
+            assert res["reason"] == "laya_inference_timeout"
+
+        bg_snap_soft = get_laya_breaker_status(mode="remote", endpoint=endpoint, lane=LANE_BACKGROUND_MEMORY)
+        fg_snap_soft = get_laya_breaker_status(mode="remote", endpoint=endpoint, lane=LANE_REALTIME_CHAT)
+        assert bg_snap_soft["state"] == "closed"
+        assert bg_snap_soft["consecutive_failures"] == 0
+        assert fg_snap_soft["state"] == "closed"
+        assert fg_snap_soft["consecutive_failures"] == 0
+
+        # 2. Hard 502 failures on background_memory trip background_memory OPEN,
+        #    while foreground realtime_chat stays CLOSED and succeeds 100%.
+        for i in range(3):
+            res = await port.classify_questions(
+                f"bg-hard-fail-{i}",
+                {"narrative_frame": {"type": "choice", "instructions": "判断", "criteria": {"yes": "是", "no": "否"}}},
+                logical_source="memory_companion.write_gate.summary_narrative_frame",
+                timeout_seconds=2.0,
+                lane="background_memory",
+            )
+            assert res["status"] == "failed"
+
+        assert get_laya_breaker_status(mode="remote", endpoint=endpoint, lane=LANE_BACKGROUND_MEMORY)["state"] == "open"
+        assert port.is_ready(lane=LANE_BACKGROUND_MEMORY) is False
+        assert port.is_ready(lane=LANE_REALTIME_CHAT) is True
+        assert port.is_ready() is True
+        assert get_laya_breaker_status(mode="remote", endpoint=endpoint, lane=LANE_REALTIME_CHAT)["state"] == "closed"
+
+        # Subsequent background_memory write_gate fast-skips with laya_circuit_open
+        skipped_bg = await port.classify_questions(
+            "bg-skipped",
+            {"narrative_frame": {"type": "choice", "instructions": "判断", "criteria": {"yes": "是", "no": "否"}}},
+            logical_source="memory_companion.write_gate.summary_narrative_frame",
+            timeout_seconds=2.0,
+        )
+        assert skipped_bg == {"status": "skipped", "reason": "laya_circuit_open"}
+
+        # Foreground realtime_chat calls (both PC chat and MC recall_gate) succeed 100%!
+        for i in range(5):
+            fg_res = await fg_service.classify_questions(
+                f"fg-chat-{i}",
+                {"action": {"type": "choice", "instructions": "判断", "criteria": {"reply": "回", "silent": "静"}}},
+                logical_source="turn_intent_bundle",
+                timeout_seconds=2.0,
+            )
+            assert fg_res["status"] == "ok"
+            recall_res = await port.classify_questions(
+                f"fg-recall-{i}",
+                {"recall": {"type": "choice", "instructions": "判断", "criteria": {"yes": "是", "no": "否"}}},
+                logical_source="memory_companion.recall_gate",
+                timeout_seconds=2.0,
+            )
+            assert recall_res["status"] == "ok"
+
+        # Status snapshot exposes all 3 lane breakers
+        st = fg_service.readiness_status()
+        assert st["breaker"]["state"] == "closed"
+        assert st["lane_breakers"][LANE_REALTIME_CHAT]["state"] == "closed"
+        assert st["lane_breakers"][LANE_BACKGROUND_MEMORY]["state"] == "open"
+        assert st["lane_breakers"][LANE_BACKGROUND_COMPANION]["state"] == "closed"
+
+    asyncio.run(_run())
+
+
+def test_laya_half_open_probe_cannot_be_hijacked_by_background_lane(monkeypatch):
+    from companion_v2.decision.client import LANE_BACKGROUND_MEMORY, LANE_REALTIME_CHAT
+
+    clock = {"t": 8000.0}
+    monkeypatch.setattr(laya_client, "monotonic", lambda: clock["t"])
+
+    state = {"fg_fail": True}
+
+    def _lane_aware_urlopen(req, timeout=0):
+        body = json.loads(req.data.decode("utf-8"))
+        text = str(body.get("state") or "")
+        if "bg-hijack" in text:
+            raise URLError("background failure")
+        if state["fg_fail"]:
+            raise URLError("foreground initial outage")
+        return _wire_response_for_mode("remote", req)
+
+    monkeypatch.setattr(laya_client, "urlopen", _lane_aware_urlopen)
+    endpoint = "https://anti-probe-hijack.example/v1/systemone"
+    fg_client = LayaDecisionClient(mode="remote", endpoint=endpoint, lane=LANE_REALTIME_CHAT)
+    bg_client = LayaDecisionClient(mode="remote", endpoint=endpoint, lane=LANE_BACKGROUND_MEMORY)
+
+    # Trip foreground breaker OPEN
+    for _ in range(3):
+        with pytest.raises(LayaClientError):
+            asyncio.run(fg_client.classify_questions(
+                "fg-down",
+                {"q": {"type": "choice", "instructions": "判断", "criteria": {"a": "A", "b": "B"}}},
+            ))
+    assert get_laya_breaker_status(mode="remote", endpoint=endpoint, lane=LANE_REALTIME_CHAT)["state"] == "open"
+
+    # Advance past cooldown -> foreground enters half_open
+    clock["t"] += 16.0
+    assert get_laya_breaker_status(mode="remote", endpoint=endpoint, lane=LANE_REALTIME_CHAT)["state"] == "half_open"
+
+    # Fire 5 failing background calls: they must NEVER consume or re-open foreground's half_open probe!
+    for i in range(5):
+        with pytest.raises(LayaClientError):
+            asyncio.run(bg_client.classify_questions(
+                f"bg-hijack-{i}",
+                {"q": {"type": "choice", "instructions": "判断", "criteria": {"a": "A", "b": "B"}}},
+            ))
+    assert get_laya_breaker_status(mode="remote", endpoint=endpoint, lane=LANE_BACKGROUND_MEMORY)["state"] == "open"
+    assert get_laya_breaker_status(mode="remote", endpoint=endpoint, lane=LANE_REALTIME_CHAT)["state"] == "half_open"
+
+    # Foreground probe succeeds on first try and closes foreground cleanly
+    state["fg_fail"] = False
+    res = asyncio.run(fg_client.classify_questions(
+        "fg-recover",
+        {"q": {"type": "choice", "instructions": "判断", "criteria": {"a": "A", "b": "B"}}},
+    ))
+    assert res["answers"]["q"]["choice"] in {"a", "b"}
+    assert get_laya_breaker_status(mode="remote", endpoint=endpoint, lane=LANE_REALTIME_CHAT)["state"] == "closed"
+
+
+def test_laya_lane_concurrency_limits_and_background_timeout_cap(monkeypatch):
+    from companion_v2.decision.client import LANE_BACKGROUND_MEMORY, LANE_REALTIME_CHAT
+
+    endpoint = "https://lane-concurrency.example/v1/systemone"
+    bg_client = LayaDecisionClient(mode="remote", endpoint=endpoint, timeout_seconds=3, lane=LANE_BACKGROUND_MEMORY)
+    fg_client = LayaDecisionClient(mode="remote", endpoint=endpoint, timeout_seconds=3, lane=LANE_REALTIME_CHAT,
+                                   foreground_max_concurrency=8)
+
+    # Explicit child timeouts are never clamped downward by a shorter parent
+    assert fg_client._effective_timeout(5.0) == 5.0
+    assert bg_client._effective_timeout(4.5) == 4.5
+    assert bg_client._effective_timeout(15.0) == 15.0
+    assert fg_client._effective_timeout(1.5) == 1.5
+    assert fg_client._effective_timeout(None) == 3.0
+
+    bg_active = {"cur": 0, "max": 0}
+    fg_active = {"cur": 0, "max": 0}
+
+    class _ConcurrencyPoolClient:
+        is_closed = False
+
+        def stream(self, _method, _url, *, content=None, headers=None, timeout=None):
+            body = json.loads(content.decode("utf-8"))
+            is_bg = "bg-load" in str(body.get("state") or "")
+
+            class _Resp:
+                status_code = 200
+
+                async def __aenter__(self):
+                    tracker = bg_active if is_bg else fg_active
+                    tracker["cur"] += 1
+                    tracker["max"] = max(tracker["max"], tracker["cur"])
+                    try:
+                        await asyncio.sleep(0.12 if is_bg else 0.02)
+                    finally:
+                        tracker["cur"] -= 1
+                    return self
+
+                async def __aexit__(self, *_args):
+                    return False
+
+                async def aiter_bytes(self):
+                    yield json.dumps({"answers": _answers_for_questions(body["questions"])}).encode("utf-8")
+
+            return _Resp()
+
+    monkeypatch.setattr(laya_client, "_get_httpx_pool_client", lambda _o, _p: _ConcurrencyPoolClient())
+    q = {"q": {"type": "choice", "instructions": "判断", "criteria": {"a": "A", "b": "B"}}}
+
+    async def _run():
+        bg_tasks = [
+            asyncio.create_task(bg_client.classify_questions(f"bg-load-{i}", q, timeout_seconds=5.0))
+            for i in range(8)
+        ]
+        await asyncio.sleep(0.01)
+        fg_t0 = time.perf_counter()
+        fg_tasks = [
+            asyncio.create_task(fg_client.classify_questions(f"fg-fast-{i}", q, timeout_seconds=2.0))
+            for i in range(8)
+        ]
+        fg_results = await asyncio.gather(*fg_tasks)
+        fg_elapsed_ms = (time.perf_counter() - fg_t0) * 1000.0
+        bg_results = await asyncio.gather(*bg_tasks)
+        assert len(fg_results) == 8
+        assert len(bg_results) == 8
+        assert bg_active["max"] <= 2
+        assert fg_active["max"] >= 4
+        assert fg_elapsed_ms < 250.0, f"Foreground was blocked by background lane: {fg_elapsed_ms:.1f}ms"
+
+    asyncio.run(_run())
+
+
+def test_cross_plugin_bus_factories_wire_background_memory_default_lane():
+    root = Path(__file__).resolve().parent.parent
+    for rel in ("main.py", "astrbot_host/controller.py", "astrbot_host/multi_controller.py"):
+        src = (root / rel).read_text(encoding="utf-8")
+        assert "default_lane=LANE_BACKGROUND_MEMORY" in src, f"{rel} missing default_lane=LANE_BACKGROUND_MEMORY"

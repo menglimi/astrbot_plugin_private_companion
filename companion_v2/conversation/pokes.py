@@ -5,6 +5,8 @@ from dataclasses import dataclass
 from datetime import timedelta
 from logging import getLogger
 from math import isfinite
+import random
+from time import monotonic
 
 from companion_v2.conversation.foreground import BackgroundPromptTrigger, PromptMaterial, PromptRequest, SealedForegroundContext
 from companion_v2.execution.models import (Lane, TaskContext, TaskDefinition, TaskError, TaskRegistration, TaskResult,
@@ -48,10 +50,8 @@ POKE_FLAVOR_HINTS = (
     "带一点嘴硬、微嗔或熟人间的俏皮回敬，表面嫌弃里透着亲近。",
     "顺手抛一个眼下时段的轻巧小念头或日常小槽点，把聊天节奏带活。",
 )
-SUPER_POKE_FLAVOR_HINT = (
-    "触发了超稀有的「五连反戳暴击」彩蛋！你准备连续反戳回去五下，"
-    "按角色性格来一句又傲娇又好玩的反击短句（俏皮、鲜活、不生硬）。"
-)
+PLAYFUL_BURST_FLAVOR_HINT = "这次你打算俏皮或带点小傲娇地连戳回去两三下。顺着当下的心情随口回敬一句，不用解释次数。"
+SUPER_POKE_FLAVOR_HINT = "这次你被逗上头或彻底炸毛，打算一口气连戳回去反击！顺着真实脾气鲜活回一句，不用解释次数和触发规则。"
 SUPER_POKE_REPLIES = (
     "居然偷袭我！吃我五连反戳暴击！",
     "哼，戳一下可不够，看我连戳五下戳回来！",
@@ -65,6 +65,29 @@ DEFAULT_POKE_RESPONSE_MODE = "independent"
 POKE_DECISION_ENGINES = ("auto_jev", "llm", "rules_only")
 DEFAULT_POKE_DECISION_ENGINE = "auto_jev"
 POKE_ACTIONS = ("ignore", "poke_back_only", "reply_only", "reply_and_poke_back")
+POKE_BACK_INTENSITIES = ("normal", "playful_burst", "super_burst")
+SUPER_POKE_TRIGGER_MODES = ("laya_semantic", "hybrid", "probability")
+DEFAULT_SUPER_POKE_TRIGGER_MODE = "laya_semantic"
+DEFAULT_TOOL_MAX_TIMES = 5
+DEFAULT_TOOL_RATE_LIMIT_PER_MIN = 12
+DEFAULT_POKE_PACING_MIN_MS = 350
+DEFAULT_POKE_PACING_MAX_MS = 700
+ACTIVE_POKE_PACING_MIN_MS = 300
+ACTIVE_POKE_PACING_MAX_MS = 650
+
+
+def sample_poke_pacing_seconds(
+    min_ms: int = DEFAULT_POKE_PACING_MIN_MS,
+    max_ms: int = DEFAULT_POKE_PACING_MAX_MS,
+) -> float:
+    """Return a human finger-tap jitter interval in seconds."""
+    low = max(0, int(min_ms))
+    high = max(low, int(max_ms))
+    if high <= 0:
+        return 0.0
+    if low == high:
+        return low / 1000.0
+    return random.uniform(low, high) / 1000.0
 MODEL_REPLY_KIND = "conversation.poke_reply"
 MODEL_REPLY_OWNER = "conversation.pokes"
 MODEL_REPLY_PROMPT = (
@@ -113,16 +136,28 @@ class PokeDecision:
     should_reply: bool
     should_poke_back: bool
     source: str = "rules"
+    intensity: str = "normal"
+    intensity_from_semantic: bool = False
 
     @classmethod
-    def from_action(cls, action: str, *, source: str = "rules") -> "PokeDecision":
+    def from_action(
+        cls,
+        action: str,
+        *,
+        source: str = "rules",
+        intensity: str = "normal",
+        intensity_from_semantic: bool = False,
+    ) -> "PokeDecision":
         if action not in POKE_ACTIONS:
             raise ValueError(f"unknown poke action: {action!r}")
+        normalized_intensity = intensity if intensity in POKE_BACK_INTENSITIES else "normal"
         return cls(
             action=action,
             should_reply=action in ("reply_only", "reply_and_poke_back"),
             should_poke_back=action in ("poke_back_only", "reply_and_poke_back"),
             source=source,
+            intensity=normalized_intensity,
+            intensity_from_semantic=bool(intensity_from_semantic),
         )
 
 
@@ -143,6 +178,11 @@ class PokePolicy:
     super_poke_probability: float = SUPER_POKE_DEFAULT_PROBABILITY
     super_poke_times: int = SUPER_POKE_DEFAULT_TIMES
     super_poke_cooldown_seconds: int = SUPER_POKE_DEFAULT_COOLDOWN_SECONDS
+    super_poke_trigger_mode: str = DEFAULT_SUPER_POKE_TRIGGER_MODE
+    tool_max_times: int = DEFAULT_TOOL_MAX_TIMES
+    tool_rate_limit_per_min: int = DEFAULT_TOOL_RATE_LIMIT_PER_MIN
+    poke_pacing_min_ms: int = DEFAULT_POKE_PACING_MIN_MS
+    poke_pacing_max_ms: int = DEFAULT_POKE_PACING_MAX_MS
 
     @classmethod
     def parse(cls, value):
@@ -154,7 +194,9 @@ class PokePolicy:
                 "context_reply_enabled", "context_delay_seconds",
                 "poke_response_mode", "poke_decision_engine",
                 "super_poke_enabled", "super_poke_probability",
-                "super_poke_times", "super_poke_cooldown_seconds"}:
+                "super_poke_times", "super_poke_cooldown_seconds",
+                "super_poke_trigger_mode", "tool_max_times", "tool_rate_limit_per_min",
+                "poke_pacing_min_ms", "poke_pacing_max_ms"}:
             raise ValueError("poke settings contain unknown fields")
         enabled = value.get("enabled", False)
         replies = value.get("replies", list(DEFAULT_REPLIES))
@@ -166,6 +208,11 @@ class PokePolicy:
         super_poke_enabled = value.get("super_poke_enabled", False)
         super_poke_times = value.get("super_poke_times", SUPER_POKE_DEFAULT_TIMES)
         super_poke_cooldown_seconds = value.get("super_poke_cooldown_seconds", SUPER_POKE_DEFAULT_COOLDOWN_SECONDS)
+        super_poke_trigger_mode = value.get("super_poke_trigger_mode", DEFAULT_SUPER_POKE_TRIGGER_MODE)
+        tool_max_times = value.get("tool_max_times", DEFAULT_TOOL_MAX_TIMES)
+        tool_rate_limit_per_min = value.get("tool_rate_limit_per_min", DEFAULT_TOOL_RATE_LIMIT_PER_MIN)
+        poke_pacing_min_ms = value.get("poke_pacing_min_ms", DEFAULT_POKE_PACING_MIN_MS)
+        poke_pacing_max_ms = value.get("poke_pacing_max_ms", DEFAULT_POKE_PACING_MAX_MS)
         if (type(enabled) is not bool or type(model_reply_enabled) is not bool
                 or type(context_reply_enabled) is not bool
                 or type(super_poke_enabled) is not bool
@@ -174,6 +221,12 @@ class PokePolicy:
                 or type(super_poke_cooldown_seconds) is not int or not 0 <= super_poke_cooldown_seconds <= 86400
                 or type(poke_response_mode) is not str or poke_response_mode not in POKE_RESPONSE_MODES
                 or type(poke_decision_engine) is not str or poke_decision_engine not in POKE_DECISION_ENGINES
+                or type(super_poke_trigger_mode) is not str or super_poke_trigger_mode not in SUPER_POKE_TRIGGER_MODES
+                or type(tool_max_times) is not int or not 1 <= tool_max_times <= MAX_BACK_TIMES
+                or type(tool_rate_limit_per_min) is not int or not 0 <= tool_rate_limit_per_min <= 60
+                or type(poke_pacing_min_ms) is not int or not 100 <= poke_pacing_min_ms <= 2000
+                or type(poke_pacing_max_ms) is not int or not 100 <= poke_pacing_max_ms <= 3000
+                or poke_pacing_min_ms > poke_pacing_max_ms
                 or type(replies) is not list or not 1 <= len(replies) <= 20):
             raise ValueError("poke switch or replies are invalid")
         if any(type(item) is not str or not item.strip() or len(item) > 120 for item in replies):
@@ -205,6 +258,11 @@ class PokePolicy:
             probability("super_poke_probability", SUPER_POKE_DEFAULT_PROBABILITY),
             super_poke_times,
             super_poke_cooldown_seconds,
+            super_poke_trigger_mode,
+            tool_max_times,
+            tool_rate_limit_per_min,
+            poke_pacing_min_ms,
+            poke_pacing_max_ms,
         )
 
     @staticmethod
@@ -216,19 +274,30 @@ class PokePolicy:
         return self.replies[index]
 
     @staticmethod
-    def pick_flavor_hint(event_key, *, super_poke: bool = False) -> str:
-        if super_poke:
+    def pick_flavor_hint(event_key, *, super_poke: bool = False, intensity: str = "normal") -> str:
+        if super_poke or intensity == "super_burst":
             return SUPER_POKE_FLAVOR_HINT
+        if intensity == "playful_burst":
+            return PLAYFUL_BURST_FLAVOR_HINT
         index = int(digest([event_key, "flavor"])[:13], 16) % len(POKE_FLAVOR_HINTS)
         return POKE_FLAVOR_HINTS[index]
+
+    def resolve_playful_burst_times(self, event_key) -> int:
+        """Map ``playful_burst`` to 2 or 3 pokes, clamped to configured bounds."""
+        desired = 2 if self._fraction(event_key, "playful_burst") < 0.5 else 3
+        upper = max(self.back_times, min(MAX_BACK_TIMES, self.super_poke_times))
+        return max(self.back_times, min(upper, desired))
 
     @staticmethod
     def pick_super_poke_reply(event_key) -> str:
         index = int(digest([event_key, "super_poke_reply"])[:13], 16) % len(SUPER_POKE_REPLIES)
         return SUPER_POKE_REPLIES[index]
 
-    def should_super_poke(self, event_key) -> bool:
+    def should_super_poke(self, event_key, *, decision: PokeDecision | None = None) -> bool:
+        if decision is not None and not (decision.should_poke_back and decision.should_reply):
+            return False
         return (self.enabled and self.trigger_probability > 0.0
+                and self.super_poke_times > self.back_times
                 and self.back_probability > 0.0
                 and self.super_poke_enabled and self.super_poke_probability > 0.0
                 and self._fraction(event_key, "super_poke") < self.super_poke_probability)
@@ -367,6 +436,45 @@ class SuperPokeRateLimiter:
         return True
 
 
+class ToolPokeRateLimiter:
+    """Bounded per-scope sliding 60-second anti-flood limiter for active interaction.poke."""
+
+    def __init__(self, *, window_seconds: float = 60.0, max_scopes: int = SUPER_POKE_MAX_TRACKED_KEYS):
+        self._window_seconds = max(1.0, float(window_seconds))
+        self._max_scopes = max(8, int(max_scopes))
+        self._events: dict[str, list[float]] = {}
+
+    def _prune(self, scope_key: str, now_ts: float) -> list[float]:
+        cutoff = now_ts - self._window_seconds
+        alive = [ts for ts in self._events.get(scope_key, ()) if ts >= cutoff]
+        if alive:
+            self._events[scope_key] = alive
+        else:
+            self._events.pop(scope_key, None)
+        return alive
+
+    def remaining(self, scope_key: str, *, limit_per_min: int, now_ts: float | None = None) -> int | None:
+        limit = int(limit_per_min)
+        if limit <= 0:
+            return None
+        current = monotonic() if now_ts is None else float(now_ts)
+        alive = self._prune(str(scope_key), current)
+        return max(0, limit - len(alive))
+
+    def record(self, scope_key: str, *, count: int = 1, now_ts: float | None = None) -> None:
+        hits = max(0, int(count))
+        if hits <= 0:
+            return
+        key = str(scope_key)
+        current = monotonic() if now_ts is None else float(now_ts)
+        alive = list(self._prune(key, current))
+        alive.extend([current] * hits)
+        self._events.pop(key, None)
+        self._events[key] = alive[-128:]
+        while len(self._events) > self._max_scopes:
+            self._events.pop(next(iter(self._events)))
+
+
 class RecentPokeReplyBuffer:
     """Bounded per-scope TTL ring buffer of recent poke replies to prevent mode collapse."""
 
@@ -424,6 +532,9 @@ class PokeReplyJob:
     recent_context: str = ""
     poker_label: str = ""
     super_poke: bool = False
+    recent_count: int = 1
+    poke_back_times: int = 0
+    poke_intensity: str = "normal"
 
 
 class PokeReplyModel:
@@ -458,7 +569,8 @@ class PokeReplyModel:
         return True
 
     async def reply(self, context, role_instruction, event_key, *, mode: str = "reply",
-                    recent_context: str = "", poker_label: str = "", super_poke: bool = False):
+                    recent_context: str = "", poker_label: str = "", super_poke: bool = False,
+                    recent_count: int = 1, poke_back_times: int = 0, poke_intensity: str = "normal"):
         """Run one supervised poke reply attempt and return its text.
 
         The empty string means the model deliberately chose not to join a
@@ -474,9 +586,11 @@ class PokeReplyModel:
         if not isinstance(context, TaskContext) or not isinstance(role_instruction, str) or not role_instruction.strip():
             raise TaskError("poke_model_context_invalid", "the original role context is unavailable")
         task_id = ("poke-context-reply-" if mode == "context" else "poke-reply-") + digest(event_key)
+        normalized_intensity = poke_intensity if poke_intensity in POKE_BACK_INTENSITIES else "normal"
         job = PokeReplyJob(context, role_instruction, event_key, mode,
                            str(recent_context or "").strip(), str(poker_label or "").strip(),
-                           bool(super_poke))
+                           bool(super_poke), recent_count,
+                           max(0, int(poke_back_times or 0)), normalized_intensity)
         self.pending[task_id] = job
         invocation = asyncio.current_task()
         self.invocations.add(invocation)
@@ -514,10 +628,16 @@ class PokeReplyModel:
         trigger = BackgroundPromptTrigger("poke-" + digest(job.event_key), job.context.actor.principal,
                                           job.context.scope, at)
         poker_label = str(getattr(job, "poker_label", "") or "").strip()
-        if poker_label:
-            notice_text = f"「{poker_label}」刚刚轻轻戳了你一下。"
-        else:
-            notice_text = "对方刚刚轻轻戳了你一下。"
+        notice_text = f"「{poker_label}」刚刚戳了你一下。" if poker_label else "对方刚刚戳了你一下。"
+        if job.recent_count > 1:
+            notice_text += f"这是对方在本会话近十分钟内第 {job.recent_count} 次戳你。"
+        poke_back_times = max(0, int(getattr(job, "poke_back_times", 0) or 0))
+        if poke_back_times >= 4:
+            notice_text += f"你这轮决定一口气连戳回去 {poke_back_times} 下反击。"
+        elif poke_back_times >= 2:
+            notice_text += f"你这轮决定顺手连戳回去 {poke_back_times} 下逗逗对方。"
+        elif poke_back_times == 1:
+            notice_text += "你这轮顺手回戳了对方 1 下。"
         role_state = getattr(self.app, "role_state", None)
         if role_state is not None:
             try:
@@ -546,7 +666,10 @@ class PokeReplyModel:
         scope_key = str(getattr(job.context.scope, "key", None) or job.context.key)
         if not context_mode:
             flavor_hint = PokePolicy.pick_flavor_hint(
-                job.event_key, super_poke=bool(getattr(job, "super_poke", False)))
+                job.event_key,
+                super_poke=bool(getattr(job, "super_poke", False)),
+                intensity=str(getattr(job, "poke_intensity", "normal") or "normal"),
+            )
             notice_text += "\n本轮互动风味参考：" + flavor_hint
         recent_used = self._recent_replies.recent(scope_key, at=at)
         if recent_used:

@@ -17,6 +17,7 @@ from .schemas import (
     MULTIMODAL_GATE_CHOICES,
     PASSIVE_POSTURE_CHOICES,
     POKE_ACTION_CHOICES,
+    POKE_BACK_INTENSITY_CHOICES,
     POKE_CONTEXT_GATE_CHOICES,
     PRIVATE_CLOSING_CHOICES,
     PROACTIVE_JUDGE_PRESCREEN_CHOICES,
@@ -256,14 +257,29 @@ POKE_ACTION_QUESTION = {
     "poke_action": {
         "type": "choice",
         "instructions": (
-            "收到一次戳一戳/拍一拍互动。结合聊天场景（私聊/群聊）、对方是否为核心对象、近期被戳次数与角色当下状态（心情/精力/忙碌），"
-            "选择最自然的动作。只允许从当前开放的选项中挑选，避免每次机械重复同一种反应。"
+            "收到一次戳一戳互动。结合场景（私聊/群聊）、双方亲密层级（relationship_tier / poker_is_core）、"
+            "单人与全群近期被戳频次、角色当下精力与心情，以及最近聊天氛围，选出最像真人此刻自然反应的动作。"
         ),
         "criteria": {
-            "ignore": "忽略：角色正忙/很累、群聊连续刷屏被戳、或此时安静不理更自然。",
-            "poke_back_only": "仅回戳：俏皮轻松地回戳对方，不额外发文字消息。",
-            "reply_only": "仅文字回复：说一句简短自然的文字回应，不再戳回去。",
-            "reply_and_poke_back": "回复并回戳：亲近活跃的互动，文字回应并同时回戳对方。",
+            "ignore": "不予理会：角色正困倦忙碌、群内多人起哄刷屏、关系尚浅或此时安静装没看见更自然。",
+            "poke_back_only": "仅回戳：懒得打字或默契斗气，直接动手戳回去表态，不发文字。",
+            "reply_only": "仅文字回复：随口吐槽、应声或接着聊正事，不动手戳回去。",
+            "reply_and_poke_back": "回复并回戳：互动兴致在线、熟稔玩闹或傲娇回敬，嘴上接话同时戳回去。",
+        },
+    }
+}
+
+POKE_BACK_INTENSITY_QUESTION = {
+    "poke_back_intensity": {
+        "type": "choice",
+        "instructions": (
+            "若本轮回戳对方，结合亲密层级、近期连续被戳次数、角色精力心情与刚才的聊天氛围，"
+            "判断回戳的连击强度（常规单戳、俏皮小连戳、或上头五连暴击）。"
+        ),
+        "criteria": {
+            "normal": "常规轻戳（1 下）：日常随手回礼、精力平平、正聊正事或普通熟人分寸。",
+            "playful_burst": "俏皮轻连戳（2–3 下）：气氛轻松互逗、傲娇小回敬，或对方刚连戳两三下勾起互动兴致。",
+            "super_burst": "上头连戳暴击（4–5 下）：核心或极亲近对象反复撩拨把人逗炸毛、玩闹彻底上头，或心情极佳精力充沛时的全力反击。",
         },
     }
 }
@@ -284,17 +300,26 @@ POKE_CONTEXT_GATE_QUESTION = {
 }
 
 
-def poke_action_question(facts=None):
-    """Build a single-head 4-way poke_action question filtered by allowed actions."""
-    question = deepcopy(POKE_ACTION_QUESTION["poke_action"])
+def poke_action_questions(facts=None, *, include_intensity: bool = True):
+    """Build single-pass Laya questions for poke_action (+ optional poke_back_intensity)."""
+    action_q = deepcopy(POKE_ACTION_QUESTION["poke_action"])
     allowed = tuple(item for item in ((facts or {}).get("allowed_actions") or ()) if item in POKE_ACTION_CHOICES)
     if allowed:
-        question["criteria"] = {key: value for key, value in question["criteria"].items() if key in allowed}
-    return {"poke_action": question}
+        action_q["criteria"] = {key: value for key, value in action_q["criteria"].items() if key in allowed}
+    questions = {"poke_action": action_q}
+    can_poke_back = not allowed or ("poke_back_only" in allowed or "reply_and_poke_back" in allowed)
+    if include_intensity and can_poke_back and (facts or {}).get("super_poke_enabled", False):
+        questions["poke_back_intensity"] = deepcopy(POKE_BACK_INTENSITY_QUESTION["poke_back_intensity"])
+    return questions
+
+
+def poke_action_question(facts=None):
+    """Build a single-head 4-way poke_action question filtered by allowed actions."""
+    return poke_action_questions(facts, include_intensity=False)
 
 
 def render_poke_action_state(facts):
-    """Render compact companion state for fast single-head poke_action classification."""
+    """Render compact companion state for fast single-pass poke_action (+ intensity) classification."""
     scope_kind = "group" if str(facts.get("scope_kind", "")) == "group" else "private"
     poke_context = {
         "scope_kind": scope_kind,
@@ -302,6 +327,19 @@ def render_poke_action_state(facts):
         "recent_poke_count": max(0, int(facts.get("recent_poke_count") or 0)),
         "poke_response_mode": str(facts.get("poke_response_mode") or "independent")[:32],
     }
+    tier = str(facts.get("relationship_tier") or "").strip()[:24]
+    if tier:
+        poke_context["relationship_tier"] = tier
+    if facts.get("recent_scope_poke_count") is not None:
+        try:
+            poke_context["recent_scope_poke_count"] = max(0, int(facts.get("recent_scope_poke_count") or 0))
+        except (TypeError, ValueError):
+            pass
+    if isinstance(facts.get("super_poke_cooldown_ready"), bool):
+        poke_context["super_poke_cooldown_ready"] = facts["super_poke_cooldown_ready"]
+    atmosphere = str(facts.get("recent_chat_atmosphere") or "").strip()[:300]
+    if atmosphere:
+        poke_context["recent_chat_atmosphere"] = atmosphere
     allowed = [item for item in (facts.get("allowed_actions") or ()) if item in POKE_ACTION_CHOICES]
     if allowed:
         poke_context["allowed_actions"] = allowed
@@ -314,7 +352,12 @@ def render_poke_action_state(facts):
     }
     if isinstance(role_state, dict) and role_state:
         model_facts["role_state_summary"] = _clean(role_state)
-    return json.dumps({"facts": model_facts, "decision_fields": ["poke_action"]},
+    decision_fields = (
+        ["poke_action", "poke_back_intensity"]
+        if facts.get("super_poke_enabled") is True
+        else ["poke_action"]
+    )
+    return json.dumps({"facts": model_facts, "decision_fields": decision_fields},
                       ensure_ascii=False, separators=(",", ":"))
 
 
@@ -840,11 +883,11 @@ def render_model_state(state: str) -> str:
             val = facts.get(key)
             if isinstance(val, str) and val.strip():
                 model[key] = val.strip()[:1200]
-    if document.get("decision_fields") in (["poke_action"], ["poke_context_join"]):
+    fields_list = document.get("decision_fields", [])
+    if any(field in ("poke_action", "poke_back_intensity", "poke_context_join") for field in fields_list):
         poke_context = facts.get("poke_context")
         if isinstance(poke_context, dict) and poke_context:
             model["poke_context"] = _clean(poke_context)
-    fields_list = document.get("decision_fields", [])
     if len(fields_list) == 1 and fields_list[0] in QZONE_GATE_QUESTIONS:
         if facts.get("qzone_gate_kind"):
             model["qzone_gate_kind"] = str(facts["qzone_gate_kind"])[:40]

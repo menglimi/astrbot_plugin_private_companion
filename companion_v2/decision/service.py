@@ -17,7 +17,18 @@ import threading
 from time import perf_counter
 from uuid import uuid4
 
-from .client import LayaClientError, LayaDecisionClient, error_http_status
+from .client import (
+    ALL_LAYA_LANES,
+    LANE_BACKGROUND_COMPANION,
+    LANE_BACKGROUND_MEMORY,
+    LANE_REALTIME_CHAT,
+    LayaClientError,
+    LayaDecisionClient,
+    coerce_positive_timeout,
+    error_http_status,
+    infer_laya_lane,
+    normalize_laya_lane,
+)
 from .contract import LayaDecision
 from .store import MODE_MODELS, LayaSettingsStore
 from companion_v2.foundation.refs import ScopeRef
@@ -671,7 +682,7 @@ class LayaDecisionService:
     def __init__(self, store: LayaSettingsStore, *, runtime=None, origin_key=None,
                  scope=None, client_factory=None, astrbot_context=None,
                  onnx_available_fn=None, record_ledger: bool = True,
-                 mutate_breaker: bool = True):
+                 mutate_breaker: bool = True, default_lane: str | None = None):
         self.store = store
         self.runtime = runtime
         self.origin_key = str(origin_key) if origin_key else None
@@ -684,6 +695,7 @@ class LayaDecisionService:
         self.onnx_available_fn = onnx_available_fn
         self.record_ledger = bool(record_ledger)
         self.mutate_breaker = bool(mutate_breaker)
+        self.default_lane = normalize_laya_lane(default_lane) or LANE_REALTIME_CHAT
         self._last_recorded_event_id = None
 
     def set_trace(self, event_ref=None, source="conversation"):
@@ -717,18 +729,24 @@ class LayaDecisionService:
             logger.warning("Laya 决策应用结果写入失败 code=%s detail=%s",
                            type(error).__name__, _write_failure_detail(error))
 
-    def _breaker_state_for_values(self, values: dict) -> dict:
+    def _breaker_state_for_values(self, values: dict, *, lane: str | None = None) -> dict:
         breaker_fn = getattr(self.client_factory, "breaker_status", None)
         if not callable(breaker_fn):
             return _default_breaker_snapshot()
+        resolved_lane = normalize_laya_lane(lane) or LANE_REALTIME_CHAT
+        lane_isolation = bool(values.get("lane_isolation_enabled", True))
         try:
-            snap = breaker_fn(
-                mode=values.get("mode", "local"),
-                endpoint=values.get("endpoint", ""),
-                proxy=values.get("proxy", ""),
-                api_key=values.get("api_key", ""),
-                astrbot_provider_id=values.get("astrbot_provider_id", ""),
-            )
+            kwargs = {
+                "mode": values.get("mode", "local"),
+                "endpoint": values.get("endpoint", ""),
+                "proxy": values.get("proxy", ""),
+                "api_key": values.get("api_key", ""),
+                "astrbot_provider_id": values.get("astrbot_provider_id", ""),
+            }
+            if getattr(self.client_factory, "supports_lane_isolation", False):
+                kwargs["lane"] = resolved_lane
+                kwargs["lane_isolation_enabled"] = lane_isolation
+            snap = breaker_fn(**kwargs)
             if isinstance(snap, dict):
                 return {
                     "state": str(snap.get("state") or "closed"),
@@ -740,19 +758,31 @@ class LayaDecisionService:
             pass
         return _default_breaker_snapshot()
 
-    def breaker_state(self) -> dict:
-        """Return a secret-free snapshot of the active endpoint's circuit breaker."""
+    def breaker_state(self, *, lane: str | None = None) -> dict:
+        """Return a secret-free snapshot of the active endpoint+lane circuit breaker."""
         if not callable(getattr(self.client_factory, "breaker_status", None)):
             return _default_breaker_snapshot()
         try:
             raw_fast = getattr(self.store, "raw_fast", None)
             values = raw_fast() if callable(raw_fast) else self.store.raw()
-            return self._breaker_state_for_values(values)
+            return self._breaker_state_for_values(values, lane=lane)
         except Exception:
             pass
         return _default_breaker_snapshot()
 
-    def is_ready_fast(self) -> bool:
+    def lane_breaker_states(self) -> dict[str, dict]:
+        """Return secret-free circuit breaker snapshots for all three Laya lanes."""
+        try:
+            raw_fast = getattr(self.store, "raw_fast", None)
+            values = raw_fast() if callable(raw_fast) else self.store.raw()
+            return {
+                lane: self._breaker_state_for_values(values, lane=lane)
+                for lane in ALL_LAYA_LANES
+            }
+        except Exception:
+            return {lane: _default_breaker_snapshot() for lane in ALL_LAYA_LANES}
+
+    def is_ready_fast(self, *, lane: str | None = None) -> bool:
         """Pure-memory readiness check for hot paths (0 DB queries, 0 disk/HF scans)."""
         try:
             raw_fast = getattr(self.store, "raw_fast", None)
@@ -796,7 +826,7 @@ class LayaDecisionService:
         elif mode != "gemini_decision":
             if not str(values.get("endpoint") or "").strip():
                 return False
-        breaker = self._breaker_state_for_values(values)
+        breaker = self._breaker_state_for_values(values, lane=lane)
         if str(breaker.get("state") or "closed") == "open":
             return False
         return True
@@ -915,7 +945,11 @@ class LayaDecisionService:
         status["supports_multimodal"] = self._backend_supports_multimodal(raw_values)
         status["onnx_available"] = self._onnx_available()
         status["endpoint_configured"] = self._endpoint_configured(status)
-        status["breaker"] = self.breaker_state()
+        status["breaker"] = self.breaker_state(lane=LANE_REALTIME_CHAT)
+        status["lane_breakers"] = {
+            lane: self._breaker_state_for_values(raw_values, lane=lane)
+            for lane in ALL_LAYA_LANES
+        }
         return status
 
     def status(self) -> dict:
@@ -933,7 +967,7 @@ class LayaDecisionService:
                 pass
         return saved
 
-    def _client(self, values: dict) -> LayaDecisionClient:
+    def _client(self, values: dict, *, lane: str | None = None) -> LayaDecisionClient:
         if values["mode"] not in {"local", "gemini_decision", "astrbot"} and not values["endpoint"].strip():
             raise LayaClientError("laya_endpoint_missing",
                                   "远程、Jev 或 Workers AI 模式需要填写判断服务地址")
@@ -958,6 +992,12 @@ class LayaDecisionService:
             kwargs["astrbot_provider_id"] = str(values.get("astrbot_provider_id") or "").strip()
         if not self.mutate_breaker and getattr(self.client_factory, "supports_mutate_breaker", False):
             kwargs["mutate_breaker"] = False
+        if getattr(self.client_factory, "supports_lane_isolation", False):
+            kwargs["lane"] = normalize_laya_lane(lane) or self.default_lane
+            kwargs["lane_isolation_enabled"] = bool(values.get("lane_isolation_enabled", True))
+            fg_conc = values.get("foreground_max_concurrency", 8)
+            if isinstance(fg_conc, int) and not isinstance(fg_conc, bool):
+                kwargs["foreground_max_concurrency"] = fg_conc
         return self.client_factory(**kwargs)
 
     def supports_multimodal_images(self) -> bool:
@@ -1080,7 +1120,7 @@ class LayaDecisionService:
         started = perf_counter()
         client = None
         try:
-            client = self._client(values)
+            client = self._client(values, lane=LANE_BACKGROUND_COMPANION)
             choice = await client.classify_intervention(facts)
         except LayaClientError as error:
             if error.code in {"laya_initializing", "laya_gpu_unavailable", "laya_circuit_open"}:
@@ -1239,19 +1279,31 @@ class LayaDecisionService:
 
     async def classify_poke_action(self, facts: dict, *,
                                    timeout_seconds: float | None = None) -> dict:
-        """Run a fast single-head 4-way poke_action classification via Laya/JEV."""
+        """Run a fast single-pass poke_action (+ optional poke_back_intensity) classification via Laya/JEV."""
         values = await self._read_store_raw()
         if not values["enabled"]:
             await self._record_async(values, "skipped", 0, reason_code="laya_disabled")
             return {"status": "skipped", "reason": "laya_disabled"}
         started = perf_counter()
         client = None
+        intensity = "normal"
+        intensity_from_semantic = False
         try:
-            client = self._client(values)
-            if timeout_seconds is not None:
-                choice = await client.classify_poke_action(facts, timeout_seconds=timeout_seconds)
+            client = self._client(values, lane=LANE_REALTIME_CHAT)
+            dual_fn = getattr(client, "classify_poke_decision", None)
+            if isinstance(facts, dict) and facts.get("super_poke_enabled") is True and callable(dual_fn):
+                if timeout_seconds is not None:
+                    dual = await dual_fn(facts, timeout_seconds=timeout_seconds)
+                else:
+                    dual = await dual_fn(facts)
+                choice = dual["poke_action"]
+                intensity = str(dual.get("poke_back_intensity") or "normal")
+                intensity_from_semantic = bool(dual.get("intensity_from_semantic", False))
             else:
-                choice = await client.classify_poke_action(facts)
+                if timeout_seconds is not None:
+                    choice = await client.classify_poke_action(facts, timeout_seconds=timeout_seconds)
+                else:
+                    choice = await client.classify_poke_action(facts)
         except LayaClientError as error:
             if error.code in {"laya_initializing", "laya_gpu_unavailable", "laya_circuit_open"}:
                 await self._record_async(values, "skipped", round((perf_counter() - started) * 1000),
@@ -1272,8 +1324,17 @@ class LayaDecisionService:
             raise
         elapsed_ms = round((perf_counter() - started) * 1000)
         result = {"poke_action": choice}
+        if intensity_from_semantic:
+            result["poke_back_intensity"] = intensity
         await self._record_async(values, "ok", elapsed_ms, decision=result, trace=_intervention_trace(client))
-        return {"status": "ok", **result, "mode": values["mode"], "elapsed_ms": elapsed_ms}
+        return {
+            "status": "ok",
+            "poke_action": choice,
+            "poke_back_intensity": intensity,
+            "intensity_from_semantic": intensity_from_semantic,
+            "mode": values["mode"],
+            "elapsed_ms": elapsed_ms,
+        }
 
     async def classify_poke_context_gate(self, facts: dict, *,
                                          timeout_seconds: float | None = None) -> dict:
@@ -1317,7 +1378,8 @@ class LayaDecisionService:
 
     async def classify_choice(self, head: str, question: dict, state: str, *,
                               allowed_choices, timeout_seconds: float | None = None,
-                              logical_source: str | None = None) -> dict:
+                              logical_source: str | None = None,
+                              lane: str | None = None) -> dict:
         """Run one bounded single-head choice check (e.g. proactive cadence micro-judgments)."""
         values = await self._read_store_raw()
         explicit_source = str(logical_source or "").strip()
@@ -1327,13 +1389,18 @@ class LayaDecisionService:
             call_source = str(self.source)
         else:
             call_source = f"choice:{head}"
+        resolved_lane = infer_laya_lane(
+            logical_source=call_source,
+            lane=lane,
+            default_lane=LANE_BACKGROUND_COMPANION,
+        )
         if not values["enabled"]:
             await self._record_async(values, "skipped", 0, reason_code="laya_disabled", source=call_source)
             return {"status": "skipped", "reason": "laya_disabled"}
         started = perf_counter()
         client = None
         try:
-            client = self._client(values)
+            client = self._client(values, lane=resolved_lane)
             classify = getattr(client, "classify_choice", None)
             if not callable(classify):
                 await self._record_async(values, "skipped", round((perf_counter() - started) * 1000),
@@ -1378,7 +1445,7 @@ class LayaDecisionService:
         started = perf_counter()
         client = None
         try:
-            client = self._client(values)
+            client = self._client(values, lane=LANE_BACKGROUND_COMPANION)
             if timeout_seconds is not None:
                 choice = await client.classify_state_delta(facts, timeout_seconds=timeout_seconds)
             else:
@@ -1416,7 +1483,7 @@ class LayaDecisionService:
         started = perf_counter()
         client = None
         try:
-            client = self._client(values)
+            client = self._client(values, lane=LANE_BACKGROUND_COMPANION)
             if timeout_seconds is not None:
                 choice = await client.classify_qzone_gate(kind, facts, timeout_seconds=timeout_seconds)
             else:
@@ -1451,7 +1518,7 @@ class LayaDecisionService:
             return {"status": "skipped", "reason": "laya_disabled"}
         started = perf_counter()
         try:
-            result = await self._client(values).classify_dsh_task(summary)
+            result = await self._client(values, lane=LANE_BACKGROUND_COMPANION).classify_dsh_task(summary)
         except LayaClientError as error:
             if error.code == "laya_circuit_open":
                 await self._record_async(values, "skipped", round((perf_counter() - started) * 1000),
@@ -1479,6 +1546,8 @@ class LayaDecisionService:
         timeout_seconds: float | None = None,
         images=None,
         allow_partial: bool | None = None,
+        question_plan: dict | None = None,
+        lane: str | None = None,
     ) -> dict:
         """Run one bounded custom decision call (choice/noul/score, optional images)."""
         values = await self._read_store_raw()
@@ -1487,19 +1556,40 @@ class LayaDecisionService:
         started = perf_counter()
         client = None
         call_source = str(logical_source or self.source or "laya_gate")
+        resolved_lane = infer_laya_lane(
+            logical_source=call_source,
+            lane=lane,
+            default_lane=self.default_lane,
+        )
+
+        def diagnostics():
+            trace = _intervention_trace(client) or {}
+            if question_plan:
+                trace["processing"] = {**(trace.get("processing") or {}), "question_plan": question_plan}
+            return trace
         try:
-            client = self._client(values)
+            client = self._client(values, lane=resolved_lane)
             classify = getattr(client, "classify_questions", None)
             if not callable(classify):
                 return {"status": "skipped", "reason": "laya_custom_questions_unsupported"}
             if images and not getattr(client, "supports_multimodal_images", False):
                 return {"status": "skipped", "reason": "laya_multimodal_unsupported"}
-            options = {"timeout_seconds": timeout_seconds}
+            explicit_timeout = coerce_positive_timeout(timeout_seconds)
+            options = {"timeout_seconds": explicit_timeout}
             if images is not None:
                 options["images"] = images
             if allow_partial is True or (allow_partial is None and call_source == "turn_intent_bundle"):
                 options["allow_partial"] = True
-            raw = await classify(state, questions, **options)
+            request = classify(state, questions, **options)
+            if question_plan and explicit_timeout is not None:
+                try:
+                    # Leave headroom above explicit_timeout so inner LayaDecisionClient._invoke
+                    # fires its own TimeoutError first and records the failure on its breaker.
+                    raw = await asyncio.wait_for(request, explicit_timeout + 0.35)
+                except asyncio.TimeoutError as exc:
+                    raise LayaClientError("laya_inference_timeout", "本轮意图判断超时") from exc
+            else:
+                raw = await request
             elapsed_ms = round((perf_counter() - started) * 1000)
             answers = raw.get("answers") if isinstance(raw, dict) and isinstance(raw.get("answers"), dict) else {}
             summary = {
@@ -1801,6 +1891,9 @@ class LayaDecisionService:
                        if reason_code else None)
         trace = trace if isinstance(trace, dict) else {}
         processing = dict(trace.get("processing") or {})
+        request_doc = trace.get("request")
+        if isinstance(request_doc, dict) and isinstance(request_doc.get("lane"), str) and "lane" not in processing:
+            processing["lane"] = request_doc["lane"]
         processing.update({"status": status, "reason_code": reason_code})
         if isinstance(http_status, int) and not isinstance(http_status, bool) and 100 <= http_status <= 599:
             processing["http_status"] = http_status

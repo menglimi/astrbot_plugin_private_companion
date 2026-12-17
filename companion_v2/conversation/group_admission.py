@@ -507,6 +507,19 @@ class GroupReplyAdmission:
                 saved.update(state="completed", completed_at=stamp(at))
             self._save_core_turns(connection, context, turns)
         if rhythm_record is not None:
+            try:
+                from . import group_topic_gate
+                group_topic_gate.commit_reply(
+                    self.runtime,
+                    context,
+                    at=at,
+                    reason=str(saved.get("reason") or ""),
+                    sender=str(saved.get("speaker_id") or ""),
+                    event_id=event_id,
+                    only_if_initialized=True,
+                )
+            except Exception:
+                pass
             effective_talk, forced = rhythm_record
             self.record_rhythm_bot_turn(
                 context,

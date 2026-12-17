@@ -4,6 +4,17 @@ The plugin ships typed-question adapters only. Laya's Python package is
 installed in the AstrBot runtime, and checkpoints are fetched by Laya itself.
 """
 
+from .client import (
+    ALL_LAYA_LANES,
+    LANE_BACKGROUND_COMPANION,
+    LANE_BACKGROUND_MEMORY,
+    LANE_REALTIME_CHAT,
+    coerce_positive_timeout,
+    expand_outer_timeout,
+    infer_laya_lane,
+    normalize_laya_lane,
+    resolve_effective_timeout,
+)
 from .contract import (
     DECISION_FIELDS,
     LayaDecision,
@@ -36,8 +47,12 @@ from .turn_intent_bundle import (
 )
 
 __all__ = [
+    "ALL_LAYA_LANES",
     "DECISION_FIELDS",
     "DecisionContractError",
+    "LANE_BACKGROUND_COMPANION",
+    "LANE_BACKGROUND_MEMORY",
+    "LANE_REALTIME_CHAT",
     "LAYA_DECISION_PORT_ATTR",
     "LayaDecision",
     "LayaDecisionPort",
@@ -45,17 +60,22 @@ __all__ = [
     "LayaSettingsStore",
     "TurnIntentBundle",
     "clear_laya_settings_cache",
+    "coerce_positive_timeout",
     "coerce_turn_intent_bundle",
     "compose_turn_intent_questions",
     "deterministic_skip_reason",
+    "expand_outer_timeout",
     "flush_laya_ledger",
     "flush_laya_ledger_async",
     "get_registered_laya_decision_port",
     "has_hard_crisis_signal",
+    "infer_laya_lane",
+    "normalize_laya_lane",
     "parse_decision",
     "parse_turn_intent_bundle",
     "register_laya_decision_port",
     "render_turn_intent_state",
+    "resolve_effective_timeout",
     "shutdown_laya_ledger_writer",
     "shutdown_laya_ledger_writer_async",
     "unregister_laya_decision_port",
