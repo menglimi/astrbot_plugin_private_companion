@@ -775,7 +775,18 @@ class GroupMaxToolStepsTests(unittest.IsolatedAsyncioTestCase):
         # taking the whole host-options page down.
         self.assertEqual(view["group_tool_budget"], {"group_max_tool_steps": 4,
                                                      "group_tool_discovery_enabled": False,
+                                                     "tool_result_compaction_enabled": False,
+                                                     "tool_result_compaction_min_chars": 2000,
+                                                     "tool_result_compaction_max_chars": 600,
                                                      "tool_result_compaction_preset": "off"})
+        # Legacy AstrBot JSON defaults (enabled=False, 2000, 600) must NOT silently
+        # suppress conservative_lossless once the user selects that preset.
+        controller.config["runtime"].update({
+            "tool_result_compaction_enabled": False,
+            "tool_result_compaction_min_chars": 2000,
+            "tool_result_compaction_max_chars": 600,
+        })
+        view = api._view()
         updated = api._configure("admin", "group_tool_budget", {
             "edit_token": view["edit_tokens"]["group_tool_budget"],
             "changes": {"group_tool_discovery_enabled": True, "tool_result_compaction_preset": "conservative_lossless"},
@@ -784,6 +795,23 @@ class GroupMaxToolStepsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(updated["group_tool_budget"]["tool_result_compaction_preset"], "conservative_lossless")
         self.assertEqual(updated["group_tool_budget"]["group_max_tool_steps"], 4, "partial saves keep the step cap")
         self.assertEqual(saved_configs[-1]["runtime"]["group_tool_discovery_enabled"], True)
+        self.assertTrue(updated["group_tool_budget"]["tool_result_compaction_enabled"])
+        self.assertEqual(updated["group_tool_budget"]["tool_result_compaction_min_chars"], 3500)
+        self.assertEqual(updated["group_tool_budget"]["tool_result_compaction_max_chars"], 800)
+        # Explicitly turning off tool_result_compaction_enabled transitions preset back to off.
+        customized = api._configure("admin", "group_tool_budget", {
+            "edit_token": updated["edit_tokens"]["group_tool_budget"],
+            "changes": {"tool_result_compaction_min_chars": 4500, "tool_result_compaction_enabled": False}})
+        self.assertFalse(customized["group_tool_budget"]["tool_result_compaction_enabled"])
+        self.assertEqual(customized["group_tool_budget"]["tool_result_compaction_preset"], "off")
+        self.assertEqual(customized["group_tool_budget"]["tool_result_compaction_min_chars"], 4500)
+        updated = api._configure("admin", "group_tool_budget", {
+            "edit_token": customized["edit_tokens"]["group_tool_budget"],
+            "changes": {"tool_result_compaction_preset": "conservative_lossless"},
+            "reset": ["tool_result_compaction_min_chars", "tool_result_compaction_enabled"]})
+        self.assertNotIn("tool_result_compaction_enabled", saved_configs[-1]["runtime"])
+        self.assertTrue(updated["group_tool_budget"]["tool_result_compaction_enabled"])
+        self.assertEqual(updated["group_tool_budget"]["tool_result_compaction_min_chars"], 3500)
         for bad_changes in ({"group_tool_discovery_enabled": "yes"},
                             {"tool_result_compaction_preset": "aggressive"},
                             {"post_reply_sticker_enabled": True}):

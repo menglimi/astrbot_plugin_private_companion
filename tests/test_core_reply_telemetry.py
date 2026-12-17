@@ -1,6 +1,7 @@
 """Core measurements preserve native behavior and report only observed evidence."""
 
 import asyncio
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta
 import json
@@ -9,7 +10,40 @@ import unittest
 from unittest.mock import patch
 
 from astrbot.core.provider.entities import TokenUsage
-from astrbot.core.pipeline.process_stage.follow_up import _ACTIVE_AGENT_RUNNERS
+from astrbot_host.astrbot_compat import active_host_runners
+
+
+@contextmanager
+def bind_active_core_runner(event, run_context, runner):
+    registry = active_host_runners()
+    had_prev = False
+    prev = None
+    umo = getattr(event, "unified_msg_origin", None)
+    if registry is not None and umo is not None:
+        had_prev = umo in registry
+        prev = registry.get(umo)
+        registry[umo] = runner
+    ctx = getattr(run_context, "context", None)
+    had_turn = hasattr(ctx, "_output_turn") if ctx is not None else False
+    prev_turn = getattr(ctx, "_output_turn", None) if ctx is not None else None
+    if ctx is not None:
+        setattr(ctx, "_output_turn", NS(session=NS(_runner=runner)))
+    try:
+        yield runner
+    finally:
+        if ctx is not None:
+            if had_turn:
+                setattr(ctx, "_output_turn", prev_turn)
+            else:
+                try:
+                    delattr(ctx, "_output_turn")
+                except AttributeError:
+                    pass
+        if registry is not None and umo is not None:
+            if had_prev:
+                registry[umo] = prev
+            else:
+                registry.pop(umo, None)
 from astrbot_host.core_reply import (
     CORE_REPLY_CONTEXT_EXTRA, activate_core_reply_delivery_guard, prepare_core_reply_event,
     inject_core_reply_prompt,
@@ -228,8 +262,7 @@ class CoreReplyTelemetryTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
         return event, prepared, req
 
     def register(self, event, runner):
-        _ACTIVE_AGENT_RUNNERS[event.unified_msg_origin] = runner
-        self.addCleanup(_ACTIVE_AGENT_RUNNERS.pop, event.unified_msg_origin, None)
+        self.enterContext(bind_active_core_runner(event, runner.run_context, runner))
         observe_core_agent_begin(event, runner.run_context)
 
     def flush(self, *, reversed_order=False):
@@ -456,8 +489,7 @@ class CoreReplyTelemetryTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
         event, prepared, req = await self.prepare("fallback-observation")
         runner = NS(run_context=NS(context=NS(event=event)), provider=NS(provider_config={"id": "fallback-provider"}),
                     stats=NS(token_usage=TokenUsage(input_other=200, output=30), duration=0.2, time_to_first_token=0))
-        _ACTIVE_AGENT_RUNNERS[event.unified_msg_origin] = runner
-        self.addCleanup(_ACTIVE_AGENT_RUNNERS.pop, event.unified_msg_origin, None)
+        self.enterContext(bind_active_core_runner(event, runner.run_context, runner))
         observe_core_agent_begin(event, runner.run_context)
         observe_core_llm_response(event, response(100, 20))
         observe_core_agent_done(event, runner.run_context, response(100, 20))
@@ -514,8 +546,7 @@ class CoreReplyTelemetryTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
         event, prepared, req = await self.prepare("own-event")
         other = self.event(identifier="concurrent-other-event")
         runner = NativeRunnerFixture(other, req, [[response()]])
-        _ACTIVE_AGENT_RUNNERS[event.unified_msg_origin] = runner
-        self.addCleanup(_ACTIVE_AGENT_RUNNERS.pop, event.unified_msg_origin, None)
+        self.enterContext(bind_active_core_runner(event, runner.run_context, runner))
         observe_core_agent_begin(event, runner.run_context)
         self.assertNotIn("_iter_llm_responses", runner.__dict__)
         observe_core_llm_response(event, response(cached=0))
@@ -659,8 +690,7 @@ class CoreReplyTelemetryTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
         runner = ToolLoopAgentRunner()
         await runner.reset(provider=provider, request=req, run_context=ContextWrapper(context=NS(event=event)),
                            tool_executor=NS(), agent_hooks=Hooks())
-        _ACTIVE_AGENT_RUNNERS[event.unified_msg_origin] = runner
-        self.addCleanup(_ACTIVE_AGENT_RUNNERS.pop, event.unified_msg_origin, None)
+        self.enterContext(bind_active_core_runner(event, runner.run_context, runner))
         results = [item async for item in runner.step()]
         self.assertTrue(runner.done())
         self.assertIs(runner.get_final_llm_resp(), final)
@@ -700,6 +730,156 @@ class CoreReplyTelemetryTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
         report = self.report(first)["usage_sources"]["astrbot_core"]
         self.assertEqual(report["cache_diagnostics"]["daily"][0]["baseline_calls"], 2)
         self.assertEqual(report["cache_diagnostics"]["daily"][0]["compared_calls"], 0)
+
+    async def test_deferred_wire_tool_set_eliminates_15k_candidate_tool_overestimation(self):
+        """Telemetry must estimate request_est_tokens from actual wire_tool_set (e.g., 6 sent tools)
+        instead of the 66/110 candidate tools on req.func_tool, removing 15K+ token inflation.
+        """
+        from astrbot.core.agent.deferred_tools import DeferredToolSession
+        from astrbot.core.agent.hooks import BaseAgentRunHooks
+        from astrbot.core.agent.run_context import ContextWrapper
+        from astrbot.core.agent.runners.tool_loop_agent_runner import ToolLoopAgentRunner
+        from astrbot.core.agent.tool import FunctionTool, ToolSet
+        from astrbot.core.provider.entities import LLMResponse, ProviderRequest
+
+        class _BigSchemaTool(FunctionTool):
+            def __init__(self, name: str):
+                super().__init__(
+                    name=name,
+                    description=(
+                        f"Rich tool schema for {name}. "
+                        + ("Detailed invocation semantics, constraints, and examples. " * 12)
+                    ),
+                    parameters={
+                        "type": "object",
+                        "properties": {
+                            "query": {"type": "string", "description": "Primary lookup query " * 10},
+                            "scope": {"type": "string", "description": "Target execution scope " * 10},
+                            "options": {"type": "object", "description": "Structured options block " * 10},
+                        },
+                        "required": ["query"],
+                    },
+                )
+
+            async def call(self, context, **kwargs):
+                return "{}"
+
+        # 4 core pinned tools + 66 deferred tools = 70 candidates (>15K candidate tool tokens).
+        pinned_names = ("send_message_to_user", "astr_kb_search", "web_search", "read_tool_output")
+        candidate_tools = [
+            *(_BigSchemaTool(name) for name in pinned_names),
+            *(_BigSchemaTool(f"plugin_deferred_tool_{idx:03d}") for idx in range(66)),
+        ]
+        full_toolset = ToolSet(tools=candidate_tools)
+        deferred_session = DeferredToolSession.from_tool_set(full_toolset)
+        self.assertEqual(len(deferred_session.wire_tool_set.tools), 6)  # 4 pinned + search + invoke
+
+        event, prepared, _ = await self.prepare("wire-toolset-est")
+        req = ProviderRequest(
+            system_prompt="稳定系统提示词",
+            prompt="帮我查一下今天的天气",
+            model="real-model",
+            func_tool=full_toolset,
+        )
+        # Re-capture request_hook_signature with the 70-tool candidate catalog for comparison.
+        prepare_state = event.get_extra(CORE_REPLY_TELEMETRY_EXTRA)
+        from astrbot_host.core_reply_telemetry import _request_signature
+        candidate_sig = _request_signature(req)
+        self.assertEqual(candidate_sig["tool_count"], 70)
+        self.assertGreater(candidate_sig["tool_est_tokens"], 15_000)
+
+        final = LLMResponse(
+            role="assistant",
+            completion_text="今天天气晴朗。",
+            usage=TokenUsage(input_other=1200, output=20),
+            raw_completion={"usage": {"prompt_tokens": 1200, "completion_tokens": 20}},
+        )
+
+        async def text_chat(**kwargs):
+            return final
+
+        provider = NS(
+            provider_config={"id": "actual-core"},
+            get_model=lambda: "real-model",
+            text_chat=text_chat,
+        )
+
+        class Hooks(BaseAgentRunHooks):
+            async def on_agent_begin(inner, context):
+                observe_core_agent_begin(event, context)
+
+            async def on_agent_done(inner, context, response_obj):
+                from astrbot_host.core_reply_tool_dispatch import restore_core_tool_dispatch
+                restore_core_tool_dispatch(event, context)
+                observe_core_agent_done(event, context, response_obj)
+
+        runner = ToolLoopAgentRunner()
+        await runner.reset(
+            provider=provider,
+            request=req,
+            run_context=ContextWrapper(context=NS(event=event)),
+            tool_executor=NS(),
+            agent_hooks=Hooks(),
+            tool_schema_mode="deferred_tool_search",
+        )
+        self.enterContext(bind_active_core_runner(event, runner.run_context, runner))
+        _ = [item async for item in runner.step()]
+        self.flush()
+
+        saved = observations_for_role(self.app.runtime, prepared["context"])[0]
+        wire_sig = saved["requests"][0]["signature"]
+        self.assertEqual(wire_sig["tool_count"], 6)
+        self.assertLess(wire_sig["tool_est_tokens"], 3000)
+        # Eliminated >15,000 tokens of phantom candidate-tool inflation!
+        saved_est_inflation = candidate_sig["request_est_tokens"] - wire_sig["request_est_tokens"]
+        self.assertGreater(saved_est_inflation, 15_000)
+        self.assertEqual(
+            wire_sig["request_est_tokens"],
+            wire_sig["system_est_tokens"]
+            + wire_sig["message_est_tokens"]
+            + wire_sig["context_est_tokens"]
+            + wire_sig["tool_est_tokens"],
+        )
+
+        # Also verify fallback/receipt reconciliation when a custom runner lacks _func_tool_for_provider
+        # and only reports candidate_tools=70, sent_tools=6 (or sent_tools=0) on the response!
+        ev_fb, prep_fb, _ = await self.prepare("wire-toolset-fallback-reconcile")
+        req_fb = NS(
+            system_prompt="稳定系统提示词",
+            prompt="你好",
+            contexts=[],
+            model="real-model",
+            func_tool=full_toolset,
+            image_urls=[],
+            audio_urls=[],
+            extra_user_content_parts=[],
+        )
+        resp_6 = response(inputs=1200, output=20, cached=0)
+        resp_6.candidate_tools, resp_6.sent_tools = 70, 6
+        resp_0 = response(inputs=400, output=10, cached=0)
+        resp_0.candidate_tools, resp_0.sent_tools = 70, 0
+        custom_runner = NativeRunnerFixture(ev_fb, req_fb, [[resp_6], [resp_0]])
+        self.register(ev_fb, custom_runner)
+        for _ in range(2):
+            async for _item in custom_runner.step():
+                pass
+        self.flush()
+        saved_fb = next(
+            row for row in observations_for_role(self.app.runtime, prep_fb["context"])
+            if row["turn_id"] == prep_fb["turn_id"]
+        )
+        sig_6 = saved_fb["requests"][0]["signature"]
+        sig_0 = saved_fb["requests"][1]["signature"]
+        self.assertEqual(sig_6["tool_count"], 6)
+        self.assertGreater(candidate_sig["tool_est_tokens"] - sig_6["tool_est_tokens"], 15_000)
+        self.assertEqual(sig_0["tool_count"], 0)
+        self.assertEqual(sig_0["tool_est_tokens"], 0)
+        self.assertEqual(sig_0["tool_bytes"], 0)
+        self.assertEqual(sig_0["tools_hash"], digest([]))
+        self.assertEqual(
+            sig_0["request_est_tokens"],
+            sig_0["system_est_tokens"] + sig_0["message_est_tokens"] + sig_0["context_est_tokens"],
+        )
 
 
 if __name__ == "__main__":

@@ -480,6 +480,9 @@ class PrivateCompanionV2StagingPlugin(Star):
             self._imports_retired = True
 
     def _save_plugin_config(self, candidate: dict[str, Any]) -> None:
+        from .astrbot_host.settings import normalize_legacy_model_fallback_ids
+
+        normalize_legacy_model_fallback_ids(candidate)
         previous = dict(self.config)
         # Update keys in place before removing obsolete keys so concurrent readers
         # on the event loop never observe a clear() empty-dict window.
@@ -4748,13 +4751,22 @@ class PrivateCompanionV2StagingPlugin(Star):
 
     def _wire_compaction_runtime(self):
         runtime = getattr(self, "_core_wire_compaction_runtime", None)
-        shared_cards = getattr(getattr(getattr(self, "staging", None), "session", None), "group_topic_cards", None)
+        staging = getattr(self, "staging", None)
+        shared_cards = getattr(getattr(staging, "session", None), "group_topic_cards", None)
+        data_root = getattr(staging, "data_root", None)
+        cas_dir = (Path(data_root) / "tool_result_cas") if data_root is not None else None
         if runtime is None:
             from .astrbot_host.core_reply_wire_projection import WireCompactionRuntime
-            runtime = WireCompactionRuntime(group_topic_cards=shared_cards)
+            runtime = WireCompactionRuntime(
+                group_topic_cards=shared_cards,
+                cas_dir=cas_dir,
+            )
             self._core_wire_compaction_runtime = runtime
-        elif shared_cards is not None and runtime.group_topic_cards is not shared_cards:
-            runtime.group_topic_cards = shared_cards
+        else:
+            if shared_cards is not None and runtime.group_topic_cards is not shared_cards:
+                runtime.group_topic_cards = shared_cards
+            if cas_dir is not None and runtime.persistent_store is None:
+                runtime.attach_persistent_cas(cas_dir)
         return runtime
 
     # Keep tool order canonical here without mutating req.contexts in place;
@@ -5338,6 +5350,14 @@ class PrivateCompanionV2StagingPlugin(Star):
             if kv_guard is not None:
                 from .astrbot_host.kv_prefix_drift_guard import forget_core_request_kv_prefix_window
                 forget_core_request_kv_prefix_window(kv_guard, target=reset_target, event=event)
+            compaction_rt = getattr(self, "_core_wire_compaction_runtime", None)
+            if compaction_rt is not None:
+                umo = str(getattr(event, "unified_msg_origin", "") or "").strip()
+                if umo and hasattr(compaction_rt, "handle_store") and callable(getattr(compaction_rt.handle_store, "clear_scope", None)):
+                    try:
+                        compaction_rt.handle_store.clear_scope(umo, prefix_match=True)
+                    except Exception:
+                        pass
             logger.info("[CompanionV2] 窗口临时上下文已清理")
 
     async def terminate(self) -> None:

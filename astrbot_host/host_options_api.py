@@ -39,7 +39,7 @@ from .qq_pre_reply_reaction import (
     normalize_picker_mode,
     read_settings as read_qq_pre_reply_reaction_settings,
 )
-from .settings import DEFAULT_GROUP_MAX_TOOL_STEPS, GROUP_MAX_TOOL_STEPS_MAX
+from .settings import DEFAULT_GROUP_MAX_TOOL_STEPS, GROUP_MAX_TOOL_STEPS_MAX, parse_runtime_compaction_settings
 from .service_balance import (NEWAPI_DEFAULT_DIVISOR, configured_balance_port,
                               configured_balance_source, display_amount,
                               balance_observation_data, balance_failure_data,
@@ -58,8 +58,13 @@ POKE_FIELDS = frozenset(("enabled", "trigger_probability", "replies", "back_prob
                          "super_poke_enabled", "super_poke_probability",
                          "super_poke_times", "super_poke_cooldown_seconds"))
 FORWARD_FIELDS = frozenset(("max_forwards", "max_nodes", "max_depth", "parse_nested"))
+TOOL_RESULT_LIMITS = {
+    "tool_result_compaction_min_chars": (100, 100_000),
+    "tool_result_compaction_max_chars": (120, 8_000),
+}
 GROUP_TOOL_BUDGET_FIELDS = frozenset(("group_max_tool_steps", "group_tool_discovery_enabled",
-                                      "tool_result_compaction_preset"))
+                                      "tool_result_compaction_preset", "tool_result_compaction_enabled",
+                                      *TOOL_RESULT_LIMITS))
 TOOL_RESULT_COMPACTION_PRESETS = ("off", "conservative_lossless")
 QQ_REACTION_FIELDS = frozenset((
     "enabled",
@@ -146,7 +151,7 @@ def _apply_live_semantic_debounce(controller):
                 pass
 
 
-def _document(raw):
+def _document(raw, *, allow_reset=False):
     def unique(pairs):
         result = {}
         for key, value in pairs:
@@ -157,10 +162,13 @@ def _document(raw):
 
     value = json.loads(raw.decode("utf-8"), object_pairs_hook=unique,
                        parse_constant=lambda _: (_ for _ in ()).throw(ValueError("nonfinite value")))
-    if type(value) is not dict or set(value) != {"edit_token", "changes"}:
+    if type(value) is not dict or set(value) - ({"reset"} if allow_reset else set()) != {"edit_token", "changes"}:
         raise ValueError("unexpected fields")
+    reset = value.get("reset", [])
     if (type(value["edit_token"]) is not str or len(value["edit_token"]) != 64
-            or type(value["changes"]) is not dict or not value["changes"]):
+            or type(value["changes"]) is not dict or type(reset) is not list
+            or (not value["changes"] and not reset) or any(type(key) is not str for key in reset)
+            or set(reset).intersection(value["changes"]) or len(set(reset)) != len(reset)):
         raise ValueError("invalid edit token or changes")
     return value
 
@@ -241,8 +249,12 @@ class HostOptionsWebAPI:
             compaction = ("conservative_lossless"
                           if isinstance(raw_compaction, str)
                           and raw_compaction.strip().lower() == "conservative_lossless" else "off")
+            tool = parse_runtime_compaction_settings(config).tool_result
             group_tool_budget = {"group_max_tool_steps": raw_group_steps,
                                  "group_tool_discovery_enabled": discovery,
+                                 "tool_result_compaction_enabled": tool.enabled,
+                                 "tool_result_compaction_min_chars": tool.threshold_chars,
+                                 "tool_result_compaction_max_chars": tool.max_condensed_chars,
                                  "tool_result_compaction_preset": compaction}
         except (TaskError, TypeError, ValueError) as error:
             raise TaskError("host_options_invalid", "check the host voice, received-poke and forward settings") from error
@@ -396,7 +408,7 @@ class HostOptionsWebAPI:
                 raw = await request.body()
                 if len(raw) > (65536 if group == "balance" else 8192):
                     raise ValueError("request is too large")
-                data = _document(raw)
+                data = _document(raw, allow_reset=group == "group_tool_budget")
                 result = Outcome.success(WeatherHostSettings(self.controller).configure(data)
                     if group == "weather" else self._configure(operator, group, data))
                 invalidate_perception_cache(self.controller, "balance_config", "native_perception")
@@ -417,6 +429,7 @@ class HostOptionsWebAPI:
         if data["edit_token"] != token:
             raise TaskError("host_options_conflict", "settings changed in another editor; reload before saving")
         changes = data["changes"]
+        reset = data.get("reset", [])
         if group == "balance":
             return self._configure_balance(changes)
         if group == "laya_runtime":
@@ -426,7 +439,7 @@ class HostOptionsWebAPI:
                    "group_tool_budget": GROUP_TOOL_BUDGET_FIELDS,
                    "qq_pre_reply_reaction": QQ_REACTION_FIELDS,
                    "qq_emoji_react": QQ_EMOJI_REACT_FIELDS}[group]
-        if set(changes) - allowed:
+        if set(changes).union(reset) - allowed:
             raise TaskError("host_options_request_invalid", "only the listed host settings can be changed here")
 
         candidate = deepcopy(dict(self.controller.config))
@@ -462,20 +475,40 @@ class HostOptionsWebAPI:
             section = candidate.setdefault("runtime", {})
             if type(section) is not dict:
                 raise TaskError("host_options_invalid", "the runtime settings section has an invalid shape")
+            for field in reset:
+                section.pop(field, None)
             if "group_max_tool_steps" in changes:
                 steps = changes["group_max_tool_steps"]
                 if type(steps) is not int or not 0 <= steps <= GROUP_MAX_TOOL_STEPS_MAX:
                     raise TaskError("host_options_invalid", "group_max_tool_steps must be an integer between 0 and 256")
                 section["group_max_tool_steps"] = steps
-            if "group_tool_discovery_enabled" in changes:
-                if type(changes["group_tool_discovery_enabled"]) is not bool:
-                    raise TaskError("host_options_invalid", "group_tool_discovery_enabled must be boolean")
-                section["group_tool_discovery_enabled"] = changes["group_tool_discovery_enabled"]
+            for key in ("group_tool_discovery_enabled", "tool_result_compaction_enabled"):
+                if key in changes:
+                    if type(changes[key]) is not bool:
+                        raise TaskError("host_options_invalid", f"{key} must be boolean")
+                    section[key] = changes[key]
+            for key, (low, high) in TOOL_RESULT_LIMITS.items():
+                if key in changes:
+                    if type(changes[key]) is not int or not low <= changes[key] <= high:
+                        raise TaskError("host_options_invalid", f"{key} must be an integer between {low} and {high}")
+                    section[key] = changes[key]
             if "tool_result_compaction_preset" in changes:
                 if changes["tool_result_compaction_preset"] not in TOOL_RESULT_COMPACTION_PRESETS:
                     raise TaskError("host_options_invalid",
                                     "tool_result_compaction_preset must be off or conservative_lossless")
                 section["tool_result_compaction_preset"] = changes["tool_result_compaction_preset"]
+                if (
+                    changes["tool_result_compaction_preset"] == "conservative_lossless"
+                    and "tool_result_compaction_enabled" not in changes
+                    and section.get("tool_result_compaction_enabled") is False
+                ):
+                    section["tool_result_compaction_enabled"] = True
+            elif (
+                changes.get("tool_result_compaction_enabled") is False
+                and isinstance(section.get("tool_result_compaction_preset"), str)
+                and section["tool_result_compaction_preset"].strip().lower() == "conservative_lossless"
+            ):
+                section["tool_result_compaction_preset"] = "off"
             try:
                 self._validate_host_settings(candidate)
             except (TaskError, TypeError, ValueError) as error:

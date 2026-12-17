@@ -73,6 +73,7 @@ CORE_GROUP_NATIVE_NAMES: frozenset[str] = frozenset({
     "companion_v2_group_memory_remember",
     "companion_v2_reaction_search",
     "companion_v2_slang_search",
+    "companion_v2_read_tool_result",
     "astr_kb_search",
     TOOL_SEARCH_NAME,
 })

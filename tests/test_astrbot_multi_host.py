@@ -560,6 +560,26 @@ class MultiHostTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("max_segments", saved[-1]["segmentation"])
         self.assertNotIn("trigger_mode", saved[-1]["voice_reply"])
 
+    def test_repair_legacy_config_migrates_string_model_fallback_provider_ids_idempotently(self):
+        config = multi_config()
+        config["model"]["fallback_provider_ids"] = ""
+        controller = self.make_controller(config)
+        self.assertIsNone(controller.settings_error)
+
+        saved = []
+        controller.save_plugin_config = lambda candidate: saved.append(deepcopy(candidate))
+        repaired = controller.repair_legacy_config()
+
+        self.assertEqual(repaired, {"model": ["fallback_provider_ids"]})
+        self.assertEqual(controller.config["model"]["fallback_provider_ids"], [])
+        self.assertEqual(len(saved), 1)
+        self.assertEqual(saved[-1]["model"]["fallback_provider_ids"], [])
+        self.assertIsNone(controller.settings_error)
+
+        # Second startup repair is a strict no-op (no duplicate write).
+        self.assertEqual(controller.repair_legacy_config(), {})
+        self.assertEqual(len(saved), 1)
+
     async def test_reviewed_persona_mapping_uses_astrbot_current_provider_when_blank(self):
         self.native.get_all_providers = lambda: [self.native.provider]
         candidate = multi_config()

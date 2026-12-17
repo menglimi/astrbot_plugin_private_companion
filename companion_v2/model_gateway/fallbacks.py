@@ -1,12 +1,20 @@
 """Ordered model fallback IDs shared by saved routes and host defaults."""
 
+import re
+
 MAX_FALLBACK_PROVIDERS = 8
+_LEGACY_FALLBACK_SPLIT_RE = re.compile(r"[\r\n,，]+")
 
 
 def fallback_ids(value, *, strict=False):
-    """Read the legacy single ID, newline-separated task values, or a host list."""
+    """Read the legacy single ID, comma/newline-separated task values, or a host list."""
     if isinstance(value, str):
-        values = value.split("\n") if value.strip() else ()
+        if not value.strip():
+            values = ()
+        elif strict:
+            values = value.split("\n")
+        else:
+            values = _LEGACY_FALLBACK_SPLIT_RE.split(value)
     elif isinstance(value, (list, tuple)):
         values = value
     else:

@@ -477,35 +477,112 @@ def _request_signature(req):
     return _signature(_value(req, "model"), messages, _value(req, "func_tool"))
 
 
-def _runner_signature(runner, include_model):
+_UNSET_TOOLSET = object()
+
+
+def _wire_toolset_for_runner(runner, *, provider=None):
+    """Return the actual wire toolset sent to the provider (e.g., 6 pinned/meta tools)
+    rather than the full candidate catalog on ``runner.req.func_tool``.
+    """
+    resolver = getattr(runner, "_func_tool_for_provider", None)
+    if callable(resolver):
+        resolved = _UNSET_TOOLSET
+        try:
+            resolved = resolver(provider=provider)
+        except TypeError:
+            try:
+                resolved = resolver()
+            except Exception:
+                resolved = _UNSET_TOOLSET
+        except Exception:
+            resolved = _UNSET_TOOLSET
+        if resolved is not _UNSET_TOOLSET:
+            return resolved
+    deferred_session = getattr(runner, "_deferred_tool_session", None)
+    if deferred_session is not None:
+        wire_ts = getattr(deferred_session, "wire_tool_set", None)
+        if wire_ts is not None:
+            return wire_ts
+    if getattr(runner, "tool_schema_mode", None) == "skills_like":
+        light_ts = getattr(runner, "_light_tool_set", None)
+        if light_ts is not None:
+            return light_ts
+    return _value(getattr(runner, "req", None), "func_tool")
+
+
+def _runner_signature(runner, include_model, provider=None):
     # Read the post-compaction runner messages without full-history model_dump()
     # on long conversations; steady-state prefix hashing is O(1).
     raw_messages = runner.run_context.messages
+    active_provider = provider or _current_provider(runner)
     model = _value(runner.req, "model") if include_model else None
     if not model:
-        getter = getattr(runner.provider, "get_model", None)
+        getter = getattr(active_provider, "get_model", None)
         model = getter() if callable(getter) else None
+    wire_toolset = _wire_toolset_for_runner(runner, provider=active_provider)
     if isinstance(raw_messages, (list, tuple)) and len(raw_messages) > _INCREMENTAL_HISTORY_THRESHOLD:
         return _signature(
             model,
             raw_messages,
-            _value(runner.req, "func_tool"),
+            wire_toolset,
             cache_key="runner:" + _request_cache_key(runner.req),
         )
     messages = []
     for message in raw_messages:
         dump = getattr(message, "model_dump", None)
         messages.append(dump() if callable(dump) else message)
-    return _signature(model, messages, _value(runner.req, "func_tool"))
+    return _signature(model, messages, wire_toolset)
 
 
-def _provider(runner):
-    provider = getattr(runner, "provider", None)
-    config = _value(provider, "provider_config", {})
-    identifier = _value(config, "id", "")
+def _current_provider(runner):
+    return _value(runner, "active_provider") or _value(runner, "provider")
+
+
+def _provider(runner, candidate=None):
+    identifier = _value(_value(candidate or _current_provider(runner), "provider_config"), "id")
     return identifier if type(identifier) is str else ""
 
 
+def _reconcile_signature_sent_tools(signature: dict, sent_tools: int) -> dict:
+    """Reconcile a candidate-catalog signature down to observed ``sent_tools`` when needed."""
+    sig_tool_count = _number(signature.get("tool_count"))
+    if sig_tool_count is None or sig_tool_count <= sent_tools:
+        return signature
+    old_tool_est = _number(signature.get("tool_est_tokens")) or 0
+    old_tool_bytes = _number(signature.get("tool_bytes")) or 0
+    old_req_est = _number(signature.get("request_est_tokens"))
+    if sent_tools == 0:
+        new_tool_est = 0
+        new_tool_bytes = 0
+        updated = {
+            **signature,
+            "tools_hash": digest([]),
+            "tool_parts": [],
+            "tool_count": 0,
+            "tool_bytes": 0,
+            "tool_est_tokens": 0,
+        }
+    else:
+        ratio = sent_tools / sig_tool_count
+        new_tool_est = max(1, round(old_tool_est * ratio)) if old_tool_est > 0 else 0
+        new_tool_bytes = max(1, round(old_tool_bytes * ratio)) if old_tool_bytes > 0 else 0
+        updated = {
+            **signature,
+            "tool_count": sent_tools,
+            "tool_bytes": new_tool_bytes,
+            "tool_est_tokens": new_tool_est,
+        }
+    if old_req_est is not None:
+        updated["request_est_tokens"] = max(0, old_req_est - old_tool_est + new_tool_est)
+    return updated
+
+
+def _attribute_request(request, response):
+    """Reconcile request signature tool count against observed ``sent_tools`` on the response."""
+    sent_tools = _number(_value(response, "sent_tools"))
+    if sent_tools is not None and isinstance(request.get("signature"), dict):
+        request["signature"] = _reconcile_signature_sent_tools(request["signature"], sent_tools)
+    return request
 def _state(event):
     state = event.get_extra(CORE_REPLY_TELEMETRY_EXTRA)
     return state if isinstance(state, dict) else None
@@ -712,12 +789,12 @@ def observe_core_agent_begin(event, run_context):
                 media = None
             request = {"position": len(state["record"]["requests"]) + 1, "state": "started",
                        "started_at": _at(state), "finished_at": None, "latency_ms": None,
-                       "ttft_ms": None, "provider": _provider(runner), "usage": _usage(None),
+                       "ttft_ms": None, "provider": _provider(runner, kwargs.get("provider")), "usage": _usage(None),
                        "signature": None, "signature_scope": "runner_pre_provider", "measurement_basis": "provider_response"}
             if media is not None:
                 request["media"] = media
             try:
-                request["signature"] = _runner_signature(runner, kwargs.get("include_model", True))
+                request["signature"] = _runner_signature(runner, kwargs.get("include_model", True), kwargs.get("provider"))
             except Exception:
                 request["signature_scope"] = "unavailable"
             state["record"]["requests"].append(request)
@@ -729,6 +806,7 @@ def observe_core_agent_begin(event, run_context):
             async for response in original_iter(*args, **kwargs):
                 try:
                     if request is not None:
+                        _attribute_request(request, response)
                         if getattr(response, "is_chunk", False):
                             if request["ttft_ms"] is None:
                                 request["ttft_ms"] = _seconds_ms(time.monotonic() - started)
@@ -780,6 +858,7 @@ def observe_core_agent_begin(event, run_context):
                         "started_at": at, "finished_at": _at(state), "latency_ms": _seconds_ms(time.monotonic() - started),
                         "provider": _provider(runner), "usage": _usage(response), "signature": None,
                         "signature_scope": "unavailable", "measurement_basis": "last_tool_requery_only"})
+                    _attribute_request(state["record"]["requests"][-1], response)
             except Exception:
                 pass
             return result
@@ -858,6 +937,7 @@ def _observe_done(state, runner, response, *, failed=False):
             "provider": _provider(runner), "started_at": record["request_hook_at"], "finished_at": record["generation_finished_at"],
             "latency_ms": record["runner_duration_ms"], "usage": usage,
             "signature": record["request_hook_signature"], "signature_scope": "provider_request_hook", "measurement_basis": basis})
+        _attribute_request(record["requests"][-1], response)
     elif not record["request_observation_available"]:
         aggregate = getattr(stats, "token_usage", None)
         if aggregate is not None and any((_value(aggregate, field, 0) or 0) > 0 for field in ("input_other", "input_cached", "output")):
@@ -959,7 +1039,7 @@ def observe_core_stateless_request(
         entry["failure_code"] = type(error).__name__
     if media is not None:
         entry["media"] = media
-    record["requests"].append(entry)
+    record["requests"].append(_attribute_request(entry, response))
     record["request_observation_available"] = True
     if response is not None:
         state["response_ids"].add(id(response))
