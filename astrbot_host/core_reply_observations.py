@@ -217,7 +217,11 @@ class CoreReplyObservations:
     async def _classify_intervention(self, context, ticket):
         app = self.session.application
         binding = app.state_maintenance.bindings.get(context.key)
-        if binding is None or binding[0] != context:
+        if binding is None or not (
+            binding[0].same_window(context)
+            if callable(getattr(binding[0], "same_window", None))
+            else binding[0] == context
+        ):
             return
         await asyncio.to_thread(self.session.authorize, context)
         if binding[2] is not None:
@@ -303,7 +307,11 @@ class CoreReplyObservations:
         if await asyncio.to_thread(app.state_maintenance.foreground_busy, context):
             return
         binding = app.state_maintenance.bindings.get(context.key)
-        if binding is None or binding[0] != context:
+        if binding is None or not (
+            binding[0].same_window(context)
+            if callable(getattr(binding[0], "same_window", None))
+            else binding[0] == context
+        ):
             return
         await asyncio.to_thread(self.session.authorize, context)
         if binding[2] is not None:
@@ -480,6 +488,55 @@ class CoreReplyObservations:
 
         return self._schedule(record, context_key=context.key, before=prepared.get("native_source_future"))
 
+    def _promised_callback_timezone(self, context) -> str:
+        try:
+            role_state = getattr(self.session.application, "role_state", None)
+            settings_fn = getattr(role_state, "settings", None)
+            configured = None
+            if callable(settings_fn):
+                settings_doc = settings_fn(context)
+                if isinstance(settings_doc, tuple) and settings_doc and isinstance(settings_doc[0], dict):
+                    configured = settings_doc[0].get("planning_timezone")
+            from companion_v2.role_work.life.timezone_policy import effective_planning_timezone
+            tz_name = effective_planning_timezone(self.session.runtime, configured, context=context)
+            if isinstance(tz_name, str) and tz_name.strip():
+                return tz_name.strip()
+        except Exception:
+            pass
+        return "UTC"
+
+    def _register_promised_callback_sync(
+        self, context, *, activity: str, delay_minutes: int, turn_id: str, at,
+    ) -> None:
+        if context.scope.kind is not ScopeKind.PRIVATE:
+            return
+        agenda = getattr(self.session.application, "agenda", None)
+        if agenda is None or not callable(getattr(agenda, "register_promised_open_loop", None)):
+            from companion_v2.agenda.service import AgendaService
+            agenda = AgendaService(self.session.runtime)
+        result = agenda.register_promised_open_loop(
+            context,
+            activity=activity,
+            delay_minutes=delay_minutes,
+            observed_at=at,
+            turn_id=turn_id,
+            timezone_name=self._promised_callback_timezone(context),
+        )
+        if getattr(result, "failure", None) is not None:
+            logger.debug(
+                "[CompanionV2] 结构化约定回访注册跳过 code=%s",
+                getattr(result.failure, "code", "unavailable"),
+            )
+
+    def _complete_promised_callbacks_sync(self, context, *, at) -> None:
+        if context.scope.kind is not ScopeKind.PRIVATE:
+            return
+        agenda = getattr(self.session.application, "agenda", None)
+        if agenda is None or not callable(getattr(agenda, "complete_promised_open_loops", None)):
+            from companion_v2.agenda.service import AgendaService
+            agenda = AgendaService(self.session.runtime)
+        agenda.complete_promised_open_loops(context, observed_at=at)
+
     def output(self, prepared, text, *, state="output_observed"):
         context, at = prepared["context"], self.session.now()
         trailing_meta = prepared.get("trailing_meta")
@@ -502,8 +559,14 @@ class CoreReplyObservations:
                 prepared["_focus_moment_recorded"] = True
                 # A user's affect is not the role's own state. The observer
                 # derives the summary from the privacy-filtered, delivered source.
-                mood = state_delta.get("mood") if isinstance(state_delta, dict) else None
+                mood = state_delta.get("mood_shift") if isinstance(state_delta, dict) else None
                 focus_meta = {"active_mood": mood[:24] if isinstance(mood, str) else ""}
+        if state == "send_returned":
+            should_notify_sleep_wakeup = not prepared.get("_active_reply_wakeup_notified")
+            if should_notify_sleep_wakeup:
+                prepared["_active_reply_wakeup_notified"] = True
+        else:
+            should_notify_sleep_wakeup = False
         trailing_meta_active = (
             prepared.get("trailing_meta_enabled")
             if type(prepared.get("trailing_meta_enabled")) is bool
@@ -518,16 +581,39 @@ class CoreReplyObservations:
                 context, turn_id=prepared["turn_id"], event_id=prepared["event_id"],
                 text=text, at=at, state=state, focus_meta=focus_meta,
             )
+            if should_notify_sleep_wakeup:
+                notify_wakeup = getattr(self.session, "notify_active_reply_wakeup", None)
+                if callable(notify_wakeup):
+                    try:
+                        notify_wakeup(context, now=at)
+                    except Exception as error:
+                        logger.debug("[CompanionV2] 回复活跃唤醒生理状态通知跳过 error_type=%s", type(error).__name__)
             if should_apply_lease:
                 try:
-                    from companion_v2.role_work.state.continuity import apply_life_lease
+                    from companion_v2.role_work.state.continuity import apply_life_lease, normalize_life_lease
+                    normalized_lease = normalize_life_lease(life_lease)
                     lease_result = apply_life_lease(
-                        self.session.runtime, context, life_lease, at=at,
+                        self.session.runtime, context, normalized_lease, at=at,
                     )
                     if isinstance(lease_result, dict) and lease_result.get("done") is True:
                         mark_cont = getattr(self.session.application.state_maintenance, "mark_continuity_changed", None)
                         if callable(mark_cont):
                             mark_cont(context, at=at, reason="life_lease_released")
+                        if context.scope.kind is ScopeKind.PRIVATE:
+                            self._complete_promised_callbacks_sync(context, at=at)
+                    elif (
+                        isinstance(lease_result, dict)
+                        and isinstance(normalized_lease, dict)
+                        and normalized_lease.get("callback") is True
+                        and context.scope.kind is ScopeKind.PRIVATE
+                    ):
+                        self._register_promised_callback_sync(
+                            context,
+                            activity=normalized_lease["activity"],
+                            delay_minutes=normalized_lease["minutes"],
+                            turn_id=str(prepared.get("turn_id") or ""),
+                            at=at,
+                        )
                 except Exception as error:
                     logger.debug("[CompanionV2] 活动租约写入跳过 error_type=%s", type(error).__name__)
             if state == "send_returned":
@@ -608,6 +694,14 @@ class CoreReplyObservations:
 
     def phase(self, prepared, state):
         context, at = prepared["context"], self.session.now()
+        if state in ("completed", "failed", "absorbed"):
+            steering_handle = prepared.get("steering_handle") if isinstance(prepared, dict) else None
+            if steering_handle is not None:
+                from .core_reply_steering import finish_steering_turn
+                finish_steering_turn(
+                    steering_handle,
+                    coordinator=getattr(self.session, "reply_steering", None),
+                )
 
         def record():
             try:
@@ -650,6 +744,13 @@ class CoreReplyObservations:
                 if state in ("completed", "failed", "absorbed"):
                     from companion_v2.conversation.native_turns import end_inflight_turn
                     end_inflight_turn(self.session.runtime, context.key, prepared.get("turn_id"), role_owner=context)
+                    steering_handle = prepared.get("steering_handle") if isinstance(prepared, dict) else None
+                    if steering_handle is not None:
+                        from .core_reply_steering import finish_steering_turn
+                        finish_steering_turn(
+                            steering_handle,
+                            coordinator=getattr(self.session, "reply_steering", None),
+                        )
 
         pending = self._schedule(record, context_key=context.key)
         if pending is not None:

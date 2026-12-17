@@ -1496,11 +1496,109 @@ window.CompanionProduct = (() => {
       unavailableCode:name=>failureCodes[name]||""});
   }
   function stateAge() {
-    return window.CompanionHomeSidebar.stateAge?.({state:data.state,now:Date.now()}) || "";
+    return window.CompanionHomeSidebar.stateAge?.({state:data.state,life:data.life,now:Date.now()}) || "";
+  }
+  let schedulePlanPending = false;
+  let schedulePlanScope = "";
+  let schedulePlanFeedback = "";
+  let schedulePlanPollTimer = null;
+  let schedulePlanFeedbackTimer = null;
+  let schedulePlanPollAttempts = 0;
+  function clearSchedulePlanTimers() {
+    clearTimeout(schedulePlanPollTimer); schedulePlanPollTimer = null;
+    clearTimeout(schedulePlanFeedbackTimer); schedulePlanFeedbackTimer = null;
+    schedulePlanPollAttempts = 0;
+  }
+  function schedulePlanStatus() {
+    const active = schedulePlanScope && schedulePlanScope === scopeKey();
+    return {
+      busy: Boolean(active && schedulePlanPending),
+      feedback: active ? schedulePlanFeedback : "",
+    };
+  }
+  function schedulePlanFollowupPoll(ticket, scope) {
+    clearTimeout(schedulePlanPollTimer);
+    if (schedulePlanPollAttempts >= 10) return;
+    schedulePlanPollAttempts += 1;
+    schedulePlanPollTimer = setTimeout(async () => {
+      schedulePlanPollTimer = null;
+      if (ticket !== generation || scopeKey() !== scope) return;
+      if (typeof document !== "undefined" && document.hidden) {
+        schedulePlanFollowupPoll(ticket, scope);
+        return;
+      }
+      await loadSummary(ticket, {force:true});
+      if (ticket !== generation || scopeKey() !== scope) return;
+      if (data.state?.planning?.running) {
+        schedulePlanFollowupPoll(ticket, scope);
+      } else {
+        schedulePlanFeedback = "";
+        changed({kind:"state-refresh"});
+      }
+    }, 3000);
+    schedulePlanPollTimer?.unref?.();
+  }
+  async function regenerateSchedule({mode = "daily", refresh = true} = {}) {
+    const currentRole = role();
+    if (!bridgeReady || !catalog || !currentRole?.state_api) {
+      return {ok:false, message:"当前角色尚未绑定日程工作区，请先核对账号与人格映射。"};
+    }
+    const scope = scopeKey();
+    if (schedulePlanPending && schedulePlanScope === scope) {
+      return {ok:false, busy:true, message:"正在重新规划日程…"};
+    }
+    const ticket = generation;
+    clearSchedulePlanTimers();
+    schedulePlanPending = true;
+    schedulePlanScope = scope;
+    schedulePlanFeedback = "正在重新规划…";
+    changed({kind:"state-refresh"});
+    const opKey = typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID() : `plan-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    try {
+      const result = await api("POST", relative(currentRole.state_api) + "/command", {
+        action: "calendar.plan",
+        mode,
+        refresh: Boolean(refresh),
+        operation_key: opKey,
+      });
+      if (ticket !== generation || scopeKey() !== scope) return {ok:false, stale:true};
+      await loadSummary(ticket, {force:true});
+      if (ticket !== generation || scopeKey() !== scope) return {ok:false, stale:true};
+      const stillRunning = Boolean(data.state?.planning?.running || result?.running || result?.queued || result?.state === "queued");
+      schedulePlanFeedback = stillRunning ? "已提交重新规划，生成完成后将自动刷新…" : "日程已重新生成。";
+      if (stillRunning) {
+        schedulePlanFollowupPoll(ticket, scope);
+      } else {
+        schedulePlanFeedbackTimer = setTimeout(() => {
+          schedulePlanFeedbackTimer = null;
+          if (ticket === generation && schedulePlanScope === scope && !schedulePlanPending) {
+            schedulePlanFeedback = "";
+            changed({kind:"state-refresh"});
+          }
+        }, 4500);
+        schedulePlanFeedbackTimer?.unref?.();
+      }
+      return {ok:true, result, message:schedulePlanFeedback};
+    } catch (error) {
+      if (ticket !== generation || scopeKey() !== scope) return {ok:false, stale:true};
+      const code = error?.code || "";
+      const message = (code === "state_command_invalid" || code === "not_found")
+        ? "当前后端暂未开放一键重生成，可在私聊发送「重新生成日程」。"
+        : (errors[code] || "未能发起重新规划，请稍后重试或发送「重新生成日程」。");
+      schedulePlanFeedback = message;
+      return {ok:false, code, message};
+    } finally {
+      if (schedulePlanScope === scope) schedulePlanPending = false;
+      if (ticket === generation) changed({kind:"state-refresh"});
+    }
   }
   function scheduleCard() {
+    const planState = schedulePlanStatus();
     return window.CompanionHomeSidebar.renderSchedule({state:data.state,life:data.life,loading,unavailable,
-      unavailableCode:name=>failureCodes[name]||""});
+      unavailableCode:name=>failureCodes[name]||"",
+      planningRegenerating:planState.busy,
+      planningFeedback:planState.feedback});
   }
   function capabilityCard() {
     const summary = manifest?.summary;
@@ -2515,7 +2613,7 @@ window.CompanionProduct = (() => {
        展示多 Bot / 多角色拓扑，再用 targets 给可接收迁移的角色补上真实路由。 */
     accounts:()=>catalog?.accounts||[], personas:()=>catalog?.personas||[],
     targetLabel,subjectLabel,platformLabel,accountLabel,roleLabel,scopeLabel,actorLabel,executorLabel,
-    get manifest(){return manifest;},get data(){return data;},stateCard,stateAge,scheduleCard,capabilityCard,growthCard,memoryCard,
+    get manifest(){return manifest;},get data(){return data;},stateCard,stateAge,scheduleCard,regenerateSchedule,capabilityCard,growthCard,memoryCard,
     workspace,focusWorkspace,workspaceDirtyDrafts,unmountWorkspace,mountWorkspace,workspaceAddress,providerAddress,extensionsMarkup,providersMarkup,capabilitiesMarkup,providerDetail,growthMarkup,
     extension:id=>manifest?.extensions?.find(p=>p.capability_id===id),
     provider:id=>manifest?.providers?.find(p=>p.capability_id===id),

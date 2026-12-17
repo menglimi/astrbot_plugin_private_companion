@@ -2,18 +2,362 @@
 
 import asyncio
 from contextlib import contextmanager
-from datetime import time, timedelta
+from datetime import datetime, time, timedelta, timezone
 import threading
+from types import SimpleNamespace
+import weakref
 from zoneinfo import ZoneInfo
 
-from companion_v2.execution.models import TaskError
-from companion_v2.foundation.refs import ScopeKind
+from companion_v2.execution.models import TaskError, digest, stamp
+from companion_v2.foundation.refs import ScopeKind, normalize_utc
+from companion_v2.role_work.models import RoleActivityState as State
 from .configuration import GROUP
 from .runtime import RoleLifeRuntime
 from .configuration import values
 from .scheduling import next_bedtime, project_sleep_occurrence, sleep_rhythm
-from .physiology import recommended_sleep_minutes
+from .physiology import actual_sleep_seconds, is_nap_activity, recommended_sleep_minutes
 from .timezone_policy import effective_sleep_settings
+
+_NEAR_WAKE_FINISH_SECONDS = 60 * 60
+_NAP_NEAR_WAKE_FINISH_SECONDS = 10 * 60
+_DEFAULT_WAKE_GRACE_MINUTES = 30
+
+
+def _schedule_wake_refresh_in_storage(runtime, context, at: datetime) -> bool:
+    """Direct storage fallback when ``StateMaintenance`` is not attached to a host app."""
+    if runtime is None or context is None:
+        return False
+    from companion_v2.role_work.state.maintenance import IDLE_FINGERPRINT_PREFIX
+    from companion_v2.role_work.state.ownership import role_schedule_key
+
+    schedule_key = role_schedule_key(context)
+    try:
+        row = runtime.read_one(
+            "SELECT next_at, enabled FROM role_state_schedules WHERE context_key = ?",
+            (schedule_key,),
+        )
+    except Exception:
+        return False
+    if row is None or not row["enabled"]:
+        return False
+    due_at = stamp(at)
+    with runtime.transaction() as connection:
+        moved = connection.execute(
+            """UPDATE role_state_schedules SET next_at = ?
+               WHERE context_key = ? AND enabled = 1 AND next_at > ?""",
+            (due_at, schedule_key, due_at),
+        ).rowcount
+        connection.execute(
+            "DELETE FROM runtime_metadata WHERE key = ?",
+            (IDLE_FINGERPRINT_PREFIX + schedule_key,),
+        )
+    return bool(moved)
+
+
+def _build_sleep_state_changed_payload(
+    activity,
+    *,
+    source: str,
+    action: str,
+    now: datetime,
+    resting_override: bool,
+    sleep_state_override: str,
+) -> dict | None:
+    if activity is None:
+        return None
+    try:
+        from companion_v2.role_work.state import snapshot_projection as _sp
+
+        builder = getattr(_sp, "build_sleep_state_changed_payload", None)
+        if callable(builder):
+            return builder(
+                activity,
+                source=source,
+                action=action,
+                now=now,
+                resting_override=resting_override,
+                sleep_state_override=sleep_state_override,
+            )
+    except Exception:
+        pass
+    work = getattr(activity, "work", None)
+    receipt = getattr(activity, "sleep", None)
+    planned_wake = getattr(work, "due_at", None)
+    started_at = getattr(activity, "started_at", None)
+    ended_at = getattr(activity, "ended_at", None)
+    window_id = str(getattr(work, "context_key", "") or "")
+    sleep_kind = str(getattr(receipt, "kind", "") or "manual")
+    return {
+        "kind": "sleep",
+        "action": str(action or "sleep.end"),
+        "asleep": bool(resting_override),
+        "is_sleeping": bool(resting_override),
+        "resting": bool(resting_override),
+        "sleep_state": str(sleep_state_override or "awake"),
+        "sleep_status": str(sleep_state_override or "awake"),
+        "sleep_kind": sleep_kind,
+        "started_at": started_at.isoformat() if isinstance(started_at, datetime) else "",
+        "planned_wake_at": planned_wake.isoformat() if isinstance(planned_wake, datetime) else "",
+        "ended_at": ended_at.isoformat() if isinstance(ended_at, datetime) else "",
+        "revision": int(getattr(activity, "revision", 0) or 0),
+        "updated_at": now.isoformat() if isinstance(now, datetime) else "",
+        "role_id": str(getattr(activity, "role_id", "") or ""),
+        "context_key": window_id,
+        "window_id": window_id,
+        "scope": "private",
+        "scope_kind": "private",
+        "source": str(source or ""),
+    }
+
+
+def _emit_wakeup_cep_event(
+    app,
+    runtime,
+    activity,
+    *,
+    now: datetime,
+    source: str,
+    action: str,
+    sleep_state_override: str,
+    skip_runtime_emitter: bool = False,
+) -> None:
+    payload = _build_sleep_state_changed_payload(
+        activity,
+        source=source,
+        action=action,
+        now=now,
+        resting_override=False,
+        sleep_state_override=sleep_state_override,
+    )
+    if payload is None:
+        return
+    app_emitter = getattr(app, "emit_extension_event", None) if app is not None else None
+    runtime_emitter = getattr(runtime, "emit_extension_event", None) if runtime is not None else None
+    emitters = []
+    if callable(app_emitter):
+        emitters.append(app_emitter)
+    if callable(runtime_emitter) and not skip_runtime_emitter and runtime_emitter is not app_emitter:
+        emitters.append(runtime_emitter)
+    for emitter in emitters:
+        try:
+            emitter("role.state_changed", payload)
+        except Exception:
+            pass
+
+
+def _should_finish_sleep_on_wakeup(activity, now: datetime, *, explicit_awake: bool) -> bool:
+    if explicit_awake:
+        return True
+    receipt = getattr(activity, "sleep", None)
+    slept_seconds = actual_sleep_seconds(activity, now)
+    work = getattr(activity, "work", None)
+    due_at = getattr(work, "due_at", None)
+    if receipt is not None:
+        target_minutes = receipt.target_minutes
+    elif due_at is not None:
+        target_minutes = max(1, round((due_at - activity.started_at).total_seconds() / 60))
+    else:
+        target_minutes = 480
+    target_seconds = max(60, int(target_minutes) * 60)
+    remaining_seconds = (due_at - now).total_seconds() if due_at is not None else None
+    nap = is_nap_activity(activity)
+    if slept_seconds >= target_seconds:
+        return True
+    if not nap:
+        if slept_seconds >= int(target_seconds * 0.85):
+            return True
+        if remaining_seconds is not None and remaining_seconds <= _NEAR_WAKE_FINISH_SECONDS:
+            return True
+        return False
+    if slept_seconds >= int(target_seconds * 0.80):
+        return True
+    if remaining_seconds is not None and remaining_seconds <= _NAP_NEAR_WAKE_FINISH_SECONDS:
+        return True
+    return False
+
+
+def coordinate_active_reply_wakeup(
+    runtime_or_app,
+    context,
+    now: datetime | None = None,
+    *,
+    explicit_awake: bool = False,
+    reason: str = "active_reply",
+    grace_minutes: int | None = None,
+) -> dict:
+    """Single source of truth for waking an active sleep receipt on any real reply.
+
+    Atomically transitions the canonical ``role_activities(kind='sleep')`` record
+    to ``COMPLETED`` (when slept enough, within 60m of ``planned_wake_at``, or
+    ``explicit_awake=True``) or ``PAUSED`` (brief mid-night interruption with
+    ``wake_until``), then triggers the three linked side effects:
+    1. Emit CEP ``role.state_changed(kind='sleep')`` to cottage & map;
+    2. Call ``state_maintenance.schedule_wake_refresh`` to cancel any overnight
+       freeze and clear ``idle_fingerprint``;
+    3. Reconcile morning schedule if completed and notify the host loop.
+    """
+    noop = {
+        "transitioned": False,
+        "state": None,
+        "action": "noop",
+        "activity_id": None,
+        "revision": None,
+        "wake_refresh_scheduled": False,
+    }
+    if runtime_or_app is None or context is None:
+        return noop
+
+    coordinator = None
+    app = None
+    runtime = None
+    if isinstance(runtime_or_app, RoleLifeCoordinator):
+        coordinator = runtime_or_app
+        app = coordinator.app
+        runtime = getattr(app, "runtime", None)
+    elif hasattr(runtime_or_app, "role_state") and hasattr(runtime_or_app, "runtime"):
+        app = runtime_or_app
+        runtime = app.runtime
+        coordinator = getattr(app, "life_runtime", None)
+    else:
+        runtime = runtime_or_app
+        ref = getattr(runtime, "_life_coordinator_ref", None)
+        if callable(ref):
+            coordinator = ref()
+            if coordinator is not None:
+                app = getattr(coordinator, "app", None)
+                if getattr(app, "runtime", None) is not runtime:
+                    app = None
+                    coordinator = None
+
+    if runtime is None:
+        return noop
+
+    if now is not None:
+        utc_now = normalize_utc(now, field="active reply wakeup time")
+    elif app is not None and callable(getattr(app, "now", None)):
+        utc_now = normalize_utc(app.now(), field="active reply wakeup time")
+    else:
+        utc_now = datetime.now(timezone.utc)
+
+    body_clock = getattr(getattr(app, "role_state", None), "body_clock", None) if app is not None else None
+    if body_clock is None:
+        from companion_v2.role_work.ledger import PersistentRoleLifeLedger
+        from .body_clock import RoleBodyClock
+
+        body_clock = RoleBodyClock(
+            SimpleNamespace(runtime=runtime, now=lambda: utc_now),
+            PersistentRoleLifeLedger(runtime, now=lambda: utc_now),
+        )
+
+    active_sleeps = body_clock.active(context, "sleep")
+    if not active_sleeps:
+        return noop
+    activity = active_sleeps[0]
+
+    should_finish = _should_finish_sleep_on_wakeup(activity, utc_now, explicit_awake=explicit_awake)
+    if should_finish:
+        op_id = "reply-wake-" + digest([activity.activity_id, activity.revision, stamp(utc_now), reason])
+        checkpoint = (
+            "主动回复确认清醒，本次睡眠已自然结束"
+            if explicit_awake
+            else "临近醒来或已睡足后被消息唤醒，本次睡眠已自然结束"
+        )
+        changed = body_clock.finish(
+            context,
+            activity,
+            operation_id=op_id,
+            observed_at=utc_now,
+            checkpoint=checkpoint,
+            state=State.COMPLETED,
+        )
+        new_sleep_state = "awake"
+        cep_action = "sleep.wake"
+        _emit_wakeup_cep_event(
+            app,
+            runtime,
+            changed,
+            now=utc_now,
+            source="role_life.active_reply_wakeup",
+            action=cep_action,
+            sleep_state_override=new_sleep_state,
+            skip_runtime_emitter=False,
+        )
+        if app is not None and getattr(changed, "started_at", None) is not None:
+            from companion_v2.agenda.wake_reconciliation import reconcile_schedule_after_wake
+
+            target_ctx = context
+            if getattr(getattr(context, "scope", None), "kind", None) is not ScopeKind.PRIVATE and coordinator is not None:
+                for routine in tuple(getattr(coordinator, "routines", {}).values()):
+                    r_ctx = getattr(routine, "context", None)
+                    if r_ctx is not None and r_ctx.key == getattr(getattr(changed, "work", None), "context_key", ""):
+                        target_ctx = r_ctx
+                        break
+            if getattr(getattr(target_ctx, "scope", None), "kind", None) is ScopeKind.PRIVATE:
+                try:
+                    reconcile_schedule_after_wake(
+                        app,
+                        target_ctx,
+                        sleep_started_at=changed.started_at,
+                        actual_wake_at=utc_now,
+                    )
+                except Exception:
+                    pass
+    else:
+        effective_grace = grace_minutes
+        if effective_grace is None:
+            from . import rest_gate
+
+            try:
+                effective_grace = rest_gate.read_settings(runtime, context).rest_reply_awake_grace_minutes
+            except Exception:
+                effective_grace = _DEFAULT_WAKE_GRACE_MINUTES
+        changed = body_clock.interrupt(
+            context,
+            activity.activity_id,
+            observed_at=utc_now,
+            grace_minutes=max(1, int(effective_grace or _DEFAULT_WAKE_GRACE_MINUTES)),
+        )
+        if changed is None:
+            return noop
+        new_sleep_state = "interrupted"
+        cep_action = "sleep.interrupted"
+        # body_clock.interrupt already emits on runtime.emit_extension_event; forward to
+        # app.emit_extension_event if distinct so both app-level and runtime-level listeners receive it.
+        _emit_wakeup_cep_event(
+            app,
+            runtime,
+            changed,
+            now=utc_now,
+            source="role_life.active_reply_wakeup",
+            action=cep_action,
+            sleep_state_override=new_sleep_state,
+            skip_runtime_emitter=True,
+        )
+
+    sm = getattr(app, "state_maintenance", None) if app is not None else None
+    if sm is not None and hasattr(sm, "schedule_wake_refresh"):
+        try:
+            wake_refresh = bool(sm.schedule_wake_refresh(context, utc_now))
+        except Exception:
+            wake_refresh = False
+    else:
+        wake_refresh = _schedule_wake_refresh_in_storage(runtime, context, utc_now)
+
+    notify = getattr(app, "notify", None) if app is not None else None
+    if callable(notify):
+        try:
+            notify()
+        except Exception:
+            pass
+
+    return {
+        "transitioned": True,
+        "state": new_sleep_state,
+        "action": cep_action,
+        "activity_id": changed.activity_id,
+        "revision": changed.revision,
+        "wake_refresh_scheduled": wake_refresh,
+    }
 
 
 class RoleLifeCoordinator:
@@ -23,6 +367,31 @@ class RoleLifeCoordinator:
         self._generation = None
         self._closed = False
         self._tick_local = threading.local()
+        runtime = getattr(app, "runtime", None)
+        if runtime is not None:
+            try:
+                setattr(runtime, "_life_coordinator_ref", weakref.ref(self))
+            except Exception:
+                pass
+
+    def notify_active_reply_wakeup(
+        self,
+        context,
+        now: datetime | None = None,
+        *,
+        explicit_awake: bool = False,
+        reason: str = "active_reply",
+        grace_minutes: int | None = None,
+    ) -> dict:
+        """Atomically reconcile an active sleep episode when any channel sends a real reply."""
+        return coordinate_active_reply_wakeup(
+            self,
+            context,
+            now,
+            explicit_awake=explicit_awake,
+            reason=reason,
+            grace_minutes=grace_minutes,
+        )
 
     def for_context(self, context):
         if context.scope.kind is not ScopeKind.PRIVATE:

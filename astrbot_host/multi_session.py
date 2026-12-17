@@ -3426,14 +3426,59 @@ class MultiHostSession:
         )
         emitter("role.state_changed", payload)
 
+    def notify_active_reply_wakeup(self, context, *, now=None, explicit_awake: bool = False):
+        """Notify the canonical physiological state coordinator when an active reply is delivered."""
+        if context is None:
+            return None
+        life_runtime = getattr(self, "life_runtime", None)
+        if life_runtime is None:
+            life_runtime = getattr(getattr(self, "application", None), "life_runtime", None)
+        notifier = getattr(life_runtime, "notify_active_reply_wakeup", None)
+        if not callable(notifier):
+            return None
+        at = now if now is not None else self.now()
+        try:
+            result = notifier(context, at, explicit_awake=explicit_awake)
+            if asyncio.iscoroutine(result) or hasattr(result, "__await__"):
+                try:
+                    loop = asyncio.get_running_loop()
+                    loop.create_task(result, name="companion-v2:active-reply-wakeup")
+                except RuntimeError:
+                    if hasattr(result, "close"):
+                        result.close()
+                return None
+            return result
+        except TypeError:
+            try:
+                return notifier(context, at)
+            except Exception as error:
+                logger.debug("[CompanionV2] 生理状态唤醒回调跳过 error_type=%s", type(error).__name__)
+                return None
+        except Exception as error:
+            logger.debug("[CompanionV2] 生理状态唤醒回调跳过 error_type=%s", type(error).__name__)
+            return None
+
     async def plan_calendar(self, event, target, *, mode, refresh=False):
         async with self._intake[target.target_id]:
             captured, context = await self._calendar_context(event, target)
             binding = self.application.state_maintenance.bindings.get(context.key)
-            if binding is None:
-                raise TaskError("planning_role_changed", "original role binding is unavailable")
-            result = await self.application.calendar_planning.run(context, binding[1], mode=mode,
-                slot="manual:" + mode + ":" + captured.event_id, manual=True, refresh=refresh)
+            needs_bind = (
+                binding is None
+                or not binding[0].same_window(context)
+                or binding[0].actor.policy_revision != context.actor.policy_revision
+                or binding[1] != captured.instruction
+            )
+            if needs_bind:
+                self.application.life_runtime.bind(context, captured.instruction, guard=self.bridge.verify_role)
+                self.application.state_maintenance.bind(context, captured.instruction, guard=self.bridge.verify_role)
+                self.application.contact_schedule.bind_context(context)
+                if self.application.presence is not None:
+                    self.application.presence.bind(context)
+            instruction = captured.instruction
+            result = await self.application.calendar_planning.run(
+                context, instruction, mode=mode,
+                slot="manual:" + mode + ":" + captured.event_id, manual=True, refresh=refresh,
+            )
             await self._emit_schedule_state_changed(context, action="calendar.plan")
             return result
 

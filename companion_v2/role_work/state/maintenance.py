@@ -113,13 +113,14 @@ IDLE_REFRESH_MAX_MINUTES = 360
 DIALOGUE_STALE_PREFIX = "role.state.dialogue-stale.v1:"
 STATE_STALE_PREFIX = "role.state.stale.v1:"
 DIALOGUE_REFRESH_DEBOUNCE_SECONDS = 240
+EXPLICIT_STATE_DELTA_DEBOUNCE_SECONDS = 15
 DIALOGUE_STALE_FALLBACK_MINUTES = 15
 _REPORTED_USER_SPEECH_PREFIX = "[用户发言] "
 PROMPT = STATE_MAINTENANCE_GUIDANCE + STATE_MAINTENANCE_FORMAT
 STATE_INTERVENTION_INSTRUCTION = (
-    "\n本轮是获授权私聊引发的角色状态复核。将 intervention_dialogue 作为连续互动，结合角色设定、previous_simulation、近期状态和实际回执，判断是否存在合理的状态变化；不要求特定说法或角色复述。"
-    "准确归属每句话的主体和对象。把握较高的主观状态可以适度、短时变化并自然回落；信息含糊时不臆造具体事实，也不把用户的状况移给角色。"
-    "睡眠、休息和现实活动仍须对应执行回执，不能把计划或对话当成已经完成的行动。遵守隐私和状态真实性边界，不修改权限、人格、他人状态或日程。"
+    "\n本轮是获授权私聊引发的角色状态复核。结合 intervention_dialogue、previous_simulation 与真实经过分钟数（绝不按消息条数快进），"
+    "判断角色是否发生了真实地点转移、手头活动切换或心境变化：准确归属主体，不把用户处境移给角色。"
+    "正式入睡/醒来、服药与现实外部约定仍须对应回执；日常短时起居过渡态按真实时长自然推进，若刚开启一段有预计时长的活动，请同步填写 review_after_minutes 预约到点收口。"
 )
 
 
@@ -190,6 +191,69 @@ def _parse_iso_moment(value: str) -> datetime:
     if raw.endswith(("Z", "z")):
         raw = raw[:-1] + "+00:00"
     return datetime.fromisoformat(raw)
+
+
+def _compute_state_age_minutes(previous, *, at: datetime):
+    if not isinstance(previous, Mapping):
+        return None
+    raw_updated = previous.get("updated_at")
+    if not isinstance(raw_updated, str) or not raw_updated.strip():
+        return None
+    try:
+        updated_at = _parse_iso_moment(raw_updated)
+    except ValueError:
+        return None
+    if updated_at.tzinfo is None and at.tzinfo is not None:
+        updated_at = updated_at.replace(tzinfo=at.tzinfo)
+    return max(0, int((at - updated_at).total_seconds() // 60))
+
+
+def _build_recent_turn_clock(dialogue_items, *, at: datetime, timezone_name: str, limit: int = 4):
+    """Build up to ``limit`` chronological turn-clock anchors strictly from this window."""
+    if not dialogue_items:
+        return []
+    try:
+        zone = ZoneInfo(timezone_name or "Asia/Shanghai")
+    except (ZoneInfoNotFoundError, ValueError, TypeError):
+        zone = at.tzinfo
+    parsed = []
+    seen = set()
+    for item in dialogue_items:
+        if not isinstance(item, Mapping):
+            continue
+        raw_at = item.get("at")
+        if not isinstance(raw_at, str) or not raw_at.strip():
+            continue
+        try:
+            moment = _parse_iso_moment(raw_at)
+        except ValueError:
+            continue
+        if moment.tzinfo is None and at.tzinfo is not None:
+            moment = moment.replace(tzinfo=at.tzinfo)
+        speaker = str(item.get("speaker") or "assistant").strip() or "assistant"
+        obs_id = str(item.get("observation_id") or "")
+        dedup_key = (obs_id or stamp(moment), speaker)
+        if dedup_key in seen:
+            continue
+        seen.add(dedup_key)
+        parsed.append((moment, speaker))
+    if not parsed:
+        return []
+    parsed.sort(key=lambda pair: pair[0])
+    tail = parsed[-max(1, int(limit)):]
+    clock = []
+    prev_moment = None
+    for moment, speaker in tail:
+        entry = {
+            "speaker": speaker,
+            "local_time": moment.astimezone(zone).strftime("%H:%M") if zone is not None else moment.strftime("%H:%M"),
+            "minutes_ago": max(0, int((at - moment).total_seconds() // 60)),
+        }
+        if prev_moment is not None:
+            entry["gap_from_prev_minutes"] = max(0, int((moment - prev_moment).total_seconds() // 60))
+        clock.append(entry)
+        prev_moment = moment
+    return clock
 
 
 def _schedule_at(calendar, at, timezone_name):
@@ -606,11 +670,22 @@ class StateMaintenance:
         return isinstance(saved, dict) and saved.get("state") == "queued"
 
     def _dialogue_debounce_until(self, context, now):
-        """Defer automatic state refresh until the 240s sliding quiet window expires after recent input."""
+        """Defer automatic state refresh until the quiet window expires after recent input.
+
+        Explicit structured ``trailing_meta.state_delta`` transitions shorten the
+        quiet debounce to ``EXPLICIT_STATE_DELTA_DEBOUNCE_SECONDS`` (15s); all
+        other dialogue/periodic refreshes keep the full 240s quiet window.
+        """
         last_at = self._last_input_at.get(role_schedule_key(context))
         if last_at is None:
             return None
-        quiet_at = last_at + timedelta(seconds=DIALOGUE_REFRESH_DEBOUNCE_SECONDS)
+        stale = self._read_dialogue_stale(context)
+        debounce_seconds = (
+            EXPLICIT_STATE_DELTA_DEBOUNCE_SECONDS
+            if isinstance(stale, dict) and stale.get("explicit_state_delta") is True
+            else DIALOGUE_REFRESH_DEBOUNCE_SECONDS
+        )
+        quiet_at = last_at + timedelta(seconds=debounce_seconds)
         return quiet_at if quiet_at > now else None
 
     def _schedule_trailing_refresh(self, context, dirty_at):
@@ -869,13 +944,17 @@ class StateMaintenance:
         if lease is None:
             return None
         # Allow an explicit newer dialogue stale transition (e.g. state_delta.needs_maintain=True)
-        # to wake maintenance if it was recorded strictly after the lease was issued.
+        # to wake maintenance if it was recorded after (or on the same turn as explicit state_delta)
+        # the lease was issued.
         stale = self._read_dialogue_stale(context)
         if isinstance(stale, dict) and (stale.get("transition") or stale.get("forced")):
             marked_at = str(stale.get("marked_at") or "")
             lease_updated = str(lease.get("updated_at") or "")
-            if marked_at and lease_updated and marked_at > lease_updated:
-                return None
+            if marked_at and lease_updated:
+                if marked_at > lease_updated or (
+                    stale.get("explicit_state_delta") is True and marked_at >= lease_updated
+                ):
+                    return None
         try:
             locked_until = datetime.fromisoformat(str(lease["locked_until"]))
         except (TypeError, ValueError, KeyError):
@@ -1641,8 +1720,18 @@ class StateMaintenance:
                     stale_elapsed = True
             if not stale_elapsed:
                 return False
-        due_at = stamp(now + timedelta(seconds=DIALOGUE_REFRESH_DEBOUNCE_SECONDS))
-        already_marked = self._read_dialogue_stale(context) is not None
+        explicit_trailing_delta = gate.source == "trailing_meta" and gate.should_run
+        existing_stale = self._read_dialogue_stale(context)
+        already_marked = existing_stale is not None
+        preserve_explicit = bool(
+            isinstance(existing_stale, dict) and existing_stale.get("explicit_state_delta") is True
+        )
+        debounce_seconds = (
+            EXPLICIT_STATE_DELTA_DEBOUNCE_SECONDS
+            if explicit_trailing_delta
+            else DIALOGUE_REFRESH_DEBOUNCE_SECONDS
+        )
+        due_at = stamp(now + timedelta(seconds=debounce_seconds))
         pulled_earlier = row["next_at"] > due_at
         marker_doc = {
             "reason": "stale_by_dialogue",
@@ -1651,11 +1740,28 @@ class StateMaintenance:
             "transition": transition_hit,
             "forced": bool(force),
         }
-        if gate.source == "trailing_meta" and (gate.mood_shift or gate.activity):
-            marker_doc["state_delta"] = {
-                "mood_shift": gate.mood_shift,
-                "activity": gate.activity,
-            }
+        if explicit_trailing_delta or preserve_explicit:
+            marker_doc["explicit_state_delta"] = True
+        if gate.source == "trailing_meta":
+            delta_hints = {}
+            if gate.mood_shift or gate.activity:
+                delta_hints["mood_shift"] = gate.mood_shift
+                delta_hints["activity"] = gate.activity
+            if isinstance(state_delta, Mapping):
+                location = " ".join(str(state_delta.get("location") or "").split())[:160]
+                busy = " ".join(str(state_delta.get("busy") or "").split())[:160]
+                if location:
+                    delta_hints.setdefault("mood_shift", gate.mood_shift)
+                    delta_hints.setdefault("activity", gate.activity)
+                    delta_hints["location"] = location
+                if busy and busy != delta_hints.get("activity"):
+                    delta_hints.setdefault("mood_shift", gate.mood_shift)
+                    delta_hints.setdefault("activity", gate.activity)
+                    delta_hints["busy"] = busy
+            if delta_hints:
+                marker_doc["state_delta"] = delta_hints
+        elif isinstance(existing_stale, dict) and isinstance(existing_stale.get("state_delta"), dict):
+            marker_doc["state_delta"] = existing_stale["state_delta"]
         marker = encode(marker_doc)
         with self.runtime.transaction() as connection:
             connection.execute(
@@ -2337,7 +2443,7 @@ class StateMaintenance:
     _PERIODIC_FAILURE_BACKOFF_MINUTES = (5, 15, 30, 60)
 
     @classmethod
-    def _coerce_state_candidate(cls, data, *, previous_values=None, at=None):
+    def _coerce_state_candidate(cls, data, *, previous_values=None, at=None, mood_round=None):
         """Leniently normalize minor LLM wire drift before strict ``validate_state()``.
 
         Strips unknown redundant keys, gently bounds ``presence`` / text slots,
@@ -2474,8 +2580,130 @@ class StateMaintenance:
                 logger.debug("[CompanionV2] 状态维护非列表 conditions 回退旧值")
                 data["conditions"] = copy.deepcopy(prev["conditions"])
 
+        if data.get("mood") is not None:
+            data["mood"] = cls._coerce_mood(
+                data["mood"], previous_mood=prev.get("mood") if prev is not None else None,
+                mood_round=mood_round,
+            )
         return data
 
+    _RETAIN_MOOD_DESCRIPTION_MAX_AGE = timedelta(hours=2)
+
+    @classmethod
+    def _coerce_mood_axis(cls, raw, fallback: int) -> int:
+        if type(raw) is int:
+            val = raw
+        elif type(raw) is float and math.isfinite(raw):
+            val = int(round(raw))
+        elif type(raw) is str:
+            cleaned = raw.strip()
+            try:
+                parsed = float(cleaned)
+                val = int(round(parsed)) if math.isfinite(parsed) else fallback
+            except ValueError:
+                val = fallback
+        else:
+            val = fallback
+        return max(mood.MINIMUM, min(mood.MAXIMUM, int(val)))
+
+    @classmethod
+    def _coerce_mood(cls, raw_mood, *, previous_mood=None, mood_round=None):
+        """Resiliently clean model-authored mood while preserving fresh descriptions."""
+        if raw_mood is None:
+            return None
+        prev_dict = previous_mood if type(previous_mood) is dict else None
+        gate = mood_round.get("gate") if isinstance(mood_round, Mapping) else None
+
+        if type(raw_mood) is str:
+            cleaned = raw_mood.strip()
+            if not cleaned:
+                return None
+            if len(cleaned) > 256:
+                cleaned = cleaned[:256]
+            if gate == "hold" and prev_dict is not None:
+                try:
+                    base_prev = mood.validate(prev_dict)
+                    if type(base_prev) is dict:
+                        return {**base_prev, "description": cleaned}
+                except TaskError:
+                    pass
+            return cleaned
+
+        if type(raw_mood) is not dict:
+            return raw_mood
+
+        allowed_keys = set(mood.KEYS)
+        unknown_keys = sorted(key for key in raw_mood if key not in allowed_keys)
+        if unknown_keys:
+            logger.debug("[CompanionV2] 状态维护忽略 mood 未知键 keys=%s", unknown_keys)
+
+        round_baseline = (
+            mood_round.get("baseline")
+            if isinstance(mood_round, Mapping) and type(mood_round.get("baseline")) is int
+            else None
+        )
+        fallback_baseline = (
+            prev_dict["baseline"]
+            if prev_dict is not None and type(prev_dict.get("baseline")) is int
+            else (round_baseline if round_baseline is not None else mood.DEFAULT_BASELINE)
+        )
+        fallback_baseline = max(mood.MINIMUM, min(mood.MAXIMUM, int(fallback_baseline)))
+
+        if "baseline" in raw_mood and raw_mood["baseline"] is not None:
+            baseline = cls._coerce_mood_axis(raw_mood["baseline"], fallback_baseline)
+        else:
+            baseline = fallback_baseline
+
+        result = {"baseline": baseline}
+        round_ref = (
+            mood_round.get("reference")
+            if isinstance(mood_round, Mapping) and isinstance(mood_round.get("reference"), Mapping)
+            else None
+        )
+        for axis_name in mood.AXES:
+            default_axis = int(round(mood.resting_target(axis_name, baseline)))
+            if prev_dict is not None and type(prev_dict.get(axis_name)) is int:
+                fallback_axis = prev_dict[axis_name]
+            elif round_ref is not None and axis_name in round_ref:
+                fallback_axis = cls._coerce_mood_axis(round_ref[axis_name], default_axis)
+            else:
+                fallback_axis = default_axis
+            if axis_name in raw_mood and raw_mood[axis_name] is not None:
+                result[axis_name] = cls._coerce_mood_axis(raw_mood[axis_name], fallback_axis)
+            else:
+                result[axis_name] = max(mood.MINIMUM, min(mood.MAXIMUM, int(fallback_axis)))
+
+        prev_intensity = (
+            prev_dict.get("intensity")
+            if prev_dict is not None and prev_dict.get("intensity") in (*mood.INTENSITIES, None)
+            else None
+        )
+        if "intensity" not in raw_mood:
+            intensity = prev_intensity
+        else:
+            raw_int = raw_mood.get("intensity")
+            if raw_int is None:
+                intensity = None
+            elif type(raw_int) is str:
+                norm_int = raw_int.strip().lower()
+                if norm_int in mood.INTENSITIES:
+                    intensity = norm_int
+                elif norm_int in ("", "none", "null"):
+                    intensity = None
+                else:
+                    intensity = prev_intensity
+            else:
+                intensity = prev_intensity
+        result["intensity"] = intensity
+
+        raw_desc = raw_mood.get("description")
+        if type(raw_desc) is str:
+            cleaned_desc = raw_desc.strip()
+            result["description"] = cleaned_desc[:256] if cleaned_desc else None
+        else:
+            result["description"] = None
+
+        return result
     @classmethod
     def _sanitize_status_levels(cls, data):
         """Normalize optional LLM status levels and drop malformed ones without failing the round."""
@@ -2497,7 +2725,11 @@ class StateMaintenance:
         sanitize_location_enums(data)
 
     def _retain_previous_mood(self, job, data):
-        """Isolate a malformed mood field so it cannot discard the rest of a valid round."""
+        """Isolate a malformed mood field so it cannot discard the rest of a valid round.
+
+        Never carries forward a stale ``description`` once the previous mood is
+        older than 2 hours or crosses a local time-of-day bucket.
+        """
         if not job["settings"]["mood_enabled"] or type(data) is not dict or "mood" not in data:
             return None
         record = job["record"]
@@ -2511,9 +2743,37 @@ class StateMaintenance:
             if error.code != "role_mood_contract":
                 raise
             try:
-                data["mood"] = mood.validate(previous_value)
+                retained = mood.validate(previous_value)
             except TaskError:
                 data["mood"] = None
+                return error
+            stale_prev = False
+            if record is not None and retained is not None:
+                prev_stamp = (
+                    (record.get("mood_dynamics") or {}).get("updated_at")
+                    if isinstance(record.get("mood_dynamics"), Mapping)
+                    else None
+                ) or record.get("updated_at")
+                prev_at = None
+                if isinstance(prev_stamp, str) and prev_stamp.strip():
+                    try:
+                        prev_at = datetime.fromisoformat(prev_stamp)
+                        if prev_at.tzinfo is None and job["at"].tzinfo is not None:
+                            prev_at = prev_at.replace(tzinfo=job["at"].tzinfo)
+                    except ValueError:
+                        prev_at = None
+                if prev_at is not None:
+                    tz_name = self._idle_timezone(job["settings"], job.get("context"))
+                    age = job["at"] - prev_at
+                    if (age > self._RETAIN_MOOD_DESCRIPTION_MAX_AGE
+                            or _local_day_bucket(prev_at, tz_name) != _local_day_bucket(job["at"], tz_name)):
+                        stale_prev = True
+            if stale_prev:
+                if type(retained) is dict:
+                    retained = {**retained, "description": None}
+                else:
+                    retained = None
+            data["mood"] = retained
             return error
         return None
 
@@ -2631,6 +2891,18 @@ class StateMaintenance:
             "is_cross_timezone": tz_policy.is_cross_timezone,
             **today_volatile_clock,
         }
+        state_age_minutes = _compute_state_age_minutes(job["previous"], at=job["at"])
+        clock_source_turns = (
+            job["intervention_dialogue"]
+            if job.get("intervention")
+            else (*job["recent_dialogue"], *job["recent_assistant_replies"])
+        )
+        recent_turn_clock = _build_recent_turn_clock(
+            clock_source_turns,
+            at=job["at"],
+            timezone_name=tz_policy.effective_role_timezone,
+            limit=4,
+        )
         # Order top-level keys from static/daily-stable prefix to volatile
         # per-round tail so consecutive rounds share a byte-identical KV prefix.
         basis_document = {
@@ -2672,6 +2944,8 @@ class StateMaintenance:
                 "messages_since_last_round": mood_round["messages"],
                 "message_characters": mood_round["characters"],
             },
+            **({"state_age_minutes": state_age_minutes} if state_age_minutes is not None else {}),
+            **({"recent_turn_clock": recent_turn_clock} if recent_turn_clock else {}),
             **({"active_life_lease": job["active_life_lease"]} if job.get("active_life_lease") else {}),
             **({"dialogue_refresh_reason": "stale_by_dialogue"} if job.get("dialogue_stale") else {}),
             **({"dialogue_state_delta": job["dialogue_stale"]["state_delta"]}
@@ -2779,7 +3053,7 @@ class StateMaintenance:
                     if isinstance(job.get("record"), Mapping)
                     else None
                 )
-                self._coerce_state_candidate(candidate, previous_values=previous_values, at=job["at"])
+                self._coerce_state_candidate(candidate, previous_values=previous_values, at=job["at"], mood_round=job.get("mood_round"))
                 self._sanitize_status_levels(candidate)
                 attempt_mood_error = self._retain_previous_mood(job, candidate)
                 try:
@@ -2817,7 +3091,7 @@ class StateMaintenance:
                         if isinstance(job.get("record"), Mapping)
                         else None
                     )
-                    self._coerce_state_candidate(data, previous_values=previous_values, at=job["at"])
+                    self._coerce_state_candidate(data, previous_values=previous_values, at=job["at"], mood_round=job.get("mood_round"))
                     self._sanitize_status_levels(data)
                     mood_error = self._retain_previous_mood(job, data)
                 run.begin_effect()

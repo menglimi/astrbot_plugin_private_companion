@@ -1336,7 +1336,7 @@ def validate(planner, job, at, *, committed=False):
     if current_settings != job["settings"]:
         raise TaskError("planning_settings_changed", "planning preferences changed")
     binding = app.state_maintenance.bindings.get(context.key)
-    if binding is None or binding[:2] != (context, job["instruction"]):
+    if binding is None or not binding[0].same_window(context) or binding[1] != job["instruction"]:
         raise TaskError("planning_role_changed", "the original role is no longer bound")
     app.calendar.access.evidence(context, job["sources"], at=at)
     if committed:

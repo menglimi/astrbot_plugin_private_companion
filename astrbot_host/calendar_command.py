@@ -1,6 +1,7 @@
 """Recognize explicit private calendar commands."""
 
 from dataclasses import dataclass
+import logging
 
 from companion_v2.execution.models import TaskError
 from companion_v2.foundation.outcome import Outcome
@@ -9,6 +10,9 @@ from companion_v2.foundation.refs import ScopeKind
 from .binding import is_private_message, message_text
 from .private_notice import send_private_notice
 from .recalls import authenticate_notice_route
+
+
+logger = logging.getLogger(__name__)
 
 
 _COMMANDS = {
@@ -74,11 +78,21 @@ async def receive_calendar_command(controller, event, session, *, target=None):
             report = await session.plan_calendar(*args, mode=command.mode, refresh=command.refresh)
             text = calendar_result_text(report)
     except TaskError as error:
+        logger.warning(
+            "[CompanionV2] 日程命令执行未完成 command=%s code=%s",
+            type(command).__name__,
+            error.code,
+        )
         if isinstance(command, CalendarConfirmation):
             text = "无法接受这版约定，请在当前私聊对应的日程页查看最新状态。"
         else:
             text = calendar_error_text(error.code)
-    except (ValueError, TypeError, KeyError, AttributeError):
+    except (ValueError, TypeError, KeyError, AttributeError) as error:
+        logger.warning(
+            "[CompanionV2] 日程命令参数或状态异常 command=%s error_type=%s",
+            type(command).__name__,
+            type(error).__name__,
+        )
         text = "日程操作暂时无法完成，请检查陪伴小屋中的日程配置后重试。"
     receipt = await send_private_notice(controller, event, text=text, route=route)
     if receipt.get("state") != "delivered":

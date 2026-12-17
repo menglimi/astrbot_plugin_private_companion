@@ -8,6 +8,18 @@ body.state-connected{min-width:320px}
 .state-page-actions .memory-button{white-space:nowrap}
 .state-maintain-button{display:inline-flex;align-items:center;gap:var(--sp-2)}
 .state-maintain-button svg{width:15px;height:15px;flex:none}
+.state-planning-retry{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:var(--sp-3);margin:var(--sp-3) 0;padding:var(--sp-3) var(--sp-4);border:1px solid var(--t-line-firm);border-radius:var(--r-sm);background:var(--t-surface-soft)}
+.state-planning-retry.is-warning{border-color:color-mix(in srgb,var(--t-warn) 45%,var(--t-line-firm));background:color-mix(in srgb,var(--t-warn-quiet) 64%,var(--t-surface))}
+.state-planning-retry-copy{display:grid;gap:2px;min-width:0;flex:1 1 220px}
+.state-planning-retry-copy strong{color:var(--t-text-strong);font-size:var(--fs-tiny);font-weight:650;line-height:1.45}
+.state-planning-retry-copy span{color:var(--t-text-soft);font-size:var(--fs-micro);line-height:1.5;overflow-wrap:anywhere}
+.state-planning-retry-btn{display:inline-flex;align-items:center;justify-content:center;gap:var(--sp-2);flex:none;white-space:nowrap}
+.state-planning-retry-btn :is(i,svg){width:14px;height:14px;flex:none}
+.state-planning-retry-btn.is-busy :is(i,svg){animation:state-plan-spin .9s linear infinite}
+@keyframes state-plan-spin{from{transform:rotate(0deg)}to{transform:rotate(360deg)}}
+@media(max-width:650px){.state-planning-retry-btn{width:100%;min-height:44px}}
+@media(prefers-reduced-motion:reduce){.state-planning-retry-btn.is-busy :is(i,svg){animation:none}}
+:root:is([data-motion="low"],[data-motion="off"]) .state-planning-retry-btn.is-busy :is(i,svg){animation:none}
 #roleStateWorkspace .memory-notice,#state-notice{position:relative;--accent-bar:var(--t-accent);display:block;margin:0 0 var(--sp-3);padding:var(--sp-2) var(--sp-3) var(--sp-2) calc(var(--sp-3) + 6px);border:1px solid var(--t-line-firm);border-radius:var(--r-xs);background:var(--t-accent-quiet);color:var(--t-accent-ink);font-size:var(--fs-tiny);line-height:1.6;overflow-wrap:anywhere}
 #roleStateWorkspace .memory-notice::before,#state-notice::before{content:"";position:absolute;left:5px;top:6px;bottom:6px;width:3px;border-radius:var(--r-pill);background:var(--accent-bar);pointer-events:none}
 #roleStateWorkspace .memory-notice.error,#state-notice.error{--accent-bar:var(--t-risk);border-color:var(--t-risk);background:var(--t-risk-quiet);color:var(--t-risk-ink)}

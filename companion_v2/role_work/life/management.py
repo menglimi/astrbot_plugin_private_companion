@@ -29,6 +29,7 @@ from companion_v2.role_work.journal.models import (DreamRecall, JournalContext, 
     JournalKind, JournalOrigin, JournalRef, JournalState)
 
 from .configuration import DEFAULTS, GROUP, OWNER as CONFIGURATION_OWNER, target_for, values
+from .runtime import normalize_sleep_title
 
 
 _LIFE_STATUS_TABLES = frozenset({
@@ -115,9 +116,14 @@ class RoleLifeManagement:
             if row:
                 task = {"task_id": task_id, "state": "unknown" if unknown else row["state"],
                         "reason": json.loads(row["record_json"])["reason"]}
+        projected_title = (
+            normalize_sleep_title(a.description, sleep_kind=a.sleep.kind if a.sleep else None)
+            if a.work.kind == "sleep"
+            else a.description
+        )
         return {"activity_id": a.activity_id, "revision": a.revision, "kind": a.work.kind,
             "current_context": a.work.context_key == self.context.key,
-            "state": a.state.value, "title": a.description, "checkpoint": a.checkpoint,
+            "state": a.state.value, "title": projected_title, "checkpoint": a.checkpoint,
             "started_at": a.started_at.isoformat(), "updated_at": a.updated_at.isoformat(),
             "due_at": a.work.due_at.isoformat() if a.work.due_at else None,
             "start_offset": a.work.start_offset, "end_offset": a.work.end_offset,
@@ -705,7 +711,7 @@ class RoleLifeManagement:
                     result = self._add_text(data, op_id)
                 elif action == "sleep":
                     self.life.refresh()
-                    a = self.life.start_sleep(op_id, data["minutes"])
+                    a = self.life.start_sleep(op_id, data["minutes"], sleep_kind="manual")
                     result = {"activity_id": a.activity_id}
                 elif action == "read":
                     a = self.life.start_reading(identifier, expected_revision=revision, request_id=op_id)

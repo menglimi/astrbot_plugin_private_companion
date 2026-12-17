@@ -147,9 +147,20 @@ SLIM_EXPRESSION_STYLE_RULE = (
 SLIM_CROSS_WINDOW_RULE = "跨窗在场仅保持角色时空连续感，不跨窗泄露隐私。"
 SLIM_MEMBER_CLUE_RULE = "成员资料仅归属对应账号本人，按公开事实自然接话。"
 SLIM_TRAILING_META_RULE = (
+    "全部可见台词结束后，仅当本轮确有收尾、越界、自身状态/地点转移、持续活动或表情/反馈信号时，"
+    "在最末尾附单行不可见 <pc_meta>{...}</pc_meta>（无信号整块省略，只写变化键）："
+    'closing:true（私聊自然收尾不追问）；'
+    'boundary:"push"|"harassment"（仅持续越界骚扰）；'
+    'state_delta:{"needs_maintain":bool,"mood_shift":"…","activity":"…","location":"…"}（角色真实换地点/忙闲/心境变化填 true，纯闲聊玩梗标 false）；'
+    'room_hint:{"room":"…","mood":"…","surprise":"…"}；'
+    'life_lease:{"activity":"…","minutes":5..240,"callback":bool} 或结束时 {"done":true}（明确说起正要去/正在做有持续时长的事时填预计分钟数；仅私聊亲口答应忙完主动回来找对方时加 "callback":true）；'
+    'reaction:{"intent":"…","appropriate":bool}（图库表情开启时）；'
+    'user_feedback:{"target":"sticker|style|address","polarity":"pos|neg"}（仅用户认真评价你时）。'
+)
+SLIM_TRAILING_META_GROUP_MINIMAL_RULE = (
     "台词后仅确有信号时附单行 JSON <pc_meta>{...}</pc_meta>（无则省）："
-    "closing；boundary；state_delta{needs_maintain,mood_shift,activity,location}；"
-    "room_hint；life_lease{activity,minutes,callback|done}（私聊允诺回找设callback:true）；"
+    "boundary；state_delta{needs_maintain,mood_shift,activity,location}；"
+    "room_hint；life_lease{activity,minutes|done}；"
     "reaction{intent,appropriate}；user_feedback{target,polarity}。"
 )
 SLIM_SENT_CONTINUATION_RULE = (
@@ -231,7 +242,11 @@ _LEGACY_RULE_STRIP_PAIRS: dict[str, tuple[str, ...]] = {
     "knowledge": (KNOWLEDGE_INSTRUCTION, SLIM_KNOWLEDGE_RULE),
     "knowledge_member": (MEMBER_CLUE_INSTRUCTION, SLIM_MEMBER_CLUE_RULE),
     "emoji": (_EMOJI_EXPRESSION_INSTRUCTION,),
-    "trailing_meta": (TRAILING_META_STATIC_INSTRUCTION, SLIM_TRAILING_META_RULE),
+    "trailing_meta": (
+        TRAILING_META_STATIC_INSTRUCTION,
+        SLIM_TRAILING_META_RULE,
+        SLIM_TRAILING_META_GROUP_MINIMAL_RULE,
+    ),
     "sent_messages": (SENT_CONTINUATION_INSTRUCTION, SLIM_SENT_CONTINUATION_RULE),
     "inspirations": (INSPIRATION_INSTRUCTION, SLIM_INSPIRATION_RULE),
     "relationship": (RELATIONSHIP_INSTRUCTION, SLIM_RELATIONSHIP_RULE),
@@ -299,6 +314,7 @@ _COMMON_HOISTED_RULES = (
     _EMOJI_EXPRESSION_INSTRUCTION,
     TRAILING_META_STATIC_INSTRUCTION,
     SLIM_TRAILING_META_RULE,
+    SLIM_TRAILING_META_GROUP_MINIMAL_RULE,
 )
 _PRIVATE_HOISTED_RULES = tuple(sorted(set(_COMMON_HOISTED_RULES + (
     PRIVATE_REPLY_INSTRUCTION,
@@ -528,6 +544,8 @@ def build_static_contract(scope_kind, features=None, *, material_rules=None):
                 effective_rule = SLIM_KNOWLEDGE_RULE
             elif flag == "relationship" and "relationship" not in material_rules:
                 effective_rule = SLIM_RELATIONSHIP_RULE
+            elif scope_kind is ScopeKind.GROUP and flag == "trailing_meta":
+                effective_rule = SLIM_TRAILING_META_GROUP_MINIMAL_RULE
         if flag == "life" and features.get("custom_life_reference_style"):
             effective_rule = LIFE_MATERIAL_GUIDANCE
         if flag == "current_time" and features.get("custom_time_style"):

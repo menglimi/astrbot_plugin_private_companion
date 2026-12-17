@@ -429,14 +429,15 @@ class FollowUserTimezoneAndSleepFramingTests(unittest.TestCase):
         self.assertIn("22分钟", framed_sleep["sleep_progress_note"])
         self.assertIn("绝非刚准备睡觉", framed_sleep["sleep_progress_note"])
 
-        # Stale pre-bedtime prose is suppressed while location & mood stay intact
+        # Stale pre-bedtime prose (including stale mood.description) is suppressed while location & numeric mood axes stay intact
         self.assertIsNone(framed_state["values"]["sleep"])
         self.assertEqual(framed_state["values"]["sleep_level"], "rest")
         self.assertIsNone(framed_state["values"]["busy"])
         self.assertNotIn("busy_level", framed_state["values"])
         self.assertEqual(framed_state["values"]["presence"], "睡眠中")
         self.assertEqual(framed_state["values"]["location"], "公寓卧室")
-        self.assertEqual(framed_state["values"]["mood"]["description"], "安静放松")
+        self.assertIsNone(framed_state["values"]["mood"]["description"])
+        self.assertEqual(framed_state["values"]["mood"]["joy"], 6)
 
         # ConversationStateContext.instruction() + humanized.facets() frame waking-soon state cleanly
         simulation = {**framed_state, "sleep_execution": framed_sleep}

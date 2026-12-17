@@ -721,10 +721,22 @@ class AstrBotStagingSession:
         async with self._intake:
             captured, target = await self._calendar_context(host_event)
             binding = self.application.state_maintenance.bindings.get(target.key)
-            if binding is None:
-                raise TaskError("planning_role_changed", "original role binding is unavailable")
-            return await self.application.calendar_planning.run(target, binding[1], mode=mode,
-                slot="manual:" + mode + ":" + captured.event_id, manual=True, refresh=refresh)
+            needs_bind = (
+                binding is None
+                or not binding[0].same_window(target)
+                or binding[0].actor.policy_revision != target.actor.policy_revision
+                or binding[1] != captured.instruction
+            )
+            if needs_bind:
+                self.application.life_runtime.bind(target, captured.instruction, guard=self.bridge.verify_role)
+                self.application.state_maintenance.bind(target, captured.instruction, guard=self.bridge.verify_role)
+                self.application.contact_schedule.bind_context(target)
+                if self.application.presence is not None:
+                    self.application.presence.bind(target)
+            return await self.application.calendar_planning.run(
+                target, captured.instruction, mode=mode,
+                slot="manual:" + mode + ":" + captured.event_id, manual=True, refresh=refresh,
+            )
 
     async def accept_calendar_commitment(self, host_event, *, identifier, expected_revision):
         async with self._intake:

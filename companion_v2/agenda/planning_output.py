@@ -2,8 +2,12 @@
 
 from datetime import datetime, time, timedelta, timezone
 import json
+import logging
+import math
 import re
 from zoneinfo import ZoneInfo
+
+logger = logging.getLogger(__name__)
 
 from companion_v2.device.calendar_use import PhoneActivity
 from companion_v2.execution.models import TaskError, encode
@@ -484,12 +488,19 @@ def _decode_complete_items(text):
     return None
 
 
+_ALLOWED_PLAN_ITEM_KEYS = frozenset({
+    "title", "start", "minutes", "detail", "goal_id", "parent_id", "routine", "presence",
+    "interruptibility", "room_category", "outing_kind", "activity_kind", "share_seed", "phone",
+})
+_VALID_ROUTINES = frozenset({"reading", "writing", "phone"})
+_MINOR_OVERLAP_SELF_HEAL_MAX_MINUTES = 15
+_MIN_SELF_HEALED_DURATION_MINUTES = 10
+
+
 def _normalize_presence(raw) -> str:
-    """Accept an optional short public status wording (up to 8 visible chars)."""
-    if raw is None:
+    """Accept an optional short public status wording (up to 8 visible chars); invalid degrades to ''."""
+    if raw is None or type(raw) is not str:
         return ""
-    if type(raw) is not str:
-        raise ValueError("invalid presence wording")
     compact = " ".join(raw.split())
     return compact[:8]
 
@@ -502,34 +513,156 @@ def normalize_activity_kind(raw) -> str:
 
 
 def _normalize_interruptibility(raw) -> str:
-    """Accept an optional structured ``free | busy | do_not_disturb`` marker for busy-gate routing."""
-    if raw is None:
+    """Accept an optional structured ``free | busy | do_not_disturb`` marker; invalid degrades to ''."""
+    if raw is None or type(raw) is not str:
         return ""
-    if type(raw) is not str:
-        raise ValueError("invalid interruptibility")
-    cleaned = raw.strip().lower().replace("-", "_")
-    if not cleaned:
-        return ""
-    if cleaned not in INTERRUPTIBILITIES:
-        raise ValueError("invalid interruptibility")
-    return cleaned
+    cleaned = raw.strip().lower().replace("-", "_").replace(" ", "_")
+    return cleaned if cleaned in INTERRUPTIBILITIES else ""
 
 
 def _normalize_location_enum(raw, *, kind: str) -> str:
-    """Accept an optional structured ``room_category`` or ``outing_kind`` enum."""
-    if raw is None:
-        return ""
-    if type(raw) is not str:
-        raise ValueError(f"invalid {kind}")
-    if not raw.strip():
+    """Accept an optional structured ``room_category`` or ``outing_kind`` enum; invalid degrades to ''."""
+    if raw is None or type(raw) is not str or not raw.strip():
         return ""
     from companion_v2.role_work.state.model_wire import normalize_outing_kind, normalize_room_category
     normalized = (
         normalize_room_category(raw) if kind == "room_category" else normalize_outing_kind(raw)
     )
-    if normalized is None:
-        raise ValueError(f"invalid {kind}")
-    return normalized
+    return normalized or ""
+
+
+def _parse_iso_start(raw, target_zone: ZoneInfo) -> tuple[datetime, bool]:
+    """Parse an ISO timestamp and normalize naive or UTC timestamps to ``target_zone``.
+
+    Returns ``(dt, offset_ok)``. Non-UTC foreign offsets (e.g. ``+01:00`` when
+    ``target_zone`` is ``Asia/Shanghai``) return ``offset_ok=False`` so callers
+    can still surface ``wrong_timezone_offset`` feedback instead of shifting
+    afternoon slots into night.
+    """
+    if type(raw) is not str or not raw.strip():
+        raise ValueError("start must be an ISO timestamp string")
+    text = raw.strip()
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    parsed = datetime.fromisoformat(text)
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=target_zone), True
+    if _target_timezone_offset_matches(parsed, target_zone):
+        return parsed.astimezone(target_zone), True
+    if parsed.utcoffset() == timedelta(0):
+        return parsed.astimezone(target_zone), True
+    return parsed, False
+
+
+def _coerce_minutes(raw_minutes, *, start: datetime | None = None, raw_end=None, target_zone: ZoneInfo | None = None) -> int:
+    """Coerce ``minutes`` from int/float/numeric string, or derive from ``end - start``."""
+    if type(raw_minutes) is bool:
+        raise ValueError("minutes must be an integer, not boolean")
+    minutes = None
+    if type(raw_minutes) is int:
+        minutes = raw_minutes
+    elif type(raw_minutes) is float and math.isfinite(raw_minutes):
+        minutes = int(round(raw_minutes))
+    elif type(raw_minutes) is str:
+        cleaned = raw_minutes.strip()
+        if cleaned:
+            try:
+                parsed = float(cleaned)
+                if math.isfinite(parsed):
+                    minutes = int(round(parsed))
+            except ValueError:
+                minutes = None
+    if minutes is None and start is not None and raw_end is not None and target_zone is not None:
+        try:
+            end_dt, _ = _parse_iso_start(raw_end, target_zone)
+            delta_minutes = int(round((end_dt.astimezone(timezone.utc) - start.astimezone(timezone.utc)).total_seconds() / 60.0))
+            if 1 <= delta_minutes <= 1440:
+                minutes = delta_minutes
+        except (ValueError, TypeError):
+            minutes = None
+    if type(minutes) is not int or not 1 <= minutes <= 1440:
+        raise ValueError("minutes must be an integer between 1 and 1440")
+    return minutes
+
+
+def _coerce_int_field(raw, *, field_name: str, minimum: int = 0) -> int:
+    if type(raw) is bool:
+        raise ValueError(f"{field_name} must be an integer")
+    if type(raw) is int:
+        val = raw
+    elif type(raw) is str and raw.strip().lstrip("+-").isdigit():
+        val = int(raw.strip())
+    else:
+        raise ValueError(f"{field_name} must be an integer")
+    if val < minimum:
+        raise ValueError(f"{field_name} must be >= {minimum}")
+    return val
+
+
+def _try_self_heal_minor_overlap(
+    start: datetime,
+    minutes: int,
+    *,
+    job: dict,
+    target_zone: ZoneInfo,
+    occupied: list[tuple[datetime, datetime]],
+    fixed_windows,
+    active_sleep_window,
+    scheduled_sleep_windows,
+    projected_sleep_windows,
+) -> tuple[datetime, int] | None:
+    """Gently nudge or trim a minor boundary overlap (<= 15m) with non-fixed items."""
+    cand_start, cand_end = _utc_interval(start, start + timedelta(minutes=minutes))
+    if any(intervals_overlap(cand_start, cand_end, *window) for window in fixed_windows):
+        return None
+    overlapping = [
+        (occ_s, occ_e) for occ_s, occ_e in occupied
+        if intervals_overlap(cand_start, cand_end, occ_s, occ_e)
+    ]
+    if not overlapping:
+        return None
+
+    def _is_clear(test_start: datetime, test_end: datetime) -> bool:
+        if test_start < job["at"].astimezone(timezone.utc) or test_end > job["end"].astimezone(timezone.utc):
+            return False
+        if active_sleep_window is not None and _overlaps_sleep_window(test_start, test_end, active_sleep_window):
+            return False
+        if any(_overlaps_sleep_window(test_start, test_end, w) for w in scheduled_sleep_windows):
+            return False
+        if any(intervals_overlap(test_start, test_end, ps, pe) for ps, pe in projected_sleep_windows):
+            return False
+        if any(intervals_overlap(test_start, test_end, os_, oe_) for os_, oe_ in occupied):
+            return False
+        return True
+
+    # Option 1: Shift forward past the latest overlapping end when overlap is <= 15m.
+    max_occ_end = max(occ_e for _, occ_e in overlapping)
+    shift_seconds = (max_occ_end - cand_start).total_seconds()
+    if 0 < shift_seconds <= _MINOR_OVERLAP_SELF_HEAL_MAX_MINUTES * 60:
+        new_start_utc = max_occ_end
+        new_minutes = minutes
+        if job["mode"] == "daily":
+            avail = int((job["end"].astimezone(timezone.utc) - new_start_utc).total_seconds() // 60)
+            if avail < _MIN_SELF_HEALED_DURATION_MINUTES:
+                new_minutes = 0
+            else:
+                new_minutes = min(new_minutes, avail)
+        if new_minutes >= _MIN_SELF_HEALED_DURATION_MINUTES:
+            new_end_utc = new_start_utc + timedelta(minutes=new_minutes)
+            if _is_clear(new_start_utc, new_end_utc):
+                return new_start_utc.astimezone(target_zone), new_minutes
+
+    # Option 2: Trim trailing overlap <= 15m against the earliest overlapping start.
+    min_occ_start = min(occ_s for occ_s, _ in overlapping)
+    tail_overlap_seconds = (cand_end - min_occ_start).total_seconds()
+    if cand_start < min_occ_start and 0 < tail_overlap_seconds <= _MINOR_OVERLAP_SELF_HEAL_MAX_MINUTES * 60:
+        trimmed_minutes = int((min_occ_start - cand_start).total_seconds() // 60)
+        if trimmed_minutes >= _MIN_SELF_HEALED_DURATION_MINUTES:
+            new_end_utc = cand_start + timedelta(minutes=trimmed_minutes)
+            if _is_clear(cand_start, new_end_utc):
+                return start, trimmed_minutes
+
+    return None
 
 
 def _event_window(event):
@@ -684,15 +817,27 @@ def parse_output(text, job, *, outfit=None, exploration_queries=None):
     if job["mode"] == "intervention":
         return parse_intervention(data, job)
     if job["mode"] == "refine":
-        if type(data) is not dict or set(data) != {"detail"} or type(data["detail"]) is not str or not data["detail"].strip() or len(data["detail"]) > 4096:
-            raise TaskError("planning_output_invalid", "refinement requires its intended detail")
-        return data["detail"], ()
+        if type(data) is not dict:
+            raise TaskError("planning_output_invalid", "refinement requires a JSON object with detail")
+        extra_refine_keys = sorted(set(data) - {"detail"})
+        if extra_refine_keys:
+            logger.debug("[CompanionV2] 日程细化忽略未知顶层键 keys=%s", extra_refine_keys)
+        detail_val = data.get("detail")
+        if type(detail_val) is not str or not detail_val.strip() or len(detail_val) > 4096:
+            raise TaskError("planning_output_invalid", "refinement requires a non-empty detail string (<=4096 chars)")
+        return detail_val, ()
     allowed = {"items", "exploration_queries"}
     if outfit is not None:
         allowed.add("outfit_prompt")
-    if (type(data) is not dict or set(data) - allowed or type(data.get("items")) is not list
-            or len(data["items"]) > job["settings"]["planning_max_items"]):
-        raise TaskError("planning_output_invalid", "planning output exceeds the declared item budget")
+    if type(data) is not dict:
+        raise TaskError("planning_output_invalid", "planning output must be a JSON object with an items list")
+    unknown_top_keys = sorted(set(data) - allowed)
+    if unknown_top_keys:
+        logger.debug("[CompanionV2] 日程规划忽略未知顶层键 keys=%s", unknown_top_keys)
+    raw_items = data.get("items")
+    if type(raw_items) is not list:
+        raise TaskError("planning_output_invalid", "planning output requires an items list")
+    max_items = int(job["settings"]["planning_max_items"])
     if outfit is not None and isinstance(data.get("outfit_prompt"), str):
         prompt = " ".join(data["outfit_prompt"].split())
         if prompt:
@@ -702,22 +847,53 @@ def parse_output(text, job, *, outfit=None, exploration_queries=None):
         exploration_queries.extend(sanitize_exploration_queries(data["exploration_queries"]))
     target_tz_name = resolve_planning_timezone(job["settings"])
     target_zone = ZoneInfo(target_tz_name)
+    if len(raw_items) > max_items:
+        def _sort_key(pair):
+            idx, entry = pair
+            if type(entry) is dict and type(entry.get("start")) is str:
+                try:
+                    dt, _ = _parse_iso_start(entry["start"], target_zone)
+                    return (0, dt.astimezone(timezone.utc).timestamp(), idx)
+                except (ValueError, TypeError):
+                    pass
+            return (1, float(idx), idx)
+
+        ordered = sorted(enumerate(raw_items), key=_sort_key)[:max_items]
+        raw_items = [entry for _, entry in ordered]
+        logger.debug("[CompanionV2] 日程规划超出条目上限，按时间序截断 kept=%d max=%d", len(raw_items), max_items)
     active_sleep_window = _resolve_active_sleep_window(job) if job["mode"] == "daily" else None
     scheduled_sleep_windows = _resolve_scheduled_sleep_windows(job) if job["mode"] == "daily" else ()
     projected_sleep_windows = _resolve_projected_sleep_windows(job) if job["mode"] == "daily" else ()
     accepted, accepted_indexes, rejected, seen = [], [], [], set()
+    rejection_details: list[str] = []
     allow_share_seed = job.get("allow_share_seed") is True
     occupied = [_utc_interval(s, e) for s, e in (job.get("occupied_intervals") or ())]
     fixed_windows = (job.get("fixed_weekly_windows") or ()) if job["mode"] == "daily" else ()
-    for index, item in enumerate(data["items"]):
+    for index, raw_item in enumerate(raw_items):
         try:
-            if (type(item) is not dict or not {"title", "start", "minutes"}.issubset(item)
-                    or set(item) - {"title", "start", "minutes", "detail", "goal_id", "parent_id", "routine", "presence",
-                                    "interruptibility", "room_category", "outing_kind", "activity_kind", "share_seed", "phone"}
-                    or item.get("routine") not in (None, "reading", "writing", "phone")):
-                raise ValueError("invalid fields")
+            if type(raw_item) is not dict:
+                raise ValueError("item must be an object")
+            raw_end = raw_item.get("end")
+            unknown_item_keys = sorted(set(raw_item) - _ALLOWED_PLAN_ITEM_KEYS)
+            if unknown_item_keys:
+                logger.debug("[CompanionV2] 日程条目忽略未知键 index=%d keys=%s", index, unknown_item_keys)
+            item = {k: v for k, v in raw_item.items() if k in _ALLOWED_PLAN_ITEM_KEYS}
+            if "detail" not in item and type(raw_item.get("description")) is str:
+                item["detail"] = raw_item["description"]
+            if "title" not in item or type(item["title"]) is not str or not item["title"].strip():
+                raise ValueError("missing or empty title")
+            if "start" not in item:
+                raise ValueError("missing start timestamp")
+            raw_routine = item.get("routine")
+            if raw_routine is None or raw_routine == "":
+                routine_val = None
+            elif type(raw_routine) is str and raw_routine.strip().lower() in _VALID_ROUTINES:
+                routine_val = raw_routine.strip().lower()
+            else:
+                logger.debug("[CompanionV2] 日程条目降级未知 routine index=%d raw=%r", index, raw_routine)
+                routine_val = None
             phone = {}
-            if item.get("routine") == "phone":
+            if routine_val == "phone":
                 activity = PhoneActivity.parse(item.get("phone"))
                 packages = job["material"].get("phone_use", {}).get("packages", ())
                 if job["mode"] != "daily" or activity.package not in packages:
@@ -725,15 +901,15 @@ def parse_output(text, job, *, outfit=None, exploration_queries=None):
                 phone = {"phone": {"package": activity.package, "goal": activity.goal},
                          "phone_context": job["context"].key}
             elif "phone" in item:
-                raise ValueError("phone details need a phone activity")
+                raw_phone = item.get("phone")
+                if raw_phone is not None and raw_phone != "" and raw_phone != {}:
+                    raise ValueError("phone details need routine='phone'")
             interruptibility = _normalize_interruptibility(item.get("interruptibility"))
             room_category = _normalize_location_enum(item.get("room_category"), kind="room_category")
             outing_kind = _normalize_location_enum(item.get("outing_kind"), kind="outing_kind")
             activity_kind = normalize_activity_kind(item.get("activity_kind"))
-            start = datetime.fromisoformat(item["start"])
-            if start.tzinfo is None or not job["at"] <= start < job["end"]:
-                raise ValueError("outside the current planning window")
-            if not _target_timezone_offset_matches(start, target_zone):
+            start, offset_ok = _parse_iso_start(item["start"], target_zone)
+            if not offset_ok:
                 rejected.append({
                     "index": index,
                     "code": "wrong_timezone_offset",
@@ -741,34 +917,75 @@ def parse_output(text, job, *, outfit=None, exploration_queries=None):
                     "expected_offset": _expected_offset_label(start, target_zone),
                 })
                 continue
-            if type(item["minutes"]) is not int or not 1 <= item["minutes"] <= 1440:
-                raise ValueError("invalid duration")
-            if job["mode"] == "daily" and start + timedelta(minutes=item["minutes"]) > job["end"]:
-                raise ValueError("daily segment exceeds its local day")
+            if not job["at"] <= start < job["end"]:
+                raise ValueError("start is outside the current planning window")
+            minutes = _coerce_minutes(
+                item.get("minutes"),
+                start=start,
+                raw_end=raw_end,
+                target_zone=target_zone,
+            )
+            if job["mode"] == "daily" and start + timedelta(minutes=minutes) > job["end"]:
+                available_minutes = int((job["end"] - start).total_seconds() // 60)
+                if available_minutes < 1:
+                    raise ValueError("daily segment exceeds its local day")
+                logger.debug(
+                    "[CompanionV2] 日程条目跨午夜自动裁剪 index=%d orig_minutes=%d clipped=%d",
+                    index, minutes, available_minutes,
+                )
+                minutes = min(minutes, available_minutes)
             goal = item.get("goal_id")
+            if goal is not None and goal not in job["goal_refs"]:
+                logger.debug("[CompanionV2] 日程条目清空未知 goal_id index=%d goal_id=%r", index, goal)
+                goal = None
             parent = item.get("parent_id")
-            if goal is not None and goal not in job["goal_refs"] or parent is not None and parent not in job["calendar_refs"]:
-                raise ValueError("unknown planning parent")
-            event = event_data({"kind": "role_plan", "title": item["title"], "detail": item.get("detail", ""),
-                "schedule": json.loads(encode(Schedule(start, target_tz_name))),
-                "duration_minutes": item["minutes"], "presence": _normalize_presence(item.get("presence"))})
-            cand_start, cand_end = _utc_interval(start, start + timedelta(minutes=item["minutes"]))
+            if parent is not None and parent not in job["calendar_refs"]:
+                logger.debug("[CompanionV2] 日程条目清空未知 parent_id index=%d parent_id=%r", index, parent)
+                parent = None
+            detail_text = item.get("detail", "")
+            if detail_text is None:
+                detail_text = ""
+            elif type(detail_text) is not str:
+                detail_text = str(detail_text)
+            cand_start, cand_end = _utc_interval(start, start + timedelta(minutes=minutes))
             if active_sleep_window is not None and _overlaps_sleep_window(cand_start, cand_end, active_sleep_window):
                 rejected.append({"index": index, "code": "overlaps_active_sleep"})
                 continue
             if any(_overlaps_sleep_window(cand_start, cand_end, window) for window in scheduled_sleep_windows):
                 rejected.append({"index": index, "code": "overlaps_sleep"})
                 continue
-            signature = (event["title"], event["schedule"]["anchor"], event["duration_minutes"])
-            if signature in seen or signature in job["existing"]:
-                rejected.append({"index": index, "code": "duplicate_plan"})
-                continue
             if any(intervals_overlap(cand_start, cand_end, p_s, p_e) for p_s, p_e in projected_sleep_windows):
                 rejected.append({"index": index, "code": "overlaps_projected_sleep"})
                 continue
             if any(intervals_overlap(cand_start, cand_end, occ_s, occ_e) for occ_s, occ_e in occupied):
-                fixed = any(intervals_overlap(cand_start, cand_end, s, e) for s, e in fixed_windows)
-                rejected.append({"index": index, "code": "overlaps_fixed_schedule" if fixed else "overlapping_plan"})
+                healed = _try_self_heal_minor_overlap(
+                    start,
+                    minutes,
+                    job=job,
+                    target_zone=target_zone,
+                    occupied=occupied,
+                    fixed_windows=fixed_windows,
+                    active_sleep_window=active_sleep_window,
+                    scheduled_sleep_windows=scheduled_sleep_windows,
+                    projected_sleep_windows=projected_sleep_windows,
+                )
+                if healed is not None:
+                    start, minutes = healed
+                    cand_start, cand_end = _utc_interval(start, start + timedelta(minutes=minutes))
+                    logger.debug(
+                        "[CompanionV2] 日程条目轻微重叠已自愈顺延/裁剪 index=%d start=%s minutes=%d",
+                        index, start.isoformat(), minutes,
+                    )
+                else:
+                    fixed = any(intervals_overlap(cand_start, cand_end, *window) for window in fixed_windows)
+                    rejected.append({"index": index, "code": "overlaps_fixed_schedule" if fixed else "overlapping_plan"})
+                    continue
+            event = event_data({"kind": "role_plan", "title": item["title"], "detail": detail_text,
+                "schedule": json.loads(encode(Schedule(start, target_tz_name))),
+                "duration_minutes": minutes, "presence": _normalize_presence(item.get("presence"))})
+            signature = (event["title"], event["schedule"]["anchor"], event["duration_minutes"])
+            if signature in seen or signature in job["existing"]:
+                rejected.append({"index": index, "code": "duplicate_plan"})
                 continue
             seen.add(signature)
             accepted_indexes.append(index)
@@ -780,17 +997,18 @@ def parse_output(text, job, *, outfit=None, exploration_queries=None):
                 share_seed = ""
             accepted.append((event, {"mode": job["mode"], "slot": job["slot"],
                 "goal": job["goal_refs"].get(goal), "parent": job["calendar_refs"].get(parent),
-                **({"routine": item["routine"]} if item.get("routine") else {}),
+                **({"routine": routine_val} if routine_val else {}),
                 **phone,
                 **({"interruptibility": interruptibility} if interruptibility else {}),
                 **({"room_category": room_category} if room_category else {}),
                 **({"activity_kind": activity_kind} if activity_kind else {}),
                 **({"outing_kind": outing_kind} if outing_kind else {}),
                 **({"share_seed": share_seed, "share_seed_scope": "role"} if share_seed else {})}))
-        except (ValueError, TypeError, KeyError, TaskError):
+        except (ValueError, TypeError, KeyError, TaskError) as error:
             rejected.append({"index": index, "code": "invalid_plan_item"})
+            rejection_details.append(f"item[{index}]: {error}")
     fixed_weekly_items = job.get("fixed_weekly_items") or ()
-    if data["items"] and not accepted and not fixed_weekly_items and any(
+    if raw_items and not accepted and not fixed_weekly_items and any(
         r["code"] not in (
             "duplicate_plan",
             "overlaps_active_sleep",
@@ -808,13 +1026,16 @@ def parse_output(text, job, *, outfit=None, exploration_queries=None):
                 "no usable plan item was returned "
                 f"(wrong_timezone_offset: expected {wrong_tz['expected_timezone']} {wrong_tz['expected_offset']})",
             )
+        detail_note = "; ".join(rejection_details[:3])
+        if detail_note:
+            raise TaskError("planning_output_invalid", f"no usable plan item was returned ({detail_note})")
         raise TaskError("planning_output_invalid", "no usable plan item was returned")
     if fixed_windows:
         merged, merge_rejected = merge_weekly_schedule_items(
             fixed_weekly_items,
             zip(accepted_indexes, accepted, strict=True),
             fixed_windows=fixed_windows,
-            max_items=job["settings"]["planning_max_items"],
+            max_items=max_items,
         )
         return merged, tuple(rejected) + merge_rejected
     return accepted, tuple(rejected)
@@ -878,9 +1099,16 @@ def _resolve_intervention_conflicts(proposals, job, plans):
 
 
 def parse_intervention(data, job):
-    if (type(data) is not dict or set(data) != {"changes"} or type(data["changes"]) is not list
-            or len(data["changes"]) > job["settings"]["planning_max_items"]):
-        raise TaskError("planning_output_invalid", "intervention output exceeds its bounded change contract")
+    if type(data) is not dict or type(data.get("changes")) is not list:
+        raise TaskError("planning_output_invalid", "intervention output requires a JSON object with a changes list")
+    extra_top = sorted(set(data) - {"changes"})
+    if extra_top:
+        logger.debug("[CompanionV2] 日程干预忽略未知顶层键 keys=%s", extra_top)
+    max_changes = int(job["settings"]["planning_max_items"])
+    raw_changes = data["changes"]
+    if len(raw_changes) > max_changes:
+        logger.debug("[CompanionV2] 日程干预超出条目上限，按序截断 orig=%d max=%d", len(raw_changes), max_changes)
+        raw_changes = raw_changes[:max_changes]
     plans = {item["id"]: item for item in job["material"].get("calendar", ())
              if item.get("kind") == "role_plan" and item.get("state") == "accepted"
              and item["id"] in job["calendar_refs"]}
@@ -892,26 +1120,28 @@ def parse_intervention(data, job):
         sleep_windows.append(active_sleep)
     sleep_windows.extend(_resolve_scheduled_sleep_windows(job))
 
-    raw_changes = data["changes"]
     proposals, rejected, seen = [], [], set()
-    for index, change in enumerate(raw_changes):
+    rejection_details: list[str] = []
+    for index, raw_change in enumerate(raw_changes):
         try:
-            if type(change) is not dict or type(change.get("action")) is not str:
-                raise ValueError("invalid action")
-            action = change["action"]
+            if type(raw_change) is not dict or type(raw_change.get("action")) is not str:
+                raise ValueError("missing or non-string action")
+            action = raw_change["action"].strip().lower()
             if action == "create":
-                if (not {"action", "title", "start", "minutes", "detail"}.issubset(change)
-                        or set(change) - {"action", "title", "start", "minutes", "detail", "presence", "interruptibility",
-                                         "room_category", "outing_kind", "activity_kind", "share_seed"}):
-                    raise ValueError("invalid create fields")
+                raw_end = raw_change.get("end")
+                change = dict(raw_change)
+                if "detail" not in change:
+                    change["detail"] = change.get("description") if type(change.get("description")) is str else ""
+                if type(change.get("title")) is not str or not change["title"].strip():
+                    raise ValueError("create requires non-empty title")
+                if "start" not in change:
+                    raise ValueError("create requires start timestamp")
                 interruptibility = _normalize_interruptibility(change.get("interruptibility"))
                 room_category = _normalize_location_enum(change.get("room_category"), kind="room_category")
                 outing_kind = _normalize_location_enum(change.get("outing_kind"), kind="outing_kind")
                 activity_kind = normalize_activity_kind(change.get("activity_kind"))
-                start = datetime.fromisoformat(change["start"])
-                if start.tzinfo is None or not job["at"] <= start < job["end"]:
-                    raise ValueError("outside intervention window")
-                if not _target_timezone_offset_matches(start, target_zone):
+                start, offset_ok = _parse_iso_start(change["start"], target_zone)
+                if not offset_ok:
                     rejected.append({
                         "index": index,
                         "code": "wrong_timezone_offset",
@@ -919,17 +1149,27 @@ def parse_intervention(data, job):
                         "expected_offset": _expected_offset_label(start, target_zone),
                     })
                     continue
-                if (type(change["minutes"]) is not int or not 1 <= change["minutes"] <= 1440
-                        or type(change["title"]) is not str or not change["title"].strip()):
-                    raise ValueError("invalid plan fields")
-                cand_start, cand_end = _utc_interval(start, start + timedelta(minutes=change["minutes"]))
+                if not job["at"] <= start < job["end"]:
+                    raise ValueError("start is outside intervention window")
+                minutes = _coerce_minutes(
+                    change.get("minutes"),
+                    start=start,
+                    raw_end=raw_end,
+                    target_zone=target_zone,
+                )
+                detail_text = change.get("detail", "")
+                if detail_text is None:
+                    detail_text = ""
+                elif type(detail_text) is not str:
+                    detail_text = str(detail_text)
+                cand_start, cand_end = _utc_interval(start, start + timedelta(minutes=minutes))
                 if any(_overlaps_sleep_window(cand_start, cand_end, window) for window in sleep_windows):
                     rejected.append({"index": index, "code": "overlaps_sleep"})
                     continue
                 event = event_data({"kind": "role_plan", "title": change["title"],
-                    "detail": change["detail"],
+                    "detail": detail_text,
                     "schedule": json.loads(encode(Schedule(start, target_tz_name))),
-                    "duration_minutes": change["minutes"], "presence": _normalize_presence(change.get("presence"))})
+                    "duration_minutes": minutes, "presence": _normalize_presence(change.get("presence"))})
                 signature = (event["title"], event["schedule"]["anchor"], event["duration_minutes"])
                 if signature in seen:
                     raise ValueError("duplicate creation")
@@ -942,22 +1182,21 @@ def parse_intervention(data, job):
                 continue
 
             if action not in {"move", "refine", "cancel"}:
-                raise ValueError("unsupported action")
-            expected = {"move": {"action", "id", "revision", "sequence", "start"},
-                        "refine": {"action", "id", "revision", "sequence", "detail"},
-                        "cancel": {"action", "id", "revision"}}[action]
-            if set(change) != expected or type(change["id"]) is not str:
-                raise ValueError("invalid target fields")
-            plan = plans.get(change["id"])
-            if (plan is None or type(change["revision"]) is not int
-                    or change["revision"] != plan["revision"] or change["id"] in seen):
-                raise ValueError("unknown or repeated plan target")
+                raise ValueError(f"unsupported action '{action}'")
+            required_keys = {"move": {"action", "id", "revision", "sequence", "start"},
+                             "refine": {"action", "id", "revision", "sequence", "detail"},
+                             "cancel": {"action", "id", "revision"}}[action]
+            missing_keys = sorted(required_keys - set(raw_change))
+            if missing_keys or type(raw_change.get("id")) is not str:
+                raise ValueError(f"{action} missing required fields {missing_keys or ['id']}")
+            plan = plans.get(raw_change["id"])
+            revision = _coerce_int_field(raw_change["revision"], field_name="revision", minimum=0)
+            if plan is None or revision != plan["revision"] or raw_change["id"] in seen:
+                raise ValueError("unknown, stale, or repeated plan target")
             span = None
             output_data = None
             if action != "cancel":
-                sequence = change["sequence"]
-                if type(sequence) is not int or sequence < 0:
-                    raise ValueError("invalid sequence")
+                sequence = _coerce_int_field(raw_change["sequence"], field_name="sequence", minimum=0)
                 original = Schedule.restore(plan["schedule"]).at(sequence)
                 exception = plan.get("exceptions", {}).get(str(sequence), "__missing__")
                 if exception != "__missing__":
@@ -969,10 +1208,8 @@ def parse_intervention(data, job):
                     if action == "move" or end <= job["at"]:
                         raise ValueError("target occurrence has already started or ended")
                 if action == "move":
-                    start = datetime.fromisoformat(change["start"])
-                    if start.tzinfo is None or not job["at"] <= start < job["end"]:
-                        raise ValueError("outside intervention window")
-                    if not _target_timezone_offset_matches(start, target_zone):
+                    start, offset_ok = _parse_iso_start(raw_change["start"], target_zone)
+                    if not offset_ok:
                         rejected.append({
                             "index": index,
                             "code": "wrong_timezone_offset",
@@ -980,6 +1217,8 @@ def parse_intervention(data, job):
                             "expected_offset": _expected_offset_label(start, target_zone),
                         })
                         continue
+                    if not job["at"] <= start < job["end"]:
+                        raise ValueError("move start is outside intervention window")
                     cand_start, cand_end = _utc_interval(
                         start, start + timedelta(minutes=plan["duration_minutes"]),
                     )
@@ -989,15 +1228,16 @@ def parse_intervention(data, job):
                     span = (cand_start, cand_end)
                     output_data = {"sequence": sequence, "start": start.isoformat()}
                 else:
-                    if (type(change["detail"]) is not str or not change["detail"].strip()
-                            or len(change["detail"]) > 4096):
-                        raise ValueError("invalid refinement")
-                    output_data = {"sequence": sequence, "detail": change["detail"]}
-            seen.add(change["id"])
-            proposals.append((index, span, {"action": action, "id": change["id"],
-                "expected_revision": change["revision"], "data": output_data}))
-        except (ValueError, TypeError, KeyError, TaskError):
+                    if (type(raw_change["detail"]) is not str or not raw_change["detail"].strip()
+                            or len(raw_change["detail"]) > 4096):
+                        raise ValueError("invalid refinement detail")
+                    output_data = {"sequence": sequence, "detail": raw_change["detail"]}
+            seen.add(raw_change["id"])
+            proposals.append((index, span, {"action": action, "id": raw_change["id"],
+                "expected_revision": revision, "data": output_data}))
+        except (ValueError, TypeError, KeyError, TaskError) as error:
             rejected.append({"index": index, "code": "invalid_intervention_change"})
+            rejection_details.append(f"change[{index}]: {error}")
     accepted, conflicts = _resolve_intervention_conflicts(proposals, job, plans)
     rejected.extend(conflicts)
     rejected.sort(key=lambda entry: entry["index"])
@@ -1015,5 +1255,8 @@ def parse_intervention(data, job):
                 "planning_output_invalid",
                 f"no usable intervention change was returned ({', '.join(conflict_codes)})",
             )
+        detail_note = "; ".join(rejection_details[:3])
+        if detail_note:
+            raise TaskError("planning_output_invalid", f"no usable intervention change was returned ({detail_note})")
         raise TaskError("planning_output_invalid", "no usable intervention change was returned")
     return accepted, tuple(rejected)

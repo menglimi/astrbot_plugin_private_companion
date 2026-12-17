@@ -131,19 +131,34 @@ def _normalize_boundary(raw: Any, raw_reason: Any = "") -> tuple[str | None, str
     return level, _clean_text(reason_source, limit=120, redact=True)
 
 
+def _first_clean_text(raw: Mapping[str, Any], keys: tuple[str, ...], *, limit: int = 160) -> str:
+    for key in keys:
+        cleaned = _clean_text(raw.get(key), limit=limit)
+        if cleaned:
+            return cleaned
+    return ""
+
+
 def _normalize_state_delta(raw: Any) -> dict[str, Any] | None:
     if not isinstance(raw, Mapping):
         return None
     needs_maintain = raw.get("needs_maintain") if type(raw.get("needs_maintain")) is bool else None
-    mood_shift = _clean_text(raw.get("mood_shift"), limit=160)
-    activity = _clean_text(raw.get("activity"), limit=160)
-    if needs_maintain is None and not mood_shift and not activity:
+    mood_shift = _first_clean_text(raw, ("mood_shift", "mood"), limit=160)
+    busy = _clean_text(raw.get("busy"), limit=160)
+    activity = _first_clean_text(raw, ("activity", "busy"), limit=160)
+    location = _first_clean_text(raw, ("location", "place", "room"), limit=160)
+    if needs_maintain is None and not mood_shift and not activity and not location:
         return None
-    return {
+    normalized: dict[str, Any] = {
         "needs_maintain": needs_maintain,
         "mood_shift": mood_shift,
         "activity": activity,
     }
+    if location:
+        normalized["location"] = location
+    if busy and busy != activity:
+        normalized["busy"] = busy
+    return normalized
 
 
 def _normalize_user_feedback(raw: Any) -> dict[str, str] | None:

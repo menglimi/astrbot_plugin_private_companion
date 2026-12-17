@@ -155,7 +155,7 @@ class GroupDefaultsTests(unittest.TestCase):
                         names.index("group_interject_max_daily"))
         self.assertLess(names.index("sleep_mute_group_enabled"),
                         names.index("sleep_mute_group_allow_wake"))
-        self.assertFalse(CONFIG_DEFAULTS["sleep_mute_group_enabled"])
+        self.assertTrue(CONFIG_DEFAULTS["sleep_mute_group_enabled"])
         self.assertEqual(CONFIG_DEFAULTS["sleep_mute_group_allow_wake"], "none")
 
 

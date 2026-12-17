@@ -601,33 +601,120 @@ def salvage_clean_plain_text(
     )
 
 
+def _is_truncated_empty_calendar_plan(value, *, truncated: bool) -> bool:
+    """Never mistake a length-truncated ``{"items": [`` for an intentional empty plan."""
+    if not truncated:
+        return False
+    if type(value) is list:
+        return len(value) == 0
+    if type(value) is dict:
+        if "items" in value and type(value["items"]) is list and len(value["items"]) == 0:
+            return True
+        if "changes" in value and type(value["changes"]) is list and len(value["changes"]) == 0:
+            return True
+        if set(value) == {"detail"} and not str(value.get("detail") or "").strip():
+            return True
+    return False
+
+
+def _calendar_planning_schema_hint():
+    return {
+        "type": ["object", "array"],
+        "properties": {
+            "items": {"type": "array"},
+            "changes": {"type": "array"},
+            "detail": {"type": "string"},
+            "exploration_queries": {"type": "array"},
+            "outfit_prompt": {"type": "string"},
+        },
+        "additionalProperties": False,
+    }
 def decode_text_response(raw_text, wire):
     """Decode a completed text response from a native non-OpenAI provider."""
     if not isinstance(raw_text, str) or len(raw_text) > 131072:
         raise ValueError("final result exceeds the wire limit")
     try:
         extracted = extract_unique_json_object(raw_text)
-    except json.JSONDecodeError:
+        if (
+            wire.output_format == "calendar_planning"
+            and extracted.parse_state == "salvaged"
+            and type(extracted.value) is dict
+            and not any(key in extracted.value for key in ("items", "changes", "detail"))
+        ):
+            # Guard against extract_unique_json_object pulling a nested item object
+            # out of a truncated outer {"items":[{...},{"title":"... wrapper.
+            raise ValueError("salvaged calendar object missing top-level planning key")
+    except ValueError as error:
+        if wire.output_format != "calendar_planning" and not isinstance(error, json.JSONDecodeError):
+            raise
         if wire.output_format not in {"calendar_planning", "role_state", "poke_reply"} or len(raw_text) > 65536:
             raise
-        from companion_v2.execution.sap_json_repair import parse_json_dict_tolerant
+        if wire.output_format == "calendar_planning":
+            from companion_v2.execution.sap_json_repair import parse_json_value_tolerant
 
-        sap = parse_json_dict_tolerant(
-            raw_text,
-            allow_truncation_repair=wire.output_format == "role_state",
-            reject_duplicate_keys=True,
-            reject_nonfinite=True,
-        )
-        if not sap.ok or type(sap.value) is not dict or not sap.raw_span:
-            raise
-        remaining = raw_text.replace(sap.raw_span, "", 1)
-        if any(marker in remaining for marker in "{}[]"):
-            raise
-        value = sap.value
-        json_text = encode(value)
+            sap = parse_json_value_tolerant(
+                raw_text,
+                schema_hint=_calendar_planning_schema_hint(),
+                allow_truncation_repair=True,
+                reject_duplicate_keys=False,
+                reject_nonfinite=True,
+            )
+            if (
+                sap.ok
+                and type(sap.value) is dict
+                and not any(key in sap.value for key in ("items", "changes", "detail"))
+            ):
+                # If many extra top-level commentary keys caused schema_hint to prefer
+                # an inner item dict, fall back to the outermost left-to-right object.
+                outer = parse_json_value_tolerant(
+                    raw_text,
+                    schema_hint=None,
+                    allow_truncation_repair=True,
+                    reject_duplicate_keys=False,
+                    reject_nonfinite=True,
+                )
+                if outer.ok and (
+                    type(outer.value) is list
+                    or (
+                        type(outer.value) is dict
+                        and any(key in outer.value for key in ("items", "changes", "detail"))
+                    )
+                ):
+                    sap = outer
+            if not sap.ok or type(sap.value) not in (dict, list) or not sap.raw_span:
+                raise
+            if _is_truncated_empty_calendar_plan(sap.value, truncated=sap.truncated):
+                raise ValueError("truncated empty calendar planning payload")
+            value = sap.value
+            if type(value) is list:
+                if any(type(entry) is not dict for entry in value):
+                    raise ValueError("calendar planning array must contain objects")
+                value = {"items": value}
+            json_text = encode(value)
+        else:
+            from companion_v2.execution.sap_json_repair import parse_json_dict_tolerant
+
+            sap = parse_json_dict_tolerant(
+                raw_text,
+                allow_truncation_repair=wire.output_format == "role_state",
+                reject_duplicate_keys=True,
+                reject_nonfinite=True,
+            )
+            if not sap.ok or type(sap.value) is not dict or not sap.raw_span:
+                raise
+            remaining = raw_text.replace(sap.raw_span, "", 1)
+            if any(marker in remaining for marker in "{}[]"):
+                raise
+            value = sap.value
+            json_text = encode(value)
     else:
         json_text = extracted.json_text
         value = extracted.value
+        if wire.output_format == "calendar_planning" and type(value) is list:
+            if any(type(entry) is not dict for entry in value):
+                raise ValueError("calendar planning array must contain objects")
+            value = {"items": value}
+            json_text = encode(value)
         if extracted.parse_state == "salvaged":
             logger.warning(
                 "[CompanionV2] 模型响应包含对象外文本，已安全提取唯一 JSON 对象 "

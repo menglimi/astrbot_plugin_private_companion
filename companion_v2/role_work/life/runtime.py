@@ -68,6 +68,31 @@ _FIXED_ALARM_BUFFER = timedelta(minutes=45)
 _MIN_TRIMMED_MORNING_PLAN_MINUTES = 15
 _MIN_SHIFTED_MORNING_PLAN_MINUTES = 10
 
+_LEGACY_MECHANICAL_SLEEP_TITLES = frozenset({"角色开始一段睡眠", "角色短暂午休"})
+_DEFAULT_SLEEP_TITLES = {
+    "night": "夜间睡眠",
+    "nap": "午间小憩",
+    "manual": "睡眠休息",
+}
+
+
+def default_sleep_title(sleep_kind: str | None) -> str:
+    """Return a natural Chinese title for a sleep episode kind."""
+    kind = str(sleep_kind or "manual").strip().lower()
+    return _DEFAULT_SLEEP_TITLES.get(kind, "睡眠休息")
+
+
+def normalize_sleep_title(title: str | None, *, sleep_kind: str | None = None) -> str:
+    """Map legacy mechanical sleep placeholders to natural Chinese titles at display time."""
+    cleaned = str(title or "").strip()
+    if not cleaned:
+        return default_sleep_title(sleep_kind)
+    if cleaned == "角色短暂午休":
+        return "午间小憩"
+    if cleaned in _LEGACY_MECHANICAL_SLEEP_TITLES:
+        return default_sleep_title(sleep_kind)
+    return cleaned
+
 
 def _ceil_minute_utc(dt: datetime) -> datetime:
     utc = dt.astimezone(timezone.utc)
@@ -703,9 +728,10 @@ class RoleLifeRuntime:
                 return False
         return False
 
-    def start_sleep(self, request_id, minutes, *, label="角色开始一段睡眠", sleep_kind="manual"):
+    def start_sleep(self, request_id, minutes, *, label=None, sleep_kind="manual"):
+        resolved_label = default_sleep_title(sleep_kind) if label is None or not str(label).strip() else str(label)
         with self.runtime.transaction():
-            return self._start_sleep(request_id, minutes, label=label, sleep_kind=sleep_kind)
+            return self._start_sleep(request_id, minutes, label=resolved_label, sleep_kind=sleep_kind)
 
     def _start_sleep(self, request_id, minutes, *, label, sleep_kind):
         self.authorize()
@@ -746,9 +772,12 @@ class RoleLifeRuntime:
             workload_score=profile["workload_score"], sleep_debt_minutes=profile["sleep_debt_minutes"])
         work = RoleWorkSpec("sleep", self.context.key, request_id, due_at=due_at)
         checkpoint = "已按日程设置起床闹钟" if alarm_at is not None and due_at == alarm_at else ""
+        resolved_label = default_sleep_title(sleep_kind) if label is None or not str(label).strip() else str(label)
         saved = self.app.role_life.add_activity(RoleActivity(identifier, self.owner.persona_id,
-            self.context.scope, now, State.ACTIVE, description=label, checkpoint=checkpoint,
+            self.context.scope, now, State.ACTIVE, description=resolved_label, checkpoint=checkpoint,
             work=work, sleep=receipt))
+        from companion_v2.role_work.state.continuity import clear_life_lease
+        clear_life_lease(self.runtime, self.context, at=now)
         if alarm_at is not None and due_at == alarm_at:
             self._mark_sleep_alarm_capped(saved.activity_id, alarm_at=due_at, natural_due_at=natural_due)
         if sleep_kind == "night":
@@ -1305,7 +1334,7 @@ class RoleLifeRuntime:
                         if not any(item.sleep and item.sleep.kind == "nap" and item.started_at.astimezone(
                                 ZoneInfo(self.settings["sleep_timezone"])).date().isoformat() == today
                                 for item in self.app.role_state.body_clock.episodes(self.context)):
-                            self.start_sleep("daily-nap-" + today, 25, label="角色短暂午休", sleep_kind="nap")
+                            self.start_sleep("daily-nap-" + today, 25, label=default_sleep_title("nap"), sleep_kind="nap")
                             return
             if not busy and not self.in_bedtime_quiet_window(now):
                 self.advance_calendar_work(None, now)
