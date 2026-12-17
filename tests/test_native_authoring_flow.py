@@ -205,6 +205,12 @@ class NativeAuthoringFlowTests(NativeContentFixture, HostFixture, unittest.Isola
             host.application.tools.external.snapshot(operations[0], create_turn.context, self.clock.now())
 
     async def test_two_authoring_calls_in_one_native_turn_keep_separate_receipts_and_replay(self):
+        await self._check_two_authoring_calls("two-works", "two-works-second")
+
+    async def test_reused_provider_id_keeps_separate_authoring_receipts_and_replay(self):
+        await self._check_two_authoring_calls("astrbot_invoke_tool", "astrbot_invoke_tool")
+
+    async def _check_two_authoring_calls(self, first_id, second_id):
         async def model(envelope):
             self.assertEqual(envelope.original.output_format, "content_authoring")
             return answered(encode({"title": "拟定标题", "work_type": "短篇小说", "body": "车站的灯亮了。"}))
@@ -215,7 +221,8 @@ class NativeAuthoringFlowTests(NativeContentFixture, HostFixture, unittest.Isola
         second_arguments = {"title": "第二篇", "brief": "写海边并保存"}
         turn = await self.native_turn(host, "content.authoring.create", first_arguments, "two-works",
                                       text="请分别写一篇车站故事和海边故事，并都保存为作品")
-        second_call = NativeCall(id="two-works-second", function=NativeCall.FunctionBody(
+        turn.wrapper.messages[0].tool_calls[0].id = first_id
+        second_call = NativeCall(id=second_id, function=NativeCall.FunctionBody(
             name=turn.name, arguments=encode(second_arguments)))
         turn.wrapper.messages[0].tool_calls.append(second_call)
         first = await self.invoke(turn, complete=False)
@@ -224,11 +231,12 @@ class NativeAuthoringFlowTests(NativeContentFixture, HostFixture, unittest.Isola
         second = await self.invoke(turn, complete=False)
         self.assertEqual((second["state"], second["effect"]), ("succeeded", "committed"), second)
         self.assertNotEqual(first["work_id"], second["work_id"])
-
+        self.assertNotEqual(first["invocation_id"], second["invocation_id"])
         for arguments, original in ((first_arguments, first), (second_arguments, second)):
             turn.arguments = arguments
             replay = await self.invoke(turn, complete=False)
             self.assertTrue(replay["replayed"])
+            self.assertEqual(replay["invocation_id"], original["invocation_id"])
             self.assertEqual(replay["work_id"], original["work_id"])
             self.assertNotIn("material_state", replay)
         await turn.observer.phase(turn.prepared, "completed")

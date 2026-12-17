@@ -161,22 +161,31 @@ class CoreReplyToolExecutor:
             return result
 
     async def local_async(self, session, call_id, action, arguments, command, *, effectful=False):
-        """Track another SQLite owner's awaited command without replaying uncertainty."""
+        _, result = await self.local_async_operation(
+            session, call_id, action, arguments, lambda _: command(), effectful=effectful,
+        )
+        return result
+
+    async def local_async_operation(self, session, call_id, action, arguments, command, *, effectful=False):
+        """Keep the provider call ID for dispatch and a distinct ID for the owner's records."""
         with self.runtime.transaction():
             identifier, prior = self._existing(session, call_id, action, arguments)
             if prior is not None:
+                # Older offers and authoring subcalls used the original provider ID.
                 if prior["state"] in ("succeeded", "failed"):
-                    return {**prior["result"], "replayed": True}
-                return {"state": "unknown", "effect": prior["effect"], "invocation_id": identifier}
+                    return prior, {**prior["result"], "replayed": True}
+                return prior, {"state": "unknown", "effect": prior["effect"], "invocation_id": identifier}
+            owner_call_id = identifier if _is_generic_tool_call_id(call_id, action) else call_id
             row = {"invocation_id": identifier, "origin_key": session.context.key, "turn_id": session.turn_id,
-                "call_id": call_id, "action": action, "arguments_json": encode(arguments), "state": "running",
+                "call_id": call_id, "owner_call_id": owner_call_id, "action": action,
+                "arguments_json": encode(arguments), "state": "running",
                 "effect": "unknown" if effectful else "none", "result": None}
             self._save(row)
         try:
-            result = await command()
+            result = await command(owner_call_id)
             row.update(state=result["state"], effect=result["effect"], result=result)
             self._save(row)
-            return result
+            return row, result
         except BaseException:
             row.update(state="unknown")
             self._save(row)

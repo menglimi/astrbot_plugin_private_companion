@@ -820,6 +820,7 @@ class CoreReplyToolSession:
     def __init__(self, event, state, application):
         self.event, self.state, self.application = event, state, application
         self.prepared = state["prepared"]
+        self._catalog_cache = {}
         self.context = _field(self.prepared, "context")
         if not isinstance(self.context, TaskContext) or not callable(state.get("authorize")):
             raise TaskError("core_tool_context_invalid", "core tools require the admitted event context")
@@ -939,10 +940,9 @@ class CoreReplyToolSession:
         from .core_reply_background_research import is_background_research_enabled
         return is_background_research_enabled(self.application, self.prepared)
 
-    def _manifest_cache_key(self, *, include_folded_capabilities: bool = False):
+    def _manifest_cache_key(self, revision, *, include_folded_capabilities: bool = False):
         runtime = getattr(self.application, "runtime", None)
-        epoch_token = capability_config_epoch_token(runtime)
-        if epoch_token is None:
+        if revision is None:
             return None
         app = self.application
         context = self.context
@@ -994,7 +994,7 @@ class CoreReplyToolSession:
             phone_configured,
         )
         return (
-            epoch_token,
+            revision,
             id(app),
             id(tools),
             role_id,
@@ -1021,23 +1021,23 @@ class CoreReplyToolSession:
         )
 
     def catalog(self, *, include_folded_capabilities: bool = False):
-        turn_cache = getattr(self, "_catalog_cache", None)
-        cache_slot = bool(include_folded_capabilities)
-        if isinstance(turn_cache, dict) and cache_slot in turn_cache:
-            return turn_cache[cache_slot]
         app = self.application
+        # A private grant can change while a tool is awaiting a model response.
+        revision = capability_config_epoch_token(getattr(app, "runtime", None))
+        cache_slot = bool(include_folded_capabilities)
+        cached_turn = self._catalog_cache.get(cache_slot)
+        if revision is not None and cached_turn is not None and cached_turn[0] == revision:
+            return cached_turn[1]
         app.require_running()
         cache_key = self._manifest_cache_key(
-            include_folded_capabilities=include_folded_capabilities,
+            revision, include_folded_capabilities=include_folded_capabilities,
         )
         if cache_key is not None:
             with _MANIFEST_CACHE_LOCK:
                 app_bucket = _manifest_cache_bucket(app, create=False)
                 cached = app_bucket.get(cache_key) if app_bucket is not None else None
             if cached is not None:
-                if not isinstance(turn_cache, dict):
-                    self._catalog_cache = {}
-                self._catalog_cache[cache_slot] = cached
+                self._catalog_cache[cache_slot] = (revision, cached)
                 return cached
         result = self._build_catalog(
             include_folded_capabilities=include_folded_capabilities,
@@ -1050,9 +1050,7 @@ class CoreReplyToolSession:
                         oldest = next(iter(app_bucket))
                         app_bucket.pop(oldest, None)
                     app_bucket[cache_key] = result
-        if not isinstance(turn_cache, dict):
-            self._catalog_cache = {}
-        self._catalog_cache[cache_slot] = result
+            self._catalog_cache[cache_slot] = (revision, result)
         return result
 
     def _build_catalog(self, *, include_folded_capabilities: bool = False):
@@ -1931,18 +1929,21 @@ class CoreReplyToolSession:
                 if action == "slang.learn":
                     await self.wait_source()
                 semantic = self.application.tools.semantic
-                result = await executor_for(self.application).local_async(self, call_id, action, arguments,
-                    lambda: semantic.execute_native(self.context, self.turn_id, call_id, action, arguments),
-                    effectful=action == "slang.learn")
-                result = semantic.validate_native(self.context, self.turn_id, call_id, action, result)
+                operation, result = await executor_for(self.application).local_async_operation(
+                    self, call_id, action, arguments,
+                    lambda owner_id: semantic.execute_native(self.context, self.turn_id, owner_id, action, arguments),
+                    effectful=action == "slang.learn",
+                )
+                owner_id = operation.get("owner_call_id", call_id)
+                result = semantic.validate_native(self.context, self.turn_id, owner_id, action, result)
                 if result["state"] == "succeeded" and action == "reaction.search":
                     reaction = self.state.get("_reaction_reply")
                     if isinstance(reaction, dict):
                         reaction["attempted"] = True
                     result["_images"] = semantic.reactions.native_images(
-                        self.context, self.turn_id, call_id, result["payload"])
+                        self.context, self.turn_id, owner_id, result["payload"])
                     from .core_reply_reactions import offer_core_reactions
-                    offer_core_reactions(self.event, self, call_id, result["payload"], result["_images"])
+                    offer_core_reactions(self.event, self, operation, result["payload"], result["_images"])
             elif ((offered.owner == "memory" and action not in MEMORY_READ_ACTIONS)
                     or action in ("calendar.command", "role.growth.propose", "role.growth.revise",
                                   "relationship.memory.propose", "group.memory.remember", "group.memory.retract")):
@@ -2531,7 +2532,7 @@ def inject_core_reply_tools(event, req, *, application, provision_image_access: 
         if any(item.spec.action == "qzone.post.publish" for item in offered):
             live_families.add("qzone")
         if any(item.spec.action == CAPABILITY_DISPATCH_ACTION for item in offered):
-            unfolded = session.catalog(include_gated_games=False, include_folded_capabilities=True)
+            unfolded = session.catalog(include_folded_capabilities=True)
             if any(item.owner == "authoring" for item in unfolded):
                 live_families.add("authoring")
             if any(item.owner == "diagnostics" for item in unfolded):

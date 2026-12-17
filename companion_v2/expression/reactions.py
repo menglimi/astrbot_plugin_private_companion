@@ -924,21 +924,25 @@ class ReactionLibrary:
             images.append(self.captured(item))
         return tuple(images)
 
-    def mark_native_returned(self, context, turn_id, call_id, payload, content_hash, returned_at):
+    def mark_native_returned(self, context, turn_id, call_id, payload, content_hash, returned_at, *,
+                             invocation_id=None):
         """Account for a native send callback returning an offered original.
 
         The existing usage log records the original tool result, including after
         a catalog edit. This local observation does not create a delivery receipt.
         """
-        owner = self.service.ensure_reaction_catalog(context)
-        if dict(self.store.offers(turn_id, owner)).get(call_id) != payload:
-            raise TaskError("reaction_usage_manifest_changed", "the original native reaction offer changed")
+        identifier = invocation_id or "native-tool-" + digest([turn_id, call_id])
         row = self.messages.runtime.read_one("SELECT value FROM runtime_metadata WHERE key=?",
-            ("astrbot.core-tool.native-tool-" + digest([turn_id, call_id]),))
+            ("astrbot.core-tool." + identifier,))
         saved = json.loads(row["value"]) if row is not None else None
         if (saved is None or saved["state"] != "succeeded" or saved["action"] != "reaction.search"
+                or saved["invocation_id"] != identifier or saved["turn_id"] != turn_id or saved["call_id"] != call_id
                 or saved["origin_key"] != context.key or saved["result"].get("payload") != payload):
             raise TaskError("reaction_usage_manifest_changed", "the original native reaction operation changed")
+        owner = self.service.ensure_reaction_catalog(context)
+        owner_id = saved.get("owner_call_id", call_id)
+        if dict(self.store.offers(turn_id, owner)).get(owner_id) != payload:
+            raise TaskError("reaction_usage_manifest_changed", "the original native reaction offer changed")
         if content_hash not in {item["id"] for item in payload.get("items", ())}:
             return False
         return self._record_returned(context, turn_id, content_hash, returned_at)

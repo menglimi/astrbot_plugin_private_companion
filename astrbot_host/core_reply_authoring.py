@@ -105,11 +105,11 @@ async def execute_core_authoring(session, wrapper, call_id, action, arguments):
     record = app.messages._read_source(event.source, context, "text", app.tasks.now())
     request = PromptRequest(event, native_input.instruction, ForegroundContextAssembler().seal(primary=record),
                             INSTRUCTION, context.role_binding)
-    call = ToolCall(call_id, action, encode(arguments))
     parent = AuthoringParent(context, session.turn_id, app.tasks.now() + timedelta(seconds=180), revalidate)
-    operations = NativeAuthoringOperations(session, wrapper, call, revalidate)
 
-    async def execute():
+    async def execute(owner_id):
+        call = ToolCall(owner_id, action, encode(arguments))
+        operations = NativeAuthoringOperations(session, wrapper, call, revalidate)
         try:
             return await app.tools.authoring.execute_native(parent, call, request, operations)
         except TaskError as error:
@@ -117,12 +117,12 @@ async def execute_core_authoring(session, wrapper, call_id, action, arguments):
             return {"state": "failed" if effect == "none" else "unknown", "effect": effect, "code": error.code}
 
     executor = executor_for(app)
-    result = await executor.local_async(session, call_id, action, arguments, execute, effectful=True)
-    identifier = "native-tool-" + digest([session.turn_id, call_id])
+    saved, result = await executor.local_async_operation(session, call_id, action, arguments, execute, effectful=True)
+    identifier = saved["invocation_id"]
     if result.get("state") == "succeeded":
         canonical = {key: value for key, value in result.items() if key != "replayed"}
-        saved = executor._row(identifier)
-        row = {**saved, "execution_path": "astrbot_core", "task_id": session.turn_id, "tool_call_id": call_id}
+        row = {**saved, "execution_path": "astrbot_core", "task_id": session.turn_id,
+               "tool_call_id": saved.get("owner_call_id", call_id)}
         try:
             revalidate()
             app.tools.authoring.validate_result(row, context, canonical, app.tools.external, app.tasks.now())

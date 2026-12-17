@@ -460,11 +460,13 @@ class ContentAuthoringWorkflow:
     def _native_children(self, row, context, result):
         from companion_v2.conversation.native_tool_results import PREFIX, operation_row
 
-        identifier = "native-tool-" + digest([row["task_id"], row["tool_call_id"]])
+        identifier = row["invocation_id"]
         saved = self.runtime.read_one("SELECT value FROM runtime_metadata WHERE key=?", (PREFIX + identifier,))
         original = json.loads(saved["value"]) if saved else None
         if (original is None or original["origin_key"] != context.key
-                or original["turn_id"] != row["task_id"] or original["call_id"] != row["tool_call_id"]
+                or original["invocation_id"] != identifier or original["call_id"] != row["call_id"]
+                or original["turn_id"] != row["task_id"]
+                or original.get("owner_call_id", original["call_id"]) != row["tool_call_id"]
                 or original["action"] != row["action"] or original["arguments_json"] != row["arguments_json"]
                 or original["state"] != "succeeded" or original["effect"] != "committed"
                 or original["result"] != result):

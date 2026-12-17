@@ -17,12 +17,14 @@ def _state(event):
     return core.setdefault("_reaction_media", {"offers": {}, "cached": {}})
 
 
-def offer_core_reactions(event, session, call_id, payload, images):
+def offer_core_reactions(event, session, operation, payload, images):
     state = _state(event)
     if state is None or not images:
         return
-    state["offers"][call_id] = {"session": session, "call_id": call_id,
-        "payload": json.loads(encode(payload)), "hashes": {image.descriptor.content_hash for image in images}}
+    state["offers"][operation["call_id"]] = {
+        "session": session, "call_id": operation["call_id"], "invocation_id": operation["invocation_id"],
+        "payload": json.loads(encode(payload)), "hashes": {image.descriptor.content_hash for image in images},
+    }
 
 
 def observe_core_cached_image(event, cached_image):
@@ -67,7 +69,9 @@ def observe_core_media_send_returned(event, message, *, submit):
                 continue
             session = original["session"]
             semantic = session.application.tools.semantic
-            semantic.reactions.mark_native_returned(session.context, session.turn_id,
-                original["call_id"], original["payload"], content_hash, observed_at)
+            semantic.reactions.mark_native_returned(
+                session.context, session.turn_id, original["call_id"], original["payload"],
+                content_hash, observed_at, invocation_id=original["invocation_id"],
+            )
 
     return submit(record) is not None
