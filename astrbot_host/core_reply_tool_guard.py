@@ -327,9 +327,6 @@ def _clarify_host_tool_refusal_block(blocks, request, response) -> None:
         block.content = f"{header}\n\n{stripped.rstrip()}"
 
 
-_clarify_local_isolation_block = _clarify_host_tool_refusal_block
-
-
 def _resolve_group_tool_step_cap(event) -> int:
     """Return configured group-only soft tool-step cap (0 = follow AstrBot global limit)."""
     try:

@@ -520,6 +520,10 @@ class CoreReplyObservations:
                             mark_cont(context, at=at, reason="life_lease_released")
                 except Exception as error:
                     logger.debug("[CompanionV2] 活动租约写入跳过 error_type=%s", type(error).__name__)
+            if state == "send_returned":
+                steering_handle = prepared.get("steering_handle") if isinstance(prepared, dict) else None
+                if steering_handle is not None and callable(getattr(steering_handle, "mark_first_bubble_emitted", None)):
+                    steering_handle.mark_first_bubble_emitted()
             if state == "send_returned" and context.scope.kind is ScopeKind.PRIVATE:
                 entry = self._deferred_inputs.get(prepared.get("turn_id"))
                 if entry is not None:

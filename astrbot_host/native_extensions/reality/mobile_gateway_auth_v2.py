@@ -431,12 +431,6 @@ def build_mobile_gateway_suggestions(
     }
 
 
-def _detect_local_mobile_ip() -> str:
-    """Best-effort non-blocking detection of Tailscale or private LAN IPv4."""
-    info = build_mobile_gateway_suggestions(gateway_port=6322, gateway_bind_host='0.0.0.0')
-    return _url_hostname(str(info.get('default_url') or ''))
-
-
 class MobileGatewayAuthV2Mixin:
     """Gateway v2 auth, QR pairing, 30-day sliding refresh, device management,
     presence, and events WebSocket mixed into :class:`MobileGatewayMixin`."""

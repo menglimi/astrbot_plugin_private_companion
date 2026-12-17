@@ -1405,6 +1405,24 @@
         "type": "bool",
         "default": false
       },
+      "pre_first_token_steering_enabled": {
+        "description": "首字发出前实时补话打断",
+        "hint": "默认开启。角色还在思考、尚未发出第 1 条可见气泡且未执行不可逆副作用工具时，若当前对话者或群内显式 @ 补发新消息，自动取消在途旧请求并将新补充无缝合并重跑一次（单轮最多打断 1 次防活锁）；一旦首泡开始发送或已执行发图/发消息/戳一戳/写日历等副作用工具则绝不打断，顺延为下一轮自然补充。",
+        "type": "bool",
+        "default": true,
+        "search_aliases": [
+          "首字发出前实时补话打断",
+          "实时打断",
+          "思考中补话",
+          "steering",
+          "中途改口",
+          "首字前打断",
+          "补话合并",
+          "pre_first_token_steering_enabled",
+          "conversation.runtime.pre_first_token_steering_enabled",
+          "runtime.pre_first_token_steering_enabled"
+        ]
+      },
       "forward_max_nodes": {
         "description": "单次合并转发最多读取节点数",
         "hint": "范围 1–300，默认 32；兼容旧版节点上限。共享文本与媒体预算仍会限制单次实际摄取量。已落库的转发事件不受影响，仍可正常读取。",

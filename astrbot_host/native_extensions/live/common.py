@@ -95,17 +95,6 @@ def _migrate_l2d_template_keys(config: Any) -> int:
             changed += 1
     return changed
 
-def _resolve_event_hook_call(current: Any, args: tuple[Any, ...], expected_payload_size: int) -> tuple[Any, tuple[Any, ...] | None]:
-    """兼容 AstrBot 热重载后偶发的重复插件实例绑定。"""
-    call_args = (current, *args)
-    if len(call_args) <= expected_payload_size:
-        return (current, None)
-    runtime_candidates = call_args[:-expected_payload_size]
-    runtime = runtime_candidates[-1]
-    if not hasattr(runtime, 'config'):
-        runtime = current
-    return (runtime, call_args[-expected_payload_size:])
-
 class LiveNativeExtensionAPI:
     """Small V2-internal surface for the Together live presentation service."""
 

@@ -107,14 +107,6 @@ def resolve_main_agent_api():
     raise ImportError("no AstrBot main-agent builder is available") from last_error
 
 
-def _main_agent_api():
-    """Return ``(MainAgentBuildConfig, build_main_agent)`` from the first host
-    layout that provides the public builder.
-    """
-    config, builder, _ = resolve_main_agent_api()
-    return config, builder
-
-
 def callable_accepts_kwarg(func: Any, name: str) -> bool:
     """Return whether ``func`` accepts keyword argument ``name`` (or ``**kwargs``)."""
     try:

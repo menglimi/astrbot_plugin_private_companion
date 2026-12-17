@@ -1181,17 +1181,6 @@ def _hold_round_fragments(gate):
     return True
 
 
-def _hold_fragments(event, runner):
-    """Whether this turn's fragments start held to prevent tool-turn double-send."""
-    if not getattr(runner, "streaming", False):
-        return True
-    if _downstream_buffers(event):
-        return True
-    if not _runner_has_tools(runner):
-        return False
-    return not _laya_declares_no_tools(event)
-
-
 def _downstream_buffers(event):
     """Whether the plugin's own delivery already collects a whole turn's text.
 

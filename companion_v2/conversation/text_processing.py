@@ -87,16 +87,6 @@ _LITERALS = re.compile(
     r"|<(?:image|img|video|audio|voice|record|file|pc_tts|tts)\b[^>]*>",
     re.IGNORECASE | re.DOTALL,
 )
-_REACTION_EXPRESSION_BLOCK = re.compile(
-    rf"(?is){_PROTOCOL_LT}\s*{REACTION_EXPRESSION_TAG_NAME}\b[^>]*?{_PROTOCOL_GT}.*?"
-    rf"(?:{_PROTOCOL_LT}\s*/\s*{REACTION_EXPRESSION_TAG_NAME}\s*{_PROTOCOL_GT}|\Z)"
-)
-_REACTION_EXPRESSION_TAG = re.compile(
-    rf"(?is){_PROTOCOL_LT}\s*/?\s*{REACTION_EXPRESSION_TAG_NAME}\b[^>]*?{_PROTOCOL_GT}"
-)
-_REACTION_EXPRESSION_BARE_TAG = re.compile(
-    rf"(?is){_PROTOCOL_LT}\s*/?\s*{REACTION_EXPRESSION_TAG_NAME}\b(?![^>]*>)"
-)
 # A provider that cannot parse a tool call returns it as completion text.
 # DeepSeek's DSML envelope is the shape observed in a group turn:
 #   <｜｜DSML｜｜ calls><｜｜DSML｜｜ invoke name="..."><｜｜DSML｜｜ parameter
@@ -307,9 +297,6 @@ _CONTROL_TAG_SPECS = (
     ("private_companion_context", False, ()),
     ("core_memory", False, ()),
     ("reference_data", False, ()),
-)
-_CONTROL_TAG_NAMES = tuple(
-    name for name, _truncate, aliases in _CONTROL_TAG_SPECS for name in (name, *aliases)
 )
 
 

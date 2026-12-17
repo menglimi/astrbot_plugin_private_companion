@@ -333,20 +333,6 @@ def _compact_calendar_payload(payload):
     return cleaned
 
 
-def _person_card_is_turn_invariant(material) -> bool:
-    """Return True only when a private person_card carries zero per-turn volatile counters."""
-    payload_text = getattr(material, "payload", None)
-    if not isinstance(payload_text, str) or not payload_text.strip():
-        return False
-    try:
-        decoded = json.loads(payload_text)
-    except (TypeError, ValueError):
-        return False
-    if not isinstance(decoded, dict):
-        return False
-    return not any(key in decoded for key in _VOLATILE_PERSON_CARD_KEYS)
-
-
 def _window_static_contract_features(application, context, settings, at) -> dict[str, bool]:
     """Compute window/role-level static feature switches for system-prompt rule gating.
 

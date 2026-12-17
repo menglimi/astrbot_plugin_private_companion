@@ -786,6 +786,12 @@ class MultiHostSession:
             else None
         )
         self.application.group_rhythm_runtime = self.group_rhythm
+        from .core_reply_steering import PreFirstTokenSteeringCoordinator
+        self.reply_steering = PreFirstTokenSteeringCoordinator(
+            runtime=self.runtime,
+            enabled_resolver=self._resolve_pre_first_token_steering_enabled,
+        )
+        self.application.reply_steering = self.reply_steering
         from .external_memory import (
             background_external_memory_reader,
             resolve_default_persona_id,
@@ -1816,6 +1822,8 @@ class MultiHostSession:
                         already_observed=callable(observe_early),
                     )
                 speaker_text = latest_native_text if isinstance(latest_native_text, str) else captured.text
+                steering_runtime = getattr(self, "reply_steering", None)
+                steering_session_key = getattr(getattr(context, "scope", None), "key", None) or context.key
                 def record_group_observation():
                     self._record_platform_names(event, context)
                     self._record_group_standing(event, context)
@@ -1996,7 +2004,32 @@ class MultiHostSession:
                         except Exception as error:
                             logger.warning("[CompanionV2] 群表情后台收录调度降级 error_type=%s",
                                            type(error).__name__)
+                    steering_decision = None
+                    if (
+                        bool(reason)
+                        and reason != "repeat"
+                        and steering_runtime is not None
+                        and steering_runtime.has_active_turn(steering_session_key)
+                    ):
+                        decision = self.try_steer_inflight_turn(
+                            event,
+                            context=context,
+                            session_key=steering_session_key,
+                            speaker_id=captured.principal.native_account_id,
+                            text=speaker_text,
+                            event_id=captured.event_id,
+                            explicit_mention_bot=bool(facts.get("mentioned")),
+                            channel="group",
+                        )
+                        if decision.interrupted:
+                            steering_decision = {
+                                "interrupted": True,
+                                "turn_id": decision.turn_id,
+                                "interrupt_count": decision.interrupt_count,
+                                "merged_text": decision.merged_text,
+                            }
                     return Outcome.success({"admitted": bool(reason), "reason": reason,
+                        **({"steering_decision": steering_decision} if steering_decision is not None else {}),
                         **({"semantic_review": semantic_review} if semantic_review is not None else {}),
                         "continuation": continuation,
                         "trigger_facts": facts,
@@ -2269,6 +2302,7 @@ class MultiHostSession:
         async with self._intake[target.target_id]:
             presence, typing_context, typing_turn, prepared_ok = None, None, None, False
             inflight_context_key, inflight_turn_id = None, None
+            steering_handle = None
             try:
                 await asyncio.to_thread(self.application.require_running)
                 connection_lease = (plan.connection_lease if plan is not None and plan.connection_lease is not None
@@ -2359,6 +2393,63 @@ class MultiHostSession:
                 from companion_v2.conversation.native_turns import begin_inflight_turn
                 begin_inflight_turn(self.runtime, context.key, turn_id, role_owner=context)
                 inflight_context_key, inflight_turn_id = context.key, turn_id
+                steering_enabled = self._resolve_pre_first_token_steering_enabled()
+                steering_session_key = getattr(getattr(context, "scope", None), "key", None) or context.key
+                steering_runtime = getattr(self, "reply_steering", None)
+                steering_rerun = False
+                steering_merged_text = ""
+                pre_steering_text = captured.text
+                pre_steering_group_text = None
+                if steering_runtime is not None:
+                    tool_executor = getattr(self.application, "_core_reply_tool_executor", None)
+                    pending_rerun = steering_runtime.consume_pending_rerun(
+                        steering_session_key,
+                        event_id=captured.event_id,
+                        event=event,
+                    )
+                    if pending_rerun is None and steering_runtime.has_active_turn(steering_session_key):
+                        steer_decision = self.try_steer_inflight_turn(
+                            event,
+                            context=context,
+                            session_key=steering_session_key,
+                            speaker_id=captured.principal.native_account_id,
+                            text=captured.text,
+                            event_id=captured.event_id,
+                            explicit_mention_bot=bool((group_admission or {}).get("mentioned")),
+                            channel="group" if context.scope.kind is ScopeKind.GROUP else "private",
+                        )
+                        if steer_decision.interrupted:
+                            pending_rerun = steering_runtime.consume_pending_rerun(
+                                steering_session_key,
+                                event_id=captured.event_id,
+                                event=event,
+                            ) or steer_decision.previous_handle
+                    if pending_rerun is not None:
+                        steering_handle = steering_runtime.begin_rerun(
+                            pending_rerun,
+                            event=event,
+                            event_id=captured.event_id,
+                            tool_executor=tool_executor,
+                        )
+                        steering_rerun = True
+                        steering_merged_text = steering_handle.merged_text
+                        if steering_merged_text:
+                            captured = replace(captured, text=steering_merged_text)
+                            from .core_reply_steering import apply_steered_merged_text_to_event
+                            apply_steered_merged_text_to_event(event, steering_merged_text)
+                    else:
+                        steering_handle = steering_runtime.begin_turn(
+                            steering_session_key,
+                            turn_id=turn_id,
+                            channel="group" if context.scope.kind is ScopeKind.GROUP else "private",
+                            speaker_id=captured.principal.native_account_id,
+                            initial_text=captured.text,
+                            origin_key=context.key,
+                            event=event,
+                            event_id=captured.event_id,
+                            enabled=steering_enabled,
+                            tool_executor=tool_executor,
+                        )
                 presence = self.application.presence
                 if presence is not None:
                     typing_context, typing_turn = context, turn_id
@@ -2378,7 +2469,9 @@ class MultiHostSession:
                     raw_text = "".join(part.text for part in getattr(event.message_obj, "message", ())
                         if getattr(getattr(part, "type", None), "value", getattr(part, "type", None)) == "Plain"
                         and isinstance(getattr(part, "text", None), str))
-                    captured = replace(captured, text=raw_text,
+                    pre_steering_group_text = raw_text if not steering_rerun else pre_steering_text
+                    effective_group_text = steering_merged_text or raw_text
+                    captured = replace(captured, text=effective_group_text,
                         merged_event_ids=tuple((group_admission or {}).get("debounced_event_ids", ())))
                 prewarm = getattr(plan, "prewarm", None) if plan is not None else None
                 if not (
@@ -2485,6 +2578,7 @@ class MultiHostSession:
                             snapshot,
                         )
                         voice_settings_available = True
+                        steering_enabled = self._resolve_pre_first_token_steering_enabled(snapshot)
                     except Exception as error:
                         logger.warning("[CompanionV2] 核心回复文字设置暂不可读，保留宿主发送 error_type=%s", type(error).__name__)
                 from .core_reply_forwards import (
@@ -2509,6 +2603,9 @@ class MultiHostSession:
                                 base_text, parsed_forwards, adaptation_enabled=False,
                             ),
                         )
+                if steering_handle is not None:
+                    steering_handle.enabled = steering_enabled
+                    steering_handle.initial_text = captured.text
                 channel = "group" if context.scope.kind is ScopeKind.GROUP else "private"
                 laya_turn_bundle = None
                 laya_bundle_decision = None
@@ -2877,9 +2974,21 @@ class MultiHostSession:
                 from .dsh.provenance import is_internal
                 from .dsh.commands import is_direct_command
                 internal_report = is_internal(event) or is_direct_command(event)
+                ledger_captured = (
+                    replace(
+                        captured,
+                        text=(
+                            pre_steering_group_text
+                            if context.scope.kind is ScopeKind.GROUP and pre_steering_group_text is not None
+                            else pre_steering_text
+                        ),
+                    )
+                    if steering_rerun and steering_merged_text and parsed_forwards is None
+                    else captured
+                )
                 if self.core_reply_observations is not None and not internal_report:
                     try:
-                        source_future = self.core_reply_observations.input(context, captured, turn_id=turn_id,
+                        source_future = self.core_reply_observations.input(context, ledger_captured, turn_id=turn_id,
                             expression_signal_ids=stage_expression_signal_ids)
                     except Exception as error:
                         logger.warning("[CompanionV2] 入站后台观察调度降级 error_type=%s", type(error).__name__)
@@ -2920,13 +3029,18 @@ class MultiHostSession:
                     **({"message_alias_meta": dict(message_alias_meta)} if isinstance(message_alias_meta, Mapping) and message_alias_meta else {}),
                     **({"group_talk_value": captured_group_talk_value} if channel == "group" else {}),
                     **({"group_rhythm_runtime": self.group_rhythm} if channel == "group" and getattr(self, "group_rhythm", None) is not None else {}),
+                    "pre_first_token_steering_enabled": steering_enabled,
+                    **({"steering_handle": steering_handle} if steering_handle is not None else {}),
+                    **({"steering_rerun": True, "steering_merged_text": steering_merged_text,
+                        "steering_interrupt_count": steering_handle.interrupt_count}
+                       if steering_rerun and steering_handle is not None else {}),
                     "context_materials": context_materials,
                     "preparation_steps": preparation_steps,
                     "expression_signal_ids": expression_signal_ids,
                     **({"_presealed_laya": presealed_laya_cache} if presealed_laya_cache is not None else {}),
                     **({"laya_style_decision": presealed_style_decision} if presealed_style_decision is not None else {}),
                     "turn_id": turn_id,
-                    "native_input": captured,
+                    "native_input": ledger_captured,
                     "group_trigger": group_trigger,
                     "native_source_future": source_future,
                     "native_maintenance_future": maintenance_future,
@@ -2980,6 +3094,8 @@ class MultiHostSession:
                 return CoreReplyOutcome.failed("host_core_reply_prepare_failed", "core reply admission could not be prepared")
             finally:
                 if not prepared_ok:
+                    if steering_handle is not None and getattr(self, "reply_steering", None) is not None:
+                        self.reply_steering.finish_turn(steering_handle.session_key, handle=steering_handle)
                     if inflight_context_key and inflight_turn_id:
                         from companion_v2.conversation.native_turns import end_inflight_turn
                         end_inflight_turn(self.runtime, inflight_context_key, inflight_turn_id)
@@ -3060,6 +3176,52 @@ class MultiHostSession:
                 return await res
             return res
         return decision
+
+    def _resolve_pre_first_token_steering_enabled(self, snapshot=None) -> bool:
+        from .core_reply_steering import resolve_pre_first_token_steering_enabled
+        return resolve_pre_first_token_steering_enabled(
+            {"runtime": self._raw_runtime_config()},
+            snapshot=snapshot,
+        )
+
+    def try_steer_inflight_turn(
+        self,
+        event,
+        *,
+        context=None,
+        session_key: str = "",
+        speaker_id: str = "",
+        text: str = "",
+        event_id: str = "",
+        explicit_mention_bot: bool = False,
+        channel: str = "",
+    ):
+        """Attempt pre-first-token steering against an active turn in this session."""
+        from .core_reply_steering import SteeringBlockReason, SteeringDecision
+        coordinator = getattr(self, "reply_steering", None)
+        if coordinator is None:
+            return SteeringDecision(
+                interrupted=False,
+                block_reason=SteeringBlockReason.NO_ACTIVE_TURN,
+                defer_to_next_turn=False,
+            )
+        key = str(session_key or getattr(getattr(context, "scope", None), "key", "") or getattr(context, "key", "") or "").strip()
+        if not key:
+            return SteeringDecision(
+                interrupted=False,
+                block_reason=SteeringBlockReason.NO_ACTIVE_TURN,
+                defer_to_next_turn=False,
+            )
+        _ = channel
+        return coordinator.try_interrupt(
+            key,
+            sender_id=speaker_id,
+            text=text,
+            event_id=event_id,
+            explicit_mention_bot=explicit_mention_bot,
+            event=event,
+            tool_executor=getattr(self.application, "_core_reply_tool_executor", None),
+        )
 
     def _resolve_group_talk_value(self, settings, snapshot=None):
         from companion_v2.conversation.group_view_rhythm import resolve_talk_value
@@ -3685,6 +3847,9 @@ class MultiHostSession:
         rhythm_runtime = getattr(self, "group_rhythm", None)
         if rhythm_runtime is not None:
             await rhythm_runtime.close()
+        steering_runtime = getattr(self, "reply_steering", None)
+        if steering_runtime is not None:
+            steering_runtime.close()
         await self.core_reply_maintenance.close()
         from .core_reply_tools import close_core_reply_tools
         await close_core_reply_tools(self.application)

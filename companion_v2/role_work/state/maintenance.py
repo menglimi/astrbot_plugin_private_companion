@@ -272,39 +272,6 @@ def _mood_defaults():
             "baseline": mood.DEFAULT_BASELINE, "materials": (), "sources": ()}
 
 
-def _skills_instruction(*, refs, partial):
-    """Let confirmed skills shape the activities, without inventing progress.
-
-    The records are a reference for what this role can plausibly be doing; they are
-    not a task list, and nothing in them licenses a claim of improvement. A partial
-    selection is stated so an omitted skill is not read as an absent one.
-    """
-    if not refs:
-        return "\n本轮没有可用的角色技能资料：只依据其他材料安排活动，不要凭空假定角色擅长什么。"
-    note = ("（本轮技能资料有条目上限，未列出的技能同样可能存在，不代表角色不会。）" if partial else "")
-    return ("\n安排活动时参考上面已确认的角色技能与长期目标：优先选择与当前技能相称、"
-            "或与活跃目标相关的活动，避免安排明显超出或完全用不上的活动。"
-            "技能资料只是能力参考，不是本轮任务清单；不要为了贴合技能而虚构练习成果，"
-            "也不要把定性进展写成等级、分数或熟练度数值。" + note)
-def _mood_instruction(*, enabled, axes, gate, reference, allowed, baseline, interest, half_life, band,
-                      cross_window, guidance=STATE_MOOD_GUIDANCE):
-    """Per-round mood output contract; the model still authors every number."""
-    if not enabled:
-        return "心情模拟已关闭，mood 使用 null，conditions 不添加 mood 项。"
-    lead = ("mood 沿用上一轮的结构：baseline、joy、anger、sorrow、fear 都必须是 1 到 10 的 JSON 整数，禁止小数；"
-            "intensity 为 mild、moderate、strong 或 null，description 为简短文字或 null。"
-            "情绪随时间与无交互自然回归基线：一次夸奖不让你整日亢奋，一次不愉快不让你永久低落；"
-            "数值只是语气与浓度，不覆盖原人格、当前事实和你的判断，也不改变是否回应。"
-            "description 只写角色自己的主观感受，不诊断用户心情，也不将心情归咎于用户。" if axes else
-            "mood 本轮首次给出结构对象：baseline、joy、anger、sorrow、fear 都必须是 1 到 10 的 JSON 整数，禁止小数；"
-            "intensity 为 mild、moderate、strong 或 null，description 为角色自己的简短感受或 null。"
-            "上一轮只有文字时，参考当时的感受及其记录时间。")
-    return lead + ("\n" + guidance if guidance else "") + "\n" + (mood.prompts.maintenance(
-        reference=reference, allowed=allowed, baseline=baseline,
-        half_life_minutes=half_life, interest_level=interest, neutral_band=band, cross_window=cross_window) if gate == "open"
-        else "本轮不做情绪数值更新：保持上一轮各轴数值不变，只按当前材料更新 description。")
-
-
 def state_profile(provider, *, max_output_tokens=1024, timeout_seconds=STATE_PROVIDER_TIMEOUT_SECONDS,
                   reasoning_policy="off"):
     return ModelTaskProfile(KIND, Lane.BACKGROUND, provider, BACKGROUND_ROLE_WORK_TASK_PROMPT,

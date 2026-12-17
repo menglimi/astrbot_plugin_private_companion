@@ -72,7 +72,6 @@ from .qq_pre_reply_reaction import (
     _inbound_message_id,
     _onebot_bot,
     coordinate_tool_reaction,
-    preserve_pre_reply_emoji,
 )
 
 
@@ -1102,21 +1101,6 @@ def evict_recalled_recent_group_message(event: Any) -> int:
     return _RECENT_GROUP_MESSAGES.evict_message(getattr(record, "message_id", None))
 
 
-def _preserve_pre_reply_if_same_emoji(
-    event: Any,
-    message_id: int,
-    emoji_id: int,
-    emoji_type: str = "1",
-) -> bool:
-    """Avoid having after_message_sent clear the exact emoji the model just stuck."""
-    return preserve_pre_reply_emoji(
-        event,
-        message_id=message_id,
-        emoji_id=emoji_id,
-        emoji_type=emoji_type,
-    )
-
-
 def _check_onebot_response(response: Any) -> tuple[bool, Any, str]:
     """Detect explicit OneBot failure responses while treating None/empty dicts as ok."""
     if not isinstance(response, Mapping):
@@ -1822,6 +1806,29 @@ class QQEmojiReactTool(FunctionTool):
                         })
                         break
 
+            from companion_v2.execution.models import SideEffect
+            from .core_reply_steering import (
+                is_steering_aborted,
+                mark_steering_side_effect_executed,
+            )
+            if is_steering_aborted(self._event):
+                failed_count += 1
+                results.append({
+                    "ok": False,
+                    "status": "aborted",
+                    "code": "reaction_unavailable",
+                    "message_id": item.message_id,
+                    "emoji_id": item.emoji_id,
+                    "emoji_type": item.emoji_type,
+                    "error": "当前回复已中止，停止剩余贴表情。",
+                })
+                break
+            mark_steering_side_effect_executed(
+                self._event,
+                "qq_emoji_react",
+                side_effect=SideEffect.MESSAGE_DELIVERY,
+                effect="unknown",
+            )
             params: dict[str, Any] = {
                 "message_id": item.message_id,
                 "emoji_id": item.emoji_id,

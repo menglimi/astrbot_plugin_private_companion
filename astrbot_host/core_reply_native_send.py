@@ -20,12 +20,16 @@ except ModuleNotFoundError as error:
         raise
     from astrbot.core.tools.message_tools import SendMessageToUserTool
 
-from companion_v2.execution.models import TaskError, digest
+from companion_v2.execution.models import SideEffect, TaskError, digest
 from .core_reply import (
     CORE_REPLY_CONTEXT_EXTRA,
     assert_core_reply_connection,
     is_definite_platform_rejection,
     sent_core_text,
+)
+from .core_reply_steering import (
+    claim_steering_first_bubble,
+    mark_steering_side_effect_executed,
 )
 
 _is_definite_platform_rejection = is_definite_platform_rejection
@@ -138,6 +142,15 @@ class _CurrentReplyContext:
             except BaseException:
                 release_pending_voice_claim(tool._event)
                 raise
+            if not claim_steering_first_bubble(tool._event):
+                release_pending_voice_claim(tool._event)
+                raise TaskError("steering_aborted", "turn was interrupted before first bubble")
+            mark_steering_side_effect_executed(
+                tool._event,
+                "send_message_to_user",
+                side_effect=SideEffect.MESSAGE_DELIVERY,
+                effect="unknown",
+            )
             attempts[key] = "started"
             state["send_attempts"] += 1
             tool.observe("started")

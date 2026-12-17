@@ -52,42 +52,6 @@ _LEGACY_CAMERA_CONFIG_KEYS: dict[str, str] = {'enabled': 'camera_enabled', 'inde
 _AUDIO_CONFIG_DEFAULTS: dict[str, Any] = {'default_playback_volume': 35}
 _V2_PERCEPTION_FIELDS: dict[str, dict[str, Any]] = {'global': {'enabled': bool, 'vision_provider_id': 160, 'timezone': 80}, 'camera': {'camera_enabled': bool, 'camera_index': (0, 100000), 'min_interval_seconds': (10, 3600), 'capture_timeout_seconds': (2, 20), 'analysis_timeout_seconds': (5, 90), 'proactive_curiosity_enabled': bool, 'proactive_min_tier': (1, 5), 'proactive_max_daily': (0, 10), 'proactive_cooldown_minutes': (10, 1440)}, 'mobile': {'enabled': bool, 'host': 120, 'port': (1, 65535), 'public_base_url': 300, 'allowed_user_id': 120, 'session_ttl_hours': (1, 720), 'location_ttl_seconds': (60, 86400), 'allow_prompt_coordinates': bool, 'amap_reverse_geocode_enabled': bool, 'amap_api_key': 240, 'amap_cache_ttl_seconds': (60, 604800), 'amap_request_timeout_seconds': (1, 20), 'telemetry_enabled': bool, 'telemetry_ttl_seconds': (60, 604800), 'activity_enabled': bool, 'activity_ttl_seconds': (60, 86400), 'screen_upload_enabled': bool, 'pairing_token': 240}, 'health': {'enabled': bool, 'ttl_seconds': (60, 604800)}}
 
-def _reality_touch_tool_name(tool: Any) -> str:
-    return _single_line(getattr(tool, 'name', ''), 80)
-
-def _reality_touch_camera_tool_payload(tool_result: Any) -> dict[str, Any] | None:
-    """Read the camera receipt from AstrBot's CallToolResult or test-friendly forms."""
-    candidates: list[Any] = [tool_result]
-    if not isinstance(tool_result, (str, bytes, dict)):
-        candidates.extend(list(getattr(tool_result, 'content', []) or []))
-        structured = getattr(tool_result, 'structuredContent', None)
-        if structured is not None:
-            candidates.append(structured)
-    for candidate in candidates:
-        if isinstance(candidate, dict):
-            if 'status' in candidate or 'answer_available' in candidate:
-                return candidate
-            text = candidate.get('text')
-        elif isinstance(candidate, bytes):
-            text = candidate.decode('utf-8', errors='replace')
-        elif isinstance(candidate, str):
-            text = candidate
-        else:
-            text = getattr(candidate, 'text', None)
-        if not isinstance(text, str):
-            continue
-        try:
-            decoded = json.loads(text)
-        except (TypeError, ValueError):
-            continue
-        if isinstance(decoded, dict) and ('status' in decoded or 'answer_available' in decoded):
-            return decoded
-    return None
-
-def _reality_touch_camera_reply_needs_uncertain_fallback(text: str) -> bool:
-    """Only catch explanations and guesses forbidden by an uncertain camera receipt."""
-    return bool(re.search('(?:画面.{0,5}(?:黑|糊|模糊)|镜头.{0,5}(?:挡|遮)|看错了?|(?:又在)?吃(?:什么)?(?:不健康|东西)|老实交代|快点.{0,6}交代|你(?:刚才)?给我看了什么)', str(text or '')))
-
 class RealityMiHomeExtensionAPI:
     """Embedded MiHome surface used by both Reality Companion pages."""
 

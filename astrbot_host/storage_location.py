@@ -284,11 +284,6 @@ def _read_pointer_document(default: Path) -> dict | None:
         raise RuntimeError("V2 storage location pointer is unreadable; data writes were stopped") from error
 
 
-def _read_pointer(default: Path) -> Path:
-    document = _read_pointer_document(default)
-    return Path(document["path"]) if document else default
-
-
 def _write_pointer(default: Path, document: dict) -> None:
     default.mkdir(parents=True, exist_ok=True)
     temporary = default / (POINTER_NAME + ".tmp")
