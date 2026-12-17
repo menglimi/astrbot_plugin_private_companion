@@ -859,5 +859,77 @@ class CrossGroupAwarenessFixTests(unittest.TestCase):
         self.assertIsNone(self.prompt.contribution(self.group_b, AWARENESS_NOW + timedelta(minutes=1)))
 
 
+class TogetherBilibiliCookieBridgeTests(unittest.IsolatedAsyncioTestCase):
+    def _make_runtime(self, stars: dict[str, object]) -> _RoomRuntime:
+        runtime = _RoomRuntime()
+        runtime.context = NS(
+            get_registered_star=lambda name: NS(star_cls=stars[name]) if name in stars else None
+        )
+        return runtime
+
+    async def test_prefers_logged_in_video_watch_and_sanitizes_headers(self):
+        class _VideoWatch:
+            async def get_bilibili_media_headers(self, *, auto_refresh: bool = True):
+                assert auto_refresh is True
+                return {
+                    "Cookie": "SESSDATA=demo_sess; buvid3=demo_b3\r\nX-Injected: 1",
+                    "User-Agent": "Mozilla/5.0 Demo",
+                    "Referer": "https://www.bilibili.com/",
+                    "X-Secret-Token": "should-not-pass",
+                }
+
+        class _BiliBot:
+            def _headers(self):
+                return {"Cookie": "SESSDATA=legacy_sess"}
+
+            async def check_cookie(self):
+                raise AssertionError("legacy provider should not be probed when video_watch is logged in")
+
+        runtime = self._make_runtime(
+            {"astrbot_plugin_video_watch": _VideoWatch(), "astrbot_plugin_bilibili_ai_bot": _BiliBot()}
+        )
+        state = await runtime._sync_bilibili_bot_cookie()
+        self.assertTrue(state["linked"])
+        self.assertTrue(state["valid"])
+        self.assertEqual(state["source"], "astrbot_plugin_video_watch")
+        self.assertIn("SESSDATA=demo_sess", state["headers"]["Cookie"])
+        self.assertNotIn("\r", state["headers"]["Cookie"])
+        self.assertNotIn("\n", state["headers"]["Cookie"])
+        self.assertNotIn("X-Secret-Token", state["headers"])
+
+    async def test_falls_back_to_legacy_provider_when_video_watch_anonymous(self):
+        class _AnonVideoWatch:
+            async def get_bilibili_media_headers(self, *, auto_refresh: bool = True):
+                return {"Cookie": "buvid3=anon_b3", "User-Agent": "VW-Anon"}
+
+        class _LoggedInLegacy:
+            def _headers(self):
+                return {"Cookie": "SESSDATA=legacy_sess; buvid3=legacy_b3", "User-Agent": "Legacy"}
+
+            async def check_cookie(self):
+                return (True, "ok")
+
+        runtime = self._make_runtime(
+            {"astrbot_plugin_video_watch": _AnonVideoWatch(), "astrbot_plugin_bilibili_ai_bot": _LoggedInLegacy()}
+        )
+        state = await runtime._sync_bilibili_bot_cookie()
+        self.assertTrue(state["linked"])
+        self.assertTrue(state["valid"])
+        self.assertEqual(state["source"], "astrbot_plugin_bilibili_ai_bot")
+        self.assertIn("SESSDATA=legacy_sess", state["headers"]["Cookie"])
+
+    async def test_single_anonymous_video_watch_retains_buvid_fallback_headers(self):
+        class _AnonVideoWatch:
+            async def get_bilibili_media_headers(self, *, auto_refresh: bool = True):
+                return {"Cookie": "buvid3=anon_only_b3; buvid4=anon_only_b4", "User-Agent": "VW-Anon"}
+
+        runtime = self._make_runtime({"astrbot_plugin_video_watch": _AnonVideoWatch()})
+        state = await runtime._sync_bilibili_bot_cookie()
+        self.assertTrue(state["linked"])
+        self.assertFalse(state["valid"])
+        self.assertEqual(state["source"], "astrbot_plugin_video_watch")
+        self.assertIn("buvid3=anon_only_b3", state["headers"]["Cookie"])
+
+
 if __name__ == "__main__":
     unittest.main()
