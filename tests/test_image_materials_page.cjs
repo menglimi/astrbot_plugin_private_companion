@@ -102,12 +102,16 @@ function harness({role = () => ({image_material_api: "image-materials"}), scope 
 
 test("当前角色的副本范围保存后预览，确认时携带该次预览凭据", async () => {
   const {page, node, requests} = harness({response: async ({pathname, body}) => {
-    if (pathname.endsWith("/album/retention")) return ok({enabled: false, max_age_days: 0, max_images: 0});
-    if (pathname.endsWith("/retention/save")) return ok(body);
-    if (pathname.endsWith("/retention/preview")) return ok({confirmation_token: "preview-1", remove_count: 2, remove_bytes: 1024});
-    if (pathname.endsWith("/retention/cleanup")) return ok({removed_count: 2, removed_bytes: 1024});
+    if (pathname.endsWith("/album/retention")) {
+      const policy = {enabled: false, scheduled:false, max_age_days: 0, max_images: 0};
+      if (body?.apply_now) return ok({policy:{...policy, enabled:true, max_images:25},
+        evaluation:{removed_files:2, reclaimed_bytes:1024}});
+      if (body?.enabled) return ok({policy:{...policy, enabled:true, max_images:body.max_images},
+        evaluation:{confirmation_token:"a".repeat(64), eligible_files:2, reclaimable_bytes:1024}});
+      return ok({policy});
+    }
     if (pathname.endsWith("/album")) return ok({items: [], next_cursor: null});
-    return ok(inventory());
+    return ok({...inventory(), album_capabilities:{retention:true}});
   }});
   page.mount(node);
   await tick();
@@ -118,12 +122,10 @@ test("当前角色的副本范围保存后预览，确认时携带该次预览�
   node.click("[data-im-retention-save]");
   await tick();
   assert.equal(requests.at(-1).body.max_images, 25);
-  node.click("[data-im-orphans-preview]");
+  assert.match(node.innerHTML, /将回收 2 个浏览副本/);
+  node.click("[data-im-retention-apply]");
   await tick();
-  assert.match(node.innerHTML, /可回收 2 个副本/);
-  node.click("[data-im-orphans-cleanup]");
-  await tick();
-  assert.equal(requests.at(-1).body.confirmation_token, "preview-1");
+  assert.equal(requests.find(req => req.body?.apply_now).body.confirmation_token, "a".repeat(64));
   assert.match(node.innerHTML, /已回收 2 个副本/);
 });
 
@@ -611,4 +613,52 @@ test("产出相册缩略图卡片将 ISO 时间戳格式化为紧凑 MM/DD HH:mm
   // Selected preview editor also formats ISO timestamp cleanly
   fixture.node.click("[data-im-select]", {imSelect: "img-iso-1"});
   assert.match(fixture.node.innerHTML, new RegExp(`<span title="2026-12-12T20:10:00\\+08:00">${expected.replace("/", "\\/")}</span>`));
+});
+
+test("相册按后端能力显示清理入口，逐仓核对数量，缺数或零候选不允许确认", async () => {
+  let available = false;
+  const stores = Object.fromEntries(["conversation_images", "generated_album", "native_v2"]
+    .map(key => [key, {files:1, bytes:128, total_files:4, total_bytes:512, orphan_files:1, orphan_bytes:128}]));
+  const response = {complete:true, mode:"preview", orphan_files:3, reclaimable_bytes:384, stores,
+    confirmation_token:"1".repeat(64)};
+  const fixture = harness({response: async ({pathname}) => {
+    if (pathname.endsWith("/album")) return ok({items:[image("img-1")]});
+    if (pathname.endsWith("/retention")) return ok({policy:{enabled:false,scheduled:false,max_images:0,max_age_days:0}});
+    if (pathname.endsWith("/storage-audit"))
+      return ok({complete:true, stores, totals:{files:12,bytes:1536,orphan_files:3,orphan_bytes:384}});
+    if (pathname.endsWith("/preview")) return ok(response);
+    if (pathname.endsWith("/cleanup"))
+      return ok({mode:"cleaned", removed_files:3,reclaimed_bytes:384,stores});
+    return ok({...inventory(), album_capabilities:available ? {retention:true,scheduled_retention:true,orphans:true,purge:true} : undefined});
+  }});
+  const {node, page} = fixture;
+  page.mount(node);
+  await tick();
+  assert.doesNotMatch(node.innerHTML, /data-im-retention-summary/);
+  available = true;
+  await page.reload();
+  node.click("[data-im-retention-summary]");
+  await tick();
+  for (const field of ["enabled","max_age_days","max_images","scheduled"]) {
+    assert.ok(node.innerHTML.includes(`data-im-retention-field="${field}"`));
+    assert.ok(node.innerHTML.includes(`data-search-key="album.retention.${field}"`));
+  }
+  assert.match(node.innerHTML, /未引用文件 3 个/);
+  node.click("[data-im-orphans-preview]");
+  await tick();
+  assert.match(node.innerHTML, /找到 3 个未引用文件/);
+  assert.match(node.innerHTML, /data-im-orphans-cleanup/);
+  node.click("[data-im-orphans-cleanup]");
+  await tick();
+  assert.match(node.innerHTML, /已清理 3 个文件，释放 384 B/);
+  delete response.orphan_files;
+  node.click("[data-im-orphans-preview]");
+  await tick();
+  assert.doesNotMatch(node.innerHTML, /data-im-orphans-cleanup/);
+  response.orphan_files = response.reclaimable_bytes = 0;
+  for (const entry of Object.values(stores)) entry.files = entry.bytes = 0;
+  node.click("[data-im-orphans-preview]");
+  await tick();
+  assert.match(node.innerHTML, /没有发现可清理/);
+  assert.doesNotMatch(node.innerHTML, /data-im-orphans-cleanup/);
 });

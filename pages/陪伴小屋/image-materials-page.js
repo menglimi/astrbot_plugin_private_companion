@@ -57,7 +57,10 @@ window.CompanionImageMaterialsPage = (() => {
     wardrobe_tags_invalid: "标签请用逗号分隔，并保持为文字。",
     wardrobe_reference_invalid: "衣柜图片必须是已登记的穿搭参考图。",
     wardrobe_item_missing: "请先选择一件有效的衣物。",
-    invalid_response: "返回的数据不完整，请刷新后重试。",
+    invalid_response: "返回的数据不完整，请重新核对。",
+    generated_album_purge_preview_stale: "图片或引用已经变化，请重新预览。",
+    album_retention_preview_stale: "副本或保留策略已经变化，请重新核对。",
+    album_orphan_preview_stale: "文件清单已经变化，请重新扫描。",
   };
   const state = {
     root: null, scope: "", ticket: 0, abort: null,
@@ -70,7 +73,7 @@ window.CompanionImageMaterialsPage = (() => {
     galleryBaseOrder: [], galleryDraftOrder: [],
     wardrobeName: "", wardrobeDescription: "", wardrobeTags: "", wardrobeAssetId: "", wardrobeKey: "",
     retention: null, retentionDraft: null, retentionLoaded: false, retentionError: "",
-    retentionLoading: false, orphanPreview: null, orphanPreviewError: "",
+    storageAudit: null, orphanPreview: null, purgePreview: null, retentionEvaluation: null, retentionLoading: false, retentionOpen: false,
     retentionNotice: "", retentionNoticeError: false,
     action: "", notice: "", noticeError: false,
     uploadOpen: false, wardrobeOpen: false, showWithdrawnWardrobe: false,
@@ -164,7 +167,9 @@ window.CompanionImageMaterialsPage = (() => {
 
   async function request(method, path, body) {
     const current = product();
+    const ticket = state.ticket;
     const bridge = current?.bridgeNow?.() || await current?.bridgeFor?.();
+    if (!live(ticket)) throw makeError("reference_target_changed");
     if (!bridge) throw makeError("bridge_unavailable");
     try {
       const response = method === "GET" ? await bridge.apiGet(path, body) : await bridge.apiPost(path, body);
@@ -324,6 +329,7 @@ window.CompanionImageMaterialsPage = (() => {
       <label class="image-materials-field"><span>名称（可选）</span><input type="text" maxlength="120" data-im-reference-label value="${esc(state.referenceLabel)}" placeholder="例如：春日头像"></label>
       <fieldset class="image-materials-roles"><legend>允许的参考用途</legend><div class="image-materials-role-grid">${renderRoles()}</div></fieldset>
        <button type="button" class="button primary" data-im-register ${disabled || !state.selectedRoles.size ? "disabled" : ""}>${state.action === "register-reference" ? "正在登记…" : "登记为参考素材"}</button>
+       ${renderPurge(selected)}
     </div>`;
   }
 
@@ -571,145 +577,253 @@ window.CompanionImageMaterialsPage = (() => {
     }
   }
 
-  function defaultRetention() {
-    return {enabled: false, max_age_days: 0, max_images: 0};
+  function supportsAlbumCapability(name) {
+    return live(state.ticket) && state.inventory ? state.inventory.album_capabilities?.[name] === true : null;
   }
 
-  function retentionDirty() {
-    if (!state.retention || !state.retentionDraft) return false;
-    return Boolean(state.retentionDraft.enabled) !== Boolean(state.retention.enabled)
-      || Number(state.retentionDraft.max_age_days || 0) !== Number(state.retention.max_age_days || 0)
-      || Number(state.retentionDraft.max_images || 0) !== Number(state.retention.max_images || 0);
+  const storeLabels = {conversation_images:"会话图片", generated_album:"浏览副本", native_v2:"原生图库"};
+  const isCount = n => Number.isSafeInteger(n) && n >= 0;
+  const validToken = token => typeof token === "string" && /^[0-9a-f]{64}$/.test(token);
+  const bytesLabel = n => isCount(n) ? formatBytes(n) || "0 B" : "暂无法核对";
+  const fields = ["enabled", "scheduled", "max_age_days", "max_images"];
+  const validPolicy = p => typeof p?.enabled === "boolean" && typeof p?.scheduled === "boolean"
+    && isCount(p.max_age_days) && p.max_age_days <= 3650 && isCount(p.max_images) && p.max_images <= 50000;
+  const retentionDirty = () => Boolean(state.retentionDraft && fields.some(k => state.retentionDraft[k] !== state.retention?.[k]));
+  function defaultRetention() {
+    return {enabled:false, scheduled:false, max_age_days:0, max_images:0};
+  }
+
+  function checkedStores(data, countKey, bytesKey, total, bytes) {
+    if (!isCount(total) || !isCount(bytes)) return false;
+    const rows = Object.keys(storeLabels).map(key => data?.stores?.[key]);
+    return rows.every(row => isCount(row?.[countKey]) && isCount(row?.[bytesKey]))
+      && rows.reduce((n, row) => n + row[countKey], 0) === total
+      && rows.reduce((n, row) => n + row[bytesKey], 0) === bytes;
+  }
+
+  function renderStores(data, preview = false) {
+    return `<div class="image-materials-storage-grid">${Object.entries(storeLabels).map(([key, label]) => {
+      const row = data.stores[key];
+      return `<div><small>${label}</small><strong>${preview ? row.files : row.total_files} 个</strong>
+        <span>${bytesLabel(preview ? row.bytes : row.total_bytes)}</span></div>`;
+    }).join("")}</div>`;
+  }
+
+  function renderPurge(selected) {
+    if (!supportsAlbumCapability("purge")) return "";
+    const preview = state.purgePreview?.imageId === selected.image_id ? state.purgePreview : null;
+    const disabled = state.action || state.albumLoading ? "disabled" : "";
+    return `<div class="image-materials-purge">
+      <p>只隐藏会保留原图。永久删除会移除这条记录，只释放没有其他引用的文件。</p>
+      <div class="image-materials-retention-actions">
+        <button type="button" class="button small" data-im-hide-selected ${disabled}>只隐藏</button>
+        <button type="button" class="button small" data-im-purge-preview ${disabled}>预览永久删除</button>
+      </div>
+      ${preview ? `<div class="image-materials-retention-preview" role="status">
+        <strong>将永久删除当前选中的 1 张图片，无法撤销</strong>
+        ${renderStores(preview, true)}
+        <span>预计释放 ${bytesLabel(preview.reclaimable_bytes)}。共享文件会保留。</span>
+        <div class="image-materials-retention-actions">
+          <button type="button" class="button small" data-im-purge-cancel ${disabled}>取消</button>
+          <button type="button" class="button small danger" data-im-purge-confirm ${disabled}>确认永久删除</button>
+        </div></div>` : ""}
+      </div>`;
+  }
+
+  async function manageImage(action, resume = null) {
+    const ticket = state.ticket;
+    if (state.action || !live(ticket) || !supportsAlbumCapability("purge")) return;
+    const selected = state.selectedImage;
+    if (!resume && (!selected || !state.album.some(item => item.image_id === selected))) return;
+    const token = resume?.confirmation_token || state.purgePreview?.confirmation_token;
+    if (action === "purge" && (!validToken(token) || (!resume && state.purgePreview?.imageId !== selected))) return;
+    const ids = resume?.image_ids || [selected];
+    if (!Array.isArray(ids) || !ids.length || ids.some(id => typeof id !== "string" || !id)) return;
+    state.action = action; state.purgePreview = null; state.orphanPreview = null; render();
+    try {
+      const result = await request("POST", apiPath("/album/" + action), {
+        image_ids:ids, ...(action === "purge" ? {confirmation_token:token} : {}),
+      });
+      if (!live(ticket)) return;
+      if (action === "purge/preview") {
+        const count = Object.keys(storeLabels).reduce((n, key) => n + result.stores?.[key]?.files, 0);
+        if (result.mode === "preview" && result.purgeable_ids?.length === 1 && result.purgeable_ids[0] === selected
+            && validToken(result.confirmation_token) && checkedStores(result,"files","bytes",count,result.reclaimable_bytes)) {
+          state.purgePreview = {...result, imageId:selected};
+          setNotice("请核对所选图片和预计释放的空间。");
+        } else setNotice("图片仍被使用或暂时无法核对，已保留原图。", true);
+        return;
+      }
+      if (action === "hide") setNotice("已隐藏，原图仍保留。");
+      else if (result.mode === "purged" && isCount(result.reclaimed_bytes))
+        setNotice(`已删除选中的记录，实际释放 ${bytesLabel(result.reclaimed_bytes)}。`);
+      else setNotice("记录已处理，部分文件仍待核对。请在相册存储中查看进度。", true);
+      state.selectedImage = ""; state.retentionEvaluation = null;
+      window.CompanionOutputPage?.refreshAlbum?.();
+      await Promise.allSettled([loadAlbum(ticket, false), loadRetention(ticket)]);
+    } catch (error) {
+      if (live(ticket)) setNotice(errorText(error, "未能核对当前图片，请刷新后重新预览。"), true);
+    } finally {
+      if (live(ticket)) {state.action = ""; render();}
+    }
   }
 
   function renderRetentionSection() {
-    const draft = state.retentionDraft || state.retention || defaultRetention();
-    const busy = Boolean(state.action);
-    const disabled = busy || !state.retentionLoaded;
+    if (!supportsAlbumCapability("retention")) return "";
+    const draft = state.retentionDraft || defaultRetention();
+    const busy = Boolean(state.action) || state.retentionLoading;
+    const disabled = busy || !state.retentionLoaded ? "disabled" : "";
     const dirty = retentionDirty();
+    const audit = state.storageAudit;
     const preview = state.orphanPreview;
-    const openAttr = window.CompanionCollapsibleState?.openAttr
-      ? window.CompanionCollapsibleState.openAttr("image-materials.album-retention", false)
-      : "";
-    const statusChip = draft.enabled
-      ? `已启用${draft.max_age_days > 0 ? ` · ${draft.max_age_days} 天` : ""}${draft.max_images > 0 ? ` · 上限 ${draft.max_images} 张` : ""}`
-      : "同步全部";
-    const previewBox = preview?.confirmation_token
-      ? `<div class="image-materials-retention-preview" role="status"><span>可回收 ${esc(preview.remove_count)} 个副本，约 ${esc(formatBytes(preview.remove_bytes) || "0 B")}。</span>
-          <button type="button" class="button small danger" data-im-orphans-cleanup ${disabled || dirty ? "disabled" : ""}>${state.action === "cleanup-orphans" ? "回收中…" : "确认回收副本"}</button></div>`
-      : "";
+    const evaluation = state.retentionEvaluation;
+    const canApply = !dirty && draft.enabled && evaluation?.eligible_files > 0
+      && isCount(evaluation.eligible_files) && isCount(evaluation.reclaimable_bytes) && validToken(evaluation.confirmation_token);
+    const previous = state.root?.querySelector?.(".image-materials-retention");
+    const openAttr = previous ? (previous.open ? " open" : "") : state.retentionOpen ? " open"
+      : window.CompanionCollapsibleState?.openAttr?.("image-materials.album-retention", false) || "";
+    const status = !state.retentionLoaded ? "展开核对" : dirty ? "待保存" : !draft.enabled ? "保留全部副本"
+      : draft.scheduled ? "已启用定期回收" : "仅手动回收";
+    const summary = audit?.complete && checkedStores(audit, "total_files", "total_bytes", audit.totals?.files, audit.totals?.bytes)
+      && checkedStores(audit, "orphan_files", "orphan_bytes", audit.totals?.orphan_files, audit.totals?.orphan_bytes);
     return `<details class="image-materials-retention" data-im-section="retention" data-collapsible-id="image-materials.album-retention"${openAttr}>
-      <summary class="image-materials-section-head" data-im-retention-summary><span>相册副本管理</span><span class="image-materials-count">${esc(statusChip)}</span></summary>
+      <summary class="image-materials-section-head" data-im-retention-summary><span>相册保留与存储清理</span><span class="image-materials-count">${status}</span></summary>
       <div class="image-materials-retention-body">
+        ${state.retentionError ? `<p class="image-materials-notice is-error" role="alert">暂时无法核对保留策略，请重试。</p>` : ""}
         ${state.retentionNotice ? `<div class="image-materials-notice ${state.retentionNoticeError ? "is-error" : ""}" role="status">${esc(state.retentionNotice)}</div>` : ""}
-        <p class="image-materials-retention-audit">${state.retentionError ? "读取失败，请收起后重试。" : "只管理当前角色的图库文件夹。原图和手动编辑过的副本会保留。"}</p>
+        ${summary ? `<p>共 ${audit.totals.files} 个文件，使用 ${bytesLabel(audit.totals.bytes)}。未引用文件 ${audit.totals.orphan_files} 个。</p>${renderStores(audit)}`
+          : `<p role="status">${state.retentionLoading ? "正在核对三个存储区…" : "部分存储区暂时无法核对，已保留文件。"}</p>`}
+        ${(Array.isArray(audit?.pending_purges) ? audit.pending_purges : []).map((job, i) =>
+          validToken(job.confirmation_token) && Array.isArray(job.image_ids)
+            ? `<button type="button" class="button small" data-im-resume="${i}" ${busy ? "disabled" : ""}>继续上次已确认的清理（${job.image_ids.length} 条）</button>` : "").join("")}
+        <h4>浏览副本保留策略</h4>
+        <p>只处理当前角色由插件同步且未编辑的浏览副本。会话原图、原生图库、启用中的参考图和当日穿搭不会被这项策略删除。已回收的副本不会重复同步。</p>
         <div class="image-materials-retention-grid">
-          <label class="image-materials-retention-switch"><input type="checkbox" data-im-retention-field="enabled" data-search-key="album.retention.enabled" ${draft.enabled ? "checked" : ""} ${disabled ? "disabled" : ""}><span>同步时只复制近期图片</span></label>
-          <label class="image-materials-retention-field"><span>最近天数（0 不限）</span><input type="number" min="0" max="3650" step="1" data-im-retention-field="max_age_days" data-search-key="album.retention.max_age_days" value="${esc(draft.max_age_days ?? 0)}" ${disabled ? "disabled" : ""}></label>
-          <label class="image-materials-retention-field"><span>最新张数（0 不限）</span><input type="number" min="0" max="50000" step="1" data-im-retention-field="max_images" data-search-key="album.retention.max_images" value="${esc(draft.max_images ?? 0)}" ${disabled ? "disabled" : ""}></label>
+          <label class="image-materials-retention-switch"><input type="checkbox" data-im-retention-field="enabled" data-wb-field="enabled" data-search-key="album.retention.enabled" ${draft.enabled ? "checked" : ""} ${disabled}>启用保留策略</label>
+          ${supportsAlbumCapability("scheduled_retention") ? `<label class="image-materials-retention-switch"><input type="checkbox" data-im-retention-field="scheduled" data-wb-field="scheduled" data-search-key="album.retention.scheduled" ${draft.scheduled ? "checked" : ""} ${disabled || (!draft.enabled ? "disabled" : "")}>定期回收副本（首次至少等 24 小时）</label>` : ""}
+          ${[["max_age_days","最多保留天数",3650],["max_images","最多保留张数",50000]].map(([key,label,max]) =>
+            `<label class="image-materials-retention-field"><span>${label}（0 表示不限）</span><input type="number" min="0" max="${max}" step="1" data-im-retention-field="${key}" data-wb-field="${key}" data-search-key="album.retention.${key}" value="${esc(draft[key])}" ${disabled}></label>`).join("")}
         </div>
         <div class="image-materials-retention-actions">
-          <button type="button" class="button small primary" data-im-retention-save ${disabled || !dirty ? "disabled" : ""}>${state.action === "save-retention" ? "保存中…" : "保存同步范围"}</button>
-          <button type="button" class="button small" data-im-orphans-preview data-search-key="album.retention.orphans" ${disabled || dirty ? "disabled" : ""}>${state.action === "preview-orphans" ? "扫描中…" : "检查已隐藏及超出范围的副本"}</button>
+          <button type="button" class="button small primary" data-im-retention-save ${disabled || (!dirty ? "disabled" : "")}>保存并预览</button>
+          <button type="button" class="button small" data-im-retention-reload ${busy ? "disabled" : ""}>重新核对</button>
         </div>
-        ${state.orphanPreviewError ? `<p class="image-materials-notice is-error" role="status">${esc(state.orphanPreviewError)}</p>` : ""}
-        ${previewBox}
+        ${canApply ? `<div class="image-materials-retention-preview"><span>将回收 ${evaluation.eligible_files} 个浏览副本，预计释放 ${bytesLabel(evaluation.reclaimable_bytes)}。</span>
+          <button type="button" class="button small danger" data-im-retention-apply ${disabled}>确认回收副本</button></div>` : ""}
+        ${supportsAlbumCapability("orphans") ? `<h4>未引用文件</h4><p>扫描当前角色的浏览副本和整套安装的共享图库。只隐藏的图片会保留。</p>
+          <div class="image-materials-retention-actions"><button type="button" class="button small" data-im-orphans-preview data-search-key="album.retention.orphans" ${busy || !summary ? "disabled" : ""}>扫描孤儿图片</button></div>` : ""}
+        ${preview && summary ? `<div class="image-materials-retention-preview" role="status"><span>找到 ${preview.orphan_files} 个未引用文件，预计释放 ${bytesLabel(preview.reclaimable_bytes)}。</span>
+          ${renderStores(preview, true)}<button type="button" class="button small danger" data-im-orphans-cleanup ${busy ? "disabled" : ""}>确认清理孤儿图片</button></div>` : ""}
       </div>
     </details>`;
   }
 
   async function loadRetention(ticket) {
-    if (!live(ticket) || state.retentionLoading || state.retentionLoaded) return;
+    if (!live(ticket) || !supportsAlbumCapability("retention") || state.retentionLoading) return;
     state.retentionLoading = true;
+    state.orphanPreview = null; state.retentionEvaluation = null;
+    const dirty = retentionDirty();
     try {
-      const policy = await request("GET", apiPath("/album/retention"));
+      const [settings, audit] = await Promise.allSettled([
+        request("GET", apiPath("/album/retention")),
+        request("GET", apiPath("/album/storage-audit")),
+      ]);
       if (!live(ticket)) return;
-      state.retention = policy;
-      state.retentionDraft = {...policy};
-      state.retentionLoaded = true;
-      state.retentionError = "";
+      state.storageAudit = audit.value || null;
+      if (!validPolicy(settings.value?.policy)) throw makeError("invalid_response");
+      const preserve = dirty || retentionDirty();
+      state.retention = settings.value.policy;
+      if (!preserve) state.retentionDraft = {...state.retention};
+      state.retentionLoaded = true; state.retentionError = "";
+      state.retentionEvaluation = settings.value.evaluation;
     } catch (error) {
-      if (live(ticket)) state.retentionError = error?.code || "unavailable";
+      if (live(ticket)) {state.retentionLoaded = false;state.retentionError = error?.code || "unavailable";}
     } finally {
-      if (live(ticket)) { state.retentionLoading = false; render(); }
+      if (live(ticket)) {state.retentionLoading = false;render();}
     }
   }
 
-  async function saveRetention() {
-    if (state.action || !state.retentionLoaded || !retentionDirty()) return;
+  async function saveRetention({applyNow = false} = {}) {
     const ticket = state.ticket;
+    if (!live(ticket) || state.action || !state.retentionLoaded || state.retentionLoading) return;
     const draft = state.retentionDraft;
-    const {max_age_days: days, max_images: count} = draft;
-    if (!Number.isInteger(days) || days < 0 || days > 3650 || !Number.isInteger(count)
-        || count < 0 || count > 50000 || (draft.enabled && !days && !count)) {
-      state.retentionNotice = "请填入 1–3650 天或 1–50000 张，另一项可填 0。";
-      state.retentionNoticeError = true;
-      render();
-      return;
+    const evaluation = state.retentionEvaluation;
+    if (applyNow && (retentionDirty() || !isCount(evaluation?.eligible_files) || !evaluation.eligible_files
+        || !isCount(evaluation.reclaimable_bytes) || !validToken(evaluation.confirmation_token))) return;
+    if (!validPolicy(draft)) {
+      state.retentionNotice = "天数请输入 0 至 3650 的整数，张数请输入 0 至 50000 的整数。";
+      state.retentionNoticeError = true;render();return;
     }
-    state.action = "save-retention";
-    state.orphanPreview = null;
-    state.orphanPreviewError = "";
-    state.retentionNotice = "";
-    render();
+    state.action = applyNow ? "apply-retention" : "save-retention";
+    state.retentionNotice = "";state.retentionNoticeError = false;
+    state.orphanPreview = null;state.retentionEvaluation = null;render();
     try {
-      const saved = await request("POST", apiPath("/album/retention/save"), draft);
+      const result = await request("POST", apiPath("/album/retention"), applyNow
+        ? {apply_now:true, confirmation_token:evaluation.confirmation_token}
+        : {...draft, apply_now:false});
       if (!live(ticket)) return;
-      state.retention = saved;
-      state.retentionDraft = {...saved};
-      state.retentionNotice = "已保存，下次同步图库时生效。";
-      state.retentionNoticeError = false;
+      if (!validPolicy(result.policy)) throw makeError("invalid_response");
+      state.retention = result.policy;
+      state.retentionDraft = {...result.policy};
+      if (!applyNow) {
+        state.retentionEvaluation = result.evaluation;
+        state.retentionNotice = result.evaluation?.eligible_files === 0
+          ? "策略已保存，本次没有可回收的副本。" : "策略已保存，请核对预览。";
+      } else {
+        const done = result.evaluation;
+        if (!isCount(done?.removed_files) || !isCount(done?.reclaimed_bytes)) throw makeError("invalid_response");
+        state.retentionNotice = `已回收 ${done.removed_files} 个副本，释放 ${bytesLabel(done.reclaimed_bytes)}。`
+          + (done.mode === "partial" ? "另有文件因状态变化而保留。" : "");
+        await loadRetention(ticket);
+      }
     } catch (error) {
       if (live(ticket)) {
-        state.retentionNotice = errorText(error, "保存失败，请重试。");
+        state.retentionNotice = errorText(error, "无法确认执行结果，请重新核对。");
         state.retentionNoticeError = true;
       }
     } finally {
-      if (live(ticket)) { state.action = ""; render(); }
+      if (live(ticket)) {state.action = "";render();}
     }
   }
 
-  async function previewOrphans() {
-    if (state.action) return;
+  async function orphans(confirm = false) {
     const ticket = state.ticket;
-    state.action = "preview-orphans";
-    state.orphanPreview = null;
-    state.orphanPreviewError = ""; state.retentionNotice = ""; state.retentionNoticeError = false;
-    render();
-    try {
-      const value = await request("POST", apiPath("/album/retention/preview"), {});
-      if (!live(ticket)) return;
-      state.orphanPreview = value;
-      if (!value?.remove_count) state.retentionNotice = "当前没有可回收的副本。";
-    } catch (error) {
-      if (live(ticket)) state.orphanPreviewError = errorText(error, "副本扫描失败，请重试。");
-    } finally {
-      if (live(ticket)) { state.action = ""; render(); }
-    }
-  }
-
-  async function cleanupOrphans() {
     const token = state.orphanPreview?.confirmation_token;
-    if (state.action || !token || retentionDirty()) return;
-    const ticket = state.ticket;
-    state.action = "cleanup-orphans";
-    state.orphanPreviewError = ""; state.retentionNotice = ""; state.retentionNoticeError = false;
-    render();
+    if (!live(ticket) || state.action || state.retentionLoading || !supportsAlbumCapability("orphans")
+        || !state.storageAudit?.complete || (confirm && !validToken(token))) return;
+    state.action = confirm ? "cleanup-orphans" : "preview-orphans";
+    state.retentionNotice = "";state.retentionNoticeError = false;state.orphanPreview = null;render();
     try {
-      const value = await request("POST", apiPath("/album/retention/cleanup"), {confirmation_token: token});
+      const value = await request("POST", apiPath("/album/orphans/" + (confirm ? "cleanup" : "preview")),
+        confirm ? {confirmation_token:token} : {});
       if (!live(ticket)) return;
-      state.orphanPreview = null;
-      state.retentionNotice = `已回收 ${value.removed_count} 个副本，释放 ${formatBytes(value.removed_bytes) || "0 B"}。`
-        + (value.missed_count ? `另有 ${value.missed_count} 个副本已跳过。` : "");
-      state.retentionNoticeError = false;
+      if (confirm) {
+        if (!checkedStores(value, "files", "bytes", value.removed_files, value.reclaimed_bytes))
+          throw makeError("invalid_response");
+        state.retentionNotice = `已清理 ${value.removed_files} 个文件，释放 ${bytesLabel(value.reclaimed_bytes)}。`
+          + (value.mode === "partial" ? "部分文件仍待核对。" : "");
+        await loadRetention(ticket);
+      } else if (value.complete !== true || value.mode !== "preview"
+          || !checkedStores(value,"files","bytes",value.orphan_files,value.reclaimable_bytes)
+          || (value.orphan_files > 0 && !validToken(value.confirmation_token))) {
+        throw makeError("invalid_response");
+      } else if (value.orphan_files > 0) state.orphanPreview = value;
+      else state.retentionNotice = "没有发现可清理的未引用文件。";
     } catch (error) {
       if (live(ticket)) {
-        state.orphanPreview = null;
-        state.orphanPreviewError = errorText(error, "副本或权限已变化，请重新检查。");
+        state.retentionNotice = errorText(error, "暂时无法核对文件，请重新扫描。");
+        state.retentionNoticeError = true;
       }
     } finally {
-      if (live(ticket)) { state.action = ""; render(); }
+      if (live(ticket)) {state.action = "";render();}
     }
+  }
+
+  function resetAlbumMaintenance() {
+    state.purgePreview = state.orphanPreview = state.retentionEvaluation = state.storageAudit = null;
+    state.retentionLoading = false;state.retentionLoaded = false;state.retentionOpen = false;
+    state.retention = state.retentionDraft = null;state.retentionError = "";
+    state.retentionNotice = "";state.retentionNoticeError = false;
   }
 
   function render() {
@@ -794,6 +908,9 @@ window.CompanionImageMaterialsPage = (() => {
     state.action = "";
     state.scope = nextScope;
     const ticket = ++state.ticket;
+    state.purgePreview = state.orphanPreview = state.retentionEvaluation = null;
+    state.retentionLoading = false;
+    if (previousScope !== nextScope) resetAlbumMaintenance();
     clearTimeout(state.outfitTimer);
     state.outfitPhoto = null; state.outfitError = "";
     /* A refresh supersedes an in-flight request.  Reset the local busy flags as
@@ -1056,11 +1173,12 @@ window.CompanionImageMaterialsPage = (() => {
     if (target.matches("[data-im-wardrobe-tags]")) state.wardrobeTags = target.value;
     if (target.matches("[data-im-retention-field]")) {
       const key = target.dataset.imRetentionField;
-      state.orphanPreview = null;
-      state.retentionNotice = "";
       state.retentionDraft ||= {...(state.retention || defaultRetention())};
       if (key === "max_age_days" || key === "max_images") {
-        state.retentionDraft[key] = Math.max(0, Number(target.value) || 0);
+        state.retentionDraft[key] = target.value.trim() === "" ? "" : Number(target.value);
+        state.retentionEvaluation = null;
+        const applyBtn = state.root?.querySelector?.("[data-im-retention-apply]");
+        if (applyBtn) applyBtn.disabled = true;
         const saveBtn = state.root?.querySelector?.("[data-im-retention-save]");
         if (saveBtn) saveBtn.disabled = Boolean(state.action) || !retentionDirty();
       }
@@ -1070,11 +1188,15 @@ window.CompanionImageMaterialsPage = (() => {
     const target = event.target;
     if (target.matches("[data-im-retention-field]")) {
       const key = target.dataset.imRetentionField;
-      state.orphanPreview = null;
-      state.retentionNotice = "";
       state.retentionDraft ||= {...(state.retention || defaultRetention())};
-      state.retentionDraft[key] = key === "enabled" ? Boolean(target.checked) : Math.max(0, Number(target.value) || 0);
+      if (!fields.includes(key) || state.action || state.retentionLoading) return;
+      state.retentionDraft[key] = ["enabled","scheduled"].includes(key) ? target.checked
+        : target.value.trim() === "" ? "" : Number(target.value);
+      if (!state.retentionDraft.enabled) state.retentionDraft.scheduled = false;
+      state.retentionEvaluation = null;
+      state.retentionNotice = "";
       render();
+      state.root.querySelector?.(`[data-im-retention-field="${key}"]`)?.focus?.({preventScroll:true});
       return;
     }
     if (target.matches("[data-im-upload-file]")) { chooseUploadFile(target.files?.[0]); return; }
@@ -1107,18 +1229,31 @@ window.CompanionImageMaterialsPage = (() => {
     if (target.matches("[data-im-wardrobe-asset]")) { state.wardrobeAssetId = target.value; render(); }
   }
   function click(event) {
-    const target = event.target.closest("[data-im-open-ref],[data-im-open-outfit],[data-im-refresh],[data-im-load-more],[data-im-select],[data-im-register],[data-im-upload],[data-im-save-gallery],[data-im-move-ref],[data-im-edit-ref],[data-im-quick-roles],[data-im-save-ref],[data-im-cancel-edit],[data-im-withdraw-ref],[data-im-wardrobe-submit],[data-im-withdraw-wardrobe],[data-im-daily],[data-im-toggle-upload],[data-im-toggle-wardrobe],[data-im-toggle-withdrawn-wardrobe],[data-im-generate-outfit],[data-im-retention-save],[data-im-orphans-preview],[data-im-orphans-cleanup],[data-im-retention-summary]");
+    const target = event.target.closest("[data-im-open-ref],[data-im-open-outfit],[data-im-refresh],[data-im-load-more],[data-im-select],[data-im-register],[data-im-upload],[data-im-save-gallery],[data-im-move-ref],[data-im-edit-ref],[data-im-quick-roles],[data-im-save-ref],[data-im-cancel-edit],[data-im-withdraw-ref],[data-im-wardrobe-submit],[data-im-withdraw-wardrobe],[data-im-daily],[data-im-toggle-upload],[data-im-toggle-wardrobe],[data-im-toggle-withdrawn-wardrobe],[data-im-generate-outfit],[data-im-retention-save],[data-im-retention-apply],[data-im-orphans-preview],[data-im-orphans-cleanup],[data-im-retention-summary],[data-im-retention-reload],[data-im-hide-selected],[data-im-purge-preview],[data-im-purge-confirm],[data-im-purge-cancel],[data-im-resume]");
     if (!target || !state.root?.contains(target) || target.disabled) return;
     if (target.matches("[data-im-retention-summary]")) {
-      if (!state.retentionLoaded && state.scope && role()?.image_material_api) void loadRetention(state.ticket);
+      state.retentionOpen = !target.closest?.("details")?.open;
+      if (state.retentionOpen && !state.retentionLoaded && state.scope && role()?.image_material_api)
+        void loadRetention(state.ticket);
       return;
     }
     if (target.matches("[data-im-open-ref]")) { openReferenceLightbox(target.dataset.imOpenRef); return; }
     if (target.matches("[data-im-open-outfit]")) { openOutfitLightbox(); return; }
     if (state.action) return;
-    if (target.matches("[data-im-retention-save]")) { void saveRetention(); return; }
-    if (target.matches("[data-im-orphans-preview]")) { void previewOrphans(); return; }
-    if (target.matches("[data-im-orphans-cleanup]")) { void cleanupOrphans(); return; }
+    if (target.matches("[data-im-hide-selected]")) { void manageImage("hide"); return; }
+    if (target.matches("[data-im-purge-preview]")) { void manageImage("purge/preview"); return; }
+    if (target.matches("[data-im-purge-confirm]")) { void manageImage("purge"); return; }
+    if (target.matches("[data-im-purge-cancel]")) {state.purgePreview = null;setNotice("");render();return;}
+    if (target.matches("[data-im-resume]")) {
+      const job = state.storageAudit?.pending_purges?.[Number(target.dataset.imResume)];
+      if (job) void manageImage("purge", job);
+      return;
+    }
+    if (target.matches("[data-im-retention-reload]")) {void loadRetention(state.ticket); return;}
+    if (target.matches("[data-im-retention-save]")) { void saveRetention({applyNow: false}); return; }
+    if (target.matches("[data-im-retention-apply]")) { void saveRetention({applyNow: true}); return; }
+    if (target.matches("[data-im-orphans-preview]")) { void orphans(); return; }
+    if (target.matches("[data-im-orphans-cleanup]")) { void orphans(true); return; }
     if (target.matches("[data-im-toggle-upload]")) { state.uploadOpen = !state.uploadOpen; render(); return; }
     if (target.matches("[data-im-toggle-wardrobe]")) { state.wardrobeOpen = !state.wardrobeOpen; render(); return; }
     if (target.matches("[data-im-toggle-withdrawn-wardrobe]")) { state.showWithdrawnWardrobe = !state.showWithdrawnWardrobe; render(); return; }
@@ -1133,6 +1268,7 @@ window.CompanionImageMaterialsPage = (() => {
     }
     if (target.matches("[data-im-select]")) {
       const id = target.dataset.imSelect;
+      state.purgePreview = null;
       state.selectedImage = id; state.referenceLabel = ""; state.referenceKey = operationKey("reference"); state.selectedRoles = new Set(["identity"]); render(); return;
     }
     if (target.matches("[data-im-register]")) { registerReference(); return; }
@@ -1156,9 +1292,7 @@ window.CompanionImageMaterialsPage = (() => {
     state.searchQuery = ""; state.filterRole = ""; state.editAssetId = ""; state.editLabel = ""; state.editRoles = new Set();
     state.editRevision = 0; state.editUsage = defaultUsage();
     state.wardrobeName = ""; state.wardrobeDescription = ""; state.wardrobeTags = ""; state.wardrobeAssetId = ""; state.wardrobeKey = operationKey("wardrobe");
-    state.retention = null; state.retentionDraft = null; state.retentionLoaded = false; state.retentionError = "";
-    state.retentionLoading = false; state.orphanPreview = null; state.orphanPreviewError = "";
-    state.retentionNotice = ""; state.retentionNoticeError = false;
+    resetAlbumMaintenance();
     state.action = ""; setNotice("");
     state.uploadOpen = false; state.wardrobeOpen = false; state.showWithdrawnWardrobe = false;
     if (!state.root) return;
@@ -1167,7 +1301,9 @@ window.CompanionImageMaterialsPage = (() => {
     state.root.addEventListener("input", input, {signal: state.abort.signal});
     state.root.addEventListener("change", change, {signal: state.abort.signal});
     state.root.addEventListener("toggle", event => {
-      if (event.target?.matches?.('[data-im-section="retention"]') && event.target.open && !state.retentionLoaded
+      if (!event.target?.matches?.('[data-im-section="retention"]') || !event.target.isConnected) return;
+      state.retentionOpen = event.target.open;
+      if (event.target.open && !state.retentionLoaded && !state.retentionError
           && state.scope && role()?.image_material_api) {
         void loadRetention(state.ticket);
       }
@@ -1185,9 +1321,7 @@ window.CompanionImageMaterialsPage = (() => {
     state.inventory = null; state.album = []; state.albumCursor = null; state.albumLoaded = false; state.albumError = ""; state.inventoryError = ""; state.action = "";
     state.galleryBaseOrder = []; state.galleryDraftOrder = [];
     state.uploadFile = null; state.uploadDataUrl = ""; state.uploadLabel = ""; state.editAssetId = "";
-    state.retention = null; state.retentionDraft = null; state.retentionLoaded = false; state.retentionError = "";
-    state.retentionLoading = false; state.orphanPreview = null; state.orphanPreviewError = "";
-    state.retentionNotice = ""; state.retentionNoticeError = false;
+    resetAlbumMaintenance();
   }
 
   window.CompanionSearchRegistry?.register?.("module.imageMaterials", () => [
@@ -1224,51 +1358,7 @@ window.CompanionImageMaterialsPage = (() => {
       aliases: ["基础身份参考", "基础参考图", "衣柜条目", "衣柜条目管理"],
       location: { next: "manage", tab: "output", outputTab: "materials", root: "#imageMaterialsWorkspace", selector: '[data-im-section="wardrobe"], #imageMaterialsWorkspace' },
     },
-    {
-      group: "album.retention",
-      groupTitle: "产出 · 相册保留与存储清理",
-      section: "retention",
-      sectionTitle: "相册保留策略",
-      field: "enabled",
-      label: "相册副本同步范围",
-      help: "按天数和张数限制下次同步到图库文件夹的副本，默认同步全部。",
-      aliases: ["相册保留", "相册保留策略", "自动清理相册", "清理旧图", "AlbumRetentionPolicy", "album.retention.enabled"],
-      location: { next: "manage", tab: "output", outputTab: "materials", root: "#imageMaterialsWorkspace", selector: '[data-im-retention-field="enabled"], [data-im-section="retention"]' },
-    },
-    {
-      group: "album.retention",
-      groupTitle: "产出 · 相册保留与存储清理",
-      section: "retention",
-      sectionTitle: "相册保留策略",
-      field: "max_age_days",
-      label: "相册最多保留天数（max_age_days）",
-      help: "超出该天数的图片将跳过同步（0 表示不按天数限制，最大 3650 天）。",
-      aliases: ["相册保留天数", "相册天数上限", "max_age_days", "album.retention.max_age_days", "AlbumRetentionPolicy.max_age_days"],
-      location: { next: "manage", tab: "output", outputTab: "materials", root: "#imageMaterialsWorkspace", selector: '[data-im-retention-field="max_age_days"], [data-im-section="retention"]' },
-    },
-    {
-      group: "album.retention",
-      groupTitle: "产出 · 相册保留与存储清理",
-      section: "retention",
-      sectionTitle: "相册保留策略",
-      field: "max_images",
-      label: "相册最多保留张数（max_images）",
-      help: "按生成时间只同步最新的图片（0 表示不按张数限制，最大 50000 张）。",
-      aliases: ["相册保留张数", "相册张数上限", "max_images", "album.retention.max_images", "AlbumRetentionPolicy.max_images"],
-      location: { next: "manage", tab: "output", outputTab: "materials", root: "#imageMaterialsWorkspace", selector: '[data-im-retention-field="max_images"], [data-im-section="retention"]' },
-    },
-    {
-      group: "album.retention",
-      groupTitle: "产出 · 相册保留与存储清理",
-      section: "retention",
-      sectionTitle: "相册副本回收",
-      field: "orphans",
-      label: "检查和回收相册副本",
-      help: "检查已隐藏及超出同步范围的副本，确认后回收与原图一致的文件。",
-      aliases: ["孤儿图片", "孤儿文件清理", "相册存储审计", "清理残留图片", "album.retention.orphans"],
-      location: { next: "manage", tab: "output", outputTab: "materials", root: "#imageMaterialsWorkspace", selector: '[data-im-orphans-preview], [data-im-section="retention"]' },
-    },
   ]);
 
-  return {mount, unmount, refresh, reload: () => loadInventory(state.ticket)};
+  return {mount, unmount, refresh, supportsAlbumCapability, reload: () => loadInventory(state.ticket)};
 })();
