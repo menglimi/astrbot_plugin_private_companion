@@ -2887,6 +2887,8 @@ class PrivateCompanionV2StagingPlugin(Star):
         media_attachments = unified_debounce_input.attachments if unified_debounce_input is not None else ()
         can_coalesce = unified_debounce_input is not None
         coalesce_text = unified_debounce_input.plain_text if unified_debounce_input is not None else ""
+        # A platform's Face placeholder can join a burst, but cannot own a follow-up window.
+        can_start_followup = bool(coalesce_text.strip() or media_attachments or event_has_forward)
         forward_policy = (resolve_forward_intake_policy(self.staging)
                           if event_has_forward else None)
         target_key = getattr(target, "target_id", None) if channel == "private" else None
@@ -3389,7 +3391,9 @@ class PrivateCompanionV2StagingPlugin(Star):
                         # unless an earlier turn is still actively delivering (e.g. DELIVERED stage),
                         # or private_reply_decision tentatively selected silence.
                         resolved_target_key = target_key or getattr(target, "target_id", "")
-                        if (resolved_target_key
+                        merged_text = debounce_manager.combined(debounce_pending, debounced_entries)
+                        can_start_followup = bool(merged_text.strip() or debounced_attachments or burst_has_forwards)
+                        if (resolved_target_key and can_start_followup
                                 and not tentatively_silent
                                 and not self._core_reply_followup_guard().has_active_turn(event)):
                             self._private_reply_followups().start(
@@ -3411,7 +3415,6 @@ class PrivateCompanionV2StagingPlugin(Star):
                                 rollback_enabled=debounce_active_for_turn,
                                 prewarm_bundle=prewarm_bundle,
                             )
-                        merged_text = debounce_manager.combined(debounce_pending, debounced_entries)
                         aggregated_forwards = await coalesce_debounced_forwards(
                             event, debounced_entries,
                             policy=forward_policy or resolve_forward_intake_policy(self.staging),
@@ -3456,6 +3459,7 @@ class PrivateCompanionV2StagingPlugin(Star):
                         debounced_rollback_count = int(getattr(pending_obj, "rollback_count", 0) or 0)
                         prewarm_bundle = pending_obj.prewarm_bundle
                         merged_text = debounce_manager.combined(debounce_pending, debounced_entries)
+                        can_start_followup = bool(merged_text.strip() or debounced_attachments or burst_has_forwards)
                         aggregated_forwards = await coalesce_debounced_forwards(
                             event, debounced_entries,
                             policy=forward_policy or resolve_forward_intake_policy(self.staging),
@@ -3535,8 +3539,8 @@ class PrivateCompanionV2StagingPlugin(Star):
                 getattr(event, "message_str", ""),
                 target=getattr(target, "target_id", ""),
             )
-        if (channel == "private" and can_coalesce and isinstance(target_key, str) and target_key
-                and not tentatively_silent
+        if (channel == "private" and can_coalesce and can_start_followup
+                and isinstance(target_key, str) and target_key and not tentatively_silent
                 and self._private_reply_followups().active_for_event(event) is None
                 and not self._core_reply_followup_guard().has_active_turn(event)
                 and event_will_enter_astrbot_llm(event)):
@@ -3912,7 +3916,7 @@ class PrivateCompanionV2StagingPlugin(Star):
             event.is_at_or_wake_command = True
             if (channel == "private" and not guard_outcome.get("had_active_turn")
                     and event_will_enter_astrbot_llm(event)
-                    and (can_coalesce or bool(str(prepared.get("text") or "").strip()))):
+                    and (can_start_followup or (not can_coalesce and str(prepared.get("text") or "").strip()))):
                 if self._private_reply_followups().active_for_event(event) is None:
                     entries = (debounced_entries if debounced_entries is not None else
                                ((event, str(prepared.get("text") or event.message_str or ""),
