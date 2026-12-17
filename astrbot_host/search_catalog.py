@@ -266,6 +266,35 @@ PLUGIN_CONFIG_ALIASES: dict[str, tuple[str, ...]] = {
     "runtime.post_reply_sticker_probability": (
         "回复后表情概率", "顺手配表情触发概率", "post_reply_sticker_probability",
     ),
+    "runtime.post_reply_sticker_placement_mode": (
+        "回复后表情插入位置", "表情混排", "自然混排", "natural_mixed", "after_text",
+        "post_reply_sticker_placement_mode",
+    ),
+    "runtime.post_reply_sticker_context_borrow_enabled": (
+        "顺手偷图", "表情包上下文借用", "借用群聊表情包", "偷图",
+        "post_reply_sticker_context_borrow_enabled",
+    ),
+    "trim_historical_reasoning": (
+        "思考裁剪", "裁剪历史思考", "历史未签名思考裁剪", "省Token思考裁剪", "trim_historical_reasoning",
+    ),
+    "segmentation.strip_trailing_bubble_comma": (
+        "气泡去尾逗号", "去尾逗号", "气泡断句去逗号", "strip_trailing_bubble_comma",
+    ),
+    "poke.super_poke_trigger_mode": (
+        "五连戳语义触发", "五连戳触发方式", "彩蛋触发模式", "laya_semantic", "super_poke_trigger_mode",
+    ),
+    "poke.tool_max_times": (
+        "主动连戳上限", "主动戳一戳次数上限", "主动连戳", "tool_max_times",
+    ),
+    "poke.tool_rate_limit_per_min": (
+        "主动戳一戳限频", "主动连戳频率上限", "tool_rate_limit_per_min",
+    ),
+    "poke.poke_pacing_min_ms": (
+        "连戳最小节拍", "戳一戳节拍间隔", "poke_pacing_min_ms",
+    ),
+    "poke.poke_pacing_max_ms": (
+        "连戳最大节拍", "戳一戳节拍间隔", "poke_pacing_max_ms",
+    ),
     "runtime.group_tool_discovery_enabled": (
         "按需加载工具", "延迟工具发现", "延迟工具检索", "群聊延迟工具", "KV 缓存安全工具",
         "companion_tool_search", "group_tool_discovery_enabled",
@@ -290,6 +319,15 @@ PLUGIN_CONFIG_ALIASES: dict[str, tuple[str, ...]] = {
     ),
     "qq_emoji_react.allow_private": (
         "贴表情", "私聊贴表情", "私聊气泡表情", "私聊表情开关", "ActionFailed", "qq_emoji_react",
+    ),
+    "media.layered_image_decay_enabled": (
+        "多图分层清晰度衰减与图文互斥", "多图压缩", "图片压缩", "多图清晰度", "视觉压缩",
+        "多图分层衰减", "多图清晰度衰减", "视觉预算",
+        "图文互斥", "延迟懒编码", "640px", "128px", "layered_image_decay_enabled",
+    ),
+    "media.layered_image_active_max_edge": (
+        "近期活跃图片高清最长边", "活跃图片分辨率", "高清图片最长边", "看图清晰度",
+        "640px", "1024px", "layered_image_active_max_edge",
     ),
 }
 
@@ -796,6 +834,28 @@ def laya_control_center_catalog() -> list[dict[str, Any]]:
             "aliases": [
                 "连续接话阈值", "群聊连续接话置信阈值", "Laya 置信度",
                 "followup_confidence_threshold", "laya", "jev", "决策模型",
+            ],
+        },
+        {
+            "key": "lane_isolation_enabled",
+            "group": "decision.laya",
+            "section": "laya",
+            "label": "Laya 前后台车道硬隔离",
+            "hint": "将实时聊天决策与后台任务隔离到不同并发车道，避免后台批处理阻塞前台响应。",
+            "aliases": [
+                "前后台车道硬隔离", "车道隔离", "Laya 车道隔离", "前台防阻塞",
+                "lane_isolation_enabled", "laya.lane_isolation_enabled", "laya", "jev", "决策模型",
+            ],
+        },
+        {
+            "key": "foreground_max_concurrency",
+            "group": "decision.laya",
+            "section": "laya",
+            "label": "Laya 前台并行决策槽位上限",
+            "hint": "前台实时聊天车道允许同时发起的 Laya 决策并发上限（1–32，默认 8）。",
+            "aliases": [
+                "前台并发上限", "前台并行决策槽位", "Laya 前台并发", "并发槽位",
+                "foreground_max_concurrency", "laya.foreground_max_concurrency", "laya", "jev", "决策模型",
             ],
         },
         {

@@ -121,6 +121,8 @@ window.CompanionReplyPage = (() => {
       image_position: "图片位置", prompt: "模型分段提示词", split_words: "分段标记词",
       match_width_variants: "兼容全角与半角标点", rule_regex: "分段正则表达式",
       prompt_style_mode: "提示词风格",
+      prompt_minimal_persona_mode: "插件规则极简去客服味模式（100% 保留原角色人设）",
+      first_person_thinking_monologue_enabled: "思考过程第一人称内心独白引导",
       reply_length_preference: "回复篇幅倾向",
       strip_action_brackets_enabled: "清理括号动作描写",
       attention_drift_level: "话题联想幅度",
@@ -300,8 +302,8 @@ window.CompanionReplyPage = (() => {
       threshold: "规则分段只处理总字数不超过此值的回复；模型明确标出的边界仍会保留。规则补充分段始终开启。",
       min_segment_chars: "规则拆出的短片段会并入相邻消息；“嗯”“哈哈”等短回应也会合并。",
       max_segments: "限制单次回复拆成几条消息，超出时合并相邻消息并保留全文。想调整回复长短，请使用「回复篇幅倾向」。",
-      part_gap_mode: "固定间隔沿用当前数值；随机间隔在范围内稳定抽取；按长度调节会让较长段落多停留一会儿。",
-      part_gap_ms: "固定模式下每条分段之间等待的时间；0 表示不等待。",
+      part_gap_mode: "固定间隔沿用当前数值（设为 0 毫秒即按模型输出速度零停顿直发）；随机间隔在范围内稳定抽取；按长度调节会让较长段落多停留一会儿。",
+      part_gap_ms: "固定模式下每条分段气泡之间等待的时间；设为 0 表示零间隔，直接按模型输出速度发气泡。",
       part_gap_min_ms: "随机模式的最短等待时间。",
       part_gap_max_ms: "随机模式的最长等待时间。",
       part_gap_log_base: "按长度调节的曲线基数；数值越接近 1，长段与短段的间隔差异越明显。",
@@ -313,6 +315,8 @@ window.CompanionReplyPage = (() => {
       rule_regex: "分段方式选择“正则表达式”时使用；支持服务端正则语法，最多 512 字。",
       style_prompt: "补充此对象的日常表达偏好；留空时不增加额外风格要求。",
       prompt_style_mode: "自由不追加通用风格提示；引导给出简短方向；约束使用详细风格提示。当前人格、你填写的表达偏好、任务格式和事实权限边界不受此项削弱。默认自由。",
+      prompt_minimal_persona_mode: "默认开启（推荐）。只撕掉插件里冗长的法典式官僚条例、合并语音重复说明，一字不动你在控制台写的角色人设与示例对话；减少客服腔与过度拘谨，你在系统提示词页手动覆盖的自定义条目始终优先保留，且不改变前缀缓存稳定性。",
+      first_person_thinking_monologue_enabled: "默认开启。加在陪伴插件静态提示词层、绝不修改你在控制台写的角色人设与示例对话，引导模型在内部思考时以角色本人的第一人称心流感受对话而非第三人称审题列清单，且支持一键关闭、缓存前缀恒定不抖动。",
       reply_length_preference: "给日常回复提供简短、适中或展开的篇幅指引。选「自定义」时可在表达风格提示词里补充要求。",
       strip_action_brackets_enabled: "发送前清理明显的括号或星号动作描写，保留颜文字和普通标注。",
       attention_drift_level: "决定闲聊中允许的话题联想与思维跳跃幅度（关闭 / 轻微联想 / 活泼吐槽 / 跳跃漫游）。",
@@ -721,6 +725,10 @@ window.CompanionReplyPage = (() => {
       framework_guard_replacement: 2, model_failure_notice: 2},
     searchAliases: {
       reply_length_preference: ["回复长短", "说话太长", "简短回复", "小作文", "篇幅控制"],
+      part_gap_mode: ["按模型输出速度", "零间隔", "气泡速度", "打字停顿", "气泡间隔", "分段间隔方式", "part_gap_mode"],
+      part_gap_ms: ["按模型输出速度", "零间隔", "气泡速度", "0毫秒", "0ms", "固定段间隔", "part_gap_ms"],
+      prompt_minimal_persona_mode: ["插件规则极简去客服味模式", "去客服味", "100%保留原角色人设", "保留原角色人设", "极简活人提示词瘦身", "极简活人", "去法典", "去客服腔", "去AI味", "提示词瘦身", "拟人瘦身", "prompt_minimal_persona_mode"],
+      first_person_thinking_monologue_enabled: ["思考过程第一人称内心独白引导", "第一人称思考", "内心独白", "思考过程", "第一人称心流", "思维链拟人", "去审题感", "first_person_thinking_monologue_enabled"],
       max_segments: ["气泡条数", "拆成几条", "分条上限", "最多消息数"],
       strip_action_brackets_enabled: ["去括号", "去掉星号动作", "清理动作旁白"],
       attention_drift_level: ["注意力漂移", "话题联想", "灵动接话", "接梗吐槽", "跳跃漫游", "scattered", "attention_drift"],
@@ -1973,7 +1981,9 @@ window.CompanionReplyPage = (() => {
     if (settings.part_gap_mode === "log") {
       return `按文本长度调节 · 基数 ${Number(settings.part_gap_log_base || 2.1)}`;
     }
-    return `固定 ${Number(settings.part_gap_ms || 0) / 1000} 秒`;
+    const ms = Number(settings.part_gap_ms || 0);
+    if (ms === 0) return "按模型输出速度直发（0 毫秒零人为停顿）";
+    return `固定 ${ms / 1000} 秒`;
   }
 
   function splitPathLabel(settings) {

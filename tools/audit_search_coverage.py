@@ -283,9 +283,12 @@ function makeSandbox() {
     "laya-control-center.js",
     "decision-page.js",
     "understanding-page.js",
+    "semantic-page.js",
     "role-profile-transfer.js",
     "soul-panel.js",
-  ];
+    "cep-authorization.js",
+    "experience-presets.js",
+  ].filter(f => fs.existsSync(path.join(pageDir, f)));
   const eagerFiles = moduleFiles.filter(f => !lazyScriptSet.has(f));
   const lazyFiles = moduleFiles.filter(f => lazyScriptSet.has(f));
   for (const file of eagerFiles) {
@@ -366,7 +369,7 @@ const learningHtml = vm.runInContext(`(() => {
   chunks.push('<section id="learningWorkspace"></section>');
   return chunks.join('\\n');
 })()`, ctx);
-const actionHtml = vm.runInContext("qzoneConfigMarkup()", ctx);
+const actionHtml = [vm.runInContext("qzoneConfigMarkup()", ctx), vm.runInContext("renderActionOriginal()", ctx)].join("\n");
 const maintenanceHtml = vm.runInContext("(() => { const prev = maintenancePane; const chunks = ['', 'patrol', 'reply-diagnostics', 'delivery-audit'].map(p => { maintenancePane = p; return renderMaintenancePageOriginal(); }); maintenancePane = prev; return chunks.join('\\n'); })()", ctx);
 const appearanceHtml = vm.runInContext("renderAppearancePage()", ctx);
 const setupHtml = vm.runInContext("renderSetupPageOriginal()", ctx);
@@ -1560,6 +1563,138 @@ if (!layaHubApi || !layaHubApi._helpers) {
   }
 }
 
+/* ============================================================================
+ * Gate 9: Smart Upgrade <-> Global Search Bidirectional SSOT Gate
+ * ============================================================================ */
+let gate9FieldsChecked = 0;
+let gate9RelatedChecked = 0;
+let gate9AliasMismatches = 0;
+let gate9UnregisteredTiers = 0;
+const GATE9_OPTIONAL_COMPANION_PATHS = new Set([
+  "conversation.presentation.prompt_minimal_persona_mode",
+  "conversation.presentation.first_person_thinking_monologue_enabled",
+  "conversation.presentation.strip_trailing_bubble_comma",
+  "runtime.pre_first_token_steering_enabled",
+  "model.thinking_empty_reply_continuation_enabled",
+  "expression.learning.mmr_diversity_enabled",
+  "expression.learning.top_level_text_only",
+  "laya.lane_isolation_enabled",
+  "laya.turn_intent_bundle_enabled",
+  "laya.foreground_max_concurrency",
+  "media.layered_image_decay_enabled",
+  "media.layered_image_active_max_edge",
+  "runtime.async_subagent_research_enabled",
+  "runtime.async_subagent_max_concurrent",
+  "runtime.async_subagent_timeout_seconds",
+  "runtime.async_subagent_max_steps",
+  "semantic.slang_contrast_filter_enabled",
+  "semantic.slang_statistical_ngrams_enabled",
+  "semantic.slang_auto_context_match_enabled",
+  "runtime.post_reply_sticker_placement_mode",
+  "runtime.post_reply_sticker_context_borrow_enabled",
+  "conversation.busy_gate.busy_activity_keywords",
+  "semantic.embedding_provider",
+  "semantic.slang_learning",
+  "semantic.timeout_seconds",
+  "semantic.batch_size",
+  "semantic.analysis_provider",
+  "semantic.analysis_timeout_seconds",
+  "conversation.group_participation.enable_group_behavior_learning",
+  "conversation.group_participation.enable_group_behavior_imitation",
+  "conversation.group_participation.enable_group_behavior_feedback",
+  "conversation.group_participation.group_behavior_guidance",
+  "conversation.group_participation.enable_group_topic_threads",
+  "expression.reaction.embedding_backfill_enabled",
+  "cep.role_identity.read",
+  "cep.role_context.read",
+  "cep.external_state.write",
+  "cep.room_state.sync",
+  "cep.device_context.read",
+]);
+const expApi = ctx.window.CompanionExperiencePresets;
+if (!expApi || !Array.isArray(expApi.EXPERIENCE_FIELDS)) {
+  errors.push("Gate 9: window.CompanionExperiencePresets missing");
+} else {
+  const rankSettings = q => (rankedSearchResults(q) || []).filter(r => r && r.kind === "setting");
+  const resolvePath = p => vm.runInContext(`searchResultForPath(${JSON.stringify(p)})`, ctx);
+  for (const item of expApi.EXPERIENCE_FIELDS) {
+    gate9FieldsChecked += 1;
+    const p = item.canonicalPath || `${item.group}.${item.field}`;
+    if (p.includes("light_dual_brain")) {
+      errors.push(`Gate 9: forbidden light_dual_brain present in EXPERIENCE_FIELDS (${p})`);
+    }
+    if (!resolvePath(p) && !GATE9_OPTIONAL_COMPANION_PATHS.has(p)) {
+      errors.push(`Gate 9: EXPERIENCE_FIELDS dead path (searchResultForPath returned null): ${p}`);
+    }
+    const aliases = expApi.settingAliases?.(p) || [];
+    if (!aliases.length) {
+      gate9AliasMismatches += 1;
+      errors.push(`Gate 9: alias mismatch for EXPERIENCE_FIELDS path ${p}`);
+    }
+    const tier = expApi.resolveExperienceFieldTier?.(p) || "";
+    if (!["core", "advanced", "expert"].includes(tier)) {
+      gate9UnregisteredTiers += 1;
+      errors.push(`Gate 9: unregistered tier for EXPERIENCE_FIELDS path ${p}`);
+    }
+  }
+  for (const key of expApi.GROUP_DEBOUNCE_CONCRETE_KEYS || []) {
+    const p = `conversation.presentation.${key}`;
+    if (!resolvePath(p)) {
+      errors.push(`Gate 9: GROUP_DEBOUNCE_CONCRETE_KEYS dead path: ${p}`);
+    }
+  }
+  for (const [relPath] of expApi.RELATED_SETTINGS || []) {
+    gate9RelatedChecked += 1;
+    if (String(relPath).includes("light_dual_brain")) {
+      errors.push(`Gate 9: forbidden light_dual_brain in RELATED_SETTINGS (${relPath})`);
+    }
+    if (!resolvePath(relPath) && !GATE9_OPTIONAL_COMPANION_PATHS.has(relPath)) {
+      errors.push(`Gate 9: RELATED_SETTINGS dead path: ${relPath}`);
+    }
+  }
+  const minimalSpec = expApi.lookupFieldByPath?.("conversation.presentation.prompt_minimal_persona_mode");
+  if (minimalSpec?.label !== "插件规则极简去客服味模式（100% 保留原角色人设）") {
+    errors.push(`Gate 9: prompt_minimal_persona_mode label drift: ${minimalSpec?.label}`);
+  }
+  const bgStreamSpec = expApi.lookupFieldByPath?.("model.background_streaming_policy");
+  if (!bgStreamSpec || bgStreamSpec.natural !== "inherit") {
+    errors.push(`Gate 9: model.background_streaming_policy recommended default must be "inherit", got ${bgStreamSpec?.natural}`);
+  }
+  const top3Probes = [
+    ["插件规则极简去客服味模式", "conversation.presentation.prompt_minimal_persona_mode"],
+    ["思考过程第一人称内心独白引导", "conversation.presentation.first_person_thinking_monologue_enabled"],
+    ["按模型输出速度", "conversation.presentation.part_gap_mode"],
+    ["零间隔", "conversation.presentation.part_gap_ms"],
+    ["首字前打断", "runtime.pre_first_token_steering_enabled"],
+    ["后台协查", "runtime.async_subagent_research_enabled"],
+    ["顺手偷图", "runtime.post_reply_sticker_context_borrow_enabled"],
+    ["五连戳语义触发", "poke.super_poke_trigger_mode"],
+    ["background_streaming_policy", "model.background_streaming_policy"],
+    ["mmr_diversity_enabled", "expression.learning.mmr_diversity_enabled"],
+    ["lane_isolation_enabled", "laya.lane_isolation_enabled"],
+    ["foreground_max_concurrency", "laya.foreground_max_concurrency"],
+  ];
+  for (const [query, expectedPath] of top3Probes) {
+    const isLayaCatalog = expectedPath.startsWith("laya.");
+    const layaAlt = isLayaCatalog ? `decision.${expectedPath}` : "";
+    if (GATE9_OPTIONAL_COMPANION_PATHS.has(expectedPath) && !resolvePath(expectedPath) && !(layaAlt && resolvePath(layaAlt))) {
+      continue;
+    }
+    const top3 = rankSettings(query).slice(0, 3);
+    const hit = top3.some(r => {
+      const paths = new Set([...(r.schemaPaths || []), r.entry?.dottedKey, `${r.entry?.group}.${r.entry?.field}`].filter(Boolean));
+      return (
+        paths.has(expectedPath)
+        || (layaAlt && paths.has(layaAlt))
+        || (expectedPath.startsWith("conversation.presentation.") && r.entry?.field === expectedPath.split(".").pop())
+      );
+    });
+    if (!hit) {
+      errors.push(`Gate 9: Top-3 recall miss for "${query}" (expected ${expectedPath}; got ${top3.map(r => r.entry?.dottedKey || r.entry?.field).join(", ")})`);
+    }
+  }
+}
+
 const summary = {
   cold_registry_count: coldCount,
   warm_registry_count: warmCount,
@@ -1578,6 +1713,10 @@ const summary = {
   gate8_laya_switches_checked: gate8LayaSwitchesChecked,
   gate8_laya_advanced_checked: gate8LayaAdvancedChecked,
   gate8_laya_jumps_checked: gate8LayaJumpsChecked,
+  gate9_exp_fields_checked: gate9FieldsChecked,
+  gate9_exp_related_checked: gate9RelatedChecked,
+  gate9_alias_mismatches: gate9AliasMismatches,
+  gate9_unregistered_tiers: gate9UnregisteredTiers,
   errors,
 };
 process.stdout.write(JSON.stringify(summary, null, 2) + "\n");

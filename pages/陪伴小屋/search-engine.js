@@ -761,11 +761,13 @@
       const titleFuzzy = fuzzyWindowMatch(term, entry.title);
       if (titleFuzzy) {
         typoScore = titleFuzzy === 3 ? 82 : titleFuzzy === 2 ? 76 : 68;
-      } else {
+      }
+      if (typoScore < 79) {
         for (const al of entry.aliases) {
           const aliasFuzzy = fuzzyWindowMatch(term, al.norm);
           if (aliasFuzzy) {
-            const sc = aliasFuzzy === 3 ? 76 : aliasFuzzy === 2 ? 72 : 62;
+            const sc = aliasFuzzy >= 2 && al.norm.length === term.length ? 79
+              : aliasFuzzy === 3 ? 76 : aliasFuzzy === 2 ? 72 : 62;
             if (sc > typoScore) { typoScore = sc; typoReason = `容错：${al.raw}`; }
           }
         }
@@ -2007,6 +2009,28 @@
         help: "启用 Laya 时在单次推理内并行输出语气、媒体、记忆与贴纸偏好，减少固定关键词误判。",
         aliases: ["单次意图汇总", "意图路由", "TurnIntentBundle", "turn_intent_bundle_enabled", "laya", "jev", "决策模型"],
         location: { next: "manage", tab: "models", modelsTab: "laya", root: "#modelWorkspace", selector: '[data-laya-field="turn_intent_bundle_enabled"]' },
+      },
+      {
+        group: "models.tab",
+        groupTitle: "模型与连接",
+        section: "laya",
+        sectionTitle: "Laya 决策模型",
+        field: "laya_lane_isolation_enabled", path: "laya.lane_isolation_enabled",
+        label: "Laya 前后台车道硬隔离",
+        help: "将实时聊天决策与后台任务隔离到不同并发车道，避免后台批处理阻塞前台响应。",
+        aliases: ["前后台车道硬隔离", "车道隔离", "Laya 车道隔离", "前台防阻塞", "lane_isolation_enabled", "laya.lane_isolation_enabled", "laya", "jev", "决策模型"],
+        location: { next: "manage", tab: "models", modelsTab: "laya", root: "#modelWorkspace", selector: '[data-laya-field="lane_isolation_enabled"]' },
+      },
+      {
+        group: "models.tab",
+        groupTitle: "模型与连接",
+        section: "laya",
+        sectionTitle: "Laya 决策模型",
+        field: "laya_foreground_max_concurrency", path: "laya.foreground_max_concurrency",
+        label: "Laya 前台并行决策槽位上限",
+        help: "前台实时聊天车道允许同时发起的 Laya 决策并发上限（1–32，默认 8）。",
+        aliases: ["前台并发上限", "前台并行决策槽位", "Laya 前台并发", "并发槽位", "foreground_max_concurrency", "laya.foreground_max_concurrency", "laya", "jev", "决策模型"],
+        location: { next: "manage", tab: "models", modelsTab: "laya", root: "#modelWorkspace", selector: '[data-laya-field="foreground_max_concurrency"]' },
       },
       {
         group: "models.tab",

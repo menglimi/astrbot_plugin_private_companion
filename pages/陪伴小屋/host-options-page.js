@@ -126,6 +126,17 @@ window.CompanionHostOptionsPage = (() => {
     ["llm", "轻量 LLM 辅助"],
     ["rules_only", "仅概率规则"],
   ];
+  const SUPER_POKE_TRIGGER_MODE_OPTIONS = [
+    ["laya_semantic", "Laya 语义识别（推荐）"],
+    ["hybrid", "语义 + 概率混合"],
+    ["probability", "仅固定概率"],
+  ];
+  const activePokeFields = [
+    ["tool_max_times", "主动单次最大连戳", 1, 5, "下"],
+    ["tool_rate_limit_per_min", "主动每分钟限频", 0, 60, "次/分"],
+    ["poke_pacing_min_ms", "连戳最小节拍", 100, 2000, "毫秒"],
+    ["poke_pacing_max_ms", "连戳最大节拍", 100, 3000, "毫秒"],
+  ];
 
   function renderSelectOptions(options, current) {
     return options.map(([val, label]) =>
@@ -133,6 +144,66 @@ window.CompanionHostOptionsPage = (() => {
     ).join("");
   }
 
+  const eggFields = [
+    ["super_poke_probability", "彩蛋触发概率", 0, 100, "%"],
+    ["super_poke_times", "彩蛋回戳总次数", 2, 5, "下"],
+    ["super_poke_cooldown_seconds", "同一人彩蛋间隔", 0, 86400, "秒"],
+  ];
+
+  function renderEggControls(values) {
+    const fields = eggFields.filter(([key]) => Number.isFinite(values[key]));
+    if (!fields.length) return "";
+    return `<section class="host-options-subblock" role="group" aria-label="收到戳一戳 · 五连戳彩蛋参数">
+      <div class="host-options-subhead"><strong>收到戳一戳 · 彩蛋参数</strong><small>控制彩蛋触发概率、回戳次数与单人冷却间隔</small></div>
+      <div class="host-options-metrics-grid">${fields.map(([key, label, low, high, unit]) => {
+        const decimal = unit === "%";
+        const shown = decimal ? Number((values[key] * 100).toFixed(8)) : values[key];
+        return `<label class="host-options-metric-field">
+          <strong>${label}</strong>
+          <span class="host-options-unit-input">
+            <input class="host-options-number" type="number" name="${key}" min="${low}" max="${high}"
+              inputmode="${decimal ? "decimal" : "numeric"}" step="${decimal ? "any" : "1"}" value="${shown}"
+              data-wb-field="${key}" data-search-key="poke.${key}">
+            <span class="host-options-unit">${unit}</span>
+          </span>
+        </label>`;
+      }).join("")}</div>
+    </section>`;
+  }
+
+  function renderActivePokeControls(values) {
+    const fields = activePokeFields.filter(([key]) => Number.isFinite(values[key]));
+    if (!fields.length) return "";
+    return `<section class="host-options-subblock" role="group" aria-label="主动戳对方 · 连戳与手指节拍参数">
+      <div class="host-options-subhead"><strong>主动戳对方 · 连戳与节拍</strong><small>控制单次连戳上限、限频与连戳最小 / 最大节奏间隔</small></div>
+      <div class="host-options-metrics-grid is-two-col">${fields.map(([key, label, low, high, unit]) => `<label class="host-options-metric-field">
+          <strong>${label}</strong>
+          <span class="host-options-unit-input">
+            <input class="host-options-number" type="number" name="${key}" min="${low}" max="${high}"
+              inputmode="numeric" step="1" value="${values[key]}"
+              data-wb-field="${key}" data-search-key="poke.${key}">
+            <span class="host-options-unit">${unit}</span>
+          </span>
+        </label>`).join("")}</div>
+    </section>`;
+  }
+
+  function pokeHint(value) {
+    const seconds = Number(value.super_poke_cooldown_seconds ?? 300);
+    const interval = seconds % 60 ? seconds + " 秒" : seconds / 60 + " 分钟";
+    const chance = Number(((value.super_poke_probability ?? 0.01) * 100).toFixed(8));
+    const count = Number(value.super_poke_times ?? 5);
+    if (seconds < 0 || seconds > 86400 || !Number.isInteger(seconds)
+        || count < 2 || count > 5 || !Number.isInteger(count) || chance < 0 || chance > 100)
+      return "请检查彩蛋的概率、次数和间隔。";
+    const when = value.super_poke_back_only_enabled ? "决定回戳时" : "同时回复文字和回戳时";
+    if (!value.enabled) return "先开启戳一戳回应。关闭期间保留彩蛋设置。";
+    if (!value.trigger_probability || !value.back_probability || !chance)
+      return "回复、回戳或彩蛋概率为 0 时，彩蛋不会触发。";
+    if (value.back_times >= count) return "常规回戳次数已达到彩蛋次数，保持原次数。";
+    return when + "有 " + chance + "% 的机会共戳 " + count + " 下。同一会话间隔 1 分钟。"
+      + (seconds > 60 ? "同一个人间隔 " + interval + "。" : "");
+  }
   function renderPoke() {
     const value = state.poke;
     if (state.loading && !value) return '<p class="host-options-empty" role="status">正在读取戳一戳回应设置…</p>';
@@ -174,6 +245,19 @@ window.CompanionHostOptionsPage = (() => {
           <small>同时命中文字回复与回戳时有小概率触发。群聊和同一发起人各有触发间隔。</small></div>
           <label class="host-options-switch"><input type="checkbox" role="switch" name="super_poke_enabled" data-wb-field="super_poke_enabled" data-search-key="poke.super_poke_enabled" aria-label="五连戳彩蛋" ${value.super_poke_enabled ? "checked" : ""}>
             <span>${value.super_poke_enabled ? "已开启" : "已关闭"}</span></label></div>
+        ${typeof value.super_poke_back_only_enabled === "boolean" ? `
+        <div class="host-options-row"><div class="host-options-copy"><strong>只回戳也能触发彩蛋</strong>
+          <small>开启五连戳后生效。原本只回戳时，抽中也不加文字。</small></div>
+          <label class="host-options-switch"><input type="checkbox" role="switch" name="super_poke_back_only_enabled"
+            data-wb-field="super_poke_back_only_enabled" data-search-key="poke.super_poke_back_only_enabled"
+            aria-label="只回戳也能触发彩蛋" ${value.super_poke_back_only_enabled ? "checked" : ""}>
+            <span>${value.super_poke_back_only_enabled ? "已开启" : "已关闭"}</span></label></div>` : ""}
+        ${typeof value.super_poke_trigger_mode === "string" ? `
+        <div class="host-options-row"><div class="host-options-copy"><strong>五连戳彩蛋触发方式</strong>
+          <small>Laya 语义识别会在撒娇或调皮气氛下自然触发五连戳；混合模式同时保留小概率彩蛋；仅固定概率完全按上方百分比抽取。</small></div>
+          <select class="host-options-select" name="super_poke_trigger_mode" data-wb-field="super_poke_trigger_mode" data-search-key="poke.super_poke_trigger_mode">${renderSelectOptions(SUPER_POKE_TRIGGER_MODE_OPTIONS, SUPER_POKE_TRIGGER_MODE_OPTIONS.some(([v]) => v === value.super_poke_trigger_mode) ? value.super_poke_trigger_mode : "laya_semantic")}</select></div>` : ""}
+        ${renderEggControls(value)}
+        ${renderActivePokeControls(value)}
         <div class="host-options-row"><div class="host-options-copy"><strong>模型即兴回复</strong>
           <small>开启后由戳一戳专用模型生成短回复，生成失败时使用预设短句。</small></div>
           <label class="host-options-switch"><input type="checkbox" role="switch" name="model_reply_enabled" data-wb-field="model_reply_enabled" ${value.model_reply_enabled ? "checked" : ""}>
@@ -502,6 +586,27 @@ window.CompanionHostOptionsPage = (() => {
             throw new Error("请选择有效的戳一戳智能决策引擎。");
           changes.poke_decision_engine = decisionEngine;
         }
+        const triggerModeControl = formElement(form, "super_poke_trigger_mode");
+        if (triggerModeControl) {
+          const triggerMode = String(triggerModeControl.value || "").trim();
+          if (!SUPER_POKE_TRIGGER_MODE_OPTIONS.some(([val]) => val === triggerMode))
+            throw new Error("请选择有效的五连戳彩蛋触发方式。");
+          changes.super_poke_trigger_mode = triggerMode;
+        }
+        for (const [key, label, low, high, unit] of activePokeFields) {
+          const field = formElement(form, key);
+          if (!field) continue;
+          const value = Number(field.value);
+          if (!String(field.value ?? "").trim() || !Number.isInteger(value) || value < low || value > high) {
+            field.focus?.();
+            throw new Error(`${label}请填写 ${low} 到 ${high} ${unit}之间的整数。`);
+          }
+          changes[key] = value;
+        }
+        if (Number.isInteger(changes.poke_pacing_min_ms) && Number.isInteger(changes.poke_pacing_max_ms)
+            && changes.poke_pacing_min_ms > changes.poke_pacing_max_ms) {
+          throw new Error("连戳最小节拍不能大于最大节拍。");
+        }
       } else if (group === "qq_pre_reply_reaction") {
         const emojiRaw = String(formElement(form, "emoji_id")?.value ?? "");
         const emojiId = Number(emojiRaw);
@@ -672,6 +777,10 @@ window.CompanionHostOptionsPage = (() => {
       ["back_probability", "回戳概率", "收到戳一戳", ["戳一戳", "纯回戳", "反戳"]],
       ["back_times", "连续回戳次数", "收到戳一戳", ["连戳", "回戳次数"]],
       ["super_poke_enabled", "五连戳彩蛋", "收到戳一戳", ["五连戳", "五连戳彩蛋", "彩蛋", "超级戳一戳", "连戳彩蛋", "super_poke_enabled", "poke.super_poke_enabled"]],
+      ["super_poke_trigger_mode", "五连戳彩蛋触发方式", "收到戳一戳", ["五连戳语义触发", "彩蛋触发方式", "Laya语义五连戳", "laya_semantic", "super_poke_trigger_mode", "poke.super_poke_trigger_mode"]],
+      ...eggFields.map(([key, label]) => [key, label, "收到戳一戳", ["五连戳", "连戳彩蛋", "poke." + key]]),
+      ...activePokeFields.map(([key, label]) => [key, label, "收到戳一戳", ["主动连戳", "主动戳一戳", "连戳节拍", key, "poke." + key]]),
+      ["super_poke_back_only_enabled", "只回戳也能触发彩蛋", "收到戳一戳", ["五连戳", "只回戳", "纯回戳", "连戳彩蛋"]],
       ["model_reply_enabled", "模型即兴回复", "收到戳一戳", ["模型", "即兴回复"]],
       ["model_reply_probability", "模型回复概率", "收到戳一戳", ["模型", "即兴回复"]],
       ["context_reply_enabled", "拍一拍上下文接话", "收到戳一戳", ["拍一拍", "戳一戳", "群聊接话", "上下文"]],

@@ -1176,6 +1176,81 @@
         "minimum": 0,
         "maximum": 30
       },
+      "super_poke_enabled": {
+        "description": "五连戳彩蛋",
+        "type": "bool",
+        "default": false
+      },
+      "super_poke_back_only_enabled": {
+        "description": "只回戳时也允许触发彩蛋",
+        "hint": "只增加回戳次数，保持原来的文字回复决定。回复或回戳概率为零时不触发彩蛋。",
+        "type": "bool",
+        "default": false
+      },
+      "super_poke_probability": {
+        "description": "符合条件时的彩蛋概率",
+        "type": "float",
+        "default": 0.01,
+        "minimum": 0.0,
+        "maximum": 1.0
+      },
+      "super_poke_times": {
+        "description": "触发彩蛋时回戳的总次数",
+        "type": "int",
+        "default": 5,
+        "minimum": 2,
+        "maximum": 5
+      },
+      "super_poke_cooldown_seconds": {
+        "description": "同一会话中同一人的彩蛋间隔（秒）",
+        "type": "int",
+        "default": 300,
+        "minimum": 0,
+        "maximum": 86400
+      },
+      "super_poke_trigger_mode": {
+        "description": "五连戳彩蛋触发方式",
+        "hint": "laya_semantic（默认推荐）：由 Laya 语义识别撒娇/调皮气氛自然触发；hybrid：语义与小概率混合触发；probability：仅按上方固定概率随机触发。",
+        "type": "string",
+        "options": [
+          "laya_semantic",
+          "hybrid",
+          "probability"
+        ],
+        "default": "laya_semantic"
+      },
+      "tool_max_times": {
+        "description": "主动戳一戳工具单次最大连戳次数",
+        "hint": "限制模型主动调用戳一戳工具时单次允许的连戳上限（1–5 下，默认 5 下）。",
+        "type": "int",
+        "default": 5,
+        "minimum": 1,
+        "maximum": 5
+      },
+      "tool_rate_limit_per_min": {
+        "description": "主动戳一戳每分钟限频上限",
+        "hint": "同会话每分钟允许主动戳一戳的最高次数（0–60，默认 12；0 表示关闭插件侧限频）。",
+        "type": "int",
+        "default": 12,
+        "minimum": 0,
+        "maximum": 60
+      },
+      "poke_pacing_min_ms": {
+        "description": "连戳最小手指节拍间隔（毫秒）",
+        "hint": "连戳多下时每下之间的最短随机点击间隔（100–2000 毫秒，默认 350）。",
+        "type": "int",
+        "default": 350,
+        "minimum": 100,
+        "maximum": 2000
+      },
+      "poke_pacing_max_ms": {
+        "description": "连戳最大手指节拍间隔（毫秒）",
+        "hint": "连戳多下时每下之间的最长随机点击间隔（100–3000 毫秒，默认 700，须不小于最小间隔）。",
+        "type": "int",
+        "default": 700,
+        "minimum": 100,
+        "maximum": 3000
+      },
       "poke_response_mode": {
         "description": "戳一戳响应模式",
         "hint": "控制文字回复与回戳的组合方式：independent（独立判定回复与回戳，支持纯回戳不发文字）、weighted_pool（权重随机池）、after_reply_legacy（仅回复后再回戳）。",

@@ -5,12 +5,14 @@ dialog.cottage-animation {
 }
 dialog.cottage-animation::backdrop {background:#142e2b66}
 .cottage-animation iframe {border:0;width:100%;height:100%;display:block}
-.stage-overlay.home-only [data-room-animation][aria-pressed="true"] {color:var(--accent,#21705c)}
-.stage-role-card-heading:has(~ .stage-overlay [data-room-animation]) {max-width:calc(100% - 222px)}
+.stage-overlay.home-only [data-room-animation][aria-pressed="true"] {color:var(--t-accent-ink)}
 @media(max-width:600px){
-  .stage-role-card-heading:has(~ .stage-overlay [data-room-animation]) {max-width:calc(100% - 176px)}
-  .stage-overlay.home-only .stage-overlay-button {padding:0 7px;gap:3px}
-  .stage-overlay.home-only [data-voxel-reset] {font-size:0;gap:0}
+  .stage-topbar {gap:var(--sp-1)}
+  .stage-topbar > .stage-role {padding:0 var(--sp-2);min-height:36px}
+  .stage-topbar .stage-role-title {font-size:var(--fs-tiny);gap:var(--sp-1)}
+  .stage-overlay.home-only .stage-overlay-button {min-height:36px;height:36px;padding:0 var(--sp-2);gap:var(--sp-1)}
+  .stage-overlay.home-only [data-voxel-reset] {width:36px;min-width:36px;height:36px;min-height:36px;padding:0;justify-content:center;font-size:0;gap:0}
+  .stage-overlay.home-only [data-voxel-reset]::after {inset:-4px}
 }
 
 dialog.cottage-role-picker{overflow:auto;overscroll-behavior:contain;color:var(--t-text,#263a36);background:var(--t-canvas,#f6f8f4)}
