@@ -3457,3 +3457,13 @@ test('system prompt preview supports live last-3-turns inspector and 12-module b
   assert.match(h.root.innerHTML, /超出安全上限，已收敛/);
   h.page.unmount();
 });
+
+test('system prompts page enforces tri-state disabled badge, desktop sticky catalog, and <=640px single-column wrapping', () => {
+  const maintCss = fs.readFileSync(path.join(__dirname, '..', 'pages', '陪伴小屋', 'maintenance-page.css'), 'utf8');
+  assert.match(maintCss, /\.maint-prompt-catalog\s*\{[^}]*position:\s*sticky[^}]*max-height:\s*calc\(100dvh[^}]*overflow-y:\s*auto/s);
+  assert.match(maintCss, /@media \(max-width: 640px\)[\s\S]*?\.maint-prompt-group-items\s*\{[^}]*display:\s*grid[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)[^}]*overflow-x:\s*visible/s);
+  assert.match(maintCss, /@media \(max-width: 640px\)[\s\S]*?\.maint-prompt-group-items\s*>\s*\.maint-prompt-task\s*\{[^}]*width:\s*100%[^}]*min-width:\s*0/s);
+  assert.match(maintCss, /@media \(max-width: 640px\)[\s\S]*?\.maint-prompt-task-copy\s+strong\s*\{[^}]*overflow-wrap:\s*anywhere/s);
+  assert.match(maintCss, /@media \(max-width: 640px\)[\s\S]*?\.maint-prompt-field\s*>\s*span\s*\{[^}]*flex-wrap:\s*wrap/s);
+  assert.match(maintCss, /\.maint-prompt-badge\[data-state="disabled"\]/);
+});

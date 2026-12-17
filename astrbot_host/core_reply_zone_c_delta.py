@@ -330,6 +330,7 @@ class ZoneCStateFingerprintTracker:
         now: datetime | None = None,
         persisted_in_history: bool = False,
         pinned_zone_b_titles: frozenset[str] = frozenset(),
+        pinned_zone_b_fingerprints: Mapping[str, str] | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         """Slim details only when a prior Zone C frame is actually persisted in history."""
         if not window_key or not isinstance(details, dict) or not details:
@@ -338,7 +339,11 @@ class ZoneCStateFingerprintTracker:
         current_now = now if isinstance(now, datetime) else datetime.now(timezone.utc)
         original_chars = len(canonical_json(details))
         if pinned_zone_b_titles:
-            details = strip_pinned_zone_b_sections(details, pinned_titles=pinned_zone_b_titles)
+            details = strip_pinned_zone_b_sections(
+                details,
+                pinned_titles=pinned_zone_b_titles,
+                pinned_fingerprints=pinned_zone_b_fingerprints,
+            )
         if not persisted_in_history:
             slimmed_chars = len(canonical_json(details))
             saved_chars = max(0, original_chars - slimmed_chars)
@@ -587,21 +592,58 @@ def history_contains_zone_c_frame(contexts: Any) -> bool:
     return False
 
 
+def compute_zone_b_section_fingerprints(
+    sections: Any,
+    *,
+    titles: frozenset[str] = ZONE_B_PINNABLE_TITLES,
+) -> dict[str, str]:
+    """Compute instruction-independent canonical fingerprints for Zone B pinnable sections."""
+    fps: dict[str, str] = {}
+    if not isinstance(sections, (list, tuple)):
+        return fps
+    for sec in sections:
+        if not isinstance(sec, Mapping):
+            continue
+        title = sec.get("title")
+        if isinstance(title, str) and title in titles:
+            contents = _extract_material_contents(sec)
+            if contents:
+                fps[title] = canonical_fingerprint(contents)
+    return fps
+
+
 def strip_pinned_zone_b_sections(
     details: Mapping[str, Any],
     *,
     pinned_titles: frozenset[str] = ZONE_B_PINNABLE_TITLES,
+    pinned_fingerprints: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Omit slow background sections from Zone C once they are pinned in Zone B ``system_prompt``."""
+    """Omit slow background sections from Zone C once they are pinned in Zone B ``system_prompt``.
+
+    When *pinned_fingerprints* is supplied, only sections whose canonical material
+    fingerprint still matches the Turn-1 pinned snapshot are stripped; any mid-day
+    update stays in Zone C as a live delta without mutating ``system_prompt``.
+    """
     if not isinstance(details, Mapping) or not pinned_titles:
         return dict(details) if isinstance(details, Mapping) else details  # type: ignore[return-value]
     out = dict(details)
     bg = out.get("companion_background")
     if isinstance(bg, Mapping) and isinstance(bg.get("sections"), list):
-        kept = [
-            sec for sec in bg["sections"]
-            if not (isinstance(sec, Mapping) and sec.get("title") in pinned_titles)
-        ]
+        kept = []
+        for sec in bg["sections"]:
+            if isinstance(sec, Mapping) and sec.get("title") in pinned_titles:
+                title = str(sec["title"])
+                if isinstance(pinned_fingerprints, Mapping):
+                    pinned_fp = pinned_fingerprints.get(title)
+                    if not pinned_fp:
+                        kept.append(sec)
+                        continue
+                    live_contents = _extract_material_contents(sec)
+                    if live_contents and canonical_fingerprint(live_contents) != pinned_fp:
+                        kept.append(sec)
+                        continue
+                continue
+            kept.append(sec)
         if len(kept) != len(bg["sections"]):
             new_bg = dict(bg)
             if kept:
@@ -614,11 +656,15 @@ def strip_pinned_zone_b_sections(
                 out.pop("companion_background", None)
     conv = out.get("conversation")
     if isinstance(conv, Mapping) and "today_outfit" in conv and "角色生活" in pinned_titles:
-        new_conv = {k: v for k, v in conv.items() if k != "today_outfit"}
-        if new_conv:
-            out["conversation"] = new_conv
-        else:
-            out.pop("conversation", None)
+        strip_outfit = True
+        if isinstance(pinned_fingerprints, Mapping) and "__today_outfit__" in pinned_fingerprints:
+            strip_outfit = canonical_fingerprint(conv.get("today_outfit")) == pinned_fingerprints["__today_outfit__"]
+        if strip_outfit:
+            new_conv = {k: v for k, v in conv.items() if k != "today_outfit"}
+            if new_conv:
+                out["conversation"] = new_conv
+            else:
+                out.pop("conversation", None)
     return out
 
 
@@ -946,6 +992,11 @@ def render_companion_scene(
                 if g_title == "群聊参与参考" and content.get("behavior"):
                     behavior = canonical_json(content["behavior"]).replace("<", r"\u003c")
                     lines.append("[群聊互动习惯] behavior=" + behavior)
+                mention_obj = content.get("mention") if g_title == "群聊参与参考" else None
+                if isinstance(mention_obj, Mapping) and mention_obj.get("mentioned") is True:
+                    m_tag = "纯 @ 你（无正文）" if mention_obj.get("bare_mention") is True else "@ 你并附正文"
+                    if m_tag not in group_bits:
+                        group_bits.insert(0, m_tag)
                 spk = content.get("speaker_id")
                 if spk:
                     group_bits.append(f"发言者 id={spk}")
@@ -1067,6 +1118,7 @@ def apply_zone_c_state_delta(
     now: datetime | None = None,
     persisted_in_history: bool | None = None,
     pinned_zone_b_titles: frozenset[str] = frozenset(),
+    pinned_zone_b_fingerprints: Mapping[str, str] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Hook-friendly wrapper that slims *details* without ghost hashes on ephemeral turns."""
     if application is None or not isinstance(prepared, Mapping) or not isinstance(details, dict):
@@ -1102,6 +1154,7 @@ def apply_zone_c_state_delta(
         now=now,
         persisted_in_history=effective_persisted,
         pinned_zone_b_titles=pinned_zone_b_titles,
+        pinned_zone_b_fingerprints=pinned_zone_b_fingerprints,
     )
 
 

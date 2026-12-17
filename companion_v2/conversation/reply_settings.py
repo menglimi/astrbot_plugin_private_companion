@@ -169,6 +169,8 @@ GROUP_SAFETY_DEFAULTS = {"enable_group_injection_guard": True,
 # in their own sections; this is the one place that says whether that source may
 # cancel a reply at all.
 SILENCE_DEFAULTS = {"recall_silence_enabled": True}
+PROMPT_DIET_DEFAULTS = {"prompt_minimal_persona_mode": True}
+THINKING_MONOLOGUE_DEFAULTS = {"first_person_thinking_monologue_enabled": True}
 
 # What one reply may carry beyond its text and originals. The component order
 # replaces the old four-value position switches only when it is non-empty, so an
@@ -209,7 +211,7 @@ ROLE_SHARED_FIELDS = (frozenset(asdict(SegmentationPolicy())) | SPACING_FIELDS
     | frozenset(PRIVATE_CLOSING_DEFAULTS)
     | frozenset(PRIVATE_DEBOUNCE_DEFAULTS) | frozenset(PRIVATE_REPLY_DECISION_DEFAULTS)
     | (frozenset(GROUP_WAKEUP_DEFAULTS) - GROUP_WAKEUP_GROUP_FIELDS)
-    | frozenset(GROUP_SAFETY_DEFAULTS) | frozenset(SILENCE_DEFAULTS) | frozenset(OUTBOUND_DEFAULTS) | frozenset(TEXT_DEFAULTS)
+    | frozenset(GROUP_SAFETY_DEFAULTS) | frozenset(SILENCE_DEFAULTS) | frozenset(PROMPT_DIET_DEFAULTS) | frozenset(THINKING_MONOLOGUE_DEFAULTS) | frozenset(OUTBOUND_DEFAULTS) | frozenset(TEXT_DEFAULTS)
     | frozenset(FORWARD_DEFAULTS) | frozenset(CONTEXT_IMAGE_DEFAULTS)
     | frozenset(IMAGE_NARRATION_DEFAULTS) | frozenset(UNDERSTANDING_DEFAULTS)
     | frozenset(DIAGNOSTIC_DEFAULTS) | frozenset(T2I_DEFAULTS)
@@ -337,6 +339,20 @@ def silence_settings(values):
     settings = {key: values.get(key, default) for key, default in SILENCE_DEFAULTS.items()}
     if any(type(value) is not bool for value in settings.values()):
         raise ConfigurationError("reply_configuration_invalid", "silence switches must be boolean")
+    return settings
+
+
+def prompt_diet_settings(values):
+    settings = {key: values.get(key, default) for key, default in PROMPT_DIET_DEFAULTS.items()}
+    if any(type(value) is not bool for value in settings.values()):
+        raise ConfigurationError("reply_configuration_invalid", "prompt diet switches must be boolean")
+    return settings
+
+
+def thinking_monologue_settings(values):
+    settings = {key: values.get(key, default) for key, default in THINKING_MONOLOGUE_DEFAULTS.items()}
+    if any(type(value) is not bool for value in settings.values()):
+        raise ConfigurationError("reply_configuration_invalid", "thinking monologue switches must be boolean")
     return settings
 
 
@@ -546,6 +562,8 @@ def validate(values):
     wakeup = set(GROUP_WAKEUP_DEFAULTS)
     safety = set(GROUP_SAFETY_DEFAULTS)
     silence = set(SILENCE_DEFAULTS)
+    prompt_diet = set(PROMPT_DIET_DEFAULTS)
+    thinking_monologue = set(THINKING_MONOLOGUE_DEFAULTS)
     outbound = set(OUTBOUND_DEFAULTS)
     forward = set(FORWARD_DEFAULTS)
     presentation = set(TEXT_DEFAULTS)
@@ -566,7 +584,7 @@ def validate(values):
     wakeup_fields = (optional & wakeup) - {GROUP_WAKEUP_REVIEW_FIELD}
     if (not legacy_required <= provided
             or optional - voice - air - continuation - group_debounce - private_closing - private_debounce - private_reply_decision
-            - wakeup - safety - silence - presentation - outbound - forward - captions - image_narration
+            - wakeup - safety - silence - prompt_diet - thinking_monologue - presentation - outbound - forward - captions - image_narration
             - understanding - spacing - diagnostics - t2i - private_interrupt - multimodal_gate - tool - group_rhythm - passive_cadence
             or (optional & voice and not (voice - optional_voice_fields) <= optional)
             or any(optional & block and not block <= optional for block in
@@ -621,6 +639,8 @@ def validate(values):
         group_rhythm_settings(values)
         group_safety_settings(values)
         silence_settings(values)
+        prompt_diet_settings(values)
+        thinking_monologue_settings(values)
         passive_cadence_settings(values)
         outbound_settings(values)
         forward_values = {**FORWARD_DEFAULTS, **{name: values[name] for name in forward if name in values}}
@@ -686,6 +706,8 @@ def configuration_fields(segmentation, streaming, gap, voice=None):
     defaults.update(GROUP_RHYTHM_DEFAULTS)
     defaults.update(PRIVATE_TOOL_DEFAULTS)
     defaults.update(PASSIVE_CADENCE_DEFAULTS)
+    defaults.update(PROMPT_DIET_DEFAULTS)
+    defaults.update(THINKING_MONOLOGUE_DEFAULTS)
     validate(defaults)
     limits = {"threshold": (1, 65536), "min_segment_chars": (1, 65536), "max_segments": (1, 64),
               "part_gap_ms": (0, 60000), "voice_cooldown_seconds": (0, 86400),

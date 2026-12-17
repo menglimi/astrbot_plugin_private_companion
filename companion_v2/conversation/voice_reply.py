@@ -14,7 +14,16 @@ from companion_v2.conversation.text_processing import markdown_code_runs, mask_m
 from companion_v2.decision.turn_intent_bundle import coerce_turn_intent_bundle
 from companion_v2.execution.models import digest, stamp
 from companion_v2.foundation.refs import ScopeKind
-from companion_v2.system_prompts.catalog import VOICE_RULES, VOICE_RULES_FOREIGN_TRANSLATION
+from companion_v2.system_prompts.catalog import (
+    DRAMA_DIRECTION,
+    S3_PRO_DIRECTION,
+    SLIM_DRAMA_DIRECTION,
+    SLIM_S3_PRO_DIRECTION,
+    SLIM_VOICE_RULES,
+    SLIM_VOICE_RULES_FOREIGN_TRANSLATION,
+    VOICE_RULES,
+    VOICE_RULES_FOREIGN_TRANSLATION,
+)
 from .voice_markup import (
     BREEZE_BODY_CUES, DEFAULT_VOICE_DELIVERY_CUE, VOICE_LANGUAGES, VOICE_PROTOCOL_GT,
     VOICE_PROTOCOL_LT, VOICE_TAG_NAME_PATTERN, VoiceDeliveryCue,
@@ -492,11 +501,89 @@ class VoiceReplyPolicy:
     def instruction(self):
         return self.instruction_with_rules("")
 
-    def instruction_with_rules(self, rules=""):
+    def _minimal_instruction(self):
         if not self.uses_model_tags:
             return ""
-        if isinstance(rules, str) and rules.strip():
-            prompt = rules.strip()
+        if self.conversion_scope == "partial":
+            prompt = "把适合口述的短句写进 <pc_tts>（无需覆盖整条）："
+        elif self.trigger_mode == "request":
+            prompt = "用户请求语音时把完整口语按段写进 <pc_tts>："
+        elif self.trigger_mode == "always":
+            prompt = "把完整口语按段写进 <pc_tts>："
+        else:
+            prompt = "按语境把适合口述的内容写进 <pc_tts>（无合适内容直接写普通正文）："
+
+        if self.language != "zh":
+            label = "日语" if self.language == "ja" else "英语"
+            example = (
+                "<pc_tts>おやすみ。ゆっくり休んでね。</pc_tts>晚安，好好休息呀。"
+                if self.language == "ja"
+                else "<pc_tts>Good night. Rest well.</pc_tts>晚安，好好休息呀。"
+            )
+            anti_example = (
+                "晚安，好好休息呀。<pc_tts>おやすみ。ゆっくり休んでね。</pc_tts>晚安，好好休息呀。"
+                if self.language == "ja"
+                else "晚安，好好休息呀。<pc_tts>Good night. Rest well.</pc_tts>晚安，好好休息呀。"
+            )
+            if self.foreign_text_mode == "translation":
+                extra_guard = "，不在译文后另加无朗读口语" if self.conversion_scope == "full" and self.trigger_mode in {"always", "request"} else ""
+                prompt += (
+                    SLIM_VOICE_RULES_FOREIGN_TRANSLATION.replace("目标外语", f"自然{label}")
+                    + f"正例：{example} 反例（禁止）：{anti_example}"
+                    + (f"（各段均完整对应{extra_guard}。）" if extra_guard else "")
+                )
+            elif self.foreign_text_mode == "bilingual":
+                prompt += (
+                    f"每段用 <pc_tts>自然{label}</pc_tts>紧接完整自然中文译文（可见文字同时保留外语与译文，不加括号或「翻译：」，"
+                    f"禁止标签前先写重复中文；正例：{example} 反例（禁止）：{anti_example}）。"
+                )
+            else:
+                prompt += f"标签内用自然{label}表达，标签外不复述同一句、不必翻译。" + SLIM_VOICE_RULES
+        else:
+            prompt += SLIM_VOICE_RULES
+
+        if self.delivery_mode == "voice_only" and self.conversion_scope == "full":
+            prompt += "仅语音模式把全部口语写进标签。"
+        prompt += (
+            f"标签内只放实际朗读原文（每段≤{self.max_speech_chars}字，长句按语意拆成多个 <pc_tts>），"
+            "分段标记、代码、链接、表格与图片说明留标签外；本轮明确只要文字时不用标签。"
+        )
+        default_label = {"zh": "中文", "ja": "日语", "en": "英语"}[self.language]
+        prompt += (
+            f"默认朗读{default_label}（点歌、聊外语或问刚才语种均维持{default_label}）；"
+            "仅对方本轮明确要求换语种开口时才切换并标 lang=\"zh\"/\"en\"/\"ja\"（要求说中文时标签内直写中文、不附译文）；"
+            "纯汉字日语短句（如“大丈夫”“無理”）必标 lang=\"ja\"。"
+            "明确要唱歌时在 <pc_tts> 内写实际歌词（至少副歌几句），不会唱直说，禁假称已唱。"
+        )
+        if self.trigger_mode in {"always", "adaptive"} and self.uses_model_tags:
+            prompt += (
+                "长篇故事、多步教程或大段科普且未求全文朗读/ASMR时，主体直写可读正文，<pc_tts> 仅挑首尾一两句感言来念（译文模式仅该句配译文）；"
+                "明确想听语音、朗读、唱歌或长 ASMR 时则逐段完整细腻写进 <pc_tts> 不缩写。"
+            )
+        if self.asmr_enabled:
+            lead = "对方要求耳语或 ASMR 时" if self.asmr_mode == "manual" else "氛围进入深夜轻哄或贴耳低语时"
+            prompt += (
+                f'{lead}，可在 <pc_tts> 标 mode="asmr"'
+                ' 及可选 ear="center|left|right|pan_lr|pan_rl"、closeness="close|whisper"、pace="slow"，'
+                "放轻放慢带气声，属性不入可见文字。"
+            )
+        if self.extra_prompt.strip():
+            prompt += "\n" + self.extra_prompt.strip()
+        return prompt
+
+    def instruction_with_rules(self, rules="", *, minimal=None):
+        if not self.uses_model_tags:
+            return ""
+        custom_rules = rules.strip() if isinstance(rules, str) else ""
+        if not custom_rules:
+            inherited_override = getattr(self, "_voice_rules_override", "")
+            if isinstance(inherited_override, str) and inherited_override.strip():
+                custom_rules = inherited_override.strip()
+        use_minimal = is_minimal_persona_mode(self) if minimal is None else bool(minimal)
+        if use_minimal and not custom_rules:
+            return self._minimal_instruction()
+        if custom_rules:
+            prompt = custom_rules
         elif self.language != "zh" and self.foreign_text_mode in {"translation", "bilingual"}:
             prompt = VOICE_RULES_FOREIGN_TRANSLATION
         else:
@@ -552,10 +639,11 @@ class VoiceReplyPolicy:
         prompt += ("用户本轮明确要求唱歌时，把实际要唱的内容（歌词，至少副歌几句）写进语音标签本身，"
                    "不要只在正文里声称已经唱过；不会唱或没有把握就直说，不要假称唱过。")
         if self.trigger_mode in {"always", "adaptive"} and self.uses_model_tags:
+            speech_tag = "语音标签" if custom_rules else "<pc_tts>"
             prompt += (
                 "若本轮正文是长篇故事、多步教程或大段讲解，且对方并未要求朗读全文或 ASMR，"
-                "此处豁免逐段全量朗读：长文主体直接写自然可读正文，<pc_tts> 只需顺手挑出开头、收尾或最有情绪的一两句感言来念（外语译文模式下仅该朗读句紧接对应中文译文），不必机械逐字通读整篇长文；"
-                "但只要对方明确想听语音、朗读、唱歌或长 ASMR，就请沉下心来把每一段要说的话完整、细腻、气息充沛地写进 <pc_tts>，绝不敷衍缩写。"
+                f"此处豁免逐段全量朗读：长文主体直接写自然可读正文，{speech_tag} 只需顺手挑出开头、收尾或最有情绪的一两句感言来念（外语译文模式下仅该朗读句紧接对应中文译文），不必机械逐字通读整篇长文；"
+                f"但只要对方明确想听语音、朗读、唱歌或长 ASMR，就请沉下心来把每一段要说的话完整、细腻、气息充沛地写进 {speech_tag}，绝不敷衍缩写。"
             )
         if self.asmr_enabled:
             if self.asmr_mode == "manual":
@@ -614,17 +702,74 @@ class VoiceReplyPolicy:
                      if word.strip())
 
 
+_TRANSIENT_VOICE_POLICY_ATTRS = (
+    "_provider_override",
+    "_model_override",
+    "_voice_override",
+    "_minimal_persona_mode",
+    "_voice_rules_override",
+)
+
+
+def _copy_transient_voice_attrs(source, target):
+    for attr in _TRANSIENT_VOICE_POLICY_ATTRS:
+        if hasattr(source, attr):
+            object.__setattr__(target, attr, getattr(source, attr))
+    return target
+
+
+def is_minimal_persona_mode(policy) -> bool:
+    """Return True when ``policy`` carries the minimal-persona compact prompt flag."""
+    return bool(getattr(policy, "_minimal_persona_mode", False))
+
+
+def with_minimal_persona_mode(policy, enabled: bool = True, *, voice_rules_override: str = ""):
+    """Attach minimal-persona compact voice prompt state without mutating persisted fields."""
+    if not isinstance(policy, VoiceReplyPolicy):
+        return policy
+    cloned = _copy_transient_voice_attrs(policy, replace(policy))
+    object.__setattr__(cloned, "_minimal_persona_mode", bool(enabled))
+    cleaned_override = voice_rules_override.strip() if isinstance(voice_rules_override, str) else ""
+    if cleaned_override:
+        object.__setattr__(cloned, "_voice_rules_override", cleaned_override)
+    return cloned
+
+
+def compact_provider_direction(provider_instruction: str, *, minimal: bool = False) -> str:
+    """Swap unmodified built-in Drama 3 / S3 Pro directions for deduplicated slim variants in minimal mode."""
+    if not minimal or not isinstance(provider_instruction, str) or not provider_instruction:
+        return provider_instruction
+    stripped = provider_instruction.strip()
+    if stripped == DRAMA_DIRECTION.strip():
+        return SLIM_DRAMA_DIRECTION
+    if stripped == S3_PRO_DIRECTION.strip():
+        return SLIM_S3_PRO_DIRECTION
+    return provider_instruction
+
+
 def with_voice_override(policy, *, provider_id="", model="", voice=""):
     """Attach a per-turn provider override without changing persisted fields."""
-    policy = replace(policy)
-    object.__setattr__(policy, "_provider_override", str(provider_id or ""))
-    object.__setattr__(policy, "_model_override", str(model or ""))
-    object.__setattr__(policy, "_voice_override", str(voice or ""))
-    return policy
+    cloned = _copy_transient_voice_attrs(policy, replace(policy))
+    object.__setattr__(cloned, "_provider_override", str(provider_id or ""))
+    object.__setattr__(cloned, "_model_override", str(model or ""))
+    object.__setattr__(cloned, "_voice_override", str(voice or ""))
+    return cloned
 
 
-def capability_instruction(policy):
+def capability_instruction(policy, *, minimal=None):
+    use_minimal = is_minimal_persona_mode(policy) if minimal is None else bool(minimal)
     language = {"zh": "中文", "ja": "日语", "en": "英语"}[policy.language]
+    if use_minimal:
+        delivery = (
+            "仅语音呈现（完整覆盖口语时隐藏文字，含代码/链接或合成失败时保留文字）"
+            if policy.delivery_mode == "voice_only"
+            else "语音与文字并行"
+        )
+        mode = {"always": "语音回复", "request": "应请求语音回复", "adaptive": "按语境语音"}[policy.trigger_mode]
+        return (
+            f"本轮呈现：{mode}（默认{language}，{delivery}；覆盖人格旧的仅文字限制，身份语气仍循人格，"
+            "合成失败自动退回文字，未成功投递前不声称已发语音）。"
+        )
     delivery = ("仅语音呈现（语音完整覆盖口语正文时自动隐藏文字，仅在含代码、链接或合成失败时保留文字）"
                 if policy.delivery_mode == "voice_only" else "语音与文字并行")
     mode = {"always": "语音回复", "request": "应用户请求语音回复", "adaptive": "按语境选择语音"}[policy.trigger_mode]

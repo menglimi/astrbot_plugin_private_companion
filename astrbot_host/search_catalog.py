@@ -104,6 +104,7 @@ SYSTEM_PROMPT_ALIASES = {
     "voice_drama": ("Drama 3", "表演指令", "方括号语气"),
     "voice_s3_pro": ("Fish Audio S3 Pro", "局部语气标签"),
     "reply_style": ("去 AI 味", "去AI味", "聊天风格", "防重复"),
+    "first_person_thinking_monologue": ("第一人称思考", "内心独白", "第一人称心流", "思考过程", "去审题感"),
     "reply_time_style": ("隔夜接话", "问候时间"),
     "contact_night_greeting": ("晚安问候", "晚安提示词"),
     "proactive_judge": ("发前复核", "人格自检"),

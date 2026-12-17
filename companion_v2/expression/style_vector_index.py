@@ -42,6 +42,9 @@ from companion_v2.model_gateway.embedding import unit as normalize_unit_vector
 DEFAULT_STYLE_MIN_SIMILARITY = 0.52
 DEFAULT_STYLE_TOP_K = 6
 DEFAULT_STYLE_FINAL_LIMIT = 2
+DEFAULT_STYLE_MMR_LAMBDA = 0.72
+STYLE_PREFER_MULTIPLIER = 1.18
+STYLE_AVOID_MULTIPLIER = 0.55
 MAX_INDEXED_OWNERS = 128
 MAX_RULE_INDEX_CHARS = 600
 EMBED_BATCH_SIZE = 64
@@ -328,11 +331,14 @@ class StyleVectorIndex:
         query_vector: Sequence[float] | None,
         *,
         rotation_penalties: Mapping[str, float] | None = None,
+        soft_weights: Mapping[str, float] | None = None,
         allowed_signal_ids: frozenset[str] | set[str] | None = None,
         top_k: int = DEFAULT_STYLE_TOP_K,
         min_similarity: float = DEFAULT_STYLE_MIN_SIMILARITY,
+        mmr_enabled: bool = True,
+        mmr_lambda: float = DEFAULT_STYLE_MMR_LAMBDA,
     ) -> tuple[StyleVectorMatch, ...]:
-        """Rank rules by ``cosine * rotation_factor``, strictly failing empty below ``min_similarity``."""
+        """Rank rules by ``cosine * rotation_factor * soft_weight`` with incremental MMR diversity."""
         if query_vector is None or top_k <= 0:
             return ()
         with self._lock:
@@ -350,7 +356,8 @@ class StyleVectorIndex:
         if not math.isfinite(threshold):
             threshold = DEFAULT_STYLE_MIN_SIMILARITY
 
-        if _np is not None and isinstance(bucket.matrix, _np.ndarray):
+        use_np = _np is not None and isinstance(bucket.matrix, _np.ndarray)
+        if use_np:
             q_arr = _np.asarray(q_unit, dtype=_np.float32)
             raw_scores = bucket.matrix @ q_arr
             similarities = [float(value) for value in raw_scores.tolist()]
@@ -360,9 +367,13 @@ class StyleVectorIndex:
                 for row in bucket.matrix
             ]
 
+        surviving_indices: list[int] = []
         matches: list[StyleVectorMatch] = []
         penalties = rotation_penalties or {}
-        for signal_id, run_id, sim in zip(bucket.signal_ids, bucket.run_ids, similarities):
+        weights = soft_weights or {}
+        for row_idx, (signal_id, run_id, sim) in enumerate(
+            zip(bucket.signal_ids, bucket.run_ids, similarities)
+        ):
             if allowed_signal_ids is not None and signal_id not in allowed_signal_ids:
                 continue
             if not math.isfinite(sim) or sim < threshold:
@@ -370,25 +381,91 @@ class StyleVectorIndex:
             raw_penalty = penalties.get(signal_id, 1.0)
             factor = float(raw_penalty) if isinstance(raw_penalty, (int, float)) and math.isfinite(raw_penalty) else 1.0
             factor = max(0.05, min(1.0, factor))
+            raw_weight = weights.get(signal_id, 1.0)
+            weight = float(raw_weight) if isinstance(raw_weight, (int, float)) and math.isfinite(raw_weight) else 1.0
+            weight = max(0.10, min(2.0, weight))
+            surviving_indices.append(row_idx)
             matches.append(
                 StyleVectorMatch(
                     signal_id=signal_id,
                     run_id=run_id,
                     similarity=sim,
                     rotation_factor=factor,
-                    combined_score=sim * factor,
+                    combined_score=sim * factor * weight,
                 )
             )
         if not matches:
             return ()
-        matches.sort(key=lambda item: (-item.combined_score, -item.similarity, item.signal_id))
-        return tuple(matches[: int(top_k)])
+        limit = min(int(top_k), len(matches))
+        if not mmr_enabled or limit <= 1 or len(matches) <= 1:
+            matches.sort(key=lambda item: (-item.combined_score, -item.similarity, item.signal_id))
+            return tuple(matches[:limit])
+
+        lam = float(mmr_lambda) if isinstance(mmr_lambda, (int, float)) and math.isfinite(mmr_lambda) else DEFAULT_STYLE_MMR_LAMBDA
+        lam = max(0.0, min(1.0, lam))
+        one_minus_lam = 1.0 - lam
+
+        order = sorted(
+            range(len(matches)),
+            key=lambda i: (-matches[i].combined_score, -matches[i].similarity, matches[i].signal_id),
+        )
+        if use_np:
+            sub_matrix = bucket.matrix[surviving_indices]
+        else:
+            sub_rows = [bucket.matrix[idx] for idx in surviving_indices]
+
+        selected_pos: list[int] = [order[0]]
+        remaining_pos: list[int] = order[1:]
+        max_sim_to_selected = [0.0] * len(matches)
+
+        while len(selected_pos) < limit and remaining_pos:
+            last_p = selected_pos[-1]
+            if use_np:
+                sims_to_last = (sub_matrix @ sub_matrix[last_p]).tolist()
+                for pos in remaining_pos:
+                    val = float(sims_to_last[pos])
+                    if val > max_sim_to_selected[pos]:
+                        max_sim_to_selected[pos] = val
+            else:
+                last_vec = sub_rows[last_p]
+                for pos in remaining_pos:
+                    val = float(sum(a * b for a, b in zip(sub_rows[pos], last_vec)))
+                    if val > max_sim_to_selected[pos]:
+                        max_sim_to_selected[pos] = val
+
+            best_idx_in_rem = 0
+            best_pos = remaining_pos[0]
+            best_mmr = lam * matches[best_pos].combined_score - one_minus_lam * max(0.0, max_sim_to_selected[best_pos])
+            for rem_i in range(1, len(remaining_pos)):
+                cand_pos = remaining_pos[rem_i]
+                cand_mmr = lam * matches[cand_pos].combined_score - one_minus_lam * max(0.0, max_sim_to_selected[cand_pos])
+                if cand_mmr > best_mmr + 1e-9 or (
+                    abs(cand_mmr - best_mmr) <= 1e-9
+                    and (
+                        matches[cand_pos].combined_score,
+                        matches[cand_pos].similarity,
+                    )
+                    > (
+                        matches[best_pos].combined_score,
+                        matches[best_pos].similarity,
+                    )
+                ):
+                    best_mmr = cand_mmr
+                    best_pos = cand_pos
+                    best_idx_in_rem = rem_i
+            selected_pos.append(best_pos)
+            remaining_pos.pop(best_idx_in_rem)
+
+        return tuple(matches[pos] for pos in selected_pos)
 
 
 __all__ = [
     "DEFAULT_STYLE_FINAL_LIMIT",
     "DEFAULT_STYLE_MIN_SIMILARITY",
+    "DEFAULT_STYLE_MMR_LAMBDA",
     "DEFAULT_STYLE_TOP_K",
+    "STYLE_AVOID_MULTIPLIER",
+    "STYLE_PREFER_MULTIPLIER",
     "StyleRuleDescriptor",
     "StyleVectorIndex",
     "StyleVectorMatch",

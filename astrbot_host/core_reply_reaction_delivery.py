@@ -16,7 +16,7 @@ from companion_v2.conversation.multimodal_gate import (
 )
 from companion_v2.decision.turn_intent_bundle import coerce_turn_intent_bundle
 from companion_v2.execution.models import TaskError
-from companion_v2.conversation.voice_reply import VoiceReplyPolicy, separate_spoken
+from companion_v2.conversation.voice_reply import VoiceReplyPolicy, is_minimal_persona_mode, separate_spoken
 from companion_v2.expression.reactions import MAX_REVIEW_ATTEMPTS
 from companion_v2.expression.reply_intent import (
     INSTRUCTION, TURN_INSTRUCTION, authored_reply_decision, extract_reply_intent,
@@ -141,7 +141,15 @@ def _resolve_reaction_multitarget_slot(event, target_slot):
     return None
 
 
-def _reaction_turn_note(capable, enabled, *, voice_policy=None, allowed_slots=(), blocked_slots=()):
+def _reaction_turn_note(
+    capable,
+    enabled,
+    *,
+    voice_policy=None,
+    allowed_slots=(),
+    blocked_slots=(),
+    minimal_persona_mode=False,
+):
     """Tell the model this turn's choice without touching the cached prefix."""
     if not capable:
         return ""
@@ -150,10 +158,13 @@ def _reaction_turn_note(capable, enabled, *, voice_policy=None, allowed_slots=()
         if (isinstance(voice_policy, VoiceReplyPolicy) and voice_policy.language == "ja"
                 and voice_policy.foreign_text_mode == "translation"
                 and (voice_policy.generation_mode == "model_tag" or voice_policy.trigger_mode == "adaptive")):
-            note += ('\n当本轮允许表情判定且启用语音时，两者彼此独立。完整格式示例：'
-                     '<pc_tts>おやすみ。ゆっくり休んでね。</pc_tts>晚安，好好休息呀。'
-                     '<pc_reaction_expression>{"intent":"温柔道晚安，关心对方休息"}</pc_reaction_expression>。'
-                     '实际回复按本轮语境和角色语气生成，不照抄示例。')
+            if minimal_persona_mode or is_minimal_persona_mode(voice_policy):
+                note += "\n语音标签与末尾 <pc_reaction_expression> 彼此独立，按各自格式输出。"
+            else:
+                note += ('\n当本轮允许表情判定且启用语音时，两者彼此独立。完整格式示例：'
+                         '<pc_tts>おやすみ。ゆっくり休んでね。</pc_tts>晚安，好好休息呀。'
+                         '<pc_reaction_expression>{"intent":"温柔道晚安，关心对方休息"}</pc_reaction_expression>。'
+                         '实际回复按本轮语境和角色语气生成，不照抄示例。')
         if allowed_slots and blocked_slots:
             note += (
                 f"\n多目标槽位表情包隔离：仅可在 {'、'.join(allowed_slots)} 回复块内附带 "
@@ -280,8 +291,16 @@ def inject_core_reaction_instruction(event, request, semantic, turn_id, *, preco
         # Kept here so an attempted/deferred turn still has a readable reason;
         # the response observer logs it before any capture can run.
         "reason": reason}
-    if capable and INSTRUCTION not in (request.system_prompt or ""):
-        request.system_prompt = ((request.system_prompt or "").rstrip() + "\n\n" + INSTRUCTION).lstrip()
+    prev_sys_block = core.pop("_reaction_system_instruction", None)
+    prompt_text = request.system_prompt or ""
+    if isinstance(prev_sys_block, str) and prev_sys_block and prev_sys_block in prompt_text:
+        prompt_text = prompt_text.replace(prev_sys_block, "", 1).rstrip()
+    if capable:
+        if INSTRUCTION not in prompt_text:
+            block = ("\n\n" + INSTRUCTION) if prompt_text.rstrip() else INSTRUCTION
+            prompt_text = prompt_text.rstrip() + block
+            core["_reaction_system_instruction"] = block
+    request.system_prompt = prompt_text
     # The per-turn roll belongs to the current user message, not the system
     # prefix: flipping it there would invalidate the whole cached conversation.
     # The host clears turn context after tool injection, so record it here and
@@ -291,6 +310,10 @@ def inject_core_reaction_instruction(event, request, semantic, turn_id, *, preco
         or prepared.get("configured_voice_reply_policy")
         if isinstance(prepared, dict) else None
     )
+    static_features = prepared.get("static_contract_features") if isinstance(prepared, dict) else None
+    minimal_mode = bool(
+        isinstance(static_features, dict) and static_features.get("minimal_persona_mode")
+    )
     notes = core.setdefault("_turn_notes", {})
     if isinstance(notes, dict):
         notes["reactions"] = _reaction_turn_note(
@@ -299,6 +322,7 @@ def inject_core_reaction_instruction(event, request, semantic, turn_id, *, preco
             voice_policy=voice_policy,
             allowed_slots=tuple(allowed_mt_slots),
             blocked_slots=tuple(blocked_mt_slots),
+            minimal_persona_mode=minimal_mode,
         )
 
 
