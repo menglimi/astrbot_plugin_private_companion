@@ -109,6 +109,7 @@ from .astrbot_host.core_reply_forwards import (
     merge_followup_forwards,
     merge_parsed_forward_payloads,
     parse_event_forwards,
+    prepare_and_inject_core_reply_forwards,
     prepare_forward_only_request,
     private_debounce_input,
     resolve_forward_intake_policy,
@@ -3907,7 +3908,7 @@ class PrivateCompanionV2StagingPlugin(Star):
                     self._private_reply_followups().start(
                         resolved_target_key, event, event_ref, entries,
                         attachments=debounced_attachments,
-                        allow_empty=bool(debounced_attachments),
+                        allow_empty=bool(debounced_attachments or event_has_forward or (get_parsed_forwards(event) is not None)),
                         allow_media_fold=debounce_active_for_turn,
                     )
                     if self._private_turn_lifecycle().active_for(event, target_key=resolved_target_key) is None:
@@ -4215,7 +4216,7 @@ class PrivateCompanionV2StagingPlugin(Star):
                 logger.warning("[CompanionV2] 关系权威桥接暂不可用，继续回复 error_type=%s",
                                type(error).__name__)
             if internal_report:
-                inject_core_reply_forwards(event, req, prepared=prepared)
+                await prepare_and_inject_core_reply_forwards(event, req, prepared=prepared)
                 try:
                     await inject_core_reply_perception_context(
                         event, req, native_context=getattr(self.staging, "context", None),
@@ -4300,7 +4301,7 @@ class PrivateCompanionV2StagingPlugin(Star):
             # recalled during preparation are accurately reflected in the request.
             self._call_apply_private_follow_ups(event, req, close_window=True)
             await self._localize_event_followup_images(event, req)
-            inject_core_reply_forwards(event, req, prepared=prepared)
+            await prepare_and_inject_core_reply_forwards(event, req, prepared=prepared)
             if application is not None:
                 try:
                     with measure_core_preparation(event, "telemetry_capture", now=self.staging.now):
