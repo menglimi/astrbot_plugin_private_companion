@@ -34,9 +34,14 @@ def configured_fallback_ids(model):
 
 def requested_fallback_ids(data, model):
     if "fallback_provider_ids" in data:
-        if not isinstance(data["fallback_provider_ids"], list) or "fallback_provider_id" in data:
+        raw_fallbacks = data["fallback_provider_ids"]
+        if "fallback_provider_id" in data:
             raise ValueError("provide one ordered fallback list")
-        return fallback_ids(data["fallback_provider_ids"], strict=True)
+        if isinstance(raw_fallbacks, str):
+            return fallback_ids(raw_fallbacks, strict=False)
+        if not isinstance(raw_fallbacks, list):
+            raise ValueError("provide one ordered fallback list")
+        return fallback_ids(raw_fallbacks, strict=True)
     saved = configured_fallback_ids(model)
     if "fallback_provider_id" not in data:
         return saved

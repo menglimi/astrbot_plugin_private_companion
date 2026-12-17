@@ -21,8 +21,10 @@ from collections.abc import Mapping, Sequence
 from contextlib import aclosing
 from copy import copy as shallow_copy
 from dataclasses import dataclass
+import hashlib
 import json
 import logging
+from pathlib import Path
 import threading
 import time
 from types import SimpleNamespace
@@ -59,10 +61,16 @@ from companion_v2.conversation.history_legality import (
     repair_tool_call_pairing,
     tool_call_pairing_is_legal,
 )
+from companion_v2.conversation.tool_discovery import TOOL_SEARCH_NAME
 from companion_v2.conversation.tool_result_condenser import (
+    CondensedToolResult,
+    PersistentToolResultCAS,
+    StoredToolResult,
     ToolCondenserConfig,
     ToolResultCondenser,
     ToolResultHandleStore,
+    compute_stable_handle_id,
+    condense_tool_search_schema_payload,
 )
 from companion_v2.conversation.voice_markup import (
     extract_pc_instructions,
@@ -93,6 +101,9 @@ logger = logging.getLogger(__name__)
 CORE_WIRE_PROJECTION_EXTRA = "_companion_v2_wire_projection"
 CORE_WIRE_COMPACTION_EXTRA = "_companion_v2_wire_compaction"
 READ_TOOL_RESULT_TOOL_NAME = "companion_v2_read_tool_result"
+SCHEMA_SEARCH_META_TOOL_NAMES = frozenset({"astrbot_tool_search", TOOL_SEARCH_NAME})
+PROXY_INVOKE_META_TOOL_NAMES = frozenset({"astrbot_invoke_tool", TOOL_SEARCH_NAME})
+_SCHEMA_SEARCH_MIN_FOLD_CHARS = 320
 READ_TOOL_RESULT_TOOL_DESCRIPTION = (
     "按句柄回查已被折叠的较早工具完整结果。支持按 keyword 检索匹配片段，或按 offset/limit 分段读取原文。"
     "仅在需要核对被折叠工具结果的完整细节时调用。"
@@ -190,19 +201,37 @@ class WireCompactionRuntime:
         *,
         max_sessions: int = 256,
         ttl_seconds: float = 1800.0,
-        max_handles: int = 256,
+        max_handles: int = 1024,
         clock=time.monotonic,
         group_topic_cards: GroupTopicCardCache | None = None,
+        cas_dir: Path | str | None = None,
+        history_loader: Any = None,
     ) -> None:
         self._max_sessions = max(1, int(max_sessions))
         self._lock = threading.RLock()
         self._sessions: OrderedDict[str, _SessionCompactionCursor] = OrderedDict()
+        self.persistent_store: PersistentToolResultCAS | None = (
+            PersistentToolResultCAS(cas_dir) if cas_dir is not None else None
+        )
         self.handle_store = ToolResultHandleStore(
             ttl_seconds=ttl_seconds,
             max_handles=max_handles,
             clock=clock,
+            persistent_store=self.persistent_store,
         )
+        self._history_loader = history_loader
         self.group_topic_cards = group_topic_cards if group_topic_cards is not None else GroupTopicCardCache(max_groups=max_sessions)
+
+    def attach_persistent_cas(self, cas_dir: Path | str) -> PersistentToolResultCAS:
+        """Bind a durable disk CAS store for cross-restart lossless handle read-back."""
+        with self._lock:
+            store = PersistentToolResultCAS(
+                cas_dir,
+                max_payload_chars=self.handle_store.max_payload_chars,
+            )
+            self.persistent_store = store
+            self.handle_store.persistent_store = store
+            return store
 
     def record_group_topic_card(
         self,
@@ -263,8 +292,56 @@ class WireCompactionRuntime:
             )
 
 
+def _tool_text(message):
+    content = _value(message, "content")
+    if isinstance(content, str):
+        return content
+    return "\n".join(_value(item, "text") for item in content or ()
+                      if _value(item, "type") == "text" and isinstance(_value(item, "text"), str))
+
+
+def _live_tool(request, name):
+    func_tool = _value(request, "func_tool")
+    tools = _value(func_tool, "tools", ()) or ()
+    found = next(
+        (
+            tool for tool in tools
+            if _value(tool, "name") == name
+            and _value(tool, "active", True)
+            and callable(getattr(tool, "call", None))
+        ),
+        None,
+    )
+    if found is not None:
+        return found
+    registry = getattr(func_tool, "_deferred_registry", None)
+    deferred_map = getattr(registry, "deferred_by_name", None)
+    if isinstance(deferred_map, Mapping):
+        candidate = deferred_map.get(name)
+        if (
+            candidate is not None
+            and _value(candidate, "active", True)
+            and callable(getattr(candidate, "call", None))
+        ):
+            return candidate
+    return None
+
+
+def _is_tool_authorized_for_request(request, name: str) -> bool:
+    """Return True when ``name`` is a static schema-search meta-tool or live on ``request``."""
+    if not name:
+        return False
+    if name in SCHEMA_SEARCH_META_TOOL_NAMES:
+        return True
+    return _live_tool(request, name) is not None
+
+
 class CompanionReadToolResultTool(FunctionTool):
     """Event- and session-scoped production tool for reading condensed tool outputs."""
+
+    # Pin directly onto AstrBot's static ``wire_tool_set`` in deferred_tool_search mode
+    # so the model can recover any folded payload immediately without an extra tool_search round.
+    always_load: bool = True
 
     def __init__(
         self,
@@ -272,15 +349,129 @@ class CompanionReadToolResultTool(FunctionTool):
         *,
         runtime: WireCompactionRuntime,
         session_key: str,
+        request: Any = None,
     ) -> None:
         super().__init__(
             name=READ_TOOL_RESULT_TOOL_NAME,
             description=READ_TOOL_RESULT_TOOL_DESCRIPTION,
             parameters=_clone_schema(READ_TOOL_RESULT_TOOL_PARAMETERS),
         )
+        self.always_load = True
         self._event = event
         self._runtime = runtime
         self._session_key = str(session_key or "")
+        self._request = request
+        self._sources = {}
+
+    def bind_source(self, handle, message, call_id, tool_name):
+        # Pin references to existing originals for active-request verification;
+        # durable CAS / persisted conversation history provides cross-restart recovery.
+        entry = self._runtime.handle_store.get(handle, scope=self._session_key)
+        if (
+            entry is None
+            or not call_id
+            or not tool_name
+            or not _is_tool_authorized_for_request(self._request, tool_name)
+        ):
+            return False
+        if (
+            self._runtime.persistent_store is None
+            and len(self._sources) >= self._runtime.handle_store.max_handles
+        ):
+            return False
+        previous = self._sources.get(handle)
+        if previous and previous[0].sha256 != entry.sha256:
+            return False
+        if len(self._sources) < self._runtime.handle_store.max_handles or handle in self._sources:
+            self._sources[handle] = (entry, message, call_id, tool_name)
+        return True
+
+    def _resolve_from_history(self, handle: str) -> StoredToolResult | None:
+        """Fallback lookup against unmodified persisted conversation messages / events."""
+        candidate_sequences: list[Sequence[Any]] = []
+        raw_contexts = _value(self._request, "contexts")
+        if isinstance(raw_contexts, Sequence) and not isinstance(raw_contexts, (str, bytes)):
+            candidate_sequences.append(raw_contexts)
+        loader = getattr(self._runtime, "_history_loader", None)
+        if callable(loader):
+            try:
+                loaded = loader(self._session_key)
+                if isinstance(loaded, Sequence) and not isinstance(loaded, (str, bytes)):
+                    candidate_sequences.append(loaded)
+            except Exception:
+                pass
+        for seq in candidate_sequences:
+            call_info = _resolve_completed_tool_calls(seq)
+            for msg in seq:
+                if _value(msg, "role") != "tool":
+                    continue
+                call_id = _value(msg, "tool_call_id") or _value(msg, "call_id")
+                resolved_name = _effective_completed_tool_name(msg, call_id, call_info)
+                if not resolved_name or resolved_name == READ_TOOL_RESULT_TOOL_NAME:
+                    continue
+                if not _is_tool_authorized_for_request(self._request, resolved_name):
+                    continue
+                text = _tool_text(msg)
+                if not text or text == MISSING_TOOL_RESULT_TEXT or text.startswith("[condensed"):
+                    continue
+                if compute_stable_handle_id(text, tool_name=resolved_name, scope=self._session_key) != handle:
+                    continue
+                digest_hex = hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
+                return StoredToolResult(
+                    handle_id=handle,
+                    tool_name=resolved_name,
+                    payload=text,
+                    char_count=len(text),
+                    sha256=digest_hex,
+                    created_at=0.0,
+                    expires_at=0.0,
+                    scope=self._session_key,
+                )
+        return None
+
+    def _live_source(self, handle):
+        if not _is_companion_turn(self._event):
+            return None
+        binding = self._event.get_extra(CORE_WIRE_COMPACTION_EXTRA)
+        if (
+            not isinstance(binding, Mapping)
+            or binding.get("reader") is not self
+            or binding.get("runtime") is not self._runtime
+            or _live_tool(self._request, READ_TOOL_RESULT_TOOL_NAME) is not self
+            or _compaction_session_key(self._event, self._request) != self._session_key
+        ):
+            return None
+
+        source = self._sources.get(handle)
+        if source is not None:
+            entry, message, call_id, name = source
+            if (
+                not _is_tool_authorized_for_request(self._request, name)
+                or _value(message, "role") != "tool"
+                or (_value(message, "tool_call_id") or _value(message, "call_id")) != call_id
+            ):
+                return None
+            text = _tool_text(message)
+            if (
+                len(text) != entry.char_count
+                or text != entry.payload
+                or hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest() != entry.sha256
+            ):
+                return None
+            return entry
+
+        # Cross-restart / compacted-history recovery via durable CAS or persisted history.
+        persisted = self._runtime.handle_store.get_persistent(handle, scope=self._session_key)
+        if persisted is not None:
+            if (
+                persisted.scope == self._session_key
+                and _is_tool_authorized_for_request(self._request, persisted.tool_name)
+                and hashlib.sha256(persisted.payload.encode("utf-8", errors="replace")).hexdigest() == persisted.sha256
+            ):
+                return persisted
+            return None
+
+        return self._resolve_from_history(handle)
 
     async def call(self, context: Any, **kwargs: Any) -> str:
         native_event = getattr(getattr(context, "context", None), "event", None)
@@ -344,13 +535,20 @@ class CompanionReadToolResultTool(FunctionTool):
                 },
                 ensure_ascii=False,
             )
-        result = self._runtime.read_tool_result(
-            raw_handle.strip(),
-            scope=self._session_key,
-            keyword=raw_keyword,
-            offset=raw_offset,
-            limit=min(16000, raw_limit),
-        )
+        from .core_reply import CORE_REPLY_CONTEXT_EXTRA, is_core_reply_turn_discarded
+
+        handle = raw_handle.strip()
+        core = self._event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+        authorize = core.get("_authorize_media_prefetch") if isinstance(core, Mapping) else None
+        try:
+            if callable(authorize):
+                await authorize()
+            entry = None if is_core_reply_turn_discarded(self._event) else self._live_source(handle)
+        except Exception:
+            entry = None
+        if entry is None:
+            return json.dumps({"ok": False, "code": "handle_not_found_or_expired", "content": ""})
+        result = self._runtime.handle_store.read_entry(entry, keyword=raw_keyword, offset=raw_offset, limit=raw_limit)
         return json.dumps(result, ensure_ascii=False)
 
 
@@ -363,13 +561,17 @@ def _replace_request_toolset(req: Any, tools: list[Any]) -> None:
         ),
     )
     tool_set = getattr(req, "func_tool", None)
-    if isinstance(tool_set, ToolSet) and all(isinstance(item, FunctionTool) for item in ordered):
-        rebuilt = object.__new__(ToolSet)
-        object.__setattr__(rebuilt, "tools", ordered)
-        req.func_tool = rebuilt
-        return
     if isinstance(tool_set, ToolSet):
-        req.func_tool = ToolSet(tools=ordered)
+        ts_cls = type(tool_set)
+        if all(isinstance(item, FunctionTool) for item in ordered):
+            rebuilt = object.__new__(ts_cls)
+            object.__setattr__(rebuilt, "tools", ordered)
+        else:
+            rebuilt = ts_cls(tools=ordered)
+        registry = getattr(tool_set, "_deferred_registry", None)
+        if registry is not None:
+            object.__setattr__(rebuilt, "_deferred_registry", registry)
+        req.func_tool = rebuilt
         return
     scoped = shallow_copy(tool_set)
     scoped.tools = ordered
@@ -420,6 +622,7 @@ def inject_read_tool_result_tool(
             event,
             runtime=runtime,
             session_key=session_key,
+            request=req,
         )
     )
     _replace_request_toolset(req, kept)
@@ -611,6 +814,12 @@ def _compaction_session_key(event: Any, req: Any) -> str:
     cid = getattr(conv, "cid", None) if conv is not None else None
     if isinstance(cid, str) and cid.strip():
         parts.append(f"cid:{cid.strip()}")
+    from .core_reply import CORE_REPLY_CONTEXT_EXTRA
+    getter = getattr(event, "get_extra", None)
+    core = getter(CORE_REPLY_CONTEXT_EXTRA) if callable(getter) else None
+    context = _value(_value(core, "prepared"), "context")
+    if key := getattr(context, "key", None):
+        parts.append(str(key))
     return "::".join(parts) if parts else f"__ephemeral__:{id(event)}"
 
 
@@ -657,12 +866,8 @@ def attach_core_reply_wire_compaction(
             return False
     if req is not None:
         if settings.tool_result.enabled and runtime is not None:
-            inject_read_tool_result_tool(
-                event,
-                req,
-                runtime=runtime,
-                session_key=session_key,
-            )
+            if inject_read_tool_result_tool(event, req, runtime=runtime, session_key=session_key):
+                binding["reader"] = _live_tool(req, READ_TOOL_RESULT_TOOL_NAME)
         else:
             _strip_read_tool_result_tool(req)
     return True
@@ -841,17 +1046,115 @@ def _completed_region_bounds(
     return leading_system_end, completed_end
 
 
-def _tool_names_by_call_id(messages: Sequence[Any]) -> dict[str, str]:
-    mapping: dict[str, str] = {}
+def _unwrap_deferred_call(raw_name: str, raw_args: Any) -> tuple[str, Any]:
+    """Unwrap ``astrbot_invoke_tool`` / ``companion_tool_search`` proxy calls to target tool name."""
+    if raw_name not in PROXY_INVOKE_META_TOOL_NAMES:
+        return raw_name, raw_args
+    from .core_reply_tools import unwrap_deferred_tool_call
+
+    return unwrap_deferred_tool_call(raw_name, raw_args)
+
+
+def _resolve_completed_tool_calls(messages: Sequence[Any]) -> dict[str, tuple[str, str]]:
+    """Map ``tool_call_id -> (raw_call_name, unwrapped_target_name)`` across assistant tool calls."""
+    mapping: dict[str, tuple[str, str]] = {}
     for msg in messages:
         if _value(msg, "role") != "assistant":
             continue
         for call in _value(msg, "tool_calls") or ():
             cid = _value(call, "id")
-            name = _call_name(call)
-            if isinstance(cid, str) and cid and isinstance(name, str) and name:
-                mapping[cid] = name
+            raw_name = _call_name(call)
+            if not (isinstance(cid, str) and cid and isinstance(raw_name, str) and raw_name):
+                continue
+            fn = _value(call, "function")
+            raw_args = _value(fn, "arguments") if fn is not None else _value(call, "arguments")
+            resolved_name, _ = _unwrap_deferred_call(raw_name, raw_args)
+            mapping[cid] = (raw_name, str(resolved_name or raw_name).strip())
     return mapping
+
+
+def _effective_completed_tool_name(
+    msg: Any,
+    call_id: Any,
+    call_info: Mapping[str, tuple[str, str]],
+) -> str:
+    """Resolve the real tool name for a completed ``role='tool'`` message.
+
+    Unwraps ``astrbot_invoke_tool`` (and ``companion_tool_search`` proxy invocations)
+    even when ``msg.name`` carries the outer proxy name.
+    """
+    msg_name = str(_value(msg, "name") or "").strip()
+    raw_call_name, resolved_name = call_info.get(str(call_id), ("", "")) if call_id else ("", "")
+    if raw_call_name in PROXY_INVOKE_META_TOOL_NAMES and resolved_name and resolved_name != raw_call_name:
+        return resolved_name
+    if raw_call_name in SCHEMA_SEARCH_META_TOOL_NAMES or msg_name in SCHEMA_SEARCH_META_TOOL_NAMES:
+        return raw_call_name or msg_name
+    if msg_name and msg_name not in PROXY_INVOKE_META_TOOL_NAMES:
+        return msg_name
+    return resolved_name or raw_call_name or msg_name
+
+
+def _condense_one_completed_text(
+    text: str,
+    *,
+    tool_name: str,
+    tool_cfg: ToolCondenserConfig,
+    condenser: ToolResultCondenser,
+    runtime: WireCompactionRuntime,
+    session_key: str,
+) -> CondensedToolResult | None:
+    if (
+        not text
+        or text == MISSING_TOOL_RESULT_TEXT
+        or text.startswith("[condensed")
+    ):
+        return None
+    max_budget = min(tool_cfg.max_payload_chars, runtime.handle_store.max_payload_chars)
+    if len(text) > max_budget:
+        return None
+    if tool_name in SCHEMA_SEARCH_META_TOOL_NAMES:
+        candidate_handle = compute_stable_handle_id(
+            text,
+            tool_name=tool_name,
+            scope=session_key,
+        )
+        folded_index = condense_tool_search_schema_payload(
+            text,
+            handle_id=candidate_handle,
+            tool_name=tool_name,
+            max_chars=tool_cfg.max_condensed_chars,
+            lookup_tool_name=READ_TOOL_RESULT_TOOL_NAME,
+        )
+        if (
+            folded_index is not None
+            and len(text) > len(folded_index)
+            and (len(text) >= _SCHEMA_SEARCH_MIN_FOLD_CHARS or len(text) > tool_cfg.threshold_chars)
+        ):
+            stored = runtime.handle_store.put(
+                text,
+                tool_name=tool_name,
+                ttl_seconds=tool_cfg.ttl_seconds,
+                stable_handle=True,
+                scope=session_key,
+            )
+            return CondensedToolResult(
+                condensed=True,
+                text=folded_index,
+                handle_id=stored.handle_id,
+                original_chars=len(text),
+                condensed_chars=len(folded_index),
+                used_summarizer=False,
+            )
+    if len(text) <= tool_cfg.threshold_chars:
+        return None
+    res = condenser.condense_sync(
+        text,
+        tool_name=tool_name,
+        stable_handle=True,
+        scope=session_key,
+        lookup_tool_name=READ_TOOL_RESULT_TOOL_NAME,
+    )
+    return res if res.condensed else None
 
 
 def _condense_completed_tool_results(
@@ -860,21 +1163,12 @@ def _condense_completed_tool_results(
     runtime: WireCompactionRuntime,
     *,
     session_key: str,
-    declared_tools: frozenset[str] | None,
+    reader: CompanionReadToolResultTool | None,
 ) -> tuple[list[Any], int, int]:
-    """Deterministically condense oversized tool outputs strictly within completed turns."""
-    if not tool_cfg.enabled or not completed_body:
+    """Deterministically fold completed-turn tool results backed by lossless handles."""
+    if reader is None or not tool_cfg.enabled or not completed_body:
         return completed_body, 0, 0
-
-    call_names = _tool_names_by_call_id(completed_body)
-    lookup_tool_name = ""
-    if declared_tools is not None:
-        if READ_TOOL_RESULT_TOOL_NAME in declared_tools:
-            lookup_tool_name = READ_TOOL_RESULT_TOOL_NAME
-        elif "read_tool_result" in declared_tools:
-            lookup_tool_name = "read_tool_result"
-    include_lookup_hint = bool(lookup_tool_name)
-    resolved_tool_name = lookup_tool_name or READ_TOOL_RESULT_TOOL_NAME
+    call_info = _resolve_completed_tool_calls(completed_body)
     working: list[Any] | None = None
     condensed_count = 0
     chars_saved = 0
@@ -885,25 +1179,21 @@ def _condense_completed_tool_results(
             if _value(msg, "role") != "tool":
                 continue
             call_id = _value(msg, "tool_call_id") or _value(msg, "call_id")
-            tool_name = str(_value(msg, "name") or (call_names.get(str(call_id), "") if call_id else "")).strip()
+            tool_name = _effective_completed_tool_name(msg, call_id, call_info)
+            if not tool_name or tool_name == READ_TOOL_RESULT_TOOL_NAME:
+                continue
             content = _value(msg, "content")
 
             if isinstance(content, str):
-                if (
-                    len(content) <= tool_cfg.threshold_chars
-                    or content == MISSING_TOOL_RESULT_TEXT
-                    or content.startswith("[condensed")
-                ):
-                    continue
-                res = condenser.condense_sync(
+                res = _condense_one_completed_text(
                     content,
                     tool_name=tool_name,
-                    stable_handle=True,
-                    scope=session_key,
-                    include_lookup_hint=include_lookup_hint,
-                    lookup_tool_name=resolved_tool_name,
+                    tool_cfg=tool_cfg,
+                    condenser=condenser,
+                    runtime=runtime,
+                    session_key=session_key,
                 )
-                if not res.condensed:
+                if res is None or not reader.bind_source(res.handle_id, msg, call_id, tool_name):
                     continue
                 if working is None:
                     working = list(completed_body)
@@ -921,21 +1211,15 @@ def _condense_completed_tool_results(
                 if not text_indices:
                     continue
                 joined = "\n".join(str(_value(content[p_idx], "text") or "") for p_idx in text_indices)
-                if (
-                    len(joined) <= tool_cfg.threshold_chars
-                    or joined == MISSING_TOOL_RESULT_TEXT
-                    or joined.startswith("[condensed")
-                ):
-                    continue
-                res = condenser.condense_sync(
+                res = _condense_one_completed_text(
                     joined,
                     tool_name=tool_name,
-                    stable_handle=True,
-                    scope=session_key,
-                    include_lookup_hint=include_lookup_hint,
-                    lookup_tool_name=resolved_tool_name,
+                    tool_cfg=tool_cfg,
+                    condenser=condenser,
+                    runtime=runtime,
+                    session_key=session_key,
                 )
-                if not res.condensed:
+                if res is None or not reader.bind_source(res.handle_id, msg, call_id, tool_name):
                     continue
                 first_text_idx = text_indices[0]
                 text_idx_set = set(text_indices)
@@ -1068,7 +1352,7 @@ def _project_compact_completed_turns(
     runtime: WireCompactionRuntime,
     session_key: str,
     current_prompt: Any = None,
-    declared_tools: frozenset[str] | None = None,
+    reader: CompanionReadToolResultTool | None = None,
     is_group: bool = False,
     group_key: str = "",
 ) -> tuple[list[Any], int, int, int, bool]:
@@ -1094,7 +1378,7 @@ def _project_compact_completed_turns(
         settings.tool_result,
         runtime,
         session_key=session_key,
-        declared_tools=declared_tools,
+        reader=reader,
     )
     projected_completed, history_compacted, summary_active = _compact_completed_history(
         projected_completed,
@@ -1226,6 +1510,19 @@ def project_wire_messages(
         event, req, config, compaction_runtime,
     )
     if compaction_settings.any_enabled and active_runtime is not None:
+        reader = _live_tool(req, READ_TOOL_RESULT_TOOL_NAME)
+        if isinstance(reader, CompanionReadToolResultTool) and reader._event is event:
+            reader._sources.clear()
+            if (reader._runtime is not active_runtime or reader._session_key != session_key
+                    or _compaction_session_key(event, req) != session_key):
+                reader = None
+            elif func_tool is not _UNSET:
+                wire = SimpleNamespace(func_tool=func_tool)
+                if (_live_tool(wire, READ_TOOL_RESULT_TOOL_NAME) is not reader
+                        and _live_tool(wire, "astrbot_invoke_tool") is None):
+                    reader = None
+        else:
+            reader = None
         is_group_turn = False
         topic_group_key = ""
         if event is not None and callable(getattr(event, "get_extra", None)):
@@ -1255,7 +1552,7 @@ def project_wire_messages(
                 runtime=active_runtime,
                 session_key=session_key,
                 current_prompt=getattr(req, "prompt", None),
-                declared_tools=declared,
+                reader=reader,
                 is_group=is_group_turn,
                 group_key=topic_group_key,
             )
@@ -1348,6 +1645,36 @@ def _project_model_perception(messages, event, runner, *, provider, model):
     return projected
 
 
+def _pin_read_tool_result_on_runner(runner: Any) -> None:
+    """Keep ``companion_v2_read_tool_result`` in static ``pinned_names`` before Round 1."""
+    if getattr(runner, "tool_schema_mode", None) != "deferred_tool_search":
+        return
+    req = getattr(runner, "req", None)
+    if _live_tool(req, READ_TOOL_RESULT_TOOL_NAME) is None:
+        return
+    raw_pinned = getattr(runner, "_deferred_pinned_tools", None)
+    pinned: list[str] = []
+    if isinstance(raw_pinned, (list, tuple, set, frozenset)):
+        for item in raw_pinned:
+            if isinstance(item, str) and item.strip() and item.strip() not in pinned:
+                pinned.append(item.strip())
+    if READ_TOOL_RESULT_TOOL_NAME not in pinned:
+        pinned.append(READ_TOOL_RESULT_TOOL_NAME)
+        try:
+            setattr(runner, "_deferred_pinned_tools", tuple(pinned))
+        except Exception:
+            return
+    existing_session = getattr(runner, "_deferred_tool_session", None)
+    if existing_session is not None:
+        wire_ts = getattr(existing_session, "wire_tool_set", None)
+        getter = getattr(wire_ts, "get_tool", None)
+        if callable(getter) and getter(READ_TOOL_RESULT_TOOL_NAME) is None:
+            try:
+                setattr(runner, "_deferred_tool_session", None)
+            except Exception:
+                pass
+
+
 def install_core_reply_wire_projection(
     event: Any,
     run_context: Any,
@@ -1378,6 +1705,7 @@ def install_core_reply_wire_projection(
         runner = None
     if runner is None:
         return False
+    _pin_read_tool_result_on_runner(runner)
 
     recorded = getattr(runner, "_recorded_responses", None)
     if callable(recorded):
@@ -1500,6 +1828,11 @@ def restore_core_reply_wire_projection(event: Any, run_context: Any = None) -> N
     setter = getattr(event, "set_extra", None)
     if callable(setter):
         try:
+            binding = getter(CORE_WIRE_COMPACTION_EXTRA)
+            reader = binding.get("reader") if isinstance(binding, Mapping) else None
+            if isinstance(reader, CompanionReadToolResultTool):
+                reader._sources.clear()
+                reader._request = None
             setter(CORE_WIRE_PROJECTION_EXTRA, None)
             setter(CORE_WIRE_COMPACTION_EXTRA, None)
         except Exception:

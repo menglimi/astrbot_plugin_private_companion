@@ -46,6 +46,7 @@ from astrbot_host.core_reply_wire_projection import (
     CORE_WIRE_PROJECTION_EXTRA,
     READ_TOOL_RESULT_TOOL_NAME,
     WireCompactionRuntime,
+    attach_core_reply_wire_compaction,
     _to_compaction_dict,
     install_core_reply_wire_projection,
     project_wire_messages,
@@ -384,7 +385,6 @@ class ProductionRunnerCompactionTests(unittest.IsolatedAsyncioTestCase):
 
         proj_state = event.get_extra(CORE_WIRE_PROJECTION_EXTRA)
         stats = proj_state["last_stats"]
-        restore_core_reply_wire_projection(event, runner.run_context)
         observer("plugin")
 
         # 1. Non-destructive: ZERO context.rebased & persisted messages untouched!
@@ -434,6 +434,8 @@ class ProductionRunnerCompactionTests(unittest.IsolatedAsyncioTestCase):
         lookup = json.loads(results[0].content[0].text)
         self.assertTrue(lookup["ok"], lookup)
         self.assertIn("secret-token-completed-recent", lookup["content"])
+        restore_core_reply_wire_projection(event, runner.run_context)
+        self.assertFalse(json.loads(await registered_lookup.call(exec_context, handle_id=handle_id))["ok"])
 
         # 5. Active turn (user + assistant tool_call + oversized tool output) is 100% UNTOUCHED!
         self.assertEqual(wire[-3].role, "user")
@@ -655,19 +657,24 @@ class ProductionRunnerCompactionTests(unittest.IsolatedAsyncioTestCase):
             func_tool=ToolSet(tools=[_DummyTool("inspect_page"), _DummyTool("read_tool_result")]),
         )
         runtime = WireCompactionRuntime()
-        projected, stats = project_wire_messages(
+        config = {
+            "runtime": {
+                "tool_result_compaction_enabled": True,
+                "tool_result_compaction_min_chars": 800,
+                "tool_result_compaction_max_chars": 450,
+            }
+        }
+        retained, unsupported = project_wire_messages(
             messages,
             event=event,
             req=req,
-            config={
-                "runtime": {
-                    "tool_result_compaction_enabled": True,
-                    "tool_result_compaction_min_chars": 800,
-                    "tool_result_compaction_max_chars": 450,
-                }
-            },
+            config=config,
             compaction_runtime=runtime,
         )
+        self.assertEqual(unsupported.tool_results_condensed, 0)
+        self.assertEqual(retained[3].content[0].text, big_text)
+        attach_core_reply_wire_compaction(event, req, config=config, runtime=runtime)
+        projected, stats = project_wire_messages(messages, event=event, req=req)
         self.assertEqual(stats.tool_results_condensed, 1)
         tool_msg = projected[3]
         self.assertEqual(tool_msg.role, "tool")
@@ -778,7 +785,7 @@ class ProductionRunnerCompactionTests(unittest.IsolatedAsyncioTestCase):
         await plugin.repair_companion_core_request_history(event, req)
         await plugin.repair_companion_core_runner_history(event, runner.run_context)
         async for _ in runner._recorded_responses(
-            {"func_tool": tool_set},
+            {"func_tool": req.func_tool},
             contexts=runner.run_context.messages,
             streaming=False,
             custom_option="preserved-430",
@@ -912,11 +919,11 @@ class ProductionRunnerCompactionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(tool_call_pairing_is_legal(projected))
         # Tool-less legacy request (func_tool=None) must NOT get a toolset forced onto it!
         self.assertIsNone(req.func_tool)
-        # Retained legacy tool pair keeps reasoning_signature & tool_call_id, and condenses payload!
+        # No lookup capability: the retained legacy tool pair keeps the full original.
         legacy_tool_msgs = [m for m in projected if m.get("role") == "tool"]
         if legacy_tool_msgs:
             self.assertEqual(legacy_tool_msgs[0]["tool_call_id"], "legacy_c1")
-            self.assertLessEqual(len(legacy_tool_msgs[0]["content"]), 300)
+            self.assertEqual(legacy_tool_msgs[0]["content"], big_legacy_tool)
             self.assertNotIn(f"{READ_TOOL_RESULT_TOOL_NAME}(", legacy_tool_msgs[0]["content"])
         legacy_assistant_calls = [m for m in projected if m.get("tool_calls")]
         if legacy_assistant_calls:
@@ -1286,6 +1293,495 @@ class ProductionRunnerCompactionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(tool_call_pairing_is_legal(wire_off))
         wire_off_dump = json.dumps(dump_messages(wire_off, include_temporary=True), ensure_ascii=False)
         self.assertNotIn(READ_TOOL_RESULT_TOOL_NAME, wire_off_dump)
+
+    def test_conservative_lossless_preset_overrides_legacy_schema_defaults_in_json(self):
+        """Selecting conservative_lossless must activate 3500/800 even when JSON still holds False/2000/600."""
+        legacy_json = {
+            "runtime": {
+                "tool_result_compaction_preset": "conservative_lossless",
+                "tool_result_compaction_enabled": False,
+                "tool_result_compaction_min_chars": 2000,
+                "tool_result_compaction_max_chars": 600,
+            }
+        }
+        for strict in (False, True):
+            parsed = parse_runtime_compaction_settings(legacy_json, strict=strict)
+            self.assertTrue(parsed.tool_result.enabled, f"strict={strict}")
+            self.assertEqual(parsed.tool_result.threshold_chars, 3500)
+            self.assertEqual(parsed.tool_result.max_condensed_chars, 800)
+
+        # Higher explicit thresholds under conservative_lossless are preserved.
+        higher = parse_runtime_compaction_settings(
+            {
+                "runtime": {
+                    "tool_result_compaction_preset": "conservative_lossless",
+                    "tool_result_compaction_enabled": False,
+                    "tool_result_compaction_min_chars": 4800,
+                    "tool_result_compaction_max_chars": 1100,
+                }
+            },
+            strict=True,
+        )
+        self.assertTrue(higher.tool_result.enabled)
+        self.assertEqual(higher.tool_result.threshold_chars, 4800)
+        self.assertEqual(higher.tool_result.max_condensed_chars, 1100)
+
+        # Strict mode still rejects malformed field types even with conservative_lossless selected.
+        with self.assertRaises(HostControlError):
+            parse_runtime_compaction_settings(
+                {
+                    "runtime": {
+                        "tool_result_compaction_preset": "conservative_lossless",
+                        "tool_result_compaction_min_chars": 10,
+                    }
+                },
+                strict=True,
+            )
+
+    async def test_deferred_meta_tools_replay_compression_ratio_prefix_lock_pinning_and_restart_cas(self):
+        """End-to-end desensitized replay of astrbot_tool_search + astrbot_invoke_tool + astr_kb_search.
+
+        Verifies:
+        1. Compression ratio of 44%–76% on realistic multi-turn tool history (0 chat chars altered).
+        2. Completed astrbot_tool_search schema dumps fold to 1 deterministic index line + tr_<sha256[:12]>.
+        3. astrbot_invoke_tool unwraps real target tool names for authorization & folding.
+        4. companion_v2_read_tool_result is pinned statically in DeferredToolSession.wire_tool_set.
+        5. Turn T+1..T+10 wire prefix digest stays 100% byte-locked.
+        6. Full process restart simulation (new WireCompactionRuntime + empty RAM LRU) recovers 100%
+           original payloads via persistent disk CAS AND via conversation_events history_loader fallback.
+        """
+        from tempfile import TemporaryDirectory
+        from astrbot.core.agent.deferred_tools import DeferredToolSession
+
+        def _fake_tool_search_schema(batch_tag: str, count: int = 8) -> str:
+            matches = []
+            for idx in range(count):
+                matches.append({
+                    "name": f"companion_v2_{batch_tag}_tool_{idx}",
+                    "description": (
+                        f"Detailed schema specification for {batch_tag} tool #{idx}. "
+                        + ("Parameter documentation and usage examples. " * 22)
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "query": {"type": "string", "description": "Search query string " * 14},
+                            "scope": {"type": "string", "description": "Target scope identifier " * 14},
+                            "options": {
+                                "type": "object",
+                                "description": f"Extended structured options for {batch_tag}_{idx} " * 12,
+                            },
+                        },
+                        "required": ["query"],
+                    },
+                })
+            return json.dumps(
+                {"total_deferred": 66, "returned": count, "matches": matches},
+                ensure_ascii=False,
+                sort_keys=True,
+            )
+
+        schema_payloads = [
+            _fake_tool_search_schema("schedule", 8),
+            _fake_tool_search_schema("media", 8),
+            _fake_tool_search_schema("memory", 8),
+        ]
+        for sp in schema_payloads:
+            self.assertGreater(len(sp), 14000)
+        invoke_payload_1 = _big_tool_payload("invoke-web-fetch", lines=180)
+        invoke_payload_2 = _big_tool_payload("invoke-calendar-read", lines=140)
+        kb_payload = _big_tool_payload("astr-kb-search-v3", lines=160)
+
+        # Build realistic 24-tool candidate catalog (forces DeferredToolSession into deferred mode).
+        catalog_tools = [
+            _DummyTool("astr_kb_search"),
+            _DummyTool("web_fetch"),
+            _DummyTool("companion_v2_calendar_lookup"),
+            *(_DummyTool(f"plugin_extra_tool_{i:02d}") for i in range(21)),
+        ]
+
+        # Build desensitized multi-turn history containing:
+        # - 3x astrbot_tool_search (~48KB schemas)
+        # - 2x astrbot_invoke_tool (targeting web_fetch & companion_v2_calendar_lookup)
+        # - 1x astr_kb_search (pinned direct tool)
+        # - Natural user/assistant dialogue (must have ZERO characters modified!)
+        chat_pairs = [
+            ("帮我查一下今天下午的安排和天气，顺便找找资料。", "已经查好了，今天下午三点在老街有约，天气晴朗。"),
+            ("另外帮我翻一下之前那篇文档和知识库里的细节。", "文档里的关键链接和知识库原文我都核对过啦。"),
+            ("顺便再确认下图片和记忆相关工具怎么用。", "工具我都查清楚了，需要的时候直接调用就行。"),
+        ]
+        persisted_history: list[Message] = [
+            Message(role="system", content="稳定静态角色人格提示词_ZONE_A_LOCKED"),
+            # Turn 1: tool_search #1 + invoke web_fetch
+            Message(role="user", content=chat_pairs[0][0]),
+            Message(
+                role="assistant",
+                content=None,
+                tool_calls=[
+                    ToolCall(
+                        id="call_ts_1",
+                        function=ToolCall.FunctionBody(
+                            name="astrbot_tool_search",
+                            arguments=json.dumps({"query": "schedule"}),
+                        ),
+                    ),
+                ],
+            ),
+            Message(role="tool", tool_call_id="call_ts_1", name="astrbot_tool_search", content=schema_payloads[0]),
+            Message(
+                role="assistant",
+                content=None,
+                tool_calls=[
+                    ToolCall(
+                        id="call_inv_1",
+                        function=ToolCall.FunctionBody(
+                            name="astrbot_invoke_tool",
+                            arguments=json.dumps({"name": "web_fetch", "arguments": {"url": "https://docs.example.org"}}),
+                        ),
+                    ),
+                ],
+            ),
+            Message(role="tool", tool_call_id="call_inv_1", name="astrbot_invoke_tool", content=invoke_payload_1),
+            Message(role="assistant", content=chat_pairs[0][1]),
+            # Turn 2: tool_search #2 + invoke companion_v2_calendar_lookup + direct astr_kb_search
+            Message(role="user", content=chat_pairs[1][0]),
+            Message(
+                role="assistant",
+                content=None,
+                tool_calls=[
+                    ToolCall(
+                        id="call_ts_2",
+                        function=ToolCall.FunctionBody(
+                            name="astrbot_tool_search",
+                            arguments=json.dumps({"query": "media"}),
+                        ),
+                    ),
+                ],
+            ),
+            Message(role="tool", tool_call_id="call_ts_2", name="astrbot_tool_search", content=schema_payloads[1]),
+            Message(
+                role="assistant",
+                content=None,
+                tool_calls=[
+                    ToolCall(
+                        id="call_inv_2",
+                        function=ToolCall.FunctionBody(
+                            name="astrbot_invoke_tool",
+                            arguments=json.dumps({"name": "companion_v2_calendar_lookup", "arguments": {"day": "today"}}),
+                        ),
+                    ),
+                    ToolCall(
+                        id="call_kb_1",
+                        function=ToolCall.FunctionBody(
+                            name="astr_kb_search",
+                            arguments=json.dumps({"query": "维也纳"}),
+                        ),
+                    ),
+                ],
+            ),
+            Message(role="tool", tool_call_id="call_inv_2", content=invoke_payload_2),
+            Message(role="tool", tool_call_id="call_kb_1", name="astr_kb_search", content=kb_payload),
+            Message(role="assistant", content=chat_pairs[1][1]),
+            # Turn 3: tool_search #3
+            Message(role="user", content=chat_pairs[2][0]),
+            Message(
+                role="assistant",
+                content=None,
+                tool_calls=[
+                    ToolCall(
+                        id="call_ts_3",
+                        function=ToolCall.FunctionBody(
+                            name="astrbot_tool_search",
+                            arguments=json.dumps({"query": "memory"}),
+                        ),
+                    ),
+                ],
+            ),
+            Message(role="tool", tool_call_id="call_ts_3", content=schema_payloads[2]),
+            Message(role="assistant", content=chat_pairs[2][1]),
+        ]
+        # Add realistic plain chat dialogue (~22% of total history, matching real production)
+        # plus one mid-sized (<3500 char) tool result that conservative_lossless keeps verbatim.
+        mid_tool_payload = "Mid-size tool note: " + ("status=ok; detail=verified; " * 70)
+        self.assertLess(len(mid_tool_payload), 3500)
+        persisted_history.extend([
+            Message(role="user", content="顺便确认下刚那个轻量工具的返回"),
+            Message(
+                role="assistant",
+                content=None,
+                tool_calls=[
+                    ToolCall(
+                        id="call_mid_1",
+                        function=ToolCall.FunctionBody(
+                            name="astrbot_invoke_tool",
+                            arguments=json.dumps({"name": "web_fetch", "arguments": {"url": "https://docs.example.org/mini"}}),
+                        ),
+                    ),
+                ],
+            ),
+            Message(role="tool", tool_call_id="call_mid_1", name="astrbot_invoke_tool", content=mid_tool_payload),
+            Message(role="assistant", content="轻量返回已经确认好了，内容简短直接保留原文。"),
+        ])
+        for i in range(1, 31):
+            persisted_history.append(
+                Message(role="user", content=f"日常聊天第 {i:02d} 轮：" + ("今天练习曲谱练得很顺手，顺便聊下晚饭和周末安排。" * 18))
+            )
+            persisted_history.append(
+                Message(role="assistant", content=f"日常回应第 {i:02d} 轮：" + ("嗯，手腕放松别太紧，晚上吃点热乎的，周末去咖啡馆坐坐。" * 18))
+            )
+
+        def _total_history_chars(msgs: list[Message]) -> int:
+            return sum(len(str(m.content or "")) for m in msgs if m.role != "system")
+
+        with TemporaryDirectory(prefix="wire-cas-restart-") as tmpdir:
+            cas_dir = Path(tmpdir) / "tool_result_cas"
+            # Use legacy JSON defaults + conservative_lossless preset (proving Bug 1 fix end-to-end!).
+            config = {
+                "runtime": {
+                    "tool_result_compaction_preset": "conservative_lossless",
+                    "tool_result_compaction_enabled": False,
+                    "tool_result_compaction_min_chars": 2000,
+                    "tool_result_compaction_max_chars": 600,
+                }
+            }
+            runtime_before = WireCompactionRuntime(cas_dir=cas_dir)
+            handles_by_call: dict[str, str] = {}
+            anchor_len = 0
+            anchor_digest: str | None = None
+
+            # Simulate Turn T+1 -> T+10 (10 consecutive turns after tool turns completed).
+            for step in range(1, 11):
+                prompt_text = f"续聊第 {step} 轮：我们接着聊刚才的话题吧。"
+                turn_msgs = [*persisted_history, Message(role="user", content=prompt_text)]
+                before_snapshot = copy.deepcopy(turn_msgs)
+                req = ProviderRequest(
+                    prompt=prompt_text,
+                    contexts=dump_messages(turn_msgs[1:], include_temporary=True),
+                    conversation=NS(cid="conv-replay-1"),
+                    func_tool=ToolSet(tools=list(catalog_tools)),
+                )
+                event = _FakeEvent("qq:FriendMessage:u-replay-1")
+                mark_managed_turn(event, channel="private", event_ref=f"ev-replay-{step}")
+                event.set_extra(CORE_REPLY_CONTEXT_EXTRA, {"prepared": {"event_ref": f"ev-replay-{step}", "turn_id": f"t-{step}"}})
+
+                self.assertTrue(
+                    attach_core_reply_wire_compaction(event, req, config=config, runtime=runtime_before)
+                )
+                # Verify companion_v2_read_tool_result is pinned statically in DeferredToolSession!
+                deferred_session = DeferredToolSession.from_tool_set(req.func_tool)
+                wire_tool_names = [t.name for t in deferred_session.wire_tool_set.tools]
+                self.assertIn(READ_TOOL_RESULT_TOOL_NAME, wire_tool_names)
+                self.assertIn("astrbot_tool_search", wire_tool_names)
+                self.assertIn("astrbot_invoke_tool", wire_tool_names)
+                self.assertNotIn("plugin_extra_tool_00", wire_tool_names)
+
+                runner = _FakeRunner430(event, req, turn_msgs)
+                runner.tool_schema_mode = "deferred_tool_search"
+                runner._deferred_pinned_tools = None
+                runner._deferred_tool_session = None
+                self.assertTrue(
+                    install_core_reply_wire_projection(
+                        event,
+                        runner.run_context,
+                        config=config,
+                        compaction_runtime=runtime_before,
+                    )
+                )
+                self.assertIn(READ_TOOL_RESULT_TOOL_NAME, runner._deferred_pinned_tools or ())
+
+                async for _ in runner._recorded_responses(
+                    {"func_tool": deferred_session.wire_tool_set},
+                    contexts=runner.run_context.messages,
+                    streaming=False,
+                ):
+                    pass
+                wire = runner.wire_snapshots[-1]
+                stats = event.get_extra(CORE_WIRE_PROJECTION_EXTRA)["last_stats"]
+
+                # Persisted history is 100% untouched.
+                self.assertEqual(runner.run_context.messages, before_snapshot)
+                self.assertTrue(tool_call_pairing_is_legal(wire))
+                self.assertEqual(stats.tool_results_condensed, 6)
+
+                # Every user/assistant chat message has 0 characters modified!
+                for orig_m, wire_m in zip(turn_msgs, wire):
+                    if orig_m.role in ("user", "assistant"):
+                        self.assertEqual(wire_m.content, orig_m.content)
+
+                if step == 1:
+                    raw_chars = _total_history_chars(turn_msgs)
+                    wire_chars = _total_history_chars(wire)
+                    reduction_ratio = (raw_chars - wire_chars) / raw_chars
+                    self.assertGreaterEqual(reduction_ratio, 0.44, f"ratio={reduction_ratio:.3f}")
+                    self.assertLessEqual(reduction_ratio, 0.76, f"ratio={reduction_ratio:.3f}")
+                    # Sub-threshold (<3500 char) completed tool result stays verbatim under conservative_lossless.
+                    mid_msg = next(m for m in wire if m.role == "tool" and m.tool_call_id == "call_mid_1")
+                    self.assertEqual(mid_msg.content, mid_tool_payload)
+
+                    # Verify every astrbot_tool_search folded to 1 deterministic line + handle.
+                    for ts_cid in ("call_ts_1", "call_ts_2", "call_ts_3"):
+                        ts_msg = next(m for m in wire if m.role == "tool" and m.tool_call_id == ts_cid)
+                        self.assertNotIn("\n", ts_msg.content)
+                        self.assertLessEqual(len(ts_msg.content), 800)
+                        self.assertIn("已检索 8 个工具定义:", ts_msg.content)
+                        self.assertIn(f"{READ_TOOL_RESULT_TOOL_NAME}(handle_id=", ts_msg.content)
+                        handles_by_call[ts_cid] = ts_msg.content.split("handle=", 1)[1].split(" ", 1)[0].rstrip("]")
+
+                    # Verify astrbot_invoke_tool & astr_kb_search folded with unwrapped real tool names.
+                    for cid, expected_tool in (
+                        ("call_inv_1", "web_fetch"),
+                        ("call_inv_2", "companion_v2_calendar_lookup"),
+                        ("call_kb_1", "astr_kb_search"),
+                    ):
+                        t_msg = next(m for m in wire if m.role == "tool" and m.tool_call_id == cid)
+                        self.assertLessEqual(len(t_msg.content), 800)
+                        self.assertIn(f"[condensed tool={expected_tool} ", t_msg.content)
+                        handles_by_call[cid] = t_msg.content.split("handle=", 1)[1].split("]", 1)[0]
+
+                    anchor_len = len(wire) - 1
+                    anchor_digest = _wire_digest(wire, up_to=anchor_len)
+                else:
+                    # Turn T+2..T+10 MUST stay 100% byte-locked to Turn T+1 prefix!
+                    self.assertEqual(
+                        _wire_digest(wire, up_to=anchor_len),
+                        anchor_digest,
+                        f"Prefix hash drifted on Turn T+{step}!",
+                    )
+
+                restore_core_reply_wire_projection(event, runner.run_context)
+                persisted_history.append(Message(role="user", content=prompt_text))
+                persisted_history.append(Message(role="assistant", content=f"第 {step} 轮正常自然回复。"))
+
+            # === Process Restart Simulation (new runtime, empty RAM LRU, same disk CAS) ===
+            runtime_restarted = WireCompactionRuntime(cas_dir=cas_dir)
+            self.assertEqual(len(runtime_restarted.handle_store), 0)
+
+            restart_event = _FakeEvent("qq:FriendMessage:u-replay-1")
+            mark_managed_turn(restart_event, channel="private", event_ref="ev-after-restart")
+            restart_event.set_extra(CORE_REPLY_CONTEXT_EXTRA, {"prepared": {"event_ref": "ev-after-restart", "turn_id": "t-restart"}})
+            restart_req = ProviderRequest(
+                prompt="把刚才查到的工具和文档原文核对一下",
+                contexts=[],  # Even if older messages were compacted away, CAS restores 100% verbatim!
+                conversation=NS(cid="conv-replay-1"),
+                func_tool=ToolSet(tools=list(catalog_tools)),
+            )
+            self.assertTrue(
+                attach_core_reply_wire_compaction(restart_event, restart_req, config=config, runtime=runtime_restarted)
+            )
+            restart_reader = restart_req.func_tool.get_tool(READ_TOOL_RESULT_TOOL_NAME)
+            self.assertIsNotNone(restart_reader)
+            exec_ctx = NS(context=NS(event=restart_event), tool_call_timeout=10)
+
+            async def _read_full(reader_tool, ctx_obj, handle_id: str) -> str:
+                chunks: list[str] = []
+                offset = 0
+                while True:
+                    out = [
+                        res async for res in FunctionToolExecutor.execute(
+                            reader_tool, ctx_obj, handle_id=handle_id, offset=offset, limit=4000,
+                        )
+                    ]
+                    page = json.loads(out[0].content[0].text)
+                    self.assertTrue(page["ok"], page)
+                    chunks.append(page["content"])
+                    if not page["has_more"]:
+                        break
+                    offset = page["next_offset"]
+                return "".join(chunks)
+
+            expected_originals = {
+                "call_ts_1": schema_payloads[0],
+                "call_ts_2": schema_payloads[1],
+                "call_ts_3": schema_payloads[2],
+                "call_inv_1": invoke_payload_1,
+                "call_inv_2": invoke_payload_2,
+                "call_kb_1": kb_payload,
+            }
+            for cid, expected_text in expected_originals.items():
+                recovered = await _read_full(restart_reader, exec_ctx, handles_by_call[cid])
+                self.assertEqual(recovered, expected_text, f"Lossless mismatch after restart for {cid}")
+
+            # Cross-session isolation MUST still hold after restart!
+            other_event = _FakeEvent("qq:FriendMessage:u-other-user")
+            mark_managed_turn(other_event, channel="private", event_ref="ev-other-restart")
+            other_req = ProviderRequest(
+                prompt="尝试跨会话读取",
+                contexts=[],
+                conversation=NS(cid="conv-other"),
+                func_tool=ToolSet(tools=list(catalog_tools)),
+            )
+            attach_core_reply_wire_compaction(other_event, other_req, config=config, runtime=runtime_restarted)
+            other_reader = other_req.func_tool.get_tool(READ_TOOL_RESULT_TOOL_NAME)
+            denied = json.loads(
+                await other_reader.call(NS(context=NS(event=other_event)), handle_id=handles_by_call["call_inv_1"])
+            )
+            self.assertFalse(denied["ok"])
+            self.assertEqual(denied["code"], "handle_not_found_or_expired")
+
+            # Also verify conversation_events / history_loader fallback when disk CAS is absent!
+            history_only_runtime = WireCompactionRuntime(
+                history_loader=lambda _sk: dump_messages(persisted_history[1:], include_temporary=True)
+            )
+            hist_event = _FakeEvent("qq:FriendMessage:u-replay-1")
+            mark_managed_turn(hist_event, channel="private", event_ref="ev-hist-fallback")
+            hist_req = ProviderRequest(
+                prompt="从历史记录回读",
+                contexts=[],
+                conversation=NS(cid="conv-replay-1"),
+                func_tool=ToolSet(tools=list(catalog_tools)),
+            )
+            attach_core_reply_wire_compaction(hist_event, hist_req, config=config, runtime=history_only_runtime)
+            hist_reader = hist_req.func_tool.get_tool(READ_TOOL_RESULT_TOOL_NAME)
+            hist_ctx = NS(context=NS(event=hist_event), tool_call_timeout=10)
+            self.assertEqual(
+                await _read_full(hist_reader, hist_ctx, handles_by_call["call_inv_1"]),
+                invoke_payload_1,
+            )
+            self.assertEqual(
+                await _read_full(hist_reader, hist_ctx, handles_by_call["call_ts_1"]),
+                schema_payloads[0],
+            )
+
+    def test_persistent_tool_result_cas_ttl_capacity_gc_and_clear_scope(self):
+        import tempfile
+        from pathlib import Path
+        from companion_v2.conversation.tool_result_condenser import (
+            PersistentToolResultCAS,
+            ToolResultHandleStore,
+        )
+
+        now_wall = [1_700_000_000.0]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cas = PersistentToolResultCAS(
+                Path(tmpdir) / "tool_result_cas",
+                max_age_seconds=60.0,
+                max_total_bytes=2048,
+                gc_interval_seconds=0.0,
+                wall_clock=lambda: now_wall[0],
+            )
+            store = ToolResultHandleStore(persistent_store=cas, clock=lambda: now_wall[0])
+
+            e1 = store.put("A" * 800, tool_name="t1", scope="qq:FriendMessage:100|cid:c1")
+            now_wall[0] += 1.0
+            e2 = store.put("B" * 800, tool_name="t2", scope="qq:FriendMessage:100|cid:c2")
+            now_wall[0] += 1.0
+            e3 = store.put("C" * 800, tool_name="t3", scope="qq:FriendMessage:200|cid:c9")
+
+            # 超出容量配额自动回收最旧句柄 e1 与孤儿数据块
+            self.assertIsNone(cas.get(e1.handle_id, scope="qq:FriendMessage:100|cid:c1"))
+            self.assertIsNotNone(cas.get(e3.handle_id, scope="qq:FriendMessage:200|cid:c9"))
+
+            # /reset 按作用域前缀清理而不误删其他窗口
+            removed = store.clear_scope("qq:FriendMessage:100", prefix_match=True)
+            self.assertGreaterEqual(removed, 1)
+            self.assertIsNone(cas.get(e2.handle_id, scope="qq:FriendMessage:100|cid:c2"))
+            self.assertIsNotNone(cas.get(e3.handle_id, scope="qq:FriendMessage:200|cid:c9"))
+
+            # TTL 过期在 get() 与 gc() 自动清理
+            now_wall[0] += 120.0
+            self.assertIsNone(cas.get(e3.handle_id, scope="qq:FriendMessage:200|cid:c9"))
+            stats = cas.gc(force=True)
+            self.assertGreaterEqual(stats["removed_blobs"], 1)
 
 
 if __name__ == "__main__":

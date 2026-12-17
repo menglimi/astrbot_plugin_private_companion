@@ -24,6 +24,7 @@ from companion_v2.conversation.tool_result_condenser import (
 from companion_v2.conversation.voice_reply import VoiceReplyPolicy
 from companion_v2.execution.models import SupervisorLimits
 from companion_v2.model_gateway.budget import BudgetSoftPolicy
+from companion_v2.model_gateway.fallbacks import fallback_ids
 from companion_v2.model_gateway.models import Amount, BudgetPolicy, MAX_MODEL_OUTPUT_TOKENS
 from .model_settings import (
     DEFAULT_BACKGROUND_REASONING_POLICY,
@@ -151,19 +152,32 @@ def parse_runtime_compaction_settings(
                 maximum=0.80,
             ),
         )
-        tool_cfg = ToolCondenserConfig(
-            enabled=_boolean(raw_runtime.get("tool_result_compaction_enabled", default_tool_enabled)),
-            threshold_chars=_integer(
-                raw_runtime.get("tool_result_compaction_min_chars", default_tool_min_chars),
-                minimum=100,
-                maximum=100_000,
-            ),
-            max_condensed_chars=_integer(
-                raw_runtime.get("tool_result_compaction_max_chars", default_tool_max_chars),
-                minimum=120,
-                maximum=8_000,
-            ),
+        raw_tool_enabled = _boolean(raw_runtime.get("tool_result_compaction_enabled", default_tool_enabled))
+        raw_tool_min = _integer(
+            raw_runtime.get("tool_result_compaction_min_chars", default_tool_min_chars),
+            minimum=100,
+            maximum=100_000,
         )
+        raw_tool_max = _integer(
+            raw_runtime.get("tool_result_compaction_max_chars", default_tool_max_chars),
+            minimum=120,
+            maximum=8_000,
+        )
+        if conservative_preset:
+            # Selecting ``conservative_lossless`` must actively enable lossless
+            # compaction with the 3500/800 floor even when legacy AstrBot JSON
+            # already materialized the schema defaults (False / 2000 / 600).
+            tool_cfg = ToolCondenserConfig(
+                enabled=True,
+                threshold_chars=max(CONSERVATIVE_LOSSLESS_THRESHOLD_CHARS, raw_tool_min),
+                max_condensed_chars=max(CONSERVATIVE_LOSSLESS_MAX_CONDENSED_CHARS, raw_tool_max),
+            )
+        else:
+            tool_cfg = ToolCondenserConfig(
+                enabled=raw_tool_enabled,
+                threshold_chars=raw_tool_min,
+                max_condensed_chars=raw_tool_max,
+            )
         return RuntimeCompactionSettings(history=history_cfg, tool_result=tool_cfg)
 
     def _safe_bool(key: str, default: bool = False) -> bool:
@@ -184,6 +198,22 @@ def parse_runtime_compaction_settings(
                 return numeric
         return default
 
+    safe_tool_enabled = _safe_bool("tool_result_compaction_enabled", default_tool_enabled)
+    safe_tool_min = _safe_int("tool_result_compaction_min_chars", default_tool_min_chars, minimum=100, maximum=100_000)
+    safe_tool_max = _safe_int("tool_result_compaction_max_chars", default_tool_max_chars, minimum=120, maximum=8_000)
+    if conservative_preset:
+        tool_result_cfg = ToolCondenserConfig(
+            enabled=True,
+            threshold_chars=max(CONSERVATIVE_LOSSLESS_THRESHOLD_CHARS, safe_tool_min),
+            max_condensed_chars=max(CONSERVATIVE_LOSSLESS_MAX_CONDENSED_CHARS, safe_tool_max),
+        )
+    else:
+        tool_result_cfg = ToolCondenserConfig(
+            enabled=safe_tool_enabled,
+            threshold_chars=safe_tool_min,
+            max_condensed_chars=safe_tool_max,
+        )
+
     return RuntimeCompactionSettings(
         history=CompactionConfig(
             enabled=_safe_bool("kv_history_compaction_enabled", False),
@@ -191,11 +221,7 @@ def parse_runtime_compaction_settings(
             max_chars=_safe_int("kv_history_compaction_max_chars", 24000, minimum=500, maximum=500_000),
             target_retain_ratio=_safe_float("kv_history_compaction_step_ratio", 0.20, minimum=0.05, maximum=0.80),
         ),
-        tool_result=ToolCondenserConfig(
-            enabled=_safe_bool("tool_result_compaction_enabled", default_tool_enabled),
-            threshold_chars=_safe_int("tool_result_compaction_min_chars", default_tool_min_chars, minimum=100, maximum=100_000),
-            max_condensed_chars=_safe_int("tool_result_compaction_max_chars", default_tool_max_chars, minimum=120, maximum=8_000),
-        ),
+        tool_result=tool_result_cfg,
     )
 
 
@@ -302,19 +328,46 @@ def _policy_parses(policy_type, section: dict[str, Any]) -> bool:
     return True
 
 
+def normalize_legacy_model_fallback_ids(config: dict[str, Any]) -> bool:
+    """Idempotently migrate legacy string ``model.fallback_provider_ids`` to ``list[str]``.
+
+    Older 7.6.1 configs could leave ``model.fallback_provider_ids`` as ``""`` or
+    a comma/newline-separated string, which violates the ``type: "list"`` schema
+    and causes AstrBot Dashboard plugin config saves to fail with HTTP 400.
+    Only ``model.fallback_provider_ids`` is migrated (``voice_reply.fallback_provider_ids``
+    intentionally remains a string in ``_conf_schema.json``).
+    """
+    if not isinstance(config, dict):
+        return False
+    model = config.get("model")
+    if not isinstance(model, dict) or "fallback_provider_ids" not in model:
+        return False
+    raw = model.get("fallback_provider_ids")
+    if isinstance(raw, list):
+        return False
+    if raw is None or isinstance(raw, (str, tuple)):
+        # Replace the dict slot on ``config`` rather than mutating ``model`` in place
+        # so shallow-copied parse wrappers (e.g., ``MultiHostSettings.parse``) never
+        # silently mutate caller dicts before startup ``repair_legacy_config`` persists.
+        config["model"] = {**model, "fallback_provider_ids": list(fallback_ids(raw, strict=False))}
+        return True
+    return False
+
+
 def repair_host_policy_sections(config: dict[str, Any]) -> dict[str, list[str]]:
-    """Drop known-but-invalid legacy policy values before a mapping save.
+    """Drop known-but-invalid legacy policy values and migrate legacy model fallbacks.
 
     A 6.x -> 7.x upgrade can leave a single stale enum/boolean in
-    ``segmentation`` or ``voice_reply``.  That one value used to block the
-    entire account/role save with a generic ``staging_settings_invalid``.  Keep
-    every valid field, remove only the fields that prevent the policy from
-    parsing, and fall back to the section default if the combination is still
-    invalid.  Returns the removed field names for the save receipt.
+    ``segmentation`` or ``voice_reply``, or a legacy string in
+    ``model.fallback_provider_ids`` (``""`` or comma-separated IDs).  Keep
+    every valid field, migrate/remove only the incompatible fields, and return
+    the repaired field names for the save receipt.
     """
     if not isinstance(config, dict):
         return {}
     repaired: dict[str, list[str]] = {}
+    if normalize_legacy_model_fallback_ids(config):
+        repaired["model"] = ["fallback_provider_ids"]
     for name, policy_type in (("segmentation", SegmentationPolicy),
                               ("voice_reply", VoiceReplyPolicy)):
         if name not in config:

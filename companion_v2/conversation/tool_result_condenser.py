@@ -22,10 +22,19 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 import hashlib
 import json
+import logging
 import math
+import os
+from pathlib import Path
 import re
 import time
 from typing import Any
+import uuid
+
+logger = logging.getLogger(__name__)
+
+_SAFE_HANDLE_ID_RE = re.compile(r"^tr_[0-9a-f_]{8,40}$")
+_SAFE_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 # Pure syntax-only structural anchor detectors (ZERO natural-language wordlists).
@@ -54,7 +63,7 @@ class ToolCondenserConfig:
     max_condensed_chars: int = 600
     ttl_seconds: float = 1800.0
     max_handles: int = 128
-    max_payload_chars: int = 200_000
+    max_payload_chars: int = 262_144
 
     def __post_init__(self) -> None:
         if type(self.enabled) is not bool:
@@ -97,7 +106,7 @@ class ToolCondenserConfig:
         max_condensed_chars: int = CONSERVATIVE_LOSSLESS_MAX_CONDENSED_CHARS,
         ttl_seconds: float = 1800.0,
         max_handles: int = 128,
-        max_payload_chars: int = 200_000,
+        max_payload_chars: int = 262_144,
     ) -> "ToolCondenserConfig":
         """Conservative lossless preset: high >=3500 char floor + 800 char summary + handle recovery."""
         return cls(
@@ -136,16 +145,405 @@ class CondensedToolResult:
     used_summarizer: bool = False
 
 
+def compute_stable_handle_id(
+    payload: str,
+    *,
+    tool_name: str = "",
+    scope: str = "",
+) -> str:
+    """Compute a deterministic session-scoped content-addressed handle ``tr_<sha256[:12]>``."""
+    text = str(payload or "")
+    cleaned_tool = str(tool_name or "").strip()[:64]
+    cleaned_scope = str(scope or "").strip()
+    digest_hex = hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
+    key_digest = hashlib.sha256(
+        f"{cleaned_scope}\0{cleaned_tool}\0{digest_hex}".encode("utf-8", errors="replace")
+    ).hexdigest()
+    return f"tr_{key_digest[:12]}"
+
+
+def _atomic_write_bytes(target: Path, data: bytes) -> None:
+    """Write immutable bytes atomically, deduplicating concurrent identical writes."""
+    if target.is_file():
+        return
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        tmp_path.write_bytes(data)
+        try:
+            os.replace(tmp_path, target)
+        except OSError:
+            if target.is_file():
+                tmp_path.unlink(missing_ok=True)
+                return
+            raise
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+class PersistentToolResultCAS:
+    """Durable disk content-addressed store for lossless tool-result recovery across restarts.
+
+    Layout under ``base_dir``:
+      - ``blobs/<sha256>.txt``: immutable UTF-8 original payload (deduplicated across turns).
+      - ``handles/<scope_hash>/<handle_id>.json``: session-scoped handle metadata record.
+
+    Directories are created lazily on first ``put()`` so disabled configurations
+    perform zero filesystem writes. Bounded by ``max_age_seconds`` TTL and
+    ``max_total_bytes`` capacity with automatic lazy GC and explicit scope reset.
+    """
+
+    DEFAULT_MAX_AGE_SECONDS: float = 7.0 * 86400.0
+    DEFAULT_MAX_TOTAL_BYTES: int = 64 * 1024 * 1024
+    DEFAULT_GC_INTERVAL_SECONDS: float = 300.0
+
+    def __init__(
+        self,
+        base_dir: Path | str,
+        *,
+        max_payload_chars: int = 262_144,
+        max_age_seconds: float = DEFAULT_MAX_AGE_SECONDS,
+        max_total_bytes: int = DEFAULT_MAX_TOTAL_BYTES,
+        gc_interval_seconds: float = DEFAULT_GC_INTERVAL_SECONDS,
+        wall_clock: Callable[[], float] = time.time,
+    ) -> None:
+        self.base_dir = Path(base_dir)
+        self.max_payload_chars = max(1000, int(max_payload_chars))
+        self.max_age_seconds = max(0.0, float(max_age_seconds))
+        self.max_total_bytes = max(1024, int(max_total_bytes))
+        self.gc_interval_seconds = max(0.0, float(gc_interval_seconds))
+        self._wall_clock = wall_clock
+        self._last_gc_at: float = 0.0
+
+    @property
+    def blobs_dir(self) -> Path:
+        return self.base_dir / "blobs"
+
+    @property
+    def handles_dir(self) -> Path:
+        return self.base_dir / "handles"
+
+    @staticmethod
+    def _scope_dir_name(scope: str) -> str:
+        return hashlib.sha256(scope.encode("utf-8", errors="replace")).hexdigest()[:24]
+
+    def put(self, entry: StoredToolResult) -> bool:
+        """Persist ``entry`` losslessly and idempotently on disk."""
+        if (
+            not isinstance(entry, StoredToolResult)
+            or not _SAFE_HANDLE_ID_RE.fullmatch(entry.handle_id)
+            or not _SAFE_SHA256_RE.fullmatch(entry.sha256)
+            or len(entry.payload) > self.max_payload_chars
+        ):
+            return False
+        raw = entry.payload.encode("utf-8", errors="replace")
+        if hashlib.sha256(raw).hexdigest() != entry.sha256:
+            return False
+        try:
+            blob_path = self.blobs_dir / f"{entry.sha256}.txt"
+            _atomic_write_bytes(blob_path, raw)
+            now_wall = float(self._wall_clock())
+            meta = {
+                "handle_id": entry.handle_id,
+                "scope": entry.scope,
+                "tool_name": entry.tool_name,
+                "sha256": entry.sha256,
+                "char_count": entry.char_count,
+                "created_at": now_wall,
+            }
+            meta_bytes = json.dumps(meta, ensure_ascii=False, sort_keys=True).encode("utf-8")
+            scope_dir = self.handles_dir / self._scope_dir_name(entry.scope)
+            meta_path = scope_dir / f"{entry.handle_id}.json"
+            _atomic_write_bytes(meta_path, meta_bytes)
+            if self._gc_due(now_wall):
+                try:
+                    self.gc()
+                except OSError:
+                    pass
+            return True
+        except OSError as error:
+            logger.warning(
+                "[CompanionV2] 工具结果持久 CAS 落盘失败 handle=%s error_type=%s",
+                entry.handle_id,
+                type(error).__name__,
+            )
+            return False
+
+    def get(
+        self,
+        handle_id: str,
+        *,
+        scope: str = "",
+        now: float = 0.0,
+        ttl_seconds: float = 1800.0,
+    ) -> StoredToolResult | None:
+        """Load and integrity-verify a persisted tool payload for ``(scope, handle_id)``."""
+        if not isinstance(handle_id, str):
+            return None
+        cleaned_handle = handle_id.strip()
+        if not _SAFE_HANDLE_ID_RE.fullmatch(cleaned_handle):
+            return None
+        cleaned_scope = str(scope or "").strip()
+        meta_path = self.handles_dir / self._scope_dir_name(cleaned_scope) / f"{cleaned_handle}.json"
+        if not meta_path.is_file():
+            return None
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(meta, dict):
+            return None
+        if (
+            meta.get("handle_id") != cleaned_handle
+            or str(meta.get("scope") or "").strip() != cleaned_scope
+        ):
+            return None
+        created_wall = meta.get("created_at")
+        if (
+            self.max_age_seconds > 0
+            and isinstance(created_wall, (int, float))
+            and not isinstance(created_wall, bool)
+            and (float(self._wall_clock()) - float(created_wall)) > self.max_age_seconds
+        ):
+            try:
+                meta_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return None
+        digest_hex = meta.get("sha256")
+        if not isinstance(digest_hex, str) or not _SAFE_SHA256_RE.fullmatch(digest_hex):
+            return None
+        blob_path = self.blobs_dir / f"{digest_hex}.txt"
+        if not blob_path.is_file():
+            return None
+        try:
+            raw_bytes = blob_path.read_bytes()
+        except OSError:
+            return None
+        if hashlib.sha256(raw_bytes).hexdigest() != digest_hex:
+            return None
+        payload = raw_bytes.decode("utf-8", errors="replace")
+        if len(payload) > self.max_payload_chars:
+            return None
+        expected_chars = meta.get("char_count")
+        if type(expected_chars) is int and expected_chars != len(payload):
+            return None
+        cleaned_tool = str(meta.get("tool_name") or "").strip()[:64]
+        return StoredToolResult(
+            handle_id=cleaned_handle,
+            tool_name=cleaned_tool,
+            payload=payload,
+            char_count=len(payload),
+            sha256=digest_hex,
+            created_at=float(now),
+            expires_at=float(now) + max(0.01, float(ttl_seconds)),
+            scope=cleaned_scope,
+        )
+
+    def _gc_due(self, now_wall: float) -> bool:
+        if self._last_gc_at <= 0.0:
+            return True
+        return (now_wall - self._last_gc_at) >= self.gc_interval_seconds
+
+    def _sweep_orphan_blobs(self, referenced_digests: set[str]) -> tuple[int, int]:
+        removed_blobs = 0
+        reclaimed_bytes = 0
+        if not self.blobs_dir.is_dir():
+            return 0, 0
+        for blob_path in list(self.blobs_dir.iterdir()):
+            if not blob_path.is_file() or blob_path.suffix != ".txt":
+                continue
+            digest_hex = blob_path.stem
+            if digest_hex in referenced_digests:
+                continue
+            try:
+                size = blob_path.stat().st_size
+                blob_path.unlink(missing_ok=True)
+                removed_blobs += 1
+                reclaimed_bytes += size
+            except OSError:
+                continue
+        return removed_blobs, reclaimed_bytes
+
+    def _prune_empty_scope_dirs(self) -> None:
+        if not self.handles_dir.is_dir():
+            return
+        for scope_dir in list(self.handles_dir.iterdir()):
+            if not scope_dir.is_dir():
+                continue
+            try:
+                if not any(scope_dir.iterdir()):
+                    scope_dir.rmdir()
+            except OSError:
+                continue
+
+    def gc(self, *, force: bool = False) -> dict[str, int]:
+        """Evict expired handles, enforce ``max_total_bytes`` LRU cap, and remove orphan blobs."""
+        now_wall = float(self._wall_clock())
+        if not force and not self._gc_due(now_wall):
+            return {"removed_handles": 0, "removed_blobs": 0, "reclaimed_bytes": 0}
+        self._last_gc_at = now_wall
+        removed_handles = 0
+        reclaimed_bytes = 0
+        surviving: list[tuple[float, Path, int, str]] = []
+        if self.handles_dir.is_dir():
+            for scope_dir in list(self.handles_dir.iterdir()):
+                if not scope_dir.is_dir():
+                    continue
+                for meta_path in list(scope_dir.iterdir()):
+                    if not meta_path.is_file() or meta_path.suffix != ".json":
+                        continue
+                    try:
+                        stat = meta_path.stat()
+                        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        try:
+                            reclaimed_bytes += meta_path.stat().st_size if meta_path.is_file() else 0
+                            meta_path.unlink(missing_ok=True)
+                            removed_handles += 1
+                        except OSError:
+                            pass
+                        continue
+                    if not isinstance(meta, dict):
+                        try:
+                            meta_path.unlink(missing_ok=True)
+                            removed_handles += 1
+                            reclaimed_bytes += stat.st_size
+                        except OSError:
+                            pass
+                        continue
+                    created_raw = meta.get("created_at")
+                    created_at = (
+                        float(created_raw)
+                        if isinstance(created_raw, (int, float)) and not isinstance(created_raw, bool)
+                        else float(stat.st_mtime)
+                    )
+                    digest_hex = str(meta.get("sha256") or "")
+                    if self.max_age_seconds > 0 and (now_wall - created_at) > self.max_age_seconds:
+                        try:
+                            meta_path.unlink(missing_ok=True)
+                            removed_handles += 1
+                            reclaimed_bytes += stat.st_size
+                        except OSError:
+                            pass
+                        continue
+                    surviving.append((created_at, meta_path, stat.st_size, digest_hex))
+
+        blob_sizes: dict[str, int] = {}
+        if self.blobs_dir.is_dir():
+            for blob_path in list(self.blobs_dir.iterdir()):
+                if blob_path.is_file() and blob_path.suffix == ".txt":
+                    try:
+                        blob_sizes[blob_path.stem] = blob_path.stat().st_size
+                    except OSError:
+                        pass
+
+        # Enforce total byte cap by evicting oldest handles first (FIFO/LRU by created_at).
+        surviving.sort(key=lambda row: row[0])
+        ref_counts: dict[str, int] = {}
+        total_handle_bytes = 0
+        for _created, _path, h_size, d_hex in surviving:
+            total_handle_bytes += h_size
+            if d_hex:
+                ref_counts[d_hex] = ref_counts.get(d_hex, 0) + 1
+        total_blob_bytes = sum(blob_sizes.get(d_hex, 0) for d_hex in ref_counts)
+        total_bytes = total_handle_bytes + total_blob_bytes
+
+        kept: list[tuple[float, Path, int, str]] = []
+        for idx, row in enumerate(surviving):
+            if total_bytes <= self.max_total_bytes:
+                kept.extend(surviving[idx:])
+                break
+            _created, meta_path, h_size, d_hex = row
+            try:
+                meta_path.unlink(missing_ok=True)
+                removed_handles += 1
+                reclaimed_bytes += h_size
+                total_bytes -= h_size
+                if d_hex and d_hex in ref_counts:
+                    ref_counts[d_hex] -= 1
+                    if ref_counts[d_hex] <= 0:
+                        ref_counts.pop(d_hex, None)
+                        total_bytes -= blob_sizes.get(d_hex, 0)
+            except OSError:
+                kept.append(row)
+
+        referenced = {row[3] for row in kept if row[3]}
+        removed_blobs, blob_reclaimed = self._sweep_orphan_blobs(referenced)
+        reclaimed_bytes += blob_reclaimed
+        self._prune_empty_scope_dirs()
+        return {
+            "removed_handles": removed_handles,
+            "removed_blobs": removed_blobs,
+            "reclaimed_bytes": reclaimed_bytes,
+        }
+
+    def clear_scope(self, scope: str, *, prefix_match: bool = False) -> int:
+        """Delete persisted handles for *scope* (or scopes prefixed by *scope*) and sweep orphan blobs."""
+        cleaned_scope = str(scope or "").strip()
+        if not cleaned_scope or not self.handles_dir.is_dir():
+            return 0
+        removed_handles = 0
+        if not prefix_match:
+            scope_dir = self.handles_dir / self._scope_dir_name(cleaned_scope)
+            if scope_dir.is_dir():
+                for meta_path in list(scope_dir.iterdir()):
+                    if not meta_path.is_file() or meta_path.suffix != ".json":
+                        continue
+                    try:
+                        meta_path.unlink(missing_ok=True)
+                        removed_handles += 1
+                    except OSError:
+                        pass
+        else:
+            for scope_dir in list(self.handles_dir.iterdir()):
+                if not scope_dir.is_dir():
+                    continue
+                for meta_path in list(scope_dir.iterdir()):
+                    if not meta_path.is_file() or meta_path.suffix != ".json":
+                        continue
+                    try:
+                        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        continue
+                    meta_scope = str(meta.get("scope") or "").strip() if isinstance(meta, dict) else ""
+                    if meta_scope == cleaned_scope or meta_scope.startswith(cleaned_scope + "|"):
+                        try:
+                            meta_path.unlink(missing_ok=True)
+                            removed_handles += 1
+                        except OSError:
+                            pass
+        if removed_handles > 0:
+            referenced: set[str] = set()
+            for scope_dir in list(self.handles_dir.iterdir()):
+                if not scope_dir.is_dir():
+                    continue
+                for meta_path in list(scope_dir.iterdir()):
+                    if not meta_path.is_file() or meta_path.suffix != ".json":
+                        continue
+                    try:
+                        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        continue
+                    if isinstance(meta, dict) and isinstance(meta.get("sha256"), str):
+                        referenced.add(meta["sha256"])
+            self._sweep_orphan_blobs(referenced)
+            self._prune_empty_scope_dirs()
+        return removed_handles
+
+
 class ToolResultHandleStore:
-    """Bounded in-memory LRU + TTL store for oversized original tool payloads."""
+    """Bounded in-memory LRU + TTL store with optional durable disk CAS backing."""
 
     def __init__(
         self,
         *,
         ttl_seconds: float = 1800.0,
         max_handles: int = 128,
-        max_payload_chars: int = 200_000,
+        max_payload_chars: int = 262_144,
         clock: Callable[[], float] = time.monotonic,
+        persistent_store: PersistentToolResultCAS | None = None,
     ) -> None:
         self.ttl_seconds = max(0.01, float(ttl_seconds))
         self.max_handles = max(1, int(max_handles))
@@ -153,6 +551,7 @@ class ToolResultHandleStore:
         self._clock = clock
         self._seq = 0
         self._entries: OrderedDict[tuple[str, str], StoredToolResult] = OrderedDict()
+        self.persistent_store: PersistentToolResultCAS | None = persistent_store
 
     def prune_expired(self) -> int:
         now = float(self._clock())
@@ -173,17 +572,18 @@ class ToolResultHandleStore:
         self.prune_expired()
         text = str(payload or "")
         if len(text) > self.max_payload_chars:
-            text = text[: self.max_payload_chars]
+            raise ValueError("tool result exceeds the lossless handle budget")
         now = float(self._clock())
         eff_ttl = self.ttl_seconds if ttl_seconds is None else max(0.01, float(ttl_seconds))
         cleaned_tool = str(tool_name or "").strip()[:64]
         cleaned_scope = str(scope or "").strip()
         digest_hex = hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
         if stable_handle:
-            key_digest = hashlib.sha256(
-                f"{cleaned_scope}\0{cleaned_tool}\0{digest_hex}".encode("utf-8", errors="replace")
-            ).hexdigest()
-            handle_id = f"tr_{key_digest[:12]}"
+            handle_id = compute_stable_handle_id(
+                text,
+                tool_name=cleaned_tool,
+                scope=cleaned_scope,
+            )
         else:
             self._seq += 1
             handle_id = f"tr_{digest_hex[:10]}_{self._seq:x}"
@@ -202,21 +602,68 @@ class ToolResultHandleStore:
         self._entries.move_to_end(entry_key)
         while len(self._entries) > self.max_handles:
             self._entries.popitem(last=False)
+        if self.persistent_store is not None:
+            self.persistent_store.put(entry)
         return entry
+
+    def get_persistent(self, handle_id: str, *, scope: str = "") -> StoredToolResult | None:
+        """Read directly from durable disk CAS (ignoring in-memory TTL/LRU eviction)."""
+        if self.persistent_store is None:
+            return None
+        return self.persistent_store.get(
+            handle_id,
+            scope=scope,
+            now=float(self._clock()),
+            ttl_seconds=self.ttl_seconds,
+        )
 
     def get(self, handle_id: str, *, scope: str = "") -> StoredToolResult | None:
         if not isinstance(handle_id, str) or not handle_id.strip():
             return None
-        entry_key = (str(scope or "").strip(), handle_id.strip())
+        cleaned_scope = str(scope or "").strip()
+        cleaned_handle = handle_id.strip()
+        entry_key = (cleaned_scope, cleaned_handle)
         entry = self._entries.get(entry_key)
-        if entry is None:
-            return None
         now = float(self._clock())
-        if now >= entry.expires_at:
+        if entry is not None:
+            if now < entry.expires_at:
+                self._entries.move_to_end(entry_key)
+                return entry
             self._entries.pop(entry_key, None)
-            return None
-        self._entries.move_to_end(entry_key)
-        return entry
+        if self.persistent_store is not None:
+            restored = self.persistent_store.get(
+                cleaned_handle,
+                scope=cleaned_scope,
+                now=now,
+                ttl_seconds=self.ttl_seconds,
+            )
+            if restored is not None:
+                self._entries[entry_key] = restored
+                self._entries.move_to_end(entry_key)
+                while len(self._entries) > self.max_handles:
+                    self._entries.popitem(last=False)
+                return restored
+        return None
+
+    def clear_scope(self, scope: str, *, prefix_match: bool = False) -> int:
+        """Remove in-memory and durable disk CAS handles for a reset conversation scope."""
+        cleaned = str(scope or "").strip()
+        if not cleaned:
+            return 0
+        to_remove = [
+            key
+            for key in self._entries
+            if key[0] == cleaned or (prefix_match and key[0].startswith(cleaned + "|"))
+        ]
+        for key in to_remove:
+            self._entries.pop(key, None)
+        disk_removed = 0
+        if self.persistent_store is not None:
+            try:
+                disk_removed = self.persistent_store.clear_scope(cleaned, prefix_match=prefix_match)
+            except OSError:
+                disk_removed = 0
+        return len(to_remove) + disk_removed
 
     def __len__(self) -> int:
         self.prune_expired()
@@ -240,6 +687,11 @@ class ToolResultHandleStore:
                 "handle_id": str(handle_id or ""),
                 "content": "",
             }
+        return self.read_entry(entry, keyword=keyword, offset=offset, limit=limit)
+
+    @staticmethod
+    def read_entry(entry, *, keyword="", offset=0, limit=1200):
+        """Slice one exact record verified against the active request by its owner."""
         safe_offset = max(0, int(offset))
         safe_limit = max(1, min(16000, int(limit)))
         cleaned_kw = str(keyword or "").strip()
@@ -274,6 +726,8 @@ class ToolResultHandleStore:
                 "mode": "keyword",
                 "handle_id": entry.handle_id,
                 "tool_name": entry.tool_name,
+                "sha256": entry.sha256,
+                "original_chars": entry.char_count,
                 "keyword": cleaned_kw,
                 "match_count": len(matched_chunks),
                 "offset": safe_offset,
@@ -290,6 +744,8 @@ class ToolResultHandleStore:
             "mode": "slice",
             "handle_id": entry.handle_id,
             "tool_name": entry.tool_name,
+            "sha256": entry.sha256,
+            "original_chars": entry.char_count,
             "offset": safe_offset,
             "next_offset": next_offset,
             "total_chars": entry.char_count,
@@ -331,6 +787,83 @@ def _extract_structural_anchors(payload: str, *, max_refs: int = 6) -> list[str]
         except Exception:
             pass
     return refs
+
+
+def condense_tool_search_schema_payload(
+    payload: str,
+    *,
+    handle_id: str,
+    tool_name: str = "astrbot_tool_search",
+    max_chars: int = 800,
+    lookup_tool_name: str = "read_tool_result",
+) -> str | None:
+    """Fold a completed-turn tool-search JSON schema result into one deterministic index line.
+
+    Returns ``None`` when ``payload`` is not a recognized tool-search schema object
+    (so callers can fall back to generic condensing or keep short non-schema messages).
+    """
+    stripped = str(payload or "").strip()
+    if not stripped.startswith("{"):
+        return None
+    try:
+        parsed = json.loads(stripped)
+    except ValueError:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    matches = parsed.get("matches")
+    if not isinstance(matches, list):
+        return None
+
+    tool_names: list[str] = []
+    seen: set[str] = set()
+    for item in matches:
+        if not isinstance(item, Mapping):
+            continue
+        raw_name = item.get("name")
+        if isinstance(raw_name, str) and raw_name.strip():
+            cleaned = raw_name.strip()
+            if cleaned not in seen:
+                seen.add(cleaned)
+                tool_names.append(cleaned)
+    if not tool_names and "total_deferred" not in parsed and "returned" not in parsed:
+        return None
+
+    budget = max(120, int(max_chars))
+    resolved_tool = str(tool_name or "astrbot_tool_search").strip() or "astrbot_tool_search"
+    resolved_lookup = str(lookup_tool_name or "read_tool_result").strip() or "read_tool_result"
+    count = len(tool_names)
+    prefix = f"[condensed tool={resolved_tool} chars={len(payload)} handle={handle_id} | 已检索 {count} 个工具定义"
+    suffix = f"; 需参数时可再次调用 {resolved_tool} 或 {resolved_lookup}(handle_id=\"{handle_id}\")]"
+    if not tool_names:
+        rendered = f"{prefix}{suffix}"
+        return rendered if len(rendered) <= budget else f"[condensed tool={resolved_tool} chars={len(payload)} handle={handle_id}]"[:budget]
+
+    # Fit as many matched tool names as possible on one deterministic line while
+    # always preserving the handle and lookup hint inside ``budget``.
+    sep = ": "
+    avail = budget - len(prefix) - len(sep) - len(suffix)
+    if avail <= 6:
+        minimal = f"[condensed tool={resolved_tool} chars={len(payload)} handle={handle_id}]"
+        return minimal[:budget]
+
+    chosen: list[str] = []
+    used = 0
+    truncated = False
+    for name in tool_names:
+        piece = name if not chosen else f", {name}"
+        reserve = 5 if len(chosen) + 1 < len(tool_names) else 0
+        if used + len(piece) + reserve <= avail:
+            chosen.append(name)
+            used += len(piece)
+        else:
+            truncated = True
+            break
+    if not chosen:
+        names_str = tool_names[0][: max(1, avail - 3)] + "..."
+    else:
+        names_str = ", ".join(chosen) + (", ..." if truncated else "")
+    return f"{prefix}{sep}{names_str}{suffix}"
 
 
 def deterministic_condense_payload(
@@ -432,7 +965,12 @@ class ToolResultCondenser:
         """Deterministically condense ``payload`` synchronously when enabled and oversized."""
         text = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False)
         orig_len = len(text)
-        if not self.config.enabled or orig_len <= self.config.threshold_chars:
+        if (
+            not self.config.enabled
+            or orig_len <= self.config.threshold_chars
+            or orig_len > min(self.config.max_payload_chars, self.store.max_payload_chars)
+            or text.startswith("[condensed")
+        ):
             return CondensedToolResult(
                 condensed=False,
                 text=text,
@@ -486,7 +1024,12 @@ class ToolResultCondenser:
             )
         text = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False)
         orig_len = len(text)
-        if not self.config.enabled or orig_len <= self.config.threshold_chars:
+        if (
+            not self.config.enabled
+            or orig_len <= self.config.threshold_chars
+            or orig_len > min(self.config.max_payload_chars, self.store.max_payload_chars)
+            or text.startswith("[condensed")
+        ):
             return CondensedToolResult(
                 condensed=False,
                 text=text,
@@ -591,11 +1134,14 @@ async def condense_tool_result(
 
 __all__ = [
     "CondensedToolResult",
+    "PersistentToolResultCAS",
     "StoredToolResult",
     "ToolCondenserConfig",
     "ToolResultCondenser",
     "ToolResultHandleStore",
+    "compute_stable_handle_id",
     "condense_tool_result",
+    "condense_tool_search_schema_payload",
     "deterministic_condense_payload",
     "read_tool_result",
 ]

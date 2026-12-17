@@ -2,9 +2,19 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
+import json
+from pathlib import Path
 import unittest
 
-from astrbot_host.settings import HostSettings, repair_host_policy_sections
+from astrbot_host.model_settings import requested_fallback_ids
+from astrbot_host.settings import (
+    HostSettings,
+    normalize_legacy_model_fallback_ids,
+    repair_host_policy_sections,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 class LegacyHostSettingsTests(unittest.TestCase):
@@ -34,6 +44,77 @@ class LegacyHostSettingsTests(unittest.TestCase):
         self.assertEqual(parsed.segmentation.max_segments, 5)
         self.assertEqual(parsed.voice_reply_policy.probability, 0.5)
         self.assertEqual(parsed.voice_reply_policy.trigger_mode, "always")
+
+    def test_legacy_string_model_fallback_provider_ids_migrates_idempotently_and_passes_dashboard_schema(self):
+        # 1. Empty string "" -> [] (7.6.1 -> 7.6.4 legacy upgrade) while preserving voice_reply string field.
+        cfg_empty = {
+            "model": {
+                "provider_id": "primary-a",
+                "fallback_provider_id": "legacy-backup",
+                "fallback_provider_ids": "",
+            },
+            "voice_reply": {
+                "fallback_provider_ids": "",
+                "ja_fallback_provider_ids": "tts-a,tts-b",
+            },
+        }
+        schema = json.loads((REPO_ROOT / "_conf_schema.json").read_text(encoding="utf-8-sig"))
+        from astrbot.dashboard.services.config_service import validate_config
+
+        # Before migration: AstrBot Dashboard rejects model.fallback_provider_ids="" (HTTP 400).
+        pre_errors, _ = validate_config(deepcopy(cfg_empty), schema, is_core=False)
+        self.assertTrue(
+            any("fallback_provider_ids" in err for err in pre_errors),
+            f"Expected schema validation error before migration, got: {pre_errors}",
+        )
+
+        # First repair migrates model.fallback_provider_ids -> [] without touching voice_reply strings.
+        repaired = repair_host_policy_sections(cfg_empty)
+        self.assertEqual(repaired, {"model": ["fallback_provider_ids"]})
+        self.assertEqual(cfg_empty["model"]["fallback_provider_ids"], [])
+        self.assertEqual(cfg_empty["voice_reply"]["fallback_provider_ids"], "")
+        self.assertEqual(cfg_empty["voice_reply"]["ja_fallback_provider_ids"], "tts-a,tts-b")
+
+        # After migration: AstrBot Dashboard schema validation passes with 0 errors (HTTP 200 OK).
+        post_errors, _ = validate_config(deepcopy(cfg_empty), schema, is_core=False)
+        self.assertEqual(post_errors, [])
+        # Legacy single fallback_provider_id still takes effect when list is empty.
+        self.assertEqual(HostSettings.parse(cfg_empty).fallback_provider_id, "legacy-backup")
+
+        # Idempotent on second call: no further mutations reported.
+        self.assertEqual(repair_host_policy_sections(cfg_empty), {})
+        self.assertFalse(normalize_legacy_model_fallback_ids(cfg_empty))
+
+        # 2. Comma/newline-separated string -> deduplicated list[str], preserving order.
+        cfg_csv = {
+            "model": {
+                "provider_id": "primary-a",
+                "fallback_provider_ids": " backup-1 , backup-2，backup-1\nbackup-3 ",
+            }
+        }
+        self.assertTrue(normalize_legacy_model_fallback_ids(cfg_csv))
+        self.assertEqual(
+            cfg_csv["model"]["fallback_provider_ids"],
+            ["backup-1", "backup-2", "backup-3"],
+        )
+        self.assertFalse(normalize_legacy_model_fallback_ids(cfg_csv))
+        self.assertEqual(
+            HostSettings.parse(cfg_csv).fallback_provider_id,
+            "backup-1\nbackup-2\nbackup-3",
+        )
+        csv_errors, _ = validate_config(deepcopy(cfg_csv), schema, is_core=False)
+        self.assertEqual(csv_errors, [])
+
+        # 3. API payload helper tolerates legacy string while rejecting invalid types or dual keys.
+        self.assertEqual(requested_fallback_ids({"fallback_provider_ids": ""}, {}), ())
+        self.assertEqual(
+            requested_fallback_ids({"fallback_provider_ids": "b1, b2, b1"}, {}),
+            ("b1", "b2"),
+        )
+        with self.assertRaises(ValueError):
+            requested_fallback_ids({"fallback_provider_ids": 123}, {})
+        with self.assertRaises(ValueError):
+            requested_fallback_ids({"fallback_provider_ids": ["b1"], "fallback_provider_id": "b1"}, {})
 
 
 if __name__ == "__main__":

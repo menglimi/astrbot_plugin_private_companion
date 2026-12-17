@@ -39,7 +39,7 @@ from .qq_pre_reply_reaction import (
     normalize_picker_mode,
     read_settings as read_qq_pre_reply_reaction_settings,
 )
-from .settings import DEFAULT_GROUP_MAX_TOOL_STEPS, GROUP_MAX_TOOL_STEPS_MAX
+from .settings import DEFAULT_GROUP_MAX_TOOL_STEPS, GROUP_MAX_TOOL_STEPS_MAX, parse_runtime_compaction_settings
 from .service_balance import (NEWAPI_DEFAULT_DIVISOR, configured_balance_port,
                               configured_balance_source, display_amount,
                               balance_observation_data, balance_failure_data,
@@ -62,8 +62,13 @@ POKE_FIELDS = frozenset(("enabled", "trigger_probability", "replies", "back_prob
                          "tool_max_times", "tool_rate_limit_per_min",
                          "poke_pacing_min_ms", "poke_pacing_max_ms"))
 FORWARD_FIELDS = frozenset(("max_forwards", "max_nodes", "max_depth", "parse_nested"))
+TOOL_RESULT_LIMITS = {
+    "tool_result_compaction_min_chars": (100, 100_000),
+    "tool_result_compaction_max_chars": (120, 8_000),
+}
 GROUP_TOOL_BUDGET_FIELDS = frozenset(("group_max_tool_steps", "group_tool_discovery_enabled",
-                                      "tool_result_compaction_preset"))
+                                      "tool_result_compaction_preset", "tool_result_compaction_enabled",
+                                      *TOOL_RESULT_LIMITS))
 TOOL_RESULT_COMPACTION_PRESETS = ("off", "conservative_lossless")
 QQ_REACTION_FIELDS = frozenset((
     "enabled",
@@ -330,8 +335,12 @@ class HostOptionsWebAPI:
             compaction = ("conservative_lossless"
                           if isinstance(raw_compaction, str)
                           and raw_compaction.strip().lower() == "conservative_lossless" else "off")
+            tool = parse_runtime_compaction_settings(config).tool_result
             group_tool_budget = {"group_max_tool_steps": raw_group_steps,
                                  "group_tool_discovery_enabled": discovery,
+                                 "tool_result_compaction_enabled": tool.enabled,
+                                 "tool_result_compaction_min_chars": tool.threshold_chars,
+                                 "tool_result_compaction_max_chars": tool.max_condensed_chars,
                                  "tool_result_compaction_preset": compaction}
         except (TaskError, TypeError, ValueError) as error:
             raise TaskError("host_options_invalid", "check the host voice, received-poke and forward settings") from error
@@ -615,15 +624,33 @@ class HostOptionsWebAPI:
                 if type(steps) is not int or not 0 <= steps <= GROUP_MAX_TOOL_STEPS_MAX:
                     raise TaskError("host_options_invalid", "group_max_tool_steps must be an integer between 0 and 256")
                 section["group_max_tool_steps"] = steps
-            if "group_tool_discovery_enabled" in changes:
-                if type(changes["group_tool_discovery_enabled"]) is not bool:
-                    raise TaskError("host_options_invalid", "group_tool_discovery_enabled must be boolean")
-                section["group_tool_discovery_enabled"] = changes["group_tool_discovery_enabled"]
+            for key in ("group_tool_discovery_enabled", "tool_result_compaction_enabled"):
+                if key in changes:
+                    if type(changes[key]) is not bool:
+                        raise TaskError("host_options_invalid", f"{key} must be boolean")
+                    section[key] = changes[key]
+            for key, (low, high) in TOOL_RESULT_LIMITS.items():
+                if key in changes:
+                    if type(changes[key]) is not int or not low <= changes[key] <= high:
+                        raise TaskError("host_options_invalid", f"{key} must be an integer between {low} and {high}")
+                    section[key] = changes[key]
             if "tool_result_compaction_preset" in changes:
                 if changes["tool_result_compaction_preset"] not in TOOL_RESULT_COMPACTION_PRESETS:
                     raise TaskError("host_options_invalid",
                                     "tool_result_compaction_preset must be off or conservative_lossless")
                 section["tool_result_compaction_preset"] = changes["tool_result_compaction_preset"]
+                if (
+                    changes["tool_result_compaction_preset"] == "conservative_lossless"
+                    and "tool_result_compaction_enabled" not in changes
+                    and section.get("tool_result_compaction_enabled") is False
+                ):
+                    section["tool_result_compaction_enabled"] = True
+            elif (
+                changes.get("tool_result_compaction_enabled") is False
+                and isinstance(section.get("tool_result_compaction_preset"), str)
+                and section["tool_result_compaction_preset"].strip().lower() == "conservative_lossless"
+            ):
+                section["tool_result_compaction_preset"] = "off"
             try:
                 self._validate_host_settings(candidate)
             except (TaskError, TypeError, ValueError) as error:
