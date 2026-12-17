@@ -3,6 +3,7 @@
 import json
 import unittest
 
+from companion_v2.adapters.astrbot.model_wire import build_wire
 from companion_v2.conversation.flow import ConversationPolicy
 from companion_v2.conversation.foreground import BackgroundPromptTrigger
 from companion_v2.conversation.segmentation import LLM_SEGMENT_MARKER, SegmentationPolicy
@@ -53,7 +54,7 @@ class ProactiveHistoryLimitTests(ContactScheduleFixture, unittest.IsolatedAsynci
     async def test_configured_limits_reach_the_compose_snapshot(self):
         app = await self.enabled()
         self.settings(app, {"dedup_enabled": False, "generation_history_limit": 1,
-                            "history_max_chars": 8192}).unwrap()
+                            "cache_sharing_proactive": False, "history_max_chars": 8192}).unwrap()
         self.assertEqual(self.preferences(app).values["generation_history_limit"], 1)
         await self.confirmed(app, "one")
         await self.confirmed(app, "two")
@@ -65,7 +66,7 @@ class ProactiveHistoryLimitTests(ContactScheduleFixture, unittest.IsolatedAsynci
         self.advance(app, 1)
         await self.confirmed(app, "three")
         materials = [m for m in self.called[-1].original.context.materials if m.owner == "delivery.history"]
-        self.assertLessEqual(len(materials), 1)
+        self.assertEqual(len(materials), 1)
 
     async def test_history_window_defaults_to_eight_rounds(self):
         app = await self.enabled()
@@ -112,15 +113,13 @@ class ProactiveHistoryLimitTests(ContactScheduleFixture, unittest.IsolatedAsynci
             self.advance(app, 1)
 
         await self.contact(app, self.opportunity("history-retention-check"))
-        request = self.contact_calls()[-1].original
-        dialogue = [item.payload for item in request.context.materials
-                    if item.purpose == "recent_private_dialogue"]
-        self.assertTrue(any("吃了啦" in payload for payload in dialogue))
-        history = [item for item in request.context.materials if item.purpose in (
-            "recent_private_dialogue", "confirmed_background_message", "dedup_candidate")]
-        self.assertLessEqual(len(history), 8)
-        self.assertLessEqual(sum(len(item.payload) for item in history),
-                             self.preferences(app).values["history_max_chars"])
+        envelope = self.contact_calls()[-1]
+        messages = build_wire(envelope).messages
+        self.assertTrue(any(m["role"] == "user" and "吃了啦" in m["content"] for m in messages))
+        history = envelope.original.multi_turn_history
+        limits = self.preferences(app).values
+        self.assertLessEqual(len(history), limits["cache_sharing_history_turns"])
+        self.assertLessEqual(sum(len(text) for _, text in history), limits["history_max_chars"])
 
     async def test_user_answer_survives_when_the_same_turn_has_too_many_reply_segments(self):
         segmentation = SegmentationPolicy(enabled=True, llm_controlled=True, rules_enabled=False)

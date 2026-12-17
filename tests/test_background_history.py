@@ -5,6 +5,7 @@ import json
 import unittest
 from unittest.mock import patch
 
+from companion_v2.adapters.astrbot.model_wire import build_wire
 from companion_v2.agenda.models import AgendaTarget, Schedule
 from companion_v2.conversation.flow import ConversationPolicy
 from companion_v2.execution.models import TaskError
@@ -87,9 +88,9 @@ class BackgroundHistoryTests(ContactScheduleFixture, unittest.IsolatedAsyncioTes
         self.model_behavior = None
         third = (await self.contact(app, self.opportunity("after-revocation"))).unwrap().task
         await self.delivery_state(app, third.task_id, "delivered")
-        hist_materials = [m for m in self.called[-1].original.context.materials if m.owner == "delivery.history"]
-        self.assertEqual(len(hist_materials), 1)
-        self.assertEqual(json.loads(hist_materials[0].payload)["text"], "第二条独立确认的主动消息。")
+        wire = build_wire(self.contact_calls()[-1])
+        history = [m["content"] for m in wire.messages if m["role"] == "assistant"]
+        self.assertEqual(history, ["第二条独立确认的主动消息。"])
 
     async def test_history_withdrawal_during_foreground_generation_discards_derived_reply(self):
         host = await self.start(self.host(policy=ConversationPolicy(0, 0, 180, 0)))
@@ -228,8 +229,9 @@ class BackgroundHistoryTests(ContactScheduleFixture, unittest.IsolatedAsyncioTes
         await self.until(lambda: app.runtime.read_one("SELECT COUNT(*) FROM execution_attempts WHERE lane = 'background' AND slot_held = 1", ())[0] == 0)
         task = (await self.contact(app)).unwrap().task
         await self.delivery_state(app, task.task_id, "delivered")
-        history = [json.loads(m.payload) for m in self.contact_calls()[0].original.context.materials if m.owner == "delivery.history"]
-        self.assertEqual([item["text"] for item in history], ["约好提醒喝水"])
+        wire = build_wire(self.contact_calls()[0])
+        history = [m["content"] for m in wire.messages if m["role"] == "assistant"]
+        self.assertEqual(history, ["约好提醒喝水"])
         batch = host.receive(self.event("after-reminder")).unwrap()
         await self.done(app, batch)
         history = [json.loads(m.payload) for m in self.called[-1].original.context.materials if m.owner == "delivery.history"]

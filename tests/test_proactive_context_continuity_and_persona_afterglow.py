@@ -762,7 +762,8 @@ class ProactiveCachePrefixAndAfterglowTests(ContactScheduleFixture, unittest.Iso
     async def test_separated_history_budgets_preserve_dialogue_and_cap_proactive_monologue(self):
         host = await self.start(self.host(policy=ConversationPolicy(0, 0, 180, 0)))
         app = host.application
-        self.settings(app, {"enabled": True, "dedup_enabled": False, "max_contacts_24h": 50}).unwrap()
+        self.settings(app, {"enabled": True, "dedup_enabled": False, "max_contacts_24h": 50,
+                            "cache_sharing_proactive": False}).unwrap()
         # Seed 7 real private dialogue turns.
         for idx in range(7):
             batch = host.receive(self.event(f"dlg-{idx}", text=f"真实对话第{idx}句")).unwrap()

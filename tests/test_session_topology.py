@@ -700,6 +700,8 @@ class SharedTopologyBindingTests(GroupFixture, unittest.IsolatedAsyncioTestCase)
         context = self.controller.authority.context(self.controller.settings.targets[0].target_id, "星缘")
         self.assertEqual(context.scope.native_scope_id, "200")
         self.assertEqual(context.actor.subject.subject_id, "onebot-user:200")
+        # Account binding runs in the background after the shared host starts.
+        await self.controller.session.account_recovery.refresh(wait=True)
         app = self.controller.session.application
         self.assertIn(context.key, app.life_runtime.routines)
         self.assertIsNotNone(app.life_runtime.routines[context.key].instruction)
