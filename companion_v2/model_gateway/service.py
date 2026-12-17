@@ -103,7 +103,41 @@ BACKGROUND_TRANSIENT_TRANSPORT_ERRORS = frozenset({
     "APIConnectionError", "RemoteProtocolError",
 })
 BACKGROUND_EMPTY_PARSE_ERRORS = frozenset({"EmptyModelOutputError"})
-BACKGROUND_WIRE_RETRY_FORMATS = frozenset({"proactive_contact", "role_expression_learning"})
+_NON_STRUCTURED_RETRY_FORMATS = frozenset({"conversation", "memory_reflection"})
+
+
+def is_background_structured_format(output_format: object) -> bool:
+    """Return True for every non-interactive structured JSON background format.
+
+    Interactive foreground ``conversation`` and raw-capture ``memory_reflection``
+    (which owns its own durable repair queue) are excluded; all other host
+    structured formats automatically qualify for same-channel format retry before
+    falling back to another provider.
+    """
+    return (
+        isinstance(output_format, str)
+        and bool(output_format)
+        and output_format not in _NON_STRUCTURED_RETRY_FORMATS
+    )
+
+
+BACKGROUND_WIRE_RETRY_FORMATS = frozenset({
+    "calendar_planning",
+    "proactive_contact",
+    "proactive_plan",
+    "role_expression_learning",
+    "role_expression_review",
+    "poke_reply",
+    "role_self_review",
+    "role_growth_progress",
+    "journal",
+    "journal_derivatives",
+    "journal_selection",
+    "role_reading",
+    "content_authoring",
+    "image_review",
+    "screen_interpretation",
+})
 BACKGROUND_VALIDATION_RETRY_FORMATS = frozenset({
     "calendar_planning", "role_state", "phone_action", *BACKGROUND_WIRE_RETRY_FORMATS,
 })
@@ -244,9 +278,10 @@ class _PhoneFormatRejected(Exception):
 
 
 class _BackgroundFormatRejected(Exception):
-    def __init__(self, provider_position: int, timeout_seconds: float):
+    def __init__(self, provider_position: int, timeout_seconds: float, providers: tuple = ()):
         self.provider_position = provider_position
         self.timeout_seconds = timeout_seconds
+        self.providers = providers
 
 
 class BackgroundValidationError(Exception):
@@ -327,8 +362,7 @@ class LocalModelGateway:
         # reference. Continue with the exact request frozen into the plan so
         # ModelSession's first-round context check compares like with like.
         original = session.plan.envelope.original
-        retry_format = (original.output_format in BACKGROUND_WIRE_RETRY_FORMATS
-                        and isinstance(original.event, BackgroundPromptTrigger)
+        retry_format = (is_background_structured_format(original.output_format)
                         and session.plan.audit["profile"]["lane"] == Lane.BACKGROUND.value)
         return await session.generate(original, allow_ceiling_retry=allow_ceiling_retry,
                                       allow_background_format_retry=retry_format)
@@ -355,9 +389,7 @@ class LocalModelGateway:
         is_background_lane = (
             registration is not None and registration.definition.lane is Lane.BACKGROUND
         )
-        if (request.output_format == "conversation"
-                or request.output_format not in BACKGROUND_VALIDATION_RETRY_FORMATS
-                or not isinstance(request.event, BackgroundPromptTrigger)
+        if (not is_background_structured_format(request.output_format)
                 or not is_background_lane):
             raise ValueError(
                 "bounded validation retries are permitted strictly for non-interactive background structured tasks"
@@ -689,13 +721,28 @@ class LocalModelGateway:
                 (request.user_instruction + "\n\n" + feedback)
                 if request.user_instruction else feedback
             )
-            retry = replace(envelope, original=replace(request, user_instruction=retry_user_instruction))
+            task_kind = plan.audit["profile"]["kind"]
+            fallback_mode = ""
+            if request.output_format == "poke_reply":
+                fallback_mode = "poke_reply"
+            elif task_kind == "proactive.compose" and request.output_format == "proactive_contact":
+                fallback_mode = (
+                    "proactive_write"
+                    if "发送决定由前一步负责" in (request.user_instruction or "")
+                    else "proactive_contact"
+                )
+            retry = replace(
+                envelope,
+                original=replace(request, user_instruction=retry_user_instruction),
+                plain_text_fallback_mode=fallback_mode,
+            )
             logger.warning(
                 "[CompanionV2] 后台结构化输出无法解析 JSON，附校验反馈重试 1 次 task=%s output_format=%s",
                 run.task.task_id, request.output_format,
             )
+            retry_providers = error.providers or tuple(enumerate(plan.providers))[error.provider_position:]
             return await self._generate_chain(
-                run, plan, retry, retry_round, tuple(enumerate(plan.providers))[error.provider_position:],
+                run, plan, retry, retry_round, retry_providers,
                 allow_fallback=True, allow_ceiling_retry=False, allow_background_format_retry=False,
                 retry_round=True, record_deferral=False, timeout_seconds=error.timeout_seconds,
                 begin_round=lambda: self._begin_round(run, plan, retry, retry_round))
@@ -1283,12 +1330,13 @@ class LocalModelGateway:
                         continue
                     logger.warning(
                         "[CompanionV2] 模型结果无法确认 task=%s kind=%s round=%d provider=%s "
-                        "phase=%s failure=%s parse_state=%s finish_reason=%s completion_present=%s "
+                        "phase=%s failure=%s parse_state=%s wire_shape=%s finish_reason=%s completion_present=%s "
                         "raw_chars=%s parsed_chars=%s visible_chars=%s prefix_committed=%s",
                         run.task.task_id, plan.audit["profile"]["kind"], round_no + 1,
                         provider.binding.provider, phase,
                         failure.value if failure is not None else "unclassified",
                         diagnostics.parse_state if diagnostics is not None else "unavailable",
+                        diagnostics.wire_shape if diagnostics is not None and diagnostics.wire_shape else "unavailable",
                         diagnostics.finish_reason if diagnostics is not None else "unavailable",
                         diagnostics.completion_present if diagnostics is not None else "unavailable",
                         diagnostics.raw.chars if diagnostics is not None and diagnostics.raw is not None else "unavailable",
@@ -1303,14 +1351,15 @@ class LocalModelGateway:
                         if seconds >= 5:
                             raise _PhoneFormatRejected(provider_position, seconds)
                     if (round_no == 0 and allow_background_format_retry
-                            and envelope.original.output_format in BACKGROUND_VALIDATION_RETRY_FORMATS
+                            and is_background_structured_format(envelope.original.output_format)
                             and failure is ModelFailure.WIRE_DECODE and usage_known and not prefix_committed
-                            and not envelope.tools and not response.tool_calls
-                            and (response.response_format_downgraded or envelope.original.response_format == "text")):
+                            and not envelope.tools and not response.tool_calls):
                         remaining = (run.task.spec.deadline_at - self.tasks.now()).total_seconds()
                         seconds = min(plan.audit["timeout_seconds"], remaining - VALIDATION_RETRY_MIN_SECONDS)
                         if seconds >= VALIDATION_RETRY_MIN_SECONDS:
-                            raise _BackgroundFormatRejected(provider_position, seconds)
+                            raise _BackgroundFormatRejected(
+                                provider_position, seconds, ordered_providers[attempt_idx:],
+                            )
                     if (has_next_fallback and not prefix_committed and not response.tool_calls
                             and failure is ModelFailure.WIRE_DECODE and usage_known):
                         # 结构化任务拿不到合法 JSON，但这次调用的用量已由 Provider 确认：

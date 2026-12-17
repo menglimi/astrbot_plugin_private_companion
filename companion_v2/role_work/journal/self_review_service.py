@@ -65,6 +65,7 @@ OUTPUT_FAILURE_RETRY_SECONDS = 6 * 3600
 CONFIG_FAILURE_RETRY_SECONDS = 3600
 TRANSIENT_FAILURE_RETRY_SECONDS = 5 * 60
 SELF_REVIEW_BUDGET_SECONDS = 180
+SELF_REVIEW_MAX_BUDGET_SECONDS = 600
 SELF_REVIEW_MARGIN_SECONDS = 30
 SELF_REVIEW_PROVIDER_TIMEOUT_SECONDS = SELF_REVIEW_BUDGET_SECONDS - SELF_REVIEW_MARGIN_SECONDS
 
@@ -107,7 +108,9 @@ def parse_output(raw, *, allowed_evidence, now, allowed_signal_ids=None):
             allowed_signal_ids=allowed_signal_ids,
         )
     except ValueError as error:
-        raise TaskError("self_review_output_invalid", str(error) or "self-review output is invalid") from error
+        subcode = str(error) or "invalid_output"
+        logger.warning("[CompanionV2] 自我复盘契约校验失败 code=self_review_output_invalid subcode=%s", subcode)
+        raise TaskError("self_review_output_invalid", subcode) from error
 
 
 class SelfReviewService:
@@ -127,7 +130,7 @@ class SelfReviewService:
         self.closed = False
         self.registrations = (TaskRegistration(TaskDefinition(KIND, OWNER, "role.self_review.read",
             Lane.BACKGROUND, side_effect=SideEffect.LOCAL, binding=ProviderBinding(OWNER, "local", "1", "review-1"),
-            timeout_seconds=SELF_REVIEW_BUDGET_SECONDS, max_attempts=1, concurrency=1), self.validate),)
+            timeout_seconds=SELF_REVIEW_MAX_BUDGET_SECONDS, max_attempts=1, concurrency=1), self.validate),)
 
     def attach(self, app):
         self.app, self.tasks, self.gateway = app, app.tasks, app.gateway
@@ -199,6 +202,31 @@ class SelfReviewService:
             raise TaskError("self_review_material_changed", "reviewed behaviour changed or was withdrawn")
         return True
 
+    def _task_budget_seconds(self, context, at) -> int:
+        configured_timeout = SELF_REVIEW_PROVIDER_TIMEOUT_SECONDS
+        router = getattr(self.gateway, "router", None)
+        if router is not None and KIND in getattr(router, "profiles", {}):
+            try:
+                config_svc = getattr(router, "configuration", None)
+                if config_svc is not None:
+                    from companion_v2.configuration.models import ConfigTarget
+                    snapshot = config_svc.read(
+                        context.actor,
+                        target=ConfigTarget.for_window(context.scope, context.role_binding.role),
+                        group_id="model." + KIND,
+                        observed_at=at,
+                    ).unwrap()
+                    timeout_field = snapshot.fields.get("model." + KIND + ".timeout_seconds")
+                    raw_timeout = timeout_field.value if timeout_field is not None else None
+                    if type(raw_timeout) is int and raw_timeout > 0:
+                        configured_timeout = raw_timeout
+            except Exception:
+                pass
+        return min(
+            SELF_REVIEW_MAX_BUDGET_SECONDS,
+            max(SELF_REVIEW_BUDGET_SECONDS, int(configured_timeout) + SELF_REVIEW_MARGIN_SECONDS),
+        )
+
     async def run(self, context, instruction, *, prepared_job=None):
         if self.closed:
             raise TaskError("self_review_closed", "self-review worker is stopped")
@@ -216,6 +244,7 @@ class SelfReviewService:
         def _reserve_task_sync():
             if self.operations.get(identifier).is_success:
                 return False
+            budget_seconds = self._task_budget_seconds(context, job["at"])
             with self.runtime.transaction():
                 reservation = require(self.operations.reserve(OperationRef(identifier, OWNER, context.scope,
                     VersionRef(identifier, 1), identifier),
@@ -225,7 +254,7 @@ class SelfReviewService:
                 self.pending[identifier] = {**job, "request_key": request_key}
                 try:
                     require(self.tasks.submit(TaskSpec(identifier, context, KIND, request_key, identifier,
-                        job["at"], job["at"] + timedelta(seconds=SELF_REVIEW_BUDGET_SECONDS))))
+                        job["at"], job["at"] + timedelta(seconds=budget_seconds))))
                 except BaseException:
                     self.pending.pop(identifier, None)
                     raise
@@ -237,10 +266,19 @@ class SelfReviewService:
         try:
             result = require(await self.runner.run(context, identifier))
             state = result.task.state
+            # Prefer the runner's specific owner failure code (e.g.
+            # ``self_review_output_invalid``) over the supervisor's generic stop
+            # reason (``worker_error``) so deterministic output failures activate
+            # the 6-hour backoff instead of hot-looping every 5 minutes.
+            raw_code = (
+                getattr(result, "failure_code", None)
+                or getattr(result, "code", None)
+                or result.task.reason
+            )
             # ``owner_result`` is the supervisor's success receipt, not a reason
             # the page should show next to a completed run.
             reason = (None if state in ("succeeded", "completed")
-                      or result.task.reason == "owner_result" else result.task.reason)
+                      or raw_code == "owner_result" else raw_code)
             report = {"state": state, "task_id": identifier, "code": reason}
             self.results[context.key] = report
             return report
@@ -311,14 +349,39 @@ class SelfReviewService:
             channel=PrefixChannel.STATE_MAINTENANCE,
             role_instruction=job["instruction"],
         )
-        completion = await self.gateway.generate(run, request)
-        try:
-            if completion.draft is None:
+        from companion_v2.model_gateway.service import BackgroundValidationError
+
+        allowed_handles = evidence_handles(job["window"])
+        allowed_signals = {item["signal_id"] for item in active_rules} if active_rules else set()
+
+        def _validate_self_review(completion_item):
+            if completion_item.draft is None:
                 raise TaskError("self_review_output_invalid", "self-review needs a complete response")
-            allowed_signals = {item["signal_id"] for item in active_rules} if active_rules else set()
-            output = parse_output(completion.draft.text,
-                allowed_evidence=evidence_handles(job["window"]), now=self.tasks.now(),
-                allowed_signal_ids=allowed_signals)
+            try:
+                return parse_output(
+                    completion_item.draft.text,
+                    allowed_evidence=allowed_handles,
+                    now=self.tasks.now(),
+                    allowed_signal_ids=allowed_signals,
+                )
+            except TaskError as error:
+                if error.code == "self_review_output_invalid":
+                    detail = str(error) or "invalid_shape"
+                    raise BackgroundValidationError(
+                        error,
+                        f"自我复盘输出不符合 JSON 契约（{detail}）。请直接输出包含 summary 和 guidance 的单个 JSON 对象。",
+                        parsed_json=(detail != "invalid_json"),
+                    ) from error
+                raise
+
+        completion = None
+        try:
+            completion, output = await self.gateway.generate_with_validation_retry(
+                run,
+                request,
+                _validate_self_review,
+                before_retry=lambda: self.guard(context, job["instruction"]),
+            )
             await self.guard(context, job["instruction"])
 
             def _commit_review_sync():
@@ -364,7 +427,7 @@ class SelfReviewService:
             return TaskResult("succeeded", effect="committed", result_ref=run_id,
                 receipt_ref=run.task.task_id, operation_id=run.task.task_id)
         except BaseException:
-            if run.task.task_id not in self.committed:
+            if completion is not None and run.task.task_id not in self.committed:
                 await asyncio.to_thread(self.gateway.ledger.discard, completion.call_id)
             raise
 
@@ -479,8 +542,15 @@ class SelfReviewService:
     def _routing_signature(self):
         return routing_change_signature(getattr(self, "app", None))
 
+    def _backoff(self):
+        backoff = getattr(self, "_config_backoff", None)
+        if backoff is None:
+            backoff = ConfigErrorBackoff(base_seconds=300, max_seconds=3600, log_interval_seconds=3600)
+            self._config_backoff = backoff
+        return backoff
+
     def _record_config_backoff(self, key, at, code):
-        retry_at, should_log = self._config_backoff.record_failure(
+        retry_at, should_log = self._backoff().record_failure(
             key,
             at,
             code=code,
@@ -499,6 +569,7 @@ class SelfReviewService:
         if self.closed:
             return
         now = self.tasks.now()
+        backoff = self._backoff()
         for key, worker in tuple(self.workers.items()):
             if worker.done():
                 del self.workers[key]
@@ -516,7 +587,7 @@ class SelfReviewService:
                         if isinstance(result_payload, dict) and is_permanent_model_config_error(result_payload):
                             self._record_config_backoff(key, now, str(result_payload.get("code") or ""))
                         else:
-                            self._config_backoff.record_success(key)
+                            backoff.record_success(key)
         if self.workers or KIND not in self.gateway.router.profiles:
             return
         bindings = tuple(self.app.state_maintenance.bindings.values())
@@ -528,7 +599,7 @@ class SelfReviewService:
             context, instruction, _ = bindings[self.cursor % len(bindings)]
             self.cursor += 1
             at = self.tasks.now()
-            if self._config_backoff.detect_recovery(context.key, signature=current_sig):
+            if backoff.detect_recovery(context.key, signature=current_sig):
                 self.next_checks.pop(context.key, None)
             if context.scope.kind is not ScopeKind.PRIVATE or self.next_checks.get(context.key, at) > at:
                 continue

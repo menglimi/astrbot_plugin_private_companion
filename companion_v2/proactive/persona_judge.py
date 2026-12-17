@@ -339,6 +339,7 @@ def judge_request(job, *, prompt_overrides=None, shared_system_prefix=None, mult
                             SealedForegroundContext(tuple(materials), (), ()),
                             PROACTIVE_SHARED_SYSTEM_INSTRUCTION,
                             job["context"].role_binding, output_format=OUTPUT_FORMAT,
+                            response_format="json_object",
                             user_instruction=round_guidance)
     if shared_system_prefix:
         from .cache_sharing import apply_cache_sharing

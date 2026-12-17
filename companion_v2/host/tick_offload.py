@@ -51,6 +51,7 @@ from companion_v2.host.background import BackgroundCoordinator
 from companion_v2.memory.checkpoints import MemoryCheckpointRecovery
 from companion_v2.memory.reflection_jobs import MemoryReflectionJobs
 from companion_v2.memory.scheduling import MemorySchedule, next_due as memory_next_due
+from companion_v2.model_gateway.failures import is_permanent_model_config_error
 from companion_v2.references.daily_outfit import DailyOutfitPhotos
 from companion_v2.role_work.growth.progress import (
     GrowthProgressService,
@@ -1233,9 +1234,26 @@ def stage_state_maintenance(sm: StateMaintenance) -> StagedOffload | None:
             and isinstance(started_monotonic, (int, float))
             and (monotonic() - started_monotonic) < _STATE_BINDING_BOOT_GRACE_SECONDS
         )
+        current_sig = sm._routing_signature()
         for row in rows:
             sm._scan_after = (row["next_at"], row["context_key"])
             now = sm.tasks.now()
+            if sm._config_backoff.detect_recovery(row["context_key"], signature=current_sig):
+                sm._preflight_checks.pop(row["context_key"], None)
+                now_stamp = stamp(now)
+                if row["next_at"] > now_stamp:
+                    with sm.runtime.transaction() as connection:
+                        connection.execute(
+                            """UPDATE role_state_schedules SET next_at = ?
+                            WHERE context_key = ? AND revision = ?""",
+                            (now_stamp, row["context_key"], row["revision"]),
+                        )
+                    row = sm.runtime.read_one(
+                        "SELECT * FROM role_state_schedules WHERE context_key = ?",
+                        (row["context_key"],),
+                    )
+                    if row is None:
+                        continue
             if sm._preflight_checks.get(row["context_key"], now) > now:
                 continue
             context = sm._restore_schedule_context(row)
@@ -1351,7 +1369,7 @@ def stage_state_maintenance(sm: StateMaintenance) -> StagedOffload | None:
             except TaskError as error:
                 if is_supervisor_fencing_error(error):
                     raise
-                sm._record_preflight(row, context, state="blocked", code=error.code, stage=stage)
+                sm._record_preflight(row, context, state="blocked", code=error.code, stage=stage, error=error)
                 continue
         if len(rows) < 16:
             sm._scan_after = None
@@ -1638,6 +1656,8 @@ def stage_self_review(sr: SelfReviewService) -> StagedOffload | None:
         return None
     if sr.closed:
         return StagedOffload("skip")
+    now = sr.tasks.now()
+    backoff = sr._backoff()
     for key, worker in tuple(sr.workers.items()):
         if worker.done():
             del sr.workers[key]
@@ -1646,15 +1666,29 @@ def stage_self_review(sr: SelfReviewService) -> StagedOffload | None:
                 if error:
                     code = self_review_failure_code(error)
                     sr.results[key] = {"state": "failed", "code": code}
-                    sr.next_checks[key] = sr.tasks.now() + timedelta(seconds=self_review_retry_delay(code))
+                    if is_permanent_model_config_error(error):
+                        sr._record_config_backoff(key, now, code)
+                    else:
+                        sr.next_checks[key] = now + timedelta(seconds=self_review_retry_delay(code))
+                else:
+                    result_payload = sr.results.get(key)
+                    if isinstance(result_payload, dict) and is_permanent_model_config_error(result_payload):
+                        sr._record_config_backoff(key, now, str(result_payload.get("code") or ""))
+                    else:
+                        backoff.record_success(key)
     if sr.workers or SELF_REVIEW_KIND not in sr.gateway.router.profiles:
         return StagedOffload("skip")
     bindings = tuple(sr.app.state_maintenance.bindings.values())
     if not bindings:
         sr.next_checks.clear()
         return StagedOffload("skip")
+    current_sig = sr._routing_signature()
     at_check = sr.tasks.now()
     step_count = min(16, len(bindings))
+    for offset in range(step_count):
+        cand_ctx = bindings[(sr.cursor + offset) % len(bindings)][0]
+        if backoff.detect_recovery(cand_ctx.key, signature=current_sig):
+            sr.next_checks.pop(cand_ctx.key, None)
     if not any(
         bindings[(sr.cursor + offset) % len(bindings)][0].scope.kind is ScopeKind.PRIVATE
         and sr.next_checks.get(bindings[(sr.cursor + offset) % len(bindings)][0].key, at_check) <= at_check
@@ -1668,6 +1702,8 @@ def stage_self_review(sr: SelfReviewService) -> StagedOffload | None:
             context, instruction, _ = bindings[sr.cursor % len(bindings)]
             sr.cursor += 1
             at = sr.tasks.now()
+            if backoff.detect_recovery(context.key, signature=current_sig):
+                sr.next_checks.pop(context.key, None)
             if context.scope.kind is not ScopeKind.PRIVATE or sr.next_checks.get(context.key, at) > at:
                 continue
             sr.next_checks[context.key] = at + timedelta(seconds=30)
@@ -1683,6 +1719,10 @@ def stage_self_review(sr: SelfReviewService) -> StagedOffload | None:
             except TaskError as error:
                 sr.results[context.key] = {"state": "blocked", "code": error.code}
                 sr._record_failure(context, "blocked", error.code, at)
+                if is_permanent_model_config_error(error):
+                    sr._record_config_backoff(context.key, at, error.code)
+                else:
+                    sr.next_checks[context.key] = at + timedelta(seconds=self_review_retry_delay(error.code))
         return None
 
     def apply_self_review(chosen):

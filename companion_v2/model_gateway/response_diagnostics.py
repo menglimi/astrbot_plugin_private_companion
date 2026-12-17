@@ -10,10 +10,55 @@ from .failures import ModelFailure
 
 
 _MARKUP = re.compile(r"<\s*(?:/?\s*[a-z_][\w.:-]*|\|)|&&[^&\r\n]{1,80}&&", re.I)
+_WHOLE_FENCE_RE = re.compile(r"\A```[A-Za-z0-9_+.-]*[ \t]*\r?\n?(.*?)\r?\n?```[ \t]*\Z", re.S)
+_INLINE_FENCE_JSON_RE = re.compile(r"```[A-Za-z0-9_+.-]*[ \t]*\r?\n?[ \t]*[\{\[]", re.S)
+_PARTIAL_JSON_RE = re.compile(r'\{\s*["\']|\[\s*(?:["\'{0-9-]|true\b|false\b|null\b)')
+_PARTIAL_ARRAY_START_RE = re.compile(r'\A\[\s*(?:["\'{0-9-]|true\b|false\b|null\b|\])')
 PARSE_STATES = frozenset({"not_received", "raw_observed", "native_parsed", "native_rejected",
     "stream_rejected", "contract_rejected", "validated", "salvaged", "tools", "captured", "refusal"})
 FINISH_REASONS = frozenset({"missing", "stop", "length", "tool_calls", "function_call",
     "content_filter", "unknown"})
+WIRE_SHAPES = frozenset({
+    "empty",
+    "plain_text",
+    "fenced_json",
+    "partial_json",
+    "non_object_json",
+    "json_object",
+})
+
+
+def classify_wire_shape(text) -> str | None:
+    """Return a privacy-safe structural classification of raw wire text without storing body text."""
+    if type(text) is not str:
+        return None
+    stripped = text.strip()
+    if not stripped:
+        return "empty"
+    if len(stripped) <= 65536:
+        try:
+            value = json.loads(stripped)
+        except (ValueError, RecursionError):
+            pass
+        else:
+            return "json_object" if type(value) is dict else "non_object_json"
+    whole_fence = _WHOLE_FENCE_RE.match(stripped)
+    if whole_fence is not None:
+        inner = whole_fence.group(1).strip()
+        if inner.startswith(("{", "[")):
+            return "fenced_json"
+        if len(inner) <= 65536:
+            try:
+                json.loads(inner)
+            except (ValueError, RecursionError):
+                pass
+            else:
+                return "fenced_json"
+    if "```" in stripped and _INLINE_FENCE_JSON_RE.search(stripped) is not None:
+        return "fenced_json"
+    if stripped.startswith("{") or _PARTIAL_ARRAY_START_RE.match(stripped) is not None or _PARTIAL_JSON_RE.search(stripped) is not None:
+        return "partial_json"
+    return "plain_text"
 
 
 @dataclass(frozen=True)
@@ -59,6 +104,7 @@ class ResponseDiagnostics:
     error_type: str | None = None
     error_code: str | None = None
     status_code: int | None = None
+    wire_shape: str | None = None
 
     def __post_init__(self):
         if (type(self.completion_present) is not bool or self.finish_reason not in FINISH_REASONS
@@ -72,7 +118,11 @@ class ResponseDiagnostics:
                     or re.fullmatch(r"[a-z0-9_.-]{1,80}", self.error_code) is None)
                 or self.status_code is not None and (type(self.status_code) is not int
                     or not 100 <= self.status_code <= 599)
-                or not self.completion_present and any(value is not None for value in (self.raw, self.parsed, self.visible))):
+                or self.wire_shape is not None and (type(self.wire_shape) is not str
+                    or self.wire_shape not in WIRE_SHAPES)
+                or not self.completion_present and any(
+                    value is not None for value in (self.raw, self.parsed, self.visible, self.wire_shape)
+                )):
             raise ValueError("response diagnostics require fixed classifications and body-free summaries")
 
     def to_record(self):
@@ -82,7 +132,8 @@ class ResponseDiagnostics:
             "parsed": asdict(self.parsed) if self.parsed is not None else None,
             "visible": asdict(self.visible) if self.visible is not None else None,
             "failure_code": self.failure.value if self.failure is not None else None,
-            "error_type": self.error_type, "error_code": self.error_code, "status_code": self.status_code}
+            "error_type": self.error_type, "error_code": self.error_code,
+            "status_code": self.status_code, "wire_shape": self.wire_shape}
 
 
 def checked_response_diagnostics(raw):
@@ -98,7 +149,7 @@ def checked_response_diagnostics(raw):
         result = ResponseDiagnostics(value["completion_present"], value["finish_reason"], value["parse_state"],
             **summaries, failure=ModelFailure(value["failure_code"]) if value["failure_code"] is not None else None,
             error_type=value.get("error_type"), error_code=value.get("error_code"),
-            status_code=value.get("status_code"))
+            status_code=value.get("status_code"), wire_shape=value.get("wire_shape"))
         return result.to_record()
     except (KeyError, TypeError, ValueError, RecursionError):
         return None

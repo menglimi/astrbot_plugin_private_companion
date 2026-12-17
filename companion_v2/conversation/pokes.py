@@ -557,8 +557,15 @@ class PokeReplyModel:
             )
         material = PromptMaterial(MODEL_REPLY_OWNER, "native_poke_notice", notice_text)
         prompt_text = CONTEXT_STREAM_PROMPT if context_mode else MODEL_REPLY_PROMPT
-        request = PromptRequest(trigger, job.role_instruction,
-            SealedForegroundContext((material,), (), ()), prompt_text, job.context.role_binding)
+        request = PromptRequest(
+            trigger,
+            job.role_instruction,
+            SealedForegroundContext((material,), (), ()),
+            prompt_text,
+            job.context.role_binding,
+            output_format="poke_reply",
+            response_format="json_object",
+        )
         try:
             completion = await self.gateway.generate(run, request)
         except TaskError as error:

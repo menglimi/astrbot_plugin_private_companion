@@ -600,17 +600,10 @@ window.CompanionModelsPage = (() => {
   const STREAMING_POLICY_OPTIONS = [
     {
       value: "inherit",
-      label: "跟随任务默认（推荐）",
+      label: "跟随主配置（推荐）",
       badge: "默认",
       badgeTone: "g",
-      desc: "结构化后台任务默认非流式、长生成后台任务按各任务默认值执行，保持稳定解析与兼容性。",
-    },
-    {
-      value: "off",
-      label: "关闭后台流式",
-      badge: "更稳定",
-      badgeTone: "",
-      desc: "所有非交互后台任务统一采用非流式响应，减少中转站流式断片与网关超时抖动。",
+      desc: "跟随当前 Provider 与主配置流式传输策略，保持原生流式与前缀缓存命中。",
     },
     {
       value: "on",
@@ -618,6 +611,13 @@ window.CompanionModelsPage = (() => {
       badge: "防长连接超时",
       badgeTone: "a",
       desc: "对必须走 SSE 流式或长生成容易被代理 524 断开的兼容中转站，统一强制后台任务走流式接收。",
+    },
+    {
+      value: "off",
+      label: "关闭后台流式（非流式）",
+      badge: "按需可选",
+      badgeTone: "",
+      desc: "将非交互后台结构化 JSON 任务显式切为非流式请求，仅在个别不支持 SSE 的中转站按需选用。",
     },
   ];
   const STREAMING_POLICY_SET = new Set(STREAMING_POLICY_OPTIONS.map(o => o.value));

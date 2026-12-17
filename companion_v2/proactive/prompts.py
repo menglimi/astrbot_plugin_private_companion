@@ -3,6 +3,8 @@
 from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 import json
+import logging
+import math
 import re
 from zoneinfo import ZoneInfo
 
@@ -43,6 +45,9 @@ from .news_events import SOURCE_OWNER as NEWS_SOURCE_OWNER
 from .reminder_events import SOURCE_OWNER as REMINDER_SOURCE_OWNER
 from .prompt_templates import (EXPRESSION_INSTRUCTION, LENGTH_INSTRUCTION, NEWS_LENGTH_INSTRUCTION,
                                NEWS_SHARING_INSTRUCTION, effective_template)
+
+
+logger = logging.getLogger(__name__)
 
 
 def local_time_fields(at, timezone_name, annual_calendars=(), *, holiday_country="CN"):
@@ -746,6 +751,7 @@ def request_for(job, records, preferences, history=(), *, last_reply=None, reply
     return PromptRequest(trigger, stable_role_instruction, SealedForegroundContext(tuple(materials), (), ()),
                           PROACTIVE_SHARED_SYSTEM_INSTRUCTION,
                           context.role_binding, output_format="proactive_contact",
+                          response_format="json_object",
                           user_instruction=variable_instruction)
 
 
@@ -949,37 +955,191 @@ def extract_proactive_self_check(data):
     risk = raw.get("intrusive_risk")
     decision = raw.get("send_decision")
     reason = raw.get("reason", "")
+    if type(risk) is str:
+        risk = risk.strip().lower()
+    if type(decision) is str:
+        decision = decision.strip().lower()
+    if reason is None:
+        reason = ""
     if (type(in_char) is not bool
             or type(risk) is not str or risk not in SELF_CHECK_RISKS
             or type(decision) is not str or decision not in SELF_CHECK_DECISIONS
-            or type(reason) is not str or len(reason) > 240):
+            or type(reason) is not str):
         return None
     return {
         "in_character": in_char,
         "intrusive_risk": risk,
         "send_decision": decision,
-        "reason": reason.strip(),
+        "reason": reason.strip()[:240],
     }
 
 
-def contact_output(text, *, official_alert=None, require_confidence=False):
+_PROACTIVE_BOOL_FIELDS = (
+    "voice_intent", "poke_intent", "visual_worthy", "visual_scene_worthy", "voice_worthy",
+)
+_PROACTIVE_OPTIONAL_TEXT_FIELDS = (
+    "reaction_intent", "image_prompt", "voice_text", "image_subject_mode", "skip_reason",
+    "coverage", "coverage_quote",
+)
+
+
+def _allowed_contact_fields(*, official_alert=None, staged_write=False):
+    if staged_write:
+        return {
+            "text", "reaction_intent", "image_prompt", "voice_intent", "voice_text", "poke_intent",
+            "visual_worthy", "visual_scene_worthy", "image_subject_mode", "voice_worthy",
+            "coverage", "coverage_quote", "self_check",
+        }
+    allowed = {
+        "decision", "text", "reaction_intent", "image_prompt", "voice_intent", "voice_text", "poke_intent",
+        "visual_worthy", "visual_scene_worthy", "image_subject_mode", "voice_worthy", "self_check",
+        "decision_confidence", "skip_reason",
+    }
+    if official_alert is not None:
+        allowed.update({"coverage", "coverage_quote"})
+    return allowed
+
+
+def _coerce_bool_flag(raw):
+    if type(raw) is bool:
+        return raw
+    if type(raw) is str:
+        cleaned = raw.strip().lower()
+        if cleaned in ("true", "1", "yes"):
+            return True
+        if cleaned in ("false", "0", "no"):
+            return False
+    return None
+
+
+def _coerce_confidence(raw):
+    if raw is None or type(raw) is bool:
+        return None
+    numeric = None
+    if type(raw) in (int, float):
+        numeric = float(raw)
+    elif type(raw) is str:
+        cleaned = raw.strip()
+        if cleaned:
+            try:
+                numeric = float(cleaned)
+            except ValueError:
+                numeric = None
+    if numeric is None or not math.isfinite(numeric):
+        return None
+    if numeric > 1.0 and numeric <= 100.0:
+        numeric = numeric / 100.0
+    return max(0.0, min(1.0, numeric))
+
+
+def coerce_contact_decision_data(raw_data, *, official_alert=None, staged_write=False):
+    """Leniently normalize minor LLM wire drift in proactive contact JSON.
+
+    Strips unknown auxiliary keys, drops empty optional placeholders emitted by
+    strict-schema relays (e.g. ``skip_reason: ""``, ``voice_text: ""``), coerces
+    boolean/confidence formatting, drops malformed optional ``self_check`` /
+    media hints, and preserves explicit ``send`` vs ``skip`` intent cleanly.
+    """
+    if not isinstance(raw_data, dict):
+        return raw_data
+    allowed = _allowed_contact_fields(official_alert=official_alert, staged_write=staged_write)
+    unknown = sorted(set(raw_data) - allowed)
+    if unknown:
+        logger.debug("ignoring unknown proactive contact keys: %s", unknown)
+    filtered = {key: value for key, value in raw_data.items() if key in allowed}
+    required = {"text"} if staged_write else {"decision", "text"}
+    data = normalize_contact_decision_data(filtered, required_keys=required)
+
+    if not staged_write:
+        raw_decision = data.get("decision")
+        if type(raw_decision) is str:
+            data["decision"] = raw_decision.strip().lower()
+        if "decision_confidence" in data:
+            coerced_conf = _coerce_confidence(data["decision_confidence"])
+            if coerced_conf is None:
+                logger.debug("dropping malformed proactive decision_confidence=%r", data["decision_confidence"])
+                data.pop("decision_confidence", None)
+            else:
+                data["decision_confidence"] = coerced_conf
+
+    if "self_check" in data:
+        extracted_check = extract_proactive_self_check(data)
+        if extracted_check is None:
+            logger.debug("dropping malformed optional proactive self_check")
+            data.pop("self_check", None)
+        else:
+            data["self_check"] = extracted_check
+
+    for flag_name in _PROACTIVE_BOOL_FIELDS:
+        if flag_name not in data:
+            continue
+        coerced_flag = _coerce_bool_flag(data[flag_name])
+        if coerced_flag is None:
+            logger.debug("dropping malformed proactive boolean flag %s=%r", flag_name, data[flag_name])
+            data.pop(flag_name, None)
+        else:
+            data[flag_name] = coerced_flag
+
+    for text_field in _PROACTIVE_OPTIONAL_TEXT_FIELDS:
+        if text_field not in data:
+            continue
+        val = data[text_field]
+        if type(val) is not str or not val.strip():
+            data.pop(text_field, None)
+        else:
+            cleaned = val.strip()
+            limit = 1024 if text_field == "coverage_quote" else 2000
+            data[text_field] = cleaned[:limit]
+
+    effective_decision = "send" if staged_write else data.get("decision")
+    if effective_decision == "skip":
+        if isinstance(data.get("text"), str) and data["text"]:
+            if data["text"].strip():
+                logger.debug("clearing model commentary text on explicit proactive skip")
+            data["text"] = ""
+        elif "text" not in data or data.get("text") is None:
+            data["text"] = ""
+        if "skip_reason" in data:
+            reason_val = str(data["skip_reason"]).strip().lower()
+            data["skip_reason"] = reason_val if reason_val in SKIP_REASONS else "other"
+        for field_name in (*_PROACTIVE_BOOL_FIELDS, "reaction_intent", "voice_text",
+                           "image_prompt", "image_subject_mode"):
+            data.pop(field_name, None)
+    elif effective_decision == "send":
+        data.pop("skip_reason", None)
+        if isinstance(data.get("text"), str) and len(data["text"]) > 65536:
+            data["text"] = data["text"][:65536]
+        if "image_subject_mode" in data:
+            mode_val = data["image_subject_mode"].strip().lower()
+            if mode_val in PROACTIVE_IMAGE_SUBJECT_MODES:
+                data["image_subject_mode"] = mode_val
+            else:
+                logger.debug("dropping unknown proactive image_subject_mode=%r", data["image_subject_mode"])
+                data.pop("image_subject_mode", None)
+        if "voice_text" in data and data.get("voice_intent") is not True and data.get("voice_worthy") is not True:
+            logger.debug("dropping orphan voice_text because voice_intent/voice_worthy are not true")
+            data.pop("voice_text", None)
+
+    return data
+
+
+def contact_output(text, *, official_alert=None, require_confidence=False, tolerate_minor=False):
     try:
         raw_data = parse_contact_json_object(text, required_keys=("decision", "text"))
     except ValueError as error:
         raise ValueError("contact output must use its explicit decision and bounded text contract") from error
-    allowed = {
-        "decision", "text", "reaction_intent", "image_prompt", "voice_intent", "voice_text", "poke_intent",
-        "visual_worthy", "visual_scene_worthy", "image_subject_mode", "voice_worthy", "self_check",
-    }
-    allowed.update(("decision_confidence", "skip_reason"))
-    if official_alert is not None:
-        allowed.update({"coverage", "coverage_quote"})
-    if not isinstance(raw_data, dict) or set(raw_data) - allowed:
+    if not isinstance(raw_data, dict):
         raise ValueError("contact output must use its explicit decision and bounded text contract")
+    allowed = _allowed_contact_fields(official_alert=official_alert, staged_write=False)
     required = {"decision", "text"}
-    # Normalize optional fields explicitly emitted as null/None by strict-schema or
-    # degraded providers while keeping required keys strictly validated.
-    data = normalize_contact_decision_data(raw_data, required_keys=required)
+    if tolerate_minor:
+        data = coerce_contact_decision_data(raw_data, official_alert=official_alert, staged_write=False)
+    else:
+        if set(raw_data) - allowed:
+            raise ValueError("contact output must use its explicit decision and bounded text contract")
+        # Normalize optional fields explicitly emitted as null/None by strict-schema or
+        # degraded providers while keeping required keys strictly validated.
+        data = normalize_contact_decision_data(raw_data, required_keys=required)
     confidence = data.get("decision_confidence")
     if (not required.issubset(data)
             or data["decision"] not in ("send", "skip") or not isinstance(data["text"], str)

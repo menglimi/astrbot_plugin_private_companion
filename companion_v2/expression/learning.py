@@ -10,7 +10,7 @@ import re
 import unicodedata
 from typing import Mapping
 
-from .rule_details import FORM_SCHEMA, normalize as normalize_form
+from .rule_details import FORM_SCHEMA, LIMITS as FORM_LIMITS, normalize as normalize_form
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +49,50 @@ INTENTS = frozenset({
 })
 _INTENT_SPLIT_RE = re.compile(r"[,，/|、;；]+")
 _INTENT_SPACE_RE = re.compile(r"[\s\-]+")
+_DIMENSION_ALIASES: Mapping[str, str] = {
+    "sentence_rhythm": "sentence_rhythm", "rhythm": "sentence_rhythm", "cadence": "sentence_rhythm",
+    "pacing": "sentence_rhythm", "sentence_length": "sentence_rhythm", "syntax": "sentence_rhythm",
+    "grammar": "sentence_rhythm", "句长": "sentence_rhythm", "节奏": "sentence_rhythm", "句式": "sentence_rhythm",
+    "emoji": "emoji", "emoticon": "emoji", "kaomoji": "emoji", "sticker": "emoji", "表情": "emoji", "颜文字": "emoji",
+    "punctuation": "punctuation", "punct": "punctuation", "symbol": "punctuation", "标点": "punctuation",
+    "directness": "directness", "tone": "directness", "bluntness": "directness", "politeness": "directness",
+    "indirectness": "directness", "直接程度": "directness", "语气": "directness",
+    "diction": "diction", "wording": "diction", "vocabulary": "diction", "phrasing": "diction",
+    "slang": "diction", "particle": "diction", "modal_particle": "diction",
+    "措辞": "diction", "用词": "diction", "口癖": "diction", "语气词": "diction",
+    "formatting": "formatting", "format": "formatting", "layout": "formatting",
+    "line_break": "formatting", "typography": "formatting", "排版": "formatting", "分段": "formatting",
+    "other": "other", "general": "other", "misc": "other", "mixed": "other", "style": "other", "其他": "other",
+}
+_RELATIONSHIP_STAGE_ALIASES: Mapping[str, str] = {
+    "stranger": "stranger", "new": "stranger", "unfamiliar": "stranger", "initial": "stranger",
+    "陌生": "stranger", "初识": "stranger",
+    "familiar": "familiar", "acquaintance": "familiar", "friend": "familiar", "friends": "familiar",
+    "friendly": "familiar", "casual": "familiar", "熟悉": "familiar", "熟人": "familiar", "朋友": "familiar",
+    "close": "close", "intimate": "close", "trusted": "close", "best_friend": "close", "partner": "close",
+    "亲密": "close", "亲近": "close", "挚友": "close",
+    "any": "any", "all": "any", "general": "any", "不限": "any", "任意": "any",
+}
+_EMOTION_GATE_ALIASES: Mapping[str, str] = {
+    "normal": "normal", "neutral": "normal", "calm": "normal", "casual": "normal",
+    "everyday": "normal", "stable": "normal", "平静": "normal", "日常": "normal", "普通": "normal", "常态": "normal",
+    "positive": "positive", "happy": "positive", "playful": "positive", "warm": "positive",
+    "cheerful": "positive", "excited": "positive", "amused": "positive", "joyful": "positive",
+    "积极": "positive", "开心": "positive", "轻松": "positive", "愉快": "positive",
+    "low": "low", "sad": "low", "down": "low", "tired": "low", "stressed": "low",
+    "anxious": "low", "upset": "low", "vulnerable": "low", "低落": "low", "难过": "low", "疲惫": "low",
+    "guarded": "guarded", "cautious": "guarded", "defensive": "guarded", "tense": "guarded",
+    "awkward": "guarded", "sensitive": "guarded", "serious": "guarded",
+    "戒备": "guarded", "谨慎": "guarded", "敏感": "guarded", "严肃": "guarded",
+    "any": "any", "all": "any", "general": "any", "不限": "any", "任意": "any",
+}
+_CHANNEL_ALIASES: Mapping[str, str] = {
+    "private": "private", "dm": "private", "私聊": "private",
+    "group": "group", "群聊": "group",
+    "proactive": "proactive", "主动": "proactive",
+    "qzone": "qzone", "空间": "qzone",
+    "tts": "tts", "voice": "tts", "语音": "tts",
+}
 APPLICABILITY_FIELDS = frozenset({
     "channels", "relationship_stages", "emotion_gates", "intent", "keywords",
 })
@@ -236,6 +280,35 @@ def forms_match_duplicate(left_form, right_form, *, left_handles=(), right_handl
     return False
 
 
+def _normalize_enum_token(raw_token: str, canonical, aliases: Mapping[str, str]) -> str | None:
+    """Match a trimmed token against canonical enum values and compact structural aliases."""
+    cleaned = unicodedata.normalize("NFKC", raw_token).strip().casefold()
+    if not cleaned:
+        return None
+    if cleaned in canonical:
+        return cleaned
+    if cleaned in aliases:
+        return aliases[cleaned]
+    underscored = _INTENT_SPACE_RE.sub("_", cleaned).strip("_")
+    if underscored in canonical:
+        return underscored
+    return aliases.get(underscored)
+
+
+def _normalize_dimension(raw_dimension: object, *, tolerate_minor: bool = False) -> str:
+    if not tolerate_minor:
+        if raw_dimension in DIMENSIONS:
+            return raw_dimension
+        raise ExpressionOutputParseError("invalid_signal", field_path="dimension")
+    if type(raw_dimension) is not str or not raw_dimension.strip():
+        raise ExpressionOutputParseError("invalid_signal", field_path="dimension")
+    mapped = _normalize_enum_token(raw_dimension, DIMENSIONS, _DIMENSION_ALIASES)
+    if mapped is not None:
+        return mapped
+    logger.debug("falling back unrecognized expression dimension %r to 'other'", raw_dimension)
+    return "other"
+
+
 def _normalize_intent_token(raw_token: str) -> str | None:
     """Match one trimmed string token strictly against the 13-item canonical ``INTENTS`` enum."""
     cleaned = unicodedata.normalize("NFKC", raw_token).strip().casefold()
@@ -315,30 +388,66 @@ def normalize_applicability(raw=None, *, default_channels=None, tolerate_minor: 
                                     for value in channels_default)):
         raise ExpressionOutputParseError("invalid_applicability", field_path="applicability.channels")
 
-    def values(field, choices, fallback, *, maximum):
+    def values(field, choices, fallback, *, maximum, aliases=None):
         value = raw.get(field)
-        if value is None or value == []:
+        if value is None or value == [] or (tolerate_minor and type(value) is str and not value.strip()):
             return list(fallback)
-        if type(value) is not list or not value:
-            raise ExpressionOutputParseError("invalid_applicability", field_path=f"applicability.{field}")
-        if any(type(item) is not str or item not in choices for item in value):
-            raise ExpressionOutputParseError("invalid_applicability", field_path=f"applicability.{field}")
-        if tolerate_minor:
-            value = list(dict.fromkeys(value))
-        elif len(set(value)) != len(value):
-            raise ExpressionOutputParseError("invalid_applicability", field_path=f"applicability.{field}")
-        if len(value) > maximum:
-            raise ExpressionOutputParseError("invalid_applicability", field_path=f"applicability.{field}")
-        # ``any`` is the widest sentinel.  Models naturally write
-        # ``["close", "any"]`` to mean "close or anyone"; collapsing it to the
-        # sentinel keeps the same meaning without failing the whole extraction.
-        if "any" in value:
-            return ["any"]
-        return sorted(value, key=choices.index)
+        if not tolerate_minor:
+            if type(value) is not list or not value:
+                raise ExpressionOutputParseError("invalid_applicability", field_path=f"applicability.{field}")
+            if any(type(item) is not str or item not in choices for item in value):
+                raise ExpressionOutputParseError("invalid_applicability", field_path=f"applicability.{field}")
+            if len(set(value)) != len(value):
+                raise ExpressionOutputParseError("invalid_applicability", field_path=f"applicability.{field}")
+            if len(value) > maximum:
+                raise ExpressionOutputParseError("invalid_applicability", field_path=f"applicability.{field}")
+            # ``any`` is the widest sentinel.  Models naturally write
+            # ``["close", "any"]`` to mean "close or anyone"; collapsing it to the
+            # sentinel keeps the same meaning without failing the whole extraction.
+            if "any" in value:
+                return ["any"]
+            return sorted(value, key=choices.index)
 
-    channels = values("channels", CHANNELS, channels_default, maximum=len(CHANNELS))
-    stages = values("relationship_stages", RELATIONSHIP_STAGES, ("any",), maximum=len(RELATIONSHIP_STAGES))
-    emotions = values("emotion_gates", EMOTION_GATES, ("any",), maximum=len(EMOTION_GATES))
+        raw_tokens: list[str] = []
+        if type(value) is str:
+            raw_tokens = [part.strip() for part in _INTENT_SPLIT_RE.split(value) if part.strip()]
+        elif type(value) is list:
+            if any(item is not None and type(item) is not str for item in value):
+                raise ExpressionOutputParseError("invalid_applicability", field_path=f"applicability.{field}")
+            for item in value:
+                if item is None:
+                    continue
+                for part in _INTENT_SPLIT_RE.split(item):
+                    cleaned = part.strip()
+                    if cleaned:
+                        raw_tokens.append(cleaned)
+        else:
+            raise ExpressionOutputParseError("invalid_applicability", field_path=f"applicability.{field}")
+
+        alias_map = aliases or {}
+        mapped: list[str] = []
+        unknown_tokens: list[str] = []
+        for token in raw_tokens:
+            resolved = _normalize_enum_token(token, choices, alias_map)
+            if resolved is not None:
+                if resolved not in mapped:
+                    mapped.append(resolved)
+            else:
+                unknown_tokens.append(token)
+        if unknown_tokens:
+            logger.debug("ignoring unrecognized applicability.%s tokens: %r", field, unknown_tokens)
+        if not mapped:
+            logger.debug("falling back applicability.%s %r to %r", field, value, list(fallback))
+            return list(fallback)
+        if "any" in mapped:
+            return ["any"]
+        return sorted(mapped, key=choices.index)[:maximum]
+
+    channels = values("channels", CHANNELS, channels_default, maximum=len(CHANNELS), aliases=_CHANNEL_ALIASES)
+    stages = values("relationship_stages", RELATIONSHIP_STAGES, ("any",),
+                    maximum=len(RELATIONSHIP_STAGES), aliases=_RELATIONSHIP_STAGE_ALIASES)
+    emotions = values("emotion_gates", EMOTION_GATES, ("any",),
+                      maximum=len(EMOTION_GATES), aliases=_EMOTION_GATE_ALIASES)
     intent = _normalize_intent(raw.get("intent", "any"))
 
     raw_keywords = raw.get("keywords", [])
@@ -529,11 +638,12 @@ def _validate_signal(item: object, index: int, *, allowed_evidence: set[str] | f
         # ``dimension_note``) when relay APIs do not enforce ``additionalProperties: false``.
         # Ignore unknown keys via whitelist extraction instead of discarding valid rules.
         logger.debug("ignoring unknown signal keys at %s: %s", prefix, sorted(extra))
-    dimension = item["dimension"]
+    try:
+        dimension = _normalize_dimension(item["dimension"], tolerate_minor=tolerate_invalid_signals)
+    except ExpressionOutputParseError:
+        raise ExpressionOutputParseError("invalid_signal", field_path=f"{prefix}.dimension") from None
     observation, proposal = item["observation"], item["proposal"]
     confidence, references = item["confidence"], item["evidence_handles"]
-    if dimension not in DIMENSIONS:
-        raise ExpressionOutputParseError("invalid_signal", field_path=f"{prefix}.dimension")
     if type(observation) is not str or not observation.strip():
         raise ExpressionOutputParseError("invalid_signal", field_path=f"{prefix}.observation")
     if len(observation) > MAX_OBSERVATION_CHARS:
@@ -563,6 +673,8 @@ def _validate_signal(item: object, index: int, *, allowed_evidence: set[str] | f
                                            key=CHANNELS.index)
     if type(confidence) not in (int, float) or not math.isfinite(confidence) or not 0 <= confidence <= 1:
         raise ExpressionOutputParseError("invalid_confidence", field_path=f"{prefix}.confidence")
+    if tolerate_invalid_signals and isinstance(references, list):
+        references = [ref.strip() if type(ref) is str else ref for ref in references]
     if (not isinstance(references, list) or not references or
             any(type(reference) is not str or reference not in allowed_evidence for reference in references)):
         raise ExpressionOutputParseError("invalid_evidence", field_path=f"{prefix}.evidence_handles")
@@ -570,8 +682,21 @@ def _validate_signal(item: object, index: int, *, allowed_evidence: set[str] | f
         references = list(dict.fromkeys(references))
     elif len(set(references)) != len(references):
         raise ExpressionOutputParseError("invalid_evidence", field_path=f"{prefix}.evidence_handles")
+    raw_expression = item["expression"]
+    if tolerate_invalid_signals and isinstance(raw_expression, Mapping):
+        coerced_expr = {}
+        raw_kind = raw_expression.get("kind")
+        coerced_expr["kind"] = raw_kind.strip().lower() if type(raw_kind) is str else raw_kind
+        for field_name, max_len in FORM_LIMITS.items():
+            raw_val = raw_expression.get(field_name)
+            if raw_val is None and field_name == "avoid":
+                raw_val = ""
+            if type(raw_val) is str and len(raw_val) > max_len:
+                raw_val = raw_val.strip()[:max_len].strip()
+            coerced_expr[field_name] = raw_val
+        raw_expression = coerced_expr
     try:
-        expression = normalize_form(item["expression"])
+        expression = normalize_form(raw_expression)
     except (TypeError, ValueError):
         raise ExpressionOutputParseError("invalid_expression_form", field_path=f"{prefix}.expression") from None
     return StyleSignal(dimension, observation.strip(), proposal.strip(), applicability, float(confidence),

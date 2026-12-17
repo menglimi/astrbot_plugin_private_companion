@@ -356,7 +356,9 @@ def normalize_background_streaming_policy(
 ) -> str:
     """Normalize plugin-level ``background_streaming_policy`` (default ``inherit``).
 
-    Accepts ``inherit`` (default), ``on`` / ``True``, and ``off`` / ``False``.
+    Accepts ``inherit`` (default: follow main/provider streaming policy),
+    ``on`` / ``True`` (explicit SSE keepalive), and ``off`` / ``False`` (explicit
+    opt-in non-streaming for background structured tasks).
     """
     if value is None:
         return default
@@ -381,12 +383,13 @@ def normalize_background_streaming_policy(
 
 
 def background_streaming_policy_resolver(config_reader):
-    """Resolve opt-in per-channel background streaming policy (defaults to ``inherit``).
+    """Resolve per-channel background streaming policy (defaults to ``inherit``).
 
     - Foreground tasks always return ``None`` (never altered).
     - Explicit per-task overrides in ``model.streaming_policies[kind]`` win.
-    - Global ``model.background_streaming_policy`` defaults to ``"inherit"``,
-      strictly preserving user/provider streaming settings unless opted in.
+    - Global ``model.background_streaming_policy`` defaults to ``"inherit"`` so
+      background tasks follow the main/provider streaming configuration, while
+      preserving explicit ``"on"`` and ``"off"`` opt-in overrides.
     """
     def resolve(_context, profile):
         if getattr(profile, "lane", None) is None or profile.lane.value != "background":

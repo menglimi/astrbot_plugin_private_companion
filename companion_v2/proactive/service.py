@@ -95,7 +95,8 @@ from .platform_circuit import ProactivePlatformCircuit
 from .news_events import SOURCE_OWNER as NEWS_SOURCE_OWNER, news_provenance
 from .planner import ProactivePlanner
 from .preferences import ProactivePreferences
-from .prompts import (_recent_timing, contact_output, dedup_guidance, extract_proactive_self_check,
+from .prompts import (_recent_timing, coerce_contact_decision_data, contact_output, dedup_guidance,
+                      extract_proactive_self_check,
                       history_round_groups, local_time_fields, news_presentation_instruction,
                       normalize_contact_decision_data, parse_contact_json_object, prompt_sections, request_for)
 from . import rhythm as proactive_rhythm
@@ -1589,33 +1590,35 @@ class ProactiveContacts:
                                      (*delivered_params, cutoff, now_stamp)) is not None:
                 return True
 
-        # 2. Recent proactive attempt task (excluding diagnostic admin tests and skipped drafts unless include_skips=True).
+        # 2. Only when ``include_skips=True`` (ordinary slot base-interval pacing after
+        # a clean model ``skip``), also pace cleanly succeeded skipped drafts.
+        # Crashed, failed, cancelled, expired, or undelivered proactive tasks NEVER
+        # occupy cross-trigger or cross-plugin cooldown: only confirmed deliveries
+        # (checked above) trigger ``contact_recent_cooldown``.
+        if not include_skips:
+            return False
         diag_like = f"{DIAGNOSTIC_TASK_PREFIX}%"
-        if include_skips:
-            task_sql = """SELECT t.created_at AS at FROM execution_tasks t
-                WHERE t.origin_key = ? AND t.kind = ? AND t.task_id NOT LIKE ?"""
-            task_params = [context.key, CONTACT_KIND, diag_like]
-        else:
-            task_sql = """SELECT t.created_at AS at FROM execution_tasks t
-                LEFT JOIN proactive_contacts c ON c.task_id = t.task_id
-                WHERE t.origin_key = ? AND t.kind = ? AND t.task_id NOT LIKE ?
-                  AND COALESCE(json_extract(c.record_json, '$.administrator_test'), 0) = 0
-                  AND COALESCE(json_extract(c.record_json, '$.decision'), 'send') != 'skip'"""
-            task_params = [context.key, CONTACT_KIND, diag_like]
-            if exclude_contact_id:
-                task_sql += " AND COALESCE(c.contact_id, '') != ?"
-                task_params.append(exclude_contact_id)
+        task_sql = """SELECT t.created_at AS at FROM execution_tasks t
+            JOIN proactive_contacts c ON c.task_id = t.task_id
+            WHERE t.origin_key = ? AND t.kind = ? AND t.task_id NOT LIKE ?
+              AND t.state = 'succeeded'
+              AND COALESCE(json_extract(c.record_json, '$.administrator_test'), 0) = 0
+              AND json_extract(c.record_json, '$.decision') = 'skip'"""
+        task_params = [context.key, CONTACT_KIND, diag_like]
+        if exclude_contact_id:
+            task_sql += " AND COALESCE(c.contact_id, '') != ?"
+            task_params.append(exclude_contact_id)
         if excluded_tasks:
             excl_placeholders = ",".join("?" for _ in excluded_tasks)
             task_sql += f" AND t.task_id NOT IN ({excl_placeholders})"
             task_params.extend(excluded_tasks)
-        latest_task = cached_read(
+        latest_skip = cached_read(
             self.runtime,
-            ("proactive.cooldown_task", context.key, include_skips, exclude_contact_id, excluded_tasks),
+            ("proactive.cooldown_skip_task", context.key, exclude_contact_id, excluded_tasks),
             frozenset({"execution_tasks", "proactive_contacts"}),
             lambda: self.runtime.read_one(task_sql + " ORDER BY t.created_at DESC LIMIT 1", tuple(task_params)),
         )
-        return latest_task is not None and latest_task["at"] > cutoff
+        return latest_skip is not None and latest_skip["at"] > cutoff
 
     def other_contact_sent_since(self, context, created_at, at, *, exclude_contact_id, cooldown):
         """True if another proactive contact delivered or won dispatch within ``cooldown``."""
@@ -3344,36 +3347,42 @@ class ProactiveContacts:
                         logger.warning("V2 proactive expression feedback staging failed: %s", type(error).__name__)
                 completion = await self.gateway.generate(run, request)
                 if completion.draft is None:
-                    raise ValueError("contact generation requires a final decision or body")
+                    raise TaskError("contact_output_invalid", "contact generation requires a final decision or body")
                 try:
                     decision_data = (
-                        write_output(completion.draft.text, job.plan["decision_confidence"])
+                        write_output(completion.draft.text, job.plan["decision_confidence"], tolerate_minor=True)
                         if job.plan is not None
                         else parse_contact_json_object(completion.draft.text, required_keys=("decision", "text"))
                     )
                 except json.JSONDecodeError as error:
                     # A model that answers prose instead of the sealed JSON contract
-                    # used to raise here, which the supervisor could only report as
-                    # ``unhandled_exception`` — the same word for a crash and for one
-                    # malformed answer. The round degrades instead: nothing is sent
-                    # for this opportunity and the reason is on the record. Only an
-                    # unreadable document degrades; a document that parses but breaks
-                    # the contract below still fails, because that is a real defect.
-                    # The body itself never reaches the log, only its size and where
-                    # the parser stopped.
+                    # degrades cleanly: nothing is sent for this opportunity and the
+                    # reason is on the record.
                     logger.warning("V2 主动联系模型的回答不是合法 JSON，本轮按不发送处理 task=%s plan=%s "
                                    "raw_chars=%d error_pos=%s error=%s", run.task.task_id,
                                    job.plan is not None, len(completion.draft.text),
                                    getattr(error, "pos", None), error)
                     decision_data = {"decision": "skip", "text": "", "skip_reason": "other",
                                      "decision_confidence": 0.0}
+                except ValueError as error:
+                    logger.warning("[CompanionV2] 主动联系输出契约校验失败 task=%s plan=%s raw_chars=%d detail=%s",
+                                   run.task.task_id, job.plan is not None, len(completion.draft.text), error)
+                    raise TaskError("contact_output_invalid", str(error)) from error
             alert_records = ([record for record in records if record.reference.owner == OFFICIAL_ALERT_SOURCE_OWNER]
                              if source_origin is not None and "official_alert_event" in source_origin else [])
             if source_origin is not None and "official_alert_event" in source_origin and len(alert_records) != 1:
                 raise TaskError("contact_official_alert_invalid", "official alert attribution source is unavailable")
             alert_material = json.loads(alert_records[0].payload) if alert_records else None
-            body, reaction_intent = contact_output(json.dumps(decision_data, ensure_ascii=False),
-                                                    official_alert=alert_material)
+            decision_data = coerce_contact_decision_data(decision_data, official_alert=alert_material)
+            try:
+                body, reaction_intent = contact_output(json.dumps(decision_data, ensure_ascii=False),
+                                                        official_alert=alert_material,
+                                                        tolerate_minor=True)
+            except ValueError as error:
+                raw_chars = len(completion.draft.text) if completion.draft is not None else 0
+                logger.warning("[CompanionV2] 主动联系输出契约校验失败 task=%s plan=%s raw_chars=%d detail=%s",
+                               run.task.task_id, job.plan is not None, raw_chars, error)
+                raise TaskError("contact_output_invalid", str(error)) from error
             decision_data = normalize_contact_decision_data(decision_data)
             if body is not None and job.diagnostic_image_intent is not None:
                 reaction_intent = job.diagnostic_image_intent
