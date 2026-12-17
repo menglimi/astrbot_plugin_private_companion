@@ -72,6 +72,9 @@ class ScopeStorageTests(unittest.TestCase):
 
     def test_nonempty_v5_upgrade_preserves_owner_revisions_revocation_and_unknown_effects(self):
         runtime = self.open_runtime()
+        # Newer schemas append an optional receipt reference. A v5 operation
+        # must survive the migration without acquiring a fabricated receipt.
+        self.old_rows["outbox"] = [(*row, None) for row in self.old_rows["outbox"]]
         self.assertEqual(self.rows(), self.old_rows)
         self.assertEqual(runtime.read_one("SELECT value FROM runtime_metadata WHERE key = 'schema_version'", ())["value"], SCHEMA_VERSION)
         self.assertEqual(runtime.read_one("SELECT state FROM sources", ())["state"], "revoked")
@@ -118,12 +121,28 @@ class ScopeStorageTests(unittest.TestCase):
         self.assertEqual(runtime.read_one("PRAGMA foreign_keys", ())[0], 1)
         with self.assertRaises(sqlite3.IntegrityError):
             with runtime.transaction() as connection:
-                connection.execute("INSERT INTO outbox VALUES ('broken', 'missing-op', 'part', 'hash', 'pending', ?)",
+                connection.execute("INSERT INTO outbox VALUES ('broken', 'missing-op', 'part', 'hash', 'pending', ?, NULL)",
                                    (fixture.NOW.isoformat(),))
         self.assertEqual(runtime.read_all("PRAGMA foreign_key_check", ()), ())
 
-    def test_broken_old_reference_is_quarantined_before_migration(self):
+    def test_unwritable_quarantine_rolls_back_migration(self):
         self.mutate("UPDATE outbox SET operation_id = 'missing-operation'")
+        self.old_rows = self.rows()
+        with patch("companion_v2.storage.fk_quarantine.os.fsync", side_effect=OSError("disk full")):
+            with self.assertRaises(StorageOpenError):
+                self.open_runtime().close()
+        self.assert_unchanged()
+
+    def test_broken_old_reference_is_quarantined_before_migration(self):
+        from tools.recover_fk_batch import recover
+
+        self.mutate("UPDATE outbox SET operation_id = 'missing-operation'")
+        source = Path(self.database).with_name("pre-migration.sqlite3")
+        with closing(sqlite3.connect(self.database)) as db, closing(sqlite3.connect(source)) as old:
+            db.backup(old)
+            old.execute("DELETE FROM outbox")
+            old.execute("UPDATE operations SET operation_id = 'missing-operation' WHERE operation_id = 'unknown-op'")
+            old.commit()
         runtime = self.open_runtime()
         try:
             self.assertEqual(runtime.read_all("PRAGMA foreign_key_check", ()), ())
@@ -134,6 +153,18 @@ class ScopeStorageTests(unittest.TestCase):
             self.assertEqual(len(quarantined), 1, quarantined)
             record = json.loads(quarantined[0].read_text(encoding="utf-8").splitlines()[0])
             self.assertEqual((record["table"], record["row"]["operation_id"]), ("outbox", "missing-operation"))
+            self.assertEqual(recover(source, quarantined), {"outbox": 1})
+            output = source.with_name("verified.sqlite3")
+            recover(source, quarantined, output)
+            with closing(sqlite3.connect(source)) as old, closing(sqlite3.connect(output)) as new:
+                self.assertEqual(old.execute("SELECT count(*) FROM outbox").fetchone()[0], 0)
+                self.assertEqual(new.execute("SELECT operation_id FROM outbox").fetchone()[0], "missing-operation")
+                self.assertFalse(new.execute("PRAGMA foreign_key_check").fetchall())
+            with self.assertRaises(FileExistsError):
+                recover(source, quarantined, source)
+            quarantined[0].write_bytes(quarantined[0].read_bytes().replace(b"missing-operation", b"other-parent"))
+            with self.assertRaises(ValueError):
+                recover(source, quarantined)
         finally:
             runtime.close()
 
