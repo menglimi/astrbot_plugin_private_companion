@@ -44,7 +44,6 @@ _IDENT_CHAR_RE = re.compile(r"[A-Za-z0-9_$-]")
 _HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
 _VALID_ESCAPES = frozenset('"\\/bfnrtu')
 _WHITESPACE = frozenset(" \t\r\n")
-_VALUE_START_CHARS = frozenset('"{[-0123456789\'tfnTFNu')
 _LITERAL_MAP = {
     "True": "true",
     "False": "false",
@@ -89,13 +88,6 @@ def _strict_loads(text: str, *, reject_duplicate_keys: bool, reject_nonfinite: b
     if reject_nonfinite:
         kwargs["parse_constant"] = _reject_nonfinite
     return json.loads(text, **kwargs)
-
-
-def _skip_ws(text: str, pos: int) -> int:
-    n = len(text)
-    while pos < n and text[pos] in _WHITESPACE:
-        pos += 1
-    return pos
 
 
 def _skip_ws_and_comments(text: str, pos: int) -> int:

@@ -314,12 +314,6 @@ def _format_weight(value: float) -> str:
     return rendered or "1"
 
 
-def _clean_prompt_separators(text: str) -> str:
-    parts = [part.strip() for part in re.split(r"\s*,\s*", str(text or ""))]
-    cleaned = [part for part in parts if part]
-    return ", ".join(cleaned)
-
-
 def convert_weight_syntax(text: str, *, mode: str = "sd") -> tuple[str, list[str]]:
     """Convert NovelAI/SD weight markers deterministically.
 

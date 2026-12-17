@@ -86,7 +86,6 @@ _HARD_INCOMPLETE_SUFFIXES = (
     "...", "……", "…", "，", ",", "、", "；", ";", "：", ":", "—", "--",
 )
 _SOFT_TRAILING_SUFFIXES = ("~", "～")
-_INCOMPLETE_SUFFIXES = _HARD_INCOMPLETE_SUFFIXES + _SOFT_TRAILING_SUFFIXES
 _SOFT_SUFFIX_COMPLETE_MIN_CHARS = 15
 
 

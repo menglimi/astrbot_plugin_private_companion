@@ -62,6 +62,13 @@ from .core_reply_presentation import (
     core_reply_presentation, has_reply_body, mark_presented, note_removed_text, present_text_parts,
     strip_internal_expression_message, strip_plaintext_tool_calls,
 )
+from .core_reply_steering import (
+    SteeringInterruptedError,
+    claim_steering_first_bubble,
+    get_steering_handle,
+    is_steering_aborted,
+    iter_stream_with_steering,
+)
 from .core_reply_voice import (
     cancel_core_voice_segment_prefetch,
     capture_core_voice_message,
@@ -518,18 +525,27 @@ def prepare_core_reply_segmentation(event):
                 return None
         if (prepared.get("channel") == "private" and is_core_reply_stream(event)
                 and not core.get("_buffered_stream_delivering")):
+            if not claim_steering_first_bubble(event):
+                state["stopped"] = True
+                return None
             try:
                 return await state["send"](mark_native_tool_checked(message), *args, **kwargs)
             except BaseException:
                 state["stopped"] = True
                 raise
         if _contains_native_voice(event, message):
+            if not claim_steering_first_bubble(event):
+                state["stopped"] = True
+                return None
             try:
                 return await state["send"](mark_native_tool_checked(message), *args, **kwargs)
             except BaseException:
                 state["stopped"] = True
                 raise
         if getattr(message, MARKED, False):
+            if not claim_steering_first_bubble(event):
+                state["stopped"] = True
+                return None
             try:
                 return await state["send"](mark_native_tool_checked(message), *args, **kwargs)
             except BaseException:
@@ -551,6 +567,9 @@ def prepare_core_reply_segmentation(event):
                 message = _unspoken_components(core, message)
                 if message is None:
                     state["sent"] += 1
+                    return None
+                if not claim_steering_first_bubble(event):
+                    state["stopped"] = True
                     return None
                 result = await state["send"](mark_native_tool_checked(message), *args, **kwargs)
                 if core["send_attempts"] > attempts:
@@ -893,10 +912,6 @@ def _effective_streaming_preference(core, prepared) -> bool | None:
     return None
 
 
-def _effective_streaming_enabled(core, prepared) -> bool:
-    return _effective_streaming_preference(core, prepared) is True
-
-
 def inspect_provider_streaming_safety(astrbot_context, *, umo=None, tools_attached: bool = True) -> dict:
     """Inspect whether the active provider can safely accept forced streaming with tools."""
     provider = _resolve_active_provider(astrbot_context, umo=umo)
@@ -1167,6 +1182,9 @@ async def _send_part(event, state, part, args=(), kwargs=None):
             if private_reply_interrupted(core, has_media=_message_has_media(part)):
                 state["stopped"] = True
                 return None
+            if not claim_steering_first_bubble(event):
+                state["stopped"] = True
+                return None
             attempts = core["send_attempts"]
             sent_before = state["sent"]
             core["_memory_segment_handled_by_seg"] = True
@@ -1332,11 +1350,6 @@ def core_stream_requires_buffering(event):
     return False
 
 
-_STREAM_VOICE_TAG_RE = re.compile(
-    rf"{VOICE_PROTOCOL_LT}\s*(?P<close>/?)\s*(?P<name>{VOICE_TAG_NAME_PATTERN})"
-    rf"(?P<attrs>(?:\s+[^<>＜＞]*?)?)\s*(?P<self>/?)\s*{VOICE_PROTOCOL_GT}",
-    re.I,
-)
 _STREAM_REPLY_TARGET_TAG_RE = re.compile(
     rf"(?<!<){VOICE_PROTOCOL_LT}\s*(?P<close>/)?\s*(?P<name>{REPLY_TARGET_TAG_NAME})"
     rf"(?=$|[^A-Za-z0-9_-])(?P<attrs>[^<>＜＞]*?)(?P<self>/)?\s*{VOICE_PROTOCOL_GT}",
@@ -1991,20 +2004,30 @@ async def send_managed_core_stream(event, generator):
         # tool calls running inside the agent loop route through external_tool_send.
         core["delivery_guard_active"] = False
     try:
+        steering_handle = get_steering_handle(event)
         if core_stream_requires_buffering(event) or state is None:
             buffered = None
-            async for chunk in generator:
-                if getattr(chunk, "type", None) in {"tool_call", "tool_result", "agent_stats", "reasoning", "break"}:
-                    continue
-                if isinstance(chunk, str):
-                    chunk = MessageChain(chain=[Plain(chunk)])
-                if not isinstance(chunk, MessageChain):
-                    continue
-                if buffered is None:
-                    derive = getattr(chunk, "derive", None)
-                    buffered = derive(list(chunk.chain)) if callable(derive) else MessageChain(chain=list(chunk.chain))
-                else:
-                    buffered.chain.extend(chunk.chain)
+            try:
+                async for chunk in iter_stream_with_steering(generator, steering_handle):
+                    if getattr(chunk, "type", None) in {"tool_call", "tool_result", "agent_stats", "reasoning", "break"}:
+                        continue
+                    if isinstance(chunk, str):
+                        chunk = MessageChain(chain=[Plain(chunk)])
+                    if not isinstance(chunk, MessageChain):
+                        continue
+                    if buffered is None:
+                        derive = getattr(chunk, "derive", None)
+                        buffered = derive(list(chunk.chain)) if callable(derive) else MessageChain(chain=list(chunk.chain))
+                    else:
+                        buffered.chain.extend(chunk.chain)
+            except SteeringInterruptedError:
+                if state is not None:
+                    state["stopped"] = True
+                if isinstance(core, dict):
+                    core["_steering_interrupted"] = True
+                    if core.get("_steering_propagate_interrupt"):
+                        raise
+                return None
             if buffered is None or not buffered.chain:
                 return None
             squash = getattr(buffered, "squash_plain", None)
@@ -2030,6 +2053,10 @@ async def send_managed_core_stream(event, generator):
             if not isinstance(voice_policy, VoiceReplyPolicy):
                 buffered = _strip_stray_voice_markup_chain(buffered)
             if buffered is None or not has_reply_body(getattr(buffered, "chain", ())):
+                return None
+            if not claim_steering_first_bubble(event):
+                if state is not None:
+                    state["stopped"] = True
                 return None
             # Core streaming can bypass decorators; arm segmentation and the
             # delivery guard strictly around sending the buffered final reply.
@@ -2128,7 +2155,7 @@ async def send_managed_core_stream(event, generator):
             total_parts = len(parts)
             with managed_core_delivery(event):
                 for idx, body in enumerate(parts):
-                    if state["stopped"] or core.get("silent_suppressed") or private_reply_interrupted(core):
+                    if state["stopped"] or core.get("silent_suppressed") or private_reply_interrupted(core) or is_steering_aborted(event):
                         state["stopped"] = True
                         break
                     chain = MessageChain(chain=[Plain(body)])
@@ -2214,8 +2241,8 @@ async def send_managed_core_stream(event, generator):
                     await publish(text_stream.feed(payload), final=False)
 
         try:
-            async for chunk in generator:
-                if state["stopped"] or core.get("silent_suppressed") or private_reply_interrupted(core):
+            async for chunk in iter_stream_with_steering(generator, steering_handle):
+                if state["stopped"] or core.get("silent_suppressed") or private_reply_interrupted(core) or is_steering_aborted(event):
                     state["stopped"] = True
                     break
                 if getattr(chunk, "type", None) in {"tool_call", "tool_result", "agent_stats", "reasoning", "break"}:
@@ -2234,7 +2261,7 @@ async def send_managed_core_stream(event, generator):
                         text_stream = TextSegmentStream(policy)
                         with managed_core_delivery(event):
                             await _send_part(event, state, MessageChain(chain=[component]))
-            if not (state["stopped"] or core.get("silent_suppressed") or private_reply_interrupted(core)):
+            if not (state["stopped"] or core.get("silent_suppressed") or private_reply_interrupted(core) or is_steering_aborted(event)):
                 routed_tail = protocol.finish_routed()
                 if routed_tail:
                     await consume_routed(routed_tail)
@@ -2468,6 +2495,12 @@ async def send_managed_core_stream(event, generator):
                         if callable(deliver_deferred):
                             with managed_core_delivery(event):
                                 await deliver_deferred()
+        except SteeringInterruptedError:
+            state["stopped"] = True
+            core["_steering_interrupted"] = True
+            if core.get("_steering_propagate_interrupt"):
+                raise
+            return None
         finally:
             core.pop("_async_post_text_delivery", None)
             core.pop("_voice_async_whole_deferred", None)

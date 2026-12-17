@@ -39,7 +39,7 @@ from companion_v2.conversation.tool_discovery import (
 )
 from companion_v2.conversation.tool_loop import READ_ACTIONS, consolidated_agenda_specs, specification
 from companion_v2.conversation.native_tool_media import native_image_data
-from companion_v2.execution.models import TaskContext, TaskError, digest, encode, require
+from companion_v2.execution.models import SideEffect, TaskContext, TaskError, digest, encode, require
 from companion_v2.foundation.outcome import Outcome
 from companion_v2.foundation.refs import OperationRef, ScopeKind, VersionRef
 from companion_v2.model_gateway.models import ToolSpec, portable_tool_schema
@@ -1426,6 +1426,7 @@ class CoreReplyToolSession:
 
         from .core_reply import is_core_reply_turn_discarded
         from .core_reply_idempotency import record_turn_delivery
+        from .core_reply_steering import is_steering_aborted, mark_steering_side_effect_executed
 
         async with poke_lock:
             self.assert_current()
@@ -1475,6 +1476,13 @@ class CoreReplyToolSession:
             if scope.kind is ScopeKind.GROUP:
                 params["group_id"] = int(scope.native_scope_id)
 
+            # Resolving a group member may yield to a newer turn. Claim the
+            # side effect immediately before the first platform call.
+            if is_steering_aborted(self.event) or is_core_reply_turn_discarded(self.event):
+                raise TaskError("interaction_poke_aborted", "当前回复已中止，取消戳一戳。")
+            mark_steering_side_effect_executed(
+                self.event, "interaction.poke", side_effect=SideEffect.MESSAGE_DELIVERY, effect="unknown",
+            )
             delivered = 0
             failed_midway = False
             aborted_midway = False
@@ -2118,6 +2126,23 @@ class CoreReplyToolSession:
                 result["status_summary"] = "当前回复已中止（消息已撤回、静默或被打断），已取消图片自动发送。"
                 return encode(result)
 
+        from .core_reply_steering import (
+            claim_steering_first_bubble,
+            mark_steering_side_effect_executed,
+        )
+        if not claim_steering_first_bubble(self.event):
+            result["delivered"] = False
+            result["delivery_mode"] = "auto_send"
+            result["aborted"] = True
+            result["abort_reason"] = "steering_aborted"
+            result["status_summary"] = "当前回复已中止（首字前实时补话打断），已取消图片自动发送。"
+            return encode(result)
+        mark_steering_side_effect_executed(
+            self.event,
+            f"auto_send:{action}",
+            side_effect=SideEffect.MESSAGE_DELIVERY,
+            effect="unknown",
+        )
         if "send_attempts" in self.state:
             self.state["send_attempts"] += 1
         try:
@@ -2201,7 +2226,14 @@ class CoreReplyToolSession:
                     else "当前手机操作通道暂不可用或设备离线，无法登记手机任务。"
                 ),
             }
+        from .core_reply_steering import mark_steering_side_effect_executed
         if action == PHONE_SCREEN_ACTION:
+            mark_steering_side_effect_executed(
+                self.event,
+                action,
+                side_effect=SideEffect.EXTERNAL_DEVICE,
+                effect="unknown",
+            )
             document = service.create_screen_read(context, arguments["question"], request_id=self.turn_id)
             if document["state"] != "active":
                 return {"state": document["state"], "effect": "none", "payload": document,
@@ -2212,6 +2244,12 @@ class CoreReplyToolSession:
         goal = arguments.get("goal")
         if not isinstance(goal, str) or not goal.strip():
             raise TaskError("invalid_tool_arguments", "a phone task needs a goal")
+        mark_steering_side_effect_executed(
+            self.event,
+            action,
+            side_effect=SideEffect.EXTERNAL_DEVICE,
+            effect="unknown",
+        )
         original = _field(self.prepared, "native_input")
         message = str(_field(original, "text", "")).strip().rstrip("。！!")
         resumed = arguments.get("resume_checkout") is True

@@ -604,20 +604,6 @@ def _timeline_reason(connection, row, selector, governance):
     return "", content, source_integrity
 
 
-def _target_matches(binding, context):
-    scope = context.scope
-    role_id = context.role_binding.role.subject_id
-    actor_id = context.actor.subject.subject_id
-    scope_kind = getattr(scope.kind, "value", scope.kind)
-    return (binding.target_scope_kind == scope_kind
-            and binding.target_native_scope_id in ("", scope.native_scope_id)
-            and binding.target_installation_id == scope.installation_id
-            and binding.target_bot_id == scope.bot_id and binding.target_role_id == role_id
-            and (not binding.target_actor_id or binding.target_actor_id == actor_id)
-            and binding.target_platform == scope.platform
-            and binding.target_account_id == scope.account_id)
-
-
 def _database(runtime):
     path = runtime.data_root / DATABASE_FILENAME
     connection = sqlite3.connect(path, timeout=10, isolation_level=None)

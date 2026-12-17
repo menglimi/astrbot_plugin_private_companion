@@ -170,6 +170,7 @@ from .astrbot_host.private_turn_lifecycle import (
     TurnStage,
     is_soft_barge_in_aborted,
 )
+from .astrbot_host.core_reply_steering import is_steering_aborted
 from .astrbot_host.core_reply_followup_guard import (
     CoreReplyFollowUpGuard,
     event_requires_media_serialization,
@@ -1218,7 +1219,7 @@ class PrivateCompanionV2StagingPlugin(Star):
         is_stopped = getattr(owner_event, "is_stopped", None)
         owner_getter = getattr(owner_event, "get_extra", None)
         owner_state = owner_getter(CORE_REPLY_CONTEXT_EXTRA) if callable(owner_getter) else None
-        if (callable(is_stopped) and is_stopped()) or is_soft_barge_in_aborted(owner_event) or (
+        if (callable(is_stopped) and is_stopped()) or is_soft_barge_in_aborted(owner_event) or is_steering_aborted(owner_event) or (
                 isinstance(owner_state, dict) and (
                     owner_state.get("recall_aborted") or owner_state.get("silent_suppressed"))):
             self._finish_private_followup_event(owner_event, reason="owner_aborted")
@@ -3630,6 +3631,7 @@ class PrivateCompanionV2StagingPlugin(Star):
         if group_admission is not None:
             prepared["group_admission"] = dict(group_admission)
         application = getattr(getattr(self.staging, "session", None), "application", None)
+        handoff_to_llm = False
         try:
             decision = await prepare_core_reply_decision(event, prepared, application=application, now=self.staging.now)
             closing = {"suppress_reply": False, "action": "reply", "reason": "not_private"}
@@ -3681,7 +3683,11 @@ class PrivateCompanionV2StagingPlugin(Star):
                         ).strip()
                 except Exception:
                     pass
-            suppress_reply = bool(decision.get("suppress_reply") or closing.get("suppress_reply") or private_silent)
+            suppress_reply = bool(
+                (decision.get("suppress_reply") and not prepared.get("steering_rerun"))
+                or closing.get("suppress_reply")
+                or private_silent
+            )
 
             if (channel == "group" and group_admission is not None and group_admission.get("reason") == "repeat"
                     and not suppress_reply):
@@ -3966,6 +3972,7 @@ class PrivateCompanionV2StagingPlugin(Star):
                         "[CompanionV2] 轮前主动消息历史预同步跳过 event_ref=%s error_type=%s",
                         event_ref, type(error).__name__,
                     )
+            handoff_to_llm = True
         except asyncio.CancelledError:
             reason = "soft_barge_in" if is_soft_barge_in_aborted(event) else "prepare_cancelled"
             self._cleanup_captured_core_followup(
@@ -3975,6 +3982,13 @@ class PrivateCompanionV2StagingPlugin(Star):
                 suppress_default_reply(event)
                 suppress_recalled_turn_history(event)
             raise
+        finally:
+            if not handoff_to_llm:
+                from .astrbot_host.core_reply_steering import finish_steering_turn
+                finish_steering_turn(
+                    event,
+                    coordinator=getattr(getattr(self.staging, "session", None), "reply_steering", None),
+                )
         logger.info("[CompanionV2] 交由 AstrBot 核心回复管线 event_ref=%s channel=%s",
                     event_ref, channel)
         if channel == "private" and callable(getattr(event, "is_stopped", None)) and event_will_enter_astrbot_llm(event):
@@ -4145,8 +4159,9 @@ class PrivateCompanionV2StagingPlugin(Star):
         from .astrbot_host.dsh.provenance import is_internal
         internal_report = is_internal(event)
         if not internal_report:
-            if is_soft_barge_in_aborted(event):
-                self._finish_private_followup_event(event, reason="soft_barge_in")
+            if is_soft_barge_in_aborted(event) or is_steering_aborted(event):
+                abort_reason = "soft_barge_in" if is_soft_barge_in_aborted(event) else "steering_aborted"
+                self._finish_private_followup_event(event, reason=abort_reason)
                 self._finish_private_turn_lifecycle(event)
                 suppress_recalled_turn_history(event, req=req)
                 unregister_active_core_reply(event)
@@ -4291,7 +4306,7 @@ class PrivateCompanionV2StagingPlugin(Star):
             except Exception as error:
                 logger.warning("[CompanionV2] 核心回复感知信息暂不可用，继续回复 error_type=%s",
                                type(error).__name__)
-            if application is not None and isinstance(prepared, dict) and not is_soft_barge_in_aborted(event):
+            if application is not None and isinstance(prepared, dict) and not is_soft_barge_in_aborted(event) and not is_steering_aborted(event):
                 try:
                     await application.proactive.record_foreground_prefix(
                         prepared.get("context"),
@@ -4300,8 +4315,9 @@ class PrivateCompanionV2StagingPlugin(Star):
                     )
                 except Exception as error:
                     logger.debug("[CompanionV2] 前台缓存前缀记录跳过 error_type=%s", type(error).__name__)
-            if is_soft_barge_in_aborted(event):
-                self._finish_private_followup_event(event, reason="soft_barge_in")
+            if is_soft_barge_in_aborted(event) or is_steering_aborted(event):
+                abort_reason = "soft_barge_in" if is_soft_barge_in_aborted(event) else "steering_aborted"
+                self._finish_private_followup_event(event, reason=abort_reason)
                 self._finish_private_turn_lifecycle(event)
                 suppress_recalled_turn_history(event, req=req)
                 unregister_active_core_reply(event)
@@ -4761,59 +4777,71 @@ class PrivateCompanionV2StagingPlugin(Star):
         if is_internal(event):
             return
         from .astrbot_host.core_reply_image_delivery import complete_generated_image_delivery
+        from .astrbot_host.core_reply_steering import finish_steering_turn, is_steering_aborted
         from .astrbot_host.core_reply_tool_dispatch import active_core_runner
         from .astrbot_host.core_reply_voice_authoring import restore_core_voice_authoring
         from .astrbot_host.core_reply_wire_projection import restore_core_reply_wire_projection
-        restore_core_reply_wire_projection(event, run_context)
-        if is_soft_barge_in_aborted(event):
-            self._finish_private_followup_event(event, reason="soft_barge_in")
-        else:
-            self._private_reply_followups().finish(event)
-        self._finish_private_turn_lifecycle(event)
-        restore_core_voice_authoring(event)
-        state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
-        runner = active_core_runner(event, run_context)
-        recall_aborted = isinstance(state, dict) and bool(state.get("recall_aborted"))
-        soft_barge_in = is_soft_barge_in_aborted(event)
-        turn_suppressed = soft_barge_in or (isinstance(state, dict) and (
-            recall_aborted
-            or bool(state.get("silent_suppressed"))
-            or (state.get("group_participation") or {}).get("mode") == "skip"
-            or bool(state.get("_text_presentation_removed"))
-            or bool(state.get("denial_notified"))
-        ))
-        if turn_suppressed:
-            suppress_recalled_turn_history(event, runner=runner)
-        if not recall_aborted and not soft_barge_in:
-            await complete_generated_image_delivery(event, response, runner=runner)
-        await close_core_reply_turn(event, response, release=True)
-        from .astrbot_host.core_reply import track_private_reply_history
-        track_private_reply_history(event, run_context, response)
-        close_core_reply_tool_guard(event, run_context)
-        restore_core_tool_dispatch(event, run_context)
-        observe_core_agent_done(event, run_context, response)
-        agent_presence_done(event, response)
-        prepared = state.get("prepared") if isinstance(state, dict) else None
-        if recall_aborted:
-            from .astrbot_host.qq_pre_reply_reaction import clear_pre_reply_reaction
-            await clear_pre_reply_reaction(event, reason="recall_aborted")
-            unregister_active_core_reply(event)
-        if getattr(response, "role", None) == "assistant":
-            self._observe_core_phase(prepared, "completed")
-        else:
-            self._observe_core_failure(event)
-        # Empty/error results can end the runner without a final send hook.
-        # A subsequent native delivery reopens the observation phase itself.
-        finish_core_reply_tracking(event, log_completion=False)
-        followup_guard = getattr(self, "_core_followup_guard", None)
-        if followup_guard is not None:
-            followup_guard.finish_turn(event)
-        schedule_post_turn_proactive_persist(
-            event,
-            native_context=getattr(self.staging, "context", None),
-            application=getattr(getattr(self.staging, "session", None), "application", None),
-        )
-        self._watch_empty_core_reply(event, state, prepared, response)
+        try:
+            restore_core_reply_wire_projection(event, run_context)
+            if is_soft_barge_in_aborted(event) or is_steering_aborted(event):
+                abort_reason = "soft_barge_in" if is_soft_barge_in_aborted(event) else "steering_aborted"
+                self._finish_private_followup_event(event, reason=abort_reason)
+            else:
+                self._private_reply_followups().finish(event)
+            self._finish_private_turn_lifecycle(event)
+            restore_core_voice_authoring(event)
+            state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+            runner = active_core_runner(event, run_context)
+            recall_aborted = isinstance(state, dict) and bool(state.get("recall_aborted"))
+            soft_barge_in = is_soft_barge_in_aborted(event)
+            steering_aborted = is_steering_aborted(event)
+            turn_suppressed = soft_barge_in or steering_aborted or (isinstance(state, dict) and (
+                recall_aborted
+                or bool(state.get("silent_suppressed"))
+                or (state.get("group_participation") or {}).get("mode") == "skip"
+                or bool(state.get("_text_presentation_removed"))
+                or bool(state.get("denial_notified"))
+            ))
+            if turn_suppressed:
+                suppress_recalled_turn_history(event, runner=runner)
+            if not recall_aborted and not soft_barge_in and not steering_aborted:
+                await complete_generated_image_delivery(event, response, runner=runner)
+            await close_core_reply_turn(event, response, release=True)
+            from .astrbot_host.core_reply import track_private_reply_history
+            track_private_reply_history(event, run_context, response)
+            close_core_reply_tool_guard(event, run_context)
+            restore_core_tool_dispatch(event, run_context)
+            observe_core_agent_done(event, run_context, response)
+            agent_presence_done(event, response)
+            prepared = state.get("prepared") if isinstance(state, dict) else None
+            if recall_aborted or steering_aborted:
+                from .astrbot_host.qq_pre_reply_reaction import clear_pre_reply_reaction
+                await clear_pre_reply_reaction(
+                    event,
+                    reason="recall_aborted" if recall_aborted else "steering_aborted",
+                )
+                unregister_active_core_reply(event)
+            if getattr(response, "role", None) == "assistant":
+                self._observe_core_phase(prepared, "completed")
+            else:
+                self._observe_core_failure(event)
+            # Empty/error results can end the runner without a final send hook.
+            # A subsequent native delivery reopens the observation phase itself.
+            finish_core_reply_tracking(event, log_completion=False)
+            followup_guard = getattr(self, "_core_followup_guard", None)
+            if followup_guard is not None:
+                followup_guard.finish_turn(event)
+            schedule_post_turn_proactive_persist(
+                event,
+                native_context=getattr(self.staging, "context", None),
+                application=getattr(getattr(self.staging, "session", None), "application", None),
+            )
+            self._watch_empty_core_reply(event, state, prepared, response)
+        finally:
+            finish_steering_turn(
+                event,
+                coordinator=getattr(getattr(self.staging, "session", None), "reply_steering", None),
+            )
 
     def _watch_empty_core_reply(self, event, state, prepared, response):
         if (not isinstance(prepared, dict) or prepared.get("channel") != "private"
@@ -4830,7 +4858,8 @@ class PrivateCompanionV2StagingPlugin(Star):
             return
 
         def record_if_unsent(task):
-            if (task.cancelled() or event.is_stopped() or is_soft_barge_in_aborted(event)
+            if (task.cancelled() or event.is_stopped()
+                    or is_soft_barge_in_aborted(event) or is_steering_aborted(event)
                     or event.get_extra(CORE_REPLY_CONTEXT_EXTRA) is not state
                     or state.get("prepared") is not prepared
                     or state.get("silent_suppressed") or state.get("denial_notified")
@@ -5033,61 +5062,70 @@ class PrivateCompanionV2StagingPlugin(Star):
         if _is_host_wakeup_event(event):
             return
         from .astrbot_host.core_reply_image_delivery import remember_returned_generated_images
+        from .astrbot_host.core_reply_steering import finish_steering_turn
         from .astrbot_host.core_reply_voice_authoring import restore_core_voice_authoring
         from .astrbot_host.qq_pre_reply_reaction import clear_pre_reply_reaction
 
-        await clear_pre_reply_reaction(event)
-        followup_guard = getattr(self, "_core_followup_guard", None)
-        if followup_guard is not None:
-            followup_guard.finish_turn(event)
-        if is_soft_barge_in_aborted(event):
-            self._finish_private_followup_event(event, reason="soft_barge_in")
-        else:
-            self._private_reply_followups().finish(event)
-        self._finish_private_turn_lifecycle(event)
-        restore_core_voice_authoring(event)
-        await close_core_reply_turn(event)
-        schedule_post_turn_proactive_persist(
-            event,
-            native_context=getattr(self.staging, "context", None),
-            application=getattr(getattr(self.staging, "session", None), "application", None),
-        )
-        state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
-        if isinstance(state, dict):
-            getter = getattr(event, "get_result", None)
-            result = getter() if callable(getter) else None
-            runner_error = getattr(getattr(result, "result_content_type", None), "name", None) == "AGENT_RUNNER_ERROR"
-            if runner_error:
-                self._observe_core_failure(event)
-            if not state.get("delivery_guard_active"):
+        try:
+            await clear_pre_reply_reaction(event)
+            followup_guard = getattr(self, "_core_followup_guard", None)
+            if followup_guard is not None:
+                followup_guard.finish_turn(event)
+            if is_soft_barge_in_aborted(event) or is_steering_aborted(event):
+                abort_reason = "soft_barge_in" if is_soft_barge_in_aborted(event) else "steering_aborted"
+                self._finish_private_followup_event(event, reason=abort_reason)
+            else:
+                self._private_reply_followups().finish(event)
+            self._finish_private_turn_lifecycle(event)
+            restore_core_voice_authoring(event)
+            await close_core_reply_turn(event)
+            schedule_post_turn_proactive_persist(
+                event,
+                native_context=getattr(self.staging, "context", None),
+                application=getattr(getattr(self.staging, "session", None), "application", None),
+            )
+            state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+            if isinstance(state, dict):
+                getter = getattr(event, "get_result", None)
+                result = getter() if callable(getter) else None
+                runner_error = getattr(getattr(result, "result_content_type", None), "name", None) == "AGENT_RUNNER_ERROR"
                 if runner_error:
-                    restore_core_tool_dispatch(event)
-                    finish_core_reply_tracking(event)
-                    finish_core_reply_telemetry(event, delivery=state)
-                    restore_core_reply_event(event)
-                return
-            prepared = state.get("prepared")
-            event_ref = prepared.get("event_ref") if isinstance(prepared, dict) else "unknown"
-            tracked = finish_core_reply_tracking(event)
-            send_attempted = (tracked["send_attempts"] if tracked is not None else state.get("send_attempts", 0)) > 0
-            send_unknown = (tracked["unknown_sends"] if tracked is not None else state.get("send_unknown", 0)) > 0
-            send_returned = (tracked["send_returns"] if tracked is not None else state.get("send_returns", 0)) > 0
-            send_state = ("denied" if state.get("denial_notified") else "unknown" if send_unknown
-                          else "returned" if send_returned else "failed" if state.get("send_failed") else "not_started")
-            finish_core_reply_telemetry(event, delivery=state)
-            restore_core_reply_event(event)
-            await remember_returned_generated_images(event)
-            logger.info("[CompanionV2] AstrBot 核心回复阶段结束 event_ref=%s send_attempted=%s send_state=%s",
-                        event_ref, send_attempted, send_state)
-            if (send_state in {"unknown", "not_started"} and isinstance(prepared, dict)
-                    and not is_soft_barge_in_aborted(event)
-                    and not state.get("_text_presentation_removed")
-                    and state.get("group_participation", {}).get("mode") != "skip"):
-                self._record_no_reply(
-                    event, "core_reply_delivery_unknown" if send_unknown else "core_reply_no_delivery",
-                    origin_key=prepared.get("origin_key"),
-                    channel=prepared.get("channel"), event_ref=event_ref,
-                    stage="delivery", turn=event_ref)
+                    self._observe_core_failure(event)
+                if not state.get("delivery_guard_active"):
+                    if runner_error:
+                        restore_core_tool_dispatch(event)
+                        finish_core_reply_tracking(event)
+                        finish_core_reply_telemetry(event, delivery=state)
+                        restore_core_reply_event(event)
+                    return
+                prepared = state.get("prepared")
+                event_ref = prepared.get("event_ref") if isinstance(prepared, dict) else "unknown"
+                tracked = finish_core_reply_tracking(event)
+                send_attempted = (tracked["send_attempts"] if tracked is not None else state.get("send_attempts", 0)) > 0
+                send_unknown = (tracked["unknown_sends"] if tracked is not None else state.get("send_unknown", 0)) > 0
+                send_returned = (tracked["send_returns"] if tracked is not None else state.get("send_returns", 0)) > 0
+                send_state = ("denied" if state.get("denial_notified") else "unknown" if send_unknown
+                              else "returned" if send_returned else "failed" if state.get("send_failed") else "not_started")
+                finish_core_reply_telemetry(event, delivery=state)
+                restore_core_reply_event(event)
+                await remember_returned_generated_images(event)
+                logger.info("[CompanionV2] AstrBot 核心回复阶段结束 event_ref=%s send_attempted=%s send_state=%s",
+                            event_ref, send_attempted, send_state)
+                if (send_state in {"unknown", "not_started"} and isinstance(prepared, dict)
+                        and not is_soft_barge_in_aborted(event)
+                        and not is_steering_aborted(event)
+                        and not state.get("_text_presentation_removed")
+                        and state.get("group_participation", {}).get("mode") != "skip"):
+                    self._record_no_reply(
+                        event, "core_reply_delivery_unknown" if send_unknown else "core_reply_no_delivery",
+                        origin_key=prepared.get("origin_key"),
+                        channel=prepared.get("channel"), event_ref=event_ref,
+                        stage="delivery", turn=event_ref)
+        finally:
+            finish_steering_turn(
+                event,
+                coordinator=getattr(getattr(self.staging, "session", None), "reply_steering", None),
+            )
 
     @filter.on_decorating_result(priority=-1000000)
     async def guard_companion_core_delivery(self, event: AstrMessageEvent):
@@ -5102,7 +5140,7 @@ class PrivateCompanionV2StagingPlugin(Star):
                 suppress_recalled_turn_history(event)
                 chain.clear()
                 return
-        if is_soft_barge_in_aborted(event):
+        if is_soft_barge_in_aborted(event) or is_steering_aborted(event):
             getter = getattr(event, "get_result", None)
             result = getter() if callable(getter) else None
             chain = getattr(result, "chain", None)

@@ -40,9 +40,6 @@ def is_text_only_request(text, *, turn_intent_bundle=None):
         text, re.I))
 
 
-_text_only = is_text_only_request
-
-
 def _should_repair(core, response, *, final=True):
     prepared = core.get("prepared", {})
     policy = prepared.get("voice_reply_policy")

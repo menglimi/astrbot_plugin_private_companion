@@ -126,9 +126,6 @@ _OFFICIAL_KB_MATERIAL_PREFIX = "knowledge_reference:astrbot:"
 _EMOJI_EXPRESSION_INSTRUCTION = (
     "对方单发表情包是在传递当下情绪，顺着语境自然接住一两句或回敬贴切表情。"
 )
-_MODALITY_LABELS = {
-    "text": "文本", "image": "图片", "audio": "音频", "video": "视频", "tools": "工具调用",
-}
 
 SLIM_CALENDAR_RULE = "节气、农历与节假日仅在自然相关时顺带一提。"
 SLIM_ALMANAC_RULE = "黄历宜忌仅在对方聊起择日民俗时轻作谈资。"
@@ -2176,18 +2173,6 @@ def _extract_recent_proactive_slot(
     return items
 
 
-def _timeline_keys_match(native_key, host_key) -> bool:
-    n_role, n_text = native_key
-    h_role, h_text = host_key
-    if not n_role or not n_text or n_role != h_role or not h_text:
-        return False
-    if n_text == h_text:
-        return True
-    norm_n = _normalize_sync_text(n_text)
-    norm_h = _normalize_sync_text(h_text)
-    return bool(norm_n and norm_n == norm_h)
-
-
 def _align_private_context_to_host(
     native: list[tuple[Any, str]], host: list[tuple[Any, str]],
 ) -> dict[int, bool]:
@@ -3435,20 +3420,6 @@ async def _compute_reply_temperature_hint(prepared, application, query_text, *, 
         return ""
 
 
-async def _append_reply_temperature_part(parts, prepared, application, query_text, *, event=None):
-    """Backward-compatible wrapper appending reply-temperature undertone to trailing user parts."""
-    hint = await _compute_reply_temperature_hint(prepared, application, query_text, event=event)
-    if hint:
-        from astrbot.core.agent.message import TextPart
-
-        parts.append(TextPart(text=hint).mark_as_temp())
-
-
-def _trusted_external_stt_text(event):
-    """Read upstream ``astrbot_plugin_hear_voice``（兼容 ``_gemini_stt_*`` / ``astrbot_stt_transcripts``）extra transcript strictly."""
-    return trusted_stt_extra_transcript(event)
-
-
 def _apply_external_stt_to_request(event, request, parts, details):
     """Adopt upstream ``astrbot_plugin_hear_voice``（兼容 ``_gemini_stt_*``）transcripts without re-transcribing or failing on dead Voice paths."""
     transcript, source = trusted_stt_extra_with_source(event)
@@ -3500,7 +3471,6 @@ _VIDEO_NATIVE_AND_SAMPLED = "native_and_sampled"
 _VIDEO_EXTERNAL_SUMMARY = "external_summary"
 _VIDEO_FRAME_ID_PREFIX = "companion-video-frame:"
 _VIDEO_NATIVE_SUMMARY_PREFIX = "<companion_video_native_summary>"
-_VIDEO_PLACEHOLDER_NEUTRALIZED_PREFIX = "[视频内容已由陪伴"
 #: AstrBot 的 ContentPart 只有 text/think/image_url/audio_url 四种 type，没有
 #: video，所以外部视频插件借 audio_url 传原始视频；data URI 的 MIME 是唯一判据。
 _VIDEO_DATA_PREFIX = "data:video/"

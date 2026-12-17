@@ -993,27 +993,6 @@ def _identity_reference_guidance_static(reference_limit=None):
     )
 
 
-def _identity_reference_guidance(material, reference_limit=None):
-    """Tell the model when an identity anchor is available without copying IDs."""
-    if not isinstance(material, Mapping):
-        return ""
-    references = material.get("references")
-    if not isinstance(references, (list, tuple)):
-        return ""
-    has_identity = False
-    for item in references:
-        if not isinstance(item, Mapping):
-            continue
-        roles = item.get("roles", ())
-        roles = {getattr(role, "value", role) for role in roles} if isinstance(roles, (list, tuple, set)) else set()
-        if "identity" not in roles:
-            continue
-        has_identity = True
-    if not has_identity:
-        return ""
-    return _identity_reference_guidance_static(reference_limit)
-
-
 def _attachment_guidance(session):
     """Name this turn's direct attachments so the model cannot silently drop them."""
     from companion_v2.adapters.astrbot.native import NativeImageLocator

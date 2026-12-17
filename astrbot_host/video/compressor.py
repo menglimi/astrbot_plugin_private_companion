@@ -82,13 +82,6 @@ def video_capabilities_status() -> dict[str, bool]:
     }
 
 
-def _kill_process_tree(process: subprocess.Popen) -> None:
-    """Terminate a child ffmpeg/ffprobe process and any descendants."""
-    from ..subprocess_kit import terminate_process_tree_sync
-
-    terminate_process_tree_sync(process, wait_timeout=3.0)
-
-
 def _run_subprocess(
     args: list[str],
     *,

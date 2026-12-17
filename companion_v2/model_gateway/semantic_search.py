@@ -47,10 +47,6 @@ def _prepare_candidate_vector(raw, dims):
     return decoded
 
 
-def _vector_has_dims(raw, dims):
-    return _prepare_candidate_vector(raw, dims) is not None
-
-
 # V2 defaults: they reproduce ``lexical * 0.25 + max(0, cosine)`` with the
 # existing ``cosine >= 0.4`` admission gate, bit for bit.
 DEFAULT_LEXICAL_WEIGHT = 0.25

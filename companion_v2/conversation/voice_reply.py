@@ -637,9 +637,6 @@ def capability_instruction(policy):
 # One statement written twice: the wrapper's words and the body copy of them.
 # The wrapper is the speaker's full statement, so it is the copy that stays; its
 # span still covers exactly the words it voices.
-_TAIL_LETTER = re.compile(r"[^\W\d_]")
-# A word character carries meaning: a letter, a digit or a CJK character.
-_WORD_CHARACTER = re.compile(r"[\w\u4e00-\u9fff]")
 # Han characters are words by themselves, so a clause that adds them says more.
 _HAN = re.compile(r"[\u4e00-\u9fff]")
 # A tail attached to the copy with no space and no Han character decorates the

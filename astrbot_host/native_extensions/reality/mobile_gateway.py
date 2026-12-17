@@ -4942,12 +4942,6 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             },
         }, 200)
 
-    async def mobile_life_signals_dispatch(self) -> tuple[dict[str, Any], int]:
-        method = str(getattr(request, 'method', 'POST') or 'POST').upper() if request is not None else 'POST'
-        if method == 'GET':
-            return await self.mobile_get_life_signals()
-        return await self.mobile_life_signals()
-
     async def mobile_travel_event(self) -> tuple[dict[str, Any], int]:
         """Accept one idempotent travel milestone event and broadcast via TravelFusionEngine."""
         auth = self._mobile_authorize()
@@ -5140,14 +5134,6 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
                 'plan': None,
             },
         }, 200)
-
-    async def mobile_travel_plan(self) -> tuple[dict[str, Any], int]:
-        method = str(getattr(request, 'method', 'GET') or 'GET').upper() if request is not None else 'GET'
-        if method == 'POST':
-            return await self.mobile_set_travel_plan()
-        if method == 'DELETE':
-            return await self.mobile_delete_travel_plan()
-        return await self.mobile_get_travel_plan()
 
     async def mobile_revoke_location(self) -> tuple[dict[str, Any], int]:
         auth = self._mobile_authorize()
@@ -5511,56 +5497,3 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
                 self._mobile_location_enrich_tasks.clear()
                 self._mobile_amap_inflight.clear()
                 await self._mobile_v2_stop_cleanup()
-
-    def _register_mobile_api(self) -> None:
-        register_api = getattr(self.context, 'register_web_api', None)
-        if not callable(register_api):
-            logger.warning('[RealityCompanion] 当前 AstrBot 不支持移动端网关 API')
-            return
-
-        def route(handler):
-
-            @functools.wraps(handler)
-            async def wrapped(*args, **kwargs):
-                return await handler(*args, **kwargs)
-            return wrapped
-        prefixes = (f'/{PLUGIN_NAME}/mobile', '/astrbot_plugin_reality_companion/mobile')
-        endpoints = (('/pair', self.mobile_pair, ['POST'], 'Reality Companion mobile pair'),
-                     ('/auth/pair', self.mobile_auth_pair, ['POST'], 'Reality Companion mobile pair alias'),
-                     ('/auth/refresh', self.mobile_auth_refresh, ['POST'], 'Reality Companion mobile refresh session'),
-                     ('/auth/devices', self.mobile_auth_devices, ['GET'], 'Reality Companion mobile paired devices'),
-                     ('/auth/revoke', self.mobile_auth_revoke, ['POST'], 'Reality Companion revoke mobile device'),
-                     ('/auth/devices/<device_id>', self.mobile_auth_delete_device, ['DELETE'], 'Reality Companion delete mobile device'),
-                     ('/auth/devices/<device_id>/revoke', self.mobile_auth_delete_device, ['POST'], 'Reality Companion revoke mobile device by id'),
-                     ('/auth/qr-code', self.mobile_auth_qr_code, ['POST'], 'Reality Companion issue QR pairing code'),
-                     ('/auth/qr-issue', self.mobile_auth_qr_code, ['POST'], 'Reality Companion issue QR pairing code alias'),
-                     ('/auth/qr-init', self.mobile_auth_qr_code, ['POST'], 'Reality Companion issue QR pairing code init alias'),
-                     ('/auth/qr-status', self.mobile_auth_qr_status, ['GET'], 'Reality Companion inspect QR pairing code status'),
-                     ('/auth/qr-redeem', self.mobile_auth_qr_redeem, ['POST'], 'Reality Companion redeem QR pairing code'),
-                     ('/auth/qr-claim', self.mobile_auth_qr_redeem, ['POST'], 'Reality Companion claim QR pairing code alias'),
-                     ('/companion/presence', self.mobile_companion_presence, ['GET'], 'Reality Companion live presence'),
-                     ('/status', self.mobile_status, ['GET'], 'Reality Companion mobile status'),
-                     ('/snapshot', self.mobile_snapshot, ['GET'], 'Read the paired user snapshot through V2 native authorization'),
-                     ('/room/create', self.mobile_create_room, ['POST'], 'Reality Companion mobile room'),
-                     ('/moment', self.mobile_moment, ['POST'], 'Reality Companion mobile moment'),
-                     ('/room/invite', self.mobile_invite_room, ['POST'], 'Reality Companion mobile room invitation'),
-                     ('/room/join', self.mobile_join_room, ['POST'], 'Reality Companion mobile room join'),
-                     ('/game/room/create', self.mobile_create_game_room, ['POST'], 'Reality Companion mobile game room'),
-                     ('/game/room/<room_id>/rematch', self.mobile_rematch_game_room, ['POST'], 'Reality Companion mobile game room rematch'),
-                     ('/room/prepare', self.mobile_prepare_rooms, ['POST'], 'Reality Companion warm mobile room'),
-                     ('/location', self.mobile_location, ['POST'], 'Reality Companion mobile location'),
-                     ('/location/heartbeat', self.mobile_location_heartbeat, ['POST'], 'Reality Companion mobile location heartbeat'),
-                     ('/location/revoke', self.mobile_revoke_location, ['POST'], 'Reality Companion revoke mobile location'),
-                     ('/device/status', self.mobile_device_status, ['POST'], 'Reality Companion mobile device status'),
-                     ('/device/activity', self.mobile_device_activity, ['POST'], 'Reality Companion mobile activity summary'),
-                     ('/device/life-signals', self.mobile_life_signals_dispatch, ['GET', 'POST'], 'Reality Companion mobile life signals'),
-                     ('/api/v2/life-signals', self.mobile_life_signals_dispatch, ['GET', 'POST'], 'Reality Companion mobile life signals v2'),
-                     ('/api/mobile/v2/life-signals', self.mobile_life_signals_dispatch, ['GET', 'POST'], 'Reality Companion mobile life signals v2 alias'),
-                     ('/travel/event', self.mobile_travel_event, ['POST'], 'Reality Companion mobile travel event'),
-                     ('/travel/plan', self.mobile_travel_plan, ['GET', 'POST', 'DELETE'], 'Reality Companion mobile travel plan'),
-                     ('/telemetry', self.mobile_telemetry, ['POST'], 'Reality Companion mobile telemetry'),
-                     ('/screen/heartbeat', self.mobile_screen_heartbeat, ['POST'], 'Reality Companion mobile screen status'),
-                     ('/session/close', self.mobile_close_session, ['POST'], 'Reality Companion mobile close'))
-        for prefix in prefixes:
-            for path, handler, methods, description in endpoints:
-                register_api(f'{prefix}{path}', route(handler), methods, description)
