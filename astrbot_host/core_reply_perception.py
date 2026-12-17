@@ -14,6 +14,7 @@ from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 from inspect import isawaitable
 from pathlib import Path
+from typing import Any
 from types import SimpleNamespace
 from urllib.parse import urlparse
 from urllib.request import url2pathname

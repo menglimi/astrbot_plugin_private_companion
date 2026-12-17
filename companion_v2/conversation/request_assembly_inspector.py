@@ -207,12 +207,13 @@ def _inspect_core_reply_scenario(
     overrides: Mapping[str, str],
     perception: Mapping[str, Any],
 ) -> list[dict[str, Any]]:
-    from astrbot_host import core_reply_perception as _perception_mod
-    CORE_REPLY_POLICY = _perception_mod.CORE_REPLY_POLICY
-    CORE_REPLY_STYLE = _perception_mod.CORE_REPLY_STYLE
-    FIRST_PERSON_THINKING_MONOLOGUE = getattr(_perception_mod, "FIRST_PERSON_THINKING_MONOLOGUE", "")
-    SLIM_PRIVATE_REPLY_INSTRUCTION = _perception_mod.SLIM_PRIVATE_REPLY_INSTRUCTION
-    build_static_contract = _perception_mod.build_static_contract
+    from astrbot_host.core_reply_perception import (
+        CORE_REPLY_POLICY,
+        CORE_REPLY_STYLE,
+        FIRST_PERSON_THINKING_MONOLOGUE,
+        SLIM_PRIVATE_REPLY_INSTRUCTION,
+        build_static_contract,
+    )
 
     is_group = scenario == "group"
     scope_kind = ScopeKind.GROUP if is_group else ScopeKind.PRIVATE

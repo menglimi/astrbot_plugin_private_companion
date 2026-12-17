@@ -266,6 +266,23 @@ class WindowPermissionsTests(IsolatedAsyncioTestCase):
         map_view3 = next(item for item in dash3["extensions"] if item["extension_id"] == PLUGIN)
         self.assertFalse(map_view3["needs_review"])
 
+    async def test_window_receipt_controls_device_and_role_reads_after_permission_change(self):
+        self.api.unregister_extension(PLUGIN, extension_token=self.auth["extension_token"])
+        self.auth["extension_token"] = self.api.register_extension(
+            PLUGIN, plugin_id=PLUGIN, plugin=self.plugin, capabilities=(*CAPS, "device_context.read"),
+        )
+        allowed = self.grant("device_context.read", "role_context.read")
+        reality = NS(mobile_device_context_snapshot=lambda user_id: {"available": True, "user_id": user_id})
+        with patch.object(self.api, "_active_reality_service", return_value=reality):
+            self.assertTrue(self.api.get_device_context(**allowed)["ok"])
+            changed = self.grant("role_context.read")
+            self.assertEqual(self.api.get_device_context(**allowed)["reason"], "authorization_changed")
+            self.assertEqual(self.api.get_device_context(**changed)["reason"], "capability_denied")
+        with patch("astrbot_host.integration_registry.read_role_context_snapshot", return_value={"ready": True}) as read:
+            self.assertIsNone(await self.api.get_role_context_snapshot(**allowed))
+            self.assertTrue((await self.api.get_role_context_snapshot(**changed))["ready"])
+            read.assert_called_once()
+            self.assertEqual(read.call_args.args[1].key, self.contexts["first"].key)
     def test_multi_window_and_multi_role_hosts_never_auto_grant(self):
         from astrbot_host.extension_access import WINDOW_CAPABILITIES
 

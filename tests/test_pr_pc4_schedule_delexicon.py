@@ -56,8 +56,10 @@ class ScheduleInterruptibilityAndBusyGateTests(unittest.TestCase):
             self.assertEqual(_normalize_interruptibility(value), value)
             self.assertEqual(_parse_interruptibility(value, "f"), value)
         self.assertEqual(normalize_interruptibility("do-not-disturb"), "do_not_disturb")
+        # Generated plans discard one malformed optional field without losing the day.
+        self.assertEqual(_normalize_interruptibility("invalid_state"), "")
         with self.assertRaises(ValueError):
-            _normalize_interruptibility("invalid_state")
+            _parse_interruptibility("invalid_state", "interruptibility")
 
     def test_s09_busy_gate_uses_interruptibility_and_laya_wake_urgency_without_wordlists(self):
         # Default keyword lists are retired (empty) — zero 127-word keyword dependency!

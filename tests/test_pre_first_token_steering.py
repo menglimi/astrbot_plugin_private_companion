@@ -22,7 +22,7 @@ from tests import astrbot_data_root  # noqa: F401 - Establish isolation before S
 from astrbot.core.message.components import Plain
 from astrbot.core.message.message_event_result import MessageChain
 
-from astrbot_host.core_reply import CORE_REPLY_CONTEXT_EXTRA
+from astrbot_host.core_reply import CORE_REPLY_CONTEXT_EXTRA, is_core_reply_turn_discarded
 from astrbot_host.core_reply_segmentation import (
     prepare_core_reply_segmentation,
     send_managed_core_stream,
@@ -702,10 +702,12 @@ class PreFirstTokenSteeringTests(unittest.IsolatedAsyncioTestCase):
             event=event,
             event_id="e-1",
         )
+        self.assertFalse(is_core_reply_turn_discarded(event))
         decision = coordinator.try_interrupt(
             "scope:private:race", sender_id="u-1", text="顺便查明天", event_id="e-2"
         )
         self.assertTrue(decision.interrupted)
+        self.assertTrue(is_core_reply_turn_discarded(event))
         self.assertFalse(claim_steering_first_bubble(event))
         self.assertFalse(handle.first_bubble_emitted)
         self.assertEqual(sent, [])

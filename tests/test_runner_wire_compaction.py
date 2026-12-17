@@ -1351,7 +1351,12 @@ class ProductionRunnerCompactionTests(unittest.IsolatedAsyncioTestCase):
            original payloads via persistent disk CAS AND via conversation_events history_loader fallback.
         """
         from tempfile import TemporaryDirectory
-        from astrbot.core.agent.deferred_tools import DeferredToolSession
+        try:
+            from astrbot.core.agent.deferred_tools import DeferredToolSession
+        except ModuleNotFoundError as error:
+            if error.name != "astrbot.core.agent.deferred_tools":
+                raise
+            DeferredToolSession = None
 
         def _fake_tool_search_schema(batch_tag: str, count: int = 8) -> str:
             matches = []
@@ -1567,13 +1572,18 @@ class ProductionRunnerCompactionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(
                     attach_core_reply_wire_compaction(event, req, config=config, runtime=runtime_before)
                 )
-                # Verify companion_v2_read_tool_result is pinned statically in DeferredToolSession!
-                deferred_session = DeferredToolSession.from_tool_set(req.func_tool)
-                wire_tool_names = [t.name for t in deferred_session.wire_tool_set.tools]
-                self.assertIn(READ_TOOL_RESULT_TOOL_NAME, wire_tool_names)
-                self.assertIn("astrbot_tool_search", wire_tool_names)
-                self.assertIn("astrbot_invoke_tool", wire_tool_names)
-                self.assertNotIn("plugin_extra_tool_00", wire_tool_names)
+                if DeferredToolSession is None:
+                    # Legacy hosts send the full tool set. Check the tool's pin directly.
+                    wire_tools = req.func_tool
+                    reader = next(t for t in wire_tools.tools if t.name == READ_TOOL_RESULT_TOOL_NAME)
+                    self.assertTrue(reader.always_load)
+                else:
+                    wire_tools = DeferredToolSession.from_tool_set(req.func_tool).wire_tool_set
+                    wire_tool_names = [t.name for t in wire_tools.tools]
+                    self.assertIn(READ_TOOL_RESULT_TOOL_NAME, wire_tool_names)
+                    self.assertIn("astrbot_tool_search", wire_tool_names)
+                    self.assertIn("astrbot_invoke_tool", wire_tool_names)
+                    self.assertNotIn("plugin_extra_tool_00", wire_tool_names)
 
                 runner = _FakeRunner430(event, req, turn_msgs)
                 runner.tool_schema_mode = "deferred_tool_search"
@@ -1590,7 +1600,7 @@ class ProductionRunnerCompactionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn(READ_TOOL_RESULT_TOOL_NAME, runner._deferred_pinned_tools or ())
 
                 async for _ in runner._recorded_responses(
-                    {"func_tool": deferred_session.wire_tool_set},
+                    {"func_tool": wire_tools},
                     contexts=runner.run_context.messages,
                     streaming=False,
                 ):

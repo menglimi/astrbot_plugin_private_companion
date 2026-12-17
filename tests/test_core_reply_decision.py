@@ -474,7 +474,7 @@ class CoreReplyDecisionTests(GroupFixture, unittest.IsolatedAsyncioTestCase):
 
     async def test_circuit_open_backs_off_non_mention_group_candidate_without_blocking_explicit_mention(self):
         self.prediction = LayaClientError("laya_circuit_open", "Laya 熔断冷却中，本轮快速放行")
-        non_mention = self.incoming("circuit-open-followup", "可以帮我看看这个插件怎么配置吗？")
+        non_mention = self.public_question("circuit-open-followup", "可以帮我看看这个插件怎么配置吗？")
         prepared = await self.intake(non_mention)
         self.assertFalse(non_mention.is_at_or_wake_command)
         self.assertTrue(prepared["laya_decision"]["suppress_reply"])

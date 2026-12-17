@@ -1440,7 +1440,7 @@ class CoreReplyToolSession:
 
         from .core_reply import is_core_reply_turn_discarded
         from .core_reply_idempotency import record_turn_delivery
-        from .core_reply_steering import is_steering_aborted, mark_steering_side_effect_executed
+        from .core_reply_steering import mark_steering_side_effect_executed
 
         async with poke_lock:
             self.assert_current()
@@ -1492,7 +1492,7 @@ class CoreReplyToolSession:
 
             # Resolving a group member may yield to a newer turn. Claim the
             # side effect immediately before the first platform call.
-            if is_steering_aborted(self.event) or is_core_reply_turn_discarded(self.event):
+            if is_core_reply_turn_discarded(self.event):
                 raise TaskError("interaction_poke_aborted", "当前回复已中止，取消戳一戳。")
             mark_steering_side_effect_executed(
                 self.event, "interaction.poke", side_effect=SideEffect.MESSAGE_DELIVERY, effect="unknown",

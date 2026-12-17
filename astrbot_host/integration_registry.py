@@ -52,6 +52,7 @@ from .extension_bus import (
     EXTENSION_CAPABILITY_ALBUM_WRITE,
     EXTENSION_CAPABILITY_ARTIFACTS_READ,
     EXTENSION_CAPABILITY_ROLE_ACTIVITIES_READ,
+    EXTENSION_CAPABILITY_ROLE_CONTEXT_READ,
     EXTENSION_CAPABILITY_DEVICE_CONTEXT_READ,
     EXTENSION_CAPABILITY_EXTERNAL_STATE_READ,
     EXTENSION_CAPABILITY_EXTERNAL_STATE_WRITE,
@@ -2049,6 +2050,7 @@ class UnifiedCompanionExtensionAPI:
         *,
         extension_id: str = "",
         extension_token: str = "",
+        authorization_version: str = "",
         user_id: str = "",
         account_id: str = "",
         role_id: str = "",
@@ -2072,6 +2074,7 @@ class UnifiedCompanionExtensionAPI:
         resolved, err = self._resolve_cep_v2_target(
             extension_id=extension_id,
             extension_token=extension_token,
+            authorization_version=authorization_version,
             capability=EXTENSION_CAPABILITY_ARTIFACTS_READ,
             user_id=user_id,
             account_id=account_id,
@@ -2250,6 +2253,7 @@ class UnifiedCompanionExtensionAPI:
         *,
         extension_id: str = "",
         extension_token: str = "",
+        authorization_version: str = "",
         user_id: str = "",
         account_id: str = "",
         role_id: str = "",
@@ -2344,6 +2348,7 @@ class UnifiedCompanionExtensionAPI:
         resolved, target_err = self._resolve_cep_v2_target(
             extension_id=extension_id,
             extension_token=extension_token,
+            authorization_version=authorization_version,
             capability=EXTENSION_CAPABILITY_PROACTIVE_SIGNAL,
             user_id=user_id,
             account_id=account_id,
@@ -3328,6 +3333,7 @@ class UnifiedCompanionExtensionAPI:
         *,
         extension_id: str = "",
         extension_token: str = "",
+        authorization_version: str = "",
         account_id: str = "",
         role_id: str = "",
         window_id: str = "",
@@ -3345,6 +3351,7 @@ class UnifiedCompanionExtensionAPI:
         resolved, err = self._resolve_cep_v2_target(
             extension_id=extension_id,
             extension_token=extension_token,
+            authorization_version=authorization_version,
             capability=EXTENSION_CAPABILITY_DEVICE_CONTEXT_READ,
             user_id=user_id,
             account_id=account_id,
@@ -3454,6 +3461,7 @@ class UnifiedCompanionExtensionAPI:
         *,
         extension_id: str = "",
         extension_token: str = "",
+        authorization_version: str = "",
         user_id: str = "",
         account_id: str = "",
         role_id: str = "",
@@ -3475,6 +3483,7 @@ class UnifiedCompanionExtensionAPI:
         resolved, err = self._resolve_cep_v2_target(
             extension_id=extension_id,
             extension_token=extension_token,
+            authorization_version=authorization_version,
             capability=EXTENSION_CAPABILITY_ALBUM_WRITE,
             user_id=user_id or payload.get("user_id") or "",
             account_id=account_id or payload.get("account_id") or "",
@@ -3544,6 +3553,7 @@ class UnifiedCompanionExtensionAPI:
         *,
         extension_id: str = "",
         extension_token: str = "",
+        authorization_version: str = "",
         mode: str = "proactive",
         user_id: str = "",
         account_id: str = "",
@@ -3581,6 +3591,7 @@ class UnifiedCompanionExtensionAPI:
         resolved, target_err = self._resolve_cep_v2_target(
             extension_id=extension_id,
             extension_token=extension_token,
+            authorization_version=authorization_version,
             capability=EXTENSION_CAPABILITY_MEDIA_MOMENT,
             user_id=user_id or payload.get("user_id") or "",
             account_id=account_id or payload.get("account_id") or "",
@@ -3607,6 +3618,7 @@ class UnifiedCompanionExtensionAPI:
                 payload,
                 extension_id=extension_id,
                 extension_token=extension_token,
+                authorization_version=authorization_version,
                 context=target_ctx,
             )
 
@@ -3646,6 +3658,7 @@ class UnifiedCompanionExtensionAPI:
         *,
         extension_id: str = "",
         extension_token: str = "",
+        authorization_version: str = "",
         mode: str = "proactive",
         user_id: str = "",
         account_id: str = "",
@@ -3662,6 +3675,7 @@ class UnifiedCompanionExtensionAPI:
             payload,
             extension_id=extension_id,
             extension_token=extension_token,
+            authorization_version=authorization_version,
             mode=mode,
             user_id=user_id,
             account_id=account_id,
@@ -3724,6 +3738,7 @@ class UnifiedCompanionExtensionAPI:
         *,
         extension_id: str = "",
         extension_token: str = "",
+        authorization_version: str = "",
         mode: str = "active_chat",
         user_id: str = "",
         account_id: str = "",
@@ -3737,6 +3752,7 @@ class UnifiedCompanionExtensionAPI:
             payload,
             extension_id=extension_id,
             extension_token=extension_token,
+            authorization_version=authorization_version,
             mode=mode,
             user_id=user_id,
             account_id=account_id,
@@ -3752,6 +3768,7 @@ class UnifiedCompanionExtensionAPI:
                 payload,
                 extension_id=extension_id,
                 extension_token=extension_token,
+                authorization_version=authorization_version,
                 mode="proactive",
                 user_id=user_id,
                 account_id=account_id,
@@ -4517,7 +4534,11 @@ class UnifiedCompanionExtensionAPI:
             return None
         return application, context
 
-    async def get_role_context_snapshot(self, user_id: str, *, purpose: str = "chat", now=None):
+    async def get_role_context_snapshot(
+        self, user_id: str, *, purpose: str = "chat", now=None,
+        extension_id: str = "", extension_token: str = "", authorization_version: str = "",
+        account_id: str = "", role_id: str = "", window_id: str = "",
+    ):
         """Return a bounded, privacy-safe read-only role & proactive policy snapshot.
 
         Executed off the event loop inside a read-only snapshot. Never exposes
@@ -4525,10 +4546,21 @@ class UnifiedCompanionExtensionAPI:
         """
         import asyncio
 
-        resolved = self._verified_private_target(user_id)
-        if resolved is None:
-            return None
-        application, context = resolved
+        if extension_id or extension_token or authorization_version or account_id or role_id or window_id:
+            target, error = self._resolve_cep_v2_target(
+                extension_id=extension_id, extension_token=extension_token,
+                authorization_version=authorization_version,
+                capability=EXTENSION_CAPABILITY_ROLE_CONTEXT_READ,
+                user_id=user_id, account_id=account_id, role_id=role_id, window_id=window_id,
+            )
+            if error or target is None:
+                return None
+            application, context = target["application"], target["context"]
+        else:
+            resolved = self._verified_private_target(user_id)
+            if resolved is None:
+                return None
+            application, context = resolved
         runtime = getattr(application, "runtime", None)
         run_async = getattr(runtime, "run_read_async", None) if runtime is not None else None
         if callable(run_async):
@@ -4546,6 +4578,7 @@ class UnifiedCompanionExtensionAPI:
         *,
         extension_id: str | None = None,
         extension_token: str = "",
+        authorization_version: str = "",
         account_id: str = "",
         role_id: str = "",
         window_id: str = "",
@@ -4564,6 +4597,7 @@ class UnifiedCompanionExtensionAPI:
             resolved_v2, err = self._resolve_cep_v2_target(
                 extension_id=extension_id,
                 extension_token=extension_token,
+                authorization_version=authorization_version,
                 capability=EXTENSION_CAPABILITY_PROACTIVE_SIGNAL,
                 user_id=user_id,
                 account_id=account_id,

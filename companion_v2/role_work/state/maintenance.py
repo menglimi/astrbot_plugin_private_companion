@@ -44,10 +44,6 @@ from companion_v2.model_gateway.task_failure_summary import read_task_failure_su
 from companion_v2.identity_policy.private_domain import as_source_ref
 from companion_v2.identity_policy.interventions import (REST_WAKE_INTERVENTION,
     STATE_INTERVENTION, require_capability)
-from companion_v2.role_work.background_gate import (
-    STATE_TRANSITION_RE,
-    evaluate_state_maintain_gate,
-)
 from companion_v2.role_work.background_prefix import (
     BACKGROUND_ROLE_WORK_SYSTEM_INSTRUCTION,
     BACKGROUND_ROLE_WORK_TASK_PROMPT,
@@ -83,7 +79,7 @@ from .cycle_prompts import (
     maintenance_instruction as cycle_maintenance_instruction,
 )
 from ..background_gate import (
-    STATE_TRANSITION_RE,
+    evaluate_state_maintain_gate,
     evaluate_state_maintenance_gate,
     is_trivial_phatic_dialogue,
 )

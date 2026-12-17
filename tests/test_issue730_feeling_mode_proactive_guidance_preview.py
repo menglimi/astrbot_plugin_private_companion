@@ -266,6 +266,8 @@ def _build_private_reply_request(*, injection_mode, intensity, simulation=None):
     reply_values = {
         REPLY_GROUP + ".style_prompt": "",
         REPLY_GROUP + ".prompt_style_mode": "free",
+        # Exercise the full static contract independently of the prompt diet default.
+        REPLY_GROUP + ".prompt_minimal_persona_mode": False,
         REPLY_GROUP + ".enable_humanized_expression": False,
         REPLY_GROUP + ".humanized_expression_prompt": "",
     }
@@ -453,6 +455,7 @@ class Deliverable1StateInjectionModeTests(unittest.IsolatedAsyncioTestCase):
             "conditions": ["肩颈发紧"],
             "sleep_execution": {
                 "state": "awake",
+                "sleep_progress_note": "刚刚睡醒",
                 "awake_minutes": 480,
                 "sleep_pressure": 0.62,
                 "sleep_debt_minutes": 45,
@@ -472,7 +475,9 @@ class Deliverable1StateInjectionModeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(projected["sleep"], "午后略困")
                 self.assertEqual(projected["busy"], "刚收拾完桌面")
                 self.assertEqual(projected["conditions"], ["肩颈发紧"])
-                self.assertEqual(projected["sleep_execution"], {"state": "awake"})
+                self.assertEqual(projected["sleep_execution"], {
+                    "state": "awake", "sleep_progress_note": "刚刚睡醒",
+                })
                 for stripped in ("energy", "mood_axes", "location", "hunger", "health"):
                     self.assertNotIn(stripped, projected)
                 serialized = encode(projected)

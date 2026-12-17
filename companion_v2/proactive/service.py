@@ -52,7 +52,6 @@ from companion_v2.role_work.soul_profile import (
     extract_soul_profile_heuristic,
     read_soul_profile_enabled,
     should_decoupled_auto_voice,
-    should_decoupled_pre_poke,
     soul_owner_key,
 )
 from companion_v2.role_work.life.timezone_policy import resolve_role_timezone_policy
@@ -280,6 +279,9 @@ def role_state_for_prompt(summary, purpose, *, injection_mode="full", intensity=
             exec_state = sleep.get("state")
             if isinstance(exec_state, str) and exec_state in ("awake", "sleeping", "interrupted"):
                 result["sleep_execution"] = {"state": exec_state}
+                note = sleep.get("sleep_progress_note")
+                if isinstance(note, str) and note.strip():
+                    result["sleep_execution"]["sleep_progress_note"] = note.strip()
             else:
                 result.pop("sleep_execution", None)
     return result or None

@@ -501,11 +501,6 @@ def prepare_core_reply_segmentation(event):
         message = unwrap_core_forward_node(event, message)
         from .core_reply_reaction_delivery import capture_core_reaction_intent
         capture_core_reaction_intent(event, message)
-        from .core_reply_voice import (
-            cancel_core_voice_segment_prefetch,
-            capture_core_voice_message,
-            init_core_voice_segment_prefetch,
-        )
         message = capture_core_voice_message(event, message)
         from .core_reply_idempotency import (
             evaluate_completed_turn_suppression,

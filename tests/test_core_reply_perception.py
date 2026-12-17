@@ -154,7 +154,7 @@ class CoreReplyPerceptionTests(unittest.IsolatedAsyncioTestCase):
         await inject_core_reply_perception_context(event, request, native_context=native_context)
         payload = perception_payload(request)
 
-        self.assertIn("把当下状态融进语气", request.system_prompt)
+        self.assertIn("把此刻心情与精力自然化进语气里", request.system_prompt)
         self.assertNotIn("只在自然时顺带提起时间", request.system_prompt)
         self.assertNotIn("chat-route", request.system_prompt)
         self.assertNotIn("qwen-chat-alias", request.system_prompt)
@@ -230,17 +230,17 @@ class CoreReplyPerceptionTests(unittest.IsolatedAsyncioTestCase):
         event.extra[CORE_REPLY_CONTEXT_EXTRA] = {"prepared": turn}
         request = NS(system_prompt="AstrBot 人格")
         inject_core_reply_perception_policy(event, request)
-        self.assertIn("日常闲聊的篇幅随本轮意思走", request.system_prompt)
+        self.assertIn("日常闲聊长短随兴致呼吸", request.system_prompt)
 
         turn["perception_style"] = "自己的表达风格"
         inject_core_reply_perception_policy(event, request)
         self.assertIn("自己的表达风格", request.system_prompt)
-        self.assertNotIn("日常闲聊的篇幅随本轮意思走", request.system_prompt)
+        self.assertNotIn("日常闲聊长短随兴致呼吸", request.system_prompt)
 
         turn["perception_style"] = ""
         inject_core_reply_perception_policy(event, request)
         self.assertNotIn("自己的表达风格", request.system_prompt)
-        self.assertIn("角色状态材料说的是角色自己", request.system_prompt)
+        self.assertIn("角色状态材料说的是你自己", request.system_prompt)
         self.assertEqual(request.system_prompt.count("【陪伴感知与自然表达】"), 1)
 
     async def test_language_voice_route_reaches_provider_input_and_tracks_live_drama_model(self):
@@ -472,7 +472,7 @@ class CoreReplyPerceptionTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertIn("【陪伴感知与自然表达】", request.system_prompt)
         self.assertIn("承接中的短话保留原请求的对象与进度", request.system_prompt)
-        self.assertIn("不要每轮都用问题收尾", request.system_prompt)
+        self.assertIn("别每轮都用反问句收尾", request.system_prompt)
         self.assertTrue(request.system_prompt.startswith("AstrBot 人格"))
         self.assertEqual(request.extra_user_content_parts, [])
         native_context.get_provider_by_id.assert_not_called()

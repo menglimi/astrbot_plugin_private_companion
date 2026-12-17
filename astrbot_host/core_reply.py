@@ -28,9 +28,13 @@ SOFT_BARGE_IN_EXTRA = "_companion_v2_soft_barge_in_aborted"
 
 
 def is_core_reply_turn_discarded(event: Any) -> bool:
-    """Return True when ``event`` was soft-barge-in aborted, recalled, suppressed, or skipped."""
+    """Check whether any turn-level cancellation has suppressed this reply."""
     if event is None:
         return False
+    from .core_reply_steering import is_steering_aborted
+
+    if is_steering_aborted(event):
+        return True
     getter = getattr(event, "get_extra", None)
     if not callable(getter):
         return False
