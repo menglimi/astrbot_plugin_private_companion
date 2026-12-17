@@ -1940,6 +1940,7 @@ function parkPerceptionPanel(host){
   return true;
 }
 function unmountNonPerceptionPanelWorkspaces(){
+  window.CompanionCepAuthorization?.unmount?.();
   window.CompanionContactPage?.unmount?.();
   window.CompanionLearningPage?.unmount?.();
   window.CompanionBehaviorPage?.unmount?.();
@@ -2351,6 +2352,19 @@ function mountPanelWorkspaces(){
   /* QQ 空间拓展：容器在就挂。挂载只负责「该不该读一次状态」，
      真正的读写与重画都在区块自己的函数里（见 mountQzoneSection）。 */
   guarded('QQ 空间拓展',()=>{if($('#actionQzoneBody'))mountQzoneSection();});
+  const grants=$('#cepAuthorizationWorkspace');
+  guarded('外部插件授权',()=>grants
+    ?window.CompanionCepAuthorization?.mount(grants,{
+      api:(method,path,body)=>product.request(method,path,body,{bypassCache:true}),
+      getTarget:currentPermissionTarget,
+    })
+    :window.CompanionCepAuthorization?.unmount());
+}
+function currentPermissionTarget(){
+  const target=product.target?.(), role=product.windowRole?.(), selected=product.selection?.();
+  if(target?.scope_kind!=='private'||!target.participant_id||target.participant_id==='*'||!role||!selected
+    ||selected.target_id!==target.target_id||selected.bot_id!==target.bot_id||selected.role_id!==role.role_id)return null;
+  return {target_id:target.target_id,bot_id:target.bot_id,role_id:role.role_id};
 }
 /* 界面自己换了主题时通知外观页重读。
    为什么不让调用方直接重挂：重挂会走 unmount→mount，把 root 换成新节点，
@@ -5193,6 +5207,7 @@ function renderActionOriginal(){
   const connected=statuses.filter(item=>item.state==='connected').length;
   return `<div class="action-page" data-manifest-ready="${manifestReady}">
     ${renderQzoneSection()}
+    <section id="cepAuthorizationWorkspace" aria-label="外部插件授权"></section>
     <section class="action-capabilities" aria-labelledby="action-capabilities-title">
       <header class="action-capabilities-heading">
         <div><p class="action-kicker action-kicker-light">行动能力</p><h2 id="action-capabilities-title">其他行动能力</h2></div>
