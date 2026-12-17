@@ -14,6 +14,7 @@ from astrbot_host.core_reply_forwards import (
     COMPANION_FORWARD_INJECTED_EXTRA,
     COMPANION_FORWARD_OWNED_EXTRA,
     FORWARD_DISABLED_SUMMARY,
+    FORWARD_EXTRACTOR_CAPABILITY,
     FORWARD_FALLBACK_SUMMARY,
     FORWARD_OMITTED_LIMIT_SUMMARY,
     FORWARD_ONLY_SENTINEL_PROMPT,
@@ -263,10 +264,14 @@ class CoreReplyForwardParserTests(unittest.IsolatedAsyncioTestCase):
             "[表情]你好[@和纱][图片][文件:note.txt]",
         ):
             self.assertIn(expected, text)
-        # Stickers (sub_type=1) are excluded from photo image_urls; real photos & CQ images kept.
+        # sub_type=1 stickers inside forwards are retained alongside real photos & CQ images.
         self.assertEqual(
             parsed["image_urls"],
-            ["https://img.example.com/photo.jpg", "https://img.example.com/cq.png"],
+            [
+                "https://img.example.com/photo.jpg",
+                "https://img.example.com/sticker.gif",
+                "https://img.example.com/cq.png",
+            ],
         )
 
     async def test_nested_forwards_respect_parse_nested_max_depth_and_cycles(self):
@@ -385,6 +390,7 @@ class CoreReplyForwardParserTests(unittest.IsolatedAsyncioTestCase):
         prebuilt = {
             "version": 1,
             "source": "astrbot_core",
+            "extractor_capabilities": FORWARD_EXTRACTOR_CAPABILITY,
             "cards": [{
                 "forward_id": "fwd-cached",
                 "message_id": "msg-cached",
@@ -797,6 +803,12 @@ class CoreReplyForwardPersistenceAndGroupTests(GroupFixture, unittest.IsolatedAs
         self.assertTrue(seed_cand.is_success, seed_cand.failure)
         seed_prep = await self.controller.prepare_core_reply(seed_event)
         self.assertTrue(seed_prep.is_success, seed_prep.failure)
+        try:
+            from astrbot_host.core_reply_steering import finish_steering_turn
+        except ImportError:
+            finish_steering_turn = None
+        if callable(finish_steering_turn):
+            finish_steering_turn(seed_event, coordinator=getattr(self.controller.session, "reply_steering", None))
         self._disable_forward_adaptation(seed_prep.unwrap()["context"], key="disable-group-forward")
 
         event = self.group_event(identifier="forward-group-secret-1", text="")
@@ -849,6 +861,12 @@ class CoreReplyForwardPersistenceAndGroupTests(GroupFixture, unittest.IsolatedAs
         seed_event = self.event(identifier="seed-private-1", text="先初始化私聊设置")
         seed_prep = await self.controller.prepare_core_reply(seed_event)
         self.assertTrue(seed_prep.is_success, seed_prep.failure)
+        try:
+            from astrbot_host.core_reply_steering import finish_steering_turn
+        except ImportError:
+            finish_steering_turn = None
+        if callable(finish_steering_turn):
+            finish_steering_turn(seed_event, coordinator=getattr(self.controller.session, "reply_steering", None))
         self._disable_forward_adaptation(seed_prep.unwrap()["context"], key="disable-private-forward")
 
         event = self.event(identifier="forward-private-face-1", text="")

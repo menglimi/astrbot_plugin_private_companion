@@ -3,15 +3,23 @@
 Provides a low-coupling adapter for AstrBot core-reply turns that:
 - Reuses ``ForwardIntakePolicy`` (``forward_max_forwards``, ``forward_max_nodes``,
   ``forward_max_depth``, ``forward_parse_nested``) without inventing new settings.
-- Shares parsed results via ``event.get_extra("_astrbot_parsed_forwards")`` so
-  AstrBot Core, this plugin, and external memory plugins avoid duplicate
-  ``get_forward_msg`` RPCs.
-- Gracefully degrades non-text segments inside forwarded nodes (QQ faces,
-  mentions, replies, files, JSON cards, voice/video, unknown segments) instead
-  of failing the entire card.
-- Coalesces consecutive private forward bursts (plus trailing plain text) into
-  one ordered turn while preserving every card's real ``message_id`` and
-  ``forward_id``.
+- Shares parsed results via ``event.get_extra("_astrbot_parsed_forwards")`` with
+  capability tagging (``extractor_capabilities="nested_xml_json_v2"``) so
+  upgraded caches avoid duplicate ``get_forward_msg`` RPCs while degraded
+  external caches (e.g. ``[卡片消息]`` / ``[嵌套转发消息]`` / ``fallback=True``)
+  automatically upgrade via the full PC parser.
+- Supports all top-level and nested forward shapes: ``Forward`` / ``Node`` /
+  ``Nodes``, ``Json(com.tencent.multimsg)``, ``Xml(serviceID="35" / viewMultiMsg)``,
+  vanilla AstrBot ``Unknown`` downgrades backed by ``raw_message["message"]``,
+  and CQ codes (``[CQ:forward,...]`` / ``[CQ:json,...]`` / ``[CQ:xml,...]``),
+  with lossless preview fallback when nested RPCs fail or lack ``resid``.
+- Delivers embedded forward images (including ``sub_type=1`` stickers,
+  ``mface.data.url``, and bare filename/MD5 refs resolved via ``get_image`` with
+  ``self_id``) through bounded, SSRF-hardened local temp materialization tracked
+  via ``event.track_temporary_local_file``.
+- Coalesces consecutive private forward bursts (plus leading/trailing plain
+  text) into one ordered turn while preserving every card's real ``message_id``,
+  ``forward_id``, and ``[合并转发聊天记录 · 共N条]`` header.
 - Penetrates unpatched AstrBot's empty-message gate via a conversation-bound
   ``ProviderRequest`` and coordinates via ``_companion_forward_injected`` to
   prevent double injection on patched AstrBot builds.
@@ -20,20 +28,53 @@ Provides a low-coupling adapter for AstrBot core-reply turns that:
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace as replace_dataclass
 from datetime import datetime, timezone
-import html
-import json
 import logging
 import re
 import time
 from types import SimpleNamespace
 from typing import Any
-from urllib.parse import urlsplit
 
 from companion_v2.conversation.forwards.models import ForwardIntakePolicy
 
+from .core_reply_forward_cards import (
+    DEFAULT_IMAGE_MATERIALIZE_TIMEOUT_SECONDS as DEFAULT_IMAGE_MATERIALIZE_TIMEOUT_SECONDS,
+    FORWARD_EXTRACTOR_CAPABILITY as FORWARD_EXTRACTOR_CAPABILITY,
+    FORWARD_IMAGE_TEMP_SUBDIR as FORWARD_IMAGE_TEMP_SUBDIR,
+    MATERIALIZED_FORWARD_IMAGES_EXTRA as MATERIALIZED_FORWARD_IMAGES_EXTRA,
+    MAX_HTTP_IMAGE_URL_CHARS as MAX_HTTP_IMAGE_URL_CHARS,
+    MAX_INLINE_IMAGE_DATA_CHARS as MAX_INLINE_IMAGE_DATA_CHARS,
+    TOP_LEVEL_FORWARD_KINDS,
+    ForwardCardSpec as ForwardCardSpec,
+    carry_materialized_forward_images,
+    component_kind as component_kind,
+    cq_unescape as _cq_unescape,
+    extract_bare_image_candidate,
+    extract_forward_candidate_ids,
+    extract_top_level_forward_specs as extract_top_level_forward_specs,
+    forward_image_temp_root as forward_image_temp_root,
+    inspect_top_level_forwards,
+    is_multimsg_json_payload,
+    is_multimsg_xml_payload,
+    iter_cq_tags,
+    materialize_forward_images as materialize_forward_images,
+    message_components as _message_components,
+    node_inline_children as _node_inline_children,
+    normalize_image_ref as _normalize_image_ref,
+    parse_card_json as parse_card_json,
+    parse_card_payload as parse_card_payload,
+    parse_card_xml as parse_card_xml,
+    parse_cq_params as _parse_cq_params,
+    pick_safe_image_ref as _pick_safe_image_ref,
+    resolve_bare_image_via_onebot,
+    resolve_routing_self_id,
+    sanitize_inline as _sanitize_inline,
+    top_level_forward_components as top_level_forward_components,
+    verified_materialized_image_map,
+    verified_materialized_image_path as verified_materialized_image_path,
+)
 from .core_reply_mentions import _resolve_session_conversation
 
 
@@ -45,6 +86,7 @@ COMPANION_FORWARD_OWNED_EXTRA = "_companion_forward_owned"
 _PARSE_TASK_EXTRA = "_companion_forward_parse_task"
 
 FORWARD_ONLY_SENTINEL_PROMPT = " "
+FORWARD_DEBOUNCE_PLACEHOLDER = "[合并转发聊天记录]"
 FORWARD_REQUEST_BLOCK_PREFIX = "<forwarded_chat_record>\n"
 FORWARD_REQUEST_BLOCK_SUFFIX = "\n</forwarded_chat_record>"
 FORWARD_ATTRIBUTION_HEADER = (
@@ -63,47 +105,21 @@ MAX_OBSERVATION_FORWARD_CHARS = 2400
 MAX_CORE_FORWARD_IMAGES = 6
 MAX_COALESCED_CARDS = 16
 MAX_NESTED_RPC_FETCHES = 8
-MAX_HTTP_IMAGE_URL_CHARS = 2048
-MAX_INLINE_IMAGE_DATA_CHARS = 2 * 1024 * 1024
 
-_TOP_LEVEL_FORWARD_KINDS = frozenset({"Forward", "Node", "Nodes"})
+_TOP_LEVEL_FORWARD_KINDS = TOP_LEVEL_FORWARD_KINDS
 _MEDIA_OR_REPLY_KINDS = frozenset({"Image", "File", "Record", "Video", "Reply"})
-_CQ_TAG_RE = re.compile(r"\[CQ:([a-zA-Z0-9_-]+)((?:,[^\]]*)?)\]")
-_DATA_IMAGE_BASE64_RE = re.compile(r"^data:image/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]+$")
-_BASE64_SCHEME_RE = re.compile(r"^base64://[A-Za-z0-9+/=]+$")
-
-
-def component_kind(part: Any) -> str:
-    """Return a normalized AstrBot component type name without hard SDK imports."""
-    raw = getattr(part, "type", None)
-    kind = getattr(raw, "value", getattr(raw, "name", raw))
-    if isinstance(kind, str) and kind:
-        return kind
-    return type(part).__name__
-
-
-def _message_components(event: Any) -> tuple[Any, ...]:
-    message_obj = getattr(event, "message_obj", None)
-    raw = getattr(message_obj, "message", None)
-    if isinstance(raw, (list, tuple)):
-        return tuple(raw)
-    try:
-        return tuple(raw) if raw is not None else ()
-    except TypeError:
-        return ()
-
-
-def top_level_forward_components(event: Any) -> tuple[Any, ...]:
-    """Return only top-level Forward/Node/Nodes components (never descending into Reply)."""
-    return tuple(
-        part for part in _message_components(event)
-        if component_kind(part) in _TOP_LEVEL_FORWARD_KINDS
-    )
+_CACHE_DEGRADATION_MARKERS = (
+    "[卡片消息]",
+    "[嵌套转发消息]",
+    "[卡片:[聊天记录]]",
+    FORWARD_FALLBACK_SUMMARY,
+)
+_COMPACT_FORWARD_HEADER_RE = re.compile(r"^\[合并转发聊天记录\((\d+)条\)\]\s*")
 
 
 def event_has_top_level_forwards(event: Any) -> bool:
-    """Whether the inbound message chain has top-level Forward/Node/Nodes segments."""
-    return bool(top_level_forward_components(event))
+    """Whether the inbound message chain has top-level Forward/Node/Nodes/multimsg cards."""
+    return bool(extract_top_level_forward_specs(event))
 
 
 def event_has_media_or_reply(event: Any) -> bool:
@@ -136,9 +152,12 @@ def extract_private_debounce_input(event: Any) -> PrivateDebounceInput | None:
 
     Accepts private ``FriendMessage`` events composed of any combination of
     ``Plain``, ``Face`` (QQ small-face emoji), top-level ``Forward``/``Node``/``Nodes``,
+    top-level ``Json(com.tencent.multimsg)`` / ``Xml(viewMultiMsg)``, vanilla
+    AstrBot ``Unknown`` downgrades backed by raw forward/multimsg segments,
     ``Image``, ``Reply``, and QQ Official's synthetic bot ``At`` header.
-    Messages carrying ``Record`` (voice), ``Video``, ``File``, or other mentions
-    return ``None`` so they take their dedicated immediate / non-text path.
+    Messages carrying ``Record`` (voice), ``Video``, ``File``, ordinary cards,
+    or other mentions return ``None`` so they take their dedicated immediate /
+    non-text path.
     """
     message_obj = getattr(event, "message_obj", None)
     msg_type = getattr(getattr(message_obj, "type", None), "value",
@@ -150,15 +169,22 @@ def extract_private_debounce_input(event: Any) -> PrivateDebounceInput | None:
         return None
     getter = getattr(event, "get_platform_name", None)
     official = callable(getter) and getter() in {"qq_official", "qq_official_webhook"}
+    _, recovered_unknown = inspect_top_level_forwards(event)
     texts: list[str] = []
     attachments: list[Any] = []
     has_forward = False
     has_face = False
-    for part in parts:
+    for idx, part in enumerate(parts):
         kind = component_kind(part)
         if kind == "Plain" and isinstance(getattr(part, "text", None), str):
             texts.append(part.text)
         elif kind in _TOP_LEVEL_FORWARD_KINDS:
+            has_forward = True
+        elif kind == "Json" and is_multimsg_json_payload(getattr(part, "data", None)):
+            has_forward = True
+        elif kind == "Xml" and is_multimsg_xml_payload(getattr(part, "data", None)):
+            has_forward = True
+        elif kind == "Unknown" and idx in recovered_unknown:
             has_forward = True
         elif kind in ("Image", "Reply"):
             attachments.append(part)
@@ -193,6 +219,50 @@ def private_debounce_input(event: Any) -> tuple[str, bool] | None:
     if parsed is None or parsed.attachments:
         return None
     return (parsed.plain_text, parsed.has_forward)
+
+
+def describe_forward_debounce_entry(event: Any, plain_text: str = "") -> str:
+    """Return a clean log/Laya description for a debounced entry without mutating ``event``.
+
+    For pure-forward entries (empty ``plain_text``), returns ``[合并转发聊天记录]``
+    so debounce logs and Laya semantic closure never see a misleading empty
+    string, while keeping ``event.message_str`` completely clean.
+    """
+    text = plain_text if isinstance(plain_text, str) else ""
+    has_fwd = event is not None and (
+        get_parsed_forwards(event) is not None or event_has_top_level_forwards(event)
+    )
+    if not has_fwd:
+        return text
+    stripped = text.strip()
+    if not stripped:
+        return FORWARD_DEBOUNCE_PLACEHOLDER
+    if FORWARD_DEBOUNCE_PLACEHOLDER in stripped:
+        return text
+    return f"{stripped} {FORWARD_DEBOUNCE_PLACEHOLDER}"
+
+
+def describe_forward_debounce_entries(
+    entries: tuple[tuple[Any, ...], ...] | list[tuple[Any, ...]],
+) -> tuple[str, ...]:
+    """Build non-mutating display descriptions for debounced ``(event, text, ...)`` entries."""
+    out: list[str] = []
+    for entry in entries or ():
+        if not entry:
+            continue
+        item_event = entry[0]
+        item_text = entry[1] if len(entry) >= 2 and isinstance(entry[1], str) else ""
+        desc = describe_forward_debounce_entry(item_event, item_text)
+        if desc.strip():
+            out.append(desc.strip())
+    return tuple(out)
+
+
+def format_forward_debounce_combined_text(
+    entries: tuple[tuple[Any, ...], ...] | list[tuple[Any, ...]],
+) -> str:
+    """Combine debounced entry descriptions for Laya semantic closure without mutating events."""
+    return "\n".join(describe_forward_debounce_entries(entries))
 
 
 def forward_burst_debounce_policy(policy: Any, *, has_forwards: bool) -> Any:
@@ -257,6 +327,56 @@ def set_parsed_forwards(event: Any, payload: dict[str, Any]) -> bool:
         return False
 
 
+def _has_v2_extractor_capability(payload: Mapping[str, Any] | None) -> bool:
+    if not isinstance(payload, Mapping):
+        return False
+    cap = payload.get("extractor_capabilities")
+    if isinstance(cap, str):
+        tokens = {part.strip() for part in cap.split(",") if part.strip()}
+        return FORWARD_EXTRACTOR_CAPABILITY in tokens
+    if isinstance(cap, (list, tuple, set, frozenset)):
+        return FORWARD_EXTRACTOR_CAPABILITY in cap
+    return False
+
+
+def _payload_has_degradation_signals(payload: Mapping[str, Any]) -> bool:
+    combined = str(payload.get("combined_text") or "")
+    if any(marker in combined for marker in _CACHE_DEGRADATION_MARKERS):
+        return True
+    cards = payload.get("cards")
+    if isinstance(cards, list):
+        for card in cards:
+            if not isinstance(card, Mapping):
+                continue
+            if card.get("fallback") or card.get("failed"):
+                return True
+            summary = str(card.get("summary_text") or "")
+            if any(marker in summary for marker in _CACHE_DEGRADATION_MARKERS):
+                return True
+    return False
+
+
+def needs_forward_cache_upgrade(payload: Mapping[str, Any] | None) -> bool:
+    """Whether a cached ``_astrbot_parsed_forwards`` payload should be re-parsed by PC v2.
+
+    Payloads already stamped with ``extractor_capabilities="nested_xml_json_v2"``
+    are reused with zero duplicate RPCs. External caches (e.g. ``memory_companion``
+    or unpatched Core) lacking the capability tag, or legacy payloads showing
+    degraded ``[卡片消息]`` / ``[嵌套转发消息]`` / ``fallback=True`` output,
+    trigger an automatic PC v2 upgrade.
+    """
+    if not isinstance(payload, Mapping) or not isinstance(payload.get("cards"), list) or not payload["cards"]:
+        return False
+    if _has_v2_extractor_capability(payload):
+        return False
+    if _payload_has_degradation_signals(payload):
+        return True
+    source = str(payload.get("source") or "").strip().lower()
+    if source != "private_companion":
+        return True
+    return False
+
+
 def _event_message_id(event: Any) -> str:
     raw = getattr(getattr(event, "message_obj", None), "message_id", None)
     if raw is None:
@@ -271,57 +391,6 @@ def _event_timestamp(event: Any) -> float | None:
     if isinstance(raw, datetime):
         return raw.timestamp()
     return None
-
-
-def _sanitize_inline(value: Any, limit: int = 80) -> str:
-    if not isinstance(value, str):
-        return ""
-    cleaned = " ".join(value.replace("\x00", "").split()).strip()
-    if len(cleaned) > limit:
-        return cleaned[: max(1, limit - 1)].rstrip() + "…"
-    return cleaned
-
-
-def _normalize_image_ref(value: Any) -> str:
-    """Allow only safe remote HTTP(S) URLs or bounded inline base64 image refs.
-
-    Strictly rejects local filesystem paths, ``file://`` URIs, bare filenames,
-    and non-image schemes so untrusted third-party forward nodes can never
-    trigger local file reads or waste image budget.
-    """
-    if not isinstance(value, str):
-        return ""
-    cleaned = value.strip()
-    if not cleaned or any(ord(ch) < 32 or ch.isspace() for ch in cleaned):
-        return ""
-    lower = cleaned.lower()
-    if lower.startswith(("http://", "https://")):
-        if len(cleaned) > MAX_HTTP_IMAGE_URL_CHARS:
-            return ""
-        try:
-            parsed = urlsplit(cleaned)
-        except ValueError:
-            return ""
-        if parsed.scheme.lower() in ("http", "https") and parsed.netloc:
-            return cleaned
-        return ""
-    if lower.startswith("base64://"):
-        if len(cleaned) <= MAX_INLINE_IMAGE_DATA_CHARS and _BASE64_SCHEME_RE.match(cleaned):
-            return cleaned
-        return ""
-    if lower.startswith("data:image/"):
-        if len(cleaned) <= MAX_INLINE_IMAGE_DATA_CHARS and _DATA_IMAGE_BASE64_RE.match(cleaned):
-            return cleaned
-        return ""
-    return ""
-
-
-def _pick_safe_image_ref(*candidates: Any) -> str:
-    for candidate in candidates:
-        normalized = _normalize_image_ref(candidate)
-        if normalized:
-            return normalized
-    return ""
 
 
 def _format_node_time(raw_time: Any) -> str:
@@ -346,55 +415,8 @@ def _truncate_text(text: str, limit: int) -> tuple[str, bool]:
 
 
 def _extract_multimsg_json(raw: str) -> str:
-    try:
-        parsed = json.loads(raw)
-    except Exception:
-        return ""
-    if not isinstance(parsed, dict):
-        return ""
-    if parsed.get("app") == "com.tencent.multimsg":
-        config = parsed.get("config")
-        detail = (parsed.get("meta") or {}).get("detail") if isinstance(parsed.get("meta"), dict) else None
-        news = detail.get("news") if isinstance(detail, dict) else None
-        if isinstance(config, dict) and config.get("forward") == 1 and isinstance(news, list):
-            lines = []
-            for item in news[:8]:
-                if isinstance(item, dict) and isinstance(item.get("text"), str) and item["text"].strip():
-                    lines.append(_sanitize_inline(item["text"], 160))
-            if lines:
-                return " / ".join(lines)
-    prompt = _sanitize_inline(parsed.get("prompt"), 100)
-    if prompt:
-        return f"[卡片消息: {prompt}]"
-    meta = parsed.get("meta")
-    if isinstance(meta, dict):
-        for section in meta.values():
-            if isinstance(section, dict):
-                title = _sanitize_inline(section.get("title") or section.get("desc"), 100)
-                if title:
-                    return f"[卡片消息: {title}]"
-    return "[卡片消息]"
-
-
-def _cq_unescape(text: str) -> str:
-    return (
-        html.unescape(text)
-        .replace("&#44;", ",")
-        .replace("&#91;", "[")
-        .replace("&#93;", "]")
-    )
-
-
-def _parse_cq_params(param_str: str) -> dict[str, str]:
-    params: dict[str, str] = {}
-    if not param_str:
-        return params
-    for chunk in param_str.split(","):
-        if not chunk or "=" not in chunk:
-            continue
-        key, val = chunk.split("=", 1)
-        params[key.strip()] = _cq_unescape(val)
-    return params
+    """Compatibility helper decoding JSON/ARK cards via :func:`parse_card_json`."""
+    return parse_card_json(raw).rendered_text
 
 
 def _unwrap_forward_response(raw: Any) -> list[Any] | None:
@@ -411,11 +433,11 @@ def _unwrap_forward_response(raw: Any) -> list[Any] | None:
     if isinstance(data, list):
         candidates.append(data)
     elif isinstance(data, Mapping):
-        for key in ("messages", "nodes", "message", "content"):
+        for key in ("messages", "nodes", "message", "content", "nodeList"):
             val = data.get(key)
             if isinstance(val, list):
                 candidates.append(val)
-    for key in ("messages", "nodes", "message", "content"):
+    for key in ("messages", "nodes", "message", "content", "nodeList"):
         val = raw.get(key)
         if isinstance(val, list):
             candidates.append(val)
@@ -454,21 +476,42 @@ async def _fetch_forward_nodes(
     call_action: Any,
     forward_id: str,
     *,
+    self_id: int | str | None = None,
     fetch_timeout: float,
     deadline: float,
     clock=time.monotonic,
 ) -> list[Any] | None:
-    """Call OneBot ``get_forward_msg`` with compatible parameter shapes and strict timeout."""
+    """Call OneBot ``get_forward_msg`` with shape-aware parameter probing and ``self_id`` routing."""
     if not callable(call_action) or not forward_id:
         return None
-    params_list: list[dict[str, Any]] = [
-        {"message_id": forward_id},
-        {"id": forward_id},
-    ]
+    cleaned = str(forward_id).strip()
+    if not cleaned:
+        return None
+    routing: dict[str, Any] = {"self_id": self_id} if self_id is not None else {}
+
     from companion_v2.adapters.astrbot.history import parse_signed_int
-    numeric = parse_signed_int(forward_id)
-    if numeric is not None and numeric != 0:
-        params_list.extend([{"message_id": numeric}, {"id": numeric}])
+    numeric = parse_signed_int(cleaned)
+    if numeric is not None:
+        if numeric != 0:
+            params_list: list[dict[str, Any]] = [
+                {**routing, "message_id": numeric},
+                {**routing, "id": numeric},
+                {**routing, "message_id": cleaned},
+                {**routing, "id": cleaned},
+            ]
+        else:
+            # Never pass integer 0 as a OneBot message_id/id.
+            params_list = [
+                {**routing, "message_id": cleaned},
+                {**routing, "id": cleaned},
+            ]
+    else:
+        params_list = [
+            {**routing, "id": cleaned},
+            {**routing, "message_id": cleaned},
+            {**routing, "resid": cleaned},
+            {**routing, "res_id": cleaned},
+        ]
 
     for params in params_list:
         remaining = deadline - clock()
@@ -481,14 +524,14 @@ async def _fetch_forward_nodes(
                 timeout=timeout,
             )
         except asyncio.TimeoutError:
-            logger.debug("[CompanionV2] get_forward_msg 超时 forward_id=%s", forward_id[:48])
+            logger.debug("[CompanionV2] get_forward_msg 超时 forward_id=%s", cleaned[:48])
             return None
         except asyncio.CancelledError:
             raise
         except Exception as error:
             logger.debug(
                 "[CompanionV2] get_forward_msg 尝试降级 forward_id=%s error_type=%s",
-                forward_id[:48], type(error).__name__,
+                cleaned[:48], type(error).__name__,
             )
             continue
         nodes = _unwrap_forward_response(raw)
@@ -497,11 +540,47 @@ async def _fetch_forward_nodes(
     return None
 
 
+async def _fetch_forward_nodes_candidates(
+    call_action: Any,
+    candidate_ids: tuple[str, ...] | list[str],
+    *,
+    self_id: int | str | None = None,
+    fetch_timeout: float,
+    deadline: float,
+    clock=time.monotonic,
+    rpc_cache: dict[str, list[Any] | None] | None = None,
+) -> tuple[list[Any] | None, str]:
+    """Try ordered candidate forward IDs until one resolves nodes."""
+    first_id = str(candidate_ids[0]) if candidate_ids else ""
+    for fid in candidate_ids:
+        if not fid:
+            continue
+        if rpc_cache is not None and fid in rpc_cache:
+            cached_nodes = rpc_cache[fid]
+            if cached_nodes:
+                return cached_nodes, fid
+            continue
+        nodes = await _fetch_forward_nodes(
+            call_action,
+            fid,
+            self_id=self_id,
+            fetch_timeout=fetch_timeout,
+            deadline=deadline,
+            clock=clock,
+        )
+        if rpc_cache is not None:
+            rpc_cache[fid] = nodes
+        if nodes:
+            return nodes, fid
+    return None, first_id
+
+
 async def _try_fetch_multi_card_history(
     event: Any,
     call_action: Any,
     expected_count: int,
     *,
+    self_id: int | str | None = None,
     fetch_timeout: float,
     deadline: float,
     clock=time.monotonic,
@@ -527,10 +606,14 @@ async def _try_fetch_multi_card_history(
     group_id = getattr(message_obj, "group_id", None)
     sender = getattr(message_obj, "sender", None)
     user_id = getattr(sender, "user_id", None)
+    effective_self_id = self_id if self_id is not None else resolve_routing_self_id(event)
+    routing: dict[str, Any] = {"self_id": effective_self_id} if effective_self_id is not None else {}
+
     if msg_type == "FriendMessage" and user_id is not None:
         action = "get_friend_msg_history"
         peer_id = int(str(user_id)) if str(user_id).isdigit() else str(user_id)
         primary_params = {
+            **routing,
             "user_id": peer_id,
             "message_seq": msg_id_int,
             "count": 1,
@@ -538,6 +621,7 @@ async def _try_fetch_multi_card_history(
             "parse_mult_msg": True,
         }
         fallback_params = {
+            **routing,
             "user_id": peer_id,
             "message_id": msg_id_int,
             "count": 1,
@@ -547,6 +631,7 @@ async def _try_fetch_multi_card_history(
         action = "get_group_msg_history"
         peer_group = int(str(group_id)) if str(group_id).isdigit() else str(group_id)
         primary_params = {
+            **routing,
             "group_id": peer_group,
             "message_seq": msg_id_int,
             "count": 1,
@@ -554,6 +639,7 @@ async def _try_fetch_multi_card_history(
             "parse_mult_msg": True,
         }
         fallback_params = {
+            **routing,
             "group_id": peer_group,
             "message_id": msg_id_int,
             "count": 1,
@@ -608,6 +694,9 @@ class _ParseState:
     truncated: bool = False
     visited_forward_ids: set[str] = field(default_factory=set)
     nested_fetches: int = 0
+    self_id: int | str | None = None
+    rpc_cache: dict[str, list[Any] | None] = field(default_factory=dict)
+    image_rpc_cache: dict[str, str] = field(default_factory=dict)
 
     def record_image(self, ref: str, card_images: list[str]) -> None:
         normalized = _normalize_image_ref(ref)
@@ -626,19 +715,43 @@ class _ParseState:
         card_images.append(normalized)
 
 
-def _node_inline_children(part: Any) -> list[Any] | None:
-    if isinstance(part, Mapping):
-        data = part.get("data") if isinstance(part.get("data"), Mapping) else part
-        for key in ("content", "nodes", "messages"):
-            val = data.get(key)
-            if isinstance(val, list) and val:
-                return val
-        return None
-    for attr in ("nodes", "content"):
-        val = getattr(part, attr, None)
-        if isinstance(val, list) and val:
-            return val
-    return None
+async def _record_or_resolve_image(
+    state: _ParseState,
+    card_images: list[str],
+    *,
+    safe_candidates: tuple[Any, ...],
+    bare_candidates: tuple[Any, ...],
+    call_action: Any,
+    fetch_timeout: float,
+    deadline: float,
+    clock=time.monotonic,
+) -> None:
+    ref = _pick_safe_image_ref(*safe_candidates)
+    if ref:
+        state.record_image(ref, card_images)
+        return
+    bare = extract_bare_image_candidate(*bare_candidates)
+    if not bare or not callable(call_action):
+        return
+    if bare in state.image_rpc_cache:
+        resolved = state.image_rpc_cache[bare]
+        if resolved:
+            state.record_image(resolved, card_images)
+        return
+    if state.remaining_images <= 0:
+        state.truncated = True
+        return
+    resolved = await resolve_bare_image_via_onebot(
+        call_action,
+        bare,
+        self_id=state.self_id,
+        fetch_timeout=fetch_timeout,
+        deadline=deadline,
+        clock=clock,
+    )
+    state.image_rpc_cache[bare] = resolved
+    if resolved:
+        state.record_image(resolved, card_images)
 
 
 def _extract_reply_snippet(part: Any) -> str:
@@ -662,31 +775,90 @@ def _extract_reply_snippet(part: Any) -> str:
     return f"[引用: {msg_str}]" if msg_str else "[引用消息]"
 
 
-def _render_cq_text(
+def _enqueue_nested_forward_spec(
+    spec: ForwardCardSpec,
+    *,
+    body_parts: list[str],
+    nested_specs: list[ForwardCardSpec],
+    policy: ForwardIntakePolicy,
+    state: _ParseState,
+    depth: int,
+) -> bool:
+    """Append inline label and schedule nested expansion when permitted by ``policy``."""
+    if not policy.parse_nested:
+        body_parts.append("[嵌套合并转发未展开]")
+        return False
+    if depth + 1 >= policy.max_depth:
+        state.truncated = True
+        if spec.fallback_preview:
+            body_parts.append(f"{spec.fallback_preview}（已达最大深度）")
+        else:
+            body_parts.append("[嵌套合并转发（已达最大深度）]")
+        return True
+    if spec.inline_nodes:
+        nested_specs.append(spec)
+        body_parts.append(f"[嵌套合并转发: {spec.source_label}]" if spec.source_label else "[嵌套合并转发]")
+        return False
+    if spec.forward_ids:
+        nested_specs.append(spec)
+        body_parts.append(f"[嵌套合并转发: {spec.source_label}]" if spec.source_label else "[嵌套合并转发]")
+        return False
+    if spec.fallback_preview:
+        body_parts.append(spec.fallback_preview)
+        return False
+    body_parts.append("[嵌套合并转发（未能拉取详情）]")
+    return False
+
+
+async def _render_cq_text(
     raw_text: str,
     *,
+    policy: ForwardIntakePolicy,
     state: _ParseState,
     card_images: list[str],
-) -> str:
+    nested_specs: list[ForwardCardSpec],
+    call_action: Any,
+    fetch_timeout: float,
+    deadline: float,
+    depth: int,
+    clock=time.monotonic,
+) -> tuple[str, bool]:
     if "[CQ:" not in raw_text:
-        return _cq_unescape(raw_text)
+        return _cq_unescape(raw_text), False
     out: list[str] = []
+    local_truncated = False
     pos = 0
-    for match in _CQ_TAG_RE.finditer(raw_text):
-        if match.start() > pos:
-            out.append(_cq_unescape(raw_text[pos:match.start()]))
-        cq_type = match.group(1).lower()
-        params = _parse_cq_params(match.group(2))
+    for start, end, cq_type, param_str in iter_cq_tags(raw_text):
+        if start > pos:
+            out.append(_cq_unescape(raw_text[pos:start]))
+        params = _parse_cq_params(param_str)
         if cq_type == "image":
-            ref = _pick_safe_image_ref(params.get("url"), params.get("file"))
             is_sticker = str(params.get("sub_type", params.get("subType", ""))) == "1"
-            if ref and not is_sticker:
-                state.record_image(ref, card_images)
+            await _record_or_resolve_image(
+                state,
+                card_images,
+                safe_candidates=(params.get("url"), params.get("file")),
+                bare_candidates=(params.get("file"), params.get("file_id"), params.get("url")),
+                call_action=call_action,
+                fetch_timeout=fetch_timeout,
+                deadline=deadline,
+                clock=clock,
+            )
             out.append("[表情包]" if is_sticker else "[图片]")
         elif cq_type == "face":
             summary = _sanitize_inline(params.get("summary") or params.get("text"), 24)
             out.append(f"[表情:{summary}]" if summary else "[表情]")
-        elif cq_type == "mface":
+        elif cq_type in ("mface", "marketface"):
+            await _record_or_resolve_image(
+                state,
+                card_images,
+                safe_candidates=(params.get("url"), params.get("file")),
+                bare_candidates=(params.get("file"),),
+                call_action=call_action,
+                fetch_timeout=fetch_timeout,
+                deadline=deadline,
+                clock=clock,
+            )
             summary = _sanitize_inline(params.get("summary"), 24)
             out.append(f"[表情包:{summary}]" if summary else "[表情包]")
         elif cq_type == "at":
@@ -709,16 +881,43 @@ def _render_cq_text(
             out.append("[语音]")
         elif cq_type == "video":
             out.append("[视频]")
-        elif cq_type == "json":
-            out.append(_extract_multimsg_json(params.get("data", "")) or "[卡片消息]")
-        elif cq_type == "forward":
-            out.append("[嵌套合并转发]")
+        elif cq_type in ("json", "xml"):
+            card_res = parse_card_payload(params.get("data", ""), hint=cq_type)
+            if card_res.is_multimsg and card_res.forward_spec is not None:
+                spec = card_res.forward_spec
+                # Preserve optional trailing resid=... param on [CQ:xml,data=...,resid=...]
+                extra_id = params.get("resid") or params.get("res_id") or params.get("id")
+                if extra_id and extra_id not in spec.forward_ids:
+                    spec = replace_dataclass(spec, forward_ids=(*spec.forward_ids, extra_id))
+                if _enqueue_nested_forward_spec(
+                    spec,
+                    body_parts=out,
+                    nested_specs=nested_specs,
+                    policy=policy,
+                    state=state,
+                    depth=depth,
+                ):
+                    local_truncated = True
+            else:
+                out.append(card_res.rendered_text or "[卡片消息]")
+        elif cq_type in ("forward", "forward_msg"):
+            ids = extract_forward_candidate_ids(params)
+            spec = ForwardCardSpec(kind="forward", forward_ids=ids)
+            if _enqueue_nested_forward_spec(
+                spec,
+                body_parts=out,
+                nested_specs=nested_specs,
+                policy=policy,
+                state=state,
+                depth=depth,
+            ):
+                local_truncated = True
         else:
             out.append("[消息组件]")
-        pos = match.end()
+        pos = end
     if pos < len(raw_text):
         out.append(_cq_unescape(raw_text[pos:]))
-    return "".join(out)
+    return "".join(out), local_truncated
 
 
 async def _parse_node_list(
@@ -798,27 +997,80 @@ async def _parse_node_list(
         node_count += 1
 
         body_parts: list[str] = []
-        nested_children_groups: list[tuple[list[Any] | None, str]] = []
+        nested_specs: list[ForwardCardSpec] = []
 
         if isinstance(content, str):
-            rendered = _render_cq_text(content, state=state, card_images=card_images)
+            rendered, cq_trunc = await _render_cq_text(
+                content,
+                policy=policy,
+                state=state,
+                card_images=card_images,
+                nested_specs=nested_specs,
+                call_action=call_action,
+                fetch_timeout=fetch_timeout,
+                deadline=deadline,
+                depth=depth,
+                clock=clock,
+            )
+            local_truncated = local_truncated or cq_trunc
             if rendered.strip():
                 body_parts.append(rendered)
         elif isinstance(content, (list, tuple)):
             for seg in content:
+                if isinstance(seg, str):
+                    rendered, cq_trunc = await _render_cq_text(
+                        seg,
+                        policy=policy,
+                        state=state,
+                        card_images=card_images,
+                        nested_specs=nested_specs,
+                        call_action=call_action,
+                        fetch_timeout=fetch_timeout,
+                        deadline=deadline,
+                        depth=depth,
+                        clock=clock,
+                    )
+                    local_truncated = local_truncated or cq_trunc
+                    if rendered:
+                        body_parts.append(rendered)
+                    continue
                 if isinstance(seg, Mapping):
-                    seg_type = str(seg.get("type") or "").lower()
+                    seg_type = str(seg.get("type") or "").strip().lower()
                     seg_data = seg.get("data") if isinstance(seg.get("data"), Mapping) else {}
-                    if seg_type == "text":
+                    if seg_type in ("text", "plain"):
                         txt = seg_data.get("text")
                         if isinstance(txt, str) and txt:
-                            body_parts.append(txt)
+                            if "[CQ:" in txt:
+                                rendered, cq_trunc = await _render_cq_text(
+                                    txt,
+                                    policy=policy,
+                                    state=state,
+                                    card_images=card_images,
+                                    nested_specs=nested_specs,
+                                    call_action=call_action,
+                                    fetch_timeout=fetch_timeout,
+                                    deadline=deadline,
+                                    depth=depth,
+                                    clock=clock,
+                                )
+                                local_truncated = local_truncated or cq_trunc
+                                if rendered:
+                                    body_parts.append(rendered)
+                            else:
+                                body_parts.append(txt)
                     elif seg_type == "image":
-                        ref = _pick_safe_image_ref(seg_data.get("url"), seg_data.get("file"))
                         sub_type = seg_data.get("sub_type", seg_data.get("subType"))
                         is_sticker = str(sub_type) == "1"
-                        if ref and not is_sticker:
-                            state.record_image(ref, card_images)
+                        await _record_or_resolve_image(
+                            state,
+                            card_images,
+                            safe_candidates=(seg_data.get("url"), seg_data.get("file")),
+                            bare_candidates=(seg_data.get("file"), seg_data.get("file_id"), seg_data.get("url")),
+                            call_action=call_action,
+                            fetch_timeout=fetch_timeout,
+                            deadline=deadline,
+                            clock=clock,
+                        )
                         body_parts.append("[表情包]" if is_sticker else "[图片]")
                     elif seg_type == "face":
                         raw_face = seg_data.get("raw") if isinstance(seg_data.get("raw"), Mapping) else {}
@@ -826,7 +1078,17 @@ async def _parse_node_list(
                             seg_data.get("summary") or raw_face.get("faceText"), 24
                         )
                         body_parts.append(f"[表情:{summary}]" if summary else "[表情]")
-                    elif seg_type == "mface":
+                    elif seg_type in ("mface", "marketface"):
+                        await _record_or_resolve_image(
+                            state,
+                            card_images,
+                            safe_candidates=(seg_data.get("url"), seg_data.get("file")),
+                            bare_candidates=(seg_data.get("file"), seg_data.get("file_id")),
+                            call_action=call_action,
+                            fetch_timeout=fetch_timeout,
+                            deadline=deadline,
+                            clock=clock,
+                        )
                         summary = _sanitize_inline(seg_data.get("summary"), 24)
                         body_parts.append(f"[表情包:{summary}]" if summary else "[表情包]")
                     elif seg_type == "at":
@@ -851,26 +1113,42 @@ async def _parse_node_list(
                         body_parts.append("[视频]")
                     elif seg_type in ("json", "xml"):
                         raw_data = seg_data.get("data")
-                        desc = _extract_multimsg_json(raw_data) if isinstance(raw_data, str) else ""
-                        body_parts.append(desc or "[卡片消息]")
-                    elif seg_type in ("forward", "node"):
-                        if not policy.parse_nested:
-                            body_parts.append("[嵌套合并转发未展开]")
-                        elif depth + 1 >= policy.max_depth:
-                            body_parts.append("[嵌套合并转发（已达最大深度）]")
-                            state.truncated = True
-                            local_truncated = True
+                        card_res = parse_card_payload(raw_data, hint=seg_type)
+                        if card_res.is_multimsg and card_res.forward_spec is not None:
+                            if _enqueue_nested_forward_spec(
+                                card_res.forward_spec,
+                                body_parts=body_parts,
+                                nested_specs=nested_specs,
+                                policy=policy,
+                                state=state,
+                                depth=depth,
+                            ):
+                                local_truncated = True
                         else:
-                            inline = seg_data.get("content") if seg_type == "forward" else [seg]
-                            nested_id = str(seg_data.get("id") or "").strip() if seg_type == "forward" else ""
-                            if isinstance(inline, list) and inline:
-                                nested_children_groups.append((inline, nested_id))
-                                body_parts.append("[嵌套合并转发]")
-                            elif nested_id:
-                                nested_children_groups.append((None, nested_id))
-                                body_parts.append("[嵌套合并转发]")
-                            else:
-                                body_parts.append("[嵌套合并转发（未能拉取详情）]")
+                            body_parts.append(card_res.rendered_text or "[卡片消息]")
+                    elif seg_type in ("forward", "forward_msg", "node", "nodes"):
+                        if seg_type == "node":
+                            inline = [seg]
+                            cand_ids: tuple[str, ...] = ()
+                            spec_kind = "node"
+                        elif seg_type == "nodes":
+                            inline = _node_inline_children(seg)
+                            cand_ids = ()
+                            spec_kind = "nodes"
+                        else:
+                            inline = _node_inline_children(seg)
+                            cand_ids = extract_forward_candidate_ids(seg)
+                            spec_kind = "forward"
+                        spec = ForwardCardSpec(kind=spec_kind, forward_ids=cand_ids, inline_nodes=inline)
+                        if _enqueue_nested_forward_spec(
+                            spec,
+                            body_parts=body_parts,
+                            nested_specs=nested_specs,
+                            policy=policy,
+                            state=state,
+                            depth=depth,
+                        ):
+                            local_truncated = True
                     else:
                         body_parts.append("[消息组件]")
                 else:
@@ -878,18 +1156,53 @@ async def _parse_node_list(
                     if seg_kind == "Plain":
                         txt = getattr(seg, "text", None)
                         if isinstance(txt, str) and txt:
-                            body_parts.append(txt)
+                            if "[CQ:" in txt:
+                                rendered, cq_trunc = await _render_cq_text(
+                                    txt,
+                                    policy=policy,
+                                    state=state,
+                                    card_images=card_images,
+                                    nested_specs=nested_specs,
+                                    call_action=call_action,
+                                    fetch_timeout=fetch_timeout,
+                                    deadline=deadline,
+                                    depth=depth,
+                                    clock=clock,
+                                )
+                                local_truncated = local_truncated or cq_trunc
+                                if rendered:
+                                    body_parts.append(rendered)
+                            else:
+                                body_parts.append(txt)
                     elif seg_kind == "Image":
-                        ref = _pick_safe_image_ref(
-                            getattr(seg, "url", None), getattr(seg, "file", None),
+                        sub_type = getattr(seg, "sub_type", getattr(seg, "subType", None))
+                        is_sticker = str(sub_type) == "1"
+                        await _record_or_resolve_image(
+                            state,
+                            card_images,
+                            safe_candidates=(getattr(seg, "url", None), getattr(seg, "file", None)),
+                            bare_candidates=(getattr(seg, "file", None), getattr(seg, "url", None)),
+                            call_action=call_action,
+                            fetch_timeout=fetch_timeout,
+                            deadline=deadline,
+                            clock=clock,
                         )
-                        if ref:
-                            state.record_image(ref, card_images)
-                        body_parts.append("[图片]")
+                        body_parts.append("[表情包]" if is_sticker else "[图片]")
                     elif seg_kind == "Face":
                         body_parts.append("[表情]")
                     elif seg_kind == "Mface":
-                        body_parts.append("[表情包]")
+                        await _record_or_resolve_image(
+                            state,
+                            card_images,
+                            safe_candidates=(getattr(seg, "url", None), getattr(seg, "file", None)),
+                            bare_candidates=(getattr(seg, "file", None),),
+                            call_action=call_action,
+                            fetch_timeout=fetch_timeout,
+                            deadline=deadline,
+                            clock=clock,
+                        )
+                        summary = _sanitize_inline(getattr(seg, "summary", None), 24)
+                        body_parts.append(f"[表情包:{summary}]" if summary else "[表情包]")
                     elif seg_kind == "At":
                         qq = str(getattr(seg, "qq", "") or "").strip()
                         name = _sanitize_inline(getattr(seg, "name", None), 40)
@@ -914,26 +1227,42 @@ async def _parse_node_list(
                         body_parts.append("[视频]")
                     elif seg_kind in ("Json", "Xml"):
                         raw_data = getattr(seg, "data", None)
-                        desc = _extract_multimsg_json(raw_data) if isinstance(raw_data, str) else ""
-                        body_parts.append(desc or "[卡片消息]")
-                    elif seg_kind in _TOP_LEVEL_FORWARD_KINDS:
-                        if not policy.parse_nested:
-                            body_parts.append("[嵌套合并转发未展开]")
-                        elif depth + 1 >= policy.max_depth:
-                            body_parts.append("[嵌套合并转发（已达最大深度）]")
-                            state.truncated = True
-                            local_truncated = True
+                        card_res = parse_card_payload(raw_data, hint=seg_kind.lower())
+                        if card_res.is_multimsg and card_res.forward_spec is not None:
+                            if _enqueue_nested_forward_spec(
+                                card_res.forward_spec,
+                                body_parts=body_parts,
+                                nested_specs=nested_specs,
+                                policy=policy,
+                                state=state,
+                                depth=depth,
+                            ):
+                                local_truncated = True
                         else:
-                            inline = [seg] if seg_kind == "Node" else _node_inline_children(seg)
-                            nested_id = str(getattr(seg, "id", "") or "").strip() if seg_kind == "Forward" else ""
-                            if inline:
-                                nested_children_groups.append((inline, nested_id))
-                                body_parts.append("[嵌套合并转发]")
-                            elif nested_id:
-                                nested_children_groups.append((None, nested_id))
-                                body_parts.append("[嵌套合并转发]")
-                            else:
-                                body_parts.append("[嵌套合并转发（未能拉取详情）]")
+                            body_parts.append(card_res.rendered_text or "[卡片消息]")
+                    elif seg_kind in _TOP_LEVEL_FORWARD_KINDS:
+                        if seg_kind == "Node":
+                            inline = [seg]
+                            cand_ids = ()
+                            spec_kind = "node"
+                        elif seg_kind == "Nodes":
+                            inline = _node_inline_children(seg)
+                            cand_ids = ()
+                            spec_kind = "nodes"
+                        else:
+                            inline = _node_inline_children(seg)
+                            cand_ids = extract_forward_candidate_ids(seg)
+                            spec_kind = "forward"
+                        spec = ForwardCardSpec(kind=spec_kind, forward_ids=cand_ids, inline_nodes=inline)
+                        if _enqueue_nested_forward_spec(
+                            spec,
+                            body_parts=body_parts,
+                            nested_specs=nested_specs,
+                            policy=policy,
+                            state=state,
+                            depth=depth,
+                        ):
+                            local_truncated = True
                     else:
                         body_parts.append("[消息组件]")
         elif content is not None:
@@ -949,27 +1278,46 @@ async def _parse_node_list(
         header = f"{sender_name}({sent_at})" if sent_at else sender_name
         lines.append(f"{indent}{header}: {body_text}")
 
-        for inline_children, nested_id in nested_children_groups:
+        child_indent = "  " * (depth + 1) + "↳ "
+        for spec in nested_specs:
             if state.remaining_nodes <= 0:
                 state.truncated = True
                 local_truncated = True
                 break
-            children = inline_children
-            if children is None and nested_id:
-                if nested_id in state.visited_forward_ids or state.nested_fetches >= MAX_NESTED_RPC_FETCHES:
-                    lines.append(f"{'  ' * (depth + 1)}↳ [嵌套合并转发未重复展开]")
+            children = spec.inline_nodes
+            if children is not None:
+                for fid in spec.forward_ids:
+                    state.visited_forward_ids.add(fid)
+            elif spec.forward_ids:
+                fresh_ids = tuple(fid for fid in spec.forward_ids if fid not in state.visited_forward_ids)
+                if not fresh_ids:
+                    lines.append(f"{child_indent}[嵌套合并转发未重复展开]")
                     continue
-                state.visited_forward_ids.add(nested_id)
+                if state.nested_fetches >= MAX_NESTED_RPC_FETCHES:
+                    state.truncated = True
+                    local_truncated = True
+                    if spec.fallback_preview:
+                        lines.append(f"{child_indent}{spec.fallback_preview}（已达嵌套拉取上限）")
+                    else:
+                        lines.append(f"{child_indent}[嵌套合并转发未重复展开]")
+                    continue
+                for fid in fresh_ids:
+                    state.visited_forward_ids.add(fid)
                 state.nested_fetches += 1
-                children = await _fetch_forward_nodes(
+                children, _ = await _fetch_forward_nodes_candidates(
                     call_action,
-                    nested_id,
+                    fresh_ids,
+                    self_id=state.self_id,
                     fetch_timeout=fetch_timeout,
                     deadline=deadline,
                     clock=clock,
+                    rpc_cache=state.rpc_cache,
                 )
             if not children:
-                lines.append(f"{'  ' * (depth + 1)}↳ [嵌套合并转发（未能拉取详情）]")
+                if spec.fallback_preview:
+                    lines.append(f"{child_indent}{spec.fallback_preview}")
+                else:
+                    lines.append(f"{child_indent}[嵌套合并转发（未能拉取详情）]")
                 continue
             sub_lines, sub_count, sub_trunc = await _parse_node_list(
                 children,
@@ -1005,18 +1353,80 @@ def _format_card_summary(lines: list[str], *, node_count: int, truncated: bool, 
     return summary, truncated or cut
 
 
+def _format_top_level_preview_card(spec: ForwardCardSpec) -> tuple[str, int, bool]:
+    """Render a lossless top-level card summary when a multimsg JSON/XML RPC fails or lacks resid."""
+    body_lines: list[str] = []
+    if spec.source_label:
+        body_lines.append(f"来源: {spec.source_label}")
+    if spec.preview_lines:
+        body_lines.extend(spec.preview_lines)
+    elif spec.fallback_preview:
+        body_lines.append(spec.fallback_preview)
+    if not body_lines:
+        return FORWARD_FALLBACK_SUMMARY, 0, False
+    effective_count = len(spec.preview_lines) if spec.preview_lines else 1
+    header = f"[合并转发聊天记录 · 卡片摘要（共{effective_count}条预览）]"
+    full = header + "\n" + "\n".join(body_lines)
+    summary, cut = _truncate_text(full, MAX_CARD_SUMMARY_CHARS)
+    return summary, effective_count, cut
+
+
+def _ensure_card_summary_header(
+    summary_text: str,
+    *,
+    node_count: int,
+    truncated: bool,
+    failed: bool,
+) -> str:
+    """Guarantee every card summary carries a clear ``[合并转发聊天记录 · ...]`` header."""
+    cleaned = str(summary_text or "").strip()
+    if not cleaned:
+        if failed:
+            return FORWARD_FALLBACK_SUMMARY
+        return FORWARD_OMITTED_LIMIT_SUMMARY if truncated else FORWARD_FALLBACK_SUMMARY
+    m_compact = _COMPACT_FORWARD_HEADER_RE.match(cleaned)
+    if m_compact is not None:
+        n = int(m_compact.group(1))
+        rest = cleaned[m_compact.end():].strip()
+        hdr = f"[合并转发聊天记录 · 展示{n}条，部分已截断]" if truncated else f"[合并转发聊天记录 · 共{n}条]"
+        return f"{hdr}\n{rest}" if rest else hdr
+    if cleaned.startswith("[合并转发聊天记录"):
+        return cleaned
+    if failed and node_count <= 0:
+        return cleaned
+    effective_nodes = node_count if node_count > 0 else len([ln for ln in cleaned.splitlines() if ln.strip()])
+    if effective_nodes <= 0:
+        return FORWARD_FALLBACK_SUMMARY
+    if truncated:
+        header = f"[合并转发聊天记录 · 展示{effective_nodes}条，部分已截断]"
+    else:
+        header = f"[合并转发聊天记录 · 共{effective_nodes}条]"
+    return f"{header}\n{cleaned}"
+
+
 def _build_combined_text(cards: list[dict[str, Any]], *, max_chars: int = MAX_CORE_FORWARD_CHARS) -> tuple[str, bool]:
     if not cards:
         return "", False
     if len(cards) == 1:
-        text = str(cards[0].get("summary_text") or FORWARD_FALLBACK_SUMMARY)
+        card = cards[0]
+        text = _ensure_card_summary_header(
+            str(card.get("summary_text") or FORWARD_FALLBACK_SUMMARY),
+            node_count=int(card.get("node_count") or 0),
+            truncated=bool(card.get("truncated")),
+            failed=bool(card.get("failed") or card.get("fallback")),
+        )
         return _truncate_text(text, max_chars)
 
     sections: list[str] = []
     truncated = False
     used = 0
     for idx, card in enumerate(cards, 1):
-        summary = str(card.get("summary_text") or FORWARD_FALLBACK_SUMMARY).strip()
+        summary = _ensure_card_summary_header(
+            str(card.get("summary_text") or FORWARD_FALLBACK_SUMMARY),
+            node_count=int(card.get("node_count") or 0),
+            truncated=bool(card.get("truncated")),
+            failed=bool(card.get("failed") or card.get("fallback")),
+        )
         if summary.startswith("[合并转发聊天记录"):
             summary = summary.replace("[合并转发聊天记录", f"[合并转发聊天记录 #{idx}", 1)
         else:
@@ -1034,6 +1444,38 @@ def _build_combined_text(cards: list[dict[str, Any]], *, max_chars: int = MAX_CO
     return "\n\n".join(sections), truncated
 
 
+def _can_reparse_event_forwards(
+    event: Any,
+    *,
+    specs: tuple[ForwardCardSpec, ...] | None = None,
+    call_action: Any = None,
+    native_context: Any = None,
+) -> bool:
+    resolved_specs = specs if specs is not None else extract_top_level_forward_specs(event)
+    if not resolved_specs:
+        return False
+    resolved_action = call_action if callable(call_action) else _resolve_call_action(event, native_context=native_context)
+    if callable(resolved_action):
+        return True
+    return any(
+        bool(spec.inline_nodes) or bool(spec.fallback_preview)
+        for spec in resolved_specs
+    )
+
+
+def _cached_payload_has_valid_nodes(payload: Mapping[str, Any] | None) -> bool:
+    if not isinstance(payload, Mapping) or not isinstance(payload.get("cards"), list):
+        return False
+    for card in payload["cards"]:
+        if (
+            isinstance(card, Mapping)
+            and not (card.get("failed") or card.get("fallback"))
+            and int(card.get("node_count") or 0) > 0
+        ):
+            return True
+    return False
+
+
 async def parse_event_forwards(
     event: Any,
     *,
@@ -1043,53 +1485,62 @@ async def parse_event_forwards(
     total_timeout: float = DEFAULT_TOTAL_TIMEOUT_SECONDS,
     clock=time.monotonic,
 ) -> dict[str, Any] | None:
-    """Parse top-level QQ forward components on ``event`` with caching & graceful fallback."""
+    """Parse top-level QQ forward components on ``event`` with capability-aware caching & upgrade."""
     cached = get_parsed_forwards(event)
-    if cached is not None:
+    if cached is not None and not needs_forward_cache_upgrade(cached):
         return cached
 
-    forward_comps = top_level_forward_components(event)
-    if not forward_comps:
-        return None
+    forward_specs = extract_top_level_forward_specs(event)
+    if not forward_specs:
+        return cached
+
+    call_action = _resolve_call_action(event, native_context=native_context)
+    if cached is not None and not _can_reparse_event_forwards(
+        event, specs=forward_specs, call_action=call_action, native_context=native_context,
+    ):
+        return cached
 
     intake = policy if isinstance(policy, ForwardIntakePolicy) else ForwardIntakePolicy()
     deadline = clock() + max(0.2, float(total_timeout))
     message_id = _event_message_id(event)
     event_ts = _event_timestamp(event)
-    call_action = _resolve_call_action(event, native_context=native_context)
+    self_id = resolve_routing_self_id(event)
 
     state = _ParseState(
         remaining_nodes=intake.max_nodes,
         remaining_images=MAX_CORE_FORWARD_IMAGES,
+        self_id=self_id,
     )
 
-    limited_comps = forward_comps[: intake.max_forwards]
-    if len(forward_comps) > intake.max_forwards:
+    limited_specs = forward_specs[: intake.max_forwards]
+    if len(forward_specs) > intake.max_forwards:
         state.truncated = True
 
     # NapCat multi-card quirk: multiple Forward segments in one outer message can share the same id.
     prefetched_multi: list[list[Any]] | None = None
-    forward_only_comps = [c for c in limited_comps if component_kind(c) == "Forward" and _node_inline_children(c) is None]
-    if len(forward_only_comps) > 1:
-        ids = [str(getattr(c, "id", "") or "").strip() for c in forward_only_comps]
-        if len(set(ids)) < len(ids):
+    forward_only_specs = [
+        s for s in limited_specs
+        if s.kind == "forward" and s.inline_nodes is None
+    ]
+    if len(forward_only_specs) > 1:
+        primary_ids = [s.forward_ids[0] if s.forward_ids else "" for s in forward_only_specs]
+        if len(set(primary_ids)) < len(primary_ids):
             prefetched_multi = await _try_fetch_multi_card_history(
-                event, call_action, len(forward_only_comps),
+                event, call_action, len(forward_only_specs),
+                self_id=self_id,
                 fetch_timeout=fetch_timeout, deadline=deadline, clock=clock,
             )
 
     cards: list[dict[str, Any]] = []
-    rpc_cache: dict[str, list[Any] | None] = {}
     multi_cursor = 0
 
-    for idx, comp in enumerate(limited_comps):
-        kind = component_kind(comp)
-        if kind == "Nodes":
+    for idx, spec in enumerate(limited_specs):
+        if spec.kind == "nodes":
             forward_id = f"inline-nodes:{idx}"
-        elif kind == "Node":
+        elif spec.kind == "node":
             forward_id = f"inline-node:{idx}"
         else:
-            forward_id = str(getattr(comp, "id", "") or "").strip() or f"forward:{idx}"
+            forward_id = spec.forward_ids[0] if spec.forward_ids else f"{spec.kind}:{idx}"
 
         if state.remaining_nodes <= 0:
             state.truncated = True
@@ -1109,40 +1560,54 @@ async def parse_event_forwards(
 
         card_images: list[str] = []
         raw_nodes: list[Any] | None = None
-        if kind == "Nodes":
-            raw_nodes = list(getattr(comp, "nodes", ()) or ())
-        elif kind == "Node":
-            raw_nodes = [comp]
-        else:
-            raw_nodes = _node_inline_children(comp)
-            if raw_nodes is None:
-                if prefetched_multi is not None and multi_cursor < len(prefetched_multi):
-                    raw_nodes = prefetched_multi[multi_cursor]
-                    multi_cursor += 1
-                else:
-                    if forward_id in rpc_cache:
-                        raw_nodes = rpc_cache[forward_id]
-                    else:
-                        state.visited_forward_ids.add(forward_id)
-                        raw_nodes = await _fetch_forward_nodes(
-                            call_action,
-                            forward_id,
-                            fetch_timeout=fetch_timeout,
-                            deadline=deadline,
-                            clock=clock,
-                        )
-                        rpc_cache[forward_id] = raw_nodes
+        if spec.inline_nodes:
+            raw_nodes = list(spec.inline_nodes)
+            for fid in spec.forward_ids:
+                state.visited_forward_ids.add(fid)
+        elif spec.kind == "forward" and prefetched_multi is not None and multi_cursor < len(prefetched_multi):
+            raw_nodes = prefetched_multi[multi_cursor]
+            multi_cursor += 1
+            for fid in spec.forward_ids:
+                state.visited_forward_ids.add(fid)
+        elif spec.forward_ids:
+            for fid in spec.forward_ids:
+                state.visited_forward_ids.add(fid)
+            raw_nodes, resolved_fid = await _fetch_forward_nodes_candidates(
+                call_action,
+                spec.forward_ids,
+                self_id=self_id,
+                fetch_timeout=fetch_timeout,
+                deadline=deadline,
+                clock=clock,
+                rpc_cache=state.rpc_cache,
+            )
+            if resolved_fid:
+                forward_id = resolved_fid
 
         if not raw_nodes:
-            card_item: dict[str, Any] = {
-                "forward_id": forward_id,
-                "message_id": message_id,
-                "node_count": 0,
-                "truncated": False,
-                "summary_text": FORWARD_FALLBACK_SUMMARY,
-                "image_urls": [],
-                "failed": True,
-            }
+            if spec.fallback_preview:
+                preview_summary, preview_nodes, preview_cut = _format_top_level_preview_card(spec)
+                if preview_cut:
+                    state.truncated = True
+                card_item = {
+                    "forward_id": forward_id,
+                    "message_id": message_id,
+                    "node_count": preview_nodes,
+                    "truncated": preview_cut,
+                    "summary_text": preview_summary,
+                    "image_urls": [],
+                    "failed": False,
+                }
+            else:
+                card_item = {
+                    "forward_id": forward_id,
+                    "message_id": message_id,
+                    "node_count": 0,
+                    "truncated": False,
+                    "summary_text": FORWARD_FALLBACK_SUMMARY,
+                    "image_urls": [],
+                    "failed": True,
+                }
             if event_ts is not None:
                 card_item["timestamp"] = event_ts
             cards.append(card_item)
@@ -1177,10 +1642,19 @@ async def parse_event_forwards(
             card_item["timestamp"] = event_ts
         cards.append(card_item)
 
+    # Guard against downgrading an existing valid external cache when our upgrade RPC failed completely.
+    if (
+        cached is not None
+        and _cached_payload_has_valid_nodes(cached)
+        and all(bool(card.get("failed")) for card in cards)
+    ):
+        return cached
+
     combined_text, combined_cut = _build_combined_text(cards, max_chars=MAX_CORE_FORWARD_CHARS)
     payload: dict[str, Any] = {
         "version": 1,
         "source": "private_companion",
+        "extractor_capabilities": FORWARD_EXTRACTOR_CAPABILITY,
         "cards": cards,
         "combined_text": combined_text,
         "total_nodes": sum(int(card.get("node_count") or 0) for card in cards),
@@ -1197,8 +1671,13 @@ def ensure_event_forwards_parsed(
     policy: ForwardIntakePolicy | None = None,
     native_context: Any = None,
 ) -> asyncio.Task | None:
-    """Start at most one background parse task per event (single-flight, zero duplicate RPC)."""
-    if get_parsed_forwards(event) is not None or not event_has_top_level_forwards(event):
+    """Start at most one background parse/upgrade task per event (single-flight)."""
+    cached = get_parsed_forwards(event)
+    if cached is not None and not needs_forward_cache_upgrade(cached):
+        return None
+    if not event_has_top_level_forwards(event):
+        return None
+    if cached is not None and not _can_reparse_event_forwards(event, native_context=native_context):
         return None
     getter = getattr(event, "get_extra", None)
     existing = getter(_PARSE_TASK_EXTRA) if callable(getter) else None
@@ -1223,9 +1702,9 @@ async def await_event_forwards_parsed(
     policy: ForwardIntakePolicy | None = None,
     native_context: Any = None,
 ) -> dict[str, Any] | None:
-    """Await any single-flight parse task or parse synchronously if not yet started."""
+    """Await any single-flight parse/upgrade task or parse synchronously if needed."""
     cached = get_parsed_forwards(event)
-    if cached is not None:
+    if cached is not None and not needs_forward_cache_upgrade(cached):
         return cached
     getter = getattr(event, "get_extra", None)
     task = getter(_PARSE_TASK_EXTRA) if callable(getter) else None
@@ -1245,18 +1724,18 @@ async def await_event_forwards_parsed(
                 except Exception:
                     pass
             cached = get_parsed_forwards(event)
-            if cached is not None:
+            if cached is not None and not needs_forward_cache_upgrade(cached):
                 return cached
             if event_has_top_level_forwards(event):
                 return await parse_event_forwards(
                     event, policy=policy, native_context=native_context,
                 )
-            return None
+            return cached
         except Exception as error:
             logger.warning("[CompanionV2] 合并转发解析任务降级 error_type=%s", type(error).__name__)
         return get_parsed_forwards(event)
     if not event_has_top_level_forwards(event):
-        return None
+        return cached
     return await parse_event_forwards(event, policy=policy, native_context=native_context)
 
 
@@ -1304,6 +1783,7 @@ def merge_parsed_forward_payloads(
     seen_images: set[str] = set()
     total_nodes = 0
     truncated = False
+    all_v2 = all(_has_v2_extractor_capability(p) for p in valid)
 
     for payload in valid:
         if payload.get("truncated"):
@@ -1326,14 +1806,23 @@ def merge_parsed_forward_payloads(
                 truncated = True
                 continue
 
+            card_nodes = int(raw_card.get("node_count") or 0)
+            card_truncated = bool(raw_card.get("truncated"))
+            card_failed = bool(raw_card.get("failed") or raw_card.get("fallback"))
+            normalized_summary = _ensure_card_summary_header(
+                str(raw_card.get("summary_text") or FORWARD_FALLBACK_SUMMARY),
+                node_count=card_nodes,
+                truncated=card_truncated,
+                failed=card_failed,
+            )
             card = {
                 "forward_id": fid,
                 "message_id": mid,
-                "node_count": int(raw_card.get("node_count") or 0),
-                "truncated": bool(raw_card.get("truncated")),
-                "summary_text": str(raw_card.get("summary_text") or FORWARD_FALLBACK_SUMMARY),
+                "node_count": card_nodes,
+                "truncated": card_truncated,
+                "summary_text": normalized_summary,
                 "image_urls": list(raw_card.get("image_urls") or ()),
-                "failed": bool(raw_card.get("failed") or raw_card.get("fallback")),
+                "failed": card_failed,
             }
             if raw_card.get("timestamp") is not None:
                 card["timestamp"] = raw_card["timestamp"]
@@ -1365,7 +1854,7 @@ def merge_parsed_forward_payloads(
     if not merged_cards:
         return None
     combined_text, combined_cut = _build_combined_text(merged_cards, max_chars=max_chars)
-    return {
+    merged: dict[str, Any] = {
         "version": 1,
         "source": "private_companion",
         "cards": merged_cards,
@@ -1374,6 +1863,9 @@ def merge_parsed_forward_payloads(
         "image_urls": merged_images,
         "truncated": bool(truncated or combined_cut),
     }
+    if all_v2:
+        merged["extractor_capabilities"] = FORWARD_EXTRACTOR_CAPABILITY
+    return merged
 
 
 async def coalesce_debounced_forwards(
@@ -1385,10 +1877,12 @@ async def coalesce_debounced_forwards(
 ) -> dict[str, Any] | None:
     """Await & aggregate parsed forwards from all debounced events onto ``winning_event``."""
     payloads: list[dict[str, Any]] = []
+    source_events: list[Any] = []
     for entry in entries:
         if not entry:
             continue
         item_event = entry[0]
+        source_events.append(item_event)
         parsed = await await_event_forwards_parsed(
             item_event, policy=policy, native_context=native_context,
         )
@@ -1399,6 +1893,7 @@ async def coalesce_debounced_forwards(
     merged = merge_parsed_forward_payloads(payloads, policy=policy)
     if merged is not None:
         set_parsed_forwards(winning_event, merged)
+        carry_materialized_forward_images(winning_event, source_events)
     return merged
 
 
@@ -1410,6 +1905,7 @@ def merge_followup_forwards(
 ) -> dict[str, Any] | None:
     """Merge parsed forwards from post-debounce follow-up events onto ``winning_event``."""
     payloads: list[dict[str, Any]] = []
+    source_events: list[Any] = []
     existing = get_parsed_forwards(winning_event)
     if existing is not None:
         payloads.append(existing)
@@ -1417,6 +1913,7 @@ def merge_followup_forwards(
     for entry in pending_entries:
         if not entry:
             continue
+        source_events.append(entry[0])
         parsed = get_parsed_forwards(entry[0])
         if parsed is not None:
             payloads.append(parsed)
@@ -1426,6 +1923,7 @@ def merge_followup_forwards(
     merged = merge_parsed_forward_payloads(payloads, policy=policy)
     if merged is not None:
         set_parsed_forwards(winning_event, merged)
+        carry_materialized_forward_images(winning_event, source_events)
     return merged
 
 
@@ -1444,6 +1942,8 @@ def _extract_raw_image_segments(event: Any) -> tuple[dict[str, Any], ...]:
 
 
 def _raw_image_segment_key(seg: Mapping[str, Any]) -> str:
+    import json
+
     data = seg.get("data")
     payload = data if isinstance(data, Mapping) else seg
     for key in ("file", "path", "url", "file_id"):
@@ -1665,6 +2165,52 @@ def _part_text(part: Any) -> str | None:
     return text if isinstance(text, str) else None
 
 
+def _should_skip_forward_injection(event: Any, request: Any) -> tuple[bool, dict[str, Any] | None]:
+    parsed = get_parsed_forwards(event)
+    if parsed is None or not parsed.get("cards"):
+        return True, None
+    getter = getattr(event, "get_extra", None)
+    owned = bool(callable(getter) and getter(COMPANION_FORWARD_OWNED_EXTRA))
+    already_injected = bool(callable(getter) and getter(COMPANION_FORWARD_INJECTED_EXTRA))
+    if already_injected and not owned:
+        return True, None
+    parts = getattr(request, "extra_user_content_parts", None)
+    if isinstance(parts, list) and any(
+        isinstance(part_txt := _part_text(part), str)
+        and (part_txt.startswith(FORWARD_REQUEST_BLOCK_PREFIX)
+             or (not owned and part_txt.startswith("[转发聊天记录")))
+        for part in parts
+    ):
+        return True, None
+    return False, parsed
+
+
+async def prepare_and_inject_core_reply_forwards(
+    event: Any,
+    request: Any,
+    *,
+    prepared: Mapping[str, Any] | None = None,
+    max_images: int = MAX_CORE_FORWARD_IMAGES,
+    timeout: float = DEFAULT_IMAGE_MATERIALIZE_TIMEOUT_SECONDS,
+    fetcher: Callable[[str], Any] | None = None,
+    image_inspector: Callable[[bytes, int], Any] | None = None,
+) -> bool:
+    """Materialize bounded forward images to tracked temp files, then inject into ``request``."""
+    skip, parsed = _should_skip_forward_injection(event, request)
+    if skip or parsed is None:
+        return inject_core_reply_forwards(event, request, prepared=prepared)
+    await materialize_forward_images(
+        event,
+        parsed=parsed,
+        prepared=prepared,
+        max_images=min(max_images, MAX_CORE_FORWARD_IMAGES),
+        timeout=timeout,
+        fetcher=fetcher,
+        image_inspector=image_inspector,
+    )
+    return inject_core_reply_forwards(event, request, prepared=prepared)
+
+
 def inject_core_reply_forwards(
     event: Any,
     request: Any,
@@ -1674,7 +2220,10 @@ def inject_core_reply_forwards(
     """Idempotently inject parsed forwarded chat records into ``ProviderRequest``.
 
     Respects ``_companion_forward_injected`` to prevent double injection with
-    patched AstrBot Core or repeated ``on_llm_request`` invocations.
+    patched AstrBot Core or repeated ``on_llm_request`` invocations. Uses
+    verified temporary local image paths produced by
+    :func:`materialize_forward_images` when available, falling back safely to
+    normalized remote/inline image refs.
     """
     parsed = get_parsed_forwards(event)
     if parsed is None or not parsed.get("cards"):
@@ -1727,12 +2276,16 @@ def inject_core_reply_forwards(
             except Exception:
                 image_urls = None
         if isinstance(image_urls, list):
+            materialized = verified_materialized_image_map(event)
             added = 0
             for url in parsed.get("image_urls") or ():
                 normalized = _normalize_image_ref(url)
-                if not normalized or normalized in image_urls:
+                if not normalized:
                     continue
-                image_urls.append(normalized)
+                target_ref = materialized.get(normalized) or normalized
+                if target_ref in image_urls or normalized in image_urls:
+                    continue
+                image_urls.append(target_ref)
                 added += 1
                 if added >= MAX_CORE_FORWARD_IMAGES:
                     break

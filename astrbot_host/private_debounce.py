@@ -21,10 +21,16 @@ from companion_v2.conversation import debounce_log
 from companion_v2.conversation.media.models import MAX_INPUT_IMAGES
 from companion_v2.conversation.private_debounce import (
     DEFAULT_IMAGE_HOLD_TTL_MINUTES,
+    MAX_MERGED_CHARS,
     Policy,
     has_deferral_or_media_cue,
     merge_texts,
     quiet_seconds,
+)
+from .core_reply_forwards import (
+    describe_forward_debounce_entries,
+    describe_forward_debounce_entry,
+    format_forward_debounce_combined_text,
 )
 
 
@@ -825,7 +831,8 @@ class PrivateDebounce:
     def _ensure_wake_logged(self, pending):
         if not self._log_enabled or pending.wake_logged or not pending.entries:
             return
-        first_text = pending.entries[0][1]
+        first_event, first_raw = pending.entries[0][0], pending.entries[0][1]
+        first_text = describe_forward_debounce_entry(first_event, first_raw)
         pending.wake_logged = True
         debounce_log.wake(
             "private", "private_message", first_text,
@@ -837,7 +844,8 @@ class PrivateDebounce:
             return
         while pending.followups_logged < len(pending.entries) - 1:
             index = pending.followups_logged + 1
-            text = pending.entries[index][1]
+            entry_event, entry_raw = pending.entries[index][0], pending.entries[index][1]
+            text = describe_forward_debounce_entry(entry_event, entry_raw)
             pending.followups_logged = index
             debounce_log.followup(
                 "private", text, target=pending.key, count=index + 1,
@@ -2026,7 +2034,15 @@ class PrivateDebounce:
                     # Reserve a semantic slot at launch; refund if local fast-path hits or if a
                     # newer bubble cancels this in-flight task, while bounding total launches
                     # with MAX_SEMANTIC_LAUNCHES_PER_TURN to guard against burst storms.
-                    combined_text = self.combined(reservation) if semantic_mode == "laya" else ""
+                    if semantic_mode == "laya":
+                        raw_combined = format_forward_debounce_combined_text(pending.entries)
+                        combined_text = (
+                            raw_combined[-MAX_MERGED_CHARS:]
+                            if len(raw_combined) > MAX_MERGED_CHARS
+                            else raw_combined
+                        ) or self.combined(reservation)
+                    else:
+                        combined_text = ""
                     if (
                         pending.parallel_semantic_task is not None
                         and (semantic_mode != "laya" or pending.parallel_semantic_text != combined_text)
@@ -2046,7 +2062,10 @@ class PrivateDebounce:
                         if combined_text == pending.last_judged_text:
                             judged_version = version
                         elif pending.parallel_semantic_task is None:
-                            input_parts = tuple(item[1] for item in pending.entries)
+                            input_parts = (
+                                describe_forward_debounce_entries(pending.entries)
+                                or tuple(item[1] for item in pending.entries)
+                            )
                             attachment_kinds = tuple(_attachment_kind(p) for p in pending.attachments)
                             elapsed_ms = round(max(0.0, (now - pending.created) * 1000))
                             parallel_base_deadline = base_quiet_deadline
@@ -2121,7 +2140,11 @@ class PrivateDebounce:
                             and judged_version != version
                             and pending.semantic_calls < MAX_SEMANTIC_JUDGMENTS_PER_TURN
                         ):
-                            candidate_text = self.combined(reservation)
+                            raw_onnx = format_forward_debounce_combined_text(pending.entries)
+                            candidate_text = (
+                                (raw_onnx[-MAX_MERGED_CHARS:] if len(raw_onnx) > MAX_MERGED_CHARS else raw_onnx)
+                                or self.combined(reservation)
+                            )
                             if candidate_text == pending.last_judged_text:
                                 judged_version = version
                             else:
