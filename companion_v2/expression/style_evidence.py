@@ -32,6 +32,7 @@ from companion_v2.execution.models import TaskContext, TaskError, digest, encode
 from companion_v2.foundation.refs import RoleOwnerRef, ScopeKind, SourceRef, SubjectKind, VersionRef
 from companion_v2.identity_policy.group_audience import group_audience
 
+from .clean_source import extract_top_level_user_plain_text
 from .sample_review import ExpressionSampleReviewStore
 
 
@@ -326,18 +327,19 @@ class ExpressionSampleCatalog:
         return event, record.payload
 
     def _collect_inputs(self, context, opened_at, at, *, sample_limit, sample_chars, member_ids=None,
-                        review_enabled=None):
+                        review_enabled=None, top_level_text_only=True):
         rows = self._input_rows(context, opened_at, at, limit=512)
         samples = []
         authorized_keys = set()
         for row in rows:
             try:
-                event, text = self._input_text(row, context, at, _authorized_keys=authorized_keys)
+                event, raw_text = self._input_text(row, context, at, _authorized_keys=authorized_keys)
             except TaskError:
                 continue
             if member_ids is not None and event.principal.native_account_id not in member_ids:
                 continue
-            content_hash = digest(text)
+            content_hash = digest(raw_text)
+            text = extract_top_level_user_plain_text(raw_text) if top_level_text_only else raw_text
             text = _trim(text, sample_chars)
             if text:
                 sample = StyleSample(self.input_handle(event), text, event.principal.native_account_id,
@@ -382,7 +384,7 @@ class ExpressionSampleCatalog:
 
     def collect(self, context, at, *, window_hours=None, sample_limit=DEFAULT_SAMPLE_LIMIT,
                 sample_chars=DEFAULT_SAMPLE_CHARS, source_kind=REPLY_SAMPLE_SOURCE, member_ids=None,
-                review_enabled=None):
+                review_enabled=None, top_level_text_only=True):
         """Read one bounded set and recheck each item's original governed source."""
         scope_kind = self._authorize(context, at)
         window = self.window if window_hours is None else timedelta(hours=window_hours)
@@ -396,7 +398,8 @@ class ExpressionSampleCatalog:
             self._owner().authorize(context, at)
             if source_kind == INPUT_SAMPLE_SOURCE:
                 samples = self._collect_inputs(context, opened_at, at, sample_limit=sample_limit,
-                    sample_chars=sample_chars, member_ids=member_ids, review_enabled=review_enabled)
+                    sample_chars=sample_chars, member_ids=member_ids, review_enabled=review_enabled,
+                    top_level_text_only=top_level_text_only)
                 return SampleSet(opened_at, at, samples, source_kind)
             samples = []
             for row in self._rows(context, opened_at, at, scope_kind=scope_kind, sample_limit=sample_limit):
@@ -408,7 +411,8 @@ class ExpressionSampleCatalog:
                     samples.append(StyleSample(self.sample_handle(context, row["part_id"]), text))
             return SampleSet(opened_at, at, tuple(samples), source_kind)
 
-    def new_inputs(self, context, at, *, after_sequence=0, window_hours=720, member_ids=None):
+    def new_inputs(self, context, at, *, after_sequence=0, window_hours=720, member_ids=None,
+                   top_level_text_only=True):
         """Count source-readable new messages, before the smaller learning sample cap."""
         with self.runtime.read_snapshot():
             rows = self._input_rows(context, at - timedelta(hours=window_hours), at,
@@ -419,22 +423,25 @@ class ExpressionSampleCatalog:
                 if row["input_sequence"] <= after_sequence:
                     continue
                 try:
-                    event, text = self._input_text(row, context, at, _authorized_keys=authorized_keys)
+                    event, raw_text = self._input_text(row, context, at, _authorized_keys=authorized_keys)
                 except TaskError:
                     continue
+                text = extract_top_level_user_plain_text(raw_text) if top_level_text_only else raw_text
                 if text.strip() and (member_ids is None or event.principal.native_account_id in member_ids):
                     count += 1
                     latest = max(latest, row["input_sequence"])
             return count, latest
 
-    def inspect_inputs(self, context, at, *, window_hours, sample_chars, member_ids=None):
+    def inspect_inputs(self, context, at, *, window_hours, sample_chars, member_ids=None,
+                       top_level_text_only=True):
         """Expose the bounded source pool, independently of the smaller learning batch."""
         self._authorize(context, at)
         opened_at = at - timedelta(hours=window_hours)
         with self.runtime.read_snapshot():
             self._owner().authorize(context, at)
             samples = self._collect_inputs(context, opened_at, at, sample_limit=512,
-                sample_chars=sample_chars, member_ids=member_ids)
+                sample_chars=sample_chars, member_ids=member_ids,
+                top_level_text_only=top_level_text_only)
         return SampleSet(opened_at, at, samples, INPUT_SAMPLE_SOURCE)
 
     def resolve_handles(self, handles, opened_at, closed_at, context, at, *, source_kind=REPLY_SAMPLE_SOURCE):

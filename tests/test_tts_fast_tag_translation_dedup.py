@@ -354,6 +354,9 @@ class _RepairProvider:
     def __init__(self, *outputs):
         self.outputs, self.calls = list(outputs), []
 
+    def get_model(self):
+        return "core-reply-model"
+
     async def text_chat(self, **kwargs):
         self.calls.append({"contexts": deepcopy(kwargs["contexts"]), "func_tool": kwargs["func_tool"]})
         output = self.outputs.pop(0)

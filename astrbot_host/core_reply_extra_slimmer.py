@@ -320,7 +320,7 @@ def split_person_card_static_and_dynamic(
 
 
 def slim_group_participation_payload(compact: Any) -> Any:
-    """Strip duplicate speaker_history message bodies already present in native host history."""
+    """Strip duplicate transcript dicts and default static shells from ``group_participation_facts``."""
     if not isinstance(compact, Mapping):
         return compact
     cleaned = strip_metadata_shells(compact)
@@ -331,7 +331,170 @@ def slim_group_participation_payload(compact: Any) -> Any:
         if isinstance(val, list) and val:
             cleaned.pop(redundant_key, None)
             cleaned[f"{redundant_key}_count"] = len(val)
+    transcript = cleaned.get("group_transcript")
+    recent_speakers = cleaned.get("recent_speakers")
+    if isinstance(transcript, list) and transcript and isinstance(recent_speakers, list) and recent_speakers:
+        # group_transcript already renders every message line as [HH:MM][mN][nickname] text.
+        # Collapse recent_speakers to a compact deduplicated speaker directory so full
+        # message texts and timestamps are never serialized twice in Zone C.
+        seen_speakers: dict[str, str] = {}
+        for item in recent_speakers:
+            if not isinstance(item, Mapping) or item.get("is_self"):
+                continue
+            sid = str(item.get("speaker_id") or "").strip()
+            if not sid or sid in seen_speakers:
+                continue
+            name = str(item.get("display_name") or item.get("nickname") or "").strip()
+            seen_speakers[sid] = name
+        if seen_speakers:
+            cleaned["recent_speakers"] = [
+                {"id": sid, **({"name": name} if name else {})}
+                for sid, name in seen_speakers.items()
+            ]
+        else:
+            cleaned.pop("recent_speakers", None)
+    safety = cleaned.get("safety")
+    if isinstance(safety, Mapping) and all(
+        safety.get(flag) is True
+        for flag in ("injection_guard", "privacy_guard", "reality_promise_guard")
+    ):
+        cleaned.pop("safety", None)
+    air = cleaned.get("air")
+    if (
+        isinstance(air, Mapping)
+        and air.get("recent_bot_replies", 0) == 0
+        and "cooldown_remaining_s" not in air
+    ):
+        cleaned["air"] = {"recent_bot_replies": 0}
     return cleaned
+
+
+_VOLATILE_NETWORK_MEMBER_KEYS = frozenset({
+    "msg_count", "last_seen", "first_seen", "active_days", "contexts", "updated_at",
+})
+_VOLATILE_NETWORK_EDGE_KEYS = frozenset({
+    "last_interaction", "last_seen", "updated_at", "first_seen",
+})
+
+
+def render_group_network_daily_anchor(
+    document: Any,
+    *,
+    group_id: str,
+    max_members: int = 8,
+    max_edges: int = 6,
+) -> tuple[str, frozenset[tuple[str, str]]]:
+    """Render a speaker-invariant daily Layer-2 group relationship baseline and return pinned edge pairs."""
+    if not document:
+        return "", frozenset()
+    try:
+        from companion_v2.relationships.group_network import project_document
+        projected = project_document(document, group_id=group_id)
+    except Exception:
+        return "", frozenset()
+    members = projected.get("members") if isinstance(projected, Mapping) else ()
+    edges = projected.get("edges") if isinstance(projected, Mapping) else ()
+    member_map: dict[str, str] = {}
+    member_bits: list[str] = []
+    for item in (members or ())[:max_members]:
+        if not isinstance(item, Mapping):
+            continue
+        uid = str(item.get("native_account_id") or "").strip()
+        if not uid:
+            continue
+        name = _compact_prose_snippet(item.get("display_name") or item.get("address_name"), max_chars=24)
+        member_map[uid] = name
+        acq = _compact_prose_snippet(item.get("acquaintance") or item.get("summary"), max_chars=28)
+        collision = "同名留意ID" if item.get("name_collision") else ""
+        detail = "·".join(filter(None, (name, acq, collision)))
+        member_bits.append(f"{uid}({detail})" if detail else uid)
+    edge_bits: list[str] = []
+    pinned_pairs: set[tuple[str, str]] = set()
+    for edge in (edges or ())[:max_edges]:
+        if not isinstance(edge, Mapping):
+            continue
+        a = str(edge.get("a") or "").strip()
+        b = str(edge.get("b") or "").strip()
+        if not a or not b:
+            continue
+        pair = (a, b) if a <= b else (b, a)
+        pinned_pairs.add(pair)
+        a_lbl = f"{member_map[a]}({a})" if member_map.get(a) else a
+        b_lbl = f"{member_map[b]}({b})" if member_map.get(b) else b
+        rel = _compact_prose_snippet(edge.get("relation") or edge.get("label") or edge.get("kind"), max_chars=20)
+        edge_bits.append(f"{a_lbl}↔{b_lbl}" + (f":{rel}" if rel else ""))
+    lines: list[str] = []
+    if member_bits:
+        lines.append("熟面孔：" + "；".join(member_bits))
+    if edge_bits:
+        lines.append("常互动：" + "；".join(edge_bits))
+    if not lines:
+        return "", frozenset()
+    return "\n\n【今日群成员关系基座】\n" + "\n".join(lines), frozenset(pinned_pairs)
+
+
+def slim_group_network_material(
+    material: ContextContribution | None,
+    *,
+    pinned_edge_pairs: frozenset[tuple[str, str]] = frozenset(),
+    speaker_card_present: bool = False,
+) -> ContextContribution | None:
+    """Strip static legalistic instruction, volatile counters, and already-pinned edges from group_network."""
+    if material is None or material.state is not ContributionState.READY or not material.payload:
+        return material
+    try:
+        decoded = json.loads(material.payload)
+    except (TypeError, ValueError):
+        return material
+    if not isinstance(decoded, dict):
+        return material
+    cleaned = strip_metadata_shells(decoded)
+    if not isinstance(cleaned, dict):
+        return material
+    cleaned.pop("instruction", None)
+    raw_members = cleaned.get("current_members")
+    if isinstance(raw_members, list):
+        slim_members = []
+        for item in raw_members:
+            if not isinstance(item, Mapping):
+                continue
+            m_clean = {
+                k: v for k, v in item.items()
+                if k not in _VOLATILE_NETWORK_MEMBER_KEYS and v not in (None, "", [], {})
+            }
+            if speaker_card_present and len(raw_members) == 1 and not m_clean.get("name_collision") and not m_clean.get("recent_renames"):
+                uid_only = m_clean.get("native_account_id")
+                m_clean = {"native_account_id": uid_only} if uid_only and not pinned_edge_pairs else {}
+            if m_clean:
+                slim_members.append(m_clean)
+        if slim_members:
+            cleaned["current_members"] = slim_members
+        else:
+            cleaned.pop("current_members", None)
+    raw_edges = cleaned.get("nearby_interactions")
+    if isinstance(raw_edges, list):
+        slim_edges = []
+        for edge in raw_edges:
+            if not isinstance(edge, Mapping):
+                continue
+            a = str(edge.get("a") or "").strip()
+            b = str(edge.get("b") or "").strip()
+            pair = ((a, b) if a <= b else (b, a)) if (a and b) else None
+            if pair is not None and pair in pinned_edge_pairs:
+                continue
+            e_clean = {
+                k: v for k, v in edge.items()
+                if k not in _VOLATILE_NETWORK_EDGE_KEYS and v not in (None, "", [], {})
+            }
+            if e_clean:
+                slim_edges.append(e_clean)
+        if slim_edges:
+            cleaned["nearby_interactions"] = slim_edges
+        else:
+            cleaned.pop("nearby_interactions", None)
+    if not cleaned:
+        cleaned = {"baseline_pinned": True}
+    return replace(material, payload=encode(cleaned))
 
 
 _SENT_MESSAGE_PRESERVED_KEYS = frozenset({"owner"})
@@ -418,6 +581,7 @@ class DailyPinnedHoistCache:
     def __init__(self, *, max_entries: int = 128) -> None:
         self._lock = threading.Lock()
         self._entries: dict[tuple[str, str, str, str], str] = {}
+        self._meta: dict[tuple[str, str, str, str], Any] = {}
         self._empty_pins: dict[tuple[str, str, str, str], None] = {}
         self._max_entries = max(16, int(max_entries))
 
@@ -495,8 +659,51 @@ class DailyPinnedHoistCache:
                 if len(self._entries) >= self._max_entries:
                     oldest = next(iter(self._entries))
                     self._entries.pop(oldest, None)
+                    self._meta.pop(oldest, None)
                 self._entries[cache_key] = rendered
             return self._entries[cache_key]
+
+    def get_or_pin_with_meta(
+        self,
+        *,
+        role_key: str,
+        scope_kind: str,
+        local_day: str,
+        section: str,
+        loader,
+        pin_empty: bool = False,
+    ) -> tuple[str, Any]:
+        cache_key = (role_key, scope_kind, local_day, section)
+        with self._lock:
+            if cache_key in self._entries:
+                return self._entries[cache_key], self._meta.get(cache_key)
+            if pin_empty and cache_key in self._empty_pins:
+                return "", None
+        loaded = loader()
+        if isinstance(loaded, tuple) and len(loaded) == 2:
+            rendered_raw, meta = loaded
+        else:
+            rendered_raw, meta = loaded, None
+        rendered = str(rendered_raw or "")
+        if not rendered:
+            if pin_empty:
+                self.pin_empty_sentinel(
+                    role_key=role_key,
+                    scope_kind=scope_kind,
+                    local_day=local_day,
+                    section=section,
+                )
+            return "", None
+        with self._lock:
+            self._empty_pins.pop(cache_key, None)
+            if cache_key not in self._entries:
+                if len(self._entries) >= self._max_entries:
+                    oldest = next(iter(self._entries))
+                    self._entries.pop(oldest, None)
+                    self._meta.pop(oldest, None)
+                self._entries[cache_key] = rendered
+                self._meta[cache_key] = meta
+            return self._entries[cache_key], self._meta.get(cache_key)
 
     def invalidate(
         self,
@@ -508,6 +715,7 @@ class DailyPinnedHoistCache:
             if role_key is None and section is None:
                 removed = len(self._entries) + len(self._empty_pins)
                 self._entries.clear()
+                self._meta.clear()
                 self._empty_pins.clear()
                 return removed
             targets = [
@@ -518,6 +726,7 @@ class DailyPinnedHoistCache:
             ]
             for key in targets:
                 self._entries.pop(key, None)
+                self._meta.pop(key, None)
             empty_targets = [
                 key
                 for key in self._empty_pins
@@ -695,6 +904,8 @@ __all__ = [
     "STRIPPED_METADATA_SHELL_KEYS",
     "VOLATILE_PINNED_CONTEXT_KEYS",
     "render_daily_pinned_micro_card",
+    "render_group_network_daily_anchor",
+    "slim_group_network_material",
     "slim_group_participation_payload",
     "slim_private_role_state",
     "slim_proactive_inspirations_material",

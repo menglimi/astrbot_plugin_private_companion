@@ -25,7 +25,9 @@ from companion_v2.conversation.voice_reply import (
     VoiceReplyPolicy,
     authored_singing,
     classify_voice_intent_tier,
+    compact_provider_direction,
     detected_speech_language,
+    is_minimal_persona_mode,
     is_pure_spoken_prose,
     progressive_speech_chunks,
     separate_spoken,
@@ -37,6 +39,7 @@ from companion_v2.conversation.voice_reply import (
     tts_wait_budget,
     voice_policy_for_turn,
     voice_wrapper_pairing,
+    with_minimal_persona_mode,
     wrap_authored_speech,
 )
 from .core_reply import CORE_REPLY_CONTEXT_EXTRA
@@ -94,9 +97,21 @@ def static_voice_reply_policy(prepared):
     if not isinstance(prepared, Mapping):
         return None
     configured = prepared.get("configured_voice_reply_policy")
-    if configured is not None:
-        return configured
-    return prepared.get("voice_reply_policy")
+    policy = configured if configured is not None else prepared.get("voice_reply_policy")
+    if not isinstance(policy, VoiceReplyPolicy):
+        return policy
+    static_features = prepared.get("static_contract_features")
+    minimal = bool(
+        isinstance(static_features, Mapping) and static_features.get("minimal_persona_mode")
+    )
+    rules_override = str(prepared.get("voice_rules_instruction") or "").strip()
+    if not rules_override:
+        material_rules = prepared.get("static_material_rules")
+        if isinstance(material_rules, Mapping):
+            rules_override = str(material_rules.get("voice_rules") or "").strip()
+    if minimal or rules_override:
+        return with_minimal_persona_mode(policy, minimal, voice_rules_override=rules_override)
+    return policy
 
 
 def static_voice_provider_instruction(prepared):
@@ -104,8 +119,28 @@ def static_voice_provider_instruction(prepared):
     if not isinstance(prepared, Mapping):
         return ""
     if "configured_voice_provider_instruction" in prepared:
-        return str(prepared.get("configured_voice_provider_instruction") or "")
-    return str(prepared.get("voice_provider_instruction") or "")
+        direction = str(prepared.get("configured_voice_provider_instruction") or "")
+    else:
+        direction = str(prepared.get("voice_provider_instruction") or "")
+    material_rules = prepared.get("static_material_rules")
+    if direction and isinstance(material_rules, Mapping):
+        from companion_v2.system_prompts.catalog import (
+            BREEZE_DIRECTION,
+            DRAMA_DIRECTION,
+            INDEXTTS_DIRECTION,
+            S3_PRO_DIRECTION,
+        )
+        stripped = direction.strip()
+        for key, builtin in (
+            ("voice_drama", DRAMA_DIRECTION),
+            ("voice_s3_pro", S3_PRO_DIRECTION),
+            ("voice_indextts", INDEXTTS_DIRECTION),
+            ("voice_breeze", BREEZE_DIRECTION),
+        ):
+            custom = str(material_rules.get(key) or "").strip()
+            if custom and stripped == builtin.strip():
+                return custom
+    return direction
 
 
 def static_voice_singsing_enabled(prepared):
@@ -389,17 +424,42 @@ def breeze_format_reminder(prepared):
     return _BREEZE_FORMAT_REMINDER
 
 
-def voice_prompt_instruction(policy, provider_instruction="", rules_override="", *, singsing=False):
+def voice_prompt_instruction(
+    policy,
+    provider_instruction="",
+    rules_override="",
+    *,
+    singsing=False,
+    minimal_persona_mode=None,
+):
     if not isinstance(policy, VoiceReplyPolicy):
         return ""
     from companion_v2.conversation.voice_reply import capability_instruction
 
-    rules = (policy.instruction_with_rules(rules_override)
-             if isinstance(rules_override, str) and rules_override.strip() else policy.instruction)
+    use_minimal = (
+        is_minimal_persona_mode(policy)
+        if minimal_persona_mode is None
+        else bool(minimal_persona_mode)
+    )
+    effective_override = (
+        rules_override
+        if isinstance(rules_override, str) and rules_override.strip()
+        else getattr(policy, "_voice_rules_override", "")
+    )
+    rules = (
+        policy.instruction_with_rules(effective_override, minimal=use_minimal)
+        if (isinstance(effective_override, str) and effective_override.strip()) or use_minimal
+        else policy.instruction
+    )
+    effective_provider = compact_provider_direction(provider_instruction, minimal=use_minimal)
     singing_instruction = (_SINGSING_INSTRUCTION
                            if singsing and policy.uses_model_tags and policy.direction_mode != "off" else "")
-    return "\n".join(part for part in (capability_instruction(policy), rules, provider_instruction,
-                                      singing_instruction) if part)
+    return "\n".join(part for part in (
+        capability_instruction(policy, minimal=use_minimal),
+        rules,
+        effective_provider,
+        singing_instruction,
+    ) if part)
 
 
 def _cleanup_voice_policy(prepared):

@@ -1087,7 +1087,7 @@ class SemanticService:
             return None
         provider_id = str(cfg.get("embedding_provider") or "").strip()
         primary_owner = owner_key or self.owner(context)
-        alternates = () if primary_owner == self.owner(context) else (self.owner(context),)
+        alternates = _style_alternate_owners(self, context, primary_owner)
         return self.style_index.peek_cached_query_vector(
             self.gateway,
             primary_owner,
@@ -1111,7 +1111,7 @@ class SemanticService:
         )
         if not indexed or not isinstance(query_text, str) or not query_text.strip():
             return None
-        alternates = () if primary_owner == self.owner(context) else (self.owner(context),)
+        alternates = _style_alternate_owners(self, context, primary_owner)
         return await self.style_index.embed_query_reusing_cache(
             self.gateway,
             primary_owner,
@@ -1131,3 +1131,28 @@ class SemanticService:
                 "metrics": dict(self.gateway.metrics), "errors": dict(self.errors),
                 "reaction_collection_circuit": self.reaction_collection_circuit_state(),
                 "background_jobs": len(self.active_handles), "providers": self.gateway.port.inventory()}
+
+
+def _style_alternate_owners(service, context, primary_owner: str) -> tuple[str, ...]:
+    """Resolve alternate query-embedding cache owners for ``SemanticService`` and stub namespaces."""
+    owners: list[str] = []
+    owner_fn = getattr(service, "owner", None)
+    if callable(owner_fn):
+        try:
+            sem_owner = owner_fn(context)
+            if sem_owner and sem_owner != primary_owner:
+                owners.append(sem_owner)
+        except Exception:
+            pass
+    try:
+        from companion_v2.foundation.refs import RoleOwnerRef
+
+        scope = getattr(context, "scope", None)
+        role_id = getattr(getattr(getattr(context, "role_binding", None), "role", None), "subject_id", None)
+        if scope is not None and role_id:
+            role_digest = digest(RoleOwnerRef(scope.installation_id, scope.bot_id, role_id))
+            if role_digest != primary_owner and role_digest not in owners:
+                owners.append(role_digest)
+    except Exception:
+        pass
+    return tuple(owners)

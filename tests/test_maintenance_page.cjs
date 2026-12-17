@@ -2272,9 +2272,10 @@ test('system prompt scene preview renders injection-slot pills, trigger conditio
   h.window.CompanionSettingJump = entry => jumped.push(entry);
   h.page.mount(h.root, {activeView: 'system-prompts'});
   await flush();
-  assert.match(h.root.innerHTML, /data-slot="system"[^>]*>System 规则/);
-  assert.match(h.root.innerHTML, /data-slot="user_context"[^>]*>本轮 User 上下文/);
+  assert.match(h.root.innerHTML, /data-slot="system"[^>]*>全局人设与规则/);
+  assert.match(h.root.innerHTML, /data-slot="user_context"[^>]*>当前这一轮的补充提醒/);
   assert.match(h.root.innerHTML, /data-slot="round_guidance"[^>]*>主动本轮指导/);
+  assert.doesNotMatch(h.root.innerHTML, /System 规则|本轮 User 上下文|（round_guidance）/);
   assert.match(h.root.innerHTML, /仅带当前感受/);
   assert.match(h.root.innerHTML, /已在主动联系契机中关闭「日常话题」内置表达\/提问引导/);
   assert.match(h.root.innerHTML, /去设置 <code>role\.state\.proactive_state_injection_mode<\/code>/);
@@ -3455,4 +3456,14 @@ test('system prompt preview supports live last-3-turns inspector and 12-module b
   assert.match(h.root.innerHTML, /实际生效 <b>8<\/b> 条/);
   assert.match(h.root.innerHTML, /超出安全上限，已收敛/);
   h.page.unmount();
+});
+
+test('system prompts page enforces tri-state disabled badge, desktop sticky catalog, and <=640px single-column wrapping', () => {
+  const maintCss = fs.readFileSync(path.join(__dirname, '..', 'pages', '陪伴小屋', 'maintenance-page.css'), 'utf8');
+  assert.match(maintCss, /\.maint-prompt-catalog\s*\{[^}]*position:\s*sticky[^}]*max-height:\s*calc\(100dvh[^}]*overflow-y:\s*auto/s);
+  assert.match(maintCss, /@media \(max-width: 640px\)[\s\S]*?\.maint-prompt-group-items\s*\{[^}]*display:\s*grid[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)[^}]*overflow-x:\s*visible/s);
+  assert.match(maintCss, /@media \(max-width: 640px\)[\s\S]*?\.maint-prompt-group-items\s*>\s*\.maint-prompt-task\s*\{[^}]*width:\s*100%[^}]*min-width:\s*0/s);
+  assert.match(maintCss, /@media \(max-width: 640px\)[\s\S]*?\.maint-prompt-task-copy\s+strong\s*\{[^}]*overflow-wrap:\s*anywhere/s);
+  assert.match(maintCss, /@media \(max-width: 640px\)[\s\S]*?\.maint-prompt-field\s*>\s*span\s*\{[^}]*flex-wrap:\s*wrap/s);
+  assert.match(maintCss, /\.maint-prompt-badge\[data-state="disabled"\]/);
 });

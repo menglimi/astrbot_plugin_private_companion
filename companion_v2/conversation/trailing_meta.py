@@ -46,13 +46,13 @@ TRAILING_META_STATIC_INSTRUCTION = (
     "<pc_meta>{...}</pc_meta>（发送前自动剥离，严禁放正文前面或正文中，严禁在可见正文提及该标签）；"
     "所有键均可选，无变化或为 null 的键直接省略，全无信号时整个块省略以省 token。"
     "可用键："
-    "reaction（{\"intent\":\"简短交流意图\",\"appropriate\":true/false}，仅在本轮图库表情开启时填写，不适合时 appropriate=false）、"
+    'reaction（{"intent":"简短交流意图","appropriate":true/false}，仅在本轮图库表情开启时填写，不适合时 appropriate=false）、'
     "closing（true/false，仅私聊自然收尾且不追问时填 true）、"
-    "boundary（\"push\"或\"harassment\"，仅对方持续试探/越界骚扰时填写，普通玩笑不填）、"
-    "state_delta（{\"needs_maintain\":true/false,\"mood_shift\":\"简短变化\",\"activity\":\"简短活动\"}，普通闲聊/谐音/冷笑话/热搜等非真实状态变化可标 needs_maintain=false）、"
-    "user_feedback（{\"target\":\"sticker|style|address\",\"polarity\":\"pos|neg\"}，仅用户认真评价本角色表情/说话风格/称呼时填写，玩笑打趣如“你闭嘴啦哈哈”或评述他人不填）、"
-    "room_hint（{\"room\":\"房间或地点\",\"mood\":\"氛围\",\"surprise\":\"小意外\"}，可选轻提示）、"
-    "life_lease（{\"activity\":\"简短活动\",\"minutes\":5到240整数}或结束时{\"done\":true}，仅当本轮明确说明自己正在/正准备进行有自然持续时间的活动时填写，普通闲聊省略）。"
+    'boundary（"push"或"harassment"，仅对方持续试探/越界骚扰时填写，普通玩笑不填）、'
+    'state_delta（{"needs_maintain":true/false,"mood_shift":"简短变化","activity":"简短活动","location":"当前地点"}，真实换地点/忙闲/心境转移填 needs_maintain=true，普通闲聊/谐音/冷笑话/热搜等非真实状态变化可标 needs_maintain=false）、'
+    'user_feedback（{"target":"sticker|style|address","polarity":"pos|neg"}，仅用户认真评价本角色表情/说话风格/称呼时填写，玩笑打趣如“你闭嘴啦哈哈”或评述他人不填）、'
+    'room_hint（{"room":"房间或地点","mood":"氛围","surprise":"小意外"}，可选轻提示）、'
+    'life_lease（{"activity":"简短活动","minutes":5到240整数,"callback":true/false}或结束时{"done":true}，仅当本轮明确说明自己正在/正准备进行有自然持续时间的活动时填写；私聊亲口答应忙完主动回来联系对方时设 callback=true，普通闲聊省略）。'
 )
 
 _META_BLOCK = re.compile(

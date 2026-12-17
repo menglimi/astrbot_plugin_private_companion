@@ -113,57 +113,39 @@ def invalidate_daily_pin_cache(
     except TypeError:
         return int(invalidate(role_key=context_key) or 0)
 GROUP_INSTRUCTION = (
-    "当前是群聊，回复面向本群。当前发言者只代表本人，群公共记忆中的旧话保留各自账号和时间，"
-    "不当作当前成员的新发言或全群共识。熟人卡、已归属的成员资料和近期互动可帮助延续本群的相处方式，"
-    "互动边不证明现实关系、私聊关系或权限；私人关系资料不用于替代当前发言者的明确表达。"
-    "被问到过去做过什么时，用本群可见的消息或获准在此提及的记忆回答具体问题。"
-    "对方说收到了东西、你之前接过话，都不足以确认品名、冷热或谁选的。"
-    "细节没依据时直说这会儿拿不准，可以请对方给个线索，别用玩笑搪塞或把猜测接成事实。"
-    "current_person_card 只属于 current_group_speaker 的 native_account_id，不是群里其他人的资料；"
-    "current_group_speaker 只代表本轮发言者，不是群历史里所有消息的说话人；不同 speaker_id 就是不同的人，"
-    "不能把上一位的称呼、昵称、话头或情绪安到当前发言者身上。"
-    "称呼只在资料明确给出 address_name 且适合当前群公开场合时使用；没有 address_name 的成员一律省略称呼或使用中性表达，"
-    "资料标注为私聊专属或与当前群公开称呼不符时改用 display_name，"
-    "不得对没有称呼记录的人使用宝贝、亲爱的、老公、老婆、宝宝等亲昵词，私聊称呼不得外溢到群聊。"
-    "同名、旧名复用或 name_collision=true 只说明名称撞车，必须以账号区分，不能据此认亲、合并身份或套用称呼。"
-    "群内 @ 归因以群聊本轮提及事实为准；只有未提供该事实时才使用本轮文本里的 <提及自己>、[提及机器人] 和 [提及账号 X] 标记。"
-    "<提及自己> 固定指接收本消息的本 Bot，不是发言者；其他 @ 保留原文。提及位置属于原句语义，被提及不等于被要求回答；按完整句意区分回答者、听众与被谈论对象，需要旁听时可选择 skip。人格名、角色名、群名片别名、"
-    "known_names 和旧记忆里的昵称都不是“在叫我”的证据：即使与别人提到或 @ 的名字相同，也不要接成"
-    "“在叫我/你刚才叫我/是在叫我吗”；第三人称谈论同名角色不等于直接呼唤。"
+    "当前是群聊，像在群里和熟人随口搭话一样自然开口，保持角色原本的脾气与分寸，不端客服腔、不说教。"
+    "按 speaker_id 与本轮提及事实区分每位说话人和对话对象：同名账号按 ID 区分，旁人第三人称聊到同名角色不算在叫你；"
+    "没把握的具体细节就像朋友一样随口问一句，别硬猜。"
+    "称呼只用适合本群公开场合的已知称呼（拿不准时省略称呼），不把私聊专属称呼与私密往事外溢到群里。"
 )
 CURRENT_TIME_MEANING = (
-    "current_local_time 是系统时钟按当前窗口配置时区投影出的本轮时间，用于理解现在、今天和问候时段。"
-    "历史消息与摘要保留各自日期，不能充当当前时间。"
-    "当 local_calendar_context 或 current_local_time 标注 timezone_mode=\"follow_user\"（同频陪伴）时，"
-    "角色的实际生活时钟与昼夜节律已与该时区同步，严格以该时间与时段为准，绝不要自行换算回境外城市的现实 UTC 时差。"
+    "current_local_time 为当前窗口时区的本轮时间；若标注 timezone_mode=\"follow_user\"（同频陪伴），"
+    "你的生活时钟与昼夜作息已和该时区同步，直接按该时间感受昼夜，无需自行换算境外 UTC 时差。"
 )
 SENT_CONTINUATION_INSTRUCTION = (
-    SENT_MESSAGE_INSTRUCTION +
-    "这些是你自己在当前窗口已经发出的消息，可能尚未出现在 AstrBot 的普通会话历史中。"
-    "把它们按 delivered_at 放回对话顺序；理解本轮简短回应时，优先承接最近仍未结束的话头或具体邀请，"
-    "不要无由回到更早的吃饭、休息或其他提醒。若后续对话已明确换题、拒绝或结束，则尊重该变化。"
-    "主动消息不是对某条更早用户消息的回复：如果一条主动消息发出后用户又发了新消息，本轮只回答最新这条，"
-    "不要把上一条尚未被逐字回应的用户消息补答进来或拼成一次回复；只有最新消息明确追问上一条时，才回看它。"
+    SENT_MESSAGE_INSTRUCTION
+    + "按 delivered_at 把你刚发过的主动消息放回对话时间线，优先顺着最近还没聊完的话头或具体邀约自然往下接："
     "当 interaction_gap 标注 thread_state=\"awaiting_reply_to_proactive\" 且 intervening_messages=0 时，"
-    "表示对方正在直接回复你此前发出的主动消息；即使经过数小时或跨天，也请自然接回那条主动开场的话头，不要误判为旧话题已过期。"
-    "承接旧话头时只能引用真实出现过的原话：历史或本条材料里没有的句子，不能说成“你之前那句”，"
-    "也不能替对方补出一句被打断、说了一半的话；拿不准就不提这层承接。"
-    "本轮确实在回应一项邀请时，顺着对方的选择。答应就接住原活动，只确认下一步真正需要的细节；"
-    "婉拒或在忙就一笔带过，跟着对方的话题走。说改天或还没想好就把时间留着，有明确约定再记到日程；"
-    "对方提了别的安排就先回应那个。没有回应时让邀约停在原处，保留对方下一次开口的空间。"
-    "聊天中的共同想象可以自然接着聊；开局、建房、拨号或安排提醒要有明确意愿，按实际能力、授权和工具结果回应。"
-    "管理员知情的合成演练所产生的正文仍确实已发送，但其中情境不证明现实经历或约定；"
-    "可承接用户此刻明确表达的意愿，不能据此补造事实、已有授权或安排。"
-    "回复正文直接自然开口说话，不附加任何带时间戳的方括号标签外壳。"
+    "说明对方正在直接回你那条主动消息，隔了数小时或跨天也自然接回话头；"
+    "若用户已另起新话题，只回最新这句，不必补答更早旧话。顺着对方的答应、婉拒或改期自然应答，只引述真实出现过的原话；"
+    "回复正文直接自然开口，绝不要模仿或自行输出任何【已送达主动消息 · …】等带时间戳的方括号标签外壳。"
 )
 LEGACY_MEMORY_INSTRUCTION = (
-    "这些是经过身份映射的旧版历史资料，保留各自时间与来源。旧偏好、旧情绪、未完话头和承诺只说明当时，"
-    "不恢复旧任务或授权，也不当作当前状态；结合本轮表达自然回忆，需要更多细节时继续查询历史记忆。"
+    "旧版迁入资料保留各自时间与来源，仅代表当时的偏好、情绪或未完话头，顺着本轮语境自然回忆，需细节时再查历史记忆。"
 )
-EDITABLE_STATIC_MATERIAL_RULES = frozenset({"memory", "knowledge", "relationship"})
+EDITABLE_STATIC_MATERIAL_RULES = frozenset({
+    "memory",
+    "knowledge",
+    "relationship",
+    "first_person_thinking_monologue",
+    "voice_rules",
+    "voice_drama",
+    "voice_s3_pro",
+    "voice_indextts",
+    "voice_breeze",
+})
 PRIVATE_GROUP_CONTEXT_INSTRUCTION = (
-    "这段摘要只用于理解当前发言者，不要向群内其他人复述私聊原文、称呼、关系细节或时间；"
-    "不要声称这些内容是在群里说的，也不要据此推断其他人的私聊。"
+    "私聊摘要仅帮你心里有数地理解当前发言者，群内公开接话时不复述私聊原文、私密称呼或私人细节。"
 )
 
 
@@ -514,6 +496,116 @@ def _window_static_contract_features(application, context, settings, at) -> dict
                 features["group_behavior_tools"] = False
         from .core_reply_decision import group_admission_pre_gate_active
         features["group_admission_pre_settled"] = group_admission_pre_gate_active(application, context)
+
+    minimal_override = (
+        bool(settings.get("prompt_minimal_persona_mode"))
+        if isinstance(settings, Mapping) and "prompt_minimal_persona_mode" in settings
+        else (
+            bool(settings.get("minimal_persona_mode"))
+            if isinstance(settings, Mapping) and "minimal_persona_mode" in settings
+            else None
+        )
+    )
+    monologue_override = (
+        bool(settings.get("first_person_thinking_monologue_enabled"))
+        if isinstance(settings, Mapping) and "first_person_thinking_monologue_enabled" in settings
+        else (
+            bool(settings.get("first_person_thinking_monologue"))
+            if isinstance(settings, Mapping) and "first_person_thinking_monologue" in settings
+            else None
+        )
+    )
+    if minimal_override is not None and monologue_override is not None:
+        features["minimal_persona_mode"] = minimal_override
+        features["first_person_thinking_monologue"] = monologue_override
+    elif getattr(application, "reply_settings", None) is not None and callable(
+        getattr(application.reply_settings, "snapshot", None)
+    ):
+        try:
+            from companion_v2.conversation.reply_settings import (
+                GROUP as REPLY_GROUP,
+                PROMPT_DIET_DEFAULTS,
+                THINKING_MONOLOGUE_DEFAULTS,
+            )
+            reply_snap = application.reply_settings.snapshot(getattr(context, "actor", None), context, at)
+            features["minimal_persona_mode"] = (
+                minimal_override
+                if minimal_override is not None
+                else bool(
+                    reply_snap.values.get(
+                        REPLY_GROUP + ".prompt_minimal_persona_mode",
+                        PROMPT_DIET_DEFAULTS["prompt_minimal_persona_mode"],
+                    )
+                )
+            )
+            features["first_person_thinking_monologue"] = (
+                monologue_override
+                if monologue_override is not None
+                else bool(
+                    reply_snap.values.get(
+                        REPLY_GROUP + ".first_person_thinking_monologue_enabled",
+                        THINKING_MONOLOGUE_DEFAULTS["first_person_thinking_monologue_enabled"],
+                    )
+                )
+            )
+        except Exception:
+            features["minimal_persona_mode"] = bool(minimal_override) if minimal_override is not None else False
+            features["first_person_thinking_monologue"] = (
+                monologue_override if monologue_override is not None else True
+            )
+    elif runtime is not None:
+        try:
+            from companion_v2.configuration.models import ConfigLayer
+            from companion_v2.configuration.registry import FieldDefinition, ValueKind
+            from companion_v2.conversation.reply_settings import (
+                GROUP as REPLY_GROUP,
+                OWNER as REPLY_OWNER,
+                PROMPT_DIET_DEFAULTS,
+                THINKING_MONOLOGUE_DEFAULTS,
+                ReplyConfigurationOwner,
+                target_for as reply_target_for,
+            )
+            diet_field = FieldDefinition(
+                REPLY_GROUP + ".prompt_minimal_persona_mode",
+                REPLY_GROUP,
+                REPLY_GROUP,
+                ValueKind.BOOLEAN,
+                PROMPT_DIET_DEFAULTS["prompt_minimal_persona_mode"],
+                layers=(ConfigLayer.ROLE, ConfigLayer.WINDOW),
+                owner_id=REPLY_OWNER,
+            )
+            monologue_field = FieldDefinition(
+                REPLY_GROUP + ".first_person_thinking_monologue_enabled",
+                REPLY_GROUP,
+                REPLY_GROUP,
+                ValueKind.BOOLEAN,
+                THINKING_MONOLOGUE_DEFAULTS["first_person_thinking_monologue_enabled"],
+                layers=(ConfigLayer.ROLE, ConfigLayer.WINDOW),
+                owner_id=REPLY_OWNER,
+            )
+            diet_snap = ReplyConfigurationOwner(runtime).read(
+                reply_target_for(context), (diet_field, monologue_field),
+            )
+            features["minimal_persona_mode"] = (
+                minimal_override
+                if minimal_override is not None
+                else bool(diet_snap.fields[diet_field.field_id].value)
+            )
+            features["first_person_thinking_monologue"] = (
+                monologue_override
+                if monologue_override is not None
+                else bool(diet_snap.fields[monologue_field.field_id].value)
+            )
+        except Exception:
+            features["minimal_persona_mode"] = bool(minimal_override) if minimal_override is not None else False
+            features["first_person_thinking_monologue"] = (
+                monologue_override if monologue_override is not None else True
+            )
+    else:
+        features["minimal_persona_mode"] = bool(minimal_override) if minimal_override is not None else False
+        features["first_person_thinking_monologue"] = (
+            monologue_override if monologue_override is not None else True
+        )
 
     return features
 
@@ -1046,10 +1138,10 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
 
     group_instruction_emitted = False
 
-    def _group_material_section(title, materials):
+    def _group_material_section(title, materials, *, extra_strip_keys=frozenset()):
         nonlocal group_instruction_emitted
         instruction = "" if group_instruction_emitted else GROUP_INSTRUCTION
-        section = _material_section(title, instruction, materials)
+        section = _material_section(title, instruction, materials, extra_strip_keys=extra_strip_keys)
         if section:
             group_instruction_emitted = True
         return section
@@ -1159,7 +1251,10 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
 
     if context.scope.kind is ScopeKind.GROUP:
         optional("person_card", lambda: _group_material_section(
-            "当前相识资料", (messages.acquaintance.card_contribution(context, at),)))
+            "当前相识资料",
+            (messages.acquaintance.card_contribution(context, at),),
+            extra_strip_keys=_VOLATILE_PERSON_CARD_KEYS,
+        ))
     else:
         from .core_reply_extra_slimmer import (
             VOLATILE_PINNED_CONTEXT_KEYS,
@@ -1836,8 +1931,49 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
             })
 
         optional("group_speaker", group_speaker)
-        optional("group_network", lambda: _group_material_section("群成员与近期互动",
-            (messages.group_network.contribution(context, (native_input,), at=at),)))
+
+        pinned_group_network_edges: frozenset[tuple[str, str]] = frozenset()
+        group_net_owner = getattr(messages, "group_network", None)
+        if (
+            runtime is not None
+            and pin_cache is not None
+            and pin_context_key
+            and group_net_owner is not None
+            and callable(getattr(group_net_owner, "read", None))
+        ):
+            def _group_network_static():
+                nonlocal pinned_group_network_edges
+                from .core_reply_extra_slimmer import render_group_network_daily_anchor
+
+                text, pairs = pin_cache.get_or_pin_with_meta(
+                    role_key=pin_context_key,
+                    scope_kind=pin_scope,
+                    local_day=pin_day,
+                    section="group_network_static",
+                    loader=lambda: render_group_network_daily_anchor(
+                        group_net_owner.read(context),
+                        group_id=str(context.scope.native_scope_id),
+                    ),
+                    pin_empty=True,
+                )
+                if isinstance(pairs, frozenset):
+                    pinned_group_network_edges = pairs
+                return text
+
+            optional("group_network_static", _group_network_static, stable=True)
+
+        def _load_group_network():
+            from .core_reply_extra_slimmer import slim_group_network_material
+
+            raw_contrib = messages.group_network.contribution(context, (native_input,), at=at)
+            slim_contrib = slim_group_network_material(
+                raw_contrib,
+                pinned_edge_pairs=pinned_group_network_edges,
+                speaker_card_present="person_card" in sections,
+            )
+            return _group_material_section("群成员与近期互动", (slim_contrib,))
+
+        optional("group_network", _load_group_network)
 
         def group_memory():
             mem_ctx = getattr(messages, "memory_context", None)
@@ -1915,7 +2051,10 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
         optional("role_state", role_state)
 
     def expression_style():
-        from companion_v2.conversation.style_context import select_semantic_style_contributions
+        from companion_v2.conversation.style_context import (
+            select_semantic_style_contributions,
+            style_index_owner_key,
+        )
         from companion_v2.expression.configuration import read_settings
         from .core_reply_decision import extract_style_laya_decision
 
@@ -1933,8 +2072,12 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
         # Semantic vector recall path (0 extra API calls via shared query embedding cache).
         semantic_owner = getattr(getattr(application, "tools", None), "semantic", None)
         active_index = style_vector_index or getattr(semantic_owner, "style_index", None)
-        owner_key = digest(owner.catalog.role_owner(context))
-        if active_index is not None and active_index.has_index(owner_key):
+        owner_key = (
+            style_index_owner_key(owner, context)
+            if active_index is not None and hasattr(owner, "catalog")
+            else ""
+        )
+        if active_index is not None and owner_key and active_index.has_index(owner_key):
             query_vec = style_query_vector
             if query_vec is None and semantic_owner is not None and callable(
                 getattr(semantic_owner, "peek_style_query_vector", None)
@@ -1948,6 +2091,7 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                     pool = owner.contributions(snapshot, context, at, policy=policy, candidate_pool=True)
                     usage_map = owner.usage_map_for(context)
                 decay_hours = getattr(policy, "rotation_decay_hours", None)
+                mmr_on = getattr(policy, "mmr_diversity_enabled", True)
                 resolved_style_laya_ids = (
                     style_laya_selected_ids
                     if style_laya_selected_ids is not None
@@ -1964,6 +2108,7 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                     max_rules=rule_limit or 2,
                     style_decision=style_decision,
                     laya_selected_ids=resolved_style_laya_ids,
+                    mmr_enabled=bool(mmr_on),
                 )
                 if selected_ids:
                     expression_signal_ids.extend(selected_ids)
@@ -2110,7 +2255,9 @@ async def prepare_live_style_recall(application, context, native_input, *, timeo
         adopted_rules = await asyncio.to_thread(style_ctx.adopted_rule_descriptors, context)
         if not adopted_rules:
             return None
-        owner_key = digest(style_ctx.catalog.role_owner(context))
+        from companion_v2.conversation.style_context import style_index_owner_key
+
+        owner_key = style_index_owner_key(style_ctx, context)
         query_text = str(getattr(native_input, "text", "") or "").strip()
         raw_timeout = cfg.get("timeout_seconds", timeout_seconds)
         budget = min(

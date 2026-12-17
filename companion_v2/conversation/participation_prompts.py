@@ -512,7 +512,7 @@ def compact_group_hints_facts(request, context, settings, recent, reply_batches,
             "mentioned": mentioned,
             "mentions_others": mentions_others,
             "mentions_all": mentions_all,
-            **({"bare_mention": True} if mentioned and bare else {}),
+            **({"bare_mention": bool(bare)} if mentioned else {}),
         },
     }
     air = group_air_settings(settings)

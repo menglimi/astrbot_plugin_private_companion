@@ -12,6 +12,8 @@ from astrbot_host.core_reply import CORE_REPLY_CONTEXT_EXTRA, inject_core_reply_
 from astrbot_host.core_reply_context import _compact_calendar_payload, build_core_reply_prompt
 from astrbot_host.core_reply_image_prompt import _reference_date
 from astrbot_host.core_reply_perception import (
+    SLIM_EXPRESSION_STYLE_RULE,
+    SLIM_GROUP_PARTICIPATION_RULES,
     _GROUP_STATIC_CONTRACT,
     _PRIVATE_STATIC_CONTRACT,
     _group_participation_hint,
@@ -127,7 +129,7 @@ class FeatureGatedStaticContractTests(unittest.TestCase):
             self.assertNotIn(omitted, lean_contract)
             self.assertNotIn(omitted, lean_rules)
         saved_chars = len(_PRIVATE_STATIC_CONTRACT) - len(lean_contract)
-        self.assertGreater(saved_chars, 2500)
+        self.assertGreater(saved_chars, 1800)
 
         # None features preserves exact backward-compatible full contract.
         full_contract, _, _ = build_static_contract(ScopeKind.PRIVATE, None)
@@ -141,7 +143,7 @@ class FeatureGatedStaticContractTests(unittest.TestCase):
         self.assertNotIn(ALMANAC_INSTRUCTION, lean_contract)
         self.assertNotIn(MOOD_REPLY_INSTRUCTION, lean_contract)
         self.assertNotIn(CYCLE_INSTRUCTION, lean_contract)
-        self.assertIn(STATIC_GROUP_PARTICIPATION_RULES, lean_contract)
+        self.assertIn(SLIM_GROUP_PARTICIPATION_RULES, lean_contract)
         self.assertLess(len(lean_contract), len(_GROUP_STATIC_CONTRACT))
 
     def test_window_static_contract_features_reads_real_expression_learning_settings_dataclass(self):
@@ -172,8 +174,9 @@ class FeatureGatedStaticContractTests(unittest.TestCase):
         priv_contract, priv_rules, _ = build_static_contract(ScopeKind.PRIVATE, priv_features)
         grp_contract, _, _ = build_static_contract(ScopeKind.GROUP, grp_features)
         self.assertNotIn(EXPRESSION_STYLE_INSTRUCTION, priv_contract)
+        self.assertNotIn(SLIM_EXPRESSION_STYLE_RULE, priv_contract)
         self.assertNotIn(EXPRESSION_STYLE_INSTRUCTION, priv_rules)
-        self.assertIn(EXPRESSION_STYLE_INSTRUCTION, grp_contract)
+        self.assertIn(SLIM_EXPRESSION_STYLE_RULE, grp_contract)
 
 
 class SingleCalendarAndCompactPayloadTests(unittest.IsolatedAsyncioTestCase):

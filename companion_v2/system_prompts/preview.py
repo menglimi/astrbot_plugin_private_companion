@@ -230,6 +230,11 @@ def build_preview():
                 trigger_condition="每次普通聊天（宿主会话前缀）",
             ),
             _setting("reply_style", trigger_condition="每次普通私聊与群聊"),
+            _setting(
+                "first_person_thinking_monologue",
+                "回复设置启用了思考过程第一人称内心独白引导",
+                trigger_condition="回复设置开启「思考过程第一人称内心独白引导」时（默认开启，Zone A 静态层）",
+            ),
             _setting("reply_policy", trigger_condition="每次普通私聊与群聊"),
             _fixed("私聊时序协议", PRIVATE_REPLY_INSTRUCTION, trigger_condition="每次普通聊天（固定协议）"),
             _setting("background", trigger_condition="存在任意陪伴背景材料时"),
