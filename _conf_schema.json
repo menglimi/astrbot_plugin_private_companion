@@ -594,6 +594,23 @@
         "type": "int",
         "default": 0
       },
+      "thinking_empty_reply_continuation_enabled": {
+        "description": "推理模型纯思考空回复原地自愈",
+        "hint": "默认开启。当 Gemini Thinking、DeepSeek-R1、Claude Thinking 等推理模型偶尔只输出思考过程、却把可见正文和工具调用全部留空时，自动保留既有思考上下文与 KV 缓存前缀，在原地补做严格最多 1 次轻量续写把正文接出来；若已发过气泡、已调过工具或命中安全拒答则绝不误触，续写后仍空时干净交回原有兜底，不死循环、不重复发半截话。",
+        "search_aliases": [
+          "推理模型纯思考空回复原地自愈",
+          "纯思考空回复",
+          "思考空回复自愈",
+          "原地续写",
+          "空正文自愈",
+          "Gemini Thinking",
+          "DeepSeek-R1",
+          "Claude Thinking",
+          "thinking_empty_reply_continuation_enabled"
+        ],
+        "type": "bool",
+        "default": true
+      },
       "background_streaming_policy": {
         "description": "后台任务流式传输策略",
         "hint": "控制后台结构化任务是否使用流式传输（主对话不受影响）。inherit（默认，推荐）：跟随当前 Provider 与主配置流式传输策略，保持原生流式与前缀缓存命中；on：后台任务显式启用流式保活，适用于长生成易被代理 524 断开的兼容中转站；off：后台结构化 JSON 任务显式切换非流式请求（仅按需手动开启）。",
@@ -1521,6 +1538,46 @@
         "type": "bool",
         "default": true,
         "invisible": true
+      }
+    }
+  },
+  "media": {
+    "description": "多模态｜图片视觉预算与分层清晰度",
+    "hint": "控制多轮历史图片的清晰度分层衰减与图文互斥，兼顾近期看图细节与长聊天视觉 Token 预算。",
+    "type": "object",
+    "items": {
+      "layered_image_decay_enabled": {
+        "description": "多图分层清晰度衰减与图文互斥",
+        "hint": "默认开启。多轮聊天中最近 3 张活跃图片保持高清细节，第 4～6 张较早历史图自动缩成 128px 轻量缩略图，超过 6 张配额的更早图片自动退回纯文字描述；凡作为真实图片传给模型的消息会自动去掉正文里重复的 [图片：...] 文字占位，滑出配额后立刻无损恢复文字描述，且只对保留下来的图片做解码和压缩，省约一半视觉 Token 又不丢上下文。",
+        "type": "bool",
+        "default": true,
+        "search_aliases": [
+          "多图分层衰减",
+          "多图清晰度衰减",
+          "视觉预算",
+          "图文互斥",
+          "延迟懒编码",
+          "缩略图衰减",
+          "640px",
+          "128px",
+          "layered_image_decay_enabled"
+        ]
+      },
+      "layered_image_active_max_edge": {
+        "description": "近期活跃图片高清最长边（像素）",
+        "hint": "范围 256–1024，默认 640 像素（兼顾清晰度与视觉 Token 成本）；高配或精细看图场景可调高至 1024 像素。仅在开启「多图分层清晰度衰减与图文互斥」时生效。",
+        "type": "int",
+        "default": 640,
+        "min": 256,
+        "max": 1024,
+        "search_aliases": [
+          "活跃图片分辨率",
+          "高清图片最长边",
+          "看图清晰度",
+          "1024px",
+          "640px",
+          "layered_image_active_max_edge"
+        ]
       }
     }
   },

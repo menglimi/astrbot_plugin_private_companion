@@ -162,6 +162,10 @@ class WireProjectionStats:
     tool_result_chars_saved: int = 0
     history_compacted: int = 0
     history_summary_active: bool = False
+    layered_images_decayed: int = 0
+    layered_images_evicted: int = 0
+    layered_captions_stripped: int = 0
+    layered_captions_restored: int = 0
 
     @property
     def changed(self) -> bool:
@@ -176,6 +180,10 @@ class WireProjectionStats:
             or self.tool_results_condensed
             or self.history_compacted
             or self.history_summary_active
+            or self.layered_images_decayed
+            or self.layered_images_evicted
+            or self.layered_captions_stripped
+            or self.layered_captions_restored
         )
 
 
@@ -1414,6 +1422,7 @@ def project_wire_messages(
     where: str = "wire_projection",
     config: Any = None,
     compaction_runtime: WireCompactionRuntime | None = None,
+    layered_image_budget: Any = None,
 ) -> tuple[Any, WireProjectionStats]:
     """Return a provider-safe copy of *messages* without mutating the input list or items."""
     if not isinstance(messages, list) or not messages:
@@ -1577,6 +1586,41 @@ def project_wire_messages(
             history_compacted = 0
             history_summary_active = False
 
+    layered_images_decayed = 0
+    layered_images_evicted = 0
+    layered_captions_stripped = 0
+    layered_captions_restored = 0
+    try:
+        from .core_reply_media import apply_layered_image_budget, parse_layered_image_budget_policy
+
+        layered_policy = (
+            parse_layered_image_budget_policy(layered_image_budget, strict=False)
+            if layered_image_budget is not None
+            else parse_layered_image_budget_policy(config, strict=False)
+        )
+        working, img_stats = apply_layered_image_budget(working, policy=layered_policy)
+        if img_stats.changed:
+            layered_images_decayed = img_stats.thumbnail_images
+            layered_images_evicted = img_stats.evicted_images
+            layered_captions_stripped = img_stats.captions_stripped
+            layered_captions_restored = img_stats.captions_restored
+            logger.info(
+                "[CompanionV2] 出站投影已应用多图分层视觉预算 mode=wire_projection where=%s "
+                "hd=%s thumb=%s evicted=%s stripped=%s restored=%s event_ref=%s",
+                where,
+                img_stats.hd_images,
+                img_stats.thumbnail_images,
+                img_stats.evicted_images,
+                img_stats.captions_stripped,
+                img_stats.captions_restored,
+                _event_ref(event),
+            )
+    except Exception:
+        logger.warning(
+            "[CompanionV2] 出站投影多图分层视觉预算失败，保留原样继续 where=%s event_ref=%s",
+            where, _event_ref(event), exc_info=True,
+        )
+
     stats = WireProjectionStats(
         reasoning_trimmed=reasoning_trimmed,
         pc_instr_normalized=pc_instr_normalized,
@@ -1590,6 +1634,10 @@ def project_wire_messages(
         tool_result_chars_saved=tool_result_chars_saved,
         history_compacted=history_compacted,
         history_summary_active=history_summary_active,
+        layered_images_decayed=layered_images_decayed,
+        layered_images_evicted=layered_images_evicted,
+        layered_captions_stripped=layered_captions_stripped,
+        layered_captions_restored=layered_captions_restored,
     )
     return working, stats
 
@@ -1683,6 +1731,8 @@ def install_core_reply_wire_projection(
     trim_signed_historical_reasoning: bool = False,
     config: Any = None,
     compaction_runtime: WireCompactionRuntime | None = None,
+    layered_image_budget: Any = None,
+    thinking_recovery: Any = None,
 ) -> bool:
     """Install a read-only outbound wire projection wrapper on the active runner.
 
@@ -1724,14 +1774,25 @@ def install_core_reply_wire_projection(
                 where="runner._recorded_responses",
                 config=config,
                 compaction_runtime=compaction_runtime,
+                layered_image_budget=layered_image_budget,
             )
             # A fallback attempt deliberately omits the primary request's model override.
             projected = _project_model_perception(
                 projected, event, runner, provider=kwargs.get("provider"), model=payload.get("model"),
             )
             _record_projection_stats(event, stats)
+            from .core_reply_thinking_recovery import recover_thinking_only_responses
             async with aclosing(
-                recorded(payload, contexts=projected, streaming=streaming, **kwargs)
+                recover_thinking_only_responses(
+                    recorded,
+                    payload,
+                    contexts=projected,
+                    streaming=streaming,
+                    event=event,
+                    req=getattr(runner, "req", None),
+                    policy=thinking_recovery,
+                    **kwargs,
+                )
             ) as responses:
                 async for response in responses:
                     yield response
@@ -1770,6 +1831,7 @@ def install_core_reply_wire_projection(
                 where="runner._sanitize_contexts_for_provider",
                 config=config,
                 compaction_runtime=compaction_runtime,
+                layered_image_budget=layered_image_budget,
             )
             request_model = getattr(getattr(runner, "req", None), "model", None)
             projected = _project_model_perception(

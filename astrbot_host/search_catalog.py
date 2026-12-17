@@ -218,6 +218,11 @@ PLUGIN_CONFIG_ALIASES: dict[str, tuple[str, ...]] = {
         "思考模型输出上限", "后台思考输出上限", "输出上限覆盖", "思考截断", "空回复",
         "thinking_output_cap", "background_thinking_max_output_tokens", "max_output_tokens",
     ),
+    "model.thinking_empty_reply_continuation_enabled": (
+        "推理模型纯思考空回复原地自愈", "纯思考空回复", "思考空回复", "纯思考自愈", "原地续写",
+        "reasoning_content", "DeepSeek-R1", "Gemini Thinking", "Claude Thinking",
+        "thinking_empty_reply_continuation_enabled",
+    ),
     "model.background_streaming_policy": (
         "后台流式", "后台任务流式", "关闭流式", "后台非流式", "后台流式传输", "后台任务流式传输策略",
         "streaming_policy", "background_streaming_policy", "流式保活", "非流式",
@@ -370,6 +375,15 @@ PLUGIN_CONFIG_META: dict[str, ConfigSearchMeta] = {
             selector='[data-global-default-field="background_streaming_policy"], [data-streaming-policy-card]',
         ),
     ),
+    "model.thinking_empty_reply_continuation_enabled": ConfigSearchMeta(
+        canonical_key="model.thinking_empty_reply_continuation_enabled",
+        ui_surface="host_config_only",
+        route=RouteSpec(
+            tab="models", models_tab="fn", models_sub="cfg", root="#modelWorkspace",
+            selector="#modelWorkspace",
+        ),
+        host_hint_override="推理模型纯思考空回复原地自愈为插件全局回复容错设置，请在 AstrBot 后台「插件配置 → 模型」中修改。",
+    ),
     "runtime.group_talk_value": ConfigSearchMeta(
         canonical_key="runtime.group_talk_value",
         ui_surface="cottage_control",
@@ -433,6 +447,16 @@ def resolve_plugin_config_meta(path: str) -> ConfigSearchMeta | None:
                 selector="#reactionConfigWorkspace",
             ),
             host_hint_override="「群聊回复后表情补片」相关参数请在 AstrBot 后台「插件配置 → 运行」中修改；下方可调整表情包向量匹配参数。",
+        )
+    if path.startswith("media.layered_image_"):
+        return ConfigSearchMeta(
+            canonical_key=path,
+            ui_surface="host_config_only",
+            route=RouteSpec(
+                tab="understanding", understanding_tab="image",
+                root="#contextImageWorkspace", selector="#contextImageWorkspace",
+            ),
+            host_hint_override="多图分层清晰度衰减与图文互斥为插件全局多模态预算设置，请在 AstrBot 后台「插件配置 → 多模态｜图片视觉预算与分层清晰度」中修改。",
         )
     if path.startswith(("runtime.tool_result_compaction_", "runtime.kv_history_compaction_")):
         return ConfigSearchMeta(

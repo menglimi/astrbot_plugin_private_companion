@@ -4741,6 +4741,8 @@ class PrivateCompanionV2StagingPlugin(Star):
         if lifecycle is not None:
             lifecycle.mark_tool_started(event)
         observe_core_tool_started(event, tool)
+        from .astrbot_host.core_reply_thinking_recovery import mark_thinking_recovery_tool_invoked
+        mark_thinking_recovery_tool_invoked(event)
         from .astrbot_host.core_reply_external_images import observe_external_tool_begin
         observe_external_tool_begin(event, tool, tool_args)
 
@@ -4882,6 +4884,8 @@ class PrivateCompanionV2StagingPlugin(Star):
     async def repair_companion_core_runner_history(self, event: AstrMessageEvent, run_context):
         if _is_host_wakeup_event(event):
             return
+        from .astrbot_host.core_reply_media import parse_layered_image_budget_policy
+        from .astrbot_host.core_reply_thinking_recovery import parse_thinking_recovery_policy
         from .astrbot_host.core_reply_wire_projection import install_core_reply_wire_projection
         from .astrbot_host.settings import parse_runtime_compaction_settings
         raw_config = getattr(self, "config", None)
@@ -4892,6 +4896,11 @@ class PrivateCompanionV2StagingPlugin(Star):
         )
         compaction = parse_runtime_compaction_settings(raw_config, strict=False)
         trim_signed = isinstance(raw_config, dict) and raw_config.get("trim_signed_historical_reasoning") is True
+        layered_image_budget = parse_layered_image_budget_policy(raw_config, strict=False)
+        thinking_recovery = parse_thinking_recovery_policy(raw_config, strict=False)
+        core_state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+        if isinstance(core_state, dict):
+            core_state["_thinking_recovery_policy"] = thinking_recovery
         if install_core_reply_wire_projection(
             event,
             run_context,
@@ -4899,6 +4908,8 @@ class PrivateCompanionV2StagingPlugin(Star):
             trim_signed_historical_reasoning=trim_signed,
             config=compaction,
             compaction_runtime=self._wire_compaction_runtime() if compaction.any_enabled else None,
+            layered_image_budget=layered_image_budget,
+            thinking_recovery=thinking_recovery,
         ):
             return
         from .astrbot_host.core_reply_history_guard import repair_run_context_history
