@@ -336,6 +336,9 @@ class ReferenceManagementOpenAlbumFolderTests(unittest.TestCase):
 
         generated_images = FakeGeneratedImages(pages)
         runtime = SimpleNamespace(data_root=data_root, installation_id="inst-1", read_one=lambda *_: None)
+        from unittest.mock import MagicMock
+        runtime.read_all = MagicMock(return_value=())
+        runtime.transaction = MagicMock()
         application = SimpleNamespace(
             runtime=runtime,
             messages=SimpleNamespace(generated_images=generated_images),

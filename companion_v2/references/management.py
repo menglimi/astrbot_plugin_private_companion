@@ -62,7 +62,7 @@ from companion_v2.references.wardrobe import (
     seed_starter_wardrobe,
 )
 from companion_v2.storage.generated_album import (
-    ALBUM_HIDDEN_KEY_PREFIX, ALBUM_RETENTION_KEY_PREFIX, album_filename, cleanup_generated_album_copies,
+    ALBUM_HIDDEN_KEY_PREFIX, album_filename, cleanup_generated_album_copies,
     copy_retention_policy, expired_copy_ids, hidden_album_ids, prepare_album_folder,
     read_copy_retention, sync_generated_album_folder,
 )
@@ -538,6 +538,7 @@ class ReferenceMaterialManagement:
         }
         return {
             "settings": {"references": reference_options, "wardrobe": wardrobe_options},
+            "album_capabilities": {"retention": True, "scheduled_retention": True, "purge": True, "orphans": True},
             "scene_presets": parse_scene_presets(image_settings(self.runtime, context)["scene_presets_json"]),
             "references": reference_views,
             "wardrobe": [_wardrobe_item_view(item) for item in items],
@@ -799,16 +800,88 @@ class ReferenceMaterialManagement:
             raise TaskError("generated_album_purge_preview_stale", "the selected album images changed since preview")
         return result
 
+    def album_storage_audit(self, operator, context, *, at, native=None):
+        """Read-only 3-store disk usage, duplicate-copy, and orphan audit diagnostics."""
+        from companion_v2.storage.album_retention import (
+            audit_three_image_stores,
+            read_album_retention_policy,
+        )
+
+        owner = self._admit(operator, context, at)
+        audit = audit_three_image_stores(self.runtime, owner=owner, role_id=context.role_binding.role.subject_id,
+                                         native=native, today=self._local_date(self.application, context, at))
+        from companion_v2.storage.album_gc import pending_purges
+        audit["pending_purges"] = pending_purges(
+            self.runtime, owner=owner, role_id=context.role_binding.role.subject_id,
+            scope_key=self._purge_scope(operator, context),
+        )
+        audit["retention_policy"] = read_album_retention_policy(self.runtime, owner).to_dict()
+        return audit
+
+    def album_retention_settings(self, operator, context, *, at, updates=None, apply_now=False, confirmation_token=None):
+        """Read, update, preview, or apply the opt-in album retention policy."""
+        from companion_v2.storage.album_retention import (
+            AlbumRetentionPolicy,
+            evaluate_album_retention,
+            read_album_retention_policy,
+            save_album_retention_policy,
+        )
+
+        owner = self._admit(operator, context, at)
+        if type(apply_now) is not bool or (apply_now and (
+                updates is not None or type(confirmation_token) is not str or not _HEX64_RE.fullmatch(confirmation_token))):
+            raise TaskError("album_retention_preview_stale", "save and preview before confirming retention")
+        if updates is not None:
+            try:
+                current = read_album_retention_policy(self.runtime, owner).to_dict()
+                merged = {**current, **updates} if type(updates) is dict else updates
+                from .album_schedule import set_schedule
+                with self.runtime.transaction() as db:
+                    self._admit(operator, context, at)
+                    policy = save_album_retention_policy(self.runtime, owner, AlbumRetentionPolicy.parse(merged))
+                    set_schedule(db, owner, context=context, operator=operator, at=at, policy=policy,
+                                 scope_key=self._purge_scope(operator, context))
+            except ValueError as error:
+                raise TaskError("album_retention_policy_invalid", str(error)) from error
+        else:
+            policy = read_album_retention_policy(self.runtime, owner)
+        role_id = getattr(getattr(getattr(context, "role_binding", None), "role", None), "subject_id", None)
+        try:
+            evaluation = evaluate_album_retention(
+                self.runtime, owner=owner, role_id=role_id, policy=policy, now=at, apply=apply_now,
+                confirmation_token=confirmation_token, today_iso=self._local_date(self.application, context, at),
+                scope_key=self._purge_scope(operator, context),
+                authorize=lambda: self._admit(operator, context, self.application.now()),
+            )
+        except (OSError, ValueError, KeyError, sqlite3.Error) as error:
+            raise TaskError("album_retention_preview_stale", "verify the current retention preview") from error
+        return {"policy": policy.to_dict(), "evaluation": evaluation}
+
+    def album_orphan_cleanup(self, operator, context, *, at, confirmation_token=None, native=None):
+        """Two-step confirmed orphan sweep across all 3 image stores."""
+        from companion_v2.storage.album_retention import sweep_image_store_orphans
+
+        owner = self._admit(operator, context, at)
+        if confirmation_token is not None and (
+            type(confirmation_token) is not str or not _HEX64_RE.fullmatch(confirmation_token)
+        ):
+            raise TaskError("album_orphan_preview_stale", "preview orphan files before cleaning them")
+        scope_key = digest([context.key, operator.principal, operator.binding_id, operator.binding_revision, "orphans"])
+        result = sweep_image_store_orphans(
+            self.runtime, scope_key=scope_key, confirmation_token=confirmation_token, native=native,
+            owner=owner, role_id=context.role_binding.role.subject_id, today=self._local_date(self.application, context, at),
+            authorize=lambda: self._admit(operator, context, self.application.now()),
+        )
+        if result is None:
+            raise TaskError("album_orphan_preview_stale", "orphan files changed since they were previewed")
+        return result
+
     def album_retention(self, operator, context, *, at, changes=None):
         owner = self._admit(operator, context, at)
         if changes is None:
             return read_copy_retention(self.runtime, owner)
         policy = copy_retention_policy(**changes)
-        with self.runtime.transaction() as connection:
-            connection.execute(
-                "INSERT INTO runtime_metadata(key,value) VALUES(?,?) "
-                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                (ALBUM_RETENTION_KEY_PREFIX + owner, json.dumps(policy)))
+        self.album_retention_settings(operator, context, at=at, updates=policy)
         return policy
 
     def cleanup_retention_copies(self, operator, context, *, at, confirmation_token=None):
@@ -899,7 +972,9 @@ class ReferenceMaterialManagement:
                         expired = expired_copy_ids(entries, policy, at=at)
                         entries = (entry for entry in self._iter_album_items(context, at, owner=owner)
                                    if entry.image_id not in expired)
-                result = sync_generated_album_folder(root, entries, role_id=effective_role_id, owner=owner)
+                result = sync_generated_album_folder(
+                    root, entries, role_id=effective_role_id, owner=owner, runtime=self.runtime,
+                )
             else:
                 folder = prepare_album_folder(root, effective_role_id, owner=owner)
                 result = {"path": str(folder), "synced_count": 0, "total_count": None}

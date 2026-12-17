@@ -1376,6 +1376,11 @@ class CompanionApplication:
         from companion_v2.storage.tuning_config import active_telemetry_ttl_days
 
         now_at = self.now()
+        from companion_v2.references.album_schedule import advance_album_schedules
+        try:
+            advance_album_schedules(self, now_at)
+        except Exception as error:
+            logger.warning("[CompanionV2] 定期检查相册副本失败 error_type=%s", type(error).__name__)
         ttl_days = active_telemetry_ttl_days(default=DEFAULT_TELEMETRY_TTL_DAYS)
         task_retention_days = max(DEFAULT_RETENTION_DAYS, int(ttl_days))
         archive_stats = archive_cold_telemetry(self.runtime, ttl_days=ttl_days, now=now_at)
