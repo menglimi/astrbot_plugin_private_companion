@@ -2853,7 +2853,13 @@ class MultiHostSession:
                     self.bridge.context, voice_policy, event.unified_msg_origin, channel)
                 if configured_voice_policy is None:
                     configured_voice_direction = ""
-                elif voice_policy == configured_voice_policy:
+                elif (
+                    voice_policy == configured_voice_policy
+                    and not any(
+                        getattr(voice_policy, attr, "")
+                        for attr in ("_provider_override", "_model_override", "_voice_override")
+                    )
+                ):
                     configured_voice_direction = voice_direction
                 else:
                     configured_voice_direction = await provider_direction(

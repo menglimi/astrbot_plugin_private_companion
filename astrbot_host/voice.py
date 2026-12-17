@@ -456,6 +456,15 @@ _TRANSIENT_TRANSPORT_NAMES = frozenset({
     "ConnectionAbortedError",
     "BrokenPipeError",
 })
+_PRE_SUBMIT_ERRORS = frozenset({
+    "ConnectTimeout", "ConnectError", "ClientConnectorError", "ConnectionTimeoutError",
+    "ConnectionRefusedError", "PoolTimeout",
+})
+_FAILOVER_HTTP_STATUSES = frozenset({401, 402, 403, 404, 408, 429, 500, 502, 503, 504})
+_FAILOVER_TRANSPORT_ERRORS = frozenset({
+    "ReadTimeout", "WriteTimeout", "RemoteProtocolError", "ReadError",
+    "StreamReadIdleTimeoutError", "ServerDisconnectedError", "ClientPayloadError",
+})
 DEFAULT_CHUNK_RETRY_BACKOFF_SECONDS = 0.5
 
 
@@ -485,6 +494,54 @@ def _sanitize_tts_error_detail(error: BaseException, *, max_len: int = 160) -> s
     if len(redacted) > max_len:
         return redacted[: max_len - 3] + "..."
     return redacted
+
+
+def _http_status_code(error: BaseException) -> int | None:
+    """Extract an integer HTTP status code from typed SDK/HTTP errors when present."""
+    raw = getattr(error, "status_code", None)
+    if raw is None:
+        raw = getattr(error, "status", None)
+    if raw is None:
+        response = getattr(error, "response", None)
+        if response is not None:
+            raw = getattr(response, "status_code", None)
+            if raw is None:
+                raw = getattr(response, "status", None)
+    try:
+        return int(raw) if raw is not None and not isinstance(raw, bool) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _can_retry_connection(error):
+    """A timeout while reading, a broken stream or HTTP error is not a safe same-provider retry."""
+    submitted = getattr(error, "submitted", None)
+    if (submitted is True or getattr(error, "may_be_billed", False)
+            or getattr(error, "retry_count", 0) or getattr(error, "response", None) is not None):
+        return False
+    if _http_status_code(error) is not None:
+        return False
+    return (type(error).__name__ in _PRE_SUBMIT_ERRORS
+            or (submitted is False and isinstance(error, (TimeoutError, ConnectionError))))
+
+
+def _can_failover_provider(error: BaseException, *, http_status: int | None = None) -> bool:
+    """Whether a failed provider may cleanly fail over to the NEXT different backup provider.
+
+    Decoupled from same-provider retry: explicit non-2xx upstream HTTP rejections
+    (e.g. 401/402/403/404/408/429/5xx) and transport/timeout failures should move to
+    a different configured backup provider rather than starving the entire failover
+    chain, while local/business errors (e.g. ValueError, JSONDecodeError, disk I/O)
+    must not blindly fail over.
+    """
+    if _can_retry_connection(error):
+        return True
+    status = _http_status_code(error) if http_status is None else http_status
+    if status in _FAILOVER_HTTP_STATUSES:
+        return True
+    if getattr(error, "may_be_billed", False):
+        return False
+    return isinstance(error, (TimeoutError, ConnectionError)) or type(error).__name__ in _FAILOVER_TRANSPORT_ERRORS
 
 
 def _is_transient_tts_error(error: BaseException) -> bool:
@@ -1245,7 +1302,9 @@ class NativeVoiceReply:
                      asmr_config=None, chunk_index=None, chunk_count=1,
                      explicit_voice_override=False,
                      stream_read_idle_timeout_seconds=None,
-                     retry_backoff_seconds=DEFAULT_CHUNK_RETRY_BACKOFF_SECONDS):
+                     retry_backoff_seconds=DEFAULT_CHUNK_RETRY_BACKOFF_SECONDS,
+                     authorize_retry=None,
+                     failure_report=None):
         scope = task_context.scope
         kind = "GroupMessage" if scope.kind is ScopeKind.GROUP else "FriendMessage"
         umo = singing_umo if singing and singing_umo else f"{scope.platform}:{kind}:{scope.session_id}"
@@ -1311,6 +1370,8 @@ class NativeVoiceReply:
             # 朗读侧不剥。可见正文侧才按引擎清洗，见 core_reply_segmentation 的
             # Breeze 后处理（那里是本轮可见正文最终外发的唯一收敛点）。
             audio = None
+            attempts = 0
+            deadline = perf_counter() + max(0.1, float(timeout_seconds))
             switched_from_failure = bool(missing_ids)
             for attempt_index, (cand_id, raw_provider) in enumerate(candidates, start=1):
                 provider = raw_provider
@@ -1360,11 +1421,20 @@ class NativeVoiceReply:
                     render_text = SINGING_PROVIDER_CUE + render_text
                 elif not render_text.strip():
                     continue
-                max_same_provider_attempts = 2 if (int(chunk_count or 1) > 1 and not singing) else 1
+                max_same_provider_attempts = 1 if singing or len(candidates) > 1 else 2
+                max_total_attempts = max(2, len(candidates))
                 chunk_label = "-" if chunk_index is None else f"{int(chunk_index) + 1}/{max(1, int(chunk_count or 1))}"
                 audio = None
                 for same_attempt in range(1, max_same_provider_attempts + 1):
+                    if attempts >= max_total_attempts:
+                        return None
+                    if attempts and callable(authorize_retry):
+                        await authorize_retry()
                     started = perf_counter()
+                    remaining = deadline - started
+                    if remaining <= 0:
+                        return None
+                    attempts += 1
                     try:
                         with _OverrideCloneGuard(provider, raw_provider):
                             effective_read_idle = (
@@ -1381,7 +1451,7 @@ class NativeVoiceReply:
                                         model=model,
                                         read_idle_timeout=effective_read_idle,
                                     ),
-                                    timeout=timeout_seconds,
+                                    timeout=remaining,
                                 )
                             else:
                                 fish_model = fish_provider_model(provider) if not singing else ""
@@ -1396,13 +1466,13 @@ class NativeVoiceReply:
                                             provider,
                                             spoken,
                                             read_idle_timeout=effective_read_idle,
-                                            total_timeout=timeout_seconds,
+                                            total_timeout=remaining,
                                         ),
-                                        timeout=timeout_seconds,
+                                        timeout=remaining,
                                     )
                                 else:
                                     audio = await self._synthesize(
-                                        provider, spoken, timeout_seconds, extra_params=attempt_extra_params
+                                        provider, spoken, remaining, extra_params=attempt_extra_params
                                     )
                         break
                     except VoiceAudioTooLargeError as error:
@@ -1414,44 +1484,34 @@ class NativeVoiceReply:
                             f"{error.duration_seconds:.1f}s" if error.duration_seconds is not None else "unknown",
                         )
                         raise
-                    except S3ProHTTPError as error:
-                        elapsed_ms = int((perf_counter() - started) * 1000)
-                        if same_attempt < max_same_provider_attempts and _is_transient_tts_error(error):
-                            backoff = max(0.0, float(retry_backoff_seconds))
-                            logger.info(
-                                "[CompanionV2] Fish Audio S3 Pro 瞬态失败，同通道重试 provider_id=%s "
-                                "chunk_index=%s retry=1/1 backoff_s=%.2f HTTP=%s elapsed_ms=%d",
-                                cand_id or "default", chunk_label, backoff, error.status_code, elapsed_ms,
-                            )
-                            if backoff > 0:
-                                await asyncio.sleep(backoff)
-                            continue
-                        detail = "（检查 Fish Audio API 余额）" if error.status_code == 402 else ""
-                        logger.warning(
-                            "[CompanionV2] Fish Audio S3 Pro 合成失败 provider_id=%s HTTP %s%s "
-                            "elapsed_ms=%d chars=%d chunk_index=%s voice_override=%s model_override=%s asmr=%s detail=%s",
-                            cand_id or "default", error.status_code, detail, elapsed_ms,
-                            len(render_text), chunk_label,
-                            attempt_voice_override or "-", model_override or "-", asmr_active,
-                            _sanitize_tts_error_detail(error),
-                        )
-                        switched_from_failure = True
-                        break
                     except Exception as error:
                         elapsed_ms = int((perf_counter() - started) * 1000)
-                        if same_attempt < max_same_provider_attempts and _is_transient_tts_error(error):
-                            backoff = max(0.0, float(retry_backoff_seconds))
-                            logger.info(
-                                "[CompanionV2] 语音分块合成瞬态失败，同通道重试 provider_id=%s "
-                                "chunk_index=%s retry=1/1 backoff_s=%.2f error_type=%s elapsed_ms=%d",
-                                cand_id or "default", chunk_label, backoff, type(error).__name__, elapsed_ms,
+                        http_status = _http_status_code(error)
+                        safe_retry = not singing and (
+                            _can_retry_connection(error)
+                            or (int(chunk_count or 1) > 1 and _is_transient_tts_error(error))
+                        )
+                        has_next_candidate = attempt_index < len(candidates)
+                        backoff = max(0.0, float(retry_backoff_seconds))
+                        within_budget = attempts < max_total_attempts and perf_counter() + backoff < deadline
+                        can_retry_same = safe_retry and same_attempt < max_same_provider_attempts and within_budget
+                        can_failover = (
+                            not singing
+                            and has_next_candidate
+                            and within_budget
+                            and _can_failover_provider(error, http_status=http_status)
+                        )
+                        if isinstance(failure_report, dict):
+                            failure_report.update(
+                                error_type=type(error).__name__,
+                                attempts=attempts,
+                                stage="connect" if safe_retry else "synthesis",
+                                **({"http_status": http_status} if http_status is not None else {}),
                             )
-                            if backoff > 0:
-                                await asyncio.sleep(backoff)
-                            continue
                         logger.warning(
                             "[CompanionV2] 语音合成失败 provider_id=%s error_type=%s elapsed_ms=%d "
-                            "chars=%d chunk_index=%s voice_override=%s model_override=%s asmr=%s detail=%s",
+                            "chars=%d chunk_index=%s voice_override=%s model_override=%s asmr=%s "
+                            "http_status=%s retry=%s failover=%s detail=%s",
                             cand_id or "default",
                             type(error).__name__,
                             elapsed_ms,
@@ -1460,10 +1520,21 @@ class NativeVoiceReply:
                             attempt_voice_override or "-",
                             model_override or "-",
                             asmr_active,
+                            http_status,
+                            can_retry_same,
+                            can_failover,
                             _sanitize_tts_error_detail(error),
                         )
-                        switched_from_failure = True
-                        break
+                        if can_retry_same:
+                            if backoff > 0:
+                                await asyncio.sleep(backoff)
+                            continue
+                        if can_failover:
+                            switched_from_failure = True
+                            if backoff > 0:
+                                await asyncio.sleep(backoff)
+                            break
+                        return None
                 if audio is not None:
                     if switched_from_failure or attempt_index > 1:
                         elapsed_ms = int((perf_counter() - started) * 1000)

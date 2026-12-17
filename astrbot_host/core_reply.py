@@ -1889,7 +1889,27 @@ def prepare_core_reply_event(
                 notify_delivery("started", part=wire)
                 observe_core_behavior_delivery(event, part, "started")
                 try:
-                    send_result = await state["_original_send"](wire)
+                    if current_has_record:
+                        from .core_reply_voice import send_voice_part_with_highway_retry
+
+                        def _can_retry_deferred_voice() -> bool:
+                            return not (
+                                state.get("silent_suppressed")
+                                or state.get("recall_aborted")
+                                or state.get("send_unknown")
+                                or is_core_reply_turn_discarded(event)
+                                or private_reply_interrupted(state, has_media=True)
+                                or (callable(state.get("invalidated")) and state["invalidated"]())
+                            )
+
+                        send_result = await send_voice_part_with_highway_retry(
+                            lambda: state["_original_send"](wire),
+                            can_retry=_can_retry_deferred_voice,
+                            before_retry=lambda: assert_core_reply_connection(event),
+                            event_ref=str(state.get("prepared", {}).get("event_ref") or "unknown"),
+                        )
+                    else:
+                        send_result = await state["_original_send"](wire)
                 except BaseException as error:
                     if is_definite_platform_rejection(error):
                         if is_voice and not delivered_any:
@@ -2693,14 +2713,41 @@ def prepare_core_reply_event(
                 observe_generated_image_send(image_delivery, part, "started")
                 observe_core_behavior_delivery(event, part, "started")
                 try:
-                    send_result, captured_mid = await _send_with_onebot_mid_capture(
-                        event,
-                        wire,
-                        state["_original_send"],
-                        *args,
-                        capture_onebot_mid=not current_has_record,
-                        **kwargs,
-                    )
+                    if current_has_record:
+                        from .core_reply_voice import send_voice_part_with_highway_retry
+
+                        def _can_retry_inline_voice() -> bool:
+                            return not (
+                                state.get("silent_suppressed")
+                                or state.get("recall_aborted")
+                                or state.get("soft_barge_in_aborted")
+                                or state.get("send_unknown")
+                                or is_core_reply_turn_discarded(event)
+                                or private_reply_interrupted(state, has_media=True)
+                            )
+
+                        send_result, captured_mid = await send_voice_part_with_highway_retry(
+                            lambda: _send_with_onebot_mid_capture(
+                                event,
+                                wire,
+                                state["_original_send"],
+                                *args,
+                                capture_onebot_mid=False,
+                                **kwargs,
+                            ),
+                            can_retry=_can_retry_inline_voice,
+                            before_retry=lambda: assert_core_reply_connection(event),
+                            event_ref=str(state.get("prepared", {}).get("event_ref") or "unknown"),
+                        )
+                    else:
+                        send_result, captured_mid = await _send_with_onebot_mid_capture(
+                            event,
+                            wire,
+                            state["_original_send"],
+                            *args,
+                            capture_onebot_mid=True,
+                            **kwargs,
+                        )
                 except BaseException as error:
                     if is_definite_platform_rejection(error):
                         release_pending_voice_claim(event)

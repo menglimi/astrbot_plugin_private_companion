@@ -2175,6 +2175,7 @@ class PrivateCompanionV2StagingPlugin(Star):
             from .astrbot_host.core_reply_outbound import (
                 GROUP_INBOUND_MONOTONIC_EXTRA,
                 GROUP_INBOUND_SEQ_EXTRA,
+                _observe_inbound_group_stickers,
                 group_scroll_distance_tracker,
             )
             scroll_key = str(getattr(event, "unified_msg_origin", "") or "").strip()
@@ -2184,6 +2185,10 @@ class PrivateCompanionV2StagingPlugin(Star):
                 if callable(setter):
                     setter(GROUP_INBOUND_SEQ_EXTRA, seq)
                     setter(GROUP_INBOUND_MONOTONIC_EXTRA, time.monotonic())
+                try:
+                    _observe_inbound_group_stickers(event, None, scroll_key)
+                except Exception:
+                    pass
         except Exception:
             pass
         # AstrBot has already resolved command filters before invoking adapter
@@ -3623,7 +3628,12 @@ class PrivateCompanionV2StagingPlugin(Star):
                         prepared["group_tool_discovery_enabled"] = True
                     if runtime_cfg.get("post_reply_sticker_enabled") is True:
                         sticker_cfg = {"post_reply_sticker_enabled": True}
-                        for key in ("post_reply_sticker_min_score", "post_reply_sticker_probability"):
+                        for key in (
+                            "post_reply_sticker_min_score",
+                            "post_reply_sticker_probability",
+                            "post_reply_sticker_placement_mode",
+                            "post_reply_sticker_context_borrow_enabled",
+                        ):
                             if key in runtime_cfg:
                                 sticker_cfg[key] = runtime_cfg[key]
                         prepared["post_reply_sticker_settings"] = sticker_cfg

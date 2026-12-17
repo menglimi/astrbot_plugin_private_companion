@@ -148,6 +148,47 @@ def _together_provider_available(provider_id, *, capability, context=None, servi
     if resolver is None and not callable(tts_lister):
         return None
 
+    if capability == "get_audio":
+        from companion_v2.conversation.voice_reply import parse_tts_provider_chain
+
+        candidates = parse_tts_provider_chain(provider_id)
+        if not candidates:
+            return False
+        has_anonymous = False
+        lister_succeeded = False
+        if callable(tts_lister):
+            try:
+                tts_items = [
+                    provider
+                    for provider in list(tts_lister() or ())
+                    if callable(getattr(provider, "get_audio", None))
+                ]
+                lister_succeeded = True
+                live_ids = set()
+                for provider in tts_items:
+                    pid = _together_provider_id(provider)
+                    if pid:
+                        live_ids.add(pid)
+                    else:
+                        has_anonymous = True
+                if any(pid in live_ids for pid in candidates):
+                    return True
+            except Exception as exc:
+                logger.debug("[CompanionV2] 校验一起房间 TTS Provider 失败: id=%s error=%s",
+                             provider_id[:160], exc)
+            if len(candidates) > 1 or (lister_succeeded and not has_anonymous):
+                return False
+        if resolver is not None and len(candidates) == 1 and (not lister_succeeded or has_anonymous):
+            try:
+                provider = resolver(candidates[0])
+            except Exception as exc:
+                logger.debug("[CompanionV2] 校验一起房间 Provider 失败: id=%s error=%s",
+                             candidates[0][:160], exc)
+                provider = None
+            if provider is not None and callable(getattr(provider, capability, None)):
+                return True
+        return False
+
     if resolver is not None:
         try:
             provider = resolver(provider_id)
@@ -157,16 +198,6 @@ def _together_provider_available(provider_id, *, capability, context=None, servi
             provider = None
         if provider is not None and callable(getattr(provider, capability, None)):
             return True
-
-    if callable(tts_lister):
-        try:
-            for provider in list(tts_lister() or ()):
-                if (_together_provider_id(provider) == provider_id
-                        and callable(getattr(provider, "get_audio", None))):
-                    return True
-        except Exception as exc:
-            logger.debug("[CompanionV2] 校验一起房间 TTS Provider 失败: id=%s error=%s",
-                         provider_id[:160], exc)
     return False
 
 

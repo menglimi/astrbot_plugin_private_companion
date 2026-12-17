@@ -369,6 +369,93 @@ class CoreReplyPerceptionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(perception_payload(request)["environment"]["tts_route"]["model"], "legacy-speech")
         native.get_using_tts_provider.assert_called_once_with(umo=event.unified_msg_origin)
 
+    async def test_tts_failover_chain_resolves_first_loaded_provider_without_comma_id_lookup(self):
+        from astrbot_host.core_reply_perception import _selected_tts_provider, _tts_route
+
+        def _make_tts(pid, model="drama-3", ptype="fishaudio_tts_api"):
+            return NS(
+                id=pid,
+                provider_config={"id": pid, "name": pid, "type": ptype, "model": model},
+                get_model=lambda m=model: m,
+            )
+
+        primary = _make_tts("tts_primary", model="drama-3")
+        backup_a = _make_tts("tts_backup_a", model="s2.1-pro")
+        backup_b = _make_tts("tts_backup_b", model="drama-3")
+        policy = VoiceReplyPolicy(
+            generation_mode="model_tag",
+            language="ja",
+            ja_provider_id="tts_primary",
+            ja_fallback_provider_ids="tts_backup_a,tts_backup_b",
+        )
+        self.assertEqual(policy.provider_for_language("private"), "tts_primary,tts_backup_a,tts_backup_b")
+
+        def _forbid_comma_lookup(pid):
+            if "," in str(pid):
+                raise AssertionError(f"comma-joined chain passed to get_provider_by_id: {pid!r}")
+            return None
+
+        # Case 1: primary loaded -> selects 1st candidate, _tts_route available, never calls get_provider_by_id
+        getter = Mock(side_effect=_forbid_comma_lookup)
+        native = NS(
+            get_provider_by_id=getter,
+            get_all_tts_providers=lambda: [backup_b, backup_a, primary],
+            get_using_tts_provider_async=AsyncMock(),
+            get_config=lambda **_: {"provider_tts_settings": {"enable": False}},
+        )
+        event = Event()
+        provider, selected, reason = await _selected_tts_provider(
+            native, event, policy=policy, host_enabled=False, channel="private",
+        )
+        self.assertIs(provider, primary)
+        self.assertEqual(selected, "tts_primary")
+        self.assertEqual(reason, "")
+        route = await _tts_route(
+            native,
+            event,
+            {"voice_reply_policy": policy, "configured_voice_reply_policy": policy, "channel": "private"},
+        )
+        self.assertEqual(route["status"], "available")
+        self.assertEqual(route["provider_id"], "tts_primary")
+        self.assertTrue(route["drama_3_directions"])
+        getter.assert_not_called()
+
+        # Case 2: primary absent -> selects 2nd candidate in chain order, still available & 0 comma lookups
+        getter_fallback = Mock(side_effect=_forbid_comma_lookup)
+        native_fallback = NS(
+            get_provider_by_id=getter_fallback,
+            get_all_tts_providers=lambda: [backup_b, backup_a],
+            get_using_tts_provider_async=AsyncMock(),
+            get_config=lambda **_: {"provider_tts_settings": {"enable": False}},
+        )
+        route_fallback = await _tts_route(
+            native_fallback,
+            event,
+            {"voice_reply_policy": policy, "configured_voice_reply_policy": policy, "channel": "private"},
+        )
+        self.assertEqual(route_fallback["status"], "available")
+        self.assertEqual(route_fallback["provider_id"], "tts_backup_a")
+        self.assertEqual(route_fallback["model"], "s2.1-pro")
+        self.assertFalse(route_fallback["drama_3_directions"])
+        getter_fallback.assert_not_called()
+
+        # Case 3: none in chain loaded -> unavailable (provider_not_loaded), still 0 comma lookups
+        getter_missing = Mock(side_effect=_forbid_comma_lookup)
+        native_missing = NS(
+            get_provider_by_id=getter_missing,
+            get_all_tts_providers=lambda: [_make_tts("OtherTTS")],
+            get_using_tts_provider_async=AsyncMock(),
+            get_config=lambda **_: {"provider_tts_settings": {"enable": False}},
+        )
+        route_missing = await _tts_route(
+            native_missing,
+            event,
+            {"voice_reply_policy": policy, "configured_voice_reply_policy": policy, "channel": "private"},
+        )
+        self.assertEqual(route_missing["status"], "unavailable")
+        self.assertEqual(route_missing["reason"], "provider_not_loaded")
+        getter_missing.assert_not_called()
+
     async def test_disabled_fields_keep_the_stable_policy_without_dynamic_context(self):
         event = Event()
         event.extra[CORE_REPLY_CONTEXT_EXTRA] = {"prepared": {

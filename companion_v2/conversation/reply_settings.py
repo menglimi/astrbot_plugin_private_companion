@@ -496,7 +496,10 @@ def validate(values):
         raise ConfigurationError("reply_configuration_invalid", "provide the declared reply settings")
     segmentation_defaults = asdict(SegmentationPolicy())
     expected = set(segmentation_defaults) | {"streaming", "part_gap_ms"}
-    legacy_required = expected - {"split_words", "match_width_variants", "rule_regex", "streaming_mode"}
+    legacy_required = expected - {
+        "split_words", "match_width_variants", "rule_regex", "streaming_mode",
+        "strip_trailing_bubble_comma",
+    }
     voice = set(voice_settings())
     optional_voice_fields = {
         "voice_conversion_scope",

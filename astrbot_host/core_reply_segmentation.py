@@ -2,7 +2,9 @@
 
 import ast
 import asyncio
+from collections import OrderedDict
 from collections.abc import Mapping
+from contextlib import asynccontextmanager
 import copy
 from dataclasses import fields, is_dataclass, replace
 import inspect
@@ -1082,6 +1084,75 @@ def _group_under_concurrent_pressure(event):
         return False
 
 
+class _GroupPartTimeline:
+    """Per-group cross-turn send serialization timeline."""
+
+    def __init__(self) -> None:
+        self.lock = asyncio.Lock()
+
+    async def wait_gap(self, gap: float) -> None:
+        if gap > 0:
+            await asyncio.sleep(gap)
+
+
+_GROUP_PART_TIMELINES: OrderedDict[tuple[int, str], _GroupPartTimeline] = OrderedDict()
+_MAX_GROUP_PART_TIMELINES = 256
+
+
+def _group_part_timeline(event) -> _GroupPartTimeline | None:
+    umo = str(getattr(event, "unified_msg_origin", "") or "").strip()
+    if not umo:
+        return None
+    try:
+        loop_id = id(asyncio.get_running_loop())
+    except RuntimeError:
+        loop_id = 0
+    key = (loop_id, umo)
+    timeline = _GROUP_PART_TIMELINES.get(key)
+    if timeline is not None:
+        _GROUP_PART_TIMELINES.move_to_end(key)
+        return timeline
+    timeline = _GroupPartTimeline()
+    _GROUP_PART_TIMELINES[key] = timeline
+    while len(_GROUP_PART_TIMELINES) > _MAX_GROUP_PART_TIMELINES:
+        _GROUP_PART_TIMELINES.popitem(last=False)
+    return timeline
+
+
+@asynccontextmanager
+async def _part_pacing(event, core, state, part):
+    text = sent_core_text(part)
+    if not state["sent"]:
+        yield
+        return
+    gap = (
+        0.0
+        if _group_under_concurrent_pressure(event)
+        else part_gap_seconds(state["settings"], text, (core["prepared"].get("event_id"), state["sent"]))
+    )
+    if core["prepared"].get("channel") == "group":
+        receipt = core.get("_voice_text_receipt")
+        timeline = getattr(receipt, "timeline", None) if receipt is not None else None
+        if timeline is None:
+            timeline = _group_part_timeline(event)
+        if timeline is not None and text.strip():
+            async with timeline.lock:
+                if gap:
+                    await timeline.wait_gap(gap)
+                yield
+            return
+    if gap:
+        signal = core.get("_private_input_signal")
+        if signal is None:
+            await asyncio.sleep(gap)
+        else:
+            try:
+                await asyncio.wait_for(signal.wait(), timeout=gap)
+            except TimeoutError:
+                pass
+    yield
+
+
 async def _send_part(event, state, part, args=(), kwargs=None):
     from .core_reply import private_reply_interrupted
 
@@ -1091,30 +1162,19 @@ async def _send_part(event, state, part, args=(), kwargs=None):
             state["stopped"] = True
         return None
     try:
-        if state["sent"] and not _group_under_concurrent_pressure(event):
-            gap = part_gap_seconds(state["settings"], sent_core_text(part),
-                                   (core["prepared"].get("event_id"), state["sent"]))
-            if gap:
-                signal = core.get("_private_input_signal")
-                if signal is None:
-                    await asyncio.sleep(gap)
-                else:
-                    try:
-                        await asyncio.wait_for(signal.wait(), timeout=gap)
-                    except TimeoutError:
-                        pass
         from .core_reply import _message_has_media
-        if private_reply_interrupted(core, has_media=_message_has_media(part)):
-            state["stopped"] = True
-            return None
-        attempts = core["send_attempts"]
-        sent_before = state["sent"]
-        core["_memory_segment_handled_by_seg"] = True
-        try:
-            with managed_core_delivery(event):
-                result = await state["send"](part, *args, **(kwargs or {}))
-        finally:
-            core.pop("_memory_segment_handled_by_seg", None)
+        async with _part_pacing(event, core, state, part):
+            if private_reply_interrupted(core, has_media=_message_has_media(part)):
+                state["stopped"] = True
+                return None
+            attempts = core["send_attempts"]
+            sent_before = state["sent"]
+            core["_memory_segment_handled_by_seg"] = True
+            try:
+                with managed_core_delivery(event):
+                    result = await state["send"](part, *args, **(kwargs or {}))
+            finally:
+                core.pop("_memory_segment_handled_by_seg", None)
     except BaseException:
         # RespondStage catches send failures per component. A later component
         # must not continue after authorization denial or an unknown send.
@@ -2289,21 +2349,62 @@ async def send_managed_core_stream(event, generator):
                                 **({"repair_fn": only_repair_fn} if callable(only_repair_fn) else {}),
                             }
                         else:
-                            slot_specs = tuple(built_specs) if len(built_specs) >= 2 else ()
                             normalized_visible = re.sub(
                                 r"\s*" + re.escape(LLM_SEGMENT_MARKER) + r"\s*",
                                 "\n",
                                 protocol.visible_text or "",
                             ).strip()
-                            voice_spec = {
-                                "visible_text": normalized_visible,
-                                "spans": spans,
-                                "singing": bool(singsing and protocol.voice_singing),
-                                "renderer": renderer,
-                                "delivery": delivery,
-                                "slot_specs": slot_specs,
-                                **({"repair_fn": repair_fn} if callable(repair_fn) else {}),
-                            }
+                            if len(built_specs) >= 2:
+                                from .core_reply_outbound import reconcile_multitarget_voice_specs
+                                reconciled = reconcile_multitarget_voice_specs(
+                                    event,
+                                    built_specs,
+                                    fallback_visible_text=normalized_visible,
+                                    fallback_spans=spans,
+                                    fallback_singing=bool(singsing and protocol.voice_singing),
+                                )
+                                if isinstance(reconciled, Mapping) and reconciled.get("drop_voice"):
+                                    voice_spec = None
+                                elif isinstance(reconciled, Mapping):
+                                    rec_vis = str(reconciled.get("visible_text") or "")
+                                    rec_spans = tuple(reconciled.get("spans") or ())
+                                    rec_repair_fn = repair_fn
+                                    if callable(repair_fn) and not reconciled.get("slot_specs"):
+                                        if not rec_spans or _whole_spans_need_language_repair(rec_spans, voice_policy):
+                                            rec_repair_fn = lambda _v=rec_vis, _fn=repair_fn: _fn(_v)
+                                        else:
+                                            rec_repair_fn = None
+                                    voice_spec = {
+                                        "visible_text": rec_vis,
+                                        "spans": rec_spans,
+                                        "singing": bool(reconciled.get("singing", False)),
+                                        "renderer": renderer,
+                                        "delivery": delivery,
+                                        "slot_specs": tuple(reconciled.get("slot_specs") or ()),
+                                        **({"quote_msg_id": reconciled["quote_msg_id"]} if reconciled.get("quote_msg_id") else {}),
+                                        **({"slot_context": reconciled["slot_context"]} if isinstance(reconciled.get("slot_context"), Mapping) else {}),
+                                        **({"repair_fn": rec_repair_fn} if callable(rec_repair_fn) else {}),
+                                    }
+                                else:
+                                    voice_spec = {
+                                        "visible_text": normalized_visible,
+                                        "spans": spans,
+                                        "singing": bool(singsing and protocol.voice_singing),
+                                        "renderer": renderer,
+                                        "delivery": delivery,
+                                        "slot_specs": tuple(built_specs),
+                                        **({"repair_fn": repair_fn} if callable(repair_fn) else {}),
+                                    }
+                            else:
+                                voice_spec = {
+                                    "visible_text": normalized_visible,
+                                    "spans": spans,
+                                    "singing": bool(singsing and protocol.voice_singing),
+                                    "renderer": renderer,
+                                    "delivery": delivery,
+                                    "slot_specs": (),
+                                    **({"repair_fn": repair_fn} if callable(repair_fn) else {}),
+                                }
 
                 deliver_reaction = False
                 if sent_any_text:

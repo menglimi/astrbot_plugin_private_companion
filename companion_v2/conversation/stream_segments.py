@@ -158,6 +158,9 @@ class TextSegmentStream:
                 elif self.consumed == len(self.source):
                     self._after_marker = True
             if body.strip():
+                if getattr(self.policy, "strip_trailing_bubble_comma", True):
+                    from .segmentation import strip_trailing_bubble_commas
+                    body = strip_trailing_bubble_commas((body,), source=body, enabled=True)[0]
                 ready.append(body)
                 self.published += 1
         return tuple(ready)
@@ -184,6 +187,11 @@ class TextSegmentStream:
                     return replace(policy, threshold=1).parts(body)
                 para_parts = self._split_long_paragraphs("".join(parts), remaining_budget)
                 if len(para_parts) > 1:
+                    if getattr(policy, "strip_trailing_bubble_comma", True):
+                        from .segmentation import strip_trailing_bubble_commas
+                        return strip_trailing_bubble_commas(
+                            para_parts, source="".join(para_parts), enabled=True
+                        )
                     return para_parts
             policy = replace(policy, threshold=1)
         return policy.parts(body)

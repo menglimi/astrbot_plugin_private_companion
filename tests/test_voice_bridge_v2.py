@@ -9,7 +9,7 @@ from pathlib import Path
 import time
 from types import SimpleNamespace as NS
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from tests import test_astrbot_staging_host as _host_import  # noqa: F401
 from astrbot.core.message.components import Plain, Record, Reply
@@ -567,3 +567,306 @@ class Pillar4SelfSentTextMessageIdCaptureTests(unittest.IsolatedAsyncioTestCase)
             umo, since_monotonic=t0, expected_text="不过参考图模式又被拒了。"
         )
         self.assertEqual(matched, "echo-bot-555")
+
+
+class VoiceFailoverDecouplingTests(unittest.IsolatedAsyncioTestCase):
+    """Verify FishAudioHTTPError carries status_code and cross-provider failover is decoupled from same-provider retry."""
+
+    async def test_synthesize_fishaudio_stream_raises_typed_fish_audio_http_error_on_402(self):
+        from astrbot_host.fish_audio import FishAudioHTTPError
+
+        class _Http402Response:
+            status_code = 402
+            headers = {"content-type": "application/json"}
+
+        class _FakeStreamCtx:
+            async def __aenter__(self):
+                return _Http402Response()
+
+            async def __aexit__(self, *_a):
+                return False
+
+        class _FakeClient:
+            def __init__(self, **_kw):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_a):
+                return False
+
+            def stream(self, *_a, **_kw):
+                return _FakeStreamCtx()
+
+        class _FakeProvider:
+            api_base = "https://api.example.test/v1"
+            headers = {"Authorization": "Bearer test"}
+            timeout = 180
+            proxy = ""
+
+            async def _generate_request(self, text):
+                return {"text": text}
+
+        with (
+            patch("httpx.AsyncClient", _FakeClient),
+            patch("ormsgpack.packb", return_value=b"packed"),
+        ):
+            with self.assertRaises(FishAudioHTTPError) as ctx:
+                await synthesize_fishaudio_stream(
+                    _FakeProvider(),
+                    "テスト音声",
+                    max_bytes=1_000_000,
+                    read_idle_timeout=5.0,
+                    total_timeout=30.0,
+                )
+        self.assertIsInstance(ctx.exception, RuntimeError)
+        self.assertEqual(ctx.exception.status_code, 402)
+        self.assertIn("402", str(ctx.exception))
+
+    async def test_primary_connect_timeout_then_backup1_402_fails_over_cleanly_to_backup2(self):
+        import httpx
+        from astrbot_host import voice as voice_mod
+        from astrbot_host.fish_audio import FishAudioHTTPError
+        from astrbot_host.voice import NativeVoiceReply
+        from companion_v2.foundation.refs import ScopeKind, ScopeRef
+
+        scope = ScopeRef("inst", "aiocqhttp", ScopeKind.PRIVATE, "u-402", "b1", "a1", "c1", "s1")
+        task = NS(scope=scope)
+        calls: list[str] = []
+
+        def _make_provider(pid: str):
+            return NS(
+                meta=lambda: NS(id=pid),
+                provider_config={"id": pid, "type": "fishaudio_tts_api", "model": "drama-3"},
+                provider_settings={"timeout": 180},
+            )
+
+        p1, p2, p3 = _make_provider("tts_primary"), _make_provider("tts_backup_a"), _make_provider("tts_backup_b")
+        ctx = NS(get_all_tts_providers=lambda: [p1, p2, p3])
+        voice_reply = NativeVoiceReply(ctx)
+
+        async def _fake_synth(provider, _text, _timeout, extra_params=None):
+            _ = extra_params
+            pid = provider.meta().id
+            calls.append(pid)
+            if pid == "tts_primary":
+                raise httpx.ConnectTimeout("connect timed out")
+            if pid == "tts_backup_a":
+                raise FishAudioHTTPError(402)
+            return b"ID3fake-mp3-audio-from-backup2"
+
+        with patch.object(NativeVoiceReply, "_synthesize", new_callable=AsyncMock, side_effect=_fake_synth), \
+             self.assertLogs(voice_mod.logger.name, level="WARNING") as logs:
+            result = await voice_reply.render(
+                task,
+                "おはよう",
+                provider_id="tts_primary,tts_backup_a,tts_backup_b",
+                retry_backoff_seconds=0.0,
+            )
+        self.assertIsNotNone(result)
+        self.assertEqual(result["type"], "record")
+        # Each provider called at most once: 402 on backup #1 NEVER retried same-provider, cleanly failed over to backup #2
+        self.assertEqual(calls, ["tts_primary", "tts_backup_a", "tts_backup_b"])
+        joined = "\n".join(logs.output)
+        self.assertIn("provider_id=tts_backup_a", joined)
+        self.assertIn("http_status=402", joined)
+        self.assertIn("retry=False", joined)
+        self.assertIn("failover=True", joined)
+
+    async def test_backup1_http_429_and_503_fail_over_cleanly_to_backup2(self):
+        import httpx
+        from astrbot_host.fish_audio import FishAudioHTTPError, S3ProHTTPError
+        from astrbot_host.voice import NativeVoiceReply
+        from companion_v2.foundation.refs import ScopeKind, ScopeRef
+
+        scope = ScopeRef("inst", "aiocqhttp", ScopeKind.PRIVATE, "u-429", "b1", "a1", "c1", "s1")
+        task = NS(scope=scope)
+
+        def _make_provider(pid: str):
+            return NS(
+                meta=lambda: NS(id=pid),
+                provider_config={"id": pid, "type": "openai_tts"},
+                provider_settings={"timeout": 60},
+            )
+
+        p1, p2 = _make_provider("tts_b1"), _make_provider("tts_b2")
+        ctx = NS(get_all_tts_providers=lambda: [p1, p2])
+        voice_reply = NativeVoiceReply(ctx)
+
+        req = httpx.Request("POST", "https://tts.example.test/v1/tts")
+        http_429 = httpx.HTTPStatusError("rate limited", request=req, response=httpx.Response(429, request=req))
+        for label, exc in (
+            ("httpx_429", http_429),
+            ("fish_503", FishAudioHTTPError(503)),
+            ("s3_503", S3ProHTTPError(503)),
+        ):
+            with self.subTest(label=label):
+                seen: list[str] = []
+
+                async def _synth(provider, _text, _timeout, extra_params=None, _exc=exc, _seen=seen):
+                    _ = extra_params
+                    pid = provider.meta().id
+                    _seen.append(pid)
+                    if pid == "tts_b1":
+                        raise _exc
+                    return b"ID3ok-audio"
+
+                with patch.object(NativeVoiceReply, "_synthesize", new_callable=AsyncMock, side_effect=_synth):
+                    res = await voice_reply.render(
+                        task,
+                        "测试备选转移",
+                        provider_id="tts_b1,tts_b2",
+                        retry_backoff_seconds=0.0,
+                    )
+                self.assertIsNotNone(res)
+                self.assertEqual(seen, ["tts_b1", "tts_b2"])
+
+    async def test_single_provider_402_never_retries_and_business_error_does_not_failover(self):
+        from astrbot_host.fish_audio import FishAudioHTTPError
+        from astrbot_host.voice import NativeVoiceReply
+        from companion_v2.foundation.refs import ScopeKind, ScopeRef
+
+        scope = ScopeRef("inst", "aiocqhttp", ScopeKind.PRIVATE, "u-single", "b1", "a1", "c1", "s1")
+        task = NS(scope=scope)
+
+        def _make_provider(pid: str):
+            return NS(
+                meta=lambda: NS(id=pid),
+                provider_config={"id": pid, "type": "fishaudio_tts_api", "model": "drama-3"},
+                provider_settings={"timeout": 60},
+            )
+
+        # 1. Single provider returning 402 -> 1 attempt only, graceful None (no retry loop)
+        p_only = _make_provider("only_tts")
+        ctx_single = NS(get_all_tts_providers=lambda: [p_only], get_using_tts_provider=lambda _u=None: p_only)
+        single_calls: list[str] = []
+
+        async def _single_402(provider, _text, _timeout, extra_params=None):
+            _ = extra_params
+            single_calls.append(provider.meta().id)
+            raise FishAudioHTTPError(402)
+
+        report: dict = {}
+        with patch.object(NativeVoiceReply, "_synthesize", new_callable=AsyncMock, side_effect=_single_402):
+            res = await NativeVoiceReply(ctx_single).render(
+                task,
+                "单源欠费测试",
+                provider_id="only_tts",
+                retry_backoff_seconds=0.0,
+                failure_report=report,
+            )
+        self.assertIsNone(res)
+        self.assertEqual(single_calls, ["only_tts"])
+        self.assertEqual(report.get("attempts"), 1)
+        self.assertEqual(report.get("http_status"), 402)
+
+        # 2. Multi-provider business error (ValueError / HTTP 400) -> does NOT blindly fail over
+        p1, p2 = _make_provider("p1"), _make_provider("p2")
+        ctx_multi = NS(get_all_tts_providers=lambda: [p1, p2])
+        for err in (ValueError("invalid text"), FishAudioHTTPError(400)):
+            biz_calls: list[str] = []
+
+            async def _biz_fail(provider, _text, _timeout, extra_params=None, _err=err, _calls=biz_calls):
+                _ = extra_params
+                _calls.append(provider.meta().id)
+                raise _err
+
+            with patch.object(NativeVoiceReply, "_synthesize", new_callable=AsyncMock, side_effect=_biz_fail):
+                res2 = await NativeVoiceReply(ctx_multi).render(
+                    task,
+                    "业务级错误不切源",
+                    provider_id="p1,p2",
+                    retry_backoff_seconds=0.0,
+                )
+            self.assertIsNone(res2)
+            self.assertEqual(biz_calls, ["p1"])
+
+    def test_voice_reply_policy_eq_hash_and_post_init_validation(self):
+        from companion_v2.conversation.voice_reply import VoiceReplyPolicy, with_voice_override
+
+        base = VoiceReplyPolicy(trigger_mode="always", probability=1.0, cooldown_seconds=0)
+        same = VoiceReplyPolicy(trigger_mode="always", probability=1.0, cooldown_seconds=0)
+        overridden = with_voice_override(base, provider_id="breeze_tts", model="breeze-v1", voice="v1")
+        overridden_same = with_voice_override(base, provider_id="breeze_tts", model="breeze-v1", voice="v1")
+
+        self.assertEqual(base, same)
+        self.assertEqual(hash(base), hash(same))
+        self.assertNotEqual(base, overridden)
+        self.assertEqual(overridden, overridden_same)
+        self.assertEqual(hash(overridden), hash(overridden_same))
+        self.assertEqual(len({base, overridden, overridden_same}), 2)
+
+        with self.assertRaises(ValueError):
+            VoiceReplyPolicy(probability=2.5)
+        with self.assertRaises(ValueError):
+            VoiceReplyPolicy(cooldown_seconds=-1)
+
+    async def test_tts_failover_zero_warn_and_reaches_third_node(self):
+        from unittest.mock import MagicMock
+        from astrbot_host.live_provider_catalog import resolve_live_tts_provider
+        from astrbot_host.model_api import _find_tts_provider
+        from astrbot_host.native_extensions import _together_provider_available
+        from astrbot_host.native_extensions.together.speech_methods import TogetherSpeechMethods
+        from astrbot_host.voice import NativeVoiceReply
+        from companion_v2.conversation.voice_reply import VoiceReplyPolicy
+        from companion_v2.foundation.refs import ScopeKind, ScopeRef
+
+        p_live = NS(meta=lambda: NS(id="tts_backup_a"), get_audio=AsyncMock(return_value="/tmp/a.mp3"))
+        get_by_id = MagicMock(side_effect=AssertionError("must not call get_provider_by_id for offline named TTS ID"))
+        ctx = NS(get_all_tts_providers=lambda: [p_live], get_provider_by_id=get_by_id)
+
+        self.assertEqual(resolve_live_tts_provider(ctx, "tts_offline_single"), (None, ""))
+        self.assertIs(_find_tts_provider(ctx, "tts_offline_single,tts_backup_a"), p_live)
+        self.assertIsNone(_find_tts_provider(ctx, "tts_offline_single"))
+        self.assertFalse(_together_provider_available("tts_offline_single", capability="get_audio", context=ctx))
+        self.assertTrue(_together_provider_available("tts_offline_single,tts_backup_a", capability="get_audio", context=ctx))
+
+        class _DummyTogether(TogetherSpeechMethods):
+            def __init__(self, context):
+                self.context = context
+                self.tts_provider_id = ""
+                self.call_tts_language = "zh"
+                self.browser_language = "zh-CN"
+
+            def _get_provider_by_id(self, pid):
+                raise AssertionError(f"must not fall back to text lookup for {pid}")
+
+        together = _DummyTogether(ctx)
+        policy = VoiceReplyPolicy(zh_provider_id="tts_offline_primary,tts_backup_a", language="zh")
+        self.assertIs(together._room_tts_provider(None, spoken_text="你好", policy=policy), p_live)
+        get_by_id.assert_not_called()
+
+        attempts_seen = []
+
+        def _make_provider(pid):
+            return NS(
+                meta=lambda: NS(id=pid),
+                provider_config={"id": pid, "type": "openai_tts"},
+                provider_settings={"timeout": 60},
+            )
+
+        p1, p2, p3 = _make_provider("tts_primary"), _make_provider("tts_backup_a"), _make_provider("tts_backup_b")
+        ctx3 = NS(get_all_tts_providers=lambda: [p1, p2, p3])
+        scope = ScopeRef("inst", "aiocqhttp", ScopeKind.PRIVATE, "u-3rd", "b1", "a1", "c1", "s1")
+        task = NS(scope=scope)
+
+        async def _synth(provider, _text, _timeout, extra_params=None):
+            _ = extra_params
+            pid = provider.meta().id
+            attempts_seen.append(pid)
+            if pid in {"tts_primary", "tts_backup_a"}:
+                err = ConnectionError(f"connect failed on {pid}")
+                err.submitted = False
+                raise err
+            return b"ID3ok-third-node"
+
+        with patch.object(NativeVoiceReply, "_synthesize", new_callable=AsyncMock, side_effect=_synth):
+            res = await NativeVoiceReply(ctx3).render(
+                task,
+                "三节点容灾测试",
+                provider_id="tts_primary,tts_backup_a,tts_backup_b",
+                retry_backoff_seconds=0.0,
+            )
+        self.assertIsNotNone(res)
+        self.assertEqual(attempts_seen, ["tts_primary", "tts_backup_a", "tts_backup_b"])

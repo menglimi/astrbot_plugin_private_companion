@@ -120,6 +120,7 @@ window.CompanionReplyPage = (() => {
       t2i_segmentation_mode: "分段回复文本转图模式",
       image_position: "图片位置", prompt: "模型分段提示词", split_words: "分段标记词",
       match_width_variants: "兼容全角与半角标点", rule_regex: "分段正则表达式",
+      strip_trailing_bubble_comma: "气泡断句自动去尾逗号",
       prompt_style_mode: "提示词风格",
       reply_length_preference: "回复篇幅倾向",
       strip_action_brackets_enabled: "清理括号动作描写",
@@ -309,6 +310,7 @@ window.CompanionReplyPage = (() => {
       split_words: "输入标点或其他分隔词，回车添加；换行和空格可从常用分段词直接添加。默认不按英文句点 . 和全角右括号 ）分段；e.g. / U.S. / example.com 这类点号连写也会保持完整。",
       match_width_variants: "词列表模式下，把常见全角、半角标点视为同一分段标记。",
       rule_regex: "分段方式选择“正则表达式”时使用；支持服务端正则语法，最多 512 字。",
+      strip_trailing_bubble_comma: "默认开启。拆成多条 QQ 气泡时自动剥离口语气泡末尾孤零零的逗号、顿号或分号（保留问号、感叹号、波浪号与省略号），自动保护代码块、网址、数字列表与未闭合引号，并内置字符零篡改校验，更像真人打字。",
       style_prompt: "补充此对象的日常表达偏好；留空时不增加额外风格要求。",
       prompt_style_mode: "自由不追加通用风格提示；引导给出简短方向；约束使用详细风格提示。当前人格、你填写的表达偏好、任务格式和事实权限边界不受此项削弱。默认自由。",
       reply_length_preference: "给日常回复提供简短、适中或展开的篇幅指引。选「自定义」时可在表达风格提示词里补充要求。",
@@ -497,7 +499,8 @@ window.CompanionReplyPage = (() => {
     sections: [
       {id: "segment", title: "分段回复", help: "",
        fields: ["enabled", "streaming", "streaming_mode", "max_segments", "llm_controlled", "rule_mode", "split_words",
-                "match_width_variants", "rule_regex", "threshold", "min_segment_chars", "prompt",
+                "match_width_variants", "rule_regex", "strip_trailing_bubble_comma",
+                "threshold", "min_segment_chars", "prompt",
                 "part_gap_mode", "part_gap_ms", "part_gap_min_ms", "part_gap_max_ms", "part_gap_log_base",
                 "t2i_segmentation_mode"]},
       {id: "style", title: "说话方式与表达形式", help: "",
@@ -717,6 +720,7 @@ window.CompanionReplyPage = (() => {
     searchAliases: {
       reply_length_preference: ["回复长短", "说话太长", "简短回复", "小作文", "篇幅控制"],
       max_segments: ["气泡条数", "拆成几条", "分条上限", "最多消息数"],
+      strip_trailing_bubble_comma: ["去尾逗号", "气泡逗号", "断句逗号", "尾逗号", "strip_trailing_bubble_comma"],
       strip_action_brackets_enabled: ["去括号", "去掉星号动作", "清理动作旁白"],
       attention_drift_level: ["注意力漂移", "话题联想", "灵动接话", "接梗吐槽", "跳跃漫游", "scattered", "attention_drift"],
       attention_anchor_policy: ["话题锚定", "回扣策略", "注意力锚定", "紧扣原题", "自然回扣", "自由展开", "attention_anchor_policy"],

@@ -2896,6 +2896,7 @@
     "segmentation.min_segment_chars": 5,
     "segmentation.max_segments": 5,
     "segmentation.prompt": "",
+    "segmentation.strip_trailing_bubble_comma": true,
     "voice_reply.enabled": false,
     "voice_reply.trigger_mode": "always",
     "voice_reply.generation_mode": "plain",

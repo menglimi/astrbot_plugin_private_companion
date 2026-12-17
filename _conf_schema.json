@@ -698,6 +698,19 @@
         "hint": "留空使用默认提示，最多 4000 字。{{split_marker}} 会替换成完整分段标记。",
         "type": "text",
         "default": ""
+      },
+      "strip_trailing_bubble_comma": {
+        "description": "气泡断句自动去尾逗号",
+        "hint": "默认开启。拆成多条 QQ 气泡时自动剥离口语气泡末尾孤零零的逗号、顿号或分号（保留问号、感叹号、波浪号与省略号），自动保护代码块、网址、数字列表与未闭合引号，并内置字符零篡改校验，更像真人打字。",
+        "type": "bool",
+        "default": true,
+        "search_aliases": [
+          "去尾逗号",
+          "气泡逗号",
+          "断句逗号",
+          "尾逗号",
+          "strip_trailing_bubble_comma"
+        ]
       }
     }
   },
@@ -1398,6 +1411,36 @@
         "default": 0.38,
         "min": 0.0,
         "max": 1.0
+      },
+      "post_reply_sticker_placement_mode": {
+        "description": "表情包位置自然编排",
+        "hint": "控制群聊顺手配表情的位置节奏。选 after_text（默认）时表情始终附在文字后面；选 natural_mixed 时，短句强情绪回复会自动穿插「先甩表情再吐槽」或低概率「直接单甩一张表情包」，涉及问句、数字、链接或严肃话题时绝不吞字。",
+        "type": "string",
+        "options": [
+          "after_text",
+          "natural_mixed"
+        ],
+        "default": "after_text",
+        "search_aliases": [
+          "表情位置",
+          "先发表情再说话",
+          "单发表情包",
+          "表情自然混排",
+          "文前表情"
+        ]
+      },
+      "post_reply_sticker_context_borrow_enabled": {
+        "description": "群聊顺手「偷图」接梗",
+        "hint": "默认关闭。开启后仅在内存中短暂记住本群最近 10 分钟内群友发过的最多 8 张表情包（绝不写入永久图库、过期自动清空），接梗或气氛热闹时偶尔低频顺手复用接话，自带防刷屏冷却且零额外模型调用。",
+        "type": "bool",
+        "default": false,
+        "search_aliases": [
+          "偷图",
+          "顺手偷图",
+          "偷群友表情",
+          "接梗表情",
+          "群友表情复用"
+        ]
       },
       "group_tool_discovery_enabled": {
         "description": "启用群聊 KV 缓存安全延迟工具检索",

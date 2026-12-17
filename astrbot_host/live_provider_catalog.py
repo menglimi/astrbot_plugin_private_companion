@@ -359,6 +359,72 @@ def get_live_provider(context: Any, provider_id: str, *, kind: str = "text") -> 
     return None
 
 
+def resolve_live_tts_provider(context: Any, candidate_ids: Iterable[str]) -> tuple[Any | None, str]:
+    """Resolve the first live TTS provider matching ``candidate_ids`` in order.
+
+    Indexes ``context.get_all_tts_providers()`` first so failover chains
+    (e.g. ``("tts_primary", "tts_backup_a", "tts_backup_b")``) never pass a
+    comma-joined string or missing candidate ID into ``context.get_provider_by_id()``
+    (which logs an unconditional Core ``[WARN]``).
+    """
+    if context is None:
+        return None, ""
+    items = (candidate_ids,) if isinstance(candidate_ids, str) else candidate_ids
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for raw in items:
+        if not isinstance(raw, str):
+            continue
+        for part in raw.split(","):
+            pid = part.strip()
+            if pid and pid not in seen:
+                seen.add(pid)
+                cleaned.append(pid)
+    if not cleaned:
+        return None, ""
+
+    catalog_fn = getattr(context, "get_all_tts_providers", None)
+    if not callable(catalog_fn):
+        return None, ""
+    try:
+        tts_providers = _normalize_provider_iterable(catalog_fn())
+    except Exception:
+        return None, ""
+    if not tts_providers:
+        return None, ""
+
+    by_id: dict[str, Any] = {}
+    has_anonymous = False
+    for item in tts_providers:
+        pid = provider_id_of(item)
+        if pid:
+            if pid not in by_id:
+                by_id[pid] = item
+        else:
+            has_anonymous = True
+    for pid in cleaned:
+        matched = by_id.get(pid)
+        if matched is not None:
+            return matched, pid
+
+    # Fallback ONLY for anonymous mock objects without ID metadata in the live
+    # TTS catalog; never call get_provider_by_id() for a named offline ID or
+    # comma-joined chain (which would trigger AstrBot Core WARN spam).
+    if has_anonymous:
+        getter = getattr(context, "get_provider_by_id", None)
+        if callable(getter):
+            for pid in cleaned:
+                if "," in pid:
+                    continue
+                try:
+                    provider = getter(pid)
+                except Exception:
+                    continue
+                if provider is not None and provider in tts_providers:
+                    return provider, pid
+    return None, ""
+
+
 def catalog_signature(context: Any, *, kind: str = "text") -> str:
     """Compute a lightweight deterministic signature of live providers."""
     rows: list[tuple[str, str, str, tuple[str, ...]]] = []
@@ -450,4 +516,5 @@ __all__ = [
     "live_provider_ids_if_available",
     "provider_id_of",
     "provider_supports_modality",
+    "resolve_live_tts_provider",
 ]

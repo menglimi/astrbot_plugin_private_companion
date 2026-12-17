@@ -19,7 +19,7 @@ const plain = value => JSON.parse(JSON.stringify(value));
 const DEFAULTS = {
   enabled: false, llm_controlled: false, rules_enabled: true, rule_mode: 'words',
   split_words: '["。","？","！","~","…","“","\\n"]', match_width_variants: true,
-  rule_regex: '.*?[。？！~…\\n]+|.+$',
+  rule_regex: '.*?[。？！~…\\n]+|.+$', strip_trailing_bubble_comma: true,
   threshold: 500, min_segment_chars: 5, max_segments: 5, prompt: '', streaming: false, streaming_mode: 'buffered',
   part_gap_mode: 'fixed', part_gap_ms: 0, part_gap_min_ms: 1500, part_gap_max_ms: 3500,
   part_gap_log_base: 1.8, t2i_segmentation_mode: 'per_segment', multimodal_gate_engine: 'auto_jev',
