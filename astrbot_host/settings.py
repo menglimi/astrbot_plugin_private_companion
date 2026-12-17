@@ -404,6 +404,16 @@ def repair_host_policy_sections(config: dict[str, Any]) -> dict[str, list[str]]:
 
 DEFAULT_GROUP_MAX_TOOL_STEPS = 0
 GROUP_MAX_TOOL_STEPS_MAX = 256
+DEFAULT_ASYNC_SUBAGENT_RESEARCH_ENABLED = True
+DEFAULT_ASYNC_SUBAGENT_MAX_CONCURRENT = 3
+ASYNC_SUBAGENT_MAX_CONCURRENT_MIN = 1
+ASYNC_SUBAGENT_MAX_CONCURRENT_MAX = 3
+DEFAULT_ASYNC_SUBAGENT_TIMEOUT_SECONDS = 180
+ASYNC_SUBAGENT_TIMEOUT_SECONDS_MIN = 15
+ASYNC_SUBAGENT_TIMEOUT_SECONDS_MAX = 600
+DEFAULT_ASYNC_SUBAGENT_MAX_STEPS = 8
+ASYNC_SUBAGENT_MAX_STEPS_MIN = 1
+ASYNC_SUBAGENT_MAX_STEPS_MAX = 20
 
 
 def read_group_max_tool_steps(config: object) -> int:
@@ -419,6 +429,63 @@ def read_group_max_tool_steps(config: object) -> int:
     if raw <= 0:
         return 0
     return min(raw, GROUP_MAX_TOOL_STEPS_MAX)
+
+
+def read_async_subagent_research_settings(config: object) -> tuple[bool, int]:
+    """Read validated ``(async_subagent_research_enabled, async_subagent_max_concurrent)``."""
+    enabled, max_concurrent, _timeout, _max_steps = read_async_subagent_research_full_settings(config)
+    return enabled, max_concurrent
+
+
+def read_async_subagent_research_full_settings(config: object) -> tuple[bool, int, int, int]:
+    """Read validated ``(enabled, max_concurrent, timeout_seconds, max_steps)``.
+
+    Explicit child timeout (``async_subagent_timeout_seconds``) is strictly
+    preserved and NEVER clipped by a shorter parent ``turn_timeout_seconds``.
+    """
+    enabled = DEFAULT_ASYNC_SUBAGENT_RESEARCH_ENABLED
+    max_concurrent = DEFAULT_ASYNC_SUBAGENT_MAX_CONCURRENT
+    timeout_seconds = DEFAULT_ASYNC_SUBAGENT_TIMEOUT_SECONDS
+    max_steps = DEFAULT_ASYNC_SUBAGENT_MAX_STEPS
+    if not isinstance(config, dict):
+        return enabled, max_concurrent, timeout_seconds, max_steps
+    sources = []
+    conv = config.get("conversation")
+    if isinstance(conv, dict) and isinstance(conv.get("runtime"), dict):
+        sources.append(conv["runtime"])
+    runtime = config.get("runtime")
+    if isinstance(runtime, dict):
+        sources.append(runtime)
+    for src in sources:
+        raw_enabled = src.get("async_subagent_research_enabled")
+        if type(raw_enabled) is bool:
+            enabled = raw_enabled
+            break
+    for src in sources:
+        raw_max = src.get("async_subagent_max_concurrent")
+        if type(raw_max) is int and not isinstance(raw_max, bool):
+            max_concurrent = max(
+                ASYNC_SUBAGENT_MAX_CONCURRENT_MIN,
+                min(ASYNC_SUBAGENT_MAX_CONCURRENT_MAX, raw_max),
+            )
+            break
+    for src in sources:
+        raw_timeout = src.get("async_subagent_timeout_seconds")
+        if type(raw_timeout) is int and not isinstance(raw_timeout, bool):
+            timeout_seconds = max(
+                ASYNC_SUBAGENT_TIMEOUT_SECONDS_MIN,
+                min(ASYNC_SUBAGENT_TIMEOUT_SECONDS_MAX, raw_timeout),
+            )
+            break
+    for src in sources:
+        raw_steps = src.get("async_subagent_max_steps")
+        if type(raw_steps) is int and not isinstance(raw_steps, bool):
+            max_steps = max(
+                ASYNC_SUBAGENT_MAX_STEPS_MIN,
+                min(ASYNC_SUBAGENT_MAX_STEPS_MAX, raw_steps),
+            )
+            break
+    return enabled, max_concurrent, timeout_seconds, max_steps
 
 
 @dataclass(frozen=True)
@@ -459,6 +526,10 @@ class HostSettings:
     forward_intake: ForwardIntakePolicy = ForwardIntakePolicy()
     group_max_tool_steps: int = DEFAULT_GROUP_MAX_TOOL_STEPS
     compaction: RuntimeCompactionSettings = RuntimeCompactionSettings()
+    async_subagent_research_enabled: bool = DEFAULT_ASYNC_SUBAGENT_RESEARCH_ENABLED
+    async_subagent_max_concurrent: int = DEFAULT_ASYNC_SUBAGENT_MAX_CONCURRENT
+    async_subagent_timeout_seconds: int = DEFAULT_ASYNC_SUBAGENT_TIMEOUT_SECONDS
+    async_subagent_max_steps: int = DEFAULT_ASYNC_SUBAGENT_MAX_STEPS
 
     @property
     def installation_id(self) -> str:
@@ -599,6 +670,24 @@ class HostSettings:
                 maximum=GROUP_MAX_TOOL_STEPS_MAX,
             ),
             compaction=parse_runtime_compaction_settings(config, strict=True),
+            async_subagent_research_enabled=_boolean(
+                runtime.get("async_subagent_research_enabled", DEFAULT_ASYNC_SUBAGENT_RESEARCH_ENABLED)
+            ),
+            async_subagent_max_concurrent=_integer(
+                runtime.get("async_subagent_max_concurrent", DEFAULT_ASYNC_SUBAGENT_MAX_CONCURRENT),
+                minimum=ASYNC_SUBAGENT_MAX_CONCURRENT_MIN,
+                maximum=ASYNC_SUBAGENT_MAX_CONCURRENT_MAX,
+            ),
+            async_subagent_timeout_seconds=_integer(
+                runtime.get("async_subagent_timeout_seconds", DEFAULT_ASYNC_SUBAGENT_TIMEOUT_SECONDS),
+                minimum=ASYNC_SUBAGENT_TIMEOUT_SECONDS_MIN,
+                maximum=ASYNC_SUBAGENT_TIMEOUT_SECONDS_MAX,
+            ),
+            async_subagent_max_steps=_integer(
+                runtime.get("async_subagent_max_steps", DEFAULT_ASYNC_SUBAGENT_MAX_STEPS),
+                minimum=ASYNC_SUBAGENT_MAX_STEPS_MIN,
+                maximum=ASYNC_SUBAGENT_MAX_STEPS_MAX,
+            ),
             limits=SupervisorLimits(
                 _integer(runtime.get("foreground_slots", 2), minimum=1, maximum=32),
                 resolved_background_slots,

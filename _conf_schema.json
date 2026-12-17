@@ -1570,6 +1570,73 @@
           "runtime.pre_first_token_steering_enabled"
         ]
       },
+      "async_subagent_research_enabled": {
+        "description": "重检索异步后台协查",
+        "hint": "默认开启。遇到需要连续多步翻阅知识库、交叉比对多个网页或长篇背景核实的耗时查证时，主角色先按自然口吻随口应一声并立刻释放群聊队列照常聊天，由只读后台协查子代理在干净独立上下文中异步完成查证后再精准回流原会话接话，彻底避免长检索堵死群聊数分钟。",
+        "type": "bool",
+        "default": true,
+        "search_aliases": [
+          "重检索异步后台协查",
+          "后台查资料",
+          "异步子代理",
+          "subagent",
+          "群聊卡顿",
+          "不堵队列",
+          "后台协查",
+          "async_subagent_research_enabled",
+          "conversation.runtime.async_subagent_research_enabled"
+        ]
+      },
+      "async_subagent_max_concurrent": {
+        "description": "后台协查每角色并发上限",
+        "hint": "范围 1–3，默认 3。单个角色同时允许运行的只读后台协查子代理数量上限；超过上限时优雅降级提示当前名额已满，避免过多并发长检索争抢模型与带宽资源。仅在开启「重检索异步后台协查」时生效。",
+        "type": "int",
+        "default": 3,
+        "min": 1,
+        "max": 3,
+        "search_aliases": [
+          "后台协查并发上限",
+          "异步子代理并发",
+          "subagent并发",
+          "重检索并发上限",
+          "async_subagent_max_concurrent",
+          "conversation.runtime.async_subagent_max_concurrent"
+        ]
+      },
+      "async_subagent_timeout_seconds": {
+        "description": "异步后台协查总超时（秒）",
+        "hint": "范围 15–600 秒，默认 180 秒。这是后台只读协查子代理在后台安心翻阅知识库、抓取比对网页的真实工作总时长预算——与主会话 <4 秒先自然应声并释放群队列完全独立，绝非 4 秒超时；外层任务信封会自动放宽至不低于本项设置，绝不会被较短的全局/母项超时静默截断。",
+        "type": "int",
+        "default": 180,
+        "min": 15,
+        "max": 600,
+        "search_aliases": [
+          "异步后台协查总超时",
+          "后台协查总超时",
+          "后台协查超时",
+          "异步子代理超时",
+          "subagent超时",
+          "async_subagent_timeout_seconds",
+          "conversation.runtime.async_subagent_timeout_seconds"
+        ]
+      },
+      "async_subagent_max_steps": {
+        "description": "异步后台协查最大步数",
+        "hint": "范围 1–20 步，默认 8 步。控制单次后台只读协查最多可执行的检索/推理步数上限；主模型未显式指定步数时默认按此上限执行，查到核心依据会提前收手不凑步数。",
+        "type": "int",
+        "default": 8,
+        "min": 1,
+        "max": 20,
+        "search_aliases": [
+          "异步后台协查最大步数",
+          "后台协查最大步数",
+          "后台协查步数",
+          "异步子代理步数",
+          "subagent步数",
+          "async_subagent_max_steps",
+          "conversation.runtime.async_subagent_max_steps"
+        ]
+      },
       "forward_max_nodes": {
         "description": "单次合并转发最多读取节点数",
         "hint": "范围 1–300，默认 32；兼容旧版节点上限。共享文本与媒体预算仍会限制单次实际摄取量。已落库的转发事件不受影响，仍可正常读取。",

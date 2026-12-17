@@ -1021,7 +1021,9 @@ class MultiHostSession:
         self.application.link_extension_proactive_contact = _link_extension_proactive_contact
         self.runtime.link_extension_proactive_contact = _link_extension_proactive_contact
         self._extension_bus_tokens = []
+        self._bg_research_wakeup_token = None
         self._bind_extension_media_moment_subscriber(native_context)
+        self._bind_background_research_wakeup_subscriber(native_context)
         self.application.image_fallback.attach_port(ReviewFallbackRoutes(self))
         # 私聊权限的**默认值**要在签发那一刻就读到：新用户一开始有没有对话/主动权限，
         # 由 `private_access` 那一组决定（见 companion_v2/relationships/private_access.py）。
@@ -3842,7 +3844,176 @@ class MultiHostSession:
         except Exception:
             pass
 
+    def _bind_background_research_wakeup_subscriber(self, native_context) -> None:
+        from .core_reply_background_research import (
+            BACKGROUND_RESEARCH_EVENT_TOPIC,
+            register_background_research_wakeup_handler,
+        )
+        from .extension_bus import extension_bus_for
+
+        try:
+            self._bg_research_wakeup_token = register_background_research_wakeup_handler(
+                self.application,
+                self._handle_background_research_wakeup,
+                subscriber_id="multi_session.background_research_wakeup",
+            )
+        except Exception as error:
+            logger.debug(
+                "[CompanionV2] 注册后台协查唤醒订阅跳过 error_type=%s",
+                type(error).__name__,
+            )
+        bus = extension_bus_for(native_context)
+        if bus is not None:
+            async def _on_cep_research_completed(payload):
+                if isinstance(payload, Mapping):
+                    logger.debug(
+                        "[CompanionV2] 收到后台协查 CEP 完成通知 task_id=%s status=%s",
+                        str(payload.get("task_id") or ""),
+                        str(payload.get("status") or ""),
+                    )
+                if not getattr(self.application, "closed", False):
+                    self.application.notify()
+                return {"acknowledged": True}
+
+            try:
+                token = bus.subscribe_event(
+                    BACKGROUND_RESEARCH_EVENT_TOPIC,
+                    _on_cep_research_completed,
+                    subscriber_id="companion_host.background_research_completed",
+                    is_active=lambda: not getattr(self.application, "closed", False),
+                )
+                self._extension_bus_tokens.append((bus, token))
+            except Exception:
+                pass
+
+    async def _handle_background_research_wakeup(self, completion) -> dict:
+        """Production wakeup handler for completed read-only background research tasks.
+
+        Preserves the sole voice outlet invariant: the subagent never messages the
+        user directly. When the session is busy, completions stay queued in the
+        wakeup bus for Zone C injection; when idle, a custom host dispatcher or
+        persona-voiced follow-up can deliver cleanly and drain the bus on success.
+        """
+        if completion is None or getattr(completion, "cancelled", False):
+            return {"handled": False, "reason": "cancelled"}
+        if getattr(self.application, "closed", False):
+            return {"handled": False, "reason": "closed"}
+        envelope = str(getattr(completion, "wakeup_envelope", "") or "").strip()
+        if not envelope:
+            return {"handled": False, "reason": "empty_envelope"}
+        scope = getattr(completion, "scope", None)
+        if scope is None:
+            return {"handled": False, "reason": "missing_scope"}
+
+        self.application.notify()
+
+        # If a foreground turn is currently running in this scope, keep the
+        # completion in the wakeup bus so Zone C drains it cleanly without colliding.
+        steering = getattr(self, "reply_steering", None)
+        if steering is not None and (
+            steering.has_active_turn(scope.window_key)
+            or (scope.unified_msg_origin and steering.has_active_turn(scope.unified_msg_origin))
+        ):
+            return {"handled": True, "mode": "deferred_to_active_turn", "task_id": completion.task_id}
+
+        # Allow explicit host/application callback injection first.
+        dispatcher = (
+            getattr(self, "_background_research_wakeup_dispatcher", None)
+            or getattr(self.application, "on_background_research_wakeup", None)
+        )
+        if callable(dispatcher):
+            res = dispatcher(completion)
+            if asyncio.iscoroutine(res) or hasattr(res, "__await__"):
+                res = await res
+            if res is True or (isinstance(res, Mapping) and res.get("delivered") is True):
+                from .core_reply_background_research import background_research_manager_for
+                manager = background_research_manager_for(self.application, create=False)
+                if manager is not None:
+                    manager.drain_wakeups(scope)
+                return {"handled": True, "mode": "dispatched", "task_id": completion.task_id}
+            return {"handled": True, "mode": "queued_for_zone_c", "task_id": completion.task_id}
+
+        # Live AstrBot callback when idle: compose a persona-voiced follow-up via
+        # the host model and send through native_context.send_message, then drain.
+        host_ctx = getattr(getattr(self, "bridge", None), "context", None) or getattr(
+            self.application, "host_context", None
+        )
+        origin = str(getattr(scope, "unified_msg_origin", "") or "").strip()
+        llm_generate = getattr(host_ctx, "llm_generate", None) if host_ctx is not None else None
+        send_message = getattr(host_ctx, "send_message", None) if host_ctx is not None else None
+        if not (origin and callable(llm_generate) and callable(send_message)):
+            return {"handled": True, "mode": "queued_for_zone_c", "task_id": completion.task_id}
+
+        # Re-verify current binding and avoid disturbing an actively sleeping role.
+        binding = getattr(getattr(self.application, "state_maintenance", None), "bindings", {}).get(scope.window_key)
+        instruction = ""
+        bound_ctx = None
+        if isinstance(binding, tuple) and len(binding) >= 2:
+            bound_ctx, instruction = binding[0], str(binding[1] or "")
+        if bound_ctx is not None and getattr(getattr(bound_ctx, "scope", None), "kind", None) is ScopeKind.PRIVATE:
+            try:
+                from companion_v2.role_work.life import rest_gate
+                settings = rest_gate.read_settings(self.runtime, bound_ctx)
+                if rest_gate.sleep_context(self.runtime, bound_ctx, now=self.now(), settings=settings).get("resting"):
+                    return {"handled": True, "mode": "deferred_while_sleeping", "task_id": completion.task_id}
+            except Exception:
+                pass
+
+        try:
+            provider_getter = getattr(host_ctx, "get_using_provider", None)
+            provider = provider_getter(origin) if callable(provider_getter) else None
+            provider_id = ""
+            if provider is not None:
+                meta = provider.meta() if callable(getattr(provider, "meta", None)) else None
+                provider_id = str(getattr(meta, "id", "") or getattr(provider, "id", "") or "").strip()
+            if not provider_id:
+                return {"handled": True, "mode": "queued_for_zone_c", "task_id": completion.task_id}
+            system_prompt = (
+                f"{instruction}\n\n"
+                "你刚刚交给后台查证的事情已经有了结果。请完全用你平时和对方说话的口吻，自然简短地把查到的重点告诉对方，"
+                "不要暴露系统标签、JSON 或任务编号。"
+            ).strip()
+            llm_resp = await llm_generate(
+                chat_provider_id=provider_id,
+                prompt=envelope,
+                system_prompt=system_prompt,
+            )
+            reply_text = str(getattr(llm_resp, "completion_text", "") or "").strip()
+            if not reply_text:
+                return {"handled": True, "mode": "queued_for_zone_c", "task_id": completion.task_id}
+            from astrbot.api.message_components import Plain
+            from astrbot.core.message.message_event_result import MessageChain
+            sent = send_message(origin, MessageChain(chain=[Plain(reply_text)]))
+            if asyncio.iscoroutine(sent) or hasattr(sent, "__await__"):
+                sent = await sent
+            if sent is False:
+                return {"handled": False, "mode": "send_rejected", "task_id": completion.task_id}
+            from .core_reply_background_research import background_research_manager_for
+            manager = background_research_manager_for(self.application, create=False)
+            if manager is not None:
+                manager.drain_wakeups(scope)
+            return {"handled": True, "mode": "delivered", "task_id": completion.task_id}
+        except Exception as error:
+            logger.debug(
+                "[CompanionV2] 后台协查主动回呼降级为下轮注入 task_id=%s error_type=%s",
+                completion.task_id,
+                type(error).__name__,
+            )
+            return {"handled": True, "mode": "queued_for_zone_c", "task_id": completion.task_id}
+
     async def close(self, *, grace_seconds=0.5):
+        if getattr(self, "_bg_research_wakeup_token", None):
+            try:
+                from .core_reply_background_research import unregister_background_research_wakeup_handler
+                unregister_background_research_wakeup_handler(self.application, self._bg_research_wakeup_token)
+            except Exception:
+                pass
+            self._bg_research_wakeup_token = None
+        try:
+            from .core_reply_background_research import close_core_background_research
+            await close_core_background_research(self.application)
+        except Exception:
+            pass
         for bus, token in tuple(getattr(self, "_extension_bus_tokens", ()) or ()):
             try:
                 bus.unsubscribe_event(token)
