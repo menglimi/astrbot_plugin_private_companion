@@ -949,9 +949,19 @@ async def _run_jev_micro_check(
         return None
     if not _laya_service_enabled(service):
         return None
-    budget = DEFAULT_JEV_TIMEOUT_SECONDS
     if timeout_seconds is not None and timeout_seconds > 0:
-        budget = min(budget, float(timeout_seconds))
+        budget = max(0.1, float(timeout_seconds))
+    else:
+        configured_timeout = None
+        store = getattr(service, "store", None)
+        if store is not None and callable(getattr(store, "raw", None)):
+            try:
+                raw_configured = store.raw().get("timeout_seconds")
+                if type(raw_configured) in (int, float) and raw_configured > 0:
+                    configured_timeout = float(raw_configured)
+            except Exception:
+                configured_timeout = None
+        budget = configured_timeout if configured_timeout is not None else DEFAULT_JEV_TIMEOUT_SECONDS
     set_trace = getattr(service, "set_trace", None)
     if callable(set_trace):
         try:

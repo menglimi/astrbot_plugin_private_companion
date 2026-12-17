@@ -261,6 +261,98 @@ class SuperPokeBoundaryTests(GroupFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.get("poke_back_count", 0), 0)
         self.assertEqual([action for action, _ in api.calls], ["send_private_msg"])
 
+    async def test_laya_dual_head_drives_super_burst_playful_burst_human_pacing_and_offline_fallback(self):
+        # super_prob=0.0 proves semantic dual-head (NOT dice) triggers super_burst / playful_burst!
+        self.configure_poke(
+            trigger=1.0, back=1.0, super_enabled=True, super_prob=0.0,
+            super_times=5, cooldown=300, mode="independent", engine="auto_jev",
+        )
+        await self.start_host()
+        app = self.controller.session.application
+        api = self.native.platform.client._api._wsr_api
+
+        seen_facts: list[dict] = []
+        scripted = [
+            ("reply_and_poke_back", "super_burst"),
+            ("reply_and_poke_back", "playful_burst"),
+            ("reply_and_poke_back", "normal"),
+        ]
+
+        class _DualHeadLaya:
+            async def classify_poke_action(self, facts, *, timeout_seconds=None):
+                seen_facts.append(dict(facts))
+                action, intensity = scripted.pop(0)
+                return {
+                    "status": "ok",
+                    "poke_action": action,
+                    "poke_back_intensity": intensity,
+                    "intensity_from_semantic": True,
+                }
+
+        from companion_v2.conversation.pokes import sample_poke_pacing_seconds as real_pacing
+
+        app.laya_decision_resolver = lambda _ctx: _DualHeadLaya()
+        sleeps: list[float] = []
+
+        def record_pacing(min_ms, max_ms):
+            gap = real_pacing(min_ms, max_ms)
+            sleeps.append(gap)
+            return 0.0
+
+        with patch("astrbot_host.pokes.sample_poke_pacing_seconds", side_effect=record_pacing):
+            # 1) super_burst -> 5 pokes with 350-700ms human jitter (no 50ms machine-gun!).
+            r1 = (await self.controller.receive_notice(
+                poke_notice(self.event(identifier="821"), time=int(NOW.timestamp()) + 1))).unwrap()
+            self.assertEqual(r1["poke_back_count"], 5)
+            self.assertEqual(r1["poke_back_intensity"], "super_burst")
+            self.assertTrue(r1["super_poke"])
+            self.assertEqual(len(sleeps), 4)
+            for gap in sleeps:
+                self.assertGreaterEqual(gap, 0.35)
+                self.assertLessEqual(gap, 0.70)
+
+            # 2) playful_burst -> 2-3 pokes; cooldown_ready passed to Laya is now False.
+            sleeps.clear()
+            r2 = (await self.controller.receive_notice(
+                poke_notice(self.event(identifier="822"), time=int(NOW.timestamp()) + 5))).unwrap()
+            self.assertEqual(r2["poke_back_intensity"], "playful_burst")
+            self.assertIn(r2["poke_back_count"], (2, 3))
+            self.assertFalse(r2.get("super_poke", False))
+            self.assertIs(seen_facts[0]["super_poke_cooldown_ready"], True)
+            self.assertIs(seen_facts[1]["super_poke_cooldown_ready"], False)
+            self.assertIn("relationship_tier", seen_facts[0])
+            self.assertEqual(seen_facts[1]["recent_scope_poke_count"], 2)
+
+            # 3) normal -> 1 poke.
+            r3 = (await self.controller.receive_notice(
+                poke_notice(self.event(identifier="823"), time=int(NOW.timestamp()) + 10))).unwrap()
+            self.assertEqual(r3["poke_back_intensity"], "normal")
+            self.assertEqual(r3["poke_back_count"], 1)
+
+            # 4) Laya offline / circuit open -> smooth fallback to local probability + SuperPokeRateLimiter.
+            class _OfflineLaya:
+                async def classify_poke_action(self, facts, *, timeout_seconds=None):
+                    return {"status": "skipped", "reason": "laya_circuit_open"}
+
+            app.laya_decision_resolver = lambda _ctx: _OfflineLaya()
+            self.controller.poke_policy = PokePolicy.parse({
+                "enabled": True,
+                "trigger_probability": 1.0,
+                "back_probability": 1.0,
+                "poke_response_mode": "independent",
+                "poke_decision_engine": "auto_jev",
+                "super_poke_enabled": True,
+                "super_poke_probability": 1.0,
+                "super_poke_times": 5,
+                "super_poke_cooldown_seconds": 0,
+            })
+            r4 = (await self.controller.receive_notice(
+                poke_notice(self.event(identifier="824"), time=int(NOW.timestamp()) + 20))).unwrap()
+            self.assertEqual(r4["decision_source"], "super_poke_easter_egg")
+            self.assertTrue(r4["super_poke"])
+            self.assertEqual(r4["poke_back_count"], 5)
+            self.assertGreaterEqual([a for a, _ in api.calls].count("friend_poke"), 13)
+
 
 class DailyOutfitAndMemoryStreamTests(unittest.IsolatedAsyncioTestCase):
     async def test_select_daily_outfit_api_pushes_memory_without_name_error(self):

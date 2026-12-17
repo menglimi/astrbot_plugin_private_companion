@@ -472,6 +472,69 @@ class CoreReplyDecisionTests(GroupFixture, unittest.IsolatedAsyncioTestCase):
         self.assertTrue(second.status()["enabled"])
         self.assertFalse(second.status()["decision_fields"]["action"])
 
+    async def test_circuit_open_backs_off_non_mention_group_candidate_without_blocking_explicit_mention(self):
+        self.prediction = LayaClientError("laya_circuit_open", "Laya 熔断冷却中，本轮快速放行")
+        non_mention = self.incoming("circuit-open-followup", "可以帮我看看这个插件怎么配置吗？")
+        prepared = await self.intake(non_mention)
+        self.assertFalse(non_mention.is_at_or_wake_command)
+        self.assertTrue(prepared["laya_decision"]["suppress_reply"])
+        self.assertTrue(prepared["laya_decision"]["circuit_open_backoff"])
+        self.assertEqual(prepared["laya_decision"]["applied_decision"], {"action": "silent"})
+        self.assert_no_provider_or_send(non_mention)
+
+        # Explicit @bot still passes immediately with 0 wait even while circuit is open.
+        addressed = self.incoming("circuit-open-mention", "帮我看下这个")
+        addressed.message_obj.message.insert(0, NS(type="At", qq="100"))
+        prepared_at = await self.intake(addressed)
+        self.assertTrue(addressed.is_at_or_wake_command)
+        self.assertFalse(prepared_at["laya_decision"]["suppress_reply"])
+        self.assertEqual(prepared_at["laya_decision"]["reason"], "explicit_mention")
+
+        # Direct quote-reply to bot also passes even while circuit is open.
+        quoted = self.incoming("circuit-open-quote", "那然后呢")
+        quoted.message_obj.message.insert(0, NS(type="Reply", id="bot-msg-1", sender_id="100"))
+        prepared_quote = await self.intake(quoted)
+        self.assertTrue(quoted.is_at_or_wake_command)
+        self.assertFalse(prepared_quote["laya_decision"]["suppress_reply"])
+
+    async def test_reply_followup_timeout_cross_speaker_backs_off_safely(self):
+        from astrbot_host.core_reply_decision import prepare_core_reply_decision
+
+        event = self.incoming("timeout-followup-other", "确实啊", sender="309")
+        prepared = {
+            "channel": "group",
+            "event_ref": "ev-timeout-other",
+            "turn_id": "turn-timeout-other",
+            "native_input": NS(
+                text="确实啊",
+                group_message_text="确实啊",
+                principal=NS(native_account_id="309"),
+                images=(),
+                audios=(),
+                videos=(),
+                at=self.clock.now(),
+            ),
+            "group_admission": {
+                "reason": "reply_follow_up",
+                "continuation": {"addressed_speaker_id": "201", "used_turns": 1, "max_turns": 3},
+            },
+            "group_trigger": {
+                "mentioned": False,
+                "native_wakeup": False,
+                "mentions_others": False,
+                "quoted_bot": False,
+                "quoted_other": False,
+                "has_image": False,
+            },
+            "_laya_bundle_outcome": "bundle_failed",
+            "_laya_bundle_included_group_decision": True,
+            "_laya_bundle_reason": "laya_inference_timeout",
+        }
+        decision = await prepare_core_reply_decision(event, prepared, application=self.app, now=self.clock.now)
+        self.assertTrue(decision["suppress_reply"])
+        self.assertTrue(decision["timeout_backoff"])
+        self.assertEqual(decision["applied_decision"], {"action": "silent"})
+
 
 class RealCoreDecisionDispatchTests(unittest.IsolatedAsyncioTestCase):
     async def test_private_default_path_starts_native_process_agent_without_laya(self):

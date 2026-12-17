@@ -299,7 +299,7 @@ async def _classify_posture_via_jev(
     current_user_text: str,
     recent_dialogue: list[dict[str, str]],
     event_ref: str | None = None,
-    timeout_seconds: float = DEFAULT_JEV_TIMEOUT_SECONDS,
+    timeout_seconds: float | None = None,
 ) -> str | None:
     """Use configured Laya/JEV service for ~30ms float32-safe posture tagging.
 
@@ -319,18 +319,24 @@ async def _classify_posture_via_jev(
     if not callable(classifier):
         return None
 
-    budget = max(0.1, float(timeout_seconds))
+    configured_timeout = None
     store = getattr(service, "store", None)
     if store is not None and callable(getattr(store, "raw", None)):
         try:
             values = store.raw()
             if not values.get("enabled"):
                 return None
-            configured_timeout = values.get("timeout_seconds")
-            if type(configured_timeout) in (int, float) and configured_timeout > 0:
-                budget = min(budget, float(configured_timeout))
+            raw_configured = values.get("timeout_seconds")
+            if type(raw_configured) in (int, float) and raw_configured > 0:
+                configured_timeout = float(raw_configured)
         except Exception:
             return None
+    if timeout_seconds is not None and timeout_seconds > 0:
+        budget = max(0.1, float(timeout_seconds))
+    elif configured_timeout is not None:
+        budget = max(0.1, configured_timeout)
+    else:
+        budget = DEFAULT_JEV_TIMEOUT_SECONDS
 
     set_trace = getattr(service, "set_trace", None)
     if callable(set_trace):

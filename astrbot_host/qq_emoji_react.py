@@ -129,21 +129,20 @@ _RECENT_SNIPPET_MAX_CHARS = 24
 _RECENT_NOTE_PREFIX = "[近期可贴表情消息ID]"
 
 TOOL_DESCRIPTION = (
-    "给当前 QQ 会话里的消息气泡贴（或取消）一个或多个 QQ/Unicode 表情回应（OneBot set_msg_emoji_like）。"
-    "与发送表情包图片不同。平时聊天按自然心情决定是否贴、贴几个（多数时候 1–3 个最自然）；"
-    "当对方明确要求多贴、贴满或贴尽可能多的表情时，可在 emojis 数组里一次传入任意多个互不相同的表情，"
-    "工具会串行自然地逐个贴上直到 QQ 单条消息真实上限（约 20 枚，65001）并优雅收口。"
+    "给当前 QQ 会话里的消息气泡贴（或取消）一个或多个 QQ/Unicode 表情回应（OneBot set_msg_emoji_like，与发送表情包图片不同）。"
+    "随你此刻的情绪与聊天氛围自由决定：平淡或正经聊事时可以不贴，顺手应和贴 1 个、遇到热闹起哄或开心激动时一次连贴几个乃至贴满都很正常。"
+    "可在 emoji 传单个，在 emojis 数组一次传入任意多个互不相同的表情（工具会串行自然逐个贴上直至 QQ 单条消息真实上限约 20 枚 65001 并优雅收口），"
     "也可通过 reactions 数组一次给最近几条已验证群消息分别贴表情（仅可使用当前消息、引用消息或本轮提供的近期消息 ID）。"
     "除内置常用 QQ 表情名与数字 ID 外，可直接传任意单个标准 Unicode Emoji（如 ❤️、💖、💗、✨、🔥、🎉、👍、😂、🌸、🌟）。"
-    "同条消息不能重复贴完全相同的表情，想要两颗心时请组合不同表情（如 '爱心' + '比心' 或 '💖'）。"
+    "同条消息不能重复贴完全相同的表情，想要多颗心时请组合不同表情（如 '爱心' + '比心' 或 '💖'）。"
     "若平台返回达上限（65001）、频道不支持或失败，请如实自然地告诉对方，不要假装已贴上，也不要重复重试。"
 )
 
 TOOL_INSTRUCTION = (
-    "【QQ 消息贴表情】平时聊天按自然心情决定是否给消息气泡贴表情、贴几个（多数时候 1–3 个最自然）；"
-    "当对方明确要求多贴、贴满或给最近几句贴表情时，可调用 qq_emoji_react 一次贴任意多个互不相同的表情"
-    "（支持 emoji 单个、emojis 多枚不同表情、或 reactions 批量跨消息；"
-    "除常用 QQ 表情名/数字 ID 外可直接传任意标准 Unicode Emoji 如 ❤️、💖、✨、🔥），直到平台上限为止。"
+    "【QQ 消息贴表情】随当下情绪与聊天氛围自然使用 qq_emoji_react 给消息气泡贴表情："
+    "平淡时可以不贴，投缘时随手贴 1 个，热闹、起哄、开心或对方求多贴时一次连贴几个乃至贴满都很正常"
+    "（支持 emoji 单个、emojis 多枚不同表情、或 reactions 批量跨近期已验证消息；"
+    "除常用 QQ 表情名/数字 ID 外可直接传任意标准 Unicode Emoji 如 ❤️、💖、✨、🔥，直至 QQ 单条消息真实上限约 20 枚 65001 自动优雅收口）。"
     "省略 message_id 默认贴在当前触发消息上；跨消息只能使用本轮提供的近期消息 ID。"
     "收到成功、already_applied 或已达 QQ 单条消息上限（65001）的回执后不要重复调用，直接自然回复；"
     "失败或平台不支持时如实说明。"
@@ -1867,6 +1866,19 @@ class QQEmojiReactTool(FunctionTool):
                     reacted.add(triple)
                     turn_messages.add(item.message_id)
                     already_applied_count += 1
+                    try:
+                        await coordinate_tool_reaction(
+                            self._event,
+                            message_id=item.message_id,
+                            emoji_id=item.emoji_id,
+                            emoji_type=item.emoji_type,
+                            set_flag=item.set_flag,
+                        )
+                    except Exception as coord_error:
+                        logger.debug(
+                            "[CompanionV2] QQ 贴表情预回应协调跳过（65002）message_id=%s error_type=%s",
+                            item.message_id, type(coord_error).__name__,
+                        )
                     logger.info(
                         "[CompanionV2] QQ 消息贴表情已存在（幂等成功 65002）message_id=%s emoji_id=%s emoji_type=%s",
                         item.message_id, item.emoji_id, item.emoji_type,
@@ -1954,6 +1966,19 @@ class QQEmojiReactTool(FunctionTool):
                     reacted.add(triple)
                     turn_messages.add(item.message_id)
                     already_applied_count += 1
+                    try:
+                        await coordinate_tool_reaction(
+                            self._event,
+                            message_id=item.message_id,
+                            emoji_id=item.emoji_id,
+                            emoji_type=item.emoji_type,
+                            set_flag=item.set_flag,
+                        )
+                    except Exception as coord_error:
+                        logger.debug(
+                            "[CompanionV2] QQ 贴表情预回应协调跳过（65002）message_id=%s error_type=%s",
+                            item.message_id, type(coord_error).__name__,
+                        )
                     logger.info(
                         "[CompanionV2] QQ 消息贴表情已存在（幂等成功 65002）message_id=%s emoji_id=%s emoji_type=%s",
                         item.message_id, item.emoji_id, item.emoji_type,
@@ -2189,7 +2214,7 @@ def inject_qq_emoji_react_tool(
         profile = prepared.get("private_tool_profile")
         if profile == "none" or (profile == "custom" and "interaction" not in prepared.get("private_tool_groups", ())):
             return False
-    elif prepared.get("group_tool_profile") in ("lean", "standard"):
+    elif prepared.get("group_tool_profile") == "lean":
         return False
     existing = list(getattr(getattr(request, "func_tool", None), "tools", ()))
     existing = [

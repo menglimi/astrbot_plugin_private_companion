@@ -1969,11 +1969,15 @@ class MultiHostSession:
                         # its window cap or budget silently drop these.
                         if gate_air["group_high_intensity_enabled"] and not addressed:
                             from companion_v2.conversation import group_topic_gate
+                            reply_ids = facts.get("reply_ids") or ()
+                            reply_to_id = str(reply_ids[0]) if reply_ids else ""
                             allowed, gate = group_topic_gate.decide(
                                 self.runtime, context, event_id=captured.event_id, reason=reason,
                                 text=captured.text, at=captured.at, enabled=True,
                                 window_seconds=gate_air["group_air_guard_window_seconds"],
-                                max_replies=max(2, gate_air["group_air_guard_max_bot_replies"]))
+                                max_replies=max(2, gate_air["group_air_guard_max_bot_replies"]),
+                                reply_to_id=reply_to_id,
+                                commit=False)
                             if not allowed:
                                 logger.info(
                                     "[CompanionV2] 群聊高压话题排队：本轮跳过 reason=%s decision=%s "

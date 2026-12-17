@@ -27,7 +27,7 @@ import threading
 from typing import Any
 from urllib.parse import urlsplit
 
-from companion_v2.decision.client import LayaClientError
+from companion_v2.decision.client import LayaClientError, coerce_positive_timeout
 from companion_v2.decision.schemas import (
     PROBABILITY_TOLERANCE,
     is_finite_unit_float,
@@ -41,8 +41,7 @@ SYSTEM_ONE_PROBABILITY_REL_TOL = PROBABILITY_TOLERANCE
 SYSTEM_ONE_PROBABILITY_ABS_TOL = PROBABILITY_TOLERANCE
 _MAX_RESPONSE_BYTES = 1024 * 1024
 _STREAM_CHUNK_BYTES = 65536
-_MIN_CALLER_TIMEOUT_SECONDS = 0.5
-_MAX_CALLER_TIMEOUT_SECONDS = 30.0
+_MIN_CALLER_TIMEOUT_SECONDS = 0.1
 _MAX_COMPAT_CACHE_ENTRIES = 64
 
 _SYSTEM_ONE_ERROR_PREFIX = "system one endpoint returned an invalid "
@@ -596,11 +595,9 @@ async def ask_system_one_tolerant(
             "AstrBot System-One 判断提供商缺少有效的 api_base 配置",
         )
     payload = _build_system_one_payload(conn["model"], state, questions)
-    if timeout_seconds is not None and timeout_seconds > 0:
-        effective_total_timeout = max(
-            _MIN_CALLER_TIMEOUT_SECONDS,
-            min(_MAX_CALLER_TIMEOUT_SECONDS, float(timeout_seconds)),
-        )
+    explicit_timeout = coerce_positive_timeout(timeout_seconds)
+    if explicit_timeout is not None:
+        effective_total_timeout = max(_MIN_CALLER_TIMEOUT_SECONDS, explicit_timeout)
         attempt_timeout = effective_total_timeout
     else:
         effective_total_timeout = conn["total_timeout"]

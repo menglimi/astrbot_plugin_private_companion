@@ -6,8 +6,12 @@ from httpx import ConnectError, ConnectTimeout, PoolTimeout, Timeout, Unsupporte
 
 
 def build_provider_timeout(seconds: float) -> Timeout:
-    """Build a bounded per-call httpx.Timeout without importing httpx in provider.py."""
-    bounded = max(1.0, min(600.0, float(seconds)))
+    """Build a per-call httpx.Timeout aligned with the caller's explicit budget.
+
+    Never clamps an explicit child timeout downward to a
+    shorter parent ceiling while preserving fast soft timeouts (>= 0.1s).
+    """
+    bounded = max(0.1, float(seconds))
     return Timeout(bounded, connect=min(10.0, bounded))
 
 

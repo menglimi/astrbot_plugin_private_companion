@@ -1334,6 +1334,7 @@ class AstrBotMultiController:
             configured_slang_search_port(self.context, deepseek_provider_resolver=search_provider_resolver)),
             reaction_role_count=len({(item.bot_id, item.role_id) for item in self.settings.personas}))
         from companion_v2.decision import (
+            LANE_BACKGROUND_MEMORY,
             LAYA_DECISION_PORT_ATTR,
             LayaDecisionPort,
             register_laya_decision_port,
@@ -1351,6 +1352,7 @@ class AstrBotMultiController:
             )
 
         self.session.application.attach_laya_decision(laya_for_context)
+        self.session.application.poke_policy_resolver = lambda: self.poke_policy
         if getattr(self.context, LAYA_DECISION_PORT_ATTR, None) is None:
             self._laya_decision_port = register_laya_decision_port(
                 LayaDecisionPort(lambda: build_laya_decision_service(
@@ -1360,6 +1362,7 @@ class AstrBotMultiController:
                     client_factory=LayaDecisionClient,
                     astrbot_context=self.context,
                     config=lambda: getattr(self, "config", None),
+                    default_lane=LANE_BACKGROUND_MEMORY,
                 )),
                 host_context=self.context,
             )

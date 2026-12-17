@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+import numbers
 import re
 from typing import Protocol
 
@@ -10,6 +12,110 @@ from .contract import LayaDecision
 
 _HTTP_STATUS_RE = re.compile(r"\bHTTP\s+([1-5][0-9]{2})\b")
 _TRANSIENT_4XX_STATUSES = frozenset({408, 429})
+
+# Canonical three-lane isolation identifiers (foreground chat vs companion
+# background vs memory/external write freight).
+LANE_REALTIME_CHAT = "realtime_chat"
+LANE_BACKGROUND_COMPANION = "background_companion"
+LANE_BACKGROUND_MEMORY = "background_memory"
+ALL_LAYA_LANES = (
+    LANE_REALTIME_CHAT,
+    LANE_BACKGROUND_COMPANION,
+    LANE_BACKGROUND_MEMORY,
+)
+_LANE_ALIASES = {
+    "realtime_chat": LANE_REALTIME_CHAT,
+    "foreground_realtime": LANE_REALTIME_CHAT,
+    "foreground": LANE_REALTIME_CHAT,
+    "realtime": LANE_REALTIME_CHAT,
+    "chat": LANE_REALTIME_CHAT,
+    "background_companion": LANE_BACKGROUND_COMPANION,
+    "companion_background": LANE_BACKGROUND_COMPANION,
+    "background": LANE_BACKGROUND_COMPANION,
+    "background_memory": LANE_BACKGROUND_MEMORY,
+    "background_memory_write": LANE_BACKGROUND_MEMORY,
+    "memory_write": LANE_BACKGROUND_MEMORY,
+    "memory": LANE_BACKGROUND_MEMORY,
+    "background_external": LANE_BACKGROUND_MEMORY,
+    "external": LANE_BACKGROUND_MEMORY,
+}
+_REALTIME_CHAT_SOURCES = frozenset({
+    "conversation",
+    "turn_intent_bundle",
+    "group_admission",
+    "private_debounce",
+    "private_reply_decision",
+    "private_closing",
+    "followup_guard",
+    "image_review_gate",
+    "group_repeat",
+    "harassment_guard",
+    "qq_pre_reply_reaction",
+    "poke_action",
+    "poke_context_gate",
+    "multimodal_gate",
+    "expression_style_preseal",
+    "passive_posture",
+    "probe",
+    "dashboard_preview",
+})
+_BACKGROUND_COMPANION_SOURCES = frozenset({
+    "role_intervention",
+    "state_background_gate",
+    "state_delta",
+    "dsh_task",
+    "dsh_completion",
+    "proactive_cadence",
+    "proactive_judge",
+    "proactive_judge_prescreen",
+    "qzone_gate",
+})
+_MEMORY_FOREGROUND_PREFIXES = (
+    "memory_companion.recall_gate",
+    "memory_companion.temporal_recall_scope",
+)
+
+
+def normalize_laya_lane(lane: object, *, default: str | None = None) -> str | None:
+    """Normalize a lane identifier (accepting documented aliases) to a canonical lane."""
+    if isinstance(lane, str):
+        cleaned = lane.strip().lower()
+        if cleaned in _LANE_ALIASES:
+            return _LANE_ALIASES[cleaned]
+    return default
+
+
+def infer_laya_lane(
+    *,
+    logical_source: object = None,
+    lane: object = None,
+    default_lane: str = LANE_REALTIME_CHAT,
+) -> str:
+    """Resolve the canonical Laya execution lane from explicit ``lane`` or ``logical_source``."""
+    explicit = normalize_laya_lane(lane)
+    if explicit is not None:
+        return explicit
+    fallback = normalize_laya_lane(default_lane) or LANE_REALTIME_CHAT
+    if not isinstance(logical_source, str):
+        return fallback
+    src = logical_source.strip().lower()
+    if not src:
+        return fallback
+    for prefix in _MEMORY_FOREGROUND_PREFIXES:
+        if src == prefix or src.startswith(prefix + "."):
+            return LANE_REALTIME_CHAT
+    if src.startswith("memory_companion.") or src.startswith("memory."):
+        return LANE_BACKGROUND_MEMORY
+    if src == "external_plugin" or src.startswith("external_"):
+        return LANE_BACKGROUND_MEMORY
+    if (
+        src in _BACKGROUND_COMPANION_SOURCES
+        or src.startswith(("proactive_", "qzone_", "dsh_"))
+    ):
+        return LANE_BACKGROUND_COMPANION
+    if src in _REALTIME_CHAT_SOURCES or src.startswith("dry_run_"):
+        return LANE_REALTIME_CHAT
+    return fallback
 _NON_BREAKER_ERROR_CODES = frozenset({
     "laya_disabled",
     "laya_initializing",
@@ -62,6 +168,45 @@ def is_circuit_breaker_failure(error: object) -> bool:
     if code in {"laya_inference_timeout", "laya_transport_failed", "laya_inference_failed"}:
         return True
     return code not in {"laya_response_invalid", "laya_response_too_large"}
+
+
+def coerce_positive_timeout(raw: object) -> float | None:
+    """Return a positive finite timeout in seconds, or ``None`` when absent/invalid."""
+    if raw is None or isinstance(raw, bool) or not isinstance(raw, numbers.Real):
+        return None
+    val = float(raw)
+    if not math.isfinite(val) or val <= 0:
+        return None
+    return val
+
+
+def resolve_effective_timeout(
+    parent_timeout: float,
+    child_timeout: float | None = None,
+) -> float:
+    """Resolve an effective timeout without clamping an explicit child to a shorter parent.
+
+    Implements the explicit-child-timeout-first rule:
+    - ``parent=6.0, child=8.0 -> 8.0`` (explicit child expands past shorter parent)
+    - ``parent=6.0, child=1.5 -> 1.5`` (shorter explicit/soft timeout honored promptly)
+    - ``parent=6.0, child=None -> 6.0`` (inherits parent default)
+    """
+    explicit = coerce_positive_timeout(child_timeout)
+    if explicit is not None:
+        return explicit
+    return float(parent_timeout)
+
+
+def expand_outer_timeout(
+    parent_timeout: float,
+    child_timeout: float | None = None,
+) -> float:
+    """Expand an outer timeout envelope to ``max(parent_timeout, child_timeout)``."""
+    parent = float(parent_timeout)
+    explicit = coerce_positive_timeout(child_timeout)
+    if explicit is None:
+        return parent
+    return max(parent, explicit)
 
 
 class LayaDecisionClient(Protocol):

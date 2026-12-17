@@ -13,17 +13,30 @@ POKE_ACTION = "interaction.poke"
 
 POKE_SPEC = ToolSpec(
     POKE_ACTION,
-    "戳一戳（拍一拍）当前会话里被点名的这个人，只在对方明确要求时调用。"
-    "群聊必须填 target（对方给出的昵称、群名片或 QQ）；私聊可省略。"
-    "只戳明确点名的人，不猜同名、不戳无关成员；它不代替文字回复，"
-    "同一轮对同一个人只调用一次，结果未知时不要重试。",
-    encode({"type": "object", "additionalProperties": False,
-            "properties": {
-                "target": {"type": "string",
-                           "description": "群聊必填：要戳的人的昵称、群名片或 QQ；私聊可省略。"},
-                "reason": {"type": "string",
-                           "description": "可选：为什么戳，一句话；只进审计，不发给对方。"}},
-            "required": []}),
+    "戳一戳（拍一拍）当前会话里的对象：无论对方开口要求，还是聊到兴头上想顺手戳一下或连戳几下都可调用。"
+    "群聊填 target（昵称、群名片或账号，不猜同名），私聊可省；可用 times 指定连戳 1–5 下。"
+    "它不代替文字回复；以返回的实际送达次数（delivered_times）为准自然接话，未知状态不要盲目重试。",
+    encode({
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "target": {
+                "type": "string",
+                "description": "群聊必填：要戳的人的昵称、群名片或账号；私聊可省略。",
+            },
+            "times": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 5,
+                "description": "可选：连续戳的次数（1–5，默认 1）。按对方要求或你此刻真实的脾气与心情自主决定戳几下。",
+            },
+            "reason": {
+                "type": "string",
+                "description": "可选：简短动机备注，仅进审计，不发给对方。",
+            },
+        },
+        "required": [],
+    }),
 )
 
 

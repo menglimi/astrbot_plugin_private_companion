@@ -31,10 +31,12 @@ from companion_v2.decision.contract import (CONFIGURABLE_DECISION_FIELDS, DECISI
 from companion_v2.decision.prompt import (
     MULTIMODAL_GATE_CHOICES, multimodal_gate_question, render_multimodal_gate_state,
     DECISION_QUESTIONS, INTERVENTION_CHOICES, PASSIVE_POSTURE_CHOICES,
-    POKE_ACTION_CHOICES, POKE_CONTEXT_GATE_CHOICES, QZONE_GATE_CHOICES, STATE_DELTA_CHOICES,
+    POKE_ACTION_CHOICES, POKE_BACK_INTENSITY_CHOICES, POKE_CONTEXT_GATE_CHOICES,
+    QZONE_GATE_CHOICES, STATE_DELTA_CHOICES,
     TURN_COMPLETENESS_CHOICES,
     build_state, decision_questions, facts_document, intervention_question,
-    passive_posture_question, poke_action_question, poke_context_gate_question, qzone_gate_question,
+    passive_posture_question, poke_action_question, poke_action_questions,
+    poke_context_gate_question, qzone_gate_question,
     render_intervention_state, render_model_state,
     render_poke_action_state, render_poke_context_gate_state,
     render_passive_posture_state, render_qzone_gate_state, render_state_delta_state,
@@ -71,7 +73,11 @@ _HTTPX_POOL_MAX_CLIENTS = 32
 _BREAKER_LOCK = threading.Lock()
 _BREAKER_FAILURE_THRESHOLD = 3
 _BREAKER_BACKOFF_STEPS = (15.0, 30.0, 60.0)
-_BREAKER_HTTP_TRANSIENT_RE = re.compile(r"Laya HTTP ([1-5][0-9]{2})\b")
+_SOFT_TIMEOUT_EXEMPT_SECONDS = 1.0
+_LANE_SEMAPHORE_LOCK = threading.Lock()
+_LANE_SEMAPHORES: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, dict[tuple[str, str, str, str, str], tuple[int, asyncio.Semaphore]]
+] = weakref.WeakKeyDictionary()
 _LOCAL_READY_FAST_LOCK = threading.Lock()
 _LOCAL_READY_FAST_CACHE: dict[str, tuple[bool, float]] = {}
 _LOCAL_READY_FAST_TTL_SECONDS = 30.0
@@ -81,13 +87,20 @@ _CUDA_AVAILABLE_CACHE: bool | None = None
 class _EndpointCircuitBreaker:
     """Three-state sliding circuit breaker (closed -> open -> half_open)."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        failure_threshold: int = _BREAKER_FAILURE_THRESHOLD,
+        backoff_steps: tuple[float, ...] = _BREAKER_BACKOFF_STEPS,
+    ) -> None:
         self.state = "closed"
         self.consecutive_failures = 0
         self.trip_count = 0
         self.open_until = 0.0
         self.last_error_code = ""
         self.probe_in_flight = False
+        self._failure_threshold = max(1, int(failure_threshold))
+        self._backoff_steps = tuple(float(step) for step in backoff_steps) or _BREAKER_BACKOFF_STEPS
 
     def before_call(self, *, now: float | None = None, bypass: bool = False) -> tuple[bool, bool, float]:
         current = monotonic() if now is None else float(now)
@@ -97,6 +110,10 @@ class _EndpointCircuitBreaker:
                 self.probe_in_flight = True
                 return True, True, 0.0
             if self.state == "half_open":
+                if self.probe_in_flight:
+                    # Another half-open probe already owns probe_in_flight; allow bypass
+                    # without stealing or prematurely releasing its probe slot.
+                    return True, False, 0.0
                 self.probe_in_flight = True
                 return True, True, 0.0
             # Healthy closed state: manual probe() must not act as a half-open
@@ -137,15 +154,20 @@ class _EndpointCircuitBreaker:
         self.probe_in_flight = False
         self.last_error_code = str(error_code or "")[:64]
         self.consecutive_failures += 1
-        if is_auth or is_probe or self.consecutive_failures >= _BREAKER_FAILURE_THRESHOLD:
-            self.trip_count = min(self.trip_count + 1, len(_BREAKER_BACKOFF_STEPS))
-            cooldown = _BREAKER_BACKOFF_STEPS[self.trip_count - 1]
+        if is_auth or is_probe or self.consecutive_failures >= self._failure_threshold:
+            self.trip_count = min(self.trip_count + 1, len(self._backoff_steps))
+            cooldown = self._backoff_steps[self.trip_count - 1]
             self.state = "open"
             self.open_until = current + cooldown
 
-    def release_probe(self) -> None:
+    def release_probe(self, *, now: float | None = None) -> None:
         if self.state == "half_open":
             self.probe_in_flight = False
+            current = monotonic() if now is None else float(now)
+            if self.open_until > current:
+                # A bypass probe before cooldown expired failed with a non-breaker
+                # error/cancellation: return to open until cooldown finishes.
+                self.state = "open"
 
     def snapshot(self, *, now: float | None = None) -> dict:
         current = monotonic() if now is None else float(now)
@@ -164,7 +186,7 @@ class _EndpointCircuitBreaker:
         }
 
 
-_ENDPOINT_BREAKERS: dict[tuple[str, str, str, str], _EndpointCircuitBreaker] = {}
+_ENDPOINT_BREAKERS: dict[tuple[str, str, str, str, str], _EndpointCircuitBreaker] = {}
 
 
 def _key_fingerprint(api_key: str) -> str:
@@ -182,11 +204,14 @@ def _breaker_key(
     api_key: str = "",
     astrbot_provider_id: str = "",
     urlopen_fn=None,
-) -> tuple[str, str, str, str]:
+    lane: str = "realtime_chat",
+    lane_isolation_enabled: bool = True,
+) -> tuple[str, str, str, str, str]:
     normalized_mode = str(mode or "local").strip()
+    effective_lane = (normalize_laya_lane(lane) or LANE_REALTIME_CHAT) if lane_isolation_enabled else ""
     if normalized_mode == "astrbot":
         target = str(astrbot_provider_id or "").strip() or "default"
-        return (normalized_mode, target, "", "")
+        return (normalized_mode, target, "", "", effective_lane)
     if normalized_mode == "gemini_decision":
         resolved = str(endpoint or "").strip() or GEMINI_DEFAULT_ENDPOINT
         origin = _safe_api_origin(resolved) or resolved
@@ -197,16 +222,52 @@ def _breaker_key(
     key_scope = _key_fingerprint(api_key)
     if transport_scope:
         key_scope = f"{key_scope}|{transport_scope}"
-    return (normalized_mode, origin, str(proxy or "").strip(), key_scope)
+    return (normalized_mode, origin, str(proxy or "").strip(), key_scope, effective_lane)
 
 
-def _get_endpoint_breaker(key: tuple[str, str, str, str]) -> _EndpointCircuitBreaker:
+def _lane_breaker_params(lane: str) -> tuple[int, tuple[float, ...]]:
+    if lane == LANE_BACKGROUND_MEMORY:
+        return _BREAKER_FAILURE_THRESHOLD, (20.0, 45.0, 90.0)
+    return _BREAKER_FAILURE_THRESHOLD, _BREAKER_BACKOFF_STEPS
+
+
+def _get_endpoint_breaker(key: tuple[str, str, str, str, str]) -> _EndpointCircuitBreaker:
     with _BREAKER_LOCK:
         breaker = _ENDPOINT_BREAKERS.get(key)
         if breaker is None:
-            breaker = _EndpointCircuitBreaker()
+            threshold, backoff_steps = _lane_breaker_params(key[4])
+            breaker = _EndpointCircuitBreaker(
+                failure_threshold=threshold,
+                backoff_steps=backoff_steps,
+            )
             _ENDPOINT_BREAKERS[key] = breaker
         return breaker
+
+
+def _get_lane_semaphore(
+    key: tuple[str, str, str, str, str],
+    limit: int,
+) -> asyncio.Semaphore | None:
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+    if loop.is_closed():
+        return None
+    bounded = max(1, int(limit))
+    with _LANE_SEMAPHORE_LOCK:
+        for dead_loop in [lp for lp in list(_LANE_SEMAPHORES.keys()) if lp.is_closed()]:
+            _LANE_SEMAPHORES.pop(dead_loop, None)
+        bucket = _LANE_SEMAPHORES.get(loop)
+        if bucket is None:
+            bucket = {}
+            _LANE_SEMAPHORES[loop] = bucket
+        existing = bucket.get(key)
+        if existing is not None and existing[0] == bounded:
+            return existing[1]
+        sem = asyncio.Semaphore(bounded)
+        bucket[key] = (bounded, sem)
+        return sem
 
 
 def get_laya_breaker_status(
@@ -217,8 +278,10 @@ def get_laya_breaker_status(
     api_key: str = "",
     astrbot_provider_id: str = "",
     urlopen_fn=None,
+    lane: str = "realtime_chat",
+    lane_isolation_enabled: bool = True,
 ) -> dict:
-    """Return a secret-free snapshot of the active endpoint's circuit breaker."""
+    """Return a secret-free snapshot of the active endpoint+lane circuit breaker."""
     if str(mode or "") == "local":
         return {
             "state": "closed",
@@ -233,6 +296,8 @@ def get_laya_breaker_status(
         api_key=api_key,
         astrbot_provider_id=astrbot_provider_id,
         urlopen_fn=urlopen_fn,
+        lane=lane,
+        lane_isolation_enabled=lane_isolation_enabled,
     )
     with _BREAKER_LOCK:
         breaker = _ENDPOINT_BREAKERS.get(key)
@@ -246,27 +311,65 @@ def get_laya_breaker_status(
         return breaker.snapshot()
 
 
+def get_all_laya_breaker_statuses(
+    *,
+    mode: str,
+    endpoint: str = "",
+    proxy: str = "",
+    api_key: str = "",
+    astrbot_provider_id: str = "",
+    urlopen_fn=None,
+    lane_isolation_enabled: bool = True,
+) -> dict[str, dict]:
+    """Return secret-free snapshots for all three Laya isolation lanes."""
+    return {
+        lane: get_laya_breaker_status(
+            mode=mode,
+            endpoint=endpoint,
+            proxy=proxy,
+            api_key=api_key,
+            astrbot_provider_id=astrbot_provider_id,
+            urlopen_fn=urlopen_fn,
+            lane=lane,
+            lane_isolation_enabled=lane_isolation_enabled,
+        )
+        for lane in ALL_LAYA_LANES
+    }
+
+
 def reset_laya_circuit_breakers() -> None:
-    """Clear all endpoint circuit breaker states (config save, shutdown, or tests)."""
+    """Clear all endpoint circuit breaker states and lane semaphores (config save, shutdown, or tests)."""
     with _BREAKER_LOCK:
         _ENDPOINT_BREAKERS.clear()
+    with _LANE_SEMAPHORE_LOCK:
+        _LANE_SEMAPHORES.clear()
 
 
-def _breaker_failure_classification(error: LayaClientError) -> tuple[bool, bool]:
-    """Return ``(should_record, is_auth)`` for a ``LayaClientError``."""
+def _breaker_failure_classification(
+    error: LayaClientError,
+    *,
+    effective_timeout: float | None = None,
+) -> tuple[bool, bool]:
+    """Return ``(should_record, is_auth)`` for a ``LayaClientError``.
+
+    Tight caller-imposed soft deadlines (``< 1.0s``) are never counted as
+    upstream outages so a 300ms background micro-gate cannot trip a breaker.
+    """
     code = getattr(error, "code", "")
     if code == "laya_auth_failed":
         return True, True
-    if code in {"laya_inference_timeout", "laya_transport_failed", "laya_astrbot_provider_error"}:
-        return True, False
-    if code == "laya_http_error":
-        status = error_http_status(error)
-        if status is None:
-            match = _BREAKER_HTTP_TRANSIENT_RE.search(str(getattr(error, "reason", "") or ""))
-            if match is None:
-                return True, False
-            status = int(match.group(1))
-        return (status >= 500 or status in {408, 429}), False
+    if code == "laya_inference_timeout":
+        if (
+            effective_timeout is not None
+            and isinstance(effective_timeout, numbers.Real)
+            and not isinstance(effective_timeout, bool)
+            and math.isfinite(float(effective_timeout))
+            and float(effective_timeout) < _SOFT_TIMEOUT_EXEMPT_SECONDS
+        ):
+            return False, False
+        return is_circuit_breaker_failure(error), False
+    if code in {"laya_transport_failed", "laya_astrbot_provider_error", "laya_http_error"}:
+        return is_circuit_breaker_failure(error), False
     return False, False
 
 
@@ -409,7 +512,17 @@ from .astrbot_decision_compat import (
     mark_system_one_compat_cached,
     resolve_astrbot_decision_provider,
 )
-from companion_v2.decision.client import LayaClientError, error_http_status
+from companion_v2.decision.client import (
+    ALL_LAYA_LANES,
+    LANE_BACKGROUND_COMPANION,
+    LANE_BACKGROUND_MEMORY,
+    LANE_REALTIME_CHAT,
+    LayaClientError,
+    error_http_status,
+    infer_laya_lane,
+    is_circuit_breaker_failure,
+    normalize_laya_lane,
+)
 from companion_v2.decision.schemas import validate_probability_distribution
 from companion_v2.sources.privacy import redact_secret_text
 
@@ -1547,15 +1660,19 @@ class LayaDecisionClient:
     runtime_ready_fast = staticmethod(local_runtime_ready_fast)
     astrbot_decision_catalog = staticmethod(astrbot_decision_catalog)
     breaker_status = staticmethod(get_laya_breaker_status)
+    all_breaker_statuses = staticmethod(get_all_laya_breaker_statuses)
     reset_breakers = staticmethod(reset_laya_circuit_breakers)
     supports_astrbot_context = True
     supports_mutate_breaker = True
+    supports_lane_isolation = True
 
     def __init__(self, *, mode: str = "local", endpoint: str = "", api_key: str = "",
                  proxy: str = "", timeout_seconds: int = 20, local_model_path: str = "",
                  request_format: str = "native", model: str = "",
                  astrbot_context=None, astrbot_provider_id: str = "",
-                 mutate_breaker: bool = True):
+                 mutate_breaker: bool = True, lane: str = LANE_REALTIME_CHAT,
+                 lane_isolation_enabled: bool = True,
+                 foreground_max_concurrency: int = 8):
         # Same enumeration as the settings store: MODE_MODELS is the single
         # source of truth. Do not write a literal set of allowed modes here --
         # a subset silently refuses backends the settings layer accepts.
@@ -1591,6 +1708,12 @@ class LayaDecisionClient:
         self.proxy = proxy.strip()
         self.timeout_seconds = timeout_seconds
         self.mutate_breaker = bool(mutate_breaker)
+        self.lane = normalize_laya_lane(lane) or LANE_REALTIME_CHAT
+        self.lane_isolation_enabled = bool(lane_isolation_enabled)
+        fg_limit = 8
+        if isinstance(foreground_max_concurrency, int) and not isinstance(foreground_max_concurrency, bool):
+            fg_limit = max(1, min(32, foreground_max_concurrency))
+        self.foreground_max_concurrency = fg_limit
         self.last_trace = {}
 
     @property
@@ -1798,27 +1921,49 @@ class LayaDecisionClient:
                 raise
         return {"answers": answers}
 
-    def _effective_timeout(self, timeout_seconds: float | None = None) -> float:
-        effective = float(self.timeout_seconds)
-        if (timeout_seconds is not None
-                and isinstance(timeout_seconds, numbers.Real)
-                and not isinstance(timeout_seconds, bool)
-                and math.isfinite(float(timeout_seconds))
-                and float(timeout_seconds) > 0):
-            effective = min(effective, float(timeout_seconds))
-        return effective
+    def _effective_timeout(
+        self,
+        timeout_seconds: float | None = None,
+        *,
+        lane: str | None = None,
+    ) -> float:
+        """Resolve per-call timeout without clamping an explicit child to a shorter parent.
 
-    def _endpoint_breaker(self) -> _EndpointCircuitBreaker | None:
-        if self.mode == "local":
-            return None
-        key = _breaker_key(
+        Honors the explicit-child-timeout-first rule across all lanes (realtime foreground and background):
+        - ``parent=6.0, child=8.0 -> 8.0`` (never clamped by shorter parent)
+        - ``parent=6.0, child=1.5 -> 1.5`` (shorter explicit/soft timeout respected)
+        - ``parent=6.0, child=None -> 6.0`` (inherits parent timeout)
+        """
+        from companion_v2.decision.client import resolve_effective_timeout
+
+        return resolve_effective_timeout(self.timeout_seconds, timeout_seconds)
+
+    def _lane_concurrency_limit(self, lane: str) -> int:
+        if lane == LANE_REALTIME_CHAT:
+            return self.foreground_max_concurrency
+        return 2
+
+    def _lane_key(self, lane: str) -> tuple[str, str, str, str, str]:
+        return _breaker_key(
             mode=self.mode,
             endpoint=self.endpoint,
             proxy=self.proxy,
             api_key=self.api_key,
             astrbot_provider_id=self.astrbot_provider_id,
+            lane=lane,
+            lane_isolation_enabled=self.lane_isolation_enabled,
         )
-        return _get_endpoint_breaker(key)
+
+    def _endpoint_breaker(self, *, lane: str | None = None) -> _EndpointCircuitBreaker | None:
+        if self.mode == "local":
+            return None
+        resolved_lane = normalize_laya_lane(lane) or self.lane
+        return _get_endpoint_breaker(self._lane_key(resolved_lane))
+
+    def _lane_semaphore(self, lane: str) -> asyncio.Semaphore | None:
+        if self.mode == "local" or not self.lane_isolation_enabled:
+            return None
+        return _get_lane_semaphore(self._lane_key(lane), self._lane_concurrency_limit(lane))
 
     async def _invoke(
         self,
@@ -1835,9 +1980,11 @@ class LayaDecisionClient:
         parse_with_questions: bool = False,
         bypass_breaker: bool = False,
         allow_partial: bool = False,
+        lane: str | None = None,
     ) -> tuple[dict, dict | None]:
-        """Unified dispatch across all 6 modes with off-loop CUDA check and circuit breaker."""
-        effective_timeout = self._effective_timeout(timeout_seconds)
+        """Unified dispatch across all 6 modes with off-loop CUDA check, lane isolation, and circuit breaker."""
+        resolved_lane = normalize_laya_lane(lane) or self.lane
+        effective_timeout = self._effective_timeout(timeout_seconds, lane=resolved_lane)
         rendered_state = model_state if raw_state else render_model_state(model_state)
         trace_state = (
             rendered_state[:trace_state_limit]
@@ -1849,17 +1996,20 @@ class LayaDecisionClient:
             "state": trace_state,
             "questions": questions,
             "sent": False,
+            "lane": resolved_lane,
         }
         if trace_extra_request:
             request_trace.update(trace_extra_request)
+        processing_doc = (
+            dict(initial_processing)
+            if initial_processing is not None
+            else {"stages": [{"name": "request_preparation", "status": "ok"}]}
+        )
+        processing_doc["lane"] = resolved_lane
         self.last_trace = {
             "request": request_trace,
             "response": None,
-            "processing": (
-                dict(initial_processing)
-                if initial_processing is not None
-                else {"stages": [{"name": "request_preparation", "status": "ok"}]}
-            ),
+            "processing": processing_doc,
         }
 
         raw_result = None
@@ -1887,7 +2037,7 @@ class LayaDecisionClient:
             }
             return raw_result, local_runtime
 
-        breaker = self._endpoint_breaker()
+        breaker = self._endpoint_breaker(lane=resolved_lane)
         mutate_breaker = self.mutate_breaker
         is_probe = False
         if breaker is not None:
@@ -1909,44 +2059,64 @@ class LayaDecisionClient:
                         f"Laya 熔断冷却中（剩余 {remaining:.1f}s），本轮快速放行",
                     )
 
-        try:
+        async def _dispatch_remote(call_timeout: float) -> dict:
             if self.mode == "astrbot" or (self.astrbot_context is not None and self.transport is None):
                 self.last_trace["request"]["sent"] = True
                 self.last_trace["request"]["astrbot_provider_id"] = self.astrbot_provider_id or None
-                raw_result = await self._astrbot_ask(
+                result = await self._astrbot_ask(
                     rendered_state,
                     questions,
-                    timeout_seconds=effective_timeout,
+                    timeout_seconds=call_timeout,
                     images=images,
                     allow_partial=allow_partial,
                 )
                 self.last_trace["response"] = {
                     "format": "astrbot_decision",
-                    "body": _diagnostic_response_text(raw_result),
-                    "value": raw_result,
+                    "body": _diagnostic_response_text(result),
+                    "value": result,
                 }
+                return result
+            self.last_trace["request"]["sent"] = True
+            if getattr(self._post, "__func__", None) is LayaDecisionClient._post:
+                post_coro = self._post(
+                    rendered_state,
+                    questions,
+                    timeout_seconds=call_timeout,
+                    images=images,
+                )
             else:
-                self.last_trace["request"]["sent"] = True
-                if getattr(self._post, "__func__", None) is LayaDecisionClient._post:
-                    post_coro = self._post(
-                        rendered_state,
-                        questions,
-                        timeout_seconds=effective_timeout,
-                        images=images,
-                    )
-                else:
-                    post_coro = self._post(rendered_state, questions)
+                post_coro = self._post(rendered_state, questions)
+            try:
+                raw_body = await asyncio.wait_for(post_coro, timeout=call_timeout)
+            except asyncio.TimeoutError as error:
+                raise LayaClientError("laya_inference_timeout", timeout_label) from error
+            self.last_trace["response"] = {"format": "json", "body": raw_body}
+            result = self._parse_body(
+                raw_body,
+                questions=questions if parse_with_questions else None,
+                allow_partial=allow_partial,
+            )
+            self.last_trace["response"]["value"] = result
+            return result
+
+        lane_sem = self._lane_semaphore(resolved_lane)
+        deadline = monotonic() + effective_timeout
+        try:
+            if lane_sem is not None:
+                wait_budget = max(0.01, deadline - monotonic())
                 try:
-                    raw_body = await asyncio.wait_for(post_coro, timeout=effective_timeout)
+                    await asyncio.wait_for(lane_sem.acquire(), timeout=wait_budget)
                 except asyncio.TimeoutError as error:
                     raise LayaClientError("laya_inference_timeout", timeout_label) from error
-                self.last_trace["response"] = {"format": "json", "body": raw_body}
-                raw_result = self._parse_body(
-                    raw_body,
-                    questions=questions if parse_with_questions else None,
-                    allow_partial=allow_partial,
-                )
-                self.last_trace["response"]["value"] = raw_result
+                try:
+                    remaining_timeout = deadline - monotonic()
+                    if remaining_timeout <= 0.0:
+                        raise LayaClientError("laya_inference_timeout", timeout_label)
+                    raw_result = await _dispatch_remote(remaining_timeout)
+                finally:
+                    lane_sem.release()
+            else:
+                raw_result = await _dispatch_remote(effective_timeout)
         except asyncio.CancelledError:
             if breaker is not None and mutate_breaker and is_probe:
                 with _BREAKER_LOCK:
@@ -1954,7 +2124,9 @@ class LayaDecisionClient:
             raise
         except LayaClientError as error:
             if breaker is not None and mutate_breaker:
-                should_record, is_auth = _breaker_failure_classification(error)
+                should_record, is_auth = _breaker_failure_classification(
+                    error, effective_timeout=effective_timeout,
+                )
                 with _BREAKER_LOCK:
                     if should_record:
                         breaker.record_failure(error.code, is_auth=is_auth, is_probe=is_probe)
@@ -2223,6 +2395,64 @@ class LayaDecisionClient:
             timeout_label="Laya 戳一戳响应判断超时",
         )
 
+    async def classify_poke_decision(self, facts: dict, *,
+                                     timeout_seconds: float | None = None) -> dict:
+        """Single-pass dual-head poke_action + optional poke_back_intensity (0 extra RTT)."""
+        if type(facts) is not dict:
+            raise LayaClientError("laya_facts_invalid", "poke_action classification requires a facts object")
+        questions = poke_action_questions(facts, include_intensity=True)
+        allowed_actions = frozenset(questions["poke_action"]["criteria"].keys()) or POKE_ACTION_CHOICES
+        raw_result, local_runtime = await self._invoke(
+            render_poke_action_state(facts),
+            questions,
+            raw_state=False,
+            timeout_seconds=timeout_seconds,
+            timeout_label="Laya 戳一戳响应判断超时",
+            parse_with_questions=True,
+            allow_partial=True,
+        )
+        if type(raw_result) is not dict:
+            raise LayaClientError("laya_response_invalid", "Laya poke_action result is not an object")
+        answers = raw_result.get("answers")
+        action_ans = answers.get("poke_action") if type(answers) is dict else None
+        action_choice = (
+            action_ans.get("choice")
+            if type(action_ans) is dict and action_ans.get("type") == "choice" and isinstance(action_ans.get("choice"), str)
+            else None
+        )
+        if type(action_choice) is not str or action_choice not in allowed_actions:
+            raise LayaClientError("laya_contract_invalid", "Laya returned an unsupported poke_action category")
+        intensity_choice = "normal"
+        intensity_from_semantic = False
+        if "poke_back_intensity" in questions and type(answers) is dict:
+            intensity_ans = answers.get("poke_back_intensity")
+            raw_intensity = (
+                intensity_ans.get("choice")
+                if type(intensity_ans) is dict and intensity_ans.get("type") == "choice" and isinstance(intensity_ans.get("choice"), str)
+                else None
+            )
+            if raw_intensity in POKE_BACK_INTENSITY_CHOICES:
+                intensity_choice = raw_intensity
+                intensity_from_semantic = True
+        if self.mode == "local":
+            _LOCAL_READY.add(_source_key(self.local_model_path))
+        self.last_trace["processing"] = {
+            "stages": [
+                {"name": "inference", "status": "ok"},
+                {"name": "contract_conversion", "status": "ok"},
+            ],
+            "poke_action": action_choice,
+            "poke_back_intensity": intensity_choice,
+            "intensity_from_semantic": intensity_from_semantic,
+        }
+        if local_runtime is not None:
+            self.last_trace["processing"]["local_runtime"] = local_runtime
+        return {
+            "poke_action": action_choice,
+            "poke_back_intensity": intensity_choice,
+            "intensity_from_semantic": intensity_from_semantic,
+        }
+
     async def classify_poke_context_gate(self, facts: dict, *,
                                          timeout_seconds: float | None = None) -> bool:
         """Fast boolean pre-gate deciding whether Stream B should invoke the generative LLM."""
@@ -2387,6 +2617,7 @@ class LayaDecisionClient:
         timeout_seconds: float | None = None,
         images=None,
         allow_partial=False,
+        lane: str | None = None,
     ) -> dict:
         """Evaluate arbitrary bounded choice/noul/score heads across any Laya backend."""
         if not isinstance(questions, dict) or not questions:
@@ -2407,6 +2638,7 @@ class LayaDecisionClient:
             trace_extra_request={"has_images": bool(images)},
             parse_with_questions=True,
             allow_partial=bool(allow_partial),
+            lane=lane,
         )
         if type(raw_result) is not dict or type(raw_result.get("answers")) is not dict:
             raise LayaClientError("laya_response_invalid", "Laya 响应缺少 answers 对象")
@@ -2543,7 +2775,17 @@ class LayaDecisionClient:
                     f"Laya HTTP {error.code}" + (f"：{detail}" if detail else ""),
                     http_status=int(error.code),
                 ) from error
-            except (URLError, TimeoutError, OSError) as error:
+            except TimeoutError as error:
+                raise LayaClientError(
+                    "laya_inference_timeout",
+                    f"Laya 请求超时：{type(error).__name__}",
+                ) from error
+            except (URLError, OSError) as error:
+                if isinstance(error, URLError) and isinstance(getattr(error, "reason", None), TimeoutError):
+                    raise LayaClientError(
+                        "laya_inference_timeout",
+                        f"Laya 请求超时：{type(error.reason).__name__}",
+                    ) from error
                 raise LayaClientError(
                     "laya_transport_failed",
                     f"Laya 连接失败：{type(error).__name__}: {redact_secret_text(error, api_key=self.api_key, placeholder='<hidden>')}",
@@ -2608,8 +2850,9 @@ def build_laya_decision_service(
     client_factory=None,
     record_ledger: bool = True,
     mutate_breaker: bool = True,
+    default_lane: str | None = None,
 ):
-    """Shared host factory wiring LayaDecisionService with unified scope and ONNX readiness."""
+    """Shared host factory wiring LayaDecisionService with unified scope, lane isolation, and ONNX readiness."""
     from companion_v2.decision import LayaDecisionService, LayaSettingsStore
 
     resolved_scope = scope
@@ -2640,4 +2883,5 @@ def build_laya_decision_service(
         onnx_available_fn=onnx_available_fn,
         record_ledger=record_ledger,
         mutate_breaker=mutate_breaker,
+        default_lane=default_lane,
     )

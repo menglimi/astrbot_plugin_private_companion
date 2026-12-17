@@ -90,9 +90,11 @@ class PokeModelRecentContextInjectionTests(HostFixture, unittest.IsolatedAsyncio
         self.assertNotIn("刚才已用过的回应", first_notice)
 
         # Second poke in same scope sees prior reply in objective anti-repetition context.
-        second = await app.poke_reply_model.reply(ctx_a, "保持自然简短。", "poke-evt-2", poker_label="小明")
+        second = await app.poke_reply_model.reply(ctx_a, "保持自然简短。", "poke-evt-2", poker_label="小明", recent_count=2)
         self.assertEqual(second, "这会儿正好闲着呢。")
         second_notice = self.called[1].original.context.materials[0].payload
+        self.assertIn("近十分钟内第 2 次", second_notice)
+        self.assertNotIn("不必刻意升级反应", second_notice)
         self.assertIn("刚才已用过的回应", second_notice)
         self.assertIn("刚把耳机摘下来，怎么啦？", second_notice)
 

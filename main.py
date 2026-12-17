@@ -675,6 +675,7 @@ class PrivateCompanionV2StagingPlugin(Star):
             if data_root is None:
                 return None
             from .astrbot_host.laya_client import build_laya_decision_service
+            from companion_v2.decision.client import LANE_BACKGROUND_MEMORY
             session = getattr(staging, "session", None) or getattr(staging, "last_session", None)
             runtime = getattr(getattr(session, "application", None), "runtime", None) or getattr(staging, "runtime", None)
             return build_laya_decision_service(
@@ -683,6 +684,7 @@ class PrivateCompanionV2StagingPlugin(Star):
                 origin_key="external_plugin_bus",
                 astrbot_context=getattr(self, "context", None),
                 config=lambda: getattr(self, "config", None),
+                default_lane=LANE_BACKGROUND_MEMORY,
             )
         except Exception:
             return None

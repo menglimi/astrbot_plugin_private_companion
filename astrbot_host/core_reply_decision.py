@@ -714,6 +714,37 @@ async def prepare_core_reply_decision(event, prepared, *, application, now=None)
         if gate_result is not None:
             result = gate_result
     active, instruction = decision_advice(result)
+    admission = prepared.get("group_admission") if isinstance(prepared.get("group_admission"), Mapping) else {}
+    if (prepared.get("channel") == "group" and not reply_to_bot
+            and result.get("status") != "ok"
+            and active.get("action") not in SETTLED_GROUP_REPLY_ACTIONS | {"wait", "silent"}):
+        fail_reason = str(result.get("reason") or "")
+        candidate_reason = str(admission.get("reason") or "")
+        if fail_reason == "laya_circuit_open":
+            # Non-@, non-reply-to-bot group candidates back off safely while the
+            # foreground circuit breaker is open instead of fail-opening into a
+            # long main-LLM turn that blocks subsequent real @bot mentions.
+            active, instruction = {"action": "silent"}, ""
+            result = {**result, "circuit_open_backoff": True}
+        elif fail_reason == "laya_inference_timeout" and candidate_reason in {"reply_follow_up", "active_follow_up"}:
+            native = prepared.get("native_input")
+            current_speaker = str(
+                getattr(getattr(native, "principal", None), "native_account_id", "") or ""
+            ).strip()
+            last_addressed = ""
+            if isinstance(facts, Mapping):
+                returns = facts.get("recent_bot_send_returns")
+                if isinstance(returns, (list, tuple)) and returns and isinstance(returns[-1], Mapping):
+                    last_addressed = str(returns[-1].get("addressed_speaker_id") or "").strip()
+            if not last_addressed and isinstance(admission.get("continuation"), Mapping):
+                last_addressed = str(
+                    admission["continuation"].get("addressed_speaker_id")
+                    or admission["continuation"].get("speaker_id")
+                    or ""
+                ).strip()
+            if not current_speaker or not last_addressed or current_speaker != last_addressed:
+                active, instruction = {"action": "silent"}, ""
+                result = {**result, "timeout_backoff": True}
     if reply_to_bot and active.get("action") in ("wait", "silent"):
         active = {key: value for key, value in active.items() if key != "action"}
     is_group_wait = (

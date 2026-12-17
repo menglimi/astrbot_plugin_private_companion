@@ -16,6 +16,13 @@ import threading
 from time import perf_counter
 from typing import Any
 
+from .client import (
+    LANE_BACKGROUND_MEMORY,
+    LANE_REALTIME_CHAT,
+    coerce_positive_timeout,
+    infer_laya_lane,
+    normalize_laya_lane,
+)
 from .service import _default_breaker_snapshot, _default_health_24h
 
 
@@ -37,12 +44,7 @@ def _coerce_confidence(raw: Any) -> float | None:
 
 
 def _coerce_timeout_seconds(raw: Any) -> float | None:
-    if raw is None or isinstance(raw, bool) or not isinstance(raw, numbers.Real):
-        return None
-    val = float(raw)
-    if not math.isfinite(val) or val <= 0:
-        return None
-    return val
+    return coerce_positive_timeout(raw)
 
 
 class LayaDecisionPort:
@@ -60,15 +62,21 @@ class LayaDecisionPort:
         except Exception:
             return None
 
-    def breaker_state(self) -> dict[str, Any]:
-        """Return a secret-free snapshot of the active endpoint's circuit breaker."""
+    def breaker_state(self, *, lane: str | None = None) -> dict[str, Any]:
+        """Return a secret-free snapshot of the active endpoint+lane circuit breaker."""
         service = self._resolve_service()
         if service is None:
             return _default_breaker_snapshot()
         getter = getattr(service, "breaker_state", None)
         if callable(getter):
             try:
-                snap = getter()
+                if lane is not None:
+                    try:
+                        snap = getter(lane=lane)
+                    except TypeError:
+                        snap = getter()
+                else:
+                    snap = getter()
                 if isinstance(snap, Mapping):
                     return {
                         "state": str(snap.get("state") or "closed"),
@@ -113,8 +121,8 @@ class LayaDecisionPort:
             "health_24h": _default_health_24h(),
         }
 
-    def is_ready(self) -> bool:
-        """Return True iff Laya is enabled, backend-ready, and the circuit breaker is not open.
+    def is_ready(self, *, lane: str | None = None) -> bool:
+        """Return True iff Laya is enabled, backend-ready, and the requested lane breaker is not open.
 
         Uses the pure-memory ``service.is_ready_fast()`` path so hot-path callers
         (such as sibling plugins on every turn) never trigger ``health_24h()``,
@@ -123,9 +131,15 @@ class LayaDecisionPort:
         service = self._resolve_service()
         if service is None:
             return False
+        resolved_lane = normalize_laya_lane(lane) if lane is not None else None
         fast_fn = getattr(service, "is_ready_fast", None)
         if callable(fast_fn):
             try:
+                if resolved_lane is not None:
+                    try:
+                        return bool(fast_fn(lane=resolved_lane))
+                    except TypeError:
+                        return bool(fast_fn())
                 return bool(fast_fn())
             except Exception:
                 return False
@@ -136,7 +150,13 @@ class LayaDecisionPort:
             return False
         if st.get("mode") == "local" and st.get("local_runtime_state") in {"gpu_unavailable", "warming"}:
             return False
-        breaker = st.get("breaker") if isinstance(st.get("breaker"), Mapping) else self.breaker_state()
+        lane_breakers = st.get("lane_breakers")
+        if resolved_lane is not None and isinstance(lane_breakers, Mapping) and isinstance(lane_breakers.get(resolved_lane), Mapping):
+            breaker = lane_breakers[resolved_lane]
+        elif resolved_lane is not None:
+            breaker = self.breaker_state(lane=resolved_lane)
+        else:
+            breaker = st.get("breaker") if isinstance(st.get("breaker"), Mapping) else self.breaker_state()
         if str(breaker.get("state") or "closed") == "open":
             return False
         return True
@@ -149,6 +169,7 @@ class LayaDecisionPort:
         logical_source: str = "external_plugin",
         timeout_seconds: float | None = None,
         images=None,
+        lane: str | None = None,
     ) -> dict[str, Any]:
         """Run bounded custom decision heads through the shared Laya service."""
         if isinstance(timeout_seconds, bool):
@@ -157,20 +178,29 @@ class LayaDecisionPort:
         service = self._resolve_service()
         if service is None:
             return {"status": "skipped", "reason": "laya_unavailable"}
-        breaker = self.breaker_state()
+        resolved_lane = infer_laya_lane(
+            logical_source=logical_source,
+            lane=lane,
+            default_lane=LANE_BACKGROUND_MEMORY,
+        )
+        breaker = self.breaker_state(lane=resolved_lane)
         if breaker.get("state") == "open":
             return {"status": "skipped", "reason": "laya_circuit_open"}
         classify_fn = getattr(service, "classify_questions", None)
         if not callable(classify_fn):
             return {"status": "skipped", "reason": "laya_custom_questions_unsupported"}
         try:
-            coro = classify_fn(
-                state,
-                questions,
-                logical_source=str(logical_source or "external_plugin")[:64],
-                timeout_seconds=effective_timeout,
-                images=images,
-            )
+            call_kwargs: dict[str, Any] = {
+                "logical_source": str(logical_source or "external_plugin")[:64],
+                "timeout_seconds": effective_timeout,
+                "images": images,
+                "lane": resolved_lane,
+            }
+            try:
+                coro = classify_fn(state, questions, **call_kwargs)
+            except TypeError:
+                call_kwargs.pop("lane", None)
+                coro = classify_fn(state, questions, **call_kwargs)
             if effective_timeout is not None:
                 result = await asyncio.wait_for(coro, timeout=effective_timeout + 0.25)
             else:
@@ -195,6 +225,7 @@ class LayaDecisionPort:
         timeout_seconds: float | None = None,
         true_criteria: str = "",
         false_criteria: str = "",
+        lane: str | None = None,
     ) -> dict[str, Any]:
         """Ask one boolean decision question across any configured Laya backend.
 
@@ -224,6 +255,7 @@ class LayaDecisionPort:
             questions,
             logical_source=logical_source,
             timeout_seconds=timeout_seconds,
+            lane=lane,
         )
         status = result.get("status")
         if status == "skipped":

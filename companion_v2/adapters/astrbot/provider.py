@@ -14,6 +14,7 @@ import re
 from types import SimpleNamespace
 from uuid import uuid4
 
+from companion_v2.decision.client import coerce_positive_timeout
 from companion_v2.execution.models import TaskError, digest, encode
 from companion_v2.model_gateway.cache_diagnostics import signature_for_payload
 from companion_v2.model_gateway.failures import ModelFailure
@@ -930,11 +931,44 @@ class AstrBotTextProvider:
             return callable(getattr(native, "text_chat_stream", None))
         return False
 
+    def _effective_provider_timeout(self, requested_timeout):
+        """Resolve per-call provider timeout so explicit child timeouts are never clamped."""
+        parent = coerce_positive_timeout(self.config.get("timeout"))
+        if parent is None:
+            parent = coerce_positive_timeout(getattr(self.native, "timeout", None))
+        explicit = coerce_positive_timeout(requested_timeout)
+        if explicit is not None:
+            return explicit
+        return parent
+
+    def _align_native_timeout(self, native, requested_timeout):
+        """Ensure per-call native provider copies never clamp an explicit child timeout."""
+        effective = self._effective_provider_timeout(requested_timeout)
+        if effective is None:
+            return None
+        explicit = coerce_positive_timeout(requested_timeout)
+        if isinstance(getattr(native, "provider_config", None), dict):
+            if explicit is not None or "timeout" in native.provider_config:
+                native.provider_config["timeout"] = effective
+        current_attr = getattr(native, "timeout", None)
+        if isinstance(current_attr, (int, float)) and not isinstance(current_attr, bool):
+            native.timeout = effective
+        if self.kind not in ("openai", "openai_responses") and explicit is not None:
+            inner_client = getattr(native, "client", None)
+            with_options = getattr(inner_client, "with_options", None)
+            if callable(with_options):
+                try:
+                    native.client = with_options(timeout=build_provider_timeout(effective))
+                except TypeError:
+                    pass
+        return effective
+
     def _configure_openai_client(self, provider_timeout):
         """Disable SDK retries and align inner httpx timeout with the gateway budget."""
         options = {"max_retries": 0}
-        if isinstance(provider_timeout, (int, float)) and not isinstance(provider_timeout, bool) and provider_timeout > 0:
-            options["timeout"] = build_provider_timeout(provider_timeout)
+        effective = self._effective_provider_timeout(provider_timeout)
+        if effective is not None:
+            options["timeout"] = build_provider_timeout(effective)
         try:
             client = self.client.with_options(**options)
         except TypeError:
@@ -1153,6 +1187,7 @@ class AstrBotTextProvider:
             self._current()
             native = copy(self.native)
             native.provider_config = deepcopy(self.config)
+            self._align_native_timeout(native, envelope.provider_timeout_seconds)
             has_orig_anth_thinking = self.is_anthropic and hasattr(native, "thinking_config")
             orig_anth_thinking = deepcopy(getattr(native, "thinking_config", None)) if has_orig_anth_thinking else None
             if envelope.original.streaming is not None:
@@ -1616,6 +1651,7 @@ class AstrBotTextProvider:
                         reasoning_keys = ()
                         reasoning_state["active"] = False
                         native.provider_config = deepcopy(self.config)
+                        self._align_native_timeout(native, envelope.provider_timeout_seconds)
                         if has_orig_anth_thinking:
                             native.thinking_config = deepcopy(orig_anth_thinking)
                         reasoning_downgraded = True

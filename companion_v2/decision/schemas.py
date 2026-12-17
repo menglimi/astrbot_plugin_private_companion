@@ -142,6 +142,7 @@ MULTIMODAL_GATE_CHOICES = {
 }
 STATE_DELTA_CHOICES = frozenset({"yes", "no"})
 POKE_ACTION_CHOICES = frozenset({"ignore", "poke_back_only", "reply_only", "reply_and_poke_back"})
+POKE_BACK_INTENSITY_CHOICES = ("normal", "playful_burst", "super_burst")
 POKE_CONTEXT_GATE_CHOICES = frozenset({"join", "skip"})
 QZONE_GATE_CHOICES = {
     "post_worthy": frozenset({"post", "skip"}),
@@ -216,6 +217,12 @@ HEAD_SPECS: dict[str, HeadSpec] = {
     "visual_scene_worthy": HeadSpec("visual_scene_worthy", ("worthy", "skip"), "skip", "Proactive visual scene gate"),
     "state_delta_present": HeadSpec("state_delta_present", ("yes", "no"), "no", "Role state delta check"),
     "poke_action": HeadSpec("poke_action", ("ignore", "poke_back_only", "reply_only", "reply_and_poke_back"), "ignore", "Poke reaction"),
+    "poke_back_intensity": HeadSpec(
+        "poke_back_intensity",
+        POKE_BACK_INTENSITY_CHOICES,
+        "normal",
+        "Poke-back combo intensity tier",
+    ),
     "poke_context_join": HeadSpec("poke_context_join", ("join", "skip"), "skip", "Poke stream B context gate"),
     "harassment_triage": HeadSpec("harassment_triage", ("safe", "playful", "boundary_push", "harassment"), "safe", "Harassment boundary triage"),
     "image_review_rubric": HeadSpec("image_review_rubric", ("pass", "reject_artifact", "reject_mismatch", "reject_nsfw"), "pass", "Image review"),
