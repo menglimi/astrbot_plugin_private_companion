@@ -1657,10 +1657,10 @@ def _record_projection_stats(event: Any, stats: WireProjectionStats) -> None:
             state["changed_invocations"] = int(state.get("changed_invocations", 0) or 0) + 1
 
 
-def _project_model_perception(messages, event, runner, *, provider, model):
-    """Attach a short capability hint to the outbound copy of the current input only."""
+def _project_model_perception(messages, event, runner, *, provider, model, payload=None):
+    """Keep the transient capability hint aligned across both outbound representations."""
     if not isinstance(messages, list) or not messages:
-        return messages
+        return messages, payload
     from .core_reply_perception import current_model_hint
 
     try:
@@ -1669,28 +1669,35 @@ def _project_model_perception(messages, event, runner, *, provider, model):
         hint = current_model_hint(event, provider, model)
     except Exception as error:
         logger.debug("[CompanionV2] 本轮模型感知不可用 error_type=%s", type(error).__name__)
-        return messages
+        return messages, payload
     if not hint:
-        return messages
+        return messages, payload
     index = _current_turn_start(messages)
     if index == len(messages):
-        return messages
+        return messages, payload
     message = messages[index]
     content = _value(message, "content")
-    if isinstance(content, str):
+    if not isinstance(content, (str, list)):
+        return messages, payload
+    if payload is None and isinstance(content, str):
+        # Older sanitizer-only runners have no provider payload for temporary parts.
         updated = content + "\n" + hint
-    elif isinstance(content, list):
-        if isinstance(message, Mapping):
-            part = {"type": "text", "text": hint}
-        else:
-            from astrbot.core.agent.message import TextPart
-            part = TextPart(text=hint).mark_as_temp()
-        updated = [*content, part]
     else:
-        return messages
+        from astrbot.core.agent.message import TextPart
+
+        as_dict = isinstance(message, Mapping)
+        if isinstance(content, str):
+            content = [{"type": "text", "text": content}] if as_dict else [TextPart(text=content)]
+        part = TextPart(text=hint).mark_as_temp()
+        updated = [*content, part.model_dump() if as_dict else part]
+        if payload is not None:
+            # ACP restores private markers from extras after modality conversion.
+            # Keep provider JSON clean and never append to the shared request list.
+            extras = payload.get("extra_user_content_parts") or []
+            payload = {**payload, "extra_user_content_parts": [*extras, part]}
     projected = list(messages)
     projected[index] = _clone_message_update(message, "content", updated)
-    return projected
+    return projected, payload
 
 
 def _pin_read_tool_result_on_runner(runner: Any) -> None:
@@ -1777,8 +1784,9 @@ def install_core_reply_wire_projection(
                 layered_image_budget=layered_image_budget,
             )
             # A fallback attempt deliberately omits the primary request's model override.
-            projected = _project_model_perception(
+            projected, payload = _project_model_perception(
                 projected, event, runner, provider=kwargs.get("provider"), model=payload.get("model"),
+                payload=payload,
             )
             _record_projection_stats(event, stats)
             from .core_reply_thinking_recovery import recover_thinking_only_responses
@@ -1834,7 +1842,7 @@ def install_core_reply_wire_projection(
                 layered_image_budget=layered_image_budget,
             )
             request_model = getattr(getattr(runner, "req", None), "model", None)
-            projected = _project_model_perception(
+            projected, _ = _project_model_perception(
                 projected, event, runner, provider=kwargs.get("provider"),
                 model=kwargs.get("model", args[0] if args else request_model),
             )

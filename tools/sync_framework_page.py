@@ -7,6 +7,7 @@ duplicating raw JS/CSS/HTML mirrors under pages/陪伴小屋/workspaces/.
 """
 import argparse
 import hashlib
+from html import escape
 import json
 import re
 import sys
@@ -163,6 +164,15 @@ def publish(*, check=False, preview=None):
 
     index_path = SOURCE / "index.html"
     index_text = index_path.read_text(encoding="utf-8-sig")
+    # Embed this checkout's terms so an installed version never depends on main.
+    license_text = (ROOT / "LICENSE").read_text(encoding="utf-8-sig").strip()
+    index_text, count = re.subn(
+        r'<template id="companionLicense">.*?</template>',
+        lambda _: '<template id="companionLicense">' + escape(license_text, quote=False) + '</template>',
+        index_text, flags=re.DOTALL,
+    )
+    if count != 1 or not license_text:
+        raise ValueError("expected a non-empty LICENSE and one companionLicense template")
     index_text = re.sub(r"bundle\.css\?v=[^\"]+", f"bundle.css?v={bundle_hash}", index_text)
     index_text = re.sub(r'(src|href)="([^"?#]+\.(?:js|css))\?v=[0-9a-f]{12}"', _sync_asset_version, index_text)
     projected["index.html"] = emit(index_path, index_text.encode("utf-8"))

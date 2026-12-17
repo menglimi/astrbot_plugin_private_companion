@@ -26,7 +26,7 @@ from companion_v2.conversation.media.video.models import CapturedVideo, MAX_VIDE
 from .files import file_locator, prepare_file_text, MAX_FILES
 
 
-SUPPORTED_VERSIONS = frozenset(("4.27.2", "4.28.2", "4.29.0", "4.29.1", "4.30.4"))
+SUPPORTED_VERSIONS = frozenset(("4.27.2", "4.28.2", "4.29.0", "4.29.1", "4.30.4", "4.30.5"))
 # Each entry above was exercised against that release's source. The version is
 # never a gate: every host is allowed to start, the native symbols are imported
 # eagerly, and a real surface change fails loudly at import instead of being

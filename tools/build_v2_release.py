@@ -14,7 +14,7 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 CORE_ID = "astrbot_plugin_private_companion"
-VERSION = "7.6.5"
+VERSION = "7.6.6"
 RELEASE_SCHEMA = "companion.v2.release.v2"
 MARKET_MAX_BYTES = 16 * 1024 * 1024
 NATIVE_EXTENSION_FILES = {
@@ -277,7 +277,7 @@ def metadata(root):
         if not found:
             raise ValueError("metadata missing " + name + ": " + root.name)
         return found.group(1).strip().strip("\"'")
-    return {"plugin_id": field("name"), "version": field("version"),
+    return {"plugin_id": field("name"), "version": field("version"), "license": field("license"),
             "display_name": field("display_name"), "astrbot_version": field("astrbot_version")}
 
 
@@ -359,6 +359,7 @@ def build_plugin(root, directories, output):
     for path in sources(root, directories):
         relative_files[path.relative_to(root).as_posix()] = checked_payload(path, root)
     required = {"main.py", "metadata.yaml", "_conf_schema.json", "CHANGELOG.md", "pyproject.toml",
+                "LICENSE", "THIRD_PARTY_NOTICES.md",
                 "companion_v2/legacy/configuration_rules.json",
                 "pages/陪伴小屋/index.html", "pages/陪伴小屋/page-build.json",
                 NATIVE_CAPABILITY_BASELINE}

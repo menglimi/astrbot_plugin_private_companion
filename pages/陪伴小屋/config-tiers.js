@@ -114,6 +114,7 @@
 
   /* 左侧导航分区所属层级。 */
   const NAV_SECTION_TIERS = Object.freeze({
+    help: "core",
     setup: "core",
     host: "core",
     governance: "core",

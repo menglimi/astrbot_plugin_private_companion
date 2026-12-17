@@ -654,15 +654,19 @@ class AstrBot430RemainingCompatTests(unittest.IsolatedAsyncioTestCase):
             model_name="gpt-4o",
             meta=lambda: NS(id="fb-430-a", model="gpt-4o"),
         )
+        # The live inventory is authoritative. Put an eligible but unconfigured
+        # provider first so discovery alone cannot satisfy the fallback assertion.
+        other_vision = NS(
+            provider_config={"id": "other", "type": "openai_chat_completion", "modalities": ["text", "image"]},
+            model_name="other-vision",
+        )
         vid_ctx = NS(
-            get_provider_by_id=lambda pid: vid_prov if pid == "fb-430-a" else None,
-            get_all_providers=lambda: [],
+            get_all_providers=lambda: [other_vision, vid_prov],
             get_config=lambda umo=None: cfg_430,
         )
         ev = NS(unified_msg_origin="qq:FriendMessage:200", get_extra=lambda _k: None)
         routes = select_native_video_routes(NS(router=None), vid_ctx, NS(), ev, datetime.now(timezone.utc))
-        self.assertEqual(len(routes), 1)
-        self.assertIs(routes[0][0], vid_prov)
+        self.assertEqual([provider for provider, _ in routes], [vid_prov, other_vision])
 
         # provider_supports_modality catches ImportError when old symbol removed from module
         empty_main_agent = types.ModuleType("astrbot.core.astr_main_agent")

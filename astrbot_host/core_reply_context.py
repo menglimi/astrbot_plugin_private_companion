@@ -122,13 +122,17 @@ CURRENT_TIME_MEANING = (
     "current_local_time 为当前窗口时区的本轮时间；若标注 timezone_mode=\"follow_user\"（同频陪伴），"
     "你的生活时钟与昼夜作息已和该时区同步，直接按该时间感受昼夜，无需自行换算境外 UTC 时差。"
 )
+SENT_INVITATION_RULE = (
+    "演练情境不证明现实经历或约定。实际行动先确认对方意愿，按实际能力、授权和工具结果回应。"
+)
 SENT_CONTINUATION_INSTRUCTION = (
     SENT_MESSAGE_INSTRUCTION
-    + "按 delivered_at 把你刚发过的主动消息放回对话时间线，优先顺着最近还没聊完的话头或具体邀约自然往下接："
+    + "按 delivered_at 接续主动消息，优先顺着最近还没聊完的话头或具体邀约往下聊："
     "当 interaction_gap 标注 thread_state=\"awaiting_reply_to_proactive\" 且 intervening_messages=0 时，"
     "说明对方正在直接回你那条主动消息，隔了数小时或跨天也自然接回话头；"
     "若用户已另起新话题，只回最新这句，不必补答更早旧话。顺着对方的答应、婉拒或改期自然应答，只引述真实出现过的原话；"
     "回复正文直接自然开口，绝不要模仿或自行输出任何【已送达主动消息 · …】等带时间戳的方括号标签外壳。"
+    + SENT_INVITATION_RULE
 )
 LEGACY_MEMORY_INSTRUCTION = (
     "旧版迁入资料保留各自时间与来源，仅代表当时的偏好、情绪或未完话头，顺着本轮语境自然回忆，需细节时再查历史记忆。"

@@ -55,6 +55,18 @@ class WorkspaceEntryApiTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response["status"], "error")
         self.page_service.get_plugin_page_entry_config.assert_not_awaited()
 
+    async def test_view_service_receives_current_window_and_returns_the_host_path(self):
+        path = f"/api/v1/plugins/{PLUGIN_NAME}/views/陪伴小屋/_t/fresh/?asset_token=fresh"
+
+        async def get_entry(*, plugin_name, view_name, username, locale):
+            self.assertEqual((plugin_name, view_name, username, locale), (PLUGIN_NAME, "陪伴小屋", "admin", "zh-CN"))
+            return {"content_path": path}
+
+        self.page_service.get_plugin_page_entry_config = get_entry
+        response = await self.request()
+        self.assertEqual(response["status"], "ok")
+        self.assertEqual(response["data"]["content_path"], path)
+
     async def test_rejects_calls_routed_under_another_plugin_name(self):
         response = await self.request(plugin_name="another_plugin")
 

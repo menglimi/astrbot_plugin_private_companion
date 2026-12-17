@@ -1865,8 +1865,10 @@ window.CompanionProduct = (() => {
       return "工作区资源已返回，但内容不完整。请刷新插件页；若仍失败，请重新构建并加载插件包。已有数据不受影响。";
     return "工作区资源无法读取，请刷新插件页后重试；已有数据不受影响。";
   }
-  async function refreshWorkspaceAssetUrl(source) {
-    const assetUrl=new URL(source,window.location.href);
+  const cottageViewRoot = `/api/v1/plugins/${HOST}/views/${encodeURIComponent("陪伴小屋")}/_t/`;
+  const cottagePageRoot = `/api/plugin/page/content/${HOST}/${encodeURIComponent("陪伴小屋")}/`;
+
+  async function refreshPageAssetUrl(assetUrl) {
     const bridge=bridgeOf();
     if(!bridge?.apiGet) {
       const error=new Error("workspace page bridge unavailable");
@@ -1875,12 +1877,12 @@ window.CompanionProduct = (() => {
     }
     let entry;
     try {
-      entry=await bridge.apiGet("page/workspace-entry",{});
+      entry=unwrap(await bounded(bridge.apiGet("page/workspace-entry",{}),8000));
     } catch(cause) {
       const code=cause?.code||cause?.message;
       const error=new Error("workspace entry request failed");
       error.workspaceCode=code==="dashboard_identity_required"?"entry_auth"
-        :code==="Network Error"||code==="Failed to fetch"?"entry_network":"entry_request";
+        :code==="Network Error"||code==="Failed to fetch"||code==="bridge_timeout"?"entry_network":"entry_request";
       throw error;
     }
     const contentPath=entry?.content_path;
@@ -1889,16 +1891,42 @@ window.CompanionProduct = (() => {
       error.workspaceCode="entry_invalid";
       throw error;
     }
-    const entryUrlWithToken=new URL(contentPath,window.location.href);
-    const token=entryUrlWithToken.searchParams.get("asset_token");
-    if(entryUrlWithToken.origin!==assetUrl.origin||!token
-        ||!entryUrlWithToken.pathname.startsWith(`/api/plugin/page/content/${HOST}/`)) {
+    const entryUrl=new URL(contentPath,window.location.href);
+    const token=entryUrl.searchParams.get("asset_token");
+    const viewEntry=entryUrl.pathname===cottageViewRoot+encodeURIComponent(token)+"/";
+    if(entryUrl.origin!==assetUrl.origin||!token||(!viewEntry&&entryUrl.pathname!==cottagePageRoot)) {
       const error=new Error("workspace entry configuration is invalid");
       error.workspaceCode="entry_invalid";
       throw error;
     }
-    assetUrl.searchParams.set("asset_token",token);
+    // 4.29+ resolves relative scripts under the view's path. Refresh the base
+    // directory and keep the asset's own version query, including on upgrades.
+    if(viewEntry) {
+      const relative=assetUrl.pathname.match(/\/(workspace-bundles|assets)\/[^/]+$/);
+      if(!relative)throw Object.assign(new Error("invalid page asset"),{workspaceCode:"entry_invalid"});
+      assetUrl.pathname=entryUrl.pathname+relative[0].slice(1);
+      assetUrl.searchParams.delete("asset_token");
+    } else {
+      assetUrl.searchParams.set("asset_token",token);
+    }
     return assetUrl.href;
+  }
+  async function loadPageAsset(source,load) {
+    try { return await load(source); }
+    catch(error) {
+      const page=new URL(window.location.href);
+      const asset=new URL(source,page);
+      if(asset.origin!==page.origin||(!asset.pathname.startsWith(cottageViewRoot)&&!asset.searchParams.has("asset_token"))) {
+        if(error.workspaceCode==="bundle_request_failed")error.workspaceCode="bundle_missing_token";
+        throw error;
+      }
+      const refreshed=await refreshPageAssetUrl(asset);
+      try { return await load(refreshed); }
+      catch(retryError) {
+        retryError.workspaceAfterRefresh=true;
+        throw retryError;
+      }
+    }
   }
   function loadWorkspaceBundle(name) {
     const existing=window.CompanionWorkspaceBundle?.[name];
@@ -1907,21 +1935,7 @@ window.CompanionProduct = (() => {
     const template=document.querySelector(`template[data-workspace-bundle="${name}"]`);
     const source=template?.content?.querySelector("script")?.src;
     if(!source)return Promise.reject(new Error("工作区资源地址未发布"));
-    const pending=(async()=>{
-      try { return await requestWorkspaceBundle(name,source); }
-      catch(error) {
-        if(!new URL(source,window.location.href).searchParams.has("asset_token")) {
-          if(error.workspaceCode==="bundle_request_failed")error.workspaceCode="bundle_missing_token";
-          throw error;
-        }
-        const refreshedSource=await refreshWorkspaceAssetUrl(source);
-        try { return await requestWorkspaceBundle(name,refreshedSource); }
-        catch(retryError) {
-          retryError.workspaceAfterRefresh=true;
-          throw retryError;
-        }
-      }
-    })().catch(error=>{
+    const pending=loadPageAsset(source,url=>requestWorkspaceBundle(name,url)).catch(error=>{
       workspaceBundleLoads.delete(name);
       throw error;
     });
@@ -2618,7 +2632,7 @@ window.CompanionProduct = (() => {
     accounts:()=>catalog?.accounts||[], personas:()=>catalog?.personas||[],
     targetLabel,subjectLabel,platformLabel,accountLabel,roleLabel,scopeLabel,actorLabel,executorLabel,
     get manifest(){return manifest;},get data(){return data;},stateCard,stateAge,scheduleCard,regenerateSchedule,capabilityCard,growthCard,memoryCard,
-    workspace,focusWorkspace,workspaceDirtyDrafts,unmountWorkspace,mountWorkspace,workspaceAddress,providerAddress,extensionsMarkup,providersMarkup,capabilitiesMarkup,providerDetail,growthMarkup,
+    workspace,focusWorkspace,workspaceDirtyDrafts,unmountWorkspace,mountWorkspace,loadPageAsset,workspaceAddress,providerAddress,extensionsMarkup,providersMarkup,capabilitiesMarkup,providerDetail,growthMarkup,
     extension:id=>manifest?.extensions?.find(p=>p.capability_id===id),
     provider:id=>manifest?.providers?.find(p=>p.capability_id===id),
     capability:id=>manifest?.extensions?.find(p=>p.capability_id===id)||manifest?.providers?.find(p=>p.capability_id===id),

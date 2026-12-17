@@ -76,6 +76,7 @@ if(!roomHouseStyles.includes(state.roomHouseStyle)){
 }
 const navGroups = [
   ['小屋', [['life','home','house','小屋'],['life','diary','notebook-pen','日记与生活']]],
+  ['帮助', [['manage','help','message-circle-question','我有问题']]],
   ['塑造角色', [['manage','governance','user-round','自我'],['manage','identity','network','关系网'],['manage','identity-people','users-round','用户'],['manage','identity-groups','messages-square','群聊'],['manage','memory','orbit','事实与经历'],['manage','learning','graduation-cap','学习与反思']]],
   ['互动能力', [['manage','perception','scan-eye','感知'],['manage','understanding','brain-circuit','理解'],['manage','decision','brain','决策'],['manage','action','play','行动'],['manage','contact','heart-handshake','主动联系'],['manage','expression','message-square-more','表达'],['manage','output','shapes','产出']]],
    ['连接与运行', [['manage','setup','rocket','首次连接'],['manage','host','power','账号与会话'],['manage','models','sliders-horizontal','模型与连接'],['manage','maintenance','settings-2','治理与维护'],['manage','data','database','资料与维护'],['manage','appearance','palette','外观与设置']]],
@@ -1131,9 +1132,9 @@ function loadRoomEngine(){
   const source=template?.content?.querySelector('script')?.getAttribute('src')
     ||document.querySelector('script[data-voxel-engine]')?.src;
   if(!source)return Promise.reject(new Error('房间布置资源尚未发布'));
-  roomEngineLoad=new Promise((resolve,reject)=>{
+  const load=url=>new Promise((resolve,reject)=>{
     const script=document.createElement('script');
-    script.src=source;
+    script.src=url;
     script.onload=()=>{
       document.documentElement.dataset.roomAsset='';
       if(window.PrivateCompanionHomeRoom3D)resolve();
@@ -1145,7 +1146,9 @@ function loadRoomEngine(){
       reject(new Error('房间布置资源加载失败'));
     };
     document.head.appendChild(script);
-  }).finally(()=>{roomEngineLoad=null;});
+  });
+  const request=window.CompanionProduct?.loadPageAsset;
+  roomEngineLoad=(request?request(source,load):load(source)).finally(()=>{roomEngineLoad=null;});
   return roomEngineLoad;
 }
 function mountVoxelScene(mount){
@@ -1737,7 +1740,7 @@ function renderSectionPanel(id){
     contact:renderContactPage,memory:renderMemoryPage,
     models:renderModelsPage,maintenance:renderMaintenancePage,learning:renderLearningPage,
     phone:renderPhoneUsage,mobile:renderMobileConnection,
-    setup:renderSetupPage,host:renderHostPage,appearance:renderAppearancePage,
+    setup:renderSetupPage,host:renderHostPage,appearance:renderAppearancePage,help:renderHelpPage,
     all:renderAllFunctionsPage,
     data:renderData}[id];
   if(!renderer)return renderHomePanel();
@@ -1746,7 +1749,7 @@ function renderSectionPanel(id){
     : id === 'maintenance' && !['patrol', 'reply-diagnostics', 'delivery-audit', 'soul-sandbox', 'context-editor'].includes(maintenancePane)
       ? `<button class="button small shell-panel-secondary-action" type="button" data-maint-open-patrol>${I('clipboard-check')}<span>每日巡视设置</span></button>`
       : '';
-  const icon=id==='phone'?'smartphone':id==='mobile'?'link-2':'settings-2';
+  const icon=({help:'message-circle-question',phone:'smartphone',mobile:'link-2'})[id]||'settings-2';
   return panelHead(heading,subtitle,icon,button('回到小屋','data-shell-home'),headerActions)
     +`<div class="shell-panel-body">${renderer()}</div>`;
 }
@@ -2525,6 +2528,9 @@ function renderShellNavigation(){
   const navigationList=$('#navigationList');
   if(navigationList){const nextNav=navigationMarkup();if(navigationList.innerHTML!==nextNav)navigationList.innerHTML=nextNav;}
   const shell=window.CompanionShell;
+  const helpLink=$('.rail-foot [data-shell-section="help"]');
+  if(shell?.section==='help')helpLink?.setAttribute('aria-current','page');
+  else helpLink?.removeAttribute('aria-current');
   const nav=$('#shellNav');
   if(nav){
     const simplePrivate=isSimplePrivateView();
@@ -2551,14 +2557,18 @@ function renderShellNavigation(){
     syncRailTierFiltering();
     bindShellNavChrome(nav);
     window.CompanionPageMotion?.syncNavigation(nav);
-    /* 手机端导航是一条横向滚动带，直接打开某个分区时当前项可能在屏幕外。
-       只在选中分区真正变化时把当前项带到可见范围；数据刷新造成的重复绘制
-       不会打断用户手动横滑查看其它入口。 */
+    /* 只在切换分区时将选中项带入视野，避免数据刷新打断手动滚动。
+       桌面端只滚动中间的配置列表，手机端使用横向导航带。 */
     const navSelectionKey=String(shell?.section||'home');
     if(nav.dataset.selectionKey!==navSelectionKey){
       nav.dataset.selectionKey=navSelectionKey;
       requestAnimationFrame(()=>{
         if(!nav.isConnected||nav.dataset.selectionKey!==navSelectionKey)return;
+        if(activeNavLink?.isConnected&&nav.scrollHeight>nav.clientHeight+1){
+          const navRect=nav.getBoundingClientRect(),linkRect=activeNavLink.getBoundingClientRect();
+          if(linkRect.top<navRect.top)nav.scrollTop+=Math.floor(linkRect.top-navRect.top);
+          else if(linkRect.bottom>navRect.bottom)nav.scrollTop+=Math.ceil(linkRect.bottom-navRect.bottom);
+        }
         if(nav.scrollWidth<=nav.clientWidth+1){nav.scrollLeft=0;syncShellNavFade(nav);return;}
         let left=0;
         if(activeNavLink?.isConnected){
@@ -3252,6 +3262,7 @@ function renderAppearanceSurfaces(){
 }
 const manageTabs=[
   ['all','layout-grid','全部功能'],
+  ['help','message-circle-question','我有问题'],
   ['perception','scan-eye','感知'],['understanding','brain-circuit','理解'],['decision','brain','决策'],['action','play','行动'],['contact','heart-handshake','主动联系'],['expression','message-square-more','表达'],['output','shapes','产出'],['governance','user-round','自我'],
   ['identity','network','关系网'],['identity-people','users-round','用户'],['identity-groups','messages-square','群聊'],['identity-access','shield-check','访问规则'],['identity-feelings','heart-handshake','关系与情感'],['memory','orbit','事实与经历'],['learning','graduation-cap','学习与反思'],['models','sliders-horizontal','模型与连接'],['maintenance','settings-2','治理与维护'],
   ['phone','smartphone','手机使用'],['mobile','link-2','手机端连接'],
@@ -6487,6 +6498,7 @@ function renderAppearancePageOriginal(){
 }
 /* 每页一句用户语言说明它管什么；不再用「配置子类/读写合同」这类内部词汇。 */
 const manageSubtitles={
+  help:'',
   all:'按功能整理全部入口；点卡片进入主页面，点标签直接到对应分段。',
   perception:'',
   understanding:'把消息、图片与关系线索整理成可核对的理解。',
@@ -6517,6 +6529,7 @@ const manageSubtitles={
 const allFunctionsGroups=[
   ['开始与账号',[
     ['setup','rocket','开始使用','首次连接、选择对象与决定发送方式'],
+    ['help','message-circle-question','我有问题','插件 Wiki、QQ 交流群、GitHub 仓库、问题反馈与二次开发指引'],
     ['host','power','账号与会话','Bot 账号、人格映射与会话窗口'],
     ['models','sliders-horizontal','模型与连接','任务模型、备用模型与后台预算'],
     ['phone','smartphone','手机使用','ADB 设备、输入方式与操作范围'],
@@ -7661,6 +7674,130 @@ function renderMaintenancePage(){return renderMaintenancePageOriginal();}
 function renderSetupPage(){return renderSetupPageOriginal();}
 /* 2026-09-30 接回：内容清空期间这一页只渲染一句占位，实现整体保留在 renderHostPageOriginal。挂载点与挂载链从未动过，所以换回名字即可恢复。 */
 function renderHostPage(){return renderHostPageOriginal();}
+function renderHelpPage(){
+  const wiki='https://vue.syuan.org';
+  const repo='https://github.com/menglimi/astrbot_plugin_private_companion';
+  const donation='https://ifdian.net/a/xuhaun';
+  const docs=repo+'/blob/main/docs/';
+  const group='1097283005';
+  const external=(url,label,style='help-link')=>
+    `<a class="${style}" href="${url}" target="_blank" rel="noopener noreferrer"><strong>${label}</strong>${I('arrow-up-right')}</a>`;
+  const address=(value,label)=>`<div class="help-address">
+    <span class="help-value">${value}</span>
+    <button type="button" class="icon-button" data-help-copy="${label}" aria-label="复制${label}" title="复制${label}">${I('copy')}</button>
+  </div>`;
+  const guides=[
+    ['folder-tree','源码结构','定位插件入口、宿主适配层和核心逻辑',docs+'REPOSITORY_LAYOUT.md'],
+    ['panels-top-left','小屋前端','修改页面、构建资源和本地预览',repo+'/blob/main/pages/陪伴小屋/README.md'],
+    ['blocks','独立扩展','通过 CEP v2 联动，独立实现可自选许可',docs+'extension-development.md'],
+    ['git-pull-request','贡献指南','请求合入即默认认可项目许可，保留著作权',docs+'CONTRIBUTING.md'],
+  ];
+  const licenseText=$('#companionLicense')?.content?.textContent?.trim();
+  const qr=window.CompanionLocalQr?.renderSvg(wiki,{ariaLabel:'插件 Wiki 二维码'});
+  return `<div class="help-page">
+    <div class="help-start">
+      <section class="help-wiki">
+        <div>
+          <h3>
+            <a class="help-link" href="${wiki}" target="_blank" rel="noopener noreferrer">
+              <span class="help-wiki-book">${I('book-open')}</span>
+              <strong>先看插件 Wiki</strong>${I('arrow-up-right')}
+            </a>
+          </h3>
+          ${address(wiki,'Wiki 地址')}
+        </div>
+        ${qr?`<figure>${qr}<figcaption>扫码看 Wiki</figcaption></figure>`:''}
+        <div class="help-actions">
+          ${external(wiki+'/guide/quick-start/','首次配置')}
+          ${external(wiki+'/guide/config-location/','查找设置')}
+          ${external(wiki+'/guide/troubleshooting/','故障排查')}
+        </div>
+      </section>
+      <section class="help-group">
+        <h3>${I('messages-square')}QQ 交流群</h3>
+        <div class="help-address">
+          <span class="help-value">${group}</span>
+          <button type="button" class="button primary" data-help-copy="群号">${I('copy')}复制群号</button>
+        </div>
+        <p>打开 QQ，在「找群」里粘贴群号。</p>
+      </section>
+    </div>
+    <section class="help-project">
+      <div class="help-row">
+        <div>
+          <h3>${I('git-branch')}${external(repo,'GitHub 仓库')}</h3>
+          ${address(repo,'仓库地址')}
+        </div>
+        <div class="help-actions">
+          ${external(repo+'/releases','版本发布')}
+          ${external(repo+'/issues','查看已有问题')}
+        </div>
+      </div>
+      <div class="help-row">
+        <div>
+          <h3>${I('bug')}问题反馈</h3>
+          <p>请附上插件和 AstrBot 版本、出错时间、复现步骤及脱敏日志。</p>
+        </div>
+        <div class="help-actions">
+          <a href="#manage/maintenance/diagnostics" class="help-link">${I('stethoscope')}小屋诊断</a>
+          ${external(wiki+'/guide/contact/','反馈模板')}
+          ${external(repo+'/issues/new','提交 Issue','button primary')}
+        </div>
+      </div>
+      <div class="help-row help-support" id="helpSupport">
+        <div>
+          <h3>${I('coffee')}欢迎投喂或点个 Star</h3>
+          ${address(donation,'爱发电地址')}
+        </div>
+        <div class="help-actions">
+          <a class="button" href="${repo}" target="_blank" rel="noopener noreferrer">${I('star')}<strong>去点 Star</strong></a>
+          <a class="button" href="${donation}" target="_blank" rel="noopener noreferrer">${I('heart')}<strong>爱发电自愿投喂</strong></a>
+        </div>
+      </div>
+    </section>
+    <section class="help-development" id="helpDevelopment">
+      <div class="help-row">
+        <h3>${I('code-xml')}二次开发指引</h3>
+        ${external(docs+'README.md','开发文档索引')}
+      </div>
+      <aside class="help-requirements" aria-label="二次开发许可">
+        <details>
+          <summary class="help-row">
+            <strong>${I('scale')}非商业源码共享许可 1.0</strong>
+            <span>许可全文${I('chevron-down')}</span>
+          </summary>
+          ${licenseText
+            ?`<div class="help-license-text" role="region" aria-label="本版本许可全文" tabindex="0">${escapeHTML(licenseText)}</div>`
+            :external(repo+'/blob/main/LICENSE','查看仓库许可')}
+        </details>
+        <ul>
+          <li>对外提供修改版须公开源码</li>
+          <li>仅限非商业用途</li>
+          <li>仅支持自愿捐助</li>
+          <li>不得作为产品卖点</li>
+        </ul>
+      </aside>
+      <div class="help-guides">
+        ${guides.map(([icon,title,description,url])=>`
+          <a href="${url}" target="_blank" rel="noopener noreferrer">
+            ${I(icon)}<div><strong>${title}</strong><p>${description}</p></div>${I('arrow-up-right')}
+          </a>`).join('')}
+      </div>
+    </section>
+  </div>`;
+}
+
+async function copyHelpValue(button){
+  const source=button.closest('.help-address').querySelector('.help-value');
+  const label=button.dataset.helpCopy;
+  if(await copyTextSafe(source.textContent)){
+    toast(label+'已复制');
+    return;
+  }
+  window.getSelection()?.selectAllChildren(source);
+  toast('请手动复制选中的'+label);
+}
+
 function renderAppearancePage(){
   /* 容器 + 挂载点。真正的界面在 appearance-page.js。
      与旧内联面板的差别：那一版把六个主题平铺成两列，选了之后除了色卡上
@@ -7698,10 +7835,12 @@ function renderManage(){
     contact:renderContactPage,memory:renderMemoryPage,models:renderModelsPage,maintenance:renderMaintenancePage,
     phone:renderPhoneUsage,mobile:renderMobileConnection,
     learning:renderLearningPage,setup:renderSetupPage,host:renderHostPage,appearance:renderAppearancePage,data:renderData,
+    help:renderHelpPage,
   };
   const renderer=renderers[manageTab]||renderHostPage;
   if(manageTab==='learning')return `<div class="workspace workspace-learning">${renderer()}</div>`;
   if(manageTab==='output')return pageHeading(label,'',manageHeadingActions())+`<div class="workspace workspace-output">${renderer()}</div>`;
+  if(manageTab==='help')return pageHeading(label,'',manageHeadingActions())+renderer();
   return pageHeading(label,subtitle,manageHeadingActions())+`<div class="workspace">${renderer()}</div>`;
 }
 /* 首次使用：渲染壳，真正的步骤由 setup-guide.js 在挂载后填进来。
@@ -7714,6 +7853,11 @@ function renderManage(){
 function renderSetupPageOriginal(){
   return `<div id="setupGuideHost" class="setup-guide-host">${consoleLoading('正在读取设置状态…')}</div>`;
 }
+/* 两种向导都会在填写过程中重绘，提示播完后记在各自的挂载点上。 */
+document.addEventListener('animationend',event=>{
+  if(event.animationName!=='wiki-underline'||!event.target.matches('.wiki-guide-link'))return;
+  event.target.closest('#setupQuickstartHost, #setupGuideHost')?.setAttribute('data-wiki-shown','');
+});
 function mountSetupGuide(){
   const node=$('#setupGuideHost');
   if(node&&window.CompanionSetup)window.CompanionSetup.mount(node,{onState:({upgrading})=>{
@@ -8166,6 +8310,14 @@ const searchIndex=[
   ['外观与设置','主题、密度、圆角、字号、动效、配置视图与提示引导','palette','manage','appearance',{aliases:['主题','字号','圆角','动效','深色模式','放大辅助文字','记忆搭档提醒','配置视图','新手核心','新手核心 6 项','常用进阶','专家实验室']}],
   ['自定义左上角图标','上传、裁剪并更换陪伴小屋左上角品牌图标，支持一键恢复默认','image-plus','manage','appearance',{openBrandIcon:true,aliases:['自定义图标','左上角图标','面板图标','陪伴小屋图标','更换图标','brand icon','zdytb','zsjtb']}],
   ['全部功能','全局功能开关地图与分域总览','layout-grid','manage','all',{aliases:['全部功能地图','功能开关','功能总览']}],
+  ['我有问题','插件 Wiki、QQ 交流群、GitHub 仓库、问题反馈与二次开发指引','message-circle-question','manage','help',
+    {aliases:['帮助','求助','加群','QQ群','群号','交流群','Wiki','插件 Wiki','使用教程','教程','故障排查','仓库地址','GitHub','Issue','反馈','提问']}],
+  ['支持陪伴小屋','前往爱发电自愿投喂，或给 GitHub 仓库点 Star','heart','manage','help',
+    {anchor:'helpSupport',aliases:['爱发电','投喂','赞助','打赏','捐赠','Star','点星','ifdian','afdian']}],
+  ['二次开发指引','二次开发要求、源码结构、小屋前端、独立扩展与贡献指南','code-xml','manage','help',
+    {anchor:'helpDevelopment',aliases:['扩展开发','拓展开发','CEP','二次开发','贡献指南','开发文档','源码结构',
+      '二次开发要求','维护者要求','开源','公开源码','非商业用途','商用','自愿捐助','产品卖点','许可证',
+      '源码共享许可','许可全文','贡献授权','独立联动','LicenseRef-Private-Companion-NC-1.0']}],
 ];
 const configSearchLocations={
   'device.phone':{next:'manage',tab:'phone',root:'#phoneAdbWorkspace'},
@@ -9948,6 +10100,7 @@ async function openSearchPage(data){
     }
     if(opts.roomEditor&&typeof openRoomEditor==='function')openRoomEditor();
     if(opts.openBrandIcon)window.CompanionBrandIcon?.openModal?.();
+    if(opts.anchor)scrollToPageAnchor(opts.anchor);
   });
   return true;
 }
@@ -10620,6 +10773,7 @@ function openExternalUrl(url,triggerEl){
 window.CompanionExternalLink={open:openExternalUrl,isPopupSandboxed};
 document.addEventListener('click',event=>{
   const el=event.target.closest('button,a');if(!el)return;
+  if(el.dataset.helpCopy&&el.closest('.help-address')){void copyHelpValue(el);return;}
   if(el.matches?.('a[target="_blank"][href]')&&!event.defaultPrevented&&event.button===0
       &&!event.metaKey&&!event.ctrlKey&&!event.shiftKey&&!event.altKey){
     const href=el.getAttribute('href')||'';

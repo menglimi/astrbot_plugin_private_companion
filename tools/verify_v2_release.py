@@ -241,7 +241,7 @@ def verify(release, destination):
                 raise ValueError("invalid archive CRC")
             content = json.loads(archive.read(prefix + "RELEASE_FILES.json"))
             if content.get("product_version") != VERSION or any(content.get("plugin", {}).get(key) != package.get(key)
-                                                               for key in ("plugin_id", "version", "astrbot_version")):
+                                                               for key in ("plugin_id", "version", "astrbot_version", "license")):
                 raise ValueError("package metadata and release manifest disagree")
             expected = {prefix + name for name in content["files"]} | {prefix + "RELEASE_FILES.json"}
             if set(names) != expected:
@@ -267,6 +267,9 @@ def verify(release, destination):
     core = destination / CORE_ID
     import yaml
     metadata = yaml.safe_load((core / "metadata.yaml").read_text(encoding="utf-8"))
+    # Older release manifests did not include the license identifier.
+    if "license" in packages[0] and packages[0]["license"] != metadata.get("license"):
+        raise ValueError("release manifest and plugin license disagree")
     if metadata.get("repo") != "https://github.com/menglimi/astrbot_plugin_private_companion":
         raise ValueError("release metadata must preserve the public repository update source")
     schema = json.loads((core / "_conf_schema.json").read_text(encoding="utf-8"))

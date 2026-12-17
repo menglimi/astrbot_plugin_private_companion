@@ -75,6 +75,10 @@ async def run():
     # search path. A test launched from the checkout would otherwise hide this bug.
     sys.path[:] = [path for path in sys.path if Path(path or ".").resolve() != source]
     native = MultiNativeContext()
+    # AstrBot 4.30.4+ also enters the service lifecycle on failed loads and reloads.
+    if importlib.util.find_spec("astrbot.core.star.plugin_service") is not None:
+        from astrbot.core.star.plugin_service import PluginServiceRegistry
+        native.service = PluginServiceRegistry()
     native.get_registered_star = lambda name: next((item for item in star_registry if item.name == name), None)
     native.get_all_stars = lambda: list(star_registry)
     native.conversation_manager.session_conversations = {

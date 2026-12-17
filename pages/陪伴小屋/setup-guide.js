@@ -2,6 +2,7 @@
 "use strict";
 window.CompanionSetup = (() => {
   const PREFIX = "setup";
+  const WIKI_LINK = '<a class="button primary wiki-guide-link" href="https://vue.syuan.org" target="_blank" rel="noopener noreferrer">先看插件 Wiki ↗</a>';
   const SETUP_CONFIG_ENDPOINT = "/astrbot_plugin_private_companion/setup/config";
   /* 八步对齐旧版引导：基础连通 → 模型 → 人格与世界知识 → 关系教学 →
      主动功能（含私聊强度） → 日程与观察 → 群聊配置 → 主动消息测试。 */
@@ -1156,7 +1157,7 @@ window.CompanionSetup = (() => {
     return `<section class="setup-stage">
       <h3>${progressError ? "设置进度文件需要修复" : "暂时读不到设置进度"}</h3>
       <p>${escape(notice || progressErrors[progressError] || "Dashboard 与当前版本管理接口暂时没有连通。")}</p>
-      <div class="setup-actions">${button("refresh", "重新读取", {primary: true})}
+      <div class="setup-actions">${button("refresh", "重新读取")}${WIKI_LINK}
         ${progressError ? button("reset-progress", "备份并重置引导进度") : ""}</div>
     </section>`;
   }
@@ -1299,7 +1300,8 @@ window.CompanionSetup = (() => {
             <p class="setup-header-sub">按使用频率整理了 ${ADVANCED_BLOCKS.length} 组常用设置，点开即可就地调整；也可以随时复检环境或重新走一遍开箱向导。</p>
           </div>
           <div class="setup-header-actions setup-hero-primary">
-            <button type="button" class="button primary" data-setup-action="open-quickstart">🌿 极速开箱向导</button>
+            ${WIKI_LINK}
+            <button type="button" class="button" data-setup-action="open-quickstart">🌿 极速开箱向导</button>
             <button type="button" class="button" data-setup-action="check-health" ${setupHealthBusy ? "disabled" : ""}>${setupHealthBusy ? "体检中…" : "一键体检"}</button>
             ${homeButton("进入陪伴小屋")}
           </div>
@@ -1377,7 +1379,12 @@ window.CompanionSetup = (() => {
       <header class="setup-header">
         <div class="setup-header-copy"><span class="setup-kicker">我会永远陪着你</span><h2>开始使用${wizardReopened ? " · 配置向导" : ""}</h2>
           <p class="setup-header-sub">第 ${current + 1} 步 / 共 ${ORDER.length} 步 · ${escape((STEP_GROUPS.find(group => group.steps.includes(step)) || {}).title || "")} · 点击步骤可随时来回切换</p></div>
-        <div class="setup-header-actions">${wizardReopened ? `<button type="button" class="button" data-setup-action="close-wizard">返回导览总览</button>` : ""}${state.prepared ? `<button type="button" class="button" data-setup-action="advanced-open">快速配置</button>` : ""}<span class="setup-step-count">${String(current + 1).padStart(2, "0")} / ${String(ORDER.length).padStart(2, "0")}</span></div>
+        <div class="setup-header-actions">
+          ${WIKI_LINK}
+          ${wizardReopened ? `<button type="button" class="button" data-setup-action="close-wizard">返回导览总览</button>` : ""}
+          ${state.prepared ? `<button type="button" class="button" data-setup-action="advanced-open">快速配置</button>` : ""}
+          <span class="setup-step-count">${String(current + 1).padStart(2, "0")} / ${String(ORDER.length).padStart(2, "0")}</span>
+        </div>
         <div class="setup-header-progress" aria-hidden="true"><i style="width:${((current + 1) / ORDER.length * 100).toFixed(1)}%"></i></div>
       </header>
       ${renderRail(step)}<div class="setup-content${step === "model" ? " setup-question-mode" : ""}">${upgradeCard()}${content}${nextStepPreview(step)}</div>

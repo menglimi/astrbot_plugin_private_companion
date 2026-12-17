@@ -471,6 +471,40 @@ test("a rejected lazy bundle token refreshes once through AstrBot's authenticate
   assert.equal(host.srcdoc, "<p>host lazy</p>");
 });
 
+test("AstrBot view assets renew the path once and preserve the script version", async () => {
+  const view = `/api/v1/plugins/${HOST}/views/${encodeURIComponent("陪伴小屋")}/_t/`;
+  const h = await harness(null, [], {
+    lazyBundles: true, failWorkspaceLoads: 1,
+    workspaceAssetUrl: `http://localhost${view}old/workspace-bundles/life.js?v=123`,
+    workspaceEntry: {status: "ok", data: {content_path: view + "fresh/?asset_token=fresh"}},
+  });
+  h.frames.splice(0);
+  const life = h.addFrame("life");
+  h.product.mountWorkspace();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(h.loadedScripts.length, 2);
+  assert.equal(h.loadedScripts[1].src, `http://localhost${view}fresh/workspace-bundles/life.js?v=123`);
+  assert.equal(h.calls.filter(call => call.endpoint === "page/workspace-entry").length, 1);
+  assert.equal(life.srcdoc, "<p>life lazy</p>");
+  await h.events.message({source: life.contentWindow, data: {channel: "companion-workspace", kind: "ready"}});
+});
+
+test("a view retry rejects another plugin's page and stops after one renewed download", async () => {
+  const view = `/api/v1/plugins/${HOST}/views/${encodeURIComponent("陪伴小屋")}/_t/`;
+  const source = view + "old/assets/voxel-room.js?v=abc";
+  for (const root of [view, view.replace(HOST, "other_plugin")]) {
+    const h = await harness(null, [], {workspaceEntry: {content_path: root + "fresh/?asset_token=fresh"}});
+    const attempts = [];
+    await assert.rejects(h.product.loadPageAsset(source, async url => {
+      attempts.push(url);
+      throw new Error("unavailable");
+    }));
+    assert.deepEqual(attempts, root === view
+      ? [source, `http://localhost${view}fresh/assets/voxel-room.js?v=abc`] : [source]);
+    assert.equal(h.calls.filter(call => call.endpoint === "page/workspace-entry").length, 1);
+  }
+});
+
 test("a denied workspace token refresh explains that the dashboard session must be renewed", async () => {
   const h = await harness(null, [], {lazyBundles: true, failWorkspaceLoads: 1,
     workspaceAssetUrl: "http://localhost/workspace-bundles/host.js?v=test&asset_token=stale",

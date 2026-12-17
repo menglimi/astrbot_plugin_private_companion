@@ -127,7 +127,8 @@
         ['模型与连接', '任务模型与备用模型', 'sliders-horizontal', '#manage/models'],
         ['手机使用', 'ADB 设备与操作权限', 'smartphone', '#manage/phone'],
         ['手机端连接', '陪伴终端与网关', 'link-2', '#manage/mobile'],
-        ['外观与设置', '主题与显示设置', 'palette', '#manage/appearance']
+        ['外观与设置', '主题与显示设置', 'palette', '#manage/appearance'],
+        ['我有问题', 'Wiki、QQ 交流群、GitHub 仓库、问题反馈与二次开发指引', 'message-circle-question', '#manage/help']
       ]],
       ['人物与关系', [
         ['关系网', '用户与群聊的连接', 'network', '#manage/identity'],
@@ -162,14 +163,29 @@
         ['资料与维护', '存储、备份与迁移', 'database', '#manage/data', [['存储', 'storage'], ['备份', 'backup'], ['迁移', 'migration']]]
       ]]
     ];
+    const viewRoot = '/api/v1/plugins/astrbot_plugin_private_companion/views/' + encodeURIComponent('陪伴小屋') + '/_t/';
+    const pageRoot = '/api/plugin/page/content/astrbot_plugin_private_companion/' + encodeURIComponent('陪伴小屋') + '/';
     const token = new URLSearchParams(location.search).get('asset_token') || '';
     function pageHref(route) {
       const [path, hash] = ('./' + route).split('#');
       return path + (token ? '?asset_token=' + encodeURIComponent(token) : '') + '#' + hash;
     }
-    async function returnHome(event) {
-      if (!token || !window.AstrBotPluginPage?.apiGet) return;
+    function refreshedPageHref(entry, route) {
+      const entryUrl = new URL(entry?.content_path ?? entry?.data?.content_path, location.href);
+      const freshToken = entryUrl.searchParams.get('asset_token');
+      if (entryUrl.origin !== new URL(location.href).origin || !freshToken
+          || (entryUrl.pathname !== pageRoot && entryUrl.pathname !== viewRoot + encodeURIComponent(freshToken) + '/'))
+        throw new Error('invalid page entry');
+      const home = new URL('index.html', entryUrl);
+      home.searchParams.set('asset_token', freshToken);
+      home.hash = route;
+      return home.href;
+    }
+    async function openPage(event) {
+      if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+      if (!window.AstrBotPluginPage?.apiGet || (!token && !new URL(location.href).pathname.startsWith(viewRoot))) return;
       event.preventDefault();
+      const route = event.currentTarget?.hash || '#life';
       const notice = document.getElementById('navigationNotice');
       notice.hidden = true;
       let timeout;
@@ -184,16 +200,7 @@
             timeout = setTimeout(() => reject(new Error('page entry timeout')), 8000);
           }),
         ]);
-        const entryUrl = new URL(entry?.content_path, location.href);
-        const pageRoot = new URL('.', location.href);
-        const freshToken = entryUrl.searchParams.get('asset_token');
-        if (entryUrl.origin !== pageRoot.origin
-            || !entryUrl.pathname.startsWith('/api/plugin/page/content/astrbot_plugin_private_companion/')
-            || !freshToken) throw new Error('invalid page entry');
-        const home = new URL('index.html', entryUrl);
-        home.searchParams.set('asset_token', freshToken);
-        home.hash = 'life';
-        location.assign(home.href);
+        location.assign(refreshedPageHref(entry, route));
       } catch {
         notice.textContent = '返回授权暂时无法刷新，请从 AstrBot 插件页面重新打开陪伴小屋。';
         notice.hidden = false;
@@ -219,6 +226,7 @@
       const link = document.createElement('a');
       link.className = 'entry-link';
       link.href = pageHref(route);
+      link.addEventListener('click', openPage);
       const symbol = document.createElement('i');
       symbol.dataset.lucide = icon;
       link.append(symbol, document.createTextNode(title));
@@ -234,6 +242,7 @@
         for (const [label, section] of subs) {
           const subLink = document.createElement('a');
           subLink.href = pageHref(route + '/' + section);
+          subLink.addEventListener('click', openPage);
           subLink.textContent = label;
           subNav.append(subLink);
         }
@@ -282,8 +291,8 @@
     }
     document.getElementById('brandHome').href = pageHref('#life');
     document.getElementById('backHome').href = pageHref('#life');
-    document.getElementById('brandHome').addEventListener('click', returnHome);
-    document.getElementById('backHome').addEventListener('click', returnHome);
+    document.getElementById('brandHome').addEventListener('click', openPage);
+    document.getElementById('backHome').addEventListener('click', openPage);
     document.getElementById('searchInput').addEventListener('input', render);
     document.getElementById('themeButton').addEventListener('click', () => {
       document.documentElement.dataset.theme = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';

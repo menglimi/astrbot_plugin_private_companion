@@ -1,6 +1,6 @@
 {
   "schema": "companion.native-capability-baseline.v1",
-  "package_version": "7.6.5",
+  "package_version": "7.6.6",
   "artifact_hashes": {
     "content": "f34690a1fd4c6bb2151936db4bd91db9c04ad2a6039aa42bb199335d4fc00c93",
     "image": "59a840d2b8be607b77ab429374e03ee0a3c2ed456cd251e6eed7bbdda66b4fe4",

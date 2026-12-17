@@ -1,5 +1,10 @@
 # 我会永远陪着你
 
+> [!IMPORTANT]
+> ## 📖 [使用前请先阅读插件 Wiki](https://vue.syuan.org)
+>
+> **[10 分钟首次配置](https://vue.syuan.org/guide/quick-start/)　·　[配置在哪里](https://vue.syuan.org/guide/config-location/)　·　[故障排查](https://vue.syuan.org/guide/troubleshooting/)**
+
 <div align="center">
   <img src="./logo.png" alt="我会永远陪着你" width="180">
 </div>
@@ -10,13 +15,7 @@
 >
 > 新版本的主要更新已经完成，当前进入打磨阶段。后续会抽空对稳定版本做兼容性、性能与体验优化，优先保证已有功能稳定；除必要修复外，不频繁变更版本号。
 
-> ## 📚 **使用前请先阅读 Wiki**
->
-> **👉 [打开插件 Wiki](https://vue.syuan.org)**
->
-> 安装、配置、功能说明与常见问题可优先查阅 Wiki。7.x 版本的首次配置引导、6.7.0 升级交接与兼容边界，以本页说明及「陪伴小屋」中的实际预览为准。
->
-> 二次开发或修改源码前，请先查阅 Wiki 中的架构说明和开发约定。
+> **二次开发**　仅限非商业用途。向他人分发修改版或通过网络提供其功能时，须同步公开对应源码。仅支持自愿捐助，不得将插件或其功能作为产品卖点。[许可协议](LICENSE) · [贡献与联动](docs/CONTRIBUTING.md)
 
 **[基础与支持](#一基础信息与文档支持) · [开发者的话](#二产品定位与开发者的话) · [使用指南](#三使用指南首次使用与旧版升级) · [核心工作方式](#四核心工作方式) · [拓展能力](#五拓展能力) · [指令速查](#六聊天功能指令速查) · [数据与安全](#七数据权限与安全边界) · [开发与致谢](#八开发验证项目结构与致谢)**
 
@@ -30,7 +29,7 @@
 | --- | --- |
 | 插件名 | `astrbot_plugin_private_companion` |
 | 显示名 | 我会永远陪着你 |
-| 本仓库版本 | `7.6.5`（7.x 架构线，内部领域标识 `private_companion.v2`） |
+| 本仓库版本 | `7.6.6`（7.x 架构线，内部领域标识 `private_companion.v2`） |
 | AstrBot 版本 | `>= 4.27.2` |
 | 声明支持平台 | `aiocqhttp`（OneBot v11）、`qq_official`、`qq_official_webhook`、`weixin_oc`（个人微信）、`wechat_native`（WeChat Native）、`telegram`（私聊）、`douyin`（抖音） |
 | 管理入口 | AstrBot 插件扩展页「陪伴小屋」（支持一键关闭首页 3D 场景渲染并保留完整设置） |
@@ -42,15 +41,18 @@ WeChat Native 接入沿用 AstrBot 核心普通回复与适配器的原事件发
 
 ### 文档与支持
 
-- 使用说明：[插件 Wiki](https://vue.syuan.org)
+- 使用说明：[插件 Wiki](https://vue.syuan.org)。7.x 版本的首次配置引导、6.7.0 升级交接与兼容边界，以本页说明及「陪伴小屋」中的实际预览为准。
 - 服务余额：[NewAPI 与高级请求／提取脚本](docs/service-balance.md)
 - 开发者入口：[开发文档索引](docs/README.md) · [贡献指南](docs/CONTRIBUTING.md) · [第三方扩展开发规范](docs/extension-development.md)
 - 源代码：[GitHub 仓库](https://github.com/menglimi/astrbot_plugin_private_companion)
 - 6.7.x 稳定版备份：[只读备份仓库](https://github.com/menglimi/astrbot_plugin_private_companion_v2)
 - 问题反馈/交流群：QQ 群 `1097283005`
-- 自愿支持：[爱发电](https://ifdian.net/a/xuhaun)
 
-赞助完全自愿，不影响插件功能、更新或技术支持。请仅通过上述爱发电页面或交流群内可核验的开发者账号进行赞助。
+### 喜欢陪伴小屋？
+
+欢迎给仓库点一颗 **Star**，也可以在爱发电投喂一杯咖啡。每一份支持都是对维护者的鼓励。**[⭐ 去 GitHub 点 Star](https://github.com/menglimi/astrbot_plugin_private_companion) · [☕ 去爱发电投喂](https://ifdian.net/a/xuhaun)**
+
+投喂完全自愿，不影响插件功能、更新或技术支持。请仅通过上述爱发电页面或交流群内可核验的开发者账号进行捐助。
 
 ---
 
@@ -585,6 +587,8 @@ flowchart LR
 
 ## 八、开发验证、项目结构与致谢
 
+二次开发或修改源码前，请先查阅 Wiki 中的架构说明和开发约定。[插件 Wiki](https://vue.syuan.org) · [贡献指南](docs/CONTRIBUTING.md)
+
 ### 8.1 项目结构
 
 本仓库交付单一插件 `astrbot_plugin_private_companion`，内部依赖方向严格遵循 `main.py → astrbot_host → companion_v2`（核心领域包不反向导入宿主层或 AstrBot SDK）：
@@ -625,7 +629,14 @@ python -X utf8 tools/build_v2_release.py --output <安装目录以外的交付�
 
 ### 许可证
 
-本项目使用 **GNU Affero General Public License v3.0（AGPL-3.0-only）**。详见 [LICENSE](LICENSE) 和[第三方声明](THIRD_PARTY_NOTICES.md)。
+本仓库当前源码采用 **陪伴插件非商业源码共享许可协议 1.0**（`LicenseRef-Private-Companion-NC-1.0`）。[许可全文](LICENSE) · [第三方声明](THIRD_PARTY_NOTICES.md)
+
+- 仅限非商业使用。禁止销售、收费托管、付费捆绑或将插件、修改版及其功能作为产品卖点。
+- 仅支持无对价的自愿捐助。捐助不能换取使用资格、功能、额度、更新或优先服务。
+- 向他人分发修改版或通过网络提供其功能时，须同步免费公开完整对应源码，保留署名、修改说明和相同许可。
+- 请求将贡献合入主仓库，默认表示认可提交时的许可框架，并按该许可授权所提交的贡献。希望自行选择许可的开发者，可编写独立插件，通过 CEP v2 联动。[贡献指南](docs/CONTRIBUTING.md) · [独立扩展开发](docs/extension-development.md)
+
+各版本以随附的许可为准。已发布的 v7.6.5 继续适用 AGPL-3.0-only。[v7.6.5 许可原文](https://github.com/menglimi/astrbot_plugin_private_companion/blob/v7.6.5/LICENSE)
 
 ### Star History
 

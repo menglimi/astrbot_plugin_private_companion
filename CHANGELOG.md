@@ -1,3 +1,29 @@
+## 7.6.6 - 2026-12-18
+
+> [!IMPORTANT]
+> 首次使用请先看 [插件 Wiki](https://vue.syuan.org)。[首次配置](https://vue.syuan.org/guide/quick-start/) · [查找设置](https://vue.syuan.org/guide/config-location/) · [故障排查](https://vue.syuan.org/guide/troubleshooting/)
+
+> **陪伴小屋的角色功能尚处于探索阶段，目前效果不佳。**
+
+### 对话与长期记忆
+
+- 修复「本轮接入」提示在消息转换后丢失临时标记、导致 Antigravity ACP 将其计入历史并反复重建会话的问题。请搭配 ACP v0.15.4 或更高版本使用。（#1458）
+- 修复旧版记忆插件因不支持 `occurred_at` 而拒收梦境日记等记录的问题。旧接口将原始发生时间保存在元数据里。要独立记录发生时间和写入时间，请使用支持该字段的[我会牢牢记住你](https://github.com/menglimi/astrbot_plugin_memory_companion)。（#1459）
+- 接续主动消息时，提醒角色区分演练场景和真实约定，实际行动前先确认对方意愿。
+
+### 陪伴小屋
+
+- 新增「我有问题」常驻入口。Wiki 卡片依次点亮三个常用教程，提供扫码、复制地址、交流群、问题反馈和二次开发指引。首次配置与极速开箱也可直达 Wiki。
+- 补全两款小屋加载动画，移除过期素材。适配 AstrBot 4.30.5，改进页面打开较久后工作区和小屋资源的重新加载。
+
+### 许可与贡献
+
+从 v7.6.6 起采用《陪伴插件非商业源码共享许可协议 1.0》。仅限非商业用途，对外分发修改版或通过网络提供修改版功能须同步公开完整对应源码。仅支持无对价的自愿捐助，禁止将插件或其功能作为产品卖点。此前发布的版本继续适用各自随附的许可。[许可全文](https://github.com/menglimi/astrbot_plugin_private_companion/blob/v7.6.6/LICENSE)
+
+提交贡献并请求合入，默认表示认可提交时的项目许可框架。希望自行选择许可的开发者可通过 CEP v2 开发独立插件。[贡献指南](https://github.com/menglimi/astrbot_plugin_private_companion/blob/v7.6.6/docs/CONTRIBUTING.md) · [联动开发](https://github.com/menglimi/astrbot_plugin_private_companion/blob/v7.6.6/docs/extension-development.md)
+
+如果陪伴小屋帮到了你，欢迎给仓库点个 Star，或在爱发电自愿投喂一杯咖啡。[⭐ 点 Star](https://github.com/menglimi/astrbot_plugin_private_companion) · [☕ 爱发电](https://ifdian.net/a/xuhaun)
+
 ## 7.6.5 - 2026-12-17
 
 > **陪伴小屋的角色功能尚处于探索阶段，目前效果不佳。**

@@ -11,6 +11,7 @@ import ast
 import json
 import re
 import unittest
+from html import escape
 from pathlib import Path
 
 from companion_v2.product import PRODUCT_VERSION
@@ -18,6 +19,7 @@ from tools.build_v2_release import (
     NATIVE_CAPABILITY_BASELINE,
     ROOT,
     VERSION,
+    metadata,
     native_artifact_hashes,
     native_artifact_source_files,
 )
@@ -78,6 +80,21 @@ def _is_semver_literal(node: ast.AST) -> bool:
 
 
 class ReleaseVersionContractTests(unittest.TestCase):
+    def test_distribution_and_cottage_share_the_repository_license(self):
+        try:
+            import tomllib
+        except ModuleNotFoundError:  # pragma: no cover - Python 3.10 only
+            self.skipTest("tomllib requires Python 3.11+")
+        project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+        license_id = metadata(ROOT)["license"]
+        terms = (ROOT / "LICENSE").read_text(encoding="utf-8").strip()
+        self.assertIn(license_id, terms.splitlines())
+        self.assertEqual(project["license"], license_id)
+        self.assertIn("LICENSE", project["license-files"])
+        self.assertIn("THIRD_PARTY_NOTICES.md", project["license-files"])
+        page = (ROOT / "pages/陪伴小屋/index.html").read_text(encoding="utf-8")
+        self.assertIn(f'<template id="companionLicense">{escape(terms, quote=False)}</template>', page)
+
     def test_release_version_is_consistent_across_all_release_metadata(self):
         baseline = json.loads((ROOT / NATIVE_CAPABILITY_BASELINE).read_text(encoding="utf-8"))
         versions = {

@@ -46,14 +46,15 @@ HAS_ASTRBOT = importlib.util.find_spec("astrbot") is not None
 class F11NativeVersionContractTests(unittest.TestCase):
     def test_astrbot_4_30_series_is_reviewed_and_silent(self):
         self.assertIn("4.30.4", astrbot_native.SUPPORTED_VERSIONS)
+        self.assertIn("4.30.5", astrbot_native.SUPPORTED_VERSIONS)
         self.assertIn("4.30", astrbot_native.VERIFIED_SERIES)
-        for version in ("4.30.0", "4.30.1", "4.30.4", "4.30.9", "4.30.4-rc.1"):
+        for version in ("4.30.0", "4.30.1", "4.30.4", "4.30.5", "4.30.9", "4.30.4-rc.1"):
             with self.subTest(version=version):
                 astrbot_native._REPORTED_UNVERIFIED.discard(version)
                 with self.assertNoLogs("companion_v2.adapters.astrbot.native", level="WARNING"):
                     astrbot_native.check_version(version)
 
-    def test_unreviewed_4_31_still_emits_single_warning_listing_4_30_4(self):
+    def test_unreviewed_4_31_still_emits_single_warning_listing_reviewed_releases(self):
         version = "4.31.0"
         astrbot_native._REPORTED_UNVERIFIED.discard(version)
         try:
@@ -64,6 +65,7 @@ class F11NativeVersionContractTests(unittest.TestCase):
             msg = captured.records[0].getMessage()
             self.assertIn("4.31.0", msg)
             self.assertIn("4.30.4", msg)
+            self.assertIn("4.30.5", msg)
             self.assertIn("loading anyway", msg)
         finally:
             astrbot_native._REPORTED_UNVERIFIED.discard(version)

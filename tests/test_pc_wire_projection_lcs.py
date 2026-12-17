@@ -94,6 +94,7 @@ class _FakeRunner430:
         self.wire_snapshots: list[list[Message]] = []
 
     async def _recorded_responses(self, payload, *, contexts, streaming):
+        self.last_payload = payload
         self.wire_snapshots.append(list(contexts))
         yield LLMResponse(role="assistant", completion_text="ok")
 
@@ -394,6 +395,40 @@ class WireProjectionZeroRebaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("selected-model", fallback[-1].content[-1].text)
         self.assertEqual(dump_messages(messages, include_temporary=True), before)
         self.assertEqual(dump_messages(fallback), dump_messages(messages))
+
+    async def test_model_hint_is_a_temporary_extra_even_after_provider_serialization(self):
+        event = _FakeEvent()
+        turn = {"perception_options": (False, True, False)}
+        event.set_extra(CORE_REPLY_CONTEXT_EXTRA, {"prepared": turn})
+        extra = TextPart(text="前置提示").mark_as_temp()
+        runner = _FakeRunner430(event, ProviderRequest(prompt="原文"), [])
+        self.assertTrue(install_core_reply_wire_projection(event, runner.run_context))
+        self.addCleanup(restore_core_reply_wire_projection, event, runner.run_context)
+
+        for as_dict in (True, False):
+            for multipart in (True, False):
+                with self.subTest(as_dict=as_dict, multipart=multipart):
+                    content = [TextPart(text="原文"), extra] if multipart else "原文"
+                    user = Message(role="user", content=content)
+                    messages = [user.model_dump() if as_dict else user]
+                    original = copy.deepcopy(messages)
+                    extras = [extra] if multipart else []
+                    payload = {"model": "chat-model", "extra_user_content_parts": extras}
+                    for _ in range(2):
+                        async for _response in runner._recorded_responses(payload, contexts=messages, streaming=False):
+                            pass
+                        outbound = runner.last_payload["extra_user_content_parts"]
+                        self.assertEqual(outbound[:-1], extras)
+                        hint = outbound[-1]
+                        self.assertTrue(hint._no_save)
+                        self.assertIn("chat-model", hint.text)
+                        wire = runner.wire_snapshots[-1][0]
+                        parts = (wire if as_dict else wire.model_dump())["content"]
+                        self.assertEqual(parts[0], {"type": "text", "text": "原文"})
+                        self.assertEqual(parts[1:], [part.model_dump() for part in outbound])
+                        self.assertNotIn("_no_save", parts[-1])
+                    self.assertEqual(messages, original)
+                    self.assertEqual(payload["extra_user_content_parts"], [extra] if multipart else [])
 
     def test_model_perception_switches_are_independent_on_legacy_runner(self):
         event = _FakeEvent()

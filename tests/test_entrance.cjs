@@ -609,9 +609,11 @@ test("启动幕在首屏闸门关闭期间可见", () => {
     "启动幕没有写死在 index.html 里，加载慢时仍是一屏空白");
 });
 
-test("启动幕先展示体素小屋，慢加载才随机取一张动图并遵从减少动态效果", () => {
+test("启动幕预取一张随机动图，首轮播完仍在加载才接下一张，并遵从减少动态效果", () => {
   assert.match(INDEX, /class="room-boot-voxel"/);
-  assert.match(INDEX, /setTimeout\(showBootImage,1400\)/);
+  assert.ok(INDEX.indexOf('preload.as="image"') < INDEX.indexOf('href="bundle.css?'));
+  assert.match(INDEX, /clone\.onload=[\s\S]*?if\(choices\.length\)timer=window\.setTimeout\(showBootImage,3960\)/);
+  assert.match(INDEX, /clone\.onerror=showBootImage/);
   assert.match(INDEX, /clearTimeout\(timer\)[\s\S]*?boot\.remove\(\)/);
   const assets = [
     "pages/陪伴小屋/assets/room-loading-tea-coffee.webp",
@@ -630,7 +632,7 @@ test("启动幕先展示体素小屋，慢加载才随机取一张动图并遵�
   assert.match(INDEX, /<template[^>]+data-room-boot-gif="assets\/room-loading-mug\.webp[^>]*>[\s\S]*?<img[^>]+src="assets\/room-loading-mug\.webp/,
     "马克杯没有以宿主可重写的静态 src 放进 inert template");
   assert.match(INDEX, /preload\.rel\s*=\s*"preload"[\s\S]*?preload\.as\s*=\s*"image"[\s\S]*?preload\.href\s*=\s*candidate\.src[\s\S]*?fetchpriority[\s\S]*?document\.head\.appendChild\(preload\)/,
-    "启动图没有用宿主已重写的最终地址低优先级预载");
+    "启动图没有用宿主已重写的最终地址预载");
   assert.match(INDEX, /root\.dataset\.motion==="low"\|\|root\.dataset\.motion==="off"/,
     "小屋减少动态效果设置没有跳过动图");
   assert.match(INDEX, /prefers-reduced-motion: reduce/,

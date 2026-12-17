@@ -1,4 +1,4 @@
-/* Verify the cottage boot GIF while the voxel scene is still loading.
+/* Verify both animated WebPs while the voxel scene is still loading.
  * NODE_PATH and PLAYWRIGHT_EXECUTABLE_PATH may point to the local runtime.
  */
 "use strict";
@@ -12,7 +12,7 @@ const {chromium} = require("playwright");
 const ROOT = path.resolve(__dirname, "../pages/陪伴小屋");
 const TYPES = {
   ".css": "text/css; charset=utf-8",
-  ".gif": "image/gif",
+  ".webp": "image/webp",
   ".html": "text/html; charset=utf-8",
   ".jpg": "image/jpeg",
   ".js": "text/javascript; charset=utf-8",
@@ -38,22 +38,19 @@ function createServer() {
       response.setHeader("content-type", TYPES[path.extname(file)] || "application/octet-stream");
       stream.pipe(response);
     };
-    if (relative === "assets/voxel-room.js") setTimeout(send, 2500);
+    // Leave room for one complete 3960 ms animation before the scene arrives.
+    if (relative === "assets/voxel-room.js") setTimeout(send, 5600);
     else send();
   });
 }
 
 async function inspectBoot(page, url) {
   await page.goto(url, {waitUntil: "commit"});
-  /* Performance mode activates the inert stylesheet/script bundle after its
-     bridge check.  Wait for that gate before reading the boot frame; the GIF
-     can otherwise load a beat before entrance.css is present. */
-  await page.waitForFunction(() => document.documentElement.dataset.companionPerformanceReady === "");
   await page.waitForFunction(() => {
     const image = document.querySelector("#roomBootGif");
     const boot = document.querySelector(".room-boot");
     return image && boot && !image.hidden && image.complete && image.naturalWidth === 300
-      && getComputedStyle(boot).visibility === "visible";
+      && getComputedStyle(boot).visibility === "visible" && Number(getComputedStyle(image).opacity) > 0;
   });
   return page.evaluate(() => {
     const root = document.documentElement;
@@ -87,14 +84,14 @@ async function inspectBoot(page, url) {
   });
   try {
     const page = await browser.newPage({viewport: {width: 390, height: 844}});
-    const bootGifRequests = [];
+    const animationRequests = [];
     const workspaceRequests = [];
     page.on("request", request => {
-      if (/room-loading-(tea-coffee|mug)\.gif/.test(request.url())) bootGifRequests.push(request.url());
+      if (/room-loading-(tea-coffee|mug)\.webp/.test(request.url())) animationRequests.push(request.url());
       if (/workspace-bundle\.js|workspace-bundles\//.test(request.url())) workspaceRequests.push(request.url());
     });
     const visible = await inspectBoot(page, url);
-    assert.match(visible.source, /room-loading-(tea-coffee|mug)\.gif/);
+    assert.match(visible.source, /room-loading-(tea-coffee|mug)\.webp/);
     const expectedSource = new URL(visible.source, url).href;
     assert.equal(visible.preload, expectedSource);
     assert.equal(visible.imageSrc, expectedSource);
@@ -104,11 +101,14 @@ async function inspectBoot(page, url) {
     assert.equal(visible.hidden, false);
     assert.equal(visible.width, 300);
     assert.equal(visible.height, 300);
-    const initialSource = visible.source;
-    await page.waitForFunction((source) => document.documentElement.dataset.roomBootGif !== source,
-      initialSource, {timeout: 6000});
-    assert(bootGifRequests.some(source => source.includes("room-loading-tea-coffee.gif")));
-    assert(bootGifRequests.some(source => source.includes("room-loading-mug.gif")));
+    assert.deepEqual(animationRequests, [expectedSource]);
+    await page.waitForFunction((source) => {
+      const image = document.querySelector("#roomBootGif");
+      return image && image.currentSrc !== source && image.naturalWidth === 300;
+    }, expectedSource, {timeout: 6000});
+    assert.equal(animationRequests.length, 2);
+    assert(animationRequests.some(source => source.includes("room-loading-tea-coffee.webp")));
+    assert(animationRequests.some(source => source.includes("room-loading-mug.webp")));
     assert.deepEqual(workspaceRequests, [], "workspace scripts are not fetched during cottage startup");
 
     const output = process.argv[2];
@@ -116,28 +116,28 @@ async function inspectBoot(page, url) {
       await fs.mkdir(path.dirname(path.resolve(output)), {recursive: true});
       await page.screenshot({path: path.resolve(output)});
     }
+    await page.waitForSelector(".room-boot", {state: "detached", timeout: 4000});
+    assert.equal(await page.locator("#roomBootPreload").count(), 0);
     await page.close();
 
     const reduced = await browser.newPage({
       viewport: {width: 390, height: 844},
       reducedMotion: "reduce",
     });
-    const gifRequests = [];
+    const reducedRequests = [];
     reduced.on("request", request => {
-      if (/room-loading-(tea-coffee|mug)\.gif/.test(request.url())) gifRequests.push(request.url());
+      if (/room-loading-(tea-coffee|mug)\.webp/.test(request.url())) reducedRequests.push(request.url());
     });
     await reduced.goto(url, {waitUntil: "commit"});
-    await reduced.waitForFunction(() => document.documentElement.dataset.companionPerformanceReady === "");
     await reduced.waitForSelector(".room-boot");
-    await reduced.waitForTimeout(300);
     const reducedState = await reduced.evaluate(() => ({
       selected: document.documentElement.dataset.roomBootGif || "",
       hidden: document.querySelector("#roomBootGif").hidden,
       preload: !!document.querySelector('link[rel="preload"][as="image"]'),
     }));
     assert.deepEqual(reducedState, {selected: "", hidden: true, preload: false});
-    assert.deepEqual(gifRequests, []);
-    console.log(JSON.stringify({visible, bootGifRequests, workspaceRequests, reduced: reducedState, gifRequests}, null, 2));
+    assert.deepEqual(reducedRequests, []);
+    console.log(JSON.stringify({visible, animationRequests, workspaceRequests, reduced: reducedState, reducedRequests}, null, 2));
     await reduced.close();
   } finally {
     await browser.close();

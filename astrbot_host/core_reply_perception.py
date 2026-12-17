@@ -95,6 +95,7 @@ from .core_reply_context import (
     LEGACY_MEMORY_INSTRUCTION,
     PRIVATE_GROUP_CONTEXT_INSTRUCTION,
     SENT_CONTINUATION_INSTRUCTION,
+    SENT_INVITATION_RULE,
 )
 from .core_reply_mobile import (
     desktop_live_capture_window_settings,
@@ -168,6 +169,7 @@ SLIM_TRAILING_META_GROUP_MINIMAL_RULE = (
 )
 SLIM_SENT_CONTINUATION_RULE = (
     "已送达主动消息按序接回最近未完话头或邀约（awaiting_reply_to_proactive 时跨时段也自然续接），只回最新这句，不加时间戳方括号外壳。"
+    + SENT_INVITATION_RULE
 )
 SLIM_MEMORY_RULE = "私聊记忆是你与对方共度的往事，以本轮对方最新表达为先，提起旧事时直接聊事本身，不背时间戳。"
 SLIM_RELATIONSHIP_RULE = "相处印象仅用于当前一对一关系，化作心底默契自然接话，不罗列档案。"

@@ -868,7 +868,7 @@ window.CompanionQuickstartWizard = (() => {
           <h3>${esc(stepObj.title)}</h3>
         </div>
         <div class="qs-head-actions">
-          <a class="button small" href="https://vue.syuan.org" target="_blank" rel="noopener noreferrer">插件 Wiki（vue.syuan.org）</a>
+          <a class="button primary wiki-guide-link" href="https://vue.syuan.org" target="_blank" rel="noopener noreferrer">使用前先看插件 Wiki ↗</a>
           <button type="button" class="button small" data-qs-action="start-tour">界面导览</button>
           <button type="button" class="button small" data-qs-action="switch-full">切到完整分步向导</button>
         </div>

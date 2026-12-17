@@ -1,3 +1,5 @@
+向主仓库提交贡献并请求合入，默认表示认可提交时的插件许可框架，并按该许可授权贡献。若希望自行选择许可，可开发独立插件并通过 CEP v2 联动。[项目许可](https://github.com/menglimi/astrbot_plugin_private_companion/blob/main/LICENSE) · [联动指引](https://github.com/menglimi/astrbot_plugin_private_companion/blob/main/docs/extension-development.md)
+
 ## 背景
 
 <!-- 关联 Issue，并说明问题或改动动机。 -->

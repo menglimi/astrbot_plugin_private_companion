@@ -1,5 +1,15 @@
 # Third-Party Notices
 
+Third-party components retain their respective licenses. The project's
+noncommercial terms apply to the project's own work. Consult the following
+notices when distributing bundled components.
+
+- Lucide and Feather icons. [ISC and MIT notices](pages/陪伴小屋/assets/LUCIDE-LICENSE.txt)
+- Three.js and OrbitControls. [MIT license](pages/陪伴小屋/assets/THREE-LICENSE.txt) · [Renderer and font notices](pages/陪伴小屋/assets/NOTICE.txt)
+- blivedm. [MIT license](astrbot_host/native_extensions/live/blivedm/LICENSE)
+- Soullink Emotion. [MIT license](astrbot_host/native_extensions/live/vendor/soullink_emotion_engine/LICENSE)
+- Huawei Health adapter. [Provenance](astrbot_host/huawei_health/NOTICE.md) · [MIT license](astrbot_host/huawei_health/vendor/LICENSE.tricy_huawei_health.txt)
+
 This repository includes clean-room implementations and compact reference assets
 compatible with third-party open-source audio specifications and libraries.
 

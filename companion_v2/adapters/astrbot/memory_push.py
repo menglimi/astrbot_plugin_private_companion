@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+import inspect
 import logging
 
 from companion_v2.adapters.astrbot.memory_owner import read_memory_owner
@@ -274,6 +275,23 @@ def _prepare_push_fields(
     }
 
 
+def _accepts_event_time(method, bridge) -> bool:
+    """旧版 record_persona_life 和 record_proactive_message 会透传关键字给 record_event。"""
+    try:
+        params = inspect.signature(method).parameters
+        if "occurred_at" in params:
+            return True
+        if not any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            return False
+        event = getattr(bridge, "record_event", None)
+        if not callable(event) or method == event:
+            return True
+        params = inspect.signature(event).parameters
+        return "occurred_at" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    except (TypeError, ValueError):
+        return True
+
+
 class AstrBotMemoryPush:
     """窄端口实现：探一次句柄，补齐规范身份后调用通用 writer 或 ``record_*``。"""
 
@@ -332,7 +350,10 @@ class AstrBotMemoryPush:
             # 声明还在，但它这一版没有这个方法：当作对方没提供，不猜别的接口，
             # 也不退回写它的其它 API。
             return None
-        result = await method(content=_content(record), **self._arguments(record))
+        arguments = self._arguments(record)
+        if "occurred_at" in arguments and not _accepts_event_time(method, owner.handle):
+            arguments["metadata"]["occurred_at"] = arguments.pop("occurred_at")
+        result = await method(content=_content(record), **arguments)
         return result if isinstance(result, str) and result else None
 
     def _arguments(self, record: MemoryPushRecord) -> dict:

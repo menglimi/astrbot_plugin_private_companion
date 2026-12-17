@@ -96,20 +96,31 @@
       root.dataset.brandIconState="loading";
     })();
   </script>
+  <!-- 保留宿主可改写的静态 src，在样式和场景脚本之前只预取本次选中的动图。 -->
+  <template id="roomBootGifTea" data-room-boot-gif="assets/room-loading-tea-coffee.webp?v=boot-webp-20261107">
+    <img class="room-boot-gif" src="assets/room-loading-tea-coffee.webp?v=boot-webp-20261107" alt="">
+  </template>
+  <template id="roomBootGifMug" data-room-boot-gif="assets/room-loading-mug.webp?v=boot-webp-20261107">
+    <img class="room-boot-gif" src="assets/room-loading-mug.webp?v=boot-webp-20261107" alt="">
+  </template>
   <script>
-    /* 先随机挑一张启动动图。真正的 src 放在 body 里的 inert template 中，
-       让宿主页面服务能把它改写成带插件路径和 asset_token 的地址；不能在这里
-       直接给 img.src 写相对路径，因为内联脚本里的字符串不会经过宿主改写。 */
     (function(){
       var root=document.documentElement;
       var reduceMotion=root.dataset.motion==="low"||root.dataset.motion==="off"
         ||(window.matchMedia&&window.matchMedia("(prefers-reduced-motion: reduce)").matches);
       if(reduceMotion||root.dataset.performanceMode==="lite")return;
-      var choices=[
-        "assets/room-loading-tea-coffee.webp?v=boot-webp-20261107",
-        "assets/room-loading-mug.webp?v=boot-webp-20261107"
-      ];
-      root.dataset.roomBootGif=choices[Math.floor(Math.random()*choices.length)];
+      var choices=document.querySelectorAll("template[data-room-boot-gif]");
+      var selected=choices[Math.floor(Math.random()*choices.length)];
+      root.dataset.roomBootGif=selected.dataset.roomBootGif;
+      if(document.hidden)return;
+      var candidate=selected.content.firstElementChild;
+      var preload=document.createElement("link");
+      preload.id="roomBootPreload";
+      preload.rel="preload";
+      preload.as="image";
+      preload.href=candidate.src;
+      preload.setAttribute("fetchpriority","high");
+      document.head.appendChild(preload);
     })();
   </script>
   <!-- 宿主可改写静态 src。轻量模式仅在启用 3D 或打开布置工具时取用。 -->
@@ -125,7 +136,7 @@
       document.head.appendChild(preload);
     })();
   </script>
-  <link rel="stylesheet" href="bundle.css?v=20694050bc338674">
+  <link rel="stylesheet" href="bundle.css?v=4a9ba1f09e16d87c">
     <script defer src="assets/lucide.min.js"></script>
     <script defer src="theme.js?v=c9edca4a8728"></script>
     <script defer src="shell.js?v=98d5ffd1b601"></script>
@@ -135,7 +146,7 @@
     <script defer src="config-snapshot.js?v=e53cf7fbc5c8"></script>
     <script defer src="home-sidebar.js?v=e8f384a3bdeb"></script>
     <script defer src="persona-designer-memory.js?v=f450a8230ea3"></script>
-    <script defer src="product-page.js?v=2aa1290c1764"></script>
+    <script defer src="product-page.js?v=f23d35d5080a"></script>
     <script defer src="confirmation-dialog.js?v=29af9be97cf0"></script>
     <script defer src="auto-scroll-loader.js?v=ff0b7a16ed6c"></script>
     <script defer src="native-extension-management.js?v=8fd9bbbfc318"></script>
@@ -148,19 +159,19 @@
     <script defer src="migration-config-review.js?v=c7e63aeab56f"></script>
     <script defer src="migration-config-table.js?v=415a19f08c44"></script>
     <script defer src="legacy-migration-wizard.js?v=7636d3e3fc7d"></script>
-    <script defer src="quickstart-wizard.js?v=93b1953a41ee"></script>
+    <script defer src="quickstart-wizard.js?v=dd5eda9c5d01"></script>
     <script defer src="companion-tour.js?v=ddddec7889cf"></script>
-    <script defer src="setup-guide.js?v=e5d091674a56"></script>
+    <script defer src="setup-guide.js?v=f65265ca6a4a"></script>
     <script defer src="phone-setup.js?v=a521f3a97fe7"></script>
     <script defer src="phone-flow.js?v=cacfe9ec9ad2"></script>
     <script defer src="phone-usage.js?v=88ef62a8e2fe"></script>
     <script defer src="search-catalog.generated.js?v=3baddbe07429"></script>
     <script defer src="search-engine.js?v=22d30c5179b2"></script>
     <script defer src="experience-presets.js?v=db31a707bb70"></script>
-    <script defer src="config-tiers.js?v=29ee397becc4"></script>
+    <script defer src="config-tiers.js?v=bcd91376b1fc"></script>
     <script defer src="preset-diff-undo.js?v=b9e7f9600917"></script>
     <!-- 外壳先挂载，独立管理模块注册完成后由 modules-ready 补绘。 -->
-    <script defer src="app.js?v=7572e0cc1351"></script>
+    <script defer src="app.js?v=dfaf44f919af"></script>
     <script defer src="semantic-page.js?v=b32ec5badf3d"></script>
     <script defer src="perception-page.js?v=6f780a1696ea"></script>
     <script defer src="perception-native-page.js?v=f806c3ecf807"></script>
@@ -287,13 +298,6 @@
         <span class="boot-window"></span>
       </div>
       <img id="roomBootGif" class="room-boot-gif" alt="" hidden>
-      <!-- template 内的静态 src 会由宿主改写；template 本身不会提前请求两张图。 -->
-      <template id="roomBootGifTea" data-room-boot-gif="assets/room-loading-tea-coffee.webp?v=boot-webp-20261107">
-        <img class="room-boot-gif" src="assets/room-loading-tea-coffee.webp?v=boot-webp-20261107" alt="">
-      </template>
-      <template id="roomBootGifMug" data-room-boot-gif="assets/room-loading-mug.webp?v=boot-webp-20261107">
-        <img class="room-boot-gif" src="assets/room-loading-mug.webp?v=boot-webp-20261107" alt="">
-      </template>
     </div>
     <span class="room-boot-text">正在打开小屋…</span>
   </div>
@@ -302,38 +306,42 @@
       var root=document.documentElement;
       var boot=document.querySelector(".room-boot");
       var image=document.getElementById("roomBootGif");
-      var timer,preload;
+      var preload=document.getElementById("roomBootPreload");
+      var choices=Array.from(document.querySelectorAll("template[data-room-boot-gif]"));
+      var first=choices.findIndex(function(item){return item.dataset.roomBootGif===root.dataset.roomBootGif;});
+      if(first>0)choices.unshift(choices.splice(first,1)[0]);
+      var timer;
       function showBootImage(){
-        var source=root.dataset.roomBootGif;
-        if(!source||document.hidden||root.hasAttribute("data-room-ready"))return;
-        var template=Array.from(boot.querySelectorAll("template")).find(function(item){
-          return item.dataset.roomBootGif===source;
-        });
-        if(!template)return;
-        var candidate=template.content.firstElementChild;
-        preload=document.createElement("link");
-        preload.rel="preload";
-        preload.as="image";
-        preload.href=candidate.src;
-        preload.setAttribute("fetchpriority","low");
-        document.head.appendChild(preload);
-        var clone=candidate.cloneNode(true);
-        clone.id=image.id;
-        clone.hidden=false;
-        clone.onload=function(){boot.classList.add("has-boot-image");};
-        image.replaceWith(clone);
-        image=clone;
+        if(first<0||!choices.length||root.hasAttribute("data-room-ready"))return;
+        if(document.hidden){
+          document.addEventListener("visibilitychange",showBootImage,{once:true});
+          return;
+        }
+        var template=choices.shift();
+        var clone=document.importNode(template.content.firstElementChild,true);
+        clone.onload=function(){
+          if(root.hasAttribute("data-room-ready"))return;
+          clone.id=image.id;
+          image.replaceWith(clone);
+          image=clone;
+          root.dataset.roomBootGif=template.dataset.roomBootGif;
+          boot.classList.add("has-boot-image");
+          // 两份 WebP 都是 66 帧 × 60 ms。首轮结束后仍在加载才取另一张。
+          if(choices.length)timer=window.setTimeout(showBootImage,3960);
+        };
+        clone.onerror=showBootImage;
       }
       function release(){
         if(!root.hasAttribute("data-room-ready"))return;
         observer.disconnect();
         clearTimeout(timer);
+        document.removeEventListener("visibilitychange",showBootImage);
         if(preload)preload.remove();
         window.setTimeout(function(){boot.remove();},220);
       }
       var observer=new MutationObserver(release);
       observer.observe(root,{attributes:true,attributeFilter:["data-room-ready"]});
-      if(root.dataset.roomBootGif)timer=window.setTimeout(showBootImage,1400);
+      showBootImage();
       release();
     })();
   </script>
@@ -366,6 +374,9 @@
       </script>
       <div id="shellNav" class="shell-nav"></div>
       <div class="rail-foot">
+        <button class="shell-nav-link help-entry" type="button" data-shell-section="help" title="我有问题">
+          <i data-lucide="message-circle-question" aria-hidden="true"></i><strong>我有问题</strong>
+        </button>
         <button class="shell-nav-link" id="searchButton" aria-label="搜索功能与内容" title="搜索 · Ctrl / ⌘ K"><i data-lucide="search"></i><span>搜索</span></button>
         <!-- 「全部功能」浮层：小屏上左栏是一条可横滑的图标条，一次看不全；
              这个按钮把同一份导航以网格铺开。分组与标签都取自左栏（见 shell.js），
@@ -467,6 +478,53 @@
     <div id="navigationList" class="navigation-list"></div>
   </dialog>
   <div id="toast" role="status" aria-live="polite"></div>
+  <!-- 由 tools/sync_framework_page.py 从根目录 LICENSE 同步。 -->
+  <template id="companionLicense">陪伴插件非商业源码共享许可协议 1.0
+LicenseRef-Private-Companion-NC-1.0
+
+版权所有 © menglimi 及各贡献者
+
+一、适用范围与授权
+
+本协议适用于随附本协议的「我会永远陪着你」插件（astrbot_plugin_private_companion）中由项目权利人授权的代码、文档和素材，以下统称「本插件」。修改、移植本插件或将其受著作权保护的部分纳入其他作品形成的衍生作品，以下称「修改版」。
+
+在遵守本协议的条件下，各权利人就其有权许可的部分，授予你全球范围、非独占、免许可费的权利，允许你为非商业目的使用、运行、研究、复制、修改、展示和分发本插件及修改版，以及通过网络向他人提供其功能。该授权在相关著作权存续期内有效。
+
+二、公开对应源码
+
+分发本插件或修改版时，应随附本协议全文，保留原有的署名、版权和第三方许可声明。修改版应标明改动内容和日期，并按本协议同一版本向接收者授权。每位接收者可直接依照本协议行使相应权利。
+
+首次向他人分发修改版或通过网络向他人提供修改版功能时，须同步向公众免费开放该版本的完整对应源码。提供安装包、托管机器人、在线接口或群聊服务均适用。后续更新须同步公开对应版本。仅供本人使用的本地修改可自行保留。
+
+请在分发页面、随附说明或服务内的明显位置提供无需付费或申请即可访问的源码链接，并在分发或服务期间保持可用。源码须包含实际用于修改的源文件、必要的构建脚本、依赖说明和运行指引。密钥、个人配置、聊天记录及其他用户数据应从公开内容中移除，必要配置可提供脱敏示例。
+
+三、仅限非商业用途
+
+不得使用本插件或修改版直接或间接获取商业利益，包括销售、出租、收费代装或托管、付费调用、会员专享、收费捆绑、广告变现及为商业产品引流。即使单独标价为零，作为付费产品或服务的一部分提供也受本条限制。
+
+与本插件或修改版相关的资金支持仅限无对价的自愿捐助。是否捐助、捐助金额和次数均由捐助者自主决定。不得以捐助、赞助或打赏等名义收取使用费，亦不得以此换取访问资格、功能、额度、更新、优先服务或其他权益。
+
+四、不得作为产品卖点
+
+不得将本插件、修改版或其功能作为任何产品或服务的卖点，包括以其名称、界面、演示效果或联动能力吸引购买、订阅、注册或升级。为安装、配置、兼容性说明和故障排查而客观列明依赖、接口及版本信息，属于允许的技术说明。
+
+五、贡献与独立联动
+
+向本项目提交代码、文档、素材等并请求合入时，除非事先另有书面约定，默认表示你认可提交时本项目的许可框架，确认有权提交，并同意项目及其使用者按该版本的许可使用、修改和分发你的贡献。贡献者保留各自的著作权。仅报告问题、讨论需求或提出建议不会触发这项贡献授权。
+
+独立开发且仅通过公开接口（如 CEP）与本插件联动的外部插件，可自行选择其独立部分的许可。复制或改编本插件内容、部署本插件或使用联动能力进行宣传时，仍须遵守本协议相应条款。
+
+六、其他权利与历史版本
+
+第三方代码、字体、图标、素材和依赖按各自的许可使用，详见 THIRD_PARTY_NOTICES.md 及对应目录的许可文件。用户输入、个人数据及独立生成的内容不会因使用本插件而自动适用本协议。
+
+本协议仅适用于明确采用本协议的版本。已按其他许可取得的历史版本继续适用取得时的许可。法律允许你无需授权即可行使的权利不受本协议限制。
+
+七、违约与责任
+
+违反本协议时，你依据本协议取得的授权自动终止，应停止相关使用、分发和服务。已依本协议取得授权且持续守约的其他接收者，其权利不受影响。
+
+本插件按现状提供。在适用法律允许的范围内，权利人和贡献者不作任何明示或默示保证，对因使用或无法使用本插件而产生的损失不承担责任。</template>
 
 </body>
 </html>

@@ -122,7 +122,8 @@ class NativeModelTests(NativeFixture, unittest.IsolatedAsyncioTestCase):
                               instruction="维护角色数据，只输出 JSON。")
             wire = build_wire(replace(envelope, original=request))
             self.assertTrue(wire.messages[0]["content"].startswith(envelope.original.role_instruction))
-            self.assertIn("不写聊天回复", wire.messages[0]["content"])
+            self.assertTrue(wire.messages[0]["content"].endswith(
+                "仅输出合法 JSON 对象，不添加 Markdown 围栏、解释或聊天回复。"))
             self.assertNotIn("claims", wire.messages[0]["content"])
             async def respond(*_):
                 return completion('{"items":[]}')

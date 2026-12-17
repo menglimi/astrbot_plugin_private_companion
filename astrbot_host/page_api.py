@@ -423,9 +423,11 @@ class PageWebAPI:
             locale = request.headers.get("accept-language", "").split(",", 1)[0].split(";", 1)[0].strip()
             if not locale or len(locale) > 32:
                 locale = "zh-CN"
+            # AstrBot 4.29 renamed the page argument when it introduced views.
+            name_key = "view_name" if "view_name" in inspect.signature(get_entry).parameters else "page_name"
             entry = await get_entry(
                 plugin_name=plugin_name,
-                page_name="陪伴小屋",
+                **{name_key: "陪伴小屋"},
                 username=username,
                 locale=locale,
             )

@@ -171,6 +171,24 @@ class MemoryPushPortTests(MemoryPluginDeclaration, unittest.IsolatedAsyncioTestC
         self.assertEqual([call["kwargs"]["source_plugin"] for call in bridge.calls],
                          [PUSH_SOURCE_PLUGIN, PUSH_SOURCE_PLUGIN])
 
+    async def test_legacy_life_bridge_preserves_event_time_in_metadata(self):
+        class LegacyBridge(RecordingBridge):
+            async def record_persona_life(self, **kwargs):
+                return await self.record_event(**kwargs)
+
+            async def record_event(self, *, content, memory_id, source_plugin, scope, session_id,
+                                   platform, tags, metadata, visibility):
+                return await self._record("record_event", content, {"memory_id": memory_id, "metadata": metadata})
+
+        bridge = LegacyBridge()
+        sys.modules[MEMORY_OWNER_MODULE_NAMES[0]] = FakeModule(bridge)
+        record = self.record(session_id="private_companion_v2:journal:dream")
+        self.assertEqual(await memory_push_provider(None).push(record), "memory-1")
+        saved = bridge.only("record_event")["kwargs"]
+        self.assertEqual(saved["memory_id"], record.memory_id)
+        self.assertEqual(saved["metadata"]["occurred_at"], record.occurred_at)
+        self.assertNotIn("occurred_at", dict(record.metadata))
+
     async def test_two_different_records_never_collide(self):
         self.live_plugin()
         port = memory_push_provider(None)
