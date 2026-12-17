@@ -296,7 +296,7 @@ class LocalRoleTools:
         from companion_v2.agenda.calendar_tools import CalendarTools
         self.calendar = CalendarTools(calendar, messages) if calendar is not None else None
         self.weather = WeatherTools(weather_port, role_state)
-        self.web = WebSearchTools(web_search_factory)
+        self.web = WebSearchTools(web_search_factory, max_searches_resolver=self._web_search_turn_limit)
         if external is not None and external.messages is not messages:
             raise ValueError("external tools must attach to the original message owner")
         self.external = external
@@ -1209,6 +1209,24 @@ class LocalRoleTools:
         except BaseException:
             await asyncio.to_thread(self._mark_tool_call_unknown_sync, run, call)
             raise
+
+    def _web_search_turn_limit(self, context):
+        """Read configured per-turn web search ceiling for this context (defaults to 2)."""
+        try:
+            from .reply_settings import GROUP as REPLY_GROUP, PRIVATE_TOOL_DEFAULTS, ReplyConfigurationOwner, target_for
+            cfg = self.configuration
+            if cfg is not None and getattr(cfg, "registry", None) is not None and REPLY_GROUP in cfg.registry.groups:
+                field_id = REPLY_GROUP + ".web_search_max_per_turn"
+                field = cfg.registry.fields.get(field_id)
+                if field is not None:
+                    owner = cfg._owners.get(field.owner_id) or ReplyConfigurationOwner(cfg.store)
+                    snap = owner.read(target_for(context), (field,))
+                    entry = snap.fields.get(field_id)
+                    if entry is not None and type(entry.value) is int:
+                        return entry.value
+            return PRIVATE_TOOL_DEFAULTS["web_search_max_per_turn"]
+        except Exception:
+            return None
 
     async def _execute_web_search(self, run, model_call_id, call):
         _, replay, rows = await asyncio.to_thread(self._prepare_or_replay_sync, run, model_call_id, call)

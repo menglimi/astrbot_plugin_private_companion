@@ -11,9 +11,9 @@ from companion_v2.execution.models import TaskContext, TaskError, digest, requir
 from companion_v2.execution.service import outcome
 from companion_v2.conversation.reset import background_current, boundary
 from companion_v2.conversation.private_history import PrivateConversationHistory
-from companion_v2.sources.dependencies import validation_batch
+from companion_v2.sources.dependencies import active_validation_batch, validation_batch
 
-from .service import DeliveryRequest
+from .service import DeliveryRequest, OutboundDelivery
 from .media import manifest_hash, payload_hash
 
 
@@ -68,12 +68,243 @@ class BackgroundHistory:
         if cache is not None:
             yield cache
             return
-        cache = {"auth": {}, "records": {}, "dialogue": {}}
+        cache = {
+            "auth": {},
+            "records": {},
+            "dialogue": {},
+            "dialogue_snapshots": {},
+            "reset": {},
+            "delivery_rows": {},
+            "parsed_requests": {},
+            "parsed_contexts": {},
+            "receipts": {},
+            "receipt_ids_loaded": set(),
+            "actual_contexts": {},
+            "reply_recalls_checked": set(),
+            "reply_recalled": set(),
+            "reply_ref_recalled": {},
+        }
         token = self._validation.set(cache)
         try:
             yield cache
         finally:
             self._validation.reset(token)
+
+    def _reset_boundary(self, scope, at=None):
+        cache = self._validation.get()
+        if cache is not None and scope in cache["reset"]:
+            return cache["reset"][scope]
+        saved = boundary(self.runtime, scope)
+        if cache is not None:
+            cache["reset"][scope] = saved
+        batch = active_validation_batch(self.runtime, at) if at is not None else active_validation_batch(self.runtime)
+        if batch is not None and batch.active:
+            batch.extras.setdefault("reset.boundary", {})[scope] = saved
+        return saved
+
+    def _delivery_row(self, identifier):
+        cache = self._validation.get()
+        if (cache is not None and type(self.delivery)._row is OutboundDelivery._row
+                and identifier in cache["delivery_rows"]):
+            row = cache["delivery_rows"][identifier]
+            if row is None:
+                raise TaskError("delivery_not_found", "delivery record does not exist")
+            return row
+        return self.delivery._row(identifier)
+
+    def _parsed_request(self, row):
+        cache = self._validation.get()
+        identifier = row["delivery_id"]
+        if cache is not None and identifier in cache["parsed_requests"]:
+            return cache["parsed_requests"][identifier]
+        if cache is not None:
+            data = json.loads(row["request_json"])
+            ctx_doc = data["context"]
+            ctx_key_str = json.dumps(ctx_doc, sort_keys=True, separators=(",", ":"))
+            ctx = cache["parsed_contexts"].get(ctx_key_str)
+            if ctx is None:
+                ctx = TaskContext.restore(ctx_doc)
+                cache["parsed_contexts"][ctx_key_str] = ctx
+            req = DeliveryRequest(**{
+                **data,
+                "context": ctx,
+                "not_before": datetime.fromisoformat(data["not_before"]),
+                "deadline_at": datetime.fromisoformat(data["deadline_at"]),
+            })
+            cache["parsed_requests"][identifier] = req
+            return req
+        return DeliveryRequest.restore(row["request_json"])
+
+    def _actual_context(self, identifier):
+        router = getattr(self.delivery, "private_account_router", None)
+        if router is None:
+            return None
+        cache = self._validation.get()
+        if cache is not None and identifier in cache["actual_contexts"]:
+            return cache["actual_contexts"][identifier]
+        actual = router.actual_context(identifier)
+        if cache is not None:
+            cache["actual_contexts"][identifier] = actual
+        return actual
+
+    def _check_platform_message(self, scope, platform_ref):
+        if self.verify_platform_message is None:
+            return
+        cache = self._validation.get()
+        if cache is not None:
+            ref_key = (scope, platform_ref)
+            recalled = cache["reply_ref_recalled"].get(ref_key)
+            if recalled is not None:
+                if recalled:
+                    raise TaskError("message_withdrawn", "the original native message has been withdrawn")
+                return
+        from companion_v2.conversation.recalls import ConversationRecalls, MessageRecall
+        if (cache is not None
+                and getattr(self.verify_platform_message, "__func__", None) is ConversationRecalls.check_reply):
+            prefix = ConversationRecalls.platform_reference(scope, "")
+            if not (isinstance(platform_ref, str) and platform_ref.startswith(prefix)):
+                cache["reply_ref_recalled"][(scope, platform_ref)] = False
+                return
+            if not scope.is_resolved:
+                cache["reply_ref_recalled"][(scope, platform_ref)] = False
+                return
+            message_id = platform_ref[len(prefix):]
+            marker = MessageRecall.from_scope(scope, message_id, scope.account_id)
+            if marker.key in cache["reply_recalls_checked"] and marker.legacy_key in cache["reply_recalls_checked"]:
+                is_rec = marker.key in cache["reply_recalled"] or marker.legacy_key in cache["reply_recalled"]
+                cache["reply_ref_recalled"][(scope, platform_ref)] = is_rec
+                if is_rec:
+                    raise TaskError("message_withdrawn", "the original native message has been withdrawn")
+                return
+        self.verify_platform_message(scope, platform_ref)
+
+    def _prefetch_delivery_batch(self, rows, delivery_ids, context, at, *, historical=False, include_owner_prefetch=True):
+        """Batch-load delivery rows, receipts, linked routes, recalls, and owner artifacts in O(1) SQL queries."""
+        cache = self._validation.get()
+        if cache is None:
+            return
+        in_chunk = 400
+        can_cache_rows = type(self.delivery)._row is OutboundDelivery._row
+        loaded_rows = []
+        if rows is not None:
+            for row in rows:
+                loaded_rows.append(row)
+                if can_cache_rows:
+                    cache["delivery_rows"][row["delivery_id"]] = row
+        if delivery_ids is not None and can_cache_rows:
+            missing_ids = tuple(dict.fromkeys(
+                did for did in delivery_ids if isinstance(did, str) and did and did not in cache["delivery_rows"]
+            ))
+            if missing_ids:
+                for start in range(0, len(missing_ids), in_chunk):
+                    chunk = missing_ids[start:start + in_chunk]
+                    marks = ",".join("?" for _ in chunk)
+                    for row in self.runtime.read_all(
+                        f"SELECT rowid AS _rowid, * FROM background_deliveries WHERE delivery_id IN ({marks})",
+                        chunk,
+                    ):
+                        cache["delivery_rows"][row["delivery_id"]] = row
+                for did in missing_ids:
+                    cache["delivery_rows"].setdefault(did, None)
+            loaded_rows = [cache["delivery_rows"][did] for did in dict.fromkeys(delivery_ids)
+                           if cache["delivery_rows"].get(did) is not None]
+
+        if not loaded_rows:
+            return
+
+        if not historical:
+            self._reset_boundary(context.scope, at=at)
+
+        all_ids = tuple(dict.fromkeys(row["delivery_id"] for row in loaded_rows))
+
+        # 1. Batch-load receipts for all candidate deliveries.
+        if include_owner_prefetch:
+            missing_receipt_ids = tuple(did for did in all_ids if did not in cache["receipt_ids_loaded"])
+            if missing_receipt_ids:
+                for start in range(0, len(missing_receipt_ids), in_chunk):
+                    chunk = missing_receipt_ids[start:start + in_chunk]
+                    marks = ",".join("?" for _ in chunk)
+                    for rec in self.runtime.read_all(
+                        f"SELECT delivery_id, receipt_ref, receipt_json FROM background_delivery_receipts "
+                        f"WHERE delivery_id IN ({marks})",
+                        chunk,
+                    ):
+                        cache["receipts"][(rec["delivery_id"], rec["receipt_ref"])] = rec["receipt_json"]
+                cache["receipt_ids_loaded"].update(missing_receipt_ids)
+
+        # 2. Batch-load linked-account actual contexts when router is attached.
+        router = getattr(self.delivery, "private_account_router", None)
+        if router is not None and callable(getattr(router, "prefetch_actual_contexts", None)):
+            missing_router_ids = tuple(did for did in all_ids if did not in cache["actual_contexts"])
+            if missing_router_ids:
+                cache["actual_contexts"].update(router.prefetch_actual_contexts(missing_router_ids))
+
+        # 3. Parse requests once for recall batching and owner prefetch.
+        parsed_requests = []
+        for row in loaded_rows:
+            try:
+                req = self._parsed_request(row)
+            except Exception:
+                continue
+            parsed_requests.append((row, req))
+
+        # 4. Batch-check platform reply recall markers in inbox.
+        from companion_v2.conversation.recalls import CONSUMER as RECALL_CONSUMER, ConversationRecalls, MessageRecall
+        if (self.verify_platform_message is not None
+                and getattr(self.verify_platform_message, "__func__", None) is ConversationRecalls.check_reply):
+            recall_keys = []
+            ref_markers = []
+            prefix_by_scope = {}
+            for row, req in parsed_requests:
+                actual = cache["actual_contexts"].get(row["delivery_id"]) if router is not None else None
+                target_scope = (actual or req.context).scope
+                platform_ref = row["platform_ref"]
+                ref_key = (target_scope, platform_ref)
+                if ref_key in cache["reply_ref_recalled"]:
+                    continue
+                if not target_scope.is_resolved or not isinstance(platform_ref, str):
+                    cache["reply_ref_recalled"][ref_key] = False
+                    continue
+                prefix = prefix_by_scope.get(target_scope)
+                if prefix is None:
+                    prefix = ConversationRecalls.platform_reference(target_scope, "")
+                    prefix_by_scope[target_scope] = prefix
+                if not platform_ref.startswith(prefix):
+                    cache["reply_ref_recalled"][ref_key] = False
+                    continue
+                marker = MessageRecall.from_scope(target_scope, platform_ref[len(prefix):], target_scope.account_id)
+                k1, k2 = marker.key, marker.legacy_key
+                ref_markers.append((ref_key, k1, k2))
+                if k1 not in cache["reply_recalls_checked"]:
+                    recall_keys.append(k1)
+                if k2 not in cache["reply_recalls_checked"]:
+                    recall_keys.append(k2)
+            if recall_keys:
+                unique_keys = tuple(dict.fromkeys(recall_keys))
+                for start in range(0, len(unique_keys), in_chunk):
+                    chunk = unique_keys[start:start + in_chunk]
+                    marks = ",".join("?" for _ in chunk)
+                    for hit in self.runtime.read_all(
+                        f"SELECT event_id FROM inbox WHERE consumer = ? AND event_id IN ({marks})",
+                        (RECALL_CONSUMER, *chunk),
+                    ):
+                        cache["reply_recalled"].add(hit["event_id"])
+                cache["reply_recalls_checked"].update(unique_keys)
+            for ref_key, k1, k2 in ref_markers:
+                cache["reply_ref_recalled"][ref_key] = (
+                    k1 in cache["reply_recalled"] or k2 in cache["reply_recalled"]
+                )
+
+        # 5. Invoke owner-specific batch prefetch hooks (e.g. proactive contacts + native dialogue).
+        if include_owner_prefetch:
+            by_owner: dict[str, list[DeliveryRequest]] = {}
+            for _, req in parsed_requests:
+                if req.context.key == context.key:
+                    by_owner.setdefault(req.owner, []).append(req)
+            for owner_name, owner_requests in by_owner.items():
+                owner = self.delivery.owners.get(owner_name)
+                if owner is not None and owner.history_prefetch is not None:
+                    owner.history_prefetch(owner_requests, context, at)
 
     def _authorize(self, context, action, at):
         """Memoize one authorization check per capture, not once per reference."""
@@ -150,33 +381,43 @@ class BackgroundHistory:
             if body.voice_delivery_mode:
                 root["_history_voice_mode"] = body.voice_delivery_mode
             if request.owner in _NATIVE_HISTORY_SYNC_OWNERS:
-                router = getattr(self.delivery, "private_account_router", None)
-                actual = router.actual_context(identifier) if router is not None else None
+                actual = self._actual_context(identifier)
                 if actual is None or actual.key == context.key:
                     root["_history_same_window"] = True
         return root, request
 
     def _validated_history_record(self, ref, context, at, *, historical):
         identifier = ref["delivery_id"]
-        row = self.delivery._row(identifier)
-        if not historical and not background_current(self.runtime, identifier, context.scope):
-            raise TaskError("conversation_context_reset", "the background message precedes this window's reset")
+        row = self._delivery_row(identifier)
+        if not historical:
+            reset = self._reset_boundary(context.scope, at=at)
+            if reset is not None:
+                if "_rowid" in row.keys():
+                    is_current = row["_rowid"] > reset["background_sequence"]
+                else:
+                    is_current = background_current(self.runtime, identifier, context.scope)
+                if not is_current:
+                    raise TaskError("conversation_context_reset", "the background message precedes this window's reset")
         if (row["state"] != "delivered" or row["origin_key"] != context.key
                 or self.reference(row) != ref or datetime.fromisoformat(row["delivered_at"]) > at):
             raise TaskError("delivery_history_changed", "history requires its original confirmed delivery")
-        request = DeliveryRequest.restore(row["request_json"])
+        request = self._parsed_request(row)
         if self.verify_platform_message is not None:
-            router = getattr(self.delivery, "private_account_router", None)
-            actual = router.actual_context(identifier) if router is not None else None
-            self.verify_platform_message((actual or request.context).scope, row["platform_ref"])
+            actual = self._actual_context(identifier)
+            self._check_platform_message((actual or request.context).scope, row["platform_ref"])
         owner = self.delivery.owners.get(request.owner)
         if (request.context.key != context.key or request.delivery_id != identifier
                 or request.payload_hash != row["payload_hash"] or owner is None or owner.history_read is None):
             raise TaskError("delivery_history_unavailable", "history has no original authorized owner")
         self._authorize(request.context, owner.action, at)
-        receipt = self.runtime.read_one("""SELECT receipt_json FROM background_delivery_receipts
-            WHERE delivery_id = ? AND receipt_ref = ?""", (identifier, row["receipt_ref"]))
-        proof = json.loads(receipt[0]) if receipt else {}
+        cache = self._validation.get()
+        if cache is not None and identifier in cache["receipt_ids_loaded"]:
+            raw_receipt = cache["receipts"].get((identifier, row["receipt_ref"]))
+            proof = json.loads(raw_receipt) if raw_receipt else {}
+        else:
+            receipt = self.runtime.read_one("""SELECT receipt_json FROM background_delivery_receipts
+                WHERE delivery_id = ? AND receipt_ref = ?""", (identifier, row["receipt_ref"]))
+            proof = json.loads(receipt[0]) if receipt else {}
         if any(proof.get(key) != value for key, value in {
             "part_id": identifier, "operation_id": row["operation_id"], "origin_key": context.key,
             "payload_hash": row["payload_hash"], "status": "delivered", "delivered_at": row["delivered_at"],
@@ -202,7 +443,7 @@ class BackgroundHistory:
         if not item_cap or not char_cap:
             return snapshot
         scan_limit = max(item_cap, MAX_SCAN_ROUNDS)
-        reset = boundary(self.runtime, context.scope)
+        reset = self._reset_boundary(context.scope, at=at)
         bounds = (context.key, stamp(at), reset["background_sequence"] if reset is not None else 0,
                   stamp(since) if since is not None else "")
         rounds = self.runtime.read_all("""SELECT owner, json_extract(request_json, '$.logical_key') AS logical_key,
@@ -226,13 +467,14 @@ class BackgroundHistory:
         clauses = " OR ".join("(owner = ? AND json_extract(request_json, '$.logical_key') = ?)"
                               for _ in rounds)
         pair_values = tuple(value for row in rounds for value in (row["owner"], row["logical_key"]))
-        rows = self.runtime.read_all(f"""SELECT * FROM background_deliveries
+        rows = self.runtime.read_all(f"""SELECT rowid AS _rowid, * FROM background_deliveries
             WHERE origin_key = ? AND state = 'delivered' AND delivered_at <= ? AND rowid > ? AND delivered_at >= ?
               AND ({clauses}) ORDER BY delivered_at DESC, delivery_id DESC""",
             (*bounds, *pair_values))
+        self._prefetch_delivery_batch(rows, None, context, at, historical=False, include_owner_prefetch=True)
         grouped = {(row["owner"], row["logical_key"]): [] for row in rounds}
         for row in rows:
-            request = DeliveryRequest.restore(row["request_json"])
+            request = self._parsed_request(row)
             grouped.setdefault((request.owner, request.logical_key), []).append(row)
         latest = {(row["owner"], row["logical_key"]): row["latest_at"] for row in rounds}
         ordered = sorted(grouped.items(), key=lambda item: latest.get(item[0], ""), reverse=True)
@@ -244,8 +486,7 @@ class BackgroundHistory:
             if len(selected) >= item_cap:
                 break
             group_refs, group_size = [], 0
-            for row in sorted(group_rows,
-                              key=lambda item: DeliveryRequest.restore(item["request_json"]).sequence):
+            for row in sorted(group_rows, key=lambda item: self._parsed_request(item).sequence):
                 ref = self.reference(row)
                 try:
                     item = self._body(ref, context, at, validated_records=validated_records)
@@ -278,6 +519,15 @@ class BackgroundHistory:
                 or type(snapshot["references"]) is not list or len(snapshot["references"]) > MAX_REFERENCES):
             raise TaskError("delivery_history_invalid", "history snapshot belongs to another original context")
         self._references(snapshot["references"])
+        uncached_ids = [
+            ref["delivery_id"] for ref in snapshot["references"]
+            if validated_records is None
+            or (ref["delivery_id"], context.key, stamp(at), historical) not in validated_records
+        ]
+        if uncached_ids:
+            self._prefetch_delivery_batch(
+                None, uncached_ids, context, at, historical=historical, include_owner_prefetch=True,
+            )
         items = tuple(self._body(ref, context, at, historical=historical,
                                  round_metadata=round_metadata, validated_records=validated_records)
                       for ref in snapshot["references"])
@@ -491,6 +741,19 @@ class BackgroundHistory:
             self._authorize(context, "proactive.contact", at)
             if self.messages is None:
                 raise TaskError("native_history_unavailable", "native reply owner is unavailable")
+            scope = self._validation.get()
+            if scope is not None:
+                cache_key = (
+                    "verify_native_reply", context.key, stamp(at), historical,
+                    reference.get("observation_id"), reference.get("content_hash"), reference.get("observed_at"),
+                )
+                hit = scope["dialogue"].get(cache_key)
+                if hit is not None:
+                    return {**hit}
+                item = {"owner": "conversation.native_assistant",
+                        **body(self.messages, reference, context, at, historical=historical), "reference": reference}
+                scope["dialogue"][cache_key] = item
+                return {**item}
             return {"owner": "conversation.native_assistant",
                     **body(self.messages, reference, context, at, historical=historical), "reference": reference}
         if (type(reference) is not dict or set(reference) != {"part_id", "payload_hash", "receipt_ref", "delivered_at"}

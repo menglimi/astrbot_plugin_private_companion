@@ -207,7 +207,7 @@ class RoleLifeCoordinator:
         planned_minutes = recommended_sleep_minutes(settings["sleep_minutes"],
             profile["sleep_debt_minutes"], profile["workload_score"])
         next_wake = next_at + timedelta(minutes=planned_minutes) if next_at else None
-        rhythm = sleep_rhythm(now, next_at if settings["sleep_enabled"] else None, active_sleep)
+        rhythm = sleep_rhythm(now, next_at if settings["sleep_enabled"] else None, active_sleep, settings=settings)
         return {"shared": True, "owner": {"installation_id": routine.context.scope.installation_id,
                     "bot_id": routine.context.scope.bot_id, "role_id": routine.context.role_binding.role.subject_id},
             "enabled": settings["sleep_enabled"], "time": settings["sleep_time"],

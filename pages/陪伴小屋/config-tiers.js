@@ -284,6 +284,8 @@
       proactive_persona_judge_cache_minutes: "expert",
       planning_history_material_limit: "expert",
       writing_history_material_limit: "expert",
+      date_event_window_minutes: "expert",
+      weather_event_window_minutes: "expert",
     }),
     "conversation.presentation": Object.freeze({
       enabled: "core",
@@ -364,6 +366,8 @@
       reply_diagnostic_limit: "expert",
       private_tool_profile: "expert",
       private_tool_groups: "expert",
+      web_search_max_per_turn: "expert",
+      video_max_selected_frames: "expert",
       group_tool_profile: "expert",
       component_order: "expert",
       group_wakeup_log_limit: "expert",
@@ -409,6 +413,9 @@
     }),
     life: Object.freeze({
       sleep_enabled: "advanced",
+      sleepy_minutes: "expert",
+      wind_down_minutes: "expert",
+      wake_recovery_minutes: "expert",
       diary_enabled: "advanced",
       reading_enabled: "advanced",
       enable_rest_reply_simulation: "advanced",

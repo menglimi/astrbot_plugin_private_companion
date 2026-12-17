@@ -24,13 +24,16 @@ MAX_RESULTS = 8
 DEFAULT_RESULTS = 5
 MAX_FETCH_SECONDS = 12
 MAX_SEARCHES_PER_TURN = 2
+MIN_SEARCHES_PER_TURN = 1
+MAX_CONFIGURABLE_SEARCHES_PER_TURN = 8
 
 
 class WebSearchTools:
     actions = frozenset({ACTION})
 
-    def __init__(self, factory=None):
+    def __init__(self, factory=None, *, max_searches_resolver=None):
         self.factory = factory if callable(factory) else None
+        self._max_searches_resolver = max_searches_resolver if callable(max_searches_resolver) else None
         self._calls = {}
         self.catalog = (ToolSpec(ACTION, "按一个明确问题搜索公开网页，返回标题、摘要、来源和日期。", encode({
             "type": "object",
@@ -47,7 +50,18 @@ class WebSearchTools:
             return ()
         return self.catalog
 
-    async def execute(self, run, context, arguments, *, observed_at):
+    def _resolved_turn_limit(self, context, max_searches=None) -> int:
+        raw = max_searches
+        if raw is None and self._max_searches_resolver is not None:
+            try:
+                raw = self._max_searches_resolver(context)
+            except Exception:
+                raw = None
+        if type(raw) is int and MIN_SEARCHES_PER_TURN <= raw <= MAX_CONFIGURABLE_SEARCHES_PER_TURN:
+            return raw
+        return MAX_SEARCHES_PER_TURN
+
+    async def execute(self, run, context, arguments, *, observed_at, max_searches=None):
         query, count = self._arguments(arguments)
         if self.factory is None:
             return {"state": "failed", "code": "web_search_unavailable", "effect": "none"}
@@ -55,7 +69,8 @@ class WebSearchTools:
         if type(task_id) is not str or not task_id:
             return {"state": "failed", "code": "web_search_unavailable", "effect": "none"}
         used = self._calls.get(task_id, 0)
-        if used >= MAX_SEARCHES_PER_TURN:
+        limit = self._resolved_turn_limit(context, max_searches=max_searches)
+        if used >= limit:
             return {"state": "failed", "code": "web_search_turn_limit", "effect": "none"}
         if len(self._calls) > 512:
             self._calls.pop(next(iter(self._calls)))

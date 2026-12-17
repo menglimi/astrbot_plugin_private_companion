@@ -23,6 +23,7 @@ from hashlib import sha256
 import inspect
 import json
 import logging
+import math
 import re
 from uuid import uuid4
 
@@ -79,6 +80,8 @@ logger = logging.getLogger(__name__)
 DRAFT_TEXT_TIMEOUT_SECONDS = 180
 ROLE_PROFILE_DRAFT_TIMEOUT_SECONDS = 360
 LONG_STANDARDIZE_TIMEOUT_SECONDS = 240
+WORKSHOP_MIN_TIMEOUT_SECONDS = 60
+WORKSHOP_MAX_TIMEOUT_SECONDS = 480
 MAX_WORKSHOP_BODY_BYTES = 1024 * 1024
 DEFAULT_FALLBACK_MAX_TOKENS = 4096
 WORLD_KNOWLEDGE_QUERY_MAX_CHARS = 9000
@@ -262,6 +265,94 @@ def extract_world_knowledge_query_excerpt(
         sample_tier(low_blocks, max_chars - used)
 
     return "\n".join(parts)[:max_chars]
+
+
+def _coerce_timeout_seconds(value) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        numeric = float(value)
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            numeric = float(text)
+        except ValueError:
+            return None
+    else:
+        return None
+    if not math.isfinite(numeric) or numeric <= 0:
+        return None
+    return int(round(numeric))
+
+
+def _timeout_from_mapping(mapping) -> int | None:
+    if not isinstance(mapping, dict):
+        return None
+    for key in ("timeout_seconds", "timeout", "request_timeout"):
+        parsed = _coerce_timeout_seconds(mapping.get(key))
+        if parsed is not None:
+            return parsed
+    nested = mapping.get("model_config")
+    if isinstance(nested, dict):
+        for key in ("timeout_seconds", "timeout", "request_timeout"):
+            parsed = _coerce_timeout_seconds(nested.get(key))
+            if parsed is not None:
+                return parsed
+    return None
+
+
+def _extract_configured_provider_timeout(provider, *, controller=None, provider_id: str = "") -> int | None:
+    """Read an explicit timeout configured on the AstrBot provider or host config."""
+    if provider is not None:
+        parsed = _timeout_from_mapping(getattr(provider, "provider_config", None))
+        if parsed is not None:
+            return parsed
+        for attr in ("timeout_seconds", "timeout", "request_timeout"):
+            parsed = _coerce_timeout_seconds(getattr(provider, attr, None))
+            if parsed is not None:
+                return parsed
+    target_id = str(provider_id or "").strip()
+    if not target_id and provider is not None:
+        try:
+            target_id = str(provider_identifier(provider) or "").strip()
+        except Exception:
+            target_id = ""
+    context = getattr(controller, "context", None) if controller is not None else None
+    get_config = getattr(context, "get_config", None)
+    if target_id and callable(get_config):
+        try:
+            config = get_config() or {}
+        except Exception:
+            config = {}
+        entries = config.get("provider") if isinstance(config, dict) else None
+        if isinstance(entries, (list, tuple)):
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                if str(entry.get("id") or "").strip() == target_id:
+                    parsed = _timeout_from_mapping(entry)
+                    if parsed is not None:
+                        return parsed
+    return None
+
+
+def _resolve_workshop_timeout(
+    controller,
+    provider,
+    *,
+    provider_id: str = "",
+    default: int = DRAFT_TEXT_TIMEOUT_SECONDS,
+    minimum: int = WORKSHOP_MIN_TIMEOUT_SECONDS,
+    maximum: int = WORKSHOP_MAX_TIMEOUT_SECONDS,
+) -> int:
+    """Reuse the selected provider's configured timeout within [60, 480] seconds."""
+    configured = _extract_configured_provider_timeout(
+        provider, controller=controller, provider_id=provider_id,
+    )
+    raw = default if configured is None else configured
+    return max(minimum, min(maximum, int(raw)))
 
 
 def _is_max_tokens_rejection(error: Exception) -> bool:
@@ -507,6 +598,8 @@ class PersonaWorkshopWebAPI:
 
     def routes(self):
         return [(PREFIX, self.status, ["GET"], "Read host personas and draft history"),
+                (PREFIX + "/capabilities", self.capabilities, ["GET"],
+                 "Read persona workshop timeout and provider capabilities"),
                 (PREFIX + "/command", self.command, ["POST"],
                  "Append a persona draft version, or restore an earlier one"),
                 (PREFIX + "/profile-draft", self.profile_draft, ["POST"],
@@ -780,6 +873,85 @@ class PersonaWorkshopWebAPI:
                 if latest != snapshot:
                     raise TaskError("role_profile_source_changed", "the selected persona changed while drafting")
 
+    @classmethod
+    def _provider_capabilities(cls, controller, model_session, default_provider_id: str):
+        try:
+            loaded, expected_type = cls._loaded_text_providers(controller)
+            catalog = text_provider_catalog(controller.context, expected_type)
+            providers = [
+                {
+                    **item,
+                    "timeout_seconds": _resolve_workshop_timeout(
+                        controller,
+                        loaded.get(item["id"]),
+                        provider_id=item["id"],
+                        default=DRAFT_TEXT_TIMEOUT_SECONDS,
+                    ),
+                }
+                for item in catalog
+                if item["id"] in loaded
+            ]
+        except Exception:
+            loaded = {}
+            providers = []
+        provider_timeouts = {item["id"]: item["timeout_seconds"] for item in providers}
+        if default_provider_id and default_provider_id in provider_timeouts:
+            default_timeout = provider_timeouts[default_provider_id]
+        else:
+            default_provider = (
+                loaded.get(default_provider_id)
+                or getattr(getattr(model_session, "model", None), "native", None)
+            )
+            default_timeout = _resolve_workshop_timeout(
+                controller,
+                default_provider,
+                provider_id=default_provider_id,
+                default=DRAFT_TEXT_TIMEOUT_SECONDS,
+            )
+            if default_provider_id:
+                provider_timeouts.setdefault(default_provider_id, default_timeout)
+        long_timeout = min(
+            WORKSHOP_MAX_TIMEOUT_SECONDS,
+            max(LONG_STANDARDIZE_TIMEOUT_SECONDS, default_timeout),
+        )
+        capabilities = {
+            "default_provider_id": default_provider_id,
+            "default_timeout_seconds": default_timeout,
+            "long_timeout_seconds": long_timeout,
+            "min_timeout_seconds": WORKSHOP_MIN_TIMEOUT_SECONDS,
+            "max_timeout_seconds": WORKSHOP_MAX_TIMEOUT_SECONDS,
+            "provider_timeouts": provider_timeouts,
+        }
+        return providers, capabilities
+
+    async def capabilities(self):
+        """Return effective workshop timeout capabilities per loaded provider."""
+        from .web_api import outcome_response
+        try:
+            if request.query:
+                raise ValueError("capabilities does not accept query fields")
+            username = request.username
+            controller = self.controller
+            async with controller._control_lock:
+                session, runtime, observed_at, resolved_username = self._snapshot(controller, username)
+                owner = getattr(controller, "controller", controller)
+                model_session = owner.session or owner.last_session
+                default_provider_id = (
+                    str(getattr(getattr(model_session, "model", None), "provider_id", "") or "")
+                    or self._session_provider_id(model_session)
+                )
+            await asyncio.to_thread(self._authorize_snapshot, session, runtime, observed_at, resolved_username)
+            _, caps = self._provider_capabilities(controller, model_session, default_provider_id)
+            return outcome_response(Outcome.success(caps))
+        except TaskError as error:
+            return outcome_response(Outcome.failed(error.code, str(error)))
+        except StorageOpenError:
+            return outcome_response(Outcome.failed("persona_workshop_storage_unavailable",
+                                                   "the persona workshop store is not available"))
+        except (ValueError, TypeError, KeyError, OverflowError):
+            return outcome_response(Outcome.failed("persona_workshop_request_invalid",
+                                                   "invalid persona workshop request"))
+
     async def status(self):
         from .web_api import outcome_response
         try:
@@ -810,16 +982,10 @@ class PersonaWorkshopWebAPI:
             state["persona_summaries"] = await _persona_summaries(
                 controller.context, [item["value"] for item in choices], active_id=snapshot.persona_id
             )
-            try:
-                loaded, expected_type = self._loaded_text_providers(controller)
-                providers = [
-                    item for item in text_provider_catalog(controller.context, expected_type)
-                    if item["id"] in loaded
-                ]
-            except Exception:
-                providers = []
+            providers, caps = self._provider_capabilities(controller, model_session, default_provider_id)
             state["providers"] = providers
             state["default_provider_id"] = default_provider_id
+            state["capabilities"] = caps
             state["limits"] = {
                 "source_chars": MAX_PERSONA_SOURCE_CHARS,
                 "draft_chars": MAX_DRAFT_CHARS,
@@ -829,8 +995,10 @@ class PersonaWorkshopWebAPI:
                 "answer_chars": 4000,
                 "reference_chars": 4000,
                 "body_bytes": MAX_WORKSHOP_BODY_BYTES,
-                "timeout_seconds": DRAFT_TEXT_TIMEOUT_SECONDS,
-                "long_timeout_seconds": LONG_STANDARDIZE_TIMEOUT_SECONDS,
+                "timeout_seconds": caps["default_timeout_seconds"],
+                "long_timeout_seconds": caps["long_timeout_seconds"],
+                "min_timeout_seconds": WORKSHOP_MIN_TIMEOUT_SECONDS,
+                "max_timeout_seconds": WORKSHOP_MAX_TIMEOUT_SECONDS,
             }
             return outcome_response(Outcome.success(state))
         except TaskError as error:
@@ -1074,6 +1242,16 @@ class PersonaWorkshopWebAPI:
                     message="the selected model cannot create a profile draft")
                 provider_id = requested_provider_id or str(
                     getattr(getattr(model_session, "model", None), "provider_id", "") or "")
+                draft_timeout_seconds = min(
+                    WORKSHOP_MAX_TIMEOUT_SECONDS,
+                    max(
+                        ROLE_PROFILE_DRAFT_TIMEOUT_SECONDS,
+                        _resolve_workshop_timeout(
+                            controller, provider, provider_id=provider_id,
+                            default=ROLE_PROFILE_DRAFT_TIMEOUT_SECONDS,
+                        ),
+                    ),
+                )
                 try:
                     if draft_target == "role_profile":
                         existing_profile = current_role_profile(controller.runtime, session)
@@ -1105,7 +1283,7 @@ class PersonaWorkshopWebAPI:
                     username=operator_username,
                     request_id=request_id,
                     operation="profile_draft",
-                    timeout_seconds=ROLE_PROFILE_DRAFT_TIMEOUT_SECONDS,
+                    timeout_seconds=draft_timeout_seconds,
                     runner=lambda deadline: _text_chat_with_fallback(
                         provider, prompt=prompt, max_tokens=6800,
                         deadline=deadline, operation="profile_draft", provider_id=provider_id,
@@ -1114,7 +1292,7 @@ class PersonaWorkshopWebAPI:
             except asyncio.TimeoutError as error:
                 logger.warning(
                     "[CompanionV2] 角色档案草稿请求超时 provider_id=%s timeout_s=%s",
-                    provider_id or "default", ROLE_PROFILE_DRAFT_TIMEOUT_SECONDS,
+                    provider_id or "default", draft_timeout_seconds,
                 )
                 raise TaskError("role_profile_draft_timeout", "the profile draft request timed out") from error
             raw_text = getattr(response, "completion_text", response)
@@ -1590,7 +1768,14 @@ class PersonaWorkshopWebAPI:
                 effective_provider_id = requested_provider_id or str(
                     getattr(getattr(model_session, "model", None), "provider_id", "") or "")
                 use_chunked = len(working_source) > LONG_PERSONA_THRESHOLD_CHARS
-                timeout_seconds = LONG_STANDARDIZE_TIMEOUT_SECONDS if use_chunked else DRAFT_TEXT_TIMEOUT_SECONDS
+                resolved_timeout = _resolve_workshop_timeout(
+                    controller, provider, provider_id=effective_provider_id,
+                    default=DRAFT_TEXT_TIMEOUT_SECONDS,
+                )
+                timeout_seconds = (
+                    min(WORKSHOP_MAX_TIMEOUT_SECONDS, max(LONG_STANDARDIZE_TIMEOUT_SECONDS, resolved_timeout))
+                    if use_chunked else resolved_timeout
+                )
                 prompt = "" if use_chunked else build_persona_standardization_prompt(
                     working_source, answers, strength=strength, reference_material=reference_material)
                 context_key = session.profile.target.key
@@ -1741,6 +1926,10 @@ class PersonaWorkshopWebAPI:
                 provider, application = self._text_provider(controller, session, provider_id=requested_provider_id)
                 effective_provider_id = requested_provider_id or str(
                     getattr(getattr(model_session, "model", None), "provider_id", "") or "")
+                timeout_seconds = _resolve_workshop_timeout(
+                    controller, provider, provider_id=effective_provider_id,
+                    default=DRAFT_TEXT_TIMEOUT_SECONDS,
+                )
                 context_key = session.profile.target.key
                 prompt = build_persona_tryouts_prompt(data["draft_text"], variation=variation)
             try:
@@ -1749,7 +1938,7 @@ class PersonaWorkshopWebAPI:
                     username=operator_username,
                     request_id=request_id,
                     operation="tryouts",
-                    timeout_seconds=DRAFT_TEXT_TIMEOUT_SECONDS,
+                    timeout_seconds=timeout_seconds,
                     runner=lambda deadline: _text_chat_with_fallback(
                         provider, prompt=prompt, max_tokens=3600,
                         deadline=deadline, operation="tryouts", provider_id=effective_provider_id,
@@ -1758,7 +1947,7 @@ class PersonaWorkshopWebAPI:
             except asyncio.TimeoutError as error:
                 logger.warning(
                     "[CompanionV2] 人格工坊模型请求超时 operation=tryouts provider_id=%s timeout_s=%s",
-                    effective_provider_id or "default", DRAFT_TEXT_TIMEOUT_SECONDS,
+                    effective_provider_id or "default", timeout_seconds,
                 )
                 raise TaskError("role_profile_draft_timeout", "scenario replies timed out") from error
             raw_text = getattr(response, "completion_text", response)
@@ -1849,6 +2038,10 @@ class PersonaWorkshopWebAPI:
                 provider, application = self._text_provider(controller, session, provider_id=requested_provider_id)
                 effective_provider_id = requested_provider_id or str(
                     getattr(getattr(model_session, "model", None), "provider_id", "") or "")
+                timeout_seconds = _resolve_workshop_timeout(
+                    controller, provider, provider_id=effective_provider_id,
+                    default=DRAFT_TEXT_TIMEOUT_SECONDS,
+                )
                 context_key = session.profile.target.key
                 prompt = build_persona_style_prompt(data["draft_text"], selections,
                     reference_material=reference, speech_preference=speech,
@@ -1859,7 +2052,7 @@ class PersonaWorkshopWebAPI:
                     username=operator_username,
                     request_id=request_id,
                     operation="style_rules",
-                    timeout_seconds=DRAFT_TEXT_TIMEOUT_SECONDS,
+                    timeout_seconds=timeout_seconds,
                     runner=lambda deadline: _text_chat_with_fallback(
                         provider, prompt=prompt, max_tokens=2600,
                         deadline=deadline, operation="style_rules", provider_id=effective_provider_id,
@@ -1868,7 +2061,7 @@ class PersonaWorkshopWebAPI:
             except asyncio.TimeoutError as error:
                 logger.warning(
                     "[CompanionV2] 人格工坊模型请求超时 operation=style_rules provider_id=%s timeout_s=%s",
-                    effective_provider_id or "default", DRAFT_TEXT_TIMEOUT_SECONDS,
+                    effective_provider_id or "default", timeout_seconds,
                 )
                 raise TaskError("role_profile_draft_timeout", "style rules timed out") from error
             raw_text = getattr(response, "completion_text", response)

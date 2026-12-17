@@ -45,6 +45,7 @@ WRITING_KINDS = frozenset({DIARY_KIND, DREAM_KIND, DERIVE_KIND, SELECT_KIND})
 # supervisor budget comfortably above the provider timeout so the task-level
 # deadline remains the final guard instead of truncating normal requests.
 JOURNAL_BUDGET_SECONDS = 360
+JOURNAL_MAX_BUDGET_SECONDS = 600
 JOURNAL_MARGIN_SECONDS = 30
 JOURNAL_PROVIDER_TIMEOUT_SECONDS = JOURNAL_BUDGET_SECONDS - JOURNAL_MARGIN_SECONDS
 
@@ -136,11 +137,13 @@ class RoleJournalWriter:
         self.gateway = self.runner = None
         self._require_running = None
         binding = ProviderBinding("role.journal", "local", "1", "journal-writer-1")
+        # Allow per-task configured timeout up to JOURNAL_MAX_BUDGET_SECONDS while
+        # TaskSpec.deadline_at carries the exact dynamic budget for each submission.
         self.registrations = tuple(TaskRegistration(TaskDefinition(kind, "role.journal", "role.journal.write",
             Lane.BACKGROUND, side_effect=SideEffect.LOCAL, binding=binding, max_attempts=1,
-            timeout_seconds=JOURNAL_BUDGET_SECONDS, concurrency=2), self.validate) for kind in (DIARY_KIND, DREAM_KIND, DERIVE_KIND)) + (
+            timeout_seconds=JOURNAL_MAX_BUDGET_SECONDS, concurrency=2), self.validate) for kind in (DIARY_KIND, DREAM_KIND, DERIVE_KIND)) + (
             TaskRegistration(TaskDefinition(SELECT_KIND, "role.journal", "role.journal.write", Lane.BACKGROUND,
-                timeout_seconds=JOURNAL_BUDGET_SECONDS, max_attempts=1, concurrency=2), self.validate),)
+                timeout_seconds=JOURNAL_MAX_BUDGET_SECONDS, max_attempts=1, concurrency=2), self.validate),)
 
     def attach(self, gateway, *, require_running=None, waiting=None):
         if self.gateway is not None or gateway.runtime is not self.runtime:
@@ -270,6 +273,36 @@ class RoleJournalWriter:
         kind = DIARY_KIND if job.target.key.kind is JournalKind.DIARY else DREAM_KIND
         return await self._invoke(kind, job, request_id)
 
+    def _task_budget_seconds(self, kind, context, now):
+        """Derive the task deadline from the task's configured timeout within [360, 600]s."""
+        router = getattr(self.gateway, "router", None)
+        profile = router.profiles.get(kind) if router is not None else None
+        configured_timeout = profile.timeout_seconds if profile is not None else JOURNAL_PROVIDER_TIMEOUT_SECONDS
+        if router is not None and profile is not None and getattr(router, "configuration", None) is not None:
+            try:
+                from companion_v2.configuration.models import ConfigLayer, ConfigTarget
+                target = ConfigTarget(
+                    context.scope.installation_id,
+                    ConfigLayer.WINDOW,
+                    context.role_binding.role,
+                    context.scope,
+                )
+                snapshot = router.configuration.read(
+                    context.actor, target=target, group_id=profile.group, observed_at=now,
+                )
+                if snapshot.is_success:
+                    resolved = snapshot.unwrap()
+                    timeout_field = resolved.fields.get(profile.group + ".timeout_seconds")
+                    raw_timeout = timeout_field.value if timeout_field is not None else None
+                    if type(raw_timeout) is int and raw_timeout > 0:
+                        configured_timeout = raw_timeout
+            except Exception:
+                pass
+        return min(
+            JOURNAL_MAX_BUDGET_SECONDS,
+            max(JOURNAL_BUDGET_SECONDS, int(configured_timeout) + JOURNAL_MARGIN_SECONDS),
+        )
+
     def _prepare_invoke(self, kind, job, task_id, request_hash, request_id):
         with self.runtime.read_snapshot():
             if self._require_running is not None:
@@ -287,8 +320,9 @@ class RoleJournalWriter:
             self._check_job(job)
             self._target_current(job)
             now = self.tasks.now()
+            budget_seconds = self._task_budget_seconds(kind, job.context, now)
             spec = TaskSpec(task_id, job.context, kind, request_hash, request_id, now,
-                            now + timedelta(seconds=JOURNAL_BUDGET_SECONDS))
+                            now + timedelta(seconds=budget_seconds))
             return None, spec
 
     async def _invoke(self, kind, job, request_id):

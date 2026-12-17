@@ -150,8 +150,40 @@ def sleep_schedule_summary(settings: dict | None) -> dict | None:
     return summary
 
 
-def sleep_rhythm(now: datetime, next_sleep_at: datetime | None, body_sleep: dict | None) -> dict:
+def _rhythm_minutes(raw, default: int, low: int, high: int) -> int:
+    if type(raw) is int and low <= raw <= high:
+        return raw
+    return default
+
+
+def sleep_rhythm(
+    now: datetime,
+    next_sleep_at: datetime | None,
+    body_sleep: dict | None,
+    *,
+    settings: dict | None = None,
+    sleepy_minutes: int | None = None,
+    wind_down_minutes: int | None = None,
+    wake_recovery_minutes: int | None = None,
+) -> dict:
     """Describe a gentle phase without treating a projected time as a sleep receipt."""
+    source = settings if isinstance(settings, dict) else {}
+    effective_wind_down = _rhythm_minutes(
+        wind_down_minutes if wind_down_minutes is not None else source.get("wind_down_minutes"),
+        WIND_DOWN_MINUTES, 5, 120,
+    )
+    effective_sleepy = max(
+        effective_wind_down,
+        _rhythm_minutes(
+            sleepy_minutes if sleepy_minutes is not None else source.get("sleepy_minutes"),
+            SLEEPY_MINUTES, 10, 240,
+        ),
+    )
+    effective_wake_recovery = _rhythm_minutes(
+        wake_recovery_minutes if wake_recovery_minutes is not None else source.get("wake_recovery_minutes"),
+        WAKE_RECOVERY_MINUTES, 5, 180,
+    )
+
     if body_sleep and body_sleep.get("state") == "sleeping":
         return {"phase": "sleeping", "basis": "execution_receipt",
                 "since": body_sleep.get("started_at"), "until": body_sleep.get("planned_wake_at"),
@@ -173,17 +205,17 @@ def sleep_rhythm(now: datetime, next_sleep_at: datetime | None, body_sleep: dict
     ended_at = _parse_stamp(body_sleep.get("ended_at")) if body_sleep else None
     if ended_at is not None:
         elapsed = (now - ended_at).total_seconds() / 60
-        if 0 <= elapsed < WAKE_RECOVERY_MINUTES:
+        if 0 <= elapsed < effective_wake_recovery:
             return {"phase": "recovering", "basis": "execution_receipt",
                     "since": body_sleep.get("ended_at"),
-                    "until": (ended_at + timedelta(minutes=WAKE_RECOVERY_MINUTES)).isoformat(),
+                    "until": (ended_at + timedelta(minutes=effective_wake_recovery)).isoformat(),
                     "sleep_debt_minutes": sleep_debt}
 
     if next_sleep_at is not None:
         remaining = (next_sleep_at - now).total_seconds() / 60
-        if 0 <= remaining <= WIND_DOWN_MINUTES:
+        if 0 <= remaining <= effective_wind_down:
             phase = "winding_down"
-        elif WIND_DOWN_MINUTES < remaining <= SLEEPY_MINUTES + min(60, sleep_debt):
+        elif effective_wind_down < remaining <= effective_sleepy + min(60, sleep_debt):
             phase = "sleepy"
         else:
             phase = "awake"

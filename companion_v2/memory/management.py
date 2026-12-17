@@ -143,6 +143,24 @@ class MemoryManagement:
             (stamp(self.writer.tasks.now()), scope.installation_id, scope.platform, scope.kind.value,
              scope.native_scope_id, scope.bot_id, scope.account_id, scope.conversation_id, scope.session_id,
              context.actor.subject.kind.value, context.actor.subject.subject_id))
+        recall_index = {
+            "unavailable_source_docs": 0,
+            "unavailable_pruned_count": 0,
+            "partitions_with_unavailable": 0,
+            "total_documents": 0,
+        }
+        try:
+            from .query import MemoryQuery
+            engine = MemoryQuery(self.writer)
+            diag = engine.recall_index.inspect_unavailable(context)
+            recall_index = {
+                "unavailable_source_docs": diag["unavailable_source_docs"],
+                "unavailable_pruned_count": diag["unavailable_pruned_count"],
+                "partitions_with_unavailable": diag["partitions_with_unavailable"],
+                "total_documents": diag["total_documents"],
+            }
+        except Exception:
+            pass
         return {
             "facts": {"total": sum(facts.values()), "active": facts.get("active", 0),
                       "archived": facts.get("archived", 0), "by_state": facts, "other": sum(
@@ -151,7 +169,60 @@ class MemoryManagement:
                             "by_state": experiences},
             "sources": {"available_messages": sources["count"]},
             "reflections": {"total": sum(reflections.values()), "by_state": reflections},
+            "recall_index": recall_index,
         }
+
+    @outcome
+    def recall_index_preview(self, context):
+        """Read-only preview of permanently sourceless recall projection docs."""
+        self.writer.access.check(context)
+        from .query import MemoryQuery
+        engine = MemoryQuery(self.writer)
+        return engine.recall_index.inspect_unavailable(context)
+
+    @outcome
+    def prune_recall_index(self, context, *, expected_preview_token, operation_key):
+        """Prune previewed permanently sourceless recall projection docs while preserving gap markers."""
+        self.writer.access.check(context, "memory.forget")
+        expected_preview_token = text(expected_preview_token, "expected_preview_token", 512)
+        operation_key = text(operation_key, "operation_key", 512)
+        owner = owner_key(context)
+        caller = self.writer.caller(context)
+        identifier = "memory-recall-prune-" + digest([owner, caller, operation_key])
+        payload_hash = digest(["management.recall_index_prune", expected_preview_token])
+        existing = self.writer.runtime.read_one(
+            "SELECT * FROM memory_operations WHERE operation_id = ?", (identifier,),
+        )
+        if existing is not None:
+            if existing["owner_key"] != owner or existing["caller_id"] != caller:
+                raise TaskError("memory_operation_unavailable", "the original recall cleanup operation is unavailable")
+            if existing["payload_hash"] != payload_hash:
+                raise TaskError("memory_operation_conflict", "original recall cleanup operation has a different preview")
+            return json.loads(existing["result_json"])
+        from .query import MemoryQuery
+        engine = MemoryQuery(self.writer)
+        pruned = engine.recall_index.prune_unavailable_for_context(
+            context, expected_preview_token=expected_preview_token,
+        )
+        result = {"operation_id": identifier, "state": "persisted", **pruned}
+        now = stamp(self.writer.tasks.now())
+        with self.writer.runtime.transaction() as connection:
+            self.writer.access.check(context, "memory.forget")
+            replay = connection.execute(
+                "SELECT * FROM memory_operations WHERE operation_id = ?", (identifier,),
+            ).fetchone()
+            if replay is not None:
+                if replay["payload_hash"] != payload_hash:
+                    raise TaskError("memory_operation_conflict", "original recall cleanup operation has a different preview")
+                return json.loads(replay["result_json"])
+            self.writer._reserve(context, identifier, payload_hash)
+            connection.execute(
+                "INSERT INTO memory_operations VALUES (?, ?, ?, ?, ?, NULL, ?, 'persisted', ?, ?, ?)",
+                (identifier, owner, caller, "management.recall_index_prune", payload_hash,
+                 encode(context), encode(result), now, now),
+            )
+            self.writer._complete(identifier)
+        return result
 
     def _clear_token(self, context, rows):
         # 聊天内自证（operator 为空）与管理页（operator 为管理员）必须对同一份

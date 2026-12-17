@@ -11,7 +11,13 @@ from .decoder import inspect_video
 
 def main():
     try:
-        video = inspect_video(sys.stdin.buffer.read(MAX_VIDEO_BYTES + 1), 0, scratch=sys.argv[1])
+        max_frames = int(sys.argv[2]) if len(sys.argv) > 2 else None
+        video = inspect_video(
+            sys.stdin.buffer.read(MAX_VIDEO_BYTES + 1),
+            0,
+            scratch=sys.argv[1],
+            max_selected_frames=max_frames,
+        )
     except Exception as error:
         code = error.code if isinstance(error, TaskError) else "host_video_invalid"
         sys.stdout.buffer.write(json.dumps({"error": code}).encode("ascii") + b"\n")

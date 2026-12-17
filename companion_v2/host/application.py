@@ -437,8 +437,10 @@ class CompanionApplication:
         self.phone_actions = PhoneActionService(runtime, notify=self.notify, settings_reader=self.phone_settings)
         self.outbound = OutboundDelivery(runtime, sender, (
             DeliveryOwner(AGENDA_OWNER, "reminder.deliver", lambda request, at: self.agenda_background.delivery_text(request, at),
-                lambda request, at: self.agenda_background.history_text(request, at)),
-            DeliveryOwner(CONTACT_GROUP, CONTACT_GROUP, self.proactive.delivery_text, self.proactive.history_text),
+                lambda request, at: self.agenda_background.history_text(request, at),
+                history_prefetch=lambda requests, context, at: self.agenda_background.prefetch_history(requests, context, at)),
+            DeliveryOwner(CONTACT_GROUP, CONTACT_GROUP, self.proactive.delivery_text, self.proactive.history_text,
+                history_prefetch=self.proactive.prefetch_history),
             DeliveryOwner(FALLBACK_OWNER, "conversation.reply", lambda request, at: self.image_fallback.read(request, at)),
             DeliveryOwner(PHONE_NOTICE_OWNER, PHONE_KIND, self.phone_actions.delivery_content,
                 self.phone_actions.history_text, history_keys=self.phone_actions.current_notice_keys),

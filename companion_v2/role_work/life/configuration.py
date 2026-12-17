@@ -19,15 +19,22 @@ DEFAULTS = {"enabled": False, "diary_enabled": True, "diary_time": "23:50", "tim
             "timezone_mode": DEFAULT_TIMEZONE_MODE,
             "sleep_enabled": False, "sleep_time": "00:30", "sleep_timezone": "Asia/Shanghai",
             "sleep_variation_minutes": 20, "sleep_window_minutes": 120, "sleep_minutes": 480,
+            "sleepy_minutes": 60, "wind_down_minutes": 20, "wake_recovery_minutes": 30,
             "reading_enabled": False, "reading_share_in_group": False, "derive_enabled": True,
             "diary_style_prompt": "",
             "dream_enabled": True, "dream_theme_candidates": "", "dream_mixed_themes_enabled": False,
             "dream_intimate_theme_enabled": False, "dream_afterglow_mode": "auto",
             **REST_GATE_DEFAULTS}
 OWNER = "role.life.settings"
+SLEEP_RHYTHM_LIMITS = {
+    "sleepy_minutes": (10, 240),
+    "wind_down_minutes": (5, 120),
+    "wake_recovery_minutes": (5, 180),
+}
 ROLE_SHARED_LIFE_FIELDS = frozenset((
     "timezone", "timezone_mode", "sleep_enabled", "sleep_time", "sleep_timezone",
     "sleep_variation_minutes", "sleep_window_minutes", "sleep_minutes",
+    "sleepy_minutes", "wind_down_minutes", "wake_recovery_minutes",
     "reading_share_in_group",
 ))
 # Backward-compatible alias imported by configuration management, soul presets and tests.
@@ -41,6 +48,8 @@ def configuration_fields():
         kind = ValueKind.BOOLEAN if type(value) is bool else ValueKind.INTEGER if type(value) is int else ValueKind.TEXT
         bounds = ({"minimum": 0, "maximum": 120} if name == "sleep_variation_minutes" else
                   {"minimum": 0, "maximum": 360} if name == "sleep_window_minutes" else
+                  {"minimum": SLEEP_RHYTHM_LIMITS[name][0], "maximum": SLEEP_RHYTHM_LIMITS[name][1]}
+                  if name in SLEEP_RHYTHM_LIMITS else
                   {"minimum": REST_GATE_LIMITS[name][0], "maximum": REST_GATE_LIMITS[name][1]}
                   if name in REST_GATE_LIMITS else {"minimum": 1, "maximum": 1440})
         fields.append(FieldDefinition(GROUP + "." + name, GROUP, GROUP, kind, value,
@@ -73,6 +82,11 @@ def values(snapshot):
         raise ValueError("sleep variation must be 0..120 minutes")
     if type(result["sleep_window_minutes"]) is not int or not 0 <= result["sleep_window_minutes"] <= 360:
         raise ValueError("sleep window must be 0..360 minutes")
+    for name, (low, high) in SLEEP_RHYTHM_LIMITS.items():
+        val = result.get(name, DEFAULTS[name])
+        if type(val) is not int or not low <= val <= high:
+            raise ValueError(f"{name} must be {low}..{high} minutes")
+        result[name] = val
     if result["dream_afterglow_mode"] not in AFTERGLOW_MODES:
         raise ValueError("unsupported dream afterglow mode")
     # The eight rest-gate fields are closed here too, so a malformed stored value

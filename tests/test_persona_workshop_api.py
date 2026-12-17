@@ -61,7 +61,7 @@ class Query(dict):
 class RecordingPersonaManager:
     """Reads are allowed; anything else is a persona write and must fail loudly."""
 
-    READ = {"resolve_selected_persona", "get_persona_v3_by_id"}
+    READ = {"resolve_selected_persona", "get_persona_v3_by_id", "get_all_personas"}
 
     def __init__(self, manager):
         self._manager = manager
@@ -257,7 +257,8 @@ class ReadOriginalTests(PersonaWorkshopFixture):
     async def test_role_profile_migration_has_a_separate_review_and_apply_pair(self):
         await self.initialize()
         paths = sorted(path for path in self.routes if path == PREFIX or path.startswith(PREFIX + "/"))
-        self.assertEqual(paths, [PREFIX, PREFIX + "/cancel", PREFIX + "/command", PREFIX + "/profile-draft",
+        self.assertEqual(paths, [PREFIX, PREFIX + "/cancel", PREFIX + "/capabilities", PREFIX + "/command",
+                                 PREFIX + "/profile-draft",
                                  PREFIX + "/profile-export", PREFIX + "/profile-import/apply",
                                  PREFIX + "/profile-import/preview",
                                  PREFIX + "/profile-migration-apply", PREFIX + "/profile-migration-plan",

@@ -155,23 +155,50 @@ class PrivateConversationHistory:
         keys = [self.reference_key(ref) for ref in snapshot["references"]]
         if len(set(keys)) != len(keys):
             raise TaskError("private_history_invalid", "dialogue references must be unique")
+        scope = self.confirmed._validation.get()
+        snap_cache_key = None
+        if scope is not None:
+            snap_cache_key = (
+                context.key,
+                stamp(at),
+                historical,
+                round_metadata,
+                tuple(tuple(sorted(ref.items())) for ref in snapshot["references"]),
+            )
+            cached_items = scope["dialogue_snapshots"].get(snap_cache_key)
+            if cached_items is not None:
+                return tuple({**item} for item in cached_items)
+        native_ids = tuple(dict.fromkeys(
+            ref["observation_id"] for ref in snapshot["references"]
+            if ref["kind"] in ("native_input", "native_reply")
+        ))
+        if native_ids:
+            from .native_history import prefetch_references as prefetch_native_references
+            prefetch_native_references(self.runtime, native_ids, context, at, historical=historical)
         native_turn_ids = None
-        if round_metadata:
-            native_ids = tuple(dict.fromkeys(
-                ref["observation_id"] for ref in snapshot["references"]
-                if ref["kind"] in ("native_input", "native_reply")
-            ))
-            if native_ids:
-                native_turn_ids = {}
-                for offset in range(0, len(native_ids), 500):
-                    chunk = native_ids[offset:offset + 500]
-                    placeholders = ",".join("?" for _ in chunk)
-                    for row in self.runtime.read_all(
-                        f"SELECT observation_id, turn_id FROM conversation_native_observations "
-                        f"WHERE observation_id IN ({placeholders})",
-                        chunk,
-                    ):
-                        native_turn_ids[row["observation_id"]] = row["turn_id"] or ""
+        if round_metadata and native_ids:
+            from companion_v2.sources.dependencies import active_validation_batch
+            batch = active_validation_batch(self.runtime, at)
+            obs_cache = batch.extras.get("native_history.obs") if (batch is not None and batch.active) else None
+            obs_prefetched = batch.extras.get("native_history.obs_prefetched", ()) if (batch is not None and batch.active) else ()
+            native_turn_ids = {}
+            missing_turn_ids = []
+            for oid in native_ids:
+                if obs_cache is not None and oid in obs_prefetched:
+                    row = obs_cache.get(oid)
+                    if row is not None:
+                        native_turn_ids[oid] = row["turn_id"] or ""
+                else:
+                    missing_turn_ids.append(oid)
+            for offset in range(0, len(missing_turn_ids), 500):
+                chunk = missing_turn_ids[offset:offset + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                for row in self.runtime.read_all(
+                    f"SELECT observation_id, turn_id FROM conversation_native_observations "
+                    f"WHERE observation_id IN ({placeholders})",
+                    chunk,
+                ):
+                    native_turn_ids[row["observation_id"]] = row["turn_id"] or ""
         items = tuple(
             self._cached_body(
                 ref, context, at, historical=historical, round_metadata=round_metadata,
@@ -182,6 +209,8 @@ class PrivateConversationHistory:
         if sum(len(json.dumps({key: value for key, value in item.items() if not key.startswith("_")},
                               ensure_ascii=False)) for item in items) > MAX_CHARS:
             raise TaskError("private_history_invalid", "dialogue exceeds its bounded context budget")
+        if scope is not None and snap_cache_key is not None:
+            scope["dialogue_snapshots"][snap_cache_key] = items
         return items
 
     def capture(self, context, at, *, limit=DEFAULT_ITEMS, max_chars=MAX_CHARS, exclude_reply_part_id=None,

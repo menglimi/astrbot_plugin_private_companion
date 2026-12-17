@@ -151,6 +151,10 @@ LEAN_PRIVATE_TOOL_GROUPS = frozenset(("agenda", "calendar", "memory", "interacti
 PRIVATE_TOOL_DEFAULTS = {
     "private_tool_profile": "full",
     "private_tool_groups": "、".join(PRIVATE_TOOL_GROUP_ORDER),
+    "web_search_max_per_turn": 2,
+}
+PRIVATE_TOOL_LIMITS = {
+    "web_search_max_per_turn": (1, 8),
 }
 
 # These switches are deliberately part of the sealed reply snapshot.  The
@@ -259,7 +263,15 @@ def private_tool_settings(values):
         raise ConfigurationError("reply_configuration_invalid", "invalid private tool profile")
     raw_groups = values.get("private_tool_groups", PRIVATE_TOOL_DEFAULTS["private_tool_groups"])
     groups = private_tool_groups_set(raw_groups)
-    return {"private_tool_profile": profile, "private_tool_groups": groups}
+    raw_searches = values.get("web_search_max_per_turn", PRIVATE_TOOL_DEFAULTS["web_search_max_per_turn"])
+    low, high = PRIVATE_TOOL_LIMITS["web_search_max_per_turn"]
+    if type(raw_searches) is not int or not low <= raw_searches <= high:
+        raise ConfigurationError("reply_configuration_invalid", "invalid web search per-turn limit")
+    return {
+        "private_tool_profile": profile,
+        "private_tool_groups": groups,
+        "web_search_max_per_turn": raw_searches,
+    }
 
 
 def outbound_settings(values):
@@ -680,6 +692,7 @@ def configuration_fields(segmentation, streaming, gap, voice=None):
               "voice_group_ambient_max_stale_seconds": (0, 600),
               "voice_stream_read_idle_timeout_seconds": (0, 180),
               "reply_diagnostic_limit": (10, 300),
+              **PRIVATE_TOOL_LIMITS,
               **GROUP_AIR_LIMITS, **GROUP_CONTINUATION_LIMITS, **GROUP_DEBOUNCE_LIMITS, **PRIVATE_CLOSING_LIMITS,
               **PRIVATE_DEBOUNCE_LIMITS, **PRIVATE_REPLY_DECISION_LIMITS, **GROUP_WAKEUP_LIMITS, **OUTBOUND_LIMITS}
     limits.update({"voice_probability": (0, 1), "voice_primary_mention_probability": (0, 1),
