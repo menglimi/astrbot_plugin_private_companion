@@ -229,12 +229,20 @@ def _existing_album_files(album_dir: Path) -> tuple[set[str], dict[int, list[Pat
     return short_ids, paths_by_size
 
 
+def stream_sha256(stream) -> str:
+    """Bound memory to a single chunk, including on Python 3.10."""
+    digest = hashlib.sha256()
+    for block in iter(lambda: stream.read(256 * 1024), b""):
+        digest.update(block)
+    return digest.hexdigest()
+
+
 def _existing_content_hashes(paths: list[Path]) -> set[str]:
     hashes = set()
     for path in paths:
         try:
             with path.open("rb") as stream:
-                hashes.add(hashlib.file_digest(stream, "sha256").hexdigest())
+                hashes.add(stream_sha256(stream))
         except OSError:
             continue
     return hashes

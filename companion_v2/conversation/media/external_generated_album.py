@@ -816,17 +816,17 @@ def image(owner, context, at, image_id: str, *, include_groups=False):
     matching_keys = tuple(k for k in keys if _origin_tag(k) == origin_prefix)
     if not matching_keys:
         raise TaskError("generated_image_missing", "the selected album image is unavailable")
-    for _meta_key, candidate_id, content_hash, doc in _iter_metadata_rows(owner.runtime, matching_keys):
-        if candidate_id == image_id and content_hash.startswith(hash_prefix):
-            item_kind, item_scope_id = origin_meta.get(
-                doc.get("origin_key"), (context.scope.kind.value, context.scope.native_scope_id),
-            )
-            loaded = _load_album_item(
-                owner.runtime, candidate_id, content_hash, doc,
-                origin_kind=item_kind, origin_scope_id=item_scope_id,
-            )
-            if loaded is not None:
-                return loaded
+    matches = [(key, content_hash, doc)
+               for key, candidate, content_hash, doc in _iter_metadata_rows(owner.runtime, matching_keys)
+               if candidate == image_id and content_hash.startswith(hash_prefix)]
+    if len(matches) == 1:
+        from dataclasses import replace
+        key, content_hash, doc = matches[0]
+        item_kind, item_scope_id = origin_meta[doc["origin_key"]]
+        loaded = _load_album_item(owner.runtime, image_id, content_hash, doc,
+                                  origin_kind=item_kind, origin_scope_id=item_scope_id)
+        if loaded is not None:
+            return replace(loaded, external_key=key)
     raise TaskError("generated_image_missing", "the selected album image is unavailable")
 
 

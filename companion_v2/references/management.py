@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -758,6 +759,44 @@ class ReferenceMaterialManagement:
             raise TaskError("generated_album_folder_unavailable", "the generated album folder could not be read") from error
         if result is None:
             raise TaskError("generated_album_copy_preview_stale", "the album copies changed since they were previewed")
+        return result
+
+    @staticmethod
+    def _purge_scope(operator, context):
+        return digest([context.key, operator.principal, operator.binding_id, operator.binding_revision])
+
+    def purge_album_images(self, operator, context, *, at, image_ids, confirmation_token=None, native=None):
+        """Two-step confirmed physical deletion across all 3 image stores with ref-count GC."""
+        from companion_v2.storage.album_gc import preview_or_purge_album_images
+
+        identifiers = self._album_selection(image_ids)
+        owner = self._admit(operator, context, at)
+        if confirmation_token is not None and (
+            type(confirmation_token) is not str or not _HEX64_RE.fullmatch(confirmation_token)
+        ):
+            raise TaskError("generated_album_purge_preview_stale", "preview the album purge before deleting files")
+        scope_key = self._purge_scope(operator, context)
+        role_id = getattr(getattr(getattr(context, "role_binding", None), "role", None), "subject_id", None)
+        try:
+            result = preview_or_purge_album_images(
+                self.runtime,
+                context,
+                owner=owner,
+                role_id=role_id,
+                scope_key=scope_key,
+                image_ids=identifiers,
+                resolver=lambda img_id: self._resolve_album_item(owner, context, at, img_id),
+                native=native,
+                authorize=lambda: self._admit(operator, context, self.application.now()),
+                at=at, today_iso=self._local_date(self.application, context, at),
+                confirmation_token=confirmation_token,
+            )
+        except TaskError:
+            raise
+        except (OSError, ValueError, TypeError, KeyError, sqlite3.Error) as error:
+            raise TaskError("generated_album_purge_failed", "the album image stores could not be updated") from error
+        if result is None:
+            raise TaskError("generated_album_purge_preview_stale", "the selected album images changed since preview")
         return result
 
     def album_retention(self, operator, context, *, at, changes=None):

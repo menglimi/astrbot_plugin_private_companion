@@ -10,6 +10,7 @@ from unittest.mock import patch
 from astrbot_host.management_identity import dashboard_operator
 from companion_v2.conversation.external_tools import core_tool_kind
 from companion_v2.conversation.media import native_generated_album
+from companion_v2.conversation.media.output_settings import GROUP, ImageOutputConfigurationOwner, configuration_fields
 from companion_v2.conversation.native_tool_results import (
     PREFIX,
     match_core_tool_definition,
@@ -79,6 +80,8 @@ for _attr in [name for name in dir(_CoreReplyImageHarness) if name.startswith("t
 
 class NativeGeneratedAlbumKindCompatTests(_CoreReplyImageHarness):
     async def test_stable_and_legacy_core_tool_kinds_stay_consistent_across_album_and_folder_sync(self):
+        self.configure_images(ImageOutputConfigurationOwner(self.runtime), configuration_fields(),
+                              {GROUP + ".image_delivery_mode": "model_review"})
         event, request = self.prepare("album-kind-compat")
         gen1 = self.result(
             await self.call(event, request, "image.generate", {"prompt": "红色"}, "gen-stable"),
@@ -154,7 +157,7 @@ class NativeGeneratedAlbumKindCompatTests(_CoreReplyImageHarness):
             self.assertEqual(art_item.image_id, img_item.image_id)
             self.assertTrue(len(img_item.content) > 0)
 
-        # 3. ReferenceMaterialManagement.album() & open_album_folder() agree (loaded == total == synced == 3).
+        # 3. Keep all three records but materialize identical content only once.
         manager = ReferenceMaterialManagement(self.app)
         operator = dashboard_operator(self.runtime, "album-kind-admin", at=now)
         album_resp = manager.album(operator, self.context, at=now, limit=24)
@@ -171,14 +174,16 @@ class NativeGeneratedAlbumKindCompatTests(_CoreReplyImageHarness):
         with patch(f"companion_v2.references.management.{launcher_attr}", side_effect=fake_launch):
             folder_resp = manager.open_album_folder(operator, self.context, at=now)
 
-        self.assertEqual(folder_resp["synced_count"], 3)
+        expected_images = {item.content for item in page_items}
+        self.assertEqual(len(expected_images), 2)
+        self.assertEqual(folder_resp["synced_count"], len(expected_images))
         self.assertEqual(folder_resp["total_count"], 3)
         expected_dir = role_album_dir(
             Path(self.runtime.data_root).resolve(),
             self.context.role_binding.role.subject_id,
             owner=self.app.references.owner(self.context),
         )
-        self.assertEqual(len(list(expected_dir.iterdir())), 3)
+        self.assertCountEqual((path.read_bytes() for path in expected_dir.iterdir()), expected_images)
 
         # 4. Tampered kind (neither stable nor legacy) must still be strictly rejected.
         rec_leg["definition"]["kind"] = "astrbot.core-tool.tampered"
