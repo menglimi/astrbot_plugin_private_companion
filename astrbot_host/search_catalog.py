@@ -269,6 +269,24 @@ PLUGIN_CONFIG_ALIASES: dict[str, tuple[str, ...]] = {
         "按需加载工具", "延迟工具发现", "延迟工具检索", "群聊延迟工具", "KV 缓存安全工具",
         "companion_tool_search", "group_tool_discovery_enabled",
     ),
+    "runtime.async_subagent_research_enabled": (
+        "重检索异步后台协查", "后台查资料", "异步子代理", "subagent", "群聊卡顿", "不堵队列", "后台协查",
+        "async_subagent_research_enabled", "conversation.runtime.async_subagent_research_enabled",
+    ),
+    "runtime.async_subagent_max_concurrent": (
+        "后台协查每角色并发上限", "后台协查并发上限", "异步子代理并发", "subagent并发", "重检索并发上限",
+        "async_subagent_max_concurrent", "conversation.runtime.async_subagent_max_concurrent",
+    ),
+    "runtime.async_subagent_timeout_seconds": (
+        "异步后台协查总超时", "异步后台协查总超时（秒）", "后台协查总超时", "后台协查超时",
+        "异步子代理超时", "subagent超时",
+        "async_subagent_timeout_seconds", "conversation.runtime.async_subagent_timeout_seconds",
+    ),
+    "runtime.async_subagent_max_steps": (
+        "异步后台协查最大步数", "后台协查最大步数", "后台协查步数",
+        "异步子代理步数", "subagent步数",
+        "async_subagent_max_steps", "conversation.runtime.async_subagent_max_steps",
+    ),
     "qq_emoji_react.max_per_turn": (
         "贴表情", "表情上限", "单轮表情上限", "每轮贴表情", "无限贴表情", "不限制贴表情", "贴满表情", "qq_emoji_react",
     ),
@@ -385,6 +403,16 @@ def resolve_plugin_config_meta(path: str) -> ConfigSearchMeta | None:
     direct = PLUGIN_CONFIG_META.get(path)
     if direct is not None:
         return direct
+    if path.startswith("runtime.async_subagent_"):
+        return ConfigSearchMeta(
+            canonical_key=path,
+            ui_surface="host_config_only",
+            route=RouteSpec(
+                tab="decision", decision_view="tempo", root="#groupToolBudgetWorkspace",
+                selector="#groupToolBudgetWorkspace",
+            ),
+            host_hint_override="重检索异步后台协查为插件全局运行期并发设置，请在 AstrBot 后台「插件配置 → 运行」中修改。",
+        )
     if path.startswith("runtime.post_reply_sticker_"):
         return ConfigSearchMeta(
             canonical_key=path,

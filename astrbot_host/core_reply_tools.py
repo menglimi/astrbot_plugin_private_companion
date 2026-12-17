@@ -39,6 +39,11 @@ from companion_v2.conversation.tool_discovery import (
 )
 from companion_v2.conversation.tool_loop import READ_ACTIONS, consolidated_agenda_specs, specification
 from companion_v2.conversation.native_tool_media import native_image_data
+from companion_v2.execution.background_research import (
+    DELEGATE_RESEARCH_ACTION,
+    DELEGATE_RESEARCH_SPEC,
+    SUBAGENT_TOOL_LINE,
+)
 from companion_v2.execution.models import TaskContext, TaskError, digest, encode, require
 from companion_v2.foundation.outcome import Outcome
 from companion_v2.foundation.refs import OperationRef, ScopeKind, VersionRef
@@ -192,10 +197,11 @@ GROUP_READ_ACTIONS = frozenset({"group.memory.query", "group.memory.legacy.query
 # Stable window-level manifests.  The order is part of the cached tool prefix:
 # append new actions at the end and bump TOOL_MANIFEST_VERSION when the schema
 # changes, never splice a tool in because one message looks special.
-TOOL_MANIFEST_VERSION = "2026-12-11.2"
+TOOL_MANIFEST_VERSION = "2026-12-16.2"
 LEAN_GROUP_TOOL_ORDER = ("group.participation.choose", "group.memory.query",
                          "group.memory.remember", "acquaintance.recall",
-                         "reaction.search", "slang.search", "group.people", "group.behavior.learn")
+                         "reaction.search", "slang.search", "group.people", "group.behavior.learn",
+                         DELEGATE_RESEARCH_ACTION)
 LEAN_GROUP_ACTIONS = frozenset(LEAN_GROUP_TOOL_ORDER)
 LEAN_PRESERVED_HOST_TOOLS = frozenset({"astr_kb_search"})
 LEAN_PRESERVED_HOST_TOOL_EXACT = frozenset({
@@ -283,7 +289,7 @@ def private_tool_group(owner: str, action: str) -> str:
         return "agenda"
     if owner in ("calendar", "state_review", "contact_pause"):
         return "calendar"
-    if owner == "memory":
+    if owner in ("memory", "background_research"):
         return "memory"
     if owner in ("source", "growth", "relationships", "timeline", "acquaintance", "bookshelf"):
         return "records"
@@ -928,6 +934,11 @@ class CoreReplyToolSession:
         from .group_roster import external_handles_group_people
         return external_handles_group_people(self.application, self.event)
 
+    def _background_research_enabled(self) -> bool:
+        """Static window/config switch for mounting ``research.delegate_background``."""
+        from .core_reply_background_research import is_background_research_enabled
+        return is_background_research_enabled(self.application, self.prepared)
+
     def _manifest_cache_key(self, *, include_folded_capabilities: bool = False):
         runtime = getattr(self.application, "runtime", None)
         epoch_token = capability_config_epoch_token(runtime)
@@ -1005,6 +1016,7 @@ class CoreReplyToolSession:
             mem_external,
             grp_external,
             grp_people_external,
+            self._background_research_enabled(),
             _field(self.prepared, "native_input") is not None,
         )
 
@@ -1162,6 +1174,8 @@ class CoreReplyToolSession:
         if (context.scope.kind in (ScopeKind.GROUP, ScopeKind.PRIVATE)
                 and getattr(getattr(getattr(self, "event", None), "platform_meta", None), "name", "") != "wechat_native"):
             offered.append(_OfferedTool(POKE_SPEC, "interaction"))
+        if context.scope.kind in (ScopeKind.GROUP, ScopeKind.PRIVATE) and self._background_research_enabled():
+            offered.append(_OfferedTool(DELEGATE_RESEARCH_SPEC, "background_research"))
         if self.context.scope.kind is ScopeKind.GROUP and self.group_tool_profile in ("lean", "standard"):
             # Expose camera strictly by window/role configuration (already
             # filtered by external.catalog_for), never by current speaker, so
@@ -1655,6 +1669,15 @@ class CoreReplyToolSession:
                         lambda _: maintenance.review_command(self.context, **arguments))
             elif offered.owner == "interaction":
                 result = await self.poke(arguments)
+            elif offered.owner == "background_research":
+                from .core_reply_background_research import execute_core_background_research
+                try:
+                    call_id = native_call_id(wrapper, action, arguments)
+                except TaskError:
+                    call_id = "subagent-" + digest([self.turn_id, action, arguments])[:16]
+                receipt_json = await execute_core_background_research(self, wrapper, call_id, arguments)
+                await self.authorize(wrapper)
+                return receipt_json
             elif offered.owner == "group_people":
                 compact_json = await self._group_people(arguments)
                 await self.authorize(wrapper)
@@ -2269,6 +2292,8 @@ def inject_core_reply_tools(event, req, *, application, provision_image_access: 
         # preserved on a deterministic window-level allowlist.
         existing = [tool for tool in existing
                     if is_lean_preserved_host_tool(getattr(tool, "name", ""))]
+    from .core_reply_background_research import BACKGROUND_RESEARCH_HOST_TOOLS_STATE_KEY
+    state[BACKGROUND_RESEARCH_HOST_TOOLS_STATE_KEY] = tuple(existing)
     names = {tool.name for tool in existing}
     appended = [CoreReplyFunctionTool.bind_cached(session, item, image_values=image_values) for item in offered
                 if native_tool_name(item.spec.action) not in names]
@@ -2299,6 +2324,9 @@ def inject_core_reply_tools(event, req, *, application, provision_image_access: 
         current = getattr(req, "system_prompt", "") or ""
         if TOOL_INSTRUCTION not in current:
             req.system_prompt = (current.rstrip() + "\n\n" + TOOL_INSTRUCTION).lstrip()
+        if (any(tool._action == DELEGATE_RESEARCH_ACTION for tool in appended)
+                and SUBAGENT_TOOL_LINE not in req.system_prompt):
+            req.system_prompt = (req.system_prompt.rstrip() + "\n\n" + SUBAGENT_TOOL_LINE).lstrip()
         if session.group_tool_profile == "lean" and session.context.scope.kind is ScopeKind.GROUP:
             use_settled = (
                 precomputed_group_pre_gate
@@ -2663,10 +2691,14 @@ def inject_core_turn_notes(event, req):
         "group_multitarget",
     ):
         set_turn_context(req, name, str(notes.get(name) or ""))
+    from .core_reply_background_research import inject_background_research_wakeups
+    inject_background_research_wakeups(event, req)
 
 
 async def close_core_reply_tools(application):
     _clear_manifest_cache(application)
+    from .core_reply_background_research import close_core_background_research
+    await close_core_background_research(application)
     executor = getattr(application, "_core_reply_tool_executor", None)
     if executor is not None:
         await executor.close()
