@@ -1736,6 +1736,18 @@ def prepare_core_reply_event(
             if remaining > 0:
                 await asyncio.sleep(remaining)
 
+        def _observe_outbound_images(*messages: Any) -> None:
+            try:
+                from .core_reply_media import record_outbound_bot_images
+                seen: set[int] = set()
+                for msg in messages:
+                    if msg is None or id(msg) in seen:
+                        continue
+                    seen.add(id(msg))
+                    record_outbound_bot_images(event, msg, state=state)
+            except Exception:
+                pass
+
         def _record_qq_send(*, had_record: bool) -> None:
             if _is_qq_platform():
                 state["_qq_last_send_monotonic"] = time.monotonic()
@@ -1800,6 +1812,7 @@ def prepare_core_reply_event(
                 observe_core_behavior_delivery(event, part, "failed")
                 raise TaskError("core_reply_platform_unavailable", "the platform did not accept this reply")
             _record_qq_send(had_record=attachment_has_record)
+            _observe_outbound_images(wire, part)
             state["send_returns"] += 1
             record_core_reply_delivery(event, part)
             notify_delivery("returned")
@@ -1915,6 +1928,8 @@ def prepare_core_reply_event(
                     return delivered_any
                 delivered_any = True
                 _record_qq_send(had_record=current_has_record)
+                if not current_has_record:
+                    _observe_outbound_images(wire, part)
                 state["send_returns"] += 1
                 record_core_reply_delivery(event, part)
                 if current_has_record:
@@ -2564,6 +2579,7 @@ def prepare_core_reply_event(
                     message = gate_outcome.message
                 send_result = await state["_original_send"](message, *args, **kwargs)
                 if send_result is not False:
+                    _observe_outbound_images(message)
                     try:
                         from .core_reply_external_images import observe_external_tool_send_returned
                         observe_external_tool_send_returned(event, message, message_meta=external_meta)
@@ -2735,6 +2751,8 @@ def prepare_core_reply_event(
                     if preview_txt:
                         state["_last_sent_text_preview"] = preview_txt[:120]
                 _record_qq_send(had_record=current_has_record)
+                if not current_has_record:
+                    _observe_outbound_images(wire, part)
                 state["send_returns"] += 1
                 record_core_reply_delivery(event, part)
                 if current_has_record:
@@ -2855,6 +2873,7 @@ def prepare_core_reply_event(
                                     if gate_outcome.message is None:
                                         continue
                                     chunk = gate_outcome.message
+                            _observe_outbound_images(chunk)
                             yield chunk
                     if ext_args:
                         ext_args[0] = _gated_external_stream()
@@ -2963,6 +2982,7 @@ def prepare_core_reply_event(
                                 return
                             start_stream()
                         chunks.append(_plain_text(chunk))
+                        _observe_outbound_images(chunk)
                         yield chunk
                 if original_args:
                     original_args[0] = observed_stream()

@@ -22,6 +22,12 @@ from astrbot_host.core_reply_tools import inject_core_reply_tools
 from companion_v2.adapters.astrbot.native import NativeConversationInput
 from companion_v2.capabilities.models import CapabilityAuthorizationState
 from companion_v2.capabilities.repositories import CapabilityRepository
+from companion_v2.configuration.models import ConfigLayer, ConfigTarget
+from companion_v2.conversation.media.output_settings import (
+    GROUP as OUTPUT_GROUP,
+    ImageOutputConfigurationOwner,
+    configuration_fields as output_fields,
+)
 from companion_v2.conversation.native_tool_sources import native_input_images
 from companion_v2.conversation.recalls import MessageRecall
 from companion_v2.execution.models import TaskContext, digest, require
@@ -49,10 +55,22 @@ def image(raw):
 
 
 class CoreReplyQuotedImageTests(NativeImageFixture, HostFixture, unittest.IsolatedAsyncioTestCase):
-    asyncSetUp = image_support.CoreReplyImagesTests.asyncSetUp
     call = image_support.CoreReplyImagesTests.call
     result = image_support.CoreReplyImagesTests.result
     assert_no_reply_work = image_support.CoreReplyImagesTests.assert_no_reply_work
+
+    async def asyncSetUp(self):
+        await image_support.CoreReplyImagesTests.asyncSetUp(self)
+        owner = ImageOutputConfigurationOwner(self.runtime)
+        target = ConfigTarget(SCOPE.installation_id, ConfigLayer.INSTALLATION)
+        owner.write(
+            target,
+            output_fields(),
+            changes={OUTPUT_GROUP + ".image_delivery_mode": "model_review"},
+            reset=(),
+            expected_revision=owner.read(target, output_fields()).revision,
+            observed_at=self.clock.now(),
+        )
 
     def setUp(self):
         super().setUp()

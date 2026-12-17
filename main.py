@@ -1399,15 +1399,36 @@ class PrivateCompanionV2StagingPlugin(Star):
         return True
 
     @classmethod
+    def _append_followup_reply_to_event(cls, event, reply) -> bool:
+        """Mirror a post-handoff follow-up Reply onto ``event.message_obj.message``."""
+        message_obj = getattr(event, "message_obj", None)
+        parts = getattr(message_obj, "message", None)
+        if not isinstance(parts, list):
+            return False
+        reply_id = str(getattr(reply, "id", "") or "").strip()
+        for existing in parts:
+            if existing is reply:
+                return False
+            if (
+                component_kind(existing) == "Reply"
+                and reply_id
+                and str(getattr(existing, "id", "") or "").strip() == reply_id
+            ):
+                return False
+        parts.append(reply)
+        return True
+
+    @classmethod
     async def _localize_event_followup_images(cls, event, request) -> int:
-        """Ensure post-handoff folded remote images are localized on disk for VLM/edit/memory."""
+        """Ensure post-handoff folded remote/quoted images are localized on disk for VLM/edit/memory."""
         state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA) if callable(getattr(event, "get_extra", None)) else None
         pending_parts = state.pop("_followup_images_to_localize", None) if isinstance(state, dict) else None
-        if not pending_parts:
+        pending_replies = state.pop("_followup_replies_to_repair", None) if isinstance(state, dict) else None
+        if not pending_parts and not pending_replies:
             return 0
         localized_count = 0
         image_urls = getattr(request, "image_urls", None)
-        for part in pending_parts:
+        for part in (pending_parts or ()):
             if cls._is_existing_local_file(getattr(part, "path", None)) or cls._is_existing_local_file(getattr(part, "file", None)):
                 continue
             old_refs = {
@@ -1445,6 +1466,42 @@ class PrivateCompanionV2StagingPlugin(Star):
                 if not replaced and local_path not in image_urls:
                     image_urls.append(local_path)
             localized_count += 1
+        if pending_replies and isinstance(state, dict):
+            prepared = state.get("prepared")
+            application = state.get("application")
+            if application is not None and isinstance(prepared, Mapping):
+                try:
+                    from .astrbot_host.core_reply_media import repair_quoted_images_for_core_llm
+                    await repair_quoted_images_for_core_llm(
+                        event,
+                        prepared,
+                        application=application,
+                        native_context=state.get("astrbot_context"),
+                        target_replies=pending_replies,
+                    )
+                except Exception as error:
+                    logger.debug("[CompanionV2] 追发引用图补齐跳过 error_type=%s", type(error).__name__)
+            for reply_part in pending_replies:
+                for item in (getattr(reply_part, "chain", None) or ()):
+                    if component_kind(item) != "Image":
+                        continue
+                    local_ref = ""
+                    for attr in ("path", "file", "url"):
+                        val = getattr(item, attr, None)
+                        if cls._is_existing_local_file(val):
+                            local_ref = str(val).strip()
+                            break
+                    if not local_ref:
+                        continue
+                    if not isinstance(image_urls, list):
+                        try:
+                            image_urls = list(image_urls) if image_urls else []
+                            request.image_urls = image_urls
+                        except Exception:
+                            image_urls = None
+                    if isinstance(image_urls, list) and local_ref not in image_urls:
+                        image_urls.append(local_ref)
+                        localized_count += 1
         return localized_count
 
     def _drain_pre_handoff_private_followups(self, event, prepared, debounced_entries):
@@ -1660,6 +1717,7 @@ class PrivateCompanionV2StagingPlugin(Star):
         reply_snippets: list[str] = []
         image_added = 0
         new_followup_images: list[Any] = []
+        new_followup_replies: list[Any] = []
         for item in pending:
             entry_ev = item[0] if item else None
             if entry_ev is None or entry_ev is event:
@@ -1667,12 +1725,18 @@ class PrivateCompanionV2StagingPlugin(Star):
             entry_parts = getattr(getattr(entry_ev, "message_obj", None), "message", None)
             if isinstance(entry_parts, (list, tuple)):
                 for part in entry_parts:
-                    if component_kind(part) == "Image":
+                    pk = component_kind(part)
+                    if pk == "Image":
                         if self._append_followup_image_to_event(event, part):
                             new_followup_images.append(part)
+                    elif pk == "Reply":
+                        if self._append_followup_reply_to_event(event, part):
+                            new_followup_replies.append(part)
         for attachment in pending_attachments:
             kind = component_kind(attachment)
             if kind == "Reply":
+                if self._append_followup_reply_to_event(event, attachment):
+                    new_followup_replies.append(attachment)
                 snippet = _extract_reply_snippet(attachment)
                 if snippet:
                     reply_snippets.append(snippet)
@@ -1699,6 +1763,12 @@ class PrivateCompanionV2StagingPlugin(Star):
                 for part in new_followup_images:
                     if part not in queue:
                         queue.append(part)
+        if new_followup_replies and isinstance(prepared_state, dict):
+            reply_queue = prepared_state.setdefault("_followup_replies_to_repair", [])
+            if isinstance(reply_queue, list):
+                for part in new_followup_replies:
+                    if part not in reply_queue:
+                        reply_queue.append(part)
         extra_pieces = [*reply_snippets, *(str(item[1]).strip() for item in pending if str(item[1]).strip())]
         extra_text = "\n".join(piece for piece in extra_pieces if piece)
         if not extra_text and not forwards_updated and not image_added and not pending_images_added:
@@ -2137,6 +2207,18 @@ class PrivateCompanionV2StagingPlugin(Star):
                 removed,
             )
         return removed
+
+    def _clear_session_outbound_images_for_reset(self, *, target=None, event=None) -> int:
+        try:
+            from .astrbot_host.core_reply_media import clear_session_bot_sent_images
+            installation_id = getattr(getattr(self.staging, "runtime", None), "installation_id", None)
+            return clear_session_bot_sent_images(
+                target=target,
+                event=event,
+                installation_id=installation_id,
+            )
+        except Exception:
+            return 0
 
     def _clear_private_held_images_for_target(self, target) -> int:
         manager = getattr(self, "_private_debounce", None)
@@ -2755,6 +2837,7 @@ class PrivateCompanionV2StagingPlugin(Star):
                         or str(reset_payload.get("text") or "").startswith(("已执行：", "部分完成："))
                     ):
                         self._clear_private_held_images_for_target(target)
+                        self._clear_session_outbound_images_for_reset(target=target, event=event)
                     logger.info("[CompanionV2] 全部重置由专用流程处理 event_ref=%s", event_ref)
                 return
             # 答疑确认/取消走确定性直发快路径，免去 LLM 与 TTS 往返。
@@ -3773,10 +3856,15 @@ class PrivateCompanionV2StagingPlugin(Star):
                 register_active_core_reply(event, prepared)
             if application is not None:
                 try:
-                    from .astrbot_host.core_reply_media import repair_quoted_bot_generated_images
-                    await repair_quoted_bot_generated_images(event, prepared, application=application)
+                    from .astrbot_host.core_reply_media import repair_quoted_images_for_core_llm
+                    await repair_quoted_images_for_core_llm(
+                        event,
+                        prepared,
+                        application=application,
+                        native_context=getattr(self.staging, "context", None),
+                    )
                 except Exception as error:
-                    logger.debug("[CompanionV2] 引用自发图本地补齐跳过 event_ref=%s error_type=%s",
+                    logger.debug("[CompanionV2] 引用图自愈补齐跳过 event_ref=%s error_type=%s",
                                  event_ref, type(error).__name__)
             core_state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
             is_stopped = getattr(event, "is_stopped", None)
@@ -3831,9 +3919,22 @@ class PrivateCompanionV2StagingPlugin(Star):
                             prewarm_bundle=prewarm_bundle,
                         )
                 else:
+                    prev_debounced_count = len(debounced_entries or ())
                     debounced_entries = self._drain_pre_handoff_private_followups(
                         event, prepared, debounced_entries,
                     )
+                    if application is not None and len(debounced_entries or ()) > prev_debounced_count:
+                        try:
+                            from .astrbot_host.core_reply_media import repair_quoted_images_for_core_llm
+                            await repair_quoted_images_for_core_llm(
+                                event,
+                                prepared,
+                                application=application,
+                                native_context=getattr(self.staging, "context", None),
+                            )
+                        except Exception as error:
+                            logger.debug("[CompanionV2] 准备期追发引用图补齐跳过 event_ref=%s error_type=%s",
+                                         event_ref, type(error).__name__)
                 if isinstance(core_state, dict):
                     core_state["_core_handoff_complete"] = True
             elif channel == "private":
@@ -5360,6 +5461,7 @@ class PrivateCompanionV2StagingPlugin(Star):
                     self._clear_private_held_images_for_target(reset_target)
                 except Exception:
                     pass
+            self._clear_session_outbound_images_for_reset(target=reset_target, event=event)
             kv_guard = getattr(self, "_kv_prefix_drift_guard", None)
             if kv_guard is not None:
                 from .astrbot_host.kv_prefix_drift_guard import forget_core_request_kv_prefix_window
