@@ -1261,11 +1261,21 @@ window.CompanionMaintenancePage = (() => {
 
   const PREVIEW_SLOT_LABELS = {
     task_prompt: "任务与人格前缀",
-    system: "System 规则",
-    user_context: "本轮 User 上下文",
+    system: "全局人设与规则",
+    user_context: "当前这一轮的补充提醒",
     round_guidance: "主动本轮指导",
   };
   const PREVIEW_SLOT_ORDER = ["task_prompt", "system", "user_context", "round_guidance"];
+  function humanizePromptPreviewCopy(raw) {
+    const text = String(raw || "");
+    if (!text) return "";
+    return text
+      .replace(/（默认开启，\s*Zone\s*A\s*静态层）/g, "（默认开启，每次对话常驻生效）")
+      .replace(/Zone\s*A\s*静态层/g, "每次对话常驻生效")
+      .replace(/（round_guidance）/g, "")
+      .replace(/System\s*规则/g, "全局人设与规则")
+      .replace(/本轮\s*User\s*上下文/g, "当前这一轮的补充提醒");
+  }
 
   function resolvePreviewBlocks(section, scene) {
     const blocks = Array.isArray(scene?.blocks) ? scene.blocks : [];
@@ -1280,7 +1290,7 @@ window.CompanionMaintenancePage = (() => {
           purpose: selectedPurpose.key,
           purpose_label: selectedPurpose.label,
           guidance_mode: selectedPurpose.mode,
-          label: "本轮目的表达指导（round_guidance） · " + selectedPurpose.label,
+          label: "本轮目的表达指导 · " + selectedPurpose.label,
           state: selectedPurpose.state,
           active: selectedPurpose.active,
           feature_active: selectedPurpose.feature_active,
@@ -1340,8 +1350,8 @@ window.CompanionMaintenancePage = (() => {
               : stateKind === "custom" ? (field ? "角色替换" : "自定义配置")
                 : stateKind === "fixed" ? "程序协议" : "动态上下文";
       const slot = block.injection_slot || (field || block.fixed ? "system" : "user_context");
-      const slotLabel = block.injection_slot_label || PREVIEW_SLOT_LABELS[slot] || slot;
-      const triggerCondition = block.trigger_condition || block.condition || "";
+      const slotLabel = humanizePromptPreviewCopy(block.injection_slot_label || PREVIEW_SLOT_LABELS[slot] || slot);
+      const triggerCondition = humanizePromptPreviewCopy(block.trigger_condition || block.condition || "");
       const sourceField = block.source_field || block.edit_target || (block.key ? "system.prompts." + block.key : "");
       const jumpTarget = block.jump_target || (field ? {kind: "system_prompt", key: block.key, field: sourceField, label: sourceField} : null);
       const chars = active ? text.length : 0;
@@ -1619,15 +1629,16 @@ window.CompanionMaintenancePage = (() => {
           '" data-jump-section="' + escapeHtml(jumpTarget.section || "") +
           '" data-jump-field="' + escapeHtml(jumpTarget.field) + '"'
         : '';
+      const blockLabel = humanizePromptPreviewCopy(block.label);
       const heading = field
         ? '<button type="button" class="maint-text-action" data-system-prompt="' + escapeHtml(block.key) +
           '" data-system-preview-jump="' + escapeHtml(block.key) + '" title="点击跳转到 ' + escapeHtml(editTarget) + ' 编辑">' +
-          escapeHtml(block.label) + '</button>'
+          escapeHtml(blockLabel) + '</button>'
         : isSettingJump
           ? '<button type="button" class="maint-text-action"' + settingJumpAttrs +
-            ' title="点击前往 ' + escapeHtml(editTarget) + ' 调整设置">' + escapeHtml(block.label) + '</button>'
-          : '<strong>' + escapeHtml(block.label) + '</strong>';
-      const conditionText = inactiveReason || triggerCondition || block.condition || "";
+            ' title="点击前往 ' + escapeHtml(editTarget) + ' 调整设置">' + escapeHtml(blockLabel) + '</button>'
+          : '<strong>' + escapeHtml(blockLabel) + '</strong>';
+      const conditionText = humanizePromptPreviewCopy(inactiveReason || triggerCondition || block.condition || "");
       const metrics = isPlaceholder
         ? '<span class="maint-system-preview-metric">动态上下文</span>'
         : '<span class="maint-system-preview-metric"><b' + (editing ? ' data-system-preview-count' : '') + '>' +
@@ -1912,25 +1923,27 @@ window.CompanionMaintenancePage = (() => {
     const overLimit = state.systemPromptDraft.length > SYSTEM_PROMPT_LIMIT;
     const disabled = entry.optional && typeof value === "string" && !value.trim();
     const message = state.systemPromptMessage || (dirty ? "有未保存更改" : disabled ? "此段已停用" : customized ? "当前角色使用自定义规则" : "使用内置默认");
-    const messageKind = state.systemPromptMessageKind || (dirty ? "dirty" : customized ? "custom" : "ok");
+    const messageKind = state.systemPromptMessageKind || (dirty ? "dirty" : disabled ? "disabled" : customized ? "custom" : "ok");
     const available = systemPromptEntries();
     const groups = [...new Set(available.map(item => item.group))];
     const catalog = groups.map(group => {
       const items = available.filter(item => item.group === group);
-      return '<div class="maint-prompt-group-label">' + escapeHtml(group) + '</div>' +
+      return '<div class="maint-prompt-group-block"><div class="maint-prompt-group-label">' + escapeHtml(group) + '</div><div class="maint-prompt-group-items">' +
         items.map(item => {
           const itemValue = section.settings?.[item.key];
           const itemDefault = section.fields?.[item.key]?.default;
           const changed = typeof itemValue === "string" && itemValue !== String(itemDefault || "");
           const stopped = item.optional && typeof itemValue === "string" && !itemValue.trim();
+          const itemState = stopped ? 'disabled' : changed ? 'custom' : 'default';
+          const itemStateLabel = stopped ? '已停用' : changed ? '已自定义' : '默认';
           return '<button type="button" class="maint-prompt-task' +
             (item.key === entry.key ? ' is-active' : '') + '" data-system-prompt="' + escapeHtml(item.key) +
             '" aria-pressed="' + (item.key === entry.key) + '"' + (state.systemPromptSaving ? ' disabled' : '') + '>' +
             '<span class="maint-prompt-task-copy"><strong>' + escapeHtml(item.label) + '</strong><small>' +
             escapeHtml(item.description) + '</small><code>system.prompts.' + escapeHtml(item.key) + '</code></span>' +
-            '<span class="maint-prompt-task-state" data-state="' + (changed ? 'custom' : 'default') + '"><i aria-hidden="true"></i><small>' +
-            (stopped ? '已停用' : changed ? '已修改' : '默认') + '</small></span></button>';
-        }).join('');
+            '<span class="maint-prompt-task-state" data-state="' + itemState + '"><i aria-hidden="true"></i><small>' +
+            itemStateLabel + '</small></span></button>';
+        }).join('') + '</div></div>';
     }).join('');
     const defaultText = String(field.default || "");
     const lockedProtocol = String(entry.locked_protocol || field?.prompt?.locked_protocol || "").trim();
@@ -1963,8 +1976,8 @@ window.CompanionMaintenancePage = (() => {
       escapeHtml(entry.group) + '</span><code>system.prompts.' + escapeHtml(entry.key) + '</code>' +
       (lockedProtocol ? '<span class="maint-zone-pill is-locked">双区保护</span>' : '') + '</div><h4>' +
       escapeHtml(entry.label) + '</h4><p>' + escapeHtml(entry.description) + '</p></div>' +
-      '<span class="maint-prompt-badge" data-state="' + (customized ? 'custom' : 'default') + '"><i data-lucide="' +
-      (customized ? 'circle-check' : 'circle-dot') + '"></i><span>' + (disabled ? '已停用' : customized ? '已修改' : '内置默认') + '</span></span></div>' +
+      '<span class="maint-prompt-badge" data-state="' + (disabled ? 'disabled' : customized ? 'custom' : 'default') + '"><i data-lucide="' +
+      (disabled ? 'circle-minus' : customized ? 'circle-check' : 'circle-dot') + '"></i><span>' + (disabled ? '已停用' : customized ? '已自定义' : '内置默认') + '</span></span></div>' +
       '<label class="maint-prompt-field"><span><strong>' + (lockedProtocol ? '一区 · 可自定义风格与语感正文' : '系统提示词正文') + '</strong><small>最多 ' + SYSTEM_PROMPT_LIMIT +
       (entry.optional ? ' 字 · 留空保存会停用此段' : ' 字 · 留空保存等于恢复默认') + '</small></span>' +
       '<textarea data-system-prompt-draft rows="12" maxlength="' + SYSTEM_PROMPT_LIMIT + '" spellcheck="false"' +

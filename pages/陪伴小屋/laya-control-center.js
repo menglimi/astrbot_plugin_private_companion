@@ -754,6 +754,24 @@ window.CompanionLayaControlCenter = (() => {
       title: "向主模型告知已贴情感表情",
       normalize: raw => raw !== false,
     }),
+    "runtime.post_reply_sticker_placement_mode": Object.freeze({
+      id: "runtime.post_reply_sticker_placement_mode",
+      source: "laya_runtime",
+      field: "post_reply_sticker_placement_mode",
+      scopeType: "global",
+      kind: "enum",
+      title: "回复后表情插入位置",
+      normalize: raw => (String(raw || "").trim().toLowerCase() === "natural_mixed" ? "natural_mixed" : "after_text"),
+    }),
+    "runtime.post_reply_sticker_context_borrow_enabled": Object.freeze({
+      id: "runtime.post_reply_sticker_context_borrow_enabled",
+      source: "laya_runtime",
+      field: "post_reply_sticker_context_borrow_enabled",
+      scopeType: "global",
+      kind: "bool",
+      title: "回复后顺手借用近期群表情（偷图）",
+      normalize: raw => raw === true,
+    }),
   });
 
   const DECISION_FIELD_SPECS = Object.freeze([
@@ -2472,11 +2490,14 @@ window.CompanionLayaControlCenter = (() => {
   function resolveCompanionSubValue(id) {
     const spec = COMPANION_SUB_SPECS[id];
     if (!spec) return { available: false, savedValue: null, value: null, dirty: false };
-    const qq = state.snapshots.hostOptions?.phase === "ready" ? state.snapshots.hostOptions.qq_pre_reply_reaction : null;
-    if (!qq || !Object.hasOwn(qq, spec.field)) {
+    const snap = state.snapshots.hostOptions?.phase === "ready" ? state.snapshots.hostOptions : null;
+    const container = snap
+      ? (spec.source === "laya_runtime" ? snap.laya_runtime : snap.qq_pre_reply_reaction)
+      : null;
+    if (!container || !Object.hasOwn(container, spec.field)) {
       return { available: false, savedValue: null, value: null, dirty: false };
     }
-    const savedValue = spec.normalize(qq[spec.field]);
+    const savedValue = spec.normalize(container[spec.field]);
     const hasDraft = Object.hasOwn(state.draft, id);
     const value = hasDraft ? spec.normalize(state.draft[id]) : savedValue;
     return { available: true, savedValue, value, dirty: value !== savedValue };
@@ -3384,6 +3405,23 @@ window.CompanionLayaControlCenter = (() => {
         <span class="laya-hub-subchip${asmrOn ? " is-ok" : ""}" title="语音回复开启后，遇到深夜轻哄或对方想听耳语/ASMR 时，自动放轻语速、保留完整长语音并切换柔和贴耳听感"><b>${esc(badgeText)}</b></span>
         <span>${renderJumpButton({ next: "manage", tab: "expression", subtab: "voice", label: "前往语音页调整 ASMR" })}</span>
       </div>`;
+    }
+    if (spec.id === "runtime.post_reply_sticker_enabled") {
+      const place = resolveCompanionSubValue("runtime.post_reply_sticker_placement_mode");
+      const borrow = resolveCompanionSubValue("runtime.post_reply_sticker_context_borrow_enabled");
+      if (!place.available && !borrow.available) return "";
+      const disabled = state.busy ? "disabled" : "";
+      const parts = [];
+      if (place.available) {
+        const nextMode = place.value === "natural_mixed" ? "after_text" : "natural_mixed";
+        const modeLabel = place.value === "natural_mixed" ? "自然混排" : "文字后补发";
+        parts.push(`<button type="button" class="laya-hub-subtoggle" data-laya-sub-toggle="runtime.post_reply_sticker_placement_mode" data-laya-sub-next="${esc(nextMode)}" data-search-key="runtime.post_reply_sticker_placement_mode" title="切换回复后表情包插入位置：文字发完后补发或按语义自然混排" ${disabled}><span class="laya-hub-subtoggle-text">插入位置：<b>${esc(modeLabel)}</b>${place.dirty ? " *" : ""}</span></button>`);
+      }
+      if (borrow.available) {
+        const nextBorrow = !borrow.value;
+        parts.push(`<button type="button" class="laya-hub-subtoggle" data-laya-sub-toggle="runtime.post_reply_sticker_context_borrow_enabled" data-laya-sub-next="${esc(String(nextBorrow))}" data-search-key="runtime.post_reply_sticker_context_borrow_enabled" title="开启后可顺手借用近期群聊高相关表情包，贴合当下群梗" ${disabled}><span class="laya-hub-subtoggle-text">群聊顺手偷图：<b>${borrow.value ? "开启" : "关闭"}</b>${borrow.dirty ? " *" : ""}</span></button>`);
+      }
+      return `<div class="laya-hub-substrip" data-laya-sticker-substrip="true">${parts.join("")}</div>`;
     }
     if (spec.id === "qq_pre_reply_reaction.picker_mode") {
       const ch = resolveCompanionSubValue("qq_pre_reply_reaction.channel_scope");

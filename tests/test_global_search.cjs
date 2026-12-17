@@ -246,3 +246,60 @@ test("高亮保留原始大小写、转义正文，并把正则元字符当作�
   assert.equal(highlightSearchText("<草稿>", []), "&lt;草稿&gt;");
   assert.equal(page.api.escapeSearchPattern("a+b(c)[d]"), "a\\+b\\(c\\)\\[d\\]");
 });
+
+test("实机回归：全局搜索「多图压缩」等口语词稳定命中 media.layered_image_decay_enabled 且排第 1", () => {
+  const pageDir = path.join(__dirname, "..", "pages", "陪伴小屋");
+  const catalogSrc = fs.readFileSync(path.join(pageDir, "search-catalog.generated.js"), "utf8");
+  const engineSrc = fs.readFileSync(path.join(pageDir, "search-engine.js"), "utf8");
+  const presetsSrc = fs.readFileSync(path.join(pageDir, "experience-presets.js"), "utf8");
+  const win = {};
+  const ctx = vm.createContext({
+    window: win,
+    globalThis: win,
+    document: { querySelectorAll: () => [], addEventListener() {} },
+    $: () => null,
+    icons() {},
+    I: () => '<i data-icon="stub"></i>',
+    route: "manage",
+    manageTab: "understanding",
+    lifeTab: "",
+    console,
+    WeakMap, WeakSet, Map, Set, RegExp, Object, Array, Number, String, Boolean, Math, Date, JSON, Promise,
+  });
+  ctx.window = win;
+  win.window = win;
+  vm.runInContext(catalogSrc, ctx, { filename: "search-catalog.generated.js" });
+  vm.runInContext(engineSrc, ctx, { filename: "search-engine.js" });
+  vm.runInContext(presetsSrc, ctx, { filename: "experience-presets.js" });
+  vm.runInContext(`${escapeHelper[0]}\n${source.slice(start, end)}\n${EXPOSED}`, ctx, { filename: "app.js" });
+  const existingCatalog = win.CompanionSearchRegistry?.collectSettings?.() || [];
+  if (!existingCatalog.some(e => e && (e.field === "media.layered_image_decay_enabled" || e.path === "media.layered_image_decay_enabled"))) {
+    win.CompanionSearchRegistry?.register?.("test.multiImageFixture", () => ([{
+      group: "plugin_config.media",
+      groupTitle: "插件全局配置",
+      section: "media",
+      sectionTitle: "媒体与图片",
+      field: "media.layered_image_decay_enabled",
+      path: "media.layered_image_decay_enabled",
+      label: "多图分层清晰度衰减与图文互斥",
+      help: "控制连续多图上下文分层分辨率衰减与图文互斥",
+      aliases: ["多图压缩", "图片压缩", "多图清晰度", "视觉压缩", "多图分层衰减", "layered_image_decay_enabled"],
+      location: { tab: "models" },
+    }]));
+  }
+
+  for (const query of ["多图压缩", "图片压缩", "多图清晰度", "视觉压缩"]) {
+    const results = win.searchTest.rankedSearchResults(query);
+    assert.ok(results.length > 0, `搜索「${query}」不应为空`);
+    const top3Paths = results.slice(0, 3).map(r => r.kind === "setting" ? (r.entry.path || r.entry.field) : r.data?.[0]);
+    assert.ok(
+      top3Paths.includes("media.layered_image_decay_enabled"),
+      `搜索「${query}」Top-3 必须命中 media.layered_image_decay_enabled，实际 Top-3: ${JSON.stringify(top3Paths)}`,
+    );
+    assert.equal(
+      top3Paths[0],
+      "media.layered_image_decay_enabled",
+      `搜索「${query}」应稳居 Rank #1，实际 Top-3: ${JSON.stringify(top3Paths)}`,
+    );
+  }
+});

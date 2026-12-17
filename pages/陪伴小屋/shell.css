@@ -177,6 +177,23 @@
   }
 }
 .shell-nav-link i { flex: none; width: 15px; height: 15px; opacity: .85; }
+.shell-nav-link .shell-cep-badge {
+  flex: none;
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: var(--r-xs);
+  border: 1px solid color-mix(in srgb, var(--t-caution) 36%, var(--t-line));
+  background: var(--t-warn-soft);
+  color: var(--t-caution);
+  font-size: var(--fs-micro);
+  font-weight: 650;
+  line-height: 1;
+}
 
 /* 宸︽爮搴曢儴锛氭悳绱笌鏄剧ず鍋忓ソ锛堝師鏈湪椤舵爮閲岋級銆?*/
 .rail-foot {
@@ -249,7 +266,21 @@
   #homeShell .rail-brand { justify-content: center; padding-inline: 0; }
   #homeShell .rail-brand > span:not(.brand-symbol),
   #homeShell .shell-nav-title,
-  #homeShell .shell-nav-link span { display: none; }
+  #homeShell .shell-nav-link span:not(.shell-cep-badge) { display: none; }
+  #homeShell .shell-nav-link .shell-cep-badge {
+    position: absolute;
+    top: 5px;
+    right: 5px;
+    margin-left: 0;
+    min-width: 7px;
+    width: 7px;
+    height: 7px;
+    padding: 0;
+    border-radius: 50%;
+    font-size: 0;
+    border-color: var(--t-surface);
+    background: var(--t-caution);
+  }
   #homeShell .shell-nav-link { justify-content: center; padding-inline: 0; }
   #homeShell .rail-foot .shell-nav-link { justify-content: center; }
   /* 图标条档位的展开态。展开是栅格列变宽而不是浮层：内容跟着让位，不会
@@ -260,7 +291,19 @@
   #homeShell[data-rail="expanded"] .rail-brand { justify-content: flex-start; padding-inline: var(--sp-2); }
   #homeShell[data-rail="expanded"] .rail-brand > span:not(.brand-symbol),
   #homeShell[data-rail="expanded"] .shell-nav-title,
-  #homeShell[data-rail="expanded"] .shell-nav-link span { display: block; }
+  #homeShell[data-rail="expanded"] .shell-nav-link span:not(.shell-cep-badge) { display: block; }
+  #homeShell[data-rail="expanded"] .shell-nav-link .shell-cep-badge {
+    position: static;
+    margin-left: auto;
+    min-width: 18px;
+    width: auto;
+    height: 18px;
+    padding: 0 5px;
+    border-radius: var(--r-xs);
+    font-size: var(--fs-micro);
+    border-color: color-mix(in srgb, var(--t-caution) 36%, var(--t-line));
+    background: var(--t-warn-soft);
+  }
   #homeShell[data-rail="expanded"] .shell-nav-link,
   #homeShell[data-rail="expanded"] .rail-foot .shell-nav-link {
     justify-content: flex-start;
@@ -352,42 +395,55 @@
     flex: 1 1 auto;
     min-width: 0;
     gap: calc(var(--sp-1) * .5);
-    padding-inline: var(--sp-1);
+    padding-inline: var(--sp-1) var(--sp-5);
     overflow-x: auto;
     overflow-y: hidden;
     overscroll-behavior-x: contain;
     scroll-snap-type: x proximity;
-    scroll-padding-inline: var(--sp-4);
+    scroll-padding-inline: var(--sp-2);
     scrollbar-width: none;
     -webkit-mask-image: none;
     mask-image: none;
   }
   #shellNav::-webkit-scrollbar { display: none; }
   #shellNav[data-fade-left="1"][data-fade-right="0"] {
-    -webkit-mask-image: linear-gradient(to right, transparent 0, black 18px, black 100%);
-    mask-image: linear-gradient(to right, transparent 0, black 18px, black 100%);
+    -webkit-mask-image: linear-gradient(to right, transparent 0, black 30px, black 100%);
+    mask-image: linear-gradient(to right, transparent 0, black 30px, black 100%);
   }
   #shellNav[data-fade-left="0"][data-fade-right="1"] {
-    -webkit-mask-image: linear-gradient(to right, black 0, black calc(100% - 18px), transparent 100%);
-    mask-image: linear-gradient(to right, black 0, black calc(100% - 18px), transparent 100%);
+    -webkit-mask-image: linear-gradient(to right, black 0, black calc(100% - 30px), transparent 100%);
+    mask-image: linear-gradient(to right, black 0, black calc(100% - 30px), transparent 100%);
   }
   #shellNav[data-fade-left="1"][data-fade-right="1"] {
-    -webkit-mask-image: linear-gradient(to right, transparent 0, black 18px, black calc(100% - 18px), transparent 100%);
-    mask-image: linear-gradient(to right, transparent 0, black 18px, black calc(100% - 18px), transparent 100%);
+    -webkit-mask-image: linear-gradient(to right, transparent 0, black 30px, black calc(100% - 30px), transparent 100%);
+    mask-image: linear-gradient(to right, transparent 0, black 30px, black calc(100% - 30px), transparent 100%);
   }
   .shell-nav-group { flex-direction: row; gap: calc(var(--sp-1) * .5); }
   .shell-nav-group + .shell-nav-group { margin: 0 0 0 var(--sp-1); padding: 0 0 0 var(--sp-1); border-top: 0; border-left: 1px solid var(--t-line); }
   .shell-nav-title { display: none; }
   .shell-nav-link {
+    position: relative;
     flex: 0 0 auto;
     flex-direction: column;
     width: auto;
     min-width: 50px;
     min-height: 46px;
     justify-content: center;
-    scroll-snap-align: center;
+    scroll-snap-align: start;
     gap: calc(var(--sp-1) * .5);
     padding: var(--sp-1) calc(var(--sp-1) * 1.75);
+  }
+  .shell-nav-link .shell-cep-badge {
+    position: absolute;
+    top: 4px;
+    right: 6px;
+    margin-left: 0;
+    min-width: 15px;
+    height: 15px;
+    padding: 0 4px;
+    font-size: 10px;
+    line-height: 1;
+    pointer-events: none;
   }
   .shell-nav-link span {
     display: block;
@@ -459,7 +515,22 @@
     min-height: 44px;
     scroll-snap-align: start;
   }
-  .stage-overlay-button { min-height: 44px; }
+  .stage-overlay-button {
+    position: relative;
+    min-height: 36px;
+    height: 36px;
+  }
+  .stage-overlay-button::after {
+    content: "";
+    position: absolute;
+    inset: -4px -2px;
+  }
+  .stage-topbar > .stage-role {
+    min-height: 36px;
+    display: inline-flex;
+    align-items: center;
+    padding: var(--sp-1) var(--sp-2);
+  }
   #shellPanel .button.small { min-height: 44px; }
   .search-scope button { min-height: 44px; }
   .rail-brand,
@@ -589,14 +660,33 @@
   }
 }
 
+/* 3D 舞台顶部零重叠 Flex 浮层：彻底取代魔法 calc(100% - Npx)，确保任何字号、
+   长角色名与右侧多按钮组合在 390px 手机端也永不碰撞。 */
+.stage-topbar {
+  position: absolute;
+  inset: var(--sp-3) var(--sp-3) auto;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  pointer-events: none;
+}
+
 /* 闀滃ご澶嶄綅涓庡竷缃細甯搁┗鍦烘櫙鍙充笂瑙掞紙2026-09-29 璁捐绋匡級銆?   瀹冧滑鍙綔鐢ㄤ簬灏忓眿鏈韩锛屾敹杩涘鍣ㄥ悗涓嶅啀鍗犵敤鍦烘櫙澶栫殑宸ュ叿鏍忋€?*/
 .stage-overlay {
   position: absolute;
   top: var(--sp-3);
   right: var(--sp-3);
   display: flex;
+  align-items: center;
   gap:var(--sp-1);
   z-index: 2;
+}
+.stage-topbar > .stage-overlay {
+  position: static;
+  flex: 0 0 auto;
+  pointer-events: auto;
 }
 .stage-overlay-button {
   display: inline-flex;
@@ -611,11 +701,12 @@
   color: var(--t-text-soft);
   font: inherit;
   font-size:var(--fs-tiny);
+  white-space: nowrap;
   cursor: pointer;
   transition: border-color var(--dur-fast, .16s ease), color var(--dur-fast, .16s ease);
 }
 .stage-overlay-button:hover { border-color: var(--t-accent); color: var(--t-accent-ink); }
-.stage-overlay-button i { width: 12px; height: 12px; }
+.stage-overlay-button :is(i, svg) { width: 12px; height: 12px; flex: 0 0 auto; }
 
 /* 角色标题与切换器固定在场景内部（20px 舞台内缩 12px，同心圆角 20 - 12 = 8px）。 */
 .stage-role {
@@ -631,7 +722,16 @@
   background: color-mix(in srgb, var(--t-surface) 90%, transparent);
   backdrop-filter: blur(4px);
 }
+.stage-topbar > .stage-role {
+  position: static;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: none;
+  overflow: hidden;
+  pointer-events: auto;
+}
 .stage-role-title {
+  min-width: 0;
   max-width: 100%;
   overflow: hidden;
   margin:0;
@@ -642,10 +742,13 @@
   gap:var(--sp-2);
   color: var(--t-text);
 }
+.stage-role-title > :is(i, svg) { flex: 0 0 auto; }
+.stage-role-title > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .stage-role-picker {
   position:relative;
   display:inline-flex;
   align-items:center;
+  min-width:0;
   max-width:min(100%, 420px);
   color:var(--t-text);
   cursor:pointer;
@@ -1110,6 +1213,7 @@ body:not(.room-editing) #homeShell[data-away="true"] .stage-region .room-stage {
   touch-action: none;
   user-select: none;
 }
+body:not(.room-editing) #homeShell[data-away="true"] .stage-region .stage-topbar,
 body:not(.room-editing) #homeShell[data-away="true"] .stage-region .stage-role { display: none; }
 body:not(.room-editing) #homeShell[data-away="true"] .stage-role-card-heading {
   display: flex;

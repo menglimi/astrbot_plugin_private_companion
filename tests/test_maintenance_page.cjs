@@ -2272,9 +2272,10 @@ test('system prompt scene preview renders injection-slot pills, trigger conditio
   h.window.CompanionSettingJump = entry => jumped.push(entry);
   h.page.mount(h.root, {activeView: 'system-prompts'});
   await flush();
-  assert.match(h.root.innerHTML, /data-slot="system"[^>]*>System 规则/);
-  assert.match(h.root.innerHTML, /data-slot="user_context"[^>]*>本轮 User 上下文/);
+  assert.match(h.root.innerHTML, /data-slot="system"[^>]*>全局人设与规则/);
+  assert.match(h.root.innerHTML, /data-slot="user_context"[^>]*>当前这一轮的补充提醒/);
   assert.match(h.root.innerHTML, /data-slot="round_guidance"[^>]*>主动本轮指导/);
+  assert.doesNotMatch(h.root.innerHTML, /System 规则|本轮 User 上下文|（round_guidance）/);
   assert.match(h.root.innerHTML, /仅带当前感受/);
   assert.match(h.root.innerHTML, /已在主动联系契机中关闭「日常话题」内置表达\/提问引导/);
   assert.match(h.root.innerHTML, /去设置 <code>role\.state\.proactive_state_injection_mode<\/code>/);

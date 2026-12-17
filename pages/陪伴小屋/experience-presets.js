@@ -1,15 +1,4 @@
-/* 陪伴小屋「🌿 经典原味 ↔ ✨ 灵动升级 2.0」体验预设单一真源内核。
- *
- * 设计契约：
- * - 纯声明式配方，绝不新增后端全局黑盒总开关；
- * - 单调「只升不降」护航：用户已调至更高档的配置（如充实全天、活泼/跳跃联想、自然距离引用）
- *   自动归入保留区且默认不勾选，绝不反向降级；个人口味项（回复篇幅倾向）不纳入强制覆盖；
- * - 显式作用域与遮蔽透明：私聊/群聊明确展示并可切换写入层（角色默认 / 当前会话），
- *   实时侦测 shadowed_window_fields 并支持一键清理本窗口旧覆盖；群聊绝不跨会话修改私聊作息；
- * - 三层轻负担对比窗：第一层核心活人感（逐项复选）、第二层可选进阶体验（进阶体验扩展项按需选配）、
- *   第三层已自动生效能力（只读安心条 + 直达 Laya 控制中心）；
- * - 无损持久化撤销：群聊防抖覆写前完整记录全部 11 项底层参数，快照落盘 localStorage 跨刷新留存，
- *   撤销失败时保留快照支持重试，报错后弹窗按钮可重新拉取并重试。 */
+/* 陪伴小屋体验预设。配置项、作用范围和关联控件由同一份声明生成。 */
 "use strict";
 window.CompanionExperiencePresets = (() => {
   const esc = v => String(v ?? "")
@@ -19,199 +8,729 @@ window.CompanionExperiencePresets = (() => {
     .replace(/"/g, "&quot;")
     .replace(/'/g, "&#39;");
 
-  /* 有序挡位单调阶梯（仅在「灵动升级」时启用“只升不降”保护；切回经典原味时正常允许回退）。 */
+  const EXPERIENCE_VERSION = 4;
+  const REPLY = "conversation.presentation";
+  const STATE = "role.state";
+  const LIFE = "life";
+  const EXPRESSION = "expression.learning";
+  const LAYA_CFG = "laya";
+  const BUDGET = "host.group_tool_budget";
+  const LAYA = "host.laya_runtime";
+  const MODEL_RT = "host.model_runtime";
+  const POKE = "host.poke";
+  const QQ_PRE = "host.qq_pre_reply_reaction";
+  const QQ_REACT = "host.qq_emoji_react";
+  const SEMANTIC = "semantic";
+  const HOST_GROUPS = new Set([BUDGET, LAYA, MODEL_RT, POKE, QQ_PRE, QQ_REACT]);
+
+  const TALK_VALUE_OPTIONS = Object.freeze([
+    { value: 0.15, label: "安静 0.15" },
+    { value: 0.3, label: "自然 0.30（推荐）" },
+    { value: 0.35, label: "适中 0.35" },
+    { value: 0.6, label: "活跃 0.60" },
+  ]);
+  const STREAMING_POLICY_OPTIONS = Object.freeze([
+    { value: "inherit", label: "跟随主配置（推荐 · 保持流式）" },
+    { value: "on", label: "强制流式保活" },
+    { value: "off", label: "关闭流式（可选非流式）" },
+  ]);
+  const PART_GAP_MODE_OPTIONS = Object.freeze([
+    { value: "fixed", label: "固定间隔（配合 0ms 即零停顿）" },
+    { value: "random", label: "随机自然停顿" },
+    { value: "log", label: "按字数长短调节" },
+  ]);
+  const PART_GAP_MS_OPTIONS = Object.freeze([
+    { value: 0, label: "0ms（按模型输出速度零停顿）" },
+    { value: 500, label: "500ms（轻快停顿）" },
+    { value: 900, label: "900ms（经典停顿）" },
+  ]);
+  const SUPER_POKE_TRIGGER_OPTIONS = Object.freeze([
+    { value: "laya_semantic", label: "Laya 语义识别（推荐）" },
+    { value: "hybrid", label: "语义 + 概率混合" },
+    { value: "probability", label: "仅固定概率" },
+  ]);
+  const TOOL_MAX_TIMES_OPTIONS = Object.freeze([
+    { value: 1, label: "最多 1 下" },
+    { value: 3, label: "最多 3 连戳" },
+    { value: 5, label: "最多 5 连戳（默认）" },
+  ]);
+  const STICKER_PLACEMENT_OPTIONS = Object.freeze([
+    { value: "natural_mixed", label: "自然混排（推荐）" },
+    { value: "after_text", label: "文字后补发" },
+  ]);
+  const QQ_PICKER_OPTIONS = Object.freeze([
+    { value: "auto_jev", label: "自动优先 Laya（推荐）" },
+    { value: "hybrid", label: "语义混合" },
+    { value: "embedding", label: "向量匹配" },
+    { value: "static", label: "固定表情" },
+  ]);
+  const QQ_SEMANTICS_OPTIONS = Object.freeze([
+    { value: "auto", label: "双轨自动（推荐）" },
+    { value: "emotional_keep", label: "情绪贴表情保留" },
+    { value: "processing_ack", label: "思考中回执" },
+  ]);
+  const FOLLOWUP_THRESHOLD_OPTIONS = Object.freeze([
+    { value: 0, label: "0%（关闭门槛）" },
+    { value: 45, label: "45%（推荐）" },
+    { value: 55, label: "55%（偏稳健）" },
+  ]);
+  const FOREGROUND_CONCURRENCY_OPTIONS = Object.freeze([
+    { value: 4, label: "4 槽（轻量）" },
+    { value: 8, label: "8 槽（推荐）" },
+    { value: 16, label: "16 槽（高并发）" },
+  ]);
+  const ACTIVE_IMAGE_EDGE_OPTIONS = Object.freeze([
+    { value: 640, label: "640px（均衡推荐）" },
+    { value: 1024, label: "1024px（高清细节）" },
+  ]);
+
+  // The server expands a named preset. These labels also cover hosts that do
+  // not yet publish the concrete parameters and their saved overrides.
+  const DEBOUNCE_LABELS = Object.freeze({
+    group_debounce_enabled: "启用群聊防抖",
+    group_debounce_min_ms: "最短等待（毫秒）",
+    group_debounce_max_ms: "最长等待（毫秒）",
+    group_debounce_total_ms: "整批上限（毫秒）",
+    group_burst_enabled: "密集消息合并",
+    group_burst_merge_scope: "合并范围",
+    group_burst_window_seconds: "活跃度统计窗口（秒）",
+    group_burst_rate_threshold: "密集消息门槛（条）",
+    group_burst_merge_seconds: "合并等待（秒）",
+    group_burst_max_messages: "合并上限（条）",
+  });
+  const GROUP_DEBOUNCE_CONCRETE_KEYS = Object.freeze(Object.keys(DEBOUNCE_LABELS));
   const MONOTONIC_TIERS = Object.freeze({
-    planning_density: Object.freeze({ sparse: 1, balanced: 2, full_day: 3 }),
-    attention_drift_level: Object.freeze({ off: 0, subtle: 1, lively: 2, scattered: 3 }),
-    attention_anchor_policy: Object.freeze({ strict: 1, balanced: 2, loose: 3 }),
-    reply_quote_policy: Object.freeze({ classic: 1, smart_gap: 2, probabilistic: 3 }),
-    group_auto_quote_policy: Object.freeze({ never: 0, auto: 1, smart_gap: 2, probabilistic: 3 }),
+    planning_density: { sparse: 1, balanced: 2, full_day: 3 },
+    attention_drift_level: { off: 0, subtle: 1, lively: 2, scattered: 3 },
+    attention_anchor_policy: { strict: 1, balanced: 2, loose: 3 },
+    reply_quote_policy: { classic: 1, smart_gap: 2, probabilistic: 3 },
+    group_auto_quote_policy: { auto: 1, probabilistic: 2, always: 3 },
   });
 
-  /* 群聊防抖预设会同时覆写以下 10 项底层参数；撤销前必须全量快照以保证自定义/关闭状态零损还原。 */
-  const GROUP_DEBOUNCE_CONCRETE_KEYS = Object.freeze([
-    "group_debounce_enabled",
-    "group_debounce_min_ms",
-    "group_debounce_max_ms",
-    "group_debounce_total_ms",
-    "group_burst_enabled",
-    "group_burst_merge_scope",
-    "group_burst_window_seconds",
-    "group_burst_rate_threshold",
-    "group_burst_merge_seconds",
-    "group_burst_max_messages",
-  ]);
+  function defaultCanonicalPath(group, key) {
+    if (group === LIFE) return `role.life.${key}`;
+    if (group === LAYA || group === BUDGET) return `runtime.${key}`;
+    if (group === POKE) return `poke.${key}`;
+    if (group === QQ_PRE) return `qq_pre_reply_reaction.${key}`;
+    if (group === QQ_REACT) return `qq_emoji_react.${key}`;
+    if (group === MODEL_RT) return `model.${key}`;
+    if (group === LAYA_CFG) return `laya.${key}`;
+    return `${group}.${key}`;
+  }
 
-  /* 仅当后端字段列表里存在时才纳入对比的较新字段（兼容旧版本或精简测试夹具）。 */
-  const OPTIONAL_SCHEMA_CORE_FIELDS = new Set([
-    "group_auto_quote_policy",
-    "attention_anchor_policy",
+  // One entry owns its scope, canonicalPath, tier, suggested values, prerequisites and compound
+  // writes. Optional settings never become implicit effects of another row.
+  const field = (group, key, label, natural, classic, options = {}) => Object.freeze({
+    group,
+    field: key,
+    label,
+    natural,
+    classic,
+    tier: options.tier || "advanced",
+    canonicalPath: options.canonicalPath || defaultCanonicalPath(group, key),
+    itemKey: rowItemKey(group, key),
+    ...options,
+  });
+  const extra = (group, key, label, natural, options = {}) =>
+    field(group, key, label, natural, undefined, { optional: true, id: key, ...options });
+  const EXPERIENCE_FIELDS = Object.freeze([
+    // === L1 核心推荐升级（默认勾选，一键可逆） ===
+    field(REPLY, "prompt_minimal_persona_mode", "插件规则极简去客服味模式（100% 保留原角色人设）", true, false,
+      { tier: "core",
+        aliases: ["插件规则极简去客服味模式", "去客服味", "100%保留原角色人设", "极简活人提示词瘦身", "去法典"],
+        note: "只撕掉插件官僚条例、合并语音重复提示，一字不动控制台角色人设与示例对话。" }),
+    field(REPLY, "first_person_thinking_monologue_enabled", "思考过程第一人称内心独白引导", true, false,
+      { tier: "core",
+        aliases: ["第一人称内心独白", "思考第一人称", "内心独白", "去审题感"],
+        note: "在静态提示词层引导模型用角色第一人称心流感受对话，告别第三人称审题感。" }),
+    field(REPLY, "strip_trailing_bubble_comma", "气泡断句自动去尾逗号", true, false,
+      { tier: "core",
+        pathAliases: ["segmentation.strip_trailing_bubble_comma"],
+        aliases: ["气泡去尾逗号", "去尾逗号", "气泡断句"] }),
+    field(REPLY, "streaming_mode", "边生成边分段发送", "incremental", "buffered",
+      { tier: "core",
+        aliases: ["流式分段", "边生成边发气泡", "incremental"],
+        note: "文字边生成边逐条发气泡，整段语音与文字后表情包顺手补发，不再整轮干等。" }),
+    field(REPLY, "group_debounce_preset", "群聊防抖预设档位", "smart_natural", "standard",
+      { tier: "advanced", compounds: GROUP_DEBOUNCE_CONCRETE_KEYS, groupOnly: true }),
+    field(REPLY, "group_air_guard_mode", "空气护栏约束方式", "hard_debt", "prompt_hint",
+      { tier: "advanced", requires: ["group_air_guard_enabled"], groupOnly: true }),
+    field(REPLY, "reply_quote_enabled", "引用触发消息", true, false, { tier: "advanced" }),
+    field(REPLY, "reply_quote_policy", "消息引用触发策略", "probabilistic", "classic",
+      { tier: "advanced", requires: ["reply_quote_enabled"], aliases: ["群聊消息引用策略"] }),
+    field(REPLY, "group_auto_quote_policy", "群聊自动引用策略", "probabilistic", "auto",
+      { tier: "advanced", requires: ["reply_quote_enabled", "reply_quote_group_enabled"], groupOnly: true,
+        pathAliases: ["runtime.group_auto_quote_policy"],
+        preserve: ["always", "never"] }),
+    field(REPLY, "strip_action_brackets_enabled", "自动清理动作戏括号", true, false, { tier: "advanced" }),
+    field(REPLY, "attention_drift_level", "话题联想活泼度", "subtle", "off", { tier: "advanced" }),
+    field(REPLY, "attention_anchor_policy", "话题联想收束方式", "balanced", undefined, { tier: "advanced" }),
+    field(LIFE, "rest_sleep_action", "睡着后收到消息怎么处理", "hold_until_wake", "defer_15m",
+      { tier: "advanced", privateOnly: true, requires: ["enabled", "sleep_enabled", "enable_rest_reply_simulation"] }),
+    field(STATE, "state_projection_style", "状态融入对话的方式", "embodied_prose", "structured",
+      { tier: "expert", privateOnly: true, requires: ["enabled"], aliases: ["普通私聊状态表达方式"] }),
+    field(STATE, "planning_density", "每日日程安排密度", "balanced", "sparse",
+      { tier: "advanced", privateOnly: true, roleOnly: true, requires: ["enabled", "calendar_enabled", "planning_enabled"] }),
+    field(MODEL_RT, "pre_first_token_steering_enabled", "首字发出前实时补话打断", true, false,
+      { tier: "core",
+        canonicalPath: "runtime.pre_first_token_steering_enabled",
+        pathAliases: ["conversation.runtime.pre_first_token_steering_enabled"],
+        aliases: ["首字前打断", "实时补话打断", "思考中补话", "steering"],
+        note: "思考或工具执行期间收到追发消息立即合并再答，避免答非所问。" }),
+    field(MODEL_RT, "thinking_empty_reply_continuation_enabled", "推理模型纯思考空回复原地自愈", true, false,
+      { tier: "core",
+        canonicalPath: "model.thinking_empty_reply_continuation_enabled",
+        aliases: ["纯思考空回复", "思考空回复自愈", "原地续写"],
+        note: "思考模型耗尽额度未吐出正文时，保留思绪原地续写不再白屏。" }),
+    field(MODEL_RT, "background_temperature_locked", "后台任务温度锁 0", true, false,
+      { tier: "advanced",
+        canonicalPath: "model.background_temperature_locked",
+        pathAliases: ["models.surface.background_temperature_locked"],
+        aliases: ["后台温度锁0", "后台锁温", "temperature=0"],
+        note: "后台结构化 JSON 任务锁定温度 0 降低解析失误，不影响主对话活泼度。" }),
+    field(MODEL_RT, "trim_historical_reasoning", "裁剪历史轮次的未签名思考", true, false,
+      { tier: "advanced",
+        canonicalPath: "trim_historical_reasoning",
+        aliases: ["思考裁剪", "历史思考裁剪", "省Token思考裁剪"],
+        note: "剥离已完成历史轮次的未签名思考块，节省 Token 且不破坏前缀缓存。" }),
+    field(BUDGET, "tool_result_compaction_preset", "超长工具结果折叠档位", "conservative_lossless", "off",
+      { tier: "advanced", bundle: "group_tool_economy", compounds: ["tool_result_compaction_enabled"],
+        aliases: ["工具结果折叠", "保守无损折叠", "conservative_lossless"],
+        note: "已设置的独立开关和字数优先；保守无损折叠可随时回查原文。" }),
+    field(BUDGET, "tool_result_compaction_enabled", "折叠超长工具结果", true, false,
+      { tier: "advanced", bundle: "group_tool_economy",
+        aliases: ["启用工具结果折叠", "折叠工具输出"],
+        note: "仅处理已完成的轮次，适用于全部会话。" }),
+    field(EXPRESSION, "mmr_diversity_enabled", "表达召回 MMR 去同质化", true, false,
+      { tier: "advanced",
+        aliases: ["MMR", "去同质化", "表达多样性", "防口癖复读"],
+        note: "相关性与差异度联合挑选表达习惯，防止近义口癖扎堆复读。" }),
+    field(EXPRESSION, "top_level_text_only", "仅采集顶层纯文本净源", true, false,
+      { tier: "advanced",
+        aliases: ["顶层纯文本", "净源采集", "剔除引用转发"],
+        note: "采集表达样本时自动剔除引用、合并转发、OCR 与语音转写，只学本人手打正文。" }),
+    field(LAYA_CFG, "lane_isolation_enabled", "Laya 前后台车道硬隔离", true, false,
+      { tier: "advanced",
+        aliases: ["前后台车道硬隔离", "车道隔离", "前台防阻塞"],
+        note: "实时聊天与后台任务隔离到不同车道，后台批处理绝不阻塞前台秒回。" }),
+    field(LAYA_CFG, "turn_intent_bundle_enabled", "Laya 单次意图汇总加速", true, false,
+      { tier: "advanced",
+        aliases: ["单次意图汇总", "意图路由", "TurnIntentBundle"],
+        note: "同阶段一次推理并行输出语气、姿态、记忆与贴纸偏好，减少多次往返延迟。" }),
+
+    // === L2 可选进阶体验（默认保留用户当前选择，可按需勾选/选档） ===
+    extra(MODEL_RT, "background_streaming_policy", "后台任务流式传输策略", "inherit",
+      { tier: "advanced",
+        canonicalPath: "model.background_streaming_policy",
+        pathAliases: ["models.surface.background_streaming_policy"],
+        choices: STREAMING_POLICY_OPTIONS,
+        aliases: ["后台流式", "后台流式传输策略", "关闭流式", "后台非流式", "跟随主配置流式"],
+        note: "默认保持「跟随主配置（保持流式）」，兼容依赖流式保活的中转站；仅在确需后台非流式时手动改选「关闭流式」。" }),
+    extra(REPLY, "part_gap_mode", "分段气泡间隔方式", "fixed",
+      { tier: "advanced",
+        choices: PART_GAP_MODE_OPTIONS,
+        aliases: ["按模型输出速度", "零间隔", "气泡速度", "打字停顿", "气泡间隔"],
+        note: "选「固定间隔」并配合下方 0ms 即可按模型输出速度零停顿直发气泡。" }),
+    extra(REPLY, "part_gap_ms", "固定段间隔（毫秒）", 0,
+      { tier: "advanced",
+        choices: PART_GAP_MS_OPTIONS,
+        aliases: ["按模型输出速度", "零间隔", "气泡速度", "0毫秒", "0ms"],
+        note: "设为 0 毫秒时按模型输出速度直发，零人为停顿。" }),
+    extra(REPLY, "reply_length_preference", "回复篇幅倾向", "balanced",
+      { tier: "core", note: "原版灵动的篇幅建议。保留你当前的写作偏好，勾选后才会改为适中。" }),
+    extra(REPLY, "group_attention_drift_level", "群聊话题联想幅度（覆盖）", "subtle",
+      { tier: "advanced", groupOnly: true, note: "单独调整群聊。留空时跟随通用话题联想幅度。" }),
+    extra(REPLY, "group_attention_anchor_policy", "群聊话题回扣策略（覆盖）", "balanced",
+      { tier: "advanced", groupOnly: true, note: "单独调整群聊。留空时跟随通用收束方式。" }),
+    extra(REPLY, "group_air_guard_enabled", "群聊空气护栏", true, { tier: "advanced", groupOnly: true }),
+    extra(REPLY, "reply_quote_group_enabled", "群聊内启用引用", true,
+      { tier: "advanced", groupOnly: true, requires: ["reply_quote_enabled"] }),
+    extra(REPLY, "reply_quote_first_part_only", "只在第一段引用", true,
+      { tier: "advanced", requires: ["reply_quote_enabled"] }),
+    extra(REPLY, "reply_quote_skip_chars", "短回复字数门槛", 0,
+      { tier: "expert", requires: ["reply_quote_enabled"], note: "设为 0 后不再按字数跳过引用。" }),
+    extra(REPLY, "group_talk_value", "群聊自然旁听与搭话活跃度", 0.3,
+      { tier: "advanced", choices: TALK_VALUE_OPTIONS, groupOnly: true,
+        pathAliases: ["runtime.group_talk_value"],
+        note: "每批合格消息进入观察的基础概率为活跃度的平方。能否接话还要看判断与冷却。" }),
+    extra(REPLY, "group_natural_view_without_laya_enabled", "未开 Laya 时也保留低频自然看群", true,
+      { tier: "expert", groupOnly: true, note: "仅在未开 Laya 时提供备用旁听。活跃度为 0 时没有自然观察机会。" }),
+    extra(REPLY, "private_debounce_semantic_mode", "私聊语义补话判断", "laya",
+      { tier: "advanced", id: "laya_private_debounce", privateOnly: true, requiresLayaReady: true,
+        requires: ["private_debounce_enabled", "private_debounce_text_enabled"],
+        compounds: ["private_debounce_semantic_enabled"], note: "Laya 与本地 ONNX 二选一。同步兼容旧的语义补话开关。" }),
+    extra(REPLY, "private_reply_decision_enabled", "私聊决定是否回复 / 等待", true,
+      { tier: "advanced", privateOnly: true,
+        aliases: ["私聊接话判断", "私聊等待静默"],
+        note: "收到纯文本私聊时复用 Laya 判断立即回复、短暂等待补充还是礼貌静默，减少抢话。" }),
+    extra(REPLY, "passive_cadence_enabled", "日常对话防单调", true, { tier: "advanced" }),
+    extra(LAYA_CFG, "followup_confidence_threshold", "群聊连续接话置信阈值", 45,
+      { tier: "expert", choices: FOLLOWUP_THRESHOLD_OPTIONS,
+        aliases: ["连续接话阈值", "续接阈值"],
+        note: "约束非点名群聊续接时的 Laya 行动概率门槛，建议 40–55%。" }),
+    extra(LAYA_CFG, "foreground_max_concurrency", "Laya 前台并行决策槽位上限", 8,
+      { tier: "expert", choices: FOREGROUND_CONCURRENCY_OPTIONS,
+        aliases: ["前台并发上限", "前台并行决策槽位"],
+        note: "前台实时聊天车道允许同时发起的 Laya 决策并发上限（1–32）。" }),
+    extra(MODEL_RT, "layered_image_decay_enabled", "多图分层清晰度衰减与图文互斥", true,
+      { tier: "advanced",
+        canonicalPath: "media.layered_image_decay_enabled",
+        aliases: ["多图压缩", "图片压缩", "多图清晰度", "视觉压缩", "多图分层衰减", "视觉预算", "图文互斥"],
+        note: "远期历史图自动降清并图文互斥，省视觉 Token 不丢近期高清细节。" }),
+    extra(MODEL_RT, "layered_image_active_max_edge", "近期活跃图片高清最长边", 640,
+      { tier: "expert",
+        canonicalPath: "media.layered_image_active_max_edge",
+        choices: ACTIVE_IMAGE_EDGE_OPTIONS,
+        requires: ["layered_image_decay_enabled"],
+        aliases: ["活跃图片分辨率", "高清图片最长边"] }),
+    extra(MODEL_RT, "async_subagent_research_enabled", "重检索异步后台协查", true,
+      { tier: "advanced",
+        canonicalPath: "runtime.async_subagent_research_enabled",
+        pathAliases: ["conversation.runtime.async_subagent_research_enabled"],
+        aliases: ["后台协查", "异步子代理", "后台查资料", "subagent"],
+        note: "重检索任务转入异步后台协查，主对话队列零卡顿。" }),
+    extra(MODEL_RT, "async_subagent_max_concurrent", "后台协查每角色并发上限", 3,
+      { tier: "expert",
+        canonicalPath: "runtime.async_subagent_max_concurrent",
+        requires: ["async_subagent_research_enabled"],
+        aliases: ["后台协查并发上限", "异步子代理并发"] }),
+    extra(MODEL_RT, "async_subagent_timeout_seconds", "异步后台协查总超时（秒）", 180,
+      { tier: "expert",
+        canonicalPath: "runtime.async_subagent_timeout_seconds",
+        requires: ["async_subagent_research_enabled"],
+        aliases: ["后台协查超时", "异步子代理超时"] }),
+    extra(MODEL_RT, "async_subagent_max_steps", "异步后台协查最大步数", 8,
+      { tier: "expert",
+        canonicalPath: "runtime.async_subagent_max_steps",
+        requires: ["async_subagent_research_enabled"],
+        aliases: ["后台协查步数", "异步子代理步数"] }),
+    extra(SEMANTIC, "slang_contrast_filter_enabled", "黑话词义对比筛选", true,
+      { tier: "advanced", requires: ["enabled", "slang_enabled", "slang_learning"],
+        note: "学习时对比常见词义和群内用法，减少误收普通词语。" }),
+    extra(SEMANTIC, "slang_statistical_ngrams_enabled", "统计发现群聊新词", true,
+      { tier: "advanced", requires: ["enabled", "slang_enabled", "slang_learning"],
+        note: "从多次出现的短语中补充候选，不改变自动学习授权。" }),
+    extra(SEMANTIC, "slang_auto_context_match_enabled", "按上下文匹配群聊黑话", true,
+      { tier: "advanced", requires: ["enabled", "slang_enabled"], note: "用当前群的已确认词义辅助理解，不会开启联网参考。" }),
+    extra(LAYA, "post_reply_sticker_enabled", "群聊回复后顺手配表情包", true,
+      { tier: "advanced", id: "post_reply_sticker", note: "需要有可用向量的表情库。是否发送还取决于语境和对方偏好。" }),
+    extra(LAYA, "post_reply_sticker_placement_mode", "回复后表情插入位置", "natural_mixed",
+      { tier: "advanced", choices: STICKER_PLACEMENT_OPTIONS, requires: ["post_reply_sticker_enabled"],
+        aliases: ["表情混排", "自然混排", "文字后补发"],
+        note: "自然混排可按语境穿插在合适气泡之间，不再一律堆到句尾。" }),
+    extra(LAYA, "post_reply_sticker_context_borrow_enabled", "群聊顺手借用近期表情包（偷图）", true,
+      { tier: "advanced", requires: ["post_reply_sticker_enabled"],
+        aliases: ["顺手偷图", "偷图", "借用群表情"],
+        note: "开启后回复群聊时可自然借用近期高相关群聊表情包接梗。" }),
+    extra(LAYA, "post_reply_sticker_min_score", "顺手配表情最低契合度", 0.74,
+      { tier: "expert", requires: ["post_reply_sticker_enabled"] }),
+    extra(LAYA, "post_reply_sticker_probability", "顺手配表情触发概率", 0.38,
+      { tier: "expert", requires: ["post_reply_sticker_enabled"] }),
+    extra(BUDGET, "group_tool_discovery_enabled", "群聊工具按需延迟检索", true,
+      { tier: "advanced", bundle: "group_tool_economy" }),
+    extra(BUDGET, "tool_result_compaction_min_chars", "开始折叠的字符数", 3500,
+      { tier: "expert", bundle: "group_tool_economy", requires: ["tool_result_compaction_enabled"] }),
+    extra(BUDGET, "tool_result_compaction_max_chars", "折叠后最大字符数", 800,
+      { tier: "expert", bundle: "group_tool_economy", requires: ["tool_result_compaction_enabled"] }),
+    extra(POKE, "super_poke_enabled", "五连戳趣味彩蛋", true,
+      { tier: "advanced", aliases: ["五连戳", "五连戳彩蛋", "连戳彩蛋"],
+        note: "收到戳一戳满足气氛或概率时趣味连戳反击，支持下方 Laya 语义触发。" }),
+    extra(POKE, "super_poke_trigger_mode", "五连戳彩蛋触发方式", "laya_semantic",
+      { tier: "advanced", choices: SUPER_POKE_TRIGGER_OPTIONS, requires: ["super_poke_enabled"],
+        aliases: ["五连戳语义触发", "彩蛋触发方式", "laya_semantic"],
+        note: "用 Laya 语义识别撒娇与调皮氛围自然触发五连戳，告别纯机械概率。" }),
+    extra(POKE, "tool_max_times", "主动戳一戳单次最大连戳次数", 5,
+      { tier: "expert", choices: TOOL_MAX_TIMES_OPTIONS,
+        aliases: ["主动连戳上限", "主动连戳"],
+        note: "允许模型主动调用戳一戳工具时的单次最大连戳次数（1–5 下）。" }),
+    extra(POKE, "tool_rate_limit_per_min", "主动戳一戳每分钟限频上限", 12,
+      { tier: "expert", aliases: ["主动戳一戳限频"] }),
+    extra(POKE, "poke_pacing_min_ms", "连戳最小手指节拍（毫秒）", 350,
+      { tier: "expert", aliases: ["连戳节拍", "手指节拍"] }),
+    extra(POKE, "poke_pacing_max_ms", "连戳最大手指节拍（毫秒）", 700,
+      { tier: "expert", aliases: ["连戳节拍", "手指节拍"] }),
+    extra(QQ_PRE, "enabled", "QQ 回复前消息气泡贴回应", true,
+      { tier: "advanced", aliases: ["回复前贴表情", "气泡贴回应", "qq_pre_reply_reaction"],
+        note: "收到 QQ 消息后先贴一枚应景气泡表情，表达已读或当下情绪。" }),
+    extra(QQ_PRE, "picker_mode", "回复前贴表情挑选方式", "auto_jev",
+      { tier: "advanced", choices: QQ_PICKER_OPTIONS, requires: ["enabled"],
+        aliases: ["贴表情挑选方式", "自动优先Laya贴表情"] }),
+    extra(QQ_PRE, "semantics_mode", "回复前贴表情双轨用途", "auto",
+      { tier: "advanced", choices: QQ_SEMANTICS_OPTIONS, requires: ["enabled"],
+        aliases: ["贴表情用途", "情绪保留", "思考回执"] }),
+    extra(QQ_REACT, "max_per_turn", "主动贴表情单轮上限（0=自然不限）", 0,
+      { tier: "expert", aliases: ["单轮贴表情上限", "无限贴表情", "自然多贴"],
+        note: "默认 0 表示不设人为低上限，随氛围自然多贴直至 QQ 单条消息原生上限自动收口。" }),
+    extra(QQ_REACT, "max_per_message", "单条消息最多贴表情数（0=QQ 原生 20 枚上限）", 0,
+      { tier: "expert", aliases: ["单条消息表情上限", "20枚表情", "65001"],
+        note: "默认 0 直接跟随 QQ 单条气泡原生上限（约 20 枚），无过度防御低上限。" }),
+    extra(QQ_REACT, "group_rate_limit_per_min", "主动贴表情同群每分钟防风控上限", 40,
+      { tier: "expert", aliases: ["贴表情限频", "每分钟表情上限"] }),
+    extra(QQ_REACT, "pacing_min_ms", "连贴最小点击间隔（毫秒）", 220,
+      { tier: "expert", aliases: ["连贴间隔", "点击抖动"] }),
+    extra(QQ_REACT, "pacing_max_ms", "连贴最大点击间隔（毫秒）", 450,
+      { tier: "expert", aliases: ["连贴间隔", "点击抖动"] }),
   ]);
+  const OPTIONAL_ADDONS = EXPERIENCE_FIELDS.filter(item => item.optional);
+  const FIELD_INDEX = new Map(EXPERIENCE_FIELDS.map(item => [item.itemKey, item]));
+  const FIELD_BY_PATH = new Map();
+  for (const item of EXPERIENCE_FIELDS) {
+    FIELD_BY_PATH.set(item.canonicalPath, item);
+    const groupDotPath = `${item.group}.${item.field}`;
+    if (!FIELD_BY_PATH.has(groupDotPath)) FIELD_BY_PATH.set(groupDotPath, item);
+    for (const alt of item.pathAliases || []) {
+      if (alt && !FIELD_BY_PATH.has(alt)) FIELD_BY_PATH.set(alt, item);
+    }
+  }
+
+  function lookupFieldByPath(pathOrGroup, maybeKey) {
+    if (maybeKey !== undefined && maybeKey !== null && maybeKey !== "") {
+      const direct = FIELD_INDEX.get(rowItemKey(pathOrGroup, maybeKey));
+      if (direct) return direct;
+      const g = String(pathOrGroup || "");
+      const k = String(maybeKey || "");
+      const candidates = [
+        fieldPath(g, k),
+        `${g}.${k}`,
+        g === "models.surface" ? `model.${k}` : "",
+        g === "decision.laya" ? `laya.${k}` : "",
+        g === "models.tab" && k.startsWith("laya_") ? `laya.${k.slice(5)}` : "",
+        g === "group_tool_budget" ? `runtime.${k}` : "",
+        g === "laya_runtime" ? `runtime.${k}` : "",
+        g === "model_runtime" ? `model.${k}` : "",
+        g === "plugin_config.runtime" ? `runtime.${k}` : "",
+        g === "plugin_config.model" ? `model.${k}` : "",
+        g === "plugin_config.media" ? `media.${k}` : "",
+        g === "plugin_config.poke" ? `poke.${k}` : "",
+        g === "plugin_config.qq_pre_reply_reaction" ? `qq_pre_reply_reaction.${k}` : "",
+        g === "plugin_config.qq_emoji_react" ? `qq_emoji_react.${k}` : "",
+        g === "plugin_config.trim_historical_reasoning" || k === "trim_historical_reasoning" ? "trim_historical_reasoning" : "",
+      ];
+      for (const cand of candidates) {
+        if (cand && FIELD_BY_PATH.has(cand)) return FIELD_BY_PATH.get(cand);
+      }
+      return null;
+    }
+    const clean = String(pathOrGroup || "").trim().replace(/^astrbot_plugin_private_companion\./, "");
+    return clean ? (FIELD_BY_PATH.get(clean) || null) : null;
+  }
+
+  function editorChoices(fieldName) {
+    return window.CompanionReplyPage?.choices?.[fieldName]
+      || window.CompanionStateMaintenance?.fieldChoices?.(fieldName)
+      || window.CompanionConfigEditors?.spec?.life?.choices?.[fieldName]
+      || window.CompanionConfigEditors?.spec?.["expression.learning"]?.choices?.[fieldName];
+  }
+
+  function settingAliases(groupOrPath, key) {
+    const item = lookupFieldByPath(groupOrPath, key);
+    if (!item) return [];
+    const names = EXPERIENCE_VALUE_LABELS[item.field] || {};
+    return [...new Set([
+      item.label,
+      item.canonicalPath,
+      fieldPath(item.group, item.field),
+      ...(item.pathAliases || []),
+      ...(item.aliases || []),
+      ...Object.keys(names),
+      ...Object.values(names),
+      ...Object.values(editorChoices(item.field) || {}),
+    ].filter(v => typeof v === "string" && v))];
+  }
+  function presetPatches(value) {
+    const groups = new Map();
+    for (const item of EXPERIENCE_FIELDS) {
+      if (item.optional || item[value] === undefined) continue;
+      if (!groups.has(item.group)) groups.set(item.group, {});
+      groups.get(item.group)[item.field] = item[value];
+    }
+    return Object.freeze(Array.from(groups, ([group, changes]) => Object.freeze({ group, changes: Object.freeze(changes) })));
+  }
 
   const EXPERIENCE_PRESETS = Object.freeze([
     Object.freeze({
-      id: "classic_original",
-      icon: "🌿",
-      title: "经典原味",
-      subtitle: "Classic · 熟悉稳健",
-      badge: "熟悉稳健",
-      tagline: "完全沿用经典互动节奏与表达风格，随时可无缝切换",
+      id: "classic_original", icon: "🌿", title: "经典原味", subtitle: "Classic · 熟悉稳健",
+      badge: "熟悉稳健", tagline: "沿用经典互动节奏与表达风格",
       modalTitle: "切回「经典原味」",
-      summary: "采用标准群聊防抖、温和提示空气护栏、默认关闭触发引用（经典固定策略）、保留动作括号、关闭话题联想、睡眠延后 15 分钟与结构化状态；个人篇幅偏好保持不变。",
-      highlights: Object.freeze([
-        "标准群聊防抖 · 温和提示护栏",
-        "经典固定引用 · 保留动作括号",
-        "睡眠延后 15 分钟 · 结构化状态",
-      ]),
-      patches: Object.freeze([
+      summary: "只恢复你勾选的经典设置。其他设置和各会话的单独选择会保留。",
+      highlights: ["标准群聊防抖 · 温和提示护栏", "经典固定引用 · 保留动作括号", "睡眠延后 15 分钟 · 结构化状态"],
+      patches: presetPatches("classic"),
+    }),
+    Object.freeze({
+      id: "natural_upgraded", icon: "✨", title: "灵动升级", subtitle: "自然活人体验升级 · 推荐",
+      badge: "推荐升级", tagline: "让接话、作息和状态表达更自然",
+      modalTitle: "灵动升级",
+      summary: "默认勾选推荐项。想保留其他设置，点「只用这项」。",
+      highlights: ["群聊情景防抖 · 硬节奏防话痨", "自然距离引用 · 清理动作括号", "真睡到醒补看 · 均衡日常 · 体感短语"],
+      patches: presetPatches("natural"),
+    }),
+  ]);
+
+  // These permissions, models and personal preferences belong to their own
+  // editors. Readiness cannot be inferred from a preset or from a saved flag.
+  const RELATED_SETTINGS = [
+    ["conversation.presentation.prompt_style_mode", "提示词风格", "自由、引导和约束各有用途。保留自定义文风与当前选择。"],
+    ["conversation.presentation.enable_humanized_expression", "拟人表达提示", "单独控制表达提示，不替换你写的内容。"],
+    ["conversation.presentation.group_high_intensity_enabled", "高强度硬收口", "与节奏判断分开。命中连续发言限制时，暂缓主动接话。"],
+    ["conversation.presentation.group_air_guard_window_seconds", "群聊节奏观测时间", "统计最近回复次数的时间范围。"],
+    ["conversation.presentation.group_air_guard_max_bot_replies", "连续回复参考值", "按群内节奏选择适合的上限。"],
+    ["conversation.presentation.group_air_guard_cooldown_seconds", "密集接话收口期", "保留硬收口后的旁听时长。"],
+    ["conversation.presentation.group_air_guard_polite_loop_limit", "客套收尾次数", "避免来回重复客套回复。"],
+    ["conversation.busy_gate.busy_activity_keywords", "忙碌活动规则", "沿用现有规则，结合日程的可打断状态。"],
+    ["expression.learning.group_application_enabled", "群聊表达习惯", "按场景选择已采纳且有权限使用的表达。"],
+    ["expression.learning.private_application_enabled", "私聊表达习惯", "向量召回还需要可用的嵌入模型和适用规则。"],
+    ["expression.learning.auto_adopt_enabled", "自动采纳表达规则", "决定哪些新规则可以跳过手动审核。应用预设会保留你的选择。"],
+    ["expression.learning.auto_adopt_min_confidence", "自动采纳最低置信度", "开启自动采纳后，只有达到这个门槛的新规则才会直接启用。"],
+    ["expression.learning.demoted_release_hours", "负反馈冷却期", "冷却结束后还需要新的高置信度样本。手动拒绝或停用的规则仍由你恢复。"],
+    ["semantic.embedding_provider", "向量模型（嵌入）", "用于语义检索、词义对比和表情匹配。保留你选用的服务。"],
+    ["semantic.slang_learning", "黑话自动学习", "群聊采集由你单独决定，预设不会替你开启。"],
+    ["semantic.timeout_seconds", "语义检索超时", "控制可用向量服务的等待时间。"],
+    ["semantic.batch_size", "语义索引批次", "按向量服务的容量设置。"],
+    ["semantic.analysis_provider", "视觉与词义分析", "支持黑话学习与表情理解。"],
+    ["semantic.analysis_timeout_seconds", "视觉分析超时", "保留现有分析时间预算。"],
+    ["person.cross_window_awareness_enabled", "跨窗口近况", "按角色和来源权限筛选，不自动扩大共享范围。"],
+    ["conversation.group_participation.enable_group_behavior_learning", "学习群聊互动习惯", "只记录本群已认证成员的互动习惯，由你选择是否允许学习。"],
+    ["conversation.group_participation.enable_group_behavior_imitation", "允许自然参与互动", "回复群聊时可参考学到的互动习惯。可用范围还取决于群聊工具档位。"],
+    ["conversation.group_participation.enable_group_behavior_feedback", "学习互动对象的反馈", "结合发言后的真实反应调整习惯。保留当前授权。"],
+    ["conversation.group_participation.group_behavior_guidance", "互动偏好与边界", "按群聊需要填写，保留已有要求。"],
+    ["conversation.presentation.group_tool_profile", "群聊工具档位", "按需选择完整、常用或精简工具。精简档会限制可用的外部工具。"],
+    ["conversation.group_participation.enable_group_topic_threads", "群聊话题线索", "短编号、话题整理和防重复属于运行逻辑。"],
+    ["conversation.presentation.voice_enabled", "语音回复", "需要已配置的语音服务和相应的投递方式。"],
+    ["conversation.presentation.passive_cadence_engine", "对话节奏判断", "按本轮实际可用的判断通道运行。"],
+    ["expression.reaction.embedding_backfill_enabled", "表情向量与语义匹配", "表情、群聊熟词和黑话理解取决于可用材料与语义服务。"],
+    ["cep.role_identity.read", "扩展同频 · 角色公开资料与头像", "CEP 默认 5 项同频之一：同步展示名与公开头像，不读取人设原文。"],
+    ["cep.role_context.read", "扩展同频 · 生活、日程与实况天气", "CEP 默认 5 项同频之一：共享今日日程、睡眠与实况天气。"],
+    ["cep.external_state.write", "扩展同频 · 同步地图位置足迹", "CEP 默认 5 项同频之一：写入当前位置足迹，过期自动失效。"],
+    ["cep.room_state.sync", "扩展同频 · 双向同步室内房间", "CEP 默认 5 项同频之一：小屋与地图间双向同步室内布局与风格。"],
+    ["cep.device_context.read", "扩展同频 · 读取手机定位与设备近况", "CEP 默认 5 项同频之一（含手机定位）：共享设备在场与实时位置。"],
+    ["decision.harassment.judge_enabled", "防骚扰 4 分类语义分诊", "自动区分正常聊天、熟人玩笑、越界试探与明确骚扰，减少误伤。"],
+    ["decision.harassment.judge_threshold", "防骚扰语义判定灵敏度", "按当前私聊场景微调语义边界判定门槛。"],
+  ];
+
+  // L4 Cross-Platform Ecosystem Sync Cards (strictly read-only guidance + deep links, ZERO cross-repo writes).
+  const ECOSYSTEM_UPGRADE_LINKS = Object.freeze([
+    Object.freeze({
+      id: "mc",
+      badge: "记忆插件",
+      title: "记忆伴侣（我会牢牢记住你）",
+      subtitle: "摘要校验超时、短句与切话题不跳过记忆、多轮联想与自然纠错",
+      note: "闲时自然想起旧事的后台探针已内置自动运行；点击条目直达记忆插件配置，不跨库写入。",
+      plugin: "astrbot_plugin_memory_companion",
+      actionType: "plugin_config",
+      items: Object.freeze([
         Object.freeze({
-          group: "conversation.presentation",
-          changes: Object.freeze({
-            group_debounce_preset: "standard",
-            group_air_guard_mode: "prompt_hint",
-            reply_quote_enabled: false,
-            reply_quote_policy: "classic",
-            group_auto_quote_policy: "auto",
-            strip_action_brackets_enabled: false,
-            attention_drift_level: "off",
-          }),
+          path: "memory_capture.write_gate_async_timeout_seconds",
+          label: "后台摘要质量检查等待上限",
+          recommended: "4.5 秒（推荐）",
+          hint: "兼顾及时入库与抗抖动，降低慢网关超时漏记。",
+          keywords: Object.freeze(["写门控", "异步超时", "记忆写入"]),
         }),
         Object.freeze({
-          group: "life",
-          changes: Object.freeze({
-            rest_sleep_action: "defer_15m",
-          }),
+          path: "conversation_memory_advanced.suppress_memory_on_low_information",
+          label: "短句寒暄时不跳过长期记忆",
+          recommended: "关闭跳过（推荐）",
+          hint: "解除对「好呀 / 嗯嗯 / 我睡了」等日常短句的过度跳过。",
+          keywords: Object.freeze(["低信息", "抑制", "false"]),
         }),
         Object.freeze({
-          group: "role.state",
-          changes: Object.freeze({
-            planning_density: "sparse",
-            state_projection_style: "structured",
-          }),
+          path: "conversation_memory_advanced.suppress_memory_on_topic_shift",
+          label: "切换新话题时不跳过长期记忆",
+          recommended: "关闭跳过（推荐）",
+          hint: "自然跳转话题时照常检索并提取相关记忆，不会突然失忆。",
+          keywords: Object.freeze(["切话题", "抑制", "false"]),
+        }),
+        Object.freeze({
+          path: "retrieval.multi_turn_window_enabled",
+          label: "结合最近几条消息自然联想",
+          recommended: "建议开启",
+          hint: "把连发的几句短消息合起来理解意图，告别碎片漏想起。",
+          keywords: Object.freeze(["多消息窗口", "聚合检索", "true"]),
+        }),
+        Object.freeze({
+          path: "retrieval.csls_hubness_enabled",
+          label: "防老记忆霸榜",
+          recommended: "建议开启",
+          hint: "压低泛泛而谈的老印象权重，让贴合当下细节的记忆排在前面。",
+          keywords: Object.freeze(["CSLS", "枢纽度", "去偏", "霸榜"]),
+        }),
+        Object.freeze({
+          path: "retrieval.fuzzy_correction_enabled",
+          label: "自然语言改记忆与忘掉旧事",
+          recommended: "建议开启",
+          hint: "直接说「我不爱吃香菜了」或「忘掉那件记错的事」，经你确认后安全更新并刷新画像。",
+          keywords: Object.freeze(["模糊纠错", "忘掉旧记忆", "画像联动"]),
+        }),
+        Object.freeze({
+          path: "recall_gate.mode",
+          label: "回忆触发方式（协同闲时自然联想）",
+          recommended: "智能自动（推荐）",
+          hint: "按当下语境智能判断是否触发长期回忆，搭配闲时自然联想保持长程鲜活。",
+          keywords: Object.freeze(["EVT", "背景探针", "回忆检索", "auto"]),
         }),
       ]),
     }),
     Object.freeze({
-      id: "natural_upgraded",
-      icon: "✨",
-      title: "灵动升级",
-      subtitle: "自然活人体验升级 · 推荐",
-      badge: "推荐升级",
-      tagline: "更懂读空气、更自然接话，像住在身边的真实伙伴",
-      modalTitle: "升级到「灵动升级」",
-      summary: "按需补齐自然群聊节奏、去括号舞台腔、真睡到醒与体感表达；你已调到更高档的设置会自动保留，绝不反向降级，刷新页面后仍可一键撤销。",
-      highlights: Object.freeze([
-        "群聊情景防抖 · 硬节奏防话痨",
-        "自然距离引用 · 清理动作括号",
-        "真睡到醒补看 · 均衡日常 · 体感短语",
+      id: "map",
+      badge: "陪伴地图",
+      title: "陪伴地图（Map Companion）",
+      subtitle: "跟随小屋主题皮肤、3D 立体建筑、房屋联动与状态同步",
+      note: "磨砂玻璃浮层与小屋实况天气同源已默认内置生效；点击直达陪伴地图配置。",
+      plugin: "astrbot_plugin_map_companion",
+      actionType: "plugin_config",
+      items: Object.freeze([
+        Object.freeze({
+          path: "visual.ui_theme",
+          label: "地图界面跟随小屋主题皮肤",
+          recommended: "跟随小屋主题",
+          hint: "与陪伴小屋亮/暗色和皮肤配色无缝联动。",
+          keywords: Object.freeze(["auto_follow_cottage", "主题皮肤"]),
+        }),
+        Object.freeze({
+          path: "visual.default_map_style",
+          label: "3D 城市建筑建模视图",
+          recommended: "3D 立体建筑",
+          hint: "默认展示立体 3D 城市建筑建模与柔和光影。",
+          keywords: Object.freeze(["3d_buildings", "建筑建模"]),
+        }),
+        Object.freeze({
+          path: "autonomy.sync_cottage_house_style",
+          label: "房屋样式与小屋同步",
+          recommended: "建议开启",
+          hint: "地图家园外观自动呼应陪伴小屋房间风格。",
+          keywords: Object.freeze(["房屋同步", "true"]),
+        }),
+        Object.freeze({
+          path: "advanced_server.enable_companion_bridge",
+          label: "开启陪伴小屋联动桥接",
+          recommended: "建议开启",
+          hint: "共享头像、日程、天气、位置足迹与室内房间状态。",
+          keywords: Object.freeze(["CEP", "同频桥接", "true"]),
+        }),
+        Object.freeze({
+          path: "visual.character_avatar_mode",
+          label: "角色头像自动同频",
+          recommended: "自动同步头像",
+          hint: "自动拉取小屋角色公开头像用于地图标记。",
+          keywords: Object.freeze(["auto_sync", "头像同频"]),
+        }),
       ]),
-      patches: Object.freeze([
+    }),
+    Object.freeze({
+      id: "core",
+      badge: "主控制台",
+      title: "AstrBot 主控制台（知识库）",
+      subtitle: "知识库混合检索与自动超时黄金区间",
+      note: "属于 AstrBot 核心配置，小屋只提供路径指引与一键复制，不直接改写主控配置。",
+      plugin: "",
+      actionType: "copy_path",
+      items: Object.freeze([
         Object.freeze({
-          group: "conversation.presentation",
-          changes: Object.freeze({
-            group_debounce_preset: "smart_natural",
-            group_air_guard_mode: "hard_debt",
-            reply_quote_enabled: true,
-            reply_quote_policy: "probabilistic",
-            group_auto_quote_policy: "probabilistic",
-            strip_action_brackets_enabled: true,
-            attention_drift_level: "subtle",
-            attention_anchor_policy: "balanced",
-          }),
+          path: "kb_retrieval_mode",
+          copyText: "kb_retrieval_mode",
+          label: "知识库混合检索模式",
+          recommended: "智能混合检索（推荐）",
+          hint: "语义向量 + 关键词双路融合，兼顾专有名词与自然问句。",
+          keywords: Object.freeze(["hybrid", "知识库", "混合检索"]),
         }),
         Object.freeze({
-          group: "life",
-          changes: Object.freeze({
-            rest_sleep_action: "hold_until_wake",
-          }),
+          path: "kb_auto_timeout_seconds",
+          copyText: "kb_auto_timeout_seconds",
+          label: "知识库自动检索超时",
+          recommended: "7.0 秒（推荐 6–8 秒）",
+          hint: "避免慢速知识库拖垮整轮对话回复响应。",
+          keywords: Object.freeze(["知识库超时", "检索超时"]),
+        }),
+      ]),
+    }),
+    Object.freeze({
+      id: "android",
+      badge: "安卓端",
+      title: "陪伴空间安卓端（Companion Space）",
+      subtitle: "息屏语音通话保活与首页 / 桌面小组件日程胶囊",
+      note: "请在「陪伴空间 App → 设置 → 顶部搜索框」粘贴已复制的关键词一键定位。",
+      plugin: "",
+      actionType: "copy_path",
+      items: Object.freeze([
+        Object.freeze({
+          path: "together.background_voice_fgs_enabled",
+          copyText: "息屏通话",
+          anchorKey: "APP_CALL_BACKGROUND_SERVICE",
+          label: "息屏语音通话前台保活",
+          recommended: "建议开启 · App 内搜「息屏通话」",
+          hint: "锁屏或切后台时保持一起房间语音通话稳定不断流。",
+          keywords: Object.freeze(["息屏通话", "前台保活", "语音保活"]),
         }),
         Object.freeze({
-          group: "role.state",
-          changes: Object.freeze({
-            planning_density: "balanced",
-            state_projection_style: "embodied_prose",
-          }),
+          path: "home.show_cottage_schedule_capsule",
+          copyText: "桌面日程",
+          anchorKey: "APP_HOME_COTTAGE_SCHEDULE_CAPSULE",
+          label: "首页与小组件小屋日程胶囊",
+          recommended: "建议开启 · App 内搜「桌面日程」",
+          hint: "在手机首页与桌面直观查看角色今日作息与当前活动。",
+          keywords: Object.freeze(["桌面日程", "日程胶囊", "小组件日程"]),
         }),
       ]),
     }),
   ]);
-
-  /* 第二层：可选进阶体验扩展项（严格遵循最小惊讶原则，默认不勾选，由用户按需选配）。 */
-  const TALK_VALUE_OPTIONS = Object.freeze([
-    Object.freeze({ value: 0.15, label: "安静 0.15" }),
-    Object.freeze({ value: 0.35, label: "适中 0.35 · 推荐" }),
-    Object.freeze({ value: 0.6, label: "活跃 0.60" }),
-  ]);
-
-  const OPTIONAL_ADDONS = Object.freeze([
-    Object.freeze({
-      id: "group_talk_value",
-      group: "conversation.presentation",
-      title: "群聊自然旁听与搭话活跃度",
-      description: "没人专门 @ 她时，按节奏顺手看一眼群里在聊什么、遇合适话头随口接一句；自带轮数冷却，不会连着抢话刷屏。",
-      defaultChoice: 0.35,
-      choices: TALK_VALUE_OPTIONS,
-    }),
-    Object.freeze({
-      id: "post_reply_sticker",
-      group: "host.laya_runtime",
-      title: "群聊回复后顺手配表情包",
-      description: "群里发完文字回复后，用本地表情库瞬间挑一张契合语气的表情包跟在后面（不额外调大模型；遇严肃语境或对方拒收时自动收手）。",
-    }),
-    Object.freeze({
-      id: "group_tool_economy",
-      group: "host.group_tool_budget",
-      title: "群聊工具按需延迟检索与无损省流",
-      description: "压低群聊工具列表体积并无损折叠超长历史工具返回值，稳住高缓存命中率且可随时按句柄回查原文。",
-    }),
-    Object.freeze({
-      id: "laya_private_debounce",
-      group: "conversation.presentation",
-      privateOnly: true,
-      requiresLayaReady: true,
-      title: "私聊连续输入启用 Laya 语义补话",
-      description: "检测到你的 Laya 决策通道已就绪；开启后私聊连发短句时会智能判断话是否说完，减少抢答打断。",
-    }),
-  ]);
-
-  /* 第三层：已自动生效的底层活人能力（零冗余开关，只读安心展示）。 */
-  const AUTO_ACTIVE_CAPABILITIES = Object.freeze([
-    "语义风格贴合",
-    "群聊熟词与黑话理解",
-    "跨会话近期心绪延续",
-    "渐进式流式语音",
-    "日常防单调节奏",
-  ]);
-
+  const AUTO_ACTIVE_CAPABILITIES = RELATED_SETTINGS.map(([, label]) => label);
   const EXPERIENCE_GROUP_LABELS = Object.freeze({
-    "conversation.presentation": "对话与表达节奏",
-    life: "作息与睡眠策略",
-    "role.state": "日程与状态融入",
-    "host.group_tool_budget": "群聊提速与省流（全局）",
-    "host.laya_runtime": "回复后表情补片（全局）",
+    [REPLY]: "对话与表达节奏",
+    [LIFE]: "作息与睡眠策略",
+    [STATE]: "日程与状态融入",
+    [EXPRESSION]: "表达习惯学习",
+    [LAYA_CFG]: "Laya 决策引擎",
+    [MODEL_RT]: "模型容错、视觉与后台协查",
+    [BUDGET]: "工具检索与结果折叠",
+    [LAYA]: "回复后表情与偷图",
+    [POKE]: "戳一戳与五连戳彩蛋",
+    [QQ_PRE]: "QQ 回复前气泡回应",
+    [QQ_REACT]: "QQ 主动气泡贴表情",
+    [SEMANTIC]: "群聊词义与上下文",
   });
-
   const EXPERIENCE_FIELD_LABELS = Object.freeze({
-    group_debounce_preset: "群聊防抖预设档位",
-    group_air_guard_mode: "空气护栏约束方式",
-    reply_quote_enabled: "引用触发消息",
-    reply_quote_policy: "群聊消息引用策略",
-    group_auto_quote_policy: "群聊自动引用策略",
-    strip_action_brackets_enabled: "自动清理动作戏括号",
-    reply_length_preference: "回复篇幅倾向",
-    attention_drift_level: "话题联想活泼度",
-    attention_anchor_policy: "话题联想收束方式",
-    group_talk_value: "群聊自然旁听与搭话活跃度",
-    private_debounce_semantic_mode: "私聊语义防抖模式",
-    rest_sleep_action: "睡着后收到消息怎么处理",
-    planning_density: "每日日程安排密度",
-    state_projection_style: "状态融入对话的方式",
-    post_reply_sticker_enabled: "群聊回复后顺手配表情包",
-    group_tool_discovery_enabled: "群聊工具按需延迟检索",
-    tool_result_compaction_preset: "超长工具结果折叠档位",
+    ...Object.fromEntries(EXPERIENCE_FIELDS.map(item => [item.field, item.label])),
+    ...DEBOUNCE_LABELS,
+    private_debounce_enabled: "私聊防抖", private_debounce_text_enabled: "私聊文字防抖",
+    private_debounce_semantic_enabled: "启用语义补话（旧版）",
+    sleep_enabled: "昼夜睡眠作息", enable_rest_reply_simulation: "私聊休息时段回复判定",
+    planning_enabled: "每日日程规划", calendar_enabled: "日历",
+    slang_enabled: "群聊黑话目录", slang_learning: "黑话自动学习",
   });
-
   const EXPERIENCE_VALUE_LABELS = Object.freeze({
+    streaming_mode: Object.freeze({
+      incremental: "边生成边分段发送（推荐）",
+      buffered: "收齐后分段发送（经典）",
+    }),
+    background_streaming_policy: Object.freeze({
+      inherit: "跟随主配置（推荐 · 保持流式）",
+      on: "强制流式保活",
+      off: "关闭流式（可选非流式）",
+    }),
+    part_gap_mode: Object.freeze({
+      fixed: "固定间隔（0ms 即按模型输出速度）",
+      random: "随机自然停顿",
+      log: "按文本长度调节",
+    }),
+    super_poke_trigger_mode: Object.freeze({
+      laya_semantic: "Laya 语义识别（推荐）",
+      hybrid: "语义 + 概率混合",
+      probability: "仅固定概率",
+    }),
+    post_reply_sticker_placement_mode: Object.freeze({
+      after_text: "文字后补发",
+      natural_mixed: "自然混排（推荐）",
+    }),
+    picker_mode: Object.freeze({
+      auto_jev: "自动优先 Laya（推荐）",
+      hybrid: "语义混合",
+      embedding: "向量匹配",
+      static: "固定表情",
+    }),
+    semantics_mode: Object.freeze({
+      auto: "双轨自动（推荐）",
+      emotional_keep: "情绪贴表情保留",
+      processing_ack: "思考中回执",
+    }),
     group_debounce_preset: Object.freeze({
       off: "关闭防抖",
       standard: "标准合并（经典）",
@@ -267,7 +786,7 @@ window.CompanionExperiencePresets = (() => {
       full_day: "充实全天（6–10 项）",
     }),
     state_projection_style: Object.freeze({
-      structured: "结构化字段（经典）",
+      structured: "结构化状态（默认）",
       embodied_prose: "第一人称体感短语",
     }),
     tool_result_compaction_preset: Object.freeze({
@@ -276,23 +795,10 @@ window.CompanionExperiencePresets = (() => {
     }),
   });
 
-  /* 三层渐进式视图字段归属声明（通过 CompanionConfigTiers.registerFieldTiers 真实生效）。 */
-  const EXPERIENCE_FIELD_TIERS = Object.freeze({
+  /* 三层渐进式视图字段归属：由 EXPERIENCE_FIELDS 单行声明自动派生，杜绝漏登记。 */
+  const EXTRA_STATIC_FIELD_TIERS = Object.freeze({
     "conversation.presentation": Object.freeze({
-      reply_length_preference: "core",
       max_segments: "core",
-      reply_quote_enabled: "advanced",
-      group_debounce_preset: "advanced",
-      group_air_guard_mode: "advanced",
-      reply_quote_policy: "advanced",
-      group_auto_quote_policy: "advanced",
-      strip_action_brackets_enabled: "advanced",
-      attention_drift_level: "advanced",
-      attention_anchor_policy: "advanced",
-      group_attention_drift_level: "advanced",
-      group_attention_anchor_policy: "advanced",
-      group_talk_value: "advanced",
-      group_natural_view_without_laya_enabled: "expert",
     }),
     "image.output": Object.freeze({
       chat_image_enabled: "core",
@@ -300,7 +806,6 @@ window.CompanionExperiencePresets = (() => {
     life: Object.freeze({
       timezone_mode: "core",
       timezone: "core",
-      rest_sleep_action: "advanced",
       sleep_timezone: "expert",
     }),
     "proactive.contact": Object.freeze({
@@ -308,21 +813,65 @@ window.CompanionExperiencePresets = (() => {
     }),
     "role.state": Object.freeze({
       planning_timezone: "core",
-      planning_density: "advanced",
-      state_projection_style: "expert",
     }),
   });
+
+  function buildExperienceFieldTiers() {
+    const map = {};
+    const put = (group, key, tier) => {
+      if (!group || !key || !tier) return;
+      if (!map[group]) map[group] = {};
+      map[group][key] = tier;
+    };
+    for (const [group, fields] of Object.entries(EXTRA_STATIC_FIELD_TIERS)) {
+      for (const [key, tier] of Object.entries(fields)) put(group, key, tier);
+    }
+    for (const item of EXPERIENCE_FIELDS) {
+      const tier = item.tier || "advanced";
+      put(item.group, item.field, tier);
+      const dot = item.canonicalPath.lastIndexOf(".");
+      if (dot > 0) {
+        const storageGroup = item.canonicalPath.slice(0, dot);
+        const storageKey = item.canonicalPath.slice(dot + 1);
+        put(storageGroup, storageKey, tier);
+        if (storageGroup === "model") put("models.surface", storageKey, tier);
+        if (storageGroup === "laya") put("decision.laya", storageKey, tier);
+      } else {
+        put("plugin_config", item.canonicalPath, tier);
+      }
+    }
+    return Object.freeze(Object.fromEntries(
+      Object.entries(map).map(([group, fields]) => [group, Object.freeze(fields)])
+    ));
+  }
+
+  const EXPERIENCE_FIELD_TIERS = buildExperienceFieldTiers();
 
   const GROUP_TIER_ALIASES = Object.freeze({
     "conversation.image_output": "image.output",
     "role.life": "life",
+    "host.laya_runtime": "runtime",
+    "host.group_tool_budget": "runtime",
+    "host.poke": "poke",
+    "host.qq_pre_reply_reaction": "qq_pre_reply_reaction",
+    "host.qq_emoji_react": "qq_emoji_react",
+    "models.surface": "model",
+    "decision.laya": "laya",
   });
 
-  function resolveExperienceFieldTier(group, field) {
-    if (!group || !field) return "";
+  function resolveExperienceFieldTier(group, fieldName) {
+    if (!group) return "";
+    if (!fieldName) {
+      const byPath = lookupFieldByPath(group);
+      return byPath ? byPath.tier : "";
+    }
+    const direct = EXPERIENCE_FIELD_TIERS[group];
+    if (direct && Object.hasOwn(direct, fieldName)) return direct[fieldName];
     const canonicalGroup = GROUP_TIER_ALIASES[group] || group;
     const table = EXPERIENCE_FIELD_TIERS[canonicalGroup];
-    return table && Object.hasOwn(table, field) ? table[field] : "";
+    if (table && Object.hasOwn(table, fieldName)) return table[fieldName];
+    const byLookup = lookupFieldByPath(group, fieldName);
+    return byLookup ? byLookup.tier : "";
   }
 
   function registerExperienceFieldTiers(tiersApi = (typeof window !== "undefined" ? window.CompanionConfigTiers : null)) {
@@ -367,76 +916,60 @@ window.CompanionExperiencePresets = (() => {
   }
 
   /* === 撤销快照：内存 + localStorage 双写（跨页面刷新不丢，按实例+操作者+作用域隔离） === */
-  const UNDO_STORAGE_PREFIX = "companion.experience.undo.v2:";
+  const UNDO_STORAGE_PREFIX = `companion.experience.undo.v${EXPERIENCE_VERSION}:`;
   const UNDO_TTL_MS = 24 * 60 * 60 * 1000;
   const undoByScope = new Map();
   let cachedLive = { scopeKey: "", status: null, updatedAt: 0, promise: null };
   const listeners = new Set();
 
-  function getBrowserStorage() {
-    try {
-      if (typeof window !== "undefined" && window.localStorage) return window.localStorage;
-    } catch (_) {}
-    return null;
-  }
-
   function undoStorageKey(scopeKey) {
-    const id = product()?.identity?.() || {};
-    const inst = typeof id.installation_id === "string" ? id.installation_id : "";
-    const op = typeof id.operator_id === "string" ? id.operator_id : "";
-    return `${UNDO_STORAGE_PREFIX}${inst}|${op}|${scopeKey || ""}`;
+    return UNDO_STORAGE_PREFIX + scopeKey;
   }
 
   function saveUndoSnapshot(scopeKey, snap) {
     if (!scopeKey || !snap?.entries?.length) return;
-    const record = { ...snap, savedAt: Date.now() };
+    const record = { ...snap, version: EXPERIENCE_VERSION, scopeKey, savedAt: snap.savedAt || Date.now() };
     undoByScope.set(scopeKey, record);
-    const storage = getBrowserStorage();
-    if (storage) {
-      try { storage.setItem(undoStorageKey(scopeKey), JSON.stringify(record)); } catch (_) {}
-    }
+    try { window.localStorage?.setItem(undoStorageKey(scopeKey), JSON.stringify(record)); } catch {}
   }
 
   function deleteUndoSnapshot(scopeKey) {
-    if (!scopeKey) return;
     undoByScope.delete(scopeKey);
-    const storage = getBrowserStorage();
-    if (storage) {
-      try { storage.removeItem(undoStorageKey(scopeKey)); } catch (_) {}
-    }
+    try { window.localStorage?.removeItem(undoStorageKey(scopeKey)); } catch {}
+  }
+
+  // Never interpret browser storage as an arbitrary configuration write.
+  const undoKeys = new Set(EXPERIENCE_FIELDS.flatMap(item => [
+    item.itemKey, ...(item.compounds || []).map(key => rowItemKey(item.group, key)),
+  ]));
+  function validUndoEntry(entry) {
+    if (!entry?.expectedToken || typeof entry.expectedToken !== "string"
+      || !entry.previous || !Array.isArray(entry.reset)) return false;
+    const keys = [...Object.keys(entry.previous), ...entry.reset];
+    if (!keys.length || new Set(keys).size !== keys.length ||
+        !keys.every(key => typeof key === "string" && undoKeys.has(rowItemKey(entry.group, key)))) return false;
+    if (entry.group === "life" && entry.layer !== "window") return false;
+    if ((entry.group === STATE || entry.group === REPLY) && !["role", "window"].includes(entry.layer)) return false;
+    return Object.values(entry.previous).every(value =>
+      typeof value === "boolean" || Number.isFinite(value) || (typeof value === "string" && value.length <= 80));
   }
 
   function loadUndoSnapshot(scopeKey) {
     if (!scopeKey) return null;
-    const mem = undoByScope.get(scopeKey);
-    if (mem) {
-      if (mem.savedAt && (Date.now() - mem.savedAt) > UNDO_TTL_MS) {
-        deleteUndoSnapshot(scopeKey);
-        return null;
-      }
-      return mem;
+    let record = undoByScope.get(scopeKey);
+    if (!record) {
+      try { record = JSON.parse(window.localStorage?.getItem(undoStorageKey(scopeKey)) || "null"); } catch {}
     }
-    const storage = getBrowserStorage();
-    if (!storage) return null;
-    try {
-      const raw = storage.getItem(undoStorageKey(scopeKey));
-      if (!raw) return null;
-      const parsed = JSON.parse(raw);
-      if (!parsed || !Array.isArray(parsed.entries) || !parsed.entries.length) {
-        storage.removeItem(undoStorageKey(scopeKey));
-        return null;
-      }
-      if (parsed.savedAt && (Date.now() - parsed.savedAt) > UNDO_TTL_MS) {
-        storage.removeItem(undoStorageKey(scopeKey));
-        return null;
-      }
-      undoByScope.set(scopeKey, parsed);
-      return parsed;
-    } catch (_) {
+    if (!record) return null;
+    if (record.version !== EXPERIENCE_VERSION || record.scopeKey !== scopeKey ||
+        !Number.isFinite(record.savedAt) || Date.now() - record.savedAt > UNDO_TTL_MS ||
+        !Array.isArray(record.entries) || !record.entries.length || !record.entries.every(validUndoEntry)) {
+      deleteUndoSnapshot(scopeKey);
       return null;
     }
+    undoByScope.set(scopeKey, record);
+    return record;
   }
-
   function notifyListeners() {
     for (const listener of listeners) {
       try { listener({ status: cachedLive.status, undo: getLastExperienceUndo() }); } catch (_) {}
@@ -450,7 +983,14 @@ window.CompanionExperiencePresets = (() => {
   }
 
   const product = () => (typeof window !== "undefined" ? window.CompanionProduct : null);
-  const activeScope = () => product()?.scopeKey?.() || "";
+  const activeScope = () => {
+    const p = product();
+    const key = p?.scopeKey?.();
+    if (!key) return "";
+    const identity = p.identity?.();
+    const target = p.target?.();
+    return JSON.stringify([identity?.installation_id, identity?.operator_id, key, target?.target_id, target?.scope_kind]);
+  };
   const req = (method, route, body) => {
     const p = product();
     if (typeof p?.request === "function") return p.request(method, route, body, { bypassCache: method === "GET" });
@@ -462,19 +1002,48 @@ window.CompanionExperiencePresets = (() => {
     ? `${prefix}-${crypto.randomUUID()}`
     : `${prefix}-${Date.now()}-${Math.random().toString(16).slice(2)}`);
 
-  function formatExperienceValue(field, value) {
+  function formatExperienceValue(fieldName, value) {
     if (typeof value === "boolean") return value ? "开启" : "关闭";
-    if (field === "group_talk_value") {
+    if (fieldName === "group_talk_value") {
       const n = Number(value);
       if (!Number.isFinite(n) || n <= 0) return "关闭（仅被叫到时回复）";
-      if (Math.abs(n - 0.15) < 0.005) return "安静旁听（0.15）";
-      if (Math.abs(n - 0.35) < 0.005) return "自然适中（0.35 · 推荐）";
-      if (Math.abs(n - 0.6) < 0.005) return "热心活跃（0.60）";
-      return `自然活跃度 ${n.toFixed(2)}`;
+      if (n === 0.15) return "安静旁听（0.15）";
+      if (n === 0.3) return "自然旁听（0.30 · 推荐）";
+      if (n === 0.35) return "自然适中（0.35）";
+      if (n === 0.6) return "热心活跃（0.60）";
+      return `自然活跃度 ${n}`;
     }
-    if (value == null || value === "") return "默认设置";
-    const dict = EXPERIENCE_VALUE_LABELS[field];
+    if (fieldName === "part_gap_ms") {
+      const n = Number(value);
+      if (Number.isFinite(n)) return n === 0 ? "0 毫秒（按模型输出速度零停顿）" : `${n} 毫秒`;
+    }
+    if (fieldName === "followup_confidence_threshold" && Number.isFinite(value)) {
+      return Number(value) <= 0 ? "0%（关闭）" : `${value}%`;
+    }
+    if (fieldName === "foreground_max_concurrency" && Number.isFinite(value)) return `${value} 槽`;
+    if (fieldName === "layered_image_active_max_edge" && Number.isFinite(value)) return `${value}px`;
+    if (fieldName === "async_subagent_timeout_seconds" && Number.isFinite(value)) return `${value} 秒`;
+    if (fieldName === "tool_max_times" && Number.isFinite(value)) return `${value} 下`;
+    if ((fieldName === "tool_rate_limit_per_min" || fieldName === "group_rate_limit_per_min") && Number.isFinite(value)) {
+      return Number(value) === 0 ? "0（不限频）" : `${value} 次/分`;
+    }
+    if ((fieldName === "max_per_turn" || fieldName === "max_per_message") && Number.isFinite(value)) {
+      return Number(value) === 0 ? "0（跟随 QQ 原生上限）" : `${value} 枚`;
+    }
+    if ((fieldName === "poke_pacing_min_ms" || fieldName === "poke_pacing_max_ms"
+      || fieldName === "pacing_min_ms" || fieldName === "pacing_max_ms") && Number.isFinite(value)) {
+      return `${value} 毫秒`;
+    }
+    if (Number.isFinite(value)) return String(value);
+    const dict = EXPERIENCE_VALUE_LABELS[fieldName];
     if (dict && Object.hasOwn(dict, String(value))) return dict[String(value)];
+    const choices = editorChoices(fieldName);
+    if (choices && Object.hasOwn(choices, value)) return choices[value];
+    if (fieldName.startsWith("group_attention_")) {
+      return value === "" ? "跟随通用设置" : formatExperienceValue(fieldName.slice(6), value);
+    }
+    if (fieldName === "group_burst_merge_scope") return value === "speaker" ? "同一发言人" : "同群消息";
+    if (value == null || value === "") return "默认设置";
     return "自定义档位";
   }
 
@@ -494,190 +1063,184 @@ window.CompanionExperiencePresets = (() => {
 
   function roleRoutesForExperience() {
     const p = product();
-    const role = p?.role?.() || {};
-    const target = p?.target?.() || null;
-    const selection = typeof p?.selection === "function" ? p.selection() : null;
+    const target = p?.target?.();
+    const choice = p?.selection?.();
+    const selected = p?.windowRole?.() || null;
+    const role = selected || p?.role?.() || {};
+    const scopeKind = target?.scope_kind || "";
+    const isGroup = scopeKind === "group";
+    const concreteWindow = Boolean(
+      target && target.participant_id !== "*" && target.group_id !== "*"
+      && (target.target_id || target.participant_id || target.group_id)
+      && (!choice || choice.target_id === target.target_id)
+      && (!choice?.role_id || !role.role_id || choice.role_id === role.role_id)
+      && (!choice?.bot_id || choice.bot_id === target.bot_id)
+      && (typeof p?.windowRole !== "function" || selected),
+    );
     const rel = path => {
       if (typeof path !== "string" || !path) return "";
       if (typeof p?.relative === "function") return p.relative(path);
       return path.replace(/^\/astrbot_plugin_private_companion\//, "").replace(/^\/+/, "");
     };
-    const scopeKind = target?.scope_kind || "";
-    const isGroup = scopeKind === "group";
-    const concreteWindow = Boolean(
-      target
-      && (!selection || !selection.target_id || selection.target_id === target.target_id)
-      && target.participant_id !== "*"
-      && target.group_id !== "*"
-      && (target.target_id || target.participant_id || target.group_id),
-    );
-    const windowRole = concreteWindow && !isGroup && typeof p?.windowRole === "function" ? p.windowRole() : null;
-    const replyPath = windowRole?.reply_api || role.reply_api;
-    /* P0-2：群聊的 config_api 是借用的私聊窗口路由，绝不可用于群聊灵动预设写入私聊作息！ */
     const configApiBorrowed = Boolean(role.config_api_borrowed || isGroup);
-    const windowTitle = concreteWindow
-      ? (typeof p?.targetLabel === "function" ? p.targetLabel(target) : (target.display_name || target.name || target.group_id || target.participant_id || "当前会话"))
+    const accountTitle = concreteWindow && target
+      ? String((typeof p?.accountLabel === "function" ? p.accountLabel(target) : "") || target.account_name || "").trim()
+      : "";
+    const roleTitle = concreteWindow
+      ? String((typeof p?.roleLabel === "function" ? p.roleLabel(role) : "") || role.role_name || "").trim()
       : "";
     return {
-      reply: rel(replyPath),
-      config: configApiBorrowed ? "" : rel(role.config_api),
-      state: isGroup ? "" : rel(role.state_api),
+      reply: concreteWindow ? rel(role.reply_api) : "",
+      config: concreteWindow && !configApiBorrowed ? rel(role.config_api) : "",
+      state: concreteWindow && !isGroup ? rel(role.state_api) : "",
+      model: concreteWindow && role.model_api ? rel(role.model_api) : "",
       hostOptions: "host-options",
-      scopeKind,
-      isGroup,
-      configApiBorrowed,
-      concreteWindow,
-      windowTitle: String(windowTitle || ""),
+      scopeKind, isGroup, configApiBorrowed, concreteWindow, accountTitle, roleTitle,
+      windowTitle: concreteWindow ? String(p?.targetLabel?.(target) || target.display_name || "当前会话") : "",
     };
   }
 
   function defaultWriteLayerFor(routes) {
-    if (!routes) return "role";
-    if (routes.isGroup) return routes.concreteWindow ? "window" : "role";
-    return "role";
+    return routes?.isGroup && routes?.concreteWindow ? "window" : "role";
   }
 
   function layerLabelFor(group, writeLayer, routes) {
-    if (group === "conversation.presentation") {
-      if (writeLayer === "window") return routes?.isGroup ? "本群覆盖" : "本会话覆盖";
-      return "角色默认";
-    }
-    if (group === "life") return "本私聊窗口";
-    if (group === "role.state") return "角色默认";
-    if (group === "host.group_tool_budget" || group === "host.laya_runtime") return "全局宿主";
-    return "";
+    if (group.startsWith("host.") || group === SEMANTIC || group === LAYA_CFG) return "全局设置";
+    if (group === LIFE) return "当前私聊";
+    if (group === EXPRESSION) return "角色表达";
+    if (writeLayer === "window") return routes?.isGroup ? "当前群聊" : "当前私聊";
+    return "角色默认";
   }
 
-  async function readExperienceGroup(group, routes, { layer = "" } = {}) {
-    if (group === "conversation.presentation") {
-      if (!routes.reply) {
-        return {
-          available: false, settings: {}, fields: null, token: "", layer: layer || "",
-          shadowedWindowFields: [], shadowedWindows: [], windowOverrideFields: [], layaReady: false,
-        };
-      }
-      const query = layer === "role" || layer === "window" ? { layer } : undefined;
-      const raw = unwrapEnvelope(await req("GET", routes.reply, query));
-      const semLaya = raw?.private_debounce_semantic_status?.laya;
-      const cadLaya = raw?.passive_cadence_status?.laya;
-      return {
-        available: true,
-        settings: raw?.settings || {},
-        fields: raw?.fields || null,
-        token: typeof raw?.edit_token === "string" ? raw.edit_token : "",
-        layer: raw?.configuration_layer || raw?.scope || layer || "",
-        shadowedWindowFields: Array.isArray(raw?.shadowed_window_fields) ? raw.shadowed_window_fields : [],
-        shadowedWindows: Array.isArray(raw?.shadowed_windows) ? raw.shadowed_windows : [],
-        windowOverrideFields: Array.isArray(raw?.window_override_fields) ? raw.window_override_fields : [],
-        layaReady: Boolean(semLaya?.ready || cadLaya?.ready),
-      };
-    }
-    if (group === "life") {
-      if (!routes.config || routes.isGroup || routes.configApiBorrowed) {
-        return { available: false, settings: {}, fields: null, token: "" };
-      }
-      const raw = unwrapEnvelope(await req("GET", routes.config, { sections: "life" }));
-      const sec = raw?.sections?.life || null;
-      return {
-        available: Boolean(sec),
-        settings: sec?.settings || {},
-        fields: sec?.fields || null,
-        token: typeof sec?.edit_token === "string" ? sec.edit_token : "",
-      };
-    }
-    if (group === "role.state") {
-      if (!routes.state || routes.isGroup) {
-        return { available: false, settings: {}, fields: null, token: "" };
-      }
-      const raw = unwrapEnvelope(await req("GET", routes.state));
-      return {
-        available: Boolean(raw?.settings),
-        settings: raw?.settings || {},
-        fields: null,
-        token: typeof raw?.role_edit_token === "string" ? raw.role_edit_token : "",
-      };
-    }
-    if (group === "host.group_tool_budget" || group === "host.laya_runtime") {
-      if (!routes.hostOptions) return { available: false, settings: {}, fields: null, token: "" };
-      const raw = unwrapEnvelope(await req("GET", routes.hostOptions));
-      if (group === "host.group_tool_budget") {
-        const budget = raw?.group_tool_budget;
-        const hasEconomy = Boolean(budget && typeof budget === "object"
-          && Object.hasOwn(budget, "group_tool_discovery_enabled")
-          && Object.hasOwn(budget, "tool_result_compaction_preset"));
-        return {
-          available: hasEconomy,
-          settings: hasEconomy ? budget : {},
-          fields: null,
-          token: typeof raw?.edit_tokens?.group_tool_budget === "string" ? raw.edit_tokens.group_tool_budget : "",
-        };
-      }
-      const layaRuntime = raw?.laya_runtime;
-      const hasLayaRuntime = Boolean(layaRuntime && typeof layaRuntime === "object"
-        && Object.hasOwn(layaRuntime, "post_reply_sticker_enabled"));
-      return {
-        available: hasLayaRuntime,
-        settings: hasLayaRuntime ? layaRuntime : {},
-        fields: null,
-        token: typeof raw?.edit_tokens?.laya_runtime === "string" ? raw.edit_tokens.laya_runtime : "",
-      };
-    }
-    return { available: false, settings: {}, fields: null, token: "" };
-  }
-
-  async function readExperienceLiveState({ writeLayer = "" } = {}) {
-    const scopeKey = activeScope();
-    const routes = roleRoutesForExperience();
-    const resolvedLayer = writeLayer === "role" || writeLayer === "window"
-      ? writeLayer
-      : defaultWriteLayerFor(routes);
-    const [reply, life, state, hostRaw] = await Promise.all([
-      readExperienceGroup("conversation.presentation", routes, { layer: resolvedLayer }).catch(() => ({
-        available: false, settings: {}, fields: null, token: "", layer: resolvedLayer,
-        shadowedWindowFields: [], shadowedWindows: [], windowOverrideFields: [], layaReady: false,
-      })),
-      readExperienceGroup("life", routes).catch(() => ({ available: false, settings: {}, fields: null, token: "" })),
-      readExperienceGroup("role.state", routes).catch(() => ({ available: false, settings: {}, fields: null, token: "" })),
-      routes.hostOptions
-        ? req("GET", routes.hostOptions).then(unwrapEnvelope).catch(() => null)
-        : Promise.resolve(null),
-    ]);
-    const budget = hostRaw?.group_tool_budget;
-    const hasEconomy = Boolean(budget && typeof budget === "object"
-      && Object.hasOwn(budget, "group_tool_discovery_enabled")
-      && Object.hasOwn(budget, "tool_result_compaction_preset"));
-    const layaRt = hostRaw?.laya_runtime;
-    const hasLayaRt = Boolean(layaRt && typeof layaRt === "object"
-      && Object.hasOwn(layaRt, "post_reply_sticker_enabled"));
+  function hostGroup(group, raw) {
+    const name = group.slice(5);
+    const settings = raw?.[name];
     return {
-      scopeKey,
-      routes,
-      writeLayer: resolvedLayer,
-      groups: {
-        "conversation.presentation": reply,
-        life,
-        "role.state": state,
-        "host.group_tool_budget": {
-          available: hasEconomy,
-          settings: hasEconomy ? budget : {},
-          fields: null,
-          token: typeof hostRaw?.edit_tokens?.group_tool_budget === "string" ? hostRaw.edit_tokens.group_tool_budget : "",
-        },
-        "host.laya_runtime": {
-          available: hasLayaRt,
-          settings: hasLayaRt ? layaRt : {},
-          fields: null,
-          token: typeof hostRaw?.edit_tokens?.laya_runtime === "string" ? hostRaw.edit_tokens.laya_runtime : "",
-        },
-      },
+      available: !!settings, settings: settings || {}, token: raw?.edit_tokens?.[name] || "",
+      explicitFields: raw?.override_fields?.[name], layer: "",
     };
   }
 
+  async function readExperienceGroup(group, routes, { layer = "" } = {}) {
+    const unavailable = { available: false, settings: {}, token: "", layer };
+    if (group === REPLY && routes.reply) {
+      const raw = unwrapEnvelope(await req("GET", routes.reply, { layer }));
+      if (!raw?.settings || (raw.configuration_layer && raw.configuration_layer !== layer)) return unavailable;
+      return {
+        available: true, settings: raw.settings, fields: raw.fields, token: raw.edit_token || "", layer,
+        provenance: raw.provenance, explicitFields: layer === "window" ? raw.window_override_fields : undefined,
+        shadowedWindows: raw.shadowed_windows || [], sharedFields: raw.shared_private_fields || [],
+        debounceOverrides: raw.debounce_overrides, debouncePresets: raw.group_debounce_presets,
+        layaReady: Boolean(raw.private_debounce_semantic_status?.laya?.ready),
+      };
+    }
+    if (group === "life" && routes.config && !routes.configApiBorrowed && !routes.isGroup) {
+      const raw = unwrapEnvelope(await req("GET", routes.config, { sections: "life" }));
+      const section = raw?.sections?.life;
+      if (!section?.settings) return unavailable;
+      return {
+        available: true, settings: section.settings, fields: section.fields, token: section.edit_token || "",
+        provenance: section.provenance, layer: "window",
+      };
+    }
+    if (group === STATE && routes.state && !routes.isGroup) {
+      const raw = unwrapEnvelope(await req("GET", routes.state));
+      if (!raw?.settings) return unavailable;
+      const local = layer === "window";
+      return {
+        available: true, layer,
+        settings: local ? raw.settings : { ...raw.settings, ...raw.shadowed_role_settings },
+        token: (local ? raw.edit_token : raw.role_edit_token) || "",
+        explicitFields: local ? raw.window_override_fields : raw.role_override_fields,
+        revisions: raw.field_revisions?.[layer],
+        shadowedFields: local ? [] : Object.keys(raw.shadowed_role_settings || {}),
+      };
+    }
+    if (group === EXPRESSION && routes.config && !routes.configApiBorrowed && !routes.isGroup) {
+      const raw = unwrapEnvelope(await req("GET", routes.config, { sections: EXPRESSION }));
+      const section = raw?.sections?.[EXPRESSION];
+      if (!section?.settings) return unavailable;
+      return {
+        available: true, settings: section.settings, fields: section.fields, token: section.edit_token || "",
+        provenance: section.provenance, layer: "",
+      };
+    }
+    if (group === LAYA_CFG && routes.model) {
+      const raw = unwrapEnvelope(await req("GET", routes.model + "/laya"));
+      if (!raw || typeof raw !== "object" || raw.revision == null) return unavailable;
+      return { available: true, layer: "", settings: raw, token: String(raw.revision) };
+    }
+    if (HOST_GROUPS.has(group) && routes.hostOptions) {
+      return hostGroup(group, unwrapEnvelope(await req("GET", routes.hostOptions)));
+    }
+    if (group === SEMANTIC) {
+      const raw = unwrapEnvelope(await req("GET", "semantic", { global: "1", settings: "1" }));
+      if (!Number.isSafeInteger(raw?.settings?.revision) || !Array.isArray(raw.override_fields)) return unavailable;
+      return { available: true, layer: "", settings: raw.settings, explicitFields: raw.override_fields,
+        token: String(raw.settings.revision) };
+    }
+    return unavailable;
+  }
+
+  const readGroup = (group, routes, layer) => readExperienceGroup(group, routes, { layer })
+    .catch(() => ({ available: false, token: "", settings: {}, layer, failed: true }));
+  let scopeEpoch = 0;
+  let observedScope;
+  function currentScope() {
+    const key = activeScope();
+    if (observedScope !== key) {
+      observedScope = key;
+      scopeEpoch += 1;
+    }
+    return key;
+  }
+  function sameScope(snapshot) {
+    return Boolean(snapshot?.scopeKey && snapshot.scopeKey === currentScope() && snapshot.epoch === scopeEpoch);
+  }
+
+  async function readExperienceLiveState({ writeLayer = "", preview = true } = {}) {
+    const routes = roleRoutesForExperience();
+    const scopeKey = currentScope();
+    const epoch = scopeEpoch;
+    const layer = ["role", "window"].includes(writeLayer) ? writeLayer : defaultWriteLayerFor(routes);
+    // Hero status badge (preview=false) must include all L1 groups (host MODEL_RT/BUDGET,
+    // EXPRESSION, LAYA_CFG) so home badge parity matches the diff dialog 100%.
+    const [reply, life, state, host, semantic, expression, layaCfg] = await Promise.all([
+      readGroup(REPLY, routes, layer), readGroup(LIFE, routes, "window"), readGroup(STATE, routes, layer),
+      routes.hostOptions ? req("GET", routes.hostOptions).then(unwrapEnvelope).catch(() => null) : null,
+      preview ? readGroup(SEMANTIC, routes, "") : null,
+      readGroup(EXPRESSION, routes, ""),
+      routes.model ? readGroup(LAYA_CFG, routes, "") : null,
+    ]);
+    const groups = {
+      [REPLY]: reply,
+      [LIFE]: life,
+      [STATE]: state,
+      [SEMANTIC]: semantic,
+      [EXPRESSION]: expression,
+      [LAYA_CFG]: layaCfg,
+      [BUDGET]: hostGroup(BUDGET, host),
+      [LAYA]: hostGroup(LAYA, host),
+      [MODEL_RT]: hostGroup(MODEL_RT, host),
+      [POKE]: hostGroup(POKE, host),
+      [QQ_PRE]: hostGroup(QQ_PRE, host),
+      [QQ_REACT]: hostGroup(QQ_REACT, host),
+    };
+    const snapshot = { scopeKey, epoch, routes, writeLayer: layer, groups };
+    if (preview && layer === "role" && resolveCurrentWindowShadowedFields(reply).length && sameScope(snapshot)) {
+      snapshot.windowReply = await readGroup(REPLY, routes, "window");
+    }
+    return snapshot;
+  }
   function detectActiveExperiencePreset(liveState) {
     if (!liveState?.groups) {
       return { id: "unknown", label: "体验模式", detail: "点击可实时比对当前参数", observed: 0 };
     }
     const isGroup = Boolean(liveState?.routes?.isGroup);
+    const uncertain = [REPLY, ...(isGroup ? [] : ["life", STATE])].some(group => !liveState.groups[group]?.available);
+    const shadowed = resolveCurrentWindowShadowedFields(liveState.groups[REPLY])
+      .some(key => FIELD_INDEX.has(rowItemKey(REPLY, key)))
+      || liveState.groups[STATE]?.shadowedFields?.some(key => FIELD_INDEX.has(rowItemKey(STATE, key)));
     const scorePreset = (preset, { monotonic = false } = {}) => {
       let observed = 0;
       let matched = 0;
@@ -716,11 +1279,15 @@ window.CompanionExperiencePresets = (() => {
     if (!observed) {
       return { id: "unknown", label: "等待连接角色", detail: "选中会话窗口后自动检测当前模式", observed: 0 };
     }
+    if (uncertain || shadowed) {
+      return { id: "custom", label: uncertain ? "部分设置未读取" : "本窗口有单独设置", observed,
+        detail: "打开预览核对实际生效范围和版本。", matchedNatural: natural.satisfied, matchedClassic: classic.matched };
+    }
     if (natural.satisfied === natural.observed && natural.satisfied > classic.matched) {
       const higherCount = natural.higherFields.length;
       const higherSummary = higherCount
         ? natural.higherFields.map(item => `${item.label}保持更丰富的「${item.currentLabel}」`).join("；")
-        : "已启用自然活人体验升级套餐";
+        : "已读取的推荐项符合灵动配置，实际效果取决于各项前提。";
       return {
         id: "natural_upgraded",
         label: higherCount
@@ -762,12 +1329,12 @@ window.CompanionExperiencePresets = (() => {
   }
 
   async function refreshLiveStatus({ force = false } = {}) {
-    const scopeKey = product()?.scopeKey?.() || "";
+    const scopeKey = activeScope();
     const fresh = cachedLive.status && cachedLive.scopeKey === scopeKey && (Date.now() - cachedLive.updatedAt) < 15000;
     if (!force && fresh) return cachedLive.status;
     if (!force && cachedLive.promise && cachedLive.scopeKey === scopeKey) return cachedLive.promise;
-    const pending = readExperienceLiveState().then(snapshot => {
-      if (activeScope() !== scopeKey || cachedLive.promise !== pending) return null;
+    const pending = readExperienceLiveState({ preview: false }).then(snapshot => {
+      if (!sameScope(snapshot) || cachedLive.promise !== pending) return null;
       cachedLive = { scopeKey, status: detectActiveExperiencePreset(snapshot), updatedAt: Date.now(), promise: null };
       notifyListeners();
       return cachedLive.status;
@@ -780,7 +1347,7 @@ window.CompanionExperiencePresets = (() => {
   }
 
   function getCachedStatus() {
-    const scopeKey = product()?.scopeKey?.() || "";
+    const scopeKey = activeScope();
     if (cachedLive.scopeKey !== scopeKey) return null;
     return cachedLive.status;
   }
@@ -789,410 +1356,296 @@ window.CompanionExperiencePresets = (() => {
     return `${group}:${field}`;
   }
 
-  function resolveCurrentWindowShadowedFields(replyLive) {
-    if (!replyLive || replyLive.layer === "window") return [];
-    const windows = Array.isArray(replyLive.shadowedWindows) ? replyLive.shadowedWindows : [];
-    const currentWin = windows.find(w => w && w.is_current_window && Array.isArray(w.fields));
-    if (currentWin) return currentWin.fields;
-    return Array.isArray(replyLive.shadowedWindowFields) ? replyLive.shadowedWindowFields : [];
+  function resolveCurrentWindowShadowedFields(reply) {
+    if (reply?.layer !== "role") return [];
+    const current = reply.shadowedWindows?.find(w => w?.is_current_window === true);
+    return Array.isArray(current?.fields) ? current.fields : [];
   }
 
-  function buildOptionalAddonsView(preset, liveState) {
-    if (!preset || preset.id !== "natural_upgraded") return [];
-    const replyLive = liveState?.groups?.["conversation.presentation"] || { available: false, settings: {}, fields: null };
-    const budgetLive = liveState?.groups?.["host.group_tool_budget"] || { available: false, settings: {}, token: "" };
-    const layaRtLive = liveState?.groups?.["host.laya_runtime"] || { available: false, settings: {}, token: "" };
-    const isGroup = Boolean(liveState?.routes?.isGroup);
-    const items = [];
-
-    for (const addon of OPTIONAL_ADDONS) {
-      if (addon.privateOnly && isGroup) continue;
-      if (addon.requiresLayaReady && !replyLive.layaReady) continue;
-
-      if (addon.id === "group_talk_value") {
-        const allowed = !replyLive.fields || Object.hasOwn(replyLive.fields, "group_talk_value");
-        const hasKey = Object.hasOwn(replyLive.settings || {}, "group_talk_value");
-        if (!replyLive.available || (!allowed && !hasKey)) continue;
-        const curNum = Number(replyLive.settings?.group_talk_value ?? 0);
-        const alreadyOn = Number.isFinite(curNum) && curNum > 0;
-        items.push({
-          ...addon,
-          available: Boolean(replyLive.token),
-          alreadyOn,
-          currentLabel: formatExperienceValue("group_talk_value", curNum),
-          selectedChoice: alreadyOn ? curNum : addon.defaultChoice,
-        });
-        continue;
-      }
-
-      if (addon.id === "post_reply_sticker") {
-        if (layaRtLive.available) {
-          const alreadyOn = layaRtLive.settings?.post_reply_sticker_enabled === true;
-          items.push({
-            ...addon,
-            available: Boolean(layaRtLive.token),
-            alreadyOn,
-            currentLabel: alreadyOn ? "已开启" : "未开启",
-          });
-        } else {
-          items.push({
-            ...addon,
-            available: false,
-            alreadyOn: false,
-            quietHint: "需先更新宿主运行接口后，即可在此或「Laya 控制中心」一键开启。",
-          });
-        }
-        continue;
-      }
-
-      if (addon.id === "group_tool_economy") {
-        if (!budgetLive.available) continue;
-        const discOn = budgetLive.settings?.group_tool_discovery_enabled === true;
-        const compOn = budgetLive.settings?.tool_result_compaction_preset === "conservative_lossless";
-        const alreadyOn = discOn && compOn;
-        items.push({
-          ...addon,
-          available: Boolean(budgetLive.token),
-          alreadyOn,
-          currentLabel: alreadyOn ? "已全部开启" : (discOn || compOn ? "已开启部分" : "未开启"),
-        });
-        continue;
-      }
-
-      if (addon.id === "laya_private_debounce") {
-        if (!replyLive.available || !Object.hasOwn(replyLive.settings || {}, "private_debounce_semantic_mode")) continue;
-        const alreadyOn = replyLive.settings?.private_debounce_semantic_mode === "laya";
-        items.push({
-          ...addon,
-          available: Boolean(replyLive.token),
-          alreadyOn,
-          currentLabel: formatExperienceValue("private_debounce_semantic_mode", replyLive.settings?.private_debounce_semantic_mode),
-        });
-      }
-    }
-    return items;
+  function fieldPath(group, fieldName) {
+    const spec = FIELD_INDEX.get(rowItemKey(group, fieldName));
+    if (spec?.canonicalPath) return spec.canonicalPath;
+    return defaultCanonicalPath(group, fieldName);
   }
 
-  function computeExperienceDiff(preset, liveState) {
-    if (!preset) {
-      return {
-        groups: [], preservedRows: [], optionalAddons: [], totalChanges: 0,
-        preservedCount: 0, includesTrueSleep: false, hints: [], groupStateSkipped: false,
-        shadowedFields: [], writeLayer: "role", voiceEnabled: false, voiceAsmrEnabled: false,
-      };
-    }
-    const resultGroups = [];
-    const preservedRows = [];
-    const hints = [];
-    let totalChanges = 0;
-    let includesTrueSleep = false;
-    const isUpgrading = preset.id === "natural_upgraded";
-    const isGroup = Boolean(liveState?.routes?.isGroup);
-    const writeLayer = liveState?.writeLayer || defaultWriteLayerFor(liveState?.routes);
-    const replyLive = liveState?.groups?.["conversation.presentation"] || { available: false, settings: {}, fields: null, token: "" };
-    const stateLive = liveState?.groups?.["role.state"];
-    const lifeLive = liveState?.groups?.life;
-
-    const groupStateSkipped = Boolean(
-      isGroup && preset.patches.some(p => p.group === "role.state" || p.group === "life"),
-    );
-
-    const touchedReplyFields = new Set();
-    for (const patch of preset.patches) {
-      /* P0-2：群聊绝不读取或写入私聊专属的 life / role.state 分组！ */
-      if (isGroup && (patch.group === "life" || patch.group === "role.state")) continue;
-      const live = liveState?.groups?.[patch.group] || { available: false, settings: {}, fields: null, token: "" };
-      if (!live.available) continue;
-      const allowed = live.fields && typeof live.fields === "object"
-        ? new Set(Object.keys(live.fields))
-        : null;
-      const rows = [];
-      const groupPreserved = [];
-      const changes = {};
-      const previous = {};
-      for (const [key, nextVal] of Object.entries(patch.changes)) {
-        if (allowed && !allowed.has(key)) continue;
-        if (!Object.hasOwn(live.settings || {}, key)) {
-          if (OPTIONAL_SCHEMA_CORE_FIELDS.has(key) || key === "state_projection_style") continue;
-          continue;
-        }
-        const curVal = live.settings[key];
-        if (patch.group === "conversation.presentation") touchedReplyFields.add(key);
-        if (curVal === nextVal) continue;
-        const higher = isUpgrading && isMonotonicHigher(key, curVal, nextVal);
-        const row = {
-          itemKey: rowItemKey(patch.group, key),
-          group: patch.group,
-          groupLabel: EXPERIENCE_GROUP_LABELS[patch.group] || "配置分组",
-          field: key,
-          label: EXPERIENCE_FIELD_LABELS[key] || "体验选项",
-          before: formatExperienceValue(key, curVal),
-          after: formatExperienceValue(key, nextVal),
-          currentValue: curVal,
-          nextValue: nextVal,
-          preservedHigher: higher,
-          defaultChecked: !higher,
-        };
-        if (higher) {
-          groupPreserved.push(row);
-          preservedRows.push(row);
-        } else {
-          changes[key] = nextVal;
-          previous[key] = curVal;
-          if (key === "rest_sleep_action" && nextVal === "hold_until_wake") includesTrueSleep = true;
-          rows.push(row);
-        }
-      }
-      if (rows.length || groupPreserved.length) {
-        totalChanges += rows.length;
-        resultGroups.push({
-          group: patch.group,
-          groupLabel: EXPERIENCE_GROUP_LABELS[patch.group] || "配置分组",
-          layerBadge: layerLabelFor(patch.group, writeLayer, liveState?.routes),
-          available: live.available && Boolean(live.token),
-          token: live.token,
-          changes,
-          previous,
-          rows,
-          preservedRows: groupPreserved,
-        });
-      }
-    }
-
-    /* 检测当前窗口中会遮蔽角色通用默认的旧覆盖字段 */
-    const rawShadowed = writeLayer === "role" ? resolveCurrentWindowShadowedFields(replyLive) : [];
-    const shadowedFields = rawShadowed.filter(f => touchedReplyFields.has(f) || f === "group_talk_value");
-
-    /* 完整生效前提检查（不越权替用户开父开关，诚实告知生效前提） */
-    if (isUpgrading) {
-      if (!isGroup && lifeLive?.available) {
-        if (lifeLive.settings?.enabled === false) {
-          hints.push("角色「生活节律」总开关当前未开启，「真睡到醒再补看」会在开启生活节律与睡眠作息后生效。");
-        } else if (lifeLive.settings?.sleep_enabled === false) {
-          hints.push("角色「昼夜睡眠作息」当前未开启，「真睡到醒再补看」会在开启睡眠作息后生效。");
-        }
-        if (lifeLive.settings?.enable_rest_reply_simulation === false) {
-          hints.push("「私聊休息时段回复判定」当前未开启，「真睡到醒再补看」会在你开启该开关后生效（本预设不会擅自替你打开未启用的作息开关）。");
-        }
-      }
-      if (!isGroup && stateLive?.available) {
-        if (stateLive.settings?.enabled === false) {
-          hints.push("角色「后台状态维护」当前未开启，第一人称体感短语会在启用状态维护后生效。");
-        }
-        if (stateLive.settings?.planning_enabled === false) {
-          hints.push("角色「每日日程规划」当前未开启，每日日程安排密度会在启用日程规划后生效。");
-        }
-      }
-      if (replyLive?.available) {
-        if (replyLive.settings?.group_air_guard_enabled === false) {
-          hints.push("「群聊空气护栏」父开关当前未开启，「硬节奏防话痨」会在打开空气护栏后生效。");
-        }
-        if (replyLive.settings?.reply_quote_group_enabled === false) {
-          hints.push("「群聊内启用引用」子开关当前未开启，群聊自然距离引用会在打开该开关后生效。");
-        }
-      }
-    }
-
-    const optionalAddons = buildOptionalAddonsView(preset, liveState);
-    return {
-      groups: resultGroups,
-      preservedRows,
-      optionalAddons,
-      totalChanges,
-      preservedCount: preservedRows.length,
-      includesTrueSleep,
-      hints,
-      groupStateSkipped,
-      shadowedFields,
-      writeLayer,
-      voiceEnabled: replyLive?.settings?.voice_enabled === true,
-      voiceAsmrEnabled: replyLive?.settings?.voice_asmr_enabled === true,
-    };
+  function prerequisiteLabel(group, key) {
+    if (group === SEMANTIC && key === "enabled") return "启用语义目录";
+    if (group === QQ_PRE && key === "enabled") return "QQ 回复前消息气泡贴回应";
+    if (key === "enabled") return group === STATE ? "后台状态维护" : "生活节律";
+    return EXPERIENCE_FIELD_LABELS[key] || key;
   }
 
-  function extractFreshToken(group, res) {
-    if (!res || typeof res !== "object") return "";
-    if (group === "conversation.presentation") {
-      return typeof res?.status?.edit_token === "string" ? res.status.edit_token
-        : typeof res?.edit_token === "string" ? res.edit_token : "";
+  function unavailableReason(spec, live, snapshot) {
+    const { routes, writeLayer } = snapshot;
+    if (spec.privateOnly && routes.isGroup) return "请先切换到私聊。";
+    if (spec.groupOnly && !routes.isGroup && writeLayer === "window") return "请切到群聊或编辑角色默认。";
+    if (spec.roleOnly && writeLayer === "window") return "仅支持角色默认。";
+    if (!routes.concreteWindow && !spec.group.startsWith("host.") && spec.group !== SEMANTIC && spec.group !== LAYA_CFG) {
+      return "请先选择具体会话。";
     }
-    if (group === "life") {
-      return typeof res?.result?.edit_token === "string" ? res.result.edit_token
-        : typeof res?.edit_token === "string" ? res.edit_token
-        : typeof res?.status?.sections?.life?.edit_token === "string" ? res.status.sections.life.edit_token : "";
+    if (!live?.available || !live.token) return "暂时无法读取，请刷新重试。";
+    if (!Object.hasOwn(live.settings, spec.field) || (live.fields && !Object.hasOwn(live.fields, spec.field))) {
+      return "当前版本未提供这个设置。";
     }
-    if (group === "role.state") {
-      return typeof res?.role_edit_token === "string" ? res.role_edit_token
-        : typeof res?.status?.role_edit_token === "string" ? res.status.role_edit_token : "";
+    const meta = live.fields?.[spec.field];
+    if (Array.isArray(meta?.editable_layers) && !meta.editable_layers.includes(live.layer)) {
+      return "当前范围不可写。";
     }
-    if (group === "host.group_tool_budget") {
-      return typeof res?.edit_tokens?.group_tool_budget === "string" ? res.edit_tokens.group_tool_budget : "";
-    }
-    if (group === "host.laya_runtime") {
-      return typeof res?.edit_tokens?.laya_runtime === "string" ? res.edit_tokens.laya_runtime : "";
-    }
+    if (live.sharedFields?.includes(spec.field)) return "由关联账号共用，请在对应设置中核对影响范围。";
+    if (spec.requiresLayaReady && !live.layaReady) return "Laya 语义补话尚未就绪，请先配置判断服务。";
     return "";
   }
 
-  async function writeExperienceGroup(group, routes, token, changes, opPrefix, { layer = "" } = {}) {
-    if (group === "conversation.presentation") {
-      const payload = {
-        operation_key: opKey(opPrefix),
-        edit_token: token,
-        changes,
-      };
-      if (layer === "role" || layer === "window") payload.layer = layer;
-      const res = unwrapEnvelope(await req("POST", routes.reply + "/configure", payload));
-      return extractFreshToken(group, res);
-    }
-    if (group === "life") {
-      const res = unwrapEnvelope(await req("POST", routes.config + "/configure", {
-        section: "life",
-        operation_key: opKey(opPrefix),
-        edit_token: token,
-        changes,
-      }));
-      return extractFreshToken(group, res);
-    }
-    if (group === "role.state") {
-      const stateCommandRoute = routes.state.endsWith("/command") ? routes.state : routes.state + "/command";
-      const res = unwrapEnvelope(await req("POST", stateCommandRoute, {
-        action: "configure_role",
-        operation_key: opKey(opPrefix),
-        role_edit_token: token,
-        changes,
-      }));
-      return extractFreshToken(group, res);
-    }
-    if (group === "host.group_tool_budget") {
-      const res = unwrapEnvelope(await req("POST", `${routes.hostOptions}/group_tool_budget`, {
-        edit_token: token,
-        changes,
-      }));
-      return extractFreshToken(group, res);
-    }
-    if (group === "host.laya_runtime") {
-      const res = unwrapEnvelope(await req("POST", `${routes.hostOptions}/laya_runtime`, {
-        edit_token: token,
-        changes,
-      }));
-      return extractFreshToken(group, res);
-    }
-    return "";
-  }
-
-  async function resetShadowedWindowFields(routes, fields) {
-    if (!routes?.reply || !Array.isArray(fields) || !fields.length) {
-      return { ok: false, resetFields: [], message: "没有需要清理的窗口覆盖项。" };
-    }
-    const res = unwrapEnvelope(await req("POST", routes.reply + "/reset-window", {
-      operation_key: opKey("exp-reset-window"),
-      fields,
-      layer: "window",
+  function experienceRow(spec, snapshot, recommended) {
+    const { group, field } = spec;
+    const live = snapshot.groups[group];
+    const settings = live?.settings || {};
+    const cur = settings[field];
+    const next = recommended ? spec.natural : spec.classic;
+    const label = group === REPLY ? window.CompanionReplyPage?.fieldLabel?.(field)
+      : group === STATE ? window.CompanionStateMaintenance?.label?.(field)
+      : group === LIFE ? window.CompanionConfigEditors?.spec?.life?.labels?.[field]
+      : group === EXPRESSION ? window.CompanionConfigEditors?.spec?.[EXPRESSION]?.labels?.[field] : null;
+    const blocked = unavailableReason(spec, live, snapshot);
+    const already = cur === next;
+    const higher = recommended && isMonotonicHigher(field, cur, next);
+    const protectedValue = recommended && spec.preserve?.includes(cur);
+    const dependencies = (spec.requires || []).filter(key => settings[key] === false).map(key => ({
+      key, path: fieldPath(group, key), itemKey: rowItemKey(group, key), label: prerequisiteLabel(group, key),
     }));
-    const resetFields = Array.isArray(res?.reset_fields) ? res.reset_fields : fields;
+    const effects = field === "group_debounce_preset" ? live?.debouncePresets?.[next] : null;
+    const shadowed = group === REPLY ? resolveCurrentWindowShadowedFields(live) : live?.shadowedFields || [];
+    const shadowedFields = [field, ...(spec.compounds || [])].filter(key => shadowed.includes(key));
+    const inherited = live?.provenance?.[field]?.explicit === false
+      || (Array.isArray(live?.explicitFields) && !live.explicitFields.includes(field));
     return {
-      ok: true,
-      resetFields,
-      status: res?.status || null,
-      message: `已清理 ${resetFields.length} 项本窗口旧覆盖，将立即继承角色通用默认。`,
+      ...spec, label: label || spec.label, path: fieldPath(group, field), groupLabel: EXPERIENCE_GROUP_LABELS[group],
+      aliases: settingAliases(group, field),
+      layerBadge: layerLabelFor(group, snapshot.writeLayer, snapshot.routes),
+      currentValue: cur, nextValue: next, before: cur === undefined ? "未知" : formatExperienceValue(field, cur),
+      after: formatExperienceValue(field, next), available: !blocked, alreadyOn: already,
+      quietHint: blocked, preservedHigher: higher, preservedChoice: protectedValue, inherited,
+      defaultChecked: !spec.optional && !blocked && !already && !higher && !protectedValue,
+      dependencies, effects, shadowedFields, currentLabel: formatExperienceValue(field, cur),
+      selectedChoice: next,
     };
   }
 
-  function buildLosslessPreviousMap(group, changes, liveSettings) {
-    const prev = {};
-    const settings = liveSettings || {};
-    for (const key of Object.keys(changes)) {
-      if (Object.hasOwn(settings, key) && settings[key] !== undefined) {
-        prev[key] = settings[key];
+  function computeExperienceDiff(preset, snapshot) {
+    const natural = preset?.id === "natural_upgraded";
+    const fields = !preset ? [] : EXPERIENCE_FIELDS.filter(item => natural || item.classic !== undefined);
+    const allRows = fields.map(spec => experienceRow(spec, snapshot, natural));
+    const optionalAddons = allRows.filter(row => row.optional);
+    const grouped = new Map();
+    const preservedRows = [], matchedRows = [], blockedRows = [], hints = new Set(), shadowed = new Set();
+    let totalChanges = 0;
+    for (const row of allRows) {
+      if (row.group === REPLY) for (const key of row.shadowedFields) shadowed.add(key);
+      for (const prerequisite of row.dependencies) {
+        hints.add(`「${prerequisite.label}」尚未开启，相关设置将在开启后生效。`);
+      }
+      if (!row.available) { blockedRows.push(row); continue; }
+      if (row.alreadyOn) { matchedRows.push(row); continue; }
+      if (row.optional) continue;
+      const { group, field, groupLabel, layerBadge } = row;
+      if (!grouped.has(group)) grouped.set(group, {
+        group, groupLabel, layerBadge, available: true, rows: [], preservedRows: [], changes: {}, previous: {},
+      });
+      const entry = grouped.get(group);
+      if (row.preservedHigher || row.preservedChoice) {
+        entry.preservedRows.push(row);
+        preservedRows.push(row);
+      } else {
+        entry.rows.push(row);
+        entry.changes[field] = row.nextValue;
+        entry.previous[field] = row.currentValue;
+        totalChanges += 1;
       }
     }
-    /* P0-3：覆写 group_debounce_preset 前，完整保存全部 10 个底层防抖数值/开关，
-       让「高级自定义」或「关闭防抖」在撤销时 100% 无损还原。 */
-    if (group === "conversation.presentation" && Object.hasOwn(changes, "group_debounce_preset")) {
-      for (const concreteKey of GROUP_DEBOUNCE_CONCRETE_KEYS) {
-        if (Object.hasOwn(settings, concreteKey) && settings[concreteKey] !== undefined) {
-          prev[concreteKey] = settings[concreteKey];
-        }
-      }
-    }
-    return prev;
-  }
-
-  function collectWritePlan(preset, snapshot, diff, { selectedKeys = null, optionalSelections = null } = {}) {
-    const useSelection = Boolean(selectedKeys && typeof selectedKeys.has === "function");
-    const planByGroup = new Map();
-    const ensureGroup = groupName => {
-      if (planByGroup.has(groupName)) return planByGroup.get(groupName);
-      const live = snapshot.groups[groupName] || { available: false, settings: {}, token: "" };
-      const entry = {
-        group: groupName,
-        groupLabel: EXPERIENCE_GROUP_LABELS[groupName] || "配置分组",
-        available: live.available && Boolean(live.token),
-        token: live.token,
-        layer: groupName === "conversation.presentation" ? (snapshot.writeLayer || diff.writeLayer) : "",
-        changes: {},
-        liveSettings: live.settings || {},
-        count: 0,
-      };
-      planByGroup.set(groupName, entry);
-      return entry;
+    const reply = snapshot?.groups?.[REPLY]?.settings || {};
+    return {
+      allRows, groups: [...grouped.values()], optionalAddons, preservedRows, matchedRows, blockedRows,
+      preservedCount: preservedRows.length, totalChanges, hints: [...hints],
+      includesTrueSleep: natural && allRows.some(row => row.field === "rest_sleep_action" && row.defaultChecked),
+      shadowedFields: [...shadowed], writeLayer: snapshot?.writeLayer || "role",
+      groupStateSkipped: Boolean(snapshot?.routes?.isGroup),
+      voiceEnabled: reply.voice_enabled === true, voiceAsmrEnabled: reply.voice_asmr_enabled === true,
     };
-
-    for (const grp of diff.groups) {
-      const allRows = [...grp.rows, ...(grp.preservedRows || [])];
-      for (const row of allRows) {
-        const chosen = useSelection ? selectedKeys.has(row.itemKey) : row.defaultChecked;
-        if (!chosen) continue;
-        const target = ensureGroup(grp.group);
-        target.changes[row.field] = row.nextValue;
-        target.count += 1;
-      }
-    }
-
-    if (optionalSelections && typeof optionalSelections === "object" && preset.id === "natural_upgraded") {
-      if (optionalSelections.group_talk_value?.enabled) {
-        const val = Number(optionalSelections.group_talk_value.value ?? 0.35);
-        if (Number.isFinite(val) && val > 0) {
-          const target = ensureGroup("conversation.presentation");
-          if (target.liveSettings.group_talk_value !== val) {
-            target.changes.group_talk_value = val;
-            target.count += 1;
-          }
-        }
-      }
-      if (optionalSelections.laya_private_debounce?.enabled) {
-        const target = ensureGroup("conversation.presentation");
-        if (target.liveSettings.private_debounce_semantic_mode !== "laya") {
-          target.changes.private_debounce_semantic_mode = "laya";
-          target.count += 1;
-        }
-      }
-      if (optionalSelections.post_reply_sticker?.enabled) {
-        const target = ensureGroup("host.laya_runtime");
-        if (target.available && target.liveSettings.post_reply_sticker_enabled !== true) {
-          target.changes.post_reply_sticker_enabled = true;
-          target.count += 1;
-        }
-      }
-      if (optionalSelections.group_tool_economy?.enabled) {
-        const target = ensureGroup("host.group_tool_budget");
-        if (target.available) {
-          if (target.liveSettings.group_tool_discovery_enabled !== true) {
-            target.changes.group_tool_discovery_enabled = true;
-            target.count += 1;
-          }
-          if (target.liveSettings.tool_result_compaction_preset !== "conservative_lossless") {
-            target.changes.tool_result_compaction_preset = "conservative_lossless";
-            target.count += 1;
-          }
-        }
-      }
-    }
-
-    return [...planByGroup.values()].filter(item => item.count > 0);
   }
 
+  function proposedValue(row, options) {
+    const chosen = options?.[row.id]?.value;
+    if (chosen === undefined || !row.choices) return row.nextValue;
+    const choice = row.choices.find(item => item.value === chosen);
+    return choice?.value;
+  }
+
+  function selectedRows(diff, selectedKeys, options) {
+    return diff.allRows.filter(row => {
+      if (!row.available) return false;
+      const selected = selectedKeys ? selectedKeys.has(row.itemKey) : row.defaultChecked;
+      const explicitOption = Boolean(options?.[row.id]?.enabled || (row.bundle && options?.[row.bundle]?.enabled));
+      if (!selected && !explicitOption) return false;
+      const next = proposedValue(row, options);
+      return next !== undefined && next !== row.currentValue;
+    });
+  }
+
+  function collectWritePlan(snapshot, diff, selectedKeys, options) {
+    const groups = new Map();
+    for (const row of selectedRows(diff, selectedKeys, options)) {
+      const { group, field } = row;
+      if (!groups.has(group)) groups.set(group, { group, live: snapshot.groups[group], changes: {}, rows: [] });
+      const item = groups.get(group);
+      item.changes[field] = proposedValue(row, options);
+      item.rows.push(row);
+    }
+    return [...groups.values()];
+  }
+  function extractFreshToken(group, res, layer) {
+    if (group === SEMANTIC) return Number.isSafeInteger(res?.settings?.revision) ? String(res.settings.revision) : "";
+    if (group === LAYA_CFG) return res?.revision != null ? String(res.revision) : "";
+    if (group === REPLY) return res?.status?.edit_token || res?.edit_token || "";
+    if (group === LIFE) return res?.result?.edit_token || res?.edit_token || res?.status?.sections?.life?.edit_token || "";
+    if (group === EXPRESSION) return res?.result?.edit_token || res?.edit_token || res?.status?.sections?.[EXPRESSION]?.edit_token || "";
+    if (group === STATE) {
+      const key = layer === "window" ? "edit_token" : "role_edit_token";
+      return res?.[key] || res?.status?.[key] || "";
+    }
+    return res?.edit_tokens?.[group.slice(5)] || "";
+  }
+
+  async function writeExperienceGroup(group, routes, live, changes, reset = []) {
+    let endpoint;
+    const payload = { changes, edit_token: live.token };
+    if (!live.token) throw new Error("missing_edit_token");
+    if (group === SEMANTIC) {
+      endpoint = "semantic";
+      delete payload.edit_token;
+      payload.global = true;
+      payload.action = "configure";
+      payload.revision = Number(live.token);
+      if (reset.length) payload.reset = reset;
+    } else if (group === LAYA_CFG) {
+      if (!routes.model) throw new Error("missing_model_target");
+      endpoint = routes.model + "/laya/save";
+      delete payload.edit_token;
+      payload.revision = Number.isFinite(Number(live.token)) ? Number(live.token) : live.token;
+    } else if (group === REPLY) {
+      if (!routes.reply) throw new Error("missing_reply_target");
+      endpoint = routes.reply + "/configure";
+      payload.layer = live.layer;
+      if (reset.length) payload.reset_to_inherit = reset;
+    } else if (group === LIFE || group === EXPRESSION) {
+      if (!routes.config || routes.configApiBorrowed || routes.isGroup) throw new Error("missing_private_target");
+      endpoint = routes.config + "/configure";
+      payload.section = group;
+      if (reset.length) payload.reset = reset;
+    } else if (group === STATE) {
+      if (!routes.state || routes.isGroup) throw new Error("missing_state_target");
+      endpoint = routes.state.endsWith("/command") ? routes.state : routes.state + "/command";
+      payload.action = live.layer === "window" ? "configure_window" : "configure_role";
+      if (live.layer === "role") {
+        delete payload.edit_token;
+        payload.role_edit_token = live.token;
+      }
+      if (reset.length) payload.reset_to_inherit = reset;
+    } else if (HOST_GROUPS.has(group)) {
+      endpoint = `${routes.hostOptions}/${group.slice(5)}`;
+      if (reset.length) payload.reset = reset;
+    } else throw new Error("unknown_group");
+    if (!group.startsWith("host.") && group !== SEMANTIC && group !== LAYA_CFG) payload.operation_key = opKey("exp");
+    const result = unwrapEnvelope(await req("POST", endpoint, payload));
+    if (result?.saved === false || result?.ok === false) throw new Error("write_rejected");
+    return { token: extractFreshToken(group, result, live.layer), changed: result?.changed_fields };
+  }
+
+  function undoEntry(group, live, keys, expectedToken) {
+    const previous = {}, reset = [];
+    for (const key of new Set(keys)) {
+      if (!undoKeys.has(rowItemKey(group, key))) continue;
+      const composite = live.debounceOverrides && (Object.hasOwn(DEBOUNCE_LABELS, key)
+        || key === "group_debounce_preset" || key.startsWith("private_debounce_semantic_"));
+      const explicit = composite ? Object.hasOwn(live.debounceOverrides, key)
+        : live.provenance?.[key]?.explicit ?? (Array.isArray(live.explicitFields)
+          ? live.explicitFields.includes(key) : Object.hasOwn(live.settings, key));
+      if (!explicit) reset.push(key);
+      else previous[key] = composite ? live.debounceOverrides[key] : live.settings[key];
+    }
+    return { group, layer: live.layer || "", expectedToken, previous, reset };
+  }
+
+  function fieldStamp(live, key) {
+    const source = live.provenance?.[key];
+    const explicit = source?.explicit ?? (Array.isArray(live.explicitFields)
+      ? live.explicitFields.includes(key) : undefined);
+    if (typeof explicit !== "boolean" || !Object.hasOwn(live.settings, key)) return null;
+    const value = live.settings[key];
+    if (!(typeof value === "boolean" || Number.isFinite(value) || typeof value === "string" && value.length <= 80)) return null;
+    return JSON.stringify([explicit, value, source?.revision ?? live.revisions?.[key] ?? null]);
+  }
+
+  function relatedKeys(group, key) {
+    const spec = EXPERIENCE_FIELDS.find(row => row.group === group && (row.field === key || row.compounds?.includes(key)));
+    return spec?.compounds ? [spec.field, ...spec.compounds] : [key];
+  }
+
+  // Check the post-write version before recording finer-grained undo guards.
+  // A later edit to any member of a compound setting protects the entire bundle.
+  function captureAppliedFields(entry, live) {
+    if (live?.token !== entry.expectedToken) return;
+    const keys = [...Object.keys(entry.previous), ...entry.reset];
+    const stamps = {};
+    for (const key of new Set(keys.flatMap(name => relatedKeys(entry.group, name)))) {
+      const stamp = fieldStamp(live, key);
+      if (stamp) stamps[key] = stamp;
+    }
+    if (Object.keys(stamps).length) entry.applied = stamps;
+  }
+
+  function restorableFields(entry, live) {
+    if (entry.expectedToken === live.token) return { ...entry, skipped: 0 };
+    const canRestore = key => relatedKeys(entry.group, key).every(name => {
+      const stamp = entry.applied?.[name];
+      return typeof stamp === "string" && stamp === fieldStamp(live, name);
+    });
+    const previous = Object.fromEntries(Object.entries(entry.previous).filter(([key]) => canRestore(key)));
+    const reset = entry.reset.filter(canRestore);
+    return { previous, reset, skipped: Object.keys(entry.previous).length + entry.reset.length
+      - Object.keys(previous).length - reset.length };
+  }
+
+  function fieldsToClear(snapshot, plan, requested) {
+    if (!Array.isArray(requested) || snapshot.writeLayer !== "role") return [];
+    const rows = plan.find(entry => entry.group === REPLY)?.rows || [];
+    const allowed = new Set(rows.flatMap(row => row.shadowedFields));
+    return [...new Set(requested.filter(name => allowed.has(name)))];
+  }
+
+  function matchesWindow(before, current, fields) {
+    if (!before?.token || !current?.token) return false;
+    return fields.every(key => !current.sharedFields?.includes(key)
+      && (!current.explicitFields || current.explicitFields.includes(key))
+      && before.settings[key] === current.settings[key]
+      && before.provenance?.[key]?.revision === current.provenance?.[key]?.revision);
+  }
+
+  async function resetShadowedWindowFields(snapshot, fields) {
+    const current = await readGroup(REPLY, snapshot.routes, "window");
+    if (!sameScope(snapshot) || !fields.length || !matchesWindow(snapshot.windowReply, current, fields)) {
+      throw new Error("window_changed");
+    }
+    const res = unwrapEnvelope(await req("POST", snapshot.routes.reply + "/reset-window", {
+      operation_key: opKey("exp-reset-window"), layer: "window", edit_token: current.token, fields,
+    }));
+    if (!Array.isArray(res?.reset_fields) || !res?.status?.edit_token) throw new Error("missing_reset_receipt");
+    const entry = undoEntry(REPLY, current, res.reset_fields, res.status.edit_token);
+    if (res.status.settings) captureAppliedFields(entry, {
+      token: res.status.edit_token, settings: res.status.settings, provenance: res.status.provenance,
+      explicitFields: res.status.window_override_fields,
+    });
+    return entry;
+  }
   function refreshSurfacesAfterMutation(detail) {
     try { window.CompanionReplyPage?.state?.instance?.refresh?.(); } catch (_) {}
     try {
@@ -1205,199 +1658,152 @@ window.CompanionExperiencePresets = (() => {
     } catch (_) {}
   }
 
-  async function applyExperiencePreset(
-    presetId,
-    { liveState = null, writeLayer = "", selectedKeys = null, optionalSelections = null, clearShadowedFields = null } = {},
-  ) {
+  const mutations = new Set();
+  async function withMutation(scopeKey, perform) {
+    if (!scopeKey || mutations.has(scopeKey)) return { ok: false, message: "请等当前操作完成。" };
+    mutations.add(scopeKey);
+    try { return await perform(); }
+    finally { mutations.delete(scopeKey); }
+  }
+
+  async function applyExperiencePreset(presetId, {
+    liveState = null, writeLayer = "", selectedKeys = null, optionalSelections = null,
+    clearShadowedFields = null, batchId = opKey("exp-batch"),
+  } = {}) {
     const preset = EXPERIENCE_PRESETS.find(item => item.id === presetId);
     if (!preset) return { ok: false, message: "未找到对应的体验预设。" };
     const snapshot = liveState || await readExperienceLiveState({ writeLayer });
-    if (!snapshot.scopeKey || snapshot.scopeKey !== activeScope()) {
-      return { ok: false, message: "会话已切换，请在当前会话重新预览。" };
-    }
+    if (!sameScope(snapshot)) return { ok: false, message: "会话已切换，请重新预览。" };
     const diff = computeExperienceDiff(preset, snapshot);
-    const writePlan = collectWritePlan(preset, snapshot, diff, { selectedKeys, optionalSelections });
-    const fieldsToClear = Array.isArray(clearShadowedFields) && snapshot.writeLayer === "role"
-      ? clearShadowedFields.filter(Boolean)
-      : [];
+    const plan = collectWritePlan(snapshot, diff, selectedKeys, optionalSelections);
+    if (!plan.length) return { ok: true, appliedCount: 0, clearedWindowCount: 0, message: "没有选中需要更改的设置。" };
 
-    if (!writePlan.length && !fieldsToClear.length) {
-      return { ok: true, appliedCount: 0, message: `当前配置已与「${preset.title}」一致，无需改动。` };
-    }
-
-    const undoEntries = [];
-    const savedGroups = [];
-    let appliedCount = 0;
-
-    for (const item of writePlan) {
-      if (!item.available || !item.token) continue;
+    return withMutation(snapshot.scopeKey, async () => {
+      const clear = fieldsToClear(snapshot, plan, clearShadowedFields);
+      const prior = loadUndoSnapshot(snapshot.scopeKey);
+      const entries = prior?.batchId === batchId ? [...prior.entries] : [];
+      const savedGroups = [];
+      let appliedCount = 0, clearedWindowCount = 0;
+      const record = entry => {
+        if (!validUndoEntry(entry)) throw new Error("invalid_receipt");
+        entries.push(entry);
+        saveUndoSnapshot(snapshot.scopeKey, {
+          batchId, presetId, presetLabel: preset.title, writeLayer: snapshot.writeLayer, entries: [...entries],
+        });
+      };
+      const summary = () => `已保存 ${appliedCount} 项${clearedWindowCount ? `，已恢复 ${clearedWindowCount} 项会话继承` : ""}。`;
+      let stage = "";
       try {
-        if (snapshot.scopeKey !== activeScope()) throw new Error("scope_changed");
-        let postToken = await writeExperienceGroup(
-          item.group, snapshot.routes, item.token, item.changes,
-          `exp-${preset.id}-${item.group}`, { layer: item.layer },
-        );
-        if (!postToken) {
-          const reread = await readExperienceGroup(item.group, snapshot.routes, { layer: item.layer }).catch(() => null);
-          if (Object.entries(item.changes).every(([key, value]) => reread?.settings?.[key] === value)) {
-            postToken = reread?.token || "";
+        for (const { group, live, changes, rows } of plan) {
+          stage = EXPERIENCE_GROUP_LABELS[group];
+          if (!sameScope(snapshot)) throw new Error("scope_changed");
+          const receipt = await writeExperienceGroup(group, snapshot.routes, live, changes);
+          if (!receipt.token) {
+            // Only accept legacy receipts after re-reading this exact object.
+            if (!sameScope(snapshot)) throw new Error("scope_changed");
+            const view = await readGroup(group, snapshot.routes, live.layer);
+            if (!view.token || !Object.entries(changes).every(([k, v]) => view.settings[k] === v)) {
+              throw new Error("missing_receipt");
+            }
+            receipt.token = view.token;
+          }
+          const touched = rows.flatMap(row => [row.field, ...(row.compounds || [])]);
+          const changed = Array.isArray(receipt.changed) ? touched.filter(key => receipt.changed.includes(key))
+            : touched.filter(key => Object.hasOwn(live.settings, key));
+          if (changed.length) {
+            const entry = undoEntry(group, live, changed, receipt.token);
+            record(entry);
+            if (sameScope(snapshot) && (live.provenance || live.explicitFields)) {
+              const committed = await readGroup(group, snapshot.routes, live.layer);
+              captureAppliedFields(entry, committed);
+              if (entry.applied && loadUndoSnapshot(snapshot.scopeKey)?.batchId === batchId) {
+                saveUndoSnapshot(snapshot.scopeKey, {
+                  batchId, presetId, presetLabel: preset.title, writeLayer: snapshot.writeLayer, entries: [...entries],
+                });
+              }
+            }
+            savedGroups.push(stage);
+            appliedCount += rows.filter(row => changed.includes(row.field)
+              || row.compounds?.some(key => changed.includes(key))).length;
           }
         }
-        const prevClean = buildLosslessPreviousMap(item.group, item.changes, item.liveSettings);
-        if (postToken && Object.keys(prevClean).length) {
-          undoEntries.push({
-            group: item.group,
-            groupLabel: item.groupLabel,
-            layer: item.layer || "",
-            expectedToken: postToken,
-            previous: prevClean,
-          });
+        if (clear.length) {
+          stage = "当前会话覆盖";
+          if (!sameScope(snapshot)) throw new Error("scope_changed");
+          const entry = await resetShadowedWindowFields(snapshot, clear);
+          clearedWindowCount = Object.keys(entry.previous).length;
+          if (clearedWindowCount) record(entry);
         }
-        savedGroups.push(item.groupLabel);
-        appliedCount += item.count;
-      } catch (err) {
-        if (undoEntries.length) {
-          saveUndoSnapshot(snapshot.scopeKey, {
-            presetId: preset.id,
-            presetLabel: preset.title,
-            writeLayer: snapshot.writeLayer,
-            entries: undoEntries,
-          });
+      } catch (error) {
+        const changed = !sameScope(snapshot);
+        const errText = `${error?.code || ""} ${error?.reason || ""} ${error?.message || ""}`.toLowerCase();
+        const stale = /conflict|stale|revision|token|409|version|outdated|mismatch|过期|冲突/.test(errText);
+        return {
+          ok: false, conflict: true, stale, appliedCount, savedGroups, clearedWindowCount,
+          message: summary() + (changed ? "会话已切换，已停止后续操作。"
+            : stale ? `「${stage}」配置版本已过期，请先刷新预览后再确认。`
+            : `「${stage}」未确认保存，请刷新后核对。`),
+        };
+      } finally {
+        if (sameScope(snapshot)) {
+          cachedLive.updatedAt = 0;
+          void refreshLiveStatus({ force: true });
           notifyListeners();
         }
-        const savedText = savedGroups.length ? `已保存「${savedGroups.join("、")}」；` : "";
-        return {
-          ok: false,
-          appliedCount,
-          conflict: true,
-          message: `${savedText}保存「${item.groupLabel}」时遇到版本冲突或暂不可写，点击下方按钮即可重新拉取并重试。`,
-          error: err,
-        };
       }
-    }
-
-    let clearedWindowCount = 0;
-    if (fieldsToClear.length && snapshot.routes.reply) {
-      try {
-        const prevWin = await readExperienceGroup("conversation.presentation", snapshot.routes, { layer: "window" }).catch(() => null);
-        const resetRes = await resetShadowedWindowFields(snapshot.routes, fieldsToClear);
-        clearedWindowCount = resetRes.resetFields.length;
-        if (clearedWindowCount && prevWin?.available) {
-          const restoredWinMap = {};
-          for (const key of resetRes.resetFields) {
-            if (Object.hasOwn(prevWin.settings, key) && prevWin.settings[key] !== undefined) {
-              restoredWinMap[key] = prevWin.settings[key];
-            }
-          }
-          const postWinToken = typeof resetRes?.status?.edit_token === "string"
-            ? resetRes.status.edit_token
-            : (await readExperienceGroup("conversation.presentation", snapshot.routes, { layer: "window" }).catch(() => null))?.token || "";
-          if (postWinToken && Object.keys(restoredWinMap).length) {
-            undoEntries.push({
-              group: "conversation.presentation",
-              groupLabel: "本会话旧覆盖",
-              layer: "window",
-              expectedToken: postWinToken,
-              previous: restoredWinMap,
-            });
-          }
-        }
-      } catch (_) {
-        /* 角色默认已落盘；窗口清理失败时友好提示用户可重试 */
-      }
-    }
-
-    if (!appliedCount && !clearedWindowCount) {
-      return {
-        ok: false,
-        appliedCount: 0,
-        message: "当前角色配置令牌尚未就绪，请先绑定会话窗口或刷新后重试。",
-      };
-    }
-
-    if (undoEntries.length) {
-      saveUndoSnapshot(snapshot.scopeKey, {
-        presetId: preset.id,
-        presetLabel: preset.title,
-        writeLayer: snapshot.writeLayer,
-        entries: undoEntries,
-      });
-    }
-
-    if (snapshot.scopeKey === activeScope()) {
-      cachedLive.updatedAt = 0;
-      void refreshLiveStatus({ force: true });
-    }
-    notifyListeners();
-    const unavailable = writePlan.filter(group => !group.available).map(group => group.groupLabel);
-    const clearSuffix = clearedWindowCount ? `，并清理了 ${clearedWindowCount} 项本窗口旧覆盖` : "";
-    return {
-      ok: true,
-      presetId: preset.id,
-      appliedCount,
-      clearedWindowCount,
-      savedGroups,
-      message: unavailable.length
-        ? `已保存 ${appliedCount} 项配置${clearSuffix}。「${unavailable.join("、")}」在当前会话不可写。`
-        : (appliedCount
-          ? `已切换至「${preset.title}」，更新 ${appliedCount} 项配置${clearSuffix}。`
-          : `已清理 ${clearedWindowCount} 项本窗口旧覆盖，「${preset.title}」现已在本会话生效。`),
-    };
+      return { ok: true, presetId, appliedCount, clearedWindowCount, savedGroups, message: summary() };
+    });
   }
 
   async function undoLastExperiencePreset() {
-    const scopeKey = activeScope();
-    const snap = loadUndoSnapshot(scopeKey);
-    if (!snap?.entries?.length) {
-      return { ok: false, message: "当前没有可撤销的体验预设切换记录。" };
-    }
-    const routes = roleRoutesForExperience();
-    const restoredGroups = [];
-    const skippedGroups = [];
-    const retryableEntries = [];
-
-    for (const entry of snap.entries) {
-      const live = await readExperienceGroup(entry.group, routes, { layer: entry.layer || "" }).catch(() => null);
-      if (scopeKey !== activeScope() || !live?.available || !live.token) {
-        skippedGroups.push(entry.groupLabel);
-        retryableEntries.push(entry);
-        continue;
+    const scopeKey = currentScope();
+    const snapshot = loadUndoSnapshot(scopeKey);
+    if (!snapshot) return { ok: false, message: "当前没有可撤销的记录。" };
+    return withMutation(scopeKey, async () => {
+      const identity = { scopeKey, epoch: scopeEpoch };
+      const routes = roleRoutesForExperience();
+      const restoredGroups = [], skippedGroups = [], retryable = [];
+      // Revert window changes before their role defaults, whose edit would
+      // otherwise invalidate the dependent window token.
+      for (const entry of [...snapshot.entries].reverse()) {
+        const label = EXPERIENCE_GROUP_LABELS[entry.group];
+        const live = sameScope(identity) ? await readGroup(entry.group, routes, entry.layer) : null;
+        if (!sameScope(identity) || !live?.token) {
+          skippedGroups.push(label);
+          retryable.unshift(entry);
+          continue;
+        }
+        const {previous, reset, skipped} = restorableFields(entry, live);
+        if (skipped) skippedGroups.push(`${label}（${skipped} 项之后有修改或缺少版本依据）`);
+        if (!Object.keys(previous).length && !reset.length) continue;
+        try {
+          const receipt = await writeExperienceGroup(entry.group, routes, live, previous, reset);
+          if (!receipt.token) throw new Error("missing_receipt");
+          restoredGroups.push(label);
+        } catch {
+          skippedGroups.push(label);
+          retryable.unshift(entry);
+        }
       }
-      if (entry.expectedToken && live.token !== entry.expectedToken) {
-        skippedGroups.push(`${entry.groupLabel}（期间已被单独修改，已保护跳过）`);
-        continue;
+      if (loadUndoSnapshot(scopeKey)?.batchId === snapshot.batchId) {
+        if (retryable.length) saveUndoSnapshot(scopeKey, { ...snapshot, entries: retryable });
+        else deleteUndoSnapshot(scopeKey);
       }
-      try {
-        await writeExperienceGroup(
-          entry.group, routes, live.token, entry.previous,
-          `exp-undo-${entry.group}`, { layer: entry.layer || "" },
-        );
-        restoredGroups.push(entry.groupLabel);
-      } catch {
-        skippedGroups.push(entry.groupLabel);
-        retryableEntries.push(entry);
+      const result = {
+        ok: Boolean(restoredGroups.length), restoredGroups, skippedGroups,
+        message: `已恢复 ${restoredGroups.length} 组。`
+          + (skippedGroups.length ? `已跳过 ${skippedGroups.join("、")}。` : "")
+          + (retryable.length ? "未确认的项目可稍后重试。" : ""),
+      };
+      if (sameScope(identity)) {
+        cachedLive.updatedAt = 0;
+        notifyListeners();
+        void refreshLiveStatus({ force: true });
+        if (result.ok) refreshSurfacesAfterMutation({ action: "undo", ...result });
       }
-    }
-
-    /* P0-3：撤销失败时绝不静默删快照！仅在全部还原或剩余项均为用户手动覆盖保护时才清理快照。 */
-    if (retryableEntries.length) {
-      saveUndoSnapshot(scopeKey, { ...snap, entries: retryableEntries });
-    } else {
-      deleteUndoSnapshot(scopeKey);
-    }
-
-    cachedLive.updatedAt = 0;
-    notifyListeners();
-    void refreshLiveStatus({ force: true }).catch(() => null);
-    const result = restoredGroups.length && !skippedGroups.length
-      ? { ok: true, restoredGroups, skippedGroups, message: `已撤销「${snap.presetLabel}」切换，恢复了「${restoredGroups.join("、")}」。` }
-      : restoredGroups.length
-        ? { ok: true, restoredGroups, skippedGroups, message: `已恢复「${restoredGroups.join("、")}」；未覆盖：${skippedGroups.join("、")}。` }
-        : { ok: false, restoredGroups, skippedGroups, message: `未能撤销：${skippedGroups.join("、")}（快照已保留，可稍后重试）。` };
-    if (result.ok) refreshSurfacesAfterMutation({ action: "undo", ...result });
-    return result;
+      return result;
+    });
   }
-
   function getLastExperienceUndo() {
     return loadUndoSnapshot(activeScope());
   }
@@ -1415,524 +1821,764 @@ window.CompanionExperiencePresets = (() => {
     return "";
   }
 
-  function renderScopeBarMarkup(routes, writeLayer) {
+  function renderScopeBarMarkup(routes, layer) {
     if (!routes?.concreteWindow) {
-      const text = routes?.isGroup
-        ? "当前为群聊通用默认层；本次仅调整群聊互动节奏，私聊作息与日程不受影响。"
-        : "写入范围：角色通用默认（所有未单独覆盖的会话继承）。";
-      return `<div class="qs-exp-scope-note" role="note">${ICON_INFO}<span>${esc(text)}</span></div>`;
+      return `<p class="qs-exp-scope-note">${ICON_INFO}请先选择具体会话。标有「全局设置」的项目适用于所有角色。</p>`;
     }
-    const winName = routes.windowTitle || "当前会话";
-    const roleText = routes.isGroup
-      ? "写入角色通用默认（所有群聊继承）"
-      : "写入角色通用默认（推荐 · 所有会话继承）";
-    const winText = routes.isGroup
-      ? `仅应用到当前群聊（${winName}）`
-      : `仅应用到当前会话（${winName}）`;
-    const firstOpt = routes.isGroup
-      ? { value: "window", label: winText }
-      : { value: "role", label: roleText };
-    const secondOpt = routes.isGroup
-      ? { value: "role", label: roleText }
-      : { value: "window", label: winText };
-    const groupNote = routes.isGroup
-      ? `<p class="qs-exp-scope-subnote">${ICON_INFO}<span>本次仅调整群聊互动节奏；私聊专属的睡眠作息与每日日程保持不变。</span></p>`
+    const scopeParts = [
+      routes.accountTitle ? ["目标账号", routes.accountTitle] : null,
+      routes.roleTitle ? ["目标角色", routes.roleTitle] : null,
+      routes.windowTitle ? [routes.isGroup ? "当前群聊" : "当前私聊", routes.windowTitle] : null,
+    ].filter(Boolean);
+    const targetSummary = scopeParts.length
+      ? `<div class="qs-exp-target-summary" data-exp-target-summary>${scopeParts.map(([k, v]) =>
+        `<span class="qs-exp-target-chip"><em>${esc(k)}</em><strong>${esc(v)}</strong></span>`).join("")}</div>`
       : "";
+    const options = [
+      ["role", "角色默认", "未覆盖的会话继承"],
+      ["window", routes.isGroup ? "当前群聊" : "当前私聊", routes.windowTitle],
+    ];
     return `<div class="qs-exp-scope-wrap" data-exp-scope-wrap>
-      <div class="qs-exp-scope-bar" role="radiogroup" aria-label="配置写入范围">
-        ${[firstOpt, secondOpt].map(opt => {
-          const active = writeLayer === opt.value;
-          return `<button type="button" class="qs-exp-scope-opt${active ? " is-active" : ""}" role="radio" aria-checked="${active ? "true" : "false"}" data-exp-layer="${opt.value}">${esc(opt.label)}</button>`;
-        }).join("")}
+      ${targetSummary}
+      <div class="qs-exp-scope-bar" role="group" aria-label="应用范围">
+        ${options.map(([value, label, note]) => `<button type="button" class="qs-exp-scope-opt${layer === value ? " is-active" : ""}"
+          aria-pressed="${layer === value}" data-exp-layer="${value}"><strong>${label}</strong><small>${esc(note)}</small></button>`).join("")}
       </div>
-      ${groupNote}
+      <p class="qs-exp-scope-subnote">${routes.isGroup ? "群聊不改私聊作息和日程。" : "睡眠回复只改当前私聊。"}全局项影响所有角色。</p>
     </div>`;
   }
 
-  function renderShadowWarningMarkup(diff, clearShadowChecked) {
-    if (!diff.shadowedFields?.length || diff.writeLayer !== "role") return "";
-    const labels = diff.shadowedFields.map(f => EXPERIENCE_FIELD_LABELS[f] || f);
-    const previewNames = labels.slice(0, 2).join("、");
-    const count = labels.length;
-    return `<div class="qs-exp-shadow-warn" role="alert" data-exp-shadow-warn>
-      <div class="qs-exp-shadow-head">
-        ${ICON_INFO}
-        <span>当前会话对「<strong>${esc(previewNames)}</strong>」${count > 2 ? `等 ${count} 项` : `（共 ${count} 项）`}留有单独的窗口旧设置，会优先盖住角色通用默认，导致刚开启的灵动项在本窗口看不出变化。</span>
-      </div>
-      <div class="qs-exp-shadow-controls">
-        <label class="qs-exp-shadow-check">
-          <input type="checkbox" data-exp-clear-shadow ${clearShadowChecked ? "checked" : ""}>
-          <span>顺便清理这 ${count} 项本窗口旧覆盖，让灵动升级立刻生效</span>
+  function linkTo(path, text) {
+    return `<button type="button" class="qs-exp-link" data-exp-path="${esc(path)}">${esc(text)}</button>`;
+  }
+
+  function renderExperienceRow(row, selected, options, shadowKeys) {
+    const { itemKey, group, field, currentValue, label } = row;
+    const target = proposedValue(row, options);
+    const active = selected.has(itemKey);
+    const matched = row.available && currentValue === target;
+    const editable = row.available && !matched;
+    const inherited = row.inherited ? `<span class="qs-exp-source">继承</span>` : "";
+    const badges = [!row.available ? "暂不可用" : matched ? "已符合" : "",
+      row.preservedHigher ? "已达更高档 · 自动保留" : row.preservedChoice ? "保留手动选择" : ""].filter(Boolean);
+    const shadow = row.shadowedFields.length ? `<div class="qs-exp-row-note" data-exp-shadow-warn>
+      ${group === REPLY && editable
+        ? `<label class="qs-exp-shadow-check">
+            <input type="checkbox" data-exp-clear-shadow="${esc(itemKey)}" ${active && shadowKeys.has(itemKey) ? "checked" : ""} ${active ? "" : "disabled"}>
+            <span>让本窗口的这 ${row.shadowedFields.length} 项覆盖改为继承角色默认</span>
+          </label>`
+        : "本窗口有单独设置，优先于角色默认。切到当前会话可查看。"}
+      </div>` : "";
+    const depends = row.dependencies?.map(dep =>
+      `<span data-exp-dependency="${esc(dep.itemKey)}" ${selected.has(dep.itemKey) ? "hidden" : ""}>生效需要 ${linkTo(dep.path, dep.label)}</span>`).join("") || "";
+    const effects = row.effects && Object.entries(row.effects);
+    const compound = effects?.length ? `<details class="qs-exp-effects"><summary>查看这档涉及的 ${effects.length} 项参数</summary>
+      <dl>${effects.map(([key, value]) => `<div><dt>${linkTo(fieldPath(group, key), DEBOUNCE_LABELS[key] || key)}</dt>
+        <dd>${esc(formatExperienceValue(key, value))}</dd></div>`).join("")}</dl></details>` : "";
+    const choices = row.choices && row.available
+      ? `<div class="qs-exp-talk-pills" role="group" aria-label="${esc(label)}可选档位">${row.choices.map(choice =>
+        `<button type="button" data-exp-addon-choice="${esc(row.id)}" data-exp-choice-value="${esc(String(choice.value))}"
+          class="qs-exp-talk-pill${choice.value === target ? " is-picked" : ""}" aria-pressed="${choice.value === target}">${esc(choice.label)}</button>`
+      ).join("")}</div>` : "";
+    return `<li class="qs-exp-check-row${active ? "" : " is-skipped"}${editable ? "" : " is-fixed"}" data-exp-row="${esc(itemKey)}">
+      <div class="qs-exp-row-top">
+        <label class="qs-exp-row-check-label">
+          ${editable ? `<input type="checkbox" class="qs-exp-checkbox" data-exp-item-check="${esc(itemKey)}" ${active ? "checked" : ""}>` : ""}
+          <span class="qs-exp-diff-label">${esc(label)}</span>
         </label>
-        <button type="button" class="button small qs-exp-shadow-btn" data-exp-reset-shadow-now>一键清理本窗口旧覆盖</button>
+        ${editable ? `<button type="button" class="qs-exp-link qs-exp-only" data-exp-only="${esc(itemKey)}" aria-label="只用这项，${esc(label)}">只用这项</button>` : ""}
       </div>
-    </div>`;
+      <div class="qs-exp-row-info">
+        ${inherited}${badges.map(badge => `<span class="qs-exp-source">${esc(badge)}</span>`).join("")}
+        <span class="qs-exp-diff-val">${matched ? "" : `<em>${esc(row.before)}</em><span class="qs-exp-diff-arrow" aria-hidden="true">→</span>`}
+          <strong>${esc(formatExperienceValue(field, target))}</strong></span>
+        ${linkTo(row.path, "定位设置")}
+      </div>
+      ${choices}
+      ${row.quietHint || row.note ? `<small class="qs-exp-row-note">${esc(row.quietHint || row.note)}</small>` : ""}
+      ${depends ? `<div class="qs-exp-row-note qs-exp-dependencies">${depends}</div>` : ""}
+      ${compound}${shadow}
+    </li>`;
   }
 
   function experienceDiffDialogMarkup(preset, diff, state = {}) {
-    const isFeatured = preset.id === "natural_upgraded";
-    const routes = state.routes || {};
-    const writeLayer = state.writeLayer || diff.writeLayer || "role";
-    const selectedKeys = state.selectedKeys && typeof state.selectedKeys.has === "function"
-      ? state.selectedKeys
-      : new Set(diff.groups.flatMap(g => g.rows.map(r => r.itemKey)));
-    const optionalSelections = state.optionalSelections || {};
-    const clearShadowChecked = state.clearShadowChecked !== false && Boolean(diff.shadowedFields?.length);
-
-    let selectedCoreCount = 0;
-    let selectedHigherCount = 0;
-    for (const grp of diff.groups) {
-      for (const r of grp.rows) if (selectedKeys.has(r.itemKey)) selectedCoreCount += 1;
-      for (const r of (grp.preservedRows || [])) if (selectedKeys.has(r.itemKey)) selectedHigherCount += 1;
-    }
-    let selectedOptionalCount = 0;
-    for (const addon of (diff.optionalAddons || [])) {
-      if (addon.available && !addon.alreadyOn && optionalSelections[addon.id]?.enabled) {
-        selectedOptionalCount += 1;
+    const featured = preset.id === "natural_upgraded";
+    const options = state.optionalSelections || {};
+    const checked = selectedRows(diff, state.selectedKeys, options);
+    const selected = new Set(checked.map(row => row.itemKey));
+    const shadowKeys = state.shadowKeys || new Set();
+    const groups = (items, category) => {
+      const grouped = new Map();
+      for (const row of items) {
+        if (!grouped.has(row.group)) grouped.set(row.group, []);
+        grouped.get(row.group).push(row);
       }
-    }
-    const totalSelected = selectedCoreCount + selectedHigherCount + selectedOptionalCount;
-    const keptHigherCount = Math.max(0, diff.preservedCount - selectedHigherCount);
-    const hasPendingOrPreserved = diff.totalChanges > 0 || diff.preservedCount > 0;
-    const canApply = (totalSelected > 0 && (
-      diff.groups.some(g => g.available && [...g.rows, ...(g.preservedRows || [])].some(r => selectedKeys.has(r.itemKey)))
-      || selectedOptionalCount > 0
-    )) || (clearShadowChecked && diff.shadowedFields?.length > 0);
-
-    const groupsMarkup = diff.groups.some(g => g.rows.length > 0)
-      ? diff.groups.filter(g => g.rows.length > 0).map(group => {
-          const checkedInGroup = group.rows.filter(r => selectedKeys.has(r.itemKey)).length;
-          const allChecked = checkedInGroup === group.rows.length;
-          return `<section class="qs-exp-diff-group" data-exp-group-section="${esc(group.group)}">
-            <h4>
-              <span class="qs-exp-group-title-wrap">
-                <span>${esc(group.groupLabel)}</span>
-                ${group.layerBadge ? `<span class="qs-exp-layer-badge">${esc(group.layerBadge)}</span>` : ""}
-              </span>
-              <span class="qs-exp-group-tags">
-                <span class="qs-exp-group-count" data-exp-group-count="${esc(group.group)}">${checkedInGroup}/${group.rows.length} 项</span>
-                ${group.available
-                  ? `<button type="button" class="qs-exp-group-toggle" data-exp-toggle-group="${esc(group.group)}">${allChecked ? "取消本组" : "全选本组"}</button>`
-                  : '<span class="qs-exp-tag-muted">当前只读</span>'}
-              </span>
-            </h4>
-            <ul class="qs-exp-diff-list">${group.rows.map(row => {
-              const checked = selectedKeys.has(row.itemKey);
-              return `<li class="qs-exp-check-row${checked ? "" : " is-skipped"}" data-exp-row="${esc(row.itemKey)}">
-                <label class="qs-exp-row-check-label">
-                  <input type="checkbox" class="qs-exp-checkbox" data-exp-item-check="${esc(row.itemKey)}" ${checked ? "checked" : ""} ${group.available ? "" : "disabled"}>
-                  <span class="qs-exp-diff-label">${esc(row.label)}</span>
-                </label>
-                <span class="qs-exp-diff-val"><em>${esc(row.before)}</em><span class="qs-exp-diff-arrow" aria-hidden="true">→</span><strong>${esc(row.after)}</strong></span>
-              </li>`;
-            }).join("")}</ul>
-          </section>`;
-        }).join("")
-      : `<div class="qs-exp-empty" role="status">
-          <span class="qs-exp-empty-icon" aria-hidden="true">${ICON_CHECK}</span>
-          <div class="qs-exp-empty-copy">
-            <strong>${diff.preservedCount > 0
-              ? `「${esc(preset.title)}」核心项已全部到位（含 ${diff.preservedCount} 项更高档保留）`
-              : `当前各项核心设置已与「${esc(preset.title)}」完全一致`}</strong>
-            <span>${diff.preservedCount > 0
-              ? "无需降级已有更丰富配置；你仍可在下方勾选可选进阶体验，或随时切换另一模式对比。"
-              : "无需重复写入；如需体验可选进阶能力，可在下方按需勾选，或点选另一模式对比。"}</span>
-          </div>
-        </div>`;
-
-    const preservedMarkup = diff.preservedRows?.length
-      ? `<section class="qs-exp-preserved-section" aria-label="已达更高档自动保留项">
-          <div class="qs-exp-preserved-head">
-            <span class="qs-exp-preserved-title">${ICON_SHIELD}<span>已达更高档 · 自动为你保留（绝不反向降级）</span></span>
-            <span class="qs-exp-preserved-pill">保留 ${keptHigherCount} 项</span>
-          </div>
-          <ul class="qs-exp-diff-list">${diff.preservedRows.map(row => {
-            const checked = selectedKeys.has(row.itemKey);
-            return `<li class="qs-exp-check-row is-preserved${checked ? " is-override-checked" : ""}" data-exp-row="${esc(row.itemKey)}">
-              <div class="qs-exp-preserved-main">
-                <label class="qs-exp-row-check-label">
-                  <input type="checkbox" class="qs-exp-checkbox" data-exp-item-check="${esc(row.itemKey)}" ${checked ? "checked" : ""}>
-                  <span class="qs-exp-diff-label">${esc(row.label)}</span>
-                  <span class="qs-exp-preserved-badge">已达更高档 · 自动保留</span>
-                </label>
-                <p class="qs-exp-preserved-note">当前已是更丰富的「<strong>${esc(row.before)}</strong>」，默认为你保留；仅在手动勾选时才改回「${esc(row.after)}」。</p>
+      return Array.from(grouped, ([name, rows]) => {
+        const key = `${category}:${name}`;
+        const changeable = rows.filter(row => row.available && row.currentValue !== proposedValue(row, options));
+        const count = changeable.filter(row => selected.has(row.itemKey)).length;
+        return `<section class="qs-exp-diff-group" data-exp-group-section="${esc(key)}">
+          <h4>
+            <span class="qs-exp-group-title-wrap">${esc(rows[0].groupLabel)}
+              <span class="qs-exp-layer-badge">${esc(rows[0].layerBadge)}</span></span>
+            ${changeable.length ? `<span class="qs-exp-group-tags">
+              <span class="qs-exp-group-count" data-exp-group-count>${count}/${changeable.length} 项</span>
+              <button type="button" class="qs-exp-group-toggle" data-exp-toggle-group="${esc(key)}">${count === changeable.length ? "取消本组" : "全选本组"}</button>
+            </span>` : ""}
+          </h4>
+          <ul class="qs-exp-diff-list">${rows.map(row => renderExperienceRow(row, selected, options, shadowKeys)).join("")}</ul>
+        </section>`;
+      }).join("");
+    };
+    const fold = (id, title, rows) => !rows.length ? "" : `<details class="qs-exp-fold" data-exp-fold="${id}">
+      <summary>${esc(title)}<span>${rows.length} 项</span></summary>${groups(rows, id)}</details>`;
+    const editable = diff.allRows.filter(row => row.available && (row.currentValue !== proposedValue(row, options) || row.choices));
+    const core = editable.filter(row => row.defaultChecked);
+    const matched = diff.matchedRows.filter(row => !row.choices);
+    const optional = editable.filter(row => row.optional);
+    const advanced = diff.preservedRows;
+    const links = featured ? `<details class="qs-exp-fold" data-exp-fold="related">
+      <summary>关联能力与前提<span>单独配置</span></summary>
+      <p>以下能力按当前权限、服务状态和每轮上下文运行。应用预设不会修改授权、模型或账号。后台智能纠错与省流缓存保护已默认内置自动生效。</p>
+      <ul class="qs-exp-related">${RELATED_SETTINGS.map(([path, label, note]) =>
+        `<li data-exp-related>${linkTo(path, label)}<span>${esc(note)}</span></li>`).join("")}</ul>
+      <button type="button" class="button small" data-exp-nav="#manage/decision">前往 Laya 控制中心</button>
+    </details>` : "";
+    const ecosystem = featured ? `<details class="qs-exp-fold qs-exp-eco-fold" data-exp-fold="ecosystem">
+      <summary>跨端生态协同指引<span>只读 · 4 端直达</span></summary>
+      <p class="qs-exp-eco-intro">为保持各插件配置边界清晰，小屋绝不跨库修改其他插件或主控制台文件；点击条目即可通过安全深链定位或复制搜索关键词。</p>
+      <div class="qs-exp-eco-grid">${ECOSYSTEM_UPGRADE_LINKS.map(card => `
+        <article class="qs-exp-eco-card" data-exp-eco-card="${esc(card.id)}">
+          <header class="qs-exp-eco-head">
+            <span class="qs-exp-eco-badge">${esc(card.badge)}</span>
+            <span class="qs-exp-eco-readonly">只读指引</span>
+          </header>
+          <h4 class="qs-exp-eco-title">${esc(card.title)}</h4>
+          <p class="qs-exp-eco-sub">${esc(card.subtitle)}</p>
+          <ul class="qs-exp-eco-list">${card.items.map(item => {
+            const copyValue = item.copyText || item.path;
+            const isKeywordCopy = card.actionType === "copy_path" && Boolean(item.copyText && item.copyText !== item.path);
+            const btnLabel = card.actionType === "plugin_config" ? "直达配置 ↗" : (isKeywordCopy ? "复制关键词" : "复制路径");
+            const keywords = Array.isArray(item.keywords) ? item.keywords.join(" ") : "";
+            return `
+            <li class="qs-exp-eco-item" data-exp-eco-item="${esc(item.path)}"${keywords ? ` data-exp-eco-keywords="${esc(keywords)}"` : ""}>
+              <div class="qs-exp-eco-item-copy">
+                <strong>${esc(item.label)}</strong>
+                <span class="qs-exp-eco-rec">${esc(item.recommended)}</span>
+                <small>${esc(item.hint)}</small>
               </div>
+              <button type="button" class="qs-exp-eco-jump"
+                data-exp-eco-action="${esc(card.actionType)}"
+                data-exp-eco-plugin="${esc(card.plugin || "")}"
+                data-exp-eco-path="${esc(item.path)}"
+                data-exp-eco-copy="${esc(copyValue)}"
+                data-exp-eco-copy-kind="${isKeywordCopy ? "keyword" : "path"}"
+                data-exp-eco-label="${esc(item.label)}"
+                data-exp-eco-hint="${esc(item.hint)}">${btnLabel}</button>
             </li>`;
           }).join("")}</ul>
-        </section>`
-      : "";
-
-    const optionalMarkup = isFeatured && (diff.optionalAddons?.length || diff.voiceEnabled)
-      ? `<details class="qs-exp-optional" ${selectedOptionalCount > 0 ? "open" : ""}>
-          <summary class="qs-exp-optional-summary">
-            <span class="qs-exp-optional-title-group">
-              <strong>可选进阶体验</strong>
-              <small>群聊自然看群、聊完顺手配表情与长对话省流优化，按你的使用场景自由选配</small>
-            </span>
-            <span class="qs-exp-optional-count">${selectedOptionalCount > 0 ? `已选 ${selectedOptionalCount} 项` : "按需勾选"}</span>
-          </summary>
-          <div class="qs-exp-optional-body">
-            ${(diff.optionalAddons || []).map(addon => {
-              const sel = optionalSelections[addon.id] || {};
-              const checked = Boolean(sel.enabled);
-              const choiceVal = Number(sel.value ?? addon.selectedChoice ?? addon.defaultChoice ?? 0.35);
-              if (addon.quietHint) {
-                return `<div class="qs-exp-addon-card is-quiet">
-                  <div class="qs-exp-addon-copy">
-                    <strong>${esc(addon.title)}</strong>
-                    <p>${esc(addon.description)}</p>
-                    <small class="qs-exp-addon-hint">${esc(addon.quietHint)}</small>
-                  </div>
-                </div>`;
-              }
-              const choicesHtml = addon.choices && !addon.alreadyOn
-                ? `<div class="qs-exp-talk-pills" role="group" aria-label="群聊活跃度档位">${addon.choices.map(c => {
-                    const isPicked = Math.abs(choiceVal - c.value) < 0.005;
-                    return `<button type="button" class="qs-exp-talk-pill${isPicked ? " is-picked" : ""}" data-exp-addon-choice="${esc(addon.id)}" data-exp-choice-value="${c.value}">${esc(c.label)}</button>`;
-                  }).join("")}</div>`
-                : "";
-              return `<div class="qs-exp-addon-card${addon.alreadyOn ? " is-enabled" : (checked ? " is-selected" : "")}" data-exp-addon-card="${esc(addon.id)}">
-                <label class="qs-exp-addon-check-row">
-                  <input type="checkbox" class="qs-exp-checkbox" data-exp-addon-check="${esc(addon.id)}" ${addon.alreadyOn || checked ? "checked" : ""} ${addon.alreadyOn || !addon.available ? "disabled" : ""}>
-                  <span class="qs-exp-addon-copy">
-                    <span class="qs-exp-addon-title-line">
-                      <strong>${esc(addon.title)}</strong>
-                      <span class="qs-exp-addon-state${addon.alreadyOn ? " is-on" : ""}">${esc(addon.alreadyOn ? `已开启 · ${addon.currentLabel}` : (addon.currentLabel || "未开启"))}</span>
-                    </span>
-                    <p>${esc(addon.description)}</p>
-                  </span>
-                </label>
-                ${choicesHtml}
-              </div>`;
-            }).join("")}
-            ${diff.voiceEnabled ? `<div class="qs-exp-addon-card is-link-only">
-              <div class="qs-exp-addon-copy">
-                <span class="qs-exp-addon-title-line">
-                  <strong>ASMR 贴耳轻语语境适配</strong>
-                  <span class="qs-exp-addon-state${diff.voiceAsmrEnabled ? " is-on" : ""}">${diff.voiceAsmrEnabled ? "已开启" : "按需在语音页调整"}</span>
-                </span>
-                <p>语音回复已开启；不越权改动音色参数，如需开启贴耳轻哄适配请前往语音设置页。</p>
-              </div>
-              <button type="button" class="button small qs-exp-link-btn" data-exp-nav="#manage/expression/voice">前往「表达 → 语音」→</button>
-            </div>` : ""}
-          </div>
-        </details>`
-      : "";
-
-    const layer3Markup = isFeatured
-      ? `<section class="qs-exp-auto-strip" aria-label="已自动生效能力">
-          <div class="qs-exp-auto-head">
-            <span class="qs-exp-auto-title">已自动生效能力</span>
-            <div class="qs-exp-auto-chips">${AUTO_ACTIVE_CAPABILITIES.map(cap => `<span class="qs-exp-auto-chip">✓ ${esc(cap)}</span>`).join("")}</div>
-          </div>
-          <p class="qs-exp-boundary-note">
-            <span>互动质感由「灵动升级」打理 · 主动找你频率见「灵魂预设」 · 小模型判断见</span>
-            <button type="button" class="qs-exp-inline-link" data-exp-nav="#manage/decision">Laya 控制中心 →</button>
-          </p>
-        </section>`
-      : "";
-
-    const metaStrip = (hasPendingOrPreserved || selectedOptionalCount > 0)
-      ? `<div class="qs-exp-diff-meta" data-exp-diff-meta>
-          <span>已选 <strong>${totalSelected}</strong> 项变更${keptHigherCount > 0 ? ` · 自动保留 <strong>${keptHigherCount}</strong> 项更高档` : ""}</span>
-          <span>带版本锁安全写入 · 刷新后仍可一键撤销</span>
-        </div>`
-      : "";
-
-    const sleepNote = diff.includesTrueSleep && diff.groups.some(g => g.group === "life" && g.rows.some(r => r.field === "rest_sleep_action" && selectedKeys.has(r.itemKey)))
-      ? `<p class="qs-exp-sleep-note" role="note">${ICON_MOON}<span>提示：开启「真睡到醒再补看」后，她夜里真正入睡时不会每 15 分钟硬醒回复，而是自然醒来后再温柔补看；随时可取消勾选或事后单独改回。</span></p>`
-      : "";
-
-    const extraHints = Array.isArray(diff.hints) && diff.hints.length
-      ? `<div class="exp-dialog-hints" role="region" aria-label="生效前提提醒">
-          <p class="exp-dialog-hints-title">生效前提提醒</p>
-          ${diff.hints.map(note => `<p class="exp-dialog-hint" role="note">${ICON_INFO}<span>${esc(note)}</span></p>`).join("")}
-        </div>`
-      : "";
-
-    const headingText = preset.modalTitle || (hasPendingOrPreserved ? `切换到「${preset.title}」` : `「${preset.title}」已生效`);
-    const primaryLabel = totalSelected > 0
-      ? (keptHigherCount > 0
-        ? `确认应用（已选 ${totalSelected} 项 · 保留 ${keptHigherCount} 项）`
-        : `确认应用（共 ${totalSelected} 项变更）`)
-      : (clearShadowChecked && diff.shadowedFields?.length
-        ? `仅清理 ${diff.shadowedFields.length} 项窗口旧覆盖`
-        : (hasPendingOrPreserved ? "未勾选变更项" : "✓ 已是当前配置"));
-
+          <p class="qs-exp-eco-note">${esc(card.note)}</p>
+        </article>`).join("")}</div>
+    </details>` : "";
     return `<form class="qs-exp-dialog-form" method="dialog">
       <header class="qs-exp-dialog-head">
         <span class="qs-exp-dialog-mark" aria-hidden="true">${preset.icon}</span>
         <div class="qs-exp-dialog-head-copy">
           <div class="qs-exp-dialog-kicker-row">
-            <span class="qs-kicker">体验模式对比确认</span>
-            <span class="qs-exp-dialog-badge${isFeatured ? " is-featured" : ""}">${esc(preset.badge)}</span>
+            <span class="qs-kicker">体验模式</span>
+            <span class="qs-exp-dialog-badge${featured ? " is-featured" : ""}">${esc(preset.badge)}</span>
           </div>
-          <h3 id="qsExpDialogTitle">${esc(headingText)}</h3>
+          <h3 id="qsExpDialogTitle">${esc(preset.modalTitle)}</h3>
         </div>
-        <button type="button" class="qs-exp-dialog-close" data-exp-close aria-label="关闭弹窗" title="关闭（Esc）">${ICON_CLOSE}</button>
+        <button type="button" class="qs-exp-dialog-close" data-exp-close aria-label="关闭弹窗">${ICON_CLOSE}</button>
       </header>
       <div class="qs-exp-dialog-body">
         <p class="qs-exp-dialog-lead">${esc(preset.summary)}</p>
-        ${renderScopeBarMarkup(routes, writeLayer)}
-        ${renderShadowWarningMarkup(diff, clearShadowChecked)}
-        ${metaStrip}
-        ${sleepNote}
-        <div class="qs-exp-layer-block">
-          ${isFeatured ? '<div class="qs-exp-layer-head"><strong>核心活人感</strong><small>稳妥无额外负担的日常陪伴升级，默认勾选尚未开启的项目</small></div>' : ""}
-          ${groupsMarkup}
-          ${preservedMarkup}
+        ${renderScopeBarMarkup(state.routes, state.writeLayer || diff.writeLayer)}
+        <div class="qs-exp-picker">
+          <input type="search" data-exp-filter autocomplete="off" placeholder="查找本方案内的设置" aria-label="查找本方案内的设置">
+          <div class="qs-exp-pick-buttons" role="group" aria-label="批量选择">
+            <button type="button" class="qs-exp-link" data-exp-select="recommended">推荐项</button>
+            <button type="button" class="qs-exp-link" data-exp-select="all">全选</button>
+            <button type="button" class="qs-exp-link" data-exp-select="none">取消全选</button>
+          </div>
         </div>
-        ${optionalMarkup}
-        ${extraHints}
-        ${layer3Markup}
-        <p class="qs-exp-dialog-status" data-exp-status role="status" hidden></p>
+        <div class="qs-exp-diff-meta" aria-live="polite"><strong data-exp-count>已选 ${selected.size} 项</strong>
+          <span data-exp-stats></span></div>
+        <div data-exp-no-match role="status" hidden>没有符合条件的设置。</div>
+        <div class="qs-exp-layer-block" data-exp-core>
+          ${featured ? '<span class="qs-exp-core-title">推荐升级项</span>' : ""}
+          ${core.length ? groups(core, "core") : '<div class="qs-exp-empty"><strong>暂无需要更新的推荐项</strong></div>'}
+        </div>
+        ${fold("extra", "可选进阶体验", optional)}
+        ${fold("preserve", "保留现有选择", advanced)}
+        ${fold("matched", "已符合推荐值", matched)}
+        ${fold("blocked", "需要切换或配置", diff.blockedRows)}
+        ${links}
+        ${ecosystem}
+        ${diff.includesTrueSleep ? `<div class="qs-exp-sleep-note" data-exp-sleep>${ICON_MOON}<span>选择「真睡到醒再补看」后，角色会在醒来时再处理睡眠期间的私聊。</span></div>` : ""}
+        ${diff.hints.length ? `<details class="qs-exp-fold" data-exp-fold="hints"><summary>生效条件<span>${diff.hints.length} 条</span></summary>
+          ${diff.hints.map(hint => `<p class="exp-dialog-hint">${esc(hint)}</p>`).join("")}</details>` : ""}
       </div>
       <footer class="qs-exp-dialog-actions">
-        <span class="qs-exp-dialog-foot-hint">${canApply ? "带版本锁安全写入 · 支持跨刷新一键撤销" : "无需写入 · 可随时切换对比另一体验模式"}</span>
+        <div class="qs-exp-feedback">
+          <p class="qs-exp-dialog-status" data-exp-status role="status" hidden></p>
+          <span class="qs-exp-dialog-foot-hint" data-exp-foot-hint>只写入已选项</span>
+        </div>
         <div class="qs-exp-dialog-btns">
-          <button type="button" class="button" data-exp-close>${canApply ? "取消" : "关闭"}</button>
-          <button type="button" class="button primary" data-exp-confirm ${canApply ? "" : "disabled"}>${esc(primaryLabel)}</button>
+          <button type="button" class="button" data-exp-close>取消</button>
+          <button type="button" class="button primary" data-exp-confirm ${selected.size ? "" : "disabled"}>${selected.size
+            ? `确认应用（${selected.size} 项）` : core.length ? "未选择变更项" : "已是当前配置"}</button>
         </div>
       </footer>
     </form>`;
   }
 
-  async function openExperiencePresetDialog(presetId, { onApplied = null } = {}) {
+  async function copyExperiencePath(text, container = null) {
+    const value = String(text ?? "");
+    if (!value) return false;
+    // 1. Prefer temporary <textarea> + document.execCommand("copy") inside the active
+    //    container (e.g. modal <dialog> top layer), which avoids Chromium's iframe
+    //    Permissions Policy console error when allow="clipboard-write" is not set.
+    const doc = typeof document !== "undefined" ? document : null;
+    const host = (container && typeof container.appendChild === "function")
+      ? container
+      : doc?.body;
+    if (host && typeof doc?.createElement === "function" && typeof doc?.execCommand === "function") {
+      const prevFocus = doc.activeElement;
+      let area = null;
+      try {
+        area = doc.createElement("textarea");
+        area.value = value;
+        area.setAttribute?.("readonly", "");
+        area.setAttribute?.("aria-hidden", "true");
+        area.tabIndex = -1;
+        if (area.style) {
+          area.style.cssText = "position:fixed;left:-9999px;top:0;opacity:0;pointer-events:none";
+        }
+        host.appendChild(area);
+        area.focus?.({ preventScroll: true });
+        area.select?.();
+        area.setSelectionRange?.(0, value.length);
+        if (doc.execCommand("copy")) return true;
+      } catch {
+        /* fall through to guarded Clipboard API check */
+      } finally {
+        try {
+          if (typeof area?.remove === "function") area.remove();
+          else if (area && typeof host.removeChild === "function") host.removeChild(area);
+        } catch {}
+        try {
+          if (prevFocus && prevFocus !== area && typeof prevFocus.focus === "function") {
+            prevFocus.focus({ preventScroll: true });
+          }
+        } catch {}
+      }
+    }
+    // 2. Fallback to Async Clipboard API only when not blocked by iframe Permissions Policy.
+    if (typeof navigator === "undefined" || typeof navigator?.clipboard?.writeText !== "function") {
+      return false;
+    }
+    const policy = doc?.permissionsPolicy || doc?.featurePolicy;
+    if (typeof policy?.allowsFeature === "function") {
+      try {
+        if (!policy.allowsFeature("clipboard-write")) return false;
+      } catch {
+        return false;
+      }
+    }
+    let inIframe = false;
+    try {
+      inIframe = typeof window !== "undefined" && window.self !== window.top;
+    } catch {
+      inIframe = true;
+    }
+    if (inIframe) {
+      let allowed = false;
+      try {
+        const allowAttr = window.frameElement?.getAttribute?.("allow");
+        if (typeof allowAttr === "string" && /\bclipboard-write\b/i.test(allowAttr)) {
+          allowed = true;
+        }
+      } catch {
+        /* cross-origin frameElement throws; stay conservative */
+      }
+      if (!allowed && typeof navigator?.permissions?.query === "function") {
+        try {
+          const perm = await navigator.permissions.query({ name: "clipboard-write" });
+          allowed = perm?.state === "granted";
+        } catch {
+          allowed = false;
+        }
+      }
+      if (!allowed) return false;
+    } else if (typeof navigator?.permissions?.query === "function") {
+      try {
+        const perm = await navigator.permissions.query({ name: "clipboard-write" });
+        if (perm?.state === "denied") return false;
+      } catch {
+        /* some browsers reject "clipboard-write" permission queries */
+      }
+    }
+    try {
+      await navigator.clipboard.writeText(value);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  if (typeof window !== "undefined") {
+    window.CompanionClipboard = { copyText: copyExperiencePath };
+  }
+
+  function matchExperienceRow(row, rawField) {
+    const cleanField = String(rawField || "").trim().replace(/^astrbot_plugin_private_companion\./, "");
+    if (!cleanField || !row) return false;
+    return row.path === cleanField || row.canonicalPath === cleanField
+      || (Array.isArray(row.pathAliases) && row.pathAliases.includes(cleanField));
+  }
+
+  async function openExperiencePresetDialog(presetId, { onApplied = null, field = "" } = {}) {
     const preset = EXPERIENCE_PRESETS.find(item => item.id === presetId);
     if (!preset) return { ok: false, message: "未找到对应的体验预设。" };
-    let liveState = await readExperienceLiveState();
-    if (liveState.scopeKey !== activeScope()) return { ok: false, message: "会话已切换，请重新预览。" };
-    let diff = computeExperienceDiff(preset, liveState);
-
-    const probe = document.createElement?.("dialog");
-    if (typeof probe?.showModal !== "function" || !document.body) {
+    const dialog = document.createElement?.("dialog");
+    if (typeof dialog?.showModal !== "function" || !document.body) {
       return { ok: false, message: "暂时无法打开确认窗口，请刷新后重试。" };
     }
-
-    const defaultSelectionFor = currentDiff => new Set(
-      currentDiff.groups.flatMap(g => g.rows.map(r => r.itemKey)),
-    );
-
-    let writeLayer = liveState.writeLayer;
-    let selectedKeys = defaultSelectionFor(diff);
-    const optionalSelections = {};
-    let clearShadowChecked = diff.shadowedFields.length > 0;
-    let needsRefreshRetry = false;
-
+    const opener = document.activeElement;
+    let live = await readExperienceLiveState();
+    if (!sameScope(live)) return { ok: false, message: "会话已切换，请重新预览。" };
+    let diff = computeExperienceDiff(preset, live);
+    const defaults = () => new Set(diff.allRows.filter(row => row.defaultChecked).map(row => row.itemKey));
+    const batchId = opKey("exp-batch");
+    let selected = defaults(), choices = {}, shadowKeys = new Set();
+    let retry = false, busy = false;
+    if (field) selected = new Set(diff.allRows.filter(row => matchExperienceRow(row, field) && row.available).map(row => row.itemKey));
     return new Promise(resolve => {
-      const dialog = probe;
+      const one = selector => dialog.querySelector?.(selector);
+      const all = selector => Array.from(dialog.querySelectorAll?.(selector) || []);
+      const activeRows = () => selectedRows(diff, selected, choices);
+      const copyTimers = new Set();
+      let filteredKeys = null;
+      const visible = row => !filteredKeys || filteredKeys.has(row.itemKey);
+      const updateCounts = checked => {
+        const subset = diff.allRows.filter(visible);
+        const related = filteredKeys ? all("[data-exp-related]:not([hidden])").length : 0;
+        const eco = filteredKeys ? all("[data-exp-eco-item]:not([hidden])").length : 0;
+        const outside = filteredKeys ? [...checked].filter(key => !filteredKeys.has(key)).length : 0;
+        const sleep = one("[data-exp-sleep]");
+        const sleepKey = "life:rest_sleep_action";
+        if (sleep) sleep.hidden = !checked.has(sleepKey) || Boolean(filteredKeys && !filteredKeys.has(sleepKey));
+        const count = one("[data-exp-count]");
+        if (count) count.textContent = `已选 ${checked.size} 项` + (outside ? `（含筛选外 ${outside} 项）` : "");
+        const stats = one("[data-exp-stats]");
+        if (stats) {
+          const matching = subset.filter(row => row.available && row.currentValue === proposedValue(row, choices)).length;
+          const blocked = subset.filter(row => !row.available).length;
+          const pending = subset.length - matching - blocked;
+          stats.textContent = [filteredKeys ? `找到 ${subset.length + related + eco} 项` : `共 ${subset.length} 项`,
+            subset.length ? `${pending} 可改` : "", subset.length ? `${matching} 已符合` : "",
+            blocked ? `${blocked} 暂不可用` : "", related ? `${related} 单独配置` : "",
+            eco ? `${eco} 跨端指引` : ""].filter(Boolean).join(" · ");
+        }
+        const button = one("[data-exp-confirm]");
+        if (button && !busy) {
+          const hiddenSelection = outside > 0 && outside === checked.size;
+          button.disabled = !checked.size || hiddenSelection;
+          button.textContent = hiddenSelection ? "已选项均在筛选外" : retry ? "重新拉取并重试"
+            : checked.size ? `确认应用（${checked.size} 项）` : "未选择变更项";
+        }
+        const selectAll = one('[data-exp-select="all"]');
+        if (selectAll) {
+          selectAll.textContent = filteredKeys ? "只选结果" : "全选";
+          selectAll.disabled = !subset.some(row => row.available && row.currentValue !== proposedValue(row, choices));
+        }
+        const hint = one("[data-exp-foot-hint]");
+        const global = activeRows().filter(row => row.group.startsWith("host.") || row.group === SEMANTIC || row.group === LAYA_CFG).length;
+        if (hint) {
+          hint.textContent = outside ? `另有 ${outside} 项在筛选外` : global ? `含 ${global} 项全局设置` : "只写入已选项";
+          hint.classList.toggle("is-important", !!(outside || global));
+        }
+      };
+      const setStatus = (text, error = false) => {
+        const status = one("[data-exp-status]");
+        if (!status) return;
+        status.hidden = !text;
+        status.classList?.toggle?.("is-error", error);
+        status.textContent = text;
+      };
+      const finish = result => {
+        for (const id of copyTimers) clearTimeout(id);
+        copyTimers.clear();
+        if (dialog.open) dialog.close();
+        dialog.remove();
+        if (opener?.isConnected) opener.focus({ preventScroll: true });
+        resolve(result);
+      };
+      const update = () => {
+        const rows = activeRows();
+        const checked = new Set(rows.map(row => row.itemKey));
+        for (const box of all("[data-exp-item-check]")) {
+          box.checked = checked.has(box.dataset.expItemCheck);
+          box.closest("li").classList.toggle("is-skipped", !box.checked);
+        }
+        for (const box of all("[data-exp-clear-shadow]")) {
+          const key = box.dataset.expClearShadow;
+          if (!checked.has(key)) shadowKeys.delete(key);
+          box.checked = shadowKeys.has(key);
+          box.disabled = !checked.has(key);
+        }
+        for (const node of all("[data-exp-dependency]")) node.hidden = checked.has(node.dataset.expDependency);
+        for (const group of all("[data-exp-group-section]")) {
+          const toggle = group.querySelector("[data-exp-toggle-group]");
+          if (!toggle) continue;
+          const boxes = [...group.querySelectorAll("[data-exp-item-check]")];
+          const count = boxes.filter(box => box.checked).length;
+          group.querySelector("[data-exp-group-count]").textContent = `${count}/${boxes.length} 项`;
+          toggle.textContent = count === boxes.length ? "取消本组" : "全选本组";
+        }
+        updateCounts(checked);
+      };
+      const filter = query => {
+        const term = String(query || "").toLowerCase().trim();
+        filteredKeys = term ? new Set() : null;
+        let hits = 0;
+        const map = new Map(diff.allRows.map(row => [row.itemKey, row]));
+        for (const node of all("[data-exp-row]")) {
+          const row = map.get(node.dataset.expRow);
+          const info = [row.label, row.path, row.groupLabel, row.before, row.after, row.nextValue,
+            ...(row.aliases || []), ...(row.compounds || []).flatMap(key => [key, DEBOUNCE_LABELS[key]])];
+          node.hidden = Boolean(term && !info.join(" ").toLowerCase().includes(term));
+          if (!node.hidden) { hits += 1; filteredKeys?.add(row.itemKey); }
+        }
+        for (const node of all("[data-exp-related]")) {
+          const link = node.querySelector("[data-exp-path]");
+          node.hidden = Boolean(term && ![link.dataset.expPath, node.textContent].join(" ").toLowerCase().includes(term));
+          if (!node.hidden) hits += 1;
+        }
+        for (const node of all("[data-exp-eco-item]")) {
+          const pathText = node.dataset.expEcoItem || "";
+          const keywordsText = node.dataset.expEcoKeywords || "";
+          const cardEl = node.closest("[data-exp-eco-card]");
+          const cardText = [
+            cardEl?.querySelector(".qs-exp-eco-title")?.textContent || "",
+            cardEl?.querySelector(".qs-exp-eco-badge")?.textContent || "",
+            cardEl?.querySelector(".qs-exp-eco-sub")?.textContent || "",
+          ].join(" ");
+          node.hidden = Boolean(term && ![pathText, keywordsText, cardText, node.textContent].join(" ").toLowerCase().includes(term));
+          if (!node.hidden) hits += 1;
+        }
+        for (const card of all("[data-exp-eco-card]")) {
+          card.hidden = Boolean(term && !card.querySelector("[data-exp-eco-item]:not([hidden])"));
+        }
+        const nav = one('[data-exp-fold="related"] [data-exp-nav]');
+        if (nav) nav.hidden = Boolean(term);
+        for (const group of all("[data-exp-group-section]")) {
+          group.hidden = !group.querySelector("[data-exp-row]:not([hidden])");
+        }
+        for (const section of all("[data-exp-core], [data-exp-fold]")) {
+          const hasMatch = section.querySelector("[data-exp-row]:not([hidden]), [data-exp-related]:not([hidden]), [data-exp-eco-item]:not([hidden])");
+          section.hidden = Boolean(term && !hasMatch);
+          if (section.tagName !== "DETAILS") continue;
+          if (term && !("previousOpen" in section.dataset)) section.dataset.previousOpen = section.open ? "1" : "0";
+          if (term && hasMatch) section.open = true;
+          if (!term && "previousOpen" in section.dataset) {
+            section.open = section.dataset.previousOpen === "1";
+            delete section.dataset.previousOpen;
+          }
+        }
+        const empty = one("[data-exp-no-match]");
+        if (empty) empty.hidden = !term || hits > 0;
+        updateCounts(new Set(activeRows().map(row => row.itemKey)));
+      };
+      const paint = () => {
+        const query = one("[data-exp-filter]")?.value || "";
+        const scroll = one(".qs-exp-dialog-body")?.scrollTop || 0;
+        const opened = all("[data-exp-fold][open]").map(node => node.dataset.expFold);
+        dialog.innerHTML = experienceDiffDialogMarkup(preset, diff, {
+          routes: live.routes, writeLayer: live.writeLayer, selectedKeys: selected,
+          optionalSelections: choices, shadowKeys,
+        });
+        for (const section of all("[data-exp-fold]")) section.open = opened.includes(section.dataset.expFold);
+        const input = one("[data-exp-filter]");
+        if (input) input.value = query;
+        filter(query);
+        update();
+        const body = one(".qs-exp-dialog-body");
+        if (body) body.scrollTop = scroll;
+      };
       dialog.className = "qs-exp-dialog";
       dialog.setAttribute("aria-modal", "true");
       dialog.setAttribute("aria-labelledby", "qsExpDialogTitle");
-
-      const repaint = () => {
-        dialog.innerHTML = experienceDiffDialogMarkup(preset, diff, {
-          routes: liveState.routes,
-          writeLayer,
-          selectedKeys,
-          optionalSelections,
-          clearShadowChecked,
-        });
-      };
-      repaint();
+      paint();
       document.body.append(dialog);
-
-      let busyDialog = false;
-      let settled = false;
-      const finish = payload => {
-        if (settled) return;
-        settled = true;
-        try { if (dialog.open) dialog.close(); } catch {}
-        dialog.remove();
-        resolve(payload);
-      };
-
-      const setStatus = (text, { isError = false } = {}) => {
-        const statusEl = dialog.querySelector?.("[data-exp-status]");
-        if (!statusEl) return;
-        statusEl.hidden = !text;
-        statusEl.classList?.toggle?.("is-error", Boolean(isError));
-        statusEl.textContent = text || "";
-      };
-
+      dialog.addEventListener("submit", event => event.preventDefault());
       dialog.addEventListener("cancel", event => {
         event.preventDefault();
-        if (!busyDialog) finish({ ok: false, cancelled: true });
+        if (!busy) finish({ ok: false, cancelled: true });
       });
-
+      dialog.addEventListener("input", event => {
+        if (event.target.matches?.("[data-exp-filter]")) {
+          if (!retry) setStatus("");
+          filter(event.target.value);
+        }
+      });
       dialog.addEventListener("change", event => {
-        if (busyDialog) return;
-        const itemBox = event.target?.closest?.("[data-exp-item-check]");
-        if (itemBox) {
-          const key = itemBox.dataset?.expItemCheck;
-          if (key) {
-            if (itemBox.checked) selectedKeys.add(key);
-            else selectedKeys.delete(key);
-            repaint();
-          }
-          return;
-        }
-        const addonBox = event.target?.closest?.("[data-exp-addon-check]");
-        if (addonBox) {
-          const addonId = addonBox.dataset?.expAddonCheck;
-          if (addonId) {
-            const cur = optionalSelections[addonId] || {};
-            optionalSelections[addonId] = { ...cur, enabled: Boolean(addonBox.checked) };
-            repaint();
-          }
-          return;
-        }
-        const shadowBox = event.target?.closest?.("[data-exp-clear-shadow]");
-        if (shadowBox) {
-          clearShadowChecked = Boolean(shadowBox.checked);
-          repaint();
-        }
+        if (busy) return;
+        if (!retry) setStatus("");
+        const box = event.target;
+        const isShadow = box.dataset.expClearShadow;
+        const key = isShadow || box.dataset.expItemCheck;
+        if (!key) return;
+        const target = isShadow ? shadowKeys : selected;
+        if (box.checked) target.add(key);
+        else target.delete(key);
+        update();
       });
-
+      const freeze = flag => {
+        busy = flag;
+        dialog.setAttribute("aria-busy", String(flag));
+        const body = one(".qs-exp-dialog-body");
+        if (body) body.inert = flag;
+        for (const button of all("[data-exp-close], [data-exp-confirm]")) button.disabled = flag;
+      };
       dialog.addEventListener("click", async event => {
-        if (event.target === dialog && !busyDialog && typeof dialog.getBoundingClientRect === "function") {
+        if (busy) return;
+        const closest = selector => event.target?.closest?.(selector);
+        if (event.target === dialog && typeof dialog.getBoundingClientRect === "function") {
           const box = dialog.getBoundingClientRect();
-          if (event.clientX < box.left || event.clientX > box.right
-              || event.clientY < box.top || event.clientY > box.bottom) {
+          if (event.clientX < box.left || event.clientX > box.right || event.clientY < box.top || event.clientY > box.bottom) {
             finish({ ok: false, cancelled: true });
             return;
           }
         }
-        if (event.target?.closest?.("[data-exp-close]") && !busyDialog) {
+        if (closest("[data-exp-close]")) {
           finish({ ok: false, cancelled: true });
           return;
         }
-
-        const navBtn = event.target?.closest?.("[data-exp-nav]");
-        if (navBtn && !busyDialog) {
-          const hash = navBtn.dataset?.expNav || "";
-          finish({ ok: false, cancelled: true, navigatedTo: hash });
-          if (hash && typeof window !== "undefined" && window.location) {
-            window.location.hash = hash;
+        const ecoBtn = closest("[data-exp-eco-action]");
+        if (ecoBtn) {
+          const ecoAction = ecoBtn.dataset.expEcoAction;
+          const ecoPlugin = ecoBtn.dataset.expEcoPlugin || "";
+          const ecoPath = ecoBtn.dataset.expEcoPath || "";
+          const ecoCopy = ecoBtn.dataset.expEcoCopy || ecoPath;
+          const ecoCopyKind = ecoBtn.dataset.expEcoCopyKind || "path";
+          const ecoLabel = ecoBtn.dataset.expEcoLabel || ecoPath;
+          const ecoHint = ecoBtn.dataset.expEcoHint || "";
+          if (ecoAction === "plugin_config" && ecoPlugin && window.CompanionSettings?.openPluginConfig) {
+            finish({ ok: false, cancelled: true, navigatedTo: `${ecoPlugin}:${ecoPath}` });
+            await window.CompanionSettings.openPluginConfig(ecoPlugin, ecoPath, { label: ecoLabel, hint: ecoHint });
+            return;
           }
-          return;
-        }
-
-        const layerBtn = event.target?.closest?.("[data-exp-layer]");
-        if (layerBtn && !busyDialog) {
-          const nextLayer = layerBtn.dataset?.expLayer;
-          if ((nextLayer === "role" || nextLayer === "window") && nextLayer !== writeLayer) {
-            busyDialog = true;
-            setStatus("正在读取所选范围的配置…");
-            try {
-              const refreshed = await readExperienceLiveState({ writeLayer: nextLayer });
-              if (refreshed.scopeKey === activeScope()) {
-                liveState = refreshed;
-                writeLayer = nextLayer;
-                diff = computeExperienceDiff(preset, liveState);
-                selectedKeys = defaultSelectionFor(diff);
-                clearShadowChecked = diff.shadowedFields.length > 0;
-                needsRefreshRetry = false;
-                repaint();
+          if (!ecoBtn.dataset.expOrigLabel) ecoBtn.dataset.expOrigLabel = ecoBtn.textContent || "复制";
+          if (ecoBtn._expCopyTimer) {
+            clearTimeout(ecoBtn._expCopyTimer);
+            copyTimers.delete(ecoBtn._expCopyTimer);
+            ecoBtn._expCopyTimer = null;
+          }
+          const itemEl = ecoBtn.closest?.("[data-exp-eco-item]");
+          const copied = await copyExperiencePath(ecoCopy, dialog);
+          if (copied) {
+            itemEl?.querySelector?.(".qs-exp-eco-manual-copy")?.remove?.();
+            ecoBtn.textContent = "已复制 ✓";
+            ecoBtn.classList?.add?.("is-copied");
+            const resetId = setTimeout(() => {
+              copyTimers.delete(resetId);
+              ecoBtn._expCopyTimer = null;
+              if (ecoBtn.isConnected !== false) {
+                ecoBtn.textContent = ecoBtn.dataset.expOrigLabel || "复制";
+                ecoBtn.classList?.remove?.("is-copied");
               }
-            } catch {
-              setStatus("切换范围读取失败，请稍后重试。", { isError: true });
-            } finally {
-              busyDialog = false;
+            }, 1800);
+            resetId?.unref?.();
+            ecoBtn._expCopyTimer = resetId;
+            copyTimers.add(resetId);
+            setStatus(ecoCopyKind === "keyword"
+              ? `已复制搜索关键词「${ecoCopy}」，请在陪伴空间 App 设置搜索框粘贴定位。`
+              : `已复制配置路径「${ecoCopy}」，请在对应端设置中粘贴搜索。`);
+          } else {
+            ecoBtn.textContent = "请下方复制";
+            ecoBtn.classList?.remove?.("is-copied");
+            const resetId = setTimeout(() => {
+              copyTimers.delete(resetId);
+              ecoBtn._expCopyTimer = null;
+              if (ecoBtn.isConnected !== false) {
+                ecoBtn.textContent = ecoBtn.dataset.expOrigLabel || "复制";
+              }
+            }, 2200);
+            resetId?.unref?.();
+            ecoBtn._expCopyTimer = resetId;
+            copyTimers.add(resetId);
+            if (itemEl && typeof document?.createElement === "function") {
+              let box = itemEl.querySelector?.(".qs-exp-eco-manual-copy");
+              if (!box) {
+                box = document.createElement("div");
+                box.className = "qs-exp-eco-manual-copy";
+                itemEl.appendChild?.(box);
+              }
+              box.innerHTML = `<code>${esc(ecoCopy)}</code><small>请选中按 Ctrl+C 复制</small>`;
+              const codeEl = box.querySelector?.("code");
+              if (codeEl && typeof window?.getSelection === "function" && typeof document?.createRange === "function") {
+                try {
+                  const range = document.createRange();
+                  range.selectNodeContents(codeEl);
+                  const sel = window.getSelection();
+                  sel?.removeAllRanges?.();
+                  sel?.addRange?.(range);
+                } catch {}
+              }
             }
+            setStatus(`剪贴板受限，请复制下方内容「${ecoCopy}」后在对应端搜索。`);
           }
           return;
         }
-
-        const groupToggle = event.target?.closest?.("[data-exp-toggle-group]");
-        if (groupToggle && !busyDialog) {
-          const groupName = groupToggle.dataset?.expToggleGroup;
-          const grp = diff.groups.find(g => g.group === groupName);
-          if (grp) {
-            const allOn = grp.rows.every(r => selectedKeys.has(r.itemKey));
-            for (const r of grp.rows) {
-              if (allOn) selectedKeys.delete(r.itemKey);
-              else selectedKeys.add(r.itemKey);
+        const nav = closest("[data-exp-nav]")?.dataset.expNav;
+        const path = closest("[data-exp-path]")?.dataset.expPath;
+        if (nav || path) {
+          if (!sameScope(live)) { setStatus("会话已变化，请重新打开。", true); return; }
+          if (path && !window.CompanionSettings?.openPath) {
+            setStatus("当前版本无法直接定位，请在全局搜索中查找此设置。", true);
+            return;
+          }
+          finish({ ok: false, cancelled: true, navigatedTo: path || nav });
+          if (path) await window.CompanionSettings.openPath(path);
+          else window.location.hash = nav;
+          return;
+        }
+        const layer = closest("[data-exp-layer]")?.dataset.expLayer;
+        if (layer && layer !== live.writeLayer) {
+          freeze(true);
+          setStatus("正在读取设置…");
+          const fresh = await readExperienceLiveState({ writeLayer: layer }).catch(() => null);
+          freeze(false);
+          if (!sameScope(live) || !sameScope(fresh)) {
+            setStatus("读取失败或会话已变化，请重新打开。", true);
+            return;
+          }
+          live = fresh;
+          diff = computeExperienceDiff(preset, live);
+          shadowKeys.clear();
+          retry = false;
+          paint();
+          one(`[data-exp-layer="${layer}"]`)?.focus({ preventScroll: true });
+          return;
+        }
+        const mode = closest("[data-exp-select]")?.dataset.expSelect;
+        if (mode) {
+          const narrowed = mode === "all" && filteredKeys;
+          if (!narrowed) choices = {};
+          shadowKeys.clear();
+          selected = mode === "recommended" ? defaults()
+            : new Set(mode === "all" ? diff.allRows.filter(row => visible(row) && row.available
+              && row.currentValue !== proposedValue(row, choices)).map(row => row.itemKey) : []);
+          if (mode === "recommended" && one("[data-exp-filter]")) one("[data-exp-filter]").value = "";
+          paint();
+          one(`[data-exp-select="${mode}"]`)?.focus({ preventScroll: true });
+          if (mode === "all") {
+            for (const section of all("[data-exp-fold]")) {
+              if (section.querySelector("[data-exp-item-check]:checked")) section.open = true;
             }
-            repaint();
+            setStatus(narrowed ? "只保留了筛选结果中可更改的项目。" : "已选全部可更改项。请确认范围和个人偏好。");
           }
           return;
         }
-
-        const choiceBtn = event.target?.closest?.("[data-exp-addon-choice]");
-        if (choiceBtn && !busyDialog) {
-          const addonId = choiceBtn.dataset?.expAddonChoice;
-          const value = Number(choiceBtn.dataset?.expChoiceValue);
-          if (addonId && Number.isFinite(value)) {
-            optionalSelections[addonId] = { enabled: true, value };
-            repaint();
-          }
+        const only = closest("[data-exp-only]")?.dataset.expOnly;
+        if (only) {
+          selected = new Set([only]);
+          shadowKeys.clear();
+          update();
+          const row = diff.allRows.find(item => item.itemKey === only);
+          const pending = row.dependencies.map(item => item.label).join("、");
+          setStatus(pending ? `确认后保存，启用「${pending}」后生效。` : `仅选「${row.label}」，确认后保存。`);
+          closest("[data-exp-row]")?.scrollIntoView({ block: "nearest" });
           return;
         }
-
-        const resetShadowBtn = event.target?.closest?.("[data-exp-reset-shadow-now]");
-        if (resetShadowBtn && !busyDialog && diff.shadowedFields.length) {
-          busyDialog = true;
-          resetShadowBtn.disabled = true;
-          setStatus("正在清理本窗口旧覆盖…");
-          try {
-            const res = await resetShadowedWindowFields(liveState.routes, diff.shadowedFields);
-            const refreshed = await readExperienceLiveState({ writeLayer });
-            liveState = refreshed;
-            diff = computeExperienceDiff(preset, liveState);
-            clearShadowChecked = diff.shadowedFields.length > 0;
-            repaint();
-            setStatus(res.message);
-            refreshSurfacesAfterMutation({ action: "reset_shadow", ...res });
-          } catch {
-            setStatus("清理本窗口旧覆盖失败，请稍后重试。", { isError: true });
-          } finally {
-            busyDialog = false;
+        const toggle = closest("[data-exp-toggle-group]");
+        if (toggle) {
+          if (!retry) setStatus("");
+          const boxes = [...toggle.closest("section").querySelectorAll("[data-exp-row]:not([hidden]) [data-exp-item-check]")];
+          const deselect = boxes.every(box => box.checked);
+          for (const box of boxes) {
+            if (deselect) selected.delete(box.dataset.expItemCheck);
+            else selected.add(box.dataset.expItemCheck);
           }
+          update();
           return;
         }
-
-        const confirmBtn = event.target?.closest?.("[data-exp-confirm]");
-        if (!confirmBtn || busyDialog || confirmBtn.disabled) return;
-        const closeBtns = dialog.querySelectorAll ? [...dialog.querySelectorAll("[data-exp-close]")] : [];
-        busyDialog = true;
-        confirmBtn.disabled = true;
-        confirmBtn.textContent = "正在保存…";
-        for (const btn of closeBtns) btn.disabled = true;
-        setStatus(needsRefreshRetry ? "正在重新获取最新配置令牌并重试…" : "正在保存已勾选的设置…");
-
-        if (needsRefreshRetry) {
-          const fresh = await readExperienceLiveState({ writeLayer }).catch(() => null);
-          if (fresh && fresh.scopeKey === activeScope()) {
-            liveState = fresh;
-            diff = computeExperienceDiff(preset, liveState);
-          }
-          needsRefreshRetry = false;
+        const pill = closest("[data-exp-addon-choice]");
+        if (pill) {
+          const id = pill.dataset.expAddonChoice;
+          const rawValue = pill.dataset.expChoiceValue;
+          const item = diff.optionalAddons.find(row => row.id === id && row.available);
+          const matchedChoice = item?.choices?.find(choice => String(choice.value) === String(rawValue));
+          if (!matchedChoice) return;
+          const value = matchedChoice.value;
+          choices[id] = { value };
+          if (value === item.currentValue) selected.delete(item.itemKey);
+          else selected.add(item.itemKey);
+          paint();
+          one(`[data-exp-addon-choice="${id}"][data-exp-choice-value="${String(value)}"]`)?.focus({ preventScroll: true });
+          return;
         }
-
-        const res = await applyExperiencePreset(presetId, {
-          liveState,
-          writeLayer,
-          selectedKeys,
-          optionalSelections,
-          clearShadowedFields: clearShadowChecked ? diff.shadowedFields : [],
-        });
-        busyDialog = false;
-        if (res.ok) {
-          refreshSurfacesAfterMutation(res);
-          finish(res);
-          if (typeof onApplied === "function") onApplied(res);
+        const confirm = closest("[data-exp-confirm]");
+        if (!confirm || confirm.disabled) return;
+        freeze(true);
+        confirm.disabled = true;
+        confirm.textContent = "正在保存…";
+        setStatus(retry ? "正在核对最新配置…" : "正在保存已选设置…");
+        if (retry) {
+          const fresh = await readExperienceLiveState({ writeLayer: live.writeLayer }).catch(() => null);
+          if (!sameScope(fresh) || !sameScope(live)) {
+            freeze(false);
+            setStatus("范围已变化，请重新打开预览。", true);
+            return;
+          }
+          const changed = activeRows().some(row => live.groups[row.group].token !== fresh.groups[row.group].token)
+            || (shadowKeys.size && live.windowReply?.token !== fresh.windowReply?.token);
+          retry = false;
+          live = fresh;
+          diff = computeExperienceDiff(preset, fresh);
+          if (changed) {
+            freeze(false);
+            shadowKeys.clear();
+            paint();
+            setStatus("已读取最新值。请核对剩余变更后再次确认。", true);
+            return;
+          }
+        }
+        const clear = activeRows().filter(row => shadowKeys.has(row.itemKey)).flatMap(row => row.shadowedFields);
+        const result = await applyExperiencePreset(presetId, {
+          liveState: live, selectedKeys: selected, optionalSelections: choices, clearShadowedFields: clear, batchId,
+        }).catch(() => ({ ok: false, message: "保存结果未确认，请刷新核对。" }));
+        freeze(false);
+        if (!sameScope(live)) {
+          finish({ ok: false, message: "会话已切换。请回到原会话核对已保存的设置。" });
+        } else if (result.ok) {
+          refreshSurfacesAfterMutation(result);
+          finish(result);
+          onApplied?.(result);
         } else {
-          for (const btn of closeBtns) btn.disabled = false;
-          /* Bug #4 修复：失败时解锁确认按钮，支持一键重新拉取最新令牌后重试！ */
-          confirmBtn.disabled = false;
-          confirmBtn.textContent = "重新拉取并重试";
-          needsRefreshRetry = true;
-          setStatus(res.message || "保存未完成，请点击重试。", { isError: true });
+          retry = true;
+          confirm.disabled = false;
+          confirm.textContent = "重新拉取并重试";
+          setStatus(result.message, true);
         }
       });
-
       dialog.tabIndex = -1;
       dialog.showModal();
       dialog.focus?.({ preventScroll: true });
+      if (field) {
+        const row = diff.allRows.find(item => matchExperienceRow(item, field));
+        if (row) {
+          const node = one(`[data-exp-row="${row.itemKey}"]`);
+          if (node?.closest("details")) node.closest("details").open = true;
+          node?.classList?.add?.("is-search-focus");
+          node?.scrollIntoView({ block: "nearest" });
+          node?.querySelector("input,button")?.focus({ preventScroll: true });
+        }
+      }
     });
   }
-
   /* 统一体验模式卡片渲染器：支持 hero（开始使用总览双卡）、compact（外观/决策顶部轻条）、
      strip（表达→文字紧凑单行条）、wizard（极速向导第 3 步）。 */
   function renderCard({ variant = "hero", status = null, undo, busy = false, surface = "" } = {}) {
@@ -1964,7 +2610,7 @@ window.CompanionExperiencePresets = (() => {
       }).join("");
       const undoBar = undoSnap
         ? `<div class="exp-undo-bar" role="status" data-exp-undo-bar>
-            <span>刚刚已切换至「<strong>${esc(undoSnap.presetLabel)}</strong>」，刷新后仍可随时一键无损撤销。</span>
+            <span>已应用「<strong>${esc(undoSnap.presetLabel)}</strong>」中选定的设置。24 小时内可撤销，之后改过的设置会保留。</span>
             <button type="button" class="button small" data-experience-undo ${busy ? "disabled" : ""}>一键撤销还原</button>
           </div>`
         : "";
@@ -1987,7 +2633,7 @@ window.CompanionExperiencePresets = (() => {
         ? "想要一键开启全套自然活人升级？"
         : "互动体验模式（经典原味 ↔ 灵动升级）";
       const leadNote = surface === "decision"
-        ? "逐项勾选同步群聊情景防抖、硬节奏防话痨、自然距离引用、真睡眠与体感短语；更高档设置自动保留，随时支持撤销。"
+        ? "逐项勾选同步群聊情景防抖、硬节奏防话痨、自然距离引用、真睡眠与体感短语；更高档设置自动保留，支持撤销上次修改。"
         : "在熟悉的「经典原味」与「灵动升级（自然活人推荐）」之间逐项对比切换，更高档配置自动保留且支持撤销。";
       const badgeHtml = activeId !== "unknown"
         ? `<span class="exp-compact-status${statusClass}" data-exp-live-badge${badgeTitle}>${esc(activeStatus.label)}</span>`
@@ -2018,7 +2664,7 @@ window.CompanionExperiencePresets = (() => {
             <strong>体验模式一键切换</strong>
             ${badgeHtml}
           </div>
-          <small>逐项勾选纯中文前后差异再落盘，更高档设置自动保留，随时一键撤销。</small>
+          <small>逐项勾选纯中文前后差异再落盘，更高档设置自动保留，可撤销上次修改。</small>
         </div>
         <div class="text-exp-actions">
           <button type="button" class="button small${activeId === "classic_original" ? " is-exp-current" : ""}" data-experience-preset="classic_original" ${busy ? "disabled" : ""}>🌿 经典原味</button>
@@ -2057,18 +2703,36 @@ window.CompanionExperiencePresets = (() => {
     </section>`;
   }
 
+  // A live status response can arrive between pointerdown and click, or while
+  // Space is held. Replacing the button then discards the pending activation.
+  const deferredHosts = new WeakSet();
+  function refreshHost(host) {
+    const variant = host.dataset?.experiencePresetsHost;
+    if (!variant || host.isConnected === false || deferredHosts.has(host)) return false;
+    const button = host.querySelector?.("button:active, button[data-experience-preset]:focus");
+    if (button) {
+      deferredHosts.add(host);
+      const resume = () => {
+        deferredHosts.delete(host);
+        refreshHost(host);
+      };
+      if (button.matches("button[data-experience-preset]:focus")) {
+        button.addEventListener("blur", () => requestAnimationFrame(resume), {once: true});
+      } else {
+        requestAnimationFrame(resume);
+      }
+      return false;
+    }
+    host.outerHTML = renderCard({variant, surface: host.dataset.expSurface || ""});
+    return true;
+  }
+
   function syncHost(container) {
     if (!container?.querySelectorAll) return false;
     const hosts = container.querySelectorAll("[data-experience-presets-host]");
     if (!hosts.length) return false;
     let updated = false;
-    for (const host of hosts) {
-      const variant = host.dataset?.experiencePresetsHost || "";
-      if (!variant) continue;
-      const surface = host.dataset?.expSurface || "";
-      host.outerHTML = renderCard({ variant, surface });
-      updated = true;
-    }
+    for (const host of hosts) if (refreshHost(host)) updated = true;
     return updated;
   }
 
@@ -2143,7 +2807,7 @@ window.CompanionExperiencePresets = (() => {
         sectionTitle: "经典原味 ↔ 灵动升级",
         field: "experience_preset_classic_original",
         label: "经典原味（🌿 Classic · 传统稳健体验模式）",
-        help: "逐项预览纯中文差异并切回熟悉稳健的经典互动节奏与表达方式：标准群聊防抖、温和提示护栏、经典固定引用、保留动作括号、睡眠延后 15 分钟与结构化状态，随时一键撤销。",
+        help: "逐项预览纯中文差异并切回熟悉稳健的经典互动节奏与表达方式：标准群聊防抖、温和提示护栏、经典固定引用、保留动作括号、睡眠延后 15 分钟与结构化状态，可撤销上次修改。",
         aliases: [
           "经典", "经典原味", "经典模式", "原味", "Classic", "体验模式", "体验预设",
           "传统模式", "恢复经典", "互动质感",
@@ -2161,6 +2825,13 @@ window.CompanionExperiencePresets = (() => {
   }
 
   const api = {
+    EXPERIENCE_VERSION,
+    EXPERIENCE_FIELDS,
+    FIELD_BY_PATH,
+    lookupFieldByPath,
+    RELATED_SETTINGS,
+    ECOSYSTEM_UPGRADE_LINKS,
+    settingAliases,
     EXPERIENCE_PRESETS,
     MONOTONIC_TIERS,
     GROUP_DEBOUNCE_CONCRETE_KEYS,
@@ -2182,6 +2853,7 @@ window.CompanionExperiencePresets = (() => {
     experienceDiffDialogMarkup,
     resetShadowedWindowFields,
     applyExperiencePreset,
+    copyExperiencePath,
     openExperiencePresetDialog,
     undoLastExperiencePreset,
     getLastExperienceUndo,
@@ -2196,7 +2868,17 @@ window.CompanionExperiencePresets = (() => {
     window.CompanionSearchRegistry?.register?.("module.experiencePresets", searchEntries);
     registerExperienceFieldTiers(window.CompanionConfigTiers);
     if (typeof window.addEventListener === "function") {
+      window.addEventListener("storage", event => {
+        if (event.key?.startsWith(UNDO_STORAGE_PREFIX)) {
+          undoByScope.delete(event.key.slice(UNDO_STORAGE_PREFIX.length));
+          notifyListeners();
+        }
+      });
       window.addEventListener("companion:scope-changed", () => {
+        // First paint and layout updates re-announce the existing scope.
+        // Only a different identity invalidates an in-flight preview.
+        if (observedScope === activeScope()) return;
+        currentScope();
         cachedLive.updatedAt = 0;
         if (listeners.size && typeof document !== "undefined" && document.querySelector?.("[data-experience-presets-host]")) {
           void refreshLiveStatus({ force: true });

@@ -63,9 +63,23 @@ function fixture(opts = {}) {
         ...(opts.groupToolBudget || {}),
       },
       laya_runtime: opts.layaRuntime || null,
-      tokens: { group_tool_budget: "ht-budget-1", laya_runtime: "ht-laya-1" },
+      model_runtime: opts.modelRuntime || null,
+      poke: opts.poke || null,
+      qq_pre_reply_reaction: opts.qqPreReplyReaction || null,
+      qq_emoji_react: opts.qqEmojiReact || null,
+      tokens: {
+        group_tool_budget: "ht-budget-1",
+        laya_runtime: "ht-laya-1",
+        model_runtime: "ht-modelrt-1",
+        poke: "ht-poke-1",
+        qq_pre_reply_reaction: "ht-qqpre-1",
+        qq_emoji_react: "ht-qqreact-1",
+      },
+      overrides: opts.hostOverrides || {},
       seq: 1,
     },
+    expression: opts.expressionSettings ? { settings: { ...opts.expressionSettings }, token: 1 } : null,
+    laya: opts.layaSettings ? { settings: { ...opts.layaSettings }, revision: 1 } : null,
   };
   let replyRefreshed = 0;
   let failOnce = opts.failOnce || null;
@@ -83,6 +97,7 @@ function fixture(opts = {}) {
         config_api: scope + "/config",
         config_api_borrowed: configApiBorrowed,
         state_api: scopeKind === "group" ? null : scope + "/state",
+        model_api: opts.layaSettings ? scope + "/model" : null,
       }),
       relative: value => value,
       target: () => ({
@@ -96,7 +111,8 @@ function fixture(opts = {}) {
           if (method === "POST") {
             calls.push({ method, endpoint, payload });
             const sub = endpoint.split("/")[1];
-            assert.deepEqual(Object.keys(payload).sort(), ["changes", "edit_token"]);
+            const expectedKeys = payload.reset ? ["changes", "edit_token", "reset"] : ["changes", "edit_token"];
+            assert.deepEqual(Object.keys(payload).sort(), expectedKeys);
             assert.equal(payload.edit_token, groups.host.tokens[sub]);
             Object.assign(groups.host[sub], payload.changes);
             groups.host.seq += 1;
@@ -106,9 +122,10 @@ function fixture(opts = {}) {
             group_tool_budget: { ...groups.host.group_tool_budget },
             edit_tokens: { ...groups.host.tokens },
           };
-          if (groups.host.laya_runtime) {
-            resp.laya_runtime = { ...groups.host.laya_runtime };
+          for (const extraKey of ["laya_runtime", "model_runtime", "poke", "qq_pre_reply_reaction", "qq_emoji_react"]) {
+            if (groups.host[extraKey]) resp[extraKey] = { ...groups.host[extraKey] };
           }
+          if (Object.keys(groups.host.overrides).length) resp.override_fields = { ...groups.host.overrides };
           return resp;
         }
         const parts = endpoint.split("/");
@@ -147,6 +164,9 @@ function fixture(opts = {}) {
             fields: { ...bucket.settings },
             edit_token: String(bucket.token),
             configuration_layer: layer,
+            provenance: opts.provenance?.[layer],
+            window_override_fields: layer === "window" ? opts.windowOverrides : [],
+            shared_private_fields: layer === "window" ? opts.sharedFields : [],
             shadowed_window_fields: layer === "role" ? [...replyLayers.role.shadowed_window_fields] : [],
             shadowed_windows: layer === "role" && replyLayers.role.shadowed_window_fields.length
               ? [{ scope_kind: scopeKind, native_scope_id: "1", is_current_window: true, fields: [...replyLayers.role.shadowed_window_fields] }]
@@ -154,7 +174,18 @@ function fixture(opts = {}) {
             private_debounce_semantic_status: { laya: { ready: Boolean(opts.layaReady) } },
           };
         }
-        const group = groups[type];
+        if (type === "model" && action === "laya") {
+          const laya = groups.laya;
+          if (!laya) throw new Error("laya_unavailable");
+          if (method === "POST" && parts[3] === "save") {
+            calls.push({ method, endpoint, payload });
+            assert.equal(payload.revision, laya.revision);
+            Object.assign(laya.settings, payload.changes);
+            laya.revision += 1;
+          }
+          return { ...laya.settings, revision: laya.revision };
+        }
+        const group = type === "config" && payload?.section === "expression.learning" ? groups.expression : groups[type];
         const token = String(group.token);
         if (method === "POST") {
           calls.push({ method, endpoint, payload });
@@ -169,18 +200,30 @@ function fixture(opts = {}) {
             return { result: { operation_id: "op", replayed: false, edit_token: String(group.token) }, edit_token: String(group.token) };
           }
           if (type === "state") {
+            opts.afterState?.(() => { scope = "role-b"; });
             return { operation_id: "op", replayed: false, role_edit_token: String(group.token), edit_token: String(group.token) };
           }
         }
         const view = { settings: { ...group.settings }, fields: { ...group.settings }, edit_token: String(group.token) };
-        return type === "config" ? { sections: { life: view } }
-          : type === "state" ? { ...view, role_edit_token: view.edit_token } : view;
+        if (type === "config") {
+          const sections = { life: view };
+          if (groups.expression) {
+            sections["expression.learning"] = {
+              settings: { ...groups.expression.settings },
+              fields: { ...groups.expression.settings },
+              edit_token: String(groups.expression.token),
+            };
+          }
+          return { sections };
+        }
+        return type === "state" ? { ...view, role_edit_token: view.edit_token, ...opts.stateLayers } : view;
       },
     },
   };
   vm.runInNewContext(source, { window, document: {} });
   return {
     api: window.CompanionExperiencePresets,
+    window,
     groups,
     replyLayers,
     calls,
@@ -249,7 +292,57 @@ test("a preset preview cannot save after the selected role changes", async () =>
   assert.equal(f.calls.length, 0);
 });
 
-test("monotonic 只升不降 preserves full_day and lively/scattered and drops reply_length_preference", async () => {
+test("a single projection change never clears reply overrides, and undo restores inherited ownership", async () => {
+  const f = fixture({
+    stateLayers: {role_override_fields: [], window_override_fields: [], shadowed_role_settings: {}},
+    shadowedWindowFields: ["reply_quote_enabled", "reply_quote_policy"],
+  });
+  const snapshot = await f.api.readExperienceLiveState();
+  const diff = f.api.computeExperienceDiff(f.api.EXPERIENCE_PRESETS[1], snapshot);
+  const result = await f.api.applyExperiencePreset("natural_upgraded", {
+    liveState: snapshot, selectedKeys: new Set(["role.state:state_projection_style"]),
+    clearShadowedFields: [...diff.shadowedFields, "streaming"],
+  });
+  assert.equal(result.appliedCount, 1);
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.calls[0].endpoint, "role-a/state/command");
+  assert.equal(f.calls[0].payload.action, "configure_role");
+  assert.deepEqual({...f.calls[0].payload.changes}, {state_projection_style: "embodied_prose"});
+  assert.equal((await f.api.undoLastExperiencePreset()).ok, true);
+  assert.equal(f.calls.length, 2);
+  assert.deepEqual({...f.calls[1].payload.changes}, {});
+  assert.deepEqual([...f.calls[1].payload.reset_to_inherit], ["state_projection_style"]);
+});
+
+test("all changes are optional, role and window remain distinct, and snapshot changes stop writes", async () => {
+  const f = fixture({
+    stateLayers: {role_override_fields: [], window_override_fields: ["state_projection_style"],
+      shadowed_role_settings: {state_projection_style: "embodied_prose"}},
+    stateSettings: {state_projection_style: "structured"},
+    sharedFields: ["reply_quote_enabled"],
+    afterState: change => change(),
+    layaRuntime: {post_reply_sticker_enabled: false},
+  });
+  const role = await f.api.readExperienceLiveState();
+  const preset = f.api.EXPERIENCE_PRESETS[1];
+  const diff = f.api.computeExperienceDiff(preset, role);
+  assert.ok(diff.matchedRows.some(row => row.field === "state_projection_style" && row.shadowedFields.length));
+  await f.api.applyExperiencePreset(preset.id, {liveState: role, selectedKeys: new Set()});
+  assert.equal(f.calls.length, 0);
+  const local = await f.api.readExperienceLiveState({writeLayer: "window"});
+  const result = await f.api.applyExperiencePreset(preset.id, {liveState: local,
+    selectedKeys: new Set(["role.state:state_projection_style", "role.state:planning_density",
+      "conversation.presentation:reply_quote_enabled", "host.laya_runtime:post_reply_sticker_enabled"])});
+  assert.equal(result.ok, false);
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.calls[0].payload.action, "configure_window");
+  assert.deepEqual({...f.calls[0].payload.changes}, {state_projection_style: "embodied_prose"});
+  assert.equal(f.api.getLastExperienceUndo(), null);
+  f.choose("role-a");
+  assert.equal(f.api.getLastExperienceUndo().entries.length, 1);
+});
+
+test("monotonic 只升不降 preserves full_day and lively/scattered and keeps length opt-in", async () => {
   const f = fixture({
     replyRoleSettings: {
       group_debounce_preset: "smart_natural",
@@ -264,6 +357,7 @@ test("monotonic 只升不降 preserves full_day and lively/scattered and drops r
     },
     lifeSettings: { rest_sleep_action: "hold_until_wake" },
     stateSettings: { planning_density: "full_day", state_projection_style: "embodied_prose" },
+    groupToolBudget: { tool_result_compaction_preset: "conservative_lossless" },
   });
   const live = await f.api.readExperienceLiveState();
   const status = f.api.detectActiveExperiencePreset(live);
@@ -281,7 +375,7 @@ test("monotonic 只升不降 preserves full_day and lively/scattered and drops r
   assert.match(html, /已达更高档 · 自动保留/);
   assert.match(html, /充实全天（6–10 项）/);
   assert.match(html, /跳跃联想（思维活跃发散）/);
-  assert.doesNotMatch(html, /回复篇幅倾向/);
+  assert.ok(diff.optionalAddons.some(row => row.field === "reply_length_preference" && !row.defaultChecked));
 
   /* Programmatic apply never downgrades higher tiers or touches reply_length_preference */
   const outcome = await f.api.applyExperiencePreset("natural_upgraded");
@@ -310,6 +404,7 @@ test("group scope NEVER mutates private rest_sleep_action and defaults to window
       group_auto_quote_policy: "auto",
     },
     lifeSettings: { rest_sleep_action: "defer_15m" },
+    groupToolBudget: { tool_result_compaction_preset: "conservative_lossless" },
   });
   const live = await f.api.readExperienceLiveState();
   assert.equal(live.writeLayer, "window");
@@ -391,8 +486,51 @@ test("lossless undo snapshots all 10 group_debounce_* keys, persists in localSto
   assert.equal(fReloaded.replyLayers.role.settings.group_burst_max_messages, 9);
 });
 
+test("undo checks each saved field, including an edited value later set back to the same value", async () => {
+  const provenance = {role:{
+    reply_quote_enabled:{explicit:true,revision:2},
+    reply_quote_policy:{explicit:true,revision:2},
+    group_auto_quote_policy:{explicit:true,revision:2},
+  }};
+  const f = fixture({provenance});
+  const selectedKeys = new Set(["reply_quote_enabled","reply_quote_policy","group_auto_quote_policy"]
+    .map(key=>"conversation.presentation:"+key));
+  const saved = await f.api.applyExperiencePreset("natural_upgraded",{selectedKeys});
+  assert.equal(saved.appliedCount,3);
+  assert.equal(f.calls.length,1);
+  f.replyLayers.role.settings.reply_quote_policy="classic";
+  provenance.role.reply_quote_policy.revision=3;
+  provenance.role.group_auto_quote_policy.revision=4;
+  f.replyLayers.role.token=4;
+  const undo = await f.api.undoLastExperiencePreset();
+  assert.equal(undo.ok,true);
+  assert.equal(f.calls.length,2);
+  assert.deepEqual({...f.calls.at(-1).payload.changes},{reply_quote_enabled:false});
+  assert.equal(f.calls.at(-1).payload.edit_token,"4");
+  assert.match(undo.message,/2 项/);
+});
+
+test("a partially edited debounce bundle is not restored piecemeal", async () => {
+  const provenance = {role:{
+    group_debounce_preset:{explicit:true,revision:1},
+    group_debounce_min_ms:{explicit:true,revision:1},
+    reply_quote_enabled:{explicit:true,revision:1},
+  }};
+  const f=fixture({provenance,replyRoleSettings:{group_debounce_preset:"custom",group_debounce_min_ms:1200}});
+  const selectedKeys=new Set(["conversation.presentation:reply_quote_enabled","conversation.presentation:group_debounce_preset"]);
+  const applied=await f.api.applyExperiencePreset("natural_upgraded",{selectedKeys});
+  assert.equal(applied.appliedCount,2);
+  f.replyLayers.role.settings.group_debounce_min_ms=1500;
+  provenance.role.group_debounce_min_ms.revision=3;
+  f.replyLayers.role.token=3;
+  const result=await f.api.undoLastExperiencePreset();
+  assert.equal(result.ok,true);
+  assert.deepEqual({...f.calls.at(-1).payload.changes},{reply_quote_enabled:false});
+  assert.equal(f.replyLayers.role.settings.group_debounce_min_ms,1500);
+});
+
 test("undo remains with the role and leaves later manual edits intact", async () => {
-  const f = fixture();
+  const f = fixture({ groupToolBudget: { tool_result_compaction_preset: "conservative_lossless" } });
   assert.equal((await f.api.applyExperiencePreset("natural_upgraded")).ok, true);
   assert.equal(f.calls.length, 3);
   assert.equal(f.replyLayers.role.settings.reply_quote_enabled, true);
@@ -424,7 +562,9 @@ test("shadowed window fields warning and one-click reset-window flow", async () 
   assert.deepEqual(Array.from(diff.shadowedFields), ["reply_quote_enabled", "reply_quote_policy"]);
   const html = f.api.experienceDiffDialogMarkup(f.api.EXPERIENCE_PRESETS[1], diff, { routes: live.routes, writeLayer: "role" });
   assert.match(html, /data-exp-shadow-warn/);
-  assert.match(html, /一键清理本窗口旧覆盖/);
+  assert.doesNotMatch(html, /data-exp-reset-shadow-now/);
+  assert.match(html, /data-exp-clear-shadow=/);
+  assert.doesNotMatch(html, /data-exp-clear-shadow="[^"]+"[^>]*checked/);
 
   const applied = await f.api.applyExperiencePreset("natural_upgraded", {
     liveState: live,
@@ -523,7 +663,7 @@ test("confirmation dialog renders 3-layer markup, unlocks confirmBtn on error fo
     storage,
     _bumpRefresh: () => { refreshed += 1; },
     _request: async (method, endpoint, payload) => {
-      if (endpoint === "host-options") return { group_tool_budget: { group_max_tool_steps: 6, group_tool_discovery_enabled: false, tool_result_compaction_preset: "off" }, edit_tokens: { group_tool_budget: "t1" } };
+      if (endpoint === "host-options") return { group_tool_budget: { group_max_tool_steps: 6, group_tool_discovery_enabled: false, tool_result_compaction_preset: "conservative_lossless" }, edit_tokens: { group_tool_budget: "t1" } };
       const type = endpoint.split("/")[1];
       const group = groups[type];
       if (method === "POST") {
@@ -552,9 +692,9 @@ test("confirmation dialog renders 3-layer markup, unlocks confirmBtn on error fo
   assert.match(dlg.innerHTML, /class="qs-exp-diff-group"/);
   assert.match(dlg.innerHTML, /class="qs-exp-sleep-note"/);
   assert.match(dlg.innerHTML, /class="exp-dialog-hint"/);
-  assert.match(dlg.innerHTML, /核心活人感/);
+  assert.match(dlg.innerHTML, /推荐升级项/);
   assert.match(dlg.innerHTML, /可选进阶体验/);
-  assert.match(dlg.innerHTML, /已自动生效能力/);
+  assert.match(dlg.innerHTML, /关联能力与前提/);
   assert.match(dlg.innerHTML, /data-exp-nav="#manage\/decision"/);
   assert.match(dlg.innerHTML, /data-exp-item-check=/);
 
@@ -613,6 +753,16 @@ test("registerExperienceFieldTiers works with CompanionConfigTiers regardless of
   assert.equal(expertCheck.visible, false);
 });
 
+test("live status cannot replace a focused preset before keyboard activation", () => {
+  const f = fixture();
+  let blur;
+  const button = {matches: () => true, addEventListener(type, fn) { if (type === "blur") blur = fn; }};
+  const host = {dataset: {experiencePresetsHost: "compact"}, querySelector: () => button, outerHTML: "stable"};
+  assert.equal(f.api.syncHost({querySelectorAll: () => [host]}), false);
+  assert.equal(host.outerHTML, "stable");
+  assert.equal(typeof blur, "function");
+});
+
 test("syncHost refreshes compact/strip/wizard cards with live status tone classes", async () => {
   const f = fixture();
   await f.api.applyExperiencePreset("natural_upgraded");
@@ -650,12 +800,251 @@ test("experience-presets.css styles the confirmation dialog and every sibling su
     ".exp-dialog-hint",
     ".qs-exp-dialog-actions",
     ".qs-exp-scope-bar",
-    ".qs-exp-shadow-warn",
-    ".qs-exp-preserved-section",
-    ".qs-exp-optional",
-    ".qs-exp-auto-strip",
+    ".qs-exp-target-summary",
+    ".qs-exp-target-chip",
+    "[data-exp-no-match]",
+    ".qs-exp-shadow-check",
+    ".qs-exp-only",
+    ".qs-exp-fold",
+    ".qs-exp-related",
   ];
   for (const selector of requiredSelectors) {
     assert.ok(css.includes(selector), `experience-presets.css must define ${selector}`);
   }
+});
+
+test("preview displays target account, role, and window identity and warns clearly on stale version conflict", async () => {
+  const f = fixture({
+    failOnce: endpoint => endpoint.startsWith("role-a/reply"),
+  });
+  f.window.CompanionProduct.accountLabel = () => "示例主账号";
+  f.window.CompanionProduct.roleLabel = () => "林夏";
+  const live = await f.api.readExperienceLiveState();
+  const diff = f.api.computeExperienceDiff(f.api.EXPERIENCE_PRESETS[1], live);
+  const html = f.api.experienceDiffDialogMarkup(f.api.EXPERIENCE_PRESETS[1], diff, {
+    routes: live.routes,
+    writeLayer: live.writeLayer,
+  });
+  assert.match(html, /data-exp-target-summary/);
+  assert.match(html, /<em>目标账号<\/em><strong>示例主账号<\/strong>/);
+  assert.match(html, /<em>目标角色<\/em><strong>林夏<\/strong>/);
+  assert.match(html, /<em>当前私聊<\/em><strong>示例好友<\/strong>/);
+
+  const conflictRes = await f.api.applyExperiencePreset("natural_upgraded", { liveState: live });
+  assert.equal(conflictRes.ok, false);
+  assert.equal(conflictRes.conflict, true);
+  assert.equal(conflictRes.stale, true);
+  assert.match(conflictRes.message, /配置版本已过期，请先刷新预览后再确认/);
+});
+
+test("canonicalPath index has 0 alias mismatches and auto-derived tiers have 0 unregistered fields", () => {
+  const f = fixture();
+  const { EXPERIENCE_FIELDS, FIELD_BY_PATH, lookupFieldByPath, settingAliases, resolveExperienceFieldTier } = f.api;
+  let aliasMismatches = 0;
+  let unregisteredTiers = 0;
+  for (const item of EXPERIENCE_FIELDS) {
+    assert.ok(item.canonicalPath, `missing canonicalPath for ${item.itemKey}`);
+    assert.equal(FIELD_BY_PATH.get(item.canonicalPath), item, `FIELD_BY_PATH must index ${item.canonicalPath}`);
+    assert.equal(lookupFieldByPath(item.canonicalPath), item);
+    const aliases = settingAliases(item.canonicalPath);
+    if (!aliases.length) aliasMismatches += 1;
+    const tier = resolveExperienceFieldTier(item.canonicalPath);
+    if (!["core", "advanced", "expert"].includes(tier)) unregisteredTiers += 1;
+    assert.ok(!item.canonicalPath.includes("light_dual_brain"), "cancelled light_dual_brain must never appear");
+  }
+  assert.equal(aliasMismatches, 0, "aliasMismatches must be 0");
+  assert.equal(unregisteredTiers, 0, "unregisteredTiers must be 0");
+  // Verify previously broken host-group lookups now succeed via canonicalPath AND storage group
+  assert.ok(settingAliases("runtime.post_reply_sticker_enabled").length > 0);
+  assert.ok(settingAliases("runtime.tool_result_compaction_preset").length > 0);
+  assert.ok(settingAliases("model.background_streaming_policy").length > 0);
+  assert.ok(settingAliases("poke.super_poke_trigger_mode").length > 0);
+  assert.ok(settingAliases("qq_pre_reply_reaction.picker_mode").length > 0);
+  assert.ok(settingAliases("qq_emoji_react.max_per_message").length > 0);
+});
+
+test("L1/L2/L4 contracts: minimal persona label, background_streaming_policy=inherit, L4 read-only cards, and multi-group save/undo", async () => {
+  const f = fixture({
+    replyRoleSettings: {
+      prompt_minimal_persona_mode: false,
+      first_person_thinking_monologue_enabled: false,
+      strip_trailing_bubble_comma: false,
+      streaming_mode: "buffered",
+      part_gap_mode: "random",
+      part_gap_ms: 900,
+    },
+    modelRuntime: {
+      background_streaming_policy: "off",
+      background_temperature_locked: false,
+      thinking_empty_reply_continuation_enabled: false,
+      trim_historical_reasoning: false,
+      pre_first_token_steering_enabled: false,
+      layered_image_decay_enabled: false,
+      layered_image_active_max_edge: 1024,
+      async_subagent_research_enabled: false,
+    },
+    poke: {
+      super_poke_enabled: false,
+      super_poke_trigger_mode: "probability",
+      tool_max_times: 1,
+    },
+    qqPreReplyReaction: { enabled: false, picker_mode: "static", semantics_mode: "processing_ack" },
+    qqEmojiReact: { max_per_turn: 3, max_per_message: 3, group_rate_limit_per_min: 20, pacing_min_ms: 220, pacing_max_ms: 450 },
+    expressionSettings: { mmr_diversity_enabled: false, top_level_text_only: false },
+    layaSettings: { lane_isolation_enabled: false, foreground_max_concurrency: 4, turn_intent_bundle_enabled: false, followup_confidence_threshold: 0 },
+  });
+
+  // Label & default recommendation assertions
+  const minimal = f.api.lookupFieldByPath("conversation.presentation.prompt_minimal_persona_mode");
+  assert.equal(minimal.label, "插件规则极简去客服味模式（100% 保留原角色人设）");
+  assert.equal(minimal.optional, undefined);
+  const bgStream = f.api.lookupFieldByPath("model.background_streaming_policy");
+  assert.equal(bgStream.natural, "inherit", "background_streaming_policy MUST default/recommend inherit, never off");
+  assert.equal(bgStream.optional, true);
+
+  // L4 Ecosystem cards must cover mc, map, core, android and never include light_dual_brain
+  const ecoIds = Array.from(f.api.ECOSYSTEM_UPGRADE_LINKS, c => c.id);
+  assert.deepEqual(ecoIds, ["mc", "map", "core", "android"]);
+  assert.ok(!JSON.stringify(f.api.ECOSYSTEM_UPGRADE_LINKS).includes("light_dual_brain"));
+
+  const live = await f.api.readExperienceLiveState();
+  const diff = f.api.computeExperienceDiff(f.api.EXPERIENCE_PRESETS[1], live);
+  const html = f.api.experienceDiffDialogMarkup(f.api.EXPERIENCE_PRESETS[1], diff, { routes: live.routes, writeLayer: live.writeLayer });
+  assert.match(html, /data-exp-fold="ecosystem"/);
+  assert.match(html, /data-exp-eco-card="mc"/);
+  assert.match(html, /data-exp-eco-card="map"/);
+  assert.match(html, /data-exp-eco-card="core"/);
+  assert.match(html, /data-exp-eco-card="android"/);
+  assert.match(html, /只读指引/);
+
+  // Apply across reply, model_runtime, expression.learning, laya, poke, qq_emoji_react + undo cleanly
+  const applied = await f.api.applyExperiencePreset("natural_upgraded", {
+    liveState: live,
+    selectedKeys: new Set([
+      "conversation.presentation:prompt_minimal_persona_mode",
+      "host.model_runtime:background_streaming_policy",
+      "host.model_runtime:pre_first_token_steering_enabled",
+      "host.poke:super_poke_trigger_mode",
+      "host.qq_emoji_react:max_per_message",
+      "expression.learning:mmr_diversity_enabled",
+      "laya:lane_isolation_enabled",
+    ]),
+  });
+  assert.equal(applied.ok, true, applied.message);
+  assert.equal(f.replyLayers.role.settings.prompt_minimal_persona_mode, true);
+  assert.equal(f.groups.host.model_runtime.background_streaming_policy, "inherit");
+  assert.equal(f.groups.host.model_runtime.pre_first_token_steering_enabled, true);
+  assert.equal(f.groups.host.poke.super_poke_trigger_mode, "laya_semantic");
+  assert.equal(f.groups.host.qq_emoji_react.max_per_message, 0);
+  assert.equal(f.groups.expression.settings.mmr_diversity_enabled, true);
+  assert.equal(f.groups.laya.settings.lane_isolation_enabled, true);
+
+  const undone = await f.api.undoLastExperiencePreset();
+  assert.equal(undone.ok, true, undone.message);
+  assert.equal(f.replyLayers.role.settings.prompt_minimal_persona_mode, false);
+  assert.equal(f.groups.host.model_runtime.background_streaming_policy, "off");
+  assert.equal(f.groups.host.poke.super_poke_trigger_mode, "probability");
+  assert.equal(f.groups.expression.settings.mmr_diversity_enabled, false);
+  assert.equal(f.groups.laya.settings.lane_isolation_enabled, false);
+});
+
+test("media.layered_image_decay_enabled carries colloquial multi-image compression aliases", () => {
+  const f = fixture();
+  const item = f.api.lookupFieldByPath("media.layered_image_decay_enabled");
+  assert.ok(item, "media.layered_image_decay_enabled must be registered");
+  const aliases = f.api.settingAliases("media.layered_image_decay_enabled");
+  for (const phrase of ["多图压缩", "图片压缩", "多图清晰度", "视觉压缩"]) {
+    assert.ok(aliases.includes(phrase), `missing colloquial alias ${phrase}`);
+  }
+});
+
+test("L4 copyExperiencePath avoids Permissions Policy console error in restricted iframe", async () => {
+  function runWithEnv({ inIframe, allowAttr = null, featurePolicyAllows = null, permissionState = null, execOk = true }) {
+    const clipboardCalls = [];
+    const execCalls = [];
+    const appended = [];
+    const removed = [];
+    let restoredFocus = 0;
+    const prevBtn = { focus() { restoredFocus += 1; } };
+    const win = {
+      frameElement: allowAttr === null ? null : { getAttribute: name => (name === "allow" ? allowAttr : null) },
+    };
+    win.self = win;
+    win.top = inIframe ? {} : win;
+    const dialog = {
+      appendChild(node) { appended.push(node); },
+      removeChild(node) { removed.push(node); },
+    };
+    const doc = {
+      activeElement: prevBtn,
+      body: { appendChild(node) { appended.push(node); }, removeChild(node) { removed.push(node); } },
+      featurePolicy: featurePolicyAllows === null ? undefined : { allowsFeature: () => featurePolicyAllows },
+      createElement(tag) {
+        return {
+          tag,
+          value: "",
+          style: {},
+          attrs: {},
+          setAttribute(k, v) { this.attrs[k] = v; },
+          focus() {},
+          select() {},
+          setSelectionRange() {},
+          remove() { removed.push(this); },
+        };
+      },
+      execCommand: execOk === null ? undefined : cmd => { execCalls.push(cmd); return execOk; },
+    };
+    const nav = {
+      clipboard: {
+        async writeText(val) {
+          clipboardCalls.push(val);
+        },
+      },
+      permissions: permissionState === null ? undefined : {
+        async query() { return { state: permissionState }; },
+      },
+    };
+    vm.runInNewContext(source, { window: win, document: doc, navigator: nav });
+    return {
+      api: win.CompanionExperiencePresets,
+      dialog,
+      clipboardCalls,
+      execCalls,
+      appended,
+      removed,
+      getRestoredFocus: () => restoredFocus,
+    };
+  }
+
+  // Case 1: Restricted iframe (no allow="clipboard-write") where execCommand("copy") succeeds.
+  // Copies via temporary <textarea> inside modal dialog and NEVER invokes navigator.clipboard.writeText().
+  const c1 = runWithEnv({ inIframe: true, allowAttr: "", featurePolicyAllows: false, execOk: true });
+  assert.equal(await c1.api.copyExperiencePath("kb_auto_timeout_seconds", c1.dialog), true);
+  assert.deepEqual(c1.execCalls, ["copy"]);
+  assert.deepEqual(c1.clipboardCalls, []);
+  assert.equal(c1.appended.length, 1);
+  assert.equal(c1.appended[0].value, "kb_auto_timeout_seconds");
+  assert.equal(c1.removed.length, 1);
+  assert.equal(c1.getRestoredFocus(), 1);
+
+  // Case 2: Restricted iframe where execCommand("copy") returns false AND featurePolicy denies clipboard-write.
+  // Must NOT call navigator.clipboard.writeText() (0 Permissions Policy console error), returns false cleanly.
+  const c2 = runWithEnv({ inIframe: true, allowAttr: "", featurePolicyAllows: false, execOk: false });
+  assert.equal(await c2.api.copyExperiencePath("kb_auto_timeout_seconds", c2.dialog), false);
+  assert.deepEqual(c2.clipboardCalls, []);
+
+  // Case 3: Restricted iframe without featurePolicy API and denied/missing permissions -> still never calls writeText.
+  const c3 = runWithEnv({ inIframe: true, allowAttr: "", featurePolicyAllows: null, permissionState: "denied", execOk: false });
+  assert.equal(await c3.api.copyExperiencePath("together.background_voice_fgs_enabled", c3.dialog), false);
+  assert.deepEqual(c3.clipboardCalls, []);
+
+  // Case 4: Iframe with explicit allow="clipboard-write" and featurePolicy allowing -> falls back to writeText cleanly.
+  const c4 = runWithEnv({ inIframe: true, allowAttr: "clipboard-write; autoplay", featurePolicyAllows: true, execOk: null });
+  assert.equal(await c4.api.copyExperiencePath("kb_auto_timeout_seconds", c4.dialog), true);
+  assert.deepEqual(c4.clipboardCalls, ["kb_auto_timeout_seconds"]);
+
+  // Case 5: Top-level window without execCommand -> falls back to writeText cleanly.
+  const c5 = runWithEnv({ inIframe: false, featurePolicyAllows: true, execOk: null });
+  assert.equal(await c5.api.copyExperiencePath("kb_auto_timeout_seconds", c5.dialog), true);
+  assert.deepEqual(c5.clipboardCalls, ["kb_auto_timeout_seconds"]);
 });

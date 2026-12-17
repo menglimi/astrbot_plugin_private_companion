@@ -671,6 +671,126 @@ class HostOptionsWebAPITests(unittest.IsolatedAsyncioTestCase):
             })
             self.assertEqual(rejected["message"], "host_options_invalid", invalid_changes)
 
+    async def test_reset_and_override_fields_across_all_seven_host_groups(self):
+        from astrbot_host.host_options_api import RESETTABLE_HOST_GROUPS
+
+        expected_groups = {
+            "voice",
+            "poke",
+            "group_tool_budget",
+            "qq_pre_reply_reaction",
+            "qq_emoji_react",
+            "laya_runtime",
+            "model_runtime",
+        }
+        self.assertEqual(RESETTABLE_HOST_GROUPS, expected_groups)
+
+        current = await self.snapshot()
+        for group in expected_groups:
+            self.assertIn(group, current["override_fields"], group)
+            self.assertIn(group, current["edit_tokens"], group)
+            self.assertIn(group, current["apply_modes"], group)
+
+        # 1) model_runtime round-trip + reset (incl. top-level trim_historical_reasoning + model/media/runtime)
+        self.assertEqual(current["model_runtime"]["background_streaming_policy"], "inherit")
+        mr_saved = await self.call("model_runtime", {
+            "edit_token": current["edit_tokens"]["model_runtime"],
+            "changes": {
+                "background_streaming_policy": "on",
+                "background_temperature_locked": True,
+                "thinking_empty_reply_continuation_enabled": False,
+                "trim_historical_reasoning": False,
+                "layered_image_decay_enabled": False,
+                "layered_image_active_max_edge": 1024,
+                "pre_first_token_steering_enabled": False,
+                "async_subagent_research_enabled": False,
+                "async_subagent_max_concurrent": 5,
+                "async_subagent_timeout_seconds": 240,
+                "async_subagent_max_steps": 12,
+            },
+        })
+        self.assertEqual(mr_saved["status"], "ok", mr_saved)
+        self.assertEqual(self.config["model"]["background_streaming_policy"], "on")
+        self.assertIs(self.config["trim_historical_reasoning"], False)
+        self.assertEqual(self.config["media"]["layered_image_active_max_edge"], 1024)
+        self.assertEqual(self.config["runtime"]["async_subagent_max_steps"], 12)
+        self.assertIn("background_streaming_policy", mr_saved["data"]["override_fields"]["model_runtime"])
+        self.assertIn("trim_historical_reasoning", mr_saved["data"]["override_fields"]["model_runtime"])
+
+        mr_reset = await self.call("model_runtime", {
+            "edit_token": mr_saved["data"]["edit_tokens"]["model_runtime"],
+            "changes": {},
+            "reset": ["background_streaming_policy", "trim_historical_reasoning", "layered_image_active_max_edge"],
+        })
+        self.assertEqual(mr_reset["status"], "ok", mr_reset)
+        self.assertNotIn("background_streaming_policy", self.config.get("model", {}))
+        self.assertNotIn("trim_historical_reasoning", self.config)
+        self.assertEqual(mr_reset["data"]["model_runtime"]["background_streaming_policy"], "inherit")
+        self.assertIs(mr_reset["data"]["model_runtime"]["trim_historical_reasoning"], True)
+        self.assertEqual(mr_reset["data"]["model_runtime"]["layered_image_active_max_edge"], 640)
+
+        # 2) poke extended fields + allow_reset=True
+        poke_saved = await self.call("poke", {
+            "edit_token": mr_reset["data"]["edit_tokens"]["poke"],
+            "changes": {
+                "super_poke_enabled": True,
+                "super_poke_trigger_mode": "hybrid",
+                "tool_max_times": 3,
+                "tool_rate_limit_per_min": 20,
+                "poke_pacing_min_ms": 300,
+                "poke_pacing_max_ms": 600,
+            },
+        })
+        self.assertEqual(poke_saved["status"], "ok", poke_saved)
+        self.assertEqual(poke_saved["data"]["poke"]["super_poke_trigger_mode"], "hybrid")
+        self.assertEqual(poke_saved["data"]["poke"]["tool_max_times"], 3)
+        self.assertIn("super_poke_trigger_mode", poke_saved["data"]["override_fields"]["poke"])
+
+        poke_reset = await self.call("poke", {
+            "edit_token": poke_saved["data"]["edit_tokens"]["poke"],
+            "changes": {},
+            "reset": ["super_poke_trigger_mode", "tool_max_times"],
+        })
+        self.assertEqual(poke_reset["status"], "ok", poke_reset)
+        self.assertEqual(poke_reset["data"]["poke"]["super_poke_trigger_mode"], "laya_semantic")
+        self.assertEqual(poke_reset["data"]["poke"]["tool_max_times"], 5)
+        self.assertNotIn("super_poke_trigger_mode", poke_reset["data"]["override_fields"]["poke"])
+
+        # 3) voice, qq_pre_reply_reaction, qq_emoji_react allow_reset=True
+        voice_reset = await self.call("voice", {
+            "edit_token": poke_reset["data"]["edit_tokens"]["voice"],
+            "changes": {},
+            "reset": ["enabled"],
+        })
+        self.assertEqual(voice_reset["status"], "ok", voice_reset)
+        self.assertNotIn("enabled", voice_reset["data"]["override_fields"]["voice"])
+
+        qq_pre_saved = await self.call("qq_pre_reply_reaction", {
+            "edit_token": voice_reset["data"]["edit_tokens"]["qq_pre_reply_reaction"],
+            "changes": {"picker_mode": "static"},
+        })
+        qq_pre_reset = await self.call("qq_pre_reply_reaction", {
+            "edit_token": qq_pre_saved["data"]["edit_tokens"]["qq_pre_reply_reaction"],
+            "changes": {},
+            "reset": ["picker_mode"],
+        })
+        self.assertEqual(qq_pre_reset["status"], "ok", qq_pre_reset)
+        self.assertEqual(qq_pre_reset["data"]["qq_pre_reply_reaction"]["picker_mode"], "auto_jev")
+        self.assertNotIn("picker_mode", qq_pre_reset["data"]["override_fields"]["qq_pre_reply_reaction"])
+
+        qq_react_saved = await self.call("qq_emoji_react", {
+            "edit_token": qq_pre_reset["data"]["edit_tokens"]["qq_emoji_react"],
+            "changes": {"max_per_message": 10},
+        })
+        qq_react_reset = await self.call("qq_emoji_react", {
+            "edit_token": qq_react_saved["data"]["edit_tokens"]["qq_emoji_react"],
+            "changes": {},
+            "reset": ["max_per_message"],
+        })
+        self.assertEqual(qq_react_reset["status"], "ok", qq_react_reset)
+        self.assertEqual(qq_react_reset["data"]["qq_emoji_react"]["max_per_message"], 0)
+        self.assertNotIn("max_per_message", qq_react_reset["data"]["override_fields"]["qq_emoji_react"])
+
 
 if __name__ == "__main__":
     unittest.main()

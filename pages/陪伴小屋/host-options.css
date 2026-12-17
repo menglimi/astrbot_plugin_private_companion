@@ -49,6 +49,41 @@
   border-top: 1px solid var(--t-line);
   border-bottom: 1px solid var(--t-line);
 }
+.host-options-metrics-grid.is-two-col {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.host-options-metrics-grid + .host-options-metrics-grid {
+  border-top: 0;
+}
+.host-options-subblock {
+  display: grid;
+  gap: var(--sp-2);
+  min-width: 0;
+  padding: var(--sp-3) 0;
+  border-bottom: 1px solid var(--t-line);
+}
+.host-options-subblock .host-options-metrics-grid {
+  padding: 0;
+  border: 0;
+}
+.host-options-subhead {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--sp-1) var(--sp-3);
+  min-width: 0;
+}
+.host-options-subhead strong {
+  color: var(--t-text-strong);
+  font-size: var(--fs-tiny);
+  font-weight: 650;
+}
+.host-options-subhead small {
+  color: var(--t-text-faint);
+  font-size: var(--fs-micro);
+  line-height: 1.5;
+}
 .host-options-metric-field {
   display: grid;
   align-content: space-between;
@@ -227,7 +262,8 @@
 .host-options-replies textarea:focus-visible { outline: 2px solid var(--t-focus); outline-offset: 2px; border-color: var(--t-accent); }
 .host-options-panel [hidden] { display: none !important; }
 @media (max-width: 680px) {
-  .host-options-metrics-grid { grid-template-columns: minmax(0, 1fr); }
+  .host-options-metrics-grid,
+  .host-options-metrics-grid.is-two-col { grid-template-columns: minmax(0, 1fr); }
   .host-options-row,
   .host-options-replies { grid-template-columns: minmax(0, 1fr); gap: var(--sp-2); }
   .host-options-control { width: 100%; }
@@ -243,7 +279,8 @@
 }
 @container host-options (max-width: 560px) {
   .host-options-scope-badge { white-space: normal; text-align: left; max-width: 100%; overflow-wrap: anywhere; }
-  .host-options-metrics-grid { grid-template-columns: minmax(0, 1fr); }
+  .host-options-metrics-grid,
+  .host-options-metrics-grid.is-two-col { grid-template-columns: minmax(0, 1fr); }
   .host-options-row,
   .host-options-replies { grid-template-columns: minmax(0, 1fr); gap: var(--sp-2); }
   .host-options-control { width: 100%; }

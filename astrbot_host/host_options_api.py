@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from copy import deepcopy
-from dataclasses import asdict
+from dataclasses import asdict, fields as dataclass_fields
 import hmac
 import json
 from math import isfinite
@@ -56,7 +56,11 @@ POKE_FIELDS = frozenset(("enabled", "trigger_probability", "replies", "back_prob
                          "context_reply_enabled", "context_delay_seconds",
                          "poke_response_mode", "poke_decision_engine",
                          "super_poke_enabled", "super_poke_probability",
-                         "super_poke_times", "super_poke_cooldown_seconds"))
+                         "super_poke_times", "super_poke_cooldown_seconds",
+                         "super_poke_back_only_enabled",
+                         "super_poke_trigger_mode",
+                         "tool_max_times", "tool_rate_limit_per_min",
+                         "poke_pacing_min_ms", "poke_pacing_max_ms"))
 FORWARD_FIELDS = frozenset(("max_forwards", "max_nodes", "max_depth", "parse_nested"))
 GROUP_TOOL_BUDGET_FIELDS = frozenset(("group_max_tool_steps", "group_tool_discovery_enabled",
                                       "tool_result_compaction_preset"))
@@ -103,10 +107,92 @@ LAYA_RUNTIME_SPECS = {
 }
 LAYA_RUNTIME_FIELDS = frozenset(LAYA_RUNTIME_SPECS)
 
+# Model & runtime global knobs exposed for Smart Upgrade and lossless undo.
+# section_name=None denotes a top-level plugin config key.
+MODEL_RUNTIME_SPECS = {
+    "background_streaming_policy": ("model", "background_streaming_policy", "enum", ("inherit", "on", "off"), None, "inherit"),
+    "background_temperature_locked": ("model", "background_temperature_locked", "bool", None, None, False),
+    "thinking_empty_reply_continuation_enabled": ("model", "thinking_empty_reply_continuation_enabled", "bool", None, None, True),
+    "trim_historical_reasoning": (None, "trim_historical_reasoning", "bool", None, None, True),
+    "layered_image_decay_enabled": ("media", "layered_image_decay_enabled", "bool", None, None, True),
+    "layered_image_active_max_edge": ("media", "layered_image_active_max_edge", "int", 256, 2048, 640),
+    "pre_first_token_steering_enabled": ("runtime", "pre_first_token_steering_enabled", "bool", None, None, True),
+    "async_subagent_research_enabled": ("runtime", "async_subagent_research_enabled", "bool", None, None, True),
+    "async_subagent_max_concurrent": ("runtime", "async_subagent_max_concurrent", "int", 1, 8, 3),
+    "async_subagent_timeout_seconds": ("runtime", "async_subagent_timeout_seconds", "int", 15, 600, 180),
+    "async_subagent_max_steps": ("runtime", "async_subagent_max_steps", "int", 1, 20, 8),
+}
+MODEL_RUNTIME_FIELDS = frozenset(MODEL_RUNTIME_SPECS)
+RESETTABLE_HOST_GROUPS = frozenset((
+    "voice",
+    "poke",
+    "group_tool_budget",
+    "qq_pre_reply_reaction",
+    "qq_emoji_react",
+    "laya_runtime",
+    "model_runtime",
+))
+
+
+_POKE_POLICY_FIELDS = frozenset(f.name for f in dataclass_fields(PokePolicy))
+_EXTENDED_POKE_TRIGGER_MODES = frozenset(("laya_semantic", "hybrid", "probability"))
+
+
+def _validate_and_parse_poke(raw_poke):
+    if raw_poke is None:
+        raw_poke = {}
+    if type(raw_poke) is not dict:
+        raise ValueError("poke settings must be a mapping")
+    if set(raw_poke) - POKE_FIELDS:
+        raise ValueError("poke settings contain unknown fields")
+    back_only = raw_poke.get("super_poke_back_only_enabled", False)
+    trigger_mode = raw_poke.get("super_poke_trigger_mode", "laya_semantic")
+    tool_max = raw_poke.get("tool_max_times", 5)
+    tool_rate = raw_poke.get("tool_rate_limit_per_min", 12)
+    pace_min = raw_poke.get("poke_pacing_min_ms", 350)
+    pace_max = raw_poke.get("poke_pacing_max_ms", 700)
+    if (
+        type(back_only) is not bool
+        or type(trigger_mode) is not str
+        or trigger_mode not in _EXTENDED_POKE_TRIGGER_MODES
+        or type(tool_max) is not int or not 1 <= tool_max <= 5
+        or type(tool_rate) is not int or not 0 <= tool_rate <= 60
+        or type(pace_min) is not int or not 100 <= pace_min <= 2000
+        or type(pace_max) is not int or not 100 <= pace_max <= 3000
+        or pace_min > pace_max
+    ):
+        raise ValueError("extended poke settings are invalid")
+    core_section = {k: v for k, v in raw_poke.items() if k in _POKE_POLICY_FIELDS}
+    return PokePolicy.parse(core_section)
+
+
+def _spec_runtime_view(config, specs):
+    """Read typed knobs declared in a spec map; malformed stored values fall back to defaults."""
+    view = {}
+    for name, (section_name, key, kind, low, high, default) in specs.items():
+        if section_name is None:
+            value = config.get(key, default)
+        else:
+            section = config.get(section_name)
+            value = section.get(key, default) if isinstance(section, dict) else default
+        if not _laya_runtime_value_ok(kind, value, low, high):
+            value = default
+        view[name] = float(value) if kind in ("unit", "open_unit") else value
+    return view
+
+
+def _spec_override_fields(config, specs):
+    return sorted(
+        name for name, (section_name, key, *_) in specs.items()
+        if (key in config if section_name is None else (isinstance(config.get(section_name), dict) and key in config[section_name]))
+    )
+
 
 def _laya_runtime_value_ok(kind, value, low, high):
     if kind == "bool":
         return type(value) is bool
+    if kind == "enum":
+        return type(value) is str and value in low
     if kind == "int":
         return type(value) is int and low <= value <= high
     if type(value) not in (int, float) or not isfinite(value):
@@ -116,14 +202,12 @@ def _laya_runtime_value_ok(kind, value, low, high):
 
 def _laya_runtime_view(config):
     """Read the Laya runtime knobs; malformed stored values fall back to their defaults."""
-    view = {}
-    for name, (section_name, key, kind, low, high, default) in LAYA_RUNTIME_SPECS.items():
-        section = config.get(section_name)
-        value = section.get(key, default) if isinstance(section, dict) else default
-        if not _laya_runtime_value_ok(kind, value, low, high):
-            value = default
-        view[name] = float(value) if kind in ("unit", "open_unit") else value
-    return view
+    return _spec_runtime_view(config, LAYA_RUNTIME_SPECS)
+
+
+def _model_runtime_view(config):
+    """Read model & runtime knobs exposed to Smart Upgrade and host options."""
+    return _spec_runtime_view(config, MODEL_RUNTIME_SPECS)
 
 
 def _apply_live_semantic_debounce(controller):
@@ -146,7 +230,7 @@ def _apply_live_semantic_debounce(controller):
                 pass
 
 
-def _document(raw):
+def _document(raw, *, allow_reset=False):
     def unique(pairs):
         result = {}
         for key, value in pairs:
@@ -157,10 +241,13 @@ def _document(raw):
 
     value = json.loads(raw.decode("utf-8"), object_pairs_hook=unique,
                        parse_constant=lambda _: (_ for _ in ()).throw(ValueError("nonfinite value")))
-    if type(value) is not dict or set(value) != {"edit_token", "changes"}:
+    if type(value) is not dict or set(value) - ({"reset"} if allow_reset else set()) != {"edit_token", "changes"}:
         raise ValueError("unexpected fields")
+    reset = value.get("reset", [])
     if (type(value["edit_token"]) is not str or len(value["edit_token"]) != 64
-            or type(value["changes"]) is not dict or not value["changes"]):
+            or type(value["changes"]) is not dict or type(reset) is not list
+            or (not value["changes"] and not reset) or any(type(key) is not str for key in reset)
+            or set(reset).intersection(value["changes"]) or len(set(reset)) != len(reset)):
         raise ValueError("invalid edit token or changes")
     return value
 
@@ -183,6 +270,8 @@ class HostOptionsWebAPI:
                  "Save QQ emoji react tool settings"),
                 (PREFIX + "/laya_runtime", self.laya_runtime, ["POST"],
                  "Save Laya Control Center runtime thresholds"),
+                (PREFIX + "/model_runtime", self.model_runtime, ["POST"],
+                 "Save model and runtime defaults"),
                 (PREFIX + "/balance", self.balance_status, ["GET"], "Read service balance source status"),
                 (PREFIX + "/balance", self.balance, ["POST"], "Save service balance source"),
                 (PREFIX + "/balance/test", self.balance_test, ["POST"], "Test a service balance source"),
@@ -221,7 +310,7 @@ class HostOptionsWebAPI:
             voice_switches = {key: voice_config.get(key, False) for key in VOICE_SWITCHES}
             if any(type(value) is not bool for value in voice_switches.values()):
                 raise ValueError("voice switches must be boolean")
-            poke_policy = PokePolicy.parse(config.get("poke"))
+            poke_policy = _validate_and_parse_poke(config.get("poke"))
             runtime_config = self._config_group(config, "runtime")
             defaults = ForwardIntakePolicy()
             forward_policy = ForwardIntakePolicy(
@@ -250,6 +339,7 @@ class HostOptionsWebAPI:
         voice = {**voice_switches, "probability": policy.probability,
                  "private_probability": policy.private_probability,
                  "group_probability": policy.group_probability}
+        raw_poke = config.get("poke") if isinstance(config.get("poke"), dict) else {}
         poke = {"enabled": poke_policy.enabled, "trigger_probability": poke_policy.trigger_probability,
                 "replies": list(poke_policy.replies), "back_probability": poke_policy.back_probability,
                 "back_times": poke_policy.back_times, "model_reply_enabled": poke_policy.model_reply_enabled,
@@ -261,7 +351,36 @@ class HostOptionsWebAPI:
                 "super_poke_enabled": poke_policy.super_poke_enabled,
                 "super_poke_probability": poke_policy.super_poke_probability,
                 "super_poke_times": poke_policy.super_poke_times,
-                "super_poke_cooldown_seconds": poke_policy.super_poke_cooldown_seconds}
+                "super_poke_cooldown_seconds": poke_policy.super_poke_cooldown_seconds,
+                "super_poke_back_only_enabled": getattr(
+                    poke_policy, "super_poke_back_only_enabled",
+                    bool(raw_poke.get("super_poke_back_only_enabled", False)),
+                ),
+                "super_poke_trigger_mode": getattr(
+                    poke_policy, "super_poke_trigger_mode",
+                    raw_poke.get("super_poke_trigger_mode", "laya_semantic")
+                    if raw_poke.get("super_poke_trigger_mode") in ("laya_semantic", "hybrid", "probability")
+                    else "laya_semantic",
+                ),
+                "tool_max_times": getattr(
+                    poke_policy, "tool_max_times",
+                    raw_poke.get("tool_max_times", 5) if type(raw_poke.get("tool_max_times")) is int else 5,
+                ),
+                "tool_rate_limit_per_min": getattr(
+                    poke_policy, "tool_rate_limit_per_min",
+                    raw_poke.get("tool_rate_limit_per_min", 12)
+                    if type(raw_poke.get("tool_rate_limit_per_min")) is int else 12,
+                ),
+                "poke_pacing_min_ms": getattr(
+                    poke_policy, "poke_pacing_min_ms",
+                    raw_poke.get("poke_pacing_min_ms", 350)
+                    if type(raw_poke.get("poke_pacing_min_ms")) is int else 350,
+                ),
+                "poke_pacing_max_ms": getattr(
+                    poke_policy, "poke_pacing_max_ms",
+                    raw_poke.get("poke_pacing_max_ms", 700)
+                    if type(raw_poke.get("poke_pacing_max_ms")) is int else 700,
+                )}
         forward_intake = asdict(forward_policy)
         raw_qq_reaction = self._config_group(config, "qq_pre_reply_reaction")
         parsed_qq_reaction = read_qq_pre_reply_reaction_settings({"qq_pre_reply_reaction": raw_qq_reaction})
@@ -279,6 +398,16 @@ class HostOptionsWebAPI:
         raw_qq_emoji_react = self._config_group(config, "qq_emoji_react")
         qq_emoji_react = read_qq_emoji_react_settings({"qq_emoji_react": raw_qq_emoji_react})
         laya_runtime = _laya_runtime_view(config)
+        model_runtime = _model_runtime_view(config)
+        overrides = {
+            "voice": sorted(VOICE_FIELDS.intersection(voice_config)),
+            "poke": sorted(POKE_FIELDS.intersection(raw_poke)),
+            "qq_pre_reply_reaction": sorted(QQ_REACTION_FIELDS.intersection(raw_qq_reaction)),
+            "qq_emoji_react": sorted(QQ_EMOJI_REACT_FIELDS.intersection(raw_qq_emoji_react)),
+            "group_tool_budget": sorted(GROUP_TOOL_BUDGET_FIELDS.intersection(runtime_config)),
+            "laya_runtime": _spec_override_fields(config, LAYA_RUNTIME_SPECS),
+            "model_runtime": _spec_override_fields(config, MODEL_RUNTIME_SPECS),
+        }
         raw_dsh = config.get("dsh_tasks")
         dsh_tasks = {"enabled": isinstance(raw_dsh, dict) and raw_dsh.get("enabled") is True}
         installation_id = self.controller.runtime.installation_id
@@ -325,16 +454,25 @@ class HostOptionsWebAPI:
                 "qq_emoji_react": qq_emoji_react,
                 "service_balance": balance,
                 "laya_runtime": laya_runtime,
+                "model_runtime": model_runtime,
                 "dsh_tasks": dsh_tasks,
                 "forward_bounds": {"max_forwards": MAX_FORWARDS, "max_nodes": MAX_NODES, "max_depth": MAX_DEPTH},
+                "override_fields": overrides,
                 "group_tool_budget_bounds": {"max_steps": GROUP_MAX_TOOL_STEPS_MAX},
-                "edit_tokens": {"voice": digest([installation_id, "voice_reply", voice]),
-                                "poke": digest([installation_id, "poke", poke]),
+                "edit_tokens": {"voice": digest([installation_id, "voice_reply", voice, overrides["voice"]]),
+                                "poke": digest([installation_id, "poke", poke, overrides["poke"]]),
                                 "forward_intake": digest([installation_id, "forward_intake", forward_intake]),
-                                "group_tool_budget": digest([installation_id, "group_tool_budget", group_tool_budget]),
-                                "qq_pre_reply_reaction": digest([installation_id, "qq_pre_reply_reaction", qq_pre_reply_reaction]),
-                                "qq_emoji_react": digest([installation_id, "qq_emoji_react", qq_emoji_react]),
-                                "laya_runtime": digest([installation_id, "laya_runtime", laya_runtime]),
+                                "group_tool_budget": digest([installation_id, "group_tool_budget", group_tool_budget,
+                                                             overrides["group_tool_budget"]]),
+                                "qq_pre_reply_reaction": digest([installation_id, "qq_pre_reply_reaction",
+                                                                 qq_pre_reply_reaction,
+                                                                 overrides["qq_pre_reply_reaction"]]),
+                                "qq_emoji_react": digest([installation_id, "qq_emoji_react", qq_emoji_react,
+                                                          overrides["qq_emoji_react"]]),
+                                "laya_runtime": digest([installation_id, "laya_runtime", laya_runtime,
+                                                        overrides["laya_runtime"]]),
+                                "model_runtime": digest([installation_id, "model_runtime", model_runtime,
+                                                         overrides["model_runtime"]]),
                                 "balance": balance["edit_token"]},
                 "apply_modes": {"voice": "restart_host", "poke": "immediate",
                                 "forward_intake": "immediate_next_input",
@@ -342,6 +480,7 @@ class HostOptionsWebAPI:
                                 "qq_pre_reply_reaction": "immediate",
                                 "qq_emoji_react": "immediate",
                                 "laya_runtime": "immediate_next_input",
+                                "model_runtime": "immediate_next_input",
                                 "balance": "immediate"}}
 
     def read_balance_config_cached(self, *, bypass_cache: bool = False):
@@ -396,10 +535,11 @@ class HostOptionsWebAPI:
                 raw = await request.body()
                 if len(raw) > (65536 if group == "balance" else 8192):
                     raise ValueError("request is too large")
-                data = _document(raw)
+                data = _document(raw, allow_reset=group in RESETTABLE_HOST_GROUPS)
                 result = Outcome.success(WeatherHostSettings(self.controller).configure(data)
                     if group == "weather" else self._configure(operator, group, data))
-                invalidate_perception_cache(self.controller, "balance_config", "native_perception")
+                cache_keys = ("model", "balance_config", "native_perception") if group == "model_runtime" else ("balance_config", "native_perception")
+                invalidate_perception_cache(self.controller, *cache_keys)
                 return outcome_response(result)
         except TaskError as error:
             return outcome_response(Outcome.failed(error.code, str(error)))
@@ -410,23 +550,26 @@ class HostOptionsWebAPI:
 
     def _configure(self, operator, group, data):
         if group not in {"voice", "poke", "forward_intake", "group_tool_budget", "qq_pre_reply_reaction", "qq_emoji_react",
-                         "laya_runtime", "balance"}:
+                         "laya_runtime", "model_runtime", "balance"}:
             raise TaskError("host_options_request_invalid", "unknown host settings group")
         current = self._view()
         token = current["edit_tokens"][group]
         if data["edit_token"] != token:
             raise TaskError("host_options_conflict", "settings changed in another editor; reload before saving")
         changes = data["changes"]
+        reset = data.get("reset", ())
         if group == "balance":
             return self._configure_balance(changes)
         if group == "laya_runtime":
-            return self._configure_laya_runtime(changes)
+            return self._configure_laya_runtime(changes, reset)
+        if group == "model_runtime":
+            return self._configure_model_runtime(changes, reset)
         allowed = {"voice": VOICE_FIELDS, "poke": POKE_FIELDS,
                    "forward_intake": FORWARD_FIELDS,
                    "group_tool_budget": GROUP_TOOL_BUDGET_FIELDS,
                    "qq_pre_reply_reaction": QQ_REACTION_FIELDS,
                    "qq_emoji_react": QQ_EMOJI_REACT_FIELDS}[group]
-        if set(changes) - allowed:
+        if set(changes).union(reset) - allowed:
             raise TaskError("host_options_request_invalid", "only the listed host settings can be changed here")
 
         candidate = deepcopy(dict(self.controller.config))
@@ -434,6 +577,8 @@ class HostOptionsWebAPI:
             section = candidate.setdefault("qq_emoji_react", {})
             if type(section) is not dict:
                 raise TaskError("host_options_invalid", "the QQ emoji react section has an invalid shape")
+            for field in reset:
+                section.pop(field, None)
             normalized_changes = {}
             for key, value in changes.items():
                 if key == "allow_private":
@@ -448,8 +593,9 @@ class HostOptionsWebAPI:
                             f"QQ emoji react {key} must be an integer between {low} and {high}",
                         )
                     normalized_changes[key] = value
-            effective_min = normalized_changes.get("pacing_min_ms", current["qq_emoji_react"]["pacing_min_ms"])
-            effective_max = normalized_changes.get("pacing_max_ms", current["qq_emoji_react"]["pacing_max_ms"])
+            baseline_after_reset = read_qq_emoji_react_settings({"qq_emoji_react": section})
+            effective_min = normalized_changes.get("pacing_min_ms", baseline_after_reset["pacing_min_ms"])
+            effective_max = normalized_changes.get("pacing_max_ms", baseline_after_reset["pacing_max_ms"])
             if effective_min > effective_max:
                 raise TaskError("host_options_invalid", "QQ emoji react pacing_min_ms must not exceed pacing_max_ms")
             section.update(normalized_changes)
@@ -462,6 +608,8 @@ class HostOptionsWebAPI:
             section = candidate.setdefault("runtime", {})
             if type(section) is not dict:
                 raise TaskError("host_options_invalid", "the runtime settings section has an invalid shape")
+            for field in reset:
+                section.pop(field, None)
             if "group_max_tool_steps" in changes:
                 steps = changes["group_max_tool_steps"]
                 if type(steps) is not int or not 0 <= steps <= GROUP_MAX_TOOL_STEPS_MAX:
@@ -495,6 +643,8 @@ class HostOptionsWebAPI:
             section = candidate.setdefault("qq_pre_reply_reaction", {})
             if type(section) is not dict:
                 raise TaskError("host_options_invalid", "the QQ pre-reply reaction section has an invalid shape")
+            for field in reset:
+                section.pop(field, None)
             normalized_changes = {}
             for key, value in changes.items():
                 if key in ("enabled", "clear_after_reply", "turn_note_enabled"):
@@ -542,6 +692,8 @@ class HostOptionsWebAPI:
             section = candidate.setdefault("voice_reply", {})
             if type(section) is not dict:
                 raise TaskError("host_options_invalid", "a host settings section has an invalid shape")
+            for field in reset:
+                section.pop(field, None)
             section.update(changes)
             if any(key in changes and type(changes[key]) is not bool for key in VOICE_SWITCHES):
                 raise TaskError("host_options_invalid", "voice switches must be boolean")
@@ -565,6 +717,8 @@ class HostOptionsWebAPI:
                 section = candidate.setdefault("poke", {})
                 if type(section) is not dict:
                     raise TaskError("host_options_invalid", "a host settings section has an invalid shape")
+                for field in reset:
+                    section.pop(field, None)
                 section.update(changes)
             else:
                 section = candidate.setdefault("runtime", {})
@@ -589,7 +743,7 @@ class HostOptionsWebAPI:
                 apply_mode = "immediate_next_input"
             if group == "poke":
                 try:
-                    policy = PokePolicy.parse(section)
+                    policy = _validate_and_parse_poke(section)
                 except (TypeError, ValueError) as error:
                     raise TaskError("host_options_invalid", "check the received-poke replies, probabilities and back count") from error
                 apply_mode = "immediate"
@@ -624,17 +778,25 @@ class HostOptionsWebAPI:
                         bridge.forward_intake = policy
         return {"saved": True, "apply_mode": apply_mode, **self._view()}
 
-    def _configure_laya_runtime(self, changes):
-        if set(changes) - LAYA_RUNTIME_FIELDS:
+    def _configure_laya_runtime(self, changes, reset=()):
+        if set(changes).union(reset) - LAYA_RUNTIME_FIELDS:
             raise TaskError("host_options_request_invalid", "only the listed Laya runtime settings can be changed here")
         candidate = deepcopy(dict(self.controller.config))
+        for name in reset:
+            section_name, key, *_ = LAYA_RUNTIME_SPECS[name]
+            section = candidate.get(section_name)
+            if type(section) is dict:
+                section.pop(key, None)
         for name, value in changes.items():
             section_name, key, kind, low, high, _default = LAYA_RUNTIME_SPECS[name]
             if not _laya_runtime_value_ok(kind, value, low, high):
-                bounds = "true or false" if kind == "bool" else (
-                    f"an integer between {low} and {high}" if kind == "int"
+                bounds = (
+                    "true or false" if kind == "bool"
+                    else f"one of {', '.join(low)}" if kind == "enum"
+                    else f"an integer between {low} and {high}" if kind == "int"
                     else f"a number greater than {low} and at most {high}" if kind == "open_unit"
-                    else f"a number between {low} and {high}")
+                    else f"a number between {low} and {high}"
+                )
                 raise TaskError("host_options_invalid", f"{name} must be {bounds}")
             section = candidate.setdefault(section_name, {})
             if type(section) is not dict:
@@ -650,8 +812,49 @@ class HostOptionsWebAPI:
         settings_error = getattr(self.controller, "settings_error", None)
         if settings_error is not None:
             raise TaskError(settings_error.code, str(settings_error))
-        if any(LAYA_RUNTIME_SPECS[name][0] == "private_debounce_semantic" for name in changes):
+        if any(LAYA_RUNTIME_SPECS[name][0] == "private_debounce_semantic" for name in set(changes).union(reset)):
             _apply_live_semantic_debounce(self.controller)
+        return {"saved": True, "apply_mode": "immediate_next_input", **self._view()}
+
+    def _configure_model_runtime(self, changes, reset=()):
+        if set(changes).union(reset) - MODEL_RUNTIME_FIELDS:
+            raise TaskError("host_options_request_invalid", "only the listed model and runtime settings can be changed here")
+        candidate = deepcopy(dict(self.controller.config))
+        for name in reset:
+            section_name, key, *_ = MODEL_RUNTIME_SPECS[name]
+            if section_name is None:
+                candidate.pop(key, None)
+            else:
+                section = candidate.get(section_name)
+                if type(section) is dict:
+                    section.pop(key, None)
+        for name, value in changes.items():
+            section_name, key, kind, low, high, _default = MODEL_RUNTIME_SPECS[name]
+            if not _laya_runtime_value_ok(kind, value, low, high):
+                bounds = (
+                    "true or false" if kind == "bool"
+                    else f"one of {', '.join(low)}" if kind == "enum"
+                    else f"an integer between {low} and {high}" if kind == "int"
+                    else f"a number between {low} and {high}"
+                )
+                raise TaskError("host_options_invalid", f"{name} must be {bounds}")
+            if section_name is None:
+                candidate[key] = float(value) if kind in ("unit", "open_unit") else value
+            else:
+                section = candidate.setdefault(section_name, {})
+                if type(section) is not dict:
+                    raise TaskError("host_options_invalid", f"the {section_name} settings section has an invalid shape")
+                section[key] = float(value) if kind in ("unit", "open_unit") else value
+        save = getattr(self.controller, "save_plugin_config", None)
+        if not callable(save):
+            raise TaskError("host_options_save_unavailable", "restart with Dashboard configuration support")
+        save(candidate)
+        refresh = getattr(self.controller, "refresh_settings", None)
+        if callable(refresh):
+            refresh()
+        settings_error = getattr(self.controller, "settings_error", None)
+        if settings_error is not None:
+            raise TaskError(settings_error.code, str(settings_error))
         return {"saved": True, "apply_mode": "immediate_next_input", **self._view()}
 
     def _configure_balance(self, changes):
@@ -833,6 +1036,9 @@ class HostOptionsWebAPI:
 
     async def laya_runtime(self):
         return await self._run("laya_runtime")
+
+    async def model_runtime(self):
+        return await self._run("model_runtime")
 
     async def balance(self):
         return await self._run("balance")

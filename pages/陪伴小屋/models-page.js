@@ -4449,12 +4449,14 @@ window.CompanionModelsPage = (() => {
     api_key: "", proxy: String(data.proxy ?? ""), timeout_seconds: Number(data.timeout_seconds) || 20,
     followup_confidence_threshold: Math.max(0, Math.min(100, Number(data.followup_confidence_threshold) || 0)),
     turn_intent_bundle_enabled: data.turn_intent_bundle_enabled === true,
+    lane_isolation_enabled: data.lane_isolation_enabled !== false,
+    foreground_max_concurrency: Math.max(1, Math.min(32, Number.isFinite(Number(data.foreground_max_concurrency)) ? Math.round(Number(data.foreground_max_concurrency)) : 8)),
     decision_fields: Object.fromEntries(LAYA_DECISION_FIELDS.map(([key]) => [key, data.decision_fields?.[key] !== false]))});
   const layaProxyValue = l => String(l.draft?.proxy ?? "").trim();
   const layaChanges = l => { const changes = {};
     if (!l.data || !l.draft) return changes;
     const saved = layaDraftFrom(l.data);
-    ["enabled", "mode", "astrbot_provider_id", "request_format", "remote_model", "endpoint", "timeout_seconds", "local_model_path", "followup_confidence_threshold", "turn_intent_bundle_enabled"].forEach(key => {
+    ["enabled", "mode", "astrbot_provider_id", "request_format", "remote_model", "endpoint", "timeout_seconds", "local_model_path", "followup_confidence_threshold", "turn_intent_bundle_enabled", "lane_isolation_enabled", "foreground_max_concurrency"].forEach(key => {
       if (l.draft[key] !== saved[key]) changes[key] = l.draft[key]; });
     if (LAYA_DECISION_FIELDS.some(([key]) => l.draft.decision_fields[key] !== saved.decision_fields[key]))
       changes.decision_fields = l.draft.decision_fields;
@@ -4693,11 +4695,14 @@ window.CompanionModelsPage = (() => {
       /* 先让失败原因可见，再补拉运行记录，避免日志读取拖住错误提示。 */
       render(); await layaRefreshQuiet(s, ticket); }
     finally { l.busy = false; if (current(ticket, s)) render(); } }
-  function layaField(l, key, label, hint, type = "text", badge = "", extraClass = "") {
+  function layaField(l, key, label, hint, type = "text", badge = "", extraClass = "", attrs = null) {
     const value = l.draft?.[key] ?? "", disabled = l.loading || l.busy;
     const cls = `model-fd model-laya-fd${extraClass ? " " + extraClass : ""}`;
     if (type === "bool") return `<label class="${cls}"><span class="model-laya-label"><span>${label}</span>${badge}</span><div class="model-laya-control"><span class="model-switch"><input type="checkbox" data-laya-field="${key}" ${value ? "checked" : ""} ${disabled ? "disabled" : ""}><i></i></span></div>${hint ? `<small class="model-laya-help">${hint}</small>` : ""}</label>`;
-    return `<label class="${cls}"><span class="model-laya-label"><span>${label}</span>${badge}</span><div class="model-laya-control"><input type="${type}" data-laya-field="${key}" value="${esc(value)}" ${disabled ? "disabled" : ""}></div>${hint ? `<small class="model-laya-help">${hint}</small>` : ""}</label>`;
+    const attrStr = attrs && typeof attrs === "object"
+      ? Object.entries(attrs).filter(([, v]) => v !== undefined && v !== null && v !== "").map(([k, v]) => ` ${k}="${esc(v)}"`).join("")
+      : typeof attrs === "string" && attrs.trim() ? ` ${attrs.trim()}` : "";
+    return `<label class="${cls}"><span class="model-laya-label"><span>${label}</span>${badge}</span><div class="model-laya-control"><input type="${type}" data-laya-field="${key}" value="${esc(value)}"${attrStr} ${disabled ? "disabled" : ""}></div>${hint ? `<small class="model-laya-help">${hint}</small>` : ""}</label>`;
   }
   function layaPercentField(l, key, label, hint) {
     const value = l.draft?.[key] ?? 0, disabled = l.loading || l.busy;
@@ -4810,8 +4815,14 @@ window.CompanionModelsPage = (() => {
     </section>`;
   }
   async function layaCopyInstall(s, field) { const command = layaSanitizeCommand(s.laya.data?.[field || "install_command"] || ""); if (!command) return;
-    try { await navigator.clipboard.writeText(command); s.laya.notice = field === "torch_install_command" ? "已复制 CUDA 版 PyTorch 安装命令；请按驱动确认 cu128 是否兼容，安装后重启 AstrBot。" : field === "remote_start_command" ? "已复制 Laya 服务启动命令。" : field === "remote_install_command" ? "已复制远程 Laya 服务依赖安装命令。" : "已复制当前 AstrBot Python 环境的安装命令。安装后重启 AstrBot，再刷新状态。"; s.laya.bad = false; }
-    catch { s.laya.notice = "无法访问剪贴板，请选中并复制下方命令。"; s.laya.bad = false; } render(); }
+    let copied = false;
+    if (typeof window !== "undefined" && typeof window.CompanionClipboard?.copyText === "function") {
+      copied = await window.CompanionClipboard.copyText(command);
+    } else if (typeof navigator !== "undefined" && typeof navigator?.clipboard?.writeText === "function") {
+      try { await navigator.clipboard.writeText(command); copied = true; } catch { copied = false; }
+    }
+    if (copied) { s.laya.notice = field === "torch_install_command" ? "已复制 CUDA 版 PyTorch 安装命令；请按驱动确认 cu128 是否兼容，安装后重启 AstrBot。" : field === "remote_start_command" ? "已复制 Laya 服务启动命令。" : field === "remote_install_command" ? "已复制远程 Laya 服务依赖安装命令。" : "已复制当前 AstrBot Python 环境的安装命令。安装后重启 AstrBot，再刷新状态。"; s.laya.bad = false; }
+    else { s.laya.notice = "无法访问剪贴板，请选中并复制下方命令。"; s.laya.bad = false; } render(); }
   function layaResult(result) { if (!result) return ""; if (result.status === "testing") return '<div class="model-notice">正在等待 Laya…</div>'; if (result.status === "skipped") return `<div class="model-notice">本次未调用 Laya：${esc(result.reason || "程序规则已处理")}</div>`;
     if (result.status !== "ok") return `<div class="model-notice error">${esc(layaErrorText(result, "Laya 结果未知。"))}</div>`;
     const decision = result.decision; if (!decision) return "";
@@ -5045,7 +5056,7 @@ window.CompanionModelsPage = (() => {
           <header class="model-laya-section-head">
             <div><h4>运行与阈值调优</h4><span>设置请求超时、可选代理与连续接话门槛</span></div>
           </header>
-          <div class="model-laya-fields">${layaField(l, "timeout_seconds", "调用超时（秒）", "用于本地推理或远程连接，不参与语义判断", "number")}${needsManualConn ? layaField(l, "proxy", "代理地址", proxyHint, "text", proxyBadge) : ""}${layaPercentField(l, "followup_confidence_threshold", "连续接话置信阈值", "0 关闭；仅约束非点名续接。Laya 行动概率低于此值时改为旁听，建议从 40–55% 起按日志校准")}${layaField(l, "turn_intent_bundle_enabled", "单次意图汇总路由", "启用 Laya 时在单次推理内并行输出语气、媒体、记忆与贴纸偏好，减少固定关键词误判", "bool")}</div>
+          <div class="model-laya-fields">${layaField(l, "timeout_seconds", "调用超时（秒）", "用于本地推理或远程连接，不参与语义判断", "number", "", "", {min: 1, max: 300, step: 0.5, inputmode: "decimal"})}${needsManualConn ? layaField(l, "proxy", "代理地址", proxyHint, "text", proxyBadge) : ""}${layaPercentField(l, "followup_confidence_threshold", "连续接话置信阈值", "0 关闭；仅约束非点名续接。Laya 行动概率低于此值时改为旁听，建议从 40–55% 起按日志校准")}${layaField(l, "turn_intent_bundle_enabled", "单次意图汇总路由", "启用 Laya 时在单次推理内并行输出语气、媒体、记忆与贴纸偏好，减少固定关键词误判", "bool")}${layaField(l, "lane_isolation_enabled", "前后台车道硬隔离", "默认开启（推荐）。将前台实时聊天与后台批量任务隔离开来，后台重活绝不阻塞前台秒回", "bool")}${layaField(l, "foreground_max_concurrency", "前台并行决策槽位上限", "前台实时聊天车道允许同时发起的决策并发数（1–32，默认 8）", "number", "", "", {min: 1, max: 32, step: 1, inputmode: "numeric"})}</div>
         </section>
         <section class="model-laya-section model-laya-decisions${enabledNow ? "" : " is-muted"}" aria-label="决策分类配置">
           <header class="model-laya-section-head">
@@ -5107,7 +5118,9 @@ window.CompanionModelsPage = (() => {
     const value = t.type === "checkbox" ? t.checked : t.type === "number" ? t.valueAsNumber : t.value;
     l.draft[key] = key === "followup_confidence_threshold"
       ? Math.max(0, Math.min(100, Number.isFinite(Number(value)) ? Math.round(Number(value)) : 0))
-      : value;
+      : key === "foreground_max_concurrency"
+        ? Math.max(1, Math.min(32, Number.isFinite(Number(value)) ? Math.round(Number(value)) : 8))
+        : value;
     if (key === "followup_confidence_threshold") {
       const clamped = l.draft[key];
       const rangeEl = root?.querySelector?.(`[data-laya-range="${key}"]`);
@@ -8008,7 +8021,8 @@ window.CompanionModelsPage = (() => {
     if (s.laya && layaDirty(s.laya)) {
       const labels = {enabled:'启用决策', mode:'运行方式', endpoint:'服务地址', local_model_path:'本地模型路径',
         remote_model:'判断模型名', api_key:'API Key', proxy:'代理地址', timeout_seconds:'请求超时',
-        followup_confidence_threshold:'连续接话置信阈值', turn_intent_bundle_enabled:'单次意图汇总路由'};
+        followup_confidence_threshold:'连续接话置信阈值', turn_intent_bundle_enabled:'单次意图汇总路由',
+        lane_isolation_enabled:'前后台车道硬隔离', foreground_max_concurrency:'前台并行决策槽位上限'};
       for (const name of Object.keys(layaChanges(s.laya))) {
         if (name === 'decision_fields') changed.push(...LAYA_DECISION_FIELDS.filter(([key]) =>
           s.laya.draft.decision_fields[key] !== (s.laya.data.decision_fields?.[key] !== false)).map(([, label]) => `Laya · ${label}`));
