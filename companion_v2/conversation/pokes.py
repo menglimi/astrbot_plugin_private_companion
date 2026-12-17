@@ -183,6 +183,7 @@ class PokePolicy:
     tool_rate_limit_per_min: int = DEFAULT_TOOL_RATE_LIMIT_PER_MIN
     poke_pacing_min_ms: int = DEFAULT_POKE_PACING_MIN_MS
     poke_pacing_max_ms: int = DEFAULT_POKE_PACING_MAX_MS
+    super_poke_back_only_enabled: bool = False
 
     @classmethod
     def parse(cls, value):
@@ -193,7 +194,7 @@ class PokePolicy:
                 "model_reply_enabled", "model_reply_probability",
                 "context_reply_enabled", "context_delay_seconds",
                 "poke_response_mode", "poke_decision_engine",
-                "super_poke_enabled", "super_poke_probability",
+                "super_poke_enabled", "super_poke_back_only_enabled", "super_poke_probability",
                 "super_poke_times", "super_poke_cooldown_seconds",
                 "super_poke_trigger_mode", "tool_max_times", "tool_rate_limit_per_min",
                 "poke_pacing_min_ms", "poke_pacing_max_ms"}:
@@ -206,6 +207,7 @@ class PokePolicy:
         poke_response_mode = value.get("poke_response_mode", DEFAULT_POKE_RESPONSE_MODE)
         poke_decision_engine = value.get("poke_decision_engine", DEFAULT_POKE_DECISION_ENGINE)
         super_poke_enabled = value.get("super_poke_enabled", False)
+        super_poke_back_only_enabled = value.get("super_poke_back_only_enabled", False)
         super_poke_times = value.get("super_poke_times", SUPER_POKE_DEFAULT_TIMES)
         super_poke_cooldown_seconds = value.get("super_poke_cooldown_seconds", SUPER_POKE_DEFAULT_COOLDOWN_SECONDS)
         super_poke_trigger_mode = value.get("super_poke_trigger_mode", DEFAULT_SUPER_POKE_TRIGGER_MODE)
@@ -216,6 +218,7 @@ class PokePolicy:
         if (type(enabled) is not bool or type(model_reply_enabled) is not bool
                 or type(context_reply_enabled) is not bool
                 or type(super_poke_enabled) is not bool
+                or type(super_poke_back_only_enabled) is not bool
                 or type(context_delay_seconds) is not int or not 0 <= context_delay_seconds <= 30
                 or type(super_poke_times) is not int or not 2 <= super_poke_times <= MAX_BACK_TIMES
                 or type(super_poke_cooldown_seconds) is not int or not 0 <= super_poke_cooldown_seconds <= 86400
@@ -263,6 +266,7 @@ class PokePolicy:
             tool_rate_limit_per_min,
             poke_pacing_min_ms,
             poke_pacing_max_ms,
+            super_poke_back_only_enabled=super_poke_back_only_enabled,
         )
 
     @staticmethod
@@ -294,7 +298,9 @@ class PokePolicy:
         return SUPER_POKE_REPLIES[index]
 
     def should_super_poke(self, event_key, *, decision: PokeDecision | None = None) -> bool:
-        if decision is not None and not (decision.should_poke_back and decision.should_reply):
+        if decision is not None and (
+            not decision.should_poke_back or not (decision.should_reply or self.super_poke_back_only_enabled)
+        ):
             return False
         return (self.enabled and self.trigger_probability > 0.0
                 and self.super_poke_times > self.back_times

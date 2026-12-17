@@ -30,6 +30,24 @@ from tests.test_management_access import NOW
 
 
 class DecoupledPokePolicyUnitTests(unittest.TestCase):
+    def test_host_schema_defaults_and_back_only_switch_load_at_startup(self):
+        import json
+        from pathlib import Path
+
+        schema = Path(__file__).resolve().parents[1] / "_conf_schema.json"
+        fields = json.loads(schema.read_text(encoding="utf-8-sig"))["poke"]["items"]
+        defaults = {key: spec["default"] for key, spec in fields.items() if "default" in spec}
+        self.assertFalse(PokePolicy.parse(defaults).super_poke_back_only_enabled)
+        combo = {**defaults, "enabled": True, "back_probability": 1.0,
+                 "super_poke_enabled": True, "super_poke_probability": 1.0}
+        back_only = PokeDecision.from_action("poke_back_only")
+        self.assertFalse(PokePolicy.parse(combo).should_super_poke("test", decision=back_only))
+        policy = PokePolicy.parse({**combo, "super_poke_back_only_enabled": True})
+        self.assertTrue(policy.should_super_poke("test", decision=back_only))
+        self.assertFalse(policy.should_super_poke("test", decision=PokeDecision.from_action("reply_only")))
+        with self.assertRaises(ValueError):
+            PokePolicy.parse({"super_poke_back_only_enabled": "false"})
+
     def test_defaults_and_enum_validation(self):
         policy = PokePolicy.parse(None)
         self.assertEqual(policy.poke_response_mode, DEFAULT_POKE_RESPONSE_MODE)
