@@ -521,6 +521,13 @@ class CoreReplyObservations:
                 except Exception as error:
                     logger.debug("[CompanionV2] 活动租约写入跳过 error_type=%s", type(error).__name__)
             if state == "send_returned" and context.scope.kind is ScopeKind.PRIVATE:
+                try:
+                    from companion_v2.role_work.life import rest_gate
+
+                    if not rest_gate.active_sleep_execution(self.session.runtime, context, now=at)["resting"]:
+                        rest_gate.consume(self.session.runtime, context, now=at, force=True)
+                except Exception as error:
+                    logger.warning("[CompanionV2] 私聊实时回复清算睡眠积压失败 error_type=%s", type(error).__name__)
                 entry = self._deferred_inputs.get(prepared.get("turn_id"))
                 if entry is not None:
                     entry["stale_done"] = True

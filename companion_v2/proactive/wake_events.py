@@ -11,10 +11,12 @@ from __future__ import annotations
 from collections.abc import Mapping
 from datetime import datetime, time, timedelta
 import json
+import logging
 from zoneinfo import ZoneInfo
 
 from companion_v2.conversation.date_context import period_label
 from companion_v2.execution.models import TaskError, digest, require, stamp
+from companion_v2.foundation.refs import normalize_utc
 from companion_v2.role_work.life.timezone_policy import (
     resolve_role_timezone_policy,
     sleep_receipt_plausible_for_wake,
@@ -38,6 +40,7 @@ from .wake_detection import (
 
 
 SLOT_WINDOW = timedelta(minutes=5)
+logger = logging.getLogger(__name__)
 MORNING_KIND = "morning"
 MARKER_KEYS = frozenset({"kind", "action", "episode_key", "local_date", "window_start",
                          "window_end", "confidence", "source", "samples"})
@@ -340,10 +343,121 @@ class WakeContactEvents:
             (context.key, stamp(start), stamp(end)))
         return row[0] if row is not None else 0
 
-    def _read_backlog_prompt(self, context, at):
+    def _latest_private_realtime_interaction_at(self, context, at, *, interaction=None) -> datetime | None:
+        """Latest real-time private user input or foreground assistant reply timestamp <= at."""
+        at_utc = normalize_utc(at, field="wake backlog time")
+        candidates: list[datetime] = []
+
+        def _add(raw):
+            if isinstance(raw, datetime):
+                dt = raw
+            elif isinstance(raw, str) and raw:
+                try:
+                    dt = datetime.fromisoformat(raw)
+                except ValueError:
+                    return
+            else:
+                return
+            if dt.tzinfo is None:
+                return
+            dt_utc = normalize_utc(dt, field="interaction time")
+            if dt_utc <= at_utc:
+                candidates.append(dt_utc)
+
+        if isinstance(interaction, Mapping):
+            _add(interaction.get("last_input_at"))
+            _add(interaction.get("last_reply_at"))
+        elif self.contacts.history is not None:
+            try:
+                loaded = self.contacts.history.interaction(context, at, action=GROUP)
+            except Exception:
+                loaded = None
+            if isinstance(loaded, Mapping):
+                _add(loaded.get("last_input_at"))
+                _add(loaded.get("last_reply_at"))
+
+        at_stamp = stamp(at_utc)
+        try:
+            row = self.runtime.read_one(
+                """SELECT MAX(delivered_at) AS last_reply_at
+                   FROM conversation_sent_history
+                   WHERE origin_key = ? AND delivered_at <= ?""",
+                (context.key, at_stamp),
+            )
+            if row is not None:
+                _add(row["last_reply_at"])
+        except Exception:
+            pass
+        try:
+            if table_exists(self.runtime, "conversation_native_observations"):
+                row = self.runtime.read_one(
+                    """SELECT MAX(observed_at) AS last_reply_at
+                       FROM conversation_native_observations
+                       WHERE context_key = ? AND kind = 'assistant'
+                         AND delivery_state IN ('send_returned', 'delivered')
+                         AND observed_at <= ?""",
+                    (context.key, at_stamp),
+                )
+                if row is not None:
+                    _add(row["last_reply_at"])
+                row_in = self.runtime.read_one(
+                    """SELECT MAX(observed_at) AS last_input_at
+                       FROM conversation_native_observations
+                       WHERE context_key = ? AND kind = 'input'
+                         AND delivery_state = 'input_observed'
+                         AND observed_at <= ?""",
+                    (context.key, at_stamp),
+                )
+                if row_in is not None:
+                    _add(row_in["last_input_at"])
+        except Exception:
+            pass
+        try:
+            if table_exists(self.runtime, "conversation_native_turns"):
+                row = self.runtime.read_one(
+                    """SELECT MAX(last_sent_at) AS last_turn_at
+                       FROM conversation_native_turns
+                       WHERE context_key = ? AND generation_state = 'completed'
+                         AND last_sent_at IS NOT NULL AND last_sent_at <= ?""",
+                    (context.key, at_stamp),
+                )
+                if row is not None:
+                    _add(row["last_turn_at"])
+        except Exception:
+            pass
+        return max(candidates) if candidates else None
+
+    def _backlog_superseded_by_interaction(self, context, entries, at, *, interaction=None) -> bool:
+        if not entries:
+            return False
+        latest_entry_at = None
+        for entry in entries:
+            raw_at = entry.get("at") if isinstance(entry, Mapping) else None
+            if not isinstance(raw_at, str) or not raw_at:
+                continue
+            try:
+                parsed = normalize_utc(datetime.fromisoformat(raw_at), field="backlog time")
+            except ValueError:
+                continue
+            if latest_entry_at is None or parsed > latest_entry_at:
+                latest_entry_at = parsed
+        if latest_entry_at is None:
+            return False
+        latest_interaction = self._latest_private_realtime_interaction_at(
+            context, at, interaction=interaction,
+        )
+        return latest_interaction is not None and latest_interaction > latest_entry_at
+
+    def _clear_superseded_backlog(self, context, at) -> None:
+        try:
+            rest_gate.consume(self.runtime, context, now=at, force=True)
+        except Exception as error:
+            logger.warning("V2 wake backlog supersede cleanup failed error_type=%s", type(error).__name__)
+
+    def _read_backlog_prompt(self, context, at, *, interaction=None):
         """Render pending rest_backlog entries after wake using authorized source reads."""
         try:
-            entries = rest_gate.pending(self.runtime, context)
+            entries = rest_gate.pending(self.runtime, context, now=at)
         except Exception:
             return (), ""
         if not entries:
@@ -355,6 +469,9 @@ class WakeContactEvents:
         except Exception:
             return (), ""
         if not life_settings.enable_rest_backlog_reply:
+            return (), ""
+        if self._backlog_superseded_by_interaction(context, entries, at, interaction=interaction):
+            self._clear_superseded_backlog(context, at)
             return (), ""
         texts = []
         sources = getattr(self.contacts, "sources", None)
@@ -386,12 +503,13 @@ class WakeContactEvents:
             texts,
             timezone=life_settings.sleep_timezone,
             max_messages=life_settings.max_backlog(),
+            now=at,
         )
         return entries, rendered
 
-    def _select_wake_backlog(self, context, preferences, at, *, source=None):
+    def _select_wake_backlog(self, context, preferences, at, *, source=None, interaction=None):
         """Produce a gentle wake-up catch-up contact when held sleep backlog awaits."""
-        entries, backlog_text = self._read_backlog_prompt(context, at)
+        entries, backlog_text = self._read_backlog_prompt(context, at, interaction=interaction)
         if not entries or not backlog_text:
             return None
         reason = preferences.reason("greeting")
@@ -440,13 +558,17 @@ class WakeContactEvents:
     def select(self, context, preferences, at, *, source=None, interaction=None):
         self.last_diagnostic = None
         if not preferences.values["morning_chain_enabled"]:
-            backlog_candidate = self._select_wake_backlog(context, preferences, at, source=source)
+            backlog_candidate = self._select_wake_backlog(
+                context, preferences, at, source=source, interaction=interaction,
+            )
             if backlog_candidate is not None:
                 return backlog_candidate
             self.last_diagnostic = {"reason": "morning_chain_disabled"}
             return None
         if not preferences.values["morning_role_greeting_enabled"] and not preferences.values["morning_nudge_enabled"]:
-            backlog_candidate = self._select_wake_backlog(context, preferences, at, source=source)
+            backlog_candidate = self._select_wake_backlog(
+                context, preferences, at, source=source, interaction=interaction,
+            )
             if backlog_candidate is not None:
                 return backlog_candidate
             self.last_diagnostic = {"reason": "morning_actions_disabled"}
@@ -490,19 +612,25 @@ class WakeContactEvents:
         self.last_diagnostic = {"reason": step.reason, "next_at": step.due_at,
                                 "state": observation.state, "confidence": observation.confidence}
         if step.action == "role_morning" and not preferences.values["morning_role_greeting_enabled"]:
-            backlog_candidate = self._select_wake_backlog(context, preferences, at, source=source)
+            backlog_candidate = self._select_wake_backlog(
+                context, preferences, at, source=source, interaction=interaction,
+            )
             if backlog_candidate is not None:
                 return backlog_candidate
             self.last_diagnostic = {"reason": "role_morning_disabled", "next_at": step.due_at}
             return None
         if step.action == "wake_nudge" and not preferences.values["morning_nudge_enabled"]:
-            backlog_candidate = self._select_wake_backlog(context, preferences, at, source=source)
+            backlog_candidate = self._select_wake_backlog(
+                context, preferences, at, source=source, interaction=interaction,
+            )
             if backlog_candidate is not None:
                 return backlog_candidate
             self.last_diagnostic = {"reason": "nudge_disabled", "next_at": step.due_at}
             return None
         if step.action not in ("role_morning", "wake_nudge"):
-            backlog_candidate = self._select_wake_backlog(context, preferences, at, source=source)
+            backlog_candidate = self._select_wake_backlog(
+                context, preferences, at, source=source, interaction=interaction,
+            )
             if backlog_candidate is not None:
                 return backlog_candidate
             return None
@@ -531,7 +659,9 @@ class WakeContactEvents:
             elif self._daily_count(context, at, zone) >= preferences.values["wake_contact_max_daily"]:
                 nudge_blocked = {"reason": "wake_daily_cap"}
             if nudge_blocked is not None:
-                backlog_candidate = self._select_wake_backlog(context, preferences, at, source=source)
+                backlog_candidate = self._select_wake_backlog(
+                    context, preferences, at, source=source, interaction=interaction,
+                )
                 if backlog_candidate is not None:
                     return backlog_candidate
                 self.last_diagnostic = nudge_blocked
@@ -541,14 +671,16 @@ class WakeContactEvents:
         task_id = self.contacts.task_id(context, opportunity)
         if (self.runtime.read_one("SELECT 1 FROM execution_tasks WHERE task_id = ?", (task_id,))
                 or self.runtime.read_one("SELECT 1 FROM proactive_contacts WHERE task_id = ?", (task_id,))):
-            backlog_candidate = self._select_wake_backlog(context, preferences, at, source=source)
+            backlog_candidate = self._select_wake_backlog(
+                context, preferences, at, source=source, interaction=interaction,
+            )
             if backlog_candidate is not None:
                 return backlog_candidate
             self.last_diagnostic = {"reason": "slot_already_processed"}
             return None
         if step.action == "role_morning":
             summary = MORNING_INSTRUCTION
-            _, backlog_text = self._read_backlog_prompt(context, at)
+            _, backlog_text = self._read_backlog_prompt(context, at, interaction=interaction)
             if backlog_text:
                 summary = summary + "\n" + backlog_text
         else:
@@ -582,8 +714,12 @@ class WakeContactEvents:
                 raise TaskError("contact_morning_changed", "the wake backlog candidate belongs to another local day")
             if rest_gate.active_sleep_execution(self.runtime, context, now=at)["resting"]:
                 raise TaskError("contact_morning_expired", "the role returned to sleep before wake catch-up")
-            if not rest_gate.pending(self.runtime, context):
+            entries = rest_gate.pending(self.runtime, context, now=at)
+            if not entries:
                 raise TaskError("contact_morning_superseded", "the held rest backlog was already consumed")
+            if self._backlog_superseded_by_interaction(context, entries, at, interaction=interaction):
+                self._clear_superseded_backlog(context, at)
+                raise TaskError("contact_morning_superseded", "real-time private interaction superseded the held rest backlog")
             return True
         if not preferences.values["morning_chain_enabled"]:
             raise TaskError("contact_morning_disabled", "the morning chain was disabled after selection")

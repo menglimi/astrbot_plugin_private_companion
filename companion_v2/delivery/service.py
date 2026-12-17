@@ -308,14 +308,14 @@ class OutboundDelivery:
                         OperationState.UNKNOWN if state == "unknown" else OperationState.ACCEPTED)
                 if self.on_receipt is not None:
                     self.on_receipt(request, receipt)
-            if state == "delivered" and self.on_delivered is not None:
-                try:
-                    self.on_delivered(receipt.part_id)
-                except Exception as error:
-                    logger.warning(
-                        "V2 outbound post-delivery callback degraded delivery=%s error_type=%s",
-                        receipt.part_id, type(error).__name__,
-                    )
+        if state == "delivered" and self.on_delivered is not None:
+            try:
+                self.on_delivered(receipt.part_id)
+            except Exception as error:
+                logger.warning(
+                    "V2 outbound post-delivery callback degraded delivery=%s error_type=%s",
+                    receipt.part_id, type(error).__name__,
+                )
         return state
 
     @outcome

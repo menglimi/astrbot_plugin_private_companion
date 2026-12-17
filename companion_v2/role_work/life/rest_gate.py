@@ -35,6 +35,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, time, timedelta, timezone
 import json
+import logging
 import random
 import re
 from typing import Any
@@ -49,9 +50,12 @@ from companion_v2.role_work.models import RoleActivityState as ActivityState
 from companion_v2.role_work.state.ownership import role_owner
 from .rest_actions import (
     DEFAULT_REST_SLEEP_ACTION,
+    REST_SLEEP_ACTION_HOLD,
     REST_SLEEP_ACTIONS,
     normalize_rest_sleep_action,
 )
+
+logger = logging.getLogger(__name__)
 
 
 GROUP = "role.life"
@@ -66,6 +70,7 @@ MAX_DEFER_SECONDS = 900
 # upper bound also caps the stored document.
 MAX_BACKLOG_ENTRIES = 32
 MAX_BACKLOG_TEXT_CHARS = 180
+BACKLOG_TTL = timedelta(hours=18)
 MAX_SLEEP_RECEIPTS = 8
 MODES = ("probability", "llm")
 # V1 ``plugin_bootstrap`` accepted these aliases for the model-judgement mode.
@@ -772,11 +777,124 @@ def backlog_entry(*, now, reason, source=None, capability="", sleep=None):
             "source": _source_document(source), "capability": str(capability or "")[:64], "sleep": sleep}
 
 
+def _parse_entry_time(entry):
+    raw = entry.get("at") if isinstance(entry, dict) else None
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return normalize_utc(parsed, field="rest gate time")
+
+
+def _latest_sleep_activity(runtime, context):
+    """Return the active/paused sleep receipt, else the most recent completed sleep."""
+    try:
+        row = runtime.read_one(
+            """SELECT record_json FROM role_activities
+               WHERE owner_key = ?
+                 AND state IN ('active', 'paused', 'completed')
+                 AND json_extract(record_json, '$.scope.kind') = 'private'
+                 AND json_extract(record_json, '$.work.kind') = 'sleep'
+               ORDER BY CASE WHEN state IN ('active', 'paused') THEN 0 ELSE 1 END,
+                        updated_at DESC, activity_id DESC
+               LIMIT 1""",
+            (digest(role_owner(context)),),
+        )
+    except Exception:
+        return None
+    if row is None:
+        return None
+    try:
+        return activity_from_json(row["record_json"])
+    except (ValueError, TypeError, KeyError):
+        return None
+
+
+def _filter_backlog_entries(entries, *, now=None, latest_sleep=None, target_sleep=None):
+    """Drop backlog items older than BACKLOG_TTL or bound to a superseded sleep session."""
+    valid_items = []
+    for item in entries or ():
+        if type(item) is not dict:
+            continue
+        item_at = _parse_entry_time(item)
+        if item_at is None:
+            continue
+        valid_items.append((item, item_at))
+    if not valid_items:
+        return []
+
+    if now is not None:
+        anchor_now = normalize_utc(now, field="rest gate time")
+    else:
+        anchor_candidates = [item_at for _, item_at in valid_items]
+        if latest_sleep is not None:
+            for ts in (getattr(latest_sleep, "updated_at", None), getattr(latest_sleep, "started_at", None)):
+                if isinstance(ts, datetime) and ts.tzinfo is not None:
+                    anchor_candidates.append(normalize_utc(ts, field="rest gate time"))
+        anchor_now = max(anchor_candidates)
+
+    resolved_sleep_id = None
+    if isinstance(target_sleep, str) and target_sleep:
+        resolved_sleep_id = target_sleep
+    elif (latest_sleep is not None
+          and isinstance(getattr(latest_sleep, "activity_id", None), str)
+          and latest_sleep.activity_id):
+        resolved_sleep_id = latest_sleep.activity_id
+    else:
+        newest_sleep = None
+        newest_at = None
+        for item, item_at in valid_items:
+            sid = item.get("sleep")
+            if isinstance(sid, str) and sid and (newest_at is None or item_at >= newest_at):
+                newest_sleep = sid
+                newest_at = item_at
+        resolved_sleep_id = newest_sleep
+
+    latest_sleep_started_at = None
+    if latest_sleep is not None and isinstance(getattr(latest_sleep, "started_at", None), datetime):
+        if latest_sleep.started_at.tzinfo is not None:
+            latest_sleep_started_at = normalize_utc(latest_sleep.started_at, field="rest gate time")
+
+    kept = []
+    for item, item_at in valid_items:
+        if anchor_now - item_at > BACKLOG_TTL:
+            continue
+        item_sleep = item.get("sleep")
+        if resolved_sleep_id is not None:
+            if isinstance(item_sleep, str) and item_sleep:
+                if item_sleep != resolved_sleep_id:
+                    continue
+            elif latest_sleep_started_at is not None and item_at < latest_sleep_started_at:
+                continue
+        kept.append(item)
+    return kept
+
+
+def _can_write_cleanup(runtime) -> bool:
+    current = getattr(runtime, "current_read_snapshot", None)
+    if callable(current):
+        try:
+            diagnostic = current()
+        except Exception:
+            diagnostic = None
+        if isinstance(diagnostic, dict) and not diagnostic.get("writer_owned"):
+            return False
+    return True
+
+
 def append_backlog(state, *, now, settings, entry):
-    """Newest last, deduplicated by original source, bounded by the configured N."""
+    """Newest last, deduplicated by original source, session- & TTL-bounded."""
     if not settings.enable_rest_backlog_reply:
         return state
-    backlog = [item for item in state.get("backlog", ()) if type(item) is dict]
+    backlog = _filter_backlog_entries(
+        state.get("backlog", ()),
+        now=now,
+        target_sleep=entry.get("sleep") if isinstance(entry, dict) else None,
+    )
     source = entry.get("source")
     if source is not None:
         backlog = [item for item in backlog if item.get("source") != source]
@@ -788,9 +906,22 @@ def append_backlog(state, *, now, settings, entry):
     return state
 
 
-def pending(runtime, context):
-    """The recorded wake-after backlog, oldest first; read-only."""
-    return tuple(document(runtime, context)["backlog"])
+def pending(runtime, context, *, now=None, persist_cleanup=True):
+    """The recorded wake-after backlog, oldest first, auto-pruning stale/old-session entries."""
+    state = document(runtime, context)
+    raw_backlog = state["backlog"]
+    if not raw_backlog:
+        return ()
+    latest_sleep = _latest_sleep_activity(runtime, context)
+    filtered = _filter_backlog_entries(raw_backlog, now=now, latest_sleep=latest_sleep)
+    if persist_cleanup and len(filtered) != len(raw_backlog) and _can_write_cleanup(runtime):
+        try:
+            cleaned = dict(state)
+            cleaned["backlog"] = filtered
+            save(runtime, context, cleaned)
+        except Exception as error:
+            logger.debug("V2 rest backlog read-path cleanup skipped: %s", type(error).__name__)
+    return tuple(filtered)
 
 
 def mark_awake(state, *, now, settings, sleep):
@@ -849,22 +980,28 @@ def deferral(runtime, context, *, text="", now, event_key="", source=None, capab
     return float(decision["defer"])
 
 
-def consume(runtime, context, *, now, settings=None):
+def consume(runtime, context, *, now, settings=None, force: bool = False):
     """Take the backlog for the first reply after the role actually woke up."""
     settings = settings or read_settings(runtime, context)
     state = document(runtime, context)
     if not state["backlog"]:
         return ()
-    if sleep_context(runtime, context, now=now, settings=settings)["resting"]:
-        return ()  # Still asleep: keep it for the wake, never surface it early.
-    entries = tuple(state["backlog"])
+    if not force:
+        if settings.sleep_enabled or settings.rest_sleep_action == REST_SLEEP_ACTION_HOLD:
+            still_resting = active_sleep_execution(runtime, context, now=now)["resting"]
+        else:
+            still_resting = sleep_context(runtime, context, now=now, settings=settings)["resting"]
+        if still_resting:
+            return ()  # Still asleep: keep it for the wake, never surface it early.
+    latest_sleep = _latest_sleep_activity(runtime, context)
+    entries = tuple(_filter_backlog_entries(state["backlog"], now=now, latest_sleep=latest_sleep))
     state = dict(state)
     state["backlog"] = []
     save(runtime, context, state)
     return entries
 
 
-def backlog_prompt(entries, texts, *, timezone=DEFAULT_TIMEZONE, max_messages=4):
+def backlog_prompt(entries, texts, *, timezone=DEFAULT_TIMEZONE, max_messages=4, now=None):
     """V1 ``_take_rest_reply_backlog_prompt`` shape, over re-read originals.
 
     ``texts`` is positional: one already-authorized payload per entry, or ``None``
@@ -879,13 +1016,28 @@ def backlog_prompt(entries, texts, *, timezone=DEFAULT_TIMEZONE, max_messages=4)
     except Exception:
         zone = zoneinfo.ZoneInfo(DEFAULT_TIMEZONE)
     paired = tuple((entry, texts[i] if i < len(texts) else None) for i, entry in enumerate(entries))
-    lines = []
-    for index, (entry, raw) in enumerate(paired[-limit:] if limit else (), 1):
-        moment = "刚才"
+    selected = paired[-limit:] if limit else ()
+    parsed_locals = []
+    for entry, _ in selected:
+        local_dt = None
         try:
-            moment = datetime.fromisoformat(entry["at"]).astimezone(zone).strftime("%H:%M")
+            local_dt = datetime.fromisoformat(entry["at"]).astimezone(zone)
         except (KeyError, TypeError, ValueError):
             pass
+        parsed_locals.append(local_dt)
+    if now is not None:
+        ref_date = normalize_utc(now, field="rest gate time").astimezone(zone).date()
+    else:
+        dated = [dt.date() for dt in parsed_locals if dt is not None]
+        ref_date = max(dated) if dated else None
+    lines = []
+    for index, ((_entry, raw), local_dt) in enumerate(zip(selected, parsed_locals), 1):
+        moment = "刚才"
+        if local_dt is not None:
+            if ref_date is not None and local_dt.date() != ref_date:
+                moment = local_dt.strftime("%m-%d %H:%M")
+            else:
+                moment = local_dt.strftime("%H:%M")
         body = " ".join(str(raw).split())[:MAX_BACKLOG_TEXT_CHARS] if raw else "发来了一条消息"
         lines.append(f"{index}. {moment}｜{body}")
     if not lines:

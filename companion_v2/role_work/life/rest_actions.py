@@ -360,6 +360,8 @@ def private_sleep_hold_decision(
         updated = rest_gate.mark_awake(
             state, now=utc_now, settings=life_settings, sleep=grace_key,
         )
+        updated = dict(updated)
+        updated["backlog"] = []
         rest_gate.save(runtime, context, updated)
 
     return {
