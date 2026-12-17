@@ -1900,7 +1900,7 @@ class MultiHostSession:
                     question = None
                     if (wakeup["group_wakeup_semantic_review_enabled"] and wakeup["group_wakeup_enabled"]
                             and reason in ("", "question") and not continuation["limit_reached"]
-                            and not any(facts.get(name) for name in ("mentioned", "native_wakeup", "mentions_others", "has_image"))):
+                            and not any(facts.get(name) for name in ("mentioned", "native_wakeup", "mentions_others", "reply_ids", "has_image"))):
                         threshold = wakeup["group_wakeup_question_threshold"]
                         if wakeup["group_wakeup_question_enabled"]:
                             question = participation.admission.question_reference(
@@ -1908,7 +1908,8 @@ class MultiHostSession:
                                 settings=settings, event_id=captured.event_id, merged_event_ids=merged_event_ids,
                                 **group_bundle_kw)
                         score = question["score"] if question else 0
-                        near_threshold = max(1, threshold - 20) <= score <= threshold
+                        near_threshold = (max(1, threshold - 20) <= score
+                                          and (score <= threshold or (question or {}).get("source") == "structure"))
                         interest = not reason and any(word.casefold() in captured.text.casefold()
                                                        for word in wakeup["group_wakeup_interest_keywords"])
                         if near_threshold or interest:
@@ -1934,11 +1935,14 @@ class MultiHostSession:
                                 reason = ""
                             elif active.get("action") in ("reply", "clarify", "interject"):
                                 reason = candidate_reason
+                    courtesy_turn.unsolicited = reason in {"question", "interest", "natural_view", "interjection"}
+                    if reason and hold_reason(event):
+                        return Outcome.success({"admitted": False, "reason": hold_reason(event)})
                     closeout = participation.high_intensity_state(
                         context, captured.instruction, at=captured.at, settings=settings)
                     # Issue #836: mention/wakeup candidates are direct addresses;
                     # the high-intensity closeout cooldown must not swallow them.
-                    addressed = facts["mentioned"] or facts["native_wakeup"] or reason == "direct_word"
+                    addressed = facts["mentioned"] or facts["native_wakeup"] or reason in group_high_intensity.BYPASS_REASONS
                     if reason and not addressed:
                         air_decision = participation.evaluate_air_guard(
                             context,
@@ -3039,27 +3043,20 @@ class MultiHostSession:
 
     async def _on_group_rhythm_wake(self, context, decision, *, reason="silent_view", event=None,
                                     prepared=None, watch=None):
-        """Record/review a matured wait-watch or silent-view wake without colliding with live turns."""
-        participation = getattr(getattr(self.application, "tools", None), "group_participation", None)
-        admission = getattr(participation, "admission", None)
-        if admission is not None:
-            has_live = getattr(admission, "has_concurrent_or_newer_core_turn", None)
-            if callable(has_live) and has_live(context, "__rhythm_wake__"):
-                return None
-        logger.info(
-            "[CompanionV2] 群聊节律定时器唤醒 reason=%s decision=%s prob=%.4f scope=%s",
-            reason,
-            getattr(decision, "reason", reason),
-            float(getattr(decision, "probability", 0.0) or 0.0),
-            getattr(getattr(context, "scope", None), "native_scope_id", ""),
-        )
-        handler = getattr(self, "on_group_rhythm_wake_callback", None)
-        if callable(handler):
-            res = handler(context, decision, reason=reason, event=event, prepared=prepared, watch=watch)
-            if asyncio.iscoroutine(res):
-                return await res
-            return res
-        return decision
+        """A quiet timer may end a wait, never originate or replay a user request."""
+        if reason != "wait_recheck" or watch is None:
+            return False
+        admission = self.application.tools.group_participation.admission
+        if admission.has_concurrent_or_newer_core_turn(context, "__rhythm_wake__"):
+            return False
+
+        def close_original():
+            self.application.require_running()
+            at = self.now()
+            require(self.application.tasks.check_context_access(context, action="conversation.reply", observed_at=at))
+            return admission.close_wait(context, (prepared or {}).get("event_id"), wake_at=watch.wake_at, at=at)
+
+        return await asyncio.to_thread(close_original)
 
     def _resolve_group_talk_value(self, settings, snapshot=None):
         from companion_v2.conversation.group_view_rhythm import resolve_talk_value

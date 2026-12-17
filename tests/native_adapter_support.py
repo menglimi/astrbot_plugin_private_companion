@@ -150,6 +150,7 @@ class FakeEvent:
         self.created_at = NOW.timestamp()
         self._extra = {}
         self._has_send_oper = False
+        self.response_handled = False
         self.sent = []
 
     def get_extra(self, key, default=None):

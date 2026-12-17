@@ -67,7 +67,9 @@ class GroupReplyAdmission:
             str(scope.bot_id),
             str(scope.account_id),
             str(scope.native_scope_id),
+            str(getattr(scope, "session_id", "")),
             str(getattr(context.role_binding.role, "subject_id", context.role_binding.role)),
+            str(getattr(context.role_binding, "revision", 0)),
         ))
 
     def _key(self, context):
@@ -179,7 +181,7 @@ class GroupReplyAdmission:
 
     def candidate(self, context, *, text, instruction, at, settings, participation,
                   mentioned=False, native_wakeup=False, mentions_others=False, reply_ids=(),
-                  mentions_all=False, quoted_bot=False, has_image=False, persona_name="", event_id=None,
+                  mentions_all=False, quoted_bot=False, quoted_other=False, has_image=False, persona_name="", event_id=None,
                   continuation=None, merged_event_ids=(), turn_intent_bundle=None, group_mood=None,
                   conservative_without_laya=False):
         self.messages.group_context.authorize(context, self.messages.tasks.now())
@@ -190,12 +192,12 @@ class GroupReplyAdmission:
         # When the speaker explicitly @-mentions another member without @-mentioning
         # the bot, quoting an earlier bot message (e.g. discussing an image the bot
         # sent) must not force-wake and hijack the group queue.
-        if not mentions_others:
+        if not mentions_others and not quoted_other:
             if quoted_own:
                 return "quoted_reply"
             if quoted_bot:
                 return "native_quote"
-        if native_wakeup and not (mentions_others and not mentions_all and (quoted_own or quoted_bot)):
+        if native_wakeup and not quoted_other and not (mentions_others and not mentions_all and (quoted_own or quoted_bot)):
             return "mention_all" if mentions_all else "native_wakeup"
         compact = clean_group_text(text)
         direct = list(wakeup["group_wakeup_direct_words"])
@@ -207,6 +209,8 @@ class GroupReplyAdmission:
                           and any(word and word.casefold() in compact.casefold() for word in direct))
         if matches_direct and not mentions_others:
             return "direct_word"
+        if quoted_other or (reply_ids and not (quoted_bot or quoted_own)):
+            return ""
         continuation = continuation if continuation is not None else self.continuation_status(
             context, instruction, at, settings=settings, event_id=event_id,
             conservative_without_laya=conservative_without_laya)
@@ -264,7 +268,7 @@ class GroupReplyAdmission:
                                             group_mood=group_mood)
                     if wakeup["group_wakeup_question_enabled"] else {"score": 0})
         if (not weak_wake_cooldown and wakeup["group_wakeup_question_enabled"] and question["score"] > 0
-                and question["score"] >= wakeup["group_wakeup_question_threshold"]):
+                and question.get("public_help") and question["score"] >= wakeup["group_wakeup_question_threshold"]):
             return "question"
         if not weak_wake_cooldown and any(word.casefold() in compact.casefold() for word in wakeup["group_wakeup_context_words"]):
             return "context_word"
@@ -593,7 +597,30 @@ class GroupReplyAdmission:
                 pass
         return tuple(item for item in enriched if str(item.get("text") or "").strip())
 
-    def mark_core_participation(self, context, event_id, *, mode, reason, act="", signature="", source="", decision_action=""):
+    def close_wait(self, context, event_id, *, wake_at, at):
+        """Close one original, unsent wait. A later event is a separate turn."""
+        if not event_id or wake_at is None or at.timestamp() < wake_at:
+            return False
+        with self.runtime.transaction() as connection:
+            turns = self._core_turns(context)
+            if not turns:
+                return False
+            turn = turns[-1]
+            choice = turn.get("participation") or {}
+            reset = boundary(self.runtime, context.scope)
+            if (turn.get("context_key") != context.key or turn.get("event_id") != event_id
+                    or turn.get("state") != "completed" or turn.get("send_state") != "not_started"
+                    or choice.get("decision_action") != "wait" or choice.get("wait_until") != wake_at
+                    or choice.get("wait_closed_at")
+                    or (reset and turn.get("admitted_at", "") <= reset["reset_at"])
+                    or self.messages.recalls.recalled(context.scope, event_id, turn["speaker_id"])):
+                return False
+            choice["wait_closed_at"] = stamp(at)
+            self._save_core_turns(connection, context, turns)
+            return True
+
+    def mark_core_participation(self, context, event_id, *, mode, reason, act="", signature="", source="",
+                                decision_action="", wait_until=None):
         """Record the role's actual native choice without a legacy reply batch."""
         with self.runtime.transaction() as connection:
             turns = self._core_turns(context)
@@ -605,6 +632,8 @@ class GroupReplyAdmission:
                     saved["participation"]["source"] = source
                 if decision_action:
                     saved["participation"]["decision_action"] = decision_action
+                if decision_action == "wait" and type(wait_until) in (int, float):
+                    saved["participation"]["wait_until"] = wait_until
                 self._save_core_turns(connection, context, turns)
 
     def _intervening_message(self, context, after, at, event_id):
@@ -653,6 +682,9 @@ class GroupReplyAdmission:
         choice = turn.get("participation") or {}
         if (turn.get("state") == "completed" and turn.get("send_state") == "not_started"
                 and choice.get("source") == "laya" and choice.get("decision_action") == "wait"):
+            deadline = choice.get("wait_until")
+            if choice.get("wait_closed_at") or (deadline is not None and at.timestamp() >= deadline):
+                return ""
             when = parse_moment(turn.get("admitted_at"))
             if when is not None and any(item["speaker_id"] != turn["speaker_id"]
                     and when < (parse_moment(item["received_at"]) or when) <= at

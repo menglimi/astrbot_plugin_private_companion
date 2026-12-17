@@ -38,16 +38,22 @@ def group_trigger_facts(event, account_id):
             mentions_all = True
         else:
             mentions_others = True
-    quoted_bot = any(
-        getattr(getattr(part, "type", None), "value", getattr(part, "type", None)) == "Reply"
-        and str(getattr(part, "id", "")) in replies
-        and str(getattr(part, "sender_id", "")) == account_id
-        for part in getattr(message, "message", ()))
+    # Only a top-level reply with the same native ID establishes an addressee.
+    # Forwarded messages and deeper quotes are context, never invitations.
+    senders = set()
+    for part in getattr(message, "message", ()):
+        kind = getattr(getattr(part, "type", None), "value", getattr(part, "type", None))
+        if kind in ("Reply", "reply") and str(getattr(part, "id", "")) in replies:
+            sender = str(getattr(part, "sender_id", "") or "").strip()
+            if sender:
+                senders.add(sender)
+    quoted_bot = bool(senders and senders <= bot_ids)
+    quoted_other = bool(senders - bot_ids)
     # is_wake also means an event listener activated, so it is not a reply trigger.
     return {"mentioned": mentioned,
             "native_wakeup": getattr(event, "is_at_or_wake_command", False) is True,
             "mentions_others": mentions_others, "reply_ids": tuple(dict.fromkeys(replies)),
-            "mentions_all": mentions_all, "quoted_bot": quoted_bot, "has_image": has_image}
+            "mentions_all": mentions_all, "quoted_bot": quoted_bot, "quoted_other": quoted_other, "has_image": has_image}
 
 
 def mentioned_account_ids(event):

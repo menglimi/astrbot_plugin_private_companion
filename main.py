@@ -243,7 +243,7 @@ CORE_REPLY_SEND_DENIAL_HINTS = {
     "host_persona_changed": "当前人格与准入时不同，本条回复作废",
     "message_withdrawn": "触发消息已被撤回，本条回复按撤回静默",
     "group_quiet": "本群暂时安静，本条回复已取消",
-    "group_addressed_elsewhere": "发言人随后点名了群友，本条回复已取消",
+    "group_addressed_elsewhere": "群友已接话或发言人改为点名其他成员，本条回复已取消",
     "group_llm_blocked": "该群已开启模型封锁，本条回复作废",
     "private_access_dialogue_denied": "该私聊用户已失去对话权限，本条回复作废",
 }
@@ -3661,7 +3661,8 @@ class PrivateCompanionV2StagingPlugin(Star):
                     action = decision["applied_decision"]["action"]
                     observe_core_group_participation(event, {
                         "mode": "skip", "reason": "Laya 判断本轮行动为 " + action,
-                        "act": "", "signature": "", "source": "laya", "decision_action": action})
+                        "act": "", "signature": "", "source": "laya", "decision_action": action,
+                        "wait_until": (decision.get("wait_watch") or {}).get("wake_at")})
                     reason_code, stage = "laya_" + action, "decision"
                 elif private_silent:
                     reason_code, stage = "private_reply_decision_silent", "decision"

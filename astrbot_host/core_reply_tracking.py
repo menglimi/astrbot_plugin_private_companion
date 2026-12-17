@@ -423,7 +423,7 @@ def observe_core_group_participation(event, decision):
     if isinstance(state, dict):
         state["participation"] = dict(decision)
         frozen = dict(decision)
-        origin = {key: frozen[key] for key in ("source", "decision_action") if frozen.get(key)}
+        origin = {key: frozen[key] for key in ("source", "decision_action", "wait_until") if frozen.get(key)}
         _dispatch(state, lambda: state["admission"].mark_core_participation(
             state["context"], state["event_id"], mode=frozen["mode"], reason=frozen["reason"],
             act=frozen["act"], signature=frozen["signature"], **origin))

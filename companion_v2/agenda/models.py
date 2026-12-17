@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from calendar import monthrange
+from collections.abc import Mapping
 from dataclasses import dataclass, fields, is_dataclass
 from datetime import datetime, timedelta, timezone
 from enum import Enum
@@ -18,12 +19,39 @@ OPEN_ITEM_TTL = timedelta(days=30)
 OPEN_ITEM_AFTER_DUE_GRACE = timedelta(days=7)
 OPEN_ITEM_MAX_LIFETIME = timedelta(days=180)
 INTERRUPTIBILITY_CHOICES = frozenset(("free", "busy", "do_not_disturb"))
+DEFAULT_INTERRUPTIBILITY = "free"
+
+
+def normalize_interruptibility(raw: object, *, default: str = "") -> str:
+    """Validate and normalize schedule ``interruptibility`` (``free | busy | do_not_disturb``)."""
+    if raw is None:
+        return default
+    if type(raw) is not str:
+        raise AgendaError("invalid_interruptibility", "interruptibility must be a string")
+    cleaned = raw.strip().lower().replace("-", "_")
+    if not cleaned:
+        return default
+    if cleaned not in INTERRUPTIBILITY_CHOICES:
+        raise AgendaError("invalid_interruptibility", f"unsupported interruptibility: {cleaned!r}")
+    return cleaned
 
 
 class AgendaError(ValueError):
     def __init__(self, code: str, reason: str) -> None:
         self.code = code
         super().__init__(reason)
+
+
+def schedule_interruptibility(item: Mapping) -> str:
+    """Read current and legacy projections without changing the source plan."""
+    planning = item.get("planning")
+    raw = item.get("interruptibility")
+    if not raw and isinstance(planning, Mapping):
+        raw = planning.get("interruptibility")
+    try:
+        return normalize_interruptibility(raw)
+    except AgendaError:
+        return ""
 
 
 def opaque(value: str) -> str:

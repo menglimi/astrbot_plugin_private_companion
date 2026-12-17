@@ -135,21 +135,12 @@ def core_decision_facts(event, prepared, application, *, at):
     has_audio = bool(getattr(native, "audios", ()) or kinds & {"Record", "record", "audio"})
     has_video = bool(getattr(native, "videos", ()) or kinds & {"Video", "video"})
 
-    def quotes_bot(value, depth=0):
-        if depth > 4:
-            return False
-        if account and str(getattr(value, "sender_id", "")) == account:
-            return True
-        return any(quotes_bot(child, depth + 1) for name in ("quotes", "forwards", "nodes")
-                   for child in (getattr(value, name, ()) or ()))
-
     facts = {
         "scope_kind": prepared.get("channel"),
         "message_kind": "text" if text else "image" if has_image else "audio" if has_audio else "video" if has_video else "text",
         "user_text": text[:12000], "speaker_id": sender, "bot_account_id": account,
         "is_bot_message": bool(account and sender == account),
-        "quoted_bot_message": trigger["quoted_bot"] or any(quotes_bot(item) for name in ("quotes", "forwards")
-            for item in (getattr(native, name, ()) or ())),
+        "quoted_bot_message": trigger.get("quoted_bot") is True and not trigger.get("quoted_other"),
         "mentioned": trigger["mentioned"], "native_wakeup": trigger["native_wakeup"],
         "mentions_others": trigger["mentions_others"], "has_image": has_image,
         "has_audio": has_audio, "has_video": has_video,

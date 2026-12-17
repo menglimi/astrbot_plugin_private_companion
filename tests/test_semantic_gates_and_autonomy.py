@@ -462,10 +462,12 @@ class GroupQuestionsLayaMoodTests(unittest.TestCase):
         self.assertEqual(res_heated["score"], 0)
         self.assertFalse(res_heated["public_help"])
 
-        # Offline fallback when Laya is unavailable still scores genuine public help.
+        # Offline structural fallback when Laya is unavailable keeps plain question
+        # marks eligible for semantic review without treating them as public help.
         res_offline = question_signal("请问大家报错怎么解决？")
-        self.assertGreaterEqual(res_offline["score"], 80)
-        self.assertTrue(res_offline["public_help"])
+        self.assertEqual(res_offline["score"], 54)
+        self.assertFalse(res_offline["public_help"])
+        self.assertEqual(res_offline["source"], "structure")
 
 
 class DeadCodeCleanupTests(unittest.TestCase):

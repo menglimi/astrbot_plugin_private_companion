@@ -1461,47 +1461,27 @@ class GroupRhythmRuntime:
     ):
         """Register a preemptible short watch timer when Laya returns ``action == 'wait'``."""
         from companion_v2.conversation.group_view_rhythm import (
-            DEFAULT_WAIT_WATCH_SECONDS,
-            MAX_CONSECUTIVE_WAITS,
-            resolve_talk_value,
+            DEFAULT_WAIT_WATCH_SECONDS, MAX_CONSECUTIVE_WAITS, ViewDecision,
         )
 
         key = self._rhythm_key(context)
         self._cancel_silent(key)
         resolved_wait = DEFAULT_WAIT_WATCH_SECONDS if wait_seconds is None else float(wait_seconds)
         resolved_max = MAX_CONSECUTIVE_WAITS if max_consecutive_waits is None else int(max_consecutive_waits)
-        resolved_talk = resolve_talk_value(talk_value, default=0.0)
-        # An explicit Laya 'wait' on an admitted turn still matures once even when
-        # passive natural_view talk_value is 0.0; debt and preemption still guard it.
-        recheck_talk = resolved_talk if resolved_talk > 0.0 else 1.0
+        # The timer never owns the native event, provider request or chat text.
+        event_id = str((prepared or {}).get("event_id") or "")
         callback = on_due or self._on_wake
 
         async def _on_wait_due(gkey: str, watch) -> None:
-            now_dt = self._now()
-            decision = self.admission.rhythm.check_wait_due(
-                gkey,
-                now_ts=now_dt.timestamp(),
-                talk_value=recheck_talk,
-            )
-            if not decision.admit or callback is None:
+            if not self.admission.rhythm.expire_wait(
+                    gkey, wake_at=watch.wake_at, now_ts=self._now().timestamp()):
                 return
-            try:
-                await callback(
-                    context,
-                    decision,
-                    reason="wait_recheck",
-                    event=event,
-                    prepared=prepared,
-                    watch=watch,
-                )
-            except asyncio.CancelledError:
-                raise
-            except Exception as error:
-                logger.debug(
-                    "[CompanionV2] 群聊 wait 复核回调跳过 key=%s error_type=%s",
-                    gkey[:32],
-                    type(error).__name__,
-                )
+            if callback is not None:
+                try:
+                    await callback(context, ViewDecision(False, "wait_expired", 0.0),
+                                   reason="wait_recheck", prepared={"event_id": event_id}, watch=watch)
+                except Exception as error:
+                    logger.debug("[CompanionV2] 群聊等待到期复核跳过 error_type=%s", type(error).__name__)
 
         return self.wait_scheduler.schedule(
             key,
@@ -1546,7 +1526,6 @@ class GroupRhythmRuntime:
                 decision = self.admission.check_silent_view(
                     context,
                     at=now_dt,
-                    settings=dict(settings) if isinstance(settings, Mapping) else None,
                     talk_value=resolved_talk,
                     min_seconds=min_seconds,
                     max_seconds=max_seconds,
@@ -1556,7 +1535,7 @@ class GroupRhythmRuntime:
                         context,
                         decision,
                         reason="silent_view",
-                        event=event,
+                        event=None,
                         prepared=None,
                         watch=None,
                     )
