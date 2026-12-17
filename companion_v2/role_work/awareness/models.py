@@ -89,7 +89,7 @@ def event_record(context, at: datetime, text: str, event_key: str = "", source=N
             "peer_count": peers if window == "group" else 0}
 
 
-def reply_record(context, at: datetime, text: str, event_key: str = "") -> dict:
+def reply_record(context, at: datetime, text: str, event_key: str = "", source=None) -> dict:
     """One bounded reply authored by this same role in a group window."""
     if window_of(context) != "group":
         raise ValueError("reply continuity records are group-only")
@@ -103,7 +103,7 @@ def reply_record(context, at: datetime, text: str, event_key: str = "") -> dict:
             "speaker_account": speaker_account,
             "kind": "reply", "topic": clean_topic(text),
             "event_key": str(event_key or "")[:MAX_EVENT_KEY_CHARS],
-            "source": None, "peer_count": 0}
+            "source": json.loads(encode(source)) if source is not None else None, "peer_count": 0}
 
 
 def peer_reply_record(context, at: datetime, subject: str, event_key: str = "", source=None) -> dict:

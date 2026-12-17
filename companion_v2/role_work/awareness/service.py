@@ -18,6 +18,7 @@ import unicodedata
 
 from companion_v2.foundation.refs import ScopeKind, ScopeRef, SourceRef, VersionRef, normalize_utc
 
+from .focus_stream import FOCUS_STREAM_MAX_PROMPT_CHARS, FocusStreamStore, project_focus_stream
 from .models import (
     ATTENTION_MINUTES, MAX_ALLOWED_PROMPT_ITEMS, MAX_PROMPT_ITEMS, RETENTION_HOURS, WINDOW_HOURS,
     valid_document,
@@ -72,11 +73,72 @@ def _source_ref(value):
 
 
 class RoleAwareness:
-    def __init__(self, runtime, *, acquaintance=None, store=None, source_validator=None):
+    def __init__(self, runtime, *, acquaintance=None, store=None, source_validator=None, focus_stream=None, recalled=None):
         self.runtime = runtime
         self.acquaintance = acquaintance
         self.store = store or RoleAwarenessStore(runtime)
+        self.focus_stream = focus_stream or FocusStreamStore(runtime)
         self.source_validator = source_validator
+        self.recalled = recalled
+
+    def _focus_enabled(self, context):
+        values = self._values(context)
+        return (context.scope.is_resolved and values.get("person.acquaintance_enabled") is True
+                and values.get("person.cross_window_awareness_enabled") is True)
+
+    def record_focus_moment(
+        self,
+        context,
+        *,
+        at,
+        summary: str,
+        active_mood: str = "",
+        unresolved_hook: str = "",
+        source,
+        content_hash: str,
+        trigger_id: str,
+        connection=None,
+    ):
+        """A delivered reply cannot promote itself to a public role-state entry."""
+        if (not self._focus_enabled(context) or source.scope != context.scope
+                or not content_hash or not trigger_id):
+            return None
+        return self.focus_stream.append(
+            context,
+            at=at,
+            summary=summary,
+            active_mood=active_mood,
+            unresolved_hook=unresolved_hook,
+            source=source,
+            content_hash=content_hash,
+            trigger_id=trigger_id,
+            connection=connection,
+        )
+
+    def focus_stream_snapshot(self, context, at, *, entries=None, max_entries: int = 4,
+                              max_chars: int = FOCUS_STREAM_MAX_PROMPT_CHARS):
+        if not self._focus_enabled(context) or self.source_validator is None or not callable(self.recalled):
+            return None
+        from companion_v2.conversation.reset import boundary
+
+        reset = boundary(self.runtime, context.scope)
+        allowed = []
+        for entry in self.focus_stream.read_entries(context, at=at):
+            if entries is not None and entry not in entries:
+                continue
+            if entry.origin_scope_key != context.key or not entry.trigger_id or not entry.content_hash:
+                continue
+            source = _source_ref(entry.source)
+            if (source is None or source.owner != "conversation.native_assistant" or source.scope != context.scope
+                    or (reset and source.issued_at <= datetime.fromisoformat(reset["reset_at"]))):
+                continue
+            if self.recalled(context.scope, entry.trigger_id, context.actor.principal.native_account_id):
+                continue
+            if self.source_validator.validate_reference_for_audience(
+                source, recipient=context.actor.subject, observed_at=at, expected_content_hash=entry.content_hash,
+            ).is_success:
+                allowed.append(entry)
+        return project_focus_stream(context, allowed, at=at, max_entries=max_entries, max_chars=max_chars)
 
     def enabled(self, context) -> bool:
         return self._enabled(context, self._values(context))
@@ -89,8 +151,8 @@ class RoleAwareness:
         try:
             values = reader(context)
         except Exception:
-            return {}
-        return values if isinstance(values, dict) else {}
+            values = None
+        return values if isinstance(values, dict) and values else {"person.cross_window_awareness_enabled": False}
 
     def _enabled(self, context, values) -> bool:
         """The acquaintance switch and the explicit cross-window switch both gate it."""
@@ -122,11 +184,11 @@ class RoleAwareness:
         return self.store.observe_input(connection, context, normalize_utc(at, field="awareness time"),
                                         text, event_key, source, peer_count, quote_sender_ids)
 
-    def record_reply(self, connection, context, at, *, text="", event_key="", enabled=None):
+    def record_reply(self, connection, context, at, *, text="", event_key="", enabled=None, source=None):
         if enabled is False or (enabled is None and not self.enabled(context)):
             return None
         return self.store.observe_reply(connection, context, normalize_utc(at, field="awareness time"),
-                                        text=text, event_key=event_key)
+                                        text=text, event_key=event_key, source=source)
 
     def record_together_experience(self, connection, context, at, *, text="", event_key=""):
         """Persist one private-only desensitized Together room summary for the owner."""
@@ -208,6 +270,34 @@ class RoleAwareness:
         except Exception:
             return False
 
+    def _visible_topic(self, item, context, at):
+        """Only the same speaker can resume their authorized group turn in private."""
+        if (context.scope.kind is not ScopeKind.PRIVATE
+                or context.audience.recipients != (context.actor.subject,)
+                or self.source_validator is None):
+            return False
+        if item["kind"] == "spoke":
+            if (item["subject"] != context.actor.subject.subject_id
+                    or item["speaker_account"] != context.actor.principal.native_account_id):
+                return False
+        elif item["kind"] != "reply" or item["subject"] != context.role_binding.role.subject_id:
+            return False
+        source = _source_ref(item.get("source"))
+        if (source is None or source.scope.kind is not ScopeKind.GROUP
+                or source.scope.bot_id != context.scope.bot_id
+                or source.scope.account_id != context.scope.account_id
+                or source.scope.platform != context.scope.platform
+                or source.scope.native_scope_id != item["group_id"]):
+            return False
+        from companion_v2.conversation.reset import boundary
+        for scope in (source.scope, context.scope):
+            reset = boundary(self.runtime, scope)
+            if reset and source.issued_at <= datetime.fromisoformat(reset["reset_at"]):
+                return False
+        return self.source_validator.validate_reference_for_audience(
+            source, recipient=context.actor.subject, observed_at=at,
+        ).is_success
+
     def _recent_window_transition(self, document, context, at, input_at, values):
         if (input_at is None or context.scope.kind not in (ScopeKind.PRIVATE, ScopeKind.GROUP)
                 or values.get("person.cross_window_continuity_enabled", True) is False
@@ -248,8 +338,10 @@ class RoleAwareness:
                 continue
             if item["window"] != "group" or item["kind"] not in ("spoke", "reply"):
                 continue
-            if item["kind"] == "spoke" and not self._source_current(item, at):
-                continue
+            # Retain a redacted boundary for other speakers. Removing it would
+            # incorrectly connect the next reply to this person's question.
+            if not self._visible_topic(item, context, at):
+                item = {**item, "topic": ""}
             timeline.append((when, index, item))
         timeline.sort(key=lambda row: (row[0], row[1]))
 
@@ -314,12 +406,7 @@ class RoleAwareness:
 
     def _recent_cross_group_activity(self, document, context, at, *, hours=WINDOW_HOURS,
                                      limit=MAX_PROMPT_ITEMS):
-        """The same human's own public words from *other* groups.
-
-        Group ids stay out of the prompt.  Other members, the role's replies and
-        private content are never included, so this cannot turn into a general
-        group-to-group transcript.
-        """
+        """Presence only. This group is not the original audience."""
         cutoff = at - timedelta(hours=hours)
         subject = context.actor.subject.subject_id
         current_group = context.scope.native_scope_id
@@ -332,7 +419,7 @@ class RoleAwareness:
                     or when is None or when < cutoff or when > at
                     or not self._source_current(item, at)):
                 continue
-            items.append({"at": item["at"], "topic": item["topic"]})
+            items.append({"at": item["at"]})
         items.sort(key=lambda item: item["at"])
         return items[-limit:]
 
@@ -342,10 +429,10 @@ class RoleAwareness:
         items = []
         for item in document["events"]:
             when = _when(item["at"])
-            if (item["window"] != "group" or item["subject"] != subject or not item["topic"]
-                    or not self._same_route(item, context)
+            if (item["window"] != "group" or item["kind"] != "spoke" or item["subject"] != subject
+                    or not item["topic"] or not self._same_route(item, context)
                     or when is None or when < cutoff or when > at
-                    or not self._source_current(item, at)):
+                    or not self._visible_topic(item, context, at)):
                 continue
             items.append({"at": item["at"], "group_id": item["group_id"], "topic": item["topic"],
                           "peers": item["peer_count"]})

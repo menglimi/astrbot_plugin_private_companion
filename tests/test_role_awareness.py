@@ -95,6 +95,10 @@ class FakeSourceValidator:
                 else Outcome.failed("source_revoked", "fixture source was withdrawn"))
 
 
+    def validate_reference_for_audience(self, reference, *, recipient, observed_at):
+        return self.validate_reference(reference, observed_at=observed_at)
+
+
 class FakeSettings:
     def __init__(self, **values):
         self.values = values
@@ -110,11 +114,12 @@ class RoleAwarenessTests(unittest.TestCase):
         self.group = context(GROUP)
         self.other = context(GROUP, subject_id="201", account="201")
         self.acquaintance = FakeAcquaintance()
-        self.service = RoleAwareness(self.runtime, acquaintance=self.acquaintance)
+        self.service = RoleAwareness(self.runtime, acquaintance=self.acquaintance, source_validator=FakeSourceValidator())
         self.prompt = ConversationAwarenessContext(self.service)
 
     def record_group(self, text="明天谁有空", at=NOW, key="group-1", ctx=None, source=None, peer_count=0,
                      quote_sender_ids=()):
+        source = source or SourceRef(key, "conversation.native_input", (ctx or self.group).scope, VersionRef(key, 1), at)
         with self.runtime.transaction() as connection:
             self.service.record_input(connection, ctx or self.group, at, text, key, source=source,
                                       peer_count=peer_count, quote_sender_ids=quote_sender_ids)
@@ -217,6 +222,14 @@ class RoleAwarenessTests(unittest.TestCase):
         self.assertIsNone(self.service.snapshot(self.other, NOW))
         other_role = context(PRIVATE, role=SubjectRef(INSTALLATION, SubjectKind.BOT, "role-b"))
         self.assertIsNone(self.service.snapshot(other_role, NOW))
+
+    def test_unverified_group_reply_and_another_account_never_supply_private_wording(self):
+        with self.runtime.transaction() as connection:
+            self.service.record_input(connection, self.group, NOW, "unverified", "legacy")
+        self.record_group(text="other-login", key="other", ctx=context(GROUP, account="201"))
+        payload = self.service.snapshot(self.private, NOW, current_text="unverified")
+        self.assertNotIn("recent_group_activity", payload)
+        self.assertNotIn("continuity", payload)
 
     def test_another_members_group_message_does_not_create_the_users_attention(self):
         self.record_group(text="别人的发言", key="other-member", ctx=self.other)

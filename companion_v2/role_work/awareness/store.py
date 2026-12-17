@@ -90,7 +90,7 @@ class RoleAwarenessStore:
         self.write(connection, context, document)
         return document
 
-    def observe_reply(self, connection, context, at, text: str = "", event_key: str = ""):
+    def observe_reply(self, connection, context, at, text: str = "", event_key: str = "", source=None):
         """Record that the role itself sent something, with a bounded group reply topic."""
         document = self._load(connection, context) or empty_document(context, at)
         events = list(document["events"])
@@ -99,7 +99,7 @@ class RoleAwarenessStore:
             duplicate = key and any(
                 item["kind"] == "reply" and item["event_key"] == key for item in events)
             if not duplicate:
-                events = prune((*events, reply_record(context, at, text, key)), at)
+                events = prune((*events, reply_record(context, at, text, key, source)), at)
         attention = dict(document["attention"])
         attention.update(last_reply_window=window_of(context), last_reply_at=stamp(at))
         document = {**document, "events": events, "attention": attention, "updated_at": stamp(at)}

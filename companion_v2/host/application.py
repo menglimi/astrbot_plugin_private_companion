@@ -682,7 +682,7 @@ class CompanionApplication:
         self.messages.acquaintance.settings = self.acquaintance_settings
         self.role_attention.settings = self.acquaintance_settings
         self.cross_window = RoleAwareness(runtime, acquaintance=self.messages.acquaintance,
-                                          source_validator=self.messages.sources)
+                                          source_validator=self.messages.sources, recalled=self.messages.recalls.recalled)
         self.messages.cross_window = self.cross_window
         self.messages.cross_window_context = ConversationAwarenessContext(self.cross_window)
         self.generator = LocalReplyGenerator(self.messages, self.gateway, split=split, segmentation=segmentation,

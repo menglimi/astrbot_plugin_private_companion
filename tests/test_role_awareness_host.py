@@ -33,6 +33,13 @@ class RoleAwarenessHostTests(GroupFixture, unittest.IsolatedAsyncioTestCase):
         context = TaskContext.restore(json.loads(self.app.messages.batch(batch)["context_json"]))
         return context, batch
 
+    def record_group_reply(self, context, key):
+        from companion_v2.conversation.native_observations import NativeConversationObservations
+        NativeConversationObservations(self.app.messages).capture_output(
+            context, turn_id=key, event_id=key, text="我倾向杭州，先看周六天气。",
+            at=self.clock.now(), state="send_returned",
+        )
+
     def materials(self, context, batch):
         request = self.app.messages._request(self.app.messages.batch(batch), context, self.clock.now())
         return request.context.materials
@@ -47,11 +54,7 @@ class RoleAwarenessHostTests(GroupFixture, unittest.IsolatedAsyncioTestCase):
     async def test_private_repeat_gets_prior_group_reply_continuity(self):
         group_context, _ = await self.accepted_group(
             "continuity-group", "周末去杭州还是苏州？")
-        with self.app.runtime.transaction() as connection:
-            self.app.cross_window.record_reply(
-                connection, group_context, self.clock.now(),
-                text="我倾向杭州，先看周六天气。", event_key="continuity-reply",
-                enabled=True)
+        self.record_group_reply(group_context, "continuity-reply")
         private_context, private_batch = await self.accepted(
             "first", "continuity-private", "周末去杭州还是苏州？")
         material = next(item for item in self.materials(private_context, private_batch)
@@ -95,11 +98,7 @@ class RoleAwarenessHostTests(GroupFixture, unittest.IsolatedAsyncioTestCase):
     async def test_core_private_prompt_gets_repeat_continuity(self):
         group_context, _ = await self.accepted_group(
             "continuity-prompt-group", "周末去杭州还是苏州？")
-        with self.app.runtime.transaction() as connection:
-            self.app.cross_window.record_reply(
-                connection, group_context, self.clock.now(),
-                text="我倾向杭州，先看周六天气。", event_key="continuity-prompt-reply",
-                enabled=True)
+        self.record_group_reply(group_context, "continuity-prompt-reply")
         private = await self.prepare(self.event(
             target="first", identifier="continuity-prompt-private",
             text="周末去杭州还是苏州？"))
