@@ -218,21 +218,40 @@ class TogetherSpeechMethods:
         return ''
 
     def _get_tts_provider_by_id(self, provider_id: str) -> Any | None:
-        target = str(provider_id or '').strip()
-        if not target:
+        from companion_v2.conversation.voice_reply import parse_tts_provider_chain
+
+        candidates = parse_tts_provider_chain(provider_id)
+        if not candidates:
             return None
         lister = getattr(self.context, 'get_all_tts_providers', None)
+        lister_succeeded = False
+        has_anonymous = False
         if callable(lister):
             try:
-                for provider in list(lister() or ()):
-                    if not callable(getattr(provider, 'get_audio', None)):
-                        continue
-                    if self._provider_tts_id(provider) == target:
-                        return provider
+                providers = [
+                    provider for provider in list(lister() or ())
+                    if callable(getattr(provider, 'get_audio', None))
+                ]
+                lister_succeeded = True
             except Exception as exc:
-                logger.debug('[TogetherCompanion] 读取 TTS Provider 列表失败: id=%s error=%s', target[:80], exc)
-        provider = self._get_provider_by_id(target)
-        return provider if provider is not None and callable(getattr(provider, 'get_audio', None)) else None
+                logger.debug('[TogetherCompanion] 读取 TTS Provider 列表失败: id=%s error=%s', str(provider_id)[:80], type(exc).__name__)
+                providers = []
+            by_id: dict[str, Any] = {}
+            for provider in providers:
+                pid = self._provider_tts_id(provider)
+                if pid:
+                    if pid not in by_id:
+                        by_id[pid] = provider
+                else:
+                    has_anonymous = True
+            for target in candidates:
+                matched = by_id.get(target)
+                if matched is not None:
+                    return matched
+        if len(candidates) == 1 and (not lister_succeeded or has_anonymous):
+            provider = self._get_provider_by_id(candidates[0])
+            return provider if provider is not None and callable(getattr(provider, 'get_audio', None)) else None
+        return None
 
     def _companion_voice_policy(self, room: RoomSession | None) -> Any | None:
         controller = getattr(self, 'controller', None)
@@ -328,15 +347,25 @@ class TogetherSpeechMethods:
                 if (room is not None and room.native_v2 is not None and room.native_v2.scope_kind == 'group')
                 else 'private'
             )
+            from companion_v2.conversation.voice_reply import parse_tts_provider_chain
+
             seen_ids: set[str] = set()
+            ordered_chain: list[str] = []
             for language in (detected, target_language, resolved_policy.language):
                 if not language:
                     continue
-                candidate_id = str(resolved_policy.provider_for_language(channel, language) or '').strip()
-                if not candidate_id or candidate_id in seen_ids:
-                    continue
-                seen_ids.add(candidate_id)
-                provider = self._get_tts_provider_by_id(candidate_id)
+                chain_fn = getattr(resolved_policy, 'provider_chain_for_language', None)
+                if callable(chain_fn):
+                    chain = parse_tts_provider_chain(chain_fn(channel, language))
+                else:
+                    chain = parse_tts_provider_chain(resolved_policy.provider_for_language(channel, language))
+                for candidate_id in chain:
+                    if not candidate_id or candidate_id in seen_ids:
+                        continue
+                    seen_ids.add(candidate_id)
+                    ordered_chain.append(candidate_id)
+            if ordered_chain:
+                provider = self._get_tts_provider_by_id(",".join(ordered_chain))
                 if provider is not None:
                     return provider
         if room is None or room.native_v2 is None:

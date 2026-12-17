@@ -2815,3 +2815,147 @@ async def synthesize_deferred_whole_voice(
 
 
 _ORIGINAL_SYNTHESIZE_DEFERRED_WHOLE_VOICE = synthesize_deferred_whole_voice
+
+
+# ---------------------------------------------------------------------------
+# QQ Highway TCP transient upload timeout 1-retry guard
+# ---------------------------------------------------------------------------
+
+VOICE_HIGHWAY_RETRY_DELAY_SECONDS = 0.6
+VOICE_HIGHWAY_MAX_RETRIES = 1
+
+_TRANSIENT_HIGHWAY_RETCODES = frozenset({1200, -1, 502, 503, 504})
+_PERMANENT_VOICE_REJECTION_MARKERS = (
+    "forbidden",
+    "muted",
+    "禁言",
+    "not friend",
+    "not supported",
+    "too large",
+    "file not found",
+    "permission",
+    "denied",
+    "blocked",
+    "invalid",
+    "code=-36",
+)
+_TRANSIENT_HIGHWAY_ERROR_MARKERS = (
+    "highway",
+    "timed out",
+    "timeout",
+    "etimedout",
+    "econnreset",
+    "econnrefused",
+    "epipe",
+    "broken pipe",
+    "connection reset",
+    "socket",
+    "tcp",
+    "upload",
+    "network",
+    "超时",
+    "上传失败",
+)
+
+
+def _voice_error_details(error: BaseException) -> tuple[str, int | None]:
+    parts: list[str] = []
+    retcode: int | None = None
+    raw_text = str(error)
+    if raw_text:
+        parts.append(raw_text)
+    info = getattr(error, "info", None)
+    if isinstance(info, Mapping):
+        for key in ("message", "wording", "msg", "status", "error"):
+            val = info.get(key)
+            if isinstance(val, str) and val.strip():
+                parts.append(val.strip())
+        rc = info.get("retcode")
+        if type(rc) is int:
+            retcode = rc
+    for attr in ("message", "wording", "msg"):
+        val = getattr(error, attr, None)
+        if isinstance(val, str) and val.strip():
+            parts.append(val.strip())
+    if retcode is None:
+        rc = getattr(error, "retcode", None)
+        if type(rc) is int:
+            retcode = rc
+    return " ".join(parts).strip().lower(), retcode
+
+
+def is_transient_voice_highway_error(error: BaseException) -> bool:
+    """Return True ONLY for identifiable transient QQ Highway/TCP upload timeouts.
+
+    Never retries permanent rejections (forbidden/muted/too large/etc.), bare
+    ``ActionFailed()`` with no transient metadata, or bare ``TimeoutError()``
+    whose delivery outcome is ambiguous.
+    """
+    if isinstance(error, (asyncio.CancelledError, KeyboardInterrupt, SystemExit, VoiceAudioTooLargeError)):
+        return False
+    detail, retcode = _voice_error_details(error)
+    if any(marker in detail for marker in _PERMANENT_VOICE_REJECTION_MARKERS):
+        return False
+    err_name = type(error).__name__
+    is_action_failed = err_name == "ActionFailed" or any(
+        base.__name__ == "ActionFailed" for base in type(error).__mro__
+    )
+    if is_action_failed and retcode in _TRANSIENT_HIGHWAY_RETCODES:
+        return True
+    if not detail:
+        return False
+    if is_action_failed or isinstance(error, (TimeoutError, OSError)):
+        return any(marker in detail for marker in _TRANSIENT_HIGHWAY_ERROR_MARKERS)
+    return False
+
+
+async def send_voice_part_with_highway_retry(
+    send_fn,
+    *,
+    max_retries: int = VOICE_HIGHWAY_MAX_RETRIES,
+    retry_delay_seconds: float = VOICE_HIGHWAY_RETRY_DELAY_SECONDS,
+    can_retry=None,
+    before_retry=None,
+    on_retry=None,
+    event_ref: str = "unknown",
+):
+    """Send a pre-synthesized voice part with 1 lightweight retry on Highway TCP timeouts.
+
+    Idempotent: once ``send_fn()`` returns any result (success or explicit ``False``),
+    it returns immediately and never sends the voice a second time. Re-checks
+    ``can_retry`` both before and after the 600ms backoff so cancelled/recalled turns
+    abort cleanly without sending.
+    """
+    retries = max(0, int(max_retries))
+    delay = max(0.0, float(retry_delay_seconds))
+    attempt = 0
+    while True:
+        try:
+            return await send_fn()
+        except BaseException as error:
+            if (
+                attempt >= retries
+                or not is_transient_voice_highway_error(error)
+                or (callable(can_retry) and not can_retry())
+            ):
+                raise
+            attempt += 1
+            logger.warning(
+                "[CompanionV2] 语音上传遇 Highway 瞬态超时，%.0fms 后轻量重试第 %d/%d 次 event_ref=%s error_type=%s",
+                delay * 1000.0,
+                attempt,
+                retries,
+                event_ref,
+                type(error).__name__,
+            )
+            if callable(on_retry):
+                try:
+                    on_retry(attempt, error)
+                except Exception:
+                    pass
+            if delay > 0.0:
+                await asyncio.sleep(delay)
+            if callable(can_retry) and not can_retry():
+                raise
+            if callable(before_retry):
+                before_retry()

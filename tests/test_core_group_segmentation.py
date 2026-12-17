@@ -282,6 +282,14 @@ class CoreGroupSegmentationTests(unittest.IsolatedAsyncioTestCase):
         source = "笨蛋比折大人，大半夜的突然说什么呢...？真那么想看的话，真就只能看一眼哦？"
         parts = split_message(MessageChain(chain=[Plain(source)]), policy)
         self.assertEqual([part.get_plain_text() for part in parts], [
+            "笨蛋比折大人", "大半夜的突然说什么呢...？",
+            "真那么想看的话", "真就只能看一眼哦？",
+        ])
+        legacy_policy = SegmentationPolicy(
+            split_words=json.dumps(["。", "？", "！", "?", ".", "!", "，"], ensure_ascii=False),
+            min_segment_chars=5, max_segments=5, strip_trailing_bubble_comma=False)
+        legacy_parts = split_message(MessageChain(chain=[Plain(source)]), legacy_policy)
+        self.assertEqual([part.get_plain_text() for part in legacy_parts], [
             "笨蛋比折大人，", "大半夜的突然说什么呢...？",
             "真那么想看的话，", "真就只能看一眼哦？",
         ])
@@ -459,7 +467,7 @@ class CoreGroupSegmentationTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(card_msg.get_plain_text(), song_card_text)
                     self.assertIn(cover, card_msg.chain)
                     self.assertEqual(record_msg.chain, [voice])
-                    self.assertEqual(bubble_1.get_plain_text().strip(), "这首歌给你点好啦，")
+                    self.assertEqual(bubble_1.get_plain_text().strip(), "这首歌给你点好啦")
                     self.assertEqual(bubble_2.get_plain_text().strip(), "你先听着，有想换的再告诉我。")
 
                     # Tool sends routed through external_tool_send, never counted as core reply sends.
@@ -468,7 +476,7 @@ class CoreGroupSegmentationTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual((core["send_attempts"], core["send_returns"]), (2, 2))
                     self.assertEqual(len(prepare_send_calls), 2)
                     self.assertEqual([text.strip() for text in sent_callbacks],
-                                     ["这首歌给你点好啦，", "你先听着，有想换的再告诉我。"])
+                                     ["这首歌给你点好啦", "你先听着，有想换的再告诉我。"])
                     self.assertFalse(core.get("_native_voice_response", False))
                     self.assertIs(event.send.__func__, FakeEvent._send)
 

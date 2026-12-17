@@ -1,6 +1,6 @@
 """Validated voice presentation policy and model-authored spoken spans."""
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from enum import Enum
 from datetime import timedelta
 from difflib import SequenceMatcher
@@ -459,6 +459,29 @@ class VoiceReplyPolicy:
                       if word.strip())
         if len(words) > 80 or any(len(word) > 80 for word in words):
             raise ValueError("primary mention voice keywords are invalid")
+
+    def _override_signature(self) -> tuple[str, str, str]:
+        return (
+            str(getattr(self, "_provider_override", "") or ""),
+            str(getattr(self, "_model_override", "") or ""),
+            str(getattr(self, "_voice_override", "") or ""),
+        )
+
+    def _identity_tuple(self) -> tuple:
+        return (
+            tuple(getattr(self, f.name) for f in fields(self)),
+            self._override_signature(),
+        )
+
+    def __eq__(self, other: object) -> bool:
+        if self is other:
+            return True
+        if type(self) is not type(other):
+            return NotImplemented
+        return self._identity_tuple() == other._identity_tuple()
+
+    def __hash__(self) -> int:
+        return hash(self._identity_tuple())
 
     @property
     def uses_model_tags(self):

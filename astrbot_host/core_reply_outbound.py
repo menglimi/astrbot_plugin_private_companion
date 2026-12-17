@@ -19,10 +19,14 @@ from companion_v2.conversation.outbound_plan import outbound_plan, resolve_reply
 from companion_v2.delivery.components import order_rank
 from companion_v2.execution.models import TaskError
 from companion_v2.expression.post_reply_sticker import (
+    DEFAULT_POST_REPLY_STICKER_CONTEXT_BORROW_ENABLED,
     DEFAULT_POST_REPLY_STICKER_MIN_SCORE,
+    DEFAULT_POST_REPLY_STICKER_PLACEMENT_MODE,
     DEFAULT_POST_REPLY_STICKER_PROBABILITY,
+    GroupStickerBorrowBuffer,
     PostReplyStickerDecision,
     PostReplyStickerMatcher,
+    normalize_post_reply_sticker_placement_mode,
 )
 from .core_reply import sent_core_text
 from .core_reply_presentation import CONTROL_TYPES
@@ -30,10 +34,14 @@ from .core_reply_presentation import CONTROL_TYPES
 
 logger = logging.getLogger(__name__)
 MEMORY_OUTGOING_SEGMENTS_EXTRA = "_memory_outgoing_segments"
+GROUP_SCROLL_KEY_EXTRA = "_companion_v2_group_scroll_key"
 GROUP_INBOUND_SEQ_EXTRA = "_companion_v2_group_inbound_seq"
 GROUP_INBOUND_MONOTONIC_EXTRA = "_companion_v2_group_inbound_monotonic"
 DEFAULT_GROUP_AUTO_QUOTE_DISTANCE_THRESHOLD = 2
 DEFAULT_GROUP_AUTO_QUOTE_ELAPSED_SECONDS = 25.0
+DEFAULT_CLARITY_FORCE_QUOTE_DISTANCE = 8
+DEFAULT_CLARITY_FORCE_QUOTE_ELAPSED_SECONDS = 60.0
+DEFAULT_PREV_SELF_LIFT_DISTANCE = 3
 RECOMMENDED_GROUP_AUTO_QUOTE_POLICY = "probabilistic"
 GROUP_AUTO_QUOTE_POLICIES = frozenset(("probabilistic", "auto", "always", "never"))
 _SCROLL_TRACKER_MAX_GROUPS = 512
@@ -110,6 +118,55 @@ def group_scroll_distance_tracker() -> GroupScrollDistanceTracker:
     return _GROUP_SCROLL_TRACKER
 
 
+def _group_scope_key(context):
+    scope = getattr(context, "scope", None)
+    binding = getattr(context, "role_binding", None)
+    role = getattr(getattr(binding, "role", None), "subject_id", None)
+    if not scope or not role:
+        return ""
+    identifiers = tuple(getattr(scope, field, None) for field in (
+        "installation_id", "platform", "bot_id", "account_id", "native_scope_id",
+    ))
+    revision = getattr(binding, "revision", None)
+    if not all(identifiers) or revision is None:
+        return ""
+    return repr((*identifiers, role, revision))
+
+
+def observe_group_arrival(event, context, message_id, received_at):
+    """Bind a platform message to its authenticated group and persona once."""
+    key = _group_scope_key(context)
+    if not key or not message_id:
+        return
+    is_bot = str(event.get_sender_id()) == str(context.scope.account_id)
+    seq = _GROUP_SCROLL_TRACKER.observe_message(key)
+    event.set_extra(GROUP_SCROLL_KEY_EXTRA, key)
+    event.set_extra(GROUP_INBOUND_SEQ_EXTRA, seq)
+    event.set_extra(
+        GROUP_INBOUND_MONOTONIC_EXTRA,
+        float(received_at) if isinstance(received_at, (int, float)) else time.monotonic(),
+    )
+    if not is_bot:
+        try:
+            _observe_inbound_group_stickers(event, context, key, now=received_at)
+        except Exception:
+            pass
+
+
+def _group_scroll_key(event, prepared):
+    if isinstance(prepared, Mapping):
+        key = _group_scope_key(prepared.get("context")) or prepared.get("group_scroll_key")
+        if key:
+            return key
+    getter = getattr(event, "get_extra", None)
+    key = getter(GROUP_SCROLL_KEY_EXTRA) if callable(getter) else None
+    return key or str(getattr(event, "unified_msg_origin", "") or "").strip()
+
+
+def observe_group_send(event, state, message_id):
+    prepared = state.get("prepared")
+    if message_id and isinstance(prepared, Mapping) and prepared.get("channel") == "group":
+        _GROUP_SCROLL_TRACKER.observe_message(_group_scroll_key(event, prepared))
 def _resolve_scrolled_distance_and_elapsed(event, prepared, *, now: float | None = None) -> tuple[int, float]:
     """Compute how many group messages scrolled past and elapsed seconds since arrival."""
     scrolled = 0
@@ -355,6 +412,128 @@ def _target_distance(event, prepared, core) -> int | None:
     return 0 if prepared.get("channel") == "group" else None
 
 
+def should_force_clarity_group_quote(
+    *,
+    target_distance: int,
+    target_elapsed_seconds: float,
+    is_multitarget_route: bool,
+    distance_threshold: int = DEFAULT_CLARITY_FORCE_QUOTE_DISTANCE,
+    elapsed_threshold: float = DEFAULT_CLARITY_FORCE_QUOTE_ELAPSED_SECONDS,
+) -> bool:
+    """Return True when group clarity requires a first-bubble ``Reply(id)`` fallback.
+
+    Guards probabilistic quoting against ambiguous unquoted replies when:
+    - High intervening chatter pushed the target >= 8 messages back; OR
+    - Response delay reached >= 60 seconds since the target message arrived; OR
+    - A merged multi-target turn switches between distinct speakers.
+    """
+    if is_multitarget_route:
+        return True
+    if distance_threshold > 0 and int(target_distance) >= int(distance_threshold):
+        return True
+    if elapsed_threshold > 0.0 and float(target_elapsed_seconds) >= float(elapsed_threshold):
+        return True
+    return False
+
+
+def reconcile_multitarget_voice_specs(
+    event,
+    built_specs,
+    *,
+    fallback_visible_text: str = "",
+    fallback_spans=(),
+    fallback_singing: bool = False,
+):
+    """Prevent back-to-back unquoted voice bubbles on merged turns when voice quoting is unsupported.
+
+    - Platforms that support quoting voice bubbles (``getattr(event, "supports_voice_quote", False) is True``)
+      keep per-slot ``slot_specs`` untouched so each slot attaches its own ``Reply(id)``.
+    - Platforms that cannot attach ``Reply(id)`` to ``Record`` (e.g. QQ OneBot v11) collapse multi-slot
+      voice into at most ONE voice bubble:
+        * If no non-recalled slot allows voice -> ``{"drop_voice": True}``.
+        * If exactly 1 eligible slot (or exactly 1 explicit voice-request slot among ambient peers) ->
+          emit that single slot's voice cleanly.
+        * Otherwise -> merge eligible slots into 1 unified whole-turn voice bubble in delivery order.
+    """
+    specs = list(built_specs or ())
+    if len(specs) < 2:
+        return None
+    if getattr(event, "supports_voice_quote", False) is True:
+        return {
+            "drop_voice": False,
+            "visible_text": fallback_visible_text,
+            "spans": tuple(fallback_spans or ()),
+            "singing": bool(fallback_singing),
+            "quote_msg_id": "",
+            "slot_context": None,
+            "slot_specs": tuple(specs),
+        }
+
+    eligible = [
+        item for item in specs
+        if isinstance(item, Mapping)
+        and not item.get("recalled")
+        and item.get("slot_voice_allowed", True) is not False
+    ]
+    if not eligible:
+        return {"drop_voice": True}
+
+    def _is_explicit(item: Mapping) -> bool:
+        if item.get("slot_voice_explicit_request") or item.get("slot_voice_primary_mention"):
+            return True
+        gate = item.get("slot_voice_gate")
+        return isinstance(gate, Mapping) and gate.get("tier") == "explicit_override"
+
+    if len(eligible) == 1:
+        chosen = eligible[0]
+        return {
+            "drop_voice": False,
+            "visible_text": str(chosen.get("visible_text") or ""),
+            "spans": tuple(chosen.get("spans") or ()),
+            "singing": bool(chosen.get("singing", False)),
+            "quote_msg_id": str(chosen.get("quote_msg_id") or ""),
+            "slot_context": chosen,
+            "slot_specs": (),
+        }
+
+    explicit_slots = [item for item in eligible if _is_explicit(item)]
+    if len(explicit_slots) == 1:
+        chosen = explicit_slots[0]
+        return {
+            "drop_voice": False,
+            "visible_text": str(chosen.get("visible_text") or ""),
+            "spans": tuple(chosen.get("spans") or ()),
+            "singing": bool(chosen.get("singing", False)),
+            "quote_msg_id": str(chosen.get("quote_msg_id") or ""),
+            "slot_context": chosen,
+            "slot_specs": (),
+        }
+
+    merged_visible = "\n".join(
+        str(item.get("visible_text") or "").strip()
+        for item in eligible
+        if str(item.get("visible_text") or "").strip()
+    ) or fallback_visible_text
+    merged_spans = tuple(
+        sorted(
+            (span for item in eligible for span in (item.get("spans") or ())),
+            key=lambda pair: pair[0],
+        )
+    )
+    if not merged_spans and fallback_spans and len(eligible) == len(specs):
+        merged_spans = tuple(fallback_spans)
+    merged_singing = any(bool(item.get("singing", False)) for item in eligible)
+    return {
+        "drop_voice": False,
+        "visible_text": merged_visible,
+        "spans": merged_spans,
+        "singing": merged_singing,
+        "quote_msg_id": "",
+        "slot_context": None,
+        "slot_specs": (),
+    }
+
+
 def prepare_core_reply_outbound_message(
     event,
     prepared,
@@ -431,6 +610,23 @@ def prepare_core_reply_outbound_message(
         native_ids = getattr(getattr(event, "platform_meta", None), "name", "") == "wechat_native"
         target_distance = _target_distance(event, prepared, core)
         latency_seconds = _response_latency_seconds(prepared, now=now)
+        scrolled, elapsed = _resolve_scrolled_distance_and_elapsed(event, prepared)
+        target_elapsed = float(elapsed or latency_seconds or 0.0)
+        if prepared.get("channel") == "group":
+            target_distance = max(target_distance or 0, scrolled)
+            latency_seconds = elapsed or latency_seconds
+            target_elapsed = float(latency_seconds or 0.0)
+            raw_prev_was_self = bool(prepared.get("prev_group_message_was_self", False))
+            # Once >= 3 messages intervened after the target, consecutive-self suppression
+            # no longer applies because the target has scrolled away from the bot's last line.
+            prev_was_self = (
+                raw_prev_was_self and max(0, int(target_distance or 0)) < DEFAULT_PREV_SELF_LIFT_DISTANCE
+            )
+            settings = {
+                **settings,
+                "_prev_group_message_was_self": prev_was_self,
+                "_quote_seed_key": prepared.get("quote_seed_key"),
+            }
         # The persisted OutboundPlan is a OneBot-number contract. WeChat's
         # original event owns opaque IDs; add its headers only at this native
         # send boundary instead of changing the shared storage contract.
@@ -545,6 +741,7 @@ def prepare_core_reply_outbound_message(
         and is_first_for_route
         and not has_behavior_plan
         and not invalid_route
+        and settings.get("reply_quote_enabled") is not False
         and settings.get("reply_quote_group_enabled", True) is not False
     ):
         auto_policy = str(settings.get("group_auto_quote_policy", "auto") or "auto").strip().lower()
@@ -565,7 +762,10 @@ def prepare_core_reply_outbound_message(
                 adaptive_quote = anchor_id
             elif auto_policy == "probabilistic":
                 reply_chars = len("".join(text.split()))
-                prev_was_self = bool(prepared.get("prev_group_message_was_self", False))
+                prev_was_self = (
+                    bool(prepared.get("prev_group_message_was_self", False))
+                    and effective_distance < DEFAULT_PREV_SELF_LIFT_DISTANCE
+                )
                 seed_key = str(
                     prepared.get("quote_seed_key")
                     or f"{prepared.get('event_id', '')}:{segment_index}:{requested_alias}"
@@ -586,7 +786,49 @@ def prepare_core_reply_outbound_message(
             ):
                 adaptive_quote = anchor_id
 
-    quote_id = native_quote or (plan.quote if plan else "") or forced_media_quote or adaptive_quote
+    # Clarity-fallback forced first-bubble quote: under high intervening chatter
+    # (>= 8 msgs), high response delay (>= 60s), or merged multi-target speaker
+    # turns, always anchor the first bubble with Reply(id) unless quoting is opted out.
+    clarity_forced_quote = ""
+    if (
+        not forced_media_quote
+        and not (native_quote or (plan.quote if plan else "") or adaptive_quote)
+        and prepared.get("channel") == "group"
+        and anchor_id
+        and text.strip()
+        and is_first_for_route
+        and not has_behavior_plan
+        and not invalid_route
+        and (not requested_alias or alias_resolved_id)
+        and settings.get("reply_quote_enabled") is not False
+        and settings.get("reply_quote_group_enabled", True) is not False
+        and str(settings.get("group_auto_quote_policy", "auto") or "auto").strip().lower() != "never"
+    ):
+        is_multitarget_route = (
+            isinstance(route, Mapping)
+            and bool(route.get("valid"))
+            and not route.get("single")
+            and bool(route.get("slot"))
+        )
+        effective_clarity_distance = max(
+            0,
+            int(target_distance or 0),
+            (alias_distance + scrolled) if alias_distance is not None else scrolled,
+        )
+        if should_force_clarity_group_quote(
+            target_distance=effective_clarity_distance,
+            target_elapsed_seconds=target_elapsed,
+            is_multitarget_route=is_multitarget_route,
+        ):
+            clarity_forced_quote = anchor_id
+
+    quote_id = (
+        native_quote
+        or (plan.quote if plan else "")
+        or forced_media_quote
+        or adaptive_quote
+        or clarity_forced_quote
+    )
     output = list(chain)
 
     # Optional bundled image+text delivery: if an auto_send image was deferred
@@ -641,11 +883,159 @@ def prepare_core_reply_outbound_message(
 
 
 _POST_REPLY_STICKER_MATCHER = PostReplyStickerMatcher()
+_GROUP_STICKER_BORROW_BUFFER = GroupStickerBorrowBuffer()
 
 
 def post_reply_sticker_matcher() -> PostReplyStickerMatcher:
-    """Return the process-wide bounded <10ms post-reply sticker matcher."""
+    """Return the process-wide bounded <15ms post-reply sticker matcher."""
     return _POST_REPLY_STICKER_MATCHER
+
+
+def group_sticker_borrow_buffer() -> GroupStickerBorrowBuffer:
+    """Return the process-wide ephemeral in-memory group sticker ring buffer."""
+    return _GROUP_STICKER_BORROW_BUFFER
+
+
+def _group_borrow_scope_key(event, prepared, *, fallback_key: str = "") -> str:
+    if isinstance(prepared, Mapping):
+        ctx = prepared.get("context")
+        ctx_key = str(getattr(ctx, "key", "") or "").strip()
+        if ctx_key:
+            return ctx_key
+        scroll_key = str(prepared.get("group_scroll_key") or "").strip()
+        if scroll_key:
+            return scroll_key
+    if fallback_key:
+        return str(fallback_key).strip()
+    if event is not None:
+        getter = getattr(event, "get_extra", None)
+        extra_key = getter(GROUP_SCROLL_KEY_EXTRA) if callable(getter) else None
+        if isinstance(extra_key, str) and extra_key.strip():
+            return extra_key.strip()
+        umo = str(getattr(event, "unified_msg_origin", "") or "").strip()
+        if umo:
+            return umo
+    return ""
+
+
+def _extract_event_components(event) -> list:
+    if event is None:
+        return []
+    getter = getattr(event, "get_messages", None)
+    if callable(getter):
+        try:
+            msgs = getter()
+            if isinstance(msgs, (list, tuple)):
+                return list(msgs)
+        except Exception:
+            pass
+    msg_obj = getattr(event, "message_obj", None)
+    chain = getattr(msg_obj, "message", None)
+    if isinstance(chain, (list, tuple)):
+        return list(chain)
+    return []
+
+
+def _component_sticker_metadata(component) -> tuple[str, str, int | None, str]:
+    """Extract ``(url, file_path, sub_type, summary)`` from an inbound Image component."""
+    url = str(getattr(component, "url", "") or "").strip()
+    raw_file = str(getattr(component, "path", "") or getattr(component, "file", "") or "").strip()
+    file_path = ""
+    if raw_file:
+        if raw_file.startswith(("http://", "https://")):
+            if not url:
+                url = raw_file
+        elif not raw_file.startswith("base64://"):
+            file_path = raw_file
+    sub_type = getattr(component, "sub_type", None)
+    if isinstance(sub_type, str) and sub_type.strip().isdigit():
+        sub_type = int(sub_type.strip())
+    elif not isinstance(sub_type, int) or isinstance(sub_type, bool):
+        sub_type = None
+    summary = str(getattr(component, "summary", "") or "").strip()
+    return url, file_path, sub_type, summary
+
+
+def _observe_inbound_group_stickers(
+    event,
+    context,
+    scroll_key: str,
+    *,
+    now: float | None = None,
+    buffer: GroupStickerBorrowBuffer | None = None,
+) -> int:
+    """Capture ephemeral group-member stickers in RAM (never writes to permanent DB)."""
+    components = _extract_event_components(event)
+    if not components:
+        return 0
+    images = [part for part in components if isinstance(part, Image)]
+    if not images:
+        return 0
+    plain_len = sum(
+        len((getattr(part, "text", "") or "").strip())
+        for part in components
+        if isinstance(part, Plain)
+    )
+    sender_getter = getattr(event, "get_sender_id", None)
+    sender_id = str(sender_getter() if callable(sender_getter) else "")
+    scope_key = _group_borrow_scope_key(
+        event,
+        {"context": context, "group_scroll_key": scroll_key},
+        fallback_key=scroll_key,
+    )
+    if not scope_key:
+        return 0
+    target_buf = buffer if buffer is not None else _GROUP_STICKER_BORROW_BUFFER
+    recorded = 0
+    for img in images:
+        url, file_path, sub_type, summary = _component_sticker_metadata(img)
+        if not url and not file_path:
+            continue
+        lower_ref = (file_path or url).lower().split("?", 1)[0]
+        is_sticker_like = (
+            sub_type == 1
+            or "动画表情" in summary
+            or lower_ref.endswith((".gif", ".webp"))
+            or (len(images) == 1 and plain_len <= 4)
+        )
+        if not is_sticker_like:
+            continue
+        entry = target_buf.observe(
+            scope_key,
+            url=url,
+            file_path=file_path,
+            sender_id=sender_id,
+            sub_type=sub_type,
+            summary=summary,
+            now=now,
+        )
+        if entry is not None:
+            recorded += 1
+    return recorded
+
+
+def observe_group_context_sticker(
+    scope_key: str,
+    *,
+    url: str = "",
+    file_path: str = "",
+    sender_id: str = "",
+    sub_type: int | None = None,
+    summary: str = "",
+    now: float | None = None,
+    buffer: GroupStickerBorrowBuffer | None = None,
+):
+    """Explicit helper to record an ephemeral group-member sticker into the RAM ring buffer."""
+    target_buf = buffer if buffer is not None else _GROUP_STICKER_BORROW_BUFFER
+    return target_buf.observe(
+        scope_key,
+        url=url,
+        file_path=file_path,
+        sender_id=sender_id,
+        sub_type=sub_type,
+        summary=summary,
+        now=now,
+    )
 
 
 def maybe_select_post_reply_sticker(
@@ -658,14 +1048,20 @@ def maybe_select_post_reply_sticker(
     query_content_vector=None,
     already_has_media: bool = False,
     matcher: PostReplyStickerMatcher | None = None,
+    borrow_buffer: GroupStickerBorrowBuffer | None = None,
+    context_borrowed_stickers=None,
+    allow_standalone: bool = True,
     settings=None,
     now: float | None = None,
     seed=None,
 ) -> PostReplyStickerDecision:
-    """Evaluate zero-extra-LLM-round (<10ms) post-reply sticker selection at outbound send.
+    """Evaluate zero-extra-LLM-round (<15ms) post-reply sticker selection at outbound send.
 
     Opt-in via ``settings["post_reply_sticker_enabled"]`` (default False for least surprise).
     Honors ``sticker_pref_signal == "opt_out"`` and serious/distressed/hostile turn postures.
+    Supports cooldown adaptive margin widening (0.10 -> 0.18), natural placement orchestration
+    (``post_reply_sticker_placement_mode``), and ephemeral in-memory group sticker borrowing
+    (``post_reply_sticker_context_borrow_enabled``).
     Never blocks text delivery and adds zero extra LLM/VLM round-trips.
     """
     cfg = settings if isinstance(settings, Mapping) else {}
@@ -690,12 +1086,28 @@ def maybe_select_post_reply_sticker(
         if isinstance(prepared.get("turn_posture"), str) and prepared["turn_posture"].strip():
             turn_posture = prepared["turn_posture"].strip()
     if not scope_key and event is not None:
-        scope_key = str(getattr(event, "unified_msg_origin", "") or "").strip() or "default"
+        scope_key = _group_borrow_scope_key(event, prepared) or "default"
     active_matcher = matcher if matcher is not None else _POST_REPLY_STICKER_MATCHER
     raw_min = cfg.get("post_reply_sticker_min_score", DEFAULT_POST_REPLY_STICKER_MIN_SCORE)
     min_score = float(raw_min) if isinstance(raw_min, (int, float)) and not isinstance(raw_min, bool) else DEFAULT_POST_REPLY_STICKER_MIN_SCORE
     raw_prob = cfg.get("post_reply_sticker_probability", DEFAULT_POST_REPLY_STICKER_PROBABILITY)
     send_prob = float(raw_prob) if isinstance(raw_prob, (int, float)) and not isinstance(raw_prob, bool) else DEFAULT_POST_REPLY_STICKER_PROBABILITY
+    placement_mode = normalize_post_reply_sticker_placement_mode(
+        cfg.get("post_reply_sticker_placement_mode", DEFAULT_POST_REPLY_STICKER_PLACEMENT_MODE)
+    )
+    context_borrow_enabled = bool(
+        cfg.get(
+            "post_reply_sticker_context_borrow_enabled",
+            DEFAULT_POST_REPLY_STICKER_CONTEXT_BORROW_ENABLED,
+        )
+    )
+    borrowed_items = ()
+    if context_borrow_enabled:
+        if context_borrowed_stickers is not None:
+            borrowed_items = tuple(context_borrowed_stickers)
+        else:
+            active_buf = borrow_buffer if borrow_buffer is not None else _GROUP_STICKER_BORROW_BUFFER
+            borrowed_items = active_buf.recent(scope_key or "default", now=now)
     return active_matcher.match(
         scope_key=scope_key or "default",
         reply_text=reply_text,
@@ -707,6 +1119,10 @@ def maybe_select_post_reply_sticker(
         already_has_media=already_has_media,
         min_score=min_score,
         send_probability=send_prob,
+        placement_mode=placement_mode,
+        allow_standalone=allow_standalone,
+        context_borrow_enabled=context_borrow_enabled,
+        context_borrowed_stickers=borrowed_items,
         now=now,
         seed=seed,
     )
@@ -869,10 +1285,11 @@ def attach_post_reply_sticker_to_message(
     segment_count: int = 1,
     settings=None,
     matcher: PostReplyStickerMatcher | None = None,
+    borrow_buffer: GroupStickerBorrowBuffer | None = None,
     now: float | None = None,
     seed=None,
 ):
-    """Live outbound hook attaching a <10ms zero-LLM-round post-reply sticker on group replies."""
+    """Live outbound hook attaching a <15ms zero-LLM-round post-reply sticker on group replies."""
     if not isinstance(prepared, Mapping) or prepared.get("channel") != "group":
         return message
     if segment_index < max(0, int(segment_count) - 1):
@@ -882,6 +1299,17 @@ def attach_post_reply_sticker_to_message(
     if isinstance(core, dict) and core.get("_post_reply_sticker_attempted"):
         return message
     cfg = {}
+    app_cfg = getattr(application, "config", None) if application is not None else None
+    if isinstance(app_cfg, Mapping) and isinstance(app_cfg.get("runtime"), Mapping):
+        for key in (
+            "post_reply_sticker_enabled",
+            "post_reply_sticker_min_score",
+            "post_reply_sticker_probability",
+            "post_reply_sticker_placement_mode",
+            "post_reply_sticker_context_borrow_enabled",
+        ):
+            if key in app_cfg["runtime"]:
+                cfg[key] = app_cfg["runtime"][key]
     if isinstance(prepared.get("outbound_settings"), Mapping):
         cfg.update(prepared["outbound_settings"])
     if isinstance(prepared.get("post_reply_sticker_settings"), Mapping):
@@ -905,7 +1333,18 @@ def attach_post_reply_sticker_to_message(
     candidates = prepared.get("post_reply_sticker_candidates")
     if candidates is None:
         candidates = _load_local_post_reply_sticker_candidates(semantic, context)
-    if not candidates:
+    context_borrow_enabled = bool(
+        cfg.get(
+            "post_reply_sticker_context_borrow_enabled",
+            DEFAULT_POST_REPLY_STICKER_CONTEXT_BORROW_ENABLED,
+        )
+    )
+    borrowed_candidates = prepared.get("post_reply_sticker_borrowed_candidates")
+    if context_borrow_enabled and borrowed_candidates is None:
+        active_buf = borrow_buffer if borrow_buffer is not None else _GROUP_STICKER_BORROW_BUFFER
+        borrow_scope = _group_borrow_scope_key(event, prepared) or "default"
+        borrowed_candidates = active_buf.recent(borrow_scope, now=now)
+    if not candidates and not (context_borrow_enabled and borrowed_candidates):
         return message
     q_emo = prepared.get("post_reply_sticker_emotion_vector")
     q_cnt = prepared.get("post_reply_sticker_content_vector")
@@ -917,11 +1356,14 @@ def attach_post_reply_sticker_to_message(
         event,
         prepared,
         reply_text=reply_text,
-        candidates=candidates,
+        candidates=candidates or (),
         query_emotion_vector=q_emo,
         query_content_vector=q_cnt,
         already_has_media=already_has_media,
         matcher=matcher,
+        borrow_buffer=borrow_buffer,
+        context_borrowed_stickers=borrowed_candidates if context_borrow_enabled else (),
+        allow_standalone=int(segment_count) <= 1,
         settings=cfg,
         now=now,
         seed=seed,
@@ -935,6 +1377,25 @@ def attach_post_reply_sticker_to_message(
         return message
     chain = getattr(message, "chain", None)
     if isinstance(chain, list):
-        output = [*chain, sticker_img]
+        if decision.placement == "standalone":
+            headers = [part for part in chain if isinstance(part, (Reply, At, AtAll))]
+            output = [*headers, sticker_img]
+        elif decision.placement == "before_text":
+            if decision.source == "catalog":
+                try:
+                    object.__setattr__(
+                        sticker_img,
+                        "_companion_v2_reaction_attachment",
+                        {"delivery_mode": "separate_message"},
+                    )
+                except Exception:
+                    pass
+            first_text_idx = next(
+                (idx for idx, part in enumerate(chain) if isinstance(part, Plain)),
+                len(chain),
+            )
+            output = [*chain[:first_text_idx], sticker_img, *chain[first_text_idx:]]
+        else:
+            output = [*chain, sticker_img]
         return _derive(message, output)
     return message

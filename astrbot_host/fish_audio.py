@@ -6,9 +6,11 @@ import re
 
 from companion_v2.conversation.asmr_adapters import classify_fish_model_family
 from companion_v2.conversation.voice_markup import VOICE_LANGUAGES
+from companion_v2.conversation.voice_reply import parse_tts_provider_chain
 from companion_v2.system_prompts.catalog import DRAMA_DIRECTION, INDEXTTS_DIRECTION, S3_PRO_DIRECTION
 
 from .breeze_audio import breeze_direction, is_breeze
+from .live_provider_catalog import resolve_live_tts_provider
 
 
 _FISH_PROVIDER_TYPE = "fishaudio_tts_api"
@@ -225,6 +227,14 @@ def fish_provider_model(provider):
 def s3_pro_model(provider):
     model = fish_provider_model(provider).casefold()
     return model if model in _S3_PRO_MODELS else ""
+
+
+class FishAudioHTTPError(RuntimeError):
+    """Non-200 or non-audio HTTP response from Fish Audio streaming TTS."""
+
+    def __init__(self, status_code: int, message: str = ""):
+        self.status_code = int(status_code)
+        super().__init__(message or f"Fish Audio HTTP {self.status_code}, audio unavailable")
 
 
 class S3ProHTTPError(RuntimeError):
@@ -444,11 +454,7 @@ async def synthesize_fishaudio_stream(
                 if len(audio) > max_bytes:
                     break
             return bytes(audio)
-        error_bytes = await response.aread()
-        raw_err = error_bytes.decode("utf-8", errors="replace")[:256]
-        sanitizer = getattr(provider, "_sanitize_error_snippet", None)
-        snippet = sanitizer(raw_err, max_chars=200) if callable(sanitizer) else " ".join(raw_err.split())[:200]
-        raise RuntimeError(f"Fish Audio API请求失败: 状态码 {status}, 响应内容: {snippet}")
+        raise FishAudioHTTPError(status)
 
 
 def supports_singsing(provider):
@@ -503,6 +509,23 @@ def _direction_for(policy, provider_type, model, overrides=None):
     return ""
 
 
+async def _resolve_tts_provider_for_policy(context, policy, umo, channel=""):
+    chain_getter = getattr(policy, "provider_chain_for_language", None)
+    if callable(chain_getter):
+        chain = parse_tts_provider_chain(chain_getter(channel))
+    else:
+        provider_getter = getattr(policy, "provider_for_language", None)
+        chain = parse_tts_provider_chain(provider_getter(channel)) if callable(provider_getter) else ()
+    if chain:
+        provider, _ = resolve_live_tts_provider(context, chain)
+        return provider
+    getter = getattr(context, "get_using_tts_provider_async", None)
+    if callable(getter):
+        return await getter(umo)
+    getter = getattr(context, "get_using_tts_provider", None)
+    return getter(umo) if callable(getter) else None
+
+
 async def provider_direction(context, policy, umo, channel="", overrides=None):
     """Describe only the selected live voice; never include endpoint or secrets."""
     if policy is None or context is None or not policy.uses_model_tags:
@@ -510,14 +533,9 @@ async def provider_direction(context, policy, umo, channel="", overrides=None):
     if getattr(policy, "direction_mode", "auto") == "off":
         return ""
     try:
-        provider_id = policy.provider_for_language(channel)
-        if provider_id:
-            provider = context.get_provider_by_id(provider_id)
-            if provider is None or provider not in context.get_all_tts_providers():
-                return ""
-        else:
-            getter = getattr(context, "get_using_tts_provider_async", None)
-            provider = await getter(umo) if callable(getter) else context.get_using_tts_provider(umo)
+        provider = await _resolve_tts_provider_for_policy(context, policy, umo, channel)
+        if provider is None:
+            return ""
         config = getattr(provider, "provider_config", {})
         if not isinstance(config, dict):
             return ""
@@ -538,18 +556,7 @@ async def provider_is_breeze(context, policy, umo, channel=""):
     if policy is None or context is None:
         return False
     try:
-        provider_id = policy.provider_for_language(channel)
-        if provider_id:
-            provider = context.get_provider_by_id(provider_id)
-            if provider is None or provider not in context.get_all_tts_providers():
-                return False
-        else:
-            getter = getattr(context, "get_using_tts_provider_async", None)
-            if callable(getter):
-                provider = await getter(umo)
-            else:
-                getter = getattr(context, "get_using_tts_provider", None)
-                provider = getter(umo) if callable(getter) else None
+        provider = await _resolve_tts_provider_for_policy(context, policy, umo, channel)
         config = getattr(provider, "provider_config", {}) if provider is not None else {}
         return is_breeze(config.get("type", "")) if isinstance(config, dict) else False
     except Exception:

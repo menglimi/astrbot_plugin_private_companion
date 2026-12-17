@@ -101,11 +101,27 @@ QQ_EMOJI_REACT_INT_BOUNDS = {
     "pacing_max_ms": (QQ_EMOJI_MIN_PACING_MS, QQ_EMOJI_MAX_PACING_MS),
 }
 # Laya Control Center runtime knobs: flat API key -> (config section, config key, kind, low, high, default).
-# kind: "bool" | "unit" (float in [low, high]) | "open_unit" (float in (low, high]) | "int" (int in [low, high]).
+# kind: "bool" | "enum" (string in low tuple) | "unit" (float in [low, high]) | "open_unit" (float in (low, high]) | "int" (int in [low, high]).
 LAYA_RUNTIME_SPECS = {
     "post_reply_sticker_enabled": ("runtime", "post_reply_sticker_enabled", "bool", None, None, False),
     "post_reply_sticker_min_score": ("runtime", "post_reply_sticker_min_score", "unit", 0.0, 1.0, 0.74),
     "post_reply_sticker_probability": ("runtime", "post_reply_sticker_probability", "unit", 0.0, 1.0, 0.38),
+    "post_reply_sticker_placement_mode": (
+        "runtime",
+        "post_reply_sticker_placement_mode",
+        "enum",
+        ("after_text", "natural_mixed"),
+        None,
+        "after_text",
+    ),
+    "post_reply_sticker_context_borrow_enabled": (
+        "runtime",
+        "post_reply_sticker_context_borrow_enabled",
+        "bool",
+        None,
+        None,
+        False,
+    ),
     "semantic_debounce_maximum_wait_ms": ("private_debounce_semantic", "maximum_wait_ms", "int", 10, 120000, 15000),
     "semantic_debounce_threshold": ("private_debounce_semantic", "threshold", "open_unit", 0.0, 1.0, 0.8),
     "semantic_debounce_inference_timeout_ms": ("private_debounce_semantic", "inference_timeout_ms", "int", 10, 10000, 1500),

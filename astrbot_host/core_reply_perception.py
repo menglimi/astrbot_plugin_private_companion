@@ -58,7 +58,7 @@ from companion_v2.conversation.self_review_context import SELF_REVIEW_INSTRUCTIO
 from companion_v2.conversation.state_context import FEELING_ONLY_STATE_INSTRUCTION
 from companion_v2.conversation.style_context import EXPRESSION_STYLE_INSTRUCTION
 from companion_v2.conversation.trailing_meta import TRAILING_META_STATIC_INSTRUCTION
-from companion_v2.conversation.voice_reply import VoiceReplyPolicy
+from companion_v2.conversation.voice_reply import VoiceReplyPolicy, parse_tts_provider_chain
 from companion_v2.foundation.refs import ScopeKind
 from companion_v2.knowledge.members import MEMBER_CLUE_INSTRUCTION
 from companion_v2.proactive.inspirations import INSTRUCTION as INSPIRATION_INSTRUCTION
@@ -84,6 +84,7 @@ from companion_v2.adapters.astrbot.voice_stt import (
 )
 
 from .breeze_audio import is_breeze
+from .live_provider_catalog import resolve_live_tts_provider
 from .core_reply import CORE_REPLY_CONTEXT_EXTRA, assert_core_reply_connection
 from .core_reply_context import (
     CURRENT_TIME_MEANING,
@@ -1033,22 +1034,28 @@ def _tts_config(native_context, event):
     return values if isinstance(values, Mapping) else {}
 
 
+def _policy_tts_provider_chain(policy, channel=""):
+    if policy is None:
+        return ()
+    chain_getter = getattr(policy, "provider_chain_for_language", None)
+    if callable(chain_getter):
+        return parse_tts_provider_chain(chain_getter(channel))
+    provider_getter = getattr(policy, "provider_for_language", None)
+    if callable(provider_getter):
+        return parse_tts_provider_chain(provider_getter(channel))
+    return ()
+
+
 async def _selected_tts_provider(native_context, event, *, policy, host_enabled, channel=""):
     """Follow the native voice renderer's language override and session route."""
-    selected = _single_line(policy.provider_for_language(channel), 128) if policy else ""
+    chain = _policy_tts_provider_chain(policy, channel)
+    selected = _single_line(",".join(chain), 128) if chain else ""
     if native_context is None:
         return None, selected, "host_unavailable"
-    if selected:
-        getter = getattr(native_context, "get_provider_by_id", None)
-        catalog = getattr(native_context, "get_all_tts_providers", None)
-        if not callable(getter) or not callable(catalog):
-            return None, selected, "provider_not_loaded"
-        try:
-            provider = getter(selected)
-            if provider is not None and provider in (catalog() or ()):
-                return provider, selected, ""
-        except Exception:
-            pass
+    if chain:
+        provider, matched_id = resolve_live_tts_provider(native_context, chain)
+        if provider is not None:
+            return provider, matched_id or selected, ""
         return None, selected, "provider_not_loaded"
 
     if policy is None and host_enabled is False:

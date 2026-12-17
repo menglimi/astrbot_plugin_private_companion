@@ -192,23 +192,16 @@ def _tts_provider_identifier(provider):
 
 
 def _find_tts_provider(context, provider_id):
-    """Return the live TTS instance matching *provider_id*.
+    """Return the live TTS instance matching *provider_id* (or failover chain).
 
-    AstrBot keeps all provider kinds in ``inst_map`` but its generic context
-    helper has changed behavior between releases.  The TTS collection is the
-    authoritative list for this route, so use it first and only accept a
-    generic fallback when that object is also in the TTS collection.
+    Delegates to ``resolve_live_tts_provider`` so comma-delimited failover chains
+    resolve cleanly and offline single IDs never trigger AstrBot Core ``[WARN]``.
     """
-    providers = list(context.get_all_tts_providers() or [])
-    for provider in providers:
-        if _tts_provider_identifier(provider) == provider_id:
-            return provider
-    getter = getattr(context, "get_provider_by_id", None)
-    if callable(getter):
-        candidate = getter(provider_id)
-        if candidate in providers and _tts_provider_identifier(candidate) == provider_id:
-            return candidate
-    return None
+    from .live_provider_catalog import resolve_live_tts_provider
+
+    candidates = (provider_id,) if isinstance(provider_id, str) else tuple(provider_id or ())
+    provider, _matched_id = resolve_live_tts_provider(context, candidates)
+    return provider
 
 
 def _voice_error_text(error, provider=None, limit=2000):

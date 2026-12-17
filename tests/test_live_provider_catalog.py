@@ -263,6 +263,32 @@ class StartupZeroSpamAndImageReviewProvidersTests(unittest.IsolatedAsyncioTestCa
         self.assertEqual(response["status"], "ok")
         self.assertEqual(response["data"]["providers"], [{"id": "live-c", "name": "live-c"}])
 
+    def test_resolve_live_tts_provider_matches_failover_chain_without_comma_get_provider_by_id(self):
+        from astrbot_host.live_provider_catalog import resolve_live_tts_provider
+
+        p1 = _fake_provider("tts_primary", model="drama-3")
+        p2 = _fake_provider("tts_backup_a", model="drama-3")
+        p3 = _fake_provider("tts_backup_b", model="drama-3")
+        forbidden = Mock(side_effect=AssertionError("must not call get_provider_by_id on failover chain"))
+
+        ctx = NS(get_all_tts_providers=lambda: [p3, p2, p1], get_provider_by_id=forbidden)
+        matched, pid = resolve_live_tts_provider(ctx, ("tts_primary", "tts_backup_a", "tts_backup_b"))
+        self.assertIs(matched, p1)
+        self.assertEqual(pid, "tts_primary")
+        forbidden.assert_not_called()
+
+        # Also handles unsplit comma-joined strings defensively without touching get_provider_by_id.
+        ctx_fallback = NS(get_all_tts_providers=lambda: [p3, p2], get_provider_by_id=forbidden)
+        matched2, pid2 = resolve_live_tts_provider(ctx_fallback, ("tts_primary,tts_backup_a,tts_backup_b",))
+        self.assertIs(matched2, p2)
+        self.assertEqual(pid2, "tts_backup_a")
+        forbidden.assert_not_called()
+
+        # Missing chain returns (None, "") silently with zero get_provider_by_id calls.
+        ctx_miss = NS(get_all_tts_providers=lambda: [p3], get_provider_by_id=forbidden)
+        self.assertEqual(resolve_live_tts_provider(ctx_miss, ("Missing1", "Missing2")), (None, ""))
+        forbidden.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

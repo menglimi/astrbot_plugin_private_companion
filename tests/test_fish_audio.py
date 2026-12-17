@@ -61,6 +61,7 @@ class FishAudioTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_direction_follows_selected_language_and_live_model_only(self):
         provider = self.provider()
+        provider.provider_config["id"] = "ja-voice"
         context = NS(get_provider_by_id=lambda identifier: provider if identifier == "ja-voice" else None,
                      get_all_tts_providers=lambda: [provider])
         policy = VoiceReplyPolicy(generation_mode="model_tag", language="ja", ja_provider_id="ja-voice")
@@ -125,3 +126,42 @@ class FishAudioTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await provider_direction(context, VoiceReplyPolicy(), "qq:FriendMessage:2"), "")
         getter.side_effect = RuntimeError("provider unavailable")
         self.assertEqual(await provider_direction(context, policy, "qq:FriendMessage:2"), "")
+
+    async def test_direction_and_breeze_resolve_failover_chain_without_comma_get_provider_by_id(self):
+        from astrbot_host.breeze_audio import BREEZE_PROVIDER_TYPE
+        from astrbot_host.fish_audio import provider_is_breeze
+
+        drama = self.provider("drama-3")
+        drama.provider_config["id"] = "tts_primary"
+        breeze = NS(
+            id="tts_backup_a",
+            provider_config={"id": "tts_backup_a", "type": BREEZE_PROVIDER_TYPE, "model": "breeze-tts-2"},
+            get_model=lambda: "breeze-tts-2",
+        )
+        called = []
+
+        def _get_provider_by_id(pid):
+            called.append(pid)
+            raise AssertionError(f"unexpected get_provider_by_id({pid!r})")
+
+        policy = VoiceReplyPolicy(
+            generation_mode="model_tag",
+            language="ja",
+            ja_provider_id="tts_primary",
+            ja_fallback_provider_ids="tts_backup_a,tts_backup_b",
+        )
+        context = NS(
+            get_provider_by_id=_get_provider_by_id,
+            get_all_tts_providers=lambda: [breeze, drama],
+        )
+        self.assertEqual(await provider_direction(context, policy, "qq:FriendMessage:1"), DRAMA_DIRECTION)
+        self.assertFalse(await provider_is_breeze(context, policy, "qq:FriendMessage:1"))
+        self.assertEqual(called, [])
+
+        # When primary is absent, candidate order falls back to BreezeBackup without calling get_provider_by_id.
+        context_fallback = NS(
+            get_provider_by_id=_get_provider_by_id,
+            get_all_tts_providers=lambda: [breeze],
+        )
+        self.assertTrue(await provider_is_breeze(context_fallback, policy, "qq:FriendMessage:1"))
+        self.assertEqual(called, [])
