@@ -13,7 +13,7 @@ from companion_v2.conversation.native_tool_results import (
     PREFIX, PREFIX_END, match_core_tool_definition, operation_row,
 )
 from companion_v2.sources.models import GovernanceState
-from companion_v2.storage.image_payloads import load_image
+from companion_v2.storage.image_payloads import PURGED_MARKER_PREFIX, is_purged_marker, load_image
 
 
 class _RoleAlbumSourceAccess:
@@ -78,7 +78,8 @@ def _payload_images(owner, row):
             """SELECT * FROM conversation_image_payloads
                WHERE parent_id=? AND parent_lineage=? AND parent_revision=? AND position=?""",
             (parent.source_id, parent.version.lineage_id, parent.version.revision, descriptor.position))
-        if (record is None or record["descriptor_json"] != encode(descriptor)
+        if (record is None or is_purged_marker(record["content"])
+                or record["descriptor_json"] != encode(descriptor)
                 or not _active(owner, "sources", id_value=record["source_id"],
                                lineage_value=record["source_lineage"], revision_value=record["source_revision"],
                                id_column="source_id", lineage_column="lineage_id",
@@ -400,10 +401,24 @@ def _validated_native_images(owner, context, at, row, *, origin_keys=None, inclu
         captured = _payload_images(owner, row)
     except (OSError, TypeError, ValueError, KeyError, AttributeError, sqlite3.Error, TaskError):
         return None
-    if (len(captured) != len(artifacts)
-            or [item.descriptor.position for item in captured] != list(range(len(artifacts)))):
+    # A purged sibling does not invalidate the other positions of this receipt.
+    positions = {image.descriptor.position for image in captured}
+    if len(positions) != len(captured) or positions - set(range(len(artifacts))):
         return None
-    for image, metadata in zip(captured, artifacts):
+    if len(captured) != len(artifacts):
+        from companion_v2.storage.image_payloads import marker_sha256
+
+        for position in set(range(len(artifacts))) - positions:
+            saved = owner.runtime.read_one(
+                """SELECT content FROM conversation_image_payloads
+                   WHERE parent_id=? AND parent_lineage=? AND parent_revision=? AND position=?""",
+                (parent.source_id, parent.version.lineage_id, parent.version.revision, position),
+            )
+            if (saved is None or not is_purged_marker(saved["content"])
+                    or marker_sha256(saved["content"]) != artifacts[position]["content_hash"]):
+                return None
+    for image in captured:
+        metadata = artifacts[image.descriptor.position]
         descriptor = image.descriptor
         if (metadata["operation_id"] != row.get("operation_id")
                 or metadata["content_hash"] != descriptor.content_hash
@@ -411,6 +426,11 @@ def _validated_native_images(owner, context, at, row, *, origin_keys=None, inclu
                 or metadata["size_bytes"] != descriptor.byte_count):
             return None
     return parent, captured, artifacts
+
+
+def _native_identity(row, artifact, position):
+    return {**artifact, "origin_key": row["origin_key"], "invocation_id": row["invocation_id"],
+            "ordinal": position}
 
 
 def artifact(owner, context, at, artifact_id, *, include_groups=False):
@@ -473,6 +493,9 @@ def artifact(owner, context, at, artifact_id, *, include_groups=False):
         if len(matching) != 1:
             continue
         index = matching[0]
+        image = next((item for item in captured if item.descriptor.position == index), None)
+        if image is None:
+            continue
         if resolved is not None:
             raise TaskError("generated_image_missing", "the selected album image is unavailable")
         item_kind, item_scope_id = origin_meta.get(
@@ -480,8 +503,8 @@ def artifact(owner, context, at, artifact_id, *, include_groups=False):
         )
         resolved = GeneratedAlbumImage(
             "generated-image:" + row["invocation_id"] + ":" + str(index),
-            row["created_at"], row["action"], captured[index].descriptor,
-            captured[index].content, parent=parent,
+            row["created_at"], row["action"], image.descriptor,
+            image.content, parent=parent, native_artifact=_native_identity(row, artifacts[index], index),
             origin_kind=item_kind, origin_scope_id=item_scope_id)
     if resolved is not None:
         return resolved
@@ -556,7 +579,7 @@ def image(owner, context, at, invocation_id, position, *, include_groups=False):
     )
     if validated is None:
         raise TaskError("generated_image_missing", "the selected album image is unavailable")
-    parent, images, _ = validated
+    parent, images, artifacts = validated
     item_kind, item_scope_id = origin_meta.get(
         row["origin_key"], (context.scope.kind.value, context.scope.native_scope_id),
     )
@@ -565,6 +588,7 @@ def image(owner, context, at, invocation_id, position, *, include_groups=False):
             return GeneratedAlbumImage(
                 "generated-image:" + invocation_id + ":" + str(position),
                 row["created_at"], row["action"], image.descriptor, image.content, parent=parent,
+                native_artifact=_native_identity(row, artifacts[position], position),
                 origin_kind=item_kind, origin_scope_id=item_scope_id)
     raise TaskError("generated_image_missing", "the selected album image is unavailable")
 
@@ -607,7 +631,7 @@ def count(owner, context, *, hidden_ids=(), include_groups=False, origin_kind=No
         active_positions = {
             item["position"]
             for item in owner.runtime.read_all(
-                """SELECT p.position FROM conversation_image_payloads p
+                """SELECT p.position, substr(p.content, 1, ?) AS content FROM conversation_image_payloads p
                    JOIN sources s
                      ON s.source_id = p.source_id
                     AND s.lineage_id = p.source_lineage
@@ -619,8 +643,9 @@ def count(owner, context, *, hidden_ids=(), include_groups=False, origin_kind=No
                     AND a.asset_revision = p.asset_revision
                     AND a.state = 'active'
                    WHERE p.parent_id = ? AND p.parent_lineage = ? AND p.parent_revision = ?""",
-                (parent.source_id, parent.version.lineage_id, parent.version.revision),
+                (len(PURGED_MARKER_PREFIX), parent.source_id, parent.version.lineage_id, parent.version.revision),
             )
+            if not is_purged_marker(item["content"])
         }
         for document in images:
             if not isinstance(document, dict):

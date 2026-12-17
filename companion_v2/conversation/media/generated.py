@@ -12,7 +12,7 @@ from companion_v2.identity_policy.models import AuthenticatedHostPrincipal
 from companion_v2.sharing.models import ShareMaterial, ShareMaterialKind
 from companion_v2.sources.dependencies import key, link
 from companion_v2.sources.models import AssetRecord, GovernanceState, SourceRecord
-from companion_v2.storage.image_payloads import store_image
+from companion_v2.storage.image_payloads import PURGED_MARKER_PREFIX, is_purged_marker, store_image
 
 from .models import (
     CapturedImage, ImageDescriptor, PromptImage, check_manifest, fits_budget,
@@ -56,6 +56,9 @@ class GeneratedAlbumImage:
     parent: SourceRef | None = field(default=None, repr=False)
     origin_kind: str = "private"
     origin_scope_id: str = ""
+    # Exact provenance for maintenance. A hash only protects shared files.
+    native_artifact: dict | None = field(default=None, repr=False, compare=False)
+    external_key: str = field(default="", repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -260,7 +263,7 @@ class GeneratedImages:
                 item = GeneratedAlbumImage(
                     "generated-image:" + row["invocation_id"] + ":" + str(image.descriptor.position),
                     row["created_at"], row["action"], image.descriptor,
-                    base64.b64decode(image.data_base64, validate=True),
+                    base64.b64decode(image.data_base64, validate=True), parent=image.parent,
                     origin_kind=context_kind, origin_scope_id=context_scope_id)
                 if before is not None and (item.created_at, row["invocation_id"], image.descriptor.position) >= (
                         before["created_at"], before["invocation_id"], before["position"]):
@@ -308,7 +311,7 @@ class GeneratedImages:
                     continue
                 reference = self.reference(row, context)
                 payload_rows = self.runtime.read_all(
-                    """SELECT p.position FROM conversation_image_payloads p
+                    """SELECT p.position, substr(p.content, 1, ?) AS content FROM conversation_image_payloads p
                        JOIN sources ps
                          ON ps.source_id = p.parent_id
                         AND ps.lineage_id = p.parent_lineage
@@ -325,9 +328,11 @@ class GeneratedImages:
                         AND a.asset_revision = p.asset_revision
                         AND a.state = 'active'
                        WHERE p.parent_id = ? AND p.parent_lineage = ? AND p.parent_revision = ?""",
-                    key(reference),
+                    (len(PURGED_MARKER_PREFIX), *key(reference)),
                 )
                 for payload_row in payload_rows:
+                    if is_purged_marker(payload_row["content"]):
+                        continue
                     image_id = f"generated-image:{row['invocation_id']}:{payload_row['position']}"
                     if image_id not in hidden:
                         seen_ids.add(image_id)
@@ -428,7 +433,7 @@ class GeneratedImages:
             if image.parent.source_id == reference.source_id and image.descriptor.position == position:
                 return GeneratedAlbumImage(
                     image_id, row["created_at"], row["action"], image.descriptor,
-                    base64.b64decode(image.data_base64, validate=True),
+                    base64.b64decode(image.data_base64, validate=True), parent=image.parent,
                     origin_kind=context.scope.kind.value, origin_scope_id=context.scope.native_scope_id)
         raise TaskError("generated_image_missing", "the selected album image is no longer available")
 
