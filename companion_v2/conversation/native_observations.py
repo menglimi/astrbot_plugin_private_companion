@@ -265,14 +265,26 @@ class NativeConversationObservations:
         NativeConversationTurns(self.runtime).admit(context, native_input, turn_id, reference)
         return reference
 
-    def capture_output(self, context, *, turn_id, event_id, text, at, state="output_observed"):
+    @staticmethod
+    def _build_focus_moment(reply_text: str, focus_meta=None) -> tuple[str, str, str] | None:
+        if focus_meta is False:
+            return None
+        meta = focus_meta if isinstance(focus_meta, dict) else {}
+        body = " ".join(str(reply_text or "").split())
+        if not body:
+            return None
+        mood = " ".join(str(meta.get("active_mood") or "").split())[:24]
+        return body[:80], mood, body[-80:] if body.endswith(("?", "？")) else ""
+
+    def capture_output(self, context, *, turn_id, event_id, text, at, state="output_observed",
+                       focus_meta=None):
         if state not in ("output_observed", "send_returned"):
             raise ValueError("native assistant observation must preserve its real send stage")
         if type(text) is not str or not text.strip():
             return None
         identifier = "core-output-" + digest([turn_id, text])
         return self._record(context, identifier, turn_id, event_id, text, at, kind="assistant", state=state,
-                            awareness_enabled=self._awareness_enabled(context))
+                            awareness_enabled=self._awareness_enabled(context), focus_meta=focus_meta)
 
     def capture_together(self, context, *, observation_id, event_id, text, at, kind):
         """A real room input or successful WebSocket send, with its own source owner."""
@@ -295,7 +307,7 @@ class NativeConversationObservations:
 
     def _record(self, context, identifier, turn_id, event_id, text, at, *, kind, state,
                 source_owner=None, awareness_enabled=False, peer_count=0, quote_sender_ids=(),
-                defer_expression_feedback=False):
+                defer_expression_feedback=False, focus_meta=None):
         require(self.tasks.check_context_access(context, action="conversation.reply", observed_at=self.tasks.now()))
         with self.runtime.transaction() as connection:
             existing = connection.execute("SELECT * FROM conversation_native_observations WHERE observation_id = ?",
@@ -362,7 +374,25 @@ class NativeConversationObservations:
                 if awareness_enabled and awareness is not None:
                     self._optional_observer(connection, "cross_window_reply", lambda: awareness.record_reply(
                         connection, context, at, text=record.payload,
-                        event_key=reference.source_id, enabled=True))
+                        event_key=reference.source_id, enabled=True, source=reference))
+                    moment = self._build_focus_moment(record.payload, focus_meta=focus_meta)
+                    if moment is not None:
+                        f_summary, f_mood, f_hook = moment
+                        self._optional_observer(
+                            connection,
+                            "focus_stream",
+                            lambda: awareness.record_focus_moment(
+                                context,
+                                at=at,
+                                summary=f_summary,
+                                active_mood=f_mood,
+                                unresolved_hook=f_hook,
+                                source=reference,
+                                content_hash=record.content_hash,
+                                trigger_id=event_id,
+                                connection=connection,
+                            ),
+                        )
             return reference
 
     @staticmethod

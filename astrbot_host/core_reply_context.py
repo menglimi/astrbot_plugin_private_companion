@@ -869,7 +869,8 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                             official_knowledge_hits=None, include_official_knowledge=None,
                             laya_decision=None, prewarm=None,
                             style_query_vector=None, style_vector_index=None,
-                            style_laya_selected_ids=None, group_topic_card=None):
+                            style_laya_selected_ids=None, group_topic_card=None,
+                            focus_stream_entries=None):
     """Build optional background independently; no failed section blocks reply."""
     is_group_scope = getattr(getattr(context, "scope", None), "kind", None) is ScopeKind.GROUP
     blocks, stable_blocks, context_blocks, sections, expression_signal_ids = [], [], [], [], []
@@ -2011,6 +2012,16 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
         )
 
     optional("group_topic_card", group_topic_card_section)
+
+    def focus_stream_section():
+        from companion_v2.conversation.awareness_context import FOCUS_STREAM_INSTRUCTION
+        owner = getattr(messages, "cross_window_context", None)
+        if owner is None or not callable(getattr(owner, "focus_stream_contribution", None)):
+            return ""
+        material = owner.focus_stream_contribution(context, at, entries=focus_stream_entries)
+        return _material_section("近期意识流", FOCUS_STREAM_INSTRUCTION, (material,)) if material else ""
+
+    optional("focus_stream", focus_stream_section)
     # 关键词材料：用户这轮问到余额这类需要现查的信息时，由调用方在异步阶段取好再传进来。
     # 这里只负责渲染，不发起请求——上下文构建是同步的，取数放在外面才不会阻塞事件循环。
     options = perception.get("options") if isinstance(perception, dict) else None
@@ -2148,6 +2159,7 @@ async def build_core_reply_prompt_async(
     style_vector_index=None,
     style_laya_selected_ids=None,
     group_topic_card=None,
+    focus_stream_entries=None,
 ):
     """Async entry point offloading read-only SQLite prefetch and prompt build off the event loop.
 
@@ -2180,4 +2192,5 @@ async def build_core_reply_prompt_async(
         style_vector_index=style_vector_index,
         style_laya_selected_ids=style_laya_selected_ids,
         group_topic_card=group_topic_card,
+        focus_stream_entries=focus_stream_entries,
     )

@@ -496,6 +496,14 @@ class CoreReplyObservations:
                               and not prepared.get("_life_lease_applied"))
         if should_apply_lease:
             prepared["_life_lease_applied"] = True
+        focus_meta = False
+        if state == "send_returned" and isinstance(text, str) and text.strip():
+            if not prepared.get("_focus_moment_recorded"):
+                prepared["_focus_moment_recorded"] = True
+                # A user's affect is not the role's own state. The observer
+                # derives the summary from the privacy-filtered, delivered source.
+                mood = state_delta.get("mood") if isinstance(state_delta, dict) else None
+                focus_meta = {"active_mood": mood[:24] if isinstance(mood, str) else ""}
         trailing_meta_active = (
             prepared.get("trailing_meta_enabled")
             if type(prepared.get("trailing_meta_enabled")) is bool
@@ -506,8 +514,10 @@ class CoreReplyObservations:
             self.session.authorize(context)
             if should_finalize_feedback:
                 self._apply_deferred_feedback_sync(prepared)
-            reference = self.owner.capture_output(context, turn_id=prepared["turn_id"], event_id=prepared["event_id"],
-                                                  text=text, at=at, state=state)
+            reference = self.owner.capture_output(
+                context, turn_id=prepared["turn_id"], event_id=prepared["event_id"],
+                text=text, at=at, state=state, focus_meta=focus_meta,
+            )
             if should_apply_lease:
                 try:
                     from companion_v2.role_work.state.continuity import apply_life_lease
