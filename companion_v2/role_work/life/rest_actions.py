@@ -338,6 +338,7 @@ def private_sleep_hold_decision(
         turn_intent_bundle=turn_intent_bundle,
     )
     recorded_backlog = False
+    wakeup = None
     if outcome.kind == "hold_backlog":
         stored_source = source or _publish_backlog_source(
             runtime, context, text=text, event_id=event_id, now=utc_now,
@@ -357,6 +358,16 @@ def private_sleep_hold_decision(
         rest_gate.save(runtime, context, updated)
         recorded_backlog = bool(life_settings.enable_rest_backlog_reply)
     elif outcome.kind == "wake_now":
+        from .coordinator import coordinate_active_reply_wakeup
+
+        wakeup = coordinate_active_reply_wakeup(
+            runtime,
+            context,
+            utc_now,
+            explicit_awake=False,
+            reason=outcome.reason,
+            grace_minutes=life_settings.rest_reply_awake_grace_minutes,
+        )
         updated = rest_gate.mark_awake(
             state, now=utc_now, settings=life_settings, sleep=grace_key,
         )
@@ -364,13 +375,14 @@ def private_sleep_hold_decision(
 
     return {
         "held": outcome.kind == "hold_backlog",
-        "resting": True,
+        "resting": not bool(wakeup and wakeup.get("transitioned")),
         "action": action_name,
         "outcome": outcome.kind,
         "reason": outcome.reason,
         "sleep": sleep.get("sleep"),
         "wake_at": outcome.defer_until,
         "recorded_backlog": recorded_backlog,
+        **({"wakeup": wakeup} if wakeup is not None else {}),
     }
 
 

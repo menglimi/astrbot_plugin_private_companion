@@ -21,8 +21,67 @@ from companion_v2.sources.dependencies import validation_batch
 from .ownership import role_schedule_key
 from .configuration import (DEFAULTS, GROUP, OWNER, PERMISSIONS, role_target_for,
     sync_window_grants, target_for)
+from .service import frame_active_sleep_state
 from .settings_scope import role_preference
 from .watchdog import combined_health_stats
+
+
+def _project_ui_sleep_display(state, *, at):
+    """Derive a gentle UI display projection during active sleep or pre-refresh wake."""
+    if not isinstance(state, dict) or state.get("state") in ("unavailable", "disabled"):
+        return state
+    sleep_exec = state.get("sleep_execution")
+    if not isinstance(sleep_exec, dict):
+        return state
+    framed_state, framed_sleep = frame_active_sleep_state(state, sleep_exec, at=at)
+    if not framed_sleep.get("pre_bedtime_state_stale"):
+        if framed_sleep is not sleep_exec:
+            return {**framed_state, "sleep_execution": framed_sleep}
+        return state
+    values = dict(framed_state.get("values") or {})
+    sleep_kind_state = framed_sleep.get("state")
+    projected_mood = None
+    projected_busy = None
+    projected_sleep = None
+    if sleep_kind_state == "sleeping":
+        projected_sleep = "睡眠中"
+        projected_busy = "休息中 · 暂不打扰"
+        projected_mood = "安睡中"
+        values["sleep"] = projected_sleep
+        values["sleep_level"] = "rest"
+        values["busy"] = projected_busy
+        values["busy_level"] = "rest"
+        values["presence"] = "睡眠中"
+        raw_mood = values.get("mood")
+        if isinstance(raw_mood, dict):
+            values["mood"] = {**raw_mood, "description": projected_mood}
+        elif raw_mood is not None or state.get("values", {}).get("mood") is not None:
+            values["mood"] = projected_mood
+    elif sleep_kind_state in ("awake", "interrupted"):
+        projected_sleep = "刚醒来" if sleep_kind_state == "awake" else "刚被吵醒"
+        projected_busy = "刚醒来 · 状态刷新中"
+        projected_mood = "刚醒来 · 待刷新"
+        values["sleep"] = projected_sleep
+        values["busy"] = projected_busy
+        raw_mood = values.get("mood")
+        if isinstance(raw_mood, dict):
+            values["mood"] = {**raw_mood, "description": projected_mood}
+        elif raw_mood is not None or state.get("values", {}).get("mood") is not None:
+            values["mood"] = projected_mood
+    return {
+        **framed_state,
+        "values": values,
+        "sleep_execution": framed_sleep,
+        "pre_bedtime_state_stale": True,
+        "sleep_display_projected": True,
+        "sleep_display_projection": {
+            "stale": True,
+            "state": sleep_kind_state,
+            "sleep": projected_sleep,
+            "busy": projected_busy,
+            "mood": projected_mood,
+        },
+    }
 
 
 _WEEKLY_SYNC_TRIGGER_FIELDS = frozenset({
@@ -158,6 +217,7 @@ class StateManagement:
                 effective[option] = {"allowed": False, "reason": error.code}
         try:
             state = self.app.role_state.read(self.context, operator=operator, at=now)
+            state = _project_ui_sleep_display(state, at=now)
         except TaskError as error:
             original = self.app.role_state.records.get(self.context, "current")
             state = {"state": "unavailable", "revision": original["revision"] if original else 0, "code": error.code}

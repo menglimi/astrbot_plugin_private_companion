@@ -369,6 +369,19 @@
 .home-vital-tooltip meter::-webkit-meter-optimum-value{border-radius:var(--r-pill);background:var(--t-accent)}
 .home-vital-tooltip meter::-moz-meter-bar{border-radius:var(--r-pill);background:var(--t-accent)}
 .home-side-caption{margin:var(--sp-3) 0 0;font-size:var(--fs-micro);line-height:1.65;color:var(--t-text-soft);overflow-wrap:anywhere}
+.home-agenda-retry{display:flex;align-items:center;flex-wrap:wrap;gap:var(--sp-2);margin:var(--sp-3) 0 0;padding:var(--sp-2) var(--sp-3);border:1px solid color-mix(in srgb,var(--t-warn) 34%,var(--t-line));border-radius:var(--r-sm);background:color-mix(in srgb,var(--t-warn-quiet) 60%,var(--t-surface))}
+.home-agenda-retry-btn{display:inline-flex;align-items:center;justify-content:center;gap:var(--sp-1);min-height:32px;padding:0 var(--sp-3);border:1px solid color-mix(in srgb,var(--t-accent) 40%,var(--t-line-firm));border-radius:var(--r-sm);background:var(--t-surface-raised);color:var(--t-accent-ink);font-size:var(--fs-micro);font-weight:600;white-space:nowrap;cursor:pointer;transition:background-color var(--dur-fast,.16s) ease,border-color var(--dur-fast,.16s) ease,color var(--dur-fast,.16s) ease}
+.home-agenda-retry-btn:hover:not(:disabled){border-color:var(--t-accent);background:var(--t-accent-quiet);color:var(--t-accent-ink)}
+.home-agenda-retry-btn:focus-visible{outline:2px solid var(--t-focus);outline-offset:2px}
+.home-agenda-retry-btn:disabled{opacity:.7;cursor:wait}
+.home-agenda-retry-btn :is(i,svg){width:13px;height:13px;flex:none}
+.home-agenda-retry-btn.is-busy :is(i,svg){animation:home-agenda-spin .9s linear infinite}
+.home-agenda-retry-hint{flex:1 1 130px;min-width:0;color:var(--t-text-soft);font-size:var(--fs-micro);line-height:1.45;overflow-wrap:anywhere}
+.home-agenda-retry-feedback{margin:var(--sp-2) 0 0;color:var(--t-accent-ink);font-size:var(--fs-micro);line-height:1.5}
+@keyframes home-agenda-spin{from{transform:rotate(0deg)}to{transform:rotate(360deg)}}
+@media(prefers-reduced-motion:reduce){.home-agenda-retry-btn,.home-agenda-retry-btn.is-busy :is(i,svg){animation:none;transition:none}}
+:root:is([data-motion="low"],[data-motion="off"]) .home-agenda-retry-btn,
+:root:is([data-motion="low"],[data-motion="off"]) .home-agenda-retry-btn.is-busy :is(i,svg){animation:none;transition:none}
 .home-agenda-current{margin:0 0 var(--sp-3);font-size:var(--fs-tiny);line-height:1.7;color:var(--t-text-soft)}
 .home-agenda-current time{font-variant-numeric:tabular-nums;color:var(--t-text-strong);font-weight:600}
 .home-agenda-current-gap{display:flex;align-items:baseline;gap:var(--sp-2);flex-wrap:wrap;margin:calc(var(--sp-2) * -1) 0 var(--sp-3);font-size:var(--fs-micro);line-height:1.65;color:var(--t-text-soft)}
@@ -474,6 +487,7 @@
 }
 @media(max-width:760px){
   .home-side-action{min-height:44px}
+  .home-agenda-retry-btn{min-height:44px;padding:0 var(--sp-3)}
   .home-state-open{width:36px;height:36px;right:var(--sp-2);top:var(--sp-2)}
   /* 手机上不再把今日安排套进第二个滚动容器。原来的 420px 内层滚动区
      会截住页面的连续下滑手势，用户要在一张小卡片里再滑一次才能看完；

@@ -209,6 +209,9 @@ class ConversationStateContext:
             }
         activities = self.service.activity_context(context)
         max_facets, max_chars = self._humanized_budget_overrides(context, values=settings)
+        recent_turn_clock = self._read_recent_turn_clock(
+            context, at, timezone_name=resolve_planning_timezone(settings),
+        )
         return {
             "schedule_only": False,
             "schedule_mode": schedule_mode,
@@ -223,6 +226,7 @@ class ConversationStateContext:
             "activity_hash": digest(activities),
             "storage": self.service.records.storage(context),
             "sleep": self.service.body_clock.reference(context),
+            "recent_turn_clock": recent_turn_clock,
             "humanized_intensity": self._intensity(context, values=settings),
             "humanized_max_facets": max_facets,
             "humanized_max_chars": max_chars,
@@ -268,6 +272,7 @@ class ConversationStateContext:
             "storage": captured["storage"],
             "sleep": captured["sleep"],
             **({"life_lease": state["life_lease"]} if state.get("life_lease") else {}),
+            **({"recent_turn_clock": captured["recent_turn_clock"]} if captured.get("recent_turn_clock") else {}),
             "source": state_source,
             "captured_at": stamp(at),
             "activities": [{"id": a["id"], "revision": a["revision"]} for a in activities["items"]],
@@ -378,6 +383,7 @@ class ConversationStateContext:
         sealed_fields.discard("schedule_timezone")
         sealed_fields.discard("state_projection_style")
         sealed_fields.discard("life_lease")
+        sealed_fields.discard("recent_turn_clock")
         intensity = snapshot.get("humanized_intensity")
         humanized_max_facets = snapshot.get("humanized_max_facets", 0)
         humanized_max_chars = snapshot.get("humanized_max_chars", 0)
@@ -408,6 +414,8 @@ class ConversationStateContext:
                     and self._invalid_remaining_calendar(snapshot.get("calendar_remaining")))
                 or ("schedule_timezone" in snapshot
                     and self._invalid_schedule_timezone(snapshot.get("schedule_timezone")))
+                or ("recent_turn_clock" in snapshot
+                    and self._invalid_recent_turn_clock(snapshot.get("recent_turn_clock")))
                 or has_schedule and (snapshot.get("schedule_simulation_mode") not in
                     (SCHEDULE_MODE_CONTINUOUS, SCHEDULE_MODE_ORCHESTRATED)
                     or self._invalid_calendar_snapshot(snapshot.get("calendar")))):
@@ -473,12 +481,19 @@ class ConversationStateContext:
             activities,
             max_completed=1 if (projection_style == STATE_PROJECTION_STYLE_EMBODIED_PROSE or feeling_only) else 2,
         )
+        clock_extras = {}
+        state_age_minutes = self._state_age_minutes(state, snapshot.get("captured_at"))
+        if state_age_minutes is not None:
+            clock_extras["state_age_minutes"] = state_age_minutes
+        if snapshot.get("recent_turn_clock"):
+            clock_extras["recent_turn_clock"] = snapshot["recent_turn_clock"]
         if projection_style == STATE_PROJECTION_STYLE_EMBODIED_PROSE or feeling_only:
             role_state_payload = {
                 "simulation": projected_simulation,
                 **({"activities": foreground_activities} if foreground_activities.get("items") else {}),
                 **({"observed_at": snapshot["captured_at"]}
                    if snapshot.get("projection_version") in (2, 3) else {}),
+                **clock_extras,
             }
         else:
             role_state_payload = {
@@ -486,6 +501,7 @@ class ConversationStateContext:
                 "activities": foreground_activities,
                 **({"observed_at": snapshot["captured_at"]}
                    if snapshot.get("projection_version") in (2, 3) else {}),
+                **clock_extras,
             }
         dial_payload = {"intensity": intensity}
         if humanized_max_facets:
@@ -578,6 +594,105 @@ class ConversationStateContext:
             return False
         except (ZoneInfoNotFoundError, ValueError):
             return True
+
+    @staticmethod
+    def _state_age_minutes(state, captured_at):
+        if not isinstance(state, Mapping) or not isinstance(captured_at, str) or not captured_at:
+            return None
+        raw_updated = state.get("updated_at")
+        if not isinstance(raw_updated, str) or not raw_updated:
+            return None
+        try:
+            captured_dt = datetime.fromisoformat(captured_at)
+            updated_dt = datetime.fromisoformat(raw_updated)
+        except ValueError:
+            return None
+        if updated_dt.tzinfo is None and captured_dt.tzinfo is not None:
+            updated_dt = updated_dt.replace(tzinfo=captured_dt.tzinfo)
+        return max(0, int((captured_dt - updated_dt).total_seconds() // 60))
+
+    @staticmethod
+    def _invalid_recent_turn_clock(items):
+        if type(items) is not list or len(items) > 4:
+            return True
+        allowed_keys = {"speaker", "local_time", "minutes_ago", "gap_from_prev_minutes"}
+        for item in items:
+            if (type(item) is not dict
+                    or not {"speaker", "local_time", "minutes_ago"} <= set(item)
+                    or not set(item) <= allowed_keys
+                    or item["speaker"] not in ("user", "assistant")
+                    or type(item["local_time"]) is not str or not 1 <= len(item["local_time"]) <= 16
+                    or type(item["minutes_ago"]) is not int or item["minutes_ago"] < 0
+                    or ("gap_from_prev_minutes" in item
+                        and (type(item["gap_from_prev_minutes"]) is not int or item["gap_from_prev_minutes"] < 0))):
+                return True
+        return False
+
+    def _read_recent_turn_clock(self, context, at, *, timezone_name: str, limit: int = 4):
+        """Read up to 4 recent turn clock anchors strictly within this window (Zone C only)."""
+        from companion_v2.conversation.native_observations import observations_available
+        from companion_v2.conversation.reset import boundary as reset_boundary
+
+        runtime = self.service.runtime
+        if runtime is None or not observations_available(runtime):
+            return []
+        try:
+            reset_info = reset_boundary(runtime, context.scope)
+        except Exception:
+            reset_info = None
+        reset_at = reset_info.get("reset_at") if isinstance(reset_info, Mapping) else None
+        where = [
+            "context_key = ?",
+            "delivery_state IN ('input_observed', 'send_returned')",
+            "effective_at <= ?",
+        ]
+        params = [context.key, stamp(at)]
+        if isinstance(reset_at, str) and reset_at:
+            where.append("effective_at > ?")
+            params.append(reset_at)
+        try:
+            rows = runtime.read_all(
+                "SELECT kind, effective_at FROM conversation_native_observations WHERE "
+                + " AND ".join(where)
+                + " ORDER BY effective_at DESC, rowid DESC LIMIT ?",
+                (*params, max(1, int(limit))),
+            )
+        except Exception:
+            return []
+        if not rows:
+            return []
+        try:
+            zone = ZoneInfo(timezone_name or "Asia/Shanghai")
+        except (ZoneInfoNotFoundError, ValueError, TypeError):
+            zone = at.tzinfo
+        parsed = []
+        for row in reversed(rows):
+            raw_at = row["effective_at"]
+            if not isinstance(raw_at, str) or not raw_at:
+                continue
+            try:
+                moment = datetime.fromisoformat(raw_at)
+            except ValueError:
+                continue
+            if moment.tzinfo is None and at.tzinfo is not None:
+                moment = moment.replace(tzinfo=at.tzinfo)
+            speaker = "user" if row["kind"] == "input" else "assistant"
+            parsed.append((moment, speaker))
+        if not parsed:
+            return []
+        clock = []
+        prev_moment = None
+        for moment, speaker in parsed:
+            entry = {
+                "speaker": speaker,
+                "local_time": moment.astimezone(zone).strftime("%H:%M") if zone is not None else moment.strftime("%H:%M"),
+                "minutes_ago": max(0, int((at - moment).total_seconds() // 60)),
+            }
+            if prev_moment is not None:
+                entry["gap_from_prev_minutes"] = max(0, int((moment - prev_moment).total_seconds() // 60))
+            clock.append(entry)
+            prev_moment = moment
+        return clock
 
     @staticmethod
     def _calendar_items(calendar):
@@ -709,23 +824,36 @@ class ConversationStateContext:
         if not isinstance(simulation, dict):
             return ""
         sleep = simulation.get("sleep_execution")
-        if not isinstance(sleep, dict) or sleep.get("state") != "sleeping":
+        if not isinstance(sleep, dict):
             return ""
-        if "slept_minutes" not in sleep and observed_at is not None:
+        sleep_state = sleep.get("state")
+        if sleep_state not in ("sleeping", "awake", "interrupted"):
+            return ""
+        if sleep_state == "sleeping" and "slept_minutes" not in sleep and observed_at is not None:
+            _, sleep = frame_active_sleep_state(simulation, sleep, at=observed_at)
+        elif sleep_state in ("awake", "interrupted") and not sleep.get("pre_bedtime_state_stale") and observed_at is not None:
             _, sleep = frame_active_sleep_state(simulation, sleep, at=observed_at)
         note = sleep.get("sleep_progress_note")
         stale = bool(sleep.get("pre_bedtime_state_stale"))
+        if sleep_state != "sleeping" and not stale:
+            return ""
         if not note and not stale:
             return ""
         parts = []
         if note:
             parts.append("【当前睡眠进度】" + str(note))
         if stale:
-            parts.append(
-                "注意：role_state 的文字记录冻结于本次入睡之前，已过期且已被清理；"
-                "若此刻被消息打断或即将到点醒来，请严格以 sleep_execution 的已睡时长与计划醒来时间为准，"
-                "表现为睡梦中被吵醒或快醒的迷糊状态，切勿复述入睡前的“正犯困/这就去睡了”。"
-            )
+            if sleep_state == "sleeping":
+                parts.append(
+                    "注意：role_state 的文字记录冻结于本次入睡之前，已过期且已被清理；"
+                    "若此刻被消息打断或即将到点醒来，请严格以 sleep_execution 的已睡时长与计划醒来时间为准，"
+                    "表现为睡梦中被吵醒或快醒的迷糊状态，切勿复述入睡前的“正犯困/这就去睡了”或旧白天活动。"
+                )
+            else:
+                parts.append(
+                    "注意：role_state 的文字记录仍停留在入睡之前且尚未完成醒后刷新；"
+                    "请按刚醒来/刚被吵醒的自然状态回应，切勿复述入睡前的旧活动或旧心情。"
+                )
         return "\n" + "".join(parts)
 
     @staticmethod
@@ -754,9 +882,13 @@ class ConversationStateContext:
                     intensity = None
         for projection in simulations:
             simulation = projection["simulation"]
+            sleep_note = ConversationStateContext._sleep_framing_instruction(
+                simulation, observed_at=projection.get("observed_at"))
             if (simulation.get("mode") == "feeling_only"
                     or simulation.get("projection_style") == STATE_PROJECTION_STYLE_EMBODIED_PROSE
                     or intensity == 0):
+                if sleep_note:
+                    blocks.append(sleep_note)
                 continue
             dynamics = simulation.get("mood_dynamics") or {}
             hint_mode = cycle_hint_mode
@@ -769,8 +901,6 @@ class ConversationStateContext:
                 blocks.append(reply_instruction(simulation, guidance=""))
             blocks.append(mood.prompts.reply(simulation.get("values", {}).get("mood"), dynamics,
                                              neutral=dynamics.get("neutral", True)))
-            sleep_note = ConversationStateContext._sleep_framing_instruction(
-                simulation, observed_at=projection.get("observed_at"))
             if sleep_note:
                 blocks.append(sleep_note)
         # The role_schedule material already carries the JSON items once; emit rules only here.

@@ -35,13 +35,12 @@ CONTACT_WRITE_GUIDANCE = """按已定 contact_brief 写出角色此刻发出的�
 CONTACT_WRITE_FORMAT = """从 { 开始、到 } 结束，只输出一个 JSON 对象，前后无需说明或 Markdown 围栏。text 是用户可见正文，不写决策、来源编号或内部说明。通常格式为 {"text":"自然的主动消息"}；本轮启用的附图、语音或戳一戳字段可按各自规则增加。"""
 
 
-STATE_MAINTENANCE_GUIDANCE = """本轮维护角色自身的 role_state，沿用人格、身体设定和作息。maintenance_minutes 只表示观察间隔。
-以 maintenance_basis.today 确定当地节假日、调休和节气。now_schedule.current 是当前计划，next 是未来计划。结合 recent_dialogue、同一窗口已送达的 recent_assistant_replies 和 previous_simulation 按时间判断进展。角色已经完成、取消或跳过的活动，以相应进展为准。若有 active_life_lease，参考活动结束时间与可信进展。
-健康与普通生活是常态。不适需要具体情境和时间连续性，previous_simulation 与 simulation_history 都是旧模拟。持续症状保持连贯，缺少新依据的旧异常可以缓和或留作未知，避免反复续写同一次不适。
-recent_dialogue 中的第一人称经历归 speaker。reported_conversation 中的 [用户发言] 属于用户本人。共享状态只概括角色自身的感受与进展。食物、照顾或用药在对话中的实际影响按先后次序计入主观感受，避免重复叠加。收到药物和实际服用是不同阶段，角色的感受也无法确认药效。
-sleep_execution 记录实际入睡、中断和醒来。结合 maintenance_basis.sleep_schedule 和角色节律表达困倦与饥饿。简短问候可以发生在短暂中断时，睡眠结束以回执为准。服药与外部约定须有对话或执行回执，不能仅凭时间经过推断完成；settled_routine_receipts 中的常规用餐与休整回执在未被近期对话或实际记录推翻时，可自然落定饱腹（hunger_level=sated）与清醒状态，再随 3–5 小时消化渐次回落，日常按点作息无需刻意写成报备。
-energy（0 到 100）结合 previous_simulation 的 updated_at、时段、睡眠质量、欠睡、中断和持续负荷逐步调整。无持续依据的低值可渐回惯常水平，维持自然起伏。午休缓解部分困倦，深夜长聊会渐增疲惫；感受转好时也只写感受，实际休息仍需独立证据。
-busy 描述注意力。没消息时按依据保留当前状态或填 null。临时影响以带时区的 expires_at 标明复核时点，到期重评。共享字段仅概括角色自身感受与进展。presence 写最多 8 字的公开泛化活动，例如「阅读中」。
+STATE_MAINTENANCE_GUIDANCE = """本轮维护角色自身的 role_state，沿用人格、身体设定与作息；maintenance_minutes 仅表示观察间隔。
+以 maintenance_basis.today 确定当地节假日、调休与节气；now_schedule.current 是当前计划，next 是后续计划。结合 recent_dialogue、同窗已送达的 recent_assistant_replies、previous_simulation 以及真实时钟锚点（state_age_minutes、recent_turn_clock、active_life_lease）按真实流逝时间推进，绝不按对话轮数快进：刚过去一两分钟的事仍在途中或进行中，已足额跨过预计持续时长的日常过渡活动则自然收口落定到后续常态，避免长时间僵卡在“刚准备做某事”的起手瞬间。
+健康与日常起居是常态。不适需具体情境与时间连续性，缺少新依据的旧异常渐次缓和，不反复续写同一次不适。
+recent_dialogue 中的第一人称经历归各自 speaker，reported_conversation 中的 [用户发言] 属于用户本人；共享状态只概括角色自身的感受与进展。
+严格区分硬回执动作与日常起居过渡态：① 正式入睡/醒来认 sleep_execution 回执，服药打卡与现实外部约定须有明确对话确认或执行回执，不可仅凭时间流逝推断完成；② settled_routine_receipts 中的常规用餐与休整回执在未被近期对话推翻时自然落定饱腹（hunger_level=sated）与清醒，随 3–5 小时渐次回落；③ 角色日常短时起居与手头过渡事务若仍在进行且有预期结束时点，在输出中填写 review_after_minutes 预约到点复核收口。
+energy（0–100）随 updated_at 经过时长、时段、睡眠质量与负荷平滑起伏；busy 描述当前注意力，临时影响以带时区 expires_at 标明到期重评；presence 写最多 8 字的公开泛化活动。
 """
 
 
@@ -58,9 +57,9 @@ STATE_MOOD_GUIDANCE = (
     "不从沉默推断角色没人惦记，也不把睡意或忙碌写成想不想回话。"
 )
 
-STATE_MAINTENANCE_FORMAT = """online_mode 是会实际改变 QQ 账号的在线状态，away 会触发 QQ 原生离开自动回复，busy 也会改变账号对外表现；本插件不会自动设置 away 或 busy。不能用这些模式表达普通困倦、待休息、看书、注意力变化或窗口暂时没有消息。这些生活感受写在 sleep/busy/presence 中。正常接话、近期仍在连续互动时保持 online；previous_simulation 中过时的 away/busy 不因沿用旧状态而续期，旧值也应通过在线状态恢复。隐身仍只在明确配置时使用。online_mode 通常只输出 online/invisible/null；null 只表示本轮不改变平台状态。
-如果角色确实有理由晚些时候再评估自己的状态，可以加 review_after_minutes，填 1 到 10080 的整数。通常省略或填 null，已有未来预约会保留。review_due_at 是已有预约，review_due 表示本轮已到复核时间。预约只决定何时再观察，届时按最新材料评估。
-仅输出 JSON：energy 为 0 到 100 的整数或 null；hunger、health、sleep、busy、mood、location、cycle、presence、online_mode 通常为简短文字或 null，mood/cycle 按本轮各自结构协议；conditions 是 kind/text/expires_at 对象数组，kind 选 hunger/health/sleep/busy/mood/cycle/other，无临时变化填空数组；可选附带与对应文字语义一致的结构化定性枚举（无明确倾向或对应项为 null 时可省略或填 null）：health_level（well/recovering/strained）、hunger_level（sated/hungry/full）、sleep_level（awake/sleepy/restless/rest）、busy_level（free/busy）；可选附带结构化空间/出行枚举（无明确场景时可省略或填 null）：room_category（bedroom/study/living/kitchen/balcony/studio/cafe/outdoor/transit/other）、outing_kind（stay_in/errand/walk/cafe/dining/transit/travel/social）。
+STATE_MAINTENANCE_FORMAT = """online_mode 会实际改变 QQ 账号在线状态（away 触发离开自动回复），本插件不自动设 away 或 busy，普通困倦、看书或暂未聊天写在 sleep/busy/presence 中；正常互动保持 online，隐身仅在明确配置时使用，null 表示不改变平台状态。
+当角色正处于有自然持续时长的日常起居过渡态（如刚去洗漱、用餐、途中或 active_life_lease 未满），或确需稍后再评估状态时，填写 review_after_minutes（1 到 10080 的整数，通常等于预计剩余分钟数）以便到点自动复核收口；常态稳定时省略或填 null（review_due_at 为既有预约，review_due 表示本轮已到点复核）。
+仅输出 JSON：energy 为 0 到 100 的整数或 null；hunger、health、sleep、busy、mood、location、cycle、presence、online_mode 为简短文字或 null（mood/cycle 按本轮结构协议）；conditions 是 kind/text/expires_at 数组（kind 选 hunger/health/sleep/busy/mood/cycle/other，无则填空数组）；可选定性枚举：health_level（well/recovering/strained）、hunger_level（sated/hungry/full）、sleep_level（awake/sleepy/restless/rest）、busy_level（free/busy）；可选空间/出行枚举：room_category（bedroom/study/living/kitchen/balcony/studio/cafe/outdoor/transit/other）、outing_kind（stay_in/errand/walk/cafe/dining/transit/travel/social）。
 """
 
 

@@ -81,7 +81,7 @@ CONFIG_DEFAULTS = {
     "enable_group_behavior_imitation": True,
     "enable_group_behavior_feedback": True,
     "group_behavior_guidance": "",
-    "sleep_mute_group_enabled": False,
+    "sleep_mute_group_enabled": True,
     "sleep_mute_group_allow_wake": "none",
 }
 CONFIG_LIMITS = {"group_topic_thread_max": (3, 40),

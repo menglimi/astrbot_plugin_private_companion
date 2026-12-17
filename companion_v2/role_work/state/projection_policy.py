@@ -159,10 +159,12 @@ def render_embodied_prose(
     values = effective.get("values")
     if not isinstance(values, Mapping):
         values = {}
+    sleep_exec = effective.get("sleep_execution")
+    stale_pre_bedtime = isinstance(sleep_exec, Mapping) and bool(sleep_exec.get("pre_bedtime_state_stale"))
     hunger = _leading_clauses(values.get("hunger"), limit=36)
     health = _leading_clauses(values.get("health"), limit=32) if not is_group else ""
-    sleep = _leading_clauses(values.get("sleep"), limit=32)
-    mood = values.get("mood")
+    sleep = "" if stale_pre_bedtime else _leading_clauses(values.get("sleep"), limit=32)
+    mood = None if stale_pre_bedtime else values.get("mood")
     if isinstance(mood, Mapping):
         mood = mood.get("description")
     location = "" if is_group else _leading_clauses(values.get("location"), limit=24)
@@ -179,10 +181,10 @@ def render_embodied_prose(
         sleep if values.get("sleep_level") in ("sleepy", "restless", "rest") else "",
         location,
         _leading_clauses(mood, limit=44),
-        "" if is_group else _leading_clauses(values.get("busy"), limit=30),
+        "" if (is_group or stale_pre_bedtime) else _leading_clauses(values.get("busy"), limit=30),
         hunger if values.get("hunger_level") != "sated" else "",
         health if values.get("health_level") != "well" else "",
-        "" if is_group else _leading_clauses(values.get("cycle"), limit=32),
+        "" if (is_group or stale_pre_bedtime) else _leading_clauses(values.get("cycle"), limit=32),
         sleep if values.get("sleep_level") != "awake" else "",
     )
     if not any(fragments):
@@ -278,7 +280,19 @@ class EmbodiedProseStateProjectionPolicy:
         if isinstance(sleep_exec, Mapping):
             exec_state = sleep_exec.get("state")
             if isinstance(exec_state, str) and exec_state in _SLEEP_EXECUTION_STATES:
-                projected["sleep_execution"] = {"state": exec_state}
+                if exec_state in ("sleeping", "interrupted"):
+                    slim_sleep = {
+                        k: v for k, v in sleep_exec.items()
+                        if k in _FOREGROUND_ACTIVE_SLEEP_KEYS and v is not None
+                    }
+                    projected["sleep_execution"] = slim_sleep or {"state": exec_state}
+                else:
+                    slim_awake: dict[str, Any] = {"state": exec_state}
+                    if sleep_exec.get("pre_bedtime_state_stale"):
+                        slim_awake["pre_bedtime_state_stale"] = True
+                        if sleep_exec.get("sleep_progress_note"):
+                            slim_awake["sleep_progress_note"] = sleep_exec["sleep_progress_note"]
+                    projected["sleep_execution"] = slim_awake
         return projected
 
 

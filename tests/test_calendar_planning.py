@@ -132,10 +132,33 @@ class PlanningOutputTests(unittest.TestCase):
             self.assertEqual(_is_meal_block({**item, "planning": planning}, {}), expected)
 
     def test_no_identity_or_unknown_parent_or_naive_time_enters_calendar(self):
-        for changes in ({"owner": "forged"}, {"goal_id": "unknown"}, {"parent_id": "unknown"},
-                        {"start": "2026-09-21T10:00:00"}, {"minutes": True}):
-            with self.subTest(changes=changes), self.assertRaises(TaskError):
-                parse_output(json.dumps({"items": [output(**changes)]}), self.job())
+        # Forged identity keys are stripped, unknown goal_id/parent_id are cleared,
+        # and naive timestamps are normalized into the target planning timezone.
+        forged_items, rejected = parse_output(json.dumps({"items": [output(owner="forged")]}), self.job())
+        self.assertEqual(rejected, ())
+        self.assertEqual(len(forged_items), 1)
+        self.assertNotIn("owner", forged_items[0][0])
+        self.assertNotIn("owner", forged_items[0][1])
+
+        unknown_goal, rejected = parse_output(json.dumps({"items": [output(goal_id="unknown")]}), self.job())
+        self.assertEqual(rejected, ())
+        self.assertIsNone(unknown_goal[0][1].get("goal_id"))
+
+        unknown_parent, rejected = parse_output(json.dumps({"items": [output(parent_id="unknown")]}), self.job())
+        self.assertEqual(rejected, ())
+        self.assertIsNone(unknown_parent[0][1].get("parent_id"))
+
+        naive_items, rejected = parse_output(json.dumps({"items": [output(start="2026-09-21T10:00:00")]}), self.job())
+        self.assertEqual(rejected, ())
+        self.assertEqual(naive_items[0][0]["schedule"]["timezone_name"], "Asia/Shanghai")
+        self.assertEqual(
+            datetime.fromisoformat(naive_items[0][0]["schedule"]["anchor"]).astimezone(ZoneInfo("Asia/Shanghai")).hour,
+            10,
+        )
+
+        # Boolean minutes remains strictly invalid.
+        with self.assertRaises(TaskError):
+            parse_output(json.dumps({"items": [output(minutes=True)]}), self.job())
 
     def test_duplicate_items_and_existing_calendar_are_not_saved_twice(self):
         job = self.job()

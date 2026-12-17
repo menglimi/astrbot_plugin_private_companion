@@ -226,24 +226,69 @@ def _format_sleep_minutes(minutes):
     return f"{rem}分钟"
 
 
+def _isolate_stale_mood(values):
+    """Clear stale pre-bedtime mood description while preserving numeric axes if present."""
+    raw_mood = values.get("mood")
+    if isinstance(raw_mood, dict):
+        if raw_mood.get("description") is not None:
+            values["mood"] = {**raw_mood, "description": None}
+    elif isinstance(raw_mood, str):
+        values["mood"] = None
+
+
 def frame_active_sleep_state(result, sleep, *, at):
-    """Annotate active sleep progress and suppress stale pre-bedtime prose.
+    """Annotate active or freshly-ended sleep progress and suppress stale pre-bedtime prose.
 
     During overnight sleep, background ``role.state.maintain`` is paused so the
     stored ``role_state`` record can remain frozen from before bedtime
-    (``updated_at < sleep_execution.started_at``). If the role is woken or
-    mentioned near morning, compute exact ``slept_minutes`` and
-    ``minutes_until_wake`` deterministically at ``at`` and strip outdated
-    pre-bedtime sleep/busy/presence text so the model never echoes last night's
-    "about to go to sleep" prose.
+    (``updated_at < sleep_execution.started_at``). While sleeping, or during the
+    brief transition right after waking before the post-wake refresh commits,
+    compute exact ``slept_minutes`` and ``minutes_until_wake`` deterministically
+    at ``at`` and strip outdated pre-bedtime sleep/busy/mood/presence prose so
+    the model never echoes last night's outdated state.
     """
-    if not isinstance(result, dict) or not isinstance(sleep, dict) or sleep.get("state") != "sleeping":
+    if not isinstance(result, dict) or not isinstance(sleep, dict):
+        return result, sleep
+    sleep_state = sleep.get("state")
+    if sleep_state not in ("sleeping", "awake", "interrupted"):
         return result, sleep
 
     anchor = _parse_iso_datetime(at)
     started = _parse_iso_datetime(sleep.get("started_at"))
     planned_wake = _parse_iso_datetime(sleep.get("planned_wake_at"))
     updated = _parse_iso_datetime(result.get("updated_at"))
+    stale_pre_bedtime = started is not None and updated is not None and updated < started
+
+    if sleep_state != "sleeping":
+        if not stale_pre_bedtime:
+            return result, sleep
+        framed_sleep = dict(sleep)
+        framed_sleep["pre_bedtime_state_stale"] = True
+        values = dict(result.get("values") or {})
+        values["sleep"] = None
+        values["sleep_level"] = "awake" if sleep_state == "awake" else "sleepy"
+        if values.get("presence"):
+            values["presence"] = None
+        if values.get("busy") is not None:
+            values["busy"] = None
+            values.pop("busy_level", None)
+        _isolate_stale_mood(values)
+        if isinstance(values.get("conditions"), (list, tuple)):
+            values["conditions"] = [
+                c for c in values["conditions"]
+                if not (isinstance(c, dict) and c.get("kind") in ("sleep", "busy"))
+            ]
+        if sleep_state == "awake":
+            framed_sleep["sleep_progress_note"] = (
+                "刚刚结束睡眠醒来，状态快照尚未完成醒后刷新，请按刚醒来的自然状态回应，"
+                "切勿复述入睡之前的旧活动或旧心情。"
+            )
+        else:
+            framed_sleep["sleep_progress_note"] = (
+                "睡眠刚被消息打断，处于清醒宽限中，状态快照尚未刷新，"
+                "请按刚被吵醒的半醒状态回应，切勿复述入睡之前的旧活动或旧心情。"
+            )
+        return {**result, "values": values}, framed_sleep
 
     framed_sleep = dict(sleep)
     slept_minutes = None
@@ -255,7 +300,6 @@ def frame_active_sleep_state(result, sleep, *, at):
         minutes_until_wake = max(0, int((planned_wake - anchor).total_seconds() // 60))
         framed_sleep["minutes_until_wake"] = minutes_until_wake
 
-    stale_pre_bedtime = started is not None and updated is not None and updated < started
     framed_result = result
     if stale_pre_bedtime:
         framed_sleep["pre_bedtime_state_stale"] = True
@@ -267,6 +311,12 @@ def frame_active_sleep_state(result, sleep, *, at):
         if values.get("busy") is not None:
             values["busy"] = None
             values.pop("busy_level", None)
+        _isolate_stale_mood(values)
+        if isinstance(values.get("conditions"), (list, tuple)):
+            values["conditions"] = [
+                c for c in values["conditions"]
+                if not (isinstance(c, dict) and c.get("kind") in ("sleep", "busy"))
+            ]
         framed_result = {**result, "values": values}
 
     if slept_minutes is not None:

@@ -7,15 +7,18 @@ an accepted claim can therefore be recovered without assuming an external attemp
 from __future__ import annotations
 
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timedelta
 import json
 from typing import Callable, Mapping
 
 from companion_v2.foundation.outcome import Outcome
-from companion_v2.foundation.refs import OperationRef, ReferenceValidationError, SubjectKind, SubjectRef
+from companion_v2.foundation.refs import (
+    OperationRef, ReferenceValidationError, ScopeKind, SubjectKind, SubjectRef, normalize_utc,
+)
 from companion_v2.identity_policy.models import AuthorizationTier, ResolvedIdentity
 from companion_v2.identity_policy.object_access import ObjectAccessPolicy
 from companion_v2.identity_policy.repository import PersistentIdentityDirectory
+from companion_v2.sources.privacy import redact_text
 from companion_v2.storage.models import OperationState
 from companion_v2.storage.codec import scope_from_row
 from companion_v2.storage.repositories import OperationRepository
@@ -53,6 +56,18 @@ def check_schedule(value: object) -> None:
 def check_limit(limit: int) -> None:
     if type(limit) is not int or not 1 <= limit <= 100:
         raise AgendaError("invalid_page_size", "page size must be between 1 and 100")
+
+
+PROMISED_CALLBACK_PREFIX = "promise-cb-"
+PROMISED_CALLBACK_PREFIX_UPPER = "promise-cb."
+PROMISED_CALLBACK_MIN_MINUTES = 5
+PROMISED_CALLBACK_MAX_MINUTES = 240
+PROMISED_CALLBACK_ACTIVITY_MAX_CHARS = 80
+PROMISED_CALLBACK_GRACE_WINDOW = timedelta(hours=2)
+
+
+def is_promised_callback_memo_id(memo_id: object) -> bool:
+    return isinstance(memo_id, str) and memo_id.startswith(PROMISED_CALLBACK_PREFIX)
 
 
 class AgendaService:
@@ -601,3 +616,149 @@ class AgendaService:
             return Outcome.success(result)
         except AgendaError as error:
             return Outcome.failed(error.code, str(error))
+
+    def register_promised_open_loop(
+        self,
+        context,
+        *,
+        activity: str,
+        delay_minutes: int,
+        observed_at: datetime,
+        turn_id: str = "",
+        timezone_name: str = "UTC",
+    ) -> Outcome[AgendaReceipt]:
+        """Register one structured private-window promised callback as an ``open_loop`` memo.
+
+        Only invoked from structured ``<pc_meta>`` ``life_lease.callback == true`` (never from
+        prose regex guessing). Bound strictly to the originating single-recipient private window.
+        """
+        try:
+            if (
+                context is None
+                or getattr(getattr(context, "scope", None), "kind", None) is not ScopeKind.PRIVATE
+                or getattr(getattr(context, "audience", None), "recipients", ()) != (getattr(getattr(context, "actor", None), "subject", None),)
+            ):
+                raise AgendaError(
+                    "promised_callback_private_required",
+                    "promised callbacks require a single-recipient private conversation window",
+                )
+            if not isinstance(activity, str):
+                raise AgendaError("invalid_agenda_text", "promised callback activity must be a string")
+            clean_activity = " ".join(redact_text(activity).split())[:PROMISED_CALLBACK_ACTIVITY_MAX_CHARS]
+            if not clean_activity:
+                raise AgendaError("invalid_agenda_text", "promised callback activity cannot be blank")
+            if type(delay_minutes) is not int or delay_minutes <= 0:
+                raise AgendaError("invalid_schedule", "promised callback delay must be a positive integer")
+            delay = max(PROMISED_CALLBACK_MIN_MINUTES, min(PROMISED_CALLBACK_MAX_MINUTES, delay_minutes))
+            now = normalize_utc(observed_at, field="observed_at")
+            due_at = now + timedelta(minutes=delay)
+            tz_candidate = str(timezone_name or "UTC").strip() or "UTC"
+            try:
+                schedule = Schedule(due_at, tz_candidate)
+            except AgendaError:
+                schedule = Schedule(due_at, "UTC")
+            target = AgendaTarget(context.scope, context.role_binding.role, context.actor.subject)
+            seed_turn = str(turn_id or "").strip() or stamp(now)
+            memo_id = f"{PROMISED_CALLBACK_PREFIX}{fingerprint([context.key, seed_turn, clean_activity, delay])[:24]}"
+            with self.runtime.transaction() as connection:
+                binding_outcome = self.identity.resolve_role(target.scope, observed_at=now)
+                binding = binding_outcome.value
+                if binding_outcome.failure is not None or binding is None or binding.role != target.role:
+                    raise AgendaError("role_binding_changed", "scope is no longer bound to this role")
+                existing = self.repository.memo(memo_id)
+                if existing is not None:
+                    if existing.target != target:
+                        raise AgendaError("agenda_id_conflict", "memo identifier belongs to another target")
+                    return Outcome.success(
+                        AgendaReceipt("", "memo.promised_callback", memo_id, existing.revision, existing.state, replayed=True)
+                    )
+                prior_rows = connection.execute(
+                    """SELECT memo_id FROM agenda_memos
+                       WHERE target_key = ? AND state = 'active'
+                         AND memo_id >= ? AND memo_id < ?""",
+                    (target.key, PROMISED_CALLBACK_PREFIX, PROMISED_CALLBACK_PREFIX_UPPER),
+                ).fetchall()
+                for row in prior_rows:
+                    prior_id = row["memo_id"]
+                    if prior_id == memo_id:
+                        continue
+                    prior = self.repository.memo(prior_id)
+                    if prior is None or prior.target != target or prior.state != "active":
+                        continue
+                    closed = replace(
+                        prior,
+                        state="completed",
+                        revision=prior.revision + 1,
+                        content_revision=prior.content_revision + 1,
+                        completion_count=prior.completion_count + 1,
+                    )
+                    self.repository.save_memo(closed, expected_revision=prior.revision, now=now)
+                    self.repository.release_open_loop_followup(prior_id, connection=connection)
+                title = f"约定回访：{clean_activity}"[:96]
+                body = f"角色此前在对话中约定约 {delay} 分钟后回来（事项：{clean_activity}）。"
+                expires_at = due_at + PROMISED_CALLBACK_GRACE_WINDOW
+                memo = Memo(
+                    memo_id,
+                    target,
+                    1,
+                    "active",
+                    title,
+                    body,
+                    False,
+                    schedule,
+                    0,
+                    0,
+                    context.actor,
+                    purpose="open_loop",
+                    expires_at=expires_at,
+                    created_at=now,
+                )
+                self.repository.save_memo(memo, expected_revision=0, now=now)
+                self._register("memo", memo_id, target)
+            return Outcome.success(AgendaReceipt("", "memo.promised_callback", memo_id, 1, "active"))
+        except AgendaError as error:
+            return Outcome.failed(error.code, str(error))
+        except (ReferenceValidationError, TypeError, ValueError) as error:
+            return Outcome.failed("invalid_agenda_request", str(error))
+
+    def complete_promised_open_loops(self, context, *, observed_at: datetime) -> int:
+        """Complete active ``promise-cb-*`` memos for this private window (e.g. on ``life_lease.done``)."""
+        if (
+            context is None
+            or getattr(getattr(context, "scope", None), "kind", None) is not ScopeKind.PRIVATE
+            or getattr(getattr(context, "audience", None), "recipients", ()) != (getattr(getattr(context, "actor", None), "subject", None),)
+        ):
+            return 0
+        try:
+            now = normalize_utc(observed_at, field="observed_at")
+            target = AgendaTarget(context.scope, context.role_binding.role, context.actor.subject)
+        except (AgendaError, ReferenceValidationError, TypeError, ValueError):
+            return 0
+        completed = 0
+        with self.runtime.transaction() as connection:
+            binding_outcome = self.identity.resolve_role(target.scope, observed_at=now)
+            binding = binding_outcome.value
+            if binding_outcome.failure is not None or binding is None or binding.role != target.role:
+                return 0
+            rows = connection.execute(
+                """SELECT memo_id FROM agenda_memos
+                   WHERE target_key = ? AND state = 'active'
+                     AND memo_id >= ? AND memo_id < ?""",
+                (target.key, PROMISED_CALLBACK_PREFIX, PROMISED_CALLBACK_PREFIX_UPPER),
+            ).fetchall()
+            for row in rows:
+                memo_id = row["memo_id"]
+                memo = self.repository.memo(memo_id)
+                if memo is None or memo.target != target or memo.state != "active":
+                    continue
+                closed = replace(
+                    memo,
+                    state="completed",
+                    revision=memo.revision + 1,
+                    content_revision=memo.content_revision + 1,
+                    completion_count=memo.completion_count + 1,
+                )
+                self.repository.save_memo(closed, expected_revision=memo.revision, now=now)
+                self.repository.release_open_loop_followup(memo_id, connection=connection)
+                completed += 1
+        return completed

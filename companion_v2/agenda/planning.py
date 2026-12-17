@@ -434,7 +434,7 @@ class CalendarPlanning:
 
     async def guard(self, context, instruction):
         binding = self.app.state_maintenance.bindings.get(context.key)
-        if binding is None or binding[:2] != (context, instruction):
+        if binding is None or not binding[0].same_window(context) or binding[1] != instruction:
             raise TaskError("planning_role_changed", "original role binding is unavailable")
         if binding[2] is not None:
             await binding[2](context.scope, context.role_binding, instruction)
@@ -443,7 +443,7 @@ class CalendarPlanning:
     def validate(self, spec, at):
         self.app.require_running()
         job = self.pending.get(spec.task_id)
-        if self.closed or job is None or job["context"] != spec.context or digest(job) != spec.request_ref:
+        if self.closed or job is None or not job["context"].same_window(spec.context) or digest(job) != spec.request_ref:
             raise TaskError("planning_job_unavailable", "original planning input is unavailable")
         validate(self, job, at, committed=spec.task_id in self.committed)
         return True

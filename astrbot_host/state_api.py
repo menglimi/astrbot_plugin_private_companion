@@ -36,6 +36,167 @@ class StateWebAPI:
         self._status_lock = asyncio.Lock()
         self._status_cache = None
 
+    @staticmethod
+    def _plan_tasks_map(app) -> dict:
+        existing = getattr(app, "_webui_calendar_plan_tasks", None)
+        if isinstance(existing, dict):
+            return existing
+        created: dict = {}
+        try:
+            setattr(app, "_webui_calendar_plan_tasks", created)
+        except Exception:
+            pass
+        return created
+
+    async def _handle_calendar_plan(self, username, data):
+        from companion_v2.agenda.planning import KIND as PLANNING_KIND
+        from companion_v2.agenda.planning_config import (
+            SCHEDULE_MODE_ORCHESTRATED,
+            planning_values,
+        )
+        from .web_api import outcome_response
+
+        controller = self.controller
+        mode = data.get("mode", "daily")
+        refresh = data.get("refresh", True)
+        async with controller._control_lock:
+            session, runtime, observed_at, resolved_username = self._snapshot(username)
+        app = session.application
+        target = session.profile.target
+        op_key = str(data.get("operation_key") or "").strip()
+        if not op_key:
+            op_key = f"webui-plan:{mode}:{int(observed_at.timestamp() // 5)}"
+        slot = f"webui:{mode}:{op_key}"
+
+        def _preflight():
+            operator = dashboard_operator(runtime, resolved_username, at=observed_at)
+            manager = StateManagement(app, target)
+            manager.life.authorize(operator)
+            app.require_running()
+            app.calendar.access.check(target, "calendar.write", at=observed_at)
+            settings = planning_values(app.role_state.settings(target)[0])
+            if not settings["calendar_enabled"]:
+                raise TaskError("calendar_disabled", "enable the role-wide calendar switch in schedule and planning settings")
+            if settings["schedule_simulation_mode"] != SCHEDULE_MODE_ORCHESTRATED:
+                raise TaskError("planning_mode_inactive", "automatic planning is inactive in continuous schedule mode")
+            if PLANNING_KIND not in app.calendar_planning.gateway.router.profiles:
+                raise TaskError("model_task_unregistered", "planning needs its background profile")
+            already = app.calendar_planning.attempted(target, slot)
+            return already
+
+        already_attempted = await asyncio.to_thread(_preflight)
+        if already_attempted:
+            return outcome_response(Outcome.success({
+                "state": "already_attempted",
+                "mode": mode,
+                "refresh": refresh,
+                "slot": slot,
+                "operation_key": op_key,
+                "replayed": True,
+            }))
+
+        tasks_map = self._plan_tasks_map(app)
+        task_key = (target.key, mode)
+        existing_task = tasks_map.get(task_key)
+        if existing_task is not None and not existing_task.done():
+            return outcome_response(Outcome.success({
+                "state": "queued",
+                "mode": mode,
+                "refresh": refresh,
+                "slot": slot,
+                "operation_key": op_key,
+                "already_running": True,
+                "replayed": True,
+            }))
+
+        # On-demand bind / refresh so stale policy_revision or cold startup never throws planning_role_changed.
+        binding = app.state_maintenance.bindings.get(target.key)
+        needs_bind = (
+            binding is None
+            or not binding[0].same_window(target)
+            or binding[0].actor.policy_revision != target.actor.policy_revision
+        )
+        if needs_bind:
+            from .perception_summary_cache import root_controller
+            root_ctrl = root_controller(controller)
+            bridge = (
+                getattr(session, "bridge", None)
+                or getattr(getattr(controller, "session", None), "bridge", None)
+                or getattr(getattr(root_ctrl, "session", None), "bridge", None)
+                or getattr(getattr(root_ctrl, "last_session", None), "bridge", None)
+                or getattr(controller, "bridge", None)
+                or getattr(root_ctrl, "bridge", None)
+            )
+            verify_role = getattr(bridge, "verify_role", None) if bridge is not None else None
+            if callable(verify_role):
+                instruction = await verify_role(target.scope, target.role_binding)
+                guard = verify_role
+            elif binding is not None:
+                instruction, guard = binding[1], binding[2]
+            else:
+                instruction, guard = "", None
+            if hasattr(app, "life_runtime") and callable(getattr(app.life_runtime, "bind", None)):
+                app.life_runtime.bind(target, instruction, guard=guard)
+            app.state_maintenance.bind(target, instruction, guard=guard)
+            if hasattr(app, "contact_schedule") and callable(getattr(app.contact_schedule, "bind_context", None)):
+                app.contact_schedule.bind_context(target)
+            if getattr(app, "presence", None) is not None and callable(getattr(app.presence, "bind", None)):
+                app.presence.bind(target)
+        else:
+            instruction = binding[1]
+
+        async def _run_plan():
+            try:
+                report = await app.calendar_planning.run(
+                    target,
+                    instruction,
+                    mode=mode,
+                    slot=slot,
+                    manual=True,
+                    refresh=refresh,
+                )
+                self._status_cache = None
+                if callable(getattr(app, "notify", None)):
+                    app.notify()
+                from .extension_bus import extension_bus_for
+                bus = extension_bus_for(getattr(controller, "context", None)) or extension_bus_for(controller)
+                if bus is not None and bus.events.has_subscribers("role.state_changed"):
+                    from companion_v2.role_work.state.snapshot_projection import build_schedule_changed_payload
+                    schedule_payload = await asyncio.to_thread(
+                        build_schedule_changed_payload,
+                        app,
+                        runtime,
+                        target,
+                        now=controller.now(),
+                        action="calendar.plan",
+                        source="state_api",
+                        extra={"schedule": report if isinstance(report, dict) else {}, "mode": mode},
+                    )
+                    bus.emit_event_nowait("role.state_changed", schedule_payload)
+                from .perception_summary_cache import invalidate_perception_cache
+                invalidate_perception_cache(self.controller, "native_perception")
+            except asyncio.CancelledError:
+                raise
+            except TaskError as error:
+                logger.warning("[CompanionV2] WebUI 日程规划未完成 mode=%s code=%s", mode, error.code)
+            except Exception as error:
+                logger.warning("[CompanionV2] WebUI 日程规划异常 mode=%s error_type=%s", mode, type(error).__name__)
+            finally:
+                if tasks_map.get(task_key) is asyncio.current_task():
+                    tasks_map.pop(task_key, None)
+
+        plan_task = asyncio.create_task(_run_plan(), name=f"companion-v2:webui-calendar-plan:{mode}")
+        tasks_map[task_key] = plan_task
+        self._status_cache = None
+        return outcome_response(Outcome.success({
+            "state": "queued",
+            "mode": mode,
+            "refresh": refresh,
+            "slot": slot,
+            "operation_key": op_key,
+            "replayed": False,
+        }))
+
     async def _alerts(self, app, location, now):
         """Current official alerts for the role location, cached for five minutes."""
         cached = self._alert_cache
@@ -154,6 +315,8 @@ class StateWebAPI:
                         self._status_cache = (cache_key,
                                               time.monotonic() + STATE_STATUS_CACHE_SECONDS, result)
                     return outcome_response(result)
+            if isinstance(data, dict) and data.get("action") == "calendar.plan":
+                return await self._handle_calendar_plan(username, data)
             async with controller._control_lock:
                 session, runtime, observed_at, resolved_username = self._snapshot(username)
 
@@ -300,7 +463,7 @@ class StateWebAPI:
                 current_session, current_runtime, current_at, current_user = self._snapshot(username)
             current_app, current_context, current_settings = await asyncio.to_thread(
                 self._read_weather_context, current_session, current_runtime, current_user, current_at)
-            if current_app is not app or current_context != context:
+            if current_app is not app or not current_context.same_window(context):
                 raise TaskError("staging_context_changed", "the active role changed during the weather read")
             current_location = configured_weather_location(current_settings["planning_weather_location"])
             if (current_settings["planning_weather_enabled"] is not True or current_location != location
@@ -366,10 +529,32 @@ class StateWebAPI:
                 required = allowed = common | {"id", "data"}
             elif action == "calendar.remind":
                 required = allowed = common | {"id", "sequence"}
+            elif action == "calendar.plan":
+                required = {"action"}
+                allowed = {"action", "operation_key", "mode", "refresh", "view_token", "expected_revision"}
             else:
                 raise ValueError("unknown action")
             if not required.issubset(data) or set(data) - allowed:
                 raise ValueError("unexpected or missing fields")
+            if action == "calendar.plan":
+                mode = data.get("mode", "daily")
+                refresh = data.get("refresh", True)
+                if type(mode) is not str or mode not in ("daily", "horizon"):
+                    raise ValueError("mode must be daily or horizon")
+                if type(refresh) is not bool:
+                    raise ValueError("refresh must be boolean")
+                if "operation_key" in data and (
+                    type(data["operation_key"]) is not str
+                    or not data["operation_key"].strip()
+                    or len(data["operation_key"]) > 200
+                ):
+                    raise ValueError("operation_key must be a bounded non-empty string")
+                if "view_token" in data and type(data["view_token"]) is not str:
+                    raise ValueError("view_token must be a string")
+                if "expected_revision" in data and (
+                    type(data["expected_revision"]) is not int or data["expected_revision"] < 0
+                ):
+                    raise ValueError("expected_revision must be a non-negative integer")
             if "sources" in data:
                 if type(data["sources"]) is not list or len(data["sources"]) > 8:
                     raise ValueError("provide at most eight sources")

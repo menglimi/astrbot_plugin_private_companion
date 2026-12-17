@@ -99,7 +99,10 @@ def normalize_life_lease(raw: Any) -> dict[str, Any] | None:
     if minutes_int <= 0:
         return None
     minutes_clamped = max(LIFE_LEASE_MIN_MINUTES, min(LIFE_LEASE_MAX_MINUTES, minutes_int))
-    return {"activity": activity, "minutes": minutes_clamped}
+    normalized: dict[str, Any] = {"activity": activity, "minutes": minutes_clamped}
+    if raw.get("callback") is True:
+        normalized["callback"] = True
+    return normalized
 
 
 def apply_life_lease(
@@ -147,14 +150,41 @@ def apply_life_lease(
     return record
 
 
-def clear_life_lease(runtime: Any, context: Any) -> bool:
-    """Explicitly clear any stored life lease for this role."""
+def clear_life_lease(runtime: Any, context: Any, *, at: datetime | None = None) -> bool:
+    """Explicitly clear any stored life lease for this role.
+
+    When ``at`` is supplied, persists a monotonic ``done`` tombstone at
+    ``max(at, previous.updated_at)`` so late-arriving async reply observations
+    carrying an earlier timestamp cannot resurrect a cleared pre-sleep lease.
+    """
     if runtime is None or context is None:
         return False
+    key = life_lease_key(context)
     with runtime.transaction() as connection:
+        if connection is None:
+            return False
+        if at is not None:
+            now = normalize_utc(at, field="life lease clear time")
+            previous = _lease_record(connection.execute(
+                "SELECT value FROM runtime_metadata WHERE key = ?", (key,),
+            ).fetchone())
+            last_update = _parse_iso_utc(previous.get("updated_at"), fallback_tz=now.tzinfo)
+            tombstone_at = max(now, last_update) if last_update is not None else now
+            tombstone = {"updated_at": stamp(tombstone_at), "done": True}
+            connection.execute(
+                """INSERT INTO runtime_metadata(key, value) VALUES (?, ?)
+                   ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
+                (key, encode(tombstone)),
+            )
+            if context.scope.kind is ScopeKind.PRIVATE:
+                connection.execute(
+                    "DELETE FROM runtime_metadata WHERE key = ?",
+                    (_PRIVATE_ACTIVITY_PREFIX + context.key,),
+                )
+            return bool(previous and not previous.get("done"))
         deleted = connection.execute(
             "DELETE FROM runtime_metadata WHERE key = ?",
-            (life_lease_key(context),),
+            (key,),
         ).rowcount
         if context.scope.kind is ScopeKind.PRIVATE:
             connection.execute("DELETE FROM runtime_metadata WHERE key = ?", (_PRIVATE_ACTIVITY_PREFIX + context.key,))

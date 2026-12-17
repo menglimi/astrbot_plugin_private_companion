@@ -234,6 +234,43 @@ window.CompanionHomeSidebar = (() => {
   }
   const activities = life => Array.isArray(life?.activities) ? life.activities : [];
   const sleepOf = ({state, life}) => state?.body_sleep || life?.body_sleep || state?.state?.sleep_execution;
+  function inferSleepKindLabel(item, sleep, zone) {
+    const kind = text(item?.sleep_kind || item?.sleep?.kind || sleep?.sleep_kind || sleep?.kind).toLowerCase();
+    if (kind === "nap") return "午间小憩";
+    if (kind === "night") return "夜间睡眠";
+    if (kind === "manual") return "睡眠休息";
+    const at = stamp(item?.started_at) ?? stamp(item?.start_at) ?? stamp(item?.start) ?? stamp(sleep?.started_at);
+    const min = at != null ? minuteOfDay(at, zone) : null;
+    if (min != null) {
+      if (min >= 11 * 60 && min < 16 * 60 + 30) return "午间小憩";
+      if (min >= 20 * 60 || min < 7 * 60) return "夜间睡眠";
+    }
+    return "睡眠休息";
+  }
+  function humanizeSleepTitle(rawTitle, item, sleep, zone) {
+    const raw = text(rawTitle);
+    if (/^角色(?:短暂)?午休$/.test(raw)) return "午间小憩";
+    if (/^角色开始一段睡眠$|^角色睡眠$/.test(raw)) return inferSleepKindLabel(item, sleep, zone);
+    if (!raw && (item?.kind === "sleep" || item?.activityKind === "sleep")) return inferSleepKindLabel(item, sleep, zone);
+    return raw;
+  }
+  function sleepSnapshotInfo(input) {
+    const sleep = sleepOf(input || {});
+    const activeSleepAct = activities(input?.life).find(item => item.kind === "sleep" && item.state === "active");
+    const sleeping = sleep?.state === "sleeping" || Boolean(activeSleepAct);
+    const sleepStart = stamp(sleep?.started_at) ?? stamp(activeSleepAct?.started_at);
+    const stateUpdated = stamp(input?.state?.state?.updated_at);
+    const displayProjection = input?.state?.state?.sleep_display_projection || sleep?.display_projection || null;
+    const preBedtimeStale = Boolean(
+      sleeping && (
+        sleep?.pre_bedtime_state_stale === true
+        || input?.state?.state?.pre_bedtime_state_stale === true
+        || displayProjection?.stale === true
+        || (sleepStart != null && stateUpdated != null && stateUpdated < sleepStart)
+      )
+    );
+    return {sleep, activeSleepAct, sleeping, sleepStart, stateUpdated, preBedtimeStale, displayProjection};
+  }
   const CLAUSE_SPLIT = /[，。；,;!！?？\n]+|(?=(?:但是|但|不过|可是|只是|就是|却|然而|反而|反倒|倒是))/;
   // 固定表达与“不+正向词”习语中的“不/没/无”不构成外层否定作用域（模糊表达单独由 UNCERTAIN_NEGATOR 处理）。
   const NON_NEGATOR_PHRASE = /不得不|忍不住|禁不住|按捺不住|免不了|少不了|难免|不由得|不由自主|不知不觉|不自觉|不仅|不但|不只|不光|不止|不停|不断|不绝|时不时|不时|不小心|不慎|不知怎么|不知道为什么|不知道为何|不管|不论|无论|没想到|没料到|没完没了|无精打采|无力|无奈|无端|无故|说不上来|说不上|说不出来|说不出|讲不清|分不清|不是很舒服|不怎么舒服|不太舒服|不大舒服|不甚舒服|不舒服|不舒适|不太好受|不好受|不太舒坦|不舒坦|不太稳定|不够稳定|不稳定/g;
@@ -354,7 +391,7 @@ window.CompanionHomeSidebar = (() => {
       rest: ["rest","moon","休息感受","rest"],
     },
   };
-  function vital(kind, raw, {sleeping=false, disabled=false, loading=false, unreadable=false, level=null}={}) {
+  function vital(kind, raw, {sleeping=false, sleepProjected=false, disabled=false, loading=false, unreadable=false, level=null}={}) {
     const icons = {energy:"battery",health:"heart-pulse",hunger:"utensils",sleep:"moon",mood:"heart",
       cycle:"calendar-heart",busy:"briefcase-business",location:"map-pin"};
     const item = (visual,icon,label,tone="quiet") => ({visual,icon,label,tone});
@@ -366,6 +403,8 @@ window.CompanionHomeSidebar = (() => {
       return item("energy-depleted","battery-warning","较低","risk");
     }
     if (kind === "sleep" && sleeping) return item("sleeping","moon-star","睡眠中","rest");
+    if (sleepProjected && sleeping && kind === "busy") return item("sleeping-rest","moon",raw || "休息中 · 暂不打扰","rest");
+    if (sleepProjected && sleeping && kind === "mood") return item("sleeping-rest","moon-star",raw || "安睡中","rest");
     if (loading && (raw == null || raw === "")) return item("loading",icons[kind],"读取中","loading");
     if (!raw) return item("unknown",icons[kind],unreadable ? "待读取" : "未记录");
     if (/^(未知|不清楚|未记录|暂无|尚未记录|未设置|待确认)$/.test(raw)) return item("unknown",icons[kind],"未知");
@@ -397,9 +436,10 @@ window.CompanionHomeSidebar = (() => {
     // 自由文字不能可靠归类时保留原文，不推断成正常或异常。
     return item("recorded",icons[kind],raw);
   }
-  function specialState(kind, raw, {timeline, sleeping=false, level=null}={}) {
+  function specialState(kind, raw, {timeline, sleeping=false, sleepProjected=false, level=null}={}) {
     if (kind === "cycle") return timeline?.applicability === "applicable" && timeline.phase === "menstrual";
     if (kind === "sleep" && sleeping) return false;
+    if (kind === "busy" && sleeping && sleepProjected) return false;
     if (!raw) return false;
     const structuredKey = text(level).toLowerCase();
     if (kind === "busy" && (structuredKey === "busy" || structuredKey === "free")) return structuredKey === "busy";
@@ -424,6 +464,8 @@ window.CompanionHomeSidebar = (() => {
   function renderStateRow(kind, label, raw, options, wide = false) {
     const item = vital(kind, raw, options);
     const detail = item.visual === "disabled" ? "该项维护未启用"
+      : options?.sleepProjected && kind === "busy" ? "当前正在睡眠中，暂不打扰；醒来后自动刷新日程忙碌状态"
+      : options?.sleepProjected && kind === "mood" ? "当前正在睡眠中，入睡前心情已暂存，醒来后自动更新"
       : kind === "energy" && typeof raw === "number" ? `${raw} / 100` : raw || item.label;
     return `<span class="home-state-row${wide ? " is-wide" : ""}" data-state-kind="${kind}" data-visual="${item.visual}" data-tone="${item.tone}"${kind === "energy" && typeof raw === "number" ? ` style="--home-state-level:${raw}%"` : ""} title="${e(label + " · " + detail)}">
       <span class="home-state-row-icon" aria-hidden="true"><i data-lucide="${item.icon}"></i></span>
@@ -433,6 +475,8 @@ window.CompanionHomeSidebar = (() => {
   /* 状态时间移到标题旁后，用相对时间读起来比“18:42”更直接；
      15 秒一次的首页时钟会顺手刷新它，不必整块重绘。 */
   function stateAge(input) {
+    const {sleeping, preBedtimeStale} = sleepSnapshotInfo(input);
+    if (sleeping && preBedtimeStale) return "睡眠中 · 醒后更新";
     const updated = stamp(input?.state?.state?.updated_at);
     if (updated == null) return "";
     const now = input.now ?? Date.now();
@@ -448,7 +492,7 @@ window.CompanionHomeSidebar = (() => {
     const now = input.now ?? Date.now(), zone = zoneOf(input);
     const runtimeMissing = input.unavailableCode?.("state") === "staging_not_initialized";
     const values = state?.state?.values || {}, settings = state?.settings || {};
-    const sleeping = sleepOf(input)?.state === "sleeping" || activities(life).some(item=>item.kind === "sleep" && item.state === "active");
+    const {sleeping, sleepStart, preBedtimeStale, displayProjection} = sleepSnapshotInfo(input);
     const sleepPlan = state?.sleep_schedule || life?.sleep_schedule;
     const rhythmLabels = {awake:"清醒",sleepy:"逐渐困倦",winding_down:"准备休息",recovering:"醒来恢复"};
     const rhythm = sleepPlan?.rhythm;
@@ -458,24 +502,27 @@ window.CompanionHomeSidebar = (() => {
     const timeline = state?.state?.cycle_timeline;
     const cycle = timeline?.applicability === "not_applicable" ? "不适用" : timeline?.applicability === "applicable"
       ? `${cycleNames[timeline.phase] || "周期中"}${Number.isInteger(timeline.phase_day) ? ` · 第 ${timeline.phase_day} 天` : ""}` : text(values.cycle);
-    const mood = text(typeof values.mood === "string" ? values.mood : values.mood?.description);
+    const rawMood = text(typeof values.mood === "string" ? values.mood : values.mood?.description);
+    const rawBusy = text(values.busy);
+    const mood = preBedtimeStale ? (text(displayProjection?.mood) || "安睡中") : rawMood;
+    const busy = preBedtimeStale ? (text(displayProjection?.busy) || "休息中 · 暂不打扰") : rawBusy;
     const candidates = [["energy","精力",energy,settings.energy_enabled===false],["health","健康",text(values.health),settings.health_enabled===false],
       ["hunger","饥饿",text(values.hunger),settings.hunger_enabled===false],
       ["mood","心情",mood,settings.mood_enabled===false],
       ["sleep","睡眠",sleeping ? "睡眠中 · 活动确认" : text(values.sleep) || rhythmLabels[rhythm?.phase],settings.sleep_enabled===false],
-      ["cycle","生理期",cycle,settings.cycle_enabled===false],["busy","忙碌",text(values.busy),settings.busy_enabled===false],
+      ["cycle","生理期",cycle,settings.cycle_enabled===false],["busy","忙碌",busy,settings.busy_enabled===false],
       ["location","位置",text(values.location),settings.location_enabled===false]];
     const levels = {
       health: text(values.health_level),
       hunger: text(values.hunger_level),
       sleep: text(values.sleep_level),
-      busy: text(values.busy_level),
+      busy: preBedtimeStale ? "" : text(values.busy_level),
     };
     const visible = candidates.filter(([kind,,raw,disabled]) => settings["home_show_"+kind] !== false && settings.enabled !== false && !disabled
-      && (!settings["home_only_special_"+kind] || !unreadable && specialState(kind,raw,{timeline,sleeping,level:levels[kind]})));
+      && (!settings["home_only_special_"+kind] || !unreadable && specialState(kind,raw,{timeline,sleeping,sleepProjected:preBedtimeStale,level:levels[kind]})));
     const sleepEntry = visible.find(([kind]) => kind === "sleep");
     const rows = visible.filter(([kind]) => kind !== "sleep").map(row => {
-      const options = {sleeping, disabled:row[3], loading, unreadable, level:levels[row[0]]};
+      const options = {sleeping, sleepProjected: preBedtimeStale && (row[0] === "busy" || row[0] === "mood"), disabled:row[3], loading, unreadable, level:levels[row[0]]};
       const item = vital(row[0], row[2], options);
       const compactLimit = row[0] === "cycle" ? 13 : row[0] === "location" ? 10 : 6;
       return {row, options, wide: ["mood","busy"].includes(row[0]) || item.label.length > compactLimit};
@@ -485,7 +532,6 @@ window.CompanionHomeSidebar = (() => {
     const laidOut = [...rows.filter(item => !item.wide), ...rows.filter(item => item.wide)];
     const states = laidOut.map(({row, options, wide}) => renderStateRow(row[0],row[1],row[2],options,wide)).join("");
     const sleepRaw = sleepEntry?.[2] || "";
-    const sleepStart = stamp(sleepOf(input)?.started_at);
     const sleepMinutes = sleeping && sleepStart != null ? Math.max(0, (now - sleepStart) / 60000) : null;
     const sleepDuration = sleepMinutes == null ? "" : durationLabel(sleepMinutes).replace(/(\d)(小时|分)/g, "$1 $2");
     const heroLoading = loading && unreadable && !sleeping && !sleepRaw;
@@ -509,7 +555,7 @@ window.CompanionHomeSidebar = (() => {
       const phase = end <= now ? item.state === "proposed" ? "待确认 · 时段已过，完成情况未记录" : "时段已过 · 完成情况未记录"
         : item.state === "proposed" ? "待确认" : start <= now ? "当前计划时段" : "计划安排";
       const tone = end <= now ? "elapsed" : item.state === "proposed" ? "proposed" : start <= now ? "current" : "planned";
-      add({key:`calendar:${item.id}:${item.sequence}`, title:text(item.title) || "未命名安排", start, end,
+      add({key:`calendar:${item.id}:${item.sequence}`, title:humanizeSleepTitle(item.title, item, sleepOf(input), zone) || "未命名安排", start, end,
         detail:text(item.detail), label:`${kind} · ${phase}`, tone, order:1, kind:item.kind,
         temporary: item.kind === "user_report" || item.kind === "commitment"});
     }
@@ -522,7 +568,10 @@ window.CompanionHomeSidebar = (() => {
       if (!active && !completed && !paused && item.state !== "planned") continue;
       const planned = item.state === "planned";
       const late = planned && due != null && due <= now;
-      add({key:`activity:${item.activity_id}`, title:text(item.title) || kinds[item.kind] || "个人活动",
+      const resolvedTitle = item.kind === "sleep"
+        ? humanizeSleepTitle(item.title, item, sleepOf(input), zone)
+        : (text(item.title) || kinds[item.kind] || "个人活动");
+      add({key:`activity:${item.activity_id}`, title:resolvedTitle,
         start:planned ? due ?? started : started ?? updated,
         end:completed || paused ? updated : active && due != null && due > now ? due : null,
         detail:text(item.checkpoint) || text(item.reflection),
@@ -533,7 +582,7 @@ window.CompanionHomeSidebar = (() => {
     }
     const sleep = sleepOf(input), plan = state?.sleep_schedule || life?.sleep_schedule;
     if (sleep?.state === "sleeping" && !activities(life).some(item=>item.kind === "sleep" && item.state === "active")) {
-      add({key:"body:sleep", title:"睡眠休息", start:stamp(sleep.started_at), end:stamp(sleep.planned_wake_at),
+      add({key:"body:sleep", title:inferSleepKindLabel(null, sleep, zone), start:stamp(sleep.started_at), end:stamp(sleep.planned_wake_at),
         label:"当前活动 · 睡眠中 · 活动确认", tone:"active", order:0, activityKind:"sleep"});
     }
     const activeSleeps = items.filter(item => item.order === 0 && item.activityKind === "sleep");
@@ -713,6 +762,16 @@ window.CompanionHomeSidebar = (() => {
         <ol class="home-agenda-rows" aria-label="今日安排">${sorted.map((item,index)=>scheduleRow(item,index)).join("")}</ol>
       </div>
     </details>` : "";
+    const regenerating = Boolean(input.planningRegenerating);
+    const retryFeedback = text(input.planningFeedback);
+    const showRetryBar = Boolean(planningFailure || regenerating);
+    const retryBar = showRetryBar ? `<div class="home-agenda-retry" data-agenda-plan-retry>
+        <button type="button" class="button small home-agenda-retry-btn${regenerating ? " is-busy" : ""}" data-agenda-regenerate-plan${regenerating ? ' disabled aria-busy="true"' : ""}>
+          <i data-lucide="${regenerating ? "loader-circle" : "refresh-cw"}" aria-hidden="true"></i>
+          <span>${regenerating ? "正在重新规划…" : "重新生成日程"}</span>
+        </button>
+        <span class="home-agenda-retry-hint">${e(retryFeedback || "也可在私聊发送「重新生成日程」")}</span>
+      </div>` : (retryFeedback ? `<p class="home-agenda-retry-feedback" role="status" aria-live="polite">${e(retryFeedback)}</p>` : "");
     return `<span class="home-agenda-signature" hidden>${e(signature)}</span>${progress}
       <div class="home-agenda-status" data-tone="${status.tone}"${loading ? ' data-loading="true"' : ""} role="status">
         <span class="home-agenda-status-kicker">${e(status.kicker)}</span>
@@ -721,7 +780,8 @@ window.CompanionHomeSidebar = (() => {
       ${list}
       ${messages.length ? `<p class="home-side-warning" role="status">${e(messages.join("；"))}</p>` : ""}
       ${runtimeMissing ? `<button class="text-button home-side-action" data-go="manage" data-manage="host">前往账号与会话</button>` : ""}
+      ${retryBar}
       <p class="home-side-caption">${planningNote ? `${e(planningNote)} · ` : ""}${((state?.timezone_policy || state?.sleep_schedule || life?.sleep_schedule)?.timezone_mode || life?.config?.timezone_mode) === "follow_user" ? `同频陪伴（${e(zone)}）` : `时间按 ${e(zone)} 显示`}</p>`;
   }
-  return {renderState, renderSchedule, selectCurrentItem, stateAge, vital, specialState, syncScrollFade, focusCurrentAgendaRow};
+  return {renderState, renderSchedule, selectCurrentItem, stateAge, vital, specialState, syncScrollFade, focusCurrentAgendaRow, humanizeSleepTitle};
 })();

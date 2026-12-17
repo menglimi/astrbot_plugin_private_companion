@@ -10339,6 +10339,13 @@ document.addEventListener('click',event=>{
       return;
     }
   }
+  if(el.hasAttribute('data-agenda-regenerate-plan')){
+    event.preventDefault();
+    void product.regenerateSchedule?.({mode:'daily',refresh:true}).then(outcome=>{
+      if(outcome?.message&&!outcome.stale)toast(outcome.message);
+    });
+    return;
+  }
   if(el.hasAttribute('data-sleep-schedule-jump')){
     event.preventDefault();
     if(typeof window.CompanionSettingJump==='function'){
