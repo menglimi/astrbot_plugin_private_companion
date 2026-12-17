@@ -51,7 +51,7 @@ window.CompanionNativeExtensionManagement = (() => {
       root.addEventListener("click", this.click); root.addEventListener("change", this.change);
       this.render();
     }
-    current() { return this.alive && this.root.isConnected !== false; }
+    current() { return this.alive && this.root.isConnected !== false && this.options.isCurrent?.() !== false; }
     stop() {
       this.alive = false; clearTimeout(this.timer); this.timer = null;
       this.root.removeEventListener("click", this.click); this.root.removeEventListener("change", this.change);
@@ -77,15 +77,23 @@ window.CompanionNativeExtensionManagement = (() => {
       if (icons?.length && window.lucide?.createIcons) {
         window.lucide.createIcons({ nodes: [...icons], attrs: { "aria-hidden": "true" } });
       }
-      if (this.name === "reality") {
-        const cameraBody = this.root.querySelector("[data-native-camera-details] .native-management-body");
-        if (cameraBody) cameraBody.insertAdjacentHTML("beforeend",
-          `<div class="native-management-actions">${this.button("test_camera")}</div>${this.cameraTestMarkup()}`);
-      }
       this.updateButtons(); this.notice(this.message || "", this.failed);
       this.scheduleRead();
     }
     reality() {
+      const data = this.record.management;
+      const cameraOnly = this.options.device === "camera";
+      const homeOnly = this.options.device === "mihome";
+      return `<div class="native-management">
+        ${cameraOnly ? "" : this.homeManagement()}
+        ${homeOnly ? "" : this.camera(data)}
+        ${cameraOnly || homeOnly ? "" : this.audio(data)}
+        <div class="native-management-bottom">
+          ${cameraOnly ? "" : '<button class="button small" type="button" data-native-management-refresh>刷新管理状态</button>'}
+          <p data-native-action-notice role="status" aria-live="polite"></p>
+        </div></div>`;
+    }
+    homeManagement() {
       const data = this.record.management, mi = data.mihome || {}, auth = mi.auth || {}, login = mi.login || {};
       const available = mi.available !== false && (mi.available === true || !!mi.auth || !!mi.login);
       const logged = auth.logged_in === true || login.credential_present === true;
@@ -101,7 +109,7 @@ window.CompanionNativeExtensionManagement = (() => {
       const qrNoticeMarkup = available && !logged && login.status === "waiting_scan" && !login.qr_available
         ? `<p class="native-management-login-detail">二维码图片未能显示或已过期，请重新发起扫码登录。</p>` : "";
       const devicesMarkup = this.mihomeDevices(mi, logged, available);
-      return `<div class="native-management"><details open><summary>米家账号与设备 <span>${escape(state)}</span></summary><div class="native-management-body"><div class="native-management-actions">${this.button("mihome_start_login", logged ? "重新扫码登录" : "扫码登录")}${this.button("mihome_login_status")}${this.button("mihome_sync_devices", undefined, logged ? "" : "data-native-requires-login")}${this.button("mihome_logout", undefined, logged ? "" : "data-native-requires-login")}</div>${qrMarkup}<p class="native-management-muted">${escape(!available ? mi.reason || "米家管理状态暂不可读取，请刷新核对。" : login.message || auth.last_login_error || "")}</p>${loginDetailMarkup}${qrNoticeMarkup}${devicesMarkup}${mi.snapshot_at ? `<small class="native-management-muted">最近同步：${escape(mi.snapshot_at)}</small>` : ""}</div></details>${this.camera(data)}${this.audio(data)}<div class="native-management-bottom"><button class="button small" type="button" data-native-management-refresh>刷新管理状态</button><p data-native-action-notice role="status" aria-live="polite"></p></div></div>`;
+      return `<details open><summary>米家账号与设备 <span>${escape(state)}</span></summary><div class="native-management-body"><div class="native-management-actions">${this.button("mihome_start_login", logged ? "重新扫码登录" : "扫码登录")}${this.button("mihome_login_status")}${this.button("mihome_sync_devices", undefined, logged ? "" : "data-native-requires-login")}${this.button("mihome_logout", undefined, logged ? "" : "data-native-requires-login")}</div>${qrMarkup}<p class="native-management-muted">${escape(!available ? mi.reason || "米家管理状态暂不可读取，请刷新核对。" : login.message || auth.last_login_error || "")}</p>${loginDetailMarkup}${qrNoticeMarkup}${devicesMarkup}${mi.snapshot_at ? `<small class="native-management-muted">最近同步：${escape(mi.snapshot_at)}</small>` : ""}</div></details>`;
     }
     mihomeStringList(value) {
       if (Array.isArray(value)) return value.map(item => String(item || "").trim()).filter(Boolean);
@@ -335,15 +343,93 @@ window.CompanionNativeExtensionManagement = (() => {
     camera(data) {
       const users = Array.isArray(data.users) ? data.users : [], camera = data.camera || {};
       const selected = window.CompanionProduct?.target?.();
-      if (!this.cameraUser) this.cameraUser = selected?.scope_kind === "private" ? String(selected.participant_id || "") : String(users[0]?.user_id || "");
+      const focused = this.options.device === "camera";
+      const participant = selected?.scope_kind === "private" ? String(selected.participant_id || "").trim() : "";
+      if (focused && (!participant || participant === "*")) {
+        return '<p role="status">选择一个已绑定的私聊后，可以管理该用户的授权、主动读取策略和单帧测试。</p>';
+      }
+      if (focused && this.cameraUser !== participant) {
+        this.cameraUser = participant;
+        this.cameraConsent = false;
+        this.cameraDraft = null;
+        this.cameraTestResult = null;
+        this.cameraPreview = null;
+      } else if (!this.cameraUser) this.cameraUser = participant || String(users[0]?.user_id || "");
       const user = users.find(row => String(row.user_id) === this.cameraUser), policy = {...(user?.camera || {}), ...(this.cameraDraft || {})};
       const eligible = user?.camera?.eligible, consented = user?.camera?.consented === true;
       const state = !Array.isArray(data.users) ? "授权状态未读取" : !user?.camera ? "尚无摄像头授权记录"
-        : eligible === false ? "当前用户不可用" : consented ? "已确认授权" : "尚未确认";
+        : eligible === false ? "当前用户不可用"
+          : consented && user.camera.confirmed_at === 0 ? "管理员默认授权" : consented ? "已确认授权" : "尚未确认";
       const modes = [["off","仅明确请求"],["ask","主动前先询问"],["auto","按授权主动"]];
       const cameras = Array.isArray(camera.devices) ? camera.devices : [];
-      const list = cameras.length ? `<ul class="native-management-camera-devices">${cameras.map(device => `<li>${escape(device.name || device.label || "摄像头")} <span>索引 ${escape(device.index ?? device.camera_index ?? "—")}</span></li>`).join("")}</ul>` : `<p class="native-management-muted">尚未发现摄像头，点击扫描摄像头读取设备目录。</p>`;
-      return `<details data-native-camera-details ${this.cameraOpen ? "open" : ""}><summary>摄像头确认与策略 <span>${state}</span></summary><div class="native-management-body"><p class="native-management-muted">${escape(camera.boundary || "按明确任务读取摄像头单帧，画面可能发送给所选视觉模型；默认不保存原图。")}</p><label class="native-management-field">用户 QQ / ID<input type="text" data-native-camera-user list="native-camera-users-${this.options.instance}" value="${escape(this.cameraUser)}" placeholder="选择或填写要管理的用户"><datalist id="native-camera-users-${this.options.instance}">${users.map(row => `<option value="${escape(row.user_id)}">${escape(row.label || row.user_id)}</option>`).join("")}</datalist></label><p class="native-management-camera-state">${escape(user?.label || this.cameraUser || "尚未选择用户")} · ${state}</p><label class="native-management-consent"><input type="checkbox" data-native-camera-consent ${this.cameraConsent ? "checked" : ""}><span>我已了解单帧读取和视觉模型处理方式，确认给此用户授权。</span></label><div class="native-management-actions">${this.button("consent_camera", "确认摄像头授权", "data-native-consent=\"true\" data-native-requires-consent")}${this.button("consent_camera", "撤销摄像头授权", "data-native-consent=\"false\"")}</div><fieldset class="native-management-policy"><legend>此用户的使用策略</legend><label class="native-management-consent"><input type="checkbox" data-native-camera-enabled ${policy.enabled ? "checked" : ""}>允许使用摄像头</label><label class="native-management-field">主动读取方式<select data-native-camera-mode>${modes.map(([value, title]) => `<option value="${value}" ${value === (policy.proactive_mode || "off") ? "selected" : ""}>${title}</option>`).join("")}</select></label><label class="native-management-field">每天主动读取次数<input type="number" data-native-camera-daily min="-1" max="10" step="1" value="${escape(policy.proactive_max_daily ?? -1)}"><small>-1 跟随全局设置，0 关闭主动读取。</small></label>${this.button("update_camera_policy")}</fieldset><div class="native-management-actions">${this.button("scan_camera")}</div>${list}${camera.devices_error ? `<p class="native-management-muted">${escape(camera.devices_error)}</p>` : ""}</div></details>`;
+      const selector = focused
+        ? `<input type="hidden" data-native-camera-user value="${escape(this.cameraUser)}">
+           <header class="device-user-heading"><strong>当前用户 · ${escape(user?.label || selected?.display_name || this.cameraUser)}</strong>
+             <span>${state}</span><button class="button small" type="button" data-native-management-refresh>刷新</button></header>`
+        : `<label class="native-management-field">用户 QQ / ID
+            <input type="text" data-native-camera-user list="native-camera-users-${this.options.instance}" value="${escape(this.cameraUser)}" placeholder="选择或填写要管理的用户">
+            <datalist id="native-camera-users-${this.options.instance}">${users.map(row => `<option value="${escape(row.user_id)}">${escape(row.label || row.user_id)}</option>`).join("")}</datalist>
+          </label><p class="native-management-camera-state">${escape(user?.label || this.cameraUser || "尚未选择用户")} · ${state}</p>`;
+      const grant = `<label class="native-management-consent"><input type="checkbox" data-native-camera-consent ${this.cameraConsent ? "checked" : ""}>
+          <span>我已了解单帧读取和视觉模型处理方式，确认给此用户授权。</span></label>
+        ${this.button("consent_camera", "确认摄像头授权", 'data-native-consent="true" data-native-requires-consent')}`;
+      const revoke = this.button("consent_camera", "撤销摄像头授权", 'data-native-consent="false"');
+      const access = focused && eligible === false
+        ? '<p class="native-management-muted">仅管理员或主要用户可以使用主机摄像头。</p>'
+        : `<div class="native-management-actions">${focused && consented ? "" : grant}${focused && !consented ? "" : revoke}</div>`;
+      const proactive = user?.camera?.proactive;
+      const activity = focused && proactive
+        ? `<p class="device-camera-activity">今日主动单帧 ${escape(proactive.used_today)} / ${escape(proactive.daily_limit)}
+          <span>${escape(proactive.direct_reason || proactive.reason || "可按授权主动读取")}</span></p>` : "";
+      const dailyLimit = policy.proactive_max_daily ?? -1;
+      const daily = focused ? `<select data-native-camera-daily>
+        ${Array.from({length:12}, (_, i) => {
+          const count = i - 1;
+          const label = count < 0 ? `跟随全局（${this.record.settings?.camera?.proactive_max_daily ?? 1} 次）`
+            : count === 0 ? "只可先询问" : `${count} 次`;
+          return `<option value="${count}" ${count === dailyLimit ? "selected" : ""}>${label}</option>`;
+        }).join("")}</select>`
+        : `<input type="number" data-native-camera-daily min="-1" max="10" step="1" value="${escape(dailyLimit)}">
+          <small>-1 跟随全局设置，0 关闭直接主动读取。</small>`;
+      const rules = `<fieldset class="native-management-policy"><legend>此用户的使用策略</legend>
+        <label class="native-management-consent"><input type="checkbox" data-native-camera-enabled ${policy.enabled ? "checked" : ""}>允许使用摄像头</label>
+        <label class="native-management-field">主动读取方式<select data-native-camera-mode>
+          ${modes.map(([value, title]) => `<option value="${value}" ${value === (policy.proactive_mode || "off") ? "selected" : ""}>${title}</option>`).join("")}
+        </select></label>
+        <label class="native-management-field">每天主动读取次数${daily}</label>
+        ${activity}${focused ? "" : this.button("update_camera_policy")}
+      </fieldset>`;
+      const canTest = !focused || (consented && user.camera.enabled && this.record.settings?.camera?.enabled && this.record.settings?.enabled !== false);
+      const test = `<div class="native-management-actions">
+        ${focused ? this.button("update_camera_policy", "保存用户策略") : ""}
+        ${canTest ? this.button("test_camera", focused ? "测试单帧" : undefined) : ""}
+        ${this.cameraTestResult ? '<button type="button" class="button small" data-clear-camera-preview>清除本次预览</button>' : ""}
+        </div>${this.cameraTestMarkup()}`;
+      if (focused) {
+        return `<section data-native-camera-details>
+          ${selector}<p class="native-management-muted">单帧会交给当前视觉模型处理，默认不保存原图。</p>${access}
+          ${consented ? rules + test : ""}
+        </section>`;
+      }
+      const list = cameras.length ? `<ul class="native-management-camera-devices">${cameras.map(device => `<li>${escape(device.name || device.label || "摄像头")} <span>索引 ${escape(device.index ?? device.camera_index ?? "—")}</span></li>`).join("")}</ul>`
+        : `<p class="native-management-muted">尚未发现摄像头，点击扫描摄像头读取设备目录。</p>`;
+      return `<details data-native-camera-details ${this.cameraOpen ? "open" : ""}><summary>摄像头确认与策略 <span>${state}</span></summary>
+        <div class="native-management-body"><p class="native-management-muted">${escape(camera.boundary || "按明确任务读取摄像头单帧，画面可能发送给所选视觉模型；默认不保存原图。")}</p>
+          ${selector}${access}${rules}
+          <div class="native-management-actions">${this.button("scan_camera")}</div>${list}
+          ${camera.devices_error ? `<p class="native-management-muted">${escape(camera.devices_error)}</p>` : ""}${test}
+        </div></details>`;
+    }
+    clearPreview() {
+      if (this.options.device !== "camera" && !this.cameraTestResult) return;
+      this.saveCameraDraft();
+      this.previewEpoch = (this.previewEpoch || 0) + 1;
+      this.cameraTestResult = null;
+      this.cameraPreview = null;
+      this.cameraConsent = false;
+      this.message = "";
+      this.publishState();
+      this.render();
     }
     cameraTestMarkup() {
       const test = this.cameraTestResult;
@@ -395,8 +481,12 @@ window.CompanionNativeExtensionManagement = (() => {
       const mi = this.record.management?.mihome, logged = mi?.auth?.logged_in === true || mi?.login?.credential_present === true;
       const mihomeAvailable = mi?.available !== false && (mi?.available === true || !!mi?.auth || !!mi?.login);
       const consent = this.root.querySelector("[data-native-camera-consent]")?.checked === true;
-      this.root.querySelectorAll("[data-native-action], [data-native-use-hotkey]").forEach(button => {
+      this.root.querySelectorAll("[data-native-action], [data-native-use-hotkey], [data-clear-camera-preview]").forEach(button => {
+        const test = button.dataset.nativeAction === "test_camera" && this.options.device === "camera";
+        const needsSave = test && (this.options.hasSettingsDraft?.() || this.cameraDraft);
+        if (test) button.textContent = needsSave ? "保存修改后测试单帧" : "测试单帧";
         button.disabled = this.busy || this.blocked
+          || Boolean(needsSave)
           || button.hasAttribute("data-native-disabled")
           || button.hasAttribute("data-native-requires-login") && !logged
           || button.hasAttribute("data-native-requires-mihome") && !mihomeAvailable
@@ -411,10 +501,11 @@ window.CompanionNativeExtensionManagement = (() => {
     saveCameraDraft() {
       this.saveAudioDraft();
       const node = this.root.querySelector("[data-native-camera-enabled]");
-      if (!node) return;
+      if (!node) { this.publishState(); return; }
       this.cameraOpen = this.root.querySelector("[data-native-camera-details]").open;
       const draft = {enabled:node.checked, proactive_mode:this.root.querySelector("[data-native-camera-mode]").value,
-        proactive_max_daily:Number(this.root.querySelector("[data-native-camera-daily]").value)};
+        proactive_max_daily:this.root.querySelector("[data-native-camera-daily]").value};
+      if (draft.proactive_max_daily !== "") draft.proactive_max_daily = Number(draft.proactive_max_daily);
       const stored = this.record.management?.users?.find(row => String(row.user_id) === this.cameraUser)?.camera;
       this.cameraDraft = this.differences(draft, {enabled:stored?.enabled === true,
         proactive_mode:stored?.proactive_mode || "off", proactive_max_daily:stored?.proactive_max_daily ?? -1});
@@ -481,6 +572,7 @@ window.CompanionNativeExtensionManagement = (() => {
       finally { this.reading = false; }
     }
     scheduleRead() {
+      if (this.options.device === "camera") return;
       const login = this.record.management?.mihome?.login;
       if (this.name !== "reality" || !login?.running || this.timer || this.reads >= 75) return;
       this.timer = setTimeout(async () => { this.timer = null; this.reads++; if (this.current()) await this.read(); }, 2000);
@@ -488,28 +580,37 @@ window.CompanionNativeExtensionManagement = (() => {
     async run(action, payload) {
       if (this.busy || this.blocked || !this.current()) return;
       this.operation = (this.operation || 0) + 1;
+      const previewEpoch = this.previewEpoch;
       this.saveCameraDraft(); this.busy = true; this.options.onBusy?.(true); this.updateButtons();
       const waiting = action === "request_auth" ? "请在 VTube Studio 弹窗中点“允许”，正在等待授权结果…" : `正在${actionNames[action] || "执行操作"}…`;
       if (action.startsWith("mihome_")) this.mihomeFeedback = null;
       this.notice(waiting);
       try {
         const timeoutMs = action === "test_camera" ? 130000 : 65000;
-        const record = await window.CompanionProduct.request("POST", "extensions/action", {extension_id:this.name, action, payload}, {timeoutMs});
+        const response = await window.CompanionProduct.request("POST", "extensions/action", {extension_id:this.name, action, payload}, {timeoutMs});
         if (!this.current()) return;
-        if (!record?.management) throw {code:"invalid_response"};
+        if (!response?.management) throw {code:"invalid_response"};
+        const {camera_preview:preview, ...record} = response;
         this.record = record;
-        if (action === "test_camera") {
+        if (action === "test_camera" && previewEpoch === this.previewEpoch) {
           const result = record.result || {}, observation = result.observation || {};
           this.cameraTestResult = {status:result.captured === true ? result.status || "success" : "error",
             message:result.message || (result.captured === true ? "已完成摄像头单帧测试。" : "摄像头测试没有取得有效画面。"),
             summary:observation.summary || observation.purpose_answer || observation.scene_description || ""};
-          const preview = record.camera_preview;
           this.cameraPreview = result.captured === true && preview?.ephemeral === true
             && String(preview.user_id) === String(payload.user_id) && cameraPreviewSource(preview.data_url) ? preview : null;
           this.publishState();
         }
         if (action === "update_camera_policy") this.cameraDraft = null;
-        if (action === "consent_camera" && this.cameraDraft) delete this.cameraDraft.enabled;
+        if ((action === "consent_camera" && !payload.confirmed) || (action === "update_camera_policy" && !payload.camera_enabled)) {
+          this.cameraPreview = null;
+          this.cameraTestResult = null;
+          this.cameraDraft = null;
+        }
+        if (action === "consent_camera" && this.cameraDraft) {
+          delete this.cameraDraft.enabled;
+          if (!Object.keys(this.cameraDraft).length) this.cameraDraft = null;
+        }
         if (action === "consent_camera" || action === "update_camera_policy") { this.cameraConsent = false; this.publishState(); }
         if (this.audioDraft) {
           if (action === "select_audio") { delete this.audioDraft.device_id; delete this.audioDraft.output_volume; }
@@ -552,14 +653,16 @@ window.CompanionNativeExtensionManagement = (() => {
         else if (action === "request_auth" && record.management.authenticated !== true) this.notice("授权还未完成。请到 VTube Studio 弹窗中点“允许”，再重新连接核对。", true);
         else if (action === "mihome_start_login") { this.reads = 0; this.notice("登录已发起，正在生成二维码；显示后用米家 App 扫描并确认。"); this.scheduleRead(); }
         else if (action === "mihome_sync_devices") this.notice("设备已同步；原本没有别名的设备已按米家名称自动填好，确认后点「允许全部设备」即可。");
-        else if (action === "test_camera") this.notice(this.cameraTestResult.message, this.cameraTestResult.status === "error");
+        else if (action === "test_camera") this.notice("");
         else if (action === "mihome_device_status" || action === "mihome_control_power" || action === "mihome_device_action") this.notice(this.mihomeFeedback?.message || "设备操作已完成。", this.mihomeFeedback?.failed === true);
         else if (action === "mihome_device_profile") { /* 卡片展开本身就是反馈 */ }
         else this.notice(`${actionNames[action] || "操作"}已完成。`);
       } catch (error) {
         if (this.current()) {
           const message = errors[error?.code] || window.CompanionProduct.errorLabel?.(error?.code) || "操作结果暂未确认，请刷新状态核对后再试。";
-          if (action === "test_camera") { this.cameraTestResult = {status:"error", message, summary:""}; this.cameraPreview = null; this.publishState(); }
+          if (action === "test_camera" && previewEpoch === this.previewEpoch) {
+            this.cameraTestResult = {status:"error", message, summary:""}; this.cameraPreview = null; this.publishState();
+          }
           this.notice(message, true);
           await this.read({quiet:true});
         }
@@ -660,6 +763,7 @@ window.CompanionNativeExtensionManagement = (() => {
       const button = event.target.closest?.("button");
       if (!button || !this.root.contains(button) || button.disabled) return;
       if (button.hasAttribute("data-native-management-refresh")) { this.read(); return; }
+      if (button.hasAttribute("data-clear-camera-preview")) { this.clearPreview(); return; }
       if (button.hasAttribute("data-native-use-hotkey")) {
         const hotkey = this.record.management.hotkeys[Number(button.dataset.nativeUseHotkey)];
         this.options.onUseHotkey?.(hotkey); return;

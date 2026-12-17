@@ -508,7 +508,7 @@ class MultiAuthority:
             # Life and proactive workers must bind the same fresh actor as intake.
             return replace(context, actor=self.actor(target))
 
-    def context(self, target_id, role_id):
+    def context(self, target_id, role_id, *, read_only=False):
         target = self.target(target_id)
         role_id = self.settings.canonical_role_id(role_id)
         # Identity and persona validity can change as time advances.
@@ -569,6 +569,9 @@ class MultiAuthority:
         if binding.role != role:
             if self.settings.canonical_role_id(binding.role.subject_id) != role.subject_id:
                 raise TaskError("host_persona_binding_changed", "the private persona binding changed")
+            if read_only:
+                # Keep the stored binding revision for the editor's authorization check.
+                return TaskContext(actor, binding, AudienceRef(scope, (actor.subject,)))
             # Existing runtime bindings may still carry the pre-merge role id.
             # Persist the shared role before returning the context: management
             # APIs re-resolve the binding and compare it with TaskContext, so a

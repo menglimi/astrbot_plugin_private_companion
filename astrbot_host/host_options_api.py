@@ -39,7 +39,8 @@ from .qq_pre_reply_reaction import (
     normalize_picker_mode,
     read_settings as read_qq_pre_reply_reaction_settings,
 )
-from .settings import DEFAULT_GROUP_MAX_TOOL_STEPS, GROUP_MAX_TOOL_STEPS_MAX, parse_runtime_compaction_settings
+from .settings import (DEFAULT_GROUP_MAX_TOOL_STEPS, GROUP_MAX_TOOL_STEPS_MAX,
+                       parse_runtime_compaction_settings, read_stored_poke)
 from .service_balance import (NEWAPI_DEFAULT_DIVISOR, configured_balance_port,
                               configured_balance_source, display_amount,
                               balance_observation_data, balance_failure_data,
@@ -331,7 +332,7 @@ class HostOptionsWebAPI:
             voice_switches = {key: voice_config.get(key, False) for key in VOICE_SWITCHES}
             if any(type(value) is not bool for value in voice_switches.values()):
                 raise ValueError("voice switches must be boolean")
-            poke_policy = _validate_and_parse_poke(config.get("poke"))
+            poke_policy, raw_poke = read_stored_poke(config.get("poke"))
             runtime_config = self._config_group(config, "runtime")
             defaults = ForwardIntakePolicy()
             forward_policy = ForwardIntakePolicy(
@@ -364,7 +365,6 @@ class HostOptionsWebAPI:
         voice = {**voice_switches, "probability": policy.probability,
                  "private_probability": policy.private_probability,
                  "group_probability": policy.group_probability}
-        raw_poke = config.get("poke") if isinstance(config.get("poke"), dict) else {}
         poke = {"enabled": poke_policy.enabled, "trigger_probability": poke_policy.trigger_probability,
                 "replies": list(poke_policy.replies), "back_probability": poke_policy.back_probability,
                 "back_times": poke_policy.back_times, "model_reply_enabled": poke_policy.model_reply_enabled,
@@ -757,9 +757,8 @@ class HostOptionsWebAPI:
             apply_mode = "restart_host"
         else:
             if group == "poke":
-                section = candidate.setdefault("poke", {})
-                if type(section) is not dict:
-                    raise TaskError("host_options_invalid", "a host settings section has an invalid shape")
+                _, section = read_stored_poke(candidate.get("poke"))
+                candidate["poke"] = section
                 for field in reset:
                     section.pop(field, None)
                 section.update(changes)

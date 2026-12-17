@@ -396,7 +396,9 @@ test("the two lower cards show source-backed readings and explain absent snapsho
   page.page.mount(page.root);
   await new Promise(resolve=>setImmediate(resolve));
   assert.match(page.root.innerHTML,/授权已就绪，尚无最近快照/);
-  assert.match(page.root.innerHTML,/摄像头授权已就绪，尚无最近单帧结果/);
+  const cameraPreview = page.page.preview("device-camera");
+  assert.match(cameraPreview,/尚无最近单帧结果/);
+  assert.doesNotMatch(cameraPreview,/已开启|授权已就绪|开关状态/);
   assert.doesNotMatch(page.root.innerHTML,/上海市·徐汇区|电量 68%|用户正在查看代码编辑器/);
   const locationRow = page.root.innerHTML.match(/<button[^>]*id="perception-channel-device-location"[\s\S]*?<\/button>/)[0];
   assert.match(locationRow,/is-pending/);
@@ -1062,7 +1064,7 @@ test("four-state model classifies camera, screen, recalls, and mihome accurately
   await page.page.refresh();
   const cameraStandby = page.root.innerHTML.match(/<button[^>]*id="perception-channel-device-camera"[\s\S]*?<\/button>/)?.[0] || "";
   assert.match(cameraStandby, /is-standby/);
-  assert.match(cameraStandby, /已开启·待命/);
+  assert.match(cameraStandby, /全局已开启/);
 
   // Camera missing consent -> pending.
   page.runtime.camera = {state:"blocked", reason:"camera_consent_missing", enabled:true};

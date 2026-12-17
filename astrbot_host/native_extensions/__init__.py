@@ -392,9 +392,12 @@ class NativeExtensionRegistry(AstrBotToolPort):
             if revision != settings.revision():
                 raise TaskError("native_settings_conflict", "extension settings changed; reload before saving")
             settings.update_fields(updates)
-            replacement = await self._replace_service(lease)
-            if self._should_start(replacement):
-                replacement.begin_start()
+            applied = (extension_id == "reality" and self.active_service(extension_id) is lease.instance
+                       and lease.instance.apply_perception_settings(updates))
+            if not applied:
+                replacement = await self._replace_service(lease)
+                if self._should_start(replacement):
+                    replacement.begin_start()
             return {"extension_id": extension_id, "settings": settings.public(), "schema": settings.schema,
                     "revision": settings.revision(), "runtime": self.status(extension_id), "saved": True}
 

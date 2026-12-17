@@ -13,11 +13,29 @@ from astrbot_host.settings import (
     normalize_legacy_model_fallback_ids,
     repair_host_policy_sections,
 )
+from companion_v2.conversation.pokes import PokePolicy
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 class LegacyHostSettingsTests(unittest.TestCase):
+    def test_poke_repair_preserves_valid_fields_and_pacing_pair(self):
+        original = {"enabled": True, "replies": ["我在", "", 3, "嗯？"], "back_times": 3,
+                    "super_poke_back_only_enabled": True, "trigger_probability": 10**400,
+                    "poke_pacing_min_ms": 1000, "poke_pacing_max_ms": 1500,
+                    "poke_response_mode": "obsolete", "removed": False}
+        config = {"poke": original}
+        repaired = repair_host_policy_sections(config)
+        self.assertCountEqual(repaired["poke"], ["replies", "trigger_probability", "poke_response_mode", "removed"])
+        policy = PokePolicy.parse(config["poke"])
+        self.assertTrue(policy.enabled)
+        self.assertTrue(policy.super_poke_back_only_enabled)
+        self.assertEqual(policy.back_times, 3)
+        self.assertEqual(policy.replies, ("我在", "嗯？"))
+        self.assertEqual((policy.poke_pacing_min_ms, policy.poke_pacing_max_ms), (1000, 1500))
+        self.assertEqual(original["replies"], ["我在", "", 3, "嗯？"])
+        self.assertEqual(repair_host_policy_sections(config), {})
+
     def test_unknown_legacy_policy_keys_are_ignored(self):
         parsed = HostSettings.parse({
             "segmentation": {"removed_legacy_key": 1, "max_segments": 3},

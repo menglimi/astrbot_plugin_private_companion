@@ -257,7 +257,7 @@ class MultiStationBalancePort:
     def _participating(self):
         service = self._service()
         stations, awareness, _token, _legacy = service._effective_stations()
-        enabled = [st for st in stations if st.enabled]
+        enabled = service.enabled_balance_stations(stations)
         if not enabled:
             return service, [], awareness
         participating = [st for st in enabled if st.participate_in_awareness]
@@ -453,7 +453,7 @@ class MultiStationBalancePort:
 
         service, participating, awareness = self._participating()
         stations, _, _, _ = service._effective_stations()
-        enabled = [st for st in stations if st.enabled]
+        enabled = service.enabled_balance_stations(stations)
         snaps, _ = service.snapshot_cache.all()
         display_currency, usd_cny_rate = service._pricing_fx()
 
@@ -571,11 +571,13 @@ def configured_balance_port(config=None, *, context=None, runtime_root=None, con
     if runtime_root is not None and controller is not None:
         from pathlib import Path
         from companion_v2.model_gateway.quota import QuotaStationStore
+        from .quota_service import get_quota_watch_service
 
         store = QuotaStationStore(Path(runtime_root))
         if store.exists():
             stations, awareness, _token = store.read_safe()
-            enabled = [st for st in stations if st.enabled]
+            service = get_quota_watch_service(controller, runtime_root)
+            enabled = service.enabled_balance_stations(stations)
             has_primary = bool(
                 awareness.mode == "primary"
                 and awareness.primary_station_id

@@ -145,6 +145,17 @@ class NativeExtensionAPITests(unittest.IsolatedAsyncioTestCase):
                          "the real Dashboard bridge forwards only message on rejection")
         self.assertIsNone(service._user("999", create=False))
 
+    async def test_host_admin_camera_revocation_survives_refresh_until_confirmed_again(self):
+        service = await self.enable("reality")
+        service._host_identity = lambda user_id: {"is_admin": user_id == "200"}
+        self.assertTrue(service._reality_touch_camera_consented(service._user("200")))
+        for confirmed in (False, True):
+            result = await self.call(PREFIX + "/action", body={"extension_id": "reality",
+                "action": "consent_camera", "payload": {"user_id": "200", "confirmed": confirmed}})
+            self.assertEqual(result["status"], "ok")
+            service.data = service._load_data()
+            self.assertEqual(service._reality_touch_camera_consented(service._user("200")), confirmed)
+
     async def test_camera_only_user_policy_survives_snapshot_refresh_and_disk_reload(self):
         service = await self.enable("reality")
         service.authorized_user_ids.add("200")

@@ -472,7 +472,7 @@ window.CompanionPerceptionOverviewPage = (() => {
       camera_disabled:"摄像头开关已关闭",
       capability_role_disabled:"此角色未启用手机读取", reality_provider_unavailable:"Reality 扩展未就绪",
       reality_tool_unavailable:"手机读取工具暂不可用", no_recent_snapshot:"授权已就绪，尚无最近快照",
-      no_recent_observation:"摄像头授权已就绪，尚无最近单帧结果",
+      no_recent_observation:"尚无最近单帧结果",
       reality_private_required:"仅在当前私聊中读取", screen_repository_unavailable:"屏幕解读服务未就绪",
       screen_consent_missing:"等待此私聊屏幕授权", screen_consent_revoked:"此私聊已撤回屏幕授权",
       capability_not_installed:"Reality 能力尚未登记", capability_not_active:"Reality 能力已停用"})[code]
@@ -714,7 +714,7 @@ window.CompanionPerceptionOverviewPage = (() => {
       <div class="perception-quota-bridge">
         <div class="perception-quota-bridge-copy">
           <strong>推荐：前往「模型与连接 → 额度看板」统一管理多站点余额</strong>
-          <small>支持自动识别 NewAPI / 衍生站 / DeepSeek / OpenRouter / 硅基流动 / 月之暗面 / Sub2API 等多站并行监测、汇率折算汇总，以及按主站/聚合/任一偏低反哺余额感知。</small>
+          <small>支持 NewAPI、DeepSeek、OpenRouter、月之暗面、Sub2API 等站点的余额汇总与低余额提醒。硅基流动国内站仅验证 API Key。</small>
         </div>
         <button type="button" class="qw-btn small soft" data-open-quota-dashboard data-go="manage" data-manage="models" data-manage-subtab="quota">打开多站点额度看板 →</button>
       </div>
@@ -1043,8 +1043,9 @@ window.CompanionPerceptionOverviewPage = (() => {
               ? cameraResult.answer_available
                 ? cameraObservation.summary || cameraObservation.scene_description || cameraObservation.purpose_answer || "最近单帧已识别"
                 : cameraObservation.uncertainty || cameraResult.message || "最近单帧结果不确定"
-              : cameraResult.reason ? reasonLabel(cameraResult.reason)
-                : cameraResult.state === "ready" ? "授权已就绪，暂无识别结果" : "暂无可用的摄像头结果";
+              : cameraResult.reason === "capability_role_disabled" ? "此角色未启用现实触及"
+                : cameraResult.reason ? reasonLabel(cameraResult.reason)
+                  : cameraResult.state === "ready" ? "暂无识别结果" : "暂无可用的摄像头结果";
     const recalls = Array.isArray(recallStatus?.entries) ? recallStatus.entries : [];
     const recallValue = recallState === "loading" ? "正在读取撤回记录"
       : recallState === "error" ? "撤回记录暂不可读"
@@ -1342,10 +1343,10 @@ window.CompanionPerceptionOverviewPage = (() => {
       value:healthTitleValue, detail:healthTitleDetail, state:healthState, tag:healthTag});
     channel("device-camera", "devices", {tab:"config-screen:perception-detail-reality-access", icon:"camera", title:"摄像头",
       value:cameraValue,
-      detail:cameraExplicitlyOff ? "开启现实触及里的摄像头开关后，才会在明确请求时读取单帧。"
+      detail:cameraExplicitlyOff ? "打开摄像头设置，检查总开关和当前用户权限。"
         : cameraResult.state === "available" ? `最近读取 ${ageLabel(cameraResult.captured_at)} · ${cameraResult.purpose || "按本轮明确请求"}`
-          : cameraResult.state === "ready" ? "摄像头已启用并就绪，等待本轮明确请求时读取单帧；不会因刷新而拍摄。"
-            : realityNeedsConsent ? "摄像头单独授权，只在明确请求时读取单帧。" : "只显示已经完成的单帧识别；不会因刷新而拍摄。",
+          : cameraResult.state === "ready" ? "可选择本机设备、设置用户策略或测试单帧。"
+            : "查看设备设置和摄像头授权。",
       state:runtimeState === "error" || runtimeState === "loading" ? "pending"
         : cameraExplicitlyOff ? "off"
           : cameraResult.state === "available" && cameraResult.answer_available === true ? "ready"
@@ -1355,9 +1356,8 @@ window.CompanionPerceptionOverviewPage = (() => {
           : cameraExplicitlyOff ? "已关闭"
             : cameraResult.state === "available" && cameraResult.answer_available === true ? "已识别"
               : cameraResult.state === "available" ? "待确认"
-                : cameraResult.state === "ready" ? "已开启·待命"
-                  : realityNeedsConsent ? "需摄像头授权"
-                    : cameraResult.state === "blocked" ? "需授权" : "未就绪"});
+                : cameraResult.state === "ready" ? (cameraResult.enabled === true ? "全局已开启" : "待命")
+                  : cameraResult.state === "blocked" ? "需授权" : "未就绪"});
     channel("device-recalls", "external", {tab:"config-recall:perception-detail-recalls", icon:"message-square-quote", title:"撤回记录",
       value:recallValue, detail:recallDetail,
       state:recallState === "error" || recallState === "loading" ? "pending"
@@ -1621,37 +1621,26 @@ window.CompanionPerceptionOverviewPage = (() => {
             ["状态与备选语种", [modelAvailabilityLabel(voiceStatus?.catalog_state), altBindings.length ? `另配 ${altBindings.join(" / ")}` : ""].filter(Boolean).join(" · ")],
           ])}));
       }
-      const location = channelById("device-location");
-      if (location) itemPreviewMarkup.set("device-location", previewCard({title:"当前定位", state:location.state, tag:location.tag,
-        body:previewFields([["位置", mobile.location?.available ? mobile.location.label || "附近位置已读取" : mobileValue],
-          ["读取时间", mobile.location?.available ? ageLabel(mobile.location.captured_at) : "暂无已授权快照"],
-          ["使用边界", "只回显对话已经读取的位置，不主动采集；不显示坐标"]])}));
-      const screen = channelById("device-screen");
-      if (screen) itemPreviewMarkup.set("device-screen", previewCard({title:"识屏", state:screen.state, tag:screen.tag,
-        body:previewFields([["最近解读", screenResult.state === "available" ? screenResult.interpretation || "已有屏幕解读" : screenValue],
-          ["屏幕来源", screenResult.state === "available" ? screenResult.surface || "屏幕画面" : "—"],
-          ["采集与解读", screenResult.state === "available" ? `采集 ${ageLabel(screenResult.captured_at)} · 解读 ${ageLabel(screenResult.created_at)}` : "暂无已保存解读"]])}));
-      const phone = channelById("device-phone");
-      if (phone) itemPreviewMarkup.set("device-phone", previewCard({title:"手机状态", state:phone.state, tag:phone.tag,
-        body:previewFields([["当前状态", phoneValue], ["最近上报", phoneAvailable ? ageLabel(device.last_report_at || activity.last_report_at || realityResult.captured_at) : "暂无已授权快照"], ["使用边界", "刷新页面不会触发手机采集"]])}));
+      const deviceReading = (id, label, value, detail = "") => {
+        if (!channelById(id)) return;
+        itemPreviewMarkup.set(id, `<div class="perception-device-reading">
+          <span>${esc(label)}</span><strong>${esc(value)}</strong>${detail ? `<small>${esc(detail)}</small>` : ""}
+        </div>`);
+      };
+      deviceReading("device-location", "最近位置", mobile.location?.available ? mobile.location.label || "附近位置已读取" : mobileValue,
+        mobile.location?.available ? ageLabel(mobile.location.captured_at) : "");
+      deviceReading("device-screen", "最近解读", screenResult.state === "available" ? screenResult.interpretation || "已有屏幕解读" : screenValue,
+        screenResult.state === "available" ? `${screenResult.surface || "屏幕画面"} · 采集 ${ageLabel(screenResult.captured_at)} · 解读 ${ageLabel(screenResult.created_at)}` : "");
+      deviceReading("device-phone", "手机状态", phoneValue,
+        phoneAvailable ? `最近上报 ${ageLabel(device.last_report_at || activity.last_report_at || realityResult.captured_at)}` : "");
       const health = channelById("device-health");
       if (health) itemPreviewMarkup.set("device-health", previewCard({title:"运动健康", state:healthState, tag:healthTag,
         body:(!mobileSnap && huaweiLatest?.summary ? healthSummaryMarkup(huaweiLatest.summary) : previewFields([["当前摘要", healthTitleValue], ["来源与时效", healthTitleDetail]])),
         note:"健康摘要只作为交流背景，不做医疗判断，也不逐项播报指标。"}));
-      const camera = channelById("device-camera");
-      if (camera) itemPreviewMarkup.set("device-camera", previewCard({title:"摄像头", state:camera.state, tag:camera.tag,
-        body:previewFields([["当前状态", cameraValue],
-          ["开关状态", cameraExplicitlyOff ? "已关闭" : "已开启"],
-          ["用途", cameraResult.state === "available" ? cameraResult.purpose || "按本轮明确请求" : "只在明确请求时读取单帧"],
-          ["时间", cameraResult.state === "available" ? ageLabel(cameraResult.captured_at) : "暂无已保存结果"]])}));
-      const mihome = channelById("device-mihome");
-      if (mihome) itemPreviewMarkup.set("device-mihome", previewCard({title:"米家设备", state:mihome.state, tag:mihome.tag,
-        body:configuredDevices.length
-          ? previewListShell({
-              key:"device-mihome", heading:"已映射设备", count:configuredDevices.length, threshold:4,
-              rowsHtml:configuredDevices.map(item => `<li><strong>${esc(item.name || item.aliases?.[0] || "未命名设备")}</strong><span>${esc((item.aliases || []).join("、") || "未设置别名")} · ${item.online === true ? "在线" : item.online === false ? "离线" : "状态未知"}</span></li>`).join(""),
-            })
-          : `<p class="perception-preview-empty">只读设备状态已开启，暂无已映射设备。</p>`}));
+      deviceReading("device-camera", "最近单帧", cameraValue, cameraResult.state === "available"
+        ? [cameraResult.purpose, ageLabel(cameraResult.captured_at)].filter(Boolean).join(" · ") : "");
+      deviceReading("device-mihome", "已映射设备", mihomeSummary,
+        mihomeStatus?.snapshot_at ? `同步于 ${formatLocalTimestamp(mihomeStatus.snapshot_at)}` : "");
       const external = channelById("ext-external");
       if (external) {
         const poolItems = poolItemList;
@@ -1846,7 +1835,11 @@ window.CompanionPerceptionOverviewPage = (() => {
     // 保留工作区处理逻辑
     const page = root.parentElement;
     const mihomePanel = page?.querySelector("#perception-detail-mihome");
-    if (mihomePanel) mihomePanel.hidden = !mihomeEnabled;
+    if (mihomePanel) {
+      if (mihomePanel.dataset?.perceptionSingleHidden !== undefined) {
+        mihomePanel.dataset.perceptionSingleHidden = mihomeEnabled ? "0" : "1";
+      } else mihomePanel.hidden = !mihomeEnabled;
+    }
     const mihomeWorkspace = page?.querySelector("#mihomeStatusWorkspace");
     if (mihomeWorkspace) mihomeWorkspace.innerHTML = mihomeEnabled
       ? `<p class="perception-mihome-note">${mihomeStatus.snapshot_at ? `设备目录最近同步 <time title="${esc(mihomeStatus.snapshot_at)}">${esc(formatLocalTimestamp(mihomeStatus.snapshot_at))}</time>。` : "当前展示米家扩展缓存的设备目录状态。"} 状态未知时不会调用设备接口补采。</p>${configuredDevices.length
@@ -2857,5 +2850,9 @@ window.CompanionPerceptionOverviewPage = (() => {
     balanceTestResult = null; balanceResultScope = ""; balanceResultConfigToken = ""; balanceResultConfigKey = ""; balanceResultIsDraft = false;
     balanceMessage = ""; balanceError = ""; balanceTestError = "";
   }
-  return {mount, unmount, suspend, resume, hasRenderedOverview, isFresh, invalidateCache, select, preview, refresh:refreshRuntime, upcomingDates};
+  function refreshDevice(itemId) {
+    if (itemId === "device-mihome") return refreshMihome();
+    return refreshRuntime();
+  }
+  return {mount, unmount, suspend, resume, hasRenderedOverview, isFresh, invalidateCache, select, preview, refresh:refreshRuntime, refreshDevice, upcomingDates};
 })();

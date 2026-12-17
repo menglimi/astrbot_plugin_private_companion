@@ -26,6 +26,102 @@
 .perception-config-workspace.is-single-item .perception-config-col:not(:has(> .perception-subpanel:not([hidden]), > .perception-config-zone:not([hidden]) > .perception-subpanel:not([hidden]))){display:none}
 .perception-config-workspace.is-single-item .perception-config-grid .perception-subpanel{grid-column:1/-1!important;grid-row:auto!important}
 .perception-config-workspace.is-single-item .perception-config-page{width:100%}
+
+/* 设备单项页的读数由概览刷新，表单独立挂载，编辑时保持焦点。 */
+.perception-device-editor[hidden],
+.perception-config-workspace[data-device-item] #perception-detail-reality-access > summary,
+.perception-config-workspace[data-device-item="device-mihome"] #perception-detail-mihome { display:none }
+.perception-device-editor { min-width:0; container-type:inline-size; margin-bottom:var(--sp-4) }
+.perception-device-reading,.device-access-line,.device-policy-toolbar,.device-user-heading,
+.device-policy-toolbar > div,.device-access-actions,.device-camera-picker,.device-camera-activity {
+  display:flex; align-items:center; flex-wrap:wrap; gap:var(--sp-2) var(--sp-3); min-width:0;
+}
+.perception-device-reading {
+  background:var(--t-accent-quiet); color:var(--t-accent-ink); padding:var(--sp-3) var(--sp-4);
+  border-radius:var(--r-md); font-size:var(--fs-tiny); line-height:1.6; overflow-wrap:anywhere;
+}
+.perception-device-reading strong { color:var(--t-text-strong); font-weight:550; flex:1 1 16rem }
+.perception-device-reading small,.device-access-line small,.device-access-line p,.device-policy-note,
+.device-camera-picker small,.device-camera-activity span {
+  font-size:var(--fs-micro); line-height:1.65; color:var(--t-text-soft); overflow-wrap:anywhere;
+}
+.device-access-line > svg,.device-policy-block h4 svg { color:var(--t-accent-ink); width:18px; height:18px; flex:none }
+.device-access-line > div:first-of-type { flex:1 1 16rem; min-width:0 }
+.device-access-line small { display:block }
+.device-access-line p { margin:0 }
+.device-access-line p:empty,.device-policy-panel .native-extension-savebar p:empty { display:none }
+.device-policy-toolbar { margin-bottom:var(--sp-3) }
+.device-policy-toolbar > div,.device-camera-activity span { margin-left:auto }
+.device-policy-note { margin:0 0 var(--sp-3) }
+.device-policy-layout { display:grid; gap:var(--sp-4); align-items:start; grid-template-columns:minmax(0,1fr) }
+.device-policy-layout > * {
+  min-width:0; background:var(--t-surface); border:1px solid var(--t-line); border-radius:var(--r-md);
+  padding:var(--sp-4); box-shadow:var(--t-shadow);
+}
+.device-policy-block { min-width:0; margin:0; padding:0; border:0 }
+.device-policy-block + .device-policy-block { border-top:1px solid var(--t-line); margin-top:var(--sp-4); padding-top:var(--sp-4) }
+.device-policy-block h4,.device-user-heading {
+  margin:0 0 var(--sp-3); display:flex; align-items:center; gap:var(--sp-2);
+  font-size:var(--fs-body); font-weight:650; color:var(--t-text-strong); overflow-wrap:anywhere;
+}
+.device-user-heading { justify-content:space-between }
+.device-user-heading span { background:var(--t-accent-quiet); color:var(--t-accent-ink); padding:var(--sp-1) var(--sp-2); border-radius:var(--r-sm); font-size:var(--fs-micro) }
+.device-policy-fields,.device-policy-panel .native-management-policy {
+  display:grid; gap:var(--sp-3); align-items:start; grid-template-columns:repeat(auto-fit,minmax(min(100%,13rem),1fr));
+}
+.device-policy-fields .native-extension-field { padding:0; border:0; font-size:var(--fs-tiny); gap:var(--sp-1) }
+.device-policy-fields .native-extension-field.is-switch,.device-camera-picker,
+.device-policy-fields .native-extension-field:has(textarea),
+.device-policy-panel .native-management-policy > :not(.native-management-field) { grid-column:1/-1 }
+.device-policy-fields > .button { justify-self:start }
+.device-policy-fields .native-extension-field.is-switch { background:var(--t-surface-soft); border-radius:var(--r-sm); padding:var(--sp-3) }
+.device-policy-fields .native-extension-field input:not([type="checkbox"]) { padding:var(--sp-2) var(--sp-3); max-width:none }
+.device-policy-fields .native-extension-field input:not([type="checkbox"]),.device-policy-panel .native-management-field select { min-height:38px }
+.device-policy-fields .native-extension-field select { padding:var(--sp-2) var(--sp-3); min-height:38px }
+.device-policy-fields .native-extension-field[data-field="camera.index"] { grid-column:1/-1; display:flex; flex-wrap:wrap; align-items:center; gap:var(--sp-3) }
+.device-policy-fields .native-extension-field[data-field="camera.index"] input { width:6rem }
+.device-policy-panel.is-camera .device-policy-fields { grid-template-columns:repeat(auto-fit,minmax(min(100%,10rem),1fr)) }
+.device-policy-panel.is-camera .native-management-bottom:has(p:empty) { display:none }
+.device-policy-panel.is-camera .native-management-actions:last-child { margin-bottom:0 }
+.device-policy-panel.is-camera .device-user-heading span { margin-left:auto }
+.device-camera-activity { grid-column:1/-1 }
+.device-policy-panel.is-camera .native-management-actions [data-native-action="update_camera_policy"] { background:var(--t-accent-quiet); color:var(--t-accent-ink); border-color:var(--t-accent) }
+.device-camera-picker [aria-pressed="true"] { background:var(--t-accent-quiet); border-color:var(--t-accent); color:var(--t-accent-ink) }
+.device-camera-picker small { flex-basis:100%; color:var(--t-risk-ink) }
+.device-policy-panel .native-extension-savebar { position:static; margin:var(--sp-4) 0 0; padding:var(--sp-3) 0 0; flex-wrap:wrap }
+.device-policy-panel .native-extension-savebar > div { margin-left:auto; flex-wrap:wrap; max-width:100% }
+.device-policy-panel .native-management { margin:0; padding:0; border:0 }
+.device-policy-panel .native-management-field,.device-policy-panel .native-management-consent { min-width:0; margin:0 }
+.device-policy-panel .native-management-policy { margin-inline:0; padding-inline:0 }
+.device-policy-panel .native-management-policy .button { justify-self:start }
+.device-policy-panel .native-management-camera-preview { width:100%; max-height:20rem; object-fit:contain }
+.device-camera-activity { margin:0; color:var(--t-accent-ink); font-size:var(--fs-tiny); font-variant-numeric:tabular-nums }
+.device-policy-panel .native-management-bottom { flex-wrap:wrap }
+.device-policy-panel .native-management-bottom p { margin:0; overflow-wrap:anywhere }
+.device-policy-panel .button,.device-access-line .button { min-height:36px; max-width:100%; white-space:normal; overflow-wrap:anywhere }
+@container (min-width: 54rem) {
+  .device-policy-panel.is-camera .device-policy-layout { grid-template-columns:minmax(0,1.15fr) minmax(0,1fr) }
+  .device-policy-panel:not(.is-camera) form { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); column-gap:var(--sp-5) }
+  .device-policy-panel:not(.is-camera) .device-policy-block + .device-policy-block {
+    border-top:0; border-left:1px solid var(--t-line); margin:0; padding:0 0 0 var(--sp-5);
+  }
+  .device-policy-panel .native-extension-savebar { grid-column:1/-1 }
+}
+@container (max-width: 34rem) {
+  .device-policy-toolbar > div { flex-basis:100% }
+  .device-policy-panel.is-camera .device-policy-fields { grid-template-columns:minmax(0,1fr) }
+  .device-policy-panel.is-camera .native-extension-field:not(.is-switch) {
+    display:grid; grid-template-columns:minmax(0,1fr) minmax(6rem,44%); gap:var(--sp-2); align-items:center;
+  }
+  .device-policy-panel.is-camera .native-extension-field[data-field="camera.index"] input { width:100% }
+  .device-policy-layout > * { padding:var(--sp-3) }
+  .device-policy-panel .button { min-height:44px }
+  .device-policy-panel .native-extension-savebar > div { width:100%; flex-direction:row }
+  .device-policy-panel .native-extension-savebar > div .button { flex:1 1 7rem }
+}
+@media (max-width: 720px) {
+  .device-access-actions .button { min-height:44px }
+}
 .perception-config-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));align-items:start;gap:var(--sp-3);min-width:0}
 .perception-config-col{display:flex;flex-direction:column;gap:var(--sp-3);min-width:0}
 .perception-config-zone{display:contents}

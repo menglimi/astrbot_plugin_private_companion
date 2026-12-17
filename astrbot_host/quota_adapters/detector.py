@@ -28,7 +28,8 @@ DETECT_TOTAL_BUDGET_SECONDS = 4.0
 _OFFICIAL_HOST_RULES: tuple[tuple[tuple[str, ...], str, str, str, str], ...] = (
     (("api.deepseek.com",), "deepseek", "DeepSeek 官方", "CNY", "直接复用 AstrBot DeepSeek 供应商 API Key，无需额外填写凭据。"),
     (("openrouter.ai", "api.openrouter.ai"), "openrouter", "OpenRouter", "USD", "直接复用 AstrBot OpenRouter 供应商 API Key，无需额外填写凭据。"),
-    (("api.siliconflow.cn", "api.siliconflow.com"), "siliconflow", "硅基流动 SiliconFlow", "CNY", "直接复用 AstrBot 硅基流动供应商 API Key，无需额外填写凭据。"),
+    (("api.siliconflow.cn",), "siliconflow", "硅基流动 SiliconFlow", "CNY", "国内站通过模型列表验证 API Key。请在 2027 年 1 月 1 日前换用新版密钥，余额请在硅基流动控制台查看。"),
+    (("api.siliconflow.com",), "siliconflow", "硅基流动 SiliconFlow", "CNY", "直接复用 AstrBot 硅基流动供应商 API Key，无需额外填写凭据。"),
     (("api.moonshot.cn", "api.moonshot.ai"), "moonshot", "Moonshot / Kimi", "CNY", "直接复用 AstrBot Moonshot 供应商 API Key，无需额外填写凭据。"),
 )
 
@@ -114,7 +115,7 @@ async def detect_station(
         )
 
     parsed = urlsplit(root)
-    hostname = (parsed.hostname or "").lower()
+    hostname = (parsed.hostname or "").lower().rstrip(".")
 
     # 1. Instant hostname classification for known official providers (0 outbound calls).
     for hosts, adapter_id, label, currency, hint in _OFFICIAL_HOST_RULES:

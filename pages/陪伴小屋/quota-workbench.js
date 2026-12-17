@@ -473,10 +473,14 @@ window.CompanionQuotaWorkbench = (() => {
 
   /* ---------- Pure Markup Renderers (shared by live DOM patchers & string fallback) ---------- */
 
+  function balanceStations(data) {
+    return (data?.stations || []).filter(station => !station.key_check_only);
+  }
+
   function resolveEffectivePrimary(data) {
     const aw = data?.awareness || { mode: "primary", primary_station_id: "" };
     if (aw.mode !== "primary") return { station: null, explicit: false };
-    const enabled = (data?.stations || []).filter(s => s.enabled);
+    const enabled = balanceStations(data).filter(s => s.enabled);
     if (aw.primary_station_id) {
       const explicitMatch = enabled.find(s => s.id === aw.primary_station_id);
       if (explicitMatch) return { station: explicitMatch, explicit: true };
@@ -614,6 +618,18 @@ window.CompanionQuotaWorkbench = (() => {
     if (snap?.is_key_scoped || CAPPED_ONLY_ADAPTER_IDS.has(station?.adapter_id)) return "capped";
     if (snap && snap.total != null && Number(snap.total) > 0) return "capped";
     return "wallet";
+  }
+
+  function isKeyCheckDraft(q, draft) {
+    if (draft.adapter_id !== "siliconflow") return false;
+    const url = draft.source_mode === "astrbot_provider"
+      ? q.data?.astrbot_providers?.find(p => p.id === draft.astrbot_provider_id)?.api_origin
+      : draft.base_url;
+    try {
+      return new URL(url).hostname.replace(/\.$/, "") === "api.siliconflow.cn";
+    } catch {
+      return false;
+    }
   }
 
   function isWalletDraft(q, draft) {
@@ -1322,7 +1338,9 @@ window.CompanionQuotaWorkbench = (() => {
     };
     const aw = data.awareness || { mode: "primary", primary_station_id: "", target_currency: "" };
     const stations = data.stations || [];
-    const participatingCount = stations.filter(s => s.enabled && s.participate_in_awareness).length;
+    const participatingCount = balanceStations(data).filter(s => s.enabled && s.participate_in_awareness).length;
+    const noBalance = stations.some(s => s.enabled && s.key_check_only)
+      && !summary.cny_station_count && !summary.usd_station_count && !summary.non_fiat_station_count;
     const usageValues = Object.values(data.provider_usage || {});
     const totalCalls = usageValues.reduce((acc, row) => acc + (Number(row?.calls) || 0), 0);
     const totalTokens = usageValues.reduce((acc, row) => acc + (Number(row?.total_tokens) || 0), 0);
@@ -1353,12 +1371,12 @@ window.CompanionQuotaWorkbench = (() => {
       fiatParts.push(`另含 ${summary.non_fiat_station_count} 站非现金积分${inclNote}`);
     }
     const rateNote = `汇率 1 USD ≈ ¥${fxRate.toFixed(2)}`;
-    const totalMoney = formatMoney(heroFiatRem, heroCur, heroSym);
+    const totalMoney = noBalance ? { unit: "", num: "—" } : formatMoney(heroFiatRem, heroCur, heroSym);
     const altHeroCur = heroCur === "CNY" ? "USD" : "CNY";
     const altHeroSym = altHeroCur === "USD" ? "$" : "¥";
     const altHeroVal = convertHero(summary.fiat_remaining);
     const altHeroConverted = (currencyHelper()?.convertFiat || convertFiatFallback)(altHeroVal, heroCur, altHeroCur, fxRate);
-    const heroSubline = altHeroConverted != null && Number.isFinite(altHeroConverted)
+    const heroSubline = !noBalance && altHeroConverted != null && Number.isFinite(altHeroConverted)
       ? `≈ ${altHeroSym}${altHeroConverted.toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
       : "";
 
@@ -1439,7 +1457,7 @@ window.CompanionQuotaWorkbench = (() => {
   function renderAwarenessPanel(ctx) {
     const q = ctx.q;
     const draft = q.awarenessDraft || { mode: "primary", primary_station_id: "", target_currency: "", participating_station_ids: [] };
-    const stations = q.data?.stations || [];
+    const stations = balanceStations(q.data);
     const selectedSet = new Set(draft.participating_station_ids || []);
     return `
       <section class="qw-awareness-panel" aria-label="陪伴余额感知联动策略">
@@ -1510,6 +1528,7 @@ window.CompanionQuotaWorkbench = (() => {
 
   function renderRepairButton(station, snap) {
     if (!snap || snap.ok || !station.enabled) return "";
+    if (station.adapter_id === "siliconflow" && station.source_mode === "astrbot_provider") return "";
     if (snap.error_code === "requires_user_id") {
       return `<button type="button" class="qw-btn small primary" data-qw-repair="uid" data-qw-station="${esc(station.id)}">一键补充用户 ID</button>`;
     }
@@ -1564,7 +1583,7 @@ window.CompanionQuotaWorkbench = (() => {
     const effPrimary = resolveEffectivePrimary(data);
     const isEffectivePrimary = effPrimary.station?.id === station.id;
     const isExplicitPrimary = isEffectivePrimary && effPrimary.explicit;
-    const showSetPrimary = station.enabled && !isLegacyProjected && !(aw.mode === "primary" && isExplicitPrimary);
+    const showSetPrimary = station.enabled && !station.key_check_only && !isLegacyProjected && !(aw.mode === "primary" && isExplicitPrimary);
 
     const avatar = avatarMarkupFor(station, snap);
     const avatarCls = `qw-avatar${avatar.hasLogo ? " has-logo" : ""}${avatar.isBrand ? " is-brand" : ""}`;
@@ -1663,7 +1682,7 @@ window.CompanionQuotaWorkbench = (() => {
         balanceHtml = `
           <div class="qw-balance-block">
             <div class="qw-balance-row">
-              <span class="qw-balance-value">不限额</span>
+              <span class="qw-balance-value">${station.key_check_only ? "密钥可用" : "不限额"}</span>
               ${usedStr ? `<span class="qw-balance-conv qw-num">已用 ${esc(usedStr)}</span>` : ""}
             </div>
             ${snap.extra ? `<div class="qw-extra-line">${esc(snap.extra)}</div>` : ""}
@@ -1874,7 +1893,7 @@ window.CompanionQuotaWorkbench = (() => {
             ${isLegacyProjected ? `<span class="qw-pill warn">旧版投影</span>` : ""}
             ${snap?.group_name ? `<span class="qw-pill accent">${esc(snap.group_name)}</span>` : ""}
             ${snap?.is_key_scoped ? `<span class="qw-pill warn">单 Key 限额</span>` : ""}
-            ${station.participate_in_awareness ? `<span class="qw-pill ok">余额感知</span>` : ""}
+            ${!station.key_check_only && station.participate_in_awareness ? `<span class="qw-pill ok">余额感知</span>` : ""}
           </div>
         </div>
         <span class="qw-status-pill ${hMeta.cls}">${esc(hMeta.label)}</span>
@@ -1890,7 +1909,7 @@ window.CompanionQuotaWorkbench = (() => {
         <span class="qw-foot-meta qw-num">${snap?.checked_at ? `${esc(formatShortTime(snap.checked_at))}${snap.latency_ms ? ` · ${snap.latency_ms} ms` : ""}` : "未检查"}</span>
         <div class="qw-foot-actions">
           ${showSetPrimary ? `<button type="button" class="qw-btn small soft" data-qw-set-primary="${esc(station.id)}" ${q.awarenessSaving ? "disabled" : ""}>设为主站</button>` : ""}
-          <button type="button" class="qw-btn small" data-qw-refresh-one="${esc(station.id)}" ${isRefreshing || !station.enabled ? "disabled" : ""}>${isRefreshing ? "刷新中…" : "刷新"}</button>
+          <button type="button" class="qw-btn small" data-qw-refresh-one="${esc(station.id)}" ${isRefreshing || !station.enabled ? "disabled" : ""}>${isRefreshing ? "刷新中…" : station.key_check_only ? "重新验证" : "刷新"}</button>
           <button type="button" class="qw-btn small" data-qw-edit="${esc(station.id)}">${isLegacyProjected ? "编辑并迁移" : "编辑"}</button>
           ${isLegacyProjected
             ? ""
@@ -1943,7 +1962,7 @@ window.CompanionQuotaWorkbench = (() => {
                 </button>
               `).join("")}
             </div>
-          ` : `<div class="qw-notice"><span>当前未发现可用的 AstrBot 聊天供应商，请切到「手动填写站点地址」。</span></div>`}
+          ` : `<div class="qw-notice"><span>当前未发现可用的 AstrBot 供应商，请切到「手动填写站点地址」。</span></div>`}
         </div>
       `;
     }
@@ -2064,13 +2083,13 @@ window.CompanionQuotaWorkbench = (() => {
   function renderTestResultMarkup(w, { fresh = false } = {}) {
     if (!w) return "";
     if (w.testing) {
-      return `<div class="qw-notice" role="status" aria-live="polite"><span>正在测试站点连通性与读取余额…</span></div>`;
+      return `<div class="qw-notice" role="status" aria-live="polite"><span>正在测试站点连通性…</span></div>`;
     }
     const snap = w.testResult;
     if (!snap) return "";
     const freshCls = fresh ? " is-fresh" : "";
     if (snap.ok) {
-      let previewAmount = "不限额";
+      let previewAmount = w.draft.adapter_id === "siliconflow" ? "密钥可用" : "不限额";
       if (snap.remaining != null) {
         const m = formatMoney(snap.remaining, snap.display_type, snap.symbol);
         previewAmount = m.unit === "¥" || m.unit === "$" ? m.unit + m.num : `${m.num} ${m.unit}`.trim();
@@ -2523,7 +2542,8 @@ window.CompanionQuotaWorkbench = (() => {
       ? advancedFields.filter(f => PROTOCOL_OVERRIDE_FIELD_NAMES.has(f.name))
       : [];
     const supportsLogin = Boolean(adapter?.capabilities?.supports_one_time_login);
-    const walletMode = isWalletDraft(q, d);
+    const checkOnly = isKeyCheckDraft(q, d);
+    const walletMode = checkOnly || isWalletDraft(q, d);
     const autoMeta = isNewApi ? resolveStationAutoMeta(ctx, d) : null;
 
     return `
@@ -2573,7 +2593,7 @@ window.CompanionQuotaWorkbench = (() => {
         const draftSym = eff?.symbol || snap?.symbol || (draftUnit === "CNY" ? "¥" : draftUnit === "USD" ? "$" : "");
         const unitLabel = draftSym && draftSym !== draftUnit ? `${draftSym} ${draftUnit}` : (draftUnit || "站内单位");
         const presets = thresholdPresetsFor(draftUnit, draftSym, eff?.fiat_per_native || null);
-        if (!walletMode) return "";
+        if (checkOnly || !walletMode) return "";
         const defHint = draftUnit === "USD" ? "留空默认 $2 / $0.5" : draftUnit === "CNY" ? "留空默认 ¥10 / ¥3" : "留空按折合法币默认预警";
         return `
           <section class="qw-threshold-card" data-qw-wallet-thresholds aria-label="余额预警线设置">
@@ -2601,7 +2621,7 @@ window.CompanionQuotaWorkbench = (() => {
       ${renderNewApiConversionCard(ctx, d)}
 
       <details class="qw-details" data-qw-advanced-details ${w.advancedOpen ? "open" : ""}>
-        <summary data-qw-toggle-advanced>高级与连接设置（刷新间隔 / 代理 / 余额感知${protocolOverrideFields.length ? " / 底层覆写" : ""}）</summary>
+        <summary data-qw-toggle-advanced>高级与连接设置（刷新间隔 / 代理${checkOnly ? "" : " / 余额感知"}${protocolOverrideFields.length ? " / 底层覆写" : ""}）</summary>
         <div class="qw-details-body">
           <div data-qw-advanced-fields>${regularAdvancedFields.map(f => renderDynamicField(f, d, w)).join("")}</div>
           ${walletMode ? `
@@ -2652,12 +2672,12 @@ window.CompanionQuotaWorkbench = (() => {
           </label>
           <label class="qw-check-row">
             <input type="checkbox" data-qw-check="enabled" ${d.enabled ? "checked" : ""}>
-            <span>启用该站点额度监测</span>
+            <span>${checkOnly ? "定期验证 API Key" : "启用该站点额度监测"}</span>
           </label>
-          <label class="qw-check-row">
+          ${checkOnly ? "" : `<label class="qw-check-row">
             <input type="checkbox" data-qw-check="participate_in_awareness" ${d.participate_in_awareness ? "checked" : ""}>
             <span>参与陪伴人格「余额感知」（低余额主动温柔提醒 / 私聊查询）</span>
-          </label>
+          </label>`}
           ${protocolOverrideFields.length ? `
             <details class="qw-details qw-details-nested" data-qw-protocol-override-details ${w.protocolOverrideOpen ? "open" : ""}>
               <summary class="qw-details-summary-row" data-qw-toggle-protocol-override>
@@ -2833,7 +2853,7 @@ window.CompanionQuotaWorkbench = (() => {
       if (!btn) continue;
       const busy = q.refreshingId === st.id || (q.refreshingAll && st.enabled);
       btn.disabled = Boolean(busy || !st.enabled);
-      btn.textContent = busy ? "刷新中…" : "刷新";
+      btn.textContent = busy ? "刷新中…" : st.key_check_only ? "重新验证" : "刷新";
     }
   }
 
@@ -3491,10 +3511,11 @@ window.CompanionQuotaWorkbench = (() => {
 
   function syncAwarenessDraft(q) {
     const aw = q.data?.awareness || { mode: "primary", primary_station_id: "", target_currency: "" };
-    const participating = (q.data?.stations || []).filter(s => s.participate_in_awareness).map(s => s.id);
+    const stations = balanceStations(q.data);
+    const participating = stations.filter(s => s.participate_in_awareness).map(s => s.id);
     q.awarenessDraft = {
       mode: aw.mode || "primary",
-      primary_station_id: aw.primary_station_id || "",
+      primary_station_id: stations.some(s => s.id === aw.primary_station_id) ? aw.primary_station_id : "",
       target_currency: aw.target_currency || "",
       participating_station_ids: participating,
     };
@@ -3590,7 +3611,7 @@ window.CompanionQuotaWorkbench = (() => {
     q.awarenessSaving = true;
     const aw = q.data.awareness || {};
     const participating = [...new Set([
-      ...(q.data.stations || []).filter(item => item.participate_in_awareness).map(item => item.id),
+      ...balanceStations(q.data).filter(item => item.participate_in_awareness).map(item => item.id),
       stationId,
     ])];
     try {
@@ -3846,7 +3867,7 @@ window.CompanionQuotaWorkbench = (() => {
         })
       : emptyDraft({
           source_mode: sourceMode,
-          participate_in_awareness: !(q.data?.stations || []).length,
+          participate_in_awareness: !balanceStations(q.data).length,
         });
 
     q.wizard = {
@@ -3939,7 +3960,8 @@ window.CompanionQuotaWorkbench = (() => {
     }
   }
 
-  function buildStationPayload(d) {
+  function buildStationPayload(q, d) {
+    const boundSiliconFlow = d.adapter_id === "siliconflow" && d.source_mode === "astrbot_provider";
     const toOptNum = v => {
       const s = String(v ?? "").trim();
       if (!s) return null;
@@ -3955,7 +3977,7 @@ window.CompanionQuotaWorkbench = (() => {
       astrbot_provider_id: d.source_mode === "astrbot_provider" ? d.astrbot_provider_id : "",
       base_url: d.source_mode === "manual" ? d.base_url.trim() : "",
       allow_http: d.allow_http === true,
-      auth_token: d.auth_token.trim(),
+      auth_token: boundSiliconFlow ? "" : d.auth_token.trim(),
       clear_auth_token: d.clear_auth_token === true,
       user_id: d.user_id.trim(),
       user_id_header: d.user_id_header || "New-Api-User",
@@ -3971,7 +3993,7 @@ window.CompanionQuotaWorkbench = (() => {
       low_threshold: toOptNum(d.low_threshold),
       low_percent: Number(d.low_percent ?? 10),
       critical_threshold: toOptNum(d.critical_threshold),
-      participate_in_awareness: d.participate_in_awareness === true,
+      participate_in_awareness: !isKeyCheckDraft(q, d) && d.participate_in_awareness === true,
     };
   }
 
@@ -3995,7 +4017,7 @@ window.CompanionQuotaWorkbench = (() => {
     }
     try {
       const res = await ctx.api("POST", `${ctx.path}/quota/test`, {
-        station: buildStationPayload(w.draft),
+        station: buildStationPayload(ctx.q, w.draft),
       }, 15000);
       if (!ctx.isCurrent(ticket) || ctx.q.wizard?.openId !== openId) return;
       const snap = res?.snapshot || null;
@@ -4122,7 +4144,7 @@ window.CompanionQuotaWorkbench = (() => {
     try {
       const data = await ctx.api("POST", `${ctx.path}/quota/stations`, {
         edit_token: q.data.edit_token,
-        station: buildStationPayload(w.draft),
+        station: buildStationPayload(q, w.draft),
         probe_after_save: true,
       }, 25000);
       if (!ctx.isCurrent(ticket) || ctx.q.wizard?.openId !== openId) return;

@@ -40,7 +40,7 @@ from .binding import (
 from .calendar_command import receive_calendar_command
 from .binding_store import PendingBinding, binding_path, clear_binding, read_binding, write_binding
 from .management_identity import dashboard_operator
-from .settings import HostControlError, HostSettings
+from .settings import HostControlError, HostSettings, read_stored_poke
 from .voice import NativeVoiceReply
 from .weather_settings import configured_weather_ports
 from .files.parsing import parser_availability
@@ -128,12 +128,12 @@ class AstrBotStagingController:
         self.poke_policy = PokePolicy()
         try:
             self.settings = HostSettings.parse(config)
-            self.poke_policy = PokePolicy.parse(config.get("poke"))
+            self.poke_policy, _ = read_stored_poke(config.get("poke"))
             self.settings_error: HostControlError | None = None
         except (HostControlError, ValueError) as error:
             self.settings = None
             self.settings_error = (error if isinstance(error, HostControlError) else
-                                   HostControlError("host_poke_settings_invalid", str(error)))
+                                   HostControlError("staging_settings_invalid", str(error)))
 
     def _parsed_settings(self) -> HostSettings:
         if self._terminated:
@@ -147,7 +147,7 @@ class AstrBotStagingController:
         """Apply the in-memory AstrBot config after an administrator saves it."""
         try:
             self.settings = HostSettings.parse(self.config)
-            self.poke_policy = PokePolicy.parse(self.config.get("poke"))
+            self.poke_policy, _ = read_stored_poke(self.config.get("poke"))
             self.settings_error = None
             if rebind_models and self.session is not None and callable(getattr(self.session, "rebind_global_model_defaults", None)):
                 try:
@@ -160,7 +160,7 @@ class AstrBotStagingController:
         except (HostControlError, ValueError) as error:
             self.settings = None
             self.settings_error = (error if isinstance(error, HostControlError) else
-                                   HostControlError("host_poke_settings_invalid", str(error)))
+                                   HostControlError("staging_settings_invalid", str(error)))
 
     def _settings(self) -> HostSettings:
         settings = self._parsed_settings()

@@ -47,7 +47,7 @@ from .quota_adapters import (
 )
 from .quota_adapters.base import same_origin, validate_proxy_url
 from .quota_adapters.newapi import _known_alias_roots
-from .quota_adapters.official import _official_logo_hints
+from .quota_adapters.official import _official_logo_hints, is_siliconflow_cn
 from .service_balance_provider import _catalog as _balance_provider_catalog
 
 logger = logging.getLogger(__name__)
@@ -243,7 +243,9 @@ class QuotaWatchService:
         """Return ``(public_provider_choices, server_only_connections_by_id)``."""
         base = self._base_controller()
         context = getattr(base, "context", None)
-        providers_by_id, suppliers_by_id, connections = collect_provider_inventory(base, session)
+        providers_by_id, suppliers_by_id, connections = collect_provider_inventory(
+            base, session, include_siliconflow_semantic=True,
+        )
 
         # Group by deduplicated cluster_id (provider_source_id or standalone provider id).
         grouped_public: dict[str, dict[str, Any]] = {}
@@ -363,6 +365,29 @@ class QuotaWatchService:
         public_list = sorted(grouped_public.values(), key=lambda x: (not x["enabled"], x["label"].lower(), x["id"]))
         return public_list, grouped_conn
 
+    def _key_check_only_ids(
+        self,
+        stations: list[QuotaStationSpec],
+        connections: dict[str, dict[str, Any]] | None = None,
+    ) -> set[str]:
+        """Identify CN key checks even for stations saved before the API migration."""
+        result = set()
+        for station in stations:
+            if station.adapter_id != "siliconflow":
+                continue
+            url = station.base_url
+            if station.source_mode == "astrbot_provider":
+                if connections is None:
+                    _, connections = self._discover_astrbot_suppliers()
+                url = connections.get(station.astrbot_provider_id, {}).get("api_base", "")
+            if is_siliconflow_cn(url):
+                result.add(station.id)
+        return result
+
+    def enabled_balance_stations(self, stations: list[QuotaStationSpec]) -> list[QuotaStationSpec]:
+        check_only = self._key_check_only_ids(stations)
+        return [st for st in stations if st.enabled and st.id not in check_only]
+
     def legacy_seed_stations(self) -> tuple[QuotaStationSpec, ...]:
         """Return projected legacy station as an atomic seed when stations.json has not yet been written."""
         if self.store.exists():
@@ -376,6 +401,12 @@ class QuotaWatchService:
         edit_token: object,
         payload: object,
     ) -> tuple[QuotaStationSpec, list[QuotaStationSpec], QuotaAwarenessPolicy, str]:
+        if (
+            isinstance(payload, dict)
+            and payload.get("adapter_id") == "siliconflow"
+            and payload.get("source_mode") == "astrbot_provider"
+        ):
+            payload = {**payload, "auth_token": "", "clear_auth_token": True}
         return self.store.upsert_station(
             edit_token,
             payload,
@@ -1024,6 +1055,10 @@ class QuotaWatchService:
         """Assemble the complete secret-free dashboard response."""
         stations, awareness, edit_token, legacy_projected = self._effective_stations()
         snaps, updated_at = self.snapshot_cache.all()
+        astrbot_providers, connections = self._discover_astrbot_suppliers(session=session)
+        check_only = self._key_check_only_ids(stations, connections)
+        # Ignore balances cached before the domestic endpoint was retired.
+        snaps = {sid: snap for sid, snap in snaps.items() if sid not in check_only or snap.remaining is None}
         display_currency, usd_cny_rate = self._pricing_fx()
         summary = summarize_quota_portfolio(
             stations,
@@ -1031,7 +1066,6 @@ class QuotaWatchService:
             display_currency=display_currency,
             usd_cny_rate=usd_cny_rate,
         )
-        astrbot_providers, _connections = self._discover_astrbot_suppliers(session=session)
         provider_usage = self._collect_provider_usage(runtime, session) if runtime is not None else {}
 
         snaps_out: dict[str, dict[str, Any]] = {}
@@ -1045,7 +1079,7 @@ class QuotaWatchService:
             snaps_out[sid] = snap_dict
 
         return {
-            "stations": [st.to_public_dict() for st in stations],
+            "stations": [{**st.to_public_dict(), "key_check_only": st.id in check_only} for st in stations],
             "snapshots": snaps_out,
             "summary": summary,
             "awareness": awareness.to_dict(),

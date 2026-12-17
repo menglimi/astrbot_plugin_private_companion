@@ -105,6 +105,33 @@ test("核心管理员的授权面板用角色启用/停用按钮替代恒真的�
   assert.match(node.innerHTML, /未启用/);
 });
 
+test("单项页标明现实触及的角色级权限和手机的共享私聊范围", async () => {
+  const {page, node} = harness(async (_, suffix) => panelStatus(suffix, {auto_consent:suffix === "/camera"}));
+  await settle();
+  page.focus("camera");
+  assert.match(node.innerHTML, /全部现实触及工具/);
+  assert.match(node.innerHTML, /启用此角色的现实触及/);
+  page.focus("mobile");
+  assert.match(node.innerHTML, /位置与手机状态/);
+  assert.doesNotMatch(node.innerHTML, /启用此角色/);
+});
+
+test("从摄像头页切换角色权限使用整包路由，随后重读摄像头权限", async () => {
+  let enabled = false;
+  const {page, node, calls} = harness(async (method, suffix, body) => {
+    if (method === "POST") enabled = body.enabled;
+    const status = panelStatus(suffix, {auto_consent:true, role_enabled:enabled, role_revision:Number(enabled)});
+    return method === "GET" ? status : {status};
+  });
+  await settle();
+  page.focus("camera");
+  node.fire("camera-role-enable");
+  await settle();
+  assert.equal(calls.find(call => call.method === "POST").route, "/reality-access/role-selection");
+  assert.equal(calls.filter(call => call.route === "/reality-access/camera").length, 2);
+  assert.match(node.innerHTML, /停用此角色的现实触及/);
+});
+
 test("核心管理员未装配时按钮显示未装配，角色冲突给出可读文案", async () => {
   let installed = false;
   const {node, calls} = harness(async (method, suffix, body) => {

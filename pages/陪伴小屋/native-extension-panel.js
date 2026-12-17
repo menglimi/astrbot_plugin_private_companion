@@ -181,7 +181,7 @@ window.CompanionNativeExtensionPanel = (() => {
   const sessions = new Map(), operations = new Map();
   const EXTENSIONS_CACHE_TTL_MS = 2000;
   let extensionsInflight = null, extensionsCache = null, extensionsCacheAt = 0;
-  function invalidateExtensionsCache() { extensionsCache = null; extensionsCacheAt = 0; }
+  function invalidateExtensionsCache() { extensionsCache = null; extensionsCacheAt = 0; extensionsInflight = null; }
   function fetchExtensions({force = false} = {}) {
     const now = Date.now();
     if (!force && extensionsCache && (now - extensionsCacheAt) < EXTENSIONS_CACHE_TTL_MS) {
@@ -189,6 +189,7 @@ window.CompanionNativeExtensionPanel = (() => {
     }
     if (!force && extensionsInflight) return extensionsInflight;
     const promise = window.CompanionProduct.request("GET", "extensions").then(result => {
+      if (promise !== extensionsInflight) return result;
       extensionsCache = result;
       extensionsCacheAt = Date.now();
       return result;
@@ -285,9 +286,46 @@ window.CompanionNativeExtensionPanel = (() => {
     return record && typeof record.settings === "object" && record.settings !== null
       && typeof record.schema === "object" && record.schema !== null && typeof record.revision === "string";
   }
+  // 单项页只投影实际生效的字段。输入、条件、密钥和差量提交仍由同一个 Panel 处理。
+  const deviceSections = {
+    camera: [
+      ["camera", "本机摄像头", "camera", ["enabled", "index", "min_interval_seconds", "capture_timeout_seconds", "analysis_timeout_seconds"]],
+      ["eye", "主动观察", "camera", ["proactive_curiosity_enabled", "proactive_min_tier", "proactive_max_daily", "proactive_cooldown_minutes"]],
+    ],
+    location: [
+      ["map-pin", "位置与精度", "mobile", ["location_ttl_seconds", "allow_prompt_coordinates"]],
+      ["map", "地点解析", "mobile", ["amap_reverse_geocode_enabled", "amap_api_key", "amap_cache_ttl_seconds", "amap_request_timeout_seconds"]],
+    ],
+    phone: [
+      ["smartphone", "应用活动", "mobile", ["activity_enabled", "activity_ttl_seconds"]],
+      ["monitor-smartphone", "屏幕共享状态", "mobile", ["screen_upload_enabled"]],
+    ],
+    health: [
+      ["heart-pulse", "健康数据接收", "health", ["enabled", "ttl_seconds"]],
+      ["activity", "手机身体与活动数据", "mobile", ["telemetry_enabled", "telemetry_ttl_seconds"]],
+    ],
+    mihome: [
+      ["house", "米家与只读查询", "mihome", ["enabled", "enable_readonly_tool"]],
+      ["toggle-right", "设备控制", "mihome.control_tool", ["enable", "admin_only", "allowed_devices"]],
+    ],
+  };
+  const deviceHints = {
+    allow_prompt_coordinates:"仅限主人私聊。开启后可把精确坐标与轨迹传入对话。",
+    amap_reverse_geocode_enabled:"将手机坐标发送给高德，获取所在城市和城区。",
+    amap_api_key:"从高德开放平台申请，用于服务端地点解析。",
+    amap_cache_ttl_seconds:"复用附近地点的解析结果。",
+    amap_request_timeout_seconds:"超时后使用手机上报的地点。",
+    activity_enabled:"手机端也需开启。仅接收应用类别和脱敏名称。",
+    activity_ttl_seconds:"",
+    screen_upload_enabled:"仅上报共享状态。画面解读由识屏权限控制。",
+    telemetry_enabled:"接收手机上报的身体指标和活动状态。",
+    telemetry_ttl_seconds:"",
+  };
   class Panel {
     constructor(root, name, options) {
       this.root = root; this.name = name; this.options = options;
+      this.device = name === "reality" && Object.hasOwn(deviceSections, options.device) ? options.device : "";
+      this.scope = window.CompanionProduct.scopeKey?.();
       this.alive = true; this.ticket = 0; this.busy = false; this.dirty = false;
       this.mobileTokenNotice = "";
       this.mobileQr = null;
@@ -334,7 +372,10 @@ window.CompanionNativeExtensionPanel = (() => {
       root.addEventListener("submit", this.submit);
       this.load();
     }
-    current(ticket = this.ticket) { return this.alive && this.root.isConnected !== false && this.ticket === ticket; }
+    current(ticket = this.ticket) {
+      return this.alive && this.root.isConnected !== false && this.ticket === ticket
+        && (!this.device || this.scope === window.CompanionProduct.scopeKey?.());
+    }
     stop() {
       this.alive = false; this.ticket++;
       this.management?.stop();
@@ -355,14 +396,14 @@ window.CompanionNativeExtensionPanel = (() => {
       this.managementState = null;
       clearTimeout(this.statusTimer); this.statusTimer = null; this.statusReads = 0;
       const ticket = ++this.ticket;
-      const title = this.onlyGroup === "mobile" ? "手机端连接" : names[this.name];
+      const title = this.device ? deviceSections[this.device][0][1] : this.onlyGroup === "mobile" ? "手机端连接" : names[this.name];
       this.root.innerHTML = `<div class="native-extension-empty" role="status"><span class="native-extension-loading"></span>正在读取${escape(title)}设置…</div>`;
       try {
         const result = await fetchExtensions({force});
         if (!this.current(ticket)) return;
         const record = result?.extensions?.[this.name];
         if (!validRecord(record)) throw {code:"native_settings_unavailable"};
-        this.record = record; this.draft = clone(record.settings); this.dirty = false;
+        this.record = {...record}; this.draft = clone(record.settings); this.dirty = false;
         this.render();
       } catch (error) {
         if (!this.current(ticket)) return;
@@ -405,10 +446,84 @@ window.CompanionNativeExtensionPanel = (() => {
     isConfigured(path, value) {
       return at(this.record.settings, [...path.slice(0, -1), path.at(-1) + "_configured"]) === true || Boolean(value);
     }
+    deviceMarkup() {
+      const mobile = ["location", "phone", "health"].includes(this.device);
+      const camera = this.device === "camera";
+      const management = camera || this.device === "mihome";
+      const gateway = this.draft.mobile?.enabled === true;
+      const links = [
+        mobile ? `<button class="button small" type="button" data-go="manage" data-manage="mobile">手机端连接与配对</button>` : "",
+        camera ? `<button class="button small" type="button" data-perception-focus="config-models:perception-detail-model-route" data-model-task-focus="screen.interpretation">视觉模型</button>` : "",
+        `<button class="button small" type="button" data-perception-focus="config-screen:perception-detail-providers">设备与终端</button>`,
+      ].join("");
+      const sections = deviceSections[this.device].map(([icon, title, group, keys]) => {
+        const path = group.split(".");
+        const values = at(this.draft, path);
+        const fields = this.templateField(path)?.items;
+        if (!fields || !values) return "";
+        if (camera && !values.enabled && !keys.includes("enabled")) return "";
+        // 单项页允许离线预设上报规则。网关的开关、监听和配对只在连接页改动。
+        const visibility = group === "mobile" ? {...values, enabled:true} : values;
+        const content = keys.map(key => {
+          let field = fields[key];
+          if (!field) return "";
+          if (Object.hasOwn(deviceHints, key)) field = {...field, hint:deviceHints[key]};
+          if (key === "index") field = {...field, min:0, max:100000};
+          if (key === "proactive_min_tier") field = {...field, description:"直接读取的最低陪伴档位",
+            options:[1,2,3,4,5], labels:["1 · 克制","2 · 轻陪伴","3 · 稳定陪伴","4 · 亲密陪伴","5 · 持续在线"]};
+          const control = this.field(key, field, values[key], [...path, key], group, visibility);
+          if (camera && key === "index" && control) {
+            return control + `<div class="device-camera-picker" data-camera-picker>${this.cameraPicker()}</div>`;
+          }
+          return control;
+        }).join("");
+        if (!content) return "";
+        const screenLink = keys.includes("screen_upload_enabled")
+          ? '<button type="button" class="button small" data-perception-focus="config-screen:perception-detail-screen">屏幕解读与观察设置</button>' : "";
+        return `<section class="device-policy-block">
+          <h4><i data-lucide="${icon}" aria-hidden="true"></i>${title}</h4>
+          <div class="device-policy-fields">${content}${screenLink}</div>
+        </section>`;
+      }).join("");
+      const notes = [];
+      if (this.draft.enabled === false) notes.push("现实触及总开关已关闭，可在「设备与终端」中启用。");
+      if (mobile && !gateway) notes.push("手机网关已关闭。可先保存规则，再到「手机端连接与配对」启用网关。");
+      if (this.device === "health") notes.push("任一来源开启即可接收手机健康数据。两项同时开启时，取较长的有效期。");
+      return `<div class="native-extension-panel device-policy-panel is-${this.device}">
+        <header class="device-policy-toolbar"><strong>全局设置</strong><span data-native-runtime></span><div>${links}</div></header>
+        ${notes.map(note => `<p class="device-policy-note">${note}</p>`).join("")}
+        <div class="device-policy-layout">
+          ${sections ? `<form data-native-form>${sections}${this.saveBar()}</form>` : ""}
+          ${management ? '<div data-native-management></div>' : ""}
+        </div></div>`;
+    }
+    cameraPicker() {
+      const camera = this.record.management?.camera;
+      const devices = Array.isArray(camera?.devices) ? camera.devices : [];
+      const choices = devices.map(device => {
+        const index = device.index ?? device.camera_index;
+        if (!Number.isInteger(index) || index < 0 || index > 100000) return "";
+        const title = [device.name || device.label || `摄像头 ${index}`, device.backend].filter(Boolean).join(" · ");
+        return `<button type="button" class="button small" data-use-camera="${index}" aria-pressed="${index === this.draft.camera.index}">${escape(title)}</button>`;
+      }).join("");
+      return `<button type="button" class="button small" data-scan-camera>${camera?.devices_scanned_at ? "重新扫描" : "扫描摄像头"}</button>
+        ${choices}${camera?.devices_error ? `<small role="status">${escape(camera.devices_error)}</small>` : ""}`;
+    }
+    saveBar() {
+      return `<footer class="native-extension-savebar"><p role="status" aria-live="polite" data-native-notice></p><div>
+        <button class="button small" type="button" data-native-reload>重新读取</button>
+        <button class="button small primary" type="submit" data-native-save ${this.dirty ? "" : "disabled"}>${this.device ? "保存全局设置" : "保存并应用"}</button>
+      </div></footer>`;
+    }
     render() {
       this.management?.stop();
       this.stopMobileQrCountdown();
       this.fields = []; this.preparedSearch = null; this.instance = ++instance;
+      if (this.device) {
+        this.root.innerHTML = this.deviceMarkup();
+        this.bindPanel();
+        return;
+      }
       this.groups = groupsFor(this.name, this.record.schema);
       if (this.onlyGroup) this.groups = this.groups.filter(group => group.id === this.onlyGroup);
       else if (this.name === "reality") this.groups = this.groups.filter(group => group.id !== "mobile");
@@ -449,16 +564,27 @@ window.CompanionNativeExtensionPanel = (() => {
         <form data-native-form>
           ${mobileOnly ? `<header class="mobile-config-heading"><div class="mobile-config-heading-copy"><h3>连接设置</h3></div>${search}</header><div class="mobile-search-top-matches" data-mobile-search-top-matches hidden></div>` : search}
           <div class="native-extension-workspace${this.onlyGroup ? " is-single" : ""}">${navigation}<div class="native-extension-settings">${controls}<p class="native-extension-no-results" hidden>没有匹配的设置项，换个关键词试试。</p></div></div>
-          <footer class="native-extension-savebar"><p role="status" aria-live="polite" data-native-notice></p><div><button class="button small" type="button" data-native-reload>重新读取</button><button class="button small primary" type="submit" data-native-save ${this.dirty ? "" : "disabled"}>保存并应用</button></div></footer>
+          ${this.saveBar()}
         </form>${mobile?.reports || ""}</div>`;
-      window.lucide?.createIcons({nodes:this.root.querySelectorAll("[data-lucide]")});
       if (mobileOnly && this.mobileQr) this.startMobileQrCountdown();
+      this.bindPanel(focusAudio);
+    }
+    bindPanel(focusAudio = false) {
+      window.lucide?.createIcons({nodes:this.root.querySelectorAll("[data-lucide]")});
       const managementRoot = this.root.querySelector("[data-native-management]");
       this.management = managementRoot ? window.CompanionNativeExtensionManagement?.mount(managementRoot, {
-        extensionId:this.name, record:this.record, instance:this.instance,
-        onRead:record => { this.record.management = record.management; this.record.runtime = record.runtime; this.updateStatus(); },
+        extensionId:this.name, record:this.record, instance:this.instance, device:this.device,
+        isCurrent:() => this.current(),
+        hasSettingsDraft:() => this.dirty,
+        onRead:record => {
+          this.record.management = record.management; this.record.runtime = record.runtime;
+          this.updateStatus(); this.refreshCameraPicker();
+        },
         onRecord:record => this.receiveManagement(record),
-        onBusy:value => { this.actionBusy = value; this.updateStatus(); this.updateDirty(); },
+        onBusy:value => {
+          this.actionBusy = value;
+          this.setBusy(this.busy);
+        },
         getState:() => this.managementState,
         onState:state => { this.managementState = state; },
         onUseHotkey:hotkey => this.useHotkey(hotkey),
@@ -470,7 +596,9 @@ window.CompanionNativeExtensionPanel = (() => {
           setTimeout(() => audio.scrollIntoView?.({block:"center"}), 0);
         }
       }
-      this.filter(); this.setBusy(this.busy);
+      if (!this.device) this.filter();
+      this.setBusy(this.busy);
+      if (this.device) return;
       if (pendingFieldFocus && pendingFieldFocus.extensionId === this.name) {
         const expectedGroup = pendingFieldFocus.onlyGroup || "";
         const actualGroup = this.onlyGroup || "";
@@ -889,9 +1017,57 @@ window.CompanionNativeExtensionPanel = (() => {
         }
       }
     }
+    refreshCameraPicker() {
+      const picker = this.root.querySelector("[data-camera-picker]");
+      if (picker) picker.innerHTML = this.cameraPicker();
+      this.syncCameraChoice();
+    }
+    syncCameraChoice() {
+      const input = this.root.querySelector('[data-field="camera.index"] input');
+      if (!input) return;
+      this.root.querySelectorAll("[data-use-camera]").forEach(button => {
+        button.setAttribute("aria-pressed", String(input.value === button.dataset.useCamera));
+        button.disabled = this.busy || this.actionBusy;
+      });
+    }
+    shareRealityRecord(record) {
+      if (this.name !== "reality") return;
+      const {settings, schema, revision, runtime, management} = record;
+      for (const panel of sessions.values()) {
+        if (panel === this || panel.name !== this.name || !panel.current() || !panel.record || panel.busy || panel.actionBusy) continue;
+        if (panel.record.revision === revision) {
+          if (management) {
+            panel.record = {...panel.record, management, runtime};
+            panel.management?.update(panel.record);
+            panel.refreshCameraPicker();
+          }
+          continue;
+        }
+        // A sibling may have edited a different slice of this revision.
+        let edits = {};
+        if (panel.dirty) {
+          try {
+            edits = panel.changes(panel.collect());
+            if (conflictingFields(edits, panel.record.settings, settings)) {
+              panel.notice("其他页面修改了相同的设置，请重新读取后核对。", true);
+              continue;
+            }
+          } catch (_) {
+            panel.notice("其他页面已更新设置，请核对输入后重新读取。", true);
+            continue;
+          }
+        }
+        panel.record = {settings, schema, revision, runtime, management};
+        panel.draft = merge(clone(settings), edits);
+        panel.render();
+        if (panel.dirty) panel.notice("已同步其他设置，当前修改尚未保存。");
+      }
+    }
     receiveManagement(record) {
       invalidateExtensionsCache();
       if (!validRecord(record)) return;
+      this.shareRealityRecord(record);
+      this.options.onApplied?.(this.name);
       const changed = JSON.stringify(this.record.settings) !== JSON.stringify(record.settings);
       let edits = {};
       try { edits = this.changes(this.collect()); } catch (_) {}
@@ -899,7 +1075,7 @@ window.CompanionNativeExtensionPanel = (() => {
       if (changed) {
         this.draft = merge(clone(record.settings), edits); this.actionBusy = false;
         this.render(); this.notice("管理操作已完成，未保存的设置修改已保留。");
-      } else { this.updateStatus(); this.updateDirty(); }
+      } else { this.refreshCameraPicker(); this.updateStatus(); this.updateDirty(); }
     }
     useHotkey(hotkey) {
       const id = hotkey?.hotkeyID || hotkey?.hotkey_id || hotkey?.id;
@@ -1006,6 +1182,10 @@ window.CompanionNativeExtensionPanel = (() => {
       if (!this.record) return;
       try { this.dirty = Object.keys(this.changes(this.collect())).length > 0; }
       catch (_) { this.dirty = true; }
+      if (this.device === "camera") {
+        this.syncCameraChoice();
+        this.management?.updateButtons();
+      }
       const save = this.root.querySelector("[data-native-save]");
       if (save) save.disabled = this.busy || this.actionBusy || !this.dirty;
       const reload = this.root.querySelector("[data-native-reload]");
@@ -1017,13 +1197,14 @@ window.CompanionNativeExtensionPanel = (() => {
     }
     setBusy(value) {
       this.busy = value;
-      this.root.querySelectorAll("[data-native-field], [data-native-add], [data-native-remove]").forEach(node => { node.disabled = value; });
-      this.root.setAttribute("aria-busy", String(value));
+      const blocked = value || Boolean(this.actionBusy);
+      this.root.querySelectorAll("[data-native-field], [data-native-add], [data-native-remove], [data-scan-camera]").forEach(node => { node.disabled = blocked; });
+      this.root.setAttribute("aria-busy", String(blocked));
       this.management?.setBlocked(value);
       this.updateStatus(); this.updateDirty();
     }
     async save() {
-      if (this.busy || this.actionBusy || !this.record) return;
+      if (this.busy || this.actionBusy || !this.record || !this.current()) return;
       let updates;
       try { updates = this.changes(this.collect()); }
       catch (error) { this.notice(error.message, true); error.field?.focus(); return; }
@@ -1032,13 +1213,21 @@ window.CompanionNativeExtensionPanel = (() => {
       this.statusReads = 0;
       this.setBusy(true); this.notice("正在保存并应用…");
       try {
-        const record = await window.CompanionProduct.request("POST", "extensions/configure", {
+        let record = await window.CompanionProduct.request("POST", "extensions/configure", {
           extension_id:this.name, updates, revision:this.record.revision,
         }, {timeoutMs:60000});
         invalidateExtensionsCache();
-        if (!this.current(ticket)) return;
         if (!validRecord(record)) throw {code:"invalid_response"};
-        this.record = record; this.draft = clone(record.settings); this.dirty = false;
+        // configure 返回配置回执，摄像头授权与米家目录来自独立管理快照。
+        if (this.name === "reality" && !record.management) {
+          try {
+            const latest = (await fetchExtensions())?.extensions?.reality;
+            if (validRecord(latest)) record = latest;
+          } catch (_) { /* 保存已成功，管理区可独立重读。 */ }
+        }
+        if (!this.current(ticket)) return;
+        this.shareRealityRecord(record);
+        this.record = {...record}; this.draft = clone(record.settings); this.dirty = false;
         this.render();
         this.notice(record.runtime?.state === "failed" ? "设置已保存，模块启动失败，请检查连接设置。" : "设置已保存并应用。", record.runtime?.state === "failed");
         this.options.onApplied?.(this.name);
@@ -1088,6 +1277,19 @@ window.CompanionNativeExtensionPanel = (() => {
     onClick(event) {
       const button = event.target.closest?.("button");
       if (!button || !this.root.contains(button) || button.disabled) return;
+      if (button.hasAttribute("data-scan-camera")) {
+        this.management?.run("scan_camera", {});
+        return;
+      }
+      if (button.hasAttribute("data-use-camera")) {
+        const input = this.root.querySelector('[data-field="camera.index"] input');
+        if (input) {
+          input.value = button.dataset.useCamera;
+          this.updateDirty();
+          this.notice(this.dirty ? "已选用该设备，保存全局设置后生效。" : "当前正在使用该设备。");
+        }
+        return;
+      }
       if (button.hasAttribute("data-native-reload")) { this.load({force: true}); return; }
       if (button.dataset.nativeGroup) {
         this.group = button.dataset.nativeGroup;
@@ -1537,7 +1739,9 @@ window.CompanionNativeExtensionPanel = (() => {
       }
       if (event.target.hasAttribute?.("data-native-field")) {
         const item = this.fields[Number(event.target.dataset.nativeField)];
-        if (item?.field?.type === "bool" && this.onlyGroup === "mobile") {
+        const siblings = item?.path.length === 2 ? this.record.schema[item.path[0]]?.items : null;
+        const controlsFields = siblings && Object.values(siblings).some(field => Object.hasOwn(field.condition || {}, item.key));
+        if (item?.field?.type === "bool" && (this.onlyGroup === "mobile" || controlsFields)) {
           const pathKey = keyOf(item.path);
           const checked = event.target.checked;
           if (at(this.draft, item.path) === checked) {
@@ -1545,16 +1749,18 @@ window.CompanionNativeExtensionPanel = (() => {
             this.notice(this.dirty ? "修改尚未保存。" : "");
             return;
           }
-          try { this.draft = this.collect(); } catch (_) { put(this.draft, item.path, checked); }
+          try { this.draft = this.collect(); }
+          catch (error) {
+            event.target.checked = !checked;
+            this.notice(error.message, true);
+            error.field?.focus();
+            return;
+          }
           if (item.path.join(".") === "mobile.enabled" && checked) {
             this.mobileOpen.add("gateway");
             this.mobileOpen.add("pairing");
           }
-          this.updateDirty();
-          const wasDirty = this.dirty;
           this.render();
-          this.dirty = wasDirty;
-          this.updateDirty();
           this.notice(this.dirty ? "修改尚未保存。" : "");
           const restored = this.fields.find(candidate => keyOf(candidate.path) === pathKey);
           if (restored) this.root.querySelector(`#${restored.id}`)?.focus?.();
@@ -1677,6 +1883,14 @@ window.CompanionNativeExtensionPanel = (() => {
     }
   }
   let instance = 0;
+  function conflictingFields(changes, before, after) {
+    return Object.entries(changes).some(([field, value]) => {
+      if (value && typeof value === "object" && !Array.isArray(value)) {
+        return conflictingFields(value, before?.[field], after?.[field]);
+      }
+      return JSON.stringify(before?.[field]) !== JSON.stringify(after?.[field]);
+    });
+  }
   function prune() {
     for (const [root, panel] of sessions) if (root.isConnected === false) { panel.stop(); sessions.delete(root); }
   }
@@ -1693,9 +1907,13 @@ window.CompanionNativeExtensionPanel = (() => {
   function mount(root, {extensionId, ...options} = {}) {
     prune();
     if (!root || !names[extensionId]) return null;
-    if (sessions.get(root)?.name === extensionId) return sessions.get(root);
+    const existing = sessions.get(root);
+    if (existing?.name === extensionId && existing.device === (options.device || "") && existing.current()) return existing;
     unmount(root);
     const panel = new Panel(root, extensionId, options); sessions.set(root, panel); return panel;
+  }
+  function leaveDevice(root) {
+    sessions.get(root)?.management?.clearPreview?.();
   }
   function unmount(root) {
     if (root) { sessions.get(root)?.stop(); sessions.delete(root); return; }
@@ -1711,14 +1929,14 @@ window.CompanionNativeExtensionPanel = (() => {
       : inferredGroup;
     for (const panel of sessions.values()) {
       const panelGroup = panel.onlyGroup || "";
-      if (panel.name === extensionId && panelGroup === targetOnlyGroup && panel.record && panel.applyFieldFocus(fieldPath)) {
+      if (!panel.device && panel.name === extensionId && panelGroup === targetOnlyGroup && panel.record && panel.applyFieldFocus(fieldPath)) {
         return true;
       }
     }
     pendingFieldFocus = {extensionId, fieldPath, onlyGroup: targetOnlyGroup};
     return true;
   }
-  return {mount, unmount, prune, refreshStatus, syncRuntime, conditionMet, focusField, fetchExtensions, invalidateExtensionsCache,
+  return {mount, unmount, leaveDevice, prune, refreshStatus, syncRuntime, conditionMet, focusField, fetchExtensions, invalidateExtensionsCache,
     /* 打开「现实触及」设置时把「本机语音与叫醒」展开并滚到视线内。 */
     focusAudio: () => { audioFocusPending = true; }};
 })();

@@ -3397,6 +3397,13 @@ const perceptionToc=[
   ['config-injection','layers-3','其他注入'],
 ];
 function restorePerceptionSingleDetails(){
+  const editor=document.querySelector?.('[data-perception-device]:not([hidden])');
+  if(editor){
+    editor.hidden=true;
+    window.CompanionNativeExtensionPanel?.leaveDevice?.(editor);
+  }
+  const workspace=document.getElementById('perceptionConfigWorkspace');
+  if(workspace)delete workspace.dataset.deviceItem;
   (document.querySelectorAll?.('[data-perception-single-hidden]') || []).forEach(node=>{
     node.hidden=node.dataset.perceptionSingleHidden==='1';
     delete node.dataset.perceptionSingleHidden;
@@ -3443,14 +3450,21 @@ function activatePerceptionTab(destination,{focus=false,scroll=false,modelTab=''
   /* 深链接指向某个折叠块时，先把包含它的竖列分组切出来，否则块虽展开却停在隐藏面板里。 */
   const realityPane=selectedSubpanel?.closest?.('[data-reality-panel]');
   if(realityPane)selectRealitySection(realityPane.dataset.realityPanel);
+  // 识屏权限和观察设置使用同一套挂载点，单项页同时展示这两个分区。
+  const screenSettings=single&&itemId==='device-screen'?document.getElementById('perception-detail-screen'):null;
+  const screenPane=screenSettings?.closest?.('[data-reality-panel]');
+  if(screenPane){
+    screenPane.dataset.perceptionSingleHidden=screenPane.hidden?'1':'0';
+    screenPane.hidden=false;
+  }
   window.__companionMountPerceptionSubpanels?.({modelTab});
   if(single===true){
     /* 功能板条目只显示这一项的详情，不把同一分类的其他折叠块一起摊开。 */
     const details=[...panel.querySelectorAll('details.perception-subpanel')];
     for(const detail of details){
       detail.dataset.perceptionSingleHidden=detail.hidden?'1':'0';
-      detail.hidden=detail!==selectedSubpanel;
-      if(detail===selectedSubpanel)detail.open=true;
+      detail.hidden=detail!==selectedSubpanel&&detail!==screenSettings;
+      if(!detail.hidden)detail.open=true;
     }
     /* 页面可能由多个 config-zone 组成（外部与记录就有资讯、余额、撤回三块）。
        单项模式必须按整个页面收掉同级分区，不能只在当前 panel 内部找。 */
@@ -3476,6 +3490,15 @@ function activatePerceptionTab(destination,{focus=false,scroll=false,modelTab=''
     const realityKind=itemId==='device-location'||itemId==='device-phone'?'mobile'
       :itemId==='device-camera'?'camera':'';
     window.CompanionRealityAccess?.focus?.(realityKind);
+    const editor=document.getElementById('perception-editor-'+itemId);
+    if(editor){
+      workspace.dataset.deviceItem=itemId;
+      editor.hidden=false;
+      window.CompanionNativeExtensionPanel?.mount(editor,{
+        extensionId:'reality',device:editor.dataset.perceptionDevice,
+        onApplied:()=>window.CompanionPerceptionOverviewPage?.refreshDevice?.(itemId),
+      });
+    }
     const previewHost=document.getElementById('perceptionSingleItemPreview');
     if(previewHost){
       const markup=window.CompanionPerceptionOverviewPage?.preview?.(itemId)||'';
@@ -3484,8 +3507,8 @@ function activatePerceptionTab(destination,{focus=false,scroll=false,modelTab=''
   }else{
     const head=document.getElementById('perceptionSingleItemHead');
     if(head)head.hidden=true;
-  const statusChip=document.getElementById('perceptionSingleItemStatus');
-  if(statusChip){statusChip.hidden=true;statusChip.innerHTML='';}
+    const statusChip=document.getElementById('perceptionSingleItemStatus');
+    if(statusChip){statusChip.hidden=true;statusChip.innerHTML='';}
     window.CompanionRealityAccess?.focus?.('');
     const previewHost=document.getElementById('perceptionSingleItemPreview');
     if(previewHost){previewHost.hidden=true;previewHost.innerHTML='';}
@@ -3503,7 +3526,8 @@ function activatePerceptionTab(destination,{focus=false,scroll=false,modelTab=''
   }
   window.CompanionPerceptionOverviewPage?.select?.(`${id}${selectedSubpanel?':'+selectedSubpanel.id:''}`,{modelTab,itemId});
   if(focus){
-    const focusTarget=subpanelId?anchor.querySelector?.('summary')||target:target||anchor;
+    const focusTarget=single&&workspace?.dataset.deviceItem?document.getElementById('perceptionSingleItemTitle')
+      :subpanelId?anchor.querySelector?.('summary')||target:target||anchor;
     focusTarget?.focus?.({preventScroll:true});
   }
   if(scroll){
@@ -3568,7 +3592,7 @@ function renderPerceptionOriginal(){
         <div class="perception-single-crumb" aria-label="当前位置">
           <span id="perceptionSingleItemGroup" class="perception-single-group">单项配置</span>
           <span class="perception-single-sep" aria-hidden="true">/</span>
-          <strong id="perceptionSingleItemTitle"></strong>
+          <strong id="perceptionSingleItemTitle" tabindex="-1"></strong>
         </div>
         <div class="perception-single-actions">
           <span id="perceptionSingleItemStatus" class="perception-single-status" hidden></span>
@@ -3576,6 +3600,8 @@ function renderPerceptionOriginal(){
         </div>
       </div>
       <div id="perceptionSingleItemPreview" class="perception-single-preview" hidden></div>
+      ${['camera','location','phone','health','mihome'].map(device=>
+        `<div id="perception-editor-device-${device}" class="perception-device-editor" data-perception-device="${device}" hidden></div>`).join('')}
     <div class="perception-config-panels">
       <section class="perception-config-page" id="perception-page-environment" role="tabpanel" aria-labelledby="perception-tab-environment" data-perception-page="config-environment" hidden>
         <header class="perception-config-page-heading"><span>01</span><h2>时空与环境</h2></header>
@@ -10776,7 +10802,9 @@ document.addEventListener('click',event=>{
   if(el.dataset.realityTab){selectRealitySection(el.dataset.realityTab);return;}
   if(el.dataset.perceptionFocus || el.dataset.perceptionTab){
     const id=el.dataset.perceptionFocus||el.dataset.perceptionTab;
-    activatePerceptionTab(id,{scroll:true});return;
+    activatePerceptionTab(id,{scroll:true});
+    if(el.dataset.modelTaskFocus)window.CompanionModelsPage?.focusTask?.(el.dataset.modelTaskFocus);
+    return;
   }
   if(el.dataset.copyPerception||el.dataset.copyAddress){const input=document.getElementById(el.dataset.copyPerception?'perception-url-'+el.dataset.copyPerception:el.dataset.copyAddress);if(!input)return;const message=el.dataset.copyPerception?'配置地址已复制':'页面地址已复制';const copy=async()=>{const copied=await copyTextSafe(input.value,el.closest?.('dialog'));if(copied){toast(message);}else{input.focus();input.select();toast('地址已选中，请手动复制');}};copy();return;}
   if(el.dataset.builtinExtensionAction){runBundledExtensionAction(el.dataset.builtinExtension,el.dataset.builtinExtensionAction);return;}

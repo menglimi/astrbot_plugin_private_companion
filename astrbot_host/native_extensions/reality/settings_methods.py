@@ -35,6 +35,25 @@ class RealitySettingsMethods:
     def _cfg_int(self, key: str, default: int, minimum: int=0, maximum: int | None=None) -> int:
         return _safe_int(self._cfg(key, default), default, minimum, maximum)
 
+    def apply_perception_settings(self, updates: dict[str, Any]) -> bool:
+        """Refresh read policies without replacing the paired mobile gateway."""
+        if not updates or updates.keys() - {'camera', 'health', 'mobile', 'mihome'}:
+            return False
+        mobile = updates.get('mobile', {})
+        if mobile.keys() - {
+            'location_ttl_seconds', 'allow_prompt_coordinates', 'amap_reverse_geocode_enabled',
+            'amap_api_key', 'amap_cache_ttl_seconds', 'amap_request_timeout_seconds',
+            'telemetry_enabled', 'telemetry_ttl_seconds', 'activity_enabled',
+            'activity_ttl_seconds', 'screen_upload_enabled',
+        }:
+            return False
+        if updates.get('mihome', {}).keys() - {'enabled', 'enable_readonly_tool', 'control_tool'}:
+            return False
+        # ExtensionSettings replaces nested dicts on save, including unchanged groups.
+        self.mihome_config = self.config['mihome']
+        self._sync_runtime_config()
+        return True
+
     def _sync_runtime_config(self) -> None:
         """Refresh device runtime fields after config mutation or startup."""
         self.enable_experimental_bluetooth_wakeup = self._cfg_bool('enabled', False)
@@ -298,8 +317,7 @@ class RealitySettingsMethods:
                         'granted_capabilities': [self._REALITY_TOUCH_CAMERA_CAPABILITY]}
                     self._reality_touch_camera_policy(user)['enabled'] = True
                 else:
-                    user.pop('reality_touch_camera_consent', None)
-                    self._reality_touch_camera_policy(user)['enabled'] = False
+                    self._revoke_camera_consent(user)
                 user.pop('reality_touch_pending_consent', None)
                 self._save_data_sync()
                 result = {'user_id': user_id, 'confirmed': payload['confirmed']}

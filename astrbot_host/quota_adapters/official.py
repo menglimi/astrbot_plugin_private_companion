@@ -430,6 +430,14 @@ class OpenRouterAdapter(QuotaAdapter):
         )
 
 
+def is_siliconflow_cn(api_base: str) -> bool:
+    try:
+        host = urlsplit(api_base).hostname or ""
+    except ValueError:
+        return False
+    return host.rstrip(".") == "api.siliconflow.cn"
+
+
 class SiliconFlowAdapter(QuotaAdapter):
     @property
     def descriptor(self) -> AdapterDescriptor:
@@ -438,8 +446,8 @@ class SiliconFlowAdapter(QuotaAdapter):
             name="硅基流动 SiliconFlow",
             short_name="硅基流动",
             category="official",
-            summary="直连硅基流动用户信息接口（GET /v1/user/info），同时展示总余额、充值余额与赠送余额。",
-            auth_guide="从 AstrBot 导入硅基流动供应商后无需额外填密钥，测试即可出数。",
+            summary="国内站通过模型列表验证 API Key，余额请在硅基流动控制台查看。",
+            auth_guide="可复用 AstrBot 的对话、向量或重排供应商。国内站旧版 Key 于 2027 年 1 月 1 日失效，换新后请测试连接。",
             capabilities=AdapterCapabilities(
                 supports_provider_reuse=True,
                 supports_logo=True,
@@ -453,16 +461,22 @@ class SiliconFlowAdapter(QuotaAdapter):
         started = time.monotonic()
         checked_at = ctx.now_iso()
         root = normalize_station_root(ctx.base_url or "https://api.siliconflow.cn")
-        token = ctx.effective_token()
+        # Bound stations may still carry an old manual key from before the switch.
+        bound = spec.source_mode == "astrbot_provider"
+        token = ctx.astrbot_api_key.strip() if bound else ctx.effective_token()
+        # SiliconFlow CN retired /user/info on 2026-08-14. The authenticated
+        # model list validates the key without an inference request.
+        check_only = is_siliconflow_cn(root)
+        endpoint = "/v1/models" if check_only else "/v1/user/info"
         logo_ver, logo_err = await _fetch_logo_if_enabled(spec, root, ctx)
         if not token:
             snap = _missing_key_snapshot(spec, ctx, started, "CNY")
             return QuotaSnapshot(**{**snap.to_dict(), "logo_version": logo_ver, "logo_error": logo_err})
 
         try:
-            status, _h, payload, preview = await http_request_json(
+            status, _h, payload, _preview = await http_request_json(
                 "GET",
-                f"{root}/v1/user/info",
+                f"{root}{endpoint}",
                 headers={"Authorization": f"Bearer {token}"},
                 allow_http=ctx.allow_http,
                 proxy_url=ctx.proxy_url,
@@ -484,23 +498,30 @@ class SiliconFlowAdapter(QuotaAdapter):
             )
 
         if status in (401, 403):
+            location = "绑定的 AstrBot 供应商配置" if bound else "本站配置"
+            hint = f"请在{location}中检查 API Key 和有效期。"
+            if status == 403:
+                hint = f"请检查{location}所用密钥的权限和账号状态。"
+            elif check_only:
+                hint = f"请在{location}中换用新版 API Key，并检查有效期。国内站旧版 Key 于 2027 年 1 月 1 日失效。"
             return QuotaSnapshot(
                 station_id=spec.id,
                 ok=False,
                 error=f"硅基流动 API Key 鉴权失败 (HTTP {status})",
                 error_code="auth_failed",
-                repair_hint="请检查硅基流动 API Key 是否正确。",
+                repair_hint=hint,
                 display_type="CNY",
                 checked_at=checked_at,
                 latency_ms=ctx.elapsed_ms(started),
                 logo_version=logo_ver,
                 logo_error=logo_err,
             )
-        if status < 200 or status >= 300 or not isinstance(payload, dict) or not isinstance(payload.get("data"), dict):
+        data = payload.get("data") if isinstance(payload, dict) else None
+        if not 200 <= status < 300 or not isinstance(data, list if check_only else dict):
             return QuotaSnapshot(
                 station_id=spec.id,
                 ok=False,
-                error=f"硅基流动接口异常 (HTTP {status})：{preview[:80]}",
+                error=f"硅基流动接口异常 (HTTP {status})",
                 error_code="http_error" if status >= 400 else "invalid_response",
                 display_type="CNY",
                 checked_at=checked_at,
@@ -509,7 +530,18 @@ class SiliconFlowAdapter(QuotaAdapter):
                 logo_error=logo_err,
             )
 
-        data = payload["data"]
+        if check_only:
+            return QuotaSnapshot(
+                station_id=spec.id,
+                ok=True,
+                display_type="CNY",
+                extra="请在硅基流动控制台查看余额。",
+                checked_at=checked_at,
+                latency_ms=ctx.elapsed_ms(started),
+                logo_version=logo_ver,
+                logo_error=logo_err,
+            )
+
         total_bal = safe_number(data.get("totalBalance"))
         charge_bal = safe_number(data.get("chargeBalance"))
         gift_bal = safe_number(data.get("balance"))

@@ -179,6 +179,10 @@ window.CompanionSetup = (() => {
       dashboard_identity_required: "请从已登录的 AstrBot 管理页面打开。",
       core_access_required: "当前账号没有管理权限。",
       staging_not_initialized: "角色数据尚未就绪，请先在账号与会话中初始化。",
+      host_account_offline: "绑定的 Bot 账号离线。请在 AstrBot 中确认这个账号已登录、适配器已连接，再用已绑定的管理员账号私聊 Bot，点「重新读取」。",
+      host_platform_unavailable: "绑定的平台实例不可用。请在 AstrBot 中启用对应适配器，在「账号与会话」核对平台和 Bot 账号后点「重新读取」。",
+      host_poke_settings_invalid: "戳一戳设置有误。请更新并重载陪伴插件，核对回复短句、概率和连戳间隔后重新确认窗口。",
+      unbound_identity: "当前管理账号尚未关联本地身份。请在 Bot 上线后重新登录 AstrBot 管理页面，再重新读取。",
       host_context_unavailable: "角色私聊尚未就绪。请确认 Bot 在线，用已绑定的管理员账号发一条私聊消息，再重新读取。",
       host_native_session_unavailable: "AstrBot 尚未发现这个私聊窗口。请用已绑定的管理员账号给 Bot 发一条消息，再重新读取。",
       staging_host_terminated: "插件已停止，请重新打开插件页面。",
@@ -212,7 +216,7 @@ window.CompanionSetup = (() => {
       || (code && !/^[a-z][a-z0-9_]{2,60}$/.test(code) ? code : code ? `${fallback}（${code}）` : fallback);
   };
   const product = () => window.CompanionProduct;
-  const api = (method, path, body) => product().request(method, PREFIX + path, body);
+  const api = (method, path, body, options) => product().request(method, PREFIX + path, body, options);
   const legacyModule = () => window.CompanionLegacyMigration || null;
   const legacyAccountLabel = item => legacyModule()?.legacyAccountLabel?.(item) || product()?.accountLabel?.(item) || item.account_name || "当前账号";
   const legacyTargetLabel = item => legacyModule()?.legacyTargetLabel?.(item) || product()?.targetLabel?.(item) || item.display_name || (item?.scope_kind === "group" ? "未命名群目标" : "未命名私聊范围");
@@ -866,6 +870,15 @@ window.CompanionSetup = (() => {
     </section>`;
   }
 
+  function offlineProfileMarkup(savedFields, reason) {
+    const items = savedFields
+      .map(([name, value]) => `<li><strong>${escape(PROFILE_LABELS[name])}</strong> ${escape(value)}</li>`);
+    const message = errorText({code: reason}, "请在 Bot 上线后重新读取。");
+    return `<p class="setup-notice" role="status">本地档案只读，生成和保存已暂停。${escape(message)}</p>
+      ${items.length ? `<details open><summary>已保存的资料</summary><ul class="setup-profile-notes">${items.join("")}</ul></details>`
+        : "<p>这部分还没有已保存的资料。</p>"}`;
+  }
+
   function renderSection(step) {
     const definitions = {
       knowledge: {number: "第 3 步 · 可选", title: "从人格整理角色设定", target: "role_profile", canSkip: true},
@@ -875,9 +888,15 @@ window.CompanionSetup = (() => {
     const skipped = state?.skipped?.includes(step);
     const target = definitions.target;
     const current = profileState?.[target];
-    const draft = profileDraftTarget === target ? profileDraft : null;
+    const readOnly = Boolean(profileState?.read_only);
+    const editable = Boolean(current && !readOnly);
+    const retainedDraft = profileDraftTarget === target ? profileDraft : null;
+    const draft = editable ? retainedDraft : null;
     const fields = draft?.fields || {};
     const currentValues = current?.settings || {};
+    const savedFields = Object.entries(currentValues).filter(([name, value]) =>
+      Object.hasOwn(PROFILE_LABELS, name) && current?.provenance?.[name]?.layer !== null
+      && typeof value === "string" && value.trim());
     const draftFields = Object.keys(fields).filter(name => profileSelected.has(name)
       || String(profileFieldDrafts[name] ?? fields[name] ?? "").trim());
     const fieldMarkup = draftFields.map(name => {
@@ -892,15 +911,18 @@ window.CompanionSetup = (() => {
       ${step === "knowledge" ? memoryCompanionCardMarkup("setup-step-3") : ""}
       <p>${target === "role_profile" ? "读取当前 AstrBot 人格，结合已导入的当前版本世界资料生成角色档案草稿。检查后直接保存为当前版本角色设定。" : "从当前人格整理对管理员的称呼、关系和相处方式；仅保存到当前私聊的熟人卡。"}</p>
       <label class="setup-profile-supplement"><span>${target === "role_profile" ? "补充已确认的角色事实" : "补充已确认的关系资料"}</span><textarea data-profile-supplement rows="3" maxlength="4000" ${busy ? "disabled" : ""} placeholder="${target === "role_profile" ? "例如：她是人造人，生日是第一次醒来的那天；表达担心时会比较含蓄。" : "例如：希望称呼我为小舟；我是角色的搭档，我们会直接提醒彼此休息。"}">${escape(profileSupplement[target] || "")}</textarea></label>
-      ${current ? `<p class="setup-profile-source">当前角色：${escape(state?.binding?.persona_id === "[%None]" ? "默认人格" : state?.binding?.persona_id || "已绑定人格")} · 已保存 ${Object.values(currentValues).filter(value => String(value || "").trim()).length} 项</p>` : ""}
-      ${profileNotes.length ? `<ul class="setup-profile-notes">${profileNotes.map(note => `<li>${escape(note)}</li>`).join("")}</ul>` : ""}
+      ${current ? `<p class="setup-profile-source">当前角色：${escape(state?.binding?.persona_id === "[%None]" ? "默认人格" : state?.binding?.persona_id || "已绑定人格")} · 已保存 ${savedFields.length} 项</p>` : ""}
+      ${readOnly ? offlineProfileMarkup(savedFields, profileState.offline_reason) : ""}
+      ${!editable && retainedDraft ? "<p>草稿已保留在本页，重新连接后可继续编辑。</p>" : ""}
+      ${draft && profileNotes.length ? `<ul class="setup-profile-notes">${profileNotes.map(note => `<li>${escape(note)}</li>`).join("")}</ul>` : ""}
       ${draft ? `<section class="setup-profile-preview" aria-label="生成的资料草稿"><header><strong>${target === "role_profile" ? "角色档案草稿" : "熟人卡草稿"}</strong><span>${escape(draft.source?.name || "当前人格")}</span></header>${draft.source?.source_preview ? `<p>${escape(draft.source.source_preview)}</p>` : ""}${target === "role_profile" && draft.knowledge?.length ? `<details><summary>本次参考的世界资料 · ${draft.knowledge.length}</summary><ul>${draft.knowledge.map(item => `<li><strong>${escape(item.title)}</strong><span>${escape(item.source)}</span></li>`).join("")}</ul></details>` : ""}<div class="setup-profile-fields">${fieldMarkup || `<p>没有生成可审阅内容，请补充事实后重新生成。</p>`}</div><label class="setup-overwrite"><input type="checkbox" data-profile-overwrite ${profileOverwrite ? "checked" : ""} ${busy ? "disabled" : ""}><span>覆盖已有字段</span></label><div class="setup-actions">${button("save-profile", target === "role_profile" ? "保存所选角色设定" : "保存所选熟人卡", {primary: true, disabled: !draftFields.length || !current})}${button("generate-profile", "重新生成草稿")}</div></section>` : ""}
-      ${!current && !notice ? `<p class="setup-loading">正在读取当前角色设定…</p>` : ""}
-      ${complete || skipped ? `<p class="setup-recorded">${skipped ? "已选择暂时跳过" : "已标记完成"}</p>` : ""}
+      ${!current && !notice && state?.prepared ? `<p class="setup-loading">正在读取档案…</p>` : ""}
+      ${complete || skipped ? `<p class="setup-recorded">${editable ? "" : "历史进度 · "}${skipped ? "已选择暂时跳过" : "已标记完成"}</p>` : ""}
       ${noticeMarkup()}
       <div class="setup-actions">
-        ${button("generate-profile", draft ? "重新生成人格草稿" : target === "role_profile" ? "从人格生成角色设定" : "从人格生成熟人卡", {primary: !draft, disabled: !current})}
-        ${button("complete-step", complete ? "重新确认完成" : skipped ? "改为已完成" : "已完成这部分", {primary: true})}
+        ${!editable ? button("refresh", "重新读取", {primary: true}) : ""}
+        ${button("generate-profile", draft ? "重新生成人格草稿" : target === "role_profile" ? "从人格生成角色设定" : "从人格生成熟人卡", {primary: editable && !draft, disabled: !editable})}
+        ${button("complete-step", complete ? "重新确认完成" : skipped ? "改为已完成" : "已完成这部分", {primary: editable, disabled: !editable})}
         ${definitions.canSkip ? button("skip-step", "暂时跳过") : ""}
         ${stepNavActions(step)}
       </div>
@@ -1438,10 +1460,23 @@ window.CompanionSetup = (() => {
       modelTasksStatus = "idle";
       modelTasksError = "";
     }
-    if (["knowledge", "relationships"].includes(step) && result?.prepared) {
-      try { profileState = await api("GET", "/profile"); }
-      catch (error) { profileState = null; loadError = errorText(error, "角色档案暂时无法读取。"); }
-    } else if (!["knowledge", "relationships"].includes(step)) profileState = null;
+    profileState = null;
+    if (["knowledge", "relationships"].includes(step)) {
+      if (!result?.prepared) {
+        loadError = "档案尚未就绪。请确认 Bot 在线并在「插件模型」完成初始化，再重新读取。";
+      } else {
+        try {
+          const profiles = await api("GET", "/profile", undefined, {bypassCache: true});
+          if (result !== state || step !== currentStep()) return;
+          const target = step === "knowledge" ? "role_profile" : "relationship_profile";
+          if (profiles?.[target]) profileState = profiles;
+          else loadError = "档案数据不完整，请重新读取。";
+        } catch (error) {
+          if (result !== state || step !== currentStep()) return;
+          loadError = errorText(error, "档案暂时无法读取，请重新读取。");
+        }
+      }
+    }
     if (step === "binding" && (!result?.ready || wizardReopened)) {
       await loadSetupTargets();
     }
@@ -1454,7 +1489,7 @@ window.CompanionSetup = (() => {
   async function refresh() {
     const ticket = ++generation;
     try {
-      const result = await api("GET", "/status");
+      const result = await api("GET", "/status", undefined, {bypassCache: true});
       if (ticket !== generation) return;
       state = result;
       progressError = "";
@@ -1524,6 +1559,7 @@ window.CompanionSetup = (() => {
   }
 
   async function saveProfileDraft() {
+    if (profileState?.read_only) throw new Error("本地档案只读，请在 Bot 上线后重新读取再保存。");
     const target = currentStep() === "relationships" ? "relationship_profile" : "role_profile";
     const current = profileState?.[target];
     if (!current?.edit_token || profileDraftTarget !== target || !profileDraft?.fields) throw new Error("当前草稿或配置版本已变化，请重新读取后生成。");
@@ -1544,7 +1580,8 @@ window.CompanionSetup = (() => {
          直接保存会被 check_generation 判为 supervisor_fenced。重新读取一次
          档案拿到新 token 后重试一次，避免用户对着“操作未完成”反复点。 */
       if (!["supervisor_fenced", "supervisor_generation_conflict"].includes(error?.code)) throw error;
-      const refreshed = await api("GET", "/profile").then(value => value?.[target]).catch(() => null);
+      const refreshed = await api("GET", "/profile", undefined, {bypassCache: true})
+        .then(value => value?.[target]).catch(() => null);
       if (!refreshed?.edit_token) throw error;
       await post(refreshed.edit_token);
     }
@@ -1945,14 +1982,18 @@ window.CompanionSetup = (() => {
         fallbackModelTouched = false;
         visionModelDraft = "";
         visionModelTouched = false;
-        await loadStepData(result);
         if (result.ready && !["save-model", "finish-setup", "reconnect-host"].includes(action)) notice = "";
+        await loadStepData(result);
         render();
         if (result?.proactive_test?.state === "started") void watchProactive();
       }
     } catch (error) {
       if (mountGeneration !== activeGeneration) return;
       notice = errorText(error, "操作未完成，请重新读取状态。");
+      if (["knowledge", "relationships"].includes(currentStep())
+          && ["host_account_offline", "host_platform_unavailable", "host_context_unavailable"].includes(error?.code)) {
+        profileState = null;
+      }
       try {
         state = await api("GET", "/status");
         progressError = "";

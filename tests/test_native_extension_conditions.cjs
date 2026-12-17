@@ -51,7 +51,7 @@ function harness() {
   const context = vm.createContext({window, document: {querySelector() { return null; }},
     console, setTimeout, clearTimeout, structuredClone});
   vm.runInContext(source, context);
-  return {panelApi: context.window.CompanionNativeExtensionPanel, record};
+  return {panelApi: context.window.CompanionNativeExtensionPanel, record, window, context};
 }
 
 const settle = () => new Promise(resolve => setImmediate(resolve));
@@ -117,4 +117,64 @@ test("nested camera conditions use the camera object as their scope", async () =
   panel.draft.camera.proactive_curiosity_enabled = true;
   panel.render();
   assert.match(root.innerHTML, /允许直接主动单帧的最低陪伴档位/);
+});
+
+test("设备单项页按能力筛选，离线可预设，开关即时展开且保存只提交当前修改", async () => {
+  const {panelApi, record, window} = harness();
+  const writes = [];
+  window.CompanionProduct.request = async (method, route, body) => {
+    if (method === "GET") return {extensions:{reality:structuredClone(record)}};
+    writes.push({route, body:structuredClone(body)});
+    Object.assign(record.settings.camera, body.updates.camera);
+    record.revision = "rev2";
+    return structuredClone(record);
+  };
+  const panels = {};
+  for (const device of ["camera", "location", "phone", "health", "mihome"]) {
+    panels[device] = panelApi.mount(fakeRoot(), {extensionId:"reality", device});
+  }
+  await settle();
+  const {camera, location, phone, health, mihome} = panels;
+  assert.match(location.root.innerHTML, /mobile.location_ttl_seconds/);
+  assert.match(phone.root.innerHTML, /mobile.activity_enabled/);
+  assert.match(health.root.innerHTML, /mobile.telemetry_enabled/);
+  assert.match(mihome.root.innerHTML, /mihome.enable_readonly_tool/);
+  assert.match(mihome.root.innerHTML, /mihome.control_tool.allowed_devices/);
+  for (const panel of Object.values(panels)) {
+    assert.doesNotMatch(panel.root.innerHTML, /mobile.pairing_token|native-extension-nav/);
+  }
+  assert.doesNotMatch(camera.root.innerHTML, /camera.index/);
+  const index = camera.fields.findIndex(item => item.key === "enabled");
+  const control = {dataset:{nativeField:String(index)}, checked:true, hasAttribute:key => key === "data-native-field"};
+  camera.root.querySelector = selector => selector === "#" + camera.fields[index].id ? control : null;
+  camera.onInput({target:control});
+  assert.match(camera.root.innerHTML, /camera.index/);
+  assert.doesNotMatch(camera.root.innerHTML, /camera.proactive_min_tier/);
+  assert.equal(writes.length, 0);
+  location.draft.mobile.location_ttl_seconds = 3600;
+  location.updateDirty();
+  await camera.save();
+  assert.deepEqual(writes, [{route:"extensions/configure", body:{extension_id:"reality",
+    updates:{camera:{enabled:true}}, revision:"revision-reality"}}]);
+  assert.equal(location.record.revision, "rev2");
+  assert.equal(location.draft.mobile.location_ttl_seconds, 3600);
+  assert.equal(location.dirty, true);
+});
+
+test("摄像头策略仅绑定到所选私聊，群聊不借用列表中的首个用户", () => {
+  const {window, context, record} = harness();
+  vm.runInContext(fs.readFileSync(path.join(PAGES, "native-extension-management.js"), "utf8"), context);
+  record.settings.enabled = record.settings.camera.enabled = true;
+  record.management = {users:[{user_id:"first"}, {user_id:"current", camera:{eligible:true,
+    consented:true, enabled:true, proactive_max_daily:-1}}]};
+  const root = fakeRoot();
+  window.CompanionProduct.target = () => ({scope_kind:"group", participant_id:"first"});
+  const manager = window.CompanionNativeExtensionManagement.mount(root, {record, extensionId:"reality", device:"camera"});
+  assert.doesNotMatch(root.innerHTML, /first|test_camera|update_camera_policy/);
+  window.CompanionProduct.target = () => ({scope_kind:"private", participant_id:"current"});
+  manager.render();
+  assert.match(root.innerHTML, /data-native-camera-user value="current"/);
+  assert.match(root.innerHTML, /test_camera/);
+  assert.match(root.innerHTML, /update_camera_policy/);
+  assert.doesNotMatch(root.innerHTML, /first|mihome_start_login|scan_audio/);
 });

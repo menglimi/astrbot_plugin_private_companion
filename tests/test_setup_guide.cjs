@@ -110,6 +110,7 @@ function harness({status, responses = {}, targets = [], refreshedTargets = targe
     prompts,
     get html() { return html; },
     mount: options => sandbox.window.CompanionSetup.mount(node, options),
+    refresh: () => sandbox.window.CompanionSetup.refresh(),
     mountMigration: () => sandbox.window.CompanionSetup.mountMigration(node),
     promptUpgradeAtStartup: callback => sandbox.window.CompanionSetup.promptUpgradeAtStartup(callback),
     continueUpgrade: upgrade => sandbox.window.CompanionSetup.continueUpgrade(upgrade),
@@ -739,6 +740,58 @@ test('setup uses loaded providers directly for task routing', async () => {
     changes: {provider: 'secondary-model', fallback: ''}, reset: []});
   assert.ok(!page.calls.some(item => item.route === 'setup/prepare'));
   assert.match(page.html, /世界知识/);
+});
+
+test('offline profile shows saved data read-only until the bound Bot reconnects', async () => {
+  const status = {step: 'relationships', prepared: true, binding_confirmed: true, completed: ['relationships']};
+  const card = {settings: {default_nickname: '阿晴<姐姐>', interaction: '提醒休息'}};
+  const page = harness({status, responses: {'GET setup/profile': [
+    {read_only: true, offline_reason: 'host_account_offline', relationship_profile: card},
+    {relationship_profile: {...card, edit_token: 'a'.repeat(64)}},
+  ]}});
+  page.mount();
+  await settle();
+  assert.match(page.html, /历史进度 · 已标记完成/);
+  assert.match(page.html, /本地档案只读/);
+  assert.match(page.html, /Bot 账号离线/);
+  assert.match(page.html, /阿晴&lt;姐姐&gt;/);
+  assert.match(page.html, /提醒休息/);
+  assert.match(page.html, /data-setup-action="refresh"[^>]*>重新读取/);
+  assert.match(page.html, /data-setup-action="generate-profile" disabled/);
+  assert.match(page.html, /data-setup-action="complete-step" disabled/);
+  assert.doesNotMatch(page.html, /正在读取档案|host_account_offline/);
+  await page.refresh();
+  assert.doesNotMatch(page.html, /本地档案只读|历史进度|data-setup-action="generate-profile" disabled/);
+  assert.match(page.html, /从人格生成熟人卡/);
+  assert.ok(page.calls.every(call => call.method === 'GET' && call.options?.bypassCache));
+});
+
+test('offline profile counts only saved role fields and ignores default controls', async () => {
+  const status = {step: 'knowledge', prepared: true, binding_confirmed: true};
+  const role = {settings: {name: '小伴', worldview_adaptation: 'default-mode', expression_private_source_mode: 'owner'},
+    provenance: {name: {layer: 'role'}, worldview_adaptation: {layer: null}}};
+  const page = harness({status, responses: {'GET setup/profile': {
+    read_only: true, offline_reason: 'host_account_offline', role_profile: role,
+  }}});
+  page.mount();
+  await settle();
+  assert.match(page.html, /已保存 1 项/);
+  assert.match(page.html, /小伴/);
+  assert.doesNotMatch(page.html, /default-mode|expression_private_source_mode/);
+});
+
+test('offline profile without a local card explains how to reconnect and retry', async () => {
+  const status = {step: 'relationships', prepared: true, binding_confirmed: true, completed: ['relationships']};
+  const error = Object.assign(new Error('读取没有完成'), {code: 'host_platform_unavailable'});
+  const page = harness({status, responses: {'GET setup/profile': error}});
+  page.mount();
+  await settle();
+  assert.match(page.html, /历史进度 · 已标记完成/);
+  assert.match(page.html, /平台实例不可用/);
+  assert.match(page.html, /账号与会话/);
+  assert.match(page.html, /data-setup-action="refresh"[^>]*>重新读取/);
+  assert.match(page.html, /暂时跳过/);
+  assert.doesNotMatch(page.html, /正在读取档案|host_platform_unavailable|本地档案只读/);
 });
 
 test('persona drafting and acquaintance-card saving stay inside the setup guide', async () => {

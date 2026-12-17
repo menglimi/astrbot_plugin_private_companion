@@ -1007,9 +1007,8 @@ class WakeupAlarmMixin(RealityTouchCameraMixin, RealityTouchAudioMixin):
             return "已撤销现实触及音频授权，并关闭当前用户的起床语音；摄像头独立授权不受影响。", False
         if compact in {"撤销确认", "撤销授权", "取消确认", "取消授权", "撤销全部授权", "撤销现实触及授权"}:
             user.pop("reality_touch_consent", None)
-            user.pop("reality_touch_camera_consent", None)
+            self._revoke_camera_consent(user)
             user.pop("reality_touch_pending_consent", None)
-            self._reality_touch_camera_policy(user)["enabled"] = False
             alarm["enabled"] = False
             self._stop_wakeup_contact_session(user)
             self._save_data_sync()

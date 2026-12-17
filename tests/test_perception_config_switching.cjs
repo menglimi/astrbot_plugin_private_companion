@@ -63,6 +63,10 @@ function harness({withTabs = true} = {}) {
   const singleHead={id:"perceptionSingleItemHead",hidden:true};
   const singleTitle={id:"perceptionSingleItemTitle",textContent:""};
   const selections=[];
+  const editors=["camera","location","phone","mihome","health"].map(device=>({
+    id:"perception-editor-device-"+device,dataset:{perceptionDevice:device},hidden:true,
+  }));
+  const devicesMounted=[];
   const nodes=new Map([workspace,singleHead,singleTitle,...pages,...panels,...panels.flatMap(item=>item.details)].map(item=>[item.id,item]));
   const context={
     document:{getElementById:id=>nodes.get(id)||null,documentElement:{dataset:{motion:"full"}},querySelectorAll(selector){return selector==='[data-perception-single-hidden]'?[...nodes.values()].filter(node=>node.dataset&&node.dataset.perceptionSingleHidden!==undefined):[];}},
@@ -75,9 +79,12 @@ function harness({withTabs = true} = {}) {
     },
     icons(){},
   };
+  editors.forEach(editor=>nodes.set(editor.id,editor));
+  context.document.querySelector=()=>editors.find(editor=>!editor.hidden);
+  context.window.CompanionNativeExtensionPanel={mount:(_,options)=>devicesMounted.push(options.device)};
   vm.runInNewContext(`${activateSource}\nglobalThis.activatePerceptionTab=activatePerceptionTab;globalThis.closePerceptionSingle=closePerceptionSingle;`,context);
   return {activate:context.activatePerceptionTab,closeSingle:context.closePerceptionSingle,pages,panels,tabs,workspace,singleHead,singleTitle,selections,
-    environment,models,devices,health,news,balance,recall,injection};
+    environment,models,devices,health,news,balance,recall,injection,editors,devicesMounted};
 }
 
 test("dashboard selections open the matching child page and keep every configuration visible",()=>{
@@ -221,6 +228,18 @@ test("model routes still open the requested voice or image tab after navigation"
     vm.runInNewContext(`(function(){${branch}})()`,context);
     assert.deepEqual(actions,[["navigate","manage","models",undefined],["tab",`#modelWorkspace [data-model-tab="${modelTabTarget}"]`]]);
   }
+});
+
+test("device details mount independently and disappear on group navigation",()=>{
+  const view=harness();
+  for(const itemId of ["device-camera","device-phone","device-location"]){
+    view.activate("config-screen:perception-detail-device-access",{single:true,itemId});
+    assert.deepEqual(view.editors.filter(editor=>!editor.hidden).map(editor=>editor.id),["perception-editor-"+itemId]);
+  }
+  assert.deepEqual(view.devicesMounted,["camera","phone","location"]);
+  view.activate("config-screen");
+  assert.equal(view.editors.every(editor=>editor.hidden),true);
+  assert.equal(view.workspace.dataset.deviceItem,undefined);
 });
 
 test("a single board item opens only its own configuration panel",()=>{

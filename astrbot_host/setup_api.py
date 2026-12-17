@@ -2744,18 +2744,69 @@ class SetupWebAPI:
         except (ValueError, TypeError, KeyError, OSError, UnicodeError):
             return self._error("setup_model_routes_invalid", "check the selected task, providers and edit token")
 
+    @staticmethod
+    def _profile_documents(session, context, operator):
+        from companion_v2.configuration.management import RoleProfileManagement, RelationshipProfileManagement
+
+        return {
+            "role_profile": require(RoleProfileManagement(session.application, context).status(operator)),
+            "relationship_profile": require(RelationshipProfileManagement(session.application, context).status(operator)),
+        }
+
+    def _offline_profile(self, username, binding, error):
+        """Only the confirmed private window may expose a saved profile while disconnected."""
+        controller = self.controller
+        session = controller.session or controller.last_session
+        runtime = controller.runtime
+        role = self._canonical_role(binding.get("role_id"))
+        if (not binding.get("bound") or not binding.get("confirmed") or binding.get("pending")
+                or not role or binding.get("participant_id") in (None, "", "*")
+                or session is None or runtime is None or controller.authority is None
+                or controller.settings is None or binding != self._binding()):
+            raise error
+        route = (binding.get("platform_id"), binding.get("account_id"), binding["participant_id"])
+        target = next((item for item in controller.settings.targets
+                       if item.route_key == route and item.bot_id == binding.get("bot_id")), None)
+        if target is None:
+            raise error
+
+        with runtime.read_snapshot():
+            try:
+                context = controller.authority.context(target.target_id, role, read_only=True)
+            except TaskError:
+                raise error from None
+            scope = context.scope
+            if (scope.kind is not ScopeKind.PRIVATE or scope.bot_id != target.bot_id
+                    or (scope.platform, scope.account_id, scope.native_scope_id) != route
+                    or self._canonical_role(self._context_role(context)) != role):
+                raise error
+            operator = dashboard_operator(runtime, username, at=controller.now(), allow_binding=False)
+            documents = self._profile_documents(session, context, operator)
+        if binding != self._binding() or session is not (controller.session or controller.last_session):
+            raise TaskError("setup_binding_confirmation_required", "the private window changed during setup")
+        if not (self._profile_has_content(documents["role_profile"]["settings"], "knowledge")
+                or self._profile_has_content(documents["relationship_profile"]["settings"], "relationships")):
+            raise error
+        for document in documents.values():
+            document.pop("edit_token", None)
+        return {**documents, "read_only": True, "offline_reason": error.code}
+
     async def profile(self):
         try:
             username = self._admin()
-            session, context, _instruction = await self._setup_context()
+            binding = await asyncio.to_thread(self._binding)
+            try:
+                session, context, _instruction = await self._setup_context()
+            except TaskError as error:
+                if (not getattr(self.controller, "_multi_host", False)
+                        or error.code not in ("host_account_offline", "host_platform_unavailable")):
+                    raise
+                saved = await asyncio.to_thread(self._offline_profile, username, binding, error)
+                return self._response(Outcome.success(saved))
 
             def read_profile():
-                from companion_v2.configuration.management import RoleProfileManagement, RelationshipProfileManagement
                 operator = self._operator(self.controller, username)
-                return {
-                    "role_profile": require(RoleProfileManagement(session.application, context).status(operator)),
-                    "relationship_profile": require(RelationshipProfileManagement(session.application, context).status(operator)),
-                }
+                return self._profile_documents(session, context, operator)
 
             return self._response(Outcome.success(await asyncio.to_thread(read_profile)))
         except TaskError as error:

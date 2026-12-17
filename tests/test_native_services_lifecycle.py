@@ -133,6 +133,33 @@ class NativeServiceLifecycleTests(unittest.IsolatedAsyncioTestCase):
         await replacement.start()
         self.assertIs(self.registry.active_service("reality"), replacement.instance)
 
+    async def test_reality_read_policies_keep_the_running_gateway_and_settings_references(self):
+        lease = self.acquire("reality")
+        await lease.start()
+        service = lease.instance
+        original_revision = service.config.revision()
+        sessions = service._mobile_sessions
+        updates = {"camera": {"enabled": True, "index": 3}, "health": {"ttl_seconds": 7200},
+                   "mobile": {"activity_enabled": True, "activity_ttl_seconds": 300}}
+        result = await self.registry.configure_service("reality", updates, original_revision)
+        self.assertIs(self.registry.active_service("reality"), service)
+        self.assertIs(service._mobile_sessions, sessions)
+        self.assertIs(service.config["mihome"], service.mihome_config)
+        self.assertTrue(service.enable_reality_touch_camera)
+        self.assertEqual(service.reality_touch_camera_index, 3)
+        self.assertEqual(service.health_ttl_seconds, 7200)
+        self.assertEqual(service._mobile_activity_ttl(), 300)
+        with self.assertRaises(TaskError):
+            await self.registry.configure_service("reality", {"camera": {"index": 4}}, original_revision)
+        self.assertEqual(service.reality_touch_camera_index, 3)
+        result = await self.registry.configure_service("reality", {"mihome": {"control_tool": {"enable": False}}},
+                                                       result["revision"])
+        self.assertIs(self.registry.active_service("reality"), service)
+        self.assertIs(service.config["mihome"], service.mihome_config)
+        self.assertFalse(service.mihome_config["control_tool"]["enable"])
+        await self.registry.configure_service("reality", {"mobile": {"port": 18942}}, result["revision"])
+        self.assertIsNot(self.registry.service("reality"), service)
+
     async def test_configure_paused_module_keeps_it_paused_and_rejects_stale_revision(self):
         lease = self.acquire("live")
         self.repository.pause(extension_id="live", expected_revision=1, observed_at=NOW).unwrap()

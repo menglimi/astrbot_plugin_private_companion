@@ -202,6 +202,19 @@ class HostOptionsWebAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.saved), 1)
         self.assertEqual(self.refreshed, 1)
 
+    async def test_poke_repair_only_applies_to_stored_fields(self):
+        self.config["poke"] = {"back_times": 3, "replies": [], "obsolete": 1}
+        current = await self.snapshot()
+        self.assertEqual(current["poke"]["replies"], list(PokePolicy().replies))
+        self.assertEqual(self.config["poke"]["replies"], [])
+        token = current["edit_tokens"]["poke"]
+        invalid = await self.call("poke", {"edit_token": token, "changes": {"replies": []}})
+        self.assertEqual(invalid["data"]["code"], "host_options_invalid")
+        self.assertFalse(self.saved)
+        saved = await self.call("poke", {"edit_token": token, "changes": {"enabled": True}})
+        self.assertEqual(saved["status"], "ok", saved)
+        self.assertEqual(self.config["poke"], {"back_times": 3, "enabled": True})
+
     async def test_received_poke_policy_is_updated_immediately(self):
         current = await self.snapshot()
         response = await self.call("poke", {

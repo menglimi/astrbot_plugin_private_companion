@@ -94,11 +94,13 @@ class RealityTouchCameraMixin:
         return consent if isinstance(consent, dict) else {}
 
     def _reality_touch_camera_consented(self, user: dict[str, Any]) -> bool:
-        # 管理员默认可用：摄像头不再要求该用户单独确认。
-        user_id = _single_line(user.get("user_id"), 120)
-        if user_id and self._is_configured_admin_user_id(user_id):
-            return True
         consent = self._reality_touch_camera_consent(user)
+        if consent.get("confirmed") is False:
+            return False
+        # 额外授权名单只允许发起确认。宿主管理员沿用默认授权，显式撤销优先。
+        user_id = _single_line(user.get("user_id"), 120)
+        if user_id and self._host_identity(user_id).get("is_admin"):
+            return True
         capabilities = consent.get("granted_capabilities")
         return (
             consent.get("confirmed") is True
@@ -258,11 +260,10 @@ class RealityTouchCameraMixin:
             self._save_data_sync()
             return "现实触及摄像头独立授权已记录。当前仅允许按明确任务读取单帧，默认不保存原图。", False
         if compact in {"撤销摄像头授权", "撤销摄像头确认", "取消摄像头授权", "关闭摄像头授权"}:
-            user.pop("reality_touch_camera_consent", None)
+            self._revoke_camera_consent(user)
             pending = user.get("reality_touch_pending_consent")
             if isinstance(pending, dict) and pending.get("capability") == self._REALITY_TOUCH_CAMERA_CAPABILITY:
                 user.pop("reality_touch_pending_consent", None)
-            self._reality_touch_camera_policy(user)["enabled"] = False
             self._save_data_sync()
             return "已撤销现实触及摄像头授权；本机音频授权不受影响。", False
         if compact in {"摄像头状态", "查看摄像头", "查看摄像头状态"}:
@@ -285,6 +286,10 @@ class RealityTouchCameraMixin:
                     "purpose": purpose,
                 }
         return None
+
+    def _revoke_camera_consent(self, user: dict[str, Any]) -> None:
+        user["reality_touch_camera_consent"] = {"confirmed": False}
+        self._reality_touch_camera_policy(user)["enabled"] = False
 
     @staticmethod
     def _reality_touch_camera_policy(user: dict[str, Any]) -> dict[str, Any]:

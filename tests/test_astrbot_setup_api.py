@@ -979,7 +979,7 @@ class AstrBotSetupFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(missing["status"], "error", missing)
         self.assertEqual(missing["data"]["code"], "setup_binding_missing")
 
-    async def test_multi_mode_confirmation_seeds_the_first_private_target_and_persona(self):
+    async def prepare_multi_setup(self):
         await self.controller.terminate()
         self.config["staging"]["enabled"] = False
         self.config["multi_host"] = {"enabled": True, "installation_id": "setup-shared"}
@@ -990,6 +990,8 @@ class AstrBotSetupFlowTests(unittest.IsolatedAsyncioTestCase):
             self.native.persona if persona_id == "original" else None)
         self.attach_config_writer()
 
+    async def test_multi_mode_confirmation_seeds_the_first_private_target_and_persona(self):
+        await self.prepare_multi_setup()
         await self.bind_core_window()
 
         target, persona = self.config["multi_host"]["targets"][0], self.config["multi_host"]["personas"][0]
@@ -998,6 +1000,67 @@ class AstrBotSetupFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((persona["bot_id"], persona["persona_id"]), (target["bot_id"], "original"))
         self.assertIsNone(self.controller.settings_error)
         self.assertTrue(self.controller.binding_state()["configured_target"])
+
+    async def test_binding_repairs_stale_poke_options_before_saving(self):
+        self.config["poke"] = {"enabled": False, "replies": [], "back_times": 3, "retired": "old"}
+        await self.prepare_multi_setup()
+        await self.bind_core_window()
+        self.assertIsNone(self.controller.settings_error)
+        self.assertEqual(self.controller.poke_policy.back_times, 3)
+        self.assertEqual(self.config["poke"], {"enabled": False, "back_times": 3})
+        self.assertTrue(self._binding()["confirmed"])
+        self.assertEqual((await self.call("confirm_binding"))["status"], "ok")
+        self.assertEqual(len(self.config["multi_host"]["targets"]), 1)
+        self.assertEqual(self.controller.repair_legacy_config(), {})
+
+    async def test_offline_profile_uses_only_saved_confirmed_private_identity(self):
+        await self.prepare_multi_setup()
+        await self.bind_core_window()
+        started = await self.controller.start()
+        self.assertIsNone(started.failure, started.failure)
+        clients = self.native.platform.client._wsr_api_clients
+        online = (await self.call("profile"))["data"]
+        client = clients.pop("100")
+        empty = await self.call("profile")
+        self.assertEqual(empty["data"]["code"], "host_account_offline")
+        clients["100"] = client
+        payload = {"target": "relationship_profile", "operation_key": "setup-offline",
+                   "changes": {"default_nickname": "阿晴"},
+                   "edit_token": online["relationship_profile"]["edit_token"]}
+        saved = await self.call("save_profile", payload)
+        self.assertEqual(saved["status"], "ok", saved)
+        client = clients.pop("100")
+        self.assertIn("101", clients)
+        with patch.object(self.controller.runtime, "transaction", side_effect=AssertionError("unexpected write")):
+            offline = await self.call("profile")
+        self.assertEqual(offline["status"], "ok", offline)
+        data = offline["data"]
+        self.assertTrue(data["read_only"])
+        self.assertEqual(data["offline_reason"], "host_account_offline")
+        self.assertEqual(data["relationship_profile"]["settings"]["default_nickname"], "阿晴")
+        for key in ("role_profile", "relationship_profile"):
+            self.assertNotIn("edit_token", data[key])
+        denied = await self.call("save_profile", {**payload, "changes": {"default_nickname": "修改"}})
+        self.assertEqual(denied["data"]["code"], "host_account_offline")
+        draft = await self.call("profile_draft")
+        self.assertEqual(draft["data"]["code"], "host_account_offline")
+        with patch.object(self.native, "get_platform_inst", return_value=None):
+            missing = await self.call("profile")
+            self.assertEqual(missing["data"]["offline_reason"], "host_platform_unavailable")
+        with patch.object(self.api, "_binding", return_value={**self._binding(), "bot_id": "other-bot"}):
+            rejected = await self.call("profile")
+            self.assertEqual(rejected["data"]["code"], "host_account_offline")
+        with patch.object(self.api, "_binding", return_value={**self._binding(), "role_id": "other-role"}):
+            rejected = await self.call("profile")
+            self.assertEqual(rejected["data"]["code"], "host_account_offline")
+        with patch.object(self.api, "_binding", return_value={**self._binding(), "pending": True}):
+            rejected = await self.call("profile")
+            self.assertEqual(rejected["data"]["code"], "setup_binding_confirmation_required")
+        clients["100"] = client
+        restored = (await self.call("profile"))["data"]
+        self.assertFalse(restored.get("read_only"))
+        self.assertIn("edit_token", restored["relationship_profile"])
+        self.assertEqual(restored["relationship_profile"]["settings"]["default_nickname"], "阿晴")
 
     async def test_proactive_diagnostic_target_uses_current_core_identity_and_rejects_ambiguity(self):
         await self.controller.terminate()

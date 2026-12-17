@@ -15,6 +15,7 @@ from companion_v2.conversation.flow import ConversationPolicy
 from companion_v2.conversation.forwards.models import (DEFAULT_MAX_NODES, MAX_DEPTH, MAX_FORWARDS, MAX_NODES,
                                                         ForwardIntakePolicy)
 from companion_v2.conversation.history_compaction import CompactionConfig
+from companion_v2.conversation.pokes import PokePolicy
 from companion_v2.conversation.segmentation import SegmentationPolicy
 from companion_v2.conversation.tool_result_condenser import (
     CONSERVATIVE_LOSSLESS_MAX_CONDENSED_CHARS,
@@ -354,6 +355,37 @@ def normalize_legacy_model_fallback_ids(config: dict[str, Any]) -> bool:
     return False
 
 
+def read_stored_poke(value: object) -> tuple[PokePolicy, dict[str, Any]]:
+    """Recover saved options without weakening validation of new edits."""
+    if not isinstance(value, dict):
+        return PokePolicy(), {}
+    section = dict(value)
+    try:
+        return PokePolicy.parse(section), section
+    except ValueError:
+        pass
+
+    # A valid pair can lie entirely outside the default pacing interval.
+    pacing = {key: section.pop(key) for key in ("poke_pacing_min_ms", "poke_pacing_max_ms")
+              if key in section}
+    try:
+        PokePolicy.parse(pacing)
+        cleaned = pacing
+    except ValueError:
+        # Try each bound with the default for its broken counterpart.
+        section.update(pacing)
+        cleaned = {}
+    for key, item in section.items():
+        if key == "replies" and isinstance(item, list):
+            item = [line for line in item if type(line) is str and line.strip() and len(line) <= 120][:20]
+        try:
+            PokePolicy.parse({**cleaned, key: item})
+        except ValueError:
+            continue
+        cleaned[key] = item
+    return PokePolicy.parse(cleaned), cleaned
+
+
 def repair_host_policy_sections(config: dict[str, Any]) -> dict[str, list[str]]:
     """Drop known-but-invalid legacy policy values and migrate legacy model fallbacks.
 
@@ -368,6 +400,13 @@ def repair_host_policy_sections(config: dict[str, Any]) -> dict[str, list[str]]:
     repaired: dict[str, list[str]] = {}
     if normalize_legacy_model_fallback_ids(config):
         repaired["model"] = ["fallback_provider_ids"]
+    if "poke" in config:
+        original = config["poke"]
+        _, cleaned = read_stored_poke(original)
+        if original != cleaned:
+            config["poke"] = cleaned
+            repaired["poke"] = ([key for key in original if key not in cleaned or original[key] != cleaned[key]]
+                                if isinstance(original, dict) else ["<section>"])
     for name, policy_type in (("segmentation", SegmentationPolicy),
                               ("voice_reply", VoiceReplyPolicy)):
         if name not in config:

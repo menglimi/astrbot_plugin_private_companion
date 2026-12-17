@@ -141,9 +141,9 @@ window.CompanionQuickstartWizard = (() => {
   };
 
   const product = () => window.CompanionProduct;
-  const req = (method, route, body) => {
+  const req = (method, route, body, options) => {
     const p = product();
-    if (typeof p?.request === "function") return p.request(method, route, body);
+    if (typeof p?.request === "function") return p.request(method, route, body, options);
     const bridge = p?.bridgeNow?.() || window.AstrBotPluginPage;
     if (!bridge) return Promise.reject(new Error("bridge_unavailable"));
     return method === "GET" ? bridge.apiGet(route, body) : bridge.apiPost(route, body);
@@ -463,7 +463,12 @@ window.CompanionQuickstartWizard = (() => {
           }
         }
       } else {
-        const profileRes = await req("GET", "setup/profile").catch(() => null);
+        const profileRes = await req("GET", "setup/profile", undefined, {bypassCache: true});
+        if (profileRes?.read_only) {
+          state.bad = true;
+          state.notice = "当前只能查看本地档案。请检查绑定的 Bot 账号和平台连接，上线后再保存称呼与角色名。";
+          return;
+        }
         const roleTok = profileRes?.role_profile?.edit_token;
         const relTok = profileRes?.relationship_profile?.edit_token;
         if (wantRole && roleTok) {

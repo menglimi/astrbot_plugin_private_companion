@@ -25,7 +25,7 @@ from astrbot_host.service_balance import (
     propagate_balance_port,
 )
 from companion_v2.model_gateway.pricing import PricingSettingsStore
-from companion_v2.model_gateway.quota import QuotaStationStore
+from companion_v2.model_gateway.quota import QuotaSnapshot, QuotaStationStore
 from companion_v2.storage.backup import LEGACY_PRESERVES, OWNED_ROOT_DIRECTORIES, SECRET_KEYS
 from tests.test_quota_domain_and_adapters import PNG_BYTES, _FakeResponse, _mock_factory
 
@@ -121,6 +121,73 @@ def _make_controller(tmp_dir: str, *, config: dict | None = None, providers: lis
 
 
 class QuotaServiceAndBalanceBridgeTests(unittest.TestCase):
+    def test_siliconflow_cn_reuses_live_semantic_keys_without_balance_or_alerts(self):
+        async def run():
+            with tempfile.TemporaryDirectory() as tmp:
+                ctrl = _make_controller(tmp)
+                base = "https://api.siliconflow.cn/v1"
+                embedding = {
+                    "id": "sf-embed", "provider_type": "embedding", "embedding_model": "BAAI/bge-m3",
+                    "embedding_api_base": base + "/embeddings", "embedding_api_key": "embed-original",
+                }
+                rerank = {
+                    "id": "sf-rerank", "provider_type": "rerank", "rerank_model": "BAAI/bge-reranker-v2-m3",
+                    "rerank_api_base": base + "/rerank", "rerank_api_key": ["rerank-current"],
+                }
+                ctrl.context.provider_manager.providers_config.extend([embedding, rerank])
+                factory, calls = _mock_factory({
+                    ("GET", base + "/models"): _FakeResponse(200, {"object": "list", "data": []}),
+                })
+                service = get_quota_watch_service(ctrl, Path(tmp), session_factory=factory)
+                payload = service.get_dashboard_payload()
+                choices = {item["id"]: item for item in payload["astrbot_providers"]}
+                self.assertEqual(choices["sf-embed"]["models_preview"], ["BAAI/bge-m3"])
+                self.assertIn("sf-rerank", choices)
+                self.assertNotIn("embed-original", json.dumps(payload))
+                detected = await service.detect(astrbot_provider_id="sf-embed")
+                self.assertEqual(detected["adapter_id"], "siliconflow")
+                self.assertEqual(detected["normalized_url"], "https://api.siliconflow.cn")
+                draft = {
+                    "id": "sf", "name": "硅基流动", "adapter_id": "siliconflow",
+                    "source_mode": "astrbot_provider", "astrbot_provider_id": "sf-embed",
+                    "auth_token": "stale-override", "participate_in_awareness": True,
+                }
+                result = await service.test_draft(draft)
+                self.assertTrue(result["snapshot"]["ok"])
+                self.assertIsNone(result["snapshot"]["remaining"])
+                self.assertEqual(calls[-1][2]["headers"]["Authorization"], "Bearer embed-original")
+                embedding["embedding_api_key"] = "rotated.v2_test"
+                await service.test_draft(draft)
+                self.assertEqual(calls[-1][2]["headers"]["Authorization"], "Bearer rotated.v2_test")
+                await service.test_draft({**draft, "astrbot_provider_id": "sf-rerank"})
+                self.assertEqual(calls[-1][2]["headers"]["Authorization"], "Bearer rerank-current")
+                self.assertEqual(len(calls), 3)
+                embedding["embedding_api_key"] = ""
+                missing = await service.test_draft(draft)
+                self.assertEqual(missing["snapshot"]["error_code"], "missing_credentials")
+                self.assertEqual(len(calls), 3)
+
+                saved, _, _, edit = service.upsert_station(payload["edit_token"], draft)
+                self.assertFalse(saved.auth_token)
+                service.snapshot_cache.put(
+                    QuotaSnapshot(station_id="sf", ok=True, remaining=0.1, display_type="CNY"),
+                    updated_at=ctrl.now().isoformat(),
+                )
+                dashboard = service.get_dashboard_payload()
+                self.assertTrue(dashboard["stations"][0]["key_check_only"])
+                self.assertNotIn("sf", dashboard["snapshots"])
+                self.assertEqual(dashboard["summary"]["cny_station_count"], 0)
+                self.assertIsNone(configured_balance_port({}, runtime_root=tmp, controller=ctrl))
+                service.upsert_station(edit, {
+                    "id": "ds", "name": "DeepSeek", "adapter_id": "deepseek",
+                    "source_mode": "astrbot_provider", "astrbot_provider_id": "deepseek_official",
+                    "participate_in_awareness": True,
+                })
+                port = configured_balance_port({}, runtime_root=tmp, controller=ctrl)
+                self.assertEqual([st.id for st in port._participating()[1]], ["ds"])
+
+        asyncio.run(run())
+
     def test_legacy_service_balance_projection_for_newapi_and_script(self):
         legacy_newapi = project_legacy_service_balance({
             "service_balance": {

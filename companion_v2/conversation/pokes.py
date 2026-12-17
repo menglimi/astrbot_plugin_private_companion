@@ -4,7 +4,6 @@ import asyncio
 from dataclasses import dataclass
 from datetime import timedelta
 from logging import getLogger
-from math import isfinite
 import random
 from time import monotonic
 
@@ -237,7 +236,7 @@ class PokePolicy:
 
         def probability(name, default):
             number = value.get(name, default)
-            if type(number) not in (int, float) or not isfinite(number) or not 0 <= number <= 1:
+            if type(number) not in (int, float) or not 0 <= number <= 1:
                 raise ValueError("poke probability must be between zero and one")
             return float(number)
 

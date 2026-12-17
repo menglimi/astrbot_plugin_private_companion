@@ -542,6 +542,7 @@ class MultiHostTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
         config = multi_config()
         config["segmentation"] = {"enabled": False, "max_segments": "not-an-int"}
         config["voice_reply"] = {"probability": 0.5, "trigger_mode": "retired-mode"}
+        config["poke"] = {"replies": [], "enabled": True, "back_times": 2}
         controller = self.make_controller(config)
         # Mapping parsing tolerates optional policy sections; the startup
         # repair still normalizes and persists them.
@@ -551,7 +552,7 @@ class MultiHostTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
         controller.save_plugin_config = lambda candidate: saved.append(deepcopy(candidate))
         repaired = controller.repair_legacy_config()
 
-        self.assertEqual(repaired, {"segmentation": ["max_segments"],
+        self.assertEqual(repaired, {"poke": ["replies"], "segmentation": ["max_segments"],
                                     "voice_reply": ["trigger_mode"]})
         self.assertIsNone(controller.settings_error)
         self.assertFalse(controller.settings.common.segmentation.enabled)
@@ -559,6 +560,8 @@ class MultiHostTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
         self.assertTrue(saved)
         self.assertNotIn("max_segments", saved[-1]["segmentation"])
         self.assertNotIn("trigger_mode", saved[-1]["voice_reply"])
+        self.assertEqual(saved[-1]["poke"], {"enabled": True, "back_times": 2})
+        self.assertEqual(controller.poke_policy.back_times, 2)
 
     def test_repair_legacy_config_migrates_string_model_fallback_provider_ids_idempotently(self):
         config = multi_config()
@@ -1430,6 +1433,10 @@ class MultiHostTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
                                (controller.authority.context_key(target, canonical_role),))
         controller.authority.write(controller.authority.context_key(target, alias), scope.document())
 
+        with controller.runtime.read_snapshot():
+            previous = controller.authority.context(target.target_id, canonical_role, read_only=True)
+        self.assertEqual(previous.role_binding.role, old_role)
+        self.assertEqual(previous.scope.key, scope.key)
         context = controller.authority.context(target.target_id, canonical_role)
         self.assertEqual(context.role_binding.role.subject_id, canonical_role)
         self.assertEqual(context.scope.key, scope.key)

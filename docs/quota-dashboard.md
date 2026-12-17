@@ -30,12 +30,14 @@
 | `newapi_user_id` | NewAPI 衍生站 / 需用户 ID 站 | 访问令牌 + 用户 ID 请求头（支持一次性登录换取） | 同上，自动兼容 `New-Api-User` / `Rix-Api-User` / `Veloera-User` |
 | `deepseek` | DeepSeek 官方 | 模型 API Key（可零配置复用 AstrBot） | CNY / USD 余额、赠送与充值明细 |
 | `openrouter` | OpenRouter 官方 | API Key（可零配置复用 AstrBot） | 余额、已用、总额（优先 `/credits`，自动回退 `/auth/key`） |
-| `siliconflow` | 硅基流动官方 | API Key（可零配置复用 AstrBot） | 可用余额、赠送余额与总余额（CNY） |
+| `siliconflow` | 硅基流动官方 | 可复用 AstrBot 对话、向量和重排供应商的当前 API Key | 国内站通过 `GET /v1/models` 验证密钥，余额请在控制台查看。国际站沿用原有余额查询。 |
 | `moonshot` | 月之暗面（Kimi）官方 | API Key（可零配置复用 AstrBot） | 可用余额、代金券与现金余额（CNY） |
 | `sub2api` | Sub2API / 订阅中转站 | API Key（可复用 AstrBot） | 剩余额度、总额、已用与套餐信息 |
 | `openai_billing` | OpenAI 兼容账单接口 | API Key（可复用 AstrBot） | 兼容 `/dashboard/billing` 总额与已用查询 |
 | `custom_script` | 自定义脚本 | QuickJS 沙盒模板变量 | 任意自定义 HTTP + JSON 提取 |
 | `unsupported_official` | 不提供公开余额接口的官方平台 | — | 对 Anthropic / Gemini / xAI 等给出明确说明 |
+
+硅基流动国内站在 2026 年 12 月 9 日 20 点前创建的旧版 Key 将于 2027 年 1 月 1 日失效。请在[密钥管理](https://cloud.siliconflow.cn/account/ak)创建新版 Key，更新对应的 AstrBot 供应商或手动配置的站点，然后在额度看板验证连接。国内站只参与健康检查，余额汇总和低余额提醒会跳过该站。[官方公告](https://docs.siliconflow.cn/docs/release-notes/overview)
 
 ## 三、汇率汇总、双单位切换与套餐余量
 

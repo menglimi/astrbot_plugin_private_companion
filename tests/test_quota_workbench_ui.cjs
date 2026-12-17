@@ -402,6 +402,31 @@ test("Quota tab mounts cleanly, renders 4 KPIs with FX breakdown, station cards,
   h.page.unmount();
 });
 
+test("SiliconFlow CN shows a successful key check without an unlimited or zero balance", async () => {
+  const h = quotaHarness();
+  h.page.mount(h.root, { initialTab: "quota" });
+  await flush();
+  h.requests.find(r => r.route === "model/quota").resolve(sampleQuotaPayload({
+    stations: [{
+      id: "sf", name: "硅基流动", adapter_id: "siliconflow", enabled: true,
+      source_mode: "manual", base_url: "https://api.siliconflow.cn/v1",
+      key_check_only: true, participate_in_awareness: true,
+    }],
+    snapshots: { sf: { ok: true, remaining: null, display_type: "CNY" } },
+    awareness: { mode: "primary", primary_station_id: "sf" },
+    summary: {
+      display_currency: "CNY", usd_cny_rate: 7.2, total_stations: 1, ok_count: 1,
+      fiat_remaining: 0, health_by_id: { sf: "normal" },
+    },
+  }));
+  await flush();
+  const html = h.root.innerHTML;
+  assert.match(html, /密钥可用/);
+  assert.match(html, /重新验证/);
+  assert.doesNotMatch(html, /不限额|¥0\.00|主站 · 硅基流动|data-qw-set-primary="sf"|data-qw-threshold-open="sf"/);
+  h.page.unmount();
+});
+
 test("2-step wizard supports AstrBot provider import, hides redundant key on official reuse, and saves cleanly", async () => {
   const h = quotaHarness();
   h.page.mount(h.root, { initialTab: "quota" });

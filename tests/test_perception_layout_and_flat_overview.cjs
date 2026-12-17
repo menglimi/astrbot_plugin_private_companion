@@ -230,13 +230,13 @@ test("感知单项预览（外部资讯及同级视图）：慷慨滚屏 + 一�
     "非 3 列奇数摘要卡（如外部资讯第 5 卡）末卡应自动通栏消除右侧空白");
   assert.match(semanticCss, /\.health-preview-section:last-child:nth-child\(odd\)\{grid-column:1 \/ -1\}/,
     "运动健康奇数分区末卡应自动通栏消除空白");
-  assert.match(semanticCss, /\.perception-preview-material-list\{[^}]*max-height:clamp\(380px,56vh,620px\);overflow-y:auto;overscroll-behavior:auto/,
-    "单项内容预览列表默认滚屏高度应放宽至 clamp(380px, 56vh, 620px) 且不截断外层页面滚轮");
+  assert.match(semanticCss, /\.perception-preview-material-list\{[^}]*max-height:clamp\(380px,56dvh,620px\);overflow-y:auto;overscroll-behavior:auto/,
+    "单项内容预览列表默认滚屏高度应放宽至 clamp(380px, 56dvh, 620px) 且不截断外层页面滚轮");
   assert.match(semanticCss, /\.perception-preview-material-list\.is-expanded\{max-height:none;overflow:visible/,
     "点击展开全部后应彻底解除内层限高随主页面自然滚动");
-  assert.match(semanticCss, /\.health-preview-section ul\{[^}]*max-height:clamp\(260px,38vh,420px\)[^}]*overscroll-behavior:auto/,
+  assert.match(semanticCss, /\.health-preview-section ul\{[^}]*max-height:clamp\(260px,38dvh,420px\)[^}]*overscroll-behavior:auto/,
     "运动健康预览分区内层列表高度应放宽并不截留滚轮");
-  assert.match(subpagesCss, /\.hw-health-summary pre\{[^}]*max-height:clamp\(360px,50vh,560px\)[^}]*overscroll-behavior:auto/,
+  assert.match(subpagesCss, /\.hw-health-summary pre\{[^}]*max-height:clamp\(360px,50dvh,560px\)[^}]*overscroll-behavior:auto/,
     "健康感知原文摘要预格式化区应放宽高度并不截留滚轮");
 
   const flush = () => new Promise(resolve => setImmediate(resolve));

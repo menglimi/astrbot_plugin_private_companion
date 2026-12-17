@@ -582,15 +582,15 @@ class QuotaAdaptersAndDetectorTests(unittest.TestCase):
             self.assertTrue(ors.is_key_scoped)
             self.assertAlmostEqual(ors.remaining, 15.25)
 
-            # SiliconFlow
+            # SiliconFlow international still uses the balance protocol.
             f_sf, _ = _mock_factory({
-                ("GET", "https://api.siliconflow.cn/v1/user/info"): _FakeResponse(
+                ("GET", "https://api.siliconflow.com/v1/user/info"): _FakeResponse(
                     200, {"data": {"name": "tester", "balance": "3.0", "chargeBalance": "17.0", "totalBalance": "20.0"}}
                 ),
             })
             sfs = await reg.get("siliconflow").probe(
-                QuotaStationSpec(id="sf", name="硅基流动", adapter_id="siliconflow", base_url="https://api.siliconflow.cn/v1"),
-                AdapterProbeContext(base_url="https://api.siliconflow.cn/v1", astrbot_api_key="sf-tok", session_factory=f_sf),
+                QuotaStationSpec(id="sf", name="硅基流动", adapter_id="siliconflow", base_url="https://api.siliconflow.com/v1"),
+                AdapterProbeContext(base_url="https://api.siliconflow.com/v1", astrbot_api_key="sf-tok", session_factory=f_sf),
             )
             self.assertTrue(sfs.ok)
             self.assertAlmostEqual(sfs.remaining, 20.0)
@@ -662,6 +662,31 @@ class QuotaAdaptersAndDetectorTests(unittest.TestCase):
             self.assertAlmostEqual(sc.remaining, 12.34)
             self.assertEqual(sc.display_type, "CNY")
             self.assertEqual(sc.group_name, "自定义")
+
+        asyncio.run(run())
+
+    def test_siliconflow_cn_manual_key_check_errors(self):
+        async def run():
+            url = "https://api.siliconflow.cn/v1/user/info"
+            spec = QuotaStationSpec(id="sf", name="硅基流动", adapter_id="siliconflow", base_url=url)
+            adapter = default_registry().get("siliconflow")
+            for status, code, hint in (
+                (401, "auth_failed", "新版 API Key"),
+                (403, "auth_failed", "权限"),
+                (200, "invalid_response", ""),
+            ):
+                with self.subTest(status=status):
+                    factory, calls = _mock_factory({
+                        ("GET", "https://api.siliconflow.cn/v1/models"): _FakeResponse(
+                            status, {"data": {}, "message": "private-upstream-text"},
+                        ),
+                    })
+                    ctx = AdapterProbeContext(base_url=url, auth_token="manual-test", session_factory=factory)
+                    snap = await adapter.probe(spec, ctx)
+                    self.assertEqual(snap.error_code, code)
+                    self.assertIn(hint, snap.repair_hint)
+                    self.assertNotIn("private-upstream-text", snap.error)
+                    self.assertEqual(calls[0][2]["headers"]["Authorization"], "Bearer manual-test")
 
         asyncio.run(run())
 

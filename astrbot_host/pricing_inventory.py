@@ -106,6 +106,8 @@ def _extract_candidate_models(entry: dict[str, Any], primary_model: str) -> list
 def collect_provider_inventory(
     controller: Any,
     session: Any = None,
+    *,
+    include_siliconflow_semantic: bool = False,
 ) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
     """Discover configured & loaded AstrBot providers and suppliers.
 
@@ -161,12 +163,25 @@ def collect_provider_inventory(
         if pid in providers_by_id:
             continue
         provider_type = str(prov.get("provider_type") or "chat_completion").strip()
-        if provider_type and provider_type != "chat_completion":
-            continue
-
         source_id = str(prov.get("provider_source_id") or "").strip()
         source_entry = suppliers_by_id.get(source_id) if source_id else None
         merged = {**(source_entry or {}), **prov}
+
+        if provider_type and provider_type != "chat_completion":
+            if not include_siliconflow_semantic or provider_type not in ("embedding", "rerank"):
+                continue
+            # AstrBot stores each semantic provider's credentials under its own
+            # prefix. Keep the bindings independent even when they share a key.
+            endpoint = prov.get(f"{provider_type}_api_base") or prov.get("api_base") or prov.get("base_url")
+            if official_vendor_for_api_base(endpoint) != "siliconflow":
+                continue
+            merged = {
+                **prov,
+                "api_base": endpoint,
+                "key": prov.get(f"{provider_type}_api_key", prov.get("key", prov.get("api_key"))),
+                "model": prov.get(f"{provider_type}_model") or prov.get("model"),
+            }
+            source_id = ""
 
         primary_model = _extract_model_name(merged)
         candidates = _extract_candidate_models(merged, primary_model)
