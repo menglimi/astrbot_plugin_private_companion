@@ -6,11 +6,83 @@ incremental content is offered only to the reply owner's structured decoder.
 """
 
 from contextlib import aclosing
+import copy
 from inspect import isawaitable, Parameter, signature
 from time import perf_counter
 from types import SimpleNamespace
 
 from .native import native_id
+
+
+def _is_plain_component(comp) -> bool:
+    if not isinstance(getattr(comp, "text", None), str):
+        return False
+    kind = getattr(comp, "type", None)
+    kind_value = getattr(kind, "value", kind)
+    if kind_value == "Plain":
+        return True
+    return type(comp).__name__ == "Plain"
+
+
+def _clone_plain_with_text(comp, text: str):
+    try:
+        cloned = copy.copy(comp)
+        cloned.text = text
+        return cloned
+    except Exception:
+        pass
+    try:
+        return type(comp)(text=text)
+    except Exception:
+        pass
+    try:
+        return type(comp)(text)
+    except Exception:
+        pass
+    try:
+        comp.text = text
+    except Exception:
+        pass
+    return comp
+
+
+def _coalesce_plain_chain(chain) -> tuple[bool, bool, str | None]:
+    """Merge consecutive Plain components in ``chain.chain`` without inserting spaces.
+
+    Returns ``(changed, plain_only, coalesced_plain_text)``. Non-Plain components
+    keep their exact positions so mixed text/image/tool chains stay intact.
+    """
+    components = getattr(chain, "chain", None)
+    if not isinstance(components, list) or len(components) < 2:
+        return False, False, None
+    has_adjacent_plain = any(
+        _is_plain_component(left) and _is_plain_component(right)
+        for left, right in zip(components, components[1:])
+    )
+    if not has_adjacent_plain:
+        return False, False, None
+    merged = []
+    idx = 0
+    total = len(components)
+    while idx < total:
+        comp = components[idx]
+        if not _is_plain_component(comp):
+            merged.append(comp)
+            idx += 1
+            continue
+        run_texts = [comp.text]
+        end = idx + 1
+        while end < total and _is_plain_component(components[end]):
+            run_texts.append(components[end].text)
+            end += 1
+        if len(run_texts) > 1:
+            merged.append(_clone_plain_with_text(comp, "".join(run_texts)))
+        else:
+            merged.append(comp)
+        idx = end
+    chain.chain = merged
+    plain_only = len(merged) == 1 and _is_plain_component(merged[0])
+    return True, plain_only, merged[0].text if plain_only else None
 
 
 def _response_id(chunk):
@@ -208,6 +280,11 @@ class NativeStreamAccumulator:
     @staticmethod
     def _chunk_text(item):
         chain = getattr(item, "result_chain", None)
+        components = getattr(chain, "chain", None)
+        if isinstance(components, list) and components:
+            plain_texts = [comp.text for comp in components if _is_plain_component(comp)]
+            if plain_texts:
+                return "".join(plain_texts)
         getter = getattr(chain, "get_plain_text", None)
         if callable(getter):
             text = getter()
@@ -215,6 +292,49 @@ class NativeStreamAccumulator:
                 return text
         text = getattr(item, "completion_text", None)
         return text if isinstance(text, str) else ""
+
+    @staticmethod
+    def _normalize_final_text(final, text_parts):
+        """Defend against legacy AstrBot Core joining consecutive Plain SSE chunks with spaces."""
+        chain = getattr(final, "result_chain", None)
+        coalesced, plain_only, merged_plain = _coalesce_plain_chain(chain) if chain is not None else (False, False, None)
+        joined_chunks = "".join(text_parts) if text_parts else ""
+        has_tools = bool(getattr(final, "tools_call_name", None))
+        if coalesced:
+            if plain_only and merged_plain is not None:
+                target_text = joined_chunks if (text_parts and joined_chunks == merged_plain) else merged_plain
+                if getattr(final, "completion_text", None) != target_text:
+                    try:
+                        final.completion_text = target_text
+                    except Exception:
+                        pass
+            else:
+                getter = getattr(chain, "get_plain_text", None)
+                if callable(getter):
+                    expected = getter()
+                    if isinstance(expected, str) and getattr(final, "completion_text", None) != expected:
+                        try:
+                            final.completion_text = expected
+                        except Exception:
+                            pass
+            return
+        current = getattr(final, "completion_text", None)
+        if not has_tools and text_parts:
+            if not current:
+                try:
+                    final.completion_text = joined_chunks
+                except Exception:
+                    pass
+            elif (
+                len(text_parts) > 1
+                and isinstance(current, str)
+                and current == " ".join(text_parts)
+                and current != joined_chunks
+            ):
+                try:
+                    final.completion_text = joined_chunks
+                except Exception:
+                    pass
 
     @staticmethod
     def _filter_kwargs(fn, kwargs):
@@ -357,13 +477,7 @@ class NativeStreamAccumulator:
                 except Exception:
                     pass
             self._preserve_raw_candidates(final, last_candidate_raw, last_raw)
-            if (not getattr(final, "completion_text", None)
-                    and not getattr(final, "tools_call_name", None)
-                    and text_parts):
-                try:
-                    final.completion_text = "".join(text_parts)
-                except Exception:
-                    pass
+            self._normalize_final_text(final, text_parts)
             return final
 
         if self.chunks > 0:

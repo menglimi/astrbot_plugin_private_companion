@@ -2079,6 +2079,23 @@ class ProactiveContacts:
         if request.owner != GROUP:
             return
         self._record_reminder_delivery_failure(request, reason=reason)
+        if request.sequence > 0 and request.context.scope.kind is ScopeKind.PRIVATE:
+            row = self.runtime.read_one(
+                "SELECT record_json FROM proactive_contacts WHERE contact_id = ?",
+                (request.source_ref,),
+            )
+            if row is not None:
+                try:
+                    data = json.loads(row["record_json"])
+                except (TypeError, ValueError):
+                    data = None
+                if isinstance(data, dict):
+                    self._consume_morning_rest_backlog(
+                        request.context,
+                        data,
+                        contact_id=request.source_ref,
+                        delivery_id=request.delivery_id,
+                    )
 
     def _record_reminder_delivery_failure(self, request, *, reason: str = "delivery_failed"):
         reminder_events = getattr(self.schedule, "reminder_events", None) if self.schedule is not None else None
@@ -4040,6 +4057,26 @@ class ProactiveContacts:
             raise TaskError("contact_draft_unavailable", "original contact spacing mode changed")
         return part_gap_seconds(settings, part_text, f"{contact_id}:{sequence}")
 
+    def _consume_morning_rest_backlog(self, context, data, *, contact_id: str, delivery_id: str) -> bool:
+        """Consume held private rest backlog once a morning/wake catch-up contact has been delivered."""
+        if context.scope.kind is not ScopeKind.PRIVATE or not isinstance(data, dict):
+            return False
+        if data.get("decision") == "skip":
+            return False
+        morning_marker = (data.get("automatic_origin") or {}).get("morning_event")
+        if not (isinstance(morning_marker, dict)
+                and morning_marker.get("action") in ("role_morning", "wake_backlog")):
+            return False
+        try:
+            from companion_v2.role_work.life import rest_gate
+            return bool(rest_gate.consume(self.runtime, context, now=self.tasks.now(), force=True))
+        except Exception as error:
+            logger.warning(
+                "V2 proactive wake backlog consume failed contact=%s delivery=%s error_type=%s",
+                contact_id, delivery_id, type(error).__name__,
+            )
+            return False
+
     def delivery_confirmed(self, delivery_id):
         """Queue one next part after a trusted receipt, or recover the same step after restart."""
         try:
@@ -4065,6 +4102,12 @@ class ProactiveContacts:
                 except Exception as error:
                     logger.warning("V2 proactive expression receipt unavailable: %s", type(error).__name__)
             if original.sequence == len(parts) - 1:
+                self._consume_morning_rest_backlog(
+                    original.context,
+                    data,
+                    contact_id=original.source_ref,
+                    delivery_id=delivery_id,
+                )
                 reminder_marker = reminder_voice_marker(data.get("automatic_origin"))
                 reminder_events = (
                     getattr(self.schedule, "reminder_events", None)
@@ -4088,40 +4131,57 @@ class ProactiveContacts:
                 )
             if (original.sequence == len(parts) - 1 or self.tasks.now() >= deadline
                     or data.get("interrupted_at")):
+                if original.sequence < len(parts) - 1:
+                    self._consume_morning_rest_backlog(
+                        original.context,
+                        data,
+                        contact_id=original.source_ref,
+                        delivery_id=delivery_id,
+                    )
                 return False
             router = getattr(self.delivery, "private_account_router", None)
             actual = router.actual_context(delivery_id) if router is not None else None
+            stopped_mid_burst = False
             with self.runtime.transaction() as connection:
                 if (contact_window_input_changed(self.runtime, original.context, data)
                         or (actual is not None and contact_window_input_changed(self.runtime, actual, data))):
                     connection.execute("""UPDATE proactive_contacts
                         SET record_json = json_set(record_json, '$.interrupted_at', ?)
                         WHERE contact_id = ?""", (stamp(self.tasks.now()), original.source_ref))
-                    return False
-                previous_at, previous_text = None, ""
-                for sequence in range(len(parts)):
-                    probe = self._part_request(original.source_ref, original.context, data, sequence, opened_at)
-                    current = self.runtime.read_one("SELECT * FROM background_deliveries WHERE delivery_id = ?",
-                                                    (probe.delivery_id,))
-                    if current is not None:
-                        saved = DeliveryRequest.restore(current["request_json"])
-                        if (saved.sequence != sequence or saved.part_count != len(parts)
-                                or saved.payload_hash != parts[sequence]["payload_hash"]):
-                            raise TaskError("contact_delivery_changed", "queued contact part no longer matches its draft")
-                        if current["state"] != "delivered":
+                    stopped_mid_burst = True
+                else:
+                    previous_at, previous_text = None, ""
+                    for sequence in range(len(parts)):
+                        probe = self._part_request(original.source_ref, original.context, data, sequence, opened_at)
+                        current = self.runtime.read_one("SELECT * FROM background_deliveries WHERE delivery_id = ?",
+                                                        (probe.delivery_id,))
+                        if current is not None:
+                            saved = DeliveryRequest.restore(current["request_json"])
+                            if (saved.sequence != sequence or saved.part_count != len(parts)
+                                    or saved.payload_hash != parts[sequence]["payload_hash"]):
+                                raise TaskError("contact_delivery_changed", "queued contact part no longer matches its draft")
+                            if current["state"] != "delivered":
+                                return False
+                            previous_at = datetime.fromisoformat(current["delivered_at"])
+                            previous_text = parts[sequence]["text"]
+                            continue
+                        if sequence == 0 or previous_at is None:
                             return False
-                        previous_at = datetime.fromisoformat(current["delivered_at"])
-                        previous_text = parts[sequence]["text"]
-                        continue
-                    if sequence == 0 or previous_at is None:
-                        return False
-                    gap = self._part_gap(data, parts[sequence]["text"] or previous_text, original.source_ref, sequence)
-                    due_at = max(self.tasks.now(), previous_at + timedelta(seconds=gap))
-                    if due_at >= deadline:
-                        return False
-                    request = self._part_request(original.source_ref, original.context, data, sequence, due_at)
-                    require(self.delivery.queue(request))
-                    return True
+                        gap = self._part_gap(data, parts[sequence]["text"] or previous_text, original.source_ref, sequence)
+                        due_at = max(self.tasks.now(), previous_at + timedelta(seconds=gap))
+                        if due_at >= deadline:
+                            stopped_mid_burst = True
+                            break
+                        request = self._part_request(original.source_ref, original.context, data, sequence, due_at)
+                        require(self.delivery.queue(request))
+                        return True
+            if stopped_mid_burst:
+                self._consume_morning_rest_backlog(
+                    original.context,
+                    data,
+                    contact_id=original.source_ref,
+                    delivery_id=delivery_id,
+                )
             return False
         except (TaskError, ValueError, KeyError, TypeError) as error:
             code = getattr(error, "code", type(error).__name__)
@@ -5253,14 +5313,13 @@ class ProactiveContacts:
             if data.get("decision") != "send":
                 return None
             is_private = original.context.scope.kind is ScopeKind.PRIVATE
-            morning_marker = (data.get("automatic_origin") or {}).get("morning_event")
-            if (is_private and isinstance(morning_marker, dict)
-                    and morning_marker.get("action") in ("role_morning", "wake_backlog")):
-                try:
-                    from companion_v2.role_work.life import rest_gate
-                    rest_gate.consume(self.runtime, original.context, now=self.tasks.now())
-                except Exception:
-                    pass
+            if original.sequence == original.part_count - 1:
+                self._consume_morning_rest_backlog(
+                    original.context,
+                    data,
+                    contact_id=contact_id,
+                    delivery_id=delivery_id,
+                )
             if data.get("memory_pushed_at"):
                 return ("already_pushed", contact_id)
             body = (row["body"] or "").strip()
