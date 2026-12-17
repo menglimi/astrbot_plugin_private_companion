@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from pathlib import Path
@@ -23,7 +24,8 @@ from .capability_role_selection import (
     lifecycle_role_identity,
 )
 from .content_access import ensure_content_access
-from .management_identity import dashboard_operator
+from .extension_access import WindowGrants
+from .management_identity import authorize_dashboard_request, dashboard_operator
 from .integration_registry import UnifiedCompanionExtensionAPI
 from .native_extensions.builtins import MANAGED_EXTENSIONS
 from .native_extensions.image_native.nai_backend import NAIImageBackend
@@ -57,12 +59,60 @@ class IntegrationWebAPI:
             ["GET"],
             "Read the integrated Companion V2 product manifest",
         ), (
+            PREFIX + "/integration/permissions",
+            self.permissions,
+            ["GET", "POST"],
+            "Review or change a registered extension's permissions for one private window",
+        ), (
             PREFIX + "/integration/lifecycle",
             self.lifecycle,
             ["POST"],
             "Assemble, update, pause, resume or uninstall a bundled Companion V2 extension",
         )]
 
+    async def permissions(self) -> dict[str, Any]:
+        """Dashboard only. A stale editor must re-read before changing a grant."""
+        from .web_api import outcome_response
+
+        def unique(pairs):
+            fields = dict(pairs)
+            if len(fields) != len(pairs):
+                raise ValueError("duplicate field")
+            return fields
+
+        try:
+            selectors = {"bot_id", "target_id", "role_id"}
+            if request.method == "GET":
+                query = request.query
+                if set(query.keys()) != selectors or any(len(query.getlist(key)) != 1 for key in selectors):
+                    raise ValueError("invalid selection")
+                selection = {key: query.get(key) for key in selectors}
+                command = None
+            else:
+                raw = await request.body()
+                if request.method != "POST" or request.query or len(raw) > 4096:
+                    raise ValueError("invalid permission change")
+                command = json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
+                fields = selectors | {"context_key", "extension_id", "edit_token", "capabilities"}
+                if type(command) is not dict or set(command) != fields:
+                    raise ValueError("invalid permission fields")
+                selection = {key: command.pop(key) for key in selectors}
+            async with self.controller._control_lock:
+                await authorize_dashboard_request(
+                    self.controller, username=request.username, require_runtime=True,
+                )
+                api = UnifiedCompanionExtensionAPI(self.controller)
+                api.extension_bus.bind_loop(asyncio.get_running_loop())
+                grants = WindowGrants(api)
+                if command is None:
+                    data = await asyncio.to_thread(grants.dashboard, selection)
+                else:
+                    data = await asyncio.to_thread(grants.update, selection, **command)
+                return {"status": "ok", "message": "", "data": data}
+        except TaskError as error:
+            return outcome_response(Outcome.failed(error.code, str(error)))
+        except (ValueError, RecursionError):
+            return outcome_response(Outcome.failed("invalid_permissions", "invalid permission request"))
     async def manifest(self) -> dict[str, Any]:
         try:
             username = request.username

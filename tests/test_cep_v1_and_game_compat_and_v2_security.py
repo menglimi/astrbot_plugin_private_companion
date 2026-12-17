@@ -732,7 +732,7 @@ class CepV2SecurityAndBoundaryMatrixTests(unittest.IsolatedAsyncioTestCase):
         api.revoke_extension_accounts("growth", host_grant_authority=api.controller._cep_v2_grant_authority)
         UnifiedCompanionExtensionAPI(api.controller)
         self.assertIsNone(registry.get_grant("growth"))
-        for invalid in ([], [row, {**row, "role_id": "role-b"}], [{**row, "role_id": ""}],
+        for invalid in ([], [{**row, "role_id": ""}],
                         [{**row, "user_id": "*"}], [{**row, "window_id": "*"}]):
             api.controller.config["cep_v2_activity_grants"] = [row]
             UnifiedCompanionExtensionAPI(api.controller, claim=True)
@@ -740,6 +740,133 @@ class CepV2SecurityAndBoundaryMatrixTests(unittest.IsolatedAsyncioTestCase):
             api.controller.config["cep_v2_activity_grants"] = invalid
             UnifiedCompanionExtensionAPI(api.controller, claim=True)
             self.assertIsNone(registry.get_grant("growth"))
+
+    def test_activity_config_aggregates_multi_row_grants_without_cross_widening(self):
+        from companion_v2.role_work.life.context import RoleLifeContextReader
+        from companion_v2.role_work.models import RoleActivity, RoleActivityState
+
+        api, _, _ = self._build_full_security_harness()
+        priv_a_role_b = _make_private_context("u-a", role_id="role-b", key_suffix="ab")
+        priv_b_role_a1 = _make_private_context("u-b", role_id="role-a1", key_suffix="ba1")
+        app = api.mobile_target_context("u-a")[1]
+        app.state_maintenance.bindings[priv_a_role_b.key] = (priv_a_role_b, "AB")
+        app.state_maintenance.bindings[priv_b_role_a1.key] = (priv_b_role_a1, "BA1")
+
+        api.controller.config = {"cep_v2_activity_grants": [
+            {"extension_id": "growth", "user_id": "u-a", "role_id": "role-a1", "window_id": self.priv_a1.key},
+            {"extension_id": "growth", "user_id": "u-b", "role_id": "role-b", "window_id": ""},
+            # Invalid wildcard row must be ignored without wiping valid rows or granting '*'.
+            {"extension_id": "growth", "user_id": "*", "role_id": "role-a2", "window_id": ""},
+        ]}
+        UnifiedCompanionExtensionAPI(api.controller, claim=True)
+        credential = api.register_extension("growth", capabilities=("role_activities.read",))
+        registry = api.extension_bus.extensions
+        grant = registry.get_grant("growth")
+        self.assertIsNotNone(grant)
+        self.assertEqual(grant.authorized_accounts, frozenset({"u-a", "u-b"}))
+        self.assertEqual(grant.authorized_roles, frozenset({"role-a1", "role-b"}))
+        self.assertEqual(grant.authorized_scopes, frozenset({
+            ("u-a", "role-a1", self.priv_a1.key),
+            ("u-b", "role-b", ""),
+        }))
+        self.assertEqual(grant.granted_capabilities, frozenset({"role_activities.read"}))
+
+        def _activities_for(owner, scope, *_args, **_kwargs):
+            return [RoleActivity(f"act-{owner.persona_id}", owner.persona_id,
+                                 scope, NOW, RoleActivityState.COMPLETED)]
+
+        app.life_context = NS(
+            runtime=self.rt,
+            tasks=NS(now=lambda: NOW),
+            journal=NS(sources=NS()),
+            authorize=lambda ctx, at: None,
+            owner=RoleLifeContextReader.owner,
+            life=NS(context_activities=_activities_for),
+        )
+
+        # Both configured (user, role, window) rows succeed independently.
+        res_a = api.list_role_activities(
+            extension_id="growth", extension_token=credential,
+            user_id="u-a", role_id="role-a1", window_id=self.priv_a1.key,
+        )
+        self.assertTrue(res_a["ok"], res_a)
+        res_b = api.list_role_activities(
+            extension_id="growth", extension_token=credential,
+            user_id="u-b", role_id="role-b",
+        )
+        self.assertTrue(res_b["ok"], res_b)
+
+        # Cross-combinations MUST NOT be authorized even though each ID appears in another row.
+        cross_ab = api.list_role_activities(
+            extension_id="growth", extension_token=credential,
+            user_id="u-a", role_id="role-b", window_id=priv_a_role_b.key,
+        )
+        self.assertFalse(cross_ab["ok"])
+        self.assertEqual(cross_ab["reason"], "account_not_authorized")
+
+        cross_ba1 = api.list_role_activities(
+            extension_id="growth", extension_token=credential,
+            user_id="u-b", role_id="role-a1", window_id=priv_b_role_a1.key,
+        )
+        self.assertFalse(cross_ba1["ok"])
+        self.assertEqual(cross_ba1["reason"], "account_not_authorized")
+
+        # Direct bus check: (u-a, role-a1) is pinned to priv_a1.key; another window MUST be rejected
+        # even though row 2 has window_id="".
+        ok_exact, _ = api.extension_bus.authorize_extension(
+            "growth", capability="role_activities.read", extension_token=credential,
+            account_id="u-a", role_id="role-a1", window_ids=(self.priv_a1.key,),
+        )
+        self.assertTrue(ok_exact)
+        ok_wrong_win, reason_win = api.extension_bus.authorize_extension(
+            "growth", capability="role_activities.read", extension_token=credential,
+            account_id="u-a", role_id="role-a1", window_ids=(self.priv_a2.key,),
+        )
+        self.assertFalse(ok_wrong_win)
+        self.assertEqual(reason_win, "account_not_authorized")
+        ok_cross, reason_cross = api.extension_bus.authorize_extension(
+            "growth", capability="role_activities.read", extension_token=credential,
+            account_id="u-a", role_id="role-b", window_ids=(priv_a_role_b.key,),
+        )
+        self.assertFalse(ok_cross)
+        self.assertEqual(reason_cross, "account_not_authorized")
+
+        # Partial revoke removes only u-a's tuple while keeping u-b's tuple intact.
+        api.revoke_extension_accounts(
+            "growth", authorized_accounts=("u-a",),
+            host_grant_authority=api.controller._cep_v2_grant_authority,
+        )
+        self.assertFalse(api.extension_bus.authorize_extension(
+            "growth", capability="role_activities.read", extension_token=credential,
+            account_id="u-a", role_id="role-a1", window_ids=(self.priv_a1.key,),
+        )[0])
+        self.assertTrue(api.extension_bus.authorize_extension(
+            "growth", capability="role_activities.read", extension_token=credential,
+            account_id="u-b", role_id="role-b", window_ids=(self.priv_b.key,),
+        )[0])
+
+        # Same-user two-role rows with distinct windows keep exact window-to-role binding.
+        api.controller.config = {"cep_v2_activity_grants": [
+            {"extension_id": "growth", "user_id": "u-a", "role_id": "role-a1", "window_id": self.priv_a1.key},
+            {"extension_id": "growth", "user_id": "u-a", "role_id": "role-a2", "window_id": self.priv_a2.key},
+        ]}
+        UnifiedCompanionExtensionAPI(api.controller, claim=True)
+        self.assertTrue(api.list_role_activities(
+            extension_id="growth", extension_token=credential,
+            user_id="u-a", role_id="role-a1", window_id=self.priv_a1.key,
+        )["ok"])
+        self.assertTrue(api.list_role_activities(
+            extension_id="growth", extension_token=credential,
+            user_id="u-a", role_id="role-a2", window_id=self.priv_a2.key,
+        )["ok"])
+        self.assertFalse(api.extension_bus.authorize_extension(
+            "growth", capability="role_activities.read", extension_token=credential,
+            account_id="u-a", role_id="role-a1", window_ids=(self.priv_a2.key,),
+        )[0])
+        self.assertFalse(api.extension_bus.authorize_extension(
+            "growth", capability="role_activities.read", extension_token=credential,
+            account_id="u-a", role_id="role-a2", window_ids=(self.priv_a1.key,),
+        )[0])
 
     def test_extension_registration_rejects_self_grant_wildcards_hijack_and_hides_tokens(self):
         api, _, _ = self._build_full_security_harness()

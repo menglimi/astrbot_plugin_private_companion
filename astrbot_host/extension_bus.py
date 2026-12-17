@@ -78,6 +78,9 @@ PROACTIVE_ABILITY_MAX_COOLDOWN_HOURS = 168.0
 PROACTIVE_SIGNAL_LEDGER_MAX = 512
 
 EXTENSION_CAPABILITY_ARTIFACTS_READ = "artifacts.read"
+EXTENSION_CAPABILITY_IMAGE_GENERATE = "image.generate"
+EXTENSION_CAPABILITY_SCENE_REPLY = "scene_chat.reply"
+EXTENSION_CAPABILITY_SCENE_DELIVER = "scene_chat.deliver"
 EXTENSION_CAPABILITY_ROLE_ACTIVITIES_READ = "role_activities.read"
 EXTENSION_CAPABILITY_TOGETHER_TOOLS = "together.tools"
 EXTENSION_CAPABILITY_DEVICE_CONTEXT_READ = "device_context.read"
@@ -91,9 +94,14 @@ EXTENSION_CAPABILITY_ROOM_SYNC = "room_state.sync"
 EXTENSION_CAPABILITY_MEDIA_MOMENT = "media_moment.submit"
 EXTENSION_CAPABILITY_ALBUM_WRITE = "album.write"
 EXTENSION_CAPABILITY_ROLE_IDENTITY_READ = "role_identity.read"
+EXTENSION_CAPABILITY_MEMORY_SYNC = "memory.sync"
+EXTENSION_CAPABILITY_ROLE_CONTEXT_READ = "role_context.read"
 
 ALLOWED_EXTENSION_DATA_CAPABILITIES = frozenset({
     EXTENSION_CAPABILITY_ARTIFACTS_READ,
+    EXTENSION_CAPABILITY_IMAGE_GENERATE,
+    EXTENSION_CAPABILITY_SCENE_REPLY,
+    EXTENSION_CAPABILITY_SCENE_DELIVER,
     EXTENSION_CAPABILITY_ROLE_ACTIVITIES_READ,
     EXTENSION_CAPABILITY_TOGETHER_TOOLS,
     EXTENSION_CAPABILITY_DEVICE_CONTEXT_READ,
@@ -107,6 +115,8 @@ ALLOWED_EXTENSION_DATA_CAPABILITIES = frozenset({
     EXTENSION_CAPABILITY_MEDIA_MOMENT,
     EXTENSION_CAPABILITY_ALBUM_WRITE,
     EXTENSION_CAPABILITY_ROLE_IDENTITY_READ,
+    EXTENSION_CAPABILITY_MEMORY_SYNC,
+    EXTENSION_CAPABILITY_ROLE_CONTEXT_READ,
 })
 
 ALLOWED_FURNITURE_MODELS = frozenset({
@@ -161,6 +171,7 @@ STANDARD_EVENT_TOPICS = frozenset({
     "turn.semantics_resolved",
     "room.state_synced",
     "extension.media_moment.active_chat",
+    "extension.permissions_changed",
 })
 
 RESERVED_GATEWAY_PREFIXES = frozenset({
@@ -2493,6 +2504,34 @@ def _normalize_id_set(raw: Any, *, label: str, max_items: int = 128, max_len: in
     return frozenset(out)
 
 
+def _normalize_scope_tuples(
+    raw: Any,
+    *,
+    label: str = "authorized_scopes",
+    max_items: int = 128,
+    max_len: int = 160,
+) -> frozenset[tuple[str, str, str]]:
+    if raw is None:
+        return frozenset()
+    if not isinstance(raw, (list, tuple, set, frozenset)):
+        raise ValueError(f"{label} must be a sequence or set of (account_id, role_id, window_id) tuples")
+    out: set[tuple[str, str, str]] = set()
+    for item in raw:
+        if len(out) >= max_items:
+            break
+        if not isinstance(item, (list, tuple)) or len(item) != 3:
+            raise ValueError(f"{label} entries must be 3-tuples of (account_id, role_id, window_id)")
+        raw_account, raw_role, raw_window = item
+        account = _normalize_optional_id(raw_account, label=f"{label}.account_id", max_len=max_len, required=True)
+        role = _normalize_optional_id(raw_role, label=f"{label}.role_id", max_len=max_len, required=False)
+        window = _normalize_optional_id(raw_window, label=f"{label}.window_id", max_len=max_len, required=False)
+        for field_name, val in (("account_id", account), ("role_id", role), ("window_id", window)):
+            if val and "*" in val:
+                raise ValueError(f"{label}.{field_name} must not contain wildcard '*'")
+        out.add((account, role, window))
+    return frozenset(out)
+
+
 def _normalize_capability_set(raw: Any) -> frozenset[str]:
     if raw is None:
         return frozenset()
@@ -2555,6 +2594,7 @@ class ExtensionRegistration:
     enabled: bool = True
     is_active: Callable[[], Any] | None = None
     registered_at: float = 0.0
+    plugin: Any = None
 
 
 @dataclass(frozen=True)
@@ -2567,6 +2607,7 @@ class ExtensionAccountGrant:
     authorized_windows: frozenset[str] = frozenset()
     granted_capabilities: frozenset[str] | None = None
     granted_at: float = 0.0
+    authorized_scopes: frozenset[tuple[str, str, str]] = frozenset()
 
 
 class ExtensionRegistry:
@@ -2597,6 +2638,7 @@ class ExtensionRegistry:
         authorized_roles: Any = (),
         authorized_windows: Any = (),
         plugin_id: str = "",
+        plugin: Any = None,
         enabled: bool = True,
         is_active: Callable[[], Any] | None = None,
         extension_token: str = "",
@@ -2636,6 +2678,7 @@ class ExtensionRegistry:
                 extension_id=clean_id,
                 token=token,
                 plugin_id=clean_plugin,
+                plugin=plugin,
                 capabilities=caps,
                 together_tools=room_tools,
                 enabled=enabled,
@@ -2707,6 +2750,7 @@ class ExtensionRegistry:
                 extension_id=existing.extension_id,
                 token=existing.token,
                 plugin_id=existing.plugin_id,
+                plugin=existing.plugin,
                 capabilities=existing.capabilities,
                 together_tools=existing.together_tools,
                 enabled=enabled,
@@ -2722,6 +2766,7 @@ class ExtensionRegistry:
         *,
         authorized_roles: Any = None,
         authorized_windows: Any = None,
+        authorized_scopes: Any = None,
         capabilities: Any = None,
         replace: bool = False,
         grant_authority: Any = None,
@@ -2734,6 +2779,7 @@ class ExtensionRegistry:
         new_accounts = _normalize_id_set(authorized_accounts, label="authorized_accounts")
         new_roles = _normalize_id_set(authorized_roles, label="authorized_roles") if authorized_roles is not None else None
         new_windows = _normalize_id_set(authorized_windows, label="authorized_windows") if authorized_windows is not None else None
+        new_scopes = _normalize_scope_tuples(authorized_scopes) if authorized_scopes is not None else None
         new_caps = _normalize_capability_set(capabilities) if capabilities is not None else None
         with self._lock:
             if self._closed or not self._host_active():
@@ -2742,18 +2788,26 @@ class ExtensionRegistry:
             prev_accounts = existing.authorized_accounts if existing is not None else frozenset()
             prev_roles = existing.authorized_roles if existing is not None else frozenset()
             prev_windows = existing.authorized_windows if existing is not None else frozenset()
+            prev_scopes = existing.authorized_scopes if existing is not None else frozenset()
             prev_caps = existing.granted_capabilities if existing is not None else None
-            merged_accounts = new_accounts if replace else (prev_accounts | new_accounts)
+            if new_scopes is None:
+                merged_scopes = frozenset() if replace else prev_scopes
+            else:
+                merged_scopes = new_scopes if replace else (prev_scopes | new_scopes)
+            scope_accounts = frozenset(a for a, _, _ in merged_scopes if a)
+            scope_roles = frozenset(r for _, r, _ in merged_scopes if r)
+            scope_windows = frozenset(w for _, _, w in merged_scopes if w)
+            merged_accounts = (new_accounts if replace else (prev_accounts | new_accounts)) | scope_accounts
             merged_roles = (
                 (frozenset() if replace else prev_roles)
                 if new_roles is None
                 else (new_roles if replace else (prev_roles | new_roles))
-            )
+            ) | scope_roles
             merged_windows = (
                 (frozenset() if replace else prev_windows)
                 if new_windows is None
                 else (new_windows if replace else (prev_windows | new_windows))
-            )
+            ) | scope_windows
             if new_caps is None:
                 merged_caps = None if replace else prev_caps
             elif replace or prev_caps is None:
@@ -2767,6 +2821,7 @@ class ExtensionRegistry:
                 authorized_windows=merged_windows,
                 granted_capabilities=merged_caps,
                 granted_at=time.time(),
+                authorized_scopes=merged_scopes,
             )
             self._host_grants[clean_id] = updated
         return {
@@ -2825,9 +2880,24 @@ class ExtensionRegistry:
                     "authorized_windows": [],
                     "revoked": False,
                 }
-            next_accounts = existing.authorized_accounts - (rem_accounts or frozenset())
-            next_roles = existing.authorized_roles - (rem_roles or frozenset())
-            next_windows = existing.authorized_windows - (rem_windows or frozenset())
+            if existing.authorized_scopes:
+                next_scopes = frozenset(
+                    (acct, role, win)
+                    for acct, role, win in existing.authorized_scopes
+                    if not (
+                        (rem_accounts and acct in rem_accounts)
+                        or (rem_roles and role in rem_roles)
+                        or (rem_windows and win in rem_windows)
+                    )
+                )
+                next_accounts = frozenset(a for a, _, _ in next_scopes if a)
+                next_roles = frozenset(r for _, r, _ in next_scopes if r)
+                next_windows = frozenset(w for _, _, w in next_scopes if w)
+            else:
+                next_scopes = frozenset()
+                next_accounts = existing.authorized_accounts - (rem_accounts or frozenset())
+                next_roles = existing.authorized_roles - (rem_roles or frozenset())
+                next_windows = existing.authorized_windows - (rem_windows or frozenset())
             updated = ExtensionAccountGrant(
                 extension_id=clean_id,
                 authorized_accounts=next_accounts,
@@ -2835,6 +2905,7 @@ class ExtensionRegistry:
                 authorized_windows=next_windows,
                 granted_capabilities=existing.granted_capabilities,
                 granted_at=time.time(),
+                authorized_scopes=next_scopes,
             )
             self._host_grants[clean_id] = updated
         return {
@@ -2901,6 +2972,11 @@ class ExtensionRegistry:
             if (grant.granted_capabilities is not None
                     and EXTENSION_CAPABILITY_TOGETHER_TOOLS not in grant.granted_capabilities):
                 continue
+            if grant.authorized_scopes and not any(
+                a == user_id and r == role_id and w and w in window_ids
+                for a, r, w in grant.authorized_scopes
+            ):
+                continue
             allowed, _ = self.authorize_target(entry, account_id=user_id, role_id=role_id,
                                                window_ids=window_ids)
             if not allowed or self.get_grant(entry.extension_id) is not grant:
@@ -2933,11 +3009,10 @@ class ExtensionRegistry:
             return None, "unregistered_extension"
         return entry, "authorized"
 
-    def validate_caller(
+    def authenticate(
         self,
         extension_id: Any,
         *,
-        capability: str,
         extension_token: Any = "",
     ) -> tuple[ExtensionRegistration | None, str]:
         entry, err = self._active_entry(extension_id)
@@ -2945,8 +3020,20 @@ class ExtensionRegistry:
             return None, err
         if not isinstance(extension_token, str) or not extension_token.strip():
             return None, "extension_credential_required"
-        if not hmac.compare_digest(entry.token, extension_token.strip()):
+        if not extension_token.isascii() or not hmac.compare_digest(entry.token, extension_token.strip()):
             return None, "extension_credential_mismatch"
+        return entry, "authorized"
+
+    def validate_caller(
+        self,
+        extension_id: Any,
+        *,
+        capability: str,
+        extension_token: Any = "",
+    ) -> tuple[ExtensionRegistration | None, str]:
+        entry, err = self.authenticate(extension_id, extension_token=extension_token)
+        if entry is None:
+            return None, err
         clean_cap = str(capability or "").strip().lower()
         if not clean_cap or clean_cap not in entry.capabilities:
             return None, "capability_denied"
@@ -2984,6 +3071,19 @@ class ExtensionRegistry:
         clean_account = str(account_id or "").strip()
         clean_role = str(role_id or "").strip()
         clean_windows = {str(w or "").strip() for w in window_ids if isinstance(w, str) and w.strip()}
+        if grant is not None and grant.authorized_scopes:
+            for scope_account, scope_role, scope_window in grant.authorized_scopes:
+                if require_account:
+                    if not clean_account or clean_account != scope_account:
+                        continue
+                elif clean_account and clean_account != scope_account:
+                    continue
+                if scope_role and clean_role != scope_role:
+                    continue
+                if scope_window and (not clean_windows or scope_window not in clean_windows):
+                    continue
+                return True, "authorized"
+            return False, "account_not_authorized"
         granted_accounts = grant.authorized_accounts if grant is not None else frozenset()
         granted_roles = grant.authorized_roles if grant is not None else frozenset()
         granted_windows = grant.authorized_windows if grant is not None else frozenset()
@@ -3259,6 +3359,7 @@ class ExternalStateEntry:
     updated_at: float
     expires_at: float
     owner_extension_id: str = ""
+    window_id: str = ""
 
 
 class ExternalStateRegistry:
@@ -3273,7 +3374,7 @@ class ExternalStateRegistry:
         self._lock = threading.RLock()
         self._host_active = host_active
         self._emit_event = emit_event
-        self._entries: dict[tuple[str, str, str, str, str], ExternalStateEntry] = {}
+        self._entries: dict[tuple[str, str, str, str, str, str], ExternalStateEntry] = {}
         self._closed = False
 
     def has_states(self) -> bool:
@@ -3302,6 +3403,7 @@ class ExternalStateRegistry:
         *,
         user_id: str = "",
         role_id: str = "",
+        window_id: str = "",
         scope: str = "private",
         ttl_seconds: float = EXTERNAL_STATE_DEFAULT_TTL_SECONDS,
         priority: int = 50,
@@ -3352,7 +3454,8 @@ class ExternalStateRegistry:
             raise ValueError("revision must be a non-negative integer")
 
         now_ts = float(now if now is not None else time.time())
-        key = (clean_ns, clean_slot, clean_scope, clean_user, clean_role)
+        clean_window = _normalize_optional_id(window_id, label="window_id", max_len=160) if window_id else ""
+        key = (clean_ns, clean_slot, clean_scope, clean_user, clean_role, clean_window)
 
         with self._lock:
             if self._closed or not self._host_active():
@@ -3361,7 +3464,7 @@ class ExternalStateRegistry:
             if clean_token:
                 for existing in self._entries.values():
                     if existing.token == clean_token and (
-                        existing.namespace != clean_ns
+                        existing.namespace != clean_ns or existing.window_id != clean_window
                         or (existing.user_id and clean_user and existing.user_id != clean_user)
                         or (existing.owner_extension_id and clean_owner_ext and existing.owner_extension_id != clean_owner_ext)
                     ):
@@ -3396,6 +3499,7 @@ class ExternalStateRegistry:
                 updated_at=now_ts,
                 expires_at=now_ts + ttl,
                 owner_extension_id=clean_owner_ext or (previous.owner_extension_id if previous is not None else ""),
+                window_id=clean_window,
             )
             self._entries[key] = entry
             if len(self._entries) > EXTERNAL_STATE_MAX_SLOTS:
@@ -3439,6 +3543,7 @@ class ExternalStateRegistry:
         *,
         user_id: str = "",
         role_id: str = "",
+        window_id: str = "",
         scope: str | None = None,
         token: str | None = None,
         owner_extension_id: str = "",
@@ -3455,6 +3560,7 @@ class ExternalStateRegistry:
         clean_slot = slot.strip() if isinstance(slot, str) and slot.strip() else ""
         clean_user = _normalize_optional_id(user_id, label="user_id", max_len=160)
         clean_role = _normalize_optional_id(role_id, label="role_id", max_len=160)
+        clean_window = _normalize_optional_id(window_id, label="window_id", max_len=160) if window_id else ""
         clean_scope = _normalize_scope(scope) if scope is not None else None
         clean_owner_ext = _normalize_optional_id(owner_extension_id, label="extension_id", max_len=120)
         now_ts = float(now if now is not None else time.time())
@@ -3472,6 +3578,8 @@ class ExternalStateRegistry:
                         raise PermissionError("account_not_authorized")
                     if clean_user and entry.user_id and entry.user_id != clean_user:
                         continue
+                    if clean_window and entry.window_id != clean_window:
+                        continue
                 else:
                     if clean_owner_ext and entry.owner_extension_id and entry.owner_extension_id != clean_owner_ext:
                         continue
@@ -3484,6 +3592,8 @@ class ExternalStateRegistry:
                     if clean_scope is not None and entry.scope != clean_scope:
                         continue
                     if clean_role and entry.role_id != clean_role:
+                        continue
+                    if clean_window and entry.window_id != clean_window:
                         continue
                     if clean_user:
                         if entry.user_id != clean_user:
@@ -3512,6 +3622,7 @@ class ExternalStateRegistry:
         *,
         user_id: str = "",
         role_id: str = "",
+        window_id: str = "",
         scope: str = "private",
         action: str | list[str] | tuple[str, ...] | set[str] | frozenset[str] | None = None,
         usage_hint: str | None = None,
@@ -3523,6 +3634,7 @@ class ExternalStateRegistry:
         clean_scope = _normalize_scope(scope)
         clean_user = _normalize_optional_id(user_id, label="user_id", max_len=160)
         clean_role = _normalize_optional_id(role_id, label="role_id", max_len=160)
+        clean_window = _normalize_optional_id(window_id, label="window_id", max_len=160) if window_id else ""
         clean_ns = namespace.strip() if isinstance(namespace, str) and namespace.strip() else ""
         excluded_probe = set(_clean_tag_tuple(action, max_items=16, max_len=48, lowercase=True))
         want_hint = _clean_text(usage_hint, 40).lower() if isinstance(usage_hint, str) and usage_hint.strip() else ""
@@ -3544,6 +3656,8 @@ class ExternalStateRegistry:
             if clean_ns and entry.namespace != clean_ns:
                 continue
             if clean_role and entry.role_id and entry.role_id != clean_role:
+                continue
+            if clean_window and entry.window_id and entry.window_id != clean_window:
                 continue
             if clean_scope == "group":
                 # Strict group privacy: private user-scoped state never leaks into group chat.
@@ -3587,12 +3701,13 @@ class ExternalStateRegistry:
             })
         return out
 
-    def has_hard_busy(self, *, user_id: str = "", role_id: str = "", now: float | None = None) -> bool:
+    def has_hard_busy(self, *, user_id: str = "", role_id: str = "", window_id: str = "", now: float | None = None) -> bool:
         if self._closed or not self._entries:
             return False
         now_ts = float(now if now is not None else time.time())
         clean_user = _normalize_optional_id(user_id, label="user_id", max_len=160)
         clean_role = _normalize_optional_id(role_id, label="role_id", max_len=160)
+        clean_window = _normalize_optional_id(window_id, label="window_id", max_len=160) if window_id else ""
         with self._lock:
             if self._closed or not self._host_active():
                 return False
@@ -3601,6 +3716,8 @@ class ExternalStateRegistry:
                 if entry.busy_hint != "hard":
                     continue
                 if clean_role and entry.role_id and entry.role_id != clean_role:
+                    continue
+                if clean_window and entry.window_id and entry.window_id != clean_window:
                     continue
                 if entry.user_id and clean_user and entry.user_id != clean_user:
                     continue
@@ -5043,6 +5160,7 @@ class CompanionExtensionBus:
         authorized_roles: Any = (),
         authorized_windows: Any = (),
         plugin_id: str = "",
+        plugin: Any = None,
         enabled: bool = True,
         is_active: Callable[[], Any] | None = None,
         extension_token: str = "",
@@ -5056,6 +5174,7 @@ class CompanionExtensionBus:
             authorized_roles=authorized_roles,
             authorized_windows=authorized_windows,
             plugin_id=plugin_id,
+            plugin=plugin,
             enabled=enabled,
             is_active=is_active,
             extension_token=extension_token,
@@ -5097,6 +5216,7 @@ class CompanionExtensionBus:
         *,
         authorized_roles: Any = None,
         authorized_windows: Any = None,
+        authorized_scopes: Any = None,
         capabilities: Any = None,
         replace: bool = False,
         grant_authority: Any = None,
@@ -5106,6 +5226,7 @@ class CompanionExtensionBus:
             authorized_accounts,
             authorized_roles=authorized_roles,
             authorized_windows=authorized_windows,
+            authorized_scopes=authorized_scopes,
             capabilities=capabilities,
             replace=replace,
             grant_authority=grant_authority,
@@ -5182,6 +5303,7 @@ class CompanionExtensionBus:
         *,
         user_id: str = "",
         role_id: str = "",
+        window_id: str = "",
         scope: str = "private",
         ttl_seconds: float = EXTERNAL_STATE_DEFAULT_TTL_SECONDS,
         priority: int = 50,
@@ -5195,6 +5317,7 @@ class CompanionExtensionBus:
             payload,
             user_id=user_id,
             role_id=role_id,
+            window_id=window_id,
             scope=scope,
             ttl_seconds=ttl_seconds,
             priority=priority,
@@ -5210,6 +5333,7 @@ class CompanionExtensionBus:
         *,
         user_id: str = "",
         role_id: str = "",
+        window_id: str = "",
         scope: str | None = None,
         token: str | None = None,
         owner_extension_id: str = "",
@@ -5221,6 +5345,7 @@ class CompanionExtensionBus:
             slot,
             user_id=user_id,
             role_id=role_id,
+            window_id=window_id,
             scope=scope,
             token=token,
             owner_extension_id=owner_extension_id,
@@ -5233,6 +5358,7 @@ class CompanionExtensionBus:
         *,
         user_id: str = "",
         role_id: str = "",
+        window_id: str = "",
         scope: str = "private",
         action: str | list[str] | tuple[str, ...] | set[str] | frozenset[str] | None = None,
         usage_hint: str | None = None,
@@ -5242,6 +5368,7 @@ class CompanionExtensionBus:
         return self.external_states.list_states(
             user_id=user_id,
             role_id=role_id,
+            window_id=window_id,
             scope=scope,
             action=action,
             usage_hint=usage_hint,
@@ -5436,12 +5563,12 @@ class CompanionExtensionBus:
             or self.afterglows.has_afterglows()
         )
 
-    def is_external_busy(self, *, user_id: str = "", role_id: str = "", now: float | None = None) -> bool:
+    def is_external_busy(self, *, user_id: str = "", role_id: str = "", window_id: str = "", now: float | None = None) -> bool:
         if self._closed:
             return False
         if self.activity_leases.is_busy(user_id=user_id, role_id=role_id, now=now):
             return True
-        return self.external_states.has_hard_busy(user_id=user_id, role_id=role_id, now=now)
+        return self.external_states.has_hard_busy(user_id=user_id, role_id=role_id, window_id=window_id, now=now)
 
     def build_scene_snapshot(
         self,
@@ -5667,6 +5794,9 @@ __all__ = [
     "EXTENSION_CAPABILITY_AFTERGLOW_RECORD",
     "EXTENSION_CAPABILITY_ALBUM_WRITE",
     "EXTENSION_CAPABILITY_ARTIFACTS_READ",
+    "EXTENSION_CAPABILITY_IMAGE_GENERATE",
+    "EXTENSION_CAPABILITY_SCENE_REPLY",
+    "EXTENSION_CAPABILITY_SCENE_DELIVER",
     "EXTENSION_CAPABILITY_ROLE_ACTIVITIES_READ",
     "EXTENSION_CAPABILITY_TOGETHER_TOOLS",
     "EXTENSION_CAPABILITY_DEVICE_CONTEXT_READ",
@@ -5676,6 +5806,8 @@ __all__ = [
     "EXTENSION_CAPABILITY_PROACTIVE_ABILITY",
     "EXTENSION_CAPABILITY_PROACTIVE_SIGNAL",
     "EXTENSION_CAPABILITY_ROLE_IDENTITY_READ",
+    "EXTENSION_CAPABILITY_MEMORY_SYNC",
+    "EXTENSION_CAPABILITY_ROLE_CONTEXT_READ",
     "EXTENSION_CAPABILITY_ROOM_SYNC",
     "EXTERNAL_PROACTIVE_PROTOCOL_VERSION",
     "EXTERNAL_STATE_DEFAULT_TTL_SECONDS",

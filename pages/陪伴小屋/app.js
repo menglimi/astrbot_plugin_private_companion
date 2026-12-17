@@ -1940,6 +1940,7 @@ function parkPerceptionPanel(host){
   return true;
 }
 function unmountNonPerceptionPanelWorkspaces(){
+  window.CompanionCepAuthorization?.unmount?.();
   window.CompanionContactPage?.unmount?.();
   window.CompanionLearningPage?.unmount?.();
   window.CompanionBehaviorPage?.unmount?.();
@@ -5269,6 +5270,7 @@ function renderActionOriginal(){
   const connected=statuses.filter(item=>item.state==='connected').length;
   return `<div class="action-page" data-manifest-ready="${manifestReady}">
     ${renderQzoneSection()}
+    <section id="cepAuthorizationWorkspace" aria-label="外部插件授权"></section>
     <section class="action-capabilities" aria-labelledby="action-capabilities-title">
       <header class="action-capabilities-heading">
         <div><p class="action-kicker action-kicker-light">行动能力</p><h2 id="action-capabilities-title">其他行动能力</h2></div>
