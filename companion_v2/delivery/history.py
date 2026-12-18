@@ -430,12 +430,16 @@ class BackgroundHistory:
             raise TaskError("delivery_history_changed", "historical body no longer matches the dispatch")
         return row, request, body
 
-    def capture(self, context, at, *, action="conversation.reply", limit=None, max_chars=None, since=None):
+    def capture(self, context, at, *, action="conversation.reply", limit=None, max_chars=None, since=None,
+                delivered_through=None):
+        # A new conversation may acquire its first binding after the incoming message.
+        # Validate current authority, but never include receipts newer than the input.
+        cutoff = at if delivered_through is None else min(at, delivered_through)
         with validation_batch(self.runtime, at), self.validation_scope() as cache:
-            return self._capture(context, at, action=action, limit=limit, max_chars=max_chars, since=since,
+            return self._capture(context, at, action=action, limit=limit, max_chars=max_chars, since=since, cutoff=cutoff,
                                  validated_records=cache["records"])
 
-    def _capture(self, context, at, *, action, limit, max_chars, since, validated_records=None):
+    def _capture(self, context, at, *, action, limit, max_chars, since, cutoff, validated_records=None):
         self._authorize(context, action, at)
         item_cap = DEFAULT_ITEMS if limit is None else max(0, min(int(limit), MAX_ITEMS))
         char_cap = MAX_CHARS if max_chars is None else max(0, min(int(max_chars), MAX_CHARS))
@@ -444,7 +448,7 @@ class BackgroundHistory:
             return snapshot
         scan_limit = max(item_cap, MAX_SCAN_ROUNDS)
         reset = self._reset_boundary(context.scope, at=at)
-        bounds = (context.key, stamp(at), reset["background_sequence"] if reset is not None else 0,
+        bounds = (context.key, stamp(cutoff), reset["background_sequence"] if reset is not None else 0,
                   stamp(since) if since is not None else "")
         rounds = self.runtime.read_all("""SELECT owner, json_extract(request_json, '$.logical_key') AS logical_key,
                 json_extract(request_json, '$.source_ref') AS source_ref, MAX(delivered_at) AS latest_at

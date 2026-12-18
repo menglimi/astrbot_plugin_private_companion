@@ -35,7 +35,7 @@ from .core_reply_steering import (
 _is_definite_platform_rejection = is_definite_platform_rejection
 from .core_reply_image_delivery import observe_generated_image_send
 from .core_reply_presentation import present_core_reply_message
-from .core_reply_media_delivery import native_reply_messages, native_wire_message
+from .core_reply_media_delivery import native_reply_messages, native_wire_message, send_discord_core_reply
 from .fast_toolset import build_fast_toolset as _build_fast_toolset, clone_json_value as _clone_json_value
 
 
@@ -158,7 +158,10 @@ class _CurrentReplyContext:
             from .core_reply_behavior import observe_core_behavior_delivery
             observe_core_behavior_delivery(tool._event, part, "started")
             try:
-                result = await self._original.send_message(session, wire)
+                if getattr(getattr(tool._event, "platform_meta", None), "name", None) == "discord":
+                    result = await send_discord_core_reply(tool._event, state, wire)
+                else:
+                    result = await self._original.send_message(session, wire)
             except BaseException as error:
                 if _is_definite_platform_rejection(error):
                     release_pending_voice_claim(tool._event)

@@ -335,7 +335,7 @@ class MultiAuthority:
 
     def _scope(self, target, scope, role):
         session_id = target.participant_id
-        if callable(self.platform_name) and self.platform_name(target.platform_id) == "wechat_native":
+        if callable(self.platform_name) and self.platform_name(target.platform_id) in {"wechat_native", "discord"}:
             session_id = (self.private_session_lookup(target.platform_id, target.account_id, target.participant_id)
                           if callable(self.private_session_lookup) else None)
             if not session_id:

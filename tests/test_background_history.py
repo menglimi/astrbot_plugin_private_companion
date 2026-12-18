@@ -61,6 +61,17 @@ class BackgroundHistoryTests(ContactScheduleFixture, unittest.IsolatedAsyncioTes
         state = app.background_history.interaction(context, self.clock.now())
         self.assertEqual((state["contacts_since_last_input"], state["unresolved_contacts"]), (1, 1))
 
+    async def test_current_authority_does_not_include_contacts_delivered_after_input(self):
+        app = await self.enabled()
+        received = self.clock.now()
+        self.clock.advance(timedelta(seconds=1))
+        await self.contact_with_evidence(app)
+        context = self.contact_context()
+        now = self.clock.now()
+        snapshot = app.background_history.capture(context, now, delivered_through=received)
+        self.assertEqual(snapshot["references"], [])
+        self.assertEqual(len(app.background_history.capture(context, now)["references"]), 1)
+
     async def test_past_contact_remains_readable_after_pause_and_opportunity_expiry(self):
         app = await self.enabled()
         await self.contact_with_evidence(app)

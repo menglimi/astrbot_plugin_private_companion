@@ -42,6 +42,12 @@ def _identity(platform, account, name, client):
         return name, account.self_id
     if name == "wechat_native":
         value = getattr(getattr(platform, "native_config", None), "account_id", None)
+    elif name == "discord":
+        from .discord_private import bot_id
+        try:
+            value = bot_id(client)
+        except ValueError:
+            return None
     elif name == "telegram":
         # The public bot ID is available before AstrBot initializes the client.
         token = getattr(client, "token", None)
@@ -140,7 +146,7 @@ class NativeAccountConnections:
                 or record.identity is not None and identity != record.identity):
             self._unavailable(record, "identity_changed", "host_account_changed")
             return
-        if changed and record.client is not None and record.identity is None:
+        if changed and record.client is not None and record.identity is None and meta.name != "discord":
             self._unavailable(record, "waiting", "host_account_identity_unavailable")
             return
         if record.identity is None:

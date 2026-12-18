@@ -11,7 +11,7 @@ import logging
 from astrbot.api.web import request
 from astrbot.core import sp
 
-from companion_v2.adapters.astrbot.native import native_client_connected, route_id
+from companion_v2.adapters.astrbot.native import native_client_connected, native_platform_client, route_id
 from companion_v2.execution.models import TaskError, digest
 from .management_identity import current_request_username, require_controller_management_operator
 from .model_settings import configured_fallback_ids, requested_fallback_ids, write_fallback_ids
@@ -148,7 +148,7 @@ class AccountSessionWebAPI:
             platform = lookup(account["platform_id"])
             if platform is None:
                 return "platform_unavailable"
-            client = platform.get_client()
+            client = native_platform_client(platform)
             if client is None:
                 return "client_unavailable"
             return ("ready" if native_client_connected(platform, account["account_id"], client)
