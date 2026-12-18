@@ -1725,6 +1725,15 @@ def prepare_core_reply_event(
 
                 state["_private_input_signal"] = watch_private_window_input(runtime, scope)
 
+        # Preserve the bound SDK method for OneBot message ID capture.
+        if getattr(getattr(event, "platform_meta", None), "name", None) == "discord":
+            from .core_reply_media_delivery import send_discord_core_reply
+
+            async def send_wire(message, *args, **kwargs):
+                return await send_discord_core_reply(event, state, message)
+        else:
+            send_wire = state["_original_send"]
+
         def _is_qq_platform() -> bool:
             platform_getter = getattr(event, "get_platform_name", None)
             return callable(platform_getter) and platform_getter() in _QQ_PACE_PLATFORMS
@@ -1797,7 +1806,7 @@ def prepare_core_reply_event(
             from .core_reply_behavior import observe_core_behavior_delivery
             observe_core_behavior_delivery(event, part, "started")
             try:
-                send_result = await state["_original_send"](wire, *args, **kwargs)
+                send_result = await send_wire(wire, *args, **kwargs)
             except BaseException as error:
                 if is_definite_platform_rejection(error):
                     release_pending_voice_claim(event)
@@ -1920,13 +1929,13 @@ def prepare_core_reply_event(
                             )
 
                         send_result = await send_voice_part_with_highway_retry(
-                            lambda: state["_original_send"](wire),
+                            lambda: send_wire(wire),
                             can_retry=_can_retry_deferred_voice,
                             before_retry=lambda: assert_core_reply_connection(event),
                             event_ref=str(state.get("prepared", {}).get("event_ref") or "unknown"),
                         )
                     else:
-                        send_result = await state["_original_send"](wire)
+                        send_result = await send_wire(wire)
                 except BaseException as error:
                     if is_definite_platform_rejection(error):
                         if is_voice and not delivered_any:
@@ -2601,7 +2610,7 @@ def prepare_core_reply_event(
                     if gate_outcome.message is None:
                         return None
                     message = gate_outcome.message
-                send_result = await state["_original_send"](message, *args, **kwargs)
+                send_result = await send_wire(message, *args, **kwargs)
                 if send_result is not False:
                     _observe_outbound_images(message)
                     try:
@@ -2750,7 +2759,7 @@ def prepare_core_reply_event(
                             lambda: _send_with_onebot_mid_capture(
                                 event,
                                 wire,
-                                state["_original_send"],
+                                send_wire,
                                 *args,
                                 capture_onebot_mid=False,
                                 **kwargs,
@@ -2763,7 +2772,7 @@ def prepare_core_reply_event(
                         send_result, captured_mid = await _send_with_onebot_mid_capture(
                             event,
                             wire,
-                            state["_original_send"],
+                            send_wire,
                             *args,
                             capture_onebot_mid=True,
                             **kwargs,
@@ -2991,7 +3000,8 @@ def prepare_core_reply_event(
             if stream is not None and hasattr(stream, "__aiter__"):
                 from .core_reply_thinking_recovery import wrap_managed_stream_with_thinking_recovery
                 stream = wrap_managed_stream_with_thinking_recovery(event, state, stream)
-            accounted_by_parts = managed_core_stream or native_bubbles
+            # Discord buffers the stream and forwards it to event.send().
+            accounted_by_parts = managed_core_stream or native_bubbles or platform == "discord"
             state["_stream_send_accounted_by_parts"] = accounted_by_parts
 
             def start_stream() -> None:

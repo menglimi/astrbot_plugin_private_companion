@@ -4346,6 +4346,9 @@ class PrivateCompanionV2StagingPlugin(Star):
                 req,
                 prefetched=unwrap_prefetch(prefetched.dsh_tools),
             )
+            if getattr(getattr(event, "platform_meta", None), "name", None) == "discord":
+                from .astrbot_host.discord_reaction import inject_discord_reaction
+                inject_discord_reaction(event, req)
             from .astrbot_host.qq_emoji_react import inject_qq_emoji_react_tool
             inject_qq_emoji_react_tool(event, req, config=getattr(self, "config", None))
             from .astrbot_host.qq_pre_reply_reaction import inject_pre_reply_reaction_turn_note

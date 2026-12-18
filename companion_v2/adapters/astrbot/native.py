@@ -34,7 +34,7 @@ SUPPORTED_VERSIONS = frozenset(("4.27.2", "4.28.2", "4.29.0", "4.29.1", "4.30.4"
 VERIFIED_SERIES = frozenset(("4.27", "4.28", "4.29", "4.30"))
 # Only adapters with a native account and participant projection can use these routes.
 SUPPORTED_PLATFORM_NAMES = frozenset((
-    "aiocqhttp", "qq_official", "qq_official_webhook", "lark", "weixin_oc", "wechat_native", "telegram", "douyin",
+    "aiocqhttp", "qq_official", "qq_official_webhook", "lark", "weixin_oc", "wechat_native", "telegram", "douyin", "discord",
 ))
 OFFICIAL_PLATFORM_NAMES = frozenset(("qq_official", "qq_official_webhook"))
 _REPORTED_UNVERIFIED = set()
@@ -193,7 +193,7 @@ def event_account_id(event):
     """
     message = getattr(event, "message_obj", None)
     name = event_platform_name(event)
-    if official_platform_name(name) or name in {"lark", "weixin_oc", "wechat_native", "telegram", "douyin"}:
+    if official_platform_name(name) or name in {"lark", "weixin_oc", "wechat_native", "telegram", "douyin", "discord"}:
         return route_id(event_platform_id(event))
     if name == "aiocqhttp":
         return account_number(getattr(message, "self_id", None))
@@ -223,10 +223,16 @@ def native_user_subject_id(platform_name, sender_id):
         return "wechat-native-user:" + sender_id
     if platform_name == "telegram":
         return "telegram-user:" + sender_id
+    if platform_name == "discord":
+        return "discord-user:" + account_number(sender_id)
     if platform_name == "douyin":
         return "douyin-user:" + sender_id
     raise ValueError("unsupported native user platform")
 
+
+
+def native_platform_client(platform):
+    return safe_platform_client(platform)[0]
 
 
 def platform_client_matches(platform, client):
@@ -238,7 +244,7 @@ def platform_client_matches(platform, client):
     platform's API client, which must still match the selected instance.
     """
     try:
-        current = platform.get_client()
+        current = native_platform_client(platform)
     except (AttributeError, TypeError, ValueError):
         return False
     if client is not None and current is client:
@@ -255,12 +261,15 @@ def event_session_id(event):
     if event_platform_name(event) == "wechat_native":
         from .wechat_native import event_session
         return native_id(event_session(event))
+    if event_platform_name(event) == "discord":
+        from .discord_private import event_session
+        return event_session(event)
     return event_peer_id(event)
 
 
 def event_native_client(platform, event):
     name = event_platform_name(event)
-    if name == "telegram":
+    if name in {"telegram", "discord"}:
         return getattr(event, "client", None)
     if name == "weixin_oc" and hasattr(event, "platform"):
         # WeixinOCMessageEvent carries the originating adapter, not a bot.
@@ -285,6 +294,15 @@ def safe_platform_client(platform):
     """
     if platform is None:
         return None, False
+    # AstrBot 4.29's Discord adapter exposes .client and inherits a stub getter.
+    # Even before login, never infer Discord readiness from platform flags.
+    try:
+        meta = getattr(platform, "meta", None)
+        if callable(meta) and getattr(meta(), "name", None) == "discord":
+            return getattr(platform, "client", None), True
+    except (AttributeError, NotImplementedError, TypeError, ValueError, RuntimeError):
+        # Other adapters can expose a working getter before metadata is ready.
+        pass
     getter = getattr(platform, "get_client", None)
     if not callable(getter):
         return None, False
@@ -334,6 +352,13 @@ def native_client_connected(platform, account_id, client=None):
         if getattr(meta, "id", None) != account_id:
             return False
         return _platform_alive_without_client(platform)
+    if meta_name == "discord":
+        from .discord_private import bot_id
+        try:
+            return (meta.id == account_id and bool(bot_id(client))
+                    and client.is_ready() and not client.is_closed())
+        except (AttributeError, TypeError, ValueError):
+            return False
     if meta_name == "telegram":
         application = getattr(platform, "application", None)
         if (meta.id != account_id or getattr(platform, "_terminating", False)
@@ -639,6 +664,9 @@ class NativePrivateBridge:
                 account_number(scope.session_id)
             except ValueError:
                 raise TaskError("host_route_mismatch", "Telegram private routes require a numeric user ID") from None
+        if meta.name == "discord" and (scope.kind is not ScopeKind.PRIVATE
+                or scope.session_id != self.private_session_id(account, scope.native_scope_id)):
+            raise TaskError("host_route_changed", "Discord requires the authenticated private session")
         if meta.name == "wechat_native":
             from .wechat_native import session_target
             try:
@@ -696,7 +724,14 @@ class NativePrivateBridge:
         return None
 
     def private_session_id(self, account, sender_id):
-        if self.platform_name(account) != "wechat_native":
+        platform = self.platform_name(account)
+        if platform == "discord":
+            session_id = (self.private_session_lookup(account.platform_id, account.self_id, sender_id)
+                          if self.private_session_lookup is not None else None)
+            if session_id is None:
+                raise TaskError("host_native_session_unavailable", "receive a Discord DM before delivery")
+            return account_number(session_id)
+        if platform != "wechat_native":
             return sender_id
         key = account.platform_id, account.self_id, sender_id
         session_id = self._private_sessions.get(key)
