@@ -10,6 +10,7 @@ from companion_v2.configuration.owners import OwnerSnapshot
 from companion_v2.configuration.role_settings import RoleSharedSettingsOwner
 from companion_v2.configuration.registry import FieldDefinition, ValueKind
 from companion_v2.foundation.refs import ScopeKind, ScopeRef
+from companion_v2.storage.read_cache import cached_read
 from .rest_gate import DEFAULTS as REST_GATE_DEFAULTS, LIMITS as REST_GATE_LIMITS
 from .rest_gate import validate_changes as validate_rest_changes, validate_values as validate_rest_values
 from .timezone_policy import DEFAULT_TIMEZONE_MODE, TIMEZONE_MODES, valid_timezone
@@ -158,38 +159,94 @@ class LifeConfigurationOwner(RoleSharedSettingsOwner):
         return snapshot
 
     def _inherit_previous_window(self, target, fields, snapshot):
-        """Keep an opted-in private window's routine when AstrBot rotates its conversation."""
-        enabled = snapshot.fields.get(GROUP + ".enabled")
+        """Keep an opted-in private window's routine settings when AstrBot rotates its conversation.
+
+        Each unconfigured field falls back independently to the most recent prior
+        private window of the same participant that explicitly set that field, so
+        writing one field on the rotated window (such as ``role.life.enabled``)
+        never drops the remaining customized fields back to defaults.
+        """
         scope = target.scope
-        if (target.layer is not ConfigLayer.WINDOW or scope is None or not scope.is_resolved
-                or scope.kind is not ScopeKind.PRIVATE or enabled is None or enabled.source is not None):
+        if (target.layer is not ConfigLayer.WINDOW or target.role is None or scope is None
+                or not scope.is_resolved or scope.kind is not ScopeKind.PRIVATE):
             return snapshot
-        row = self.store.read_one("""SELECT t.target_json
-            FROM configuration_values v JOIN configuration_targets t USING (target_key)
-            WHERE v.field_id = ? AND json_extract(t.target_json, '$.layer') = 'window'
-              AND json_extract(t.target_json, '$.installation_id') = ?
-              AND json_extract(t.target_json, '$.role_id') = ?
-              AND json_extract(t.target_json, '$.subject_id') IS ?
-              AND json_extract(t.target_json, '$.scope.kind') = 'private'
-              AND json_extract(t.target_json, '$.scope.platform') = ?
-              AND json_extract(t.target_json, '$.scope.bot_id') = ?
-              AND json_extract(t.target_json, '$.scope.account_id') = ?
-              AND json_extract(t.target_json, '$.scope.native_scope_id') = ?
-              AND json_extract(t.target_json, '$.scope.session_id') = ?
-              AND json_extract(t.target_json, '$.scope.conversation_id') <> ?
-            ORDER BY t.updated_at DESC, t.target_key DESC LIMIT 1""",
-            (GROUP + ".enabled", target.installation_id, target.role.subject_id,
-             target.subject.subject_id if target.subject else None, scope.platform, scope.bot_id,
-             scope.account_id, scope.native_scope_id, scope.session_id, scope.conversation_id))
-        if row is None:
+        missing = {
+            key for key, value in snapshot.fields.items()
+            if key != GROUP + ".timezone" and value.source is None
+        }
+        if not missing:
             return snapshot
-        previous = replace(target, scope=ScopeRef.restore(json.loads(row["target_json"])["scope"]))
-        prior = super().read(previous, fields)
-        inherited = {key: replace(value, explicit=False) for key, value in prior.fields.items()
-                     if key != GROUP + ".timezone"
-                     and value.source == previous and snapshot.fields[key].source is None}
-        return replace(snapshot, fields={**snapshot.fields, **inherited},
-                       dependencies=tuple(dict.fromkeys((*snapshot.dependencies, *prior.dependencies))))
+        field_ids = tuple(sorted(missing))
+        placeholders = ",".join("?" for _ in field_ids)
+        subject_id = target.subject.subject_id if target.subject else None
+        cache_key = (
+            "role.life.prior_windows",
+            target.installation_id,
+            target.role.subject_id,
+            subject_id,
+            scope.platform,
+            scope.bot_id,
+            scope.account_id,
+            scope.native_scope_id,
+            scope.session_id,
+            scope.conversation_id,
+            field_ids,
+        )
+        prior_target_jsons = cached_read(
+            self.store,
+            cache_key,
+            frozenset({"configuration_targets", "configuration_values"}),
+            lambda: tuple(
+                row["target_json"]
+                for row in self.store.read_all(
+                    f"""SELECT DISTINCT t.target_json, t.updated_at, t.target_key
+                        FROM configuration_values v JOIN configuration_targets t USING (target_key)
+                        WHERE v.field_id IN ({placeholders})
+                          AND json_extract(t.target_json, '$.layer') = 'window'
+                          AND json_extract(t.target_json, '$.installation_id') = ?
+                          AND json_extract(t.target_json, '$.role_id') = ?
+                          AND json_extract(t.target_json, '$.subject_id') IS ?
+                          AND json_extract(t.target_json, '$.scope.kind') = 'private'
+                          AND json_extract(t.target_json, '$.scope.platform') = ?
+                          AND json_extract(t.target_json, '$.scope.bot_id') = ?
+                          AND json_extract(t.target_json, '$.scope.account_id') = ?
+                          AND json_extract(t.target_json, '$.scope.native_scope_id') = ?
+                          AND json_extract(t.target_json, '$.scope.session_id') = ?
+                          AND json_extract(t.target_json, '$.scope.conversation_id') <> ?
+                        ORDER BY t.updated_at DESC, t.target_key DESC""",
+                    (*field_ids, target.installation_id, target.role.subject_id, subject_id,
+                     scope.platform, scope.bot_id, scope.account_id, scope.native_scope_id,
+                     scope.session_id, scope.conversation_id),
+                )
+            ),
+        )
+        if not prior_target_jsons:
+            return snapshot
+        inherited = {}
+        dependencies = list(snapshot.dependencies)
+        remaining = set(missing)
+        for target_json in prior_target_jsons:
+            if not remaining:
+                break
+            previous = replace(target, scope=ScopeRef.restore(json.loads(target_json)["scope"]))
+            prior = super().read(previous, fields)
+            added = {
+                key: replace(value, explicit=False)
+                for key, value in prior.fields.items()
+                if key in remaining and value.source == previous
+            }
+            if not added:
+                continue
+            inherited.update(added)
+            remaining.difference_update(added)
+            dependencies.extend(prior.dependencies)
+        if not inherited:
+            return snapshot
+        return replace(
+            snapshot,
+            fields={**snapshot.fields, **inherited},
+            dependencies=tuple(dict.fromkeys(dependencies)),
+        )
 
 
 def migrate_life_timezone_to_role(runtime):
