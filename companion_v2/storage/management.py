@@ -33,10 +33,20 @@ PENDING_FILENAME = "restore-pending.json"
 _SNAPSHOT_ID = re.compile(r"^[0-9a-f]{32}$")
 
 
+def _io_long(path: Path) -> Path:
+    from .backup import _io_path
+    return _io_path(path)
+
+
+def _walk_long(path: Path) -> Path:
+    from .backup import normalize_windows_long_path
+    return normalize_windows_long_path(path) if os.name == "nt" else Path(path)
+
+
 def _is_link(path: Path) -> bool:
     """True for symlinks and Windows reparse points (junctions, mount points)."""
     try:
-        info = os.lstat(path)
+        info = os.lstat(_io_long(path))
     except OSError:
         return False
     if stat.S_ISLNK(info.st_mode):
@@ -52,7 +62,7 @@ def _safe_walk(root: Path):
     directories, not symlinks), which would let an inventory or a cleanup read and
     delete files outside the plugin data root.
     """
-    stack = [Path(root)]
+    stack = [_walk_long(root)]
     while stack:
         current = stack.pop()
         try:
@@ -73,7 +83,7 @@ def _safe_walk(root: Path):
 
 def _remove_tree(path: Path) -> None:
     """Delete one bundle directory without following links or read-only entries."""
-    target = Path(path)
+    target = _walk_long(path)
     if _is_link(target) or target.is_file():
         for _attempt in range(2):
             try:
@@ -153,8 +163,8 @@ def _bundle_contents(directory: Path, document: dict) -> tuple[Path, int, str | 
     from .backup import BUNDLE_SUFFIX, PAYLOAD_DIRECTORY, _validated_artifacts
 
     snapshot_id = document.get("snapshot_id")
-    bundle = Path(directory) / f"companion-v2-{snapshot_id}{BUNDLE_SUFFIX}"
-    payload = bundle / PAYLOAD_DIRECTORY
+    bundle = _io_long(Path(directory) / f"companion-v2-{snapshot_id}{BUNDLE_SUFFIX}")
+    payload = _walk_long(bundle / PAYLOAD_DIRECTORY)
     if _is_link(bundle) or not bundle.is_dir() or _is_link(payload) or not payload.is_dir():
         return bundle, 0, "bundle_missing"
     try:
@@ -163,7 +173,7 @@ def _bundle_contents(directory: Path, document: dict) -> tuple[Path, int, str | 
         return bundle, 0, "manifest_invalid"
     total = 0
     for item in artifacts:
-        target = payload.joinpath(*PurePosixPath(item["path"]).parts)
+        target = _io_long(payload.joinpath(*PurePosixPath(item["path"]).parts))
         if _is_link(target) or not target.is_file():
             return bundle, 0, "artifact_missing"
         try:
@@ -188,13 +198,15 @@ def _scan_directory(directory: Path, *, installation_id: str | None = None) -> t
 
     records: list[dict] = []
     problems: list[dict] = []
-    if not directory.is_dir() or _is_link(directory):
+    io_directory = _io_long(directory)
+    if not io_directory.is_dir() or _is_link(io_directory):
         return records, problems
-    for sidecar in sorted(directory.glob("companion-v2-*.json")):
-        if _is_link(sidecar):
+    for sidecar in sorted(io_directory.glob("companion-v2-*.json")):
+        io_sidecar = _io_long(sidecar)
+        if _is_link(io_sidecar):
             continue
         try:
-            document = json.loads(sidecar.read_text(encoding="utf-8"))
+            document = json.loads(io_sidecar.read_text(encoding="utf-8"))
             snapshot_id = document.get("snapshot_id")
             if (type(document) is not dict or type(snapshot_id) is not str
                     or not _SNAPSHOT_ID.fullmatch(snapshot_id)
@@ -208,24 +220,24 @@ def _scan_directory(directory: Path, *, installation_id: str | None = None) -> t
         if document.get("format") == BACKUP_FORMAT:
             bundle, payload_bytes, problem = _bundle_contents(directory, document)
             if problem is not None:
-                problems.append({"snapshot_id": snapshot_id, "reason": problem, "sidecar": sidecar})
+                problems.append({"snapshot_id": snapshot_id, "reason": problem, "sidecar": io_sidecar})
                 continue
             records.append({"snapshot_id": snapshot_id, "format": BACKUP_FORMAT, "kind": "bundle",
                             "created_at": created_at.astimezone(timezone.utc),
-                            "primary": bundle, "sidecar": sidecar,
-                            "byte_size": payload_bytes + sidecar.stat().st_size})
+                            "primary": bundle, "sidecar": io_sidecar,
+                            "byte_size": payload_bytes + io_sidecar.stat().st_size})
         elif document.get("format") == LEGACY_BACKUP_FORMAT:
-            database = sidecar.with_name(f"companion-v2-{snapshot_id}.sqlite3")
+            database = _io_long(io_sidecar.with_name(f"companion-v2-{snapshot_id}.sqlite3"))
             if _is_link(database) or not database.is_file():
                 # A sidecar without its database is not a snapshot; it also must not
                 # vanish from a directory move without a word (review P2-7).
                 problems.append({"snapshot_id": snapshot_id, "reason": "snapshot_database_missing",
-                                 "sidecar": sidecar})
+                                 "sidecar": io_sidecar})
                 continue
             records.append({"snapshot_id": snapshot_id, "format": LEGACY_BACKUP_FORMAT, "kind": "database",
                             "created_at": created_at.astimezone(timezone.utc),
-                            "primary": database, "sidecar": sidecar,
-                            "byte_size": database.stat().st_size + sidecar.stat().st_size})
+                            "primary": database, "sidecar": io_sidecar,
+                            "byte_size": database.stat().st_size + io_sidecar.stat().st_size})
     records.sort(key=lambda item: item["created_at"], reverse=True)
     return records, problems
 
@@ -337,14 +349,16 @@ def cleanup_backups(data_root: Path, *, retention_count: int, retention_days: in
     removed_count = removed_bytes = 0
     for item in candidates:
         try:
+            primary = _io_long(item["primary"])
+            sidecar = _io_long(item["sidecar"])
             if item["kind"] == "bundle":
-                _remove_tree(item["primary"])
-                if item["primary"].exists() or _is_link(item["primary"]):
+                _remove_tree(primary)
+                if primary.exists() or _is_link(primary):
                     # Keep the manifest when filesystem removal is incomplete.
                     continue
             else:
-                item["primary"].unlink()
-            item["sidecar"].unlink()
+                primary.unlink()
+            sidecar.unlink()
         except OSError:
             # Preserve progress on other pairs, but report a partial cleanup.
             continue
@@ -380,16 +394,17 @@ def quarantine_incomplete_snapshots(directory: Path, *, snapshot_id: str,
     problem = next((item for item in problems if item["snapshot_id"] == snapshot_id), None)
     if problem is None:
         raise ValueError("no incomplete snapshot with that id in this directory")
-    sidecar = directory / f"companion-v2-{snapshot_id}.json"
-    bundle = directory / f"companion-v2-{snapshot_id}.bundle"
-    database = directory / f"companion-v2-{snapshot_id}.sqlite3"
+    sidecar = _io_long(directory / f"companion-v2-{snapshot_id}.json")
+    bundle = _io_long(directory / f"companion-v2-{snapshot_id}.bundle")
+    database = _io_long(directory / f"companion-v2-{snapshot_id}.sqlite3")
     target = directory / QUARANTINE_DIRECTORY
-    target.mkdir(parents=True, exist_ok=True)
+    io_target = _io_long(target)
+    io_target.mkdir(parents=True, exist_ok=True)
     moved: list[str] = []
     for source in (bundle, database, sidecar):
         if not (source.exists() or _is_link(source)):
             continue
-        destination = target / source.name
+        destination = _io_long(target / source.name)
         if destination.exists():
             _remove_tree(destination)
         os.replace(source, destination)
@@ -403,7 +418,7 @@ def quarantine_incomplete_snapshots(directory: Path, *, snapshot_id: str,
 
 def _file_digest(path: Path) -> str:
     digest = hashlib.sha256()
-    with path.open("rb") as handle:
+    with _io_long(path).open("rb") as handle:
         for block in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(block)
     return digest.hexdigest()
@@ -411,7 +426,7 @@ def _file_digest(path: Path) -> str:
 
 def _tree_digest(root: Path) -> str:
     """A stable digest over a bundle tree: names, sizes and bytes; links fail closed."""
-    root = Path(root)
+    root = _walk_long(root)
     entries = []
     for _current, files, links in _safe_walk(root):
         if links:
@@ -426,7 +441,7 @@ def _tree_digest(root: Path) -> str:
 
 
 def _copy_file_verified(source: Path, destination: Path) -> None:
-    source, destination = Path(source), Path(destination)
+    source, destination = _io_long(source), _io_long(destination)
     source_digest = _file_digest(source)
     if destination.exists():
         if (not destination.is_file() or _is_link(destination)
@@ -434,7 +449,7 @@ def _copy_file_verified(source: Path, destination: Path) -> None:
                 or _file_digest(destination) != source_digest):
             raise FileExistsError(f"backup snapshot conflicts at {destination.name}")
         return
-    temporary = destination.with_name("." + destination.name + "." + uuid4().hex + ".tmp")
+    temporary = _io_long(destination.with_name("." + destination.name + "." + uuid4().hex + ".tmp"))
     try:
         shutil.copy2(source, temporary)
         if (source.stat().st_size != temporary.stat().st_size
@@ -446,13 +461,13 @@ def _copy_file_verified(source: Path, destination: Path) -> None:
 
 
 def _copy_bundle_verified(source: Path, destination: Path) -> None:
-    source, destination = Path(source), Path(destination)
+    source, destination = _walk_long(source), _walk_long(destination)
     source_digest = _tree_digest(source)
     if destination.exists():
         if _is_link(destination) or not destination.is_dir() or _tree_digest(destination) != source_digest:
             raise FileExistsError(f"backup snapshot conflicts at {destination.name}")
         return
-    temporary = destination.with_name("." + destination.name + "." + uuid4().hex + ".tmp")
+    temporary = _walk_long(destination.with_name("." + destination.name + "." + uuid4().hex + ".tmp"))
     try:
         shutil.copytree(source, temporary, symlinks=True)
         if _tree_digest(temporary) != source_digest:
@@ -523,9 +538,9 @@ def remove_transferred_backup_snapshots(pairs: tuple[tuple[Path, Path], ...], de
     destination = Path(destination).resolve()
     removed = 0
     for primary, sidecar in pairs:
-        primary, sidecar = Path(primary), Path(sidecar)
-        target_primary = destination / primary.name
-        target_sidecar = destination / sidecar.name
+        primary, sidecar = _io_long(primary), _io_long(sidecar)
+        target_primary = _io_long(destination / primary.name)
+        target_sidecar = _io_long(destination / sidecar.name)
         if primary.is_dir():
             if not (target_primary.is_dir() and not _is_link(target_primary)
                     and _tree_digest(primary) == _tree_digest(target_primary)):
@@ -552,12 +567,13 @@ def remove_transferred_backup_snapshots(pairs: tuple[tuple[Path, Path], ...], de
 
 def backup_directories(data_root: Path) -> tuple[Path, ...]:
     root = Path(data_root)
-    if not root.is_dir():
+    walk_root = _walk_long(root)
+    if not walk_root.is_dir():
         return ()
     found = []
-    for current, _files, _links in _safe_walk(root):
-        if current != root and current.name == "backups" and current.is_dir():
-            found.append(current)
+    for current, _files, _links in _safe_walk(walk_root):
+        if current != walk_root and current.name == "backups" and current.is_dir():
+            found.append(root / current.relative_to(walk_root))
     return tuple(sorted(found, key=lambda item: item.as_posix()))
 
 
@@ -602,6 +618,7 @@ def inventory(data_root: Path, *, backup_directory: Path | None = None,
               runtime_root: Path | None = None) -> dict:
     """Measure V2 plugin data without following links or opening user databases."""
     root = Path(data_root)
+    walk_root = _walk_long(root)
     totals = {"database": {"files": 0, "bytes": 0},
               "backups": {"files": 0, "bytes": 0},
               "other": {"files": 0, "bytes": 0}}
@@ -610,13 +627,13 @@ def inventory(data_root: Path, *, backup_directory: Path | None = None,
         runtime = Path(runtime_root).absolute()
         if runtime.is_relative_to(root.absolute()):
             image_dirs = {
-                "conversation_images": image_root(runtime),
-                "generated_album": runtime / "media" / GENERATED_ALBUM_DIRNAME,
-                "native_images": runtime / "extensions" / "image" / "native_v2" / "media" / "images",
+                "conversation_images": _walk_long(image_root(runtime)),
+                "generated_album": _walk_long(runtime / "media" / GENERATED_ALBUM_DIRNAME),
+                "native_images": _walk_long(runtime / "extensions" / "image" / "native_v2" / "media" / "images"),
             }
     image_files = {name: {"files": 0, "bytes": 0} for name in image_dirs}
-    if root.is_dir():
-        for current, files, _links in _safe_walk(root):
+    if walk_root.is_dir():
+        for current, files, _links in _safe_walk(walk_root):
             image_group = None
             if image_dirs and files:
                 area = current.absolute()
@@ -632,7 +649,7 @@ def inventory(data_root: Path, *, backup_directory: Path | None = None,
                 # Whole-installation bundles keep their payload below
                 # ``backups/<id>.bundle``, so the category is decided by any
                 # ``backups`` segment, not by the immediate parent.
-                relative_parts = path.relative_to(root).parts[:-1]
+                relative_parts = path.relative_to(walk_root).parts[:-1]
                 if "backups" in relative_parts:
                     group = "backups"
                 elif path.name == "companion-v2.sqlite3" or path.name.startswith("companion-v2.sqlite3-"):
@@ -645,8 +662,9 @@ def inventory(data_root: Path, *, backup_directory: Path | None = None,
                     image_files[image_group]["files"] += 1
                     image_files[image_group]["bytes"] += info.st_size
     extra_backup = Path(backup_directory).resolve() if backup_directory is not None else None
-    if extra_backup is not None and not extra_backup.is_relative_to(root.resolve()) and extra_backup.is_dir():
-        for _current, files, _links in _safe_walk(extra_backup):
+    walk_extra = _walk_long(extra_backup) if extra_backup is not None else None
+    if walk_extra is not None and not extra_backup.is_relative_to(root.resolve()) and walk_extra.is_dir():
+        for _current, files, _links in _safe_walk(walk_extra):
             for path in files:
                 try:
                     size = path.stat().st_size
