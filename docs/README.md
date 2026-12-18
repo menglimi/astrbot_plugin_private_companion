@@ -7,6 +7,14 @@
 
 ## 插件贡献者
 
+以下记录保留贡献者、贡献内容和后续集成依据，并区分原 PR 与后续实现的归属。
+
+| 贡献者 | 贡献内容 | 后续记录 |
+| --- | --- | --- |
+| [QingFeng-CN](https://github.com/QingFeng-CN) | 表达规则可选自动采纳与负反馈冷却期 | [PR #1433](https://github.com/menglimi/astrbot_plugin_private_companion/pull/1433) 未经 GitHub 合并；维护者据此在提交 `50b6b3c9` 调整并纳入 v7.6.4 |
+| [mofei-114](https://github.com/mofei-114) | 活动时间、熟睡期间主动状态与约定回访延迟修复 | [PR #1435](https://github.com/menglimi/astrbot_plugin_private_companion/pull/1435) 未经 GitHub 合并；相关改进在 v7.6.5 发布，并由后续 [PR #1456](https://github.com/menglimi/astrbot_plugin_private_companion/pull/1456) 跟进 |
+| [JosephTian876](https://github.com/JosephTian876) | 活动真实时序、熟睡状态与结构化约定回访的后续实现 | [PR #1456](https://github.com/menglimi/astrbot_plugin_private_companion/pull/1456)，主分支合并提交 `130199de`，关联 #1435 |
+
 - [贡献指南](CONTRIBUTING.md)介绍开发环境、目录边界、测试和提交要求。
 - [仓库布局与依赖](REPOSITORY_LAYOUT.md)：模块职责、依赖方向、源文件和生成文件边界。
 - [陪伴小屋前端说明](../pages/陪伴小屋/README.md)：Dashboard 页面源文件与界面开发约定。
