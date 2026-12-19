@@ -12,15 +12,9 @@
 #homeShell .help-entry {
   justify-content: center;
   min-height: 42px;
-  background: var(--t-accent-solid);
-  color: var(--t-on-solid);
 }
-#homeShell .help-entry:is(:hover, [aria-current="page"]) {
-  background: var(--t-accent-solid-hover);
-}
-#homeShell .help-entry[aria-current="page"]::before { background: currentColor; }
-#homeShell .help-entry :is(i, svg) { width: 20px; height: 20px; }
-#homeShell .help-entry strong { white-space: nowrap; font-weight: 650; }
+#homeShell .help-entry :is(i, svg) { width: 18px; height: 18px; }
+#homeShell .help-entry strong { white-space: nowrap; font-weight: inherit; }
 
 @media (max-width: 1120px) {
   #homeShell:not([data-rail="expanded"]) .help-entry {

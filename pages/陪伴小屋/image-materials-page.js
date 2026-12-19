@@ -67,7 +67,9 @@ window.CompanionImageMaterialsPage = (() => {
     inventory: null, inventoryLoading: false, inventoryError: "",
     outfitPhoto: null, outfitError: "", outfitTimer: null, outfitOperation: "",
     album: [], albumCursor: null, albumLoaded: false, albumLoading: false, albumError: "",
-    selectedImage: "", selectedRoles: new Set(["identity"]), referenceLabel: "", referenceKey: "",
+    selectedImages: new Set(), albumNotice: "",
+    get selectedImage() { return this.selectedImages.size === 1 ? [...this.selectedImages][0] : ""; },
+    selectedRoles: new Set(["identity"]), referenceLabel: "", referenceKey: "",
     uploadFile: null, uploadDataUrl: "", uploadLabel: "", uploadRoles: new Set(["identity"]), uploadKey: "",
     searchQuery: "", filterRole: "", editAssetId: "", editRevision: 0, editLabel: "", editRoles: new Set(), editUsage: defaultUsage(),
     galleryBaseOrder: [], galleryDraftOrder: [],
@@ -283,6 +285,23 @@ window.CompanionImageMaterialsPage = (() => {
     </div>`;
   }
 
+  const albumSelectionLimit = 24;
+  function updateAlbumSelection(ids) {
+    state.selectedImages = new Set(ids);
+    state.purgePreview = null;
+    state.albumNotice = "";
+    state.referenceLabel = "";
+    state.referenceKey = operationKey("reference");
+    state.selectedRoles = new Set(["identity"]);
+  }
+
+  function openAlbumLightbox(id) {
+    const endpoint = apiPath("/album");
+    const items = state.album.filter(item => item.thumbnail).map(item => ({...item, _albumEndpoint: endpoint}));
+    const index = items.findIndex(item => item.image_id === id);
+    if (index >= 0) window.CompanionOutputPage?.openLightboxList?.(items, index);
+  }
+
   function renderAlbum() {
     const items = state.album;
     let body = "";
@@ -292,22 +311,43 @@ window.CompanionImageMaterialsPage = (() => {
     else if (!items.length) body = statusCard("相册里还没有生成图", "先完成一次图像生成，生成图才会出现在这里。", "empty");
     else {
       body = `<div class="image-materials-album-grid">${items.map(item => {
-        const selected = item.image_id === state.selectedImage;
+        const selected = state.selectedImages.has(item.image_id);
         const action = item.action ? ` · ${item.action}` : "";
         const timeLabel = formatAlbumTime(item.created_at);
         const titleAttr = item.created_at ? ` title="${esc(item.created_at)}"` : "";
-        return `<button type="button" class="image-materials-album-item${selected ? " is-selected" : ""}" data-im-select="${esc(item.image_id)}" aria-pressed="${selected}" aria-label="选择${esc(item.created_at ? timeLabel : "生成图片")}">
-          <img src="${esc(item.thumbnail)}" alt="${esc(item.created_at ? timeLabel : "生成图片")}" loading="lazy">
-          <span class="image-materials-album-meta"><b>${esc(item.width || "—")} × ${esc(item.height || "—")}</b><small${titleAttr}>${esc(timeLabel + action)}</small></span>
-        </button>`;
-      }).join("")}</div>`;
+        const disabled = !selected && state.selectedImages.size >= albumSelectionLimit;
+        return `<div class="image-materials-album-item${selected ? " is-selected" : ""}">
+          <button type="button" class="im-album-zoom" data-im-open-album="${esc(item.image_id)}" aria-label="放大查看 ${esc(timeLabel)}">
+            <img src="${esc(item.thumbnail)}" alt="${esc(timeLabel)}" loading="lazy">
+          </button>
+          <button type="button" class="image-materials-album-meta" data-im-select="${esc(item.image_id)}" aria-pressed="${selected}"
+              aria-label="选择 ${esc(timeLabel)}" ${disabled || state.action ? "disabled" : ""}>
+            <b>${selected ? "✓ 已选" : "选择"} · ${esc(item.width || "—")} × ${esc(item.height || "—")}</b>
+            <small${titleAttr}>${esc(timeLabel + action)}</small>
+          </button>
+        </div>`;
+      }).join("")}`;
       if (window.CompanionAutoScroll) {
         body += `<div class="image-materials-album-loader" data-im-album-autoscroll></div>`;
       } else if (state.albumCursor) {
         body += `<button type="button" class="button small image-materials-load-more" data-im-load-more ${state.albumLoading ? "disabled" : ""}>${state.albumLoading ? "正在读取…" : "读取更早的产出"}</button>`;
       }
+      body += "</div>";
     }
-    return `<section class="image-materials-section image-materials-album-section"><header class="image-materials-section-head"><h4>从产出相册登记</h4><button type="button" class="button small" data-im-refresh ${state.albumLoading || state.inventoryLoading || state.action ? "disabled" : ""}>刷新</button></header>${body}${renderReferenceEditor()}</section>`;
+    const count = state.selectedImages.size;
+    const selection = supportsAlbumCapability("purge") && items.length
+      ? `<div class="image-materials-retention-actions">
+          <span>已选 ${count} / ${albumSelectionLimit} 张</span>
+          ${count ? '<button type="button" class="button small" data-im-clear-selection>取消选择</button>' : ""}
+          <span>点图放大，点下方文字选择</span>
+        </div>` : "";
+    return `<section class="image-materials-section image-materials-album-section">
+      <header class="image-materials-section-head"><h4>从产出相册登记</h4><button type="button" class="button small" data-im-refresh ${state.albumLoading || state.inventoryLoading || state.action ? "disabled" : ""}>刷新</button></header>
+      ${selection}${body}
+      ${state.albumNotice ? `<p role="status" class="image-materials-notice">${esc(state.albumNotice)}</p>` : ""}
+      ${count ? renderPurge() : ""}
+      ${count <= 1 ? renderReferenceEditor() : ""}
+    </section>`;
   }
 
   function renderRoleOptions(prefix, selectedRoles) {
@@ -329,7 +369,6 @@ window.CompanionImageMaterialsPage = (() => {
       <label class="image-materials-field"><span>名称（可选）</span><input type="text" maxlength="120" data-im-reference-label value="${esc(state.referenceLabel)}" placeholder="例如：春日头像"></label>
       <fieldset class="image-materials-roles"><legend>允许的参考用途</legend><div class="image-materials-role-grid">${renderRoles()}</div></fieldset>
        <button type="button" class="button primary" data-im-register ${disabled || !state.selectedRoles.size ? "disabled" : ""}>${state.action === "register-reference" ? "正在登记…" : "登记为参考素材"}</button>
-       ${renderPurge(selected)}
     </div>`;
   }
 
@@ -609,23 +648,37 @@ window.CompanionImageMaterialsPage = (() => {
     }).join("")}</div>`;
   }
 
-  function renderPurge(selected) {
+  const protectionReasons = {
+    referenced_by_qzone: "QQ 空间动态正在使用，请到 QQ 空间核对关联动态。",
+    referenced_by_role_asset: "已登记为参考素材，请先在上方参考图库撤回对应素材。",
+    referenced_by_daily_outfit: "今日穿搭正在使用，可在穿搭更新后再试。",
+  };
+
+  function renderPurge() {
     if (!supportsAlbumCapability("purge")) return "";
-    const preview = state.purgePreview?.imageId === selected.image_id ? state.purgePreview : null;
+    const preview = state.purgePreview;
+    const removable = preview?.purgeable_ids.length || 0;
+    const reasons = new Map((preview?.protected || []).map(item => [item.image_id, protectionReasons[item.reason]]));
+    const rows = preview ? state.album.filter(item => state.selectedImages.has(item.image_id)).map(item => {
+      const message = preview.purgeable_ids.includes(item.image_id)
+        ? "可永久删除" : reasons.get(item.image_id) || "记录已变化或无法核对，保留原图。";
+      return `<li><img src="${esc(item.thumbnail)}" alt=""><span>${esc(formatAlbumTime(item.created_at))} · ${esc(message)}</span></li>`;
+    }).join("") : "";
     const disabled = state.action || state.albumLoading ? "disabled" : "";
     return `<div class="image-materials-purge">
-      <p>只隐藏会保留原图。永久删除会移除这条记录，只释放没有其他引用的文件。</p>
+      <p>隐藏会保留原图。永久删除前可逐张核对引用，共享文件会保留。</p>
       <div class="image-materials-retention-actions">
         <button type="button" class="button small" data-im-hide-selected ${disabled}>只隐藏</button>
         <button type="button" class="button small" data-im-purge-preview ${disabled}>预览永久删除</button>
       </div>
       ${preview ? `<div class="image-materials-retention-preview" role="status">
-        <strong>将永久删除当前选中的 1 张图片，无法撤销</strong>
-        ${renderStores(preview, true)}
-        <span>预计释放 ${bytesLabel(preview.reclaimable_bytes)}。共享文件会保留。</span>
+        <strong>${removable ? `将永久删除 ${removable} 张图片，无法撤销` : "所选图片均已保留"}</strong>
+        <ul class="im-purge-list">${rows}</ul>
+        ${removable ? renderStores(preview, true) : ""}
+        ${removable ? `<span>预计释放 ${bytesLabel(preview.reclaimable_bytes)}。共享文件将保留 ${esc(preview.stores.conversation_images.shared_retained || 0)} 个。</span>` : ""}
         <div class="image-materials-retention-actions">
           <button type="button" class="button small" data-im-purge-cancel ${disabled}>取消</button>
-          <button type="button" class="button small danger" data-im-purge-confirm ${disabled}>确认永久删除</button>
+          ${removable ? `<button type="button" class="button small danger" data-im-purge-confirm ${disabled}>确认永久删除</button>` : ""}
         </div></div>` : ""}
       </div>`;
   }
@@ -633,12 +686,12 @@ window.CompanionImageMaterialsPage = (() => {
   async function manageImage(action, resume = null) {
     const ticket = state.ticket;
     if (state.action || !live(ticket) || !supportsAlbumCapability("purge")) return;
-    const selected = state.selectedImage;
-    if (!resume && (!selected || !state.album.some(item => item.image_id === selected))) return;
+    const ids = resume?.image_ids || [...state.selectedImages];
+    if (!resume && ids.some(id => !state.album.some(item => item.image_id === id))) return;
     const token = resume?.confirmation_token || state.purgePreview?.confirmation_token;
-    if (action === "purge" && (!validToken(token) || (!resume && state.purgePreview?.imageId !== selected))) return;
-    const ids = resume?.image_ids || [selected];
-    if (!Array.isArray(ids) || !ids.length || ids.some(id => typeof id !== "string" || !id)) return;
+    if (action === "purge" && (!validToken(token) || (!resume && !state.purgePreview?.purgeable_ids.length))) return;
+    if (!Array.isArray(ids) || !ids.length || ids.length > albumSelectionLimit || ids.some(id => typeof id !== "string" || !id)) return;
+    state.albumNotice = "";
     state.action = action; state.purgePreview = null; state.orphanPreview = null; render();
     try {
       const result = await request("POST", apiPath("/album/" + action), {
@@ -647,22 +700,32 @@ window.CompanionImageMaterialsPage = (() => {
       if (!live(ticket)) return;
       if (action === "purge/preview") {
         const count = Object.keys(storeLabels).reduce((n, key) => n + result.stores?.[key]?.files, 0);
-        if (result.mode === "preview" && result.purgeable_ids?.length === 1 && result.purgeable_ids[0] === selected
-            && validToken(result.confirmation_token) && checkedStores(result,"files","bytes",count,result.reclaimable_bytes)) {
-          state.purgePreview = {...result, imageId:selected};
-          setNotice("请核对所选图片和预计释放的空间。");
-        } else setNotice("图片仍被使用或暂时无法核对，已保留原图。", true);
+        if (result.mode === "pending") {
+          state.albumNotice = "这批图片有未完成的清理，请在相册存储中继续。";
+          await loadRetention(ticket);
+          return;
+        }
+        const classified = [...result.purgeable_ids, ...result.protected.map(item => item.image_id), ...result.missing_ids];
+        if (result.mode !== "preview" || classified.length !== ids.length || !ids.every(id => classified.includes(id))
+            || (result.purgeable_ids.length && !validToken(result.confirmation_token))
+            || !checkedStores(result,"files","bytes",count,result.reclaimable_bytes)) throw makeError("invalid_response");
+        state.purgePreview = result;
         return;
       }
-      if (action === "hide") setNotice("已隐藏，原图仍保留。");
+      const removed = action === "hide" ? ids : result.purged_ids;
+      if (!Array.isArray(removed) || removed.some(id => !ids.includes(id))) throw makeError("invalid_response");
+      state.album = state.album.filter(item => !removed.includes(item.image_id));
+      updateAlbumSelection([...state.selectedImages].filter(id => !removed.includes(id)));
+      if (action === "hide") state.albumNotice = `已隐藏 ${removed.length} 张，原图仍保留。`;
       else if (result.mode === "purged" && isCount(result.reclaimed_bytes))
-        setNotice(`已删除选中的记录，实际释放 ${bytesLabel(result.reclaimed_bytes)}。`);
-      else setNotice("记录已处理，部分文件仍待核对。请在相册存储中查看进度。", true);
-      state.selectedImage = ""; state.retentionEvaluation = null;
-      window.CompanionOutputPage?.refreshAlbum?.();
-      await Promise.allSettled([loadAlbum(ticket, false), loadRetention(ticket)]);
+        state.albumNotice = `已删除 ${removed.length} 张，实际释放 ${bytesLabel(result.reclaimed_bytes)}。保留 ${ids.length - removed.length} 张。`;
+      else state.albumNotice = "记录已处理，请在相册存储中继续核对剩余文件。";
+      state.retentionEvaluation = null;
+      window.CompanionOutputPage?.forgetAlbumItems?.(apiPath("/album"), removed);
+      if (!state.album.length && state.albumCursor) await loadAlbum(ticket, true);
+      if (live(ticket)) await loadRetention(ticket);
     } catch (error) {
-      if (live(ticket)) setNotice(errorText(error, "未能核对当前图片，请刷新后重新预览。"), true);
+      if (live(ticket)) state.albumNotice = errorText(error, "未能核对当前图片，请刷新后重新预览。");
     } finally {
       if (live(ticket)) {state.action = ""; render();}
     }
@@ -800,8 +863,12 @@ window.CompanionImageMaterialsPage = (() => {
       if (confirm) {
         if (!checkedStores(value, "files", "bytes", value.removed_files, value.reclaimed_bytes))
           throw makeError("invalid_response");
+        const labels = {still_referenced:"仍被引用", changed:"文件已变化", changed_or_busy:"文件已变化或被占用",
+          check_unavailable:"核对中断，可重新扫描"};
+        const reasons = Object.entries(value.retained_reasons || {}).filter(([, count]) => isCount(count) && count)
+          .map(([reason, count]) => `${count} 个${labels[reason] || "待核对"}`);
         state.retentionNotice = `已清理 ${value.removed_files} 个文件，释放 ${bytesLabel(value.reclaimed_bytes)}。`
-          + (value.mode === "partial" ? "部分文件仍待核对。" : "");
+          + (value.mode === "partial" ? `已保留 ${value.retained_files} 个。 ${reasons.join("，")}` : "");
         await loadRetention(ticket);
       } else if (value.complete !== true || value.mode !== "preview"
           || !checkedStores(value,"files","bytes",value.orphan_files,value.reclaimable_bytes)
@@ -835,6 +902,7 @@ window.CompanionImageMaterialsPage = (() => {
       return;
     }
     const error = state.inventoryError || (!state.album.length && state.albumError);
+    const albumScroll = root.querySelector?.(".image-materials-album-grid")?.scrollTop || 0;
     root.innerHTML = `<section class="image-materials-card">
       ${state.notice ? `<div class="image-materials-notice ${state.noticeError ? "is-error" : ""}" role="status">${esc(state.notice)}</div>` : ""}
       ${error ? statusCard("素材状态暂不可读", error, "error") : ""}
@@ -843,6 +911,8 @@ window.CompanionImageMaterialsPage = (() => {
       <div class="image-materials-columns">${renderAlbum()}<section class="image-materials-section image-materials-wardrobe-section" data-im-section="wardrobe"><header class="image-materials-section-head"><h4>衣柜</h4><span class="image-materials-count">${activeWardrobe().length} / 24 件生效</span></header><div class="image-materials-wardrobe-tools"><button type="button" class="button small image-materials-add-wardrobe" data-im-toggle-wardrobe aria-expanded="${state.wardrobeOpen}" aria-controls="image-materials-wardrobe-add">${state.wardrobeOpen ? "收起新增" : "新增衣物"}</button>${withdrawnWardrobeCount() > 0 ? `<button type="button" class="button small" data-im-toggle-withdrawn-wardrobe aria-pressed="${state.showWithdrawnWardrobe}">${state.showWithdrawnWardrobe ? "隐藏已撤回" : `显示已撤回 (${withdrawnWardrobeCount()})`}</button>` : ""}</div>${renderWardrobeForm()}${renderWardrobeList()}</section></div>
       ${renderRetentionSection()}
     </section>`;
+    const grid = root.querySelector?.(".image-materials-album-grid");
+    if (grid && albumScroll) grid.scrollTop = albumScroll;
     syncAlbumAutoLoader();
     window.lucide?.createIcons?.({attrs: {"aria-hidden": "true"}});
   }
@@ -885,7 +955,7 @@ window.CompanionImageMaterialsPage = (() => {
         const known = new Set(state.album.map(item => item.image_id));
         state.album.push(...incoming.filter(item => !known.has(item.image_id)));
       } else state.album = incoming;
-      if (state.selectedImage && !state.album.some(item => item.image_id === state.selectedImage)) state.selectedImage = "";
+      if (!append) updateAlbumSelection([...state.selectedImages].filter(id => state.album.some(item => item.image_id === id)));
       state.albumCursor = typeof value.next_cursor === "string" && value.next_cursor ? value.next_cursor : null;
       state.albumLoaded = true;
       state.albumError = "";
@@ -926,7 +996,7 @@ window.CompanionImageMaterialsPage = (() => {
       state.galleryBaseOrder = []; state.galleryDraftOrder = [];
       state.uploadFile = null; state.uploadDataUrl = ""; state.uploadLabel = "";
       state.uploadRoles = new Set(["identity"]); state.uploadKey = operationKey("upload");
-      state.selectedImage = ""; state.selectedRoles = new Set(["identity"]); state.referenceLabel = ""; state.referenceKey = operationKey("reference");
+      updateAlbumSelection([]);
       state.wardrobeName = ""; state.wardrobeDescription = ""; state.wardrobeTags = ""; state.wardrobeAssetId = ""; state.wardrobeKey = operationKey("wardrobe");
       state.searchQuery = ""; state.filterRole = "";
       state.uploadOpen = false; state.wardrobeOpen = false; state.showWithdrawnWardrobe = false;
@@ -945,6 +1015,7 @@ window.CompanionImageMaterialsPage = (() => {
         operation_key: state.referenceKey || (state.referenceKey = operationKey("reference")),
       });
       if (!live(ticket)) return;
+      state.purgePreview = null;
       setNotice("已登记为参考素材。相册图片仍保留在原位置，登记用途可以单独撤回。");
       await loadInventory(ticket);
     } catch (error) { if (live(ticket)) setNotice(errorText(error, "参考图登记没有完成，请重试。"), true); }
@@ -1229,7 +1300,7 @@ window.CompanionImageMaterialsPage = (() => {
     if (target.matches("[data-im-wardrobe-asset]")) { state.wardrobeAssetId = target.value; render(); }
   }
   function click(event) {
-    const target = event.target.closest("[data-im-open-ref],[data-im-open-outfit],[data-im-refresh],[data-im-load-more],[data-im-select],[data-im-register],[data-im-upload],[data-im-save-gallery],[data-im-move-ref],[data-im-edit-ref],[data-im-quick-roles],[data-im-save-ref],[data-im-cancel-edit],[data-im-withdraw-ref],[data-im-wardrobe-submit],[data-im-withdraw-wardrobe],[data-im-daily],[data-im-toggle-upload],[data-im-toggle-wardrobe],[data-im-toggle-withdrawn-wardrobe],[data-im-generate-outfit],[data-im-retention-save],[data-im-retention-apply],[data-im-orphans-preview],[data-im-orphans-cleanup],[data-im-retention-summary],[data-im-retention-reload],[data-im-hide-selected],[data-im-purge-preview],[data-im-purge-confirm],[data-im-purge-cancel],[data-im-resume]");
+    const target = event.target.closest("[data-im-open-album],[data-im-clear-selection],[data-im-open-ref],[data-im-open-outfit],[data-im-refresh],[data-im-load-more],[data-im-select],[data-im-register],[data-im-upload],[data-im-save-gallery],[data-im-move-ref],[data-im-edit-ref],[data-im-quick-roles],[data-im-save-ref],[data-im-cancel-edit],[data-im-withdraw-ref],[data-im-wardrobe-submit],[data-im-withdraw-wardrobe],[data-im-daily],[data-im-toggle-upload],[data-im-toggle-wardrobe],[data-im-toggle-withdrawn-wardrobe],[data-im-generate-outfit],[data-im-retention-save],[data-im-retention-apply],[data-im-orphans-preview],[data-im-orphans-cleanup],[data-im-retention-summary],[data-im-retention-reload],[data-im-hide-selected],[data-im-purge-preview],[data-im-purge-confirm],[data-im-purge-cancel],[data-im-resume]");
     if (!target || !state.root?.contains(target) || target.disabled) return;
     if (target.matches("[data-im-retention-summary]")) {
       state.retentionOpen = !target.closest?.("details")?.open;
@@ -1238,6 +1309,7 @@ window.CompanionImageMaterialsPage = (() => {
       return;
     }
     if (target.matches("[data-im-open-ref]")) { openReferenceLightbox(target.dataset.imOpenRef); return; }
+    if (target.matches("[data-im-open-album]")) { openAlbumLightbox(target.dataset.imOpenAlbum); return; }
     if (target.matches("[data-im-open-outfit]")) { openOutfitLightbox(); return; }
     if (state.action) return;
     if (target.matches("[data-im-hide-selected]")) { void manageImage("hide"); return; }
@@ -1266,10 +1338,13 @@ window.CompanionImageMaterialsPage = (() => {
       (QUICK_ROLES[target.dataset.imQuickRoles] || []).forEach(value => state.editRoles.add(value));
       render(); return;
     }
+    if (target.matches("[data-im-clear-selection]")) { updateAlbumSelection([]); render(); return; }
     if (target.matches("[data-im-select]")) {
       const id = target.dataset.imSelect;
-      state.purgePreview = null;
-      state.selectedImage = id; state.referenceLabel = ""; state.referenceKey = operationKey("reference"); state.selectedRoles = new Set(["identity"]); render(); return;
+      const ids = supportsAlbumCapability("purge") ? new Set(state.selectedImages) : new Set();
+      if (!ids.delete(id) && ids.size < albumSelectionLimit) ids.add(id);
+      updateAlbumSelection(ids);
+      render(); return;
     }
     if (target.matches("[data-im-register]")) { registerReference(); return; }
     if (target.matches("[data-im-upload]")) { uploadReference(); return; }
@@ -1287,7 +1362,7 @@ window.CompanionImageMaterialsPage = (() => {
     state.root = node || null; state.scope = product()?.scopeKey?.() || ""; state.ticket++;
     state.inventory = null; state.inventoryError = ""; state.album = []; state.albumCursor = null; state.albumLoaded = false; state.albumError = "";
     state.galleryBaseOrder = []; state.galleryDraftOrder = [];
-    state.selectedImage = ""; state.selectedRoles = new Set(["identity"]); state.referenceLabel = ""; state.referenceKey = operationKey("reference");
+    updateAlbumSelection([]);
     state.uploadFile = null; state.uploadDataUrl = ""; state.uploadLabel = ""; state.uploadRoles = new Set(["identity"]); state.uploadKey = operationKey("upload");
     state.searchQuery = ""; state.filterRole = ""; state.editAssetId = ""; state.editLabel = ""; state.editRoles = new Set();
     state.editRevision = 0; state.editUsage = defaultUsage();

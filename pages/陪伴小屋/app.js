@@ -9051,8 +9051,8 @@ function renderSearchRowMarkup(result,index,terms,selected,options={}){
     const {entry,location}=result;
     const pageLabels={all:'全部功能',home:'首页与小屋',state:'状态与日程',diary:'日记与生活',identity:'关系网','identity-people':'用户','identity-groups':'群聊','identity-access':'访问规则','identity-feelings':'关系与情感',memory:'事实与经历',understanding:'理解',contact:'主动联系',expression:'表达',governance:'自我',output:'产出',models:'模型与连接',perception:'感知',decision:'决策',action:'行动',learning:'学习与反思',host:'账号与会话',maintenance:'治理与维护',data:'资料与维护',phone:'手机使用',mobile:'手机端连接',setup:'开始使用',persona:'人格处理',appearance:'外观与设置'};
     const rootLabel=location.nativeConfig
-      ?(location.nativeConfig.plugin==='astrbot_plugin_memory_companion'?'我会牢牢记住你'
-        :location.nativeConfig.plugin==='astrbot_plugin_map_companion'?'陪伴地图':'陪伴 · 安装默认')
+      ?(location.nativeConfig.plugin==='astrbot_plugin_private_companion'?'陪伴 · 安装默认'
+        :NATIVE_PLUGIN_TITLES[location.nativeConfig.plugin]||'插件配置')
       :location.nativeExtension
       ?(entry.groupTitle||'原生扩展')
       :(String(entry.group||'').startsWith('plugin_config.')?'插件全局配置':(pageLabels[location.tab]||(typeof manageTabs!=='undefined'&&manageTabs.find(([tab])=>tab===location.tab)?.[2])||location.tab));
@@ -10356,12 +10356,14 @@ async function openSearchSetting(result){
   });
   return true;
 }
-const NATIVE_CONFIG_PLUGINS=new Set(['astrbot_plugin_private_companion','astrbot_plugin_memory_companion','astrbot_plugin_map_companion']);
 const NATIVE_PLUGIN_TITLES=Object.freeze({
+  ...Object.fromEntries((window.CompanionExperiencePresets?.ECOSYSTEM_UPGRADE_LINKS||[])
+    .filter(card=>card.actionType==='plugin_config'&&card.plugin)
+    .map(card=>[card.plugin,card.badge])),
   astrbot_plugin_private_companion:'我会永远陪着你',
   astrbot_plugin_memory_companion:'我会牢牢记住你',
-  astrbot_plugin_map_companion:'陪伴地图',
 });
+const NATIVE_CONFIG_PLUGINS=new Set(Object.keys(NATIVE_PLUGIN_TITLES));
 const CONFIG_PATH_PATTERN=/^[a-zA-Z_]\w*(?:\[\d{1,6}\])?(?:\.[a-zA-Z_]\w*(?:\[\d{1,6}\])?)*$/;
 function renderConfigPathForm(entry,path,message){
   return `<form class="config-path-form" method="dialog"><h3 id="configPathTitle">${escapeHTML(entry.label)}</h3>
