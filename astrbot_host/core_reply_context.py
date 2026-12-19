@@ -1541,7 +1541,7 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                     and received_at < at and received_at.microsecond == 0
                     and (at - received_at) < timedelta(seconds=1)):
                 cutoff = at
-            snapshot = owner.capture(context, cutoff, action="conversation.reply",
+            snapshot = owner.capture(context, at, action="conversation.reply", delivered_through=cutoff,
                                      **sent_history_options(settings, cutoff))
             with validation_batch(runtime, at):
                 items = owner.read(snapshot, context, at, action="conversation.reply", round_metadata=True)

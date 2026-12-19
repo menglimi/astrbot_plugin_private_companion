@@ -26,6 +26,8 @@ from companion_v2.execution.models import TaskError, digest, require
 from companion_v2.foundation.outcome import Outcome
 from companion_v2.foundation.refs import ScopeKind
 
+from .discord_private import DiscordNotSent, send_private_chain
+
 
 logger = logging.getLogger(__name__)
 
@@ -82,7 +84,7 @@ class AstrBotPlatformSender:
 
     def _session(self, scope, *, platform_name=""):
         kind = MessageType.GROUP_MESSAGE if scope.kind is ScopeKind.GROUP else MessageType.FRIEND_MESSAGE
-        session_id = (scope.session_id if scope.kind is ScopeKind.GROUP or platform_name == "wechat_native"
+        session_id = (scope.session_id if scope.kind is ScopeKind.GROUP or platform_name in {"wechat_native", "discord"}
                       else scope.native_scope_id)
         return MessageSession(scope.platform, kind, session_id)
 
@@ -255,12 +257,34 @@ class AstrBotPlatformSender:
             route_bridge.client(scope)
             if envelope.before_dispatch is None:
                 return not_sent("dispatch_fence_missing")
-            envelope.before_dispatch()
+            discord_ids = ()
+            discord = platform.meta().name == "discord"
+            dispatched = False
+            if not discord:
+                envelope.before_dispatch()
             platform = route_bridge.connections.assert_current(lease).platform
             stage = "platform_send"
             try:
-                await platform.send_by_session(session, chain)
+                if discord:
+                    async def before_send():
+                        nonlocal dispatched
+                        current = self.authorize()
+                        if isinstance(current, Outcome):
+                            require(current)
+                        route_bridge.client(scope)
+                        route_bridge.connections.assert_current(lease)
+                        if not dispatched:
+                            envelope.before_dispatch()
+                            dispatched = True
+
+                    discord_ids = await send_private_chain(platform, scope, chain, before_send=before_send)
+                else:
+                    await platform.send_by_session(session, chain)
+            except DiscordNotSent as error:
+                return not_sent(error.code)
             except Exception as error:
+                if discord and not dispatched:
+                    return not_sent(error.code if isinstance(error, TaskError) else "discord_preparation_failed")
                 try:
                     reason = _telegram_refusal(error, chain) if platform.meta().name == "telegram" else None
                 except Exception:  # noqa: BLE001 - dispatch already started
@@ -270,9 +294,12 @@ class AstrBotPlatformSender:
                 logger.warning("V2 platform delivery outcome unknown part=%s error_type=%s",
                                envelope.part_id, type(error).__name__)
                 return self._receipt(envelope, "unknown")
-            platform_ref = "astrbot-session:" + digest([
-                scope.platform, scope.account_id, scope.session_id, envelope.part_id,
-            ])
+            if discord_ids:
+                platform_ref = "discord-message:" + digest([scope.platform, scope.session_id, discord_ids])
+            else:
+                platform_ref = "astrbot-session:" + digest([
+                    scope.platform, scope.account_id, scope.session_id, envelope.part_id,
+                ])
             if self.voice_delivery is not None and envelope.voice is None and voice_plan is not None:
                 self.voice_delivery.record(
                     envelope.part_id, "ready", component_plan.kinds, component_plan.text_hidden)

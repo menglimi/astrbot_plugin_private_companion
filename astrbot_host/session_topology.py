@@ -7,6 +7,7 @@ import inspect
 import json
 import logging
 
+from companion_v2.adapters.astrbot.discord_private import bot_id as discord_bot_id, resolve_dm
 from companion_v2.adapters.astrbot.group import group_event_route
 from companion_v2.adapters.astrbot.native import (
     account_number,
@@ -18,6 +19,7 @@ from companion_v2.adapters.astrbot.native import (
     event_native_client,
     native_id,
     native_client_connected,
+    native_platform_client,
     platform_client_matches,
     route_id,
     supported_platform_name,
@@ -85,7 +87,20 @@ class SessionTopology:
         if not isinstance(umo, str) or len(parts := umo.split(":")) != 3:
             return None
         platform = self.controller.context.get_platform_inst(parts[0])
-        if platform is None or platform.meta().name != "wechat_native":
+        name = (platform.meta().name if platform is not None
+                else configured_platform_families(self.controller.context).get(parts[0]))
+        if name == "discord":
+            if platform is None or parts[1] != "FriendMessage":
+                return None
+            try:
+                login = discord_bot_id(native_platform_client(platform))
+            except (AttributeError, ValueError):
+                return None
+            row = self._observed().get(digest([parts[0], parts[0], umo]), {})
+            if row.get("discord_bot_id") == login and row.get("participant_id"):
+                return parts[0], "private", row["participant_id"]
+            return None
+        if name != "wechat_native" or platform is None:
             return session_route(umo)
         from companion_v2.adapters.astrbot.wechat_native import session_target
         try:
@@ -104,7 +119,24 @@ class SessionTopology:
 
     def private_session_id(self, platform_id, account_id, participant_id):
         platform = self.controller.context.get_platform_inst(platform_id)
-        if platform is None or platform.meta().name != "wechat_native":
+        name = (platform.meta().name if platform is not None
+                else configured_platform_families(self.controller.context).get(platform_id))
+        if name == "discord":
+            if platform is None or account_id != platform_id:
+                return None
+            try:
+                login = discord_bot_id(native_platform_client(platform))
+            except (AttributeError, ValueError):
+                return None
+            prefix = f"{platform_id}:FriendMessage:"
+            rows = sorted(self._observed().values(), key=lambda row: row.get("last_seen_at", ""), reverse=True)
+            for row in rows:
+                umo = row.get("unified_msg_origin", "")
+                if (row.get("account_id") == account_id and row.get("participant_id") == participant_id
+                        and row.get("discord_bot_id") == login and umo.startswith(prefix)):
+                    return account_number(umo[len(prefix):])
+            return None
+        if name != "wechat_native" or platform is None:
             return participant_id
         from companion_v2.adapters.astrbot.wechat_native import session_target
         rows = sorted(self._observed().values(), key=lambda row: row.get("last_seen_at", ""), reverse=True)
@@ -144,6 +176,16 @@ class SessionTopology:
                         except (ValueError, TypeError, KeyError):
                             continue
         return None
+
+    async def ensure_discord_session(self, event):
+        """Persist the authenticated channel before a private turn binds its role."""
+        channel = event_session_id(event)
+        instance = event.platform_meta.id
+        peer = event_peer_id(event)
+        if self.private_session_id(instance, instance, peer) != channel:
+            await self.observe(event)
+        if self.private_session_id(instance, instance, peer) != channel:
+            raise TaskError("host_route_changed", "the Discord private session could not be bound")
 
     def schedule_observe(self, event):
         """Keep optional directory IO outside native reply hooks."""
@@ -393,8 +435,16 @@ class SessionTopology:
             return
         mappings = tuple(settings.personas)
         windows = []
-        windows.extend((target, f"{target.platform_id}:FriendMessage:{target.participant_id}", "private")
-                       for target in settings.targets if target.participant_id != "*")
+        families = configured_platform_families(self.controller.context)
+        for target in settings.targets:
+            if target.participant_id == "*":
+                continue
+            platform = self.controller.context.get_platform_inst(target.platform_id)
+            name = platform.meta().name if platform is not None else families.get(target.platform_id)
+            session_id = (self.private_session_id(target.platform_id, target.account_id, target.participant_id)
+                          if name == "discord" else target.participant_id)
+            if session_id:
+                windows.append((target, f"{target.platform_id}:FriendMessage:{session_id}", "private"))
         windows.extend((target, f"{target.platform_id}:GroupMessage:{target.group_id}", "group")
                        for target in settings.group_targets if target.group_id != "*")
         windows.extend((target, f"{target.platform_id}:FriendMessage:*", "private")
@@ -497,7 +547,14 @@ class SessionTopology:
         controller = self.controller
         if controller._terminated or not isinstance(event, controller.native_types.event):
             return
-        if getattr(event.platform_meta, "name", None) == "wechat_native":
+        name = getattr(event.platform_meta, "name", None)
+        if name == "discord":
+            if getattr(event.message_obj.type, "value", None) != "FriendMessage":
+                return
+            event_session_id(event)
+            discord_login = discord_bot_id(event.client)
+            route = (event.platform_meta.id, "private", event_peer_id(event))
+        elif name == "wechat_native":
             event_session_id(event)
             message = event.message_obj
             route = (event.platform_meta.id, "group" if message.group_id else "private",
@@ -535,6 +592,8 @@ class SessionTopology:
               or session.session_id != event_session_id(event) or session.platform_id != platform_id
               or session.platform_name != platform_id or meta.id != platform_id):
             return
+        if name == "discord" and self.private_session_id(platform_id, login, peer) != session.session_id:
+            await resolve_dm(event.client, session.session_id, peer, event=event)
         manager = controller.context.conversation_manager
         cid = await bounded_native_lookup(manager.get_curr_conversation_id(event.unified_msg_origin),
                                           operation="conversation_id")
@@ -543,8 +602,15 @@ class SessionTopology:
         key = digest([platform_id, login, event.unified_msg_origin])
         row = {"unified_msg_origin": event.unified_msg_origin, "account_id": login,
                "conversation_id": cid, "last_seen_at": controller.now().isoformat()}
-        if meta.name == "wechat_native":
+        if meta.name in {"wechat_native", "discord"}:
             row["group_id" if kind == "group" else "participant_id"] = peer
+        if meta.name == "discord":
+            if (controller.context.get_platform_inst(platform_id) is not platform
+                    or not platform_client_matches(platform, event.client)
+                    or not native_client_connected(platform, login)
+                    or discord_bot_id(event.client) != discord_login):
+                return
+            row["discord_bot_id"] = discord_login
         if kind == "group":
             group = getattr(message, "group", None)
             group_name = platform_label(getattr(group, "group_name", None), peer)
@@ -561,7 +627,16 @@ class SessionTopology:
 
     def _store_observation(self, key, row):
         rows = self._observed()
-        route = self.route(row.get("unified_msg_origin"))
+        if row.get("discord_bot_id"):
+            # An adapter instance keeps its owner across process restarts.
+            # A different Discord Bot must be configured under another instance ID.
+            for previous in rows.values():
+                recorded = previous.get("discord_bot_id")
+                if previous.get("account_id") == row["account_id"] and recorded and recorded != row["discord_bot_id"]:
+                    raise TaskError("host_account_changed", "the Discord instance was previously bound to another Bot")
+            route = (row["account_id"], "private", row["participant_id"])
+        else:
+            route = self.route(row.get("unified_msg_origin"))
         if route:
             field = "group_name" if route[1] == "group" else "display_name"
             previous_name = platform_label(rows.get(key, {}).get(field), route[2])

@@ -2632,7 +2632,7 @@ def _catchup_confirmed_contacts(
     from companion_v2.conversation.perception_settings import sent_history_options
     from companion_v2.sources.dependencies import validation_batch
 
-    snapshot = owner.capture(turn_ctx, effective_cutoff, action="conversation.reply",
+    snapshot = owner.capture(turn_ctx, now, action="conversation.reply", delivered_through=effective_cutoff,
                              **sent_history_options(perception_values, effective_cutoff))
     runtime = getattr(application, "runtime", None)
     with validation_batch(runtime, now):

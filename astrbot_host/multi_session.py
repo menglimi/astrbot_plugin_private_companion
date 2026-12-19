@@ -289,6 +289,10 @@ class MultiPrivateBridge(NativePrivateBridge):
             if not platform_client_matches(self.platform(scope), event_client):
                 raise TaskError("host_client_mismatch", "private host account changed during persona lookup")
             self.client(scope)
+            if meta.name == "discord":
+                from companion_v2.adapters.astrbot.discord_private import restore_reply_images
+                await restore_reply_images(event)
+                self.connections.assert_current(connection_lease)
             recipients = AudienceRef(scope, (actor.subject,))
             from .core_reply_forwards import (
                 combine_text_and_forward_summary, component_kind, get_parsed_forwards,

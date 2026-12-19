@@ -696,6 +696,12 @@ class AstrBotMultiController:
         if identity is None:
             return {"handled": True, "ok": False, "reason": "host_identity_unreadable",
                     "reply": "这条消息读不到平台、Bot 账号或发送者，无法作为绑定。"}
+        if event.platform_meta.name == "discord":
+            try:
+                await self.session_topology.ensure_discord_session(event)
+            except (TaskError, ValueError, AttributeError, TypeError):
+                return {"handled": True, "ok": False, "reason": "host_route_changed",
+                        "reply": "无法核验这个 Discord 私信窗口，请检查 Bot 和平台实例设置。"}
         existing = self._parked_binding()
         if request.kind == "unbind":
             if existing is not None and existing.confirmed:
@@ -1224,8 +1230,7 @@ class AstrBotMultiController:
         platform = self.context.get_platform_inst(platform_id)
         if platform is not None:
             return str(platform.meta().name)
-        # The host can load plugins before adapters. Preserve Telegram's user
-        # namespace even while its platform instance is unavailable.
+        # Preserve these user namespaces while their adapters are still loading.
         try:
             rows = self.context.get_config().get("platform", ())
         except (AttributeError, TypeError):
@@ -1235,7 +1240,8 @@ class AstrBotMultiController:
         matches = [row for row in rows if isinstance(row, Mapping) and row.get("id") == platform_id]
         active = [row for row in matches if row.get("enable")]
         candidates = active or matches
-        return "telegram" if len(candidates) == 1 and candidates[0].get("type") == "telegram" else ""
+        name = candidates[0].get("type") if len(candidates) == 1 else None
+        return name if name in ("telegram", "discord") else ""
 
     async def _open_async(self):
         if self.runtime is None:
@@ -1918,7 +1924,7 @@ class AstrBotMultiController:
             client = event_native_client(platform, event)
             if not platform_client_matches(platform, client):
                 return None
-            if meta.name == "telegram":
+            if meta.name in {"telegram", "discord"}:
                 lease = self._connections_for().acquire((meta.id, login), connected=connected)
                 if lease.platform is not platform or lease.client is not client:
                     return None
@@ -2162,6 +2168,8 @@ class AstrBotMultiController:
             target = current_target
             if not self.claims(event) or session is None or target is None:
                 return Outcome.failed("host_not_claimed", "the native event is outside the active configured targets")
+            if event.platform_meta.name == "discord":
+                await self.session_topology.ensure_discord_session(event)
             return await session.prepare_core_reply_context(
                 event, target, group_admission=group_admission)
         except TaskError as error:
@@ -2198,6 +2206,8 @@ class AstrBotMultiController:
             target = current_target
             if not self.claims(event) or session is None or target is None:
                 return Outcome.failed("host_not_claimed", "the native event is outside the active configured targets")
+            if event.platform_meta.name == "discord" and plan is None:
+                await self.session_topology.ensure_discord_session(event)
             return await session.prepare_core_reply(
                 event, target, group_admission=group_admission, plan=plan)
         except TaskError as error:
@@ -2265,6 +2275,8 @@ class AstrBotMultiController:
         if not self.claims(event) or session is None or target is None:
             return Outcome.failed("host_not_claimed", "the native event is outside the active configured targets")
         try:
+            if event.platform_meta.name == "discord":
+                await self.session_topology.ensure_discord_session(event)
             command_result = await receive_calendar_command(self, event, session,
                 target=target if is_private_message(event) else None)
             if command_result is not None:

@@ -31,7 +31,7 @@
 | 显示名 | 我会永远陪着你 |
 | 本仓库版本 | `7.6.6`（7.x 架构线，内部领域标识 `private_companion.v2`） |
 | AstrBot 版本 | `>= 4.27.2` |
-| 声明支持平台 | `aiocqhttp`（OneBot v11）、`qq_official`、`qq_official_webhook`、`weixin_oc`（个人微信）、`wechat_native`（WeChat Native）、`telegram`（私聊）、`douyin`（抖音） |
+| 声明支持平台 | `aiocqhttp`（OneBot v11）、`qq_official`、`qq_official_webhook`、`weixin_oc`（个人微信）、`wechat_native`（WeChat Native）、`telegram`（私聊）、`douyin`（抖音）、`discord`（私信） |
 | 管理入口 | AstrBot 插件扩展页「陪伴小屋」（支持一键关闭首页 3D 场景渲染并保留完整设置） |
 | 数据存储 | 独立 SQLite 运行库（覆盖升级自动隔离于 `companion-7` 子目录，支持备份快照与跨盘迁移） |
 | 内置原生扩展 | `Content`、`Image`、`Screen`、`Reality`、`Together`、`Live` 六项能力随包内置，游戏由独立 CEP Provider 提供 |
@@ -186,6 +186,8 @@ AstrBot 按 Dashboard 账号保存模块，逐文件校验大小和 SHA-256 后�
 6. **第 6 步 · 日程与观察**：在引导页内嵌工作台开启角色每日状态、今日节目单日程与基础环境感知。
 7. **第 7 步 · 群聊配置**：按需勾选允许接入的具体群聊，或为当前 Bot 账号勾选「该账号下所有群（通配）」以自动接入新群。
 8. **第 8 步 · 主动消息测试**：执行一次主动联系测试，在「运行统计」中核对正文、表情图、TTS 语音及戳一戳的实际封装与投递结果。
+
+使用 Discord 私信时（推荐 AstrBot 4.29.4 或 4.30.5），启用 AstrBot 官方 `discord` 适配器，然后用自己的账号给 Bot 发一条私信。陪伴小屋按适配器实例 ID 和发件人的数字用户 ID 配置授权，AstrBot 会话白名单使用私信频道 ID。详见 [Discord 私信接入](docs/DISCORD_PRIVATE_ADAPTATION.md)。
 
 使用 Telegram 私聊时，在 AstrBot 启用官方 `telegram` 适配器。插件私聊目标的 `platform_id` 和 `account_id` 均填写适配器的实例 ID，`participant_id` 填写 Telegram 数字用户 ID。启用 AstrBot 会话白名单时，在 `id_whitelist` 中填入对应会话标识，例如 `telegram-main:FriendMessage:123456789`。私聊可收发图片、语音、视频和文件。安装带 Opus 编码器的 FFmpeg 后，机器人朗读可显示为 Telegram 语音消息。
 
