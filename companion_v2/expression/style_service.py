@@ -1332,7 +1332,8 @@ class ExpressionStyleService:
             raise TaskError("expression_learning_disabled", "this relationship is no longer a selected source")
         samples = job["samples"]
         texts = self.samples.describe_handles([item.handle for item in samples.samples],
-            samples.opened_at, samples.closed_at, spec.context, at, source_kind=INPUT_SAMPLE_SOURCE)
+            samples.opened_at, samples.closed_at, spec.context, at, source_kind=INPUT_SAMPLE_SOURCE,
+            top_level_text_only=job["policy"].top_level_text_only)
         from .style_evidence import SampleSet, StyleSample
         rechecked = SampleSet(samples.opened_at, samples.closed_at,
             tuple(StyleSample(item.handle, text.strip()[:job["policy"].sample_chars])

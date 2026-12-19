@@ -283,6 +283,20 @@ class SampleCatalogTests(unittest.TestCase):
                                      context, NOW, source_kind=INPUT_SAMPLE_SOURCE)
         self.assertEqual(caught.exception.code, "expression_sample_changed")
 
+    def test_recheck_uses_the_same_top_level_text_as_group_collection(self):
+        context = self.group_context()
+        row, event = self.input_row(context)
+        runtime = self.Runtime([row])
+        catalog = ExpressionSampleCatalog(runtime)
+        raw = "[引用 Alice: 引用的内容]\n[提及机器人] 我自己写的"
+        catalog.attach(self.Messages(runtime, payload=raw))
+        for clean, expected in ((True, "我自己写的"), (False, raw)):
+            samples = catalog.collect(context, NOW, source_kind=INPUT_SAMPLE_SOURCE, top_level_text_only=clean)
+            text, = catalog.describe_handles([catalog.input_handle(event)], samples.opened_at, samples.closed_at,
+                context, NOW, source_kind=INPUT_SAMPLE_SOURCE, top_level_text_only=clean)
+            self.assertEqual(samples.samples[0].text, expected)
+            self.assertEqual(text.strip(), expected)
+
     def test_group_samples_include_other_authenticated_members_of_same_role_binding(self):
         original = self.group_context("member-a")
         current = self.group_context("member-b")

@@ -124,6 +124,10 @@ def _trim(value, maximum=DEFAULT_SAMPLE_CHARS):
     return value if len(value) <= maximum else value[:maximum]
 
 
+def _input_material(raw_text, top_level_text_only):
+    return extract_top_level_user_plain_text(raw_text) if top_level_text_only else raw_text
+
+
 class ExpressionSampleCatalog:
     """Recheckable expression samples from one exact private or group scope."""
 
@@ -339,7 +343,7 @@ class ExpressionSampleCatalog:
             if member_ids is not None and event.principal.native_account_id not in member_ids:
                 continue
             content_hash = digest(raw_text)
-            text = extract_top_level_user_plain_text(raw_text) if top_level_text_only else raw_text
+            text = _input_material(raw_text, top_level_text_only)
             text = _trim(text, sample_chars)
             if text:
                 sample = StyleSample(self.input_handle(event), text, event.principal.native_account_id,
@@ -426,7 +430,7 @@ class ExpressionSampleCatalog:
                     event, raw_text = self._input_text(row, context, at, _authorized_keys=authorized_keys)
                 except TaskError:
                     continue
-                text = extract_top_level_user_plain_text(raw_text) if top_level_text_only else raw_text
+                text = _input_material(raw_text, top_level_text_only)
                 if text.strip() and (member_ids is None or event.principal.native_account_id in member_ids):
                     count += 1
                     latest = max(latest, row["input_sequence"])
@@ -463,7 +467,7 @@ class ExpressionSampleCatalog:
         return moment if moment is not None and stamp(closed_at) < moment else None
 
     def describe_handles(self, handles, opened_at, closed_at, context, at, *,
-                         source_kind=REPLY_SAMPLE_SOURCE, durable=False):
+                         source_kind=REPLY_SAMPLE_SOURCE, durable=False, top_level_text_only=False):
         """Return named samples only after rechecking their original source.
 
         ``durable`` says the handles are evidence already stored for a rule or
@@ -504,7 +508,7 @@ class ExpressionSampleCatalog:
                             continue
                         handle = self.input_handle(event)
                         if handle in known:
-                            descriptions[handle] = text
+                            descriptions[handle] = _input_material(text, top_level_text_only)
                             known.discard(handle)
                         if not known:
                             break
