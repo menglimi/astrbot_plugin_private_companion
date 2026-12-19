@@ -154,6 +154,7 @@ from companion_v2.conversation import debounce_log
 from .astrbot_host.private_debounce import PrivateDebounce, PrivateDeliveryDedup
 from .astrbot_host.private_reply_decision import PrivateReplyDecision, log_decision as log_private_reply_decision
 from .astrbot_host.group_debounce import (
+    GROUP_DEBOUNCE_SCOPE,
     GroupDebounce,
     GroupHighIntensityQueueConfig,
     apply_group_debounced_merge,
@@ -886,6 +887,26 @@ class PrivateCompanionV2StagingPlugin(Star):
         if removed > 0:
             logger.info("[CompanionV2] 撤回已清除群聊候选裸图缓存 message_id=%s removed=%d", record.message_id, removed)
         return removed
+
+    async def _filter_group_image_recalls(self, event, entries, sender_id):
+        scope = event.get_extra(GROUP_DEBOUNCE_SCOPE)
+        application = getattr(getattr(self.staging, "session", None), "application", None)
+        recalls = getattr(getattr(application, "messages", None), "recalls", None)
+        if scope is None or recalls is None:
+            return entries
+        kept = []
+        for item in entries:
+            source, text = item[:2]
+            if source is not event and not text.strip() and group_bare_image_attachments(source):
+                mid = str(getattr(source.message_obj, "message_id", "") or "")
+                try:
+                    if await asyncio.to_thread(recalls.recalled, scope, mid, sender_id):
+                        continue
+                except Exception:
+                    logger.warning("[CompanionV2] 群聊补图撤回状态不可用，跳过该图")
+                    continue
+            kept.append(item)
+        return tuple(kept)
 
     async def _resolve_group_debounce_settings(self, event, target):
         """Read this group's live debounce policy (window > role > installation fallback)."""
@@ -3041,6 +3062,12 @@ class PrivateCompanionV2StagingPlugin(Star):
                         else:
                             account_id = group_route.account_id
                     group_route_account_id = group_route.account_id if group_route is not None else None
+                    if group_debounce_manager.append_mention_images(group_target, group_sender, event):
+                        cache = getattr(self, "_recent_bare_image_cache_store", None)
+                        if cache is not None:
+                            cache.evict_message(group_route.event_id, group_target=group_target)
+                        suppress_default_reply(event)
+                        return
                     bare_image_wait_enabled = False
                     if resolved_group_policy.settings is not None:
                         bare_plan = group_debounce_manager.plan_situational_wait(
@@ -3061,6 +3088,12 @@ class PrivateCompanionV2StagingPlugin(Star):
                         )
                     ):
                         mention_account_id = group_route_account_id
+                    from .astrbot_host.group_admission import group_trigger_facts
+                    explicit_mention = bool(group_sender and group_route_account_id
+                                            and group_trigger_facts(event, group_route_account_id)["mentioned"])
+                    standalone_mention = explicit_mention and mention_account_id is None
+                    if explicit_mention:
+                        mention_account_id = group_route_account_id
                     group_input = group_debounce_text(event, account_id=mention_account_id) if group_sender else None
                     group_bare_image_input = None
                     if group_input is None and bare_image_wait_enabled and group_sender:
@@ -3072,12 +3105,17 @@ class PrivateCompanionV2StagingPlugin(Star):
                     group_debounce_manager.observe(
                         group_target,
                         group_sender,
-                        eligible=group_eligible,
+                        eligible=group_eligible and not (standalone_mention and group_input is not None),
                         event_id=event_ref,
                         policy=resolved_group_policy.policy,
                         high_intensity=high_intensity,
                     )
-                    if group_input is not None or group_bare_image_input is not None:
+                    if standalone_mention and group_input is not None:
+                        group_text, group_addressed = group_input
+                        group_pending = group_debounce_manager.reserve_mention(
+                            group_target, group_sender, event, group_text, resolved_group_policy.policy,
+                        )
+                    elif group_input is not None or group_bare_image_input is not None:
                         if group_input is not None:
                             group_text, group_addressed = group_input
                             group_attachments = ()
@@ -3087,17 +3125,14 @@ class PrivateCompanionV2StagingPlugin(Star):
                             group_text = ""
                             is_bare_image_turn = True
                         priority = int(group_addressed)
-                        urgency_account_id = mention_account_id or group_route_account_id
-                        if group_addressed and urgency_account_id is not None and group_text:
-                            from .astrbot_host.group_admission import group_trigger_facts
+                        if explicit_mention and group_text:
                             from .astrbot_host.turn_intent_router import get_event_turn_intent_bundle
                             from companion_v2.role_work.life.rest_gate import group_sleep_wake_urgency
-                            if group_trigger_facts(event, urgency_account_id)["mentioned"]:
-                                urgency, _reason = group_sleep_wake_urgency(
-                                    group_text, turn_intent_bundle=get_event_turn_intent_bundle(event),
-                                )
-                                if urgency >= 100:
-                                    priority = 2
+                            urgency, _reason = group_sleep_wake_urgency(
+                                group_text, turn_intent_bundle=get_event_turn_intent_bundle(event),
+                            )
+                            if urgency >= 100:
+                                priority = 2
                         group_pending = group_debounce_manager.reserve_group(
                             group_target,
                             group_sender,
@@ -3111,6 +3146,8 @@ class PrivateCompanionV2StagingPlugin(Star):
                             is_bare_image=is_bare_image_turn,
                             settings=resolved_group_policy.settings,
                         )
+                    if group_pending is not None and explicit_mention and group_input is not None:
+                        group_debounce_manager.open_mention_window(group_pending, event)
             if group_pending is not None:
                 try:
                     status = await group_debounce_manager.wait_for_quiet(group_pending, event)
@@ -3135,6 +3172,10 @@ class PrivateCompanionV2StagingPlugin(Star):
                     group_debounced_entries = tuple(
                         item for item in group_debounced_entries if not group_courtesy_reason(item[0])
                     )
+                    if group_addressed and group_pending.pending.attachments:
+                        group_debounced_entries = await self._filter_group_image_recalls(
+                            event, group_debounced_entries, group_sender,
+                        )
                     merge_account_id = (
                         mention_account_id
                         or (group_route.account_id if group_route is not None else None)
@@ -3156,6 +3197,9 @@ class PrivateCompanionV2StagingPlugin(Star):
                             suppress_default_reply(event)
                             logger.warning("[CompanionV2] 群聊连续输入合并失败 target=%s", group_target)
                             return
+                        if group_pending.pending.attachments:
+                            from .astrbot_host.turn_intent_router import TURN_INTENT_BUNDLE_EXTRA
+                            event.set_extra(TURN_INTENT_BUNDLE_EXTRA, None)
                         logger.info("[CompanionV2] 群聊连续输入合并 target=%s count=%d",
                                     group_target, len(group_owner_entries))
         group_admission = None

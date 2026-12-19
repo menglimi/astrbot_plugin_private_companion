@@ -6,13 +6,14 @@ from __future__ import annotations
 
 from tests import astrbot_data_root  # noqa: F401 - isolate SDK data root before import
 
+import asyncio
 from datetime import datetime, timezone
 from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
 from tests.test_main_no_reply import ENTRY
-from astrbot.core.message.components import At, Plain
+from astrbot.core.message.components import At, Image, Plain
 from astrbot.core.message.message_event_result import MessageChain, MessageEventResult, ResultContentType
 from astrbot_host import core_reply_image_prompt as image_prompt_mod
 from astrbot_host.core_reply import (
@@ -194,7 +195,6 @@ class GroupBareAtIntakeTests(unittest.IsolatedAsyncioTestCase):
             authorize_core_reply=AsyncMock(return_value=Outcome.success(True)),
         )
         plugin._origin_key_for_event = lambda _event: "origin-9001"
-        plugin._group_debounce_manager = lambda: NS(observe=Mock(), reserve_group=Mock(return_value=None))
         plugin._record_no_reply = Mock()
 
         # Without conversation_manager, main.py falls back safely to SELF_MENTION so bare @ is never dropped.
@@ -238,6 +238,44 @@ class GroupBareAtIntakeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(event.is_wake)
         self.assertTrue(event.is_at_or_wake_command)
 
+    async def test_main_collects_supplemental_image_before_single_group_admission(self):
+        from astrbot_host.core_reply_media import frozen_image_locators
+        from astrbot_host.turn_intent_router import TURN_INTENT_BUNDLE_EXTRA
+        plugin = ENTRY.PrivateCompanionV2StagingPlugin.__new__(ENTRY.PrivateCompanionV2StagingPlugin)
+        candidate = AsyncMock(return_value=Outcome.success({"admitted": False, "reason": "test"}))
+        plugin.staging = NS(claims=lambda event: True, target_for_event=lambda event: NS(target_id="group-9001"),
+                            runtime=None, now=lambda: None, session=NS(application=None), group_reply_candidate=candidate)
+        plugin._origin_key_for_event = lambda event: "origin-9001"
+        owner = self._group_event([{"type": "at", "data": {"qq": "100"}}, {"type": "text", "data": {"text": "这个呢"}}],
+                                  [At(qq="100"), Plain("这个呢")], message_str="这个呢")
+        owner.set_extra(TURN_INTENT_BUNDLE_EXTRA, "stale")
+        url = "https://example.invalid/later.jpg"
+        photo = self._group_event([{"type": "image", "data": {"url": url}}], [Image(file=url)])
+        photo.message_obj.message_id = photo.message_obj.raw_message["message_id"] = "msg-2"
+        for event in (owner, photo):
+            event.message_obj.sender = NS(user_id="200")
+            event.message_obj.group_id = "9001"
+        manager = plugin._group_debounce_manager()
+        ready = asyncio.Event()
+        original = manager.wait_for_quiet
+        async def wait(reservation, event):
+            ready.set()
+            return await original(reservation, event)
+        with patch.object(ENTRY, "is_notice_event", return_value=False), \
+                patch.object(ENTRY, "competing_command_handler", return_value=None), \
+                patch.object(ENTRY, "receive_group_llm_command", AsyncMock(return_value=None)), \
+                patch.object(manager, "wait_for_quiet", wait):
+            task = asyncio.create_task(plugin.receive_companion_message(owner))
+            await asyncio.wait_for(ready.wait(), 3)
+            await plugin.receive_companion_message(photo)
+            manager.flush_target("group-9001")
+            await task
+        candidate.assert_awaited_once_with(owner, merged_event_ids=("msg-2",), latest_native_text="这个呢")
+        self.assertIsNone(owner.get_extra(TURN_INTENT_BUNDLE_EXTRA))
+        self.assertEqual(len(frozen_image_locators(owner)), 1)
+        self.assertEqual(owner.message_obj.raw_message["message"][-1]["type"], "image")
+        self.assertFalse(plugin._recent_bare_image_cache().peek("group-9001", "200"))
+
     async def test_main_group_candidate_host_text_invalid_skips_at_debug_without_warn(self):
         plugin = ENTRY.PrivateCompanionV2StagingPlugin.__new__(ENTRY.PrivateCompanionV2StagingPlugin)
         target = NS(target_id="group-9001")
@@ -252,7 +290,6 @@ class GroupBareAtIntakeTests(unittest.IsolatedAsyncioTestCase):
             ),
         )
         plugin._origin_key_for_event = lambda _event: "origin-9001"
-        plugin._group_debounce_manager = lambda: NS(observe=Mock(), reserve_group=Mock(return_value=None))
 
         event = self._group_event([{"type": "at", "data": {"qq": "201"}}], [At(qq="201")], message_str="")
         with patch.object(ENTRY, "is_notice_event", return_value=False), \

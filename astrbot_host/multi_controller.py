@@ -2115,6 +2115,9 @@ class AstrBotMultiController:
             conversation_id,
             route.session_id,
         )
+        from .group_debounce import GROUP_DEBOUNCE_SCOPE
+        if callable(getattr(event, "set_extra", None)):
+            event.set_extra(GROUP_DEBOUNCE_SCOPE, scope)
         config_target = ConfigTarget(
             scope.installation_id, ConfigLayer.WINDOW, role, scope, bot_id=target.bot_id
         )

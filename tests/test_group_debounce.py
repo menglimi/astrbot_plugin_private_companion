@@ -139,7 +139,7 @@ class GroupCandidateDebounceTests(unittest.TestCase):
             admission=NS(native_participation_history=Mock(return_value=(
                 (earlier, fragment, latest), ()))),
             messages=NS(timezone_name="Asia/Shanghai"),
-            behavior=NS(instruction=Mock(return_value="")),
+            behavior=NS(prompt_data=Mock(return_value={})),
             _interjection_policy=Mock(return_value=NS(address_words=())))
         context = NS(actor=NS(principal=NS(native_account_id="200")))
         native_input = NS(at=at, instruction="", text="小星\n帮我看看",

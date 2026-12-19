@@ -137,6 +137,36 @@ class GroupAdmissionMentionsOthersTests(GroupFixture, unittest.IsolatedAsyncioTe
 
 
 class RecentBareImageCacheTests(unittest.IsolatedAsyncioTestCase):
+    async def test_mention_collects_only_own_unrecalled_photos_before_handoff(self):
+        from astrbot_host.group_debounce import GROUP_DEBOUNCE_SCOPE, GroupDebounce, apply_group_debounced_merge
+        from tests.test_main_no_reply import ENTRY
+
+        plugin = ENTRY.PrivateCompanionV2StagingPlugin.__new__(ENTRY.PrivateCompanionV2StagingPlugin)
+        recalls = NS(recalled=lambda scope, mid, sender: mid == "recalled")
+        plugin.staging = NS(session=NS(application=NS(messages=NS(recalls=recalls))))
+        manager = GroupDebounce()
+        owner = _StubGroupEvent(text="看看这个", components=[At(qq="100"), Plain("看看这个")],
+                                extras={GROUP_DEBOUNCE_SCOPE: object()})
+        pending = manager.reserve_mention("g", "u1", owner, owner.message_str, manager.policy)
+        manager.open_mention_window(pending, owner)
+        def photo(mid, sender="u1"):
+            return _StubGroupEvent(sender_id=sender, message_id=mid, components=[Image(file=f"https://example.invalid/{mid}.jpg")])
+        self.assertFalse(manager.append_mention_images("other", "u1", photo("x")))
+        self.assertFalse(manager.append_mention_images("g", "u2", photo("y", "u2")))
+        self.assertFalse(manager.append_mention_images("g", "u1", _StubGroupEvent(text="下一句")))
+        for mid in ("first", "recalled", "second", "second"):
+            self.assertTrue(manager.append_mention_images("g", "u1", photo(mid)))
+        entries = await manager.finish(pending, owner)
+        self.assertFalse(manager.append_mention_images("g", "u1", photo("late")))
+        entries = await plugin._filter_group_image_recalls(owner, entries, "u1")
+        partition = manager.partition_entries_by_owner(entries, owner, preserve_native_address=True, account_id="100")
+        self.assertTrue(apply_group_debounced_merge(owner, partition, account_id="100"))
+        self.assertEqual(owner.message_str, "看看这个")
+        self.assertIsInstance(owner.message_obj.message[0], At)
+        self.assertEqual([item.file for item in owner.message_obj.message if isinstance(item, Image)],
+                         ["https://example.invalid/first.jpg", "https://example.invalid/second.jpg"])
+        await manager.close()
+
     async def test_45s_cache_bridges_bare_photo_to_followup_multimodal_and_edit_locators(self):
         now = [100.0]
         cache = RecentBareImageCache(ttl_seconds=45.0, clock=lambda: now[0])

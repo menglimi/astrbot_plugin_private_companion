@@ -48,6 +48,8 @@ OBSERVED_RESERVE_TTL_SECONDS = 5.0
 MAX_BURST_CONTEXT_CHARS = 1200
 BURST_MERGE_SCOPES = frozenset({"speaker", "group"})
 GROUP_BURST_CONTEXT_EXTRA = "companion_v2_group_burst_context"
+GROUP_DEBOUNCE_SCOPE = "_companion_v2_group_debounce_scope"
+MENTION_IMAGE_WAIT_SECONDS = 2.4
 RECENT_BARE_IMAGE_EXTRA = "_companion_v2_recent_bare_images"
 RECENT_BARE_IMAGE_TTL_SECONDS = 45.0
 RECENT_BARE_IMAGE_MAX_PER_SPEAKER = 2
@@ -533,6 +535,7 @@ class GroupDebounce(PrivateDebounce):
         self._group_activity: dict[str, deque[float]] = {}
         self._observed_for_reserve: dict[tuple[str, str], float] = {}
         self._burst_owner_priority: dict[str, tuple[int, int]] = {}
+        self._mention_windows: dict[str, tuple[Any, float]] = {}
 
     @property
     def high_intensity_config(self) -> GroupHighIntensityQueueConfig:
@@ -738,6 +741,7 @@ class GroupDebounce(PrivateDebounce):
     def _release_key_if_inactive(self, key: str) -> None:
         pending = self._pending.get(key)
         if pending is None or pending.state in _TERMINAL_STATES:
+            self._mention_windows.pop(key, None)
             self._saturated.discard(key)
             self._burst_owner_priority.pop(key, None)
             target_id, _, sender_id = key.rpartition("\x00")
@@ -890,6 +894,68 @@ class GroupDebounce(PrivateDebounce):
                 self._active_senders.pop(target_id, None)
         if eligible and sender_id:
             self._touch_active_sender(target_id, sender_id)
+
+    def reserve_mention(self, target_id, sender_id, event, text, policy):
+        """Keep a direct @ separate from ordinary speaker text that could replace it."""
+        if not target_id or not sender_id or not policy.enabled:
+            return None
+        key = self._group_key(target_id, sender_id) + "\x00mention"
+        if key in self._pending:
+            self.flush(key)
+            return None
+        return self.reserve(key, event, text, policy_override=policy)
+
+    def open_mention_window(self, reservation, event):
+        pending = reservation.pending
+        if pending.owner is not event or pending.attachments or pending.policy is None:
+            return
+        wait = min(MENTION_IMAGE_WAIT_SECONDS, pending.policy.total_seconds)
+        self._mention_windows[pending.key] = (event, pending.latest_received + wait)
+
+    def _quiet_for(self, pending):
+        window = self._mention_windows.get(pending.key)
+        if window and pending.owner is window[0]:
+            remaining = max(0.0, window[1] - pending.latest_received)
+            if pending.key.endswith("\x00mention"):
+                return remaining
+            return max(remaining, super()._quiet_for(pending))
+        return super()._quiet_for(pending)
+
+    def append_mention_images(self, target_id, sender_id, event):
+        """Offer photos only to a still-collecting @, without restarting its deadline."""
+        if not self._mention_windows or not target_id or not sender_id:
+            return False
+        speaker_key = self._group_key(target_id, sender_id)
+        for key in (speaker_key + "\x00mention", speaker_key, self._burst_group_key(target_id)):
+            window = self._mention_windows.get(key)
+            pending = self._pending.get(key)
+            if not window or pending is None or pending.state != "active" or pending.force_ready:
+                continue
+            owner, deadline = window
+            if (pending.owner is not owner or self._clock() >= deadline
+                    or event_sender_id(owner) != sender_id or event_sender_id(event) != sender_id):
+                continue
+            bare = group_bare_image_attachments(event)
+            if not bare or bare[1] or not _event_message_id(event):
+                return False
+            images = bare[0]
+            if len(extract_bare_image_locators(event)) != len(images):
+                return False
+            if any(_event_message_id(item[0]) == _event_message_id(event) for item in pending.entries):
+                return True
+            if len(pending.attachments) + len(images) > MAX_INPUT_IMAGES:
+                return False
+            self._transfer_attachment_files(images, event, owner)
+            self._sequence += 1
+            pending.tickets.append(self._sequence)
+            pending.entries.append((event, "", getattr(event, "created_at", None)))
+            pending.entry_attachments.append(images)
+            pending.entry_is_sticker.append(False)
+            pending.attachments.extend(images)
+            pending.version += 1
+            pending.wake.set()
+            return True
+        return False
 
     def reserve_group(
         self,
@@ -1157,6 +1223,7 @@ class GroupDebounce(PrivateDebounce):
         self._group_activity.clear()
         self._observed_for_reserve.clear()
         self._burst_owner_priority.clear()
+        self._mention_windows.clear()
         await super().close()
 
 
