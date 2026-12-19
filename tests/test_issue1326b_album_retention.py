@@ -159,6 +159,8 @@ class AlbumRetentionAndOrphanAuditTests(unittest.TestCase):
                 )
 
                 native = NativeAlbumMaintenance(native_live.parents[3])
+                with native._open(write=True) as db:
+                    db.execute("INSERT INTO operations VALUES ('old','s','old','fp','g','{}','pending','{}','{}','',1,1)")
                 options = dict(min_age_seconds=300.0, owner=owner, role_id=role_id, native=native)
                 before = audit_three_image_stores(runtime, **options)
                 self.assertEqual(before["stores"]["generated_album"]["orphan_files"], 0)
@@ -209,6 +211,9 @@ class AlbumRetentionAndOrphanAuditTests(unittest.TestCase):
                     confirmation_token=preview["confirmation_token"],
                 )
                 self.assertEqual(cleaned["mode"], "cleaned")
+                self.assertEqual(cleaned["retained_reasons"], {})
+                with native._open() as db:
+                    self.assertEqual(db.execute("SELECT state FROM operations WHERE id='old'").fetchone()[0], "pending")
                 self.assertEqual(cleaned["removed_files"], 3)
                 self.assertEqual(cleaned["reclaimed_bytes"], len(PNG_ORPHAN) * 3)
 

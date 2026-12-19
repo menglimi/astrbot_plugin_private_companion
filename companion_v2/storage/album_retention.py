@@ -207,6 +207,7 @@ def sweep_image_store_orphans(runtime, *, scope_key: str, owner: str, role_id: s
             return None
 
         removed = {name: {"files": 0, "bytes": 0} for name in plan}
+        retained_reasons = {}
         complete = True
         try:
             with runtime.transaction():
@@ -216,25 +217,31 @@ def sweep_image_store_orphans(runtime, *, scope_key: str, owner: str, role_id: s
                 protected, _ = protected_references(runtime, today)
                 retired = {entry["proof"]["name"]: entry["proof"] for entry in copy_records(runtime, owner).values()
                            if entry["state"] == "retired"}
-                live = native.references()
-                if (any(refs[x["name"]] for x in plan["conversation_images"])
-                        or any(x["name"] in live for x in plan["native_v2"])
-                        or any(retired.get(x["name"]) != x for x in plan["generated_album"])):
-                    return None
                 for store, files in plan.items():
                     for proof in files:
-                        if proof["digest"] in protected:
-                            continue
-                        status = (native.remove_orphan(proof) if store == "native_v2"
-                                  else remove_verified(folders[store], proof))
+                        if proof["digest"] in protected or (store == "conversation_images" and refs[proof["name"]]):
+                            status = "still_referenced"
+                        elif store == "generated_album" and retired.get(proof["name"]) != proof:
+                            status = "changed"
+                        elif store == "native_v2":
+                            status = native.remove_orphan(proof)
+                        else:
+                            status = remove_verified(folders[store], proof)
                         if status == "removed":
                             removed[store]["files"] += 1
                             removed[store]["bytes"] += proof["size"]
+                        else:
+                            reason = "changed_or_busy" if status == "retained" else status
+                            retained_reasons[reason] = retained_reasons.get(reason, 0) + 1
         except (OSError, ValueError, sqlite3.Error):
             complete = False
         done = sum(x["files"] for x in removed.values())
+        unchecked = totals["orphan_files"] - done - sum(retained_reasons.values())
+        if unchecked:
+            retained_reasons["check_unavailable"] = unchecked
         return {"mode": "cleaned" if complete and done == totals["orphan_files"] else "partial",
                 "removed_files": done, "retained_files": totals["orphan_files"] - done,
+                "retained_reasons": retained_reasons,
                 "reclaimed_bytes": sum(x["bytes"] for x in removed.values()), "stores": removed}
 
 

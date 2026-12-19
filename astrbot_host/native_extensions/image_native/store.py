@@ -90,6 +90,13 @@ class ImageStore:
         atomic_write_bytes(target, content, prefix=".nimg-", suffix=".tmp")
         return NATIVE_IMAGE_FILE_MARKER + rel.encode("ascii")
 
+    def _offload_present(self, marker: bytes, size: int) -> bool:
+        # Called inside BEGIN IMMEDIATE. A sweep can have won the race between
+        # disk offload and publication, in which case keep the inline bytes.
+        rel = marker[len(NATIVE_IMAGE_FILE_MARKER):].decode("ascii")
+        info = path_stat(self.media_root / rel)
+        return info is not None and info.st_size == size
+
     def _load_media_bytes(self, raw: bytes) -> bytes:
         if not self.is_file_marker(raw):
             return raw
@@ -260,6 +267,8 @@ class ImageStore:
             receipt["fingerprint"] = fingerprint(receipt)
             for item, marker in zip(artifacts, markers):
                 metadata = {**item, "operation_receipt": receipt}
+                if self.is_file_marker(marker) and not self._offload_present(marker, item["size_bytes"]):
+                    marker = checked[item["ordinal"]][0]
                 db.execute("INSERT INTO artifacts(id,scope,operation_id,ordinal,metadata,data) VALUES(?,?,?,?,?,?)",
                            (item["artifact_id"], scope, operation_id, item["ordinal"], document(metadata), marker))
             db.execute("UPDATE operations SET state='succeeded',receipt=?,error='',updated=? WHERE id=?", (document(receipt), time.time(), operation_id))
@@ -305,7 +314,7 @@ class ImageStore:
                 ).fetchall()
             if not rows:
                 break
-            updates: list[tuple[bytes, str]] = []
+            updates: list[tuple[bytes, str, int]] = []
             for row in rows:
                 last_rowid = int(row["rowid"])
                 raw = bytes(row["data"])
@@ -318,12 +327,14 @@ class ImageStore:
                 except (TypeError, ValueError):
                     pass
                 marker = self._store_media_bytes(raw, media_type=media_type)
-                updates.append((marker, row["id"]))
-                migrated += 1
-                bytes_offloaded += max(0, len(raw) - len(marker))
+                updates.append((marker, row["id"], len(raw)))
             if updates:
                 with self.db() as db:
-                    db.executemany("UPDATE artifacts SET data = ? WHERE id = ?", updates)
+                    for marker, artifact_id, size in updates:
+                        if self._offload_present(marker, size):
+                            db.execute("UPDATE artifacts SET data = ? WHERE id = ?", (marker, artifact_id))
+                            migrated += 1
+                            bytes_offloaded += max(0, size - len(marker))
         return {
             "migrated": migrated,
             "already_file_backed": already_file_backed,

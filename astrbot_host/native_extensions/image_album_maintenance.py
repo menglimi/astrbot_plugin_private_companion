@@ -119,8 +119,9 @@ class NativeAlbumMaintenance:
             return names
 
     def remove_orphan(self, proof):
+        # ImageStore rechecks offloaded files under the same SQLite writer lock
+        # before publishing a marker. Pending jobs alone have no file ownership.
         with self._open(write=True) as db:
-            publishing = db.execute("SELECT 1 FROM operations WHERE state IN ('dispatching','pending') LIMIT 1")
-            if publishing.fetchone() or self._references(db, proof["name"]):
-                return "retained"
+            if self._references(db, proof["name"]):
+                return "still_referenced"
             return remove_verified(self.root, proof)

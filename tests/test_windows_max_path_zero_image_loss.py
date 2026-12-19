@@ -88,6 +88,22 @@ class FsPathsTests(unittest.TestCase):
 
 
 class ZeroImageLossStoreAndOwnerTests(unittest.IsolatedAsyncioTestCase):
+    def test_sweep_between_offload_and_publish_falls_back_to_verified_bytes(self):
+        png = _make_png((50, 100, 200))
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ImageStore(Path(tmp), "gen-1", identity_key="id-1")
+            op, _ = store.begin({"scope_key": "s", "request_id": "r", "invocation_id": "i",
+                                 "origin_key": "o", "operation": "generate"})
+            store.state("s", op["id"], "dispatching")
+            offload = store._store_media_bytes
+            def swept(*args, **kwargs):
+                marker = offload(*args, **kwargs)
+                store.gc_unreferenced_media(min_age_seconds=0)
+                return marker
+            with mock.patch.object(store, "_store_media_bytes", side_effect=swept):
+                result = store.complete("s", op["id"], (png,), {})
+            self.assertEqual(store.artifact("s", result["receipt"]["artifacts"][0]["artifact_id"])[1], png)
+
     def test_store_complete_falls_back_to_inline_blob_on_disk_oserror(self):
         png = _make_png((200, 100, 50))
         with tempfile.TemporaryDirectory() as tmp:
