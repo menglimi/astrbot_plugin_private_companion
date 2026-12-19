@@ -8,7 +8,7 @@ The V2 gateway alone owns tool execution, fallback and durable accounting.
 from copy import copy, deepcopy
 from dataclasses import dataclass, replace
 from inspect import isawaitable
-from logging import getLogger
+from logging import DEBUG, getLogger
 import json
 import re
 from types import SimpleNamespace
@@ -73,6 +73,31 @@ def _developer_payload(payload):
     if not isinstance(payload, dict):
         return payload
     return _developer_content(payload)
+
+
+def _developer_messages_summary(messages):
+    """Compact metadata summary for intermediate DEBUG traces (avoids duplicate full-prompt dumps)."""
+    if not isinstance(messages, (list, tuple)):
+        return {"count": 0, "chars": 0, "roles": []}
+    chars = 0
+    roles = []
+    for item in messages:
+        if isinstance(item, dict):
+            role = item.get("role")
+            if isinstance(role, str):
+                roles.append(role)
+            content = item.get("content")
+            if isinstance(content, str):
+                chars += len(content)
+            elif isinstance(content, (list, tuple)):
+                for part in content:
+                    if isinstance(part, dict):
+                        text = part.get("text")
+                        if isinstance(text, str):
+                            chars += len(text)
+            elif isinstance(item.get("text"), str):
+                chars += len(item["text"])
+    return {"count": len(messages), "chars": chars, "roles": roles}
 
 
 def _gemini_audio_part(item):
@@ -279,8 +304,9 @@ class _DeveloperRequestTrace:
         self.client, self.provider_id, self.event_id = client, provider_id, event_id
 
     def _log(self, kwargs):
-        logger.debug("[CompanionV2][开发者追踪] 最终模型请求 event_id=%s provider=%s payload=%s",
-                     self.event_id, self.provider_id, _developer_payload(kwargs))
+        if logger.isEnabledFor(DEBUG):
+            logger.debug("[CompanionV2][开发者追踪] 最终模型请求 event_id=%s provider=%s payload=%s",
+                         self.event_id, self.provider_id, _developer_payload(kwargs))
 
     async def create(self, **kwargs):
         self._log(kwargs)
@@ -1178,9 +1204,15 @@ class AstrBotTextProvider:
         diagnostics = ResponseDiagnostics()
         try:
             wire = build_wire(envelope, model_name=envelope.model_override or self.model)
-            logger.debug("[CompanionV2][开发者追踪] 模型提示词组装 provider=%s output_format=%s messages=%s tools=%s",
-                         self.provider_id, wire.output_format, _developer_content(wire.messages),
-                         _developer_content(wire.tools))
+            if logger.isEnabledFor(DEBUG):
+                if self.kind == "compat":
+                    logger.debug("[CompanionV2][开发者追踪] 模型提示词组装 provider=%s output_format=%s messages=%s tools=%s",
+                                 self.provider_id, wire.output_format, _developer_content(wire.messages),
+                                 _developer_content(wire.tools))
+                else:
+                    logger.debug("[CompanionV2][开发者追踪] 模型提示词组装 provider=%s output_format=%s messages=%s tools=%d",
+                                 self.provider_id, wire.output_format, _developer_messages_summary(wire.messages),
+                                 len(wire.tools))
             self._estimate(envelope, wire)
             await self.bridge.verify_role(envelope.original.event.scope, envelope.original.role_binding,
                                           envelope.original.host_role_instruction)
@@ -1329,8 +1361,9 @@ class AstrBotTextProvider:
                 # Retain actual usage even if the host parser rejects an empty/filtered result.
                 nonlocal parse_failed, verified_refusal, diagnostics
                 observed.append(completion)
-                logger.debug("[CompanionV2][开发者追踪] 原生解析输入 provider=%s response=%s",
-                             self.provider_id, _developer_completion(completion))
+                if logger.isEnabledFor(DEBUG):
+                    logger.debug("[CompanionV2][开发者追踪] 原生解析输入 provider=%s response=%s",
+                                 self.provider_id, _developer_completion(completion))
                 diagnostics = observe_completion(completion)
                 if transcript is not None:
                     try:
@@ -1350,8 +1383,9 @@ class AstrBotTextProvider:
                     diagnostics = replace(diagnostics, parse_state="native_parsed",
                         parsed=ResponseTextSummary.from_text(parsed_text),
                         wire_shape=classify_wire_shape(parsed_text) or diagnostics.wire_shape)
-                    logger.debug("[CompanionV2][开发者追踪] 原生解析结果 provider=%s completion_text=%r diagnostics=%s",
-                                 self.provider_id, getattr(parsed, "completion_text", None), diagnostics.to_record())
+                    if logger.isEnabledFor(DEBUG):
+                        logger.debug("[CompanionV2][开发者追踪] 原生解析结果 provider=%s completion_text=%r diagnostics=%s",
+                                     self.provider_id, getattr(parsed, "completion_text", None), diagnostics.to_record())
                     return parsed
                 except Exception as error:
                     parse_failed = True
@@ -1514,8 +1548,17 @@ class AstrBotTextProvider:
                                     config.thinking_config = {"thinking_budget": budget}
                             return config
                         native._prepare_query_config = _prepare_query_config_with_reasoning
-            logger.debug("[CompanionV2][开发者追踪] 实际模型请求 provider=%s model=%s payload=%s",
-                         self.provider_id, payload.get("model", self.model), _developer_payload(payload))
+            if logger.isEnabledFor(DEBUG):
+                if self.kind in ("openai", "openai_responses"):
+                    req_items = payload.get("input") if self.kind == "openai_responses" else payload.get("messages")
+                    logger.debug(
+                        "[CompanionV2][开发者追踪] 实际模型请求 provider=%s kind=%s model=%s summary=%s keys=%s reasoning_keys=%s",
+                        self.provider_id, self.kind, payload.get("model", self.model),
+                        _developer_messages_summary(req_items), sorted(payload.keys()), reasoning_keys,
+                    )
+                else:
+                    logger.debug("[CompanionV2][开发者追踪] 实际模型请求 provider=%s model=%s payload=%s",
+                                 self.provider_id, payload.get("model", self.model), _developer_payload(payload))
             self._current()
             if envelope.before_dispatch is None:
                 raise ValueError("native model dispatch requires the live owner's fence")
@@ -1673,8 +1716,9 @@ class AstrBotTextProvider:
                 observed.append(response)
                 diagnostics = observe_completion(response)
                 verified_refusal = explicit_refusal(response)
-            logger.debug("[CompanionV2][开发者追踪] 模型原始回复 provider=%s response=%s",
-                         self.provider_id, _developer_completion(response))
+            if logger.isEnabledFor(DEBUG):
+                logger.debug("[CompanionV2][开发者追踪] 模型原始回复 provider=%s response=%s",
+                             self.provider_id, _developer_completion(response))
             raw = (transcript.usage_receipt if transcript is not None and transcript.usage_receipt
                    else native_stream.usage_receipt if native_stream is not None and native_stream.usage_receipt
                    else (observed[-1] if observed else None))
@@ -1687,8 +1731,9 @@ class AstrBotTextProvider:
                                           envelope.original.host_role_instruction)
             failure = ModelFailure.WIRE_DECODE
             if wire.output_format == "memory_reflection":
-                logger.debug("[CompanionV2][开发者追踪] 模型正文处理 provider=%s stage=captured body=%s",
-                             self.provider_id, _developer_completion(observed[-1]))
+                if logger.isEnabledFor(DEBUG):
+                    logger.debug("[CompanionV2][开发者追踪] 模型正文处理 provider=%s stage=captured body=%s",
+                                 self.provider_id, _developer_completion(observed[-1]))
                 return ProviderResponse("generated", captured_output=capture(observed[-1]), usage=usage, receipt_ref=receipt,
                                         diagnostics=replace(diagnostics, parse_state="captured"))
             if verified_refusal:
