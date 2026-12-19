@@ -45,8 +45,8 @@ MAX_ENTRIES = 32
 #: 可替换的时钟：测试直接注入时间点，不改系统时间也不影响别的用例。
 _clock = time.monotonic
 
-#: ``{五元组: (过期时刻, ((position, locator), ...))}``，只存位置与非敏感句柄。
-_sources: OrderedDict[tuple, tuple[float, tuple[NativeVideoLocator, ...]]] = OrderedDict()
+# 每个视频独立过期，后续消息只刷新相同的句柄。
+_sources: OrderedDict[tuple, tuple[tuple[float, NativeVideoLocator], ...]] = OrderedDict()
 
 
 def source_key(*, platform_id, account_id, group_id, sender_id, role_id):
@@ -164,7 +164,11 @@ def remember(key, locators, *, at=None):
         return False
     now = _clock() if at is None else at
     _prune(now)
-    _sources[key] = (now + TTL_SECONDS, tuple(locators))
+    pending = {item.locator: (deadline, item) for deadline, item in _sources.get(key, ()) if deadline >= now}
+    for item in locators:
+        pending.pop(item.locator, None)
+        pending[item.locator] = (now + TTL_SECONDS, item)
+    _sources[key] = tuple(pending.values())[-MAX_VIDEOS:]
     _sources.move_to_end(key)
     while len(_sources) > MAX_ENTRIES:
         _sources.popitem(last=False)
@@ -176,27 +180,28 @@ def remember_capture(captured, locators, *, at=None):
     return remember(key_from_capture(captured), locators, at=at)
 
 
-def take(key, *, at=None):
-    """一次性取出并消费：同一条视频在下一轮不会被再挂一次。
-
-    先弹出、再判过期，所以过期条目也会被顺手清掉，不会在表里僵着等 LRU。
-    """
-    captured = _sources.pop(key, None) if key else None
-    if captured is None:
-        return ()
-    deadline, locators = captured
+def _live_locators(captured, at):
     now = _clock() if at is None else at
-    return locators if now <= deadline else ()
+    result = []
+    for deadline, item in captured:
+        if deadline < now:
+            continue
+        # Positions restart at zero on each message, but the fused request
+        # indexes evidence in one ordered list.
+        if result and item.position <= result[-1].position:
+            item = NativeVideoLocator(result[-1].position + 1, item.locator)
+        result.append(item)
+    return tuple(result)
+
+
+def take(key, *, at=None):
+    """一次取出并消费当前窗口的全部有效视频。"""
+    return _live_locators(_sources.pop(key, ()), at) if key else ()
 
 
 def peek(key, *, at=None):
     """Check whether this window has a pending video without consuming it."""
-    captured = _sources.get(key) if key else None
-    if captured is None:
-        return ()
-    deadline, locators = captured
-    now = _clock() if at is None else at
-    return locators if now <= deadline else ()
+    return _live_locators(_sources.get(key, ()), at) if key else ()
 
 
 def reset():
@@ -211,7 +216,7 @@ def _prune(now):
     时间点，那时这里可能漏掉一条，但正确性不靠它——``take`` 自己会判过期。
     """
     while _sources:
-        key, (deadline, _locators) = next(iter(_sources.items()))
-        if deadline >= now:
+        key, captured = next(iter(_sources.items()))
+        if any(deadline >= now for deadline, _ in captured):
             return
         _sources.pop(key, None)

@@ -103,6 +103,14 @@ class VideoSourceCacheTests(unittest.TestCase):
                          ((3, "https://example.invalid/a.mp4"),))
         self.assertEqual(sources.take(key), (), "a second turn must not re-attach the same video")
 
+    def test_consecutive_videos_merge_deduplicate_and_expire_independently(self):
+        key = sources.key_from_context(group_context())
+        for moment, locator in enumerate(("old", "a", "b", "b")):
+            sources.remember(key, (NativeVideoLocator(0, locator),), at=moment)
+        self.assertEqual(sources.peek(key, at=4), (NativeVideoLocator(0, "a"), NativeVideoLocator(1, "b")))
+        self.assertEqual(sources.take(key, at=sources.TTL_SECONDS + 2), (NativeVideoLocator(0, "b"),))
+        self.assertEqual(sources.take(key, at=4), ())
+
     def test_another_group_sender_or_role_never_sees_this_capture(self):
         key = sources.key_from_context(group_context())
         sources.remember(key, (NativeVideoLocator(0, "a"),))
