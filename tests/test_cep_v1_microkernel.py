@@ -429,6 +429,54 @@ class Matrix2ExtensionMicrokernelTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(api.unregister_context_provider(t3))
         self.assertEqual(await api.extension_bus.context_providers.collect_context({"query": "hi"}), {})
 
+    async def test_declared_receipts_only_follow_soft_rollback(self):
+        _, _, api = _make_stub_controller()
+        with self.assertRaises(ValueError):
+            api.register_rollback_extras("media", keys=[CORE_REPLY_CONTEXT_EXTRA])
+        token = api.register_rollback_extras("media", keys=["media.sent", "media.text"])
+        old = {"media.sent": [True], "media.text": "old", "media.extra": 1, CORE_REPLY_CONTEXT_EXTRA: {}}
+        new = {"media.text": "new"}
+        dest = NS(get_extra=new.get, set_extra=new.__setitem__)
+        api.extension_bus.inherit_rollback_extras(NS(get_extra=old.get), dest)
+        self.assertEqual(new, {"media.sent": [True], "media.text": "new"})
+        self.assertIsNot(new["media.sent"], old["media.sent"])
+        self.assertTrue(api.unregister_rollback_extras(token))
+        new.clear()
+        api.extension_bus.inherit_rollback_extras(NS(get_extra=old.get), dest)
+        self.assertEqual(new, {})
+
+    async def test_provider_prefix_and_per_window_ttl(self):
+        _, host, api = _make_stub_controller()
+        calls = []
+        def profile(ctx):
+            calls.append(ctx["scope"])
+            return "长期资料" + str(len(calls))
+        token = api.register_context_provider("profile", get_context=profile, stability="stable", cache_ttl_seconds=60)
+        api.register_context_provider("session", get_context=lambda: "本会话", stability="session")
+        api.register_context_provider("dynamic", get_context=lambda: "本轮天气")
+        ctx = NS(scope=NS(kind=ScopeKind.PRIVATE, platform="qq"), key="first", actor=NS(), role_binding=NS(role=NS()))
+        state = {"prepared": {"context": ctx, "native_input": NS(text="你好", group_message_text=None)}}
+        ev = NS(get_extra=lambda k, d=None: state if k == CORE_REPLY_CONTEXT_EXTRA else d,
+                is_at_or_wake_command=False, unified_msg_origin="qq:FriendMessage:200")
+        req = NS(system_prompt="base", prompt="你好", extra_user_content_parts=[], contexts=[], model="m")
+        for _ in range(2):
+            await inject_core_reply_perception_context(ev, req, native_context=host)
+        self.assertEqual(calls, ["private"])
+        self.assertEqual(req.system_prompt.count("长期资料1"), 1)
+        self.assertIn("本会话", req.system_prompt)
+        self.assertNotIn("本轮天气", req.system_prompt)
+        self.assertIn("本轮天气", req.extra_user_content_parts[0].text)
+        self.assertNotIn("长期资料", req.extra_user_content_parts[0].text)
+        ctx.key = "second"
+        await inject_core_reply_perception_context(ev, req, native_context=host)
+        self.assertIn("长期资料2", req.system_prompt)
+        self.assertNotIn("长期资料1", req.system_prompt)
+        await api.extension_bus.context_providers.collect_context({"context": ctx}, scope="group")
+        self.assertEqual(calls, ["private", "private", "group"])
+        self.assertTrue(api.unregister_context_provider(token))
+        await inject_core_reply_perception_context(ev, req, native_context=host)
+        self.assertNotIn("长期资料", req.system_prompt)
+
     async def test_hook2_event_bus_topics_fault_isolation_and_moment_response(self):
         _controller, host_ctx, api = _make_stub_controller()
         self.assertTrue(

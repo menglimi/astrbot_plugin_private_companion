@@ -476,6 +476,7 @@ class Pending:
     recent_dialogue: tuple[dict[str, str], ...] = ()
     settle_override_seconds: float | None = None
     rollback_count: int = 0
+    rollback_source: Any = None
     prewarm_task: asyncio.Task[Any] | None = None
     prewarm_bundle: Any = None
     parallel_semantic_task: asyncio.Task[Any] | None = None

@@ -607,6 +607,12 @@ class UnifiedCompanionExtensionAPI:
         bus = getattr(self, "_extension_bus", None)
         return bool(bus is not None and bus.is_live())
 
+    def register_rollback_extras(self, provider_id, *, keys, is_active=None):
+        return self._extension_bus.register_rollback_extras(provider_id, keys=keys, is_active=is_active)
+
+    def unregister_rollback_extras(self, token):
+        return self._extension_bus.unregister_rollback_extras(token)
+
     def register_context_provider(
         self,
         provider_id,
@@ -617,6 +623,8 @@ class UnifiedCompanionExtensionAPI:
         priority=50,
         is_active=None,
         timeout_seconds=3.0,
+        stability="turn_dynamic",
+        cache_ttl_seconds=0.0,
     ):
         if getattr(self.controller, "_terminated", False):
             raise ValueError("extension host is stopped")
@@ -628,6 +636,8 @@ class UnifiedCompanionExtensionAPI:
             priority=priority,
             is_active=is_active,
             timeout_seconds=timeout_seconds,
+            stability=stability,
+            cache_ttl_seconds=cache_ttl_seconds,
         )
 
     def unregister_context_provider(self, token_or_id):
@@ -3422,6 +3432,8 @@ class UnifiedCompanionExtensionAPI:
             "cep_primitives": legacy_primitives,
             "cep_v2_primitives": [
                 *legacy_primitives,
+                "register_rollback_extras",
+                "context_provider_stability",
                 "register_extension",
                 "negotiate_cep",
                 "record_external_album_image",

@@ -212,6 +212,20 @@ if result["ok"]:
    - `api.unregister_proactive_ability(token)` / `api.list_proactive_abilities()`
    - 仅在扩展凭证有效且位于宿主授予的账号范围内时评估，`is_available(readonly_ctx)` 与 `build_material(readonly_ctx)` 均带超时与异常隔离；注销、凭证轮换、宿主撤销账号授权或停用后即刻失效。
 
+## CEP v2 回复上下文与回执
+
+`api.register_context_provider("my_media", get_context=read_profile, stability="session", cache_ttl_seconds=60)` 返回注销令牌。默认 `turn_dynamic` 每轮读取并放入本轮上下文。长期资料用 `stable`，会话资料用 `session`，两者依次进入稳定前缀。仅提供可公开给当前受众的事实资料。群聊脱敏、优先级与总字数预算照常生效。
+
+显式设置正数 TTL 时，稳定资料可按提供方、会话、角色、用户、权限版本和群私范围复用。缺少会话身份或 TTL 为零时逐次读取。依赖每轮输入的提供方应使用 `turn_dynamic`。视觉简报和主动轮询独立执行。卸载时调用 `api.unregister_context_provider(token)`。
+
+私聊首字前软打断后，可让新的合并事件继承已发送的回执。注册时逐个声明以插件 ID 和 `.`、`:` 或 `_` 开头的完整键名，使用可复制的普通数据。新事件已有值优先。卸载时注销令牌。
+
+```python
+token = api.register_rollback_extras("my_media", keys=["my_media.sent", "my_media.receipt"])
+# 插件卸载时
+api.unregister_rollback_extras(token)
+```
+
 ## 游戏 / 小组件通信协议：`companion.game-session.v1`
 
 - `await api.get_role_public_identity(user_id="", platform_id="", account_id="", *, extension_id, extension_token, role_id="", window_id="")`（需要 `role_identity.read`） -> `{schema, ok, available, role_id, display_name, persona_name, avatar_url}`（仅公开身份，绝不泄露原始人设提示词）。

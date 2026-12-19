@@ -2938,6 +2938,7 @@ class PrivateCompanionV2StagingPlugin(Star):
                         prewarm_bundle=rollback.prewarm_bundle,
                     )
                     if debounce_pending is not None:
+                        debounce_pending.pending.rollback_source = rollback.aborted_event
                         debounce_manager = candidate_manager
             if debounce_pending is None:
                 debounce_pending = candidate_manager.reserve(
@@ -2948,6 +2949,12 @@ class PrivateCompanionV2StagingPlugin(Star):
                 )
                 if debounce_pending is not None:
                     debounce_manager = candidate_manager
+            if debounce_pending is not None and debounce_pending.pending.rollback_source is not None:
+                # Later follow-ups can take ownership of the same rollback reservation.
+                from .astrbot_host.extension_bus import extension_bus_for
+                bus = extension_bus_for(getattr(self, "context", None))
+                if bus is not None:
+                    bus.inherit_rollback_extras(debounce_pending.pending.rollback_source, event)
         if channel == "private" and debounce_pending is None and isinstance(target_key, str) and target_key:
             existing_debounce = getattr(self, "_private_debounce", None)
             if isinstance(existing_debounce, PrivateDebounce):

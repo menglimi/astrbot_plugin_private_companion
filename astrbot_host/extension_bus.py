@@ -722,6 +722,8 @@ class ContextProviderEntry:
     priority: int = 50
     is_active: Callable[[], Any] | None = None
     timeout_seconds: float = DEFAULT_PROVIDER_TIMEOUT_SECONDS
+    stability: str = "turn_dynamic"
+    cache_ttl_seconds: float = 0.0
 
 
 class ContextProviderRegistry:
@@ -731,6 +733,7 @@ class ContextProviderRegistry:
         self._lock = threading.RLock()
         self._host_active = host_active
         self._entries: dict[str, ContextProviderEntry] = {}
+        self._cache: dict[tuple, tuple[float, str]] = {}
         self._closed = False
 
     def register(
@@ -743,7 +746,14 @@ class ContextProviderRegistry:
         priority: int = 50,
         is_active: Callable[[], Any] | None = None,
         timeout_seconds: float = DEFAULT_PROVIDER_TIMEOUT_SECONDS,
+        stability: str = "turn_dynamic",
+        cache_ttl_seconds: float = 0.0,
     ) -> str:
+        if stability not in ("stable", "session", "turn_dynamic"):
+            raise ValueError("unknown context provider stability")
+        ttl = float(cache_ttl_seconds or 0)
+        if not math.isfinite(ttl) or ttl < 0:
+            raise ValueError("cache_ttl_seconds must be finite and non-negative")
         if not isinstance(provider_id, str) or not provider_id.strip() or provider_id != provider_id.strip():
             raise ValueError("provider_id must be a non-blank string")
         if not callable(get_context):
@@ -761,6 +771,7 @@ class ContextProviderRegistry:
             if self._closed or not self._host_active():
                 raise ValueError("extension context provider registry is closed")
             token = f"ctx:{provider_id}:{uuid4().hex}"
+            self._evict(provider_id)
             self._entries[provider_id] = ContextProviderEntry(
                 provider_id=provider_id,
                 token=token,
@@ -770,18 +781,53 @@ class ContextProviderRegistry:
                 priority=prio,
                 is_active=is_active,
                 timeout_seconds=timeout,
+                stability=stability,
+                cache_ttl_seconds=ttl if stability != "turn_dynamic" else 0.0,
             )
             return token
+
+    def _evict(self, provider_id: str) -> None:
+        with self._lock:
+            for key in tuple(self._cache):
+                if key[0] == provider_id:
+                    del self._cache[key]
+
+    def _cache_key(self, entry, ctx, scope):
+        if not entry.cache_ttl_seconds or not isinstance(ctx, Mapping):
+            return None
+        context = ctx.get("context")
+        window = getattr(context, "key", None)
+        if not isinstance(window, str) or not window:
+            return None
+        revision = getattr(getattr(context, "actor", None), "policy_revision", None)
+        return (entry.provider_id, entry.token, scope, window, revision,
+                str(ctx.get("role_id", "")), str(ctx.get("user_id", "")))
+
+    def _remember(self, entry, key, value):
+        try:
+            encoded = json.dumps(value, ensure_ascii=False, allow_nan=False)
+        except (TypeError, ValueError, RecursionError):
+            return
+        if len(encoded) > 8192:
+            return
+        with self._lock:
+            if self._entries.get(entry.provider_id) is not entry:
+                return
+            if len(self._cache) >= 256:
+                self._cache.pop(next(iter(self._cache)))
+            self._cache[key] = (time.monotonic() + entry.cache_ttl_seconds, encoded)
 
     def unregister(self, token_or_id: str) -> bool:
         if not isinstance(token_or_id, str) or not token_or_id:
             return False
         with self._lock:
             if token_or_id in self._entries:
+                self._evict(token_or_id)
                 del self._entries[token_or_id]
                 return True
             for provider_id, entry in tuple(self._entries.items()):
                 if entry.token == token_or_id:
+                    self._evict(provider_id)
                     del self._entries[provider_id]
                     return True
             return False
@@ -796,7 +842,13 @@ class ContextProviderRegistry:
             if self._closed or not self._entries or not self._host_active():
                 return []
             ordered = sorted(self._entries.values(), key=lambda e: (-e.priority, e.provider_id))
-        return [entry for entry in ordered if _check_is_active(entry.is_active)]
+        active = []
+        for entry in ordered:
+            if _check_is_active(entry.is_active):
+                active.append(entry)
+            elif entry.cache_ttl_seconds:
+                self._evict(entry.provider_id)
+        return active
 
     def list_providers(self) -> list[dict[str, Any]]:
         if self._closed or not self._entries:
@@ -807,6 +859,8 @@ class ContextProviderRegistry:
             {
                 "provider_id": entry.provider_id,
                 "priority": entry.priority,
+                "stability": entry.stability,
+                "cache_ttl_seconds": entry.cache_ttl_seconds,
                 "timeout_seconds": entry.timeout_seconds,
                 "active": (not self._closed and self._host_active() and _check_is_active(entry.is_active)),
                 "has_visual_brief": entry.get_visual_brief is not None,
@@ -824,7 +878,7 @@ class ContextProviderRegistry:
         max_providers: int = 4,
         include_visual_brief: bool = False,
     ) -> dict[str, Any]:
-        """Collect dynamic context from active providers with timeout, scope filter, and budget."""
+        """Apply the shared budget in prefix order after selecting providers by priority."""
         if self._closed or not self._entries:
             return {}
         active = self._active_entries()
@@ -832,21 +886,33 @@ class ContextProviderRegistry:
             return {}
         budget = max(32, int(max_chars))
         selected = active[: max(1, int(max_providers))]
+        selected.sort(key=lambda entry: ("stable", "session", "turn_dynamic").index(entry.stability))
         is_group = str(scope or "private").strip().lower() != "private"
         scope_str = "group" if is_group else "private"
         call_ctx = _enrich_provider_request_ctx(request_ctx, scope_str)
 
         async def _call_one(entry: ContextProviderEntry) -> tuple[str, Any, Any]:
             try:
-                kwargs = _provider_scope_kwargs(entry.get_context, scope_str)
-                arity = _positional_arity(entry.get_context)
-                args = (call_ctx,) if arity >= 1 else ()
-                raw = await _invoke_with_timeout(
-                    entry.get_context,
-                    *args,
-                    timeout_seconds=entry.timeout_seconds,
-                    **kwargs,
-                )
+                key = self._cache_key(entry, call_ctx, scope_str)
+                with self._lock:
+                    cached = self._cache.get(key) if key else None
+                if cached and cached[0] > time.monotonic():
+                    raw = json.loads(cached[1])
+                else:
+                    kwargs = _provider_scope_kwargs(entry.get_context, scope_str)
+                    arity = _positional_arity(entry.get_context)
+                    args = (call_ctx,) if arity >= 1 else ()
+                    raw = await _invoke_with_timeout(
+                        entry.get_context,
+                        *args,
+                        timeout_seconds=entry.timeout_seconds,
+                        **kwargs,
+                    )
+                    if raw is not None:
+                        if is_group:
+                            raw = desensitize_for_group(raw)
+                        if key:
+                            self._remember(entry, key, raw)
             except Exception as exc:
                 logger.debug(
                     "[ExtensionBus] context provider '%s' skipped: %s",
@@ -877,10 +943,13 @@ class ContextProviderRegistry:
         remaining = budget
         visual_remaining = min(160, max(64, budget // 3)) if include_visual_brief else 0
 
-        for provider_id, raw, visual in gathered:
+        for entry, (provider_id, raw, visual) in zip(selected, gathered):
             if raw is None and visual is None:
                 continue
-            processed = desensitize_for_group(raw) if (is_group and raw is not None) else raw
+            with self._lock:
+                if self._entries.get(provider_id) is not entry:
+                    continue
+            processed = raw
             text = ""
             if processed not in (None, "", [], {}) and remaining > 0:
                 text = _format_provider_value(processed, max_chars=remaining)
@@ -893,6 +962,8 @@ class ContextProviderRegistry:
                 continue
             remaining -= len(piece)
             record: dict[str, Any] = {"provider_id": provider_id, "text": piece}
+            if entry.stability != "turn_dynamic":
+                record["stability"] = entry.stability
             if isinstance(processed, Mapping):
                 # Keep structured sanitized dict ONLY when genuinely compact so raw
                 # multi-kilobyte provider dicts never inflate LLM prompt context.
@@ -996,6 +1067,7 @@ class ContextProviderRegistry:
         with self._lock:
             self._closed = True
             self._entries.clear()
+            self._cache.clear()
 
 
 @dataclass(frozen=True)
@@ -4843,6 +4915,8 @@ class CompanionExtensionBus:
         self.owner = owner
         self._closed = False
         self.extensions = ExtensionRegistry(host_active=self.is_live, grant_authority=grant_authority)
+        self._rollback_lock = threading.RLock()
+        self._rollback_extras: dict[str, tuple[str, tuple[str, ...], Callable | None]] = {}
         self.context_providers = ContextProviderRegistry(host_active=self.is_live)
         self.events = ExtensionEventBus(host_active=self.is_live)
         self.gateway_extensions = GatewayExtensionRegistry(host_active=self.is_live)
@@ -4887,6 +4961,51 @@ class CompanionExtensionBus:
         except Exception:
             return False
 
+    def register_rollback_extras(self, provider_id: str, *, keys, is_active=None) -> str:
+        """Opt in to carrying exact, provider-owned receipt keys across soft rollbacks."""
+        if not isinstance(provider_id, str) or not re.fullmatch(r"[A-Za-z0-9][\w.-]*", provider_id):
+            raise ValueError("expected an extension namespace")
+        prefixes = tuple(provider_id + separator for separator in (".", ":", "_"))
+        if not isinstance(keys, (tuple, list, set, frozenset)) or not keys or any(
+            not isinstance(key, str) or not key.startswith(prefixes) or len(key) <= len(provider_id) + 1
+            or key.startswith(("companion_v2_", "private_companion_", "astrbot_plugin_private_companion_"))
+            for key in keys
+        ):
+            raise ValueError("rollback keys must be exact names in the provider namespace")
+        if is_active is not None and not callable(is_active):
+            raise ValueError("is_active must be callable")
+        token = f"rollback:{provider_id}:{uuid4().hex}"
+        with self._rollback_lock:
+            if not self.is_live():
+                raise ValueError("extension host is stopped")
+            self._rollback_extras[provider_id] = (token, tuple(dict.fromkeys(keys)), is_active)
+        return token
+
+    def unregister_rollback_extras(self, token: str) -> bool:
+        with self._rollback_lock:
+            for provider_id, registration in self._rollback_extras.items():
+                if registration[0] == token:
+                    del self._rollback_extras[provider_id]
+                    return True
+        return False
+
+    def inherit_rollback_extras(self, source, destination) -> None:
+        with self._rollback_lock:
+            registrations = tuple(self._rollback_extras.values())
+        missing = object()
+        for _, keys, active in registrations:
+            if not self.is_live() or not _check_is_active(active):
+                continue
+            for key in keys:
+                try:
+                    if destination.get_extra(key, missing) is not missing:
+                        continue
+                    value = source.get_extra(key, missing)
+                    if value is not missing and not callable(value):
+                        destination.set_extra(key, deepcopy(value))
+                except Exception:
+                    logger.debug("[ExtensionBus] skipped unavailable rollback receipt")
+
     # Hook 1: ContextProviderRegistry
     def register_context_provider(
         self,
@@ -4898,6 +5017,8 @@ class CompanionExtensionBus:
         priority: int = 50,
         is_active: Callable[[], Any] | None = None,
         timeout_seconds: float = DEFAULT_PROVIDER_TIMEOUT_SECONDS,
+        stability: str = "turn_dynamic",
+        cache_ttl_seconds: float = 0.0,
     ) -> str:
         return self.context_providers.register(
             provider_id,
@@ -4907,6 +5028,8 @@ class CompanionExtensionBus:
             priority=priority,
             is_active=is_active,
             timeout_seconds=timeout_seconds,
+            stability=stability,
+            cache_ttl_seconds=cache_ttl_seconds,
         )
 
     def unregister_context_provider(self, token_or_id: str) -> bool:
@@ -5692,6 +5815,8 @@ class CompanionExtensionBus:
     def close(self) -> None:
         self._closed = True
         self.extensions.close()
+        with self._rollback_lock:
+            self._rollback_extras.clear()
         self.context_providers.close()
         self.events.close()
         self.gateway_extensions.close()
