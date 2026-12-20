@@ -19,7 +19,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from contextlib import aclosing
-from copy import copy as shallow_copy
+from copy import copy as shallow_copy, deepcopy
 from dataclasses import dataclass
 import hashlib
 import json
@@ -1423,6 +1423,7 @@ def project_wire_messages(
     config: Any = None,
     compaction_runtime: WireCompactionRuntime | None = None,
     layered_image_budget: Any = None,
+    preserve_history_images: bool = False,
 ) -> tuple[Any, WireProjectionStats]:
     """Return a provider-safe copy of *messages* without mutating the input list or items."""
     if not isinstance(messages, list) or not messages:
@@ -1598,7 +1599,13 @@ def project_wire_messages(
             if layered_image_budget is not None
             else parse_layered_image_budget_policy(config, strict=False)
         )
-        working, img_stats = apply_layered_image_budget(working, policy=layered_policy)
+        # ACP v1 compares the next history prefix to the persisted original.
+        # Let ACP budget replay images, and keep our budget for the live turn.
+        start = _current_turn_start(working) if preserve_history_images else 0
+        budgeted, img_stats = apply_layered_image_budget(
+            working[start:] if start else working, policy=layered_policy,
+        )
+        working = working[:start] + budgeted if start else budgeted
         if img_stats.changed:
             layered_images_decayed = img_stats.thumbnail_images
             layered_images_evicted = img_stats.evicted_images
@@ -1657,15 +1664,53 @@ def _record_projection_stats(event: Any, stats: WireProjectionStats) -> None:
             state["changed_invocations"] = int(state.get("changed_invocations", 0) or 0) + 1
 
 
-def _project_model_perception(messages, event, runner, *, provider, model, payload=None):
+def _projection_provider(runner, provider):
+    """Use the provider for this attempt, including native fallbacks."""
+    if provider is not None:
+        return provider
+    attempt = getattr(runner, "_attempt_provider", None)
+    return attempt if attempt is not None else getattr(runner, "provider", None)
+
+
+def _agy_persisted_user(contexts, run_context) -> dict[str, Any] | None:
+    """Snapshot the host's actual user message before projection, excluding tool re-queries."""
+    live = getattr(run_context, "messages", None)
+    if not contexts or not live or contexts[-1] is not live[-1]:
+        return None
+    user = contexts[-1]
+    if (
+        _value(user, "role") != "user"
+        or _value(user, "_no_save")
+        or _value(user, "_turn_continuation")
+    ):
+        return None
+    try:
+        if isinstance(user, Mapping):
+            content = user.get("content")
+            if isinstance(content, list):
+                content = [deepcopy(part) for part in content if not _value(part, "_no_save")]
+        else:
+            # AstrBot's history serializer drops temporary parts before their
+            # private markers are lost to provider modality conversion.
+            from astrbot.core.agent.message import dump_messages
+
+            content = dump_messages([user])[0]["content"]
+    except Exception as error:
+        logger.debug("[CompanionV2] 跳过 ACP 历史副本 error_type=%s", type(error).__name__)
+        return None
+    if not content or not isinstance(content, (str, list)):
+        return None
+    saved = {"role": "user", "content": content}
+    return None if is_turn_continuation_message(saved) else saved
+
+
+def _project_model_perception(messages, event, *, provider, model, payload=None):
     """Keep the transient capability hint aligned across both outbound representations."""
     if not isinstance(messages, list) or not messages:
         return messages, payload
     from .core_reply_perception import current_model_hint
 
     try:
-        if provider is None:
-            provider = getattr(runner, "_attempt_provider", None) or getattr(runner, "provider", None)
         hint = current_model_hint(event, provider, model)
     except Exception as error:
         logger.debug("[CompanionV2] 本轮模型感知不可用 error_type=%s", type(error).__name__)
@@ -1771,6 +1816,18 @@ def install_core_reply_wire_projection(
 
         async def projected_recorded_responses(payload, *, contexts, streaming, **kwargs):
             func_tool = payload.get("func_tool", _UNSET) if isinstance(payload, Mapping) else _UNSET
+            provider = _projection_provider(runner, kwargs.get("provider"))
+            version = getattr(provider, "agy_persisted_user_version", None)
+            agy_history = (
+                type(version) is int
+                and version == 1
+                and any(str(payload.get(key) or "").strip() for key in ("session_id", "conversation_id"))
+                and _is_companion_turn(event)
+            )
+            if agy_history and payload.get("prompt") is None and not payload.get("tool_calls_result"):
+                saved = _agy_persisted_user(contexts, run_context)
+                if saved is not None:
+                    payload = {**payload, "agy_persisted_user": saved}
             projected, stats = project_wire_messages(
                 contexts,
                 event=event,
@@ -1782,10 +1839,11 @@ def install_core_reply_wire_projection(
                 config=config,
                 compaction_runtime=compaction_runtime,
                 layered_image_budget=layered_image_budget,
+                preserve_history_images=agy_history,
             )
             # A fallback attempt deliberately omits the primary request's model override.
             projected, payload = _project_model_perception(
-                projected, event, runner, provider=kwargs.get("provider"), model=payload.get("model"),
+                projected, event, provider=provider, model=payload.get("model"),
                 payload=payload,
             )
             _record_projection_stats(event, stats)
@@ -1843,7 +1901,7 @@ def install_core_reply_wire_projection(
             )
             request_model = getattr(getattr(runner, "req", None), "model", None)
             projected, _ = _project_model_perception(
-                projected, event, runner, provider=kwargs.get("provider"),
+                projected, event, provider=_projection_provider(runner, kwargs.get("provider")),
                 model=kwargs.get("model", args[0] if args else request_model),
             )
             _record_projection_stats(event, stats)

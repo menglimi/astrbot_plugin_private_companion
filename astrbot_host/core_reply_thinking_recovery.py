@@ -736,6 +736,9 @@ async def recover_thinking_only_responses(
     cont_visible = False
     cont_tool = False
     cont_final: Any = None
+    # The synthetic continuation cue has no corresponding saved user turn.
+    if isinstance(payload, Mapping) and "agy_persisted_user" in payload:
+        payload = {key: value for key, value in payload.items() if key != "agy_persisted_user"}
     try:
         async with aclosing(
             recorded_fn(payload, contexts=continuation_contexts, streaming=streaming, **kwargs)

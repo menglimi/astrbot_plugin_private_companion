@@ -656,18 +656,22 @@ def test_wire_projection_and_managed_stream_exit_integration():
         # Part 1: Runner wire projection recovers without mutating run_context.messages
         event = _FakeEvent()
         event.unified_msg_origin = "webchat:u1"
+        event.set_extra(CORE_REPLY_CONTEXT_EXTRA, {"prepared": {}})
         messages = _base_kv_prefix()
         orig_len = len(messages)
         calls = 0
+        saved_users = []
 
         class _FakeRunner:
             def __init__(self) -> None:
                 self.req = SimpleNamespace(prompt="那今天下午有什么安排吗？")
                 self.active_provider = None
+                self.provider = SimpleNamespace(agy_persisted_user_version=1)
                 self.run_context: Any = None
 
             async def _recorded_responses(self, payload, *, contexts, streaming, **kwargs):
                 nonlocal calls
+                saved_users.append(payload.get("agy_persisted_user"))
                 calls += 1
                 if calls == 1:
                     yield _make_reasoning_chunk("先整理一下想法")
@@ -717,13 +721,14 @@ def test_wire_projection_and_managed_stream_exit_integration():
         emitted = [
             r
             async for r in runner._recorded_responses(
-                {"model": "gemini-2.5-pro"},
+                {"model": "gemini-2.5-pro", "session_id": "session-1"},
                 contexts=run_context.messages,
                 streaming=True,
             )
         ]
         observer("plugin")
         assert calls == 2
+        assert saved_users == [dump_messages(messages[-1:])[0], None]
         assert len(run_context.messages) == orig_len  # zero in-place mutation
         assert writer.events == []  # ZERO context.rebased(origin="plugin")
         assert [r for r in emitted if not r.is_chunk][0].completion_text == "下午准备先看会儿书，再出去走走。"

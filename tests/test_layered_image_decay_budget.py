@@ -137,7 +137,7 @@ class _RecordingHistoryWriter:
 
 
 class _FakeRunner430:
-    def __init__(self, event, req, messages: list[Message]):
+    def __init__(self, event, req, messages: list[Message] | list[dict]):
         self.req = req
         self.streaming = False
         self.run_context = NS(
@@ -147,9 +147,11 @@ class _FakeRunner430:
                 _output_turn=NS(session=NS(_runner=self)),
             ),
         )
-        self.wire_snapshots: list[list[Message]] = []
+        self.wire_snapshots: list[list[Message] | list[dict]] = []
+        self.last_payload: dict = {}
 
-    async def _recorded_responses(self, payload, *, contexts, streaming):
+    async def _recorded_responses(self, payload, *, contexts, streaming, provider=None):
+        self.last_payload = payload
         self.wire_snapshots.append(list(contexts))
         yield LLMResponse(role="assistant", completion_text="看到了")
 
@@ -480,6 +482,98 @@ class LayeredImageDecayBudgetTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(off_stats.layered_images_decayed, 0)
         self.assertEqual(off_stats.layered_images_evicted, 0)
         self.assertEqual(len(_message_image_urls(unmodified[1])), 1)
+
+    async def test_acp_matches_saved_user_on_replay_after_caption_and_image_projection(self):
+        event = _FakeEvent()
+        mark_managed_turn(event, channel="group", event_ref="ev-acp-images")
+        parts = [
+            TextPart(text="帮我看看 [图片：第一张] [图片：第二张] [图片：第三张]"),
+            TextPart(text="仅本轮可见").mark_as_temp(),
+        ]
+        for i in range(3):
+            raw = _make_textured_jpeg(800, 160, seed=i)
+            url = "data:image/jpeg;base64," + base64.b64encode(raw).decode("ascii")
+            parts.append(ImageURLPart(image_url=ImageURLPart.ImageURL(url=url, id=str(i))))
+        user = Message(role="user", content=parts)
+        saved = dump_messages([user])[0]
+        original = dump_messages([user], include_temporary=True)
+        runner = _FakeRunner430(event, ProviderRequest(prompt="帮我看看"), [user])
+        runner.provider = NS(agy_persisted_user_version=1)
+        policy = LayeredImageBudgetPolicy(active_image_limit=1, thumbnail_image_limit=1)
+        self.assertTrue(install_core_reply_wire_projection(event, runner.run_context, layered_image_budget=policy))
+        self.addCleanup(restore_core_reply_wire_projection, event, runner.run_context)
+
+        payload = {"session_id": "stable"}
+        async for _ in runner._recorded_responses(payload, contexts=runner.run_context.messages, streaming=False):
+            pass
+        projected = runner.wire_snapshots[-1][-1]
+        self.assertIn("[图片：第一张]", _message_text(projected))
+        self.assertNotIn("[图片：第二张]", _message_text(projected))
+        self.assertIn("仅本轮可见", _message_text(projected))
+        sizes = [max(_decode_data_url_image(url)[1]) for url in _message_image_urls(projected)]
+        self.assertEqual(sizes, [128, 640])
+        self.assertNotIn("agy_persisted_user", payload)
+        self.assertEqual(dump_messages([user], include_temporary=True), original)
+        expected = runner.last_payload["agy_persisted_user"]
+        self.assertEqual(expected, saved)
+
+        # Replay the actual saved user plus a newly appended assistant reply.
+        runner.run_context.messages = [
+            Message.model_validate(saved),
+            Message(role="assistant", content="看到了"),
+            Message(role="user", content="再讲讲"),
+        ]
+        async for _ in runner._recorded_responses(payload, contexts=runner.run_context.messages, streaming=True):
+            pass
+        self.assertEqual(dump_messages(runner.wire_snapshots[-1][:1]), [expected])
+        self.assertEqual(runner.last_payload["agy_persisted_user"], {"role": "user", "content": "再讲讲"})
+
+    async def test_acp_snapshot_only_for_the_actual_stable_first_attempt(self):
+        event = _FakeEvent()
+        mark_managed_turn(event, channel="private", event_ref="ev-acp-routing")
+        user = {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "看图"},
+                {"type": "image_url", "image_url": {"url": "https://example.test/a.jpg"}},
+                {"type": "text", "text": "临时提示", "_no_save": True},
+            ],
+        }
+        messages = [user]
+        runner = _FakeRunner430(event, ProviderRequest(prompt="看图"), messages)
+        acp = NS(agy_persisted_user_version=1)
+        runner.provider = acp
+        self.assertTrue(install_core_reply_wire_projection(event, runner.run_context))
+        self.addCleanup(restore_core_reply_wire_projection, event, runner.run_context)
+
+        async def send(*, contexts=messages, provider=None, conversation_id="cid", **options):
+            payload = {"conversation_id": conversation_id, **options}
+            async for _ in runner._recorded_responses(payload, contexts=contexts, streaming=False, provider=provider):
+                pass
+            return runner.last_payload.get("agy_persisted_user")
+
+        runner._attempt_provider = NS()
+        self.assertIsNone(await send())
+        snapshot = await send(provider=acp)
+        self.assertEqual(snapshot["content"], user["content"][:2])
+        snapshot["content"][1]["image_url"]["url"] = "changed"
+        self.assertEqual(user["content"][1]["image_url"]["url"], "https://example.test/a.jpg")
+        runner._attempt_provider = acp
+        for provider in (NS(), NS(agy_persisted_user_version=True), NS(agy_persisted_user_version=2)):
+            self.assertIsNone(await send(provider=provider))
+        self.assertIsNone(await send(conversation_id=" "))
+        self.assertIsNone(await send(prompt="额外提问"))
+        self.assertIsNone(await send(tool_calls_result=[object()]))
+        self.assertIsNone(await send(contexts=[user, {"role": "user", "content": "重新发起工具调用"}]))
+        for tail in (
+            {**user, "_turn_continuation": True},
+            {**user, "_no_save": True},
+            {"role": "user", "content": [user["content"][-1]]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t"}]},
+            {"role": "assistant", "content": "主动消息"},
+        ):
+            messages[-1] = tail
+            self.assertIsNone(await send())
 
     def test_conf_schema_policy_parsing_and_search_catalog_exposure(self):
         schema = json.loads((REPO_ROOT / "_conf_schema.json").read_text(encoding="utf-8-sig"))
