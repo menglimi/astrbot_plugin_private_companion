@@ -299,7 +299,14 @@ window.CompanionImageMaterialsPage = (() => {
     const endpoint = apiPath("/album");
     const items = state.album.filter(item => item.thumbnail).map(item => ({...item, _albumEndpoint: endpoint}));
     const index = items.findIndex(item => item.image_id === id);
-    if (index >= 0) window.CompanionOutputPage?.openLightboxList?.(items, index);
+    const viewer = window.CompanionOutputPage;
+    if (index >= 0 && viewer?.openLightboxList) {
+      if (viewer.openLightboxList(items, index) !== false) return;
+    } else if (index >= 0 && viewer?.openLightbox) {
+      if (viewer.openLightbox(items[index]) !== false) return;
+    }
+    state.albumNotice = "暂时无法放大预览，请刷新页面后重试。";
+    render();
   }
 
   function renderAlbum() {
@@ -317,14 +324,15 @@ window.CompanionImageMaterialsPage = (() => {
         const titleAttr = item.created_at ? ` title="${esc(item.created_at)}"` : "";
         const disabled = !selected && state.selectedImages.size >= albumSelectionLimit;
         return `<div class="image-materials-album-item${selected ? " is-selected" : ""}">
-          <button type="button" class="im-album-zoom" data-im-open-album="${esc(item.image_id)}" aria-label="放大查看 ${esc(timeLabel)}">
-            <img src="${esc(item.thumbnail)}" alt="${esc(timeLabel)}" loading="lazy">
-          </button>
-          <button type="button" class="image-materials-album-meta" data-im-select="${esc(item.image_id)}" aria-pressed="${selected}"
+          <button type="button" class="im-album-select" data-im-select="${esc(item.image_id)}" aria-pressed="${selected}"
               aria-label="选择 ${esc(timeLabel)}" ${disabled || state.action ? "disabled" : ""}>
-            <b>${selected ? "✓ 已选" : "选择"} · ${esc(item.width || "—")} × ${esc(item.height || "—")}</b>
-            <small${titleAttr}>${esc(timeLabel + action)}</small>
+            <img src="${esc(item.thumbnail)}" alt="" loading="lazy">
+            <span class="image-materials-album-meta">
+              <b>${selected ? "✓ 已选" : "选择"} · ${esc(item.width || "—")} × ${esc(item.height || "—")}</b>
+              <small${titleAttr}>${esc(timeLabel + action)}</small>
+            </span>
           </button>
+          <button type="button" class="im-album-zoom" data-im-open-album="${esc(item.image_id)}" aria-label="放大查看 ${esc(timeLabel)}">放大</button>
         </div>`;
       }).join("")}`;
       if (window.CompanionAutoScroll) {
@@ -339,14 +347,14 @@ window.CompanionImageMaterialsPage = (() => {
       ? `<div class="image-materials-retention-actions">
           <span>已选 ${count} / ${albumSelectionLimit} 张</span>
           ${count ? '<button type="button" class="button small" data-im-clear-selection>取消选择</button>' : ""}
-          <span>点图放大，点下方文字选择</span>
+          <span>单选登记参考图，多选批量管理</span>
         </div>` : "";
     return `<section class="image-materials-section image-materials-album-section">
       <header class="image-materials-section-head"><h4>从产出相册登记</h4><button type="button" class="button small" data-im-refresh ${state.albumLoading || state.inventoryLoading || state.action ? "disabled" : ""}>刷新</button></header>
       ${selection}${body}
       ${state.albumNotice ? `<p role="status" class="image-materials-notice">${esc(state.albumNotice)}</p>` : ""}
-      ${count ? renderPurge() : ""}
       ${count <= 1 ? renderReferenceEditor() : ""}
+      ${count ? renderPurge() : ""}
     </section>`;
   }
 

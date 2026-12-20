@@ -588,6 +588,22 @@ test("参考图库展示可读尺寸并点击放大调用统一列表灯箱", as
   assert.equal(typeof capturedList[1]._onEdit, "function");
 });
 
+test("长相册按内容撑开行高，缩略图和说明共用选择按钮，放大按钮独立", async () => {
+  const items = Array.from({length: 296}, (_, i) => image("img-" + i));
+  const fixture = harness({response: req => Promise.resolve(ok(
+    req.pathname.endsWith("/album") ? {items, next_cursor: null} : inventory(),
+  ))});
+  fixture.page.mount(fixture.node);
+  await tick();
+  const html = fixture.node.innerHTML;
+  assert.equal((html.match(/data-im-select="/g) || []).length, items.length);
+  const lastCard = html.slice(html.lastIndexOf('class="image-materials-album-item'));
+  assert.match(lastCard, /data-im-select="img-295"[^>]*>\s*<img [^>]+>\s*<span class="image-materials-album-meta">/);
+  assert.match(lastCard, /<\/button>\s*<button [^>]*data-im-open-album="img-295"/);
+  assert.match(CSS, /\.image-materials-album-grid\s*\{[^}]*grid-auto-rows:\s*max-content/);
+  fixture.page.unmount();
+});
+
 test("产出相册缩略图卡片将 ISO 时间戳格式化为紧凑 MM/DD HH:mm 并保留原值 tooltip（P2-2）", async () => {
   const iso = "2026-12-12T20:10:00+08:00";
   const parsed = new Date(iso);
