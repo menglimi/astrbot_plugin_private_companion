@@ -87,7 +87,7 @@ def _ensure_daily_pin_cache(application):
         if existing is not None:
             return existing
         from .core_reply_extra_slimmer import DailyPinnedHoistCache
-        cache = DailyPinnedHoistCache()
+        cache = DailyPinnedHoistCache(runtime=getattr(application, "runtime", None))
         try:
             setattr(application, "_daily_pin_cache", cache)
         except (AttributeError, TypeError):
@@ -105,6 +105,8 @@ def invalidate_daily_pin_cache(
     if application is None:
         return 0
     cache = getattr(application, "_daily_pin_cache", None)
+    if cache is None and getattr(application, "runtime", None) is not None:
+        cache = _ensure_daily_pin_cache(application)
     invalidate = getattr(cache, "invalidate", None)
     if not callable(invalidate):
         return 0
@@ -1249,6 +1251,7 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
     else:
         from .core_reply_extra_slimmer import (
             VOLATILE_PINNED_CONTEXT_KEYS,
+            normalize_pinned_timestamps,
             split_person_card_static_and_dynamic,
         )
         private_card = None
@@ -1281,6 +1284,7 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                     lambda card=static_card: _material_section(
                         "当前相识资料", system_text("memory", MEMORY_INSTRUCTION), (card,),
                         extra_strip_keys=VOLATILE_PINNED_CONTEXT_KEYS,
+                        transform=normalize_pinned_timestamps,
                     ),
                     delta_section_name="person_card_static_delta",
                     has_owner=True,
@@ -1293,6 +1297,7 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                         lambda card=static_card: _material_section(
                             "当前相识静态档案", system_text("memory", MEMORY_INSTRUCTION), (card,),
                             extra_strip_keys=VOLATILE_PINNED_CONTEXT_KEYS,
+                            transform=normalize_pinned_timestamps,
                         ),
                         delta_section_name="person_card_static_delta",
                         has_owner=True,
@@ -1725,7 +1730,10 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
             return _material_section("角色近期阅读书目", PUBLIC_READING_INSTRUCTION, selected)
 
         def _pinned_or_live(section_name, title, instruction, owner, options_fn):
-            from .core_reply_extra_slimmer import VOLATILE_PINNED_CONTEXT_KEYS
+            from .core_reply_extra_slimmer import (
+                VOLATILE_PINNED_CONTEXT_KEYS,
+                normalize_pinned_timestamps,
+            )
 
             def _render_live():
                 material = _capture_materials(owner, context, at, runtime=runtime, **options_fn())
@@ -1735,6 +1743,7 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                 return _material_section(
                     title, instruction, ready_material,
                     extra_strip_keys=VOLATILE_PINNED_CONTEXT_KEYS,
+                    transform=normalize_pinned_timestamps,
                 )
 
             _pin_static_section(

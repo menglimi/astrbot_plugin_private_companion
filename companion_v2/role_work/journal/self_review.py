@@ -11,7 +11,10 @@ from datetime import datetime, timedelta
 import json
 import logging
 import math
+import re
 from typing import Mapping
+
+from companion_v2.execution.sap_json_repair import parse_json_dict_tolerant
 
 
 logger = logging.getLogger(__name__)
@@ -123,16 +126,76 @@ def _parse_expiry(raw: object, current: datetime) -> datetime:
     return current + DEFAULT_GUIDANCE_TTL
 
 
+_MARKDOWN_FENCE_RE = re.compile(r"```(?:json|JSON)?\s*\n([\s\S]*?)```")
+DEFAULT_MISSING_CONFIDENCE = 0.5
+
+
+def _extract_outermost_json_object(text: str) -> str | None:
+    """Locate the first balanced top-level ``{...}`` slice, honoring string escapes."""
+    start = text.find("{")
+    if start < 0:
+        return None
+    depth = 0
+    in_string = False
+    escaped = False
+    for index in range(start, len(text)):
+        ch = text[index]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start : index + 1]
+    return None
+
+
+def _decode_self_review_json(raw: str) -> object:
+    text = raw.strip()
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as strict_error:
+        candidates: list[str] = []
+        fenced = _MARKDOWN_FENCE_RE.search(text)
+        if fenced:
+            candidates.append(fenced.group(1).strip())
+        elif text.startswith("```"):
+            candidates.append(text.split("\n", 1)[-1].rsplit("```", 1)[0].strip())
+        outer = _extract_outermost_json_object(text)
+        if outer and outer not in candidates:
+            candidates.append(outer)
+        for candidate in candidates:
+            if not candidate:
+                continue
+            try:
+                return json.loads(candidate)
+            except json.JSONDecodeError:
+                pass
+        repaired = parse_json_dict_tolerant(text)
+        if repaired.ok and isinstance(repaired.value, dict) and repaired.value:
+            return repaired.value
+        raise strict_error
+
+
 def parse_output(raw: object, *, allowed_evidence: set[str] | frozenset[str],
                  now: datetime | None = None,
                  allowed_signal_ids: set[str] | frozenset[str] | None = None) -> SelfReviewOutput:
     if type(raw) is str:
         try:
-            raw = json.loads(raw)
+            raw = _decode_self_review_json(raw)
         except json.JSONDecodeError as error:
             logger.warning("[CompanionV2] 自我复盘输出被拒绝 reject_code=invalid_json")
             raise ValueError("invalid_json") from error
-    if not isinstance(raw, Mapping) or not {"summary", "guidance"}.issubset(raw):
+    if not isinstance(raw, Mapping) or not ({"summary", "guidance"} & set(raw)):
         missing = (
             sorted({"summary", "guidance"} - set(raw))
             if isinstance(raw, Mapping) else ["root_not_object"]
@@ -145,7 +208,10 @@ def parse_output(raw: object, *, allowed_evidence: set[str] | frozenset[str],
     extra_top_keys = set(raw) - {"summary", "guidance", "rule_feedback"}
     if extra_top_keys:
         logger.debug("[CompanionV2] 自我复盘忽略顶层多余键 keys=%s", ",".join(sorted(map(str, extra_top_keys))))
-    summary, guidance = raw["summary"], raw["guidance"]
+    raw_summary = raw.get("summary")
+    raw_guidance = raw.get("guidance")
+    summary = "" if raw_summary is None else raw_summary
+    guidance = [] if raw_guidance is None else raw_guidance
     if type(summary) is not str or len(summary) > 8192 or not isinstance(guidance, list):
         detail = (
             "summary_invalid"
@@ -188,7 +254,11 @@ def parse_output(raw: object, *, allowed_evidence: set[str] | frozenset[str],
                 index,
             )
             continue
-        confidence = _parse_confidence(item.get("confidence"))
+        raw_confidence = item.get("confidence")
+        if raw_confidence is None:
+            confidence = DEFAULT_MISSING_CONFIDENCE
+        else:
+            confidence = _parse_confidence(raw_confidence)
         if confidence is None:
             logger.warning(
                 "[CompanionV2] 自我复盘剔除畸形 guidance index=%d reject_code=invalid_confidence",
@@ -197,6 +267,8 @@ def parse_output(raw: object, *, allowed_evidence: set[str] | frozenset[str],
             continue
         raw_refs = item.get("evidence_handles")
         cleaned_refs: list[str] = []
+        if type(raw_refs) is str and raw_refs.strip():
+            raw_refs = [raw_refs.strip()]
         if isinstance(raw_refs, list):
             for reference in raw_refs:
                 if type(reference) is str:

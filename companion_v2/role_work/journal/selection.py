@@ -1,6 +1,7 @@
 """Select original material identities; never summarize them into new evidence."""
 
 import json
+import logging
 
 from companion_v2.conversation.foreground import PromptMaterial, PromptRequest, SealedForegroundContext
 
@@ -9,7 +10,9 @@ from companion_v2.system_prompts.background_rules import JOURNAL_EVIDENCE
 from ..background_gate import prefilter_journal_materials
 from .materials import MAX_JOURNAL_MATERIALS, material_document
 from .prompts import COMMON
-from .writing_output import object_output
+from .writing_output import JournalOutputError, object_output
+
+logger = logging.getLogger(__name__)
 
 
 SELECT_GUIDANCE = """先为这次私人书写选用素材，本轮不要写正文，也不要改写、合并或重新分类素材。
@@ -88,13 +91,45 @@ def selection_request(job, *, prompt_overrides=None):
 
 
 def selection_output(text, materials, *, limit=MAX_JOURNAL_MATERIALS):
-    value = object_output(text)
-    if set(value) != {"material_ids"}:
-        raise ValueError("selection must contain only original material IDs")
+    try:
+        value = object_output(text)
+    except (TypeError, ValueError) as error:
+        raise JournalOutputError("journal_selection_invalid", "选材输出不是合法的 JSON 对象") from error
+    if "material_ids" not in value:
+        raise JournalOutputError("journal_selection_invalid", "选材输出缺少 material_ids 字段")
+    extra_keys = set(value) - {"material_ids"}
+    if extra_keys:
+        logger.debug("[CompanionV2] 日记选材忽略多余顶层字段 keys=%s", ",".join(sorted(map(str, extra_keys))))
     ids = value["material_ids"]
+    if not isinstance(ids, list):
+        raise JournalOutputError("journal_selection_invalid", "选材 material_ids 必须为数组")
     known = {item.material_id for item in materials}
-    if (not isinstance(ids, list) or len(ids) > limit
-            or any(not isinstance(item, str) or item not in known for item in ids)
-            or len(set(ids)) != len(ids)):
-        raise ValueError("selection cannot invent, repeat or exceed material identities")
-    return tuple(ids)
+    selected: list[str] = []
+    seen: set[str] = set()
+    unknown_count = 0
+    duplicate_count = 0
+    excess_count = 0
+    for item in ids:
+        if not isinstance(item, str):
+            unknown_count += 1
+            continue
+        candidate = item if item in known else item.strip()
+        if candidate not in known:
+            unknown_count += 1
+            continue
+        if candidate in seen:
+            duplicate_count += 1
+            continue
+        if len(selected) >= limit:
+            excess_count += 1
+            continue
+        seen.add(candidate)
+        selected.append(candidate)
+    if unknown_count or duplicate_count or excess_count:
+        logger.warning(
+            "[CompanionV2] 日记选材已过滤异常条目 unknown=%d duplicate=%d excess=%d kept=%d",
+            unknown_count, duplicate_count, excess_count, len(selected),
+        )
+    if ids and not selected:
+        raise JournalOutputError("journal_selection_invalid", "选材结果中不含任何有效候选素材标识")
+    return tuple(selected)

@@ -135,14 +135,19 @@ class MemorySchedule:
         memory = getattr(self.reflection, "memory", None)
         mem_ctx = getattr(memory, "context", None)
         if values is not None:
-            if not bool(values.get("memory.pause_background_reflection_when_delegated", False)):
+            if not bool(values.get("memory.pause_background_reflection_when_delegated", True)):
                 return False
             delegated_fn = getattr(mem_ctx, "delegated", None)
             if callable(delegated_fn):
                 return bool(delegated_fn(context))
             return bool(getattr(memory, "delegated", lambda: False)())
         pause_fn = getattr(mem_ctx, "pause_background_reflection", None)
-        return bool(callable(pause_fn) and pause_fn(context))
+        if callable(pause_fn):
+            return bool(pause_fn(context))
+        delegated_fn = getattr(mem_ctx, "delegated", None)
+        if callable(delegated_fn):
+            return bool(delegated_fn(context))
+        return bool(getattr(memory, "delegated", lambda: False)())
 
     def _sync_configuration(self, context, role_instruction):
         settings = self.reflection.memory.settings
