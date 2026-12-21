@@ -2628,7 +2628,7 @@ window.CompanionQuotaWorkbench = (() => {
             <div class="qw-field-grid">
               <label class="qw-field">
                 <span>自动刷新间隔（秒）</span>
-                <input type="number" min="60" max="86400" step="30" data-qw-field="interval_sec" value="${esc(d.interval_sec)}">
+                <input type="number" min="60" max="86400" step="1" data-qw-field="interval_sec" value="${esc(d.interval_sec)}">
                 <span class="qw-field-hint">建议 180–600 秒，避免触发站点频控。</span>
               </label>
               <label class="qw-field">
@@ -2643,7 +2643,7 @@ window.CompanionQuotaWorkbench = (() => {
             <div class="qw-field-grid">
               <label class="qw-field">
                 <span>自动刷新间隔（秒）</span>
-                <input type="number" min="60" max="86400" step="30" data-qw-field="interval_sec" value="${esc(d.interval_sec)}">
+                <input type="number" min="60" max="86400" step="1" data-qw-field="interval_sec" value="${esc(d.interval_sec)}">
               </label>
               <label class="qw-field">
                 <span>偏低比例阈值（%）</span>

@@ -2690,7 +2690,7 @@ window.CompanionModelsPage = (() => {
                 <div class="model-laya-range-scale" aria-hidden="true"><span>0 更稳定</span>
                   <span class="is-rec">0.6–0.9 推荐</span><span>2 更发散</span></div>
               </div>
-              <span class="model-unit"><input type="number" step="0.05" min="0" max="2"
+              <span class="model-unit"><input type="number" step="any" min="0" max="2"
                 data-global-default-field="conversation_temperature" aria-label="对话温度数值"
                 value="${esc(value)}" placeholder="0.75"
                 ${locked || temperatureDraft(value) === null ? "disabled" : ""}></span>
@@ -2762,7 +2762,7 @@ window.CompanionModelsPage = (() => {
             ${capBadge}
           </label>
           <div class="model-reasoning-cap-input">
-            <span class="model-unit"><input id="bgThinkingMaxOutputTokens" type="number" min="0" max="${THINKING_OUTPUT_CAP_MAX}" step="256" inputmode="numeric"
+            <span class="model-unit"><input id="bgThinkingMaxOutputTokens" type="number" min="0" max="${THINKING_OUTPUT_CAP_MAX}" step="1" inputmode="numeric"
               data-global-default-field="background_thinking_max_output_tokens"
               data-config-field="model.background_thinking_max_output_tokens"
               aria-label="后台思考模型输出上限覆盖"

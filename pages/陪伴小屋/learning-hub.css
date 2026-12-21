@@ -237,6 +237,7 @@
 .lh-signal-filter span{font-variant-numeric:tabular-nums;opacity:.8}
 .lh-signal-card{display:flex;flex-direction:column;gap:var(--sp-2);min-width:0;padding:var(--sp-3);border:1px solid var(--t-line);border-inline-start:3px solid var(--t-line-firm);border-radius:var(--r-sm);background:var(--t-surface-raised)}
 .lh-signal-card.is-adopted{border-inline-start-color:var(--t-accent-solid)}
+.lh-signal-card.is-pinned{border-color:color-mix(in srgb,var(--t-warn) 34%,var(--t-line));border-inline-start-color:var(--t-warn);background:color-mix(in srgb,var(--t-warn-quiet) 32%,var(--t-surface-raised))}
 .lh-signal-card.is-pending{border-inline-start-color:var(--t-warn)}
 .lh-signal-card.is-retired{border-inline-start-color:var(--t-text-faint)}
 .lh-signal-card.is-unavailable{border-inline-start-color:var(--t-warn)}
@@ -249,8 +250,17 @@
 .lh-signal-dimension{color:var(--t-accent-ink);font-weight:650}
 .lh-signal-source{color:var(--t-text-soft)}
 .lh-signal-capacity{font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.lh-signal-capacity-link{color:var(--t-accent-ink);text-decoration:underline;text-underline-offset:2px}
+.lh-signal-capacity-link:hover{color:var(--t-accent-hover)}
+.lh-signal-capacity-link:focus-visible{outline:2px solid var(--t-focus);outline-offset:2px;border-radius:var(--r-xs)}
 .lh-signal-state{padding:2px var(--sp-1);border-radius:var(--r-xs);background:var(--t-accent-quiet);color:var(--t-accent-ink);font-size:var(--fs-micro)}
 .is-retired .lh-signal-state{background:var(--t-surface-soft);color:var(--t-text-faint)}
+.lh-signal-pin-badge{display:inline-flex;align-items:center;gap:var(--sp-1);padding:2px var(--sp-2);border:1px solid color-mix(in srgb,var(--t-warn) 34%,var(--t-line));border-radius:var(--r-pill);background:var(--t-warn-quiet);color:var(--t-warn-ink);font-size:var(--fs-micro);font-weight:600;line-height:1.3}
+.lh-signal-pin-badge svg{width:12px;height:12px;flex:none}
+.lh-signal-archive-badge{display:inline-flex;align-items:center;gap:var(--sp-1);padding:2px var(--sp-2);border:1px solid color-mix(in srgb,var(--t-accent) 26%,var(--t-line));border-radius:var(--r-pill);background:var(--t-accent-quiet);color:var(--t-accent-ink);font-size:var(--fs-micro);font-weight:600;line-height:1.3}
+.lh-signal-archive-badge svg{width:12px;height:12px;flex:none}
+.lh-signal-archive-note{display:flex;align-items:flex-start;gap:var(--sp-2);margin:0;padding:var(--sp-2) var(--sp-3);border:1px solid color-mix(in srgb,var(--t-accent) 22%,var(--t-line));border-radius:var(--r-xs);background:var(--t-surface-soft);color:var(--t-text-soft);font-size:var(--fs-tiny);line-height:1.55}
+.lh-signal-archive-note svg{width:14px;height:14px;flex:none;margin-top:3px;color:var(--t-accent-ink)}
 .lh-signal-uses{font-variant-numeric:tabular-nums;white-space:nowrap}
 .lh-signal-card h3{margin:0;color:var(--t-text-strong);font-size:var(--fs-body);font-weight:650;line-height:1.4;overflow-wrap:anywhere}
 .lh-signal-observation{margin:0;color:var(--t-text-soft);font-size:var(--fs-tiny);line-height:1.55;white-space:pre-wrap;overflow-wrap:anywhere}
@@ -262,7 +272,11 @@
 .lh-signal-feedback{margin:0;color:var(--t-text-faint);font-size:var(--fs-micro);font-variant-numeric:tabular-nums}
 .lh-signal-card-foot{justify-content:space-between;align-items:flex-end;padding-top:var(--sp-1);border-top:1px solid var(--t-line);color:var(--t-text-faint);font-size:var(--fs-micro)}
 .lh-signal-card-foot>div:first-child{display:flex;flex-wrap:wrap;gap:var(--sp-2)}
-.lh-signal-actions{display:flex;align-items:center;gap:var(--sp-1)}
+.lh-signal-actions{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-1)}
+.lh-signal-actions .lh-command{display:inline-flex;align-items:center;justify-content:center;gap:var(--sp-1)}
+.lh-signal-actions .lh-command svg{width:14px;height:14px;flex:none}
+.lh-command.is-pin:hover:not(:disabled){border-color:color-mix(in srgb,var(--t-warn) 44%,var(--t-line));background:var(--t-warn-quiet);color:var(--t-warn-ink)}
+.lh-command.is-pin.is-pinned{border-color:color-mix(in srgb,var(--t-warn) 44%,var(--t-line));background:var(--t-warn-quiet);color:var(--t-warn-ink);font-weight:600}
 .lh-signal-evidence{padding-top:var(--sp-1)}
 .lh-signal-evidence summary{color:var(--t-accent-ink);font-size:var(--fs-tiny);font-weight:650;cursor:pointer}
 .lh-signal-evidence ol{display:flex;flex-direction:column;gap:var(--sp-1);max-height:240px;overflow:auto;margin:var(--sp-2) 0 0;padding-inline-start:1.25rem}
