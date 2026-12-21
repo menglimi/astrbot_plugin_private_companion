@@ -772,6 +772,15 @@ window.CompanionLayaControlCenter = (() => {
       title: "回复后顺手借用近期群表情（偷图）",
       normalize: raw => raw === true,
     }),
+    "runtime.post_reply_sticker_aesthetic_gate_enabled": Object.freeze({
+      id: "runtime.post_reply_sticker_aesthetic_gate_enabled",
+      source: "laya_runtime",
+      field: "post_reply_sticker_aesthetic_gate_enabled",
+      scopeType: "global",
+      kind: "bool",
+      title: "群聊借用表情画风美学把关",
+      normalize: raw => raw !== false,
+    }),
   });
 
   const DECISION_FIELD_SPECS = Object.freeze([
@@ -972,6 +981,23 @@ window.CompanionLayaControlCenter = (() => {
       title: "顺手配表情触发概率",
       description: "语义契合度达标后按此概率补发表情包，避免每条文字回复都跟表情刷屏（0.00–1.00，默认 0.38）。",
       jump: { next: "manage", tab: "expression", subtab: "voice", label: "语音与触发" },
+    },
+    {
+      id: "runtime.post_reply_sticker_aesthetic_min_alignment",
+      section: "post_reply_sticker",
+      source: "laya_runtime",
+      field: "post_reply_sticker_aesthetic_min_alignment",
+      scopeType: "global",
+      kind: "float",
+      min: 0.0,
+      max: 1.0,
+      step: 0.02,
+      decimals: 2,
+      defaultValue: 0.32,
+      unit: "",
+      title: "借用表情画风美学契合下限",
+      description: "群聊顺手借用表情开启美学门禁时，借用表情与角色自有表情质心及当前语境的最低契合度（0.00–1.00，默认 0.32）。",
+      jump: { next: "manage", tab: "decision", subtab: "laya", label: "Laya 控制中心" },
     },
     {
       id: "proactive_persona_judge_threshold",
@@ -3409,7 +3435,8 @@ window.CompanionLayaControlCenter = (() => {
     if (spec.id === "runtime.post_reply_sticker_enabled") {
       const place = resolveCompanionSubValue("runtime.post_reply_sticker_placement_mode");
       const borrow = resolveCompanionSubValue("runtime.post_reply_sticker_context_borrow_enabled");
-      if (!place.available && !borrow.available) return "";
+      const aesthetic = resolveCompanionSubValue("runtime.post_reply_sticker_aesthetic_gate_enabled");
+      if (!place.available && !borrow.available && !aesthetic.available) return "";
       const disabled = state.busy ? "disabled" : "";
       const parts = [];
       if (place.available) {
@@ -3420,6 +3447,10 @@ window.CompanionLayaControlCenter = (() => {
       if (borrow.available) {
         const nextBorrow = !borrow.value;
         parts.push(`<button type="button" class="laya-hub-subtoggle" data-laya-sub-toggle="runtime.post_reply_sticker_context_borrow_enabled" data-laya-sub-next="${esc(String(nextBorrow))}" data-search-key="runtime.post_reply_sticker_context_borrow_enabled" title="开启后可顺手借用近期群聊高相关表情包，贴合当下群梗" ${disabled}><span class="laya-hub-subtoggle-text">群聊顺手偷图：<b>${borrow.value ? "开启" : "关闭"}</b>${borrow.dirty ? " *" : ""}</span></button>`);
+      }
+      if (aesthetic.available) {
+        const nextAesthetic = !aesthetic.value;
+        parts.push(`<button type="button" class="laya-hub-subtoggle" data-laya-sub-toggle="runtime.post_reply_sticker_aesthetic_gate_enabled" data-laya-sub-next="${esc(String(nextAesthetic))}" data-search-key="runtime.post_reply_sticker_aesthetic_gate_enabled" title="开启后按角色自有表情库向量质心自动过滤画风违和的借用梗图" ${disabled}><span class="laya-hub-subtoggle-text">借用画风把关：<b>${aesthetic.value ? "开启" : "关闭"}</b>${aesthetic.dirty ? " *" : ""}</span></button>`);
       }
       return `<div class="laya-hub-substrip" data-laya-sticker-substrip="true">${parts.join("")}</div>`;
     }
@@ -3857,6 +3888,7 @@ window.CompanionLayaControlCenter = (() => {
     const debTimeout = resolvedAdv["private_debounce_semantic.inference_timeout_ms"];
     const stickerMinScore = resolvedAdv["runtime.post_reply_sticker_min_score"];
     const stickerProb = resolvedAdv["runtime.post_reply_sticker_probability"];
+    const stickerAestheticMin = resolvedAdv["runtime.post_reply_sticker_aesthetic_min_alignment"];
     const proactiveJudge = resolvedAdv["proactive_persona_judge_threshold"];
     const imgMinConf = resolvedAdv["group_nsfw_image_review_min_confidence"];
     const imgTimeout = resolvedAdv["group_nsfw_image_review_timeout_seconds"];
@@ -3936,6 +3968,7 @@ window.CompanionLayaControlCenter = (() => {
           <div class="laya-hub-adv-list">
             ${stickerMinScore ? renderAdvancedNumericRow(stickerMinScore) : ""}
             ${stickerProb ? renderAdvancedNumericRow(stickerProb) : ""}
+            ${stickerAestheticMin ? renderAdvancedNumericRow(stickerAestheticMin) : ""}
           </div>
         </section>
         <section class="laya-hub-adv-block" aria-label="私聊接话判断参数">

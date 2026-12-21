@@ -373,7 +373,7 @@ class ConfigSearchSSOTContractTests(unittest.TestCase):
         runtime_expectations = (
             ("runtime.group_talk_value", "decision", None, None),
             ("runtime.group_auto_quote_policy", "expression", None, None),
-            ("runtime.post_reply_sticker_enabled", "expression", None, "expression-reaction"),
+            ("runtime.post_reply_sticker_enabled", "decision", "laya", None),
             ("runtime.tool_result_compaction_preset", "maintenance", "cache", None),
             ("runtime.group_tool_discovery_enabled", "decision", None, None),
         )
@@ -420,7 +420,10 @@ class ConfigSearchSSOTContractTests(unittest.TestCase):
         self.assertEqual(voice_ambient_meta.route.expression_module, "expression-voice")
         sticker_score_meta = resolve_plugin_config_meta("runtime.post_reply_sticker_min_score")
         self.assertIsNotNone(sticker_score_meta)
-        self.assertEqual(sticker_score_meta.route.expression_module, "expression-reaction")
+        self.assertEqual(sticker_score_meta.ui_surface, "cottage_control")
+        self.assertEqual(sticker_score_meta.route.tab, "decision")
+        self.assertEqual(sticker_score_meta.route.decision_view, "laya")
+        self.assertIn("data-search-key=\"runtime.post_reply_sticker_min_score\"", sticker_score_meta.route.selector)
         kv_meta = resolve_plugin_config_meta("runtime.kv_history_compaction_enabled")
         self.assertIsNotNone(kv_meta)
         self.assertEqual(kv_meta.route.subtab, "cache")

@@ -1351,11 +1351,15 @@
         };
       }
       if (field.startsWith("post_reply_sticker_")) {
+        const isAdv = field === "post_reply_sticker_min_score"
+          || field === "post_reply_sticker_probability"
+          || field === "post_reply_sticker_aesthetic_min_alignment";
         return {
-          next: "manage", tab: "expression", expressionModule: "expression-reaction",
-          root: "#reactionConfigWorkspace",
-          selector: "#reactionConfigWorkspace",
-          hostConfigHint: "「群聊回复后零额外轮次表情补片」为插件全局配置，可在 AstrBot 后台「插件配置 → 运行」中修改；此处可调整表情包向量与触发参数。",
+          next: "manage", tab: "decision", subtab: "laya", decisionView: "laya", root: "#layaControlCenter",
+          targetField: `runtime.${field}`,
+          selector: isAdv
+            ? `[data-search-key="runtime.${field}"], [data-laya-adv-field="runtime.${field}"], [data-laya-collapsible="advanced_thresholds"], #layaControlCenter`
+            : `[data-search-key="runtime.${field}"], [data-laya-hub-row="runtime.${field}"], #layaControlCenter`,
         };
       }
       if (field.startsWith("tool_result_compaction_") || field.startsWith("kv_history_compaction_")) {
