@@ -1923,6 +1923,102 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
 
         optional("group_speaker", group_speaker)
 
+        def group_active_people():
+            import re
+            from .group_roster import external_handles_group_people, render_active_group_people_cards
+
+            bot_ids = {
+                str(getattr(context.scope, "account_id", "") or "").strip(),
+                str(getattr(context.scope, "bot_id", "") or "").strip(),
+            }
+            bot_ids.discard("")
+            speaker_uid = str(context.actor.principal.native_account_id or "").strip()
+            target_uids: list[str] = []
+            roles_by_uid: dict[str, str] = {}
+            if speaker_uid and speaker_uid not in bot_ids:
+                target_uids.append(speaker_uid)
+                roles_by_uid[speaker_uid] = "当前发言"
+            for q in getattr(native_input, "quotes", ()) or ():
+                qsid = str(getattr(q, "sender_id", "") or "").strip()
+                if qsid and qsid not in bot_ids and qsid not in target_uids:
+                    target_uids.append(qsid)
+                    roles_by_uid[qsid] = "被引用"
+            if isinstance(group_trigger, Mapping):
+                for qsid in group_trigger.get("quoted_sender_ids") or ():
+                    qsid_str = str(qsid or "").strip()
+                    if qsid_str and qsid_str not in bot_ids and qsid_str not in target_uids:
+                        target_uids.append(qsid_str)
+                        roles_by_uid[qsid_str] = "被引用"
+                for mid in group_trigger.get("mentioned_other_ids") or ():
+                    mid_str = str(mid or "").strip()
+                    if mid_str and mid_str not in bot_ids and mid_str not in target_uids:
+                        target_uids.append(mid_str)
+                        roles_by_uid[mid_str] = "被@"
+            raw_text = str(getattr(native_input, "group_message_text", None) or getattr(native_input, "text", "") or "")
+            for mid_str in re.findall(r"\[提及账号\s+(\d{4,20})\]", raw_text):
+                if mid_str not in bot_ids and mid_str not in target_uids:
+                    target_uids.append(mid_str)
+                    roles_by_uid[mid_str] = "被@"
+            # When external memory provider handles group people, skip duplicating the
+            # primary speaker card if MC already owns it, while still surfacing up to 2
+            # referenced/mentioned thread participants.
+            skip_uids = set(bot_ids)
+            if external_handles_group_people(application) and speaker_uid:
+                skip_uids.add(speaker_uid)
+            if not any(uid not in skip_uids for uid in target_uids):
+                return ""
+            roster_members: dict[str, object] = {}
+            roster = getattr(application, "group_roster", None)
+            if roster is not None and callable(getattr(roster, "peek_cached", None)):
+                try:
+                    snap = roster.peek_cached(
+                        str(context.scope.platform),
+                        str(context.scope.account_id or context.scope.bot_id),
+                        str(context.scope.native_scope_id),
+                        allow_stale=True,
+                    )
+                    for member in getattr(snap, "members", ()) or ():
+                        uid = str(getattr(member, "user_id", "") or "").strip()
+                        if uid:
+                            roster_members[uid] = member
+                except Exception:
+                    pass
+            clues_by_uid: dict[str, Mapping] = {}
+            if runtime is not None:
+                try:
+                    from companion_v2.memory.person.service import read_group_person_clues
+                    raw_clues = read_group_person_clues(
+                        runtime,
+                        str(context.scope.native_scope_id),
+                        platform=context.scope.platform,
+                        account_id=context.scope.account_id,
+                        bot_id=context.scope.bot_id,
+                        role_id=pin_role_subject,
+                        include_msg_count=True,
+                    )
+                    if isinstance(raw_clues, Mapping):
+                        clues_by_uid = dict(raw_clues)
+                    elif raw_clues:
+                        for clue in raw_clues:
+                            if isinstance(clue, Mapping):
+                                uid = str(clue.get("user_id") or clue.get("native_account_id") or "").strip()
+                                if uid:
+                                    clues_by_uid[uid] = clue
+                except Exception:
+                    pass
+            rendered = render_active_group_people_cards(
+                target_uids,
+                clues=clues_by_uid,
+                roster_members=roster_members,
+                display_names=_group_display_names(),
+                roles_by_uid=roles_by_uid,
+                skip_uids=skip_uids,
+                max_people=3,
+            )
+            return ("\n\n" + rendered) if rendered else ""
+
+        optional("group_active_people", group_active_people)
+
         pinned_group_network_edges: frozenset[tuple[str, str]] = frozenset()
         group_net_owner = getattr(messages, "group_network", None)
         if (

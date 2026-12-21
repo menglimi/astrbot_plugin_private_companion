@@ -1528,24 +1528,42 @@ class GroupRhythmRuntime:
     ):
         """Register a preemptible short watch timer when Laya returns ``action == 'wait'``."""
         from companion_v2.conversation.group_view_rhythm import (
-            DEFAULT_WAIT_WATCH_SECONDS, MAX_CONSECUTIVE_WAITS, ViewDecision,
+            DEFAULT_WAIT_WATCH_SECONDS,
+            MAX_CONSECUTIVE_WAITS,
+            ViewDecision,
+            resolve_talk_value,
         )
 
         key = self._rhythm_key(context)
         self._cancel_silent(key)
         resolved_wait = DEFAULT_WAIT_WATCH_SECONDS if wait_seconds is None else float(wait_seconds)
         resolved_max = MAX_CONSECUTIVE_WAITS if max_consecutive_waits is None else int(max_consecutive_waits)
+        resolved_talk = resolve_talk_value(talk_value, default=0.0)
         # The timer never owns the native event, provider request or chat text.
         event_id = str((prepared or {}).get("event_id") or "")
         callback = on_due or self._on_wake
 
         async def _on_wait_due(gkey: str, watch) -> None:
-            if not self.admission.rhythm.expire_wait(
-                    gkey, wake_at=watch.wake_at, now_ts=self._now().timestamp()):
+            now_epoch = self._now().timestamp()
+            snap = self.admission.rhythm.state_snapshot(gkey)
+            if snap.get("wait_until") != watch.wake_at or watch.wake_at is None or now_epoch < watch.wake_at:
                 return
+            if resolved_talk <= 0.0:
+                if not self.admission.rhythm.expire_wait(gkey, wake_at=watch.wake_at, now_ts=now_epoch):
+                    return
+                decision = ViewDecision(False, "wait_expired", 0.0)
+            else:
+                decision = self.admission.rhythm.check_wait_due(
+                    gkey,
+                    now_ts=now_epoch,
+                    talk_value=resolved_talk,
+                    seed_id=event_id,
+                )
+                if decision.reason in ("no_active_wait", "wait_pending"):
+                    return
             if callback is not None:
                 try:
-                    await callback(context, ViewDecision(False, "wait_expired", 0.0),
+                    await callback(context, decision,
                                    reason="wait_recheck", prepared={"event_id": event_id}, watch=watch)
                 except Exception as error:
                     logger.debug("[CompanionV2] 群聊等待到期复核跳过 error_type=%s", type(error).__name__)

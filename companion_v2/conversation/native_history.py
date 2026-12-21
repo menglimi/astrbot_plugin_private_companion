@@ -2,8 +2,8 @@
 
 import json
 
-from companion_v2.execution.models import TaskContext, TaskError, require, stamp
-from companion_v2.foundation.refs import normalize_utc
+from companion_v2.execution.models import TaskContext, TaskError, encode, require, stamp
+from companion_v2.foundation.refs import ScopeKind, normalize_utc
 from companion_v2.sources import dependencies as source_dependencies
 from companion_v2.sources.models import GovernanceState
 from companion_v2.sources.repositories import SourceRepository, _source_from_row
@@ -63,6 +63,80 @@ def rows(runtime, context, *, start=None, end=None, kind=None, turn_id=None, lim
         query += " LIMIT ?"
         values.append(limit)
     return resolve_rows_context(runtime, runtime.read_all(query, tuple(values)))
+
+
+def group_rows(runtime, context, *, start=None, end=None, kind=None, turn_id=None, limit=32):
+    """Read authorized group-scope observations across all speakers in the same group binding."""
+    if not observations_available(runtime):
+        return ()
+    if getattr(getattr(context, "scope", None), "kind", None) is not ScopeKind.GROUP:
+        return ()
+    has_sends = table_exists(runtime, "conversation_native_sends")
+    where = ["n.role_binding_key = ?", "n.delivery_state IN ('input_observed', 'send_returned')"]
+    values = [encode(context.role_binding)]
+    if start is not None:
+        where.append("n.effective_at >= ?")
+        values.append(start)
+    if end is not None:
+        where.append("n.effective_at <= ?")
+        values.append(end)
+    if kind is not None:
+        where.append("n.kind = ?")
+        values.append(kind)
+    order = "n.effective_at DESC, n.rowid DESC"
+    if turn_id is not None:
+        where.append("n.turn_id = ?")
+        values.append(turn_id)
+        if has_sends:
+            order = "n.effective_at DESC, COALESCE(s.rowid, n.rowid) DESC"
+    query = ("SELECT n.*, s.sent_at FROM conversation_native_observations n LEFT JOIN conversation_native_sends s USING(observation_id) "
+             if has_sends else "SELECT n.*, NULL AS sent_at FROM conversation_native_observations n ")
+    query += "WHERE " + " AND ".join(where) + " ORDER BY " + order
+    if limit is not None:
+        query += " LIMIT ?"
+        values.append(limit)
+    return resolve_rows_context(runtime, runtime.read_all(query, tuple(values)))
+
+
+def group_body(messages, row, context, at, *, historical=False):
+    """Validate and decode one native observation row within the same group role binding."""
+    if not observations_available(messages.runtime):
+        raise TaskError("native_history_unavailable", "native history is unavailable")
+    if getattr(getattr(context, "scope", None), "kind", None) is not ScopeKind.GROUP:
+        raise TaskError("native_history_context", "group history requires a group context")
+    if (row is None or row["delivery_state"] not in ("input_observed", "send_returned")
+            or row["observed_at"] > stamp(at)):
+        raise TaskError("native_history_changed", "the native history changed or was not sent")
+    raw_ctx = resolve_context_json(messages.runtime, row["context_json"])
+    original = TaskContext.restore(json.loads(raw_ctx))
+    if (original.scope != context.scope
+            or original.role_binding != context.role_binding
+            or row["context_key"] != original.key):
+        raise TaskError("native_history_context", "native history belongs to another group binding")
+    source = source_from_document(json.loads(row["source_json"]))
+    validate_observation(messages.runtime, row, original, source, original=original)
+    if not historical and not source_current(messages.runtime, source):
+        raise TaskError("conversation_context_reset", "native history precedes this window's reset")
+    record = messages._read_source(source, original, "text", at)
+    if record.content_hash != row["content_hash"]:
+        raise TaskError("native_history_changed", "the original native source changed")
+    if row["kind"] == "input":
+        sent_at, has_sent_row = None, False
+    elif "sent_at" in row.keys() and row["sent_at"] is not None:
+        sent_at, has_sent_row = row["sent_at"], True
+    elif table_exists(messages.runtime, "conversation_native_sends"):
+        sent = messages.runtime.read_one(
+            "SELECT sent_at FROM conversation_native_sends WHERE observation_id=?",
+            (row["observation_id"],),
+        )
+        has_sent_row = sent is not None
+        sent_at = sent["sent_at"] if sent else None
+    else:
+        sent_at, has_sent_row = None, False
+    formatted = _format_body(row, source, record, at, sent_at=sent_at, has_sent_row=has_sent_row)
+    if row["kind"] == "input":
+        formatted["speaker_id"] = original.actor.principal.native_account_id
+    return formatted
 
 
 def _format_body(row, source, record, at, *, sent_at, has_sent_row):

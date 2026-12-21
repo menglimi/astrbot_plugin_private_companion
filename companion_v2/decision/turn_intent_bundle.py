@@ -694,23 +694,30 @@ def render_turn_intent_state(
             for item in facts["recent_private_messages"][-4:]
             if isinstance(item, Mapping) and str(item.get("text") or "").strip()
         ]
+    if isinstance(facts.get("speaker_display_name"), str) and facts["speaker_display_name"].strip():
+        model_facts["speaker_display_name"] = facts["speaker_display_name"].strip()[:48]
     if isinstance(facts.get("recent_group_messages"), (list, tuple)):
-        model_facts["recent_group_messages"] = [
-            {
+        recent_group_items = []
+        for item in facts["recent_group_messages"][-18:]:
+            if not isinstance(item, Mapping) or not str(item.get("text") or "").strip():
+                continue
+            cleaned_item = {
                 "speaker_id": item.get("speaker_id"),
-                "text": str(item.get("text") or "")[:320],
+                "text": str(item.get("text") or "")[:260],
                 "received_at": str(item.get("received_at") or "")[:64],
             }
-            for item in facts["recent_group_messages"][-4:]
-            if isinstance(item, Mapping) and str(item.get("text") or "").strip()
-        ]
+            dn = str(item.get("display_name") or "").strip()[:48]
+            if dn:
+                cleaned_item["display_name"] = dn
+            recent_group_items.append(cleaned_item)
+        model_facts["recent_group_messages"] = recent_group_items
     if isinstance(facts.get("recent_group_bot_messages"), (list, tuple)):
         model_facts["recent_group_bot_messages"] = [
             {
-                "text": str(item.get("text") or "")[:320],
+                "text": str(item.get("text") or "")[:260],
                 "returned_at": str(item.get("returned_at") or "")[:64],
             }
-            for item in facts["recent_group_bot_messages"][-3:]
+            for item in facts["recent_group_bot_messages"][-8:]
             if isinstance(item, Mapping) and str(item.get("text") or "").strip()
         ]
     if isinstance(facts.get("role_state_summary"), Mapping) and facts["role_state_summary"]:

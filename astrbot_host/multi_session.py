@@ -3175,20 +3175,55 @@ class MultiHostSession:
 
     async def _on_group_rhythm_wake(self, context, decision, *, reason="silent_view", event=None,
                                     prepared=None, watch=None):
-        """A quiet timer may end a wait, never originate or replay a user request."""
-        if reason != "wait_recheck" or watch is None:
-            return False
+        """Handle quiet-gap ``silent_view`` and ``wait_recheck`` wakeups without replaying user requests."""
         admission = self.application.tools.group_participation.admission
         if admission.has_concurrent_or_newer_core_turn(context, "__rhythm_wake__"):
+            return False
+
+        if reason == "silent_view":
+            if decision is None or getattr(decision, "admit", False) is not True:
+                return False
+
+            def record_silent_pulse():
+                self.application.require_running()
+                at = self.now()
+                require(self.application.tasks.check_context_access(context, action="conversation.reply", observed_at=at))
+                return admission.note_rhythm_wake(context, reason="silent_view", at=at)
+
+            recorded = await asyncio.to_thread(record_silent_pulse)
+            if recorded:
+                logger.info(
+                    "[CompanionV2] 群聊静默窥屏就绪 scope=%s reason=%s",
+                    getattr(getattr(context, "scope", None), "native_scope_id", "-"),
+                    getattr(decision, "reason", "silent_view"),
+                )
+                hook = getattr(self, "_on_group_rhythm_admitted", None)
+                if callable(hook):
+                    result = hook(context, decision, reason="silent_view")
+                    if asyncio.iscoroutine(result):
+                        await result
+            return bool(recorded)
+
+        if reason != "wait_recheck" or watch is None:
             return False
 
         def close_original():
             self.application.require_running()
             at = self.now()
             require(self.application.tasks.check_context_access(context, action="conversation.reply", observed_at=at))
-            return admission.close_wait(context, (prepared or {}).get("event_id"), wake_at=watch.wake_at, at=at)
+            closed = admission.close_wait(context, (prepared or {}).get("event_id"), wake_at=watch.wake_at, at=at)
+            if closed and decision is not None and getattr(decision, "admit", False) is True:
+                admission.note_rhythm_wake(context, reason="wait_recheck", at=at)
+            return closed
 
-        return await asyncio.to_thread(close_original)
+        closed = await asyncio.to_thread(close_original)
+        if closed and decision is not None and getattr(decision, "admit", False) is True:
+            hook = getattr(self, "_on_group_rhythm_admitted", None)
+            if callable(hook):
+                result = hook(context, decision, reason="wait_recheck")
+                if asyncio.iscoroutine(result):
+                    await result
+        return bool(closed)
 
     def _resolve_pre_first_token_steering_enabled(self, snapshot=None) -> bool:
         from .core_reply_steering import resolve_pre_first_token_steering_enabled

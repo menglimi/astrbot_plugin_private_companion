@@ -764,20 +764,25 @@ def render_model_state(state: str) -> str:
             model["recent_bot_send_returns"] = [{"seconds_ago": item["seconds_ago"]}
                 for item in sends[-3:] if item.get("seconds_ago") is not None]
         history = []
+        current_sid = facts.get("speaker_id")
         for item in facts.get("recent_group_messages") or []:
             if not isinstance(item, dict):
                 continue
-            history.append((str(item.get("received_at", "")),
-                "当前发言者" if item.get("speaker_id") == facts.get("speaker_id") else "其他群成员",
-                str(item.get("text", ""))))
+            dn = str(item.get("display_name") or "").strip()
+            is_current = item.get("speaker_id") == current_sid
+            if dn:
+                label = f"{dn}(当前发言者)" if is_current else dn
+            else:
+                label = "当前发言者" if is_current else "其他群成员"
+            history.append((str(item.get("received_at", "")), label, str(item.get("text", ""))))
         for item in facts.get("recent_group_bot_messages") or []:
             if isinstance(item, dict):
                 history.append((str(item.get("returned_at", "")), "机器人", str(item.get("text", ""))))
         if history:
             history.sort(key=lambda item: item[0])
             model["past_group_context"] = [
-                {"speaker": speaker, "message": text[:320]}
-                for _, speaker, text in history[-4:] if text.strip()]
+                {"speaker": speaker, "message": text[:280]}
+                for _, speaker, text in history[-18:] if text.strip()]
     elif facts.get("recent_private_messages"):
         model["past_private_context"] = [
             {"speaker": "用户" if item.get("role") == "user" else "机器人",
