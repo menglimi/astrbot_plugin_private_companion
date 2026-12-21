@@ -926,6 +926,29 @@ def laya_control_center_catalog() -> list[dict[str, Any]]:
             ],
         },
         {
+            "key": "max_questions_per_request",
+            "group": "decision.laya",
+            "section": "laya",
+            "label": "Laya 单次判断问题数上限",
+            "hint": "0 = 自动适配；超限时自动并行拆批不丢问题。高容量判断模型（如 Google decision-2）可设 32–256。",
+            "aliases": [
+                "单次判断问题数上限", "单次问题上限", "最大问题数", "并行拆批", "问题数上限",
+                "decision-2", "Jev 422", "max_questions_per_request", "laya.max_questions_per_request",
+                "laya", "jev", "决策模型",
+            ],
+        },
+        {
+            "key": "max_batch_tokens",
+            "group": "decision.laya",
+            "section": "laya",
+            "label": "Laya 单次判断批量总 Token 预算",
+            "hint": "0 = 自动（问题上限 ≤ 16 时按 24000 预留安全余量防 Jev 422，> 16 时不人为限制）；可自定义 0–1000000。",
+            "aliases": [
+                "单次判断批量总 Token 预算", "批量总Token预算", "批量Token预算", "判断Token预算",
+                "Jev 422", "max_batch_tokens", "laya.max_batch_tokens", "laya", "jev", "决策模型",
+            ],
+        },
+        {
             "key": "decision_fields.turn_state",
             "group": "decision.laya",
             "section": "laya",

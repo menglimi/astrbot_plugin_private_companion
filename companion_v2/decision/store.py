@@ -77,6 +77,11 @@ DEFAULTS = {
     # timeouts never trip or queue-block foreground real-time chat.
     "lane_isolation_enabled": True,
     "foreground_max_concurrency": 8,
+    # Adaptive parallel question chunking limits (0 = auto; allows raising caps
+    # up to 256 heads / 1,000,000 batch tokens for high-capacity decision models
+    # such as Google decision-2 or self-hosted Jev servers).
+    "max_questions_per_request": 0,
+    "max_batch_tokens": 0,
     "decision_fields": DEFAULT_DECISION_FIELDS,
 }
 ALLOWED_CHANGES = frozenset(DEFAULTS)
@@ -372,6 +377,12 @@ class LayaSettingsStore:
         fg_conc = values.get("foreground_max_concurrency", 8)
         if type(fg_conc) is not int or isinstance(fg_conc, bool) or not 1 <= fg_conc <= 32:
             raise LayaSettingsError("laya_config_invalid", "foreground_max_concurrency 超出范围")
+        max_q = values.get("max_questions_per_request", 0)
+        if type(max_q) is not int or isinstance(max_q, bool) or not 0 <= max_q <= 256:
+            raise LayaSettingsError("laya_config_invalid", "max_questions_per_request 超出范围")
+        max_bt = values.get("max_batch_tokens", 0)
+        if type(max_bt) is not int or isinstance(max_bt, bool) or not 0 <= max_bt <= 1_000_000:
+            raise LayaSettingsError("laya_config_invalid", "max_batch_tokens 超出范围")
         fields = values["decision_fields"]
         if type(fields) is not dict or set(fields) != set(DEFAULT_DECISION_FIELDS) or any(
                 type(value) is not bool for value in fields.values()):
@@ -405,6 +416,8 @@ class LayaSettingsStore:
             "turn_intent_bundle_enabled": values["turn_intent_bundle_enabled"],
             "lane_isolation_enabled": values["lane_isolation_enabled"],
             "foreground_max_concurrency": values["foreground_max_concurrency"],
+            "max_questions_per_request": values["max_questions_per_request"],
+            "max_batch_tokens": values["max_batch_tokens"],
             "decision_fields": dict(values["decision_fields"]),
             "package_installed": installed,
             "package_version": version,

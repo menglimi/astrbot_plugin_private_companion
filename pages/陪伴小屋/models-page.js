@@ -4451,12 +4451,14 @@ window.CompanionModelsPage = (() => {
     turn_intent_bundle_enabled: data.turn_intent_bundle_enabled === true,
     lane_isolation_enabled: data.lane_isolation_enabled !== false,
     foreground_max_concurrency: Math.max(1, Math.min(32, Number.isFinite(Number(data.foreground_max_concurrency)) ? Math.round(Number(data.foreground_max_concurrency)) : 8)),
+    max_questions_per_request: Math.max(0, Math.min(256, Number.isFinite(Number(data.max_questions_per_request)) ? Math.round(Number(data.max_questions_per_request)) : 0)),
+    max_batch_tokens: Math.max(0, Math.min(1000000, Number.isFinite(Number(data.max_batch_tokens)) ? Math.round(Number(data.max_batch_tokens)) : 0)),
     decision_fields: Object.fromEntries(LAYA_DECISION_FIELDS.map(([key]) => [key, data.decision_fields?.[key] !== false]))});
   const layaProxyValue = l => String(l.draft?.proxy ?? "").trim();
   const layaChanges = l => { const changes = {};
     if (!l.data || !l.draft) return changes;
     const saved = layaDraftFrom(l.data);
-    ["enabled", "mode", "astrbot_provider_id", "request_format", "remote_model", "endpoint", "timeout_seconds", "local_model_path", "followup_confidence_threshold", "turn_intent_bundle_enabled", "lane_isolation_enabled", "foreground_max_concurrency"].forEach(key => {
+    ["enabled", "mode", "astrbot_provider_id", "request_format", "remote_model", "endpoint", "timeout_seconds", "local_model_path", "followup_confidence_threshold", "turn_intent_bundle_enabled", "lane_isolation_enabled", "foreground_max_concurrency", "max_questions_per_request", "max_batch_tokens"].forEach(key => {
       if (l.draft[key] !== saved[key]) changes[key] = l.draft[key]; });
     if (LAYA_DECISION_FIELDS.some(([key]) => l.draft.decision_fields[key] !== saved.decision_fields[key]))
       changes.decision_fields = l.draft.decision_fields;
@@ -5056,7 +5058,7 @@ window.CompanionModelsPage = (() => {
           <header class="model-laya-section-head">
             <div><h4>运行与阈值调优</h4><span>设置请求超时、可选代理与连续接话门槛</span></div>
           </header>
-          <div class="model-laya-fields">${layaField(l, "timeout_seconds", "调用超时（秒）", "用于本地推理或远程连接，不参与语义判断", "number", "", "", {min: 1, max: 300, step: 0.5, inputmode: "decimal"})}${needsManualConn ? layaField(l, "proxy", "代理地址", proxyHint, "text", proxyBadge) : ""}${layaPercentField(l, "followup_confidence_threshold", "连续接话置信阈值", "0 关闭；仅约束非点名续接。Laya 行动概率低于此值时改为旁听，建议从 40–55% 起按日志校准")}${layaField(l, "turn_intent_bundle_enabled", "单次意图汇总路由", "启用 Laya 时在单次推理内并行输出语气、媒体、记忆与贴纸偏好，减少固定关键词误判", "bool")}${layaField(l, "lane_isolation_enabled", "前后台车道硬隔离", "默认开启（推荐）。将前台实时聊天与后台批量任务隔离开来，后台重活绝不阻塞前台秒回", "bool")}${layaField(l, "foreground_max_concurrency", "前台并行决策槽位上限", "前台实时聊天车道允许同时发起的决策并发数（1–32，默认 8）", "number", "", "", {min: 1, max: 32, step: 1, inputmode: "numeric"})}</div>
+          <div class="model-laya-fields">${layaField(l, "timeout_seconds", "调用超时（秒）", "用于本地推理或远程连接，不参与语义判断", "number", "", "", {min: 1, max: 300, step: 0.5, inputmode: "decimal"})}${needsManualConn ? layaField(l, "proxy", "代理地址", proxyHint, "text", proxyBadge) : ""}${layaPercentField(l, "followup_confidence_threshold", "连续接话置信阈值", "0 关闭；仅约束非点名续接。Laya 行动概率低于此值时改为旁听，建议从 40–55% 起按日志校准")}${layaField(l, "turn_intent_bundle_enabled", "单次意图汇总路由", "启用 Laya 时在单次推理内并行输出语气、媒体、记忆与贴纸偏好，减少固定关键词误判", "bool")}${layaField(l, "lane_isolation_enabled", "前后台车道硬隔离", "默认开启（推荐）。将前台实时聊天与后台批量任务隔离开来，后台重活绝不阻塞前台秒回", "bool")}${layaField(l, "foreground_max_concurrency", "前台并行决策槽位上限", "前台实时聊天车道允许同时发起的决策并发数（1–32，默认 8）", "number", "", "", {min: 1, max: 32, step: 1, inputmode: "numeric"})}${layaField(l, "max_questions_per_request", "单次判断问题数上限", "0 = 自动适配（默认 16 并随上下文并行拆批）；若使用高容量判断模型（如 Google decision-2 或自建 Jev）可设为 32–256，超限时自动并行拆批不丢问题", "number", "", "", {min: 0, max: 256, step: 1, inputmode: "numeric"})}${layaField(l, "max_batch_tokens", "单次判断批量总 Token 预算", "0 = 自动（默认：问题上限 ≤ 16 或自动时按 24000 预留安全余量防 Jev 422；问题上限 > 16 时不人为截断）；可按端点实际容量自定义 0–1000000", "number", "", "", {min: 0, max: 1000000, step: 1, inputmode: "numeric"})}</div>
         </section>
         <section class="model-laya-section model-laya-decisions${enabledNow ? "" : " is-muted"}" aria-label="决策分类配置">
           <header class="model-laya-section-head">
@@ -5120,6 +5122,10 @@ window.CompanionModelsPage = (() => {
       ? Math.max(0, Math.min(100, Number.isFinite(Number(value)) ? Math.round(Number(value)) : 0))
       : key === "foreground_max_concurrency"
         ? Math.max(1, Math.min(32, Number.isFinite(Number(value)) ? Math.round(Number(value)) : 8))
+      : key === "max_questions_per_request"
+        ? Math.max(0, Math.min(256, Number.isFinite(Number(value)) ? Math.round(Number(value)) : 0))
+      : key === "max_batch_tokens"
+        ? Math.max(0, Math.min(1000000, Number.isFinite(Number(value)) ? Math.round(Number(value)) : 0))
         : value;
     if (key === "followup_confidence_threshold") {
       const clamped = l.draft[key];
@@ -8022,7 +8028,8 @@ window.CompanionModelsPage = (() => {
       const labels = {enabled:'启用决策', mode:'运行方式', endpoint:'服务地址', local_model_path:'本地模型路径',
         remote_model:'判断模型名', api_key:'API Key', proxy:'代理地址', timeout_seconds:'请求超时',
         followup_confidence_threshold:'连续接话置信阈值', turn_intent_bundle_enabled:'单次意图汇总路由',
-        lane_isolation_enabled:'前后台车道硬隔离', foreground_max_concurrency:'前台并行决策槽位上限'};
+        lane_isolation_enabled:'前后台车道硬隔离', foreground_max_concurrency:'前台并行决策槽位上限',
+        max_questions_per_request:'单次判断问题数上限', max_batch_tokens:'单次判断批量总 Token 预算'};
       for (const name of Object.keys(layaChanges(s.laya))) {
         if (name === 'decision_fields') changed.push(...LAYA_DECISION_FIELDS.filter(([key]) =>
           s.laya.draft.decision_fields[key] !== (s.laya.data.decision_fields?.[key] !== false)).map(([, label]) => `Laya · ${label}`));

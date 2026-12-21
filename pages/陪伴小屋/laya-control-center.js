@@ -889,6 +889,40 @@ window.CompanionLayaControlCenter = (() => {
       jump: { next: "manage", tab: "models", subtab: "laya", label: "连接与日志" },
     },
     {
+      id: "laya.max_questions_per_request",
+      section: "laya_runtime_limits",
+      source: "laya",
+      field: "max_questions_per_request",
+      scopeType: "global",
+      kind: "int",
+      min: 0,
+      max: 256,
+      step: 1,
+      decimals: 0,
+      defaultValue: 0,
+      unit: "题",
+      title: "单次判断问题数上限",
+      description: "0 = 自动适配；超限时自动并行拆批不丢问题。使用高容量判断模型（如 Google decision-2 或自建高并发 Jev）可提高到 32–256（0–256，默认 0）。",
+      jump: { next: "manage", tab: "models", subtab: "laya", label: "连接与日志" },
+    },
+    {
+      id: "laya.max_batch_tokens",
+      section: "laya_runtime_limits",
+      source: "laya",
+      field: "max_batch_tokens",
+      scopeType: "global",
+      kind: "int",
+      min: 0,
+      max: 1000000,
+      step: 1,
+      decimals: 0,
+      defaultValue: 0,
+      unit: "tokens",
+      title: "单次判断批量总 Token 预算",
+      description: "0 = 自动（问题上限 ≤ 16 或自动时按 24000 预留安全余量防 Jev 422；问题上限 > 16 时不人为限制）；可按模型端点自定义 0–1000000。",
+      jump: { next: "manage", tab: "models", subtab: "laya", label: "连接与日志" },
+    },
+    {
       id: "private_debounce_semantic.maximum_wait_ms",
       section: "semantic_debounce",
       source: "laya_runtime",
@@ -3852,6 +3886,8 @@ window.CompanionLayaControlCenter = (() => {
     const harassmentEntry = resolvedAdv["harassment.judge_threshold"];
     const followupEntry = resolvedAdv["followup_confidence_threshold"];
     const timeoutEntry = resolvedAdv["laya.timeout_seconds"];
+    const maxQuestionsEntry = resolvedAdv["laya.max_questions_per_request"];
+    const maxBatchTokensEntry = resolvedAdv["laya.max_batch_tokens"];
     const debMaxWait = resolvedAdv["private_debounce_semantic.maximum_wait_ms"];
     const debThreshold = resolvedAdv["private_debounce_semantic.threshold"];
     const debTimeout = resolvedAdv["private_debounce_semantic.inference_timeout_ms"];
@@ -3910,6 +3946,8 @@ window.CompanionLayaControlCenter = (() => {
           </header>
           <div class="laya-hub-adv-list">
             ${timeoutEntry ? renderAdvancedNumericRow(timeoutEntry) : ""}
+            ${maxQuestionsEntry ? renderAdvancedNumericRow(maxQuestionsEntry) : ""}
+            ${maxBatchTokensEntry ? renderAdvancedNumericRow(maxBatchTokensEntry) : ""}
             ${debMaxWait ? renderAdvancedNumericRow(debMaxWait) : ""}
             ${debThreshold ? renderAdvancedNumericRow(debThreshold) : ""}
             ${debTimeout ? renderAdvancedNumericRow(debTimeout) : ""}
