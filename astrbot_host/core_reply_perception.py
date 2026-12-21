@@ -3552,6 +3552,21 @@ async def inject_core_reply_perception_context(event, request, *, native_context
 
     if application is not None:
         try:
+            _maybe_apply_group_banter_fast_path(
+                event,
+                request,
+                state=state,
+                prepared=prepared,
+                details=wire_details,
+                native_context=native_context,
+                application=application,
+                parts=parts,
+                use_scene=use_scene,
+                reply_temp_hint=reply_temp_hint,
+            )
+        except Exception as error:
+            logger.debug("[CompanionV2] 群聊轻快纯聊通道评估降级 error_type=%s", type(error).__name__)
+        try:
             from companion_v2.conversation.live_injection_inspector import record_core_reply_live_injection
             record_core_reply_live_injection(
                 application, request, prepared, wire_details if text else None,
@@ -3559,6 +3574,140 @@ async def inject_core_reply_perception_context(event, request, *, native_context
             )
         except Exception:
             pass
+
+
+def _maybe_apply_group_banter_fast_path(
+    event,
+    request,
+    *,
+    state: dict,
+    prepared: Mapping[str, Any],
+    details: Mapping[str, Any] | None,
+    native_context=None,
+    application=None,
+    parts: list | None = None,
+    use_scene: bool = False,
+    reply_temp_hint: str = "",
+) -> bool:
+    """Apply the opt-in zero-tool Group Banter Fast-Path when Laya confirms casual banter."""
+    from companion_v2.conversation.group_banter_fast_path import (
+        GROUP_BANTER_FAST_SYSTEM,
+        GroupBanterFastPathConfig,
+        evaluate_group_banter_fast_path,
+        slice_pure_banter_history,
+        slim_group_banter_details,
+    )
+
+    raw_cfg = prepared.get("group_banter_fast_path_config")
+    if isinstance(raw_cfg, GroupBanterFastPathConfig):
+        cfg = raw_cfg
+    elif isinstance(raw_cfg, Mapping):
+        cfg = GroupBanterFastPathConfig.from_mapping(raw_cfg)
+    else:
+        app_cfg = getattr(application, "config", None) if application is not None else None
+        cfg = GroupBanterFastPathConfig.from_mapping(app_cfg if isinstance(app_cfg, Mapping) else None)
+
+    scope_kind = str(prepared.get("channel") or "").strip().lower()
+    if not scope_kind:
+        ctx_scope = getattr(getattr(prepared.get("context"), "scope", None), "kind", None)
+        scope_kind = "group" if ctx_scope is ScopeKind.GROUP else "private"
+
+    has_uncaptioned_media = bool(
+        getattr(request, "image_urls", None)
+        or getattr(request, "audio_urls", None)
+        or (isinstance(details, Mapping) and "image_reference_material" in details)
+    )
+    laya_dec = prepared.get("laya_decision")
+    applied = laya_dec.get("applied_decision") if isinstance(laya_dec, Mapping) else None
+    reply_form = str(applied.get("reply_form") or "").strip().lower() if isinstance(applied, Mapping) else ""
+    requires_non_text = reply_form in {"voice", "text_voice", "image"}
+
+    decision = evaluate_group_banter_fast_path(
+        cfg,
+        scope_kind=scope_kind,
+        turn_intent_bundle=prepared.get("laya_turn_bundle") or prepared.get("turn_intent_bundle"),
+        has_uncaptioned_media=has_uncaptioned_media,
+        is_command=bool(state.get("_functional_command_active")),
+        has_active_task=bool(state.get("_active_subagent_task")),
+        requires_non_text_reply=requires_non_text,
+    )
+    if not decision.use_fast_path:
+        state.pop("_group_banter_fast_path", None)
+        return False
+
+    # 1. Replace plugin static policy block with compact 4-line group banter contract
+    # while keeping 100% of the user's persona verbatim (separate KV prefix from tool turns).
+    prompt = getattr(request, "system_prompt", "") or ""
+    prev_policy = state.get("_perception_policy")
+    if isinstance(prev_policy, str) and prev_policy and prev_policy in prompt:
+        prompt = prompt.replace(prev_policy, "", 1).rstrip()
+    ext_prefix = state.pop("_extension_prefix", "")
+    if isinstance(ext_prefix, str) and ext_prefix and ext_prefix in prompt:
+        prompt = prompt.replace(ext_prefix, "", 1).rstrip()
+    fast_block = "\n\n" + GROUP_BANTER_FAST_SYSTEM
+    if fast_block not in prompt:
+        prompt = prompt.rstrip() + fast_block
+    request.system_prompt = prompt
+    state["_perception_policy"] = fast_block
+
+    # 2. Zero tools on pure banter lane (clean separate prefix, zero tool-schema overhead).
+    if hasattr(request, "func_tool"):
+        request.func_tool = None
+
+    # 3. Slice in-memory request history to pure dialogue turns (never alters persisted DB).
+    raw_contexts = getattr(request, "contexts", None)
+    if isinstance(raw_contexts, list) and raw_contexts:
+        request.contexts = slice_pure_banter_history(raw_contexts, max_turns=decision.max_turns)
+
+    # 4. Slim Zone-C details to lightweight banter essentials and rebuild the temp text part.
+    if isinstance(details, Mapping) and isinstance(parts, list):
+        slimmed = slim_group_banter_details(details)
+        from astrbot.core.agent.message import TextPart
+        previous_prefixes = (_CONTEXT_PREFIX, _SCENE_PREFIX, "【本轮情绪底色】")
+        parts[:] = [part for part in parts if not temporary_text(part).startswith(previous_prefixes)]
+        rebuilt = ""
+        if slimmed:
+            if use_scene:
+                from .core_reply_zone_c_delta import render_companion_scene
+                rebuilt = render_companion_scene(
+                    slimmed,
+                    reply_temperature_hint=reply_temp_hint,
+                    turn_notes=None,
+                )
+            else:
+                try:
+                    rebuilt = (
+                        _CONTEXT_PREFIX
+                        + json.dumps(
+                            slimmed,
+                            ensure_ascii=False,
+                            sort_keys=True,
+                            separators=(",", ":"),
+                            allow_nan=False,
+                        )
+                        + _CONTEXT_SUFFIX
+                    )
+                except (TypeError, ValueError):
+                    rebuilt = ""
+        if rebuilt:
+            parts.append(TextPart(text=rebuilt).mark_as_temp())
+
+    state["_group_banter_fast_path"] = {
+        "active": True,
+        "reason": decision.reason,
+        "thinking_mode": decision.thinking_mode,
+        "provider_id": decision.provider_id,
+        "max_turns": decision.max_turns,
+    }
+    if native_context is not None:
+        state["_native_context"] = native_context
+    logger.info(
+        "[CompanionV2] 群聊轻快纯聊通道命中 thinking_mode=%s provider=%s max_turns=%d",
+        decision.thinking_mode,
+        decision.provider_id or "inherit",
+        decision.max_turns,
+    )
+    return True
 
 
 async def _compute_reply_temperature_hint(prepared, application, query_text, *, event=None) -> str:

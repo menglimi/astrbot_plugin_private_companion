@@ -233,6 +233,8 @@ def _laya_runtime_value_ok(kind, value, low, high):
         return type(value) is str and value in low
     if kind == "int":
         return type(value) is int and low <= value <= high
+    if kind == "str":
+        return type(value) is str and low <= len(value) <= high
     if type(value) not in (int, float) or not isfinite(value):
         return False
     return (low < value <= high) if kind == "open_unit" else (low <= value <= high)

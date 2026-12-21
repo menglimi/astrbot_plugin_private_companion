@@ -3789,6 +3789,16 @@ class PrivateCompanionV2StagingPlugin(Star):
                             if key in runtime_cfg:
                                 sticker_cfg[key] = runtime_cfg[key]
                         prepared["post_reply_sticker_settings"] = sticker_cfg
+                    if runtime_cfg.get("group_banter_fast_path_enabled") is True:
+                        banter_cfg = {"group_banter_fast_path_enabled": True}
+                        for key in (
+                            "group_banter_fast_path_provider_id",
+                            "group_banter_fast_path_thinking_mode",
+                            "group_banter_fast_path_max_turns",
+                        ):
+                            if key in runtime_cfg:
+                                banter_cfg[key] = runtime_cfg[key]
+                        prepared["group_banter_fast_path_config"] = banter_cfg
             delivery_callbacks = self._core_reply_delivery_callbacks(event, prepared, target=target)
             prepare_core_reply_event(
                 event, prepared, owner=self._core_reply_owner_token(),

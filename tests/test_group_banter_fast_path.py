@@ -1,0 +1,450 @@
+"""Regression tests for Group Banter Fast-Path (main+low-thinking & optional fast-model split)."""
+
+from __future__ import annotations
+
+import asyncio
+import importlib.util
+from pathlib import Path
+import sys
+from types import ModuleType, SimpleNamespace as NS
+import unittest
+from unittest.mock import AsyncMock, patch
+
+from tests import test_astrbot_staging_host as _astrbot_test_runtime  # noqa: F401
+from astrbot_host.core_reply import CORE_REPLY_CONTEXT_EXTRA
+from astrbot_host.core_reply_perception import _maybe_apply_group_banter_fast_path
+from astrbot_host.core_reply_tool_dispatch import (
+    observe_core_tool_dispatch_begin,
+    restore_core_tool_dispatch,
+)
+from companion_v2.conversation.group_banter_fast_path import (
+    GROUP_BANTER_FAST_SYSTEM,
+    GroupBanterFastPathConfig,
+    evaluate_group_banter_fast_path,
+    slice_pure_banter_history,
+    slim_group_banter_details,
+)
+from companion_v2.foundation.outcome import Outcome
+
+
+def _laya_bundle(**overrides):
+    base = {
+        "is_laya_bundle": True,
+        "source": "laya",
+        "turn_posture": "playful",
+        "group_mood": "banter",
+        "tool_need": "none",
+        "media_request": "none",
+        "memory_recall_need": "light",
+        "host_tool_hint": "none",
+        "active_extension_control": "none",
+    }
+    base.update(overrides)
+    return NS(**base)
+
+
+class _StubEvent:
+    def __init__(self, umo="onebot:GroupMessage:grp-1"):
+        self.unified_msg_origin = umo
+        self._extras = {}
+
+    def get_extra(self, key, default=None):
+        return self._extras.get(key, default)
+
+    def set_extra(self, key, value):
+        self._extras[key] = value
+
+
+class GroupBanterFastPathDomainTests(unittest.TestCase):
+    def test_default_off_and_zero_wordlist_laya_routing(self):
+        # Default upstream config is disabled for least surprise
+        default_cfg = GroupBanterFastPathConfig()
+        self.assertFalse(default_cfg.enabled)
+        self.assertEqual(default_cfg.provider_id, "")
+        self.assertEqual(default_cfg.thinking_mode, "inherit")
+        self.assertEqual(default_cfg.max_turns, 30)
+
+        dec_off = evaluate_group_banter_fast_path(
+            default_cfg, scope_kind="group", turn_intent_bundle=_laya_bundle()
+        )
+        self.assertFalse(dec_off.use_fast_path)
+        self.assertEqual(dec_off.reason, "disabled")
+
+        # Enabled 3A (main model + thinking_mode="low") admits playful/casual group banter
+        cfg_3a = GroupBanterFastPathConfig(enabled=True, provider_id="", thinking_mode="low", max_turns=24)
+        dec_ok = evaluate_group_banter_fast_path(
+            cfg_3a, scope_kind="group", turn_intent_bundle=_laya_bundle(turn_posture="casual")
+        )
+        self.assertTrue(dec_ok.use_fast_path)
+        self.assertEqual(dec_ok.thinking_mode, "low")
+        self.assertEqual(dec_ok.provider_id, "")
+        self.assertEqual(dec_ok.max_turns, 24)
+
+        # Rejects private chat, non-authoritative Laya, help_request, tool_need, media_request, deep memory, serious posture, uncaptioned media
+        self.assertFalse(evaluate_group_banter_fast_path(cfg_3a, scope_kind="private", turn_intent_bundle=_laya_bundle()).use_fast_path)
+        self.assertFalse(evaluate_group_banter_fast_path(cfg_3a, scope_kind="group", turn_intent_bundle=None).use_fast_path)
+        self.assertFalse(evaluate_group_banter_fast_path(cfg_3a, scope_kind="group", turn_intent_bundle=_laya_bundle(is_laya_bundle=False, source="fallback")).use_fast_path)
+        self.assertFalse(evaluate_group_banter_fast_path(cfg_3a, scope_kind="group", turn_intent_bundle=_laya_bundle(group_mood="help_request")).use_fast_path)
+        self.assertFalse(evaluate_group_banter_fast_path(cfg_3a, scope_kind="group", turn_intent_bundle=_laya_bundle(tool_need="external")).use_fast_path)
+        self.assertFalse(evaluate_group_banter_fast_path(cfg_3a, scope_kind="group", turn_intent_bundle=_laya_bundle(media_request="image")).use_fast_path)
+        self.assertFalse(evaluate_group_banter_fast_path(cfg_3a, scope_kind="group", turn_intent_bundle=_laya_bundle(memory_recall_need="deep")).use_fast_path)
+        self.assertFalse(evaluate_group_banter_fast_path(cfg_3a, scope_kind="group", turn_intent_bundle=_laya_bundle(turn_posture="serious")).use_fast_path)
+        self.assertFalse(evaluate_group_banter_fast_path(cfg_3a, scope_kind="group", turn_intent_bundle=_laya_bundle(), has_uncaptioned_media=True).use_fast_path)
+
+    def test_pure_banter_history_slicer_drops_tool_spans_and_keeps_summary(self):
+        history = [
+            {"role": "user", "content": "【较早对话材料】先前聊到吉他", "_pc_compaction_summary": True},
+        ]
+        for idx in range(25):
+            history.append({"role": "user", "content": f"闲聊 {idx}"})
+            history.append({"role": "assistant", "content": f"回聊 {idx}"})
+            if idx % 5 == 0:
+                history.append({"role": "assistant", "content": "", "tool_calls": [{"id": f"c{idx}"}]})
+                history.append({"role": "tool", "name": "search", "content": "tool dump"})
+        sliced = slice_pure_banter_history(history, max_turns=16)
+        self.assertEqual(len(sliced), 17)  # 1 summary + 16 dialogue msgs
+        self.assertTrue(sliced[0]["_pc_compaction_summary"])
+        self.assertFalse(any(m.get("role") == "tool" or m.get("tool_calls") for m in sliced))
+        self.assertEqual(sliced[-1]["content"], "回聊 24")
+
+    def test_slim_details_trims_bloat_and_keeps_top2_style_rules(self):
+        details = {
+            "group_participation_hint": {"reason": "natural_view"},
+            "companion_background": {
+                "sections": [
+                    {"title": "群聊参与参考", "content": "timeline"},
+                    {"title": "角色当前状态与作息", "content": "heavy private state"},
+                    {"title": "表达习惯参考", "items": ["rule1", "rule2", "rule3", "rule4"]},
+                ]
+            },
+            "conversation": {"almanac": "宜忌"},
+            "world_location": {"city": "Tokyo"},
+        }
+        slim = slim_group_banter_details(details)
+        self.assertIn("group_participation_hint", slim)
+        self.assertNotIn("conversation", slim)
+        self.assertNotIn("world_location", slim)
+        secs = slim["companion_background"]["sections"]
+        titles = [s["title"] for s in secs]
+        self.assertEqual(titles, ["群聊参与参考", "表达习惯参考"])
+        self.assertEqual(secs[1]["items"], ["rule1", "rule2"])
+
+
+class GroupBanterFastPathHostIntegrationTests(unittest.TestCase):
+    def test_perception_and_runner_inject_fast_system_zero_tools_low_thinking_and_optional_provider(self):
+        ev = _StubEvent()
+        heavy_policy = "\n\n【陪伴感知与自然表达】\n超长私聊与设备规则<pc_meta>"
+        req = NS(
+            system_prompt="你是冬马和纱，性格直爽傲娇。" + heavy_policy,
+            func_tool=NS(tools=["tool_a", "tool_b"]),
+            contexts=[
+                {"role": "user", "content": "早啊"},
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "t1"}]},
+                {"role": "tool", "content": "result"},
+                {"role": "assistant", "content": "早"},
+            ],
+            image_urls=[],
+            audio_urls=[],
+            extra_user_content_parts=[],
+        )
+        state = {"_perception_policy": heavy_policy}
+        ev.set_extra(CORE_REPLY_CONTEXT_EXTRA, state)
+        app = NS(
+            config={
+                "runtime": {
+                    "group_banter_fast_path_enabled": True,
+                    "group_banter_fast_path_provider_id": "fast-flash",
+                    "group_banter_fast_path_thinking_mode": "low",
+                    "group_banter_fast_path_max_turns": 20,
+                }
+            }
+        )
+        prepared = {
+            "channel": "group",
+            "laya_turn_bundle": _laya_bundle(turn_posture="playful"),
+        }
+        fast_provider = NS(
+            provider_config={"id": "fast-flash"},
+            text_chat=lambda prompt="", reasoning_effort=None, **kw: None,
+            text_chat_stream=lambda prompt="", reasoning_effort=None, **kw: None,
+        )
+        native_ctx = NS(get_provider_by_id=lambda pid: fast_provider if pid == "fast-flash" else None)
+
+        activated = _maybe_apply_group_banter_fast_path(
+            ev,
+            req,
+            state=state,
+            prepared=prepared,
+            details={"group_participation_hint": {"reason": "natural_view"}, "conversation": {"almanac": "x"}},
+            native_context=native_ctx,
+            application=app,
+            parts=req.extra_user_content_parts,
+        )
+        self.assertTrue(activated)
+        # 100% user persona preserved, heavy plugin policy replaced by GROUP_BANTER_FAST_SYSTEM
+        self.assertIn("你是冬马和纱，性格直爽傲娇。", req.system_prompt)
+        self.assertIn(GROUP_BANTER_FAST_SYSTEM, req.system_prompt)
+        self.assertNotIn("<pc_meta>", req.system_prompt)
+        self.assertIsNone(req.func_tool)
+        self.assertEqual([m["role"] for m in req.contexts], ["user", "assistant"])
+
+        # Now wire runner via observe_core_tool_dispatch_begin and verify reasoning_effort="low" + provider switch + clean restore!
+        main_provider = NS(
+            provider_config={"id": "sta1n/gemini-4-hydrogen"},
+            text_chat=lambda prompt="", reasoning_effort=None: None,
+            text_chat_stream=lambda prompt="", reasoning_effort=None: None,
+        )
+        legacy_provider = NS(
+            provider_config={"id": "legacy"},
+            text_chat=lambda prompt="": None,
+        )
+
+        class _StubRunner:
+            def __init__(self, run_context):
+                self.run_context = run_context
+                self.provider = main_provider
+                self._configured_provider = main_provider
+
+            async def _handle_function_tools(self, *a, **kw):
+                if False:
+                    yield None
+
+            async def step(self, *a, **kw):
+                if False:
+                    yield None
+
+            def _model_arguments(self, active_provider, func_tool, *, include_model=True):
+                return {"func_tool": func_tool}
+
+        run_ctx = NS(context=NS(event=ev, _output_turn=None))
+        runner = _StubRunner(run_ctx)
+        run_ctx.context._output_turn = NS(session=NS(_runner=runner))
+
+        observe_core_tool_dispatch_begin(ev, run_ctx)
+        # 3B optional provider switched cleanly for this turn
+        self.assertIs(runner.provider, fast_provider)
+        # Gemini/modern provider receives reasoning_effort="low" AND func_tool=None even if late hooks re-added tools!
+        payload_modern = runner._model_arguments(main_provider, NS(tools=["late_injected_tool"]))
+        self.assertIsNone(payload_modern.get("func_tool"))
+        self.assertEqual(payload_modern.get("reasoning_effort"), "low")
+        # Legacy provider without reasoning_effort parameter is NOT broken and still gets func_tool=None
+        payload_legacy = runner._model_arguments(legacy_provider, NS(tools=["late_injected_tool"]))
+        self.assertIsNone(payload_legacy.get("func_tool"))
+        self.assertNotIn("reasoning_effort", payload_legacy)
+
+        # Clean restore puts original provider & original method back
+        restore_core_tool_dispatch(ev, run_ctx)
+        self.assertIs(runner.provider, main_provider)
+        self.assertIs(runner._configured_provider, main_provider)
+        self.assertNotIn("reasoning_effort", runner._model_arguments(main_provider, None))
+
+    def test_provider_split_replaces_flagship_model_and_maps_off_to_none(self):
+        main_provider = NS(
+            provider_config={"id": "sta1n/gemini-4-hydrogen"},
+            get_model=lambda: "gemini-4-hydrogen",
+            text_chat=lambda prompt="", reasoning_effort=None, **kw: None,
+            text_chat_stream=lambda prompt="", reasoning_effort=None, **kw: None,
+        )
+        fast_provider = NS(
+            provider_config={"id": "deepseek/deepseek-flash"},
+            get_model=lambda: "deepseek-flash",
+            text_chat=lambda prompt="", reasoning_effort=None, **kw: None,
+            text_chat_stream=lambda prompt="", reasoning_effort=None, **kw: None,
+        )
+        fast_provider_no_model = NS(
+            provider_config={"id": "ollama/local"},
+            get_model=lambda: "",
+            text_chat=lambda prompt="", reasoning_effort=None, **kw: None,
+        )
+
+        class _MirroredToolLoopRunner:
+            """Mirrors AstrBot ToolLoopAgentRunner._model_arguments model injection."""
+
+            def __init__(self, run_context):
+                self.run_context = run_context
+                self.provider = main_provider
+                self._configured_provider = main_provider
+                self.req = NS(model="gemini-4-hydrogen")
+
+            async def _handle_function_tools(self, *a, **kw):
+                if False:
+                    yield None
+
+            async def step(self, *a, **kw):
+                if False:
+                    yield None
+
+            def _model_arguments(self, active_provider, func_tool, *, include_model=True):
+                payload = {"func_tool": func_tool}
+                if include_model and active_provider is self._configured_provider:
+                    payload["model"] = self.req.model
+                return payload
+
+        # 1. Fast provider with get_model()="deepseek-flash" & thinking_mode="off" -> "none"
+        ev = _StubEvent()
+        native_ctx = NS(get_provider_by_id=lambda pid: fast_provider if pid == "deepseek/deepseek-flash" else None)
+        ev.set_extra(
+            CORE_REPLY_CONTEXT_EXTRA,
+            {
+                "_group_banter_fast_path": {
+                    "active": True,
+                    "thinking_mode": "off",
+                    "provider_id": "deepseek/deepseek-flash",
+                    "max_turns": 24,
+                },
+                "_native_context": native_ctx,
+            },
+        )
+        run_ctx = NS(context=NS(event=ev, _output_turn=None))
+        runner = _MirroredToolLoopRunner(run_ctx)
+        run_ctx.context._output_turn = NS(session=NS(_runner=runner))
+
+        observe_core_tool_dispatch_begin(ev, run_ctx)
+        self.assertIs(runner.provider, fast_provider)
+        payload = runner._model_arguments(fast_provider, NS(tools=["late_tool"]), include_model=True)
+        self.assertIsNone(payload.get("func_tool"))
+        self.assertEqual(payload.get("model"), "deepseek-flash")
+        self.assertEqual(payload.get("reasoning_effort"), "none")
+        # include_model=False omits model cleanly
+        payload_no_model = runner._model_arguments(fast_provider, None, include_model=False)
+        self.assertNotIn("model", payload_no_model)
+        restore_core_tool_dispatch(ev, run_ctx)
+        self.assertIs(runner.provider, main_provider)
+        self.assertIs(runner._configured_provider, main_provider)
+
+        # 2. Fast provider with empty get_model() pops flagship "gemini-4-hydrogen" rather than leaking it!
+        ev2 = _StubEvent()
+        native_ctx2 = NS(get_provider_by_id=lambda pid: fast_provider_no_model if pid == "ollama/local" else None)
+        ev2.set_extra(
+            CORE_REPLY_CONTEXT_EXTRA,
+            {
+                "_group_banter_fast_path": {
+                    "active": True,
+                    "thinking_mode": "low",
+                    "provider_id": "ollama/local",
+                    "max_turns": 24,
+                },
+                "_native_context": native_ctx2,
+            },
+        )
+        run_ctx2 = NS(context=NS(event=ev2, _output_turn=None))
+        runner2 = _MirroredToolLoopRunner(run_ctx2)
+        run_ctx2.context._output_turn = NS(session=NS(_runner=runner2))
+
+        observe_core_tool_dispatch_begin(ev2, run_ctx2)
+        payload2 = runner2._model_arguments(fast_provider_no_model, None, include_model=True)
+        self.assertNotIn("model", payload2)
+        self.assertEqual(payload2.get("reasoning_effort"), "low")
+        restore_core_tool_dispatch(ev2, run_ctx2)
+
+    def test_main_entry_forwards_group_banter_fast_path_config_without_application_config(self):
+        root = Path(__file__).resolve().parents[1]
+        pkg_name = "_companion_v2_pr3_banter_entry_test"
+        if pkg_name not in sys.modules:
+            pkg = ModuleType(pkg_name)
+            pkg.__path__ = [str(root)]
+            sys.modules[pkg_name] = pkg
+        mod_name = pkg_name + ".main"
+        entry = sys.modules.get(mod_name)
+        if entry is None:
+            spec = importlib.util.spec_from_file_location(mod_name, root / "main.py")
+            entry = importlib.util.module_from_spec(spec)
+            sys.modules[mod_name] = entry
+            spec.loader.exec_module(entry)
+
+        async def _capture_prepared(runtime_cfg: dict) -> dict:
+            plugin = entry.PrivateCompanionV2StagingPlugin.__new__(entry.PrivateCompanionV2StagingPlugin)
+            plugin.config = {"runtime": dict(runtime_cfg)}
+            plugin._group_debounce = None
+            plugin._private_debounce = None
+            target = NS(key="grp-route", target_id="grp-live-banter")
+            # Mirror live production: session.application has NO `.config` attribute.
+            plugin.staging = NS(
+                runtime=None,
+                now=lambda: 2000.0,
+                claims=lambda _event: True,
+                target_for_event=lambda _event: target,
+                settings=NS(enabled=True),
+                settings_error=None,
+                _accepting=True,
+                _terminated=False,
+                session=NS(profile=NS(target=target), application=NS()),
+                session_topology=NS(reply_enabled=AsyncMock(return_value=True), schedule_observe=lambda _e: None),
+                persona_mapping_for_event=AsyncMock(return_value=NS(role_id="role-kazusa")),
+                group_reply_candidate=AsyncMock(return_value=Outcome.success(
+                    {"admitted": True, "reason": "role_choice", "mentioned": False}
+                )),
+                prepare_core_reply=AsyncMock(return_value=Outcome.success(
+                    {"channel": "group", "turn_id": "turn-banter-fwd"}
+                )),
+            )
+            captured: dict = {}
+
+            def _capture_prepare_event(_ev, prepared_arg, **_kw):
+                captured.update(prepared_arg)
+
+            ev = _StubEvent(umo="onebot:GroupMessage:grp-live-banter")
+            ev.platform_meta = NS(name="aiocqhttp")
+            ev.message_obj = NS(type=NS(value="GroupMessage"), raw_message={"post_type": "message"}, message=[])
+            ev.message_str = "哈哈太草了"
+            ev.stop_event = lambda: None
+
+            with (
+                patch.object(entry, "prepare_core_reply_decision", new=AsyncMock(return_value={"suppress_reply": False})),
+                patch.object(entry, "prepare_core_reply_event", side_effect=_capture_prepare_event),
+                patch.object(entry, "prepare_core_reply_segmentation", lambda _e: None),
+                patch.object(entry, "prepare_core_reply_streaming_boundary", lambda _e: None),
+                patch.object(plugin, "_observe_session", lambda _e: None),
+                patch.object(plugin, "_core_reply_delivery_callbacks", lambda _e, _p, target=None: {}),
+                patch.object(plugin, "_core_reply_owner_token", lambda: "owner-tok"),
+            ):
+                await plugin.receive_companion_message(ev)
+            return captured
+
+        prepared = asyncio.run(_capture_prepared({
+            "group_banter_fast_path_enabled": True,
+            "group_banter_fast_path_thinking_mode": "low",
+            "group_banter_fast_path_provider_id": "deepseek-fast",
+            "group_banter_fast_path_max_turns": 24,
+        }))
+        self.assertEqual(
+            prepared.get("group_banter_fast_path_config"),
+            {
+                "group_banter_fast_path_enabled": True,
+                "group_banter_fast_path_thinking_mode": "low",
+                "group_banter_fast_path_provider_id": "deepseek-fast",
+                "group_banter_fast_path_max_turns": 24,
+            },
+        )
+        # End-to-end: feed real `prepared` into `_maybe_apply_group_banter_fast_path` with application=NS() (no `.config`)!
+        prepared["laya_turn_bundle"] = _laya_bundle(turn_posture="playful")
+        ev = _StubEvent(umo="onebot:GroupMessage:grp-live-banter")
+        req = NS(
+            system_prompt="你是冬马和纱。",
+            func_tool=NS(tools=["memory_search"]),
+            contexts=[{"role": "user", "content": "哈哈"}, {"role": "assistant", "content": "笑死"}],
+            extra_user_content_parts=[],
+            image_urls=[],
+            audio_urls=[],
+        )
+        state = {}
+        ev.set_extra(CORE_REPLY_CONTEXT_EXTRA, state)
+        activated = _maybe_apply_group_banter_fast_path(
+            ev,
+            req,
+            state=state,
+            prepared=prepared,
+            details={"group_participation_hint": {"reason": "natural_view"}},
+            native_context=NS(get_provider_by_id=lambda _pid: None),
+            application=NS(),
+            parts=req.extra_user_content_parts,
+        )
+        self.assertTrue(activated)
+        self.assertIsNone(req.func_tool)
+        self.assertEqual(state["_group_banter_fast_path"]["thinking_mode"], "low")
+        self.assertEqual(state["_group_banter_fast_path"]["provider_id"], "deepseek-fast")
+        self.assertEqual(state["_group_banter_fast_path"]["max_turns"], 24)
+
+
+if __name__ == "__main__":
+    unittest.main()
