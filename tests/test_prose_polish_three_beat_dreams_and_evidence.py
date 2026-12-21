@@ -105,21 +105,24 @@ class TieredEvidenceAndNaturalProseTests(unittest.TestCase):
         self.assertIn("轻轻戳了你一下", poke_src)
         self.assertNotIn("收到了一次戳一戳提示", poke_src)
 
-        # 3. balance_events.py + prompts.py + scheduling.py: natural allowance metaphor.
+        # 3. balance_events.py + prompts.py + scheduling.py: factual operational alerts by default,
+        #    honoring explicit custom metaphors without forcing OOC roleplay crying.
+        self.assertEqual(balance_events.DEFAULT_ALLOWANCE_METAPHOR, "零花钱")
         self.assertNotIn("Bot 所用服务在观测时间的经费状态", balance_events.MEANING)
-        self.assertIn("零花钱", balance_events.allowance_meaning())
+        self.assertIn("客观服务余额提醒", balance_events.allowance_meaning())
+        self.assertNotIn("撒个娇", balance_events.allowance_meaning())
         self.assertIn("饭卡", balance_events.allowance_meaning("饭卡"))
         self.assertIn("银两", balance_events.allowance_thought_summary("银两", "critical"))
-        self.assertNotIn("服务经费", proactive_prompts.ORIGIN_INSTRUCTIONS["balance_event"])
-        self.assertIn("零花钱", proactive_prompts.ORIGIN_INSTRUCTIONS["balance_event"])
-        self.assertNotIn("Bot 服务经费", proactive_scheduling.SYNTHETIC_ENVIRONMENT_EVENTS["service_balance"])
-        self.assertIn("零花钱", proactive_scheduling.SYNTHETIC_ENVIRONMENT_EVENTS["service_balance"])
+        self.assertIn("服务余额", proactive_prompts.ORIGIN_INSTRUCTIONS["balance_event"])
+        self.assertNotIn("按素材里的比喻自然嘀咕或撒娇即可", proactive_prompts.ORIGIN_INSTRUCTIONS["balance_event"])
+        self.assertIn("服务余额", proactive_scheduling.SYNTHETIC_ENVIRONMENT_EVENTS["service_balance"])
+        self.assertNotIn("顺口轻轻嘀咕或撒个娇", proactive_scheduling.SYNTHETIC_ENVIRONMENT_EVENTS["service_balance"])
 
-        # Duck-typed metaphor override works cleanly standalone (default) and with soul_profile_for.
+        # Duck-typed metaphor override works cleanly: empty by default (operational), custom when set.
         fake_contacts_default = SimpleNamespace(runtime=None)
         events_default = object.__new__(balance_events.BalanceContactEvents)
         events_default.contacts = fake_contacts_default
-        self.assertEqual(events_default._metaphor(None), "零花钱")
+        self.assertEqual(events_default._metaphor(None), "")
 
         fake_contacts_override = SimpleNamespace(
             runtime=None,

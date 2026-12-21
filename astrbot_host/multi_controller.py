@@ -1286,7 +1286,7 @@ class AstrBotMultiController:
             balance_port=configured_balance_port(
                 self.config,
                 context=self.context,
-                runtime_root=self.data_root,
+                runtime_root=getattr(self.runtime, "data_root", None) or self.data_root,
                 controller=self,
             ),
             weather_ports=configured_weather_ports(self.config),

@@ -545,11 +545,11 @@ class QzoneCredentialWatchResilienceTests(unittest.IsolatedAsyncioTestCase):
 
         with patch("astrbot_host.qzone_credential_watch.is_core", return_value=True), \
              patch("astrbot_host.qzone_credential_watch.send_text_notice", side_effect=fake_timeout_send):
-            await watch._cycle()  # failure #11 -> rung 10 -> timeout-class ActionFailed -> advances notified_step=10
+            await watch._cycle()  # failure #11 -> rung 10 -> timeout-class ActionFailed -> do NOT mark noticed
             self.assertEqual(send_calls, 1)
-            self.assertEqual(watch.state.notified_step, len(RETRY_STEPS_SECONDS) - 1)
+            self.assertEqual(watch.state.notified_step, len(RETRY_STEPS_SECONDS) - 2)
 
-            await watch._cycle()  # failure #12 -> still rung 10 -> MUST NOT duplicate alert!
+            await watch._cycle()  # failure #12 -> still rung 10 -> MUST NOT duplicate alert on same rung!
             self.assertEqual(send_calls, 1)
 
         # Conversely, a non-timeout error does NOT advance notified_step.

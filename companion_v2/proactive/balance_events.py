@@ -23,26 +23,100 @@ EVENT_WINDOW = timedelta(minutes=30)
 DEFAULT_ALLOWANCE_METAPHOR = "零花钱"
 
 
-def allowance_meaning(metaphor: str | None = None) -> str:
-    """Natural lifestyle metaphor for low balance (defaults to 零花钱 and accepts role-level override)."""
-    label = str(metaphor or DEFAULT_ALLOWANCE_METAPHOR).strip() or DEFAULT_ALLOWANCE_METAPHOR
+def _format_station_subject(station_label: str = "") -> str:
+    label = str(station_label or "").strip()
+    return f"站点「{label}」" if label else "当前服务账户"
+
+
+def _format_balance_amount(amount: str = "", currency: str = "") -> str:
+    amt = str(amount or "").strip()
+    if not amt:
+        return ""
+    cur = str(currency or "").strip()
+    return f"（当前剩余 {amt} {cur}）" if cur else f"（当前剩余 {amt}）"
+
+
+def operational_balance_meaning(
+    *,
+    station_label: str = "",
+    level: str = "low",
+    amount: str = "",
+    currency: str = "",
+) -> str:
+    """Factual admin/station operational balance alert guidance without forced OOC roleplay."""
+    subject = _format_station_subject(station_label)
+    urgency = "已告急" if level == "critical" else "偏低"
+    amount_note = _format_balance_amount(amount, currency)
     return (
-        f"角色的「{label}」快见底啦，可以按性格顺口撒个娇、轻轻嘀咕一句或自然带过"
-        f"（用「{label}」这类生活化说法，不提接口、服务或运维术语）；"
-        "这不是向对方催款或索取充值，没有自然话头也可以跳过。"
+        f"这是面向管理员/使用者的客观服务余额提醒：{subject}余额{urgency}{amount_note}。"
+        "只需简洁如实同步当前站点/来源与余额状态，不要用「零花钱见底」或撒娇哭穷等方式偏离角色人设，"
+        "不催款也不虚构停服期限；若当前不适合打扰可以直接跳过。"
     )
 
 
-def allowance_thought_summary(metaphor: str | None = None, level: str = "low") -> str:
-    label = str(metaphor or DEFAULT_ALLOWANCE_METAPHOR).strip() or DEFAULT_ALLOWANCE_METAPHOR
-    urgency = "快空啦" if level == "critical" else "有点告急"
+def operational_balance_thought_summary(
+    *,
+    station_label: str = "",
+    level: str = "low",
+    amount: str = "",
+    currency: str = "",
+) -> str:
+    subject = _format_station_subject(station_label)
+    urgency = "已告急" if level == "critical" else "偏低"
+    amount_note = _format_balance_amount(amount, currency)
     return (
-        f"角色的{label}{urgency}；适合当前性格与关系时可以像日常聊天一样随口提一句或轻轻撒娇，"
-        "不催款也不提运维术语，不合适就跳过。"
+        f"{subject}服务余额{urgency}{amount_note}；"
+        "作为客观的运维余额提醒简要告知管理员即可，不强行套用零花钱撒娇哭穷人设，"
+        "不催款也不编造停服时间，不适合打扰时跳过。"
     )
 
 
-MEANING = allowance_meaning(DEFAULT_ALLOWANCE_METAPHOR)
+def allowance_meaning(
+    metaphor: str | None = None,
+    *,
+    station_label: str = "",
+    level: str = "low",
+    amount: str = "",
+    currency: str = "",
+) -> str:
+    """Operational balance notice by default; honors an explicitly configured custom metaphor."""
+    label = str(metaphor or "").strip()
+    if not label:
+        return operational_balance_meaning(
+            station_label=station_label, level=level, amount=amount, currency=currency,
+        )
+    subject = _format_station_subject(station_label) if station_label else ""
+    source_hint = f"（来源：{subject}）" if subject else ""
+    amount_note = _format_balance_amount(amount, currency)
+    return (
+        f"已显式配置专属说法「{label}」{source_hint}{amount_note}："
+        f"可按角色自身性格自然带过「{label}」快不够了，不要强行撒娇哭穷或偏离人设，"
+        "不催款也不编造停服期限；没有自然话头可以直接跳过。"
+    )
+
+
+def allowance_thought_summary(
+    metaphor: str | None = None,
+    level: str = "low",
+    *,
+    station_label: str = "",
+    amount: str = "",
+    currency: str = "",
+) -> str:
+    label = str(metaphor or "").strip()
+    if not label:
+        return operational_balance_thought_summary(
+            station_label=station_label, level=level, amount=amount, currency=currency,
+        )
+    urgency = "快不够了" if level == "critical" else "有些告急"
+    amount_note = _format_balance_amount(amount, currency)
+    return (
+        f"已配置专属说法「{label}」{urgency}{amount_note}；"
+        "适合当前性格与关系时可以自然顺口提一句，不要强行撒娇哭穷或催款，不合适就跳过。"
+    )
+
+
+MEANING = operational_balance_meaning()
 
 
 def display_amount(value):
@@ -165,16 +239,38 @@ class BalanceContactEvents:
         return opportunity, {"settings_hash": settings_hash}
 
     def _metaphor(self, context) -> str:
+        """Return an explicitly configured custom metaphor, or empty string for factual operational alerts."""
         resolver = getattr(self.contacts, "soul_profile_for", None)
         if callable(resolver):
             try:
                 profile = resolver(context)
-                metaphor = getattr(profile, "allowance_metaphor", "")
-                if isinstance(metaphor, str) and metaphor.strip():
-                    return metaphor.strip()
+                raw = getattr(profile, "allowance_metaphor", "")
+                cleaned = raw.strip() if isinstance(raw, str) else ""
+                if not cleaned:
+                    return ""
+                source = getattr(profile, "source", None)
+                manual_lock = bool(getattr(profile, "manual_override_lock", False))
+                if manual_lock or source == "manual":
+                    return cleaned
+                # Duck-typed custom override without PersonaSoulProfile.source metadata.
+                if source is None and cleaned != DEFAULT_ALLOWANCE_METAPHOR:
+                    return cleaned
             except Exception:
                 pass
-        return DEFAULT_ALLOWANCE_METAPHOR
+        return ""
+
+    def _source_label(self, observation) -> str:
+        """Extract a clean station/source label from the observation or balance port."""
+        for raw in (
+            getattr(observation, "plan_name", None),
+            getattr(self.port, "provider_label", None),
+        ):
+            if isinstance(raw, str):
+                cleaned = "".join(ch for ch in raw if ord(ch) >= 32).strip()
+                cleaned = " ".join(cleaned.split())
+                if cleaned:
+                    return cleaned[:64]
+        return ""
 
     def _save(self, context, settings_hash, observation, preferences, at):
         level = balance_level(observation, preferences.values)
@@ -189,11 +285,16 @@ class BalanceContactEvents:
         else:
             cooldown = timedelta(hours=preferences.values["balance_message_cooldown_hours"])
             escalated = level == "critical" and last_level == "low"
+            custom_metaphor = self._metaphor(context)
+            station_label = self._source_label(observation)
             if last_notice is None or at >= datetime.fromisoformat(last_notice) + cooldown or escalated:
                 event = {"id": "balance-" + digest([context.key, settings_hash, stamp(at)]),
                          "opened_at": stamp(at), "expires_at": stamp(at + EVENT_WINDOW),
-                         "level": level, "settings_hash": settings_hash,
-                         "metaphor": self._metaphor(context)}
+                         "level": level, "settings_hash": settings_hash}
+                if custom_metaphor:
+                    event["metaphor"] = custom_metaphor
+                if station_label:
+                    event["station"] = station_label
                 if preferences.values["balance_include_amount_in_message"]:
                     event["amount"] = str(observation.balance)
                     event["currency"] = observation.unit or preferences.values["balance_currency_label"]
@@ -205,7 +306,14 @@ class BalanceContactEvents:
                         and ("amount" not in prior_event or prior_event["amount"] == str(observation.balance))
                         and ("currency" not in prior_event or prior_event["currency"] ==
                              (observation.unit or preferences.values["balance_currency_label"]))):
-                    prior_event["metaphor"] = self._metaphor(context)
+                    if custom_metaphor:
+                        prior_event["metaphor"] = custom_metaphor
+                    else:
+                        prior_event.pop("metaphor", None)
+                    if station_label:
+                        prior_event["station"] = station_label
+                    else:
+                        prior_event.pop("station", None)
                     event = prior_event
         with self.runtime.transaction() as connection:
             connection.execute("""INSERT INTO proactive_balance_polls
@@ -220,12 +328,29 @@ class BalanceContactEvents:
 
     def _record(self, context, event):
         opportunity = self._opportunity(context, event)
-        metaphor = str(event.get("metaphor") or DEFAULT_ALLOWANCE_METAPHOR).strip() or DEFAULT_ALLOWANCE_METAPHOR
-        body = {"event": "bot_service_balance_low", "level": event["level"],
-                "observed_at": event["opened_at"], "metaphor": metaphor,
-                "meaning": allowance_meaning(metaphor)}
+        custom_metaphor = str(event.get("metaphor") or "").strip()
+        station_label = str(event.get("station") or "").strip()
+        amount_str = display_amount(event["amount"]) if "amount" in event else ""
+        currency_str = str(event.get("currency") or "").strip() if "amount" in event else ""
+        body = {
+            "event": "bot_service_balance_low",
+            "notice_mode": "metaphor" if custom_metaphor else "operational",
+            "level": event["level"],
+            "observed_at": event["opened_at"],
+            "meaning": allowance_meaning(
+                custom_metaphor or None,
+                station_label=station_label,
+                level=event["level"],
+                amount=amount_str,
+                currency=currency_str,
+            ),
+        }
+        if station_label:
+            body["station"] = station_label
+        if custom_metaphor:
+            body["metaphor"] = custom_metaphor
         if "amount" in event:
-            body.update(amount=display_amount(event["amount"]), currency=event["currency"])
+            body.update(amount=amount_str, currency=event["currency"])
         payload = encode({**body, "_receipt": {"context": json.loads(encode(context)),
                                              "event_id": event["id"], "settings_hash": event["settings_hash"]}})
         identifier = "contact-balance-source-" + digest([context.key, event["id"]])
@@ -286,9 +411,18 @@ class BalanceContactEvents:
             record.reference, recipient=context.actor.subject, observed_at=at))
         marker = {"event_id": event["id"], "settings_hash": settings_hash,
                   "source": json.loads(encode(record.reference))}
-        metaphor = str(event.get("metaphor") or DEFAULT_ALLOWANCE_METAPHOR).strip() or DEFAULT_ALLOWANCE_METAPHOR
+        custom_metaphor = str(event.get("metaphor") or "").strip()
+        station_label = str(event.get("station") or "").strip()
+        amount_str = display_amount(event["amount"]) if "amount" in event else ""
+        currency_str = str(event.get("currency") or "").strip() if "amount" in event else ""
         thought = Thought("balance-thought-" + digest(marker), opportunity, ThoughtKind.CONVERSATION,
-            allowance_thought_summary(metaphor, event["level"]),
+            allowance_thought_summary(
+                custom_metaphor or None,
+                event["level"],
+                station_label=station_label,
+                amount=amount_str,
+                currency=currency_str,
+            ),
             EvidenceSnapshot(context.scope, at, (record.reference,)), 1.0)
         return opportunity, (ContactIntent("environment", thought),), marker
 

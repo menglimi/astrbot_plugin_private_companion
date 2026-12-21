@@ -35,6 +35,7 @@ from companion_v2.conversation.voice_reply import (
 )
 from companion_v2.foundation.refs import ScopeKind
 from companion_v2.runtime.windows_job_object import attach_process_to_host_job
+from companion_v2.sources.privacy import redact_secret_text
 
 from .breeze_audio import is_breeze
 from .fish_audio import (
@@ -430,13 +431,7 @@ _ADJACENT_MODEL_DIRECTIVE_RE = re.compile(
     re.I,
 )
 _VOICE_TOKEN_DISALLOWED_RE = re.compile(r"[\s，,。；;！？!?：:\"'`{}\[\]()（）<>]")
-_SECRET_URL_RE = re.compile(r"https?://\S+", re.I)
-_SECRET_BEARER_RE = re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{6,}", re.I)
-_SECRET_SK_RE = re.compile(r"\bsk-[A-Za-z0-9_-]{8,}")
-_SECRET_KV_RE = re.compile(
-    r"((?:api[_-]?key|access[_-]?token|auth(?:orization)?|token|secret)\s*[=:]\s*)[^\s,;\"'&]+",
-    re.I,
-)
+_AUTH_FIELD_RE = re.compile(r"""\bauth(?=["']?\s*[:=])""", re.I)
 _TRANSIENT_HTTP_STATUS_RE = re.compile(r"(?:状态码|status(?:\s*code)?|http)\s*[:：=]?\s*(429|500|502|503|504)\b", re.I)
 _TRANSIENT_TRANSPORT_NAMES = frozenset({
     "TimeoutError",
@@ -482,15 +477,14 @@ def _is_valid_voice_override_token(voice: Any) -> bool:
     return len(cleaned) <= 32
 
 
-def _sanitize_tts_error_detail(error: BaseException, *, max_len: int = 160) -> str:
+def _sanitize_tts_error_detail(error: BaseException | str, *, max_len: int = 160) -> str:
     """Produce a compact single-line redacted error description for TTS telemetry."""
     raw = " ".join(str(error or "").split())
     if not raw:
         return ""
-    redacted = _SECRET_URL_RE.sub("<REDACTED_URL>", raw)
-    redacted = _SECRET_BEARER_RE.sub("Bearer <REDACTED>", redacted)
-    redacted = _SECRET_SK_RE.sub("<REDACTED>", redacted)
-    redacted = _SECRET_KV_RE.sub(r"\1<REDACTED>", redacted)
+    redacted = redact_secret_text(
+        _AUTH_FIELD_RE.sub("authorization", raw), placeholder="<REDACTED>", redact_urls=True,
+    ).replace("[URL]", "<REDACTED_URL>")
     if len(redacted) > max_len:
         return redacted[: max_len - 3] + "..."
     return redacted
@@ -1165,24 +1159,28 @@ async def _fishaudio_stream_audio(
 
 
 def _configured_tts_provider(context, provider_id):
-    pid = str(provider_id or "").strip()
-    if not pid:
+    candidate_ids = parse_tts_provider_chain(provider_id)
+    if not candidate_ids:
         return None
-    live = get_live_provider(context, pid, kind="tts")
-    if live is not None:
-        return live
-    tts_providers = list_live_tts_providers(context)
-    if not tts_providers:
-        return None
-    # Only fall back to get_provider_by_id when an anonymous mock provider (without
-    # meta/provider_config id) exists in the live TTS list, avoiding Core WARN spam.
-    if all(provider_id_of(item) for item in tts_providers):
-        return None
+    tts_providers = None
+    allow_getter_fallback = None
     getter = getattr(context, "get_provider_by_id", None)
-    if not callable(getter):
-        return None
-    provider = getter(pid)
-    return provider if provider is not None and provider in tts_providers else None
+    for pid in candidate_ids:
+        live = get_live_provider(context, pid, kind="tts")
+        if live is not None:
+            return live
+        if tts_providers is None:
+            tts_providers = list_live_tts_providers(context)
+            # Only fall back to get_provider_by_id when an anonymous mock provider (without
+            # meta/provider_config id) exists in the live TTS list, avoiding Core WARN spam.
+            allow_getter_fallback = bool(tts_providers) and not all(
+                provider_id_of(item) for item in tts_providers
+            )
+        if allow_getter_fallback and callable(getter):
+            provider = getter(pid)
+            if provider is not None and provider in tts_providers:
+                return provider
+    return None
 
 
 async def _session_tts_provider(context, umo):
@@ -1339,6 +1337,10 @@ class NativeVoiceReply:
                     session_id = provider_id_of(session_provider) or "default"
                     seen_providers.append(session_provider)
                     candidates.append((session_id, session_provider))
+            if not candidates and missing_ids and isinstance(failure_report, dict):
+                failure_report.setdefault("error_type", "ProviderNotFound")
+                failure_report.setdefault("stage", "resolve")
+                failure_report.setdefault("detail", f"missing_providers={','.join(missing_ids)}")
 
             instructions, base_text = _replay_note_for_payload(text, instructions)
             resolved_asmr_cfg = None
@@ -1502,11 +1504,16 @@ class NativeVoiceReply:
                             and _can_failover_provider(error, http_status=http_status)
                         )
                         if isinstance(failure_report, dict):
+                            sanitized_detail = _sanitize_tts_error_detail(error)
+                            failure_report.pop("http_status", None)
+                            failure_report.pop("detail", None)
                             failure_report.update(
                                 error_type=type(error).__name__,
                                 attempts=attempts,
                                 stage="connect" if safe_retry else "synthesis",
+                                provider_id=cand_id or "default",
                                 **({"http_status": http_status} if http_status is not None else {}),
+                                **({"detail": sanitized_detail} if sanitized_detail else {}),
                             )
                         logger.warning(
                             "[CompanionV2] 语音合成失败 provider_id=%s error_type=%s elapsed_ms=%d "
@@ -1601,9 +1608,17 @@ class NativeVoiceReply:
         except VoiceAudioTooLargeError:
             raise
         except Exception as error:
+            if isinstance(failure_report, dict):
+                sanitized_detail = _sanitize_tts_error_detail(error)
+                failure_report.update(
+                    error_type=type(error).__name__,
+                    stage="render",
+                    **({"detail": sanitized_detail} if sanitized_detail else {}),
+                )
             logger.warning(
-                "[CompanionV2] 语音合成流程异常 provider_id=%s error_type=%s",
+                "[CompanionV2] 语音合成流程异常 provider_id=%s error_type=%s detail=%s",
                 provider_id or "default",
                 type(error).__name__,
+                _sanitize_tts_error_detail(error),
             )
         return None

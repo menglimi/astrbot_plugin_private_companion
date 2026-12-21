@@ -93,6 +93,7 @@ class QzoneCredentialWatch:
         self._probe_budget_seconds = max(1.0, float(probe_budget_seconds))
         self._action_timeout_seconds = max(1.0, float(action_timeout_seconds))
         self._watch = CredentialWatch()
+        self._unknown_delivery_guard: tuple[int, int] | None = None
         self._stopped = False
         self._task = None
         self._active_service = None
@@ -138,6 +139,7 @@ class QzoneCredentialWatch:
         """Silently reset failure state after a manual WebUI credential refresh."""
         stamp = float(self._clock()) if at_monotonic is None else float(at_monotonic)
         self._watch = CredentialWatch()
+        self._unknown_delivery_guard = None
         self._grace_cleared = True
         if stamp > self._last_seen_success_monotonic:
             self._last_seen_success_monotonic = stamp
@@ -193,6 +195,7 @@ class QzoneCredentialWatch:
         self._grace_cleared = True
         if self._watch.failures > 0 or self._watch.notified_step >= 0:
             self._watch = CredentialWatch()
+            self._unknown_delivery_guard = None
             logger.info("V2 qzone credential.watch: status=synced_external_success")
         now = float(self._clock())
         elapsed = now - transport_ok_at
@@ -228,6 +231,7 @@ class QzoneCredentialWatch:
         if self._active_service is not service or not enabled:
             switched = self._active_service is not None and self._active_service is not service
             self._watch = CredentialWatch()
+            self._unknown_delivery_guard = None
             self._active_service = service if enabled else None
             self._grace_cleared = False
             if switched or not enabled:
@@ -276,10 +280,21 @@ class QzoneCredentialWatch:
         step = self._watch.pending_step(min_failures=self._alert_after_failures)
         notified = False
         delivery_unknown = False
-        if step is not None:
+        guard = self._unknown_delivery_guard
+        same_unknown_rung = (
+            guard is not None
+            and step == guard[0]
+            and self._watch.failures > guard[1]
+        )
+        if step is not None and not same_unknown_rung:
             notified, delivery_unknown = await self._notify(transport, error, delay)
-            if notified or delivery_unknown:
+            if notified:
                 self._watch = self._watch.noticed(step)
+                self._unknown_delivery_guard = None
+            elif delivery_unknown:
+                # Avoid re-sending on the exact same failure rung without marking noticed,
+                # so recovery never sends an orphan "已恢复" notice when disconnect was unconfirmed.
+                self._unknown_delivery_guard = (step, self._watch.failures)
         logger.info("V2 qzone credential.watch: status=failed failures=%s next_in=%s notified=%s delivery_unknown=%s error_code=%s",
                     self._watch.failures, int(delay), notified, delivery_unknown, getattr(error, "code", "unknown"))
         return float(delay)
@@ -287,6 +302,7 @@ class QzoneCredentialWatch:
     async def _recovered(self, transport=None) -> float:
         previous = self._watch
         self._watch = CredentialWatch()
+        self._unknown_delivery_guard = None
         self._grace_cleared = True
         now = float(self._clock())
         raw_ok = getattr(transport, "last_success_monotonic", 0.0) if transport is not None else 0.0
