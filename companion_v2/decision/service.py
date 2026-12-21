@@ -998,6 +998,13 @@ class LayaDecisionService:
             fg_conc = values.get("foreground_max_concurrency", 8)
             if isinstance(fg_conc, int) and not isinstance(fg_conc, bool):
                 kwargs["foreground_max_concurrency"] = fg_conc
+        if getattr(self.client_factory, "supports_question_chunking", False):
+            max_q = values.get("max_questions_per_request", 0)
+            if isinstance(max_q, int) and not isinstance(max_q, bool):
+                kwargs["max_questions_per_request"] = max_q
+            max_bt = values.get("max_batch_tokens", 0)
+            if isinstance(max_bt, int) and not isinstance(max_bt, bool):
+                kwargs["max_batch_tokens"] = max_bt
         return self.client_factory(**kwargs)
 
     def supports_multimodal_images(self) -> bool:
