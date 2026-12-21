@@ -476,6 +476,8 @@ class SteeringTurnHandle:
     initial_text: str = ""
     event: Any = None
     event_id: str = ""
+    initial_mentioned: bool = False
+    primary_quote_anchor_id: str = ""
     enabled: bool = DEFAULT_PRE_FIRST_TOKEN_STEERING_ENABLED
     max_interrupts: int = DEFAULT_MAX_INTERRUPTS
     interrupt_count: int = 0
@@ -498,15 +500,13 @@ class SteeringTurnHandle:
         return merge_steering_input(self.initial_text, self.supplements)
 
     def matches_sender(self, sender_id: str, *, explicit_mention_bot: bool = False) -> bool:
-        """Allow same active participant (private/group) or explicit ``@bot`` in group."""
+        """Strictly isolate group steering to the active speaker; never allow cross-speaker hijacking."""
         normalized_incoming = str(sender_id or "").strip()
         normalized_owner = str(self.speaker_id or "").strip()
-        if self.channel == "group" and explicit_mention_bot:
-            return True
         if normalized_owner and normalized_incoming:
             return normalized_incoming == normalized_owner
         if not normalized_owner:
-            return self.channel == "private" or explicit_mention_bot
+            return self.channel == "private"
         return False
 
     def _event_already_emitted_bubble(self) -> bool:
@@ -962,6 +962,8 @@ class PreFirstTokenSteeringCoordinator:
         origin_key: str = "",
         event: Any = None,
         event_id: str = "",
+        initial_mentioned: bool = False,
+        primary_quote_anchor_id: str = "",
         enabled: bool | None = None,
         max_interrupts: int | None = None,
         interrupt_count: int = 0,
@@ -975,6 +977,7 @@ class PreFirstTokenSteeringCoordinator:
             raise ValueError("session_key must be non-empty")
         resolved_enabled = self.is_enabled() if enabled is None else bool(enabled)
         cap = self._max_interrupts if max_interrupts is None else max(0, int(max_interrupts))
+        resolved_anchor = str(primary_quote_anchor_id or event_id or "").strip()
         handle = SteeringTurnHandle(
             session_key=key,
             turn_id=str(turn_id or ""),
@@ -984,6 +987,8 @@ class PreFirstTokenSteeringCoordinator:
             initial_text=str(initial_text or ""),
             event=event,
             event_id=str(event_id or ""),
+            initial_mentioned=bool(initial_mentioned),
+            primary_quote_anchor_id=resolved_anchor,
             enabled=resolved_enabled,
             max_interrupts=cap,
             interrupt_count=max(0, int(interrupt_count or 0)),
@@ -1027,6 +1032,8 @@ class PreFirstTokenSteeringCoordinator:
             origin_key=previous_handle.origin_key,
             event=event if event is not None else previous_handle.event,
             event_id=event_id or previous_handle.event_id,
+            initial_mentioned=bool(previous_handle.initial_mentioned),
+            primary_quote_anchor_id=previous_handle.primary_quote_anchor_id or previous_handle.event_id,
             enabled=previous_handle.enabled,
             max_interrupts=previous_handle.max_interrupts,
             interrupt_count=interrupt_count,

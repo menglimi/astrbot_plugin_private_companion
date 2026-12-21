@@ -64,10 +64,12 @@ REPLY_COMPONENT_KINDS = frozenset({"reply"})
 MEDIA_PART_TYPES = frozenset({"image_url", "audio_url", "input_audio"})
 DEFAULT_WAIT_TIMEOUT_SECONDS = 180.0
 DEFAULT_MAX_LIVE_WAIT_TIMEOUT_SECONDS = 900.0
+DEFAULT_LIGHT_GROUP_WAIT_TIMEOUT_SECONDS = 45.0
 DEFAULT_HOST_POLL_INTERVAL_SECONDS = 0.05
 DEFAULT_IMAGE_REF_DEDUP_WINDOW_SECONDS = 180.0
 GROUP_MULTITARGET_MAX_SPEAKERS = 4
 GROUP_MULTITARGET_EXTRA = "_companion_v2_group_multitarget"
+HEAVY_TURN_EXTRA = "_companion_v2_heavy_turn"
 _IMAGE_REF_DEDUP_MAX_KEYS = 512
 _MAX_COMPONENT_DEPTH = 6
 _ACTIVE_FOLLOWUP_GUARDS: "weakref.WeakSet[CoreReplyFollowUpGuard]" = weakref.WeakSet()
@@ -658,6 +660,8 @@ class _ActiveTurn:
     event: Any
     owner_task: asyncio.Task[Any] | None
     is_media: bool
+    is_heavy: bool = False
+    heavy_reason: str = ""
     started: bool = False
     finished: bool = False
     on_turn_done: Callable[[Any, asyncio.Task[Any]], Any] | None = None
@@ -703,6 +707,7 @@ class CoreReplyFollowUpGuard:
         *,
         wait_timeout_seconds: float = DEFAULT_WAIT_TIMEOUT_SECONDS,
         max_live_wait_timeout_seconds: float | None = None,
+        light_group_wait_timeout_seconds: float = DEFAULT_LIGHT_GROUP_WAIT_TIMEOUT_SECONDS,
         host_poll_interval_seconds: float = DEFAULT_HOST_POLL_INTERVAL_SECONDS,
         image_ref_dedup_window_seconds: float = DEFAULT_IMAGE_REF_DEDUP_WINDOW_SECONDS,
         clock: Callable[[], float] = time.monotonic,
@@ -712,11 +717,14 @@ class CoreReplyFollowUpGuard:
     ) -> None:
         if type(wait_timeout_seconds) not in (int, float) or wait_timeout_seconds <= 0:
             raise ValueError("follow-up media wait timeout must be positive")
+        if type(light_group_wait_timeout_seconds) not in (int, float) or light_group_wait_timeout_seconds <= 0:
+            raise ValueError("light_group_wait_timeout_seconds must be positive")
         if type(host_poll_interval_seconds) not in (int, float) or host_poll_interval_seconds <= 0:
             raise ValueError("follow-up host poll interval must be positive")
         if type(image_ref_dedup_window_seconds) not in (int, float) or image_ref_dedup_window_seconds < 0:
             raise ValueError("image_ref_dedup_window_seconds must be non-negative")
         self._wait_timeout_seconds = float(wait_timeout_seconds)
+        self._light_group_wait_timeout_seconds = float(light_group_wait_timeout_seconds)
         if max_live_wait_timeout_seconds is None:
             self._max_live_wait_timeout_seconds = max(
                 self._wait_timeout_seconds * 5.0,
@@ -1353,6 +1361,83 @@ class CoreReplyFollowUpGuard:
             self._notify_group(turn.key[0])
         return True
 
+    def _is_live_host_runner_heavy(
+        self,
+        umo: str,
+        other_speaker_turns: list[_ActiveTurn],
+        *,
+        exclude_event: Any = None,
+    ) -> bool:
+        """Return True when the live host runner on ``umo`` is executing a marked heavy job."""
+        runner = self._resolve_host_runner(umo)
+        if not runner_is_live(runner, exclude_event=exclude_event):
+            return False
+        runner_event = _runner_event(runner)
+        if runner_event is not None:
+            getter = getattr(runner_event, "get_extra", None)
+            if callable(getter):
+                try:
+                    if getter(HEAVY_TURN_EXTRA):
+                        return True
+                except Exception:
+                    pass
+            if any(t.is_heavy and t.event is runner_event for t in other_speaker_turns):
+                return True
+        host_sender = event_sender_id(runner_event)
+        if host_sender:
+            sender_turns = [t for t in other_speaker_turns if t.key[1] == host_sender]
+            if sender_turns and all(t.is_heavy for t in sender_turns):
+                return True
+        return False
+
+    def mark_heavy_turn(self, event: Any, *, reason: str = "image_gen") -> bool:
+        """Promote an active turn to the heavy media lane so other group speakers are never stalled."""
+        if self._closed or event is None:
+            return False
+        setter = getattr(event, "set_extra", None)
+        if callable(setter):
+            try:
+                setter(HEAVY_TURN_EXTRA, {"heavy": True, "reason": str(reason or "heavy")})
+            except Exception:
+                pass
+        umo = event_umo(event)
+        sender_id = event_sender_id(event)
+        current_task = self._current_task()
+        candidate_keys: list[tuple[str, str]] = []
+        if umo and sender_id and (umo, sender_id) in self._keys:
+            candidate_keys.append((umo, sender_id))
+        else:
+            candidate_keys.extend(tuple(self._keys))
+
+        marked = False
+        for key in candidate_keys:
+            state = self._keys.get(key)
+            if state is None:
+                continue
+            key_changed = False
+            for turn in state.active_turns:
+                if turn.finished:
+                    continue
+                if turn.event is event or (
+                    current_task is not None and turn.owner_task is current_task
+                ):
+                    if not turn.is_heavy:
+                        turn.is_heavy = True
+                        turn.heavy_reason = str(reason or "heavy")
+                        turn.started = True
+                        key_changed = True
+                    marked = True
+            if key_changed:
+                self._notify(state)
+                self._notify_group(key[0])
+        if marked and umo:
+            logger.info(
+                "[CompanionV2] 群聊轮次进入重任务通道，释放其他群成员轻回复队列 umo=%s reason=%s",
+                umo,
+                reason or "heavy",
+            )
+        return marked
+
     def mark_agent_begin(self, event: Any) -> bool:
         """Mark an active turn as having entered AstrBot's agent runner.
 
@@ -1713,6 +1798,11 @@ class CoreReplyFollowUpGuard:
         same_sender_turns = [t for t in other_group_turns if t.key[1] == sender_id]
         other_speaker_turns = [t for t in other_group_turns if t.key[1] != sender_id]
         other_speaker_host = bool(host_live_any and (not host_sender or host_sender != sender_id))
+        blocking_other_turns = [t for t in other_speaker_turns if not t.is_heavy]
+        other_speaker_host_heavy = other_speaker_host and self._is_live_host_runner_heavy(
+            umo, other_speaker_turns, exclude_event=event,
+        )
+        blocking_other_host = other_speaker_host and not other_speaker_host_heavy
 
         group_waiters = self._group_waiters.get(umo)
         if group_waiters:
@@ -1740,13 +1830,16 @@ class CoreReplyFollowUpGuard:
         else:
             should_wait = (
                 has_group_queued
-                or bool(other_speaker_turns)
-                or other_speaker_host
+                or bool(blocking_other_turns)
+                or blocking_other_host
                 or has_unstarted_same_media
             )
 
         if not should_wait:
             had_active = bool(same_sender_turns) or (host_live_any and host_sender == sender_id)
+            bypassed_heavy = (not serialize_behind_active) and (
+                bool(other_speaker_turns) or other_speaker_host_heavy
+            )
             if is_media and image_fingerprints:
                 self.record_reference_image_sha256(umo, sender_id, image_fingerprints)
             self._register_active_turn(
@@ -1759,7 +1852,7 @@ class CoreReplyFollowUpGuard:
             return {
                 "waited": False,
                 "waited_ms": 0,
-                "reason": "immediate",
+                "reason": "heavy_lane_bypass" if bypassed_heavy else "immediate",
                 "media_kinds": media_kinds,
                 "had_active_turn": had_active,
                 "multitarget_slots": (),
@@ -1842,8 +1935,13 @@ class CoreReplyFollowUpGuard:
             )
 
         started_at = self._clock()
-        deadline = started_at + self._wait_timeout_seconds
-        live_hard_deadline = started_at + self._max_live_wait_timeout_seconds
+        if not serialize_behind_active and self._wait_timeout_seconds >= 60.0:
+            light_cap = min(self._wait_timeout_seconds, self._light_group_wait_timeout_seconds)
+            deadline = started_at + light_cap
+            live_hard_deadline = started_at + light_cap
+        else:
+            deadline = started_at + self._wait_timeout_seconds
+            live_hard_deadline = started_at + self._max_live_wait_timeout_seconds
         live_extensions = 0
         reason = "serialized"
         stopped = False
@@ -1909,8 +2007,10 @@ class CoreReplyFollowUpGuard:
                                 else "prior_turn_finished"
                             )
                             break
-                        # Same-sender text queued behind same-sender media that just began.
+                        # Same-sender text queued behind same-sender media that just began,
+                        # or lightweight text whose blocking peer entered the heavy media lane.
                         other_speaker_turns = [t for t in other_group_turns if t.key[1] != sender_id]
+                        blocking_other_turns = [t for t in other_speaker_turns if not t.is_heavy]
                         host_sender = (
                             self._live_host_runner_sender(umo, exclude_event=event)
                             if host_live_any
@@ -1919,13 +2019,27 @@ class CoreReplyFollowUpGuard:
                         other_speaker_host = bool(
                             host_live_any and (not host_sender or host_sender != sender_id)
                         )
+                        other_speaker_host_heavy = other_speaker_host and self._is_live_host_runner_heavy(
+                            umo, other_speaker_turns, exclude_event=event,
+                        )
+                        blocking_other_host = other_speaker_host and not other_speaker_host_heavy
                         same_sender_turns = [t for t in other_group_turns if t.key[1] == sender_id]
                         has_unstarted_media = any(
                             t.is_media and not t.started and not t.finished
                             for t in same_sender_turns
                         )
-                        if not other_speaker_turns and not other_speaker_host and not has_unstarted_media:
-                            reason = "prior_media_started"
+                        if not blocking_other_turns and not blocking_other_host and not has_unstarted_media:
+                            if other_speaker_turns or other_speaker_host_heavy:
+                                multitarget_slots = self._drain_group_multitarget_batch(
+                                    umo, waiter, waiters,
+                                )
+                                reason = (
+                                    "multitarget_batch"
+                                    if multitarget_slots
+                                    else "heavy_lane_bypass"
+                                )
+                            else:
+                                reason = "prior_media_started"
                             break
 
                 remaining = deadline - now
@@ -2390,6 +2504,26 @@ class CoreReplyFollowUpGuard:
         self._recent_image_refs.clear()
         for wake in group_wakes:
             wake.set()
+
+
+def mark_active_turn_heavy(event: Any, *, reason: str = "image_gen") -> bool:
+    """Mark an in-flight turn as heavy across all active follow-up guards."""
+    if event is None:
+        return False
+    setter = getattr(event, "set_extra", None)
+    if callable(setter):
+        try:
+            setter(HEAVY_TURN_EXTRA, {"heavy": True, "reason": str(reason or "heavy")})
+        except Exception:
+            pass
+    marked = False
+    for guard in tuple(_ACTIVE_FOLLOWUP_GUARDS):
+        try:
+            if guard.mark_heavy_turn(event, reason=reason):
+                marked = True
+        except Exception:
+            pass
+    return marked
 
 
 def evict_recalled_followup_waiters(scope_or_key: Any, message_id: Any) -> int:

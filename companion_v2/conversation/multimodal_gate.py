@@ -406,6 +406,7 @@ def detect_suppressor_signals(
     turn_intent_bundle: Any = None,
     prototype_router: SemanticPrototypeRouter | None = None,
     query_vector: Any = None,
+    modality: str = "all",
 ) -> tuple[str, ...]:
     """Tier 1 (0ms) zero-wordlist suppressor detector for stickers / random voice flips.
 
@@ -413,8 +414,10 @@ def detect_suppressor_signals(
     1. Pure syntax/structural checks (fenced code, code lines, JSON blocks, stack traces,
        lengthy structured Markdown replies).
     2. A-class hard safety crisis floor (``has_hard_crisis_signal``).
-    3. ``TurnIntentBundle.turn_posture`` (``serious``/``distressed``/``hostile``),
-       falling back offline to ``SemanticPrototypeRouter`` (Fail-Open).
+    3. ``TurnIntentBundle.turn_posture``: for spoken ``voice``, only ``hostile``
+       hard-mutes voice (``distressed``/``serious`` comfort keeps voice available);
+       for stickers/all, ``serious``/``distressed``/``hostile`` all suppress
+       lighthearted reactions. Falls back offline to ``SemanticPrototypeRouter`` (Fail-Open).
     """
     user = _normalize_gate_text(str(user_text or ""))
     reply = _normalize_gate_text(str(reply_text or ""))
@@ -431,10 +434,12 @@ def detect_suppressor_signals(
         tags.append("stack_trace")
 
     bundle = coerce_turn_intent_bundle(turn_intent_bundle)
+    normalized_modality = str(modality or "all").strip().lower()
     if has_hard_crisis_signal(combined_primary or intent_clean):
         tags.append("serious_conflict")
     elif bundle is not None and bundle.is_authoritative and bundle.has_head("turn_posture"):
-        if bundle.turn_posture in {"serious", "distressed", "hostile"}:
+        blocked_postures = {"hostile"} if normalized_modality == "voice" else {"serious", "distressed", "hostile"}
+        if bundle.turn_posture in blocked_postures:
             tags.append("serious_conflict")
     else:
         route = _route_offline_multimodal_intent(
@@ -554,6 +559,7 @@ def evaluate_voice_turn_gate(
         turn_intent_bundle=active_bundle,
         prototype_router=prototype_router,
         query_vector=query_vector,
+        modality="voice",
     )
     if tags:
         return GateDecision(
@@ -570,15 +576,6 @@ def evaluate_voice_turn_gate(
         return GateDecision(
             False,
             "laya_reply_form_image",
-            "laya_reply_form",
-            resolved_engine,
-            reply_form=reply_form,
-            elapsed_ms=elapsed(),
-        )
-    if reply_style == "serious":
-        return GateDecision(
-            False,
-            "laya_reply_style_serious",
             "laya_reply_form",
             resolved_engine,
             reply_form=reply_form,
@@ -655,11 +652,12 @@ def evaluate_voice_delivery_gate(
         turn_intent_bundle=active_bundle,
         prototype_router=prototype_router,
         query_vector=query_vector,
+        modality="voice",
     )
     if tags:
         # Preserve explicitly authored spoken spans outside fenced code ONLY when the
         # sole signal is a code block in a model-tagged reply (e.g. prose + short example),
-        # while still suppressing stack traces, technical troubleshooting, serious conflict,
+        # while still suppressing stack traces, technical troubleshooting, hostile conflict,
         # and lengthy structured explanations or plain-mode code reading.
         if authored_spans and set(tags) <= {"code_block", "lengthy_structured_explanation"}:
             masked_prose = _normalize_gate_text(mask_markdown_code(reply_text))
@@ -679,15 +677,6 @@ def evaluate_voice_delivery_gate(
         return GateDecision(
             False,
             "laya_reply_form_image",
-            "laya_reply_form",
-            resolved_engine,
-            reply_form=reply_form,
-            elapsed_ms=elapsed(),
-        )
-    if reply_style == "serious":
-        return GateDecision(
-            False,
-            "laya_reply_style_serious",
             "laya_reply_form",
             resolved_engine,
             reply_form=reply_form,

@@ -251,11 +251,24 @@ class PreFirstTokenSteeringTests(unittest.IsolatedAsyncioTestCase):
         stream_task = asyncio.create_task(send_managed_core_stream(event, slow_thinking_stream()))
         await asyncio.wait_for(thinking_entered.wait(), timeout=2.0)
 
-        # Explicit @bot from another participant in group ALSO triggers pre-first-token steering
-        decision = coordinator.try_interrupt(
+        # Cross-speaker @bot in group must NEVER hijack Alice's in-flight turn
+        cross_decision = coordinator.try_interrupt(
             "scope:group:10001",
             sender_id="u-bob",
             text="顺便帮我也加冰",
+            event_id="ev-bob",
+            explicit_mention_bot=True,
+        )
+        self.assertFalse(cross_decision.interrupted)
+        self.assertEqual(cross_decision.block_reason, SteeringBlockReason.UNRELATED_SENDER)
+        self.assertTrue(cross_decision.defer_to_next_turn)
+        self.assertFalse(handle.abort_signal.aborted)
+
+        # Same speaker (Alice) sending a supplement before first token cleanly steers
+        decision = coordinator.try_interrupt(
+            "scope:group:10001",
+            sender_id="u-alice",
+            text="对了帮我加冰",
             event_id="ev-2",
             explicit_mention_bot=True,
         )
@@ -603,7 +616,7 @@ class PreFirstTokenSteeringTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(d2.block_reason, SteeringBlockReason.MAX_INTERRUPTS_REACHED)
         self.assertTrue(d2.defer_to_next_turn)
 
-        # Supplement #3 -> ALSO BLOCKED by max_interrupts=1 (even with explicit @bot!)
+        # Supplement #3 from a DIFFERENT speaker (Bob) with @bot is strictly isolated
         d3 = coordinator.try_interrupt(
             "scope:group:hot-chat",
             sender_id="u-bob",
@@ -612,7 +625,7 @@ class PreFirstTokenSteeringTests(unittest.IsolatedAsyncioTestCase):
             explicit_mention_bot=True,
         )
         self.assertFalse(d3.interrupted)
-        self.assertEqual(d3.block_reason, SteeringBlockReason.MAX_INTERRUPTS_REACHED)
+        self.assertEqual(d3.block_reason, SteeringBlockReason.UNRELATED_SENDER)
         self.assertTrue(d3.defer_to_next_turn)
 
         release_attempt2.set()
@@ -624,7 +637,7 @@ class PreFirstTokenSteeringTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(emitted, ["最终回复：点杯奶茶\n加冰"])
         self.assertEqual(
             [item.text for item in outcome.deferred_supplements],
-            ["三分糖", "帮我也来一杯"],
+            ["三分糖"],
         )
 
     async def test_5_disabled_config_blocks_steering_and_schema_search_metadata_complete(self):
@@ -741,14 +754,28 @@ class PreFirstTokenSteeringTests(unittest.IsolatedAsyncioTestCase):
             initial_text="帮我查资料",
             event_id="m-1",
         )
-        # Bob (different sender, same group scope!) with explicit @bot steers via scope.key
-        decision = fake_session.try_steer_inflight_turn(
+        # Bob (different sender, same group scope) with explicit @bot must NOT hijack Alice's turn
+        bob_decision = fake_session.try_steer_inflight_turn(
             NS(),
             context=ctx_bob,
             speaker_id="bob",
             text="顺便也看下周三",
             event_id="m-2",
             explicit_mention_bot=True,
+            channel="group",
+        )
+        self.assertFalse(bob_decision.interrupted)
+        self.assertEqual(bob_decision.block_reason, SteeringBlockReason.UNRELATED_SENDER)
+        self.assertFalse(handle.abort_signal.aborted)
+
+        # Alice (same sender) cleanly steers via scope.key
+        decision = fake_session.try_steer_inflight_turn(
+            NS(),
+            context=ctx_alice,
+            speaker_id="alice",
+            text="顺便也看下周三",
+            event_id="m-3",
+            explicit_mention_bot=False,
             channel="group",
         )
         self.assertTrue(decision.interrupted)
