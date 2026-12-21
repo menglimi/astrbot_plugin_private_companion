@@ -1,6 +1,6 @@
 """Apply captured V2 group reply decorations at AstrBot's send boundary."""
 
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Mapping
 from datetime import datetime, timezone
 import logging
@@ -74,26 +74,34 @@ def is_structural_skip_control(text: str | None) -> bool:
 
 
 class GroupScrollDistanceTracker:
-    """Monotonic per-group message counter for adaptive scroll-distance auto-quoting.
+    """Monotonic per-group message counter and speaker history for adaptive quoting.
 
-    Clean-room implementation: tracks how many newer group messages have arrived
-    since a target message entered the pipeline so delayed replies automatically
-    attach ``Reply(id)`` once the target has scrolled away.
+    Tracks both how many newer group messages have arrived since a target message
+    entered the pipeline and whether any other participant spoke in between, so
+    group replies reliably attach ``Reply(id)`` whenever clarity requires it.
     """
 
-    def __init__(self, *, max_groups: int = _SCROLL_TRACKER_MAX_GROUPS) -> None:
+    def __init__(self, *, max_groups: int = _SCROLL_TRACKER_MAX_GROUPS, history_limit: int = 128) -> None:
         self._max_groups = max(16, int(max_groups))
+        self._history_limit = max(16, int(history_limit))
         self._seqs: OrderedDict[str, int] = OrderedDict()
+        self._history: dict[str, deque[tuple[int, str, bool]]] = {}
 
-    def observe_message(self, group_key: str) -> int:
+    def observe_message(self, group_key: str, *, sender_id: str = "", is_bot: bool = False) -> int:
         key = str(group_key or "").strip()
         if not key:
             return 0
         seq = self._seqs.get(key, 0) + 1
         self._seqs[key] = seq
         self._seqs.move_to_end(key)
+        history = self._history.get(key)
+        if history is None:
+            history = deque(maxlen=self._history_limit)
+            self._history[key] = history
+        history.append((seq, str(sender_id or "").strip(), bool(is_bot)))
         while len(self._seqs) > self._max_groups:
-            self._seqs.popitem(last=False)
+            evicted_key, _ = self._seqs.popitem(last=False)
+            self._history.pop(evicted_key, None)
         return seq
 
     def current_seq(self, group_key: str) -> int:
@@ -106,8 +114,37 @@ class GroupScrollDistanceTracker:
         current = self.current_seq(group_key)
         return max(0, current - int(inbound_seq))
 
+    def has_intervening_other_speaker(
+        self,
+        group_key: str,
+        *,
+        inbound_seq: int,
+        target_sender_id: str = "",
+    ) -> bool:
+        """Return True when any non-bot message from another speaker arrived after ``inbound_seq``."""
+        key = str(group_key or "").strip()
+        if not key or inbound_seq <= 0:
+            return False
+        current = self.current_seq(key)
+        if current <= inbound_seq:
+            return False
+        history = self._history.get(key)
+        if not history:
+            return False
+        # If more than history_limit messages scrolled past, conservatively treat as intervened.
+        if history[0][0] > inbound_seq + 1:
+            return True
+        normalized_target = str(target_sender_id or "").strip()
+        for seq, sender, is_bot in history:
+            if seq <= inbound_seq or is_bot:
+                continue
+            if not normalized_target or not sender or sender != normalized_target:
+                return True
+        return False
+
     def clear(self) -> None:
         self._seqs.clear()
+        self._history.clear()
 
 
 _GROUP_SCROLL_TRACKER = GroupScrollDistanceTracker()
@@ -138,8 +175,9 @@ def observe_group_arrival(event, context, message_id, received_at):
     key = _group_scope_key(context)
     if not key or not message_id:
         return
-    is_bot = str(event.get_sender_id()) == str(context.scope.account_id)
-    seq = _GROUP_SCROLL_TRACKER.observe_message(key)
+    sender_id = str(event.get_sender_id() or "").strip()
+    is_bot = sender_id == str(context.scope.account_id)
+    seq = _GROUP_SCROLL_TRACKER.observe_message(key, sender_id=sender_id, is_bot=is_bot)
     event.set_extra(GROUP_SCROLL_KEY_EXTRA, key)
     event.set_extra(GROUP_INBOUND_SEQ_EXTRA, seq)
     event.set_extra(
@@ -166,7 +204,42 @@ def _group_scroll_key(event, prepared):
 def observe_group_send(event, state, message_id):
     prepared = state.get("prepared")
     if message_id and isinstance(prepared, Mapping) and prepared.get("channel") == "group":
-        _GROUP_SCROLL_TRACKER.observe_message(_group_scroll_key(event, prepared))
+        _GROUP_SCROLL_TRACKER.observe_message(_group_scroll_key(event, prepared), is_bot=True)
+
+
+def _has_intervening_other_speaker(event, prepared, *, target_sender_id: str = "") -> bool:
+    """Return True when any other human group member spoke after the target message arrived."""
+    if isinstance(prepared, Mapping):
+        explicit = prepared.get("intervening_other_speaker")
+        if isinstance(explicit, bool):
+            return explicit
+    getter = getattr(event, "get_extra", None)
+    inbound_seq = (
+        prepared.get("group_inbound_seq")
+        if isinstance(prepared, Mapping) and type(prepared.get("group_inbound_seq")) is int
+        else (getter(GROUP_INBOUND_SEQ_EXTRA) if callable(getter) else None)
+    )
+    if type(inbound_seq) is not int or inbound_seq <= 0:
+        return False
+    group_key = _group_scroll_key(event, prepared)
+    if not group_key:
+        return False
+    resolved_target = str(target_sender_id or "").strip()
+    if not resolved_target and isinstance(prepared, Mapping):
+        native = prepared.get("native_input")
+        resolved_target = str(getattr(getattr(native, "principal", None), "native_account_id", "") or "").strip()
+    if not resolved_target:
+        sender_getter = getattr(event, "get_sender_id", None)
+        if callable(sender_getter):
+            try:
+                resolved_target = str(sender_getter() or "").strip()
+            except Exception:
+                resolved_target = ""
+    return _GROUP_SCROLL_TRACKER.has_intervening_other_speaker(
+        group_key,
+        inbound_seq=inbound_seq,
+        target_sender_id=resolved_target,
+    )
 def _resolve_scrolled_distance_and_elapsed(event, prepared, *, now: float | None = None) -> tuple[int, float]:
     """Compute how many group messages scrolled past and elapsed seconds since arrival."""
     scrolled = 0
@@ -417,16 +490,20 @@ def should_force_clarity_group_quote(
     target_distance: int,
     target_elapsed_seconds: float,
     is_multitarget_route: bool,
+    intervening_other_speaker: bool = False,
     distance_threshold: int = DEFAULT_CLARITY_FORCE_QUOTE_DISTANCE,
     elapsed_threshold: float = DEFAULT_CLARITY_FORCE_QUOTE_ELAPSED_SECONDS,
 ) -> bool:
     """Return True when group clarity requires a first-bubble ``Reply(id)`` fallback.
 
     Guards probabilistic quoting against ambiguous unquoted replies when:
+    - Any other group participant spoke between the target message and our reply; OR
     - High intervening chatter pushed the target >= 8 messages back; OR
     - Response delay reached >= 60 seconds since the target message arrived; OR
     - A merged multi-target turn switches between distinct speakers.
     """
+    if intervening_other_speaker:
+        return True
     if is_multitarget_route:
         return True
     if distance_threshold > 0 and int(target_distance) >= int(distance_threshold):
@@ -703,8 +780,15 @@ def prepare_core_reply_outbound_message(
             alias_distance = max(0, meta_entry["distance_from_latest"])
 
     anchor_id = ""
+    steering_anchor = (
+        str(prepared.get("steering_quote_anchor_id") or "").strip()
+        if isinstance(prepared, Mapping) and prepared.get("steering_rerun")
+        else ""
+    )
     if alias_resolved_id:
         anchor_id = alias_resolved_id
+    elif steering_anchor and (not isinstance(route, Mapping) or route.get("single")):
+        anchor_id = steering_anchor
     elif inputs and inputs[0][0]:
         anchor_id = str(inputs[0][0]).strip()
     elif (not isinstance(route, Mapping) or route.get("valid")):
@@ -815,10 +899,21 @@ def prepare_core_reply_outbound_message(
             int(target_distance or 0),
             (alias_distance + scrolled) if alias_distance is not None else scrolled,
         )
+        route_sender = (
+            str(route.get("sender_id") or "").strip()
+            if isinstance(route, Mapping) and route.get("valid")
+            else (str(inputs[0][1]).strip() if inputs and inputs[0][1] else "")
+        )
+        intervening_other_speaker = _has_intervening_other_speaker(
+            event,
+            prepared,
+            target_sender_id=route_sender,
+        )
         if should_force_clarity_group_quote(
             target_distance=effective_clarity_distance,
             target_elapsed_seconds=target_elapsed,
             is_multitarget_route=is_multitarget_route,
+            intervening_other_speaker=intervening_other_speaker,
         ):
             clarity_forced_quote = anchor_id
 

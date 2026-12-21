@@ -1888,6 +1888,8 @@ class CoreReplyToolSession:
                     from .core_reply_image_delivery import observe_generated_image_publication
                     observe_generated_image_publication(self, arguments)
                 if action in IMAGE_ACTIONS:
+                    from .core_reply_followup_guard import mark_active_turn_heavy
+                    mark_active_turn_heavy(self.event, reason=action)
                     from .native_extensions.image_enrichment import image_enrichment_context
                     with image_enrichment_context(self.prepared, self.context, guided_action=guided_action):
                         result = await executor_for(self.application).execute(self, call_id, action, arguments)

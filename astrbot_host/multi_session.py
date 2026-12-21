@@ -2461,6 +2461,8 @@ class MultiHostSession:
                             origin_key=context.key,
                             event=event,
                             event_id=captured.event_id,
+                            initial_mentioned=bool((group_admission or {}).get("mentioned")),
+                            primary_quote_anchor_id=captured.event_id,
                             enabled=steering_enabled,
                             tool_executor=tool_executor,
                         )
@@ -2474,6 +2476,8 @@ class MultiHostSession:
                     trigger = (group_admission or {}).get("trigger_facts")
                     group_trigger = dict(trigger if trigger is not None else
                                          group_trigger_facts(event, context.scope.account_id))
+                    if steering_rerun and steering_handle is not None and steering_handle.initial_mentioned:
+                        group_trigger["mentioned"] = True
                     # The captured skeleton retains mentions and media placeholders;
                     # the memory text below intentionally contains only plain words.
                     group_trigger["bare_mention"] = (group_trigger["mentioned"]
@@ -2619,7 +2623,8 @@ class MultiHostSession:
                         )
                 if steering_handle is not None:
                     steering_handle.enabled = steering_enabled
-                    steering_handle.initial_text = captured.text
+                    if not steering_rerun:
+                        steering_handle.initial_text = captured.text
                 channel = "group" if context.scope.kind is ScopeKind.GROUP else "private"
                 laya_turn_bundle = None
                 laya_bundle_decision = None
@@ -3052,7 +3057,9 @@ class MultiHostSession:
                     "pre_first_token_steering_enabled": steering_enabled,
                     **({"steering_handle": steering_handle} if steering_handle is not None else {}),
                     **({"steering_rerun": True, "steering_merged_text": steering_merged_text,
-                        "steering_interrupt_count": steering_handle.interrupt_count}
+                        "steering_interrupt_count": steering_handle.interrupt_count,
+                        **({"steering_quote_anchor_id": steering_handle.primary_quote_anchor_id}
+                           if steering_handle.primary_quote_anchor_id else {})}
                        if steering_rerun and steering_handle is not None else {}),
                     "context_materials": context_materials,
                     "preparation_steps": preparation_steps,

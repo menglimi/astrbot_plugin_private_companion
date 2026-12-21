@@ -1372,6 +1372,11 @@ _FENCE_PREFIX_RE = re.compile(r"^[ \t]*(?:>[ \t]*)*(?:`*|~*)\Z")
 _FENCE_OPEN_RE = re.compile(r"^[ \t]*(?:>[ \t]*)*(`{3,}|~{3,})([^\r\n]*)\Z")
 _FENCE_CLOSE_RE = re.compile(r"^[ \t]*(?:>[ \t]*)*(`{3,}|~{3,})[ \t]*\Z")
 _FENCE_LINE_MAX_HOLD = 128
+_STREAM_UNCLOSED_CONTROL_TAIL_RE = re.compile(
+    r"(?:[<＜]\s*/?\s*(?:pc_(?:tts|meta|reply|reaction(?:_expression)?)|voice|audio|speak|speech)\b[^>\n]*|"
+    r"[\[［][^\]］\n]{1,48})\Z",
+    re.I,
+)
 
 
 class _StreamingCueStripper:
@@ -1479,11 +1484,13 @@ class _StreamingCueStripper:
             self._emitted_non_ws = True
         out.append(text)
 
-    def flush(self) -> str:
+    def flush(self, *, eof: bool = False) -> str:
         if not self._pending:
             return ""
         pending = self._pending
         self._pending = ""
+        if eof and _STREAM_UNCLOSED_CONTROL_TAIL_RE.fullmatch(pending.strip()):
+            return ""
         out: list[str] = []
         self._append_cleaned(out, pending)
         return "".join(out)
@@ -1570,8 +1577,8 @@ class _StreamingVoiceProtocolFilter:
         if cleaned:
             self._emit_visible(out, cleaned)
 
-    def _flush_body_stripper(self, out: list[str]) -> None:
-        tail = self._body_stripper.flush()
+    def _flush_body_stripper(self, out: list[str], *, eof: bool = False) -> None:
+        tail = self._body_stripper.flush(eof=eof)
         if tail:
             self._emit_visible(out, tail)
 
@@ -1678,9 +1685,9 @@ class _StreamingVoiceProtocolFilter:
             else:
                 self._emit_body_prose(out, candidate)
 
-    def _flush_body(self, out: list[str]) -> None:
+    def _flush_body(self, out: list[str], *, eof: bool = False) -> None:
         self._flush_fence_buf(out, eof=True)
-        self._flush_body_stripper(out)
+        self._flush_body_stripper(out, eof=eof)
 
     def _resolve_pending_fallback(self, out: list[str], *, force: bool = False) -> None:
         pending = self._pending_fallback
@@ -1716,7 +1723,7 @@ class _StreamingVoiceProtocolFilter:
                 return
             if has_kana or len(stripped) >= 16 or force:
                 self._pending_fallback = None
-                self._flush_body(out)
+                self._flush_body(out, eof=force)
                 fallback = visible_speech(pending["raw"]).strip()
                 if fallback:
                     self._anchor_span(pending["span_index"], self._visible_len)
@@ -1725,7 +1732,7 @@ class _StreamingVoiceProtocolFilter:
                 return
         elif force:
             self._pending_fallback = None
-            self._flush_body(out)
+            self._flush_body(out, eof=True)
             fallback = visible_speech(pending["raw"]).strip()
             if fallback:
                 self._anchor_span(pending["span_index"], self._visible_len)
@@ -1749,19 +1756,23 @@ class _StreamingVoiceProtocolFilter:
         if not self._translate:
             stripper = active.get("stripper")
             if stripper is not None:
-                rem = stripper.flush()
+                rem = stripper.flush(eof=at_eof)
                 if rem:
                     self._emit_visible(out, rem)
         if spoken.strip():
+            spoken_vis = visible_speech(spoken).strip()
+            spoken_lang = lang or detected_speech_language(spoken_vis)
+            # A missing closing tag is a protocol boundary. Complete utterances,
+            # including short ones without punctuation, retain normal fallback.
+            if at_eof and self._translate and spoken_lang != "zh":
+                return
             span_index = len(self._voice_spans)
             spoken_out = wrap_authored_speech(spoken, lang=lang, cue=active.get("cue"))
             self._voice_spans.append((active["start"], spoken_out, lang, singing))
             if singing:
                 self._voice_singing = True
             if self._translate:
-                spoken_vis = visible_speech(spoken).strip()
-                spoken_lang = lang or detected_speech_language(spoken_vis)
-                if spoken_lang == "zh" or at_eof:
+                if spoken_lang == "zh":
                     if spoken_vis:
                         self._anchor_span(span_index, self._visible_len)
                         self._emit_visible(out, spoken_vis)
@@ -1901,7 +1912,7 @@ class _StreamingVoiceProtocolFilter:
             self._consume_inner_output(inner_tail, out)
         self._close_active_voice(out, at_eof=True)
         self._resolve_pending_fallback(out, force=True)
-        self._flush_body(out)
+        self._flush_body(out, eof=True)
         return "".join(out)
 
     def finish_routed(self) -> list[tuple[str, Any]]:
