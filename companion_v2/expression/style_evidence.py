@@ -124,8 +124,13 @@ def _trim(value, maximum=DEFAULT_SAMPLE_CHARS):
     return value if len(value) <= maximum else value[:maximum]
 
 
+def canonicalize_expression_sample_text(raw_text, *, top_level_text_only=False, sample_chars=DEFAULT_SAMPLE_CHARS):
+    """Single source of truth for expression sample normalization across prepare and validate."""
+    return _trim(_input_material(raw_text, top_level_text_only), sample_chars)
+
+
 def _input_material(raw_text, top_level_text_only):
-    return extract_top_level_user_plain_text(raw_text) if top_level_text_only else raw_text
+    return extract_top_level_user_plain_text(raw_text) if top_level_text_only else str(raw_text or "")
 
 
 class ExpressionSampleCatalog:
@@ -343,8 +348,11 @@ class ExpressionSampleCatalog:
             if member_ids is not None and event.principal.native_account_id not in member_ids:
                 continue
             content_hash = digest(raw_text)
-            text = _input_material(raw_text, top_level_text_only)
-            text = _trim(text, sample_chars)
+            text = canonicalize_expression_sample_text(
+                raw_text,
+                top_level_text_only=top_level_text_only,
+                sample_chars=sample_chars,
+            )
             if text:
                 sample = StyleSample(self.input_handle(event), text, event.principal.native_account_id,
                                      event.received_at, row["input_sequence"], content_hash)
@@ -533,7 +541,7 @@ class ExpressionSampleCatalog:
         return [descriptions[handle] for handle in requested]
 
     async def describe_handles_async(self, handles, opened_at, closed_at, context, at, *,
-                                     source_kind=REPLY_SAMPLE_SOURCE, durable=False):
+                                     source_kind=REPLY_SAMPLE_SOURCE, durable=False, top_level_text_only=False):
         """Offload ``describe_handles`` SQLite evidence verification off the event loop."""
         return await asyncio.to_thread(
             self.describe_handles,
@@ -544,6 +552,7 @@ class ExpressionSampleCatalog:
             at,
             source_kind=source_kind,
             durable=durable,
+            top_level_text_only=top_level_text_only,
         )
 
     async def resolve_handles_async(self, handles, opened_at, closed_at, context, at, *,
@@ -559,7 +568,8 @@ class ExpressionSampleCatalog:
             source_kind=source_kind,
         )
 
-    async def new_inputs_async(self, context, at, *, after_sequence=0, window_hours=720, member_ids=None):
+    async def new_inputs_async(self, context, at, *, after_sequence=0, window_hours=720, member_ids=None,
+                               top_level_text_only=True):
         """Offload ``new_inputs`` SQLite scan off the event loop."""
         return await asyncio.to_thread(
             self.new_inputs,
@@ -568,9 +578,11 @@ class ExpressionSampleCatalog:
             after_sequence=after_sequence,
             window_hours=window_hours,
             member_ids=member_ids,
+            top_level_text_only=top_level_text_only,
         )
 
-    async def inspect_inputs_async(self, context, at, *, window_hours, sample_chars, member_ids=None):
+    async def inspect_inputs_async(self, context, at, *, window_hours, sample_chars, member_ids=None,
+                                   top_level_text_only=True):
         """Offload ``inspect_inputs`` SQLite scan off the event loop."""
         return await asyncio.to_thread(
             self.inspect_inputs,
@@ -579,6 +591,7 @@ class ExpressionSampleCatalog:
             window_hours=window_hours,
             sample_chars=sample_chars,
             member_ids=member_ids,
+            top_level_text_only=top_level_text_only,
         )
 
     async def collect_async(self, context, at, **kwargs):

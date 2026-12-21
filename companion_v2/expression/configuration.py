@@ -60,7 +60,8 @@ DEFAULTS = {
     "min_samples": 2,
     "group_min_samples": 20,
     "sample_chars": 300,
-    "active_signal_limit": 60,
+    "active_signal_limit": 200,
+    "auto_eviction_enabled": True,
     "rules_per_turn": 2,
     "minimum_confidence": 0.65,
     "payload_chars": 4000,
@@ -97,7 +98,7 @@ SCOPED_FIELDS = frozenset(("group_member_mode", "group_member_ids"))
 ROLE_DEFAULTS = {name: value for name, value in DEFAULTS.items() if name not in SCOPED_FIELDS}
 BOOLEAN_FIELDS = ("private_learning_enabled", "group_learning_enabled", "private_application_enabled",
                   "group_application_enabled", "sample_review_enabled", "style_review_enabled",
-                  "auto_adopt_enabled", "mmr_diversity_enabled", "top_level_text_only")
+                  "auto_adopt_enabled", "auto_eviction_enabled", "mmr_diversity_enabled", "top_level_text_only")
 ROLE_BOOLEAN_FIELDS = tuple(name for name in BOOLEAN_FIELDS if name not in SCOPED_FIELDS)
 TEXT_FIELDS = {"learning_mode": 16}
 GROUP_TEXT_FIELDS = {"group_member_mode": 16, "group_member_ids": 4000}
@@ -485,6 +486,7 @@ class ExpressionLearningSettings:
     minimum_confidence: float = 0.65
     auto_adopt_enabled: bool = False
     auto_adopt_min_confidence: float = 0.85
+    auto_eviction_enabled: bool = True
     demoted_release_hours: int = 120
     mmr_diversity_enabled: bool = True
     top_level_text_only: bool = True

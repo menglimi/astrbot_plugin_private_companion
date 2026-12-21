@@ -183,7 +183,7 @@ class ExpressionDurableEvidenceTests(GroupFixture, unittest.IsolatedAsyncioTestC
         self.assertEqual(item["expression"]["pattern"], "一句话说完")
         self.assertEqual(item["evidence_reset_at"], stamp(self.clock.now()))
         self.assertTrue(item["can_revise"])
-        self.assertEqual(item["actions"], ["retire"])
+        self.assertEqual(item["actions"], ["retire", "pin"])
 
     async def test_withdrawn_evidence_keeps_the_rule_text_but_marks_it_unreadable(self):
         context, event, handle, reference, closed_at = await self.adopted_rule()

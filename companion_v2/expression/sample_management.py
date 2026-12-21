@@ -16,7 +16,8 @@ class ExpressionSampleManagement:
         policy = read_settings(self.runtime, context)
         samples = self.samples.inspect_inputs(context, at, window_hours=policy.window_hours,
             sample_chars=policy.sample_chars,
-            member_ids=policy.selected_members if context.scope.kind is ScopeKind.GROUP else None)
+            member_ids=policy.selected_members if context.scope.kind is ScopeKind.GROUP else None,
+            top_level_text_only=policy.top_level_text_only)
         return policy, samples
 
     @staticmethod
