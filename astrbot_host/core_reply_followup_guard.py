@@ -65,11 +65,16 @@ MEDIA_PART_TYPES = frozenset({"image_url", "audio_url", "input_audio"})
 DEFAULT_WAIT_TIMEOUT_SECONDS = 180.0
 DEFAULT_MAX_LIVE_WAIT_TIMEOUT_SECONDS = 900.0
 DEFAULT_LIGHT_GROUP_WAIT_TIMEOUT_SECONDS = 45.0
+DEFAULT_LIGHT_GROUP_LIVE_HARD_TIMEOUT_SECONDS = 300.0
+DEFAULT_PASSIVE_STALENESS_TTL_SECONDS = 90.0
+DEFAULT_PASSIVE_STALENESS_MIN_NEWER_MESSAGES = 3
+DEFAULT_DELAYED_MENTION_AGE_NOTICE_SECONDS = 180.0
 DEFAULT_HOST_POLL_INTERVAL_SECONDS = 0.05
 DEFAULT_IMAGE_REF_DEDUP_WINDOW_SECONDS = 180.0
 GROUP_MULTITARGET_MAX_SPEAKERS = 4
 GROUP_MULTITARGET_EXTRA = "_companion_v2_group_multitarget"
 HEAVY_TURN_EXTRA = "_companion_v2_heavy_turn"
+DELAYED_TURN_AGE_EXTRA = "_companion_v2_delayed_turn_age"
 _IMAGE_REF_DEDUP_MAX_KEYS = 512
 _MAX_COMPONENT_DEPTH = 6
 _ACTIVE_FOLLOWUP_GUARDS: "weakref.WeakSet[CoreReplyFollowUpGuard]" = weakref.WeakSet()
@@ -184,10 +189,14 @@ def event_media_kinds(event: Any) -> tuple[str, ...]:
                 chain = _attr_or_key(part, "chain")
                 if isinstance(chain, (list, tuple)) and chain:
                     visit(chain, quoted=True, depth=depth + 1)
-                elif _nonempty_identifier(_attr_or_key(part, "id")):
-                    # A reply-id-only payload can still carry quoted images or
-                    # files resolved later by AstrBot's build_main_agent.
-                    found.append("reply_unresolved")
+                elif not quoted and _nonempty_identifier(_attr_or_key(part, "id")):
+                    # Nested 2nd-hop replies (quoted=True) are truncated by
+                    # OneBot adapters (get_reply=False) and are NOT unresolved
+                    # media on the outer message. Top-level replies whose text
+                    # is already resolved are also plain text.
+                    reply_text = _attr_or_key(part, "message_str") or _attr_or_key(part, "text")
+                    if not (isinstance(reply_text, str) and reply_text.strip()):
+                        found.append("reply_unresolved")
 
     visit(_event_messages(event), quoted=False, depth=0)
 
@@ -668,6 +677,194 @@ class _ActiveTurn:
     _done_callback: Callable[[asyncio.Task[Any]], Any] | None = None
 
 
+def _event_is_explicit_group_mention(event: Any) -> bool:
+    """Return True when a group event explicitly @-mentions the bot (vs passive/ambient followup)."""
+    if event is None:
+        return False
+    getter = getattr(event, "get_extra", None)
+    if callable(getter):
+        try:
+            core = getter("_companion_v2_core_reply_context")
+        except Exception:
+            core = None
+        prepared = core.get("prepared") if isinstance(core, Mapping) else None
+        if isinstance(prepared, Mapping):
+            admission = prepared.get("group_admission")
+            if isinstance(admission, Mapping):
+                if "mentioned" in admission:
+                    return bool(admission.get("mentioned"))
+                if str(admission.get("reason") or "").strip() == "explicit_mention":
+                    return True
+            if prepared.get("voice_primary_mention"):
+                return True
+    if getattr(event, "is_at_or_wake_command", False):
+        return True
+    bot_id = ""
+    self_getter = getattr(event, "get_self_id", None)
+    if callable(self_getter):
+        try:
+            bot_id = str(self_getter() or "").strip()
+        except Exception:
+            bot_id = ""
+    if not bot_id:
+        bot_id = str(getattr(getattr(event, "message_obj", None), "self_id", "") or "").strip()
+    for part in _event_messages(event):
+        kind = _component_kind(part)
+        if kind == "atall":
+            return True
+        if kind != "at":
+            continue
+        target = str(_attr_or_key(part, "qq", "") or _attr_or_key(part, "account", "") or "").strip()
+        if not target:
+            continue
+        if target.lower() == "all":
+            return True
+        if bot_id and target == bot_id:
+            return True
+    return False
+
+
+def _event_group_scroll_info(event: Any, umo: str) -> tuple[str, int]:
+    """Read group scroll key and inbound sequence attached by GroupScrollDistanceTracker."""
+    scroll_key = ""
+    inbound_seq = 0
+    getter = getattr(event, "get_extra", None)
+    if callable(getter):
+        try:
+            from .core_reply_outbound import GROUP_INBOUND_SEQ_EXTRA, GROUP_SCROLL_KEY_EXTRA
+            raw_key = getter(GROUP_SCROLL_KEY_EXTRA)
+            raw_seq = getter(GROUP_INBOUND_SEQ_EXTRA)
+        except Exception:
+            raw_key = None
+            raw_seq = None
+        if isinstance(raw_key, str) and raw_key.strip():
+            scroll_key = raw_key.strip()
+        if type(raw_seq) is int and raw_seq > 0:
+            inbound_seq = raw_seq
+        if not scroll_key or inbound_seq <= 0:
+            try:
+                core = getter("_companion_v2_core_reply_context")
+            except Exception:
+                core = None
+            prepared = core.get("prepared") if isinstance(core, Mapping) else None
+            if isinstance(prepared, Mapping):
+                if not scroll_key:
+                    p_key = prepared.get("group_scroll_key")
+                    if isinstance(p_key, str) and p_key.strip():
+                        scroll_key = p_key.strip()
+                if inbound_seq <= 0:
+                    p_seq = prepared.get("group_inbound_seq")
+                    if type(p_seq) is int and p_seq > 0:
+                        inbound_seq = p_seq
+    if not scroll_key:
+        scroll_key = str(umo or "").strip()
+    return scroll_key, inbound_seq
+
+
+def _format_delay_age_notice(waited_seconds: float) -> tuple[int, str]:
+    delay_minutes = max(1, int(round(max(0.0, float(waited_seconds)) / 60.0)))
+    return delay_minutes, f"[延迟 {delay_minutes} 分钟]"
+
+
+def _prepend_delay_notice_to_text(text: str, notice: str) -> str:
+    body = str(text or "").strip()
+    if not notice:
+        return body
+    if not body:
+        return notice
+    if body.startswith(notice) or body.startswith("[延迟 "):
+        return body
+    return f"{notice} {body}"
+
+
+def _attach_delayed_turn_age_notice(event: Any, waited_seconds: float) -> str:
+    """Attach compact ``[延迟 X 分钟]`` age metadata onto a delayed group @ turn (0 system_prompt bytes)."""
+    delay_minutes, notice = _format_delay_age_notice(waited_seconds)
+    if event is None:
+        return notice
+    setter = getattr(event, "set_extra", None)
+    if callable(setter):
+        try:
+            setter(
+                DELAYED_TURN_AGE_EXTRA,
+                {
+                    "waited_seconds": round(max(0.0, float(waited_seconds)), 1),
+                    "delay_minutes": delay_minutes,
+                    "notice": notice,
+                },
+            )
+        except Exception:
+            pass
+    try:
+        current = str(getattr(event, "message_str", "") or "").strip()
+        if current:
+            event.message_str = _prepend_delay_notice_to_text(current, notice)
+    except Exception:
+        pass
+    message_obj = getattr(event, "message_obj", None)
+    if message_obj is not None:
+        try:
+            cur_obj = str(getattr(message_obj, "message_str", "") or "").strip()
+            if cur_obj:
+                message_obj.message_str = _prepend_delay_notice_to_text(cur_obj, notice)
+        except Exception:
+            pass
+        chain = getattr(message_obj, "message", None)
+        if isinstance(chain, list):
+            for part in chain:
+                if _component_kind(part) in {"plain", "text"}:
+                    part_text = _attr_or_key(part, "text", "")
+                    if isinstance(part_text, str) and part_text.strip():
+                        try:
+                            part.text = _prepend_delay_notice_to_text(part_text, notice)
+                        except Exception:
+                            pass
+                        break
+    getter = getattr(event, "get_extra", None)
+    if callable(getter):
+        try:
+            from .core_reply import CORE_REPLY_CONTEXT_EXTRA
+            core = getter(CORE_REPLY_CONTEXT_EXTRA)
+            if isinstance(core, dict):
+                prepared = core.get("prepared")
+                if isinstance(prepared, dict):
+                    prev_text = str(prepared.get("text") or "").strip()
+                    if prev_text:
+                        prepared["text"] = _prepend_delay_notice_to_text(prev_text, notice)
+                    native = prepared.get("native_input")
+                    if native is not None and hasattr(native, "text"):
+                        prev_native = str(getattr(native, "text", "") or "").strip()
+                        if prev_native:
+                            try:
+                                setattr(native, "text", _prepend_delay_notice_to_text(prev_native, notice))
+                            except Exception:
+                                pass
+        except Exception:
+            pass
+    return notice
+
+
+def _suppress_expired_waiter_event(event: Any) -> None:
+    """Safely mark an expired passive waiter suppressed so host core never replies."""
+    if event is None:
+        return
+    try:
+        from .event_routing import suppress_default_reply
+        suppress_default_reply(event)
+    except Exception:
+        call_llm = getattr(event, "should_call_llm", None)
+        if callable(call_llm):
+            try:
+                call_llm(True)
+            except Exception:
+                pass
+        else:
+            try:
+                event.call_llm = True
+            except Exception:
+                pass
+
+
 @dataclass
 class _QueuedWaiter:
     seq: int
@@ -685,9 +882,17 @@ class _QueuedWaiter:
     image_locators: tuple[Any, ...] = ()
     channel: str = ""
     image_fingerprints: tuple[str, ...] = ()
+    explicit_mention: bool = False
+    enqueued_at: float = 0.0
+    inbound_scroll_key: str = ""
+    inbound_seq: int = 0
+    guard_arrival_seq: int = 0
     absorbed_by_leader: bool = False
     superseded_duplicate: bool = False
     recalled: bool = False
+    stale_expired: bool = False
+    bypassed_once: bool = False
+    yielding_to_batch: bool = False
     folded_message_ids: list[str] = field(default_factory=list)
     folded_texts: list[str] = field(default_factory=list)
 
@@ -708,6 +913,10 @@ class CoreReplyFollowUpGuard:
         wait_timeout_seconds: float = DEFAULT_WAIT_TIMEOUT_SECONDS,
         max_live_wait_timeout_seconds: float | None = None,
         light_group_wait_timeout_seconds: float = DEFAULT_LIGHT_GROUP_WAIT_TIMEOUT_SECONDS,
+        light_group_live_hard_timeout_seconds: float | None = None,
+        passive_staleness_ttl_seconds: float = DEFAULT_PASSIVE_STALENESS_TTL_SECONDS,
+        passive_staleness_min_newer_messages: int = DEFAULT_PASSIVE_STALENESS_MIN_NEWER_MESSAGES,
+        delayed_mention_age_notice_seconds: float = DEFAULT_DELAYED_MENTION_AGE_NOTICE_SECONDS,
         host_poll_interval_seconds: float = DEFAULT_HOST_POLL_INTERVAL_SECONDS,
         image_ref_dedup_window_seconds: float = DEFAULT_IMAGE_REF_DEDUP_WINDOW_SECONDS,
         clock: Callable[[], float] = time.monotonic,
@@ -719,6 +928,12 @@ class CoreReplyFollowUpGuard:
             raise ValueError("follow-up media wait timeout must be positive")
         if type(light_group_wait_timeout_seconds) not in (int, float) or light_group_wait_timeout_seconds <= 0:
             raise ValueError("light_group_wait_timeout_seconds must be positive")
+        if type(passive_staleness_ttl_seconds) not in (int, float) or passive_staleness_ttl_seconds < 0:
+            raise ValueError("passive_staleness_ttl_seconds must be non-negative")
+        if type(passive_staleness_min_newer_messages) is not int or passive_staleness_min_newer_messages < 0:
+            raise ValueError("passive_staleness_min_newer_messages must be a non-negative int")
+        if type(delayed_mention_age_notice_seconds) not in (int, float) or delayed_mention_age_notice_seconds < 0:
+            raise ValueError("delayed_mention_age_notice_seconds must be non-negative")
         if type(host_poll_interval_seconds) not in (int, float) or host_poll_interval_seconds <= 0:
             raise ValueError("follow-up host poll interval must be positive")
         if type(image_ref_dedup_window_seconds) not in (int, float) or image_ref_dedup_window_seconds < 0:
@@ -734,6 +949,26 @@ class CoreReplyFollowUpGuard:
             if type(max_live_wait_timeout_seconds) not in (int, float) or max_live_wait_timeout_seconds < self._wait_timeout_seconds:
                 raise ValueError("max_live_wait_timeout_seconds must be >= wait_timeout_seconds")
             self._max_live_wait_timeout_seconds = float(max_live_wait_timeout_seconds)
+        if light_group_live_hard_timeout_seconds is None:
+            default_light_live = (
+                DEFAULT_LIGHT_GROUP_LIVE_HARD_TIMEOUT_SECONDS
+                if self._wait_timeout_seconds >= 60.0
+                else self._max_live_wait_timeout_seconds
+            )
+            self._light_group_live_hard_timeout_seconds = min(
+                self._max_live_wait_timeout_seconds,
+                max(self._light_group_wait_timeout_seconds, default_light_live),
+            )
+        else:
+            if (
+                type(light_group_live_hard_timeout_seconds) not in (int, float)
+                or light_group_live_hard_timeout_seconds <= 0
+            ):
+                raise ValueError("light_group_live_hard_timeout_seconds must be positive")
+            self._light_group_live_hard_timeout_seconds = float(light_group_live_hard_timeout_seconds)
+        self._passive_staleness_ttl_seconds = float(passive_staleness_ttl_seconds)
+        self._passive_staleness_min_newer_messages = int(passive_staleness_min_newer_messages)
+        self._delayed_mention_age_notice_seconds = float(delayed_mention_age_notice_seconds)
         self._host_poll_interval_seconds = float(host_poll_interval_seconds)
         self._image_ref_dedup_window_seconds = float(image_ref_dedup_window_seconds)
         self._clock = clock
@@ -757,6 +992,7 @@ class CoreReplyFollowUpGuard:
         self._group_wakes: dict[str, asyncio.Event] = {}
         self._recent_image_refs: OrderedDict[tuple[str, str, str], float] = OrderedDict()
         self._group_live_progress: dict[str, tuple[int, tuple[Any, ...], float]] = {}
+        self._group_arrival_seq: dict[str, int] = {}
         self._seq = 0
         self._closed = False
         _ACTIVE_FOLLOWUP_GUARDS.add(self)
@@ -885,6 +1121,7 @@ class CoreReplyFollowUpGuard:
         if waiters is not None and not waiters:
             self._group_waiters.pop(umo, None)
             self._group_live_progress.pop(umo, None)
+            self._group_arrival_seq.pop(umo, None)
             previous = self._group_wakes.pop(umo, None)
             if previous is not None:
                 previous.set()
@@ -1102,6 +1339,7 @@ class CoreReplyFollowUpGuard:
                 continue
             if (
                 waiter.recalled
+                or waiter.stale_expired
                 or waiter.absorbed_by_leader
                 or waiter.superseded_duplicate
                 or _event_stopped_or_suppressed(waiter.event)
@@ -1153,12 +1391,16 @@ class CoreReplyFollowUpGuard:
         followup_text = (text if isinstance(text, str) else _event_plain_text(event)).strip()
         if not followup_text:
             return None
-        target.text = f"{target.text}\n{followup_text}".strip() if target.text else followup_text
-        target.folded_texts.append(followup_text)
+        existing_lines = [line.strip() for line in target.text.splitlines() if line.strip()]
+        if followup_text not in existing_lines:
+            target.text = f"{target.text}\n{followup_text}".strip() if target.text else followup_text
+            target.folded_texts.append(followup_text)
+            self._append_text_to_waiter_event(target.event, followup_text)
         mid = _event_message_id(event)
         if mid and mid != target.message_id and mid not in target.folded_message_ids:
             target.folded_message_ids.append(mid)
-        self._append_text_to_waiter_event(target.event, followup_text)
+        if _event_is_explicit_group_mention(event):
+            target.explicit_mention = True
         logger.info(
             "[CompanionV2] 群聊同发言人追发已合并至排队轮次 event_ref=%s target_event_ref=%s folded_count=%d",
             event_ref or "unknown",
@@ -1361,6 +1603,51 @@ class CoreReplyFollowUpGuard:
             self._notify_group(turn.key[0])
         return True
 
+    def _host_holds_exclusive_session_lock(
+        self,
+        umo: str,
+        *,
+        exclude_event: Any = None,
+    ) -> bool:
+        """Return True when the host holds an exclusive per-UMO execution lock.
+
+        Releasing group waiters early via ``mark_heavy_turn`` while AstrBot's
+        ``AgentSession._execution_lock`` is held cannot run them concurrently;
+        it only leaks waiters out of ``_group_waiters`` into the blind FIFO
+        session lock, losing folding, multi-target batching, and staleness TTL.
+        """
+        agent = getattr(self._host_context, "agent", None)
+        runtimes = getattr(agent, "_runtimes", None)
+        runtime = runtimes.get("astrbot") if isinstance(runtimes, Mapping) else None
+        active_turn_fn = getattr(runtime, "active_turn", None)
+        if callable(active_turn_fn):
+            try:
+                turn = active_turn_fn(umo)
+            except Exception:
+                turn = None
+            if turn is not None:
+                turn_event = getattr(getattr(turn, "input", None), "event", None)
+                if turn_event is None or turn_event is not exclude_event:
+                    session = getattr(turn, "session", None)
+                    if bool(getattr(session, "supports_concurrent_light_lane", False)):
+                        return False
+                    exec_lock = getattr(session, "_execution_lock", None)
+                    locked_fn = getattr(exec_lock, "locked", None)
+                    if callable(locked_fn):
+                        try:
+                            if locked_fn():
+                                return True
+                        except Exception:
+                            pass
+                    runner = getattr(session, "_runner", None)
+                    if runner_is_live(runner, exclude_event=exclude_event):
+                        return True
+        runner = self._resolve_host_runner(umo)
+        if runner_is_live(runner, exclude_event=exclude_event):
+            if not bool(getattr(runner, "supports_concurrent_light_lane", False)):
+                return True
+        return False
+
     def _is_live_host_runner_heavy(
         self,
         umo: str,
@@ -1368,7 +1655,10 @@ class CoreReplyFollowUpGuard:
         *,
         exclude_event: Any = None,
     ) -> bool:
-        """Return True when the live host runner on ``umo`` is executing a marked heavy job."""
+        """Return True when the live host runner on ``umo`` is executing a marked heavy job
+        AND the host does not hold an exclusive per-UMO session lock."""
+        if self._host_holds_exclusive_session_lock(umo, exclude_event=exclude_event):
+            return False
         runner = self._resolve_host_runner(umo)
         if not runner_is_live(runner, exclude_event=exclude_event):
             return False
@@ -1391,7 +1681,11 @@ class CoreReplyFollowUpGuard:
         return False
 
     def mark_heavy_turn(self, event: Any, *, reason: str = "image_gen") -> bool:
-        """Promote an active turn to the heavy media lane so other group speakers are never stalled."""
+        """Promote an active turn to the heavy media lane.
+
+        When the host holds an exclusive per-UMO session lock, waiters remain in
+        ``_group_waiters`` so folding and multi-target batching stay intact.
+        """
         if self._closed or event is None:
             return False
         setter = getattr(event, "set_extra", None)
@@ -1410,6 +1704,7 @@ class CoreReplyFollowUpGuard:
             candidate_keys.extend(tuple(self._keys))
 
         marked = False
+        exclusive_locked = bool(umo) and self._host_holds_exclusive_session_lock(umo)
         for key in candidate_keys:
             state = self._keys.get(key)
             if state is None:
@@ -1429,13 +1724,21 @@ class CoreReplyFollowUpGuard:
                     marked = True
             if key_changed:
                 self._notify(state)
-                self._notify_group(key[0])
+                if not exclusive_locked:
+                    self._notify_group(key[0])
         if marked and umo:
-            logger.info(
-                "[CompanionV2] 群聊轮次进入重任务通道，释放其他群成员轻回复队列 umo=%s reason=%s",
-                umo,
-                reason or "heavy",
-            )
+            if exclusive_locked:
+                logger.info(
+                    "[CompanionV2] 群聊轮次进入重任务通道，宿主会话锁互斥保留隔离队列合并 umo=%s reason=%s",
+                    umo,
+                    reason or "heavy",
+                )
+            else:
+                logger.info(
+                    "[CompanionV2] 群聊轮次进入重任务通道，释放其他群成员轻回复队列 umo=%s reason=%s",
+                    umo,
+                    reason or "heavy",
+                )
         return marked
 
     def mark_agent_begin(self, event: Any) -> bool:
@@ -1625,15 +1928,201 @@ class CoreReplyFollowUpGuard:
                             evicted += 1
         return evicted
 
+    def _newer_group_messages_since(self, umo: str, waiter: _QueuedWaiter) -> int:
+        """Count newer group messages observed since *waiter* entered the inbox."""
+        newer = 0
+        if waiter.inbound_scroll_key and waiter.inbound_seq > 0:
+            try:
+                from .core_reply_outbound import group_scroll_distance_tracker
+                newer = max(
+                    newer,
+                    group_scroll_distance_tracker().distance_since(
+                        waiter.inbound_scroll_key,
+                        waiter.inbound_seq,
+                    ),
+                )
+            except Exception:
+                pass
+        if waiter.guard_arrival_seq > 0:
+            current_seq = self._group_arrival_seq.get(umo, 0)
+            newer = max(newer, max(0, current_seq - waiter.guard_arrival_seq))
+        return newer
+
+    def _is_passive_waiter_stale(
+        self,
+        umo: str,
+        waiter: _QueuedWaiter,
+        now: float,
+    ) -> tuple[bool, float, int]:
+        """Whether a non-@ passive/bare-image waiter exceeded staleness TTL + message drift."""
+        age = max(0.0, float(now) - float(waiter.enqueued_at))
+        if waiter.explicit_mention or self._passive_staleness_ttl_seconds <= 0:
+            return False, age, 0
+        if age < self._passive_staleness_ttl_seconds:
+            return False, age, 0
+        newer = self._newer_group_messages_since(umo, waiter)
+        if newer < self._passive_staleness_min_newer_messages:
+            return False, age, newer
+        return True, age, newer
+
+    def _prune_stale_passive_waiters(
+        self,
+        umo: str,
+        waiters: deque[_QueuedWaiter],
+        *,
+        now: float,
+        exclude: _QueuedWaiter | None = None,
+    ) -> int:
+        """Mark and remove stale passive waiters so they never head-of-line block fresh turns."""
+        expired = 0
+        for cand in list(waiters):
+            if cand is exclude:
+                continue
+            if (
+                cand.recalled
+                or cand.stale_expired
+                or cand.absorbed_by_leader
+                or cand.superseded_duplicate
+                or _event_stopped_or_suppressed(cand.event)
+            ):
+                continue
+            if cand.owner_task is not None and cand.owner_task.done():
+                continue
+            stale, _age, _newer = self._is_passive_waiter_stale(umo, cand, now)
+            if not stale:
+                continue
+            cand.stale_expired = True
+            _suppress_expired_waiter_event(cand.event)
+            try:
+                waiters.remove(cand)
+            except ValueError:
+                pass
+            expired += 1
+        if expired:
+            self._notify_group(umo)
+        return expired
+
+    def _find_non_media_batch_leader(
+        self,
+        umo: str,
+        waiters: deque[_QueuedWaiter],
+        *,
+        now: float,
+    ) -> tuple[_QueuedWaiter | None, int]:
+        """Return ``(oldest_eligible_non_media_waiter, distinct_batchable_speaker_count)``.
+
+        Preserves strict same-speaker order behind any queued media waiter of that
+        same speaker, while allowing other speakers' non-media text to bypass a
+        waiting ``is_media`` waiter.
+        """
+        blocked_media_speakers: set[str] = set()
+        leader: _QueuedWaiter | None = None
+        speakers: list[str] = []
+        for cand in list(waiters):
+            if (
+                cand.recalled
+                or cand.stale_expired
+                or cand.absorbed_by_leader
+                or cand.superseded_duplicate
+                or _event_stopped_or_suppressed(cand.event)
+            ):
+                continue
+            if cand.owner_task is not None and cand.owner_task.done():
+                continue
+            stale, _age, _newer = self._is_passive_waiter_stale(umo, cand, now)
+            if stale:
+                continue
+            if cand.is_media:
+                blocked_media_speakers.add(cand.sender_id)
+                continue
+            if cand.sender_id in blocked_media_speakers:
+                continue
+            if leader is None:
+                leader = cand
+            if cand.sender_id not in speakers and len(speakers) < GROUP_MULTITARGET_MAX_SPEAKERS:
+                speakers.append(cand.sender_id)
+        return leader, len(speakers)
+
+    def _should_yield_media_to_non_media_batch(
+        self,
+        umo: str,
+        media_waiter: _QueuedWaiter,
+        waiters: deque[_QueuedWaiter],
+        *,
+        now: float,
+    ) -> bool:
+        """Yield a waiting media turn once when eligible non-media speakers can drain past it."""
+        if not media_waiter.is_media or media_waiter.bypassed_once:
+            return False
+        leader, speaker_count = self._find_non_media_batch_leader(umo, waiters, now=now)
+        if leader is None:
+            return False
+        if speaker_count >= 2:
+            return True
+        return (not media_waiter.explicit_mention) and leader.explicit_mention
+
+    def _fold_remaining_same_speaker_waiters(
+        self,
+        leader: _QueuedWaiter,
+        waiters: deque[_QueuedWaiter],
+    ) -> int:
+        """Fold any trailing same-speaker non-media waiters (deduplicating repeated lines)."""
+        if leader.is_media:
+            return 0
+        folded = 0
+        existing_lines = [line.strip() for line in leader.text.splitlines() if line.strip()]
+        seen_self = False
+        for cand in list(waiters):
+            if cand is leader:
+                seen_self = True
+                continue
+            if not seen_self or cand.sender_id != leader.sender_id:
+                continue
+            if (
+                cand.recalled
+                or cand.stale_expired
+                or cand.absorbed_by_leader
+                or cand.superseded_duplicate
+                or _event_stopped_or_suppressed(cand.event)
+            ):
+                continue
+            if cand.owner_task is not None and cand.owner_task.done():
+                continue
+            if cand.is_media:
+                break
+            cand_text = str(cand.text or "").strip()
+            if cand_text and cand_text not in existing_lines:
+                existing_lines.append(cand_text)
+                leader.text = f"{leader.text}\n{cand_text}".strip() if leader.text else cand_text
+                leader.folded_texts.append(cand_text)
+                self._append_text_to_waiter_event(leader.event, cand_text)
+            if cand.message_id and cand.message_id != leader.message_id and cand.message_id not in leader.folded_message_ids:
+                leader.folded_message_ids.append(cand.message_id)
+            for fid in cand.folded_message_ids:
+                if fid and fid != leader.message_id and fid not in leader.folded_message_ids:
+                    leader.folded_message_ids.append(fid)
+            if cand.explicit_mention:
+                leader.explicit_mention = True
+            cand.absorbed_by_leader = True
+            try:
+                waiters.remove(cand)
+            except ValueError:
+                pass
+            folded += 1
+        return folded
+
     def _drain_group_multitarget_batch(
         self,
         umo: str,
         leader: _QueuedWaiter,
         waiters: deque[_QueuedWaiter],
+        *,
+        now: float | None = None,
     ) -> tuple[dict[str, Any], ...]:
         """Collect up to GROUP_MULTITARGET_MAX_SPEAKERS queued non-media speakers into one turn."""
         if leader.is_media:
             return ()
+        current_now = self._clock() if now is None else float(now)
         speaker_order: list[str] = [leader.sender_id]
         by_speaker: dict[str, list[_QueuedWaiter]] = {leader.sender_id: [leader]}
         blocked_media_speakers: set[str] = set()
@@ -1644,12 +2133,22 @@ class CoreReplyFollowUpGuard:
                 continue
             if (
                 cand.recalled
+                or cand.stale_expired
                 or cand.absorbed_by_leader
                 or cand.superseded_duplicate
                 or _event_stopped_or_suppressed(cand.event)
             ):
                 continue
             if cand.owner_task is not None and cand.owner_task.done():
+                continue
+            stale, _age, _newer = self._is_passive_waiter_stale(umo, cand, current_now)
+            if stale:
+                cand.stale_expired = True
+                _suppress_expired_waiter_event(cand.event)
+                try:
+                    waiters.remove(cand)
+                except ValueError:
+                    pass
                 continue
             if cand.is_media:
                 # Never merge cross-speaker media/image turns into a multi-target batch;
@@ -1674,7 +2173,13 @@ class CoreReplyFollowUpGuard:
         slots: list[dict[str, Any]] = []
         for idx, spk in enumerate(speaker_order, start=1):
             spk_waiters = by_speaker[spk]
-            texts = [w.text for w in spk_waiters if w.text]
+            texts: list[str] = []
+            seen_texts: set[str] = set()
+            for w in spk_waiters:
+                t = str(w.text or "").strip()
+                if t and t not in seen_texts:
+                    seen_texts.add(t)
+                    texts.append(t)
             all_mids = []
             for w in spk_waiters:
                 if w.message_id:
@@ -1714,6 +2219,19 @@ class CoreReplyFollowUpGuard:
             quote_msg_id = mids[-1] if mids else ""
             display_name = next((w.display_name for w in spk_waiters if w.display_name), spk)
             quoted_text = next((w.quoted_text for w in spk_waiters if w.quoted_text), "")
+            slot_text = "\n".join(texts).strip()
+            slot_delay_notice = ""
+            slot_waited_seconds = 0.0
+            if self._delayed_mention_age_notice_seconds > 0 and any(w.explicit_mention for w in spk_waiters):
+                earliest_enqueued = min(
+                    (w.enqueued_at for w in spk_waiters if w.enqueued_at > 0.0),
+                    default=0.0,
+                )
+                if earliest_enqueued > 0.0:
+                    slot_waited_seconds = max(0.0, current_now - earliest_enqueued)
+                    if slot_waited_seconds >= self._delayed_mention_age_notice_seconds:
+                        _mins, slot_delay_notice = _format_delay_age_notice(slot_waited_seconds)
+                        slot_text = _prepend_delay_notice_to_text(slot_text, slot_delay_notice)
             slot_entry: dict[str, Any] = {
                 "slot": str(idx),
                 "sender_id": spk,
@@ -1722,11 +2240,14 @@ class CoreReplyFollowUpGuard:
                 "message_ids": mids,
                 "quoted_message_ids": quoted_mids,
                 "image_locators": tuple(locators),
-                "text": "\n".join(texts).strip(),
+                "text": slot_text,
                 "quoted_text": quoted_text,
                 "event_ref": spk_waiters[0].event_ref,
                 "recalled": False,
             }
+            if slot_delay_notice:
+                slot_entry["delay_notice"] = slot_delay_notice
+                slot_entry["waited_seconds"] = round(slot_waited_seconds, 1)
             if gate_ctx:
                 slot_entry.update(gate_ctx)
             slots.append(slot_entry)
@@ -1798,7 +2319,12 @@ class CoreReplyFollowUpGuard:
         same_sender_turns = [t for t in other_group_turns if t.key[1] == sender_id]
         other_speaker_turns = [t for t in other_group_turns if t.key[1] != sender_id]
         other_speaker_host = bool(host_live_any and (not host_sender or host_sender != sender_id))
-        blocking_other_turns = [t for t in other_speaker_turns if not t.is_heavy]
+        host_exclusive_lock = self._host_holds_exclusive_session_lock(umo, exclude_event=event)
+        blocking_other_turns = (
+            other_speaker_turns
+            if host_exclusive_lock
+            else [t for t in other_speaker_turns if not t.is_heavy]
+        )
         other_speaker_host_heavy = other_speaker_host and self._is_live_host_runner_heavy(
             umo, other_speaker_turns, exclude_event=event,
         )
@@ -1809,6 +2335,7 @@ class CoreReplyFollowUpGuard:
             for stale in tuple(group_waiters):
                 if (
                     stale.recalled
+                    or stale.stale_expired
                     or stale.absorbed_by_leader
                     or (stale.owner_task is not None and stale.owner_task.done())
                 ):
@@ -1816,6 +2343,15 @@ class CoreReplyFollowUpGuard:
                         group_waiters.remove(stale)
                     except ValueError:
                         pass
+            self._maybe_drop_group_state(umo)
+            group_waiters = self._group_waiters.get(umo)
+
+        arrival_seq = self._group_arrival_seq.get(umo, 0) + 1
+        self._group_arrival_seq[umo] = arrival_seq
+        if group_waiters:
+            # New inbound traffic in this group may trip message-drift staleness on
+            # already-queued passive waiters; wake them so expired ones drop promptly.
+            self._prune_stale_passive_waiters(umo, group_waiters, now=self._clock())
             self._maybe_drop_group_state(umo)
             group_waiters = self._group_waiters.get(umo)
 
@@ -1895,6 +2431,9 @@ class CoreReplyFollowUpGuard:
             if evicted_dup:
                 self._notify_group(umo)
         queued_ahead = len(waiters)
+        started_at = self._clock()
+        scroll_key, inbound_seq = _event_group_scroll_info(event, umo)
+        explicit_mention = _event_is_explicit_group_mention(event)
         self._seq += 1
         waiter = _QueuedWaiter(
             seq=self._seq,
@@ -1912,6 +2451,11 @@ class CoreReplyFollowUpGuard:
             image_locators=_event_quoted_image_locators(event) if "reply_image" in media_kinds else (),
             channel="group",
             image_fingerprints=image_fingerprints,
+            explicit_mention=explicit_mention,
+            enqueued_at=started_at,
+            inbound_scroll_key=scroll_key,
+            inbound_seq=inbound_seq,
+            guard_arrival_seq=arrival_seq,
         )
         waiters.append(waiter)
         if is_media:
@@ -1934,12 +2478,13 @@ class CoreReplyFollowUpGuard:
                 queued_ahead,
             )
 
-        started_at = self._clock()
         if not serialize_behind_active and self._wait_timeout_seconds >= 60.0:
             light_cap = min(self._wait_timeout_seconds, self._light_group_wait_timeout_seconds)
+            probe_step = light_cap
             deadline = started_at + light_cap
-            live_hard_deadline = started_at + light_cap
+            live_hard_deadline = started_at + max(light_cap, self._light_group_live_hard_timeout_seconds)
         else:
+            probe_step = self._wait_timeout_seconds
             deadline = started_at + self._wait_timeout_seconds
             live_hard_deadline = started_at + self._max_live_wait_timeout_seconds
         live_extensions = 0
@@ -1947,6 +2492,8 @@ class CoreReplyFollowUpGuard:
         stopped = False
         registered = False
         multitarget_slots: tuple[dict[str, Any], ...] = ()
+        delay_notice = ""
+        stale_newer_messages = 0
 
         try:
             while True:
@@ -1955,6 +2502,11 @@ class CoreReplyFollowUpGuard:
                     break
                 if waiter.recalled:
                     reason = "recalled"
+                    stopped = True
+                    break
+                if waiter.stale_expired:
+                    stale_newer_messages = self._newer_group_messages_since(umo, waiter)
+                    reason = "stale_followup_expired"
                     stopped = True
                     break
                 if waiter.absorbed_by_leader:
@@ -1970,15 +2522,27 @@ class CoreReplyFollowUpGuard:
                     stopped = True
                     break
 
-                # Prune dead/evicted waiters ahead so a cancelled task can never starve the queue.
+                now = self._clock()
+                stale_self, _stale_age, stale_newer = self._is_passive_waiter_stale(umo, waiter, now)
+                if stale_self:
+                    waiter.stale_expired = True
+                    stale_newer_messages = stale_newer
+                    _suppress_expired_waiter_event(event)
+                    reason = "stale_followup_expired"
+                    stopped = True
+                    break
+
+                # Prune dead/evicted/stale waiters ahead so a cancelled or zombie task never starves the queue.
                 while waiters and waiters[0] is not waiter and (
                     waiters[0].recalled
+                    or waiters[0].stale_expired
                     or waiters[0].absorbed_by_leader
                     or waiters[0].superseded_duplicate
                     or _event_stopped_or_suppressed(waiters[0].event)
                     or (waiters[0].owner_task is not None and waiters[0].owner_task.done())
                 ):
                     waiters.popleft()
+                self._prune_stale_passive_waiters(umo, waiters, now=now, exclude=waiter)
 
                 is_head = bool(waiters) and waiters[0] is waiter
                 other_group_turns = self._group_active_turns(
@@ -1986,31 +2550,67 @@ class CoreReplyFollowUpGuard:
                     event=event,
                     current_task=current_task,
                 )
-                now = self._clock()
                 host_live_any = self._has_live_host_runner_any_sender(
                     umo,
                     exclude_event=event,
                 )
-                if is_head:
+                media_bypass_eligible = False
+                bypassed_media_head: _QueuedWaiter | None = None
+                if not is_head and not serialize_behind_active and waiters and waiters[0].is_media:
+                    text_leader, batchable_speakers = self._find_non_media_batch_leader(umo, waiters, now=now)
+                    if text_leader is waiter:
+                        head_media = waiters[0]
+                        if (
+                            (not head_media.bypassed_once and (
+                                batchable_speakers >= 2
+                                or (not head_media.explicit_mention and waiter.explicit_mention)
+                            ))
+                            or (
+                                (bool(other_group_turns) or host_live_any)
+                                and not self._host_holds_exclusive_session_lock(umo, exclude_event=event)
+                            )
+                        ):
+                            media_bypass_eligible = True
+                            bypassed_media_head = head_media
+
+                if is_head or media_bypass_eligible:
                     if serialize_behind_active:
                         if not other_group_turns and not host_live_any:
+                            if waiter.yielding_to_batch:
+                                waiter.yielding_to_batch = False
+                                waiter.bypassed_once = True
+                            elif self._should_yield_media_to_non_media_batch(umo, waiter, waiters, now=now):
+                                waiter.yielding_to_batch = True
+                                self._notify_group(umo)
+                                await asyncio.sleep(0)
+                                continue
                             reason = "prior_turn_finished"
                             break
                     else:
                         if not other_group_turns and not host_live_any:
+                            if bypassed_media_head is not None:
+                                bypassed_media_head.bypassed_once = True
+                                bypassed_media_head.yielding_to_batch = False
                             multitarget_slots = self._drain_group_multitarget_batch(
-                                umo, waiter, waiters,
+                                umo, waiter, waiters, now=now,
                             )
                             reason = (
                                 "multitarget_batch"
                                 if multitarget_slots
+                                else "media_bypass" if bypassed_media_head is not None
                                 else "prior_turn_finished"
                             )
                             break
                         # Same-sender text queued behind same-sender media that just began,
-                        # or lightweight text whose blocking peer entered the heavy media lane.
+                        # or lightweight text whose blocking peer entered the heavy media lane
+                        # on a host without an exclusive per-UMO execution lock.
                         other_speaker_turns = [t for t in other_group_turns if t.key[1] != sender_id]
-                        blocking_other_turns = [t for t in other_speaker_turns if not t.is_heavy]
+                        host_exclusive_lock = self._host_holds_exclusive_session_lock(umo, exclude_event=event)
+                        blocking_other_turns = (
+                            other_speaker_turns
+                            if host_exclusive_lock
+                            else [t for t in other_speaker_turns if not t.is_heavy]
+                        )
                         host_sender = (
                             self._live_host_runner_sender(umo, exclude_event=event)
                             if host_live_any
@@ -2029,9 +2629,11 @@ class CoreReplyFollowUpGuard:
                             for t in same_sender_turns
                         )
                         if not blocking_other_turns and not blocking_other_host and not has_unstarted_media:
+                            if bypassed_media_head is not None:
+                                bypassed_media_head.bypassed_once = True
                             if other_speaker_turns or other_speaker_host_heavy:
                                 multitarget_slots = self._drain_group_multitarget_batch(
-                                    umo, waiter, waiters,
+                                    umo, waiter, waiters, now=now,
                                 )
                                 reason = (
                                     "multitarget_batch"
@@ -2052,7 +2654,7 @@ class CoreReplyFollowUpGuard:
                         )
                     ):
                         live_extensions += 1
-                        deadline = min(live_hard_deadline, now + self._wait_timeout_seconds)
+                        deadline = min(live_hard_deadline, now + probe_step)
                         remaining = deadline - now
                         if live_extensions == 1:
                             logger.info(
@@ -2081,7 +2683,17 @@ class CoreReplyFollowUpGuard:
                         reason = "timeout"
                         break
 
-                if host_live_any and (is_head or remaining <= self._host_poll_interval_seconds * 2):
+                if (
+                    not waiter.explicit_mention
+                    and self._passive_staleness_ttl_seconds > 0
+                    and self._newer_group_messages_since(umo, waiter) >= self._passive_staleness_min_newer_messages
+                ):
+                    stale_remaining = (started_at + self._passive_staleness_ttl_seconds) - now
+                    if stale_remaining <= 0:
+                        continue
+                    remaining = min(remaining, stale_remaining)
+
+                if host_live_any and (is_head or media_bypass_eligible or remaining <= self._host_poll_interval_seconds * 2):
                     step_timeout = min(remaining, self._host_poll_interval_seconds)
                 else:
                     step_timeout = remaining
@@ -2093,9 +2705,19 @@ class CoreReplyFollowUpGuard:
                     continue
 
             if not self._closed and not stopped:
+                if not multitarget_slots:
+                    if not serialize_behind_active:
+                        self._fold_remaining_same_speaker_waiters(waiter, waiters)
+                    waited_now = max(0.0, self._clock() - started_at)
+                    if (
+                        waiter.explicit_mention
+                        and self._delayed_mention_age_notice_seconds > 0
+                        and waited_now >= self._delayed_mention_age_notice_seconds
+                    ):
+                        delay_notice = _attach_delayed_turn_age_notice(event, waited_now)
                 if is_media and image_fingerprints:
                     self.record_reference_image_sha256(umo, sender_id, image_fingerprints)
-                # Always register the released turn (including 180s timeout releases)
+                # Always register the released turn (including timeout releases)
                 # so subsequent group speakers serialize cleanly instead of colliding
                 # concurrently and producing duplicate replies.
                 self._register_active_turn(
@@ -2128,6 +2750,14 @@ class CoreReplyFollowUpGuard:
                 event_ref or "unknown",
                 ",".join(media_kinds) or "text",
                 waited_ms,
+            )
+        elif reason == "stale_followup_expired":
+            logger.info(
+                "[CompanionV2] 群聊非@排队消息已过期跳过 event_ref=%s media_kinds=%s waited_ms=%d newer_messages=%d",
+                event_ref or "unknown",
+                ",".join(media_kinds) or "text",
+                waited_ms,
+                stale_newer_messages,
             )
         elif reason == "multitarget_batch":
             logger.info(
@@ -2169,7 +2799,7 @@ class CoreReplyFollowUpGuard:
             sender_id,
             exclude_event=event,
         )
-        return {
+        outcome: dict[str, Any] = {
             "waited": True,
             "waited_ms": waited_ms,
             "reason": reason,
@@ -2177,6 +2807,9 @@ class CoreReplyFollowUpGuard:
             "had_active_turn": had_active_after,
             "multitarget_slots": multitarget_slots,
         }
+        if delay_notice:
+            outcome["delay_notice"] = delay_notice
+        return outcome
 
     async def enter(
         self,
@@ -2501,6 +3134,7 @@ class CoreReplyFollowUpGuard:
         group_wakes = tuple(self._group_wakes.values())
         self._group_waiters.clear()
         self._group_wakes.clear()
+        self._group_arrival_seq.clear()
         self._recent_image_refs.clear()
         for wake in group_wakes:
             wake.set()
