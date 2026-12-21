@@ -1684,6 +1684,9 @@ if (!expApi || !Array.isArray(expApi.EXPERIENCE_FIELDS)) {
     ["mmr_diversity_enabled", "expression.learning.mmr_diversity_enabled"],
     ["lane_isolation_enabled", "laya.lane_isolation_enabled"],
     ["foreground_max_concurrency", "laya.foreground_max_concurrency"],
+    ["群聊热缓存异步对话压缩", "runtime.kv_history_compaction_group_enabled"],
+    ["按模型上限自动触发比例", "runtime.kv_history_compaction_trigger_ratio"],
+    ["在消息里说出金额", "proactive.contact.balance_include_amount_in_message"],
   ];
   for (const [query, expectedPath] of top3Probes) {
     const isLayaCatalog = expectedPath.startsWith("laya.");

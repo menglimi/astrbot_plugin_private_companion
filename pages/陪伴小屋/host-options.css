@@ -143,6 +143,7 @@
 }
 .host-options-percent input,
 .host-options-number,
+.host-options-text,
 .host-options-select,
 .host-options-replies textarea {
   box-sizing: border-box;
@@ -158,6 +159,7 @@
 }
 .host-options-percent input { min-height: 36px; padding: 0 var(--sp-2); }
 .host-options-number { width: 100%; max-width: 180px; min-height: 36px; padding: 0 var(--sp-2); }
+.host-options-text { width: 100%; max-width: 280px; min-height: 36px; padding: 0 var(--sp-2); }
 .host-options-select { width: 100%; max-width: 240px; min-height: 36px; padding: 0 var(--sp-2); cursor: pointer; }
 .host-options-inherit {
   display: inline-flex;
@@ -258,8 +260,31 @@
 .host-options-empty { display: grid; justify-items: start; gap: var(--sp-2); padding: var(--sp-3) 0; }
 .host-options-percent input:focus-visible,
 .host-options-number:focus-visible,
+.host-options-text:focus-visible,
 .host-options-select:focus-visible,
 .host-options-replies textarea:focus-visible { outline: 2px solid var(--t-focus); outline-offset: 2px; border-color: var(--t-accent); }
+.host-options-advanced {
+  margin-top: var(--sp-2);
+  padding: var(--sp-2) var(--sp-3);
+  border: 1px solid var(--t-line);
+  border-radius: var(--r-sm);
+  background: var(--t-surface-soft);
+}
+.host-options-advanced > summary {
+  cursor: pointer;
+  color: var(--t-text-strong);
+  font-size: var(--fs-tiny);
+  font-weight: 600;
+  padding: var(--sp-1) 0;
+}
+.host-options-advanced-body {
+  display: grid;
+  margin-top: var(--sp-2);
+  border-top: 1px solid var(--t-line);
+}
+.maint-kv-compaction-workspace {
+  margin-top: var(--sp-4);
+}
 .host-options-panel [hidden] { display: none !important; }
 @media (max-width: 680px) {
   .host-options-metrics-grid,
