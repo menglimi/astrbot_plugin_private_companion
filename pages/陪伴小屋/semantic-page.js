@@ -132,12 +132,27 @@ window.CompanionSemanticPage = (() => {
   const numberFields = [...semanticNumberFields,...reactionNumberFields];
   const percentageFields = new Set(["reactions_trigger_probability","reactions_collection_private_probability",
     "reactions_collection_group_probability"]);
-  const selectFields = [["reactions_delivery_mode","发送位置",[["separate_after","正文后单独发送"],
-    ["same_message","与正文同条发送"],["separate_before","正文前单独发送"]]],
+  const selectFields = [
+    ["vision_review_engine","识图复核方式",[
+      ["auto","自动选择（优先多模态判断模型，拿不准时交由视觉模型复核）"],
+      ["decision_multimodal","仅多模态判断模型（如 NeoHorse-Jev / decision-2）"],
+      ["vlm","仅视觉对话模型（稳定直看原图）"],
+      ["decision_text","仅纯文本判断模型（按入库描述极速复核）"],
+    ]],
+    ["reactions_delivery_mode","发送位置",[["separate_after","正文后单独发送"],
+      ["same_message","与正文同条发送"],["separate_before","正文前单独发送"]]],
     ["reactions_image_format","发送格式",[["image","普通图片"],["qq_emoji","QQ 表情"]]],
     ["reactions_collection_mode","收录审核通过后",[["automatic","自动启用"],["confirm","待人工确认"]]],
-    ["reactions_dedup_mode","去重策略",[["perceptual","智能视觉去重（默认）"],["exact_only","仅精确字节去重"]]]];
-  const selectDefaults = {reactions_dedup_mode:"perceptual"};
+    ["reactions_dedup_mode","去重策略",[["perceptual","智能视觉去重（默认）"],["exact_only","仅精确字节去重"]]],
+  ];
+  const selectDefaults = {vision_review_engine:"auto", reactions_dedup_mode:"perceptual"};
+  const visionEngineHints = {
+    auto:"当前为自动选择：优先使用支持看图的判断模型毫秒级并发初筛，遇到拿不准的边界图自动交由视觉复核模型把关（未配置多模态判断模型时自动回退视觉模型）；视觉分析与识图复核建议使用 Flash 等快速非思考视觉模型，避免高思考推理拖慢或超时。",
+    decision_multimodal:"当前仅使用多模态判断模型（如 NeoHorse-Jev / Gemini Decision 2）直看原图评分，零输出 Token 极速响应；动图会自动拼成 2×2 静态四宫格送审。入库视觉分析仍建议使用 Flash 等快速非思考视觉模型。",
+    vlm:"当前仅使用视觉对话模型并发审阅前 2 张候选原图，适合需要精细识别复杂梗图与画面文字的场景；视觉分析与识图复核建议使用 Flash 等快速非思考视觉模型，避免高思考推理拖慢或超时。",
+    decision_text:"当前仅使用纯文本判断模型对照表情入库描述与适用场景极速复核，不上传图片像素（未完成入库描述的表情将安全跳过）；入库视觉分析建议使用 Flash 等快速非思考视觉模型。",
+  };
+  const visionEngineHintText = engine => visionEngineHints[engine] || visionEngineHints.auto;
   /* 这一页发送所有可编辑字段（不是只发改动），而 revision 冲突后必须重读
      才能拿到新版本号。重读会把 state 换成服务端的值，所以本地草稿要单独留一份，
      否则用户刚填的值会被服务端旧值覆盖。 */
@@ -664,14 +679,14 @@ window.CompanionSemanticPage = (() => {
     html+='<div class="semantic-flags">'+currentViewFlags.map(([id,label])=>toggle(id,label,shown[id])).join("")+'</div>';
     const currentViewSelects=visibleSelects();
     if(currentViewProviders.length||currentViewNumbers.length||currentViewSelects.length)html+='<div class="semantic-providers">';
-    currentViewProviders.forEach(([id,label,type,emptyLabel])=>html+='<label>'+label+'<select name="'+id+'">'+options(state.providers?.[type],shown[id]??"",emptyLabel)+'</select></label>');
+    currentViewProviders.forEach(([id,label,type,emptyLabel])=>html+='<label data-semantic-field="'+id+'">'+label+'<select name="'+id+'">'+options(state.providers?.[type],shown[id]??"",emptyLabel)+'</select></label>');
     currentViewNumbers.forEach(([id,label,min,max,step])=>{const rawValue=shown[id]??numberDefaults[id];
       const value=percentageFields.has(id)?Number(rawValue||0)*100:
       id==="learning_interval_seconds"?Math.round(Number(rawValue||0)/60):rawValue??"";
-      html+='<label>'+label+'<input name="'+id+'" type="number" min="'+min+'" max="'+max+'" step="'+(step||1)+'" value="'+value+'"></label>';});
-    currentViewSelects.forEach(([id,label,choices])=>{const currentVal=shown[id]??selectDefaults[id]??"";html+='<label>'+label+'<select name="'+id+'">'+choices.map(([value,text])=>'<option value="'+escape(value)+'" '+(currentVal===value?'selected':'')+'>'+escape(text)+'</option>').join('')+'</select></label>';});
+      html+='<label data-semantic-field="'+id+'">'+label+'<input name="'+id+'" type="number" min="'+min+'" max="'+max+'" step="'+(step||1)+'" value="'+value+'"></label>';});
+    currentViewSelects.forEach(([id,label,choices])=>{const currentVal=shown[id]??selectDefaults[id]??"";html+='<label data-semantic-field="'+id+'">'+label+'<select name="'+id+'">'+choices.map(([value,text])=>'<option value="'+escape(value)+'" '+(currentVal===value?'selected':'')+'>'+escape(text)+'</option>').join('')+'</select></label>';});
     if(currentViewProviders.length||currentViewNumbers.length||currentViewSelects.length)html+='</div>';
-    if(view==="expression")html+='<p class="semantic-meta semantic-vision-hint">视觉分析与识图复核建议使用 Flash 等快速非思考视觉模型，避免高思考推理拖慢或超时。</p>';
+    if(view==="expression")html+='<p class="semantic-meta semantic-vision-hint" data-vision-engine-hint>'+escape(visionEngineHintText(shown.vision_review_engine??selectDefaults.vision_review_engine))+'</p>';
     if(currentViewProviders.some(([,,type])=>type==="embedding")&&!(state.providers?.embedding||[]).length)html+='<p class="semantic-meta">没有读到向量模型。请先在 AstrBot 的模型服务页添加 embedding 类型的 Provider，再回到这里选择。</p>';
     html+='<div class="semantic-actions"><button class="button primary" type="submit" '+(busy?"disabled":"")+'>'+(draft?'保存草稿':'保存配置')+'</button>';
     /* 冲突时更要能放弃：否则用户只剩「按新版本再存一次」一条路。 */
@@ -1912,6 +1927,11 @@ window.CompanionSemanticPage = (() => {
         if(event.target.checked)loadedIds.forEach(id=>selectedReactionIds.add(id));
         else loadedIds.forEach(id=>selectedReactionIds.delete(id));
         render();
+        return;
+      }
+      if(event.target.name==="vision_review_engine"){
+        const hint=root?.querySelector?.("[data-vision-engine-hint]");
+        if(hint)hint.textContent=visionEngineHintText(event.target.value);
         return;
       }
       if(event.target.id==="semanticSession"){if(pendingSoftMerge&&!pendingSoftMerge.committing)commitPendingSoftMerge({onUnmount:true});sessionId=event.target.value;collectionFilter=defaultCollectionFilter(view,kind);selectedReactionIds.clear();result=null;resetDedupState();editing=null;after={};loaded={};message="";load();return;}

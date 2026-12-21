@@ -501,6 +501,34 @@ def validate_system_one_answers(
                 "confidence": _clamp_unit_float(confidence),
                 "legend": dict(legend),
             }
+        elif qtype in {"noul", "boolean"}:
+            raw_prob = raw_answer.get("noul")
+            if raw_prob is None:
+                raw_prob = raw_answer.get("probability")
+            if raw_prob is None:
+                raw_prob = raw_answer.get("value")
+            if raw_prob is None:
+                probs = raw_answer.get("probabilities")
+                if isinstance(probs, Mapping) and "true" in probs:
+                    raw_prob = probs.get("true")
+            if not _is_finite_unit_number(raw_prob):
+                err = LayaClientError(
+                    "laya_astrbot_provider_error",
+                    f"AstrBot System-One 判断返回了非法布尔概率（{head}）",
+                )
+                if allow_partial:
+                    first_error = first_error or err
+                    continue
+                raise err
+            prob = _clamp_unit_float(raw_prob)
+            answers[str(head)] = {
+                "type": "noul",
+                "noul": prob,
+                "probability": prob,
+                "value": prob >= 0.5,
+                "probabilities": {"true": prob, "false": _clamp_unit_float(1.0 - prob)},
+                "confidence": max(prob, _clamp_unit_float(1.0 - prob)),
+            }
         else:
             raise LayaClientError("laya_contract_invalid", f"不支持的判断问题类型：{head}")
     if allow_partial and questions and not answers:
@@ -508,27 +536,66 @@ def validate_system_one_answers(
     return {"answers": answers}
 
 
-def _build_system_one_payload(model: str, state: Any, questions: Mapping[str, Any]) -> dict[str, Any]:
+def _build_system_one_payload(
+    model: str,
+    state: Any,
+    questions: Mapping[str, Any],
+    *,
+    image: str | None = None,
+) -> dict[str, Any]:
+    if image and len(questions) != 1:
+        raise LayaClientError("laya_contract_invalid", "System-One 图片判断请求只能包含一个问题")
     payload_questions: dict[str, dict[str, Any]] = {}
     for head, spec in questions.items():
-        if not isinstance(spec, Mapping) or spec.get("type") != "choice":
+        if not isinstance(spec, Mapping):
             raise LayaClientError("laya_contract_invalid", f"不支持的判断问题类型：{head}")
-        criteria = spec.get("criteria")
-        if not isinstance(criteria, Mapping) or len(criteria) < 2:
-            raise LayaClientError("laya_contract_invalid", f"判断问题选项无效：{head}")
+        qtype = str(spec.get("type") or "choice").strip().lower()
         instructions = str(spec.get("instructions") or "").strip()
         if not instructions:
             raise LayaClientError("laya_contract_invalid", f"判断问题说明为空：{head}")
-        payload_questions[str(head)] = {
-            "type": "choice",
-            "instructions": instructions,
-            "criteria": {str(k): str(v) for k, v in criteria.items()},
-        }
-    return {
+        if qtype == "choice":
+            criteria = spec.get("criteria")
+            if not isinstance(criteria, Mapping) or len(criteria) < 2:
+                raise LayaClientError("laya_contract_invalid", f"判断问题选项无效：{head}")
+            payload_questions[str(head)] = {
+                "type": "choice",
+                "instructions": instructions,
+                "criteria": {str(k): str(v) for k, v in criteria.items()},
+            }
+        elif qtype in {"noul", "boolean"}:
+            entry: dict[str, Any] = {
+                "type": "noul",
+                "instructions": instructions,
+            }
+            criteria = spec.get("criteria")
+            if isinstance(criteria, Mapping) and criteria:
+                if any(str(k) not in {"true", "false"} for k in criteria):
+                    raise LayaClientError("laya_contract_invalid", f"noul 问题 criteria 仅支持 true/false：{head}")
+                entry["criteria"] = {str(k): str(v) for k, v in criteria.items()}
+            payload_questions[str(head)] = entry
+        elif qtype == "score":
+            criteria = spec.get("criteria")
+            if (
+                not isinstance(criteria, (list, tuple))
+                or not (2 <= len(criteria) <= 10)
+                or not all(isinstance(level, str) and level.strip() for level in criteria)
+            ):
+                raise LayaClientError("laya_contract_invalid", f"判断评分问题无效：{head}")
+            payload_questions[str(head)] = {
+                "type": "score",
+                "instructions": instructions,
+                "criteria": [str(level).strip() for level in criteria],
+            }
+        else:
+            raise LayaClientError("laya_contract_invalid", f"不支持的判断问题类型：{head}")
+    payload: dict[str, Any] = {
         "model": model,
         "state": {} if state is None else state,
         "questions": payload_questions,
     }
+    if image:
+        payload["image"] = image
+    return payload
 
 
 def _can_reuse_provider_client(provider: object, conn: dict[str, Any]) -> bool:
@@ -578,11 +645,55 @@ async def _read_bounded_httpx_json(response: Any) -> Any:
     return response.json()
 
 
+async def _read_bounded_error_detail(response: Any, max_bytes: int = 4096) -> str:
+    """Read at most ``max_bytes`` of an HTTP error body for redacted diagnostics."""
+    aiter_bytes = getattr(response, "aiter_bytes", None)
+    if callable(aiter_bytes):
+        buf = bytearray()
+        try:
+            async for chunk in aiter_bytes(chunk_size=1024):
+                if not chunk:
+                    continue
+                need = max_bytes - len(buf)
+                if need <= 0:
+                    break
+                buf.extend(chunk[:need])
+                if len(buf) >= max_bytes:
+                    break
+            raw_text = bytes(buf).decode("utf-8", errors="replace")
+            if raw_text.strip():
+                return _redact_error_text(" ".join(raw_text.strip().split())[:240])
+            return ""
+        except Exception:
+            return ""
+    try:
+        raw_text = response.text
+        if isinstance(raw_text, str) and raw_text.strip():
+            return _redact_error_text(" ".join(raw_text.strip().split())[:240])
+    except Exception:
+        pass
+    return ""
+
+
+async def _raise_if_http_error(response: Any) -> None:
+    status = int(getattr(response, "status_code", 200))
+    if status < 400:
+        return
+    detail = await _read_bounded_error_detail(response)
+    code = "laya_auth_failed" if status in {401, 403} else "laya_http_error"
+    raise LayaClientError(
+        code,
+        f"AstrBot 判断提供商返回 HTTP {status}" + (f"：{detail}" if detail else ""),
+        http_status=status,
+    )
+
+
 async def ask_system_one_tolerant(
     provider: object,
     questions: Mapping[str, Any],
     state: Any,
     *,
+    image: str | None = None,
     timeout_seconds: float | None = None,
     allow_partial: bool = False,
 ) -> dict[str, Any]:
@@ -594,7 +705,7 @@ async def ask_system_one_tolerant(
             "laya_astrbot_provider_unavailable",
             "AstrBot System-One 判断提供商缺少有效的 api_base 配置",
         )
-    payload = _build_system_one_payload(conn["model"], state, questions)
+    payload = _build_system_one_payload(conn["model"], state, questions, image=image)
     explicit_timeout = coerce_positive_timeout(timeout_seconds)
     if explicit_timeout is not None:
         effective_total_timeout = max(_MIN_CALLER_TIMEOUT_SECONDS, explicit_timeout)
@@ -612,13 +723,13 @@ async def ask_system_one_tolerant(
             if pass_timeout:
                 kwargs["timeout"] = attempt_timeout
             async with stream_fn("POST", base_url, **kwargs) as response:
-                response.raise_for_status()
+                await _raise_if_http_error(response)
                 return await _read_bounded_httpx_json(response)
         kwargs = {"json": payload}
         if pass_timeout:
             kwargs["timeout"] = attempt_timeout
         response = await client.post(base_url, **kwargs)
-        response.raise_for_status()
+        await _raise_if_http_error(response)
         return await _read_bounded_httpx_json(response)
 
     async def _post_once() -> Any:
@@ -650,10 +761,17 @@ async def ask_system_one_tolerant(
         ) from error
     except httpx.HTTPStatusError as error:
         status = int(error.response.status_code)
+        detail = ""
+        try:
+            raw_text = error.response.text
+            if isinstance(raw_text, str) and raw_text.strip():
+                detail = _redact_error_text(" ".join(raw_text.strip().split())[:240])
+        except Exception:
+            detail = ""
         code = "laya_auth_failed" if status in {401, 403} else "laya_http_error"
         raise LayaClientError(
             code,
-            f"AstrBot 判断提供商返回 HTTP {status}",
+            f"AstrBot 判断提供商返回 HTTP {status}" + (f"：{detail}" if detail else ""),
             http_status=status,
         ) from error
     except httpx.RequestError as error:
