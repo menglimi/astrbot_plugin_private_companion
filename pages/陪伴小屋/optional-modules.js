@@ -15,9 +15,60 @@ window.CompanionOptionalModules = (() => {
     module_unreachable: "暂时无法连接模块仓库，已安装模块仍可使用。",
     bridge_timeout: "等待 AstrBot 响应超时，请稍后检查安装状态。",
   };
+  const updateCheckTtlMs = 5 * 60 * 1000;
   let managerPromise;
   let fontFaces = [];
   let fontRequest = 0;
+  const updateCache = new Map();
+
+  function compareVersions(a, b) {
+    const left = String(a || "").split(".").map(part => Number.parseInt(part, 10) || 0);
+    const right = String(b || "").split(".").map(part => Number.parseInt(part, 10) || 0);
+    const size = Math.max(left.length, right.length);
+    for (let i = 0; i < size; i++) {
+      const diff = (left[i] || 0) - (right[i] || 0);
+      if (diff !== 0) return diff;
+    }
+    return 0;
+  }
+
+  async function checkUpdate(id = "role-animation-studio", {force = false} = {}) {
+    if (!force) {
+      const cached = updateCache.get(id);
+      if (cached && Date.now() - cached.checkedAt < updateCheckTtlMs) return cached.info;
+    }
+    let status;
+    try {
+      status = await request("GET");
+    } catch {
+      return null;
+    }
+    const local = status?.installed?.[id];
+    if (!local || local.damaged || !local.version) {
+      const info = {id, installedVersion: "", availableVersion: "", updateAvailable: false};
+      updateCache.set(id, {checkedAt: Date.now(), info});
+      return info;
+    }
+    let refreshed;
+    try {
+      refreshed = await request("GET", {refresh: "1"});
+    } catch {
+      return null;
+    }
+    const current = refreshed?.installed?.[id] || local;
+    const remote = refreshed?.available?.[id];
+    const availableVersion = remote?.version || "";
+    const updateAvailable = !!(current?.version && availableVersion && compareVersions(availableVersion, current.version) > 0);
+    const info = {
+      id,
+      installedVersion: current?.version || "",
+      availableVersion,
+      updateAvailable,
+      totalSize: remote?.total_size || 0,
+    };
+    updateCache.set(id, {checkedAt: Date.now(), info});
+    return info;
+  }
 
   async function request(method, params = {}, path = endpoint) {
     try {
@@ -122,8 +173,9 @@ window.CompanionOptionalModules = (() => {
     const shell = element("div", "cottage-module-shell");
     const header = element("header", "cottage-module-header");
     const heading = document.createElement("div");
-    heading.append(element("h2", "", focusId ? "下载角色动画工作台" : "可选模块"),
-      element("p", "", focusId ? "首次使用需要下载，完成后自动打开工作台。" : "模块保存在 AstrBot，使用同一账号即可共享。"));
+    const headingTitle = element("h2", "", focusId ? "下载角色动画工作台" : "可选模块");
+    const headingDesc = element("p", "", focusId ? "首次使用需要下载，完成后自动打开工作台。" : "模块保存在 AstrBot，使用同一账号即可共享。");
+    heading.append(headingTitle, headingDesc);
     const close = button("cottage-module-close", "×", () => dialog.close());
     close.setAttribute("aria-label", "关闭模块管理");
     header.append(heading, close);
@@ -158,7 +210,15 @@ window.CompanionOptionalModules = (() => {
         const actions = element("div", "cottage-module-actions");
         let status = local ? "已安装 v" + local.version : "尚未安装";
         if (local?.damaged) status = "模块文件损坏，请重新下载";
-        const update = local?.version && remote && remote.version !== local.version;
+        const update = !!(local?.version && remote?.version && compareVersions(remote.version, local.version) > 0);
+        if (focusId && id === focusId) {
+          headingTitle.textContent = !local ? "下载" + name : update ? "更新" + name : name;
+          headingDesc.textContent = !local
+            ? "首次使用需要下载，完成后自动打开工作台。"
+            : update
+              ? "已有新版本可用，更新后自动保留已保存的模板和草稿。"
+              : "当前已是最新版本，也可按需重新下载校验。";
+        }
         if (update) status += " → v" + remote.version;
         else if (!local && remote) status += " · v" + remote.version;
         const bytes = remote?.total_size || local?.total_size;
@@ -190,6 +250,7 @@ window.CompanionOptionalModules = (() => {
         const info = await request("POST", body);
         if (installing) installed[id] = info;
         else delete installed[id];
+        updateCache.delete(id);
         if (id === "misans-fonts") await applyCachedFonts();
         message(name + (installing ? "已安装" : "已移除"));
         if (installing && id === focusId && dialog.open) {
@@ -244,5 +305,5 @@ window.CompanionOptionalModules = (() => {
   window.addEventListener("load", () => {
     void applyCachedFonts().catch(error => console.warn("[MiSans]", error.message));
   }, {once: true});
-  return {open, buildStudioDocument};
+  return {open, buildStudioDocument, checkUpdate, compareVersions};
 })();
