@@ -108,7 +108,7 @@ const STICKER_AESTHETIC_KEYS = [
   "post_reply_sticker_aesthetic_min_alignment",
 ];
 
-test("Phase-2 settings resolve cleanly via searchResultForPath and Chinese keyword ranking with exact DOM targets", () => {
+test("Newly added Cottage settings resolve cleanly via searchResultForPath and Chinese keyword ranking with exact DOM targets", () => {
   const ctx = buildSearchContext();
   const resolve = p => vm.runInContext(`searchResultForPath(${JSON.stringify(p)})`, ctx);
   const rank = q => vm.runInContext(`rankedSearchResults(${JSON.stringify(q)})`, ctx).filter(r => r && r.kind === "setting");
@@ -214,7 +214,7 @@ test("Phase-2 settings resolve cleanly via searchResultForPath and Chinese keywo
   }
 });
 
-test("Playwright DOM Locate Audit: every new Phase-2 control mounts, auto-expands details, and highlights cleanly", async () => {
+test("Playwright DOM Locate Audit: every newly added Cottage control mounts, auto-expands details, and highlights cleanly", async () => {
   let chromium;
   try { ({ chromium } = require("playwright")); } catch (_) {}
   if (!chromium) return;
@@ -376,7 +376,7 @@ test("Playwright DOM Locate Audit: every new Phase-2 control mounts, auto-expand
       return { missing };
     }, { kvKeys: KV_COMPACTION_KEYS, banterKeys: BANTER_FAST_PATH_KEYS, stickerKeys: STICKER_AESTHETIC_KEYS, hasBanterUi, hasAestheticUi });
 
-    assert.deepEqual(result.missing, [], `All Phase-2 controls must mount and reveal cleanly: ${result.missing.join(", ")}`);
+    assert.deepEqual(result.missing, [], `All newly added Cottage controls must mount and reveal cleanly: ${result.missing.join(", ")}`);
     await page.close();
   } finally {
     await browser.close();

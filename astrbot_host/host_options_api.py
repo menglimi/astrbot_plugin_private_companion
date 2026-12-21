@@ -1164,6 +1164,8 @@ class HostOptionsWebAPI:
         if set(changes).union(reset) - KV_HISTORY_COMPACTION_FIELDS:
             raise TaskError("host_options_request_invalid", "only the listed history compaction settings can be changed here")
         candidate = deepcopy(dict(self.controller.config))
+        raw_rt_before = candidate.get("runtime")
+        before_master = isinstance(raw_rt_before, dict) and raw_rt_before.get("kv_history_compaction_enabled") is True
         for name in reset:
             section_name, key, *_ = KV_HISTORY_COMPACTION_SPECS[name]
             section = candidate.get(section_name)
@@ -1188,7 +1190,10 @@ class HostOptionsWebAPI:
         _sync_kv_compaction_master_flag(
             candidate,
             touched_fields=set(changes).union(reset),
-            explicit_master="kv_history_compaction_enabled" in changes,
+            explicit_master=(
+                "kv_history_compaction_enabled" in changes
+                and changes["kv_history_compaction_enabled"] != before_master
+            ),
         )
         save = getattr(self.controller, "save_plugin_config", None)
         if not callable(save):

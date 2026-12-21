@@ -866,6 +866,46 @@ class HostOptionsWebAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.config["runtime"]["kv_history_compaction_enabled"])
         self.assertNotIn("kv_history_compaction_provider_id", self.config["runtime"])
 
+        # 3) Full-form submit (sending unchanged collapsed legacy checkbox alongside toggled scope switches)
+        # Direction A: all-False -> toggle group ON while submitting unchanged enabled=False => enabled becomes True
+        full_on = await self.call("kv_history_compaction", {
+            "edit_token": reset_res["data"]["edit_tokens"]["kv_history_compaction"],
+            "changes": {
+                "kv_history_compaction_enabled": False,
+                "kv_history_compaction_group_enabled": True,
+                "kv_history_compaction_private_enabled": False,
+            },
+        })
+        self.assertEqual(full_on["status"], "ok", full_on)
+        self.assertTrue(self.config["runtime"]["kv_history_compaction_group_enabled"])
+        self.assertTrue(self.config["runtime"]["kv_history_compaction_enabled"])
+
+        # Direction B: enabled=True, group=True -> toggle both scopes OFF while submitting unchanged enabled=True => enabled becomes False
+        full_off = await self.call("kv_history_compaction", {
+            "edit_token": full_on["data"]["edit_tokens"]["kv_history_compaction"],
+            "changes": {
+                "kv_history_compaction_enabled": True,
+                "kv_history_compaction_group_enabled": False,
+                "kv_history_compaction_private_enabled": False,
+            },
+        })
+        self.assertEqual(full_off["status"], "ok", full_off)
+        self.assertFalse(self.config["runtime"]["kv_history_compaction_group_enabled"])
+        self.assertFalse(self.config["runtime"]["kv_history_compaction_private_enabled"])
+        self.assertFalse(self.config["runtime"]["kv_history_compaction_enabled"])
+
+        # Explicit legacy master toggle (changed from False -> True) is still honored
+        explicit_on = await self.call("kv_history_compaction", {
+            "edit_token": full_off["data"]["edit_tokens"]["kv_history_compaction"],
+            "changes": {
+                "kv_history_compaction_enabled": True,
+                "kv_history_compaction_group_enabled": False,
+                "kv_history_compaction_private_enabled": False,
+            },
+        })
+        self.assertEqual(explicit_on["status"], "ok", explicit_on)
+        self.assertTrue(self.config["runtime"]["kv_history_compaction_enabled"])
+
 
 if __name__ == "__main__":
     unittest.main()
