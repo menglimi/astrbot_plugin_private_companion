@@ -65,11 +65,11 @@ class MemoryContext:
         return self.delegated(context)
 
     def pause_background_reflection(self, context=None) -> bool:
-        """处于外部记忆让位态时是否暂停 V2 后台定时反思（默认关闭）。"""
+        """处于外部记忆让位态时是否暂停 V2 后台定时反思（默认开启，避免与外部记忆插件重复反思）。"""
         if context is None:
             return False
         values = self._ownership_settings(context)
-        if not bool(values.get("memory.pause_background_reflection_when_delegated", False)):
+        if not bool(values.get("memory.pause_background_reflection_when_delegated", True)):
             return False
         return self.delegated(context)
 

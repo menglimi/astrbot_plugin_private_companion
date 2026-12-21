@@ -40,7 +40,7 @@ OWNERSHIP_MODES = frozenset(("auto", "self", "external_passthrough"))
 OWNERSHIP_DEFAULTS = (
     ("ownership_mode", "auto"),
     ("delegate_group_memory", False),
-    ("pause_background_reflection_when_delegated", False),
+    ("pause_background_reflection_when_delegated", True),
 )
 
 

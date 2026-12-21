@@ -32,6 +32,7 @@ tools is dropped earlier, in ``core_reply_history_guard``.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import re
 from collections.abc import Mapping
@@ -360,45 +361,99 @@ def _append_group_cap_notice(blocks, *, used: int, cap: int) -> None:
             pass
 
 
-def _strip_runner_tools_for_group_cap(state: dict[str, Any], runner: Any, run_context: Any) -> None:
-    if state.get("_group_cap_tools_stripped"):
+def _provider_accepts_tool_choice(provider: Any) -> bool:
+    """Return True when a provider's chat method accepts a ``tool_choice`` keyword."""
+    if provider is None:
+        return False
+    for method_name in ("text_chat_stream", "text_chat"):
+        method = getattr(provider, method_name, None)
+        if not callable(method):
+            continue
+        try:
+            params = inspect.signature(method).parameters
+        except (TypeError, ValueError):
+            continue
+        if "tool_choice" in params or any(
+            param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()
+        ):
+            return True
+    return False
+
+
+def _suppress_runner_tools_for_group_cap(state: dict[str, Any], runner: Any, run_context: Any) -> None:
+    """Suppress further tool calls after group cap without altering wire ``tools`` declarations.
+
+    Clearing ``req.func_tool`` or ``ctx.tools`` mid-loop changes the provider's wire
+    ``tools`` schema array and invalidates the KV-cache prefix on the final reply
+    turn.  Instead, keep ``req.func_tool`` / ``ctx.tools`` byte-identical, pass
+    ``tool_choice="none"`` via ``req.extra_body`` and the runner's model-argument
+    builder when supported, and enforce dispatch-time refusal in ``guarded_tools``
+    if the model still emits a tool call.
+    """
+    if state.get("_group_cap_tools_suppressed"):
         return
     req = getattr(runner, "req", None)
-    saved: dict[str, Any] = {}
-    if req is not None and hasattr(req, "func_tool"):
-        saved["req"] = req
-        saved["req_func_tool"] = req.func_tool
+    if req is not None:
+        req_local = getattr(req, "__dict__", {})
+        had_extra_body = "extra_body" in req_local
+        prev_extra_body = req_local.get("extra_body") if had_extra_body else getattr(req, "extra_body", None)
+        if isinstance(prev_extra_body, Mapping):
+            next_extra_body = dict(prev_extra_body)
+            next_extra_body["tool_choice"] = "none"
+        else:
+            next_extra_body = {"tool_choice": "none"}
         try:
-            req.func_tool = None
+            setattr(req, "extra_body", next_extra_body)
+            state["_group_cap_saved_extra_body"] = (req, had_extra_body, prev_extra_body)
         except Exception:
             pass
-    ctx = run_context if run_context is not None else getattr(runner, "run_context", None)
-    if ctx is not None and hasattr(ctx, "tools"):
-        saved["ctx"] = ctx
-        saved["ctx_tools"] = ctx.tools
+
+    model_args_fn = getattr(runner, "_model_arguments", None)
+    if callable(model_args_fn) and "_group_cap_saved_model_args" not in state:
+        runner_local = getattr(runner, "__dict__", {})
+        had_local_model_args = "_model_arguments" in runner_local
+        prev_model_args = runner_local.get("_model_arguments")
+
+        def guarded_model_arguments(*args, **kwargs):
+            payload = model_args_fn(*args, **kwargs)
+            if state.get("group_tool_cap_tripped") and isinstance(payload, dict):
+                active_provider = args[0] if args else kwargs.get("active_provider")
+                if active_provider is None or _provider_accepts_tool_choice(active_provider):
+                    payload["tool_choice"] = "none"
+            return payload
+
         try:
-            ctx.tools = None
+            setattr(runner, "_model_arguments", guarded_model_arguments)
+            state["_group_cap_saved_model_args"] = (
+                runner, had_local_model_args, prev_model_args, guarded_model_arguments,
+            )
         except Exception:
             pass
-    state["_group_cap_saved_tools"] = saved
-    state["_group_cap_tools_stripped"] = True
+    state["_group_cap_tools_suppressed"] = True
 
 
 def _restore_group_cap_state(state: dict[str, Any]) -> None:
-    saved_tools = state.pop("_group_cap_saved_tools", None)
-    if isinstance(saved_tools, dict):
-        req = saved_tools.get("req")
-        if req is not None and "req_func_tool" in saved_tools:
-            try:
-                req.func_tool = saved_tools["req_func_tool"]
-            except Exception:
-                pass
-        ctx = saved_tools.get("ctx")
-        if ctx is not None and "ctx_tools" in saved_tools:
-            try:
-                ctx.tools = saved_tools["ctx_tools"]
-            except Exception:
-                pass
+    saved_extra = state.pop("_group_cap_saved_extra_body", None)
+    if isinstance(saved_extra, tuple) and len(saved_extra) == 3:
+        req, had_extra_body, prev_extra_body = saved_extra
+        try:
+            if had_extra_body:
+                setattr(req, "extra_body", prev_extra_body)
+            elif hasattr(req, "extra_body"):
+                delattr(req, "extra_body")
+        except Exception:
+            pass
+    saved_model_args = state.pop("_group_cap_saved_model_args", None)
+    if isinstance(saved_model_args, tuple) and len(saved_model_args) == 4:
+        runner_obj, had_local, prev_fn, wrapper_fn = saved_model_args
+        try:
+            if getattr(runner_obj, "_model_arguments", None) is wrapper_fn:
+                if had_local:
+                    setattr(runner_obj, "_model_arguments", prev_fn)
+                else:
+                    delattr(runner_obj, "_model_arguments")
+        except Exception:
+            pass
     saved_budget = state.pop("_group_cap_saved_budget", None)
     runner = state.get("runner")
     if saved_budget is not None and runner is not None:
@@ -452,14 +507,13 @@ def install_core_reply_tool_guard(event, run_context):
             request = _argument(args, kwargs, "req", 0)
             response = _argument(args, kwargs, "llm_response", 1)
             if state["group_tool_step_cap"] > 0 and state["group_tool_cap_tripped"]:
-                names = list(getattr(response, "tools_call_name", None) or ())
                 identifiers = list(getattr(response, "tools_call_ids", None) or ())
                 refused = [
                     _tool_result(
                         call_id,
                         "error: Group turn tool-step limit reached; do not call more tools and answer directly.",
                     )
-                    for _name, call_id in zip(names, identifiers)
+                    for call_id in identifiers
                     if isinstance(call_id, str) and call_id
                 ]
                 if refused:
@@ -481,7 +535,7 @@ def install_core_reply_tool_guard(event, run_context):
                 if state["group_tool_steps"] >= cap:
                     state["group_tool_cap_tripped"] = True
                     cap_reached_this_round = True
-                    _strip_runner_tools_for_group_cap(state, runner, run_context)
+                    _suppress_runner_tools_for_group_cap(state, runner, run_context)
                     _turn, reference = turn_identity(event)
                     logger.info(
                         "[CompanionV2] 群聊单轮工具步数达到软上限，引导模型直接收口作答 event_ref=%s steps=%d cap=%d",

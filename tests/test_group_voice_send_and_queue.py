@@ -678,11 +678,22 @@ class GroupMaxToolStepsTests(unittest.IsolatedAsyncioTestCase):
             self.assertIs(runner.req.func_tool, orig_tools)
             self.assertEqual(orig_calls, ["c1"])
 
-            # Round 2: hits cap=2 -> strips tools + appends soft wrap-up notice to tool_call_result_blocks
+            # Round 2: hits cap=2 -> keeps wire tools intact (KV-cache safe), sets tool_choice="none",
+            # and appends soft wrap-up notice to tool_call_result_blocks
             resp2 = NS(tools_call_name=["memory_companion_sources"], tools_call_ids=["c2"])
             out2 = [item async for item in runner._handle_function_tools(req, resp2)]
             self.assertEqual(len(out2), 1)
-            self.assertIsNone(runner.req.func_tool, "tools should be cleared once soft cap is reached")
+            self.assertIs(
+                runner.req.func_tool,
+                orig_tools,
+                "req.func_tool must stay untouched after soft cap to preserve KV-cache prefix",
+            )
+            self.assertIs(
+                runner.run_context.tools,
+                orig_tools,
+                "run_context.tools must stay untouched after soft cap to preserve KV-cache prefix",
+            )
+            self.assertEqual(getattr(runner.req, "extra_body", {}).get("tool_choice"), "none")
             self.assertIn("Group turn tool-step limit reached (2/2)", str(out2[0].tool_call_result_blocks[-1].content))
             self.assertEqual(orig_calls, ["c1", "c2"])
 
@@ -694,9 +705,10 @@ class GroupMaxToolStepsTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(out3[0].tool_call_result_blocks[0].tool_call_id, "c3")
             self.assertIn("limit reached", str(out3[0].tool_call_result_blocks[0].content))
 
-            # Closing restores runner tools and step budget cleanly
+            # Closing restores extra_body and step budget cleanly while keeping wire tools intact
             close_core_reply_tool_guard(event, run_context)
             self.assertIs(runner.req.func_tool, orig_tools)
+            self.assertFalse(hasattr(runner.req, "extra_body"))
             self.assertEqual(runner._step_budget_max, 30)
 
         # Private chat must NEVER be capped even if group_max_tool_steps is configured

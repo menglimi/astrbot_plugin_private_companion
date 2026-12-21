@@ -91,9 +91,10 @@ class GrowthWebAPI:
                 if result.is_success and method not in ("list", "evidence", "settings"):
                     from .core_reply_context import invalidate_daily_pin_cache
                     if self_review_request and method == "settings_command":
-                        invalidate_daily_pin_cache(session.application, section="self_review")
+                        await asyncio.to_thread(invalidate_daily_pin_cache, session.application, section="self_review")
                     else:
-                        invalidate_daily_pin_cache(
+                        await asyncio.to_thread(
+                            invalidate_daily_pin_cache,
                             session.application,
                             context_key=getattr(session.profile.target, "key", None),
                             section="self_review" if self_review_request else "growth",

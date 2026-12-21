@@ -11,6 +11,34 @@ class JournalOutputError(ValueError):
         self.code = code
 
 
+def _extract_outermost_object(text):
+    start = text.find("{")
+    if start < 0:
+        return None
+    depth = 0
+    in_string = False
+    escaped = False
+    for index in range(start, len(text)):
+        ch = text[index]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start : index + 1]
+    return None
+
+
 def object_output(text):
     def pairs(items):
         value = {}
@@ -20,11 +48,17 @@ def object_output(text):
             value[key] = item
         return value
     raw = text.strip()
-    # 模型常把整段合法 JSON 包在 ```json 围栏里；剥掉围栏再解析，
-    # 否则日记/选材会被误判成 unhandled_exception。
+    # 模型常把整段合法 JSON 包在 ```json 围栏或简短说明前后；剥掉围栏/外围说明再解析，
+    # 避免日记或选材被误判为未捕获异常。
     if raw.startswith("```"):
         raw = raw.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
-    value = json.loads(raw, object_pairs_hook=pairs)
+    try:
+        value = json.loads(raw, object_pairs_hook=pairs)
+    except json.JSONDecodeError:
+        outer = _extract_outermost_object(raw)
+        if not outer or outer == raw:
+            raise
+        value = json.loads(outer, object_pairs_hook=pairs)
     if not isinstance(value, dict):
         raise ValueError("writing output must be an object")
     return value

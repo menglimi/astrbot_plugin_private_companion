@@ -13,14 +13,17 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import replace
-from datetime import datetime
+from datetime import date, datetime, timedelta
 import json
+import logging
+import re
 import threading
 from typing import Any
 
 from companion_v2.conversation.foreground import ContextContribution, ContributionState
-from companion_v2.execution.models import encode
+from companion_v2.execution.models import digest, encode
 
+logger = logging.getLogger(__name__)
 
 # Internal audit/envelope shell fields that consume uncached tokens without
 # contributing conversational signal. Evidence handles and timestamps stay intact.
@@ -35,10 +38,23 @@ STRIPPED_METADATA_SHELL_KEYS = frozenset({
     "purpose",
 })
 
-# Volatile per-turn capture timestamps carried on slow-block metadata envelopes
-# (e.g. role_growth_context / self_review_context). Stripping them on pinned
-# Layer-2 blocks keeps system_prompt SHA-256 byte-identical across turns.
-VOLATILE_PINNED_CONTEXT_KEYS = frozenset({"context_at", "captured_at"})
+# Volatile timestamps carried on slow-changing Layer-2 blocks (e.g. role_growth_context,
+# self_review_context, person_card_static). Stripping them on pinned Layer-2 projections
+# keeps system_prompt SHA-256 byte-identical across turns and restarts on the same day.
+VOLATILE_PINNED_CONTEXT_KEYS = frozenset({
+    "context_at",
+    "captured_at",
+    "updated_at",
+    "occurred_at",
+    "recorded_at",
+})
+
+_INLINE_ISO_DATETIME_RE = re.compile(
+    r"(\d{4}-\d{2}-\d{2})[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?"
+)
+
+DAILY_PIN_METADATA_NS = "daily_pin_snapshot:v1:"
+_DAILY_PIN_RETENTION_DAYS = 1
 
 _VOLATILE_PERSON_CARD_KEYS = frozenset({"msg_count", "last_seen", "active_days", "contexts"})
 _SCHEDULE_LIST_KEYS = ("schedule", "schedule_items", "items", "today_schedule")
@@ -74,6 +90,23 @@ def strip_metadata_shells(
             item, extra_strip_keys=extra_strip_keys, preserve_keys=preserve_keys
         )
     return cleaned
+
+
+def normalize_pinned_timestamps(value: Any) -> Any:
+    """Truncate sub-day ISO-8601 timestamps in pinned Layer-2 payloads to ``YYYY-MM-DD``."""
+    if isinstance(value, str):
+        return _INLINE_ISO_DATETIME_RE.sub(r"\1", value)
+    if isinstance(value, list):
+        return [normalize_pinned_timestamps(item) for item in value]
+    if isinstance(value, tuple):
+        return [normalize_pinned_timestamps(item) for item in value]
+    if isinstance(value, Mapping):
+        return {
+            key: normalize_pinned_timestamps(item)
+            for key, item in value.items()
+            if key not in VOLATILE_PINNED_CONTEXT_KEYS
+        }
+    return value
 
 
 def _parse_item_time(item: Mapping[str, Any]) -> str:
@@ -568,6 +601,50 @@ def slim_proactive_inspirations_material(
     return replace(material, payload=encode(slim_doc))
 
 
+def _encode_pin_meta(meta: Any) -> tuple[bool, Any]:
+    """Encode cache metadata to a JSON-safe form; return ``(persistable, value)``."""
+    if meta is None:
+        return True, None
+    if isinstance(meta, frozenset):
+        items = []
+        for entry in sorted(meta, key=repr):
+            if isinstance(entry, tuple) and all(isinstance(part, str) for part in entry):
+                items.append(list(entry))
+            elif isinstance(entry, str):
+                items.append(entry)
+            else:
+                return False, None
+        return True, {"__pin_meta_type__": "frozenset", "items": items}
+    if isinstance(meta, Mapping):
+        try:
+            encoded = dict(meta)
+            json.dumps(encoded, ensure_ascii=False)
+            return True, encoded
+        except (TypeError, ValueError):
+            return False, None
+    try:
+        json.dumps(meta, ensure_ascii=False)
+        return True, meta
+    except (TypeError, ValueError):
+        return False, None
+
+
+def _decode_pin_meta(raw: Any) -> Any:
+    if isinstance(raw, Mapping) and raw.get("__pin_meta_type__") == "frozenset":
+        items = raw.get("items")
+        if isinstance(items, list):
+            out = []
+            for entry in items:
+                if isinstance(entry, list) and all(isinstance(part, str) for part in entry):
+                    out.append(tuple(entry))
+                elif isinstance(entry, str):
+                    out.append(entry)
+                else:
+                    return None
+            return frozenset(out)
+    return raw
+
+
 class DailyPinnedHoistCache:
     """Pin slow-changing Layer-2 blocks (private profile/growth/self_review and group_regulars) per (key, scope_kind, local_day).
 
@@ -576,14 +653,212 @@ class DailyPinnedHoistCache:
     preventing mid-day history KV-cache invalidations.  Optional empty-sentinel
     pinning also locks an initially empty Layer-2 slot so a first mid-day write
     routes cleanly to Zone C dynamic context instead of shifting the prefix.
+
+    When a SQLite ``runtime`` is provided, daily snapshots are persisted cleanly
+    to ``runtime_metadata`` keyed by ``(role_key, scope_kind, local_day, section)``
+    with stale-day pruning and bounded row count so process restarts mid-day do
+    not invalidate the warm ``system_prompt`` prefix.
     """
 
-    def __init__(self, *, max_entries: int = 128) -> None:
+    def __init__(self, *, max_entries: int = 128, runtime: Any = None) -> None:
         self._lock = threading.Lock()
         self._entries: dict[tuple[str, str, str, str], str] = {}
         self._meta: dict[tuple[str, str, str, str], Any] = {}
         self._empty_pins: dict[tuple[str, str, str, str], None] = {}
         self._max_entries = max(16, int(max_entries))
+        self._runtime = runtime
+        self._last_pruned_day: str = ""
+        self._revision = 0
+        self._invalidating = 0
+
+    @staticmethod
+    def _meta_key(cache_key: tuple[str, str, str, str]) -> str:
+        role_key, scope_kind, local_day, section = cache_key
+        day_prefix = local_day if isinstance(local_day, str) and len(local_day) == 10 else "0000-00-00"
+        return f"{DAILY_PIN_METADATA_NS}{day_prefix}:{digest([role_key, scope_kind, local_day, section])}"
+
+    def _runtime_readable(self) -> bool:
+        return self._runtime is not None and callable(getattr(self._runtime, "read_one", None))
+
+    def _runtime_writable(self) -> bool:
+        return self._runtime is not None and callable(getattr(self._runtime, "transaction", None))
+
+    def _hydrate_from_runtime(self, cache_key: tuple[str, str, str, str]) -> bool:
+        """Load one persisted daily snapshot into memory if absent. Caller holds no lock."""
+        if not self._runtime_readable():
+            return False
+        with self._lock:
+            if self._invalidating:
+                return False
+            revision = self._revision
+        role_key, scope_kind, local_day, section = cache_key
+        if not role_key or not local_day:
+            return False
+        try:
+            row = self._runtime.read_one(
+                "SELECT value FROM runtime_metadata WHERE key = ?",
+                (self._meta_key(cache_key),),
+            )
+        except Exception:
+            return False
+        if row is None:
+            return False
+        raw = row["value"] if isinstance(row, Mapping) or hasattr(row, "keys") else row[0]
+        if not isinstance(raw, str) or not raw:
+            return False
+        try:
+            doc = json.loads(raw)
+        except (TypeError, ValueError):
+            return False
+        if not isinstance(doc, Mapping):
+            return False
+        if (
+            doc.get("role_key") != role_key
+            or doc.get("scope_kind") != scope_kind
+            or doc.get("local_day") != local_day
+            or doc.get("section") != section
+        ):
+            return False
+        is_empty = bool(doc.get("empty"))
+        text = doc.get("text")
+        meta = _decode_pin_meta(doc.get("meta")) if "meta" in doc else None
+        with self._lock:
+            if revision != self._revision or self._invalidating:
+                return False
+            if cache_key in self._entries or cache_key in self._empty_pins:
+                return True
+            if is_empty:
+                if len(self._empty_pins) >= self._max_entries:
+                    oldest = next(iter(self._empty_pins))
+                    self._empty_pins.pop(oldest, None)
+                self._empty_pins[cache_key] = None
+                return True
+            if isinstance(text, str) and text:
+                if len(self._entries) >= self._max_entries:
+                    oldest = next(iter(self._entries))
+                    self._entries.pop(oldest, None)
+                    self._meta.pop(oldest, None)
+                self._entries[cache_key] = text
+                if "meta" in doc:
+                    self._meta[cache_key] = meta
+                return True
+        return False
+
+    def _persist_to_runtime(
+        self,
+        cache_key: tuple[str, str, str, str],
+        *,
+        text: str,
+        empty: bool,
+        meta: Any = None,
+        has_meta: bool = False,
+    ) -> None:
+        if not self._runtime_writable():
+            return
+        role_key, scope_kind, local_day, section = cache_key
+        if not role_key or not local_day:
+            return
+        doc: dict[str, Any] = {
+            "role_key": role_key,
+            "scope_kind": scope_kind,
+            "local_day": local_day,
+            "section": section,
+            "empty": bool(empty),
+            "text": "" if empty else text,
+        }
+        if has_meta:
+            ok, encoded_meta = _encode_pin_meta(meta)
+            if ok:
+                doc["meta"] = encoded_meta
+        encoded = json.dumps(doc, ensure_ascii=False, separators=(",", ":"))
+        meta_key = self._meta_key(cache_key)
+        prefix_glob = DAILY_PIN_METADATA_NS + "*"
+        cutoff_key = ""
+        try:
+            parsed_day = date.fromisoformat(local_day)
+            cutoff_day = (parsed_day - timedelta(days=_DAILY_PIN_RETENTION_DAYS)).isoformat()
+            cutoff_key = f"{DAILY_PIN_METADATA_NS}{cutoff_day}:"
+        except ValueError:
+            cutoff_key = ""
+        try:
+            with self._runtime.transaction() as connection:
+                # Recheck after acquiring the SQLite writer. A later invalidation
+                # will delete this row, and an earlier one must not be undone.
+                with self._lock:
+                    if empty:
+                        if cache_key not in self._empty_pins:
+                            return
+                    elif self._entries.get(cache_key) != text or self._meta.get(cache_key) is not meta:
+                        return
+                connection.execute(
+                    "INSERT OR REPLACE INTO runtime_metadata (key, value) VALUES (?, ?)",
+                    (meta_key, encoded),
+                )
+                if cutoff_key and self._last_pruned_day != local_day:
+                    connection.execute(
+                        "DELETE FROM runtime_metadata WHERE key GLOB ? AND key < ?",
+                        (prefix_glob, cutoff_key),
+                    )
+                    self._last_pruned_day = local_day
+                rows = connection.execute(
+                    "SELECT key FROM runtime_metadata WHERE key GLOB ? ORDER BY key ASC",
+                    (prefix_glob,),
+                ).fetchall()
+                overflow = len(rows) - self._max_entries
+                if overflow > 0:
+                    evictable = [
+                        (stale["key"] if isinstance(stale, Mapping) or hasattr(stale, "keys") else stale[0])
+                        for stale in rows
+                    ]
+                    evictable = [key for key in evictable if key != meta_key]
+                    for stale_key in evictable[:overflow]:
+                        connection.execute("DELETE FROM runtime_metadata WHERE key = ?", (stale_key,))
+        except Exception as error:
+            logger.debug("[CompanionV2] 持久化每日锚定快照失败 error_type=%s", type(error).__name__)
+
+    def _delete_from_runtime(
+        self,
+        *,
+        role_key: str | None = None,
+        section: str | None = None,
+    ) -> set[tuple[str, str, str, str]]:
+        removed: set[tuple[str, str, str, str]] = set()
+        if not self._runtime_writable():
+            return removed
+        prefix_glob = DAILY_PIN_METADATA_NS + "*"
+        try:
+            with self._runtime.transaction() as connection:
+                rows = connection.execute(
+                    "SELECT key, value FROM runtime_metadata WHERE key GLOB ?",
+                    (prefix_glob,),
+                ).fetchall()
+                to_delete: list[str] = []
+                for row in rows:
+                    row_key = row["key"] if isinstance(row, Mapping) or hasattr(row, "keys") else row[0]
+                    raw_val = row["value"] if isinstance(row, Mapping) or hasattr(row, "keys") else row[1]
+                    if role_key is None and section is None:
+                        to_delete.append(row_key)
+                    try:
+                        doc = json.loads(raw_val) if isinstance(raw_val, str) else None
+                    except (TypeError, ValueError):
+                        doc = None
+                    if not isinstance(doc, Mapping):
+                        if role_key is None and section is None:
+                            removed.add((row_key, "", "", ""))
+                        continue
+                    rk = str(doc.get("role_key") or "")
+                    sk = str(doc.get("scope_kind") or "")
+                    ld = str(doc.get("local_day") or "")
+                    sec = str(doc.get("section") or "")
+                    if (role_key is None or rk == role_key) and (section is None or sec == section):
+                        if role_key is not None or section is not None:
+                            to_delete.append(row_key)
+                        removed.add((rk, sk, ld, sec))
+                for stale_key in to_delete:
+                    connection.execute("DELETE FROM runtime_metadata WHERE key = ?", (stale_key,))
+        except Exception as error:
+            logger.debug("[CompanionV2] 清理每日锚定快照失败 error_type=%s", type(error).__name__)
+        return removed
 
     def has_non_empty_pin(
         self,
@@ -594,6 +869,12 @@ class DailyPinnedHoistCache:
         section: str,
     ) -> bool:
         cache_key = (role_key, scope_kind, local_day, section)
+        with self._lock:
+            if cache_key in self._entries:
+                return True
+            if cache_key in self._empty_pins:
+                return False
+        self._hydrate_from_runtime(cache_key)
         with self._lock:
             return cache_key in self._entries
 
@@ -607,6 +888,12 @@ class DailyPinnedHoistCache:
     ) -> bool:
         cache_key = (role_key, scope_kind, local_day, section)
         with self._lock:
+            if cache_key in self._entries:
+                return False
+            if cache_key in self._empty_pins:
+                return True
+        self._hydrate_from_runtime(cache_key)
+        with self._lock:
             return cache_key in self._empty_pins and cache_key not in self._entries
 
     def pin_empty_sentinel(
@@ -616,15 +903,23 @@ class DailyPinnedHoistCache:
         scope_kind: str,
         local_day: str,
         section: str,
+        revision: int | None = None,
     ) -> None:
         cache_key = (role_key, scope_kind, local_day, section)
+        should_persist = False
         with self._lock:
+            if self._invalidating or (revision is not None and revision != self._revision):
+                return
             if cache_key in self._entries:
                 return
-            if cache_key not in self._empty_pins and len(self._empty_pins) >= self._max_entries:
-                oldest = next(iter(self._empty_pins))
-                self._empty_pins.pop(oldest, None)
-            self._empty_pins[cache_key] = None
+            if cache_key not in self._empty_pins:
+                if len(self._empty_pins) >= self._max_entries:
+                    oldest = next(iter(self._empty_pins))
+                    self._empty_pins.pop(oldest, None)
+                self._empty_pins[cache_key] = None
+                should_persist = True
+        if should_persist:
+            self._persist_to_runtime(cache_key, text="", empty=True)
 
     def get_or_pin(
         self,
@@ -636,32 +931,11 @@ class DailyPinnedHoistCache:
         loader,
         pin_empty: bool = False,
     ) -> str:
-        cache_key = (role_key, scope_kind, local_day, section)
-        with self._lock:
-            cached = self._entries.get(cache_key)
-            if cached is None and pin_empty and cache_key in self._empty_pins:
-                return ""
-        if cached is not None:
-            return cached
-        rendered = str(loader() or "")
-        if not rendered:
-            if pin_empty:
-                self.pin_empty_sentinel(
-                    role_key=role_key,
-                    scope_kind=scope_kind,
-                    local_day=local_day,
-                    section=section,
-                )
-            return ""
-        with self._lock:
-            self._empty_pins.pop(cache_key, None)
-            if cache_key not in self._entries:
-                if len(self._entries) >= self._max_entries:
-                    oldest = next(iter(self._entries))
-                    self._entries.pop(oldest, None)
-                    self._meta.pop(oldest, None)
-                self._entries[cache_key] = rendered
-            return self._entries[cache_key]
+        text, _ = self.get_or_pin_with_meta(
+            role_key=role_key, scope_kind=scope_kind, local_day=local_day, section=section,
+            loader=lambda: (loader(), None), pin_empty=pin_empty,
+        )
+        return text
 
     def get_or_pin_with_meta(
         self,
@@ -679,6 +953,14 @@ class DailyPinnedHoistCache:
                 return self._entries[cache_key], self._meta.get(cache_key)
             if pin_empty and cache_key in self._empty_pins:
                 return "", None
+            in_memory_miss = cache_key not in self._empty_pins
+            revision = self._revision
+        if in_memory_miss and self._hydrate_from_runtime(cache_key):
+            with self._lock:
+                if cache_key in self._entries:
+                    return self._entries[cache_key], self._meta.get(cache_key)
+                if pin_empty and cache_key in self._empty_pins:
+                    return "", None
         loaded = loader()
         if isinstance(loaded, tuple) and len(loaded) == 2:
             rendered_raw, meta = loaded
@@ -692,9 +974,13 @@ class DailyPinnedHoistCache:
                     scope_kind=scope_kind,
                     local_day=local_day,
                     section=section,
+                    revision=revision,
                 )
             return "", None
+        inserted = False
         with self._lock:
+            if self._invalidating or revision != self._revision:
+                return rendered, meta
             self._empty_pins.pop(cache_key, None)
             if cache_key not in self._entries:
                 if len(self._entries) >= self._max_entries:
@@ -703,7 +989,11 @@ class DailyPinnedHoistCache:
                     self._meta.pop(oldest, None)
                 self._entries[cache_key] = rendered
                 self._meta[cache_key] = meta
-            return self._entries[cache_key], self._meta.get(cache_key)
+                inserted = True
+            value, stored_meta = self._entries[cache_key], self._meta.get(cache_key)
+        if inserted:
+            self._persist_to_runtime(cache_key, text=value, empty=False, meta=stored_meta, has_meta=True)
+        return value, stored_meta
 
     def invalidate(
         self,
@@ -711,31 +1001,44 @@ class DailyPinnedHoistCache:
         role_key: str | None = None,
         section: str | None = None,
     ) -> int:
+        removed_keys: set[tuple[str, str, str, str]] = set()
         with self._lock:
+            self._invalidating += 1
+            self._revision += 1
             if role_key is None and section is None:
-                removed = len(self._entries) + len(self._empty_pins)
+                removed_keys.update(self._entries.keys())
+                removed_keys.update(self._empty_pins.keys())
                 self._entries.clear()
                 self._meta.clear()
                 self._empty_pins.clear()
-                return removed
-            targets = [
-                key
-                for key in self._entries
-                if (role_key is None or key[0] == role_key)
-                and (section is None or key[3] == section)
-            ]
-            for key in targets:
-                self._entries.pop(key, None)
-                self._meta.pop(key, None)
-            empty_targets = [
-                key
-                for key in self._empty_pins
-                if (role_key is None or key[0] == role_key)
-                and (section is None or key[3] == section)
-            ]
-            for key in empty_targets:
-                self._empty_pins.pop(key, None)
-            return len(targets) + len(empty_targets)
+            else:
+                targets = [
+                    key
+                    for key in self._entries
+                    if (role_key is None or key[0] == role_key)
+                    and (section is None or key[3] == section)
+                ]
+                for key in targets:
+                    self._entries.pop(key, None)
+                    self._meta.pop(key, None)
+                    removed_keys.add(key)
+                empty_targets = [
+                    key
+                    for key in self._empty_pins
+                    if (role_key is None or key[0] == role_key)
+                    and (section is None or key[3] == section)
+                ]
+                for key in empty_targets:
+                    self._empty_pins.pop(key, None)
+                    removed_keys.add(key)
+        try:
+            persisted_removed = self._delete_from_runtime(role_key=role_key, section=section)
+        finally:
+            with self._lock:
+                self._invalidating -= 1
+                self._revision += 1
+        removed_keys.update(persisted_removed)
+        return len(removed_keys)
 
 
 def _compact_prose_snippet(value: Any, *, max_chars: int = 72) -> str:
@@ -900,9 +1203,11 @@ def render_daily_pinned_micro_card(
 
 
 __all__ = [
+    "DAILY_PIN_METADATA_NS",
     "DailyPinnedHoistCache",
     "STRIPPED_METADATA_SHELL_KEYS",
     "VOLATILE_PINNED_CONTEXT_KEYS",
+    "normalize_pinned_timestamps",
     "render_daily_pinned_micro_card",
     "render_group_network_daily_anchor",
     "slim_group_network_material",

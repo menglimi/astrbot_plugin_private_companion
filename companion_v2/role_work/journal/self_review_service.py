@@ -91,7 +91,7 @@ PROMPT = (
 )
 
 
-def self_review_profile(provider, *, max_output_tokens=1024,
+def self_review_profile(provider, *, max_output_tokens=2048,
                         timeout_seconds=SELF_REVIEW_PROVIDER_TIMEOUT_SECONDS,
                         reasoning_policy="off"):
     return ModelTaskProfile(KIND, Lane.BACKGROUND, provider,
