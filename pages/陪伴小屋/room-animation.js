@@ -102,8 +102,10 @@ window.CompanionRoomAnimation=(()=>{
         return doc;
       }
       case "references": {
+        if (!path) return [];
         const inventory=await product.request("GET",product.relative(path),{},options);
-        return inventory.references.filter(item=>item.state==="active").map(item=>({
+        const refs=Array.isArray(inventory?.references)?inventory.references:[];
+        return refs.filter(item=>item && item.state==="active").map(item=>({
           asset_id:item.asset_id,label:item.label || "参考图",roles:item.roles,role:product.roleLabel()
         }));
       }
@@ -158,6 +160,50 @@ window.CompanionRoomAnimation=(()=>{
     button.addEventListener("click",()=>openStudio(kind,button));
     card.append(heading,detail,button);
     return card;
+  }
+  async function checkStudioUpdate(hub,{force=false}={}) {
+    const checker=window.CompanionOptionalModules?.checkUpdate;
+    if (typeof checker!=="function" || !hub?.status) return;
+    let info=null;
+    try {
+      info=await checker("role-animation-studio",{force});
+    } catch {
+      return;
+    }
+    if (hub!==editor || hub.kind!=="hub") return;
+    const existing=hub.dialog.querySelector("[data-role-studio-update]");
+    if (!info?.updateAvailable || !info.availableVersion) {
+      existing?.remove();
+      return;
+    }
+    const banner=document.createElement("section");
+    banner.className="role-hub-modules";
+    banner.dataset.roleStudioUpdate=info.availableVersion;
+    const copy=document.createElement("div");
+    const heading=document.createElement("h2");
+    heading.textContent="角色动画工作台有新版本";
+    const detail=document.createElement("p");
+    detail.textContent=`当前已安装 v${info.installedVersion}，可更新至 v${info.availableVersion}，已保存的模板和草稿会自动保留。`;
+    copy.append(heading,detail);
+    const upgradeButton=document.createElement("button");
+    upgradeButton.type="button";
+    upgradeButton.className="role-action-button is-primary";
+    upgradeButton.textContent=`更新到 v${info.availableVersion}`;
+    upgradeButton.addEventListener("click",async()=>{
+      try {
+        const result=await window.CompanionOptionalModules?.open({focusId:"role-animation-studio"});
+        if (result?.installedId==="role-animation-studio") {
+          banner.remove();
+        } else if (hub===editor && hub.kind==="hub") {
+          void checkStudioUpdate(hub,{force:true});
+        }
+      } catch (error) {
+        toast(error.message);
+      }
+    });
+    banner.append(copy,upgradeButton);
+    if (existing) existing.replaceWith(banner);
+    else hub.status.after(banner);
   }
   function showRoleHub(room) {
     if (editor || room!==session) return;
@@ -240,7 +286,11 @@ window.CompanionRoomAnimation=(()=>{
     moduleButton.type="button";
     moduleButton.className="role-action-button";
     moduleButton.textContent="管理模块";
-    moduleButton.addEventListener("click",()=>window.CompanionOptionalModules?.open().catch(error=>toast(error.message)));
+    moduleButton.addEventListener("click",()=>{
+      window.CompanionOptionalModules?.open()
+        .then(()=>{if (editor?.kind==="hub") void checkStudioUpdate(editor,{force:true});})
+        .catch(error=>toast(error.message));
+    });
     moduleSection.append(moduleCopy,moduleButton);
 
     const feedback=document.createElement("p");
@@ -250,10 +300,12 @@ window.CompanionRoomAnimation=(()=>{
     shell.append(content);
     dialog.append(shell);
     dialog.addEventListener("cancel",event=>{event.preventDefault();close();});
-    editor={dialog,frame:null,port:null,kind:"hub",feedback};
+    const hub={dialog,frame:null,port:null,kind:"hub",feedback,status};
+    editor=hub;
     document.body.append(dialog);
     voxelController?.setActive?.(false);
     dialog.showModal();
+    void checkStudioUpdate(hub);
   }
   async function openStudio(generationType,button) {
     const hub=editor;

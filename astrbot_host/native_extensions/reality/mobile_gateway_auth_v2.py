@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timezone
 import hmac
+import inspect
 import ipaddress
 import json
 import re
@@ -75,6 +76,24 @@ def _render_qr_png_data_uri(payload: str) -> str:
     except Exception:
         return ""
 _ASTRBOT_DASHBOARD_DEFAULT_PORT = 6185
+
+
+async def _call_extension_status(status_fn, auth_ctx: dict[str, Any], *, timeout: float):
+    """Apply a single timeout to sync, async and awaitable-returning status hooks."""
+    try:
+        params = inspect.signature(status_fn).parameters.values()
+        takes_arg = any(p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD, p.VAR_POSITIONAL) for p in params)
+    except (TypeError, ValueError):
+        takes_arg = True
+    args = (auth_ctx,) if takes_arg else ()
+
+    async def invoke():
+        if inspect.iscoroutinefunction(status_fn):
+            return await status_fn(*args)
+        result = await asyncio.to_thread(status_fn, *args)
+        return await result if inspect.isawaitable(result) else result
+
+    return await asyncio.wait_for(invoke(), timeout=timeout)
 
 
 def _clean_text(value: Any, limit: int = 160) -> str:
@@ -1453,8 +1472,282 @@ class MobileGatewayAuthV2Mixin:
         finally:
             _mobile_request_state.reset(ctx_tok)
 
+    _PRESENCE_MOOD_EMOJI = {
+        'happy': '😊',
+        'warm': '☀️',
+        'calm': '🌿',
+        'calm_warm': '🌿',
+        'sad': '🌧️',
+        'anxious': '🫧',
+        'annoyed': '💢',
+        'sleepy': '🌙',
+        'sleeping': '🌙',
+    }
+    _PRESENCE_ROOM_LABELS = {
+        'bedroom': '卧室',
+        'study': '书房',
+        'living': '客厅',
+        'kitchen': '厨房',
+        'balcony': '阳台',
+        'studio': '工作室',
+        'cafe': '咖啡馆',
+        'outdoor': '户外',
+        'transit': '路上',
+    }
+
+    @staticmethod
+    def _presence_finite_float(value: Any) -> float | None:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        num = float(value)
+        return num if num == num and num not in (float('inf'), float('-inf')) else None
+
+    @classmethod
+    def _presence_normalize_coords(cls, raw: Any) -> dict[str, float] | None:
+        if not isinstance(raw, dict):
+            return None
+        lat = cls._presence_finite_float(raw.get('latitude') if raw.get('latitude') is not None else raw.get('lat'))
+        lon = cls._presence_finite_float(raw.get('longitude') if raw.get('longitude') is not None else raw.get('lng'))
+        if lat is None or lon is None or not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+            return None
+        return {'latitude': round(lat, 6), 'longitude': round(lon, 6)}
+
+    @classmethod
+    def _presence_room_label(cls, location: Any, room_category: Any) -> str:
+        loc_text = _clean_text(location, 64)
+        if loc_text:
+            return loc_text
+        cat = _clean_text(room_category, 32).lower()
+        return cls._PRESENCE_ROOM_LABELS.get(cat, '')
+
+    @staticmethod
+    def _presence_local_hhmm(raw_iso: Any, tz: Any) -> str:
+        if not isinstance(raw_iso, str) or not raw_iso.strip():
+            return ''
+        try:
+            dt = datetime.fromisoformat(raw_iso.strip().replace('Z', '+00:00'))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.astimezone(tz).strftime('%H:%M')
+        except Exception:
+            return ''
+
+    @classmethod
+    def _presence_build_schedule_fields(
+        cls,
+        active_item: dict[str, Any] | None,
+        today_items: list[dict[str, Any]],
+        tz: Any,
+    ) -> tuple[dict[str, Any] | None, str, str, int | None, int | None]:
+        items = [item for item in today_items if isinstance(item, dict)]
+        total_count = len(items) if items else None
+        completed_count = (
+            sum(1 for item in items if _clean_text(item.get('status'), 24).lower() == 'completed')
+            if items
+            else None
+        )
+        selected = active_item if isinstance(active_item, dict) else None
+        if selected is None and items:
+            selected = next(
+                (item for item in items if _clean_text(item.get('status'), 24).lower() == 'upcoming'),
+                None,
+            )
+        if not isinstance(selected, dict):
+            return None, '', '', completed_count, total_count
+
+        title = _clean_text(selected.get('title'), 80)
+        if not title:
+            return None, '', '', completed_count, total_count
+        start_hhmm = _clean_text(selected.get('start_time'), 16) or cls._presence_local_hhmm(
+            selected.get('start_at') or selected.get('start'), tz,
+        )
+        end_hhmm = _clean_text(selected.get('end_time'), 16) or cls._presence_local_hhmm(
+            selected.get('end_at') or selected.get('end'), tz,
+        )
+        time_range = _clean_text(selected.get('time_range'), 40)
+        if not time_range:
+            if start_hhmm and end_hhmm:
+                time_range = f'{start_hhmm}–{end_hhmm}'
+            elif start_hhmm:
+                time_range = start_hhmm
+        raw_status = _clean_text(selected.get('status'), 24).lower()
+        status = 'upcoming' if raw_status in ('upcoming', 'pending', 'scheduled') else 'ongoing'
+        schedule_room = cls._presence_room_label(selected.get('location') or selected.get('room'), selected.get('room_category'))
+        current_schedule = {
+            'title': title,
+            'time_range': time_range,
+            'start_time': start_hhmm,
+            'end_time': end_hhmm,
+            'room': schedule_room,
+            'status': status,
+            'completed_count': completed_count,
+            'total_count': total_count,
+        }
+        return current_schedule, title, time_range, completed_count, total_count
+
+    @classmethod
+    def _presence_merge_weather(cls, weather_out: dict[str, Any], raw_weather: Any) -> str:
+        if not isinstance(raw_weather, dict):
+            return ''
+        loc_name = _clean_text(
+            raw_weather.get('location_name') or raw_weather.get('city') or raw_weather.get('role_location'),
+            48,
+        )
+        wmo_code = raw_weather.get('weather_code')
+        adverse_level = raw_weather.get('adverse_level')
+        canonical_code = _clean_text(raw_weather.get('code') or raw_weather.get('condition_group'), 32).lower()
+        try:
+            from companion_v2.foundation.weather_codes import (
+                normalize_wmo_weather_code,
+                wmo_adverse_level,
+                wmo_condition_group,
+            )
+            wmo_code = normalize_wmo_weather_code(wmo_code)
+            if wmo_code is not None:
+                if not canonical_code:
+                    canonical_code = wmo_condition_group(wmo_code)
+                if adverse_level is None:
+                    adverse_level = wmo_adverse_level(wmo_code)
+        except Exception:
+            if not (isinstance(wmo_code, int) and not isinstance(wmo_code, bool)):
+                wmo_code = None
+
+        raw_label = _clean_text(raw_weather.get('label') or raw_weather.get('condition'), 40)
+        raw_cond = _clean_text(raw_weather.get('condition'), 32).lower()
+        resolved_cond = canonical_code or (raw_cond if raw_cond.isascii() and raw_cond else '')
+        resolved_icon = _clean_text(raw_weather.get('icon'), 32).lower() or resolved_cond
+        temp_c = cls._presence_finite_float(raw_weather.get('temperature_c'))
+
+        if resolved_cond and weather_out.get('condition') in ('', 'unknown'):
+            weather_out['condition'] = resolved_cond
+        if resolved_icon and weather_out.get('icon') in ('', 'unknown'):
+            weather_out['icon'] = resolved_icon
+        if raw_label and not weather_out.get('label'):
+            weather_out['label'] = raw_label
+        if temp_c is not None and weather_out.get('temperature_c') is None:
+            weather_out['temperature_c'] = round(temp_c, 1)
+        if wmo_code is not None and weather_out.get('weather_code') is None:
+            weather_out['weather_code'] = wmo_code
+        if (
+            isinstance(adverse_level, int)
+            and not isinstance(adverse_level, bool)
+            and weather_out.get('adverse_level') is None
+        ):
+            weather_out['adverse_level'] = adverse_level
+        return loc_name
+
+    async def _presence_collect_external_signals(self, user_id: str, now: float) -> dict[str, Any]:
+        signals: dict[str, Any] = {'map_available': False}
+        bus_getter = getattr(self, '_mobile_extension_bus', None)
+        bus = bus_getter() if callable(bus_getter) else None
+        if bus is None:
+            return signals
+
+        def _absorb(payload: Any) -> None:
+            if not isinstance(payload, dict):
+                return
+            for dest, keys, limit in (
+                ('local_city', ('local_city', 'city', 'location_name'), 48),
+                ('room', ('room', 'room_name'), 64),
+                ('place_name', ('place_name', 'place'), 80),
+                ('activity', ('activity', 'current_activity'), 80),
+                ('short_quote', ('short_quote', 'narrative', 'quote'), 140),
+                ('world_mode', ('world_mode',), 32),
+                ('world_name', ('world_name',), 64),
+            ):
+                if signals.get(dest):
+                    continue
+                for key in keys:
+                    val = _clean_text(payload.get(key), limit)
+                    if val:
+                        signals[dest] = val
+                        break
+            if signals.get('companion_coords') is None:
+                coords = self._presence_normalize_coords(
+                    payload.get('companion_coords') or payload.get('coords') or payload.get('location_coords'),
+                )
+                if coords is not None:
+                    signals['companion_coords'] = coords
+            if signals.get('distance_km') is None:
+                dist = self._presence_finite_float(payload.get('distance_km'))
+                if dist is not None and dist >= 0.0:
+                    signals['distance_km'] = round(dist, 1)
+            if signals.get('weather') is None and isinstance(payload.get('weather'), dict):
+                signals['weather'] = dict(payload['weather'])
+
+        try:
+            list_states = getattr(bus, 'list_external_states', None)
+            if callable(list_states):
+                states = list_states(user_id=user_id, scope='private', now=now)
+                for entry in states if isinstance(states, list) else ():
+                    if not isinstance(entry, dict):
+                        continue
+                    ns = _clean_text(entry.get('namespace'), 64).lower()
+                    if ns == 'map' or 'map' in ns:
+                        signals['map_available'] = True
+                    _absorb(entry.get('facts'))
+                    _absorb(entry.get('payload'))
+                    if not signals.get('room'):
+                        cat_room = self._presence_room_label('', entry.get('room_category'))
+                        if cat_room:
+                            signals['room'] = cat_room
+                    if not signals.get('short_quote'):
+                        summary = _clean_text(entry.get('summary'), 140)
+                        if summary:
+                            signals['short_quote'] = summary
+        except Exception:
+            pass
+
+        try:
+            gw_exts = getattr(bus, 'gateway_extensions', None)
+            map_entry = None
+            if gw_exts is not None:
+                active_list_fn = getattr(gw_exts, 'active_extensions', None)
+                if callable(active_list_fn):
+                    map_entry = next(
+                        (
+                            entry for entry in active_list_fn()
+                            if _clean_text(getattr(entry, 'namespace', ''), 64).lower() == 'map'
+                        ),
+                        None,
+                    )
+                elif callable(getattr(gw_exts, 'get', None)):
+                    map_entry = gw_exts.get('map')
+            if map_entry is not None:
+                is_active = True
+                active_fn = getattr(map_entry, 'is_active', None)
+                if callable(active_fn):
+                    try:
+                        is_active = bool(active_fn())
+                    except Exception:
+                        is_active = False
+                if is_active:
+                    status_fn = getattr(map_entry, 'status_fn', None)
+                    if callable(status_fn):
+                        try:
+                            auth_ctx = {'user_id': user_id, 'namespace': 'map'}
+                            raw = await _call_extension_status(status_fn, auth_ctx, timeout=1.5)
+                            if isinstance(raw, dict):
+                                if raw.get('available') is not False:
+                                    signals['map_available'] = True
+                                    _absorb(raw.get('presence') if isinstance(raw.get('presence'), dict) else raw)
+                            elif raw:
+                                signals['map_available'] = True
+                        except Exception:
+                            pass
+                    else:
+                        signals['map_available'] = True
+        except Exception:
+            pass
+
+        return signals
+
     async def _mobile_build_presence(self, user_id: str) -> dict[str, Any]:
         now = time.time()
+        ext_signals = await self._presence_collect_external_signals(user_id, now)
+        return await asyncio.to_thread(self._presence_snapshot, user_id, now, ext_signals)
+
+    def _presence_snapshot(self, user_id: str, now: float, ext_signals: dict[str, Any]) -> dict[str, Any]:
         persona = self._mobile_persona_read(user_id)
         role_name = _clean_text(persona.get('bot_name'), 24) if isinstance(persona, dict) else ''
         mood = 'calm_warm'
@@ -1467,28 +1760,293 @@ class MobileGatewayAuthV2Mixin:
             'icon': 'unknown',
             'temperature_c': None,
             'is_night': False,
+            'weather_code': None,
+            'adverse_level': None,
         }
+        local_city = ''
+        room_name = ''
+        activity = ''
+        short_quote = ''
+        companion_coords: dict[str, float] | None = None
+        distance_km: float | None = None
+        map_available = False
+        world_mode = ''
+        world_name = ''
+        place_name = ''
+        cottage_theme = ''
+        active_cal: dict[str, Any] | None = None
+        today_cals: list[dict[str, Any]] = []
         source = 'defaults'
 
+        api = self.v2_host_api()
+        controller = getattr(self, 'controller', None)
+        if controller is None and api is not None:
+            controller = getattr(api, 'controller', None)
+        if controller is not None:
+            try:
+                from ...extension_access import read_cottage_ui_theme
+                cottage_theme = _clean_text(read_cottage_ui_theme(controller), 32).lower()
+            except Exception:
+                cottage_theme = ''
+
+        observed_at = datetime.fromtimestamp(now, tz=timezone.utc)
+        resolved = None
         try:
-            api = self.v2_host_api()
             resolved = (
                 api.mobile_target_context(user_id)
                 if api is not None and callable(getattr(api, 'mobile_target_context', None))
                 else None
             )
-            if isinstance(resolved, tuple) and len(resolved) == 3:
-                _sess, application, context = resolved
-                source = 'v2_state'
-                role_state = getattr(application, 'role_state', None)
-                if role_state is not None and callable(getattr(role_state, 'current_mood', None)):
+        except Exception:
+            resolved = None
+
+        if isinstance(resolved, tuple) and len(resolved) == 3:
+            _sess, application, context = resolved
+            source = 'v2_state'
+            runtime = getattr(application, 'runtime', None) or (
+                getattr(controller, 'runtime', None) if controller is not None else None
+            )
+            tasks_now = getattr(getattr(application, 'tasks', None), 'now', None)
+            if callable(tasks_now):
+                try:
+                    candidate_now = tasks_now()
+                    if isinstance(candidate_now, datetime):
+                        observed_at = (
+                            candidate_now.astimezone(timezone.utc)
+                            if candidate_now.tzinfo is not None
+                            else candidate_now.replace(tzinfo=timezone.utc)
+                        )
+                except Exception:
+                    pass
+
+            try:
+                from companion_v2.role_work.state.continuity import (
+                    continuity_snapshot,
+                    read_private_activity_label,
+                    read_recent_self_utterances,
+                )
+                from companion_v2.role_work.state.snapshot_projection import (
+                    read_body_clock_projection,
+                    read_local_weather_projection,
+                    read_role_state_projection,
+                    read_timezone_policy_projection,
+                    read_today_calendar_projection,
+                )
+            except Exception:
+                continuity_snapshot = None
+                read_private_activity_label = None
+                read_recent_self_utterances = None
+                read_body_clock_projection = None
+                read_local_weather_projection = None
+                read_role_state_projection = None
+                read_timezone_policy_projection = None
+                read_today_calendar_projection = None
+
+            # 1. Timezone policy
+            if callable(read_timezone_policy_projection):
+                try:
+                    tz_policy = read_timezone_policy_projection(application, runtime, context)
+                    if isinstance(tz_policy, dict):
+                        eff_tz = _clean_text(
+                            tz_policy.get('effective_role_timezone') or tz_policy.get('effective_timezone'),
+                            80,
+                        )
+                        if eff_tz:
+                            tz_name = eff_tz
+                except Exception:
+                    pass
+
+            # 2. Role state & mood projection
+            projected_state: dict[str, Any] | None = None
+            projected_mood: dict[str, Any] | None = None
+            if callable(read_role_state_projection):
+                try:
+                    projected_state, projected_mood = read_role_state_projection(
+                        application, runtime, context, now=observed_at,
+                    )
+                except Exception:
+                    projected_state, projected_mood = None, None
+
+            if isinstance(projected_mood, dict):
+                proj_mood_key = _clean_text(projected_mood.get('mood'), 32).lower()
+                proj_mood_label = _clean_text(projected_mood.get('mood_label'), 40)
+                if proj_mood_key:
+                    mood = proj_mood_key
+                    mood_emoji = self._PRESENCE_MOOD_EMOJI.get(mood, mood_emoji)
+                if proj_mood_label:
+                    mood_label = proj_mood_label
+                mood_summary = _clean_text(projected_mood.get('mood_summary'), 140)
+                if mood_summary and not short_quote:
+                    short_quote = mood_summary
+
+            role_state = getattr(application, 'role_state', None)
+            if role_state is not None and callable(getattr(role_state, 'current_mood', None)):
+                try:
                     mood_info = role_state.current_mood(context)
                     if isinstance(mood_info, dict):
                         mood = _clean_text(mood_info.get('mood') or mood, 32) or mood
                         mood_label = _clean_text(mood_info.get('label') or mood_label, 40) or mood_label
-                        mood_emoji = _clean_text(mood_info.get('emoji') or mood_emoji, 8) or mood_emoji
-        except Exception:
-            pass
+                        mood_emoji = _clean_text(
+                            mood_info.get('emoji') or self._PRESENCE_MOOD_EMOJI.get(mood, mood_emoji),
+                            8,
+                        ) or mood_emoji
+                except Exception:
+                    pass
+
+            if isinstance(projected_state, dict):
+                room_name = self._presence_room_label(
+                    projected_state.get('location'),
+                    projected_state.get('room_category'),
+                )
+                if not activity:
+                    activity = _clean_text(projected_state.get('busy'), 80)
+                if not short_quote:
+                    short_quote = _clean_text(projected_state.get('mood_summary'), 140)
+
+            # 3. Continuity (life_lease) & body clock
+            if runtime is not None and callable(continuity_snapshot):
+                try:
+                    cont = continuity_snapshot(runtime, context, now=observed_at)
+                    lease = cont.get('life_lease') if isinstance(cont, dict) else None
+                    if isinstance(lease, dict):
+                        lease_act = _clean_text(lease.get('activity'), 80)
+                        if not lease_act and callable(read_private_activity_label):
+                            lease_act = _clean_text(read_private_activity_label(runtime, context, lease), 80)
+                        if lease_act:
+                            activity = lease_act
+                except Exception:
+                    pass
+
+            if callable(read_body_clock_projection):
+                try:
+                    body_clock = read_body_clock_projection(application, runtime, context, now=observed_at)
+                    if isinstance(body_clock, dict) and body_clock.get('is_sleeping') is True:
+                        if not activity:
+                            activity = '正在休息'
+                        if mood == 'calm_warm':
+                            mood = 'sleepy'
+                            mood_label = '休息中'
+                            mood_emoji = '🌙'
+                except Exception:
+                    pass
+
+            # 4. Today's calendar / schedule
+            if callable(read_today_calendar_projection):
+                try:
+                    active_cal, today_cals = read_today_calendar_projection(
+                        application, runtime, context, now=observed_at,
+                    )
+                except Exception:
+                    active_cal, today_cals = None, []
+
+            if isinstance(active_cal, dict):
+                if not activity:
+                    activity = _clean_text(active_cal.get('title'), 80)
+                if not room_name:
+                    room_name = self._presence_room_label(
+                        active_cal.get('location'), active_cal.get('room_category'),
+                    )
+                if not short_quote:
+                    short_quote = _clean_text(active_cal.get('detail'), 140)
+
+            # 5. Active role activities & recent self-utterances fallback
+            if not activity and role_state is not None and callable(getattr(role_state, 'activity_context', None)):
+                try:
+                    act_ctx = role_state.activity_context(context)
+                    for item in (act_ctx.get('items') or ()) if isinstance(act_ctx, dict) else ():
+                        if isinstance(item, dict) and _clean_text(item.get('state'), 24).lower() == 'active':
+                            desc = _clean_text(item.get('description'), 80)
+                            if desc:
+                                activity = desc
+                                break
+                except Exception:
+                    pass
+
+            if not short_quote and runtime is not None and callable(read_recent_self_utterances):
+                try:
+                    utterances = read_recent_self_utterances(runtime, context, now=observed_at, limit=1)
+                    if utterances and isinstance(utterances[0], dict):
+                        short_quote = _clean_text(utterances[0].get('text'), 140)
+                except Exception:
+                    pass
+
+            # 6. Local weather & configured role city
+            if callable(read_local_weather_projection):
+                try:
+                    weather_proj = read_local_weather_projection(
+                        application, runtime, context, controller=controller, now=observed_at,
+                    )
+                    weather_city = self._presence_merge_weather(weather_out, weather_proj)
+                    if weather_city and not local_city:
+                        local_city = weather_city
+                except Exception:
+                    pass
+
+            if not local_city and role_state is not None and callable(getattr(role_state, 'settings', None)):
+                try:
+                    raw_settings = role_state.settings(context)
+                    settings_map = (
+                        raw_settings[0]
+                        if isinstance(raw_settings, tuple) and raw_settings and isinstance(raw_settings[0], dict)
+                        else (raw_settings if isinstance(raw_settings, dict) else None)
+                    )
+                    if isinstance(settings_map, dict):
+                        from companion_v2.agenda.planning_config import configured_weather_location
+                        cfg_loc = configured_weather_location(settings_map.get('planning_weather_location', ''))
+                        if cfg_loc is not None and getattr(cfg_loc, 'name', None):
+                            local_city = _clean_text(cfg_loc.name, 48)
+                except Exception:
+                    pass
+        elif api is not None and callable(getattr(api, 'get_companion_snapshot', None)):
+            try:
+                snap = api.get_companion_snapshot(user_id=user_id)
+                if isinstance(snap, dict) and snap.get('available'):
+                    source = 'v2_state'
+                    if not cottage_theme:
+                        cottage_theme = _clean_text(snap.get('ui_theme'), 32).lower()
+                    tz_policy = snap.get('timezone_policy')
+                    if isinstance(tz_policy, dict):
+                        eff_tz = _clean_text(
+                            tz_policy.get('effective_role_timezone') or tz_policy.get('effective_timezone'),
+                            80,
+                        )
+                        if eff_tz:
+                            tz_name = eff_tz
+                    rs = snap.get('role_state')
+                    if isinstance(rs, dict):
+                        room_name = self._presence_room_label(rs.get('location'), rs.get('room_category'))
+                        activity = _clean_text(rs.get('busy'), 80) or activity
+                        short_quote = _clean_text(rs.get('mood_summary'), 140) or short_quote
+                    active_cal = snap.get('active_calendar_item') if isinstance(snap.get('active_calendar_item'), dict) else None
+                    today_cals = snap.get('today_calendar_items') if isinstance(snap.get('today_calendar_items'), list) else []
+                    weather_city = self._presence_merge_weather(weather_out, snap.get('weather'))
+                    if weather_city and not local_city:
+                        local_city = weather_city
+            except Exception:
+                pass
+
+        # 7. Neutral external presence (e.g. registered map/world gateway extension)
+        if ext_signals.get('map_available'):
+            map_available = True
+        if not local_city and ext_signals.get('local_city'):
+            local_city = ext_signals['local_city']
+        if not room_name and ext_signals.get('room'):
+            room_name = ext_signals['room']
+        if not activity and ext_signals.get('activity'):
+            activity = ext_signals['activity']
+        if not short_quote and ext_signals.get('short_quote'):
+            short_quote = ext_signals['short_quote']
+        place_name = ext_signals.get('place_name', '')
+        world_mode = ext_signals.get('world_mode', '')
+        world_name = ext_signals.get('world_name', '')
+        if isinstance(ext_signals.get('companion_coords'), dict):
+            companion_coords = ext_signals['companion_coords']
+        if ext_signals.get('distance_km') is not None:
+            distance_km = ext_signals['distance_km']
+        if isinstance(ext_signals.get('weather'), dict):
+            ext_city = self._presence_merge_weather(weather_out, ext_signals['weather'])
+            if ext_city and not local_city:
+                local_city = ext_city
 
         try:
             tz = zoneinfo.ZoneInfo(tz_name)
@@ -1501,7 +2059,17 @@ class MobileGatewayAuthV2Mixin:
         local_dt = datetime.fromtimestamp(now, tz=tz)
         weather_out['is_night'] = local_dt.hour < 6 or local_dt.hour >= 19
 
+        (
+            current_schedule,
+            schedule_title,
+            schedule_time_range,
+            schedule_completed_count,
+            schedule_total_count,
+        ) = self._presence_build_schedule_fields(active_cal, today_cals, tz)
+
         user_city = ''
+        stay_mode = ''
+        user_home_city = ''
         with self._mobile_state_lock:
             stored_loc = self._mobile_locations.get(user_id)
             raw_loc = dict(stored_loc) if isinstance(stored_loc, dict) else None
@@ -1512,6 +2080,30 @@ class MobileGatewayAuthV2Mixin:
             if received_at and now - received_at <= grace_ttl:
                 amap = raw_loc.get('amap') if isinstance(raw_loc.get('amap'), dict) else {}
                 user_city = _clean_text(amap.get('city') or amap.get('province'), 40)
+                home_base = raw_loc.get('home_base') if isinstance(raw_loc.get('home_base'), dict) else {}
+                user_home_city = _clean_text(home_base.get('city') or home_base.get('home_city'), 40)
+                snap_fn = getattr(self, '_mobile_location_snapshot', None)
+                if callable(snap_fn):
+                    try:
+                        loc_snap = snap_fn(user_id)
+                        if isinstance(loc_snap, dict):
+                            stay_mode = _clean_text(loc_snap.get('stay_mode'), 24)
+                            if not user_home_city and isinstance(loc_snap.get('home_base'), dict):
+                                user_home_city = _clean_text(loc_snap['home_base'].get('city'), 40)
+                    except Exception:
+                        pass
+                if distance_km is None and companion_coords is not None:
+                    u_lat = self._presence_finite_float(raw_loc.get('latitude'))
+                    u_lon = self._presence_finite_float(raw_loc.get('longitude'))
+                    if u_lat is not None and u_lon is not None:
+                        try:
+                            from .mobile_gateway import _haversine_km
+                            distance_km = round(
+                                _haversine_km(u_lat, u_lon, companion_coords['latitude'], companion_coords['longitude']),
+                                1,
+                            )
+                        except Exception:
+                            pass
 
         together_ext = self.native_extension('together') if callable(getattr(self, 'native_extension', None)) else None
         avatar_url = '/avatar' if together_ext is not None else ''
@@ -1522,22 +2114,30 @@ class MobileGatewayAuthV2Mixin:
             'mood': mood,
             'mood_label': mood_label,
             'mood_emoji': mood_emoji,
-            'local_city': '',
+            'local_city': local_city,
             'timezone': tz_name,
             'local_time_iso': local_dt.isoformat(),
             'local_time_display': local_dt.strftime('%H:%M'),
             'weather': weather_out,
-            'room': None,
-            'activity': '',
-            'short_quote': '',
-            'companion_coords': None,
+            'room': room_name or None,
+            'activity': activity,
+            'short_quote': short_quote,
+            'companion_coords': companion_coords,
             'user_city': user_city,
-            'distance_km': None,
-            'map_available': False,
-            'world_mode': '',
-            'world_name': '',
-            'place_name': '',
+            'distance_km': distance_km,
+            'map_available': map_available,
+            'world_mode': world_mode,
+            'world_name': world_name,
+            'place_name': place_name,
             'room_available': together_ext is not None,
+            'stay_mode': stay_mode,
+            'user_home_city': user_home_city,
+            'current_schedule': current_schedule,
+            'schedule_title': schedule_title,
+            'schedule_time_range': schedule_time_range,
+            'schedule_completed_count': schedule_completed_count,
+            'schedule_total_count': schedule_total_count,
+            'cottage_theme': cottage_theme,
             'updated_at': now,
             'source': source,
         }

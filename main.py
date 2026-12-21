@@ -4704,6 +4704,124 @@ class PrivateCompanionV2StagingPlugin(Star):
                                                      application, context, settings,
                                                      question=question, fetch_errors=fetch_errors)
 
+    @staticmethod
+    def _extract_core_reply_event_videos(event, *, include_quoted: bool = True):
+        """当核心未产出文本视频占位符时，直接从事件消息段及引用链回退提取视频来源。"""
+        from pathlib import Path
+        from urllib.parse import urlparse
+        from urllib.request import url2pathname
+        from .astrbot_host.core_reply_video_sources import _EXCLUDED_VIDEO_FILE_SUFFIXES, file_is_video
+        root_parts = getattr(getattr(event, "message_obj", None), "message", None)
+        if not isinstance(root_parts, (list, tuple)) or not root_parts:
+            return ()
+
+        def _normalize_local_path(raw):
+            if not isinstance(raw, str):
+                return ""
+            text = raw.strip()
+            if not text or text.startswith(("http://", "https://", "base64://", "data:")):
+                return ""
+            if text.startswith("file://"):
+                parsed = urlparse(text)
+                if parsed.netloc not in ("", "localhost"):
+                    return ""
+                text = url2pathname(parsed.path)
+            if "://" in text or text.replace("\\", "/").startswith("//"):
+                return ""
+            return text
+
+        def _looks_like_filesystem_path(raw):
+            if not isinstance(raw, str):
+                return False
+            text = raw.strip()
+            if not text:
+                return False
+            return (
+                text.startswith("file://")
+                or "/" in text
+                or "\\" in text
+                or (len(text) >= 2 and text[1] == ":" and text[0].isalpha())
+            )
+
+        def _suffix_of(candidate):
+            if not isinstance(candidate, str) or not candidate.strip() or candidate.startswith(("base64://", "data:")):
+                return ""
+            parsed = urlparse(candidate.strip()).path if "://" in candidate else candidate.strip()
+            return Path(parsed).suffix.lower()
+
+        found = []
+        seen_ids = set()
+        seen_sources = set()
+
+        def visit(items, depth=0):
+            if depth > 4 or not isinstance(items, (list, tuple)):
+                return
+            for part in items:
+                part_id = id(part)
+                if part_id in seen_ids:
+                    continue
+                seen_ids.add(part_id)
+                kind = getattr(getattr(part, "type", None), "value", getattr(part, "type", None))
+                if include_quoted and kind == "Reply":
+                    visit(getattr(part, "chain", None), depth + 1)
+                    continue
+                is_video = (kind == "Video")
+                is_video_file = (kind == "File" and file_is_video(part))
+                if not (is_video or is_video_file):
+                    continue
+                raw_file = (
+                    getattr(part, "file_", None)
+                    if (is_video_file and hasattr(part, "file_"))
+                    else getattr(part, "file", None)
+                )
+                raw_path = getattr(part, "path", None)
+                raw_url = getattr(part, "url", None)
+                raw_name = getattr(part, "name", None)
+                if any(_suffix_of(cand) in _EXCLUDED_VIDEO_FILE_SUFFIXES for cand in (raw_name, raw_path, raw_file, raw_url)):
+                    continue
+
+                remote_url = ""
+                for cand in (raw_url, raw_file, raw_path):
+                    if isinstance(cand, str) and cand.strip().startswith(("http://", "https://")):
+                        remote_url = cand.strip()
+                        break
+
+                location = ""
+                value = ""
+                fallback_ref = ""
+                if isinstance(raw_file, str) and raw_file.strip().startswith("base64://"):
+                    location = "base64"
+                    value = raw_file.strip()
+                else:
+                    local_path = _normalize_local_path(raw_path)
+                    local_file = _normalize_local_path(raw_file)
+                    if local_path:
+                        location = "path"
+                        value = local_path
+                        fallback_ref = remote_url
+                    elif local_file and (not remote_url or _looks_like_filesystem_path(raw_file)):
+                        location = "path"
+                        value = local_file
+                        fallback_ref = remote_url
+                    elif remote_url:
+                        location = "ref"
+                        value = remote_url
+                if not value:
+                    continue
+                dedup_key = ("ref", fallback_ref) if fallback_ref else (location, value)
+                if dedup_key in seen_sources:
+                    continue
+                seen_sources.add(dedup_key)
+                name = ""
+                for cand in (raw_name, raw_path, raw_file, raw_url):
+                    if isinstance(cand, str) and cand.strip() and not cand.strip().startswith(("base64://", "data:")):
+                        name = cand.strip()
+                        break
+                found.append((location, value, fallback_ref, name))
+
+        visit(root_parts)
+        return tuple(found)
+
     async def _attach_core_reply_current_videos(self, event, request):
         """Supply current or quoted host-resolved / remote ref videos to the core chat request."""
         state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
@@ -4728,43 +4846,90 @@ class PrivateCompanionV2StagingPlugin(Star):
             return
         include_quoted = bool(settings.get("video_understanding_quoted_enabled", True))
         placeholders = video_placeholders(request, include_quoted=include_quoted)
-        if not placeholders:
+        fallback_items = () if placeholders else self._extract_core_reply_event_videos(
+            event, include_quoted=include_quoted,
+        )
+        if not placeholders and not fallback_items:
             return
         from pathlib import Path
         from urllib.parse import urlparse
+        from companion_v2.adapters.astrbot.native import NativeVideoLocator
         from companion_v2.conversation.media.video.models import MAX_VIDEOS
         from .astrbot_host.video.fusion import MAX_CORE_VIDEO_DOWNLOAD_BYTES
         from .astrbot_host.video.loader import (
-            fetch_placeholder_ref_video_bytes, read_host_resolved_video_bytes)
+            fetch_native_video_bytes, fetch_placeholder_ref_video_bytes,
+            read_host_resolved_video_bytes)
         from .astrbot_host.video.openai_compat_video import sanitize_video_error
 
         originals = []
         fetch_errors = []
-        for position, item in enumerate(placeholders[:MAX_VIDEOS]):
-            parsed_name = item.name or (urlparse(item.value).path if "://" in item.value else item.value)
-            suffix = (Path(parsed_name).suffix or ".mp4").lower()
-            try:
-                if item.location == "path":
-                    raw = await self._call_video_loader_with_budget(
-                        read_host_resolved_video_bytes,
-                        item.value,
-                        maximum_bytes=MAX_CORE_VIDEO_DOWNLOAD_BYTES,
-                    )
-                else:
-                    raw = await fetch_placeholder_ref_video_bytes(
-                        item.value, maximum_bytes=MAX_CORE_VIDEO_DOWNLOAD_BYTES)
-                originals.append((position, raw, suffix, item))
-            except Exception as error:
-                logger.warning("[CompanionV2] 当前视频读取失败 event_ref=%s position=%s code=%s",
-                               prepared.get("event_ref"), position,
-                               getattr(error, "code", type(error).__name__))
-                fetch_errors.append((position + 1, item, sanitize_video_error(error)))
-        for index, placeholder_obj in enumerate(placeholders[MAX_VIDEOS:], MAX_VIDEOS + 1):
-            label = placeholder_obj.name or f"视频{index}"
-            neutralize_video_placeholder(
-                placeholder_obj.part,
-                f"[视频 {label} 超出单轮理解数量上限（最多 {MAX_VIDEOS} 个），已跳过读取，请勿自行抓取外部链接。]",
-            )
+        if placeholders:
+            for position, item in enumerate(placeholders[:MAX_VIDEOS]):
+                parsed_name = item.name or (urlparse(item.value).path if "://" in item.value else item.value)
+                suffix = (Path(parsed_name).suffix or ".mp4").lower()
+                try:
+                    if item.location == "path":
+                        raw = await self._call_video_loader_with_budget(
+                            read_host_resolved_video_bytes,
+                            item.value,
+                            maximum_bytes=MAX_CORE_VIDEO_DOWNLOAD_BYTES,
+                        )
+                    else:
+                        raw = await self._call_video_loader_with_budget(
+                            fetch_placeholder_ref_video_bytes, item.value,
+                            maximum_bytes=MAX_CORE_VIDEO_DOWNLOAD_BYTES,
+                        )
+                    originals.append((position, raw, suffix, item))
+                except Exception as error:
+                    logger.warning("[CompanionV2] 当前视频读取失败 event_ref=%s position=%s code=%s",
+                                   prepared.get("event_ref"), position,
+                                   getattr(error, "code", type(error).__name__))
+                    fetch_errors.append((position + 1, item, sanitize_video_error(error)))
+            for index, placeholder_obj in enumerate(placeholders[MAX_VIDEOS:], MAX_VIDEOS + 1):
+                label = placeholder_obj.name or f"视频{index}"
+                neutralize_video_placeholder(
+                    placeholder_obj.part,
+                    f"[视频 {label} 超出单轮理解数量上限（最多 {MAX_VIDEOS} 个），已跳过读取，请勿自行抓取外部链接。]",
+                )
+        else:
+            for position, (location, value, fallback_ref, name) in enumerate(fallback_items[:MAX_VIDEOS]):
+                parsed_name = name or (urlparse(value).path if "://" in value else value)
+                suffix = (Path(parsed_name).suffix or ".mp4").lower()
+                try:
+                    if location == "base64":
+                        raw = await self._call_video_loader_with_budget(
+                            fetch_native_video_bytes,
+                            NativeVideoLocator(position, value),
+                            maximum_bytes=MAX_CORE_VIDEO_DOWNLOAD_BYTES,
+                        )
+                    elif location == "path":
+                        try:
+                            raw = await self._call_video_loader_with_budget(
+                                read_host_resolved_video_bytes,
+                                value,
+                                maximum_bytes=MAX_CORE_VIDEO_DOWNLOAD_BYTES,
+                            )
+                        except Exception as path_error:
+                            if fallback_ref and getattr(path_error, "code", None) == "host_video_location_invalid":
+                                raw = await self._call_video_loader_with_budget(
+                                    fetch_placeholder_ref_video_bytes,
+                                    fallback_ref,
+                                    maximum_bytes=MAX_CORE_VIDEO_DOWNLOAD_BYTES,
+                                )
+                            else:
+                                raise
+                    else:
+                        raw = await self._call_video_loader_with_budget(
+                            fetch_placeholder_ref_video_bytes,
+                            value,
+                            maximum_bytes=MAX_CORE_VIDEO_DOWNLOAD_BYTES,
+                        )
+                    originals.append((position, raw, suffix, None))
+                except Exception as error:
+                    logger.warning("[CompanionV2] 事件视频回退读取失败 event_ref=%s position=%s code=%s",
+                                   prepared.get("event_ref"), position,
+                                   getattr(error, "code", type(error).__name__))
+                    fetch_errors.append((position + 1, None, sanitize_video_error(error)))
         question = extract_video_question(event, request, prepared)
         await self._attach_core_reply_video_material(event, prepared, request, originals,
                                                      application, context, settings,

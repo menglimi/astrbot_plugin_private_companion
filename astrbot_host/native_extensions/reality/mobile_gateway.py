@@ -41,6 +41,7 @@ from .mobile_gateway_auth_v2 import (
     MOBILE_MIN_SUPPORTED_API_VERSION,
     MOBILE_STATE_SCHEMA_VERSION_V2,
     MobileGatewayAuthV2Mixin,
+    _call_extension_status,
     _clean_device_id,
 )
 from .travel_fusion import TravelFusionEngine
@@ -584,21 +585,7 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             if not callable(entry.status_fn):
                 return entry, {'available': True}
             try:
-                sig = inspect.signature(entry.status_fn)
-                takes_arg = any(
-                    p.kind in (
-                        inspect.Parameter.POSITIONAL_ONLY,
-                        inspect.Parameter.POSITIONAL_OR_KEYWORD,
-                        inspect.Parameter.VAR_POSITIONAL,
-                    )
-                    for p in sig.parameters.values()
-                )
-            except (TypeError, ValueError):
-                takes_arg = True
-            try:
-                raw = entry.status_fn(auth_ctx) if takes_arg else entry.status_fn()
-                if inspect.isawaitable(raw):
-                    raw = await asyncio.wait_for(raw, timeout=MOBILE_STATUS_DISCOVERY_TIMEOUT_SECONDS)
+                raw = await _call_extension_status(entry.status_fn, auth_ctx, timeout=MOBILE_STATUS_DISCOVERY_TIMEOUT_SECONDS)
                 status = dict(raw) if isinstance(raw, dict) else {'available': bool(raw)}
             except Exception as exc:
                 logger.debug('[RealityCompanion] 网关扩展状态探测失败 ns=%s error=%s', entry.namespace, type(exc).__name__)
