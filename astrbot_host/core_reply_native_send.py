@@ -24,6 +24,8 @@ from companion_v2.execution.models import SideEffect, TaskError, digest
 from .core_reply import (
     CORE_REPLY_CONTEXT_EXTRA,
     assert_core_reply_connection,
+    extract_ambiguous_onebot_send_code,
+    is_ambiguous_onebot_send_error,
     is_definite_platform_rejection,
     sent_core_text,
 )
@@ -32,11 +34,30 @@ from .core_reply_steering import (
     mark_steering_side_effect_executed,
 )
 
-_is_definite_platform_rejection = is_definite_platform_rejection
 from .core_reply_image_delivery import observe_generated_image_send
 from .core_reply_presentation import present_core_reply_message
 from .core_reply_media_delivery import native_reply_messages, native_wire_message, send_discord_core_reply
 from .fast_toolset import build_fast_toolset as _build_fast_toolset, clone_json_value as _clone_json_value
+
+_is_definite_platform_rejection = is_definite_platform_rejection
+
+
+def _format_ambiguous_delivery_receipt(error: BaseException) -> str:
+    """Build a structured neutral tool receipt for ambiguous OneBot/NTQQ send acks."""
+    code = extract_ambiguous_onebot_send_code(error) or "ambiguous_ack"
+    return json.dumps(
+        {
+            "delivery_status": "unknown",
+            "platform_code": code,
+            "retry_allowed": False,
+            "instruction": (
+                "平台返回了不确定的发送回执（消息可能已发出，但未拿到最终确认）。"
+                "请勿声称发送失败、被拦截或未发出，也不要再次调用 send_message_to_user 重试发送；"
+                "如无必须补充的内容，请仅输出 <pc_turn_done/> 静默结束本轮。"
+            ),
+        },
+        ensure_ascii=False,
+    )
 
 
 class _CurrentReplyContext:
@@ -124,6 +145,14 @@ class _CurrentReplyContext:
             message_chain = callback(state["prepared"], message_chain, state["_authorize_delivery"], 0, 1)
             if isawaitable(message_chain):
                 message_chain = await message_chain
+        elif image_only and (state.get("prepared") or {}).get("channel") == "group":
+            from .core_reply_outbound import prepare_core_reply_outbound_message
+            message_chain = prepare_core_reply_outbound_message(
+                tool._event,
+                state["prepared"],
+                message_chain,
+                force_group_quote_for_media=True,
+            )
         from .core_reply_voice import commit_pending_voice_claim, release_pending_voice_claim
         image_delivery = state.get("_generated_image_delivery")
         returned = 0
@@ -416,10 +445,20 @@ class CurrentReplySendTool(SendMessageToUserTool):
             finish_turn=effective_finish_turn,
         )
         local.context.context = sender
-        result = await self._original.call(local, **kwargs)
+        try:
+            result = await self._original.call(local, **kwargs)
+        except BaseException:
+            if sender.error is not None and is_ambiguous_onebot_send_error(sender.error):
+                return _format_ambiguous_delivery_receipt(sender.error)
+            raise
         # Newer SDK tools turn send exceptions into strings. Keep the original
-        # authority/unknown-outcome error authoritative across SDK versions.
+        # authority/unknown-outcome error authoritative across SDK versions,
+        # except for ambiguous OneBot/NTQQ soft-ack errors (such as result=241)
+        # where returning a neutral structured receipt avoids false failure claims
+        # and duplicate retries.
         if sender.error is not None:
+            if is_ambiguous_onebot_send_error(sender.error):
+                return _format_ambiguous_delivery_receipt(sender.error)
             raise sender.error
         summary = sender.delivery_summary
         if isinstance(summary, dict) and isinstance(result, str) and not result.lower().startswith("error:"):
