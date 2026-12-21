@@ -160,7 +160,9 @@ class NativeContextResetTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
         app = await self.start_host()
         context, batch = await self.accepted()
         self.native.get_using_provider = lambda _umo: self.native.provider
+        self.native.get_locale = AsyncMock(return_value="zh-CN")
         self.native.get_config = lambda **_: {"platform_settings": {"unique_session": False},
+                                             "agent": {"runtime": "local"},
                                              "provider_settings": {"agent_runner_type": "local"},
                                              "agent_runner": {"runner_type": "local"}}
         self.native.conversation_manager.get_conversation = AsyncMock(
@@ -206,9 +208,17 @@ class NativeContextResetTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
             from astrbot.builtin_stars.builtin_commands.main import Main
 
             reset_owner = Main
-        native_context = NS()
+        native_context = NS(
+            get_locale=AsyncMock(return_value="zh-CN"),
+            conversation_manager=NS(
+                get_curr_conversation_id=AsyncMock(return_value="old-id"),
+                get_conversation=AsyncMock(return_value=NS(persona_id="original")),
+                new_conversation=AsyncMock(return_value="new-id"),
+            ),
+        )
         native_context.get_config = lambda **_: {
             "platform_settings": {"unique_session": False},
+            "agent": {"runtime": "dify"},
             "provider_settings": {"agent_runner_type": "dify"},
             "agent_runner": {"runner_type": "dify"},
         }
@@ -268,6 +278,7 @@ class NativeContextResetTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
                                            forward_threshold=100000)
         config["platform_settings"]["segmented_reply"]["enable"] = False
         tts_context = NS(
+            get_config=lambda **_: config,
             get_using_tts_provider=lambda _: None,
             get_using_tts_provider_async=AsyncMock(return_value=None),
         )
@@ -282,7 +293,7 @@ class NativeContextResetTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
         event.get_platform_name = lambda: "aiocqhttp"
         event.plugins_name = None
         with patch.object(native_stage, "star_handlers_registry", registry), patch.dict(star_map, {
-            ENTRY.__name__: NS(name=ENTRY.PLUGIN_NAME, activated=True, reserved=False)
+            ENTRY.__name__: NS(name=ENTRY.PLUGIN_NAME, plugin_id=ENTRY.PLUGIN_NAME, activated=True, reserved=False)
         }):
             async for _ in stage.process(event):
                 pass
