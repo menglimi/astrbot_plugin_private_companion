@@ -694,6 +694,7 @@ class GroupMultiTargetReplyIsolationTests(unittest.IsolatedAsyncioTestCase):
 
         # Case 2: Multi-target group deferred whole-reply TTS splits per slot with per-slot Reply(id).
         ev_multi = _make_group_event(sender_id="50002", message_id="96002", text="你好")
+        ev_multi.supports_voice_quote = True
         prepared_multi = _make_prepared(
             event_id="96002", sender_id="50002", reply_quote_enabled=True, voice_policy=voice_policy,
         )
@@ -1205,10 +1206,10 @@ class GroupMultiTargetReplyIsolationTests(unittest.IsolatedAsyncioTestCase):
         from astrbot_host.core_reply_voice import prepare_core_reply_voice, voice_turn_note
         from companion_v2.decision.turn_intent_bundle import TurnIntentBundle
 
-        distressed_bundle = TurnIntentBundle(
+        hostile_bundle = TurnIntentBundle(
             source="laya_bundle",
             scope_kind="group",
-            turn_posture="distressed",
+            turn_posture="hostile",
             media_request="none",
             evaluated_heads=("turn_posture", "media_request"),
         )
@@ -1241,10 +1242,11 @@ class GroupMultiTargetReplyIsolationTests(unittest.IsolatedAsyncioTestCase):
             reply_quote_enabled=True,
             voice_policy=None,
         )
-        # Slot 1 was suppressed by its own distressed posture, leaving configured policy intact.
+        ev.supports_voice_quote = True
+        # Hostility suppresses this slot. Comforting a distressed speaker can use voice.
         prepared["configured_voice_reply_policy"] = configured_voice
         prepared["voice_reply_policy"] = None
-        prepared["laya_turn_bundle"] = distressed_bundle
+        prepared["laya_turn_bundle"] = hostile_bundle
 
         slots = (
             {
@@ -1254,7 +1256,7 @@ class GroupMultiTargetReplyIsolationTests(unittest.IsolatedAsyncioTestCase):
                 "quote_msg_id": "99701",
                 "message_ids": ("99701",),
                 "text": "有点失望",
-                "laya_turn_bundle": distressed_bundle,
+                "laya_turn_bundle": hostile_bundle,
                 "reaction_reply_enabled": False,
                 "recalled": False,
             },
@@ -1308,7 +1310,7 @@ class GroupMultiTargetReplyIsolationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("slot2", v_note)
         self.assertIn("slot3", v_note)
 
-        # 2. Sticker gate isolation: Slot 1 distressed does NOT disable Slot 2/3 reaction stickers.
+        # 2. Sticker gate isolation: Slot 1 hostile does NOT disable Slot 2/3 reaction stickers.
         fake_img_bytes = b"\x89PNG\r\n\x1a\nfake-sticker"
         search_calls: list[str] = []
 

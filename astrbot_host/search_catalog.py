@@ -280,6 +280,14 @@ PLUGIN_CONFIG_ALIASES: dict[str, tuple[str, ...]] = {
         "顺手偷图", "表情包上下文借用", "借用群聊表情包", "偷图",
         "post_reply_sticker_context_borrow_enabled",
     ),
+    "runtime.post_reply_sticker_aesthetic_gate_enabled": (
+        "借用画风把关", "表情美学门禁", "偷图美学门禁", "画风美学门禁", "借用表情过滤", "防违和梗图",
+        "post_reply_sticker_aesthetic_gate_enabled",
+    ),
+    "runtime.post_reply_sticker_aesthetic_min_alignment": (
+        "美学契合下限", "借用表情画风契合度", "画风契合下限", "借用表情契合阈值",
+        "post_reply_sticker_aesthetic_min_alignment",
+    ),
     "trim_historical_reasoning": (
         "思考裁剪", "裁剪历史思考", "历史未签名思考裁剪", "省Token思考裁剪", "trim_historical_reasoning",
     ),
@@ -438,12 +446,12 @@ PLUGIN_CONFIG_META: dict[str, ConfigSearchMeta] = {
     ),
     "runtime.post_reply_sticker_enabled": ConfigSearchMeta(
         canonical_key="runtime.post_reply_sticker_enabled",
-        ui_surface="host_config_only",
+        ui_surface="cottage_control",
         route=RouteSpec(
-            tab="expression", expression_module="expression-reaction", root="#reactionConfigWorkspace",
-            selector="#reactionConfigWorkspace",
+            tab="decision", subtab="laya", decision_view="laya", root="#layaControlCenter",
+            target_field="runtime.post_reply_sticker_enabled",
+            selector='[data-search-key="runtime.post_reply_sticker_enabled"], [data-laya-hub-row="runtime.post_reply_sticker_enabled"], #layaControlCenter',
         ),
-        host_hint_override="「群聊回复后零额外轮次表情补片」可在 AstrBot 后台「插件配置 → 运行」中开启；下方可配置表情包向量与触发参数。",
     ),
     "runtime.group_tool_discovery_enabled": ConfigSearchMeta(
         canonical_key="runtime.group_tool_discovery_enabled",
@@ -482,14 +490,26 @@ def resolve_plugin_config_meta(path: str) -> ConfigSearchMeta | None:
             host_hint_override="重检索异步后台协查为插件全局运行期并发设置，请在 AstrBot 后台「插件配置 → 运行」中修改。",
         )
     if path.startswith("runtime.post_reply_sticker_"):
+        field = path.split(".", 1)[1]
+        is_adv = field in {
+            "post_reply_sticker_min_score",
+            "post_reply_sticker_probability",
+            "post_reply_sticker_aesthetic_min_alignment",
+        }
+        selector = (
+            f'[data-search-key="runtime.{field}"], [data-laya-adv-field="runtime.{field}"], '
+            f'[data-laya-collapsible="advanced_thresholds"], #layaControlCenter'
+            if is_adv
+            else f'[data-search-key="runtime.{field}"], [data-laya-hub-row="runtime.{field}"], #layaControlCenter'
+        )
         return ConfigSearchMeta(
             canonical_key=path,
-            ui_surface="host_config_only",
+            ui_surface="cottage_control",
             route=RouteSpec(
-                tab="expression", expression_module="expression-reaction", root="#reactionConfigWorkspace",
-                selector="#reactionConfigWorkspace",
+                tab="decision", subtab="laya", decision_view="laya", root="#layaControlCenter",
+                target_field=path,
+                selector=selector,
             ),
-            host_hint_override="「群聊回复后表情补片」相关参数请在 AstrBot 后台「插件配置 → 运行」中修改；下方可调整表情包向量匹配参数。",
         )
     if path.startswith("media.layered_image_"):
         return ConfigSearchMeta(

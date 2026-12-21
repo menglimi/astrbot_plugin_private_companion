@@ -3783,6 +3783,8 @@ class PrivateCompanionV2StagingPlugin(Star):
                             "post_reply_sticker_probability",
                             "post_reply_sticker_placement_mode",
                             "post_reply_sticker_context_borrow_enabled",
+                            "post_reply_sticker_aesthetic_gate_enabled",
+                            "post_reply_sticker_aesthetic_min_alignment",
                         ):
                             if key in runtime_cfg:
                                 sticker_cfg[key] = runtime_cfg[key]

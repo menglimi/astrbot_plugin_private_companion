@@ -2253,7 +2253,9 @@ def prepare_core_reply_event(
                         sent_ok = await _send_deferred_media_chain(
                             chunk_chain,
                             is_voice=True,
-                            quote_msg_id="" if bridge_sent else unit_quote_id,
+                            # An empty anchor falls back to the initiating member.
+                            # Keep an explicit slot target even after a text bridge.
+                            quote_msg_id=unit_quote_id,
                         )
                         if sent_ok:
                             delivered_clips += 1
@@ -2415,7 +2417,7 @@ def prepare_core_reply_event(
                                                 unit_quote_id=str(slot_item.get("quote_msg_id") or ""),
                                                 unit_slot_context=slot_item,
                                                 skip_cooldown_claim=claimed_any_slot_voice,
-                                                force_multitarget_bridge=True,
+                                                force_multitarget_bridge=not getattr(event, "supports_voice_quote", False),
                                                 spec_for_drift=voice_spec,
                                             )
                                             if delivered_slot:
@@ -2820,9 +2822,11 @@ def prepare_core_reply_event(
                 notify_delivery("returned")
                 observe_core_behavior_delivery(event, part, "returned")
                 observe_generated_image_send(image_delivery, part, "returned")
-                notify_sent(sent_core_text(part))
+                from .core_reply_outbound import format_sent_text_with_sticker_marker
+                sent_with_sticker = format_sent_text_with_sticker_marker(sent_core_text(part), part)
+                notify_sent(sent_with_sticker)
                 if not state.get("_memory_segment_handled_by_seg"):
-                    part_text = sent_core_text(part).strip()
+                    part_text = sent_with_sticker.strip()
                     if part_text:
                         from .core_reply_followup_guard import _event_display_name, event_sender_id
                         from .core_reply_outbound import record_memory_outgoing_segment
