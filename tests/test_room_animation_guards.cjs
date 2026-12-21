@@ -86,6 +86,14 @@ class FakeElement {
   }
   focus() {}
   scrollIntoView() {}
+  buttonByLabel(label) {
+    if (this.tagName === "BUTTON" && this.textContent === label) return this;
+    for (const child of this.children) {
+      const match = child.buttonByLabel(label);
+      if (match) return match;
+    }
+    return null;
+  }
   querySelector(selector) {
     const attrMatch = /^\[data-([a-z0-9-]+)(?:="([^"]+)")?\]$/i.exec(selector);
     const camel = attrMatch ? attrMatch[1].replace(/-([a-z])/g, (_, ch) => ch.toUpperCase()) : "";
@@ -176,7 +184,8 @@ test("room-animation references handler guards missing, null, or non-array inven
 
   await harness.window.CompanionRoomAnimation.open();
   const dialog = harness.document.body.children[0];
-  const openBtn = dialog.children[0].children[0].children[3].children[0].querySelector("button");
+  const openBtn = dialog.buttonByLabel("打开模板库");
+  assert.ok(openBtn);
   await openBtn.click();
   await new Promise(resolve => setTimeout(resolve, 10));
 
@@ -220,7 +229,8 @@ test("room-animation references handler safely skips null entries and keeps only
 
   await harness.window.CompanionRoomAnimation.open();
   const dialog = harness.document.body.children[0];
-  const openBtn = dialog.children[0].children[0].children[3].children[0].querySelector("button");
+  const openBtn = dialog.buttonByLabel("打开模板库");
+  assert.ok(openBtn);
   await openBtn.click();
   await new Promise(resolve => setTimeout(resolve, 10));
 
