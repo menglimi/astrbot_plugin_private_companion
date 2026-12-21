@@ -34643,21 +34643,19 @@ body:not(.room-editing) #homeShell[data-away="true"] .stage-region[data-role-car
   #homeShell .rail-foot { flex: none; }
 }
 
-#homeShell .help-entry {
-  justify-content: center;
-  min-height: 42px;
-}
-#homeShell .help-entry :is(i, svg) { width: 18px; height: 18px; }
 #homeShell .help-entry strong { white-space: nowrap; font-weight: inherit; }
 
 @media (max-width: 1120px) {
   #homeShell:not([data-rail="expanded"]) .help-entry {
+    justify-content: center;
     flex-direction: column;
     gap: 2px;
+    min-height: 42px;
     padding: 4px 0;
     font-size: 11px;
     line-height: 1.15;
   }
+  #homeShell:not([data-rail="expanded"]) .help-entry :is(i, svg) { width: 18px; height: 18px; }
   #homeShell:not([data-rail="expanded"]) .help-entry[aria-current="page"]::before {
     inset: auto 10px 1px;
     width: auto;
@@ -34665,7 +34663,7 @@ body:not(.room-editing) #homeShell[data-away="true"] .stage-region[data-role-car
   }
 }
 @media (max-width: 760px) {
-  #homeShell .rail-foot .help-entry { width: 56px; }
+  #homeShell .rail-foot .help-entry { width: 56px; justify-content: center; }
   #homeShell[data-section="help"] .shell-panel-head { align-items: center; }
   #homeShell[data-section="help"] .shell-panel-head > svg { margin: 0; }
   #homeShell[data-section="help"] .shell-panel-copy { flex: 1 1 auto; }
