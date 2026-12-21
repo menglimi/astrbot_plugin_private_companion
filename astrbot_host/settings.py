@@ -14,7 +14,13 @@ from companion_v2.adapters.astrbot.provider_catalog import TextProviderSettings
 from companion_v2.conversation.flow import ConversationPolicy
 from companion_v2.conversation.forwards.models import (DEFAULT_MAX_NODES, MAX_DEPTH, MAX_FORWARDS, MAX_NODES,
                                                         ForwardIntakePolicy)
-from companion_v2.conversation.history_compaction import CompactionConfig
+from companion_v2.conversation.history_compaction import (
+    CompactionConfig,
+    DEFAULT_COMPACTION_MODE,
+    DEFAULT_COMPACTION_TIMEOUT_SECONDS,
+    DEFAULT_TRIGGER_RATIO,
+    VALID_COMPACTION_MODES,
+)
 from companion_v2.conversation.pokes import PokePolicy
 from companion_v2.conversation.segmentation import SegmentationPolicy
 from companion_v2.conversation.tool_result_condenser import (
@@ -98,7 +104,7 @@ class RuntimeCompactionSettings:
 
     @property
     def any_enabled(self) -> bool:
-        return bool(self.history.enabled or self.tool_result.enabled)
+        return bool(self.history.is_any_scope_enabled() or self.tool_result.enabled)
 
 
 def parse_runtime_compaction_settings(
@@ -135,6 +141,20 @@ def parse_runtime_compaction_settings(
     )
 
     if strict:
+        raw_mode = raw_runtime.get("kv_history_compaction_mode", DEFAULT_COMPACTION_MODE)
+        if not isinstance(raw_mode, str) or raw_mode.strip().lower() not in VALID_COMPACTION_MODES:
+            raise HostControlError(
+                "staging_settings_invalid",
+                "staging settings contain an invalid compaction mode",
+            )
+        raw_provider = raw_runtime.get("kv_history_compaction_provider_id", "")
+        if raw_provider is None:
+            raw_provider = ""
+        if not isinstance(raw_provider, str) or len(raw_provider.strip()) > 256:
+            raise HostControlError(
+                "staging_settings_invalid",
+                "staging settings contain an invalid compaction provider_id",
+            )
         history_cfg = CompactionConfig(
             enabled=_boolean(raw_runtime.get("kv_history_compaction_enabled", False)),
             max_messages=_integer(
@@ -151,6 +171,40 @@ def parse_runtime_compaction_settings(
                 raw_runtime.get("kv_history_compaction_step_ratio", 0.20),
                 minimum=0.05,
                 maximum=0.80,
+            ),
+            private_enabled=_boolean(raw_runtime.get("kv_history_compaction_private_enabled", False)),
+            group_enabled=_boolean(raw_runtime.get("kv_history_compaction_group_enabled", False)),
+            mode=raw_mode.strip().lower(),
+            trigger_ratio=_float_in_range(
+                raw_runtime.get("kv_history_compaction_trigger_ratio", DEFAULT_TRIGGER_RATIO),
+                minimum=0.30,
+                maximum=0.95,
+            ),
+            private_max_messages=_integer(
+                raw_runtime.get("kv_history_compaction_private_max_messages", 0),
+                minimum=0,
+                maximum=2000,
+            ),
+            private_max_chars=_integer(
+                raw_runtime.get("kv_history_compaction_private_max_chars", 0),
+                minimum=0,
+                maximum=4_000_000,
+            ),
+            group_max_messages=_integer(
+                raw_runtime.get("kv_history_compaction_group_max_messages", 0),
+                minimum=0,
+                maximum=2000,
+            ),
+            group_max_chars=_integer(
+                raw_runtime.get("kv_history_compaction_group_max_chars", 0),
+                minimum=0,
+                maximum=4_000_000,
+            ),
+            provider_id=raw_provider.strip(),
+            timeout_seconds=_float_in_range(
+                raw_runtime.get("kv_history_compaction_timeout_seconds", DEFAULT_COMPACTION_TIMEOUT_SECONDS),
+                minimum=5.0,
+                maximum=180.0,
             ),
         )
         raw_tool_enabled = _boolean(raw_runtime.get("tool_result_compaction_enabled", default_tool_enabled))
@@ -215,12 +269,41 @@ def parse_runtime_compaction_settings(
             max_condensed_chars=safe_tool_max,
         )
 
+    raw_mode_safe = raw_runtime.get("kv_history_compaction_mode", DEFAULT_COMPACTION_MODE)
+    safe_mode = (
+        raw_mode_safe.strip().lower()
+        if isinstance(raw_mode_safe, str) and raw_mode_safe.strip().lower() in VALID_COMPACTION_MODES
+        else DEFAULT_COMPACTION_MODE
+    )
+    raw_provider_safe = raw_runtime.get("kv_history_compaction_provider_id", "")
+    safe_provider = raw_provider_safe.strip()[:256] if isinstance(raw_provider_safe, str) else ""
+
     return RuntimeCompactionSettings(
         history=CompactionConfig(
             enabled=_safe_bool("kv_history_compaction_enabled", False),
             max_messages=_safe_int("kv_history_compaction_max_messages", 40, minimum=2, maximum=500),
             max_chars=_safe_int("kv_history_compaction_max_chars", 24000, minimum=500, maximum=500_000),
             target_retain_ratio=_safe_float("kv_history_compaction_step_ratio", 0.20, minimum=0.05, maximum=0.80),
+            private_enabled=_safe_bool("kv_history_compaction_private_enabled", False),
+            group_enabled=_safe_bool("kv_history_compaction_group_enabled", False),
+            mode=safe_mode,
+            trigger_ratio=_safe_float(
+                "kv_history_compaction_trigger_ratio",
+                DEFAULT_TRIGGER_RATIO,
+                minimum=0.30,
+                maximum=0.95,
+            ),
+            private_max_messages=_safe_int("kv_history_compaction_private_max_messages", 0, minimum=0, maximum=2000),
+            private_max_chars=_safe_int("kv_history_compaction_private_max_chars", 0, minimum=0, maximum=4_000_000),
+            group_max_messages=_safe_int("kv_history_compaction_group_max_messages", 0, minimum=0, maximum=2000),
+            group_max_chars=_safe_int("kv_history_compaction_group_max_chars", 0, minimum=0, maximum=4_000_000),
+            provider_id=safe_provider,
+            timeout_seconds=_safe_float(
+                "kv_history_compaction_timeout_seconds",
+                DEFAULT_COMPACTION_TIMEOUT_SECONDS,
+                minimum=5.0,
+                maximum=180.0,
+            ),
         ),
         tool_result=tool_result_cfg,
     )
