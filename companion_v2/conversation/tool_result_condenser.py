@@ -27,6 +27,7 @@ import math
 import os
 from pathlib import Path
 import re
+import threading
 import time
 from typing import Any
 import uuid
@@ -215,6 +216,7 @@ class PersistentToolResultCAS:
         self.gc_interval_seconds = max(0.0, float(gc_interval_seconds))
         self._wall_clock = wall_clock
         self._last_gc_at: float = 0.0
+        self._lock = threading.RLock()
 
     @property
     def blobs_dir(self) -> Path:
@@ -230,6 +232,10 @@ class PersistentToolResultCAS:
 
     def put(self, entry: StoredToolResult) -> bool:
         """Persist ``entry`` losslessly and idempotently on disk."""
+        with self._lock:
+            return self._put_locked(entry)
+
+    def _put_locked(self, entry: StoredToolResult) -> bool:
         if (
             not isinstance(entry, StoredToolResult)
             or not _SAFE_HANDLE_ID_RE.fullmatch(entry.handle_id)
@@ -279,6 +285,17 @@ class PersistentToolResultCAS:
         ttl_seconds: float = 1800.0,
     ) -> StoredToolResult | None:
         """Load and integrity-verify a persisted tool payload for ``(scope, handle_id)``."""
+        with self._lock:
+            return self._get_locked(handle_id, scope=scope, now=now, ttl_seconds=ttl_seconds)
+
+    def _get_locked(
+        self,
+        handle_id: str,
+        *,
+        scope: str = "",
+        now: float = 0.0,
+        ttl_seconds: float = 1800.0,
+    ) -> StoredToolResult | None:
         if not isinstance(handle_id, str):
             return None
         cleaned_handle = handle_id.strip()
@@ -380,6 +397,10 @@ class PersistentToolResultCAS:
 
     def gc(self, *, force: bool = False) -> dict[str, int]:
         """Evict expired handles, enforce ``max_total_bytes`` LRU cap, and remove orphan blobs."""
+        with self._lock:
+            return self._gc_locked(force=force)
+
+    def _gc_locked(self, *, force: bool = False) -> dict[str, int]:
         now_wall = float(self._wall_clock())
         if not force and not self._gc_due(now_wall):
             return {"removed_handles": 0, "removed_blobs": 0, "reclaimed_bytes": 0}
@@ -481,6 +502,10 @@ class PersistentToolResultCAS:
 
     def clear_scope(self, scope: str, *, prefix_match: bool = False) -> int:
         """Delete persisted handles for *scope* (or scopes prefixed by *scope*) and sweep orphan blobs."""
+        with self._lock:
+            return self._clear_scope_locked(scope, prefix_match=prefix_match)
+
+    def _clear_scope_locked(self, scope: str, *, prefix_match: bool = False) -> int:
         cleaned_scope = str(scope or "").strip()
         if not cleaned_scope or not self.handles_dir.is_dir():
             return 0
@@ -551,14 +576,16 @@ class ToolResultHandleStore:
         self._clock = clock
         self._seq = 0
         self._entries: OrderedDict[tuple[str, str], StoredToolResult] = OrderedDict()
+        self._lock = threading.RLock()
         self.persistent_store: PersistentToolResultCAS | None = persistent_store
 
     def prune_expired(self) -> int:
-        now = float(self._clock())
-        expired = [entry_key for entry_key, entry in self._entries.items() if now >= entry.expires_at]
-        for entry_key in expired:
-            self._entries.pop(entry_key, None)
-        return len(expired)
+        with self._lock:
+            now = float(self._clock())
+            expired = [entry_key for entry_key, entry in list(self._entries.items()) if now >= entry.expires_at]
+            for entry_key in expired:
+                self._entries.pop(entry_key, None)
+            return len(expired)
 
     def put(
         self,
@@ -569,39 +596,40 @@ class ToolResultHandleStore:
         stable_handle: bool = False,
         scope: str = "",
     ) -> StoredToolResult:
-        self.prune_expired()
         text = str(payload or "")
         if len(text) > self.max_payload_chars:
             raise ValueError("tool result exceeds the lossless handle budget")
-        now = float(self._clock())
-        eff_ttl = self.ttl_seconds if ttl_seconds is None else max(0.01, float(ttl_seconds))
         cleaned_tool = str(tool_name or "").strip()[:64]
         cleaned_scope = str(scope or "").strip()
         digest_hex = hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
-        if stable_handle:
-            handle_id = compute_stable_handle_id(
-                text,
+        with self._lock:
+            self.prune_expired()
+            now = float(self._clock())
+            eff_ttl = self.ttl_seconds if ttl_seconds is None else max(0.01, float(ttl_seconds))
+            if stable_handle:
+                handle_id = compute_stable_handle_id(
+                    text,
+                    tool_name=cleaned_tool,
+                    scope=cleaned_scope,
+                )
+            else:
+                self._seq += 1
+                handle_id = f"tr_{digest_hex[:10]}_{self._seq:x}"
+            entry = StoredToolResult(
+                handle_id=handle_id,
                 tool_name=cleaned_tool,
+                payload=text,
+                char_count=len(text),
+                sha256=digest_hex,
+                created_at=now,
+                expires_at=now + eff_ttl,
                 scope=cleaned_scope,
             )
-        else:
-            self._seq += 1
-            handle_id = f"tr_{digest_hex[:10]}_{self._seq:x}"
-        entry = StoredToolResult(
-            handle_id=handle_id,
-            tool_name=cleaned_tool,
-            payload=text,
-            char_count=len(text),
-            sha256=digest_hex,
-            created_at=now,
-            expires_at=now + eff_ttl,
-            scope=cleaned_scope,
-        )
-        entry_key = (cleaned_scope, handle_id)
-        self._entries[entry_key] = entry
-        self._entries.move_to_end(entry_key)
-        while len(self._entries) > self.max_handles:
-            self._entries.popitem(last=False)
+            entry_key = (cleaned_scope, handle_id)
+            self._entries[entry_key] = entry
+            self._entries.move_to_end(entry_key)
+            while len(self._entries) > self.max_handles:
+                self._entries.popitem(last=False)
         if self.persistent_store is not None:
             self.persistent_store.put(entry)
         return entry
@@ -623,13 +651,14 @@ class ToolResultHandleStore:
         cleaned_scope = str(scope or "").strip()
         cleaned_handle = handle_id.strip()
         entry_key = (cleaned_scope, cleaned_handle)
-        entry = self._entries.get(entry_key)
-        now = float(self._clock())
-        if entry is not None:
-            if now < entry.expires_at:
-                self._entries.move_to_end(entry_key)
-                return entry
-            self._entries.pop(entry_key, None)
+        with self._lock:
+            entry = self._entries.get(entry_key)
+            now = float(self._clock())
+            if entry is not None:
+                if now < entry.expires_at:
+                    self._entries.move_to_end(entry_key)
+                    return entry
+                self._entries.pop(entry_key, None)
         if self.persistent_store is not None:
             restored = self.persistent_store.get(
                 cleaned_handle,
@@ -638,10 +667,11 @@ class ToolResultHandleStore:
                 ttl_seconds=self.ttl_seconds,
             )
             if restored is not None:
-                self._entries[entry_key] = restored
-                self._entries.move_to_end(entry_key)
-                while len(self._entries) > self.max_handles:
-                    self._entries.popitem(last=False)
+                with self._lock:
+                    self._entries[entry_key] = restored
+                    self._entries.move_to_end(entry_key)
+                    while len(self._entries) > self.max_handles:
+                        self._entries.popitem(last=False)
                 return restored
         return None
 
@@ -650,13 +680,14 @@ class ToolResultHandleStore:
         cleaned = str(scope or "").strip()
         if not cleaned:
             return 0
-        to_remove = [
-            key
-            for key in self._entries
-            if key[0] == cleaned or (prefix_match and key[0].startswith(cleaned + "|"))
-        ]
-        for key in to_remove:
-            self._entries.pop(key, None)
+        with self._lock:
+            to_remove = [
+                key
+                for key in list(self._entries)
+                if key[0] == cleaned or (prefix_match and key[0].startswith(cleaned + "|"))
+            ]
+            for key in to_remove:
+                self._entries.pop(key, None)
         disk_removed = 0
         if self.persistent_store is not None:
             try:
@@ -666,8 +697,9 @@ class ToolResultHandleStore:
         return len(to_remove) + disk_removed
 
     def __len__(self) -> int:
-        self.prune_expired()
-        return len(self._entries)
+        with self._lock:
+            self.prune_expired()
+            return len(self._entries)
 
     def read_tool_result(
         self,

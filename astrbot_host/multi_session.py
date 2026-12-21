@@ -101,7 +101,7 @@ from .model_settings import (
     live_global_auto_provider,
 )
 from .group_settings import GroupTarget
-from .group_admission import group_trigger_facts, mentioned_account_ids
+from .group_admission import group_trigger_facts, mentioned_account_ids, mentioned_other_account_ids
 from .group_courtesy import GroupCourtesy, hold_reason, require_group_courtesy
 from .voice import NativeVoiceReply, singsing_config_origin, singsing_route_available
 from .relay_tools import RelayToolPort
@@ -2025,15 +2025,30 @@ class MultiHostSession:
                         and steering_runtime is not None
                         and steering_runtime.has_active_turn(steering_session_key)
                     ):
+                        from .core_reply_steering import format_steering_event_text
+                        steer_mentioned_others = mentioned_other_account_ids(event, context.scope.account_id)
+                        steer_display_names = (
+                            self._resolve_steering_display_names(context)
+                            if steer_mentioned_others
+                            else None
+                        )
+                        steer_text = format_steering_event_text(
+                            event,
+                            fallback_text=speaker_text,
+                            account_id=context.scope.account_id,
+                            display_names=steer_display_names,
+                            group_message_text=getattr(captured, "group_message_text", None),
+                        )
                         decision = self.try_steer_inflight_turn(
                             event,
                             context=context,
                             session_key=steering_session_key,
                             speaker_id=captured.principal.native_account_id,
-                            text=speaker_text,
+                            text=steer_text,
                             event_id=captured.event_id,
                             explicit_mention_bot=bool(facts.get("mentioned")),
                             channel="group",
+                            mentioned_other_ids=steer_mentioned_others,
                         )
                         if decision.interrupted:
                             steering_decision = {
@@ -2414,6 +2429,41 @@ class MultiHostSession:
                 steering_merged_text = ""
                 pre_steering_text = captured.text
                 pre_steering_group_text = None
+                is_group_scope = context.scope.kind is ScopeKind.GROUP
+                original_group_plain_text = (
+                    "".join(
+                        part.text
+                        for part in getattr(event.message_obj, "message", ())
+                        if getattr(getattr(part, "type", None), "value", getattr(part, "type", None)) == "Plain"
+                        and isinstance(getattr(part, "text", None), str)
+                    )
+                    if is_group_scope
+                    else None
+                )
+                current_mentioned_other_ids = (
+                    mentioned_other_account_ids(event, context.scope.account_id) if is_group_scope else ()
+                )
+                steering_display_names = (
+                    self._resolve_steering_display_names(context)
+                    if is_group_scope and current_mentioned_other_ids
+                    else None
+                )
+                from .core_reply_steering import (
+                    apply_steered_merged_text_to_event,
+                    apply_steering_intent_floor,
+                    format_steering_event_text,
+                )
+                steering_initial_text = (
+                    format_steering_event_text(
+                        event,
+                        fallback_text=captured.text,
+                        account_id=context.scope.account_id,
+                        display_names=steering_display_names,
+                        group_message_text=getattr(captured, "group_message_text", None),
+                    )
+                    if is_group_scope
+                    else captured.text
+                )
                 if steering_runtime is not None:
                     tool_executor = getattr(self.application, "_core_reply_tool_executor", None)
                     pending_rerun = steering_runtime.consume_pending_rerun(
@@ -2427,10 +2477,11 @@ class MultiHostSession:
                             context=context,
                             session_key=steering_session_key,
                             speaker_id=captured.principal.native_account_id,
-                            text=captured.text,
+                            text=steering_initial_text,
                             event_id=captured.event_id,
                             explicit_mention_bot=bool((group_admission or {}).get("mentioned")),
-                            channel="group" if context.scope.kind is ScopeKind.GROUP else "private",
+                            channel="group" if is_group_scope else "private",
+                            mentioned_other_ids=current_mentioned_other_ids,
                         )
                         if steer_decision.interrupted:
                             pending_rerun = steering_runtime.consume_pending_rerun(
@@ -2448,21 +2499,25 @@ class MultiHostSession:
                         steering_rerun = True
                         steering_merged_text = steering_handle.merged_text
                         if steering_merged_text:
-                            captured = replace(captured, text=steering_merged_text)
-                            from .core_reply_steering import apply_steered_merged_text_to_event
+                            captured = self._replace_captured_text(
+                                captured,
+                                steering_merged_text,
+                                update_group_text=is_group_scope,
+                            )
                             apply_steered_merged_text_to_event(event, steering_merged_text)
                     else:
                         steering_handle = steering_runtime.begin_turn(
                             steering_session_key,
                             turn_id=turn_id,
-                            channel="group" if context.scope.kind is ScopeKind.GROUP else "private",
+                            channel="group" if is_group_scope else "private",
                             speaker_id=captured.principal.native_account_id,
-                            initial_text=captured.text,
+                            initial_text=steering_initial_text,
                             origin_key=context.key,
                             event=event,
                             event_id=captured.event_id,
                             initial_mentioned=bool((group_admission or {}).get("mentioned")),
                             primary_quote_anchor_id=captured.event_id,
+                            initial_mentioned_other_ids=current_mentioned_other_ids,
                             enabled=steering_enabled,
                             tool_executor=tool_executor,
                         )
@@ -2472,25 +2527,47 @@ class MultiHostSession:
                     presence.begin_native_reply(context, turn_id)
                 # The core request hook re-captures identity before provider dispatch.
                 group_trigger = None
-                if context.scope.kind is ScopeKind.GROUP:
+                if is_group_scope:
                     trigger = (group_admission or {}).get("trigger_facts")
                     group_trigger = dict(trigger if trigger is not None else
                                          group_trigger_facts(event, context.scope.account_id))
                     if steering_rerun and steering_handle is not None and steering_handle.initial_mentioned:
                         group_trigger["mentioned"] = True
+                    combined_mentioned_others = list(group_trigger.get("mentioned_other_ids") or ())
+                    for uid in current_mentioned_other_ids:
+                        if uid not in combined_mentioned_others:
+                            combined_mentioned_others.append(uid)
+                    if steering_rerun and steering_handle is not None:
+                        for uid in steering_handle.all_mentioned_other_ids:
+                            if uid not in combined_mentioned_others:
+                                combined_mentioned_others.append(uid)
+                    if combined_mentioned_others:
+                        group_trigger["mentioned_other_ids"] = tuple(combined_mentioned_others)
+                        group_trigger["mentions_others"] = True
                     # The captured skeleton retains mentions and media placeholders;
                     # the memory text below intentionally contains only plain words.
                     group_trigger["bare_mention"] = (group_trigger["mentioned"]
                         and not strip_address_markers(captured.text).strip())
                     # Native media fallbacks carry placeholders; only original
                     # Plain components may become a member's memory evidence.
-                    raw_text = "".join(part.text for part in getattr(event.message_obj, "message", ())
-                        if getattr(getattr(part, "type", None), "value", getattr(part, "type", None)) == "Plain"
-                        and isinstance(getattr(part, "text", None), str))
-                    pre_steering_group_text = raw_text if not steering_rerun else pre_steering_text
+                    raw_text = (
+                        original_group_plain_text
+                        if isinstance(original_group_plain_text, str)
+                        else "".join(
+                            part.text
+                            for part in getattr(event.message_obj, "message", ())
+                            if getattr(getattr(part, "type", None), "value", getattr(part, "type", None)) == "Plain"
+                            and isinstance(getattr(part, "text", None), str)
+                        )
+                    )
+                    pre_steering_group_text = raw_text
                     effective_group_text = steering_merged_text or raw_text
-                    captured = replace(captured, text=effective_group_text,
-                        merged_event_ids=tuple((group_admission or {}).get("debounced_event_ids", ())))
+                    captured = self._replace_captured_text(
+                        captured,
+                        effective_group_text,
+                        update_group_text=bool(steering_rerun and steering_merged_text),
+                        merged_event_ids=tuple((group_admission or {}).get("debounced_event_ids", ())),
+                    )
                 prewarm = getattr(plan, "prewarm", None) if plan is not None else None
                 if not (
                     prewarm is not None
@@ -2624,7 +2701,16 @@ class MultiHostSession:
                 if steering_handle is not None:
                     steering_handle.enabled = steering_enabled
                     if not steering_rerun:
-                        steering_handle.initial_text = captured.text
+                        resolved_initial = steering_initial_text or captured.text
+                        if parsed_forwards is not None:
+                            resolved_initial = combine_text_and_forward_summary(
+                                resolved_initial,
+                                parsed_forwards,
+                                adaptation_enabled=forward_adaptation_enabled,
+                            )
+                        steering_handle.initial_text = resolved_initial
+                        if current_mentioned_other_ids:
+                            steering_handle.initial_mentioned_other_ids = current_mentioned_other_ids
                 channel = "group" if context.scope.kind is ScopeKind.GROUP else "private"
                 laya_turn_bundle = None
                 laya_bundle_decision = None
@@ -2690,6 +2776,8 @@ class MultiHostSession:
                                     "context": context,
                                     "native_input": captured,
                                     "text": captured.text,
+                                    **({"steering_rerun": True, "steering_merged_text": steering_merged_text}
+                                       if steering_rerun and steering_merged_text else {}),
                                     **({"group_admission": dict(group_admission)} if group_admission is not None else {}),
                                     **({"group_trigger": dict(group_trigger)} if group_trigger is not None else {}),
                                 }
@@ -2761,6 +2849,29 @@ class MultiHostSession:
                                 laya_bundle_included_group,
                             ) = await _prepare_turn_bundle()
                             if laya_turn_bundle is not None:
+                                if steering_handle is not None:
+                                    if not steering_rerun:
+                                        steering_handle.record_initial_intent(laya_turn_bundle)
+                                    else:
+                                        floored_bundle, floor_applied = apply_steering_intent_floor(
+                                            laya_turn_bundle, steering_handle,
+                                        )
+                                        if floor_applied:
+                                            laya_turn_bundle = floored_bundle
+                                            try:
+                                                from .turn_intent_router import TURN_INTENT_BUNDLE_EXTRA
+                                                from .turn_semantics_bus import publish_turn_semantics
+                                                setter = getattr(event, "set_extra", None)
+                                                if callable(setter):
+                                                    setter(TURN_INTENT_BUNDLE_EXTRA, laya_turn_bundle)
+                                                publish_turn_semantics(
+                                                    turn_id,
+                                                    laya_turn_bundle,
+                                                    host_context=getattr(getattr(self, "bridge", None), "context", None),
+                                                    scope_kind=laya_turn_bundle.scope_kind,
+                                                )
+                                            except Exception:
+                                                pass
                                 presealed_style_decision = {
                                     name: choice for name in ("reply_intent", "reply_style")
                                     if (choice := getattr(laya_turn_bundle, name, None)) is not None
@@ -3056,11 +3167,22 @@ class MultiHostSession:
                     **({"group_rhythm_runtime": self.group_rhythm} if channel == "group" and getattr(self, "group_rhythm", None) is not None else {}),
                     "pre_first_token_steering_enabled": steering_enabled,
                     **({"steering_handle": steering_handle} if steering_handle is not None else {}),
-                    **({"steering_rerun": True, "steering_merged_text": steering_merged_text,
+                    **({
+                        "steering_rerun": True,
+                        "steering_merged_text": steering_merged_text,
                         "steering_interrupt_count": steering_handle.interrupt_count,
                         **({"steering_quote_anchor_id": steering_handle.primary_quote_anchor_id}
-                           if steering_handle.primary_quote_anchor_id else {})}
-                       if steering_rerun and steering_handle is not None else {}),
+                           if steering_handle.primary_quote_anchor_id else {}),
+                        "steering_initial_was_banter": steering_handle.initial_was_banter,
+                        **({"steering_initial_posture": steering_handle.initial_turn_posture}
+                           if steering_handle.initial_turn_posture else {}),
+                        **({"steering_initial_recall_need": steering_handle.initial_memory_recall_need}
+                           if steering_handle.initial_memory_recall_need else {}),
+                        **({"steering_initial_group_mood": steering_handle.initial_group_mood}
+                           if steering_handle.initial_group_mood else {}),
+                        **({"steering_initial_mentioned_other_ids": steering_handle.all_mentioned_other_ids}
+                           if steering_handle.all_mentioned_other_ids else {}),
+                    } if steering_rerun and steering_handle is not None else {}),
                     "context_materials": context_materials,
                     "preparation_steps": preparation_steps,
                     "expression_signal_ids": expression_signal_ids,
@@ -3239,6 +3361,67 @@ class MultiHostSession:
             snapshot=snapshot,
         )
 
+    @staticmethod
+    def _replace_captured_text(captured, text: str, *, update_group_text: bool = False, merged_event_ids=None):
+        """Update captured text (and group_message_text on steering reruns) safely."""
+        kwargs = {"text": text}
+        if update_group_text and hasattr(captured, "group_message_text"):
+            kwargs["group_message_text"] = text
+        if merged_event_ids is not None and hasattr(captured, "merged_event_ids"):
+            kwargs["merged_event_ids"] = merged_event_ids
+        try:
+            return replace(captured, **kwargs)
+        except TypeError:
+            for attr, val in kwargs.items():
+                try:
+                    setattr(captured, attr, val)
+                except Exception:
+                    pass
+            return captured
+
+    def _resolve_steering_display_names(self, context) -> dict[str, str]:
+        """Zero-IO cached group display name lookup for mention-preserving steering text."""
+        names: dict[str, str] = {}
+        try:
+            scope = getattr(context, "scope", None)
+            if scope is None or getattr(scope, "kind", None) is not ScopeKind.GROUP:
+                return names
+            roster = getattr(self, "group_roster", None) or getattr(
+                getattr(self, "application", None), "group_roster", None
+            )
+            if roster is None:
+                return names
+            peek_cached = getattr(roster, "peek_cached", None)
+            if callable(peek_cached):
+                snap = peek_cached(
+                    str(scope.platform),
+                    str(scope.account_id or scope.bot_id),
+                    str(scope.native_scope_id),
+                    allow_stale=True,
+                )
+                for member in getattr(snap, "members", ()) or ():
+                    uid = str(getattr(member, "user_id", "") or "").strip()
+                    display = member.display_name() if callable(getattr(member, "display_name", None)) else ""
+                    if uid and display:
+                        names[uid] = str(display).strip()
+            else:
+                cached_fn = getattr(roster, "cached_display_names", None)
+                if callable(cached_fn):
+                    cached = cached_fn(
+                        str(scope.platform),
+                        str(scope.bot_id),
+                        str(scope.native_scope_id),
+                    )
+                    if isinstance(cached, Mapping):
+                        for uid, label in cached.items():
+                            uid_s = str(uid or "").strip()
+                            label_s = str(label or "").strip()
+                            if uid_s and label_s:
+                                names[uid_s] = label_s
+        except Exception:
+            pass
+        return names
+
     def try_steer_inflight_turn(
         self,
         event,
@@ -3250,6 +3433,7 @@ class MultiHostSession:
         event_id: str = "",
         explicit_mention_bot: bool = False,
         channel: str = "",
+        mentioned_other_ids=(),
     ):
         """Attempt pre-first-token steering against an active turn in this session."""
         from .core_reply_steering import SteeringBlockReason, SteeringDecision
@@ -3276,6 +3460,7 @@ class MultiHostSession:
             explicit_mention_bot=explicit_mention_bot,
             event=event,
             tool_executor=getattr(self.application, "_core_reply_tool_executor", None),
+            mentioned_other_ids=mentioned_other_ids,
         )
 
     def _resolve_group_talk_value(self, settings, snapshot=None):

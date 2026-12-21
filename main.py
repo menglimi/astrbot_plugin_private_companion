@@ -5580,7 +5580,7 @@ class PrivateCompanionV2StagingPlugin(Star):
                 umo = str(getattr(event, "unified_msg_origin", "") or "").strip()
                 if umo and hasattr(compaction_rt, "handle_store") and callable(getattr(compaction_rt.handle_store, "clear_scope", None)):
                     try:
-                        compaction_rt.handle_store.clear_scope(umo, prefix_match=True)
+                        await asyncio.to_thread(compaction_rt.handle_store.clear_scope, umo, prefix_match=True)
                     except Exception:
                         pass
             logger.info("[CompanionV2] 窗口临时上下文已清理")

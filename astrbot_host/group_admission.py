@@ -81,3 +81,34 @@ def mentioned_account_ids(event):
         if value.isascii() and value.isdecimal():
             found.append(value)
     return tuple(dict.fromkeys(found))
+
+
+def mentioned_other_account_ids(event, account_id):
+    """Read non-bot, non-all @ target IDs from the authenticated native component chain."""
+    if event is None:
+        return ()
+    bot_ids = bot_mention_ids(event, account_id)
+    message = getattr(event, "message_obj", None)
+    raw = getattr(message, "raw_message", None)
+    segments = raw.get("message") if isinstance(raw, Mapping) else None
+    parts = segments if isinstance(segments, list) else getattr(message, "message", ())
+    found = []
+    for part in parts or ():
+        if isinstance(part, Mapping):
+            kind, data = part.get("type"), part.get("data", {})
+            target = data.get("qq") if isinstance(data, Mapping) else None
+        else:
+            kind = getattr(getattr(part, "type", None), "value", getattr(part, "type", None))
+            target = getattr(part, "qq", None)
+        if kind not in ("at", "At") or target is None:
+            continue
+        value = str(target).strip()
+        if not value or value == "all" or value in bot_ids:
+            continue
+        found.append(value)
+    for target in official_mention_targets(event):
+        value = str(target).strip()
+        if not value or value == "all" or value in bot_ids:
+            continue
+        found.append(value)
+    return tuple(dict.fromkeys(found))
