@@ -1941,7 +1941,7 @@ window.CompanionPricingWorkbench = (() => {
           </div>
           ${manualMode ? `<div class="pw-fx-manual">
             <span class="pw-inline-cap">手动汇率 (1 USD =)</span>
-            <span class="pw-unit-input"><input type="number" min="1" max="100" step="0.0001" data-pricing-manual-rate value="${esc(draft.exchange_rate.manual_usd_cny)}" placeholder="${effectiveRate.toFixed(4)}" ${locked ? "disabled" : ""}><i>CNY</i></span>
+            <span class="pw-unit-input"><input type="number" min="1" max="100" step="any" data-pricing-manual-rate value="${esc(draft.exchange_rate.manual_usd_cny)}" placeholder="${effectiveRate.toFixed(4)}" ${locked ? "disabled" : ""}><i>CNY</i></span>
           </div>` : ""}
           <p class="pw-ctrl-help">${esc(fxSourceLabel)}${esc(fxUpdated)}${fx.stale && !manualMode ? " · 已超过刷新周期，可手动刷新" : ""}</p>
         </div>
@@ -2076,7 +2076,7 @@ window.CompanionPricingWorkbench = (() => {
         ${[["input", "输入"], ["input_cached", "缓存命中"], ["output", "输出"], ["cache_creation", "缓存写入"]].map(([f, lbl]) => `
           <div class="pw-field">
             <span class="pw-label">${lbl} (${sym}/1M)</span>
-            <input type="number" min="0" max="1000000" step="0.0001" data-pricing-sched-ovr-field="${f}" data-pid="${esc(pid)}" data-idx="${idx}" value="${esc(rule[f] ?? "")}" placeholder="留空继承" ${locked ? "disabled" : ""}>
+            <input type="number" min="0" max="1000000" step="any" data-pricing-sched-ovr-field="${f}" data-pid="${esc(pid)}" data-idx="${idx}" value="${esc(rule[f] ?? "")}" placeholder="留空继承" ${locked ? "disabled" : ""}>
           </div>`).join("")}
       </div>`;
     } else if (mode === "per_tier") {
@@ -2085,7 +2085,7 @@ window.CompanionPricingWorkbench = (() => {
         ${[["input", "基础输入"], ["input_cached", "基础缓存命中"], ["output", "基础输出"], ["cache_creation", "基础缓存写入"]].map(([f, lbl]) => `
           <div class="pw-field">
             <span class="pw-label">${lbl} (${sym}/1M)</span>
-            <input type="number" min="0" max="1000000" step="0.0001" data-pricing-sched-ovr-base="${f}" data-pid="${esc(pid)}" data-idx="${idx}" value="${esc(base[f] ?? "")}" placeholder="必填" ${locked ? "disabled" : ""}>
+            <input type="number" min="0" max="1000000" step="any" data-pricing-sched-ovr-base="${f}" data-pid="${esc(pid)}" data-idx="${idx}" value="${esc(base[f] ?? "")}" placeholder="必填" ${locked ? "disabled" : ""}>
           </div>`).join("")}
       </div>`;
     } else if (mode === "tiered_expr") {
@@ -2096,7 +2096,7 @@ window.CompanionPricingWorkbench = (() => {
     } else {
       body = `<div class="pw-field">
         <span class="pw-label">${mode === "per_request" ? "每次请求单价" : "每次调用单价"} (${sym})</span>
-        <input type="number" min="0" max="1000000" step="0.0001" data-pricing-sched-ovr-price data-pid="${esc(pid)}" data-idx="${idx}" value="${esc(rule.price ?? "")}" placeholder="0.01" ${locked ? "disabled" : ""}>
+        <input type="number" min="0" max="1000000" step="any" data-pricing-sched-ovr-price data-pid="${esc(pid)}" data-idx="${idx}" value="${esc(rule.price ?? "")}" placeholder="0.01" ${locked ? "disabled" : ""}>
       </div>`;
     }
     return `<div class="pw-nested-override">
@@ -2163,7 +2163,7 @@ window.CompanionPricingWorkbench = (() => {
             <button type="button" data-pricing-sched-mode="${esc(pid)}" data-idx="${idx}" data-mode="override" aria-pressed="${isOverride}" class="${isOverride ? "on" : ""}" ${locked ? "disabled" : ""}>替换定价规则</button>
           </div>
           ${!isOverride ? `<div class="pw-inline-mult">
-            <span class="pw-unit-input"><input type="number" min="0" max="100" step="0.01" data-pricing-sched-mult data-pid="${esc(pid)}" data-idx="${idx}" value="${esc(period.multiplier ?? "0.5")}" ${locked ? "disabled" : ""}><i>×</i></span>
+            <span class="pw-unit-input"><input type="number" min="0" max="100" step="any" data-pricing-sched-mult data-pid="${esc(pid)}" data-idx="${idx}" value="${esc(period.multiplier ?? "0.5")}" ${locked ? "disabled" : ""}><i>×</i></span>
             <span class="pw-muted">填 0 表示该时段免费</span>
           </div>` : ""}
         </div>
@@ -2288,24 +2288,24 @@ window.CompanionPricingWorkbench = (() => {
         <div class="pw-rate-grid">
           <div class="pw-field">
             <span class="pw-label">输入 (${sym}/1M)</span>
-            <input type="number" min="0" max="1000000" step="0.0001" data-pricing-rate-field="input" data-pid="${esc(pid)}" value="${esc(activeRule.input ?? "")}" placeholder="${esc(ph.input || "例如 3.00")}" ${disabledRate ? "disabled" : ""}>
+            <input type="number" min="0" max="1000000" step="any" data-pricing-rate-field="input" data-pid="${esc(pid)}" value="${esc(activeRule.input ?? "")}" placeholder="${esc(ph.input || "例如 3.00")}" ${disabledRate ? "disabled" : ""}>
           </div>
           <div class="pw-field">
             <span class="pw-label">缓存命中 (${sym}/1M)</span>
-            <input type="number" min="0" max="1000000" step="0.0001" data-pricing-rate-field="input_cached" data-pid="${esc(pid)}" value="${esc(activeRule.input_cached ?? "")}" placeholder="${esc(ph.input_cached || "例如 0.30")}" ${disabledRate ? "disabled" : ""}>
+            <input type="number" min="0" max="1000000" step="any" data-pricing-rate-field="input_cached" data-pid="${esc(pid)}" value="${esc(activeRule.input_cached ?? "")}" placeholder="${esc(ph.input_cached || "例如 0.30")}" ${disabledRate ? "disabled" : ""}>
           </div>
           <div class="pw-field">
             <span class="pw-label">输出 (${sym}/1M)</span>
-            <input type="number" min="0" max="1000000" step="0.0001" data-pricing-rate-field="output" data-pid="${esc(pid)}" value="${esc(activeRule.output ?? "")}" placeholder="${esc(ph.output || "例如 15.00")}" ${disabledRate ? "disabled" : ""}>
+            <input type="number" min="0" max="1000000" step="any" data-pricing-rate-field="output" data-pid="${esc(pid)}" value="${esc(activeRule.output ?? "")}" placeholder="${esc(ph.output || "例如 15.00")}" ${disabledRate ? "disabled" : ""}>
           </div>
           <div class="pw-field">
             <span class="pw-label">缓存写入 (${sym}/1M)</span>
-            <input type="number" min="0" max="1000000" step="0.0001" data-pricing-rate-field="cache_creation" data-pid="${esc(pid)}" value="${esc(activeRule.cache_creation ?? "")}" placeholder="${esc(ph.cache_creation || "默认同输入价")}" ${disabledRate ? "disabled" : ""}>
+            <input type="number" min="0" max="1000000" step="any" data-pricing-rate-field="cache_creation" data-pid="${esc(pid)}" value="${esc(activeRule.cache_creation ?? "")}" placeholder="${esc(ph.cache_creation || "默认同输入价")}" ${disabledRate ? "disabled" : ""}>
           </div>
         </div>
         ${hasCustomRuleMult ? `<div class="pw-inline-row">
           <span class="pw-label">单条规则倍率</span>
-          <span class="pw-unit-input"><input type="number" min="0" max="100" step="0.01" data-pricing-rate-field="multiplier" data-pid="${esc(pid)}" value="${esc(activeRule.multiplier)}" ${locked ? "disabled" : ""}><i>×</i></span>
+          <span class="pw-unit-input"><input type="number" min="0" max="100" step="any" data-pricing-rate-field="multiplier" data-pid="${esc(pid)}" value="${esc(activeRule.multiplier)}" ${locked ? "disabled" : ""}><i>×</i></span>
           <span class="pw-muted">建议优先使用供应商聚类倍率；此处保留兼容。</span>
         </div>` : ""}
         <p class="pw-ctrl-help">留空自动继承目录或内置参考价；填 <code>0</code> 表示显式免费；缓存写入留空默认按输入单价计。</p>
@@ -2315,21 +2315,21 @@ window.CompanionPricingWorkbench = (() => {
     if (mode === "per_tier") {
       const base = activeRule.base || {};
       const ctxRows = (activeRule.context_tiers || []).map((t, idx) => `<div class="pw-tier-row">
-        <div class="pw-field"><span class="pw-label">上下文阈值 &gt; (Token)</span><input type="number" min="1" max="1000000000" step="1000" data-pricing-ctx-field="threshold_tokens" data-pid="${esc(pid)}" data-idx="${idx}" value="${esc(t.threshold_tokens)}" placeholder="如 128000" ${locked ? "disabled" : ""}></div>
-        <div class="pw-field"><span class="pw-label">输入</span><input type="number" min="0" max="1000000" step="0.0001" data-pricing-ctx-field="input" data-pid="${esc(pid)}" data-idx="${idx}" value="${esc(t.input)}" placeholder="沿用基础" ${locked ? "disabled" : ""}></div>
-        <div class="pw-field"><span class="pw-label">缓存命中</span><input type="number" min="0" max="1000000" step="0.0001" data-pricing-ctx-field="input_cached" data-pid="${esc(pid)}" data-idx="${idx}" value="${esc(t.input_cached)}" placeholder="沿用基础" ${locked ? "disabled" : ""}></div>
-        <div class="pw-field"><span class="pw-label">输出</span><input type="number" min="0" max="1000000" step="0.0001" data-pricing-ctx-field="output" data-pid="${esc(pid)}" data-idx="${idx}" value="${esc(t.output)}" placeholder="沿用基础" ${locked ? "disabled" : ""}></div>
-        <div class="pw-field"><span class="pw-label">缓存写入</span><input type="number" min="0" max="1000000" step="0.0001" data-pricing-ctx-field="cache_creation" data-pid="${esc(pid)}" data-idx="${idx}" value="${esc(t.cache_creation)}" placeholder="沿用基础" ${locked ? "disabled" : ""}></div>
+        <div class="pw-field"><span class="pw-label">上下文阈值 &gt; (Token)</span><input type="number" min="1" max="1000000000" step="1" data-pricing-ctx-field="threshold_tokens" data-pid="${esc(pid)}" data-idx="${idx}" value="${esc(t.threshold_tokens)}" placeholder="如 128000" ${locked ? "disabled" : ""}></div>
+        <div class="pw-field"><span class="pw-label">输入</span><input type="number" min="0" max="1000000" step="any" data-pricing-ctx-field="input" data-pid="${esc(pid)}" data-idx="${idx}" value="${esc(t.input)}" placeholder="沿用基础" ${locked ? "disabled" : ""}></div>
+        <div class="pw-field"><span class="pw-label">缓存命中</span><input type="number" min="0" max="1000000" step="any" data-pricing-ctx-field="input_cached" data-pid="${esc(pid)}" data-idx="${idx}" value="${esc(t.input_cached)}" placeholder="沿用基础" ${locked ? "disabled" : ""}></div>
+        <div class="pw-field"><span class="pw-label">输出</span><input type="number" min="0" max="1000000" step="any" data-pricing-ctx-field="output" data-pid="${esc(pid)}" data-idx="${idx}" value="${esc(t.output)}" placeholder="沿用基础" ${locked ? "disabled" : ""}></div>
+        <div class="pw-field"><span class="pw-label">缓存写入</span><input type="number" min="0" max="1000000" step="any" data-pricing-ctx-field="cache_creation" data-pid="${esc(pid)}" data-idx="${idx}" value="${esc(t.cache_creation)}" placeholder="沿用基础" ${locked ? "disabled" : ""}></div>
         <button type="button" class="button small" data-pricing-del-ctx-tier="${esc(pid)}" data-idx="${idx}" ${locked ? "disabled" : ""}>删除</button>
       </div>`).join("");
 
       const svcRows = (activeRule.service_tiers || []).map((t, idx) => `<div class="pw-tier-row pw-tier-row--svc">
         <div class="pw-field"><span class="pw-label">服务档位 match</span><input type="text" data-pricing-svc-field="match" data-pid="${esc(pid)}" data-idx="${idx}" value="${esc(t.match)}" placeholder="如 priority / flex" maxlength="64" ${locked ? "disabled" : ""}></div>
-        <div class="pw-field"><span class="pw-label">输入倍率 ×</span><input type="number" min="0" max="100" step="0.05" data-pricing-svc-field="input_multiplier" data-pid="${esc(pid)}" data-idx="${idx}" value="${esc(t.input_multiplier)}" placeholder="如 2" ${locked ? "disabled" : ""}></div>
-        <div class="pw-field"><span class="pw-label">缓存读倍率 ×</span><input type="number" min="0" max="100" step="0.05" data-pricing-svc-field="input_cached_multiplier" data-pid="${esc(pid)}" data-idx="${idx}" value="${esc(t.input_cached_multiplier)}" placeholder="可选" ${locked ? "disabled" : ""}></div>
-        <div class="pw-field"><span class="pw-label">输出倍率 ×</span><input type="number" min="0" max="100" step="0.05" data-pricing-svc-field="output_multiplier" data-pid="${esc(pid)}" data-idx="${idx}" value="${esc(t.output_multiplier)}" placeholder="如 2" ${locked ? "disabled" : ""}></div>
-        <div class="pw-field"><span class="pw-label">绝对输入 (${sym})</span><input type="number" min="0" max="1000000" step="0.0001" data-pricing-svc-field="input" data-pid="${esc(pid)}" data-idx="${idx}" value="${esc(t.input)}" placeholder="可选" ${locked ? "disabled" : ""}></div>
-        <div class="pw-field"><span class="pw-label">绝对输出 (${sym})</span><input type="number" min="0" max="1000000" step="0.0001" data-pricing-svc-field="output" data-pid="${esc(pid)}" data-idx="${idx}" value="${esc(t.output)}" placeholder="可选" ${locked ? "disabled" : ""}></div>
+        <div class="pw-field"><span class="pw-label">输入倍率 ×</span><input type="number" min="0" max="100" step="any" data-pricing-svc-field="input_multiplier" data-pid="${esc(pid)}" data-idx="${idx}" value="${esc(t.input_multiplier)}" placeholder="如 2" ${locked ? "disabled" : ""}></div>
+        <div class="pw-field"><span class="pw-label">缓存读倍率 ×</span><input type="number" min="0" max="100" step="any" data-pricing-svc-field="input_cached_multiplier" data-pid="${esc(pid)}" data-idx="${idx}" value="${esc(t.input_cached_multiplier)}" placeholder="可选" ${locked ? "disabled" : ""}></div>
+        <div class="pw-field"><span class="pw-label">输出倍率 ×</span><input type="number" min="0" max="100" step="any" data-pricing-svc-field="output_multiplier" data-pid="${esc(pid)}" data-idx="${idx}" value="${esc(t.output_multiplier)}" placeholder="如 2" ${locked ? "disabled" : ""}></div>
+        <div class="pw-field"><span class="pw-label">绝对输入 (${sym})</span><input type="number" min="0" max="1000000" step="any" data-pricing-svc-field="input" data-pid="${esc(pid)}" data-idx="${idx}" value="${esc(t.input)}" placeholder="可选" ${locked ? "disabled" : ""}></div>
+        <div class="pw-field"><span class="pw-label">绝对输出 (${sym})</span><input type="number" min="0" max="1000000" step="any" data-pricing-svc-field="output" data-pid="${esc(pid)}" data-idx="${idx}" value="${esc(t.output)}" placeholder="可选" ${locked ? "disabled" : ""}></div>
         <button type="button" class="button small" data-pricing-del-svc-tier="${esc(pid)}" data-idx="${idx}" ${locked ? "disabled" : ""}>删除</button>
       </div>`).join("");
 
@@ -2340,7 +2340,7 @@ window.CompanionPricingWorkbench = (() => {
             ${[["input", "基础输入 *"], ["input_cached", "基础缓存命中"], ["output", "基础输出 *"], ["cache_creation", "基础缓存写入"]].map(([f, lbl]) => `
               <div class="pw-field">
                 <span class="pw-label">${lbl}</span>
-                <input type="number" min="0" max="1000000" step="0.0001" data-pricing-tier-base="${f}" data-pid="${esc(pid)}" value="${esc(base[f] ?? "")}" placeholder="${f === "input" || f === "output" ? "必填" : "可选"}" ${locked ? "disabled" : ""}>
+                <input type="number" min="0" max="1000000" step="any" data-pricing-tier-base="${f}" data-pid="${esc(pid)}" value="${esc(base[f] ?? "")}" placeholder="${f === "input" || f === "output" ? "必填" : "可选"}" ${locked ? "disabled" : ""}>
               </div>`).join("")}
           </div>
         </div>
@@ -2427,7 +2427,7 @@ window.CompanionPricingWorkbench = (() => {
         <div class="pw-field">
           <span class="pw-label">${isReq ? "每次请求单价" : "每次调用单价"}</span>
           <span class="pw-unit-input">
-            <input type="number" min="0" max="1000000" step="0.0001" data-pricing-rule-price="${esc(pid)}" value="${esc(activeRule.price ?? "")}" placeholder="例如 0.01" ${locked ? "disabled" : ""}>
+            <input type="number" min="0" max="1000000" step="any" data-pricing-rule-price="${esc(pid)}" value="${esc(activeRule.price ?? "")}" placeholder="例如 0.01" ${locked ? "disabled" : ""}>
             <i>${esc(cur)} / ${isReq ? "次请求" : "次调用"}</i>
           </span>
         </div>
@@ -2686,7 +2686,7 @@ window.CompanionPricingWorkbench = (() => {
             <div class="pw-dual-rate-editor">
               <span class="pw-label">换算率</span>
               <span class="pw-unit-input">
-                <input type="number" min="0.0001" max="100000" step="0.01" data-pricing-custom-rate-input="${esc(linkedSrc.source_id)}" value="${esc(rateInputVal)}" aria-label="自定义币种折算率" ${locked ? "disabled" : ""}>
+                <input type="number" min="0.0001" max="100000" step="any" data-pricing-custom-rate-input="${esc(linkedSrc.source_id)}" value="${esc(rateInputVal)}" aria-label="自定义币种折算率" ${locked ? "disabled" : ""}>
                 <i>${esc(linkedCustomInfo.symbol)} = ${esc(linkedCustomInfo.fiatSym)}1</i>
               </span>
               <button type="button" class="button small" data-pricing-custom-rate-apply="${esc(linkedSrc.source_id)}" ${locked ? "disabled" : ""}>应用</button>
@@ -2749,7 +2749,7 @@ window.CompanionPricingWorkbench = (() => {
         <div class="pw-cluster-actions">
           <div class="pw-mult-editor">
             <span class="pw-label">聚类倍率</span>
-            <span class="pw-unit-input"><input type="number" min="0" max="100" step="0.01" data-pricing-cluster-mult-input="${esc(cid)}" value="${esc(multInputVal)}" aria-label="设置聚类倍率" ${locked ? "disabled" : ""}><i>×</i></span>
+            <span class="pw-unit-input"><input type="number" min="0" max="100" step="any" data-pricing-cluster-mult-input="${esc(cid)}" value="${esc(multInputVal)}" aria-label="设置聚类倍率" ${locked ? "disabled" : ""}><i>×</i></span>
             <button type="button" class="button small primary" data-pricing-cluster-mult-apply="${esc(cid)}" ${locked ? "disabled" : ""}>应用</button>
             ${mult !== 1 ? `<button type="button" class="button small" data-pricing-cluster-mult-reset="${esc(cid)}" ${locked ? "disabled" : ""}>恢复 1×</button>` : ""}
           </div>

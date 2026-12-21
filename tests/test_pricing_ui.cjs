@@ -1495,3 +1495,76 @@ test("CUSTOM New API source renders CNY dual-unit badge, toggles ¥ ↔ 🍪 in 
   assert.match(h.root.innerHTML, /结算币种已切换为 自动识别 并完成重新同步/);
   h.page.unmount();
 });
+
+test("number inputs across pricing, quota, and models avoid HTML5 min+step validation traps", async () => {
+  const quotaSource = fs.readFileSync(path.join(PAGE_DIR, "quota-workbench.js"), "utf8");
+
+  // Source-level sweep: every <input type="number"> in pricing-workbench.js must use step="1" (integer) or step="any" (decimal)
+  const pricingNumberInputs = pricingSource.match(/<input\b[^>]*type="number"[^>]*>/g) || [];
+  assert.ok(pricingNumberInputs.length >= 20, `expected >=20 number inputs in pricing-workbench.js, got ${pricingNumberInputs.length}`);
+  for (const tag of pricingNumberInputs) {
+    if (tag.includes('data-pricing-ctx-field="threshold_tokens"')) {
+      assert.match(tag, /\bstep="1"/, `threshold_tokens must use step="1" so 128000 is valid with min="1": ${tag}`);
+    } else {
+      assert.match(tag, /\bstep="any"/, `decimal pricing input must use step="any": ${tag}`);
+    }
+  }
+
+  // Quota workbench: both interval_sec inputs accept any integer second (step="1", not step="30")
+  const intervalInputs = quotaSource.match(/<input\b[^>]*data-qw-field="interval_sec"[^>]*>/g) || [];
+  assert.equal(intervalInputs.length, 2, "expected 2 interval_sec inputs in quota-workbench.js");
+  for (const tag of intervalInputs) {
+    assert.match(tag, /\bmin="60"\s+max="86400"\s+step="1"/, `interval_sec must use step="1": ${tag}`);
+  }
+
+  // Models page: thinking output cap accepts any positive integer (e.g. 1000/2000/4096) and temperature number input accepts arbitrary decimals (e.g. 0.72)
+  assert.match(modelsSource, /id="bgThinkingMaxOutputTokens"[^>]*min="0"[^>]*step="1"/);
+  assert.match(modelsSource, /<input type="number" step="any" min="0" max="2"[\s\S]*?data-global-default-field="conversation_temperature"/);
+
+  // Rendered DOM check on Pricing v2 workbench: custom rate (10), threshold_tokens (128000), service multiplier (0.22), cluster multiplier (0.245)
+  const h = modelsHarness();
+  const base = sampleV2Payload();
+  const cookieSrc = {
+    source_id: "newapi:cookie-relay",
+    kind: "newapi",
+    label: "Cookie Relay",
+    url: "https://cookie.example.test/api/pricing",
+    enabled: true,
+    status: "ok",
+    model_count: 10,
+    currency: "CNY",
+    currency_override: "auto",
+    fiat_per_base_unit: null,
+    effective_unit_scale: 1.0,
+    site_meta: {
+      schema_version: 2,
+      system_name: "Cookie Relay",
+      quota_display_type: "CUSTOM",
+      custom_currency_symbol: "🍪",
+      custom_currency_exchange_rate: 10,
+      recharge_price: 1.0,
+      site_recharge_price: 1.0,
+    },
+  };
+  const payload = sampleV2Payload({
+    sources: [...base.sources, cookieSrc],
+    clusters: base.clusters.map(c => c.cluster_id === "relay-src" ? {...c, newapi_source_id: "newapi:cookie-relay"} : c),
+  });
+  h.sessionStore.setItem("companion-models-pending-tab.v1", "pricing");
+  h.page.mount(h.root);
+  h.requests.find(r => r.route === "model/pricing").resolve(payload);
+  await flush();
+
+  assert.match(h.root.innerHTML, /<input type="number" min="0\.0001" max="100000" step="any" data-pricing-custom-rate-input="newapi:cookie-relay" value="10"/);
+  assert.match(h.root.innerHTML, /<input type="number" min="0" max="100" step="any" data-pricing-cluster-mult-input="relay-src"/);
+
+  h.root.click("[data-pricing-toggle-card]", {pricingToggleCard: "relay-claude"});
+  h.root.click("[data-pricing-rule-mode]", {pricingRuleMode: "relay-claude", mode: "per_tier"});
+  h.root.click("[data-pricing-add-ctx-tier]", {pricingAddCtxTier: "relay-claude"});
+  h.root.click("[data-pricing-add-svc-tier]", {pricingAddSvcTier: "relay-claude"});
+  assert.match(h.root.innerHTML, /<input type="number" min="1" max="1000000000" step="1" data-pricing-ctx-field="threshold_tokens"/);
+  assert.match(h.root.innerHTML, /<input type="number" min="0" max="100" step="any" data-pricing-svc-field="input_multiplier"/);
+  assert.match(h.root.innerHTML, /<input type="number" min="0" max="100" step="any" data-pricing-svc-field="input_cached_multiplier"/);
+  assert.match(h.root.innerHTML, /<input type="number" min="0" max="100" step="any" data-pricing-svc-field="output_multiplier"/);
+  h.page.unmount();
+});

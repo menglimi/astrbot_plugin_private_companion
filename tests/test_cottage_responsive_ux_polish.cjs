@@ -215,6 +215,49 @@ test("poke 2x2 symmetric grid without double dividers, shared CompanionClipboard
   assert.equal((appJs.match(/navigator\.clipboard\.writeText/g) || []).length, 1, "only copyTextSafe fallback may touch navigator.clipboard.writeText");
 });
 
+test("help-entry sidebar footer aligns left with sibling nav links on wide desktop and centers only in collapsed/mobile rail", () => {
+  const helpCss = readPage("help-page.css");
+  // Strip @media (...) { ... } blocks so we inspect top-level (wide desktop) rules cleanly.
+  let depth = 0;
+  let inMedia = false;
+  let topLevel = "";
+  for (let i = 0; i < helpCss.length; i += 1) {
+    if (!inMedia && helpCss.startsWith("@media", i)) {
+      inMedia = true;
+    }
+    const ch = helpCss[i];
+    if (inMedia) {
+      if (ch === "{") depth += 1;
+      else if (ch === "}") {
+        depth -= 1;
+        if (depth === 0) inMedia = false;
+      }
+      continue;
+    }
+    topLevel += ch;
+  }
+  assert.doesNotMatch(
+    topLevel,
+    /#homeShell\s+\.help-entry\s*\{[^}]*justify-content\s*:\s*center/s,
+    "wide-desktop #homeShell .help-entry must inherit left alignment instead of overriding justify-content: center"
+  );
+  assert.doesNotMatch(
+    topLevel,
+    /#homeShell\s+\.help-entry\s*\{[^}]*min-height\s*:\s*42px/s,
+    "wide-desktop #homeShell .help-entry must inherit standard .shell-nav-link row height"
+  );
+  assert.match(
+    helpCss,
+    /@media\s*\(max-width:\s*1120px\)[\s\S]*?#homeShell:not\(\[data-rail="expanded"\]\)\s+\.help-entry\s*\{[^}]*justify-content\s*:\s*center/s,
+    "collapsed tablet icon rail must keep .help-entry centered"
+  );
+  assert.match(
+    helpCss,
+    /@media\s*\(max-width:\s*760px\)[\s\S]*?#homeShell\s+\.rail-foot\s+\.help-entry\s*\{[^}]*justify-content\s*:\s*center/s,
+    "mobile rail footer must keep .help-entry centered"
+  );
+});
+
 test("Playwright Layout Audit (1440x900, 820x1180, 390x844): 0 overlap, 0 overflow, mobile touch targets & 2x2 poke grid", async () => {
   let chromium;
   try { ({ chromium } = require("playwright")); } catch (_) {}
@@ -238,6 +281,17 @@ test("Playwright Layout Audit (1440x900, 820x1180, 390x844): 0 overlap, 0 overfl
         <button type="button" class="shell-nav-link"><span>拓展</span><span class="shell-cep-badge" title="1 个扩展已就绪">1</span></button>
         <button type="button" class="shell-nav-link"><span>治理与维护</span></button>
       </nav>
+      <div class="rail-foot">
+        <button class="shell-nav-link help-entry" type="button" data-shell-section="help" title="我有问题">
+          <svg viewBox="0 0 24 24" aria-hidden="true"></svg><strong>我有问题</strong>
+        </button>
+        <button class="shell-nav-link" id="searchButton" type="button" title="搜索">
+          <svg viewBox="0 0 24 24" aria-hidden="true"></svg><span>搜索</span>
+        </button>
+        <button class="shell-nav-link" data-open-navigation type="button" title="全部功能">
+          <svg viewBox="0 0 24 24" aria-hidden="true"></svg><span>全部功能</span>
+        </button>
+      </div>
     </aside>
     <div class="shell-body">
       <section class="stage-region">
@@ -371,6 +425,28 @@ test("Playwright Layout Audit (1440x900, 820x1180, 390x844): 0 overlap, 0 overfl
         const promptEditor = document.getElementById("sysPromptEditor");
         const ecoBtn = rect(document.querySelector(".qs-exp-eco-jump"));
         const pokeCells = Array.from(document.querySelectorAll("#pokeGrid .host-options-metric")).map(rect);
+        const helpBtn = document.querySelector(".rail-foot .help-entry");
+        const searchBtn = document.querySelector("#searchButton");
+        const helpIcon = helpBtn.querySelector("svg");
+        const searchIcon = searchBtn.querySelector("svg");
+        const helpStyle = getComputedStyle(helpBtn);
+        const helpMetrics = {
+          justifyContent: helpStyle.justifyContent,
+          flexDirection: helpStyle.flexDirection,
+          iconXDiff: Math.abs(helpIcon.getBoundingClientRect().x - searchIcon.getBoundingClientRect().x),
+          heightDiff: Math.abs(helpBtn.getBoundingClientRect().height - searchBtn.getBoundingClientRect().height),
+        };
+        const shell = document.getElementById("homeShell");
+        shell.setAttribute("data-rail", "expanded");
+        const expandedStyle = getComputedStyle(helpBtn);
+        const searchExpandedStyle = getComputedStyle(searchBtn);
+        const helpExpandedMetrics = {
+          justifyContent: expandedStyle.justifyContent,
+          searchJustifyContent: searchExpandedStyle.justifyContent,
+          iconXDiff: Math.abs(helpIcon.getBoundingClientRect().x - searchIcon.getBoundingClientRect().x),
+          heightDiff: Math.abs(helpBtn.getBoundingClientRect().height - searchBtn.getBoundingClientRect().height),
+        };
+        shell.removeAttribute("data-rail");
         return {
           overlap: overlapArea(role, overlay),
           roleRightOverflow: Math.max(0, role.right - scene.right),
@@ -384,6 +460,8 @@ test("Playwright Layout Audit (1440x900, 820x1180, 390x844): 0 overlap, 0 overfl
           ecoBtnHeight: ecoBtn.height,
           ecoBtnRightOverflow: Math.max(0, ecoBtn.right - window.innerWidth),
           pokeColXs: [...new Set(pokeCells.map(c => Math.round(c.x)))],
+          helpMetrics,
+          helpExpandedMetrics,
           docOverflowX: document.documentElement.scrollWidth - window.innerWidth,
         };
       });
@@ -412,6 +490,24 @@ test("Playwright Layout Audit (1440x900, 820x1180, 390x844): 0 overlap, 0 overfl
       }
       if (vp.name === "desktop") {
         assert.equal(metrics.pokeColXs.length, 2, `[desktop] .host-options-metrics-grid.is-two-col must render 2 symmetric columns`);
+        assert.notEqual(metrics.helpMetrics.justifyContent, "center", "[desktop] .help-entry must be left-aligned like sibling rail-foot nav links");
+        assert.ok(metrics.helpMetrics.iconXDiff <= 0.5, `[desktop] .help-entry icon left axis must align with #searchButton (diff=${metrics.helpMetrics.iconXDiff}px)`);
+        assert.ok(metrics.helpMetrics.heightDiff <= 1, `[desktop] .help-entry row height must match #searchButton (diff=${metrics.helpMetrics.heightDiff}px)`);
+      }
+      if (vp.name === "tablet") {
+        assert.equal(metrics.helpMetrics.justifyContent, "center", "[tablet collapsed] .help-entry must remain centered");
+        assert.equal(metrics.helpMetrics.flexDirection, "column", "[tablet collapsed] .help-entry must stack icon+label");
+        assert.notEqual(metrics.helpExpandedMetrics.justifyContent, "center", "[tablet expanded] .help-entry must not be centered");
+        assert.equal(
+          metrics.helpExpandedMetrics.justifyContent,
+          metrics.helpExpandedMetrics.searchJustifyContent,
+          "[tablet expanded] .help-entry must match #searchButton justify-content"
+        );
+        assert.ok(metrics.helpExpandedMetrics.iconXDiff <= 0.5, `[tablet expanded] .help-entry icon axis must align with #searchButton (diff=${metrics.helpExpandedMetrics.iconXDiff}px)`);
+        assert.ok(metrics.helpExpandedMetrics.heightDiff <= 1, `[tablet expanded] .help-entry height must match #searchButton (diff=${metrics.helpExpandedMetrics.heightDiff}px)`);
+      }
+      if (vp.name === "mobile-390") {
+        assert.equal(metrics.helpMetrics.justifyContent, "center", "[mobile-390] .help-entry must remain centered in mobile rail footer");
       }
       await page.close();
     }
