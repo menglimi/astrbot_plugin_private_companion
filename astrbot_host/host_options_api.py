@@ -161,10 +161,25 @@ MODEL_RUNTIME_SPECS = {
     "async_subagent_max_steps": ("runtime", "async_subagent_max_steps", "int", 1, 20, 8),
 }
 MODEL_RUNTIME_FIELDS = frozenset(MODEL_RUNTIME_SPECS)
+GROUP_BANTER_FAST_PATH_SPECS = {
+    "group_banter_fast_path_enabled": ("runtime", "group_banter_fast_path_enabled", "bool", None, None, False),
+    "group_banter_fast_path_provider_id": ("runtime", "group_banter_fast_path_provider_id", "str", 0, 256, ""),
+    "group_banter_fast_path_thinking_mode": (
+        "runtime",
+        "group_banter_fast_path_thinking_mode",
+        "enum",
+        ("inherit", "low", "minimal", "off"),
+        None,
+        "inherit",
+    ),
+    "group_banter_fast_path_max_turns": ("runtime", "group_banter_fast_path_max_turns", "int", 12, 60, 30),
+}
+GROUP_BANTER_FAST_PATH_FIELDS = frozenset(GROUP_BANTER_FAST_PATH_SPECS)
 RESETTABLE_HOST_GROUPS = frozenset((
     "voice",
     "poke",
     "group_tool_budget",
+    "group_banter_fast_path",
     "qq_pre_reply_reaction",
     "qq_emoji_react",
     "laya_runtime",
@@ -233,6 +248,8 @@ def _laya_runtime_value_ok(kind, value, low, high):
         return type(value) is str and value in low
     if kind == "int":
         return type(value) is int and low <= value <= high
+    if kind == "str":
+        return type(value) is str and low <= len(value) <= high
     if type(value) not in (int, float) or not isfinite(value):
         return False
     return (low < value <= high) if kind == "open_unit" else (low <= value <= high)
@@ -302,6 +319,8 @@ class HostOptionsWebAPI:
                 (PREFIX + "/poke", self.poke, ["POST"], "Save received-poke replies"),
                 (PREFIX + "/forward_intake", self.forward_intake, ["POST"], "Save forward intake limits"),
                 (PREFIX + "/group_tool_budget", self.group_tool_budget, ["POST"], "Save group tool step cap"),
+                (PREFIX + "/group_banter_fast_path", self.group_banter_fast_path, ["POST"],
+                 "Save group banter fast-path settings"),
                 (PREFIX + "/qq_pre_reply_reaction", self.qq_pre_reply_reaction, ["POST"],
                  "Save QQ pre-reply reaction settings"),
                 (PREFIX + "/qq_emoji_react", self.qq_emoji_react, ["POST"],
@@ -440,12 +459,14 @@ class HostOptionsWebAPI:
         qq_emoji_react = read_qq_emoji_react_settings({"qq_emoji_react": raw_qq_emoji_react})
         laya_runtime = _laya_runtime_view(config)
         model_runtime = _model_runtime_view(config)
+        group_banter_fast_path = _spec_runtime_view(config, GROUP_BANTER_FAST_PATH_SPECS)
         overrides = {
             "voice": sorted(VOICE_FIELDS.intersection(voice_config)),
             "poke": sorted(POKE_FIELDS.intersection(raw_poke)),
             "qq_pre_reply_reaction": sorted(QQ_REACTION_FIELDS.intersection(raw_qq_reaction)),
             "qq_emoji_react": sorted(QQ_EMOJI_REACT_FIELDS.intersection(raw_qq_emoji_react)),
             "group_tool_budget": sorted(GROUP_TOOL_BUDGET_FIELDS.intersection(runtime_config)),
+            "group_banter_fast_path": _spec_override_fields(config, GROUP_BANTER_FAST_PATH_SPECS),
             "laya_runtime": _spec_override_fields(config, LAYA_RUNTIME_SPECS),
             "model_runtime": _spec_override_fields(config, MODEL_RUNTIME_SPECS),
         }
@@ -491,6 +512,7 @@ class HostOptionsWebAPI:
                    "edit_token": digest([installation_id, "service_balance", balance_config])}
         return {"voice_reply": voice, "poke": poke, "forward_intake": forward_intake,
                 "group_tool_budget": group_tool_budget,
+                "group_banter_fast_path": group_banter_fast_path,
                 "qq_pre_reply_reaction": qq_pre_reply_reaction,
                 "qq_emoji_react": qq_emoji_react,
                 "service_balance": balance,
@@ -505,6 +527,9 @@ class HostOptionsWebAPI:
                                 "forward_intake": digest([installation_id, "forward_intake", forward_intake]),
                                 "group_tool_budget": digest([installation_id, "group_tool_budget", group_tool_budget,
                                                              overrides["group_tool_budget"]]),
+                                "group_banter_fast_path": digest([installation_id, "group_banter_fast_path",
+                                                                  group_banter_fast_path,
+                                                                  overrides["group_banter_fast_path"]]),
                                 "qq_pre_reply_reaction": digest([installation_id, "qq_pre_reply_reaction",
                                                                  qq_pre_reply_reaction,
                                                                  overrides["qq_pre_reply_reaction"]]),
@@ -518,6 +543,7 @@ class HostOptionsWebAPI:
                 "apply_modes": {"voice": "restart_host", "poke": "immediate",
                                 "forward_intake": "immediate_next_input",
                                 "group_tool_budget": "immediate_next_input",
+                                "group_banter_fast_path": "immediate_next_input",
                                 "qq_pre_reply_reaction": "immediate",
                                 "qq_emoji_react": "immediate",
                                 "laya_runtime": "immediate_next_input",
@@ -590,8 +616,8 @@ class HostOptionsWebAPI:
             return outcome_response(Outcome.failed("host_options_save_failed", "the host settings could not be saved"))
 
     def _configure(self, operator, group, data):
-        if group not in {"voice", "poke", "forward_intake", "group_tool_budget", "qq_pre_reply_reaction", "qq_emoji_react",
-                         "laya_runtime", "model_runtime", "balance"}:
+        if group not in {"voice", "poke", "forward_intake", "group_tool_budget", "group_banter_fast_path",
+                         "qq_pre_reply_reaction", "qq_emoji_react", "laya_runtime", "model_runtime", "balance"}:
             raise TaskError("host_options_request_invalid", "unknown host settings group")
         current = self._view()
         token = current["edit_tokens"][group]
@@ -605,6 +631,8 @@ class HostOptionsWebAPI:
             return self._configure_laya_runtime(changes, reset)
         if group == "model_runtime":
             return self._configure_model_runtime(changes, reset)
+        if group == "group_banter_fast_path":
+            return self._configure_group_banter_fast_path(changes, reset)
         allowed = {"voice": VOICE_FIELDS, "poke": POKE_FIELDS,
                    "forward_intake": FORWARD_FIELDS,
                    "group_tool_budget": GROUP_TOOL_BUDGET_FIELDS,
@@ -1097,6 +1125,45 @@ class HostOptionsWebAPI:
 
     async def model_runtime(self):
         return await self._run("model_runtime")
+
+    def _configure_group_banter_fast_path(self, changes, reset=()):
+        if set(changes).union(reset) - GROUP_BANTER_FAST_PATH_FIELDS:
+            raise TaskError("host_options_request_invalid", "only the listed group banter fast-path settings can be changed here")
+        candidate = deepcopy(dict(self.controller.config))
+        for name in reset:
+            section_name, key, *_ = GROUP_BANTER_FAST_PATH_SPECS[name]
+            section = candidate.get(section_name)
+            if type(section) is dict:
+                section.pop(key, None)
+        for name, value in changes.items():
+            section_name, key, kind, low, high, _default = GROUP_BANTER_FAST_PATH_SPECS[name]
+            cleaned = value.strip() if kind == "str" and isinstance(value, str) else value
+            if not _laya_runtime_value_ok(kind, cleaned, low, high):
+                bounds = (
+                    "true or false" if kind == "bool"
+                    else f"one of {', '.join(low)}" if kind == "enum"
+                    else f"a string up to {high} chars" if kind == "str"
+                    else f"an integer between {low} and {high}"
+                )
+                raise TaskError("host_options_invalid", f"{name} must be {bounds}")
+            section = candidate.setdefault(section_name, {})
+            if type(section) is not dict:
+                raise TaskError("host_options_invalid", f"the {section_name} settings section has an invalid shape")
+            section[key] = cleaned
+        save = getattr(self.controller, "save_plugin_config", None)
+        if not callable(save):
+            raise TaskError("host_options_save_unavailable", "restart with Dashboard configuration support")
+        save(candidate)
+        refresh = getattr(self.controller, "refresh_settings", None)
+        if callable(refresh):
+            refresh()
+        settings_error = getattr(self.controller, "settings_error", None)
+        if settings_error is not None:
+            raise TaskError(settings_error.code, str(settings_error))
+        return {"saved": True, "apply_mode": "immediate_next_input", **self._view()}
+
+    async def group_banter_fast_path(self):
+        return await self._run("group_banter_fast_path")
 
     async def balance(self):
         return await self._run("balance")

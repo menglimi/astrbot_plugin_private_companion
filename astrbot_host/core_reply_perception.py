@@ -3552,6 +3552,22 @@ async def inject_core_reply_perception_context(event, request, *, native_context
 
     if application is not None:
         try:
+            _maybe_apply_group_banter_fast_path(
+                event,
+                request,
+                state=state,
+                prepared=prepared,
+                details=wire_details,
+                native_context=native_context,
+                application=application,
+                parts=parts,
+                use_scene=use_scene,
+                reply_temp_hint=reply_temp_hint,
+            )
+        except Exception as error:
+            state.pop("_group_banter_fast_path", None)
+            logger.debug("[CompanionV2] 群聊轻快纯聊通道评估降级 error_type=%s", type(error).__name__)
+        try:
             from companion_v2.conversation.live_injection_inspector import record_core_reply_live_injection
             record_core_reply_live_injection(
                 application, request, prepared, wire_details if text else None,
@@ -3559,6 +3575,237 @@ async def inject_core_reply_perception_context(event, request, *, native_context
             )
         except Exception:
             pass
+
+
+def group_banter_zero_tool_wire_config(event) -> dict | None:
+    """Return active Banter Fast-Path metadata when true 0-tool wire mode is enabled on *event*."""
+    getter = getattr(event, "get_extra", None)
+    if not callable(getter):
+        return None
+    try:
+        core_ctx = getter(CORE_REPLY_CONTEXT_EXTRA)
+    except Exception:
+        return None
+    meta = core_ctx.get("_group_banter_fast_path") if isinstance(core_ctx, Mapping) else None
+    if isinstance(meta, dict) and meta.get("active") is True and meta.get("zero_tool_wire") is True:
+        return meta
+    return None
+
+
+def is_group_banter_zero_tool_mode(event) -> bool:
+    """Return True only for Mode 2 (independent fast provider true 0-tool wire mode)."""
+    return group_banter_zero_tool_wire_config(event) is not None
+
+
+def _maybe_apply_group_banter_fast_path(
+    event,
+    request,
+    *,
+    state: dict,
+    prepared: Mapping[str, Any],
+    details: Mapping[str, Any] | None,
+    native_context=None,
+    application=None,
+    parts: list | None = None,
+    use_scene: bool = False,
+    reply_temp_hint: str = "",
+) -> bool:
+    """Apply the opt-in Group Banter Fast-Path when Laya confirms pure casual banter.
+
+    Mode 1 (``same_model_low_thinking``, ``provider_id == ""``):
+        Never mutates ``request.system_prompt``, ``request.func_tool``, ``request.contexts``,
+        or Zone-C parts; only records ``thinking_mode`` so the flagship model keeps 100%
+        KV-cache prefix stability (identical ``system_hash`` and ``tools_hash``).
+    Mode 2 (``independent_fast_provider``, ``provider_id != ""``):
+        Switches to a verified independent fast provider with compact 4-line banter contract,
+        stripped deferred-tool/skills XML blocks, ``func_tool = None``, and read-only outbound
+        wire history slicing (zero in-place ``request.contexts`` mutation).
+    """
+    from companion_v2.conversation.group_banter_fast_path import (
+        GROUP_BANTER_FAST_SYSTEM,
+        GROUP_BANTER_MODE_INDEPENDENT_PROVIDER,
+        GROUP_BANTER_MODE_SAME_MODEL,
+        GroupBanterFastPathConfig,
+        _ALLOWED_BANTER_POSTURES,
+        _ALLOWED_MEMORY_NEEDS,
+        _BLOCKED_GROUP_MOODS,
+        evaluate_group_banter_fast_path,
+        slim_group_banter_details,
+        strip_banter_tool_prompt_blocks,
+    )
+
+    raw_cfg = prepared.get("group_banter_fast_path_config")
+    if isinstance(raw_cfg, GroupBanterFastPathConfig):
+        cfg = raw_cfg
+    elif isinstance(raw_cfg, Mapping):
+        cfg = GroupBanterFastPathConfig.from_mapping(raw_cfg)
+    else:
+        app_cfg = getattr(application, "config", None) if application is not None else None
+        cfg = GroupBanterFastPathConfig.from_mapping(app_cfg if isinstance(app_cfg, Mapping) else None)
+
+    scope_kind = str(prepared.get("channel") or "").strip().lower()
+    if not scope_kind:
+        ctx_scope = getattr(getattr(prepared.get("context"), "scope", None), "kind", None)
+        scope_kind = "group" if ctx_scope is ScopeKind.GROUP else "private"
+
+    has_uncaptioned_media = bool(
+        getattr(request, "image_urls", None)
+        or getattr(request, "audio_urls", None)
+        or (isinstance(details, Mapping) and "image_reference_material" in details)
+    )
+    laya_dec = prepared.get("laya_decision")
+    applied = laya_dec.get("applied_decision") if isinstance(laya_dec, Mapping) else None
+    reply_form = str(applied.get("reply_form") or "").strip().lower() if isinstance(applied, Mapping) else ""
+    requires_non_text = reply_form in {"voice", "text_voice", "image"}
+
+    steering_handle = prepared.get("steering_handle") or state.get("steering_handle")
+    if steering_handle is None:
+        try:
+            from .core_reply_steering import get_steering_handle
+            steering_handle = get_steering_handle(event)
+        except Exception:
+            steering_handle = None
+    is_steering_rerun = bool(
+        prepared.get("steering_rerun")
+        or state.get("steering_rerun")
+        or (steering_handle is not None and int(getattr(steering_handle, "interrupt_count", 0) or 0) > 0)
+    )
+    if "steering_initial_was_banter" in prepared:
+        initial_was_banter = prepared.get("steering_initial_was_banter") is True
+    else:
+        initial_was_banter = bool(
+            state.get("steering_initial_was_banter") is True
+            or (steering_handle is not None and getattr(steering_handle, "initial_was_banter", False) is True)
+        )
+        if is_steering_rerun and not initial_was_banter:
+            init_posture = str(
+                prepared.get("steering_initial_posture")
+                or prepared.get("initial_posture")
+                or (getattr(steering_handle, "initial_posture", "") if steering_handle is not None else "")
+                or ""
+            ).strip().lower()
+            init_recall = str(
+                prepared.get("steering_initial_recall_need")
+                or prepared.get("initial_recall_need")
+                or (getattr(steering_handle, "initial_recall_need", "") if steering_handle is not None else "")
+                or ""
+            ).strip().lower()
+            init_mood = str(
+                prepared.get("steering_initial_group_mood")
+                or prepared.get("initial_group_mood")
+                or (getattr(steering_handle, "initial_group_mood", "") if steering_handle is not None else "")
+                or ""
+            ).strip().lower()
+            if (
+                init_posture in _ALLOWED_BANTER_POSTURES
+                and init_recall in _ALLOWED_MEMORY_NEEDS
+                and init_mood not in _BLOCKED_GROUP_MOODS
+            ):
+                initial_was_banter = True
+
+    decision = evaluate_group_banter_fast_path(
+        cfg,
+        scope_kind=scope_kind,
+        turn_intent_bundle=prepared.get("laya_turn_bundle") or prepared.get("turn_intent_bundle"),
+        has_uncaptioned_media=has_uncaptioned_media,
+        is_command=bool(state.get("_functional_command_active")),
+        has_active_task=bool(state.get("_active_subagent_task")),
+        requires_non_text_reply=requires_non_text,
+        steering_rerun=is_steering_rerun,
+        initial_was_banter=initial_was_banter,
+    )
+    if not decision.use_fast_path:
+        state.pop("_group_banter_fast_path", None)
+        return False
+
+    effective_mode = decision.mode
+    effective_provider_id = decision.provider_id
+    if effective_mode == GROUP_BANTER_MODE_INDEPENDENT_PROVIDER:
+        from .live_provider_catalog import get_live_provider
+
+        if get_live_provider(native_context, effective_provider_id, kind="text") is None:
+            logger.warning(
+                "[CompanionV2] 群聊纯聊独立快模型 provider=%s 未找到，降级为同模型模式",
+                effective_provider_id,
+            )
+            effective_mode = GROUP_BANTER_MODE_SAME_MODEL
+            effective_provider_id = ""
+
+    zero_tool_wire = effective_mode == GROUP_BANTER_MODE_INDEPENDENT_PROVIDER
+
+    if zero_tool_wire:
+        # Mode 2 (Independent Fast Provider): compact 4-line banter contract + strip host
+        # tool/skills XML instructions + zero tools. History slicing runs strictly as a
+        # read-only outbound wire projection (NEVER mutates request.contexts in place).
+        prompt = getattr(request, "system_prompt", "") or ""
+        prev_policy = state.get("_perception_policy")
+        if isinstance(prev_policy, str) and prev_policy and prev_policy in prompt:
+            prompt = prompt.replace(prev_policy, "", 1).rstrip()
+        ext_prefix = state.get("_extension_prefix", "")
+        if isinstance(ext_prefix, str) and ext_prefix and ext_prefix in prompt:
+            prompt = prompt.replace(ext_prefix, "", 1).rstrip()
+        prompt = strip_banter_tool_prompt_blocks(prompt)
+        fast_block = "\n\n" + GROUP_BANTER_FAST_SYSTEM
+        if fast_block not in prompt:
+            prompt = prompt.rstrip() + fast_block
+        replacement_parts = None
+        if isinstance(details, Mapping) and isinstance(parts, list):
+            slimmed = slim_group_banter_details(details)
+            from astrbot.core.agent.message import TextPart
+            previous_prefixes = (_CONTEXT_PREFIX, _SCENE_PREFIX, "【本轮情绪底色】")
+            replacement_parts = [part for part in parts if not temporary_text(part).startswith(previous_prefixes)]
+            rebuilt = ""
+            if slimmed:
+                if use_scene:
+                    from .core_reply_zone_c_delta import render_companion_scene
+                    rebuilt = render_companion_scene(
+                        slimmed,
+                        reply_temperature_hint=reply_temp_hint,
+                        turn_notes=None,
+                    )
+                else:
+                    rebuilt = (
+                        _CONTEXT_PREFIX
+                        + json.dumps(slimmed, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+                        + _CONTEXT_SUFFIX
+                    )
+            if rebuilt:
+                replacement_parts.append(TextPart(text=rebuilt).mark_as_temp())
+
+        # Finish all fallible rendering before replacing the original request.
+        request.system_prompt = prompt
+        if hasattr(request, "func_tool"):
+            request.func_tool = None
+        if replacement_parts is not None:
+            parts[:] = replacement_parts
+        state.pop("_extension_prefix", None)
+        state["_perception_policy"] = fast_block
+
+    if steering_handle is not None and not is_steering_rerun:
+        try:
+            setattr(steering_handle, "initial_was_banter", True)
+        except Exception:
+            pass
+
+    state["_group_banter_fast_path"] = {
+        "active": True,
+        "mode": effective_mode,
+        "zero_tool_wire": zero_tool_wire,
+        "reason": decision.reason,
+        "thinking_mode": decision.thinking_mode,
+        "provider_id": effective_provider_id,
+        "max_turns": decision.max_turns,
+    }
+    if native_context is not None:
+        state["_native_context"] = native_context
+    logger.info(
+        "[CompanionV2] 群聊轻快纯聊通道命中 mode=%s thinking_mode=%s provider=%s max_turns=%d",
+        effective_mode,
+        decision.thinking_mode,
+        effective_provider_id or "inherit",
+        decision.max_turns,
+    )
+    return True
 
 
 async def _compute_reply_temperature_hint(prepared, application, query_text, *, event=None) -> str:

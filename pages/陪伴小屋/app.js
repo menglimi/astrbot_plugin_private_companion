@@ -8347,6 +8347,7 @@ const configSearchLocations={
   poke:{next:'manage',tab:'expression',subtab:'platform',expressionModule:'expression-platform',root:'#pokePolicyWorkspace'},
   forward_intake:{next:'manage',tab:'understanding',understandingTab:'forwards',root:'#forwardIntakeWorkspace'},
   group_tool_budget:{next:'manage',tab:'decision',decisionView:'tempo',root:'#groupToolBudgetWorkspace'},
+  group_banter_fast_path:{next:'manage',tab:'decision',decisionView:'tempo',root:'#groupToolBudgetWorkspace'},
   qzone:{next:'manage',tab:'action',root:'#qzoneConfigWorkspace'},
 };
 function contactSearchView(entry){

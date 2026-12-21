@@ -2,6 +2,7 @@
 
 import asyncio
 from contextlib import aclosing
+import inspect
 import logging
 from pathlib import Path
 import re
@@ -122,6 +123,16 @@ def restore_core_tool_dispatch(event, run_context=None):
     runner = state["runner"]
     if "budget_max" in state:
         runner._step_budget_max = state["budget_max"]
+    saved_providers = state.pop("_saved_fast_path_providers", None)
+    if isinstance(saved_providers, dict):
+        for attr_name, (had_attr, old_val) in saved_providers.items():
+            try:
+                if had_attr:
+                    setattr(runner, attr_name, old_val)
+                elif hasattr(runner, attr_name):
+                    delattr(runner, attr_name)
+            except Exception:
+                pass
     for name, (had_local, old_local, wrapper) in state["methods"].items():
         try:
             if getattr(runner, name, None) is wrapper:
@@ -158,6 +169,83 @@ def observe_core_tool_dispatch_begin(event, run_context, *, on_failure=None):
     original_consume = getattr(runner, "_consume_follow_up_notice", None)
     original_append_follow_ups = getattr(runner, "_append_pending_follow_ups", None)
     original_prepare_tool_result = getattr(runner, "prepare_tool_result", None)
+    original_model_arguments = getattr(runner, "_model_arguments", None)
+
+    core_ctx = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+    fast_path_meta = core_ctx.get("_group_banter_fast_path") if isinstance(core_ctx, dict) else None
+    fast_path_active = isinstance(fast_path_meta, dict) and fast_path_meta.get("active") is True
+    fast_thinking_mode = (
+        str(fast_path_meta.get("thinking_mode") or "inherit").strip().lower()
+        if fast_path_active
+        else "inherit"
+    )
+    fast_provider_id = (
+        str(fast_path_meta.get("provider_id") or "").strip()
+        if fast_path_active
+        else ""
+    )
+    # Mode 1 (same flagship model, provider_id=="") preserves tools & KV prefix verbatim;
+    # Mode 2 (independent fast provider) enforces true 0-tool wire arguments.
+    fast_zero_tool = bool(
+        fast_path_active
+        and (
+            fast_path_meta.get("zero_tool_wire") is True
+            if "zero_tool_wire" in fast_path_meta
+            else bool(fast_provider_id)
+        )
+    )
+
+    def _provider_accepts_reasoning_effort(provider_obj) -> bool:
+        for fn_name in ("text_chat_stream", "text_chat"):
+            fn = getattr(provider_obj, fn_name, None)
+            if not callable(fn):
+                continue
+            try:
+                sig = inspect.signature(fn)
+            except (TypeError, ValueError):
+                continue
+            for param in sig.parameters.values():
+                if param.kind is inspect.Parameter.VAR_KEYWORD or param.name == "reasoning_effort":
+                    return True
+        return False
+
+    fast_provider_switched = None
+    if fast_zero_tool and fast_provider_id:
+        from .live_provider_catalog import get_live_provider
+
+        fast_provider_switched = get_live_provider(core_ctx.get("_native_context"), fast_provider_id, kind="text")
+
+    def project_banter_arguments(active_provider, payload, *, include_model):
+        if fast_path_active and isinstance(payload, dict):
+            if fast_zero_tool:
+                payload["func_tool"] = None
+            if fast_provider_switched is not None and active_provider is fast_provider_switched:
+                if include_model:
+                    get_model = getattr(fast_provider_switched, "get_model", None)
+                    try:
+                        target_model = get_model() if callable(get_model) else None
+                    except Exception:
+                        target_model = None
+                    if isinstance(target_model, str) and target_model.strip():
+                        payload["model"] = target_model.strip()
+                    else:
+                        payload.pop("model", None)
+                else:
+                    payload.pop("model", None)
+            if (
+                fast_thinking_mode in {"low", "minimal", "off"}
+                and _provider_accepts_reasoning_effort(active_provider)
+            ):
+                # OpenAI-compatible & Ollama endpoints expect "none" rather than "off";
+                # Gemini accepts both "OFF" and "NONE" natively.
+                wire_effort = "none" if fast_thinking_mode == "off" else fast_thinking_mode
+                payload["reasoning_effort"] = wire_effort
+        return payload
+
+    def wrapped_model_arguments(active_provider, func_tool, *, include_model=True):
+        effective_tools = None if fast_zero_tool else func_tool
+        payload = original_model_arguments(active_provider, effective_tools, include_model=include_model)
+        return project_banter_arguments(active_provider, payload, include_model=include_model)
 
     def consume_follow_up():
         # A later tool in this batch can still choose to listen. Do not mark new
@@ -376,6 +464,15 @@ def observe_core_tool_dispatch_begin(event, run_context, *, on_failure=None):
 
     event.set_extra(CORE_TOOL_DISPATCH_EXTRA, state)
     try:
+        if fast_provider_switched is not None and fast_provider_switched is not getattr(runner, "provider", None):
+            saved_providers = {}
+            state["_saved_fast_path_providers"] = saved_providers
+            for attr_name in ("provider", "_configured_provider"):
+                if attr_name == "_configured_provider" and not hasattr(runner, attr_name):
+                    continue
+                had_attr = attr_name in getattr(runner, "__dict__", {})
+                saved_providers[attr_name] = (had_attr, getattr(runner, attr_name, None))
+                setattr(runner, attr_name, fast_provider_switched)
         wrappers = [("_handle_function_tools", bound_tools), ("step", observed_step)]
         if callable(original_fallback):
             wrappers.append(("_iter_llm_responses_with_fallback", observed_fallback))
@@ -385,6 +482,10 @@ def observe_core_tool_dispatch_begin(event, run_context, *, on_failure=None):
             wrappers.append(("_append_pending_follow_ups", append_pending_follow_ups))
         if callable(original_prepare_tool_result):
             wrappers.append(("prepare_tool_result", prepared_tool_result))
+        if fast_path_active and callable(original_model_arguments):
+            wrappers.append(("_model_arguments", wrapped_model_arguments))
+        elif fast_path_active:
+            state["project_banter_arguments"] = project_banter_arguments
         for name, wrapper in wrappers:
             local = getattr(runner, "__dict__", {})
             state["methods"][name] = (name in local, local.get(name), wrapper)

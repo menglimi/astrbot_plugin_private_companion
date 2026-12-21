@@ -313,6 +313,22 @@ PLUGIN_CONFIG_ALIASES: dict[str, tuple[str, ...]] = {
         "按需加载工具", "延迟工具发现", "延迟工具检索", "群聊延迟工具", "KV 缓存安全工具",
         "companion_tool_search", "group_tool_discovery_enabled",
     ),
+    "runtime.group_banter_fast_path_enabled": (
+        "群聊轻快纯聊通道", "轻快纯聊", "纯聊通道", "群聊纯聊加速", "零工具闲聊通道", "群聊快速闲聊",
+        "group_banter_fast_path_enabled",
+    ),
+    "runtime.group_banter_fast_path_provider_id": (
+        "群聊轻快纯聊独立模型", "纯聊独立快模型", "轻快纯聊模型", "纯聊模型ID",
+        "group_banter_fast_path_provider_id",
+    ),
+    "runtime.group_banter_fast_path_thinking_mode": (
+        "群聊轻快纯聊思考档位", "纯聊思考档位", "纯聊低思考", "轻快纯聊推理强度",
+        "group_banter_fast_path_thinking_mode",
+    ),
+    "runtime.group_banter_fast_path_max_turns": (
+        "群聊轻快纯聊保留轮数", "纯聊保留轮数", "纯聊历史窗口", "轻快纯聊轮数",
+        "group_banter_fast_path_max_turns",
+    ),
     "runtime.pre_first_token_steering_enabled": (
         "首字发出前实时补话打断", "实时打断", "思考中补话", "steering", "中途改口",
         "首字前打断", "补话合并", "pre_first_token_steering_enabled",
@@ -479,6 +495,17 @@ def resolve_plugin_config_meta(path: str) -> ConfigSearchMeta | None:
     direct = PLUGIN_CONFIG_META.get(path)
     if direct is not None:
         return direct
+    if path.startswith("runtime.group_banter_fast_path_"):
+        field = path.split(".", 1)[1]
+        return ConfigSearchMeta(
+            canonical_key=path,
+            ui_surface="cottage_control",
+            route=RouteSpec(
+                tab="decision", decision_view="tempo", root="#groupToolBudgetWorkspace",
+                target_field=field,
+                selector=f'#groupToolBudgetWorkspace [data-search-key="runtime.{field}"], #groupToolBudgetWorkspace [data-wb-field="{field}"], #groupBanterFastPathSection',
+            ),
+        )
     if path.startswith("runtime.async_subagent_"):
         return ConfigSearchMeta(
             canonical_key=path,

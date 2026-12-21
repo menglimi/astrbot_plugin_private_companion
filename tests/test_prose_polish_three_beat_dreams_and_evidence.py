@@ -102,7 +102,7 @@ class TieredEvidenceAndNaturalProseTests(unittest.TestCase):
         self.assertIn("反戳", MODEL_REPLY_PROMPT)
         self.assertIn("傲娇", MODEL_REPLY_PROMPT)
         poke_src = inspect.getsource(PokeReplyModel)
-        self.assertIn("轻轻戳了你一下", poke_src)
+        self.assertIn("刚刚戳了你一下", poke_src)
         self.assertNotIn("收到了一次戳一戳提示", poke_src)
 
         # 3. balance_events.py + prompts.py + scheduling.py: factual operational alerts by default,
