@@ -1434,21 +1434,97 @@
       },
       "kv_history_compaction_enabled": {
         "description": "启用已完成历史轮次阶梯批量压缩",
-        "hint": "默认关闭。开启后仅按完整会话轮次对已完成历史执行 20% 阶梯批量压缩，将较早摘录作为对话材料呈现并保护前缀缓存与工具调用配对，不改动当前进行中轮次与已落库历史。",
+        "hint": "默认关闭（也可直接通过下方私聊/群聊独立开关分别开启）。开启后仅在出站视图按完整会话轮次整理较早历史，默认按当前模型上下文上限自动触发（如 1M 模型不提前人为截断），不改动当前进行中轮次与已落库历史。",
         "type": "bool",
         "default": false
       },
+      "kv_history_compaction_private_enabled": {
+        "description": "私聊独立启用历史对话压缩",
+        "hint": "默认关闭。可单独为私聊开启，不影响群聊开关；默认按当前模型上下文上限自动触发，保留长时私聊深度沉浸感。",
+        "type": "bool",
+        "default": false
+      },
+      "kv_history_compaction_group_enabled": {
+        "description": "群聊独立启用历史对话压缩",
+        "hint": "默认关闭。可单独为群聊开启，不影响私聊体验；默认按当前模型上下文上限自动触发，也可按需自设群聊上限保持轻盈。",
+        "type": "bool",
+        "default": false
+      },
+      "kv_history_compaction_mode": {
+        "description": "历史对话压缩模式",
+        "hint": "默认 warm_llm：在主回复完成后后台异步复用热前缀 KV 缓存生成六维中文陪伴摘要（氛围情绪/话题/人物背景/进展/未完/约定），不阻塞回复并在下一轮无感切换；选择 extractive 则使用零额外调用的本地原文摘录。",
+        "type": "string",
+        "options": [
+          "warm_llm",
+          "extractive"
+        ],
+        "default": "warm_llm"
+      },
+      "kv_history_compaction_trigger_ratio": {
+        "description": "按模型上下文上限自动触发压缩比例",
+        "hint": "默认 0.75（默认按当前模型上下文上限自动触发，如 1M 模型约 750K tokens、128K 模型约 96K tokens 才触发，不提前人为截断，同时早于宿主阻塞压缩保护落库历史）。",
+        "type": "float",
+        "default": 0.75,
+        "min": 0.3,
+        "max": 0.95
+      },
+      "kv_history_compaction_private_max_messages": {
+        "description": "私聊手动消息数上限（0=跟随模型上限）",
+        "hint": "默认 0（按当前模型上下文上限自动触发，不提前人为截断）；设为大于 0 的整数时，私聊已完成消息数达到该值也会触发压缩。",
+        "type": "int",
+        "default": 0,
+        "min": 0,
+        "max": 2000
+      },
+      "kv_history_compaction_private_max_chars": {
+        "description": "私聊手动字符数上限（0=跟随模型上限）",
+        "hint": "默认 0（按当前模型上下文上限自动触发，不提前人为截断）；设为大于 0 的整数时，私聊已完成字符数达到该值也会触发压缩。",
+        "type": "int",
+        "default": 0,
+        "min": 0,
+        "max": 4000000
+      },
+      "kv_history_compaction_group_max_messages": {
+        "description": "群聊手动消息数上限（0=跟随模型上限）",
+        "hint": "默认 0（按当前模型上下文上限自动触发，不提前人为截断）；若希望群聊更轻量省流量，可按需自设（例如 60）。",
+        "type": "int",
+        "default": 0,
+        "min": 0,
+        "max": 2000
+      },
+      "kv_history_compaction_group_max_chars": {
+        "description": "群聊手动字符数上限（0=跟随模型上限）",
+        "hint": "默认 0（按当前模型上下文上限自动触发，不提前人为截断）；若希望群聊更轻量省流量，可按需自设（例如 36000）。",
+        "type": "int",
+        "default": 0,
+        "min": 0,
+        "max": 4000000
+      },
+      "kv_history_compaction_provider_id": {
+        "description": "历史压缩专用模型 Provider ID（留空复用主模型）",
+        "hint": "默认留空：自动复用当前主回复模型，直接命中 95%+ 热前缀 KV 缓存；仅当你希望指定独立低价模型生成摘要时填写 AstrBot Provider ID。",
+        "type": "string",
+        "default": ""
+      },
+      "kv_history_compaction_timeout_seconds": {
+        "description": "后台热前缀摘要超时秒数",
+        "hint": "仅在 warm_llm 模式下生效（默认 45 秒）。超时会静默保留当前对话原样，绝不阻塞或中断正常聊天回复。",
+        "type": "float",
+        "default": 45.0,
+        "min": 5.0,
+        "max": 180.0
+      },
       "kv_history_compaction_max_messages": {
-        "description": "历史阶梯压缩触发消息数上限",
-        "hint": "仅在启用历史轮次阶梯批量压缩时生效。已完成历史消息数达到该阈值时触发单次批量压缩。",
+        "description": "摘录/兜底模式触发消息数上限",
+        "hint": "仅在 extractive 摘录模式（或无在线模型兜底）下生效。warm_llm 模式默认按当前模型上下文上限自动触发，不受此旧值限制。",
         "type": "int",
         "default": 40,
         "min": 2,
         "max": 500
       },
       "kv_history_compaction_max_chars": {
-        "description": "历史阶梯压缩触发字符数上限",
-        "hint": "仅在启用历史轮次阶梯批量压缩时生效。已完成历史总字符数达到该阈值时触发单次批量压缩。",
+        "description": "摘录/兜底模式触发字符数上限",
+        "hint": "仅在 extractive 摘录模式（或无在线模型兜底）下生效。warm_llm 模式默认按当前模型上下文上限自动触发，不受此旧值限制。",
         "type": "int",
         "default": 24000,
         "min": 500,
@@ -1456,7 +1532,7 @@
       },
       "kv_history_compaction_step_ratio": {
         "description": "历史阶梯压缩保留比例",
-        "hint": "仅在启用历史轮次阶梯批量压缩时生效。触发压缩后保留最近已完成历史的比例（默认 0.2，即 20% 阶梯保留），且完整保留工具调用配对。",
+        "hint": "仅在启用历史轮次压缩时生效。触发压缩后保留最近已完成历史的比例（默认 0.2，即 20% 阶梯保留），且完整保留工具调用配对。",
         "type": "float",
         "default": 0.2,
         "min": 0.05,

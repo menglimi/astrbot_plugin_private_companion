@@ -5629,6 +5629,10 @@ class PrivateCompanionV2StagingPlugin(Star):
             except Exception as error:
                 logger.warning("[CompanionV2] %s停机清理失败 error_type=%s", label, type(error).__name__)
 
+        compaction = getattr(self, "_core_wire_compaction_runtime", None)
+        if compaction is not None:
+            await _run_cleanup("历史压缩", compaction.shutdown_warm_compaction)
+
         dsh_tasks = getattr(self, "_dsh_tasks", None)
         self._dsh_tasks = None
         if dsh_tasks is not None:
