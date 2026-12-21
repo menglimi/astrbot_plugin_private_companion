@@ -445,6 +445,77 @@ class GroupBanterFastPathHostIntegrationTests(unittest.TestCase):
         self.assertEqual(state["_group_banter_fast_path"]["provider_id"], "deepseek-fast")
         self.assertEqual(state["_group_banter_fast_path"]["max_turns"], 24)
 
+    def test_host_options_api_reads_saves_and_resets_group_banter_fast_path(self):
+        import json
+        from astrbot_host.host_options_api import HostOptionsWebAPI
+
+        config = {"voice_reply": {"enabled": False}, "poke": {}, "runtime": {}}
+        saved = []
+
+        def _save(candidate):
+            saved.append(candidate)
+            config.clear()
+            config.update(candidate)
+
+        controller = NS(
+            config=config,
+            runtime=NS(installation_id="banter-host-inst"),
+            _control_lock=asyncio.Lock(),
+            _terminated=False,
+            now=lambda: None,
+            save_plugin_config=_save,
+            refresh_settings=lambda: None,
+            settings_error=None,
+            poke_policy=None,
+            settings=NS(),
+            session=NS(),
+            last_session=None,
+        )
+        api = HostOptionsWebAPI(controller)
+
+        async def _call(name, body=None):
+            payload = json.dumps(body or {}, ensure_ascii=False).encode("utf-8")
+            req_obj = NS(username="administrator", query={}, body=AsyncMock(return_value=payload))
+            with patch("astrbot_host.host_options_api.request", req_obj), \
+                 patch("astrbot_host.host_options_api.require_management_operator", return_value=object()):
+                return await getattr(api, name)()
+
+        async def _run():
+            snap = await _call("status")
+            self.assertEqual(snap["status"], "ok")
+            data = snap["data"]
+            self.assertEqual(data["group_banter_fast_path"]["group_banter_fast_path_enabled"], False)
+            self.assertEqual(data["group_banter_fast_path"]["group_banter_fast_path_thinking_mode"], "inherit")
+            self.assertEqual(data["group_banter_fast_path"]["group_banter_fast_path_provider_id"], "")
+            self.assertEqual(data["group_banter_fast_path"]["group_banter_fast_path_max_turns"], 30)
+
+            res = await _call("group_banter_fast_path", {
+                "edit_token": data["edit_tokens"]["group_banter_fast_path"],
+                "changes": {
+                    "group_banter_fast_path_enabled": True,
+                    "group_banter_fast_path_thinking_mode": "low",
+                    "group_banter_fast_path_provider_id": "deepseek/flash",
+                    "group_banter_fast_path_max_turns": 24,
+                },
+            })
+            self.assertEqual(res["status"], "ok", res)
+            updated = res["data"]["group_banter_fast_path"]
+            self.assertTrue(updated["group_banter_fast_path_enabled"])
+            self.assertEqual(updated["group_banter_fast_path_thinking_mode"], "low")
+            self.assertEqual(updated["group_banter_fast_path_provider_id"], "deepseek/flash")
+            self.assertEqual(updated["group_banter_fast_path_max_turns"], 24)
+            self.assertEqual(config["runtime"]["group_banter_fast_path_provider_id"], "deepseek/flash")
+
+            reset_res = await _call("group_banter_fast_path", {
+                "edit_token": res["data"]["edit_tokens"]["group_banter_fast_path"],
+                "changes": {},
+                "reset": ["group_banter_fast_path_provider_id"],
+            })
+            self.assertEqual(reset_res["status"], "ok", reset_res)
+            self.assertNotIn("group_banter_fast_path_provider_id", config["runtime"])
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

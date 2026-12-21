@@ -12,7 +12,7 @@ window.CompanionHostOptionsPage = (() => {
     host_options_unavailable: "插件设置暂时不可读取。",
   };
   const state = {voice: null, poke: null, qqPreReplyReaction: null, qqEmojiReact: null, forwardIntake: null, forwardBounds: {},
-    groupToolBudget: null, groupToolBudgetBounds: {max_steps: 256},
+    groupToolBudget: null, groupToolBudgetBounds: {max_steps: 256}, groupBanterFastPath: null,
     editTokens: {}, applyModes: {}, loading: false,
     error: "", notices: {}, roots: [], generation: 0, saving: ""};
   let listeners = [];
@@ -488,13 +488,90 @@ window.CompanionHostOptionsPage = (() => {
     </section>`;
   }
 
+  const BANTER_THINKING_OPTIONS = [
+    ["inherit", "沿用模型默认思考档位"],
+    ["low", "低思考档（推荐，兼顾灵动与延迟）"],
+    ["minimal", "极简思考档"],
+    ["off", "关闭思考（纯直出）"],
+  ];
+
+  function renderGroupBanterFastPath() {
+    const value = state.groupBanterFastPath;
+    if (state.loading && !value) return '<p class="host-options-empty" role="status">正在读取群聊轻快纯聊通道设置…</p>';
+    if (!value) return "";
+    const enabled = value.group_banter_fast_path_enabled === true;
+    const providerId = String(value.group_banter_fast_path_provider_id || "");
+    const thinkingMode = String(value.group_banter_fast_path_thinking_mode || "inherit");
+    const maxTurns = Number.isInteger(Number(value.group_banter_fast_path_max_turns))
+      ? Number(value.group_banter_fast_path_max_turns) : 30;
+    return `<section id="groupBanterFastPathSection" class="host-options-panel" aria-label="群聊轻快纯聊通道">
+      <header class="host-options-heading">
+        <div>
+          <span class="host-options-eyebrow">群聊低延迟纯聊</span>
+          <h3>群聊轻快纯聊通道</h3>
+          <p>仅对 Laya 判定为轻松闲聊/玩梗、且不需要工具或深记忆的群聊轮次生效：100% 保留角色人设，跳过冗长工具协议并支持低思考档或独立快模型分流。</p>
+        </div>
+        <span class="host-options-scope-badge">全局设置 · 下轮生效</span>
+      </header>
+      <form data-host-form="group_banter_fast_path" novalidate>
+        <label class="host-options-row">
+          <span class="host-options-copy">
+            <strong>启用群聊轻快纯聊通道</strong>
+            <small>默认关闭；开启后轻松接梗轮次走 0 工具极简纯聊契约，严肃话题、求助、发图或需要查记忆时自动回退完整通道。</small>
+          </span>
+          <span class="host-options-switch">
+            <input type="checkbox" role="switch" name="group_banter_fast_path_enabled"
+              data-wb-field="group_banter_fast_path_enabled" data-search-key="runtime.group_banter_fast_path_enabled"
+              ${enabled ? "checked" : ""}>
+            <span>${enabled ? "已开启" : "已关闭"}</span>
+          </span>
+        </label>
+        <label class="host-options-row">
+          <span class="host-options-copy">
+            <strong>纯聊通道思考强度档位</strong>
+            <small>控制纯聊轮次的推理思考深度；推荐「低思考档（low）」在主模型上获得更快接梗速度。</small>
+          </span>
+          <select class="host-options-select" name="group_banter_fast_path_thinking_mode"
+            data-wb-field="group_banter_fast_path_thinking_mode" data-search-key="runtime.group_banter_fast_path_thinking_mode">
+            ${BANTER_THINKING_OPTIONS.map(([val, label]) => `<option value="${esc(val)}" ${thinkingMode === val ? "selected" : ""}>${esc(label)}</option>`).join("")}
+          </select>
+        </label>
+        <label class="host-options-row">
+          <span class="host-options-copy">
+            <strong>纯聊通道保留历史轮数</strong>
+            <small>在内存中裁剪为最近 N 轮纯对话上下文（12–60 轮，默认 30），不会改动持久化聊天记录。</small>
+          </span>
+          <span class="host-options-unit-input">
+            <input class="host-options-number" type="number" name="group_banter_fast_path_max_turns" min="12" max="60"
+              step="1" inputmode="numeric" data-wb-field="group_banter_fast_path_max_turns"
+              data-search-key="runtime.group_banter_fast_path_max_turns" value="${maxTurns}">
+            <span class="host-options-unit">轮</span>
+          </span>
+        </label>
+        <label class="host-options-row">
+          <span class="host-options-copy">
+            <strong>独立快模型 Provider ID（可选）</strong>
+            <small>留空沿用当前主模型（推荐）；如需分流到轻量快模型，填写 AstrBot 中已配置的 Provider ID。</small>
+          </span>
+          <input class="host-options-text" type="text" name="group_banter_fast_path_provider_id" maxlength="256"
+            placeholder="留空沿用主模型" data-wb-field="group_banter_fast_path_provider_id"
+            data-search-key="runtime.group_banter_fast_path_provider_id" value="${esc(providerId)}">
+        </label>
+        <footer class="host-options-footer">${messageMarkup("group_banter_fast_path")}
+          <button type="submit" class="button small primary" ${state.saving === "group_banter_fast_path" ? "disabled" : ""}>
+            ${state.saving === "group_banter_fast_path" ? "正在保存…" : "保存纯聊通道设置"}</button>
+        </footer>
+      </form>
+    </section>`;
+  }
+
   function paint() {
     for (const root of state.roots) {
       if (!root) continue;
       if (root.id === "voiceReplyPolicyWorkspace") root.innerHTML = renderVoice();
       if (root.id === "pokePolicyWorkspace") root.innerHTML = renderPoke() + renderQqReaction() + renderQqEmojiReact();
       if (root.id === "forwardIntakeWorkspace") root.innerHTML = renderForwardIntake();
-      if (root.id === "groupToolBudgetWorkspace") root.innerHTML = renderGroupToolBudget();
+      if (root.id === "groupToolBudgetWorkspace") root.innerHTML = renderGroupToolBudget() + renderGroupBanterFastPath();
     }
   }
 
@@ -507,6 +584,7 @@ window.CompanionHostOptionsPage = (() => {
     state.forwardBounds = value.forward_bounds || {};
     state.groupToolBudget = value.group_tool_budget || null;
     state.groupToolBudgetBounds = value.group_tool_budget_bounds || {max_steps: 256};
+    state.groupBanterFastPath = value.group_banter_fast_path || null;
     state.editTokens = value.edit_tokens || {};
     state.applyModes = value.apply_modes || {};
     onStatus?.(state);
@@ -524,7 +602,7 @@ window.CompanionHostOptionsPage = (() => {
       const code = error.code || error.message;
       state.error = errors[code] || (error.code ? errors.host_options_unavailable : error.message)
         || errors.host_options_unavailable;
-      state.voice = null;state.poke = null;state.qqPreReplyReaction = null;state.qqEmojiReact = null;state.forwardIntake = null;state.groupToolBudget = null;
+      state.voice = null;state.poke = null;state.qqPreReplyReaction = null;state.qqEmojiReact = null;state.forwardIntake = null;state.groupToolBudget = null;state.groupBanterFastPath = null;
     } finally {
       if (ticket === state.generation) {state.loading = false;paint();}
     }
@@ -661,6 +739,23 @@ window.CompanionHostOptionsPage = (() => {
         if (!Number.isInteger(value) || value < 0 || value > maxSteps)
           throw new Error(`群聊单轮工具步数上限请输入 0 到 ${maxSteps} 之间的整数（0 表示跟随全局上限）。`);
         changes = {group_max_tool_steps: value};
+      } else if (group === "group_banter_fast_path") {
+        const mode = String(formElement(form, "group_banter_fast_path_thinking_mode")?.value || "inherit").trim();
+        if (!BANTER_THINKING_OPTIONS.some(([val]) => val === mode))
+          throw new Error("请选择有效的纯聊通道思考档位。");
+        const rawTurns = String(formElement(form, "group_banter_fast_path_max_turns")?.value ?? "").trim();
+        const turns = rawTurns === "" ? NaN : Number(rawTurns);
+        if (!Number.isInteger(turns) || turns < 12 || turns > 60)
+          throw new Error("纯聊通道保留轮数请输入 12 到 60 之间的整数。");
+        const providerId = String(formElement(form, "group_banter_fast_path_provider_id")?.value || "").trim();
+        if (providerId.length > 256)
+          throw new Error("独立快模型 Provider ID 长度不能超过 256 个字符。");
+        changes = {
+          group_banter_fast_path_enabled: !!formElement(form, "group_banter_fast_path_enabled")?.checked,
+          group_banter_fast_path_thinking_mode: mode,
+          group_banter_fast_path_max_turns: turns,
+          group_banter_fast_path_provider_id: providerId,
+        };
       } else {
         changes = {};
         const labels = {max_forwards: "每条消息中的转发数", max_nodes: "节点数", max_depth: "嵌套深度"};
@@ -692,7 +787,8 @@ window.CompanionHostOptionsPage = (() => {
         : group === "poke" ? "已保存，收到戳一戳的回应设置已生效。"
           : group === "qq_pre_reply_reaction" ? "已保存，QQ 消息气泡贴回应设置已生效。"
             : group === "qq_emoji_react" ? "已保存，QQ 主动贴表情设置已立即生效。"
-              : group === "group_tool_budget" ? "已保存，群聊单轮工具步数上限将于下一条群消息生效。" : "已保存";
+              : group === "group_tool_budget" ? "已保存，群聊单轮工具步数上限将于下一条群消息生效。"
+                : group === "group_banter_fast_path" ? "已保存，群聊轻快纯聊通道将于下一条群消息生效。" : "已保存";
       saved = true;
     } catch (error) {
       const code = error.code || error.message;
@@ -705,7 +801,8 @@ window.CompanionHostOptionsPage = (() => {
         : group === "poke" ? "保存戳一戳设置"
           : group === "qq_pre_reply_reaction" ? "保存贴回应设置"
             : group === "qq_emoji_react" ? "保存主动贴表情设置"
-              : group === "group_tool_budget" ? "保存群聊步数上限" : "保存合并转发设置";}
+              : group === "group_tool_budget" ? "保存群聊步数上限"
+                : group === "group_banter_fast_path" ? "保存纯聊通道设置" : "保存合并转发设置";}
     }
   }
 
@@ -801,7 +898,19 @@ window.CompanionHostOptionsPage = (() => {
     ].map(([field, label, sectionTitle, aliases]) => ({group: "group_tool_budget", groupTitle: "群聊单轮工具步数上限",
       field, label, help: "默认 0 跟随 AstrBot 全局上限；>0 仅限制群聊单轮工具步数，不影响私聊与子代理。",
       section: "tempo", sectionTitle, sectionCount: 1, aliases}));
-    return [...voice, ...poke, ...forward, ...groupToolBudget];
+    const groupBanterFastPath = [
+      ["group_banter_fast_path_enabled", "启用群聊轻快纯聊通道", "群聊低延迟纯聊",
+        ["群聊轻快纯聊通道", "轻快纯聊", "纯聊通道", "群聊纯聊加速", "零工具闲聊通道", "runtime.group_banter_fast_path_enabled"]],
+      ["group_banter_fast_path_thinking_mode", "纯聊通道思考强度档位", "群聊低延迟纯聊",
+        ["群聊轻快纯聊思考档位", "纯聊思考档位", "纯聊低思考", "low", "minimal", "runtime.group_banter_fast_path_thinking_mode"]],
+      ["group_banter_fast_path_max_turns", "纯聊通道保留历史轮数", "群聊低延迟纯聊",
+        ["群聊轻快纯聊保留轮数", "纯聊保留轮数", "纯聊历史窗口", "runtime.group_banter_fast_path_max_turns"]],
+      ["group_banter_fast_path_provider_id", "纯聊通道独立快模型 Provider ID", "群聊低延迟纯聊",
+        ["群聊轻快纯聊独立模型", "纯聊独立快模型", "轻快纯聊模型", "runtime.group_banter_fast_path_provider_id"]],
+    ].map(([field, label, sectionTitle, aliases]) => ({group: "group_banter_fast_path", groupTitle: "群聊轻快纯聊通道",
+      field, label, help: "Laya 判定轻松闲聊时走 0 工具纯聊契约，100% 保留人设并支持低思考档或独立快模型分流。",
+      section: "tempo", sectionTitle, sectionCount: 1, aliases}));
+    return [...voice, ...poke, ...forward, ...groupToolBudget, ...groupBanterFastPath];
   }
 
   return {mount, unmount, searchEntries, get state() {return state;}};

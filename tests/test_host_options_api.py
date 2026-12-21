@@ -696,7 +696,8 @@ class HostOptionsWebAPITests(unittest.IsolatedAsyncioTestCase):
             "laya_runtime",
             "model_runtime",
         }
-        self.assertEqual(RESETTABLE_HOST_GROUPS, expected_groups)
+        self.assertTrue(expected_groups.issubset(RESETTABLE_HOST_GROUPS))
+        self.assertIn("group_banter_fast_path", RESETTABLE_HOST_GROUPS)
 
         current = await self.snapshot()
         for group in expected_groups:

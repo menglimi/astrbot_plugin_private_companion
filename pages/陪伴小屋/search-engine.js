@@ -1108,6 +1108,9 @@
     if (section === "runtime" && field.startsWith("forward_")) {
       return { group: "forward_intake", field: field.slice("forward_".length) };
     }
+    if (section === "runtime" && field.startsWith("group_banter_fast_path_")) {
+      return { group: "group_banter_fast_path", field };
+    }
     return null;
   }
 
@@ -1368,6 +1371,14 @@
           root: "#maintenanceWorkspace",
           selector: "#maintenanceWorkspace",
           hostConfigHint: "工具结果折叠与历史阶梯压缩属于上下文与缓存治理全局配置，请在 AstrBot 后台「插件配置 → 运行」中修改。",
+        };
+      }
+      if (field.startsWith("group_banter_fast_path_")) {
+        return {
+          next: "manage", tab: "decision", decisionView: "tempo",
+          root: "#groupToolBudgetWorkspace",
+          targetField: field,
+          selector: `#groupToolBudgetWorkspace [data-search-key="runtime.${field}"], #groupToolBudgetWorkspace [data-wb-field="${field}"], #groupBanterFastPathSection`,
         };
       }
       if (field === "group_tool_discovery_enabled") {
