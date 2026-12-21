@@ -4402,18 +4402,20 @@ class PrivateCompanionV2StagingPlugin(Star):
                             submit=getattr(observer, "submit", None), now=self.staging.now)
                 except Exception as error:
                     logger.warning("[CompanionV2] 核心回复统计暂不可用，继续回复 error_type=%s", type(error).__name__)
-            from .astrbot_host.dsh.tools import inject_tools as inject_dsh_tools
-            inject_dsh_tools(
-                getattr(self, "_dsh_tasks", None),
-                event,
-                req,
-                prefetched=unwrap_prefetch(prefetched.dsh_tools),
-            )
-            if getattr(getattr(event, "platform_meta", None), "name", None) == "discord":
-                from .astrbot_host.discord_reaction import inject_discord_reaction
-                inject_discord_reaction(event, req)
-            from .astrbot_host.qq_emoji_react import inject_qq_emoji_react_tool
-            inject_qq_emoji_react_tool(event, req, config=getattr(self, "config", None))
+            from .astrbot_host.core_reply_perception import is_group_banter_zero_tool_mode
+            if not is_group_banter_zero_tool_mode(event):
+                from .astrbot_host.dsh.tools import inject_tools as inject_dsh_tools
+                inject_dsh_tools(
+                    getattr(self, "_dsh_tasks", None),
+                    event,
+                    req,
+                    prefetched=unwrap_prefetch(prefetched.dsh_tools),
+                )
+                if getattr(getattr(event, "platform_meta", None), "name", None) == "discord":
+                    from .astrbot_host.discord_reaction import inject_discord_reaction
+                    inject_discord_reaction(event, req)
+                from .astrbot_host.qq_emoji_react import inject_qq_emoji_react_tool
+                inject_qq_emoji_react_tool(event, req, config=getattr(self, "config", None))
             from .astrbot_host.qq_pre_reply_reaction import inject_pre_reply_reaction_turn_note
             inject_pre_reply_reaction_turn_note(event, req)
             from .astrbot_host.core_reply_presentation import capture_core_reply_tool_names
@@ -5053,6 +5055,16 @@ class PrivateCompanionV2StagingPlugin(Star):
     @filter.on_llm_request(priority=-1000002)
     async def stabilize_companion_request_tool_order(self, event: AstrMessageEvent, req):
         if _is_host_wakeup_event(event):
+            return
+        from .astrbot_host.core_reply_perception import is_group_banter_zero_tool_mode
+
+        if is_group_banter_zero_tool_mode(event):
+            if hasattr(req, "func_tool"):
+                req.func_tool = None
+            raw_prompt = getattr(req, "system_prompt", None)
+            if isinstance(raw_prompt, str) and raw_prompt:
+                from companion_v2.conversation.group_banter_fast_path import strip_banter_tool_prompt_blocks
+                req.system_prompt = strip_banter_tool_prompt_blocks(raw_prompt)
             return
         from .astrbot_host.core_reply_history_guard import canonicalize_request_tools
 

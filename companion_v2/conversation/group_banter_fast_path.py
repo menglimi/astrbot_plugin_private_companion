@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+import re
 from typing import Any
 
 
@@ -21,11 +22,22 @@ DEFAULT_GROUP_BANTER_FAST_PATH_MAX_TURNS = 30
 MIN_GROUP_BANTER_FAST_PATH_MAX_TURNS = 12
 MAX_GROUP_BANTER_FAST_PATH_MAX_TURNS = 60
 
+GROUP_BANTER_MODE_SAME_MODEL = "same_model_low_thinking"
+GROUP_BANTER_MODE_INDEPENDENT_PROVIDER = "independent_fast_provider"
+
 GROUP_BANTER_FAST_PATH_THINKING_MODES = frozenset({"inherit", "low", "minimal", "off"})
 _ALLOWED_BANTER_POSTURES = frozenset({"casual", "playful"})
 _BLOCKED_GROUP_MOODS = frozenset({"help_request", "conflict", "serious", "distressed", "hostile"})
-_ALLOWED_MEMORY_NEEDS = frozenset({"", "none", "light"})
+_BLOCKED_TURN_TONES = frozenset({"upset", "distressed", "angry", "hostile"})
+_ALLOWED_MEMORY_NEEDS = frozenset({"", "none"})
 _NONE_LIKE = frozenset({"", "none"})
+
+_BANTER_TOOL_PROMPT_BLOCK_RE = re.compile(
+    r"\s*<(deferred_tool_instructions|skills_instructions|available_skills|skills)\b[^>]*>"
+    r"[\s\S]*?</\1>\s*",
+    re.IGNORECASE,
+)
+_EXCESS_BLANK_LINES_RE = re.compile(r"\n{3,}")
 
 # Compact 4-line pure group banter contract. Preserves 100% of the user's persona
 # and omits embodied room/schedule/almanac/1v1 phone-chat/<pc_meta>/tool bloat.
@@ -111,13 +123,35 @@ class GroupBanterFastPathConfig:
 
 @dataclass(frozen=True)
 class GroupBanterRouteDecision:
-    """Routing decision for whether a group turn takes the zero-tool Banter Fast-Path."""
+    """Routing decision for whether a group turn takes the Group Banter Fast-Path.
+
+    Two cleanly separated execution modes:
+    - ``same_model_low_thinking`` (``provider_id == ""``): keeps ``system_prompt``,
+      tools, and history 100% untouched for 100% KV-cache prefix preservation and
+      only lowers ``reasoning_effort``.
+    - ``independent_fast_provider`` (``provider_id != ""``): routes onto a dedicated
+      fast provider with true 0-tool prompt & read-only outbound wire history slicing.
+    """
 
     use_fast_path: bool
     reason: str
+    mode: str = ""
     thinking_mode: str = DEFAULT_GROUP_BANTER_FAST_PATH_THINKING_MODE
     provider_id: str = ""
     max_turns: int = DEFAULT_GROUP_BANTER_FAST_PATH_MAX_TURNS
+
+    @property
+    def zero_tool_wire(self) -> bool:
+        return self.use_fast_path and self.mode == GROUP_BANTER_MODE_INDEPENDENT_PROVIDER
+
+
+def strip_banter_tool_prompt_blocks(text: str) -> str:
+    """Strip host deferred-tool & skills XML blocks on 0-tool independent-provider banter turns."""
+    if not isinstance(text, str) or not text:
+        return ""
+    cleaned = _BANTER_TOOL_PROMPT_BLOCK_RE.sub("\n\n", text)
+    cleaned = _EXCESS_BLANK_LINES_RE.sub("\n\n", cleaned)
+    return cleaned.strip()
 
 
 def _norm_attr(bundle: Any, name: str) -> str:
@@ -146,6 +180,8 @@ def evaluate_group_banter_fast_path(
     is_command: bool = False,
     has_active_task: bool = False,
     requires_non_text_reply: bool = False,
+    steering_rerun: bool = False,
+    initial_was_banter: bool = False,
 ) -> GroupBanterRouteDecision:
     """Zero-wordlist Laya-authoritative gate deciding whether a group turn enters Fast-Path."""
     if not config.enabled:
@@ -160,12 +196,18 @@ def evaluate_group_banter_fast_path(
         return GroupBanterRouteDecision(False, "active_task")
     if requires_non_text_reply:
         return GroupBanterRouteDecision(False, "non_text_reply")
+    if steering_rerun and not initial_was_banter:
+        return GroupBanterRouteDecision(False, "steering_rerun")
     if not _is_authoritative_laya(turn_intent_bundle):
         return GroupBanterRouteDecision(False, "no_authoritative_laya")
 
     posture = _norm_attr(turn_intent_bundle, "turn_posture")
     if posture not in _ALLOWED_BANTER_POSTURES:
         return GroupBanterRouteDecision(False, f"posture:{posture or 'unknown'}")
+
+    turn_tone = _norm_attr(turn_intent_bundle, "turn_tone")
+    if turn_tone in _BLOCKED_TURN_TONES:
+        return GroupBanterRouteDecision(False, f"turn_tone:{turn_tone}")
 
     group_mood = _norm_attr(turn_intent_bundle, "group_mood")
     if group_mood in _BLOCKED_GROUP_MOODS:
@@ -191,9 +233,15 @@ def evaluate_group_banter_fast_path(
     if active_ext not in _NONE_LIKE:
         return GroupBanterRouteDecision(False, f"extension:{active_ext}")
 
+    mode = (
+        GROUP_BANTER_MODE_INDEPENDENT_PROVIDER
+        if config.provider_id
+        else GROUP_BANTER_MODE_SAME_MODEL
+    )
     return GroupBanterRouteDecision(
         use_fast_path=True,
         reason="laya_group_banter",
+        mode=mode,
         thinking_mode=config.thinking_mode,
         provider_id=config.provider_id,
         max_turns=config.max_turns,

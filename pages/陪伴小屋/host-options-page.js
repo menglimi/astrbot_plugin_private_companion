@@ -509,7 +509,7 @@ window.CompanionHostOptionsPage = (() => {
         <div>
           <span class="host-options-eyebrow">群聊低延迟纯聊</span>
           <h3>群聊轻快纯聊通道</h3>
-          <p>仅对 Laya 判定为轻松闲聊/玩梗、且不需要工具或深记忆的群聊轮次生效：100% 保留角色人设，跳过冗长工具协议并支持低思考档或独立快模型分流。</p>
+          <p>仅对 Laya 判定为轻松闲聊/玩梗、且完全无需查记忆或调用工具的群聊轮次生效：留空沿用主模型时仅降思考档（100% 保住前缀缓存与工具）；指定独立快模型时自动启用零工具极简纯聊模式。</p>
         </div>
         <span class="host-options-scope-badge">全局设置 · 下轮生效</span>
       </header>
@@ -517,7 +517,7 @@ window.CompanionHostOptionsPage = (() => {
         <label class="host-options-row">
           <span class="host-options-copy">
             <strong>启用群聊轻快纯聊通道</strong>
-            <small>默认关闭；开启后轻松接梗轮次走 0 工具极简纯聊契约，严肃话题、求助、发图或需要查记忆时自动回退完整通道。</small>
+            <small>默认关闭；留空沿用主模型时仅下调思考档位不改提示词与工具，填写独立快模型时启用只读出站零工具极简纯聊；严肃、求助、情绪低落或需查记忆时自动回退完整通道。</small>
           </span>
           <span class="host-options-switch">
             <input type="checkbox" role="switch" name="group_banter_fast_path_enabled"
@@ -529,7 +529,7 @@ window.CompanionHostOptionsPage = (() => {
         <label class="host-options-row">
           <span class="host-options-copy">
             <strong>纯聊通道思考强度档位</strong>
-            <small>控制纯聊轮次的推理思考深度；推荐「低思考档（low）」在主模型上获得更快接梗速度。</small>
+            <small>控制纯聊轮次的推理思考深度；留空沿用主模型时推荐「低思考档（low）」，在不破坏前缀缓存的前提下更快接梗。</small>
           </span>
           <select class="host-options-select" name="group_banter_fast_path_thinking_mode"
             data-wb-field="group_banter_fast_path_thinking_mode" data-search-key="runtime.group_banter_fast_path_thinking_mode">
@@ -539,7 +539,7 @@ window.CompanionHostOptionsPage = (() => {
         <label class="host-options-row">
           <span class="host-options-copy">
             <strong>纯聊通道保留历史轮数</strong>
-            <small>在内存中裁剪为最近 N 轮纯对话上下文（12–60 轮，默认 30），不会改动持久化聊天记录。</small>
+            <small>仅在指定独立快模型进入零工具纯聊模式时生效：在只读出站投影中保留最近 N 轮纯对话上下文（12–60 轮，默认 30），绝不改动持久化聊天记录。</small>
           </span>
           <span class="host-options-unit-input">
             <input class="host-options-number" type="number" name="group_banter_fast_path_max_turns" min="12" max="60"
@@ -551,7 +551,7 @@ window.CompanionHostOptionsPage = (() => {
         <label class="host-options-row">
           <span class="host-options-copy">
             <strong>独立快模型 Provider ID（可选）</strong>
-            <small>留空沿用当前主模型（推荐）；如需分流到轻量快模型，填写 AstrBot 中已配置的 Provider ID。</small>
+            <small>留空沿用当前主模型（推荐，仅降思考档以 100% 保住前缀缓存）；填写已配置的轻量 Provider ID 时自动启用零工具极简纯聊模式。</small>
           </span>
           <input class="host-options-text" type="text" name="group_banter_fast_path_provider_id" maxlength="256"
             placeholder="留空沿用主模型" data-wb-field="group_banter_fast_path_provider_id"
@@ -908,8 +908,8 @@ window.CompanionHostOptionsPage = (() => {
       ["group_banter_fast_path_provider_id", "纯聊通道独立快模型 Provider ID", "群聊低延迟纯聊",
         ["群聊轻快纯聊独立模型", "纯聊独立快模型", "轻快纯聊模型", "runtime.group_banter_fast_path_provider_id"]],
     ].map(([field, label, sectionTitle, aliases]) => ({group: "group_banter_fast_path", groupTitle: "群聊轻快纯聊通道",
-      field, label, help: "Laya 判定轻松闲聊时走 0 工具纯聊契约，100% 保留人设并支持低思考档或独立快模型分流。",
-      section: "tempo", sectionTitle, sectionCount: 1, aliases}));
+      field, label, help: "留空沿用主模型时仅降思考档 100% 保住前缀缓存；指定独立快模型时自动启用只读出站零工具极简纯聊模式。",
+      section: "tempo", sectionTitle, sectionCount: 1, paths: [`runtime.${field}`], aliases}));
     return [...voice, ...poke, ...forward, ...groupToolBudget, ...groupBanterFastPath];
   }
 

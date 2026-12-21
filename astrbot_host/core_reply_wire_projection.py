@@ -166,6 +166,8 @@ class WireProjectionStats:
     layered_images_evicted: int = 0
     layered_captions_stripped: int = 0
     layered_captions_restored: int = 0
+    banter_history_sliced: int = 0
+    banter_prompt_blocks_stripped: int = 0
 
     @property
     def changed(self) -> bool:
@@ -184,6 +186,8 @@ class WireProjectionStats:
             or self.layered_images_evicted
             or self.layered_captions_stripped
             or self.layered_captions_restored
+            or self.banter_history_sliced
+            or self.banter_prompt_blocks_stripped
         )
 
 
@@ -850,7 +854,18 @@ def attach_core_reply_wire_compaction(
     """
     if event is None:
         return False
+    from .core_reply_perception import is_group_banter_zero_tool_mode
+
     setter = getattr(event, "set_extra", None)
+    if is_group_banter_zero_tool_mode(event):
+        if req is not None:
+            _strip_read_tool_result_tool(req)
+        if callable(setter):
+            try:
+                setter(CORE_WIRE_COMPACTION_EXTRA, None)
+            except Exception:
+                pass
+        return False
     settings = parse_runtime_compaction_settings(config, strict=False)
     if not settings.any_enabled:
         if req is not None:
@@ -1628,6 +1643,74 @@ def project_wire_messages(
             where, _event_ref(event), exc_info=True,
         )
 
+    banter_history_sliced = 0
+    banter_prompt_blocks_stripped = 0
+    if event is not None:
+        try:
+            from .core_reply_perception import group_banter_zero_tool_wire_config
+
+            banter_wire_cfg = group_banter_zero_tool_wire_config(event)
+        except Exception:
+            banter_wire_cfg = None
+        if isinstance(banter_wire_cfg, Mapping):
+            from companion_v2.conversation.group_banter_fast_path import (
+                DEFAULT_GROUP_BANTER_FAST_PATH_MAX_TURNS,
+                slice_pure_banter_history,
+                strip_banter_tool_prompt_blocks,
+            )
+
+            sys_end = 0
+            while sys_end < len(working) and str(_value(working[sys_end], "role") or "").strip().lower() == "system":
+                sys_end += 1
+            leading_system = list(working[:sys_end])
+            for idx, sys_msg in enumerate(leading_system):
+                raw_content = _value(sys_msg, "content")
+                if isinstance(raw_content, str):
+                    stripped = strip_banter_tool_prompt_blocks(raw_content)
+                    if stripped != raw_content:
+                        leading_system[idx] = _clone_message_update(sys_msg, "content", stripped)
+                        banter_prompt_blocks_stripped += 1
+                elif isinstance(raw_content, list):
+                    new_parts = []
+                    parts_changed = False
+                    for part in raw_content:
+                        if isinstance(part, Mapping) and part.get("type") == "text" and isinstance(part.get("text"), str):
+                            stripped = strip_banter_tool_prompt_blocks(part["text"])
+                            if stripped != part["text"]:
+                                new_parts.append({**part, "text": stripped})
+                                parts_changed = True
+                                continue
+                        elif getattr(part, "type", None) == "text" and isinstance(getattr(part, "text", None), str):
+                            stripped = strip_banter_tool_prompt_blocks(part.text)
+                            if stripped != part.text:
+                                new_parts.append(_clone_message_update(part, "text", stripped))
+                                parts_changed = True
+                                continue
+                        new_parts.append(part)
+                    if parts_changed:
+                        leading_system[idx] = _clone_message_update(sys_msg, "content", new_parts)
+                        banter_prompt_blocks_stripped += 1
+
+            turn_start = _current_turn_start(working)
+            if turn_start < sys_end:
+                turn_start = sys_end
+            completed_history = working[sys_end:turn_start]
+            active_turn = working[turn_start:]
+            max_turns = int(banter_wire_cfg.get("max_turns") or DEFAULT_GROUP_BANTER_FAST_PATH_MAX_TURNS)
+            sliced_history = slice_pure_banter_history(completed_history, max_turns=max_turns)
+            removed_count = max(0, len(completed_history) - len(sliced_history))
+            if removed_count or banter_prompt_blocks_stripped:
+                banter_history_sliced = removed_count
+                working = [*leading_system, *sliced_history, *active_turn]
+                logger.info(
+                    "[CompanionV2] 出站投影已应用纯聊零工具只读视图 mode=wire_projection where=%s "
+                    "history_removed=%s prompt_blocks_stripped=%s event_ref=%s",
+                    where,
+                    banter_history_sliced,
+                    banter_prompt_blocks_stripped,
+                    _event_ref(event),
+                )
+
     stats = WireProjectionStats(
         reasoning_trimmed=reasoning_trimmed,
         pc_instr_normalized=pc_instr_normalized,
@@ -1645,6 +1728,8 @@ def project_wire_messages(
         layered_images_evicted=layered_images_evicted,
         layered_captions_stripped=layered_captions_stripped,
         layered_captions_restored=layered_captions_restored,
+        banter_history_sliced=banter_history_sliced,
+        banter_prompt_blocks_stripped=banter_prompt_blocks_stripped,
     )
     return working, stats
 
@@ -1846,6 +1931,18 @@ def install_core_reply_wire_projection(
                 projected, event, provider=provider, model=payload.get("model"),
                 payload=payload,
             )
+            try:
+                from .core_reply_perception import is_group_banter_zero_tool_mode
+
+                if is_group_banter_zero_tool_mode(event) and isinstance(payload, Mapping):
+                    from companion_v2.conversation.group_banter_fast_path import strip_banter_tool_prompt_blocks
+
+                    raw_sys = payload.get("system_prompt")
+                    stripped_sys = strip_banter_tool_prompt_blocks(raw_sys) if isinstance(raw_sys, str) else raw_sys
+                    if stripped_sys != raw_sys or payload.get("func_tool") is not None:
+                        payload = {**payload, "system_prompt": stripped_sys, "func_tool": None}
+            except Exception:
+                pass
             _record_projection_stats(event, stats)
             from .core_reply_thinking_recovery import recover_thinking_only_responses
             async with aclosing(

@@ -184,6 +184,16 @@ def observe_core_tool_dispatch_begin(event, run_context, *, on_failure=None):
         if fast_path_active
         else ""
     )
+    # Mode 1 (same flagship model, provider_id=="") preserves tools & KV prefix verbatim;
+    # Mode 2 (independent fast provider) enforces true 0-tool wire arguments.
+    fast_zero_tool = bool(
+        fast_path_active
+        and (
+            fast_path_meta.get("zero_tool_wire") is True
+            if "zero_tool_wire" in fast_path_meta
+            else bool(fast_provider_id)
+        )
+    )
 
     def _provider_accepts_reasoning_effort(provider_obj) -> bool:
         for fn_name in ("text_chat_stream", "text_chat"):
@@ -200,7 +210,7 @@ def observe_core_tool_dispatch_begin(event, run_context, *, on_failure=None):
         return False
 
     fast_provider_switched = None
-    if fast_path_active and fast_provider_id:
+    if fast_zero_tool and fast_provider_id:
         native_ctx = core_ctx.get("_native_context") if isinstance(core_ctx, dict) else None
         getter = getattr(native_ctx, "get_provider_by_id", None) if native_ctx is not None else None
         if callable(getter):
@@ -218,10 +228,11 @@ def observe_core_tool_dispatch_begin(event, run_context, *, on_failure=None):
                 fast_provider_switched = target_provider
 
     def wrapped_model_arguments(active_provider, func_tool, *, include_model=True):
-        effective_tools = None if fast_path_active else func_tool
+        effective_tools = None if fast_zero_tool else func_tool
         payload = original_model_arguments(active_provider, effective_tools, include_model=include_model)
         if fast_path_active and isinstance(payload, dict):
-            payload["func_tool"] = None
+            if fast_zero_tool:
+                payload["func_tool"] = None
             if fast_provider_switched is not None and active_provider is fast_provider_switched:
                 if include_model:
                     get_model = getattr(fast_provider_switched, "get_model", None)
