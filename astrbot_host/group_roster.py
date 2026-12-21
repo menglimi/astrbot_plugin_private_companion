@@ -2046,8 +2046,8 @@ def render_group_regulars_anchor(
     return rendered if len(rendered) <= budget else ""
 
 
-def cached_group_people(application, context):
-    """Read zero-IO cached display names for Laya group timeline labeling."""
+def cached_group_people(application, context, *, member_ids=None):
+    """Read cached member names for the group timeline or specific mentions."""
     names: dict[str, str] = {}
     members = {}
     scope = getattr(context, "scope", None)
@@ -2062,8 +2062,14 @@ def cached_group_people(application, context):
                 str(scope.native_scope_id),
                 allow_stale=True,
             )
-            for member in getattr(snap, "members", ()) or ():
+            roster_members = getattr(snap, "members", ()) or ()
+            by_id = getattr(snap, "by_id", None)
+            if member_ids is not None and by_id:
+                roster_members = (by_id[uid] for uid in member_ids if uid in by_id)
+            for member in roster_members:
                 uid = str(getattr(member, "user_id", "") or "").strip()
+                if member_ids is not None and uid not in member_ids:
+                    continue
                 dn = member.display_name() if callable(getattr(member, "display_name", None)) else ""
                 if uid and dn:
                     names[uid] = sanitize_roster_text(dn)
@@ -2079,6 +2085,8 @@ def cached_group_people(application, context):
             )
             if isinstance(cached, Mapping):
                 for key, val in cached.items():
+                    if member_ids is not None and str(key) not in member_ids:
+                        continue
                     if isinstance(val, str) and val.strip():
                         names[str(key)] = sanitize_roster_text(val)
         except Exception:

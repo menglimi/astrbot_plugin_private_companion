@@ -27,8 +27,8 @@ GROUP_BANTER_MODE_INDEPENDENT_PROVIDER = "independent_fast_provider"
 
 GROUP_BANTER_FAST_PATH_THINKING_MODES = frozenset({"inherit", "low", "minimal", "off"})
 _ALLOWED_BANTER_POSTURES = frozenset({"casual", "playful"})
-_BLOCKED_GROUP_MOODS = frozenset({"help_request", "conflict", "serious", "distressed", "hostile"})
-_BLOCKED_TURN_TONES = frozenset({"upset", "distressed", "angry", "hostile"})
+_BLOCKED_GROUP_MOODS = frozenset({"help_request", "heated", "conflict", "serious", "distressed", "hostile"})
+_BLOCKED_TURN_TONES = frozenset({"upset", "stressed", "distressed", "angry", "hostile"})
 _ALLOWED_MEMORY_NEEDS = frozenset({"", "none"})
 _NONE_LIKE = frozenset({"", "none"})
 

@@ -5765,11 +5765,14 @@ class PrivateCompanionV2StagingPlugin(Star):
             compaction_rt = getattr(self, "_core_wire_compaction_runtime", None)
             if compaction_rt is not None:
                 umo = str(getattr(event, "unified_msg_origin", "") or "").strip()
-                if umo and hasattr(compaction_rt, "handle_store") and callable(getattr(compaction_rt.handle_store, "clear_scope", None)):
+                if umo:
+                    discard_scope = getattr(compaction_rt, "discard_scope", None)
+                    if callable(discard_scope):
+                        discard_scope(umo)
                     try:
-                        compaction_rt.handle_store.clear_scope(umo, prefix_match=True)
-                    except Exception:
-                        pass
+                        await asyncio.to_thread(compaction_rt.handle_store.clear_scope, umo, prefix_match=True)
+                    except Exception as error:
+                        logger.warning("[CompanionV2] 工具结果清理失败 error_type=%s", type(error).__name__)
             logger.info("[CompanionV2] 窗口临时上下文已清理")
 
     async def terminate(self) -> None:

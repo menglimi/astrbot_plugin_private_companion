@@ -198,7 +198,7 @@ window.CompanionExperiencePresets = (() => {
         canonicalPath: "runtime.pre_first_token_steering_enabled",
         pathAliases: ["conversation.runtime.pre_first_token_steering_enabled"],
         aliases: ["首字前打断", "实时补话打断", "思考中补话", "steering"],
-        note: "思考或工具执行期间收到追发消息立即合并再答，避免答非所问。" }),
+        note: "思考时合并同一人的补充消息，开始调用工具或发送回复后顺延处理。" }),
     field(MODEL_RT, "thinking_empty_reply_continuation_enabled", "推理模型纯思考空回复原地自愈", true, false,
       { tier: "core",
         canonicalPath: "model.thinking_empty_reply_continuation_enabled",

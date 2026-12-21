@@ -72,6 +72,7 @@ from companion_v2.conversation.tool_result_condenser import (
     ToolResultHandleStore,
     compute_stable_handle_id,
     condense_tool_search_schema_payload,
+    matches_conversation_scope,
 )
 from companion_v2.conversation.voice_markup import (
     extract_pc_instructions,
@@ -262,6 +263,14 @@ class WireCompactionRuntime:
 
     async def shutdown_warm_compaction(self) -> None:
         await self.warm_coordinator.shutdown()
+
+    def discard_scope(self, scope: str) -> None:
+        """Drop active compaction state before the reset hook starts disk cleanup."""
+        with self._lock:
+            for key in tuple(self._sessions):
+                if matches_conversation_scope(key, scope):
+                    del self._sessions[key]
+            self.warm_coordinator.discard_scope(scope)
 
     def attach_persistent_cas(self, cas_dir: Path | str) -> PersistentToolResultCAS:
         """Bind a durable disk CAS store for cross-restart lossless handle read-back."""

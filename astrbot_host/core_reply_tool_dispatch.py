@@ -28,6 +28,60 @@ def is_core_tool_batch_active(event) -> bool:
     return isinstance(state, dict) and bool(state.get("batch_active"))
 
 
+def has_core_tool_round_started(event) -> bool:
+    """Return True once *event* has entered or completed at least one native tool-call round."""
+    getter = getattr(event, "get_extra", None)
+    state = getter(CORE_TOOL_DISPATCH_EXTRA) if callable(getter) else None
+    if not isinstance(state, dict):
+        return False
+    if state.get("batch_active"):
+        return True
+    try:
+        return int(state.get("tool_rounds_started", 0) or 0) > 0
+    except (TypeError, ValueError):
+        return False
+
+
+def core_tool_round_names(event) -> tuple[str, ...]:
+    """Return tool names recorded across started tool-call rounds on *event*."""
+    getter = getattr(event, "get_extra", None)
+    state = getter(CORE_TOOL_DISPATCH_EXTRA) if callable(getter) else None
+    if not isinstance(state, dict):
+        return ()
+    raw = state.get("tool_round_names")
+    if not isinstance(raw, (list, tuple)):
+        return ()
+    return tuple(str(name) for name in raw if isinstance(name, str) and name)
+
+
+def _extract_round_tool_names(response) -> tuple[str, ...]:
+    """Extract resolved tool names from a tool-calling LLM response."""
+    raw_names = getattr(response, "tools_call_name", None) or ()
+    raw_args = list(getattr(response, "tools_call_args", None) or ())
+    if not raw_names:
+        return ()
+    try:
+        from .core_reply_tools import unwrap_deferred_tool_call
+    except Exception:
+        unwrap_deferred_tool_call = None
+    resolved: list[str] = []
+    for idx, name in enumerate(raw_names):
+        if not isinstance(name, str) or not name.strip():
+            continue
+        cleaned = name.strip()
+        if callable(unwrap_deferred_tool_call):
+            arg_item = raw_args[idx] if idx < len(raw_args) else None
+            try:
+                unwrapped, _ = unwrap_deferred_tool_call(cleaned, arg_item)
+                if isinstance(unwrapped, str) and unwrapped.strip():
+                    cleaned = unwrapped.strip()
+            except Exception:
+                pass
+        if cleaned not in resolved:
+            resolved.append(cleaned)
+    return tuple(resolved)
+
+
 def active_core_runner(event, run_context):
     def _matches(candidate):
         return (
@@ -164,7 +218,8 @@ def observe_core_tool_dispatch_begin(event, run_context, *, on_failure=None):
         return None
     state = {"runner": runner, "run_context": run_context, "methods": {}, "finished": [],
              "on_failure": on_failure,
-             "restored": False, "batch_active": False, "silent_pending": False,
+             "restored": False, "batch_active": False, "tool_rounds_started": 0,
+             "tool_round_names": [], "silent_pending": False,
              "deferred_append_follow_ups": False, "batch_seen_images": None}
     original_consume = getattr(runner, "_consume_follow_up_notice", None)
     original_append_follow_ups = getattr(runner, "_append_pending_follow_ups", None)
@@ -310,7 +365,18 @@ def observe_core_tool_dispatch_begin(event, run_context, *, on_failure=None):
             logger.warning("[CompanionV2] 核心工具调用绑定暂不可用 error_type=%s", type(error).__name__)
         blocks = None
         seen_images = set()
+        round_tool_names = _extract_round_tool_names(response)
         state["batch_active"] = True
+        state["tool_rounds_started"] = int(state.get("tool_rounds_started", 0) or 0) + 1
+        recorded_names = state.setdefault("tool_round_names", [])
+        for tool_name in round_tool_names:
+            if tool_name not in recorded_names:
+                recorded_names.append(tool_name)
+        try:
+            from .core_reply_steering import mark_steering_tool_round_started
+            mark_steering_tool_round_started(event, tool_names=round_tool_names)
+        except Exception:
+            pass
         state["batch_seen_images"] = seen_images
         state["deferred_append_follow_ups"] = False
         try:

@@ -50,6 +50,7 @@ from companion_v2.conversation.history_compaction import (
     is_compaction_summary_message,
     parse_companion_summary_json,
 )
+from companion_v2.conversation.tool_result_condenser import matches_conversation_scope
 
 logger = logging.getLogger(__name__)
 
@@ -911,6 +912,17 @@ class WarmCompactionCoordinator:
             # Release consumed warm snapshot immediately to keep RAM footprint minimal.
             self._snapshots.pop(commit.session_key, None)
             return True
+
+    def discard_scope(self, scope: str) -> None:
+        """Cancel jobs on the event loop, including those whose cursor was evicted."""
+        with self._lock:
+            keys = (
+                self._snapshots.keys() | self._pending_commits.keys()
+                | self._in_flight.keys() | self._failure_state.keys()
+            )
+            for key in keys:
+                if matches_conversation_scope(key, scope):
+                    self.discard_session(key, count_stale=True)
 
     def discard_session(self, session_key: str, *, count_stale: bool = False) -> None:
         """Fence generation, cancel obsolete in-flight job, and clear snapshot/pending commit."""

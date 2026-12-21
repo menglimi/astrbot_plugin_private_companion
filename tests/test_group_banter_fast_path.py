@@ -22,7 +22,9 @@ from astrbot_host.core_reply_tool_dispatch import (
 )
 from astrbot_host.core_reply_wire_projection import (
     attach_core_reply_wire_compaction,
+    install_core_reply_wire_projection,
     project_wire_messages,
+    restore_core_reply_wire_projection,
 )
 from companion_v2.conversation.group_banter_fast_path import (
     GROUP_BANTER_FAST_SYSTEM,
@@ -113,7 +115,8 @@ class GroupBanterFastPathDomainTests(unittest.TestCase):
         self.assertFalse(dec_light.use_fast_path)
         self.assertEqual(dec_light.reason, "memory_recall_need:light")
         self.assertFalse(evaluate_group_banter_fast_path(cfg_3a, scope_kind="group", turn_intent_bundle=_laya_bundle(memory_recall_need="deep")).use_fast_path)
-        for bad_tone in ("upset", "distressed", "angry", "hostile"):
+        self.assertFalse(evaluate_group_banter_fast_path(cfg_3a, scope_kind="group", turn_intent_bundle=_laya_bundle(group_mood="heated")).use_fast_path)
+        for bad_tone in ("upset", "stressed", "distressed", "angry", "hostile"):
             dec_tone = evaluate_group_banter_fast_path(cfg_3a, scope_kind="group", turn_intent_bundle=_laya_bundle(turn_tone=bad_tone))
             self.assertFalse(dec_tone.use_fast_path, bad_tone)
             self.assertEqual(dec_tone.reason, f"turn_tone:{bad_tone}")
@@ -511,6 +514,46 @@ class GroupBanterFastPathHostIntegrationTests(unittest.TestCase):
                 application=app, parts=req_b1.extra_user_content_parts,
             )
             self.assertIs(res, expected, f"steering_initial_was_banter={initial_flag!r}")
+
+    def test_inline_runner_payload_uses_fast_model_and_restores_provider(self):
+        ev = _StubEvent()
+        primary = NS(provider_config={"id": "main"})
+        fast = NS(provider_config={"id": "fast"}, get_model=lambda: "small", text_chat=AsyncMock())
+        ev.set_extra(CORE_REPLY_CONTEXT_EXTRA, {
+            "_group_banter_fast_path": {"active": True, "thinking_mode": "low", "provider_id": "fast"},
+            "_native_context": NS(get_provider_by_id=lambda pid: fast),
+        })
+        sent = []
+
+        async def record(payload, *, contexts, streaming):
+            sent.append(payload)
+            yield NS(role="assistant", completion_text="嗯", is_chunk=False)
+
+        ctx = NS(context=NS(event=ev), messages=[{"role": "user", "content": "hi"}])
+        runner = NS(run_context=ctx, provider=primary, req=NS(model="large"), step=AsyncMock(),
+                    _handle_function_tools=AsyncMock(), _recorded_responses=record)
+        ctx.context._output_turn = NS(session=NS(_runner=runner))
+        original = {"func_tool": NS(tools=[]), "model": "large"}
+
+        async def send():
+            async for _ in runner._recorded_responses(original, contexts=ctx.messages, streaming=False):
+                pass
+
+        observe_core_tool_dispatch_begin(ev, ctx)
+        self.assertTrue(install_core_reply_wire_projection(ev, ctx))
+        try:
+            self.assertIs(runner.provider, fast)
+            asyncio.run(send())
+            self.assertEqual(sent[0]["model"], "small")
+            self.assertEqual(sent[0]["reasoning_effort"], "low")
+            self.assertIsNone(sent[0]["func_tool"])
+            self.assertEqual(original["model"], "large")
+            self.assertIsNotNone(original["func_tool"])
+        finally:
+            restore_core_reply_wire_projection(ev, ctx)
+            restore_core_tool_dispatch(ev, ctx)
+        self.assertIs(runner.provider, primary)
+        self.assertIs(runner._recorded_responses, record)
 
     def test_provider_split_replaces_flagship_model_and_maps_off_to_none(self):
         main_provider = NS(

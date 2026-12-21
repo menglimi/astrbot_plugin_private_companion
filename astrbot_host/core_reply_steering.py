@@ -11,11 +11,9 @@ Three non-negotiable safety guardrails:
    delivering (or has been delivered) to the platform
    (``first_bubble_emitted == True``), no later message may interrupt the
    in-flight stream; it defers cleanly to the next turn.
-2. **Side-effect barrier**: Reuses ``core_reply_tool_execution.py``'s persisted
-   ``runtime_metadata`` and ``SideEffect`` barrier. Once any irreversible
-   side-effect tool (image generation/delivery, outbound message, poke,
-   calendar write, external device/network action, etc.) has started or
-   committed in the current turn, steering is permanently locked out.
+2. **Tool barrier**: Starting a native tool round locks out steering for the
+   rest of this turn. The persisted side-effect barrier also covers actions
+   executed outside the native dispatch loop.
 3. **Single-turn interrupt cap (``max_interrupts = 1``)**: At most one
    pre-first-token interrupt is permitted per logical turn so rapid multi-user
    or burst follow-ups in busy group chats can never cause livelock starvation.
@@ -25,16 +23,18 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, is_dataclass, replace as replace_dataclass
 from enum import Enum
 import json
 import logging
+import re
 import threading
 import time
 from typing import Any
 import weakref
 
 from companion_v2.conversation.external_tools import CORE_TOOL_KIND_PREFIX
+from companion_v2.conversation.group_banter_fast_path import GroupBanterFastPathConfig, evaluate_group_banter_fast_path
 from companion_v2.execution.models import SideEffect
 
 from .core_reply import CORE_REPLY_CONTEXT_EXTRA
@@ -72,10 +72,8 @@ STEERING_SCHEMA_METADATA: dict[str, Any] = {
     "schema_path": STEERING_SCHEMA_PATH,
     "description": "首字发出前实时补话打断",
     "hint": (
-        "默认开启。角色还在思考、尚未发出第 1 条可见气泡且未执行不可逆副作用工具时，"
-        "若当前对话者或群内显式 @ 补发新消息，自动取消在途旧请求并将新补充无缝合并重跑一次"
-        "（单轮最多打断 1 次防活锁）；一旦首泡开始发送或已执行发图/发消息/戳一戳/写日历等副作用工具则绝不打断，"
-        "顺延为下一轮自然补充。"
+        "默认开启。角色还在思考时，同一位发言人的补充消息会合并到原问题，每轮最多重试一次。"
+        "开始发送第 1 条可见气泡或调用工具后，补充消息顺延处理，避免中断检索或重复执行发图等副作用工具。"
     ),
     "type": "bool",
     "default": DEFAULT_PRE_FIRST_TOKEN_STEERING_ENABLED,
@@ -88,6 +86,7 @@ class SteeringPhase(str, Enum):
     INTERRUPTED = "interrupted"
     FIRST_BUBBLE_EMITTED = "first_bubble_emitted"
     SIDE_EFFECT_LOCKED = "side_effect_locked"
+    TOOL_ROUND_LOCKED = "tool_round_locked"
     COMPLETED = "completed"
 
 
@@ -98,6 +97,7 @@ class SteeringBlockReason(str, Enum):
     SAME_EVENT = "same_event"
     FIRST_BUBBLE_EMITTED = "first_bubble_emitted"
     SIDE_EFFECT_TOOL_EXECUTED = "side_effect_tool_executed"
+    TOOL_ROUND_ACTIVE = "tool_round_active"
     MAX_INTERRUPTS_REACHED = "max_interrupts_reached"
     UNRELATED_SENDER = "unrelated_sender"
     EMPTY_SUPPLEMENT = "empty_supplement"
@@ -113,6 +113,7 @@ class SteeringSupplement:
     explicit_mention_bot: bool = False
     received_at: float = 0.0
     event: Any = None
+    mentioned_other_ids: tuple[str, ...] = ()
 
 
 class SteeringInterruptedError(Exception):
@@ -145,6 +146,7 @@ class SteeringDecision:
     supplement: SteeringSupplement | None = None
     aborted_event: Any = None
     side_effect_actions: tuple[str, ...] = ()
+    tool_round_actions: tuple[str, ...] = ()
     previous_handle: SteeringTurnHandle | None = None
 
 
@@ -442,6 +444,227 @@ class SteeringAbortSignal:
             )
 
 
+_MENTION_ACCOUNT_TAG_RE = re.compile(r"\[提及账号\s+([^\]]+?)\]")
+_SELF_MENTION_PREFIX_RE = re.compile(r"^(?:<提及自己>\s*)+")
+_POSTURE_SEVERITY_RANK: dict[str, int] = {
+    "casual": 0,
+    "playful": 0,
+    "serious": 1,
+    "distressed": 2,
+    "hostile": 2,
+}
+_RECALL_NEED_RANK: dict[str, int] = {
+    "none": 0,
+    "light": 1,
+    "deep": 2,
+}
+_GROUP_MOOD_SEVERITY_RANK: dict[str, int] = {
+    "calm": 0,
+    "playful_tease": 0,
+    "help_request": 1,
+    "heated": 2,
+}
+_TONE_SEVERITY_RANK: dict[str, int] = {
+    "neutral": 0,
+    "warm": 0,
+    "playful": 0,
+    "distant": 1,
+    "stressed": 1,
+    "upset": 2,
+}
+_BANTER_INTENT_CHECK = GroupBanterFastPathConfig(enabled=True)
+
+
+def _normalize_id_tuple(values: Sequence[Any] | None) -> tuple[str, ...]:
+    if not values:
+        return ()
+    result: list[str] = []
+    for item in values:
+        cleaned = str(item or "").strip()
+        if cleaned and cleaned not in result:
+            result.append(cleaned)
+    return tuple(result)
+
+
+def _format_at_target(target_id: str, raw_name: str = "", display_names: Mapping[str, str] | None = None) -> str:
+    cleaned_id = str(target_id or "").strip()
+    if not cleaned_id:
+        return ""
+    if cleaned_id == "all":
+        return "@全体成员"
+    label = str(raw_name or "").strip().lstrip("@").strip()
+    if (not label or label == cleaned_id) and isinstance(display_names, Mapping):
+        mapped = str(display_names.get(cleaned_id) or "").strip().lstrip("@").strip()
+        if mapped and mapped != cleaned_id:
+            label = mapped
+    if label and label != cleaned_id:
+        return f"@{label}({cleaned_id})"
+    return f"@{cleaned_id}"
+
+
+def format_steering_event_text(
+    event: Any,
+    fallback_text: str = "",
+    *,
+    account_id: str = "",
+    display_names: Mapping[str, str] | None = None,
+    group_message_text: str | None = None,
+) -> str:
+    """Render steering text preserving non-bot ``@name(uid)`` mentions verbatim."""
+    fallback = str(fallback_text or "").strip()
+    message_obj = getattr(event, "message_obj", None) if event is not None else None
+    bot_ids: set[str] = {str(account_id).strip()} if str(account_id or "").strip() else set()
+    if event is not None:
+        try:
+            from companion_v2.adapters.astrbot.group_mentions import bot_mention_ids
+            bot_ids.update(str(item).strip() for item in bot_mention_ids(event, account_id) if str(item or "").strip())
+        except Exception:
+            pass
+    self_id = str(getattr(message_obj, "self_id", "") or "").strip()
+    if self_id:
+        bot_ids.add(self_id)
+
+    native_parts = list(getattr(message_obj, "message", ()) or ())
+    raw_msg = getattr(message_obj, "raw_message", None)
+    raw_segments = raw_msg.get("message") if isinstance(raw_msg, Mapping) else None
+    parts = native_parts if native_parts else (list(raw_segments) if isinstance(raw_segments, list) else [])
+
+    name_hints: dict[str, str] = {}
+    if isinstance(display_names, Mapping):
+        for uid, label in display_names.items():
+            uid_s = str(uid or "").strip()
+            lbl_s = str(label or "").strip().lstrip("@").strip()
+            if uid_s and lbl_s and lbl_s != uid_s:
+                name_hints[uid_s] = lbl_s
+    for part in native_parts:
+        kind = getattr(getattr(part, "type", None), "value", getattr(part, "type", None))
+        if kind in ("At", "at"):
+            qq = str(getattr(part, "qq", "") or "").strip()
+            pname = str(getattr(part, "name", "") or "").strip().lstrip("@").strip()
+            if qq and pname and pname != qq and qq not in name_hints:
+                name_hints[qq] = pname
+
+    has_other_at = False
+    rendered: list[str] = []
+    for part in parts:
+        if isinstance(part, Mapping):
+            kind = part.get("type")
+            data = part.get("data", {})
+            if not isinstance(data, Mapping):
+                continue
+            if kind in ("text", "Plain"):
+                piece = data.get("text")
+                if isinstance(piece, str):
+                    rendered.append(piece)
+            elif kind in ("at", "At"):
+                qq = str(data.get("qq") or "").strip()
+                if not qq or qq in bot_ids:
+                    continue
+                has_other_at = True
+                rendered.append(_format_at_target(qq, str(data.get("name") or ""), name_hints))
+        else:
+            kind = getattr(getattr(part, "type", None), "value", getattr(part, "type", None))
+            if kind == "Plain" or type(part).__name__ == "Plain":
+                piece = getattr(part, "text", None)
+                if isinstance(piece, str):
+                    rendered.append(piece)
+            elif kind in ("At", "at") or type(part).__name__ == "At":
+                qq = str(getattr(part, "qq", "") or "").strip()
+                if not qq or qq in bot_ids:
+                    continue
+                has_other_at = True
+                rendered.append(_format_at_target(qq, str(getattr(part, "name", "") or ""), name_hints))
+
+    if has_other_at:
+        combined = "".join(rendered).strip()
+        if combined:
+            return combined
+
+    if isinstance(group_message_text, str) and group_message_text.strip():
+        gmt = group_message_text.strip()
+        if _MENTION_ACCOUNT_TAG_RE.search(gmt):
+            upgraded = _MENTION_ACCOUNT_TAG_RE.sub(
+                lambda m: _format_at_target(m.group(1), "", name_hints),
+                gmt,
+            )
+            stripped_self = _SELF_MENTION_PREFIX_RE.sub("", upgraded).strip()
+            return stripped_self or upgraded
+        if not fallback:
+            return _SELF_MENTION_PREFIX_RE.sub("", gmt).strip() or gmt
+
+    return fallback
+
+
+def _bundle_attr(bundle: Any, name: str) -> str:
+    if bundle is None:
+        return ""
+    raw = bundle.get(name) if isinstance(bundle, Mapping) else getattr(bundle, name, None)
+    return str(raw or "").strip().lower()
+
+
+def _bundle_is_authoritative(bundle: Any) -> bool:
+    if bundle is None:
+        return False
+    if isinstance(bundle, Mapping):
+        if bundle.get("is_authoritative") is True or bundle.get("is_laya_bundle") is True:
+            return True
+        return str(bundle.get("source") or "").strip().lower() in {"laya_bundle", "prototype_router", "laya"}
+    if getattr(bundle, "is_authoritative", False) is True or getattr(bundle, "is_laya_bundle", False) is True:
+        return True
+    return str(getattr(bundle, "source", "") or "").strip().lower() in {"laya_bundle", "prototype_router", "laya"}
+
+
+def apply_steering_intent_floor(bundle: Any, handle: SteeringTurnHandle | None) -> tuple[Any, bool]:
+    """Prevent a short supplement on a steering rerun from downgrading initial turn severity/recall need."""
+    if bundle is None or handle is None or not is_dataclass(bundle):
+        return bundle, False
+    with handle._lock:
+        init_posture = str(handle.initial_turn_posture or "").strip().lower()
+        init_recall = str(handle.initial_memory_recall_need or "").strip().lower()
+        init_mood = str(handle.initial_group_mood or "").strip().lower()
+        init_tone = str(handle.initial_turn_tone or "").strip().lower()
+
+    updates: dict[str, Any] = {}
+    cur_posture = _bundle_attr(bundle, "turn_posture")
+    if (
+        init_posture in _POSTURE_SEVERITY_RANK
+        and _POSTURE_SEVERITY_RANK[init_posture] > _POSTURE_SEVERITY_RANK.get(cur_posture, 0)
+    ):
+        updates["turn_posture"] = init_posture
+
+    cur_recall = _bundle_attr(bundle, "memory_recall_need")
+    if (
+        init_recall in _RECALL_NEED_RANK
+        and _RECALL_NEED_RANK[init_recall] > _RECALL_NEED_RANK.get(cur_recall, 0)
+    ):
+        updates["memory_recall_need"] = init_recall
+
+    cur_mood = _bundle_attr(bundle, "group_mood")
+    if (
+        init_mood in _GROUP_MOOD_SEVERITY_RANK
+        and _GROUP_MOOD_SEVERITY_RANK[init_mood] > _GROUP_MOOD_SEVERITY_RANK.get(cur_mood, 0)
+        and (getattr(bundle, "scope_kind", None) == "group" or getattr(bundle, "group_mood", None) is not None)
+    ):
+        updates["group_mood"] = init_mood
+        evaluated = tuple(getattr(bundle, "evaluated_heads", ()) or ())
+        if "group_mood" not in evaluated:
+            updates["evaluated_heads"] = evaluated + ("group_mood",)
+
+    cur_tone = _bundle_attr(bundle, "turn_tone")
+    if (
+        init_tone in _TONE_SEVERITY_RANK
+        and _TONE_SEVERITY_RANK[init_tone] > _TONE_SEVERITY_RANK.get(cur_tone, 0)
+    ):
+        updates["turn_tone"] = init_tone
+
+    if not updates:
+        return bundle, False
+    try:
+        return replace_dataclass(bundle, **updates), True
+    except (TypeError, ValueError):
+        return bundle, False
+
+
 def merge_steering_input(
     initial_text: str,
     supplements: Sequence[SteeringSupplement],
@@ -478,12 +701,23 @@ class SteeringTurnHandle:
     event_id: str = ""
     initial_mentioned: bool = False
     primary_quote_anchor_id: str = ""
+    initial_mentioned_other_ids: tuple[str, ...] = ()
     enabled: bool = DEFAULT_PRE_FIRST_TOKEN_STEERING_ENABLED
     max_interrupts: int = DEFAULT_MAX_INTERRUPTS
     interrupt_count: int = 0
     first_bubble_emitted: bool = False
     side_effect_tool_executed: bool = False
     side_effect_actions: list[str] = field(default_factory=list)
+    tool_round_started: bool = False
+    tool_round_actions: list[str] = field(default_factory=list)
+    initial_turn_posture: str = ""
+    initial_memory_recall_need: str = ""
+    initial_group_mood: str = ""
+    initial_turn_tone: str = ""
+    initial_media_request: str = ""
+    initial_host_tool_hint: str = ""
+    initial_active_extension_control: str = ""
+    initial_was_banter: bool | None = None
     phase: SteeringPhase = SteeringPhase.WAITING_FIRST_TOKEN
     supplements: list[SteeringSupplement] = field(default_factory=list)
     deferred_supplements: list[SteeringSupplement] = field(default_factory=list)
@@ -498,6 +732,82 @@ class SteeringTurnHandle:
     @property
     def merged_text(self) -> str:
         return merge_steering_input(self.initial_text, self.supplements)
+
+    @property
+    def all_mentioned_other_ids(self) -> tuple[str, ...]:
+        combined: list[str] = list(_normalize_id_tuple(self.initial_mentioned_other_ids))
+        for item in self.supplements:
+            for uid in _normalize_id_tuple(getattr(item, "mentioned_other_ids", ())):
+                if uid not in combined:
+                    combined.append(uid)
+        return tuple(combined)
+
+    def record_initial_intent(self, bundle: Any) -> bool:
+        """Capture initial turn Laya intent metadata so steering reruns cannot downgrade severity."""
+        if not _bundle_is_authoritative(bundle):
+            return False
+        with self._lock:
+            self.initial_turn_posture = _bundle_attr(bundle, "turn_posture")
+            self.initial_memory_recall_need = _bundle_attr(bundle, "memory_recall_need")
+            self.initial_group_mood = _bundle_attr(bundle, "group_mood")
+            self.initial_turn_tone = _bundle_attr(bundle, "turn_tone")
+            self.initial_media_request = _bundle_attr(bundle, "media_request")
+            self.initial_host_tool_hint = _bundle_attr(bundle, "host_tool_hint")
+            self.initial_active_extension_control = _bundle_attr(bundle, "active_extension_control")
+            self.initial_was_banter = evaluate_group_banter_fast_path(
+                _BANTER_INTENT_CHECK, scope_kind=self.channel, turn_intent_bundle=bundle,
+            ).use_fast_path
+        return True
+
+    def mark_tool_round_started(self, tool_names: Sequence[str] = ()) -> bool:
+        """Trip Iron Rule 2b once any tool-calling round has started on this turn."""
+        cleaned = _normalize_id_tuple(tool_names)
+        with self._lock:
+            self.tool_round_started = True
+            for name in cleaned:
+                if name not in self.tool_round_actions:
+                    self.tool_round_actions.append(name)
+            if self.phase is SteeringPhase.WAITING_FIRST_TOKEN:
+                self.phase = SteeringPhase.TOOL_ROUND_LOCKED
+        core = _event_core_dict(self.event)
+        if isinstance(core, dict):
+            core["_steering_tool_round_locked"] = True
+        return True
+
+    def has_tool_round_barrier(self) -> tuple[bool, tuple[str, ...]]:
+        """Check in-memory handle state AND native ``core_reply_tool_dispatch`` batch/round flags."""
+        with self._lock:
+            in_memory = self.tool_round_started or self.phase is SteeringPhase.TOOL_ROUND_LOCKED
+            recorded = tuple(self.tool_round_actions)
+        if in_memory:
+            return True, recorded
+        event_locked = False
+        event_names: tuple[str, ...] = ()
+        core = _event_core_dict(self.event)
+        if isinstance(core, Mapping) and core.get("_steering_tool_round_locked") is True:
+            event_locked = True
+        if self.event is not None:
+            try:
+                from .core_reply_tool_dispatch import (
+                    core_tool_round_names,
+                    has_core_tool_round_started,
+                    is_core_tool_batch_active,
+                )
+                if is_core_tool_batch_active(self.event) or has_core_tool_round_started(self.event):
+                    event_locked = True
+                    event_names = core_tool_round_names(self.event)
+            except Exception:
+                pass
+        if event_locked:
+            with self._lock:
+                self.tool_round_started = True
+                for name in event_names:
+                    if name not in self.tool_round_actions:
+                        self.tool_round_actions.append(name)
+                if self.phase is SteeringPhase.WAITING_FIRST_TOKEN:
+                    self.phase = SteeringPhase.TOOL_ROUND_LOCKED
+                return True, tuple(self.tool_round_actions)
+        return False, ()
 
     def matches_sender(self, sender_id: str, *, explicit_mention_bot: bool = False) -> bool:
         """Strictly isolate group steering to the active speaker; never allow cross-speaker hijacking."""
@@ -734,6 +1044,21 @@ def mark_steering_side_effect_executed(
     )
 
 
+def mark_steering_tool_round_started(
+    event: Any,
+    tool_names: Sequence[str] = (),
+) -> bool:
+    """Trip Iron Rule 2b on *event*'s steering handle once a tool round begins."""
+    handle = get_steering_handle(event)
+    if handle is not None:
+        return handle.mark_tool_round_started(tool_names)
+    core = _event_core_dict(event)
+    if isinstance(core, dict):
+        core["_steering_tool_round_locked"] = True
+        return True
+    return False
+
+
 def finish_steering_turn(
     event_or_handle: Any,
     *,
@@ -964,6 +1289,15 @@ class PreFirstTokenSteeringCoordinator:
         event_id: str = "",
         initial_mentioned: bool = False,
         primary_quote_anchor_id: str = "",
+        initial_mentioned_other_ids: Sequence[str] = (),
+        initial_turn_posture: str = "",
+        initial_memory_recall_need: str = "",
+        initial_group_mood: str = "",
+        initial_turn_tone: str = "",
+        initial_media_request: str = "",
+        initial_host_tool_hint: str = "",
+        initial_active_extension_control: str = "",
+        initial_was_banter: bool | None = None,
         enabled: bool | None = None,
         max_interrupts: int | None = None,
         interrupt_count: int = 0,
@@ -989,6 +1323,15 @@ class PreFirstTokenSteeringCoordinator:
             event_id=str(event_id or ""),
             initial_mentioned=bool(initial_mentioned),
             primary_quote_anchor_id=resolved_anchor,
+            initial_mentioned_other_ids=_normalize_id_tuple(initial_mentioned_other_ids),
+            initial_turn_posture=str(initial_turn_posture or "").strip().lower(),
+            initial_memory_recall_need=str(initial_memory_recall_need or "").strip().lower(),
+            initial_group_mood=str(initial_group_mood or "").strip().lower(),
+            initial_turn_tone=str(initial_turn_tone or "").strip().lower(),
+            initial_media_request=str(initial_media_request or "").strip().lower(),
+            initial_host_tool_hint=str(initial_host_tool_hint or "").strip().lower(),
+            initial_active_extension_control=str(initial_active_extension_control or "").strip().lower(),
+            initial_was_banter=initial_was_banter,
             enabled=resolved_enabled,
             max_interrupts=cap,
             interrupt_count=max(0, int(interrupt_count or 0)),
@@ -1023,6 +1366,17 @@ class PreFirstTokenSteeringCoordinator:
             carried_supplements = tuple(previous_handle.supplements)
             carried_deferred = tuple(previous_handle.deferred_supplements)
             interrupt_count = previous_handle.interrupt_count
+            initial_mentioned = bool(previous_handle.initial_mentioned)
+            primary_quote_anchor_id = previous_handle.primary_quote_anchor_id or previous_handle.event_id
+            initial_mentioned_other_ids = _normalize_id_tuple(previous_handle.initial_mentioned_other_ids)
+            initial_turn_posture = previous_handle.initial_turn_posture
+            initial_memory_recall_need = previous_handle.initial_memory_recall_need
+            initial_group_mood = previous_handle.initial_group_mood
+            initial_turn_tone = previous_handle.initial_turn_tone
+            initial_media_request = previous_handle.initial_media_request
+            initial_host_tool_hint = previous_handle.initial_host_tool_hint
+            initial_active_extension_control = previous_handle.initial_active_extension_control
+            initial_was_banter = previous_handle.initial_was_banter
         return self.begin_turn(
             previous_handle.session_key,
             turn_id=previous_handle.turn_id,
@@ -1032,8 +1386,17 @@ class PreFirstTokenSteeringCoordinator:
             origin_key=previous_handle.origin_key,
             event=event if event is not None else previous_handle.event,
             event_id=event_id or previous_handle.event_id,
-            initial_mentioned=bool(previous_handle.initial_mentioned),
-            primary_quote_anchor_id=previous_handle.primary_quote_anchor_id or previous_handle.event_id,
+            initial_mentioned=initial_mentioned,
+            primary_quote_anchor_id=primary_quote_anchor_id,
+            initial_mentioned_other_ids=initial_mentioned_other_ids,
+            initial_turn_posture=initial_turn_posture,
+            initial_memory_recall_need=initial_memory_recall_need,
+            initial_group_mood=initial_group_mood,
+            initial_turn_tone=initial_turn_tone,
+            initial_media_request=initial_media_request,
+            initial_host_tool_hint=initial_host_tool_hint,
+            initial_active_extension_control=initial_active_extension_control,
+            initial_was_banter=initial_was_banter,
             enabled=previous_handle.enabled,
             max_interrupts=previous_handle.max_interrupts,
             interrupt_count=interrupt_count,
@@ -1124,6 +1487,7 @@ class PreFirstTokenSteeringCoordinator:
         event: Any = None,
         tool_executor: Any = None,
         cancel_runner: bool = True,
+        mentioned_other_ids: Sequence[str] = (),
     ) -> SteeringDecision:
         """Evaluate all guardrails and atomically interrupt an eligible pre-first-token turn."""
         handle = self.active_turn(session_key)
@@ -1142,6 +1506,7 @@ class PreFirstTokenSteeringCoordinator:
             explicit_mention_bot=bool(explicit_mention_bot),
             received_at=self._clock(),
             event=event,
+            mentioned_other_ids=_normalize_id_tuple(mentioned_other_ids),
         )
 
         if event is not None and handle.event is event:
@@ -1205,6 +1570,7 @@ class PreFirstTokenSteeringCoordinator:
         side_effect_blocked, side_effect_actions = handle.has_side_effect_barrier(
             tool_executor=tool_executor,
         )
+        tool_round_blocked, tool_round_actions = handle.has_tool_round_barrier()
 
         aborted_event = None
         owner_task_to_cancel: asyncio.Task[Any] | None = None
@@ -1267,6 +1633,38 @@ class PreFirstTokenSteeringCoordinator:
                     merged_text=handle.merged_text,
                     supplement=supplement,
                     side_effect_actions=tuple(handle.side_effect_actions),
+                )
+
+            # Iron Rule 2b: Active or started tool-calling round -> NEVER interrupt.
+            if (
+                tool_round_blocked
+                or handle.tool_round_started
+                or handle.phase is SteeringPhase.TOOL_ROUND_LOCKED
+            ):
+                handle.tool_round_started = True
+                for act in tool_round_actions:
+                    if act not in handle.tool_round_actions:
+                        handle.tool_round_actions.append(act)
+                if handle.phase is SteeringPhase.WAITING_FIRST_TOKEN:
+                    handle.phase = SteeringPhase.TOOL_ROUND_LOCKED
+                handle.deferred_supplements.append(supplement)
+                recorded_tools = tuple(handle.tool_round_actions)
+                logger.info(
+                    "[CompanionV2] 补话顺延：当前轮已进入工具调用阶段 session=%s turn_id=%s tools=%s",
+                    handle.session_key,
+                    handle.turn_id,
+                    ",".join(recorded_tools) or "-",
+                )
+                return SteeringDecision(
+                    interrupted=False,
+                    block_reason=SteeringBlockReason.TOOL_ROUND_ACTIVE,
+                    defer_to_next_turn=True,
+                    turn_id=handle.turn_id,
+                    interrupt_count=handle.interrupt_count,
+                    max_interrupts=handle.max_interrupts,
+                    merged_text=handle.merged_text,
+                    supplement=supplement,
+                    tool_round_actions=recorded_tools,
                 )
 
             # Guardrail 3: Single-turn interrupt cap (max_interrupts = 1) -> NEVER livelock.
@@ -1469,9 +1867,11 @@ __all__ = [
     "SteeringSupplement",
     "SteeringTurnHandle",
     "apply_steered_merged_text_to_event",
+    "apply_steering_intent_floor",
     "attach_steering_handle",
     "claim_steering_first_bubble",
     "finish_steering_turn",
+    "format_steering_event_text",
     "get_steering_handle",
     "has_executed_side_effect_tool",
     "is_irreversible_side_effect",
@@ -1479,6 +1879,7 @@ __all__ = [
     "iter_stream_with_steering",
     "mark_steering_first_bubble_emitted",
     "mark_steering_side_effect_executed",
+    "mark_steering_tool_round_started",
     "merge_steering_input",
     "resolve_pre_first_token_steering_enabled",
 ]

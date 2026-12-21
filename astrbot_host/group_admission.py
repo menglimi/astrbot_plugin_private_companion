@@ -81,3 +81,10 @@ def mentioned_account_ids(event):
         if value.isascii() and value.isdecimal():
             found.append(value)
     return tuple(dict.fromkeys(found))
+
+
+def mentioned_other_account_ids(event, account_id):
+    """Read non-bot, non-all @ target IDs from the authenticated native component chain."""
+    if getattr(event, "message_obj", None) is None:
+        return ()
+    return group_trigger_facts(event, account_id)["mentioned_other_ids"]
