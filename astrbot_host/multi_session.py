@@ -2546,8 +2546,13 @@ class MultiHostSession:
                         group_trigger["mentions_others"] = True
                     # The captured skeleton retains mentions and media placeholders;
                     # the memory text below intentionally contains only plain words.
-                    group_trigger["bare_mention"] = (group_trigger["mentioned"]
-                        and not strip_address_markers(captured.text).strip())
+                    # A message quoting another message (reply_ids) is never a bare mention,
+                    # even when resolved Reply components omit "[引用消息不可用]".
+                    group_trigger["bare_mention"] = (
+                        group_trigger["mentioned"]
+                        and not group_trigger.get("reply_ids")
+                        and not strip_address_markers(captured.text).strip()
+                    )
                     # Native media fallbacks carry placeholders; only original
                     # Plain components may become a member's memory evidence.
                     pre_steering_group_text = original_group_plain_text

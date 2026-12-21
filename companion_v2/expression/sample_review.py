@@ -21,19 +21,41 @@ class ExpressionSampleReviewStore:
                              context.role_binding.role.subject_id)
         return PREFIX + digest([owner, context.scope]) + ":" + digest(handle)
 
-    def read(self, context, handle):
-        row = self.runtime.read_one("SELECT value FROM runtime_metadata WHERE key = ?",
-                                    (self.key(context, handle),))
-        if row is None:
+    @staticmethod
+    def parse_raw_value(raw_value, handle):
+        if raw_value is None:
             return None
         try:
-            value = json.loads(row["value"])
+            value = json.loads(raw_value)
             if (value["handle"] != handle or value["state"] not in ("pending", "approved", "rejected")
                     or type(value["revision"]) is not int or value["revision"] < 1):
                 raise ValueError
             return value
         except (ValueError, TypeError, KeyError):
             raise TaskError("expression_sample_review_invalid", "stored sample decision is invalid") from None
+
+    def read(self, context, handle):
+        row = self.runtime.read_one("SELECT value FROM runtime_metadata WHERE key = ?",
+                                    (self.key(context, handle),))
+        if row is None:
+            return None
+        return self.parse_raw_value(row["value"], handle)
+
+    def read_raw_keys(self, keys):
+        """Batch-load raw ``runtime_metadata`` values for many sample-review keys."""
+        unique = tuple(dict.fromkeys(k for k in keys if isinstance(k, str) and k))
+        if not unique:
+            return {}
+        found = {}
+        for start in range(0, len(unique), 400):
+            chunk = unique[start:start + 400]
+            marks = ",".join("?" for _ in chunk)
+            for row in self.runtime.read_all(
+                f"SELECT key, value FROM runtime_metadata WHERE key IN ({marks})",
+                chunk,
+            ):
+                found[row["key"]] = row["value"]
+        return found
 
     def observe(self, context, sample, at):
         value = self.read(context, sample.handle)
@@ -62,5 +84,16 @@ class ExpressionSampleReviewStore:
 
     def allows_handles(self, context, handles):
         """Revoked samples also retire their influence without deleting audit history."""
-        return all((value := self.read(context, handle)) is None or value["state"] != "rejected"
-                   for handle in handles)
+        items = tuple(handles)
+        if not items:
+            return True
+        if len(items) == 1:
+            value = self.read(context, items[0])
+            return value is None or value["state"] != "rejected"
+        key_pairs = [(self.key(context, handle), handle) for handle in items]
+        raw_map = self.read_raw_keys(key for key, _ in key_pairs)
+        for key, handle in key_pairs:
+            value = self.parse_raw_value(raw_map.get(key), handle)
+            if value is not None and value["state"] == "rejected":
+                return False
+        return True

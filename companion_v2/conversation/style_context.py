@@ -192,12 +192,70 @@ class ConversationExpressionStyleContext:
                 seen = {(row["signal_id"], row["run_id"]) for row in rows}
                 rows.extend(row for row in self._adopted_rows(owner_key, family)
                             if (row["signal_id"], row["run_id"]) not in seen)
+        is_private = context.scope.kind.value == "private"
+        # Pre-resolve group evidence contexts once across all adopted rules instead of
+        # repeating per-row queries against conversation_batches/native_observations.
+        group_ctx_map = None
+        if not is_private and callable(getattr(self.catalog, "batch_group_evidence_contexts", None)):
+            needed_keys = []
+            for row in rows:
+                try:
+                    window = json.loads(row["sample_json"])
+                except Exception:
+                    continue
+                if window.get("source_kind", "confirmed_reply") == "conversation_input":
+                    ck = window.get("context_key")
+                    if type(ck) is str and len(ck) == 64:
+                        needed_keys.append(ck)
+            if needed_keys:
+                group_ctx_map = self.catalog.batch_group_evidence_contexts(needed_keys, context)
+
+        private_ctx_memo = {}
+        private_avail_memo = {}
+
+        def _resolve_evidence_context(window):
+            ck = window.get("context_key")
+            if not is_private and group_ctx_map is not None:
+                if ck is None:
+                    raise TaskError("expression_sample_changed", "original group sample context is unavailable")
+                if type(ck) is not str or len(ck) != 64:
+                    raise TaskError("expression_sample_changed", "original group sample context is invalid")
+                found = group_ctx_map.get(ck)
+                if found is None:
+                    raise TaskError("expression_sample_changed", "original sample belongs to another group or role")
+                return found
+            if is_private and type(ck) is str:
+                if ck in private_ctx_memo:
+                    cached = private_ctx_memo[ck]
+                    if isinstance(cached, Exception):
+                        raise cached
+                    return cached
+                try:
+                    resolved = self.catalog.evidence_context(window, context)
+                except Exception as err:
+                    private_ctx_memo[ck] = err
+                    raise
+                private_ctx_memo[ck] = resolved
+                return resolved
+            return self.catalog.evidence_context(window, context)
+
+        def _private_available(source):
+            skey = getattr(source, "key", None)
+            if skey is not None and skey in private_avail_memo:
+                return private_avail_memo[skey]
+            ok = bool(self.catalog.private_source_available(source, context, at))
+            if skey is not None:
+                private_avail_memo[skey] = ok
+            return ok
+
+        pending_handle_checks = []
         pool, scopes = [], set()
         for row in rows:
             try:
                 window = json.loads(row["sample_json"])
                 source_kind = window.get("source_kind", "confirmed_reply")
-                if context.scope.kind.value == "private":
+                private_source = None
+                if is_private:
                     if source_kind in ("shared_pack", "legacy_expression"):
                         # These rules carry their own text, so they belong to
                         # the participant and follow them through conversation
@@ -212,8 +270,8 @@ class ConversationExpressionStyleContext:
                                 family = self._family(context)
                             eligible = row["scope_key"] in family
                     else:
-                        source = self.catalog.evidence_context(window, context)
-                        eligible = self.catalog.private_source_available(source, context, at)
+                        private_source = _resolve_evidence_context(window)
+                        eligible = _private_available(private_source)
                 else:
                     # A group owns both self-contained and dialogue rules across
                     # AstrBot's ``/new`` conversation rotations, scoped to the
@@ -229,40 +287,93 @@ class ConversationExpressionStyleContext:
                     eligible = style_learning.applicability_matches_channel(applicability, channel)
                 except (TypeError, ValueError):
                     eligible = False
+            if not eligible:
+                continue
             # A withdrawn sample must not keep a candidate slot: the rule would be
             # dropped again when its material is re-read, but it would first crowd
             # still-valid rules out of the bounded rotation.
-            if eligible and window.get("source_kind") == "conversation_input":
+            if window.get("source_kind") == "conversation_input":
                 try:
                     handles = json.loads(row["evidence_json"])
                     if evidence_snapshot(window, handles) is not None:
-                        source = None
-                        if window.get("context_key"):
+                        source = private_source
+                        if source is None and window.get("context_key"):
                             try:
-                                source = self.catalog.evidence_context(window, context)
+                                source = _resolve_evidence_context(window)
                             except TaskError:
                                 source = None
-                        eligible = handles_allowed(self.catalog, context, handles, source=source)
                     else:
-                        source = self.catalog.evidence_context(window, context)
-                        eligible = handles_allowed(self.catalog, context, handles, source=source)
+                        source = private_source if private_source is not None else _resolve_evidence_context(window)
+                    pending_handle_checks.append((row, handles, source))
                 except Exception:
-                    eligible = False
-            if eligible:
+                    continue
+            else:
                 pool.append((row["signal_id"], row["run_id"]))
                 scopes.add(row["scope_key"])
+
+        if pending_handle_checks:
+            reviews = getattr(self.catalog, "reviews", None)
+            read_raw_keys = getattr(reviews, "read_raw_keys", None)
+            parse_raw_value = getattr(reviews, "parse_raw_value", None)
+            if callable(read_raw_keys) and callable(parse_raw_value) and callable(getattr(reviews, "key", None)):
+                all_keys = []
+                row_check_specs = []
+                for row, handles, source in pending_handle_checks:
+                    try:
+                        pairs = []
+                        for handle in handles:
+                            pairs.append((reviews.key(context, handle), handle))
+                        if source is not None and source.scope != context.scope:
+                            for handle in handles:
+                                pairs.append((reviews.key(source, handle), handle))
+                        for key, _ in pairs:
+                            all_keys.append(key)
+                        row_check_specs.append((row, pairs))
+                    except Exception:
+                        continue
+                raw_review_map = read_raw_keys(all_keys)
+                for row, pairs in row_check_specs:
+                    try:
+                        allowed = True
+                        for key, handle in pairs:
+                            parsed = parse_raw_value(raw_review_map.get(key), handle)
+                            if parsed is not None and parsed["state"] == "rejected":
+                                allowed = False
+                                break
+                    except Exception:
+                        allowed = False
+                    if allowed:
+                        pool.append((row["signal_id"], row["run_id"]))
+                        scopes.add(row["scope_key"])
+            else:
+                for row, handles, source in pending_handle_checks:
+                    try:
+                        if handles_allowed(self.catalog, context, handles, source=source):
+                            pool.append((row["signal_id"], row["run_id"]))
+                            scopes.add(row["scope_key"])
+                    except Exception:
+                        continue
         if not pool:
             return [], False
         # Rotation counters live under the scope a rule was learned in. The pool
         # now spans a group's windows, so combine their counters exactly like
         # the review page does: sum the injections, keep the most recent use.
         usage_map = {}
-        for source_scope in sorted(scopes):
-            for identifier, (injections, last) in style_rotation.usage(
-                    self.runtime, owner_key, source_scope).items():
-                previous = usage_map.get(identifier, (0, None))
-                usage_map[identifier] = (previous[0] + injections,
-                    max((item for item in (previous[1], last) if item is not None), default=None))
+        sorted_scopes = tuple(sorted(scopes))
+        if len(sorted_scopes) > 1 and callable(getattr(style_rotation, "usage_many", None)):
+            per_scope = style_rotation.usage_many(self.runtime, owner_key, sorted_scopes)
+            for source_scope in sorted_scopes:
+                for identifier, (injections, last) in per_scope.get(source_scope, {}).items():
+                    previous = usage_map.get(identifier, (0, None))
+                    usage_map[identifier] = (previous[0] + injections,
+                        max((item for item in (previous[1], last) if item is not None), default=None))
+        else:
+            for source_scope in sorted_scopes:
+                for identifier, (injections, last) in style_rotation.usage(
+                        self.runtime, owner_key, source_scope).items():
+                    previous = usage_map.get(identifier, (0, None))
+                    usage_map[identifier] = (previous[0] + injections,
+                        max((item for item in (previous[1], last) if item is not None), default=None))
         # The sample is drawn once here and sealed into the turn, so re-reading the
         # turn reproduces exactly the same rules.
         picked = style_rotation.sample(pool, usage_map=usage_map,

@@ -445,7 +445,29 @@ class SteeringAbortSignal:
 
 
 _MENTION_ACCOUNT_TAG_RE = re.compile(r"\[提及账号\s+([^\]]+?)\]")
-_SELF_MENTION_PREFIX_RE = re.compile(r"^(?:<提及自己>\s*)+")
+_SELF_MENTION_ANY_RE = re.compile(r"[ \t]*<提及自己>[ \t]*")
+
+
+def _strip_redundant_self_mentions(text: str, *, preserve_bare: bool = True) -> str:
+    """Remove leading, mid-sentence, and trailing ``<提及自己>`` placeholders.
+
+    Preserves line breaks and returns the original stripped token only when
+    ``preserve_bare`` is True and removing the placeholder leaves empty text.
+    """
+    raw = str(text or "").strip()
+    if not raw or "<提及自己>" not in raw:
+        return raw
+    cleaned_lines: list[str] = []
+    for line in raw.splitlines():
+        piece = _SELF_MENTION_ANY_RE.sub(" ", line).strip()
+        if piece:
+            cleaned_lines.append(piece)
+    cleaned = "\n".join(cleaned_lines).strip()
+    if cleaned:
+        return cleaned
+    return raw if preserve_bare else ""
+
+
 _POSTURE_SEVERITY_RANK: dict[str, int] = {
     "casual": 0,
     "playful": 0,
@@ -576,7 +598,7 @@ def format_steering_event_text(
                 rendered.append(_format_at_target(qq, str(getattr(part, "name", "") or ""), name_hints))
 
     if has_other_at:
-        combined = "".join(rendered).strip()
+        combined = _strip_redundant_self_mentions("".join(rendered))
         if combined:
             return combined
 
@@ -587,12 +609,11 @@ def format_steering_event_text(
                 lambda m: _format_at_target(m.group(1), "", name_hints),
                 gmt,
             )
-            stripped_self = _SELF_MENTION_PREFIX_RE.sub("", upgraded).strip()
-            return stripped_self or upgraded
+            return _strip_redundant_self_mentions(upgraded) or upgraded
         if not fallback:
-            return _SELF_MENTION_PREFIX_RE.sub("", gmt).strip() or gmt
+            return _strip_redundant_self_mentions(gmt) or gmt
 
-    return fallback
+    return _strip_redundant_self_mentions(fallback)
 
 
 def _bundle_attr(bundle: Any, name: str) -> str:
@@ -670,11 +691,11 @@ def merge_steering_input(
     supplements: Sequence[SteeringSupplement],
 ) -> str:
     """Seamlessly combine original user text with arrived steering supplement(s)."""
-    parts: list[str] = []
+    raw_parts: list[str] = []
     seen_event_ids: set[str] = set()
     base = str(initial_text or "").strip()
     if base:
-        parts.append(base)
+        raw_parts.append(base)
     for item in supplements:
         eid = str(item.event_id or "").strip()
         if eid and eid in seen_event_ids:
@@ -683,8 +704,17 @@ def merge_steering_input(
             seen_event_ids.add(eid)
         text = str(item.text or "").strip()
         if text:
-            parts.append(text)
-    return "\n".join(parts)
+            raw_parts.append(text)
+    if not raw_parts:
+        return ""
+    cleaned_parts = [
+        cleaned
+        for piece in raw_parts
+        if (cleaned := _strip_redundant_self_mentions(piece, preserve_bare=False))
+    ]
+    if cleaned_parts:
+        return "\n".join(cleaned_parts)
+    return "\n".join(raw_parts)
 
 
 @dataclass

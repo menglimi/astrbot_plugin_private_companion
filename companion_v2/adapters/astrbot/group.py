@@ -78,6 +78,33 @@ def _has_self_mention_segment(segments, event, account_id):
     return False
 
 
+def _native_reply_is_resolved(part) -> bool:
+    """True when a native ``Reply`` already carries quoted text or chain for native rendering."""
+    for attr in ("message_str", "text"):
+        val = getattr(part, attr, None)
+        if isinstance(val, str) and val.strip():
+            return True
+    chain = getattr(part, "chain", None)
+    return isinstance(chain, (list, tuple)) and bool(chain)
+
+
+def _event_has_resolved_native_reply(event, reply_id=None) -> bool:
+    """True when the event's native ``Reply`` component already holds resolved quote content."""
+    target_id = str(reply_id).strip() if reply_id is not None and str(reply_id).strip() else ""
+    native_parts = getattr(getattr(event, "message_obj", None), "message", ()) or ()
+    for part in native_parts:
+        kind = getattr(getattr(part, "type", None), "value", getattr(part, "type", None))
+        if kind != "Reply" and type(part).__name__ != "Reply":
+            continue
+        if target_id:
+            part_id = getattr(part, "id", None)
+            if part_id is not None and str(part_id).strip() and str(part_id).strip() != target_id:
+                continue
+        if _native_reply_is_resolved(part):
+            return True
+    return False
+
+
 def group_event_route(event):
     """Cross-check normalized fields against one supported authenticated event."""
     message, meta, session = event.message_obj, event.platform_meta, event.session
@@ -209,6 +236,7 @@ class NativeGroupBridge(NativePrivateBridge):
                 else:
                     forward_summary = "[合并转发消息]"
         forward_summary_used = False
+        has_resolved_reply = False
         text, has_text, stt_used = [], False, False
         for part in parts:
             if isinstance(part, Mapping):
@@ -241,7 +269,11 @@ class NativeGroupBridge(NativePrivateBridge):
                     else:
                         text.append("\n[图片不可用]\n")
                 elif kind == "reply":
-                    text.append("\n[引用消息不可用]\n")
+                    if _event_has_resolved_native_reply(event, data.get("id")):
+                        has_resolved_reply = True
+                        has_text |= not require_text
+                    else:
+                        text.append("\n[引用消息不可用]\n")
                 elif kind == "forward":
                     if forward_summary:
                         if not forward_summary_used:
@@ -303,6 +335,10 @@ class NativeGroupBridge(NativePrivateBridge):
                         forward_summary_used = True
                     has_text = True
                     continue
+                if kind == "Reply" and _native_reply_is_resolved(part):
+                    has_resolved_reply = True
+                    has_text |= not require_text
+                    continue
                 has_text |= kind == "Reply" and not require_text
                 text.append({"Image": "\n[图片不可用]\n", "Reply": "\n[引用消息不可用]\n",
                              "Forward": "\n[合并转发不可用]\n", "Node": "\n[合并转发不可用]\n",
@@ -314,6 +350,9 @@ class NativeGroupBridge(NativePrivateBridge):
         value = "".join(text)
         if not has_text and _has_self_mention_segment(segments, event, route.account_id):
             value = SELF_MENTION if not value.strip() else f"{SELF_MENTION} {value.strip()}"
+            has_text = True
+        if not value.strip() and has_resolved_reply and not require_text:
+            value = "[引用消息]"
             has_text = True
         if ((not has_text and (require_text or not media_only_allowed))
                 or not value.strip() or len(value) > 65536):

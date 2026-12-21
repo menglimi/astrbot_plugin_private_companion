@@ -68,9 +68,12 @@ def _recent_group_bot_messages(application, context, event_id, at):
     try:
         messages = application.messages
         require(messages.tasks.authorize_context(context, action="conversation.reply", observed_at=at))
-        from companion_v2.conversation.native_history import body, group_body, group_rows, reference, rows
+        from companion_v2.conversation.native_history import (
+            body, group_body, group_rows, prefetch_references, reference, rows,
+        )
         from companion_v2.execution.models import TaskError
         from companion_v2.foundation.refs import ScopeKind
+        from companion_v2.sources.dependencies import validation_batch
 
         use_group = getattr(getattr(context, "scope", None), "kind", None) is ScopeKind.GROUP
         candidates = (
@@ -80,32 +83,40 @@ def _recent_group_bot_messages(application, context, event_id, at):
         )
         recent = []
         remaining = 2800
-        for row in candidates:
-            if remaining <= 0:
-                break
-            if event_id and row["event_id"] == event_id:
-                continue
-            try:
-                item = (
-                    group_body(messages, row, context, at)
-                    if use_group
-                    else body(messages, reference(row), context, at)
-                )
-            except (TaskError, ValueError, KeyError, TypeError):
-                continue
-            text = str(item.get("text", "")).strip()
-            if not text or remaining <= 0:
-                continue
-            text = text[:min(500, remaining)]
-            recent.append({"text": text, "returned_at": item.get("delivered_at", "")})
-            remaining -= len(text)
+        with validation_batch(messages.runtime, at):
+            obs_ids = [
+                row["observation_id"]
+                for row in candidates
+                if not (event_id and row["event_id"] == event_id) and row["observation_id"]
+            ]
+            if obs_ids:
+                prefetch_references(messages.runtime, obs_ids, context, at)
+            for row in candidates:
+                if remaining <= 0:
+                    break
+                if event_id and row["event_id"] == event_id:
+                    continue
+                try:
+                    item = (
+                        group_body(messages, row, context, at)
+                        if use_group
+                        else body(messages, reference(row), context, at)
+                    )
+                except (TaskError, ValueError, KeyError, TypeError):
+                    continue
+                text = str(item.get("text", "")).strip()
+                if not text or remaining <= 0:
+                    continue
+                text = text[:min(500, remaining)]
+                recent.append({"text": text, "returned_at": item.get("delivered_at", "")})
+                remaining -= len(text)
         return list(reversed(recent))
     except Exception as error:
         logger.debug("[CompanionV2] Laya 群聊回复历史暂不可用 error_type=%s", type(error).__name__)
         return []
 
 
-def _role_state_summary(application, context):
+def _role_state_summary(application, context, *, at=None):
     """Read a brief, authorized role-state summary so Laya tone matches role energy/mood."""
     if application is None or context is None:
         return None
@@ -113,7 +124,13 @@ def _role_state_summary(application, context):
     if role_state is None:
         return None
     try:
-        view = role_state.read(context)
+        if at is not None:
+            try:
+                view = role_state.read(context, at=at)
+            except TypeError:
+                view = role_state.read(context)
+        else:
+            view = role_state.read(context)
     except Exception:
         return None
     values = view.get("values") if isinstance(view, dict) else None
@@ -240,7 +257,7 @@ def core_decision_facts(event, prepared, application, *, at):
     elif context is not None:
         facts["recent_private_messages"] = _recent_private_messages(
             application, context, prepared.get("event_id") or getattr(native, "event_id", None), at)
-    state_summary = _role_state_summary(application, context)
+    state_summary = _role_state_summary(application, context, at=at)
     if state_summary:
         facts["role_state_summary"] = state_summary
     return facts

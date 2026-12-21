@@ -1168,7 +1168,8 @@ class PrivateDebounce:
             return
         for attachment in attachments:
             for part in (attachment, *(getattr(attachment, "chain", None) or ())):
-                for attr in ("file", "path", "url"):
+                attrs = ("file_", "path", "url") if hasattr(part, "file_") else ("file", "path", "url")
+                for attr in attrs:
                     path = getattr(part, attr, None)
                     if isinstance(path, str) and path in owned:
                         track(path)
@@ -1184,7 +1185,8 @@ class PrivateDebounce:
         detached: list[str] = []
         for attachment in attachments:
             for part in (attachment, *(getattr(attachment, "chain", None) or ())):
-                for attr in ("file", "path", "url"):
+                attrs = ("file_", "path", "url") if hasattr(part, "file_") else ("file", "path", "url")
+                for attr in attrs:
                     path = getattr(part, attr, None)
                     if isinstance(path, str) and path in owned and path not in detached:
                         untrack(path)

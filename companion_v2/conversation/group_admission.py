@@ -627,20 +627,28 @@ class GroupReplyAdmission:
                 missing_event_ids.append(str(copy["event_id"]))
             enriched.append(copy)
         if missing_event_ids:
-            from .native_history import group_body, group_rows
+            from .native_history import group_body, group_rows, prefetch_references
+            from companion_v2.sources.dependencies import validation_batch
             by_event = {}
             missing = set(missing_event_ids)
             candidates = group_rows(self.runtime, context, kind="assistant", end=stamp(at), limit=64)
-            for row in reversed(candidates):
-                eid = row["event_id"]
-                if eid not in missing:
-                    continue
-                try:
-                    payload = group_body(self.messages, row, context, at)
-                except (TaskError, ValueError, TypeError, KeyError):
-                    continue
-                text = clean_group_text(payload["text"])
-                by_event[eid] = (by_event.get(eid, "") + " " + text).strip()[:160]
+            with validation_batch(self.runtime, at):
+                matched_obs_ids = [
+                    row["observation_id"] for row in candidates
+                    if row["event_id"] in missing and row["observation_id"]
+                ]
+                if matched_obs_ids:
+                    prefetch_references(self.runtime, matched_obs_ids, context, at)
+                for row in reversed(candidates):
+                    eid = row["event_id"]
+                    if eid not in missing:
+                        continue
+                    try:
+                        payload = group_body(self.messages, row, context, at)
+                    except (TaskError, ValueError, TypeError, KeyError):
+                        continue
+                    text = clean_group_text(payload["text"])
+                    by_event[eid] = (by_event.get(eid, "") + " " + text).strip()[:160]
             for item in enriched:
                 if not str(item.get("text") or "").strip():
                     item["text"] = by_event.get(str(item.get("event_id") or ""), "")

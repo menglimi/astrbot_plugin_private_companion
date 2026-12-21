@@ -601,6 +601,114 @@ class ExpressionSampleCatalog:
     def catalogue(self, samples):
         return [{"handle": item.handle, "text": item.text} for item in samples.samples]
 
+    def batch_group_evidence_contexts(self, keys, context):
+        """Batch-resolve group evidence contexts for many ``context_key``s in O(1) SQL reads."""
+        if context.scope.kind is not ScopeKind.GROUP:
+            return {}
+        unique = tuple(dict.fromkeys(k for k in keys if type(k) is str and len(k) == 64))
+        if not unique:
+            return {}
+        from companion_v2.storage.native_dedup import resolve_context_json
+
+        resolved = {}
+        handled = set()
+
+        def _try_accept(key, raw_json, *, mark_on_valid=False):
+            if key in resolved:
+                return True
+            try:
+                original = TaskContext.restore(json.loads(resolve_context_json(self.runtime, raw_json)))
+            except (TypeError, ValueError, KeyError):
+                return False
+            if original.key == key:
+                if mark_on_valid:
+                    handled.add(key)
+                if same_stable_group_scope(
+                    original.scope,
+                    context.scope,
+                    left_role=original.role_binding.role,
+                    right_role=context.role_binding.role,
+                ):
+                    resolved[key] = original
+                    handled.add(key)
+                    return True
+            return False
+
+        # 1. Batched latest-per-key conversation_batches lookup (exact match to ORDER BY rowid DESC LIMIT 1).
+        for start in range(0, len(unique), 400):
+            chunk = unique[start:start + 400]
+            marks = ",".join("?" for _ in chunk)
+            try:
+                rows = self.runtime.read_all(
+                    f"""SELECT origin_key, context_json
+                        FROM conversation_batches
+                        WHERE rowid IN (
+                            SELECT MAX(rowid) FROM conversation_batches
+                            WHERE origin_key IN ({marks})
+                            GROUP BY origin_key
+                        )""",
+                    chunk,
+                )
+            except Exception:
+                rows = ()
+            for row in rows:
+                k = row["origin_key"]
+                handled.add(k)
+                _try_accept(k, row["context_json"])
+
+        # 2. Fast indexed join via conversation_contexts + EXISTS on native input observations.
+        missing = [k for k in unique if k not in handled]
+        if missing:
+            for start in range(0, len(missing), 400):
+                chunk = missing[start:start + 400]
+                marks = ",".join("?" for _ in chunk)
+                try:
+                    rows = self.runtime.read_all(
+                        f"""SELECT c.context_key, c.context_json
+                            FROM conversation_contexts c
+                            WHERE c.rowid IN (
+                                SELECT MAX(rowid) FROM conversation_contexts
+                                WHERE context_key IN ({marks})
+                                GROUP BY context_key
+                            )
+                              AND EXISTS (
+                                  SELECT 1 FROM conversation_native_observations o
+                                  WHERE o.context_key = c.context_key
+                                    AND o.kind = 'input'
+                                    AND o.delivery_state = 'input_observed'
+                              )""",
+                        chunk,
+                    )
+                except Exception:
+                    rows = ()
+                for row in rows:
+                    _try_accept(row["context_key"], row["context_json"], mark_on_valid=True)
+
+        # 3. Batched fallback for legacy/unhashed keys stored inline in conversation_native_observations.
+        still_missing = [k for k in unique if k not in handled]
+        if still_missing:
+            for start in range(0, len(still_missing), 400):
+                chunk = still_missing[start:start + 400]
+                marks = ",".join("?" for _ in chunk)
+                try:
+                    rows = self.runtime.read_all(
+                        f"""SELECT context_key, context_json
+                            FROM conversation_native_observations
+                            WHERE rowid IN (
+                                SELECT MAX(rowid) FROM conversation_native_observations
+                                WHERE context_key IN ({marks})
+                                  AND kind = 'input'
+                                  AND delivery_state = 'input_observed'
+                                GROUP BY context_key
+                            )""",
+                        chunk,
+                    )
+                except Exception:
+                    rows = ()
+                for row in rows:
+                    _try_accept(row["context_key"], row["context_json"], mark_on_valid=True)
+        return resolved
+
     def evidence_context(self, window, context):
         key = window.get("context_key")
         if key is None:

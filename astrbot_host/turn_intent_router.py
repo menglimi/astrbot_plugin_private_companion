@@ -207,22 +207,9 @@ def _detect_has_recent_sticker(application, context, *, at: datetime) -> bool:
 def _detect_narrow_style_rules_present(application, context, *, at: datetime) -> bool:
     if application is None or context is None:
         return False
-    messages = getattr(application, "messages", None)
-    owner = getattr(messages, "expression_style_context", None)
-    runtime = getattr(application, "runtime", None)
-    if owner is None or runtime is None:
-        return False
-    try:
-        from companion_v2.expression.configuration import read_settings
+    from .core_reply_context import has_narrow_expression_style_candidates
 
-        policy = read_settings(runtime, context)
-        if not policy.get("enabled", True):
-            return False
-        snapshot = owner.capture(context, at, policy=policy)
-        rules = getattr(snapshot, "rules", ()) or ()
-        return len(rules) > 0
-    except Exception:
-        return False
+    return has_narrow_expression_style_candidates(application, context, at)
 
 
 def _detect_memory_provider_active(application, context, *, host_context=None) -> bool:
@@ -583,7 +570,9 @@ async def prepare_turn_intent_bundle(
             )
 
         if callable(read_snapshot):
-            with read_snapshot():
+            from companion_v2.sources.dependencies import validation_batch
+
+            with read_snapshot(), validation_batch(runtime, now):
                 return _collect()
         return _collect()
 

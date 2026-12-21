@@ -3193,7 +3193,7 @@ async def inject_core_reply_perception_context(event, request, *, native_context
                 _queue_pending_proactive_history_persist(state, umo, req_cid, appended_entries)
     from .core_reply_mentions import restore_bare_mention_prompt, restore_group_mentions
     restore_group_mentions(event, request, original, native_context)
-    restore_bare_mention_prompt(request, prepared)
+    restore_bare_mention_prompt(request, prepared, event=event)
     hoisted_rules = state.get("_hoisted_static_rules", ())
     hoisted_channel = state.get("_hoisted_channel", "")
     original_text = getattr(original, "group_message_text", None) or getattr(original, "text", None)
@@ -4022,9 +4022,10 @@ def event_has_video(event, *, include_quoted: bool = True):
             if kind == "Video":
                 return True
             if kind == "File":
+                file_attr = "file_" if hasattr(part, "file_") else "file"
                 if any(
                     _is_video_suffix(str(getattr(part, attr, "") or ""))
-                    for attr in ("name", "file", "url")
+                    for attr in ("name", "url", file_attr)
                 ):
                     return True
             if include_quoted and kind == "Reply":
