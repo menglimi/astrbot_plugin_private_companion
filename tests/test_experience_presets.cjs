@@ -1048,3 +1048,110 @@ test("L4 copyExperiencePath avoids Permissions Policy console error in restricte
   assert.equal(await c5.api.copyExperiencePath("kb_auto_timeout_seconds", c5.dialog), true);
   assert.deepEqual(c5.clipboardCalls, ["kb_auto_timeout_seconds"]);
 });
+
+test("unified Lingdong hub exposes banter fast-path, aesthetic gate, expression pool, warm compaction, and built-in safeguards", async () => {
+  const f = fixture({
+    scopeKind: "group",
+    modelRuntime: {
+      group_banter_fast_path_enabled: false,
+      group_banter_fast_path_thinking_mode: "inherit",
+      group_banter_fast_path_max_turns: 30,
+      kv_history_compaction_enabled: true,
+      kv_history_compaction_group_enabled: false,
+      kv_history_compaction_private_enabled: false,
+      kv_history_compaction_mode: "warm_llm",
+      kv_history_compaction_trigger_ratio: 0.75,
+    },
+    layaRuntime: {
+      post_reply_sticker_enabled: true,
+      post_reply_sticker_context_borrow_enabled: true,
+      post_reply_sticker_aesthetic_gate_enabled: false,
+      post_reply_sticker_aesthetic_min_alignment: 0.32,
+    },
+    expressionSettings: {
+      active_signal_limit: 60,
+      auto_eviction_enabled: false,
+    },
+  });
+  const api = f.api;
+  const requiredPaths = [
+    "runtime.group_banter_fast_path_enabled",
+    "runtime.group_banter_fast_path_thinking_mode",
+    "runtime.group_banter_fast_path_max_turns",
+    "runtime.post_reply_sticker_aesthetic_gate_enabled",
+    "runtime.post_reply_sticker_aesthetic_min_alignment",
+    "expression.learning.active_signal_limit",
+    "expression.learning.auto_eviction_enabled",
+    "runtime.kv_history_compaction_group_enabled",
+    "runtime.kv_history_compaction_private_enabled",
+    "runtime.kv_history_compaction_mode",
+    "runtime.kv_history_compaction_trigger_ratio",
+  ];
+  for (const p of requiredPaths) {
+    const item = api.lookupFieldByPath(p);
+    assert.ok(item, `missing Smart Upgrade item: ${p}`);
+    assert.ok((api.settingAliases(p) || []).length > 0, `missing aliases for ${p}`);
+  }
+  assert.equal(api.lookupFieldByPath("runtime.group_banter_fast_path_thinking_mode").natural, "low");
+  assert.equal(api.lookupFieldByPath("expression.learning.active_signal_limit").natural, 200);
+  assert.equal(api.lookupFieldByPath("runtime.kv_history_compaction_trigger_ratio").natural, 0.75);
+  assert.ok(Array.isArray(api.BUILTIN_SAFEGUARDS) && api.BUILTIN_SAFEGUARDS.length >= 4);
+
+  const preset = api.EXPERIENCE_PRESETS.find(p => p.id === "natural_upgraded");
+  const live = await api.readExperienceLiveState({ force: true });
+  const diff = api.computeExperienceDiff(preset, live);
+  const markup = api.experienceDiffDialogMarkup(preset, diff, { writeLayer: diff.writeLayer });
+  assert.ok(markup.includes('data-exp-fold="safeguards"'));
+  assert.ok(markup.includes("群聊自然视野与防串人组"));
+  assert.ok(markup.includes("表达规则置顶锁与软归档找回"));
+  assert.ok(markup.includes("#manage/learning/signals"));
+
+  // Apply banter fast-path (3A low thinking) + warm compaction + aesthetic gate in group scope + undo cleanly
+  const applied = await api.applyExperiencePreset("natural_upgraded", {
+    liveState: live,
+    selectedKeys: new Set([
+      "host.model_runtime:group_banter_fast_path_enabled",
+      "host.model_runtime:group_banter_fast_path_thinking_mode",
+      "host.model_runtime:kv_history_compaction_group_enabled",
+      "host.laya_runtime:post_reply_sticker_aesthetic_gate_enabled",
+    ]),
+  });
+  assert.equal(applied.ok, true, applied.message);
+  assert.equal(f.groups.host.model_runtime.group_banter_fast_path_enabled, true);
+  assert.equal(f.groups.host.model_runtime.group_banter_fast_path_thinking_mode, "low");
+  assert.equal(f.groups.host.model_runtime.kv_history_compaction_group_enabled, true);
+  assert.equal(f.groups.host.laya_runtime.post_reply_sticker_aesthetic_gate_enabled, true);
+
+  const undone = await api.undoLastExperiencePreset();
+  assert.equal(undone.ok, true, undone.message);
+  assert.equal(f.groups.host.model_runtime.group_banter_fast_path_enabled, false);
+  assert.equal(f.groups.host.model_runtime.group_banter_fast_path_thinking_mode, "inherit");
+  assert.equal(f.groups.host.model_runtime.kv_history_compaction_group_enabled, false);
+  const undoModel = f.calls.filter(c => c.endpoint === "host-options/model_runtime").at(-1);
+  assert.equal(undoModel.payload.changes.kv_history_compaction_enabled, true);
+  assert.equal(f.groups.host.laya_runtime.post_reply_sticker_aesthetic_gate_enabled, false);
+
+  // Expression learning pool capacity (200) + soft-archive auto-eviction apply & undo cleanly in role/private scope
+  const fp = fixture({
+    scopeKind: "private",
+    expressionSettings: {
+      active_signal_limit: 60,
+      auto_eviction_enabled: false,
+    },
+  });
+  const livePriv = await fp.api.readExperienceLiveState({ force: true });
+  const appliedExpr = await fp.api.applyExperiencePreset("natural_upgraded", {
+    liveState: livePriv,
+    selectedKeys: new Set([
+      "expression.learning:active_signal_limit",
+      "expression.learning:auto_eviction_enabled",
+    ]),
+  });
+  assert.equal(appliedExpr.ok, true, appliedExpr.message);
+  assert.equal(fp.groups.expression.settings.active_signal_limit, 200);
+  assert.equal(fp.groups.expression.settings.auto_eviction_enabled, true);
+  const undoneExpr = await fp.api.undoLastExperiencePreset();
+  assert.equal(undoneExpr.ok, true, undoneExpr.message);
+  assert.equal(fp.groups.expression.settings.active_signal_limit, 60);
+  assert.equal(fp.groups.expression.settings.auto_eviction_enabled, false);
+});

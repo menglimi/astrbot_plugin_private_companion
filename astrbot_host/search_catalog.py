@@ -251,7 +251,37 @@ PLUGIN_CONFIG_ALIASES: dict[str, tuple[str, ...]] = {
         "工具结果折叠上限", "工具折叠最大字符", "tool_result_compaction_max_chars",
     ),
     "runtime.kv_history_compaction_enabled": (
-        "历史阶梯压缩", "已完成历史轮次压缩", "KV缓存安全压缩", "kv_history_compaction_enabled",
+        "历史阶梯压缩", "热缓存异步对话压缩总开关", "已完成历史轮次压缩", "KV缓存安全压缩", "kv_history_compaction_enabled",
+    ),
+    "runtime.kv_history_compaction_private_enabled": (
+        "私聊热缓存异步对话压缩", "私聊热缓存压缩", "私聊对话压缩", "私聊长对话压缩", "kv_history_compaction_private_enabled",
+    ),
+    "runtime.kv_history_compaction_group_enabled": (
+        "群聊热缓存异步对话压缩", "群聊热缓存压缩", "群聊对话压缩", "群聊长对话压缩", "kv_history_compaction_group_enabled",
+    ),
+    "runtime.kv_history_compaction_mode": (
+        "对话压缩摘要方式", "热缓存语义摘要", "快速截断压缩", "warm_llm", "extractive", "kv_history_compaction_mode",
+    ),
+    "runtime.kv_history_compaction_trigger_ratio": (
+        "按模型上限自动触发比例", "热缓存压缩触发比例", "对话压缩触发比例", "75%", "kv_history_compaction_trigger_ratio",
+    ),
+    "runtime.kv_history_compaction_provider_id": (
+        "对话压缩摘要独立模型", "热缓存压缩模型", "压缩独立模型ID", "kv_history_compaction_provider_id",
+    ),
+    "runtime.kv_history_compaction_timeout_seconds": (
+        "后台异步压缩超时上限", "热缓存压缩超时", "kv_history_compaction_timeout_seconds",
+    ),
+    "runtime.kv_history_compaction_private_max_messages": (
+        "私聊对话压缩手动消息上限", "私聊手动消息上限", "kv_history_compaction_private_max_messages",
+    ),
+    "runtime.kv_history_compaction_private_max_chars": (
+        "私聊对话压缩手动字符上限", "私聊手动字符上限", "kv_history_compaction_private_max_chars",
+    ),
+    "runtime.kv_history_compaction_group_max_messages": (
+        "群聊对话压缩手动消息上限", "群聊手动消息上限", "kv_history_compaction_group_max_messages",
+    ),
+    "runtime.kv_history_compaction_group_max_chars": (
+        "群聊对话压缩手动字符上限", "群聊手动字符上限", "kv_history_compaction_group_max_chars",
     ),
     "runtime.kv_history_compaction_max_messages": (
         "历史压缩消息上限", "阶梯压缩消息数", "kv_history_compaction_max_messages",
@@ -548,7 +578,18 @@ def resolve_plugin_config_meta(path: str) -> ConfigSearchMeta | None:
             ),
             host_hint_override="多图分层清晰度衰减与图文互斥为插件全局多模态预算设置，请在 AstrBot 后台「插件配置 → 多模态｜图片视觉预算与分层清晰度」中修改。",
         )
-    if path.startswith(("runtime.tool_result_compaction_", "runtime.kv_history_compaction_")):
+    if path.startswith("runtime.kv_history_compaction_"):
+        field = path.split(".", 1)[1]
+        return ConfigSearchMeta(
+            canonical_key=path,
+            ui_surface="cottage_control",
+            route=RouteSpec(
+                tab="maintenance", subtab="cache", root="#kvCompactionWorkspace",
+                target_field=field,
+                selector=f'#kvCompactionWorkspace [data-search-key="runtime.{field}"], #kvCompactionWorkspace [data-wb-field="{field}"], #kvCompactionWorkspace',
+            ),
+        )
+    if path.startswith("runtime.tool_result_compaction_"):
         return ConfigSearchMeta(
             canonical_key=path,
             ui_surface="host_config_only",
@@ -556,7 +597,7 @@ def resolve_plugin_config_meta(path: str) -> ConfigSearchMeta | None:
                 tab="maintenance", subtab="cache", root="#maintenanceWorkspace",
                 selector="#maintenanceWorkspace",
             ),
-            host_hint_override="历史轮次与工具结果上下文压缩参数为插件全局配置，请在 AstrBot 后台「插件配置 → 运行」中修改。",
+            host_hint_override="工具结果上下文压缩参数为插件全局配置，请在 AstrBot 后台「插件配置 → 运行」中修改。",
         )
     if path.startswith("voice_reply.voice_drift_") or path.startswith("voice_reply.voice_group_ambient_"):
         return ConfigSearchMeta(

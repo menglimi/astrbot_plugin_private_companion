@@ -1111,6 +1111,9 @@
     if (section === "runtime" && field.startsWith("group_banter_fast_path_")) {
       return { group: "group_banter_fast_path", field };
     }
+    if (section === "runtime" && field.startsWith("kv_history_compaction_")) {
+      return { group: "kv_history_compaction", field };
+    }
     return null;
   }
 
@@ -1365,12 +1368,20 @@
             : `[data-search-key="runtime.${field}"], [data-laya-hub-row="runtime.${field}"], #layaControlCenter`,
         };
       }
-      if (field.startsWith("tool_result_compaction_") || field.startsWith("kv_history_compaction_")) {
+      if (field.startsWith("kv_history_compaction_")) {
+        return {
+          next: "manage", tab: "maintenance", subtab: "cache",
+          root: "#kvCompactionWorkspace",
+          targetField: field,
+          selector: `#kvCompactionWorkspace [data-search-key="runtime.${field}"], #kvCompactionWorkspace [data-wb-field="${field}"], #kvCompactionWorkspace`,
+        };
+      }
+      if (field.startsWith("tool_result_compaction_")) {
         return {
           next: "manage", tab: "maintenance", subtab: "cache",
           root: "#maintenanceWorkspace",
           selector: "#maintenanceWorkspace",
-          hostConfigHint: "工具结果折叠与历史阶梯压缩属于上下文与缓存治理全局配置，请在 AstrBot 后台「插件配置 → 运行」中修改。",
+          hostConfigHint: "工具结果折叠属于上下文与缓存治理全局配置，请在 AstrBot 后台「插件配置 → 运行」中修改。",
         };
       }
       if (field.startsWith("group_banter_fast_path_")) {

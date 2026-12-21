@@ -1592,6 +1592,17 @@ const GATE9_OPTIONAL_COMPANION_PATHS = new Set([
   "semantic.slang_auto_context_match_enabled",
   "runtime.post_reply_sticker_placement_mode",
   "runtime.post_reply_sticker_context_borrow_enabled",
+  "runtime.post_reply_sticker_aesthetic_gate_enabled",
+  "runtime.post_reply_sticker_aesthetic_min_alignment",
+  "runtime.group_banter_fast_path_enabled",
+  "runtime.group_banter_fast_path_thinking_mode",
+  "runtime.group_banter_fast_path_max_turns",
+  "runtime.kv_history_compaction_group_enabled",
+  "runtime.kv_history_compaction_private_enabled",
+  "runtime.kv_history_compaction_mode",
+  "runtime.kv_history_compaction_trigger_ratio",
+  "expression.learning.active_signal_limit",
+  "expression.learning.auto_eviction_enabled",
   "conversation.busy_gate.busy_activity_keywords",
   "semantic.embedding_provider",
   "semantic.slang_learning",
@@ -1673,6 +1684,9 @@ if (!expApi || !Array.isArray(expApi.EXPERIENCE_FIELDS)) {
     ["mmr_diversity_enabled", "expression.learning.mmr_diversity_enabled"],
     ["lane_isolation_enabled", "laya.lane_isolation_enabled"],
     ["foreground_max_concurrency", "laya.foreground_max_concurrency"],
+    ["群聊热缓存异步对话压缩", "runtime.kv_history_compaction_group_enabled"],
+    ["按模型上限自动触发比例", "runtime.kv_history_compaction_trigger_ratio"],
+    ["在消息里说出金额", "proactive.contact.balance_include_amount_in_message"],
   ];
   for (const [query, expectedPath] of top3Probes) {
     const isLayaCatalog = expectedPath.startsWith("laya.");

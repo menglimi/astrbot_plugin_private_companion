@@ -1626,6 +1626,59 @@
   .qs-exp-dialog-actions{position:sticky;bottom:0;z-index:1}
 }
 
+/* === 5b. 已内置生效的安全与体验护航卡 === */
+.qs-exp-safeguards-intro{
+  margin:0 0 var(--sp-2);
+  color:var(--t-text-soft);
+  font-size:var(--fs-micro);
+  line-height:1.55;
+}
+.qs-exp-safeguards-list{
+  display:grid;
+  gap:var(--sp-2);
+  margin:0;
+  padding:0;
+  list-style:none;
+}
+.qs-exp-safeguard-item{
+  display:grid;
+  gap:var(--sp-1);
+  padding:var(--sp-2) var(--sp-3);
+  border:1px solid var(--t-line);
+  border-radius:var(--r-sm);
+  background:var(--t-surface);
+}
+.qs-exp-safeguard-head{
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:var(--sp-2);
+  flex-wrap:wrap;
+}
+.qs-exp-safeguard-head strong{
+  color:var(--t-text-strong);
+  font-size:var(--fs-body);
+  font-weight:650;
+}
+.qs-exp-safeguard-badge{
+  display:inline-flex;
+  align-items:center;
+  padding:calc(var(--sp-1) * .5) var(--sp-2);
+  border:1px solid color-mix(in srgb,var(--t-ok) 36%,var(--t-line));
+  border-radius:var(--r-xs);
+  background:var(--t-ok-quiet);
+  color:var(--t-ok-ink);
+  font-size:var(--fs-micro);
+  font-weight:600;
+  line-height:1.3;
+}
+.qs-exp-safeguard-item p{
+  margin:0;
+  color:var(--t-text-soft);
+  font-size:var(--fs-micro);
+  line-height:1.55;
+}
+
 /* === 6. 动效降级与无障碍偏好 === */
 :root[data-motion="low"] .qs-exp-dialog[open],
 :root[data-motion="off"] .qs-exp-dialog[open],
