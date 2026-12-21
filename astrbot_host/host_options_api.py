@@ -159,6 +159,20 @@ MODEL_RUNTIME_SPECS = {
     "async_subagent_max_concurrent": ("runtime", "async_subagent_max_concurrent", "int", 1, 8, 3),
     "async_subagent_timeout_seconds": ("runtime", "async_subagent_timeout_seconds", "int", 15, 600, 180),
     "async_subagent_max_steps": ("runtime", "async_subagent_max_steps", "int", 1, 20, 8),
+    "group_banter_fast_path_enabled": ("runtime", "group_banter_fast_path_enabled", "bool", None, None, False),
+    "group_banter_fast_path_thinking_mode": (
+        "runtime",
+        "group_banter_fast_path_thinking_mode",
+        "enum",
+        ("inherit", "low", "minimal", "off"),
+        None,
+        "inherit",
+    ),
+    "group_banter_fast_path_max_turns": ("runtime", "group_banter_fast_path_max_turns", "int", 12, 60, 30),
+    "kv_history_compaction_group_enabled": ("runtime", "kv_history_compaction_group_enabled", "bool", None, None, False),
+    "kv_history_compaction_private_enabled": ("runtime", "kv_history_compaction_private_enabled", "bool", None, None, False),
+    "kv_history_compaction_mode": ("runtime", "kv_history_compaction_mode", "enum", ("warm_llm", "extractive"), None, "warm_llm"),
+    "kv_history_compaction_trigger_ratio": ("runtime", "kv_history_compaction_trigger_ratio", "unit", 0.3, 0.95, 0.75),
 }
 MODEL_RUNTIME_FIELDS = frozenset(MODEL_RUNTIME_SPECS)
 RESETTABLE_HOST_GROUPS = frozenset((

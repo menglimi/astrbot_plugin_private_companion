@@ -83,6 +83,25 @@ window.CompanionExperiencePresets = (() => {
     { value: 640, label: "640px（均衡推荐）" },
     { value: 1024, label: "1024px（高清细节）" },
   ]);
+  const BANTER_THINKING_OPTIONS = Object.freeze([
+    { value: "low", label: "低思考（推荐 · 细腻且极速）" },
+    { value: "inherit", label: "沿用主模型默认" },
+    { value: "minimal", label: "极简思考（更快）" },
+    { value: "off", label: "关闭思考（纯直出）" },
+  ]);
+  const COMPACTION_MODE_OPTIONS = Object.freeze([
+    { value: "warm_llm", label: "热缓存陪伴摘要（推荐 · 零额外延迟）" },
+    { value: "extractive", label: "零成本原文摘录" },
+  ]);
+  const COMPACTION_TRIGGER_OPTIONS = Object.freeze([
+    { value: 0.75, label: "75% 模型上限（推荐 · 自动跟随 1M/128K）" },
+    { value: 0.85, label: "85% 模型上限（保留更长原文）" },
+  ]);
+  const EXPR_POOL_LIMIT_OPTIONS = Object.freeze([
+    { value: 120, label: "120 条（轻量）" },
+    { value: 200, label: "200 条（推荐）" },
+    { value: 320, label: "320 条（大容量）" },
+  ]);
 
   // The server expands a named preset. These labels also cover hosts that do
   // not yet publish the concrete parameters and their saved overrides.
@@ -304,6 +323,58 @@ window.CompanionExperiencePresets = (() => {
         canonicalPath: "runtime.async_subagent_max_steps",
         requires: ["async_subagent_research_enabled"],
         aliases: ["后台协查步数", "异步子代理步数"] }),
+    extra(MODEL_RT, "group_banter_fast_path_enabled", "群聊轻快纯聊通道", true,
+      { tier: "advanced",
+        canonicalPath: "runtime.group_banter_fast_path_enabled",
+        groupOnly: true,
+        aliases: ["群聊轻快纯聊通道", "群聊快通道", "纯聊通道", "轻快群聊"],
+        note: "Laya 识别群聊轻松闲聊且无需工具时，切入极简 0 工具纯聊通道，完整保留原角色人设与 18 条群聊视野。" }),
+    extra(MODEL_RT, "group_banter_fast_path_thinking_mode", "群聊纯聊思考强度档位", "low",
+      { tier: "advanced",
+        canonicalPath: "runtime.group_banter_fast_path_thinking_mode",
+        choices: BANTER_THINKING_OPTIONS,
+        requires: ["group_banter_fast_path_enabled"],
+        groupOnly: true,
+        aliases: ["群聊纯聊思考档位", "低思考群聊", "群聊关闭思考", "主模型低思考"],
+        note: "推荐主模型搭配「低思考」档，既不割裂人设原声又显著缩短群聊等待时间。" }),
+    extra(MODEL_RT, "group_banter_fast_path_max_turns", "群聊纯聊保留对话轮数", 30,
+      { tier: "expert",
+        canonicalPath: "runtime.group_banter_fast_path_max_turns",
+        requires: ["group_banter_fast_path_enabled"],
+        groupOnly: true,
+        aliases: ["纯聊保留轮数", "群聊纯聊历史条数"],
+        note: "纯聊通道在内存中过滤旧工具调用碎片后保留的纯对话条数（12–60），不改动持久化历史。" }),
+    extra(MODEL_RT, "kv_history_compaction_group_enabled", "群聊热缓存异步对话压缩", true,
+      { tier: "advanced",
+        canonicalPath: "runtime.kv_history_compaction_group_enabled",
+        aliases: ["群聊对话压缩", "热缓存异步压缩", "群聊上下文压缩"],
+        note: "默认按当前模型真实上下文上限自动触发（不提前人为截断），后台静默整理、零回复延迟、原库零丢失。" }),
+    extra(MODEL_RT, "kv_history_compaction_private_enabled", "私聊热缓存异步对话压缩", false,
+      { tier: "expert",
+        canonicalPath: "runtime.kv_history_compaction_private_enabled",
+        aliases: ["私聊对话压缩", "私聊上下文压缩"],
+        note: "按需开启；默认跟随当前模型真实上下文上限（如 1M 模型不提前人为截断），守护私聊深度记忆。" }),
+    extra(MODEL_RT, "kv_history_compaction_mode", "对话压缩摘要方式", "warm_llm",
+      { tier: "advanced",
+        canonicalPath: "runtime.kv_history_compaction_mode",
+        choices: COMPACTION_MODE_OPTIONS,
+        aliases: ["陪伴原生压缩", "热缓存摘要模式", "原文摘录压缩"],
+        note: "默认复用主模型热前缀缓存生成 6 维中文陪伴摘要，失败自动无损回退。" }),
+    extra(MODEL_RT, "kv_history_compaction_trigger_ratio", "按模型上限自动触发比例", 0.75,
+      { tier: "expert",
+        canonicalPath: "runtime.kv_history_compaction_trigger_ratio",
+        choices: COMPACTION_TRIGGER_OPTIONS,
+        aliases: ["压缩触发比例", "模型上下文上限触发"],
+        note: "自动读取模型真实上下文上限并按比例触发（默认 75%），告别固定小字数过早截断。" }),
+    extra(EXPRESSION, "active_signal_limit", "表达学习规则池容量上限", 200,
+      { tier: "advanced",
+        choices: EXPR_POOL_LIMIT_OPTIONS,
+        aliases: ["表达学习容量", "表达规则池上限", "学习条数上限", "active_signal_limit"],
+        note: "默认 200 条（支持 12–480 条自由调节），可配合表达规则页的「置顶锁」常驻留存核心口癖。" }),
+    extra(EXPRESSION, "auto_eviction_enabled", "规则库满时自动择优软归档", true,
+      { tier: "advanced",
+        aliases: ["表达规则软归档", "自动择优淘汰", "满库软归档", "auto_eviction_enabled"],
+        note: "规则数达上限时自动将最久未用低分旧规则软归档至「已停用」（可随时一键恢复），已置顶与好评规则永不误删。" }),
     extra(SEMANTIC, "slang_contrast_filter_enabled", "黑话词义对比筛选", true,
       { tier: "advanced", requires: ["enabled", "slang_enabled", "slang_learning"],
         note: "学习时对比常见词义和群内用法，减少误收普通词语。" }),
@@ -322,6 +393,13 @@ window.CompanionExperiencePresets = (() => {
       { tier: "advanced", requires: ["post_reply_sticker_enabled"],
         aliases: ["顺手偷图", "偷图", "借用群表情"],
         note: "开启后回复群聊时可自然借用近期高相关群聊表情包接梗。" }),
+    extra(LAYA, "post_reply_sticker_aesthetic_gate_enabled", "群聊借用表情美学门禁", true,
+      { tier: "advanced", requires: ["post_reply_sticker_enabled", "post_reply_sticker_context_borrow_enabled"],
+        aliases: ["表情美学门禁", "审美门禁", "防发违和表情", "画风过滤"],
+        note: "按角色自有表情库向量美学质心把关，自动过滤画风违和或未经核验的群友梗图，零词表、零额外模型调用。" }),
+    extra(LAYA, "post_reply_sticker_aesthetic_min_alignment", "借用表情美学契合下限", 0.32,
+      { tier: "expert", requires: ["post_reply_sticker_aesthetic_gate_enabled"],
+        aliases: ["美学契合下限", "表情画风门槛"] }),
     extra(LAYA, "post_reply_sticker_min_score", "顺手配表情最低契合度", 0.74,
       { tier: "expert", requires: ["post_reply_sticker_enabled"] }),
     extra(LAYA, "post_reply_sticker_probability", "顺手配表情触发概率", 0.38,
@@ -506,6 +584,35 @@ window.CompanionExperiencePresets = (() => {
     ["decision.harassment.judge_enabled", "防骚扰 4 分类语义分诊", "自动区分正常聊天、熟人玩笑、越界试探与明确骚扰，减少误伤。"],
     ["decision.harassment.judge_threshold", "防骚扰语义判定灵敏度", "按当前私聊场景微调语义边界判定门槛。"],
   ];
+
+  const BUILTIN_SAFEGUARDS = Object.freeze([
+    Object.freeze({
+      id: "group_vision_and_isolation",
+      badge: "已内置生效",
+      title: "群聊自然视野与防串人组",
+      summary: "Laya 群聊上下文视野扩至 18 条真实昵称时间线、同群焦点流跨发言者共享（私聊仍硬隔离）、跨人打断隔离、跨人插话首泡自动引用、`[mN]` 跨人精准引用及静默窥屏/等待复核闭环。",
+    }),
+    Object.freeze({
+      id: "emotional_and_delivery_care",
+      badge: "已内置生效",
+      title: "情感护航与断句防截断",
+      summary: "低落情绪时不再误静音语音陪伴，流式分段防截断保护与群聊表情包发送记忆回写自动生效，拒绝机械出戏拒答。",
+    }),
+    Object.freeze({
+      id: "expression_pin_and_archive",
+      badge: "已内置生效",
+      title: "表达规则置顶锁与软归档找回",
+      summary: "支持在「表达规则」页为喜爱口癖加置顶星标锁（免自动淘汰），满额软归档规则保留在「已停用」中可随时恢复。",
+      nav: "#manage/learning/signals",
+      navLabel: "管理表达规则",
+    }),
+    Object.freeze({
+      id: "cache_prefix_and_dedup",
+      badge: "已内置生效",
+      title: "前缀缓存保护与双装去重省流",
+      summary: "工具步数触顶时保持工具清单不变以守护 KV 缓存前缀；双装记忆伴侣时自动收敛重复后台反思，降低无效消耗。",
+    }),
+  ]);
 
   // L4 Cross-Platform Ecosystem Sync Cards (strictly read-only guidance + deep links, ZERO cross-repo writes).
   const ECOSYSTEM_UPGRADE_LINKS = Object.freeze([
@@ -719,6 +826,16 @@ window.CompanionExperiencePresets = (() => {
     post_reply_sticker_placement_mode: Object.freeze({
       after_text: "文字后补发",
       natural_mixed: "自然混排（推荐）",
+    }),
+    group_banter_fast_path_thinking_mode: Object.freeze({
+      inherit: "沿用主模型默认",
+      low: "低思考（推荐 · 细腻且极速）",
+      minimal: "极简思考（更快）",
+      off: "关闭思考（纯直出）",
+    }),
+    kv_history_compaction_mode: Object.freeze({
+      warm_llm: "热缓存陪伴摘要（推荐）",
+      extractive: "零成本原文摘录",
     }),
     picker_mode: Object.freeze({
       auto_jev: "自动优先 Laya（推荐）",
@@ -1023,6 +1140,11 @@ window.CompanionExperiencePresets = (() => {
     if (fieldName === "foreground_max_concurrency" && Number.isFinite(value)) return `${value} 槽`;
     if (fieldName === "layered_image_active_max_edge" && Number.isFinite(value)) return `${value}px`;
     if (fieldName === "async_subagent_timeout_seconds" && Number.isFinite(value)) return `${value} 秒`;
+    if (fieldName === "group_banter_fast_path_max_turns" && Number.isFinite(value)) return `${value} 条`;
+    if (fieldName === "active_signal_limit" && Number.isFinite(value)) return `${value} 条`;
+    if (fieldName === "kv_history_compaction_trigger_ratio" && Number.isFinite(value)) {
+      return `${Math.round(Number(value) * 100)}% 模型上限`;
+    }
     if (fieldName === "tool_max_times" && Number.isFinite(value)) return `${value} 下`;
     if ((fieldName === "tool_rate_limit_per_min" || fieldName === "group_rate_limit_per_min") && Number.isFinite(value)) {
       return Number(value) === 0 ? "0（不限频）" : `${value} 次/分`;
@@ -1937,6 +2059,19 @@ window.CompanionExperiencePresets = (() => {
     const matched = diff.matchedRows.filter(row => !row.choices);
     const optional = editable.filter(row => row.optional);
     const advanced = diff.preservedRows;
+    const safeguards = featured ? `<details class="qs-exp-fold qs-exp-safeguards-fold" data-exp-fold="safeguards">
+      <summary>已内置生效的体验与安全护航<span>${BUILTIN_SAFEGUARDS.length} 项默认开启</span></summary>
+      <p class="qs-exp-safeguards-intro">以下修复与体验护栏已随新版默认内置生效，无需手动开关，也不会因切换预设被关闭。</p>
+      <ul class="qs-exp-safeguards-list">${BUILTIN_SAFEGUARDS.map(item => `
+        <li class="qs-exp-safeguard-item" data-exp-safeguard="${esc(item.id)}">
+          <div class="qs-exp-safeguard-head">
+            <strong>${esc(item.title)}</strong>
+            <span class="qs-exp-safeguard-badge">${esc(item.badge)}</span>
+          </div>
+          <p>${esc(item.summary)}</p>
+          ${item.nav ? `<button type="button" class="qs-exp-link" data-exp-nav="${esc(item.nav)}">${esc(item.navLabel || "前往查看")}</button>` : ""}
+        </li>`).join("")}</ul>
+    </details>` : "";
     const links = featured ? `<details class="qs-exp-fold" data-exp-fold="related">
       <summary>关联能力与前提<span>单独配置</span></summary>
       <p>以下能力按当前权限、服务状态和每轮上下文运行。应用预设不会修改授权、模型或账号。后台智能纠错与省流缓存保护已默认内置自动生效。</p>
@@ -2014,6 +2149,7 @@ window.CompanionExperiencePresets = (() => {
         ${fold("preserve", "保留现有选择", advanced)}
         ${fold("matched", "已符合推荐值", matched)}
         ${fold("blocked", "需要切换或配置", diff.blockedRows)}
+        ${safeguards}
         ${links}
         ${ecosystem}
         ${diff.includesTrueSleep ? `<div class="qs-exp-sleep-note" data-exp-sleep>${ICON_MOON}<span>选择「真睡到醒再补看」后，角色会在醒来时再处理睡眠期间的私聊。</span></div>` : ""}
@@ -2830,6 +2966,7 @@ window.CompanionExperiencePresets = (() => {
     FIELD_BY_PATH,
     lookupFieldByPath,
     RELATED_SETTINGS,
+    BUILTIN_SAFEGUARDS,
     ECOSYSTEM_UPGRADE_LINKS,
     settingAliases,
     EXPERIENCE_PRESETS,
