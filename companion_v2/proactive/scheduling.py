@@ -103,7 +103,7 @@ SYNTHETIC_ENVIRONMENT_EVENTS = {
     "weather": SYNTHETIC_DIAGNOSTIC_EVENTS["environment"],
     "weather_change": "角色配置地点的两次天气观测情境是从多云变为晴；只聊这点变化，不说成预警、灾害或对方所在地天气。",
     "official_alert": "角色配置地点的预警情境是一则大风蓝色预警，适用范围明确覆盖该城市；只围绕这点关切表达，不增加灾情或对方所在地风险。",
-    "service_balance": "角色的零花钱快见底啦，但没有具体金额或停服期限；角色想顺口轻轻嘀咕或撒个娇，不催对方充值或掏钱。",
+    "service_balance": "服务余额监控观测到当前站点余额偏低（无具体金额或停服期限）；以客观简洁的余额状态提醒同步给管理员，不要强行套用零花钱撒娇哭穷人设，不催款也不编造停服时间。",
     "external_news": SYNTHETIC_DIAGNOSTIC_EVENTS["news"],
 }
 

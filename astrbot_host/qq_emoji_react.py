@@ -10,7 +10,7 @@
 - 默认仅在群聊启用（``allow_private=False``），避免多数 OneBot / NapCat 实现私聊不支持
   ``set_msg_emoji_like`` 触发 ``ActionFailed`` 告警；当适配器明确返回频道不支持错误时，
   记 ``INFO`` 日志、缓存频道不支持标记并返回结构化 ``unsupported_in_channel``，不再重试；
-- 目标 ``message_id`` 严格校验属于当前消息、已验证引用或同群近期安全白名单（支持负数，拒绝 0）；
+- 目标 ``message_id`` 严格校验属于当前消息、已验证引用或同群近期消息记录（支持负数，拒绝 0），也可通过 ``target_user_id`` 自动定位同群成员近期最新消息；
 - 追踪粒度为 ``(message_id, emoji_id, emoji_type)``：同消息可贴多枚不同表情，重复贴完全相同表情
   或收到 QQ ``65002`` 时按幂等成功处理并给出清晰 ``status_summary``，彻底杜绝重复重试循环；
 - 上限采用统一 ``0 = 不限制`` 语义（单轮/单消息/跨消息默认均为 ``0``），收到 QQ ``65001``
@@ -121,8 +121,10 @@ DEFAULT_ALLOW_PRIVATE = False
 CHANNEL_UNSUPPORTED_TTL_SECONDS = 6 * 3600.0
 CHANNEL_UNSUPPORTED_MAX_ENTRIES = 256
 
-RECENT_GROUP_HISTORY_MAX = 16
-RECENT_GROUP_EXPOSED_MAX = 12
+RECENT_GROUP_HISTORY_MAX = 96
+RECENT_GROUP_EXPOSED_MAX = 24
+RECENT_GROUP_PER_SENDER_MAX = 3
+RECENT_GROUP_MAX_SENDERS_PER_GROUP = 64
 RECENT_GROUP_MAX_GROUPS = 256
 _RECENT_SNIPPET_MAX_CHARS = 24
 _RECENT_NOTE_PREFIX = "[近期可贴表情消息ID]"
@@ -130,21 +132,22 @@ _RECENT_NOTE_PREFIX = "[近期可贴表情消息ID]"
 TOOL_DESCRIPTION = (
     "给当前 QQ 会话里的消息气泡贴（或取消）一个或多个 QQ/Unicode 表情回应（OneBot set_msg_emoji_like，与发送表情包图片不同）。"
     "随你此刻的情绪与聊天氛围自由决定：平淡或正经聊事时可以不贴，顺手应和贴 1 个、遇到热闹起哄或开心激动时一次连贴几个乃至贴满都很正常。"
-    "可在 emoji 传单个，在 emojis 数组一次传入任意多个互不相同的表情（工具会串行自然逐个贴上直至 QQ 单条消息真实上限约 20 枚 65001 并优雅收口），"
-    "也可通过 reactions 数组一次给最近几条已验证群消息分别贴表情（仅可使用当前消息、引用消息或本轮提供的近期消息 ID）。"
+    "可在 emoji 传单个，在 emojis 数组一次传入任意多个互不相同的表情（工具会串行自然逐个贴上直至 QQ 单条消息真实上限约 20 枚 65001 并优雅收口）；"
+    "若想给某位群友最近发的消息贴表情但对方未引用具体消息，可直接传 target_user_id（对方 QQ 号）自动定位其同群近期最新气泡；"
+    "也可通过 reactions 数组一次给多条同群近期消息分别贴表情。"
     "除内置常用 QQ 表情名与数字 ID 外，可直接传任意单个标准 Unicode Emoji（如 ❤️、💖、💗、✨、🔥、🎉、👍、😂、🌸、🌟）。"
     "同条消息不能重复贴完全相同的表情，想要多颗心时请组合不同表情（如 '爱心' + '比心' 或 '💖'）。"
-    "若平台返回达上限（65001）、频道不支持或失败，请如实自然地告诉对方，不要假装已贴上，也不要重复重试。"
+    "若平台返回达上限（65001）、频道不支持、或暂未找到该成员近期可回应的消息气泡，请用角色自己的口吻自然回应，不要假装已贴上，也不要提及内部限制或重复重试。"
 )
 
 TOOL_INSTRUCTION = (
     "【QQ 消息贴表情】随当下情绪与聊天氛围自然使用 qq_emoji_react 给消息气泡贴表情："
     "平淡时可以不贴，投缘时随手贴 1 个，热闹、起哄、开心或对方求多贴时一次连贴几个乃至贴满都很正常"
-    "（支持 emoji 单个、emojis 多枚不同表情、或 reactions 批量跨近期已验证消息；"
+    "（支持 emoji 单个、emojis 多枚不同表情、target_user_id 按成员自动定位近期最新消息、或 reactions 批量跨消息回应；"
     "除常用 QQ 表情名/数字 ID 外可直接传任意标准 Unicode Emoji 如 ❤️、💖、✨、🔥，直至 QQ 单条消息真实上限约 20 枚 65001 自动优雅收口）。"
-    "省略 message_id 默认贴在当前触发消息上；跨消息只能使用本轮提供的近期消息 ID。"
+    "省略 message_id 与 target_user_id 默认贴在当前触发消息上；给指定群友贴表情但对方没引用时可传 target_user_id，或使用本轮近期消息记录里的 message_id。"
     "收到成功、already_applied 或已达 QQ 单条消息上限（65001）的回执后不要重复调用，直接自然回复；"
-    "失败或平台不支持时如实说明。"
+    "若定位不到可回应的消息气泡或平台不支持，直接用角色口吻自然带过或请对方引用/再发一条，不要提及内部机制或工具限制。"
 )
 
 TOOL_PARAMETERS: dict[str, Any] = {
@@ -162,13 +165,17 @@ TOOL_PARAMETERS: dict[str, Any] = {
             "type": "array",
             "items": {"type": "string"},
             "description": (
-                "可选（同消息多表情写法）：给同一条 message_id 贴多个互不相同的表情，"
+                "可选（同消息多表情写法）：给同一条目标消息贴多个互不相同的表情，"
                 "例如 ['爱心', '比心', '💖']。"
             ),
         },
         "message_id": {
             "type": "string",
-            "description": "可选：目标 OneBot 消息 ID（支持负数，须为当前消息、引用消息或本轮近期白名单消息）；省略默认当前消息。",
+            "description": "可选：目标 OneBot 消息 ID（支持负数，须为当前消息、引用消息或同群近期消息）；省略时若传了 target_user_id 则自动定位该成员近期最新消息，否则默认当前消息。",
+        },
+        "target_user_id": {
+            "type": "string",
+            "description": "可选：目标群成员 QQ 号/用户 ID；未传 message_id 时自动定位该成员同群近期最新一条可回应的消息气泡。",
         },
         "reactions": {
             "type": "array",
@@ -177,7 +184,11 @@ TOOL_PARAMETERS: dict[str, Any] = {
                 "properties": {
                     "message_id": {
                         "type": "string",
-                        "description": "可选：目标消息 ID（省略则默认当前触发消息）。",
+                        "description": "可选：目标消息 ID（省略时可由 target_user_id 定位，或默认当前触发消息）。",
+                    },
+                    "target_user_id": {
+                        "type": "string",
+                        "description": "可选：目标群成员 QQ 号/用户 ID（省略 message_id 时自动定位该成员同群近期最新消息）。",
                     },
                     "emoji": {
                         "type": "string",
@@ -191,7 +202,7 @@ TOOL_PARAMETERS: dict[str, Any] = {
                 "required": ["emoji"],
                 "additionalProperties": False,
             },
-            "description": "可选（跨消息批量写法）：一次给多条近期已验证消息分别贴表情的列表。",
+            "description": "可选（跨消息批量写法）：一次给多条同群近期消息分别贴表情的列表。",
         },
         "set": {
             "type": "boolean",
@@ -692,19 +703,24 @@ class RecentGroupMessage:
 
 
 class RecentGroupMessageRegistry:
-    """Bounded per-group ring buffer exposing up to recent N verified message IDs."""
+    """Bounded per-group ring buffer + per-sender index for verified group message IDs."""
 
     def __init__(
         self,
         *,
         max_per_group: int = RECENT_GROUP_HISTORY_MAX,
         max_groups: int = RECENT_GROUP_MAX_GROUPS,
+        max_per_sender: int = RECENT_GROUP_PER_SENDER_MAX,
+        max_senders_per_group: int = RECENT_GROUP_MAX_SENDERS_PER_GROUP,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._max_per_group = max(1, int(max_per_group))
         self._max_groups = max(8, int(max_groups))
+        self._max_per_sender = max(1, int(max_per_sender))
+        self._max_senders_per_group = max(8, int(max_senders_per_group))
         self._clock = clock
         self._groups: OrderedDict[str, deque[RecentGroupMessage]] = OrderedDict()
+        self._per_sender: OrderedDict[str, OrderedDict[str, deque[RecentGroupMessage]]] = OrderedDict()
 
     def record(
         self,
@@ -723,23 +739,46 @@ class RecentGroupMessageRegistry:
         bucket = self._groups.get(key)
         if bucket is None:
             while len(self._groups) >= self._max_groups:
-                self._groups.popitem(last=False)
+                evicted_key, _ = self._groups.popitem(last=False)
+                self._per_sender.pop(evicted_key, None)
             bucket = deque(maxlen=self._max_per_group)
             self._groups[key] = bucket
         else:
             self._groups.move_to_end(key)
         if any(item.message_id == mid for item in bucket):
             return False
+        sid = str(sender_id or "").strip()
+        senders_map = self._per_sender.get(key)
+        if sid and senders_map is not None:
+            existing_sender_bucket = senders_map.get(sid)
+            if existing_sender_bucket is not None and any(item.message_id == mid for item in existing_sender_bucket):
+                return False
         ts = self._clock() if now is None else float(now)
-        bucket.append(
-            RecentGroupMessage(
-                message_id=mid,
-                sender_id=str(sender_id or "").strip(),
-                sender_name=" ".join(str(sender_name or "").split()).strip()[:16] or "成员",
-                snippet=" ".join(str(snippet or "").split()).strip()[:_RECENT_SNIPPET_MAX_CHARS],
-                recorded_at=ts,
-            )
+        entry = RecentGroupMessage(
+            message_id=mid,
+            sender_id=sid,
+            sender_name=" ".join(str(sender_name or "").split()).strip()[:16] or "成员",
+            snippet=" ".join(str(snippet or "").split()).strip()[:_RECENT_SNIPPET_MAX_CHARS],
+            recorded_at=ts,
         )
+        bucket.append(entry)
+        if sid:
+            if senders_map is None:
+                while len(self._per_sender) >= self._max_groups:
+                    self._per_sender.popitem(last=False)
+                senders_map = OrderedDict()
+                self._per_sender[key] = senders_map
+            else:
+                self._per_sender.move_to_end(key)
+            sender_bucket = senders_map.get(sid)
+            if sender_bucket is None:
+                while len(senders_map) >= self._max_senders_per_group:
+                    senders_map.popitem(last=False)
+                sender_bucket = deque(maxlen=self._max_per_sender)
+                senders_map[sid] = sender_bucket
+            else:
+                senders_map.move_to_end(sid)
+            sender_bucket.append(entry)
         return True
 
     def evict_message(self, message_id: Any, *, group_key: str | None = None) -> int:
@@ -748,23 +787,43 @@ class RecentGroupMessageRegistry:
             return 0
         key_filter = str(group_key or "").strip()
         removed = 0
-        for key in tuple(self._groups):
+        all_keys = tuple(dict.fromkeys((*self._groups.keys(), *self._per_sender.keys())))
+        for key in all_keys:
             if key_filter and key != key_filter:
                 continue
+            removed_in_group = False
             bucket = self._groups.get(key)
-            if bucket is None:
-                continue
-            kept = deque(
-                (item for item in bucket if item.message_id != mid),
-                maxlen=self._max_per_group,
-            )
-            diff = len(bucket) - len(kept)
-            if diff > 0:
-                removed += diff
-                if kept:
-                    self._groups[key] = kept
-                else:
-                    self._groups.pop(key, None)
+            if bucket is not None:
+                kept = deque(
+                    (item for item in bucket if item.message_id != mid),
+                    maxlen=self._max_per_group,
+                )
+                if len(kept) != len(bucket):
+                    removed_in_group = True
+                    if kept:
+                        self._groups[key] = kept
+                    else:
+                        self._groups.pop(key, None)
+            senders_map = self._per_sender.get(key)
+            if senders_map is not None:
+                for sid in tuple(senders_map):
+                    s_bucket = senders_map.get(sid)
+                    if s_bucket is None:
+                        continue
+                    s_kept = deque(
+                        (item for item in s_bucket if item.message_id != mid),
+                        maxlen=self._max_per_sender,
+                    )
+                    if len(s_kept) != len(s_bucket):
+                        removed_in_group = True
+                        if s_kept:
+                            senders_map[sid] = s_kept
+                        else:
+                            senders_map.pop(sid, None)
+                if not senders_map:
+                    self._per_sender.pop(key, None)
+            if removed_in_group:
+                removed += 1
         return removed
 
     def recent_for_group(
@@ -785,13 +844,65 @@ class RecentGroupMessageRegistry:
         items.reverse()
         return tuple(items)
 
+    def recent_for_sender(
+        self,
+        group_key: str,
+        sender_id: Any,
+        *,
+        exclude: set[int] | frozenset[int] | tuple[int, ...] = (),
+    ) -> tuple[RecentGroupMessage, ...]:
+        """Return newest-first verified messages from ``sender_id`` in ``group_key``."""
+        key = str(group_key or "").strip()
+        sid = _nonempty_id_str(sender_id)
+        if not key or not sid:
+            return ()
+        excluded = set(exclude) if exclude else set()
+        seen: set[int] = set()
+        out: list[RecentGroupMessage] = []
+        senders_map = self._per_sender.get(key)
+        if senders_map is not None:
+            s_bucket = senders_map.get(sid)
+            if s_bucket:
+                for item in reversed(s_bucket):
+                    if item.message_id in excluded or item.message_id in seen:
+                        continue
+                    seen.add(item.message_id)
+                    out.append(item)
+        bucket = self._groups.get(key)
+        if bucket:
+            for item in reversed(bucket):
+                if item.sender_id != sid or item.message_id in excluded or item.message_id in seen:
+                    continue
+                seen.add(item.message_id)
+                out.append(item)
+        return tuple(out)
+
+    def latest_for_sender(
+        self,
+        group_key: str,
+        sender_id: Any,
+        *,
+        exclude: set[int] | frozenset[int] | tuple[int, ...] = (),
+    ) -> RecentGroupMessage | None:
+        items = self.recent_for_sender(group_key, sender_id, exclude=exclude)
+        return items[0] if items else None
+
     def allowed_message_ids(
         self,
         group_key: str,
         *,
-        limit: int = RECENT_GROUP_EXPOSED_MAX,
+        limit: int = RECENT_GROUP_HISTORY_MAX,
     ) -> set[int]:
-        return {item.message_id for item in self.recent_for_group(group_key, limit=limit)}
+        key = str(group_key or "").strip()
+        if not key:
+            return set()
+        ids = {item.message_id for item in self.recent_for_group(key, limit=limit)}
+        senders_map = self._per_sender.get(key)
+        if senders_map is not None:
+            for s_bucket in senders_map.values():
+                for item in s_bucket:
+                    ids.add(item.message_id)
+        return ids
 
     def format_turn_note(
         self,
@@ -858,6 +969,7 @@ class RecentGroupMessageRegistry:
 
     def clear(self) -> None:
         self._groups.clear()
+        self._per_sender.clear()
 
 
 class GroupEmojiRateLimiter:
@@ -1327,15 +1439,43 @@ class QQEmojiReactTool(FunctionTool):
                 allowed.add(q_mid)
         group_key = _event_group_key(self._event)
         if group_key:
-            allowed.update(self._recent_registry.allowed_message_ids(group_key, limit=RECENT_GROUP_EXPOSED_MAX))
+            allowed.update(self._recent_registry.allowed_message_ids(group_key, limit=RECENT_GROUP_HISTORY_MAX))
         if recalled_mids:
             allowed.difference_update(recalled_mids)
         return current_mid, allowed
 
+    def _resolve_target_user_message_id(
+        self,
+        raw_target_uid: Any,
+        *,
+        group_key: str,
+        current_mid: int | None,
+        active_slots: tuple[Mapping[str, Any], ...],
+        recalled_mids: set[int],
+    ) -> int | None:
+        """Resolve ``target_user_id`` to the member's latest valid non-recalled message ID."""
+        target_uid = _nonempty_id_str(raw_target_uid)
+        if not target_uid:
+            return None
+        for slot in reversed(active_slots):
+            if _nonempty_id_str(slot.get("sender_id")) != target_uid:
+                continue
+            for mid in _slot_message_ids(slot):
+                if mid not in recalled_mids:
+                    return mid
+        cur_sid, _ = _event_sender_display(self._event)
+        if cur_sid == target_uid and current_mid is not None and current_mid not in recalled_mids:
+            return current_mid
+        if group_key:
+            latest = self._recent_registry.latest_for_sender(group_key, target_uid, exclude=recalled_mids)
+            if latest is not None:
+                return latest.message_id
+        return None
+
     def _parse_batch_requests(
         self,
         kwargs: Mapping[str, Any],
-    ) -> tuple[list[tuple[Any, Any, bool]] | None, dict[str, Any] | None, bool]:
+    ) -> tuple[list[tuple[Any, Any, Any, bool]] | None, dict[str, Any] | None, bool]:
         """Parse single (`emoji`), multi (`emojis`), or batch (`reactions`) parameters."""
         raw_set = kwargs.get("set", True)
         if not isinstance(raw_set, bool):
@@ -1346,11 +1486,12 @@ class QQEmojiReactTool(FunctionTool):
         has_reactions = kwargs.get("reactions") is not None
         single_mode = has_emoji and not has_emojis and not has_reactions
 
-        items: list[tuple[Any, Any, bool]] = []
+        items: list[tuple[Any, Any, Any, bool]] = []
         default_mid = kwargs.get("message_id")
+        default_target_uid = kwargs.get("target_user_id")
 
         if has_emoji:
-            items.append((default_mid, kwargs.get("emoji"), raw_set))
+            items.append((default_mid, default_target_uid, kwargs.get("emoji"), raw_set))
 
         if has_emojis:
             raw_list = kwargs.get("emojis")
@@ -1361,7 +1502,7 @@ class QQEmojiReactTool(FunctionTool):
                     "error": "emojis 必须是非空字符串数组，例如 ['爱心', '比心', '💖']。",
                 }, False
             for raw_item in raw_list:
-                items.append((default_mid, raw_item, raw_set))
+                items.append((default_mid, default_target_uid, raw_item, raw_set))
 
         if has_reactions:
             raw_reactions = kwargs.get("reactions")
@@ -1369,7 +1510,7 @@ class QQEmojiReactTool(FunctionTool):
                 return None, {
                     "ok": False,
                     "code": "invalid_reactions",
-                    "error": "reactions 必须是非空对象数组，每项包含 emoji 及可选 message_id/set。",
+                    "error": "reactions 必须是非空对象数组，每项包含 emoji 及可选 message_id/target_user_id/set。",
                 }, False
             for entry in raw_reactions:
                 if not isinstance(entry, Mapping):
@@ -1385,8 +1526,17 @@ class QQEmojiReactTool(FunctionTool):
                         "code": "invalid_set",
                         "error": "reactions 项中的 set 必须是布尔值 true 或 false。",
                     }, False
-                entry_mid = entry.get("message_id") if entry.get("message_id") not in (None, "") else default_mid
-                items.append((entry_mid, entry.get("emoji"), entry_set))
+                raw_entry_mid = entry.get("message_id")
+                raw_entry_uid = entry.get("target_user_id")
+                has_entry_mid = raw_entry_mid not in (None, "")
+                has_entry_uid = _nonempty_id_str(raw_entry_uid) != ""
+                if has_entry_mid:
+                    entry_mid, entry_uid = raw_entry_mid, None
+                elif has_entry_uid:
+                    entry_mid, entry_uid = None, raw_entry_uid
+                else:
+                    entry_mid, entry_uid = default_mid, default_target_uid
+                items.append((entry_mid, entry_uid, entry.get("emoji"), entry_set))
 
         if not items:
             return None, {
@@ -1534,6 +1684,7 @@ class QQEmojiReactTool(FunctionTool):
             return json.dumps(parse_error, ensure_ascii=False)
 
         current_mid, allowed_mids = self._allowed_message_ids()
+        recalled_mids = _recalled_multitarget_message_ids(self._event)
         group_key = _event_group_key(self._event)
         raw_mt_slots = _multitarget_slots_raw(self._event)
         active_slots = _active_multitarget_slots(self._event)
@@ -1557,7 +1708,7 @@ class QQEmojiReactTool(FunctionTool):
         pre_results: list[dict[str, Any]] = []
         batch_seen: set[tuple[int, int, str, bool]] = set()
 
-        for raw_mid, raw_emoji, item_set in raw_items:
+        for raw_mid, raw_target_uid, raw_emoji, item_set in raw_items:
             resolved = resolve_qq_emoji(raw_emoji)
             if resolved is None:
                 if single_mode:
@@ -1582,10 +1733,43 @@ class QQEmojiReactTool(FunctionTool):
                 continue
             emoji_id, emoji_type = resolved
 
-            if raw_mid is None or (isinstance(raw_mid, str) and not raw_mid.strip()):
+            mid_omitted = raw_mid is None or (isinstance(raw_mid, str) and not raw_mid.strip())
+            uid_provided = _nonempty_id_str(raw_target_uid) != ""
+            if mid_omitted and uid_provided:
+                resolved_uid_mid = self._resolve_target_user_message_id(
+                    raw_target_uid,
+                    group_key=group_key,
+                    current_mid=current_mid,
+                    active_slots=active_slots,
+                    recalled_mids=recalled_mids,
+                )
+                if resolved_uid_mid is None:
+                    missing_user_msg = "暂未找到该成员近期可回应的消息气泡，请让对方引用具体消息或发一条新消息。"
+                    if single_mode:
+                        return json.dumps(
+                            {
+                                "ok": False,
+                                "code": "target_user_message_not_found",
+                                "target_user_id": _nonempty_id_str(raw_target_uid),
+                                "error": missing_user_msg,
+                            },
+                            ensure_ascii=False,
+                        )
+                    pre_results.append({
+                        "ok": False,
+                        "status": "target_user_message_not_found",
+                        "code": "target_user_message_not_found",
+                        "target_user_id": _nonempty_id_str(raw_target_uid),
+                        "emoji_id": emoji_id,
+                        "error": missing_user_msg,
+                    })
+                    continue
+                target_mid = resolved_uid_mid
+                allowed_mids.add(target_mid)
+            elif mid_omitted:
                 if len(active_slots) >= 2:
                     ambiguous_error = (
-                        "本轮合并了多位成员的消息，请明确传入目标槽位对应的 message_id，避免误贴到其他成员气泡。"
+                        "本轮合并了多位成员的消息，请明确传入目标槽位对应的 message_id 或 target_user_id，避免误贴到其他成员气泡。"
                     )
                     if single_mode:
                         return json.dumps(
@@ -1640,9 +1824,10 @@ class QQEmojiReactTool(FunctionTool):
                     continue
 
             if target_mid not in allowed_mids:
+                out_of_scope_error = "暂未找到该成员近期可回应的消息气泡，请让对方引用具体消息或发一条新消息。"
                 if single_mode:
                     return json.dumps(
-                        {"ok": False, "code": "message_out_of_scope", "error": "只能给本轮消息、已验证引用或同群近期白名单消息贴表情。"},
+                        {"ok": False, "code": "message_out_of_scope", "error": out_of_scope_error},
                         ensure_ascii=False,
                     )
                 pre_results.append({
@@ -1651,7 +1836,7 @@ class QQEmojiReactTool(FunctionTool):
                     "code": "message_out_of_scope",
                     "message_id": target_mid,
                     "emoji_id": emoji_id,
-                    "error": "目标消息不在当前会话安全白名单内。",
+                    "error": out_of_scope_error,
                 })
                 continue
 

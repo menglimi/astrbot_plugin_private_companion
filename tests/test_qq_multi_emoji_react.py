@@ -140,7 +140,7 @@ class QQMultiEmojiReactTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(DEFAULT_JITTER_MIN_SECONDS, 0.22)
         self.assertEqual(DEFAULT_JITTER_MAX_SECONDS, 0.45)
         self.assertIs(DEFAULT_ALLOW_PRIVATE, False)
-        self.assertEqual(RECENT_GROUP_EXPOSED_MAX, 12)
+        self.assertEqual(RECENT_GROUP_EXPOSED_MAX, 24)
 
         defaults = read_settings()
         self.assertEqual(
@@ -347,8 +347,8 @@ class QQMultiEmojiReactTests(unittest.IsolatedAsyncioTestCase):
         bot = _FakeBot()
         event = _FakeGroupEvent(bot, message_id=-9000, group_id="90001")
         group_key = "group:onebot:10001:90001"
-        # Record 15 historical messages; latest 12 are exposed/whitelisted!
-        for idx in range(1, 16):
+        # Record 28 historical messages; latest 24 are exposed in the turn note while older IDs stay out of the note.
+        for idx in range(1, 29):
             registry.record(
                 group_key,
                 message_id=-(9000 + idx),
@@ -365,12 +365,12 @@ class QQMultiEmojiReactTests(unittest.IsolatedAsyncioTestCase):
         note_text = req.extra_user_content_parts[0].text
         self.assertTrue(getattr(req.extra_user_content_parts[0], "_no_save", False))
         self.assertIn("[近期可贴表情消息ID]", note_text)
-        self.assertIn("-9015", note_text)
-        self.assertIn("-9005", note_text)  # within expanded 12-entry window!
-        self.assertNotIn("-9001", note_text)  # oldest evicted beyond recent 12!
-        self.assertNotIn("-9015", req.system_prompt)  # zero KV-cache pollution!
+        self.assertIn("-9028", note_text)
+        self.assertIn("-9006", note_text)  # within expanded 24-entry window!
+        self.assertNotIn("-9001", note_text)  # oldest evicted beyond exposed 24!
+        self.assertNotIn("-9028", req.system_prompt)  # zero KV-cache pollution!
         # Re-injecting with different message history leaves system_prompt byte-identical.
-        registry.record(group_key, message_id=-9016, sender_id="u16", sender_name="Member16", snippet="newest")
+        registry.record(group_key, message_id=-9029, sender_id="u29", sender_name="Member29", snippet="newest")
         self.assertTrue(inject_qq_emoji_react_tool(event, req, recent_registry=registry))
         self.assertEqual(req.system_prompt, sys_after_first)
         self.assertEqual(len(req.extra_user_content_parts), 1)
@@ -386,7 +386,7 @@ class QQMultiEmojiReactTests(unittest.IsolatedAsyncioTestCase):
             ctx,
             reactions=[
                 {"message_id": "-9000", "emoji": "爱心"},
-                {"message_id": "-9016", "emoji": "赞"},
+                {"message_id": "-9029", "emoji": "赞"},
                 {"message_id": "-9006", "emoji": "💖"},
                 {"message_id": "-777777", "emoji": "赞"},  # forged / cross-group ID!
             ],
