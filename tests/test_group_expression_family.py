@@ -210,7 +210,7 @@ class GroupExpressionFamilyTests(GroupFixture, unittest.IsolatedAsyncioTestCase)
         self.assertEqual(data["items"][0]["expression"], DIALOGUE_FORM)
         self.assertTrue(data["items"][0]["evidence"],
                         "durable group evidence remains readable across /new")
-        self.assertEqual(data["items"][0]["actions"], ["retire"])
+        self.assertEqual(data["items"][0]["actions"], ["retire", "pin"])
         self.assertTrue(data["items"][0]["can_revise"])
         self.assertIs(data["items"][0]["injectable"], True,
                       "adopted dialogue rule remains injectable after /new")
@@ -702,7 +702,7 @@ class GroupExpressionFamilyTests(GroupFixture, unittest.IsolatedAsyncioTestCase)
         self.assertIsNone(items[0]["unavailable_reason"])
         self.assertEqual(items[0]["source_kind"], "legacy_expression")
         self.assertEqual(items[0]["injections"], 0)
-        self.assertEqual(items[0]["actions"], ["retire"])
+        self.assertEqual(items[0]["actions"], ["retire", "pin"])
 
         at = app.tasks.now()
         style = app.expression_style_context

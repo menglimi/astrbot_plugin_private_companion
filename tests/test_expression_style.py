@@ -505,7 +505,7 @@ class ExpressionSettingsTests(unittest.TestCase):
         self.assertFalse(read_settings(self.runtime, self.context()).group_learning_enabled)
         self.assertEqual(read_settings(self.runtime, self.context()).min_samples, 2)
         self.assertEqual(read_settings(self.runtime, self.context()).group_min_samples, 20)
-        self.assertEqual(read_settings(self.runtime, self.context()).active_signal_limit, 60)
+        self.assertEqual(read_settings(self.runtime, self.context()).active_signal_limit, 200)
         self.assertEqual(read_settings(self.runtime, self.context()).minimum_confidence, 0.65)
 
     def test_written_values_round_trip(self):

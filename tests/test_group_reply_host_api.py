@@ -529,7 +529,7 @@ class GroupReplyHostAPITests(GroupFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual([item["signal_id"] for item in items], ["legacy-signal:test"])
         self.assertIsNone(items[0]["unavailable_reason"])
         self.assertEqual(items[0]["source_kind"], "legacy_expression")
-        self.assertEqual(items[0]["actions"], ["retire"])
+        self.assertEqual(items[0]["actions"], ["retire", "pin"])
         # The family already covers the old scope, so no row is an orphan.
         self.assertEqual(listing["data"]["legacy_orphan_count"], 0)
         # Reading is still read-only: the old row keeps its original scope.

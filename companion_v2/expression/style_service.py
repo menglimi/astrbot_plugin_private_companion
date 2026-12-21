@@ -73,9 +73,13 @@ from . import rule_support
 from .configuration import (application_subject_allowed_for_context, read_settings,
                             source_subject_allowed_for_context)
 from .sample_review import PREFIX as SAMPLE_REVIEW_PREFIX
-from .style_evidence import (INPUT_SAMPLE_SOURCE, MAX_WINDOW_HOURS, sample_document,
-                             sample_handles, sample_snapshot)
+from .style_evidence import (INPUT_SAMPLE_SOURCE, MAX_WINDOW_HOURS, canonicalize_expression_sample_text,
+                             sample_document, sample_handles, sample_snapshot)
+from .style_eviction import has_evictable_capacity, retire_lowest_utility
 from .window_scope import active_rule_count, row_usable, usable_rule_counts
+
+ASSEMBLE_BACKOFF_BASE_SECONDS = 300
+ASSEMBLE_BACKOFF_MAX_EXPONENT = 5
 
 _DEFAULT_ROLE_PRIVATE_CONTEXTS = _private_scope.role_private_contexts
 PENDING_REVIEW_BACKPRESSURE_LIMIT = 20
@@ -590,6 +594,7 @@ class ExpressionStyleService:
     _live_bindings = None
     _empty_prepare_watermarks = None
     _private_discovery_cache = None
+    _assemble_failures = None
 
     def __init__(self, runtime, *, window_hours=720):
         self.runtime = runtime
@@ -599,6 +604,7 @@ class ExpressionStyleService:
         self._family_cache = {}
         self._empty_prepare_watermarks = {}
         self._private_discovery_cache = {}
+        self._assemble_failures = {}
         self._advancing = False
         self._advance_future = None
         self._state_lock = threading.RLock()
@@ -1220,8 +1226,16 @@ class ExpressionStyleService:
         family_keys = self._family_keys(context)
         active_count = self._active_signal_count(context, family_keys=family_keys)
         if active_count >= policy.active_signal_limit:
-            self._set_result(self._work_key(context), {"state": "capacity_reached", "limit": policy.active_signal_limit})
-            return None
+            can_evict = (
+                bool(getattr(policy, "auto_eviction_enabled", True))
+                and has_evictable_capacity(
+                    self.runtime, context, digest(self.samples.role_owner(context)),
+                    family_keys, samples=self.samples, at=at,
+                )
+            )
+            if not can_evict:
+                self._set_result(self._work_key(context), {"state": "capacity_reached", "limit": policy.active_signal_limit})
+                return None
         if active_count >= PENDING_REVIEW_BACKPRESSURE_LIMIT:
             pending_count = self._pending_signal_count(context, family_keys=family_keys)
             if pending_count >= PENDING_REVIEW_BACKPRESSURE_LIMIT:
@@ -1336,7 +1350,9 @@ class ExpressionStyleService:
             top_level_text_only=job["policy"].top_level_text_only)
         from .style_evidence import SampleSet, StyleSample
         rechecked = SampleSet(samples.opened_at, samples.closed_at,
-            tuple(StyleSample(item.handle, text.strip()[:job["policy"].sample_chars])
+            tuple(StyleSample(item.handle,
+                              canonicalize_expression_sample_text(
+                                  text, top_level_text_only=False, sample_chars=job["policy"].sample_chars))
                   for item, text in zip(samples.samples, texts)), INPUT_SAMPLE_SOURCE)
         if rechecked.material_hash != job["material_hash"] or any(not self.samples.reviews.eligible(
                 spec.context, item, review_enabled=policy.sample_review_enabled) for item in samples.samples):
@@ -1422,9 +1438,14 @@ class ExpressionStyleService:
             try:
                 require(self.tasks.submit(TaskSpec(identifier, context, KIND, request_key, identifier,
                     at, at + timedelta(seconds=LEARN_BUDGET_SECONDS))))
+            except TaskError as error:
+                self.pending.pop(identifier, None)
+                self._record_assemble_backoff(context, job["policy"], at, work_key, error)
+                raise
             except BaseException:
                 self.pending.pop(identifier, None)
                 raise
+        self._clear_assemble_backoff(context)
         degraded = None
         stopped = None
         try:
@@ -1916,10 +1937,27 @@ class ExpressionStyleService:
                             forms[identity] = None
                         if item.expression is not None:
                             dedupe_entries.append((None, item.expression, tuple(item.evidence_handles), current_scope_key))
-                        if len(accepted) < remaining:
-                            accepted.append(item)
-                        else:
-                            counters["capacity"] += 1
+                        accepted.append(item)
+                    counters["evicted"] = 0
+                    if len(accepted) > remaining:
+                        if getattr(policy, "auto_eviction_enabled", True):
+                            needed = len(accepted) - remaining
+                            evicted_ids = retire_lowest_utility(
+                                connection,
+                                self.runtime,
+                                context,
+                                owner_key,
+                                family_keys,
+                                needed=needed,
+                                samples=self.samples,
+                                at=now_commit,
+                                operation_key=job["request_key"],
+                            )
+                            counters["evicted"] = len(evicted_ids)
+                            remaining += len(evicted_ids)
+                        if len(accepted) > remaining:
+                            counters["capacity"] += len(accepted) - remaining
+                            accepted = accepted[:remaining]
                     counters["inserted"] = len(accepted)
                     committed_run_id = "expression-run:" + digest([context.key, job["request_key"]])
                     now = self.tasks.now()
@@ -2399,6 +2437,9 @@ class ExpressionStyleService:
                 getattr(policy, "group_new_messages", None),
                 getattr(policy, "group_member_mode", None),
                 getattr(policy, "group_member_ids", None),
+                getattr(policy, "top_level_text_only", True),
+                getattr(policy, "active_signal_limit", None),
+                getattr(policy, "auto_eviction_enabled", True),
             )
         except Exception:
             return None
@@ -2467,8 +2508,16 @@ class ExpressionStyleService:
             return False
         active_count = self._active_signal_count(context)
         if active_count >= policy.active_signal_limit:
-            self._set_result(work_key, {"state": "capacity_reached", "limit": policy.active_signal_limit})
-            return False
+            can_evict = (
+                bool(getattr(policy, "auto_eviction_enabled", True))
+                and has_evictable_capacity(
+                    self.runtime, context, digest(self.samples.role_owner(context)),
+                    self._family_keys(context), samples=self.samples, at=at,
+                )
+            )
+            if not can_evict:
+                self._set_result(work_key, {"state": "capacity_reached", "limit": policy.active_signal_limit})
+                return False
         if active_count >= PENDING_REVIEW_BACKPRESSURE_LIMIT:
             pending_count = self._pending_signal_count(context)
             if pending_count >= PENDING_REVIEW_BACKPRESSURE_LIMIT:
@@ -2696,7 +2745,8 @@ class ExpressionStyleService:
         progress = self._progress(context)
         count = self._global_group_batches(self._day(at), at=at) if group else 0
         new_messages = self.samples.new_inputs(context, at, after_sequence=progress["input_sequence"],
-            window_hours=policy.window_hours, member_ids=policy.selected_members)[0] if group else None
+            window_hours=policy.window_hours, member_ids=policy.selected_members,
+            top_level_text_only=policy.top_level_text_only)[0] if group else None
         state_name = state.get("state", "not_run")
         return {
             "state": state_name,
@@ -2716,6 +2766,7 @@ class ExpressionStyleService:
             "retry_limit": MAX_RETRY_EPOCHS,
             "active": self._active_signal_count(context),
             "limit": policy.active_signal_limit,
+            "auto_eviction_enabled": getattr(policy, "auto_eviction_enabled", True),
             # The configured ceiling on rules injected per turn; the overview
             # page shows it next to the adopted count, and no local window
             # setting carries it.
@@ -2739,6 +2790,27 @@ class ExpressionStyleService:
             "application_enabled": policy.applies_to(context) and (group or
                 application_subject_allowed_for_context(self.runtime, context)),
         }
+
+    def _record_assemble_backoff(self, context, policy, at, work_key, error):
+        """Apply exponential backoff when pre-submit assemble/validate fails."""
+        code = getattr(error, "code", "expression_learn_failed")
+        with self._lock():
+            failures = self._assemble_failures
+            if failures is None:
+                failures = {}
+                self._assemble_failures = failures
+            streak = int(failures.get(context.key, 0)) + 1
+            failures[context.key] = streak
+            scan_seconds = max(60, int(self._scan_interval_minutes(policy, context)) * 60)
+            delay = min(scan_seconds, ASSEMBLE_BACKOFF_BASE_SECONDS * (2 ** min(streak - 1, ASSEMBLE_BACKOFF_MAX_EXPONENT)))
+            self.next_checks[context.key] = at + timedelta(seconds=delay)
+        self._set_result(work_key, {"state": "failed", "code": code, "retry_in_seconds": delay})
+
+    def _clear_assemble_backoff(self, context):
+        with self._lock():
+            failures = self._assemble_failures
+            if failures is not None:
+                failures.pop(context.key, None)
 
     def _reap_workers(self):
         with self._lock():
