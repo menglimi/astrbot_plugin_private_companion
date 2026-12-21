@@ -230,6 +230,8 @@ class LayaRuntimeHostOptionsTests(unittest.IsolatedAsyncioTestCase):
                 "post_reply_sticker_probability": 0.38,
                 "post_reply_sticker_placement_mode": "after_text",
                 "post_reply_sticker_context_borrow_enabled": False,
+                "post_reply_sticker_aesthetic_gate_enabled": True,
+                "post_reply_sticker_aesthetic_min_alignment": 0.32,
                 "semantic_debounce_maximum_wait_ms": 15000,
                 "semantic_debounce_threshold": 0.8,
                 "semantic_debounce_inference_timeout_ms": 1500,

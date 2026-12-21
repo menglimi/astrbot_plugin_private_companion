@@ -2820,9 +2820,11 @@ def prepare_core_reply_event(
                 notify_delivery("returned")
                 observe_core_behavior_delivery(event, part, "returned")
                 observe_generated_image_send(image_delivery, part, "returned")
-                notify_sent(sent_core_text(part))
+                from .core_reply_outbound import format_sent_text_with_sticker_marker
+                sent_with_sticker = format_sent_text_with_sticker_marker(sent_core_text(part), part)
+                notify_sent(sent_with_sticker)
                 if not state.get("_memory_segment_handled_by_seg"):
-                    part_text = sent_core_text(part).strip()
+                    part_text = sent_with_sticker.strip()
                     if part_text:
                         from .core_reply_followup_guard import _event_display_name, event_sender_id
                         from .core_reply_outbound import record_memory_outgoing_segment

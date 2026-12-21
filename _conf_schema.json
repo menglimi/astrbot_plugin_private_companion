@@ -1546,6 +1546,27 @@
           "群友表情复用"
         ]
       },
+      "post_reply_sticker_aesthetic_gate_enabled": {
+        "description": "群聊借用表情美学门禁",
+        "hint": "默认开启。开启后在群聊顺手借用群友表情包前，自动按当前角色已有表情库的向量美学质心与语境契合度把关，过滤画风违和或未经语义核验的突兀梗图，零硬编码词表、零额外模型调用。",
+        "type": "bool",
+        "default": true,
+        "search_aliases": [
+          "表情美学门禁",
+          "审美门禁",
+          "防发违和表情",
+          "画风过滤",
+          "aesthetic_gate"
+        ]
+      },
+      "post_reply_sticker_aesthetic_min_alignment": {
+        "description": "借用表情美学契合下限",
+        "hint": "默认 0.32（0.0–1.0）。借用群友表情包与角色自有表情美学质心及当前语境的向量余弦契合度低于该值时自动拦截，避免破坏角色人设画风。",
+        "type": "float",
+        "default": 0.32,
+        "min": 0.0,
+        "max": 1.0
+      },
       "group_tool_discovery_enabled": {
         "description": "启用群聊 KV 缓存安全延迟工具检索",
         "hint": "默认关闭。开启后在群聊仅静态展开高频核心工具与 companion_tool_search，显著压降工具 Schema 体积且保持 tools_hash 跨轮 100% 恒定。",

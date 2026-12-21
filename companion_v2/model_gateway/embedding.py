@@ -65,6 +65,23 @@ class QueryEmbeddingCache:
             while len(self._entries) > self.max_entries:
                 self._entries.popitem(last=False)
 
+    def latest_for_owner(self, owner, binding=None):
+        """Return the freshest unexpired cached vector for ``owner`` (and optional ``binding``)."""
+        now = self._clock()
+        with self._lock:
+            for key in reversed(self._entries):
+                if not isinstance(key, tuple) or len(key) < 2:
+                    continue
+                if key[0] != owner:
+                    continue
+                if binding is not None and binding != "" and key[1] != binding:
+                    continue
+                expires_at, vector = self._entries[key]
+                if self.ttl_seconds > 0 and now >= expires_at:
+                    continue
+                return vector
+        return None
+
     def clear(self):
         with self._lock:
             self._entries.clear()
