@@ -5,11 +5,15 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from decimal import Decimal
+import inspect
 import json
+from pathlib import Path
+import tempfile
 from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from astrbot_host import multi_controller as multi_controller_mod
 from astrbot_host.core_reply import CORE_REPLY_CONTEXT_EXTRA
 from astrbot_host.core_reply_voice import iter_synthesized_chunks_ordered, _render_chunk
 from astrbot_host.qq_emoji_react import (
@@ -23,17 +27,21 @@ from astrbot_host.qq_emoji_react import (
     TOOL_INSTRUCTION,
     TOOL_PARAMETERS,
 )
+from astrbot_host.quota_service import close_quota_watch_services, get_quota_watch_service
 from astrbot_host.qzone_credential_watch import QzoneCredentialWatch
+from astrbot_host.service_balance import MultiStationBalancePort, ServiceBalancePort, configured_balance_port
 from astrbot_host.voice import NativeVoiceReply, _configured_tts_provider
 from companion_v2.conversation.voice_reply import VoiceReplyPolicy
 from companion_v2.execution.models import TaskError
 from companion_v2.foundation.outcome import Outcome
 from companion_v2.foundation.refs import ScopeKind, ScopeRef
+from companion_v2.model_gateway.quota import QuotaSnapshot, QuotaStationStore
 from companion_v2.proactive import balance_events
 from companion_v2.proactive.balance_events import (
     BalanceObservation,
     DEFAULT_ALLOWANCE_METAPHOR,
     SOURCE_OWNER,
+    balance_level,
 )
 from companion_v2.role_work.soul_profile import PersonaSoulProfile
 from tests.contact_schedule_support import ContactScheduleFixture
@@ -245,6 +253,184 @@ class BalanceOperationalDecouplingTests(ContactScheduleFixture, unittest.Isolate
         )
         self.assertEqual(app.contact_schedule.balance_events._metaphor(None), "饭卡")
         self.assertIn("饭卡", balance_events.allowance_meaning("饭卡", station_label="Syuan 主站"))
+
+
+class MultiStationBalancePortRootAndFiatTests(unittest.IsolatedAsyncioTestCase):
+    def test_multi_controller_passes_runtime_data_root_to_configured_balance_port(self):
+        src = inspect.getsource(multi_controller_mod.AstrBotMultiController._assemble)
+        self.assertIn("configured_balance_port(", src)
+        self.assertIn('runtime_root=getattr(self.runtime, "data_root", None) or self.data_root', src)
+
+    async def test_configured_balance_port_falls_back_to_controller_runtime_root_before_legacy(self):
+        legacy_cfg = {
+            "service_balance": {
+                "url": "https://legacy.example/api/user/self",
+                "api_key": "nap_legacy_key",
+                "value_divisor": "500000",
+            }
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            data_root = Path(tmp) / "companion-7"
+            runtime_root = data_root / "installations" / "main" / "runtime"
+            data_root.mkdir(parents=True)
+            runtime_root.mkdir(parents=True)
+
+            # Without stations.json anywhere, legacy ServiceBalancePort is still returned.
+            ctrl = NS(
+                config=legacy_cfg,
+                context=NS(),
+                data_root=data_root,
+                runtime=NS(data_root=runtime_root),
+                now=lambda: datetime(2026, 12, 21, 3, 0, tzinfo=timezone.utc),
+            )
+            legacy_port = configured_balance_port(
+                legacy_cfg,
+                context=ctrl.context,
+                runtime_root=data_root,
+                controller=ctrl,
+            )
+            self.assertIsInstance(legacy_port, ServiceBalancePort)
+
+            # Once stations.json exists under runtime_root, passing outer data_root must
+            # still resolve MultiStationBalancePort at runtime_root (never legacy fallback).
+            store = QuotaStationStore(runtime_root)
+            _, _, tok = store.read()
+            _, _, _, tok = store.upsert_station(
+                tok,
+                {
+                    "id": "sta1n",
+                    "name": "sta1n",
+                    "adapter_id": "newapi",
+                    "base_url": "https://sta1n.example",
+                    "auth_token": "tok-sta1n",
+                    "display_unit_mode": "cny",
+                    "participate_in_awareness": True,
+                },
+            )
+            store.update_awareness(tok, {"mode": "primary", "primary_station_id": "sta1n"})
+
+            port = configured_balance_port(
+                legacy_cfg,
+                context=ctrl.context,
+                runtime_root=data_root,
+                controller=ctrl,
+            )
+            self.assertIsInstance(port, MultiStationBalancePort)
+            self.assertEqual(port.runtime_root, runtime_root.resolve())
+            await close_quota_watch_services(ctrl)
+
+    async def test_credit_station_with_cny_display_mode_evaluates_against_fiat_remaining(self):
+        now_dt = datetime(2026, 12, 21, 3, 0, tzinfo=timezone.utc)
+        prefs = {
+            "balance_low_threshold": Decimal("20"),
+            "balance_critical_threshold": Decimal("5"),
+            "balance_low_percent_threshold": Decimal("15"),
+            "balance_critical_percent_threshold": Decimal("5"),
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime_root = Path(tmp)
+            ctrl = NS(
+                config={},
+                context=NS(),
+                data_root=runtime_root,
+                runtime=NS(data_root=runtime_root),
+                now=lambda: now_dt,
+            )
+            svc = get_quota_watch_service(ctrl, runtime_root)
+            _, _, tok = svc.store.read()
+            _, _, _, tok = svc.store.upsert_station(
+                tok,
+                {
+                    "id": "sta1n",
+                    "name": "sta1n",
+                    "adapter_id": "newapi",
+                    "base_url": "https://sta1n.example",
+                    "auth_token": "tok-sta1n",
+                    "display_unit_mode": "cny",
+                    "participate_in_awareness": True,
+                },
+            )
+            _, _, tok = svc.store.update_awareness(tok, {"mode": "primary", "primary_station_id": "sta1n"})
+
+            # Healthy case: 502.83446 credits == 50.283446 CNY (> 20 CNY threshold -> normal).
+            svc.snapshot_cache.put_many(
+                [
+                    QuotaSnapshot(
+                        station_id="sta1n",
+                        ok=True,
+                        remaining=502.83446,
+                        used=7615.0469,
+                        total=None,
+                        quota_model="wallet",
+                        display_type="CREDIT",
+                        symbol="🍪",
+                        custom_exchange_rate=10.0,
+                        inferred_fiat_currency="CNY",
+                        fiat_remaining=50.283446,
+                        fiat_used=761.50469,
+                        checked_at=now_dt.isoformat(),
+                    )
+                ],
+                updated_at=now_dt.isoformat(),
+            )
+            port = MultiStationBalancePort(runtime_root, ctrl, now=lambda: now_dt)
+            obs_healthy, _ = port.read_cached(schedule_refresh=False)
+            self.assertEqual(obs_healthy.unit, "CNY")
+            self.assertEqual(obs_healthy.balance, Decimal("50.283446"))
+            self.assertEqual(obs_healthy.used, Decimal("761.50469"))
+            self.assertIsNone(balance_level(obs_healthy, prefs))
+
+            # Low case: 150 credits == 15.0 CNY (<= 20 CNY threshold -> "low", not missed as 150 > 20!).
+            svc.snapshot_cache.put_many(
+                [
+                    QuotaSnapshot(
+                        station_id="sta1n",
+                        ok=True,
+                        remaining=150.0,
+                        used=8000.0,
+                        total=None,
+                        quota_model="wallet",
+                        display_type="CREDIT",
+                        symbol="🍪",
+                        custom_exchange_rate=10.0,
+                        inferred_fiat_currency="CNY",
+                        fiat_remaining=15.0,
+                        fiat_used=800.0,
+                        checked_at=now_dt.isoformat(),
+                    )
+                ],
+                updated_at=now_dt.isoformat(),
+            )
+            obs_low, _ = port.read_cached(schedule_refresh=False)
+            self.assertEqual(obs_low.unit, "CNY")
+            self.assertEqual(obs_low.balance, Decimal("15.0"))
+            self.assertEqual(balance_level(obs_low, prefs), "low")
+
+            # any_low mode also emits fiat CNY for display_unit_mode="cny".
+            _, _, tok = svc.store.update_awareness(tok, {"mode": "any_low"})
+            obs_any_low, _ = port.read_cached(schedule_refresh=False)
+            self.assertEqual(obs_any_low.unit, "CNY")
+            self.assertEqual(obs_any_low.balance, Decimal("15.0"))
+            self.assertEqual(balance_level(obs_any_low, prefs), "low")
+
+            # Native display mode preserves raw CREDIT balance unchanged.
+            _, _, _, tok = svc.store.upsert_station(
+                tok,
+                {
+                    "id": "sta1n",
+                    "name": "sta1n",
+                    "adapter_id": "newapi",
+                    "base_url": "https://sta1n.example",
+                    "auth_token": "tok-sta1n",
+                    "display_unit_mode": "native",
+                    "participate_in_awareness": True,
+                },
+            )
+            _, _, tok = svc.store.update_awareness(tok, {"mode": "primary", "primary_station_id": "sta1n"})
+            obs_native, _ = port.read_cached(schedule_refresh=False)
+            self.assertEqual(obs_native.unit, "CREDIT")
+            self.assertEqual(obs_native.balance, Decimal("150.0"))
+            await close_quota_watch_services(ctrl)
 
 
 class VoiceChainAndErrorPreservationTests(unittest.IsolatedAsyncioTestCase):

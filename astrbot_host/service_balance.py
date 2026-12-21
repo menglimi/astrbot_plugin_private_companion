@@ -276,8 +276,14 @@ class MultiStationBalancePort:
         service, participating, awareness = self._participating()
         if awareness.target_currency in ("CNY", "USD"):
             return awareness.target_currency
-        if awareness.mode == "primary" and participating and participating[0].display_type:
-            return participating[0].display_type
+        if awareness.mode == "primary" and participating:
+            spec = participating[0]
+            raw_display = str(spec.display_type or "").strip().upper()
+            mode = str(getattr(spec, "display_unit_mode", "") or "native").strip().lower()
+            if raw_display not in ("CNY", "USD") and mode in ("cny", "usd"):
+                return mode.upper()
+            if spec.display_type:
+                return spec.display_type
         display_currency, _rate = service._pricing_fx()
         return display_currency or "额度"
 
@@ -298,6 +304,37 @@ class MultiStationBalancePort:
             return None
         d = Decimal(str(value))
         return max(Decimal(0), d) if d.is_finite() else None
+
+    @classmethod
+    def _observation_amounts(cls, spec, snap, qmodel, usd_cny_rate, convert_currency_amount):
+        raw_display = str(snap.display_type or getattr(spec, "display_type", "") or "").strip().upper()
+        mode = str(getattr(spec, "display_unit_mode", "") or "native").strip().lower()
+        if raw_display not in ("CNY", "USD") and mode in ("cny", "usd", "fiat") and snap.fiat_remaining is not None:
+            source_cur = str(
+                getattr(spec, "fiat_currency", "") or getattr(snap, "inferred_fiat_currency", "") or ""
+            ).strip().upper()
+            if source_cur not in ("CNY", "USD"):
+                source_cur = "USD" if mode == "usd" else "CNY"
+            target_cur = "CNY" if mode == "cny" else ("USD" if mode == "usd" else source_cur)
+            rem_val = convert_currency_amount(snap.fiat_remaining, source_cur, target_cur, usd_cny_rate)
+            if rem_val is not None:
+                tot_val = (
+                    convert_currency_amount(snap.fiat_total, source_cur, target_cur, usd_cny_rate)
+                    if (qmodel == "capped" and snap.fiat_total is not None)
+                    else None
+                )
+                used_val = (
+                    convert_currency_amount(snap.fiat_used, source_cur, target_cur, usd_cny_rate)
+                    if snap.fiat_used is not None
+                    else None
+                )
+                return cls._dec(rem_val), cls._dec(tot_val), cls._dec(used_val), target_cur
+        return (
+            cls._dec(snap.remaining),
+            cls._dec(snap.total) if qmodel == "capped" else None,
+            cls._dec(snap.used),
+            snap.display_type or "额度",
+        )
 
     def _evaluate_snapshots(self, service, participating, awareness, snapshots):
         from companion_v2.model_gateway.quota import (
@@ -322,12 +359,15 @@ class MultiStationBalancePort:
             if observed.tzinfo is None:
                 observed = observed.replace(tzinfo=timezone.utc)
             qmodel = resolve_station_quota_model(spec, snap)
+            obs_rem, obs_tot, obs_used, obs_unit = self._observation_amounts(
+                spec, snap, qmodel, usd_cny_rate, convert_currency_amount
+            )
             return BalanceObservation(
-                self._dec(snap.remaining),
-                self._dec(snap.total) if qmodel == "capped" else None,
+                obs_rem,
+                obs_tot,
                 observed,
-                unit=snap.display_type or "额度",
-                used=self._dec(snap.used),
+                unit=obs_unit,
+                used=obs_used,
                 plan_name=spec.name[:120],
                 extra=snap.extra[:200] if snap.extra else None,
             )
@@ -408,12 +448,15 @@ class MultiStationBalancePort:
         observed = datetime.fromisoformat(chosen_snap.checked_at) if chosen_snap.checked_at else now_dt
         if observed.tzinfo is None:
             observed = observed.replace(tzinfo=timezone.utc)
+        obs_rem, obs_tot, obs_used, obs_unit = self._observation_amounts(
+            chosen_spec, chosen_snap, chosen_model, usd_cny_rate, convert_currency_amount
+        )
         return BalanceObservation(
-            self._dec(chosen_snap.remaining),
-            self._dec(chosen_snap.total) if chosen_model == "capped" else None,
+            obs_rem,
+            obs_tot,
             observed,
-            unit=chosen_snap.display_type or "额度",
-            used=self._dec(chosen_snap.used),
+            unit=obs_unit,
+            used=obs_used,
             plan_name=chosen_spec.name[:120],
             extra=f"站点 {chosen_spec.name}（共监测 {len(candidates)} 站）",
         )
@@ -564,19 +607,35 @@ class MultiStationBalancePort:
 
 
 def configured_balance_port(config=None, *, context=None, runtime_root=None, controller=None):
-    if runtime_root is None and controller is not None:
-        base_ctrl = getattr(controller, "controller", controller)
-        runtime_obj = getattr(base_ctrl, "runtime", None)
-        runtime_root = getattr(runtime_obj, "data_root", None) or getattr(base_ctrl, "data_root", None)
-    if runtime_root is not None and controller is not None:
+    if controller is not None:
         from pathlib import Path
         from companion_v2.model_gateway.quota import QuotaStationStore
         from .quota_service import get_quota_watch_service
 
-        store = QuotaStationStore(Path(runtime_root))
-        if store.exists():
+        base_ctrl = getattr(controller, "controller", controller)
+        runtime_obj = getattr(base_ctrl, "runtime", None)
+        raw_candidates = (
+            runtime_root,
+            getattr(runtime_obj, "data_root", None),
+            getattr(base_ctrl, "data_root", None) if runtime_root is None else None,
+        )
+        candidate_roots = []
+        seen_roots = set()
+        for candidate in raw_candidates:
+            if not candidate:
+                continue
+            resolved = Path(candidate).resolve()
+            if resolved in seen_roots:
+                continue
+            seen_roots.add(resolved)
+            candidate_roots.append(resolved)
+
+        for candidate_root in candidate_roots:
+            store = QuotaStationStore(candidate_root)
+            if not store.exists():
+                continue
             stations, awareness, _token = store.read_safe()
-            service = get_quota_watch_service(controller, runtime_root)
+            service = get_quota_watch_service(controller, candidate_root)
             enabled = service.enabled_balance_stations(stations)
             has_primary = bool(
                 awareness.mode == "primary"
@@ -585,7 +644,7 @@ def configured_balance_port(config=None, *, context=None, runtime_root=None, con
             )
             has_participating = any(st.participate_in_awareness for st in enabled)
             if has_primary or has_participating:
-                return MultiStationBalancePort(runtime_root, controller)
+                return MultiStationBalancePort(candidate_root, controller)
 
     source = configured_balance_source(config)
     if source is None:
