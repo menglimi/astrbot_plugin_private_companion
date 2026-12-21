@@ -2046,6 +2046,127 @@ def render_group_regulars_anchor(
     return rendered if len(rendered) <= budget else ""
 
 
+def cached_group_people(application, context):
+    """Read zero-IO cached display names for Laya group timeline labeling."""
+    names: dict[str, str] = {}
+    members = {}
+    scope = getattr(context, "scope", None)
+    if scope is None:
+        return names, members
+    roster = getattr(application, "group_roster", None)
+    if roster is not None and callable(getattr(roster, "peek_cached", None)):
+        try:
+            snap = roster.peek_cached(
+                str(scope.platform),
+                str(scope.account_id or scope.bot_id),
+                str(scope.native_scope_id),
+                allow_stale=True,
+            )
+            for member in getattr(snap, "members", ()) or ():
+                uid = str(getattr(member, "user_id", "") or "").strip()
+                dn = member.display_name() if callable(getattr(member, "display_name", None)) else ""
+                if uid and dn:
+                    names[uid] = sanitize_roster_text(dn)
+                    members[uid] = member
+        except Exception:
+            pass
+    elif roster is not None and callable(getattr(roster, "cached_display_names", None)):
+        try:
+            cached = roster.cached_display_names(
+                str(scope.platform),
+                str(scope.bot_id),
+                str(scope.native_scope_id),
+            )
+            if isinstance(cached, Mapping):
+                for key, val in cached.items():
+                    if isinstance(val, str) and val.strip():
+                        names[str(key)] = sanitize_roster_text(val)
+        except Exception:
+            pass
+    return names, members
+
+
+def render_active_group_people_cards(
+    target_uids,
+    *,
+    clues: Mapping[str, Mapping[str, Any]] | None = None,
+    roster_members: Mapping[str, Any] | None = None,
+    display_names: Mapping[str, str] | None = None,
+    roles_by_uid: Mapping[str, str] | None = None,
+    skip_uids=(),
+    max_people: int = 3,
+    max_chars: int = 360,
+) -> str:
+    """Render up to 3 compact active-thread group member cards (speaker / @ / quoted)."""
+    skip = {str(uid).strip() for uid in (skip_uids or ()) if str(uid).strip()}
+    ordered: list[str] = []
+    for raw in target_uids or ():
+        uid = str(raw or "").strip()
+        if not uid or uid in skip or uid in ordered:
+            continue
+        ordered.append(uid)
+        if len(ordered) >= max(1, min(3, int(max_people))):
+            break
+    if not ordered:
+        return ""
+    clues_map = clues if isinstance(clues, Mapping) else {}
+    roster_map = roster_members if isinstance(roster_members, Mapping) else {}
+    names_map = display_names if isinstance(display_names, Mapping) else {}
+    tag_map = roles_by_uid if isinstance(roles_by_uid, Mapping) else {}
+    header = '<group_active_people scope="current_group_public">\n本轮提及/相关群友简卡（不含私聊隐私）：'
+    footer = "</group_active_people>"
+    budget = max(120, int(max_chars))
+    used = len(header) + len(footer) + 2
+    lines: list[str] = []
+    for uid in ordered:
+        clue = clues_map.get(uid) if isinstance(clues_map.get(uid), Mapping) else {}
+        member = roster_map.get(uid)
+        primary = ""
+        if clue:
+            primary = sanitize_roster_text(
+                clue.get("admin_nickname") or clue.get("group_card") or clue.get("platform_nickname")
+                or clue.get("display_name") or clue.get("address_name") or ""
+            )
+        if not primary and member is not None and callable(getattr(member, "display_name", None)):
+            primary = sanitize_roster_text(member.display_name())
+        if not primary and uid in names_map:
+            primary = sanitize_roster_text(names_map[uid])
+        if not primary:
+            continue
+        tags: list[str] = []
+        rel_tag = str(tag_map.get(uid) or "").strip()
+        if rel_tag:
+            tags.append(rel_tag)
+        role_val = _normalize_role(getattr(member, "role", "")) if member is not None else ""
+        if role_val == "owner":
+            tags.append("群主")
+        elif role_val == "admin":
+            tags.append("管理")
+        days = _int_or_zero(clue.get("group_active_days")) if clue else 0
+        msgs = _int_or_zero(clue.get("group_msg_count")) if clue else 0
+        band = _familiarity_band(days, msgs) if (days > 0 or msgs > 0) else ""
+        if band:
+            tags.append(band)
+        aliases = []
+        if clue:
+            for raw_alias in (clue.get("known_names") or ()):
+                clean = sanitize_roster_text(raw_alias) if isinstance(raw_alias, str) else ""
+                if clean and clean != primary and clean not in aliases:
+                    aliases.append(clean)
+        alias_part = f"｜也叫：{aliases[0]}" if aliases else ""
+        tag_part = f"（{' · '.join(tags)}）" if tags else ""
+        tail = f"(*{uid[-4:]})" if len(uid) >= 4 else ""
+        line = f"- {primary}{tail}{alias_part}{tag_part}"
+        if used + len(line) + 1 > budget:
+            break
+        lines.append(line)
+        used += len(line) + 1
+    if not lines:
+        return ""
+    rendered = "\n".join((header, *lines, footer))
+    return rendered if len(rendered) <= budget else ""
+
+
 def external_handles_group_people(application: Any, event: Any = None) -> bool:
     """Return True when an active external memory provider declares ``handles_group_people=True``."""
     from companion_v2.adapters.astrbot.memory_providers import memory_provider_registry
@@ -2266,6 +2387,7 @@ __all__ = [
     "external_handles_group_people",
     "format_group_members_command",
     "group_roster_service",
+    "render_active_group_people_cards",
     "render_group_regulars_anchor",
     "sanitize_roster_text",
     "score_member_match",

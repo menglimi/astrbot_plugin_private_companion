@@ -2,8 +2,8 @@
 
 import json
 
-from companion_v2.execution.models import TaskContext, TaskError, require, stamp
-from companion_v2.foundation.refs import normalize_utc
+from companion_v2.execution.models import TaskContext, TaskError, encode, require, stamp
+from companion_v2.foundation.refs import ScopeKind, normalize_utc
 from companion_v2.sources import dependencies as source_dependencies
 from companion_v2.sources.models import GovernanceState
 from companion_v2.sources.repositories import SourceRepository, _source_from_row
@@ -12,6 +12,7 @@ from companion_v2.storage.runtime import table_exists
 
 from .messages import ConversationMessages, source_from_document
 from .native_observations import (
+    ASSISTANT_OWNER,
     REALITY_ASSISTANT_OWNER,
     TOGETHER_OWNERS,
     observations_available,
@@ -35,12 +36,15 @@ def reference_key(ref):
     return ref["kind"], ref["observation_id"]
 
 
-def rows(runtime, context, *, start=None, end=None, kind=None, turn_id=None, limit=32):
+def rows(runtime, context, *, start=None, end=None, kind=None, turn_id=None, limit=32, group=False):
     if not observations_available(runtime):
         return ()
     has_sends = table_exists(runtime, "conversation_native_sends")
-    where = ["n.context_key = ?", "n.delivery_state IN ('input_observed', 'send_returned')"]
-    values = [context.key]
+    if group and context.scope.kind is not ScopeKind.GROUP:
+        return ()
+    where = ["n.role_binding_key = ?" if group else "n.context_key = ?",
+             "n.delivery_state IN ('input_observed', 'send_returned')"]
+    values = [encode(context.role_binding) if group else context.key]
     if start is not None:
         where.append("n.effective_at >= ?")
         values.append(start)
@@ -63,6 +67,37 @@ def rows(runtime, context, *, start=None, end=None, kind=None, turn_id=None, lim
         query += " LIMIT ?"
         values.append(limit)
     return resolve_rows_context(runtime, runtime.read_all(query, tuple(values)))
+
+
+def group_rows(runtime, context, **filters):
+    return rows(runtime, context, group=True, **filters)
+
+
+def group_author(runtime, row, context):
+    """Resolve the author only for an observation in this exact group window and role."""
+    if context.scope.kind is not ScopeKind.GROUP or not row:
+        raise TaskError("native_history_context", "expected a group observation")
+    raw = resolve_context_json(runtime, row["context_json"])
+    original = TaskContext.restore(json.loads(raw))
+    if (original.scope != context.scope or original.role_binding != context.role_binding
+            or row["context_key"] != original.key):
+        raise TaskError("native_history_context", "native history belongs to another group binding")
+    if row["kind"] == "assistant":
+        source = source_from_document(json.loads(row["source_json"]))
+        if source.owner != ASSISTANT_OWNER or row["delivery_state"] != "send_returned":
+            raise TaskError("native_history_changed", "not a sent group reply")
+        sender = original.actor.principal.native_account_id
+        marker = MessageRecall.from_scope(context.scope, row["event_id"], sender)
+        if runtime.read_one("SELECT 1 FROM inbox WHERE consumer = ? AND event_id = ?",
+                            (RECALL_CONSUMER, marker.key)) is not None:
+            raise TaskError("message_withdrawn", "group trigger was withdrawn")
+    return original
+
+
+def group_body(messages, row, context, at):
+    original = group_author(messages.runtime, row, context)
+    # Reuse the normal source, reset, audience, delivery and recall checks.
+    return body(messages, reference(row), original, at)
 
 
 def _format_body(row, source, record, at, *, sent_at, has_sent_row):

@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 import json
 from typing import Any
 
-from companion_v2.execution.models import encode, stamp
+from companion_v2.execution.models import digest, encode, stamp
 from companion_v2.foundation.refs import ScopeKind
 
 from .models import owner_key as role_owner_key, role_ref
@@ -78,6 +78,23 @@ def _context_scope_digest(context: Any) -> str:
     return str(getattr(context, "key", "") or "")
 
 
+def _context_sender_id(context: Any) -> str:
+    actor = getattr(context, "actor", None)
+    principal = getattr(actor, "principal", None)
+    sender = getattr(principal, "native_account_id", "")
+    return str(sender or "").strip()
+
+
+def _group_scope_digest(context: Any) -> str:
+    """Group+role+binding-revision scope key shared across speakers in the SAME group."""
+    scope = getattr(context, "scope", None)
+    binding = getattr(context, "role_binding", None)
+    role = getattr(getattr(binding, "role", None), "subject_id", "")
+    if getattr(scope, "kind", None) is not ScopeKind.GROUP or not role:
+        return ""
+    return "grp:" + digest(["focus-stream-group.v1", binding])
+
+
 @dataclass(frozen=True)
 class FocusStreamEntry:
     """One bounded rolling consciousness entry (<= 80 chars summary & hook)."""
@@ -90,6 +107,7 @@ class FocusStreamEntry:
     unresolved_hook: str = ""
     origin_subject_id: str = ""
     origin_group_id: str = ""
+    origin_sender_id: str = ""
     source: dict | None = None
     content_hash: str = ""
     trigger_id: str = ""
@@ -108,6 +126,7 @@ class FocusStreamEntry:
         object.__setattr__(self, "origin_scope_key", str(self.origin_scope_key or "").strip()[:128])
         object.__setattr__(self, "origin_subject_id", str(self.origin_subject_id or "").strip()[:128])
         object.__setattr__(self, "origin_group_id", str(self.origin_group_id or "").strip()[:128])
+        object.__setattr__(self, "origin_sender_id", str(self.origin_sender_id or "").strip()[:128])
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -116,6 +135,7 @@ class FocusStreamEntry:
             "origin_scope_key": self.origin_scope_key,
             "origin_subject_id": self.origin_subject_id,
             "origin_group_id": self.origin_group_id,
+            "origin_sender_id": self.origin_sender_id,
             "source": self.source,
             "content_hash": self.content_hash,
             "trigger_id": self.trigger_id,
@@ -135,6 +155,7 @@ class FocusStreamEntry:
                 origin_scope_key=str(raw.get("origin_scope_key") or ""),
                 origin_subject_id=str(raw.get("origin_subject_id") or ""),
                 origin_group_id=str(raw.get("origin_group_id") or ""),
+                origin_sender_id=str(raw.get("origin_sender_id") or ""),
                 source=raw.get("source") if isinstance(raw.get("source"), dict) else None,
                 content_hash=str(raw.get("content_hash") or ""),
                 trigger_id=str(raw.get("trigger_id") or ""),
@@ -165,15 +186,22 @@ class FocusStreamEntry:
             resolved_vis = "group_public" if kind is ScopeKind.GROUP else "private_pair"
         else:
             resolved_vis = str(visibility).strip().lower()
+        if resolved_vis == "public":
+            resolved_scope_key = role_owner_key(context)
+        elif resolved_vis == "group_public":
+            resolved_scope_key = _group_scope_digest(context) or _context_scope_digest(context)
+        else:
+            resolved_scope_key = _context_scope_digest(context)
         return cls(
             at=stamp(at),
             visibility=resolved_vis,
-            origin_scope_key=role_owner_key(context) if resolved_vis == "public" else _context_scope_digest(context),
+            origin_scope_key=resolved_scope_key,
             source=json.loads(encode(source)) if source is not None else None,
             content_hash=content_hash,
             trigger_id=trigger_id,
             origin_subject_id=_context_subject_id(context) if resolved_vis == "private_pair" else "",
             origin_group_id=_context_group_id(context) if resolved_vis == "group_public" else "",
+            origin_sender_id=_context_sender_id(context) if resolved_vis in ("group_public", "private_pair") else "",
             summary=summary,
             active_mood=active_mood,
             unresolved_hook=unresolved_hook,
@@ -213,11 +241,17 @@ def _entry_allowed_for_target(entry: FocusStreamEntry, target_context: Any) -> b
         return False
     if entry.visibility == "public":
         return entry.origin_scope_key == role_owner_key(target_context)
-    if not entry.origin_scope_key or entry.origin_scope_key != _context_scope_digest(target_context):
+    if not entry.origin_scope_key:
         return False
     if scope.kind is ScopeKind.GROUP:
-        return bool(entry.visibility == "group_public" and entry.origin_group_id
-                    and entry.origin_group_id == _context_group_id(target_context))
+        if entry.visibility != "group_public" or not entry.origin_group_id:
+            return False
+        if entry.origin_group_id != _context_group_id(target_context):
+            return False
+        group_digest = _group_scope_digest(target_context)
+        return entry.origin_scope_key in (group_digest, _context_scope_digest(target_context))
+    if entry.origin_scope_key != _context_scope_digest(target_context):
+        return False
     return bool(entry.visibility == "private_pair" and entry.origin_subject_id
                 and entry.origin_subject_id == _context_subject_id(target_context))
 

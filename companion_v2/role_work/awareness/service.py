@@ -120,25 +120,73 @@ class RoleAwareness:
         if not self._focus_enabled(context) or self.source_validator is None or not callable(self.recalled):
             return None
         from companion_v2.conversation.reset import boundary
+        from .focus_stream import _context_group_id, _group_scope_digest
 
         reset = boundary(self.runtime, context.scope)
+        is_group = context.scope.kind is ScopeKind.GROUP
+        expected_group_scope = _group_scope_digest(context) if is_group else ""
+        expected_group_id = _context_group_id(context) if is_group else ""
         allowed = []
         for entry in self.focus_stream.read_entries(context, at=at):
             if entries is not None and entry not in entries:
                 continue
-            if entry.origin_scope_key != context.key or not entry.trigger_id or not entry.content_hash:
+            if not entry.trigger_id or not entry.content_hash:
+                continue
+            if is_group:
+                if (entry.visibility != "group_public"
+                        or not entry.origin_group_id
+                        or entry.origin_group_id != expected_group_id
+                        or entry.origin_scope_key not in (expected_group_scope, context.key)):
+                    continue
+            elif entry.visibility != "private_pair" or entry.origin_scope_key != context.key:
                 continue
             source = _source_ref(entry.source)
             if (source is None or source.owner != "conversation.native_assistant" or source.scope != context.scope
                     or (reset and source.issued_at <= datetime.fromisoformat(reset["reset_at"]))):
                 continue
-            if self.recalled(context.scope, entry.trigger_id, context.actor.principal.native_account_id):
+            sender_to_check = entry.origin_sender_id or context.actor.principal.native_account_id
+            if self.recalled(context.scope, entry.trigger_id, sender_to_check):
                 continue
-            if self.source_validator.validate_reference_for_audience(
+            if sender_to_check != context.actor.principal.native_account_id and self.recalled(
+                context.scope, entry.trigger_id, context.actor.principal.native_account_id
+            ):
+                continue
+            visible = self.source_validator.validate_reference_for_audience(
                 source, recipient=context.actor.subject, observed_at=at, expected_content_hash=entry.content_hash,
-            ).is_success:
+            )
+            if visible.is_success:
+                allowed.append(entry)
+            elif (is_group and visible.failure.code == "source_audience_denied"
+                  and self._verified_group_reply(context, source, entry, at)):
                 allowed.append(entry)
         return project_focus_stream(context, allowed, at=at, max_entries=max_entries, max_chars=max_chars)
+
+    def _verified_group_reply(self, context, source, entry, at):
+        """Share only a settled group send whose original audience is still valid."""
+        from companion_v2.conversation.native_history import group_author
+        from companion_v2.conversation.native_observations import observations_available, validate_observation
+        from companion_v2.execution.models import TaskError
+
+        if not observations_available(self.runtime):
+            return False
+        row = self.runtime.read_one(
+            """SELECT * FROM conversation_native_observations
+               WHERE observation_id = ? AND event_id = ? AND kind = 'assistant'
+                 AND delivery_state = 'send_returned' AND content_hash = ?""",
+            (source.source_id, entry.trigger_id, entry.content_hash),
+        )
+        if row is None:
+            return False
+        try:
+            original = group_author(self.runtime, row, context)
+            if original.actor.principal.native_account_id != entry.origin_sender_id:
+                return False
+            validate_observation(self.runtime, row, original, source, original=original)
+        except (TaskError, TypeError, ValueError, KeyError):
+            return False
+        return self.source_validator.validate_reference_for_audience(
+            source, recipient=original.actor.subject, observed_at=at, expected_content_hash=entry.content_hash,
+        ).is_success
 
     def enabled(self, context) -> bool:
         return self._enabled(context, self._values(context))

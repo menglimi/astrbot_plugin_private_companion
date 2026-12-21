@@ -57,7 +57,45 @@ class GroupReplyAdmission:
         self.messages, self.runtime = messages, messages.runtime
         self.observations = {}
         self._live_core_events = {}
+        self._pending_rhythm_wakes = {}
         self.rhythm = GroupRhythmLedger()
+
+    def note_rhythm_wake(self, context, *, reason: str, at, ttl_seconds: float = 120.0) -> bool:
+        """Record a bounded silent_view / wait_recheck wake pulse for this group."""
+        key = self._rhythm_key(context)
+        if not key or reason not in ("silent_view", "wait_recheck"):
+            return False
+        now_ts = at.timestamp() if hasattr(at, "timestamp") else float(at)
+        expires_at = now_ts + max(10.0, float(ttl_seconds))
+        self._pending_rhythm_wakes[key] = {
+            "reason": reason,
+            "at": now_ts,
+            "expires_at": expires_at,
+        }
+        while len(self._pending_rhythm_wakes) > MAX_GROUPS:
+            self._pending_rhythm_wakes.pop(next(iter(self._pending_rhythm_wakes)))
+        return True
+
+    def peek_rhythm_wake(self, context, *, at) -> dict | None:
+        key = self._rhythm_key(context)
+        entry = self._pending_rhythm_wakes.get(key)
+        if not isinstance(entry, dict):
+            return None
+        now_ts = at.timestamp() if hasattr(at, "timestamp") else float(at)
+        if now_ts > float(entry.get("expires_at") or 0.0):
+            self._pending_rhythm_wakes.pop(key, None)
+            return None
+        return dict(entry)
+
+    def consume_rhythm_wake(self, context, *, at) -> str:
+        key = self._rhythm_key(context)
+        entry = self._pending_rhythm_wakes.pop(key, None)
+        if not isinstance(entry, dict):
+            return ""
+        now_ts = at.timestamp() if hasattr(at, "timestamp") else float(at)
+        if now_ts > float(entry.get("expires_at") or 0.0):
+            return ""
+        return str(entry.get("reason") or "")
 
     def _rhythm_key(self, context) -> str:
         scope = context.scope
@@ -96,6 +134,9 @@ class GroupReplyAdmission:
         for rkey in tuple(self.rhythm._groups):
             if rkey.startswith(prefix):
                 self.rhythm.reset_group(rkey)
+        for rkey in tuple(self._pending_rhythm_wakes):
+            if rkey.startswith(prefix):
+                self._pending_rhythm_wakes.pop(rkey, None)
 
     def note_live_core_turn(self, context, event_id, *, active):
         if not isinstance(event_id, str) or not event_id:
@@ -183,7 +224,7 @@ class GroupReplyAdmission:
                   mentioned=False, native_wakeup=False, mentions_others=False, reply_ids=(),
                   mentions_all=False, quoted_bot=False, quoted_other=False, has_image=False, persona_name="", event_id=None,
                   continuation=None, merged_event_ids=(), turn_intent_bundle=None, group_mood=None,
-                  conservative_without_laya=False):
+                  conservative_without_laya=False, mentioned_other_ids=(), quoted_sender_ids=()):
         self.messages.group_context.authorize(context, self.messages.tasks.now())
         wakeup = group_wakeup_settings(settings)
         if mentioned:
@@ -301,6 +342,11 @@ class GroupReplyAdmission:
             and settings.get("group_natural_view_without_laya_enabled") is True
         )
         if talk_value > 0.0 and (not conservative_without_laya or allow_without_laya):
+            pending_wake = self.consume_rhythm_wake(context, at=at)
+            if pending_wake == "silent_view":
+                return "silent_view"
+            if pending_wake == "wait_recheck":
+                return "natural_view"
             effective_talk = min(talk_value, 0.15) if conservative_without_laya else talk_value
             rhythm_event = str(event_id or digest([stamp(at), compact]))
             view = self.rhythm.evaluate_natural_view(
@@ -580,34 +626,24 @@ class GroupReplyAdmission:
             if not str(copy.get("text") or "").strip() and copy.get("event_id"):
                 missing_event_ids.append(str(copy["event_id"]))
             enriched.append(copy)
-        if missing_event_ids and hasattr(self.runtime, "read_all"):
-            try:
-                placeholders = ",".join("?" for _ in missing_event_ids)
-                rows = self.runtime.read_all(
-                    f"""SELECT o.event_id, s.payload
-                        FROM conversation_native_observations o
-                        JOIN source_records s ON s.source_id = o.observation_id
-                        WHERE o.context_key = ?
-                          AND o.kind = 'assistant'
-                          AND o.delivery_state = 'send_returned'
-                          AND o.event_id IN ({placeholders})
-                        ORDER BY o.observed_at ASC""",
-                    (context.key, *missing_event_ids),
-                )
-                by_event = {}
-                for row in rows or ():
-                    eid = str(row["event_id"] or "")
-                    payload_text = clean_group_text(str(row["payload"] or ""))
-                    if eid and payload_text:
-                        prev = by_event.get(eid, "")
-                        by_event[eid] = (f"{prev} {payload_text}".strip() if prev else payload_text)[:160]
-                for item in enriched:
-                    if not str(item.get("text") or "").strip():
-                        hydrated = by_event.get(str(item.get("event_id") or ""))
-                        if hydrated:
-                            item["text"] = hydrated
-            except Exception:
-                pass
+        if missing_event_ids:
+            from .native_history import group_body, group_rows
+            by_event = {}
+            missing = set(missing_event_ids)
+            candidates = group_rows(self.runtime, context, kind="assistant", end=stamp(at), limit=64)
+            for row in reversed(candidates):
+                eid = row["event_id"]
+                if eid not in missing:
+                    continue
+                try:
+                    payload = group_body(self.messages, row, context, at)
+                except (TaskError, ValueError, TypeError, KeyError):
+                    continue
+                text = clean_group_text(payload["text"])
+                by_event[eid] = (by_event.get(eid, "") + " " + text).strip()[:160]
+            for item in enriched:
+                if not str(item.get("text") or "").strip():
+                    item["text"] = by_event.get(str(item.get("event_id") or ""), "")
         return tuple(item for item in enriched if str(item.get("text") or "").strip())
 
     def close_wait(self, context, event_id, *, wake_at, at):

@@ -227,20 +227,33 @@ def _read_recent_turns_sync(
                 logger.debug("[CompanionV2] 防单调原生私聊历史降级 error_type=%s", type(error).__name__)
         return (), (), []
 
-    # Group chat: inspect this authorized group's actual bot send returns + recent inputs.
+    # Group chat: inspect this authorized group's actual bot send returns + recent inputs across all speakers.
     messages = getattr(application, "messages", None)
     if messages is None:
         return (), (), []
     try:
-        from companion_v2.conversation.native_history import body, reference, rows as native_rows
+        from companion_v2.conversation.native_history import body, group_body, group_rows, reference, rows as native_rows
+        from companion_v2.execution.models import TaskError
 
         require(messages.tasks.authorize_context(context, action="conversation.reply", observed_at=at))
-        candidates = native_rows(messages.runtime, context, end=stamp(at), limit=18)
+        use_group = getattr(getattr(context, "scope", None), "kind", None) is ScopeKind.GROUP
+        candidates = (
+            group_rows(messages.runtime, context, end=stamp(at), limit=20)
+            if use_group
+            else native_rows(messages.runtime, context, end=stamp(at), limit=18)
+        )
         items: list[dict[str, str]] = []
         for row in reversed(candidates):
             if event_id and row["event_id"] == event_id:
                 continue
-            item = body(messages, reference(row), context, at)
+            try:
+                item = (
+                    group_body(messages, row, context, at)
+                    if use_group
+                    else body(messages, reference(row), context, at)
+                )
+            except (TaskError, ValueError, KeyError, TypeError):
+                continue
             role = item.get("role")
             text = str(item.get("text") or "")
             if role not in ("user", "assistant") or not text.strip():

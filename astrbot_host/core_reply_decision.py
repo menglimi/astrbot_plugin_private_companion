@@ -64,26 +64,42 @@ def _recent_private_messages(application, context, event_id, at):
 
 
 def _recent_group_bot_messages(application, context, event_id, at):
-    """Read only this authorized group's actual bot send returns."""
+    """Read only this authorized group's actual bot send returns across all speakers."""
     try:
         messages = application.messages
         require(messages.tasks.authorize_context(context, action="conversation.reply", observed_at=at))
-        from companion_v2.conversation.native_history import body, reference, rows
+        from companion_v2.conversation.native_history import body, group_body, group_rows, reference, rows
+        from companion_v2.execution.models import TaskError
+        from companion_v2.foundation.refs import ScopeKind
 
-        candidates = rows(messages.runtime, context, end=stamp(at), kind="assistant", limit=8)
+        use_group = getattr(getattr(context, "scope", None), "kind", None) is ScopeKind.GROUP
+        candidates = (
+            group_rows(messages.runtime, context, end=stamp(at), kind="assistant", limit=12)
+            if use_group
+            else rows(messages.runtime, context, end=stamp(at), kind="assistant", limit=12)
+        )
         recent = []
-        remaining = 1600
-        for row in reversed(candidates):
+        remaining = 2800
+        for row in candidates:
+            if remaining <= 0:
+                break
             if event_id and row["event_id"] == event_id:
                 continue
-            item = body(messages, reference(row), context, at)
+            try:
+                item = (
+                    group_body(messages, row, context, at)
+                    if use_group
+                    else body(messages, reference(row), context, at)
+                )
+            except (TaskError, ValueError, KeyError, TypeError):
+                continue
             text = str(item.get("text", "")).strip()
             if not text or remaining <= 0:
                 continue
             text = text[:min(500, remaining)]
             recent.append({"text": text, "returned_at": item.get("delivered_at", "")})
             remaining -= len(text)
-        return recent
+        return list(reversed(recent))
     except Exception as error:
         logger.debug("[CompanionV2] Laya 群聊回复历史暂不可用 error_type=%s", type(error).__name__)
         return []
@@ -155,25 +171,59 @@ def core_decision_facts(event, prepared, application, *, at):
         if isinstance(group_admission.get("question_reference"), dict):
             facts["question_reference"] = dict(group_admission["question_reference"])
         participation = getattr(getattr(application, "tools", None), "group_participation", None)
+        from .group_roster import cached_group_people
+        display_names, _ = cached_group_people(application, context)
+        if sender and sender not in display_names:
+            sender_name_getter = getattr(event, "get_sender_name", None)
+            if callable(sender_name_getter):
+                try:
+                    live_name = str(sender_name_getter() or "").strip()
+                    if live_name and live_name != sender:
+                        display_names[sender] = live_name[:48]
+                except Exception:
+                    pass
+        sender_name = display_names.get(sender, "")
+        if sender_name:
+            facts["speaker_display_name"] = sender_name
         if participation is not None:
             items, turns = participation.admission.native_participation_history(
                 context, prepared.get("instruction", ""), at=at)
-            remaining, recent = 6000, []
+            remaining, recent = 9600, []
             current_event_id = prepared.get("event_id") or getattr(native, "event_id", None)
-            for item in reversed(items[-12:]):
+            for item in reversed(items[-20:]):
                 if current_event_id and item.get("event_id") == current_event_id:
                     continue
                 body = str(item.get("text", ""))[:min(800, remaining)]
                 if not body:
                     continue
-                recent.append({"speaker_id": item.get("speaker_id"), "text": body,
-                               "received_at": item.get("received_at", "")})
+                sid = str(item.get("speaker_id") or "").strip()
+                entry = {"speaker_id": item.get("speaker_id"), "text": body,
+                         "received_at": item.get("received_at", "")}
+                dn = display_names.get(sid)
+                if not dn and len(sid) >= 4:
+                    dn = f"群友(*{sid[-4:]})"
+                if dn:
+                    entry["display_name"] = dn
+                recent.append(entry)
                 remaining -= len(body)
                 if remaining <= 0:
                     break
             facts["recent_group_messages"] = list(reversed(recent))
-            facts["recent_group_bot_messages"] = _recent_group_bot_messages(
+            bot_msgs = _recent_group_bot_messages(
                 application, context, current_event_id, at)
+            if not bot_msgs:
+                recent_bot_fn = getattr(participation.admission, "recent_bot_messages", None)
+                if callable(recent_bot_fn):
+                    try:
+                        hydrated = recent_bot_fn(context, prepared.get("instruction", ""), at=at)
+                        bot_msgs = [
+                            {"text": str(m.get("text", ""))[:500], "returned_at": str(m.get("returned_at", ""))}
+                            for m in (hydrated or ())[-8:]
+                            if isinstance(m, Mapping) and str(m.get("text", "")).strip()
+                        ]
+                    except Exception:
+                        bot_msgs = []
+            facts["recent_group_bot_messages"] = bot_msgs
             from companion_v2.conversation.group_observation import parse_moment
             facts["recent_bot_send_returns"] = [{"addressed_speaker_id": turn.get("speaker_id"),
                 "returned_at": turn.get("returned_at"),
@@ -370,12 +420,17 @@ def extract_style_laya_decision(laya_decision) -> dict[str, str] | None:
 def build_lightweight_pre_gate_prompt(facts: Mapping) -> str:
     """Build a bounded JSON-only prompt for an optional lightweight LLM group pre-gate."""
     policy = facts.get("group_participation_policy") if isinstance(facts.get("group_participation_policy"), Mapping) else {}
-    recent = [
-        {"speaker": "当前发言者" if item.get("speaker_id") == facts.get("speaker_id") else "群成员",
-         "text": str(item.get("text", ""))[:200]}
-        for item in (facts.get("recent_group_messages") or ())[-4:]
-        if isinstance(item, Mapping) and str(item.get("text", "")).strip()
-    ]
+    recent = []
+    for item in (facts.get("recent_group_messages") or ())[-12:]:
+        if not isinstance(item, Mapping) or not str(item.get("text", "")).strip():
+            continue
+        dn = str(item.get("display_name") or "").strip()
+        is_current = item.get("speaker_id") == facts.get("speaker_id")
+        if dn:
+            speaker_label = f"{dn}(当前发言者)" if is_current else dn
+        else:
+            speaker_label = "当前发言者" if is_current else "群成员"
+        recent.append({"speaker": speaker_label, "text": str(item.get("text", ""))[:200]})
     payload = {
         "user_text": str(facts.get("user_text", ""))[:1000],
         "candidate_reason": str(facts.get("candidate_reason", "")),

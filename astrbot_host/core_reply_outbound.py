@@ -55,6 +55,7 @@ _STANDALONE_STRUCTURAL_SKIP_TAG_RE = re.compile(
     r"""^\s*<pc_reply\b[^>]*\b(?:action|mode)\s*=\s*["']skip["'][^>]*(?:/>|>\s*</pc_reply>)\s*$""",
     re.IGNORECASE,
 )
+_LEADING_MESSAGE_ALIAS_RE = re.compile(r"^\s*\[(m[1-9]\d{0,2})\](?:\s+|$)")
 
 
 def is_structural_skip_control(text: str | None) -> bool:
@@ -342,9 +343,12 @@ def resolve_multitarget_route(bundle, attrs):
         to_id = str(parsed.get("to") or "").strip()
         quote_id = str(parsed.get("quote") or "").strip()
         alias_map = bundle.get("message_alias_map") if isinstance(bundle.get("message_alias_map"), Mapping) else None
+        alias_meta = bundle.get("message_alias_meta") if isinstance(bundle.get("message_alias_meta"), Mapping) else None
         alias_raw = str(parsed.get("alias") or "").strip()
-        if not alias_raw and quote_id.startswith("m") and alias_map:
-            alias_raw = quote_id
+        if not alias_raw and quote_id and alias_map:
+            stripped_q = quote_id[1:-1].strip() if quote_id.startswith("[") and quote_id.endswith("]") else quote_id
+            if stripped_q.startswith("m"):
+                alias_raw = stripped_q
         resolved_alias_id = resolve_short_message_alias(alias_raw, alias_map) if alias_raw else ""
         if resolved_alias_id:
             quote_id = resolved_alias_id
@@ -364,6 +368,20 @@ def resolve_multitarget_route(bundle, attrs):
                 recalled_match = all_candidates[0]
             else:
                 matched = all_candidates[0]
+        elif resolved_alias_id:
+            # Allow whitelisted cross-speaker [mN] aliases from the turn's immutable
+            # transcript even when the target speaker was not in the triggering slots.
+            clean_alias = alias_raw[1:-1].strip() if alias_raw.startswith("[") and alias_raw.endswith("]") else alias_raw
+            meta = alias_meta.get(clean_alias) if isinstance(alias_meta, Mapping) else None
+            alias_sender = str(meta.get("speaker_id") or "").strip() if isinstance(meta, Mapping) else ""
+            if not (isinstance(meta, Mapping) and meta.get("recalled")):
+                return {
+                    "valid": True,
+                    "slot": "",
+                    "sender_id": alias_sender,
+                    "quote_msg_id": resolved_alias_id,
+                    "quote_alias": clean_alias,
+                }
     if recalled_match is not None:
         recalled_slot = str(recalled_match.get("slot") or slot_key)
         logger.info(
@@ -765,19 +783,55 @@ def prepare_core_reply_outbound_message(
     alias_map = prepared.get("message_alias_map") if isinstance(prepared.get("message_alias_map"), Mapping) else None
     alias_meta = prepared.get("message_alias_meta") if isinstance(prepared.get("message_alias_meta"), Mapping) else None
     requested_alias = ""
+    explicit_inline_alias = False
     if isinstance(route, Mapping) and route.get("quote_alias"):
         requested_alias = str(route.get("quote_alias")).strip()
     elif isinstance(core, Mapping) and core.get("quote_alias"):
         requested_alias = str(core.get("quote_alias")).strip()
     elif prepared.get("quote_alias"):
         requested_alias = str(prepared.get("quote_alias")).strip()
+    elif prepared.get("channel") == "group" and alias_map and text:
+        inline_match = _LEADING_MESSAGE_ALIAS_RE.match(text)
+        if inline_match:
+            candidate_alias = inline_match.group(1)
+            stripped_text = _LEADING_MESSAGE_ALIAS_RE.sub("", text, count=1)
+            candidate_meta = alias_meta.get(candidate_alias) if isinstance(alias_meta, Mapping) else None
+            candidate_recalled = isinstance(candidate_meta, Mapping) and bool(candidate_meta.get("recalled"))
+            if (
+                stripped_text.strip()
+                and resolve_short_message_alias(candidate_alias, alias_map)
+            ):
+                if not candidate_recalled:
+                    requested_alias = candidate_alias
+                    explicit_inline_alias = True
+                # Strip the protocol prefix cleanly so raw ``[mN]`` is never delivered to users.
+                new_chain = list(chain)
+                for idx, comp in enumerate(new_chain):
+                    if isinstance(comp, Plain):
+                        raw_plain = getattr(comp, "text", "") or ""
+                        stripped_plain = _LEADING_MESSAGE_ALIAS_RE.sub("", raw_plain, count=1)
+                        if stripped_plain != raw_plain:
+                            new_chain[idx] = Plain(stripped_plain)
+                            break
+                chain = new_chain
+                text = stripped_text
+                message = text if isinstance(message, str) else _derive(message, chain)
     alias_resolved_id = resolve_short_message_alias(requested_alias, alias_map) if requested_alias else ""
     alias_distance = None
     if alias_resolved_id and isinstance(alias_meta, Mapping):
         clean_alias = requested_alias[1:-1].strip() if requested_alias.startswith("[") and requested_alias.endswith("]") else requested_alias
         meta_entry = alias_meta.get(clean_alias)
-        if isinstance(meta_entry, Mapping) and type(meta_entry.get("distance_from_latest")) is int:
+        if isinstance(meta_entry, Mapping) and meta_entry.get("recalled"):
+            alias_resolved_id = ""
+        elif isinstance(meta_entry, Mapping) and type(meta_entry.get("distance_from_latest")) is int:
             alias_distance = max(0, meta_entry["distance_from_latest"])
+    if (
+        explicit_inline_alias
+        and alias_resolved_id
+        and not native_quote
+        and settings.get("reply_quote_group_enabled", True) is not False
+    ):
+        native_quote = alias_resolved_id
 
     anchor_id = ""
     steering_anchor = (
