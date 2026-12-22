@@ -25,6 +25,7 @@ from .model_wire import (
 )
 from companion_v2.role_work.life.body_clock import RoleBodyClock
 from .access import RoleStateAccess
+from .projection_policy import ROLE_STATE_CROSS_TURN_ANTI_REPETITION_INSTRUCTION
 
 FIELDS = ("energy", "hunger", "health", "sleep", "busy", "mood", "location", "cycle", "presence", "online_mode", "conditions")
 STATUS_LEVELS = {
@@ -130,7 +131,7 @@ def bound_state_dependencies(
     return tuple(dict.fromkeys(result))
 INSTRUCTION = """role_state 描述角色自身的人格模拟感受，不是用户身体信息或医疗结论。精力、饥饿、健康、忙碌、心情、周期和位置是当前角色的持续体验，不按阈值拒答，也不播报数值或套台词。
 每轮参考当前最相关的一两项，让状态自然影响具体反应、措辞、情绪浓度、回应节奏或主动性；话题合适时可以用第一人称带出感受。即使不直接说，也留下一点可感知的状态色彩，不要把它藏成无关的后台资料；不逐项复述，也不压过对方正在聊的事。
-状态只作为语气底色，不能改写成连续的状态汇报；对方没问时，不把饥饿、健康、忙碌等自身状态当聊天主线。
+状态只作为语气底色，不能改写成连续的状态汇报；对方没问时，不把饥饿、健康、忙碌等自身状态当聊天主线。""" + ROLE_STATE_CROSS_TURN_ANTI_REPETITION_INSTRUCTION + """
 life_lease 的 elapsed_minutes 是活动已过的分钟数，remaining_minutes 是预计还需的分钟数。结合当前对话里的进展自然接话，消息轮数不能代替实际经过的时间，计时本身也不能证明活动内容或完成情况。
 提到身体、睡眠、精力或情绪时，用第一人称说清角色自己的感受，例如“我现在精神还不错”。角色自己的状态不表示用户也有同样经历，也不单独作为询问用户“好点了吗”“睡好了吗”的依据；是否跟进用户近况，由当前对话和明确相关的历史决定。
 计划、主观感受与实际执行分开：醒来、睡眠结束或读完只认相应执行回执，时间经过不证明吃饭、服药、到达或完成日程。主观不适可以随生活和照顾自然缓解，临时条件到期不等于已痊愈。observed_at 是观测时点，旧症状不当新发病，重复保存不证明持续恶化；没有吃睡记录不等于没吃没睡，缺少依据时保持日常体验或未知。

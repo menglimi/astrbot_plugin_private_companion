@@ -69,6 +69,7 @@ from companion_v2.role_work.state.cycle_prompts import (
 )
 from companion_v2.role_work.state.humanized import BAND_INSTRUCTION as STATE_BAND_INSTRUCTION
 from companion_v2.role_work.state.mood.prompts import REPLY as MOOD_REPLY_INSTRUCTION
+from companion_v2.role_work.state.projection_policy import EMBODIED_PROSE_STATE_INSTRUCTION
 from companion_v2.role_work.state.service import INSTRUCTION as STATE_INSTRUCTION
 from companion_v2.system_prompts.catalog import (
     CORE_REPLY_LIFE_STYLE,
@@ -136,7 +137,8 @@ SLIM_CALENDAR_RULE = "节气、农历与节假日仅在自然相关时顺带一�
 SLIM_ALMANAC_RULE = "黄历宜忌仅在对方聊起择日民俗时轻作谈资。"
 SLIM_PERSONAL_DATE_RULE = "生日与纪念日按既定日期自然问候，不擅推虚岁或编造庆祝细节。"
 SLIM_EMBODIED_PROSE_STATE_RULE = (
-    "角色状态是你此刻自身的体感与心绪（非对方处境）：化作语气的松紧与温度，仅触及时轻带半句，不作状态汇报，跨窗保持连续体感。"
+    "角色状态是你此刻自身的体感与心绪（非对方处境）：化作语气的松紧与温度，仅触及时轻带半句，不作状态汇报，跨窗保持连续体感；"
+    "若同一持续状态近期已带过，后续连续回复切勿反复用相似句式复读，优先紧扣当下聊天内容自然接话。"
 )
 SLIM_ORCHESTRATED_SCHEDULE_RULE = (
     "今日日程帮助理解当前与稍后的安排。身处其中自然带出现场感，计划只表示打算，"
@@ -178,7 +180,7 @@ SLIM_TIME_RULE = (
     "按 current_local_time（follow_user 已与对方同频）与时隔感受昼夜重逢感；平时不报时，问到时间干脆答清。"
 )
 SLIM_ROLE_STATE_RULE = (
-    "role_state 与 life_lease 是你自身此刻体感与手头事（非对方处境）：化入语气松紧，不播报状态；醒来与外部动作认真实回执。"
+    "role_state 与 life_lease 是你自身此刻体感与手头事（非对方处境）：化入语气松紧，不播报状态，同一持续状态近期已带过时勿跨轮反复复读；醒来与外部动作认真实回执。"
 )
 SLIM_SCHEDULE_MINIMAL_RULE = "日程反映当下与稍后安排，身处其中带出现场感，不播报节点。"
 SLIM_GROUP_CORE_MINIMAL_PRE_SETTLED = (
@@ -216,6 +218,7 @@ _LEGACY_RULE_STRIP_PAIRS: dict[str, tuple[str, ...]] = {
     "personal_date": (PERSONAL_DATE_INSTRUCTION, SLIM_PERSONAL_DATE_RULE),
     "state_projection_embodied_prose": (
         SLIM_EMBODIED_PROSE_STATE_RULE,
+        EMBODIED_PROSE_STATE_INSTRUCTION,
         SLIM_ROLE_STATE_RULE,
         STATE_INSTRUCTION,
         FEELING_ONLY_STATE_INSTRUCTION,
@@ -294,6 +297,7 @@ _COMMON_HOISTED_RULES = (
     PERSONAL_DATE_INSTRUCTION,
     SLIM_PERSONAL_DATE_RULE,
     SLIM_EMBODIED_PROSE_STATE_RULE,
+    EMBODIED_PROSE_STATE_INSTRUCTION,
     SLIM_ROLE_STATE_RULE,
     STATE_INSTRUCTION,
     FEELING_ONLY_STATE_INSTRUCTION,
