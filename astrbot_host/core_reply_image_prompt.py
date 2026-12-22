@@ -1150,6 +1150,56 @@ def prefetch_core_image_reference_material(session, offered, values):
         return None
 
 
+def _preferred_route_system_guidance(actions, values) -> str:
+    """Return one static config-only guidance line when multiple image routes are enabled.
+
+    When image tools are deferred behind ``companion_tool_search`` / ``astrbot_invoke_tool``,
+    the model does not see parameter schemas upfront; surfacing this single static line
+    inside ``image_output`` keeps ``preferred_route`` discoverable while preserving
+    byte-identical ``system_hash`` across turns.
+    """
+    if not isinstance(values, Mapping):
+        return ""
+    route_map = values.get("tool_prompt_routes")
+    per_action: list[tuple[str, list[str]]] = []
+    for action in ("image.generate", "image.edit"):
+        if action not in actions:
+            continue
+        entry = route_map.get(action) if isinstance(route_map, Mapping) else None
+        raw = entry.get("available_routes") if isinstance(entry, Mapping) else None
+        if raw is None and action == "image.generate":
+            raw = values.get("available_routes")
+        if not isinstance(raw, (list, tuple)):
+            continue
+        cleaned = [item for item in raw if isinstance(item, str) and item.strip()]
+        if cleaned:
+            per_action.append((action, cleaned))
+    if not any(len(routes) > 1 for _, routes in per_action):
+        return ""
+
+    def _fmt(routes: list[str]) -> str:
+        return "、".join(f"{item}（默认）" if idx == 0 else item for idx, item in enumerate(routes))
+
+    unique_lists: list[list[str]] = []
+    for _, routes in per_action:
+        if routes not in unique_lists:
+            unique_lists.append(routes)
+    if len(unique_lists) == 1:
+        route_summary = f"当前已启用路线：{_fmt(unique_lists[0])}"
+    else:
+        labels = {"image.generate": "文生图", "image.edit": "改图"}
+        route_summary = "当前已启用路线：" + "；".join(
+            f"{labels[action]}={_fmt(routes)}" for action, routes in per_action
+        )
+    has_nai = any("nai" in routes for _, routes in per_action)
+    nai_tip = '选择 "nai" 时 prompt 直接写英文 Danbooru 标签或简洁英文描述。' if has_nai else ""
+    return (
+        '当用户明确点名指定特定画风或生图后端（如 NAI/NovelAI、ComfyUI、SD WebUI 或某在线端点）时，'
+        '在 image.generate / image.edit 参数中传 preferred_route="<路线名>"'
+        f"（{route_summary}）；日常未点名时留空走默认路线。{nai_tip}"
+    )
+
+
 def inject_core_image_prompt(session, request, offered, values, *,
                              precomputed_reference_material=_IMAGE_REFERENCE_UNSET):
     """Keep configuration in system and per-turn hints in the turn suffix."""
@@ -1226,6 +1276,9 @@ def inject_core_image_prompt(session, request, offered, values, *,
             "填入 companion_v2_qzone_post_publish 的 image_ids 一并上传发布，不必先用 send_message_to_user 发送；"
             "只有发布回执 verified=true 且 images_verified=true 才能说图文已发到空间。"
         )
+    route_guidance = _preferred_route_system_guidance(actions, values)
+    if route_guidance:
+        instruction += "\n" + route_guidance
     if reference_limit is not None:
         instruction += f"\n当前生图改图路线最多接收 {reference_limit} 张参考图。"
         if reference_limit == 1:

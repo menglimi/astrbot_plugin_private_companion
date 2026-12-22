@@ -14,12 +14,14 @@ import unittest
 from unittest.mock import AsyncMock, patch
 
 from tests import astrbot_data_root  # noqa: F401
+from astrbot.core.provider.entities import ProviderRequest
 from astrbot_host.core_reply_image_prompt import (
     core_image_tool_contract,
     core_image_tools,
+    inject_core_image_prompt,
     resolve_identity_reference_call,
 )
-from astrbot_host.core_reply_tools import CoreReplyFunctionTool
+from astrbot_host.core_reply_tools import CoreReplyFunctionTool, apply_kv_safe_tool_discovery
 from astrbot_host.kv_prefix_drift_guard import fingerprint_tools
 from astrbot_host.native_extensions import NativeExtensionRegistry
 from astrbot_host.native_extensions.builtins import BundledNativeLease
@@ -784,7 +786,7 @@ class PreferredRouteRoutingAndPromptIsolationTests(unittest.IsolatedAsyncioTestC
         self.assertEqual(payload["native"]["result"]["model"], self.nai_model)
 
 
-class PreferredRouteToolsHashStabilityTests(unittest.TestCase):
+class PreferredRouteToolsHashStabilityTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.temporary = TemporaryDirectory(prefix="pref-route-hash-")
         self.addCleanup(self.temporary.cleanup)
@@ -879,6 +881,142 @@ class PreferredRouteToolsHashStabilityTests(unittest.TestCase):
         self.assertIn("nai", gen_schema["description"])
         self.assertIn("Danbooru", gen_schema["description"])
         self.assertIn("留空", gen_schema["description"])
+
+    async def test_system_prompt_surfaces_preferred_route_for_deferred_tools_and_keeps_hashes_invariant(self):
+        from astrbot_host.core_reply_perception import inject_core_reply_perception_context
+
+        manifest = self.api.companion_v2_native().manifest()
+        offered = tuple(
+            NS(
+                owner="external",
+                spec=NS(
+                    action=tool["action"],
+                    description=tool["description"],
+                    parameters_json=encode(tool["parameters"]),
+                ),
+            )
+            for tool in manifest["tools"]
+            if tool["action"] in ("image.generate", "image.edit")
+        )
+        native_port = NS(image_extension_api=lambda: self.api)
+        base_values = {**DEFAULTS, "prompt_format": "natural", "trigger_mode": "rules"}
+
+        system_hashes = []
+        tool_hashes = []
+        turns = (
+            {"text": "晚上好呀", "speaker": "member-a", "images": ()},
+            {"text": "画一张窗边咖啡", "speaker": "member-a", "images": ()},
+            {"text": "用 NAI 画风给我画一张雪夜街头的白衣少女吧", "speaker": "member-b", "images": ()},
+            {"text": "把这张图改一下光线", "speaker": "member-c", "images": (object(),)},
+        )
+        with patch("astrbot_host.core_reply_image_prompt.effective_settings", return_value=base_values):
+            for turn in turns:
+                req = ProviderRequest(prompt=turn["text"], system_prompt="角色基础人格。", extra_user_content_parts=[])
+                prepared = {
+                    "channel": "group",
+                    "context": NS(
+                        scope=NS(kind=ScopeKind.GROUP, platform="qq"),
+                        actor=NS(subject=NS(kind=SubjectKind.HUMAN, subject_id=turn["speaker"])),
+                    ),
+                    "native_input": NS(text=turn["text"], images=turn["images"], at=datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)),
+                    "perception_context": json.dumps({
+                        "current_local_time": {"period": "夜间", "local_datetime": "2026-12-01T21:00:00", "timezone": "Asia/Shanghai"},
+                        "companion_background": {
+                            "sections": [{
+                                "title": "角色当前状态",
+                                "materials": [{"content": {"embodied_prose": "窗外飘着细雪，屋里很暖和。"}}],
+                            }],
+                        },
+                    }, ensure_ascii=False),
+                    "zone_c_format": "scene",
+                    "static_contract_features": {"state_projection_embodied_prose": True},
+                }
+                state = {"prepared": prepared}
+                session = NS(
+                    application=NS(
+                        runtime=object(),
+                        native_tool_port=native_port,
+                        tasks=NS(now=lambda: datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)),
+                        messages=NS(reference_materials=None, timezone_name="Asia/Shanghai"),
+                    ),
+                    context=prepared["context"],
+                    prepared=prepared,
+                    state=state,
+                    _image_tool_values=None,
+                )
+                kept, values = core_image_tools(session, offered)
+                session._image_tool_values = values
+                tools = [CoreReplyFunctionTool.bind_cached(session, item, image_values=values) for item in kept]
+                # Simulate deferred tool mode (image tools folded off wire behind companion_tool_search).
+                wire_toolset, deferred_registry = apply_kv_safe_tool_discovery(tools, event=None, enabled=True)
+                wire_names = {t.name for t in wire_toolset.tools}
+                self.assertIn("companion_tool_search", wire_names)
+                self.assertNotIn("companion_v2_image_generate", wire_names)
+                self.assertNotIn("companion_v2_image_edit", wire_names)
+                self.assertIsNotNone(deferred_registry)
+
+                inject_core_image_prompt(session, req, kept, values, precomputed_reference_material=None)
+                # Ensure <companion_scene> / embodied_prose perception injection never strips or truncates it.
+                await inject_core_reply_perception_context(
+                    NS(get_extra=lambda _k, _d=None: state),
+                    req,
+                    prefetched={},
+                )
+                self.assertTrue(
+                    any(getattr(part, "text", "").startswith("<companion_scene>") for part in req.extra_user_content_parts),
+                    "expected <companion_scene> wire block in extra_user_content_parts",
+                )
+                self.assertIn('preferred_route="<路线名>"', req.system_prompt)
+                self.assertIn("online:primary-flare（默认）、nai", req.system_prompt)
+                self.assertIn("Danbooru", req.system_prompt)
+                self.assertIn("日常未点名时留空走默认路线", req.system_prompt)
+
+                system_hashes.append(hashlib.sha256(req.system_prompt.encode("utf-8")).hexdigest())
+                th, _ = fingerprint_tools(wire_toolset)
+                tool_hashes.append(th)
+
+        self.assertEqual(len(set(system_hashes)), 1)
+        self.assertEqual(len(set(tool_hashes)), 1)
+
+    def test_single_route_config_adds_zero_preferred_route_text_to_system_prompt(self):
+        current = self.api.output_configuration()
+        self.api.save_output_configuration(current["revision"], {
+            "operation_routes": {
+                "generate": ["online:primary-flare"],
+                "edit": ["online:primary-flare"],
+            },
+        })
+        manifest = self.api.companion_v2_native().manifest()
+        offered = tuple(
+            NS(
+                owner="external",
+                spec=NS(
+                    action=tool["action"],
+                    description=tool["description"],
+                    parameters_json=encode(tool["parameters"]),
+                ),
+            )
+            for tool in manifest["tools"]
+            if tool["action"] in ("image.generate", "image.edit")
+        )
+        native_port = NS(image_extension_api=lambda: self.api)
+        base_values = {**DEFAULTS, "prompt_format": "natural", "trigger_mode": "rules"}
+        req = ProviderRequest(prompt="画一张画", system_prompt="角色基础人格。")
+        session = NS(
+            application=NS(
+                runtime=object(),
+                native_tool_port=native_port,
+                tasks=NS(now=lambda: datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)),
+                messages=NS(reference_materials=None, timezone_name="Asia/Shanghai"),
+            ),
+            context=NS(scope=NS(kind=ScopeKind.PRIVATE, platform="qq"), actor=NS(subject=NS(kind=SubjectKind.HUMAN, subject_id="u1"))),
+            prepared={"native_input": NS(text="画一张画", images=())},
+            state={},
+        )
+        with patch("astrbot_host.core_reply_image_prompt.effective_settings", return_value=base_values):
+            kept, values = core_image_tools(session, offered)
+        inject_core_image_prompt(session, req, kept, values, precomputed_reference_material=None)
+        self.assertNotIn("preferred_route", req.system_prompt)
 
 
 if __name__ == "__main__":
