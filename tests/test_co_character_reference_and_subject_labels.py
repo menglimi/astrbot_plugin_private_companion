@@ -789,5 +789,116 @@ class NativeImageSubjectLabelPipelineTests(unittest.IsolatedAsyncioTestCase):
         )
 
 
+class CompanionSceneImageReferenceTests(unittest.TestCase):
+    def test_render_companion_scene_preserves_base_identity_and_all_co_characters_outside_cue_limit(self):
+        from astrbot.core.provider.entities import ProviderRequest
+        from astrbot_host.core_reply_image_prompt import inject_core_image_prompt
+        from astrbot_host.core_reply_zone_c_delta import render_companion_scene
+        from companion_v2.conversation.media.output_settings import DEFAULTS
+
+        # Build a 19-reference gallery with R1 at position 0, C1 at position 10, C2 at position 18.
+        refs = [
+            {
+                "id": "ref_r1_base_identity",
+                "label": "核心底图·日常常服",
+                "roles": ("identity", "outfit", "style"),
+                "usage": {**default_usage(), "base_identity": True, "outfit_lock": "request"},
+            },
+        ]
+        for idx in range(1, 10):
+            refs.append({
+                "id": f"ref_extra_{idx:02d}",
+                "label": f"场景穿搭素材{idx}",
+                "roles": ("outfit",) if idx < 6 else ("scene",),
+                "usage": {**default_usage(), "scenes": [f"场景{idx}"]},
+            })
+        refs.append({
+            "id": "ref_c1_cochar_pos10",
+            "label": "陆沉舟·锁脸不锁衣（黑短发暗棕眸无眼镜，室内毛衣）<safe>",
+            "roles": ("co_character",),
+            "usage": {
+                **default_usage(),
+                "outfit_lock": "request",
+                "subject_name": "陆沉舟",
+                "subject_aliases": ["沉舟", "阿舟", "Chenzhou"],
+                "subject_relation": "伴侣",
+            },
+        })
+        for idx in range(11, 18):
+            refs.append({
+                "id": f"ref_extra_{idx:02d}",
+                "label": f"扩展素材{idx}",
+                "roles": ("outfit",),
+                "usage": {**default_usage(), "outfit_lock": "reference"},
+            })
+        refs.append({
+            "id": "ref_c2_cochar_pos18",
+            "label": "沈知行·校园制服",
+            "roles": ("co_character",),
+            "usage": {
+                **default_usage(),
+                "outfit_lock": "reference",
+                "subject_name": "沈知行",
+                "subject_aliases": ["老沈"],
+                "subject_relation": "学长",
+                "scenes": ["校园"],
+            },
+        })
+        self.assertEqual(len(refs), 19)
+
+        # Pack 5 other cue_bits so cue_bits[:4] would have evicted image_reference_material previously.
+        details = {
+            "original_current_message": {"text": "和阿舟在家穿毛衣拍张合照给我看看"},
+            "emoji_expression": True,
+            "expression_guidance": "保持克制自然语气",
+            "reply_format_guidance": "短句分段回复",
+            "image_reference_material": {
+                "references": tuple(refs),
+                "wardrobe": None,
+                "daily_outfit": {"name": "米白针织毛衣", "asset_id": "ref_extra_01"},
+            },
+        }
+        scene = render_companion_scene(
+            details,
+            turn_notes={"image": "本轮用户文本已命中图片请求规则。"},
+        )
+
+        # Dedicated [生图参考] block exists outside [表现提示] and is never dropped by cue_bits[:4].
+        self.assertIn("[生图参考]", scene)
+        self.assertIn("[表现提示]", scene)
+        ref_section = scene.split("[生图参考]\n", 1)[1]
+        self.assertIn("主身份(base_identity): ref_r1_base_identity", ref_section)
+        self.assertIn("roles=identity,outfit,style", ref_section)
+        self.assertIn("outfit_lock=request", ref_section)
+
+        # C1 (pos=10) and C2 (pos=18) are both preserved with full subject metadata & lock mode.
+        self.assertIn("关联人物(co_character): ref_c1_cochar_pos10", ref_section)
+        self.assertIn("subject=陆沉舟(伴侣, 别名:沉舟/阿舟/Chenzhou)", ref_section)
+        self.assertIn("关联人物(co_character): ref_c2_cochar_pos18", ref_section)
+        self.assertIn("subject=沈知行(学长, 别名:老沈)", ref_section)
+        self.assertIn("outfit_lock=reference", ref_section)
+        self.assertIn("scenes=校园", ref_section)
+        # Angle brackets inside labels are escaped so <companion_scene> cannot be spoofed.
+        self.assertNotIn("<safe>", ref_section)
+        self.assertIn(r"\u003csafe>", ref_section)
+        # Other outfit/scene references keep id|role|label metadata instead of bare ref_ids[:4].
+        self.assertIn("ref_extra_01|outfit|场景穿搭素材1", ref_section)
+        self.assertIn("今日穿搭: 米白针织毛衣", ref_section)
+
+        # Zone A/B system prompt prefix stays byte-identical across turns when image_reference_material changes.
+        offered = (NS(spec=NS(action="image.generate")), NS(spec=NS(action="image.edit")))
+        app = NS(runtime=object(), tasks=NS(now=lambda: datetime(2026, 10, 12, 8, 30, tzinfo=timezone.utc)),
+                 messages=NS(reference_materials=None, timezone_name="Asia/Shanghai"))
+        ctx = _make_context(ScopeKind.GROUP, scope_id="grp-kv-check")
+        hashes = []
+        for mat in (details["image_reference_material"], {"references": (), "wardrobe": None, "daily_outfit": None}):
+            sess = NS(application=app, context=ctx, prepared={"context": ctx, "native_input": NS(text="你好")}, state={})
+            req = ProviderRequest(prompt="你好", system_prompt="角色人格。")
+            inject_core_image_prompt(sess, req, offered, DEFAULTS, precomputed_reference_material=mat)
+            self.assertIn("[生图参考]", req.system_prompt)
+            hashes.append(hashlib.sha256(req.system_prompt.encode("utf-8")).hexdigest())
+        self.assertEqual(len(set(hashes)), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -978,7 +978,7 @@ def _identity_reference_guidance_static(reference_limit=None):
             "才用 reference_indices=[] 只选身份参考。"
         )
     return (
-        "当 companion_v2_context.image_reference_material 提供可用的 identity 身份参考时，"
+        "当 companion_v2_context.image_reference_material（或 [生图参考]）提供可用的 identity 身份参考时，"
         "其中标注 base_identity 的素材应作为主身份锚点。"
         "角色新图默认实际上传这张基础人设图；宿主会将遗漏身份图的 image.generate 转成已授权的 image.edit。"
         "若本次明确不应上传人设图（例如全新人物或用户要求不用人设图），设置 use_identity_reference=false，"
@@ -1204,7 +1204,7 @@ def inject_core_image_prompt(session, request, offered, values, *,
         # image.edit is mounted so sys_hash never flips when daily outfits or
         # reference rows appear, rotate, or fail to load on a single turn.
         instruction += (
-            "\n本轮参考素材位于 companion_v2_context.image_reference_material。"
+            "\n本轮参考素材位于 companion_v2_context.image_reference_material（或 <companion_scene> 中的 [生图参考]）。"
             "角色自拍有可用身份锚点时，可通过改图工具的 reference_ids 与 reference_roles 保持人物一致；"
             "用户指向本轮附图时，先用 reference_indices 选中附图、reference_roles 先写附图用途，"
             "额度允许时再按顺序追加 reference_ids 的 identity；"
