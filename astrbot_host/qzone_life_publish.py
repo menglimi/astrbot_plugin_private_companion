@@ -86,7 +86,7 @@ class QzoneLifePublisher:
         self.interval_seconds = max(60, int(interval_seconds))
         self.draw = draw
         self._injected_gate = gate
-        self._skipped_worthy_fingerprints: dict[str, tuple[str, str]] = {}
+        self._skipped_worthy_fingerprints: dict[str, tuple[str, str, str]] = {}
         self._task = None
         self._closed = False
 
@@ -96,7 +96,7 @@ class QzoneLifePublisher:
         if self._closed or (self._task is not None and not self._task.done()):
             return self
         self._task = asyncio.create_task(self._run(), name="companion:qzone-life-publish")
-        logger.info("[CompanionV2] 生活说说检查已启动 interval_seconds=%s", self.interval_seconds)
+        logger.info("[CompanionV2] 生活说说检查已启动 interval_seconds=%s，按角色配置检查好友动态", self.interval_seconds)
         return self
 
     async def close(self):
@@ -168,6 +168,24 @@ class QzoneLifePublisher:
             settings = await asyncio.to_thread(application.qzone_settings.read, context, at)
         except Exception:  # noqa: BLE001 - an unreadable Zone config is a no-op, not a crash
             return {"reason": "qzone_settings_unavailable"}
+        result = await self._publish_if_due(
+            session, application, service, context, settings, authorization_reason, at)
+        if (settings.get("enabled") and settings.get("auto_feed_enabled")
+                and not self._closed and getattr(application, "state", "") == "running"):
+            try:
+                checked_at = max(at, self.controller.now())
+                live = await asyncio.to_thread(self._target_contexts, session, checked_at)
+                count = await service.browse_friends_if_due(
+                    [item for item in live if owner_key(item) == owner], at=checked_at)
+                if count is not None:
+                    logger.info("[CompanionV2] QQ 空间定时浏览完成 count=%s", count)
+            except Exception as error:  # A failed read must not obscure the publish result.
+                logger.warning("[CompanionV2] QQ 空间定时浏览失败 code=%s",
+                               getattr(error, "code", type(error).__name__))
+        return result
+
+    async def _publish_if_due(self, session, application, service, context, settings, authorization_reason, at):
+        owner = owner_key(context)
         role_timezone = await asyncio.to_thread(self._role_timezone, session, application, service, context)
         state = await asyncio.to_thread(service.state, context)
         decision = life_publish.decide(settings, state, now=at, timezone_name=role_timezone)
@@ -194,27 +212,54 @@ class QzoneLifePublisher:
             return {"reason": "no_new_material"}
         gate = self._gate(session, application)
         gate_engine = normalize_gate_engine(settings)
-        if material_fp and self._skipped_worthy_fingerprints.get(owner) == (gate_engine, material_fp):
-            return {"reason": "not_post_worthy"}
-        # Tier-2 optional pre-draft post_worthy gate (auto_jev / llm / rules_only).
-        worthy = await gate.check_post_worthy(
-            context, settings,
-            diaries=diaries, activities=activities, schedules=schedules,
-            recent_publish_texts=state.recent_publish_texts, at=at,
+        cache_key = (context.key, gate_engine, material_fp)
+        cached = bool(material_fp) and self._skipped_worthy_fingerprints.get(owner) == cache_key
+        review_due = life_publish.review_due(
+            settings, state, context_key=context.key, at=at, timezone_name=role_timezone,
+            diaries=diaries, activities=activities,
         )
+        if cached and not review_due:
+            return {"reason": "not_post_worthy"}
+        facts = dict(diaries=diaries, activities=activities, schedules=schedules,
+                     recent_publish_texts=state.recent_publish_texts, at=at)
+        worthy = None if cached else await gate.check_post_worthy(context, settings, **facts)
+        if review_due and (cached or (worthy.tier == "jev" and worthy.choice == "skip")):
+            if reason := await self._review_pause(session, service, context, at):
+                return {"reason": reason}
+            if await asyncio.to_thread(service.store.claim_check, owner, "life_publish_review",
+                                       at=at, timezone_name=role_timezone):
+                worthy = await gate.check_post_worthy(context, settings, review=True, **facts)
+        if worthy is None:
+            return {"reason": "not_post_worthy"}
+        report = {"window": context.key, "at": stamp(at), "tier": worthy.tier,
+                  "choice": worthy.choice, "reason": worthy.reason}
         if worthy.choice == "skip":
+            report["skipped_since"] = stamp(at)
+            previous = state.life_gate
+            if (previous.get("window") == context.key and previous.get("choice") == "skip"
+                    and previous.get("tier") in ("jev", "review") and worthy.tier in ("jev", "review")):
+                report["skipped_since"] = previous.get("skipped_since") or stamp(at)
+            await asyncio.to_thread(service.store.update, owner, lambda current: replace(current, life_gate=report), at=at)
             if material_fp:
-                self._skipped_worthy_fingerprints[owner] = (gate_engine, material_fp)
+                self._skipped_worthy_fingerprints[owner] = cache_key
+            logger.info("[CompanionV2] 生活说说跳过 tier=%s reason=%s diaries=%d activities=%d schedules=%d",
+                        worthy.tier, worthy.reason, len(diaries), len(activities), len(schedules))
             return {"reason": "not_post_worthy", "gate_tier": worthy.tier}
+        self._skipped_worthy_fingerprints.pop(owner, None)
         if self._closed or getattr(application, "state", "") != "running":
             return {"reason": "host_not_running"}
+        if worthy.tier == "review":
+            if reason := await self._review_pause(session, service, context, at):
+                return {"reason": reason}
         # Record the attempt before the model call and clear any expired short
         # retry marker so a crash or deterministic block respects the normal
         # interval instead of looping on a stale retry timestamp.
-        attempt_actions = {**state.last_action_at, life_publish.ATTEMPT_KEY: stamp(at)}
-        attempt_actions.pop(life_publish.RETRY_KEY, None)
-        attempt = replace(state, last_action_at=attempt_actions)
-        await asyncio.to_thread(service.store.write, owner, attempt, at=at)
+        def record_attempt(current):
+            actions = {**current.last_action_at, life_publish.ATTEMPT_KEY: stamp(at)}
+            actions.pop(life_publish.RETRY_KEY, None)
+            return replace(current, last_action_at=actions, life_gate=report)
+
+        await asyncio.to_thread(service.store.update, owner, record_attempt, at=at)
         profile = await asyncio.to_thread(self._profile, session, context)
         spill_signal = await asyncio.to_thread(self._emotional_spill_signal, session, application, context, at)
         spill_hint = spill_signal.qzone_hint if spill_signal.active else ""
@@ -229,10 +274,17 @@ class QzoneLifePublisher:
             )
         except Exception as error:  # noqa: BLE001 - no draft means no public post
             logger.warning("[CompanionV2] 生活说说草稿生成失败 error_type=%s", type(error).__name__)
-            await asyncio.to_thread(self._schedule_retry, service, context, attempt, at, settings)
+            await asyncio.to_thread(self._schedule_retry, service, context, at, settings)
             return {"reason": "draft_failed"}
+        if getattr(plan, "skipped", False):
+            if material_fp:
+                self._skipped_worthy_fingerprints[owner] = cache_key
+            report = {**report, "tier": "draft", "choice": "skip", "reason": "no_public_detail"}
+            await asyncio.to_thread(self._schedule_retry, service, context, at, settings, gate_report=report)
+            logger.info("[CompanionV2] 生活说说跳过 tier=draft reason=no_public_detail")
+            return {"reason": "not_post_worthy", "gate_tier": "draft"}
         if not plan or (not plan.text and plan.image_source == "none"):
-            await asyncio.to_thread(self._schedule_retry, service, context, attempt, at, settings)
+            await asyncio.to_thread(self._schedule_retry, service, context, at, settings)
             return {"reason": "draft_unavailable"}
         # Re-verify the exact drafted context is still active and authorized
         # right before post-draft screening, image resolution, or publishing so
@@ -297,7 +349,7 @@ class QzoneLifePublisher:
         if not publish_text and not images:
             publish_text = plan.fallback_text
             if not publish_text:
-                await asyncio.to_thread(self._schedule_retry, service, context, attempt, at, settings)
+                await asyncio.to_thread(self._schedule_retry, service, context, at, settings)
                 return {"reason": "draft_unavailable"}
         if publish_text:
             from companion_v2.qzone.service import _private_nicknames_for_role
@@ -318,7 +370,7 @@ class QzoneLifePublisher:
                 else:
                     logger.warning("[CompanionV2] 生活说说草稿命中隐私防火墙，放弃本轮发布")
                     await asyncio.to_thread(
-                        self._schedule_retry, service, context, attempt, at, settings, defer_interval=True,
+                        self._schedule_retry, service, context, at, settings, defer_interval=True,
                     )
                     return {"reason": "qzone_privacy_leak_blocked"}
         if self._closed or getattr(application, "state", "") != "running":
@@ -347,7 +399,7 @@ class QzoneLifePublisher:
                                code, type(error).__name__)
             await asyncio.to_thread(
                 self._schedule_retry,
-                service, context, attempt, at, settings,
+                service, context, at, settings,
                 unknown=code in _UNKNOWN_DELIVERY_CODES,
                 defer_interval=code not in _SHORT_RETRY_PUBLISH_CODES,
             )
@@ -358,16 +410,10 @@ class QzoneLifePublisher:
             await asyncio.to_thread(self._mark_emotional_spill_emitted, session, application, context, at)
         if material_fp:
             try:
-                def _persist_material_fp():
-                    latest_state = service.state(context)
-                    service.store.write(
-                        owner, note_material_fingerprint(latest_state, material_fp), at=at,
-                    )
-
-                await asyncio.to_thread(_persist_material_fp)
+                await asyncio.to_thread(service.store.update, owner,
+                                        lambda current: note_material_fingerprint(current, material_fp), at=at)
             except Exception:  # noqa: BLE001 - post already succeeded; never fail delivery receipt
                 pass
-            self._skipped_worthy_fingerprints.pop(owner, None)
         logger.info("[CompanionV2] 生活说说已发布 status=%s image_count=%s", result.get("status"), len(images))
         if result.get("verified") is True:
             try:
@@ -501,24 +547,36 @@ class QzoneLifePublisher:
             return "qzone_unauthorized"
         return ""
 
-    @staticmethod
-    def _schedule_retry(service, context, state, at, settings, *, unknown=False, defer_interval=False):
-        current = service.state(context) if callable(getattr(service, "state", None)) else state
-        actions = {**current.last_action_at, life_publish.ATTEMPT_KEY: stamp(at)}
-        if unknown or defer_interval:
-            # Unknown deliveries and deterministic policy/auth blocks must not
-            # spin every 30 minutes; clearing RETRY_KEY defers to the normal
-            # life_publish_min_interval_hours window via ATTEMPT_KEY.
-            actions.pop(life_publish.RETRY_KEY, None)
-            service.store.write(owner_key(context), replace(current, last_action_at=actions), at=at)
-            return
+    async def _review_pause(self, session, service, context, at):
+        """Check the exact window and current settings on both sides of the model call."""
+        if self._closed or session.application.state != "running":
+            return "host_not_running"
+        now = max(at, self.controller.now())
+        live = await asyncio.to_thread(self._target_contexts, session, now)
+        if not self._is_context_active(context, live):
+            return "qzone_unavailable"
+        if reason := await asyncio.to_thread(self._publish_authorization_reason, service, context):
+            return reason
         try:
-            minutes = int(settings.get("life_publish_retry_minutes") or 30)
-        except (TypeError, ValueError):
-            minutes = 30
-        minutes = min(24 * 60, max(5, minutes))
-        actions[life_publish.RETRY_KEY] = stamp(at + timedelta(minutes=minutes))
-        service.store.write(owner_key(context), replace(current, last_action_at=actions), at=at)
+            settings = await asyncio.to_thread(session.application.qzone_settings.read, context, now)
+        except (TaskError, ValueError):
+            return "qzone_settings_unavailable"
+        if not settings.get("life_publish_review_enabled") or normalize_gate_engine(settings) != "auto_jev":
+            return "not_post_worthy"
+        return await asyncio.to_thread(service.automatic_life_pause_reason, context, settings, now)
+
+    @staticmethod
+    def _schedule_retry(service, context, at, settings, *, unknown=False, defer_interval=False, gate_report=None):
+        def record_retry(current):
+            actions = {**current.last_action_at, life_publish.ATTEMPT_KEY: stamp(at)}
+            if unknown or defer_interval:
+                # Unknown delivery or deterministic policy block: wait the normal interval.
+                actions.pop(life_publish.RETRY_KEY, None)
+            else:
+                actions[life_publish.RETRY_KEY] = stamp(at + life_publish.retry_interval(settings))
+            return replace(current, last_action_at=actions, life_gate=gate_report or current.life_gate)
+
+        service.store.update(owner_key(context), record_retry, at=at)
 
     @staticmethod
     def _role_timezone(session, application, service, context):
@@ -830,6 +888,7 @@ class QzoneLifePublisher:
                 from companion_v2.sources.privacy import redact_public_text
                 entry = {
                     "state": activity.state.value,
+                    "kind": activity.work.kind if activity.work else "",
                     "description": redact_public_text(activity.description),
                     "checkpoint": redact_public_text(activity.checkpoint),
                     "updated_at": observed.isoformat() if observed is not None else "",

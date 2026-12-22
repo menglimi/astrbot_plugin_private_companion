@@ -349,6 +349,11 @@ def voice_turn_note(prepared, *, event=None):
             notes.append("本轮已命中语音请求：请按系统语音规则输出语音标签。")
         else:
             notes.append("本轮语音可用：可按语境自主决定是否输出语音标签。")
+        if active_policy.language != "zh" and active_policy.foreign_text_mode == "translation":
+            notes.append(
+                "每段外语先写语音标签，紧接一份完整中文译文，这份译文就是给对方看的回复。"
+                "同一意思只答一次，标签前不写中文草稿，译文后不再换称呼、缩写或改口复述。"
+            )
     if len(active_mt_slots) >= 2:
         allowed_ids = [f"slot{s.get('slot')}" for s in active_mt_slots if s.get("voice_allowed")]
         blocked_ids = [f"slot{s.get('slot')}" for s in active_mt_slots if not s.get("voice_allowed")]

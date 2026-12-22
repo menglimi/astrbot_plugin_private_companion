@@ -23,8 +23,21 @@ test("QQ 空间动作开关在名称里写明作用域", () => {
 });
 
 test("全部功能把 QQ 空间动作归入独立分组", () => {
-  assert.match(app, /"title":"QQ 空间"/);
-  assert.match(app, /"keys":\[[^\]]*"comment_enabled"[^\]]*\]/);
+  const vm = require("node:vm");
+  const start = app.indexOf("const allFeatureDomainOrder=");
+  const end = app.indexOf("function allFeatureDirty(", start);
+  const fields = ["comment_enabled", "auto_feed_enabled", "life_publish_review_enabled"];
+  const qzone = {
+    fields: Object.fromEntries(fields.map(name => [name, {kind: "boolean"}])),
+    settings: Object.fromEntries(fields.map(name => [name, false])),
+  };
+  const groups = vm.runInNewContext(
+    app.slice(start, end) + "\nallFeaturesState.sections = {qzone}; allFeatureBoardGroups()",
+    {window: {}, qzone},
+  );
+  assert.equal(groups.length, 1);
+  assert.equal(groups[0].domain, "QQ 空间互动");
+  assert.deepEqual(Array.from(groups[0].rows, row => row.field).sort(), fields.sort());
 });
 
 test("长配置组必须启用分区侧栏，不能把主题铺成瀑布流", () => {

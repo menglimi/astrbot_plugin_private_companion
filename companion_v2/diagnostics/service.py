@@ -16,7 +16,8 @@ from typing import Callable
 from uuid import uuid4
 
 from companion_v2.capabilities.management import CapabilityManagementService
-from companion_v2.configuration.models import ConfigurationError, encode, fingerprint
+from companion_v2.configuration.models import ConfigLayer, ConfigurationError, EffectiveValue, encode, fingerprint
+from companion_v2.configuration.registry import FieldDefinition, ValueKind
 from companion_v2.configuration.service import ConfigurationService
 from companion_v2.foundation.outcome import Outcome
 from companion_v2.foundation.refs import ScopeKind, ScopeRef, normalize_utc
@@ -37,7 +38,7 @@ from .models import (
 
 
 CHECKS = (
-    DiagnosticCheck("configuration", "配置来源与采用", "1", "L1", "explicit_target_and_group", "configuration.read"),
+    DiagnosticCheck("configuration", "配置来源与采用", "2", "L1", "explicit_target_and_group", "configuration.read"),
     DiagnosticCheck("capability", "能力本地选择与本人同意", "1", "L0", "original_conversation_and_role", "capability.view"),
     DiagnosticCheck("storage", "本地数据库可读性", "1", "L1", "installation", "diagnostics.storage.read"),
     DiagnosticCheck("operation", "原操作与本地投递记录", "1", "L2", "exact_operation_and_time_window", "diagnostics.operation.read"),
@@ -59,6 +60,26 @@ def report_document(report: DiagnosticReport) -> dict:
             return value.isoformat()
         raise TypeError("unsupported diagnostic report value")
     return json.loads(json.dumps(asdict(report), ensure_ascii=False, default=convert))
+
+
+def _configuration_field(definition: FieldDefinition, current: EffectiveValue) -> dict:
+    field = {"source": current.source.layer.value if current.source else "default",
+             "explicit": current.explicit, "source_revision": current.source_revision,
+             "kind": definition.kind.value}
+    # Text includes prompts, credentials and serialized member lists. Never
+    # re-interpret it as a number even when the stored string looks numeric.
+    if definition.kind is ValueKind.TEXT or type(current.value) not in (bool, int, float):
+        field["value_redacted"] = True
+        return field
+    field["value"] = current.value
+    if definition.minimum is not None:
+        field["minimum"] = definition.minimum
+    if definition.maximum is not None:
+        field["maximum"] = definition.maximum
+    if definition.kind is ValueKind.PROBABILITY:
+        field.setdefault("minimum", 0)
+        field.setdefault("maximum", 1)
+    return field
 
 
 class DiagnosticService:
@@ -85,6 +106,7 @@ class DiagnosticService:
         # Optional read-only local capability probes injected by the host adapter
         # or domain assembly (e.g. native image readiness) without coupling core to host I/O.
         self._capability_probes: dict[str, Callable[[DiagnosticContext, DiagnosticQuery], dict | None]] = {}
+        self.role_fallbacks: dict[str, Callable[[], float]] = {}
         # Short-lived original reports, capped in memory; never a background cache.
         self._reports: OrderedDict[str, DiagnosticReport] = OrderedDict()
 
@@ -123,15 +145,26 @@ class DiagnosticService:
         adopted = require(self.configuration.application_status(context.actor, target=query.target, group_id=query.group_id, observed_at=now))
         status = {"applied": CheckStatus.PASS, "failed": CheckStatus.FAIL,
                   "consumer_not_started": CheckStatus.UNKNOWN}.get(adopted.state, CheckStatus.WARN)
+        if not set(query.field_ids).issubset(snapshot.fields):
+            raise DiagnosticError("unknown_configuration_field", "field is not in this configuration group")
+        fields = {key: _configuration_field(self.configuration.registry.fields[key], snapshot.fields[key])
+                  for key in query.field_ids or snapshot.fields}
+        # Some role defaults defer to a host setting. Keep the stored value
+        # separate so a change to the fallback also invalidates the review.
+        if query.target.layer is ConfigLayer.ROLE:
+            for key, read_fallback in self.role_fallbacks.items():
+                field = fields.get(key)
+                if field and field["source"] == "default" and "value" in field:
+                    fallback = self.configuration.registry.fields[key].validate(read_fallback())
+                    if fallback != field["value"]:
+                        field["host_fallback"] = fallback
         details = {
             "schema_version": snapshot.schema_version, "configuration_revision": snapshot.revision,
             "change_sequence": snapshot.change_sequence, "consumer_id": snapshot.consumer_id,
             "apply_mode": snapshot.apply_mode.value, "application_state": adopted.state,
             "consumer_generation": adopted.generation,
-            "fields": {key: {"source": value.source.layer.value if value.source else "default",
-                             "explicit": value.explicit, "source_revision": value.source_revision}
-                       for key, value in snapshot.fields.items()},
-            "values_redacted": True,
+            "fields": fields,
+            "values_redacted": all("value" not in field for field in fields.values()),
         }
         token = fingerprint([snapshot.edit_token, adopted.state, adopted.generation, dict(adopted.adopted_values)])
         return status, adopted.state, details, query.target.authorization_scope, token

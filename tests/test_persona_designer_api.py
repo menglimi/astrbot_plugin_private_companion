@@ -201,6 +201,40 @@ class DesignerAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.call("/drafts", username="other"))["data"]["items"], [])
         self.assertEqual((await self.call("/draft", query={"id": "b" * 32}, username="other"))["message"], "persona_designer_draft_missing")
 
+    async def test_lookup_and_edit_recovers_with_original_material_and_no_tool_execution(self):
+        snapshot = state(
+            mode="optimize", source_text="她在海边长大。", stage="voice",
+            draft="已有正文", confirmed="喜欢看海", lorebook="海边小镇",
+            messages=[{"role": "user", "content": "能查一下她原作的资料吗？另外让她可爱一点。"}],
+        )
+        tool = NS(completion_text="", tools_call_name=["web_search"], tools_call_args=[{"q": "private-args"}])
+        self.provider.text_chat.side_effect = [
+            tool, NS(completion_text='{"reply":"可以贴一下原文吗？我先改口吻。","draft":"一起去捡贝壳呀。"}'),
+        ]
+        result = await self.call("/turn", method="POST", body=self.turn_body(action="chat", state=snapshot))
+        self.assertEqual(result["status"], "ok", result)
+        self.assertEqual(result["data"]["draft"], "一起去捡贝壳呀。")
+        for field in ("confirmed", "stage", "lorebook"):
+            self.assertEqual(result["data"][field], snapshot[field])
+        first, recovery = self.provider.text_chat.await_args_list
+        self.assertIn("联网", first.kwargs["system_prompt"])
+        self.assertIn("reply", recovery.kwargs["system_prompt"])
+        self.assertEqual(recovery.kwargs["prompt"], first.kwargs["prompt"])
+        self.assertEqual(recovery.kwargs["contexts"], [])
+        self.assertNotIn("private-args", str(recovery))
+
+    async def test_repeated_tool_request_stops_after_one_recovery_and_allows_next_input(self):
+        chat = state(messages=[{"role": "user", "content": "查一下原作"}])
+        tool = NS(completion_text="", tools_call_name=["lookup"])
+        self.provider.text_chat.side_effect = [tool, tool, NS(completion_text='{"reply":"先调整称呼。"}')]
+        result = await self.call("/turn", method="POST", body=self.turn_body(action="chat", state=chat))
+        self.assertEqual(result["message"], "persona_designer_tools_unavailable")
+        self.assertEqual(self.provider.text_chat.await_count, 2)
+        chat["messages"][-1]["content"] = "先调整称呼"
+        result = await self.call("/turn", method="POST", body=self.turn_body(
+            action="chat", state=chat, request_id="b" * 32))
+        self.assertEqual(result["data"]["reply"], "先调整称呼。")
+
     async def test_stop_and_timeout_return_promptly_even_if_provider_suppresses_cancel(self):
         release = asyncio.Event()
         async def stubborn(**_):
@@ -217,6 +251,14 @@ class DesignerAPITests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(self.api.jobs), 1, "uncancelled provider work keeps its concurrency slot")
             self.assertEqual((await self.call("/turn", method="POST", body=self.turn_body()))["message"], "persona_designer_busy")
             self.assertEqual((await self.call("/options"))["status"], "ok")
+            self.provider.text_chat.side_effect = None
+            self.provider.text_chat.return_value = NS(completion_text=response(reply="收到新输入"))
+            next_turn = self.turn_body(request_id="b" * 32, action="chat",
+                                      state=state(messages=[{"role": "user", "content": "先用原有资料"}]))
+            followup = await self.call("/turn", method="POST", body=next_turn)
+            self.assertEqual(followup["status"], "ok", followup)
+            self.assertEqual(followup["data"]["reply"], "收到新输入")
+            self.assertEqual(len(self.api.jobs), 1)
         finally:
             release.set()
             await asyncio.sleep(0)

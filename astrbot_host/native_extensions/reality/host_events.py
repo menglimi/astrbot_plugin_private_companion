@@ -12,7 +12,9 @@ from companion_v2.execution.models import TaskError
 from ...fast_toolset import build_fast_toolset, clone_json_value
 from ..reality_camera import ACTION, explicit_camera_request
 from ..request_context import set_turn_context
-from .host_tools import RealityAudioCommandTool, RealityPrivateManagerTool, private_command, private_management_requested
+from .host_tools import (
+    CONSENT_NOTICE, RealityAudioCommandTool, RealityPrivateManagerTool, private_command, private_management_requested,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -144,10 +146,12 @@ class RealityHostEvents:
         req.func_tool = build_fast_toolset(sorted(tools, key=lambda item: str(getattr(item, "name", "") or "")))
         if command is not None or private_management_requested(event):
             active_name = audio_tool.name if command is not None else manager_tool.name
-            set_turn_context(req, "reality_management", "本轮可使用 " + active_name + " 管理发言者本人的 V2 现实触及。"
-                "仅根据本轮明确请求操作；涉及设置或确认时先调用工具，依据实际结果用原人格自然回应。"
-                "本人音频授权须先阅读风险说明，再单独发送确认文字；不得替用户确认或虚构成功。"
-                "普通回复继续由当前 AstrBot 核心对话完成。")
+            set_turn_context(req, "reality_management", "本轮使用 " + active_name + " 管理发言者本人的现实触及。"
+                "仅根据本轮明确请求操作。涉及命令、设置或确认时先调用该工具，依据本轮实际结果回应。"
+                "“陪伴 现实触及 确认”只发起申请。若 confirmation_required 为 true，遵循 final_response_instruction，"
+                "在本条文字回复中完整展示风险说明、时限和单独一行的确认句，等本人另发一条消息。"
+                "只有工具明确返回授权生效才能说已授权。申请过期或缺失时告诉本人如何重新申请。"
+                "其他结果用原人格自然回应。")
         if not explicit_camera_request(getattr(event, "message_str", ""), turn_intent_bundle=event_bundle):
             return
         tools = getattr(getattr(req, "func_tool", None), "tools", ()) or ()
@@ -162,6 +166,15 @@ class RealityHostEvents:
 
     def response(self, event, response):
         if not self.runtime._official_reality_touch_metadata(event):
+            notice = event.get_extra(CONSENT_NOTICE)
+            if (notice and getattr(response, "role", None) == "assistant"
+                    and not getattr(response, "is_chunk", False) and not getattr(response, "tools_call_name", ())):
+                pending, prompt = notice
+                user = self.runtime._user(str(event.get_sender_id()), create=False)
+                # Repair an omitted notice on this turn only, while the same request is still pending.
+                if (user and user.get("reality_touch_pending_consent") is pending
+                        and prompt not in (response.completion_text or "")):
+                    response.completion_text = prompt
             return
         reminder = self.reminder(event)
         if getattr(response, "tools_call_name", ()):

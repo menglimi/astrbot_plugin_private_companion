@@ -42,6 +42,7 @@ from companion_v2.conversation.voice_markup import (
 )
 from companion_v2.conversation.voice_reply import (
     AuthoredSpeech,
+    TranslationEchoFilter,
     VoiceReplyPolicy,
     detected_speech_language,
     speech_delivery_cue,
@@ -1497,7 +1498,7 @@ class _StreamingCueStripper:
 
 
 class _StreamingVoiceProtocolFilter:
-    """Zero-leak streaming filter supporting translation and direction cues without buffering."""
+    """Stream visible prose while resolving voice tags, translations and direction cues."""
 
     def __init__(self, voice_policy: VoiceReplyPolicy, *, singsing: bool = False, on_block=None):
         self._policy = voice_policy
@@ -1525,6 +1526,8 @@ class _StreamingVoiceProtocolFilter:
         self._voice_spans: list[tuple[int, str, str, bool]] = []
         self._voice_singing = False
         self._pending_fallback: dict | None = None
+        self._translation_echo: TranslationEchoFilter | None = None
+        self._target_start = 0
         self._code_fence: tuple[str, int] | None = None
         self._at_line_start = True
         self._fence_line_buf = ""
@@ -1640,7 +1643,14 @@ class _StreamingVoiceProtocolFilter:
         if not eof:
             self._at_line_start = False
 
-    def _emit_body(self, out: list[str], text: str) -> None:
+    def _emit_body(self, out: list[str], text: str, *, end_translation: bool = False) -> None:
+        echo = self._translation_echo
+        if echo is not None:
+            text = echo.feed(text, final=end_translation)
+            if echo.rewind:
+                self._anchor_span(len(self._voice_spans) - 1, self._visible_len - echo.rewind)
+            if end_translation or echo.rewind:
+                self._translation_echo = None
         if not text:
             return
         for part in text.splitlines(keepends=True):
@@ -1686,6 +1696,7 @@ class _StreamingVoiceProtocolFilter:
                 self._emit_body_prose(out, candidate)
 
     def _flush_body(self, out: list[str], *, eof: bool = False) -> None:
+        self._emit_body(out, "", end_translation=True)
         self._flush_fence_buf(out, eof=True)
         self._flush_body_stripper(out, eof=eof)
 
@@ -1695,44 +1706,24 @@ class _StreamingVoiceProtocolFilter:
             return
         post = pending["post"]
         marker_pos = post.find(LLM_SEGMENT_MARKER)
-        if marker_pos >= 0:
-            prefix = post[:marker_pos]
-            has_trans = bool(_STREAM_HAN_RE.search(prefix) and not _STREAM_KANA_RE.search(prefix))
+        prefix = post[:marker_pos] if marker_pos >= 0 else post
+        has_kana = bool(_STREAM_KANA_RE.search(prefix))
+        if _STREAM_HAN_RE.search(prefix) and not has_kana:
             self._pending_fallback = None
-            if has_trans:
-                self._anchor_span(pending["span_index"], self._visible_len)
-                self._emit_body(out, post.lstrip(" \t"))
-            else:
-                self._flush_body(out)
-                fallback = visible_speech(pending["raw"]).strip()
-                if fallback:
-                    self._anchor_span(pending["span_index"], self._visible_len)
-                    self._emit_visible(out, fallback)
-                self._emit_body(out, post)
+            self._flush_body(out)
+            index = pending["span_index"]
+            self._anchor_span(index, self._visible_len)
+            # Never claim the previous tag's translation or a different reply target.
+            before = ""
+            if not index or self._voice_spans[index - 1][0] < self._target_start:
+                before = self.visible_text[self._target_start:]
+            if not self._voice_spans[index][3]:
+                self._translation_echo = TranslationEchoFilter(before)
+            self._emit_body(out, post.lstrip(" \t"))
             return
-        stripped = post.strip()
-        if stripped:
-            has_han = bool(_STREAM_HAN_RE.search(stripped))
-            has_kana = bool(_STREAM_KANA_RE.search(stripped))
-            if has_han and not has_kana:
-                self._pending_fallback = None
-                self._flush_body(out)
-                trimmed = post.lstrip(" \t")
-                self._anchor_span(pending["span_index"], self._visible_len)
-                self._emit_body(out, trimmed)
-                return
-            if has_kana or len(stripped) >= 16 or force:
-                self._pending_fallback = None
-                self._flush_body(out, eof=force)
-                fallback = visible_speech(pending["raw"]).strip()
-                if fallback:
-                    self._anchor_span(pending["span_index"], self._visible_len)
-                    self._emit_visible(out, fallback)
-                self._emit_body(out, post)
-                return
-        elif force:
+        if force or marker_pos >= 0 or has_kana or len(post.strip()) >= 16:
             self._pending_fallback = None
-            self._flush_body(out, eof=True)
+            self._flush_body(out, eof=force)
             fallback = visible_speech(pending["raw"]).strip()
             if fallback:
                 self._anchor_span(pending["span_index"], self._visible_len)
@@ -1804,6 +1795,7 @@ class _StreamingVoiceProtocolFilter:
                 self._close_active_voice(out)
                 self._resolve_pending_fallback(out, force=True)
                 self._flush_body(out)
+                self._target_start = self._visible_len
                 if is_close:
                     self._reply_target_open = None
                     if self._active_events is not None:
@@ -1892,8 +1884,10 @@ class _StreamingVoiceProtocolFilter:
                 if rem:
                     self._emit_visible(out, rem)
         self._resolve_pending_fallback(out, force=True)
+        self._emit_body(out, "", end_translation=True)
         self._flush_fence_buf(out, eof=False)
         self._flush_body_stripper(out)
+        self._target_start = self._visible_len
         return "".join(out)
 
     def flush_segment_routed(self) -> list[tuple[str, Any]]:

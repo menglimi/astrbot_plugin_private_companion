@@ -506,13 +506,12 @@ QZONE_GATE_QUESTIONS = {
     "post_worthy": {
         "type": "choice",
         "instructions": (
-            "判断角色最近的生活素材（日记、活动、日程）是否值得发一条新的 QQ 空间说说。"
-            "若素材里有具体且未发过的真实经历或新进展，选 post；"
-            "若素材空泛、全是未发生计划或与最近说说高度重复，选 skip。"
+            "角色想发条随手说说。只要能从最近经历中挑出一个真实、可公开、和上条不同的小细节就选 post，"
+            "平常事也可以。只有计划、私聊或重复时选 skip。"
         ),
         "criteria": {
-            "post": "有真实、具体且不重复的生活片段或新进展，值得发一条自然动态。",
-            "skip": "素材空泛、没有新变化或与最近发过的说说重复，本次不发。",
+            "post": "有一个具体的日常瞬间可以分享，如食物口感、路上见闻、今天有变化的新进度。",
+            "skip": "找不到可公开的新细节，只有日程、私密信息、例行作息记录或已发过的同一件事。",
         },
     },
     "draft_quality": {
@@ -558,7 +557,7 @@ def render_qzone_gate_state(kind: str, facts: dict):
     summary = str(payload.get("user_text") or payload.get("draft_text") or payload.get("comment_text") or "")[:2000]
     qzone_context = _clean({
         key: value for key, value in payload.items()
-        if key not in {"scope_kind", "message_kind"}
+        if key not in {"scope_kind", "message_kind"} and not (kind == "post_worthy" and key == "user_text")
     })
     model_facts = {
         "message_kind": "text",

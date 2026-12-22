@@ -325,6 +325,22 @@ test("每日次数关闭时概览显示无限，旧设置仍显示原上限", ()
   assert.match(page.run("qzoneLimitsMarkup({daily_limits_enabled:false})"), /每日说说次数 无限/);
 });
 
+test("显示复核结果与定时浏览，并在授权撤销后清空自动动态", async () => {
+  const page = loadPage();
+  page.status.invoke_granted = true;
+  page.status.consented = {"qzone.feed.read": true};
+  Object.assign(page.status.runtime.settings, {auto_feed_enabled: true, life_publish_enabled: true});
+  const at = "2026-12-16T03:00:00Z";
+  page.status.runtime.life_gate = {at, tier: "review", choice: "skip", reason: "duplicate"};
+  page.status.runtime.auto_feed = {at, count: 1, items: [{post_ref:"only",author:"朋友",excerpt:"刚逛完花市"}]};
+  await enterActionPage(page);
+  assert.match(page.run("qzoneBody()"), /轻量复核 · 跳过 · 和近期说说重复/);
+  assert.match(page.run("qzoneBody()"), /刚逛完花市/);
+  page.status.consented["qzone.feed.read"] = false;
+  await page.run("qzoneLoadStatus()");
+  assert.equal(page.run("qzoneFeed()"), null);
+});
+
 test("已安装但尚未授权时显示授权入口，并阻止读取和发布动作", async () => {
   const page = loadPage();
   await enterActionPage(page);

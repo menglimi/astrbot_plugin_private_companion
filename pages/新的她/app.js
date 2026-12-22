@@ -59,6 +59,7 @@
     {text: "从我熟悉的性格出发", hint: "先定反差感，再慢慢补全细节"},
   ];
   const STALE_STAGE_INPUT_RE = /^我们先聊“([^”]+)”这一部分。$/;
+  const TURN_TIMEOUT_MS = 135000;
   const errors = {
     dashboard_identity_required: "请从已登录的 AstrBot 管理界面打开此页。",
     core_access_required: "当前账号没有管理本安装的权限。",
@@ -69,6 +70,7 @@
     persona_designer_source_required: "先输入人设，或从“切换人设”载入一份。",
     persona_designer_draft_required: "先生成或填写一份人设稿，再进行情景试演。",
     persona_designer_response_invalid: "模型返回的设计结果不完整，请重试本轮或换一个文本模型。",
+    persona_designer_tools_unavailable: "共创页只能参考当前材料。请贴出要核对的原文，或直接说想修改的地方。",
     persona_designer_context_full: "这次设计的内容较长，请先保存草稿，再精简对话后继续。",
     persona_designer_busy: "还有一轮设计正在生成，请等待完成或先停止生成。",
     persona_designer_timeout: "本轮生成超时，输入与设计内容仍保留，可以重试。",
@@ -176,6 +178,10 @@
     return unwrap(await bridge[method === "GET" ? "apiGet" : "apiPost"](path, body, {timeoutMs}));
   }
   function notice(message = "", error = false) {
+    if (message) {
+      const anchor = error && message === session().error ? $("composer") : document.querySelector(".stages");
+      anchor?.before($("notice"));
+    }
     $("notice").textContent = message;
     $("notice").classList.toggle("error", error);
     $("notice").hidden = !message;
@@ -597,18 +603,59 @@
     const user = text || (action === "draft" ? "请根据已经确认的内容，整理一份可编辑的人设稿。"
       : action === "tryout" ? "请按当前人设稿进行日常聊天、工具结果转述、被指出疏漏三组情景试演。"
       : d.input.trim() ? d.input : d.mode === "optimize" ? "请先分析这份人设，给出具体的优化建议，和我逐步确认。" : "我还没有完整想法，请给几个具体方向，和我逐步设计。" );
-    const state = {...copy(d), messages: retry ? copy(retry.state.messages)
+    const useRetry = retry && (action !== "chat" || retry.state.input === d.input);
+    const state = {...copy(d), messages: useRetry ? copy(retry.state.messages)
       : [...copy(d.messages), {role: "user", content: user}], options: []};
     if (state.messages.length > 98) { notice("当前对话较长，请保存草稿后开始新的设计。", true); return; }
     const request = {request_id: uid(), action, state};
-    current.pending = {id: request.request_id, action, state,
+    const pending = {id: request.request_id, action, state, deadline: Date.now() + TURN_TIMEOUT_MS,
       input: action === "chat" && state.messages[state.messages.length - 1]?.content === d.input ? d.input : null};
+    current.pending = pending;
     delete current.retry; delete current.error;
     notice(); render();
     await persist();
-    if (disposed) return;
-    api("POST", "designer/turn", request, 135000).catch(() => {}).finally(() => { if (!disposed) poll(); });
-    schedulePoll();
+    if (disposed || current.pending !== pending) return;
+    let receipt;
+    try {
+      const data = await api("POST", "designer/turn", request, TURN_TIMEOUT_MS);
+      receipt = {status: "done", data};
+    } catch (error) {
+      receipt = {status: "failed", code: error.code || "bridge_timeout"};
+    }
+    await finishTurn(d.mode, pending, receipt);
+  }
+  // The mounted editor gets the reply directly. A remounted editor recovers
+  // the same turn from the parent page's receipt, even after a mode switch.
+  async function finishTurn(mode, pending, receipt) {
+    const current = root.sessions[mode];
+    if (disposed || current.pending !== pending) return;
+    const d = current.document;
+    let failure = "";
+    try {
+      if (receipt.status === "missing") throw new Error("persona_designer_stopped");
+      if (receipt.status === "failed") throw new Error(receipt.code);
+      const reply = unwrap(receipt.data);
+      if (!validReply(reply)) throw new Error("persona_designer_response_invalid");
+      Object.assign(d, {messages: [...pending.state.messages, {role: "assistant", content: reply.reply}],
+        options: reply.options, confirmed: reply.confirmed, stage: reply.stage, draft: reply.draft, lorebook: reply.lorebook});
+      if (pending.input !== null && d.input === pending.input) d.input = "";
+    } catch (error) {
+      if (error.message === "bridge_timeout") {
+        api("POST", "designer/cancel", {request_id: pending.id}).catch(() => {});
+        failure = errors.persona_designer_timeout;
+      } else {
+        failure = errorText(error);
+      }
+      if (pending.action !== "chat" || pending.state.input === d.input) {
+        current.retry = {action: pending.action, state: pending.state};
+      }
+      current.error = failure;
+    }
+    delete current.pending;
+    if (mode === root.activeMode) { notice(failure, !!failure); render(); }
+    else { notice(LABELS[mode] + (failure ? "本轮未完成，可切回查看。" : "本轮已完成，可以切回查看。"), !!failure); controls(); }
+    await persist(mode);
+    if (!disposed) await api("POST", "designer/client-ack", {id: "turn:" + pending.id}).catch(() => {});
   }
   function schedulePoll() {
     clearTimeout(pollTimer);
@@ -622,23 +669,18 @@
       for (const [mode, current] of Object.entries(root.sessions)) {
         const pending = current.pending;
         if (!pending) continue;
-        const receipt = await api("GET", "designer/client-result", {id: "turn:" + pending.id});
-        if (disposed || current.pending !== pending || receipt.status === "pending") continue;
-        let failure;
+        pending.deadline ??= Date.now() + TURN_TIMEOUT_MS;
+        let receipt;
         try {
-          if (receipt.status === "missing") throw new Error("persona_designer_stopped");
-          if (receipt.status === "failed") throw Object.assign(new Error(receipt.code), {code: receipt.code});
-          const reply = unwrap(receipt.data);
-          if (!validReply(reply)) throw new Error("persona_designer_response_invalid");
-          Object.assign(current.document, {messages: [...pending.state.messages, {role: "assistant", content: reply.reply}],
-            options: reply.options, confirmed: reply.confirmed, stage: reply.stage, draft: reply.draft, lorebook: reply.lorebook});
-          if (pending.input !== null && current.document.input === pending.input) current.document.input = "";
-        } catch (error) { failure = errorText(error); current.retry = {action: pending.action, state: pending.state}; current.error = failure; }
-        delete current.pending;
-        await persist(mode);
-        await api("POST", "designer/client-ack", {id: "turn:" + pending.id});
-        if (mode === root.activeMode) { notice(failure || "", !!failure); render(); }
-        else { notice(LABELS[mode] + (failure ? "本轮未完成，可切回重试。" : "本轮已完成，可以切回查看。"), !!failure); controls(); }
+          receipt = await api("GET", "designer/client-result", {id: "turn:" + pending.id});
+        } catch (error) {
+          if (Date.now() < pending.deadline) throw error;
+        }
+        if (!receipt || receipt.status === "pending") {
+          if (Date.now() < pending.deadline) continue;
+          receipt = {status: "failed", code: "bridge_timeout"};
+        }
+        await finishTurn(mode, pending, receipt);
       }
       const save = root.pendingSave;
       if (save) {
@@ -657,10 +699,16 @@
     polling = false; schedulePoll();
   }
   async function stopTurn() {
-    const pending = session().pending;
+    const mode = root.activeMode, pending = session().pending;
     if (!pending) return;
-    try { await api("POST", "designer/cancel", {request_id: pending.id}); notice("已请求停止，正在确认本轮状态。"); }
-    catch (error) { notice(errorText(error), true); }
+    try {
+      const result = await api("POST", "designer/cancel", {request_id: pending.id});
+      if (typeof result.cancelled === "boolean") {
+        await finishTurn(mode, pending, {status: "failed", code: "persona_designer_cancelled"});
+      }
+    } catch (error) {
+      if (session().pending === pending) notice(errorText(error), true);
+    }
   }
   function openSave() {
     const limitIssue = overLimitField(doc());
@@ -962,6 +1010,11 @@
   for (const [id, key] of [["source-text", "source_text"], ["chat-input", "input"], ["confirmed", "confirmed"], ["draft-text", "draft"], ["lorebook", "lorebook"]]) {
     $(id).addEventListener("input", () => {
       doc()[key] = $(id).value;
+      if (key === "input" && session().retry?.action === "chat") {
+        delete session().retry;
+        delete session().error;
+        notice();
+      }
       if (key === "source_text") {
         sourceExpandedOverride = true;
         paintSourcePanel(doc());

@@ -100,6 +100,31 @@ def _bundle(**kwargs) -> TurnIntentBundle:
 
 
 class BundleCompositionAndPurityTests(unittest.TestCase):
+    def test_media_opt_out_is_distinct_from_an_ordinary_text_turn(self):
+        questions = compose_turn_intent_questions(active_capabilities=("voice", "reactions"))
+        options = questions["media_request"]["criteria"]
+        self.assertIn("opt_out", options)
+        self.assertNotIn("text_only", options)
+        policy = VoiceReplyPolicy(trigger_mode="always", generation_mode="model_tag")
+        for choice, text, expected in (
+            ("none", "怎么都不发语音", "none"),
+            ("opt_out", "现在不方便听，只发文字", "text_only"),
+            ("voice", "用语音说给我听", "voice"),
+        ):
+            with self.subTest(choice=choice):
+                bundle = parse_turn_intent_bundle(
+                    _choice_answers({"media_request": choice, "sticker_pref_signal": "opt_out"}),
+                    asked_questions=questions,
+                )
+                self.assertTrue(bundle.has_head("media_request"))
+                self.assertEqual(bundle.media_request, expected)
+                self.assertEqual(bundle.sticker_pref_signal, "opt_out")
+                self.assertEqual(coerce_turn_intent_bundle(bundle.to_dict()), bundle)
+                self.assertEqual(
+                    voice_eligible(policy, input_text=text, kind="group", batch_id="v1", turn_intent_bundle=bundle),
+                    expected != "text_only",
+                )
+
     def test_recent_image_reference_is_conditional_and_round_trips(self):
         self.assertNotIn("group_image_reference", compose_turn_intent_questions(scope_kind="group"))
         self.assertNotIn("group_image_reference", compose_turn_intent_questions(has_recent_group_image=True))
@@ -387,10 +412,14 @@ class AntiFalsePositiveConsumerTests(unittest.IsolatedAsyncioTestCase):
             )
         )
 
-        # Offline fallback (bundle=None) keeps deterministic regex intact
+        # With no Laya result, only explicit model feedback can change the preference.
         prefs.prepare_native(ctx, "turn-offline-out", event_id="ev-off-out", text="别发表情包", at=NOW)
-        disabled, _ = prefs.state(ctx, "turn-offline-out")
-        self.assertTrue(disabled)
+        self.assertEqual(prefs.state(ctx, "turn-offline-out"), (False, False))
+        prefs.apply_authoritative_feedback(
+            ctx, event_key="ev-off-out", at=NOW,
+            user_feedback={"target": "sticker", "preference": "opt_out"},
+        )
+        self.assertEqual(prefs.state(ctx), (True, False))
         store.conn.close()
 
     def test_image_rule_prefilter_suppresses_bare_confirmations_when_bundle_says_none(self):

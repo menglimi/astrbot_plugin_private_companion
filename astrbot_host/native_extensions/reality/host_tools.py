@@ -18,6 +18,7 @@ from ...fast_toolset import clone_json_value
 
 _REALITY_TOOL_PROTOTYPE_LOCK = threading.Lock()
 _REALITY_TOOL_PROTOTYPES: dict[type, FunctionTool] = {}
+CONSENT_NOTICE = "companion_v2_reality_consent_notice"
 
 
 def clear_reality_tool_caches() -> None:
@@ -37,7 +38,23 @@ def private_command(event):
 
 def private_management_requested(event):
     text = str(getattr(event, "message_str", "") or "")
-    return bool(re.search(r"(?:起床|叫醒|现实触及|本机语音|音箱|音响|蓝牙)", text))
+    return bool(re.search(r"(?:起床|叫醒|现实触及|本机语音|音频授权|音箱|音响|蓝牙)", text))
+
+
+def _command_result(event, user, previous_request, **result):
+    # Each new request creates a distinct record, even if two arrive in the same second.
+    pending = user.get("reality_touch_pending_consent")
+    if isinstance(pending, dict) and pending is not previous_request:
+        field = "text" if "text" in result else "prompt"
+        event.set_extra(CONSENT_NOTICE, (pending, result[field]))
+        result.update(
+            confirmation_required=True,
+            final_response_instruction=(
+                f"本次仅发起申请，仍在等待本人确认。请在最终文字回复中逐字展示 {field} 的全部内容，"
+                "保留风险说明、有效期和独占一行的确认句。不要用“已贴出”代替说明，也不要说授权或设置已完成。"
+            ),
+        )
+    return encode(result)
 
 
 async def bound(owner, event, wrapper):
@@ -53,7 +70,7 @@ async def bound(owner, event, wrapper):
 class RealityAudioCommandTool(FunctionTool):
     def __init__(self, owner, event, command=None):
         super().__init__(name="pc_reality_audio_command",
-            description="执行本轮本人发来的现实触及命令或授权确认，内容以收到的原消息为准；返回实际结果。",
+            description="执行本轮本人发来的现实触及命令或授权确认。以收到的原消息为准，待确认时向本人完整展示风险说明和确认句。",
             parameters={"type": "object", "properties": {}, "additionalProperties": False})
         self.owner, self.event, self.command = owner, event, command
 
@@ -88,6 +105,7 @@ class RealityAudioCommandTool(FunctionTool):
         async with runtime._data_lock:
             user = runtime._user(user_id)
             user["umo"] = str(self.event.unified_msg_origin)
+            previous_request = user.get("reality_touch_pending_consent")
             if command == "__confirm__":
                 reply = runtime.extension_api.apply_pending_confirmation(user_id, str(self.event.message_str))
                 reply = reply or "请先发送“陪伴 现实触及 授权”阅读本次设备能力的风险说明，再确认。"
@@ -95,7 +113,7 @@ class RealityAudioCommandTool(FunctionTool):
             else:
                 reply, play = runtime.extension_api.audio_command(user_id, command,
                     umo=str(self.event.unified_msg_origin))
-            result = encode({"text": reply, "test_scheduled": bool(play)})
+            result = _command_result(self.event, user, previous_request, text=reply, test_scheduled=bool(play))
             self.event.set_extra("companion_v2_reality_audio_command_result", result)
         if play:
             self.owner.schedule(runtime._test_wakeup_alarm, user)
@@ -143,12 +161,13 @@ class RealityPrivateManagerTool(FunctionTool):
         operation = kwargs.get("operation")
         user = runtime._user(user_id)
         user["umo"] = str(self.event.unified_msg_origin)
+        previous_request = user.get("reality_touch_pending_consent")
         if operation == "status":
             return encode(runtime._reality_touch_user_snapshot(user_id, user))
         if operation in {"request_audio_consent", "revoke_audio_consent"}:
             value = "授权" if operation == "request_audio_consent" else "撤销音频授权"
             reply, _ = runtime.extension_api.audio_command(user_id, value, umo=str(self.event.unified_msg_origin))
-            return encode({"text": reply, "confirmation_required": operation == "request_audio_consent"})
+            return _command_result(self.event, user, previous_request, text=reply, confirmation_required=False)
         if operation == "cancel_reminder":
             result = await runtime._cancel_reality_touch_official_reminder(user_id,
                 reminder_id=str(kwargs.get("reminder_id") or ""), topic=str(kwargs.get("topic") or ""))
@@ -158,7 +177,7 @@ class RealityPrivateManagerTool(FunctionTool):
             return encode({"saved": True, "text": reply})
         if not runtime._reality_touch_audio_consented(user):
             reply, _ = runtime.extension_api.audio_command(user_id, "授权", umo=str(self.event.unified_msg_origin))
-            return encode({"accepted": False, "confirmation_required": True, "prompt": reply})
+            return _command_result(self.event, user, previous_request, accepted=False, prompt=reply)
         if operation == "wakeup":
             alarm = dict(runtime._wakeup_alarm_for_user(user))
             alarm.update(enabled=True, time=str(kwargs.get("time") or alarm.get("time") or ""),

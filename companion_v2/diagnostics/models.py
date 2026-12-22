@@ -95,12 +95,15 @@ class DiagnosticQuery:
     storage: bool = False
     execution: bool = False
     execution_task_id: str | None = None
+    field_ids: tuple[str, ...] = ()
 
     def __post_init__(self):
         if not isinstance(self.mode, DiagnosticMode) or self.mode not in (DiagnosticMode.SELF_CHECK, DiagnosticMode.INCIDENT):
             raise ValueError("explanation and proposals use their separate service entry points")
         if (self.target is None) != (self.group_id is None):
             raise ValueError("configuration checks require one explicit target and group")
+        if self.field_ids and not self.target:
+            raise ValueError("field selection requires a configuration check")
         if self.target and self.target.scope and not self.target.scope.is_resolved:
             raise ValueError("diagnostic configuration scope must be resolved")
         if self.capability_id and not self.extension_id:
@@ -122,6 +125,7 @@ class DiagnosticQuery:
 
     def document(self) -> dict:
         return {"mode": self.mode.value, "target": self.target.document() if self.target else None,
+                **({"field_ids": list(self.field_ids)} if self.field_ids else {}),
                 "group_id": self.group_id, "extension_id": self.extension_id, "capability_id": self.capability_id,
                 "operation_id": self.operation_id,
                 "operation_scope": self.operation_scope.document() if self.operation_scope else None,
@@ -131,6 +135,7 @@ class DiagnosticQuery:
     @classmethod
     def restore(cls, value: dict) -> DiagnosticQuery:
         return cls(**{**value, "mode": DiagnosticMode(value["mode"]),
+                      "field_ids": tuple(value.get("field_ids", ())),
                       "target": restore_target(value["target"]) if value["target"] else None,
                       "operation_scope": ScopeRef.restore(value["operation_scope"]) if value["operation_scope"] else None,
                       "window": IncidentWindow(**{k: datetime.fromisoformat(v) for k, v in value["window"].items()})

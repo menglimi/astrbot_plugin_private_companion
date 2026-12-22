@@ -38,6 +38,7 @@ _FAILURE_TEXT = {
     "diagnostic_evidence_changed": "相关运行证据在生成建议后已变化，原建议已失效，请重新检查并生成新建议。",
     "core_access_required": "当前账号缺少核心管理员权限，无法应用该配置修复。",
     "authorization_denied": "当前账号缺少所需配置权限，无法执行该操作。",
+    "scope_not_granted": "当前账号缺少目标范围的配置权限，无法执行该操作。",
     "authorization_revoked": "当前账号的配置修改权限已被撤销，无法执行该操作。",
     "authorization_expired": "当前配置授权已过期，请重新授权后再试。",
     "authorization_not_active": "当前配置授权尚未生效，暂时无法执行该操作。",
@@ -97,7 +98,10 @@ def _summarize_delta(review: dict) -> str:
         return "配置调整"
     parts = []
     for key, change in list(delta.items())[:4]:
-        before = _format_value((change.get("before") or {}).get("value"))
+        original = change.get("before") or {}
+        before = _format_value(original.get("value"))
+        if "host_fallback" in original:
+            before = "继承宿主 " + _format_value(original["host_fallback"])
         after = _format_value((change.get("after") or {}).get("value"))
         short_key = key.rsplit(".", 1)[-1]
         parts.append(f"{short_key}: {before} → {after}")

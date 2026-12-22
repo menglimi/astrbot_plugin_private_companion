@@ -76,7 +76,9 @@ class DiagnosticTests(DiagnosticFixture):
 
     def test_report_redacts_values_records_sources_time_and_no_side_effects(self):
         self.registry = FieldRegistry(version="secret.v1", fields=(
-            FieldDefinition("prompt.text", "prompt", "prompt", ValueKind.TEXT, "private-prompt-body"),))
+            FieldDefinition("prompt.text", "prompt", "prompt", ValueKind.TEXT, "private-prompt-body"),
+            FieldDefinition("prompt.enabled", "prompt", "prompt", ValueKind.BOOLEAN, False),
+            FieldDefinition("prompt.chance", "prompt", "prompt", ValueKind.PROBABILITY, 0.0)))
         configuration = ConfigurationService(self.runtime, self.registry)
         diagnostics = DiagnosticService(configuration, now=self.clock.now)
         before = self.counts()
@@ -85,7 +87,13 @@ class DiagnosticTests(DiagnosticFixture):
         result = report.results[0]
         self.assertEqual((result.started_at, result.finished_at), (NOW, NOW))
         self.assertGreaterEqual(result.elapsed_ms, 0)
-        self.assertEqual(json.loads(result.details_json)["fields"]["prompt.text"]["source"], "default")
+        fields = json.loads(result.details_json)["fields"]
+        self.assertEqual(fields["prompt.text"]["source"], "default")
+        self.assertTrue(fields["prompt.text"]["value_redacted"])
+        self.assertNotIn("value", fields["prompt.text"])
+        self.assertIs(fields["prompt.enabled"]["value"], False)
+        self.assertEqual(fields["prompt.chance"]["value"], 0.0)
+        self.assertEqual((fields["prompt.chance"]["minimum"], fields["prompt.chance"]["maximum"]), (0, 1))
         self.assertEqual(result.check.side_effects, "none")
         self.assertTrue(result.evidence[0].revision_token)
         self.assertEqual(self.counts(), before)

@@ -1,13 +1,35 @@
 ---
 name: companion-deployment
-description: 部署、升级与配置 AstrBot「我会永远陪着你 / Companion V2」插件。适用于安装插件、排查存储目录或启动异常、绑定 Bot/账号/角色窗口、选择对话或语音 Provider、完成首次引导，以及诊断 role_bindings=0、provider unavailable、路由歧义、TTS/STT 与模型输出上限报错。
+description: 在 AstrBot 私聊中为「我会永远陪着你 / Companion V2」答疑、查询配置、调整群聊回复频率或其他设置，生成待确认的修改建议。也用于部署升级、绑定 Bot/账号/角色窗口、选择对话或语音 Provider、首次引导、排查存储与启动异常、role_bindings=0、provider unavailable、路由歧义、TTS/STT 与模型输出上限报错。
 ---
 
 # Companion V2 部署与配置指南
 
 当你需要作为 Agent 协助用户安装、升级、配置或排查 `astrbot_plugin_private_companion` 插件时，请遵循本技能流程。
 
-## 0. 修改任何内容前先向用户确认
+## 在私聊里答疑和调整现有配置
+
+用户直接说“群聊回复太多了，帮我调低一点”或输入 `/陪伴 答疑 <问题>` 时，按下面的流程处理。仅在安装和部署时使用后面的引导问卷。
+
+1. 用 `companion_v2_diagnostics_inspect` 查询配置。参数 `group_id` 是配置分组。默认目标 `role` 表示当前角色，`current_window` 在私聊中指这个私聊窗口。若用户只想改某个群，提醒单群覆盖的范围，别把单群请求扩大到整个角色。
+2. 读本次报告的 `report_id` 和 `results[].details_json`。其中 `fields` 给出完整字段名、来源、类型及可见的 `value`。文字、名单和提示词可能单独标记为 `value_redacted`。即使 `application_state` 暂无运行采用记录，也可依据读到的配置值提议。只查询时直接回答。
+3. 用户要求更改时，调用 `companion_v2_diagnostics_propose`。传入本次 `report_id`、仅含需要改动的完整字段和目标值的 `changes`、简短理由 `rationale`。只给了方向时，依据原值提议一小步。触发场景不明、数值已在边界或范围不符时，先问清相关的一点。
+4. 收到 `pending` 后，告诉用户范围、调整前后的值和理由，原样给出 `confirm_command` 与 `cancel_command`。用户可发 `/陪伴 答疑确认` 看待审列表，再发 `/陪伴 答疑确认 <短码>` 或 `/陪伴 答疑取消 <短码>`。只有原私聊中的明确指令才能应用或取消。以保存回执为准，另查运行采用情况。过期或配置变化后重新检查。
+
+### 示例：群聊少搭话
+
+检查参数可用
+
+```json
+{"check":"configuration","group_id":"conversation.presentation","configuration_target":"role","field_ids":["group_talk_value","group_wakeup_enabled","group_wakeup_interest_probability","group_wakeup_cooldown_seconds"]}
+```
+
+- 自然搭话看 `group_talk_value`，范围 0 到 1。报告给出 `host_fallback` 时，按这个继承的宿主值计算。基础观察概率为活跃度的平方，后续还有触发判断和冷却。如果查到 0.35，可提议将 `changes` 设为 `{"conversation.presentation.group_talk_value":0.3}`，说明基础观察概率约从 12.25% 降到 9%。示例值只供说明，实际以报告为准。单群设置可以覆盖角色默认值。
+- 命中兴趣词后的接话看 `group_wakeup_interest_probability`，例如 10% 传 0.1。未点名接话太密还可查看冷却秒数 `group_wakeup_cooldown_seconds`。保留点名回复与群唤醒，除非用户明确要求调整它们。
+
+工具按需加载时，可用 `companion_tool_search` 查找并调用诊断工具。若只提供 `companion_v2_capability_dispatch`，以 `diagnostics.inspect` 或 `diagnostics.propose` 作 `action`，参数放入 `arguments`。工具缺失时检查私聊工具组「自检与诊断」。读取或写入被拒时，说明该目标所需的配置权限，避免绕过授权去改文件或数据库。
+
+## 0. 部署前先向用户确认
 
 本技能是交互式部署助手，而非无人值守自动安装器。在用户明确确认方案之前，**禁止**创建运行库、写入配置、迁移数据、安装依赖包、重载插件或重启 AstrBot。
 

@@ -100,6 +100,18 @@ def failure_guidance(error_code, state, *, action, upstream_detail=""):
     """Only static messages and sanitized refusal reasons reach the model."""
     if state == "succeeded":
         return {}
+    if action.startswith("diagnostics.") and state == "failed":
+        if error_code in ("scope_not_granted", "authorization_denied", "core_access_required"):
+            return {
+                "reason": "当前账号缺少目标范围的操作权限。",
+                "next_step": "说明具体被拒的操作。查询配置需要该范围的读取权限，生成和确认建议还需写入权限。请有权限的账号在原角色私聊中操作。",
+            }
+        if error_code in ("diagnostic_report_expired", "diagnostic_evidence_changed",
+                          "diagnostic_report_unavailable", "repair_configuration_evidence_required"):
+            return {
+                "reason": "这次配置建议缺少有效的检查依据。",
+                "next_step": "重新检查要修改的配置字段，使用新报告的 report_id 和当前值生成建议。",
+            }
     disposition = retry_disposition_for(error_code, state)
     clean_detail = sanitize_upstream_detail(upstream_detail) if state == "failed" else ""
     if action == "phone.task.start" and state == "failed":

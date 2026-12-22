@@ -18,6 +18,7 @@ from tests.test_qzone_life_publish import _configure_qzone_role, _patch_role_con
 from astrbot_host.laya_client import LayaDecisionClient
 from astrbot_host.management_identity import dashboard_operator
 from astrbot_host.qzone_life_publish import QzoneLifePublisher
+from companion_v2.capabilities.qzone_access import QzoneAccess
 from companion_v2.configuration.models import ConfigLayer, ConfigTarget
 from companion_v2.configuration.registry import FieldRegistry
 from companion_v2.configuration.service import ConfigurationService
@@ -64,6 +65,7 @@ from companion_v2.qzone.hybrid_gate import (
 )
 from companion_v2.qzone.inbox import CommentInbox, LIKE_ONLY, READY, SKIP_LOW_INFO, triage_comment
 from companion_v2.qzone.policy import QzoneRuntimeState, note_material_fingerprint, note_publish
+from companion_v2.qzone.references import QzonePost
 from companion_v2.qzone.service import owner_key
 from companion_v2.role_work.models import RoleActivity, RoleActivityState
 from companion_v2.storage.runtime import StorageRuntime
@@ -644,6 +646,102 @@ class EndToEndLifePublisherHybridGateTests(MultiFixture, unittest.IsolatedAsynci
         self.assertEqual(chat2.await_count, 2)
         self.assertEqual(jev_trim.classify_qzone_gate.await_count, 2)
         self.assertEqual(app.qzone.state(context).recent_publish_texts[-1], concise_trimmed)
+
+    async def test_sustained_skip_gets_one_review_per_local_day_and_never_forces_a_draft(self):
+        transport = FakeTransport()
+        with patch("astrbot_host.multi_controller.build_qzone_transport", return_value=transport):
+            app = await self.start_host()
+        session = self.controller.session
+        context, _ = await session.synchronize(session.settings.target("first"))
+        at = self.clock.now()
+        _configure_qzone_role(self.controller, context, at, op_prefix="review")
+        _save_role_profile_and_diary(self.controller, context, at, name="小星", personality="爽朗",
+                                     diary_body="下楼买水时老板送了张猫猫贴纸。", op_prefix="review")
+        jev = NS(classify_qzone_gate=AsyncMock(side_effect=lambda kind, *_a, **_kw: {
+            "status": "ok", "choice": "skip" if kind == "post_worthy" else "natural_moment",
+        }))
+        app.attach_laya_decision(lambda _ctx: jev)
+        publisher = QzoneLifePublisher(self.controller, draw=lambda: 0.0)
+        replies = [NS(completion_text='{"decision":"duplicate"}'),
+                   NS(completion_text='{"decision":"post"}'),
+                   NS(completion_text="买水还附赠一张猫猫贴纸，贴杯子上刚好。")]
+        with patch.object(self.native.provider, "text_chat", AsyncMock(side_effect=replies)) as chat:
+            self.assertEqual((await publisher.tick())["gate_tier"], "jev")
+            self.clock.advance(timedelta(minutes=15))
+            self.assertEqual(await publisher.tick(), {"reason": "not_post_worthy"})
+            chat.assert_not_awaited()
+            self.clock.advance(timedelta(minutes=15))
+            self.assertEqual((await publisher.tick())["gate_tier"], "review")
+            gate = app.qzone.status(context, self.clock.now())["life_gate"]
+            self.assertEqual(gate["reason"], "duplicate")
+            self.assertNotIn("贴纸", json.dumps(gate, ensure_ascii=False))
+            self.assertNotIn(life_publish.ATTEMPT_KEY, app.qzone.state(context).last_action_at)
+            self.clock.advance(timedelta(hours=1))
+            publisher = QzoneLifePublisher(self.controller, draw=lambda: 0.0)
+            self.assertEqual((await publisher.tick())["reason"], "not_post_worthy")
+            self.assertEqual(chat.await_count, 1)
+            self.assertEqual(transport.sent, [])
+            self.clock.advance(timedelta(days=1))
+            self.assertEqual((await publisher.tick())["reason"], "published")
+            self.assertEqual(chat.await_count, 3)
+            self.assertEqual(app.qzone.state(context).life_gate["tier"], "review")
+
+    async def test_scheduled_friends_are_read_only_scoped_and_independent_of_publishing(self):
+        transport = FakeTransport()
+        with patch("astrbot_host.multi_controller.build_qzone_transport", return_value=transport):
+            app = await self.start_host()
+        session = self.controller.session
+        context, _ = await session.synchronize(session.settings.target("first"))
+        at = self.clock.now()
+        _configure_qzone_role(self.controller, context, at, publish_enabled=False, op_prefix="browse")
+        publisher = QzoneLifePublisher(self.controller)
+        operator = dashboard_operator(self.controller.runtime, "admin", at=at)
+        access = QzoneAccess(app, context, service=app.qzone)
+        post = QzonePost(post_id="one", author_uin="42", author_name="朋友", excerpt="散步遇到一只小猫")
+        with patch.object(app.qzone, "_friends", AsyncMock(return_value=(post,))) as friends:
+            await publisher.tick()
+            friends.assert_not_awaited()
+            _patch_role_config(app, operator, qzone_target_for(context), QZONE_GROUP, QZONE_OWNER,
+                               {"qzone.auto_feed_enabled": True}, at=at, key="auto-browse")
+            with patch.object(app.qzone, "_rest_pause_reason", return_value="role_sleeping"):
+                await publisher.tick()
+            friends.assert_not_awaited()
+            self.assertEqual((await publisher.tick())["reason"], "publish_disabled")
+            friends.assert_awaited_once()
+            batch = access.status(operator, at)["runtime"]["auto_feed"]
+            self.assertEqual(batch["items"][0]["excerpt"], post.excerpt)
+            self.assertNotIn(post.excerpt, json.dumps(app.qzone.state(context).document(), ensure_ascii=False))
+            self.clock.advance(timedelta(minutes=40))
+            await QzoneLifePublisher(self.controller).tick()
+            self.assertNotIn("items", access.status(operator, self.clock.now())["runtime"]["auto_feed"])
+            friends.assert_awaited_once()
+            self.clock.advance(timedelta(minutes=80))
+            await publisher.tick()
+            self.assertEqual(friends.await_count, 2)
+            _configure_qzone_role(self.controller, context, self.clock.now(), consent=False,
+                                  publish_enabled=False, op_prefix="revoke-browse")
+            self.clock.advance(timedelta(hours=2))
+            await publisher.tick()
+            self.assertEqual(friends.await_count, 2)
+            self.assertNotIn("auto_feed", access.status(operator, self.clock.now())["runtime"])
+            self.assertEqual(transport.sent, [])
+
+    async def test_draft_abstention_never_becomes_public_text_or_image(self):
+        transport = FakeTransport()
+        with patch("astrbot_host.multi_controller.build_qzone_transport", return_value=transport):
+            app = await self.start_host()
+        session = self.controller.session
+        context, _ = await session.synchronize(session.settings.target("first"))
+        _configure_qzone_role(self.controller, context, self.clock.now(), op_prefix="draft-skip")
+        publisher = QzoneLifePublisher(self.controller, draw=lambda: 0.0)
+        reply = NS(completion_text='{"skip":true,"text":"不能公开","image_source":"generate"}')
+        with patch.object(self.native.provider, "text_chat", AsyncMock(return_value=reply)), \
+                patch.object(publisher, "_prepare_images", AsyncMock()) as images:
+            result = await publisher.tick()
+        self.assertEqual(result, {"reason": "not_post_worthy", "gate_tier": "draft"})
+        self.assertEqual(transport.sent, [])
+        images.assert_not_awaited()
+        self.assertEqual(app.qzone.state(context).life_gate["reason"], "no_public_detail")
 
     async def test_llm_mode_reuses_task_model_router_and_rules_only_skips_tier2(self):
         transport = FakeTransport()

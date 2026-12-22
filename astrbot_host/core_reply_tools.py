@@ -573,6 +573,18 @@ _DEFERRED_TOOL_INVOKE_NAME = "astrbot_invoke_tool"
 
 def unwrap_deferred_tool_call(name, arguments):
     """Unwrap AstrBot or Companion deferred tool proxy calls into (target_name, target_args)."""
+    name, arguments = _unwrap_search_call(name, arguments)
+    # Folded diagnostics still need the original assistant call ID for replay.
+    # Dispatch authorization and target schema validation stay in session.call.
+    if name == native_tool_name(CAPABILITY_DISPATCH_ACTION) and isinstance(arguments, Mapping):
+        action = arguments.get("action")
+        inner = arguments.get("arguments", {})
+        if is_low_freq_private_capability(action) and isinstance(inner, Mapping):
+            return native_tool_name(action), dict(inner)
+    return name, arguments
+
+
+def _unwrap_search_call(name, arguments):
     if name not in (_DEFERRED_TOOL_INVOKE_NAME, TOOL_SEARCH_NAME):
         return name, arguments
     parsed_outer = arguments

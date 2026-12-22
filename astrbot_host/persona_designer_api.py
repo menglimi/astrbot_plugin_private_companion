@@ -33,7 +33,6 @@ REQUEST_ID = re.compile(r"[a-f0-9]{32}\Z")
 
 @dataclass
 class DesignJob:
-    identifier: str
     task: asyncio.Task
     stopped: asyncio.Event
 
@@ -42,7 +41,7 @@ class PersonaDesignerWebAPI:
     def __init__(self, controller):
         self.controller = controller
         self.store = DraftStore(controller.data_root)
-        self.jobs = {}
+        self.jobs: dict[tuple[str, str], DesignJob] = {}
         self.closed = False
 
     def close(self):
@@ -249,30 +248,70 @@ class PersonaDesignerWebAPI:
                     ) from second
                 raise
 
+    async def _generate_turn(self, provider, state, action, stopped):
+        system, prompt = model_request(state, action)
+
+        async def generate(instructions):
+            response = await self._text_chat(provider, prompt=prompt, system=instructions)
+            if stopped.is_set():
+                raise TaskError("persona_designer_cancelled", "本轮生成已停止，设计内容仍保留。")
+            self._owner()
+            if self._providers().get(state["provider_id"]) is not provider:
+                raise TaskError("persona_designer_model_changed", "模型已重新加载，请重新发起本轮设计。")
+            if getattr(response, "tools_call_name", None):
+                raise TaskError("persona_designer_tools_unavailable", "共创页无法调用外部工具，请贴出需要核对的资料。")
+            return model_response(
+                getattr(response, "completion_text", response),
+                default_stage=state["stage"],
+                fallback_confirmed=state["confirmed"],
+                fallback_draft=state["draft"],
+                fallback_lorebook=state["lorebook"],
+            )
+
+        try:
+            return await generate(system)
+        except TaskError as error:
+            if action != "chat" or error.code not in {
+                "persona_designer_response_invalid", "persona_designer_tools_unavailable",
+            }:
+                raise
+        # Keep recovery inside the original job's timeout. Never replay tool arguments
+        # or the malformed response as part of the conversation.
+        return await generate(system + (
+            '\n上次没有得到可用的共创结果。请直接回答用户最后一条消息，返回 {"reply":"具体答复"}。'
+            '只能参考已提供的材料，缺少的资料请用户补充，同时完成其余能做的修改。'
+            '只在确有修改时补充对应的完整字段。'
+        ))
+
     async def turn(self, owner):
         data = await self._body(("request_id", "action", "state"))
         identifier = data["request_id"]
         if type(identifier) is not str or not REQUEST_ID.fullmatch(identifier):
             raise TaskError("persona_designer_invalid", "请重新发起本轮设计。")
-        if owner in self.jobs or len(self.jobs) >= 2:
+        key = (owner, identifier)
+        # A cancelled provider may still be draining. Count it against the global
+        # limit, but let a new request from the same editor use a free slot.
+        if len(self.jobs) >= 2 or key in self.jobs or any(
+            user == owner and not job.stopped.is_set() for (user, _), job in self.jobs.items()
+        ):
             raise TaskError("persona_designer_busy", "还有一轮设计正在生成，请等待完成或先停止生成。")
         state = document(data["state"])
         provider = self._providers().get(state["provider_id"])
         if provider is None:
             raise TaskError("persona_designer_model_missing", "所选文本模型尚未加载，请重新选择模型。")
-        system, prompt = model_request(state, data["action"])
-        task = asyncio.create_task(self._text_chat(provider, prompt=prompt, system=system),
+        stop_event = asyncio.Event()
+        task = asyncio.create_task(self._generate_turn(provider, state, data["action"], stop_event),
                                    name="companion:persona-designer:" + identifier)
-        job = DesignJob(identifier, task, asyncio.Event())
-        self.jobs[owner] = job
+        job = DesignJob(task, stop_event)
+        self.jobs[key] = job
 
         def completed(done):
             # A provider that suppresses cancellation keeps its slot until it
             # actually exits; repeated timeouts cannot accumulate unbounded work.
             if not done.cancelled():
                 done.exception()
-            if self.jobs.get(owner) is job:
-                self.jobs.pop(owner, None)
+            if self.jobs.get(key) is job:
+                self.jobs.pop(key)
 
         task.add_done_callback(completed)
         stopped = asyncio.create_task(job.stopped.wait())
@@ -283,20 +322,11 @@ class PersonaDesignerWebAPI:
                 raise TaskError("persona_designer_cancelled", "本轮生成已停止，设计内容仍保留。")
             if task not in ready:
                 raise TaskError("persona_designer_timeout", "本轮生成超时，设计内容仍保留，可以重试。")
-            response = task.result()
-            self._owner()
-            if self._providers().get(state["provider_id"]) is not provider:
-                raise TaskError("persona_designer_model_changed", "模型已重新加载，请重新发起本轮设计。")
-            return model_response(
-                getattr(response, "completion_text", response),
-                default_stage=state["stage"],
-                fallback_confirmed=state["confirmed"],
-                fallback_draft=state["draft"],
-                fallback_lorebook=state["lorebook"],
-            )
+            return task.result()
         finally:
             stopped.cancel()
             if not task.done():
+                job.stopped.set()
                 task.cancel()
 
     async def cancel(self, owner):
@@ -304,8 +334,8 @@ class PersonaDesignerWebAPI:
         identifier = data["request_id"]
         if type(identifier) is not str or not REQUEST_ID.fullmatch(identifier):
             raise TaskError("persona_designer_invalid", "这轮生成的标识无效。")
-        job = self.jobs.get(owner)
-        cancelled = bool(job and job.identifier == identifier)
+        job = self.jobs.get((owner, identifier))
+        cancelled = bool(job and not job.stopped.is_set())
         if cancelled:
             job.stopped.set()
             job.task.cancel()

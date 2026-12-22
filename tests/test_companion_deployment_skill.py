@@ -14,8 +14,10 @@ class CompanionDeploymentSkillTests(unittest.TestCase):
         header, body = text.split("\n---\n", 1)
         self.assertIn("name: companion-deployment", header)
         self.assertIn("description:", header)
-        for section in ("StoragePathError", "target window", "TTS", "MiMo", "role_bindings",
-                        "Ask before changing anything", "Wait for an explicit"):
+        for section in ("StoragePathError", "目标窗口", "TTS", "MiMo", "role_bindings",
+                        "部署前先向用户确认", "等待用户明确回复",
+                        "companion_v2_diagnostics_inspect", "companion_v2_diagnostics_propose",
+                        "conversation.presentation.group_talk_value", "答疑确认 <短码>", "答疑取消 <短码>"):
             self.assertIn(section, body)
 
     def test_intake_reference_is_packaged(self):

@@ -400,6 +400,50 @@ class PersonaDesignerBrowserTests(unittest.TestCase):
         self.assertEqual(len(self.saved), 1)
         self.assertFalse(self.browser_errors, self.browser_errors)
 
+    def test_edited_lookup_failure_sends_only_current_input_and_keeps_draft(self):
+        self.frame.locator("#source-label").filter(has_text="configured").wait_for()
+        self.frame.locator("#draft-text").fill("保留原稿")
+        chat = self.frame.locator("#chat-input")
+        chat.fill("帮我查一下角色资料")
+        self.page.evaluate("mock.fail=true")
+        chat.press("Control+Enter")
+        self.frame.locator("#retry-turn").wait_for(state="visible")
+        self.assertTrue(self.frame.locator(".dialogue #notice.error").is_visible())
+        self.assertEqual(chat.input_value(), "帮我查一下角色资料")
+        chat.fill("先改得可爱一点")
+        self.assertTrue(self.frame.locator("#retry-turn").is_hidden())
+        self.page.evaluate("mock.fail=false")
+        chat.press("Control+Enter")
+        self.wait_reply()
+        messages = self.page.evaluate("mock.calls.filter(c=>c.endpoint==='persona-designer/turn').at(-1).body.state.messages")
+        self.assertEqual(messages, [{"role": "user", "content": "先改得可爱一点"}])
+        self.assertEqual(self.frame.locator("#draft-text").input_value(), "保留原稿")
+        self.assertEqual(chat.input_value(), "")
+
+    def test_cancelled_lookup_late_answer_cannot_replace_next_turn(self):
+        self.frame.locator("#source-label").filter(has_text="configured").wait_for()
+        self.page.evaluate("mock.hold=true")
+        chat = self.frame.locator("#chat-input")
+        chat.fill("查世界背景")
+        chat.press("Control+Enter")
+        self.page.wait_for_function("typeof mock.release === 'function'")
+        # The server accepts the stop request while its original response is still in transit.
+        self.page.evaluate("mock.cancel = () => {}")
+        self.frame.locator("#stop-turn").press("Enter")
+        self.frame.locator("#retry-turn").wait_for(state="visible")
+        self.page.evaluate("mock.hold=false; mock.reply='按新要求改好了'")
+        chat.fill("用现有材料改称呼")
+        chat.press("Control+Enter")
+        self.wait_reply()
+        self.page.evaluate("mock.release()")
+        self.page.wait_for_function("""() => {
+            const id = mock.calls.find(c => c.endpoint === 'persona-designer/turn').body.request_id;
+            return CompanionPersonaDesignerMemory.handle('GET', 'designer/client-result', {id:'turn:'+id}).status !== 'pending';
+        }""")
+        self.assertEqual(self.frame.locator(".chat-message.user p").all_text_contents(), ["用现有材料改称呼"])
+        self.assertEqual(self.frame.locator(".chat-message.assistant p").all_text_contents(), ["按新要求改好了"])
+        self.assertFalse(self.browser_errors)
+
     def test_model_error_stop_and_uncertain_save_retain_edits_and_core_is_usable(self):
         self.choose_model(); self.frame.locator('[data-mode="create"]').click()
         self.frame.locator("#chat-input").fill("保持这句话")

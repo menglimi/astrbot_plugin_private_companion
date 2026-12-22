@@ -160,6 +160,28 @@ class DiagnosticToolTests(DiagnosticFixture):
         self.assertNotIn("review_token", material)
         self.assertEqual(self.counts()[:3], (0, 0, 0))
 
+    def test_selected_fields_and_private_text_are_protected_through_review(self):
+        from companion_v2.configuration.registry import FieldDefinition, FieldRegistry, ValueKind
+        from companion_v2.configuration.service import ConfigurationService
+        from companion_v2.diagnostics.service import DiagnosticService
+
+        registry = FieldRegistry(version="mixed", fields=(
+            FieldDefinition("output.prompt", "output", "output", ValueKind.TEXT, "private-original"),
+            FieldDefinition("output.enabled", "output", "output", ValueKind.BOOLEAN, True),
+        ))
+        self.diagnostics = DiagnosticService(ConfigurationService(self.runtime, registry), now=self.clock.now)
+        session = self.session()
+        report = session.inspect(replace(self.query, field_ids=("output.prompt",))).unwrap()
+        wrong = session.create_proposal(proposal_id="wrong-field", report_id=report.report_id,
+            changes={"output.enabled": False}, rationale="尝试修改未检查的字段")
+        self.assertEqual(wrong.failure.code, "repair_configuration_evidence_required")
+        proposal = session.create_proposal(proposal_id="change-text", report_id=report.report_id,
+            changes={"output.prompt": "private-new"}, rationale="更新提示词").unwrap()
+        self.assertIn("private-original", proposal.review_json)
+        material = json.dumps(proposal_document(proposal))
+        for private in ("private-original", "private-new", "edit_token", "review_token"):
+            self.assertNotIn(private, material)
+
     def test_inspect_schema_describes_branch_requirements_without_union_schemas(self):
         spec = next(spec for spec in diagnostic_tool_specs(self.diagnostics) if spec.action == "diagnostics.inspect")
         schema = json.loads(spec.parameters_json)
@@ -190,6 +212,9 @@ class DiagnosticToolTests(DiagnosticFixture):
             ({"check": "storage", "extension_id": "image"}, "extension_id is not applicable to storage"),
             ({"check": "storage", "private-secret-name": "private-secret-value"}, "unknown field"),
             ({"check": "configuration", "group_id": []}, "registered group"),
+            ({"check": "configuration", "group_id": "output", "field_ids": []}, "field_ids"),
+            ({"check": "configuration", "group_id": "output", "field_ids": ["security.enabled"]}, "field_ids"),
+            ({"check": "storage", "field_ids": ["output.enabled"]}, "field_ids is not applicable"),
         )
         for arguments, reason in cases:
             with self.subTest(arguments=arguments):

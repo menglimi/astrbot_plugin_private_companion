@@ -15,7 +15,7 @@ PRIVATE_FILES = {"agents.md", "cmd_config.json", "credentials.json", "secrets.js
 PRIVATE_SUFFIXES = {
     ".db", ".sqlite", ".sqlite3", ".log", ".pem", ".key", ".p12", ".pfx",
     ".zip", ".7z", ".rar", ".tar", ".gz", ".tgz", ".xz", ".bz2",
-    ".bak", ".backup", ".orig", ".patch",
+    ".bak", ".backup", ".orig", ".patch", ".glb",
 }
 PLUGIN_CONFIG = re.compile(r"astrbot_plugin_.*_config\.json\Z")
 

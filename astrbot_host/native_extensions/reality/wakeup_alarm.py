@@ -55,9 +55,10 @@ class WakeupAlarmMixin(RealityTouchCameraMixin, RealityTouchAudioMixin):
 
     def _reality_touch_confirmation_prompt(self) -> str:
         return (
-            "现实触及会让插件主动调用本机设备。当前音频能力使用管理员选择的电脑输出设备；"
-            "摄像头是另一项独立能力，必须再次单独确认，不会沿用本次授权。\n"
-            "风险说明展示后，用户本人只需在 10 分钟内单独发送：\n"
+            "本机音频授权还在等你确认。\n"
+            "风险说明：授权后，插件可以通过管理员选定的电脑音频设备主动播放声音。"
+            "设备离线时可能改用系统默认输出，附近的人也可能听到。摄像头需要单独授权。\n"
+            "如果你同意，请在申请后 10 分钟内，在这段私聊里单独发送下面这句话：\n"
             f"{self._REALITY_TOUCH_CONFIRMATION_TEXT}"
         )
 
@@ -75,7 +76,8 @@ class WakeupAlarmMixin(RealityTouchCameraMixin, RealityTouchAudioMixin):
         if _safe_int(pending.get("expires_at"), 0, 0) < _now_ts():
             user.pop("reality_touch_pending_consent", None)
             self._save_data_sync()
-            return "这次授权确认已经过期，请重新打开对应能力的风险说明。"
+            command = "摄像头确认" if pending.get("capability") == self._REALITY_TOUCH_CAMERA_CAPABILITY else "确认"
+            return f"这次授权申请已过期。请重新发送“陪伴 现实触及 {command}”查看风险说明。"
         capability = _single_line(pending.get("capability"), 40)
         if capability == self._REALITY_TOUCH_CAMERA_CAPABILITY:
             reply, _ = self._reality_touch_camera_command(
@@ -981,10 +983,7 @@ class WakeupAlarmMixin(RealityTouchCameraMixin, RealityTouchAudioMixin):
                     "expires_at": _now_ts() + 600,
                 }
                 self._save_data_sync()
-                return (
-                    "请先阅读本次音频能力的风险说明，再由本人在私聊手动输入“我理解风险并确认授权”。\n"
-                    + self._reality_touch_confirmation_prompt()
-                ), False
+                return self._reality_touch_confirmation_prompt(), False
             user["reality_touch_consent"] = {
                 "confirmed": True,
                 "version": self._REALITY_TOUCH_CONSENT_VERSION,
@@ -995,7 +994,7 @@ class WakeupAlarmMixin(RealityTouchCameraMixin, RealityTouchAudioMixin):
             }
             user.pop("reality_touch_pending_consent", None)
             self._save_data_sync()
-            return "现实触及知情确认已记录。当前只授权本机音频能力，未授权摄像头。", False
+            return "本机音频授权已生效。要撤销时，请发送“陪伴 现实触及 撤销音频授权”。", False
         if compact in {"撤销音频确认", "撤销音频授权", "取消音频确认", "取消音频授权"}:
             user.pop("reality_touch_consent", None)
             pending = user.get("reality_touch_pending_consent")

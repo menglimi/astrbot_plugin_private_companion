@@ -220,15 +220,16 @@ window.CompanionConfigEditors = (() => {
     {id: "switches", title: "状态与动作",
      help: "关闭总闸时下面所有项都不起作用：不再发任何空间请求，也不再为它花模型额度。",
      fields: ["enabled", "like_enabled", "comment_enabled", "publish_enabled",
-              "qzone_gate_engine", "feed_recent_posts", "comment_recent_posts", "owner_uin"]},
+              "qzone_gate_engine", "auto_feed_enabled", "auto_feed_interval_minutes",
+              "feed_recent_posts", "comment_recent_posts", "owner_uin"]},
     {id: "throttle", title: "发布节流",
      help: "总闸与「允许在空间发说说」都打开后才生效。这几项限制的是频率与条数，不放宽任何一项能力开关。",
      fields: ["action_min_interval_minutes", "max_actions_per_tick", "daily_limits_enabled", "publish_max_daily"]},
     {id: "life", title: "生活说说",
-     help: "低频把角色自己的生活发到空间。检查到点时先记一次尝试，再写草稿、走和手动发说说完全相同的发布链路与审计；失败或结果未知都不会立刻重来。",
+     help: "角色从日记和实际活动中挑选可以公开的生活片段。素材通过判断后才起草，发布时还会检查授权、间隔和每日上限。",
      fields: ["life_publish_enabled", "life_publish_active_hours", "life_publish_probability",
               "life_publish_min_interval_hours", "life_publish_max_daily", "life_publish_retry_minutes",
-              "life_publish_respect_sleep", "life_publish_style_preset", "life_publish_length_rhythm",
+              "life_publish_review_enabled", "life_publish_respect_sleep", "life_publish_style_preset", "life_publish_length_rhythm",
               "life_publish_allow_photo_only", "life_publish_style_prompt"]},
     {id: "topics", title: "主题判定",
      help: "一条说说在写出正文之前必须先定主题与场景：这里决定谁来定、要不要人工确认，以及给模型的补充指引。",
@@ -1946,6 +1947,7 @@ window.CompanionConfigEditors = (() => {
       audit: contactAudit,
       scopeNote: "全局默认设置",
       sections: CONTACT_SECTIONS,
+      navigationLimit: CONTACT_SECTIONS.length,
       /* order 由段落拼出来：手写一份 174 项的 order 只会与段落声明漂移，
          而漂移的表现是「字段没有控件」或「同一个字段出现两次」，都不报错。 */
       order: CONTACT_SECTIONS.flatMap(section => section.fields),
@@ -1972,6 +1974,8 @@ window.CompanionConfigEditors = (() => {
         comment_enabled: "允许回复空间评论",
         publish_enabled: "允许在空间发说说",
         qzone_gate_engine: "空间动态与评论智能门控",
+        auto_feed_enabled: "定时浏览好友动态",
+        auto_feed_interval_minutes: "浏览好友动态间隔（分钟）",
         feed_recent_posts: "每次刷空间读取条数",
         comment_recent_posts: "回复前回看自己的说说条数",
         owner_uin: "主人 QQ 号",
@@ -1983,8 +1987,9 @@ window.CompanionConfigEditors = (() => {
         topic_require_confirmation: "主题必须人工确认",
         topic_prompt_guidance: "补充表达指引",
         life_publish_enabled: "启用生活说说",
-        life_publish_active_hours: "自动发布时段（北京时间）",
-        life_publish_probability: "每次检查的发布概率",
+        life_publish_active_hours: "自动发布与浏览时段（角色时区）",
+        life_publish_probability: "每次检查的素材评估概率",
+        life_publish_review_enabled: "复核 Laya 跳过的生活片段",
         life_publish_min_interval_hours: "两条生活说说最短间隔（小时）",
         life_publish_max_daily: "生活说说每日上限",
         life_publish_retry_minutes: "生活说说失败重试间隔（分钟）",
@@ -2007,6 +2012,8 @@ window.CompanionConfigEditors = (() => {
         comment_enabled: "关闭时空间评论回复不可用，不影响私聊或群聊。回复是公开动作，未确认的结果不会自动重发。",
         publish_enabled: "关闭时不能发说说。发布同样是公开动作，还要受下面的间隔、每日上限与主题条件约束。",
         qzone_gate_engine: "生活说说发布前/后筛查与简短评论分流的门控引擎：自动优先 Laya JEV（未配置或不可用时静默回退 0ms 本地规则）；轻量 LLM 辅助（复用任务模型路由做简短判定与至多一次防小作文收短）；仅本地规则（只做 0ms 素材变化指纹、节奏控制与低信息评论分流）。",
+        auto_feed_enabled: "在已授权的私聊定时读取好友动态。角色休息时暂停，最近一批动态可在下方查看 30 分钟。点赞和评论需另行操作。",
+        auto_feed_interval_minutes: "默认 120 分钟。每 15 分钟检查一次，到达间隔后在角色的自动发布与浏览时段内读取。",
         feed_recent_posts: "刷空间一次最多读多少条，好友动态与我的动态都在这个范围内，1 到 30。",
         comment_recent_posts: "回复前回看自己最近几条说说，用来判断上下文，1 到 20。",
         owner_uin: "需要查看主人 QQ 空间动态时填写纯数字 QQ 号（不超过 20 位）；留空表示暂不指定。",
@@ -2018,8 +2025,9 @@ window.CompanionConfigEditors = (() => {
         topic_require_confirmation: "开启时模型提出的主题必须有人确认才能发布；默认开启，只有上面那项打开且这一项关闭，模型才可能不经过确认就发。",
         topic_prompt_guidance: "给模型的补充表达指引（例如口吻、篇幅、不要写什么）；只影响怎么写，不改主题目录、场景放行与任何授权。",
         life_publish_enabled: "开启后按下面的间隔与概率把角色自己的生活写成说说；还需要「启用 QQ 空间」和「允许在空间发说说」同时打开，发布时仍会再查一次主题门槛与额度。",
-        life_publish_active_hours: "默认 9-23，09:00 起可发，23:00 起停止。也可填 09:30-22:30、22-2（跨午夜）或 0-24（全天）。",
-        life_publish_probability: "每次到点检查时的发布概率，0 到 1 之间；0 表示永不自动发，1 表示每次到点都发。",
+        life_publish_active_hours: "生活说说和定时浏览共用，按角色时区计算。默认 9-23，也可填 09:30-22:30、22-2（跨午夜）或 0-24（全天）。",
+        life_publish_probability: "每次满足时段和间隔条件后，按这个概率评估素材。0 表示关闭自动发布，1 表示每次都评估，实际发布还取决于素材和审核结果。",
+        life_publish_review_enabled: "自动优先 Laya JEV 模式下，跳过持续到重试间隔后，若有日记或实际活动，每个角色每天最多调用一次轻量模型复核。只有明确通过才会起草。",
         life_publish_min_interval_hours: "两条成功说说的最短间隔，1 到 168 小时；只按成功发布计算，草稿或已知发布失败不会占满整个间隔。",
         life_publish_max_daily: "仅在「启用每日次数限制」开启时生效：生活说说每天最多发几条，1 到 10；与「每日说说上限」同时生效时，先撞到哪条算哪条。",
         life_publish_retry_minutes: "草稿或已知发布失败后，隔多少分钟允许再试，5 到 180；结果未知仍会按更长的间隔等待，避免重复发布。",
@@ -2055,6 +2063,8 @@ window.CompanionConfigEditors = (() => {
         },
       },
       searchAliases: {
+        auto_feed_enabled: ["自动刷空间", "自动浏览好友动态"],
+        life_publish_review_enabled: ["说说复核", "生活动态跳过"],
         qzone_gate_engine: [
           "空间智能门控", "空间动态门控", "空间评论分流", "空间门控",
           "说说防小作文", "反小作文", "素材变化门控", "评论点赞分流",
@@ -2066,6 +2076,7 @@ window.CompanionConfigEditors = (() => {
          最后是七个主题各自的发布条件。总闸关着时后面几段调成什么都不起作用，
          所以第一段的 help 点明这一点。 */
       sections: QZONE_SECTIONS,
+      navigationLimit: QZONE_SECTIONS.length,
       /* 注册表把 {id}_scenes 当普通 TEXT，但它只能填该主题自己的场景 id。
          写错一个（例如给生活纪实类填了 free_expression）后端会拒掉整组保存，
          却只说一句「设置不合法」，所以在页面先按主题目录查一遍。 */

@@ -241,7 +241,10 @@ def _base_instruction(
     if intent == "capabilities":
         return "用户请求能力列表。只总结本轮实际可用工具和已启用内置能力，不声称未提供或未授权的能力可执行；设置入口指向陪伴小屋。"
     if intent == "diagnostics":
-        return "用户请求诊断。优先调用本轮提供的 companion_v2_diagnostics_inspect 或 companion_v2_diagnostics_explain；检查按明确类型和当前角色/会话范围运行。用户要求修复时，先取得当前配置检查报告，再用 companion_v2_diagnostics_propose 保存待审建议；不得自行确认。只有 inspect 产生的当前运行证据才能作为检查结论，不能把设计说明说成已检查。"
+        return ("用户请求答疑。解释设计用 companion_v2_diagnostics_explain，检查实际情况用 companion_v2_diagnostics_inspect。"
+                "请求调整配置时先查 configuration，按当前报告中对应字段的 value 调用 companion_v2_diagnostics_propose "
+                "保存待审建议，说明调整前后和影响范围，附上回执里的确认与取消指令。不得自行确认。"
+                "如果本轮找不到诊断工具，先查可用工具目录，确实未挂载时提示检查私聊工具组「自检与诊断」。")
     if intent in {"diagnostics_confirm", "diagnostics_cancel"}:
         action = "companion_v2_diagnostics_proposal_confirm" if intent == "diagnostics_confirm" else "companion_v2_diagnostics_proposal_cancel"
         operation = "diagnostics.proposal.confirm" if intent == "diagnostics_confirm" else "diagnostics.proposal.cancel"

@@ -37,6 +37,7 @@ class ReleaseSecretDetectionTests(unittest.TestCase):
             "data/cmd_config.json", "plugin_data/companion-7/state.db",
             "AGENTS.md", ".env.local", "astrbot_plugin_private_companion_config.json",
             "docs/private.zip", "DATA/CMD_CONFIG.JSON", "docs/private.tar.gz",
+            "pages/陪伴小屋/assets/private-avatar.GLB",
             "docs/design-preview/index.html",
         ):
             with self.subTest(path=name):
@@ -60,6 +61,7 @@ class ReleaseSecretDetectionTests(unittest.TestCase):
     def test_excludes_development_previews_backups_and_archived_tools(self):
         root = Path("source-root")
         excluded = (
+            "pages/陪伴小屋/assets/private-avatar.glb",
             "pages/陪伴小屋/shell-preview.html",
             "pages/陪伴小屋/shell-preview-mock.html",
             "docs/page-designs/01-cottage-home.md",

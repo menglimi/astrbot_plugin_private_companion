@@ -1,12 +1,15 @@
 """Existing source reads and diagnostics retain their native turn boundaries."""
 
 from datetime import timedelta
+import json
+from types import SimpleNamespace
 import unittest
 
 from companion_v2.conversation.recalls import MessageRecall
 from companion_v2.execution.models import require
-from astrbot_host.core_reply import CORE_REPLY_CONTEXT_EXTRA
+from astrbot_host.core_reply import CORE_REPLY_CONTEXT_EXTRA, prepare_core_reply_event
 from astrbot_host.core_reply_tools import inject_core_reply_tools, native_tool_name
+from astrbot_host.diagnostic_command import receive_diagnostic_command
 from astrbot_host.functional_commands import classify_functional_command
 from tests.multi_host_support import MultiFixture
 from tests.test_core_reply_owner_tools import NativeOwnerCalls
@@ -146,13 +149,10 @@ class CoreReplyDiagnosticToolsTests(NativeOwnerCalls, MultiFixture, unittest.Iso
         )
         self.assert_no_reply_work()
 
-    async def test_repair_proposal_is_cancelled_or_confirmed_only_by_its_exact_private_command(self):
+    def grant_role_configuration(self, context):
         from companion_v2.configuration.models import ConfigLayer, ConfigTarget
         from companion_v2.identity_policy.models import AuthorizationTier
 
-        check_event = self.event(identifier="native-diagnostic-repair-check", text="陪伴 答疑 检查回复配置")
-        prepared, check_request = await self.bind(check_event)
-        context = prepared["context"]
         target = ConfigTarget(context.scope.installation_id, ConfigLayer.ROLE,
                               context.role_binding.role, bot_id=context.scope.bot_id)
         identity = self.app.tools.diagnostics.identity
@@ -160,6 +160,84 @@ class CoreReplyDiagnosticToolsTests(NativeOwnerCalls, MultiFixture, unittest.Iso
             identity.issue_grant(grant_id=f"diagnostic-repair-{index}", subject=context.actor.subject,
                 scope=target.authorization_scope, capability=capability, tier=AuthorizationTier.STANDARD,
                 valid_from=self.clock.now(), expected_revision=identity.revision)
+        return target
+
+    async def test_group_frequency_can_be_proposed_from_command_or_folded_chat_and_confirmed_by_short_code(self):
+        question = "你能不能调一下群聊的回复概率，现在太高了，我想要降低"
+        group = "conversation.presentation"
+        talk = group + ".group_talk_value"
+        interest = group + ".group_wakeup_interest_probability"
+        config = self.app.tools.diagnostics.configuration
+        event = self.event(identifier="ask-frequency", text="/陪伴 答疑 " + question)
+        prepared, request = await self.bind(event)
+        context = prepared["context"]
+        self.assertEqual(classify_functional_command(event, channel="private").intent, "diagnostics")
+        arguments = {"check": "configuration", "group_id": group,
+                     "field_ids": ["group_talk_value", interest, "group_wakeup_enabled", "group_wakeup_cooldown_seconds"]}
+        denied = await self.call(event, request, "diagnostics.inspect", arguments, "before-grant")
+        self.assertEqual(denied["code"], "scope_not_granted")
+        self.assertIn("权限", denied["reason"])
+        self.assertNotIn("report", denied)
+        target = self.grant_role_configuration(context)
+
+        def snapshot():
+            return config.read(context.actor, target=target, group_id=group, observed_at=self.clock.now()).unwrap()
+
+        self.controller.config.setdefault("runtime", {})["group_talk_value"] = 0.35
+        self.assertIn("group_talk_value", request.system_prompt)
+        inspected = await self.call(event, request, "diagnostics.inspect", arguments, "frequency")
+        report = inspected["report"]
+        details = json.loads(report["results"][0]["details_json"])
+        fields = details["fields"]
+        self.assertEqual(len(fields), 4)
+        self.assertEqual((fields[talk]["value"], fields[talk]["host_fallback"]), (0.0, 0.35))
+        self.assertEqual((fields[interest]["value"], fields[interest]["maximum"]), (0.18, 1))
+        self.assertIs(fields[group + ".group_wakeup_enabled"]["value"], True)
+        self.assertEqual(fields[group + ".group_wakeup_cooldown_seconds"]["value"], 90)
+        proposed = await self.call(event, request, "diagnostics.propose", {
+            "report_id": report["report_id"], "changes": {talk: 0.3}, "rationale": "少一点自然搭话",
+        }, "reduce-talk")
+        proposal = proposed["proposal"]
+        self.assertEqual(proposal["state"], "pending")
+        self.assertEqual(proposal["review"]["delta"][talk]["before"]["host_fallback"], 0.35)
+        self.assertFalse(snapshot().fields[talk].explicit)
+        confirm = self.event(identifier="accept-frequency", text=proposal["confirm_command"])
+        confirm.message_obj.raw_message = {
+            "post_type": "message", "message_type": "private", "self_id": int(confirm.message_obj.self_id),
+            "user_id": int(confirm.message_obj.sender.user_id), "message_id": "accept-frequency",
+        }
+        receipt = (await receive_diagnostic_command(self.controller, confirm)).unwrap()
+        self.assertIn("0.35 → 0.3", receipt["text"])
+        self.assertEqual(snapshot().values[talk], 0.3)
+        self.assertEqual(snapshot().values[interest], 0.18)
+
+        chat = self.event(identifier="natural-frequency", text="那" + question)
+        prepared = require(await self.controller.prepare_core_reply(chat))
+        prepared["consolidate_low_freq_tools"] = True
+        prepare_core_reply_event(chat, prepared, authorize=lambda value: self.controller.authorize_core_reply(chat, value))
+        self.assertIsNone(classify_functional_command(chat, channel="private"))
+        request = SimpleNamespace(func_tool=None, system_prompt="原人格")
+        inject_core_reply_tools(chat, request, application=self.app)
+        self.assertIn("group_talk_value", request.system_prompt)
+        checked = await self.call(chat, request, "capability.dispatch",
+            {"action": "diagnostics.inspect", "arguments": arguments}, "natural-check")
+        actual = json.loads(checked["report"]["results"][0]["details_json"])["fields"][talk]
+        self.assertEqual((actual["source"], actual["value"]), ("role", 0.3))
+        self.assertNotIn("host_fallback", actual)
+        proposed = await self.call(chat, request, "capability.dispatch", {
+            "action": "diagnostics.propose", "arguments": {"report_id": checked["report"]["report_id"],
+                "changes": {talk: 0.25}, "rationale": "再稍微降低自然搭话活跃度"},
+        }, "natural-propose")
+        self.assertEqual(proposed["proposal"]["review"]["delta"][talk]["before"]["value"], 0.3)
+        self.assertTrue(proposed["proposal"]["cancel_command"].startswith("/陪伴 答疑取消 "))
+        self.assertEqual(snapshot().values[talk], 0.3)
+        self.assert_no_reply_work()
+
+    async def test_repair_proposal_is_cancelled_or_confirmed_only_by_its_exact_private_command(self):
+        check_event = self.event(identifier="native-diagnostic-repair-check", text="陪伴 答疑 检查回复配置")
+        prepared, check_request = await self.bind(check_event)
+        context = prepared["context"]
+        target = self.grant_role_configuration(context)
         classify_functional_command(check_event, channel="private")
         report = await self.call(check_event, check_request, "diagnostics.inspect",
             {"check": "configuration", "group_id": "conversation.presentation"}, "repair-check")

@@ -440,6 +440,61 @@ class UpstreamSseDecouplingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(sent_records), 1)
         self.assertNotIn("pc_meta", "".join(sent_plains))
 
+    async def test_incremental_ja_translation_drops_rewritten_echo_before_comma_split(self):
+        event = self._event()
+        event.unified_msg_origin = "onebot:GroupMessage:translation-echo"
+        spoken = []
+
+        async def render(_context, speech, **_kwargs):
+            spoken.append(str(speech))
+            return {"type": "record", "data": {"file": "base64://YQ=="}}
+
+        async def prepare_send(current, message, authorize, index, count):
+            return await prepare_core_reply_voice_message(
+                event, current, message, renderer=render, delivery=None,
+                authorize=authorize, segment_index=index, segment_count=count,
+            )
+
+        prepared = {
+            "channel": "group",
+            "event_id": "translation-echo",
+            "context": NS(scope=NS(kind=NS(value="group"))),
+            "voice_reply_policy": VoiceReplyPolicy(
+                generation_mode="model_tag", trigger_mode="always", segment_mode="whole",
+                language="ja", foreign_text_mode="translation",
+            ),
+            "segmentation_settings": {
+                **asdict(SegmentationPolicy(
+                    enabled=True, streaming_mode="incremental", min_segment_chars=2,
+                    rule_mode="words", split_words='["，","。"]',
+                )),
+                "part_gap_mode": "fixed", "part_gap_ms": 0,
+            },
+        }
+        prepare_core_reply_event(event, prepared, authorize=_allow, prepare_send=prepare_send)
+        prepare_core_reply_segmentation(event)
+        prepare_core_reply_streaming_boundary(event)
+        opening = "视频我这边没加载出来"
+        detail = "可你说的“片尾”…导演大人自己也说了只是测试嘛。"
+        speech = "動画は見られなかったけど、テストだったんだよね。"
+
+        def visible():
+            return [c.text.strip() for args, _ in event.sent for c in args[0].chain if isinstance(c, Plain)]
+
+        async def upstream():
+            yield opening + "，" + detail + "\n\n"
+            self.assertEqual(visible(), [opening])
+            yield f'<pc_tts lang="ja">{speech}</pc_tts>'
+            yield opening + "，不过老大"
+            yield "都说是测试了嘛。"
+
+        with patch("astrbot_host.core_reply.QQ_RECORD_PART_PACE_SECONDS", 0):
+            await event.send_streaming(upstream(), use_fallback=True)
+            await await_core_reply_post_delivery(event, timeout=2.0)
+        self.assertEqual(visible(), [opening, detail])
+        self.assertEqual(spoken, [speech])
+        self.assertEqual(sum(isinstance(c, Record) for args, _ in event.sent for c in args[0].chain), 1)
+
     async def test_incremental_whole_ja_translation_fishaudio_and_ordered_post_delivery(self):
         event = self._event()
         event.unified_msg_origin = "onebot:GroupMessage:ordered-session-1"

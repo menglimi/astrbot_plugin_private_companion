@@ -27,6 +27,7 @@ __pycache__/
 /pages/陪伴小屋/theme-preview.html
 /pages/陪伴小屋/v2-surface-preview.html
 /pages/陪伴小屋/_probe-timeline.html
+/pages/陪伴小屋/assets/*.glb
 
 # AstrBot host runtime data must never be packaged with this plugin.
 /data/

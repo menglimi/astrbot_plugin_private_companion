@@ -14,7 +14,7 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 CORE_ID = "astrbot_plugin_private_companion"
-VERSION = "7.6.8"
+VERSION = "7.6.7"
 RELEASE_SCHEMA = "companion.v2.release.v2"
 MARKET_MAX_BYTES = 16 * 1024 * 1024
 NATIVE_EXTENSION_FILES = {
@@ -113,7 +113,7 @@ EXCLUDED_FILES = {
     "tests/bubble_bonbon_smoke.mjs",
     "tests/_trace_apply.py",
 }
-EXCLUDED_SUFFIXES = {".pyc", ".pyo", ".log", ".out", ".db", ".sqlite", ".sqlite3", ".bak", ".backup"}
+EXCLUDED_SUFFIXES = {".pyc", ".pyo", ".log", ".out", ".db", ".sqlite", ".sqlite3", ".bak", ".backup", ".glb"}
 TEXT_SUFFIXES = {
     ".py", ".js", ".cjs", ".mjs", ".css", ".html", ".md", ".txt", ".json",
     ".yaml", ".yml", ".toml", ".sql", ".svg", ".ps1", ".sh", ".bat", ".ini", ".conf", ".csv",

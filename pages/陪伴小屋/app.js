@@ -4246,6 +4246,17 @@ function qzoneApplyStatus(data){
   qzoneState.status=data;
   qzoneState.phase='ready';
   qzoneState.loadedAt=Date.now();
+  const batch=data.runtime?.auto_feed;
+  const previous=qzoneState.feeds.friends;
+  const scannedAt=Date.parse(batch?.at);
+  const canShow=qzoneUsable(data)&&qzoneGate('feed').ok&&qzoneSettings().auto_feed_enabled
+    &&!batch?.error&&Number.isFinite(scannedAt)&&Array.isArray(batch?.items);
+  if(previous?.automatic&&!canShow){
+    delete qzoneState.feeds.friends;
+  }else if(canShow&&(!previous||scannedAt>previous.scannedAt)&&qzoneState.replyFor<0){
+    qzoneState.feeds.friends={scope:'friends',automatic:true,scannedAt,
+      items:batch.items.map(item=>({...item,likeState:'',commentState:''}))};
+  }
   /* 目录跟着状态一起换，所以选择也在这里对齐一次：上一轮选的主题可能已经
      被关掉或从目录里消失，留着它会让「发布」按钮面对一个后端不认的主题。 */
   qzoneSyncPublishSelection();
@@ -4736,6 +4747,14 @@ function qzoneHeadMarkup(status){
     ${actions}
   </header>`;
 }
+function qzoneLifeGateMarkup(gate){
+  if(!gate?.at||!qzoneSettings().life_publish_enabled)return '';
+  const source={jev:'Laya',llm:'轻量模型',review:'轻量复核',rules:'本地规则',draft:'起草'}[gate.tier]||'素材评估';
+  const reasons={private:'只有私密内容',duplicate:'和近期说说重复',planned:'只有计划',
+    vague:'缺少具体经历',unavailable:'复核暂不可用',no_public_detail:'缺少适合公开的新细节'};
+  const outcome=gate.choice==='post'?'通过，进入起草':('跳过 · '+(reasons[gate.reason]||'没有选出适合分享的片段'));
+  return `<p class="action-qzone-meta">${escapeHTML(`生活说说 · ${qzoneWhen(gate.at)} · ${source} · ${outcome}`)}</p>`;
+}
 function qzoneStatusMarkup(status,full){
   const tiles=[
     qzoneCredentialMarkup(status.credential),
@@ -4746,6 +4765,7 @@ function qzoneStatusMarkup(status,full){
   return `<div class="action-qzone-status">
     ${qzoneHeadMarkup(status)}
     <div class="action-qzone-grid${tiles.length===1?' is-single':''}">${tiles.join('')}</div>
+    ${full?qzoneLifeGateMarkup(status.runtime?.life_gate):''}
   </div>`;
 }
 function qzoneInstallMarkup(installed){
@@ -4897,6 +4917,7 @@ function qzonePostMarkup(item,index){
 function qzoneFeedBlockMarkup(feedGate,likeGate,commentGate){
   const scopeLabel=QZONE_SCOPES.find(([id])=>id===qzoneState.scope)?.[1]||'好友动态';
   const feed=qzoneFeed();
+  const batch=qzoneState.scope==='friends'&&feedGate.ok?qzoneStatus()?.runtime?.auto_feed:null;
   const hints=[feedGate.ok?'':feedGate.reason,likeGate.ok?'':`点赞：${likeGate.reason}`,
     commentGate.ok?'':`回复：${commentGate.reason}`].filter(Boolean);
   return `<div class="action-qzone-block">
@@ -4908,10 +4929,11 @@ function qzoneFeedBlockMarkup(feedGate,likeGate,commentGate){
       <button class="button small primary" type="button" data-qzone-action="scan" ${qzoneState.busy||!feedGate.ok?'disabled':''}>${I('refresh-cw')}<span>${qzoneActing('scan')?'正在刷空间…':'刷空间'}</span></button>
     </header>
     ${hints.map(text=>`<p class="action-qzone-hint">${I('info')}<span>${escapeHTML(text)}</span></p>`).join('')}
-    ${feed?`<p class="action-qzone-meta">${escapeHTML(`${scopeLabel} · ${feed.items.length} 条 · ${qzoneClock(feed.scannedAt)} 刷新`)}</p>
+    ${batch?.at&&!feed?.automatic?`<p class="action-qzone-meta">${escapeHTML(`最近定时浏览 · ${qzoneWhen(batch.at)} · ${batch.error?'读取失败':`读取 ${batch.count} 条`}`)}</p>`:''}
+    ${feed?`<p class="action-qzone-meta">${escapeHTML(`${scopeLabel} · ${feed.items.length} 条 · ${qzoneClock(feed.scannedAt)} ${feed.automatic?'定时浏览':'刷新'}`)}</p>
       ${feed.items.length?`<div class="action-qzone-feed">${feed.items.map(qzonePostMarkup).join('')}</div>`
         :'<p class="action-qzone-empty-line">这次没有读到动态。</p>'}`
-      :`<p class="action-qzone-empty-line">还没有刷过${scopeLabel}。</p>`}
+      :`<p class="action-qzone-empty-line">${batch?.at?'点击「刷空间」读取最新动态。':`还没有刷过${scopeLabel}。`}</p>`}
   </div>`;
 }
 /* 发布前必须先定主题与场景，所以两个下拉排在正文前面：
@@ -6614,7 +6636,7 @@ const allFeatureDomainNotes={
   '群聊参与与行为':'群聊话题线、氛围参考、主动插话、复读处理与互动习惯学习。',
   '日记、睡眠与休息':'每日日记、角色状态与作息入睡、休息时段回复判定与书架阅读。',
   '生活节奏与防打扰':'忙碌时回复顺延，以及主动联系总闸、节律、免打扰与各类契机开关。',
-  'QQ 空间互动':'QQ 空间动态点赞、评论回复、说说发布、生活说说与各主题条件开关。',
+  'QQ 空间互动':'定时浏览好友动态、点赞、评论回复、生活说说与素材复核。',
   '图像、穿搭与创作':'对话生图与群图审核、角色参考图、衣柜穿搭与原生创作。',
   '学习与成长':'私聊与群聊表达学习、记忆整理策略、每日复盘及技能成长模拟。',
   '用户关系与准入':'熟人卡、跨窗口在场、新用户默认权限与未绑定陌生号婉拒。',

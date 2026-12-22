@@ -291,14 +291,22 @@ class QzoneSleepTimezoneAndPhotoFallbackAsyncTests(unittest.IsolatedAsyncioTestC
     def _make_service(runtime, *, state_obj=None, store_writes=None, publish_mock=None):
         writes = store_writes if store_writes is not None else []
         state_val = state_obj if state_obj is not None else qpolicy.QzoneRuntimeState()
+
+        def update(owner, transform, *, at):
+            nonlocal state_val
+            state_val = transform(state_val)
+            writes.append(((owner, state_val), {"at": at}))
+            return state_val
+
         service = SimpleNamespace(
             runtime=runtime,
             state=lambda c: state_val,
-            store=SimpleNamespace(write=lambda *a, **kw: writes.append((a, kw))),
+            store=SimpleNamespace(write=lambda *a, **kw: writes.append((a, kw)), update=update),
             require_publish_authorization=lambda c: None,
             publish=publish_mock if publish_mock is not None else AsyncMock(),
         )
         service.role_timezone = MethodType(QzoneService.role_timezone, service)
+        service._rest_pause_reason = MethodType(QzoneService._rest_pause_reason, service)
         service.automatic_life_pause_reason = MethodType(QzoneService.automatic_life_pause_reason, service)
         return service
 

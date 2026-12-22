@@ -80,6 +80,8 @@ DEFAULTS = {
     "enabled": False,
     # How far back one feed scan reads.
     "feed_recent_posts": 10,
+    "auto_feed_enabled": False,
+    "auto_feed_interval_minutes": 120,
     # The three public actions stay off until an operator turns them on. Being on
     # is still not consent: every single action is authorized again at call time.
     "like_enabled": False,
@@ -111,6 +113,7 @@ DEFAULTS = {
     "life_publish_min_interval_hours": 6,
     "life_publish_max_daily": 1,
     "life_publish_retry_minutes": 30,
+    "life_publish_review_enabled": True,
     "life_publish_style_prompt": "",
     "life_publish_style_preset": "natural_feed",
     "life_publish_length_rhythm": "varied",
@@ -130,6 +133,7 @@ for _topic in TOPIC_SPECS:
     })
 LIMITS = {
     "feed_recent_posts": (1, 30),
+    "auto_feed_interval_minutes": (15, 1440),
     "action_min_interval_minutes": (5, 1440),
     "max_actions_per_tick": (1, 5),
     "comment_recent_posts": (1, 20),
@@ -144,9 +148,9 @@ for _topic in TOPIC_SPECS:
         f"{_key}_daily_max": (0, 10),
         f"{_key}_cooldown_minutes": (0, 1440),
     })
-BOOLEAN_FIELDS = ("enabled", "like_enabled", "comment_enabled", "publish_enabled",
+BOOLEAN_FIELDS = ("enabled", "auto_feed_enabled", "like_enabled", "comment_enabled", "publish_enabled",
                   "daily_limits_enabled", "topic_auto_enabled", "topic_require_confirmation",
-                  "life_publish_enabled", "life_publish_allow_photo_only",
+                  "life_publish_enabled", "life_publish_review_enabled", "life_publish_allow_photo_only",
                   "life_publish_respect_sleep") + tuple(
                       f"{item.topic.value}_enabled" for item in TOPIC_SPECS)
 INTEGER_FIELDS = tuple(LIMITS)

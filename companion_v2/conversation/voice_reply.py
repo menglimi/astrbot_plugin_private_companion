@@ -10,7 +10,7 @@ import re
 import unicodedata
 
 from companion_v2.conversation.segment_control import control_token_ranges, controlled_parts
-from companion_v2.conversation.text_processing import markdown_code_runs, mask_markdown_code
+from companion_v2.conversation.text_processing import _REPLY_TARGET_TAG_RE, markdown_code_runs, mask_markdown_code
 from companion_v2.decision.turn_intent_bundle import coerce_turn_intent_bundle
 from companion_v2.execution.models import digest, stamp
 from companion_v2.foundation.refs import ScopeKind
@@ -1131,6 +1131,42 @@ def _alnum_cjk(text):
     return "".join(re.findall(r"[\u4e00-\u9fffA-Za-z0-9]", unicodedata.normalize("NFKC", text))).casefold()
 
 
+_CHAT_OPENER = re.compile(r"[\u4e00-\u9fff]{8,}[，,]")
+_CHAT_SENTENCE = re.compile(r"[\u4e00-\u9fff，,、…“”‘’ ]+[。！!]+")
+_TRANSLATION_ECHO_LIMIT = 160
+
+
+def _same_translation_ending(left, right):
+    """A long shared opening can hide a changed answer. Compare the two endings on their own."""
+    if max(len(left), len(right)) > _TRANSLATION_ECHO_LIMIT:
+        return False
+    if not (_CHAT_SENTENCE.fullmatch(left) and _CHAT_SENTENCE.fullmatch(right)):
+        return False
+
+    def wording(tail):
+        # The conjunction 不过 is not a negation.
+        tail = tail.removeprefix("不过")
+        return "".join(c for c in _alnum_cjk(tail) if c not in _TRANSLATION_PARTICLES)
+
+    original, shorter = wording(left), wording(right)
+    if original == shorter:
+        return True
+    # Allow a compressed retelling only when it keeps the closing claim and
+    # most of the shorter wording in order. A correction must stay visible.
+    if len(shorter) < 5 or len(shorter) * 3 > len(original) * 2:
+        return False
+    if any(c in _NEGATION_CHARS or c in "吗零一二三四五六七八九十两" for c in original + shorter):
+        return False
+    # Align from the end. Require overlap outside the common suffix too:
+    # "今天继续做测试" and "明天继续做测试" share almost their entire ending.
+    blocks = SequenceMatcher(None, original[::-1], shorter[::-1]).get_matching_blocks()
+    suffix = blocks[0]
+    if suffix.a or suffix.b or suffix.size < 3:
+        return False
+    matched = sum(block.size for block in blocks)
+    return matched - suffix.size >= 2 and matched * 3 >= len(shorter) * 2
+
+
 def _translations_match(left, right, *, allow_paraphrase=True):
     """Score whether ``left`` and ``right`` express the same Chinese translation.
 
@@ -1151,6 +1187,9 @@ def _translations_match(left, right, *, allow_paraphrase=True):
         return 2
     if not allow_paraphrase:
         return 0
+    opener = _CHAT_OPENER.match(u_left)
+    if opener and u_right.startswith(opener.group()):
+        return int(_same_translation_ending(u_left[opener.end():], u_right[opener.end():]))
     ca = "".join(c for c in na if c not in _TRANSLATION_PARTICLES)
     cb = "".join(c for c in nb if c not in _TRANSLATION_PARTICLES)
     min_len, max_len = min(len(ca), len(cb)), max(len(ca), len(cb))
@@ -1164,6 +1203,75 @@ def _translations_match(left, right, *, allow_paraphrase=True):
     sa, sb = set(ca), set(cb)
     ch_dice = (2 * len(sa & sb)) / (len(sa) + len(sb))
     return 1 if sm >= 0.65 and ch_dice >= 0.68 else 0
+
+
+class TranslationEchoFilter:
+    """Pass the first Chinese sentence live, holding only a possible second rendering.
+
+    A model may write the answer before its foreign tag, or put both versions
+    after it in separate paragraphs. Each filter belongs to just one voice tag.
+    """
+
+    def __init__(self, before=""):
+        trimmed = before.rstrip()
+        self._first = trimmed.rpartition("\n")[2].lstrip()
+        self._preceding_length = len(before) - len(trimmed) + len(self._first) if trimmed else 0
+        self._pending = ""
+        self._done = False
+        self.rewind = 0
+
+    def _copy_length(self, final):
+        """Return None while a copy is possible, zero for new text, or the end of the copy."""
+        if not 8 <= len(self._first) <= _TRANSLATION_ECHO_LIMIT or not _CHAT_SENTENCE.fullmatch(self._first):
+            return 0
+        candidate = self._pending.lstrip()
+        padding = len(self._pending) - len(candidate)
+        if candidate and not self._preceding_length and self._pending.count("\n", 0, padding) < 2:
+            return 0
+        opener = _CHAT_OPENER.match(self._first)
+        prefix = opener.group() if opener else self._first
+        if not (prefix.startswith(candidate) or candidate.startswith(prefix)):
+            return 0
+        sentence = _CHAT_SENTENCE.match(candidate)
+        if not sentence:
+            if final or len(self._pending) >= _TRANSLATION_ECHO_LIMIT or re.search(r"[\r\n。！？!?]", candidate):
+                return 0
+            return None
+        copy = sentence.group()
+        if copy != self._first:
+            if not opener or not _same_translation_ending(self._first[opener.end():], copy[opener.end():]):
+                return 0
+        # An SSE boundary can split a run of terminal punctuation.
+        if not final and sentence.end() == len(candidate) and len(self._pending) < _TRANSLATION_ECHO_LIMIT:
+            return None
+        return padding + sentence.end()
+
+    def feed(self, text, *, final=False):
+        if self._done:
+            return text
+        emitted = ""
+        if not self._preceding_length and not self._pending:
+            # Stream the first line immediately. Keep the paragraph separator
+            # with the candidate until we know if there is a second paragraph.
+            start = 0 if self._first else len(text) - len(text.lstrip())
+            first, newline, rest = text[start:].partition("\n")
+            self._first += first
+            if len(self._first) > _TRANSLATION_ECHO_LIMIT:
+                self._done = True
+                return text
+            if not newline:
+                return text
+            emitted, text = text[:start] + first, newline + rest
+            self._first = self._first.rstrip()
+
+        self._pending += text
+        consumed = self._copy_length(final)
+        if consumed is None:
+            return emitted
+        self._done = True
+        if consumed:
+            self.rewind = self._preceding_length
+        return emitted + self._pending[consumed:]
 
 
 def _leading_translation_candidates(segment_lead):
@@ -1556,6 +1664,24 @@ def separate_spoken(text, policy, *, singsing=False):
     # 分段之前先剥掉整轮说明（含独占行）：有说明与没说明的分段结果必须一致。
     text = strip_turn_instructions(text)
     translate = policy.language != "zh" and policy.foreign_text_mode == "translation"
+    if not translate or "reply" not in text.casefold():
+        return _separate_voice_block(text, policy, singsing=singsing, translate=translate)
+
+    # Match only inside each reply target, keeping the routing tags and offsets.
+    boundaries = [tag.span() for tag in _REPLY_TARGET_TAG_RE.finditer(mask_markdown_code(text))]
+    boundaries.append((len(text), len(text)))
+    visible, spoken, cursor = _VisibleText(), [], 0
+    for start, end in boundaries:
+        if start > cursor:
+            body, spans = _separate_voice_block(text[cursor:start], policy, singsing=singsing, translate=True)
+            spoken.extend((visible.length + pos, speech) for pos, speech in spans)
+            visible.add(body)
+        visible.add(text[start:end])
+        cursor = end
+    return "".join(visible.parts), tuple(spoken)
+
+
+def _separate_voice_block(text, policy, *, singsing, translate):
     bilingual = policy.language != "zh" and policy.foreign_text_mode == "bilingual"
     full_scope = policy.conversion_scope == "full"
     matches = _voice_matches(mask_markdown_code(text))
@@ -1566,10 +1692,19 @@ def separate_spoken(text, policy, *, singsing=False):
         if rebound is not None:
             text = rebound
             matches = _voice_matches(mask_markdown_code(text))
+
+    def visible_prose(raw, translation_tag):
+        body = _body_text(raw, singsing=singsing)
+        if translate and translation_tag and not _SINGING_STYLE.search(translation_tag.group("attrs") or ""):
+            return TranslationEchoFilter().feed(body, final=True)
+        return body
+
     visible, spoken, cursor = _VisibleText(), [], 0
-    prev_was_following_translation = False
+    translation_tag = None
     for index, match in enumerate(matches):
-        body_before = _body_text(text[cursor:match.start()], singsing=singsing)
+        body_before = visible_prose(text[cursor:match.start()], translation_tag)
+        prev_was_following_translation = translation_tag is not None
+        translation_tag = None
         raw_speech = _voice_payload(text, match, singsing=singsing)
         speech = raw_speech.strip()
         tag_cue = extract_voice_delivery_cue(match.group("attrs"))
@@ -1598,13 +1733,12 @@ def separate_spoken(text, policy, *, singsing=False):
                 if speech:
                     spoken.append((visible_start + min(body_cut, max(len(body_before) - 1, 0)), speech))
                 cursor = match.end() + consumed
-                prev_was_following_translation = False
                 continue
             visible.add(body_before)
             if speech:
                 spoken.append((visible.length, speech))
             cursor = match.end()
-            prev_was_following_translation = True
+            translation_tag = match
             continue
 
         if translate and full_scope and speech and _is_boundary_only(lead_segment):
@@ -1618,7 +1752,6 @@ def separate_spoken(text, policy, *, singsing=False):
                 visible.add(body_before)
                 spoken.append((visible_start + min(anchor, max(len(body_before) - 1, 0)), speech))
                 cursor = match.end()
-                prev_was_following_translation = False
                 continue
 
         if speech:
@@ -1643,8 +1776,9 @@ def separate_spoken(text, policy, *, singsing=False):
         # wrapper is the copy kept because it is the one being voiced.
         repeated = _restatement(speech, lead_prose, text[match.end():]) if lead_prose else 0
         cursor = match.end() + repeated
-        prev_was_following_translation = bool(bilingual and _has_chinese_translation(lead_prose, speech=speech))
-    visible.add(_body_text(text[cursor:], singsing=singsing))
+        if bilingual and _has_chinese_translation(lead_prose, speech=speech):
+            translation_tag = match
+    visible.add(visible_prose(text[cursor:], translation_tag))
     return "".join(visible.parts), tuple(spoken)
 
 

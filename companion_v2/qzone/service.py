@@ -19,7 +19,8 @@ from companion_v2.capabilities.models import CapabilityDesiredState
 from companion_v2.capabilities.repositories import CapabilityRepository
 from companion_v2.configuration.models import ConfigurationError
 from companion_v2.execution.models import TaskError, digest, encode, require, stamp
-from companion_v2.foundation.refs import OperationRef, VersionRef
+from companion_v2.foundation.refs import OperationRef, ScopeKind, VersionRef
+from companion_v2.identity_policy.repository import PersistentIdentityDirectory
 from companion_v2.qzone import feed as feed_reader
 from companion_v2.qzone import protocol as P
 from companion_v2.qzone.comments import DEFAULT_LEAK_PATTERNS
@@ -28,9 +29,10 @@ from companion_v2.qzone.media import DEFAULT_MEDIA_BUDGET_SECONDS, DEFAULT_MEDIA
 from companion_v2.qzone.capability import (COMMENT_ACTION, EXTENSION, LIKE_ACTION, MAX_REFERENCES_PER_SCOPE,
     PUBLISH_ACTION, PUBLISH_CONVERSATION_CHANGED, READ_ACTION, REFERENCE_TTL_MINUTES,
     has_publish_consent_in_other_conversation, package_descriptor)
-from companion_v2.qzone.policy import (LOCAL_TIMEZONE, QzoneRuntimeStore, action_reason, block_reason,
+from companion_v2.qzone.policy import (LOCAL_TIMEZONE, QzoneRuntimeStore, action_reason, active_hours_pause_reason, block_reason,
     clear_failure, life_publish_daily_limit_reached, life_publish_pause_reason, local_day, note_action,
     note_failure, note_publish, publish_reason, topic_reason)
+from companion_v2.qzone.provisioning import INVOKE_CAPABILITY
 from companion_v2.qzone.references import COMMENT, LIKE, QzoneReferenceStore
 from companion_v2.qzone.images import image_batch
 from companion_v2.qzone.agenda_link import (APPLIED, DISMISSED, MAX_PENDING, SuggestionStore)
@@ -196,6 +198,9 @@ class QzoneService:
         self.references = references or QzoneReferenceStore(ttl_minutes=REFERENCE_TTL_MINUTES,
                                                             capacity=MAX_REFERENCES_PER_SCOPE)
         self.store = QzoneRuntimeStore(runtime)
+        # Keep only the latest batch of short-lived references per role. Friend
+        # posts never enter the publish materials or the persistent role state.
+        self._auto_feeds = {}
         self.operations = OperationRepository(runtime)
         self.capabilities = CapabilityRepository(runtime)
         # Pending agenda suggestions: recorded here, written back by the agenda domain.
@@ -332,7 +337,11 @@ class QzoneService:
             settings_error = str(error)
         else:
             settings_error = ""
+        gate = state.life_gate
+        gate_status = {key: gate.get(key) for key in ("at", "choice", "tier", "reason")} if (
+            gate.get("window") == context.key) else {}
         return {"settings": settings, "settings_error": settings_error,
+                "life_gate": gate_status,
                 "blocked_reason": block_reason(state, at=at), "auth_status": state.last_auth_status,
                 # The one source of truth for the page's credential row: read from
                 # the transport at call time, so a refresh-and-report response can
@@ -345,9 +354,7 @@ class QzoneService:
                 "agenda_suggestions": [item.summary() for item in self.agenda_suggestions(context)]}
 
     def _update_state(self, context, transform, *, at):
-        owner = owner_key(context)
-        with self.runtime.transaction():
-            return self.store.write(owner, transform(self.store.read(owner)), at=at)
+        return self.store.update(owner_key(context), transform, at=at)
 
     async def _credential(self, context, at, *, refresh: bool = False):
         account_id = str(getattr(getattr(context, "scope", None), "account_id", "") or "").strip()
@@ -583,6 +590,62 @@ class QzoneService:
                                           next_state=OperationState.UNKNOWN, observed_at=at))
 
     # ---- operations ---------------------------------------------------
+
+    def _auto_feed_target(self, contexts, at):
+        identities = PersistentIdentityDirectory(self.runtime)
+        for context in contexts:
+            if context.scope.kind is not ScopeKind.PRIVATE:
+                continue
+            settings = self.configuration(context, at)
+            if not settings.get("enabled") or not settings.get("auto_feed_enabled"):
+                continue
+            try:
+                self._require_capability(context, READ_ACTION)
+                require(identities.authorize(context.actor, scope=context.scope,
+                                             capability=INVOKE_CAPABILITY, observed_at=at))
+            except TaskError:
+                continue
+            if (block_reason(self.state(context), at=at)
+                    or active_hours_pause_reason(settings, at, timezone_name=self.role_timezone(context))
+                    or self._rest_pause_reason(context, at)):
+                return None
+            if self.store.claim_check(owner_key(context), "auto_feed", at=at,
+                                      interval_minutes=settings["auto_feed_interval_minutes"]):
+                return context
+            return None
+        return None
+
+    async def browse_friends_if_due(self, contexts, *, at):
+        """One authorized private window per owner, independently of publish consent."""
+        context = await asyncio.to_thread(self._auto_feed_target, contexts, at)
+        if context is None:
+            return None
+        owner = owner_key(context)
+        try:
+            feed = await self.scan(context, scope="friends", detail=False)
+        except TaskError as error:
+            self._auto_feeds[owner] = (context.key, at, (), error.code)
+            raise
+        tokens = tuple(item["post_ref"] for item in feed["items"])
+        self._auto_feeds[owner] = (context.key, at, tokens, "")
+        return len(tokens)
+
+    def recent_auto_feed(self, context, at):
+        owner = owner_key(context)
+        batch = self._auto_feeds.get(owner)
+        if not batch or batch[0] != context.key:
+            return {}
+        _, checked_at, tokens, error = batch
+        result = {"at": stamp(checked_at), "count": len(tokens), "error": error}
+        try:
+            result["items"] = [
+                self.references.resolve(token, owner_key=owner, scope_key=context.key, at=at).summary()
+                for token in tokens
+            ]
+        except TaskError:
+            # Expired or evicted references require a fresh manual scan.
+            pass
+        return result
 
     async def scan(self, context, *, scope="friends", limit=None, detail=False,
                    media_budget_seconds=None, media_max_concurrency=None):
@@ -891,6 +954,9 @@ class QzoneService:
             return pause
         if not settings.get("life_publish_respect_sleep", True):
             return ""
+        return self._rest_pause_reason(context, at, rest=rest)
+
+    def _rest_pause_reason(self, context, at, *, rest=None):
         if rest_gate.active_sleep_execution(self.runtime, context, now=at)["resting"]:
             return "role_sleeping"
         if rest is None:

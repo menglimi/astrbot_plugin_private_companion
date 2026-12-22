@@ -115,16 +115,17 @@ _CORE_QUESTIONS: dict[str, dict[str, Any]] = {
     "media_request": {
         "type": "choice",
         "instructions": (
-            "判断用户本轮是否明确要求特定媒体形态。要求看看角色外貌、发型或穿搭选 image_gen。"
+            "按用户明确要求选择媒体。聊天、提问、讨论语音功能默认 none。要求看看角色外貌、发型或穿搭选 image_gen。"
             "按附图创作（如“cos一下这个”“按这张图画”）选 image_gen，修改原图（如“帮我改一下这张图”）选 image_edit。"
             "纯反应表情包、斗图和无文字裸图绝不判 image_gen。明确要求用表情包 cos/按这个画/改图时选 image_gen 或 image_edit。"
             "口头打趣（如“有高马尾摸吗？”）、查看文字（如“看看这段代码”）、无图指代的“继续/好啊/可以”及非唱歌惯用语选 none。"
         ),
         "criteria": {
-            "none": "普通聊天、纯反应表情包、裸图、玩笑“有高马尾摸吗”、文字“看看这段代码”或无明确媒体要求。",
-            "text_only": "明确要求只用文字回复、不要发语音或音频。",
-            "voice": "明确要求发语音、ASMR、耳语/哄睡音频、念/读出来或听对方声音说话。",
-            "voice_sing": "明确且非否定地要求唱歌或哼唱一段（不含“唱双簧/唱衰”等比喻）。",
+            "none": "普通聊天、询问“怎么都不发语音？”、纯反应表情包、裸图或无明确媒体要求。",
+            # Laya encodes the label too. "text_only" attracts ordinary text inputs.
+            "opt_out": "不方便听语音，只发文字，打字就好，不要语音。",
+            "voice": "想听声音、用语音说给我听、读出来、ASMR、耳语哄睡。",
+            "voice_sing": "明确要求唱歌或哼唱。否定句和“唱双簧”“唱衰”等惯用语选 none。",
             "image_gen": "画图/自拍/cos/换装/风格化展示，看看你扎高马尾、看看你今天穿什么。纯反应表情包不选此项。",
             "image_edit": "修改、重画附图/表情包/刚生成的图，如“帮我改一下这张图”。",
             "sticker": "明确要求发一张表情包、梗图、反应图或斗图贴纸。",
@@ -786,12 +787,15 @@ def parse_turn_intent_bundle(
         if head not in answers:
             continue
         choice = _extract_choice(answers.get(head))
-        if choice is None or choice not in HEAD_CHOICES[head]:
-            continue
         if asked_questions is not None:
             criteria = (asked_questions.get(head) or {}).get("criteria")
             if isinstance(criteria, Mapping) and choice not in criteria:
                 continue
+        # Validate the model-facing label first, then keep the v1 bundle vocabulary.
+        if head == "media_request" and choice == "opt_out":
+            choice = "text_only"
+        if choice is None or choice not in HEAD_CHOICES[head]:
+            continue
         parsed[head] = choice
         evaluated.append(head)
 

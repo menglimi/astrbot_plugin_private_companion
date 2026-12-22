@@ -49,6 +49,7 @@ class QzoneRuntimeState:
     recent_publish_texts: tuple = ()
     recent_publish_media: tuple = ()
     last_material_fingerprint: str = ""
+    life_gate: dict = field(default_factory=dict)
 
     @classmethod
     def restore(cls, value):
@@ -74,7 +75,8 @@ class QzoneRuntimeState:
                                                (value.get("recent_publish_texts") or ()))[:RECENT_PUBLISH_TEXTS],
                    recent_publish_media=tuple(str(item) for item in
                                               (value.get("recent_publish_media") or ()))[-RECENT_PUBLISH_TEXTS:],
-                   last_material_fingerprint=str(value.get("last_material_fingerprint") or "")[:128])
+                   last_material_fingerprint=str(value.get("last_material_fingerprint") or "")[:128],
+                   life_gate=dict(value["life_gate"]) if isinstance(value.get("life_gate"), dict) else {})
 
     def document(self):
         return asdict(self)
@@ -144,6 +146,10 @@ def life_publish_pause_reason(settings, at, *, timezone_name=None):
         return "publish_disabled"
     if not settings.get("life_publish_enabled"):
         return "life_publish_disabled"
+    return active_hours_pause_reason(settings, at, timezone_name=timezone_name)
+
+
+def active_hours_pause_reason(settings, at, *, timezone_name=None):
     key = "life_publish_active_hours"
     start, end = parse_life_publish_active_hours(settings.get(key, DEFAULTS[key]))
     local = at.astimezone(_resolve_timezone(timezone_name))
@@ -381,6 +387,25 @@ class QzoneRuntimeStore:
         except (ValueError, TypeError):
             return QzoneRuntimeState()
 
+    def update(self, owner_key, transform, *, at):
+        """Merge a background result into the latest state, including other actions."""
+        with self.runtime.transaction():
+            return self.write(owner_key, transform(self.read(owner_key)), at=at)
+
+    def claim_check(self, owner_key, kind, *, at, interval_minutes=None, timezone_name=None):
+        """Reserve a timed read or a once-per-role-day review before starting I/O."""
+        with self.runtime.transaction():
+            state = self.read(owner_key)
+            last = _moment(state.last_action_at.get(kind))
+            if last is not None:
+                if interval_minutes is not None:
+                    if at - last < timedelta(minutes=interval_minutes):
+                        return False
+                elif local_day(last, timezone_name) >= local_day(at, timezone_name):
+                    return False
+            self.write(owner_key, note_action(state, kind=kind, at=at), at=at)
+            return True
+
     def write(self, owner_key, state, *, at):
         view_id = self.view_id(owner_key)
         with self.runtime.transaction() as connection:
@@ -394,5 +419,5 @@ class QzoneRuntimeStore:
 
 __all__ = ["COOLDOWN_STEPS", "KIND", "QzoneRuntimeState", "QzoneRuntimeStore",
            "SHORT_TEXT_SIMILARITY_CHARS", "SIMILARITY_RATIO", "SIMILARITY_THRESHOLD",
-           "action_reason", "block_reason", "clear_failure", "ngram_shared", "note_action", "note_failure",
+           "action_reason", "active_hours_pause_reason", "block_reason", "clear_failure", "ngram_shared", "note_action", "note_failure",
            "note_material_fingerprint", "note_publish", "publish_reason", "topic_reason"]

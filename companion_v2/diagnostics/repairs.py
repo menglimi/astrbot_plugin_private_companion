@@ -90,6 +90,8 @@ class RepairProposalService:
                 query = report.query
                 if query is None or query.target is None:
                     raise DiagnosticError("repair_configuration_evidence_required", "proposal needs a current configuration check")
+                if query.field_ids and not set(detached).issubset(query.field_ids):
+                    raise DiagnosticError("repair_configuration_evidence_required", "inspect the requested fields before proposing changes")
                 if any(r.code == "local_check_budget_exceeded" for r in report.results):
                     raise DiagnosticError("repair_evidence_incomplete", "timed-out checks cannot support a repair")
                 snapshot = self._authorize(context, query.target, query.group_id, write=True)
@@ -109,6 +111,11 @@ class RepairProposalService:
                                "after": {"value": preview.after[key].value, "explicit": preview.after[key].explicit},
                                "unit": "fraction_0_to_1" if definitions[key].kind.value == "probability" else definitions[key].kind.value}
                          for key in changed_keys}
+                check = next(result for result in report.results if result.check.check_id == "configuration")
+                inspected = json.loads(check.details_json)["fields"]
+                for key, change in delta.items():
+                    if "host_fallback" in inspected.get(key, {}):
+                        change["before"]["host_fallback"] = inspected[key]["host_fallback"]
                 review = {"mode": "repair_proposal", "proposal_id": proposal_id, "proposal_revision": 1,
                           "target": query.target.document(), "group_id": query.group_id,
                           "original_role": asdict(context.role_binding), "schema_version": snapshot.schema_version,

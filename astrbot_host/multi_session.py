@@ -773,6 +773,9 @@ class MultiHostSession:
             wake_port=self._wake_snapshot,
             presence_port=MultiPresence(self))
         self.application = self.host.application
+        self.application.diagnostics.role_fallbacks[GROUP + ".group_talk_value"] = (
+            lambda: self._resolve_group_talk_value({})
+        )
         self.application.group_roster = self.group_roster
         self.application.host_context = native_context
         from companion_v2.conversation.history_compaction import GroupTopicCardCache

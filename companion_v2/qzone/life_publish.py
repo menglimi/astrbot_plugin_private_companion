@@ -121,6 +121,7 @@ class LifeDraft:
     image_prompt: str = ""
     include_character: bool = False
     fallback_text: str = ""
+    skipped: bool = False
 
 
 def _moment(value):
@@ -176,6 +177,34 @@ def should_attempt(settings, draw):
     if probability >= 1:
         return True
     return draw < probability
+
+
+def retry_interval(settings):
+    try:
+        minutes = int(settings.get("life_publish_retry_minutes") or 30)
+    except (TypeError, ValueError):
+        minutes = 30
+    return timedelta(minutes=min(24 * 60, max(5, minutes)))
+
+
+def review_due(settings, state, *, context_key, at, timezone_name, diaries, activities):
+    """Give a sustained JEV skip a second opinion, never a forced publication."""
+    previous = state.life_gate
+    if (not settings.get("life_publish_review_enabled", True)
+            or settings.get("qzone_gate_engine") != "auto_jev"
+            or previous.get("window") != context_key or previous.get("tier") not in ("jev", "review")
+            or previous.get("choice") != "skip"):
+        return False
+    since = _moment(previous.get("skipped_since"))
+    if since is None or at < since + retry_interval(settings):
+        return False
+    reviewed = _moment(state.last_action_at.get("life_publish_review"))
+    if reviewed and local_day(reviewed, timezone_name) >= local_day(at, timezone_name):
+        return False
+    return bool(diaries) or any(
+        item.get("state") in ("active", "completed") and item.get("kind") != "sleep"
+        for item in activities
+    )
 
 
 def publish_preflight_reason(state, settings, *, at, day=None, timezone_name=None):
@@ -730,6 +759,11 @@ def build_request(profile, diary, *, now, style="", recent_publish_texts=(),
                   "只取材于你真实经历或正在进行的日常，不编造未发生的事，不提 AI、模型、插件或提示词，"
                   "不写系统说明，不把未发生的计划写成已发生。")
 
+    system += (
+        '\n一句小事也值得分享。先核对有没有一个真实、新鲜、可以公开的细节。'
+        '如果只有空泛心情、例行作息、未发生的计划、私密内容或已发过的同一件事，'
+        '直接返回 {"skip":true}，无需配图或凑文案。此时优先使用这个格式。'
+    )
     from companion_v2.sources.privacy import redact_public_text
 
     facts = profile_line(profile)
@@ -761,7 +795,7 @@ def build_request(profile, diary, *, now, style="", recent_publish_texts=(),
         fragments.append("最近生活活动（completed/active 为真实经历或正在进行；planned/paused/cancelled 未完成，不要写成已完成）：\n" + activity_block)
     schedule_block = _schedules_block(schedules)
     if schedule_block:
-        fragments.append("角色近期日程安排（参考时间与事件；尚未到时间或未发生的计划不要写成已经经历过）：\n" + schedule_block)
+        fragments.append("角色近期日程安排（仅作时间背景，只有日记或实际活动确认的经历才能写，未发生的计划不能当作事实）：\n" + schedule_block)
     recent_block = _recent_posts_block(recent_publish_texts)
     if recent_block:
         fragments.append("最近已经发过的说说（请避开重复的话题、句式和用词，写点新的日常）：\n" + recent_block)
@@ -798,7 +832,7 @@ def build_request(profile, diary, *, now, style="", recent_publish_texts=(),
             else "按上面篇幅档位写的空间说说正文"
         )
         fragments.append(
-            "请先从上面的日记、生活活动或日程中挑一个具体且真实发生/正在经历的时刻，"
+            "请先从上面的日记或生活活动中挑一个具体且真实发生/正在经历的时刻，"
             "围绕这【同一个事件】决定是否配图（" + "、".join(sources) + "），确保文案与配图画面互补一致。\n"
             + slot_note + "\n"
             "只输出一个 JSON 对象，不要 Markdown 代码块或额外解释，字段固定为：\n"
@@ -864,6 +898,8 @@ def parse_plan(raw, *, allowed_album_ids=(), allow_generate=False, allow_photo_o
         data = json.loads(stripped)
     except (TypeError, ValueError):
         data = None
+    if isinstance(data, dict) and data.get("skip") is True:
+        return LifeDraft(text="", skipped=True)
     if isinstance(data, dict) and "text" in data:
         event_summary = _clean(data.get("event_summary"), 200)
         image_source = str(data.get("image_source") or "none").strip().lower()
@@ -914,5 +950,6 @@ __all__ = ["ATTEMPT_KEY", "Decision", "KIND", "LENGTH_RHYTHMS", "LENGTH_SLOTS", 
            "LifeDraft", "MAX_STYLE_CHARS", "MAX_TEXT_CHARS", "SCENE", "STYLE_PRESETS", "TOPIC",
            "TOPIC_CONFIDENCE", "build_request", "choose_length_slot", "decide", "operation_key",
            "parse_draft", "parse_plan", "profile_line", "publish_preflight_reason", "should_attempt",
+           "retry_interval", "review_due",
            "CadenceGuidance", "RETRY_KEY", "build_concise_trim_request", "cadence_profile",
            "has_material_delta", "looks_like_ai_diary_essay", "material_fingerprint", "voice_block"]
