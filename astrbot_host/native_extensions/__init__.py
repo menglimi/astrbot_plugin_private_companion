@@ -30,7 +30,8 @@ from companion_v2.sources.models import GovernanceState, SourceRecord
 logger = logging.getLogger(__name__)
 
 from .discovery import discover
-from .image_native.types import DAILY_OUTFIT_CALL_ID, NativeImageError
+from .image_native.references import EDIT_REFERENCE_ROLES
+from .image_native.types import DAILY_OUTFIT_CALL_ID, MAX_REFERENCE_IMAGES, NativeImageError
 from .images import IMAGE_ACTIONS, ImageReferenceLease, image_result_handler
 from .image_settings import read_image_settings
 from .content import ACTIONS as CONTENT_ACTIONS, ContentConsumer
@@ -864,9 +865,44 @@ class NativeExtensionRegistry(AstrBotToolPort):
         persona = await self.persona_guard(context.scope, context.role_binding)
         return persona["prompt"]
 
-    async def generate_outfit_image(self, run, prompt, identity):
+    @staticmethod
+    def _normalize_extra_references(extra_references, *, identity=None):
+        if not extra_references:
+            return ()
+        seen = {identity} if isinstance(identity, str) and identity else set()
+        max_extra = MAX_REFERENCE_IMAGES - (1 if seen else 0)
+        normalized = []
+        for entry in extra_references:
+            if isinstance(entry, str):
+                asset_id, role = entry, "outfit"
+            elif isinstance(entry, (tuple, list)) and len(entry) == 2:
+                asset_id, role = entry
+            else:
+                continue
+            if (not isinstance(asset_id, str) or not asset_id.strip()
+                    or not isinstance(role, str) or role not in EDIT_REFERENCE_ROLES):
+                continue
+            clean_id = asset_id.strip()
+            if clean_id in seen:
+                continue
+            seen.add(clean_id)
+            normalized.append((clean_id, role))
+            if len(normalized) >= max_extra:
+                break
+        return tuple(normalized)
+
+    async def generate_outfit_image(self, run, prompt, identity, *, outfit_references=()):
+        extra = (
+            ((outfit_references, "outfit"),)
+            if isinstance(outfit_references, str)
+            else tuple((asset_id, "outfit") for asset_id in (outfit_references or ()))
+        )
         return await self.generate_role_image(
-            run, prompt, identity, invocation_id=run.task.spec.request_ref, call_id=DAILY_OUTFIT_CALL_ID)
+            run, prompt, identity,
+            invocation_id=run.task.spec.request_ref,
+            call_id=DAILY_OUTFIT_CALL_ID,
+            extra_references=extra,
+        )
 
     def outfit_generation_prompt(self, spec, result, content_hash):
         context = spec.context
@@ -885,17 +921,36 @@ class NativeExtensionRegistry(AstrBotToolPort):
         return None
 
     async def generate_role_image(self, run, prompt, identity, *, invocation_id, call_id,
-                                  on_dispatch=None, subject_mode=None):
+                                  on_dispatch=None, subject_mode=None, extra_references=()):
         context = run.task.spec.context
-        declaration = self.role_image_route(context, identity)
+        normalized_extra = self._normalize_extra_references(extra_references, identity=identity)
+        route_anchor = identity or (normalized_extra[0][0] if normalized_extra else None)
+        declaration = self.role_image_route(context, route_anchor)
         if declaration is None:
             code = "daily_outfit_image_unavailable" if call_id == DAILY_OUTFIT_CALL_ID else "proactive_image_route_unavailable"
             raise TaskError(code, "the role has no active Image route")
         arguments = {"prompt": prompt}
-        if isinstance(subject_mode, str) and subject_mode in ("character", "scene_only", "edit_preserve"):
-            arguments["subject_mode"] = subject_mode
+        effective_subject_mode = subject_mode
+        if (effective_subject_mode is None and not identity and normalized_extra
+                and call_id == DAILY_OUTFIT_CALL_ID):
+            effective_subject_mode = "character"
+        if isinstance(effective_subject_mode, str) and effective_subject_mode in ("character", "scene_only", "edit_preserve"):
+            arguments["subject_mode"] = effective_subject_mode
         if declaration.descriptor.tool.action == "image.edit":
-            arguments.update(reference_ids=[identity], reference_indices=[], reference_roles=["identity"])
+            reference_ids = []
+            reference_roles = []
+            if identity:
+                reference_ids.append(identity)
+                reference_roles.append("identity")
+            for asset_id, role in normalized_extra:
+                reference_ids.append(asset_id)
+                reference_roles.append(role)
+            if reference_ids:
+                arguments.update(
+                    reference_ids=reference_ids,
+                    reference_indices=[],
+                    reference_roles=reference_roles,
+                )
         if on_dispatch is None:
             run.begin_effect()
         invocation = ExternalToolInvocation(invocation_id, run.task.task_id, call_id,
