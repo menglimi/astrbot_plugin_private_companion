@@ -26,9 +26,15 @@ STATE_PROJECTION_STYLES = frozenset({
 })
 EMBODIED_PROSE_MAX_CHARS = 110
 
+ROLE_STATE_CROSS_TURN_ANTI_REPETITION_INSTRUCTION = (
+    "若同一持续状态（如刚醒犯困、有点饿、正忙等）在最近几轮对话里已经带过，"
+    "后续连续回复切勿反复用相似句式开头或结尾复读，优先紧扣当下聊天内容自然接话。"
+)
+
 EMBODIED_PROSE_STATE_INSTRUCTION = (
     "role_state 中的 embodied_prose 是角色自身此刻的身体感受与心绪底色（并非用户处境）；"
     "让它化作说话时的自然语气、松紧与温度，只在这轮话题自然触及时轻带一句，不必原样照念状态。"
+    + ROLE_STATE_CROSS_TURN_ANTI_REPETITION_INSTRUCTION
 )
 
 _SLEEP_EXECUTION_STATES = frozenset({"awake", "sleeping", "interrupted"})
@@ -276,6 +282,9 @@ class EmbodiedProseStateProjectionPolicy:
             "projection_style": self.name,
             "embodied_prose": prose,
         }
+        raw_revision = simulation.get("revision")
+        if type(raw_revision) is int and raw_revision >= 0:
+            projected["revision"] = raw_revision
         sleep_exec = simulation.get("sleep_execution")
         if isinstance(sleep_exec, Mapping):
             exec_state = sleep_exec.get("state")
@@ -312,6 +321,7 @@ __all__ = [
     "DEFAULT_STATE_PROJECTION_STYLE",
     "EMBODIED_PROSE_MAX_CHARS",
     "EMBODIED_PROSE_STATE_INSTRUCTION",
+    "ROLE_STATE_CROSS_TURN_ANTI_REPETITION_INSTRUCTION",
     "EmbodiedProseStateProjectionPolicy",
     "STATE_PROJECTION_REGISTRY",
     "STATE_PROJECTION_STYLES",

@@ -100,6 +100,9 @@ def _decide(command, context, session):
     reset = application.reset_conversation_window(window, reset_id=reset_id)
     if reset.failure is not None:
         return f"未执行：会话窗口重置失败（{_failure_reason(reset.failure)}），记忆没有清理。", False
+    if not reset.unwrap().get("replayed"):
+        from .core_reply_zone_c_delta import invalidate_zone_c_delta_tracker
+        invalidate_zone_c_delta_tracker(application, window=window)
     batches = len(reset.unwrap().get("batches") or ())
     cleared = management.clear(context, expected_revision_token=token,
                                operation_key="chat-reset-" + digest([window.key, token]))

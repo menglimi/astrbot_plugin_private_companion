@@ -106,6 +106,9 @@ async def observe_context_reset(controller, event):
             else:
                 async with session._intake[target.target_id]:
                     result = require(session.application.reset_conversation_window(window, reset_id=reset_id))
+                    if not result.get("replayed"):
+                        from .core_reply_zone_c_delta import invalidate_zone_c_delta_tracker
+                        invalidate_zone_c_delta_tracker(session.application, window=window)
             event.set_extra(OBSERVED_MARKER, True)
         return Outcome.success(result)
     except Exception as error:
