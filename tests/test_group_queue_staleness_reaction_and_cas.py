@@ -668,6 +668,25 @@ class ReactionStalenessBudgetTests(unittest.IsolatedAsyncioTestCase):
 
 
 class AsyncCasGcAndRecallCondenserStubTests(unittest.IsolatedAsyncioTestCase):
+    def test_cas_write_after_metadata_scan_survives_until_scope_reset(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cas = PersistentToolResultCAS(tmpdir, async_gc=False, wall_clock=lambda: 100.0)
+            store = ToolResultHandleStore(persistent_store=cas)
+            original_sweep = cas._sweep_orphan_blobs
+            entries = []
+
+            def write_then_sweep(referenced):
+                entries.append(store.put("late result", tool_name="lookup", scope="g:1"))
+                return original_sweep(referenced)
+
+            cas._sweep_orphan_blobs = write_then_sweep
+            cas.gc(force=True)
+            cas._sweep_orphan_blobs = original_sweep
+            entry = entries[0]
+            self.assertIsNotNone(cas.get(entry.handle_id, scope="g:1"))
+            self.assertEqual(cas.clear_scope("g:1"), 1)
+            self.assertFalse((cas.blobs_dir / f"{entry.sha256}.txt").exists())
+
     async def test_async_cas_gc_never_blocks_event_loop_and_reclaims_off_loop(self):
         now_wall = [1_700_000_000.0]
         gc_started = asyncio.Event()

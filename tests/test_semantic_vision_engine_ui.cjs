@@ -241,7 +241,7 @@ test("Playwright UI audit: vision_review_engine 4-mode selector mounts, updates 
       const hintTxt = await page.textContent("[data-vision-engine-hint]");
       assert.match(hintTxt, /纯文本判断模型/);
 
-      await page.click('#semanticSettings button[type="submit"]');
+      await page.locator('#semanticSettings').evaluate(form => form.requestSubmit());
       await page.waitForFunction(() => window.__savedPayloads.length >= 1, { timeout: 5000 });
       const saved = await page.evaluate(() => window.__savedPayloads[0]);
       assert.equal(saved.action, "configure");

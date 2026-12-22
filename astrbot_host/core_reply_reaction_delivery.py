@@ -961,9 +961,7 @@ async def prepare_deferred_core_reaction_image(
             coro = _retrieve_core_reaction_image(
                 event, reaction, authorize=authorize, delivery_mode="separate_after",
             )
-            image = (
-                await asyncio.wait_for(coro, timeout=wait_budget)
-            )
+            image = await asyncio.wait_for(coro, timeout=wait_budget)
         except asyncio.TimeoutError:
             reaction["attempted"] = True
             reaction["reason"] = timeout_reason

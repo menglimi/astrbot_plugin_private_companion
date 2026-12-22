@@ -533,12 +533,12 @@ class NativeImageSubjectLabelPipelineTests(unittest.IsolatedAsyncioTestCase):
 
         # Dual character references bind exact image order, lock-face-not-clothes default, and subject labels.
         dual_prompt = _prompt_with_reference_roles("两人并肩看雪", (ref_main, ref_co))
-        self.assertIn("image 1 = identity (character identity and fixed appearance only; subject: 林小满)", dual_prompt)
+        self.assertIn(f"image 1 = identity ({_REFERENCE_ROLE_INSTRUCTIONS['identity']}; subject: 林小满)", dual_prompt)
         self.assertIn(
             f"image 2 = co_character ({_REFERENCE_ROLE_INSTRUCTIONS['co_character']}; subject: 陆沉舟)",
             dual_prompt,
         )
-        self.assertIn("follow the prompt for clothing/outfit rather than copying the reference outfit", dual_prompt)
+        self.assertIn("use the clothing described in the prompt", dual_prompt)
         self.assertTrue(dual_prompt.endswith("User request:\n两人并肩看雪"))
 
         # Explicit outfit_lock="reference" on co_character locks its reference outfit as requested.
@@ -554,8 +554,8 @@ class NativeImageSubjectLabelPipelineTests(unittest.IsolatedAsyncioTestCase):
 
         # Mixed inbound (no subject_label) + co_character (with subject_label): no empty subject suffix.
         mixed_prompt = _prompt_with_reference_roles("模仿动作合影", (ref_inbound, ref_co))
-        self.assertIn("image 1 = pose (body pose, gestures and framing reference only)", mixed_prompt)
-        self.assertNotIn("image 1 = pose (body pose, gestures and framing reference only; subject:", mixed_prompt)
+        self.assertIn(f"image 1 = pose ({_REFERENCE_ROLE_INSTRUCTIONS['pose']})", mixed_prompt)
+        self.assertNotIn(f"image 1 = pose ({_REFERENCE_ROLE_INSTRUCTIONS['pose']}; subject:", mixed_prompt)
         self.assertIn(
             f"image 2 = co_character ({_REFERENCE_ROLE_INSTRUCTIONS['co_character']}; subject: 陆沉舟)",
             mixed_prompt,
@@ -782,7 +782,7 @@ class NativeImageSubjectLabelPipelineTests(unittest.IsolatedAsyncioTestCase):
             out = await online.execute(inv, resolved_refs, AsyncMock())
         self.assertEqual(len(out.images), 1)
         self.assertEqual(len(sent_prompts), 1)
-        self.assertIn("image 1 = identity (character identity and fixed appearance only; subject: 林小满)", sent_prompts[0])
+        self.assertIn(f"image 1 = identity ({_REFERENCE_ROLE_INSTRUCTIONS['identity']}; subject: 林小满)", sent_prompts[0])
         self.assertIn(
             f"image 2 = co_character ({_REFERENCE_ROLE_INSTRUCTIONS['co_character']}; subject: 陆沉舟)",
             sent_prompts[0],

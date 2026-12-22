@@ -268,6 +268,8 @@ class WireCompactionRuntime:
 
     async def shutdown_warm_compaction(self) -> None:
         await self.warm_coordinator.shutdown()
+        if self.persistent_store is not None:
+            await self.persistent_store.await_pending_gc()
 
     def discard_scope(self, scope: str) -> None:
         """Drop active compaction state before the reset hook starts disk cleanup."""
