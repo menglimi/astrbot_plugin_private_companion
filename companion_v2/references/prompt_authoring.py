@@ -347,6 +347,22 @@ def extract_appearance_tags(
     return _dedupe_tags(extracted)[:max_tags]
 
 
+_PERSONA_CHARACTER_TAG_RE = re.compile(
+    r"角色\s*[Tt][Aa][Gg]\s*[：:]?\s*[「『\"']([^」』\"'\n]{1,120})[」』\"']"
+)
+
+
+def extract_persona_character_tag(persona: str, *, max_chars: int = 24000) -> str:
+    """读取 persona 里显式写出的「角色 tag「...」」整句（不按 4000 字截断）。"""
+    if not isinstance(persona, str) or not persona:
+        return ""
+    match = _PERSONA_CHARACTER_TAG_RE.search(persona[:max_chars])
+    if not match:
+        return ""
+    tag = " ".join(match.group(1).split())[:120]
+    return tag.replace("\\\\", "\\")
+
+
 def compact_visual_persona(persona: str, *, max_chars: int = MAX_VISUAL_PERSONA_CHARS) -> str:
     """Strip bloated system/chat rules from persona, keeping only concise visual cues."""
     cleaned = _clean_text(persona, max_chars=4000)
@@ -969,12 +985,15 @@ def build_deterministic_scene_tags(
     existing = normalize_and_validate_tag_prompt(cleaned, min_tags=3, max_chars=max_chars)
     if existing is not None:
         if include_character:
+            character_tag = extract_persona_character_tag(persona)
+            extra = []
+            if character_tag and character_tag.casefold() not in existing.casefold():
+                extra.append(character_tag)
             appearance = extract_appearance_tags(persona, role_profile, max_tags=12)
-            if appearance:
-                existing_lower = existing.casefold()
-                extra = [tag for tag in appearance if tag.casefold() not in existing_lower]
-                if extra:
-                    return _join_tags_bounded([*extra[:8], *_split_tag_candidates(existing)], max_chars=max_chars)
+            existing_lower = existing.casefold()
+            extra.extend(tag for tag in appearance if tag.casefold() not in existing_lower)
+            if extra:
+                return _join_tags_bounded([*extra[:8], *_split_tag_candidates(existing)], max_chars=max_chars)
         return existing
 
     # Extract any valid English fragments (semantic scene/garment tags come from
@@ -995,6 +1014,9 @@ def build_deterministic_scene_tags(
         role = role_profile if isinstance(role_profile, Mapping) else {}
         appearance_tags = extract_appearance_tags(persona, role, max_tags=14)
         subject = _infer_subject_tag(role, appearance_tags)
+        character_tag = extract_persona_character_tag(persona)
+        if character_tag:
+            tags.append(character_tag)
         tags.extend((subject, "solo"))
         tags.extend(appearance_tags[:12])
         tags.extend(garment_tags[:6])
@@ -1500,15 +1522,18 @@ async def author_scene_image_prompt(
         already_tags = normalize_and_validate_tag_prompt(cleaned, min_tags=3, max_chars=MAX_LLM_TAG_PROMPT_CHARS)
         if already_tags is not None:
             if effective_include_char:
+                lowered = already_tags.casefold()
+                missing = []
+                character_tag = extract_persona_character_tag(persona)
+                if character_tag and character_tag.casefold() not in lowered:
+                    missing.append(character_tag)
                 appearance = extract_appearance_tags(persona, role_profile, max_tags=10)
-                if appearance:
-                    lowered = already_tags.casefold()
-                    missing = [tag for tag in appearance if tag.casefold() not in lowered]
-                    if missing:
-                        already_tags = _join_tags_bounded(
-                            [*missing[:8], *_split_tag_candidates(already_tags)],
-                            max_chars=MAX_LLM_TAG_PROMPT_CHARS,
-                        )
+                missing.extend(tag for tag in appearance if tag.casefold() not in lowered)
+                if missing:
+                    already_tags = _join_tags_bounded(
+                        [*missing[:8], *_split_tag_candidates(already_tags)],
+                        max_chars=MAX_LLM_TAG_PROMPT_CHARS,
+                    )
             elif not _NON_CHARACTER_SCENE_RE.search(already_tags) and not _CHARACTER_HINT_RE.search(already_tags):
                 already_tags = _join_tags_bounded(
                     ["no humans", *_split_tag_candidates(already_tags)],
