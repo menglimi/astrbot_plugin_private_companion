@@ -23,12 +23,23 @@ CONTINUE_ACTION = "content.authoring.continue"
 ACTIONS = frozenset({CREATE_ACTION, CONTINUE_ACTION})
 INSTRUCTION = (
     "仅当用户明确要求写作并留存作品时，才使用原生创作工具；日常讨论、构思或询问不等于创作授权。新建操作会把完整作品保存为 Content 作品；续写可用完整作品标题精确定位，读取当前固定版本并保存候选稿，不会自动采用、发布或发送。若同名作品不止一部，先询问用户选哪一部，不猜选。先依据工具回执说明结果；未知结果不换调用编号重试，也不声称保存成功。"
+    "用户明确要求给新作或续写稿配图时，先取得本会话中同一张图片的真实产物 ID 和 content_hash，"
+    "再随创作调用一并填写 cover_asset_id 和 cover_content_hash。不要编造或自动沿用旧封面。正文保存回执只能确认正文已保存。"
 )
+_COVER_FIELDS = {
+    "cover_asset_id": {"type": "string", "description": "本会话图片的资产 ID，可用 image.generate 返回的 artifact_id。"},
+    "cover_content_hash": {"type": "string", "description": "与 cover_asset_id 配对的图片 content_hash。"},
+    "cover_purpose": {"type": "string", "description": "图片用途，封面为 cover（默认），插图为 illustration。"},
+}
+
+
+def _cover_arguments(arguments):
+    return {key: arguments[key] for key in _COVER_FIELDS if key in arguments}
 
 
 def _tool(action, description, properties, required):
     return ToolSpec(action, description, encode({
-        "type": "object", "properties": properties, "required": required,
+        "type": "object", "properties": {**properties, **_COVER_FIELDS}, "required": required,
         "additionalProperties": False,
     }))
 
@@ -170,7 +181,8 @@ class ContentAuthoringWorkflow:
         title = (arguments.get("title") or "").strip() or draft.title
         work_type = (arguments.get("work_type") or "").strip() or draft.work_type
         summary, material = await operations.execute("content.work.create", {"title": title, "work_type": work_type,
-             "chapters": [{"chapter_id": "chapter-1", "title": title, "text": draft.body}]}, step=1)
+             "chapters": [{"chapter_id": "chapter-1", "title": title, "text": draft.body}],
+             **_cover_arguments(arguments)}, step=1)
         receipt = self._receipt(summary, material, "create")
         return {"state": "succeeded", "effect": "committed", "action": "create",
                 "work_id": receipt["work_id"], "version_id": receipt["version_id"],
@@ -204,7 +216,7 @@ class ContentAuthoringWorkflow:
         candidate_chapters = chapters + ({"chapter_id": chapter_id, "title": "续写", "text": draft.body},)
         summary, material = await operations.execute("content.work.save_candidate", {"work_id": work_id,
              "base_revision": base_revision, "base_version": base_version,
-             "chapters": candidate_chapters}, step=save_step)
+             "chapters": candidate_chapters, **_cover_arguments(arguments)}, step=save_step)
         receipt = self._receipt(summary, material, "save_candidate", work_id=work_id)
         return {"state": "succeeded", "effect": "committed", "action": "save_candidate",
                 "work_id": receipt["work_id"], "version_id": receipt["version_id"],
@@ -446,6 +458,7 @@ class ContentAuthoringWorkflow:
                         or type(chapters[0]) is not dict
                         or not isinstance(chapters[0].get("text"), str) or not chapters[0]["text"].strip()
                         or result["title"] != create_arguments["title"]
+                        or _cover_arguments(create_arguments) != _cover_arguments(arguments)
                         or requested_title and requested_title != create_arguments["title"]
                         or requested_type and requested_type != create_arguments["work_type"]):
                     raise ValueError("created Content request differs from the original authoring request")
@@ -609,6 +622,8 @@ class ContentAuthoringWorkflow:
             raise ValueError("continuation candidate save is missing")
         save = children[-1]
         save_args = json.loads(save[1]["arguments_json"])
+        if _cover_arguments(save_args) != _cover_arguments(arguments):
+            raise ValueError("candidate picture differs from the original authoring request")
         if (save_args.get("work_id"), save_args.get("base_version"), save_args.get("base_revision")) != (
                 work_id, base_version, base_revision):
             raise ValueError("candidate was saved against a different Content version")

@@ -15,7 +15,10 @@ from astrbot_host.core_reply_tools import close_core_reply_tools, inject_core_re
 from companion_v2.adapters.astrbot.native import NativeConversationInput
 from companion_v2.capabilities.models import CapabilityAuthorizationState
 from companion_v2.capabilities.repositories import CapabilityRepository
+from companion_v2.configuration.models import ConfigLayer, ConfigTarget
+from companion_v2.configuration.owners import SparseConfigurationOwner
 from companion_v2.configuration.registry import FieldRegistry
+from companion_v2.conversation.content import cover_assets
 from companion_v2.conversation.content.authoring_tasks import DRAFT_KIND, authoring_profiles
 from companion_v2.conversation.native_tool_results import operation_rows
 from companion_v2.execution.models import TaskContext, TaskError, digest, encode, require
@@ -24,6 +27,7 @@ from companion_v2.identity_policy.personas import ConversationRoute
 from companion_v2.model_gateway.routing import configuration_fields
 from companion_v2.model_gateway.models import ToolCall
 from tests.test_astrbot_core_reply import FakeEvent
+from tests.test_authoring_work_covers_and_direction import _make_png_bytes, _seed_scoped_conversation_image
 from tests.native_content_support import NativeContentFixture
 from tests.test_host_application import HostFixture
 from tests.test_management_access import SCOPE
@@ -203,6 +207,60 @@ class NativeAuthoringFlowTests(NativeContentFixture, HostFixture, unittest.Isola
                                                   observed_at=self.clock.now()).unwrap()
         with self.assertRaises(TaskError):
             host.application.tools.external.snapshot(operations[0], create_turn.context, self.clock.now())
+
+    async def test_chat_authoring_attaches_scoped_images_to_the_requested_versions(self):
+        async def model(envelope):
+            if "title" in json.loads(envelope.original.response_schema_json)["required"]:
+                return answered(encode({"title": "灯塔", "work_type": "小说", "body": "海面亮了起来。"}))
+            return answered(encode({"body": "渔船驶入港口。"}))
+
+        self.model_behavior = model
+        host = await self.content_host()
+        context = TaskContext(self.important, require(self.identity.resolve_role(SCOPE, observed_at=self.clock.now())),
+                              AudienceRef(SCOPE, (self.important.subject,)))
+        owner = SparseConfigurationOwner(self.runtime)
+        target = ConfigTarget(SCOPE.installation_id, ConfigLayer.ROLE, context.role_binding.role, bot_id=SCOPE.bot_id)
+        owner.write(target, cover_assets.ALL_FIELDS, changes={"content.authoring.cover_enabled": True}, reset=(),
+                    expected_revision=owner.read(target, cover_assets.ALL_FIELDS).revision, observed_at=self.clock.now())
+        covers = cover_assets.ContentCoverService(self.runtime, context=context)
+
+        def picture(identifier, color):
+            content_hash = _seed_scoped_conversation_image(
+                host.application, context, _make_png_bytes(color), source_id=identifier, at=self.clock.now())
+            return {"cover_asset_id": identifier, "cover_content_hash": content_hash}
+
+        original = picture("lighthouse", (120, 160, 220))
+        create = await self.native_turn(host, "content.authoring.create",
+            {"brief": "写下灯塔的故事并配上这张封面", **original}, "create-with-cover")
+        for action in ("content.authoring.create", "content.authoring.continue"):
+            schema = create.request.func_tool.get_tool(native_tool_name(action)).parameters
+            fields = {"cover_asset_id", "cover_content_hash", "cover_purpose"}
+            self.assertTrue(fields.issubset(schema["properties"]))
+            self.assertTrue(fields.isdisjoint(schema["required"]))
+        created = await self.invoke(create)
+        work_id = created["work_id"]
+        self.assertEqual(covers.effective(work_id).asset["content_hash"], original["cover_content_hash"])
+
+        replacement = picture("harbor", (30, 60, 90))
+        by_title = await self.native_turn(host, "content.authoring.continue",
+            {"work_title": "灯塔", "brief": "续写并换上港口封面", **replacement}, "continue-with-cover")
+        candidate = await self.invoke(by_title)
+        self.assertEqual(covers.effective(work_id).version_id, created["version_id"])
+        self.assertEqual(covers.for_version(work_id, candidate["version_id"]).asset["asset_id"], "harbor")
+
+        adopt = await self.native_turn(host, "content.work.adopt",
+            {"work_id": work_id, "version_id": candidate["version_id"], "expected_revision": 1}, "adopt-with-cover")
+        await self.invoke(adopt)
+        self.assertEqual(covers.effective(work_id).asset["content_hash"], replacement["cover_content_hash"])
+        self.assertEqual(covers.for_version(work_id, created["version_id"]).state, "historical")
+
+        by_id = await self.native_turn(host, "content.authoring.continue",
+            {"work_id": work_id, "brief": "续写并添加插图", "cover_purpose": "illustration",
+             **picture("boat", (100, 110, 150))}, "continue-with-illustration")
+        illustrated = await self.invoke(by_id)
+        image = covers.for_version(work_id, illustrated["version_id"], purpose="illustration")
+        self.assertEqual(image.asset["asset_id"], "boat")
+        self.assertIsNone(covers.for_version(work_id, illustrated["version_id"]))
 
     async def test_two_authoring_calls_in_one_native_turn_keep_separate_receipts_and_replay(self):
         await self._check_two_authoring_calls("two-works", "two-works-second")
