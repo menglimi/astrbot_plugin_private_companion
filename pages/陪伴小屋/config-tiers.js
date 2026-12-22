@@ -306,6 +306,7 @@
       voice_generation_mode: "advanced",
       voice_conversion_scope: "advanced",
       voice_segment_mode: "advanced",
+      voice_min_speech_chars: "advanced",
       voice_max_speech_chars: "advanced",
       voice_direction_mode: "advanced",
       voice_asmr_enabled: "advanced",

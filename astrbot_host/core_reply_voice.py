@@ -2575,6 +2575,12 @@ async def prepare_core_reply_voice_message(
         singing=singing,
         core=core,
     )
+    if (
+        not delivery_gate.allow
+        and delivery_gate.reason == "short_reply_below_min_speech_chars"
+        and resolve_voice_intent_tier(prepared, speech=speech, singing=singing) is VoiceIntentTier.EXPLICIT
+    ):
+        delivery_gate = replace(delivery_gate, allow=True, reason="explicit_voice_exempt_from_min_chars")
     if not delivery_gate.allow:
         note["state"] = "multimodal_gate_suppressed"
         note["gate_reason"] = delivery_gate.reason
@@ -2873,6 +2879,14 @@ async def synthesize_deferred_whole_voice(
         authored_spans=bool(spans),
         slot_context=slot_context,
     )
+    if (
+        not delivery_gate.allow
+        and delivery_gate.reason == "short_reply_below_min_speech_chars"
+        and resolve_voice_intent_tier(
+            prepared, speech=speech, spans=spans, singing=effective_singing, slot_context=slot_context,
+        ) is VoiceIntentTier.EXPLICIT
+    ):
+        delivery_gate = replace(delivery_gate, allow=True, reason="explicit_voice_exempt_from_min_chars")
     if not delivery_gate.allow:
         note["state"] = "multimodal_gate_suppressed"
         note["gate_reason"] = delivery_gate.reason

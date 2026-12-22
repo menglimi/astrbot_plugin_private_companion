@@ -877,6 +877,7 @@ window.CompanionExperiencePresets = (() => {
       never: "从不自动引用",
     }),
     reply_length_preference: Object.freeze({
+      compact_chat: "碎片短聊",
       concise: "简短聊天感",
       balanced: "自然适中",
       detailed: "细致展开",

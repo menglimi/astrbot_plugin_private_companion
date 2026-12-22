@@ -531,6 +531,7 @@ def validate(values):
     voice = set(voice_settings())
     optional_voice_fields = {
         "voice_conversion_scope",
+        "voice_min_speech_chars",
         "voice_asmr_enabled",
         "voice_asmr_mode",
         "voice_asmr_reference_id",
@@ -713,6 +714,7 @@ def configuration_fields(segmentation, streaming, gap, voice=None):
               "part_gap_ms": (0, 60000), "voice_cooldown_seconds": (0, 86400),
               "part_gap_min_ms": (100, 60000), "part_gap_max_ms": (100, 60000),
               "part_gap_log_base": (1.1, 5.0),
+              "voice_min_speech_chars": (0, 200),
               "voice_max_speech_chars": (1, 10000), "voice_timeout_seconds": (1, 300),
               "voice_group_ambient_max_stale_seconds": (0, 600),
               "voice_stream_read_idle_timeout_seconds": (0, 180),

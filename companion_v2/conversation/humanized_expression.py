@@ -29,8 +29,8 @@ MAX_PROMPT_CHARS = 4000
 PROMPT_STYLE_MODES = frozenset(("constraint", "free", "guided"))
 DEFAULT_PROMPT_STYLE = "free"
 
-ReplyLengthPreference = Literal["concise", "balanced", "detailed", "custom"]
-REPLY_LENGTH_PREFERENCES = frozenset(("concise", "balanced", "detailed", "custom"))
+ReplyLengthPreference = Literal["compact_chat", "concise", "balanced", "detailed", "custom"]
+REPLY_LENGTH_PREFERENCES = frozenset(("compact_chat", "concise", "balanced", "detailed", "custom"))
 DEFAULT_REPLY_LENGTH_PREFERENCE: ReplyLengthPreference = "balanced"
 
 AttentionDriftLevel = Literal["off", "subtle", "lively", "scattered"]
@@ -134,6 +134,21 @@ class _StaticReplyLengthPolicy:
 
 
 REPLY_LENGTH_POLICY_REGISTRY: MappingProxyType[str, ReplyLengthPolicy] = MappingProxyType({
+    "compact_chat": _StaticReplyLengthPolicy(ReplyLengthSpec(
+        preference="compact_chat",
+        zone_a_instruction=(
+            "日常回复篇幅倾向（碎片短聊）：日常闲聊顺手短碎、无字数下限——"
+            "能 1 个字、一个语气词或一个标点接住（如“嗯”“行”“？”等贴合自身口吻的极短反应）就直接一条停住，无需硬凑字数或强补第二条；"
+            "日常短句多在十来字以内，一泡只说一个短念头，少用逗号把多个意思焊成长句，"
+            "直接抛反应或判断、不先复述对方原话；"
+            "当话题本身需要说清来龙去脉、对方认真求助或倾诉，或聊到角色真正上心想多说几句的事时，"
+            "顺着角色性格自然放开展开，别机械截断。"
+        ),
+        essay_assistant_min_chars=55,
+        essay_assistant_latest_min_chars=55,
+        essay_comfort_extreme_chars=180,
+        single_turn_casual_trigger=True,
+    )),
     "concise": _StaticReplyLengthPolicy(ReplyLengthSpec(
         preference="concise",
         zone_a_instruction=(

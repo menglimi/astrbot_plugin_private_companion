@@ -874,6 +874,12 @@
         "type": "int",
         "default": 0
       },
+      "min_speech_chars": {
+        "description": "极短纯文字免配音字数阈值",
+        "type": "int",
+        "default": 0,
+        "hint": "默认 0（关闭，始终按语音规则配音）。设为大于 0（如 6）时，日常闲聊中清洗后有效字数少于该阈值的极短回复将跳过配音、直接纯文字秒回；明确求语音、唱歌或 ASMR 哄睡不受此限制。"
+      },
       "max_speech_chars": {
         "description": "单段最长朗读字符",
         "type": "int",

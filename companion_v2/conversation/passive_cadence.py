@@ -116,7 +116,7 @@ class PassiveCadenceSettings:
         if type(self.reply_length_preference) is not str or self.reply_length_preference not in REPLY_LENGTH_PREFERENCES:
             raise ConfigurationError(
                 "reply_configuration_invalid",
-                "reply_length_preference must be concise, balanced, detailed, or custom",
+                "reply_length_preference must be compact_chat, concise, balanced, detailed, or custom",
             )
 
     @classmethod
@@ -360,7 +360,7 @@ def detect_passive_cadence_streaks(
     service_closer_triggered = bool(latest_closer_hits) or closer_turn_count >= 2
 
     # 4. Sustained essay-length drift during short casual user turns
-    # Thresholds dynamically follow reply_length_preference (concise=90, balanced=180, detailed=360).
+    # Thresholds dynamically follow reply_length_preference (compact_chat=55, concise=90, balanced=180, detailed=360).
     essay_min_chars = length_spec.essay_assistant_min_chars
     essay_latest_min_chars = length_spec.essay_assistant_latest_min_chars
     lengths = [visible_char_count(reply) for reply in assistant_clean]

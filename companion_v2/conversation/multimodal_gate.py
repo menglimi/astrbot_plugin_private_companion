@@ -34,6 +34,7 @@ import re
 from time import perf_counter
 from types import SimpleNamespace
 from typing import Any
+import unicodedata
 
 from companion_v2.conversation.text_processing import mask_markdown_code
 from companion_v2.decision.prototype_router import (
@@ -594,6 +595,63 @@ def evaluate_voice_turn_gate(
     return GateDecision(True, "tier1_pass", "default_allow", resolved_engine, reply_form=reply_form, elapsed_ms=elapsed())
 
 
+def _effective_speech_char_count(reply_text: Any, *, policy=None) -> int:
+    """Count meaningful characters after removing voice tags, control markers, whitespace, and punctuation."""
+    if not isinstance(reply_text, str) or not reply_text:
+        return 0
+    from companion_v2.conversation.segment_control import controlled_parts
+    from companion_v2.conversation.voice_reply import VoiceReplyPolicy, separate_spoken, strip_voice_markup
+
+    if "<pc_tts" in reply_text.lower() or "＜pc_tts" in reply_text.lower():
+        if isinstance(policy, VoiceReplyPolicy):
+            cleaned, _ = separate_spoken(reply_text, policy)
+        else:
+            cleaned = strip_voice_markup(reply_text)
+    else:
+        cleaned = strip_voice_markup(reply_text)
+    parts, _ = controlled_parts(cleaned)
+    visible = "".join(parts)
+    return sum(
+        1
+        for ch in visible
+        if not ch.isspace() and unicodedata.category(ch)[0] not in ("P", "Z", "C")
+    )
+
+
+def _is_sleep_aid_or_asmr_protected(
+    *,
+    reply_text: Any,
+    policy=None,
+    signals: Mapping[str, str] | None = None,
+    bundle: Any = None,
+) -> bool:
+    """Return True for ASMR/whisper/comfort turns that should stay exempt from short-text voice skipping."""
+    if policy is not None and getattr(policy, "asmr_enabled", False) and getattr(policy, "asmr_mode", "") == "always":
+        return True
+    if isinstance(signals, Mapping) and signals.get("reply_intent") == "comfort":
+        return True
+    coerced = coerce_turn_intent_bundle(bundle)
+    if coerced is not None and coerced.is_authoritative:
+        if coerced.has_head("turn_posture") and coerced.turn_posture == "distressed":
+            return True
+        if coerced.has_head("reply_intent") and coerced.reply_intent == "comfort":
+            return True
+        if coerced.has_head("private_closing_intent") and coerced.private_closing_intent == "playful_goodnight":
+            return True
+    if isinstance(reply_text, str) and reply_text:
+        from companion_v2.conversation.voice_reply import _ASMR_MARKUP_CUE_RE, speech_delivery_cue
+
+        cue = speech_delivery_cue(reply_text)
+        if (
+            getattr(cue, "is_asmr", False)
+            or getattr(cue, "mode", "normal") == "asmr"
+            or getattr(cue, "closeness", "normal") in {"close", "whisper"}
+            or bool(_ASMR_MARKUP_CUE_RE.search(reply_text))
+        ):
+            return True
+    return False
+
+
 def evaluate_voice_delivery_gate(
     *,
     user_text: str = "",
@@ -682,6 +740,28 @@ def evaluate_voice_delivery_gate(
             reply_form=reply_form,
             elapsed_ms=elapsed(),
         )
+
+    min_speech_chars = int(getattr(policy, "min_speech_chars", 0) or 0) if policy is not None else 0
+    if (
+        min_speech_chars > 0
+        and getattr(policy, "trigger_mode", "") != "request"
+        and not _is_sleep_aid_or_asmr_protected(
+            reply_text=reply_text,
+            policy=policy,
+            signals=signals,
+            bundle=active_bundle,
+        )
+        and _effective_speech_char_count(reply_text, policy=policy) < min_speech_chars
+    ):
+        return GateDecision(
+            False,
+            "short_reply_below_min_speech_chars",
+            "tier1_rule",
+            resolved_engine,
+            reply_form=reply_form,
+            elapsed_ms=elapsed(),
+        )
+
     return GateDecision(True, "tier1_pass", "default_allow", resolved_engine, reply_form=reply_form, elapsed_ms=elapsed())
 
 

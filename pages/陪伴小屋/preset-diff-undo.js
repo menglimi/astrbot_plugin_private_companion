@@ -134,6 +134,7 @@
     voice_language: Object.freeze({ label: "语音语言", kind: "enum" }),
     voice_probability: Object.freeze({ label: "语音触发概率", kind: "percent" }),
     voice_cooldown_seconds: Object.freeze({ label: "语音触发冷却时间", kind: "duration_s" }),
+    voice_min_speech_chars: Object.freeze({ label: "极短纯文字免配音字数阈值", kind: "count", unit: "字" }),
     voice_max_speech_chars: Object.freeze({ label: "单段朗读上限", kind: "count", unit: "字" }),
     voice_asmr_enabled: Object.freeze({ label: "ASMR 沉浸语音适配", kind: "bool" }),
     voice_asmr_mode: Object.freeze({ label: "ASMR 触发方式", kind: "enum" }),
