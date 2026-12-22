@@ -16,6 +16,7 @@ from PIL import Image, ImageChops
 # ``companion_v2.conversation.media.models.MAX_REFERENCE_IMAGES`` and both are
 # asserted equal by the protocol tests.
 MAX_REFERENCE_IMAGES = 16
+MAX_SUBJECT_LABEL = 60
 MAX_ARTIFACT_BYTES = 50 * 1024 * 1024
 MAX_ARTIFACT_PIXELS = 40_000_000
 ASPECT_RATIOS = ("1:1", "2:3", "3:2", "3:4", "4:3", "9:16", "16:9")
@@ -188,6 +189,26 @@ def validate_masked_inputs(source: bytes, mask: bytes) -> None:
         raise NativeImageError("edit_mask_empty")
 
 
+_VALID_REFERENCE_ROLES = frozenset({
+    "identity", "co_character", "outfit", "pose", "scene", "style", "background",
+    "continuity", "edit_source", "edit_mask",
+})
+_VALID_OUTFIT_LOCKS = frozenset({"", "request", "reference"})
+
+
+def _validate_subject_label(value: Any, error_code: str) -> str:
+    if (type(value) is not str or len(value) > MAX_SUBJECT_LABEL
+            or "\x00" in value or "\n" in value or "\r" in value):
+        raise NativeImageError(error_code)
+    return value.strip()
+
+
+def _validate_outfit_lock(value: Any, error_code: str) -> str:
+    if type(value) is not str or value not in _VALID_OUTFIT_LOCKS:
+        raise NativeImageError(error_code)
+    return value
+
+
 @dataclass(frozen=True, slots=True)
 class ReferenceImage:
     """Only the trusted host can resolve a reference to original bytes."""
@@ -197,17 +218,25 @@ class ReferenceImage:
     source_key: str
     sha256: str
     role: str = "edit_source"
+    subject_label: str = ""
+    outfit_lock: str = ""
 
     def metadata(self) -> dict:
         require_text(self.reference_id, "reference_id")
         require_text(self.source_key, "reference_source")
-        if self.role not in {"identity", "outfit", "pose", "scene", "style", "background",
-                             "continuity", "edit_source", "edit_mask"}:
+        if self.role not in _VALID_REFERENCE_ROLES:
             raise NativeImageError("invalid_reference_role")
+        subject_label = _validate_subject_label(self.subject_label, "invalid_subject_label")
+        outfit_lock = _validate_outfit_lock(self.outfit_lock, "invalid_reference_offer")
         info = inspect_image(self.data)
         if self.sha256 != info["sha256"]:
             raise NativeImageError("reference_fingerprint_mismatch")
-        return {"reference_id": self.reference_id, "source_key": self.source_key, "role": self.role, **info}
+        result = {"reference_id": self.reference_id, "source_key": self.source_key, "role": self.role, **info}
+        if subject_label:
+            result["subject_label"] = subject_label
+        if outfit_lock:
+            result["outfit_lock"] = outfit_lock
+        return result
 
 
 @dataclass(frozen=True, slots=True)
@@ -218,16 +247,24 @@ class ReferenceOffer:
     source_key: str
     sha256: str
     role: str = "edit_source"
+    subject_label: str = ""
+    outfit_lock: str = ""
 
     def metadata(self) -> dict:
         require_text(self.reference_id, "reference_id")
         require_text(self.source_key, "reference_source")
         if (len(self.sha256) != 64 or any(char not in "0123456789abcdef" for char in self.sha256)
-                or self.role not in {"identity", "outfit", "pose", "scene", "style", "background",
-                                     "continuity", "edit_source", "edit_mask"}):
+                or self.role not in _VALID_REFERENCE_ROLES):
             raise NativeImageError("invalid_reference_offer")
-        return {"reference_id": self.reference_id, "source_key": self.source_key,
-                "sha256": self.sha256, "role": self.role}
+        subject_label = _validate_subject_label(self.subject_label, "invalid_reference_offer")
+        outfit_lock = _validate_outfit_lock(self.outfit_lock, "invalid_reference_offer")
+        result = {"reference_id": self.reference_id, "source_key": self.source_key,
+                  "sha256": self.sha256, "role": self.role}
+        if subject_label:
+            result["subject_label"] = subject_label
+        if outfit_lock:
+            result["outfit_lock"] = outfit_lock
+        return result
 
 
 DAILY_OUTFIT_CALL_ID = "daily-outfit"

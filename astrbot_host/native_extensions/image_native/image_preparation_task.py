@@ -14,7 +14,7 @@ MASK_TASK_VERSION = "image.preparation.task.v2"
 CROP_TASK_VERSION = "image.preparation.task.v3"
 RESULT_VERSION = "image.preparation.result.v1"
 REFERENCE_ROLES = frozenset({
-    "identity", "outfit", "pose", "style", "background", "edit_source", "continuity", "edit_mask",
+    "identity", "co_character", "outfit", "pose", "style", "background", "edit_source", "continuity", "edit_mask",
 })
 
 
@@ -141,7 +141,7 @@ def parse_task(payload: Mapping[str, Any]) -> dict:
             if usage['role'] == 'edit_mask' and task['version'] not in {MASK_TASK_VERSION, CROP_TASK_VERSION}:
                 raise PreparationError('unsupported_feature', 'edit_mask')
             check_subjects(usage["subject_ids"])
-            if usage["role"] in {"identity", "outfit", "pose"} and not usage["subject_ids"]:
+            if usage["role"] in {"identity", "co_character", "outfit", "pose"} and not usage["subject_ids"]:
                 raise PreparationError("unresolved_subject", "usages.subject_ids")
             if type(usage["required"]) is not bool:
                 raise PreparationError("invalid_task", "required")

@@ -4,7 +4,7 @@ from .types import MAX_REFERENCE_IMAGES
 
 
 EDIT_REFERENCE_ROLES = frozenset({
-    "identity", "outfit", "pose", "scene", "style", "background", "continuity", "edit_source",
+    "identity", "co_character", "outfit", "pose", "scene", "style", "background", "continuity", "edit_source",
 })
 
 

@@ -795,6 +795,10 @@ def _prompt_with_exclusions(prompt, negative_prompt):
 
 _REFERENCE_ROLE_INSTRUCTIONS = {
     "identity": "character identity and fixed appearance only",
+    "co_character": (
+        "associated character identity only: preserve face, hair, eyes and build; "
+        "follow the prompt for clothing/outfit rather than copying the reference outfit"
+    ),
     "outfit": "clothing and outfit reference only",
     "pose": "body pose, gestures and framing reference only",
     "scene": "scene and environment reference only",
@@ -804,19 +808,30 @@ _REFERENCE_ROLE_INSTRUCTIONS = {
     "edit_source": "source image to edit",
     "edit_mask": "edit mask only",
 }
+_CO_CHARACTER_LOCKED_OUTFIT_INSTRUCTION = (
+    "associated character identity and fixed appearance including reference outfit"
+)
 
 
 def _prompt_with_reference_roles(prompt, references):
     """Bind each uploaded image to its role in the provider-visible prompt."""
     if len(references) < 2:
         return prompt
-    roles = tuple(_REFERENCE_ROLE_INSTRUCTIONS.get(reference.role) for reference in references)
-    if any(role is None for role in roles):
-        return prompt
-    assignments = "\n".join(
-        f"image {index} = {reference.role} ({role})"
-        for index, (reference, role) in enumerate(zip(references, roles), start=1)
-    )
+    instructions = []
+    for reference in references:
+        base = _REFERENCE_ROLE_INSTRUCTIONS.get(reference.role)
+        if base is None:
+            return prompt
+        if (reference.role == "co_character"
+                and getattr(reference, "outfit_lock", "") == "reference"):
+            base = _CO_CHARACTER_LOCKED_OUTFIT_INSTRUCTION
+        instructions.append(base)
+    lines = []
+    for index, (reference, role) in enumerate(zip(references, instructions), start=1):
+        subject_label = str(getattr(reference, "subject_label", "") or "").strip()
+        detail = f"{role}; subject: {subject_label}" if subject_label else role
+        lines.append(f"image {index} = {reference.role} ({detail})")
+    assignments = "\n".join(lines)
     return (
         "Reference images are uploaded in this exact order:\n" + assignments +
         "\nUse each uploaded image only for its assigned role. "

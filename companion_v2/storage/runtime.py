@@ -3124,6 +3124,10 @@ class StorageRuntime:
         from .hot_indexes import ensure_archive_and_native_indexes, ensure_hot_table_indexes
         if ensure_hot_table_indexes(connection, tables=tables, existing_indexes=existing):
             changed = True
+        if "reference_assets" in tables or "reference_asset_roles" in tables:
+            from .reference_asset_schema import ensure_co_character_role_support
+            if ensure_co_character_role_support(connection):
+                changed = True
         if "wardrobe_items" in tables:
             from .reference_asset_schema import WARDROBE_EXTENSION_TABLES, ensure_wardrobe_extension_tables
             if not WARDROBE_EXTENSION_TABLES.issubset(tables):

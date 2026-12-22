@@ -39,12 +39,13 @@ _SD_ALLOWED_PARAMETERS = frozenset({
 _REFERENCE_ROLE_PRIORITY = {
     "edit_source": 0,
     "identity": 1,
-    "outfit": 2,
-    "pose": 3,
-    "style": 4,
-    "scene": 5,
-    "background": 6,
-    "continuity": 7,
+    "co_character": 2,
+    "outfit": 3,
+    "pose": 4,
+    "style": 5,
+    "scene": 6,
+    "background": 7,
+    "continuity": 8,
 }
 
 
