@@ -173,6 +173,7 @@ from .astrbot_host.private_turn_lifecycle import (
 )
 from .astrbot_host.core_reply_steering import is_steering_aborted
 from .astrbot_host.core_reply_followup_guard import (
+    SUPERSEDED_GROUP_REASONS,
     CoreReplyFollowUpGuard,
     event_requires_media_serialization,
 )
@@ -1016,7 +1017,8 @@ class PrivateCompanionV2StagingPlugin(Star):
         self._finish_private_turn_lifecycle(event)
         finish_core_reply_tracking(event, log_completion=False)
         if isinstance(prepared, dict):
-            phase = "absorbed" if reason in {"follow_up_captured", "multitarget_batched"} else "failed"
+            phase = ("absorbed" if reason in {"follow_up_captured", "multitarget_batched", *SUPERSEDED_GROUP_REASONS}
+                     else "failed")
             self._observe_core_phase(prepared, phase)
         restore_core_reply_event(event)
         finish_core_reply_presence(event, force=True)
@@ -1148,7 +1150,7 @@ class PrivateCompanionV2StagingPlugin(Star):
                 or getattr(event, "_has_send_oper", False)):
             return
         outcome = await self._enter_core_reply_followup_guard(event, event_ref=event_ref, channel=channel)
-        if outcome.get("reason") in {"closed", "multitarget_batched", "recalled"}:
+        if outcome.get("reason") in {"closed", "multitarget_batched", "recalled", *SUPERSEDED_GROUP_REASONS}:
             suppress_default_reply(event)
 
     @staticmethod
@@ -2866,6 +2868,10 @@ class PrivateCompanionV2StagingPlugin(Star):
                     ):
                         self._clear_private_held_images_for_target(target)
                         self._clear_session_outbound_images_for_reset(target=target, event=event)
+                        reset_guard = getattr(self, "_core_followup_guard", None)
+                        reset_umo = str(getattr(event, "unified_msg_origin", "") or "").strip()
+                        if reset_guard is not None and reset_umo:
+                            reset_guard.clear_group_turn_ledger(reset_umo)
                     logger.info("[CompanionV2] 全部重置由专用流程处理 event_ref=%s", event_ref)
                 return
             # 答疑确认/取消走确定性直发快路径，免去 LLM 与 TTS 往返。
@@ -3021,6 +3027,13 @@ class PrivateCompanionV2StagingPlugin(Star):
         group_target = ""
         group_sender = ""
         if channel == "group":
+            early_guard = getattr(self, "_core_followup_guard", None)
+            early_superseded = early_guard.superseded_group_reason(event) if early_guard is not None else ""
+            if early_superseded:
+                suppress_default_reply(event)
+                logger.info("[CompanionV2] 群聊迟到被动消息已被后续轮次覆盖，静默跳过 event_ref=%s reason=%s",
+                            event_ref, early_superseded)
+                return
             group_target = str(getattr(target, "target_id", "") or "")
             try:
                 group_route = group_event_route(event)
@@ -3204,6 +3217,13 @@ class PrivateCompanionV2StagingPlugin(Star):
                                     group_target, len(group_owner_entries))
         group_admission = None
         if channel == "group":
+            followup_guard = getattr(self, "_core_followup_guard", None)
+            superseded = followup_guard.superseded_group_reason(event) if followup_guard is not None else ""
+            if superseded:
+                suppress_default_reply(event)
+                logger.info("[CompanionV2] 群聊迟到被动消息已被后续轮次覆盖，静默跳过 event_ref=%s reason=%s",
+                            event_ref, superseded)
+                return
             try:
                 candidate_kwargs = {}
                 if group_debounced_entries and len(group_debounced_entries) > 1:
@@ -3257,6 +3277,9 @@ class PrivateCompanionV2StagingPlugin(Star):
                             event_ref, group_admission.get("reason") or "role_choice",
                             bool(group_admission.get("mentioned")))
                 return
+            if (group_admission.get("mentioned")
+                    or (group_admission.get("trigger_facts") or {}).get("quoted_bot")):
+                self._core_reply_followup_guard().record_group_turn(event)
             image_cache = getattr(self, "_recent_bare_image_cache_store", None)
             if image_cache is not None:
                 from .astrbot_host.group_debounce import is_bare_image_followup
@@ -3861,6 +3884,8 @@ class PrivateCompanionV2StagingPlugin(Star):
                                 event_ref, prepared.get("turn_id"), action, closing.get("reason"))
                 return
             prepare_core_reply_streaming_boundary(event)
+            if channel == "group":
+                self._core_reply_followup_guard().record_group_turn(event)
             if (channel == "group"
                     and (prepared.get("group_trigger") or {}).get("bare_mention")
                     and not str(getattr(event, "message_str", "") or "").strip()):
@@ -3923,8 +3948,10 @@ class PrivateCompanionV2StagingPlugin(Star):
                 event, event_ref=event_ref, channel=channel, prepared=prepared,
                 defer_text_behind_active=defer_text_behind_active)
             guard_reason = guard_outcome.get("reason")
-            if guard_reason in {"stopped", "closed", "multitarget_batched", "recalled", "duplicate_image_ref", "folded_into_queued_waiter", "stale_followup_expired"}:
-                if guard_reason in {"closed", "multitarget_batched", "recalled", "duplicate_image_ref", "folded_into_queued_waiter", "stale_followup_expired"}:
+            skipped_reasons = {"closed", "multitarget_batched", "recalled", "duplicate_image_ref",
+                               "folded_into_queued_waiter", "stale_followup_expired", *SUPERSEDED_GROUP_REASONS}
+            if guard_reason == "stopped" or guard_reason in skipped_reasons:
+                if guard_reason in skipped_reasons:
                     suppress_default_reply(event)
                 if guard_reason == "recalled":
                     suppress_recalled_turn_history(event)
@@ -5758,6 +5785,10 @@ class PrivateCompanionV2StagingPlugin(Star):
                 except Exception:
                     pass
             self._clear_session_outbound_images_for_reset(target=reset_target, event=event)
+            reset_guard = getattr(self, "_core_followup_guard", None)
+            reset_umo = str(getattr(event, "unified_msg_origin", "") or "").strip()
+            if reset_guard is not None and reset_umo:
+                reset_guard.clear_group_turn_ledger(reset_umo)
             kv_guard = getattr(self, "_kv_prefix_drift_guard", None)
             if kv_guard is not None:
                 from .astrbot_host.kv_prefix_drift_guard import forget_core_request_kv_prefix_window

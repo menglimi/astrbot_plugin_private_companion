@@ -103,6 +103,7 @@ class SteeringBlockReason(str, Enum):
     EMPTY_SUPPLEMENT = "empty_supplement"
     ALREADY_INTERRUPTED = "already_interrupted"
     TURN_COMPLETED = "turn_completed"
+    SUPERSEDED = "superseded"
 
 
 @dataclass(frozen=True)
