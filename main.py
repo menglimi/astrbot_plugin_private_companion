@@ -3923,8 +3923,8 @@ class PrivateCompanionV2StagingPlugin(Star):
                 event, event_ref=event_ref, channel=channel, prepared=prepared,
                 defer_text_behind_active=defer_text_behind_active)
             guard_reason = guard_outcome.get("reason")
-            if guard_reason in {"stopped", "closed", "multitarget_batched", "recalled", "duplicate_image_ref", "folded_into_queued_waiter"}:
-                if guard_reason in {"closed", "multitarget_batched", "recalled", "duplicate_image_ref", "folded_into_queued_waiter"}:
+            if guard_reason in {"stopped", "closed", "multitarget_batched", "recalled", "duplicate_image_ref", "folded_into_queued_waiter", "stale_followup_expired"}:
+                if guard_reason in {"closed", "multitarget_batched", "recalled", "duplicate_image_ref", "folded_into_queued_waiter", "stale_followup_expired"}:
                     suppress_default_reply(event)
                 if guard_reason == "recalled":
                     suppress_recalled_turn_history(event)

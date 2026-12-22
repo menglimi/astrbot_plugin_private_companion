@@ -17,6 +17,7 @@ When a tool payload exceeds ``threshold_chars`` (default ``2000`` chars):
 
 from __future__ import annotations
 
+import asyncio
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
@@ -213,6 +214,7 @@ class PersistentToolResultCAS:
         max_total_bytes: int = DEFAULT_MAX_TOTAL_BYTES,
         gc_interval_seconds: float = DEFAULT_GC_INTERVAL_SECONDS,
         wall_clock: Callable[[], float] = time.time,
+        async_gc: bool | None = None,
     ) -> None:
         self.base_dir = Path(base_dir)
         self.max_payload_chars = max(1000, int(max_payload_chars))
@@ -220,8 +222,15 @@ class PersistentToolResultCAS:
         self.max_total_bytes = max(1024, int(max_total_bytes))
         self.gc_interval_seconds = max(0.0, float(gc_interval_seconds))
         self._wall_clock = wall_clock
+        self._async_gc = async_gc
         self._last_gc_at: float = 0.0
         self._lock = threading.RLock()
+        self._gc_lock = threading.Lock()
+        self._inflight_digests: dict[str, int] = {}
+        self._recent_digests: dict[str, float] = {}
+        self._gc_scheduled: bool = False
+        self._pending_gc_task: asyncio.Task[Any] | None = None
+        self._pending_gc_thread: threading.Thread | None = None
 
     @property
     def blobs_dir(self) -> Path:
@@ -235,12 +244,114 @@ class PersistentToolResultCAS:
     def _scope_dir_name(scope: str) -> str:
         return hashlib.sha256(scope.encode("utf-8", errors="replace")).hexdigest()[:24]
 
-    def put(self, entry: StoredToolResult) -> bool:
-        """Persist ``entry`` losslessly and idempotently on disk."""
+    def _begin_put_digest(self, digest_hex: str) -> None:
         with self._lock:
-            return self._put_locked(entry)
+            self._inflight_digests[digest_hex] = self._inflight_digests.get(digest_hex, 0) + 1
 
-    def _put_locked(self, entry: StoredToolResult) -> bool:
+    def _end_put_digest(self, digest_hex: str, *, wall_now: float | None = None) -> None:
+        with self._lock:
+            count = self._inflight_digests.get(digest_hex, 0)
+            if count <= 1:
+                self._inflight_digests.pop(digest_hex, None)
+            else:
+                self._inflight_digests[digest_hex] = count - 1
+            if wall_now is not None:
+                self._recent_digests[digest_hex] = wall_now
+                if len(self._recent_digests) > 256:
+                    cutoff = wall_now - 60.0
+                    self._recent_digests = {
+                        k: ts for k, ts in self._recent_digests.items() if ts >= cutoff
+                    }
+
+    def _snapshot_protected_digests(self, gc_started_wall: float) -> set[str]:
+        with self._lock:
+            protected = set(self._inflight_digests)
+            for digest_hex, written_at in self._recent_digests.items():
+                if written_at >= gc_started_wall - 1.0:
+                    protected.add(digest_hex)
+            return protected
+
+    def _schedule_background_gc(self) -> bool:
+        """Schedule a single coalesced off-loop GC pass without blocking the caller."""
+        with self._lock:
+            if self._gc_scheduled:
+                return True
+            self._gc_scheduled = True
+
+        def _run_sync() -> dict[str, int]:
+            try:
+                return self.gc(force=True)
+            except OSError:
+                return {"removed_handles": 0, "removed_blobs": 0, "reclaimed_bytes": 0}
+            finally:
+                with self._lock:
+                    self._gc_scheduled = False
+
+        loop: asyncio.AbstractEventLoop | None = None
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+
+        if loop is not None and not loop.is_closed():
+            async def _bg_coro() -> dict[str, int]:
+                try:
+                    return await asyncio.to_thread(_run_sync)
+                finally:
+                    with self._lock:
+                        self._pending_gc_task = None
+                        self._gc_scheduled = False
+
+            task = loop.create_task(_bg_coro(), name="companion:tool-result-cas-gc")
+            task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+            with self._lock:
+                self._pending_gc_task = task
+            return True
+
+        if self._async_gc is True:
+            def _thread_entry() -> None:
+                try:
+                    _run_sync()
+                finally:
+                    with self._lock:
+                        self._pending_gc_thread = None
+                        self._gc_scheduled = False
+
+            thread = threading.Thread(
+                target=_thread_entry,
+                name="companion-tool-result-cas-gc",
+                daemon=True,
+            )
+            with self._lock:
+                self._pending_gc_thread = thread
+            thread.start()
+            return True
+
+        # No running asyncio event loop and async_gc is not forced: release flag so
+        # synchronous CLI/unit-test callers run deterministic inline GC.
+        with self._lock:
+            self._gc_scheduled = False
+        return False
+
+    async def await_pending_gc(self) -> None:
+        """Await any in-flight async GC task (for deterministic testing and shutdown)."""
+        with self._lock:
+            task = self._pending_gc_task
+            thread = self._pending_gc_thread
+        if task is not None and not task.done():
+            await asyncio.gather(task, return_exceptions=True)
+        if thread is not None and thread.is_alive():
+            await asyncio.to_thread(thread.join, 5.0)
+
+    def wait_pending_gc(self, *, timeout: float = 5.0) -> None:
+        """Join any in-flight background GC thread (for sync callers/tests)."""
+        with self._lock:
+            thread = self._pending_gc_thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=timeout)
+
+    def put(self, entry: StoredToolResult) -> bool:
+        """Persist ``entry`` losslessly and idempotently on disk without stalling the event loop."""
         if (
             not isinstance(entry, StoredToolResult)
             or not _SAFE_HANDLE_ID_RE.fullmatch(entry.handle_id)
@@ -251,6 +362,8 @@ class PersistentToolResultCAS:
         raw = entry.payload.encode("utf-8", errors="replace")
         if hashlib.sha256(raw).hexdigest() != entry.sha256:
             return False
+        self._begin_put_digest(entry.sha256)
+        now_wall: float | None = None
         try:
             blob_path = self.blobs_dir / f"{entry.sha256}.txt"
             _atomic_write_bytes(blob_path, raw)
@@ -267,19 +380,31 @@ class PersistentToolResultCAS:
             scope_dir = self.handles_dir / self._scope_dir_name(entry.scope)
             meta_path = scope_dir / f"{entry.handle_id}.json"
             _atomic_write_bytes(meta_path, meta_bytes)
-            if self._gc_due(now_wall):
-                try:
-                    self.gc()
-                except OSError:
-                    pass
-            return True
         except OSError as error:
+            self._end_put_digest(entry.sha256)
             logger.warning(
                 "[CompanionV2] 工具结果持久 CAS 落盘失败 handle=%s error_type=%s",
                 entry.handle_id,
                 type(error).__name__,
             )
             return False
+        self._end_put_digest(entry.sha256, wall_now=now_wall)
+        should_gc = False
+        with self._lock:
+            if now_wall is not None and self._gc_due(now_wall) and not self._gc_scheduled:
+                should_gc = True
+        if should_gc:
+            if self._async_gc is False:
+                try:
+                    self.gc()
+                except OSError:
+                    pass
+            elif not self._schedule_background_gc():
+                try:
+                    self.gc()
+                except OSError:
+                    pass
+        return True
 
     def get(
         self,
@@ -401,15 +526,20 @@ class PersistentToolResultCAS:
                 continue
 
     def gc(self, *, force: bool = False) -> dict[str, int]:
-        """Evict expired handles, enforce ``max_total_bytes`` LRU cap, and remove orphan blobs."""
-        with self._lock:
+        """Evict expired handles, enforce ``max_total_bytes`` LRU cap, and remove orphan blobs.
+
+        Uses a dedicated ``_gc_lock`` so background GC never blocks foreground
+        ``put()`` / ``get()`` calls on the asyncio event loop.
+        """
+        with self._gc_lock:
             return self._gc_locked(force=force)
 
     def _gc_locked(self, *, force: bool = False) -> dict[str, int]:
         now_wall = float(self._wall_clock())
-        if not force and not self._gc_due(now_wall):
-            return {"removed_handles": 0, "removed_blobs": 0, "reclaimed_bytes": 0}
-        self._last_gc_at = now_wall
+        with self._lock:
+            if not force and not self._gc_due(now_wall):
+                return {"removed_handles": 0, "removed_blobs": 0, "reclaimed_bytes": 0}
+            self._last_gc_at = now_wall
         removed_handles = 0
         reclaimed_bytes = 0
         surviving: list[tuple[float, Path, int, str]] = []
@@ -495,7 +625,7 @@ class PersistentToolResultCAS:
             except OSError:
                 kept.append(row)
 
-        referenced = {row[3] for row in kept if row[3]}
+        referenced = {row[3] for row in kept if row[3]} | self._snapshot_protected_digests(now_wall)
         removed_blobs, blob_reclaimed = self._sweep_orphan_blobs(referenced)
         reclaimed_bytes += blob_reclaimed
         self._prune_empty_scope_dirs()
@@ -507,13 +637,14 @@ class PersistentToolResultCAS:
 
     def clear_scope(self, scope: str, *, prefix_match: bool = False) -> int:
         """Delete persisted handles for *scope* (or scopes prefixed by *scope*) and sweep orphan blobs."""
-        with self._lock:
+        with self._gc_lock:
             return self._clear_scope_locked(scope, prefix_match=prefix_match)
 
     def _clear_scope_locked(self, scope: str, *, prefix_match: bool = False) -> int:
         cleaned_scope = str(scope or "").strip()
         if not cleaned_scope or not self.handles_dir.is_dir():
             return 0
+        clear_wall = float(self._wall_clock())
         removed_handles = 0
         if not prefix_match:
             scope_dir = self.handles_dir / self._scope_dir_name(cleaned_scope)
@@ -558,6 +689,7 @@ class PersistentToolResultCAS:
                         continue
                     if isinstance(meta, dict) and isinstance(meta.get("sha256"), str):
                         referenced.add(meta["sha256"])
+            referenced |= self._snapshot_protected_digests(clear_wall)
             self._sweep_orphan_blobs(referenced)
             self._prune_empty_scope_dirs()
         return removed_handles
@@ -908,11 +1040,17 @@ def deterministic_condense_payload(
 ) -> str:
     """Deterministically condense ``payload`` to ``<= max_chars`` keeping head + IDs/URLs/paths."""
     budget = max(120, int(max_chars))
-    label = f" tool={tool_name}" if tool_name else ""
+    cleaned_tool_name = str(tool_name or "").strip()
+    label = f" tool={cleaned_tool_name}" if cleaned_tool_name else ""
     header = f"[condensed{label} chars={len(payload)} handle={handle_id}]"
     resolved_tool = str(lookup_tool_name or "read_tool_result").strip() or "read_tool_result"
     if isinstance(footer, str) and footer.strip():
         resolved_footer = footer.strip()
+    elif include_lookup_hint and cleaned_tool_name == "memory_companion_recall":
+        resolved_footer = (
+            f'提示：handle="{handle_id}" 仅含该次召回的 top-K 切片；查新话题请直接调 '
+            f'memory_companion_recall，仅回看本切片用 {resolved_tool}(handle_id="{handle_id}")。'
+        )
     elif include_lookup_hint:
         resolved_footer = f'Use {resolved_tool}(handle_id="{handle_id}", keyword="", offset=0) for full details.'
     else:
@@ -1077,7 +1215,13 @@ class ToolResultCondenser:
         )
         budget = self.config.max_condensed_chars
         resolved_tool = str(lookup_tool_name or "read_tool_result").strip() or "read_tool_result"
-        footer = f'[handle={stored.handle_id} chars={orig_len} | {resolved_tool}(handle_id="{stored.handle_id}")]'
+        if str(tool_name or "").strip() == "memory_companion_recall":
+            footer = (
+                f'[handle={stored.handle_id} chars={orig_len} | 仅含该次召回 top-K 切片，查新话题请直接调 '
+                f'memory_companion_recall，回看用 {resolved_tool}(handle_id="{stored.handle_id}")]'
+            )
+        else:
+            footer = f'[handle={stored.handle_id} chars={orig_len} | {resolved_tool}(handle_id="{stored.handle_id}")]'
 
         used_summarizer = False
         condensed_text = ""

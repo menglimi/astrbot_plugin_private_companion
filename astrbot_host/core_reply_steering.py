@@ -446,6 +446,16 @@ class SteeringAbortSignal:
 
 _MENTION_ACCOUNT_TAG_RE = re.compile(r"\[提及账号\s+([^\]]+?)\]")
 _SELF_MENTION_PREFIX_RE = re.compile(r"^(?:<提及自己>\s*)+")
+
+
+def _strip_self_mention_prefix(text: str) -> str:
+    raw = str(text or "").strip()
+    if not raw:
+        return ""
+    stripped = _SELF_MENTION_PREFIX_RE.sub("", raw).strip()
+    return stripped or raw
+
+
 _POSTURE_SEVERITY_RANK: dict[str, int] = {
     "casual": 0,
     "playful": 0,
@@ -590,9 +600,9 @@ def format_steering_event_text(
             stripped_self = _SELF_MENTION_PREFIX_RE.sub("", upgraded).strip()
             return stripped_self or upgraded
         if not fallback:
-            return _SELF_MENTION_PREFIX_RE.sub("", gmt).strip() or gmt
+            return _strip_self_mention_prefix(gmt)
 
-    return fallback
+    return _strip_self_mention_prefix(fallback)
 
 
 def _bundle_attr(bundle: Any, name: str) -> str:
@@ -672,7 +682,7 @@ def merge_steering_input(
     """Seamlessly combine original user text with arrived steering supplement(s)."""
     parts: list[str] = []
     seen_event_ids: set[str] = set()
-    base = str(initial_text or "").strip()
+    base = _strip_self_mention_prefix(initial_text)
     if base:
         parts.append(base)
     for item in supplements:
@@ -681,7 +691,7 @@ def merge_steering_input(
             continue
         if eid:
             seen_event_ids.add(eid)
-        text = str(item.text or "").strip()
+        text = _strip_self_mention_prefix(item.text)
         if text:
             parts.append(text)
     return "\n".join(parts)
@@ -1081,7 +1091,8 @@ def finish_steering_turn(
 
 def apply_steered_merged_text_to_event(event: Any, merged_text: str) -> bool:
     """Update *event*'s plain text with merged steering input while preserving media/mentions."""
-    text = str(merged_text or "").strip()
+    lines = [_strip_self_mention_prefix(line) for line in str(merged_text or "").splitlines()]
+    text = "\n".join(line for line in lines if line).strip()
     if event is None or not text:
         return False
     updated = False
