@@ -11,6 +11,7 @@ from dataclasses import dataclass, is_dataclass
 from inspect import isawaitable
 import json
 import logging
+import re
 import time
 from typing import Any
 import weakref
@@ -440,14 +441,100 @@ _INDETERMINATE_ERROR_CLASS_NAMES = frozenset({
     "ClientConnectionError",
     "RemoteProtocolError",
 })
+_AMBIGUOUS_ONEBOT_RETCODES = frozenset({None, 100, "100", 1200, "1200"})
+_NTQQ_AMBIGUOUS_RESULT_241_RE = re.compile(r"\bresult\s*[:=]\s*241\b", re.IGNORECASE)
+_NTQQ_ERR_FIELD_RE = re.compile(r"\berr(?:_?msg)?\s*[:=]\s*(.*)$", re.IGNORECASE)
+_ONEBOT_UNCONFIRMED_RECEIPT_RE = re.compile(
+    r"\b(?:delivery\s+was\s+not\s+confirmed|returned\s+no\s+message\s+receipt)\b",
+    re.IGNORECASE,
+)
+_PLATFORM_MODERATION_ERR_RE = re.compile(
+    r"(?:禁言|敏感|违规|违禁|风控|审核|拦截|屏蔽|封禁|踢出|退群|无权限|权限不足"
+    r"|banned|muted|forbidden|permission|blocked|moderation|censor|risk[\s_-]*control|sensitive|spam)",
+    re.IGNORECASE,
+)
+
+
+def extract_ambiguous_onebot_send_code(error: BaseException) -> str | None:
+    """Return a short protocol code when an OneBot/NTQQ send error has ambiguous delivery.
+
+    NTQQ group sends can broadcast the message to the group and still return
+    ``PbSendMsg`` ``result=241`` with an empty or non-moderation ``errMsg``, or
+    omit the confirmation receipt. Those must be classified as ``send_unknown``
+    rather than a definite platform rejection so callers neither retry blindly
+    nor claim the message was blocked.
+    """
+    if not isinstance(error, Exception):
+        return None
+    mro_names = {cls.__name__ for cls in type(error).__mro__}
+    result = getattr(error, "result", None)
+    if not isinstance(result, Mapping):
+        info = getattr(error, "info", None)
+        if isinstance(info, Mapping):
+            result = info
+    is_mapping_result = isinstance(result, Mapping)
+    if "ActionFailed" not in mro_names and not is_mapping_result:
+        return None
+    retcode = result.get("retcode") if is_mapping_result else getattr(error, "retcode", None)
+    if retcode not in _AMBIGUOUS_ONEBOT_RETCODES:
+        return None
+
+    text_fields: list[str] = []
+    explicit_err_parts: list[str] = []
+    data_field = result.get("data") if is_mapping_result else None
+    if is_mapping_result:
+        payload_mappings = [result]
+        if isinstance(data_field, Mapping):
+            payload_mappings.append(data_field)
+        for payload in payload_mappings:
+            for key in ("wording", "message", "msg", "errMsg", "err_msg", "err"):
+                raw_val = payload.get(key)
+                if isinstance(raw_val, str) and raw_val.strip():
+                    text_fields.append(raw_val.strip())
+                    if key in ("errMsg", "err_msg", "err"):
+                        explicit_err_parts.append(raw_val.strip())
+    if not text_fields:
+        raw_str = str(error).strip()
+        if raw_str:
+            text_fields.append(raw_str)
+    combined_text = "\n".join(text_fields)
+
+    if combined_text and _ONEBOT_UNCONFIRMED_RECEIPT_RE.search(combined_text):
+        return "unconfirmed_receipt"
+
+    has_result_241 = bool(combined_text and _NTQQ_AMBIGUOUS_RESULT_241_RE.search(combined_text))
+    if not has_result_241 and is_mapping_result:
+        if result.get("result") in (241, "241") or (
+            isinstance(data_field, Mapping) and data_field.get("result") in (241, "241")
+        ):
+            has_result_241 = True
+    if not has_result_241:
+        return None
+
+    for field_text in text_fields:
+        match = _NTQQ_ERR_FIELD_RE.search(field_text)
+        if match is not None:
+            extracted = match.group(1).strip().strip("'\"<>}")
+            if extracted and extracted.lower() not in {"none", "null", "undefined"}:
+                explicit_err_parts.append(extracted)
+    err_detail = " ".join(explicit_err_parts).strip()
+    if err_detail and _PLATFORM_MODERATION_ERR_RE.search(err_detail):
+        return None
+    return "result=241"
+
+
+def is_ambiguous_onebot_send_error(error: BaseException) -> bool:
+    """Return True when *error* is an ambiguous OneBot/NTQQ send acknowledgement."""
+    return extract_ambiguous_onebot_send_code(error) is not None
 
 
 def is_definite_platform_rejection(error: BaseException) -> bool:
     """Return True only when the platform synchronously confirmed the send was NOT delivered.
 
     Indeterminate transport or lifecycle errors (``TimeoutError``, ``ConnectionError``,
-    ``NetworkError``, ``CancelledError``, HTTP 408/5xx, or generic runtime errors)
-    always return False so delivery remains classified as ``send_unknown``.
+    ``NetworkError``, ``CancelledError``, HTTP 408/5xx, ambiguous NTQQ/OneBot
+    ``result=241`` acknowledgements, or generic runtime errors) always return False
+    so delivery remains classified as ``send_unknown``.
     """
     if not isinstance(error, Exception):
         return False
@@ -455,6 +542,8 @@ def is_definite_platform_rejection(error: BaseException) -> bool:
         return False
     mro_names = {cls.__name__ for cls in type(error).__mro__}
     if mro_names & _INDETERMINATE_ERROR_CLASS_NAMES:
+        return False
+    if is_ambiguous_onebot_send_error(error):
         return False
     if "ActionFailed" in mro_names:
         result = getattr(error, "result", None)

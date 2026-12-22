@@ -25,10 +25,13 @@ import hashlib
 import json
 import logging
 from pathlib import Path
+import posixpath
+import re
 import threading
 import time
 from types import SimpleNamespace
 from typing import Any
+from urllib.parse import unquote, urlparse
 
 try:
     from astrbot.core.agent.tool import FunctionTool, ToolSet
@@ -180,6 +183,7 @@ class WireProjectionStats:
     banter_prompt_blocks_stripped: int = 0
     warm_summary_promoted: bool = False
     warm_compaction_scheduled: bool = False
+    submitted_images_evicted: int = 0
 
     @property
     def changed(self) -> bool:
@@ -201,6 +205,7 @@ class WireProjectionStats:
             or self.banter_history_sliced
             or self.banter_prompt_blocks_stripped
             or self.warm_summary_promoted
+            or self.submitted_images_evicted
         )
 
 
@@ -1827,6 +1832,256 @@ def _maybe_capture_and_schedule_warm_compaction(
     )
 
 
+_SEND_MESSAGE_TOOL_NAME = "send_message_to_user"
+_TOOL_IMAGE_HEADER_RE = re.compile(
+    r"^\[Image from tool '([^']+)', path='([^']+)'[^\]]*\]$"
+)
+_WINDOWS_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:/")
+
+
+def _normalize_submitted_image_refs(raw: Any) -> set[str]:
+    """Normalize a local path, file URI, or URL into canonical match keys (zero I/O)."""
+    if not isinstance(raw, str):
+        return set()
+    stripped = raw.strip()
+    if not stripped or stripped.lower().startswith("data:"):
+        return set()
+    keys: set[str] = {stripped}
+    lowered = stripped.lower()
+    if lowered.startswith(("http://", "https://")):
+        return keys
+    candidate = stripped
+    if lowered.startswith("file://"):
+        try:
+            parsed = urlparse(stripped)
+            path_part = unquote(parsed.path or "")
+            if parsed.netloc and parsed.netloc.lower() != "localhost":
+                candidate = f"//{parsed.netloc}{path_part}"
+            elif re.match(r"^/[A-Za-z]:/", path_part):
+                candidate = path_part[1:]
+            else:
+                candidate = path_part
+        except Exception:
+            candidate = stripped
+    slashed = candidate.replace("\\", "/")
+    if slashed:
+        norm = posixpath.normpath(slashed)
+        keys.add(slashed)
+        keys.add(norm)
+        if _WINDOWS_DRIVE_PREFIX_RE.match(slashed):
+            keys.add(slashed.lower())
+        if _WINDOWS_DRIVE_PREFIX_RE.match(norm):
+            keys.add(norm.lower())
+    return keys
+
+
+def _parse_tool_arguments_mapping(raw_args: Any) -> Mapping[str, Any] | None:
+    if isinstance(raw_args, Mapping):
+        return raw_args
+    if isinstance(raw_args, str):
+        stripped = raw_args.strip()
+        if not stripped:
+            return None
+        try:
+            parsed = json.loads(stripped)
+        except (TypeError, ValueError):
+            return None
+        return parsed if isinstance(parsed, Mapping) else None
+    return None
+
+
+def _is_submitted_send_result(content: Any) -> bool:
+    """Return True when a send_message_to_user tool result represents a submitted send."""
+    if isinstance(content, str):
+        text = content.strip()
+    elif isinstance(content, list):
+        pieces = []
+        for part in content:
+            part_text = _value(part, "text")
+            if isinstance(part_text, str) and part_text.strip():
+                pieces.append(part_text.strip())
+        text = "\n".join(pieces).strip()
+    else:
+        text = ""
+    if not text:
+        return False
+    lowered = text.lower()
+    if lowered.startswith(("error:", "error ", "[error]", "failed to ", "tool execution failed")):
+        return False
+    if text.startswith("{"):
+        try:
+            parsed = json.loads(text)
+        except (TypeError, ValueError):
+            parsed = None
+        if isinstance(parsed, Mapping):
+            if parsed.get("delivery_status") == "unknown":
+                return True
+            if parsed.get("ok") is False or parsed.get("error"):
+                return False
+            status = str(parsed.get("status") or "").strip().lower()
+            if status in {"failed", "error", "denied", "blocked"}:
+                return False
+    return True
+
+
+def _collect_submitted_image_refs(messages: Sequence[Any]) -> dict[str, int]:
+    """Map normalized submitted image refs to the earliest send_message_to_user message index."""
+    tool_results_by_id: dict[str, Any] = {}
+    for msg in messages:
+        if _value(msg, "role") != "tool":
+            continue
+        cid = _value(msg, "tool_call_id")
+        if isinstance(cid, str) and cid:
+            tool_results_by_id[cid] = _value(msg, "content")
+
+    submitted: dict[str, int] = {}
+    for msg_index, msg in enumerate(messages):
+        if _value(msg, "role") != "assistant":
+            continue
+        for call in _value(msg, "tool_calls") or ():
+            cid = _value(call, "id")
+            if not isinstance(cid, str) or cid not in tool_results_by_id:
+                continue
+            if not _is_submitted_send_result(tool_results_by_id[cid]):
+                continue
+            raw_name = _call_name(call)
+            if not isinstance(raw_name, str) or not raw_name:
+                continue
+            fn = _value(call, "function")
+            raw_args = _value(fn, "arguments") if fn is not None else _value(call, "arguments")
+            resolved_name, resolved_args = _unwrap_deferred_call(raw_name, raw_args)
+            if str(resolved_name or "").strip() != _SEND_MESSAGE_TOOL_NAME:
+                continue
+            args_map = _parse_tool_arguments_mapping(resolved_args)
+            if not isinstance(args_map, Mapping):
+                continue
+            items = args_map.get("messages")
+            if not isinstance(items, Sequence) or isinstance(items, (str, bytes)):
+                continue
+            for item in items:
+                if not isinstance(item, Mapping):
+                    continue
+                if str(item.get("type") or "").strip().lower() != "image":
+                    continue
+                for field_name in ("path", "url"):
+                    for key in _normalize_submitted_image_refs(item.get(field_name)):
+                        prev = submitted.get(key)
+                        if prev is None or msg_index > prev:
+                            submitted[key] = msg_index
+    return submitted
+
+
+def _extract_wire_image_part_refs(part: Any) -> tuple[bool, str, str, Any]:
+    """Return ``(is_image, image_id, image_url, tool_result_index)`` for a wire content part."""
+    if _value(part, "type") != "image_url":
+        return False, "", "", None
+    image_url_obj = _value(part, "image_url")
+    if isinstance(image_url_obj, str):
+        return True, "", image_url_obj, None
+    image_id = str(_value(image_url_obj, "id") or "").strip()
+    url = str(_value(image_url_obj, "url") or "").strip()
+    tool_result_index = _value(image_url_obj, "tool_result_index")
+    return True, image_id, url, tool_result_index
+
+
+def _project_evict_submitted_generated_images(
+    messages: list[Any],
+    *,
+    start_index: int = 0,
+) -> tuple[list[Any], int]:
+    """Copy-on-write strip heavy generated image attachments already submitted via send_message_to_user.
+
+    Preserves a compact text receipt in place of the dropped image part so follow-up
+    rounds and subsequent turns do not re-encode or re-read multi-megabyte generated
+    PNGs that have already been sent. Never mutates *messages* or any nested objects.
+    """
+    submitted = _collect_submitted_image_refs(messages)
+    if not submitted:
+        return messages, 0
+
+    from .core_reply_media import _clone_message_content, _clone_part_with_text, _make_text_part
+
+    projected: list[Any] | None = None
+    evicted = 0
+
+    for msg_index in range(max(0, start_index), len(messages)):
+        message = messages[msg_index]
+        role = _value(message, "role")
+        if role == "system":
+            continue
+        content = _value(message, "content")
+        if not isinstance(content, list) or not content:
+            continue
+
+        new_parts: list[Any] = []
+        msg_changed = False
+        is_turn_continuation = bool(_value(message, "_turn_continuation"))
+
+        for part in content:
+            is_img, image_id, image_url, tool_result_index = _extract_wire_image_part_refs(part)
+            if not is_img:
+                new_parts.append(part)
+                continue
+
+            header_match = None
+            if new_parts and _value(new_parts[-1], "type") == "text":
+                prev_text = _value(new_parts[-1], "text")
+                if isinstance(prev_text, str):
+                    header_match = _TOOL_IMAGE_HEADER_RE.match(prev_text.strip())
+
+            is_tool_image = bool(
+                header_match is not None
+                or tool_result_index is not None
+                or role == "tool"
+                or is_turn_continuation
+            )
+            if not is_tool_image:
+                new_parts.append(part)
+                continue
+
+            candidate_raw_refs: list[str] = []
+            if header_match is not None:
+                candidate_raw_refs.append(header_match.group(2))
+            if image_id:
+                candidate_raw_refs.append(image_id)
+            if image_url and not image_url.lower().startswith("data:"):
+                candidate_raw_refs.append(image_url)
+
+            matched_ref = ""
+            for raw_ref in candidate_raw_refs:
+                for key in _normalize_submitted_image_refs(raw_ref):
+                    send_index = submitted.get(key)
+                    if send_index is not None and msg_index < send_index:
+                        matched_ref = raw_ref
+                        break
+                if matched_ref:
+                    break
+
+            if not matched_ref:
+                new_parts.append(part)
+                continue
+
+            if header_match is not None:
+                tool_name, header_path = header_match.group(1), header_match.group(2)
+                receipt_text = (
+                    f"[Image from tool '{tool_name}', path='{header_path}'] "
+                    "(已通过 send_message_to_user 提交，原图已折叠)"
+                )
+                new_parts[-1] = _clone_part_with_text(new_parts[-1], receipt_text)
+            else:
+                receipt_text = f"[已通过 send_message_to_user 提交图片，原图已折叠: path='{matched_ref}']"
+                new_parts.append(_make_text_part(message, receipt_text))
+            evicted += 1
+            msg_changed = True
+
+        if msg_changed:
+            if projected is None:
+                projected = list(messages)
+            projected[msg_index] = _clone_message_content(message, new_parts)
+
+    return (projected if projected is not None else messages), evicted
+
+
 def project_wire_messages(
     messages: Any,
     *,
@@ -2005,6 +2260,29 @@ def project_wire_messages(
             history_summary_active = False
             warm_summary_promoted = False
 
+    # ACP v1 compares the next history prefix to the persisted original.
+    # Let ACP budget replay images, and keep our eviction/budget for the live turn.
+    image_projection_start = _current_turn_start(working) if preserve_history_images else 0
+    submitted_images_evicted = 0
+    try:
+        working, submitted_images_evicted = _project_evict_submitted_generated_images(
+            working, start_index=image_projection_start,
+        )
+        if submitted_images_evicted:
+            logger.info(
+                "[CompanionV2] 出站投影已折叠已提交生图附件 mode=wire_projection where=%s "
+                "evicted=%s event_ref=%s",
+                where,
+                submitted_images_evicted,
+                _event_ref(event),
+            )
+    except Exception:
+        logger.warning(
+            "[CompanionV2] 出站投影已提交生图附件折叠失败，保留原样继续 where=%s event_ref=%s",
+            where, _event_ref(event), exc_info=True,
+        )
+        submitted_images_evicted = 0
+
     layered_images_decayed = 0
     layered_images_evicted = 0
     layered_captions_stripped = 0
@@ -2017,9 +2295,7 @@ def project_wire_messages(
             if layered_image_budget is not None
             else parse_layered_image_budget_policy(config, strict=False)
         )
-        # ACP v1 compares the next history prefix to the persisted original.
-        # Let ACP budget replay images, and keep our budget for the live turn.
-        start = _current_turn_start(working) if preserve_history_images else 0
+        start = image_projection_start
         budgeted, img_stats = apply_layered_image_budget(
             working[start:] if start else working, policy=layered_policy,
         )
@@ -2134,6 +2410,7 @@ def project_wire_messages(
         banter_history_sliced=banter_history_sliced,
         banter_prompt_blocks_stripped=banter_prompt_blocks_stripped,
         warm_summary_promoted=warm_summary_promoted,
+        submitted_images_evicted=submitted_images_evicted,
     )
     return working, stats
 
