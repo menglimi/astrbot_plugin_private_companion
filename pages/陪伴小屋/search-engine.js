@@ -2859,6 +2859,25 @@
         },
       },
       {
+        group: "models.surface",
+        groupTitle: "模型与连接 · 生图模型",
+        section: "image_routing",
+        sectionTitle: "生图容灾与审核回退",
+        field: "content_policy_fallback",
+        label: "内容审核退回时自动切换异构备用路线",
+        help: "开启后，当主路线触发上游内容审核误杀时，自动跳过同型号中转并尝试其他模型家族或 NAI 备用路线，默认关闭。",
+        aliases: [
+          "内容审核退回", "内容审核退回时自动切换异构备用路线", "审核误杀回退",
+          "内容审核自动切换", "异构备用路线", "生图审核回退", "安全审核切换备用",
+          "content_policy_fallback", "native_v2.output.content_policy_fallback",
+        ],
+        location: {
+          next: "manage", tab: "models", modelsTab: "image",
+          root: "#modelWorkspace",
+          selector: '[data-img-config-field="content_policy_fallback"], [data-img-policy-card]',
+        },
+      },
+      {
         group: "album.retention",
         groupTitle: "产出 · 相册保留与存储清理",
         section: "retention",

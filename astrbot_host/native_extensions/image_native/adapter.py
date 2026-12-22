@@ -291,13 +291,28 @@ class NativeImageProvider:
         if not isinstance(operation, dict) or operation.get("state") not in {"failed", "stopped"}:
             return None
         code = operation.get("error")
-        if code not in {"nai_upstream_policy_blocked", "nai_request_rejected"}:
-            return None
         receipt = operation.get("receipt")
         diagnostics = receipt.get("diagnostics") if isinstance(receipt, dict) else None
         if not isinstance(diagnostics, list):
             return None
-        from companion_v2.conversation.tool_failures import sanitize_upstream_detail
+        from companion_v2.conversation.tool_failures import (
+            IMAGE_CONTENT_POLICY_DETAIL,
+            sanitize_upstream_detail,
+        )
+        if code in {"native_endpoint_rejected", "native_endpoints_rejected"}:
+            attempted = [
+                item for item in diagnostics
+                if isinstance(item, dict) and item.get("reason") != "skipped_same_content_family"
+            ]
+            if (attempted
+                    and any(item.get("scope") == "content" for item in attempted)
+                    and not any(item.get("scope") in {"unconfirmed", "account", "rate"} for item in attempted)
+                    and (attempted[-1].get("scope") == "content"
+                         or all(item.get("scope") == "content" or item.get("status") == 0 for item in attempted))):
+                return IMAGE_CONTENT_POLICY_DETAIL
+            return None
+        if code not in {"nai_upstream_policy_blocked", "nai_request_rejected"}:
+            return None
         for item in diagnostics:
             if not isinstance(item, dict) or item.get("scope") != "endpoint":
                 continue
