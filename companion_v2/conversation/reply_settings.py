@@ -169,7 +169,7 @@ GROUP_SAFETY_DEFAULTS = {"enable_group_injection_guard": True,
 # in their own sections; this is the one place that says whether that source may
 # cancel a reply at all.
 SILENCE_DEFAULTS = {"recall_silence_enabled": True}
-PROMPT_DIET_DEFAULTS = {"prompt_minimal_persona_mode": True}
+PROMPT_DIET_DEFAULTS = {"prompt_minimal_persona_mode": False}
 THINKING_MONOLOGUE_DEFAULTS = {"first_person_thinking_monologue_enabled": True}
 
 # What one reply may carry beyond its text and originals. The component order

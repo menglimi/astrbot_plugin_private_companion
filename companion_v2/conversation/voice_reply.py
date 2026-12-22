@@ -15,10 +15,6 @@ from companion_v2.decision.turn_intent_bundle import coerce_turn_intent_bundle
 from companion_v2.execution.models import digest, stamp
 from companion_v2.foundation.refs import ScopeKind
 from companion_v2.system_prompts.catalog import (
-    DRAMA_DIRECTION,
-    S3_PRO_DIRECTION,
-    SLIM_DRAMA_DIRECTION,
-    SLIM_S3_PRO_DIRECTION,
     SLIM_VOICE_RULES,
     SLIM_VOICE_RULES_FOREIGN_TRANSLATION,
     VOICE_RULES,
@@ -753,14 +749,11 @@ def with_minimal_persona_mode(policy, enabled: bool = True, *, voice_rules_overr
 
 
 def compact_provider_direction(provider_instruction: str, *, minimal: bool = False) -> str:
-    """Swap unmodified built-in Drama 3 / S3 Pro directions for deduplicated slim variants in minimal mode."""
-    if not minimal or not isinstance(provider_instruction, str) or not provider_instruction:
-        return provider_instruction
-    stripped = provider_instruction.strip()
-    if stripped == DRAMA_DIRECTION.strip():
-        return SLIM_DRAMA_DIRECTION
-    if stripped == S3_PRO_DIRECTION.strip():
-        return SLIM_S3_PRO_DIRECTION
+    """Preserve provider-specific voice acting directions intact, including in minimal mode.
+
+    Drama 3 and Fish Audio S3 Pro depend on full natural-language acting examples
+    and language-freedom guidance; stripping them degrades expressive tagging.
+    """
     return provider_instruction
 
 

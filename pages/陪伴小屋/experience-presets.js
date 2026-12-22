@@ -160,7 +160,7 @@ window.CompanionExperiencePresets = (() => {
     field(REPLY, "prompt_minimal_persona_mode", "插件规则极简去客服味模式（100% 保留原角色人设）", true, false,
       { tier: "core",
         aliases: ["插件规则极简去客服味模式", "去客服味", "100%保留原角色人设", "极简活人提示词瘦身", "去法典"],
-        note: "只撕掉插件官僚条例、合并语音重复提示，一字不动控制台角色人设与示例对话。" }),
+        note: "只撕掉插件官僚条例、合并语音重复协议（完整保留 Drama 3 / S3 Pro 自然语言表演指令），一字不动控制台角色人设与示例对话。" }),
     field(REPLY, "first_person_thinking_monologue_enabled", "思考过程第一人称内心独白引导", true, false,
       { tier: "core",
         aliases: ["第一人称内心独白", "思考第一人称", "内心独白", "去审题感"],

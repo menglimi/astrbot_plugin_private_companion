@@ -83,6 +83,11 @@ class RequestAssemblyInspectorTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             inspect_request_assembly(None, None, scenario="invalid_mode")
 
+    def test_safe_read_minimal_persona_mode_defaults_false_without_context(self):
+        from companion_v2.conversation.request_assembly_inspector import _safe_read_minimal_persona_mode
+
+        self.assertFalse(_safe_read_minimal_persona_mode(None, None, NOW))
+
 
 class SavedPromptInspectionTests(ManagementFixture):
     def test_saved_overrides_match_preview_and_assembly_contracts(self):
