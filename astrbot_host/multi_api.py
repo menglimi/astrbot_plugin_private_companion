@@ -98,17 +98,26 @@ class TargetControllerView:
 
     @property
     def session(self):
+        return self._session(self._context_target_id)
+
+    def role_session(self):
+        """Resolve the role on the requested account, including windows opened since registration."""
+        if self.controller.settings.window_link_for_target(self.target_id) is not None:
+            return self.session
+        return self._session(self.target_id, role_scope=True)
+
+    def _session(self, target_id, **options):
         controller = self.controller
         session = controller.session or controller.last_session
         if session is None or controller.runtime is None:
             return None
         try:
-            context = controller.authority.context(self._context_target_id, self.role_id)
+            context = controller.authority.context(target_id, self.role_id, **options)
         except TaskError:
             # A role shared by several windows only has its context registered
             # on the primary route; page reads for an alias should use that same
             # role context instead of failing with a generic "unreadable" note.
-            link = controller.settings.window_link_for_target(self._context_target_id)
+            link = controller.settings.window_link_for_target(target_id)
             if link is None:
                 raise
             context = controller.authority.context(link.primary_target_id, self.role_id)

@@ -508,45 +508,60 @@ class MultiAuthority:
             # Life and proactive workers must bind the same fresh actor as intake.
             return replace(context, actor=self.actor(target))
 
-    def context(self, target_id, role_id, *, read_only=False):
+    def context(self, target_id, role_id, *, read_only=False, role_scope=False):
         target = self.target(target_id)
         role_id = self.settings.canonical_role_id(role_id)
         # Identity and persona validity can change as time advances.
         if isinstance(target, GroupTarget):
             raise TaskError("host_group_context_requires_event", "a group context requires its actual authenticated speaker")
-        stored = self.read(self.context_key(target, role_id))
-        if stored is None:
-            # Wildcard private targets are materialized per native participant.
-            # Their context is therefore keyed by the materialized target ID,
-            # while callers may still hold the account-level template.  Resolve
-            # the existing runtime records through StorageRuntime and match the
-            # stable route plus the role binding instead of inventing a second
-            # persistence path.
-            prefix = "host.multi.context:"
-            for row in self.runtime.read_all(
-                    "SELECT value FROM runtime_metadata WHERE substr(key, 1, ?) = ?",
-                    (len(prefix), prefix)):
-                try:
-                    candidate = json.loads(row["value"])
-                    scope = ScopeRef.restore(candidate)
-                except (TypeError, ValueError, KeyError):
+        # The profile can use this account's wildcard key. It points to an
+        # actual participant's scope and is refreshed when that role is selected.
+        sources = [target]
+        if role_scope and target.participant_id != "*":
+            template = self.settings.private_target(target.platform_id, target.account_id, "*")
+            if template is not None and template.bot_id == target.bot_id:
+                sources.append(template)
+        for source in sources:
+            stored = self.read(self.context_key(source, role_id))
+            if stored is None:
+                continue
+            try:
+                return self._bound_context(source, role_id, ScopeRef.restore(stored), read_only=read_only)
+            except TaskError as error:
+                if not role_scope or error.code not in {"host_context_unavailable", "host_persona_binding_changed"}:
+                    raise
+
+        # Older materialized windows may only have a participant-specific key.
+        # Window requests must still match the selected participant.
+        prefix = "host.multi.context:"
+        for row in self.runtime.read_all(
+                "SELECT value FROM runtime_metadata WHERE substr(key, 1, ?) = ?",
+                (len(prefix), prefix)):
+            try:
+                scope = ScopeRef.restore(json.loads(row["value"]))
+            except (TypeError, ValueError, KeyError):
+                continue
+            if (scope.installation_id != self.runtime.installation_id
+                    or scope.kind.value != "private"
+                    or scope.platform != target.platform_id
+                    or scope.account_id != target.account_id
+                    or scope.bot_id != target.bot_id
+                    or (not role_scope and target.participant_id != "*"
+                        and scope.native_scope_id != target.participant_id)):
+                continue
+            resolution = self.personas.resolve(scope, observed_at=self.now())
+            if (resolution.failure is not None or self.settings.canonical_role_id(
+                    resolution.unwrap().binding.role.subject_id) != role_id):
+                continue
+            source = target
+            if role_scope:
+                source = self.settings.private_target(scope.platform, scope.account_id, scope.native_scope_id)
+                if source is None or source.bot_id != target.bot_id:
                     continue
-                if (scope.kind.value != "private"
-                        or scope.platform != target.platform_id
-                        or scope.account_id != target.account_id
-                        or scope.bot_id != target.bot_id
-                        or (target.participant_id != "*"
-                            and scope.native_scope_id != target.participant_id)):
-                    continue
-                resolution = self.personas.resolve(scope, observed_at=self.now())
-                if (resolution.failure is None
-                        and self.settings.canonical_role_id(
-                            resolution.unwrap().binding.role.subject_id) == role_id):
-                    stored = candidate
-                    break
-        if stored is None:
-            raise TaskError("host_context_unavailable", "the private persona has no resolved host conversation yet")
-        scope = ScopeRef.restore(stored)
+            return self._bound_context(source, role_id, scope, read_only=read_only)
+        raise TaskError("host_context_unavailable", "the private persona has no resolved host conversation yet")
+
+    def _bound_context(self, target, role_id, scope, *, read_only):
         role = SubjectRef(scope.installation_id, SubjectKind.BOT, role_id)
         resolved_target = self.settings.private_target(scope.platform, scope.account_id, scope.native_scope_id)
         # A wildcard target is materialized for each native private route.  The

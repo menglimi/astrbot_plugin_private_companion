@@ -653,6 +653,63 @@ class ConfigurationWebAPITests(MultiFixture, unittest.IsolatedAsyncioTestCase):
         finally:
             self.controller.unregister_routes()
 
+    async def test_role_profile_finds_a_materialized_private_window_after_route_registration(self):
+        config = multi_config()
+        config["multi_host"]["targets"].append({
+            "target_id": "wild", "platform_id": "qq-main", "account_id": "100",
+            "bot_id": "bot-a", "participant_id": "*",
+        })
+        self.controller = self.make_controller(config)
+        app = await self.start_host()
+        self.controller.register_routes()
+        self.addCleanup(self.controller.unregister_routes)
+        handlers = {path: handler for path, handler, _, _ in self.native.registered_web_apis}
+        paths = {(target["target_id"], role["role_id"]): role["config_api"]
+                 for target in self.controller.web_api.target_inventory() for role in target["roles"]}
+        path = paths["first", "role-b"]
+        query = {"sections": "role_profile", "target_id": "first", "role_id": "role-b"}
+        settings, authority = self.controller.settings, self.controller.authority
+        first = settings.target("first")
+        first_key = authority.context_key(first, "role-b")
+        with app.runtime.transaction() as connection:
+            connection.execute("DELETE FROM runtime_metadata WHERE key = ?", (first_key,))
+
+        # The same role already exists on the second account, outside this route.
+        self.assertEqual((await call(handlers[path], query=query))["message"], "host_context_unavailable")
+        window = settings.private_target(first.platform_id, first.account_id, "321")
+        scope = replace(authority.context("first", "role-a").scope, native_scope_id="321",
+                        session_id="321", conversation_id="wild-conversation")
+        role = SubjectRef(scope.installation_id, SubjectKind.BOT, "role-b")
+        authority.select(window, scope, role)
+        response = await call(handlers[path], query=query)
+        self.assertEqual(response["status"], "ok", response)
+        profile = response["data"]["sections"]["role_profile"]
+        saved = await call(handlers[path + "/configure"], {
+            "section": "role_profile", "operation_key": "materialized-profile", "edit_token": profile["edit_token"],
+            "target_id": "first", "role_id": "role-b", "changes": {"identity": "山间邮递员"},
+        })
+        self.assertEqual(saved["status"], "ok", saved)
+
+        # Older installations may only have the materialized key.
+        with app.runtime.transaction() as connection:
+            connection.execute("DELETE FROM runtime_metadata WHERE key = ?",
+                               (authority.context_key(settings.target("wild"), "role-b"),))
+        reread = await call(handlers[path], query=query)
+        self.assertEqual(reread["data"]["sections"]["role_profile"]["settings"]["identity"], "山间邮递员")
+        self.assertIsNone(authority.read(first_key))
+        # A stale template record cannot substitute a different persona.
+        authority.write(authority.context_key(settings.target("wild"), "role-b"),
+                        authority.context("first", "role-a").scope.document())
+        recovered = await call(handlers[path], query=query)
+        self.assertEqual(recovered["data"]["sections"]["role_profile"]["settings"]["identity"], "山间邮递员")
+        other = await call(handlers[paths["first", "role-a"]], query={"sections": "role_profile"})
+        self.assertEqual(other["data"]["sections"]["role_profile"]["settings"]["identity"], "")
+        for sections in ("relationship_profile", "role_profile,relationship_profile"):
+            response = await call(handlers[path], query={**query, "sections": sections})
+            self.assertEqual(response["message"], "host_context_unavailable")
+        mismatch = await call(handlers[path], query={**query, "target_id": "wild"})
+        self.assertEqual(mismatch["message"], "configuration_target_changed")
+
     async def test_relationship_profile_is_saved_per_person_for_the_same_role(self):
         config = multi_config(delivery_mode="onebot_private")
         config["multi_host"]["targets"].append({

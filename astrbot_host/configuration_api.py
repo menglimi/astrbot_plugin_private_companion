@@ -684,10 +684,13 @@ class ConfigurationWebAPI:
             controller = self.controller
             if controller._terminated:
                 raise TaskError("staging_host_terminated", "plugin is stopped")
+            requested = self._requested(query) if action == "status" else (data["section"],)
             if self.setup_context is not None:
                 if {"target_id", "role_id"} & (query_keys | set(data or {})):
                     raise TaskError("configuration_request_invalid", "setup uses the confirmed administrator window")
                 session, context, _instruction = await self.setup_context()
+            elif requested == ("role_profile",) and hasattr(controller, "role_session"):
+                session = await asyncio.to_thread(controller.role_session)
             else:
                 session = controller.session or controller.last_session
             if session is None or controller.runtime is None:
@@ -701,8 +704,6 @@ class ConfigurationWebAPI:
                     data.get("role_id", "") if isinstance(data, dict) else query.get("role_id", ""))
             observed_at = controller.now()
             if action == "status":
-                requested = self._requested(query)
-
                 def read_all():
                     operator = dashboard_operator(runtime, username, at=observed_at)
                     return self._read_sections_sync(application, context, operator, requested)
