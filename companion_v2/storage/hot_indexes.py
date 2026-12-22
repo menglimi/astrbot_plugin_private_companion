@@ -489,6 +489,47 @@ ARCHIVE_AND_NATIVE_INDEX_SPECS: tuple[HotIndexSpec, ...] = (
         min_sqlite_version=MIN_SQLITE_EXPRESSION_INDEX,
         requires_json1=True,
     ),
+    # Ultra-sparse per-origin partial index eliminating full-origin JSON scan in
+    # proactive/service.has_inflight_contact() judge_pending probe.
+    HotIndexSpec(
+        table="proactive_contacts",
+        name="idx_proactive_contacts_origin_judge_pending_expires",
+        statement=(
+            "CREATE INDEX IF NOT EXISTS idx_proactive_contacts_origin_judge_pending_expires "
+            "ON proactive_contacts("
+            "origin_key, json_extract(record_json, '$.expires_at')) "
+            "WHERE json_extract(record_json, '$.decision') = 'judge_pending' "
+            "AND json_extract(record_json, '$.expires_at') IS NOT NULL"
+        ),
+        min_sqlite_version=MIN_SQLITE_EXPRESSION_INDEX,
+        requires_json1=True,
+    ),
+    # Ultra-sparse active-task covering partial index eliminating historical
+    # terminal task scans in proactive/budget.py (_decision_usage pending probe)
+    # and active execution_tasks counts.
+    HotIndexSpec(
+        table="execution_tasks",
+        name="idx_execution_tasks_origin_kind_active",
+        statement=(
+            "CREATE INDEX IF NOT EXISTS idx_execution_tasks_origin_kind_active "
+            "ON execution_tasks(origin_key, kind, state, task_id) "
+            "WHERE state IN ('created', 'admitted', 'running', 'retry_scheduled', 'cancelling')"
+        ),
+        min_sqlite_version=MIN_SQLITE_PARTIAL_INDEX,
+    ),
+    # Ultra-sparse partial index for unresolved background_deliveries so
+    # proactive/budget.py (_session_delivery_counts recent_d CTE) never falls
+    # back to a full table scan on skewed single-origin databases after ANALYZE.
+    HotIndexSpec(
+        table="background_deliveries",
+        name="idx_background_deliveries_origin_owner_unresolved",
+        statement=(
+            "CREATE INDEX IF NOT EXISTS idx_background_deliveries_origin_owner_unresolved "
+            "ON background_deliveries(origin_key, owner, state) "
+            "WHERE state IN ('pending', 'dispatched', 'accepted', 'unknown')"
+        ),
+        min_sqlite_version=MIN_SQLITE_PARTIAL_INDEX,
+    ),
 )
 
 

@@ -75,7 +75,20 @@ class ContactBudget:
         unresolved_cutoff = stamp(now_utc - UNRESOLVED_LOOKBACK)
         earliest = min(cutoff, unresolved_cutoff)
         direct = self.runtime.read_one(
-            """SELECT
+            """WITH recent_d AS (
+                SELECT state, delivered_at, dispatched_at,
+                       json_extract(request_json, '$.source_ref') AS source_ref
+                FROM background_deliveries
+                WHERE origin_key = ? AND owner = 'proactive.contact'
+                  AND state = 'delivered' AND delivered_at >= ?
+                UNION ALL
+                SELECT state, delivered_at, dispatched_at,
+                       json_extract(request_json, '$.source_ref') AS source_ref
+                FROM background_deliveries
+                WHERE origin_key = ? AND owner = 'proactive.contact'
+                  AND state IN ('pending', 'dispatched', 'accepted', 'unknown')
+            )
+            SELECT
                 COUNT(DISTINCT CASE
                     WHEN (d.state = 'pending' AND c.created_at >= ?)
                       OR (d.state IN ('dispatched', 'accepted', 'unknown')
@@ -90,12 +103,14 @@ class ContactBudget:
                       OR (d.state IN ('dispatched', 'accepted', 'unknown')
                           AND COALESCE(d.dispatched_at, c.created_at) >= ?)
                     THEN c.contact_id END) AS unresolved
-            FROM proactive_contacts c
-            JOIN background_deliveries d ON json_extract(d.request_json, '$.source_ref') = c.contact_id
-            WHERE c.origin_key = ? AND d.owner = 'proactive.contact' AND c.contact_id != ?
+            FROM recent_d d
+            JOIN proactive_contacts c ON c.contact_id = d.source_ref
+            WHERE c.origin_key = ? AND c.contact_id != ?
                 AND COALESCE(json_extract(c.record_json, '$.administrator_test'), 0) = 0
                 AND (c.created_at >= ? OR d.delivered_at >= ? OR d.dispatched_at >= ?)""",
             (
+                context.key, cutoff,
+                context.key,
                 cutoff, unresolved_cutoff, cutoff,
                 cutoff,
                 cutoff, unresolved_cutoff,

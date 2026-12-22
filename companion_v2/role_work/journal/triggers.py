@@ -438,7 +438,7 @@ class JournalTriggers:
             if operation.replayed:
                 return Outcome.success(self._receipt(context, operation, replayed=True))
             self._invocations.add(invocation)
-            candidates = self.collector.for_day(context, target)
+            candidates = await asyncio.to_thread(self.collector.for_day, context, target)
             if extra or restore_revision:
                 candidates = replace(candidates, materials=candidates.materials + extra,
                                      restore_revision=restore_revision)
