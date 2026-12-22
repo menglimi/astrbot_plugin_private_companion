@@ -27,6 +27,26 @@ _RAIN_EN_TAGS = frozenset({"trench", "windbreaker", "waterproof", "rain", "rainy
 _LIGHT_EN_TAGS = frozenset({"short sleeve", "sleeveless", "sundress", "linen", "chiffon", "sandal", "summer", "light", "hot"})
 _COZY_EN_TAGS = frozenset({"lounge", "cozy", "soft", "home", "cardigan", "hoodie", "knit", "pajamas"})
 
+# Structured non-daily occasion/style tags excluded from automatic daily rotation.
+# Special-occasion, ceremonial, sleepwear, uniform, swimwear, and disguise entries
+# remain available for explicit/scene-triggered selection without leaking into
+# ordinary daily outfit picks even when all daily items are on cooldown.
+_NON_DAILY_EN_TAGS: frozenset[str] = frozenset({
+    "wedding", "bridal", "formal", "gown", "evening_gown", "ballgown",
+    "sleepwear", "nightwear", "pajamas", "pyjamas", "lingerie",
+    "costume", "cosplay", "disguise",
+    "uniform", "school_uniform",
+    "swim", "swimwear", "swimsuit", "bikini",
+    "ceremonial",
+})
+_NON_DAILY_ZH_TAGS: frozenset[str] = frozenset({
+    "婚纱", "礼服", "晚礼服", "正式礼服", "演出服",
+    "睡衣", "内衣",
+    "变装", "制服", "校服",
+    "泳装", "泳衣", "比基尼",
+})
+NON_DAILY_STYLE_TAGS: frozenset[str] = _NON_DAILY_EN_TAGS | _NON_DAILY_ZH_TAGS
+
 _MIRROR_SELFIE_RE = re.compile(
     r"对镜|全身镜|\bmirror[\s_-]*selfie\b|\bfull[\s_-]*length\s+mirror\b",
     re.IGNORECASE,
@@ -408,6 +428,61 @@ def strip_conflicting_garment_phrases(text: str, selected_slots: Mapping[str, Wa
     return result
 
 
+def _is_non_daily_tag(raw_tag: str) -> bool:
+    if not isinstance(raw_tag, str):
+        return False
+    cleaned = raw_tag.strip().casefold()
+    if not cleaned:
+        return False
+    normalized = cleaned.replace("-", "_").replace(" ", "_")
+    if normalized in NON_DAILY_STYLE_TAGS:
+        return True
+    if any(tok in _NON_DAILY_EN_TAGS for tok in normalized.split("_") if tok):
+        return True
+    return any(zh in cleaned for zh in _NON_DAILY_ZH_TAGS)
+
+
+def is_daily_rotation_eligible_item(
+    item: WardrobeItem,
+    *,
+    allow_intimate: bool = False,
+    allow_special_occasion: bool = False,
+) -> bool:
+    """Return whether a wardrobe item may be auto-selected in daily outfit rotation."""
+    if not allow_intimate and item.is_intimate:
+        return False
+    if not allow_special_occasion:
+        for tag in (*item.style_tags, *item.tags, *item.garment_tags_en):
+            if _is_non_daily_tag(tag):
+                return False
+    return True
+
+
+def is_daily_rotation_eligible_outfit(
+    outfit: WardrobeOutfit,
+    items_by_id: Mapping[str, WardrobeItem] | None = None,
+    *,
+    allow_intimate: bool = False,
+    allow_special_occasion: bool = False,
+) -> bool:
+    """Return whether a named outfit bundle may be auto-selected in daily rotation."""
+    if not allow_special_occasion:
+        if any(_is_non_daily_tag(tag) for tag in outfit.style_tags):
+            return False
+    if items_by_id is not None:
+        for slot_name, ref_id in outfit.slot_items:
+            if slot_name == WardrobeSlot.INTIMATE.value and not allow_intimate:
+                continue
+            matched = items_by_id.get(ref_id)
+            if matched is not None and not is_daily_rotation_eligible_item(
+                matched,
+                allow_intimate=allow_intimate,
+                allow_special_occasion=allow_special_occasion,
+            ):
+                return False
+    return True
+
+
 def _days_since(last_worn_at: str | None, local_date: str) -> int | None:
     if not last_worn_at:
         return None
@@ -417,6 +492,16 @@ def _days_since(last_worn_at: str | None, local_date: str) -> int | None:
     except ValueError:
         return None
     return (today - worn).days
+
+
+def _recency_rank(last_worn_at: str | None, local_date: str) -> tuple[int, int]:
+    """Higher tuple ranks less recently worn entries first (never-worn highest)."""
+    if not last_worn_at:
+        return (1, 0)
+    elapsed = _days_since(last_worn_at, local_date)
+    if elapsed is None:
+        return (1, 0)
+    return (0, elapsed)
 
 
 def _on_cooldown(
@@ -474,7 +559,7 @@ def _score_item(
     recent_worn_ids: frozenset[str],
     default_rotation_days: int,
     seed: str,
-) -> tuple[float, str]:
+) -> tuple[float, tuple[int, int], str]:
     blob = _item_blob(item)
     score = 0.0
     if weather.season in item.season_tags:
@@ -501,7 +586,7 @@ def _score_item(
         item.last_worn_at, item.rotation_cooldown_days, local_date, default_rotation_days=default_rotation_days
     ):
         score -= 6.0
-    return score, _stable_tiebreak(seed, item.item_id)
+    return score, _recency_rank(item.last_worn_at, local_date), _stable_tiebreak(seed, item.item_id)
 
 
 def _score_outfit(
@@ -512,7 +597,7 @@ def _score_outfit(
     recent_worn_ids: frozenset[str],
     default_rotation_days: int,
     seed: str,
-) -> tuple[float, str]:
+) -> tuple[float, tuple[int, int], str]:
     score = 0.0
     if weather.season in outfit.season_tags:
         score += 3.0
@@ -532,7 +617,7 @@ def _score_outfit(
         outfit.last_worn_at, outfit.rotation_cooldown_days, local_date, default_rotation_days=default_rotation_days
     ):
         score -= 7.0
-    return score, _stable_tiebreak(seed, outfit.outfit_id)
+    return score, _recency_rank(outfit.last_worn_at, local_date), _stable_tiebreak(seed, outfit.outfit_id)
 
 
 def compose_cross_modal_care(
@@ -612,6 +697,7 @@ def resolve_outfit_for_context(
     recent_worn_ids: Iterable[str] = (),
     rotation_days: int = 7,
     allow_intimate: bool = False,
+    allow_special_occasion: bool = False,
     seed: str = "",
 ) -> ResolvedOutfit:
     """Select a weather/season/cooldown-aware, conflict-free outfit across wardrobe slots."""
@@ -621,9 +707,15 @@ def resolve_outfit_for_context(
     mirror = detect_mirror_selfie(prompt_text)
     mirror_note = mirror_selfie_guidance(prompt_text)
 
+    all_items = tuple(items)
+    all_items_by_id = {item.item_id: item for item in all_items}
     eligible_items = [
-        item for item in items
-        if allow_intimate or not item.is_intimate
+        item for item in all_items
+        if is_daily_rotation_eligible_item(
+            item,
+            allow_intimate=allow_intimate,
+            allow_special_occasion=allow_special_occasion,
+        )
     ]
     by_id = {item.item_id: item for item in eligible_items}
     recent_set = frozenset(recent_worn_ids or ())
@@ -635,6 +727,13 @@ def resolve_outfit_for_context(
     # 1. Try named outfit bundles first when they resolve to at least one eligible item.
     resolvable_outfits: list[tuple[WardrobeOutfit, dict[str, WardrobeItem]]] = []
     for outfit in outfits or ():
+        if not is_daily_rotation_eligible_outfit(
+            outfit,
+            all_items_by_id,
+            allow_intimate=allow_intimate,
+            allow_special_occasion=allow_special_occasion,
+        ):
+            continue
         resolved_bundle: dict[str, WardrobeItem] = {}
         for slot_name, ref_id in outfit.slot_items:
             if slot_name == WardrobeSlot.INTIMATE.value and not allow_intimate:
@@ -763,6 +862,7 @@ def resolve_outfit_for_context(
 
 
 __all__ = [
+    "NON_DAILY_STYLE_TAGS",
     "ResolvedOutfit",
     "SLOT_ORDER",
     "SleepCareSummary",
@@ -771,6 +871,8 @@ __all__ = [
     "compose_cross_modal_care",
     "detect_mirror_selfie",
     "format_outfit_prompt_summary",
+    "is_daily_rotation_eligible_item",
+    "is_daily_rotation_eligible_outfit",
     "mirror_selfie_guidance",
     "resolve_outfit_for_context",
     "strip_conflicting_garment_phrases",

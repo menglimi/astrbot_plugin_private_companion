@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
 from datetime import datetime, time, timedelta
 import hashlib
+import inspect
 from io import BytesIO
 import json
 import logging
@@ -29,7 +31,7 @@ from companion_v2.relationships.private_access import REVOCABLE_ABSENCE_CODES
 from companion_v2.storage.generated_album import album_filename, hidden_album_ids
 from companion_v2.storage.image_payloads import MARKER_PREFIX, image_root, is_marker, load_image, store_image
 
-from .models import MAX_ASSET_BYTES, ReferenceRole
+from .models import MAX_ASSET_BYTES, ReferenceRole, ReferenceState, WardrobeSlot
 from .photo_wardrobe_resolver import (
     classify_weather_profile,
     compose_cross_modal_care,
@@ -50,6 +52,61 @@ _DAILY_OUTFIT_ID_RE = re.compile(r"^wardrobe-outfit:([0-9a-f]{8}):(\d{4}-\d{2}-\
 _SAFE_IMAGE_MIMES = frozenset({"image/png", "image/jpeg", "image/webp", "image/gif"})
 TIMEOUT = 360
 logger = logging.getLogger(__name__)
+_OUTFIT_REFERENCE_SLOT_PRIORITY: tuple[str, ...] = (
+    WardrobeSlot.WHOLE.value,
+    WardrobeSlot.OUTER.value,
+    WardrobeSlot.UPPER.value,
+    WardrobeSlot.LOWER.value,
+    WardrobeSlot.FEET.value,
+    WardrobeSlot.ACCESSORY.value,
+    WardrobeSlot.INTIMATE.value,
+)
+
+
+@dataclass(frozen=True)
+class _DailyOutfitSelection:
+    item_ids: tuple[str, ...] = ()
+    outfit_id: str | None = None
+    ordered_items: tuple = ()
+    image_max_count: int = 3
+
+
+def _ordered_resolved_items(resolved, selected) -> tuple:
+    if resolved is not None and resolved.slots:
+        return tuple(
+            resolved.slots[slot]
+            for slot in _OUTFIT_REFERENCE_SLOT_PRIORITY
+            if slot in resolved.slots
+        )
+    if selected is not None:
+        return (selected,)
+    return ()
+
+
+def _primary_daily_item_id(ordered_items, *, outfit_references=()) -> str | None:
+    if not ordered_items:
+        return None
+    ref_set = frozenset(outfit_references or ())
+    if ref_set:
+        for item in ordered_items:
+            if getattr(item, "asset_id", None) in ref_set:
+                return item.item_id
+    for item in ordered_items:
+        if getattr(item, "asset_id", None):
+            return item.item_id
+    return ordered_items[0].item_id
+
+
+def _supports_kwarg(target_fn, name: str) -> bool:
+    try:
+        side_effect = getattr(target_fn, "side_effect", None)
+        inspect_target = side_effect if callable(side_effect) else target_fn
+        sig = inspect.signature(inspect_target)
+        return name in sig.parameters or any(
+            param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()
+        )
+    except (TypeError, ValueError):
+        return False
 
 
 def daily_outfit_image_id(owner: str, local_date: str, content_hash: str) -> str:
@@ -409,6 +466,41 @@ class DailyOutfitPhotos:
                 return asset.asset_id
         return assets[0].asset_id if assets else None
 
+    def _valid_outfit_reference_ids(self, context, at, ordered_items, *, identity=None, limit=3) -> tuple[str, ...]:
+        if not ordered_items:
+            return ()
+        try:
+            if not self.app.reference_settings.read(context, at)["enabled"]:
+                return ()
+        except TaskError:
+            return ()
+        from .service import OWNED_REFERENCE_PREFIX
+        references = self.app.references
+        owner = references.owner(context)
+        max_count = max(1, min(int(limit or 3), 8))
+        seen = {identity} if isinstance(identity, str) and identity else set()
+        resolved_ids: list[str] = []
+        for item in ordered_items:
+            asset_id = getattr(item, "asset_id", None)
+            if not isinstance(asset_id, str) or not asset_id or asset_id in seen:
+                continue
+            seen.add(asset_id)
+            asset = references.assets.get(owner, asset_id)
+            if (asset is None or asset.state is not ReferenceState.ACTIVE
+                    or not asset.media_ref.startswith(OWNED_REFERENCE_PREFIX)):
+                continue
+            if ReferenceRole.OUTFIT.value not in references.assets.roles_of(owner, asset.asset_id):
+                continue
+            try:
+                if references.assets.get_payload(owner, asset.asset_id) is None:
+                    continue
+            except TaskError:
+                continue
+            resolved_ids.append(asset.asset_id)
+            if len(resolved_ids) >= max_count:
+                break
+        return tuple(resolved_ids)
+
     def _sleep_context(self, context, at):
         """Best-effort read of optional recent sleep observations without network I/O."""
         provider = getattr(self.app, "sleep_context_provider", None)
@@ -480,6 +572,8 @@ class DailyOutfitPhotos:
             sleep_ctx = self._sleep_context(context, at)
             wardrobe_doc = {}
             resolved = None
+            selected = None
+            image_max_count = 3
             references = self.app.references
             try:
                 wardrobe_options = references.wardrobe_options(context)
@@ -490,6 +584,9 @@ class DailyOutfitPhotos:
             if wardrobe_options.get("enabled") and wardrobe_options.get("prompt_enabled"):
                 owner = references.owner(context)
                 wardrobe_doc = {"preferences": wardrobe_options["tendency"][:500]}
+                raw_max = wardrobe_options.get("image_max_count", 3)
+                if type(raw_max) is int and not isinstance(raw_max, bool) and raw_max >= 1:
+                    image_max_count = raw_max
                 selected = references.assets.daily_outfit_item(owner, day.isoformat())
                 items = references.assets.list_items(owner, limit=None)
                 outfits = references.assets.list_outfits(owner)
@@ -522,9 +619,16 @@ class DailyOutfitPhotos:
                 elif selected:
                     wardrobe_doc["suggested_garment"] = {"name": selected.name, "details": selected.description[:400]}
             outfit_doc = self.app.calendar_planning.today_outfit(context, at)
-            return sleep_ctx, wardrobe_doc, resolved, outfit_doc
+            ordered_items = _ordered_resolved_items(resolved, selected)
+            selection = _DailyOutfitSelection(
+                item_ids=resolved.item_ids if resolved is not None else (),
+                outfit_id=resolved.outfit_id if resolved is not None else None,
+                ordered_items=ordered_items,
+                image_max_count=image_max_count,
+            )
+            return sleep_ctx, wardrobe_doc, resolved, selection, outfit_doc
 
-        sleep_ctx, wardrobe, resolved_outfit, outfit = await asyncio.to_thread(_read_wardrobe_and_outfit)
+        sleep_ctx, wardrobe, resolved_outfit, selection, outfit = await asyncio.to_thread(_read_wardrobe_and_outfit)
         # Keep image-authoring material strictly visual: never leak care text or
         # voice cues into the diffusion / image-generation prompt.
         material = {"date": day.isoformat(), "character": role, "agenda": agenda,
@@ -550,8 +654,7 @@ class DailyOutfitPhotos:
                     "voice_cue": warm_voice_cue,
                     "reasons": list(care_reasons),
                 }
-        resolved_item_ids = resolved_outfit.item_ids if resolved_outfit is not None else ()
-        return material, cross_modal_care, resolved_item_ids
+        return material, cross_modal_care, selection
 
     async def _materials(self, context, at, day, zone, settings):
         material, _, _ = await self._build_materials(context, at, day, zone, settings)
@@ -563,8 +666,18 @@ class DailyOutfitPhotos:
         day, zone, settings = self._day(context, spec.not_before)
         key = self._key(context, day)
         self.app.messages.image_quota.admit_proactive(context, at)
-        material, cross_modal_care, resolved_item_ids = await self._build_materials(context, at, day, zone, settings)
+        material, cross_modal_care, selection = await self._build_materials(context, at, day, zone, settings)
         identity = self._identity(context, self.app.now())
+        outfit_references: tuple[str, ...] = ()
+        if any(getattr(item, "asset_id", None) for item in selection.ordered_items):
+            outfit_references = await asyncio.to_thread(
+                self._valid_outfit_reference_ids,
+                context,
+                self.app.now(),
+                selection.ordered_items,
+                identity=identity,
+                limit=selection.image_max_count,
+            )
         authored = await author_daily_outfit_prompt(
             app=self.app,
             port=self.port,
@@ -579,7 +692,12 @@ class DailyOutfitPhotos:
             "Daily outfit prompt authored mode=%s backend=%s strategy=%s chars=%d",
             authored.mode, authored.backend, authored.strategy, len(prompt),
         )
-        result = await self.port.generate_outfit_image(run, prompt, identity)
+        if outfit_references and _supports_kwarg(self.port.generate_outfit_image, "outfit_references"):
+            result = await self.port.generate_outfit_image(
+                run, prompt, identity, outfit_references=outfit_references,
+            )
+        else:
+            result = await self.port.generate_outfit_image(run, prompt, identity)
         if result.effect == "committed" and not result.images and result.error_code == "host_image_limit":
             # The backend generated an image. Retain its receipt and the previous
             # photo while recording why this generation could not be displayed.
@@ -620,21 +738,43 @@ class DailyOutfitPhotos:
             run.validate()
             run.record_operation(result.operation_id)
             self._write(connection, key, {"task_id": spec.task_id, "photo": photo_record})
-        resolved_outfit_id = resolved_meta.get("outfit_id") if isinstance(resolved_meta, dict) else None
-        if resolved_item_ids or resolved_outfit_id:
-            try:
-                owner = self.app.references.owner(context)
-                worn_now = self.app.now()
-                await asyncio.to_thread(
-                    self.app.references.assets.mark_outfit_and_items_worn,
-                    owner,
-                    resolved_item_ids,
-                    resolved_outfit_id,
-                    worn_at=day.isoformat(),
-                    updated_at=worn_now,
-                )
-            except Exception:
-                logger.debug("Daily outfit rotation mark skipped", exc_info=True)
+        resolved_outfit_id = (
+            selection.outfit_id
+            or (resolved_meta.get("outfit_id") if isinstance(resolved_meta, dict) else None)
+        )
+        primary_item_id = _primary_daily_item_id(
+            selection.ordered_items,
+            outfit_references=outfit_references,
+        )
+        if selection.item_ids or resolved_outfit_id or primary_item_id:
+            owner = self.app.references.owner(context)
+            worn_now = self.app.now()
+            local_date = day.isoformat()
+
+            def _sync_daily_wardrobe_state():
+                if selection.item_ids or resolved_outfit_id:
+                    try:
+                        self.app.references.assets.mark_outfit_and_items_worn(
+                            owner,
+                            selection.item_ids,
+                            resolved_outfit_id,
+                            worn_at=local_date,
+                            updated_at=worn_now,
+                        )
+                    except Exception:
+                        logger.debug("Daily outfit rotation mark skipped", exc_info=True)
+                if primary_item_id:
+                    try:
+                        self.app.references.assets.select_daily_item(
+                            owner,
+                            local_date,
+                            primary_item_id,
+                            created_at=worn_now,
+                        )
+                    except Exception:
+                        logger.debug("Daily outfit table sync skipped", exc_info=True)
+
+            await asyncio.to_thread(_sync_daily_wardrobe_state)
         return TaskResult("succeeded", effect="committed", result_ref=spec.task_id,
                           operation_id=result.operation_id, receipt_ref=result.receipt_ref)
 
