@@ -189,7 +189,7 @@ def _local_edit_reference_limit(settings, route):
 
 
 def image_edit_reference_limit(native_tool_port):
-    """Return the conservative reference count accepted by the active edit route."""
+    """Return the reference count accepted by the primary active edit route."""
     try:
         configuration = _image_configuration(native_tool_port)
         if configuration is None:
@@ -197,7 +197,6 @@ def image_edit_reference_limit(native_tool_port):
         settings = configuration["settings"]
         nai = configuration.get("nai") or {}
         endpoints, routes = _image_routes(settings, "edit")
-        limits = []
         for route in routes:
             if not isinstance(route, str):
                 continue
@@ -210,8 +209,8 @@ def image_edit_reference_limit(native_tool_port):
             else:
                 limit = None
             if limit is not None:
-                limits.append(limit)
-        return min(limits) if limits else None
+                return limit
+        return None
     except Exception:
         return None
 

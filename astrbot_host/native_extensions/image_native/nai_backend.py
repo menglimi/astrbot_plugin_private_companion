@@ -42,6 +42,16 @@ _UPSTREAM_POLICY_MARKERS = (
     "insufficient credit",
 )
 _SUBJECT_MODES = frozenset(("character", "scene_only", "edit_preserve"))
+_NAI_EDIT_ROLE_PRIORITY = {
+    "edit_source": 0,
+    "identity": 1,
+    "continuity": 2,
+    "outfit": 3,
+    "pose": 4,
+    "scene": 5,
+    "style": 6,
+    "background": 7,
+}
 
 
 class NAIImageBackend:
@@ -139,6 +149,28 @@ class NAIImageBackend:
                 lambda dispatch: self._execute(invocation, references, dispatch), before_dispatch)
         return await self._execute(invocation, references, before_dispatch)
 
+    @staticmethod
+    def _select_edit_references(operation, references):
+        """NAI edit carries one core reference; prioritize edit_source/identity when trimming."""
+        if operation != "edit" or len(references) <= 1:
+            return tuple(references), None
+        kept = min(
+            references,
+            key=lambda ref: _NAI_EDIT_ROLE_PRIORITY.get(getattr(ref, "role", ""), 99),
+        )
+        dropped_roles = [getattr(ref, "role", "") for ref in references if ref is not kept]
+        logger.info(
+            "[CompanionV2][nai] edit reference limit trimmed references provided=%d kept=1 kept_role=%s dropped_roles=%s",
+            len(references),
+            getattr(kept, "role", ""),
+            dropped_roles,
+        )
+        return (kept,), {
+            "provided": len(references),
+            "kept": 1,
+            "kept_role": getattr(kept, "role", ""),
+        }
+
     async def _execute(self, invocation, references, before_dispatch):
         api = self._api()
         status = self.status()
@@ -148,13 +180,14 @@ class NAIImageBackend:
             raise NativeImageError("unsupported_image_parameter", unconfirmed=False)
         if "characters" in invocation.parameters and invocation.operation != "generate":
             raise NativeImageError("unsupported_image_parameter", unconfirmed=False)
+        effective_references, trimmed_info = self._select_edit_references(invocation.operation, references)
         prepared = invocation.envelope.get("nai_prompt") or {}
         prompt = self._sanitize_nai_prompt(prepared.get("positive", invocation.prompt))
         negative = prepared.get("negative", invocation.negative_prompt)
         negative_mode = prepared.get("negative_mode")
         if negative_mode not in ("merge", "replace"):
             negative_mode = "merge" if "negative_mode" not in prepared and not negative else "replace"
-        roles = [reference.role for reference in references]
+        roles = [reference.role for reference in effective_references]
         image_intent = invocation.envelope.get("image_intent")
         if not isinstance(image_intent, dict):
             image_intent = {}
@@ -225,7 +258,7 @@ class NAIImageBackend:
         self.directory.mkdir(parents=True, exist_ok=True)
         with SafeTemporaryDirectory(prefix="nai-", dir=self.directory) as temporary:
             paths = []
-            for index, reference in enumerate(references):
+            for index, reference in enumerate(effective_references):
                 info = await asyncio.to_thread(inspect_image, reference.data)
                 path = Path(temporary) / f"reference-{index}.{info['media_type'].split('/')[1]}"
                 await asyncio.to_thread(path.write_bytes, reference.data)
@@ -266,10 +299,16 @@ class NAIImageBackend:
         result_meta = result.get("metadata") if isinstance(result.get("metadata"), dict) else {}
         effective_negative = result_meta.get("effective_negative")
         receipt_negative = effective_negative if isinstance(effective_negative, str) else negative
-        return BackendResult(images=(image,), receipt={"backend": "nai", "plugin": PLUGIN_NAME,
-                                                       "response_received": True,
-                                                       "negative_mode": negative_mode,
-                                                       **invocation.outfit_prompt_receipt(prompt, receipt_negative)})
+        receipt = {
+            "backend": "nai",
+            "plugin": PLUGIN_NAME,
+            "response_received": True,
+            "negative_mode": negative_mode,
+            **invocation.outfit_prompt_receipt(prompt, receipt_negative),
+        }
+        if trimmed_info is not None:
+            receipt["references_trimmed"] = trimmed_info
+        return BackendResult(images=(image,), receipt=receipt)
 
     @staticmethod
     def _sanitize_nai_prompt(prompt):
