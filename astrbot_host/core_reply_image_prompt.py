@@ -994,31 +994,63 @@ def _identity_reference_guidance_static(reference_limit=None):
 
 
 def _attachment_guidance(session):
-    """Name this turn's direct attachments so the model cannot silently drop them."""
+    """Name this turn's attachments and distinguish QQ stickers from photos."""
     from companion_v2.adapters.astrbot.native import NativeImageLocator
     locators = getattr(session, "image_locators", ()) or ()
-    count = 0
+    entries: list[bool] = []
     for item in locators:
         if isinstance(item, NativeImageLocator):
-            count += 1
+            entries.append(bool(getattr(item, "is_sticker", False)))
         elif hasattr(item, "images"):
             quoted_images = getattr(item, "images", ()) or ()
-            if quoted_images:
-                count += len(quoted_images)
+            for quoted_item in quoted_images:
+                entries.append(bool(getattr(quoted_item, "is_sticker", False)))
+    count = len(entries)
     if count == 0:
         return ""
-    indices = "0" if count == 1 else f"0 到 {count - 1}"
+    sticker_indices = [idx for idx, flag in enumerate(entries) if flag]
+    photo_indices = [idx for idx, flag in enumerate(entries) if not flag]
+    if not sticker_indices:
+        indices = "0" if count == 1 else f"0 到 {count - 1}"
+        return (
+            f"本轮用户随消息附了 {count} 张图（按顺序对应 reference_indices 的 {indices}）。"
+            "如果这轮要改图、且用户指着附图说“这个/这张/改这张/换表情/照这个/同款/按这张来”，"
+            "必须调用改图工具（image.edit），不要误走从零生成（image.generate）；仅基于附图直接改图可只传 prompt，"
+            "需要精确挑图或叠加角色身份时，附图就是改图依据：reference_indices 选中对应序号，"
+            "reference_roles 先写附图用途（scene、style、pose、outfit 等），"
+            "额度允许时再按顺序追加 reference_ids 的 identity；"
+            "不要用 reference_indices=[] 把本轮附图排除。"
+            "模仿附图姿势时，必须实际上传该图并赋予 pose，同时保留 identity；"
+            "不能只把姿势写成文字后省略附图，prompt 要按顺序写明图一姿势、图二身份等用途。"
+            "只有用户没有指向附图时，才用 reference_indices=[] 只选已存素材。"
+        )
+    sticker_str = "、".join(str(i) for i in sticker_indices)
+    if not photo_indices:
+        header = (
+            "本轮用户随消息附了 1 张图（索引 0 为 [表情包]）。"
+            if count == 1
+            else f"本轮用户随消息附了 {count} 张图（索引 {sticker_str} 均为 [表情包]）。"
+        )
+        return (
+            header
+            + "若对方明确要求 cos、模仿、按该表情包来画或直接编辑该表情包，"
+            "正常调用改图工具（image.edit），用 reference_indices 选中对应序号，"
+            "reference_roles 先写附图用途（pose、style、edit_source 等），"
+            "额度允许时再按顺序追加 reference_ids 的 identity；"
+            "模仿姿势时必须实际上传该图并赋予 pose，prompt 按顺序写明图一姿势、图二身份。"
+            "若只是聊天、要自拍或要合照时顺手带的反应表情包，切勿将其当成待编辑底图，"
+            "应传 reference_indices=[]，仅选已保存的角色与场景参考素材。"
+        )
+    photo_str = "、".join(str(i) for i in photo_indices)
     return (
-        f"本轮用户随消息附了 {count} 张图（按顺序对应 reference_indices 的 {indices}）。"
-        "如果这轮要改图、且用户指着附图说“这个/这张/改这张/换表情/照这个/同款/按这张来”，"
-        "必须调用改图工具（image.edit），不要误走从零生成（image.generate）；仅基于附图直接改图可只传 prompt，"
-        "需要精确挑图或叠加角色身份时，附图就是改图依据：reference_indices 选中对应序号，"
+        f"本轮用户随消息附了 {count} 张图（索引 {photo_str} 为普通图片/照片，索引 {sticker_str} 为 [表情包]）。"
+        "若对方明确要求 cos、模仿或编辑上述 [表情包]，正常用 reference_indices 选中对应序号；"
+        "若只是聊天或要合照时顺手带的反应表情包，切勿把 [表情包] 索引当成待编辑底图。"
+        f"要基于普通图片/照片改图或模仿姿势时，调用改图工具（image.edit），用 reference_indices 仅选中对应照片序号（如 [{photo_indices[0]}]），"
         "reference_roles 先写附图用途（scene、style、pose、outfit 等），"
-        "额度允许时再按顺序追加 reference_ids 的 identity；"
-        "不要用 reference_indices=[] 把本轮附图排除。"
-        "模仿附图姿势时，必须实际上传该图并赋予 pose，同时保留 identity；"
-        "不能只把姿势写成文字后省略附图，prompt 要按顺序写明图一姿势、图二身份等用途。"
-        "只有用户没有指向附图时，才用 reference_indices=[] 只选已存素材。"
+        "额度允许时再按顺序追加 reference_ids 的 identity，不要把顺手带的反应表情包一并选入；"
+        "模仿附图姿势时必须实际上传对应图并赋予 pose，同时保留 identity。"
+        "若对方未指向任何本轮附图、只要角色自拍或合照，传 reference_indices=[] 仅选已存角色与场景参考素材。"
     )
 
 
