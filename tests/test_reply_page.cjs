@@ -2533,6 +2533,29 @@ test('ASMR voice section renders collapsed by default, progressively discloses c
   h.page.unmount();
 });
 
+test('legacy TTS chains keep their saved text when another voice field changes', async () => {
+  const h = harness();
+  h.page.mount(h.root, {expressionModule: 'expression-voice'});
+  await drains();
+  const legacy = 'tts-a，tts-a;offline\ntts-b';
+  h.requests[0].resolve(status({voice_enabled: true, voice_fallback_provider_ids: legacy}));
+  await drains();
+  const instance = live(h);
+  const html = h.slots.settings.innerHTML;
+  assert.equal((html.match(/data-wb-tts-fb-id="tts-a"/g) || []).length, 1);
+  assert.match(html, /data-wb-tts-fb-id="offline"/);
+  const changes = {voice_ja_fallback_provider_ids: 'tts-b, tts-a'};
+  assert.equal(instance.stageFields(changes), true);
+  const saving = instance.save(false);
+  await drains();
+  assert.deepEqual(plain(h.requests[1]?.body.changes || {}), changes);
+  h.requests[1].resolve({result: {operation_id: 'tts-fallback', replayed: false},
+    status: status({voice_enabled: true, voice_fallback_provider_ids: legacy, ...changes}, 'b'.repeat(64))});
+  await saving;
+  assert.equal(instance.state.base.voice_fallback_provider_ids, legacy);
+  h.page.unmount();
+});
+
 test('ordered TTS fallback picker manages priority list, dedup, max-5 cap, manual paste, offline IDs, reset, and lossless wire format', async () => {
   const h = harness({expressionModule: 'expression-voice'});
   h.page.mount(h.root, {expressionModule: 'expression-voice'});

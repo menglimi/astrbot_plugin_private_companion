@@ -1911,7 +1911,7 @@ window.CompanionWorkbench = (() => {
       visibleGroupIds: null, navigationLimit, collapsibleOpen: {},
       ttsManualOpen: new Set(), ttsFeedback: {},
     };
-    const ttsDrag = {field: "", fromIndex: -1, overIndex: -1, position: "before"};
+    const ttsDrag = {field: "", fromIndex: -1, position: "before"};
     /* 被显式「恢复继承」的字段：保存时要作为 reset_to_inherit 发出去，
        而不是留一份与继承值相同的显式副本。 */
     let resets_ = [];
@@ -2521,18 +2521,17 @@ window.CompanionWorkbench = (() => {
 
     function onTtsDragStart(event) {
       if (locked()) return;
+      const row = event.target?.closest?.("[data-wb-tts-fb-item]");
+      if (!row || row.getAttribute?.("draggable") === "false") return;
       if (event.target?.closest?.("button, input, select")) {
         event.preventDefault?.();
         return;
       }
-      const row = event.target?.closest?.("[data-wb-tts-fb-item]");
-      if (!row || row.getAttribute?.("draggable") === "false") return;
       const field = row.dataset?.wbTtsFbItem || "";
       const fromIndex = Number(row.dataset?.wbTtsFbIndex);
       if (!field || !Number.isInteger(fromIndex) || fromIndex < 0) return;
       ttsDrag.field = field;
       ttsDrag.fromIndex = fromIndex;
-      ttsDrag.overIndex = fromIndex;
       ttsDrag.position = "before";
       row.classList?.add?.("is-dragging");
       try {
@@ -2555,7 +2554,6 @@ window.CompanionWorkbench = (() => {
       const position = rect && rect.height > 0 && Number.isFinite(event.clientY)
         ? ((event.clientY - rect.top) < rect.height / 2 ? "before" : "after")
         : (overIndex > ttsDrag.fromIndex ? "after" : "before");
-      ttsDrag.overIndex = overIndex;
       ttsDrag.position = position;
       const list = row.closest?.("[data-wb-tts-fb-list]") || mountPoint();
       list?.querySelectorAll?.(".wb-tts-fb-row.is-drop-before, .wb-tts-fb-row.is-drop-after")
@@ -2574,27 +2572,15 @@ window.CompanionWorkbench = (() => {
 
     function onTtsDrop(event) {
       const row = event.target?.closest?.("[data-wb-tts-fb-item]");
-      const field = row?.dataset?.wbTtsFbItem || ttsDrag.field;
-      if (!field) return;
-      let fromIndex = ttsDrag.fromIndex;
-      if (fromIndex < 0) {
-        const raw = event.dataTransfer?.getData?.("text/plain") || "";
-        const match = raw.split(":");
-        if (match.length === 2 && match[0] === field) fromIndex = Number(match[1]);
-      }
-      if (!Number.isInteger(fromIndex) || fromIndex < 0) {
-        clearTtsDragIndicators();
-        ttsDrag.field = ""; ttsDrag.fromIndex = -1; ttsDrag.overIndex = -1;
-        return;
-      }
+      const {field, fromIndex} = ttsDrag;
+      if (!field || row?.dataset?.wbTtsFbItem !== field) return;
       event.preventDefault();
-      const overIndex = row ? Number(row.dataset?.wbTtsFbIndex) : ttsDrag.overIndex;
-      const rect = row && typeof row.getBoundingClientRect === "function" ? row.getBoundingClientRect() : null;
+      const overIndex = Number(row.dataset.wbTtsFbIndex);
+      const rect = row.getBoundingClientRect?.();
       const position = row && rect && rect.height > 0 && Number.isFinite(event.clientY)
         ? ((event.clientY - rect.top) < rect.height / 2 ? "before" : "after")
         : ttsDrag.position;
-      clearTtsDragIndicators();
-      ttsDrag.field = ""; ttsDrag.fromIndex = -1; ttsDrag.overIndex = -1;
+      onTtsDragEnd();
       if (!Number.isInteger(overIndex) || overIndex < 0 || overIndex === fromIndex) return;
       let targetIndex = position === "after" ? overIndex + 1 : overIndex;
       if (fromIndex < targetIndex) targetIndex -= 1;
@@ -2605,7 +2591,6 @@ window.CompanionWorkbench = (() => {
       clearTtsDragIndicators();
       ttsDrag.field = "";
       ttsDrag.fromIndex = -1;
-      ttsDrag.overIndex = -1;
       ttsDrag.position = "before";
     }
 
@@ -3879,8 +3864,12 @@ window.CompanionWorkbench = (() => {
           invalidDate.querySelector("[data-wb-date-error]")?.focus?.();
           return;
         }
-        const badEntries = Object.entries(state.draft).filter(([name, value]) =>
-          !valid(state.container.fields[name], value));
+        const badEntries = Object.entries(state.draft).filter(([name, value]) => {
+          const item = state.container.fields[name];
+          // 后端允许旧备用列表含重复 ID，编辑其他字段时保留它的原始文本。
+          if (item?.input === "tts-fallback-list" && value === state.base[name]) return false;
+          return !valid(item, value);
+        });
         const badNames = new Set(badEntries.map(([name]) => name));
         const changes = {};
         for (const [name, value] of Object.entries(state.draft)) {
