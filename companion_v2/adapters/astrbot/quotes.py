@@ -1,8 +1,10 @@
 """One bounded, peer-directed OneBot history read, without importing the SDK."""
 
 import asyncio
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from companion_v2.conversation.forwards.models import ForwardIntakePolicy
 from companion_v2.conversation.quotes.models import message_number
@@ -47,13 +49,97 @@ def _host_temp_image(value):
         return False
 
 
-def image_locator(position, file, url):
+_QQ_STICKER_SUBTYPES = frozenset({"1", "2", "3", "4", "7", "8", "9"})
+_EMPTY_QQ_PROTOCOL_IDS = frozenset({"", "0", "none", "null"})
+
+
+def _is_qq_sticker_subtype(value: Any) -> bool:
+    if value is None or type(value) is bool:
+        return False
+    return str(value).strip().lower() in _QQ_STICKER_SUBTYPES
+
+
+def _has_qq_emoji_protocol_id(value: Any) -> bool:
+    if value is None or type(value) is bool:
+        return False
+    return str(value).strip().lower() not in _EMPTY_QQ_PROTOCOL_IDS
+
+
+def _segment_kind_lower(part: Any) -> str:
+    if part is None:
+        return ""
+    raw = getattr(part, "type", None)
+    kind = getattr(raw, "value", getattr(raw, "name", raw))
+    if isinstance(kind, str) and kind.strip():
+        return kind.strip().lower()
+    return type(part).__name__.strip().lower()
+
+
+def is_qq_sticker_segment(part: Any, raw_part: Mapping[str, Any] | None = None) -> bool:
+    """Return True when OneBot/NTQQ protocol fields mark a segment as a QQ sticker.
+
+    Covers both static and animated QQ stickers purely via protocol fields
+    (zero regex or text summary wordlists): ``Mface``/``mface`` segment type,
+    QQ sticker ``sub_type`` (e.g. ``1``, never photo ``0`` or screenshot ``13``),
+    or a non-empty, non-zero ``emoji_package_id`` / ``emoji_id``.
+    """
+    if isinstance(raw_part, Mapping):
+        if str(raw_part.get("type") or "").strip().lower() == "mface":
+            return True
+        raw_data = raw_part.get("data")
+        data = raw_data if isinstance(raw_data, Mapping) else (raw_part if "data" not in raw_part else None)
+        if isinstance(data, Mapping):
+            if _is_qq_sticker_subtype(data.get("sub_type")) or _is_qq_sticker_subtype(data.get("subType")):
+                return True
+            if _has_qq_emoji_protocol_id(data.get("emoji_package_id")) or _has_qq_emoji_protocol_id(data.get("emoji_id")):
+                return True
+    if part is None:
+        return False
+    if getattr(part, "is_sticker", False) is True:
+        return True
+    if _segment_kind_lower(part) == "mface":
+        return True
+    if _is_qq_sticker_subtype(getattr(part, "sub_type", None)) or _is_qq_sticker_subtype(getattr(part, "subType", None)):
+        return True
+    if _has_qq_emoji_protocol_id(getattr(part, "emoji_package_id", None)) or _has_qq_emoji_protocol_id(getattr(part, "emoji_id", None)):
+        return True
+    return False
+
+
+def align_raw_image_segments(raw_message: Any, image_count: int) -> list[Mapping[str, Any]]:
+    """Align OneBot raw ``image``/``mface`` segments with AstrBot ``Image`` components."""
+    if not isinstance(raw_message, Mapping) or image_count <= 0:
+        return []
+    raw_segments = raw_message.get("message")
+    if not isinstance(raw_segments, (list, tuple)):
+        return []
+    image_only = [
+        seg for seg in raw_segments
+        if isinstance(seg, Mapping) and str(seg.get("type") or "").strip().lower() == "image"
+    ]
+    if len(image_only) == image_count:
+        return image_only
+    visual = [
+        seg for seg in raw_segments
+        if isinstance(seg, Mapping) and str(seg.get("type") or "").strip().lower() in ("image", "mface")
+    ]
+    if len(visual) == image_count:
+        return visual
+    return image_only
+
+
+def image_locator(position, file, url, *, is_sticker=False):
     # Inspect the protocol prefix before any path or filename operation. In
     # particular, keep base64 originals when the host also supplies a URL.
     value = file if type(file) is str and file.startswith("base64://") else url or file
     if type(value) is not str or not value:
         raise TaskError("host_image_unavailable", "image has no original host attachment")
-    return NativeImageLocator(position, value, host_resolved=_host_temp_image(value))
+    return NativeImageLocator(
+        position,
+        value,
+        host_resolved=_host_temp_image(value),
+        is_sticker=bool(is_sticker),
+    )
 
 
 def audio_locator(position, file, url):
