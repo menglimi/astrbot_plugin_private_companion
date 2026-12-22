@@ -4,8 +4,9 @@
   (``conversation.presentation.first_person_thinking_monologue_enabled`` +
   ``system.prompts.first_person_thinking_monologue``, 0 persona intrusion, 0 system_hash drift).
 - Pure deduplication voice prompt slimming strictly under
-  ``prompt_minimal_persona_mode=True`` when uncustomized (~47-51% cut, 100% preserving
-  all 6 true anti-error guardrails and leaving default constants byte-identical).
+  ``prompt_minimal_persona_mode=True`` when uncustomized (~41-44% total cut /
+  ~51-56% protocol rules cut while preserving full natural-language Drama 3 &
+  S3 Pro voice acting directions and all 6 anti-error guardrails).
 """
 
 from __future__ import annotations
@@ -117,7 +118,7 @@ class FirstPersonThinkingMonologueTests(unittest.IsolatedAsyncioTestCase):
 
         default_features = _window_static_contract_features(app, ctx, {}, at)
         self.assertTrue(default_features["first_person_thinking_monologue"])
-        self.assertTrue(default_features["minimal_persona_mode"])
+        self.assertFalse(default_features["minimal_persona_mode"])
 
         owner = ReplyConfigurationOwner(runtime)
         role_target = target_for(ctx, layer=ConfigLayer.ROLE)
@@ -246,7 +247,7 @@ class VoicePromptDeduplicationTests(unittest.TestCase):
             catalog.DRAMA_DIRECTION,
         )
 
-    def test_minimal_persona_mode_cuts_repetitive_voice_prose_by_45_to_55_percent_and_keeps_all_6_guardrails(self):
+    def test_minimal_persona_mode_cuts_repetitive_voice_prose_and_preserves_full_directions_and_guardrails(self):
         for asmr_enabled in (True, False):
             with self.subTest(asmr_enabled=asmr_enabled):
                 base_policy = VoiceReplyPolicy(
@@ -263,13 +264,17 @@ class VoicePromptDeduplicationTests(unittest.TestCase):
 
                 reduction_ratio = (len(baseline_text) - len(minimal_text)) / len(baseline_text)
                 self.assertGreaterEqual(
-                    reduction_ratio, 0.45,
-                    f"expected >=45% reduction, got {reduction_ratio:.3f} ({len(baseline_text)} -> {len(minimal_text)})",
+                    reduction_ratio, 0.38,
+                    f"expected >=38% reduction, got {reduction_ratio:.3f} ({len(baseline_text)} -> {len(minimal_text)})",
                 )
                 self.assertLessEqual(
-                    reduction_ratio, 0.56,
-                    f"expected <=56% reduction, got {reduction_ratio:.3f} ({len(baseline_text)} -> {len(minimal_text)})",
+                    reduction_ratio, 0.48,
+                    f"expected <=48% reduction, got {reduction_ratio:.3f} ({len(baseline_text)} -> {len(minimal_text)})",
                 )
+                rules_reduction_ratio = (
+                    len(base_policy.instruction) - len(minimal_policy.instruction)
+                ) / len(base_policy.instruction)
+                self.assertGreaterEqual(rules_reduction_ratio, 0.48)
 
                 # Guardrail 1: Complete positive + anti-example anchor.
                 self.assertIn("正例：<pc_tts>おやすみ。ゆっくり休んでね。</pc_tts>晚安，好好休息呀。", minimal_text)
@@ -280,14 +285,18 @@ class VoicePromptDeduplicationTests(unittest.TestCase):
                 self.assertIn("不加括号", minimal_text)
                 self.assertIn("「翻译：」", minimal_text)
 
-                # Guardrail 2: Drama 3 [brackets] vs paired angle tags & non-leakage into translation.
+                # Guardrail 2: Full natural-language Drama 3 acting guidance stays intact & [pause] stays deduplicated.
+                self.assertIn(catalog.DRAMA_DIRECTION, minimal_text)
+                self.assertIn("[温柔地，像贴近对方说话]", minimal_text)
+                self.assertIn("根据角色此刻的情绪和对话，自然地添加", minimal_text)
+                self.assertIn("可用中文或朗读语种", minimal_text)
                 self.assertIn("[pause]", minimal_text)
                 self.assertEqual(minimal_text.count("[pause]"), 1, "duplicate [pause] explanation must be merged")
                 self.assertIn("<pause>", minimal_text)
                 self.assertIn("[singing]", minimal_text)
                 for tag in ("<whisper>", "<soft>", "<emphasis>", "<fast>", "<slow>", "<stress>", "<forceful>"):
                     self.assertIn(tag, minimal_text)
-                self.assertIn("控制标记绝不漏进译文或标签外正文", minimal_text)
+                self.assertIn("中文译文和标签外的正文不写这些控制标记", minimal_text)
 
                 # Guardrail 3: Code, links, tables, and segment markers stay outside <pc_tts>.
                 for token in ("分段标记", "代码", "链接", "表格"):
@@ -354,14 +363,54 @@ class VoicePromptDeduplicationTests(unittest.TestCase):
         }
         ev = NS(get_extra=lambda key, default=None: event_extra.get(key, default))
         block, _, _ = _resolve_media_presentation_block(ev)
-        self.assertIn(catalog.SLIM_S3_PRO_DIRECTION, block)
-        self.assertNotIn(catalog.S3_PRO_DIRECTION, block)
+        self.assertIn(catalog.S3_PRO_DIRECTION, block)
+        self.assertIn("自然语言方括号指令", block)
 
         note_default = _reaction_turn_note(True, True, voice_policy=policy, minimal_persona_mode=False)
         note_minimal = _reaction_turn_note(True, True, voice_policy=policy, minimal_persona_mode=True)
         self.assertIn("<pc_tts>おやすみ。ゆっくり休んでね。</pc_tts>", note_default)
         self.assertNotIn("<pc_tts>おやすみ。ゆっくり休んでね。</pc_tts>", note_minimal)
         self.assertLess(len(note_minimal), len(note_default))
+
+    def test_minimal_mode_preserves_full_natural_language_drama3_and_s3_pro_directions(self):
+        self.assertEqual(compact_provider_direction(catalog.DRAMA_DIRECTION, minimal=True), catalog.DRAMA_DIRECTION)
+        self.assertEqual(compact_provider_direction(catalog.S3_PRO_DIRECTION, minimal=True), catalog.S3_PRO_DIRECTION)
+        self.assertEqual(catalog.SLIM_DRAMA_DIRECTION, catalog.DRAMA_DIRECTION)
+        self.assertEqual(catalog.SLIM_S3_PRO_DIRECTION, catalog.S3_PRO_DIRECTION)
+
+        policy = VoiceReplyPolicy(
+            trigger_mode="always",
+            generation_mode="model_tag",
+            language="ja",
+            foreign_text_mode="translation",
+        )
+        minimal_policy = with_minimal_persona_mode(policy, True)
+
+        drama_prompt = voice_prompt_instruction(minimal_policy, catalog.DRAMA_DIRECTION)
+        self.assertIn(catalog.DRAMA_DIRECTION, drama_prompt)
+        self.assertIn("[温柔地，像贴近对方说话]", drama_prompt)
+        self.assertIn("根据角色此刻的情绪和对话，自然地添加", drama_prompt)
+        self.assertIn("可用中文或朗读语种", drama_prompt)
+
+        s3_prompt = voice_prompt_instruction(minimal_policy, catalog.S3_PRO_DIRECTION)
+        self.assertIn(catalog.S3_PRO_DIRECTION, s3_prompt)
+        self.assertIn("自然语言方括号指令", s3_prompt)
+        self.assertIn("<pc_tts>[忍着笑]你是故意的吧？[语气放轻]好啦，过来坐。</pc_tts>", s3_prompt)
+
+        drama_event_extra = {
+            CORE_REPLY_CONTEXT_EXTRA: {
+                "prepared": {
+                    "configured_voice_reply_policy": policy,
+                    "configured_voice_provider_instruction": catalog.DRAMA_DIRECTION,
+                    "static_contract_features": {"minimal_persona_mode": True},
+                },
+            }
+        }
+        ev = NS(get_extra=lambda key, default=None: drama_event_extra.get(key, default))
+        drama_block, _, _ = _resolve_media_presentation_block(ev)
+        self.assertIn(catalog.DRAMA_DIRECTION, drama_block)
+        self.assertIn("[温柔地，像贴近对方说话]", drama_block)
+        self.assertIn("可用中文或朗读语种", drama_block)
 
 
 if __name__ == "__main__":

@@ -41,21 +41,11 @@ S3_PRO_DIRECTION = (
     "一句内自然混用多种语言时省略 lang。"
 )
 
-# 极简活人模式（prompt_minimal_persona_mode=True 且未手动覆写语音提示词时）使用的无重复紧凑版：
-# 默认常量 100% 原样保留以保护既有单测与普通中档模型；紧凑版仅消除跨段车轱辘复读，100% 保留全部防呆底线。
-SLIM_DRAMA_DIRECTION = (
-    "Drama 3 表演：仅在 <pc_tts> 内少量点缀；整句语气与停顿呼吸只用方括号（如 [温柔贴近]、[轻笑]、[pause]，"
-    "禁写 <pause>/<breath>，勿把动作旁白当台词念；真唱/哼时才试写实验词 [singing]/[哼唱]），"
-    "局部词句用成对 <whisper>、<soft>、<emphasis>、<fast>、<slow>、<stress>、<forceful> 在同一 <pc_tts> 内闭合"
-    "（如 <pc_tts>[轻声安慰]没关系，<soft>慢慢来。</soft></pc_tts>）。"
-    "控制标记绝不漏进译文或标签外正文，保持本轮语种与单一声线。"
-)
-
-SLIM_S3_PRO_DIRECTION = (
-    "Fish Audio S3 Pro 朗读：情绪变化处可在 <pc_tts> 内写简短方括号指令（如 [忍着笑]、[语气放轻]）；"
-    "局部词句用成对 <whisper>、<soft>、<emphasis>、<stress>、<fast>、<slow>、<forceful> 在同一 <pc_tts> 内闭合（局部只给一种语气）。"
-    "控制标记绝不写进译文或标签外正文，保持角色单一声线与常见日期数字写法；单语日语（尤其纯汉字短句如大丈夫）必标 lang=\"ja\"，单句多语混说省去 lang。"
-)
+# 极简活人模式（prompt_minimal_persona_mode=True）不再删改 Drama 3 / S3 Pro 的自然语言表演指令：
+# 压缩方括号示例与语种自由度说明会显著降低模型主动产出自然语言表演指令的频率；
+# 保留旧符号名指向完整版，避免破坏外部导入。
+SLIM_DRAMA_DIRECTION = DRAMA_DIRECTION
+SLIM_S3_PRO_DIRECTION = S3_PRO_DIRECTION
 
 
 _VOICE_RULES_SHARED = (

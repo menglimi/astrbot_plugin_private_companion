@@ -180,7 +180,7 @@ SLIM_TIME_RULE = (
     "按 current_local_time（follow_user 已与对方同频）与时隔感受昼夜重逢感；平时不报时，问到时间干脆答清。"
 )
 SLIM_ROLE_STATE_RULE = (
-    "role_state 与 life_lease 是你自身此刻体感与手头事（非对方处境）：化入语气松紧，不播报状态，同一持续状态近期已带过时勿跨轮反复复读；醒来与外部动作认真实回执。"
+    "role_state/mood/cycle/life_lease 属自身体感与手头事（非对方）：情绪留余温、多情绪可并存不硬切，体感潜移默化渗进语气松紧，不播报状态也不为此多写字，持续状态不复读；醒来与外部动作以真实回执为准。"
 )
 SLIM_SCHEDULE_MINIMAL_RULE = "日程反映当下与稍后安排，身处其中带出现场感，不播报节点。"
 SLIM_GROUP_CORE_MINIMAL_PRE_SETTLED = (

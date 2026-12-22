@@ -149,7 +149,7 @@ def _safe_read_first_person_thinking_enabled(application: Any, context: Any, at:
 
 def _safe_read_minimal_persona_mode(application: Any, context: Any, at: datetime) -> bool:
     if application is None or context is None:
-        return True
+        return False
     try:
         from companion_v2.conversation import reply_settings as reply_settings_mod
         defaults = getattr(reply_settings_mod, "PROMPT_DIET_DEFAULTS", None)
@@ -181,7 +181,7 @@ def _safe_read_minimal_persona_mode(application: Any, context: Any, at: datetime
             return bool(snap.fields[field.field_id].value)
         return default_val
     except Exception:
-        return True
+        return False
 
 
 def _safe_role_persona_text(application: Any, context: Any) -> str:
