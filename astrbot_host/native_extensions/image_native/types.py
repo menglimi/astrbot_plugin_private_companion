@@ -20,8 +20,17 @@ MAX_SUBJECT_LABEL = 60
 MAX_ARTIFACT_BYTES = 50 * 1024 * 1024
 MAX_ARTIFACT_PIXELS = 40_000_000
 ASPECT_RATIOS = ("1:1", "2:3", "3:2", "3:4", "4:3", "9:16", "16:9")
+MAX_PREFERRED_ROUTE_CHARS = 64
 MAX_NAI_CHARACTERS = 6
 MAX_NAI_CHARACTER_PROMPT_CHARS = 1200
+
+
+def normalize_preferred_route(value: Any) -> str:
+    """Validate optional preferred_route; empty or blank text means default order."""
+    if (type(value) is not str or len(value) > MAX_PREFERRED_ROUTE_CHARS
+            or any(ch in value for ch in ("\x00", "\r", "\n"))):
+        raise NativeImageError("invalid_preferred_route", unconfirmed=False)
+    return value.strip()
 
 
 def normalize_characters(value: Any, *, allow_tuple: bool = True) -> tuple[dict[str, Any], ...]:
@@ -301,7 +310,7 @@ class ImageInvocation:
             normalized_characters = normalize_characters(raw_params.pop("characters"), allow_tuple=True)
         params = json.loads(document(raw_params))
         allowed = {
-            "width", "height", "aspect_ratio", "steps", "cfg_scale", "cfg",
+            "width", "height", "aspect_ratio", "preferred_route", "steps", "cfg_scale", "cfg",
             "guidance", "distilled_cfg_scale", "seed", "batch_size",
             "sampler_name", "scheduler", "denoising_strength", "denoise",
             # Hires.fix (SD WebUI / Forge)
@@ -317,9 +326,17 @@ class ImageInvocation:
         }
         if params.keys() - allowed:
             raise NativeImageError("unsupported_image_parameter")
-        if self.operation == "mask_edit" and "aspect_ratio" in params:
+        if self.operation == "mask_edit" and ("aspect_ratio" in params or "preferred_route" in params):
             raise NativeImageError("unsupported_image_parameter")
+        if "preferred_route" in params:
+            cleaned_route = normalize_preferred_route(params["preferred_route"])
+            if cleaned_route:
+                params["preferred_route"] = cleaned_route
+            else:
+                params.pop("preferred_route", None)
         for name, value in params.items():
+            if name == "preferred_route":
+                continue
             if name in {"sampler_name", "scheduler", "hr_upscaler", "adetailer_model", "ip_adapter_model"}:
                 require_text(value, name)
                 if len(value) > 160:

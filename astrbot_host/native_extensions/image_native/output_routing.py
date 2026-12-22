@@ -6,6 +6,7 @@ import asyncio
 import base64
 import ipaddress
 import json
+import logging
 import math
 import re
 import time
@@ -26,7 +27,47 @@ from .output_configuration import (XAI_PLATFORM, accepted_request_fields, endpoi
                                    normalize_comfyui_idle_unload_seconds, uses_minimax_h3)
 from .owner import checked
 from .types import (MAX_REFERENCE_IMAGES, BackendResult, NativeImageError,
-                    aspect_ratio_dimensions, fingerprint, normalize_characters)
+                    aspect_ratio_dimensions, fingerprint, normalize_characters, normalize_preferred_route)
+
+logger = logging.getLogger(__name__)
+_PREFERRED_ROUTE_ALIASES = {
+    "novelai": "nai",
+    "novel-ai": "nai",
+    "novel_ai": "nai",
+    "nai_image": "nai",
+    "comfy-ui": "comfyui",
+    "comfy_ui": "comfyui",
+    "sd-webui": "sd_webui",
+    "sdwebui": "sd_webui",
+}
+
+
+def resolve_preferred_route(preferred_route: str | None, candidate_routes) -> str | None:
+    """Resolve a per-call preferred_route against configured enabled candidate route tokens."""
+    if not isinstance(preferred_route, str):
+        return None
+    raw = preferred_route.strip()
+    if not raw:
+        return None
+    candidates = [route for route in candidate_routes if isinstance(route, str) and route]
+    if not candidates:
+        return None
+    if raw in candidates:
+        return raw
+    lowered = raw.casefold()
+    ci_matches = [route for route in candidates if route.casefold() == lowered]
+    if len(ci_matches) == 1:
+        return ci_matches[0]
+    alias = _PREFERRED_ROUTE_ALIASES.get(lowered)
+    if alias and alias in candidates:
+        return alias
+    exact_short = [route for route in candidates if route.startswith("online:") and route[7:] == raw]
+    if len(exact_short) == 1:
+        return exact_short[0]
+    ci_short = [route for route in candidates if route.startswith("online:") and route[7:].casefold() == lowered]
+    if len(ci_short) == 1:
+        return ci_short[0]
+    return None
 
 OPENAI_COMPATIBLE_PLATFORMS = frozenset({"openai", "openrouter", "agnes", "sensenova", "doubao"})
 DOUBAO_PLATFORM = "doubao"
@@ -1612,7 +1653,7 @@ class OutputRoutingBackend:
                      if operation in getattr(backend, "operations", ())}
         return tuple(operation for operation in ("generate", "edit", "mask_edit") if operation in available)
 
-    def _routes(self, operation=None, *, selected_route=None):
+    def _route_entries(self, operation=None, *, selected_route=None):
         route_operation = "generate" if operation == "generate" else "edit"
         operation_routes = self.config.get("operation_routes")
         if operation is not None and isinstance(operation_routes, dict):
@@ -1631,15 +1672,15 @@ class OutputRoutingBackend:
                 if route.startswith("online:"):
                     endpoint = endpoints.get(route[7:])
                     if endpoint and endpoint.get("enabled"):
-                        yield OnlineImageBackend(endpoint, self.config.get("network", {}))
+                        yield route, OnlineImageBackend(endpoint, self.config.get("network", {}))
                     continue
                 if route == "nai":
-                    yield NAIImageBackend(self.context, self.directory / "nai")
+                    yield route, NAIImageBackend(self.context, self.directory / "nai")
                     continue
                 if route in {"comfyui", "sd_webui"}:
                     try:
                         cfg = self.config.get(route, {})
-                        yield NativeTransportBackend(
+                        yield route, NativeTransportBackend(
                             route,
                             cfg,
                             self.directory / route,
@@ -1656,16 +1697,16 @@ class OutputRoutingBackend:
 
         selected = self.backend
         if selected == "nai":
-            yield NAIImageBackend(self.context, self.directory / "nai")
+            yield "nai", NAIImageBackend(self.context, self.directory / "nai")
         if selected in {"auto", "online_api"}:
             for endpoint in self.config.get("endpoints", []):
                 if endpoint.get("enabled"):
-                    yield OnlineImageBackend(endpoint, self.config.get("network", {}))
+                    yield "online:" + str(endpoint.get("id", "")), OnlineImageBackend(endpoint, self.config.get("network", {}))
         for name in ("comfyui", "sd_webui"):
             if selected in {"auto", name}:
                 try:
                     cfg = self.config.get(name, {})
-                    yield NativeTransportBackend(
+                    yield name, NativeTransportBackend(
                         name,
                         cfg,
                         self.directory / name,
@@ -1675,6 +1716,34 @@ class OutputRoutingBackend:
                     )
                 except NativeImageError:
                     continue
+
+    def _ordered_route_entries(self, operation=None, *, selected_route=None, preferred_route=None):
+        entries = list(self._route_entries(operation, selected_route=selected_route))
+        if selected_route is not None or not preferred_route:
+            return entries, None
+        candidate_ids = [route_id for route_id, _ in entries]
+        matched = resolve_preferred_route(preferred_route, candidate_ids)
+        if matched is None:
+            logger.warning(
+                "[CompanionV2][image] preferred_route unmatched, falling back to default op=%s requested=%s available=%s",
+                operation or "", preferred_route, candidate_ids,
+            )
+            return entries, None
+        promoted = [entry for entry in entries if entry[0] == matched] + [
+            entry for entry in entries if entry[0] != matched
+        ]
+        logger.info(
+            "[CompanionV2][image] preferred_route promoted op=%s requested=%s matched=%s",
+            operation or "", preferred_route, matched,
+        )
+        return promoted, matched
+
+    def _routes(self, operation=None, *, selected_route=None, preferred_route=None):
+        entries, _ = self._ordered_route_entries(
+            operation, selected_route=selected_route, preferred_route=preferred_route,
+        )
+        for _, backend in entries:
+            yield backend
 
     def available_routes(self, operation):
         """Return configured routes that can serve the requested image operation."""
@@ -1705,12 +1774,24 @@ class OutputRoutingBackend:
         if selected_route is not None and (
                 not isinstance(selected_route, str) or len(selected_route) > 160):
             raise NativeImageError("invalid_image_route", unconfirmed=False)
+        raw_preferred = invocation.parameters.get("preferred_route")
+        preferred_route = normalize_preferred_route(raw_preferred) if raw_preferred is not None else ""
+        base_invocation = (
+            replace(invocation, parameters={k: v for k, v in invocation.parameters.items() if k != "preferred_route"})
+            if "preferred_route" in invocation.parameters
+            else invocation
+        )
         fallback_characters = ()
         if invocation.operation == "generate":
-            fallback_characters = invocation.parameters.get("characters", ())
+            fallback_characters = base_invocation.parameters.get("characters", ())
             if not fallback_characters and isinstance(arguments, dict) and "characters" in arguments:
                 fallback_characters = normalize_characters(arguments["characters"])
-        for backend in self._routes(invocation.operation, selected_route=selected_route):
+        route_entries, matched_route = self._ordered_route_entries(
+            invocation.operation,
+            selected_route=selected_route,
+            preferred_route=(preferred_route or None),
+        )
+        for route_id, backend in route_entries:
             routed = True
             operations = backend.operations
             if invocation.operation not in operations:
@@ -1729,26 +1810,45 @@ class OutputRoutingBackend:
                 dispatched = True
 
             dispatch.read = getattr(before_dispatch, "read", before_dispatch)
-            effective_invocation = invocation
+            effective_invocation = base_invocation
             if not isinstance(backend, NAIImageBackend) and fallback_characters:
                 flattened_prompt = _flatten_characters_for_fallback(
-                    invocation.prompt, fallback_characters,
+                    base_invocation.prompt, fallback_characters,
                 )
                 stripped_parameters = {
-                    key: value for key, value in invocation.parameters.items() if key != "characters"
+                    key: value for key, value in base_invocation.parameters.items() if key != "characters"
                 }
                 effective_invocation = replace(
-                    invocation,
+                    base_invocation,
                     prompt=flattened_prompt,
                     parameters=stripped_parameters,
                 )
             try:
-                return await backend.execute(effective_invocation, references, dispatch)
+                result = await backend.execute(effective_invocation, references, dispatch)
+                if isinstance(result, BackendResult):
+                    enriched_receipt = dict(result.receipt)
+                    enriched_receipt.setdefault("route_id", route_id)
+                    preferred_hit = bool(preferred_route and matched_route and route_id == matched_route)
+                    if preferred_route:
+                        enriched_receipt["preferred_route_requested"] = preferred_route
+                        enriched_receipt["preferred_route_matched"] = matched_route or ""
+                        enriched_receipt["preferred_route_hit"] = preferred_hit
+                    logger.info(
+                        "[CompanionV2][image] routed op=%s route=%s backend=%s model=%s preferred_route=%s preferred_hit=%s",
+                        invocation.operation,
+                        route_id,
+                        enriched_receipt.get("backend", ""),
+                        enriched_receipt.get("model", ""),
+                        preferred_route,
+                        preferred_hit,
+                    )
+                    return replace(result, receipt=enriched_receipt)
+                return result
             except Rejected as failure:
                 # Every ``Rejected`` is definitive: the provider's own answer or a
                 # local check proves this attempt was not billed.
                 diagnostic = dict(failure.diagnostics[0])
-                if effective_invocation is not invocation:
+                if effective_invocation is not base_invocation:
                     diagnostic["detail"] = _redact(
                         diagnostic.get("detail", ""), tuple(item["prompt"] for item in fallback_characters),
                     )

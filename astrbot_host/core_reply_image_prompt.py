@@ -27,6 +27,7 @@ from companion_v2.references.prompts import (
     text_wardrobe_material,
 )
 
+from .native_extensions.image_native.adapter import PREFERRED_ROUTE_DESCRIPTION
 from .native_extensions.request_context import set_system_instruction
 
 _EXPECTED_REFERENCE_DISABLED_CODES = frozenset({
@@ -229,6 +230,20 @@ def core_image_tool_contract(action, description, parameters, *, reference_limit
         properties["artifact_id"]["description"] = "产物ID；不要传空字符串。"
     if isinstance(properties.get("aspect_ratio"), dict):
         properties["aspect_ratio"]["description"] = "比例(默认留空;横3:2/16:9,竖2:3/9:16,方1:1)。"
+    if action in ("image.generate", "image.edit") and isinstance(properties.get("preferred_route"), dict):
+        route_desc = PREFERRED_ROUTE_DESCRIPTION
+        available = route.get("available_routes")
+        if isinstance(available, (list, tuple)):
+            valid_routes = [item for item in available if isinstance(item, str) and item.strip()]
+            if len(valid_routes) > 1:
+                listed = "、".join(
+                    f"{item}（默认）" if idx == 0 else item
+                    for idx, item in enumerate(valid_routes)
+                )
+                route_desc += f" 当前已启用路线：{listed}。"
+            elif len(valid_routes) == 1:
+                route_desc += f" 当前仅启用单一路线：{valid_routes[0]}（留空即可）。"
+        properties["preferred_route"]["description"] = route_desc
     if isinstance(properties.get("use_identity_reference"), dict):
         properties["use_identity_reference"]["description"] = "传人设图(默认true;新人物false)。"
     if action in ("image.generate", "image.edit"):
@@ -262,6 +277,31 @@ def core_image_tool_contract(action, description, parameters, *, reference_limit
         if isinstance(properties.get("mask_index"), dict):
             properties["mask_index"]["description"] = "蒙版序号(先附图后素材)。"
     return description, parameters
+
+
+def _configured_available_routes(settings, endpoints, routes, *, nai, operation):
+    """Return static config-level enabled route tokens in configured priority order."""
+    available = []
+    seen = set()
+    for route in routes:
+        if not isinstance(route, str) or route in seen:
+            continue
+        if route.startswith("online:"):
+            endpoint = endpoints.get(route[7:])
+            if isinstance(endpoint, Mapping) and endpoint.get("enabled") is True:
+                available.append(route)
+                seen.add(route)
+        elif route == "nai":
+            if (isinstance(nai, Mapping) and nai.get("available") is True
+                    and operation in (nai.get("operations") or ("generate", "edit"))):
+                available.append(route)
+                seen.add(route)
+        elif route in ("comfyui", "sd_webui"):
+            cfg = settings.get(route) if isinstance(settings, Mapping) else None
+            if isinstance(cfg, Mapping) and str(cfg.get("base_url") or "").strip():
+                available.append(route)
+                seen.add(route)
+    return available
 
 
 def core_image_tools(session, offered):
@@ -298,11 +338,17 @@ def core_image_tools(session, offered):
             configuration = None
         if configuration:
             nai = configuration.get("nai") or {}
+            config_settings = configuration.get("settings") or {}
             route_settings = {}
             for action in ("image.generate", "image.edit"):
                 operation = action.removeprefix("image.")
-                _, routes = model_route_material._image_routes(configuration["settings"], operation)
+                endpoints, routes = model_route_material._image_routes(config_settings, operation)
                 current = {"prompt_format": values["prompt_format"]}
+                available_routes = _configured_available_routes(
+                    config_settings, endpoints, routes, nai=nai, operation=operation,
+                )
+                if available_routes:
+                    current["available_routes"] = available_routes
                 if (routes and routes[0] == "nai" and nai.get("available")
                         and operation in (nai.get("operations") or ("generate", "edit"))):
                     current.update(
@@ -1142,6 +1188,56 @@ def prefetch_core_image_reference_material(session, offered, values):
         return None
 
 
+def _preferred_route_system_guidance(actions, values) -> str:
+    """Return one static config-only guidance line when multiple image routes are enabled.
+
+    When image tools are deferred behind ``companion_tool_search`` / ``astrbot_invoke_tool``,
+    the model does not see parameter schemas upfront; surfacing this single static line
+    inside ``image_output`` keeps ``preferred_route`` discoverable while preserving
+    byte-identical ``system_hash`` across turns.
+    """
+    if not isinstance(values, Mapping):
+        return ""
+    route_map = values.get("tool_prompt_routes")
+    per_action: list[tuple[str, list[str]]] = []
+    for action in ("image.generate", "image.edit"):
+        if action not in actions:
+            continue
+        entry = route_map.get(action) if isinstance(route_map, Mapping) else None
+        raw = entry.get("available_routes") if isinstance(entry, Mapping) else None
+        if raw is None and action == "image.generate":
+            raw = values.get("available_routes")
+        if not isinstance(raw, (list, tuple)):
+            continue
+        cleaned = [item for item in raw if isinstance(item, str) and item.strip()]
+        if cleaned:
+            per_action.append((action, cleaned))
+    if not any(len(routes) > 1 for _, routes in per_action):
+        return ""
+
+    def _fmt(routes: list[str]) -> str:
+        return "、".join(f"{item}（默认）" if idx == 0 else item for idx, item in enumerate(routes))
+
+    unique_lists: list[list[str]] = []
+    for _, routes in per_action:
+        if routes not in unique_lists:
+            unique_lists.append(routes)
+    if len(unique_lists) == 1:
+        route_summary = f"当前已启用路线：{_fmt(unique_lists[0])}"
+    else:
+        labels = {"image.generate": "文生图", "image.edit": "改图"}
+        route_summary = "当前已启用路线：" + "；".join(
+            f"{labels[action]}={_fmt(routes)}" for action, routes in per_action
+        )
+    has_nai = any("nai" in routes for _, routes in per_action)
+    nai_tip = '选择 "nai" 时 prompt 直接写英文 Danbooru 标签或简洁英文描述。' if has_nai else ""
+    return (
+        '当用户明确点名指定特定画风或生图后端（如 NAI/NovelAI、ComfyUI、SD WebUI 或某在线端点）时，'
+        '在 image.generate / image.edit 参数中传 preferred_route="<路线名>"'
+        f"（{route_summary}）；日常未点名时留空走默认路线。{nai_tip}"
+    )
+
+
 def inject_core_image_prompt(session, request, offered, values, *,
                              precomputed_reference_material=_IMAGE_REFERENCE_UNSET):
     """Keep configuration in system and per-turn hints in the turn suffix."""
@@ -1218,6 +1314,9 @@ def inject_core_image_prompt(session, request, offered, values, *,
             "填入 companion_v2_qzone_post_publish 的 image_ids 一并上传发布，不必先用 send_message_to_user 发送；"
             "只有发布回执 verified=true 且 images_verified=true 才能说图文已发到空间。"
         )
+    route_guidance = _preferred_route_system_guidance(actions, values)
+    if route_guidance:
+        instruction += "\n" + route_guidance
     if reference_limit is not None:
         instruction += f"\n当前生图改图路线最多接收 {reference_limit} 张参考图。"
         if reference_limit == 1:
