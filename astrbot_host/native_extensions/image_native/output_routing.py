@@ -794,9 +794,15 @@ def _prompt_with_exclusions(prompt, negative_prompt):
 
 
 _REFERENCE_ROLE_INSTRUCTIONS = {
-    "identity": "character identity and fixed appearance only",
+    "identity": (
+        "character identity, fixed facial/hair appearance, and original art style, "
+        "linework, and cel/shading texture only"
+    ),
     "outfit": "clothing and outfit reference only",
-    "pose": "body pose, gestures and framing reference only",
+    "pose": (
+        "body pose, action, expression, and framing reference only; "
+        "do not copy its art style, face, color palette, or thick outlines"
+    ),
     "scene": "scene and environment reference only",
     "style": "visual style reference only",
     "background": "background reference only",

@@ -912,7 +912,14 @@ def resolve_identity_reference_call(session, action, arguments):
         if omitted_stale_artifact and not identifiers and not roles:
             return action, {**working_args, "reference_ids": [base],
                             "reference_indices": [], "reference_roles": ["identity"]}
-        if not identifiers or not roles:
+        indices = working_args.get("reference_indices")
+        has_explicit_attachment = (
+            isinstance(indices, list)
+            and bool(indices)
+            and all(type(index) is int and index >= 0 for index in indices)
+            and len(set(indices)) == len(indices)
+        )
+        if (not identifiers and not has_explicit_attachment) or not roles:
             return action, arguments
     if action == "image.generate":
         if "characters" in working_args:
@@ -949,6 +956,8 @@ def resolve_identity_reference_call(session, action, arguments):
     from .model_route_material import image_edit_reference_limit
     limit = image_edit_reference_limit(getattr(session.application, "native_tool_port", None))
     if len(roles) >= (limit or 8):
+        if not identifiers:
+            return action, working_args
         raise TaskError("image_identity_reference_limit", "no reference slot remains for the base identity; explicitly opt out or free one slot")
     if reanchor_face:
         return action, {
