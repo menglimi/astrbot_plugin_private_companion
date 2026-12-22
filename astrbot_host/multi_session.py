@@ -3398,7 +3398,14 @@ class MultiHostSession:
                 block_reason=SteeringBlockReason.NO_ACTIVE_TURN,
                 defer_to_next_turn=False,
             )
-        _ = channel
+        if channel == "group":
+            from .core_reply_followup_guard import group_event_superseded_reason
+            if group_event_superseded_reason(event):
+                return SteeringDecision(
+                    interrupted=False,
+                    block_reason=SteeringBlockReason.SUPERSEDED,
+                    defer_to_next_turn=False,
+                )
         return coordinator.try_interrupt(
             key,
             sender_id=speaker_id,

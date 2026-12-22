@@ -45,6 +45,10 @@ from companion_v2.sources.governance import bind
 from companion_v2.sources.models import GovernanceState, SourceRecord
 
 from .media import inspect_image, load_native_image, public_url
+from .core_reply_followup_guard import (
+    record_followup_quoted_image_hashes,
+    record_followup_quoted_message_ids,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -1014,6 +1018,9 @@ def _track_and_materialize_quoted_image(event: Any, captured: CapturedImage) -> 
     tracker = getattr(event, "track_temporary_local_file", None)
     if callable(tracker):
         tracker(path_str)
+    content_hash = getattr(getattr(captured, "descriptor", None), "content_hash", None)
+    if isinstance(content_hash, str) and content_hash:
+        record_followup_quoted_image_hashes(event, sha256s=(content_hash,))
     return path_str
 
 
@@ -1676,6 +1683,8 @@ async def _repair_reply_components(
                     continue
             if verified_raw is not None:
                 raw_segments = _extract_onebot_raw_image_segments(verified_raw)
+                record_followup_quoted_message_ids(event, (reply_id,))
+                record_followup_quoted_image_hashes(event, md5s=(seg.md5 for seg in raw_segments))
         else:
             effective_sender = reply_sender
 
@@ -2183,6 +2192,8 @@ async def _resolve_quoted_images(quote, context, check, *, app=None):
         if len(raw_segments) > MAX_INPUT_IMAGES:
             raise TaskError("host_image_limit", "quoted images exceed the image intake budget")
         fallback_md5s = tuple(seg.md5 for seg in raw_segments)
+        record_followup_quoted_message_ids(quote.event, (quote.message_id,))
+        record_followup_quoted_image_hashes(quote.event, md5s=fallback_md5s)
         if resolve_from_original:
             raw_references = [
                 seg.url or seg.file_ref or seg.file_id or seg.base64_data
@@ -2252,6 +2263,14 @@ async def _resolve_quoted_images(quote, context, check, *, app=None):
                 images = tuple(rebuilt)
         sent_at = raw.get("time") if type(raw.get("time")) is int and raw["time"] > 0 else sent_at
     _quote_sender(context, sender)
+    recovered_hashes = tuple(
+        item.image.descriptor.content_hash
+        for item in images
+        if isinstance(item, _LocalRecoveredImage)
+        and isinstance(getattr(getattr(item.image, "descriptor", None), "content_hash", None), str)
+    )
+    if recovered_hashes:
+        record_followup_quoted_image_hashes(quote.event, sha256s=recovered_hashes)
     return images, {"origin": "quoted_message", "original_message_id": quote.message_id,
                     "original_sender": sender, "sent_at_unix": sent_at, "component_position": quote.position}, fallback_md5s
 

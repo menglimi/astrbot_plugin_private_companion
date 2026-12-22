@@ -73,6 +73,12 @@ HEAVY_TURN_EXTRA = "_companion_v2_heavy_turn"
 _IMAGE_REF_DEDUP_MAX_KEYS = 512
 _MAX_COMPONENT_DEPTH = 6
 _ACTIVE_FOLLOWUP_GUARDS: "weakref.WeakSet[CoreReplyFollowUpGuard]" = weakref.WeakSet()
+SUPERSEDED_BY_QUOTING_TURN = "superseded_by_quoting_turn"
+SUPERSEDED_BY_NEWER_SAME_SPEAKER_TURN = "superseded_by_newer_same_speaker_turn"
+SUPERSEDED_GROUP_REASONS = frozenset({SUPERSEDED_BY_QUOTING_TURN, SUPERSEDED_BY_NEWER_SAME_SPEAKER_TURN})
+GROUP_TURN_LEDGER_TTL_SECONDS = 300.0
+GROUP_TURN_LEDGER_MAX_ENTRIES = 64
+_GROUP_TURN_LEDGER_MAX_GROUPS = 256
 
 
 def _attr_or_key(obj: Any, name: str, default: Any = None) -> Any:
@@ -444,6 +450,43 @@ def _event_message_id(event: Any) -> str:
     return ""
 
 
+def _event_created_at(event: Any) -> float | None:
+    """Host arrival time in seconds (millisecond stamps are normalized)."""
+    message_obj = getattr(event, "message_obj", None)
+    for raw in (getattr(event, "created_at", None), getattr(message_obj, "timestamp", None)):
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            continue
+        value = float(raw)
+        if math.isfinite(value) and value > 0:
+            return value / 1000.0 if value > 1e11 else value
+    return None
+
+
+def _event_is_explicit_group_address(event: Any) -> bool:
+    """Whether a group message @-mentions the bot or replies to the bot's own message.
+
+    Events whose bot account cannot be verified count as explicit, so the
+    supersede check fails open and never silences a real invitation.
+    """
+    account_id = ""
+    getter = getattr(event, "get_self_id", None)
+    if callable(getter):
+        try:
+            account_id = str(getter() or "").strip()
+        except Exception:
+            account_id = ""
+    if not account_id:
+        account_id = str(getattr(getattr(event, "message_obj", None), "self_id", "") or "").strip()
+    if not account_id:
+        return True
+    try:
+        from .group_admission import group_trigger_facts
+        facts = group_trigger_facts(event, account_id)
+    except Exception:
+        return True
+    return bool(facts.get("mentioned") or facts.get("quoted_bot"))
+
+
 def _event_display_name(event: Any, fallback: str = "") -> str:
     if event is None:
         return fallback
@@ -513,6 +556,18 @@ def _event_quoted_message_ids(event: Any) -> tuple[str, ...]:
             normalized = str(rid).strip()
             if normalized not in found:
                 found.append(normalized)
+    raw_msg = getattr(getattr(event, "message_obj", None), "raw_message", None)
+    raw_chain = raw_msg.get("message") if isinstance(raw_msg, Mapping) else None
+    if isinstance(raw_chain, (list, tuple)):
+        for seg in raw_chain:
+            if not isinstance(seg, Mapping) or str(seg.get("type") or "").strip().lower() != "reply":
+                continue
+            data = seg.get("data")
+            rid = data.get("id") if isinstance(data, Mapping) else seg.get("id")
+            if _nonempty_identifier(rid):
+                normalized = str(rid).strip()
+                if normalized not in found:
+                    found.append(normalized)
     getter = getattr(event, "get_extra", None)
     if callable(getter):
         try:
@@ -699,6 +754,34 @@ class _KeyState:
     wake: asyncio.Event = field(default_factory=asyncio.Event)
 
 
+@dataclass
+class _GroupTurnLedger:
+    """Bounded memory of admitted turns in one group.
+
+    ``quoted_ids`` maps message IDs those turns quoted to the record time;
+    ``speaker_latest`` maps a sender to ``(arrival_time, record_time)`` of their
+    newest admitted turn. Both stay in record-time order for front pruning.
+    """
+
+    quoted_ids: OrderedDict[str, float] = field(default_factory=OrderedDict)
+    speaker_latest: OrderedDict[str, tuple[float, float]] = field(default_factory=OrderedDict)
+
+    def prune(self, now: float) -> bool:
+        while self.quoted_ids and now - next(iter(self.quoted_ids.values())) > GROUP_TURN_LEDGER_TTL_SECONDS:
+            self.quoted_ids.popitem(last=False)
+        while (self.speaker_latest
+               and now - next(iter(self.speaker_latest.values()))[1] > GROUP_TURN_LEDGER_TTL_SECONDS):
+            self.speaker_latest.popitem(last=False)
+        return bool(self.quoted_ids or self.speaker_latest)
+
+    @staticmethod
+    def put(store: OrderedDict, key: str, value: Any) -> None:
+        store.pop(key, None)
+        store[key] = value
+        while len(store) > GROUP_TURN_LEDGER_MAX_ENTRIES:
+            store.popitem(last=False)
+
+
 class CoreReplyFollowUpGuard:
     """In-memory per-``(umo, sender_id)`` media barrier and arrival-order guard."""
 
@@ -757,9 +840,90 @@ class CoreReplyFollowUpGuard:
         self._group_wakes: dict[str, asyncio.Event] = {}
         self._recent_image_refs: OrderedDict[tuple[str, str, str], float] = OrderedDict()
         self._group_live_progress: dict[str, tuple[int, tuple[Any, ...], float]] = {}
+        self._group_turn_ledgers: OrderedDict[str, _GroupTurnLedger] = OrderedDict()
         self._seq = 0
         self._closed = False
         _ACTIVE_FOLLOWUP_GUARDS.add(self)
+
+    def _group_turn_ledger(self, umo: str, now: float, *, create: bool = False) -> _GroupTurnLedger | None:
+        ledger = self._group_turn_ledgers.get(umo)
+        if ledger is not None:
+            if not ledger.prune(now) and not create:
+                self._group_turn_ledgers.pop(umo, None)
+                return None
+            self._group_turn_ledgers.move_to_end(umo)
+        elif create:
+            ledger = self._group_turn_ledgers[umo] = _GroupTurnLedger()
+            while len(self._group_turn_ledgers) > _GROUP_TURN_LEDGER_MAX_GROUPS:
+                self._group_turn_ledgers.popitem(last=False)
+        return ledger
+
+    def record_group_turn(self, event: Any) -> None:
+        """Remember an admitted group turn: what it quoted and when its sender spoke."""
+        umo = event_umo(event)
+        if self._closed or not umo:
+            return
+        now = self._clock()
+        ledger = self._group_turn_ledger(umo, now, create=True)
+        for quoted_id in _event_quoted_message_ids(event):
+            ledger.put(ledger.quoted_ids, quoted_id, now)
+        sender_id = event_sender_id(event)
+        created_at = _event_created_at(event)
+        if sender_id and created_at is not None:
+            previous = ledger.speaker_latest.get(sender_id)
+            latest = created_at if previous is None else max(previous[0], created_at)
+            ledger.put(ledger.speaker_latest, sender_id, (latest, now))
+        if self._group_waiters.get(umo):
+            self._notify_group(umo)
+
+    def record_quoted_message_ids(self, umo: str, quoted_ids: Any) -> None:
+        """Supplement consumed quoted message IDs for ``umo`` (e.g. after async Reply resolution)."""
+        clean_umo = str(umo or "").strip()
+        if self._closed or not clean_umo:
+            return
+        items = [str(item).strip() for item in (quoted_ids or ()) if _nonempty_identifier(item)]
+        if not items:
+            return
+        now = self._clock()
+        ledger = self._group_turn_ledger(clean_umo, now, create=True)
+        for qid in items:
+            ledger.put(ledger.quoted_ids, qid, now)
+        if self._group_waiters.get(clean_umo):
+            self._notify_group(clean_umo)
+
+    def clear_group_turn_ledger(self, umo: str) -> bool:
+        """Clear the per-group supersede ledger (e.g. on ``/reset`` or ``/new``)."""
+        clean_umo = str(umo or "").strip()
+        if not clean_umo:
+            return False
+        return self._group_turn_ledgers.pop(clean_umo, None) is not None
+
+    def superseded_group_reason(self, event: Any) -> str:
+        """Return why a late passive group message is already covered by an admitted turn.
+
+        Rule A: an admitted turn quoted this very message. Rule B: the same
+        sender already has a newer admitted turn. @bot messages and direct
+        replies to the bot are never superseded.
+        """
+        umo = event_umo(event)
+        if self._closed or not umo:
+            return ""
+        ledger = self._group_turn_ledger(umo, self._clock())
+        if ledger is None:
+            return ""
+        reason = ""
+        message_id = _event_message_id(event)
+        if message_id and message_id in ledger.quoted_ids:
+            reason = SUPERSEDED_BY_QUOTING_TURN
+        else:
+            sender_id = event_sender_id(event)
+            latest = ledger.speaker_latest.get(sender_id) if sender_id else None
+            created_at = _event_created_at(event)
+            if latest is not None and created_at is not None and math.floor(created_at) < math.floor(latest[0]):
+                reason = SUPERSEDED_BY_NEWER_SAME_SPEAKER_TURN
+        if reason and _event_is_explicit_group_address(event):
+            return ""
+        return reason
 
     def _prune_recent_image_refs(self, now: float) -> None:
         window = self._image_ref_dedup_window_seconds
@@ -1647,6 +1811,7 @@ class CoreReplyFollowUpGuard:
                 or cand.absorbed_by_leader
                 or cand.superseded_duplicate
                 or _event_stopped_or_suppressed(cand.event)
+                or self.superseded_group_reason(cand.event)
             ):
                 continue
             if cand.owner_task is not None and cand.owner_task.done():
@@ -1767,6 +1932,21 @@ class CoreReplyFollowUpGuard:
     ) -> dict[str, Any]:
         """Group-scoped cross-speaker isolation and multi-target inbox inside this guard."""
         key = (umo, sender_id)
+        superseded = self.superseded_group_reason(event)
+        if superseded:
+            logger.info(
+                "[CompanionV2] 群聊迟到被动消息已被后续轮次覆盖，静默跳过 event_ref=%s reason=%s",
+                event_ref or "unknown",
+                superseded,
+            )
+            return {
+                "waited": False,
+                "waited_ms": 0,
+                "reason": superseded,
+                "media_kinds": media_kinds,
+                "had_active_turn": True,
+                "multitarget_slots": (),
+            }
         serialize_behind_active = is_media or bool(defer_text_behind_active)
         image_fingerprints = extract_event_image_fingerprints(event) if is_media else ()
 
@@ -1842,6 +2022,7 @@ class CoreReplyFollowUpGuard:
             )
             if is_media and image_fingerprints:
                 self.record_reference_image_sha256(umo, sender_id, image_fingerprints)
+            self.record_group_turn(event)
             self._register_active_turn(
                 key,
                 event,
@@ -1967,6 +2148,11 @@ class CoreReplyFollowUpGuard:
                     break
                 if _event_stopped_or_suppressed(event):
                     reason = "stopped"
+                    stopped = True
+                    break
+                superseded = self.superseded_group_reason(event)
+                if superseded:
+                    reason = superseded
                     stopped = True
                     break
 
@@ -2095,6 +2281,7 @@ class CoreReplyFollowUpGuard:
             if not self._closed and not stopped:
                 if is_media and image_fingerprints:
                     self.record_reference_image_sha256(umo, sender_id, image_fingerprints)
+                self.record_group_turn(event)
                 # Always register the released turn (including 180s timeout releases)
                 # so subsequent group speakers serialize cleanly instead of colliding
                 # concurrently and producing duplicate replies.
@@ -2146,6 +2333,13 @@ class CoreReplyFollowUpGuard:
             logger.info(
                 "[CompanionV2] 群聊排队消息已撤回，从隔离队列移除 event_ref=%s waited_ms=%d",
                 event_ref or "unknown",
+                waited_ms,
+            )
+        elif reason in SUPERSEDED_GROUP_REASONS:
+            logger.info(
+                "[CompanionV2] 群聊迟到被动消息已被后续轮次覆盖，静默跳过 event_ref=%s reason=%s waited_ms=%d",
+                event_ref or "unknown",
+                reason,
                 waited_ms,
             )
         elif registered:
@@ -2502,6 +2696,7 @@ class CoreReplyFollowUpGuard:
         self._group_waiters.clear()
         self._group_wakes.clear()
         self._recent_image_refs.clear()
+        self._group_turn_ledgers.clear()
         for wake in group_wakes:
             wake.set()
 
@@ -2524,6 +2719,62 @@ def mark_active_turn_heavy(event: Any, *, reason: str = "image_gen") -> bool:
         except Exception:
             pass
     return marked
+
+
+def group_event_superseded_reason(event: Any) -> str:
+    """Return the supersede reason any active follow-up guard reports for ``event``."""
+    for guard in tuple(_ACTIVE_FOLLOWUP_GUARDS):
+        try:
+            reason = guard.superseded_group_reason(event)
+        except Exception:
+            continue
+        if reason:
+            return reason
+    return ""
+
+
+def record_followup_quoted_message_ids(event: Any, quoted_ids: Any) -> None:
+    """Supplement consumed quoted message IDs across active guards for ``event``."""
+    umo = event_umo(event)
+    if not umo:
+        return
+    for guard in tuple(_ACTIVE_FOLLOWUP_GUARDS):
+        try:
+            guard.record_quoted_message_ids(umo, quoted_ids)
+        except Exception:
+            pass
+
+
+def record_followup_quoted_image_hashes(
+    event: Any,
+    *,
+    md5s: Any = (),
+    sha256s: Any = (),
+) -> None:
+    """Record quoted-image MD5 and content SHA-256 fingerprints across active guards."""
+    collected: list[str] = []
+    for value in (md5s or ()):
+        if isinstance(value, str) and value.strip():
+            collected.append(_sha256_text(f"md5:{value.strip().lower()}"))
+    for value in (sha256s or ()):
+        if isinstance(value, str):
+            clean = value.strip().lower()
+            if len(clean) == 64:
+                collected.append(clean)
+    fingerprints = tuple(dict.fromkeys(collected))
+    if not fingerprints:
+        return
+    umo, sender_id = event_umo(event), event_sender_id(event)
+    for guard in tuple(_ACTIVE_FOLLOWUP_GUARDS):
+        try:
+            guard.record_reference_image_sha256(umo, sender_id, fingerprints)
+        except Exception:
+            pass
+
+
+def record_followup_quoted_image_md5s(event: Any, md5s: Any) -> None:
+    """Record quoted-image MD5 fingerprints resolved after an empty ``Reply.chain``."""
+    record_followup_quoted_image_hashes(event, md5s=md5s)
 
 
 def evict_recalled_followup_waiters(scope_or_key: Any, message_id: Any) -> int:
