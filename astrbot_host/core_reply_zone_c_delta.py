@@ -1089,6 +1089,153 @@ def _scene_material_schedule(content: Mapping[str, Any]) -> Iterator[str]:
             yield from _scene_schedule_labels(tail if separator and prefix.startswith("其余 ") else summary)
 
 
+def _safe_scene_text(value: Any, limit: int) -> str:
+    return _short_text(value, limit).replace("<", r"\u003c")
+
+
+def _normalize_ref_roles(raw_roles: Any) -> tuple[str, ...]:
+    if not isinstance(raw_roles, (list, tuple)):
+        return ()
+    out: list[str] = []
+    for item in raw_roles:
+        text = str(item.value if hasattr(item, "value") else item).strip()
+        if text and text not in out:
+            out.append(text)
+    return tuple(out)
+
+
+def _render_scene_image_references(img_mat: Mapping[str, Any]) -> list[str]:
+    """Render ``image_reference_material`` as a dedicated ``[生图参考]`` block.
+
+    Preserves ``base_identity`` and every ``co_character`` entry with full
+    ``id`` / ``roles`` / ``subject_*`` / ``outfit_lock`` / ``label`` metadata
+    so ``<companion_scene>`` turns never truncate associated characters or
+    evict reference guidance under ``cue_bits[:4]``.
+    """
+    raw_refs = img_mat.get("references")
+    refs = [r for r in (raw_refs or ()) if isinstance(r, Mapping) and str(r.get("id") or "").strip()]
+    daily_photo = img_mat.get("daily_outfit_photo")
+    daily_photo_id = str(daily_photo.get("id") or "").strip() if isinstance(daily_photo, Mapping) else ""
+    daily_outfit = img_mat.get("daily_outfit")
+    daily_outfit_name = _safe_scene_text(
+        daily_outfit.get("name") if isinstance(daily_outfit, Mapping) else daily_outfit, 32
+    )
+
+    if not refs and not daily_outfit_name:
+        return []
+
+    base_entry: Mapping[str, Any] | None = None
+    fallback_identity: Mapping[str, Any] | None = None
+    co_entries: list[Mapping[str, Any]] = []
+    daily_photo_entries: list[Mapping[str, Any]] = []
+    other_entries: list[Mapping[str, Any]] = []
+
+    for ref in refs:
+        ref_id = str(ref.get("id") or "").strip()
+        roles = _normalize_ref_roles(ref.get("roles"))
+        usage = ref.get("usage") if isinstance(ref.get("usage"), Mapping) else {}
+        is_co = "co_character" in roles
+        is_main_id = "identity" in roles and not is_co
+        if daily_photo_id and ref_id == daily_photo_id:
+            daily_photo_entries.append(ref)
+        elif is_main_id and usage.get("base_identity") is True and base_entry is None:
+            base_entry = ref
+        elif is_co:
+            co_entries.append(ref)
+        else:
+            if is_main_id and fallback_identity is None:
+                fallback_identity = ref
+            other_entries.append(ref)
+
+    if base_entry is None and fallback_identity is not None:
+        base_entry = fallback_identity
+        other_entries = [ref for ref in other_entries if ref is not fallback_identity]
+
+    def _format_featured(prefix: str, ref: Mapping[str, Any], *, label_limit: int) -> str:
+        ref_id = str(ref.get("id") or "").strip()
+        roles = _normalize_ref_roles(ref.get("roles"))
+        usage = ref.get("usage") if isinstance(ref.get("usage"), Mapping) else {}
+        parts = [f"{prefix}: {ref_id}"]
+        if roles:
+            parts.append("roles=" + ",".join(roles))
+        subject_name = _safe_scene_text(usage.get("subject_name"), 40)
+        relation = _safe_scene_text(usage.get("subject_relation"), 40)
+        aliases = [
+            a for a in (_safe_scene_text(x, 24) for x in (usage.get("subject_aliases") or ()))
+            if a
+        ][:8]
+        if subject_name or relation or aliases:
+            meta: list[str] = []
+            if relation:
+                meta.append(relation)
+            if aliases:
+                meta.append("别名:" + "/".join(aliases))
+            if subject_name and meta:
+                parts.append(f"subject={subject_name}({', '.join(meta)})")
+            elif subject_name:
+                parts.append(f"subject={subject_name}")
+            else:
+                parts.append(f"subject=({', '.join(meta)})")
+        outfit_lock = str(usage.get("outfit_lock") or "").strip()
+        if outfit_lock in ("request", "reference"):
+            parts.append(f"outfit_lock={outfit_lock}")
+        scenes = [s for s in (_safe_scene_text(x, 24) for x in (usage.get("scenes") or ())) if s][:3]
+        if scenes:
+            parts.append("scenes=" + "/".join(scenes))
+        label = _safe_scene_text(ref.get("label"), label_limit)
+        if label:
+            parts.append(f"label={label}")
+        return "- " + " | ".join(parts)
+
+    out_lines = ["[生图参考]"]
+    if base_entry is not None:
+        out_lines.append(_format_featured("主身份(base_identity)", base_entry, label_limit=48))
+    for co_ref in co_entries:
+        out_lines.append(_format_featured("关联人物(co_character)", co_ref, label_limit=64))
+    for dp_ref in daily_photo_entries:
+        out_lines.append(_format_featured("今日穿搭图", dp_ref, label_limit=32))
+
+    compact_items: list[str] = []
+    budget = 1400
+    used_chars = 0
+    for ref in other_entries[:20]:
+        ref_id = str(ref.get("id") or "").strip()
+        roles = _normalize_ref_roles(ref.get("roles"))
+        usage = ref.get("usage") if isinstance(ref.get("usage"), Mapping) else {}
+        role_str = ",".join(roles) if roles else "ref"
+        label = _safe_scene_text(ref.get("label"), 36)
+        item_parts = [ref_id, role_str]
+        if label:
+            item_parts.append(label)
+        if str(usage.get("outfit_lock") or "").strip() == "reference":
+            item_parts.append("lock=reference")
+        scenes = [s for s in (_safe_scene_text(x, 18) for x in (usage.get("scenes") or ())) if s][:2]
+        if scenes:
+            item_parts.append("场景:" + "/".join(scenes))
+        pref_scene = _safe_scene_text(usage.get("preferred_scene"), 32)
+        if pref_scene:
+            item_parts.append("预设:" + pref_scene)
+        entry = "|".join(item_parts)
+        if compact_items and used_chars + len(entry) + 1 > budget:
+            break
+        compact_items.append(entry)
+        used_chars += len(entry) + 1
+    if compact_items:
+        omitted = len(other_entries) - len(compact_items)
+        suffix = f"（另余{omitted}项）" if omitted > 0 else ""
+        out_lines.append("- 其他素材: " + "；".join(compact_items) + suffix)
+    if daily_outfit_name:
+        outfit_asset = (
+            str(daily_outfit.get("asset_id") or "").strip()
+            if isinstance(daily_outfit, Mapping)
+            else ""
+        )
+        out_lines.append(
+            f"- 今日穿搭: {daily_outfit_name}" + (f" (asset_id={outfit_asset})" if outfit_asset else "")
+        )
+    return out_lines
+
+
 def render_companion_scene(
     details: Mapping[str, Any],
     *,
@@ -1420,21 +1567,7 @@ def render_companion_scene(
         if isinstance(g_val, str) and g_val.strip():
             cue_bits.append(_short_text(g_val, 80))
     img_mat = details.get("image_reference_material")
-    if isinstance(img_mat, Mapping):
-        ref_ids = [
-            str(r.get("id"))
-            for r in (img_mat.get("references") or ())
-            if isinstance(r, Mapping) and r.get("id")
-        ]
-        outfit = img_mat.get("daily_outfit")
-        o_name = _short_text(outfit.get("name") if isinstance(outfit, Mapping) else outfit, 28)
-        img_parts: list[str] = []
-        if ref_ids:
-            img_parts.append("参考ID=" + ",".join(ref_ids[:4]))
-        if o_name:
-            img_parts.append("穿搭=" + o_name)
-        if img_parts:
-            cue_bits.append("生图参考(" + "｜".join(img_parts) + ")")
+    img_ref_lines = _render_scene_image_references(img_mat) if isinstance(img_mat, Mapping) else []
     anim = details.get("astrbot_animated_image_understanding")
     if isinstance(anim, Mapping) and anim.get("state"):
         cue_bits.append("含动图多帧画面")
@@ -1445,6 +1578,8 @@ def render_companion_scene(
     cue_bits.extend(other_bg_bits[:2])
     if cue_bits:
         lines.append("[表现提示] " + "；".join(cue_bits[:4]))
+    if img_ref_lines:
+        lines.extend(img_ref_lines)
 
     env = details.get("environment")
     if isinstance(env, Mapping):

@@ -32,6 +32,7 @@ class ReferenceRole(str, Enum):
     """The V1 use vocabulary, kept verbatim so a planner matches a slot by name."""
 
     IDENTITY = "identity"
+    CO_CHARACTER = "co_character"
     OUTFIT = "outfit"
     POSE = "pose"
     SCENE = "scene"

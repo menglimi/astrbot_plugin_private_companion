@@ -10,8 +10,9 @@ from .output_configuration import MAX_TASK_TIMEOUT_SECONDS, task_timeout_seconds
 from .package import package_hash
 from .references import (EDIT_REFERENCE_ROLES, ReferenceSelectionError, edit_role,
                          select_edit_tickets)
-from .types import (ASPECT_RATIOS, DAILY_OUTFIT_CALL_ID, MAX_REFERENCE_IMAGES, ImageInvocation, NativeImageError, ReferenceImage,
-                    ReferenceOffer, document, fingerprint, normalize_characters, require_text)
+from .types import (ASPECT_RATIOS, DAILY_OUTFIT_CALL_ID, MAX_REFERENCE_IMAGES, MAX_SUBJECT_LABEL, ImageInvocation,
+                    NativeImageError, ReferenceImage, ReferenceOffer, document, fingerprint, normalize_characters,
+                    require_text)
 from .waiting import deadline_timestamp, wait_for_output
 
 
@@ -378,10 +379,11 @@ class NativeImageProvider:
         if type(values) not in (tuple, list) or len(values) > MAX_REFERENCE_IMAGES:
             raise NativeImageError("native_references_invalid")
         required = {"reference_handle", "reference_id", "source_key", "content_hash", "position"}
+        optional = {"roles", "subject_label", "outfit_lock"}
         result = []
         for item in values:
             keys = set(item) if type(item) is dict else set()
-            if (type(item) is not dict or keys not in (required, required | {"roles"})
+            if (type(item) is not dict or not required.issubset(keys) or keys - required - optional
                     or any(type(item[name]) is not str or not item[name] for name in
                            ("reference_handle", "reference_id", "source_key", "content_hash"))
                     or len(item["content_hash"]) != 64
@@ -393,6 +395,14 @@ class NativeImageProvider:
                 if (type(roles) not in (tuple, list) or not roles or len(roles) > len(REFERENCE_ROLES)
                         or any(type(role) is not str or role not in REFERENCE_ROLES for role in roles)
                         or len(set(roles)) != len(roles)):
+                    raise NativeImageError("native_references_invalid")
+            if "subject_label" in item:
+                subject_label = item["subject_label"]
+                if (type(subject_label) is not str or len(subject_label) > MAX_SUBJECT_LABEL
+                        or "\x00" in subject_label or "\n" in subject_label or "\r" in subject_label):
+                    raise NativeImageError("native_references_invalid")
+            if "outfit_lock" in item:
+                if type(item["outfit_lock"]) is not str or item["outfit_lock"] not in ("", "request", "reference"):
                     raise NativeImageError("native_references_invalid")
             result.append(dict(item))
         if (len({item["reference_handle"] for item in result}) != len(result)
@@ -483,8 +493,14 @@ class NativeImageProvider:
             if selected and not callable(fetch_reference):
                 raise NativeImageError("native_reference_reader_unavailable", unconfirmed=False)
             try:
-                reference_offers = tuple(ReferenceOffer(item["reference_id"], item["source_key"], item["content_hash"], role)
-                                         for item, role in selected)
+                reference_offers = tuple(
+                    ReferenceOffer(
+                        item["reference_id"], item["source_key"], item["content_hash"], role,
+                        subject_label=item.get("subject_label", ""),
+                        outfit_lock=item.get("outfit_lock", ""),
+                    )
+                    for item, role in selected
+                )
             except NativeImageError as exc:
                 raise NativeImageError(exc.code, unconfirmed=False) from None
             if reference_offers:
@@ -496,7 +512,11 @@ class NativeImageProvider:
                     for offer in requested:
                         item, role = ticket_by_id[offer.reference_id]
                         raw = await fetch_reference(item["reference_handle"], offer.sha256, role=role)
-                        resolved.append(ReferenceImage(offer.reference_id, raw, offer.source_key, offer.sha256, role))
+                        resolved.append(ReferenceImage(
+                            offer.reference_id, raw, offer.source_key, offer.sha256, role,
+                            subject_label=offer.subject_label,
+                            outfit_lock=offer.outfit_lock,
+                        ))
                     return tuple(resolved)
         envelope = {key: value[key] for key in ("schema", "invocation_id", "parent_task_id", "tool_call_id", "action",
                                                "origin_key", "context", "binding", "arguments", "arguments_hash", "deadline_at")}

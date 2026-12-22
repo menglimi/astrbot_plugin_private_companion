@@ -3,7 +3,7 @@
 
 window.CompanionImageMaterialsPage = (() => {
   const ROLES = [
-    ["identity", "身份"], ["outfit", "穿搭"], ["pose", "姿态"],
+    ["identity", "身份"], ["co_character", "关联人物"], ["outfit", "穿搭"], ["pose", "姿态"],
     ["scene", "场景"], ["style", "风格"], ["background", "背景"],
     ["continuity", "连续性"], ["edit_source", "编辑源"], ["edit_mask", "编辑遮罩"],
   ];
@@ -11,9 +11,16 @@ window.CompanionImageMaterialsPage = (() => {
   const OUTFITS = {"": "不指定", home: "居家服", daily: "日常服", uniform: "制服", formal: "正式礼服", swim: "泳装", custom: "其他"};
   const OUTFIT_LOCKS = {request: "跟随本次要求", reference: "锁定参考图服装"};
   const USAGE_TAGS = [["scenes", "适用场景"], ["times", "适用时间"], ["excluded_scenes", "排除场景"], ["excluded_times", "排除时间"]];
-  const QUICK_ROLES = {identity: ["identity", "continuity"], outfit: ["outfit", "edit_source"], scene: ["scene", "continuity"]};
+  const SUBJECT_TEXT_USAGE = new Set(["subject_name", "subject_relation"]);
+  const QUICK_ROLES = {
+    identity: ["identity", "continuity"],
+    co_character: ["co_character"],
+    outfit: ["outfit", "edit_source"],
+    scene: ["scene", "continuity"],
+  };
   const defaultUsage = () => ({base_identity: false, outfit_category: "", outfit_lock: "request",
-    preferred_scene: "", scenes: [], times: [], excluded_scenes: [], excluded_times: []});
+    preferred_scene: "", scenes: [], times: [], excluded_scenes: [], excluded_times: [],
+    subject_name: "", subject_aliases: [], subject_relation: ""});
   const MAX_UPLOAD_BYTES = 12 * 1024 * 1024;
   const ERRORS = {
     dashboard_identity_required: "请从已登录的 AstrBot 管理界面打开陪伴小屋。",
@@ -47,7 +54,7 @@ window.CompanionImageMaterialsPage = (() => {
     reference_revision_conflict: "参考图已在其他页面更新，请刷新图库后重试。",
     reference_order_invalid: "图库顺序没有保存，请重新整理后再试。",
     reference_order_conflict: "参考图库已在其他页面更新，请重新读取后再保存顺序。",
-    reference_usage_invalid: "使用方式未保存，请核对服装、场景与时间选项。",
+    reference_usage_invalid: "使用方式未保存，请核对服装、场景、时间或关联人物信息。",
     reference_asset_missing: "请先选择一条已登记的参考图。",
     reference_scope_invalid: "参考素材只支持已绑定的私聊角色。",
     reference_context_invalid: "当前角色上下文已变化，请刷新后重试。",
@@ -239,15 +246,36 @@ window.CompanionImageMaterialsPage = (() => {
     const query = state.searchQuery.trim().toLocaleLowerCase();
     const label = String(item.label || "").toLocaleLowerCase();
     const roles = item.roles || [];
+    const itemUsage = usage(item);
+    const subjectTerms = [
+      itemUsage.subject_name,
+      itemUsage.subject_relation,
+      ...(itemUsage.subject_aliases || []),
+    ].filter(Boolean).map(value => String(value).toLocaleLowerCase());
     return (!state.filterRole || roles.includes(state.filterRole))
-      && (!query || label.includes(query) || roles.some(value => (ROLE_LABEL[value] || value).toLocaleLowerCase().includes(query)));
+      && (!query || label.includes(query)
+        || roles.some(value => (ROLE_LABEL[value] || value).toLocaleLowerCase().includes(query))
+        || subjectTerms.some(term => term.includes(query)));
   }
   function galleryOrderDirty() {
     return JSON.stringify(state.galleryDraftOrder) !== JSON.stringify(state.galleryBaseOrder);
   }
   function writesLocked() { return !!state.action || state.inventoryLoading; }
   const icon = name => `<i data-lucide="${name}" aria-hidden="true"></i>`;
-  const usage = item => ({...defaultUsage(), ...item?.usage});
+  const usage = item => {
+    const raw = item?.usage || {};
+    return {
+      ...defaultUsage(),
+      ...raw,
+      scenes: Array.isArray(raw.scenes) ? [...raw.scenes] : [],
+      times: Array.isArray(raw.times) ? [...raw.times] : [],
+      excluded_scenes: Array.isArray(raw.excluded_scenes) ? [...raw.excluded_scenes] : [],
+      excluded_times: Array.isArray(raw.excluded_times) ? [...raw.excluded_times] : [],
+      subject_name: typeof raw.subject_name === "string" ? raw.subject_name : "",
+      subject_aliases: Array.isArray(raw.subject_aliases) ? [...raw.subject_aliases] : [],
+      subject_relation: typeof raw.subject_relation === "string" ? raw.subject_relation : "",
+    };
+  };
   const options = (values, selected) => Object.entries(values).map(([value, label]) => `<option value="${esc(value)}" ${selected === value ? "selected" : ""}>${esc(label)}</option>`).join("");
   function activeWardrobe() {
     return (state.inventory?.wardrobe || []).filter(item => item?.state === "active");
@@ -400,14 +428,29 @@ window.CompanionImageMaterialsPage = (() => {
     if (state.editAssetId !== item.asset_id) return "";
     const disabled = !referencesEnabled() || writesLocked();
     const chosen = state.editUsage;
+    const hasCoCharacter = state.editRoles.has("co_character");
+    const coCharacterLockedBase = hasCoCharacter;
+    const baseIdentityDisabled = disabled || coCharacterLockedBase;
     const scenes = Object.fromEntries((state.inventory?.scene_presets || []).map(preset => [preset.id, preset.name]));
     if (chosen.preferred_scene && !scenes[chosen.preferred_scene]) scenes[chosen.preferred_scene] = "已保存场景";
+    const coCharacterFields = hasCoCharacter ? `<div class="image-materials-cochar-panel" data-im-cochar-fields>
+        <div class="image-materials-cochar-head">
+          <strong>${icon("users-round")}<span>关联人物信息</span></strong>
+          <small>双人同框按人物名绑定，与主角色严格隔离；默认「跟随本次要求」锁脸不锁衣（可为同一人物上传多张不同场合图）</small>
+        </div>
+        <div class="image-materials-cochar-grid">
+          <label class="image-materials-field"><span>人物姓名</span><input type="text" maxlength="40" data-im-edit-usage="subject_name" value="${esc(chosen.subject_name || "")}" placeholder="例如：林清晏" ${disabled ? "disabled" : ""}></label>
+          <label class="image-materials-field"><span>常用称呼 / 别名</span><input type="text" maxlength="340" data-im-edit-usage="subject_aliases" value="${esc((chosen.subject_aliases || []).join("，"))}" placeholder="清晏，阿晏（逗号分隔，最多 8 个）" ${disabled ? "disabled" : ""}></label>
+          <label class="image-materials-field"><span>关系备注</span><input type="text" maxlength="40" data-im-edit-usage="subject_relation" value="${esc(chosen.subject_relation || "")}" placeholder="例如：伴侣、挚友、同学" ${disabled ? "disabled" : ""}></label>
+        </div>
+      </div>` : "";
     return `<div class="image-materials-reference-edit">
       <header class="image-materials-section-head"><h4>${esc(item.label || "参考图")} · 使用方式</h4></header>
       <label class="image-materials-field"><span>名称</span><input type="text" maxlength="120" data-im-edit-label value="${esc(state.editLabel)}" ${disabled ? "disabled" : ""}></label>
-      <label class="image-materials-base-toggle"><input type="checkbox" data-im-edit-usage="base_identity" ${chosen.base_identity ? "checked" : ""} ${disabled ? "disabled" : ""}><span>基础身份参考</span></label>
+      <label class="image-materials-base-toggle${coCharacterLockedBase ? " is-locked" : ""}"${coCharacterLockedBase ? ' title="关联人物素材不可设为主角色的基础身份参考"' : ""}><input type="checkbox" data-im-edit-usage="base_identity" ${chosen.base_identity && !coCharacterLockedBase ? "checked" : ""} ${baseIdentityDisabled ? "disabled" : ""}><span>基础身份参考</span>${coCharacterLockedBase ? '<em class="image-materials-base-hint">关联人物不作为主角色身份锚点</em>' : ""}</label>
       <fieldset class="image-materials-roles"><legend>参考用途</legend><div class="image-materials-role-grid">${renderRoleOptions("edit", state.editRoles)}</div></fieldset>
-      <div class="image-materials-quick-roles"><button type="button" class="button small" data-im-quick-roles="identity" ${disabled ? "disabled" : ""}>${icon("user-round")}身份锚点</button><button type="button" class="button small" data-im-quick-roles="outfit" ${disabled ? "disabled" : ""}>${icon("shirt")}换衣底图</button><button type="button" class="button small" data-im-quick-roles="scene" ${disabled ? "disabled" : ""}>${icon("image")}场景延续</button></div>
+      <div class="image-materials-quick-roles"><button type="button" class="button small" data-im-quick-roles="identity" ${disabled ? "disabled" : ""}>${icon("user-round")}身份锚点</button><button type="button" class="button small" data-im-quick-roles="co_character" ${disabled ? "disabled" : ""}>${icon("users-round")}关联人物</button><button type="button" class="button small" data-im-quick-roles="outfit" ${disabled ? "disabled" : ""}>${icon("shirt")}换衣底图</button><button type="button" class="button small" data-im-quick-roles="scene" ${disabled ? "disabled" : ""}>${icon("image")}场景延续</button></div>
+      ${coCharacterFields}
       <div class="image-materials-usage-choices">
         <label class="image-materials-field"><span>服装类别</span><select data-im-edit-usage="outfit_category" ${disabled ? "disabled" : ""}>${options(OUTFITS, chosen.outfit_category)}</select></label>
         <label class="image-materials-field"><span>默认服装锁</span><select data-im-edit-usage="outfit_lock" ${disabled ? "disabled" : ""}>${options(OUTFIT_LOCKS, chosen.outfit_lock)}</select></label>
@@ -424,6 +467,13 @@ window.CompanionImageMaterialsPage = (() => {
     const cards = filtered.map((item, visibleIndex) => {
       const roles = (item.roles || []).map(value => ROLE_LABEL[value] || value).join("、") || "未声明用途";
       const label = item.label || "未命名参考图";
+      const itemUsage = usage(item);
+      const isCoChar = (item.roles || []).includes("co_character");
+      const coCharName = itemUsage.subject_name || "";
+      const coCharRelation = itemUsage.subject_relation || "";
+      const coCharBadge = isCoChar
+        ? `<span class="image-materials-cochar-badge" data-im-cochar-badge>${icon("users-round")}<span class="image-materials-cochar-badge-text">${esc(coCharName ? `关联人物 · ${coCharName}` : "关联人物")}</span>${coCharRelation ? `<em class="image-materials-cochar-badge-rel">${esc(coCharRelation)}</em>` : ""}</span>`
+        : "";
       const image = item.thumbnail
         ? `<img src="${esc(item.thumbnail)}" alt="${esc(label)}" loading="lazy"><span class="image-materials-outfit-zoom" aria-hidden="true">${icon("zoom-in")}<span>查看原图</span></span>`
         : `<div class="image-materials-gallery-placeholder" role="img" aria-label="没有可用预览">预览不可用</div>`;
@@ -434,15 +484,16 @@ window.CompanionImageMaterialsPage = (() => {
       ].filter(Boolean).join(" · ") || "图片";
       return `<article class="image-materials-gallery-card${state.editAssetId === item.asset_id ? " is-selected" : ""}" data-im-reference-card="${esc(item.asset_id)}">
         <button type="button" class="image-materials-gallery-image" data-im-open-ref="${esc(item.asset_id)}" aria-label="放大查看 ${esc(label)}" title="${item.thumbnail ? "点击放大查看高清原图" : "预览不可用"}"${item.thumbnail ? "" : " disabled"}>${image}</button>
-        <div class="image-materials-gallery-copy"><strong>${esc(label)}</strong><span>${esc(roles)}</span><small>${esc(metaSpecs)}</small></div>
+        <div class="image-materials-gallery-copy"><strong>${esc(label)}</strong>${coCharBadge}<span>${esc(roles)}</span><small>${esc(metaSpecs)}</small></div>
         <div class="image-materials-gallery-actions"><div class="image-materials-gallery-order"><button type="button" class="output-icon-button" data-im-move-ref="up" data-im-asset="${esc(item.asset_id)}" aria-label="上移${esc(item.label || "参考图")}" title="上移" ${state.action || visibleIndex <= 0 ? "disabled" : ""}>${icon("arrow-up")}</button><button type="button" class="output-icon-button" data-im-move-ref="down" data-im-asset="${esc(item.asset_id)}" aria-label="下移${esc(item.label || "参考图")}" title="下移" ${state.action || visibleIndex >= filtered.length - 1 ? "disabled" : ""}>${icon("arrow-down")}</button></div><button type="button" class="button small" data-im-edit-ref="${esc(item.asset_id)}" ${writesLocked() ? "disabled" : ""}>使用方式</button><button type="button" class="button small danger" data-im-withdraw-ref="${esc(item.asset_id)}" data-im-revision="${esc(item.revision || 1)}" ${writesLocked() ? "disabled" : ""}>撤回</button></div>
       </article>`;
     }).join("");
     const empty = !records.length
       ? statusCard("图库还是空的", "上传一张图片，或从产出相册登记现有图片。", "empty")
       : statusCard("没有匹配的参考图", "调整搜索内容或用途筛选。", "empty");
-    const base = records.find(item => usage(item).base_identity);
-    const identity = base || records.find(item => (item.roles || []).includes("identity"));
+    const isMainIdentity = item => (item.roles || []).includes("identity") && !(item.roles || []).includes("co_character");
+    const base = records.find(item => isMainIdentity(item) && usage(item).base_identity);
+    const identity = base || records.find(isMainIdentity);
     const basePreview = base?.thumbnail ? `<img src="${esc(base.thumbnail)}" alt="基础身份参考">` : icon("user-round");
     const baseRow = `<div class="image-materials-base-reference"><div class="image-materials-base-preview">${basePreview}</div><strong>${base ? `基础身份参考 · ${esc(base.label || "未命名参考图")}` : "基础身份参考未设置"}</strong><button type="button" class="button small" data-im-edit-ref="${esc(identity?.asset_id || "")}" ${!identity || writesLocked() ? "disabled" : ""}>配置使用方式</button></div>`;
     return `<div class="image-materials-gallery-tools">
@@ -1106,10 +1157,21 @@ window.CompanionImageMaterialsPage = (() => {
     const item = activeReferences().find(record => record.asset_id === assetId);
     if (!item || !state.editRoles.size || !referencesEnabled() || state.action) return;
     const ticket = state.ticket; state.action = "edit-reference"; render();
+    const canBeBaseIdentity = state.editRoles.has("identity") && !state.editRoles.has("co_character");
+    const payloadUsage = {
+      ...defaultUsage(),
+      ...state.editUsage,
+      base_identity: canBeBaseIdentity ? Boolean(state.editUsage.base_identity) : false,
+      subject_name: String(state.editUsage.subject_name || "").trim(),
+      subject_aliases: Array.isArray(state.editUsage.subject_aliases)
+        ? [...new Set(state.editUsage.subject_aliases.map(v => String(v || "").trim()).filter(Boolean))]
+        : parseAliases(state.editUsage.subject_aliases),
+      subject_relation: String(state.editUsage.subject_relation || "").trim(),
+    };
     try {
       await request("POST", apiPath("/references/update"), {
         asset_id: item.asset_id, label: state.editLabel.trim(), roles: [...state.editRoles],
-        expected_revision: state.editRevision, usage: state.editUsage,
+        expected_revision: state.editRevision, usage: payloadUsage,
       });
       if (!live(ticket)) return;
       setNotice("参考图信息已更新。");
@@ -1132,6 +1194,9 @@ window.CompanionImageMaterialsPage = (() => {
 
   function parseTags(value) {
     return [...new Set(String(value || "").split(/[，,]/).map(item => item.trim()).filter(Boolean))];
+  }
+  function parseAliases(value) {
+    return [...new Set(String(value || "").split(/[，,、]/).map(item => item.trim()).filter(Boolean))];
   }
 
   async function registerWardrobe() {
@@ -1234,7 +1299,12 @@ window.CompanionImageMaterialsPage = (() => {
     if (target.matches("[data-im-reference-label]")) state.referenceLabel = target.value;
     if (target.matches("[data-im-upload-label]")) state.uploadLabel = target.value;
     if (target.matches("[data-im-edit-label]")) state.editLabel = target.value;
-    if (target.matches("input[type=text][data-im-edit-usage]")) state.editUsage[target.dataset.imEditUsage] = parseTags(target.value);
+    if (target.matches("input[type=text][data-im-edit-usage]")) {
+      const key = target.dataset.imEditUsage;
+      state.editUsage[key] = SUBJECT_TEXT_USAGE.has(key) ? target.value
+        : key === "subject_aliases" ? parseAliases(target.value)
+        : parseTags(target.value);
+    }
     if (target.matches("[data-im-search]")) {
       state.searchQuery = target.value;
       const cursor = target.selectionStart;
@@ -1290,18 +1360,35 @@ window.CompanionImageMaterialsPage = (() => {
       render();
     }
     if (target.matches("[data-im-edit-role]")) {
-      if (target.checked) state.editRoles.add(target.dataset.imEditRole);
-      else {
-        state.editRoles.delete(target.dataset.imEditRole);
-        if (target.dataset.imEditRole === "identity") state.editUsage.base_identity = false;
+      const roleKey = target.dataset.imEditRole;
+      if (target.checked) {
+        state.editRoles.add(roleKey);
+        if (roleKey === "co_character") state.editUsage.base_identity = false;
+      } else {
+        state.editRoles.delete(roleKey);
+        if (roleKey === "identity") state.editUsage.base_identity = false;
       }
       render();
     }
     if (target.matches("[data-im-edit-usage]")) {
       const key = target.dataset.imEditUsage;
-      state.editUsage[key] = target.type === "checkbox" ? target.checked : target.tagName === "SELECT" ? target.value : parseTags(target.value);
+      if (key === "base_identity") {
+        if (state.editRoles.has("co_character")) {
+          state.editUsage.base_identity = false;
+          render();
+          return;
+        }
+        state.editUsage.base_identity = target.checked;
+        if (target.checked) state.editRoles.add("identity");
+        render();
+        return;
+      }
+      state.editUsage[key] = target.type === "checkbox" ? target.checked
+        : target.tagName === "SELECT" ? target.value
+        : SUBJECT_TEXT_USAGE.has(key) ? target.value.trim()
+        : key === "subject_aliases" ? parseAliases(target.value)
+        : parseTags(target.value);
       if (target.matches("input[type=text]")) return;
-      if (key === "base_identity" && target.checked) state.editRoles.add("identity");
       render();
     }
     if (target.matches("[data-im-filter-role]")) { state.filterRole = target.value; render(); }
@@ -1343,7 +1430,14 @@ window.CompanionImageMaterialsPage = (() => {
     if (target.matches("[data-im-save-gallery]")) { saveGalleryOrder(); return; }
     if (target.matches("[data-im-move-ref]")) { moveReference(target.dataset.imAsset, target.dataset.imMoveRef); return; }
     if (target.matches("[data-im-quick-roles]")) {
-      (QUICK_ROLES[target.dataset.imQuickRoles] || []).forEach(value => state.editRoles.add(value));
+      const preset = target.dataset.imQuickRoles;
+      if (preset === "co_character") {
+        state.editRoles = new Set(QUICK_ROLES.co_character);
+        state.editUsage.base_identity = false;
+      } else {
+        if (preset === "identity") state.editRoles.delete("co_character");
+        (QUICK_ROLES[preset] || []).forEach(value => state.editRoles.add(value));
+      }
       render(); return;
     }
     if (target.matches("[data-im-clear-selection]")) { updateAlbumSelection([]); render(); return; }
@@ -1428,6 +1522,17 @@ window.CompanionImageMaterialsPage = (() => {
       label: "参考图库与全屏灯箱预览（4:5 完整构图）",
       help: "管理角色形象参考图、调整顺序并点击任意参考图全屏缩放查看原图。",
       aliases: ["参考图库", "形象参考图", "参考图灯箱", "参考图预览"],
+      location: { next: "manage", tab: "output", outputTab: "materials", root: "#imageMaterialsWorkspace", selector: '[data-im-section="references"], #imageMaterialsWorkspace' },
+    },
+    {
+      group: "materials.surface",
+      groupTitle: "产出 · 参考素材与衣柜",
+      section: "materials",
+      sectionTitle: "每日穿搭与参考图库",
+      field: "materials_co_character_ref",
+      label: "关联人物参考图与同框人物信息（co_character）",
+      help: "为双人同框与合照登记关联人物参考图，维护人物姓名、常用称呼与关系备注，与主角色基础身份严格隔离。",
+      aliases: ["关联人物", "关联人物参考图", "关联人物信息", "配角参考图", "双人合照参考", "同框参考图", "co_character"],
       location: { next: "manage", tab: "output", outputTab: "materials", root: "#imageMaterialsWorkspace", selector: '[data-im-section="references"], #imageMaterialsWorkspace' },
     },
     {

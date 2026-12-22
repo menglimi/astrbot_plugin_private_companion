@@ -169,3 +169,103 @@ def ensure_wardrobe_extension_tables(target) -> bool:
         with tx() as connection:
             return _apply(connection)
     return _apply(target)
+
+
+_CO_CHARACTER_ROLE_SQL = (
+    "'identity', 'co_character', 'outfit', 'pose', 'scene', 'style', "
+    "'background', 'continuity', 'edit_source', 'edit_mask'"
+)
+
+
+def ensure_co_character_role_support(connection) -> bool:
+    """Idempotently widen reference role CHECK constraints to allow 'co_character'.
+
+    Kept outside ``REFERENCE_ASSET_STATEMENTS`` so historical V42->V43 migration
+    fingerprints remain frozen while preserving exact table columns, foreign keys,
+    and indexes checked by ``StorageRuntime._validate_table_shapes``.
+    """
+    ddl_rows = {
+        row[0]: (row[1] or "")
+        for row in connection.execute(
+            "SELECT name, sql FROM sqlite_master WHERE type = 'table' "
+            "AND name IN ('reference_assets', 'reference_asset_roles')"
+        )
+    }
+    assets_ddl = ddl_rows.get("reference_assets", "")
+    roles_ddl = ddl_rows.get("reference_asset_roles", "")
+    need_assets = bool(assets_ddl) and "'co_character'" not in assets_ddl
+    need_roles = bool(roles_ddl) and "'co_character'" not in roles_ddl
+    if not need_assets and not need_roles:
+        return False
+
+    if need_assets:
+        columns = [row[1] for row in connection.execute('PRAGMA table_info("reference_assets")')]
+        has_position = "position" in columns
+        position_col = (
+            ",\n            position INTEGER NOT NULL DEFAULT 0 CHECK(position >= 0)"
+            if has_position
+            else ""
+        )
+        connection.execute(
+            f"""CREATE TABLE reference_assets_cochar_new (
+            owner_key TEXT NOT NULL,
+            asset_id TEXT NOT NULL,
+            kind TEXT NOT NULL CHECK(kind IN ('reference_image', 'wardrobe_item')),
+            role TEXT NOT NULL CHECK(role IN ({_CO_CHARACTER_ROLE_SQL})),
+            label TEXT NOT NULL DEFAULT '',
+            content_hash TEXT NOT NULL CHECK(length(content_hash) = 64),
+            size_bytes INTEGER NOT NULL CHECK(size_bytes > 0 AND size_bytes <= 20971520),
+            mime_type TEXT NOT NULL,
+            media_ref TEXT NOT NULL,
+            source TEXT NOT NULL CHECK(source IN ('operator', 'provider')),
+            state TEXT NOT NULL CHECK(state IN ('active', 'withdrawn')),
+            revision INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL{position_col},
+            PRIMARY KEY(owner_key, asset_id)
+        )"""
+        )
+        quoted_cols = ", ".join(f'"{name}"' for name in columns)
+        connection.execute(
+            f"INSERT INTO reference_assets_cochar_new ({quoted_cols}) "
+            f"SELECT {quoted_cols} FROM reference_assets"
+        )
+        connection.execute("DROP TABLE reference_assets")
+        connection.execute("ALTER TABLE reference_assets_cochar_new RENAME TO reference_assets")
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS reference_assets_kind_idx "
+            "ON reference_assets(owner_key, kind, state, updated_at)"
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS reference_assets_hash_idx "
+            "ON reference_assets(owner_key, content_hash)"
+        )
+        if has_position:
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS reference_assets_gallery_order_idx "
+                "ON reference_assets(owner_key, state, position, asset_id)"
+            )
+
+    if need_roles:
+        connection.execute(
+            f"""CREATE TABLE reference_asset_roles_cochar_new (
+            owner_key TEXT NOT NULL,
+            asset_id TEXT NOT NULL,
+            role TEXT NOT NULL CHECK(role IN ({_CO_CHARACTER_ROLE_SQL})),
+            created_at TEXT NOT NULL,
+            PRIMARY KEY(owner_key, asset_id, role),
+            FOREIGN KEY(owner_key, asset_id) REFERENCES reference_assets(owner_key, asset_id)
+        )"""
+        )
+        connection.execute(
+            "INSERT INTO reference_asset_roles_cochar_new (owner_key, asset_id, role, created_at) "
+            "SELECT owner_key, asset_id, role, created_at FROM reference_asset_roles"
+        )
+        connection.execute("DROP TABLE reference_asset_roles")
+        connection.execute("ALTER TABLE reference_asset_roles_cochar_new RENAME TO reference_asset_roles")
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS reference_asset_roles_role_idx "
+            "ON reference_asset_roles(owner_key, role, asset_id)"
+        )
+
+    return True

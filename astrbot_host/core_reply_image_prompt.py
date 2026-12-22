@@ -978,7 +978,7 @@ def _identity_reference_guidance_static(reference_limit=None):
             "才用 reference_indices=[] 只选身份参考。"
         )
     return (
-        "当 companion_v2_context.image_reference_material 提供可用的 identity 身份参考时，"
+        "当 companion_v2_context.image_reference_material（或 [生图参考]）提供可用的 identity 身份参考时，"
         "其中标注 base_identity 的素材应作为主身份锚点。"
         "角色新图默认实际上传这张基础人设图；宿主会将遗漏身份图的 image.generate 转成已授权的 image.edit。"
         "若本次明确不应上传人设图（例如全新人物或用户要求不用人设图），设置 use_identity_reference=false，"
@@ -990,6 +990,12 @@ def _identity_reference_guidance_static(reference_limit=None):
         "只有没有可用身份参考，或用户明确要求全新角色时才使用 image.generate。"
         "选用身份参考后，prompt 只写动作、镜头、场景、光线和用户明确要求的变化；"
         "不要重复发色、眼睛、脸型、发饰等已由参考图提供的固定外貌，也不要无故换脸。"
+        "若画面需要与参考资料中声明了 co_character 的关联人物同框（匹配 subject_name/subject_aliases），"
+        "额度允许时同时把主角色 base_identity 与该 co_character 放入 reference_ids，"
+        "对应填写 reference_roles=[\"identity\",\"co_character\"]，并在 prompt 按顺序指明图一、图二对应的人物，不要凭空脑补对方发色或眼镜。"
+        "关联人物素材默认锁脸不锁衣（outfit_lock=request），同框时按季节、室内外场景或用户要求在 prompt 为对方自然换装，勿照抄参考图旧外衣；同一人物有多张不同场合素材时按场景优先选用。"
+        "从单人特写或旧图切换为全新双人互动或大姿势重排（如拥抱、公主抱、全景）且无需延续旧近景时，"
+        "应显式传 reference_indices=[] 仅用角色与服装参考图重新构图，避免省略 reference_indices 误锁上一张近景。"
     )
 
 
@@ -1230,7 +1236,7 @@ def inject_core_image_prompt(session, request, offered, values, *,
         # image.edit is mounted so sys_hash never flips when daily outfits or
         # reference rows appear, rotate, or fail to load on a single turn.
         instruction += (
-            "\n本轮参考素材位于 companion_v2_context.image_reference_material。"
+            "\n本轮参考素材位于 companion_v2_context.image_reference_material（或 <companion_scene> 中的 [生图参考]）。"
             "角色自拍有可用身份锚点时，可通过改图工具的 reference_ids 与 reference_roles 保持人物一致；"
             "用户指向本轮附图时，先用 reference_indices 选中附图、reference_roles 先写附图用途，"
             "额度允许时再按顺序追加 reference_ids 的 identity；"

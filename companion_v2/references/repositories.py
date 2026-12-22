@@ -247,8 +247,9 @@ class ReferenceAssetRepository:
             raise TaskError("reference_roles_invalid", "one or more distinct reference roles are required")
         selected_usage = validate_usage(usage) if usage is not None else None
         if (selected_usage and selected_usage["base_identity"]
-                and ReferenceRole.IDENTITY not in selected_roles):
-            raise TaskError("reference_usage_invalid", "a base identity reference requires the identity role")
+                and (ReferenceRole.IDENTITY not in selected_roles
+                     or ReferenceRole.CO_CHARACTER in selected_roles)):
+            raise TaskError("reference_usage_invalid", "a base identity reference requires the identity role without co_character")
         with self._runtime.transaction() as connection:
             row = connection.execute(
                 "SELECT state, revision FROM reference_assets WHERE owner_key = ? AND asset_id = ?",
@@ -264,7 +265,7 @@ class ReferenceAssetRepository:
                     "SELECT usage_json FROM reference_asset_usage WHERE owner_key = ? AND asset_id = ?",
                     (owner, asset_id)).fetchone()
                 selected_usage = validate_usage(json.loads(previous["usage_json"])) if previous else default_usage()
-                if ReferenceRole.IDENTITY not in selected_roles:
+                if ReferenceRole.IDENTITY not in selected_roles or ReferenceRole.CO_CHARACTER in selected_roles:
                     selected_usage["base_identity"] = False
             changed = connection.execute(
                 "UPDATE reference_assets SET label = ?, role = ?, revision = revision + 1, updated_at = ? "

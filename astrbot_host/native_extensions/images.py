@@ -19,13 +19,38 @@ from companion_v2.storage.image_payloads import load_image
 
 from ..media import inspect_image
 from .image_native.references import ReferenceSelectionError, edit_role, select_edit_tickets
-from .image_native.types import (MAX_REFERENCE_IMAGES, NativeImageError,
+from .image_native.types import (MAX_REFERENCE_IMAGES, MAX_SUBJECT_LABEL, NativeImageError,
                                  inspect_image as inspect_reference_image)
 
 
 IMAGE_ACTIONS = frozenset({"image.generate", "image.edit", "image.mask_edit"})
-IMAGE_REFERENCE_ROLES = frozenset({"identity", "outfit", "pose", "scene", "style", "background", "continuity",
+IMAGE_REFERENCE_ROLES = frozenset({"identity", "co_character", "outfit", "pose", "scene", "style", "background", "continuity",
                                    "edit_source", "edit_mask"})
+
+
+def _role_reference_hints(references, context, asset) -> tuple[str, str]:
+    subject_name = ""
+    outfit_lock = ""
+    assets_repo = getattr(references, "assets", None)
+    owner_fn = getattr(references, "owner", None)
+    if assets_repo is not None and callable(owner_fn) and callable(getattr(assets_repo, "usage_of", None)):
+        try:
+            usage = assets_repo.usage_of(owner_fn(context), asset.asset_id)
+            if isinstance(usage, dict):
+                subject_name = str(usage.get("subject_name") or "").strip()
+                raw_lock = str(usage.get("outfit_lock") or "").strip()
+                if raw_lock == "reference":
+                    outfit_lock = "reference"
+        except Exception:
+            subject_name = ""
+            outfit_lock = ""
+    raw = subject_name or str(getattr(asset, "label", "") or "").strip()
+    cleaned = " ".join(raw.replace("\x00", " ").split())
+    return cleaned[:MAX_SUBJECT_LABEL], outfit_lock
+
+
+def _role_reference_subject_label(references, context, asset) -> str:
+    return _role_reference_hints(references, context, asset)[0]
 
 
 @dataclass(frozen=True, slots=True)
@@ -303,6 +328,7 @@ class ImageReferenceLease:
             if position >= MAX_REFERENCE_IMAGES:
                 raise TaskError("native_reference_limit", "the current edit has too many image references")
             asset, raw, roles = references.read_asset(invocation.context, asset_id)
+            subject_label, outfit_lock = _role_reference_hints(references, invocation.context, asset)
             handle = uuid4().hex
             ticket = {
                 "reference_handle": handle,
@@ -319,6 +345,8 @@ class ImageReferenceLease:
                 "role": None,
                 "roles": roles,
                 "registered_asset": asset,
+                "subject_label": subject_label,
+                "outfit_lock": outfit_lock,
             }
             self._tickets.append(ticket)
             self._by_handle[handle] = ticket
@@ -332,6 +360,12 @@ class ImageReferenceLease:
             if ticket.get("registered_asset") is not None:
                 offer["roles"] = tuple(role.value if hasattr(role, "value") else role
                                         for role in ticket["roles"] if role in IMAGE_REFERENCE_ROLES)
+                subject_label = str(ticket.get("subject_label") or "").strip()
+                if subject_label:
+                    offer["subject_label"] = subject_label
+                outfit_lock = str(ticket.get("outfit_lock") or "").strip()
+                if outfit_lock == "reference":
+                    offer["outfit_lock"] = "reference"
             offers.append(offer)
         return tuple(offers)
 
