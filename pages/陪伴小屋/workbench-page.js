@@ -503,6 +503,34 @@ window.CompanionWorkbench = (() => {
   };
   const COMPONENT_ORDER = ["voice", "at", "text", "face", "image"];
   const COMPONENT_LABELS = {voice: "语音", at: "@ 提及", text: "文字", face: "平台表情", image: "图片"};
+  /* 有序 TTS 备用链：与后端 voice_reply.parse_tts_provider_chain 共用同一分隔符集，
+     保持原始纯文本字符串存储（空串或逗号分隔 ID），向后 100% 兼容。 */
+  const TTS_FALLBACK_SPLIT = /[,，;；\r\n]+/;
+  const parseTtsFallbackList = (value, maxItems = null) => {
+    const rawItems = Array.isArray(value)
+      ? value.filter(item => typeof item === "string")
+      : String(value ?? "").split(TTS_FALLBACK_SPLIT);
+    const seen = new Set();
+    const ordered = [];
+    for (const item of rawItems) {
+      const id = item.trim();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      ordered.push(id);
+      if (maxItems != null && ordered.length >= maxItems) break;
+    }
+    return ordered;
+  };
+  const formatTtsFallbackList = ids => (Array.isArray(ids) && ids.length ? ids.join(", ") : "");
+  const ttsFallbackCatalog = (item, status) => {
+    const raw = typeof item?.catalog === "function" ? (item.catalog(status) || {}) : {};
+    const entries = {};
+    for (const [key, label] of Object.entries(raw)) {
+      if (!key) continue;
+      entries[key] = typeof label === "string" && label.trim() ? label.trim() : key;
+    }
+    return entries;
+  };
   const visibleToken = value => value === "\n" ? "换行" : value === "\t" ? "制表符"
     : value === " " ? "空格" : value;
   const wordLabel = value => {
@@ -715,7 +743,9 @@ window.CompanionWorkbench = (() => {
       ? (parseReplacementList(value) || []).map(pair => `${visibleToken(pair.from)} → ${visibleToken(pair.to) || "删除"}`).join("、") || "（空）"
       : item.input === "order-list"
         ? (parseStringList(value) || []).map(kind => COMPONENT_LABELS[kind] || kind).join(" → ") || "自然顺序"
-        : item.choices ? choiceText(item, value) : value;
+        : item.input === "tts-fallback-list"
+          ? (parseTtsFallbackList(value).join(" → ") || "未设置")
+          : item.choices ? choiceText(item, value) : value;
 
   /* 下拉的选项键是字符串，而字段本身可能是整数；比较与写回都要先归一。 */
   const choiceKey = (item, value) => (item.choices ? String(value) : value);
@@ -758,6 +788,15 @@ window.CompanionWorkbench = (() => {
       return Boolean(order && order.length <= COMPONENT_ORDER.length
         && order.every(kind => COMPONENT_ORDER.includes(kind))
         && new Set(order).size === order.length);
+    }
+    if (item.input === "tts-fallback-list") {
+      if (typeof value !== "string") return false;
+      const policy = item.listPolicy || {};
+      const maxItems = policy.maxItems || 5;
+      const maxChars = item.maximumChars ?? policy.maxChars ?? 512;
+      if (Array.from(value).length > maxChars) return false;
+      const rawParts = value.split(TTS_FALLBACK_SPLIT).map(part => part.trim()).filter(Boolean);
+      return rawParts.length <= maxItems && new Set(rawParts).size === rawParts.length;
     }
     /* 有档位的字段只接受档位内的值；数字字段的草稿已是数字，比较前先归一成字符串。 */
     if (item.choices) return Object.hasOwn(item.choices, String(value));
@@ -988,6 +1027,71 @@ window.CompanionWorkbench = (() => {
       return `<div class="wb-source-picker wb-identity-picker">`
         + (rows.join("") || `<div class="wb-empty-list">暂无当前角色已绑定的私聊对象</div>`)
         + `<span class="wb-source-count">已选 ${selectedSet.size} 项</span></div>`;
+    }
+    if (item.kind === "text" && item.input === "tts-fallback-list") {
+      const policy = item.listPolicy || {};
+      const maxItems = policy.maxItems || 5;
+      const ids = parseTtsFallbackList(value, maxItems);
+      const catalog = ttsFallbackCatalog(item, state.status);
+      const catalogEntries = Object.entries(catalog);
+      const selectedSet = new Set(ids);
+      const atLimit = ids.length >= maxItems;
+      const manualOpen = Boolean(state.ttsManualOpen?.has?.(item.name));
+      const feedback = typeof state.ttsFeedback?.[item.name] === "string" ? state.ttsFeedback[item.name] : "";
+      const emptyText = policy.emptyText || "暂未配置备用模型，主引擎失败时将直接退回文字";
+      const rows = ids.map((id, index) => {
+        const known = Object.hasOwn(catalog, id);
+        const displayLabel = known ? catalog[id] : id;
+        const showSubtitle = known && displayLabel !== id;
+        const canDrag = !locked && ids.length > 1;
+        return `<li class="wb-tts-fb-row${known ? "" : " is-missing"}" data-wb-tts-fb-item="${e(item.name)}"`
+          + ` data-wb-tts-fb-index="${index}" data-wb-tts-fb-id="${e(id)}" draggable="${canDrag ? "true" : "false"}">`
+          + `<span class="wb-tts-fb-handle${canDrag ? "" : " is-static"}" aria-hidden="true" title="${canDrag ? "拖拽调整顺序" : ""}">${icon("grip-vertical")}</span>`
+          + `<span class="wb-tts-fb-rank" aria-hidden="true">${index + 1}</span>`
+          + `<span class="wb-tts-fb-copy"><span class="wb-tts-fb-title-row">`
+          + `<strong class="wb-tts-fb-name" title="${e(displayLabel)}">${e(displayLabel)}</strong>`
+          + (known ? "" : `<span class="wb-tts-fb-badge is-missing">未在当前 TTS 列表</span>`)
+          + `</span>`
+          + (showSubtitle ? `<code class="wb-tts-fb-id" title="${e(id)}">${e(id)}</code>` : "")
+          + `</span>`
+          + `<span class="wb-tts-fb-ops">`
+          + `<button type="button" class="wb-tts-fb-op" data-wb-tts-fb-move="up" data-wb-tts-fb-field="${e(item.name)}"`
+          + ` data-wb-tts-fb-index="${index}" aria-label="上移 ${e(displayLabel)}" title="上移"${locked || index === 0 ? " disabled" : ""}>${icon("chevron-up")}</button>`
+          + `<button type="button" class="wb-tts-fb-op" data-wb-tts-fb-move="down" data-wb-tts-fb-field="${e(item.name)}"`
+          + ` data-wb-tts-fb-index="${index}" aria-label="下移 ${e(displayLabel)}" title="下移"${locked || index === ids.length - 1 ? " disabled" : ""}>${icon("chevron-down")}</button>`
+          + `<button type="button" class="wb-tts-fb-op is-remove" data-wb-tts-fb-remove="${e(item.name)}"`
+          + ` data-wb-tts-fb-index="${index}" aria-label="移除 ${e(displayLabel)}" title="移除"${dis}>${icon("x")}</button>`
+          + `</span></li>`;
+      }).join("");
+      const selectPlaceholder = atLimit
+        ? `已达上限（${maxItems} / ${maxItems}）`
+        : catalogEntries.length ? "＋ 添加备用 TTS 扩展…" : "当前暂无可选 TTS 扩展";
+      const selectOptions = catalogEntries.map(([pid, label]) => {
+        const added = selectedSet.has(pid);
+        return `<option value="${e(pid)}"${added ? " disabled" : ""}>${e(added ? `${label}（已添加）` : label)}</option>`;
+      }).join("");
+      const selectDisabled = locked || atLimit || !catalogEntries.length ? " disabled" : "";
+      const listMarkup = ids.length
+        ? `<ol class="wb-tts-fb-list" data-wb-tts-fb-list="${e(item.name)}" aria-label="${e(item.label || item.name)}优先级顺序">${rows}</ol>`
+        : `<div class="wb-tts-fb-empty" data-wb-tts-fb-empty="${e(item.name)}">${e(emptyText)}</div>`;
+      return `<div class="wb-tts-fallback" data-wb-tts-fallback="${e(item.name)}" data-wb-max="${maxItems}">`
+        + `<input type="hidden" data-wb-field="${e(item.name)}" value="${e(value)}">`
+        + listMarkup
+        + `<div class="wb-tts-fb-bar">`
+        + `<select class="wb-tts-fb-select" data-wb-tts-fb-select="${e(item.name)}" aria-label="添加${e(item.label || "备用 TTS 扩展")}"${selectDisabled}>`
+        + `<option value="">${e(selectPlaceholder)}</option>${selectOptions}</select>`
+        + `<span class="wb-tts-fb-count${atLimit ? " is-full" : ""}" data-wb-tts-fb-count="${e(item.name)}">${ids.length} / ${maxItems}</span>`
+        + `<button type="button" class="wb-tts-fb-manual-toggle${manualOpen ? " is-open" : ""}" data-wb-tts-fb-manual-toggle="${e(item.name)}" aria-expanded="${manualOpen}"${dis}>`
+        + `${icon("pencil-line")}<span>手动输入 ID</span></button>`
+        + `</div>`
+        + `<div class="wb-tts-fb-manual" data-wb-tts-fb-manual="${e(item.name)}"${manualOpen ? "" : " hidden"}>`
+        + `<input type="text" class="wb-tts-fb-manual-input" data-wb-tts-fb-manual-input="${e(item.name)}"`
+        + ` placeholder="输入或粘贴 TTS 扩展 ID（支持逗号 / 换行分隔）" aria-label="手动输入${e(item.label || "备用 TTS 扩展")} ID"${locked || atLimit ? " disabled" : ""}>`
+        + `<button type="button" class="wb-keyword-add wb-tts-fb-manual-add" data-wb-tts-fb-manual-add="${e(item.name)}"${locked || atLimit ? " disabled" : ""}>`
+        + `${icon("plus")}<span>添加</span></button>`
+        + `</div>`
+        + (feedback ? `<p class="wb-tts-fb-feedback" data-wb-tts-fb-feedback="${e(item.name)}" role="status" aria-live="polite">${e(feedback)}</p>` : "")
+        + `</div>`;
     }
     if (item.catalog) {
       /* 选项在读取之后才知道（如 TTS 扩展目录），所以由分区声明一个
@@ -1296,6 +1400,7 @@ window.CompanionWorkbench = (() => {
   function isWideFieldItem(item) {
     if (!item || item.kind === "bool" || item.segmented) return false;
     if (item.choices && item.input !== "chips") return false;
+    if (item.catalog && !["source-checklist", "identity-checklist", "tts-fallback-list"].includes(item.input)) return false;
     if (item.kind !== "text") return false;
     if (item.input === "time" || item.input === "line") return false;
     if (item.input === "chips" && item.chipOptions?.mode !== "multi") return false;
@@ -1447,7 +1552,7 @@ window.CompanionWorkbench = (() => {
         : layerOverridden && !locked && container.resettable
           ? `<button type="button" class="wb-reset" data-wb-reset="${e(name)}">${icon("undo-2")}恢复继承</button>` : "";
     const dirty = state.base && value !== state.base[name] ? " is-dirty" : "";
-    const inheritClass = inherited ? " is-inherited" : "";
+    const inheritClass = inherited && !dirty ? " is-inherited" : "";
     const overrideClass = windowOverridden ? " is-window-override" : "";
     const pausedClass = pausedMeta ? " is-policy-paused" : "";
     const pausedAttr = pausedMeta ? ' data-wb-policy-paused="true"' : "";
@@ -1804,7 +1909,9 @@ window.CompanionWorkbench = (() => {
       drawRails: true, container: null, timer: null, restrictionCode: "",
       instanceId: `wb-${++instanceSequence}`, activeGroupId: initialSection, resetFields: [],
       visibleGroupIds: null, navigationLimit, collapsibleOpen: {},
+      ttsManualOpen: new Set(), ttsFeedback: {},
     };
+    const ttsDrag = {field: "", fromIndex: -1, overIndex: -1, position: "before"};
     /* 被显式「恢复继承」的字段：保存时要作为 reset_to_inherit 发出去，
        而不是留一份与继承值相同的显式副本。 */
     let resets_ = [];
@@ -2322,6 +2429,23 @@ window.CompanionWorkbench = (() => {
         addTag(tagInput.dataset.wbTagInput, tagInput.value);
         return;
       }
+      const ttsManualInput = event.target.closest?.("[data-wb-tts-fb-manual-input]");
+      if (ttsManualInput && !event.isComposing) {
+        if (event.key === "Enter") {
+          event.preventDefault();
+          addTtsFallback(ttsManualInput.dataset.wbTtsFbManualInput, ttsManualInput.value, {focusManual: true});
+          return;
+        }
+        if (event.key === "Escape") {
+          event.preventDefault();
+          const name = ttsManualInput.dataset.wbTtsFbManualInput;
+          state.ttsManualOpen.delete(name);
+          delete state.ttsFeedback[name];
+          paint();
+          mountPoint()?.querySelector?.(`[data-wb-tts-fb-manual-toggle="${name}"]`)?.focus?.();
+          return;
+        }
+      }
       const replacementFrom = event.target.closest?.("[data-wb-replacement-from]");
       const replacementTo = event.target.closest?.("[data-wb-replacement-to]");
       if (event.key === "Enter" && !event.isComposing && (replacementFrom || replacementTo)) {
@@ -2390,6 +2514,117 @@ window.CompanionWorkbench = (() => {
        而 WeakSet 既不泄漏，也跟元素一起消失。 */
     const bound = new WeakSet();
 
+    function clearTtsDragIndicators(root = mountPoint()) {
+      root?.querySelectorAll?.(".wb-tts-fb-row.is-dragging, .wb-tts-fb-row.is-drop-before, .wb-tts-fb-row.is-drop-after")
+        ?.forEach?.(node => node.classList.remove("is-dragging", "is-drop-before", "is-drop-after"));
+    }
+
+    function onTtsDragStart(event) {
+      if (locked()) return;
+      if (event.target?.closest?.("button, input, select")) {
+        event.preventDefault?.();
+        return;
+      }
+      const row = event.target?.closest?.("[data-wb-tts-fb-item]");
+      if (!row || row.getAttribute?.("draggable") === "false") return;
+      const field = row.dataset?.wbTtsFbItem || "";
+      const fromIndex = Number(row.dataset?.wbTtsFbIndex);
+      if (!field || !Number.isInteger(fromIndex) || fromIndex < 0) return;
+      ttsDrag.field = field;
+      ttsDrag.fromIndex = fromIndex;
+      ttsDrag.overIndex = fromIndex;
+      ttsDrag.position = "before";
+      row.classList?.add?.("is-dragging");
+      try {
+        if (event.dataTransfer) {
+          event.dataTransfer.effectAllowed = "move";
+          event.dataTransfer.setData("text/plain", `${field}:${fromIndex}`);
+        }
+      } catch {}
+    }
+
+    function onTtsDragOver(event) {
+      if (!ttsDrag.field || ttsDrag.fromIndex < 0) return;
+      const row = event.target?.closest?.("[data-wb-tts-fb-item]");
+      if (!row || row.dataset?.wbTtsFbItem !== ttsDrag.field) return;
+      event.preventDefault();
+      if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
+      const overIndex = Number(row.dataset?.wbTtsFbIndex);
+      if (!Number.isInteger(overIndex) || overIndex < 0) return;
+      const rect = typeof row.getBoundingClientRect === "function" ? row.getBoundingClientRect() : null;
+      const position = rect && rect.height > 0 && Number.isFinite(event.clientY)
+        ? ((event.clientY - rect.top) < rect.height / 2 ? "before" : "after")
+        : (overIndex > ttsDrag.fromIndex ? "after" : "before");
+      ttsDrag.overIndex = overIndex;
+      ttsDrag.position = position;
+      const list = row.closest?.("[data-wb-tts-fb-list]") || mountPoint();
+      list?.querySelectorAll?.(".wb-tts-fb-row.is-drop-before, .wb-tts-fb-row.is-drop-after")
+        ?.forEach?.(node => node.classList.remove("is-drop-before", "is-drop-after"));
+      if (overIndex !== ttsDrag.fromIndex) {
+        row.classList?.add?.(position === "after" ? "is-drop-after" : "is-drop-before");
+      }
+    }
+
+    function onTtsDragLeave(event) {
+      const row = event.target?.closest?.("[data-wb-tts-fb-item]");
+      if (!row) return;
+      if (event.relatedTarget && row.contains?.(event.relatedTarget)) return;
+      row.classList?.remove?.("is-drop-before", "is-drop-after");
+    }
+
+    function onTtsDrop(event) {
+      const row = event.target?.closest?.("[data-wb-tts-fb-item]");
+      const field = row?.dataset?.wbTtsFbItem || ttsDrag.field;
+      if (!field) return;
+      let fromIndex = ttsDrag.fromIndex;
+      if (fromIndex < 0) {
+        const raw = event.dataTransfer?.getData?.("text/plain") || "";
+        const match = raw.split(":");
+        if (match.length === 2 && match[0] === field) fromIndex = Number(match[1]);
+      }
+      if (!Number.isInteger(fromIndex) || fromIndex < 0) {
+        clearTtsDragIndicators();
+        ttsDrag.field = ""; ttsDrag.fromIndex = -1; ttsDrag.overIndex = -1;
+        return;
+      }
+      event.preventDefault();
+      const overIndex = row ? Number(row.dataset?.wbTtsFbIndex) : ttsDrag.overIndex;
+      const rect = row && typeof row.getBoundingClientRect === "function" ? row.getBoundingClientRect() : null;
+      const position = row && rect && rect.height > 0 && Number.isFinite(event.clientY)
+        ? ((event.clientY - rect.top) < rect.height / 2 ? "before" : "after")
+        : ttsDrag.position;
+      clearTtsDragIndicators();
+      ttsDrag.field = ""; ttsDrag.fromIndex = -1; ttsDrag.overIndex = -1;
+      if (!Number.isInteger(overIndex) || overIndex < 0 || overIndex === fromIndex) return;
+      let targetIndex = position === "after" ? overIndex + 1 : overIndex;
+      if (fromIndex < targetIndex) targetIndex -= 1;
+      if (targetIndex !== fromIndex) reorderTtsFallback(field, fromIndex, targetIndex);
+    }
+
+    function onTtsDragEnd() {
+      clearTtsDragIndicators();
+      ttsDrag.field = "";
+      ttsDrag.fromIndex = -1;
+      ttsDrag.overIndex = -1;
+      ttsDrag.position = "before";
+    }
+
+    function onTtsPaste(event) {
+      const input = event.target?.closest?.("[data-wb-tts-fb-manual-input]");
+      if (!input || locked()) return;
+      const text = event.clipboardData?.getData?.("text/plain") ?? event.clipboardData?.getData?.("text") ?? "";
+      if (!/[\r\n]/.test(text)) return;
+      event.preventDefault();
+      const normalized = text.replace(/\r\n|\r|\n/g, ", ");
+      const start = Number.isInteger(input.selectionStart) ? input.selectionStart : input.value.length;
+      const end = Number.isInteger(input.selectionEnd) ? input.selectionEnd : input.value.length;
+      input.value = input.value.slice(0, start) + normalized + input.value.slice(end);
+      try {
+        const cursor = start + normalized.length;
+        input.setSelectionRange?.(cursor, cursor);
+      } catch {}
+    }
+
     function bind() {
       const root = mountPoint();
       if (!root || bound.has(root)) return;
@@ -2398,12 +2633,18 @@ window.CompanionWorkbench = (() => {
       root.addEventListener("change", onInput);
       root.addEventListener("click", onClick);
       root.addEventListener("keydown", onSectionKeydown);
+      root.addEventListener("paste", onTtsPaste);
       root.addEventListener("mouseover", onHover);
       root.addEventListener("mouseout", onUnhover);
       root.addEventListener("focusin", scopeHintReset);
       root.addEventListener("pointerover", scopeHintReset);
       root.addEventListener("pointerout", scopeHintReset);
       root.addEventListener("focusout", scopeHintReset);
+      root.addEventListener("dragstart", onTtsDragStart);
+      root.addEventListener("dragover", onTtsDragOver);
+      root.addEventListener("dragleave", onTtsDragLeave);
+      root.addEventListener("drop", onTtsDrop);
+      root.addEventListener("dragend", onTtsDragEnd);
     }
 
     function unbind() {
@@ -2415,12 +2656,18 @@ window.CompanionWorkbench = (() => {
       root.removeEventListener("change", onInput);
       root.removeEventListener("click", onClick);
       root.removeEventListener("keydown", onSectionKeydown);
+      root.removeEventListener("paste", onTtsPaste);
       root.removeEventListener("mouseover", onHover);
       root.removeEventListener("mouseout", onUnhover);
       root.removeEventListener("focusin", scopeHintReset);
       root.removeEventListener("pointerover", scopeHintReset);
       root.removeEventListener("pointerout", scopeHintReset);
       root.removeEventListener("focusout", scopeHintReset);
+      root.removeEventListener("dragstart", onTtsDragStart);
+      root.removeEventListener("dragover", onTtsDragOver);
+      root.removeEventListener("dragleave", onTtsDragLeave);
+      root.removeEventListener("drop", onTtsDrop);
+      root.removeEventListener("dragend", onTtsDragEnd);
     }
 
     /* 勾选后只更新这一个来源清单：整卡重绘会夺走刚点过的复选框焦点。
@@ -2514,6 +2761,12 @@ window.CompanionWorkbench = (() => {
         composeQuotes(el.dataset.wbQuoteLine);
         return;
       }
+      if (el.dataset?.wbTtsFbSelect) {
+        if (event.type === "change" && el.value) {
+          addTtsFallback(el.dataset.wbTtsFbSelect, el.value, {fromSelect: true});
+        }
+        return;
+      }
       const name = el.dataset?.wbField;
       if (!name || !state.draft || !state.container?.fields[name]) return;
       const item = state.container.fields[name];
@@ -2584,7 +2837,13 @@ window.CompanionWorkbench = (() => {
       }
       /* 局部更新：不重绘整卡，避免输入框失去焦点。 */
       const row = el.closest(".wb-field");
-      if (row) row.classList.toggle("is-dirty", state.base && raw !== state.base[name]);
+      const isFieldDirty = Boolean(state.base && raw !== state.base[name]);
+      const prov = state.status?.provenance?.[name] || {};
+      const isInherited = prov.explicit === false && prov.layer !== null;
+      if (row) {
+        row.classList.toggle("is-dirty", isFieldDirty);
+        row.classList.toggle("is-inherited", isInherited && !isFieldDirty);
+      }
       if (item.input === "chips") refreshChipset(name);
       if (el.dataset?.wbAutogrow) growAutoField(el);
       if (row && item.input === "line-list") {
@@ -2784,6 +3043,38 @@ window.CompanionWorkbench = (() => {
         updateOrder(orderNatural.dataset.wbOrderNatural, [], "已恢复自然顺序。", null);
         return;
       }
+      const ttsMove = event.target.closest("[data-wb-tts-fb-move]");
+      if (ttsMove) {
+        moveTtsFallback(ttsMove.dataset.wbTtsFbField, Number(ttsMove.dataset.wbTtsFbIndex), ttsMove.dataset.wbTtsFbMove);
+        return;
+      }
+      const ttsRemove = event.target.closest("[data-wb-tts-fb-remove]");
+      if (ttsRemove) {
+        removeTtsFallback(ttsRemove.dataset.wbTtsFbRemove, Number(ttsRemove.dataset.wbTtsFbIndex));
+        return;
+      }
+      const ttsManualToggle = event.target.closest("[data-wb-tts-fb-manual-toggle]");
+      if (ttsManualToggle) {
+        const name = ttsManualToggle.dataset.wbTtsFbManualToggle;
+        if (state.ttsManualOpen.has(name)) {
+          state.ttsManualOpen.delete(name);
+          delete state.ttsFeedback[name];
+          paint();
+        } else {
+          state.ttsManualOpen.add(name);
+          delete state.ttsFeedback[name];
+          paint();
+          mountPoint()?.querySelector?.(`[data-wb-tts-fb-manual-input="${name}"]`)?.focus?.();
+        }
+        return;
+      }
+      const ttsManualAdd = event.target.closest("[data-wb-tts-fb-manual-add]");
+      if (ttsManualAdd) {
+        const name = ttsManualAdd.dataset.wbTtsFbManualAdd;
+        const input = ttsManualAdd.closest(".wb-tts-fb-manual")?.querySelector("[data-wb-tts-fb-manual-input]");
+        if (input) addTtsFallback(name, input.value, {focusManual: true});
+        return;
+      }
       const resetWindow = event.target.closest("[data-wb-reset-window]");
       if (resetWindow) { void resetWindowOverrides([resetWindow.dataset.wbResetWindow]); return; }
       const reset = event.target.closest("[data-wb-reset]");
@@ -2821,6 +3112,7 @@ window.CompanionWorkbench = (() => {
         state.base = {...state.status.settings};
         state.draft = draftFrom(state.status.settings, state.status);
         state.conflicts = {};
+        state.ttsFeedback = {};
         resets_ = [];
         state.notice = "已恢复为当前已保存配置。";
         state.bad = false; state.ok = false;
@@ -2967,6 +3259,137 @@ window.CompanionWorkbench = (() => {
     function updateOrder(name, order, notice, focusIndex) {
       updateStructuredList(name, order, notice,
         focusIndex == null ? null : `[data-wb-order-move="up"][data-wb-order-index="${focusIndex}"]`);
+    }
+
+    function updateTtsFallback(name, ids, {notice = "", feedback = "", focusSelector = null} = {}) {
+      if (!state.draft || locked()) return;
+      const item = state.container?.fields[name];
+      if (!item || item.input !== "tts-fallback-list") return;
+      const policy = item.listPolicy || {};
+      const maxChars = item.maximumChars ?? policy.maxChars ?? 512;
+      const formatted = formatTtsFallbackList(ids);
+      if (Array.from(formatted).length > maxChars) {
+        state.ttsFeedback[name] = `备用模型 ID 总长度不能超过 ${maxChars} 个字符。`;
+        paint();
+        return;
+      }
+      state.draft[name] = formatted;
+      resets_ = resets_.filter(field => field !== name);
+      if (feedback) state.ttsFeedback[name] = feedback;
+      else delete state.ttsFeedback[name];
+      if (notice) state.notice = notice;
+      state.bad = false; state.ok = false; state.savedState = "";
+      paint();
+      if (focusSelector) mountPoint()?.querySelector?.(focusSelector)?.focus?.();
+    }
+
+    function addTtsFallback(name, rawInput, {fromSelect = false, focusManual = false} = {}) {
+      if (!state.draft || locked()) return;
+      const item = state.container?.fields[name];
+      if (!item || item.input !== "tts-fallback-list") return;
+      const policy = item.listPolicy || {};
+      const maxItems = policy.maxItems || 5;
+      const current = parseTtsFallbackList(state.draft[name], maxItems);
+      const candidates = parseTtsFallbackList(rawInput);
+      if (!candidates.length) {
+        state.ttsFeedback[name] = "请输入要添加的 TTS 扩展 ID。";
+        paint();
+        if (focusManual) mountPoint()?.querySelector?.(`[data-wb-tts-fb-manual-input="${name}"]`)?.focus?.();
+        return;
+      }
+      if (current.length >= maxItems) {
+        state.ttsFeedback[name] = `最多配置 ${maxItems} 个备用 TTS 扩展。`;
+        paint();
+        return;
+      }
+      const next = [...current];
+      const added = [];
+      let duplicateCount = 0;
+      let overflowCount = 0;
+      for (const candidate of candidates) {
+        if (next.includes(candidate)) {
+          duplicateCount += 1;
+          continue;
+        }
+        if (next.length >= maxItems) {
+          overflowCount += 1;
+          continue;
+        }
+        next.push(candidate);
+        added.push(candidate);
+      }
+      if (!added.length) {
+        state.ttsFeedback[name] = duplicateCount > 0
+          ? "输入的 TTS 扩展已在备用顺序中。"
+          : `最多配置 ${maxItems} 个备用 TTS 扩展。`;
+        paint();
+        if (focusManual) mountPoint()?.querySelector?.(`[data-wb-tts-fb-manual-input="${name}"]`)?.focus?.();
+        return;
+      }
+      const catalog = ttsFallbackCatalog(item, state.status);
+      const addedName = catalog[added[0]] || added[0];
+      const notes = [];
+      if (duplicateCount > 0) notes.push(`已忽略 ${duplicateCount} 个重复项`);
+      if (overflowCount > 0) notes.push(`超出 ${maxItems} 个上限的 ${overflowCount} 项已略过`);
+      const feedback = notes.length
+        ? `已添加 ${added.length} 个备用扩展（${notes.join("，")}）。`
+        : "";
+      const notice = added.length === 1
+        ? `已添加备用 TTS「${addedName}」。`
+        : `已添加 ${added.length} 个备用 TTS 扩展。`;
+      const focusSelector = focusManual
+        ? (next.length >= maxItems ? `[data-wb-tts-fb-manual-toggle="${name}"]` : `[data-wb-tts-fb-manual-input="${name}"]`)
+        : (fromSelect ? `[data-wb-tts-fb-select="${name}"]` : null);
+      updateTtsFallback(name, next, {notice, feedback, focusSelector});
+    }
+
+    function moveTtsFallback(name, index, direction) {
+      if (!state.draft || locked()) return;
+      const item = state.container?.fields[name];
+      if (!item || item.input !== "tts-fallback-list") return;
+      const maxItems = (item.listPolicy || {}).maxItems || 5;
+      const ids = parseTtsFallbackList(state.draft[name], maxItems);
+      const target = direction === "up" ? index - 1 : direction === "down" ? index + 1 : -1;
+      if (!Number.isInteger(index) || index < 0 || target < 0 || target >= ids.length) return;
+      [ids[index], ids[target]] = [ids[target], ids[index]];
+      const focusDir = (direction === "up" && target > 0) || target === ids.length - 1 ? "up" : "down";
+      updateTtsFallback(name, ids, {
+        notice: "已调整备用 TTS 优先级顺序。",
+        focusSelector: `[data-wb-tts-fb-move="${focusDir}"][data-wb-tts-fb-field="${name}"][data-wb-tts-fb-index="${target}"]`,
+      });
+    }
+
+    function reorderTtsFallback(name, fromIndex, targetIndex) {
+      if (!state.draft || locked()) return;
+      const item = state.container?.fields[name];
+      if (!item || item.input !== "tts-fallback-list") return;
+      const maxItems = (item.listPolicy || {}).maxItems || 5;
+      const ids = parseTtsFallbackList(state.draft[name], maxItems);
+      if (!Number.isInteger(fromIndex) || !Number.isInteger(targetIndex)
+          || fromIndex < 0 || fromIndex >= ids.length || targetIndex < 0 || targetIndex >= ids.length
+          || fromIndex === targetIndex) return;
+      const [moved] = ids.splice(fromIndex, 1);
+      ids.splice(targetIndex, 0, moved);
+      updateTtsFallback(name, ids, {notice: "已调整备用 TTS 优先级顺序。"});
+    }
+
+    function removeTtsFallback(name, index) {
+      if (!state.draft || locked()) return;
+      const item = state.container?.fields[name];
+      if (!item || item.input !== "tts-fallback-list") return;
+      const maxItems = (item.listPolicy || {}).maxItems || 5;
+      const ids = parseTtsFallbackList(state.draft[name], maxItems);
+      if (!Number.isInteger(index) || index < 0 || index >= ids.length) return;
+      const [removed] = ids.splice(index, 1);
+      const catalog = ttsFallbackCatalog(item, state.status);
+      const nextIndex = Math.min(index, ids.length - 1);
+      const focusSelector = ids.length
+        ? `[data-wb-tts-fb-remove="${name}"][data-wb-tts-fb-index="${nextIndex}"]`
+        : `[data-wb-tts-fb-select="${name}"]`;
+      updateTtsFallback(name, ids, {
+        notice: `已移除备用 TTS「${catalog[removed] || removed}」。`,
+        focusSelector,
+      });
     }
 
     function updateStructuredList(name, value, notice, focusSelector) {
@@ -3272,6 +3695,7 @@ window.CompanionWorkbench = (() => {
       }
       if (!resets_.includes(name)) resets_.push(name);
       state.draft[name] = state.base[name];
+      delete state.ttsFeedback[name];
       state.notice = `${labels[name] || name} 已改为恢复继承；保存后低层配置重新生效。`;
       state.bad = false; state.ok = false;
       paint();
@@ -3917,6 +4341,7 @@ window.CompanionWorkbench = (() => {
           state.base = {...fresh.settings};
           state.draft = draftFrom(fresh.settings, fresh);
           state.conflicts = {};
+          state.ttsFeedback = {};
           state.stale = false;
           resets_ = targetFields ? resets_.filter(name => !targetFields.includes(name)) : [];
           if (onStatus) onStatus(fresh);

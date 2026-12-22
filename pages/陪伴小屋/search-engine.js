@@ -1043,9 +1043,6 @@
   const HOST_ONLY_VOICE_COOLDOWN_FIELDS = new Set([
     "private_cooldown_seconds", "group_cooldown_seconds",
   ]);
-  const HOST_ONLY_VOICE_FALLBACK_FIELDS = new Set([
-    "fallback_provider_ids", "ja_fallback_provider_ids",
-  ]);
   const HOST_ONLY_VOICE_BRIDGE_FIELDS = new Set([
     "drift_bridge_mode", "group_ambient_max_stale_seconds", "stream_read_idle_timeout_seconds",
   ]);
@@ -1091,7 +1088,7 @@
     }
     if (section === "voice_reply") {
       if (HOST_OPTION_VOICE_FIELDS.has(field)) return { group: "voice_reply", field };
-      if (HOST_ONLY_VOICE_COOLDOWN_FIELDS.has(field) || HOST_ONLY_VOICE_FALLBACK_FIELDS.has(field)
+      if (HOST_ONLY_VOICE_COOLDOWN_FIELDS.has(field)
           || HOST_ONLY_VOICE_BRIDGE_FIELDS.has(field) || field.startsWith("voice_")) {
         return null;
       }
@@ -1215,13 +1212,6 @@
     if (section === "voice_reply") {
       if (HOST_OPTION_VOICE_FIELDS.has(field)) {
         return { next: "manage", tab: "expression", subtab: "voice", expressionModule: "expression-voice", root: "#voiceReplyPolicyWorkspace", targetField: field };
-      }
-      if (HOST_ONLY_VOICE_FALLBACK_FIELDS.has(field)) {
-        return {
-          next: "manage", tab: "models", modelsTab: "voice", root: "#modelWorkspace",
-          selector: "[data-tts-pick], [data-tts-create-toggle], #modelWorkspace",
-          hostConfigHint: "多 TTS 备选故障转移链可在 AstrBot 后台「插件配置 → 回复｜语音强化」中配置，主 TTS 不可用或失败时依次切换；此处可管理与试听各 TTS 语音服务。",
-        };
       }
       if (HOST_ONLY_VOICE_COOLDOWN_FIELDS.has(field)) {
         return {

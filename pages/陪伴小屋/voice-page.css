@@ -122,12 +122,12 @@
 #replyWorkspace.expression-voice-focus .wb-field>.wb-field-main{grid-column:2}
 #replyWorkspace.expression-voice-focus .wb-field>.wb-field-side{grid-column:2;justify-content:flex-start;padding-top:var(--sp-1)}
 #replyWorkspace.expression-voice-focus .wb-fields>.wb-field>.wb-field-main{
-  display:flex;flex-direction:column;height:100%;gap:var(--sp-1);min-width:0;
+  display:flex;flex-direction:column;height:100%;align-items:stretch;gap:var(--sp-1);min-width:0;
 }
 #replyWorkspace.expression-voice-focus .wb-fields>.wb-field>.wb-field-main>.wb-label{
-  grid-column:1;grid-row:auto;
-  display:flex;align-items:center;justify-content:space-between;flex-wrap:nowrap;gap:var(--sp-2);
-  min-width:0;color:var(--t-text-strong);font-size:var(--fs-tiny);font-weight:600;line-height:1.45;
+  grid-column:1;grid-row:auto;align-self:stretch;width:100%;
+  display:flex;align-items:center;justify-content:flex-start;flex-wrap:nowrap;gap:var(--sp-2);
+  min-width:0;text-align:left;color:var(--t-text-strong);font-size:var(--fs-tiny);font-weight:600;line-height:1.45;
 }
 #replyWorkspace.expression-voice-focus .wb-label .wb-context{flex:none;margin-left:auto}
 #replyWorkspace.expression-voice-focus .wb-label .wb-context-toggle{
@@ -137,11 +137,11 @@
 #replyWorkspace.expression-voice-focus .wb-field:hover .wb-context-toggle,
 #replyWorkspace.expression-voice-focus .wb-context-toggle:focus-visible{opacity:1;color:var(--t-accent-ink)}
 #replyWorkspace.expression-voice-focus .wb-fields>.wb-field>.wb-field-main>.wb-help{
-  grid-column:1;grid-row:auto;
+  grid-column:1;grid-row:auto;align-self:stretch;text-align:left;
   max-width:none;font-size:var(--fs-micro);line-height:1.6;color:var(--t-text-faint);
 }
 #replyWorkspace.expression-voice-focus .wb-fields>.wb-field>.wb-field-main>.wb-control{
-  grid-column:1;grid-row:auto;
+  grid-column:1;grid-row:auto;align-self:stretch;
   justify-self:stretch;width:100%;max-width:none;
   margin-top:auto;padding-top:var(--sp-2);justify-content:flex-start;
 }
@@ -153,13 +153,32 @@
 #replyWorkspace.expression-voice-focus .wb-control select,
 #replyWorkspace.expression-voice-focus .wb-control textarea{width:100%;max-width:none;
   min-height:36px;font-size:var(--fs-tiny)}
+#replyWorkspace.expression-voice-focus .wb-control .wb-tts-fb-select,
+#replyWorkspace.expression-voice-focus .wb-control .wb-tts-fb-manual-input{width:auto;min-height:34px}
 #replyWorkspace.expression-voice-focus .wb-control .wb-number input{flex:0 0 112px;width:112px;min-width:88px;max-width:140px}
 #replyWorkspace.expression-voice-focus .wb-control .wb-number .wb-range{margin-left:auto}
 #replyWorkspace.expression-voice-focus .wb-control textarea{min-height:92px;line-height:1.7;resize:vertical}
 #replyWorkspace.expression-voice-focus .wb-field:has(.wb-word-editor),
 #replyWorkspace.expression-voice-focus .wb-field:has(.wb-keywords),
+#replyWorkspace.expression-voice-focus .wb-field:has(.wb-tts-fallback),
 #replyWorkspace.expression-voice-focus .wb-group:not([data-wb-group="voice_primary"]):not([data-wb-group="voice_extra"]) .wb-field:has(textarea){
   grid-column:1/-1}
+#replyWorkspace.expression-voice-focus .wb-field:has(.wb-tts-fallback)>.wb-field-main>.wb-control{
+  margin-top:0;
+}
+/* 声线与渠道选择卡顶部紧排：无「恢复继承」按钮的卡片不再把下拉框顶到底部撕出空白。 */
+#replyWorkspace.expression-voice-focus .wb-group:is([data-wb-group="voice_engine"],[data-wb-group="voice_channels"]) .wb-field{
+  align-content:start;
+}
+#replyWorkspace.expression-voice-focus .wb-group:is([data-wb-group="voice_engine"],[data-wb-group="voice_channels"]) .wb-field>.wb-field-main{
+  height:auto;
+}
+#replyWorkspace.expression-voice-focus .wb-group:is([data-wb-group="voice_engine"],[data-wb-group="voice_channels"]) .wb-field>.wb-field-main>.wb-control{
+  margin-top:0;
+}
+#replyWorkspace.expression-voice-focus .wb-group[data-wb-group="voice_engine"] .wb-field:has(.wb-tts-fallback){
+  align-self:start;height:auto;
+}
 /* 文本域组给更舒展的可视高度，避免「语音表达偏好」等长提示挤出局促滚动条。 */
 #replyWorkspace.expression-voice-focus .wb-group[data-wb-group="voice_primary"] .wb-control textarea{min-height:84px}
 #replyWorkspace.expression-voice-focus .wb-group[data-wb-group="voice_primary"] .wb-field:last-child .wb-control textarea{min-height:112px}
@@ -172,11 +191,17 @@
   #replyWorkspace.expression-voice-focus .wb-group[data-wb-group="voice_channels"] .wb-fields{
     grid-template-columns:repeat(3,minmax(0,1fr))}
 }
+@container wb-group (min-width:820px){
+  #replyWorkspace.expression-voice-focus .wb-group[data-wb-group="voice_engine"] .wb-field:has(.wb-tts-fallback){
+    grid-column:auto}
+}
 @container wb-group (min-width:1080px){
   #replyWorkspace.expression-voice-focus .wb-group[data-wb-group="voice"] .wb-fields,
   #replyWorkspace.expression-voice-focus .wb-group[data-wb-group="voice_render"] .wb-fields,
   #replyWorkspace.expression-voice-focus .wb-group[data-wb-group="voice_engine"] .wb-fields{
     grid-template-columns:repeat(4,minmax(0,1fr))}
+  #replyWorkspace.expression-voice-focus .wb-group[data-wb-group="voice_engine"] .wb-field:has(.wb-tts-fallback){
+    grid-column:span 2}
 }
 #replyWorkspace.expression-voice-focus .wb-actions{grid-column:1/-1;position:static;bottom:auto;z-index:4;
   margin:var(--sp-1) 0 0;padding:var(--sp-3) var(--sp-4);
@@ -211,11 +236,19 @@
   #replyWorkspace.expression-voice-focus .wb-group[data-wb-group="voice_engine"] .wb-fields,
   #replyWorkspace.expression-voice-focus .wb-group[data-wb-group="voice_channels"] .wb-fields{
     grid-template-columns:minmax(0,1fr)}
+  #replyWorkspace.expression-voice-focus .wb-group[data-wb-group="voice_engine"] .wb-field:has(.wb-tts-fallback){
+    grid-column:1/-1}
   #replyWorkspace.expression-voice-focus .wb-group{padding:var(--sp-3)!important}
   #replyWorkspace.expression-voice-focus .wb-control textarea{min-height:72px}
   .voice-hero{padding:var(--sp-3)}
   .voice-hero-actions .button{flex:1 1 100%;justify-content:center}
 }
+:root:is([data-motion="off"],[data-motion="low"]) .voice-wave i,
+:root:is([data-motion="off"],[data-motion="low"]) #replyWorkspace.expression-voice-focus .wb-field,
+:root:is([data-motion="off"],[data-motion="low"]) #replyWorkspace.expression-voice-focus .wb-label .wb-context-toggle,
+body.reduce-motion .voice-wave i,
+body.reduce-motion #replyWorkspace.expression-voice-focus .wb-field,
+body.reduce-motion #replyWorkspace.expression-voice-focus .wb-label .wb-context-toggle{transition:none}
 @media(prefers-reduced-motion:reduce){
   .voice-wave i,#replyWorkspace.expression-voice-focus .wb-field,#replyWorkspace.expression-voice-focus .wb-label .wb-context-toggle{transition:none}
 }

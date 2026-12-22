@@ -98,7 +98,8 @@ const DEFAULTS = {
   voice_primary_mention_keywords: '', voice_primary_mention_probability: 0.8,
   voice_primary_mention_prompt: '',
   voice_provider_id: '', voice_zh_provider_id: '', voice_ja_provider_id: '',
-  voice_en_provider_id: '', voice_extra_prompt: '', style_prompt: '',
+  voice_en_provider_id: '', voice_fallback_provider_ids: '', voice_ja_fallback_provider_ids: '',
+  voice_extra_prompt: '', style_prompt: '',
   voice_asmr_enabled: false, voice_asmr_mode: 'auto', voice_asmr_reference_id: '',
   voice_asmr_dsp_profile: 'close_whisper', voice_asmr_ear_motion: 'auto',
   voice_asmr_qq_stereo_mode: 'voice_bubble_mono_safe', voice_asmr_room_tone: 'off',
@@ -2529,5 +2530,129 @@ test('ASMR voice section renders collapsed by default, progressively discloses c
   assert.ok(byName.voice_asmr_dsp_profile.aliases.includes('降齿音'));
   assert.ok(byName.voice_asmr_qq_stereo_mode.aliases.includes('立体声 MP3 文件'));
 
+  h.page.unmount();
+});
+
+test('ordered TTS fallback picker manages priority list, dedup, max-5 cap, manual paste, offline IDs, reset, and lossless wire format', async () => {
+  const h = harness({expressionModule: 'expression-voice'});
+  h.page.mount(h.root, {expressionModule: 'expression-voice'});
+  await drains();
+  const baseStatus = status({
+    voice_enabled: true,
+    voice_provider_id: 'SyuanDrama3',
+    voice_fallback_provider_ids: 'FishAudio_CN, offline-legacy-id',
+    voice_ja_fallback_provider_ids: '',
+  });
+  baseStatus.tts = {
+    state: 'ready',
+    providers: [
+      {id: 'SyuanDrama3', model: 'drama-3', voice: '可莉'},
+      {id: 'FishAudio_CN', model: 's1-mini', voice: '温柔女声'},
+      {id: 'FishAudio_JP', model: 's1-jp', voice: '甜美日语'},
+      {id: 'Breeze_Warm', model: 'breeze-v2', voice: '清晨轻语'},
+      {id: 'EdgeTTS_Alt', model: 'edge-neural', voice: 'Xiaoxiao'},
+    ],
+  };
+  baseStatus.provenance.voice_fallback_provider_ids = {layer: 'role', explicit: true};
+  baseStatus.provenance.voice_ja_fallback_provider_ids = {layer: 'role', explicit: false};
+  h.requests[0].resolve(baseStatus);
+  await drains();
+
+  const inst = live(h);
+  let html = h.slots.settings.innerHTML;
+  assert.match(html, /data-wb-tts-fallback="voice_fallback_provider_ids"/);
+  assert.match(html, /data-wb-tts-fallback="voice_ja_fallback_provider_ids"/);
+  assert.match(html, /FishAudio_CN · s1-mini · 温柔女声/);
+  assert.match(html, /<code class="wb-tts-fb-id"[^>]*>FishAudio_CN<\/code>/);
+  assert.match(html, /offline-legacy-id[\s\S]*未在当前 TTS 列表/);
+  assert.match(html, /留空时直接沿用通用备用顺序/);
+  assert.match(html, /value="FishAudio_CN" disabled>FishAudio_CN · s1-mini · 温柔女声（已添加）<\/option>/);
+  assert.doesNotMatch(html, /<textarea[^>]*data-wb-field="voice_(?:ja_)?fallback_provider_ids"/);
+
+  /* Selecting from dropdown adds immediately and marks field dirty. */
+  h.listeners['settings:change']({
+    type: 'change',
+    target: {tagName: 'SELECT', value: 'Breeze_Warm', dataset: {wbTtsFbSelect: 'voice_fallback_provider_ids'}, closest: () => null},
+  });
+  assert.equal(inst.state.draft.voice_fallback_provider_ids, 'FishAudio_CN, offline-legacy-id, Breeze_Warm');
+
+  /* Editing inherited Japanese fallback removes is-inherited and marks is-dirty. */
+  assert.match(h.slots.settings.innerHTML, /class="wb-field is-inherited[^"]*" data-wb-row="voice_ja_fallback_provider_ids"/);
+  h.listeners['settings:change']({
+    type: 'change',
+    target: {tagName: 'SELECT', value: 'FishAudio_JP', dataset: {wbTtsFbSelect: 'voice_ja_fallback_provider_ids'}, closest: () => null},
+  });
+  assert.equal(inst.state.draft.voice_ja_fallback_provider_ids, 'FishAudio_JP');
+  assert.match(h.slots.settings.innerHTML, /class="wb-field is-dirty[^"]*" data-wb-row="voice_ja_fallback_provider_ids"/);
+  assert.doesNotMatch(h.slots.settings.innerHTML, /class="wb-field[^"]*is-inherited[^"]*" data-wb-row="voice_ja_fallback_provider_ids"/);
+
+  /* Move up swaps index 1 and index 0. */
+  const clickTarget = attrs => ({
+    closest: sel => (attrs[sel] || null),
+  });
+  h.listeners['settings:click']({
+    target: clickTarget({
+      '[data-wb-tts-fb-move]': {dataset: {wbTtsFbField: 'voice_fallback_provider_ids', wbTtsFbIndex: '1', wbTtsFbMove: 'up'}},
+    }),
+  });
+  assert.equal(inst.state.draft.voice_fallback_provider_ids, 'offline-legacy-id, FishAudio_CN, Breeze_Warm');
+
+  /* Manual paste splits comma/newline, deduplicates, enforces max 5, and gives calm inline feedback. */
+  h.listeners['settings:keydown']({
+    key: 'Enter', isComposing: false, preventDefault() {},
+    target: clickTarget({
+      '[data-wb-tts-fb-manual-input]': {
+        dataset: {wbTtsFbManualInput: 'voice_fallback_provider_ids'},
+        value: 'FishAudio_CN, EdgeTTS_Alt\ncustom-5, custom-6-overflow',
+      },
+    }),
+  });
+  assert.equal(inst.state.draft.voice_fallback_provider_ids, 'offline-legacy-id, FishAudio_CN, Breeze_Warm, EdgeTTS_Alt, custom-5');
+  assert.match(h.slots.settings.innerHTML, /data-wb-tts-fb-count="voice_fallback_provider_ids">5 \/ 5<\/span>/);
+  assert.match(h.slots.settings.innerHTML, /已忽略 1 个重复项，超出 5 个上限的 1 项已略过/);
+
+  /* Remove index 4 reduces back to 4 items. */
+  h.listeners['settings:click']({
+    target: clickTarget({
+      '[data-wb-tts-fb-remove]': {dataset: {wbTtsFbRemove: 'voice_fallback_provider_ids', wbTtsFbIndex: '4'}},
+    }),
+  });
+  assert.equal(inst.state.draft.voice_fallback_provider_ids, 'offline-legacy-id, FishAudio_CN, Breeze_Warm, EdgeTTS_Alt');
+
+  /* Saving sends lossless comma-separated string wire payload. */
+  const saving = inst.save(false);
+  await drains();
+  assert.deepEqual(plain(h.requests[1].body.changes), {
+    voice_fallback_provider_ids: 'offline-legacy-id, FishAudio_CN, Breeze_Warm, EdgeTTS_Alt',
+    voice_ja_fallback_provider_ids: 'FishAudio_JP',
+  });
+  h.requests[1].resolve({
+    result: {operation_id: 'fb-op', replayed: false},
+    status: {
+      ...baseStatus,
+      edit_token: 'b'.repeat(64),
+      settings: {
+        ...baseStatus.settings,
+        voice_fallback_provider_ids: 'offline-legacy-id, FishAudio_CN, Breeze_Warm, EdgeTTS_Alt',
+        voice_ja_fallback_provider_ids: 'FishAudio_JP',
+      },
+    },
+  });
+  await saving;
+
+  /* ↺ 恢复继承 resets field draft and marks reset_to_inherit cleanly. */
+  h.listeners['settings:click']({
+    target: clickTarget({
+      '[data-wb-reset]': {dataset: {wbReset: 'voice_fallback_provider_ids'}},
+    }),
+  });
+  assert.ok(plain(inst.state.resetFields).includes('voice_fallback_provider_ids'));
+
+  /* Search entries index both fallback fields with Chinese aliases. */
+  const byField = Object.fromEntries(h.page.searchEntries().map(item => [item.field, item]));
+  assert.equal(byField.voice_fallback_provider_ids?.section, 'voice_engine');
+  assert.equal(byField.voice_fallback_provider_ids?.label, '语音备用模型顺序');
+  assert.equal(byField.voice_ja_fallback_provider_ids?.section, 'voice_engine');
+  assert.equal(byField.voice_ja_fallback_provider_ids?.label, '日语语音备用模型顺序');
   h.page.unmount();
 });
