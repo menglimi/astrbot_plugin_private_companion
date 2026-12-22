@@ -164,6 +164,7 @@ def batch_semantic_dots(query_vector, candidate_vectors):
 
 DEFAULTS = {"enabled": True, "embedding_provider": "", "rerank_provider": "", "analysis_provider": "",
             "vision_review_provider": "", "vision_review_fallback_provider": "",
+            "vision_review_engine": "auto",
             "memory_enabled": True, "reactions_enabled": True,
             "reactions_private_enabled": True, "reactions_group_enabled": False,
             "reactions_collection_private_enabled": False, "reactions_collection_group_enabled": False,
@@ -204,11 +205,13 @@ def sanitize_collection_detail(detail):
     return cleaned[:160] if cleaned else None
 PROBABILITY_FIELDS = frozenset(("reactions_trigger_probability", "reactions_collection_private_probability",
                                "reactions_collection_group_probability"))
+VISION_REVIEW_ENGINES = ("auto", "decision_multimodal", "vlm", "decision_text")
 SETTING_OPTIONS = {
     "reactions_collection_mode": ("automatic", "confirm"),
     "reactions_dedup_mode": ("perceptual", "exact_only"),
     "reactions_delivery_mode": ("separate_after", "same_message", "separate_before"),
     "reactions_image_format": ("image", "qq_emoji"),
+    "vision_review_engine": VISION_REVIEW_ENGINES,
 }
 
 

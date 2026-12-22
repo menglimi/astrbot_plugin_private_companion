@@ -792,6 +792,7 @@ class SemanticService:
                     parts.append(
                         f"sem:{cfg.get('revision', '')}:"
                         f"{cfg.get('analysis_provider', '')}:"
+                        f"{cfg.get('vision_review_engine', 'auto')}:"
                         f"{cfg.get('vision_review_provider', '')}:"
                         f"{cfg.get('vision_review_fallback_provider', '')}"
                     )
