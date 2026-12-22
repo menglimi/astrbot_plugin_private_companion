@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import ipaddress
 import json
 import logging
@@ -177,6 +178,87 @@ REJECTED_UNAVAILABLE = "unavailable"
 REJECTED_ENDPOINT = "endpoint"
 REJECTED_RATE = "rate_limited"
 REJECTED_REQUEST = "request_invalid"
+
+# Structured trailing variant/tier/resolution modifiers stripped when deriving
+# an online model's content-policy family stem.
+_CONTENT_FAMILY_VARIANT_TOKENS = frozenset({
+    "flare", "sunburst", "hd", "uhd", "high", "low", "medium", "standard",
+    "pro", "plus", "max", "ultra", "lite", "fast", "turbo", "mini",
+    "preview", "latest", "beta", "alpha", "exp", "upscale",
+    "超分", "高清", "极速", "增强",
+})
+_CONTENT_FAMILY_STRUCTURAL_SUFFIX_RE = re.compile(r"^(?:\d+k|\d+x\d+|\d+p|\d{6,8})$")
+_CONTENT_FAMILY_INT_REVISION_RE = re.compile(r"^(?:v)?\d+$")
+_CONTENT_FAMILY_TOKEN_SPLIT_RE = re.compile(r"[-_\s]+")
+
+
+def content_route_family(backend) -> str:
+    """Return a coarse heterogeneous model-family key for content-policy failover.
+
+    ``nai`` and local backends (``local:comfyui`` / ``local:sd_webui``) are each
+    independent families.  Online endpoints are grouped by their normalized model
+    stem after stripping provider prefixes, tag suffixes and trailing variant/
+    resolution modifiers so same-family relays (e.g. ``gpt-image-2.6-flare`` and
+    ``gpt-image-2.6-flare-超分``) share one family while distinct model families
+    (e.g. ``gemini-nano-banana-3``) remain eligible fallbacks.
+    """
+    if isinstance(backend, NAIImageBackend):
+        return "nai"
+    if isinstance(backend, NativeTransportBackend):
+        return f"local:{backend.name}"
+    config = _backend_config(backend)
+    raw_model = str(config.get("model") or "").strip().casefold()
+    if raw_model:
+        if "/" in raw_model:
+            raw_model = next((part for part in reversed(raw_model.split("/")) if part), raw_model)
+        if ":" in raw_model:
+            raw_model = raw_model.split(":", 1)[0]
+        tokens = [token for token in _CONTENT_FAMILY_TOKEN_SPLIT_RE.split(raw_model) if token]
+        while len(tokens) > 1:
+            tail = tokens[-1]
+            if tail in _CONTENT_FAMILY_VARIANT_TOKENS or _CONTENT_FAMILY_STRUCTURAL_SUFFIX_RE.fullmatch(tail):
+                tokens.pop()
+                continue
+            if (_CONTENT_FAMILY_INT_REVISION_RE.fullmatch(tail)
+                    and sum(1 for item in tokens[:-1] if not _CONTENT_FAMILY_INT_REVISION_RE.fullmatch(item)) >= 2):
+                tokens.pop()
+                continue
+            break
+        if tokens:
+            return "online:" + "-".join(tokens)
+    endpoint_id = str(config.get("id") or "").strip().casefold()
+    return f"online:{endpoint_id}" if endpoint_id else "online"
+
+
+def account_fingerprint(backend) -> tuple[str, ...]:
+    """Return a secret-free identity for the billing/credential account of a route.
+
+    Routes sharing the exact same non-empty API key belong to the same account
+    and are skipped together after a 401/402/credential refusal, while routes
+    backed by distinct keys, distinct hosts, or independent backends remain
+    eligible for failover.
+    """
+    if isinstance(backend, NAIImageBackend):
+        return ("nai",)
+    config = _backend_config(backend)
+    api_key = str(config.get("api_key") or "").strip()
+    if api_key:
+        return ("api_key", hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:16])
+    base_url = str(config.get("base_url") or "").strip()
+    host = ""
+    if base_url:
+        try:
+            parsed = urlsplit(base_url)
+            host = (parsed.netloc or parsed.path).strip().lower()
+        except ValueError:
+            host = base_url.lower()
+    headers = config.get("custom_headers")
+    header_fp = ""
+    if isinstance(headers, dict) and headers:
+        canonical = json.dumps(headers, sort_keys=True, ensure_ascii=False)
+        header_fp = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:12]
+    kind = str(getattr(backend, "name", "online") or "online")
+    return (kind, host, header_fp)
 
 # Local, pre-execution codes that must abort routing instead of being read as
 # "this endpoint is unavailable".  Anything else raised before the fence is
@@ -1766,6 +1848,11 @@ class OutputRoutingBackend:
         if prompt:
             invocation = replace(invocation, prompt=prompt["positive"], negative_prompt=prompt["negative"])
         routed = rejected = request_invalid = rate_limited = unsupported_characters = False
+        account_rejected = False
+        content_policy_fallback = self.config.get("content_policy_fallback") is True
+        blocked_accounts: set[tuple[str, ...]] = set()
+        blocked_content_families: set[str] = set()
+        attempted_accounts: set[tuple[str, ...]] = set()
         diagnostics: list[dict] = []
         pre_fence_local_codes: list[str] = []
         rate_budget = RATE_LIMIT_ATTEMPTS
@@ -1802,6 +1889,15 @@ class OutputRoutingBackend:
                                                    "", scope=SCOPE_ENDPOINT))
                     rejected = True
                 continue
+            route_account = account_fingerprint(backend)
+            if route_account in blocked_accounts:
+                continue
+            route_family = content_route_family(backend) if blocked_content_families else ""
+            if route_family and route_family in blocked_content_families:
+                diagnostics.append(_diagnostic(_backend_config(backend), 0, "skipped_same_content_family",
+                                               f"family={route_family}", scope=SCOPE_CONTENT))
+                continue
+            attempted_accounts.add(route_account)
             dispatched = False
 
             async def dispatch():
@@ -1853,7 +1949,20 @@ class OutputRoutingBackend:
                         diagnostic.get("detail", ""), tuple(item["prompt"] for item in fallback_characters),
                     )
                 diagnostics.append(diagnostic)
+                scope = diagnostic.get("scope") or getattr(failure, "scope", "")
                 if failure.kind == REJECTED_STOP:
+                    if scope == SCOPE_CONTENT:
+                        if content_policy_fallback:
+                            blocked_content_families.add(content_route_family(backend))
+                            rejected = True
+                            continue
+                        raise NativeImageError("native_endpoint_rejected", diagnostics=diagnostics,
+                                               unconfirmed=False)
+                    if scope == SCOPE_ACCOUNT:
+                        account_rejected = True
+                        blocked_accounts.add(route_account)
+                        rejected = True
+                        continue
                     raise NativeImageError("native_endpoint_rejected", diagnostics=diagnostics,
                                            unconfirmed=False)
                 if not failure.switchable:
@@ -1919,6 +2028,13 @@ class OutputRoutingBackend:
                                        unconfirmed=False)
             if len(diagnostics) == 1 and len(pre_fence_local_codes) == 1:
                 raise NativeImageError(pre_fence_local_codes[0], diagnostics=diagnostics,
+                                       unconfirmed=False)
+            if (account_rejected and len(attempted_accounts) == 1
+                    and diagnostics and diagnostics[-1].get("scope") == SCOPE_ACCOUNT):
+                raise NativeImageError("native_endpoint_rejected", diagnostics=diagnostics,
+                                       unconfirmed=False)
+            if (len(diagnostics) == 1 and diagnostics[0].get("scope") == SCOPE_CONTENT):
+                raise NativeImageError("native_endpoint_rejected", diagnostics=diagnostics,
                                        unconfirmed=False)
             raise NativeImageError("native_endpoints_rejected", diagnostics=diagnostics,
                                    unconfirmed=False)

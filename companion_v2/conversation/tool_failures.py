@@ -67,6 +67,7 @@ _IMAGE_WORKFLOW_CODES = frozenset({
 _IMAGE_BACKEND_REJECTED_CODES = frozenset({
     "comfyui_rejected", "sd_webui_rejected", "native_endpoint_rejected", "native_endpoints_rejected",
 })
+IMAGE_CONTENT_POLICY_DETAIL = "content_policy_rejected"
 
 
 def retry_disposition_for(error_code, state):
@@ -189,6 +190,14 @@ def failure_guidance(error_code, state, *, action, upstream_detail=""):
                 "next_step": "请告知用户 ComfyUI 工作流执行失败，建议在陪伴小屋的生图模型页点击连通探测与回执诊断查看具体报错节点。",
             }
         if error_code in _IMAGE_BACKEND_REJECTED_CODES:
+            if clean_detail == IMAGE_CONTENT_POLICY_DETAIL:
+                return {
+                    "reason": "本次请求触发了当前生图路线的内容审核拦截，已被上游退回，未生成图片。",
+                    "next_step": (
+                        "本轮请停止自动重试，按角色语气自然告知对方这次画面描述或参考图触发了当前生图路线的内容审核拦截，"
+                        "可建议稍微调整画面描述，或明确指定换用其他已启用的画风/生图路线后再试；不要误报为生图后端故障。"
+                    ),
+                }
             return {
                 "reason": "生图后端拒绝了本次请求，未生成图片。",
                 "next_step": "本轮请停止自动重试，如实告知对方生图后端退回了本次请求；如需排查可在陪伴小屋查看生图端点与回执诊断。",
