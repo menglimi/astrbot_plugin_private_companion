@@ -319,6 +319,14 @@ def _has_chinese_translation(text, *, speech=""):
     if len(han) >= 4:
         return True
     if not han:
+        if (
+            speech
+            and re.fullmatch(r"[？?…\.·!！~～]+", visible)
+            and any(ch in visible for ch in "？?…")
+            and re.search(r"[\u3040-\u30ff\u31f0-\u31ffA-Za-z]", visible_speech(speech))
+            and len(visible_speech(speech).strip()) <= 8
+        ):
+            return True
         return False
     latin = re.findall(r"[A-Za-z]+", visible)
     if len(han) >= 2:
@@ -384,6 +392,7 @@ class VoiceReplyPolicy:
     cooldown_seconds: int = 0
     private_cooldown_seconds: int = -1
     group_cooldown_seconds: int = -1
+    min_speech_chars: int = 0
     max_speech_chars: int = 1800
     timeout_seconds: int = 120
     trigger_keywords: str = ""
@@ -447,6 +456,7 @@ class VoiceReplyPolicy:
         for value, low, high in ((self.cooldown_seconds, 0, 86400),
                                  (self.private_cooldown_seconds, -1, 86400),
                                  (self.group_cooldown_seconds, -1, 86400),
+                                 (self.min_speech_chars, 0, 200),
                                  (self.max_speech_chars, 1, 10000), (self.timeout_seconds, 1, 300),
                                  (self.group_ambient_max_stale_seconds, 0, 600),
                                  (self.stream_read_idle_timeout_seconds, 0, 180)):
@@ -535,10 +545,14 @@ class VoiceReplyPolicy:
             elif self.foreign_text_mode == "bilingual":
                 prompt += (
                     f"每段用 <pc_tts>自然{label}</pc_tts>紧接完整自然中文译文（可见文字同时保留外语与译文，不加括号或「翻译：」，"
-                    f"禁止标签前先写重复中文；正例：{example} 反例（禁止）：{anti_example}）。"
+                    f"禁止标签前先写重复中文；回复哪怕只有 1 个字或极短口语反应时，{label}台词同样保持简短日常口语，无需为凑配音补词拉长；"
+                    f"正例：{example} 反例（禁止）：{anti_example}）。"
                 )
             else:
-                prompt += f"标签内用自然{label}表达，标签外不复述同一句、不必翻译。" + SLIM_VOICE_RULES
+                prompt += (
+                    f"标签内用自然{label}表达，回复哪怕只有 1 个字或极短口语反应时同样保持简短日常口语，无需为凑配音补词拉长；"
+                    "标签外不复述同一句、不必翻译。"
+                ) + SLIM_VOICE_RULES
         else:
             prompt += SLIM_VOICE_RULES
 
@@ -603,7 +617,10 @@ class VoiceReplyPolicy:
         prompt += f"每段朗读控制在 {self.max_speech_chars} 字以内；较长内容按自然语意停顿分成多个语音标签。"
         if self.language != "zh":
             label = "日语" if self.language == "ja" else "英语"
-            prompt += f"标签内用自然{label}完整表达该段意思，语气贴合当前对话。"
+            prompt += (
+                f"标签内用自然{label}表达该段意思，语气贴合当前对话；"
+                f"当本轮回复本身很短（哪怕只有 1 个字、一个标点或几个字的口语短反应）时，{label}配音台词也保持同样简短自然的日常口语即可，无需为了凑配音强行补词拉长成完整书面长句。"
+            )
             if self.foreign_text_mode == "translation":
                 prompt += ("每个语音标签后紧接与该段完整对应的自然中文译文，直接作为可见文字输出，"
                            "不加括号、「翻译：」等标题或省略关键信息；严禁先写一遍中文正文再在后面附 <pc_tts> 和重复译文。")
