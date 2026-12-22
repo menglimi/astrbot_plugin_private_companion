@@ -28,7 +28,9 @@ from astrbot_host.laya_client import (
     LayaClientError,
     LayaDecisionClient,
     _SystemOneTransport,
+    clear_multimodal_image_unsupported,
     is_multimodal_image_unsupported,
+    mark_multimodal_image_unsupported,
     reset_multimodal_capability_cache,
 )
 from companion_v2.conversation.media.animation import (
@@ -51,6 +53,26 @@ def _make_png_bytes(width: int, height: int, rgb: tuple[int, int, int]) -> bytes
     buf = io.BytesIO()
     img.save(buf, format="PNG")
     return buf.getvalue()
+
+
+def _make_encoded_bytes(width: int, height: int, rgb: tuple[int, int, int], fmt: str) -> bytes:
+    img = PILImage.new("RGB", (width, height), rgb)
+    buf = io.BytesIO()
+    img.save(buf, format=fmt)
+    return buf.getvalue()
+
+
+def _captured_encoded(width: int, height: int, rgb: tuple[int, int, int], fmt: str, mime_type: str, position: int = 0) -> CapturedImage:
+    raw = _make_encoded_bytes(width, height, rgb, fmt)
+    desc = ImageDescriptor(
+        position=position,
+        mime_type=mime_type,
+        width=width,
+        height=height,
+        byte_count=len(raw),
+        content_hash=hashlib.sha256(raw).hexdigest(),
+    )
+    return CapturedImage(desc, raw)
 
 
 def _make_gif_bytes(colors: list[tuple[int, int, int]], size: tuple[int, int] = (128, 128)) -> bytes:
@@ -118,38 +140,81 @@ class SemanticVisionReviewEngineStoreTests(unittest.TestCase):
 
 class ContactSheetTests(unittest.TestCase):
     def test_static_small_png_uses_fast_path(self):
-        cap = _captured_static(200, 180, (240, 120, 60))
+        cap = _captured_static(480, 360, (240, 120, 60))
         uri, is_sheet = compose_multimodal_contact_sheet(cap)
         self.assertFalse(is_sheet)
         self.assertTrue(uri.startswith("data:image/png;base64,"))
         self.assertEqual(base64.b64decode(uri.split(",", 1)[1]), cap.content)
 
+    def test_static_jpeg_and_webp_normalize_to_bounded_png(self):
+        jpg_cap = _captured_encoded(370, 370, (210, 140, 80), "JPEG", "image/jpeg")
+        uri_jpg, is_sheet_jpg = compose_multimodal_contact_sheet(jpg_cap)
+        self.assertFalse(is_sheet_jpg)
+        self.assertTrue(uri_jpg.startswith("data:image/png;base64,"))
+        raw_jpg = base64.b64decode(uri_jpg.split(",", 1)[1])
+        self.assertLessEqual(len(raw_jpg), 256 * 1024)
+        with PILImage.open(io.BytesIO(raw_jpg)) as im:
+            self.assertEqual(im.format, "PNG")
+            self.assertLessEqual(max(im.size), 384)
+
+        webp_cap = _captured_encoded(270, 270, (80, 160, 210), "WEBP", "image/webp")
+        uri_webp, is_sheet_webp = compose_multimodal_contact_sheet(webp_cap)
+        self.assertFalse(is_sheet_webp)
+        self.assertTrue(uri_webp.startswith("data:image/png;base64,"))
+        raw_webp = base64.b64decode(uri_webp.split(",", 1)[1])
+        self.assertLessEqual(len(raw_webp), 256 * 1024)
+        with PILImage.open(io.BytesIO(raw_webp)) as im:
+            self.assertEqual(im.format, "PNG")
+            self.assertLessEqual(max(im.size), 384)
+
     def test_static_oversized_png_resizes_and_bounds_bytes(self):
         cap = _captured_static(960, 720, (50, 150, 220))
-        uri, is_sheet = compose_multimodal_contact_sheet(cap, max_side=512, max_bytes=256 * 1024)
+        uri, is_sheet = compose_multimodal_contact_sheet(cap, max_side=384, max_bytes=256 * 1024)
         self.assertFalse(is_sheet)
-        self.assertTrue(uri.startswith("data:image/jpeg;base64,"))
+        self.assertTrue(uri.startswith("data:image/png;base64,"))
         raw = base64.b64decode(uri.split(",", 1)[1])
         self.assertLessEqual(len(raw), 256 * 1024)
         with PILImage.open(io.BytesIO(raw)) as im:
-            self.assertLessEqual(max(im.size), 512)
+            self.assertEqual(im.format, "PNG")
+            self.assertLessEqual(max(im.size), 384)
 
-    def test_animated_gif_composes_2x2_jpeg_contact_sheet_in_memory(self):
+    def test_high_entropy_jpeg_quantizes_and_shrinks_within_png_byte_cap(self):
+        # Deterministic high-entropy noise image that would exceed 256KB as raw RGB PNG.
+        noise = bytes((i * 131 + 17) % 256 for i in range(640 * 640 * 3))
+        img = PILImage.frombytes("RGB", (640, 640), noise)
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=92)
+        raw_jpg = buf.getvalue()
+        cap = CapturedImage(
+            ImageDescriptor(0, "image/jpeg", 640, 640, len(raw_jpg), hashlib.sha256(raw_jpg).hexdigest()),
+            raw_jpg,
+        )
+        uri, is_sheet = compose_multimodal_contact_sheet(cap, max_side=384, max_bytes=256 * 1024)
+        self.assertFalse(is_sheet)
+        self.assertTrue(uri.startswith("data:image/png;base64,"))
+        raw_png = base64.b64decode(uri.split(",", 1)[1])
+        self.assertLessEqual(len(raw_png), 256 * 1024)
+        with PILImage.open(io.BytesIO(raw_png)) as im:
+            self.assertEqual(im.format, "PNG")
+            self.assertLessEqual(max(im.size), 384)
+
+    def test_animated_gif_composes_2x2_png_contact_sheet_in_memory(self):
         cap = _captured_animation(
             [(230, 30, 30), (30, 220, 30), (30, 40, 230), (235, 215, 30), (200, 50, 200)]
         )
-        uri, is_sheet = compose_multimodal_contact_sheet(cap, max_side=512, max_bytes=256 * 1024)
+        uri, is_sheet = compose_multimodal_contact_sheet(cap, max_side=384, max_bytes=256 * 1024)
         self.assertTrue(is_sheet)
-        self.assertTrue(uri.startswith("data:image/jpeg;base64,"))
+        self.assertTrue(uri.startswith("data:image/png;base64,"))
         raw = base64.b64decode(uri.split(",", 1)[1])
         self.assertLessEqual(len(raw), 256 * 1024)
         with PILImage.open(io.BytesIO(raw)) as im:
-            self.assertEqual(im.format, "JPEG")
-            self.assertLessEqual(max(im.size), 512)
-            w, h = im.size
+            self.assertEqual(im.format, "PNG")
+            self.assertLessEqual(max(im.size), 384)
+            rgb = im.convert("RGB")
+            w, h = rgb.size
             # Top-left quadrant should be reddish; bottom-right should be magenta (last frame).
-            tl = im.getpixel((w // 4, h // 4))
-            br = im.getpixel((w * 3 // 4, h * 3 // 4))
+            tl = rgb.getpixel((w // 4, h // 4))
+            br = rgb.getpixel((w * 3 // 4, h * 3 // 4))
             self.assertGreater(tl[0], 180)
             self.assertLess(tl[2], 80)
             self.assertGreater(br[0], 150)
@@ -206,6 +271,72 @@ class SystemOneMultimodalTransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ctx.exception.code, "laya_multimodal_unsupported")
         self.assertTrue(is_multimodal_image_unsupported(client._adaptive_cap_key()))
         self.assertFalse(client.supports_multimodal_images)
+
+    async def test_generic_single_image_422_does_not_poison_cache_and_200_clears_negative_flag(self):
+        png_uri = "data:image/png;base64," + base64.b64encode(_make_png_bytes(32, 32, (200, 10, 10))).decode()
+        client = LayaDecisionClient(
+            mode="remote",
+            endpoint="https://example.invalid/v1/systemone",
+            api_key="synthetic-key",
+            model="NeoHorse-Jev-4B",
+            mutate_breaker=False,
+        )
+
+        # 1. Generic JEV_INVALID_REQUEST 422 on one bad image must NOT poison the endpoint cache.
+        async def _generic_422(body, headers, timeout):
+            raise LayaClientError(
+                "laya_http_error",
+                'Laya HTTP 422：{"code":"JEV_INVALID_REQUEST","message":"JEV 请求参数不符合协议"}',
+                http_status=422,
+            )
+
+        with patch.object(client, "_post_httpx", side_effect=_generic_422):
+            with self.assertRaises(LayaClientError) as ctx:
+                await client.classify_questions(
+                    "test state",
+                    {"fit": {"type": "noul", "instructions": "fits?"}},
+                    images=[png_uri],
+                )
+        self.assertEqual(ctx.exception.code, "laya_http_error")
+        self.assertFalse(is_multimodal_image_unsupported(client._adaptive_cap_key()))
+        self.assertTrue(client.supports_multimodal_images)
+
+        # 2. Multi-question image guard error must also NOT poison the endpoint cache.
+        async def _single_q_422(body, headers, timeout):
+            raise LayaClientError(
+                "laya_http_error",
+                'Laya HTTP 422：{"code":"JEV_INVALID_REQUEST","message":"图片请求只能包含一个问题"}',
+                http_status=422,
+            )
+
+        with patch.object(client, "_post_httpx", side_effect=_single_q_422):
+            with self.assertRaises(LayaClientError) as ctx2:
+                await client.classify_questions(
+                    "test state",
+                    {"fit": {"type": "noul", "instructions": "fits?"}},
+                    images=[png_uri],
+                )
+        self.assertEqual(ctx2.exception.code, "laya_http_error")
+        self.assertFalse(is_multimodal_image_unsupported(client._adaptive_cap_key()))
+
+        # 3. Successful HTTP 200 image response clears a stale negative cache entry.
+        cap_key = client._adaptive_cap_key()
+        mark_multimodal_image_unsupported(cap_key)
+        self.assertTrue(is_multimodal_image_unsupported(cap_key))
+        ok_body = json.dumps({"answers": {"fit": {"type": "noul", "noul": 0.85}}}).encode("utf-8")
+
+        async def _ok_200(body, headers, timeout):
+            return ok_body
+
+        with patch.object(client, "_post_httpx", side_effect=_ok_200):
+            await client._post("test state", {"fit": {"type": "noul", "instructions": "fits?"}}, images=[png_uri])
+        self.assertFalse(is_multimodal_image_unsupported(cap_key))
+        self.assertTrue(client.supports_multimodal_images)
+
+        # Explicit helper sanity check
+        mark_multimodal_image_unsupported(cap_key)
+        clear_multimodal_image_unsupported(cap_key)
+        self.assertFalse(is_multimodal_image_unsupported(cap_key))
 
     async def test_astrbot_native_image_provider_and_systemone_compat_bridge(self):
         png_uri = "data:image/png;base64," + base64.b64encode(_make_png_bytes(32, 32, (20, 40, 220))).decode()
@@ -376,6 +507,96 @@ class SystemOneMultimodalTransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ctx.exception.http_status, 422)
         self.assertIn("unsupported field image", ctx.exception.reason)
         self.assertFalse(client.supports_multimodal_images)
+
+    async def test_stock_astrbot_systemone_generic_422_keeps_capability_and_200_clears_cache(self):
+        png_uri = "data:image/png;base64," + base64.b64encode(_make_png_bytes(32, 32, (60, 180, 90))).decode()
+        responses = [
+            (422, b'{"code":"JEV_INVALID_REQUEST","message":"JEV \xe8\xaf\xb7\xe6\xb1\x82\xe5\x8f\x82\xe6\x95\xb0\xe4\xb8\x8d\xe7\xac\xa6\xe5\x90\x88\xe5\x8d\x8f\xe8\xae\xae"}'),
+            (200, b'{"answers":{"fit":{"type":"noul","noul":0.91}}}'),
+        ]
+
+        class _SeqStreamResponse:
+            def __init__(self, status_code, payload):
+                self.status_code = status_code
+                self._payload = payload
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+            async def aiter_bytes(self, chunk_size=1024):
+                yield self._payload
+
+        class _SeqClient:
+            is_closed = False
+            headers = {"Authorization": "Bearer synthetic-key"}
+
+            def post(self, *args, **kwargs):
+                raise AssertionError("should prefer streaming client")
+
+            def stream(self, method, url, **kwargs):
+                status, payload = responses.pop(0)
+                return _SeqStreamResponse(status, payload)
+
+        class _StockProvider:
+            id = "sysone-seq"
+            model = "NeoHorse-Jev-4B"
+            base_url = "https://example.invalid/v1/systemone"
+            api_key = "synthetic-key"
+            proxy = None
+            timeout = 2.0
+            total_timeout = 5.0
+            client = _SeqClient()
+            provider_config = {
+                "id": "sysone-seq",
+                "type": "system_one_decision",
+                "api_base": "https://example.invalid/v1/systemone",
+                "key": "synthetic-key",
+                "model": "NeoHorse-Jev-4B",
+            }
+
+        prov = _StockProvider()
+        ctx_obj = SimpleNamespace(
+            decision=SimpleNamespace(ask=lambda q, s, provider_id=None: None),
+            provider_manager=SimpleNamespace(
+                decision_provider_insts=[prov],
+                curr_decision_provider_inst=prov,
+                curr_decision_provider_id="sysone-seq",
+            ),
+        )
+        client = LayaDecisionClient(
+            mode="astrbot",
+            astrbot_context=ctx_obj,
+            astrbot_provider_id="sysone-seq",
+            mutate_breaker=False,
+        )
+        # 1. Generic JEV_INVALID_REQUEST 422 does NOT poison endpoint capability cache
+        with self.assertRaises(LayaClientError) as ctx:
+            await client.classify_questions(
+                "check sticker",
+                {"fit": {"type": "noul", "instructions": "fits?"}},
+                images=[png_uri],
+            )
+        self.assertEqual(ctx.exception.code, "laya_http_error")
+        self.assertTrue(client.supports_multimodal_images)
+
+        # 2. Stale negative flag is cleared by a successful 200 through _astrbot_ask
+        cap_key = client._adaptive_cap_key()
+        mark_multimodal_image_unsupported(cap_key)
+        self.assertTrue(is_multimodal_image_unsupported(cap_key))
+        # Bypass the pre-check directly via _astrbot_ask simulating an in-flight concurrent winner
+        clear_multimodal_image_unsupported(cap_key)
+        mark_multimodal_image_unsupported(cap_key)
+        with patch.object(laya_client, "is_multimodal_image_unsupported", return_value=False):
+            res = await client._astrbot_ask(
+                "check sticker",
+                {"fit": {"type": "noul", "instructions": "fits?"}},
+                images=[png_uri],
+            )
+        self.assertAlmostEqual(res["answers"]["fit"]["probability"], 0.91, places=4)
+        self.assertFalse(is_multimodal_image_unsupported(cap_key))
 
 
 class _FakeReactionService:

@@ -390,36 +390,57 @@ def mark_multimodal_image_unsupported(
         _MULTIMODAL_UNSUPPORTED_ENDPOINTS[key] = ts + max(1.0, float(ttl_seconds))
 
 
+def clear_multimodal_image_unsupported(key: tuple[str, str, str, str]) -> None:
+    """Clear any cached negative image-decision flag after a successful multimodal call."""
+    with _MULTIMODAL_CAP_LOCK:
+        _MULTIMODAL_UNSUPPORTED_ENDPOINTS.pop(key, None)
+
+
 def _is_image_unsupported_error(error: object, *, question_count: int = 1) -> bool:
-    """Detect deterministic 400/422 errors indicating an endpoint rejects image payloads."""
+    """Detect deterministic 400/415/422 errors explicitly indicating an endpoint rejects image inputs.
+
+    Generic single-image validation failures (such as a malformed/unsupported format
+    returning ``JEV_INVALID_REQUEST``) must NOT poison the endpoint-wide negative
+    capability cache.
+    """
     code = str(getattr(error, "code", "") or "")
     if code == "laya_multimodal_unsupported":
         return True
     status = error_http_status(error)
     if status not in {400, 415, 422}:
         return False
-    # If we sent 1 question and still received 400/415/422 on an image request,
-    # treat unsupported-image / unknown-field / schema rejections as capability mismatch
-    # rather than transient outage.
     detail = str(getattr(error, "reason", error) or "").lower()
     if any(marker in detail for marker in ("rate limit", "too many", "busy", "quota", "auth", "token")):
         return False
-    if question_count <= 1:
-        return True
-    return any(
-        marker in detail
-        for marker in (
-            "image",
-            "vision",
-            "multimodal",
-            "extra_forbidden",
-            "unknown field",
-            "unsupported",
-            "图片",
-            "图像",
-            "多模态",
-        )
+    if "只能包含一个问题" in detail or "single question" in detail:
+        return False
+    explicit_unsupported_markers = (
+        "extra_forbidden",
+        "unknown field",
+        "unexpected field",
+        "unrecognized field",
+        "unsupported field",
+        "not support image",
+        "does not support image",
+        "image is not supported",
+        "images are not supported",
+        "image not supported",
+        "multimodal not supported",
+        "vision not supported",
+        "不支持图片",
+        "不支持图像",
+        "不支持多模态",
+        "未知字段",
     )
+    if any(marker in detail for marker in explicit_unsupported_markers):
+        return True
+    has_image_word = any(
+        w in detail for w in ("image", "vision", "multimodal", "图片", "图像", "多模态")
+    )
+    has_reject_word = any(
+        w in detail for w in ("unsupported", "not supported", "forbidden", "unknown", "unrecognized", "不支持")
+    )
+    return bool(has_image_word and has_reject_word)
 
 
 AUTO_DEFAULT_MAX_QUESTIONS = 16
@@ -2274,6 +2295,7 @@ class LayaDecisionClient:
                     ) from error
                 if not isinstance(raw_answers, dict) and not hasattr(raw_answers, "items"):
                     raise LayaClientError("laya_response_invalid", "AstrBot 判断提供商返回结果不是映射对象")
+                clear_multimodal_image_unsupported(cap_key)
                 answers: dict[str, dict] = {}
                 for head, ans in raw_answers.items():
                     head_key = str(head)
@@ -2294,7 +2316,7 @@ class LayaDecisionClient:
                 if isinstance(self.last_trace.get("request"), dict):
                     self.last_trace["request"]["compat_fallback"] = "system_one_multimodal_image"
                 try:
-                    return await ask_system_one_tolerant(
+                    result = await ask_system_one_tolerant(
                         resolved_provider,
                         questions,
                         model_state,
@@ -2302,6 +2324,8 @@ class LayaDecisionClient:
                         timeout_seconds=effective_timeout,
                         allow_partial=allow_partial,
                     )
+                    clear_multimodal_image_unsupported(cap_key)
+                    return result
                 except LayaClientError as error:
                     if _is_image_unsupported_error(error, question_count=len(questions)):
                         mark_multimodal_image_unsupported(cap_key)
@@ -3447,8 +3471,12 @@ class LayaDecisionClient:
         )
         try:
             if use_httpx:
-                return await self._post_httpx(body, headers, float(effective_timeout))
-            return await self._post_urllib(body, headers, float(effective_timeout))
+                raw_body = await self._post_httpx(body, headers, float(effective_timeout))
+            else:
+                raw_body = await self._post_urllib(body, headers, float(effective_timeout))
+            if images:
+                clear_multimodal_image_unsupported(self._adaptive_cap_key())
+            return raw_body
         except LayaClientError as error:
             if images and isinstance(self.transport, _SystemOneTransport) and _is_image_unsupported_error(
                 error, question_count=len(questions),

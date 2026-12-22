@@ -75,7 +75,8 @@ MAX_REVIEW_ATTEMPTS = 3
 CONCURRENT_REVIEW_BATCH_SIZE = 2
 VISION_REVIEW_MAX_TOKENS = 256
 VISION_REVIEW_TIMEOUT_WARN_THRESHOLD = 3
-CONTACT_SHEET_MAX_SIDE = 512
+CONTACT_SHEET_MAX_SIDE = 384
+FAST_PNG_MAX_SIDE = 512
 CONTACT_SHEET_MAX_BYTES = 256 * 1024
 DECISION_SMALL_JEV_ACCEPT_THRESHOLD = 0.72
 DECISION_SMALL_JEV_REJECT_THRESHOLD = 0.35
@@ -453,21 +454,33 @@ def should_bypass_vlm_review(
     return True, "high_confidence_vlm_bypass"
 
 
-def _encode_jpeg_bounded(pil_img, *, max_bytes: int = CONTACT_SHEET_MAX_BYTES) -> bytes:
-    """Encode a PIL RGB image to JPEG in memory, stepping quality down to fit ``max_bytes``."""
+def _encode_png_bounded(pil_img, *, max_bytes: int = CONTACT_SHEET_MAX_BYTES) -> bytes:
+    """Encode a PIL image to standard PNG in memory, adapting palette/size to fit ``max_bytes``."""
     rgb = pil_img.convert("RGB")
-    for quality in (85, 75, 65, 55, 45):
+    buf = io.BytesIO()
+    rgb.save(buf, format="PNG", optimize=True)
+    data = buf.getvalue()
+    if len(data) <= max_bytes:
+        return data
+    # 256-color palette PNG preserves crisp sticker edges while shrinking size 2x-3x.
+    pal = rgb.quantize(colors=256, method=_PILImage.Quantize.MEDIANCUT)
+    buf = io.BytesIO()
+    pal.save(buf, format="PNG", optimize=True)
+    data = buf.getvalue()
+    if len(data) <= max_bytes:
+        return data
+    # Progressive downscale + palette quantization until strictly within max_bytes.
+    for scale in (0.75, 0.6, 0.45, 0.3):
+        nw = max(64, round(rgb.size[0] * scale))
+        nh = max(64, round(rgb.size[1] * scale))
+        shrunk = rgb.resize((nw, nh), _PILImage.Resampling.LANCZOS)
+        pal = shrunk.quantize(colors=256, method=_PILImage.Quantize.MEDIANCUT)
         buf = io.BytesIO()
-        rgb.save(buf, format="JPEG", quality=quality, optimize=True)
+        pal.save(buf, format="PNG", optimize=True)
         data = buf.getvalue()
         if len(data) <= max_bytes:
             return data
-    # Final safety shrink if still above max_bytes.
-    w, h = rgb.size
-    shrunk = rgb.resize((max(64, w // 2), max(64, h // 2)), _PILImage.Resampling.LANCZOS)
-    buf = io.BytesIO()
-    shrunk.save(buf, format="JPEG", quality=60, optimize=True)
-    return buf.getvalue()
+    return data
 
 
 def _extract_pil_frames(captured, *, max_frames: int = 4) -> list:
@@ -531,9 +544,13 @@ def compose_multimodal_contact_sheet(
     max_side: int = CONTACT_SHEET_MAX_SIDE,
     max_bytes: int = CONTACT_SHEET_MAX_BYTES,
 ) -> tuple[str, bool]:
-    """Build a single static PNG/JPEG/WebP data URI in memory for 1-image decision models.
+    """Build a single static PNG data URI in memory for 1-image decision models.
 
-    Multi-frame animated GIF/WebP inputs are composed into a clean 2x2 JPEG contact
+    Small static PNG images (<= 512 px and <= ``max_bytes``) use a zero-reencode
+    fast path. JPEG, WebP, and oversized static images are resized and normalized
+    to bounded standard PNG in memory (ensuring universal compatibility with
+    System-One endpoints that strictly require ``image/png`` as well as Gemini).
+    Multi-frame animated GIF/WebP inputs are composed into a clean 2x2 PNG contact
     sheet (<= ``max_side`` px, <= ``max_bytes`` bytes, zero temp files). Returns
     ``(data_uri, is_contact_sheet)``.
     """
@@ -544,34 +561,21 @@ def compose_multimodal_contact_sheet(
     if raw_mime == "image/jpg":
         raw_mime = "image/jpeg"
 
-    # Fast zero-reencode path for small static PNG/JPEG/WebP images.
+    # Fast zero-reencode path strictly for small static PNG images.
+    fast_png_side = max(max_side, FAST_PNG_MAX_SIDE)
     if (
         not is_anim_obj
-        and raw_mime in _STATIC_DECISION_MIMES
+        and raw_mime == "image/png"
         and len(captured.content) <= max_bytes
         and max(
             int(getattr(captured.descriptor, "width", 0) or 0),
             int(getattr(captured.descriptor, "height", 0) or 0),
-        ) <= max_side
+        ) <= fast_png_side
     ):
-        if raw_mime != "image/webp" or _PILImage is None:
-            return (
-                f"data:{raw_mime};base64,{base64.b64encode(captured.content).decode('ascii')}",
-                False,
-            )
-        # Check whether WebP is animated before taking the fast path.
-        try:
-            with _PILImage.open(io.BytesIO(captured.content)) as im:
-                if int(getattr(im, "n_frames", 1) or 1) <= 1:
-                    return (
-                        f"data:{raw_mime};base64,{base64.b64encode(captured.content).decode('ascii')}",
-                        False,
-                    )
-        except Exception:
-            return (
-                f"data:{raw_mime};base64,{base64.b64encode(captured.content).decode('ascii')}",
-                False,
-            )
+        return (
+            f"data:image/png;base64,{base64.b64encode(captured.content).decode('ascii')}",
+            False,
+        )
 
     if _PILImage is None:
         first = captured.frames[0] if (is_anim_obj and captured.frames) else captured
@@ -590,10 +594,10 @@ def compose_multimodal_contact_sheet(
         if max(w, h) > max_side:
             scale = max_side / float(max(w, h))
             frame = frame.resize((max(1, round(w * scale)), max(1, round(h * scale))), _PILImage.Resampling.LANCZOS)
-        data = _encode_jpeg_bounded(frame, max_bytes=max_bytes)
-        return f"data:image/jpeg;base64,{base64.b64encode(data).decode('ascii')}", False
+        data = _encode_png_bounded(frame, max_bytes=max_bytes)
+        return f"data:image/png;base64,{base64.b64encode(data).decode('ascii')}", False
 
-    # Compose 2x2 grid contact sheet in pure memory (zero disk temp files).
+    # Compose 2x2 grid contact sheet as bounded PNG in pure memory (zero disk temp files).
     gap = 2
     tile = max(64, (max_side - gap) // 2)
     canvas_side = tile * 2 + gap
@@ -610,8 +614,8 @@ def compose_multimodal_contact_sheet(
             nh = max(1, min(tile, round(h * scale)))
             resized = img_frame.resize((nw, nh), _PILImage.Resampling.LANCZOS)
             canvas.paste(resized, (ox + (tile - nw) // 2, oy + (tile - nh) // 2))
-    data = _encode_jpeg_bounded(canvas, max_bytes=max_bytes)
-    return f"data:image/jpeg;base64,{base64.b64encode(data).decode('ascii')}", True
+    data = _encode_png_bounded(canvas, max_bytes=max_bytes)
+    return f"data:image/png;base64,{base64.b64encode(data).decode('ascii')}", True
 
 
 def _normalize_vision_review_engine(raw: object) -> str:
