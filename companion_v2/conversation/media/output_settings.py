@@ -540,3 +540,48 @@ def resolve_nai_negative_prompt(arguments, action, values) -> tuple[str, str]:
     if mode == "replace":
         return _merge_csv_tags(role_neg, user_neg), "replace"
     return _merge_csv_tags(user_neg), "merge"
+
+
+def apply_nai_prompts(
+    arguments,
+    action,
+    values,
+    *,
+    reference_roles=(),
+    fixed_prompt_guided=False,
+    prompt_format: str = "nai",
+) -> dict[str, str]:
+    """Build NAI-safe positive/negative prompts respecting ``apply_style_prompt_to_nai``.
+
+    Even when the default primary route is an online API with
+    ``prompt_format="natural"`` and a custom natural-language ``style_prompt``,
+    dispatching to NAI (whether via default priority, fallback, or per-call
+    ``preferred_route="nai"``) must never inject preset online styles or an
+    opt-out ``style_prompt`` into the NAI prompt.
+    """
+    settings = DEFAULTS if values is None else values
+    nai_style_prompt = (
+        settings.get("style_prompt", "")
+        if settings.get("apply_style_prompt_to_nai")
+        else ""
+    )
+    effective_format = prompt_format if prompt_format in CHOICES["prompt_format"] else "nai"
+    nai_values = {
+        **settings,
+        "prompt_format": effective_format,
+        "style": "custom",
+        "style_prompt": nai_style_prompt,
+    }
+    built = apply_prompts(
+        arguments,
+        action,
+        nai_values,
+        reference_roles=reference_roles,
+        fixed_prompt_guided=fixed_prompt_guided,
+    )
+    negative, negative_mode = resolve_nai_negative_prompt(arguments, action, settings)
+    return {
+        "positive": built["prompt"],
+        "negative": negative,
+        "negative_mode": negative_mode,
+    }

@@ -156,8 +156,10 @@ class NativeImageOwner:
         if not isinstance(result, BackendResult):
             raise NativeImageError("backend_result_invalid")
         receipt = dict(result.receipt)
-        if "generation_prompt" in operation["receipt"]:
-            receipt.setdefault("generation_prompt", operation["receipt"]["generation_prompt"])
+        for key in ("generation_prompt", "route_id", "preferred_route_requested",
+                    "preferred_route_matched", "preferred_route_hit"):
+            if key in operation["receipt"]:
+                receipt.setdefault(key, operation["receipt"][key])
         if result.images:
             config = getattr(self.backend, "config", {})
             options = config.get("postprocess") if isinstance(config, dict) else None

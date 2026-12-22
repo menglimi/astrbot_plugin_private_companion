@@ -942,10 +942,10 @@ class NativeExtensionRegistry(AstrBotToolPort):
         request = invocation_request(invocation)
         if action in IMAGE_ACTIONS and self.runtime is not None:
             from companion_v2.conversation.media.output_settings import (
+                apply_nai_prompts,
                 apply_prompts,
                 effective_settings,
                 resolve_image_subject_intent,
-                resolve_nai_negative_prompt,
             )
             preferences = effective_settings(self.runtime, invocation.context)
             effective_roles = ()
@@ -968,24 +968,10 @@ class NativeExtensionRegistry(AstrBotToolPort):
                 image_arguments, action, preferences, reference_roles=effective_roles, fixed_prompt_guided=guided,
             )
             request["image_prompt"] = {"positive": prompts["prompt"], "negative": prompts["negative_prompt"]}
-            nai_style_prompt = (
-                preferences.get("style_prompt", "")
-                if preferences.get("apply_style_prompt_to_nai")
-                else ""
-            )
-            nai_prompts = apply_prompts(
-                image_arguments, action,
-                {**preferences, "style": "custom", "style_prompt": nai_style_prompt},
+            request["nai_prompt"] = apply_nai_prompts(
+                image_arguments, action, preferences,
                 reference_roles=effective_roles, fixed_prompt_guided=guided,
             )
-            nai_negative, nai_negative_mode = resolve_nai_negative_prompt(
-                image_arguments, action, preferences,
-            )
-            request["nai_prompt"] = {
-                "positive": nai_prompts["prompt"],
-                "negative": nai_negative,
-                "negative_mode": nai_negative_mode,
-            }
             request["image_intent"] = {
                 "subject_mode": intent["subject_mode"],
                 "preserve_source_style": intent["preserve_source_style"],

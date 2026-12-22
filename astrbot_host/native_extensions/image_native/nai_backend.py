@@ -266,10 +266,14 @@ class NAIImageBackend:
         result_meta = result.get("metadata") if isinstance(result.get("metadata"), dict) else {}
         effective_negative = result_meta.get("effective_negative")
         receipt_negative = effective_negative if isinstance(effective_negative, str) else negative
-        return BackendResult(images=(image,), receipt={"backend": "nai", "plugin": PLUGIN_NAME,
-                                                       "response_received": True,
-                                                       "negative_mode": negative_mode,
-                                                       **invocation.outfit_prompt_receipt(prompt, receipt_negative)})
+        model_name = str(result_meta.get("model") or status.get("default_model") or "").strip()
+        receipt = {"backend": "nai", "plugin": PLUGIN_NAME,
+                   "response_received": True,
+                   "negative_mode": negative_mode,
+                   **invocation.outfit_prompt_receipt(prompt, receipt_negative)}
+        if model_name:
+            receipt["model"] = model_name
+        return BackendResult(images=(image,), receipt=receipt)
 
     @staticmethod
     def _sanitize_nai_prompt(prompt):
