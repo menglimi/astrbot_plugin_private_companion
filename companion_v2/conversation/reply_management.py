@@ -61,7 +61,26 @@ class ReplyManagement:
             snapshot = self._snapshot(operator)
             settings = {key.removeprefix(GROUP + "."): value for key, value in snapshot.values.items()}
             if settings_only:
-                return {"settings": settings, "edit_token": snapshot.edit_token}
+                provenance = provenance_of(snapshot, GROUP)
+                window_overrides = (
+                    sorted(field_id.removeprefix(GROUP + ".") for field_id, eff in snapshot.fields.items()
+                           if eff.source is not None and eff.source.layer is ConfigLayer.WINDOW)
+                    if self.target.layer is ConfigLayer.WINDOW else []
+                )
+                shadowed_fields, shadowed_windows = (
+                    shadowed_window_report(self.app.configuration, self.target, GROUP, current_scope=self.scope)
+                    if self.target.layer is ConfigLayer.ROLE else ([], [])
+                )
+                return {
+                    "settings": settings,
+                    "edit_token": snapshot.edit_token,
+                    "scope": self.target.layer.value,
+                    "configuration_layer": self.target.layer.value,
+                    "provenance": provenance,
+                    "shadowed_window_fields": shadowed_fields,
+                    "shadowed_windows": shadowed_windows,
+                    "window_override_fields": window_overrides,
+                }
             recent_limit = settings.get("reply_diagnostic_limit", DIAGNOSTIC_DEFAULTS["reply_diagnostic_limit"])
             participation = {}
             if self.scope.kind is ScopeKind.GROUP:

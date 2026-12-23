@@ -433,7 +433,7 @@ class MultiHostWebAPI:
                 routes.extend((role["reply_api"] + path.removeprefix(REPLY_PREFIX), handler, methods, description)
                               for path, handler, methods, description in ReplyWebAPI(view).routes())
                 routes.extend((role["model_api"] + path.removeprefix(MODEL_PREFIX), handler, methods, description)
-                              for path, handler, methods, description in ModelWebAPI(role_view).routes())
+                              for path, handler, methods, description in ModelWebAPI(role_view, window_controller=view).routes())
                 routes.extend((role["perception_native_api"] + path.removeprefix(NATIVE_PERCEPTION_PREFIX),
                                handler, methods, description)
                               for path, handler, methods, description in NativePerceptionWebAPI(view).routes())
