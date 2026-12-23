@@ -2866,6 +2866,7 @@ class ProactiveContacts:
             plan_turns = extract_multi_turn_history(
                 dialogue,
                 history,
+                last_reply=last_reply,
                 max_turns=int(preferences.values.get("cache_sharing_history_turns", DEFAULT_CACHE_SHARING_HISTORY_TURNS)),
                 timezone_name=preferences.values["quiet_timezone"],
             )
@@ -3302,6 +3303,7 @@ class ProactiveContacts:
                 multi_turns = extract_multi_turn_history(
                     dialogue,
                     history,
+                    last_reply=last_reply,
                     max_turns=cache_turns,
                     timezone_name=preferences.values["quiet_timezone"],
                 )
@@ -4712,6 +4714,7 @@ class ProactiveContacts:
                 extract_multi_turn_history(
                     dialogue,
                     history,
+                    last_reply=last_reply,
                     max_turns=int(
                         preferences.values.get(
                             "cache_sharing_history_turns", DEFAULT_CACHE_SHARING_HISTORY_TURNS,

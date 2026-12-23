@@ -888,10 +888,22 @@ def normalize_multi_turn_messages(turns: Any) -> tuple[tuple[str, str], ...]:
             incoming_norm = _normalize_dedup_text(text)
             if not incoming_norm or incoming_norm == existing_norm:
                 continue
-            existing_lines = {_normalize_dedup_text(line) for line in normalized[-1][1].splitlines()}
-            if incoming_norm in existing_lines:
+            existing_lines = {
+                _normalize_dedup_text(line)
+                for line in normalized[-1][1].splitlines()
+                if _normalize_dedup_text(line)
+            }
+            new_lines = []
+            for raw_line in text.splitlines():
+                line = raw_line.strip()
+                line_norm = _normalize_dedup_text(line)
+                if not line_norm or line_norm in existing_lines:
+                    continue
+                existing_lines.add(line_norm)
+                new_lines.append(line)
+            if not new_lines:
                 continue
-            normalized[-1][1] = normalized[-1][1] + "\n" + text
+            normalized[-1][1] = normalized[-1][1] + "\n" + "\n".join(new_lines)
         else:
             normalized.append([role, text])
     return tuple((role, text) for role, text in normalized)
@@ -933,14 +945,17 @@ def extract_multi_turn_history(
     dialogue: Any = (),
     history: Any = (),
     *,
+    last_reply: Any = None,
     max_turns: int = DEFAULT_CACHE_SHARING_HISTORY_TURNS,
     max_chars: int = MAX_MULTI_TURN_CHARS,
     timezone_name: str | None = None,
 ) -> tuple[tuple[str, str], ...]:
     """Flatten, deduplicate, and strictly alternate chronological ``user``/``assistant`` turns.
 
-    - Merges ``dialogue`` (higher priority) and ``history`` chronologically.
-    - Deduplicates identical or eager-appended proactive messages across both
+    - Merges ``dialogue`` (higher priority), optional ``last_reply`` (the latest
+      foreground assistant reply when excluded from ``dialogue`` for dedup), and
+      ``history`` chronologically.
+    - Deduplicates identical or eager-appended proactive messages across all
       sources (stripping ``【已送达主动消息 · ...】`` prefixes and matching
       within a bounded timestamp window or untimestamped overlap).
     - Splits consecutive unanswered ``assistant`` sends separated by >= 15 minutes
@@ -985,6 +1000,29 @@ def extract_multi_turn_history(
             raw_ts = str(msg.get("received_at") or msg.get("delivered_at") or item.get("delivered_at") or "")
             parsed_utc, orig_tz = _parse_iso_preserving_tz(raw_ts)
             raw_events.append((parsed_utc, orig_tz, raw_ts, 0, seq, role, clean_text, norm_text))
+            seq += 1
+
+    if isinstance(last_reply, Mapping):
+        reply_items = last_reply.get("messages") if isinstance(last_reply.get("messages"), list) else (last_reply,)
+        for msg in reply_items:
+            if not isinstance(msg, Mapping):
+                continue
+            raw_text = str(msg.get("text") or msg.get("content") or "").strip()
+            if not raw_text or raw_text == PROACTIVE_SESSION_START_ANCHOR:
+                continue
+            clean_text = _strip_proactive_marker(raw_text)
+            norm_text = _normalize_dedup_text(clean_text)
+            if not clean_text or not norm_text:
+                continue
+            raw_ts = str(
+                msg.get("delivered_at")
+                or msg.get("sent_at")
+                or msg.get("observed_at")
+                or last_reply.get("delivered_at")
+                or ""
+            )
+            parsed_utc, orig_tz = _parse_iso_preserving_tz(raw_ts)
+            raw_events.append((parsed_utc, orig_tz, raw_ts, 0, seq, "assistant", clean_text, norm_text))
             seq += 1
 
     for item in history or ():
@@ -1071,12 +1109,21 @@ def extract_multi_turn_history(
                 if dt is not None:
                     staged_turns[-1][2] = dt
                 continue
-            existing_lines = {_normalize_dedup_text(line) for line in prev_text.splitlines()}
-            if incoming_norm in existing_lines:
-                if dt is not None:
-                    staged_turns[-1][2] = dt
-                continue
-            staged_turns[-1][1] = prev_text + "\n" + clean_text
+            existing_lines = {
+                _normalize_dedup_text(line)
+                for line in prev_text.splitlines()
+                if _normalize_dedup_text(line)
+            }
+            new_lines = []
+            for raw_line in clean_text.splitlines():
+                line = raw_line.strip()
+                line_norm = _normalize_dedup_text(line)
+                if not line_norm or line_norm in existing_lines:
+                    continue
+                existing_lines.add(line_norm)
+                new_lines.append(line)
+            if new_lines:
+                staged_turns[-1][1] = prev_text + "\n" + "\n".join(new_lines)
             if dt is not None:
                 staged_turns[-1][2] = dt
         else:
