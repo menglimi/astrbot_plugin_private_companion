@@ -536,7 +536,7 @@ select:focus-visible, textarea:focus-visible { outline: 3px solid color-mix(in s
 .member-view-overview[data-tier="important"] { --accent: var(--tier-important); }
 .member-view-overview[data-tier="standard"] { --accent: var(--tier-standard); }
 /* 熟人卡弹窗：覆盖在当前工作区上，不新建页面、不离开上下文 */
-.member-dialog-host { position: fixed; inset: 0; z-index: 60; display: grid; grid-auto-rows: max-content; place-items: center; padding: 28px 20px; background: color-mix(in srgb, var(--ink) 42%, transparent); backdrop-filter: blur(2px); overflow: auto; }
+.member-dialog-host { position: fixed; inset: 0; z-index: 60; display: grid; grid-auto-rows: max-content; place-items: center; padding: 28px 20px; background: color-mix(in srgb, var(--ink) 42%, transparent); overflow: auto; }
 .member-dialog { position: relative; --accent: var(--tier-standard); --accent-soft: color-mix(in srgb, var(--tier-standard) 8%, var(--surface)); display: flex; flex-direction: column; width: min(720px, 100%); max-height: min(86vh, 900px); max-height: min(86dvh, 900px); border: 1px solid var(--line-strong); border-radius: var(--r-xl, 20px); background: var(--surface); box-shadow: 0 24px 60px color-mix(in srgb, var(--ink) 30%, transparent); overflow: hidden; }
 .member-dialog[data-tier="core"] { --accent: var(--tier-core); --accent-soft: var(--gold-soft); }
 .member-dialog[data-tier="important"] { --accent: var(--tier-important); --accent-soft: var(--teal-soft); }
@@ -920,7 +920,7 @@ select:focus-visible, textarea:focus-visible { outline: 3px solid color-mix(in s
 .member-hero-stats { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 .member-hero-stat:first-child { padding-left: 16px; }
 .member-hero-stat:first-child strong { font-size: 20px; letter-spacing: 0; }
-.member-dialog-host { background: var(--backdrop, color-mix(in srgb, var(--ink) 42%, transparent)); backdrop-filter: blur(2px); }
+.member-dialog-host { background: var(--backdrop, color-mix(in srgb, var(--ink) 42%, transparent)); }
 .member-dialog { width: min(820px, 100%); max-height: min(86dvh, 820px); border-radius: var(--r-xl, 20px); }
 .member-dialog::before { display: none; }
 .member-dialog-head { align-items: center; padding: 18px 22px; background: var(--surface); }

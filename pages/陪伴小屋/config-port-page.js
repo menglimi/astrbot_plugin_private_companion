@@ -197,8 +197,8 @@ window.CompanionConfigPortPage = (() => {
 
   function unmount() {
     if (root) {
-      if (boundClick) root.removeEventListener("click", boundClick);
-      if (boundChange) root.removeEventListener("change", boundChange);
+      if (boundClick) root.removeEventListener?.("click", boundClick);
+      if (boundChange) root.removeEventListener?.("change", boundChange);
       root.innerHTML = "";
     }
     boundClick = null; boundChange = null;

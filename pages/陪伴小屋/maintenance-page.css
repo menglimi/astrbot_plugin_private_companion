@@ -1899,9 +1899,13 @@
 
 .maint-token-redesign,
 .maint-cache-panel {
-  --maint-token-series-1:#7f66c8;
-  --maint-token-series-2:var(--t-ok-ink, #2d7a5e);
-  --maint-token-series-3:var(--t-warn-ink, #b37820);
+  --maint-token-series-1:#A17BFF;
+  --maint-token-series-2:#3FE0A6;
+  --maint-token-series-3:#FFC258;
+}
+:root:not([data-theme="night"]):not([data-theme="walnut"]):not([data-theme="dark"]) .maint-cache-panel,
+:root:not([data-theme="night"]):not([data-theme="walnut"]):not([data-theme="dark"]) .maint-token-trend-panel {
+  --maint-token-series-2: var(--t-ok-ink, #1e7f5a);
 }
 .maint-token-redesign {
   --maint-token-series-4:var(--t-warn);

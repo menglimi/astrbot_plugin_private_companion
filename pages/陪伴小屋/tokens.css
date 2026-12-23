@@ -462,9 +462,9 @@
   /* 统一层级阶梯：保证 Toast 永远高于引导/弹层/抽屉/弹窗/吸底保存条与顶部导航，
      消除各页面零散硬编码 z-index: 75–100 把 #toast 盖住的问题。 */
   --z-sticky-header:10;
+  --z-floating-pip:15;
   --z-sticky-savebar:20;
   --z-nav:25;
-  --z-floating-pip:30;
   --z-drawer:40;
   --z-modal:50;
   --z-popover:60;

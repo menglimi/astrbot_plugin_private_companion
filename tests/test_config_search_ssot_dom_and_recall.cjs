@@ -321,9 +321,10 @@ test("Tier 3: multi-mode jump accuracy (temperature, streaming, runtime config k
   if (schemaPaths.has("runtime.tool_result_compaction_preset")) {
     const compaction = findEntry(r => r.entry.field === "runtime.tool_result_compaction_preset");
     assert.ok(compaction);
-    assert.equal(compaction.location.tab, "maintenance");
-    assert.equal(compaction.location.subtab, "cache");
-    assert.doesNotMatch(String(compaction.location.hostConfigHint || ""), /任务槽位上限/);
+    assert.equal(compaction.location.tab, "decision");
+    assert.equal(compaction.location.decisionView, "tempo");
+    assert.equal(compaction.location.cottageControl, true);
+    assert.equal(compaction.location.hostConfigHint, undefined);
   }
 
   if (schemaPaths.has("runtime.group_tool_discovery_enabled")) {

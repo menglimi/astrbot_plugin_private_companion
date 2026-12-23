@@ -5947,6 +5947,7 @@ window.CompanionMaintenancePage = (() => {
       if (saveBtn) saveBtn.disabled = !canSave;
       const resetBtn = root?.querySelector?.("[data-prompt-reset]");
       if (resetBtn) resetBtn.disabled = !canReset;
+      if (!statusEl) render();
       return;
     }
     if (target.matches("[data-system-prompt-draft]")) {

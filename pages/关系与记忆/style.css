@@ -127,7 +127,7 @@ main > *:nth-child(n+4) { animation-delay: .12s; }
   border-radius: var(--r-md, 12px);
   box-shadow: var(--shadow-lift, var(--shadow));
 }
-.gm-confirm-dialog::backdrop { background: var(--backdrop); backdrop-filter: blur(3px); }
+.gm-confirm-dialog::backdrop { background: var(--backdrop); }
 .gm-confirm-dialog h2 { font-size: 18px; line-height: 1.5; margin-bottom: 8px; }
 .gm-confirm-dialog p { color: var(--muted); font-size: 14px; line-height: 1.8; overflow-wrap: anywhere; }
 .gm-confirm-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 24px; }

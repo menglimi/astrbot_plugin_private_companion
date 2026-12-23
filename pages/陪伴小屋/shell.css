@@ -1192,7 +1192,7 @@ body:not(.room-editing) #homeShell[data-away="true"] .stage-region {
   width: min(var(--shell-pip-card-w), var(--role-card-max-width, 100vw));
   height: min(var(--shell-pip-card-h), var(--role-card-max-height, 100dvh));
   gap: 0;
-  z-index: var(--z-floating-pip, 30);
+  z-index: var(--z-floating-pip, 15);
   visibility: visible;
   pointer-events: auto;
   opacity: .96;

@@ -727,7 +727,8 @@ test("移动端搜索弹窗零重叠、全站滚动网格防护、丝滑动效�
   // 3. 触控隐藏键盘提示、防 iOS 自动放大 >=16px、全局 dialog 滚动锁与 viewport-fit=cover
   assert.match(stylesSrc, /@media\(hover:none\),\(pointer:coarse\)\{#searchDialog \.search-hint\{display:none\}\}/);
   assert.match(stylesSrc, /font-size:max\(16px,var\(--fs-body\)\)/);
-  assert.match(stylesSrc, /html:has\(dialog\[open\]\),body:has\(dialog\[open\]\)\{overflow:hidden;overscroll-behavior:none\}/);
+  assert.match(stylesSrc, /html:has\(dialog\[open\]\)\{overflow:hidden;overscroll-behavior:none\}/);
+  assert.doesNotMatch(stylesSrc, /body:has\(dialog\[open\]\)\{overflow:hidden/);
   assert.match(indexHtml, /name="viewport"[^>]*viewport-fit=cover/);
   assert.match(indexHtml, /class="voxel-hint-touch"/);
   // 4. 恢复 --dur-fast / --dur-theme 分级动效：禁止 blanket :root[data-motion] * 拍平

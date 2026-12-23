@@ -506,14 +506,14 @@ window.CompanionLayersPage = (() => {
     mountGen++;
     ticket++;
     lastModalOpener = null;
-    if (typeof document !== "undefined") {
+    if (typeof document !== "undefined" && typeof document.removeEventListener === "function") {
       document.removeEventListener("keydown", onKeydown);
     }
     if (root) {
-      root.removeEventListener("click", onClick);
-      root.removeEventListener("input", onInput);
-      root.removeEventListener("change", onInput);
-      root.removeEventListener("compositionend", onInput);
+      root.removeEventListener?.("click", onClick);
+      root.removeEventListener?.("input", onInput);
+      root.removeEventListener?.("change", onInput);
+      root.removeEventListener?.("compositionend", onInput);
     }
     root = null;
   }
@@ -522,9 +522,9 @@ window.CompanionLayersPage = (() => {
     unmount();
     root = host;
     if (!root) return;
-    root.addEventListener("click", onClick);
-    root.addEventListener("compositionend", onInput);
-    if (typeof document !== "undefined") {
+    root.addEventListener?.("click", onClick);
+    root.addEventListener?.("compositionend", onInput);
+    if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
       document.addEventListener("keydown", onKeydown);
     }
     root.addEventListener("input", onInput);
