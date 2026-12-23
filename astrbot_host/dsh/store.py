@@ -10,17 +10,28 @@ from uuid import uuid4
 from ..fast_toolset import clone_json_value
 
 
+BUSY_TIMEOUT_MS = 5000
+MAX_RECEIPTS = 2000
+MAX_TERMINAL_REPORTS = 1000
+
+
 class BridgeStore:
-    def __init__(self, path):
+    def __init__(self, path, *, max_receipts: int = MAX_RECEIPTS, max_terminal_reports: int = MAX_TERMINAL_REPORTS):
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._max_receipts = max(10, int(max_receipts))
+        self._max_terminal_reports = max(10, int(max_terminal_reports))
         self._revision = 0
         self._bindings_cache: dict[str | None, list[tuple[str, dict]]] = {}
         self._observations_cache: dict[tuple[str, str, str], object] = {}
         self._cache_revision = -1
-        self.db = sqlite3.connect(path, check_same_thread=False)
+        self.db = sqlite3.connect(path, timeout=BUSY_TIMEOUT_MS / 1000.0, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
+        self.db.execute(f"PRAGMA busy_timeout={BUSY_TIMEOUT_MS}")
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA foreign_keys=ON")
+        self.db.execute("PRAGMA synchronous=NORMAL")
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS bindings(owner TEXT NOT NULL, external_id TEXT NOT NULL,
@@ -115,11 +126,44 @@ class BridgeStore:
                 return False
             return True
 
+    def _prune_receipts_locked(self) -> int:
+        count = int(self.db.execute("SELECT COUNT(*) FROM receipts").fetchone()[0] or 0)
+        if count <= self._max_receipts:
+            return 0
+        cur = self.db.execute(
+            """DELETE FROM receipts WHERE rowid NOT IN (
+                   SELECT rowid FROM receipts ORDER BY rowid DESC LIMIT ?
+               )""",
+            (self._max_receipts,),
+        )
+        return max(0, cur.rowcount or 0)
+
+    def _prune_reports_locked(self) -> int:
+        count = int(self.db.execute("SELECT COUNT(*) FROM reports WHERE state != 'pending'").fetchone()[0] or 0)
+        if count <= self._max_terminal_reports:
+            return 0
+        cur = self.db.execute(
+            """DELETE FROM reports WHERE state != 'pending' AND rowid NOT IN (
+                   SELECT rowid FROM reports WHERE state != 'pending' ORDER BY rowid DESC LIMIT ?
+               )""",
+            (self._max_terminal_reports,),
+        )
+        return max(0, cur.rowcount or 0)
+
+    def prune(self) -> dict[str, int]:
+        with self._lock:
+            with self.db:
+                return {
+                    "receipts": self._prune_receipts_locked(),
+                    "reports": self._prune_reports_locked(),
+                }
+
     def finish(self, key, result, *, intent_key=None):
         with self._lock:
             with self.db:
                 self.db.execute("UPDATE receipts SET state='returned', result=? WHERE key IN (?,?)",
                                 (json.dumps(result, ensure_ascii=False), key, intent_key or key))
+                self._prune_receipts_locked()
 
     def enqueue(self, event_id, owner, external_id, payload):
         with self._lock:
@@ -138,6 +182,8 @@ class BridgeStore:
         with self._lock:
             with self.db:
                 self.db.execute("UPDATE reports SET state=? WHERE id=?", (state, event_id))
+                if state != "pending":
+                    self._prune_reports_locked()
 
     def close(self):
         with self._lock:

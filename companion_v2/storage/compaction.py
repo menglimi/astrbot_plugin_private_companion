@@ -54,7 +54,15 @@ def _sqlite_database_bytes(connection) -> int:
     return pages * page_size
 
 
-_SIDECAR_VACUUM_NAMES = ("semantic_catalog", "native_image", "telemetry_archive", "memory_search")
+_SIDECAR_VACUUM_NAMES = (
+    "semantic_catalog",
+    "native_image",
+    "telemetry_archive",
+    "memory_search",
+    "screen_operations",
+    "dsh_bridge",
+    "content_works",
+)
 _DB_LABELS = {
     "main": "主数据库",
     "configuration": "配置数据库",
@@ -62,6 +70,9 @@ _DB_LABELS = {
     "native_image": "生图制品库",
     "telemetry_archive": "冷遥测归档库",
     "memory_search": "记忆检索索引",
+    "screen_operations": "桌面采集记录库",
+    "dsh_bridge": "外部任务桥接库",
+    "content_works": "原创作品内容库",
 }
 FULL_VACUUM_DISK_MULTIPLIER = 2.2
 FULL_VACUUM_DISK_MARGIN_BYTES = 64 * 1024 * 1024
@@ -246,6 +257,35 @@ def _discover_sidecar_paths(
         ):
             if candidate.is_file():
                 paths["native_image"] = candidate
+                break
+
+    for key, candidates in (
+        (
+            "screen_operations",
+            (
+                rt_root / "extensions" / "screen" / "operations.sqlite3",
+                rt_root.parent / "extensions" / "screen" / "operations.sqlite3",
+            ),
+        ),
+        (
+            "dsh_bridge",
+            (
+                rt_root / "dsh" / "bridge.sqlite3",
+                rt_root.parent / "dsh" / "bridge.sqlite3",
+            ),
+        ),
+        (
+            "content_works",
+            (
+                rt_root / "content_v2" / "works.sqlite3",
+                rt_root / "extensions" / "content" / "content_v2" / "works.sqlite3",
+                rt_root.parent / "extensions" / "content" / "content_v2" / "works.sqlite3",
+            ),
+        ),
+    ):
+        for candidate in candidates:
+            if candidate.is_file():
+                paths[key] = candidate
                 break
     return paths
 
