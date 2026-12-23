@@ -116,7 +116,7 @@ class CrossDateDiaryBackfillTests(LifeFixture, unittest.IsolatedAsyncioTestCase)
             observed_at=self.clock.now(),
         )
         with self.runtime.transaction() as conn:
-            conn.execute("DELETE FROM runtime_metadata WHERE key = ?", (self.app.journal_triggers.binding_key(op_id),))
+            conn.execute("DELETE FROM runtime_metadata WHERE key = ?", (f"journal.target.{op_id}",))
 
         before = self.status()
         receipt = next((r for r in before["receipts"] if r.get("operation_id") == op_id), None)
