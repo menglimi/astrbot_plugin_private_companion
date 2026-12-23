@@ -3562,6 +3562,9 @@ async def inject_core_reply_perception_context(event, request, *, native_context
                 ) if wire_details else ""
             except (TypeError, ValueError):
                 text = ""
+        addressee_line = _format_group_addressee_framing(prepared)
+        if addressee_line:
+            perception_parts["group_addressee"] = addressee_line
         if text:
             perception_parts["scene" if use_scene else "context"] = text
             state["_perception_background_injected"] = bool(details.get("companion_background"))
@@ -3570,6 +3573,10 @@ async def inject_core_reply_perception_context(event, request, *, native_context
                 or details.get("image_reference_material") or details.get("private_reply_context")
                 or details.get("astrbot_animated_image_understanding"))
 
+    if "group_addressee" not in perception_parts:
+        addressee_line = _format_group_addressee_framing(prepared)
+        if addressee_line:
+            perception_parts["group_addressee"] = addressee_line
     # Zone C ephemeral <companion_scene> block (CEP v2 external states / activity leases /
     # afterglows + active mobile life signals). Zero bytes when idle; never mutates system_prompt.
     scene_payload: dict[str, Any] = {}
