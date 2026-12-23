@@ -747,10 +747,18 @@ class UnifiedCompanionExtensionAPI:
         )
 
     def unregister_mobile_game_provider(self, token_or_id):
-        return self._extension_bus.unregister_mobile_game_provider(token_or_id)
+        removed = self._extension_bus.unregister_mobile_game_provider(token_or_id)
+        if removed:
+            self._mobile_game.flush_active_matches(reason="provider_unregistered")
+        return removed
 
     def list_mobile_game_providers(self):
         return self._extension_bus.mobile_game_providers.active_providers()
+
+    def notify_mobile_game_event(self, event_kind, payload=None, **kwargs):
+        if getattr(self.controller, "_terminated", False):
+            return {"ok": False, "handled": False, "reason": "host_stopped"}
+        return self._mobile_game.notify_match_event(event_kind, payload, **kwargs)
 
     def register_media_resolver(
         self,
@@ -2605,6 +2613,10 @@ class UnifiedCompanionExtensionAPI:
         return out if isinstance(out, dict) else _empty("target_not_found")
 
     def close_extensions(self):
+        try:
+            self._mobile_game.flush_active_matches(reason="host_shutdown", immediate=True)
+        except Exception:
+            pass
         self._extension_bus.close()
 
     async def companion_whisper(
@@ -3249,6 +3261,19 @@ class UnifiedCompanionExtensionAPI:
         return await self._mobile_game.rematch(session_token, room_id, force=force,
                                                via_mobile_gateway=via_mobile_gateway)
 
+    async def companion_v2_mobile_game_leave(self, session_token, room_id, *, reason="mobile_leave"):
+        return await self._mobile_game.close_room(
+            session_token=session_token,
+            room_id=room_id,
+            reason=reason,
+        )
+
+    def companion_v2_mobile_game_end_by_token(self, access_token, *, reason="proxy_leave"):
+        return self._mobile_game.end_match(access_token=access_token, reason=reason)
+
+    def companion_v2_mobile_game_flush(self, *, reason="gateway_stopped"):
+        return self._mobile_game.flush_active_matches(reason=reason)
+
     def companion_v2_mobile_session_user(self, session_token: str) -> dict[str, str]:
         return self._mobile_together.mobile_session_user(session_token)
 
@@ -3447,6 +3472,7 @@ class UnifiedCompanionExtensionAPI:
                 "submit_proactive_signal",
                 "register_proactive_ability",
                 "get_role_public_identity",
+                "notify_mobile_game_event",
             ],
         }
 
