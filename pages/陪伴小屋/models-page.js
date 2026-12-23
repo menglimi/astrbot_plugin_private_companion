@@ -3640,6 +3640,7 @@ window.CompanionModelsPage = (() => {
       if (!s.fbPop) return;
       if (event.type === "change" && target.value === (s.fbPop.query || "")) return;
       s.fbPop.query = target.value;
+      if (event.isComposing) return;
       s.fbPop.activeIndex = 0;
       if (useLiveDom() && patchFbPopoverInPlace(s)) return;
       const selStart = typeof target.selectionStart === "number" ? target.selectionStart : target.value.length;
@@ -3722,6 +3723,7 @@ window.CompanionModelsPage = (() => {
       render(); return;
     }
     if (target.matches("[data-model-search]")) {
+      if (event.isComposing) return;
       if (event.type === "change" && target.value === (s.query || "")) return;
       const selStart = typeof target.selectionStart === "number" ? target.selectionStart : target.value.length;
       const selEnd = typeof target.selectionEnd === "number" ? target.selectionEnd : selStart;
@@ -6799,6 +6801,7 @@ window.CompanionModelsPage = (() => {
   }
   function ruleInput(s, event) { const t = event.target;
     if (t.matches("[data-model-pol-search]")) {
+      if (event.isComposing) return;
       if (event.type === "change" && t.value === (s.rule.query || "")) return;
       const selStart = typeof t.selectionStart === "number" ? t.selectionStart : t.value.length;
       const selEnd = typeof t.selectionEnd === "number" ? t.selectionEnd : selStart;
@@ -7864,7 +7867,7 @@ window.CompanionModelsPage = (() => {
     destroyFbPortal();
     wsShell = wsMain = wsDock = wsMask = wsDrawer = wsQuotaModalHost = null; overlayWasOpen = false; dockWasOpen = false; dockHadReport = false;
     deferChangeRender = false; deferredRenderPending = false; fbPointerDownInside = false; fbPopComposing = false; fbDragIndex = -1;
-    if (root) { window.CompanionWorkbench.dismissScopeHints(root); root.removeEventListener("input", input); root.removeEventListener("change", input); root.removeEventListener("click", click); root.removeEventListener("pointerdown", handlePointerDown); root.removeEventListener("pointerover", providerHover); root.removeEventListener("pointerout", providerHover); root.removeEventListener("keydown", window.CompanionWorkbench.scopeHintKeydown); root.removeEventListener("focusin", window.CompanionWorkbench.scopeHintReset); root.removeEventListener("focusout", window.CompanionWorkbench.scopeHintReset); }
+    if (root) { window.CompanionWorkbench.dismissScopeHints(root); root.removeEventListener("input", input); root.removeEventListener("change", input); root.removeEventListener("compositionend", input); root.removeEventListener("click", click); root.removeEventListener("pointerdown", handlePointerDown); root.removeEventListener("pointerover", providerHover); root.removeEventListener("pointerout", providerHover); root.removeEventListener("keydown", window.CompanionWorkbench.scopeHintKeydown); root.removeEventListener("focusin", window.CompanionWorkbench.scopeHintReset); root.removeEventListener("focusout", window.CompanionWorkbench.scopeHintReset); }
     if (typeof document !== "undefined" && typeof document.removeEventListener === "function") { document.removeEventListener("keydown", handleKeydown, true); document.removeEventListener("pointerup", handlePointerUp); document.removeEventListener("pointercancel", handlePointerUp); document.removeEventListener("contextmenu", handlePointerAbort); document.removeEventListener("click", handleDocumentClick); }
     if (typeof window !== "undefined" && typeof window.removeEventListener === "function") { window.removeEventListener("resize", handleModelTabsResize); window.removeEventListener("pointerup", handlePointerUp); window.removeEventListener("pointercancel", handlePointerUp); window.removeEventListener("blur", handlePointerAbort); window.removeEventListener("contextmenu", handlePointerAbort); }
     if (state) { quotaWorkbench()?.unmount?.(state.quota); state.fbPop = null; state.loading = false; state.busy = false; state.globalBusy = false; }
@@ -7938,7 +7941,7 @@ window.CompanionModelsPage = (() => {
     }
     states.set(key, state);
     state.sub = options.sub === "pol" ? "pol" : "cfg";
-    root.addEventListener("input", input); root.addEventListener("change", input); root.addEventListener("click", click); root.addEventListener("pointerdown", handlePointerDown); root.addEventListener("pointerover", providerHover); root.addEventListener("pointerout", providerHover); root.addEventListener("keydown", window.CompanionWorkbench.scopeHintKeydown); root.addEventListener("focusin", window.CompanionWorkbench.scopeHintReset); root.addEventListener("focusout", window.CompanionWorkbench.scopeHintReset);
+    root.addEventListener("input", input); root.addEventListener("change", input); root.addEventListener("compositionend", input); root.addEventListener("click", click); root.addEventListener("pointerdown", handlePointerDown); root.addEventListener("pointerover", providerHover); root.addEventListener("pointerout", providerHover); root.addEventListener("keydown", window.CompanionWorkbench.scopeHintKeydown); root.addEventListener("focusin", window.CompanionWorkbench.scopeHintReset); root.addEventListener("focusout", window.CompanionWorkbench.scopeHintReset);
     if (typeof document !== "undefined" && typeof document.addEventListener === "function") { document.addEventListener("keydown", handleKeydown, true); document.addEventListener("pointerup", handlePointerUp); document.addEventListener("pointercancel", handlePointerUp); document.addEventListener("contextmenu", handlePointerAbort); document.addEventListener("click", handleDocumentClick); }
     if (typeof window !== "undefined" && typeof window.addEventListener === "function") { window.addEventListener("resize", handleModelTabsResize, { passive: true }); window.addEventListener("pointerup", handlePointerUp); window.addEventListener("pointercancel", handlePointerUp); window.addEventListener("blur", handlePointerAbort); window.addEventListener("contextmenu", handlePointerAbort); }
     render();

@@ -11,6 +11,7 @@
   const queue = [];
   let active = null;
   let busy = false;
+  let lastOpener = null;
 
   if (!dialog || !title || !message || !cancel || !accept || typeof dialog.showModal !== "function") {
     window.CompanionConfirm = () => Promise.resolve(false);
@@ -19,6 +20,9 @@
 
   function showNext() {
     if (active || !queue.length) return;
+    if (!lastOpener && document.activeElement && document.activeElement !== document.body) {
+      lastOpener = document.activeElement;
+    }
     active = queue.shift();
     title.textContent = active.options.title;
     message.textContent = active.options.message;
@@ -56,6 +60,13 @@
     const request = active;
     active = null;
     dialog.close(confirmed ? "confirm" : "cancel");
+    if (!queue.length) {
+      const opener = lastOpener;
+      lastOpener = null;
+      if (opener?.isConnected && typeof opener.focus === "function") {
+        try { opener.focus({preventScroll: true}); } catch {}
+      }
+    }
     request.resolve(confirmed);
     Promise.resolve().then(showNext);
   }

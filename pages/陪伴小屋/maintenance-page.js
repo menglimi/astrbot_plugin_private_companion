@@ -1133,7 +1133,7 @@ window.CompanionMaintenancePage = (() => {
   }
 
   function promptEditorMarkup(task) {
-    if (!task) return '<div class="maint-prompt-editor-empty"><i data-lucide="list-checks"></i><strong>选择一个任务</strong><span>从左侧目录选择要调整的 V2 模型任务。</span></div>';
+    if (!task) return '<div class="maint-prompt-editor-empty"><i data-lucide="list-checks"></i><strong>选择一个任务</strong><span>从左侧目录选择要调整的模型任务。</span></div>';
     const selectedTask = task;
     task = promptEditTarget(task);
     const dirty = promptDirty();
@@ -1147,10 +1147,10 @@ window.CompanionMaintenancePage = (() => {
     const inheritedSource = task.promptField?.inherited_source || "default";
     const metadata = '<details class="maint-prompt-default"><summary>配置来源与版本</summary><dl class="maint-prompt-meta"><div><dt>任务键</dt><dd><code>' + escapeHtml(task.kind) + '</code></dd></div><div><dt>当前来源</dt><dd><code>' + escapeHtml(source) + '</code></dd></div><div><dt>' + (task.sectionKey === "task_prompt" ? "角色级继承来源" : "上级继承来源") + '</dt><dd><code>' + escapeHtml(inheritedSource) + '</code></dd></div><div><dt>内置版本</dt><dd><code>v' + escapeHtml(task.promptVersion) + '</code></dd></div><div><dt>版本令牌</dt><dd><code>' + (state.promptEditToken ? escapeHtml(state.promptEditToken.slice(0, 12)) + "…" : "未读取") + '</code></dd></div></dl></details>';
     const dynamicFields = task.dynamicFields.length
-      ? '<div class="maint-prompt-dynamics"><div class="maint-prompt-subhead"><strong>动态字段</strong><span>由 V2 运行端注入</span></div><div class="maint-prompt-dynamic-list">' +
+      ? '<div class="maint-prompt-dynamics"><div class="maint-prompt-subhead"><strong>动态字段</strong><span>由陪伴运行端注入</span></div><div class="maint-prompt-dynamic-list">' +
         task.dynamicFields.map(field => '<div><code>{{' + escapeHtml(field.name) + '}}</code><span>' + escapeHtml(field.description) + '</span></div>').join("") + '</div></div>'
       : '<div class="maint-prompt-dynamics"><div class="maint-prompt-subhead"><strong>动态字段</strong><span>当前正文未声明模板变量</span></div><p>' +
-        (task.execution_path === "astrbot_core" ? "AstrBot 提供当前人格和会话历史，V2 附加获准的陪伴背景；本页不读取单次消息。" :
+        (task.execution_path === "astrbot_core" ? "AstrBot 提供当前人格和会话历史，陪伴插件附加获准的陪伴背景；本页不读取单次消息。" :
           "运行时上下文由任务运行端注入，本页不会展示消息正文或动态值。") + '</p></div>';
     const header = '<div class="maint-prompt-editor-head"><div class="maint-prompt-task-identity"><div class="maint-prompt-task-meta"><span>' + escapeHtml(task.group) + '</span><code>' + escapeHtml(task.kind) + '</code></div><h4>' + escapeHtml(task.label) + '</h4><p>' + escapeHtml(task.description) + '</p></div><span class="maint-prompt-badge" data-state="' + (task.customized ? "custom" : "default") + '"><i data-lucide="' + (task.customized ? "circle-check" : "circle-dot") + '"></i><span>' + (task.customized ? "已自定义" : "继承默认") + '</span></span></div>';
     const tabs = promptViewMarkup();
@@ -1171,7 +1171,7 @@ window.CompanionMaintenancePage = (() => {
       (state.promptStale ? '<button type="button" class="maint-prompt-secondary" data-prompt-discard ' + (state.promptReloading ? 'disabled' : '') + '><i data-lucide="rotate-ccw"></i><span>' + (state.promptReloading ? "正在读取最新配置" : "以最新配置重载") + '</span></button>' : '') +
       '<button type="button" class="maint-prompt-secondary" data-prompt-reset title="' + "恢复上级继承值" + '" ' + (canReset ? '' : 'disabled') + '><i data-lucide="rotate-ccw"></i><span>恢复继承值</span></button><button type="button" class="maint-prompt-primary" data-prompt-save ' + (canSave ? '' : 'disabled') + '><i data-lucide="save"></i><span>' + (state.promptSaving ? "正在保存" : "保存提示词") + '</span></button></div></div>' +
       metadata +
-      '<details class="maint-prompt-default"><summary>查看内置默认模板</summary><section class="maint-prompt-preview" aria-label="模型任务内置默认提示"><div class="maint-prompt-subhead"><strong>模型任务内置默认提示</strong><span>V2 运行端 · v' + escapeHtml(task.promptVersion) + '</span></div><pre>' + escapeHtml(task.builtinPromptAvailable ? task.builtinPrompt || "（内置任务提示为空）" : "（内置提示未返回）") + '</pre></section></details>' +
+      '<details class="maint-prompt-default"><summary>查看内置默认模板</summary><section class="maint-prompt-preview" aria-label="模型任务内置默认提示"><div class="maint-prompt-subhead"><strong>模型任务内置默认提示</strong><span>陪伴运行端 · v' + escapeHtml(task.promptVersion) + '</span></div><pre>' + escapeHtml(task.builtinPromptAvailable ? task.builtinPrompt || "（内置任务提示为空）" : "（内置提示未返回）") + '</pre></section></details>' +
       (task.sectionKey === "task_prompt" ? dynamicFields + '<details class="maint-prompt-default"><summary>运行时提示组成</summary>' + promptCompositionMarkup(selectedTask) + '</details>' : ""));
   }
 
@@ -1180,7 +1180,7 @@ window.CompanionMaintenancePage = (() => {
     reconcilePromptState();
     const selected = promptSelectedTask();
     const visible = promptVisibleTasks(tasks);
-    const empty = !state.modelStatus ? "正在读取模型任务目录……" : !tasks.length ? "当前没有可管理的 V2 模型任务。" : !visible.length ? "当前筛选下没有匹配的任务。" : "";
+    const empty = !state.modelStatus ? "正在读取模型任务目录……" : !tasks.length ? "当前没有可管理的模型任务。" : !visible.length ? "当前筛选下没有匹配的任务。" : "";
     const customizedCount = tasks.filter(task => task.customized).length;
     const taskRows = visible.map(task => '<button type="button" class="maint-prompt-task' + (task.kind === state.promptSelectedKind ? ' is-active' : '') + '" data-prompt-task="' + escapeHtml(task.kind) + '" aria-pressed="' + (task.kind === state.promptSelectedKind) + '" title="' + escapeHtml(task.description) + '" ' + (state.promptSaving ? 'disabled' : '') + '><span class="maint-prompt-task-copy"><strong>' + escapeHtml(task.label) + '</strong><small>' + escapeHtml(task.description) + '</small><code>' + escapeHtml(task.kind) + '</code></span><span class="maint-prompt-task-state" data-state="' + (task.customized ? 'custom' : 'default') + '"><i aria-hidden="true"></i><small>' + (task.customized ? '已自定义' : '默认') + '</small></span></button>').join("");
     return '<section class="maint-prompt-section" aria-labelledby="maint-prompt-heading"><div class="maint-panel-heading"><div><span class="maint-eyebrow">运行配置</span><h3 id="maint-prompt-heading">任务提示词</h3><p class="maint-scope-note"><i data-lucide="shield-check"></i>角色默认</p></div><div class="maint-prompt-summary"><span><strong>' + tasks.length + '</strong> 个任务</span><span><strong>' + customizedCount + '</strong> 个已自定义</span><button type="button" class="maint-text-action" data-maint-nav="system-prompts">系统提示词</button></div></div><div class="maint-prompt-workspace"><aside class="maint-prompt-catalog" aria-label="任务提示词目录"><div class="maint-prompt-catalog-tools"><label><i data-lucide="search"></i><span class="sr-only">搜索任务</span><input type="search" data-prompt-search value="' + escapeHtml(state.promptQuery) + '" placeholder="搜索任务或提示内容" ' + (state.promptSaving ? 'disabled' : '') + '></label><div class="maint-prompt-mode" role="group" aria-label="提示词状态筛选"><button type="button" data-prompt-mode="all" aria-pressed="' + (state.promptMode === 'all') + '" class="' + (state.promptMode === 'all' ? 'is-active' : '') + '" ' + (state.promptSaving ? 'disabled' : '') + '>全部</button><button type="button" data-prompt-mode="customized" aria-pressed="' + (state.promptMode === 'customized') + '" class="' + (state.promptMode === 'customized' ? 'is-active' : '') + '" ' + (state.promptSaving ? 'disabled' : '') + '>已自定义</button></div></div><nav class="maint-prompt-groups" aria-label="任务分组">' + promptGroupMarkup(tasks) + '</nav><div class="maint-prompt-task-list">' + (empty ? '<div class="maint-prompt-list-state">' + escapeHtml(empty) + '</div>' : taskRows) + '</div></aside><section class="maint-prompt-editor" aria-label="提示词编辑器">' + promptEditorMarkup(selected) + '</section></div></section>';
@@ -5915,6 +5915,7 @@ window.CompanionMaintenancePage = (() => {
     if (!state) return;
     if (target.matches("[data-log-query]")) { state.logQuery = target.value || ""; return; }
     if (target.matches("[data-prompt-search]")) {
+      if (event.isComposing) return;
       const selection = [target.selectionStart, target.selectionEnd];
       state.promptQuery = target.value || "";
       render();
@@ -5925,14 +5926,27 @@ window.CompanionMaintenancePage = (() => {
     }
     if (target.matches("[data-prompt-draft]")) {
       if (state.promptSaving || state.promptReloading) return;
-      const selection = [target.selectionStart, target.selectionEnd];
       state.promptDraft = normalizePrompt(target.value);
       state.promptMessage = "";
       state.promptMessageKind = "";
-      render();
-      const replacement = root?.querySelector?.("[data-prompt-draft]");
-      replacement?.focus?.();
-      if (selection.every(Number.isInteger)) replacement?.setSelectionRange?.(...selection);
+      const selected = promptSelectedTask();
+      const task = selected ? promptEditTarget(selected) : null;
+      const dirty = promptDirty();
+      const overLimit = state.promptDraft.length > PROMPT_LIMIT;
+      const canSave = Boolean(task) && dirty && !state.promptSaving && !state.promptStale && !overLimit && Boolean(state.promptEditToken);
+      const canReset = Boolean(task) && !state.promptSaving && !state.promptReloading && !state.promptStale && (task.customized || dirty);
+      const statusEl = root?.querySelector?.(".maint-prompt-status");
+      if (statusEl) {
+        statusEl.dataset.state = state.promptStale ? "warn" : dirty ? "dirty" : "ok";
+        const msgEl = statusEl.querySelector("span");
+        if (msgEl) msgEl.textContent = state.promptStale ? "配置已过期，请重新读取后再保存。" : dirty ? "有未保存更改" : task?.customized ? "已自定义提示" : "使用内置默认值";
+        const countEl = statusEl.querySelector("b");
+        if (countEl) countEl.textContent = number(state.promptDraft.length) + " / " + PROMPT_LIMIT + " 字";
+      }
+      const saveBtn = root?.querySelector?.("[data-prompt-save]");
+      if (saveBtn) saveBtn.disabled = !canSave;
+      const resetBtn = root?.querySelector?.("[data-prompt-reset]");
+      if (resetBtn) resetBtn.disabled = !canReset;
       return;
     }
     if (target.matches("[data-system-prompt-draft]")) {
@@ -5973,6 +5987,7 @@ window.CompanionMaintenancePage = (() => {
       return;
     }
     if (!target.matches("[data-call-search]")) return;
+    if (event.isComposing) return;
     const selection = [target.selectionStart, target.selectionEnd];
     state.callQuery = target.value || "";
     state.showAllCalls = Boolean(state.callQuery);
@@ -6041,6 +6056,7 @@ window.CompanionMaintenancePage = (() => {
       root.removeEventListener("click", click);
       root.removeEventListener("change", change);
       root.removeEventListener("input", input);
+      root.removeEventListener("compositionend", input);
       root.removeEventListener("pointerover", cachePartHover);
       root.removeEventListener("pointerout", cachePartHover);
     }
@@ -6099,6 +6115,7 @@ window.CompanionMaintenancePage = (() => {
     root.addEventListener("click", click);
     root.addEventListener("change", change);
     root.addEventListener("input", input);
+    root.addEventListener("compositionend", input);
     root.addEventListener("pointerover", cachePartHover);
     root.addEventListener("pointerout", cachePartHover);
     window.addEventListener?.("companion:scope-changed", onScopeChanged);

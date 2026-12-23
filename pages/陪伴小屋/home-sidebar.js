@@ -308,8 +308,19 @@ window.CompanionHomeSidebar = (() => {
     sleepRest: "休息|入睡|睡着|睡眠中",
     sleepAwake: "清醒|精神饱满|已醒|醒着",
     busyPos: `${BUSY_POS_CORE}|^忙$`,
-    busyNeg: `${BUSY_POS_CORE}|(?<!帮|急|匆|慌|连)忙`,
+    busyNeg: `${BUSY_POS_CORE}|忙`,
   };
+  const BUSY_FALSE_PREFIX_RE = /[帮急匆慌连]$/;
+  const COMPILED_NEGATION_PATTERNS = new Map();
+  function compiledPatterns(posSource, negSource) {
+    const cacheKey = posSource + "\u0000" + negSource;
+    let entry = COMPILED_NEGATION_PATTERNS.get(cacheKey);
+    if (!entry) {
+      entry = { posPattern: new RegExp(posSource), tokenPattern: new RegExp(negSource, "g"), checkBusyPrefix: negSource === STATUS_PATTERNS.busyNeg };
+      COMPILED_NEGATION_PATTERNS.set(cacheKey, entry);
+    }
+    return entry;
+  }
   function collectMatches(regex, source) {
     regex.lastIndex = 0;
     const list = [];
@@ -334,8 +345,7 @@ window.CompanionHomeSidebar = (() => {
   function analyzeNegation(raw, posSource, negSource = posSource) {
     const value = text(raw);
     if (!value) return {hasPositive:false, hasNegated:false, hasUncertain:false};
-    const posPattern = new RegExp(posSource);
-    const tokenPattern = new RegExp(negSource, "g");
+    const { posPattern, tokenPattern, checkBusyPrefix } = compiledPatterns(posSource, negSource);
     let hasPositive = false, hasNegated = false, hasUncertain = false;
     for (const part of value.split(CLAUSE_SPLIT)) {
       const clause = part.trim();
@@ -346,6 +356,9 @@ window.CompanionHomeSidebar = (() => {
       const uncertainNegs = collectMatches(UNCERTAIN_NEGATOR, clause);
       const tokens = collectMatches(tokenPattern, clause);
       for (const tok of tokens) {
+        if (checkBusyPrefix && tok.text === "忙" && tok.start > 0 && BUSY_FALSE_PREFIX_RE.test(clause.slice(0, tok.start))) {
+          continue;
+        }
         const suffix = clause.slice(tok.end);
         const isExactClause = tok.start === 0 && tok.end === clause.length;
         const matchesPos = posPattern.test(isExactClause ? tok.text : ` ${tok.text} `);

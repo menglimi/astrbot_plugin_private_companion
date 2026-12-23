@@ -150,7 +150,7 @@
     <script defer src="confirmation-dialog.js?v=29af9be97cf0"></script>
     <script defer src="auto-scroll-loader.js?v=ff0b7a16ed6c"></script>
     <script defer src="native-extension-management.js?v=8fd9bbbfc318"></script>
-    <script defer src="local-qr-svg.js"></script>
+    <script defer src="local-qr-svg.js?v=000000000000"></script>
     <script defer src="native-extension-panel.js?v=6946389c573d"></script>
     <script defer src="self-relationship.js?v=935faac0d205"></script>
     <script defer src="home-environment.js?v=70ab4d9c7275"></script>
@@ -377,11 +377,11 @@
         <button class="shell-nav-link help-entry" type="button" data-shell-section="help" title="我有问题">
           <i data-lucide="message-circle-question" aria-hidden="true"></i><strong>我有问题</strong>
         </button>
-        <button class="shell-nav-link" id="searchButton" aria-label="搜索功能与内容" title="搜索 · Ctrl / ⌘ K"><i data-lucide="search"></i><span>搜索</span></button>
+        <button class="shell-nav-link" id="searchButton" type="button" aria-label="搜索功能与内容" title="搜索 · Ctrl / ⌘ K"><i data-lucide="search" aria-hidden="true"></i><span>搜索</span></button>
         <!-- 「全部功能」浮层：小屏上左栏是一条可横滑的图标条，一次看不全；
              这个按钮把同一份导航以网格铺开。分组与标签都取自左栏（见 shell.js），
              不再维护第二套名字。 -->
-        <button class="shell-nav-link" data-open-navigation aria-haspopup="dialog" title="全部功能"><i data-lucide="layout-grid"></i><span>全部功能</span></button>
+        <button class="shell-nav-link" type="button" data-open-navigation aria-haspopup="dialog" title="全部功能"><i data-lucide="layout-grid" aria-hidden="true"></i><span>全部功能</span></button>
       </div>
     </nav>
     <div class="shell-body">
@@ -404,16 +404,16 @@
             <!-- 镜头复位与家具布置常驻场景右上角：它们只作用于小屋本身，
                  放进容器才不会在速览条移到下方后显得无处安放。 -->
             <div class="stage-overlay home-only">
-              <button class="stage-overlay-button" data-voxel-reset title="镜头复位，回到小屋全景"><i data-lucide="rotate-ccw"></i>重置</button>
-              <button class="stage-overlay-button" data-detail="arrange" title="布置房间"><i data-lucide="armchair"></i>布置</button>
-              <button class="stage-overlay-button" data-room-animation title="角色动画与模板库"><i data-lucide="person-standing"></i>角色</button>
+              <button class="stage-overlay-button" type="button" data-voxel-reset title="镜头复位，回到小屋全景"><i data-lucide="rotate-ccw" aria-hidden="true"></i>重置</button>
+              <button class="stage-overlay-button" type="button" data-detail="arrange" title="布置房间"><i data-lucide="armchair" aria-hidden="true"></i>布置</button>
+              <button class="stage-overlay-button" type="button" data-room-animation title="角色动画与模板库"><i data-lucide="person-standing" aria-hidden="true"></i>角色</button>
             </div>
           </div>
           <div class="voxel-room" data-voxel-room role="group" aria-label="可旋转、可点选家具的体素小屋"></div>
           <!-- 缩略态不再另放一颗「回到小屋」：小屋本身可点、可聚焦（app.js 给它
                role=button 与 aria-label），面板标题栏里也有一颗带文字的。
                原来这里第三颗按钮压在 196×118 的画中画上，三个入口说同一件事。 -->
-          <div class="voxel-hint home-only"><i data-lucide="mouse"></i><span class="voxel-hint-desktop">拖动旋转 · 滚轮缩放 · 点击家具查看 · 长按抱起角色</span><span class="voxel-hint-touch">单指旋转 · 双指缩放 · 点家具查看 · 长按抱起角色</span></div>
+          <div class="voxel-hint home-only"><i data-lucide="mouse" aria-hidden="true"></i><span class="voxel-hint-desktop">拖动旋转 · 滚轮缩放 · 点击家具查看 · 长按抱起角色</span><span class="voxel-hint-touch">单指旋转 · 双指缩放 · 点家具查看 · 长按抱起角色</span></div>
         </div>
         <div class="stage-furniture-strip home-only" id="stageFurniture" aria-label="小屋家具"></div>
         <button class="stage-role-card-handle" type="button" data-role-card-handle hidden aria-label="展开小屋卡片" title="点击展开小屋卡片">
@@ -474,7 +474,7 @@
     <div id="searchResults" class="search-results" role="listbox" aria-label="搜索结果"></div><div class="search-hint"><span class="search-hint-keys"><span class="search-hint-item"><kbd>↑</kbd><kbd>↓</kbd> 选择</span><span class="search-hint-sep" aria-hidden="true">·</span><span class="search-hint-item"><kbd>Enter</kbd> 打开</span><span class="search-hint-sep search-hint-extra" aria-hidden="true">·</span><span class="search-hint-item search-hint-extra"><kbd>Alt+Enter</kbd> 直切</span><span class="search-hint-sep search-hint-extra" aria-hidden="true">·</span><span class="search-hint-item search-hint-extra"><kbd>Shift+Enter</kbd> 灵动对比</span><span class="search-hint-sep search-hint-extra" aria-hidden="true">·</span><span class="search-hint-item search-hint-extra"><kbd>Tab</kbd> 切范围</span></span><span class="search-hint-esc" title="Tab 切范围 · Alt+Enter 直改显示偏好 · Shift+Enter 打开灵动升级对比 · Esc 清空或关闭"><kbd>Esc</kbd> 关闭</span></div>
   </dialog>
   <dialog id="navigationDialog" class="navigation-dialog" aria-labelledby="navigationTitle">
-    <header class="navigation-dialog-head"><h1 id="navigationTitle">全部功能</h1><button class="icon-button" data-close-navigation aria-label="关闭导航"><i data-lucide="x"></i></button></header>
+    <header class="navigation-dialog-head"><h2 id="navigationTitle">全部功能</h2><button class="icon-button" type="button" data-close-navigation aria-label="关闭导航"><i data-lucide="x" aria-hidden="true"></i></button></header>
     <div id="navigationList" class="navigation-list"></div>
   </dialog>
   <div id="toast" role="status" aria-live="polite"></div>

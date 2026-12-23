@@ -6277,6 +6277,7 @@ function renderConfigEditors(){
       role_profile:{presentation:'journal',sectionTabPrefix:'self-chapter-',initialSection:selfProfileSection,navigationLimit:9}
     });
     configEditorMounts.push(roleProfileConfigMount);
+    window.CompanionRoleProfileTransfer?.refresh?.();
   }
   if($('#relationshipProfileConfigWorkspace')){
     mountSelfRelationshipEditor($('#relationshipProfileConfigWorkspace'));
