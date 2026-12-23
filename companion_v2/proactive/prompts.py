@@ -778,7 +778,8 @@ FOLLOW_USER_TIMEZONE_INSTRUCTION = (
 
 TIMING_ANCHOR_INSTRUCTION = (
     "时间间隔区分 recent_timing 中的真实私聊（minutes_since_latest_dialogue）与上次主动发送（minutes_since_latest_proactive）："
-    "勿把刚发的主动气泡误当刚聊完，也勿将 UTC +00:00 误作本地钟点；私聊比 role_state 更新时以最新对话为准。"
+    "勿把刚发的主动气泡误当刚聊完，也勿将 UTC +00:00 误作本地钟点；"
+    "私聊比 role_state 更新时以最新对话为准，近期自述地点与去向同时优先于 daily_schedule，切场须留自然过渡。"
 )
 
 
