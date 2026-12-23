@@ -3377,6 +3377,55 @@ class MultiHostSession:
                     pass
             return captured
 
+    def notify_active_reply_wakeup(self, context, *, now=None, explicit_awake: bool = False):
+        """Notify the canonical physiological state coordinator when an active reply is delivered."""
+        if context is None:
+            return None
+        life_runtime = getattr(self, "life_runtime", None)
+        if life_runtime is None:
+            life_runtime = getattr(getattr(self, "application", None), "life_runtime", None)
+        notifier = getattr(life_runtime, "notify_active_reply_wakeup", None)
+        if not callable(notifier):
+            return None
+        at = now if now is not None else self.now()
+        try:
+            result = notifier(context, at, explicit_awake=explicit_awake)
+            if asyncio.iscoroutine(result) or hasattr(result, "__await__"):
+                try:
+                    loop = asyncio.get_running_loop()
+                    tasks = getattr(self, "_background_tasks", None)
+                    if tasks is None:
+                        tasks = set()
+                        self._background_tasks = tasks
+                    task = loop.create_task(result, name="companion-v2:active-reply-wakeup")
+                    tasks.add(task)
+
+                    def _reap(done: asyncio.Task) -> None:
+                        tasks.discard(done)
+                        if done.cancelled():
+                            return
+                        exc = done.exception()
+                        if exc is not None:
+                            logger.debug(
+                                "[CompanionV2] 生理状态异步唤醒回调失败 error_type=%s",
+                                type(exc).__name__,
+                            )
+
+                    task.add_done_callback(_reap)
+                except RuntimeError:
+                    if hasattr(result, "close"):
+                        result.close()
+                return None
+            return result
+        except TypeError:
+            try:
+                return notifier(context, at)
+            except Exception as error:
+                logger.debug("[CompanionV2] 生理状态唤醒回调跳过 error_type=%s", type(error).__name__)
+                return None
+        except Exception as error:
+            logger.debug("[CompanionV2] 生理状态唤醒回调跳过 error_type=%s", type(error).__name__)
+            return None
     def try_steer_inflight_turn(
         self,
         event,

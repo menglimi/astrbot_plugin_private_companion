@@ -124,6 +124,7 @@ class TurnSemanticsBus:
         self._lock = threading.RLock()
         self._turns: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._subscribers: dict[str, tuple[str, Callable[[dict[str, Any]], Any]]] = {}
+        self._background_tasks: set[asyncio.Task] = set()
         self._closed = False
         if install and host_context is not None:
             try:
@@ -211,7 +212,22 @@ class TurnSemanticsBus:
                 if inspect.isawaitable(res):
                     try:
                         loop = asyncio.get_running_loop()
-                        loop.create_task(res)
+                        task = loop.create_task(res, name=f"companion-v2:turn-semantics:{sub_id}")
+                        self._background_tasks.add(task)
+
+                        def _reap(done: asyncio.Task, sid: str = sub_id) -> None:
+                            self._background_tasks.discard(done)
+                            if done.cancelled():
+                                return
+                            exc = done.exception()
+                            if exc is not None:
+                                logger.debug(
+                                    "[CompanionV2] turn.semantics_resolved async subscriber=%s failed: %s",
+                                    sid,
+                                    type(exc).__name__,
+                                )
+
+                        task.add_done_callback(_reap)
                     except RuntimeError:
                         if inspect.iscoroutine(res):
                             res.close()
@@ -241,6 +257,10 @@ class TurnSemanticsBus:
             self._closed = True
             self._turns.clear()
             self._subscribers.clear()
+        for task in tuple(self._background_tasks):
+            if not task.done():
+                task.cancel()
+        self._background_tasks.clear()
         if self.host_context is not None and getattr(self.host_context, TURN_SEMANTICS_BUS_ATTRIBUTE, None) is self:
             try:
                 delattr(self.host_context, TURN_SEMANTICS_BUS_ATTRIBUTE)

@@ -198,9 +198,11 @@ class ImageReviewFallback:
 
     def description(self, part_id):
         """The installed fallback decision, for diagnostics and management."""
-        row = self._row(part_id)
-        if row is None or row["fallback_json"] is None:
+        document = self.messages.image_review.fallback_document(part_id)
+        if document is None:
             return None
-        document = json.loads(row["fallback_json"])
-        return {"delivery_id": row["fallback_delivery_id"], "manifest": document["manifest"],
-                "destination": document["destination"]}
+        return {
+            "delivery_id": document.get("delivery_id"),
+            "manifest": document["manifest"],
+            "destination": document["destination"],
+        }
