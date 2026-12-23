@@ -5033,6 +5033,37 @@ window.CompanionModelsPage = (() => {
       tone: rate >= 90 ? "g" : rate >= 60 ? "a" : "r",
     };
   }
+  function layaAstrbotProviderOptions(l, selectedId = "") {
+    const astrbotDecision = l.data?.astrbot_decision || null;
+    const astrbotProviders = Array.isArray(astrbotDecision?.providers) ? astrbotDecision.providers : [];
+    const astrbotDefaultId = astrbotDecision?.default_provider_id || "";
+    const chosen = String(selectedId || "").trim();
+    const astrbotMissing = Boolean(chosen && astrbotProviders.length && !astrbotProviders.some(p => p.id === chosen));
+    return [
+      ["", astrbotDefaultId ? `跟随 AstrBot 默认提供商（当前：${astrbotDefaultId}）` : "跟随 AstrBot 默认提供商"],
+      ...astrbotProviders.map(p => [p.id, `${p.id}${p.model ? " · " + p.model : ""}${p.is_default ? "（默认）" : ""}`]),
+      ...(astrbotMissing ? [[chosen, `${chosen} · 当前未加载`]] : []),
+    ];
+  }
+  function layaFallbackConnFieldsMarkup(l) {
+    const fallbackMode = String(l.draft?.fallback_mode || "");
+    if (fallbackMode === "astrbot") {
+      return layaSelect(
+        l,
+        "fallback_astrbot_provider_id",
+        "备用 AstrBot 判断提供商",
+        "主通道触发熔断或超时时自动切换到此判断提供商",
+        layaAstrbotProviderOptions(l, l.draft?.fallback_astrbot_provider_id || ""),
+      );
+    }
+    if (fallbackMode) {
+      return `${layaField(l, "fallback_endpoint", "备用服务地址", "主通道故障时自动接管；同样支持末尾 / 原路径直连")}${layaField(l, "fallback_api_key", "备用 API Key", l.data?.fallback_api_key_set ? "已配置；留空保留现有密钥" : "按备用服务端要求填写", "password")}${layaField(l, "fallback_remote_model", "备用判断模型名", "留空沿用该协议默认模型名")}`;
+    }
+    return "";
+  }
+  function layaProxyBadgeMarkup(l) {
+    return layaProxyValue(l) ? '<span class="model-pill ok">经代理</span>' : '<span class="model-pill">直连</span>';
+  }
   function layaPane(s) { const l = s.laya, context = layaContextMarkup(); if (!l.data) return `<div class="model-subpane model-laya-pane">${context}<div class="model-card"><p class="model-empty">${esc(l.notice || "正在读取 Laya 配置…")}</p></div></div>`;
     const dirty = layaDirty(l), installed = l.data.package_installed, mode = l.draft?.mode || l.data.mode;
     const fmt = l.draft?.request_format || l.data.request_format;
@@ -5053,8 +5084,7 @@ window.CompanionModelsPage = (() => {
       : "Cloudflare Workers AI";
     /* 三段式：用途 / 留空=直连 / 示例，旁边再给一个一眼可见的状态徽章。 */
     const proxyHint = "可选，仅 Laya 判断请求使用；留空表示直连；示例 http://127.0.0.1:7890";
-    const proxyBadge = layaProxyValue(l)
-      ? '<span class="model-pill ok">经代理</span>' : '<span class="model-pill">直连</span>';
+    const proxyBadge = `<span data-laya-proxy-badge style="display:contents">${layaProxyBadgeMarkup(l)}</span>`;
     const activeAstrbotObj = astrbotProviders.find(p => p.id === (selectedAstrbotId || astrbotDefaultId));
     const activeModelKpi = mode === "astrbot"
       ? (activeAstrbotObj ? (activeAstrbotObj.model || activeAstrbotObj.id) : (selectedAstrbotId || astrbotDefaultId || "跟随 AstrBot 默认"))
@@ -5078,11 +5108,7 @@ window.CompanionModelsPage = (() => {
       ["workers_ai", "Cloudflare Workers AI"],
       ["gemini_decision", "Google Gemini Decision (gemini-decision-1)"],
     ];
-    const astrbotProviderOptions = [
-      ["", astrbotDefaultId ? `跟随 AstrBot 默认提供商（当前：${astrbotDefaultId}）` : "跟随 AstrBot 默认提供商"],
-      ...astrbotProviders.map(p => [p.id, `${p.id}${p.model ? " · " + p.model : ""}${p.is_default ? "（默认）" : ""}`]),
-      ...(astrbotMissing ? [[selectedAstrbotId, `${selectedAstrbotId} · 当前未加载`]] : []),
-    ];
+    const astrbotProviderOptions = layaAstrbotProviderOptions(l, selectedAstrbotId);
     const astrbotField = mode === "astrbot"
       ? layaSelect(l, "astrbot_provider_id", "AstrBot 判断提供商", "复用 AstrBot 已管理的模型提供方与鉴权，无需重复填写地址和 API Key", astrbotProviderOptions)
       : "";
@@ -5120,7 +5146,6 @@ window.CompanionModelsPage = (() => {
       : breakerState === "half_open"
         ? '<span class="model-tag a">半开恢复探测中</span>'
         : `<span class="model-tag g">正常闭合${breakerFails > 0 ? ` · 已记录 ${breakerFails} 次失败` : ""}</span>`;
-    const fallbackMode = String(l.draft?.fallback_mode || "");
     const fallbackModeOptions = [
       ["", "未启用备用通道（故障时回退本地规则）"],
       ...(astrbotSupported ? [["astrbot", "备用 AstrBot 判断提供商"]] : []),
@@ -5128,11 +5153,7 @@ window.CompanionModelsPage = (() => {
       ["jev", "备用 OpenAI 兼容网关"],
       ["gemini_decision", "备用 Google Gemini Decision"],
     ];
-    const fallbackConnFields = fallbackMode === "astrbot"
-      ? layaSelect(l, "fallback_astrbot_provider_id", "备用 AstrBot 判断提供商", "主通道触发熔断或超时时自动切换到此判断提供商", astrbotProviderOptions)
-      : fallbackMode
-        ? `${layaField(l, "fallback_endpoint", "备用服务地址", "主通道故障时自动接管；同样支持末尾 / 原路径直连")}${layaField(l, "fallback_api_key", "备用 API Key", l.data.fallback_api_key_set ? "已配置；留空保留现有密钥" : "按备用服务端要求填写", "password")}${layaField(l, "fallback_remote_model", "备用判断模型名", "留空沿用该协议默认模型名")}`
-        : "";
+    const fallbackConnFields = layaFallbackConnFieldsMarkup(l);
     const modelField = mode === "astrbot"
       ? ""
       : mode === "local"
@@ -5179,7 +5200,7 @@ window.CompanionModelsPage = (() => {
           </header>
           <div class="model-laya-fields">${layaSelect(l, "mode", "接入方式", astrbotSupported ? "推荐直接复用 AstrBot 判断提供商；也可选择本地 Python 包、远程 HTTP 服务（SystemOne / 星桥 /v1/decisions/）、OpenAI 兼容网关、Workers AI 或 Google Gemini Decision" : "远程 HTTP 服务走 SystemOne（支持末尾 / 原路径直连，如星桥 /v1/decisions/）与 Google Gemini Decision；OpenAI 兼容网关仅用于只提供 /v1/chat/completions 的第三方中转，TypeSafe 官方 Jev 请选「远程 HTTP 服务」", modeOptions)}${astrbotField}${mode === "remote" ? layaSelect(l, "request_format", "接口格式", "官方 SystemOne 平铺，或 Cloudflare Workers AI 的 input 包装", [["native", "Laya 官方 SystemOne"], ["cloudflare", "Cloudflare Workers AI"]]) : ""}${endpointField}${needsManualConn ? layaField(l, "api_key", "API Key", l.data.api_key_set ? "已配置；留空保留现有密钥" : mode === "gemini_decision" ? "Google 官方自动走 x-goog-api-key，中转站自动走 Bearer" : "按服务端要求填写；留空表示不鉴权", "password") : ""}${modelField}</div>
           ${mode === "astrbot" && !astrbotProviders.length ? '<div class="model-alert">当前未检测到可用的 AstrBot 判断提供商。请先在 AstrBot 管理面板添加并启用模型提供商，然后点击上方「刷新」；或改用其他接入方式。</div>' : ""}
-          ${layaProtocolAlert(l, mode)}
+          <div data-laya-protocol-alert-slot style="display:contents">${layaProtocolAlert(l, mode)}</div>
           ${mode === "remote" && fmt === "cloudflare" ? '<p class="model-note">Cloudflare Workers AI：服务地址填到 <code>/ai/run</code>；请求体会自动包成 <code>{"model": "...", "input": {"state": "...", "questions": {...}}}</code>，HTTP 200 的 <code>result</code> 会自动拆开。模型名按 Workers AI 的模型标识填写。</p>' : ""}
         </section>
         <section class="model-laya-section model-laya-resilience-bar" aria-label="多模态图文与熔断韧性状态">
@@ -5205,11 +5226,11 @@ window.CompanionModelsPage = (() => {
             <div><h4>运行与阈值调优</h4><span>设置请求超时、可选代理、并发隔离与连续接话门槛（零输出 Token 分类批处理，不涉及生成温度）</span></div>
           </header>
           <div class="model-laya-fields">${layaField(l, "timeout_seconds", "调用超时（秒）", "用于本地推理或远程连接（1–300 秒，支持 0.5 秒步进），不参与语义判断", "number", "", "", {min: 1, max: 300, step: 0.5, inputmode: "decimal"})}${needsManualConn ? layaField(l, "proxy", "代理地址", proxyHint, "text", proxyBadge) : ""}${layaPercentField(l, "followup_confidence_threshold", "连续接话置信阈值", "0 关闭；仅约束非点名续接。Laya 行动概率低于此值时改为旁听，建议从 40–55% 起按日志校准")}${layaField(l, "turn_intent_bundle_enabled", "单次意图汇总路由", "启用 Laya 时在单次推理内并行输出语气、媒体、记忆与贴纸偏好，减少固定关键词误判", "bool")}${layaField(l, "multimodal_image_enabled", "允许原生图片多模态判断", "端点支持图文判断时启用原生内联图片预审；关闭则强制仅发文本特征", "bool")}${layaField(l, "lane_isolation_enabled", "前后台车道硬隔离", "默认开启（推荐）。将前台实时聊天与后台批量任务隔离开来，后台重活绝不阻塞前台秒回", "bool")}${layaField(l, "foreground_max_concurrency", "前台并行决策槽位上限", "前台实时聊天车道允许同时发起的决策并发数（1–32，默认 8）", "number", "", "", {min: 1, max: 32, step: 1, inputmode: "numeric"})}${layaField(l, "max_questions_per_request", "单次判断问题数上限", "0 = 自动适配（默认 16 并随上下文并行拆批）；若使用高容量判断模型（如 Google decision-2 或自建 Jev）可设为 32–256，超限时自动并行拆批不丢问题", "number", "", "", {min: 0, max: 256, step: 1, inputmode: "numeric"})}${layaField(l, "max_batch_tokens", "单次判断批量总 Token 预算", "0 = 自动（默认：问题上限 ≤ 16 或自动时按 24000 预留安全余量防 Jev 422；问题上限 > 16 时不人为截断）；可按端点实际容量自定义 0–1000000", "number", "", "", {min: 0, max: 1000000, step: 1, inputmode: "numeric"})}</div>
-          <details class="model-laya-advanced-fold" data-collapsible-id="laya-advanced-resilience">
+          <details class="model-laya-advanced-fold" data-collapsible-id="laya-advanced-resilience"${window.CompanionCollapsibleState?.openAttr ? window.CompanionCollapsibleState.openAttr("laya-advanced-resilience", false) : ""}>
             <summary>进阶传输、熔断阈值、并发与备用 Laya 容错通道</summary>
             <div class="model-laya-fields model-laya-advanced-grid">
               ${layaSelect(l, "fallback_mode", "备用 Laya 容错通道", "主通道熔断或超时时自动无缝切至备用通道，保障群聊与记忆门控不掉线", fallbackModeOptions)}
-              ${fallbackConnFields}
+              <div class="model-laya-fallback-slot" data-laya-fallback-slot style="display:contents">${fallbackConnFields}</div>
               ${layaField(l, "breaker_failure_threshold", "熔断触发连续失败次数", "连续失败达到此次数后进入熔断冷却（2–10 次，默认 3）", "number", "", "", {min: 2, max: 10, step: 1, inputmode: "numeric"})}
               ${layaField(l, "breaker_cooldown_seconds", "熔断初始冷却秒数", "触发熔断后的首轮退避冷却时长（5–120 秒，默认 15）", "number", "", "", {min: 5, max: 120, step: 1, inputmode: "numeric"})}
               ${layaField(l, "max_retries", "瞬时故障重试次数", "仅对网络抖动/5xx/429 在总超时内重试（0–2 次，默认 0）", "number", "", "", {min: 0, max: 2, step: 1, inputmode: "numeric"})}
@@ -5262,7 +5283,7 @@ window.CompanionModelsPage = (() => {
     if (t.matches("[data-laya-decision]") && l.draft) {
       l.draft.decision_fields[t.dataset.layaDecision] = t.checked;
       layaSyncSaveButton(l);
-      if (event.type === "change") { l.bad = false; renderAfterChange(); }
+      if (event.type === "change") { l.bad = false; }
       return;
     }
     const rangeKey = t.dataset?.layaRange;
@@ -5274,7 +5295,7 @@ window.CompanionModelsPage = (() => {
       const pillEl = root?.querySelector?.(`[data-laya-rec="${rangeKey}"]`);
       if (pillEl) pillEl.textContent = clamped > 0 ? `${clamped}% · 推荐 40–55%` : "已关闭 · 推荐 40–55%";
       layaSyncSaveButton(l);
-      if (event.type === "change") { l.bad = false; renderAfterChange(); }
+      if (event.type === "change") { l.bad = false; }
       return;
     }
     const key = t.dataset.layaField; if (!key || !l.draft || l.loading || l.busy) return;
@@ -5310,7 +5331,39 @@ window.CompanionModelsPage = (() => {
     // value would otherwise follow the user into the next mode.
     if (key === "mode" && value !== "remote") l.draft.request_format = "native";
     layaSyncSaveButton(l);
-    if (event.type === "change") { l.bad = false; renderAfterChange(); } }
+    if (event.type !== "change") return;
+    l.bad = false;
+    if (key === "fallback_mode") {
+      const slot = root?.querySelector?.("[data-laya-fallback-slot]");
+      if (slot) {
+        slot.innerHTML = layaFallbackConnFieldsMarkup(l);
+        layaSyncSaveButton(l);
+        return;
+      }
+      renderAfterChange();
+      return;
+    }
+    if (key === "proxy") {
+      const badgeSlot = root?.querySelector?.("[data-laya-proxy-badge]");
+      if (badgeSlot) {
+        badgeSlot.innerHTML = layaProxyBadgeMarkup(l);
+        return;
+      }
+      renderAfterChange();
+      return;
+    }
+    if (key === "endpoint") {
+      const alertSlot = root?.querySelector?.("[data-laya-protocol-alert-slot]");
+      if (alertSlot) {
+        alertSlot.innerHTML = layaProtocolAlert(l, l.draft.mode || l.data?.mode || "local");
+        return;
+      }
+      renderAfterChange();
+      return;
+    }
+    if (key === "enabled" || key === "mode" || key === "request_format") {
+      renderAfterChange();
+    } }
   function layaClick(s, event) { const t = event.target;
     if (t.closest("[data-laya-refresh]")) { layaRefresh(s); return; }
     if (t.closest("[data-laya-deploy-toggle]")) {
