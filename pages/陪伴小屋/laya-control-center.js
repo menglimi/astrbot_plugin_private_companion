@@ -392,11 +392,7 @@ window.CompanionLayaControlCenter = (() => {
         background_gate_engine: "auto_jev",
         "poke.poke_decision_engine": "auto_jev",
         // Behavioral preferences explicitly preserved across engine-mode presets
-        group_talk_value: undefined,
-        group_natural_view_without_laya_enabled: undefined,
-        "runtime.post_reply_sticker_enabled": undefined,
-        "qq_pre_reply_reaction.semantics_mode": undefined,
-        "poke.context_reply_enabled": undefined,
+        ...PRESERVE_BEHAVIOR,
       }),
     },
     {
@@ -422,11 +418,7 @@ window.CompanionLayaControlCenter = (() => {
         background_gate_engine: "llm",
         "poke.poke_decision_engine": "llm",
         // Behavioral preferences explicitly preserved across engine-mode presets
-        group_talk_value: undefined,
-        group_natural_view_without_laya_enabled: undefined,
-        "runtime.post_reply_sticker_enabled": undefined,
-        "qq_pre_reply_reaction.semantics_mode": undefined,
-        "poke.context_reply_enabled": undefined,
+        ...PRESERVE_BEHAVIOR,
       }),
     },
     {
@@ -452,11 +444,7 @@ window.CompanionLayaControlCenter = (() => {
         background_gate_engine: "rules_only",
         "poke.poke_decision_engine": "rules_only",
         // Behavioral preferences explicitly preserved across engine-mode presets
-        group_talk_value: undefined,
-        group_natural_view_without_laya_enabled: undefined,
-        "runtime.post_reply_sticker_enabled": undefined,
-        "qq_pre_reply_reaction.semantics_mode": undefined,
-        "poke.context_reply_enabled": undefined,
+        ...PRESERVE_BEHAVIOR,
       }),
     },
   ]);
