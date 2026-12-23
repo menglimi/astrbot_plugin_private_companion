@@ -717,13 +717,11 @@
 
 .preset-diff-dialog::backdrop {
   background: var(--scrim);
-  backdrop-filter: blur(3px);
 }
 
 .preset-diff-dialog[open] {
   display: flex;
   flex-direction: column;
-  animation: preset-diff-enter var(--dur-fast) cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
 @keyframes preset-diff-enter {

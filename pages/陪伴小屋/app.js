@@ -10401,6 +10401,7 @@ function renderConfigPathForm(entry,path,message){
 }
 function showConfigPath(entry,path,message,related){
   if(!document.body||typeof document.createElement!=='function')return false;
+  if($('#searchDialog')?.open)closeSearch({restoreFocus:false,immediate:true});
   const dialog=document.createElement('dialog');
   if(typeof dialog.showModal!=='function'){toast(message);return false;}
   dialog.className='external-url-dialog config-path-dialog';
@@ -10667,7 +10668,7 @@ function openSearch(initialQuery=''){
   renderSearch();
   if(dlg&&!dlg.open)dlg.showModal?.();
   if(token===searchDialogAnimToken){
-    input?.focus?.();
+    try{input?.focus?.({preventScroll:true});}catch{input?.focus?.();}
     if(preset)input?.setSelectionRange?.(preset.length,preset.length);
   }
   void ensureSearchCatalog();
@@ -10771,7 +10772,8 @@ function showExternalUrlFallback(url){
   });
   if(!dialog.open&&typeof dialog.showModal==='function')dialog.showModal();
   const input=dialog.querySelector('input');
-  input?.focus?.();input?.select?.();
+  try{input?.focus?.({preventScroll:true});}catch{input?.focus?.();}
+  input?.select?.();
 }
 function openExternalUrl(url,triggerEl){
   const safe=typeof url==='string'&&/^https?:\/\//i.test(url.trim())?url.trim():'';
@@ -11215,7 +11217,16 @@ document.addEventListener('click',event=>{
       runSearchQuickAction(result.action);
       return;
     }
-    const opensDetail=Boolean((result?.kind==='page'&&!result.data?.[3])||(result?.kind==='setting'&&result.location?.nativeExtension&&!result.location.nativeExtension.inline));
+    const opensDetail=Boolean(
+      (result?.kind==='page'&&!result.data?.[3])
+      ||(result?.kind==='setting'&&(
+        (result.location?.nativeExtension&&!result.location.nativeExtension.inline)
+        ||result.location?.nativeConfig
+        ||result.location?.compatibility
+        ||result.location?.openExperiencePreset
+        ||result.location?.openBrandIcon
+      ))
+    );
     closeSearch({restoreFocus:false,immediate:opensDetail});
     if(result?.kind==='setting')void openSearchSetting(result);
     else if(result?.kind==='page')void openSearchPage(result.data);

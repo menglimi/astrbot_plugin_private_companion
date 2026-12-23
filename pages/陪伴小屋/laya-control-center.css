@@ -268,7 +268,7 @@ details[open]>.laya-hub-advanced-summary .laya-hub-chevron{transform:rotate(180d
 .laya-hub-dirty-actions{display:flex;align-items:center;gap:var(--sp-2)}
 
 /* 轻量预设确认弹窗 */
-.laya-hub-modal-backdrop{position:fixed;inset:0;z-index:var(--z-modal,50);display:grid;place-items:center;padding:var(--sp-4);background:var(--scrim);backdrop-filter:blur(4px);animation:laya-fade-in var(--dur-fast) ease both}
+.laya-hub-modal-backdrop{position:fixed;inset:0;z-index:var(--z-modal,50);display:grid;place-items:center;padding:var(--sp-4);background:var(--scrim);animation:laya-fade-in var(--dur-fast) ease both}
 .laya-hub-modal-card{display:grid;grid-auto-rows:max-content;align-content:start;gap:var(--sp-3);width:min(540px,100%);max-height:min(84dvh,640px);overflow:auto;padding:var(--sp-4) var(--sp-5);border:1px solid var(--t-line-firm);border-radius:var(--r-lg);background:var(--t-surface-raised);box-shadow:var(--t-shadow-lift)}
 .laya-hub-modal-head{display:flex;align-items:flex-start;justify-content:space-between;gap:var(--sp-3)}
 .laya-hub-modal-head h3{margin:var(--sp-1) 0 0;color:var(--t-text-strong);font-size:var(--fs-lead);font-weight:650}
@@ -286,7 +286,7 @@ details[open]>.laya-hub-advanced-summary .laya-hub-chevron{transform:rotate(180d
 .laya-hub-icon-close svg{width:15px;height:15px}
 
 /* 试测一句话侧滑沙盒抽屉 */
-.laya-hub-drawer-backdrop{position:fixed;inset:0;z-index:var(--z-drawer,40);display:flex;justify-content:flex-end;background:var(--scrim);backdrop-filter:blur(4px);animation:laya-fade-in var(--dur-fast) ease both}
+.laya-hub-drawer-backdrop{position:fixed;inset:0;z-index:var(--z-drawer,40);display:flex;justify-content:flex-end;background:var(--scrim);animation:laya-fade-in var(--dur-fast) ease both}
 .laya-hub-drawer{display:flex;flex-direction:column;width:min(520px,100%);height:100%;max-height:100dvh;border-left:1px solid var(--t-line-firm);background:var(--t-surface-raised);box-shadow:var(--t-shadow-lift);animation:laya-slide-in var(--dur) cubic-bezier(.22,1,.36,1) both}
 .laya-hub-drawer-head{display:flex;align-items:flex-start;justify-content:space-between;gap:var(--sp-3);padding:var(--sp-4) var(--sp-5);border-bottom:1px solid var(--t-line);background:var(--t-surface)}
 .laya-hub-drawer-head h3{margin:var(--sp-1) 0 0;color:var(--t-text-strong);font-size:var(--fs-title);font-weight:650}

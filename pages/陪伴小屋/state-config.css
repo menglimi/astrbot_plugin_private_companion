@@ -359,7 +359,7 @@
 .state-title-settings:disabled{opacity:.45;cursor:default}
 .state-home-settings{box-sizing:border-box;width:min(860px,calc(100vw - 40px));max-width:none;max-height:min(86dvh,780px);margin:auto;padding:0;border:1px solid var(--t-line-firm);border-radius:var(--r-lg);background:var(--t-canvas);color:var(--t-text-strong);box-shadow:var(--t-shadow-lift);overflow:hidden;overflow:clip}
 .state-home-settings[open]{display:flex;flex-direction:column}
-.state-home-settings::backdrop{background:var(--scrim);backdrop-filter:blur(3px)}
+.state-home-settings::backdrop{background:var(--scrim)}
 .state-home-settings.state-config-page>header{display:flex;align-items:center;justify-content:space-between;flex:0 0 auto;gap:var(--sp-3);padding:var(--sp-4) var(--sp-5);border-bottom:1px solid var(--t-line);background:var(--t-surface-soft)}
 .state-home-settings .state-home-settings-title{display:grid;gap:var(--sp-1);min-width:0}
 .state-home-settings .state-eyebrow{display:inline-flex;align-items:center;gap:var(--sp-1);margin:0;color:var(--t-ok-ink);font-size:var(--fs-micro);font-weight:600;line-height:1.35}

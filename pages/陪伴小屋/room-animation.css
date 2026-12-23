@@ -46,7 +46,7 @@ dialog.cottage-role-picker{overflow:auto;overscroll-behavior:contain;color:var(-
 @media(max-width:540px){.role-hub-modules{align-items:flex-start;flex-direction:column;margin-top:20px;padding:15px}}
 
 .cottage-module-dialog{box-sizing:border-box;width:min(720px,calc(100% - 24px));max-width:720px;max-height:min(88dvh,860px);padding:0;border:1px solid #dce8de;border-radius:22px;background:#f7faf6;color:#273b34;box-shadow:0 22px 80px #173c2c32}
-.cottage-module-dialog::backdrop{background:#142e2b88;backdrop-filter:blur(4px)}
+.cottage-module-dialog::backdrop{background:var(--scrim)}
 .cottage-module-shell{display:grid;gap:14px;padding:clamp(18px,4vw,30px)}
 .cottage-module-header{display:flex;align-items:flex-start;justify-content:space-between;gap:18px}
 .cottage-module-header h2{margin:0;font-size:clamp(20px,3vw,25px)}

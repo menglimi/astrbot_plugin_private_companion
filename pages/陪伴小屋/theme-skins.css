@@ -19,7 +19,7 @@ input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),textarea,se
   border-color:var(--t-line-firm);border-radius:var(--r-sm);background-color:var(--t-surface);color:var(--t-text)}
 
 #homeShell{background-color:var(--t-canvas);background-image:var(--skin-canvas-pattern,none);
-  background-size:var(--skin-canvas-size,auto);background-attachment:fixed}
+  background-size:var(--skin-canvas-size,auto);background-attachment:scroll}
 #homeShell .rail{background-color:var(--t-surface);background-image:var(--skin-canvas-pattern,none);
   background-size:var(--skin-canvas-size,auto);border-right-color:var(--t-line);border-top-color:var(--t-line)}
 #homeShell .shell-nav-link{border-radius:var(--r-sm)}

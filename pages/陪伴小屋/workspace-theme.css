@@ -33,11 +33,11 @@
   --info-soft: var(--t-accent-quiet);
   --shadow: var(--t-shadow);
   --shadow-lift: var(--t-shadow-lift);
-  --backdrop: var(--scrim, color-mix(in srgb, var(--t-text-strong) 45%, transparent));
+  --backdrop: var(--scrim, color-mix(in srgb, var(--t-text-strong) 24%, transparent));
 }
 :root[data-theme="night"], :root[data-theme="dark"], :root[data-theme="walnut"] {
   color-scheme: dark;
-  --backdrop: var(--scrim, color-mix(in srgb, var(--t-canvas) 76%, transparent));
+  --backdrop: var(--scrim, color-mix(in srgb, var(--t-canvas) 62%, transparent));
 }
 :root[data-theme] body {
   background-image:var(--skin-canvas-pattern,none);
@@ -80,7 +80,7 @@ dialog[open]::backdrop{animation:none;opacity:1;transition:opacity var(--motion-
 @media (prefers-reduced-motion:reduce){.extension-status-hero,.extension-flow-line,.is-search-target{animation:none}.is-search-target{background-color:color-mix(in srgb,var(--accent-soft) 50%,transparent)}}
 /* 嵌入工作区统一移动端防横向溢出、模态滚动锁、防缩放与 dvh / 安全区对齐 */
 :root[data-theme],:root[data-theme] body{overflow-x:clip}
-:root[data-theme]:has(dialog[open]),:root[data-theme] body:has(dialog[open]){overflow:hidden;overscroll-behavior:none}
+:root[data-theme]:has(dialog[open]){overflow:hidden;overscroll-behavior:none}
 @media (max-width:760px){
   :root[data-theme] dialog{max-height:90dvh;padding-bottom:calc(var(--sp-4) + env(safe-area-inset-bottom, 0px))}
 }
