@@ -1834,6 +1834,7 @@ class UnifiedCompanionExtensionAPI:
         *,
         extension_id: str = "",
         extension_token: str = "",
+        authorization_version: str = "",
         user_id: str = "",
         account_id: str = "",
         role_id: str = "",
@@ -1850,6 +1851,7 @@ class UnifiedCompanionExtensionAPI:
         resolved, err = self._resolve_cep_v2_target(
             extension_id=extension_id,
             extension_token=extension_token,
+            authorization_version=authorization_version,
             capability=EXTENSION_CAPABILITY_AFTERGLOW_RECORD,
             user_id=user_id,
             account_id=account_id,
@@ -1886,6 +1888,7 @@ class UnifiedCompanionExtensionAPI:
         *,
         extension_id: str = "",
         extension_token: str = "",
+        authorization_version: str = "",
         user_id: str = "",
         account_id: str = "",
         role_id: str = "",
@@ -1908,6 +1911,7 @@ class UnifiedCompanionExtensionAPI:
         resolved, err = self._resolve_cep_v2_target(
             extension_id=extension_id,
             extension_token=extension_token,
+            authorization_version=authorization_version,
             capability=EXTENSION_CAPABILITY_AFTERGLOW_RECORD,
             user_id=user_id,
             account_id=account_id,
