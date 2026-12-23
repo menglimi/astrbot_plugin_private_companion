@@ -1854,7 +1854,7 @@ def apply_zone_c_state_delta(
     reset_window_key = _reset_window_key_for_scope(getattr(context, "scope", None))
     is_group_channel = str(prepared.get("channel") or "").strip().lower() == "group"
     pres = prepared.get("presentation_settings") if isinstance(prepared.get("presentation_settings"), Mapping) else {}
-    group_elision_enabled = bool(pres.get("group_zone_c_temporal_elision_enabled", True))
+    group_elision_enabled = bool(pres.get("group_zone_c_temporal_elision_enabled", False))
     resolved_elide_temporal = (
         bool(elide_in_flow_temporal)
         if elide_in_flow_temporal is not None

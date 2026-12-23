@@ -75,15 +75,21 @@ class CoreReplyGroupPokeTests(NativeOwnerCalls, GroupFixture, unittest.IsolatedA
             self.assertFalse(result["payload"]["capped"])
             self.assertEqual(self.poke_platform.calls[0], ("get_group_member_list", {"group_id": 300}))
             self.assertEqual(self.poke_platform.calls[1], ("group_poke", {"user_id": 202, "group_id": 300}))
-            # Default tool_max_times=0 is unlimited; verify explicit cap=5 still enforces per-turn ceiling cleanly.
-            self.controller.poke_policy = PokePolicy.parse({"enabled": True, "tool_max_times": 5, "tool_rate_limit_per_min": 0})
+            # Legacy default tool_max_times=5 allows up to 5 pokes in the same turn and caps the 6th cleanly.
             again = await self.call(event, request, "interaction.poke", {"target": "小白金", "times": 4})
             self.assertEqual(again["state"], "succeeded", again)
             self.assertEqual(again["payload"]["delivered_times"], 4)
-            # 6th poke under explicit cap=5 hits turn budget ceiling cleanly.
             over = await self.call(event, request, "interaction.poke", {"target": "小白金", "times": 1})
             self.assertEqual((over["state"], over["code"]), ("failed", "interaction_poke_limit"), over)
             self.assertEqual([action for action, _ in self.poke_platform.calls].count("group_poke"), 5)
+            # Setting tool_max_times=0 (unlimited) unlocks >5 pokes without clamping!
+            self.controller.poke_policy = PokePolicy.parse({"enabled": True, "tool_max_times": 0, "tool_rate_limit_per_min": 0})
+            event_unlim = self.event_with_platform(identifier="unlim-evt", text="狂戳十下")
+            _, req_unlim = await self.bind_group(event_unlim)
+            unlim = await self.call(event_unlim, req_unlim, "interaction.poke", {"target": "小白金", "times": 10})
+            self.assertEqual(unlim["state"], "succeeded", unlim)
+            self.assertEqual(unlim["payload"]["delivered_times"], 10)
+            self.assertFalse(unlim["payload"]["capped"])
 
     async def test_group_poke_times_5_pacing_and_clamping_and_self_guard(self):
         event = self.event_with_platform(text="戳小白金五下")
