@@ -61,7 +61,7 @@ window.CompanionScreenAccess = (() => {
       .screen-source-fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,240px),1fr));gap:var(--sp-3);margin:var(--sp-4) 0}
       .screen-source-fields label{display:grid;gap:var(--sp-1);min-width:0;font-size:var(--fs-tiny)}
       .screen-source-fields input,.screen-source-fields select{box-sizing:border-box;width:100%;min-width:0;padding:var(--sp-2) var(--sp-3);font:inherit;color:var(--t-text-strong);background:var(--t-surface);border:1px solid var(--t-line-firm);border-radius:var(--r-xs)}
-      </style><details class="reality-consent-panel screen-source-form"><summary>截图来源 · ${settings.mode === "remote" ? escapeHTML(settings.device_id || "远端电脑") : "本机桌面"}</summary>
+      </style><details class="reality-consent-panel screen-source-form" data-collapsible-id="perception.screen-source-form"${window.CompanionCollapsibleState?.openAttr ? window.CompanionCollapsibleState.openAttr("perception.screen-source-form", false) : ""}><summary>截图来源 · ${settings.mode === "remote" ? escapeHTML(settings.device_id || "远端电脑") : "本机桌面"}</summary>
       <p>此安装共用一个采集来源。私聊授权、主动观察和日记设置继续分别生效；更换来源不会开启这些功能。</p>
       <div class="screen-source-fields">
       <label class="config-field"><span>采集方式</span><select name="screen-source-mode" ${disabled}><option value="local" ${settings.mode === "local" ? "selected" : ""}>AstrBot 所在电脑</option><option value="remote" ${settings.mode === "remote" ? "selected" : ""}>远端电脑</option></select></label>

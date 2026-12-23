@@ -640,7 +640,7 @@ window.CompanionHostOptionsPage = (() => {
       </header>
       <form data-host-form="kv_history_compaction" novalidate>
         ${KV_COMPACTION_PRIMARY_FIELDS.map(spec => kvFieldMarkup(spec, value)).join("")}
-        <details class="host-options-advanced" data-collapsible-id="kv-compaction-manual-caps">
+        <details class="host-options-advanced" data-collapsible-id="kv-compaction-manual-caps"${window.CompanionCollapsibleState?.openAttr ? window.CompanionCollapsibleState.openAttr("kv-compaction-manual-caps", false) : ""}>
           <summary>高级手动上限与旧版兼容参数（默认 0 自动跟随模型窗口）</summary>
           <div class="host-options-advanced-body">
             ${KV_COMPACTION_ADVANCED_FIELDS.map(spec => kvFieldMarkup(spec, value)).join("")}
@@ -947,6 +947,9 @@ window.CompanionHostOptionsPage = (() => {
     event.preventDefault();
     const ancestorDetails = form.closest?.("details[data-collapsible-id]");
     if (ancestorDetails) window.CompanionCollapsibleState?.syncElement?.(ancestorDetails);
+    for (const nestedDetails of form.querySelectorAll?.("details[data-collapsible-id]") || []) {
+      window.CompanionCollapsibleState?.syncElement?.(nestedDetails);
+    }
     void save(form.dataset.hostForm, form);
   }
 
