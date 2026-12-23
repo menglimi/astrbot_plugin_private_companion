@@ -23,7 +23,7 @@ test('app.js intentionally runs before room-editor.js so those callbacks stay la
 
 test('the picture-in-picture room label stays readable Chinese', () => {
   const shell = fs.readFileSync(path.join(root, 'pages/陪伴小屋/shell.css'), 'utf8');
-  const bundle = fs.readFileSync(path.join(root, 'pages/陪伴小屋/bundle.css'), 'utf8');
+  const bundle = fs.readFileSync(path.join(root, 'pages/陪伴小屋/home-bundle.css'), 'utf8');
   assert.match(shell, /content:\s*"回到小屋"/);
   assert.doesNotMatch(shell, /鍥炲埌灏忓眿/);
   assert.match(bundle, /content:\s*"回到小屋"/);

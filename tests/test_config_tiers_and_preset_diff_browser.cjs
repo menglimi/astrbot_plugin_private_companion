@@ -102,7 +102,6 @@ const frameBridge = `<script>
 async function startTestServer() {
   const base = fixture();
   const token = "c".repeat(64);
-  const css = JSON.parse(readPage("css-sources.json")).map(readPage).join("\n");
 
   const server = http.createServer(async (request, response) => {
     const pathname = decodeURIComponent(new URL(request.url, "http://test").pathname);
@@ -183,11 +182,6 @@ async function startTestServer() {
     }
 
     const file = pathname.slice(1);
-    if (file === "bundle.css") {
-      response.setHeader("Content-Type", "text/css; charset=utf-8");
-      response.end(css);
-      return;
-    }
     const types = {
       ".js": "application/javascript; charset=utf-8",
       ".css": "text/css; charset=utf-8",

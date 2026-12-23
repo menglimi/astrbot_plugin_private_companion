@@ -39,7 +39,7 @@ PAGES = ROOT / "pages" / "陪伴小屋"
 # 目前无 .css 形态的快照，留空常量是为了让将来加进来时有地方可写，
 # 而不是让"忘了排除"重新变成一屏误报。
 SNAPSHOT_CSS: set[str] = set()
-GENERATED_CSS: set[str] = {"bundle.css"}
+GENERATED_CSS: set[str] = {"bundle.css", "home-bundle.css", "subpages-bundle.css"}
 
 # 已迁移到尺度令牌的页面：这几页必须零写死。
 MIGRATED = ("text-page.css", "voice-page.css", "memory-page.css", "learning-page.css", "contact-page.css",

@@ -505,6 +505,24 @@ test("a view retry rejects another plugin's page and stops after one renewed dow
   }
 });
 
+test("AstrBot 4.29+ view retry renews root-level lazy stylesheet and route script URLs cleanly", async () => {
+  const view = `/api/v1/plugins/${HOST}/views/${encodeURIComponent("陪伴小屋")}/_t/`;
+  for (const asset of ["subpages-bundle.css?v=0123456789abcdef", "models-page.js?v=0123456789ab"]) {
+    const h = await harness(null, [], {workspaceEntry: {content_path: view + "fresh/?asset_token=fresh"}});
+    const seen = [];
+    const loaded = await h.product.loadPageAsset(`http://localhost${view}old/${asset}`, async url => {
+      seen.push(url);
+      if (seen.length === 1) throw Object.assign(new Error("expired"), {workspaceCode: "bundle_request_failed"});
+      return url;
+    });
+    assert.deepEqual(seen, [
+      `http://localhost${view}old/${asset}`,
+      `http://localhost${view}fresh/${asset}`,
+    ]);
+    assert.equal(loaded, `http://localhost${view}fresh/${asset}`);
+  }
+});
+
 test("a denied workspace token refresh explains that the dashboard session must be renewed", async () => {
   const h = await harness(null, [], {lazyBundles: true, failWorkspaceLoads: 1,
     workspaceAssetUrl: "http://localhost/workspace-bundles/host.js?v=test&asset_token=stale",

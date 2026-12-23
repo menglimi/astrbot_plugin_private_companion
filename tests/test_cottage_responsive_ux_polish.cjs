@@ -263,7 +263,7 @@ test("Playwright Layout Audit (1440x900, 820x1180, 390x844): 0 overlap, 0 overfl
   try { ({ chromium } = require("playwright")); } catch (_) {}
   if (!chromium) return;
 
-  const bundleCss = readPage("bundle.css");
+  const bundleCss = readPage("home-bundle.css") + "\n" + readPage("subpages-bundle.css");
   const htmlDoc = `<!doctype html>
 <html lang="zh-CN">
 <head>

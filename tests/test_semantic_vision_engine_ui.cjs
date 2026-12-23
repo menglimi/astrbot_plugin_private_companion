@@ -101,7 +101,7 @@ test("search engine indexes vision_review_engine and vision review provider cont
 
 test("Playwright UI audit: vision_review_engine 4-mode selector mounts, updates hints, and has zero overflow across desktop and mobile", async () => {
   const { chromium } = require("playwright");
-  const bundleCss = readPage("bundle.css");
+  const bundleCss = readPage("home-bundle.css") + "\n" + readPage("subpages-bundle.css");
   const workbenchJs = readPage("workbench-page.js");
   const semanticJs = readPage("semantic-page.js");
 

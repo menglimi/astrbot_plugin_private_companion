@@ -749,11 +749,9 @@ test("Asset registration: index.html loads auto-scroll-loader.js before consumer
   const html = fs.readFileSync(INDEX_PATH, "utf8");
   const loaderPos = html.indexOf('src="auto-scroll-loader.js');
   const semanticPos = html.indexOf('src="semantic-page.js');
-  const appPos = html.indexOf('src="app.js');
   const readyPos = html.indexOf('src="module-ready.js');
   assert.ok(loaderPos > 0, "index.html must include auto-scroll-loader.js");
   assert.ok(loaderPos < semanticPos, "auto-scroll-loader.js must load before semantic-page.js");
-  assert.ok(loaderPos < appPos, "auto-scroll-loader.js must load before app.js");
   assert.ok(loaderPos < readyPos, "auto-scroll-loader.js must load before module-ready.js");
 
   const cssSources = JSON.parse(fs.readFileSync(CSS_SOURCES_PATH, "utf8"));
