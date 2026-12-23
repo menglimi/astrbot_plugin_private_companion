@@ -142,6 +142,7 @@ LAYA_RUNTIME_SPECS = {
     "semantic_debounce_maximum_wait_ms": ("private_debounce_semantic", "maximum_wait_ms", "int", 10, 120000, 15000),
     "semantic_debounce_threshold": ("private_debounce_semantic", "threshold", "open_unit", 0.0, 1.0, 0.8),
     "semantic_debounce_inference_timeout_ms": ("private_debounce_semantic", "inference_timeout_ms", "int", 10, 10000, 1500),
+    "semantic_debounce_model_dir": ("private_debounce_semantic", "model_dir", "str", 0, 512, ""),
 }
 LAYA_RUNTIME_FIELDS = frozenset(LAYA_RUNTIME_SPECS)
 
@@ -152,6 +153,7 @@ MODEL_RUNTIME_SPECS = {
     "background_temperature_locked": ("model", "background_temperature_locked", "bool", None, None, False),
     "thinking_empty_reply_continuation_enabled": ("model", "thinking_empty_reply_continuation_enabled", "bool", None, None, True),
     "trim_historical_reasoning": (None, "trim_historical_reasoning", "bool", None, None, True),
+    "trim_signed_historical_reasoning": (None, "trim_signed_historical_reasoning", "bool", None, None, False),
     "layered_image_decay_enabled": ("media", "layered_image_decay_enabled", "bool", None, None, True),
     "layered_image_active_max_edge": ("media", "layered_image_active_max_edge", "int", 256, 2048, 640),
     "pre_first_token_steering_enabled": ("runtime", "pre_first_token_steering_enabled", "bool", None, None, True),
@@ -258,15 +260,27 @@ def _validate_and_parse_poke(raw_poke):
         type(back_only) is not bool
         or type(trigger_mode) is not str
         or trigger_mode not in _EXTENDED_POKE_TRIGGER_MODES
-        or type(tool_max) is not int or not 1 <= tool_max <= 5
-        or type(tool_rate) is not int or not 0 <= tool_rate <= 60
+        or type(tool_max) is not int or not 0 <= tool_max <= 50
+        or type(tool_rate) is not int or not 0 <= tool_rate <= 300
         or type(pace_min) is not int or not 100 <= pace_min <= 2000
         or type(pace_max) is not int or not 100 <= pace_max <= 3000
         or pace_min > pace_max
     ):
         raise ValueError("extended poke settings are invalid")
     core_section = {k: v for k, v in raw_poke.items() if k in _POKE_POLICY_FIELDS}
-    return PokePolicy.parse(core_section)
+    try:
+        return PokePolicy.parse(core_section)
+    except ValueError:
+        # Compat guard when reading/saving widened tool_max_times (0=unlimited, 1..50)
+        # or tool_rate_limit_per_min (0..300) against older PokePolicy.parse bounds.
+        if tool_max == 0 or tool_max > 5 or tool_rate > 60:
+            compat = dict(core_section)
+            if "tool_max_times" in compat:
+                compat["tool_max_times"] = 5
+            if "tool_rate_limit_per_min" in compat:
+                compat["tool_rate_limit_per_min"] = min(60, max(0, tool_rate))
+            return PokePolicy.parse(compat)
+        raise
 
 
 def _spec_runtime_view(config, specs):
@@ -474,14 +488,15 @@ class HostOptionsWebAPI:
                     if raw_poke.get("super_poke_trigger_mode") in ("laya_semantic", "hybrid", "probability")
                     else "laya_semantic",
                 ),
-                "tool_max_times": getattr(
-                    poke_policy, "tool_max_times",
-                    raw_poke.get("tool_max_times", 5) if type(raw_poke.get("tool_max_times")) is int else 5,
+                "tool_max_times": (
+                    raw_poke["tool_max_times"]
+                    if type(raw_poke.get("tool_max_times")) is int and 0 <= raw_poke["tool_max_times"] <= 50
+                    else getattr(poke_policy, "tool_max_times", 5)
                 ),
-                "tool_rate_limit_per_min": getattr(
-                    poke_policy, "tool_rate_limit_per_min",
-                    raw_poke.get("tool_rate_limit_per_min", 12)
-                    if type(raw_poke.get("tool_rate_limit_per_min")) is int else 12,
+                "tool_rate_limit_per_min": (
+                    raw_poke["tool_rate_limit_per_min"]
+                    if type(raw_poke.get("tool_rate_limit_per_min")) is int and 0 <= raw_poke["tool_rate_limit_per_min"] <= 300
+                    else getattr(poke_policy, "tool_rate_limit_per_min", 12)
                 ),
                 "poke_pacing_min_ms": getattr(
                     poke_policy, "poke_pacing_min_ms",
@@ -932,10 +947,13 @@ class HostOptionsWebAPI:
                 section.pop(key, None)
         for name, value in changes.items():
             section_name, key, kind, low, high, _default = LAYA_RUNTIME_SPECS[name]
+            if kind == "str" and isinstance(value, str):
+                value = value.strip()
             if not _laya_runtime_value_ok(kind, value, low, high):
                 bounds = (
                     "true or false" if kind == "bool"
                     else f"one of {', '.join(low)}" if kind == "enum"
+                    else f"a string up to {high} chars" if kind == "str"
                     else f"an integer between {low} and {high}" if kind == "int"
                     else f"a number greater than {low} and at most {high}" if kind == "open_unit"
                     else f"a number between {low} and {high}"

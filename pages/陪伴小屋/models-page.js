@@ -6778,7 +6778,7 @@ window.CompanionModelsPage = (() => {
       ? `<section class="model-mlgd-box${s.legendOpen ? " is-open" : ""}"${s.legendOpen ? " open" : ""}><button type="button" class="model-mlgd-toggle" data-model-legend-toggle aria-expanded="${!!s.legendOpen}"><span class="model-mlgd-chev" aria-hidden="true">▸</span><span>模型提供方图例</span><small>${s.status.providers.length} 个 · ${s.legendOpen ? "收起" : "点击展开"}</small></button><div class="model-collapse-shell"><div class="model-collapse-inner"${s.legendOpen ? "" : ' aria-hidden="true" inert'}><div class="model-mlgd legend">${legend}</div></div></div></section>`
       : "";
     const inlineDock = useLiveDom() ? "" : selectionDock(s);
-    return `<div class="model-subpane">${globalDefaultsCard(s)}${reasoningPolicyCard(s)}${streamingPolicyCard(s)}${temperatureCard(s)}${staleHealthBanner(s)}${effectiveRoutingOverview(s)}<div class="model-kpis">${fnKpis(s)}</div>${!(s.bad || s.denied) ? notice(s) : ""}<div class="model-queue-slot">${queue(s)}</div>${quickConfig(s)}${toolbar(s)}${legendBox}${body(s)}${inlineDock}</div>`; }
+    return `<div class="model-subpane">${globalDefaultsCard(s)}${reasoningPolicyCard(s)}${streamingPolicyCard(s)}${temperatureCard(s)}<section id="modelRuntimeHostWorkspace" class="models-host-runtime-workspace" aria-label="推理回复容错设置"></section>${staleHealthBanner(s)}${effectiveRoutingOverview(s)}<div class="model-kpis">${fnKpis(s)}</div>${!(s.bad || s.denied) ? notice(s) : ""}<div class="model-queue-slot">${queue(s)}</div>${quickConfig(s)}${toolbar(s)}${legendBox}${body(s)}${inlineDock}</div>`; }
   /* ---------- replacement policy: mutations ---------- */
   const ruleTarget = ref => { const [kind, index] = String(ref || "").split(":"); return { kind, index: Number(index) }; };
   /* Every rule edit funnels through here so the JSON the gateway reads stays canonical. */
@@ -7460,7 +7460,11 @@ window.CompanionModelsPage = (() => {
         if (nextBody) nextBody.scrollTop = prevInspScroll;
       }
     }
-    window.lucide?.createIcons?.({attrs: {"aria-hidden": "true"}}); }
+    if (s.tab === "fn" && s.sub === "cfg") {
+      const runtimeHost = root.querySelector?.("#modelRuntimeHostWorkspace");
+      if (runtimeHost) window.CompanionHostOptionsPage?.attachExtraRoot?.(runtimeHost);
+    }
+    window.lucide?.createIcons?.({root, attrs: {"aria-hidden": "true"}}); }
   const EXTERNAL_MODAL_SELECTORS = [
     "dialog[open]",
     ".companion-tour",
@@ -7864,6 +7868,7 @@ window.CompanionModelsPage = (() => {
     if (typeof document !== "undefined" && typeof document.removeEventListener === "function") { document.removeEventListener("keydown", handleKeydown, true); document.removeEventListener("pointerup", handlePointerUp); document.removeEventListener("pointercancel", handlePointerUp); document.removeEventListener("contextmenu", handlePointerAbort); document.removeEventListener("click", handleDocumentClick); }
     if (typeof window !== "undefined" && typeof window.removeEventListener === "function") { window.removeEventListener("resize", handleModelTabsResize); window.removeEventListener("pointerup", handlePointerUp); window.removeEventListener("pointercancel", handlePointerUp); window.removeEventListener("blur", handlePointerAbort); window.removeEventListener("contextmenu", handlePointerAbort); }
     if (state) { quotaWorkbench()?.unmount?.(state.quota); state.fbPop = null; state.loading = false; state.busy = false; state.globalBusy = false; }
+    window.CompanionHostOptionsPage?.detachExtraRoot?.();
     pendingTaskFocus = null;
     root = null; state = null; path = taskPath = key = null; onTabChange = null; }
   function mount(element, options = {}) { unmount(); root = element; if (!root) return; onTabChange = typeof options.onTabChange === "function" ? options.onTabChange : null; const product = window.CompanionProduct;

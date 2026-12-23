@@ -2203,9 +2203,11 @@ function mountPanelWorkspaces(){
   const forwardIntakeHost=$('#forwardIntakeWorkspace');
   const groupToolBudgetHost=$('#groupToolBudgetWorkspace');
   const kvCompactionHost=$('#kvCompactionWorkspace');
-  guarded('语音默认值、戳一戳、合并转发上限、群聊工具步数与热缓存压缩',()=>voiceDefaultsHost||pokePolicyHost||forwardIntakeHost||groupToolBudgetHost||kvCompactionHost
+  const layeredImageHost=$('#layeredImageHostWorkspace');
+  guarded('语音默认值、戳一戳、合并转发上限、群聊工具步数与热缓存压缩',()=>voiceDefaultsHost||pokePolicyHost||forwardIntakeHost||groupToolBudgetHost||kvCompactionHost||layeredImageHost
     ?window.CompanionHostOptionsPage?.mount({voiceRoot:voiceDefaultsHost,pokeRoot:pokePolicyHost,
       forwardRoot:forwardIntakeHost,groupToolBudgetRoot:groupToolBudgetHost,kvCompactionRoot:kvCompactionHost,
+      layeredImageRoot:layeredImageHost,
       onStatus:status=>window.CompanionUnderstandingPage?.updateHostOptions?.(status)})
     :window.CompanionHostOptionsPage?.unmount());
   const understandingRoot=$('#understandingPage');
@@ -7425,6 +7427,7 @@ function renderUnderstanding(){
     <section class="understanding-panel" role="tabpanel" data-understanding-panel="image" hidden>
       <div class="understanding-stats" data-understanding-stats="image" aria-live="polite"></div>
       <div data-understanding-editor-slot="image"></div>
+      <div id="layeredImageHostWorkspace" class="understanding-forward-workspace"></div>
       <div class="understanding-shortcuts understanding-shortcuts-two">
         <button type="button" class="understanding-shortcut" data-go="manage" data-manage="decision">
           <span><strong>身份与现实承诺护栏</strong><small>管理看图与现实承诺的安全边界</small></span>${I('arrow-up-right')}
@@ -8374,6 +8377,10 @@ const configSearchLocations={
   group_tool_budget:{next:'manage',tab:'decision',decisionView:'tempo',root:'#groupToolBudgetWorkspace'},
   group_banter_fast_path:{next:'manage',tab:'decision',decisionView:'tempo',root:'#groupToolBudgetWorkspace'},
   kv_history_compaction:{next:'manage',tab:'maintenance',subtab:'cache',root:'#kvCompactionWorkspace'},
+  'host.model_runtime':{next:'manage',tab:'decision',decisionView:'tempo',root:'#groupToolBudgetWorkspace'},
+  'host.reasoning_trim':{next:'manage',tab:'maintenance',subtab:'cache',root:'#kvCompactionWorkspace'},
+  'host.layered_image':{next:'manage',tab:'understanding',understandingTab:'image',root:'#contextImageWorkspace',selector:'#layeredImageSection, #layeredImageHostWorkspace'},
+  'host.model_resilience':{next:'manage',tab:'models',modelsTab:'fn',modelsSub:'cfg',root:'#modelWorkspace',selector:'#modelResilienceSection, #modelRuntimeHostWorkspace'},
   qzone:{next:'manage',tab:'action',root:'#qzoneConfigWorkspace'},
 };
 function contactSearchView(entry){
@@ -9985,7 +9992,10 @@ function waitAndFocusTarget(spec,jump,attempt=0){
   if(tab&&tab.getAttribute?.('aria-selected')!=='true')tab.click();
   if(spec.weatherAuthMode)ensureWeatherAuthPanelVisible(scopeHost,spec.weatherAuthMode);
   if(spec.selector&&typeof scopeHost.querySelector==='function'){
-    const directNode=queryPrioritySelector(scopeHost,spec.selector,{allowFallback:attempt>=maxAttempts});
+    spec.reveal?.();
+    const fallbackReady=spec.readySelector&&scopeHost.querySelector(spec.readySelector);
+    const directNode=queryPrioritySelector(scopeHost,spec.selector,{allowFallback:Boolean(fallbackReady)||attempt>=maxAttempts,enabledOnly:spec.enabledOnly})
+      ||(spec.selector.includes('#')?queryPrioritySelector(document,spec.selector,{allowFallback:Boolean(fallbackReady)||attempt>=maxAttempts,enabledOnly:spec.enabledOnly}):null);
     if(directNode){
       if(typeof spec.selectTarget==='function'){
         spec.selectTarget();
@@ -9999,8 +10009,11 @@ function waitAndFocusTarget(spec,jump,attempt=0){
           const liveHost=spec.root?document.querySelector(spec.root):host;
           if(!liveHost)return null;
           const liveScope=(safeGroup&&typeof liveHost.querySelector==='function'&&liveHost.querySelector(`[data-config-host="${safeGroup}"]`))||liveHost;
-          return queryPrioritySelector(liveScope,spec.selector,{allowFallback:false})
-            ||queryPrioritySelector(liveScope,spec.selector,{allowFallback:true});
+          spec.reveal?.();
+          return queryPrioritySelector(liveScope,spec.selector,{allowFallback:false,enabledOnly:spec.enabledOnly})
+            ||(spec.selector.includes('#')?queryPrioritySelector(document,spec.selector,{allowFallback:false,enabledOnly:spec.enabledOnly}):null)
+            ||queryPrioritySelector(liveScope,spec.selector,{allowFallback:true,enabledOnly:spec.enabledOnly})
+            ||(spec.selector.includes('#')?queryPrioritySelector(document,spec.selector,{allowFallback:true,enabledOnly:spec.enabledOnly}):null);
         };
         focusTokenTaskElement(directNode,{
           highlight:Boolean(spec.highlight),
@@ -10136,6 +10149,26 @@ async function openSearchSetting(result){
   const entry=result.entry;
   const location=result.location||resolveSettingTarget(entry);
   if(!location)return false;
+  const jump=++tokenTaskSettingsJump;
+  cancelActiveSearchScrollAnchor();
+  window.CompanionNativeExtensionPanel?.cancelFieldFocus?.();
+  window.CompanionProduct?.cancelWorkspaceFocus?.();
+  document.querySelector?.('.config-path-dialog[open]')?.close?.();
+  if(location.compatibility){
+    const replacement=location.replacement&&searchResultForPath(location.replacement);
+    if(replacement&&!replacement.location?.compatibility){
+      const opened=await openSearchSetting(replacement);
+      if(opened)toast(location.hostConfigHint);
+      return opened;
+    }
+    return showConfigPath(entry,entry.field,location.hostConfigHint,location.related);
+  }
+  if(location.nativeConfig)return openNativeConfig(location.nativeConfig,entry,jump,location);
+  if(location.requiresAlbumCapability
+    &&window.CompanionImageMaterialsPage?.supportsAlbumCapability?.(location.requiresAlbumCapability)===false){
+    toast('当前版本不支持这项相册操作。');
+    return false;
+  }
   const penetration=CompanionSearchPenetrator.revealSetting(entry,location);
   /* 原生扩展弹窗项（game/live/reality/together）：直接打开其专属配置弹窗并滚定位字段。 */
   if(location.nativeExtension){
@@ -10156,7 +10189,6 @@ async function openSearchSetting(result){
     if(location.hostConfigHint)toast(location.hostConfigHint);
     return true;
   }
-  const jump=++tokenTaskSettingsJump;
   const targetSubtab=location.modelsTab||location.subtab||(location.memoryRoute||'');
   const nav=navigate(location.next,location.tab,targetSubtab);
   const navigationTicket=navigationIntent;
@@ -10389,9 +10421,50 @@ const NATIVE_PLUGIN_TITLES=Object.freeze({
     .map(card=>[card.plugin,card.badge])),
   astrbot_plugin_private_companion:'我会永远陪着你',
   astrbot_plugin_memory_companion:'我会牢牢记住你',
+  astrbot_plugin_map_companion:'陪伴地图',
+});
+const CROSS_PLUGIN_PANEL_TARGETS=Object.freeze({
+  astrbot_plugin_memory_companion:{page:'记忆面板',title:'记忆面板'},
+  astrbot_plugin_map_companion:{page:'陪伴地图',title:'陪伴地图'},
 });
 const NATIVE_CONFIG_PLUGINS=new Set(Object.keys(NATIVE_PLUGIN_TITLES));
 const CONFIG_PATH_PATTERN=/^[a-zA-Z_]\w*(?:\[\d{1,6}\])?(?:\.[a-zA-Z_]\w*(?:\[\d{1,6}\])?)*$/;
+function dismissGlobalConfigBanner(){
+  document.getElementById?.('globalConfigGuideBanner')?.remove?.();
+}
+function showGlobalConfigBanner(entry,path,message,{routeHint=''}={}){
+  if(!document.body||typeof document.createElement!=='function')return false;
+  dismissGlobalConfigBanner();
+  const host=document.querySelector?.('#homeShell .shell-panel-body, #homeShell .shell-main, #homeShell')||document.body;
+  const banner=document.createElement('aside');
+  banner.id='globalConfigGuideBanner';
+  banner.className='global-config-guide-banner';
+  banner.setAttribute('role','status');
+  banner.setAttribute('aria-live','polite');
+  const titleText=entry?.label||path;
+  banner.innerHTML=`<div class="global-config-guide-copy">
+    <div class="global-config-guide-head">
+      <span class="global-config-guide-eyebrow">插件全局路径定位</span>
+      <strong>${escapeHTML(titleText)}</strong>
+    </div>
+    <p>${escapeHTML(message)}${routeHint?` <span class="global-config-guide-route">${escapeHTML(routeHint)}</span>`:''}</p>
+  </div>
+  <div class="global-config-guide-actions">
+    <code class="global-config-guide-path" data-search-key="${escapeHTML(path)}" title="${escapeHTML(path)}">${escapeHTML(path)}</code>
+    <button type="button" class="button small primary" data-copy-guide-path>复制路径</button>
+    <button type="button" class="button small" data-close-guide-banner aria-label="关闭引导条">收起</button>
+  </div>`;
+  banner.querySelector('[data-copy-guide-path]')?.addEventListener('click',async ev=>{
+    const btn=ev.currentTarget;
+    const copied=await copyTextSafe(path,banner);
+    btn.textContent=copied?'已复制 ✓':'请手动复制';
+    if(copied)toast(`已复制配置路径：${path}`);
+  });
+  banner.querySelector('[data-close-guide-banner]')?.addEventListener('click',()=>banner.remove());
+  host.prepend?.(banner);
+  banner.scrollIntoView?.({behavior:'smooth',block:'nearest'});
+  return true;
+}
 function renderConfigPathForm(entry,path,message){
   return `<form class="config-path-form" method="dialog"><h3 id="configPathTitle">${escapeHTML(entry.label)}</h3>
     <p>${escapeHTML(message)}</p>
@@ -10433,25 +10506,65 @@ function showConfigPath(entry,path,message,related){
   applySearchHighlight(input);
   return false;
 }
-async function openNativeConfig({plugin,path},entry,jump){
+async function openNearestWorkspaceForGlobalConfig(fallbackLocation,jump){
+  if(!fallbackLocation?.tab)return false;
+  const next=fallbackLocation.next||'manage';
+  const subtab=fallbackLocation.modelsTab||fallbackLocation.decisionView||fallbackLocation.understandingTab||fallbackLocation.subtab||'';
+  const nav=navigate(next,fallbackLocation.tab,subtab||undefined);
+  const allowed=nav&&typeof nav.then==='function'?await nav:nav;
+  if(allowed===false||jump!==tokenTaskSettingsJump)return false;
+  requestAnimationFrame(()=>{
+    if(jump!==tokenTaskSettingsJump)return;
+    if(fallbackLocation.modelsTab)window.CompanionModelsPage?.selectTab?.(fallbackLocation.modelsTab,fallbackLocation.modelsSub||'');
+    if(fallbackLocation.decisionView)window.CompanionDecisionPage?.setView?.(fallbackLocation.decisionView);
+    if(fallbackLocation.understandingTab)window.CompanionUnderstandingPage?.select?.(fallbackLocation.understandingTab);
+    if(fallbackLocation.expressionModule)activateExpressionModule?.(fallbackLocation.expressionModule);
+    if(fallbackLocation.selector)waitAndFocusTarget({root:fallbackLocation.root||'',selector:fallbackLocation.selector,highlight:true},jump);
+  });
+  return true;
+}
+async function openNativeConfig({plugin,path},entry,jump,fallbackLocation=null){
   if(!NATIVE_CONFIG_PLUGINS.has(plugin)||!CONFIG_PATH_PATTERN.test(path))return false;
   const title=NATIVE_PLUGIN_TITLES[plugin]||'我会永远陪着你';
+  const panelTarget=CROSS_PLUGIN_PANEL_TARGETS[plugin]||null;
   const route=`AstrBot → 插件 → ${title} → 插件配置`;
   const bridge=window.AstrBotPluginPage;
   const ticket=navigationIntent;
   let ready;
   try{ready=await bridge?.ready?.();}catch{}
   if(ticket!==navigationIntent||jump!==tokenTaskSettingsJump)return false;
-  if(!ready?.supportsConfigNavigation||typeof bridge?.navigatePluginConfig!=='function'){
-    return showConfigPath(entry,path,`当前面板不支持直接定位。请到「${route}」按路径查找。`);
+  /* 1. 优先跨插件面板深链直达（如 记忆面板 367 项 / 陪伴地图 5 项，直接高亮对应可视化控件）。 */
+  if(panelTarget&&typeof bridge?.navigatePluginView==='function'){
+    if(!await pageLeaveDecision()||ticket!==navigationIntent||jump!==tokenTaskSettingsJump)return false;
+    try{
+      const viewResult=await bridge.navigatePluginView(plugin,panelTarget.page,{config_path:path});
+      if(viewResult===true||viewResult?.navigated===true)return true;
+    }catch{}
+    if(ticket!==navigationIntent||jump!==tokenTaskSettingsJump)return false;
   }
-  if(!await pageLeaveDecision()||ticket!==navigationIntent||jump!==tokenTaskSettingsJump)return false;
-  try{
-    const result=await bridge.navigatePluginConfig(plugin,path);
-    if(result?.navigated===true)return true;
-  }catch{}
-  if(ticket!==navigationIntent||jump!==tokenTaskSettingsJump)return false;
-  return showConfigPath(entry,path,`未能打开「${route}」。请确认插件已启用，配置项仍然可用。`);
+  /* 2. 其次尝试宿主原生插件配置深链定位。 */
+  if(ready?.supportsConfigNavigation&&typeof bridge?.navigatePluginConfig==='function'){
+    if(!await pageLeaveDecision()||ticket!==navigationIntent||jump!==tokenTaskSettingsJump)return false;
+    try{
+      const result=await bridge.navigatePluginConfig(plugin,path);
+      if(result?.navigated===true)return true;
+    }catch{}
+    if(ticket!==navigationIntent||jump!==tokenTaskSettingsJump)return false;
+  }
+  /* 3. 旧版宿主回退：绝不弹出阻塞死胡同弹窗——跳到最近工作区并展示轻盈的顶部引导条 + 一键复制路径。 */
+  if(panelTarget){
+    const msg=`请在左侧导航打开「${panelTarget.title} → 设置」直接可视化编辑此项（升级 AstrBot 宿主后支持一键直达高亮）。`;
+    if(showGlobalConfigBanner(entry,path,msg,{routeHint:`或前往「${route}」`}))return true;
+    return showConfigPath(entry,path,`${msg} 也可前往「${route}」按路径查找。`);
+  }
+  const customHint=fallbackLocation?.hostConfigHint||'';
+  const msg=customHint||`此项为插件全局安装级默认参数，可在「${route}」中按下方路径查找并修改。`;
+  if(plugin==='astrbot_plugin_private_companion'&&fallbackLocation?.tab){
+    await openNearestWorkspaceForGlobalConfig(fallbackLocation,jump);
+    if(ticket!==navigationIntent||jump!==tokenTaskSettingsJump)return false;
+  }
+  if(showGlobalConfigBanner(entry,path,msg,{routeHint:`配置入口：${route}`}))return true;
+  return showConfigPath(entry,path,msg);
 }
 
 // Presets, typed paths and Dashboard deep links share one registry.
@@ -10460,8 +10573,11 @@ function searchResultForPath(path){
   if(!CONFIG_PATH_PATTERN.test(key))return null;
   const entries=searchableConfigEntries();
   const candidates=entries.filter(result=>result.schemaPaths?.includes(key));
-  const direct=candidates.find(item=>item.location.nativeConfig?.path===key)||candidates[0];
-  if(direct)return direct.installation?.location.nativeConfig.path===key?{...direct,...direct.installation}:direct;
+  /* 优先命中陪伴小屋内原生可视化控件，绝不被同名 installation/nativeConfig 劫持进全局路径引导。 */
+  const direct=candidates.find(item=>!item.location?.nativeConfig&&!item.location?.compatibility)
+    ||candidates.find(item=>item.location?.nativeConfig?.path===key)
+    ||candidates[0];
+  if(direct)return direct;
   if(key.includes("[")){
     const field=key.replace(/^role\.state\./,"").replace(/\.weeks\[([01])\]$/,(_,index)=>index==="0"?".weekFrom":".weekTo");
     const pattern=field.replace(/\[\d+\]/g,"[]");
