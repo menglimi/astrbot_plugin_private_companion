@@ -5198,6 +5198,38 @@ class PrivateCompanionV2StagingPlugin(Star):
         )
         from .astrbot_host.core_reply_history_guard import canonicalize_request_tools
         canonicalize_request_tools(req)
+        # Only expose trailing <pc_meta> boundary:"push"|"harassment" on private
+        # turns when anti-harassment is actually enabled AND the speaker is not
+        # an exempt admin / AuthorizationTier.CORE owner.
+        core_state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+        prepared_req = core_state.get("prepared") if isinstance(core_state, dict) else None
+        if isinstance(prepared_req, dict) and prepared_req.get("channel") == "private":
+            raw_sys = getattr(req, "system_prompt", None)
+            if isinstance(raw_sys, str) and "boundary" in raw_sys:
+                runtime_ref = getattr(getattr(self, "staging", None), "runtime", None)
+                allow_boundary = False
+                if runtime_ref is not None:
+                    try:
+                        from companion_v2.relationships import harassment as _harassment_cfg
+                        h_cfg = _harassment_cfg.read_settings(runtime_ref)
+                        if bool(h_cfg.get("enabled") and h_cfg.get("model_tag_enabled", True)):
+                            exempt = False
+                            if h_cfg.get("exempt_admins", True):
+                                is_admin_fn = getattr(event, "is_admin", None)
+                                if callable(is_admin_fn) and is_admin_fn():
+                                    exempt = True
+                                else:
+                                    sender_fn = getattr(event, "get_sender_id", None)
+                                    sender_id = str(sender_fn() if callable(sender_fn) else "")
+                                    if sender_id:
+                                        from .astrbot_host.harassment import HarassmentGuard
+                                        exempt = HarassmentGuard._is_core_tier_user(runtime_ref, sender_id)
+                            allow_boundary = not exempt
+                    except Exception:
+                        allow_boundary = False
+                if not allow_boundary:
+                    from companion_v2.conversation.trailing_meta import strip_boundary_from_trailing_meta_rule
+                    req.system_prompt = strip_boundary_from_trailing_meta_rule(raw_sys)
 
     # 外部视频插件晚于感知注入，当前视频和跨轮视频也在这里补上。优先本轮视频，
     # 避免上一条群视频的缓存占用请求，使本轮视频只剩路径占位符。最后就地改写感知
