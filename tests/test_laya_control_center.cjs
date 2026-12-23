@@ -418,9 +418,9 @@ test("1-click presets open confirmation modal with exact per-layer summary and f
   });
   await drain();
 
-  // Initial state matches rules_only across all 11 available legacy switches (17 total slots incl. group cadence/sticker + V2 switches)
+  // Initial state matches rules_only across all 11 available legacy switches (20 total slots incl. group cadence/sticker/banter/super-poke + V2 switches)
   assert.match(h.root.innerHTML, /data-laya-preset="rules_only"/);
-  assert.match(h.root.innerHTML, /本页可控：<b>11 \/ 17 项<\/b>/);
+  assert.match(h.root.innerHTML, /本页可控：<b>11 \/ 20 项<\/b>/);
   assert.match(h.root.innerHTML, /单次意图汇总加速/);
   assert.match(h.root.innerHTML, /QQ 消息气泡贴回应（回复前）/);
   assert.match(h.root.innerHTML, /全局与角色默认（推荐）/);
@@ -1150,7 +1150,7 @@ test("graceful partial-key handling when optional keys are absent and in group s
   h.hub.mount(h.root, { scopeKind: "group", harassmentApi: "" });
   await drain();
 
-  assert.match(h.root.innerHTML, /本页可控：<b>3 \/ 17 项<\/b>/);
+  assert.match(h.root.innerHTML, /本页可控：<b>3 \/ 20 项<\/b>/);
   assert.match(h.root.innerHTML, /仅私聊窗口生效/);
   assert.match(h.root.innerHTML, /当前后端未启用此模块开关/);
 

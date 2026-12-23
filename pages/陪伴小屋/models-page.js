@@ -4442,27 +4442,81 @@ window.CompanionModelsPage = (() => {
     ["segment_mode", "判断分段倾向", "单条、自然分段或保持内容完整"],
     ["tool_need", "判断能力需求", "只提供能力提示，不负责授权或发起工具"],
   ];
+  const layaCustomHeadersText = raw => {
+    if (typeof raw === "string") return raw.trim();
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return "";
+    const entries = Object.entries(raw).filter(([k, v]) => String(k || "").trim() && typeof v === "string");
+    return entries.length ? JSON.stringify(Object.fromEntries(entries), null, 2) : "";
+  };
+  const layaParseCustomHeaders = text => {
+    const clean = String(text ?? "").trim();
+    if (!clean) return { ok: true, value: {} };
+    try {
+      const parsed = JSON.parse(clean);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return { ok: false, error: "自定义请求头需填写 JSON 键值对对象，例如 {\"X-Token\": \"...\"}。" };
+      }
+      const out = {};
+      for (const [k, v] of Object.entries(parsed)) {
+        const key = String(k || "").trim();
+        if (!key || typeof v !== "string") {
+          return { ok: false, error: "自定义请求头的键与值均须为字符串。" };
+        }
+        out[key] = v;
+      }
+      return { ok: true, value: out };
+    } catch {
+      return { ok: false, error: "自定义请求头 JSON 格式无效，请检查引号与逗号。" };
+    }
+  };
   const layaDraftFrom = data => ({enabled: !!data.enabled, mode: data.mode || "local",
     astrbot_provider_id: String(data.astrbot_provider_id ?? ""),
     request_format: data.request_format || "native", remote_model: String(data.remote_model ?? ""),
     endpoint: String(data.endpoint ?? ""), local_model_path: String(data.local_model_path ?? ""),
-    api_key: "", proxy: String(data.proxy ?? ""), timeout_seconds: Number(data.timeout_seconds) || 20,
+    api_key: "", proxy: String(data.proxy ?? ""),
+    timeout_seconds: Number.isFinite(Number(data.timeout_seconds)) ? Math.max(1, Math.min(300, Number(data.timeout_seconds))) : 20,
     followup_confidence_threshold: Math.max(0, Math.min(100, Number(data.followup_confidence_threshold) || 0)),
     turn_intent_bundle_enabled: data.turn_intent_bundle_enabled === true,
     lane_isolation_enabled: data.lane_isolation_enabled !== false,
     foreground_max_concurrency: Math.max(1, Math.min(32, Number.isFinite(Number(data.foreground_max_concurrency)) ? Math.round(Number(data.foreground_max_concurrency)) : 8)),
+    background_max_concurrency: Math.max(1, Math.min(8, Number.isFinite(Number(data.background_max_concurrency)) ? Math.round(Number(data.background_max_concurrency)) : 2)),
     max_questions_per_request: Math.max(0, Math.min(256, Number.isFinite(Number(data.max_questions_per_request)) ? Math.round(Number(data.max_questions_per_request)) : 0)),
     max_batch_tokens: Math.max(0, Math.min(1000000, Number.isFinite(Number(data.max_batch_tokens)) ? Math.round(Number(data.max_batch_tokens)) : 0)),
+    multimodal_image_enabled: data.multimodal_image_enabled !== false,
+    breaker_failure_threshold: Math.max(2, Math.min(10, Number.isFinite(Number(data.breaker_failure_threshold)) ? Math.round(Number(data.breaker_failure_threshold)) : 3)),
+    breaker_cooldown_seconds: Math.max(5, Math.min(120, Number.isFinite(Number(data.breaker_cooldown_seconds)) ? Math.round(Number(data.breaker_cooldown_seconds)) : 15)),
+    max_retries: Math.max(0, Math.min(2, Number.isFinite(Number(data.max_retries)) ? Math.round(Number(data.max_retries)) : 0)),
+    fallback_mode: String(data.fallback_mode ?? ""),
+    fallback_astrbot_provider_id: String(data.fallback_astrbot_provider_id ?? ""),
+    fallback_endpoint: String(data.fallback_endpoint ?? ""),
+    fallback_api_key: "",
+    fallback_remote_model: String(data.fallback_remote_model ?? ""),
+    custom_headers_text: layaCustomHeadersText(data.custom_headers),
     decision_fields: Object.fromEntries(LAYA_DECISION_FIELDS.map(([key]) => [key, data.decision_fields?.[key] !== false]))});
   const layaProxyValue = l => String(l.draft?.proxy ?? "").trim();
   const layaChanges = l => { const changes = {};
     if (!l.data || !l.draft) return changes;
     const saved = layaDraftFrom(l.data);
-    ["enabled", "mode", "astrbot_provider_id", "request_format", "remote_model", "endpoint", "timeout_seconds", "local_model_path", "followup_confidence_threshold", "turn_intent_bundle_enabled", "lane_isolation_enabled", "foreground_max_concurrency", "max_questions_per_request", "max_batch_tokens"].forEach(key => {
-      if (l.draft[key] !== saved[key]) changes[key] = l.draft[key]; });
+    [
+      "enabled", "mode", "astrbot_provider_id", "request_format", "remote_model", "endpoint",
+      "timeout_seconds", "local_model_path", "followup_confidence_threshold",
+      "turn_intent_bundle_enabled", "lane_isolation_enabled", "foreground_max_concurrency",
+      "background_max_concurrency", "max_questions_per_request", "max_batch_tokens",
+      "multimodal_image_enabled", "breaker_failure_threshold", "breaker_cooldown_seconds",
+      "max_retries", "fallback_mode", "fallback_astrbot_provider_id",
+      "fallback_endpoint", "fallback_remote_model",
+    ].forEach(key => {
+      if (l.draft[key] !== saved[key]) changes[key] = l.draft[key];
+    });
     if (LAYA_DECISION_FIELDS.some(([key]) => l.draft.decision_fields[key] !== saved.decision_fields[key]))
       changes.decision_fields = l.draft.decision_fields;
     if (l.draft.api_key) changes.api_key = l.draft.api_key;
+    if (l.draft.fallback_api_key) changes.fallback_api_key = l.draft.fallback_api_key;
+    if (String(l.draft.custom_headers_text ?? "").trim() !== saved.custom_headers_text) {
+      const parsed = layaParseCustomHeaders(l.draft.custom_headers_text);
+      if (parsed.ok) changes.custom_headers = parsed.value;
+      else changes.__custom_headers_error = parsed.error;
+    }
     /* 代理不是密钥：清空输入框就是「直连」，所以空串也要能提交；只有与已保存地址
        不同才算改动，否则保存按钮会一直亮着。 */
     if (layaProxyValue(l) !== String(l.data.proxy ?? "").trim()) changes.proxy = layaProxyValue(l);
@@ -4527,13 +4581,49 @@ window.CompanionModelsPage = (() => {
     }
   }
   async function layaSave(s) { const l = s.laya; if (l.busy || l.loading || !l.data || l.stale || !layaDirty(l)) return;
+    const rawChanges = layaChanges(l);
+    if (rawChanges.__custom_headers_error) {
+      l.bad = true; l.notice = rawChanges.__custom_headers_error; render(); return;
+    }
     /* 保存时总是带上代理地址（含空串）：空串就是直连，不能让「没提交」被误读成
        「保持原值」。 */
-    const ticket = version, changes = {...layaChanges(l), proxy: layaProxyValue(l)}; l.busy = true; l.notice = "正在保存 Laya 配置…"; render();
+    const ticket = version, changes = {...rawChanges, proxy: layaProxyValue(l)}; l.busy = true; l.notice = "正在保存 Laya 配置…"; render();
     try { const data = await api("POST", path + "/laya/save", {revision: l.data.revision, changes}); if (!current(ticket, s)) return;
       l.data = data; l.draft = layaDraftFrom(data); l.stale = false; l.bad = false; l.notice = "Laya 配置已保存。"; }
     catch (err) { if (!current(ticket, s)) return; l.bad = true; l.notice = fail(err, "Laya 配置保存未完成。"); }
     finally { l.busy = false; if (current(ticket, s)) render(); } }
+  async function layaResetBreaker(s) {
+    const l = s.laya; if (l.busy || l.loading || !l.data) return;
+    const ticket = version; l.busy = true; l.notice = "正在重置 Laya 熔断器…"; render();
+    try {
+      const data = await api("POST", path + "/laya/breaker/reset", {});
+      if (!current(ticket, s)) return;
+      if (data && typeof data === "object" && Object.hasOwn(data, "enabled")) {
+        l.data = data; l.draft = layaDraftFrom(data);
+      }
+      l.bad = false; l.notice = "已手动重置 Laya 熔断器，后续请求将立即恢复探测。";
+      await layaRefreshQuiet(s, ticket);
+    } catch (err) {
+      if (!current(ticket, s)) return;
+      l.bad = true; l.notice = layaErrorText(err, "重置熔断失败，请确认后端已升级支持手动重置。");
+    } finally { l.busy = false; if (current(ticket, s)) render(); }
+  }
+  async function layaResetMultimodalCache(s) {
+    const l = s.laya; if (l.busy || l.loading || !l.data) return;
+    const ticket = version; l.busy = true; l.notice = "正在清除多模态图文负向冷却缓存…"; render();
+    try {
+      const data = await api("POST", path + "/laya/multimodal/reset", {});
+      if (!current(ticket, s)) return;
+      if (data && typeof data === "object" && Object.hasOwn(data, "enabled")) {
+        l.data = data; l.draft = layaDraftFrom(data);
+      }
+      l.bad = false; l.notice = "已清除 30 分钟多模态负向缓存，下次图文判断将重新探测端点能力。";
+      await layaRefreshQuiet(s, ticket);
+    } catch (err) {
+      if (!current(ticket, s)) return;
+      l.bad = true; l.notice = layaErrorText(err, "清除多模态缓存失败，请确认后端已升级支持重置接口。");
+    } finally { l.busy = false; if (current(ticket, s)) render(); }
+  }
   /* 远程服务返回的 reason 已由后端脱敏，比 codes 里的通用文案更有诊断价值；
      状态码解释只在 Laya 这里使用，避免影响其他配置页的错误提示。 */
   const LAYA_HTTP_HINTS = {
@@ -4997,14 +5087,52 @@ window.CompanionModelsPage = (() => {
       ? layaSelect(l, "astrbot_provider_id", "AstrBot 判断提供商", "复用 AstrBot 已管理的模型提供方与鉴权，无需重复填写地址和 API Key", astrbotProviderOptions)
       : "";
     const endpointField = mode === "remote"
-      ? layaField(l, "endpoint", "SystemOne 服务地址", fmt === "cloudflare" ? "填到 /ai/run；请求会包 input，返回的 result 会自动拆开" : "可填服务根地址、/v1 或完整 /v1/systemone")
+      ? layaField(l, "endpoint", "SystemOne 服务地址", fmt === "cloudflare" ? "填到 /ai/run；请求会包 input，返回的 result 会自动拆开" : "填写基础地址（根地址或 /v1）自动补全 /v1/systemone；填写星桥等自定义完整路径（如 /v1/decisions/，以 / 结尾或以 /decisions 结尾）则按原路径直连")
       : mode === "jev"
-        ? layaField(l, "endpoint", "网关地址", "仅用于只提供 /v1/chat/completions 的第三方中转；可填服务根地址、/v1 或完整路径")
+        ? layaField(l, "endpoint", "网关地址", "仅用于提供 /v1/chat/completions 的第三方中转；基础地址自动补全 /v1/chat/completions，以 / 结尾的自定义路径按原路径直连")
         : mode === "workers_ai"
           ? layaField(l, "endpoint", "Workers AI 地址", "填 accounts/<ACCOUNT_ID>/ai/run，或只填 accounts/<ACCOUNT_ID>；模型写在请求体里")
           : mode === "gemini_decision"
-            ? layaField(l, "endpoint", "Gemini Decision 服务地址", "留空默认使用 https://generativelanguage.googleapis.com/v1beta/decisions；中转/OpenRouter 可填根地址或完整 /v1beta/decisions")
+            ? layaField(l, "endpoint", "Gemini Decision 服务地址", "留空默认使用 https://generativelanguage.googleapis.com/v1beta/decisions；中转/OpenRouter 可填根地址或完整 /v1beta/decisions（以 / 结尾按原路径直连）")
             : "";
+    const mmCaps = l.data.multimodal_capabilities && typeof l.data.multimodal_capabilities === "object"
+      ? l.data.multimodal_capabilities : null;
+    const mmSupported = mmCaps ? mmCaps.supported === true : l.data.supports_multimodal === true;
+    const mmNegCached = Boolean(mmCaps?.negative_cached);
+    const mmNegRemainSec = Number.isFinite(Number(mmCaps?.negative_cache_remaining_seconds))
+      ? Math.max(0, Math.ceil(Number(mmCaps.negative_cache_remaining_seconds))) : 0;
+    const mmNegText = mmNegRemainSec >= 60 ? `${Math.ceil(mmNegRemainSec / 60)} 分钟` : `${mmNegRemainSec} 秒`;
+    const mmMaxImages = Number.isFinite(Number(mmCaps?.max_images)) && Number(mmCaps.max_images) > 0
+      ? Number(mmCaps.max_images) : null;
+    const mmStatusBadge = mmNegCached
+      ? `<span class="model-tag a">图文负向冷却中 · 剩余 ${esc(mmNegText)}</span>`
+      : mmSupported
+        ? `<span class="model-tag g">支持原生图文判断${mmMaxImages ? ` · 最多 ${mmMaxImages} 张` : ""}</span>`
+        : '<span class="model-tag n">当前仅文本判断</span>';
+    const breakerObj = l.data.breaker && typeof l.data.breaker === "object" ? l.data.breaker : null;
+    const breakerState = String(breakerObj?.state || "closed");
+    const breakerCooldownSec = Number.isFinite(Number(breakerObj?.cooldown_remaining_seconds))
+      ? Math.max(0, Math.ceil(Number(breakerObj.cooldown_remaining_seconds))) : 0;
+    const breakerFails = Number.isFinite(Number(breakerObj?.consecutive_failures ?? breakerObj?.failure_count))
+      ? Number(breakerObj.consecutive_failures ?? breakerObj.failure_count) : 0;
+    const breakerBadge = breakerState === "open"
+      ? `<span class="model-tag r">熔断冷却中${breakerCooldownSec ? ` · ${breakerCooldownSec}s` : ""}</span>`
+      : breakerState === "half_open"
+        ? '<span class="model-tag a">半开恢复探测中</span>'
+        : `<span class="model-tag g">正常闭合${breakerFails > 0 ? ` · 已记录 ${breakerFails} 次失败` : ""}</span>`;
+    const fallbackMode = String(l.draft?.fallback_mode || "");
+    const fallbackModeOptions = [
+      ["", "未启用备用通道（故障时回退本地规则）"],
+      ...(astrbotSupported ? [["astrbot", "备用 AstrBot 判断提供商"]] : []),
+      ["remote", "备用远程 HTTP（SystemOne）"],
+      ["jev", "备用 OpenAI 兼容网关"],
+      ["gemini_decision", "备用 Google Gemini Decision"],
+    ];
+    const fallbackConnFields = fallbackMode === "astrbot"
+      ? layaSelect(l, "fallback_astrbot_provider_id", "备用 AstrBot 判断提供商", "主通道触发熔断或超时时自动切换到此判断提供商", astrbotProviderOptions)
+      : fallbackMode
+        ? `${layaField(l, "fallback_endpoint", "备用服务地址", "主通道故障时自动接管；同样支持末尾 / 原路径直连")}${layaField(l, "fallback_api_key", "备用 API Key", l.data.fallback_api_key_set ? "已配置；留空保留现有密钥" : "按备用服务端要求填写", "password")}${layaField(l, "fallback_remote_model", "备用判断模型名", "留空沿用该协议默认模型名")}`
+        : "";
     const modelField = mode === "astrbot"
       ? ""
       : mode === "local"
@@ -5049,16 +5177,50 @@ window.CompanionModelsPage = (() => {
             <div><h4>服务连接</h4><span>选择接入协议并填写端点、鉴权与判断模型</span></div>
             ${mode === "remote" ? `<div class="model-laya-presets"><button type="button" class="button small" data-laya-preset="laya" ${disabled ? "disabled" : ""}>填入 Laya 官方</button><button type="button" class="button small" data-laya-preset="typesafe" ${disabled ? "disabled" : ""}>填入 TypeSafe Jev 官方</button></div>` : mode === "gemini_decision" ? `<div class="model-laya-presets"><button type="button" class="button small" data-laya-preset="gemini_decision" ${disabled ? "disabled" : ""}>填入 Google Gemini 官方</button></div>` : ""}
           </header>
-          <div class="model-laya-fields">${layaSelect(l, "mode", "接入方式", astrbotSupported ? "推荐直接复用 AstrBot 判断提供商；也可选择本地 Python 包、远程 HTTP 服务（SystemOne）、OpenAI 兼容网关或 Workers AI" : "远程 HTTP 服务走 SystemOne；OpenAI 兼容网关仅用于只提供 /v1/chat/completions 的第三方中转，TypeSafe 官方 Jev 请选「远程 HTTP 服务」", modeOptions)}${astrbotField}${mode === "remote" ? layaSelect(l, "request_format", "接口格式", "官方 SystemOne 平铺，或 Cloudflare Workers AI 的 input 包装", [["native", "Laya 官方 SystemOne"], ["cloudflare", "Cloudflare Workers AI"]]) : ""}${endpointField}${needsManualConn ? layaField(l, "api_key", "API Key", l.data.api_key_set ? "已配置；留空保留现有密钥" : mode === "gemini_decision" ? "Google 官方自动走 x-goog-api-key，中转站自动走 Bearer" : "按服务端要求填写；留空表示不鉴权", "password") : ""}${modelField}</div>
+          <div class="model-laya-fields">${layaSelect(l, "mode", "接入方式", astrbotSupported ? "推荐直接复用 AstrBot 判断提供商；也可选择本地 Python 包、远程 HTTP 服务（SystemOne / 星桥 /v1/decisions）、OpenAI 兼容网关、Workers AI 或 Google Gemini Decision" : "远程 HTTP 服务走 SystemOne（支持末尾 / 原路径直连，如星桥 /v1/decisions/）；也支持 Google Gemini Decision 与 OpenAI 兼容网关", modeOptions)}${astrbotField}${mode === "remote" ? layaSelect(l, "request_format", "接口格式", "官方 SystemOne 平铺，或 Cloudflare Workers AI 的 input 包装", [["native", "Laya 官方 SystemOne"], ["cloudflare", "Cloudflare Workers AI"]]) : ""}${endpointField}${needsManualConn ? layaField(l, "api_key", "API Key", l.data.api_key_set ? "已配置；留空保留现有密钥" : mode === "gemini_decision" ? "Google 官方自动走 x-goog-api-key，中转站自动走 Bearer" : "按服务端要求填写；留空表示不鉴权", "password") : ""}${modelField}</div>
           ${mode === "astrbot" && !astrbotProviders.length ? '<div class="model-alert">当前未检测到可用的 AstrBot 判断提供商。请先在 AstrBot 管理面板添加并启用模型提供商，然后点击上方「刷新」；或改用其他接入方式。</div>' : ""}
           ${layaProtocolAlert(l, mode)}
           ${mode === "remote" && fmt === "cloudflare" ? '<p class="model-note">Cloudflare Workers AI：服务地址填到 <code>/ai/run</code>；请求体会自动包成 <code>{"model": "...", "input": {"state": "...", "questions": {...}}}</code>，HTTP 200 的 <code>result</code> 会自动拆开。模型名按 Workers AI 的模型标识填写。</p>' : ""}
         </section>
+        <section class="model-laya-section model-laya-resilience-bar" aria-label="多模态图文与熔断韧性状态">
+          <div class="model-laya-resilience-item">
+            <div class="model-laya-resilience-copy">
+              <strong>多模态图文能力</strong>
+              ${mmStatusBadge}
+              <small>${mmNegCached ? "此前图文探测失败已进入 30 分钟冷却，更换端点或模型后可立即清除缓存重测。" : mmSupported ? "可在群聊成图预审与图文语境判断中直传内联图片（零输出 Token）。" : "切换 Google Gemini Decision 或支持原生图文的判断端点即可启用毫秒图文预审。"}</small>
+            </div>
+            <button type="button" class="button small" data-laya-mm-reset ${disabled ? "disabled" : ""}>${mmNegCached ? "清除 30m 冷却并重测" : "重测多模态缓存"}</button>
+          </div>
+          <div class="model-laya-resilience-item">
+            <div class="model-laya-resilience-copy">
+              <strong>熔断器保护</strong>
+              ${breakerBadge}
+              <small>${breakerObj?.last_error_code ? `最近异常：${esc(breakerObj.last_error_code)}` : "连续失败达阈值时自动短暂熔断并零延迟回退本地规则，绝不阻塞聊天。"}</small>
+            </div>
+            <button type="button" class="button small" data-laya-breaker-reset ${disabled ? "disabled" : ""}>重置熔断</button>
+          </div>
+        </section>
         <section class="model-laya-section" aria-label="运行与阈值调优">
           <header class="model-laya-section-head">
-            <div><h4>运行与阈值调优</h4><span>设置请求超时、可选代理与连续接话门槛</span></div>
+            <div><h4>运行与阈值调优</h4><span>设置请求超时、可选代理、并发隔离与连续接话门槛（零输出 Token 分类批处理，不涉及生成温度）</span></div>
           </header>
-          <div class="model-laya-fields">${layaField(l, "timeout_seconds", "调用超时（秒）", "用于本地推理或远程连接，不参与语义判断", "number", "", "", {min: 1, max: 300, step: 0.5, inputmode: "decimal"})}${needsManualConn ? layaField(l, "proxy", "代理地址", proxyHint, "text", proxyBadge) : ""}${layaPercentField(l, "followup_confidence_threshold", "连续接话置信阈值", "0 关闭；仅约束非点名续接。Laya 行动概率低于此值时改为旁听，建议从 40–55% 起按日志校准")}${layaField(l, "turn_intent_bundle_enabled", "单次意图汇总路由", "启用 Laya 时在单次推理内并行输出语气、媒体、记忆与贴纸偏好，减少固定关键词误判", "bool")}${layaField(l, "lane_isolation_enabled", "前后台车道硬隔离", "默认开启（推荐）。将前台实时聊天与后台批量任务隔离开来，后台重活绝不阻塞前台秒回", "bool")}${layaField(l, "foreground_max_concurrency", "前台并行决策槽位上限", "前台实时聊天车道允许同时发起的决策并发数（1–32，默认 8）", "number", "", "", {min: 1, max: 32, step: 1, inputmode: "numeric"})}${layaField(l, "max_questions_per_request", "单次判断问题数上限", "0 = 自动适配（默认 16 并随上下文并行拆批）；若使用高容量判断模型（如 Google decision-2 或自建 Jev）可设为 32–256，超限时自动并行拆批不丢问题", "number", "", "", {min: 0, max: 256, step: 1, inputmode: "numeric"})}${layaField(l, "max_batch_tokens", "单次判断批量总 Token 预算", "0 = 自动（默认：问题上限 ≤ 16 或自动时按 24000 预留安全余量防 Jev 422；问题上限 > 16 时不人为截断）；可按端点实际容量自定义 0–1000000", "number", "", "", {min: 0, max: 1000000, step: 1, inputmode: "numeric"})}</div>
+          <div class="model-laya-fields">${layaField(l, "timeout_seconds", "调用超时（秒）", "用于本地推理或远程连接（1–300 秒，支持 0.5 秒步进），不参与语义判断", "number", "", "", {min: 1, max: 300, step: 0.5, inputmode: "decimal"})}${needsManualConn ? layaField(l, "proxy", "代理地址", proxyHint, "text", proxyBadge) : ""}${layaPercentField(l, "followup_confidence_threshold", "连续接话置信阈值", "0 关闭；仅约束非点名续接。Laya 行动概率低于此值时改为旁听，建议从 40–55% 起按日志校准")}${layaField(l, "turn_intent_bundle_enabled", "单次意图汇总路由", "启用 Laya 时在单次推理内并行输出语气、媒体、记忆与贴纸偏好，减少固定关键词误判", "bool")}${layaField(l, "multimodal_image_enabled", "允许原生图片多模态判断", "端点支持图文判断时启用原生内联图片预审；关闭则强制仅发文本特征", "bool")}${layaField(l, "lane_isolation_enabled", "前后台车道硬隔离", "默认开启（推荐）。将前台实时聊天与后台批量任务隔离开来，后台重活绝不阻塞前台秒回", "bool")}${layaField(l, "foreground_max_concurrency", "前台并行决策槽位上限", "前台实时聊天车道允许同时发起的决策并发数（1–32，默认 8）", "number", "", "", {min: 1, max: 32, step: 1, inputmode: "numeric"})}${layaField(l, "max_questions_per_request", "单次判断问题数上限", "0 = 自动适配（默认 16 并随上下文并行拆批）；若使用高容量判断模型（如 Google decision-2 或自建 Jev）可设为 32–256，超限时自动并行拆批不丢问题", "number", "", "", {min: 0, max: 256, step: 1, inputmode: "numeric"})}${layaField(l, "max_batch_tokens", "单次判断批量总 Token 预算", "0 = 自动（默认：问题上限 ≤ 16 或自动时按 24000 预留安全余量防 Jev 422；问题上限 > 16 时不人为截断）；可按端点实际容量自定义 0–1000000", "number", "", "", {min: 0, max: 1000000, step: 1, inputmode: "numeric"})}</div>
+          <details class="model-laya-advanced-fold" data-collapsible-id="laya-advanced-resilience">
+            <summary>进阶传输、熔断阈值、并发与备用 Laya 容错通道</summary>
+            <div class="model-laya-fields model-laya-advanced-grid">
+              ${layaSelect(l, "fallback_mode", "备用 Laya 容错通道", "主通道熔断或超时时自动无缝切至备用通道，保障群聊与记忆门控不掉线", fallbackModeOptions)}
+              ${fallbackConnFields}
+              ${layaField(l, "breaker_failure_threshold", "熔断触发连续失败次数", "连续失败达到此次数后进入熔断冷却（2–10 次，默认 3）", "number", "", "", {min: 2, max: 10, step: 1, inputmode: "numeric"})}
+              ${layaField(l, "breaker_cooldown_seconds", "熔断初始冷却秒数", "触发熔断后的首轮退避冷却时长（5–120 秒，默认 15）", "number", "", "", {min: 5, max: 120, step: 1, inputmode: "numeric"})}
+              ${layaField(l, "max_retries", "瞬时故障重试次数", "仅对网络抖动/5xx/429 在总超时内重试（0–2 次，默认 0）", "number", "", "", {min: 0, max: 2, step: 1, inputmode: "numeric"})}
+              ${layaField(l, "background_max_concurrency", "后台车道最大并发", "记忆摘要/状态预筛等后台判定最大并发槽位（1–8，默认 2）", "number", "", "", {min: 1, max: 8, step: 1, inputmode: "numeric"})}
+              <label class="model-fd model-laya-fd model-laya-fd-wide">
+                <span class="model-laya-label"><span>自定义 HTTP 请求头（JSON，可选）</span></span>
+                <div class="model-laya-control"><textarea class="model-laya-textarea" rows="2" data-laya-field="custom_headers_text" placeholder='例如 {"X-Relay-Group": "companion"}' ${disabled ? "disabled" : ""}>${esc(l.draft?.custom_headers_text || "")}</textarea></div>
+                <small class="model-laya-help">适用于需要附加自定义鉴权头或路由标识的中转站（仅 remote / jev / gemini_decision 模式生效）；留空表示不附加。</small>
+              </label>
+            </div>
+          </details>
         </section>
         <section class="model-laya-section model-laya-decisions${enabledNow ? "" : " is-muted"}" aria-label="决策分类配置">
           <header class="model-laya-section-head">
@@ -5120,8 +5282,18 @@ window.CompanionModelsPage = (() => {
     const value = t.type === "checkbox" ? t.checked : t.type === "number" ? t.valueAsNumber : t.value;
     l.draft[key] = key === "followup_confidence_threshold"
       ? Math.max(0, Math.min(100, Number.isFinite(Number(value)) ? Math.round(Number(value)) : 0))
+      : key === "timeout_seconds"
+        ? (Number.isFinite(Number(value)) ? Math.max(1, Math.min(300, Math.round(Number(value) * 2) / 2)) : 20)
       : key === "foreground_max_concurrency"
         ? Math.max(1, Math.min(32, Number.isFinite(Number(value)) ? Math.round(Number(value)) : 8))
+      : key === "background_max_concurrency"
+        ? Math.max(1, Math.min(8, Number.isFinite(Number(value)) ? Math.round(Number(value)) : 2))
+      : key === "breaker_failure_threshold"
+        ? Math.max(2, Math.min(10, Number.isFinite(Number(value)) ? Math.round(Number(value)) : 3))
+      : key === "breaker_cooldown_seconds"
+        ? Math.max(5, Math.min(120, Number.isFinite(Number(value)) ? Math.round(Number(value)) : 15))
+      : key === "max_retries"
+        ? Math.max(0, Math.min(2, Number.isFinite(Number(value)) ? Math.round(Number(value)) : 0))
       : key === "max_questions_per_request"
         ? Math.max(0, Math.min(256, Number.isFinite(Number(value)) ? Math.round(Number(value)) : 0))
       : key === "max_batch_tokens"
@@ -5152,6 +5324,8 @@ window.CompanionModelsPage = (() => {
     const preset = t.closest("[data-laya-preset]"); if (preset) { layaApplyPreset(s, preset.dataset.layaPreset); return; }
     const copy = t.closest("[data-laya-copy]"); if (copy) { layaCopyInstall(s, copy.dataset.layaCopy); return; }
     if (t.closest("[data-laya-test]")) { layaTest(s); return; }
+    if (t.closest("[data-laya-breaker-reset]")) { layaResetBreaker(s); return; }
+    if (t.closest("[data-laya-mm-reset]")) { layaResetMultimodalCache(s); return; }
     if (t.closest("[data-laya-decide]")) { layaDecide(s); return; } }
   /* ---------- image model ---------- */
   const IMAGE_LABELS = {"image.generate": "文生图", "image.edit": "参考图改图", "image.mask_edit": "蒙版局部改图"};
