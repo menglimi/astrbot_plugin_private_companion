@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 
 def _ensure_astrbot_stub():
-    if importlib.util.find_spec("astrbot") is not None:
+    if "astrbot" not in sys.modules and importlib.util.find_spec("astrbot") is not None:
         return
     def _pkg(name):
         mod = sys.modules.get(name)

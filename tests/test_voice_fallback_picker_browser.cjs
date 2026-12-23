@@ -56,7 +56,9 @@ function buildVoiceProjection(settings, editToken = TOKEN) {
     voice_provider_id: settings.voice_provider_id || "",
     default_provider_id: settings.voice_provider_id || "",
     fallback_provider_ids: settings.voice_fallback_provider_ids || "",
+    zh_fallback_provider_ids: settings.voice_zh_fallback_provider_ids || "",
     ja_fallback_provider_ids: settings.voice_ja_fallback_provider_ids || "",
+    en_fallback_provider_ids: settings.voice_en_fallback_provider_ids || "",
     timeout_seconds: settings.voice_timeout_seconds || 45,
     voice_enabled: Boolean(settings.voice_enabled),
     effective_voice_enabled: Boolean(settings.voice_enabled),
@@ -124,7 +126,9 @@ function buildVoiceStatus(overrides = {}, editToken = TOKEN) {
     voice_ja_provider_id: "FishAudio_JP",
     voice_en_provider_id: "",
     voice_fallback_provider_ids: "FishAudio_CN, Breeze_Warm, legacy-offline-tts",
+    voice_zh_fallback_provider_ids: "",
     voice_ja_fallback_provider_ids: "",
+    voice_en_fallback_provider_ids: "",
     voice_asmr_enabled: false,
     voice_asmr_mode: "auto",
     voice_asmr_reference_id: "",
@@ -341,24 +345,69 @@ test("SSOT voice fallback picker in models/voice browser E2E (desktop 1440x900 +
     await page.goto(server.url, { waitUntil: "domcontentloaded" });
     const frame = page.frameLocator("#plugin");
     const generalPicker = frame.locator('[data-voice-fb-picker="general"]');
-    const jaPicker = frame.locator('[data-voice-fb-picker="ja"]');
+    const langPanel = frame.locator("[data-voice-fb-lang-panel]");
     await generalPicker.waitFor({ state: "visible", timeout: 15000 });
     await page.waitForTimeout(200);
 
-    // 1. Verify two-column desktop grid + initial rendered rows + primary==fallback duplicate warning!
+    // 1. Verify Scheme 1 two-column desktop grid + initial synced active tab (zh) + 3 pill tabs!
     const gridRect = await frame.locator(".model-voice-fb-grid").evaluate(grid => {
       const boxes = [...grid.querySelectorAll(".model-voice-fb-box")].map(el => el.getBoundingClientRect());
       return { leftTop: Math.round(boxes[0].top), rightTop: Math.round(boxes[1].top), rightLeft: Math.round(boxes[1].left), leftRight: Math.round(boxes[0].right) };
     });
-    assert.ok(Math.abs(gridRect.leftTop - gridRect.rightTop) <= 4, "general & ja fallback cards sit side-by-side on desktop");
-    assert.ok(gridRect.rightLeft >= gridRect.leftRight - 2, "ja fallback card sits to the right of general fallback card");
+    assert.ok(Math.abs(gridRect.leftTop - gridRect.rightTop) <= 4, "general & per-language fallback cards sit side-by-side on desktop");
+    assert.ok(gridRect.rightLeft >= gridRect.leftRight - 2, "per-language fallback card sits to the right of general fallback card");
+
+    assert.equal(await langPanel.getAttribute("data-voice-fb-picker"), "zh", "right column auto-syncs to active role language (zh)");
+    assert.equal(await langPanel.locator('[data-voice-fb-tab="zh"]').getAttribute("aria-selected"), "true");
+    assert.equal(await langPanel.locator('[data-voice-fb-tab-count="zh"]').textContent(), "0/5");
+    assert.equal(await langPanel.locator('[data-voice-fb-tab-count="ja"]').textContent(), "0/5");
+    assert.equal(await langPanel.locator('[data-voice-fb-tab-count="en"]').textContent(), "0/5");
 
     assert.equal(await generalPicker.locator(".model-voice-fb-row").count(), 3);
     assert.match(await generalPicker.locator(".model-voice-fb-row").nth(0).textContent(), /FishAudio_CN · s1-mini · 温柔女声/);
     assert.match(await generalPicker.locator(".model-voice-fb-row").nth(0).textContent(), /与当前主模型相同/);
     assert.match(await generalPicker.locator(".model-voice-fb-row").nth(2).textContent(), /legacy-offline-tts.*未在当前 TTS 列表/);
     assert.equal(await generalPicker.locator('[data-voice-fb-count="general"]').textContent(), "3 / 5");
-    assert.match(await jaPicker.locator(".model-voice-fb-empty").textContent(), /留空时直接沿用通用备用顺序/);
+    assert.match(await langPanel.locator(".model-voice-fb-empty").textContent(), /中文留空时直接沿用通用备用顺序/);
+
+    // 1b. Bidirectional UX: clicking top language card (ja / en) syncs right fallback column; clicking pill tab switches directly!
+    await frame.locator('[data-voice-lang="ja"]').click();
+    assert.equal(await langPanel.getAttribute("data-voice-fb-picker"), "ja");
+    assert.equal(await langPanel.locator('[data-voice-fb-tab="ja"]').getAttribute("aria-selected"), "true");
+    assert.match(await langPanel.locator(".model-voice-fb-empty").textContent(), /日语留空时直接沿用通用备用顺序/);
+
+    await frame.locator('[data-voice-lang="en"]').click();
+    assert.equal(await langPanel.getAttribute("data-voice-fb-picker"), "en");
+    assert.equal(await langPanel.locator('[data-voice-fb-tab="en"]').getAttribute("aria-selected"), "true");
+    assert.match(await langPanel.locator(".model-voice-fb-empty").textContent(), /英语留空时直接沿用通用备用顺序/);
+
+    // Switch back to zh via top card, add zh fallback including a primary==fallback duplicate (FishAudio_CN) + Breeze_Warm!
+    await frame.locator('[data-voice-lang="zh"]').click();
+    assert.equal(await langPanel.getAttribute("data-voice-fb-picker"), "zh");
+    await langPanel.locator('[data-voice-fb-add="zh"]').selectOption("FishAudio_CN");
+    await langPanel.locator('[data-voice-fb-add="zh"]').selectOption("EdgeTTS_Fallback");
+    assert.equal(await langPanel.locator('[data-voice-fb-tab-count="zh"]').textContent(), "2/5");
+    assert.match(await langPanel.locator(".model-voice-fb-row").nth(0).textContent(), /与当前主模型相同/);
+    // Top live effective chain preview reflects zh-specific fallback BEFORE universal fallback!
+    assert.match(await frame.locator("[data-voice-effective-chain]").textContent(), /1\. EdgeTTS_Fallback[\s\S]*中文专属/);
+    // 1-click "移除重复" removes zh primary duplicate cleanly!
+    await langPanel.locator(".model-voice-inline-link").first().click();
+    assert.equal(await langPanel.locator('[data-voice-fb-tab-count="zh"]').textContent(), "1/5");
+
+    // Directly click pill tabs inside the right card (en & ja) without moving top selection!
+    await langPanel.locator('[data-voice-fb-tab="en"]').click();
+    assert.equal(await langPanel.getAttribute("data-voice-fb-picker"), "en");
+    await langPanel.locator('[data-voice-fb-add="en"]').selectOption("Breeze_Warm");
+    assert.equal(await langPanel.locator('[data-voice-fb-tab-count="en"]').textContent(), "1/5");
+
+    await langPanel.locator('[data-voice-fb-tab="ja"]').click();
+    assert.equal(await langPanel.getAttribute("data-voice-fb-picker"), "ja");
+    await langPanel.locator('[data-voice-fb-add="ja"]').selectOption("CosyVoice_Alt");
+    assert.equal(await langPanel.locator('[data-voice-fb-tab-count="ja"]').textContent(), "1/5");
+    // All 3 pill tab counts remain visible simultaneously!
+    assert.equal(await langPanel.locator('[data-voice-fb-tab-count="zh"]').textContent(), "1/5");
+    assert.equal(await langPanel.locator('[data-voice-fb-tab-count="ja"]').textContent(), "1/5");
+    assert.equal(await langPanel.locator('[data-voice-fb-tab-count="en"]').textContent(), "1/5");
 
     // 2. Dropdown marks already-added items disabled; selecting adds immediately!
     const disabledOpt = await generalPicker.locator('select option[value="FishAudio_CN"]').evaluate(el => ({
@@ -413,15 +462,16 @@ test("SSOT voice fallback picker in models/voice browser E2E (desktop 1440x900 +
     await generalPicker.locator(".model-voice-inline-link").first().click();
     assert.equal(await generalPicker.locator(".model-voice-fb-row").count(), 4);
 
-    // 7. Save from sticky bar & verify lossless comma-separated wire format!
-    await jaPicker.locator('[data-voice-fb-add="ja"]').selectOption("CosyVoice_Alt");
+    // 7. Save from sticky bar & verify lossless comma-separated wire format across all 4 fallback chains!
     await frame.locator('[data-voice-stickybar] [data-voice-save]').click();
     await page.waitForTimeout(200);
     assert.equal(server.saves.length, 1);
+    assert.equal(server.saves[0].changes.voice_zh_fallback_provider_ids, "EdgeTTS_Fallback");
     assert.equal(server.saves[0].changes.voice_ja_fallback_provider_ids, "CosyVoice_Alt");
+    assert.equal(server.saves[0].changes.voice_en_fallback_provider_ids, "Breeze_Warm");
     assert.match(server.saves[0].changes.voice_fallback_provider_ids, /Breeze_Warm/);
 
-    // 8. Verify search canonical owner points cleanly to models.surface -> #manage/models/voice!
+    // 8. Verify search canonical owners for general + zh + ja + en point cleanly to models.surface -> #manage/models/voice!
     const searchCheck = await frame.locator("body").evaluate(() => {
       const combined = [
         ...(window.CompanionModelsPage?.searchEntries?.() || []),
@@ -429,28 +479,136 @@ test("SSOT voice fallback picker in models/voice browser E2E (desktop 1440x900 +
       ];
       const prepared = window.CompanionSearchEngine.prepare(combined);
       const results = window.CompanionSearchEngine.search(prepared, "语音备用模型顺序");
+      const zhResults = window.CompanionSearchEngine.search(prepared, "中文语音备用模型顺序");
       const jaResults = window.CompanionSearchEngine.search(prepared, "日语语音备用模型顺序");
+      const enResults = window.CompanionSearchEngine.search(prepared, "英语语音备用模型顺序");
       const owner = window.CompanionSearchRegistry.pluginConfigCanonicalOwner("voice_reply.fallback_provider_ids");
+      const ownerZh = window.CompanionSearchRegistry.pluginConfigCanonicalOwner("voice_reply.zh_fallback_provider_ids");
+      const ownerEn = window.CompanionSearchRegistry.pluginConfigCanonicalOwner("voice_reply.en_fallback_provider_ids");
       const loc = window.CompanionSearchRegistry.pluginConfigLocation({
         path: "voice_reply.fallback_provider_ids", section: "voice_reply", field: "fallback_provider_ids",
       });
+      const locZh = window.CompanionSearchRegistry.pluginConfigLocation({
+        path: "voice_reply.zh_fallback_provider_ids", section: "voice_reply", field: "zh_fallback_provider_ids",
+      });
+      const locEn = window.CompanionSearchRegistry.pluginConfigLocation({
+        path: "voice_reply.en_fallback_provider_ids", section: "voice_reply", field: "en_fallback_provider_ids",
+      });
       return {
         topGeneral: results[0]?.item?.field || "",
+        topZh: zhResults[0]?.item?.field || "",
         topJa: jaResults[0]?.item?.field || "",
+        topEn: enResults[0]?.item?.field || "",
         owner,
+        ownerZh,
+        ownerEn,
         locTab: loc?.tab || "",
         locModelsTab: loc?.modelsTab || "",
         locTargetField: loc?.targetField || "",
         locHint: loc?.hostConfigHint || "",
+        locZhModelsTab: locZh?.modelsTab || "",
+        locZhTargetField: locZh?.targetField || "",
+        locEnModelsTab: locEn?.modelsTab || "",
+        locEnTargetField: locEn?.targetField || "",
       };
     });
     assert.equal(searchCheck.topGeneral, "voice_fallback_provider_ids");
+    assert.equal(searchCheck.topZh, "voice_zh_fallback_provider_ids");
     assert.equal(searchCheck.topJa, "voice_ja_fallback_provider_ids");
+    assert.equal(searchCheck.topEn, "voice_en_fallback_provider_ids");
     assert.deepEqual(searchCheck.owner, { group: "models.surface", field: "voice_fallback_provider_ids" });
+    assert.deepEqual(searchCheck.ownerZh, { group: "models.surface", field: "voice_zh_fallback_provider_ids" });
+    assert.deepEqual(searchCheck.ownerEn, { group: "models.surface", field: "voice_en_fallback_provider_ids" });
     assert.equal(searchCheck.locTab, "models");
     assert.equal(searchCheck.locModelsTab, "voice");
     assert.equal(searchCheck.locTargetField, "voice_fallback_provider_ids");
     assert.equal(searchCheck.locHint, "");
+    assert.equal(searchCheck.locZhModelsTab, "voice");
+    assert.equal(searchCheck.locZhTargetField, "voice_zh_fallback_provider_ids");
+    assert.equal(searchCheck.locEnModelsTab, "voice");
+    assert.equal(searchCheck.locEnTargetField, "voice_en_fallback_provider_ids");
+
+    // 8b. Verify WCAG AA (>= 4.5:1) contrast on 3-language fallback pill tabs in BOTH light (courtyard) & dark (night) modes!
+    const contrastCheck = await frame.locator("body").evaluate(() => {
+      const cvs = document.createElement("canvas");
+      cvs.width = 1;
+      cvs.height = 1;
+      const ctx2d = cvs.getContext("2d", { willReadFrequently: true });
+      const parseRgba = str => {
+        const s = String(str || "").trim();
+        if (!s || s === "transparent") return [0, 0, 0, 0];
+        const mRgb = /rgba?\((\d+(?:\.\d+)?),\s*(\d+(?:\.\d+)?),\s*(\d+(?:\.\d+)?)(?:,\s*(\d+(?:\.\d+)?))?\)/.exec(s);
+        if (mRgb) return [Number(mRgb[1]), Number(mRgb[2]), Number(mRgb[3]), mRgb[4] === undefined ? 1 : Number(mRgb[4])];
+        const mSrgb = /color\(srgb\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)(?:\s*\/\s*([\d.]+))?\)/.exec(s);
+        if (mSrgb) return [Number(mSrgb[1]) * 255, Number(mSrgb[2]) * 255, Number(mSrgb[3]) * 255, mSrgb[4] === undefined ? 1 : Number(mSrgb[4])];
+        ctx2d.clearRect(0, 0, 1, 1);
+        ctx2d.fillStyle = s;
+        ctx2d.fillRect(0, 0, 1, 1);
+        const d = ctx2d.getImageData(0, 0, 1, 1).data;
+        return [d[0], d[1], d[2], d[3] / 255];
+      };
+      const blend = (fg, bg) => {
+        const a = fg[3];
+        return [
+          fg[0] * a + bg[0] * (1 - a),
+          fg[1] * a + bg[1] * (1 - a),
+          fg[2] * a + bg[2] * (1 - a),
+          1,
+        ];
+      };
+      const effectiveBg = el => {
+        const stack = [];
+        for (let cur = el; cur; cur = cur.parentElement) {
+          const rgba = parseRgba(getComputedStyle(cur).backgroundColor);
+          if (rgba[3] > 0) stack.push(rgba);
+          if (rgba[3] >= 0.999) break;
+        }
+        let acc = [255, 255, 255, 1];
+        for (let i = stack.length - 1; i >= 0; i--) acc = blend(stack[i], acc);
+        return acc;
+      };
+      const lum = ([r, g, b]) => {
+        const c = [r, g, b].map(v => {
+          const s = v / 255;
+          return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+        });
+        return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+      };
+      const ratio = el => {
+        const bg = effectiveBg(el);
+        const fg = blend(parseRgba(getComputedStyle(el).color), bg);
+        const l1 = lum(fg), l2 = lum(bg);
+        return Number(((Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05)).toFixed(2));
+      };
+      const measure = theme => {
+        const prevMotion = document.documentElement.dataset.motion;
+        document.documentElement.dataset.motion = "off";
+        document.documentElement.dataset.theme = theme;
+        void document.body.offsetHeight;
+        const activeTab = document.querySelector(".model-voice-fb-tab.is-active");
+        const idleTab = document.querySelector(".model-voice-fb-tab:not(.is-active)");
+        const activeBadge = activeTab?.querySelector(".model-voice-fb-tab-badge");
+        const idleBadge = idleTab?.querySelector(".model-voice-fb-tab-badge");
+        const res = {
+          activeTab: { ratio: ratio(activeTab), fg: getComputedStyle(activeTab).color, bg: getComputedStyle(activeTab).backgroundColor, parentBg: getComputedStyle(activeTab.parentElement).backgroundColor },
+          idleTab: { ratio: ratio(idleTab), fg: getComputedStyle(idleTab).color, bg: getComputedStyle(idleTab).backgroundColor, parentBg: getComputedStyle(idleTab.parentElement).backgroundColor },
+          activeBadge: { ratio: ratio(activeBadge), fg: getComputedStyle(activeBadge).color, bg: getComputedStyle(activeBadge).backgroundColor },
+          idleBadge: { ratio: ratio(idleBadge), fg: getComputedStyle(idleBadge).color, bg: getComputedStyle(idleBadge).backgroundColor },
+        };
+        if (prevMotion === undefined) delete document.documentElement.dataset.motion;
+        else document.documentElement.dataset.motion = prevMotion;
+        return res;
+      };
+      const light = measure("courtyard");
+      const dark = measure("night");
+      document.documentElement.dataset.theme = "courtyard";
+      return { light, dark };
+    });
+    for (const [mode, metrics] of Object.entries(contrastCheck)) {
+      for (const [label, info] of Object.entries(metrics)) {
+        assert.ok(info.ratio >= 4.5, `WCAG AA contrast failed in ${mode} mode for ${label}: ${info.ratio}:1 < 4.5:1 (${JSON.stringify(info)})`);
+      }
+    }
 
     // 9. Desktop & Mobile 390x844 zero horizontal overflow!
     const desktopOverflow = await frame.locator("body").evaluate(() => ({

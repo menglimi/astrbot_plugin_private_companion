@@ -928,7 +928,14 @@
       "zh_provider_id": {
         "description": "中文 TTS Provider ID",
         "type": "string",
-        "default": ""
+        "default": "",
+        "hint": "支持单个 ID 或逗号分隔的中文 TTS 备选链。"
+      },
+      "zh_fallback_provider_ids": {
+        "description": "中文备选 TTS Provider 链",
+        "type": "string",
+        "default": "",
+        "hint": "可选，多个中文 TTS Provider ID 用逗号或换行分隔（最多 5 个），主中文 TTS 异常或未加载时自动顺次切换，再沿用通用备选链。"
       },
       "ja_provider_id": {
         "description": "日语 TTS Provider ID",
@@ -940,12 +947,19 @@
         "description": "日语备选 TTS Provider 链",
         "type": "string",
         "default": "",
-        "hint": "可选，多个日语 TTS Provider ID 用逗号或换行分隔（最多 5 个），主日语 TTS 异常或未加载时自动顺次切换。"
+        "hint": "可选，多个日语 TTS Provider ID 用逗号或换行分隔（最多 5 个），主日语 TTS 异常或未加载时自动顺次切换，再沿用通用备选链。"
       },
       "en_provider_id": {
         "description": "英语 TTS Provider ID",
         "type": "string",
-        "default": ""
+        "default": "",
+        "hint": "支持单个 ID 或逗号分隔的英语 TTS 备选链。"
+      },
+      "en_fallback_provider_ids": {
+        "description": "英语备选 TTS Provider 链",
+        "type": "string",
+        "default": "",
+        "hint": "可选，多个英语 TTS Provider ID 用逗号或换行分隔（最多 5 个），主英语 TTS 异常或未加载时自动顺次切换，再沿用通用备选链。"
       },
       "private_zh_provider_id": {
         "description": "私聊中文 TTS Provider ID",

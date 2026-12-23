@@ -127,7 +127,9 @@ async function startSsotServer() {
     voice_ja_provider_id: "FishAudio_JP",
     voice_en_provider_id: "FishAudio_EN",
     voice_fallback_provider_ids: "Backup_One",
+    voice_zh_fallback_provider_ids: "",
     voice_ja_fallback_provider_ids: "",
+    voice_en_fallback_provider_ids: "",
     voice_asmr_enabled: false,
     voice_asmr_mode: "auto",
     voice_asmr_reference_id: "",
@@ -196,7 +198,9 @@ async function startSsotServer() {
       voice_provider_id: s.voice_provider_id,
       default_provider_id: s.voice_provider_id,
       fallback_provider_ids: s.voice_fallback_provider_ids,
+      zh_fallback_provider_ids: s.voice_zh_fallback_provider_ids,
       ja_fallback_provider_ids: s.voice_ja_fallback_provider_ids,
+      en_fallback_provider_ids: s.voice_en_fallback_provider_ids,
       timeout_seconds: s.voice_timeout_seconds,
       voice_enabled: s.voice_enabled,
       effective_voice_enabled: s.voice_enabled,
@@ -424,6 +428,12 @@ test("Scheme A SSOT + Dual-Scope + Auto-Follow + 3/3 Pinned Sync + Cross-Page St
     await pinBanner.waitFor({ state: "visible", timeout: 5000 });
     assert.match(await pinBanner.textContent(), /3\/3 个语种单独固定在旧服务/);
     await frame.locator("[data-voice-sync-all-langs]").click();
+    // Also configure zh & en per-language fallback chains via Scheme 1 right-column pill tabs!
+    const langFbPanel = frame.locator("[data-voice-fb-lang-panel]");
+    await langFbPanel.locator('[data-voice-fb-tab="zh"]').click();
+    await langFbPanel.locator('[data-voice-fb-add="zh"]').selectOption("FishAudio_CN");
+    await langFbPanel.locator('[data-voice-fb-tab="en"]').click();
+    await langFbPanel.locator('[data-voice-fb-add="en"]').selectOption("FishAudio_EN");
     await frame.locator("[data-voice-stickybar] [data-voice-save]").click();
     await page.waitForTimeout(200);
 
@@ -432,6 +442,8 @@ test("Scheme A SSOT + Dual-Scope + Auto-Follow + 3/3 Pinned Sync + Cross-Page St
     assert.equal(lastVoiceSave.params.changes.voice_zh_provider_id, "");
     assert.equal(lastVoiceSave.params.changes.voice_ja_provider_id, "");
     assert.equal(lastVoiceSave.params.changes.voice_en_provider_id, "");
+    assert.equal(lastVoiceSave.params.changes.voice_zh_fallback_provider_ids, "FishAudio_CN");
+    assert.equal(lastVoiceSave.params.changes.voice_en_fallback_provider_ids, "FishAudio_EN");
 
     // 4. Verify truthful blank-language copy AND "测试合成" stays ENABLED on blank/inheriting language!
     const blankOptText = await frame.locator('[data-voice-provider] option[value=""]').textContent();
@@ -482,13 +494,18 @@ test("Scheme A SSOT + Dual-Scope + Auto-Follow + 3/3 Pinned Sync + Cross-Page St
     assert.equal(resetCall.params.layer, "window");
     assert.deepEqual(resetCall.params.reset_to_inherit, ["voice_provider_id"]);
 
-    // 6. Verify 图 1 -> 图 2 0ms sync (well inside old 15s READ_CACHE TTL)!
+    // 6. Verify 图 1 -> 图 2 0ms sync (well inside old 15s READ_CACHE TTL) including 3-lang fallback summary!
     await frame.locator('[data-voice-stickybar] [data-manage="expression"]').click();
     await summaryCard.waitFor({ state: "visible", timeout: 10000 });
     await page.waitForTimeout(200);
-    assert.match(await summaryCard.textContent(), /CosyVoice_New/,
+    const summaryText = await summaryCard.textContent();
+    assert.match(summaryText, /CosyVoice_New/,
       "图 2 must immediately reflect 图 1 save (CosyVoice_New) with zero 15s stale cache!");
-    assert.doesNotMatch(await summaryCard.textContent(), /SyuanDrama3/,
+    assert.match(summaryText, /中文备用链[\s\S]*FishAudio_CN/,
+      "图 2 live summary must immediately reflect zh fallback chain saved in 图 1!");
+    assert.match(summaryText, /英语备用链[\s\S]*FishAudio_EN/,
+      "图 2 live summary must immediately reflect en fallback chain saved in 图 1!");
+    assert.doesNotMatch(summaryText, /SyuanDrama3/,
       "stale SyuanDrama3 must be gone from 图 2 immediately!");
 
     // 7. Verify 图 2 -> 图 1 0ms sync (change voice_language to ja in 图 2, return to 图 1)!

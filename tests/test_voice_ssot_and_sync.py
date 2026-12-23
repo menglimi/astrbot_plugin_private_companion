@@ -4,6 +4,7 @@ import asyncio
 import base64
 import importlib.util
 import json
+import logging
 from pathlib import Path
 import sys
 import tempfile
@@ -14,7 +15,7 @@ from unittest.mock import patch
 
 
 def _ensure_astrbot_stub():
-    if importlib.util.find_spec("astrbot") is not None:
+    if "astrbot" not in sys.modules and importlib.util.find_spec("astrbot") is not None:
         return
 
     def _pkg(name):
@@ -27,9 +28,15 @@ def _ensure_astrbot_stub():
 
     astrbot = _pkg("astrbot")
     api = _pkg("astrbot.api")
+    if not hasattr(api, "logger"):
+        api.logger = logging.getLogger("astrbot.stub")
     web = _pkg("astrbot.api.web")
     if not hasattr(web, "request"):
         web.request = SimpleNamespace(query={}, username="tester")
+    if not hasattr(web, "json_response"):
+        web.json_response = lambda data=None, **_kwargs: data
+    if not hasattr(web, "file_response"):
+        web.file_response = lambda path=None, **_kwargs: path
     core = _pkg("astrbot.core")
     utils = _pkg("astrbot.core.utils")
     apath = _pkg("astrbot.core.utils.astrbot_path")
@@ -67,7 +74,9 @@ def _base_settings(**overrides):
         "voice_ja_provider_id": "AlmoonDrama3",
         "voice_en_provider_id": "",
         "voice_fallback_provider_ids": "AlmoonDrama3, EdgeTTS_Alt",
+        "voice_zh_fallback_provider_ids": "",
         "voice_ja_fallback_provider_ids": "AlmoonDrama3",
+        "voice_en_fallback_provider_ids": "",
         "voice_private_zh_provider_id": "",
         "voice_private_ja_provider_id": "",
         "voice_private_en_provider_id": "",
@@ -117,6 +126,25 @@ class VoiceSsotProjectionAndValidationTests(unittest.TestCase):
         self.assertEqual(eff_blank["en"]["source"], "session")
         self.assertEqual(eff_blank["en"]["chain"], [])
 
+        # Symmetric zh & en fallback chains precede universal fallback and flag primary==fallback duplicates
+        sym = _base_settings(
+            voice_zh_provider_id="FishAudio_CN",
+            voice_zh_fallback_provider_ids="FishAudio_CN, ZH_Backup1",
+            voice_en_provider_id="",
+            voice_en_fallback_provider_ids="EN_Backup1, SyuanDrama3",
+        )
+        eff_sym = model_api._compute_effective_by_language(
+            sym, loaded | {"FishAudio_CN", "ZH_Backup1", "EN_Backup1"}
+        )
+        self.assertEqual(eff_sym["zh"]["lang_fallbacks"], ["FishAudio_CN", "ZH_Backup1"])
+        self.assertEqual(eff_sym["zh"]["duplicate_fallbacks"], ["FishAudio_CN"])
+        self.assertEqual(eff_sym["zh"]["fallbacks"], ["ZH_Backup1", "AlmoonDrama3", "EdgeTTS_Alt"])
+        self.assertEqual(eff_sym["zh"]["chain"], ["FishAudio_CN", "ZH_Backup1", "AlmoonDrama3", "EdgeTTS_Alt"])
+        self.assertEqual(eff_sym["en"]["provider_id"], "SyuanDrama3")
+        self.assertEqual(eff_sym["en"]["duplicate_fallbacks"], ["SyuanDrama3"])
+        self.assertEqual(eff_sym["en"]["fallbacks"], ["EN_Backup1", "AlmoonDrama3", "EdgeTTS_Alt"])
+        self.assertEqual(eff_sym["en"]["chain"], ["SyuanDrama3", "EN_Backup1", "AlmoonDrama3", "EdgeTTS_Alt"])
+
     def test_validate_voice_save_payload_allows_ssot_fields_resets_and_enforces_limit(self):
         layer, changes, resets = model_api._validate_voice_save_payload({
             "operation_key": "op-1",
@@ -128,33 +156,51 @@ class VoiceSsotProjectionAndValidationTests(unittest.TestCase):
                 "voice_ja_provider_id": "",
                 "voice_en_provider_id": "",
                 "voice_fallback_provider_ids": "SyuanDrama3, EdgeTTS_Alt",
+                "voice_zh_fallback_provider_ids": "FishAudio_CN, Breeze_Warm",
                 "voice_ja_fallback_provider_ids": "FishAudio_JP",
+                "voice_en_fallback_provider_ids": "FishAudio_EN",
                 "voice_timeout_seconds": 90,
             },
         })
         self.assertEqual(layer, "role")
         self.assertEqual(resets, [])
         self.assertEqual(changes["voice_provider_id"], "AlmoonDrama3")
+        self.assertEqual(changes["voice_zh_fallback_provider_ids"], "FishAudio_CN, Breeze_Warm")
+        self.assertEqual(changes["voice_en_fallback_provider_ids"], "FishAudio_EN")
 
-        # Window reset_to_inherit with empty changes is accepted
+        # Window reset_to_inherit with empty changes is accepted (including zh/en fallback fields)
         layer_w, changes_w, resets_w = model_api._validate_voice_save_payload({
             "operation_key": "op-2",
             "edit_token": TOKEN_WIN,
             "layer": "window",
             "changes": {},
-            "reset_to_inherit": ["voice_provider_id", "voice_ja_provider_id"],
+            "reset_to_inherit": [
+                "voice_provider_id",
+                "voice_ja_provider_id",
+                "voice_zh_fallback_provider_ids",
+                "voice_en_fallback_provider_ids",
+            ],
         })
         self.assertEqual(layer_w, "window")
         self.assertEqual(changes_w, {})
-        self.assertEqual(resets_w, ["voice_provider_id", "voice_ja_provider_id"])
+        self.assertEqual(
+            resets_w,
+            [
+                "voice_provider_id",
+                "voice_ja_provider_id",
+                "voice_zh_fallback_provider_ids",
+                "voice_en_fallback_provider_ids",
+            ],
+        )
 
-        # Rejects > 5 unique fallback providers
-        with self.assertRaises(ValueError):
-            model_api._validate_voice_save_payload({
-                "operation_key": "op-3",
-                "edit_token": TOKEN_ROLE,
-                "changes": {"voice_fallback_provider_ids": "p1, p2, p3, p4, p5, p6"},
-            })
+        # Rejects > 5 unique fallback providers across general, zh, and en fallback fields
+        for field in ("voice_fallback_provider_ids", "voice_zh_fallback_provider_ids", "voice_en_fallback_provider_ids"):
+            with self.assertRaises(ValueError):
+                model_api._validate_voice_save_payload({
+                    "operation_key": f"op-overflow-{field}",
+                    "edit_token": TOKEN_ROLE,
+                    "changes": {field: "p1, p2, p3, p4, p5, p6"},
+                })
 
         # Rejects overlapping changes & reset_to_inherit
         with self.assertRaises(ValueError):
@@ -167,8 +213,14 @@ class VoiceSsotProjectionAndValidationTests(unittest.TestCase):
             })
 
     def test_projection_exposes_ssot_fields_dual_scope_and_shadowed_windows(self):
-        role_settings = _base_settings()
-        win_settings = _base_settings(voice_provider_id="WindowSpecialTTS")
+        role_settings = _base_settings(
+            voice_zh_fallback_provider_ids="SyuanDrama3, EdgeTTS_Alt",
+            voice_en_fallback_provider_ids="EdgeTTS_Alt",
+        )
+        win_settings = _base_settings(
+            voice_provider_id="WindowSpecialTTS",
+            voice_zh_fallback_provider_ids="WindowSpecialTTS",
+        )
 
         class FakeReplyManagement:
             def __init__(self, _app, _target, *, layer=ConfigLayer.WINDOW):
@@ -180,13 +232,13 @@ class VoiceSsotProjectionAndValidationTests(unittest.TestCase):
                     return Outcome.success({
                         "settings": role_settings,
                         "edit_token": TOKEN_ROLE,
-                        "shadowed_window_fields": ["voice_provider_id", "unrelated_text_field"],
+                        "shadowed_window_fields": ["voice_provider_id", "voice_zh_fallback_provider_ids", "unrelated_text_field"],
                         "shadowed_windows": [
                             {
                                 "scope_kind": "private",
                                 "native_scope_id": "u-1",
                                 "is_current_window": True,
-                                "fields": ["voice_provider_id", "unrelated_text_field"],
+                                "fields": ["voice_provider_id", "voice_zh_fallback_provider_ids", "unrelated_text_field"],
                             },
                             {
                                 "scope_kind": "group",
@@ -203,8 +255,11 @@ class VoiceSsotProjectionAndValidationTests(unittest.TestCase):
                     "edit_token": TOKEN_WIN,
                     "shadowed_window_fields": [],
                     "shadowed_windows": [],
-                    "window_override_fields": ["voice_provider_id", "unrelated_text_field"],
-                    "provenance": {"voice_provider_id": {"layer": "window", "explicit": True}},
+                    "window_override_fields": ["voice_provider_id", "voice_zh_fallback_provider_ids", "unrelated_text_field"],
+                    "provenance": {
+                        "voice_provider_id": {"layer": "window", "explicit": True},
+                        "voice_zh_fallback_provider_ids": {"layer": "window", "explicit": True},
+                    },
                 })
 
         class FakeReplyWebAPI:
@@ -234,16 +289,19 @@ class VoiceSsotProjectionAndValidationTests(unittest.TestCase):
         self.assertEqual(role_proj["voice_provider_id"], "SyuanDrama3")
         self.assertEqual(role_proj["default_provider_id"], "SyuanDrama3")
         self.assertEqual(role_proj["fallback_chain"], ["AlmoonDrama3", "EdgeTTS_Alt"])
+        self.assertEqual(role_proj["zh_fallback_chain"], ["SyuanDrama3", "EdgeTTS_Alt"])
         self.assertEqual(role_proj["ja_fallback_chain"], ["AlmoonDrama3"])
-        self.assertEqual(role_proj["shadowed_window_fields"], ["voice_provider_id"])
+        self.assertEqual(role_proj["en_fallback_chain"], ["EdgeTTS_Alt"])
+        self.assertEqual(role_proj["shadowed_window_fields"], ["voice_provider_id", "voice_zh_fallback_provider_ids"])
         self.assertEqual(len(role_proj["shadowed_windows"]), 1)
-        self.assertEqual(role_proj["shadowed_windows"][0]["fields"], ["voice_provider_id"])
+        self.assertEqual(role_proj["shadowed_windows"][0]["fields"], ["voice_provider_id", "voice_zh_fallback_provider_ids"])
         self.assertEqual(role_proj["effective_by_language"]["zh"]["source"], "default")
 
         self.assertEqual(win_proj["layer"], "window")
         self.assertEqual(win_proj["voice_provider_id"], "WindowSpecialTTS")
-        self.assertEqual(win_proj["window_override_fields"], ["voice_provider_id"])
+        self.assertEqual(win_proj["window_override_fields"], ["voice_provider_id", "voice_zh_fallback_provider_ids"])
         self.assertEqual(win_proj["role_defaults"]["voice_provider_id"], "SyuanDrama3")
+        self.assertEqual(win_proj["role_defaults"]["voice_zh_fallback_provider_ids"], "SyuanDrama3, EdgeTTS_Alt")
 
 
 class VoiceTestBlankLanguageChainTests(unittest.IsolatedAsyncioTestCase):
@@ -279,7 +337,9 @@ class VoiceTestBlankLanguageChainTests(unittest.IsolatedAsyncioTestCase):
                 "channels": [],
                 "voice_provider_id": "PrimaryDown",
                 "fallback_provider_ids": "BackupOK",
+                "zh_fallback_provider_ids": "",
                 "ja_fallback_provider_ids": "",
+                "en_fallback_provider_ids": "",
                 "timeout_seconds": 10,
             }
 
@@ -300,6 +360,28 @@ class VoiceTestBlankLanguageChainTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result["attempted_providers"], ["PrimaryDown", "BackupOK"])
             self.assertTrue(result["fallback_used"])
             self.assertEqual(base64.b64decode(result["audio_base64"]), b"RIFF0000WAVEfmt ")
+
+            # Draft language-specific zh_fallback_provider_ids is tried BEFORE universal fallback!
+            providers["ZhSpecificOK"] = WorkingProvider()
+            projection_zh = {
+                **projection,
+                "providers": [{"id": "PrimaryDown"}, {"id": "ZhSpecificOK"}, {"id": "BackupOK"}],
+            }
+            with (
+                patch.object(model_api, "_find_tts_provider", side_effect=lambda _ctx, pid: providers.get(pid)),
+                patch.object(model_api, "_read_audio", return_value=b"RIFF0000WAVEfmt "),
+            ):
+                result_zh = await api._probe_voice_candidates(
+                    projection=projection_zh,
+                    language="zh",
+                    provider_id="",
+                    draft_overrides={"voice_zh_fallback_provider_ids": "ZhSpecificOK"},
+                    authorize_recheck=lambda: None,
+                )
+            self.assertEqual(result_zh["status"], "ok")
+            self.assertEqual(result_zh["provider_id"], "ZhSpecificOK")
+            self.assertEqual(result_zh["attempted_providers"], ["PrimaryDown", "ZhSpecificOK"])
+            self.assertTrue(result_zh["fallback_used"])
 
 
 class GroupVoiceRoutesAndCatalogTests(unittest.TestCase):

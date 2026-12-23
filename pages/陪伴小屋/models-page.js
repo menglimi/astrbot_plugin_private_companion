@@ -4098,7 +4098,9 @@ window.CompanionModelsPage = (() => {
     voice_ja_provider_id: "日语 TTS 扩展",
     voice_en_provider_id: "英语 TTS 扩展",
     voice_fallback_provider_ids: "语音备用模型顺序",
+    voice_zh_fallback_provider_ids: "中文语音备用模型顺序",
     voice_ja_fallback_provider_ids: "日语语音备用模型顺序",
+    voice_en_fallback_provider_ids: "英语语音备用模型顺序",
     voice_private_zh_provider_id: "私聊 · 中文 TTS",
     voice_private_ja_provider_id: "私聊 · 日语 TTS",
     voice_private_en_provider_id: "私聊 · 英语 TTS",
@@ -4107,6 +4109,18 @@ window.CompanionModelsPage = (() => {
     voice_group_en_provider_id: "群聊 · 英语 TTS",
     voice_timeout_seconds: "合成超时（秒）",
   };
+  const VOICE_FALLBACK_LANGS = ["zh", "ja", "en"];
+  const VOICE_FALLBACK_KEYS = ["general", "zh", "ja", "en"];
+  const voiceFallbackFieldName = which => (
+    VOICE_FALLBACK_LANGS.includes(which) ? `voice_${which}_fallback_provider_ids` : "voice_fallback_provider_ids"
+  );
+  const voiceFallbackDraftKey = which => (
+    VOICE_FALLBACK_LANGS.includes(which) ? `${which}_fallback_provider_ids` : "fallback_provider_ids"
+  );
+  const voiceFallbackChainKey = which => (
+    VOICE_FALLBACK_LANGS.includes(which) ? `${which}_fallback_chain` : "fallback_chain"
+  );
+  const makeVoiceFallbackUiMap = fill => ({ general: fill, zh: fill, ja: fill, en: fill });
   let voiceFbDragState = null;
   const parseVoiceFallbackChain = raw => {
     const items = Array.isArray(raw)
@@ -4163,7 +4177,7 @@ window.CompanionModelsPage = (() => {
   const voiceBinding = (v, lang) => String(v.draft?.bindings?.[lang.k] ?? "");
   const voiceChannelBinding = (v, channel, lang) => String(v.draft?.channels?.[channel]?.[lang.k] ?? "");
   const voiceFallbackList = (v, which) => parseVoiceFallbackChain(
-    which === "ja" ? v.draft?.ja_fallback_provider_ids : v.draft?.fallback_provider_ids
+    v.draft?.[voiceFallbackDraftKey(which)] ?? ""
   );
   const voiceEffectiveForLang = (v, langKey) => {
     const providers = v.data?.providers || [];
@@ -4172,22 +4186,20 @@ window.CompanionModelsPage = (() => {
     const defaultBind = String(v.draft?.default_provider_id ?? "").trim();
     const primary = langBind || defaultBind;
     const source = langBind ? "language" : (defaultBind ? "default" : "session");
-    const jaFb = langKey === "ja" ? voiceFallbackList(v, "ja") : [];
+    const langFallbacks = VOICE_FALLBACK_LANGS.includes(langKey) ? voiceFallbackList(v, langKey) : [];
     const genFb = voiceFallbackList(v, "general");
-    const rawFb = parseVoiceFallbackChain([...jaFb, ...genFb]);
+    const rawFb = parseVoiceFallbackChain([...langFallbacks, ...genFb]);
     const duplicateFallbacks = primary ? rawFb.filter(id => id === primary) : [];
     const fallbacks = primary ? rawFb.filter(id => id !== primary) : rawFb;
     const chain = parseVoiceFallbackChain([...(primary ? [primary] : []), ...rawFb]);
     const loaded = Boolean(primary && loadedIds.has(primary));
     const anyChainLoaded = chain.some(id => loadedIds.has(id));
     const canTest = Boolean(providers.length > 0 && (anyChainLoaded || source === "session"));
-    return { primary, source, langBind, defaultBind, fallbacks, duplicateFallbacks, chain, loaded, anyChainLoaded, canTest };
+    return { primary, source, langBind, defaultBind, langFallbacks, fallbacks, duplicateFallbacks, chain, loaded, anyChainLoaded, canTest };
   };
   const voiceSavedDefault = data => String(data?.voice_provider_id ?? data?.default_provider_id ?? "");
   const voiceSavedFallback = (data, which) => formatVoiceFallbackChain(
-    which === "ja"
-      ? (data?.ja_fallback_provider_ids ?? data?.ja_fallback_chain ?? "")
-      : (data?.fallback_provider_ids ?? data?.fallback_chain ?? "")
+    data?.[voiceFallbackDraftKey(which)] ?? data?.[voiceFallbackChainKey(which)] ?? ""
   );
   const voiceChanges = v => { const changes = {};
     if (!v.data || !v.draft) return changes;
@@ -4201,10 +4213,10 @@ window.CompanionModelsPage = (() => {
       const current = voiceChannelBinding(v, channel.k, lang), saved = String(channel.bindings?.[lang.k] ?? "");
       if (current !== saved) changes[name] = current;
     }
-    const curGenFb = formatVoiceFallbackChain(v.draft.fallback_provider_ids);
-    if (curGenFb !== voiceSavedFallback(v.data, "general")) changes.voice_fallback_provider_ids = curGenFb;
-    const curJaFb = formatVoiceFallbackChain(v.draft.ja_fallback_provider_ids);
-    if (curJaFb !== voiceSavedFallback(v.data, "ja")) changes.voice_ja_fallback_provider_ids = curJaFb;
+    for (const which of VOICE_FALLBACK_KEYS) {
+      const curFb = formatVoiceFallbackChain(v.draft[voiceFallbackDraftKey(which)]);
+      if (curFb !== voiceSavedFallback(v.data, which)) changes[voiceFallbackFieldName(which)] = curFb;
+    }
     if (v.draft.timeout_seconds !== v.data.timeout_seconds) changes.voice_timeout_seconds = v.draft.timeout_seconds;
     return changes; };
   const voiceDirty = v => !!v.data && !!v.draft && Object.keys(voiceChanges(v)).length > 0;
@@ -4216,7 +4228,9 @@ window.CompanionModelsPage = (() => {
       Object.fromEntries(Object.entries(channel.bindings || {}).map(([k, val]) => [k, String(val ?? "")])),
     ])),
     fallback_provider_ids: voiceSavedFallback(data, "general"),
+    zh_fallback_provider_ids: voiceSavedFallback(data, "zh"),
     ja_fallback_provider_ids: voiceSavedFallback(data, "ja"),
+    en_fallback_provider_ids: voiceSavedFallback(data, "en"),
     timeout_seconds: data.timeout_seconds,
   });
   function syncVoiceInitialLanguage(v, data) {
@@ -4231,6 +4245,11 @@ window.CompanionModelsPage = (() => {
       }
     } else if (!langs.some(l => l.k === v.ui.lang)) {
       v.ui.lang = serverLang && langs.some(l => l.k === serverLang) ? serverLang : langs[0].k;
+    }
+    if (!v.ui.fbLang || !langs.some(l => l.k === v.ui.fbLang)) {
+      v.ui.fbLang = v.ui.lang;
+    } else if (!v.ui.userPickedFbLang && !v.ui.userPickedLang) {
+      v.ui.fbLang = v.ui.lang;
     }
   }
   async function voiceRefresh(s, { silent = false } = {}) {
@@ -4349,7 +4368,9 @@ window.CompanionModelsPage = (() => {
               voice_provider_id: voiceDefaultBinding(v),
               [`voice_${lang.k}_provider_id`]: explicitBind,
               voice_fallback_provider_ids: formatVoiceFallbackChain(v.draft.fallback_provider_ids),
+              voice_zh_fallback_provider_ids: formatVoiceFallbackChain(v.draft.zh_fallback_provider_ids),
               voice_ja_fallback_provider_ids: formatVoiceFallbackChain(v.draft.ja_fallback_provider_ids),
+              voice_en_fallback_provider_ids: formatVoiceFallbackChain(v.draft.en_fallback_provider_ids),
             },
           };
       const result = await api("POST", base + "/voice/test", payload, 125000);
@@ -4559,21 +4580,16 @@ window.CompanionModelsPage = (() => {
       v.bad = true; v.notice = fail(err, "语音服务连接测试未完成。");
     } finally { v.ttsBusy = false; v.ttsTesting = false; if (current(ticket, s)) render(); } }
 
-  function voiceFallbackCardMarkup(v, which) {
-    const isJa = which === "ja";
-    const fieldName = isJa ? "voice_ja_fallback_provider_ids" : "voice_fallback_provider_ids";
-    const title = isJa ? "日语语音备用模型顺序" : "通用语音备用模型顺序";
-    const help = isJa
-      ? "日语主模型失败或超时时优先尝试这里的模型，再继续按通用备用顺序尝试（最多 5 个）。"
-      : "主 TTS 失败或超时时依次尝试。主模型与备用模型合计最多尝试 5 个不同服务。";
+  function voiceFallbackInnerMarkup(v, which, { title, emptyText }) {
+    const isLang = VOICE_FALLBACK_LANGS.includes(which);
     const list = voiceFallbackList(v, which);
     const providers = v.data?.providers || [];
     const loadedMap = new Map(providers.map(p => [p.id, p]));
     const disabled = v.busy || v.loading || v.pending;
     const atLimit = list.length >= VOICE_MAX_FALLBACKS;
     const primaryIds = new Set(
-      isJa
-        ? [voiceEffectiveForLang(v, "ja").primary].filter(Boolean)
+      isLang
+        ? [voiceEffectiveForLang(v, which).primary].filter(Boolean)
         : [
             voiceDefaultBinding(v),
             ...(v.data?.languages || []).map(l => voiceEffectiveForLang(v, l.k).primary),
@@ -4582,28 +4598,26 @@ window.CompanionModelsPage = (() => {
     const manualOpen = Boolean(v.ui.fbManualOpen?.[which]);
     const manualText = String(v.ui.fbManualText?.[which] ?? "");
     const feedback = String(v.ui.fbFeedback?.[which] ?? "");
-    const windowOverrides = new Set(v.data?.window_override_fields || []);
-    const isWinOverridden = v.layer === "window" && windowOverrides.has(fieldName);
     const rowsMarkup = list.length
-      ? `<ol class="model-voice-fb-list" data-voice-fb-list="${which}">${list.map((pid, idx) => {
+      ? `<ol class="model-voice-fb-list" data-voice-fb-list="${esc(which)}">${list.map((pid, idx) => {
           const item = loadedMap.get(pid);
           const display = item ? [item.id, item.model, item.voice].filter(Boolean).join(" · ") : pid;
           const dupPrimary = primaryIds.has(pid);
-          return `<li class="model-voice-fb-row${dupPrimary ? " is-dup" : ""}" draggable="${disabled ? "false" : "true"}" data-voice-fb-row="${which}" data-voice-fb-index="${idx}">
+          return `<li class="model-voice-fb-row${dupPrimary ? " is-dup" : ""}" draggable="${disabled ? "false" : "true"}" data-voice-fb-row="${esc(which)}" data-voice-fb-index="${idx}">
             <span class="model-voice-fb-rank">${idx + 1}</span>
             <span class="model-voice-fb-info">
               <strong title="${esc(display)}">${esc(display)}</strong>
               <small>${esc(pid)}${item ? "" : " · 未在当前 TTS 列表"}</small>
-              ${dupPrimary ? `<em class="model-voice-fb-dupwarn">与当前主模型相同，故障时会自动跳过 <button type="button" class="model-voice-inline-link" data-voice-fb-remove="${which}" data-voice-fb-index="${idx}" ${disabled ? "disabled" : ""}>移除重复</button></em>` : ""}
+              ${dupPrimary ? `<em class="model-voice-fb-dupwarn">与当前主模型相同，故障时会自动跳过 <button type="button" class="model-voice-inline-link" data-voice-fb-remove="${esc(which)}" data-voice-fb-index="${idx}" ${disabled ? "disabled" : ""}>移除重复</button></em>` : ""}
             </span>
             <span class="model-voice-fb-ops">
-              <button type="button" class="model-voice-fb-op" data-voice-fb-move="up" data-voice-fb-which="${which}" data-voice-fb-index="${idx}" aria-label="上移" title="上移" ${disabled || idx === 0 ? "disabled" : ""}>↑</button>
-              <button type="button" class="model-voice-fb-op" data-voice-fb-move="down" data-voice-fb-which="${which}" data-voice-fb-index="${idx}" aria-label="下移" title="下移" ${disabled || idx === list.length - 1 ? "disabled" : ""}>↓</button>
-              <button type="button" class="model-voice-fb-op is-remove" data-voice-fb-remove="${which}" data-voice-fb-index="${idx}" aria-label="移除" title="移除" ${disabled ? "disabled" : ""}>×</button>
+              <button type="button" class="model-voice-fb-op" data-voice-fb-move="up" data-voice-fb-which="${esc(which)}" data-voice-fb-index="${idx}" aria-label="上移" title="上移" ${disabled || idx === 0 ? "disabled" : ""}>↑</button>
+              <button type="button" class="model-voice-fb-op" data-voice-fb-move="down" data-voice-fb-which="${esc(which)}" data-voice-fb-index="${idx}" aria-label="下移" title="下移" ${disabled || idx === list.length - 1 ? "disabled" : ""}>↓</button>
+              <button type="button" class="model-voice-fb-op is-remove" data-voice-fb-remove="${esc(which)}" data-voice-fb-index="${idx}" aria-label="移除" title="移除" ${disabled ? "disabled" : ""}>×</button>
             </span>
           </li>`;
         }).join("")}</ol>`
-      : `<p class="model-voice-fb-empty">${isJa ? "留空时直接沿用通用备用顺序" : "暂未配置备用模型，主引擎失败时将直接退回文字"}</p>`;
+      : `<p class="model-voice-fb-empty">${esc(emptyText)}</p>`;
     const addOptions = [
       `<option value="">${atLimit ? "已达 5 个上限" : "+ 从已加载语音服务添加…"}</option>`,
       ...providers.map(p => {
@@ -4612,25 +4626,79 @@ window.CompanionModelsPage = (() => {
         return `<option value="${esc(p.id)}" ${added ? "disabled" : ""}>${esc(label)}${added ? "（已添加）" : ""}</option>`;
       }),
     ].join("");
-    return `<section class="model-voice-fb-box" data-voice-fb-picker="${which}" data-voice-field="${fieldName}">
+    return `${rowsMarkup}
+      <div class="model-voice-fb-addbar">
+        <select data-voice-fb-add="${esc(which)}" aria-label="添加${esc(title)}" ${disabled || atLimit ? "disabled" : ""}>${addOptions}</select>
+        <button type="button" class="button small" data-voice-fb-manual-toggle="${esc(which)}" ${disabled || atLimit ? "disabled" : ""}>${manualOpen ? "收起手动输入" : "手动填 ID"}</button>
+      </div>
+      ${manualOpen ? `<div class="model-voice-fb-manual">
+        <input type="text" data-voice-fb-manual-input="${esc(which)}" value="${esc(manualText)}" placeholder="输入一个或多个 TTS ID（逗号分隔），回车添加" ${disabled || atLimit ? "disabled" : ""}>
+        <button type="button" class="button small" data-voice-fb-manual-commit="${esc(which)}" ${disabled || atLimit ? "disabled" : ""}>添加</button>
+      </div>` : ""}
+      ${feedback ? `<p class="model-voice-fb-feedback" role="status">${esc(feedback)}</p>` : ""}`;
+  }
+
+  function voiceFallbackCardMarkup(v, which) {
+    const fieldName = voiceFallbackFieldName(which);
+    const title = "通用语音备用模型顺序";
+    const help = "主 TTS 失败或超时时依次尝试；若语种专属备用未配置或全部失败，则顺次尝试这里的通用备用（最多 5 个）。";
+    const list = voiceFallbackList(v, which);
+    const disabled = v.busy || v.loading || v.pending;
+    const windowOverrides = new Set(v.data?.window_override_fields || []);
+    const isWinOverridden = v.layer === "window" && windowOverrides.has(fieldName);
+    return `<section class="model-voice-fb-box" data-voice-fb-picker="general" data-voice-field="${fieldName}">
       <div class="model-voice-fb-head">
         <div>
           <h4>${title}${isWinOverridden ? ' <span class="model-tag a">窗口覆盖</span>' : ""}</h4>
           <p class="model-note">${help}</p>
         </div>
-        <span class="model-voice-fb-count" data-voice-fb-count="${which}">${list.length} / ${VOICE_MAX_FALLBACKS}</span>
+        <span class="model-voice-fb-count" data-voice-fb-count="general">${list.length} / ${VOICE_MAX_FALLBACKS}</span>
         ${isWinOverridden ? `<button type="button" class="button small" data-voice-reset-field="${fieldName}" ${disabled ? "disabled" : ""}>恢复跟随角色</button>` : ""}
       </div>
-      ${rowsMarkup}
-      <div class="model-voice-fb-addbar">
-        <select data-voice-fb-add="${which}" aria-label="添加${title}" ${disabled || atLimit ? "disabled" : ""}>${addOptions}</select>
-        <button type="button" class="button small" data-voice-fb-manual-toggle="${which}" ${disabled || atLimit ? "disabled" : ""}>${manualOpen ? "收起手动输入" : "手动填 ID"}</button>
+      ${voiceFallbackInnerMarkup(v, "general", {
+        title,
+        emptyText: "暂未配置备用模型，主引擎失败时将直接退回文字",
+      })}
+    </section>`;
+  }
+
+  function voiceLangFallbackCardMarkup(v) {
+    const langs = (v.data?.languages || []).length
+      ? v.data.languages
+      : [{ k: "zh", n: "中文" }, { k: "ja", n: "日语" }, { k: "en", n: "英语" }];
+    const activeLang = langs.find(item => item.k === v.ui.fbLang) || voiceCurrent(v);
+    const which = VOICE_FALLBACK_LANGS.includes(activeLang.k) ? activeLang.k : "zh";
+    const langName = activeLang.n || ({ zh: "中文", ja: "日语", en: "英语" }[which] || which);
+    const fieldName = voiceFallbackFieldName(which);
+    const list = voiceFallbackList(v, which);
+    const disabled = v.busy || v.loading || v.pending;
+    const windowOverrides = new Set(v.data?.window_override_fields || []);
+    const isWinOverridden = v.layer === "window" && windowOverrides.has(fieldName);
+    const tabsMarkup = `<div class="model-voice-fb-tabs" role="tablist" aria-label="分语种备用模型切换" data-voice-fb-tabs>${langs.map(item => {
+      const cnt = voiceFallbackList(v, item.k).length;
+      const isActive = item.k === which;
+      const hasWinOv = v.layer === "window" && windowOverrides.has(voiceFallbackFieldName(item.k));
+      return `<button type="button" role="tab" class="model-voice-fb-tab${isActive ? " is-active" : ""}${cnt > 0 ? " has-items" : ""}" data-voice-fb-tab="${esc(item.k)}" aria-selected="${isActive ? "true" : "false"}" title="${esc(item.n)}专属备用（已配置 ${cnt}/${VOICE_MAX_FALLBACKS}${hasWinOv ? " · 窗口覆盖" : ""}）">
+        <span class="model-voice-fb-tab-name">${esc(item.n)}</span>
+        <span class="model-voice-fb-tab-badge" data-voice-fb-tab-count="${esc(item.k)}">${cnt}/${VOICE_MAX_FALLBACKS}</span>
+      </button>`;
+    }).join("")}</div>`;
+    return `<section class="model-voice-fb-box model-voice-fb-lang-box" data-voice-fb-lang-panel data-voice-fb-picker="${esc(which)}" data-voice-field="${esc(fieldName)}">
+      <div class="model-voice-fb-head">
+        <div>
+          <h4>分语种专属备用顺序${isWinOverridden ? ' <span class="model-tag a">窗口覆盖</span>' : ""}</h4>
+          <p class="model-note">${esc(langName)}主模型失败时优先尝试这里的模型，再按左侧通用备用顺序尝试（最多 ${VOICE_MAX_FALLBACKS} 个）。</p>
+        </div>
+        <span class="model-voice-fb-count" data-voice-fb-count="${esc(which)}">${list.length} / ${VOICE_MAX_FALLBACKS}</span>
+        ${isWinOverridden ? `<button type="button" class="button small" data-voice-reset-field="${esc(fieldName)}" ${disabled ? "disabled" : ""}>恢复跟随角色</button>` : ""}
       </div>
-      ${manualOpen ? `<div class="model-voice-fb-manual">
-        <input type="text" data-voice-fb-manual-input="${which}" value="${esc(manualText)}" placeholder="输入一个或多个 TTS ID（逗号分隔），回车添加" ${disabled || atLimit ? "disabled" : ""}>
-        <button type="button" class="button small" data-voice-fb-manual-commit="${which}" ${disabled || atLimit ? "disabled" : ""}>添加</button>
-      </div>` : ""}
-      ${feedback ? `<p class="model-voice-fb-feedback" role="status">${esc(feedback)}</p>` : ""}
+      ${tabsMarkup}
+      <div class="model-voice-fb-panel" role="tabpanel" data-voice-fb-tabpanel="${esc(which)}">
+        ${voiceFallbackInnerMarkup(v, which, {
+          title: `${langName}语音备用模型顺序`,
+          emptyText: `${langName}留空时直接沿用通用备用顺序`,
+        })}
+      </div>
     </section>`;
   }
 
@@ -4761,13 +4829,17 @@ window.CompanionModelsPage = (() => {
           </div>`
         : "");
 
+    const langFbSet = new Set(eff.langFallbacks || []);
     const effectiveChainMarkup = `<div class="model-voice-chain-bar" data-voice-effective-chain>
       <span class="model-voice-chain-label">${esc(lang.n)}当前实际生效</span>
       <span class="model-voice-chain-node is-primary${missing ? " is-miss" : ""}">
         ${eff.primary ? esc(voiceProviderDisplay(providers, eff.primary)) : "AstrBot 当前会话默认"}
         <em>${esc(voiceSourceTag[eff.source] || "")}</em>
       </span>
-      ${eff.fallbacks.length ? `<span class="model-voice-chain-arrow">→</span><span class="model-voice-chain-label">备用</span>${eff.fallbacks.map((id, i) => `<span class="model-voice-chain-node">${i + 1}. ${esc(voiceProviderDisplay(providers, id))}</span>`).join("")}` : '<span class="model-voice-chain-none">无备用容灾</span>'}
+      ${eff.fallbacks.length ? `<span class="model-voice-chain-arrow">→</span><span class="model-voice-chain-label">备用</span>${eff.fallbacks.map((id, i) => {
+        const isLangSpecific = langFbSet.has(id);
+        return `<span class="model-voice-chain-node${isLangSpecific ? " is-lang-fb" : ""}" title="${isLangSpecific ? `${esc(lang.n)}专属备用` : "通用备用"}">${i + 1}. ${esc(voiceProviderDisplay(providers, id))}${isLangSpecific ? ` <em>${esc(lang.n)}专属</em>` : ""}</span>`;
+      }).join("")}` : '<span class="model-voice-chain-none">无备用容灾</span>'}
     </div>`;
 
     const channelMatrix = channels.length ? `<div class="model-card model-vmatrix-card${v.ui.matrixOpen ? " is-open" : ""}" data-voice-matrix-card>
@@ -4862,7 +4934,7 @@ window.CompanionModelsPage = (() => {
           <span class="model-tag n">支持拖拽与上下排序</span></div>
         <div class="model-voice-fb-grid">
           ${voiceFallbackCardMarkup(v, "general")}
-          ${voiceFallbackCardMarkup(v, "ja")}
+          ${voiceLangFallbackCardMarkup(v)}
         </div>
       </div>
       ${channelMatrix}
@@ -4881,9 +4953,8 @@ window.CompanionModelsPage = (() => {
   }
   function voiceSetFallbackList(v, which, nextList, feedback = "") {
     const formatted = formatVoiceFallbackChain(nextList);
-    if (which === "ja") v.draft.ja_fallback_provider_ids = formatted;
-    else v.draft.fallback_provider_ids = formatted;
-    v.ui.fbFeedback ||= { general: "", ja: "" };
+    v.draft[voiceFallbackDraftKey(which)] = formatted;
+    v.ui.fbFeedback ||= makeVoiceFallbackUiMap("");
     v.ui.fbFeedback[which] = feedback;
     clearVoiceTest(v);
   }
@@ -4928,7 +4999,7 @@ window.CompanionModelsPage = (() => {
     }
     if (t.matches("[data-voice-fb-manual-input]")) {
       const which = t.dataset.voiceFbManualInput;
-      v.ui.fbManualText ||= { general: "", ja: "" };
+      v.ui.fbManualText ||= makeVoiceFallbackUiMap("");
       v.ui.fbManualText[which] = t.value;
       return;
     }
@@ -4964,7 +5035,7 @@ window.CompanionModelsPage = (() => {
       if (v.busy || v.loading || !v.data || v.pending) return;
       v.draft = voiceDraft(v.data);
       v.ui.pinPrompt = null;
-      v.ui.fbFeedback = { general: "", ja: "" };
+      v.ui.fbFeedback = makeVoiceFallbackUiMap("");
       v.bad = false; v.notice = "已放弃未保存的语音改动。";
       clearVoiceTest(v); render(); return;
     }
@@ -5024,10 +5095,20 @@ window.CompanionModelsPage = (() => {
       }
       return;
     }
+    const fbTab = t.closest("[data-voice-fb-tab]");
+    if (fbTab) {
+      const nextLang = fbTab.dataset.voiceFbTab;
+      if (VOICE_FALLBACK_LANGS.includes(nextLang) && v.ui.fbLang !== nextLang) {
+        v.ui.fbLang = nextLang;
+        v.ui.userPickedFbLang = true;
+        render();
+      }
+      return;
+    }
     const fbManualToggle = t.closest("[data-voice-fb-manual-toggle]");
     if (fbManualToggle) {
       const which = fbManualToggle.dataset.voiceFbManualToggle;
-      v.ui.fbManualOpen ||= { general: false, ja: false };
+      v.ui.fbManualOpen ||= makeVoiceFallbackUiMap(false);
       v.ui.fbManualOpen[which] = !v.ui.fbManualOpen[which];
       render(); return;
     }
@@ -5055,6 +5136,7 @@ window.CompanionModelsPage = (() => {
       if (v.ui.lang !== lang.dataset.voiceLang) clearVoiceTest(v);
       v.ui.lang = lang.dataset.voiceLang;
       v.ui.userPickedLang = true;
+      if (VOICE_FALLBACK_LANGS.includes(v.ui.lang)) v.ui.fbLang = v.ui.lang;
       render(); return;
     }
     if (t.closest("[data-voice-editor]")) { v.editorOpen = !v.editorOpen; if (v.editorOpen && !v.catalog) ttsCatalogLoad(s); render(); return; }
@@ -8424,9 +8506,14 @@ window.CompanionModelsPage = (() => {
     const fname = String(field || "").trim();
     selectTab("voice", { notify: false });
     const langMatch = /^voice_(zh|ja|en)_provider_id$/.exec(fname);
+    const fbLangMatch = /^voice_(zh|ja|en)_fallback_provider_ids$/.exec(fname);
     if (langMatch) {
       v.ui.lang = langMatch[1];
       v.ui.userPickedLang = true;
+      v.ui.fbLang = langMatch[1];
+    } else if (fbLangMatch) {
+      v.ui.fbLang = fbLangMatch[1];
+      v.ui.userPickedFbLang = true;
     }
     if (/^voice_(?:private|group)_(?:zh|ja|en)_provider_id$/.test(fname)) {
       v.ui.matrixOpen = true;
@@ -8453,7 +8540,8 @@ window.CompanionModelsPage = (() => {
         if (!current(ticket, s) || s.tab !== "voice") return;
         if (v.loaded && v.data) {
           if (/^voice_(?:private|group)_/.test(fname)) v.ui.matrixOpen = true;
-          if (langMatch) { v.ui.lang = langMatch[1]; v.ui.userPickedLang = true; }
+          if (langMatch) { v.ui.lang = langMatch[1]; v.ui.userPickedLang = true; v.ui.fbLang = langMatch[1]; }
+          else if (fbLangMatch) { v.ui.fbLang = fbLangMatch[1]; v.ui.userPickedFbLang = true; }
           render();
           locate();
           return;
@@ -8661,7 +8749,7 @@ window.CompanionModelsPage = (() => {
     const text = String(inputEl.value ?? "").trim();
     if (text) {
       voiceAddFallbackTokens(v, which, text);
-      v.ui.fbManualText ||= { general: "", ja: "" };
+      v.ui.fbManualText ||= makeVoiceFallbackUiMap("");
       v.ui.fbManualText[which] = "";
       render();
     }
@@ -8679,7 +8767,7 @@ window.CompanionModelsPage = (() => {
     const end = typeof inputEl.selectionEnd === "number" ? inputEl.selectionEnd : start;
     inputEl.value = inputEl.value.slice(0, start) + normalized + inputEl.value.slice(end);
     const which = inputEl.dataset.voiceFbManualInput;
-    s.voice.ui.fbManualText ||= { general: "", ja: "" };
+    s.voice.ui.fbManualText ||= makeVoiceFallbackUiMap("");
     s.voice.ui.fbManualText[which] = inputEl.value;
   }
   /* ---------- lifecycle ---------- */
@@ -8733,7 +8821,7 @@ window.CompanionModelsPage = (() => {
       drawer: null, expOpen: {}, pol: null, pausedRuleSnapshot: null, rule: { query: "", picked: [], report: null, testing: false }, peak: { on: true, provider: "", start: "09:00", end: "12:00", windows: "09:00-12:00\n14:00-18:00", workdaysOnly: true, day_scope: "workdays_only", holiday_country: "CN" },
       tab: "fn",
       voice: { data: null, draft: null, loaded: false, loading: false, busy: false, testing: false, bad: false, notice: "", pending: null, stale: false, layer: concreteVoiceWindowSelected() ? "window" : "role",
-        ui: { lang: "", userPickedLang: false, matrixOpen: false, matrixTouched: false, pinPrompt: null, fbManualOpen: { general: false, ja: false }, fbManualText: { general: "", ja: "" }, fbFeedback: { general: "", ja: "" } },
+        ui: { lang: "", userPickedLang: false, fbLang: "", userPickedFbLang: false, matrixOpen: false, matrixTouched: false, pinPrompt: null, fbManualOpen: makeVoiceFallbackUiMap(false), fbManualText: makeVoiceFallbackUiMap(""), fbFeedback: makeVoiceFallbackUiMap("") },
         editorOpen: false, catalog: null, catalogLoading: false, editorId: null, editorValues: {}, creating: false, ttsBusy: false, ttsTesting: false, ttsTestResults: {}, createDraft: { key: "", id: "" } },
       image: { data: null, draft: null, loaded: false, loading: false, busy: false, testing: null, endpointTesting: null, endpointTests: {}, endpointTestKeys: {}, bad: false, notice: "",
         view: "generate", config: null, configBase: null, configDraft: null, configText: null, configTextBase: null,
@@ -8752,10 +8840,11 @@ window.CompanionModelsPage = (() => {
        不再每次回到“全收起”或“全展开”。 */
     state.expOpen = { ...restoreExpanded(key), ...(state.expOpen || {}) };
     state.voice.layer = concreteVoiceWindowSelected() ? (state.voice.layer || "window") : "role";
-    state.voice.ui ||= { lang: "", userPickedLang: false, matrixOpen: false, matrixTouched: false, pinPrompt: null, fbManualOpen: { general: false, ja: false }, fbManualText: { general: "", ja: "" }, fbFeedback: { general: "", ja: "" } };
-    state.voice.ui.fbManualOpen ||= { general: false, ja: false };
-    state.voice.ui.fbManualText ||= { general: "", ja: "" };
-    state.voice.ui.fbFeedback ||= { general: "", ja: "" };
+    state.voice.ui ||= { lang: "", userPickedLang: false, fbLang: "", userPickedFbLang: false, matrixOpen: false, matrixTouched: false, pinPrompt: null, fbManualOpen: makeVoiceFallbackUiMap(false), fbManualText: makeVoiceFallbackUiMap(""), fbFeedback: makeVoiceFallbackUiMap("") };
+    state.voice.ui.fbLang ||= "";
+    state.voice.ui.fbManualOpen ||= makeVoiceFallbackUiMap(false);
+    state.voice.ui.fbManualText ||= makeVoiceFallbackUiMap("");
+    state.voice.ui.fbFeedback ||= makeVoiceFallbackUiMap("");
     state.voice.lastTest ||= null; state.voice.editorValues ||= {}; state.voice.ttsTestResults ||= {}; state.voice.ttsTesting ||= false; state.voice.createDraft ||= { key: "", id: "" }; state.image.endpointTests ||= {}; state.image.endpointTestKeys ||= {}; state.image.endpointTesting ||= null; state.configDraft ||= null; state.peak ||= { on: true, provider: "", start: "09:00", end: "12:00" }; state.testing ||= new Set(); state.peak.windows ||= "09:00-12:00\n14:00-18:00"; state.laya ||= { data: null, draft: null, logs: [], logsScope: "all", logsScopeKind: "", logsLoading: false, loaded: false, loading: false, busy: false, stale: false, bad: false, notice: "", test: null, preview: null, previewText: "", deployOpen: null }; state.laya.logsScope ||= "all"; state.laya.logsScopeKind ||= ""; state.laya.deployOpen ??= null; state.search ||= { data: null, draft: null, loaded: false, loading: false, busy: false, stale: false, bad: false, notice: "" }; state.pricing ||= pricingWorkbench()?.createState?.() || { loaded: false, loading: false, busy: false, data: null, draft: null }; state.quota ||= quotaWorkbench()?.createState?.() || { loaded: false, loading: false, busy: false, data: null, wizard: null }; state.hoverProvider = "";
     const requestedTab = typeof options.initialTab === "string" && MODEL_TABS.has(options.initialTab) ? options.initialTab : "";
     state.peak.workdaysOnly ??= true;
@@ -9208,6 +9297,21 @@ window.CompanionModelsPage = (() => {
       groupTitle: "模型与连接 · 语音模型",
       section: "voice",
       sectionTitle: "语音备用模型顺序",
+      field: "voice_zh_fallback_provider_ids",
+      label: "中文语音备用模型顺序",
+      help: "中文主模型失败时先尝试这里的模型，再按通用备用顺序尝试（最多 5 个）。",
+      paths: [`${VOICE_CONFIG_GROUP}.voice_zh_fallback_provider_ids`, "voice_reply.zh_fallback_provider_ids"],
+      aliases: [
+        "中文语音备用模型顺序", "中文TTS故障转移", "中文语音备用链", "中文多TTS容灾",
+        "中文语音失败备用", "voice_zh_fallback_provider_ids", "voice_reply.zh_fallback_provider_ids", "zh_fallback_provider_ids",
+      ],
+      location: { next: "manage", tab: "models", modelsTab: "voice", root: "#modelWorkspace", targetField: "voice_zh_fallback_provider_ids", selector: '[data-voice-field="voice_zh_fallback_provider_ids"], #modelWorkspace' },
+    },
+    {
+      group: "models.surface",
+      groupTitle: "模型与连接 · 语音模型",
+      section: "voice",
+      sectionTitle: "语音备用模型顺序",
       field: "voice_ja_fallback_provider_ids",
       label: "日语语音备用模型顺序",
       help: "日语主模型失败时先尝试这里的模型，再按通用备用顺序尝试（最多 5 个）。",
@@ -9217,6 +9321,21 @@ window.CompanionModelsPage = (() => {
         "日语语音失败备用", "voice_ja_fallback_provider_ids", "voice_reply.ja_fallback_provider_ids", "ja_fallback_provider_ids",
       ],
       location: { next: "manage", tab: "models", modelsTab: "voice", root: "#modelWorkspace", targetField: "voice_ja_fallback_provider_ids", selector: '[data-voice-field="voice_ja_fallback_provider_ids"], #modelWorkspace' },
+    },
+    {
+      group: "models.surface",
+      groupTitle: "模型与连接 · 语音模型",
+      section: "voice",
+      sectionTitle: "语音备用模型顺序",
+      field: "voice_en_fallback_provider_ids",
+      label: "英语语音备用模型顺序",
+      help: "英语主模型失败时先尝试这里的模型，再按通用备用顺序尝试（最多 5 个）。",
+      paths: [`${VOICE_CONFIG_GROUP}.voice_en_fallback_provider_ids`, "voice_reply.en_fallback_provider_ids"],
+      aliases: [
+        "英语语音备用模型顺序", "英语TTS故障转移", "英语语音备用链", "英语多TTS容灾",
+        "英语语音失败备用", "英文语音备用链", "voice_en_fallback_provider_ids", "voice_reply.en_fallback_provider_ids", "en_fallback_provider_ids",
+      ],
+      location: { next: "manage", tab: "models", modelsTab: "voice", root: "#modelWorkspace", targetField: "voice_en_fallback_provider_ids", selector: '[data-voice-field="voice_en_fallback_provider_ids"], #modelWorkspace' },
     },
     ...[
       ["private", "私聊", "zh", "中文"], ["private", "私聊", "ja", "日语"], ["private", "私聊", "en", "英语"],

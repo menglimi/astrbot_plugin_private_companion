@@ -100,7 +100,17 @@ CHANNEL_VOICE_FIELDS = {
     channel: {lang: f"voice_{channel}_{lang}_provider_id" for lang in VOICE_FIELDS}
     for channel in VOICE_CHANNELS
 }
-VOICE_FALLBACK_FIELDS = ("voice_fallback_provider_ids", "voice_ja_fallback_provider_ids")
+VOICE_LANG_FALLBACK_FIELDS = {
+    "zh": "voice_zh_fallback_provider_ids",
+    "ja": "voice_ja_fallback_provider_ids",
+    "en": "voice_en_fallback_provider_ids",
+}
+VOICE_FALLBACK_FIELDS = (
+    "voice_fallback_provider_ids",
+    VOICE_LANG_FALLBACK_FIELDS["zh"],
+    VOICE_LANG_FALLBACK_FIELDS["ja"],
+    VOICE_LANG_FALLBACK_FIELDS["en"],
+)
 VOICE_CHANGES = frozenset((
     VOICE_DEFAULT_FIELD,
     *VOICE_FIELDS.values(),
@@ -817,13 +827,17 @@ def _compute_effective_by_language(settings, loaded_ids):
     """Resolve effective TTS provider, source, and deduplicated fallback chain per language."""
     default_pid = str(settings.get(VOICE_DEFAULT_FIELD) or "").strip()
     raw_fb = parse_tts_provider_chain(settings.get("voice_fallback_provider_ids") or "")
-    raw_ja_fb = parse_tts_provider_chain(settings.get("voice_ja_fallback_provider_ids") or "")
+    raw_lang_fbs = {
+        lang: parse_tts_provider_chain(settings.get(field) or "")
+        for lang, field in VOICE_LANG_FALLBACK_FIELDS.items()
+    }
     resolved = {}
     for lang in LANGUAGES:
         lang_pid = str(settings.get(VOICE_FIELDS[lang]) or "").strip()
         primary = lang_pid or default_pid
         source = "language" if lang_pid else ("default" if default_pid else "session")
-        raw_lang_fb = (*raw_ja_fb, *raw_fb) if lang == "ja" else raw_fb
+        lang_fb = raw_lang_fbs[lang]
+        raw_lang_fb = (*lang_fb, *raw_fb) if lang_fb else raw_fb
         fb_ordered = list(parse_tts_provider_chain(raw_lang_fb))
         duplicate_fallbacks = [pid for pid in fb_ordered if primary and pid == primary]
         fallbacks = [pid for pid in fb_ordered if not primary or pid != primary]
@@ -845,6 +859,7 @@ def _compute_effective_by_language(settings, loaded_ids):
             "source": source,
             "language_override": lang_pid,
             "default_provider_id": default_pid,
+            "lang_fallbacks": list(lang_fb),
             "chain": chain,
             "fallbacks": fallbacks,
             "duplicate_fallbacks": duplicate_fallbacks,
@@ -2578,7 +2593,9 @@ class ModelWebAPI:
         }
         default_provider_id = str(settings.get(VOICE_DEFAULT_FIELD) or "")
         fallback_provider_ids = str(settings.get("voice_fallback_provider_ids") or "")
+        zh_fallback_provider_ids = str(settings.get("voice_zh_fallback_provider_ids") or "")
         ja_fallback_provider_ids = str(settings.get("voice_ja_fallback_provider_ids") or "")
+        en_fallback_provider_ids = str(settings.get("voice_en_fallback_provider_ids") or "")
         effective_by_language = _compute_effective_by_language(settings, loaded_ids)
         raw_shadowed_fields = status.get("shadowed_window_fields") or []
         shadowed_window_fields = [name for name in raw_shadowed_fields if name in VOICE_CHANGES]
@@ -2610,9 +2627,13 @@ class ModelWebAPI:
             "voice_provider_id": default_provider_id,
             "default_provider_id": default_provider_id,
             "fallback_provider_ids": fallback_provider_ids,
+            "zh_fallback_provider_ids": zh_fallback_provider_ids,
             "ja_fallback_provider_ids": ja_fallback_provider_ids,
+            "en_fallback_provider_ids": en_fallback_provider_ids,
             "fallback_chain": list(parse_tts_provider_chain(fallback_provider_ids)),
+            "zh_fallback_chain": list(parse_tts_provider_chain(zh_fallback_provider_ids)),
             "ja_fallback_chain": list(parse_tts_provider_chain(ja_fallback_provider_ids)),
+            "en_fallback_chain": list(parse_tts_provider_chain(en_fallback_provider_ids)),
             "effective_by_language": effective_by_language,
             "timeout_seconds": settings["voice_timeout_seconds"],
             "voice_enabled": settings["voice_enabled"],
@@ -2747,7 +2768,9 @@ class ModelWebAPI:
             settings_map = {
                 VOICE_DEFAULT_FIELD: str(projection.get("voice_provider_id") or projection.get("default_provider_id") or ""),
                 "voice_fallback_provider_ids": str(projection.get("fallback_provider_ids") or ""),
+                "voice_zh_fallback_provider_ids": str(projection.get("zh_fallback_provider_ids") or ""),
                 "voice_ja_fallback_provider_ids": str(projection.get("ja_fallback_provider_ids") or ""),
+                "voice_en_fallback_provider_ids": str(projection.get("en_fallback_provider_ids") or ""),
             }
             for row in projection.get("languages") or ():
                 if isinstance(row, dict) and row.get("k") in VOICE_FIELDS:

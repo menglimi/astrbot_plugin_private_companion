@@ -4686,3 +4686,106 @@ test('models-page.css contains workspace, tabs, and Laya header on mobile to pre
   assert.match(mobile760, /\.model-laya-head\{flex-direction:column;flex-wrap:nowrap;align-items:stretch\}/);
   assert.match(mobile760, /\.model-phead\.model-laya-head>\.model-grow\{flex:0 0 auto;width:100%\}/);
 });
+
+test('Scheme 1 voice fallback 3-language pill tabs sync bidirectionally and save zh/ja/en chains cleanly', async () => {
+  const h = harness(), node = h.root();
+  h.page.mount(node);
+  try {
+    h.requests[0].resolve(status());
+    await flush();
+
+    node.click('[data-model-tab]', {modelTab: 'voice'});
+    const voiceGet = h.requests.find(r => r.method === 'GET' && r.route === 'model/voice');
+    assert.ok(voiceGet);
+    voiceGet.resolve({
+      languages: [
+        {k: 'zh', n: '中文', bind: 'tts-zh'},
+        {k: 'ja', n: '日语', bind: 'tts-ja'},
+        {k: 'en', n: '英语', bind: ''},
+      ],
+      channels: [],
+      providers: [
+        {id: 'tts-default', model: 'm0', voice: '默认'},
+        {id: 'tts-zh', model: 'm1', voice: '中文主'},
+        {id: 'tts-ja', model: 'm2', voice: '日语主'},
+        {id: 'tts-backup-zh', model: 'm3', voice: '中文备'},
+        {id: 'tts-backup-en', model: 'm4', voice: '英语备'},
+      ],
+      voice_provider_id: 'tts-default',
+      fallback_provider_ids: 'tts-default',
+      zh_fallback_provider_ids: '',
+      ja_fallback_provider_ids: 'tts-ja',
+      en_fallback_provider_ids: '',
+      active_language: 'zh',
+      timeout_seconds: 30,
+      voice_enabled: true,
+      edit_token: TOKEN,
+    });
+    await flush();
+
+    // Right column starts synced to role active_language ("zh") and shows all 3 pill tab counts.
+    assert.match(node.innerHTML, /data-voice-fb-picker="zh"/);
+    assert.match(node.innerHTML, /data-voice-fb-tab-count="zh">0\/5</);
+    assert.match(node.innerHTML, /data-voice-fb-tab-count="ja">1\/5</);
+    assert.match(node.innerHTML, /data-voice-fb-tab-count="en">0\/5</);
+
+    // Add zh fallback -> updates live badge & effective chain preview (zh专属 before universal).
+    node.change('[data-voice-fb-add]', {voiceFbAdd: 'zh', value: 'tts-backup-zh'});
+    assert.match(node.innerHTML, /data-voice-fb-tab-count="zh">1\/5</);
+    assert.match(node.innerHTML, /tts-backup-zh[\s\S]*中文专属/);
+
+    // Clicking top language tab ("en") smoothly syncs right fallback column to "en".
+    node.click('[data-voice-lang]', {voiceLang: 'en'});
+    assert.match(node.innerHTML, /data-voice-fb-picker="en"/);
+    node.change('[data-voice-fb-add]', {voiceFbAdd: 'en', value: 'tts-backup-en'});
+    assert.match(node.innerHTML, /data-voice-fb-tab-count="en">1\/5</);
+
+    // Clicking right fallback pill tab ("ja") switches right editor directly without breaking top selection.
+    node.click('[data-voice-fb-tab]', {voiceFbTab: 'ja'});
+    assert.match(node.innerHTML, /data-voice-fb-picker="ja"/);
+    assert.match(node.innerHTML, /与当前主模型相同/);
+
+    // focusVoiceField routes directly to zh/en fallback pill tabs.
+    h.page.focusVoiceField('voice_zh_fallback_provider_ids');
+    assert.match(node.innerHTML, /data-voice-fb-picker="zh"/);
+    h.page.focusVoiceField('voice_en_fallback_provider_ids');
+    assert.match(node.innerHTML, /data-voice-fb-picker="en"/);
+
+    // Save posts clean diff for only modified zh and en fallback chains.
+    node.click('[data-voice-save]');
+    const saveReq = h.requests.find(r => r.method === 'POST' && r.route === 'model/voice/save');
+    assert.ok(saveReq);
+    assert.deepEqual({...saveReq.values.changes}, {
+      voice_zh_fallback_provider_ids: 'tts-backup-zh',
+      voice_en_fallback_provider_ids: 'tts-backup-en',
+    });
+    saveReq.resolve({
+      languages: [
+        {k: 'zh', n: '中文', bind: 'tts-zh'},
+        {k: 'ja', n: '日语', bind: 'tts-ja'},
+        {k: 'en', n: '英语', bind: ''},
+      ],
+      channels: [],
+      providers: [
+        {id: 'tts-default', model: 'm0', voice: '默认'},
+        {id: 'tts-zh', model: 'm1', voice: '中文主'},
+        {id: 'tts-ja', model: 'm2', voice: '日语主'},
+        {id: 'tts-backup-zh', model: 'm3', voice: '中文备'},
+        {id: 'tts-backup-en', model: 'm4', voice: '英语备'},
+      ],
+      voice_provider_id: 'tts-default',
+      fallback_provider_ids: 'tts-default',
+      zh_fallback_provider_ids: 'tts-backup-zh',
+      ja_fallback_provider_ids: 'tts-ja',
+      en_fallback_provider_ids: 'tts-backup-en',
+      active_language: 'zh',
+      timeout_seconds: 30,
+      voice_enabled: true,
+      edit_token: 'b'.repeat(64),
+    });
+    await flush();
+    assert.equal(h.page.isDirty(), false);
+  } finally {
+    h.page.unmount();
+  }
+});

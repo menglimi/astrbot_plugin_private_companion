@@ -98,7 +98,8 @@ const DEFAULTS = {
   voice_primary_mention_keywords: '', voice_primary_mention_probability: 0.8,
   voice_primary_mention_prompt: '',
   voice_provider_id: '', voice_zh_provider_id: '', voice_ja_provider_id: '',
-  voice_en_provider_id: '', voice_fallback_provider_ids: '', voice_ja_fallback_provider_ids: '',
+  voice_en_provider_id: '', voice_fallback_provider_ids: '',
+  voice_zh_fallback_provider_ids: '', voice_ja_fallback_provider_ids: '', voice_en_fallback_provider_ids: '',
   voice_extra_prompt: '', style_prompt: '',
   voice_asmr_enabled: false, voice_asmr_mode: 'auto', voice_asmr_reference_id: '',
   voice_asmr_dsp_profile: 'close_whisper', voice_asmr_ear_motion: 'auto',
@@ -936,7 +937,7 @@ test('reply expression, perception, and decision settings partition every field 
   const perception = plain(perceptionState.groups.flatMap(group => group.fields));
   const VOICE_ENGINE_SSOT_FIELDS = new Set([
     'voice_provider_id', 'voice_zh_provider_id', 'voice_ja_provider_id', 'voice_en_provider_id',
-    'voice_fallback_provider_ids', 'voice_ja_fallback_provider_ids',
+    'voice_fallback_provider_ids', 'voice_zh_fallback_provider_ids', 'voice_ja_fallback_provider_ids', 'voice_en_fallback_provider_ids',
     'voice_private_zh_provider_id', 'voice_private_ja_provider_id', 'voice_private_en_provider_id',
     'voice_group_zh_provider_id', 'voice_group_ja_provider_id', 'voice_group_en_provider_id',
   ]);
@@ -2564,7 +2565,9 @@ test('voice engine summary card preserves fallback chains, warns on primary==fal
     voice_zh_provider_id: '',
     voice_ja_provider_id: 'FishAudio_JP',
     voice_fallback_provider_ids: 'SyuanDrama3, FishAudio_CN, offline-legacy-id',
+    voice_zh_fallback_provider_ids: 'FishAudio_CN',
     voice_ja_fallback_provider_ids: 'EdgeTTS_Alt',
+    voice_en_fallback_provider_ids: 'SyuanDrama3, EdgeTTS_Alt',
   });
   baseStatus.tts = {
     state: 'ready',
@@ -2585,7 +2588,9 @@ test('voice engine summary card preserves fallback chains, warns on primary==fal
   assert.match(scopeHtml, /FishAudio_JP · s1-jp · 甜美日语/);
   assert.match(scopeHtml, /FishAudio_CN/);
   assert.match(scopeHtml, /offline-legacy-id/);
-  assert.match(scopeHtml, /EdgeTTS_Alt/);
+  assert.match(scopeHtml, /data-voice-summary-fb="zh"[\s\S]*中文备用链[\s\S]*FishAudio_CN/);
+  assert.match(scopeHtml, /data-voice-summary-fb="ja"[\s\S]*日语备用链[\s\S]*EdgeTTS_Alt/);
+  assert.match(scopeHtml, /data-voice-summary-fb="en"[\s\S]*英语备用链[\s\S]*SyuanDrama3[\s\S]*与主模型重复/);
   assert.match(scopeHtml, /当前窗口已单独覆盖/);
   assert.match(scopeHtml, /与主模型重复/);
   assert.match(scopeHtml, /前往语音模型中心配置/);

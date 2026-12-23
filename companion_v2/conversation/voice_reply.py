@@ -398,9 +398,11 @@ class VoiceReplyPolicy:
     provider_id: str = ""
     fallback_provider_ids: str = ""
     zh_provider_id: str = ""
+    zh_fallback_provider_ids: str = ""
     ja_provider_id: str = ""
     ja_fallback_provider_ids: str = ""
     en_provider_id: str = ""
+    en_fallback_provider_ids: str = ""
     private_zh_provider_id: str = ""
     private_ja_provider_id: str = ""
     private_en_provider_id: str = ""
@@ -461,9 +463,10 @@ class VoiceReplyPolicy:
         for value, limit in ((self.trigger_keywords, 2000), (self.primary_mention_keywords, 2000),
                              (self.primary_mention_prompt, 2000), (self.provider_id, 512),
                              (self.fallback_provider_ids, 512),
-                             (self.zh_provider_id, 512), (self.ja_provider_id, 512),
-                             (self.ja_fallback_provider_ids, 512),
-                             (self.en_provider_id, 512), (self.private_zh_provider_id, 512),
+                             (self.zh_provider_id, 512), (self.zh_fallback_provider_ids, 512),
+                             (self.ja_provider_id, 512), (self.ja_fallback_provider_ids, 512),
+                             (self.en_provider_id, 512), (self.en_fallback_provider_ids, 512),
+                             (self.private_zh_provider_id, 512),
                              (self.private_ja_provider_id, 512), (self.private_en_provider_id, 512),
                              (self.group_zh_provider_id, 512), (self.group_ja_provider_id, 512),
                              (self.group_en_provider_id, 512), (self.extra_prompt, 2000),
@@ -688,8 +691,9 @@ class VoiceReplyPolicy:
         if not parts:
             lang_primary = getattr(self, resolved_lang + "_provider_id") or self.provider_id
             parts.extend(parse_tts_provider_chain(lang_primary))
-        if resolved_lang == "ja" and self.ja_fallback_provider_ids:
-            parts.extend(parse_tts_provider_chain(self.ja_fallback_provider_ids))
+        lang_fallback = getattr(self, f"{resolved_lang}_fallback_provider_ids", "")
+        if lang_fallback:
+            parts.extend(parse_tts_provider_chain(lang_fallback))
         if self.fallback_provider_ids:
             parts.extend(parse_tts_provider_chain(self.fallback_provider_ids))
         return parse_tts_provider_chain(parts)
