@@ -70,9 +70,46 @@ if (!sceneTimes.some(item=>item[0]===state.scene)) state.scene=initial.scene;
 if (!['auto','manual'].includes(state.sceneMode)) state.sceneMode='auto';
 if (!state.roomLayouts || typeof state.roomLayouts!=='object' || Array.isArray(state.roomLayouts)) state.roomLayouts={};
 const roomHouseStyles=['classic','cabin','coastal','french','loft','washitsu'];
+const ROOM_BOOT_HINT_KEY='companion-v2-room-boot-hint.v1';
+function readRoomBootHints(){
+  try{
+    const raw=JSON.parse(safeLocalGet(ROOM_BOOT_HINT_KEY)||'null');
+    if(raw&&typeof raw==='object'&&!Array.isArray(raw))return raw;
+  }catch{}
+  return {lastScope:'',scopes:{}};
+}
+function getRoomBootHint(key=''){
+  const cache=readRoomBootHints();
+  const scopes=cache.scopes&&typeof cache.scopes==='object'?cache.scopes:{};
+  return (key&&scopes[key])||(cache.lastScope&&scopes[cache.lastScope])||null;
+}
+function saveRoomBootHint(patch={}){
+  const scoped=Boolean(product?.roomLayoutScope?.());
+  const key=layoutKey();
+  if(!key)return;
+  const cache=readRoomBootHints();
+  const scopes=cache.scopes&&typeof cache.scopes==='object'?{...cache.scopes}:{};
+  const prev=scopes[key]&&typeof scopes[key]==='object'?scopes[key]:{};
+  const next={...prev};
+  if(roomHouseStyles.includes(patch.houseStyle))next.houseStyle=patch.houseStyle;
+  if(sceneTimes.some(item=>item[0]===patch.scene))next.scene=patch.scene;
+  if(weatherModes.some(item=>item.id===patch.weather))next.weather=patch.weather;
+  scopes[key]=next;
+  const keys=Object.keys(scopes);
+  if(keys.length>8)for(const stale of keys.slice(0,keys.length-8))delete scopes[stale];
+  safeLocalSet(ROOM_BOOT_HINT_KEY,JSON.stringify({lastScope:scoped?key:(cache.lastScope||key),scopes}));
+}
 if(!roomHouseStyles.includes(state.roomHouseStyle)){
   state.roomHouseStyle=Object.values(state.roomLayouts)
     .map(layout=>layout&&layout.houseStyle).find(theme=>roomHouseStyles.includes(theme))||'classic';
+}
+{
+  const bootHint=getRoomBootHint();
+  if(bootHint){
+    if(roomHouseStyles.includes(bootHint.houseStyle))state.roomHouseStyle=bootHint.houseStyle;
+    if(state.sceneMode==='auto'&&sceneTimes.some(item=>item[0]===bootHint.scene))state.scene=bootHint.scene;
+    if(weatherModes.some(item=>item.id===bootHint.weather))state.weather=bootHint.weather;
+  }
 }
 const navGroups = [
   ['小屋', [['life','home','house','小屋'],['life','diary','notebook-pen','日记与生活']]],
@@ -136,9 +173,16 @@ function loadRoomLayout(){
   const pending=product.request('GET','page/room-layout',{scope}).then(({layout})=>{
     if(layout&&!(arrangementDraft?.role===key)){
       state.roomLayouts[key]=layout;
+      if(roomHouseStyles.includes(layout.houseStyle)){
+        saveRoomBootHint({houseStyle:layout.houseStyle});
+      }
       if(layoutKey()===key){
-        refreshStageForScope();
-        updateFurnitureDirectory();
+        if(isEntrancePulling()){
+          pendingEntranceUpdates.add('room-layout');
+        }else{
+          refreshStageForScope();
+          updateFurnitureDirectory();
+        }
       }
     }
     return true;
@@ -654,7 +698,7 @@ function integrationStateCopy(id){
 }
 async function probeHost(){
   await product.connect(onProductChanged);
-  void window.CompanionBrandIcon?.load?.({force:true});
+  void window.CompanionBrandIcon?.load?.();
   /* 旧版配置识别不应要求用户先找到「开始使用」。接入主页面后先只读检查；
      需要迁移时用统一弹窗把用户直接带到接续页，确认仍由用户主动完成。 */
   void window.CompanionSetup?.promptUpgradeAtStartup?.(async upgrade=>{
@@ -675,6 +719,12 @@ function onProductChanged(reason){
   integrationSnapshot=product.manifest;
   if(arrangementDraft||reason?.kind==='host-mappings'&&($('.product-workspace-frame')||$('#legacyMigrationWorkspace'))){
     updateHostChrome();renderShellSide();return;
+  }
+  if(isEntrancePulling()){
+    const kind=reason?.kind||'full';
+    pendingEntranceUpdates.add(kind);
+    if(kind==='state-refresh')renderHomeEnvironment();
+    return;
   }
   if(reason?.kind==='world-globe-refresh'){
     syncWorldGlobeTelemetry();renderStageBar();return;
@@ -707,6 +757,7 @@ function syncEnvironment(value=state,{fromTheme=false}={}){
   voxelController?.setAtmosphere({condition:value.weather});
   $$('button[data-weather]').forEach(button=>button.setAttribute('aria-pressed',String(button.dataset.weather===value.weather)));
   const select=$('[data-scene-time]');if(select)select.value=state.sceneMode==='auto'?'auto':value.scene;
+  saveRoomBootHint({scene:value.scene,weather:value.weather});
   if(stageMounted){
     /* 只同步场景/天气签名；作用域键与拓展家具变化留给对应刷新路径处理，
        不能在这里把新键或尚未同步的拓展签名提前记成“已挂载”。 */
@@ -1203,6 +1254,12 @@ function mountStage(){
       console.warn('体素引擎加载失败',error);
     });
     return;
+  }
+  if(!window.CompanionShell?.section){
+    try{
+      renderStageBar();
+      syncStageSpace(true);
+    }catch{}
   }
   try{
     mountVoxelScene(mount);
@@ -2432,31 +2489,40 @@ function notifyAppearanceChanged(){
 /* 只测量场景之外的空间：天气栏、家具条和底部留白随字号与密度变化。
    不观察场景高度，避免高度过渡中的 resize 反过来改写目标尺寸。 */
 let stageSpaceFrame=0,stageSpaceObserver=null;
-function syncStageSpace(){
-  if(!stageSpaceObserver){
+function measureStageSpace(){
+  const scene=$('#stageScene'),strip=$('#stageFurniture'),body=$('.shell-body');
+  if(!scene||!strip||!body||window.CompanionShell?.section||arrangementDraft)return;
+  if(typeof getComputedStyle!=='function'||typeof scene.getBoundingClientRect!=='function'||!scene.parentElement)return;
+  const number=value=>parseFloat(value)||0;
+  const region=scene.parentElement,regionStyle=getComputedStyle(region);
+  const bodyStyle=getComputedStyle(body);
+  const stripStyle=getComputedStyle(strip),sceneStyle=getComputedStyle(scene);
+  const topChrome=(scene.getBoundingClientRect().top-region.getBoundingClientRect().top)+number(bodyStyle.paddingTop);
+  const reserved=topChrome
+    +strip.getBoundingClientRect().height+number(regionStyle.rowGap)
+    +number(sceneStyle.marginBottom)+number(stripStyle.marginTop)+number(stripStyle.marginBottom)
+    +number(bodyStyle.paddingBottom);
+  scene.style.setProperty('--shell-stage-chrome',`${Math.ceil(reserved)}px`);
+  window.CompanionHomeSidebar?.syncScrollFade?.();
+}
+function syncStageSpace(immediate=false){
+  if(!stageSpaceObserver&&typeof ResizeObserver==='function'){
     const environment=$('[data-home-environment]'),strip=$('#stageFurniture');
     if(!environment||!strip)return;
-    stageSpaceObserver=new ResizeObserver(syncStageSpace);
+    stageSpaceObserver=new ResizeObserver(()=>syncStageSpace(false));
     stageSpaceObserver.observe(environment);
     stageSpaceObserver.observe(strip);
-    window.addEventListener('resize',syncStageSpace);
+    window.addEventListener('resize',()=>syncStageSpace(false));
   }
-  if(stageSpaceFrame)return;
+  if(immediate===true){
+    if(stageSpaceFrame&&typeof cancelAnimationFrame==='function'){cancelAnimationFrame(stageSpaceFrame);stageSpaceFrame=0;}
+    measureStageSpace();
+    return;
+  }
+  if(stageSpaceFrame||typeof requestAnimationFrame!=='function')return;
   stageSpaceFrame=requestAnimationFrame(()=>{
     stageSpaceFrame=0;
-    const scene=$('#stageScene'),strip=$('#stageFurniture'),body=$('.shell-body');
-    if(!scene||!strip||!body||window.CompanionShell?.section||arrangementDraft)return;
-    const number=value=>parseFloat(value)||0;
-    const region=scene.parentElement,regionStyle=getComputedStyle(region);
-    const bodyStyle=getComputedStyle(body);
-    const stripStyle=getComputedStyle(strip),sceneStyle=getComputedStyle(scene);
-    const topChrome=(scene.getBoundingClientRect().top-region.getBoundingClientRect().top)+number(bodyStyle.paddingTop);
-    const reserved=topChrome
-      +strip.getBoundingClientRect().height+number(regionStyle.rowGap)
-      +number(sceneStyle.marginBottom)+number(stripStyle.marginTop)+number(stripStyle.marginBottom)
-      +number(bodyStyle.paddingBottom);
-    scene.style.setProperty('--shell-stage-chrome',`${Math.ceil(reserved)}px`);
-    window.CompanionHomeSidebar?.syncScrollFade?.();
+    measureStageSpace();
   });
 }
 
@@ -2869,6 +2935,51 @@ function render(){
 /* 体素搭建只属于拓展页首次打开；切换小屋内视图不重播入口。 */
 let entrancePlayed=false, entranceHandle=null, entranceRunId=0;
 let entranceRegion=null;
+let entrancePhase='';
+const pendingEntranceUpdates=new Set();
+let searchWarmDeferred=false;
+function isEntrancePulling(){
+  return Boolean(entranceHandle&&!entranceHandle.skipped&&(entrancePhase==='prime'||entrancePhase==='pull')&&!window.CompanionShell?.section&&!arrangementDraft);
+}
+function flushDeferredEntranceUpdates(){
+  if(!pendingEntranceUpdates.size)return;
+  const kinds=[...pendingEntranceUpdates];
+  pendingEntranceUpdates.clear();
+  if(kinds.includes('full')){
+    discardStalePerceptionPanelCache({unmount:false});
+    if(stageMounted)refreshStageForScope();
+    renderHomeEnvironment();
+    renderStageBar();
+    renderShellSide();
+    syncFurniturePanelStatus();
+    updateHostChrome();
+    icons();
+    return;
+  }
+  if(kinds.includes('integration-refresh'))discardStalePerceptionPanelCache({unmount:false});
+  if(kinds.includes('room-layout')||kinds.includes('integration-refresh')||kinds.includes('extension-cards-refresh')||kinds.includes('state-refresh')){
+    if(stageMounted)refreshStageForScope();
+    else syncMountedStageIntegrations();
+  }
+  if(kinds.includes('world-globe-refresh'))syncWorldGlobeTelemetry();
+  renderStageBar();
+  renderShellSide();
+  if(kinds.includes('state-refresh'))renderHomeEnvironment();
+  syncFurniturePanelStatus();
+  if(kinds.includes('integration-refresh')){
+    const grid=$('#directoryGrid');if(grid)grid.innerHTML=directoryCards();
+    window.CompanionNativeExtensionPanel?.refreshStatus();
+  }
+  if(kinds.includes('room-layout'))updateFurnitureDirectory();
+  icons();
+}
+function scheduleSearchCatalogWarm(){
+  const entranceBusy=Boolean(entranceHandle&&!entranceHandle.skipped)
+    ||(!litePerformanceMode&&!entrancePlayed&&!window.CompanionShell?.section&&route==='life');
+  if(entranceBusy){searchWarmDeferred=true;return;}
+  searchWarmDeferred=false;
+  warmSearchCatalogWhenIdle();
+}
 let statusBuildScheduled=false;
 function scheduleStatusBuild(mount){
   if(litePerformanceMode||!mount||!stageMounted||entrancePlayed||statusBuildScheduled)return;
@@ -2944,8 +3055,10 @@ function startEntranceRun(mount,buildFromBottom){
       geometry:probe,
       onPhase:phase=>{
         if(runId===entranceRunId){
+          entrancePhase=phase;
           if(phase==='settle'){
             dockEntrance();
+            flushDeferredEntranceUpdates();
             document.body.classList.add('entrance-reveal');
           }
           if(phase==='done')settleEntrance(region);
@@ -2961,6 +3074,7 @@ function startEntranceRun(mount,buildFromBottom){
       if(runId===entranceRunId){
         if(entranceHandle===handle)entranceHandle=null;
         settleEntrance(region);
+        if(searchWarmDeferred)scheduleSearchCatalogWarm();
       }
     });
   }catch(error){
@@ -2978,7 +3092,9 @@ function dockEntrance(){
 }
 function settleEntrance(region){
   entranceRegion=region||entranceRegion;
+  entrancePhase='';
   dockEntrance();
+  flushDeferredEntranceUpdates();
   document.body.classList.remove('is-entrance','entrance-reveal');
   document.body.classList.add('entrance-settled');
   entranceRegion?.classList.remove('is-entrance');
@@ -11511,8 +11627,14 @@ armHomeAgendaClock();
    the shell can paint early. Re-render once the last module lands; until then
    optional page modules stay absent and their mount points remain as skeletons. */
 window.addEventListener("companion:modules-ready", () => {
-  try { render(); } catch (error) { console.warn("[CompanionV2] 页面模块补载后重绘失败", error); }
-  warmSearchCatalogWhenIdle();
+  const onHome = route === 'life' && !window.CompanionShell?.section
+    && ['home', 'directory', 'observation'].includes(lifeTab);
+  if (onHome) {
+    window.CompanionRoomAnimation?.sync?.();
+  } else {
+    try { render(); } catch (error) { console.warn("[CompanionV2] 页面模块补载后重绘失败", error); }
+  }
+  scheduleSearchCatalogWarm();
   void refreshCepPendingBadge(false);
 }, {once: true});
-warmSearchCatalogWhenIdle();
+scheduleSearchCatalogWarm();
