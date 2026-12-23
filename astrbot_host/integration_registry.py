@@ -3240,14 +3240,18 @@ class UnifiedCompanionExtensionAPI:
         return self._mobile_game.status(session_token)
 
     async def companion_v2_mobile_game_create(self, session_token, request_id, game_type,
-                                              *, via_mobile_gateway=False):
+                                              *, via_mobile_gateway=False,
+                                              side="", difficulty=""):
         return await self._mobile_game.create(session_token, request_id, game_type,
-                                             via_mobile_gateway=via_mobile_gateway)
+                                             via_mobile_gateway=via_mobile_gateway,
+                                             side=side, difficulty=difficulty)
 
     async def companion_v2_mobile_game_rematch(self, session_token, room_id, *, force=False,
-                                               via_mobile_gateway=False):
+                                               via_mobile_gateway=False,
+                                               side="", difficulty=""):
         return await self._mobile_game.rematch(session_token, room_id, force=force,
-                                               via_mobile_gateway=via_mobile_gateway)
+                                               via_mobile_gateway=via_mobile_gateway,
+                                               side=side, difficulty=difficulty)
 
     def companion_v2_mobile_session_user(self, session_token: str) -> dict[str, str]:
         return self._mobile_together.mobile_session_user(session_token)
