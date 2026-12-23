@@ -140,6 +140,7 @@ _PRIVATE_PROCESS_EXACT = _CREDENTIAL_PROCESS_EXACT | frozenset((
     "tor", "torbrowser", "mullvadbrowser",
     "alipay", "wechatpay", "unionpay", "upclient",
     "ledger live", "trezor-suite", "exodus", "electrum",
+    "nault",  # Nault, the Nano (XNO) desktop wallet
 ))
 _PRIVATE_PROCESS_SUBSTRINGS = _CREDENTIAL_PROCESS_SUBSTRINGS + (
     "alipay", "wechatpay", "unionpay", "torbrowser",
