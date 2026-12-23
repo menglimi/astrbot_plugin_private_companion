@@ -324,7 +324,7 @@ test("private_reply_decision_enabled is in Laya Control Center matrix, ALL prese
   const html = h.root.innerHTML;
   assert.match(html, /data-laya-hub-row="private_reply_decision_enabled"/);
   assert.match(html, /私聊决定是否回复 \/ 等待/);
-  assert.match(html, /本页可控：<b>15 \/ 19 项<\/b>/);
+  assert.match(html, /本页可控：<b>15 \/ 22 项<\/b>/);
   assert.match(html, /data-laya-preset="auto_laya"/);
   // 24h health pulse renders human-readable Chinese labels for private_reply_decision, dsh_completion & renamed state_background_gate
   assert.match(html, /私聊接话判断<\/span><b>40%<\/b>/);

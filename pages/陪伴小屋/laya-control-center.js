@@ -4311,7 +4311,7 @@ window.CompanionLayaControlCenter = (() => {
         <div class="laya-hub-mc-head-copy">
           <span class="laya-hub-group-icon">${icon("brain")}</span>
           <div>
-            <h3>记忆伴侣与陪伴生态联动状态</h3>
+            <h3>记忆伴侣（我会牢牢记住你）联动状态与陪伴生态</h3>
             <p>集中只读查看「记忆伴侣（7 项）」「陪伴地图」「刷视频」与「游戏伴侣」的 Laya 轻量决策门控状态（各插件参数仍归属各自面板独立管理）。</p>
           </div>
         </div>
@@ -4580,15 +4580,16 @@ window.CompanionLayaControlCenter = (() => {
               const inlineToggle = inlineSub?.available
                 ? `<button type="button" class="laya-hub-subtoggle laya-hub-auto-toggle" data-laya-sub-toggle="${esc(inlineSubId)}" data-laya-sub-next="${esc(String(!inlineSub.value))}" ${state.busy ? "disabled" : ""}>${inlineSub.value ? "已开启" : "去开启"}${inlineSub.dirty ? " *" : ""}</button>`
                 : "";
-              const gateAction = inlineToggle || (gate.state === "parent_off"
+              const jumpAction = gate.state === "parent_off"
                 ? (gate.actionJump
-                    ? renderJumpButton(gate.actionJump, "去开启", "laya-hub-auto-jump")
+                    ? renderJumpButton(gate.actionJump, inlineToggle ? "前往原页" : "去开启", "laya-hub-auto-jump")
                     : gate.actionDrawer
                       ? `<button type="button" class="laya-hub-auto-jump" data-laya-open-advanced>查看维度 ${icon("arrow-down-right")}</button>`
                       : gate.actionScrollRow
                         ? `<button type="button" class="laya-hub-auto-jump" data-laya-scroll-row="${esc(gate.actionScrollRow)}">去调整 ${icon("arrow-up-right")}</button>`
                         : "")
-                : "");
+                : "";
+              const gateAction = `${inlineToggle}${jumpAction}`;
               return `<div class="laya-hub-auto-item is-${esc(gate.state)}" data-laya-auto-gate="${esc(gate.id)}" title="${esc(gate.detail)}">
                 <div class="laya-hub-auto-top">
                   <b>${esc(gate.label)}</b>

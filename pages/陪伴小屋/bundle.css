@@ -11046,6 +11046,20 @@ details[open]>.laya-hub-advanced-summary .laya-hub-chevron{transform:rotate(180d
 .laya-hub-jump-copy svg{width:15px;height:15px;flex:none;color:var(--t-accent-ink)}
 .laya-hub-jump-btn{appearance:none;flex:none;padding:var(--sp-1) var(--sp-2);border:1px solid color-mix(in srgb,var(--t-accent) 34%,var(--t-line-firm));border-radius:var(--r-xs);background:var(--t-surface-raised);color:var(--t-accent-ink);font:inherit;font-size:var(--fs-micro);font-weight:650;white-space:nowrap;cursor:pointer;transition:background var(--dur-fast) ease,border-color var(--dur-fast) ease}
 .laya-hub-jump-btn:hover{border-color:var(--t-accent);background:var(--t-accent-quiet)}
+.laya-hub-breaker-reset-btn{appearance:none;padding:2px var(--sp-2);border:1px solid color-mix(in srgb,var(--t-warn) 42%,var(--t-line-firm));border-radius:var(--r-xs);background:var(--t-warn-quiet);color:var(--t-warn-ink);font:inherit;font-size:var(--fs-micro);font-weight:650;cursor:pointer;white-space:nowrap}
+.laya-hub-breaker-reset-btn:hover:not(:disabled){border-color:var(--t-warn);background:color-mix(in srgb,var(--t-warn) 18%,var(--t-surface))}
+.laya-hub-adv-text{box-sizing:border-box;width:min(320px,100%);min-height:34px;padding:var(--sp-1) var(--sp-2);border:1px solid var(--t-line-firm);border-radius:var(--r-xs);background:var(--t-surface);color:var(--t-text-strong);font:inherit;font-size:var(--fs-tiny)}
+.laya-hub-adv-switch{display:inline-flex;align-items:center;gap:var(--sp-2);font-size:var(--fs-tiny);color:var(--t-text-soft);cursor:pointer}
+.laya-hub-eco-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:var(--sp-3);margin-top:var(--sp-3);padding-top:var(--sp-3);border-top:1px dashed var(--t-line)}
+.laya-hub-eco-card{display:grid;align-content:start;gap:var(--sp-2);padding:var(--sp-3);border:1px solid var(--t-line);border-radius:var(--r-sm);background:var(--t-surface-soft)}
+.laya-hub-eco-card.is-detected{border-color:color-mix(in srgb,var(--t-accent) 28%,var(--t-line));background:var(--t-surface)}
+.laya-hub-eco-rows{display:grid;gap:var(--sp-1)}
+.laya-hub-eco-row{display:grid;gap:2px;font-size:var(--fs-micro);color:var(--t-text-soft)}
+.laya-hub-eco-row b{color:var(--t-text-strong);font-weight:600;overflow-wrap:anywhere}
+.laya-hub-eco-row code{font-family:var(--numeric-font);color:var(--t-text-faint);font-size:var(--fs-micro)}
+.laya-hub-eco-empty{color:var(--t-text-faint);font-size:var(--fs-micro);line-height:1.5}
+.laya-hub-auto-toggle{font-size:var(--fs-micro)}
+@media (max-width:960px){.laya-hub-eco-grid{grid-template-columns:minmax(0,1fr)}}
 
 @keyframes laya-fade-in{from{opacity:0}to{opacity:1}}
 @keyframes laya-slide-in{from{transform:translateX(24px);opacity:0}to{transform:none;opacity:1}}
@@ -14550,6 +14564,16 @@ body.reduce-motion :is(.model-stale-banner,.model-stale-body,.model-stale-toggle
   .model-hrs{display:none}
   .model-hrl>.model-grow,.model-kwc>.model-grow{display:none}
 }
+.model-laya-resilience-bar{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--sp-3);padding:var(--sp-3) var(--sp-4);border:1px solid var(--m-line);border-radius:var(--r-md);background:var(--m-card2)}
+.model-laya-resilience-item{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:var(--sp-2);min-width:0}
+.model-laya-resilience-copy{display:grid;gap:3px;min-width:0;flex:1 1 200px}
+.model-laya-resilience-copy strong{font-size:var(--fs-tiny);font-weight:650;color:var(--m-ink)}
+.model-laya-resilience-copy small{font-size:var(--fs-micro);color:var(--m-ink3);line-height:1.5}
+.model-laya-advanced-fold{margin-top:var(--sp-3);border:1px solid var(--m-line);border-radius:var(--r-md);background:var(--m-card2);padding:var(--sp-3) var(--sp-4)}
+.model-laya-advanced-fold summary{cursor:pointer;font-size:var(--fs-tiny);font-weight:650;color:var(--m-ink)}
+.model-laya-advanced-grid{margin-top:var(--sp-3)}
+.model-laya-textarea{box-sizing:border-box;width:100%;padding:var(--sp-2) var(--sp-3);border:1px solid var(--m-line);border-radius:var(--r-sm);background:var(--m-card);color:var(--m-ink);font-family:var(--numeric-font);font-size:var(--fs-micro);resize:vertical}
+@media (max-width:760px){.model-laya-resilience-bar{grid-template-columns:minmax(0,1fr)}}
 
 /* pricing-workbench.css */
 /* 陪伴小屋 · 计价与汇率工作台（Pricing v2 暖纸青绿语义样式）
