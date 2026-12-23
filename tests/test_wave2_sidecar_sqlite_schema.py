@@ -194,10 +194,10 @@ class SidecarSqliteAndSchemaTests(unittest.IsolatedAsyncioTestCase):
     def test_conf_schema_cleanup_and_new_keys(self):
         raw = (ROOT / "_conf_schema.json").read_text(encoding="utf-8")
         schema = json.loads(raw)
-        # Dead/mismatched keys removed
-        self.assertNotIn("drift_bridge_mode", schema["voice_reply"]["items"])
+        # Dead/mismatched key removed; active upstream keys preserved
         self.assertNotIn("delivery_mode", schema["staging"]["items"])
-        self.assertNotIn("mobile", schema)
+        self.assertIn("drift_bridge_mode", schema["voice_reply"]["items"])
+        self.assertIn("mobile", schema)
         # Missing runtime key added
         self.assertIn("rules_enabled", schema["segmentation"]["items"])
         self.assertIs(schema["segmentation"]["items"]["rules_enabled"]["default"], True)
