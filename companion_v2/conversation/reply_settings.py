@@ -121,11 +121,15 @@ GROUP_WAKEUP_LIMITS = {"group_wakeup_question_threshold": (0, 100),
 # mention or follow-up.
 GROUP_TOOL_PROFILES = frozenset(("lean", "standard", "full"))
 GROUP_TOOL_DEFAULTS = {"group_tool_profile": "full"}
-GROUP_AUTO_QUOTE_POLICIES = frozenset(("auto", "probabilistic", "always", "never"))
+GROUP_AUTO_QUOTE_POLICIES = frozenset(("auto", "smart_pushed", "probabilistic", "always", "never"))
 GROUP_RHYTHM_DEFAULTS = {
     "group_talk_value": 0.0,
     "group_natural_view_without_laya_enabled": False,
     "group_auto_quote_policy": "auto",
+    "group_zone_c_temporal_elision_enabled": False,
+    "group_laya_peer_framing_enabled": False,
+    "group_voluntary_silence_enabled": False,
+    "group_post_gen_freshness_gate_enabled": False,
 }
 
 # Role-level (with optional window override) private-chat tool manifest.
@@ -319,8 +323,15 @@ def group_rhythm_settings(values):
         settings["group_talk_value"] = numeric
     else:
         raise ConfigurationError("reply_configuration_invalid", "invalid group talk value")
-    if type(settings["group_natural_view_without_laya_enabled"]) is not bool:
-        raise ConfigurationError("reply_configuration_invalid", "invalid group natural view switch")
+    for bool_key in (
+        "group_natural_view_without_laya_enabled",
+        "group_zone_c_temporal_elision_enabled",
+        "group_laya_peer_framing_enabled",
+        "group_voluntary_silence_enabled",
+        "group_post_gen_freshness_gate_enabled",
+    ):
+        if type(settings[bool_key]) is not bool:
+            raise ConfigurationError("reply_configuration_invalid", f"invalid {bool_key} switch")
     quote_policy = settings["group_auto_quote_policy"]
     if type(quote_policy) is not str or quote_policy.strip().lower() not in GROUP_AUTO_QUOTE_POLICIES:
         raise ConfigurationError("reply_configuration_invalid", "invalid group auto quote policy")

@@ -688,6 +688,8 @@ async def prefetch_core_reply_passive_cadence_io(
         assistant_turns,
         current_user_text=current_user_text,
         recent_user_turns=user_turns,
+        reply_length_preference=settings.reply_length_preference,
+        opener_diversity_enabled=settings.opener_diversity_enabled,
     )
 
     if not signals.needs_posture_check:
@@ -854,6 +856,7 @@ async def prepare_core_reply_passive_cadence(
         current_user_text=current_user_text,
         recent_user_turns=user_turns,
         reply_length_preference=settings.reply_length_preference,
+        opener_diversity_enabled=settings.opener_diversity_enabled,
     )
 
     if not signals.needs_posture_check:

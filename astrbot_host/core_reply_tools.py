@@ -194,6 +194,26 @@ MEMORY_READ_ACTIONS = frozenset({
 })
 GROUP_READ_ACTIONS = frozenset({"group.memory.query", "group.memory.legacy.query", "group.memory.operation"})
 
+GROUP_STAY_SILENT_ACTION = "group.stay_silent"
+GROUP_STAY_SILENT_SPEC = ToolSpec(
+    action=GROUP_STAY_SILENT_ACTION,
+    description=(
+        "在群聊里觉得这轮其实没必要开口、话题与自己无关或保持安静更自然时，主动选择沉默不发言。"
+        "调用后会直接中止本轮群聊发送，调用后不要再输出任何回复文本。"
+    ),
+    parameters_json=json.dumps({
+        "type": "object",
+        "properties": {
+            "reason": {
+                "type": "string",
+                "description": "简短说明本轮选择保持安静的原因（可选）。",
+                "maxLength": 120,
+            },
+        },
+        "additionalProperties": False,
+    }, ensure_ascii=False),
+)
+
 # Stable window-level manifests.  The order is part of the cached tool prefix:
 # append new actions at the end and bump TOOL_MANIFEST_VERSION when the schema
 # changes, never splice a tool in because one message looks special.
@@ -201,7 +221,7 @@ TOOL_MANIFEST_VERSION = "2026-12-16.2"
 LEAN_GROUP_TOOL_ORDER = ("group.participation.choose", "group.memory.query",
                          "group.memory.remember", "acquaintance.recall",
                          "reaction.search", "slang.search", "group.people", "group.behavior.learn",
-                         DELEGATE_RESEARCH_ACTION)
+                         DELEGATE_RESEARCH_ACTION, GROUP_STAY_SILENT_ACTION)
 LEAN_GROUP_ACTIONS = frozenset(LEAN_GROUP_TOOL_ORDER)
 LEAN_PRESERVED_HOST_TOOLS = frozenset({"astr_kb_search"})
 LEAN_PRESERVED_HOST_TOOL_EXACT = frozenset({
@@ -1152,6 +1172,9 @@ class CoreReplyToolSession:
                 offered.extend(_OfferedTool(spec, "group") for spec in group.catalog_for(context))
             if not self._group_people_delegated_to_external():
                 offered.append(_OfferedTool(GROUP_PEOPLE_SPEC, "group_people"))
+            pres = _field(self.prepared, "presentation_settings", None)
+            if isinstance(pres, Mapping) and pres.get("group_voluntary_silence_enabled") is True:
+                offered.append(_OfferedTool(GROUP_STAY_SILENT_SPEC, "group_silence"))
         acquaintance = getattr(tools, "acquaintance", None)
         if acquaintance is not None and not (
             context.scope.kind is ScopeKind.GROUP and self._group_people_delegated_to_external()
@@ -1838,6 +1861,29 @@ class CoreReplyToolSession:
                 compact_json = await self._group_people(arguments)
                 await self.authorize(wrapper)
                 return compact_json
+            elif offered.owner == "group_silence":
+                reason = " ".join(str(arguments.get("reason") or "").split())[:120]
+                admission = _field(self.prepared, "group_admission", {}) or {}
+                group_trigger = _field(self.prepared, "group_trigger")
+                if self._mention_force_reply_enabled() and self._addressed_group_turn(admission, group_trigger):
+                    result = {
+                        "state": "declined",
+                        "effect": "none",
+                        "code": "explicit_mention_requires_reply",
+                        "reason": "本轮属于群内明确点名必答消息，请简短自然回应对方。",
+                    }
+                else:
+                    self.state["silent_suppressed"] = True
+                    self.state["voluntary_silence_reason"] = reason or "model_chose_silence"
+                    result = {
+                        "state": "succeeded",
+                        "effect": "none",
+                        "silent_suppressed": True,
+                        "reason": self.state["voluntary_silence_reason"],
+                        "next_step": "stop_without_output",
+                    }
+                await self.authorize(wrapper)
+                return encode(result)
             elif offered.owner == "capability_dispatch":
                 full_offered = self.catalog(include_folded_capabilities=True)
                 allowed_actions = frozenset(

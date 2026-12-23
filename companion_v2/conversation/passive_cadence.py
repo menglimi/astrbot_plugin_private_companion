@@ -41,11 +41,14 @@ POSTURES = frozenset({"casual_banter", "emotional_comfort", "practical_task", "b
 DEFAULTS = {
     "passive_cadence_enabled": True,
     "passive_cadence_engine": DEFAULT_ENGINE,
+    "passive_cadence_opener_diversity_enabled": False,
 }
 
 INSPECT_ASSISTANT_TURNS = 5
 TRAILING_Q_MIN_STREAK = 2
 GANG_OPENER_MIN_HITS = 2
+OPENER_PREFIX_WINDOW = 4
+OPENER_PREFIX_MIN_HITS = 2
 ESSAY_ASSISTANT_MIN_CHARS = 180
 ESSAY_ASSISTANT_LATEST_MIN_CHARS = 160
 ESSAY_COMFORT_EXTREME_CHARS = 320
@@ -101,12 +104,18 @@ class PassiveCadenceSettings:
     enabled: bool = True
     engine: str = DEFAULT_ENGINE
     reply_length_preference: str = DEFAULT_REPLY_LENGTH_PREFERENCE
+    opener_diversity_enabled: bool = False
 
     def __post_init__(self):
         if type(self.enabled) is not bool:
             raise ConfigurationError(
                 "reply_configuration_invalid",
                 "passive cadence enabled must be boolean",
+            )
+        if type(self.opener_diversity_enabled) is not bool:
+            raise ConfigurationError(
+                "reply_configuration_invalid",
+                "passive cadence opener diversity switch must be boolean",
             )
         if type(self.engine) is not str or self.engine not in ENGINES:
             raise ConfigurationError(
@@ -126,6 +135,10 @@ class PassiveCadenceSettings:
             enabled=values.get("passive_cadence_enabled", DEFAULTS["passive_cadence_enabled"]),
             engine=values.get("passive_cadence_engine", DEFAULTS["passive_cadence_engine"]),
             reply_length_preference=values.get("reply_length_preference", DEFAULT_REPLY_LENGTH_PREFERENCE),
+            opener_diversity_enabled=values.get(
+                "passive_cadence_opener_diversity_enabled",
+                DEFAULTS["passive_cadence_opener_diversity_enabled"],
+            ),
         )
 
 
@@ -165,6 +178,52 @@ def ends_with_question(raw: str) -> bool:
             continue
         return False
     return False
+
+
+_OPENER_PAUSE_CHARS = frozenset("，,、！!？?…—-。~～ \t:：;；")
+
+
+def extract_structural_opener_prefix(raw: str) -> str:
+    """Extract a wordlist-free structural leading discourse opener (1-3 chars)."""
+    text = visible_text(raw)
+    if not text:
+        return ""
+    stripped = _LEADING_DECOR_RE.sub("", text).strip()
+    if not stripped:
+        return ""
+    first_line = stripped.splitlines()[0].strip()
+    if not first_line:
+        return ""
+    # If a short discourse marker precedes a pause within 1..3 chars (e.g. "哼，...", "不过，..."),
+    # use that exact opener unit; otherwise take the leading 2 non-punctuation characters.
+    for idx, ch in enumerate(first_line[:4]):
+        if ch in _OPENER_PAUSE_CHARS:
+            token = first_line[:idx].strip()
+            return token if 1 <= len(token) <= 3 and any(c.isalpha() for c in token) else ""
+    chars: list[str] = []
+    for ch in first_line:
+        if ch in _OPENER_PAUSE_CHARS or not ch.isalpha():
+            break
+        chars.append(ch)
+        if len(chars) >= 2:
+            break
+    token = "".join(chars)
+    return token if len(token) >= 2 else ""
+
+
+def extract_two_bubble_skeleton(raw: str) -> tuple[str, str] | None:
+    """Extract leading opener pair across multi-bubble replies (zero wordlists)."""
+    text = visible_text(raw)
+    if not text:
+        return None
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if len(lines) < 2:
+        return None
+    first = extract_structural_opener_prefix(lines[0])
+    second = extract_structural_opener_prefix(lines[1])
+    if first and second:
+        return (first, second)
+    return None
 
 
 def opens_with_gang(raw: str) -> bool:
@@ -243,6 +302,9 @@ class CadenceSignals:
     latest_assistant_chars: int
     current_user_chars: int
     essay_comfort_extreme_chars: int = ESSAY_COMFORT_EXTREME_CHARS
+    repeated_opener_prefix_token: str = ""
+    repeated_opener_prefix_hits: int = 0
+    repeated_opener_prefix_triggered: bool = False
 
     @property
     def any_rule_triggered(self) -> bool:
@@ -251,6 +313,7 @@ class CadenceSignals:
             or self.gang_opener_triggered
             or self.service_closer_triggered
             or self.essay_drift_triggered
+            or self.repeated_opener_prefix_triggered
         )
 
     @property
@@ -269,6 +332,8 @@ class CadenceSignals:
             items.append("service_closer_hit")
         if self.essay_drift_triggered:
             items.append("essay_drift")
+        if self.repeated_opener_prefix_triggered:
+            items.append("repeated_opener_prefix")
         return tuple(items)
 
     def effective_reasons(self, posture: str | None = None) -> tuple[str, ...]:
@@ -280,6 +345,8 @@ class CadenceSignals:
             items.append("gang_opener_streak")
         if self.service_closer_triggered:
             items.append("service_closer_hit")
+        if self.repeated_opener_prefix_triggered:
+            items.append("repeated_opener_prefix")
         if posture == "practical_task":
             # Never shorten genuine practical/technical answers.
             pass
@@ -304,6 +371,7 @@ def detect_passive_cadence_streaks(
     window: int = INSPECT_ASSISTANT_TURNS,
     reply_length_preference: str = DEFAULT_REPLY_LENGTH_PREFERENCE,
     turn_intent_bundle=None,
+    opener_diversity_enabled: bool = False,
 ) -> CadenceSignals:
     """Inspect the last 3-5 sent assistant turns in 0ms for monotony streaks."""
     length_spec = resolve_reply_length_policy(reply_length_preference).spec()
@@ -393,6 +461,30 @@ def detect_passive_cadence_streaks(
     essay_drift_candidate = sustained_essay and short_current_user and recent_user_casual
     essay_drift_triggered = essay_drift_candidate and not looks_practical
 
+    # 5. Purely structural self-prefix & 2-bubble skeleton anti-repeat (0 wordlists).
+    repeated_opener_prefix_token = ""
+    repeated_opener_prefix_hits = 0
+    repeated_opener_prefix_triggered = False
+    if opener_diversity_enabled and len(assistant_clean) >= OPENER_PREFIX_MIN_HITS:
+        recent_slice = assistant_clean[-OPENER_PREFIX_WINDOW:]
+        prefixes = [extract_structural_opener_prefix(reply) for reply in recent_slice]
+        latest_prefix = prefixes[-1]
+        if latest_prefix:
+            hits = sum(1 for tok in prefixes if tok == latest_prefix)
+            if hits >= OPENER_PREFIX_MIN_HITS:
+                repeated_opener_prefix_token = latest_prefix
+                repeated_opener_prefix_hits = hits
+                repeated_opener_prefix_triggered = True
+        if not repeated_opener_prefix_triggered:
+            skeletons = [extract_two_bubble_skeleton(reply) for reply in recent_slice]
+            latest_skeleton = skeletons[-1]
+            if latest_skeleton is not None:
+                sk_hits = sum(1 for sk in skeletons if sk == latest_skeleton)
+                if sk_hits >= OPENER_PREFIX_MIN_HITS:
+                    repeated_opener_prefix_token = f"{latest_skeleton[0]}…/{latest_skeleton[1]}…"
+                    repeated_opener_prefix_hits = sk_hits
+                    repeated_opener_prefix_triggered = True
+
     return CadenceSignals(
         inspected_assistant_turns=len(assistant_clean),
         trailing_q_streak=trailing_q_streak,
@@ -408,6 +500,9 @@ def detect_passive_cadence_streaks(
         latest_assistant_chars=latest_chars,
         current_user_chars=current_user_chars,
         essay_comfort_extreme_chars=length_spec.essay_comfort_extreme_chars,
+        repeated_opener_prefix_token=repeated_opener_prefix_token,
+        repeated_opener_prefix_hits=repeated_opener_prefix_hits,
+        repeated_opener_prefix_triggered=repeated_opener_prefix_triggered,
     )
 
 
@@ -426,6 +521,8 @@ def compose_cadence_cue(signals: CadenceSignals, *, posture: str | None = None) 
         parts.append("近期多次用「刚/刚才」起句，换个更直接自然的开头")
     if "service_closer_hit" in reasons:
         parts.append("去掉「还有什么可以帮你/随时告诉我/希望帮到你」类客服收尾")
+    if "repeated_opener_prefix" in reasons and signals.repeated_opener_prefix_token:
+        parts.append(f"近几轮多次用「{signals.repeated_opener_prefix_token}…」相近起句结构，本轮直接换一种自然起手切入")
     if "essay_drift" in reasons:
         if posture == "brief_ack":
             parts.append("对方只是简短应声，本轮顺手回一两句轻快短话即可，不要长篇展开")

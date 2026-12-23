@@ -616,6 +616,45 @@ def _strip_hoisted_rules(text, hoisted_rules):
     return "\n".join(lines)
 
 
+def _format_group_addressee_framing(prepared: Mapping[str, Any] | None) -> str:
+    """Build compact per-turn ephemeral addressee & trigger posture cue for group chat.
+
+    Always injected as a temp ``TextPart`` (never mutates ``system_prompt``) so
+    KV-cache prefix hashes stay 100% invariant while making ``A -> B / A -> 群 /
+    A -> 你`` and ``TRIGGER_AT`` vs ``TRIGGER_ACTIVE`` crystal clear to the LLM.
+    """
+    if not isinstance(prepared, Mapping) or prepared.get("channel") != "group":
+        return ""
+    admission = prepared.get("group_admission")
+    trigger = prepared.get("group_trigger")
+    if not isinstance(admission, Mapping) and not isinstance(trigger, Mapping):
+        return ""
+    admission = admission if isinstance(admission, Mapping) else {}
+    trigger = trigger if isinstance(trigger, Mapping) else {}
+    native = prepared.get("native_input")
+    principal = getattr(native, "principal", None)
+    speaker_label = str(
+        prepared.get("speaker_display_name")
+        or getattr(principal, "display_name", "")
+        or getattr(principal, "native_account_id", "")
+        or ""
+    ).strip()[:32] or "群友"
+    reason = str(admission.get("reason") or "").strip().lower()
+    explicit_at = bool(
+        admission.get("mentioned")
+        or trigger.get("mentioned")
+        or trigger.get("quoted_bot")
+        or trigger.get("native_wakeup")
+        or reason in {"direct_word", "native_wakeup", "mention_all", "quoted_reply", "native_quote"}
+    )
+    if explicit_at:
+        return f"[本轮对话指向] TRIGGER_AT | {speaker_label} -> 你（对方直接叫你/回复你，自然接住即可）"
+    if trigger.get("mentions_others"):
+        other_label = str(trigger.get("mentioned_other_name") or "其他群友").strip()[:32] or "其他群友"
+        return f"[本轮对话指向] TRIGGER_ACTIVE | {speaker_label} -> {other_label}（旁听顺口插话，简短自然，不抢主话头）"
+    return f"[本轮对话指向] TRIGGER_ACTIVE | {speaker_label} -> 群（自由顺流搭话，像普通群友一样自然接一句，不端架子）"
+
+
 def _compact_group_participation_hint(prepared, *, pre_settled_contract=False):
     """Compact dynamic admission facts paired with STATIC_GROUP_PARTICIPATION_RULES."""
     admission = prepared.get("group_admission")
@@ -3549,6 +3588,9 @@ async def inject_core_reply_perception_context(event, request, *, native_context
             scene_text = ""
         if scene_text:
             perception_parts["external_scene"] = scene_text
+    addressee_line = _format_group_addressee_framing(prepared)
+    if addressee_line:
+        perception_parts["group_addressee"] = addressee_line
     if reply_temp_hint and not use_scene:
         perception_parts["temperature"] = reply_temp_hint
     for content in perception_parts.values():
