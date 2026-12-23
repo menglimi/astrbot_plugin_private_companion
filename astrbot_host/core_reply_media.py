@@ -2477,8 +2477,112 @@ _DATA_IMAGE_URI_RE = re.compile(
 _INLINE_IMAGE_PLACEHOLDER_RE = re.compile(
     r"(?:\[图片(?:\s*\d+)?(?:\s*[:：]\s*[^\]\r\n]*)?\]|【图片(?:\s*\d+)?(?:\s*[:：]\s*[^】\r\n]*)?】)"
 )
-_LAYERED_ENCODE_CACHE_MAX = 64
-_LAYERED_ENCODE_CACHE: OrderedDict[tuple[str, int], tuple[str, int, int, int]] = OrderedDict()
+_LAYERED_ENCODE_CACHE_MAX = 256
+VISUAL_BYTE_CACHE_MAX_BYTES = 64 * 1024 * 1024  # 64 MiB bounded LRU byte budget
+
+
+class VisualByteCache:
+    """Thread-safe 64 MiB byte-bounded LRU cache for encoded wire images."""
+
+    def __init__(
+        self,
+        *,
+        max_bytes: int = VISUAL_BYTE_CACHE_MAX_BYTES,
+        max_entries: int = _LAYERED_ENCODE_CACHE_MAX,
+    ) -> None:
+        self.max_bytes = max(1024, int(max_bytes))
+        self.max_entries = max(1, int(max_entries))
+        self._lock = threading.RLock()
+        self._entries: OrderedDict[tuple[str, int], tuple[tuple[str, int, int, int], int]] = OrderedDict()
+        self._current_bytes = 0
+        self._hits = 0
+        self._misses = 0
+        self._evictions = 0
+
+    @staticmethod
+    def _estimate_entry_bytes(value: tuple[str, int, int, int]) -> int:
+        data_url, _w, _h, raw_bytes = value
+        return max(len(data_url.encode("ascii", errors="ignore")), max(0, int(raw_bytes)))
+
+    @property
+    def current_bytes(self) -> int:
+        with self._lock:
+            return self._current_bytes
+
+    def get(self, key: tuple[str, int], default=None):
+        with self._lock:
+            item = self._entries.get(key)
+            if item is None:
+                self._misses += 1
+                return default
+            self._hits += 1
+            self._entries.move_to_end(key)
+            return item[0]
+
+    def __setitem__(self, key: tuple[str, int], value: tuple[str, int, int, int]) -> None:
+        size = self._estimate_entry_bytes(value)
+        with self._lock:
+            existing = self._entries.pop(key, None)
+            if existing is not None:
+                self._current_bytes -= existing[1]
+            if size > self.max_bytes:
+                return
+            self._entries[key] = (value, size)
+            self._current_bytes += size
+            self._entries.move_to_end(key)
+            while (
+                len(self._entries) > self.max_entries
+                or self._current_bytes > self.max_bytes
+            ) and self._entries:
+                _, (_, evicted_size) = self._entries.popitem(last=False)
+                self._current_bytes = max(0, self._current_bytes - evicted_size)
+                self._evictions += 1
+
+    def move_to_end(self, key: tuple[str, int]) -> None:
+        with self._lock:
+            if key in self._entries:
+                self._entries.move_to_end(key)
+
+    def popitem(self, last: bool = True):
+        with self._lock:
+            key, (val, size) = self._entries.popitem(last=last)
+            self._current_bytes = max(0, self._current_bytes - size)
+            self._evictions += 1
+            return key, val
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+            self._current_bytes = 0
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._entries)
+
+    def stats(self) -> dict[str, int]:
+        with self._lock:
+            return {
+                "entries": len(self._entries),
+                "current_bytes": self._current_bytes,
+                "max_bytes": self.max_bytes,
+                "max_entries": self.max_entries,
+                "hits": self._hits,
+                "misses": self._misses,
+                "evictions": self._evictions,
+            }
+
+
+_LAYERED_ENCODE_CACHE = VisualByteCache()
+
+
+def clear_visual_byte_cache() -> None:
+    """Clear the process-wide 64 MiB LRU visual byte cache."""
+    _LAYERED_ENCODE_CACHE.clear()
+
+
+def visual_byte_cache_stats() -> dict[str, int]:
+    """Return telemetry for the process-wide 64 MiB LRU visual byte cache."""
+    return _LAYERED_ENCODE_CACHE.stats()
 
 
 @dataclass(frozen=True)
@@ -2922,9 +3026,6 @@ def _materialize_retained_image(
 
     if use_cache:
         _LAYERED_ENCODE_CACHE[digest_key] = result
-        _LAYERED_ENCODE_CACHE.move_to_end(digest_key)
-        while len(_LAYERED_ENCODE_CACHE) > _LAYERED_ENCODE_CACHE_MAX:
-            _LAYERED_ENCODE_CACHE.popitem(last=False)
 
     return result[0], result[1], result[2], result[3], True, did_pil_encode, did_lazy_load
 
