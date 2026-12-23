@@ -204,6 +204,7 @@ class QzoneLifePublisher:
         # materials BEFORE recording ATTEMPT_KEY or spending any LLM / T2I budget.
         diaries, activities, schedules = await asyncio.to_thread(
             self._collect_materials, session, context, at,
+            settings=settings, timezone_name=role_timezone,
         )
         material_fp = life_publish.material_fingerprint(
             diaries=diaries, activities=activities, schedules=schedules,
@@ -641,11 +642,26 @@ class QzoneLifePublisher:
         provider = getter(provider_id)
         return provider if (provider is not None and callable(getattr(provider, "text_chat", None))) else None
 
+    @staticmethod
+    def _diary_lookback_days(settings) -> int:
+        if isinstance(settings, Mapping):
+            try:
+                raw = int(settings.get("life_publish_diary_lookback_days", 1))
+                return max(1, min(7, raw))
+            except (TypeError, ValueError):
+                return 1
+        return 1
+
     @classmethod
-    def _collect_materials(cls, session, context, at):
+    def _collect_materials(cls, session, context, at, *, settings=None, timezone_name=None):
         from companion_v2.role_work.journal.models import JournalKind
 
-        diaries = cls._recent_diaries(session, context, at, JournalKind)
+        lookback = cls._diary_lookback_days(settings)
+        diary_limit = min(3, lookback)
+        diaries = cls._recent_diaries(
+            session, context, at, JournalKind,
+            limit=diary_limit, lookback_days=lookback, timezone_name=timezone_name,
+        )
         activities = cls._recent_activities(session, context, at)
         schedules = cls._recent_schedules(session, context, at)
         return diaries, activities, schedules
@@ -696,7 +712,14 @@ class QzoneLifePublisher:
             raise RuntimeError("text provider unavailable")
         def _load_draft_materials():
             draft_profile = self._profile(session, context) if profile is None else profile
-            draft_diaries = self._recent_diaries(session, context, at, JournalKind) if diaries is None else diaries
+            lookback = self._diary_lookback_days(settings)
+            draft_diaries = (
+                self._recent_diaries(
+                    session, context, at, JournalKind,
+                    limit=min(3, lookback), lookback_days=lookback, timezone_name=timezone_name,
+                )
+                if diaries is None else diaries
+            )
             draft_activities = self._recent_activities(session, context, at) if activities is None else activities
             draft_schedules = self._recent_schedules(session, context, at) if schedules is None else schedules
             candidates = self._album_candidates(session, context, at)
@@ -836,11 +859,20 @@ class QzoneLifePublisher:
             return {}
 
     @staticmethod
-    def _recent_diaries(session, context, at, journal_kind, *, limit=3):
+    def _recent_diaries(session, context, at, journal_kind, *, limit=1, lookback_days=1, timezone_name=None):
         entries = []
         try:
+            from companion_v2.qzone.policy import _resolve_timezone
             from companion_v2.sources.dependencies import validation_batch
 
+            effective_limit = max(1, min(3, int(limit)))
+            cutoff_date = None
+            today_date = None
+            if lookback_days is not None:
+                days = max(1, min(7, int(lookback_days)))
+                local_today = at.astimezone(_resolve_timezone(timezone_name)).date()
+                today_date = local_today.isoformat()
+                cutoff_date = (local_today - timedelta(days=days)).isoformat()
             owner = RoleOwnerRef(context.scope.installation_id, context.scope.bot_id,
                                  context.role_binding.role.subject_id)
             journal = session.application.role_journal
@@ -849,6 +881,10 @@ class QzoneLifePublisher:
                 heads = journal.context_days(owner, context.scope, observed_at=at, limit=16)
                 for head in heads:
                     if head.key.kind is not journal_kind.DIARY:
+                        continue
+                    if cutoff_date is not None and head.key.local_date < cutoff_date:
+                        continue
+                    if today_date is not None and head.key.local_date > today_date:
                         continue
                     try:
                         entry = journal.get_for_audience(
@@ -861,7 +897,7 @@ class QzoneLifePublisher:
                     if body:
                         from companion_v2.sources.privacy import redact_public_text
                         entries.append({"local_date": head.key.local_date, "body": redact_public_text(body)})
-                        if len(entries) >= limit:
+                        if len(entries) >= effective_limit:
                             break
         except Exception:  # noqa: BLE001 - no diary is a valid drafting context
             return ()
@@ -895,8 +931,9 @@ class QzoneLifePublisher:
                 }
                 if activity.reading is not None and activity.reading.reflection:
                     entry["reflection"] = redact_public_text(activity.reading.reflection)
-                items.append(entry)
-            return tuple(items)
+                items.append((observed.timestamp() if observed is not None else float("-inf"), entry))
+            items.sort(key=lambda pair: pair[0], reverse=True)
+            return tuple(entry for _, entry in items)
         except Exception:  # noqa: BLE001 - optional life context
             return ()
 

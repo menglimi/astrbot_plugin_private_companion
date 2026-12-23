@@ -64,6 +64,13 @@ FIELD_METADATA = {
             "不积累补发欠账，避免睡眠期间发空间出戏。"
         ),
     },
+    "life_publish_diary_lookback_days": {
+        "label": "生活说说回看日记天数",
+        "description": (
+            "限制自动写生活说说时最多参考最近几天的日记（默认 1 天，仅参考最近 1 篇新鲜日记），"
+            "避免翻出好几天前的旧日记反复发过时动态。"
+        ),
+    },
     "life_publish_style_prompt": {
         "label": "生活说说风格补充",
         "description": (
@@ -119,6 +126,7 @@ DEFAULTS = {
     "life_publish_length_rhythm": "varied",
     "life_publish_allow_photo_only": False,
     "life_publish_respect_sleep": True,
+    "life_publish_diary_lookback_days": 1,
     # 主人的 QQ 号；scope="owner" 时读取他的空间。
     "owner_uin": "",
 }
@@ -141,6 +149,7 @@ LIMITS = {
     "life_publish_min_interval_hours": (1, 168),
     "life_publish_max_daily": (1, 10),
     "life_publish_retry_minutes": (5, 180),
+    "life_publish_diary_lookback_days": (1, 7),
 }
 for _topic in TOPIC_SPECS:
     _key = _topic.topic.value
