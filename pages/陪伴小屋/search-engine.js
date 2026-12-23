@@ -1050,6 +1050,12 @@
   /* Resolve the canonical in-cottage entry that already edits a given `_conf_schema.json`
    * key, so global search merges schema aliases onto the real workspace entry instead of
    * emitting duplicate rows or polling 4s for a dotted data-wb-field. */
+  const VOICE_MODEL_CENTER_FIELDS = new Set([
+    "provider_id", "zh_provider_id", "ja_provider_id", "en_provider_id",
+    "fallback_provider_ids", "ja_fallback_provider_ids",
+    "private_zh_provider_id", "private_ja_provider_id", "private_en_provider_id",
+    "group_zh_provider_id", "group_ja_provider_id", "group_en_provider_id",
+  ]);
   function pluginConfigCanonicalOwner(itemOrPath) {
     const path = typeof itemOrPath === "string" ? itemOrPath : String(itemOrPath?.path || itemOrPath?.field || "");
     if (!path || !path.includes(".")) return null;
@@ -1088,6 +1094,7 @@
     }
     if (section === "voice_reply") {
       if (HOST_OPTION_VOICE_FIELDS.has(field)) return { group: "voice_reply", field };
+      if (VOICE_MODEL_CENTER_FIELDS.has(field)) return { group: "models.surface", field: `voice_${field}` };
       if (HOST_ONLY_VOICE_COOLDOWN_FIELDS.has(field)
           || HOST_ONLY_VOICE_BRIDGE_FIELDS.has(field) || field.startsWith("voice_")) {
         return null;
@@ -1212,6 +1219,13 @@
     if (section === "voice_reply") {
       if (HOST_OPTION_VOICE_FIELDS.has(field)) {
         return { next: "manage", tab: "expression", subtab: "voice", expressionModule: "expression-voice", root: "#voiceReplyPolicyWorkspace", targetField: field };
+      }
+      if (VOICE_MODEL_CENTER_FIELDS.has(field)) {
+        const target = `voice_${field}`;
+        return {
+          next: "manage", tab: "models", modelsTab: "voice", root: "#modelWorkspace",
+          targetField: target, selector: `[data-voice-field="${target}"], #modelWorkspace`, cottageControl: true,
+        };
       }
       if (HOST_ONLY_VOICE_COOLDOWN_FIELDS.has(field)) {
         return {

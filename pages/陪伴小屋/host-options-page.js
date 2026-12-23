@@ -48,7 +48,19 @@ window.CompanionHostOptionsPage = (() => {
       const response = await Promise.race([call, new Promise((_, reject) => {
         timer = setTimeout(() => {const error = new Error(errors.bridge_timeout);error.code = "bridge_timeout";reject(error);}, 15000);
       })]);
-      return unwrap(response);
+      const value = unwrap(response);
+      if (method !== "GET" && !/\/test$/.test(String(endpoint || ""))) {
+        const ep = String(endpoint || "");
+        const isVoice = ep.includes("/voice");
+        const domain = isVoice ? "voice" : ep.includes("/laya") ? "laya" : ep.includes("/model") ? "fn" : "";
+        const detail = { source: "host-options", domain, voice: isVoice, endpoint: ep };
+        if (typeof product?.emitConfigChanged === "function") product.emitConfigChanged(detail);
+        else {
+          product?.invalidateGetCache?.();
+          window.CompanionWorkbench?.invalidateCache?.();
+        }
+      }
+      return value;
     } finally { clearTimeout(timer); }
   }
 

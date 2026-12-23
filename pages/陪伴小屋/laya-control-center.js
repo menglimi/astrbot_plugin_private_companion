@@ -2541,7 +2541,16 @@ window.CompanionLayaControlCenter = (() => {
           timer = setTimeout(() => reject(Object.assign(new Error("请求超时，请稍后重试。"), { code: "bridge_timeout" })), 15000);
         }),
       ]);
-      return unwrapResponse(raw);
+      const result = unwrapResponse(raw);
+      if (method !== "GET" && !/\/(?:test|decide|dry-run|preview)$/.test(String(route || ""))) {
+        const detail = { source: "laya-control-center", domain: "laya", group: "conversation.presentation", route };
+        if (typeof product?.emitConfigChanged === "function") product.emitConfigChanged(detail);
+        else {
+          product?.invalidateGetCache?.();
+          window.CompanionWorkbench?.invalidateCache?.();
+        }
+      }
+      return result;
     } finally {
       clearTimeout(timer);
     }
@@ -4633,6 +4642,15 @@ window.CompanionLayaControlCenter = (() => {
     } catch {}
   }
 
+  function onExternalConfigChanged(event) {
+    if (!root?.isConnected || !state) return;
+    const detail = event?.detail && typeof event.detail === "object" ? event.detail : {};
+    if (detail.source === "laya-control-center") return;
+    const relevant = !detail.domain || detail.domain === "laya" || detail.group === "conversation.presentation";
+    if (!relevant || isDirty() || state.loading || state.saving) return;
+    void loadAll({ preserveDraft: false });
+  }
+
   function mount(node, options = {}) {
     if (!node) return;
     const sameNode = root === node;
@@ -4659,6 +4677,7 @@ window.CompanionLayaControlCenter = (() => {
         root.addEventListener?.("keydown", onKeydown);
       }
       window.addEventListener?.("companion:preset-undo-changed", onLayaUndoChanged);
+      window.addEventListener?.("companion:config-changed", onExternalConfigChanged);
       guardUnregister = window.CompanionPageGuards?.register?.(
         "laya-control-center",
         "Laya 决策控制中心",
@@ -4714,6 +4733,7 @@ window.CompanionLayaControlCenter = (() => {
       root.removeEventListener?.("keydown", onKeydown);
     }
     window.removeEventListener?.("companion:preset-undo-changed", onLayaUndoChanged);
+    window.removeEventListener?.("companion:config-changed", onExternalConfigChanged);
     window.CompanionPresetDiffUndo?.clearUndo?.("laya");
     root = null;
     state = createInitialState();

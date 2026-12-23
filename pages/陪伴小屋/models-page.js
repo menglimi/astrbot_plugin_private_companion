@@ -531,6 +531,26 @@ window.CompanionModelsPage = (() => {
     }
     return {wrapped: null, value: response};
   };
+  const productMutationEpoch = () => Number(window.CompanionProduct?.getMutationEpoch?.() || 0);
+  function modelsEmitConfigChanged(detail = {}) {
+    const payload = { source: "models", ...detail };
+    if (typeof window.CompanionProduct?.emitConfigChanged === "function") {
+      window.CompanionProduct.emitConfigChanged(payload);
+    } else {
+      window.CompanionProduct?.invalidateGetCache?.();
+      window.CompanionWorkbench?.invalidateCache?.(payload.group || "");
+      try {
+        if (typeof window.dispatchEvent === "function") {
+          const mk = name => (typeof window.CustomEvent === "function"
+            ? new window.CustomEvent(name, { detail: payload })
+            : Object.assign(new Event(name), { detail: payload }));
+          window.dispatchEvent(mk("companion:config-changed"));
+          if (payload.voice || payload.domain === "voice") window.dispatchEvent(mk("companion:voice-config-changed"));
+        }
+      } catch {}
+    }
+  }
+  const READ_ONLY_POST_SUFFIX = /\/(?:test|probe|decide|dry-run|validate|detect|import-workflow|detail)$/;
   async function api(method, endpoint, body, timeout = 30000) { let timer;
     try { const bridge = window.CompanionProduct.bridgeNow() || await window.CompanionProduct.bridgeFor();
       /* 页面桥自带一个较短的默认超时（18 秒），长任务必须把调用方的超时透传给它；
@@ -543,6 +563,10 @@ window.CompanionModelsPage = (() => {
         throw failure(code, true, {reason: wrapped.reason || "", error: wrapped.reason || ""});
       }
       if (!value || typeof value !== "object" || Array.isArray(value)) throw failure("invalid_response");
+      if (String(method || "GET").toUpperCase() !== "GET" && !READ_ONLY_POST_SUFFIX.test(String(endpoint || ""))) {
+        window.CompanionProduct?.invalidateGetCache?.();
+        window.CompanionWorkbench?.invalidateCache?.();
+      }
       return value;
     } finally { clearTimeout(timer); } }
   const isBridgeTimeout = err => (err?.code || err?.message) === "bridge_timeout";
@@ -755,6 +779,8 @@ window.CompanionModelsPage = (() => {
     }
   }
   function setStatus(s, data) { s.status = validateStatus(normalize(data));
+    s._fnEpoch = productMutationEpoch();
+    s._fnStale = false;
     for (const task of data.tasks) { const draft = s.drafts.get(task.kind);
       if (!draft) { s.drafts.set(task.kind, newDraft(task)); continue; }
       s.drafts.set(task.kind, reconcileDraft(task, draft)); }
@@ -1154,6 +1180,7 @@ window.CompanionModelsPage = (() => {
           };
       s.staleReport = nextReport;
       s.staleScanned = true;
+      modelsEmitConfigChanged({ domain: "fn", voice: true, group: VOICE_CONFIG_GROUP });
       s.staleReceipt = {
         from_provider_id: fromId,
         to_provider_id: targetProvider,
@@ -3362,6 +3389,7 @@ window.CompanionModelsPage = (() => {
         : `已保存 ${saved} 项。下一次启动的任务会采用当前配置。`;
       s.bad = false;
     }
+    if (saved > 0) modelsEmitConfigChanged({ domain: "fn" });
     render(); }
   async function retry(s, kind) { return saveTasks(s, [kind]); }
   async function saveGlobalDefaults(s) {
@@ -3416,7 +3444,9 @@ window.CompanionModelsPage = (() => {
           s.status.global_defaults = result.global_defaults;
         }
         syncGlobalDraft(s, true);
+        modelsEmitConfigChanged({ domain: "fn" });
       } catch {
+        modelsEmitConfigChanged({ domain: "fn" });
         // 保存已成功；静默刷新失败时保留已保存的全局默认与成功提示
       }
     } catch (err) {
@@ -4059,12 +4089,110 @@ window.CompanionModelsPage = (() => {
     if (action === "discard") { s.drafts.set(kind, newDraft(taskOf(s, kind))); s.notice = "草稿已放弃。"; s.bad = false; render(); }
     if (action === "rebase") { rebase(s, kind); return; }
     if (action === "retry") { retry(s, kind); return; } }
-  /* ---------- voice model ---------- */
-  const voiceCurrent = v => v.data.languages.find(l => l.k === v.ui.lang) || v.data.languages[0];
-  const voiceBinding = (v, lang) => String(v.draft.bindings[lang.k] ?? "");
-  const voiceChannelBinding = (v, channel, lang) => String(v.draft.channels?.[channel]?.[lang.k] ?? "");
+  /* ---------- voice model (SSOT single editing center + dual-scope) ---------- */
+  const VOICE_CONFIG_GROUP = "conversation" + ".presentation";
+  const VOICE_MAX_FALLBACKS = 5;
+  const VOICE_FIELD_LABELS = {
+    voice_provider_id: "通用 TTS 扩展",
+    voice_zh_provider_id: "中文 TTS 扩展",
+    voice_ja_provider_id: "日语 TTS 扩展",
+    voice_en_provider_id: "英语 TTS 扩展",
+    voice_fallback_provider_ids: "语音备用模型顺序",
+    voice_ja_fallback_provider_ids: "日语语音备用模型顺序",
+    voice_private_zh_provider_id: "私聊 · 中文 TTS",
+    voice_private_ja_provider_id: "私聊 · 日语 TTS",
+    voice_private_en_provider_id: "私聊 · 英语 TTS",
+    voice_group_zh_provider_id: "群聊 · 中文 TTS",
+    voice_group_ja_provider_id: "群聊 · 日语 TTS",
+    voice_group_en_provider_id: "群聊 · 英语 TTS",
+    voice_timeout_seconds: "合成超时（秒）",
+  };
+  let voiceFbDragState = null;
+  const parseVoiceFallbackChain = raw => {
+    const items = Array.isArray(raw)
+      ? raw
+      : String(raw ?? "").split(/[,，;；\r\n]+/);
+    const seen = new Set(), out = [];
+    for (const part of items) {
+      const id = String(part ?? "").trim();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      out.push(id);
+      if (out.length >= VOICE_MAX_FALLBACKS) break;
+    }
+    return out;
+  };
+  const formatVoiceFallbackChain = list => parseVoiceFallbackChain(list).join(", ");
+  const voiceProviderDisplay = (providers, id) => {
+    const clean = String(id ?? "").trim();
+    if (!clean) return "";
+    const item = (providers || []).find(p => p.id === clean);
+    return item ? [item.id, item.model, item.voice].filter(Boolean).join(" · ") : clean;
+  };
+  const concreteVoiceWindowSelected = () => {
+    const prod = window.CompanionProduct;
+    if (!prod || typeof prod.selection !== "function") return false;
+    const sel = prod.selection();
+    const target = typeof prod.target === "function" ? prod.target() : null;
+    return Boolean(
+      sel?.target_id
+      && target
+      && target.target_id === sel.target_id
+      && target.participant_id !== "*"
+      && target.group_id !== "*"
+    );
+  };
+  const voiceWindowScopeLabel = () => {
+    const prod = window.CompanionProduct;
+    const target = typeof prod?.target === "function" ? prod.target() : null;
+    if (!target) return "当前选中窗口";
+    const kind = target.scope_kind === "group" ? "群聊" : "私聊";
+    const label = typeof prod?.targetLabel === "function" ? prod.targetLabel(target) : "";
+    return label ? `${kind} · ${label}` : `当前${kind}窗口`;
+  };
+  const voiceEndpointPath = s => {
+    const layer = s?.voice?.layer || "role";
+    if (layer === "window" && concreteVoiceWindowSelected()) return taskPath || path;
+    return path || taskPath;
+  };
+  const voiceCurrent = v => {
+    const langs = v.data?.languages || [];
+    return langs.find(l => l.k === v.ui.lang) || langs[0] || { k: "zh", n: "中文", bind: "" };
+  };
+  const voiceDefaultBinding = v => String(v.draft?.default_provider_id ?? "");
+  const voiceBinding = (v, lang) => String(v.draft?.bindings?.[lang.k] ?? "");
+  const voiceChannelBinding = (v, channel, lang) => String(v.draft?.channels?.[channel]?.[lang.k] ?? "");
+  const voiceFallbackList = (v, which) => parseVoiceFallbackChain(
+    which === "ja" ? v.draft?.ja_fallback_provider_ids : v.draft?.fallback_provider_ids
+  );
+  const voiceEffectiveForLang = (v, langKey) => {
+    const providers = v.data?.providers || [];
+    const loadedIds = new Set(providers.map(p => p.id));
+    const langBind = String(v.draft?.bindings?.[langKey] ?? "").trim();
+    const defaultBind = String(v.draft?.default_provider_id ?? "").trim();
+    const primary = langBind || defaultBind;
+    const source = langBind ? "language" : (defaultBind ? "default" : "session");
+    const jaFb = langKey === "ja" ? voiceFallbackList(v, "ja") : [];
+    const genFb = voiceFallbackList(v, "general");
+    const rawFb = parseVoiceFallbackChain([...jaFb, ...genFb]);
+    const duplicateFallbacks = primary ? rawFb.filter(id => id === primary) : [];
+    const fallbacks = primary ? rawFb.filter(id => id !== primary) : rawFb;
+    const chain = parseVoiceFallbackChain([...(primary ? [primary] : []), ...rawFb]);
+    const loaded = Boolean(primary && loadedIds.has(primary));
+    const anyChainLoaded = chain.some(id => loadedIds.has(id));
+    const canTest = Boolean(providers.length > 0 && (anyChainLoaded || source === "session"));
+    return { primary, source, langBind, defaultBind, fallbacks, duplicateFallbacks, chain, loaded, anyChainLoaded, canTest };
+  };
+  const voiceSavedDefault = data => String(data?.voice_provider_id ?? data?.default_provider_id ?? "");
+  const voiceSavedFallback = (data, which) => formatVoiceFallbackChain(
+    which === "ja"
+      ? (data?.ja_fallback_provider_ids ?? data?.ja_fallback_chain ?? "")
+      : (data?.fallback_provider_ids ?? data?.fallback_chain ?? "")
+  );
   const voiceChanges = v => { const changes = {};
     if (!v.data || !v.draft) return changes;
+    const savedDefault = voiceSavedDefault(v.data);
+    if (voiceDefaultBinding(v) !== savedDefault) changes.voice_provider_id = voiceDefaultBinding(v);
     for (const lang of v.data.languages || []) { const name = `voice_${lang.k}_provider_id`;
       const current = voiceBinding(v, lang), saved = String(lang.bind ?? "");
       if (current !== saved) changes[name] = current; }
@@ -4073,39 +4201,114 @@ window.CompanionModelsPage = (() => {
       const current = voiceChannelBinding(v, channel.k, lang), saved = String(channel.bindings?.[lang.k] ?? "");
       if (current !== saved) changes[name] = current;
     }
+    const curGenFb = formatVoiceFallbackChain(v.draft.fallback_provider_ids);
+    if (curGenFb !== voiceSavedFallback(v.data, "general")) changes.voice_fallback_provider_ids = curGenFb;
+    const curJaFb = formatVoiceFallbackChain(v.draft.ja_fallback_provider_ids);
+    if (curJaFb !== voiceSavedFallback(v.data, "ja")) changes.voice_ja_fallback_provider_ids = curJaFb;
     if (v.draft.timeout_seconds !== v.data.timeout_seconds) changes.voice_timeout_seconds = v.draft.timeout_seconds;
     return changes; };
   const voiceDirty = v => !!v.data && !!v.draft && Object.keys(voiceChanges(v)).length > 0;
-  const voiceDraft = data => ({bindings: Object.fromEntries((data.languages || []).map(lang => [lang.k, String(lang.bind ?? "")])),
-    channels: Object.fromEntries((data.channels || []).map(channel => [channel.k, Object.fromEntries(Object.entries(channel.bindings || {}).map(([k, val]) => [k, String(val ?? "")]))])),
-    timeout_seconds: data.timeout_seconds});
-  async function voiceRefresh(s) { const v = s.voice, ticket = version; if (v.loading) return; v.loading = true; v.notice = "正在读取语音配置…"; render();
-    try { const data = await api("GET", path + "/voice"); if (!current(ticket, s)) return;
+  const voiceDraft = data => ({
+    default_provider_id: voiceSavedDefault(data),
+    bindings: Object.fromEntries((data.languages || []).map(lang => [lang.k, String(lang.bind ?? "")])),
+    channels: Object.fromEntries((data.channels || []).map(channel => [
+      channel.k,
+      Object.fromEntries(Object.entries(channel.bindings || {}).map(([k, val]) => [k, String(val ?? "")])),
+    ])),
+    fallback_provider_ids: voiceSavedFallback(data, "general"),
+    ja_fallback_provider_ids: voiceSavedFallback(data, "ja"),
+    timeout_seconds: data.timeout_seconds,
+  });
+  function syncVoiceInitialLanguage(v, data) {
+    const langs = data?.languages || [];
+    if (!langs.length) return;
+    const serverLang = String(data?.active_language || data?.voice_language || "").trim().toLowerCase();
+    if (!v.ui.userPickedLang) {
+      if (serverLang && langs.some(l => l.k === serverLang)) {
+        v.ui.lang = serverLang;
+      } else if (!v.ui.lang || !langs.some(l => l.k === v.ui.lang)) {
+        v.ui.lang = langs.some(l => l.k === "ja") ? "ja" : langs[0].k;
+      }
+    } else if (!langs.some(l => l.k === v.ui.lang)) {
+      v.ui.lang = serverLang && langs.some(l => l.k === serverLang) ? serverLang : langs[0].k;
+    }
+  }
+  async function voiceRefresh(s, { silent = false } = {}) {
+    const v = s.voice, ticket = version;
+    const base = voiceEndpointPath(s);
+    if (!base || v.loading) return;
+    if (v.layer === "window" && !concreteVoiceWindowSelected()) v.layer = "role";
+    v.loading = true;
+    if (!silent) v.notice = "正在读取语音配置…";
+    render();
+    try {
+      const query = v.layer === "window" ? { layer: "window" } : undefined;
+      const data = await api("GET", base + "/voice", query);
+      if (!current(ticket, s)) return;
       if (!Array.isArray(data.languages) || !Array.isArray(data.providers) || typeof data.edit_token !== "string") throw failure("invalid_response");
       if (v.draft && voiceDirty(v)) v.stale = v.data.edit_token !== data.edit_token;
-      else v.draft = voiceDraft(data);
-      v.data = data; v.loaded = true; v.bad = false; v.notice = "已读取当前语音服务绑定。"; }
+      else {
+        v.draft = voiceDraft(data);
+        v.ui.pinPrompt = null;
+      }
+      v.data = data;
+      v.loaded = true;
+      v._epoch = productMutationEpoch();
+      v.bad = false;
+      syncVoiceInitialLanguage(v, data);
+      if (!silent) v.notice = "已读取当前语音服务绑定。";
+    }
     catch (err) { if (!current(ticket, s)) return; v.bad = true; v.notice = fail(err, "无法读取语音配置。"); }
     finally { v.loading = false; if (current(ticket, s)) render(); } }
-  async function voiceSave(s, retry = false) { const v = s.voice;
-    if (v.busy || v.loading || !v.data || v.stale || (!retry && !voiceDirty(v))) return;
-    if (!Number.isInteger(v.draft.timeout_seconds) || v.draft.timeout_seconds < 1 || v.draft.timeout_seconds > 300) {
+  async function voiceSave(s, retry = false, extraOptions = {}) { const v = s.voice;
+    const base = voiceEndpointPath(s);
+    const resetFields = Array.isArray(extraOptions.reset_to_inherit) ? extraOptions.reset_to_inherit.filter(Boolean) : [];
+    const isResetOp = resetFields.length > 0;
+    if (!base || v.busy || v.loading || !v.data || v.stale || (!retry && !isResetOp && !voiceDirty(v))) return;
+    if (!isResetOp && (!Number.isInteger(v.draft.timeout_seconds) || v.draft.timeout_seconds < 1 || v.draft.timeout_seconds > 300)) {
       v.bad = true; v.notice = "语音超时需要设置为 1–300 秒。"; render(); return; }
-    const ticket = version, command = retry ? v.pending : {operation_key: crypto.randomUUID(), edit_token: v.data.edit_token, changes: voiceChanges(v)};
-    if (!command) return; v.pending = command; v.busy = true; v.bad = false; v.notice = "正在保存语音配置…"; render();
+    const buildCommand = () => {
+      const cmd = {
+        operation_key: crypto.randomUUID(),
+        edit_token: v.data.edit_token,
+        changes: isResetOp ? {} : voiceChanges(v),
+      };
+      if (isResetOp) cmd.reset_to_inherit = resetFields;
+      if (v.layer === "window") cmd.layer = "window";
+      return cmd;
+    };
+    const ticket = version, command = retry ? v.pending : buildCommand();
+    if (!command) return; v.pending = command; v.busy = true; v.bad = false;
+    v.notice = isResetOp ? "正在恢复跟随角色通用默认…" : "正在保存语音配置…"; render();
     let uncertain = retry;
     try {
       let data;
-      try { data = await api("POST", path + "/voice/save", command, VOICE_SAVE_TIMEOUT_MS); }
+      try { data = await api("POST", base + "/voice/save", command, VOICE_SAVE_TIMEOUT_MS); }
       catch (err) {
         if (err?.code !== "bridge_timeout" || retry || !current(ticket, s)) throw err;
         uncertain = true;
         v.notice = "保存超时，正在核对原保存结果…"; render();
-        data = await api("POST", path + "/voice/save", command, VOICE_SAVE_TIMEOUT_MS);
+        data = await api("POST", base + "/voice/save", command, VOICE_SAVE_TIMEOUT_MS);
       }
       if (!current(ticket, s)) return;
       if (!Array.isArray(data.languages) || typeof data.edit_token !== "string") throw failure("invalid_response");
-      v.data = data; v.draft = voiceDraft(data); v.pending = null; v.stale = false; v.notice = data.replayed ? "原保存已确认。" : "语音配置已保存，下一次语音回复生效。"; }
+      v.data = data; v.draft = voiceDraft(data); v.pending = null; v.stale = false; v.ui.pinPrompt = null;
+      v.loaded = true;
+      v.notice = data.replayed
+        ? "原保存已确认。"
+        : isResetOp
+          ? "已恢复跟随角色通用默认，下一次语音回复生效。"
+          : "语音配置已保存，下一次语音回复生效。";
+      modelsEmitConfigChanged({
+        domain: "voice",
+        group: VOICE_CONFIG_GROUP,
+        voice: true,
+        layer: v.layer,
+        editToken: data.edit_token,
+        changedFields: Array.isArray(data.changed_fields) ? data.changed_fields : Object.keys(command.changes || {}),
+      });
+      v._epoch = productMutationEpoch();
+    }
     catch (err) { if (!current(ticket, s)) return; v.bad = true;
       if (err.code === "host_busy") {
         /* 核对请求没写入不代表最初的超时请求没写入，仍保留原操作。 */
@@ -4127,10 +4330,29 @@ window.CompanionModelsPage = (() => {
     const mime = /^audio\/[a-z0-9.+-]+$/i.test(result.audio_mime_type || "") ? result.audio_mime_type : "";
     return window.URL.createObjectURL(new window.Blob([bytes], {type: mime}));
   }
-  async function voiceTest(s) { const v = s.voice, lang = voiceCurrent(v), providerId = voiceBinding(v, lang);
-    if (!providerId || v.testing || !v.data.providers.some(p => p.id === providerId)) return;
+  async function voiceTest(s) {
+    const v = s.voice, base = voiceEndpointPath(s);
+    if (!base || !v.data || !v.draft || v.testing) return;
+    const lang = voiceCurrent(v);
+    const explicitBind = voiceBinding(v, lang);
+    const eff = voiceEffectiveForLang(v, lang.k);
+    if (!eff.canTest) return;
     const ticket = version; v.testing = true; clearVoiceTest(v); v.notice = ""; render();
-    try { const result = await api("POST", path + "/voice/test", {provider_id: providerId, language: lang.k}, 125000);
+    try {
+      const payload = explicitBind
+        ? { provider_id: explicitBind, language: lang.k }
+        : {
+            provider_id: "",
+            language: lang.k,
+            ...(v.layer === "window" ? { layer: "window" } : {}),
+            draft_overrides: {
+              voice_provider_id: voiceDefaultBinding(v),
+              [`voice_${lang.k}_provider_id`]: explicitBind,
+              voice_fallback_provider_ids: formatVoiceFallbackChain(v.draft.fallback_provider_ids),
+              voice_ja_fallback_provider_ids: formatVoiceFallbackChain(v.draft.ja_fallback_provider_ids),
+            },
+          };
+      const result = await api("POST", base + "/voice/test", payload, 125000);
       if (!current(ticket, s)) return;
       const audioUrl = voiceAudioUrl(result);
       const status = result.status === "ok" && !audioUrl ? "unavailable" : result.status || "unknown";
@@ -4146,8 +4368,17 @@ window.CompanionModelsPage = (() => {
   /* V1-parity diagnostics: the outcome names the failure stage instead of a bare error. */
   const VOICE_SAMPLES = {"zh": "你好。", "ja": "こんにちは。", "en": "Hello."};
   const voiceStage = {provider_lookup: "Provider 查找", synthesis: "调用 Provider 合成", audio_read: "读取音频", provider_recheck: "Provider 复核", request: "请求"};
-  const voiceTestLabel = r => r.status === "ok" ? `语音合成成功 · ${r.latency_ms} ms`
-    : r.code ? (errors[r.code] || "语音合成结果未知。") : "语音合成结果未知。";
+  const voiceSourceTag = { language: "专用覆盖", default: "跟随通用 TTS", channel: "渠道覆盖", session: "AstrBot 会话", explicit: "指定服务" };
+  const voiceTestLabel = r => {
+    if (r.status === "ok") {
+      const via = r.fallback_used && r.provider_id ? ` · 已由备用 ${r.provider_id} 合成`
+        : r.resolved_source && r.resolved_source !== "explicit" && r.provider_id
+          ? ` · ${r.provider_id}（${voiceSourceTag[r.resolved_source] || r.resolved_source}）`
+          : "";
+      return `语音合成成功 · ${r.latency_ms} ms${via}`;
+    }
+    return r.code ? (errors[r.code] || "语音合成结果未知。") : "语音合成结果未知。";
+  };
   const voiceTestDiagnostic = r => r.status === "ok" ? "" : `<span class="model-voice-diagnostic">
     ${r.stage ? `<b>阶段：${esc(voiceStage[r.stage] || r.stage)}</b>` : ""}
     ${r.exception_type ? `<span>异常：${esc(r.exception_type)}</span>` : ""}
@@ -4156,7 +4387,7 @@ window.CompanionModelsPage = (() => {
     ${r.request_id ? `<span>诊断号：${esc(r.request_id)}</span>` : ""}
   </span>`;
   /* ---------- TTS provider management (V1 parity; AstrBot owns provider configs) ---------- */
-  async function ttsCatalogLoad(s) { const v = s.voice; if (v.catalogLoading) return;
+  async function ttsCatalogLoad(s) { const v = s.voice; if (v.catalogLoading || !path) return;
     const ticket = version; v.catalogLoading = true; render();
     try { const data = await api("GET", path + "/tts/providers"); if (!current(ticket, s)) return;
       v.catalog = data; }
@@ -4265,7 +4496,9 @@ window.CompanionModelsPage = (() => {
       const data = await api("POST", path + "/tts/providers/create", body, 30000);
       if (!current(ticket, s)) return;
       v.catalog = data; v.editorValues = {}; v.editorId = providerId; v.creating = false;
-      v.createDraft = { key: "", id: "" }; v.bad = false; v.notice = "语音服务已创建（默认停用），填写连接并启用。"; }
+      v.createDraft = { key: "", id: "" }; v.bad = false; v.notice = "语音服务已创建（默认停用），填写连接并启用。";
+      modelsEmitConfigChanged({ domain: "voice", group: VOICE_CONFIG_GROUP, voice: true, catalogUpdated: true });
+      try { window.dispatchEvent?.(new Event("companion:catalogs-updated")); } catch {} }
     catch (err) { if (!current(ticket, s)) return; v.bad = true; v.notice = fail(err, "语音服务创建未完成。"); }
     finally { v.ttsBusy = false; if (current(ticket, s)) render(); } }
 
@@ -4292,6 +4525,8 @@ window.CompanionModelsPage = (() => {
         data = await api("POST", path + "/tts/providers/update", {provider_id: item.id, values}, 30000);
         if (!current(ticket, s)) return;
         v.catalog = data; delete v.editorValues[item.id]; v.bad = false; v.notice = "语音服务配置已保存，并已写入 AstrBot。";
+        modelsEmitConfigChanged({ domain: "voice", group: VOICE_CONFIG_GROUP, voice: true, catalogUpdated: true });
+        try { window.dispatchEvent?.(new Event("companion:catalogs-updated")); } catch {}
       }
       if (!current(ticket, s)) return;
       if (!shared) v.bad = false;
@@ -4306,7 +4541,9 @@ window.CompanionModelsPage = (() => {
       if (!current(ticket, s)) return;
       v.catalog = data; v.editorValues = {}; v.editorId = data.created_id || v.editorId;
       if (v.draft) v.draft.bindings[lang.k] = data.created_id || "";
-      v.bad = false; v.notice = `已克隆为 ${v.editorId}（默认停用），当前语种草稿已指向它；启用并保存语种绑定后生效。`; }
+      v.bad = false; v.notice = `已克隆为 ${v.editorId}（默认停用），当前语种草稿已指向它；启用并保存语种绑定后生效。`;
+      modelsEmitConfigChanged({ domain: "voice", group: VOICE_CONFIG_GROUP, voice: true, catalogUpdated: true });
+      try { window.dispatchEvent?.(new Event("companion:catalogs-updated")); } catch {} }
     catch (err) { if (!current(ticket, s)) return; v.bad = true; v.notice = fail(err, "语音服务克隆未完成。"); }
     finally { v.ttsBusy = false; if (current(ticket, s)) render(); } }
 
@@ -4322,81 +4559,379 @@ window.CompanionModelsPage = (() => {
       v.bad = true; v.notice = fail(err, "语音服务连接测试未完成。");
     } finally { v.ttsBusy = false; v.ttsTesting = false; if (current(ticket, s)) render(); } }
 
+  function voiceFallbackCardMarkup(v, which) {
+    const isJa = which === "ja";
+    const fieldName = isJa ? "voice_ja_fallback_provider_ids" : "voice_fallback_provider_ids";
+    const title = isJa ? "日语语音备用模型顺序" : "通用语音备用模型顺序";
+    const help = isJa
+      ? "日语主模型失败或超时时优先尝试这里的模型，再继续按通用备用顺序尝试（最多 5 个）。"
+      : "主 TTS 失败或超时时依次尝试。主模型与备用模型合计最多尝试 5 个不同服务。";
+    const list = voiceFallbackList(v, which);
+    const providers = v.data?.providers || [];
+    const loadedMap = new Map(providers.map(p => [p.id, p]));
+    const disabled = v.busy || v.loading || v.pending;
+    const atLimit = list.length >= VOICE_MAX_FALLBACKS;
+    const primaryIds = new Set(
+      isJa
+        ? [voiceEffectiveForLang(v, "ja").primary].filter(Boolean)
+        : [
+            voiceDefaultBinding(v),
+            ...(v.data?.languages || []).map(l => voiceEffectiveForLang(v, l.k).primary),
+          ].filter(Boolean)
+    );
+    const manualOpen = Boolean(v.ui.fbManualOpen?.[which]);
+    const manualText = String(v.ui.fbManualText?.[which] ?? "");
+    const feedback = String(v.ui.fbFeedback?.[which] ?? "");
+    const windowOverrides = new Set(v.data?.window_override_fields || []);
+    const isWinOverridden = v.layer === "window" && windowOverrides.has(fieldName);
+    const rowsMarkup = list.length
+      ? `<ol class="model-voice-fb-list" data-voice-fb-list="${which}">${list.map((pid, idx) => {
+          const item = loadedMap.get(pid);
+          const display = item ? [item.id, item.model, item.voice].filter(Boolean).join(" · ") : pid;
+          const dupPrimary = primaryIds.has(pid);
+          return `<li class="model-voice-fb-row${dupPrimary ? " is-dup" : ""}" draggable="${disabled ? "false" : "true"}" data-voice-fb-row="${which}" data-voice-fb-index="${idx}">
+            <span class="model-voice-fb-rank">${idx + 1}</span>
+            <span class="model-voice-fb-info">
+              <strong title="${esc(display)}">${esc(display)}</strong>
+              <small>${esc(pid)}${item ? "" : " · 未在当前 TTS 列表"}</small>
+              ${dupPrimary ? `<em class="model-voice-fb-dupwarn">与当前主模型相同，故障时会自动跳过 <button type="button" class="model-voice-inline-link" data-voice-fb-remove="${which}" data-voice-fb-index="${idx}" ${disabled ? "disabled" : ""}>移除重复</button></em>` : ""}
+            </span>
+            <span class="model-voice-fb-ops">
+              <button type="button" class="model-voice-fb-op" data-voice-fb-move="up" data-voice-fb-which="${which}" data-voice-fb-index="${idx}" aria-label="上移" title="上移" ${disabled || idx === 0 ? "disabled" : ""}>↑</button>
+              <button type="button" class="model-voice-fb-op" data-voice-fb-move="down" data-voice-fb-which="${which}" data-voice-fb-index="${idx}" aria-label="下移" title="下移" ${disabled || idx === list.length - 1 ? "disabled" : ""}>↓</button>
+              <button type="button" class="model-voice-fb-op is-remove" data-voice-fb-remove="${which}" data-voice-fb-index="${idx}" aria-label="移除" title="移除" ${disabled ? "disabled" : ""}>×</button>
+            </span>
+          </li>`;
+        }).join("")}</ol>`
+      : `<p class="model-voice-fb-empty">${isJa ? "留空时直接沿用通用备用顺序" : "暂未配置备用模型，主引擎失败时将直接退回文字"}</p>`;
+    const addOptions = [
+      `<option value="">${atLimit ? "已达 5 个上限" : "+ 从已加载语音服务添加…"}</option>`,
+      ...providers.map(p => {
+        const added = list.includes(p.id);
+        const label = [p.id, p.model, p.voice].filter(Boolean).join(" · ");
+        return `<option value="${esc(p.id)}" ${added ? "disabled" : ""}>${esc(label)}${added ? "（已添加）" : ""}</option>`;
+      }),
+    ].join("");
+    return `<section class="model-voice-fb-box" data-voice-fb-picker="${which}" data-voice-field="${fieldName}">
+      <div class="model-voice-fb-head">
+        <div>
+          <h4>${title}${isWinOverridden ? ' <span class="model-tag a">窗口覆盖</span>' : ""}</h4>
+          <p class="model-note">${help}</p>
+        </div>
+        <span class="model-voice-fb-count" data-voice-fb-count="${which}">${list.length} / ${VOICE_MAX_FALLBACKS}</span>
+        ${isWinOverridden ? `<button type="button" class="button small" data-voice-reset-field="${fieldName}" ${disabled ? "disabled" : ""}>恢复跟随角色</button>` : ""}
+      </div>
+      ${rowsMarkup}
+      <div class="model-voice-fb-addbar">
+        <select data-voice-fb-add="${which}" aria-label="添加${title}" ${disabled || atLimit ? "disabled" : ""}>${addOptions}</select>
+        <button type="button" class="button small" data-voice-fb-manual-toggle="${which}" ${disabled || atLimit ? "disabled" : ""}>${manualOpen ? "收起手动输入" : "手动填 ID"}</button>
+      </div>
+      ${manualOpen ? `<div class="model-voice-fb-manual">
+        <input type="text" data-voice-fb-manual-input="${which}" value="${esc(manualText)}" placeholder="输入一个或多个 TTS ID（逗号分隔），回车添加" ${disabled || atLimit ? "disabled" : ""}>
+        <button type="button" class="button small" data-voice-fb-manual-commit="${which}" ${disabled || atLimit ? "disabled" : ""}>添加</button>
+      </div>` : ""}
+      ${feedback ? `<p class="model-voice-fb-feedback" role="status">${esc(feedback)}</p>` : ""}
+    </section>`;
+  }
+
   function voicePane(s) { const v = s.voice; if (!v.data || !v.draft) return `<p class="model-empty">${esc(v.notice || "正在读取语音配置…")}</p>`;
-    const lang = voiceCurrent(v), binding = voiceBinding(v, lang), loaded = v.data.providers.some(p => p.id === binding);
-    const bound = v.data.languages.filter(item => voiceBinding(v, item)).length;
-    const missing = binding && !loaded;
-    const shared = binding ? v.data.languages.filter(item => item.k !== lang.k && voiceBinding(v, item) === binding) : [];
+    const lang = voiceCurrent(v), binding = voiceBinding(v, lang);
+    const defaultBind = voiceDefaultBinding(v);
+    const providers = v.data.providers || [];
     const providerLabel = item => [item?.id, item?.model, item?.voice].filter(Boolean).join(" · ");
-    const dot = item => { const b = voiceBinding(v, item); return !b ? "var(--m-line2)" : v.data.providers.some(p => p.id === b) ? "var(--m-green)" : "var(--m-red)"; };
-    const sub = item => { const b = voiceBinding(v, item); const provider = v.data.providers.find(p => p.id === b);
-      return b ? esc(provider ? providerLabel(provider) : b) + (provider ? " · 已加载" : " · 未加载") : "跟随当前会话的语音服务"; };
+    const defaultLabel = voiceProviderDisplay(providers, defaultBind);
+    const defaultLoaded = !defaultBind || providers.some(p => p.id === defaultBind);
+    const eff = voiceEffectiveForLang(v, lang.k);
+    const boundLangs = (v.data.languages || []).filter(item => voiceBinding(v, item));
+    const bound = boundLangs.length;
+    const totalLangs = (v.data.languages || []).length || 3;
+    const missing = Boolean(eff.primary && !eff.loaded);
+    const shared = binding ? (v.data.languages || []).filter(item => item.k !== lang.k && voiceBinding(v, item) === binding) : [];
+    const disabled = v.busy || v.loading || v.pending;
+    const dirtyCount = Object.keys(voiceChanges(v)).length;
+    const isDirtyNow = dirtyCount > 0;
+    const canWindow = concreteVoiceWindowSelected();
+    const windowOverrides = new Set(v.data.window_override_fields || []);
+    const windowOverrideCount = windowOverrides.size;
+    const shadowedFields = Array.isArray(v.data.shadowed_window_fields) ? v.data.shadowed_window_fields : [];
+    const shadowedWindows = Array.isArray(v.data.shadowed_windows) ? v.data.shadowed_windows : [];
+    const currentWindowShadowed = shadowedWindows.some(w => w.is_current_window);
+    const roleLangKey = String(v.data.active_language || v.data.voice_language || "").trim().toLowerCase();
+
+    const dot = item => {
+      const e = voiceEffectiveForLang(v, item.k);
+      if (!e.primary) return "var(--m-line2)";
+      return e.loaded ? "var(--m-green)" : "var(--m-red)";
+    };
+    const pillBadge = item => {
+      const e = voiceEffectiveForLang(v, item.k);
+      if (e.source === "language") return '<span class="model-voice-pill-tag is-override">专用覆盖</span>';
+      if (e.source === "default") return '<span class="model-voice-pill-tag is-follow">跟随通用</span>';
+      return '<span class="model-voice-pill-tag">会话默认</span>';
+    };
+    const sub = item => {
+      const e = voiceEffectiveForLang(v, item.k);
+      if (e.source === "language") {
+        const provider = providers.find(p => p.id === e.primary);
+        return esc(provider ? providerLabel(provider) : e.primary) + (provider ? " · 已加载" : " · 未加载");
+      }
+      if (e.source === "default") {
+        const provider = providers.find(p => p.id === e.primary);
+        return `跟随通用 TTS（${esc(provider ? providerLabel(provider) : e.primary)}）`;
+      }
+      return "跟随 AstrBot 当前会话的语音服务";
+    };
+
+    const blankLangOptionText = defaultBind
+      ? `跟随通用 TTS（当前生效：${defaultLabel}）`
+      : "跟随 AstrBot 当前会话的语音服务";
     const test = v.lastTest;
     const channels = v.data.channels || [];
-    const voiceOptions = selected => ['<option value="">跟随语种绑定</option>',
-      ...v.data.providers.map(p => `<option value="${esc(p.id)}" ${p.id === selected ? "selected" : ""}>${esc(providerLabel(p))}</option>`),
-      ...(selected && !v.data.providers.some(p => p.id === selected)
-        ? [`<option value="${esc(selected)}" selected>${esc(selected)} · 未加载</option>`] : [])].join("");
-    const channelMatrix = channels.length ? `<div class="model-card model-vmatrix-card">
-      <div class="model-phead"><div class="model-grow"><span class="model-eb">按渠道指定语音合成</span><h3>私聊 / 群聊 TTS 总览</h3></div>
-        <span class="model-tag n">留空沿用语种绑定</span></div>
-      <p class="model-note">不必切换上方语种标签，可在这里一次看清并设置每个语种在私聊、群聊分别使用哪个 TTS。列头的「全部跟随」只清空该渠道的覆盖。</p>
-      <div class="model-vmatrix" style="--voice-channels:${channels.length}">
-        <div class="model-vmatrix-head"><span>语种</span>${channels.map(channel => `<span>${esc(channel.n)}
-          <button type="button" class="model-vmatrix-clear" data-voice-clear-channel="${esc(channel.k)}" ${v.busy || v.loading || v.pending ? "disabled" : ""}>全部跟随</button></span>`).join("")}</div>
-        ${v.data.languages.map(item => `<div class="model-vmatrix-row"><b>${esc(item.n)}</b>${channels.map(channel => `<label class="model-vmatrix-cell">
-          <em class="model-vmatrix-channel">${esc(channel.n)} · ${esc(item.n)}</em>
-          <select data-voice-channel="${esc(channel.k)}" data-voice-matrix-lang="${esc(item.k)}" ${v.busy || v.loading || v.pending ? "disabled" : ""}>${voiceOptions(voiceChannelBinding(v, channel.k, item))}</select>
-          <small>${voiceChannelBinding(v, channel.k, item) ? "渠道覆盖" : `跟随${esc(item.n)}语种`}</small></label>`).join("")}</div>`).join("")}
-      </div></div>` : "";
-    return `<div class="model-voice">
-      <div class="model-card"><div class="model-phead"><div class="model-grow"><span class="model-eb">合成后端</span><h3>语音模型</h3></div>
-          <button type="button" class="button small" data-go="manage" data-manage="expression" data-manage-subtab="voice">语音增强设置 ↗</button>
-          <button type="button" class="button small" data-voice-refresh ${v.loading || v.busy ? "disabled" : ""}>刷新</button></div>
-        <div class="model-kpis">${kpi(v.data.voice_enabled ? "已开启" : "未开启", "语音回复")}${kpi(bound + "/3", "专用语种绑定")}${kpi(v.data.providers.length, "已加载语音服务")}${kpi(v.data.timeout_seconds + "s", "当前合成超时")}</div></div>
-      <div class="model-card"><div class="model-phead"><div class="model-grow"><span class="model-eb">按语种配置语音合成</span><h3>${esc(lang.n)}</h3></div>
-          <span class="model-tag ${missing ? "r" : binding ? "g" : "n"}">${missing ? "绑定未加载" : binding ? "已加载" : "跟随会话"}</span>
-          <button type="button" class="button small" data-voice-editor ${v.loading || v.busy ? "disabled" : ""}>${v.editorOpen ? "收起连接管理" : "新建 / 编辑连接"}</button></div>
-        <div class="model-vtabs">${v.data.languages.map(item => `<button type="button" data-voice-lang="${esc(item.k)}" class="${item.k === lang.k ? "on" : ""}" title="${sub(item)}"><b><i class="d" style="background:${dot(item)}"></i>${esc(item.n)}</b><small>${sub(item)}</small></button>`).join("")}</div>
-        ${shared.length ? `<div class="model-sharewarn"><span style="flex:1">该语音服务同时绑定到${shared.map(item => item.n).join("、")}。V2 按语种独立保存，修改当前语种不会影响其他语种。</span>
-          <button type="button" class="button small" data-voice-unbind ${v.busy || v.loading || v.pending ? "disabled" : ""}>解除${shared.map(item => item.n).join("、")}绑定</button></div>` : ""}
-        <div class="model-vbar"><label class="model-fd"><span class="model-cap">${esc(lang.n)} 语音服务 <em>连接、凭据和声音由 AstrBot 语音配置管理</em></span>
-          <select data-voice-provider ${v.busy || v.loading || v.pending ? "disabled" : ""}><option value="">跟随 AstrBot 当前会话的语音服务</option>
-            ${v.data.providers.map(p => `<option value="${esc(p.id)}" ${p.id === binding ? "selected" : ""}>${esc(providerLabel(p))}</option>`).join("")}
-            ${missing ? `<option value="${esc(binding)}" selected>${esc(binding)} · 未加载</option>` : ""}</select></label></div>
-        ${(v.data.channels || []).map(channel => `<div class="model-vbar"><label class="model-fd"><span class="model-cap">${esc(channel.n)} · ${esc(lang.n)} 覆盖 <em>留空跟随上面的语种绑定</em></span>
-          <select data-voice-channel="${esc(channel.k)}" ${v.busy || v.loading || v.pending ? "disabled" : ""}><option value="">跟随语种绑定</option>
-            ${v.data.providers.map(p => `<option value="${esc(p.id)}" ${voiceChannelBinding(v, channel.k, lang) === p.id ? "selected" : ""}>${esc(providerLabel(p))}</option>`).join("")}
-            ${voiceChannelBinding(v, channel.k, lang) && !v.data.providers.some(p => p.id === voiceChannelBinding(v, channel.k, lang)) ? `<option value="${esc(voiceChannelBinding(v, channel.k, lang))}" selected>${esc(voiceChannelBinding(v, channel.k, lang))} · 未加载</option>` : ""}</select></label></div>`).join("")}
+    const channelOverrideCount = channels.reduce((sum, ch) =>
+      sum + (v.data.languages || []).filter(item => Boolean(voiceChannelBinding(v, ch.k, item))).length, 0);
+    const voiceChannelOptions = (item, selected) => {
+      const baseEff = voiceEffectiveForLang(v, item.k);
+      const followLabel = baseEff.primary
+        ? `跟随${item.n}（当前：${voiceProviderDisplay(providers, baseEff.primary)}）`
+        : `跟随${item.n}（AstrBot 会话）`;
+      return [
+        `<option value="">${esc(followLabel)}</option>`,
+        ...providers.map(p => `<option value="${esc(p.id)}" ${p.id === selected ? "selected" : ""}>${esc(providerLabel(p))}</option>`),
+        ...(selected && !providers.some(p => p.id === selected)
+          ? [`<option value="${esc(selected)}" selected>${esc(selected)} · 未加载</option>`] : []),
+      ].join("");
+    };
+
+    const stickyBar = `<div class="model-voice-stickybar${isDirtyNow ? " is-dirty" : ""}" data-voice-stickybar>
+      <div class="model-voice-scope-group">
+        <div class="model-switches model-voice-scope-switch" role="group" aria-label="语音配置作用域" data-voice-scope-bar>
+          <button type="button" class="${v.layer === "role" ? "active" : ""}" data-voice-layer="role" aria-pressed="${v.layer === "role" ? "true" : "false"}" ${v.busy || v.loading ? "disabled" : ""}>角色通用默认</button>
+          <button type="button" class="${v.layer === "window" ? "active" : ""}" data-voice-layer="window" aria-pressed="${v.layer === "window" ? "true" : "false"}" title="${canWindow ? `仅为「${esc(voiceWindowScopeLabel())}」单独覆盖语音配置` : "在顶栏选择具体私聊或群聊窗口后可单独覆盖"}" ${!canWindow || v.busy || v.loading ? "disabled" : ""}>当前选中窗口覆盖${v.layer === "window" && windowOverrideCount ? ` (${windowOverrideCount})` : ""}</button>
+        </div>
+        <span class="model-voice-status-pill ${v.stale ? "is-warn" : isDirtyNow ? "is-dirty" : "is-clean"}">
+          ${v.pending ? "保存待核对" : v.stale ? "版本已变化" : isDirtyNow ? `${dirtyCount} 项未保存` : "已与服务端同步"}
+        </span>
+      </div>
+      <div class="model-voice-sticky-actions">
+        ${v.layer === "window" && windowOverrideCount > 0 ? `<button type="button" class="button small" data-voice-reset-window ${disabled ? "disabled" : ""}>恢复跟随角色默认</button>` : ""}
+        ${isDirtyNow && !v.pending ? `<button type="button" class="button small" data-voice-discard ${disabled ? "disabled" : ""}>放弃改动</button>` : ""}
+        <button type="button" class="button small primary" data-voice-save ${disabled || v.stale || !isDirtyNow ? "disabled" : ""}>保存语音配置</button>
+        ${v.pending ? '<button type="button" class="button small" data-voice-retry>核对原保存结果</button>' : ""}
+        ${v.stale ? '<button type="button" class="button small" data-voice-rebase>按当前版本继续</button>' : ""}
+        <button type="button" class="button small" data-go="manage" data-manage="expression" data-manage-subtab="voice">语音朗读策略 ↗</button>
+        <button type="button" class="button small" data-voice-refresh ${v.loading || v.busy ? "disabled" : ""}>刷新</button>
+      </div>
+    </div>`;
+
+    const shadowBanner = v.layer === "role" && shadowedFields.length > 0
+      ? `<div class="model-voice-shadow-banner" role="alert" data-voice-shadow-banner>
+          <div class="model-voice-shadow-copy">
+            <strong>有 ${shadowedWindows.length || 1} 个会话窗口单独覆盖了语音引擎</strong>
+            <span>修改「角色通用默认」不会覆盖已单独设置的窗口。受影响字段：${esc(shadowedFields.map(f => VOICE_FIELD_LABELS[f] || f).join("、"))}。</span>
+          </div>
+          ${currentWindowShadowed && canWindow ? `<button type="button" class="button small" data-voice-layer="window">查看当前窗口覆盖</button>` : ""}
+        </div>`
+      : (v.layer === "window"
+        ? `<div class="model-voice-window-note" role="note" data-voice-window-note>
+            <span>当前仅编辑「<b>${esc(voiceWindowScopeLabel())}</b>」的窗口覆盖；留空或未覆盖的项目自动跟随「角色通用默认」。</span>
+          </div>`
+        : "");
+
+    const pinPrompt = v.ui.pinPrompt;
+    const pinSyncBanner = pinPrompt
+      ? `<div class="model-voice-pin-banner" role="region" aria-label="同步语种覆盖" data-voice-pin-sync-banner>
+          <div class="model-voice-pin-copy">
+            <strong>当前有 ${pinPrompt.pinnedLangs.length}/${totalLangs} 个语种单独固定在旧服务</strong>
+            <span>${esc(pinPrompt.pinnedLangs.map(item => `${item.n}（${item.bind}）`).join("、"))} 不会随「通用 TTS」自动切换。是否同步改为跟随新默认？</span>
+          </div>
+          <div class="model-voice-pin-actions">
+            <button type="button" class="button small primary" data-voice-sync-all-langs ${disabled ? "disabled" : ""}>同步让全部语种跟随新默认</button>
+            <button type="button" class="button small" data-voice-keep-lang-pins ${disabled ? "disabled" : ""}>仅改通用默认</button>
+          </div>
+        </div>`
+      : (defaultBind && bound === totalLangs
+        ? `<div class="model-voice-pin-banner is-subtle" data-voice-all-pinned-hint>
+            <div class="model-voice-pin-copy">
+              <strong>全部 ${totalLangs}/${totalLangs} 个语种均已单独指定，当前「通用 TTS 扩展」被语种覆盖屏蔽</strong>
+              <span>若希望以后只需改一次通用默认就能全语种生效，可一键清空语种覆盖让全部语种跟随通用。</span>
+            </div>
+            <div class="model-voice-pin-actions">
+              <button type="button" class="button small" data-voice-follow-default-all ${disabled ? "disabled" : ""}>让全部语种跟随通用</button>
+            </div>
+          </div>`
+        : "");
+
+    const effectiveChainMarkup = `<div class="model-voice-chain-bar" data-voice-effective-chain>
+      <span class="model-voice-chain-label">${esc(lang.n)}当前实际生效</span>
+      <span class="model-voice-chain-node is-primary${missing ? " is-miss" : ""}">
+        ${eff.primary ? esc(voiceProviderDisplay(providers, eff.primary)) : "AstrBot 当前会话默认"}
+        <em>${esc(voiceSourceTag[eff.source] || "")}</em>
+      </span>
+      ${eff.fallbacks.length ? `<span class="model-voice-chain-arrow">→</span><span class="model-voice-chain-label">备用</span>${eff.fallbacks.map((id, i) => `<span class="model-voice-chain-node">${i + 1}. ${esc(voiceProviderDisplay(providers, id))}</span>`).join("")}` : '<span class="model-voice-chain-none">无备用容灾</span>'}
+    </div>`;
+
+    const channelMatrix = channels.length ? `<div class="model-card model-vmatrix-card${v.ui.matrixOpen ? " is-open" : ""}" data-voice-matrix-card>
+      <button type="button" class="model-voice-collapse-head" data-voice-matrix-toggle aria-expanded="${v.ui.matrixOpen ? "true" : "false"}">
+        <span class="model-voice-collapse-chev" aria-hidden="true">▸</span>
+        <span class="model-voice-collapse-copy">
+          <span class="model-eb">按渠道指定语音合成（高级覆盖）</span>
+          <strong>私聊 / 群聊 TTS 总览</strong>
+        </span>
+        <span class="model-tag ${channelOverrideCount ? "a" : "n"}">${channelOverrideCount ? `已配置 ${channelOverrideCount} 项覆盖` : "未配置 · 全部沿用语种/通用"}</span>
+      </button>
+      <div class="model-collapse-shell${v.ui.matrixOpen ? " is-open" : ""}" data-voice-matrix-body>
+        <div class="model-collapse-inner">
+          <div class="model-voice-matrix-inner">
+            <p class="model-note">仅当私聊与群聊需要使用不同声线时才需在此覆写；留空自动沿用上方语种或通用默认。</p>
+            <div class="model-vmatrix" style="--voice-channels:${channels.length}">
+              <div class="model-vmatrix-head"><span>语种</span>${channels.map(channel => `<span>${esc(channel.n)}
+                <button type="button" class="model-vmatrix-clear" data-voice-clear-channel="${esc(channel.k)}" ${disabled ? "disabled" : ""}>全部跟随</button></span>`).join("")}</div>
+              ${(v.data.languages || []).map(item => `<div class="model-vmatrix-row"><b>${esc(item.n)}</b>${channels.map(channel => {
+                const chVal = voiceChannelBinding(v, channel.k, item);
+                const chField = `voice_${channel.k}_${item.k}_provider_id`;
+                return `<label class="model-vmatrix-cell">
+                  <em class="model-vmatrix-channel">${esc(channel.n)} · ${esc(item.n)}</em>
+                  <select data-voice-channel="${esc(channel.k)}" data-voice-matrix-lang="${esc(item.k)}" data-voice-field="${chField}" ${disabled ? "disabled" : ""}>${voiceChannelOptions(item, chVal)}</select>
+                  <small>${chVal ? "渠道覆盖" : `跟随${esc(item.n)}生效设置`}</small></label>`;
+              }).join("")}</div>`).join("")}
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>` : "";
+
+    return `<div class="model-voice" data-voice-center>
+      ${stickyBar}
+      ${shadowBanner}
+      <div class="model-card">
+        <div class="model-phead"><div class="model-grow"><span class="model-eb">唯一语音引擎配置中心</span><h3>语音模型</h3></div>
+          <button type="button" class="button small" data-voice-editor ${v.loading || v.busy || !path ? "disabled" : ""}>${v.editorOpen ? "收起连接管理" : "新建 / 编辑 TTS 连接"}</button></div>
+        <div class="model-kpis">
+          ${kpi(v.data.voice_enabled ? "已开启" : "未开启", "语音回复")}
+          ${kpi(defaultBind ? (defaultLabel.split(" · ")[0] || defaultBind) : "跟随会话", "通用默认 TTS")}
+          ${kpi(`${bound}/${totalLangs}`, bound === 0 ? "专用语种覆盖 · 全跟随通用" : "专用语种覆盖")}
+          ${kpi(providers.length, "已加载语音服务")}
+          ${kpi(v.data.timeout_seconds + "s", "当前合成超时")}
+        </div>
+      </div>
+      <div class="model-card model-voice-default-card" data-voice-default-card>
+        <div class="model-phead">
+          <div class="model-grow"><span class="model-eb">全局默认入口 · 推荐优先配置</span><h3>通用 TTS 扩展</h3></div>
+          <span class="model-tag ${!defaultLoaded ? "r" : defaultBind ? "g" : "n"}">${!defaultLoaded ? "未加载" : defaultBind ? "已配置" : "跟随 AstrBot 会话"}</span>
+          ${v.layer === "window" && windowOverrides.has("voice_provider_id") ? `<button type="button" class="button small" data-voice-reset-field="voice_provider_id" ${disabled ? "disabled" : ""}>恢复跟随角色</button>` : ""}
+        </div>
+        <p class="model-note">中、日、英留空时都会自动继承这里的通用 TTS 扩展；平时换声线只需改这里一处，无需逐个语种重复修改。</p>
+        <div class="model-vbar"><label class="model-fd"><span class="model-cap">通用 TTS 扩展 <em>当各语种未单独指定时生效</em></span>
+          <select data-voice-default-provider data-voice-field="voice_provider_id" ${disabled ? "disabled" : ""}>
+            <option value="">跟随 AstrBot 当前会话的语音服务</option>
+            ${providers.map(p => `<option value="${esc(p.id)}" ${p.id === defaultBind ? "selected" : ""}>${esc(providerLabel(p))}</option>`).join("")}
+            ${defaultBind && !defaultLoaded ? `<option value="${esc(defaultBind)}" selected>${esc(defaultBind)} · 未加载</option>` : ""}
+          </select></label></div>
+        ${pinSyncBanner}
+      </div>
+      <div class="model-card" data-voice-lang-card>
+        <div class="model-phead"><div class="model-grow"><span class="model-eb">按语种配置语音合成</span><h3>${esc(lang.n)}${lang.k === roleLangKey ? ' <span class="model-tag g">当前角色默认语种</span>' : ""}</h3></div>
+          <span class="model-tag ${missing ? "r" : eff.source === "language" ? "g" : eff.source === "default" ? "b" : "n"}">${missing ? "绑定未加载" : eff.source === "language" ? "专用覆盖" : eff.source === "default" ? "跟随通用 TTS" : "跟随会话"}</span>
+          ${bound > 0 ? `<button type="button" class="button small" data-voice-follow-default-all ${disabled ? "disabled" : ""}>全部跟随通用</button>` : ""}
+        </div>
+        <div class="model-vtabs">${(v.data.languages || []).map(item => `<button type="button" data-voice-lang="${esc(item.k)}" class="${item.k === lang.k ? "on" : ""}" title="${sub(item)}">
+          <span class="model-vtab-top"><b><i class="d" style="background:${dot(item)}"></i>${esc(item.n)}</b>${pillBadge(item)}</span>
+          <small>${sub(item)}</small></button>`).join("")}</div>
+        ${shared.length ? `<div class="model-sharewarn"><span style="flex:1">该语音服务同时绑定到${shared.map(item => item.n).join("、")}。如希望共用同一服务，更推荐直接设为「通用 TTS」并将语种留空跟随。</span>
+          <button type="button" class="button small" data-voice-unbind ${disabled ? "disabled" : ""}>解除${shared.map(item => item.n).join("、")}绑定</button></div>` : ""}
+        <div class="model-vbar"><label class="model-fd"><span class="model-cap">${esc(lang.n)} 专用语音服务 <em>留空自动继承上方通用 TTS；连接、凭据和声音由 AstrBot 管理</em></span>
+          <select data-voice-provider data-voice-field="voice_${esc(lang.k)}_provider_id" ${disabled ? "disabled" : ""}>
+            <option value="">${esc(blankLangOptionText)}</option>
+            ${providers.map(p => `<option value="${esc(p.id)}" ${p.id === binding ? "selected" : ""}>${esc(providerLabel(p))}</option>`).join("")}
+            ${binding && !providers.some(p => p.id === binding) ? `<option value="${esc(binding)}" selected>${esc(binding)} · 未加载</option>` : ""}
+          </select></label>
+          ${v.layer === "window" && windowOverrides.has(`voice_${lang.k}_provider_id`) ? `<button type="button" class="button small" data-voice-reset-field="voice_${esc(lang.k)}_provider_id" ${disabled ? "disabled" : ""}>恢复跟随角色</button>` : ""}
+        </div>
+        ${effectiveChainMarkup}
         <div class="model-vfoot"><span class="model-sample">合成样句：${esc(VOICE_SAMPLES[lang.k] || "")}</span>
           <span class="model-res">${v.testing ? '<span class="model-sp"></span>测试中'
             : test ? `<span class="model-resk ${test.status === "ok" ? "ok" : "bad"}">${test.status === "ok" ? "✓" : "！"}</span>${esc(voiceTestLabel(test))}` : ""}</span>
           ${test ? voiceTestDiagnostic(test) : ""}
           ${test?.audioUrl ? `<span class="model-audio-label">本次结果 · 试听</span><audio class="model-test-audio" controls preload="none" src="${esc(test.audioUrl)}" aria-label="${esc(lang.n)}语音合成结果试听"></audio>` : ""}
           <span class="model-grow"></span>
-          <span class="model-note">${binding ? "测试音频只在此处试听，不会发送到聊天。" : "未指定时由 AstrBot 当前会话选择语音合成服务。"}</span>
-          <button type="button" class="button small primary" data-ve-test ${!loaded || v.testing ? "disabled" : ""}>${v.testing ? "测试中…" : "测试合成"}</button></div>
+          <span class="model-note">${eff.primary ? "按当前实际生效引擎链试听，音频仅在此处播放，不会发送到聊天。" : (eff.canTest ? "将使用 AstrBot 当前会话默认语音服务试听。" : "当前没有已加载的语音服务可供试听。")}</span>
+          <button type="button" class="button small primary" data-ve-test ${!eff.canTest || v.testing ? "disabled" : ""}>${v.testing ? "测试中…" : "测试合成"}</button></div>
+      </div>
+      <div class="model-card model-voice-fallback-card" data-voice-fallback-card>
+        <div class="model-phead"><div class="model-grow"><span class="model-eb">故障转移与容灾</span><h3>语音备用模型顺序</h3></div>
+          <span class="model-tag n">支持拖拽与上下排序</span></div>
+        <div class="model-voice-fb-grid">
+          ${voiceFallbackCardMarkup(v, "general")}
+          ${voiceFallbackCardMarkup(v, "ja")}
+        </div>
       </div>
       ${channelMatrix}
       ${v.editorOpen ? ttsEditor(s) : ""}
       <div class="model-card"><div class="model-phead"><div class="model-grow"><span class="model-eb">语音请求</span><h3>合成超时与保存</h3></div></div>
         <div class="model-fd"><span class="model-cap">合成超时（秒）</span>
-          <span class="model-unit"><input type="number" min="1" max="300" data-voice-timeout value="${esc(v.draft.timeout_seconds)}" ${v.busy || v.loading || v.pending ? "disabled" : ""}><i>秒</i></span></div>
-        <p class="model-note">${!v.data.voice_enabled ? "语音回复未开启，请到「表达」启用。" : "发送策略见「表达」。"}</p>
-        <div class="model-editor-actions"><button type="button" class="button primary" data-voice-save ${v.busy || v.loading || v.pending || v.stale || !voiceDirty(v) ? "disabled" : ""}>保存语音配置</button>
+          <span class="model-unit"><input type="number" min="1" max="300" data-voice-field="voice_timeout_seconds" data-voice-timeout value="${esc(v.draft.timeout_seconds)}" ${disabled ? "disabled" : ""}><i>秒</i></span></div>
+        <p class="model-note">${!v.data.voice_enabled ? "语音回复未开启，请到「能力配置 → 表达 → 语音朗读」启用。" : "触发时机、概率、长度与 ASMR 策略在「能力配置 → 表达 → 语音朗读」配置。"}</p>
+        <div class="model-editor-actions"><button type="button" class="button primary" data-voice-save ${disabled || v.stale || !isDirtyNow ? "disabled" : ""}>保存语音配置</button>
           ${v.pending ? '<button type="button" class="button" data-voice-retry>核对原保存结果</button>' : ""}
           ${v.stale ? '<button type="button" class="button" data-voice-rebase>核对后用当前版本保存</button>' : ""}</div></div>
       ${v.notice ? `<div class="model-notice ${v.bad ? "error" : ""}" role="status">${esc(v.notice)}</div>` : ""}</div>`; }
   function voiceSyncSaveButton(v) {
-    const saveBtn = root?.querySelector?.("[data-voice-save]");
-    if (saveBtn) saveBtn.disabled = v.busy || v.loading || v.pending || v.stale || !voiceDirty(v);
+    const dis = v.busy || v.loading || v.pending || v.stale || !voiceDirty(v);
+    root?.querySelectorAll?.("[data-voice-save]")?.forEach?.(btn => { btn.disabled = dis; });
+  }
+  function voiceSetFallbackList(v, which, nextList, feedback = "") {
+    const formatted = formatVoiceFallbackChain(nextList);
+    if (which === "ja") v.draft.ja_fallback_provider_ids = formatted;
+    else v.draft.fallback_provider_ids = formatted;
+    v.ui.fbFeedback ||= { general: "", ja: "" };
+    v.ui.fbFeedback[which] = feedback;
+    clearVoiceTest(v);
+  }
+  function voiceAddFallbackTokens(v, which, rawText) {
+    const current = voiceFallbackList(v, which);
+    const incoming = String(rawText ?? "").split(/[,，;；\r\n]+/).map(x => x.trim()).filter(Boolean);
+    if (!incoming.length) return;
+    const next = [...current];
+    let dup = 0, overflow = 0;
+    for (const token of incoming) {
+      if (next.includes(token)) { dup += 1; continue; }
+      if (next.length >= VOICE_MAX_FALLBACKS) { overflow += 1; continue; }
+      next.push(token);
+    }
+    const notes = [];
+    if (dup) notes.push(`已忽略 ${dup} 个重复项`);
+    if (overflow) notes.push(`超出 ${VOICE_MAX_FALLBACKS} 个上限的 ${overflow} 项未添加`);
+    voiceSetFallbackList(v, which, next, notes.join("；"));
   }
   function voiceInput(s, event) { const v = s.voice; if (v.loading || v.busy) return; const t = event.target;
-    if (t.matches("[data-voice-provider]")) { if (event.type !== "change" || !v.draft || v.pending) return; v.draft.bindings[voiceCurrent(v).k] = t.value; clearVoiceTest(v); render(); return; }
+    if (t.matches("[data-voice-default-provider]")) {
+      if (event.type !== "change" || !v.draft || v.pending) return;
+      const nextDefault = t.value;
+      v.draft.default_provider_id = nextDefault;
+      const pinnedLangs = (v.data?.languages || [])
+        .map(item => ({ k: item.k, n: item.n, bind: voiceBinding(v, item) }))
+        .filter(item => Boolean(item.bind) && item.bind !== nextDefault);
+      v.ui.pinPrompt = pinnedLangs.length ? { newDefault: nextDefault, pinnedLangs } : null;
+      clearVoiceTest(v); render(); return;
+    }
+    if (t.matches("[data-voice-provider]")) { if (event.type !== "change" || !v.draft || v.pending) return;
+      v.draft.bindings[voiceCurrent(v).k] = t.value; v.ui.pinPrompt = null; clearVoiceTest(v); render(); return; }
     if (t.matches("[data-voice-channel]")) { if (event.type !== "change" || !v.draft || v.pending) return;
       const channel = t.dataset.voiceChannel; if (!v.draft.channels[channel]) v.draft.channels[channel] = {};
       const lang = t.dataset.voiceMatrixLang || voiceCurrent(v).k;
       v.draft.channels[channel][lang] = t.value; clearVoiceTest(v); render(); return; }
+    if (t.matches("[data-voice-fb-add]")) {
+      if (event.type !== "change" || !v.draft || v.pending) return;
+      const which = t.dataset.voiceFbAdd;
+      if (t.value) voiceAddFallbackTokens(v, which, t.value);
+      render(); return;
+    }
+    if (t.matches("[data-voice-fb-manual-input]")) {
+      const which = t.dataset.voiceFbManualInput;
+      v.ui.fbManualText ||= { general: "", ja: "" };
+      v.ui.fbManualText[which] = t.value;
+      return;
+    }
     if (t.matches("[data-voice-timeout]")) { if (!v.draft || v.pending) return; v.draft.timeout_seconds = t.valueAsNumber; voiceSyncSaveButton(v); if (event.type === "change") renderAfterChange(); return; }
     if (t.matches("[data-tts-field]")) { const item = ttsSelected(v); if (!item || v.ttsBusy) return;
       const values = ttsValues(v, item), key = t.dataset.ttsField;
@@ -4408,6 +4943,106 @@ window.CompanionModelsPage = (() => {
     if (t.matches("[data-tts-id]")) { v.createDraft.id = t.value; return; }
     if (t.matches("[data-tts-pick]")) { v.editorId = t.value; if (event.type === "change") render(); return; } }
   function voiceClick(s, event) { const v = s.voice, t = event.target;
+    const layerBtn = t.closest("[data-voice-layer]");
+    if (layerBtn) {
+      const nextLayer = layerBtn.dataset.voiceLayer;
+      if (!["role", "window"].includes(nextLayer) || nextLayer === v.layer || v.loading || v.busy) return;
+      if (nextLayer === "window" && !concreteVoiceWindowSelected()) return;
+      if (voiceDirty(v) || v.pending) {
+        v.bad = true;
+        v.notice = "请先保存或放弃当前作用域的未保存改动，再切换作用域。";
+        render(); return;
+      }
+      v.layer = nextLayer;
+      v.loaded = false;
+      v.ui.pinPrompt = null;
+      clearVoiceTest(v);
+      void voiceRefresh(s);
+      return;
+    }
+    if (t.closest("[data-voice-discard]")) {
+      if (v.busy || v.loading || !v.data || v.pending) return;
+      v.draft = voiceDraft(v.data);
+      v.ui.pinPrompt = null;
+      v.ui.fbFeedback = { general: "", ja: "" };
+      v.bad = false; v.notice = "已放弃未保存的语音改动。";
+      clearVoiceTest(v); render(); return;
+    }
+    if (t.closest("[data-voice-reset-window]")) {
+      const fields = Array.isArray(v.data?.window_override_fields) ? v.data.window_override_fields : [];
+      if (v.layer === "window" && fields.length) void voiceSave(s, false, { reset_to_inherit: fields });
+      return;
+    }
+    const resetField = t.closest("[data-voice-reset-field]");
+    if (resetField) {
+      const fname = resetField.dataset.voiceResetField;
+      if (v.layer === "window" && fname) void voiceSave(s, false, { reset_to_inherit: [fname] });
+      return;
+    }
+    if (t.closest("[data-voice-sync-all-langs]") || t.closest("[data-voice-follow-default-all]")) {
+      if (v.busy || v.loading || v.pending || !v.draft) return;
+      for (const item of v.data?.languages || []) v.draft.bindings[item.k] = "";
+      v.ui.pinPrompt = null;
+      clearVoiceTest(v);
+      v.bad = false;
+      v.notice = "已将中文、日语、英语全部改为跟随通用 TTS，点击「保存语音配置」后生效。";
+      render(); return;
+    }
+    if (t.closest("[data-voice-keep-lang-pins]")) {
+      v.ui.pinPrompt = null;
+      render(); return;
+    }
+    if (t.closest("[data-voice-matrix-toggle]")) {
+      v.ui.matrixOpen = !v.ui.matrixOpen;
+      v.ui.matrixTouched = true;
+      render(); return;
+    }
+    const fbMove = t.closest("[data-voice-fb-move]");
+    if (fbMove) {
+      if (v.busy || v.loading || v.pending || !v.draft) return;
+      const which = fbMove.dataset.voiceFbWhich;
+      const idx = Number(fbMove.dataset.voiceFbIndex);
+      const list = voiceFallbackList(v, which);
+      const nextIdx = fbMove.dataset.voiceFbMove === "up" ? idx - 1 : idx + 1;
+      if (Number.isInteger(idx) && idx >= 0 && nextIdx >= 0 && nextIdx < list.length) {
+        [list[idx], list[nextIdx]] = [list[nextIdx], list[idx]];
+        voiceSetFallbackList(v, which, list);
+        render();
+      }
+      return;
+    }
+    const fbRemove = t.closest("[data-voice-fb-remove]");
+    if (fbRemove) {
+      if (v.busy || v.loading || v.pending || !v.draft) return;
+      const which = fbRemove.dataset.voiceFbRemove;
+      const idx = Number(fbRemove.dataset.voiceFbIndex);
+      const list = voiceFallbackList(v, which);
+      if (Number.isInteger(idx) && idx >= 0 && idx < list.length) {
+        list.splice(idx, 1);
+        voiceSetFallbackList(v, which, list);
+        render();
+      }
+      return;
+    }
+    const fbManualToggle = t.closest("[data-voice-fb-manual-toggle]");
+    if (fbManualToggle) {
+      const which = fbManualToggle.dataset.voiceFbManualToggle;
+      v.ui.fbManualOpen ||= { general: false, ja: false };
+      v.ui.fbManualOpen[which] = !v.ui.fbManualOpen[which];
+      render(); return;
+    }
+    const fbManualCommit = t.closest("[data-voice-fb-manual-commit]");
+    if (fbManualCommit) {
+      if (v.busy || v.loading || v.pending || !v.draft) return;
+      const which = fbManualCommit.dataset.voiceFbManualCommit;
+      const text = String(v.ui.fbManualText?.[which] ?? "").trim();
+      if (text) {
+        voiceAddFallbackTokens(v, which, text);
+        v.ui.fbManualText[which] = "";
+        render();
+      }
+      return;
+    }
     const clearChannel = t.closest("[data-voice-clear-channel]");
     if (clearChannel) {
       if (v.busy || v.loading || v.pending || !v.draft) return;
@@ -4416,7 +5051,12 @@ window.CompanionModelsPage = (() => {
       for (const item of v.data.languages) v.draft.channels[channel][item.k] = "";
       clearVoiceTest(v); render(); return;
     }
-    const lang = t.closest("[data-voice-lang]"); if (lang) { if (v.ui.lang !== lang.dataset.voiceLang) clearVoiceTest(v); v.ui.lang = lang.dataset.voiceLang; render(); return; }
+    const lang = t.closest("[data-voice-lang]"); if (lang) {
+      if (v.ui.lang !== lang.dataset.voiceLang) clearVoiceTest(v);
+      v.ui.lang = lang.dataset.voiceLang;
+      v.ui.userPickedLang = true;
+      render(); return;
+    }
     if (t.closest("[data-voice-editor]")) { v.editorOpen = !v.editorOpen; if (v.editorOpen && !v.catalog) ttsCatalogLoad(s); render(); return; }
     if (t.closest("[data-tts-create-toggle]")) { v.creating = !v.creating; render(); return; }
     if (t.closest("[data-tts-create]")) { ttsCreate(s); return; }
@@ -4432,6 +5072,55 @@ window.CompanionModelsPage = (() => {
     if (t.closest("[data-voice-retry]")) { voiceSave(s, true); return; }
     if (t.closest("[data-voice-rebase]")) { v.stale = false; render(); return; }
     if (t.closest("[data-ve-test]")) voiceTest(s); }
+  function voiceDragDrop(s, event) {
+    const v = s.voice;
+    if (!v || !v.draft || v.busy || v.loading || v.pending) return;
+    const row = event.target?.closest?.("[data-voice-fb-row]");
+    if (event.type === "dragstart") {
+      if (!row) return;
+      voiceFbDragState = { which: row.dataset.voiceFbRow, index: Number(row.dataset.voiceFbIndex) };
+      try { event.dataTransfer?.setData?.("text/plain", String(voiceFbDragState.index)); } catch {}
+      row.classList?.add?.("is-dragging");
+      return;
+    }
+    if (event.type === "dragend") {
+      voiceFbDragState = null;
+      root?.querySelectorAll?.(".model-voice-fb-row.is-dragging, .model-voice-fb-row.is-drop-before, .model-voice-fb-row.is-drop-after")
+        ?.forEach?.(el => el.classList?.remove?.("is-dragging", "is-drop-before", "is-drop-after"));
+      return;
+    }
+    if (!voiceFbDragState || !row || row.dataset.voiceFbRow !== voiceFbDragState.which) return;
+    if (event.type === "dragover") {
+      event.preventDefault?.();
+      const rect = row.getBoundingClientRect?.();
+      const after = rect ? event.clientY > rect.top + rect.height / 2 : false;
+      row.classList?.toggle?.("is-drop-before", !after);
+      row.classList?.toggle?.("is-drop-after", after);
+      return;
+    }
+    if (event.type === "dragleave") {
+      row.classList?.remove?.("is-drop-before", "is-drop-after");
+      return;
+    }
+    if (event.type === "drop") {
+      event.preventDefault?.();
+      const targetIdx = Number(row.dataset.voiceFbIndex);
+      const rect = row.getBoundingClientRect?.();
+      const after = rect ? event.clientY > rect.top + rect.height / 2 : false;
+      const fromIdx = voiceFbDragState.index;
+      const which = voiceFbDragState.which;
+      voiceFbDragState = null;
+      const list = voiceFallbackList(v, which);
+      if (Number.isInteger(fromIdx) && Number.isInteger(targetIdx) && fromIdx !== targetIdx && fromIdx >= 0 && fromIdx < list.length) {
+        const [moved] = list.splice(fromIdx, 1);
+        let insertAt = targetIdx + (after ? 1 : 0);
+        if (fromIdx < insertAt) insertAt -= 1;
+        list.splice(Math.max(0, Math.min(list.length, insertAt)), 0, moved);
+        voiceSetFallbackList(v, which, list);
+        render();
+      }
+    }
+  }
   /* ---------- optional Laya decision model ---------- */
   const LAYA_DECISION_FIELDS = [
     ["turn_state", "判断是否说完", "完整表达、明确补充中或暂不确定"],
@@ -4500,7 +5189,7 @@ window.CompanionModelsPage = (() => {
       l.logsScopeKind = history.status === "fulfilled" ? history.value.scope_kind || "" : "";
       if (history.status === "fulfilled" && !isGroupLaya(s) && ["all", "current"].includes(history.value.scope)) l.logsScope = history.value.scope;
       l.logsError = history.status === "rejected";
-      l.loaded = true; l.stale = false; l.bad = false;
+      l.loaded = true; l._epoch = productMutationEpoch(); l.stale = false; l.bad = false;
       l.notice = l.logsError ? "Laya 配置已读取；近期记录暂不可用。" : "已读取 Laya 接入状态。"; }
     catch (err) { if (!current(ticket, s)) return; l.bad = true; l.notice = fail(err, "无法读取 Laya 配置。"); }
     finally { l.loading = false; if (current(ticket, s)) render(); } }
@@ -4531,7 +5220,9 @@ window.CompanionModelsPage = (() => {
        「保持原值」。 */
     const ticket = version, changes = {...layaChanges(l), proxy: layaProxyValue(l)}; l.busy = true; l.notice = "正在保存 Laya 配置…"; render();
     try { const data = await api("POST", path + "/laya/save", {revision: l.data.revision, changes}); if (!current(ticket, s)) return;
-      l.data = data; l.draft = layaDraftFrom(data); l.stale = false; l.bad = false; l.notice = "Laya 配置已保存。"; }
+      l.data = data; l.draft = layaDraftFrom(data); l.stale = false; l.bad = false; l.notice = "Laya 配置已保存。";
+      modelsEmitConfigChanged({ domain: "laya", group: "laya" });
+      l._epoch = productMutationEpoch(); }
     catch (err) { if (!current(ticket, s)) return; l.bad = true; l.notice = fail(err, "Laya 配置保存未完成。"); }
     finally { l.busy = false; if (current(ticket, s)) render(); } }
   /* 远程服务返回的 reason 已由后端脱敏，比 codes 里的通用文案更有诊断价值；
@@ -4601,7 +5292,7 @@ window.CompanionModelsPage = (() => {
     x.loading = true; x.notice = "正在读取搜索服务配置…"; render();
     try { const data = await api("GET", path + "/search"); if (!current(ticket, s)) return;
       if (!searchDirty(x) || x.stale) x.draft = {deepseek_provider_id: String(data.deepseek_provider_id ?? ""), source_priority: data.source_priority || "auto"};
-      x.data = data; x.loaded = true; x.stale = false; x.bad = false;
+      x.data = data; x.loaded = true; x._epoch = productMutationEpoch(); x.stale = false; x.bad = false;
       x.notice = data.provider_available ? "已读取 DeepSeek 搜索 Provider。" : "当前选择的 Provider 未加载或已失效；搜索会改用 AstrBot 里配置的搜索服务。";
     } catch (err) { if (!current(ticket, s)) return; x.bad = true; x.notice = fail(err, "无法读取搜索服务配置。"); }
     finally { x.loading = false; if (current(ticket, s)) render(); } }
@@ -4612,6 +5303,8 @@ window.CompanionModelsPage = (() => {
     try { const data = await api("POST", path + "/search/save", {revision: x.data.revision, changes}); if (!current(ticket, s)) return;
       x.data = data; x.draft = {deepseek_provider_id: String(data.deepseek_provider_id ?? ""), source_priority: data.source_priority || "auto"}; x.stale = false; x.bad = false;
       x.notice = data.provider_available ? "搜索 Provider 已保存，后续搜索立即生效。" : "配置已保存，但 Provider 当前不可用；搜索会改用 AstrBot 里配置的搜索服务。";
+      modelsEmitConfigChanged({ domain: "search" });
+      x._epoch = productMutationEpoch();
     } catch (err) { if (!current(ticket, s)) return; x.bad = true; x.notice = fail(err, "搜索服务配置保存未完成。"); }
     finally { x.busy = false; if (current(ticket, s)) render(); } }
   function searchPane(s) { const x = s.search, data = x.data, draft = x.draft || {deepseek_provider_id: "", source_priority: "auto"};
@@ -5297,14 +5990,14 @@ window.CompanionModelsPage = (() => {
       const data = await api("GET", path + "/image/output");
       if (!current(ticket, s)) return;
       if (!data?.settings || typeof data.revision !== "string") throw failure("invalid_response");
-      imageConfigSet(s, data); i.configNotice = "模型配置已读取。";
+      imageConfigSet(s, data); i._epoch = productMutationEpoch(); i.configNotice = "模型配置已读取。";
     } catch (err) { if (!current(ticket, s)) return; i.configBad = true; i.configNotice = fail(err, "无法读取生图模型配置。"); }
     finally { i.configLoading = false; if (current(ticket, s)) render(); }
   }
   async function imageRefresh(s) { const i = s.image, ticket = version; if (i.loading) return; void loadImageSchema(s); i.loading = true; i.noticeTone = "info"; i.notice = "正在读取内置生图能力…"; render();
     try { const data = await api("GET", path + "/image"); if (!current(ticket, s)) return;
       if (!Array.isArray(data.actions) || !data.enabled || Object.keys(IMAGE_LABELS).some(action => typeof data.enabled[action] !== "boolean")) throw failure("invalid_response");
-      if (!imageDirty(i)) i.draft = {...data.enabled}; i.data = data; i.loaded = true; i.bad = false; i.noticeTone = "info"; i.notice = "已读取当前内置动作状态。"; }
+      if (!imageDirty(i)) i.draft = {...data.enabled}; i.data = data; i.loaded = true; i._epoch = productMutationEpoch(); i.bad = false; i.noticeTone = "info"; i.notice = "已读取当前内置动作状态。"; }
     catch (err) { if (!current(ticket, s)) return; i.bad = true; i.noticeTone = "error"; i.notice = fail(err, "无法读取生图能力。"); }
     finally { i.loading = false; if (current(ticket, s)) { render(); void imageConfigRefresh(s); } } }
   async function imageReconnect(s) {
@@ -5328,6 +6021,8 @@ window.CompanionModelsPage = (() => {
         i.bad = true; i.noticeTone = "error";
         i.notice = data?.message || "V2 会话已重连，但生图能力尚未完成注册，请稍后刷新或查看 CompanionV2 日志。";
       }
+      modelsEmitConfigChanged({ domain: "image" });
+      i._epoch = productMutationEpoch();
     } catch (err) {
       if (!current(ticket, s)) return;
       i.bad = true; i.noticeTone = "error";
@@ -5341,7 +6036,9 @@ window.CompanionModelsPage = (() => {
     const ticket = version; i.busy = true; i.bad = false; i.notice = "正在保存内置生图开关…"; render();
     try { const data = await api("POST", path + "/image/save", {enabled: {...i.draft}}); if (!current(ticket, s)) return;
       if (!Array.isArray(data.actions) || !data.enabled) throw failure("invalid_response");
-      i.data = data; i.draft = {...data.enabled}; i.notice = "生图开关已保存，后续调用会采用当前设置。"; }
+      i.data = data; i.draft = {...data.enabled}; i.notice = "生图开关已保存，后续调用会采用当前设置。";
+      modelsEmitConfigChanged({ domain: "image" });
+      i._epoch = productMutationEpoch(); }
     catch (err) { if (!current(ticket, s)) return; i.bad = true; i.notice = fail(err, "生图开关保存结果未确认，请刷新核对。"); }
     finally { i.busy = false; if (current(ticket, s)) render(); } }
   async function imageTest(s, action) { const i = s.image, ticket = version; if (i.testing || !IMAGE_LABELS[action]) return;
@@ -5556,7 +6253,10 @@ window.CompanionModelsPage = (() => {
     try {
       const data = await api("POST", path + "/image/output/save", {revision: i.config.revision, changes}, 45000);
       if (!current(ticket, s)) return;
-      imageConfigSet(s, data); i.configNotice = "生图模型与优先级已保存，后续任务将按各自队列尝试。";
+      imageConfigSet(s, data);
+      modelsEmitConfigChanged({ domain: "image" });
+      i._epoch = productMutationEpoch();
+      i.configNotice = "生图模型与优先级已保存，后续任务将按各自队列尝试。";
     } catch (err) { if (!current(ticket, s)) return; i.configBad = true; i.configNotice = fail(err, "生图模型配置保存结果未确认，请重新读取核对。"); }
     finally { i.configSaving = false; if (current(ticket, s)) render(); }
   }
@@ -6995,7 +7695,10 @@ window.CompanionModelsPage = (() => {
     ruleInput(s, event); }
   function fnPane(s) { const sub = s.sub === "pol" ? replacementPolicy(s) : cfgPane(s);
     return `${semanticBanner()}${topbar(s)}${subtabBar(s)}${sub}`; }
-  function pane(s) { if (s.tab !== "fn" && !path) return `<p class="model-empty">当前角色只有群聊模型入口，此处的模型连接服务暂不可用。功能模型仍可设置角色默认与本群覆盖。</p>`; if (s.tab === "voice") return voicePane(s); if (s.tab === "image") return imagePane(s); if (s.tab === "search") return searchPane(s); if (s.tab === "laya") return layaPane(s); if (s.tab === "pricing") return pricingWorkbench()?.renderPane?.(pricingCtx(s)) || '<p class="model-empty">计价模块未加载。</p>'; if (s.tab === "quota") return quotaWorkbench()?.renderPane?.(quotaCtx(s)) || '<p class="model-empty">额度看板模块未加载。</p>'; return fnPane(s); }
+  function pane(s) {
+    if (s.tab === "voice") return voiceEndpointPath(s) ? voicePane(s) : `<p class="model-empty">当前角色没有可用的语音模型入口。</p>`;
+    if (s.tab !== "fn" && !path) return `<p class="model-empty">当前角色只有群聊模型入口，此处的模型连接服务暂不可用。功能模型仍可设置角色默认与本群覆盖。</p>`;
+    if (s.tab === "image") return imagePane(s); if (s.tab === "search") return searchPane(s); if (s.tab === "laya") return layaPane(s); if (s.tab === "pricing") return pricingWorkbench()?.renderPane?.(pricingCtx(s)) || '<p class="model-empty">计价模块未加载。</p>'; if (s.tab === "quota") return quotaWorkbench()?.renderPane?.(quotaCtx(s)) || '<p class="model-empty">额度看板模块未加载。</p>'; return fnPane(s); }
   function providerDrawerSpec(s) { const id = s.drawer; if (!id) return null;
     const provider = s.status?.providers.find(p => p.id === id); if (!provider) return null;
     const tasks = snapshot(s), asMain = tasks.filter(t => providerFor(t, s.drafts.get(t.kind)) === id);
@@ -7656,17 +8359,110 @@ window.CompanionModelsPage = (() => {
     fnInput(event); }
   function loadTabData(s, id) {
     if (!s) return;
+    const epoch = productMutationEpoch();
     if (id === "fn") {
-      if (!s.status && !s.loading) refresh().catch(() => {});
+      const staleFn = !s.status || s._fnStale || (s._fnEpoch !== undefined && s._fnEpoch !== epoch);
+      if (staleFn && !s.loading && !s.busy) {
+        const hasDirtyTasks = snapshot(s).some(t => { const d = s.drafts.get(t.kind); return d && (d.pending || dirty(t, d)); });
+        if (!hasDirtyTasks && !globalDefaultsDirty(s)) refresh().catch(() => {});
+      }
+      return;
+    }
+    if (id === "voice") {
+      if (!voiceEndpointPath(s)) return;
+      const v = s.voice;
+      const staleVoice = !v.loaded || (v._epoch !== undefined && v._epoch !== epoch);
+      if (staleVoice && !v.loading && !v.busy && !v.pending && !voiceDirty(v)) voiceRefresh(s, { silent: Boolean(v.data) });
       return;
     }
     if (!path) return;
-    if (id === "voice" && !s.voice.loaded) voiceRefresh(s);
-    else if (id === "image" && !s.image.loaded) imageRefresh(s);
-    else if (id === "search" && !s.search.loaded) searchRefresh(s);
-    else if (id === "laya" && !s.laya.loaded) layaRefresh(s);
-    else if (id === "pricing" && !s.pricing?.loaded) pricingWorkbench()?.refresh?.(pricingCtx(s));
-    else if (id === "quota" && !s.quota?.loaded) quotaWorkbench()?.refresh?.(quotaCtx(s));
+    if (id === "image") {
+      const staleImage = !s.image.loaded || (s.image._epoch !== undefined && s.image._epoch !== epoch);
+      if (staleImage && !s.image.loading && !s.image.busy && !imageDirty(s.image) && !imageConfigDirty(s.image)) imageRefresh(s);
+    } else if (id === "search") {
+      const staleSearch = !s.search.loaded || (s.search._epoch !== undefined && s.search._epoch !== epoch);
+      if (staleSearch && !s.search.loading && !s.search.busy && !searchDirty(s.search)) searchRefresh(s);
+    } else if (id === "laya") {
+      const staleLaya = !s.laya.loaded || (s.laya._epoch !== undefined && s.laya._epoch !== epoch);
+      if (staleLaya && !s.laya.loading && !s.laya.busy && !layaDirty(s.laya)) layaRefresh(s);
+    } else if (id === "pricing") {
+      const stalePricing = !s.pricing?.loaded || (s._pricingEpoch !== undefined && s._pricingEpoch !== epoch);
+      if (stalePricing) { s._pricingEpoch = epoch; pricingWorkbench()?.refresh?.(pricingCtx(s)); }
+    } else if (id === "quota") {
+      const staleQuota = !s.quota?.loaded || (s._quotaEpoch !== undefined && s._quotaEpoch !== epoch);
+      if (staleQuota) { s._quotaEpoch = epoch; quotaWorkbench()?.refresh?.(quotaCtx(s)); }
+    }
+  }
+  let externalConfigListenerBound = false;
+  function handleExternalConfigChanged(event) {
+    const detail = event?.detail && typeof event.detail === "object" ? event.detail : {};
+    if (detail.source === "models") return;
+    const domain = String(detail.domain || "");
+    const group = String(detail.group || "");
+    const touchesVoice = detail.voice === true || domain === "voice" || group === VOICE_CONFIG_GROUP || (!domain && !group);
+    const touchesLaya = domain === "laya" || group === "laya" || (!domain && !group);
+    const touchesImage = domain === "image" || group === "image" || (!domain && !group);
+    const touchesSearch = domain === "search" || (!domain && !group);
+    const touchesFn = domain === "fn" || group === "model" || (!domain && !group);
+    for (const st of states.values()) {
+      if (touchesVoice && st.voice) {
+        st.voice.loaded = false;
+        if (detail.catalogUpdated) st.voice.catalog = null;
+      }
+      if (touchesLaya && st.laya) st.laya.loaded = false;
+      if (touchesImage && st.image) st.image.loaded = false;
+      if (touchesSearch && st.search) st.search.loaded = false;
+      if (touchesFn) st._fnStale = true;
+    }
+    if (root?.isConnected && state) {
+      loadTabData(state, state.tab);
+    }
+  }
+  function focusVoiceField(field) {
+    if (!state || !root?.isConnected || !voiceEndpointPath(state)) return false;
+    const s = state, v = s.voice;
+    const fname = String(field || "").trim();
+    selectTab("voice", { notify: false });
+    const langMatch = /^voice_(zh|ja|en)_provider_id$/.exec(fname);
+    if (langMatch) {
+      v.ui.lang = langMatch[1];
+      v.ui.userPickedLang = true;
+    }
+    if (/^voice_(?:private|group)_(?:zh|ja|en)_provider_id$/.test(fname)) {
+      v.ui.matrixOpen = true;
+      v.ui.matrixTouched = true;
+    }
+    render();
+    const locate = () => {
+      if (!root?.isConnected || state !== s || s.tab !== "voice") return;
+      const safe = globalThis.CSS?.escape?.(fname) || fname.replace(/["\\]/g, "\\$&");
+      const target = (fname ? root.querySelector(`[data-voice-field="${safe}"]`) : null)
+        || root.querySelector("[data-voice-center]");
+      if (!target) return;
+      target.scrollIntoView?.({ block: "center", behavior: isReducedMotion() ? "instant" : "smooth" });
+      if (typeof target.focus === "function") target.focus({ preventScroll: true });
+      window.CompanionSearchHighlight?.(target.closest?.(".model-card, .model-voice-fb-box, .model-vmatrix-cell") || target);
+    };
+    if (v.loaded && v.data) {
+      if (typeof requestAnimationFrame === "function") requestAnimationFrame(locate);
+      else locate();
+    } else {
+      const ticket = version;
+      const deadline = Date.now() + 8000;
+      const poll = () => {
+        if (!current(ticket, s) || s.tab !== "voice") return;
+        if (v.loaded && v.data) {
+          if (/^voice_(?:private|group)_/.test(fname)) v.ui.matrixOpen = true;
+          if (langMatch) { v.ui.lang = langMatch[1]; v.ui.userPickedLang = true; }
+          render();
+          locate();
+          return;
+        }
+        if (Date.now() < deadline && v.loading) setTimeout(poll, 80);
+      };
+      setTimeout(poll, 60);
+    }
+    return true;
   }
   function clearTransientOverlays(s, { drawer = true, expanded = false, fbPop = true } = {}) {
     if (!s) return;
@@ -7847,6 +8643,45 @@ window.CompanionModelsPage = (() => {
     root.querySelectorAll("[data-provider-pill]").forEach(item =>
       item.classList.toggle("is-hovered", !!s.hoverProvider && item.dataset.providerPill === s.hoverProvider));
   }
+  function voiceDragHandler(event) {
+    const s = state;
+    if (!s || s.tab !== "voice" || !root?.isConnected) return;
+    voiceDragDrop(s, event);
+  }
+  function voiceManualKeydown(event) {
+    const s = state;
+    if (!s || s.tab !== "voice" || !root?.isConnected) return;
+    if (event.key !== "Enter" || event.isComposing || event.keyCode === 229) return;
+    const inputEl = event.target?.closest?.("[data-voice-fb-manual-input]");
+    if (!inputEl) return;
+    event.preventDefault?.();
+    const which = inputEl.dataset.voiceFbManualInput;
+    const v = s.voice;
+    if (v.busy || v.loading || v.pending || !v.draft) return;
+    const text = String(inputEl.value ?? "").trim();
+    if (text) {
+      voiceAddFallbackTokens(v, which, text);
+      v.ui.fbManualText ||= { general: "", ja: "" };
+      v.ui.fbManualText[which] = "";
+      render();
+    }
+  }
+  function voiceManualPaste(event) {
+    const s = state;
+    if (!s || s.tab !== "voice" || !root?.isConnected) return;
+    const inputEl = event.target?.closest?.("[data-voice-fb-manual-input]");
+    if (!inputEl) return;
+    const raw = event.clipboardData?.getData?.("text/plain") ?? "";
+    if (!/[\r\n]/.test(raw)) return;
+    event.preventDefault?.();
+    const normalized = raw.replace(/\r?\n+/g, ", ");
+    const start = typeof inputEl.selectionStart === "number" ? inputEl.selectionStart : inputEl.value.length;
+    const end = typeof inputEl.selectionEnd === "number" ? inputEl.selectionEnd : start;
+    inputEl.value = inputEl.value.slice(0, start) + normalized + inputEl.value.slice(end);
+    const which = inputEl.dataset.voiceFbManualInput;
+    s.voice.ui.fbManualText ||= { general: "", ja: "" };
+    s.voice.ui.fbManualText[which] = inputEl.value;
+  }
   /* ---------- lifecycle ---------- */
   function unmount() { version++;
     clearPointerTimers();
@@ -7860,7 +8695,7 @@ window.CompanionModelsPage = (() => {
     destroyFbPortal();
     wsShell = wsMain = wsDock = wsMask = wsDrawer = wsQuotaModalHost = null; overlayWasOpen = false; dockWasOpen = false; dockHadReport = false;
     deferChangeRender = false; deferredRenderPending = false; fbPointerDownInside = false; fbPopComposing = false; fbDragIndex = -1;
-    if (root) { window.CompanionWorkbench.dismissScopeHints(root); root.removeEventListener("input", input); root.removeEventListener("change", input); root.removeEventListener("click", click); root.removeEventListener("pointerdown", handlePointerDown); root.removeEventListener("pointerover", providerHover); root.removeEventListener("pointerout", providerHover); root.removeEventListener("keydown", window.CompanionWorkbench.scopeHintKeydown); root.removeEventListener("focusin", window.CompanionWorkbench.scopeHintReset); root.removeEventListener("focusout", window.CompanionWorkbench.scopeHintReset); }
+    if (root) { window.CompanionWorkbench.dismissScopeHints(root); root.removeEventListener("input", input); root.removeEventListener("change", input); root.removeEventListener("click", click); root.removeEventListener("dragstart", voiceDragHandler); root.removeEventListener("dragend", voiceDragHandler); root.removeEventListener("dragover", voiceDragHandler); root.removeEventListener("dragleave", voiceDragHandler); root.removeEventListener("drop", voiceDragHandler); root.removeEventListener("keydown", voiceManualKeydown); root.removeEventListener("paste", voiceManualPaste); root.removeEventListener("pointerdown", handlePointerDown); root.removeEventListener("pointerover", providerHover); root.removeEventListener("pointerout", providerHover); root.removeEventListener("keydown", window.CompanionWorkbench.scopeHintKeydown); root.removeEventListener("focusin", window.CompanionWorkbench.scopeHintReset); root.removeEventListener("focusout", window.CompanionWorkbench.scopeHintReset); }
     if (typeof document !== "undefined" && typeof document.removeEventListener === "function") { document.removeEventListener("keydown", handleKeydown, true); document.removeEventListener("pointerup", handlePointerUp); document.removeEventListener("pointercancel", handlePointerUp); document.removeEventListener("contextmenu", handlePointerAbort); document.removeEventListener("click", handleDocumentClick); }
     if (typeof window !== "undefined" && typeof window.removeEventListener === "function") { window.removeEventListener("resize", handleModelTabsResize); window.removeEventListener("pointerup", handlePointerUp); window.removeEventListener("pointercancel", handlePointerUp); window.removeEventListener("blur", handlePointerAbort); window.removeEventListener("contextmenu", handlePointerAbort); }
     if (state) { quotaWorkbench()?.unmount?.(state.quota); state.fbPop = null; state.loading = false; state.busy = false; state.globalBusy = false; }
@@ -7897,7 +8732,8 @@ window.CompanionModelsPage = (() => {
       staleReport: null, staleScanned: false, staleBusy: false, staleFrom: "", staleTo: "", staleNotice: "", staleBad: false, staleReceipt: null, staleReceiptOpen: true, staleBannerPref: undefined, staleBannerManual: false, clearStaleFallback: true,
       drawer: null, expOpen: {}, pol: null, pausedRuleSnapshot: null, rule: { query: "", picked: [], report: null, testing: false }, peak: { on: true, provider: "", start: "09:00", end: "12:00", windows: "09:00-12:00\n14:00-18:00", workdaysOnly: true, day_scope: "workdays_only", holiday_country: "CN" },
       tab: "fn",
-      voice: { data: null, draft: null, loaded: false, loading: false, busy: false, testing: false, bad: false, notice: "", ui: { lang: "ja" },
+      voice: { data: null, draft: null, loaded: false, loading: false, busy: false, testing: false, bad: false, notice: "", pending: null, stale: false, layer: concreteVoiceWindowSelected() ? "window" : "role",
+        ui: { lang: "", userPickedLang: false, matrixOpen: false, matrixTouched: false, pinPrompt: null, fbManualOpen: { general: false, ja: false }, fbManualText: { general: "", ja: "" }, fbFeedback: { general: "", ja: "" } },
         editorOpen: false, catalog: null, catalogLoading: false, editorId: null, editorValues: {}, creating: false, ttsBusy: false, ttsTesting: false, ttsTestResults: {}, createDraft: { key: "", id: "" } },
       image: { data: null, draft: null, loaded: false, loading: false, busy: false, testing: null, endpointTesting: null, endpointTests: {}, endpointTestKeys: {}, bad: false, notice: "",
         view: "generate", config: null, configBase: null, configDraft: null, configText: null, configTextBase: null,
@@ -7914,7 +8750,13 @@ window.CompanionModelsPage = (() => {
     state.globalDraft ??= null; state.globalBusy = false; state.globalNotice ||= ""; state.globalBad = Boolean(state.globalBad); state.globalRestartRequired = Boolean(state.globalRestartRequired); state.followMatrixOpen = Boolean(state.followMatrixOpen); state.followMatrixDraft ||= {}; state.pausedRuleSnapshot ??= null;
     /* 展开状态按对象保存：刷新、切任务、切页回来都保持上次展开的分组，
        不再每次回到“全收起”或“全展开”。 */
-    state.expOpen = { ...restoreExpanded(key), ...(state.expOpen || {}) }; state.voice.lastTest ||= null; state.voice.editorValues ||= {}; state.voice.ttsTestResults ||= {}; state.voice.ttsTesting ||= false; state.voice.createDraft ||= { key: "", id: "" }; state.image.endpointTests ||= {}; state.image.endpointTestKeys ||= {}; state.image.endpointTesting ||= null; state.configDraft ||= null; state.peak ||= { on: true, provider: "", start: "09:00", end: "12:00" }; state.testing ||= new Set(); state.peak.windows ||= "09:00-12:00\n14:00-18:00"; state.laya ||= { data: null, draft: null, logs: [], logsScope: "all", logsScopeKind: "", logsLoading: false, loaded: false, loading: false, busy: false, stale: false, bad: false, notice: "", test: null, preview: null, previewText: "", deployOpen: null }; state.laya.logsScope ||= "all"; state.laya.logsScopeKind ||= ""; state.laya.deployOpen ??= null; state.search ||= { data: null, draft: null, loaded: false, loading: false, busy: false, stale: false, bad: false, notice: "" }; state.pricing ||= pricingWorkbench()?.createState?.() || { loaded: false, loading: false, busy: false, data: null, draft: null }; state.quota ||= quotaWorkbench()?.createState?.() || { loaded: false, loading: false, busy: false, data: null, wizard: null }; state.hoverProvider = "";
+    state.expOpen = { ...restoreExpanded(key), ...(state.expOpen || {}) };
+    state.voice.layer = concreteVoiceWindowSelected() ? (state.voice.layer || "window") : "role";
+    state.voice.ui ||= { lang: "", userPickedLang: false, matrixOpen: false, matrixTouched: false, pinPrompt: null, fbManualOpen: { general: false, ja: false }, fbManualText: { general: "", ja: "" }, fbFeedback: { general: "", ja: "" } };
+    state.voice.ui.fbManualOpen ||= { general: false, ja: false };
+    state.voice.ui.fbManualText ||= { general: "", ja: "" };
+    state.voice.ui.fbFeedback ||= { general: "", ja: "" };
+    state.voice.lastTest ||= null; state.voice.editorValues ||= {}; state.voice.ttsTestResults ||= {}; state.voice.ttsTesting ||= false; state.voice.createDraft ||= { key: "", id: "" }; state.image.endpointTests ||= {}; state.image.endpointTestKeys ||= {}; state.image.endpointTesting ||= null; state.configDraft ||= null; state.peak ||= { on: true, provider: "", start: "09:00", end: "12:00" }; state.testing ||= new Set(); state.peak.windows ||= "09:00-12:00\n14:00-18:00"; state.laya ||= { data: null, draft: null, logs: [], logsScope: "all", logsScopeKind: "", logsLoading: false, loaded: false, loading: false, busy: false, stale: false, bad: false, notice: "", test: null, preview: null, previewText: "", deployOpen: null }; state.laya.logsScope ||= "all"; state.laya.logsScopeKind ||= ""; state.laya.deployOpen ??= null; state.search ||= { data: null, draft: null, loaded: false, loading: false, busy: false, stale: false, bad: false, notice: "" }; state.pricing ||= pricingWorkbench()?.createState?.() || { loaded: false, loading: false, busy: false, data: null, draft: null }; state.quota ||= quotaWorkbench()?.createState?.() || { loaded: false, loading: false, busy: false, data: null, wizard: null }; state.hoverProvider = "";
     const requestedTab = typeof options.initialTab === "string" && MODEL_TABS.has(options.initialTab) ? options.initialTab : "";
     state.peak.workdaysOnly ??= true;
     state.peak.day_scope ||= (state.peak.workdaysOnly ? "workdays_only" : "all");
@@ -7933,7 +8775,12 @@ window.CompanionModelsPage = (() => {
     }
     states.set(key, state);
     state.sub = options.sub === "pol" ? "pol" : "cfg";
-    root.addEventListener("input", input); root.addEventListener("change", input); root.addEventListener("click", click); root.addEventListener("pointerdown", handlePointerDown); root.addEventListener("pointerover", providerHover); root.addEventListener("pointerout", providerHover); root.addEventListener("keydown", window.CompanionWorkbench.scopeHintKeydown); root.addEventListener("focusin", window.CompanionWorkbench.scopeHintReset); root.addEventListener("focusout", window.CompanionWorkbench.scopeHintReset);
+    root.addEventListener("input", input); root.addEventListener("change", input); root.addEventListener("click", click); root.addEventListener("dragstart", voiceDragHandler); root.addEventListener("dragend", voiceDragHandler); root.addEventListener("dragover", voiceDragHandler); root.addEventListener("dragleave", voiceDragHandler); root.addEventListener("drop", voiceDragHandler); root.addEventListener("keydown", voiceManualKeydown); root.addEventListener("paste", voiceManualPaste); root.addEventListener("pointerdown", handlePointerDown); root.addEventListener("pointerover", providerHover); root.addEventListener("pointerout", providerHover); root.addEventListener("keydown", window.CompanionWorkbench.scopeHintKeydown); root.addEventListener("focusin", window.CompanionWorkbench.scopeHintReset); root.addEventListener("focusout", window.CompanionWorkbench.scopeHintReset);
+    if (!externalConfigListenerBound && typeof window !== "undefined" && typeof window.addEventListener === "function") {
+      externalConfigListenerBound = true;
+      window.addEventListener("companion:config-changed", handleExternalConfigChanged);
+      window.addEventListener("companion:voice-config-changed", handleExternalConfigChanged);
+    }
     if (typeof document !== "undefined" && typeof document.addEventListener === "function") { document.addEventListener("keydown", handleKeydown, true); document.addEventListener("pointerup", handlePointerUp); document.addEventListener("pointercancel", handlePointerUp); document.addEventListener("contextmenu", handlePointerAbort); document.addEventListener("click", handleDocumentClick); }
     if (typeof window !== "undefined" && typeof window.addEventListener === "function") { window.addEventListener("resize", handleModelTabsResize, { passive: true }); window.addEventListener("pointerup", handlePointerUp); window.addEventListener("pointercancel", handlePointerUp); window.addEventListener("blur", handlePointerAbort); window.addEventListener("contextmenu", handlePointerAbort); }
     render();
@@ -8019,9 +8866,7 @@ window.CompanionModelsPage = (() => {
       if (draft.pending) changed.push(`${taskName(task.kind).label} · 保存结果待核对`);
     }
     if (s.voice && voiceDirty(s.voice)) {
-      const labels = {voice_timeout_seconds:'语音合成超时'};
-      for (const lang of s.voice.data?.languages || []) labels[`voice_${lang.k}_provider_id`] = `${lang.label || lang.k}语音模型`;
-      changed.push(...Object.keys(voiceChanges(s.voice)).map(name => labels[name] || name));
+      changed.push(...Object.keys(voiceChanges(s.voice)).map(name => VOICE_FIELD_LABELS[name] || name));
     }
     if (s.image && imageDirty(s.image)) for (const [action, label] of Object.entries(IMAGE_LABELS)) {
       if (s.image.draft[action] !== s.image.data.enabled[action]) changed.push(`${label}能力开关`);
@@ -8299,6 +9144,103 @@ window.CompanionModelsPage = (() => {
       group: "models.surface",
       groupTitle: "模型与连接 · 语音模型",
       section: "voice",
+      sectionTitle: "声线与 TTS 引擎",
+      field: "voice_provider_id",
+      label: "通用 TTS 扩展",
+      help: "默认语音合成提供方；中、日、英语种留空时自动跟随通用 TTS，支持角色默认与单窗口覆盖。",
+      paths: [`${VOICE_CONFIG_GROUP}.voice_provider_id`, "voice_reply.provider_id"],
+      aliases: ["通用 TTS", "通用 TTS 扩展", "默认 TTS", "默认语音模型", "voice_provider_id", "voice_reply.provider_id"],
+      location: { next: "manage", tab: "models", modelsTab: "voice", root: "#modelWorkspace", targetField: "voice_provider_id", selector: '[data-voice-field="voice_provider_id"], #modelWorkspace' },
+    },
+    {
+      group: "models.surface",
+      groupTitle: "模型与连接 · 语音模型",
+      section: "voice",
+      sectionTitle: "声线与 TTS 引擎",
+      field: "voice_zh_provider_id",
+      label: "中文 TTS 扩展",
+      help: "中文朗读专用 TTS 覆盖；留空时自动跟随通用 TTS 扩展。",
+      paths: [`${VOICE_CONFIG_GROUP}.voice_zh_provider_id`, "voice_reply.zh_provider_id"],
+      aliases: ["中文 TTS", "中文语音模型", "中文声线", "voice_zh_provider_id", "voice_reply.zh_provider_id"],
+      location: { next: "manage", tab: "models", modelsTab: "voice", root: "#modelWorkspace", targetField: "voice_zh_provider_id", selector: '[data-voice-field="voice_zh_provider_id"], #modelWorkspace' },
+    },
+    {
+      group: "models.surface",
+      groupTitle: "模型与连接 · 语音模型",
+      section: "voice",
+      sectionTitle: "声线与 TTS 引擎",
+      field: "voice_ja_provider_id",
+      label: "日语 TTS 扩展",
+      help: "日语朗读专用 TTS 覆盖；留空时自动跟随通用 TTS 扩展。",
+      paths: [`${VOICE_CONFIG_GROUP}.voice_ja_provider_id`, "voice_reply.ja_provider_id"],
+      aliases: ["日语 TTS", "日语语音模型", "日语声线", "voice_ja_provider_id", "voice_reply.ja_provider_id"],
+      location: { next: "manage", tab: "models", modelsTab: "voice", root: "#modelWorkspace", targetField: "voice_ja_provider_id", selector: '[data-voice-field="voice_ja_provider_id"], #modelWorkspace' },
+    },
+    {
+      group: "models.surface",
+      groupTitle: "模型与连接 · 语音模型",
+      section: "voice",
+      sectionTitle: "声线与 TTS 引擎",
+      field: "voice_en_provider_id",
+      label: "英语 TTS 扩展",
+      help: "英语朗读专用 TTS 覆盖；留空时自动跟随通用 TTS 扩展。",
+      paths: [`${VOICE_CONFIG_GROUP}.voice_en_provider_id`, "voice_reply.en_provider_id"],
+      aliases: ["英语 TTS", "英语语音模型", "英语声线", "voice_en_provider_id", "voice_reply.en_provider_id"],
+      location: { next: "manage", tab: "models", modelsTab: "voice", root: "#modelWorkspace", targetField: "voice_en_provider_id", selector: '[data-voice-field="voice_en_provider_id"], #modelWorkspace' },
+    },
+    {
+      group: "models.surface",
+      groupTitle: "模型与连接 · 语音模型",
+      section: "voice",
+      sectionTitle: "语音备用模型顺序",
+      field: "voice_fallback_provider_ids",
+      label: "语音备用模型顺序",
+      help: "主 TTS 失败或超时时依次尝试。主模型和备用模型合计最多尝试 5 个不同的 ID。",
+      paths: [`${VOICE_CONFIG_GROUP}.voice_fallback_provider_ids`, "voice_reply.fallback_provider_ids"],
+      aliases: [
+        "语音备用模型顺序", "语音备用链", "多TTS故障转移", "TTS故障转移", "语音失败备用",
+        "TTS容灾", "备用语音切换", "voice_fallback_provider_ids", "voice_reply.fallback_provider_ids", "fallback_provider_ids",
+      ],
+      location: { next: "manage", tab: "models", modelsTab: "voice", root: "#modelWorkspace", targetField: "voice_fallback_provider_ids", selector: '[data-voice-field="voice_fallback_provider_ids"], #modelWorkspace' },
+    },
+    {
+      group: "models.surface",
+      groupTitle: "模型与连接 · 语音模型",
+      section: "voice",
+      sectionTitle: "语音备用模型顺序",
+      field: "voice_ja_fallback_provider_ids",
+      label: "日语语音备用模型顺序",
+      help: "日语主模型失败时先尝试这里的模型，再按通用备用顺序尝试（最多 5 个）。",
+      paths: [`${VOICE_CONFIG_GROUP}.voice_ja_fallback_provider_ids`, "voice_reply.ja_fallback_provider_ids"],
+      aliases: [
+        "日语语音备用模型顺序", "日语TTS故障转移", "日语语音备用链", "日语多TTS容灾",
+        "日语语音失败备用", "voice_ja_fallback_provider_ids", "voice_reply.ja_fallback_provider_ids", "ja_fallback_provider_ids",
+      ],
+      location: { next: "manage", tab: "models", modelsTab: "voice", root: "#modelWorkspace", targetField: "voice_ja_fallback_provider_ids", selector: '[data-voice-field="voice_ja_fallback_provider_ids"], #modelWorkspace' },
+    },
+    ...[
+      ["private", "私聊", "zh", "中文"], ["private", "私聊", "ja", "日语"], ["private", "私聊", "en", "英语"],
+      ["group", "群聊", "zh", "中文"], ["group", "群聊", "ja", "日语"], ["group", "群聊", "en", "英语"],
+    ].map(([ch, chLabel, lang, langLabel]) => {
+      const f = `voice_${ch}_${lang}_provider_id`;
+      const shortKey = `${ch}_${lang}_provider_id`;
+      return {
+        group: "models.surface",
+        groupTitle: "模型与连接 · 语音模型",
+        section: "voice",
+        sectionTitle: "私聊 / 群聊覆盖",
+        field: f,
+        label: `${chLabel} · ${langLabel} TTS`,
+        help: `可选，为${chLabel}的${langLabel}朗读单独指定 TTS；留空自动沿用语种与通用默认。`,
+        paths: [`${VOICE_CONFIG_GROUP}.${f}`, `voice_reply.${shortKey}`],
+        aliases: [`${chLabel}${langLabel}语音`, `${chLabel}${langLabel}TTS`, f, `voice_reply.${shortKey}`],
+        location: { next: "manage", tab: "models", modelsTab: "voice", root: "#modelWorkspace", targetField: f, selector: `[data-voice-field="${f}"], #modelWorkspace` },
+      };
+    }),
+    {
+      group: "models.surface",
+      groupTitle: "模型与连接 · 语音模型",
+      section: "voice",
       sectionTitle: "语音分渠道覆盖",
       field: "voice_channel_overrides",
       label: "语音分渠道覆盖（私聊 / 群聊按语种独立指定 TTS）",
@@ -8322,7 +9264,7 @@ window.CompanionModelsPage = (() => {
   const MODEL_SUBS = Object.freeze(["cfg", "pol"]);
   const MODEL_POL_MODES = Object.freeze(["kw", "peak", "refuse"]);
   return {
-    mount, unmount, selectTab, selectSub, focusTask, focusQuota, isDirty, isBusy, changedFields, saveBeforeLeave, discardChanges,
+    mount, unmount, selectTab, selectSub, focusTask, focusQuota, focusVoiceField, isDirty, isBusy, changedFields, saveBeforeLeave, discardChanges,
     MODEL_TABS: Object.freeze([...MODEL_TABS]),
     MODEL_SUBS,
     MODEL_POL_MODES,
