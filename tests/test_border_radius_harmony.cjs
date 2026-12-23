@@ -362,3 +362,84 @@ test('全站主界面零写死 px 圆角、零 calc() 幽灵小数、零裸 999p
   }
   assert.deepEqual(violations, [], '发现圆角规范违规：\n' + violations.join('\n'));
 });
+
+test('语音模型页严格 5 级同心圆角几何规范（扁平 BEM 嵌套防反同心守卫）', () => {
+  const tokensCss = stripComments(readHouseCss('tokens.css'));
+  const modelsCss = stripComments(readHouseCss('models-page.css'));
+  const modelsJs = fs.readFileSync(path.join(HOUSE_DIR, 'models-page.js'), 'utf8');
+
+  function extractRadiusToken(css, exactSel) {
+    const block = extractBlocks(css, exactSel);
+    assert.ok(block, `models-page.css 缺少预期选择器：${exactSel}`);
+    const m = block.match(/border-radius\s*:\s*([^;}\n]+)/);
+    assert.ok(m, `${exactSel} 必须显式声明 border-radius`);
+    return m[1].trim();
+  }
+
+  function resolveTokenPx(tokenExpr, modeMap) {
+    if (tokenExpr === '50%') return Infinity;
+    const m = tokenExpr.match(/var\(\s*(--[a-z0-9-]+)\s*\)/);
+    assert.ok(m, `非法圆角声明（非令牌）：${tokenExpr}`);
+    const tok = m[1];
+    if (tok === '--m-r') return Number.parseInt(modeMap['r-md'], 10);
+    if (tok === '--m-rs') return Number.parseInt(modeMap['r-sm'], 10);
+    const key = tok.slice(2);
+    assert.ok(modeMap[key], `tokens.css 缺少令牌 ${tok}`);
+    return Number.parseInt(modeMap[key], 10);
+  }
+
+  // 1. 扁平 BEM 显式嵌套图：每一对 [外层, 内层, 允许最大差值或严格小于] 必须在 sharp / standard / round 三档全部严格递减
+  const bemPairs = [
+    ['.model-voice>.model-card', '.model-vtabs button', 'L0 卡片 -> L1 语种卡'],
+    ['.model-voice>.model-card', '.model-voice-fb-box', 'L0 卡片 -> L1 备用列'],
+    ['.model-voice>.model-card', '.model-vmatrix', 'L0 卡片 -> L1 渠道矩阵'],
+    ['.model-voice>.model-card', '.model-voice-chain-bar', 'L0 卡片 -> L2 生效链路条'],
+    ['.model-voice-stickybar', '.model-voice-stickybar .model-switches', 'L0 吸顶条 -> L2 作用域轨'],
+    ['.model-voice-stickybar', '.model-voice-stickybar .button.small', 'L0 吸顶条 -> L2 按钮'],
+    ['.model-voice-stickybar .model-switches', '.model-voice-stickybar .model-switches button', 'L2 作用域轨 -> L3 作用域项'],
+    ['.model-vtabs button', '.model-voice-pill-tag', 'L1 语种卡 -> L3 跟随标签'],
+    ['.model-voice-chain-bar', '.model-voice-chain-node', 'L2 链路条 -> L3 链路节点'],
+    ['.model-voice-fb-box', '.model-voice-fb-tabs', 'L1 备用列 -> L2 分语种轨'],
+    ['.model-voice-fb-box', '.model-voice-fb-row', 'L1 备用列 -> L2 备用条目'],
+    ['.model-voice-fb-box', '.model-voice-fb-empty', 'L1 备用列 -> L2 空态槽'],
+    ['.model-voice-fb-tabs', '.model-voice-fb-tab', 'L2 分语种轨 -> L3 分语种项'],
+    ['.model-voice-fb-tab', '.model-voice-fb-tab-badge', 'L3 分语种项 -> L4 计数徽标'],
+    ['.model-voice-fb-row', '.model-voice-fb-rank', 'L2 备用条目 -> L4 序号标'],
+    ['.model-voice-fb-row', '.model-voice-fb-op', 'L2 备用条目 -> L3 幽灵图标钮'],
+    ['.model-voice-fb-row', '.model-voice-inline-link', 'L2 备用条目 -> L4 移除重复芯片'],
+    ['.model-vmatrix', '.model-vmatrix-clear', 'L1 渠道矩阵 -> L4 全部跟随钮'],
+  ];
+
+  // 2. 禁止 --r-pill 文本胶囊与 50% 序号圆圈回流
+  assert.doesNotMatch(extractRadiusToken(modelsCss, '.model-voice-pill-tag'), /--r-pill|999px|50%/);
+  assert.doesNotMatch(extractRadiusToken(modelsCss, '.model-voice-chain-node'), /--r-pill|999px|50%/);
+  assert.doesNotMatch(extractRadiusToken(modelsCss, '.model-voice-fb-rank'), /--r-pill|999px|50%/);
+
+  // 3. 禁止 .model-note 假输入框回流到 .model-voice-fb-box（反同心 12px > 8px 根因）
+  const fbCardSection = modelsJs.slice(
+    modelsJs.indexOf('function voiceFallbackCardMarkup'),
+    modelsJs.indexOf('function voicePane'),
+  );
+  assert.ok(fbCardSection.length > 200, '未能定位 voiceFallbackCardMarkup 模板段');
+  assert.equal(fbCardSection.includes('class="model-note"'), false,
+    'voiceFallbackCardMarkup / voiceLangFallbackCardMarkup 不得再嵌套 .model-note 边框假输入框，应使用无框 .model-voice-fb-desc');
+
+  // 4. 在 sharp / standard / round 三档下逐对校验严格同心递减（R_inner < R_outer）
+  for (const mode of ['sharp', 'standard', 'round']) {
+    const modeMap = parseRadiusMap(extractBlocks(tokensCss, `:root[data-radius="${mode}"]`));
+    for (const [outerSel, innerSel, label] of bemPairs) {
+      const outerPx = resolveTokenPx(extractRadiusToken(modelsCss, outerSel), modeMap);
+      const innerPx = resolveTokenPx(extractRadiusToken(modelsCss, innerSel), modeMap);
+      assert.ok(
+        innerPx < outerPx,
+        `[${mode}] 语音页扁平 BEM 反同心/等大挤压：${label} (${outerSel} ${outerPx}px -> ${innerSel} ${innerPx}px)`,
+      );
+    }
+    // 吸顶条精确同心校验：R_outer (r-lg) - pad (sp-2=8px) === R_inner (r-sm) 在 standard 档精确相等
+    if (mode === 'standard') {
+      const barPx = resolveTokenPx(extractRadiusToken(modelsCss, '.model-voice-stickybar'), modeMap);
+      const ctrlPx = resolveTokenPx(extractRadiusToken(modelsCss, '.model-voice-stickybar .button.small'), modeMap);
+      assert.equal(barPx - 8, ctrlPx, 'standard 档吸顶栏必须满足 16px - 8px = 8px 精确同心');
+    }
+  }
+});

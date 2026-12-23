@@ -4580,6 +4580,14 @@ window.CompanionModelsPage = (() => {
       v.bad = true; v.notice = fail(err, "语音服务连接测试未完成。");
     } finally { v.ttsBusy = false; v.ttsTesting = false; if (current(ticket, s)) render(); } }
 
+  const VOICE_FB_ICONS = {
+    grip: '<svg class="model-voice-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="5" r="1"/><circle cx="9" cy="12" r="1"/><circle cx="9" cy="19" r="1"/><circle cx="15" cy="5" r="1"/><circle cx="15" cy="12" r="1"/><circle cx="15" cy="19" r="1"/></svg>',
+    up: '<svg class="model-voice-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 19V5"/><path d="m5 12 7-7 7 7"/></svg>',
+    down: '<svg class="model-voice-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14"/><path d="m19 12-7 7-7-7"/></svg>',
+    remove: '<svg class="model-voice-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>',
+    warn: '<svg class="model-voice-ic is-warn" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>',
+  };
+
   function voiceFallbackInnerMarkup(v, which, { title, emptyText }) {
     const isLang = VOICE_FALLBACK_LANGS.includes(which);
     const list = voiceFallbackList(v, which);
@@ -4603,18 +4611,25 @@ window.CompanionModelsPage = (() => {
           const item = loadedMap.get(pid);
           const display = item ? [item.id, item.model, item.voice].filter(Boolean).join(" · ") : pid;
           const dupPrimary = primaryIds.has(pid);
+          const canDrag = !disabled && list.length > 1;
           return `<li class="model-voice-fb-row${dupPrimary ? " is-dup" : ""}" draggable="${disabled ? "false" : "true"}" data-voice-fb-row="${esc(which)}" data-voice-fb-index="${idx}">
-            <span class="model-voice-fb-rank">${idx + 1}</span>
-            <span class="model-voice-fb-info">
-              <strong title="${esc(display)}">${esc(display)}</strong>
-              <small>${esc(pid)}${item ? "" : " · 未在当前 TTS 列表"}</small>
-              ${dupPrimary ? `<em class="model-voice-fb-dupwarn">与当前主模型相同，故障时会自动跳过 <button type="button" class="model-voice-inline-link" data-voice-fb-remove="${esc(which)}" data-voice-fb-index="${idx}" ${disabled ? "disabled" : ""}>移除重复</button></em>` : ""}
-            </span>
-            <span class="model-voice-fb-ops">
-              <button type="button" class="model-voice-fb-op" data-voice-fb-move="up" data-voice-fb-which="${esc(which)}" data-voice-fb-index="${idx}" aria-label="上移" title="上移" ${disabled || idx === 0 ? "disabled" : ""}>↑</button>
-              <button type="button" class="model-voice-fb-op" data-voice-fb-move="down" data-voice-fb-which="${esc(which)}" data-voice-fb-index="${idx}" aria-label="下移" title="下移" ${disabled || idx === list.length - 1 ? "disabled" : ""}>↓</button>
-              <button type="button" class="model-voice-fb-op is-remove" data-voice-fb-remove="${esc(which)}" data-voice-fb-index="${idx}" aria-label="移除" title="移除" ${disabled ? "disabled" : ""}>×</button>
-            </span>
+            <div class="model-voice-fb-main">
+              <span class="model-voice-fb-handle${canDrag ? "" : " is-static"}" aria-hidden="true" title="${canDrag ? "拖拽调整顺序" : ""}">${VOICE_FB_ICONS.grip}</span>
+              <span class="model-voice-fb-rank" aria-hidden="true">${idx + 1}</span>
+              <span class="model-voice-fb-info">
+                <strong title="${esc(display)}">${esc(display)}</strong>
+                <small>${esc(pid)}${item ? "" : " · 未在当前 TTS 列表"}</small>
+              </span>
+              <span class="model-voice-fb-ops">
+                <button type="button" class="model-voice-fb-op" data-voice-fb-move="up" data-voice-fb-which="${esc(which)}" data-voice-fb-index="${idx}" aria-label="上移" title="上移" ${disabled || idx === 0 ? "disabled" : ""}>${VOICE_FB_ICONS.up}</button>
+                <button type="button" class="model-voice-fb-op" data-voice-fb-move="down" data-voice-fb-which="${esc(which)}" data-voice-fb-index="${idx}" aria-label="下移" title="下移" ${disabled || idx === list.length - 1 ? "disabled" : ""}>${VOICE_FB_ICONS.down}</button>
+                <button type="button" class="model-voice-fb-op is-remove" data-voice-fb-remove="${esc(which)}" data-voice-fb-index="${idx}" aria-label="移除" title="移除" ${disabled ? "disabled" : ""}>${VOICE_FB_ICONS.remove}</button>
+              </span>
+            </div>
+            ${dupPrimary ? `<div class="model-voice-fb-dupbar">
+              <em class="model-voice-fb-dupwarn">${VOICE_FB_ICONS.warn}<span>与当前主模型相同，故障时会自动跳过</span></em>
+              <button type="button" class="model-voice-inline-link" data-voice-fb-remove="${esc(which)}" data-voice-fb-index="${idx}" ${disabled ? "disabled" : ""}>移除重复</button>
+            </div>` : ""}
           </li>`;
         }).join("")}</ol>`
       : `<p class="model-voice-fb-empty">${esc(emptyText)}</p>`;
@@ -4641,24 +4656,26 @@ window.CompanionModelsPage = (() => {
   function voiceFallbackCardMarkup(v, which) {
     const fieldName = voiceFallbackFieldName(which);
     const title = "通用语音备用模型顺序";
-    const help = "主 TTS 失败或超时时依次尝试；若语种专属备用未配置或全部失败，则顺次尝试这里的通用备用（最多 5 个）。";
+    const help = "主引擎失败或超时时依次尝试；若语种专属备用未配置或全部失败，则顺次接管（最多 5 个）。";
     const list = voiceFallbackList(v, which);
     const disabled = v.busy || v.loading || v.pending;
     const windowOverrides = new Set(v.data?.window_override_fields || []);
     const isWinOverridden = v.layer === "window" && windowOverrides.has(fieldName);
     return `<section class="model-voice-fb-box" data-voice-fb-picker="general" data-voice-field="${fieldName}">
       <div class="model-voice-fb-head">
-        <div>
-          <h4>${title}${isWinOverridden ? ' <span class="model-tag a">窗口覆盖</span>' : ""}</h4>
-          <p class="model-note">${help}</p>
+        <h4>通用备用顺位${isWinOverridden ? ' <span class="model-tag a">窗口覆盖</span>' : ""}</h4>
+        <div class="model-voice-fb-head-meta">
+          <span class="model-voice-fb-count" data-voice-fb-count="general">${list.length} / ${VOICE_MAX_FALLBACKS}</span>
+          ${isWinOverridden ? `<button type="button" class="button small" data-voice-reset-field="${fieldName}" ${disabled ? "disabled" : ""}>恢复跟随角色</button>` : ""}
         </div>
-        <span class="model-voice-fb-count" data-voice-fb-count="general">${list.length} / ${VOICE_MAX_FALLBACKS}</span>
-        ${isWinOverridden ? `<button type="button" class="button small" data-voice-reset-field="${fieldName}" ${disabled ? "disabled" : ""}>恢复跟随角色</button>` : ""}
       </div>
-      ${voiceFallbackInnerMarkup(v, "general", {
-        title,
-        emptyText: "暂未配置备用模型，主引擎失败时将直接退回文字",
-      })}
+      <p class="model-voice-fb-desc">${help}</p>
+      <div class="model-voice-fb-panel">
+        ${voiceFallbackInnerMarkup(v, "general", {
+          title,
+          emptyText: "暂未配置备用模型，主引擎失败时将直接退回文字",
+        })}
+      </div>
     </section>`;
   }
 
@@ -4670,7 +4687,6 @@ window.CompanionModelsPage = (() => {
     const which = VOICE_FALLBACK_LANGS.includes(activeLang.k) ? activeLang.k : "zh";
     const langName = activeLang.n || ({ zh: "中文", ja: "日语", en: "英语" }[which] || which);
     const fieldName = voiceFallbackFieldName(which);
-    const list = voiceFallbackList(v, which);
     const disabled = v.busy || v.loading || v.pending;
     const windowOverrides = new Set(v.data?.window_override_fields || []);
     const isWinOverridden = v.layer === "window" && windowOverrides.has(fieldName);
@@ -4685,14 +4701,13 @@ window.CompanionModelsPage = (() => {
     }).join("")}</div>`;
     return `<section class="model-voice-fb-box model-voice-fb-lang-box" data-voice-fb-lang-panel data-voice-fb-picker="${esc(which)}" data-voice-field="${esc(fieldName)}">
       <div class="model-voice-fb-head">
-        <div>
-          <h4>分语种专属备用顺序${isWinOverridden ? ' <span class="model-tag a">窗口覆盖</span>' : ""}</h4>
-          <p class="model-note">${esc(langName)}主模型失败时优先尝试这里的模型，再按左侧通用备用顺序尝试（最多 ${VOICE_MAX_FALLBACKS} 个）。</p>
+        <h4>分语种专属备用${isWinOverridden ? ' <span class="model-tag a">窗口覆盖</span>' : ""}</h4>
+        <div class="model-voice-fb-head-meta">
+          ${tabsMarkup}
+          ${isWinOverridden ? `<button type="button" class="button small" data-voice-reset-field="${esc(fieldName)}" ${disabled ? "disabled" : ""}>恢复跟随角色</button>` : ""}
         </div>
-        <span class="model-voice-fb-count" data-voice-fb-count="${esc(which)}">${list.length} / ${VOICE_MAX_FALLBACKS}</span>
-        ${isWinOverridden ? `<button type="button" class="button small" data-voice-reset-field="${esc(fieldName)}" ${disabled ? "disabled" : ""}>恢复跟随角色</button>` : ""}
       </div>
-      ${tabsMarkup}
+      <p class="model-voice-fb-desc">${esc(langName)}主模型失败时优先按此顺位尝试，全部失败后再回落左侧通用备用（每语种最多 ${VOICE_MAX_FALLBACKS} 个）。</p>
       <div class="model-voice-fb-panel" role="tabpanel" data-voice-fb-tabpanel="${esc(which)}">
         ${voiceFallbackInnerMarkup(v, which, {
           title: `${langName}语音备用模型顺序`,
@@ -4745,7 +4760,7 @@ window.CompanionModelsPage = (() => {
       }
       if (e.source === "default") {
         const provider = providers.find(p => p.id === e.primary);
-        return `跟随通用 TTS（${esc(provider ? providerLabel(provider) : e.primary)}）`;
+        return esc(provider ? providerLabel(provider) : e.primary);
       }
       return "跟随 AstrBot 当前会话的语音服务";
     };
@@ -4783,11 +4798,11 @@ window.CompanionModelsPage = (() => {
       <div class="model-voice-sticky-actions">
         ${v.layer === "window" && windowOverrideCount > 0 ? `<button type="button" class="button small" data-voice-reset-window ${disabled ? "disabled" : ""}>恢复跟随角色默认</button>` : ""}
         ${isDirtyNow && !v.pending ? `<button type="button" class="button small" data-voice-discard ${disabled ? "disabled" : ""}>放弃改动</button>` : ""}
-        <button type="button" class="button small primary" data-voice-save ${disabled || v.stale || !isDirtyNow ? "disabled" : ""}>保存语音配置</button>
         ${v.pending ? '<button type="button" class="button small" data-voice-retry>核对原保存结果</button>' : ""}
         ${v.stale ? '<button type="button" class="button small" data-voice-rebase>按当前版本继续</button>' : ""}
         <button type="button" class="button small" data-go="manage" data-manage="expression" data-manage-subtab="voice">语音朗读策略 ↗</button>
         <button type="button" class="button small" data-voice-refresh ${v.loading || v.busy ? "disabled" : ""}>刷新</button>
+        <button type="button" class="button small primary" data-voice-save ${disabled || v.stale || !isDirtyNow ? "disabled" : ""}>保存语音配置</button>
       </div>
     </div>`;
 
@@ -4892,7 +4907,7 @@ window.CompanionModelsPage = (() => {
           <span class="model-tag ${!defaultLoaded ? "r" : defaultBind ? "g" : "n"}">${!defaultLoaded ? "未加载" : defaultBind ? "已配置" : "跟随 AstrBot 会话"}</span>
           ${v.layer === "window" && windowOverrides.has("voice_provider_id") ? `<button type="button" class="button small" data-voice-reset-field="voice_provider_id" ${disabled ? "disabled" : ""}>恢复跟随角色</button>` : ""}
         </div>
-        <p class="model-note">中、日、英留空时都会自动继承这里的通用 TTS 扩展；平时换声线只需改这里一处，无需逐个语种重复修改。</p>
+        <p class="model-voice-fb-desc">中、日、英留空时都会自动继承这里的通用 TTS 扩展；平时换声线只需改这里一处，无需逐个语种重复修改。</p>
         <div class="model-vbar"><label class="model-fd"><span class="model-cap">通用 TTS 扩展 <em>当各语种未单独指定时生效</em></span>
           <select data-voice-default-provider data-voice-field="voice_provider_id" ${disabled ? "disabled" : ""}>
             <option value="">跟随 AstrBot 当前会话的语音服务</option>
@@ -4931,7 +4946,7 @@ window.CompanionModelsPage = (() => {
       </div>
       <div class="model-card model-voice-fallback-card" data-voice-fallback-card>
         <div class="model-phead"><div class="model-grow"><span class="model-eb">故障转移与容灾</span><h3>语音备用模型顺序</h3></div>
-          <span class="model-tag n">支持拖拽与上下排序</span></div>
+          <span class="model-tag n model-voice-drag-tag">${VOICE_FB_ICONS.grip}<span>支持拖拽与上下排序</span></span></div>
         <div class="model-voice-fb-grid">
           ${voiceFallbackCardMarkup(v, "general")}
           ${voiceLangFallbackCardMarkup(v)}

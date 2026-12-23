@@ -349,13 +349,33 @@ test("SSOT voice fallback picker in models/voice browser E2E (desktop 1440x900 +
     await generalPicker.waitFor({ state: "visible", timeout: 15000 });
     await page.waitForTimeout(200);
 
-    // 1. Verify Scheme 1 two-column desktop grid + initial synced active tab (zh) + 3 pill tabs!
+    // 1. Verify Scheme 1 two-column desktop grid + pixel-aligned headers, rows & addbars!
     const gridRect = await frame.locator(".model-voice-fb-grid").evaluate(grid => {
-      const boxes = [...grid.querySelectorAll(".model-voice-fb-box")].map(el => el.getBoundingClientRect());
-      return { leftTop: Math.round(boxes[0].top), rightTop: Math.round(boxes[1].top), rightLeft: Math.round(boxes[1].left), leftRight: Math.round(boxes[0].right) };
+      const boxes = [...grid.querySelectorAll(".model-voice-fb-box")];
+      const b0 = boxes[0].getBoundingClientRect();
+      const b1 = boxes[1].getBoundingClientRect();
+      const h0 = boxes[0].querySelector(".model-voice-fb-head").getBoundingClientRect();
+      const h1 = boxes[1].querySelector(".model-voice-fb-head").getBoundingClientRect();
+      const a0 = boxes[0].querySelector(".model-voice-fb-addbar").getBoundingClientRect();
+      const a1 = boxes[1].querySelector(".model-voice-fb-addbar").getBoundingClientRect();
+      const addSel = boxes[0].querySelector(".model-voice-fb-addbar select").getBoundingClientRect();
+      const addBtn = boxes[0].querySelector(".model-voice-fb-addbar button").getBoundingClientRect();
+      return {
+        leftTop: b0.top, rightTop: b1.top, rightLeft: b1.left, leftRight: b0.right,
+        leftHeadH: h0.height, rightHeadH: h1.height,
+        leftAddbarTop: a0.top, rightAddbarTop: a1.top,
+        addSelH: addSel.height, addBtnH: addBtn.height,
+        rightDupCount: boxes[1].querySelectorAll("[data-voice-fb-count]").length,
+        hasDragHandle: boxes[0].querySelectorAll(".model-voice-fb-handle svg").length,
+      };
     });
-    assert.ok(Math.abs(gridRect.leftTop - gridRect.rightTop) <= 4, "general & per-language fallback cards sit side-by-side on desktop");
+    assert.ok(Math.abs(gridRect.leftTop - gridRect.rightTop) <= 1, "general & per-language fallback cards align top pixel-for-pixel");
     assert.ok(gridRect.rightLeft >= gridRect.leftRight - 2, "per-language fallback card sits to the right of general fallback card");
+    assert.ok(Math.abs(gridRect.leftHeadH - gridRect.rightHeadH) <= 1, `column headers must align in height (left=${gridRect.leftHeadH}, right=${gridRect.rightHeadH})`);
+    assert.ok(Math.abs(gridRect.leftAddbarTop - gridRect.rightAddbarTop) <= 1, `bottom addbars must align horizontally pixel-for-pixel (left=${gridRect.leftAddbarTop}, right=${gridRect.rightAddbarTop})`);
+    assert.ok(Math.abs(gridRect.addSelH - gridRect.addBtnH) <= 1, `addbar select & button must share exact height (select=${gridRect.addSelH}, btn=${gridRect.addBtnH})`);
+    assert.equal(gridRect.rightDupCount, 0, "right column must NOT render duplicate n/5 counter badge");
+    assert.equal(gridRect.hasDragHandle, 3, "every fallback row must display a Lucide grip drag handle");
 
     assert.equal(await langPanel.getAttribute("data-voice-fb-picker"), "zh", "right column auto-syncs to active role language (zh)");
     assert.equal(await langPanel.locator('[data-voice-fb-tab="zh"]').getAttribute("aria-selected"), "true");
@@ -388,6 +408,64 @@ test("SSOT voice fallback picker in models/voice browser E2E (desktop 1440x900 +
     await langPanel.locator('[data-voice-fb-add="zh"]').selectOption("EdgeTTS_Fallback");
     assert.equal(await langPanel.locator('[data-voice-fb-tab-count="zh"]').textContent(), "2/5");
     assert.match(await langPanel.locator(".model-voice-fb-row").nth(0).textContent(), /与当前主模型相同/);
+    // Pixel-for-pixel horizontal alignment of Row #1, Row #2, and bottom addbars when BOTH columns have rows!
+    const rowAlign = await frame.locator(".model-voice-fb-grid").evaluate(grid => {
+      const [leftBox, rightBox] = [...grid.querySelectorAll(".model-voice-fb-box")];
+      const lRows = [...leftBox.querySelectorAll(".model-voice-fb-row")].map(el => el.getBoundingClientRect());
+      const rRows = [...rightBox.querySelectorAll(".model-voice-fb-row")].map(el => el.getBoundingClientRect());
+      const lAdd = leftBox.querySelector(".model-voice-fb-addbar").getBoundingClientRect();
+      const rAdd = rightBox.querySelector(".model-voice-fb-addbar").getBoundingClientRect();
+      return {
+        row0Diff: Math.abs(lRows[0].top - rRows[0].top),
+        row1Diff: Math.abs(lRows[1].top - rRows[1].top),
+        addbarDiff: Math.abs(lAdd.top - rAdd.top),
+        lRow0Top: lRows[0].top, rRow0Top: rRows[0].top,
+        lRow1Top: lRows[1].top, rRow1Top: rRows[1].top,
+        lAddTop: lAdd.top, rAddTop: rAdd.top,
+      };
+    });
+    assert.ok(rowAlign.row0Diff <= 1, `Row #1 tops must align pixel-for-pixel: ${JSON.stringify(rowAlign)}`);
+    assert.ok(rowAlign.row1Diff <= 1, `Row #2 tops must align pixel-for-pixel: ${JSON.stringify(rowAlign)}`);
+    assert.ok(rowAlign.addbarDiff <= 1, `Bottom addbars must align pixel-for-pixel: ${JSON.stringify(rowAlign)}`);
+    // Computed 5-tier concentric border-radius & footer typography verification in real Chromium!
+    const geomCheck = await frame.locator("body").evaluate(() => {
+      const rad = sel => Number.parseFloat(getComputedStyle(document.querySelector(sel)).borderTopLeftRadius);
+      const fs = sel => Number.parseFloat(getComputedStyle(document.querySelector(sel)).fontSize);
+      return {
+        stickybar: rad(".model-voice-stickybar"),
+        stickyBtn: rad(".model-voice-stickybar .button.small"),
+        card: rad(".model-voice > .model-card"),
+        fbBox: rad(".model-voice-fb-box"),
+        fbTabs: rad(".model-voice-fb-tabs"),
+        fbTab: rad(".model-voice-fb-tab"),
+        fbTabBadge: rad(".model-voice-fb-tab-badge"),
+        fbRow: rad(".model-voice-fb-row"),
+        fbRank: rad(".model-voice-fb-rank"),
+        fbOp: rad(".model-voice-fb-op"),
+        vtab: rad(".model-vtabs button"),
+        pillTag: rad(".model-voice-pill-tag"),
+        chainBar: rad(".model-voice-chain-bar"),
+        chainNode: rad(".model-voice-chain-node"),
+        sampleFs: fs(".model-vfoot .model-sample"),
+        disclaimerFs: fs(".model-vfoot .model-note"),
+      };
+    });
+    assert.equal(geomCheck.stickybar, 16, `stickybar radius must be 16px (${JSON.stringify(geomCheck)})`);
+    assert.equal(geomCheck.stickyBtn, 8, `stickybar button radius must be 8px (16 - 8 = 8 concentric)`);
+    assert.equal(geomCheck.card, 16);
+    assert.equal(geomCheck.fbBox, 12);
+    assert.equal(geomCheck.fbTabs, 8);
+    assert.equal(geomCheck.fbTab, 6);
+    assert.equal(geomCheck.fbTabBadge, 4);
+    assert.equal(geomCheck.fbRow, 8);
+    assert.equal(geomCheck.fbOp, 6);
+    assert.equal(geomCheck.fbRank, 4);
+    assert.equal(geomCheck.vtab, 12);
+    assert.equal(geomCheck.pillTag, 6);
+    assert.equal(geomCheck.chainBar, 8);
+    assert.equal(geomCheck.chainNode, 6);
+    assert.ok(geomCheck.disclaimerFs < geomCheck.sampleFs,
+      `footer disclaimer font (${geomCheck.disclaimerFs}px) must be smaller than sample (${geomCheck.sampleFs}px)`);
     // Top live effective chain preview reflects zh-specific fallback BEFORE universal fallback!
     assert.match(await frame.locator("[data-voice-effective-chain]").textContent(), /1\. EdgeTTS_Fallback[\s\S]*中文专属/);
     // 1-click "移除重复" removes zh primary duplicate cleanly!
@@ -599,10 +677,12 @@ test("SSOT voice fallback picker in models/voice browser E2E (desktop 1440x900 +
         else document.documentElement.dataset.motion = prevMotion;
         return res;
       };
-      const light = measure("courtyard");
-      const dark = measure("night");
+      const results = {};
+      for (const theme of ["courtyard", "dawn", "dusk", "night", "walnut", "contrast"]) {
+        results[theme] = measure(theme);
+      }
       document.documentElement.dataset.theme = "courtyard";
-      return { light, dark };
+      return results;
     });
     for (const [mode, metrics] of Object.entries(contrastCheck)) {
       for (const [label, info] of Object.entries(metrics)) {
