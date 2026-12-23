@@ -172,10 +172,17 @@ from .astrbot_host.private_turn_lifecycle import (
     is_soft_barge_in_aborted,
 )
 from .astrbot_host.core_reply_steering import is_steering_aborted
+from .astrbot_host.astrbot_compat import (
+    inspect_active_host_turn,
+    is_host_session_lock_held,
+    resolve_active_host_turn,
+    stop_active_host_turn,
+)
 from .astrbot_host.core_reply_followup_guard import (
     SUPERSEDED_GROUP_REASONS,
     CoreReplyFollowUpGuard,
     event_requires_media_serialization,
+    event_umo,
 )
 from .astrbot_host.event_routing import (
     COMPANION_INTAKE_PRIORITY, competing_command_handler, suppress_default_reply,
@@ -1120,28 +1127,241 @@ class PrivateCompanionV2StagingPlugin(Star):
             logger.warning("[CompanionV2] 私聊兜底提示发送失败 event_ref=%s error_type=%s",
                            prepared.get("event_ref"), type(error).__name__)
 
-    @staticmethod
-    def _watch_core_handoff_delay(event, event_ref, *, timeout_seconds=60):
+    _CORE_HANDOFF_HARD_STALL_SECONDS = 180.0
+
+    def _host_context(self):
+        staging_ctx = getattr(getattr(self, "staging", None), "context", None)
+        if staging_ctx is not None:
+            return staging_ctx
+        own_ctx = getattr(self, "context", None)
+        if own_ctx is not None:
+            return own_ctx
+        guard = getattr(self, "_core_followup_guard", None)
+        return getattr(guard, "_host_context", None)
+
+    def _watch_core_handoff_delay(
+        self,
+        event,
+        event_ref,
+        *,
+        timeout_seconds=60,
+        hard_stall_seconds=None,
+    ):
         owner = asyncio.current_task()
         if owner is None:
             return
         admitted = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+        loop = asyncio.get_running_loop()
+        check_interval = max(0.0, float(timeout_seconds))
+        stall_ceiling = (
+            max(0.0, float(hard_stall_seconds))
+            if hard_stall_seconds is not None
+            else max(self._CORE_HANDOFF_HARD_STALL_SECONDS, check_interval * 3.0)
+        )
+        stop_grace_seconds = (
+            min(5.0, max(0.05, check_interval))
+            if check_interval > 0
+            else 0.05
+        )
+        watch_started = loop.time()
+        active_handle: list[asyncio.TimerHandle | None] = [None]
+        control_tasks = self.__dict__.setdefault("_handoff_watchdog_tasks", set())
+        tracker: dict[str, Any] = {
+            "turn_key": None,
+            "last_sig": None,
+            "last_progress_mono": watch_started,
+            "progress_observed": False,
+            "logged_waiting_key": None,
+            "stop_stage": 0,
+            "stop_requested_at": None,
+            "seen_prior_turn": False,
+            "unblocked_since": None,
+        }
 
-        def expire():
+        def schedule(delay: float) -> None:
+            if owner.done() or getattr(owner, "cancelling", lambda: 0)():
+                return
+            if active_handle[0] is not None:
+                active_handle[0].cancel()
+            active_handle[0] = loop.call_later(max(0.0, delay), expire)
+
+        def fail_stalled(*, reason_detail: str = "", lock_held: bool | None = None) -> None:
             state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
-            get_result = getattr(event, "get_result", None)
-            if (owner.done() or getattr(owner, "cancelling", lambda: 0)() or event.is_stopped()
-                    or getattr(event, "_has_send_oper", False) or getattr(event, "call_llm", False)
-                    or not isinstance(state, dict) or state is not admitted or state.get("_core_request_seen")
-                    or state.get("send_attempts") or (callable(get_result) and get_result() is not None)):
+            if not isinstance(state, dict) or state is not admitted:
                 return
             state["_core_handoff_timeout"] = True
-            logger.warning("[CompanionV2] 私聊交接等待超时 event_ref=%s seconds=%s code=core_pipeline_stalled",
-                           event_ref, timeout_seconds)
+            if reason_detail:
+                state["_core_handoff_timeout_detail"] = reason_detail
+            if lock_held is not None:
+                state["_core_handoff_session_lock_held"] = lock_held
+            logger.warning(
+                "[CompanionV2] 私聊交接等待超时 event_ref=%s seconds=%s code=core_pipeline_stalled "
+                "detail=%s suspected_session_lock_wait=%s",
+                event_ref,
+                timeout_seconds,
+                reason_detail or "handoff_timeout",
+                "unknown" if lock_held is None else str(bool(lock_held)).lower(),
+            )
             owner.cancel()
 
-        handle = asyncio.get_running_loop().call_later(timeout_seconds, expire)
-        owner.add_done_callback(lambda _: handle.cancel())
+        def expire() -> None:
+            active_handle[0] = None
+            state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+            get_result = getattr(event, "get_result", None)
+            if (
+                owner.done()
+                or getattr(owner, "cancelling", lambda: 0)()
+                or event.is_stopped()
+                or getattr(event, "_has_send_oper", False)
+                or getattr(event, "call_llm", False)
+                or event.get_extra("_follow_up_captured")
+                or not isinstance(state, dict)
+                or state is not admitted
+                or state.get("_core_request_seen")
+                or state.get("send_attempts")
+                or (callable(get_result) and get_result() is not None)
+            ):
+                return
+
+            now = loop.time()
+            umo = event_umo(event)
+            prior_turn, prior_runner = resolve_active_host_turn(
+                umo, context=self._host_context(), exclude_event=event,
+            )
+
+            if prior_turn is None and prior_runner is None:
+                if tracker["seen_prior_turn"]:
+                    if tracker["unblocked_since"] is None:
+                        tracker["unblocked_since"] = now
+                        tracker["turn_key"] = None
+                        tracker["stop_stage"] = 0
+                        tracker["stop_requested_at"] = None
+                        schedule(check_interval if check_interval > 0 else stop_grace_seconds)
+                        return
+                    if (now - tracker["unblocked_since"]) + 1e-6 < check_interval:
+                        schedule(check_interval - (now - tracker["unblocked_since"]))
+                        return
+                lock_held = is_host_session_lock_held(umo)
+                detail = "suspected_session_lock_wait" if lock_held else "no_active_prior_turn"
+                fail_stalled(reason_detail=detail, lock_held=lock_held)
+                return
+
+            tracker["seen_prior_turn"] = True
+            tracker["unblocked_since"] = None
+            info = inspect_active_host_turn(prior_turn, prior_runner)
+            turn_key = info["turn_id"]
+            sig = info["progress_signature"]
+
+            if tracker["turn_key"] != turn_key:
+                tracker["turn_key"] = turn_key
+                tracker["last_sig"] = sig
+                tracker["last_progress_mono"] = watch_started if tracker["logged_waiting_key"] is None else now
+                tracker["progress_observed"] = False
+                tracker["stop_stage"] = 0
+                tracker["stop_requested_at"] = None
+            elif sig != tracker["last_sig"]:
+                tracker["last_sig"] = sig
+                tracker["last_progress_mono"] = now
+                tracker["progress_observed"] = True
+
+            observed_idle = max(0.0, now - tracker["last_progress_mono"])
+            explicit_idle = info["idle_seconds"]
+            elapsed = info["elapsed_seconds"]
+            if explicit_idle is not None:
+                effective_idle = (
+                    min(explicit_idle, observed_idle)
+                    if tracker["progress_observed"]
+                    else explicit_idle
+                )
+            elif elapsed is not None:
+                effective_idle = (
+                    observed_idle
+                    if tracker["progress_observed"]
+                    else max(elapsed, observed_idle)
+                )
+            else:
+                effective_idle = observed_idle
+
+            elapsed_str = f"{elapsed:.1f}s" if elapsed is not None else "unknown"
+
+            if effective_idle < stall_ceiling:
+                if tracker["logged_waiting_key"] != turn_key:
+                    tracker["logged_waiting_key"] = turn_key
+                    logger.info(
+                        "[CompanionV2] 私聊消息正在排队等待在途前置轮次完成，暂不判为交接卡死 "
+                        "event_ref=%s prior_turn_id=%s prior_elapsed=%s prior_idle_s=%.1f waited_s=%.1f",
+                        event_ref,
+                        turn_key,
+                        elapsed_str,
+                        effective_idle,
+                        now - watch_started,
+                    )
+                remaining_to_stall = max(0.01, stall_ceiling - effective_idle)
+                next_delay = (
+                    min(check_interval, remaining_to_stall)
+                    if check_interval > 0
+                    else remaining_to_stall
+                )
+                schedule(next_delay)
+                return
+
+            if tracker["stop_stage"] == 0:
+                action = stop_active_host_turn(
+                    prior_turn, prior_runner, force_cancel=False, pending_tasks=control_tasks,
+                )
+                if action is not None:
+                    tracker["stop_stage"] = 2 if action.endswith(".cancel") else 1
+                    tracker["stop_requested_at"] = now
+                    logger.warning(
+                        "[CompanionV2] 私聊前置轮次疑似硬卡死，尝试停止以解锁会话 "
+                        "event_ref=%s prior_turn_id=%s prior_elapsed=%s prior_idle_s=%.1f "
+                        "ceiling_s=%.1f action=%s",
+                        event_ref,
+                        turn_key,
+                        elapsed_str,
+                        effective_idle,
+                        stall_ceiling,
+                        action,
+                    )
+                    schedule(stop_grace_seconds)
+                    return
+                fail_stalled(reason_detail=f"prior_turn_unstoppable:{turn_key}", lock_held=True)
+                return
+
+            if tracker["stop_stage"] == 1:
+                action = stop_active_host_turn(
+                    prior_turn, prior_runner, force_cancel=True, pending_tasks=control_tasks,
+                )
+                if action is not None:
+                    tracker["stop_stage"] = 2
+                    tracker["stop_requested_at"] = now
+                    logger.warning(
+                        "[CompanionV2] 私聊卡死前置轮次优雅停止未解锁，升级强制取消 "
+                        "event_ref=%s prior_turn_id=%s prior_elapsed=%s prior_idle_s=%.1f action=%s",
+                        event_ref,
+                        turn_key,
+                        elapsed_str,
+                        effective_idle,
+                        action,
+                    )
+                    schedule(stop_grace_seconds)
+                    return
+
+            if (
+                tracker["stop_requested_at"] is not None
+                and (now - tracker["stop_requested_at"]) + 1e-6 < stop_grace_seconds
+            ):
+                schedule(stop_grace_seconds - (now - tracker["stop_requested_at"]))
+                return
+            fail_stalled(reason_detail=f"prior_turn_cancel_unreleased:{turn_key}", lock_held=True)
+
+        def cleanup(_done_task) -> None:
+            if active_handle[0] is not None:
+                active_handle[0].cancel()
+                active_handle[0] = None
+
+        schedule(check_interval)
+        owner.add_done_callback(cleanup)
 
     async def _guard_passthrough_core_reply(self, event, *, event_ref="", channel=""):
         """Protect degraded AstrBot passthrough turns when they will enter core LLM."""
@@ -2966,7 +3186,12 @@ class PrivateCompanionV2StagingPlugin(Star):
                     )
                     if debounce_pending is not None:
                         debounce_pending.pending.rollback_source = rollback.aborted_event
+                        debounce_pending.pending.rollback_payload = rollback
                         debounce_manager = candidate_manager
+                    else:
+                        await lifecycle.wait_soft_rollback_exit(
+                            rollback, host_context=self._host_context(),
+                        )
             if debounce_pending is None:
                 debounce_pending = candidate_manager.reserve(
                     target_key,
@@ -3450,6 +3675,12 @@ class PrivateCompanionV2StagingPlugin(Star):
                         if debounced_entries is None:
                             status = "superseded"
                     if status == "ready" and debounced_entries:
+                        rollback_payload = getattr(debounce_pending.pending, "rollback_payload", None)
+                        if rollback_payload is not None:
+                            debounce_pending.pending.rollback_payload = None
+                            await self._private_turn_lifecycle().wait_soft_rollback_exit(
+                                rollback_payload, host_context=self._host_context(),
+                            )
                         debounced_attachments = tuple(debounce_pending.pending.attachments)
                         debounce_active_for_turn = (
                             real_text_debounce_enabled
@@ -3519,6 +3750,12 @@ class PrivateCompanionV2StagingPlugin(Star):
                                     pass
                 if status == "bypass":
                     pending_obj = debounce_pending.pending
+                    rollback_payload = getattr(pending_obj, "rollback_payload", None)
+                    if rollback_payload is not None:
+                        pending_obj.rollback_payload = None
+                        await self._private_turn_lifecycle().wait_soft_rollback_exit(
+                            rollback_payload, host_context=self._host_context(),
+                        )
                     has_carried_rollback = (
                         int(getattr(pending_obj, "rollback_count", 0) or 0) > 0
                         or len(pending_obj.entries) > 1
@@ -5026,6 +5263,9 @@ class PrivateCompanionV2StagingPlugin(Star):
         # declared. Installed last so it sees a round before the dispatch observer.
         install_core_reply_tool_guard(event, run_context)
         observe_core_agent_begin(event, run_context)
+        state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+        if isinstance(state, dict):
+            state["_core_agent_began"] = True
         followup_guard = getattr(self, "_core_followup_guard", None)
         if followup_guard is not None:
             followup_guard.mark_agent_begin(event)
