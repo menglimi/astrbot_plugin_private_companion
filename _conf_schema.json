@@ -1266,9 +1266,9 @@
       },
       "tool_max_times": {
         "description": "主动戳一戳工具单次最大连戳次数",
-        "hint": "控制角色主动调用戳一戳工具时单次允许连戳的上限（0 表示不限制，也可填 1–50；连戳较多时会自动放缓节拍防刷屏）。",
+        "hint": "控制角色主动调用戳一戳工具时单次允许连戳的上限（默认 5 下；可填 0 表示不限制，或填 1–50；连戳较多时会自动放缓节拍防刷屏）。",
         "type": "int",
-        "default": 0,
+        "default": 5,
         "minimum": 0,
         "maximum": 50
       },
@@ -1413,23 +1413,23 @@
       },
       "group_zone_c_temporal_elision_enabled": {
         "description": "群聊连续对话精简重复时空提示",
-        "hint": "默认开启。同一段连贯聊天里不再每轮重复塞入未变化的此刻时空与体感描写，减少角色反复念叨「大清早/深夜」等出戏口头禅。",
+        "hint": "默认关闭（可在「灵动升级」一键开启）。开启后，同一段连贯聊天里不再每轮重复塞入未变化的此刻时空与体感描写，减少角色反复念叨「大清早/深夜」等出戏口头禅。",
         "type": "bool",
-        "default": true,
+        "default": false,
         "config_view": "陪伴小屋",
         "invisible": true
       },
       "group_laya_peer_framing_enabled": {
         "description": "群聊 Laya 熟人同伴视角判断",
-        "hint": "默认开启。让 Laya 决策模型像群里的真实熟人而不是客服机器人一样判断是否该插话，减少机械捧哏和生硬抢答。",
+        "hint": "默认关闭（可在「灵动升级」一键开启）。开启后，让 Laya 决策模型像群里的真实熟人而不是客服机器人一样判断是否该插话，减少机械捧哏和生硬抢答。",
         "type": "bool",
-        "default": true,
+        "default": false,
         "config_view": "陪伴小屋",
         "invisible": true
       },
       "group_voluntary_silence_enabled": {
         "description": "允许群聊主模型主动选择安静旁听",
-        "hint": "默认关闭。开启后，在闲聊顺口插话或别人客套告别等非硬性提问场景下，允许主模型主动决定「算了不说了」保持安静，避免尬聊。",
+        "hint": "默认关闭（可在「灵动升级」一键开启）。开启后，在闲聊顺口插话或别人客套告别等非硬性提问场景下，允许主模型主动决定「算了不说了」保持安静，避免尬聊。",
         "type": "bool",
         "default": false,
         "config_view": "陪伴小屋",
@@ -1437,7 +1437,7 @@
       },
       "group_post_gen_freshness_gate_enabled": {
         "description": "群聊发前时效复检",
-        "hint": "默认关闭。开启后，如果生成期间群聊话题已经彻底翻篇或有人抢先答完，发送前会快速复核是否仍然贴合当下语境，避免迟到跑题。",
+        "hint": "默认关闭（可在「灵动升级」一键开启）。开启后，如果生成期间群聊话题已经彻底翻篇或有人抢先答完，发送前会快速复核是否仍然贴合当下语境，避免迟到跑题。",
         "type": "bool",
         "default": false,
         "config_view": "陪伴小屋",
@@ -1445,9 +1445,9 @@
       },
       "passive_cadence_opener_diversity_enabled": {
         "description": "对话开场句式自然防复读",
-        "hint": "默认开启。自动察觉角色最近几轮是否连续用相同开头起手（不依赖固定词表），轻柔引导换种自然接话方式。",
+        "hint": "默认关闭（可在「灵动升级」一键开启）。开启后，自动察觉角色最近几轮是否连续用相同开头起手（不依赖固定词表），轻柔引导换种自然接话方式。",
         "type": "bool",
-        "default": true,
+        "default": false,
         "config_view": "陪伴小屋",
         "invisible": true
       },

@@ -202,15 +202,24 @@ class SidecarSqliteAndSchemaTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("rules_enabled", schema["segmentation"]["items"])
         self.assertIs(schema["segmentation"]["items"]["rules_enabled"]["default"], True)
         # Updated poke & smart_pushed & new Wave 2 keys present with Chinese descriptions
+        # and zero-surprise legacy/OFF defaults for opt-in behavioral features
+        self.assertEqual(schema["poke"]["items"]["tool_max_times"]["default"], 5)
         self.assertEqual(schema["poke"]["items"]["tool_max_times"]["minimum"], 0)
         self.assertEqual(schema["poke"]["items"]["tool_max_times"]["maximum"], 50)
+        self.assertEqual(schema["runtime"]["items"]["group_auto_quote_policy"]["default"], "auto")
         self.assertIn("smart_pushed", schema["runtime"]["items"]["group_auto_quote_policy"]["options"])
-        for key in (
+        for opt_in_bool in (
             "group_zone_c_temporal_elision_enabled",
             "group_laya_peer_framing_enabled",
             "group_voluntary_silence_enabled",
             "group_post_gen_freshness_gate_enabled",
             "passive_cadence_opener_diversity_enabled",
+        ):
+            self.assertIn(opt_in_bool, schema["runtime"]["items"], f"Missing runtime schema key: {opt_in_bool}")
+            self.assertIs(schema["runtime"]["items"][opt_in_bool]["default"], False, f"{opt_in_bool} must default False")
+            self.assertTrue(schema["runtime"]["items"][opt_in_bool]["description"])
+            self.assertTrue(schema["runtime"]["items"][opt_in_bool]["hint"])
+        for key in (
             "diary_backfill_max_days",
             "qzone_life_publish_diary_lookback_days",
         ):
