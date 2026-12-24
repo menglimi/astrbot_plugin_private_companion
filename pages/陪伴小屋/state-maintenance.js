@@ -555,7 +555,7 @@ window.CompanionStateMaintenance = (() => {
       ${problem?`<p class="state-annual-problem" role="alert"><i data-lucide="triangle-alert" aria-hidden="true"></i>${e(problem)}</p>`:""}
       ${calendars.map((calendar,index)=>annualCalendarCard(calendar,index,e)).join("")}
       ${empty}
-      <details class="state-annual-advanced"${model?"":" open"}><summary>高级 · 原始数据</summary>
+      <details class="state-annual-advanced" data-collapsible-id="state.annual-advanced"${(!model || window.CompanionCollapsibleState?.isOpen?.("state.annual-advanced", false)) ? " open" : ""}><summary>高级 · 原始数据</summary>
         <p class="state-planning-note">上面的表单和这里是同一份数据，改动会互相同步。只有批量导入或粘贴已有数据时才需要直接编辑。</p>
         <label for="state-config-planning_annual_calendars"><span>年度日历原始数据（JSON 数组）</span><textarea id="state-config-planning_annual_calendars" data-state-field="planning_annual_calendars" rows="4" maxlength="${ANNUAL_BYTES_MAX}" spellcheck="false" placeholder="${e(definitions.planning_annual_calendars.placeholder)}">${e(raw)}</textarea></label>
         <p class="state-planning-note">每个年份一项：<code>schema</code> 为 <code>${ANNUAL_SCHEMA}</code>，日期用 <code>YYYY-MM-DD</code>。</p>
@@ -565,7 +565,7 @@ window.CompanionStateMaintenance = (() => {
     const location=weatherLocationParts(values.planning_weather_location);
     return `<div class="state-weather-location-fields">
       <label for="state-weather-location-name">角色所在地<input id="state-weather-location-name" data-state-weather-location="name" type="text" maxlength="64" autocomplete="address-level2" value="${e(location.name)}" placeholder="城市、区县或镇街"></label>
-      <details><summary>坐标与官方预警区域（可选）</summary><div class="state-weather-location-advanced">
+      <details data-collapsible-id="state.weather-location-advanced"${window.CompanionCollapsibleState?.openAttr ? window.CompanionCollapsibleState.openAttr("state.weather-location-advanced", false) : ""}><summary>坐标与官方预警区域（可选）</summary><div class="state-weather-location-advanced">
         <label for="state-weather-location-latitude">纬度<input id="state-weather-location-latitude" data-state-weather-location="latitude" type="number" min="-90" max="90" step="any" value="${e(location.latitude)}" placeholder="留空自动解析"></label>
         <label for="state-weather-location-longitude">经度<input id="state-weather-location-longitude" data-state-weather-location="longitude" type="number" min="-180" max="180" step="any" value="${e(location.longitude)}" placeholder="留空自动解析"></label>
         <label for="state-weather-alert-city">预警城市<input id="state-weather-alert-city" data-state-weather-location="alert_city" type="text" maxlength="64" value="${e(location.alert_city)}"></label>

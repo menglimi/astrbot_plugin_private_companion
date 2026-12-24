@@ -5737,7 +5737,7 @@ window.CompanionModelsPage = (() => {
         laya_gate: "通用 Laya 门控",
       };
     const diagnostic = (label, value, empty) => `<div><small>${label}</small><code>${value == null ? empty : esc(JSON.stringify(value, null, 2))}</code></div>`;
-    return `<ol class="model-laya-history">${events.map(event => {
+    return `<ol class="model-laya-history">${events.map((event, idx) => {
       const detail = event.decision ? JSON.stringify(event.decision, null, 2) : event.reason || event.reason_code || "无附加信息";
       const enabled = event.enabled_fields && typeof event.enabled_fields === "object"
         ? LAYA_DECISION_FIELDS.filter(([key]) => event.enabled_fields[key] === true).map(([, label]) => label) : null;
@@ -5759,7 +5759,8 @@ window.CompanionModelsPage = (() => {
         : turnState
           ? ` <span class="model-tag ${turnState === "unfinished" ? "a" : turnState === "complete" ? "g" : "n"}">turn_state=${esc(turnState)}</span>`
           : "";
-      return `<li data-state="${esc(event.status)}"><details><summary><span><strong>${esc(labels[event.status] || event.status)}${actionTag}</strong><small>${esc(time)} · ${esc(metaParts.join(" · "))}</small></span><b>${event.elapsed_ms == null ? "—" : esc(event.elapsed_ms) + " ms"}</b></summary><div><small>${esc(event.reason_code || "分类结果")}</small>${enabledMarkup}<code>${esc(detail)}</code>${diagnostics}</div></details></li>`;
+      const logDetailId = `models.laya-log:${event.id || event.event_id || event.observed_at || idx}`;
+      return `<li data-state="${esc(event.status)}"><details data-collapsible-id="${esc(logDetailId)}"${window.CompanionCollapsibleState?.openAttr ? window.CompanionCollapsibleState.openAttr(logDetailId, false) : ""}><summary><span><strong>${esc(labels[event.status] || event.status)}${actionTag}</strong><small>${esc(time)} · ${esc(metaParts.join(" · "))}</small></span><b>${event.elapsed_ms == null ? "—" : esc(event.elapsed_ms) + " ms"}</b></summary><div><small>${esc(event.reason_code || "分类结果")}</small>${enabledMarkup}<code>${esc(detail)}</code>${diagnostics}</div></details></li>`;
     }).join("")}</ol>`; }
   function layaContextMarkup() { const product = window.CompanionProduct, currentTarget = product?.target?.();
     if (!currentTarget) return "";
@@ -5789,6 +5790,9 @@ window.CompanionModelsPage = (() => {
       tone: rate >= 90 ? "g" : rate >= 60 ? "a" : "r",
     };
   }
+  function layaProxyBadgeMarkup(l) {
+    return layaProxyValue(l) ? '<span class="model-pill ok">经代理</span>' : '<span class="model-pill">直连</span>';
+  }
   function layaPane(s) { const l = s.laya, context = layaContextMarkup(); if (!l.data) return `<div class="model-subpane model-laya-pane">${context}<div class="model-card"><p class="model-empty">${esc(l.notice || "正在读取 Laya 配置…")}</p></div></div>`;
     const dirty = layaDirty(l), installed = l.data.package_installed, mode = l.draft?.mode || l.data.mode;
     const fmt = l.draft?.request_format || l.data.request_format;
@@ -5809,8 +5813,7 @@ window.CompanionModelsPage = (() => {
       : "Cloudflare Workers AI";
     /* 三段式：用途 / 留空=直连 / 示例，旁边再给一个一眼可见的状态徽章。 */
     const proxyHint = "可选，仅 Laya 判断请求使用；留空表示直连；示例 http://127.0.0.1:7890";
-    const proxyBadge = layaProxyValue(l)
-      ? '<span class="model-pill ok">经代理</span>' : '<span class="model-pill">直连</span>';
+    const proxyBadge = `<span data-laya-proxy-badge style="display:contents">${layaProxyBadgeMarkup(l)}</span>`;
     const activeAstrbotObj = astrbotProviders.find(p => p.id === (selectedAstrbotId || astrbotDefaultId));
     const activeModelKpi = mode === "astrbot"
       ? (activeAstrbotObj ? (activeAstrbotObj.model || activeAstrbotObj.id) : (selectedAstrbotId || astrbotDefaultId || "跟随 AstrBot 默认"))
@@ -5864,7 +5867,7 @@ window.CompanionModelsPage = (() => {
             <span class="model-eb">可选能力 · 语义决策</span>
             <h3>Laya 决策模型</h3>
             <p class="model-laya-lead">连接就绪后，可在「决策 → Laya 控制中心」按需开启群聊接话、私聊补话防抖、多模态触发与跨插件记忆把关；未启用或连接暂不可用时会自动平稳回退到本地规则，绝不卡住正常聊天。</p>
-            <details class="model-laya-guide"><summary>了解工作原理与生效范围</summary><p>配置全局生效，统一服务于群聊接话与观望节奏、私聊连续输入补话防抖、私聊回复/等待决策、防骚扰边界语义分诊、私聊自然收尾、单轮并行意图打包（覆盖全部 17 个语义判断维度）、多模态触发门控与记忆伴侣跨插件门控。模型不输出时间、段数等数值；行动概率只用于下方可选的连续接话阈值，执行仍遵循宿主配置和权限。接入方式支持本地 Laya 包、远程 HTTP 服务、OpenAI 兼容网关、Cloudflare Workers AI、AstrBot 判断提供商与 Google Gemini Decision (gemini-decision-1)，共用同一份决策合同；Laya 与 TypeSafe 官方 Jev 都走 SystemOne。</p></details>
+            <details class="model-laya-guide" data-collapsible-id="models.laya-guide"${window.CompanionCollapsibleState?.openAttr ? window.CompanionCollapsibleState.openAttr("models.laya-guide", false) : ""}><summary>了解工作原理与生效范围</summary><p>配置全局生效，统一服务于群聊接话与观望节奏、私聊连续输入补话防抖、私聊回复/等待决策、防骚扰边界语义分诊、私聊自然收尾、单轮并行意图打包（覆盖全部 17 个语义判断维度）、多模态触发门控与记忆伴侣跨插件门控。模型不输出时间、段数等数值；行动概率只用于下方可选的连续接话阈值，执行仍遵循宿主配置和权限。接入方式支持本地 Laya 包、远程 HTTP 服务、OpenAI 兼容网关、Cloudflare Workers AI、AstrBot 判断提供商与 Google Gemini Decision (gemini-decision-1)，共用同一份决策合同；Laya 与 TypeSafe 官方 Jev 都走 SystemOne。</p></details>
           </div>
           <div class="model-laya-head-actions">
             <label class="model-laya-master" data-enabled="${enabledNow ? "1" : "0"}" title="关闭时所有 Laya 判断调用将跳过">
@@ -5897,7 +5900,7 @@ window.CompanionModelsPage = (() => {
           </header>
           <div class="model-laya-fields">${layaSelect(l, "mode", "接入方式", astrbotSupported ? "推荐直接复用 AstrBot 判断提供商；也可选择本地 Python 包、远程 HTTP 服务（SystemOne）、OpenAI 兼容网关或 Workers AI" : "远程 HTTP 服务走 SystemOne；OpenAI 兼容网关仅用于只提供 /v1/chat/completions 的第三方中转，TypeSafe 官方 Jev 请选「远程 HTTP 服务」", modeOptions)}${astrbotField}${mode === "remote" ? layaSelect(l, "request_format", "接口格式", "官方 SystemOne 平铺，或 Cloudflare Workers AI 的 input 包装", [["native", "Laya 官方 SystemOne"], ["cloudflare", "Cloudflare Workers AI"]]) : ""}${endpointField}${needsManualConn ? layaField(l, "api_key", "API Key", l.data.api_key_set ? "已配置；留空保留现有密钥" : mode === "gemini_decision" ? "Google 官方自动走 x-goog-api-key，中转站自动走 Bearer" : "按服务端要求填写；留空表示不鉴权", "password") : ""}${modelField}</div>
           ${mode === "astrbot" && !astrbotProviders.length ? '<div class="model-alert">当前未检测到可用的 AstrBot 判断提供商。请先在 AstrBot 管理面板添加并启用模型提供商，然后点击上方「刷新」；或改用其他接入方式。</div>' : ""}
-          ${layaProtocolAlert(l, mode)}
+          <div data-laya-protocol-alert-slot style="display:contents">${layaProtocolAlert(l, mode)}</div>
           ${mode === "remote" && fmt === "cloudflare" ? '<p class="model-note">Cloudflare Workers AI：服务地址填到 <code>/ai/run</code>；请求体会自动包成 <code>{"model": "...", "input": {"state": "...", "questions": {...}}}</code>，HTTP 200 的 <code>result</code> 会自动拆开。模型名按 Workers AI 的模型标识填写。</p>' : ""}
         </section>
         <section class="model-laya-section" aria-label="运行与阈值调优">
@@ -5946,7 +5949,7 @@ window.CompanionModelsPage = (() => {
     if (t.matches("[data-laya-decision]") && l.draft) {
       l.draft.decision_fields[t.dataset.layaDecision] = t.checked;
       layaSyncSaveButton(l);
-      if (event.type === "change") { l.bad = false; renderAfterChange(); }
+      if (event.type === "change") { l.bad = false; }
       return;
     }
     const rangeKey = t.dataset?.layaRange;
@@ -5958,7 +5961,7 @@ window.CompanionModelsPage = (() => {
       const pillEl = root?.querySelector?.(`[data-laya-rec="${rangeKey}"]`);
       if (pillEl) pillEl.textContent = clamped > 0 ? `${clamped}% · 推荐 40–55%` : "已关闭 · 推荐 40–55%";
       layaSyncSaveButton(l);
-      if (event.type === "change") { l.bad = false; renderAfterChange(); }
+      if (event.type === "change") { l.bad = false; }
       return;
     }
     const key = t.dataset.layaField; if (!key || !l.draft || l.loading || l.busy) return;
@@ -5984,7 +5987,29 @@ window.CompanionModelsPage = (() => {
     // value would otherwise follow the user into the next mode.
     if (key === "mode" && value !== "remote") l.draft.request_format = "native";
     layaSyncSaveButton(l);
-    if (event.type === "change") { l.bad = false; renderAfterChange(); } }
+    if (event.type !== "change") return;
+    l.bad = false;
+    if (key === "proxy") {
+      const badgeSlot = root?.querySelector?.("[data-laya-proxy-badge]");
+      if (badgeSlot) {
+        badgeSlot.innerHTML = layaProxyBadgeMarkup(l);
+        return;
+      }
+      renderAfterChange();
+      return;
+    }
+    if (key === "endpoint") {
+      const alertSlot = root?.querySelector?.("[data-laya-protocol-alert-slot]");
+      if (alertSlot) {
+        alertSlot.innerHTML = layaProtocolAlert(l, l.draft.mode || l.data?.mode || "local");
+        return;
+      }
+      renderAfterChange();
+      return;
+    }
+    if (key === "enabled" || key === "mode" || key === "request_format") {
+      renderAfterChange();
+    } }
   function layaClick(s, event) { const t = event.target;
     if (t.closest("[data-laya-refresh]")) { layaRefresh(s); return; }
     if (t.closest("[data-laya-deploy-toggle]")) {
@@ -6580,7 +6605,7 @@ window.CompanionModelsPage = (() => {
         <div class="model-img-policy-card" data-img-policy-card><label class="model-img-policy-row"><span class="model-switch"><input type="checkbox" data-img-config-field="content_policy_fallback"${config.content_policy_fallback ? " checked" : ""}${locked ? " disabled" : ""} aria-label="内容审核退回时自动切换异构备用路线"><i></i></span><span class="model-img-policy-copy"><strong>内容审核退回时自动切换异构备用路线</strong><small>开启后，当主路线触发上游内容审核误杀时，自动跳过同型号中转并尝试其他模型家族或 NAI 备用路线，默认关闭。</small></span></label></div>
         <details class="model-img-advanced" data-collapsible-id="models.image-advanced"${window.CompanionCollapsibleState?.openAttr ? window.CompanionCollapsibleState.openAttr("models.image-advanced", false) : ""}><summary>工作流与网络选项</summary>${legacySummary}<div class="model-img-route-grid"><label class="model-img-field"><span>图片下载代理</span><input type="url" data-img-config-field="network.download_proxy" value="" placeholder="${config.network?.download_proxy_set ? "已保存 · 留空保留" : "可选，例如 http://127.0.0.1:7890"}"${locked ? " disabled" : ""}><small>留空保留已保存代理</small></label><label class="model-img-field model-img-inline"><span>继承环境代理</span><input type="checkbox" data-img-config-field="network.use_environment_proxy"${config.network?.use_environment_proxy ? " checked" : ""}${locked ? " disabled" : ""}></label>
           <label class="model-img-field model-img-inline"><span>生图提交也使用图片代理</span><input type="checkbox" data-img-config-field="network.proxy_api_requests"${config.network?.proxy_api_requests ? " checked" : ""}${locked ? " disabled" : ""}></label>
-          ${config.network?.download_proxy_set ? `<label class="model-img-field model-img-inline"><span>代理</span><span><input type="checkbox" data-img-config-field="network.clear_download_proxy"${config.network?.clear_download_proxy ? " checked" : ""}${locked ? " disabled" : ""}>清除已保存代理</span></label>` : ""}</div>${config.legacy_backend ? `<p class="model-note">已保存的生图方式：${esc(config.legacy_backend)}</p>` : ""}${Object.keys(legacyOptions).length ? `<details class="model-img-workflow model-img-legacy-raw"><summary><span>查看兼容参数</span></summary><pre>${esc(JSON.stringify(legacyOptions, null, 2))}</pre></details>` : ""}</details>
+          ${config.network?.download_proxy_set ? `<label class="model-img-field model-img-inline"><span>代理</span><span><input type="checkbox" data-img-config-field="network.clear_download_proxy"${config.network?.clear_download_proxy ? " checked" : ""}${locked ? " disabled" : ""}>清除已保存代理</span></label>` : ""}</div>${config.legacy_backend ? `<p class="model-note">已保存的生图方式：${esc(config.legacy_backend)}</p>` : ""}${Object.keys(legacyOptions).length ? `<details class="model-img-workflow model-img-legacy-raw" data-collapsible-id="models.image-legacy-raw"${window.CompanionCollapsibleState?.openAttr ? window.CompanionCollapsibleState.openAttr("models.image-legacy-raw", false) : ""}><summary><span>查看兼容参数</span></summary><pre>${esc(JSON.stringify(legacyOptions, null, 2))}</pre></details>` : ""}</details>
         <div class="model-img-savebar"><span role="status" class="${i.configBad ? "is-error" : ""}">${esc(i.configNotice || (dirty ? "有未保存的改动" : "已保存"))}</span><div><button type="button" class="button small" data-img-config-refresh${locked || dirty ? " disabled" : ""}>重新读取</button><button type="button" class="button small primary" data-img-config-save${locked || !dirty ? " disabled" : ""}>${i.configSaving ? "保存中…" : "保存模型配置"}</button></div></div>
         <p class="model-note">普通改图与蒙版局部改图共用此模型顺序；不支持当前操作的模型会跳过。密钥留空保留原值。测试会发送真实文生图请求，可能产生费用；结果只显示状态，不会发到聊天。</p>${imageSchemaBlock(i, i.configDraft)}</div></section>`;
   }
@@ -7385,7 +7410,7 @@ window.CompanionModelsPage = (() => {
         <div class="model-rule-actions"><button type="button" class="button small" data-rule-add ${locked ? "disabled" : ""}>+ 新增规则</button></div></header>
       <ul class="model-rules">${rules.length ? rules.map((rule, index) => ruleCard(s, task, rule, index, activeHit)).join("") : '<li class="model-empty">这项任务还没有替换规则。</li>'}</ul>
       <p class="model-note">已保存规则来自${esc(savedSource)} · 上级默认规则 ${parseRules(inherited).length} 条 · 当前任务 ${rules.length} 条 · ${custom ? "单独设置" : "跟随上级"}</p>
-      <details class="model-rule-json"><summary>JSON 源码</summary>
+      <details class="model-rule-json" data-collapsible-id="${esc(`models.rule-json:${task.kind}`)}"${window.CompanionCollapsibleState?.openAttr ? window.CompanionCollapsibleState.openAttr(`models.rule-json:${task.kind}`, false) : ""}><summary>JSON 源码</summary>
         <textarea rows="7" spellcheck="false" data-model-pol-json ${locked ? "disabled" : ""}>${esc(serializeRules(rules))}</textarea>
         <p class="model-note">失焦后提交；格式错误时保留原值。</p></details></article>`; }
   function peakPolicy(s) { const task = policyTask(s); if (!task) return '<p class="model-empty">当前没有可用的模型任务。</p>';

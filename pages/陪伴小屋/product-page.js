@@ -2099,6 +2099,7 @@ window.CompanionProduct = (() => {
         activeReadingSource.finish(false);
       }
       context.lifetime=previous.lifetime;
+      const prevTab = previous.tab;
       // Account and person directories have installation scope. Keep their DOM
       // and in-flight reads while the selected role's routing context changes.
       if (["host","identity","designer"].includes(context.kind)) Object.assign(previous,context);
@@ -2106,7 +2107,7 @@ window.CompanionProduct = (() => {
         clearTimeout(previous.loadTimer);
         workspaceFrames.set(owner,context);
       }
-      const tabChanged = context.kind === "designer" && previous.tab !== context.tab;
+      const tabChanged = context.kind === "designer" && prevTab !== context.tab;
       if ((!["host","identity","designer"].includes(context.kind) && previous.key!==context.key) || tabChanged) {
         setWorkspaceLoadState(owner,"loading","正在切换当前对象…");
         if(window.CompanionWorkspaceBundle?.[context.kind])owner.srcdoc=decorateWorkspaceSrcdoc(window.CompanionWorkspaceBundle[context.kind]);

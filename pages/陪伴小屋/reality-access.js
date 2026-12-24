@@ -130,8 +130,11 @@ window.CompanionRealityAccess = (() => {
       return;
     }
     const primary = groups[0];
-    const advanced = groups.slice(1).map(([title, kinds]) => `<details class="reality-consent-advanced">
-      <summary>${title}</summary><div class="reality-consent-grid">${kinds.map(panel).join("")}</div></details>`).join("");
+    const advanced = groups.slice(1).map(([title, kinds]) => {
+      const detailId = `perception.reality-consent-advanced:${title}`;
+      return `<details class="reality-consent-advanced" data-collapsible-id="${esc(detailId)}"${window.CompanionCollapsibleState?.openAttr ? window.CompanionCollapsibleState.openAttr(detailId, false) : ""}>
+      <summary>${title}</summary><div class="reality-consent-grid">${kinds.map(panel).join("")}</div></details>`;
+    }).join("");
     const sections = `<section class="reality-consent-group" aria-label="${primary[0]}">
       <h4>${primary[0]}</h4><div class="reality-consent-grid">${primary[1].map(panel).join("")}</div></section>${advanced}`;
     node.innerHTML = `<div class="reality-consent-head"><div><strong>当前私聊的现实触及授权</strong><small>${esc(identityLine())} · 手机读取一次授权覆盖定位与手机状态，摄像头单独授权</small></div>

@@ -177,14 +177,29 @@
   async function api(method, path, body, timeoutMs = 18000) {
     return unwrap(await bridge[method === "GET" ? "apiGet" : "apiPost"](path, body, {timeoutMs}));
   }
-  function notice(message = "", error = false) {
+  function notice(message = "", error = false, opts = {}) {
+    const el = $("notice");
+    if (!el) return;
+    const nearComposer = Boolean(opts?.nearComposer) || (Boolean(error) && Boolean(message) && message === session().error);
     if (message) {
-      const anchor = error && message === session().error ? $("composer") : document.querySelector(".stages");
-      anchor?.before($("notice"));
+      const anchor = nearComposer ? $("composer") : document.querySelector(".stages");
+      anchor?.before(el);
     }
-    $("notice").textContent = message;
-    $("notice").classList.toggle("error", error);
-    $("notice").hidden = !message;
+    el.replaceChildren();
+    const hasAction = Boolean(message && opts?.actionLabel && typeof opts?.onAction === "function");
+    if (message) {
+      el.append(node("span", message, "notice-text"));
+      if (hasAction) {
+        const actionBtn = node("button", opts.actionLabel, "button small notice-action");
+        actionBtn.type = "button";
+        actionBtn.addEventListener("click", opts.onAction);
+        el.append(actionBtn);
+      }
+    }
+    el.classList.toggle("error", Boolean(error));
+    el.classList.toggle("has-action", hasAction);
+    el.hidden = !message;
+    if (message && nearComposer) el.scrollIntoView?.({block: "nearest"});
   }
   function syncLocalDraft(mode, documentOrNull) {
     writeDirectLocal(mode, documentOrNull);
@@ -192,7 +207,19 @@
       api("POST", "designer/local-draft", {mode, document: documentOrNull}).catch(() => {});
     }
   }
+  const PERSIST_DEBOUNCE_MS = 250;
+  let persistTimer = null, persistDirty = false, persistPendingMode = null;
+  const lastInputPersistByMode = {optimize: 0, create: 0};
+  function clearPersistTimer() {
+    if (persistTimer !== null) {
+      clearTimeout(persistTimer);
+      persistTimer = null;
+    }
+  }
   function persist(syncMode = null) {
+    clearPersistTimer();
+    persistDirty = false;
+    persistPendingMode = null;
     if (disposed || !bridge) return Promise.resolve();
     const modes = syncMode && syncMode !== root.activeMode ? [root.activeMode, syncMode] : [root.activeMode];
     for (const mode of modes) {
@@ -200,8 +227,41 @@
       if (currentDoc) syncLocalDraft(mode, hasDocumentContent(currentDoc) ? currentDoc : null);
     }
     return api("POST", "designer/client-state", root).catch(() => {
-      notice("页面内的进度暂未同步，请先保存草稿，再切换其他页面。", true);
+      if (!disposed) notice("页面内的进度暂未同步，请先保存草稿，再切换其他页面。", true);
     });
+  }
+  function schedulePersist(syncMode = null) {
+    if (disposed || !bridge) return;
+    if (syncMode) persistPendingMode = syncMode;
+    const mode = root.activeMode;
+    const now = Date.now();
+    const elapsed = now - (lastInputPersistByMode[mode] || 0);
+    if (persistTimer === null && elapsed >= PERSIST_DEBOUNCE_MS) {
+      lastInputPersistByMode[mode] = now;
+      const targetMode = persistPendingMode;
+      void persist(targetMode);
+      persistTimer = setTimeout(() => {
+        persistTimer = null;
+        if (persistDirty) void flushPersist();
+      }, PERSIST_DEBOUNCE_MS);
+      return;
+    }
+    persistDirty = true;
+    clearPersistTimer();
+    persistTimer = setTimeout(() => {
+      persistTimer = null;
+      if (persistDirty) void flushPersist();
+    }, PERSIST_DEBOUNCE_MS);
+  }
+  function flushPersist(syncMode = null) {
+    const mode = syncMode || persistPendingMode;
+    const shouldWrite = persistDirty || Boolean(syncMode);
+    clearPersistTimer();
+    persistDirty = false;
+    persistPendingMode = null;
+    if (!shouldWrite || disposed || !bridge) return Promise.resolve();
+    lastInputPersistByMode[root.activeMode] = Date.now();
+    return persist(mode);
   }
   function overLimitField(d) {
     const checks = [
@@ -566,7 +626,12 @@
       void maybeAutoPreloadOptimizePersona();
       render();
     } catch (error) {
-      if (!disposed && seq === optionsSeq) notice(errorText(error), true);
+      if (!disposed && seq === optionsSeq) {
+        notice(errorText(error), true, {
+          actionLabel: "重新读取配置",
+          onAction: () => void loadOptions(true),
+        });
+      }
     } finally {
       if (seq === optionsSeq) {
         optionsBusy = false;
@@ -583,30 +648,54 @@
       && value.options.every(value => typeof value === "string" && value.length <= 300);
   }
   async function sendTurn(action, text, retry) {
-    if (generating() || working) return;
+    void flushPersist();
     const current = session(), d = doc();
+    if (working) {
+      notice("正在处理上一项操作，请稍候再发送。", false, {nearComposer: true});
+      return;
+    }
+    if (generating()) {
+      const ownBusy = Boolean(current.pending);
+      if (!ownBusy) {
+        const otherMode = root.activeMode === "optimize" ? "create" : "optimize";
+        notice(`「${LABELS[otherMode]}」正在生成中，请等待完成或切回该模式停止后再发送。`, false, {nearComposer: true});
+      } else {
+        notice("本轮正在生成中，请稍候或点击「停止生成」。", false, {nearComposer: true});
+      }
+      return;
+    }
+    if (!loaded) {
+      notice(
+        optionsBusy ? "正在读取模型与人设配置，请稍候再试。" : "模型与人设配置尚未读取成功，暂时无法发送。",
+        !optionsBusy,
+        optionsBusy
+          ? {nearComposer: true}
+          : {nearComposer: true, actionLabel: "重新读取配置", onAction: () => void loadOptions(true)},
+      );
+      return;
+    }
     const limitIssue = overLimitField(d);
     if (limitIssue) {
       if (limitIssue.key === "source_text") { sourceExpandedOverride = true; render(); }
-      notice(`${limitIssue.label}当前共 ${limitIssue.used.toLocaleString("zh-CN")} 字，已超出 ${limitIssue.max.toLocaleString("zh-CN")} 字上限，请精简后再继续。`, true);
+      notice(`${limitIssue.label}当前共 ${limitIssue.used.toLocaleString("zh-CN")} 字，已超出 ${limitIssue.max.toLocaleString("zh-CN")} 字上限，请精简后再继续。`, true, {nearComposer: true});
       return;
     }
     if (!options.models.some(m => m.id === d.provider_id)) { $("model-dialog").showModal(); return; }
     if (d.mode === "optimize" && !d.source_text.trim()) {
       sourceExpandedOverride = true;
       render();
-      notice(errors.persona_designer_source_required, true);
+      notice(errors.persona_designer_source_required, true, {nearComposer: true});
       $("source-text").focus();
       return;
     }
-    if (action === "tryout" && !d.draft.trim()) { notice(errors.persona_designer_draft_required, true); return; }
+    if (action === "tryout" && !d.draft.trim()) { notice(errors.persona_designer_draft_required, true, {nearComposer: true}); return; }
     const user = text || (action === "draft" ? "请根据已经确认的内容，整理一份可编辑的人设稿。"
       : action === "tryout" ? "请按当前人设稿进行日常聊天、工具结果转述、被指出疏漏三组情景试演。"
       : d.input.trim() ? d.input : d.mode === "optimize" ? "请先分析这份人设，给出具体的优化建议，和我逐步确认。" : "我还没有完整想法，请给几个具体方向，和我逐步设计。" );
     const useRetry = retry && (action !== "chat" || retry.state.input === d.input);
     const state = {...copy(d), messages: useRetry ? copy(retry.state.messages)
       : [...copy(d.messages), {role: "user", content: user}], options: []};
-    if (state.messages.length > 98) { notice("当前对话较长，请保存草稿后开始新的设计。", true); return; }
+    if (state.messages.length > 98) { notice("当前对话较长，请保存草稿后开始新的设计。", true, {nearComposer: true}); return; }
     const request = {request_id: uid(), action, state};
     const pending = {id: request.request_id, action, state, deadline: Date.now() + TURN_TIMEOUT_MS,
       input: action === "chat" && state.messages[state.messages.length - 1]?.content === d.input ? d.input : null};
@@ -652,8 +741,8 @@
       current.error = failure;
     }
     delete current.pending;
-    if (mode === root.activeMode) { notice(failure, !!failure); render(); }
-    else { notice(LABELS[mode] + (failure ? "本轮未完成，可切回查看。" : "本轮已完成，可以切回查看。"), !!failure); controls(); }
+    if (mode === root.activeMode) { notice(failure, !!failure, {nearComposer: !!failure}); render(); }
+    else { notice(LABELS[mode] + (failure ? "本轮未完成，可切回查看。" : "本轮已完成，可以切回查看。"), !!failure, {nearComposer: !!failure}); controls(); }
     await persist(mode);
     if (!disposed) await api("POST", "designer/client-ack", {id: "turn:" + pending.id}).catch(() => {});
   }
@@ -707,13 +796,14 @@
         await finishTurn(mode, pending, {status: "failed", code: "persona_designer_cancelled"});
       }
     } catch (error) {
-      if (session().pending === pending) notice(errorText(error), true);
+      if (session().pending === pending) notice(errorText(error), true, {nearComposer: true});
     }
   }
   function openSave() {
+    void flushPersist();
     const limitIssue = overLimitField(doc());
     if (limitIssue) {
-      notice(`${limitIssue.label}当前共 ${limitIssue.used.toLocaleString("zh-CN")} 字，已超出 ${limitIssue.max.toLocaleString("zh-CN")} 字上限，请精简后再保存草稿。`, true);
+      notice(`${limitIssue.label}当前共 ${limitIssue.used.toLocaleString("zh-CN")} 字，已超出 ${limitIssue.max.toLocaleString("zh-CN")} 字上限，请精简后再保存草稿。`, true, {nearComposer: true});
       return;
     }
     $("draft-title").value = LABELS[root.activeMode] + " · " + new Date().toLocaleString("zh-CN", {hour12: false});
@@ -990,6 +1080,7 @@
     sourceExpandedOverride = null;
   }
   document.querySelectorAll("[data-mode]").forEach(button => button.addEventListener("click", () => {
+    void flushPersist();
     selectMode(button.dataset.mode);
     persist(); notice(session().error || "", !!session().error);
     void maybeAutoPreloadOptimizePersona();
@@ -1019,7 +1110,7 @@
         sourceExpandedOverride = true;
         paintSourcePanel(doc());
       }
-      persist(); controls();
+      schedulePersist(); controls();
     });
   }
   document.querySelectorAll("[data-close]").forEach(button => button.addEventListener("click", () => button.closest("dialog").close()));
@@ -1072,6 +1163,7 @@
   }
   $("persona-select").addEventListener("change", () => paintPersonaCards($("persona-select").value));
   async function loadPersona(id) {
+    void flushPersist();
     const current = session(), mode = root.activeMode;
     if (!id || working || generating() || root.pendingSave) return;
     working = true; $("load-persona").disabled = true; controls();
@@ -1219,7 +1311,7 @@
       await poll();
     } catch (error) { notice(errorText(error), true); }
   }
-  window.addEventListener("pagehide", () => { disposed = true; optionsSeq++; optionsBusy = false; clearTimeout(pollTimer); root = fresh(); render(); });
+  window.addEventListener("pagehide", () => { void flushPersist(); disposed = true; optionsSeq++; optionsBusy = false; clearTimeout(pollTimer); clearPersistTimer(); root = fresh(); render(); });
   window.addEventListener("pageshow", event => { if (event.persisted) { disposed = false; initialize(); } });
   render(); initialize();
 })();

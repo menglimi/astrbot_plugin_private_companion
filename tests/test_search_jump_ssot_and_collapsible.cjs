@@ -762,3 +762,88 @@ test("PC-S7 Post-jump CLS layout-shift & async DOM re-render anchor re-centers, 
   // Cleanup any active anchor so timers never linger
   h.run("window.CompanionSearchScrollAnchorCancel()");
 });
+
+test("PC-S8 Collapsible HTML-first contract: every <details data-collapsible-id> across pages/陪伴小屋/*.js emits openAttr/isOpen in its opening tag", () => {
+  const jsFiles = fs.readdirSync(PAGE_DIR)
+    .filter(name => name.endsWith(".js") && !name.endsWith(".generated.js"));
+  const violations = [];
+  let checkedCount = 0;
+
+  for (const file of jsFiles) {
+    const src = readPage(file);
+    let idx = 0;
+    while ((idx = src.indexOf("<details", idx)) !== -1) {
+      // Scan balanced template literal ${...} expressions until the closing `>` of the opening <details ...> tag
+      let cursor = idx + 8;
+      let exprDepth = 0;
+      let tagEnd = -1;
+      while (cursor < src.length) {
+        const ch = src[cursor];
+        const next = src[cursor + 1];
+        if (ch === "$" && next === "{") {
+          exprDepth += 1;
+          cursor += 2;
+          continue;
+        }
+        if (exprDepth > 0) {
+          if (ch === "{") exprDepth += 1;
+          else if (ch === "}") exprDepth -= 1;
+          cursor += 1;
+          continue;
+        }
+        if (ch === ">") {
+          tagEnd = cursor;
+          break;
+        }
+        cursor += 1;
+      }
+      if (tagEnd === -1) break;
+      const openTag = src.slice(idx, tagEnd + 1);
+      idx = tagEnd + 1;
+      if (!openTag.includes("data-collapsible-id=")) continue;
+      checkedCount += 1;
+      const hasInlineOpenState = /openAttr|isOpen\b|\bopen\b\s*\?|\$\{[^}]*(?:OpenAttr|openAttr|Open\b|\bopen\b)/i.test(openTag);
+      if (!hasInlineOpenState) {
+        const line = src.slice(0, idx).split("\n").length;
+        violations.push(`${file}:${line} missing initial openAttr/isOpen in opening tag: ${openTag}`);
+      }
+    }
+  }
+
+  assert.ok(checkedCount >= 18, `expected at least 18 <details data-collapsible-id> declarations, found ${checkedCount}`);
+  assert.deepEqual(violations, [], "Found <details data-collapsible-id> without HTML-first openAttr/isOpen:\n" + violations.join("\n"));
+});
+
+test("PC-S9 Sibling collapsible persistence: host-options nested form sync, setup-guide nested routes, models rule-json/laya-guide/legacy-raw & state/perception/migration", () => {
+  const hostSrc = readPage("host-options-page.js");
+  assert.match(hostSrc, /data-collapsible-id="kv-compaction-manual-caps"\$\{window\.CompanionCollapsibleState\?\.openAttr/);
+  assert.match(hostSrc, /form\.querySelectorAll\?\.\("details\[data-collapsible-id\]"\)/, "host-options onSubmit must sync nested <details> inside <form>");
+
+  const setupSrc = readPage("setup-guide.js");
+  assert.match(setupSrc, /data-collapsible-id="setup\.model-advanced"\$\{window\.CompanionCollapsibleState\?\.openAttr/);
+  assert.match(setupSrc, /setup\.task-route:\$\{task\.kind\}/);
+  assert.match(setupSrc, /setup\.quick-task-route:\$\{task\.kind\}/);
+
+  const modelsSrc = readPage("models-page.js");
+  assert.match(modelsSrc, /data-collapsible-id="models\.laya-guide"\$\{window\.CompanionCollapsibleState\?\.openAttr/);
+  assert.match(modelsSrc, /data-collapsible-id="models\.image-legacy-raw"\$\{window\.CompanionCollapsibleState\?\.openAttr/);
+  assert.match(modelsSrc, /models\.rule-json:\$\{task\.kind\}/);
+  assert.match(modelsSrc, /models\.laya-log:/);
+
+  const screenSrc = readPage("screen-access.js");
+  assert.match(screenSrc, /data-collapsible-id="perception\.screen-source-form"\$\{window\.CompanionCollapsibleState\?\.openAttr/);
+
+  const realitySrc = readPage("reality-access.js");
+  assert.match(realitySrc, /perception\.reality-consent-advanced:\$\{title\}/);
+
+  const stateMaintSrc = readPage("state-maintenance.js");
+  assert.match(stateMaintSrc, /data-collapsible-id="state\.annual-advanced"/);
+  assert.match(stateMaintSrc, /data-collapsible-id="state\.weather-location-advanced"\$\{window\.CompanionCollapsibleState\?\.openAttr/);
+
+  const migrationSrc = readPage("legacy-migration-wizard.js");
+  assert.match(migrationSrc, /data-migration-detail="source-manual"\$\{legacyOpenDetails\.has\("source-manual"\)/);
+  assert.match(migrationSrc, /data-migration-detail="config-options"\$\{legacyOpenDetails\.has\("config-options"\)/);
+
+  const exprSrc = readPage("expression-signals-page.js");
+  assert.match(exprSrc, /data-collapsible-id="expression-signals\.rule-applicability"\$\{window\.CompanionCollapsibleState\?\.openAttr/);
+});
