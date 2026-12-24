@@ -219,7 +219,8 @@ class PersonaJudgeTests(JudgeFixture, unittest.IsolatedAsyncioTestCase):
         actual = [(item.owner, item.payload) for item in reviewed.context.materials if item.owner in owners]
         self.assertTrue(expected)
         self.assertEqual(actual, expected)
-        self.assertTrue(any("照片刚才发过啦，这次先不画。" in payload for _, payload in actual))
+        self.assertEqual(reviewed.multi_turn_history, compose.multi_turn_history)
+        self.assertIn(("user", "照片刚才发过啦，这次先不画。"), reviewed.multi_turn_history)
         self.assertTrue(any("记住了。" in payload for _, payload in actual))
         self.assertTrue(any(item.purpose == "last_confirmed_reply" for item in reviewed.context.materials))
         self.assertEqual(compose.instruction, reviewed.instruction)
@@ -421,9 +422,9 @@ class JudgeCacheTests(JudgeFixture, unittest.IsolatedAsyncioTestCase):
         self.assertFalse(second["judge"]["cached"])
         self.assertNotEqual(first["judge"]["signature"], second["judge"]["signature"])
         self.assertEqual(len(self.judge_calls), 2)
-        history = [json.loads(item.payload) for item in self.judge_calls[-1].original.context.materials
-                   if item.purpose == "confirmed_background_message"]
-        self.assertTrue(any(item.get("text") == "刚想起上次的话题。" for item in history))
+        history = self.judge_calls[-1].original.multi_turn_history
+        self.assertTrue(any(role == "assistant" and "刚想起上次的话题。" in text.splitlines()
+                            for role, text in history))
 
     async def test_same_review_signature_can_still_use_the_cache(self):
         host = await self.judged_host()

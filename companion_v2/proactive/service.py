@@ -2776,7 +2776,7 @@ class ProactiveContacts:
                 if not job.administrator_test and self.history is not None:
                     snap = self.history.conversation.capture(job.context, at,
                         limit=min(max(4, hist_count), prefs.values["generation_history_limit"]),
-                        max_chars=min(2048, prefs.values["history_max_chars"]))
+                        max_chars=prefs.values["history_max_chars"])
                     dlg = self.history.conversation.read(snap, job.context, at, round_metadata=True)
                 last_rep = None
                 if not job.administrator_test and self.history is not None and prefs.values["dedup_last_message_enabled"]:

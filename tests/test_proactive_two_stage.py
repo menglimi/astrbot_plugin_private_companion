@@ -167,6 +167,42 @@ class TwoStageJudgedContactTests(ContactScheduleFixture, unittest.IsolatedAsynci
         self.registry = FieldRegistry(version="contact-two-stage-judge.v1",
                                       fields=configuration_fields(self.profiles))
 
+    async def test_planning_keeps_speakers_across_an_intervening_topic(self):
+        host, _ = await self.scheduled(automatic=False)
+        app = host.application
+        self.settings(app, {"generation_mode": "two_stage", "cache_sharing_proactive": False,
+                            "history_max_chars": 6000, "planning_history_material_limit": 3,
+                            "dedup_last_message_enabled": False}).unwrap()
+        exchanges = (
+            ("忙什么呢？", "我刚归完一箱资料，还有一摞文件留在桌上。"),
+            ("看了部纪录片。" + "片中沿途的山水都很美。" * 160, "我也喜欢这部。"),
+            ("整理东西确实费神。", "我这边那摞文件还没收。"),
+        )
+        replies = iter(reply for _, reply in exchanges)
+
+        async def staged(envelope):
+            if envelope.original.output_format == "proactive_plan":
+                return answered('{"decision":"send","decision_confidence":0.9,'
+                                '"angle":"角色分享自己的整理进度","facts":[],"avoid":[]}')
+            if envelope.original.output_format == "proactive_contact":
+                return answered('{"text":"我打算一会儿再整理桌上的文件。"}')
+            return answered(next(replies))
+
+        self.model_behavior = staged
+        for index, (text, _) in enumerate(exchanges):
+            self.advance(app, 1)
+            batch = host.receive(self.event(f"topic-{index}", text=text)).unwrap()
+            await self.done(app, batch)
+        task = (await self.contact(app)).unwrap().task
+        await self.delivery_state(app, task.task_id, "delivered")
+        plan, write = (call.original for call in self.contact_calls())
+        rounds = [json.loads(item.payload) for item in plan.context.materials
+                  if item.purpose == "recent_private_dialogue"]
+        self.assertEqual([message["text"] for turn in rounds for message in turn["messages"]
+                          if message["role"] == "assistant"], [reply for _, reply in exchanges])
+        self.assertIn("谁做了什么", plan.user_instruction)
+        self.assertIn("以可核验的原话为准", write.user_instruction)
+
     async def test_persona_review_still_runs_after_two_stage_writing(self):
         host, _ = await self.scheduled()
         app = host.application
@@ -191,6 +227,11 @@ class TwoStageJudgedContactTests(ContactScheduleFixture, unittest.IsolatedAsynci
         self.assertEqual(set(observation["stage_metrics"]["model"]["stages"]),
                          {"plan", "write", "judge"})
         self.assertTrue(observation["judge_allowed"])
+        for call in self.contact_calls():
+            evidence = [json.loads(item.payload) for item in call.original.context.materials
+                        if item.purpose == "contact_evidence"]
+            self.assertIn({"role": "user", "text": "输入 event-1"}, evidence)
+        self.assertIn("说话人和指代", self.contact_calls()[-1].original.user_instruction)
 
 
 if __name__ == "__main__":
