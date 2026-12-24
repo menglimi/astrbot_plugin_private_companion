@@ -442,7 +442,7 @@ test("配置区去重外层套娃框并启用全模块侧栏导航，不再把 1
 
 test("action-page.css 锁定扁平容器、画中画留白、移动端 >=38px 触控芯片与零硬编码色值", () => {
   const css = stripComments(read("action-page.css"));
-  const bundle = stripComments(read("bundle.css"));
+  const bundle = stripComments(read("subpages-bundle.css"));
 
   assert.doesNotMatch(css, /#[0-9a-fA-F]{3,8}\b/, "action-page.css 禁止硬编码十六进制色值");
   assert.doesNotMatch(css, /\b(?:rgba?|hsla?)\(/, "action-page.css 禁止硬编码颜色函数");

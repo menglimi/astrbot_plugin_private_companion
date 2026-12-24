@@ -3,14 +3,14 @@
   if (window.parent !== window) document.documentElement.classList.add("is-embedded");
   const $ = id => document.getElementById(id);
   const sectionRows = [
-    ["identity", "基本信息", "<Role_Profile>", "姓名、身份、经历、职业", ["基本信息"]],
-    ["appearance", "外貌特征", "<Role_Profile>", "外貌、衣着与标志特征", ["外貌特征"]],
-    ["world", "世界设定", "<Role_Profile>", "时代、地点、组织与规则", ["世界设定"]],
-    ["personality", "性格特质", "<Role_Profile>", "底色、驱动、外显、亲疏、压力、矛盾", ["性格特质"]],
-    ["motivations", "价值、目标与关系", "<Role_Profile>", "价值、目标、关系变化", ["价值、目标与关系"]],
-    ["habits", "兴趣习惯与表达", "<Role_Profile>", "兴趣、厌恶、口头禅、社会关系", ["兴趣习惯与表达", "表达习惯与日常"]],
-    ["boundaries", "社交距离与边界", "<Output_Constraints>", "社交距离、内容限制、特殊场景", ["社交距离与边界"]],
-    ["supplement", "长期补充条件", "# 补充条件", "有来源的长期设定；推断标为待确认", ["长期补充条件"]],
+    ["identity", "基本信息", "角色档案", "姓名、身份、经历、职业", ["基本信息"]],
+    ["appearance", "外貌特征", "角色档案", "外貌、衣着与标志特征", ["外貌特征"]],
+    ["world", "世界设定", "角色档案", "时代、地点、组织与规则", ["世界设定"]],
+    ["personality", "性格特质", "角色档案", "底色、驱动、外显、亲疏、压力、矛盾", ["性格特质"]],
+    ["motivations", "价值、目标与关系", "角色档案", "价值、目标、关系变化", ["价值、目标与关系"]],
+    ["habits", "兴趣习惯与表达", "角色档案", "兴趣、厌恶、口头禅、社会关系", ["兴趣习惯与表达", "表达习惯与日常"]],
+    ["boundaries", "社交距离与边界", "输出约束", "社交距离、内容限制、特殊场景", ["社交距离与边界"]],
+    ["supplement", "长期补充条件", "补充条件", "有来源的长期设定；推断标为待确认", ["长期补充条件"]],
   ].map(([key, title, group, hint, aliases]) => ({key, title, group, hint, aliases}));
   const questionKeys = ["identity", "appearance", "personality", "values", "relationships", "speech", "habits", "boundaries", "world", "supplement"];
   const scenes = [
@@ -527,7 +527,8 @@
       ["boundaries", /边界|社交距离|内容限制|特殊场景|忌讳|boundaries/i],
       ["supplement", /补充条件|长期设定|其他补充|supplement/i],
     ];
-    text.split(/(?<=\n)/).forEach(line => {
+    const lines = String(text || "").match(/[^\n]*\n|[^\n]+/g) || [];
+    lines.forEach(line => {
       const found = rules.find(item => item[1].test(line));
       if (found) out[found[0]] += line; else remaining.push(line);
     });
@@ -567,9 +568,9 @@
       card.append(label, area); host.append(card);
     });
     const style = node("section", undefined, "tpl-section pending-style"), label = node("label");
-    label.append(node("span", "<Output_Constraints>", "section-tag"), node("b", "对话风格"),
-      node("small", rightStyle ? "来自第 4 步，可继续编辑" : "STYLE_PENDING · 可在第 4 步回填或跳过"));
-    const area = node("textarea"); area.rows = 3; area.readOnly = true; area.value = rightStyle || "[STYLE_PENDING]";
+    label.append(node("span", "输出约束", "section-tag"), node("b", "对话风格"),
+      node("small", rightStyle ? "来自第 4 步，可继续编辑" : "待补充 · 可在第 4 步归纳或跳过"));
+    const area = node("textarea"); area.rows = 3; area.readOnly = true; area.value = rightStyle || "（暂未归纳风格规则，可在第 4 步生成或直接跳过）";
     style.append(label, area); host.append(style);
     paintReviewMetrics(); paintSkeleton(); paintChecklist();
   }
@@ -691,8 +692,8 @@
   function paintCompareRows() {
     const host = $("compare-rows"); host.replaceChildren();
     const rows = sectionRows.map(item => ({key: item.key, title: item.title, group: item.group}));
-    rows.push({key: "style", title: "对话风格", group: "<Output_Constraints>"});
-    rows.push({key: "examples", title: "口吻示例与标志表达", group: "<Output_Constraints>"});
+    rows.push({key: "style", title: "对话风格", group: "输出约束"});
+    rows.push({key: "examples", title: "口吻示例与标志表达", group: "输出约束"});
     if (leftRaw || rightRaw) rows.unshift({key: "raw", title: "未分区原文", group: "原始人格"});
     rows.forEach(item => {
       const pair = node("section", undefined, "pair"); pair.dataset.pair = item.key;

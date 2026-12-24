@@ -54,10 +54,32 @@ class AgendaRepository:
         if row is None:
             return None
         data = json.loads(row["record_json"])
+        raw_speaker = data.get("trigger_on_speaker_id")
+        speaker_id = str(raw_speaker).strip() if isinstance(raw_speaker, str) and raw_speaker.strip() else None
         return Reminder(reminder_id, AgendaTarget.restore(json.loads(row["target_json"])), row["revision"], row["state"],
                         row["memo_id"], data["message"], Schedule.restore(data["schedule"]),
                         restore_identity(data["requester"]), data["role_binding_revision"],
-                        data["authorization_action"], data["sequence"])
+                        data["authorization_action"], data["sequence"],
+                        trigger_on_speaker_id=speaker_id)
+
+    def list_speaker_arrival_reminders(self, target_key: str, speaker_id: str) -> tuple[Reminder, ...]:
+        """Return active reminders for ``target_key`` awaiting exact verified ``speaker_id``."""
+        cleaned = str(speaker_id or "").strip()
+        if not cleaned:
+            return ()
+        rows = self.runtime.read_all(
+            """SELECT reminder_id FROM agenda_reminders
+               WHERE target_key = ? AND state = 'active'
+                 AND json_extract(record_json, '$.trigger_on_speaker_id') = ?
+               ORDER BY created_at ASC, reminder_id ASC""",
+            (target_key, cleaned),
+        )
+        found: list[Reminder] = []
+        for row in rows:
+            item = self.reminder(row["reminder_id"])
+            if item is not None and item.state == "active" and item.trigger_on_speaker_id == cleaned:
+                found.append(item)
+        return tuple(found)
 
     def linked_reminder(self, memo_id: str) -> Reminder | None:
         row = self.runtime.read_one("SELECT reminder_id FROM agenda_reminders WHERE memo_id = ?", (memo_id,))

@@ -190,19 +190,13 @@ dialog:not(#detailDialog):not(.detail-dialog):not(#searchDialog)[open]::backdrop
   transition-duration: var(--motion-dur-enter) !important;
 }
 
-#searchDialog {
-  opacity: 0;
-  transform: translateY(10px) scale(.985);
-  transition: opacity var(--dur-fast), transform var(--dur) var(--ease-control),
-    display var(--dur) allow-discrete, overlay var(--dur) allow-discrete;
-}
+/* #searchDialog 开合动画由 styles.css 的 @keyframes search-dialog-in/out 独立驱动，避免与 allow-discrete 双引擎竞争。 */
 :is(#detailDialog, .detail-dialog) {
   opacity: 0;
   transform: translate3d(100%, 0, 0);
   transition: opacity 200ms ease-in, transform 220ms cubic-bezier(0.4, 0, 1, 1),
     display 220ms allow-discrete, overlay 220ms allow-discrete;
 }
-#searchDialog[open] { opacity: 1; transform: none; }
 :is(#detailDialog, .detail-dialog)[open] {
   opacity: 1;
   transform: translate3d(0, 0, 0);
@@ -211,15 +205,10 @@ dialog:not(#detailDialog):not(.detail-dialog):not(#searchDialog)[open]::backdrop
 }
 dialog:not([open]),
 dialog:not([open])::backdrop { pointer-events: none; }
-#searchDialog::backdrop {
-  opacity: 0;
-  transition: opacity var(--dur), display var(--dur) allow-discrete, overlay var(--dur) allow-discrete;
-}
 :is(#detailDialog, .detail-dialog)::backdrop {
   opacity: 0;
   transition: opacity 200ms ease-in, display 220ms allow-discrete, overlay 220ms allow-discrete;
 }
-#searchDialog[open]::backdrop { opacity: 1; }
 :is(#detailDialog, .detail-dialog)[open]::backdrop {
   opacity: 1;
   transition: opacity 220ms ease-out, display 260ms allow-discrete, overlay 260ms allow-discrete;
@@ -230,9 +219,8 @@ dialog:not([open])::backdrop { pointer-events: none; }
     transform: translate3d(0, 10px, 0) scale(.975);
   }
   dialog:not(#detailDialog):not(.detail-dialog):not(#searchDialog)[open]::backdrop { opacity: 0; }
-  #searchDialog[open] { opacity: 0; transform: translateY(10px) scale(.985); }
   :is(#detailDialog, .detail-dialog)[open] { opacity: 0; transform: translate3d(100%, 0, 0); }
-  :is(#detailDialog, .detail-dialog, #searchDialog)[open]::backdrop { opacity: 0; }
+  :is(#detailDialog, .detail-dialog)[open]::backdrop { opacity: 0; }
 }
 @media (max-width: 650px) {
   :is(#detailDialog, .detail-dialog) { transform: translate3d(0, 100%, 0); }

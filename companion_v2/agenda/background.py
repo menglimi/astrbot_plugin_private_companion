@@ -144,6 +144,22 @@ class AgendaBackground:
         """Keep unstarted reminders pending while their account is offline."""
         self._connection_available = available
 
+    def collect_speaker_arrival_reminders(
+        self,
+        *,
+        target,
+        speaker_id: str,
+        observed_at: datetime,
+        mark_triggered: bool = False,
+    ):
+        """Surface active speaker-arrival reminders when that exact verified speaker posts."""
+        return self.agenda.match_speaker_arrival_reminders(
+            target=target,
+            speaker_id=speaker_id,
+            observed_at=observed_at,
+            mark_triggered=mark_triggered,
+        )
+
     @staticmethod
     def _context(reminder, *, role_binding_revision=None):
         target = reminder.target

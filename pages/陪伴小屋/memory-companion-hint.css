@@ -107,8 +107,7 @@
 }
 
 .mc-hint-dialog::backdrop {
-  background: color-mix(in srgb, var(--t-text-strong) 42%, transparent);
-  backdrop-filter: blur(3px);
+  background: var(--scrim);
 }
 
 .mc-dialog-surface {

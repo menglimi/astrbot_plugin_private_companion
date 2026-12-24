@@ -216,45 +216,57 @@ test("poke 2x2 symmetric grid without double dividers, shared CompanionClipboard
 });
 
 test("help-entry sidebar footer aligns left with sibling nav links on wide desktop and centers only in collapsed/mobile rail", () => {
+  const shellCss = readPage("shell.css");
   const helpCss = readPage("help-page.css");
   // Strip @media (...) { ... } blocks so we inspect top-level (wide desktop) rules cleanly.
-  let depth = 0;
-  let inMedia = false;
-  let topLevel = "";
-  for (let i = 0; i < helpCss.length; i += 1) {
-    if (!inMedia && helpCss.startsWith("@media", i)) {
-      inMedia = true;
-    }
-    const ch = helpCss[i];
-    if (inMedia) {
-      if (ch === "{") depth += 1;
-      else if (ch === "}") {
-        depth -= 1;
-        if (depth === 0) inMedia = false;
+  const extractTopLevel = css => {
+    let depth = 0;
+    let inMedia = false;
+    let topLevel = "";
+    for (let i = 0; i < css.length; i += 1) {
+      if (!inMedia && css.startsWith("@media", i)) {
+        inMedia = true;
       }
-      continue;
+      const ch = css[i];
+      if (inMedia) {
+        if (ch === "{") depth += 1;
+        else if (ch === "}") {
+          depth -= 1;
+          if (depth === 0) inMedia = false;
+        }
+        continue;
+      }
+      topLevel += ch;
     }
-    topLevel += ch;
+    return topLevel;
+  };
+  for (const [label, css] of [["shell.css", shellCss], ["help-page.css", helpCss]]) {
+    const topLevel = extractTopLevel(css);
+    assert.doesNotMatch(
+      topLevel,
+      /#homeShell\s+\.help-entry\s*\{[^}]*justify-content\s*:\s*center/s,
+      `wide-desktop ${label} #homeShell .help-entry must inherit left alignment instead of overriding justify-content: center`
+    );
+    assert.doesNotMatch(
+      topLevel,
+      /#homeShell\s+\.help-entry\s*\{[^}]*min-height\s*:\s*42px/s,
+      `wide-desktop ${label} #homeShell .help-entry must inherit standard .shell-nav-link row height`
+    );
   }
-  assert.doesNotMatch(
-    topLevel,
-    /#homeShell\s+\.help-entry\s*\{[^}]*justify-content\s*:\s*center/s,
-    "wide-desktop #homeShell .help-entry must inherit left alignment instead of overriding justify-content: center"
-  );
-  assert.doesNotMatch(
-    topLevel,
-    /#homeShell\s+\.help-entry\s*\{[^}]*min-height\s*:\s*42px/s,
-    "wide-desktop #homeShell .help-entry must inherit standard .shell-nav-link row height"
-  );
   assert.match(
-    helpCss,
+    shellCss,
     /@media\s*\(max-width:\s*1120px\)[\s\S]*?#homeShell:not\(\[data-rail="expanded"\]\)\s+\.help-entry\s*\{[^}]*justify-content\s*:\s*center/s,
-    "collapsed tablet icon rail must keep .help-entry centered"
+    "collapsed tablet icon rail must keep .help-entry centered in shell.css (home-bundle)"
   );
   assert.match(
+    shellCss,
+    /@media\s*\(max-width:\s*760px\)[\s\S]*?#homeShell\s+\.rail-foot\s+\.help-entry\s*\{[^}]*width:\s*44px[^}]*justify-content\s*:\s*center/s,
+    "mobile rail footer must keep .help-entry centered at 44px parity in shell.css (home-bundle)"
+  );
+  assert.doesNotMatch(
     helpCss,
-    /@media\s*\(max-width:\s*760px\)[\s\S]*?#homeShell\s+\.rail-foot\s+\.help-entry\s*\{[^}]*justify-content\s*:\s*center/s,
-    "mobile rail footer must keep .help-entry centered"
+    /#homeShell\s+\.rail-foot\s+\.help-entry\s*\{[^}]*width:\s*56px/s,
+    "help-page.css must not force a 56px mobile width override on .help-entry"
   );
 });
 
@@ -263,7 +275,7 @@ test("Playwright Layout Audit (1440x900, 820x1180, 390x844): 0 overlap, 0 overfl
   try { ({ chromium } = require("playwright")); } catch (_) {}
   if (!chromium) return;
 
-  const bundleCss = readPage("bundle.css");
+  const bundleCss = readPage("home-bundle.css") + "\n" + readPage("subpages-bundle.css");
   const htmlDoc = `<!doctype html>
 <html lang="zh-CN">
 <head>

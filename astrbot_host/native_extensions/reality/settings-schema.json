@@ -3,7 +3,7 @@
     "description": "启用现实触及",
     "type": "bool",
     "hint": "总开关。开启不等于用户授权；音频和摄像头仍需分别在私聊中完成知情确认。",
-    "default": false
+    "default": true
   },
   "authorized_user_ids": {
     "description": "额外授权用户 ID",

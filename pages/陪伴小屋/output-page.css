@@ -871,11 +871,10 @@
 :root[data-motion="off"] .output-work-dialog[open]{animation:none}
 .output-work-list small,.output-work-empty{color:var(--t-text-soft);font-size:var(--fs-micro);line-height:1.45}
 /* ZONE 3: Boutique 3-Zone Fixed-Chrome Literary Reading Studio */
-html.has-work-dialog-open,html.has-work-dialog-open body{overflow:hidden}
+html.has-work-dialog-open{overflow:hidden;overscroll-behavior:none}
 .output-work-dialog{box-sizing:border-box;width:min(820px,calc(100vw - 28px));height:min(86dvh,860px);max-height:92dvh;padding:0;overflow:hidden;color:var(--t-text);background:var(--t-surface);border:1px solid var(--t-line-firm);border-radius:var(--r-lg);box-shadow:var(--t-shadow-lift)}
-.output-work-dialog[open]{display:flex;flex-direction:column;animation:work-dialog-in .22s var(--t-tab-ease) both}
-@keyframes work-dialog-in{from{opacity:0;transform:translateY(10px) scale(.985)}to{opacity:1;transform:none}}
-.output-work-dialog::backdrop{background:var(--scrim);backdrop-filter:blur(4px)}
+.output-work-dialog[open]{display:flex;flex-direction:column}
+.output-work-dialog::backdrop{background:var(--scrim)}
 .output-work-dialog-head{flex:none;display:flex;align-items:flex-start;justify-content:space-between;gap:var(--sp-3);padding:var(--sp-3) var(--sp-5);border-bottom:1px solid var(--t-line);background:var(--t-surface-raised)}
 .output-work-dialog-titlewrap{display:grid;gap:var(--sp-1);min-width:0;flex:1 1 auto}
 .output-work-dialog-titlewrap h2{margin:0;color:var(--t-text-strong);font-family:var(--skin-heading-font);font-size:var(--fs-title);font-weight:700;line-height:1.35;overflow-wrap:anywhere}

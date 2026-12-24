@@ -82,37 +82,46 @@ _PASSTHROUGH_HEADING_RE = re.compile(
     r"NAI|Stable\s*Diffusion|NovelAI|穿搭标签|生图|绘图提示|服装词条|外观标签|Prompt\s*Tag|Tag\s*表|词条表|原样保留|透传|PASSTHROUGH|附录.*(?:标签|词条|模板)",
     re.IGNORECASE,
 )
-_APPEARANCE_HINT_RE = re.compile(
-    r"外貌|外观|外形|发型|发色|瞳色|眼睛|身高|体型|穿着|服饰|服装|穿搭|衣着|配饰|标志|生图|NAI|Tag|outfit|appearance|wardrobe|hair|eyes|visual",
-    re.IGNORECASE,
+# Structured XML / canonical tag names mapped directly to canonical section keys
+# before falling back to compact declarative heading stems.
+_STRUCTURED_TAG_SECTION_MAP: dict[str, str] = {
+    "role_profile": "identity",
+    "profile": "identity",
+    "identity": "identity",
+    "appearance": "appearance",
+    "visual": "appearance",
+    "outfit": "appearance",
+    "wardrobe": "appearance",
+    "world": "world",
+    "worldview": "world",
+    "lore": "world",
+    "personality": "personality",
+    "motivations": "motivations",
+    "relationships": "motivations",
+    "habits": "habits",
+    "speech": "habits",
+    "style": "habits",
+    "boundaries": "boundaries",
+    "output_constraints": "boundaries",
+    "constraints": "boundaries",
+    "supplement": "supplement",
+    "appendix": "supplement",
+}
+_SECTION_HEADING_STEMS: dict[str, tuple[str, ...]] = {
+    "appearance": ("外貌", "外观", "外形", "发型", "发色", "瞳色", "穿着", "服饰", "服装", "穿搭", "生图", "nai", "tag", "outfit", "appearance", "wardrobe", "visual"),
+    "boundaries": ("边界", "社交距离", "禁忌", "忌讳", "底线", "安全", "约束", "规则", "输出要求", "output_constraints", "boundaries", "taboo", "safety"),
+    "world": ("世界观", "世界设定", "世界背景", "时代", "地点", "场景", "组织", "阵营", "法则", "魔法", "科技", "历史", "地理", "设定集", "lore", "world", "setting", "faction"),
+    "identity": ("基本信息", "姓名", "身份", "职业", "年龄", "生日", "种族", "履历", "经历", "简介", "背景故事", "profile", "identity", "biography"),
+    "personality": ("性格", "气质", "底色", "反差", "情绪", "心理", "内在", "personality", "temperament"),
+    "motivations": ("价值", "目标", "动机", "渴望", "执念", "关系", "人际", "亲友", "羁绊", "motivations", "values", "relationship"),
+    "habits": ("习惯", "兴趣", "爱好", "厌恶", "作息", "口头禅", "说话", "语气", "表达", "口吻", "对话风格", "示例", "habits", "speech", "voice", "hobby"),
+    "supplement": ("补充", "其他", "其它", "附录", "备注", "特殊设定", "长期设定", "supplement", "extra", "appendix", "notes"),
+}
+_HEADING_PRIORITY_ORDER: tuple[str, ...] = (
+    "appearance", "boundaries", "world", "identity", "personality", "motivations", "habits", "supplement",
 )
-_WORLD_HINT_RE = re.compile(
-    r"世界观|世界设定|世界背景|时代|地点|场景|组织|阵营|法则|规则|魔法|科技|历史|地理|设定集|lore|world|setting|faction|location",
-    re.IGNORECASE,
-)
-_IDENTITY_HINT_RE = re.compile(
-    r"基本信息|姓名|身份|职业|年龄|生日|种族|来历|履历|经历|简介|背景故事|profile|identity|biography",
-    re.IGNORECASE,
-)
-_PERSONALITY_HINT_RE = re.compile(
-    r"性格|气质|底色|反差|情绪|优缺点|心理|内在|personality|temperament",
-    re.IGNORECASE,
-)
-_MOTIVATIONS_HINT_RE = re.compile(
-    r"价值|目标|动机|渴望|执念|关系|人际|社会关系|亲友|羁绊|motivations|values|relationship",
-    re.IGNORECASE,
-)
-_HABITS_HINT_RE = re.compile(
-    r"习惯|兴趣|爱好|厌恶|讨厌|作息|口头禅|说话|语气|表达|口吻|对话风格|示例|habits|speech|voice|hobby",
-    re.IGNORECASE,
-)
-_BOUNDARIES_HINT_RE = re.compile(
-    r"边界|社交距离|禁忌|忌讳|压力|冲突|底线|安全|约束|规则|输出要求|output_constraints|boundaries|taboo|safety",
-    re.IGNORECASE,
-)
-_SUPPLEMENT_HINT_RE = re.compile(
-    r"补充|其他|其它|附录|备注|特殊设定|长期设定|supplement|extra|appendix|notes",
-    re.IGNORECASE,
+_BODY_PRIORITY_ORDER: tuple[str, ...] = (
+    "appearance", "world", "personality", "motivations", "habits", "boundaries", "identity", "supplement",
 )
 _TEMPLATE_VAR_RE = re.compile(r"\{\{[^}\n]{1,64}\}\}")
 _PLACEHOLDER_LINE_RE = re.compile(
@@ -161,32 +170,34 @@ class StandardizationPass:
     requested_max_tokens: int
 
 
+def _normalize_heading_label(heading: str) -> str:
+    cleaned = str(heading or "").strip()
+    cleaned = re.sub(r"^[#*\s<>【】\[\]0-9一二三四五六七八九十.、:：-]+", "", cleaned)
+    cleaned = re.sub(r"[*<>【】\[\]:：\s]+$", "", cleaned)
+    return cleaned.strip()
+
+
 def infer_target_section(heading: str, body: str = "") -> str:
-    """Route a heading/body snippet to its most natural canonical section."""
-    probe = f"{heading}\n{body[:240]}"
-    for pattern, key in (
-        (_APPEARANCE_HINT_RE, "appearance"),
-        (_BOUNDARIES_HINT_RE, "boundaries"),
-        (_WORLD_HINT_RE, "world"),
-        (_IDENTITY_HINT_RE, "identity"),
-        (_PERSONALITY_HINT_RE, "personality"),
-        (_MOTIVATIONS_HINT_RE, "motivations"),
-        (_HABITS_HINT_RE, "habits"),
-        (_SUPPLEMENT_HINT_RE, "supplement"),
-    ):
-        if pattern.search(heading):
+    """Route a heading/body snippet to its most natural canonical section.
+
+    Checks exact canonical ``STANDARD_SECTIONS`` titles/aliases and structured
+    XML tags first before falling back to compact declarative heading stems.
+    """
+    normalized = _normalize_heading_label(heading)
+    if normalized in SECTION_TITLE_TO_KEY:
+        return SECTION_TITLE_TO_KEY[normalized]
+    tag_key = normalized.lower().replace(" ", "_").replace("-", "_")
+    if tag_key in _STRUCTURED_TAG_SECTION_MAP:
+        return _STRUCTURED_TAG_SECTION_MAP[tag_key]
+
+    heading_low = str(heading or "").lower()
+    for key in _HEADING_PRIORITY_ORDER:
+        if any(stem in heading_low for stem in _SECTION_HEADING_STEMS[key]):
             return key
-    for pattern, key in (
-        (_APPEARANCE_HINT_RE, "appearance"),
-        (_WORLD_HINT_RE, "world"),
-        (_PERSONALITY_HINT_RE, "personality"),
-        (_MOTIVATIONS_HINT_RE, "motivations"),
-        (_HABITS_HINT_RE, "habits"),
-        (_BOUNDARIES_HINT_RE, "boundaries"),
-        (_IDENTITY_HINT_RE, "identity"),
-        (_SUPPLEMENT_HINT_RE, "supplement"),
-    ):
-        if pattern.search(probe):
+
+    probe_low = f"{heading}\n{body[:240]}".lower()
+    for key in _BODY_PRIORITY_ORDER:
+        if any(stem in probe_low for stem in _SECTION_HEADING_STEMS[key]):
             return key
     return "general"
 

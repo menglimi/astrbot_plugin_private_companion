@@ -39,7 +39,7 @@ PAGES = ROOT / "pages" / "陪伴小屋"
 # 目前无 .css 形态的快照，留空常量是为了让将来加进来时有地方可写，
 # 而不是让"忘了排除"重新变成一屏误报。
 SNAPSHOT_CSS: set[str] = set()
-GENERATED_CSS: set[str] = {"bundle.css"}
+GENERATED_CSS: set[str] = {"bundle.css", "home-bundle.css", "subpages-bundle.css"}
 
 # 已迁移到尺度令牌的页面：这几页必须零写死。
 MIGRATED = ("text-page.css", "voice-page.css", "memory-page.css", "learning-page.css", "contact-page.css",
@@ -99,7 +99,9 @@ MIGRATED = ("text-page.css", "voice-page.css", "memory-page.css", "learning-page
             # 三层渐进配置视图与预设前后对比 Diff 弹窗全部使用尺度与主题语义令牌。
             "config-tiers-preset-diff.css",
             # 灵魂预设与角色灵魂画像面板全部使用尺度与主题语义令牌。
-            "soul-panel.css")
+            "soul-panel.css",
+            # 通用 CEP v2 能力面板槽位与服务联动全部使用尺度与主题语义令牌。
+            "cep-capability-slots.css")
 # 仍在使用自有尺度的页面：只统计，不判定（逐步迁移）。
 # 2026-10-02：`shell.css` 迁入后这里是空的——`pages/陪伴小屋/*.css` 全部走尺度令牌。
 #

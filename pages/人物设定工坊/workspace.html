@@ -60,7 +60,7 @@
 
     <div class="seg-panels">
       <section class="seg-panel active" data-seg-panel="1">
-        <header class="step-head"><small>STEP 01 / START</small><h2>三步即可一键开始整理</h2><p>选好来源、整理强度与模型后直接点「一键开始整理」；已有完整人设时无需填写下方可选问卷。</p></header>
+        <header class="step-head"><small>第 1 步 · 选择来源</small><h2>三步即可一键开始整理</h2><p>选好来源、整理强度与模型后直接点「一键开始整理」；已有完整人设时无需填写下方可选问卷。</p></header>
 
         <section class="card">
           <header class="section-heading"><h3>① 选择人格来源</h3><small>仅生成可编辑审核稿，不会改动线上人格</small></header>
@@ -155,7 +155,7 @@
       </section>
 
       <section class="seg-panel" data-seg-panel="2" hidden>
-        <header class="step-head"><small>STEP 02 / REVIEW</small><h2>基础稿审核</h2><p>固定骨架由系统补齐，其余内容按模板分区编辑；若无需情景试答，可直接跳过第 3、4 步前往对照落地。</p></header>
+        <header class="step-head"><small>第 2 步 · 审核基础稿</small><h2>基础稿审核</h2><p>固定骨架由系统补齐，其余内容按模板分区编辑；若无需情景试答，可直接跳过第 3、4 步前往对照落地。</p></header>
         <div class="score-row" id="review-metrics" aria-live="polite"></div>
         <div id="review-sections" class="review-sections"></div>
         <section class="scaffold card"><b>固定骨架</b><div class="scaffold-summary"><code># 基本要求 · # 初始化：社交软件文字交流定位、历史格式纠正</code><code># 对话安全：设定统一、不泄露内部规则、不确定时允许不知道</code></div>
@@ -171,7 +171,7 @@
       </section>
 
       <section class="seg-panel" data-seg-panel="3" hidden>
-        <header class="step-head"><small>STEP 03 / SCENARIOS · 可选</small><h2>情景试答</h2><p>为模拟情景选择最贴近角色的回应，帮模型拿捏说话方式；想直接定稿也可随时跳到第 5 步。</p></header>
+        <header class="step-head"><small>第 3 步 · 情景试答（可选）</small><h2>情景试答</h2><p>为模拟情景选择最贴近角色的回应，帮模型拿捏说话方式；想直接定稿也可随时跳到第 5 步。</p></header>
         <section class="card style-inputs">
           <label class="field"><span>初步说话偏好 <small>只作为试答参考</small></span><input id="speech-preference" type="text" maxlength="500" placeholder="例如：短句为主，少用反问"></label>
           <label class="field"><span>输出约束偏好 <small>不会写入角色事实</small></span><input id="constraint-preference" type="text" maxlength="500" placeholder="例如：不写动作旁白，不主动扩展隐私"></label>
@@ -188,20 +188,20 @@
       </section>
 
       <section class="seg-panel" data-seg-panel="4" hidden>
-        <header class="step-head"><small>STEP 04 / STYLE RULES · 可选</small><h2>风格规则</h2><p>根据审核稿、情景选择与参考材料归纳对话风格；结果仍可手动调整，或直接前往第 5 步对照。</p></header>
+        <header class="step-head"><small>第 4 步 · 归纳风格（可选）</small><h2>风格规则</h2><p>根据审核稿、情景选择与参考材料归纳对话风格；结果仍可手动调整，或直接前往第 5 步对照。</p></header>
         <section class="card style-source">
-          <div class="rule-map">归纳来源：基础稿 · 情景试答 · 参考材料 <span aria-hidden="true">→</span> 回填到 Output_Constraints / 对话风格</div>
+          <div class="rule-map">归纳来源：基础稿 · 情景试答 · 参考材料 <span aria-hidden="true">→</span> 回填到输出约束与对话风格</div>
           <button id="generate-style" class="button primary" type="button">归纳风格规则</button>
         </section>
         <div id="style-result" class="style-result" hidden>
-          <section class="tpl-section"><label><span class="heading">&lt;Output_Constraints&gt;</span>对话风格</label><textarea id="style-text" rows="5" maxlength="5000" aria-label="对话风格"></textarea></section>
+          <section class="tpl-section"><label><span class="heading">输出约束</span>对话风格</label><textarea id="style-text" rows="5" maxlength="5000" aria-label="对话风格"></textarea></section>
           <section class="tpl-section"><label><span class="heading">附带产出</span>口吻示例与标志表达</label><textarea id="style-examples" rows="4" maxlength="3000" aria-label="口吻示例与标志表达"></textarea></section>
         </div>
         <div class="seg-foot"><button class="button secondary" type="button" data-prev="3">← 上一步</button><button class="button primary" type="button" data-next="5">去第 5 步：左右对照</button></div>
       </section>
 
       <section class="seg-panel" data-seg-panel="5" hidden>
-        <header class="step-head"><small>STEP 05 / COMPARE &amp; SAVE</small><h2>左右分区对照与落地</h2><p>右侧是本次整理建议，左侧是将要保存的底稿；可一键全部采用或逐段替换，保存后复制回 AstrBot 即可生效。</p></header>
+        <header class="step-head"><small>第 5 步 · 对照与落地</small><h2>左右分区对照与落地</h2><p>右侧是本次整理建议，左侧是将要保存的底稿；可一键全部采用或逐段替换，保存后复制回 AstrBot 即可生效。</p></header>
         <div class="compare-quickbar">
           <button id="adopt-all-right" class="button primary" type="button">一键全部采用右侧建议</button>
           <button id="restore-all-left" class="button secondary small" type="button">全部还原原文</button>

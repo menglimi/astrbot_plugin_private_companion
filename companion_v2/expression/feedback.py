@@ -10,7 +10,6 @@ from collections.abc import Mapping
 from datetime import datetime, timedelta
 import json
 import logging
-import re
 
 from companion_v2.execution.models import digest, stamp
 
@@ -24,40 +23,62 @@ FEEDBACK_WINDOW = timedelta(minutes=10)
 CANDIDATE_WINDOW = timedelta(hours=36)
 NEGATIVE_REVIEW_THRESHOLD = 2
 
-# Deterministic fast path: only match direct second-person or style-targeted
-# complaints. Bare third-party sentiment words ("尴尬", "油腻", "好尬", "吵死")
-# no longer fire instant strikes on stories about coworkers or movies; they are
-# captured as soft candidates for background self-review evaluation.
-_NEGATIVE = re.compile(
-    r"(?:(?<![他她它])(?:别这么说|别这样说)|"
-    r"别学(?:我|着|这样|这么|这种|这个|说话|人说话)|"
-    r"不像你|正常说话|别夹|别装|"
-    r"(?:你|这个语气|这样说话|这么说话|你这样|你这么|这话|^说话)[^他她它]{0,6}"
-    r"(?:好尬|太尬|尴尬|油腻|怪|烦|恶心|不喜欢)|"
-    r"你怎么说话|(?:^|你)说话怎么.{0,6}怪|"
-    r"(?:你|快|给我)闭嘴|^闭嘴[！!。.~～]*$|(?:你|^说话)吵死)",
-    re.IGNORECASE,
-)
-_AMBIGUOUS_NEGATIVE = re.compile(
-    r"(?:好尬|太尬|尴尬|油腻|闭嘴|吵死|说话(?:怎么)?.{0,6}怪)",
-    re.IGNORECASE,
-)
-_POSITIVE = re.compile(
-    r"(?:(?:这样说|这个语气|你这么说|你这样说|这个说法|这句话).{0,8}"
-    r"(?:好|喜欢|自然|舒服|可爱|对味))|"
-    r"(?:(?:好喜欢|很喜欢).{0,8}(?:你这样|这个语气|你这么说))",
-    re.IGNORECASE,
-)
-_PLAYFUL_BANTER = re.compile(
-    r"(?:哈哈|嘿嘿|嘻嘻|笑死|开玩笑|逗你|闹着玩|狗头|😂|🤣|😆|🐶)",
-    re.IGNORECASE,
-)
+# Legacy hardcoded Chinese sentiment regex wordlists have been retired.
+# Style feedback is strictly driven by structured Main-LLM authoritative
+# ``user_feedback`` and Laya structured cues (``turn_posture`` /
+# ``affect_interaction_cue`` / ``style_feedback``).
 _AUTHORITATIVE_POLARITY = {
     "pos": "positive",
     "positive": "positive",
     "neg": "negative",
     "negative": "negative",
 }
+_LAYA_NEGATIVE_CUES = frozenset({
+    "negative",
+    "style_negative",
+    "reject_style",
+    "annoyed_at_style",
+    "dislike_style",
+})
+_LAYA_POSITIVE_CUES = frozenset({
+    "positive",
+    "style_positive",
+    "praise_style",
+    "like_style",
+})
+_LAYA_AMBIGUOUS_CUES = frozenset({
+    "ambiguous_negative",
+    "soft_negative",
+    "mild_friction",
+})
+_LAYA_PLAYFUL_POSTURES = frozenset({"playful", "casual_banter", "teasing"})
+
+
+def _extract_laya_cue_fields(laya_cue, *, turn_posture=None, affect_interaction_cue=None):
+    """Extract normalized ``(posture, style_cue)`` from a Laya cue dict or object."""
+    posture = str(turn_posture or "").strip().lower()
+    cue = str(affect_interaction_cue or "").strip().lower()
+    if isinstance(laya_cue, Mapping):
+        if not posture:
+            posture = str(laya_cue.get("turn_posture") or laya_cue.get("posture") or "").strip().lower()
+        if not cue:
+            cue = str(
+                laya_cue.get("style_feedback")
+                or laya_cue.get("affect_interaction_cue")
+                or laya_cue.get("cue")
+                or ""
+            ).strip().lower()
+    elif laya_cue is not None:
+        if not posture:
+            posture = str(getattr(laya_cue, "turn_posture", "") or getattr(laya_cue, "posture", "") or "").strip().lower()
+        if not cue:
+            cue = str(
+                getattr(laya_cue, "style_feedback", "")
+                or getattr(laya_cue, "affect_interaction_cue", "")
+                or getattr(laya_cue, "cue", "")
+                or ""
+            ).strip().lower()
+    return posture, cue
 
 
 def _resolve_authoritative_style_signal(authoritative_feedback):
@@ -235,27 +256,36 @@ def confirm_delivery(connection, *, batch_id, owner_key, scope_key, delivered_at
     connection.execute("DELETE FROM runtime_metadata WHERE key = ?", (injection_key(batch_id),))
 
 
-def classify(text):
-    if type(text) is not str:
+def classify(text="", *, laya_cue=None, turn_posture=None, affect_interaction_cue=None):
+    """Classify style feedback strictly from structured Laya cues (zero regex wordlists)."""
+    del text  # Free-form raw prose never fires legacy regex wordlists.
+    posture, cue = _extract_laya_cue_fields(
+        laya_cue,
+        turn_posture=turn_posture,
+        affect_interaction_cue=affect_interaction_cue,
+    )
+    if not cue:
         return ""
-    cleaned = " ".join(text.strip().split())[:260]
-    if not cleaned:
-        return ""
-    if _NEGATIVE.search(cleaned):
-        if _PLAYFUL_BANTER.search(cleaned):
+    if cue in _LAYA_NEGATIVE_CUES:
+        if posture in _LAYA_PLAYFUL_POSTURES:
             return ""
         return "negative"
-    return "positive" if _POSITIVE.search(cleaned) else ""
+    if cue in _LAYA_POSITIVE_CUES:
+        return "positive"
+    return ""
 
 
-def is_ambiguous_negative(text):
-    """True when text contains bare style/cringe words without clear 2nd-person target."""
-    if type(text) is not str:
+def is_ambiguous_negative(text="", *, laya_cue=None, turn_posture=None, affect_interaction_cue=None):
+    """True when structured Laya cues indicate mild/ambiguous negative style friction."""
+    del text
+    posture, cue = _extract_laya_cue_fields(
+        laya_cue,
+        turn_posture=turn_posture,
+        affect_interaction_cue=affect_interaction_cue,
+    )
+    if posture in _LAYA_PLAYFUL_POSTURES:
         return False
-    cleaned = " ".join(text.strip().split())[:260]
-    if not cleaned or _NEGATIVE.search(cleaned) or _POSITIVE.search(cleaned):
-        return False
-    return bool(_AMBIGUOUS_NEGATIVE.search(cleaned))
+    return cue in _LAYA_AMBIGUOUS_CUES
 
 
 def _usage_entry(value, signal_id):
@@ -294,12 +324,12 @@ def usage(runtime, owner_key, scope_key):
 
 
 def consume_feedback(connection, *, owner_key, scope_key, channel, text, received_at,
-                     authoritative_feedback=None):
+                     authoritative_feedback=None, laya_cue=None):
     """Apply one same-conversation input to the prior delivered rule set, if eligible.
 
-    When ``authoritative_feedback`` is supplied by the Main LLM trailing
-    ``<pc_meta>`` block, it is strictly authoritative over regex heuristics so
-    playful banter (e.g. "你闭嘴啦哈哈") never falsely strikes adopted rules.
+    Strictly uses structured Main-LLM ``authoritative_feedback`` or structured
+    Laya cues (``turn_posture`` / ``affect_interaction_cue``), with zero
+    hardcoded sentiment regex wordlists.
     """
     key = pending_key(owner_key, scope_key)
     pending = _read(connection, key)
@@ -330,10 +360,10 @@ def consume_feedback(connection, *, owner_key, scope_key, channel, text, receive
         return {}
 
     is_authoritative, auth_signal = _resolve_authoritative_style_signal(authoritative_feedback)
-    signal = auth_signal if is_authoritative else classify(text)
+    signal = auth_signal if is_authoritative else classify(text, laya_cue=laya_cue)
     seen_after = pending["seen_after"] + 1
     if not signal:
-        if not is_authoritative and is_ambiguous_negative(text):
+        if not is_authoritative and is_ambiguous_negative(text, laya_cue=laya_cue):
             _record_soft_candidate(
                 connection, owner_key=owner_key, scope_key=scope_key,
                 signal_ids=pending["signal_ids"], at=received_at,

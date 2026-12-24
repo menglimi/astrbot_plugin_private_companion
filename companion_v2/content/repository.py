@@ -60,11 +60,13 @@ class ContentRepository:
         self.path = Path(data_root) / "content_v2" / "works.sqlite3"
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = RLock()
+        self._tx_depth = 0
         self._closed = False
         self._connection = sqlite3.connect(self.path, timeout=5, isolation_level=None,
                                            check_same_thread=False)
         self._connection.row_factory = sqlite3.Row
         try:
+            self._connection.execute("PRAGMA busy_timeout=5000")
             self._connection.execute("PRAGMA foreign_keys=ON")
             with self.transaction(write=True) as connection:
                 application = connection.execute("PRAGMA application_id").fetchone()[0]
@@ -107,14 +109,33 @@ class ContentRepository:
         with self._lock:
             if self._closed:
                 raise ContentError("repository_closed")
-            self._connection.execute("BEGIN IMMEDIATE" if write else "BEGIN")
-            try:
-                yield self._connection
-                self._connection.execute("COMMIT")
-            except BaseException:
-                if self._connection.in_transaction:
-                    self._connection.execute("ROLLBACK")
-                raise
+            depth = self._tx_depth
+            if depth == 0:
+                self._connection.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+                self._tx_depth = 1
+                try:
+                    yield self._connection
+                    self._connection.execute("COMMIT")
+                except BaseException:
+                    if self._connection.in_transaction:
+                        self._connection.execute("ROLLBACK")
+                    raise
+                finally:
+                    self._tx_depth = 0
+            else:
+                savepoint = f"content_sp_{depth}"
+                self._connection.execute(f"SAVEPOINT {savepoint}")
+                self._tx_depth = depth + 1
+                try:
+                    yield self._connection
+                    self._connection.execute(f"RELEASE SAVEPOINT {savepoint}")
+                except BaseException:
+                    if self._connection.in_transaction:
+                        self._connection.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+                        self._connection.execute(f"RELEASE SAVEPOINT {savepoint}")
+                    raise
+                finally:
+                    self._tx_depth = depth
 
     def close(self) -> None:
         with self._lock:

@@ -81,6 +81,7 @@ function createNavAndSearchContext(overrides = {}) {
     "memory-settings-section.js",
     "perception-native-page.js",
     "contact-page.js",
+    "phone-usage.js",
   ]) {
     vm.runInContext(readPage(name), context, {filename: name});
   }
@@ -118,6 +119,7 @@ function collectKnownDomIdsAndClasses(ctx) {
     ctx.run("renderDecisionOriginal()"),
     ctx.run("['profile','relationship','knowledge'].map(p => { selfPane = p; return renderGovernanceOriginal(); }).join('\\n')"),
     ctx.run("renderModelsPage()"),
+    ctx.run("renderMaintenancePage()"),
     ctx.run("renderContactPage()"),
     ctx.run("renderPhoneUsage()"),
     ctx.run("renderMobileConnection()"),
@@ -956,8 +958,10 @@ test("history reasoning aliases target the existing plugin switch", () => {
   const settings = registry.collectSettings();
   const result = settings.find(entry => entry.field === field);
   assert.ok(result);
-  assert.equal(result.currentValue, false);
-  assert.match(result.location.hostConfigHint, /裁剪历史轮次的未签名思考/);
+  assert.equal(result.location.tab, "maintenance");
+  assert.equal(result.location.subtab, "cache");
+  assert.equal(result.location.cottageControl, true);
+  assert.equal(result.location.hostConfigHint, undefined);
 
   const engine = window.CompanionSearchEngine;
   const index = engine.prepare(settings);
@@ -996,8 +1000,9 @@ test("PR-18: plugin_config routes, deduplication, state dirty toast, and quota n
     const loc = registry.pluginConfigLocation({section: "qq_pre_reply_reaction", field, path: `qq_pre_reply_reaction.${field}`});
     assert.equal(loc.tab, "expression");
     assert.equal(loc.expressionModule, "expression-platform");
-    assert.equal(loc.root, "#expression-panel-expression-platform");
-    assert.ok(loc.hostConfigHint);
+    assert.equal(loc.root, "#pokePolicyWorkspace");
+    assert.equal(loc.cottageControl, true);
+    assert.equal(loc.hostConfigHint, undefined);
   }
   for (const field of ["max_per_turn", "max_per_message", "max_messages_per_turn", "group_rate_limit_per_min", "pacing_min_ms", "pacing_max_ms", "allow_private"]) {
     const loc = registry.pluginConfigLocation({section: "qq_emoji_react", field, path: `qq_emoji_react.${field}`});
@@ -1007,7 +1012,8 @@ test("PR-18: plugin_config routes, deduplication, state dirty toast, and quota n
     assert.equal(loc.root, "#pokePolicyWorkspace");
     assert.equal(loc.targetField, field);
     assert.match(loc.selector, new RegExp(`#qqEmojiReactPolicySection \\[data-wb-field="${field}"\\]`));
-    assert.ok(loc.hostConfigHint);
+    assert.equal(loc.cottageControl, true);
+    assert.equal(loc.hostConfigHint, undefined);
   }
   for (const field of ["enabled", "notify_admin"]) {
     const loc = registry.pluginConfigLocation({section: "qzone_credential_watch", field, path: `qzone_credential_watch.${field}`});
@@ -1019,8 +1025,11 @@ test("PR-18: plugin_config routes, deduplication, state dirty toast, and quota n
     const loc = registry.pluginConfigLocation({section: "private_debounce_semantic", field, path: `private_debounce_semantic.${field}`});
     assert.equal(loc.tab, "decision");
     assert.equal(loc.decisionView, "tempo");
-    assert.equal(loc.root, "#decisionReplyWorkspace");
-    assert.match(loc.selector, /private_debounce_semantic_mode/);
+    assert.equal(loc.root, "#groupToolBudgetWorkspace");
+    assert.equal(loc.targetField, `semantic_debounce_${field}`);
+    assert.equal(loc.cottageControl, true);
+    assert.equal(loc.hostConfigHint, undefined);
+    assert.match(loc.selector, new RegExp(`#semanticDebounceHostSection \\[data-wb-field="semantic_debounce_${field}"\\]`));
   }
   for (const field of ["quiet_seconds", "maximum_wait_seconds", "turn_timeout_seconds", "part_gap_seconds", "foreground_slots", "queued_per_lane", "retained_tasks"]) {
     const loc = registry.pluginConfigLocation({section: "runtime", field, path: `runtime.${field}`});

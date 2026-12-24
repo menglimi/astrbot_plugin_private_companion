@@ -335,7 +335,7 @@ test("全站样式表无字面量 \\n 或残留 */，本 PR 负责样式表无�
   }
   assert.deepStrictEqual(issues, [], issues.join("\n"));
 
-  for (const file of ["text-page.css", "bundle.css"]) {
+  for (const file of ["text-page.css", "subpages-bundle.css"]) {
     const rules = parseCssRules(read(file));
     const quoteTag = rules.find((r) => r.selector === ".qq-quote-tag");
     assert.ok(quoteTag, `${file} 缺少合法顶层选择器 .qq-quote-tag`);
@@ -343,7 +343,7 @@ test("全站样式表无字面量 \\n 或残留 */，本 PR 负责样式表无�
     assert.match(quoteTag.body, /color:\s*var\(--t-accent-ink\)/);
   }
 
-  for (const file of ["workbench.css", "bundle.css"]) {
+  for (const file of ["workbench.css", "subpages-bundle.css"]) {
     const rules = parseCssRules(read(file));
     for (const sel of [
       ".wb-field:has(.wb-quotes)",
@@ -357,17 +357,19 @@ test("全站样式表无字面量 \\n 或残留 */，本 PR 负责样式表无�
   }
 });
 
-test("index.html 直接加载样式并保证 bundle.css 始终在 ui-field-align.css 之前进入级联", () => {
+test("index.html 保证 home-bundle.css 与 subpages-bundle.css 始终在 ui-field-align.css 之前进入级联", () => {
   const indexHtml = read("index.html");
   assert.doesNotMatch(indexHtml, /<template\s+id="companion-full-assets">/, "index.html 不应保留惰性 companion-full-assets 模板");
   assert.doesNotMatch(indexHtml, /performance-gate\.js/, "index.html 不应引用已移除的 performance-gate.js");
 
   const links = [...indexHtml.matchAll(/<link\s+rel="stylesheet"\s+href="([^"?]+)[^"]*"/g)].map((m) => m[1]);
-  assert.ok(links.includes("bundle.css"), "index.html 缺少 bundle.css");
+  assert.ok(links.includes("home-bundle.css"), "index.html 缺少 home-bundle.css");
+  assert.ok(links.includes("subpages-bundle.css"), "index.html 缺少 subpages-bundle.css");
   assert.ok(links.includes("ui-field-align.css"), "index.html 缺少 ui-field-align.css");
   assert.ok(
-    links.indexOf("bundle.css") < links.indexOf("ui-field-align.css"),
-    `index.html 内 bundle.css 必须早于 ui-field-align.css，实际顺序：${links.join(" -> ")}`,
+    links.indexOf("home-bundle.css") < links.indexOf("subpages-bundle.css")
+      && links.indexOf("subpages-bundle.css") < links.indexOf("ui-field-align.css"),
+    `index.html 内 home-bundle.css -> subpages-bundle.css 必须早于 ui-field-align.css，实际顺序：${links.join(" -> ")}`,
   );
 });
 
@@ -727,7 +729,8 @@ test("移动端搜索弹窗零重叠、全站滚动网格防护、丝滑动效�
   // 3. 触控隐藏键盘提示、防 iOS 自动放大 >=16px、全局 dialog 滚动锁与 viewport-fit=cover
   assert.match(stylesSrc, /@media\(hover:none\),\(pointer:coarse\)\{#searchDialog \.search-hint\{display:none\}\}/);
   assert.match(stylesSrc, /font-size:max\(16px,var\(--fs-body\)\)/);
-  assert.match(stylesSrc, /html:has\(dialog\[open\]\),body:has\(dialog\[open\]\)\{overflow:hidden;overscroll-behavior:none\}/);
+  assert.match(stylesSrc, /html:has\(dialog\[open\]\)\{overflow:hidden;overscroll-behavior:none\}/);
+  assert.doesNotMatch(stylesSrc, /body:has\(dialog\[open\]\)\{overflow:hidden/);
   assert.match(indexHtml, /name="viewport"[^>]*viewport-fit=cover/);
   assert.match(indexHtml, /class="voxel-hint-touch"/);
   // 4. 恢复 --dur-fast / --dur-theme 分级动效：禁止 blanket :root[data-motion] * 拍平

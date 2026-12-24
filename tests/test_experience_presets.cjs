@@ -79,6 +79,7 @@ function fixture(opts = {}) {
       seq: 1,
     },
     expression: opts.expressionSettings ? { settings: { ...opts.expressionSettings }, token: 1 } : null,
+    groupParticipation: opts.groupParticipationSettings ? { settings: { ...opts.groupParticipationSettings }, token: 1 } : null,
     laya: opts.layaSettings ? { settings: { ...opts.layaSettings }, revision: 1 } : null,
   };
   let replyRefreshed = 0;
@@ -185,7 +186,11 @@ function fixture(opts = {}) {
           }
           return { ...laya.settings, revision: laya.revision };
         }
-        const group = type === "config" && payload?.section === "expression.learning" ? groups.expression : groups[type];
+        const group = type === "config" && payload?.section === "expression.learning"
+          ? groups.expression
+          : type === "config" && payload?.section === "group_participation"
+            ? groups.groupParticipation
+            : groups[type];
         const token = String(group.token);
         if (method === "POST") {
           calls.push({ method, endpoint, payload });
@@ -212,6 +217,13 @@ function fixture(opts = {}) {
               settings: { ...groups.expression.settings },
               fields: { ...groups.expression.settings },
               edit_token: String(groups.expression.token),
+            };
+          }
+          if (groups.groupParticipation) {
+            sections.group_participation = {
+              settings: { ...groups.groupParticipation.settings },
+              fields: { ...groups.groupParticipation.settings },
+              edit_token: String(groups.groupParticipation.token),
             };
           }
           return { sections };
@@ -349,7 +361,7 @@ test("monotonic 只升不降 preserves full_day and lively/scattered and keeps l
       group_air_guard_mode: "hard_debt",
       reply_quote_enabled: true,
       reply_quote_policy: "probabilistic",
-      group_auto_quote_policy: "probabilistic",
+      group_auto_quote_policy: "smart_pushed",
       strip_action_brackets_enabled: true,
       attention_drift_level: "scattered",
       attention_anchor_policy: "loose",
@@ -1154,4 +1166,144 @@ test("unified Lingdong hub exposes banter fast-path, aesthetic gate, expression 
   assert.equal(undoneExpr.ok, true, undoneExpr.message);
   assert.equal(fp.groups.expression.settings.active_signal_limit, 60);
   assert.equal(fp.groups.expression.settings.auto_eviction_enabled, false);
+});
+
+test("Wave 2 MaiBot upgrades live inside Lingdong hub with opt-in defaults, unlimited poke/emoji, and group_participation save/undo", async () => {
+  const f = fixture({
+    scopeKind: "group",
+    replyWindowSettings: {
+      reply_quote_enabled: true,
+      reply_quote_group_enabled: true,
+      group_auto_quote_policy: "auto",
+      group_zone_c_temporal_elision_enabled: false,
+      group_laya_peer_framing_enabled: false,
+      passive_cadence_enabled: true,
+      passive_cadence_opener_diversity_enabled: false,
+      group_voluntary_silence_enabled: false,
+      group_post_gen_freshness_gate_enabled: false,
+    },
+    groupParticipationSettings: {
+      enable_group_interjection: true,
+      group_interject_max_daily: 2,
+      group_interject_min_interval_minutes: 180,
+    },
+    poke: { tool_max_times: 5 },
+    qqPreReplyReaction: { enabled: true, clear_after_reply: false },
+    qqEmojiReact: { max_per_turn: 5, max_per_message: 20 },
+  });
+  const { api } = f;
+
+  // Classic defaults preserve legacy OFF values (zero-surprise for existing users)
+  assert.equal(api.lookupFieldByPath("conversation.presentation.group_auto_quote_policy").natural, "smart_pushed");
+  assert.equal(api.lookupFieldByPath("conversation.presentation.group_auto_quote_policy").classic, "auto");
+  for (const key of [
+    "conversation.presentation.group_zone_c_temporal_elision_enabled",
+    "conversation.presentation.group_laya_peer_framing_enabled",
+    "conversation.presentation.passive_cadence_opener_diversity_enabled",
+  ]) {
+    const spec = api.lookupFieldByPath(key);
+    assert.ok(spec, `missing L1 field ${key}`);
+    assert.equal(spec.natural, true);
+    assert.equal(spec.classic, false);
+  }
+  for (const key of [
+    "conversation.presentation.group_voluntary_silence_enabled",
+    "conversation.presentation.group_post_gen_freshness_gate_enabled",
+    "conversation.group_participation.group_interject_max_daily",
+    "conversation.group_participation.group_interject_min_interval_minutes",
+    "qq_pre_reply_reaction.clear_after_reply",
+  ]) {
+    const spec = api.lookupFieldByPath(key);
+    assert.ok(spec, `missing L2 field ${key}`);
+    assert.equal(spec.optional, true);
+  }
+
+  // Poke & emoji_react never cap at 5/20; group voice is never touched by presets
+  assert.equal(api.lookupFieldByPath("poke.tool_max_times").natural, 0);
+  assert.equal(api.lookupFieldByPath("qq_emoji_react.max_per_turn").natural, 0);
+  assert.equal(api.lookupFieldByPath("qq_emoji_react.max_per_message").natural, 0);
+  assert.equal(api.EXPERIENCE_FIELDS.some(x => x.field.includes("voice")), false);
+
+  // L3 safeguard & L4 MC multi-person / LivingMemory links
+  assert.ok(api.BUILTIN_SAFEGUARDS.some(s => s.id === "runtime_resilience_and_hygiene"));
+  const mcCard = api.ECOSYSTEM_UPGRADE_LINKS.find(c => c.id === "mc");
+  for (const p of [
+    "group_memory.multi_person_cards_enabled",
+    "retrieval.ppr_hub_debiasing_enabled",
+    "retrieval.synonym_bridge_enabled",
+    "retrieval.multimodal_image_embedding_enabled",
+  ]) {
+    assert.ok(mcCard.items.some(item => item.path === p), `missing MC L4 link ${p}`);
+  }
+
+  // Apply & undo group_participation + reply + qq_pre_reply_reaction.clear_after_reply cleanly
+  const live = await api.readExperienceLiveState();
+  const applied = await api.applyExperiencePreset("natural_upgraded", {
+    liveState: live,
+    selectedKeys: new Set([
+      "conversation.presentation:group_auto_quote_policy",
+      "conversation.presentation:group_zone_c_temporal_elision_enabled",
+      "conversation.presentation:group_voluntary_silence_enabled",
+      "conversation.group_participation:group_interject_max_daily",
+      "conversation.group_participation:group_interject_min_interval_minutes",
+      "host.poke:tool_max_times",
+      "host.qq_pre_reply_reaction:clear_after_reply",
+    ]),
+  });
+  assert.equal(applied.ok, true, applied.message);
+  assert.equal(f.replyLayers.window.settings.group_auto_quote_policy, "smart_pushed");
+  assert.equal(f.replyLayers.window.settings.group_zone_c_temporal_elision_enabled, true);
+  assert.equal(f.replyLayers.window.settings.group_voluntary_silence_enabled, true);
+  assert.equal(f.groups.groupParticipation.settings.group_interject_max_daily, 6);
+  assert.equal(f.groups.groupParticipation.settings.group_interject_min_interval_minutes, 45);
+  assert.equal(f.groups.host.poke.tool_max_times, 0);
+  assert.equal(f.groups.host.qq_pre_reply_reaction.clear_after_reply, true);
+
+  const undone = await api.undoLastExperiencePreset();
+  assert.equal(undone.ok, true, undone.message);
+  assert.equal(f.groups.groupParticipation.settings.group_interject_max_daily, 2);
+  assert.equal(f.groups.groupParticipation.settings.group_interject_min_interval_minutes, 180);
+  assert.equal(f.groups.host.poke.tool_max_times, 5);
+  assert.equal(f.groups.host.qq_pre_reply_reaction.clear_after_reply, false);
+});
+
+test("yellow '部分设置未读取' badge never triggers before concrete window selection and never caches uncertain states", async () => {
+  // 1. Wildcard/unselected target (concreteWindow=false) with global host-options -> returns unknown, NOT 部分设置未读取
+  const f = fixture();
+  f.window.CompanionProduct.target = () => ({ scope_kind: "private", participant_id: "*", target_id: "*" });
+  const preLive = await f.api.readExperienceLiveState({ preview: false });
+  assert.equal(preLive.routes.concreteWindow, false);
+  const preStatus = f.api.detectActiveExperiencePreset(preLive);
+  assert.equal(preStatus.id, "unknown");
+  assert.doesNotMatch(preStatus.label, /部分设置未读取/);
+
+  // 2. Concrete window with transient failure on life -> uncertain=true with exact group name, NOT cached for 15s
+  let failLifeOnce = true;
+  const f2 = fixture({
+    replyRoleSettings: {
+      reply_quote_enabled: true,
+      reply_quote_policy: "probabilistic",
+      group_auto_quote_policy: "smart_pushed",
+    },
+    lifeSettings: { rest_sleep_action: "hold_until_wake" },
+    stateSettings: { planning_density: "balanced", state_projection_style: "embodied_prose" },
+    groupToolBudget: { tool_result_compaction_preset: "conservative_lossless" },
+  });
+  const origReq = f2.window.CompanionProduct.request;
+  f2.window.CompanionProduct.request = async (method, endpoint, payload) => {
+    if (failLifeOnce && method === "GET" && endpoint.endsWith("/config") && payload?.sections === "life") {
+      failLifeOnce = false;
+      throw new Error("transient_timeout");
+    }
+    return origReq(method, endpoint, payload);
+  };
+  const first = await f2.api.refreshLiveStatus();
+  assert.equal(first.uncertain, true);
+  assert.equal(first.label, "部分设置未读取");
+  assert.match(first.detail, /作息与睡眠策略/);
+
+  // Immediate second refresh (without force:true!) must NOT return cached uncertain state; recovers cleanly!
+  const second = await f2.api.refreshLiveStatus();
+  assert.equal(second.id, "natural_upgraded");
+  assert.notEqual(second.label, "部分设置未读取");
 });

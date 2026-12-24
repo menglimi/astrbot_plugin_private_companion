@@ -8,6 +8,7 @@ map-plugin coupling, and zero natural-language semantic lexicons.
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 from datetime import datetime, timezone
 import hmac
 import inspect
@@ -450,13 +451,76 @@ def build_mobile_gateway_suggestions(
     }
 
 
+MAX_REVOKED_REFRESH_HASHES = 4096
+REVOKED_REFRESH_HASH_TTL_SECONDS = 30 * 86400
+
+
+class _BoundedRevokedHashSet:
+    """Drop-in bounded LRU+TTL set replacement for ``_mobile_revoked_refresh_hashes``."""
+
+    def __init__(
+        self,
+        *,
+        maxlen: int = MAX_REVOKED_REFRESH_HASHES,
+        ttl_seconds: float = REVOKED_REFRESH_HASH_TTL_SECONDS,
+    ) -> None:
+        self._maxlen = max(16, int(maxlen))
+        self._ttl_seconds = max(60.0, float(ttl_seconds))
+        self._items: OrderedDict[str, float] = OrderedDict()
+
+    def _prune(self, now: float) -> None:
+        cutoff = now - self._ttl_seconds
+        while self._items:
+            oldest_key, ts = next(iter(self._items.items()))
+            if ts >= cutoff:
+                break
+            self._items.pop(oldest_key, None)
+        while len(self._items) > self._maxlen:
+            self._items.popitem(last=False)
+
+    def add(self, value: str) -> None:
+        key = str(value or "")
+        if not key:
+            return
+        now = time.time()
+        self._items[key] = now
+        self._items.move_to_end(key)
+        self._prune(now)
+
+    def discard(self, value: str) -> None:
+        self._items.pop(str(value or ""), None)
+
+    def clear(self) -> None:
+        self._items.clear()
+
+    def __contains__(self, value: object) -> bool:
+        if not isinstance(value, str):
+            return False
+        ts = self._items.get(value)
+        if ts is None:
+            return False
+        if time.time() - ts > self._ttl_seconds:
+            self._items.pop(value, None)
+            return False
+        return True
+
+    def __len__(self) -> int:
+        self._prune(time.time())
+        return len(self._items)
+
+    def __iter__(self):
+        self._prune(time.time())
+        return iter(list(self._items.keys()))
+
+
 class MobileGatewayAuthV2Mixin:
     """Gateway v2 auth, QR pairing, 30-day sliding refresh, device management,
     presence, and events WebSocket mixed into :class:`MobileGatewayMixin`."""
 
     def _mobile_v2_init(self) -> None:
         self._mobile_refresh_tokens: dict[str, dict[str, Any]] = {}
-        self._mobile_revoked_refresh_hashes: set[str] = set()
+        self._mobile_revoked_refresh_hashes: _BoundedRevokedHashSet = _BoundedRevokedHashSet()
+        self._mobile_background_tasks: set[asyncio.Task] = set()
         self._mobile_rotated_refresh_devices: dict[str, str] = {}
         self._mobile_pending_locations: dict[str, dict[str, Any]] = {}
         self._mobile_qr_codes: dict[str, dict[str, Any]] = {}
@@ -477,12 +541,48 @@ class MobileGatewayAuthV2Mixin:
             self._mobile_rotated_refresh_devices.clear()
             self._mobile_pending_locations.clear()
             self._mobile_qr_codes.clear()
-        for ws in sockets:
+        for task in tuple(getattr(self, '_mobile_background_tasks', ()) or ()):
+            if not task.done():
+                task.cancel()
+        if sockets:
+            await asyncio.gather(*(asyncio.wait_for(ws.close(code=1001), timeout=2)
+                                   for ws in sockets if not getattr(ws, 'closed', True)), return_exceptions=True)
+
+    def _mobile_track_background_task(self, coro: Any, *, label: str) -> asyncio.Task | None:
+        """Schedule a fire-and-forget coroutine with strong retention & exception reaping."""
+        creator = getattr(self, '_create_lifecycle_background_task', None)
+        if callable(creator):
             try:
-                if not getattr(ws, 'closed', True):
-                    await ws.close()
-            except Exception:
-                pass
+                return creator(coro, label=label)
+            except RuntimeError:
+                close = getattr(coro, 'close', None)
+                if callable(close):
+                    close()
+                return None
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            close = getattr(coro, 'close', None)
+            if callable(close):
+                close()
+            return None
+        tasks = getattr(self, '_mobile_background_tasks', None)
+        if tasks is None:
+            tasks = set()
+            self._mobile_background_tasks = tasks
+        task = loop.create_task(coro, name=f'companion-v2:{label}')
+        tasks.add(task)
+
+        def _reap(done: asyncio.Task) -> None:
+            tasks.discard(done)
+            if done.cancelled():
+                return
+            exc = done.exception()
+            if exc is not None:
+                logger.debug('[RealityCompanion] 移动端后台任务失败 label=%s error_type=%s', label, type(exc).__name__)
+
+        task.add_done_callback(_reap)
+        return task
 
     @staticmethod
     def _mobile_json_error_v2(
@@ -974,11 +1074,11 @@ class MobileGatewayAuthV2Mixin:
         )
         return ({'ok': True, 'data': {'devices': devices, 'count': len(devices)}}, 200)
 
-    def _mobile_revoke_device_for_user(self, user_id: str, device_id: str) -> dict[str, Any]:
+    def _mobile_collect_revoke_device(self, user_id: str, device_id: str) -> tuple[dict[str, Any], list[Any]]:
         target_uid = _clean_text(user_id, 120)
         target_dev = _clean_device_id(device_id)
         if not target_dev:
-            return {'found': False, 'sessions_revoked': 0, 'refresh_tokens_revoked': 0}
+            return ({'found': False, 'persisted': True, 'sessions_revoked': 0, 'refresh_tokens_revoked': 0}, [])
         sessions_revoked = 0
         refresh_revoked = 0
         sockets_to_close: list[Any] = []
@@ -1015,21 +1115,40 @@ class MobileGatewayAuthV2Mixin:
                     meta = self._mobile_event_ws_meta.get(id(ws), {})
                     if meta.get('device_id') == target_dev:
                         sockets_to_close.append(ws)
-        if sessions_revoked or refresh_revoked:
-            self._mobile_save_persisted_state(explicit_empty=True)
-            for ws in sockets_to_close:
-                try:
-                    loop = asyncio.get_running_loop()
-                    if not getattr(ws, 'closed', True):
-                        loop.create_task(ws.close(code=4001, message=b'device_revoked'))
-                except Exception:
-                    pass
-        return {
+        return ({
             'found': bool(sessions_revoked or refresh_revoked),
+            'persisted': True,
             'device_id': target_dev,
             'sessions_revoked': sessions_revoked,
             'refresh_tokens_revoked': refresh_revoked,
-        }
+        }, sockets_to_close)
+
+    def _mobile_close_revoked_sockets(self, sockets_to_close: list[Any], *, reason: bytes) -> None:
+        for ws in sockets_to_close:
+            try:
+                if not getattr(ws, 'closed', True):
+                    self._mobile_track_background_task(
+                        ws.close(code=4001, message=reason),
+                        label='mobile_ws_revoke_close',
+                    )
+            except Exception:
+                pass
+
+    def _mobile_revoke_device_for_user(self, user_id: str, device_id: str) -> dict[str, Any]:
+        result, sockets_to_close = self._mobile_collect_revoke_device(user_id, device_id)
+        if result['found']:
+            result['persisted'] = self._mobile_save_persisted_state(explicit_empty=True) is not False
+            self._mobile_close_revoked_sockets(sockets_to_close, reason=b'device_revoked')
+        return result
+
+    async def _mobile_revoke_device_for_user_async(self, user_id: str, device_id: str) -> dict[str, Any]:
+        result, sockets_to_close = self._mobile_collect_revoke_device(user_id, device_id)
+        if result['found']:
+            result['persisted'] = (
+                await asyncio.to_thread(self._mobile_save_persisted_state, explicit_empty=True)
+            ) is not False
+            self._mobile_close_revoked_sockets(sockets_to_close, reason=b'device_revoked')
+        return result
 
     def _mobile_revoke_all_on_token_rotation(self) -> None:
         """Invalidate all in-memory sessions, refresh tokens, and active QR codes on token rotation."""
@@ -1051,13 +1170,7 @@ class MobileGatewayAuthV2Mixin:
                 self._mobile_snapshot_owner.session_changed(uid)
                 sockets_to_close.extend(list(self._mobile_event_ws_clients.get(uid, ())))
         self._mobile_save_persisted_state(explicit_empty=True)
-        for ws in sockets_to_close:
-            try:
-                loop = asyncio.get_running_loop()
-                if not getattr(ws, 'closed', True):
-                    loop.create_task(ws.close(code=4001, message=b'pairing_token_rotated'))
-            except Exception:
-                pass
+        self._mobile_close_revoked_sockets(sockets_to_close, reason=b'pairing_token_rotated')
 
     async def mobile_auth_revoke(self) -> tuple[dict[str, Any], int]:
         auth = self._mobile_authorize()
@@ -1068,10 +1181,22 @@ class MobileGatewayAuthV2Mixin:
         if not device_id:
             return self._mobile_json_error_v2('请提供有效的 device_id', 400, code='device_id_required')
         user_id = _clean_text(auth.get('user_id'), 120)
-        res = self._mobile_revoke_device_for_user(user_id, device_id)
+        return await self._mobile_revoke_result_async(user_id, device_id)
+
+    def _mobile_format_revoke_response(self, res: dict[str, Any]) -> tuple[dict[str, Any], int]:
+        if not res['persisted']:
+            return self._mobile_json_error_v2('无法确认设备撤销状态', 503, code='mobile_state_unavailable')
         if not res['found']:
             return self._mobile_json_error_v2('未找到该已配对设备', 404, code='device_not_found')
         return ({'ok': True, 'data': {'revoked': True, **res}}, 200)
+
+    def _mobile_revoke_result(self, user_id, device_id):
+        res = self._mobile_revoke_device_for_user(user_id, device_id)
+        return self._mobile_format_revoke_response(res)
+
+    async def _mobile_revoke_result_async(self, user_id, device_id):
+        res = await self._mobile_revoke_device_for_user_async(user_id, device_id)
+        return self._mobile_format_revoke_response(res)
 
     async def mobile_auth_delete_device(self, device_id: str = '') -> tuple[dict[str, Any], int]:
         auth = self._mobile_authorize()
@@ -1081,10 +1206,7 @@ class MobileGatewayAuthV2Mixin:
         if not clean_id:
             return self._mobile_json_error_v2('请提供有效的 device_id', 400, code='device_id_required')
         user_id = _clean_text(auth.get('user_id'), 120)
-        res = self._mobile_revoke_device_for_user(user_id, clean_id)
-        if not res['found']:
-            return self._mobile_json_error_v2('未找到该已配对设备', 404, code='device_not_found')
-        return ({'ok': True, 'data': {'revoked': True, **res}}, 200)
+        return await self._mobile_revoke_result_async(user_id, clean_id)
 
     async def _mobile_aiohttp_delete_device(self, aio_request: Any) -> Any:
         device_id = _clean_device_id(aio_request.match_info.get('device_id', ''))
@@ -2181,16 +2303,7 @@ class MobileGatewayAuthV2Mixin:
 
         def _schedule(ws: Any) -> bool:
             send = _send(ws)
-            try:
-                creator = getattr(self, '_create_lifecycle_background_task', None)
-                if callable(creator):
-                    creator(send, label='mobile_events_ws_push')
-                else:
-                    asyncio.create_task(send)
-            except RuntimeError:
-                send.close()
-                return False
-            return True
+            return self._mobile_track_background_task(send, label='mobile_events_ws_push') is not None
 
         try:
             current_loop = asyncio.get_running_loop()

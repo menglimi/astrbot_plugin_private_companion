@@ -23,11 +23,13 @@ from companion_v2.delivery.plan import CONTENT_KINDS, OutboundPlan
 DEFAULT_ORDER = "[]"
 MAX_ORDER_KINDS = len(CONTENT_KINDS)
 
-ReplyQuotePolicyMode = Literal["classic", "smart_gap", "probabilistic"]
-REPLY_QUOTE_POLICIES = frozenset(("classic", "smart_gap", "probabilistic"))
+ReplyQuotePolicyMode = Literal["classic", "smart_gap", "smart_pushed", "probabilistic"]
+REPLY_QUOTE_POLICIES = frozenset(("classic", "smart_gap", "smart_pushed", "probabilistic"))
 DEFAULT_REPLY_QUOTE_POLICY: ReplyQuotePolicyMode = "classic"
 SMART_GAP_MIN_INTERVENING_MESSAGES = 2
 SMART_GAP_HIGH_LATENCY_SECONDS = 12.0
+SMART_PUSHED_MIN_INTERVENING_MESSAGES = 1
+SMART_PUSHED_FALLBACK_LATENCY_SECONDS = 60.0
 
 
 def component_order(settings):
@@ -168,6 +170,36 @@ class SmartGapReplyQuotePolicy:
         return target_id
 
 
+class SmartPushedReplyQuotePolicy:
+    """Deterministic pushed-count quote policy (zero 12s latency false-positives).
+
+    - Quotes whenever at least 1 intervening message arrived (``pushed >= 1``),
+      OR extreme response delay (``>= 60s``), OR a merged multi-target turn.
+    - Omits quotes when adjacent (``pushed == 0``) and ``< 60s``, avoiding
+      redundant self-quotes during deep-thinking turns in quiet chats.
+    """
+
+    def resolve(
+        self,
+        settings: Mapping[str, Any],
+        *,
+        text: str,
+        target_id: str,
+        target_distance: int | None = None,
+        response_latency_seconds: float | None = None,
+    ) -> str:
+        if bool(settings.get("_is_multitarget_route")):
+            return target_id
+        if target_distance is not None and max(0, int(target_distance)) >= SMART_PUSHED_MIN_INTERVENING_MESSAGES:
+            return target_id
+        if (
+            response_latency_seconds is not None
+            and float(response_latency_seconds) >= SMART_PUSHED_FALLBACK_LATENCY_SECONDS
+        ):
+            return target_id
+        return ""
+
+
 class ProbabilisticReplyQuotePolicy:
     """Distance-weighted probabilistic quote policy (human-like group quoting)."""
 
@@ -204,6 +236,7 @@ class ProbabilisticReplyQuotePolicy:
 REPLY_QUOTE_POLICY_REGISTRY: MappingProxyType[str, ReplyQuotePolicy] = MappingProxyType({
     "classic": ClassicReplyQuotePolicy(),
     "smart_gap": SmartGapReplyQuotePolicy(),
+    "smart_pushed": SmartPushedReplyQuotePolicy(),
     "probabilistic": ProbabilisticReplyQuotePolicy(),
 })
 

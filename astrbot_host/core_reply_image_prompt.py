@@ -1247,8 +1247,63 @@ def _preferred_route_system_guidance(actions, values) -> str:
     )
 
 
+def _build_compact_image_output_index(actions, values, offered, *, reference_limit=None) -> str:
+    """Return a compact (~350-char) static index for ``system_prompt`` when deferred guide is enabled.
+
+    Keeps ``system_hash`` 100% byte-identical across turns while offloading the
+    5,068-char delivery/reference/wardrobe manual onto on-demand per-turn notes.
+    """
+    from .core_reply_tools import native_tool_name
+
+    parts: list[str] = []
+    compact_tools = "；".join(
+        f"{native_tool_name(action)}（{_COMPACT_TOOL_PURPOSES.get(action, '')}）"
+        for action in actions
+    )
+    parts.append(f"【图片能力索引】可用工具：{compact_tools}")
+    if values.get("image_delivery_mode", "auto_send") == "auto_send":
+        parts.append("工具成功后系统自动发图（delivered=true 勿重复发图或调 send_message_to_user）；仅在真正要画/改图时调用。")
+    else:
+        parts.append("工具成功后用 send_message_to_user 投递缓存路径；仅在真正要画/改图时调用。")
+    route_guidance = _preferred_route_system_guidance(actions, values)
+    if route_guidance:
+        parts.append(route_guidance)
+    if reference_limit is not None:
+        parts.append(f"参考图上限：{reference_limit} 张（有 [生图参考] 时按需传 reference_ids/reference_roles）。")
+    if any(item.spec.action == "qzone.post.publish" for item in offered):
+        parts.append("空间配图请把返回的 artifact_id 传给 companion_v2_qzone_post_publish.image_ids。")
+    return "\n".join(parts)
+
+
+def _turn_needs_detailed_image_guide(
+    *,
+    matched: bool,
+    has_images: bool,
+    face_signal,
+    mirror_hint: str,
+    scene_hint: str,
+    bundle,
+) -> bool:
+    """Return True when the current turn likely needs the full image delivery/reference guide."""
+    if matched or has_images or face_signal is not None or bool(mirror_hint) or bool(scene_hint):
+        return True
+    if bundle is not None:
+        media_req = str(getattr(bundle, "media_request", "") or "").strip().lower()
+        if not media_req and isinstance(bundle, Mapping):
+            media_req = str(bundle.get("media_request") or "").strip().lower()
+        if media_req and media_req != "none":
+            return True
+        tool_need = str(getattr(bundle, "tool_need", "") or "").strip().lower()
+        if not tool_need and isinstance(bundle, Mapping):
+            tool_need = str(bundle.get("tool_need") or "").strip().lower()
+        if tool_need == "image":
+            return True
+    return False
+
+
 def inject_core_image_prompt(session, request, offered, values, *,
-                             precomputed_reference_material=_IMAGE_REFERENCE_UNSET):
+                             precomputed_reference_material=_IMAGE_REFERENCE_UNSET,
+                             deferred_guide: bool | None = None):
     """Keep configuration in system and per-turn hints in the turn suffix."""
     session.state.pop("_image_reference_material", None)
     session.state.pop("_image_face_mismatch", None)
@@ -1273,15 +1328,17 @@ def inject_core_image_prompt(session, request, offered, values, *,
     prepared = getattr(session, "prepared", None)
     original = prepared.get("native_input") if isinstance(prepared, Mapping) else None
     user_text = getattr(original, "text", "")
+    has_images = bool(getattr(original, "images", ()))
+    state = getattr(session, "state", None)
+    bundle = prepared.get("laya_turn_bundle") if isinstance(prepared, Mapping) else None
     rule_hint = ""
+    matched = False
     if values["trigger_mode"] == "rules":
-        state = getattr(session, "state", None)
         command = state.get("functional_command") if isinstance(state, Mapping) else None
-        bundle = prepared.get("laya_turn_bundle") if isinstance(prepared, Mapping) else None
         matched = is_effective_image_request(
             user_text,
             command=command,
-            has_images=bool(getattr(original, "images", ())),
+            has_images=has_images,
             turn_intent_bundle=bundle,
         )
         if matched:
@@ -1301,14 +1358,9 @@ def inject_core_image_prompt(session, request, offered, values, *,
     mirror_hint = mirror_selfie_guidance(user_text)
     if mirror_hint and isinstance(session.state, dict):
         session.state["_image_mirror_selfie"] = True
-    state = getattr(session, "state", None)
     scene_hint = state.get("_image_scene_context", "") if isinstance(state, Mapping) else ""
     if isinstance(state, dict):
         state["_image_scene_turn_note_delivered"] = bool(scene_hint)
-    _record_turn_note(
-        session,
-        "\n".join(part for part in (rule_hint, attachment_hint, face_hint, mirror_hint, scene_hint) if part),
-    )
     delivery_instruction = (
         _DELIVERY_AUTO_SEND
         if values.get("image_delivery_mode", "auto_send") == "auto_send"
@@ -1369,4 +1421,36 @@ def inject_core_image_prompt(session, request, offered, values, *,
             material = prefetch_core_image_reference_material(session, offered, values)
             if material is not None:
                 session.state["_image_reference_material"] = material
-    set_system_instruction(request, "image_output", instruction)
+    use_deferred = (
+        bool(deferred_guide)
+        if deferred_guide is not None
+        else bool(
+            values.get("deferred_image_guide_enabled")
+            or (isinstance(prepared, Mapping) and prepared.get("deferred_image_guide_enabled"))
+            or (isinstance(state, Mapping) and state.get("_deferred_tool_registry") is not None)
+        )
+    )
+    if use_deferred:
+        compact_index = _build_compact_image_output_index(
+            actions, values, offered, reference_limit=reference_limit,
+        )
+        need_detail = _turn_needs_detailed_image_guide(
+            matched=matched,
+            has_images=has_images,
+            face_signal=face_signal,
+            mirror_hint=mirror_hint,
+            scene_hint=scene_hint,
+            bundle=bundle,
+        )
+        detail_note = instruction if need_detail else ""
+        _record_turn_note(
+            session,
+            "\n".join(part for part in (rule_hint, attachment_hint, face_hint, mirror_hint, scene_hint, detail_note) if part),
+        )
+        set_system_instruction(request, "image_output", compact_index)
+    else:
+        _record_turn_note(
+            session,
+            "\n".join(part for part in (rule_hint, attachment_hint, face_hint, mirror_hint, scene_hint) if part),
+        )
+        set_system_instruction(request, "image_output", instruction)

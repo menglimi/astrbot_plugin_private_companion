@@ -1306,12 +1306,14 @@ window.CompanionImageMaterialsPage = (() => {
         : parseTags(target.value);
     }
     if (target.matches("[data-im-search]")) {
+      if (event.isComposing) return;
       state.searchQuery = target.value;
-      const cursor = target.selectionStart;
+      const selStart = Number.isInteger(target.selectionStart) ? target.selectionStart : target.value.length;
+      const selEnd = Number.isInteger(target.selectionEnd) ? target.selectionEnd : selStart;
       render();
       const replacement = state.root?.querySelector?.("[data-im-search]");
-      replacement?.focus?.();
-      if (Number.isInteger(cursor)) replacement?.setSelectionRange?.(cursor, cursor);
+      replacement?.focus?.({ preventScroll: true });
+      try { replacement?.setSelectionRange?.(selStart, selEnd); } catch {}
     }
     if (target.matches("[data-im-wardrobe-name]")) {
       state.wardrobeName = target.value;
@@ -1476,6 +1478,7 @@ window.CompanionImageMaterialsPage = (() => {
     state.abort = new AbortController();
     state.root.addEventListener("click", click, {signal: state.abort.signal});
     state.root.addEventListener("input", input, {signal: state.abort.signal});
+    state.root.addEventListener("compositionend", input, {signal: state.abort.signal});
     state.root.addEventListener("change", change, {signal: state.abort.signal});
     state.root.addEventListener("toggle", event => {
       if (!event.target?.matches?.('[data-im-section="retention"]') || !event.target.isConnected) return;

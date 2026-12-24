@@ -859,8 +859,8 @@ def _resolve_selected_providers(
 _IMAGE_REVIEW_RUBRIC_TO_LABEL = {
     "pass": "safe",
     "reject_nsfw": "adult_nsfw",
-    "reject_artifact": "disallowed",
-    "reject_mismatch": "disallowed",
+    "reject_artifact": "quality_reject",
+    "reject_mismatch": "quality_reject",
 }
 
 
@@ -1084,7 +1084,7 @@ async def review_image_bytes_for_group_gate(
                     break
                 answers.append({"provider_id": pid, "label": lbl, "confidence": conf})
                 providers_used.append(pid)
-                if mode == "single" or lbl in ("adult_nsfw", "disallowed"):
+                if mode == "single" or lbl == "disallowed":
                     break
         except asyncio.CancelledError:
             raise
@@ -1106,16 +1106,26 @@ async def review_image_bytes_for_group_gate(
                 timeout_seconds=timeout_seconds,
             )
             if decision_hit is not None:
-                answers.append({
-                    "provider_id": decision_hit["provider_id"],
-                    "label": decision_hit["label"],
-                    "confidence": decision_hit["confidence"],
-                })
-                providers_used.append(decision_hit["provider_id"])
+                if decision_hit["label"] == "quality_reject":
+                    # Image quality artifacts or prompt mismatches are NOT safety/NSFW
+                    # violations and must never be conflated with illegal "disallowed"
+                    # labels or short-circuit VLM safety verification.
+                    logger.debug(
+                        "[CompanionV2][image_review_gate] 多模态预审仅标注画质/匹配项 (%s)，交由安全审图复核",
+                        decision_hit.get("verdict"),
+                    )
+                    decision_hit = None
+                else:
+                    answers.append({
+                        "provider_id": decision_hit["provider_id"],
+                        "label": decision_hit["label"],
+                        "confidence": decision_hit["confidence"],
+                    })
+                    providers_used.append(decision_hit["provider_id"])
 
         need_vlm = (
             decision_hit is None
-            or (mode == "dual" and decision_hit["label"] == "safe")
+            or (mode == "dual" and decision_hit["label"] != "disallowed")
         )
         if need_vlm:
             selected, resolve_error = _resolve_selected_providers(
@@ -1139,7 +1149,7 @@ async def review_image_bytes_for_group_gate(
                             break
                         answers.append(answer)
                         providers_used.append(pid)
-                        if mode == "single" or answer["label"] in ("adult_nsfw", "disallowed"):
+                        if mode == "single" or answer["label"] == "disallowed":
                             break
                 except asyncio.CancelledError:
                     raise

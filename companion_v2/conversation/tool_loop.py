@@ -112,6 +112,11 @@ _FIELD_SCHEMAS = {
     "handle": {"type": "string"},
     "after_id": {"type": "string", "description": "上一页返回的提醒游标"},
     "operation_id": {"type": "string", "description": "便签或提醒的原操作回执 ID"},
+    "trigger_on_speaker_id": {
+        "type": "string",
+        "maxLength": 128,
+        "description": "可选：指定某位已验证发言人 ID（如群成员 QQ 号），在其下次发言出现时触发提醒。",
+    },
     "schedule": _SCHEDULE_SCHEMA,
 }
 

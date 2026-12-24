@@ -193,6 +193,9 @@ def core_decision_facts(event, prepared, application, *, at):
         if isinstance(group_admission.get("continuation"), dict):
             facts["group_continuation"] = dict(group_admission["continuation"])
         facts["group_participation_policy"] = dict(group_admission.get("participation_policy") or {})
+        pres = prepared.get("presentation_settings") if isinstance(prepared.get("presentation_settings"), Mapping) else {}
+        if pres.get("group_laya_peer_framing_enabled") is True:
+            facts["group_participation_policy"]["peer_framing_enabled"] = True
         if isinstance(group_admission.get("question_reference"), dict):
             facts["question_reference"] = dict(group_admission["question_reference"])
         participation = getattr(getattr(application, "tools", None), "group_participation", None)
@@ -210,6 +213,19 @@ def core_decision_facts(event, prepared, application, *, at):
         sender_name = display_names.get(sender, "")
         if sender_name:
             facts["speaker_display_name"] = sender_name
+        if facts["group_participation_policy"].get("peer_framing_enabled") is True:
+            speaker_label = sender_name or (f"群友(*{sender[-4:]})" if len(sender) >= 4 else sender or "群友")
+            if trigger["mentioned"] or trigger.get("quoted_bot") or trigger["native_wakeup"] or group_admission.get("reason") == "direct_word":
+                facts["talking_to"] = f"{speaker_label} -> 你"
+            elif trigger["mentions_others"]:
+                other_ids = trigger.get("mentioned_other_ids") or ()
+                other_label = display_names.get(str(other_ids[0]), "其他群友") if other_ids else "其他群友"
+                facts["talking_to"] = f"{speaker_label} -> {other_label}"
+            else:
+                facts["talking_to"] = f"{speaker_label} -> 群"
+            persona_raw = str(prepared.get("persona_summary") or prepared.get("instruction") or "").strip()
+            if persona_raw:
+                facts["persona_summary"] = " ".join(persona_raw.split())[:300]
         if participation is not None:
             items, turns = participation.admission.native_participation_history(
                 context, prepared.get("instruction", ""), at=at)

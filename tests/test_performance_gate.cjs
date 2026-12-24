@@ -18,12 +18,12 @@ test("官方配置页不再暴露会隐藏管理界面的 performance.enabled �
   assert.equal(SCHEMA.performance.items.profile.invisible, true);
 });
 
-test("陪伴小屋直接加载全部资源，不含 performance-gate.js 或惰性门控 template", () => {
+test("陪伴小屋不含旧 performance-gate.js 门控，首页直载核心包并按路由惰性声明子页资源", () => {
   assert.equal(fs.existsSync(path.join(PAGE, "performance-gate.js")), false);
   assert.doesNotMatch(INDEX, /companion-full-assets/);
   assert.doesNotMatch(INDEX, /performance-gate\.js/);
   assert.doesNotMatch(INDEX, /data-companion-booting/);
-  for (const asset of ["bundle.css", "assets/voxel-room.js", "app.js", "models-page.js", "tuning-page.js"]) {
+  for (const asset of ["home-bundle.css", "subpages-bundle.css", "assets/voxel-room.js", "app.js", "models-page.js", "tuning-page.js"]) {
     assert.match(INDEX, new RegExp(asset.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
   }
   const cssSources = JSON.parse(fs.readFileSync(path.join(PAGE, "css-sources.json"), "utf8"));

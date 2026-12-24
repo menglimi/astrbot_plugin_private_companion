@@ -691,7 +691,7 @@ test("静态工程门禁：零原生 alert/confirm/prompt、脚本哈希与样�
 
   const indexHtml = readPageFile("index.html");
   assert.match(indexHtml, /<script defer src="config-tiers\.js\?v=[0-9a-f]{12}"><\/script>/);
-  assert.match(indexHtml, /<script defer src="preset-diff-undo\.js\?v=[0-9a-f]{12}"><\/script>/);
+  assert.match(indexHtml, /<script(?:\s+defer)? src="preset-diff-undo\.js\?v=[0-9a-f]{12}"><\/script>/);
   assert.ok(
     indexHtml.indexOf('src="config-tiers.js') < indexHtml.indexOf('src="app.js')
     && indexHtml.indexOf('src="preset-diff-undo.js') < indexHtml.indexOf('src="app.js'),

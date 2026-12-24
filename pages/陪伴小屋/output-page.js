@@ -2028,10 +2028,25 @@ window.CompanionOutputPage=(()=>{
       if(live(id)&&serial===workTicket){
         button.disabled=false;
         button.textContent="采用为正式稿";
+        button.parentElement?.querySelectorAll?.('[data-adopt-alert]')?.forEach(n=>n.remove());
         const message=document.createElement("span");
         message.setAttribute("role","alert");
-        message.textContent=["revision_conflict","stale_candidate"].includes(error.code)
-          ?"作品已经更新，请关闭窗口并刷新后再采用。":"暂未确认采用。请刷新作品核对当前版本。";
+        message.dataset.adoptAlert="1";
+        const workErrors={
+          revision_conflict:"作品已经更新，请关闭窗口并刷新后再采用。",
+          stale_candidate:"候选稿版本已过期，请关闭窗口并刷新后再采用。",
+          work_not_found:"找不到该作品，请刷新列表核对。",
+          work_version_not_found:"找不到该候选版本，请刷新后重试。",
+          work_already_adopted:"该候选版本已收录为正式稿。",
+          work_storage_unavailable:"作品存储暂不可用，请稍后重试。",
+          work_cover_unavailable:"作品封面暂不可用，请稍后重试。",
+          work_cover_too_large:"作品封面体积过大，请压缩后再试。",
+          work_cover_invalid:"作品封面格式无效，请重新选择图片。",
+          work_request_invalid:"作品操作参数无效，请刷新页面后重试。",
+          scope_changed:"当前角色或会话已切换，请重新打开作品后再操作。",
+          authorization_denied:"当前权限不允许修改此作品。",
+        };
+        message.textContent=workErrors[error?.code]||error?.message||"暂未确认采用。请刷新作品核对当前版本。";
         button.after(message);
       }
     }
@@ -2055,7 +2070,7 @@ window.CompanionOutputPage=(()=>{
   function selector(){
     const host=root?.querySelector("[data-output-native-selector]");
     if(!host)return;
-    host.innerHTML=draft?`<div class="output-native-route-summary"><div><strong>文生图与改图独立路由 · 统一在「模型与连接 → 生图模型」管理</strong><span>在线模型协议、密钥、队列优先级与连通性测试集中在「模型与连接 → 生图模型」维护；此处保留总开关、NAI 联动与本地后处理。</span></div><button type="button" class="button small primary" data-go="manage" data-manage="models" data-model-tab-target="image">管理生图模型与队列 ${icon("arrow-up-right")}</button></div><label class="output-backend-enable"><input type="checkbox" data-output-native-field="enabled"${draft.enabled?" checked":""}${busy?" disabled":""}>启用 V2 生图后端<span class="output-status-chip${draft.enabled?" is-ready":""}">${draft.enabled?"已开启":"未开启"}</span></label>${!hostRegistered&&draft.enabled?`<div class="output-config-unavailable" role="status">当前 V2 工具目录尚未接入此图片提供方。<button type="button" class="button small" data-output-native-action="reconnect"${busy?" disabled":""}>重连 V2 执行器</button></div>`:""}`:`<div class="output-config-unavailable" role="status"><span>${esc(notice||"正在读取生图模型配置…")}</span>${!product()?.role()?.model_api?`<button type="button" class="output-inline-link" data-go="manage" data-manage="host">账号与会话 ${icon("arrow-up-right")}</button>`:""}</div>`;
+    host.innerHTML=draft?`<div class="output-native-route-summary"><div><strong>文生图与改图独立路由 · 统一在「模型与连接 → 生图模型」管理</strong><span>在线模型协议、密钥、队列优先级与连通性测试集中在「模型与连接 → 生图模型」维护；此处保留总开关、NAI 联动与本地后处理。</span></div><button type="button" class="button small primary" data-go="manage" data-manage="models" data-model-tab-target="image">管理生图模型与队列 ${icon("arrow-up-right")}</button></div><label class="output-backend-enable"><input type="checkbox" data-output-native-field="enabled"${draft.enabled?" checked":""}${busy?" disabled":""}>启用内置生图后端<span class="output-status-chip${draft.enabled?" is-ready":""}">${draft.enabled?"已开启":"未开启"}</span></label>${!hostRegistered&&draft.enabled?`<div class="output-config-unavailable" role="status">当前工具目录尚未接入此图片提供方。<button type="button" class="button small" data-output-native-action="reconnect"${busy?" disabled":""}>重连生图执行器</button></div>`:""}`:`<div class="output-config-unavailable" role="status"><span>${esc(notice||"正在读取生图模型配置…")}</span>${!product()?.role()?.model_api?`<button type="button" class="output-inline-link" data-go="manage" data-manage="host">账号与会话 ${icon("arrow-up-right")}</button>`:""}</div>`;
   }
   function naiBackend(){
     const status=naiStatus||{},labels={generate:"文生图",edit:"参考图改图"};

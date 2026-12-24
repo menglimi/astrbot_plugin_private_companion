@@ -243,7 +243,7 @@ class OpenLiveClient(ws_base.WebSocketClientBase):
         self._game_heartbeat_timer_handle = asyncio.get_running_loop().call_later(
             self._game_heartbeat_interval, self._on_send_game_heartbeat
         )
-        asyncio.create_task(self._send_game_heartbeat())
+        self._spawn_bg_task(self._send_game_heartbeat())
 
     async def _send_game_heartbeat(self):
         """
@@ -333,7 +333,7 @@ class OpenLiveClient(ws_base.WebSocketClientBase):
 
             self._need_init_room = True
             if self._websocket is not None and not self._websocket.closed:
-                asyncio.create_task(self._websocket.close())
+                self._spawn_bg_task(self._websocket.close())
             return
 
         try:

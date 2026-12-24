@@ -219,7 +219,7 @@ test("Playwright DOM Locate Audit: every newly added Cottage control mounts, aut
   try { ({ chromium } = require("playwright")); } catch (_) {}
   if (!chromium) return;
 
-  const bundleCss = readPage("bundle.css");
+  const bundleCss = readPage("home-bundle.css") + "\n" + readPage("subpages-bundle.css");
   const hostOptionsJs = readPage("host-options-page.js");
   const layaJs = readPage("laya-control-center.js");
   const hasBanterUi = hostOptionsJs.includes("group_banter_fast_path_enabled");

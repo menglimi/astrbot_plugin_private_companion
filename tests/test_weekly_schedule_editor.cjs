@@ -27,7 +27,8 @@ test("the weekly schedule editor preserves imports and saves visual slot and dat
     body: '<!doctype html><html data-theme="courtyard" data-theme-ready data-room-ready><body><main class="state-config-page"></main></body></html>',
   }));
   await page.goto("http://weekly-schedule.test/");
-  await page.addStyleTag({path: path.join(house, "bundle.css")});
+  await page.addStyleTag({path: path.join(house, "home-bundle.css")});
+  await page.addStyleTag({path: path.join(house, "subpages-bundle.css")});
   for (const name of ["state-weekly-schedule", "state-maintenance", "state-editor"])
     await page.addScriptTag({path: path.join(house, name + ".js")});
   await page.evaluate(() => {

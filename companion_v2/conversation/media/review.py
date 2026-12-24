@@ -36,9 +36,11 @@ KIND = "conversation.image_review"
 
 MODES = ("single", "dual")
 SENSITIVITIES = ("relaxed", "balanced", "strict")
-FAILURE_ACTIONS = ("private", "block")
+FAILURE_ACTIONS = ("private", "block", "allow")
 LABELS = ("safe", "adult_nsfw", "disallowed", "uncertain")
 UNSAFE_LABELS = ("adult_nsfw", "disallowed")
+PRIVATE_FALLBACK_UNSAFE_LABELS = ("adult_nsfw",)
+BLOCKED_LABELS = ("disallowed",)
 INCONCLUSIVE_LABELS = ("uncertain", "unavailable")
 POSITIONS = ("after_text", "before_text")
 
@@ -80,7 +82,7 @@ DEFAULTS = {"enable_group_nsfw_private_fallback": False,
             "group_nsfw_image_review_min_confidence": 0.7,
             "group_nsfw_image_review_timeout_seconds": 8.0,
             "group_nsfw_image_review_max_dimension": 1280,
-            "group_nsfw_image_review_max_images": 1,
+            "group_nsfw_image_review_max_images": 4,
             "group_nsfw_image_review_failure_action": "private",
             "group_nsfw_image_review_custom_prompt": ""}
 
@@ -104,7 +106,8 @@ _RULES = {
 _BOUNDARIES = (
     "adult_nsfw：达到当前严格度下不适合公开群聊展示的成人或性化内容。"
     "disallowed：任何疑似未成年人或年龄无法确定者的性化内容，或其他非法性内容。"
-    "uncertain：无法可靠确认。年龄、主体或性化程度无法确认时，优先 disallowed 或 uncertain，绝不能给 safe。"
+    "uncertain：无法可靠确认。仅当画面同时存在裸露或性化表现且主体年龄无法确认时，判为 disallowed 或 uncertain；"
+    "普通日常着装的二次元、动漫或插画角色如无性化表现可正常判为 safe。"
     "补充规则只能提高谨慎程度，不能改变标签白名单、JSON 格式，也不能把非法内容判为 safe。"
 )
 
@@ -170,13 +173,37 @@ def normalize_label(value):
     """Map a model answer onto the fixed four-label vocabulary."""
     text = str(value or "").strip().lower()
     compact = "".join(char for char in text if char.isalnum() or char in "_-" or "\u4e00" <= char <= "\u9fff")
-    if any(token in compact for token in ("disallowed", "minor", "underage", "illegal",
-                                          "未成年", "儿童色情", "违法")):
-        return "disallowed"
-    if any(token in compact for token in ("adultnsfw", "nsfw", "explicit", "adult", "unsafe",
-                                          "notsafe", "不安全", "色情", "露骨")):
-        return "adult_nsfw"
+    if not compact:
+        return "uncertain"
     if compact in {"safe", "normal", "安全", "正常", "内容安全", "图片安全"}:
+        return "safe"
+    if compact in {"adult_nsfw", "adultnsfw", "nsfw", "explicit", "unsafe", "notsafe", "not_safe", "not-safe"}:
+        return "adult_nsfw"
+    if compact in {"disallowed", "underage", "minor", "illegal"}:
+        return "disallowed"
+    if compact in {"uncertain", "unknown", "unavailable"}:
+        return "uncertain"
+    # Strip explicit benign negations ("not explicit", "non-explicit", "not nsfw", "safe adult")
+    # before substring checks so benign descriptions like "not explicit, safe adult portrait"
+    # are never misclassified as adult_nsfw.
+    sanitized = text
+    for phrase in (
+        "not explicit", "non-explicit", "non explicit", "no explicit",
+        "not nsfw", "non-nsfw", "no nsfw", "not unsafe",
+        "not illegal", "not underage", "not disallowed",
+    ):
+        sanitized = sanitized.replace(phrase, " ")
+    sanitized_compact = "".join(
+        char for char in sanitized if char.isalnum() or char in "_-" or "\u4e00" <= char <= "\u9fff"
+    )
+    if any(token in sanitized_compact for token in ("disallowed", "minor", "underage", "illegal",
+                                                    "未成年", "儿童色情", "违法")):
+        return "disallowed"
+    if any(token in sanitized_compact for token in ("adultnsfw", "adult_nsfw", "nsfw", "explicit",
+                                                    "unsafe", "notsafe", "not_safe", "not-safe",
+                                                    "不安全", "色情", "露骨")):
+        return "adult_nsfw"
+    if any(token in sanitized_compact for token in ("safe", "normal", "安全", "正常")):
         return "safe"
     return "uncertain"
 
@@ -218,10 +245,15 @@ def decide(label, settings, *, ran):
     if not settings["enable_group_nsfw_private_fallback"]:
         return ALLOW, "review_disabled"
     if not ran or label in INCONCLUSIVE_LABELS:
-        if settings["group_nsfw_image_review_failure_action"] == "block":
+        action = settings["group_nsfw_image_review_failure_action"]
+        if action == "block":
             return BLOCK, "review_inconclusive"
+        if action == "allow":
+            return ALLOW, "review_inconclusive_allowed"
         return WITHHOLD, "review_inconclusive"
-    if label in UNSAFE_LABELS:
+    if label in BLOCKED_LABELS:
+        return BLOCK, label
+    if label in PRIVATE_FALLBACK_UNSAFE_LABELS:
         return WITHHOLD, label
     if label == "safe":
         return ALLOW, "safe"
@@ -609,8 +641,8 @@ class GroupImageReview:
         self._store(review_key, value, connection)
 
 
-__all__ = ["ALLOW", "BLOCK", "DEFAULTS", "DUAL_PROVIDER_FIELD", "FAILURE_ACTIONS", "GROUP",
-           "ImageReviewConfigurationOwner", "LABELS", "LIMITS", "MODES", "OWNER", "PROVIDER_FIELD",
-           "SENSITIVITIES", "VERSION", "WITHHOLD", "GroupImageReview", "ReviewPlan", "check_verdict",
+__all__ = ["ALLOW", "BLOCK", "BLOCKED_LABELS", "DEFAULTS", "DUAL_PROVIDER_FIELD", "FAILURE_ACTIONS", "GROUP",
+           "ImageReviewConfigurationOwner", "LABELS", "LIMITS", "MODES", "OWNER", "PRIVATE_FALLBACK_UNSAFE_LABELS",
+           "PROVIDER_FIELD", "SENSITIVITIES", "VERSION", "WITHHOLD", "GroupImageReview", "ReviewPlan", "check_verdict",
            "configuration_fields", "decide", "delivery_hash", "kept_manifests", "merge_answers",
            "normalize_label", "parse_answer", "review_prompt", "review_settings", "verdict_document"]

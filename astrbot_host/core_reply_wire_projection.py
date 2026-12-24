@@ -2297,11 +2297,27 @@ def project_wire_messages(
             if layered_image_budget is not None
             else parse_layered_image_budget_policy(config, strict=False)
         )
-        start = image_projection_start
+        # Fix ACP history-image skip: preserve small ACP prefixes (<= total_image_limit)
+        # byte-identically, but once accumulated historical images exceed the layered
+        # budget (> total_image_limit), apply layered decay across the full history so
+        # stale historical images never accumulate unboundedly (e.g. 36+ raw images).
+        layered_start = image_projection_start
+        if layered_start > 0 and layered_policy.enabled:
+            total_images_in_history = 0
+            for _msg in working:
+                _content = _value(_msg, "content")
+                if isinstance(_content, list):
+                    for _part in _content:
+                        _ptype = _part.get("type") if isinstance(_part, Mapping) else getattr(_part, "type", None)
+                        _ptype_val = str(getattr(_ptype, "value", _ptype) or "").strip().lower()
+                        if _ptype_val == "image_url" or getattr(_part, "image_url", None) is not None:
+                            total_images_in_history += 1
+            if total_images_in_history > layered_policy.total_image_limit:
+                layered_start = 0
         budgeted, img_stats = apply_layered_image_budget(
-            working[start:] if start else working, policy=layered_policy,
+            working[layered_start:] if layered_start else working, policy=layered_policy,
         )
-        working = working[:start] + budgeted if start else budgeted
+        working = working[:layered_start] + budgeted if layered_start else budgeted
         if img_stats.changed:
             layered_images_decayed = img_stats.thumbnail_images
             layered_images_evicted = img_stats.evicted_images

@@ -73,9 +73,16 @@ _EMAIL = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 _ID_CARD = re.compile(r"(?<!\d)[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx](?!\d)")
 _HTTP_URL = re.compile(r"https?://\S+", re.I)
 
+# Programmatic egress guard focuses strictly on genuine internal protocol /
+# system-architecture / tier-leakage markers rather than blocking everyday nouns
+# like "模型" (figure/model), "后台" (backstage), "内部" (interior), "插件",
+# "主人" (pet owner), or "老大". Credentials/PII and configured private nicknames
+# remain enforced separately via redact_public_text() and extra_blocked_terms.
 DEFAULT_PUBLIC_LEAK_PATTERNS = (
-    "私聊", "老大", "主人", "主要用户", "朋友用户", "次要用户",
-    "插件", "模型", "系统提示", "token", "后台", "内部", "记忆注入",
+    "私聊", "主要用户", "朋友用户", "次要用户",
+    "系统提示词", "系统提示", "记忆注入",
+    "<pc_meta", "</pc_meta>", "<pc_tts", "<pc_instr",
+    "companion_v2", "companion_reply_presentation",
 )
 
 _PRIVATE_ROLE_STATE_FIELDS = frozenset(("cycle", "health"))

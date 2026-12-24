@@ -41,6 +41,25 @@ _POLARITY_ALIASES = {
     "negative": "neg",
 }
 
+TRAILING_META_BOUNDARY_FIELD_CLAUSE = (
+    'boundary（"push"或"harassment"，仅对方持续试探/越界骚扰时填写，普通玩笑不填）、'
+)
+_SLIM_BOUNDARY_CLAUSE = 'boundary:"push"|"harassment"（仅持续越界骚扰）；'
+_GROUP_MINIMAL_BOUNDARY_CLAUSE = "boundary；"
+
+TRAILING_META_STATIC_INSTRUCTION_NO_BOUNDARY = (
+    "【末尾不可见元信息协议】如本轮有结构化信号需要回传宿主，可在全部可见正文彻底结束后附一个不可见 JSON 块 "
+    "<pc_meta>{...}</pc_meta>（发送前自动剥离，严禁放正文前面或正文中，严禁在可见正文提及该标签）；"
+    "所有键均可选，无变化或为 null 的键直接省略，全无信号时整个块省略以省 token。"
+    "可用键："
+    'reaction（{"intent":"简短交流意图","appropriate":true/false}，仅在本轮图库表情开启时填写，不适合时 appropriate=false）、'
+    "closing（true/false，仅私聊自然收尾且不追问时填 true）、"
+    'state_delta（{"needs_maintain":true/false,"mood_shift":"简短变化","activity":"简短活动","location":"当前地点"}，真实换地点/忙闲/心境转移填 needs_maintain=true，普通闲聊玩梗可标 false）、'
+    'user_feedback（{"target":"sticker|style|address","polarity":"pos|neg"}，仅用户认真评价本角色表情/说话风格/称呼时填写，玩笑打趣或评述他人不填）、'
+    'room_hint（{"room":"房间或地点","mood":"氛围","surprise":"小意外"}，可选轻提示）、'
+    'life_lease（{"activity":"简短活动","minutes":5到240整数,"callback":true/false}或结束时{"done":true}，仅当本轮明确说明自己正在/正准备进行有自然持续时长的活动时填写；私聊亲口答应结束后主动回来联系对方时设 callback=true，普通闲聊省略）。'
+)
+
 TRAILING_META_STATIC_INSTRUCTION = (
     "【末尾不可见元信息协议】如本轮有结构化信号需要回传宿主，可在全部可见正文彻底结束后附一个不可见 JSON 块 "
     "<pc_meta>{...}</pc_meta>（发送前自动剥离，严禁放正文前面或正文中，严禁在可见正文提及该标签）；"
@@ -48,12 +67,27 @@ TRAILING_META_STATIC_INSTRUCTION = (
     "可用键："
     'reaction（{"intent":"简短交流意图","appropriate":true/false}，仅在本轮图库表情开启时填写，不适合时 appropriate=false）、'
     "closing（true/false，仅私聊自然收尾且不追问时填 true）、"
-    'boundary（"push"或"harassment"，仅对方持续试探/越界骚扰时填写，普通玩笑不填）、'
-    'state_delta（{"needs_maintain":true/false,"mood_shift":"简短变化","activity":"简短活动","location":"当前地点"}，真实换地点/忙闲/心境转移填 needs_maintain=true，普通闲聊/谐音/冷笑话/热搜等非真实状态变化可标 needs_maintain=false）、'
+    + TRAILING_META_BOUNDARY_FIELD_CLAUSE
+    + 'state_delta（{"needs_maintain":true/false,"mood_shift":"简短变化","activity":"简短活动","location":"当前地点"}，真实换地点/忙闲/心境转移填 needs_maintain=true，普通闲聊/谐音/冷笑话/热搜等非真实状态变化可标 needs_maintain=false）、'
     'user_feedback（{"target":"sticker|style|address","polarity":"pos|neg"}，仅用户认真评价本角色表情/说话风格/称呼时填写，玩笑打趣如“你闭嘴啦哈哈”或评述他人不填）、'
     'room_hint（{"room":"房间或地点","mood":"氛围","surprise":"小意外"}，可选轻提示）、'
     'life_lease（{"activity":"简短活动","minutes":5到240整数,"callback":true/false}或结束时{"done":true}，仅当本轮明确说明自己正在/正准备进行有自然持续时间的活动时填写；私聊亲口答应忙完主动回来联系对方时设 callback=true，普通闲聊省略）。'
 )
+
+
+def trailing_meta_static_instruction(*, include_boundary: bool = False) -> str:
+    """Return the static ``<pc_meta>`` instruction, including ``boundary`` only when enabled."""
+    return TRAILING_META_STATIC_INSTRUCTION if include_boundary else TRAILING_META_STATIC_INSTRUCTION_NO_BOUNDARY
+
+
+def strip_boundary_from_trailing_meta_rule(text: str) -> str:
+    """Remove ``boundary`` instruction clauses from static prompt text when anti-harassment is off."""
+    if not isinstance(text, str) or not text:
+        return text
+    cleaned = text.replace(TRAILING_META_BOUNDARY_FIELD_CLAUSE, "")
+    cleaned = cleaned.replace(_SLIM_BOUNDARY_CLAUSE, "")
+    cleaned = cleaned.replace(_GROUP_MINIMAL_BOUNDARY_CLAUSE, "")
+    return cleaned
 
 _META_BLOCK = re.compile(
     rf"(?is){VOICE_PROTOCOL_LT}\s*{TRAILING_META_TAG_NAME}\b[^<>]*?(?<!/){VOICE_PROTOCOL_GT}"
@@ -349,10 +383,14 @@ def extract_trailing_meta(text: str) -> tuple[str, TrailingMeta]:
 __all__ = [
     "BOUNDARY_LEVELS",
     "EMPTY_TRAILING_META",
+    "TRAILING_META_BOUNDARY_FIELD_CLAUSE",
     "TRAILING_META_STATIC_INSTRUCTION",
+    "TRAILING_META_STATIC_INSTRUCTION_NO_BOUNDARY",
     "TRAILING_META_TAG_NAME",
     "USER_FEEDBACK_POLARITIES",
     "USER_FEEDBACK_TARGETS",
     "TrailingMeta",
     "extract_trailing_meta",
+    "strip_boundary_from_trailing_meta_rule",
+    "trailing_meta_static_instruction",
 ]

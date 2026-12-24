@@ -418,9 +418,9 @@ test("1-click presets open confirmation modal with exact per-layer summary and f
   });
   await drain();
 
-  // Initial state matches rules_only across all 11 available legacy switches (17 total slots incl. group cadence/sticker + V2 switches)
+  // Initial state matches rules_only across all 11 available legacy switches (20 total slots incl. group cadence/sticker/banter/super-poke + V2 switches)
   assert.match(h.root.innerHTML, /data-laya-preset="rules_only"/);
-  assert.match(h.root.innerHTML, /本页可控：<b>11 \/ 17 项<\/b>/);
+  assert.match(h.root.innerHTML, /本页可控：<b>11 \/ 20 项<\/b>/);
   assert.match(h.root.innerHTML, /单次意图汇总加速/);
   assert.match(h.root.innerHTML, /QQ 消息气泡贴回应（回复前）/);
   assert.match(h.root.innerHTML, /全局与角色默认（推荐）/);
@@ -782,8 +782,8 @@ test("sticky dirty bar CSS, desktop PiP collapse toggle with localStorage persis
   const shellCss = readPage("shell.css");
   const indexHtml = readPage("index.html");
 
-  // 1) Sticky dirty bar + safe bottom clearance (z-index 20 > stage-region z-index 15 so PiP never covers save bar)
-  assert.match(hubCss, /\.laya-hub-dirty-bar\{[^}]*position:sticky;[^}]*bottom:var\(--sp-3\);[^}]*z-index:20/);
+  // 1) Sticky dirty bar + safe bottom clearance (tokenized z-index via --z-sticky-savebar)
+  assert.match(hubCss, /\.laya-hub-dirty-bar\{[^}]*position:sticky;[^}]*bottom:var\(--sp-3\);[^}]*z-index:(?:var\(--z-sticky-savebar,\s*20\)|20)/);
   assert.match(hubCss, /\.laya-hub-row\{[^}]*scroll-margin-bottom:calc\(var\(--shell-pip-avoid-h/);
   assert.match(shellCss, /body:not\(\.room-editing\) #homeShell\[data-away="true"\] \.stage-role-card-collapse\s*\{/);
   assert.match(indexHtml, /data-role-card-collapse[^>]*title="贴边收起"/);
@@ -1150,7 +1150,7 @@ test("graceful partial-key handling when optional keys are absent and in group s
   h.hub.mount(h.root, { scopeKind: "group", harassmentApi: "" });
   await drain();
 
-  assert.match(h.root.innerHTML, /本页可控：<b>3 \/ 17 项<\/b>/);
+  assert.match(h.root.innerHTML, /本页可控：<b>3 \/ 20 项<\/b>/);
   assert.match(h.root.innerHTML, /仅私聊窗口生效/);
   assert.match(h.root.innerHTML, /当前后端未启用此模块开关/);
 
@@ -1308,8 +1308,11 @@ test("index.html wires laya-control-center.js directly before decision-page.js a
 
   assert.doesNotMatch(indexHtml, /<template\s+id="companion-full-assets">/, "index.html must load assets directly without inert gate template");
 
-  const layaMatch = indexHtml.match(/<script\s+defer\s+src="laya-control-center\.js\?v=([0-9a-f]{12})"><\/script>/);
-  assert.ok(layaMatch, "index.html must include deferred laya-control-center.js with 12-char version hash");
+  const decisionBundle = indexHtml.match(/<template data-route-bundle="decision">([\s\S]*?)<\/template>/);
+  assert.ok(decisionBundle, "index.html must declare the decision route bundle");
+  const layaMatch = decisionBundle[1].match(/<script\s+src="laya-control-center\.js\?v=([0-9a-f]{12})"><\/script>/);
+  assert.ok(layaMatch, "the decision bundle must include versioned laya-control-center.js");
+  assert.ok(decisionBundle[1].indexOf('src="decision-page.js') > layaMatch.index);
 
   const decisionIndex = indexHtml.indexOf('src="decision-page.js');
   const modelsIndex = indexHtml.indexOf('src="models-page.js');
@@ -1338,7 +1341,7 @@ test("index.html wires laya-control-center.js directly before decision-page.js a
     "laya-control-center.js",
   ]) {
     const escaped = script.replace(".", "\\.");
-    const m = indexHtml.match(new RegExp(`<script\\s+defer\\s+src="${escaped}\\?v=([0-9a-f]{12})"><\\/script>`));
+    const m = indexHtml.match(new RegExp(`<script(?:\\s+defer)?\\s+src="${escaped}\\?v=([0-9a-f]{12})"><\\/script>`));
     assert.ok(m, `${script} must use 12-char content hash ?v= in index.html`);
     assert.equal(m[1], manifest.files[script].slice(0, 12), `${script} hash must match page-build.json`);
   }

@@ -59,7 +59,6 @@ const frameBridge = `<script>
 
 async function browserPreferencesServer() {
   const data = fixture();
-  const css = JSON.parse(read("css-sources.json")).map(read).join("\n");
   let failPreferences = false;
   const server = http.createServer(async (request,response) => {
     const pathname = decodeURIComponent(new URL(request.url,"http://test").pathname);
@@ -77,7 +76,6 @@ async function browserPreferencesServer() {
     }
     if (pathname === "/") { response.setHeader("Content-Type","text/html; charset=utf-8"); response.end(parentPage); return; }
     const file = pathname.slice(1);
-    if (file === "bundle.css") { response.setHeader("Content-Type","text/css"); response.end(css); return; }
     const types = {".js":"application/javascript",".css":"text/css",".html":"text/html; charset=utf-8",".webp":"image/webp",".json":"application/json",".svg":"image/svg+xml"};
     try {
       const content = file === "index.html" ? read(file).replace("<head>","<head>"+frameBridge) : fs.readFileSync(path.join(pageRoot,file));

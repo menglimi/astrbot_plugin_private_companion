@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import io
 import json
@@ -18,6 +18,9 @@ SCHEMA = "companion.native-provider.v1"
 PLUGIN_ID = "astrbot_plugin_private_companion.screen"
 ACTION = "screen.capture"
 MAX_BYTES = 5 * 1024 * 1024
+BUSY_TIMEOUT_MS = 5000
+DEFAULT_ARTIFACT_TTL_SECONDS = 7 * 86400
+MAX_STORED_OPERATIONS = 200
 
 
 def screen_package_hash():
@@ -63,7 +66,18 @@ class NativeScreenProvider:
         with self._connect() as connection:
             connection.execute("""CREATE TABLE IF NOT EXISTS operations (
                 invocation_id TEXT PRIMARY KEY, request_json TEXT NOT NULL,
-                state TEXT NOT NULL, result_json TEXT, content BLOB)""")
+                state TEXT NOT NULL, result_json TEXT, content BLOB,
+                created_at TEXT NOT NULL DEFAULT '')""")
+            columns = {
+                row[1] for row in connection.execute("PRAGMA table_info(operations)").fetchall()
+            }
+            if "created_at" not in columns:
+                connection.execute(
+                    "ALTER TABLE operations ADD COLUMN created_at TEXT NOT NULL DEFAULT ''"
+                )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS idx_operations_created_at ON operations(created_at)"
+            )
 
     @staticmethod
     def _required(value, field):
@@ -73,12 +87,89 @@ class NativeScreenProvider:
 
     @contextmanager
     def _connect(self):
-        connection = sqlite3.connect(self.database)
+        connection = sqlite3.connect(self.database, timeout=BUSY_TIMEOUT_MS / 1000.0)
         try:
+            connection.execute(f"PRAGMA busy_timeout={BUSY_TIMEOUT_MS}")
+            connection.execute("PRAGMA journal_mode=WAL")
+            connection.execute("PRAGMA synchronous=NORMAL")
             with connection:
                 yield connection
         finally:
             connection.close()
+
+    def _prune_expired_on_conn(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        now_dt: datetime | None = None,
+        ttl_seconds: int = DEFAULT_ARTIFACT_TTL_SECONDS,
+        max_rows: int = MAX_STORED_OPERATIONS,
+    ) -> int:
+        now_utc = (now_dt or self.now()).astimezone(timezone.utc)
+        cutoff = (now_utc - timedelta(seconds=max(60, int(ttl_seconds)))).isoformat()
+        deleted = 0
+        cur = connection.execute(
+            "DELETE FROM operations WHERE state != 'pending' AND created_at != '' AND created_at < ?",
+            (cutoff,),
+        )
+        deleted += max(0, cur.rowcount or 0)
+        cap = max(1, int(max_rows))
+        cur2 = connection.execute(
+            """DELETE FROM operations WHERE state != 'pending' AND rowid NOT IN (
+                   SELECT rowid FROM operations ORDER BY rowid DESC LIMIT ?
+               )""",
+            (cap,),
+        )
+        deleted += max(0, cur2.rowcount or 0)
+        return deleted
+
+    def prune_expired(
+        self,
+        *,
+        ttl_seconds: int = DEFAULT_ARTIFACT_TTL_SECONDS,
+        max_rows: int = MAX_STORED_OPERATIONS,
+    ) -> int:
+        with self._connect() as connection:
+            return self._prune_expired_on_conn(
+                connection, ttl_seconds=ttl_seconds, max_rows=max_rows,
+            )
+
+    def _admit_or_replay(self, invocation_id: str, original: str, created_at: str):
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT request_json, state, result_json FROM operations WHERE invocation_id = ?",
+                (invocation_id,),
+            ).fetchone()
+            if row is not None:
+                return row
+            connection.execute(
+                "INSERT INTO operations(invocation_id, request_json, state, result_json, content, created_at) "
+                "VALUES (?, ?, 'pending', NULL, NULL, ?)",
+                (invocation_id, original, created_at),
+            )
+            return None
+
+    def _store_succeeded(self, invocation_id: str, result_json: str, content: bytes) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                "UPDATE operations SET state='succeeded', result_json=?, content=? WHERE invocation_id=?",
+                (result_json, content, invocation_id),
+            )
+            self._prune_expired_on_conn(connection)
+
+    def _mark_unknown(self, invocation_id: str) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                "UPDATE operations SET state='unknown' WHERE invocation_id=? AND state='pending'",
+                (invocation_id,),
+            )
+
+    def _load_artifact_row(self, invocation_id: str):
+        with self._connect() as connection:
+            return connection.execute(
+                "SELECT request_json, state, result_json, content FROM operations WHERE invocation_id=?",
+                (invocation_id,),
+            ).fetchone()
 
     def manifest(self):
         if self._closed:
@@ -135,23 +226,21 @@ class NativeScreenProvider:
     async def execute(self, request, *, before_dispatch):
         self._request(request)
         original = _json(request)
+        invocation_id = request["invocation_id"]
+        created_at = self.now().astimezone(timezone.utc).isoformat()
         async with self._lock:
-            with self._connect() as connection:
-                row = connection.execute("SELECT request_json, state, result_json FROM operations WHERE invocation_id = ?",
-                                         (request["invocation_id"],)).fetchone()
-                if row is not None:
-                    if row[0] != original:
-                        raise ValueError("screen_native_original_changed")
-                    if row[1] == "succeeded":
-                        return json.loads(row[2])
-                    return self._result(request, "unknown")
-                connection.execute("INSERT INTO operations VALUES (?, ?, 'pending', NULL, NULL)",
-                                   (request["invocation_id"], original))
+            row = await asyncio.to_thread(self._admit_or_replay, invocation_id, original, created_at)
+            if row is not None:
+                if row[0] != original:
+                    raise ValueError("screen_native_original_changed")
+                if row[1] == "succeeded":
+                    return json.loads(row[2])
+                return self._result(request, "unknown")
             try:
                 # Pin the source before admission; failures never select another device.
-                settings = self.source.read()
+                settings = await asyncio.to_thread(self.source.read)
                 before_dispatch()
-                remote = (await asyncio.to_thread(capture_remote, settings, request["invocation_id"], now=self.now())
+                remote = (await asyncio.to_thread(capture_remote, settings, invocation_id, now=self.now())
                           if settings["mode"] == "remote" else None)
                 content = remote.content if remote is not None else await asyncio.to_thread(self.capture)
                 if type(content) is not bytes or not 0 < len(content) <= MAX_BYTES:
@@ -164,16 +253,16 @@ class NativeScreenProvider:
                             "window_title": remote.window_title if remote is not None else None,
                             "gaps": remote.gaps if remote is not None else
                                 ["other displays or obscured areas may be unseen"]})
-                with self._connect() as connection:
-                    connection.execute("UPDATE operations SET state='succeeded', result_json=?, content=? WHERE invocation_id=?",
-                                       (_json(result), content, request["invocation_id"]))
+                await asyncio.to_thread(self._store_succeeded, invocation_id, _json(result), content)
                 return result
             except asyncio.CancelledError:
+                try:
+                    self._mark_unknown(invocation_id)
+                except Exception:
+                    pass
                 raise
             except Exception:
-                with self._connect() as connection:
-                    connection.execute("UPDATE operations SET state='unknown' WHERE invocation_id=?",
-                                       (request["invocation_id"],))
+                await asyncio.to_thread(self._mark_unknown, invocation_id)
                 return self._result(request, "unknown")
 
     async def read_artifact(self, request, *, before_dispatch):
@@ -181,9 +270,7 @@ class NativeScreenProvider:
         before_dispatch()
         original = {key: value for key, value in request.items()
                     if key not in ("operation_id", "artifact_id", "content_hash")}
-        with self._connect() as connection:
-            row = connection.execute("SELECT request_json, state, result_json, content FROM operations WHERE invocation_id=?",
-                                     (request["invocation_id"],)).fetchone()
+        row = await asyncio.to_thread(self._load_artifact_row, request["invocation_id"])
         if row is None or row[0] != _json(original) or row[1] != "succeeded":
             raise ValueError("screen_native_artifact_unavailable")
         result = json.loads(row[2])

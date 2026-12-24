@@ -4,18 +4,22 @@ window.CompanionHostOptionsPage = (() => {
     bridge_unavailable: "页面连接尚未就绪，请稍后重试。",
     bridge_timeout: "插件暂时没有响应，请稍后重试。",
     dashboard_identity_required: "请登录 AstrBot Dashboard 后再修改插件设置。",
-    staging_not_initialized: "先在「账号与会话」完成 V2 初始化，再修改这些设置。",
+    staging_not_initialized: "先在「账号与会话」完成初始化，再修改这些设置。",
+    staging_host_terminated: "陪伴插件已停止运行，请重新启用后再试。",
     host_options_conflict: "设置已在别处更新。请重新读取后再编辑。",
     host_options_invalid: "设置值不符合范围要求，请检查后重试。",
+    host_options_request_invalid: "请求参数包含不支持的字段，请刷新页面后重试。",
     host_options_save_unavailable: "当前 AstrBot 环境不支持从页面保存插件设置。",
     host_options_save_failed: "设置未能写入，请检查插件配置权限。",
     host_options_unavailable: "插件设置暂时不可读取。",
+    weather_settings_invalid: "天气配置参数格式有误，请检查后重试。",
+    balance_unavailable: "余额查询配置暂时不可用，请稍后重试。",
   };
   const state = {voice: null, poke: null, qqPreReplyReaction: null, qqEmojiReact: null, forwardIntake: null, forwardBounds: {},
     groupToolBudget: null, groupToolBudgetBounds: {max_steps: 256}, groupBanterFastPath: null,
-    kvCompaction: null,
+    kvCompaction: null, modelRuntime: null, layaRuntime: null,
     editTokens: {}, applyModes: {}, loading: false,
-    error: "", notices: {}, roots: [], generation: 0, saving: ""};
+    error: "", notices: {}, roots: [], extraRoots: [], generation: 0, saving: ""};
   let listeners = [];
   let onStatus = null;
 
@@ -145,8 +149,8 @@ window.CompanionHostOptionsPage = (() => {
     ["probability", "仅固定概率"],
   ];
   const activePokeFields = [
-    ["tool_max_times", "主动单次最大连戳", 1, 5, "下"],
-    ["tool_rate_limit_per_min", "主动每分钟限频", 0, 60, "次/分"],
+    ["tool_max_times", "主动单次最大连戳（0=不限）", 0, 50, "下"],
+    ["tool_rate_limit_per_min", "主动每分钟限频（0=不限）", 0, 300, "次/分"],
     ["poke_pacing_min_ms", "连戳最小节拍", 100, 2000, "毫秒"],
     ["poke_pacing_max_ms", "连戳最大节拍", 100, 3000, "毫秒"],
   ];
@@ -651,6 +655,9 @@ window.CompanionHostOptionsPage = (() => {
         <span class="host-options-scope-badge">全局设置 · 下轮生效</span>
       </header>
       <form data-host-form="kv_history_compaction" novalidate>
+        ${(value.kv_history_compaction_group_enabled || value.kv_history_compaction_private_enabled)
+          ? '<p class="host-options-callout" role="note">已启用热缓存异步压缩：触发后将在 75%（或下方手动字符上限）先于 AstrBot 核心 82% 压缩生效；1M 超长上下文模型建议按需设置手动字符上限（如 60,000–100,000）以免长上下文膨胀。</p>'
+          : ""}
         ${KV_COMPACTION_PRIMARY_FIELDS.map(spec => kvFieldMarkup(spec, value)).join("")}
         <details class="host-options-advanced" data-collapsible-id="kv-compaction-manual-caps"${window.CompanionCollapsibleState?.openAttr ? window.CompanionCollapsibleState.openAttr("kv-compaction-manual-caps", false) : ""}>
           <summary>高级手动上限与旧版兼容参数（默认 0 自动跟随模型窗口）</summary>
@@ -666,15 +673,271 @@ window.CompanionHostOptionsPage = (() => {
     </section>`;
   }
 
-  function paint() {
-    for (const root of state.roots) {
-      if (!root) continue;
-      if (root.id === "voiceReplyPolicyWorkspace") root.innerHTML = renderVoice();
-      if (root.id === "pokePolicyWorkspace") root.innerHTML = renderPoke() + renderQqReaction() + renderQqEmojiReact();
-      if (root.id === "forwardIntakeWorkspace") root.innerHTML = renderForwardIntake();
-      if (root.id === "groupToolBudgetWorkspace") root.innerHTML = renderGroupToolBudget() + renderGroupBanterFastPath();
-      if (root.id === "kvCompactionWorkspace") root.innerHTML = renderKvCompaction();
+  const ASYNC_SUBAGENT_FIELDS = [
+    {field: "pre_first_token_steering_enabled", searchKey: "runtime.pre_first_token_steering_enabled",
+      label: "首字发出前实时补话打断", kind: "bool",
+      help: "模型开始吐字前若用户补发新消息或撤回，优雅收口并合并最新话头，不再回复过时内容。"},
+    {field: "async_subagent_research_enabled", searchKey: "runtime.async_subagent_research_enabled",
+      label: "重检索异步后台协查", kind: "bool",
+      help: "允许复杂网页/长文检索转入后台协查线程并行完成，前台先自然搭话不干等。"},
+    {field: "async_subagent_max_concurrent", searchKey: "runtime.async_subagent_max_concurrent",
+      label: "后台协查每角色并发上限", kind: "int", min: 1, max: 8, unit: "个",
+      help: "同一角色同时运行的异步后台协查任务数上限（1–8，默认 3）。"},
+    {field: "async_subagent_timeout_seconds", searchKey: "runtime.async_subagent_timeout_seconds",
+      label: "异步后台协查总超时", kind: "int", min: 15, max: 600, unit: "秒",
+      help: "单次后台协查的最长等待秒数（15–600 秒，默认 180 秒），超时后自动收口。"},
+    {field: "async_subagent_max_steps", searchKey: "runtime.async_subagent_max_steps",
+      label: "异步后台协查最大步数", kind: "int", min: 1, max: 20, unit: "步",
+      help: "限制单个后台协查任务最多调用多少步工具（1–20 步，默认 8 步），避免无效空转。"},
+  ];
+
+  const SEMANTIC_DEBOUNCE_FIELDS = [
+    {field: "semantic_debounce_threshold", searchKey: "private_debounce_semantic.threshold",
+      label: "私聊语义防抖完整性阈值", kind: "open_unit", min: 0.05, max: 1.0, step: "0.05",
+      help: "判定对方已经说完的语义置信度阈值（0.05–1.00，默认 0.80）；越高越倾向多等一句。"},
+    {field: "semantic_debounce_maximum_wait_ms", searchKey: "private_debounce_semantic.maximum_wait_ms",
+      label: "未说完时最长等待时间", kind: "int", min: 10, max: 120000, unit: "毫秒",
+      help: "判定尚未说完时最多额外等待的毫秒数（10–120000 毫秒，默认 15000）。"},
+    {field: "semantic_debounce_inference_timeout_ms", searchKey: "private_debounce_semantic.inference_timeout_ms",
+      label: "本地语义推理超时上限", kind: "int", min: 10, max: 10000, unit: "毫秒",
+      help: "语义完整性判断的超时保护（10–10000 毫秒，默认 1500），超时安全回退普通防抖。"},
+    {field: "semantic_debounce_model_dir", searchKey: "private_debounce_semantic.model_dir",
+      label: "本地 ONNX 模型目录（可选）", kind: "str", maxLen: 512, placeholder: "留空使用默认模型目录或 Laya 语义判定",
+      help: "仅在防抖模式选择本地 ONNX 时填写；填写包含模型权重的本地目录路径。"},
+  ];
+
+  const REASONING_TRIM_FIELDS = [
+    {field: "trim_historical_reasoning", searchKey: "trim_historical_reasoning",
+      label: "裁剪历史轮次的未签名思考", kind: "bool",
+      help: "在出站请求投影中移除已完成历史轮次的未签名思考过程，显著节省上下文并保持前缀缓存稳定。"},
+    {field: "trim_signed_historical_reasoning", searchKey: "trim_signed_historical_reasoning",
+      label: "裁剪已完成的签名思考（实验性）", kind: "bool",
+      help: "需先开启未签名思考裁剪；仅在模型适配器明确支持时裁剪已完成的纯文字历史签名思考块。"},
+  ];
+
+  const LAYERED_IMAGE_FIELDS = [
+    {field: "layered_image_decay_enabled", searchKey: "media.layered_image_decay_enabled",
+      label: "多图分层清晰度衰减与图文互斥", kind: "bool",
+      help: "近轮图片保留高清细节、较远历史图片按分层逐步降低分辨率并避免重复带图，显著省 Token。"},
+    {field: "layered_image_active_max_edge", searchKey: "media.layered_image_active_max_edge",
+      label: "近期活跃图片高清最长边", kind: "int", min: 256, max: 2048, unit: "px",
+      help: "近轮活跃图片缩放后的最长边像素上限（256–2048 px，默认 640 px）。"},
+  ];
+
+  const MODEL_RESILIENCE_FIELDS = [
+    {field: "thinking_empty_reply_continuation_enabled", searchKey: "model.thinking_empty_reply_continuation_enabled",
+      label: "推理模型纯思考空回复原地自愈", kind: "bool",
+      help: "当推理模型耗尽思考预算却未吐出可见正文时，原地续写补出自然回复，不丢消息、不污染记录。"},
+  ];
+
+  function runtimeSpecFieldMarkup(spec, value) {
+    const raw = value[spec.field];
+    const searchKey = spec.searchKey || spec.field;
+    const attrs = `name="${spec.field}" data-wb-field="${spec.field}" data-search-key="${esc(searchKey)}" aria-label="${esc(spec.label)}"`;
+    let control = "";
+    if (spec.kind === "bool") {
+      const checked = raw === true;
+      control = `<span class="host-options-switch"><input type="checkbox" role="switch" ${attrs} ${checked ? "checked" : ""}><span>${checked ? "已开启" : "已关闭"}</span></span>`;
+    } else if (spec.kind === "str") {
+      control = `<input class="host-options-text" type="text" ${attrs} maxlength="${spec.maxLen || 256}" placeholder="${esc(spec.placeholder || "")}" value="${esc(raw ?? "")}">`;
+    } else {
+      const step = spec.step ?? "1";
+      const input = `<input class="host-options-number" type="number" ${attrs} min="${spec.min}" max="${spec.max}" step="${step}" inputmode="${spec.kind === "int" ? "numeric" : "decimal"}" value="${esc(raw ?? 0)}">`;
+      control = spec.unit ? `<span class="host-options-unit-input">${input}<span class="host-options-unit">${esc(spec.unit)}</span></span>` : input;
     }
+    return `<label class="host-options-row"><span class="host-options-copy"><strong>${esc(spec.label)}</strong><small>${esc(spec.help)}</small></span>${control}</label>`;
+  }
+
+  function renderAsyncSubagentAndSteering() {
+    const value = state.modelRuntime;
+    if (!value) return "";
+    return `<section id="asyncSubagentWorkspaceSection" class="host-options-panel" aria-label="首字前打断与异步后台协查">
+      <header class="host-options-heading">
+        <div>
+          <span class="host-options-eyebrow">实时打断与后台协查</span>
+          <h3>首字前补话打断与异步后台协查</h3>
+          <p>控制回复吐字前的实时补话打断，以及复杂检索转入异步后台协查的并发、超时与最大步数。</p>
+        </div>
+        <span class="host-options-scope-badge">全局设置 · 下轮生效</span>
+      </header>
+      <form data-host-form="model_runtime" data-host-subcard="async_subagent" novalidate>
+        ${ASYNC_SUBAGENT_FIELDS.map(spec => runtimeSpecFieldMarkup(spec, value)).join("")}
+        <footer class="host-options-footer">${messageMarkup("model_runtime:async_subagent")}
+          <button type="submit" class="button small primary" ${state.saving === "model_runtime" ? "disabled" : ""}>
+            ${state.saving === "model_runtime" ? "正在保存…" : "保存打断与协查设置"}</button>
+        </footer>
+      </form>
+    </section>`;
+  }
+
+  function renderSemanticDebounce() {
+    const value = state.layaRuntime;
+    if (!value) return "";
+    return `<section id="semanticDebounceHostSection" class="host-options-panel" aria-label="私聊语义防抖参数">
+      <header class="host-options-heading">
+        <div>
+          <span class="host-options-eyebrow">私聊语义防抖</span>
+          <h3>私聊语义防抖阈值与模型目录</h3>
+          <p>调节私聊补话完整性判定阈值、最长等待时长、推理超时与可选本地 ONNX 模型目录；保存后即时同步到防抖器。</p>
+        </div>
+        <span class="host-options-scope-badge">全局设置 · 下轮生效</span>
+      </header>
+      <form data-host-form="laya_runtime" data-host-subcard="semantic_debounce" novalidate>
+        ${SEMANTIC_DEBOUNCE_FIELDS.map(spec => runtimeSpecFieldMarkup(spec, value)).join("")}
+        <footer class="host-options-footer">${messageMarkup("laya_runtime:semantic_debounce")}
+          <button type="submit" class="button small primary" ${state.saving === "laya_runtime" ? "disabled" : ""}>
+            ${state.saving === "laya_runtime" ? "正在保存…" : "保存语义防抖参数"}</button>
+        </footer>
+      </form>
+    </section>`;
+  }
+
+  function renderReasoningTrim() {
+    const value = state.modelRuntime;
+    if (!value) return "";
+    return `<section id="reasoningTrimSection" class="host-options-panel" aria-label="历史思考裁剪">
+      <header class="host-options-heading">
+        <div>
+          <span class="host-options-eyebrow">上下文瘦身</span>
+          <h3>历史思考过程裁剪</h3>
+          <p>仅在发送给模型前做只读裁剪，保留完整聊天记录，同时减少历史推理链占用的 Token。</p>
+        </div>
+        <span class="host-options-scope-badge">全局设置 · 下轮生效</span>
+      </header>
+      <form data-host-form="model_runtime" data-host-subcard="reasoning_trim" novalidate>
+        ${REASONING_TRIM_FIELDS.map(spec => runtimeSpecFieldMarkup(spec, value)).join("")}
+        <footer class="host-options-footer">${messageMarkup("model_runtime:reasoning_trim")}
+          <button type="submit" class="button small primary" ${state.saving === "model_runtime" ? "disabled" : ""}>
+            ${state.saving === "model_runtime" ? "正在保存…" : "保存思考裁剪设置"}</button>
+        </footer>
+      </form>
+    </section>`;
+  }
+
+  function renderLayeredImage() {
+    const value = state.modelRuntime;
+    if (state.loading && !value) return '<p class="host-options-empty" role="status">正在读取多图分层清晰度设置…</p>';
+    if (!value) return "";
+    return `<section id="layeredImageSection" class="host-options-panel" aria-label="多图分层清晰度预算">
+      <header class="host-options-heading">
+        <div>
+          <span class="host-options-eyebrow">图片视觉预算</span>
+          <h3>多图分层清晰度衰减与图文互斥</h3>
+          <p>自动平衡近期图片高清识别与历史轮次视觉 Token 开销，无需手动清理对话中的旧图。</p>
+        </div>
+        <span class="host-options-scope-badge">全局设置 · 下轮生效</span>
+      </header>
+      <form data-host-form="model_runtime" data-host-subcard="layered_image" novalidate>
+        ${LAYERED_IMAGE_FIELDS.map(spec => runtimeSpecFieldMarkup(spec, value)).join("")}
+        <footer class="host-options-footer">${messageMarkup("model_runtime:layered_image")}
+          <button type="submit" class="button small primary" ${state.saving === "model_runtime" ? "disabled" : ""}>
+            ${state.saving === "model_runtime" ? "正在保存…" : "保存图片分层设置"}</button>
+        </footer>
+      </form>
+    </section>`;
+  }
+
+  function renderModelResilience() {
+    const value = state.modelRuntime;
+    if (state.loading && !value) return '<p class="host-options-empty" role="status">正在读取推理回复容错设置…</p>';
+    if (!value) return "";
+    return `<section id="modelResilienceSection" class="host-options-panel" aria-label="推理模型纯思考空回复自愈">
+      <header class="host-options-heading">
+        <div>
+          <span class="host-options-eyebrow">推理模型回复容错</span>
+          <h3>纯思考空回复原地自愈</h3>
+          <p>适配深度思考模型偶尔把输出预算全部用在思考块的情况，自动原地续写补回自然正文。</p>
+        </div>
+        <span class="host-options-scope-badge">全局设置 · 下轮生效</span>
+      </header>
+      <form data-host-form="model_runtime" data-host-subcard="model_resilience" novalidate>
+        ${MODEL_RESILIENCE_FIELDS.map(spec => runtimeSpecFieldMarkup(spec, value)).join("")}
+        <footer class="host-options-footer">${messageMarkup("model_runtime:model_resilience")}
+          <button type="submit" class="button small primary" ${state.saving === "model_runtime" ? "disabled" : ""}>
+            ${state.saving === "model_runtime" ? "正在保存…" : "保存回复容错设置"}</button>
+        </footer>
+      </form>
+    </section>`;
+  }
+
+  function fieldValues(form, initial = false) {
+    const values = new Map();
+    for (const field of form.elements || []) {
+      if (!field.name) continue;
+      const value = field.type === "checkbox" ? (initial ? field.defaultChecked : field.checked)
+        : !initial ? field.value : field.options
+          ? ([...field.options].find(option => option.defaultSelected) || field.options[0])?.value
+          : field.defaultValue;
+      values.set(field.name, value);
+    }
+    return values;
+  }
+
+  function editedFields(form, before = fieldValues(form, true)) {
+    return new Map([...fieldValues(form)].filter(([name, value]) => before.get(name) !== value));
+  }
+
+  function formNoticeKey(form) {
+    const group = form?.dataset?.hostForm || "";
+    const subcard = form?.dataset?.hostSubcard || "";
+    return subcard ? `${group}:${subcard}` : group;
+  }
+
+  function allActiveRoots() {
+    return [...new Set([...state.roots, ...state.extraRoots.filter(el => el?.isConnected)])];
+  }
+
+  function showDraft(form) {
+    const group = form.dataset.hostForm;
+    if (group === "poke") {
+      const hint = form.querySelector("[data-poke-hint]");
+      const raw = Object.fromEntries(fieldValues(form));
+      if (raw.super_poke_probability !== undefined) raw.super_poke_probability = Number(raw.super_poke_probability) / 100;
+      if (hint) hint.textContent = pokeHint({...state.poke, ...raw,
+        trigger_probability: Number(raw.trigger_probability), back_probability: Number(raw.back_probability)});
+    }
+    if (state.saving === group) return;
+    const message = form.querySelector("[data-host-options-message]");
+    const nKey = formNoticeKey(form);
+    if (message) {
+      message.textContent = editedFields(form).size ? "待保存" : state.notices[nKey] || state.notices[group] || "";
+      message.hidden = !message.textContent;
+    }
+  }
+
+  function paintRoot(root, savedForm) {
+    if (!root) return;
+    const drafts = new Map();
+    for (const form of root.querySelectorAll?.("form[data-host-form]") || []) {
+      if (form === savedForm) continue;
+      const delta = editedFields(form);
+      if (delta.size) drafts.set(formNoticeKey(form), delta);
+    }
+    if (root.id === "voiceReplyPolicyWorkspace") root.innerHTML = renderVoice();
+    if (root.id === "pokePolicyWorkspace") root.innerHTML = renderPoke() + renderQqReaction() + renderQqEmojiReact();
+    if (root.id === "forwardIntakeWorkspace") root.innerHTML = renderForwardIntake();
+    if (root.id === "groupToolBudgetWorkspace") root.innerHTML = renderGroupToolBudget() + renderGroupBanterFastPath() + renderAsyncSubagentAndSteering() + renderSemanticDebounce();
+    if (root.id === "kvCompactionWorkspace") root.innerHTML = renderKvCompaction() + renderReasoningTrim();
+    if (root.id === "layeredImageHostWorkspace") root.innerHTML = renderLayeredImage();
+    if (root.id === "modelRuntimeHostWorkspace") root.innerHTML = renderModelResilience();
+    for (const [key, fields] of drafts) {
+      const [group, subcard] = key.split(":");
+      const selector = subcard ? `form[data-host-form="${group}"][data-host-subcard="${subcard}"]` : `form[data-host-form="${group}"]`;
+      const form = root.querySelector(selector);
+      if (!form) continue;
+      for (const [name, value] of fields) {
+        const field = formElement(form, name);
+        if (!field) continue;
+        if (field.type === "checkbox") field.checked = value;
+        else field.value = value;
+        if (field.type === "checkbox") onChange({target: field});
+      }
+      showDraft(form);
+    }
+  }
+
+  function paint(savedForm) {
+    for (const root of allActiveRoots()) paintRoot(root, savedForm);
   }
 
   function adopt(value) {
@@ -688,6 +951,8 @@ window.CompanionHostOptionsPage = (() => {
     state.groupToolBudgetBounds = value.group_tool_budget_bounds || {max_steps: 256};
     state.groupBanterFastPath = value.group_banter_fast_path || null;
     state.kvCompaction = value.kv_history_compaction || null;
+    state.modelRuntime = value.model_runtime || null;
+    state.layaRuntime = value.laya_runtime || null;
     state.editTokens = value.edit_tokens || {};
     state.applyModes = value.apply_modes || {};
     onStatus?.(state);
@@ -885,6 +1150,34 @@ window.CompanionHostOptionsPage = (() => {
             changes[spec.field] = num;
           }
         }
+      } else if (group === "model_runtime" || group === "laya_runtime") {
+        const specs = group === "laya_runtime"
+          ? SEMANTIC_DEBOUNCE_FIELDS
+          : [...ASYNC_SUBAGENT_FIELDS, ...REASONING_TRIM_FIELDS, ...LAYERED_IMAGE_FIELDS, ...MODEL_RESILIENCE_FIELDS];
+        changes = {};
+        for (const spec of specs) {
+          const el = formElement(form, spec.field);
+          if (!el) continue;
+          if (spec.kind === "bool") {
+            changes[spec.field] = !!el.checked;
+          } else if (spec.kind === "str") {
+            const v = String(el.value || "").trim();
+            const maxLen = spec.maxLen || 256;
+            if (v.length > maxLen) throw new Error(`${spec.label}长度不能超过 ${maxLen} 个字符。`);
+            changes[spec.field] = v;
+          } else {
+            const rawVal = String(el.value ?? "").trim();
+            const num = rawVal === "" ? NaN : Number(rawVal);
+            const ok = spec.kind === "open_unit"
+              ? (Number.isFinite(num) && num > 0 && num <= spec.max)
+              : (Number.isFinite(num) && num >= spec.min && num <= spec.max && (spec.kind !== "int" || Number.isInteger(num)));
+            if (!ok) {
+              el.focus?.();
+              throw new Error(`${spec.label}请输入 ${spec.min} 到 ${spec.max} 之间的${spec.kind === "int" ? "整数" : "有效数值"}。`);
+            }
+            changes[spec.field] = num;
+          }
+        }
       } else {
         changes = {};
         const labels = {max_forwards: "每条消息中的转发数", max_nodes: "节点数", max_depth: "嵌套深度"};
@@ -912,13 +1205,18 @@ window.CompanionHostOptionsPage = (() => {
     try {
       const value = await api("POST", `host-options/${group}`, {edit_token: state.editTokens[group], changes});
       adopt(value);
-      state.notices[group] = group === "voice" ? "已保存。插件重启后应用到新回复。"
+      const noticeKey = formNoticeKey(form);
+      const savedText = group === "voice" ? "已保存。插件重启后应用到新回复。"
         : group === "poke" ? "已保存，收到戳一戳的回应设置已生效。"
           : group === "qq_pre_reply_reaction" ? "已保存，QQ 消息气泡贴回应设置已生效。"
             : group === "qq_emoji_react" ? "已保存，QQ 主动贴表情设置已立即生效。"
               : group === "group_tool_budget" ? "已保存，群聊单轮工具步数上限将于下一条群消息生效。"
                 : group === "group_banter_fast_path" ? "已保存，群聊轻快纯聊通道将于下一条群消息生效。"
-                  : group === "kv_history_compaction" ? "已保存，热缓存异步对话压缩设置将于下一轮对话生效。" : "已保存";
+                  : group === "kv_history_compaction" ? "已保存，热缓存异步对话压缩设置将于下一轮对话生效。"
+                    : group === "model_runtime" ? "已保存，全局运行设置将于下一轮生效。"
+                      : group === "laya_runtime" ? "已保存，语义防抖参数已实时同步生效。" : "已保存";
+      state.notices[noticeKey] = savedText;
+      if (noticeKey !== group) state.notices[group] = savedText;
       saved = true;
     } catch (error) {
       const code = error.code || error.message;
@@ -926,14 +1224,21 @@ window.CompanionHostOptionsPage = (() => {
       if (message) {message.textContent = text + (code === "host_options_conflict" ? " 请先重新读取。" : "");message.hidden = false;}
     } finally {
       state.saving = "";
-      if (saved) paint();
-      else if (button) {button.disabled = false;button.textContent = group === "voice" ? "保存语音默认值"
+      if (saved) paint(form);
+      else if (button) {
+        const subcard = form.dataset.hostSubcard || "";
+        button.disabled = false;button.textContent = group === "voice" ? "保存语音默认值"
         : group === "poke" ? "保存戳一戳设置"
           : group === "qq_pre_reply_reaction" ? "保存贴回应设置"
             : group === "qq_emoji_react" ? "保存主动贴表情设置"
               : group === "group_tool_budget" ? "保存群聊步数上限"
                 : group === "group_banter_fast_path" ? "保存纯聊通道设置"
-                  : group === "kv_history_compaction" ? "保存热缓存压缩设置" : "保存合并转发设置";}
+                  : group === "kv_history_compaction" ? "保存热缓存压缩设置"
+                    : subcard === "async_subagent" ? "保存打断与协查设置"
+                      : subcard === "semantic_debounce" ? "保存语义防抖参数"
+                        : subcard === "reasoning_trim" ? "保存思考裁剪设置"
+                          : subcard === "layered_image" ? "保存图片分层设置"
+                            : subcard === "model_resilience" ? "保存回复容错设置" : "保存合并转发设置";}
     }
   }
 
@@ -971,23 +1276,58 @@ window.CompanionHostOptionsPage = (() => {
     }
   }
 
+  function bindRootListeners(root) {
+    if (!root || listeners.some(([el]) => el === root)) return;
+    root.dataset.hostOptionsRoot = "";
+    for (const [type, handler] of [["change", onChange], ["submit", onSubmit], ["click", onClick]]) {
+      root.addEventListener(type, handler);listeners.push([root, type, handler]);
+    }
+  }
+
+  function unbindRootListeners(root) {
+    if (!root) return;
+    listeners = listeners.filter(([el, type, handler]) => {
+      if (el !== root) return true;
+      el.removeEventListener(type, handler);
+      return false;
+    });
+  }
+
+  function attachExtraRoot(root) {
+    if (!root) return;
+    state.extraRoots = state.extraRoots.filter(el => el && el.isConnected && el !== root);
+    state.extraRoots.push(root);
+    bindRootListeners(root);
+    if (state.modelRuntime || state.layaRuntime) paintRoot(root);
+    else if (!state.loading) void read();
+  }
+
+  function detachExtraRoot(root) {
+    if (!root) {
+      for (const el of state.extraRoots) unbindRootListeners(el);
+      state.extraRoots = [];
+      return;
+    }
+    unbindRootListeners(root);
+    state.extraRoots = state.extraRoots.filter(el => el !== root);
+  }
+
   function unmount() {
     state.generation += 1;
     for (const [root, type, handler] of listeners) root.removeEventListener(type, handler);
-    listeners = [];state.roots = [];
+    listeners = [];state.roots = [];state.extraRoots = [];
     onStatus = null;
   }
 
-  function mount({voiceRoot = null, pokeRoot = null, forwardRoot = null, groupToolBudgetRoot = null, kvCompactionRoot = null, onStatus: statusCallback = null} = {}) {
+  function mount({voiceRoot = null, pokeRoot = null, forwardRoot = null, groupToolBudgetRoot = null, kvCompactionRoot = null, layeredImageRoot = null, onStatus: statusCallback = null} = {}) {
     unmount();
     onStatus = typeof statusCallback === "function" ? statusCallback : null;
-    state.roots = [voiceRoot, pokeRoot, forwardRoot, groupToolBudgetRoot, kvCompactionRoot].filter(Boolean);
-    for (const root of state.roots) {
-      root.dataset.hostOptionsRoot = "";
-      for (const [type, handler] of [["change", onChange], ["submit", onSubmit], ["click", onClick]]) {
-        root.addEventListener(type, handler);listeners.push([root, type, handler]);
-      }
-    }
+    state.roots = [voiceRoot, pokeRoot, forwardRoot, groupToolBudgetRoot, kvCompactionRoot, layeredImageRoot].filter(Boolean);
+    state.voice = state.poke = state.qqPreReplyReaction = state.qqEmojiReact = null;
+    state.forwardIntake = state.groupToolBudget = state.groupBanterFastPath = state.kvCompaction = null;
+    state.modelRuntime = state.layaRuntime = null;
+    state.notices = {};state.editTokens = {};
+    for (const root of state.roots) bindRootListeners(root);
     void read();
   }
 
@@ -1072,8 +1412,35 @@ window.CompanionHostOptionsPage = (() => {
       paths: [`runtime.${spec.field}`],
       aliases: [...(kvCompactionAliases[spec.field] || []), spec.field, `runtime.${spec.field}`],
     }));
-    return [...voice, ...poke, ...forward, ...groupToolBudget, ...groupBanterFastPath, ...kvCompaction];
+    const runtimeExtras = [
+      ...ASYNC_SUBAGENT_FIELDS.map(spec => ({
+        group: "host.model_runtime", groupTitle: "首字前打断与后台协查", field: spec.field,
+        label: spec.label, help: spec.help, section: "tempo", sectionTitle: "运行节奏", sectionCount: 1,
+        paths: [spec.searchKey],
+        aliases: [spec.field, spec.searchKey, spec.label,
+          ...(spec.field === "pre_first_token_steering_enabled" ? ["首字前打断", "实时补话打断", "steering"] : ["后台协查", "异步协查", "async_subagent"])],
+      })),
+      ...REASONING_TRIM_FIELDS.map(spec => ({
+        group: "host.reasoning_trim", groupTitle: "历史思考裁剪", field: spec.field,
+        label: spec.label, help: spec.help, section: "cache", sectionTitle: "缓存治理", sectionCount: 1,
+        paths: [spec.searchKey],
+        aliases: [spec.field, spec.searchKey, spec.label, "清理历史思考", "思考过程剥离", "省 Token"],
+      })),
+      ...LAYERED_IMAGE_FIELDS.map(spec => ({
+        group: "host.layered_image", groupTitle: "图片视觉预算", field: spec.field,
+        label: spec.label, help: spec.help, section: "image", sectionTitle: "图片理解", sectionCount: 1,
+        paths: [spec.searchKey],
+        aliases: [spec.field, spec.searchKey, spec.label, "多图分层", "分层清晰度", "图片高清边长"],
+      })),
+      ...MODEL_RESILIENCE_FIELDS.map(spec => ({
+        group: "host.model_resilience", groupTitle: "推理回复容错", field: spec.field,
+        label: spec.label, help: spec.help, section: "cfg", sectionTitle: "高级配置", sectionCount: 1,
+        paths: [spec.searchKey],
+        aliases: [spec.field, spec.searchKey, spec.label, "空回复自愈", "纯思考空回复", "思考截断自愈"],
+      })),
+    ];
+    return [...voice, ...poke, ...forward, ...groupToolBudget, ...groupBanterFastPath, ...kvCompaction, ...runtimeExtras];
   }
 
-  return {mount, unmount, searchEntries, get state() {return state;}};
+  return {mount, unmount, attachExtraRoot, detachExtraRoot, searchEntries, get state() {return state;}};
 })();

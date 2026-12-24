@@ -50,6 +50,11 @@ _CORE_REPLY_TRACKING_EXTRA = CORE_REPLY_TRACKING_EXTRA
 
 DEFAULT_PRE_FIRST_TOKEN_STEERING_ENABLED = True
 DEFAULT_MAX_INTERRUPTS = 1
+GROUP_DEEP_THINKING_PROTECT_SECONDS = 2.0
+POST_GEN_FRESHNESS_MIN_NEW_MESSAGES = 2
+POST_GEN_FRESHNESS_MIN_ELAPSED_SECONDS = 15.0
+POST_GEN_FRESHNESS_STILL_FITS_THRESHOLD = 0.45
+POST_GEN_FRESHNESS_TIMEOUT_SECONDS = 2.5
 
 IRREVERSIBLE_EFFECT_VALUES = frozenset({"committed", "unknown"})
 ACTIVE_TOOL_STATES = frozenset({"running", "succeeded", "unknown"})
@@ -104,6 +109,7 @@ class SteeringBlockReason(str, Enum):
     ALREADY_INTERRUPTED = "already_interrupted"
     TURN_COMPLETED = "turn_completed"
     SUPERSEDED = "superseded"
+    GROUP_THINKING_IN_FLIGHT = "group_thinking_in_flight"
 
 
 @dataclass(frozen=True)
@@ -1520,6 +1526,9 @@ class PreFirstTokenSteeringCoordinator:
         tool_executor: Any = None,
         cancel_runner: bool = True,
         mentioned_other_ids: Sequence[str] = (),
+        is_recall: bool = False,
+        strong_interrupt: bool = False,
+        group_thinking_protect_seconds: float = GROUP_DEEP_THINKING_PROTECT_SECONDS,
     ) -> SteeringDecision:
         """Evaluate all guardrails and atomically interrupt an eligible pre-first-token turn."""
         handle = self.active_turn(session_key)
@@ -1589,6 +1598,36 @@ class PreFirstTokenSteeringCoordinator:
             return SteeringDecision(
                 interrupted=False,
                 block_reason=SteeringBlockReason.UNRELATED_SENDER,
+                defer_to_next_turn=True,
+                turn_id=handle.turn_id,
+                interrupt_count=handle.interrupt_count,
+                max_interrupts=handle.max_interrupts,
+                merged_text=handle.merged_text,
+                supplement=supplement,
+            )
+
+        # Group deep-thinking protection: once a group turn has already spent
+        # >= 2.0s in-flight (e.g. Gemini HIGH thinking), do NOT abort on casual
+        # chatter; only cancel on recall or explicit strong interrupt/mention,
+        # letting the current thinking finish and coalescing follow-ups next turn.
+        elapsed_in_flight = max(0.0, self._clock() - float(getattr(handle, "created_at", 0.0) or 0.0))
+        if (
+            handle.channel == "group"
+            and group_thinking_protect_seconds > 0
+            and elapsed_in_flight >= float(group_thinking_protect_seconds)
+            and not (is_recall or strong_interrupt or supplement.explicit_mention_bot)
+        ):
+            with handle._lock:
+                handle.deferred_supplements.append(supplement)
+            logger.info(
+                "[CompanionV2] 群聊深度思考保护：已思考 %.1fs，顺延普通补话至下一轮 session=%s turn_id=%s",
+                elapsed_in_flight,
+                handle.session_key,
+                handle.turn_id,
+            )
+            return SteeringDecision(
+                interrupted=False,
+                block_reason=SteeringBlockReason.GROUP_THINKING_IN_FLIGHT,
                 defer_to_next_turn=True,
                 turn_id=handle.turn_id,
                 interrupt_count=handle.interrupt_count,
@@ -1880,15 +1919,133 @@ class PreFirstTokenSteeringCoordinator:
             handle.mark_completed()
 
 
+@dataclass(frozen=True)
+class PostGenFreshnessDecision:
+    """Result of the opt-in post-generation group ``still_fits`` freshness gate."""
+
+    keep: bool
+    checked: bool = False
+    reason: str = "bypass"
+    choice: str = ""
+    probability: float | None = None
+
+
+async def evaluate_post_gen_freshness_gate(
+    *,
+    draft_reply: str,
+    new_group_messages: Sequence[Any],
+    generation_elapsed_seconds: float,
+    enabled: bool = False,
+    scope_kind: str = "group",
+    first_bubble_emitted: bool = False,
+    trigger_text: str = "",
+    laya_evaluator: Callable[..., Awaitable[Any]] | None = None,
+    state: dict[str, Any] | None = None,
+    min_new_messages: int = POST_GEN_FRESHNESS_MIN_NEW_MESSAGES,
+    min_elapsed_seconds: float = POST_GEN_FRESHNESS_MIN_ELAPSED_SECONDS,
+    timeout_seconds: float = POST_GEN_FRESHNESS_TIMEOUT_SECONDS,
+) -> PostGenFreshnessDecision:
+    """Before flushing bubble 1 in group chat, verify draft still fits after >=2 new msgs & >15s.
+
+    Opt-in (default ``enabled=False``). Fails open on any transient error or
+    timeout so valid replies are never lost when Laya is unavailable.
+    """
+    if not enabled:
+        return PostGenFreshnessDecision(keep=True, checked=False, reason="disabled")
+    if str(scope_kind or "").strip().lower() != "group":
+        return PostGenFreshnessDecision(keep=True, checked=False, reason="non_group")
+    if first_bubble_emitted:
+        return PostGenFreshnessDecision(keep=True, checked=False, reason="first_bubble_already_emitted")
+    if not str(draft_reply or "").strip():
+        return PostGenFreshnessDecision(keep=True, checked=False, reason="empty_draft")
+    if len(new_group_messages or ()) < max(1, int(min_new_messages)):
+        return PostGenFreshnessDecision(keep=True, checked=False, reason="too_few_new_messages")
+    if float(generation_elapsed_seconds or 0.0) <= float(min_elapsed_seconds):
+        return PostGenFreshnessDecision(keep=True, checked=False, reason="elapsed_within_threshold")
+    if not callable(laya_evaluator):
+        return PostGenFreshnessDecision(keep=True, checked=False, reason="no_evaluator")
+
+    from companion_v2.decision.prompt import (
+        post_gen_still_fits_question,
+        render_post_gen_still_fits_state,
+    )
+
+    state_json = render_post_gen_still_fits_state(
+        draft_reply,
+        new_group_messages=new_group_messages,
+        trigger_text=trigger_text,
+        generation_elapsed_seconds=generation_elapsed_seconds,
+    )
+    questions = post_gen_still_fits_question()
+    try:
+        raw = await asyncio.wait_for(
+            laya_evaluator(state_json, questions),
+            timeout=max(0.2, float(timeout_seconds)),
+        )
+    except Exception as exc:
+        logger.debug("[CompanionV2] post-gen still_fits 复核异常，默认放行 err=%s", type(exc).__name__)
+        return PostGenFreshnessDecision(keep=True, checked=True, reason="evaluator_error_fail_open")
+
+    choice = ""
+    prob: float | None = None
+    if isinstance(raw, Mapping):
+        answers = raw.get("answers") if isinstance(raw.get("answers"), Mapping) else raw
+        ans = answers.get("still_fits") if isinstance(answers, Mapping) else None
+        if isinstance(ans, Mapping):
+            raw_choice = str(ans.get("choice") or "").strip().lower()
+            choice = raw_choice
+            if isinstance(ans.get("noul"), (int, float)) and not isinstance(ans.get("noul"), bool):
+                prob = float(ans["noul"])
+            elif isinstance(ans.get("probability"), (int, float)) and not isinstance(ans.get("probability"), bool):
+                prob = float(ans["probability"])
+        elif isinstance(ans, bool):
+            choice = "fit" if ans else "stale"
+        elif isinstance(ans, str):
+            choice = ans.strip().lower()
+        elif isinstance(raw.get("choice"), str):
+            choice = raw["choice"].strip().lower()
+        elif isinstance(raw.get("still_fits"), bool):
+            choice = "fit" if raw["still_fits"] else "stale"
+    elif isinstance(raw, bool):
+        choice = "fit" if raw else "stale"
+
+    stale = (
+        choice in {"stale", "skip", "drop", "no", "false"}
+        or (prob is not None and prob < POST_GEN_FRESHNESS_STILL_FITS_THRESHOLD)
+    )
+    if stale:
+        if isinstance(state, dict):
+            state["silent_suppressed"] = True
+            state["post_gen_freshness_discarded"] = True
+        return PostGenFreshnessDecision(
+            keep=False,
+            checked=True,
+            reason="stale_after_new_group_messages",
+            choice=choice or "stale",
+            probability=prob,
+        )
+    return PostGenFreshnessDecision(
+        keep=True,
+        checked=True,
+        reason="still_fits",
+        choice=choice or "fit",
+        probability=prob,
+    )
+
+
 __all__ = [
     "DEFAULT_MAX_INTERRUPTS",
     "DEFAULT_PRE_FIRST_TOKEN_STEERING_ENABLED",
+    "GROUP_DEEP_THINKING_PROTECT_SECONDS",
     "IRREVERSIBLE_EFFECT_VALUES",
+    "POST_GEN_FRESHNESS_MIN_ELAPSED_SECONDS",
+    "POST_GEN_FRESHNESS_MIN_NEW_MESSAGES",
     "STEERING_CONFIG_KEY",
     "STEERING_CONTEXT_EXTRA",
     "STEERING_SCHEMA_METADATA",
     "STEERING_SCHEMA_PATH",
     "STEERING_SEARCH_ALIASES",
+    "PostGenFreshnessDecision",
     "PreFirstTokenSteeringCoordinator",
     "SteeredExecutionResult",
     "SteeringAbortSignal",
@@ -1902,6 +2059,7 @@ __all__ = [
     "apply_steering_intent_floor",
     "attach_steering_handle",
     "claim_steering_first_bubble",
+    "evaluate_post_gen_freshness_gate",
     "finish_steering_turn",
     "format_steering_event_text",
     "get_steering_handle",

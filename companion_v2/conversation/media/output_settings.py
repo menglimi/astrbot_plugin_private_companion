@@ -25,17 +25,34 @@ SUBJECT_MODES = ("character", "scene_only", "edit_preserve")
 DEFAULT_MAX_CALLS_PER_TURN = 3
 _CHARACTER_REFERENCE_ROLES = frozenset({"identity", "outfit", "pose"})
 _EDIT_ONLY_REFERENCE_ROLES = frozenset({"edit_source", "edit_mask"})
-_SELFIE_OR_ROLE_RE = re.compile(
+SELFIE_ONLY_RE = re.compile(r"自拍|selfie|self[\s._-]*portrait", re.IGNORECASE)
+SELFIE_OR_ROLE_RE = re.compile(
     r"自拍|selfie|self[\s._-]*portrait|合照|同框",
     re.IGNORECASE,
 )
-_NON_CHARACTER_PROMPT_RE = re.compile(
+NON_CHARACTER_PROMPT_RE = re.compile(
     r"\bno[\s_-]*humans?\b|\bno[\s_-]*people\b|\bno[\s_-]*person\b"
     r"|\b(?:scenery|landscape|still[\s_-]*life|object|background)[\s_-]*only\b"
     r"|无人物|没有人物|没有人|不含人物|不含角色|纯风景|纯景物|纯静物|纯物件|纯背景"
     r"|不要人物|不要角色|别画人|别画角色|不要画人|不要画角色",
     re.IGNORECASE,
 )
+# Backward-compatible private aliases (single-source definitions live above).
+_SELFIE_OR_ROLE_RE = SELFIE_OR_ROLE_RE
+_NON_CHARACTER_PROMPT_RE = NON_CHARACTER_PROMPT_RE
+
+
+def is_selfie_prompt(text: str, *, include_group_shot: bool = True) -> bool:
+    """Return whether *text* explicitly asks for a selfie / self-portrait."""
+    if not isinstance(text, str) or not text.strip():
+        return False
+    pattern = SELFIE_OR_ROLE_RE if include_group_shot else SELFIE_ONLY_RE
+    return bool(pattern.search(text))
+
+
+def is_non_character_prompt(text: str) -> bool:
+    """Return whether *text* explicitly requests a scenery/object-only image without characters."""
+    return isinstance(text, str) and bool(text.strip()) and bool(NON_CHARACTER_PROMPT_RE.search(text))
 _EXCLUDE_CHARACTER_NEGATIVE_RE = re.compile(
     r"\b(?:1girl|1boy|human|humans|people|person|persons|character|characters|girl|girls|boy|boys|portrait)\b"
     r"|人物|角色|人像",
@@ -474,7 +491,7 @@ def apply_prompts(arguments, action, values, *, reference_roles=(), fixed_prompt
     original = SCENE_MARKER.sub("", original).strip()
     scene_prompts = [item["prompt"] for name in selected_names for item in presets if item["name"] == name]
     kind = "edit" if action != "image.generate" else (
-        "selfie" if re.search(r"自拍|selfie|self.portrait", original, re.I) else "text2img")
+        "selfie" if is_selfie_prompt(original, include_group_shot=False) else "text2img")
     intent = resolve_image_subject_intent(arguments, action, values, reference_roles=reference_roles)
     fixed_mode = str(values.get("fixed_prompt_mode") or "prepend").strip()
     partitioned = action == "image.generate" and bool(arguments.get("characters"))

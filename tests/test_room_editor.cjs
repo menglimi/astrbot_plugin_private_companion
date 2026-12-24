@@ -287,8 +287,8 @@ test("布局样式与右栏重绘共同守住工作台位置", () => {
      合包把「漏引」换了个样子：styles.css 从清单里消失、或者改了规则忘了
      重新构建，页面都会静默少掉工作台的高度与网格。预览构建器按同一份清单
      内联，本地目视也看不出差别。所以三段分开断言，断在哪一段都能指名道姓。 */
-  assert.match(html, /bundle\.css\?v=[0-9a-f]{16}/,
-    "index.html 没有引用 bundle.css：工作台一张样式表都没加载");
+  assert.match(html, /home-bundle\.css\?v=[0-9a-f]{16}/,
+    "index.html 没有引用 home-bundle.css：工作台一张样式表都没加载");
   const cssSources = JSON.parse(fs.readFileSync(path.join(PAGE, "css-sources.json"), "utf8"));
   assert.ok(cssSources.includes("styles.css"),
     "css-sources.json 里没有 styles.css：重新构建后工作台布局会整段消失");
@@ -296,9 +296,9 @@ test("布局样式与右栏重绘共同守住工作台位置", () => {
      合包里留着的是旧数值，页面按旧布局排版，只比选择器名是发现不了的。 */
   const heightRule = css.match(/\.room-editing \.shell-side\s*\{[^}]*height:[^;]+;/s);
   assert.ok(heightRule, "styles.css 里找不到 .room-editing .shell-side 的高度规则");
-  const bundle = fs.readFileSync(path.join(PAGE, "bundle.css"), "utf8");
+  const bundle = fs.readFileSync(path.join(PAGE, "home-bundle.css"), "utf8");
   assert.ok(bundle.includes(heightRule[0]),
-    "bundle.css 的工作台高度规则与 styles.css 不一致：改完样式请运行 python -X utf8 tools/sync_framework_page.py 重新生成");
+    "home-bundle.css 的工作台高度规则与 styles.css 不一致：改完样式请运行 python -X utf8 tools/sync_framework_page.py 重新生成");
 });
 
 test("工作台提供 V1 式房屋与家具卡片、数值坐标和方向微调", () => {

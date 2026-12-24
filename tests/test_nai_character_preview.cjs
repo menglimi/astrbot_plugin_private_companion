@@ -11,7 +11,7 @@ const ROOT = path.resolve(__dirname, "..");
 const PAGE_DIR = path.join(ROOT, "pages", "陪伴小屋");
 const OUTPUT_JS = fs.readFileSync(path.join(PAGE_DIR, "output-page.js"), "utf8");
 const OUTPUT_CSS = fs.readFileSync(path.join(PAGE_DIR, "output-page.css"), "utf8");
-const BUNDLE_CSS = fs.readFileSync(path.join(PAGE_DIR, "bundle.css"), "utf8");
+const SUBPAGES_BUNDLE_CSS = fs.readFileSync(path.join(PAGE_DIR, "subpages-bundle.css"), "utf8");
 
 async function renderCaptureDetail(detailPayload) {
   const captureHost = {innerHTML: ""};
@@ -221,15 +221,15 @@ test("Capture records without characters or with empty characters render zero ex
   assert.doesNotMatch(emptyCharsHtml, /output-nai-stage-/);
 });
 
-test("NAI 5x5 preview CSS uses pure design tokens and stays synced with bundle.css and page-build.json", () => {
+test("NAI 5x5 preview CSS uses pure design tokens and stays synced with subpages-bundle.css and page-build.json", () => {
   const stageCssMatch = OUTPUT_CSS.match(/\.output-nai-stage-card[\s\S]*$/);
   assert.ok(stageCssMatch, "output-page.css must define .output-nai-stage-card styles");
   const stageCss = stageCssMatch[0];
   assert.doesNotMatch(stageCss, /#[0-9a-fA-F]{3,8}\b|\brgba?\(/, "NAI preview CSS must not hardcode colors");
-  assert.match(BUNDLE_CSS, /\.output-nai-stage-card\{/, "bundle.css must include .output-nai-stage-card");
+  assert.match(SUBPAGES_BUNDLE_CSS, /\.output-nai-stage-card\{/, "subpages-bundle.css must include .output-nai-stage-card");
 
   const manifest = JSON.parse(fs.readFileSync(path.join(PAGE_DIR, "page-build.json"), "utf8"));
-  for (const rel of ["output-page.js", "output-page.css", "bundle.css", "index.html"]) {
+  for (const rel of ["output-page.js", "output-page.css", "home-bundle.css", "subpages-bundle.css", "index.html"]) {
     const raw = fs.readFileSync(path.join(PAGE_DIR, rel), "utf8").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
     const normalized = `${raw.replace(/\n+$/, "")}\n`;
     const digest = crypto.createHash("sha256").update(normalized, "utf8").digest("hex");

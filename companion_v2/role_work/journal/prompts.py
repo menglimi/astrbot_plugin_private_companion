@@ -83,7 +83,7 @@ def dream_instruction(settings):
     if settings.get("dream_mixed_themes_enabled"):
         parts.append("允许题材轻微混搭，但保持叙述自然连贯。")
     if settings.get("dream_intimate_theme_enabled"):
-        parts.append("允许出现暧昧或亲密的梦境题材；仍是梦的记法，不构成现实事件，也不写露骨细节。")
+        parts.append("允许出现暧昧或亲密的梦境题材；按梦境本身的氛围与张力自然书写，仍是梦的记法，不构成现实事件。")
     afterglow = settings.get("dream_afterglow_mode")
     if afterglow == "轻":
         parts.append("醒后余韵写得轻而短暂。")

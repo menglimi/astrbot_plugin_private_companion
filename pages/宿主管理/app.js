@@ -866,6 +866,17 @@
     paintTopologySelection();
   }
 
+  function reportHostDraft() {
+    const fields = [];
+    if (bindingsDirty) fields.push("账号下的角色与人格映射");
+    if (groupTargetsDirty) fields.push("群聊目标");
+    const dirty = Boolean(bindingsDirty || groupTargetsDirty);
+    bridge?.reportDraft?.({
+      dirty,
+      title: "账号与会话",
+      fields: dirty ? fields : [],
+    });
+  }
   let windowLinkTargetId = "";
   function windowLinkFor(targetId) {
     return (bindingConfig?.window_links || []).find(link =>
@@ -2034,6 +2045,7 @@
     $("save-group-targets").disabled = busy || bindingsDirty || !changed || unresolvedSelection;
     $("save-group-targets").textContent = `保存群目标${selected.length ? `（${selected.length}）` : ""}`;
     for (const input of inputs) input.disabled = busy || bindingsDirty || input.dataset.routeReady !== "true";
+    reportHostDraft();
   }
   function renderGroupTargets() {
     const panel = $("group-target-panel");
@@ -2207,6 +2219,7 @@
     $("binding-check").textContent = valid ? `${roleIds.length} 个角色 · ${personaCount} 个人格${bindingsDirty ? " · 尚未保存" : ""}`
       : !mappingsValid ? "请将 AstrBot 人格归入唯一角色" : "请先读取已连接的 Bot 账号";
     $("save-bindings").disabled = !valid || busy;
+    reportHostDraft();
   }
   async function readBindingConfig() {
     try {
@@ -2454,6 +2467,37 @@
       bridge = window.AstrBotPluginPage;
       if (!bridge) throw new Error("AstrBot 页面桥未加载，请从已登录的插件管理页面打开本页。");
       await bridge.ready();
+      bridge.registerDraftHandler?.({
+        async save() {
+          if (busy) return {error: "请先等待当前保存完成。"};
+          if (bindingsDirty) {
+            if ($("save-bindings")?.disabled) return {error: "角色映射尚未填写完整，请先核对后再保存。"};
+            await saveBindingConfig();
+            if (bindingsDirty) return {error: "角色映射尚未保存，请回到账号与会话核对。"};
+          }
+          if (groupTargetsDirty) {
+            if ($("save-group-targets")?.disabled) return {error: "群聊目标当前无法保存，请回到账号与会话核对。"};
+            await saveGroupTargets();
+            if (groupTargetsDirty) return {error: "群聊目标尚未保存，请回到账号与会话核对。"};
+          }
+          return true;
+        },
+        discard() {
+          if (busy) return {error: "请先等待当前保存完成。"};
+          if (bindingsDirty) {
+            bindingsDirty = false;
+            if (typeof excludedAccountKeys !== "undefined") excludedAccountKeys.clear();
+            if (bindingConfig) renderBindingEditor(bindingConfig);
+          }
+          if (groupTargetsDirty) {
+            groupTargetsDirty = false;
+            groupTargetDraft = null;
+            renderGroupTargets();
+          }
+          reportHostDraft();
+          return true;
+        },
+      });
       setBusy(true);
       await readStatus();
     } catch (error) {
@@ -2542,21 +2586,30 @@
   $("topology-canvas").addEventListener("animationend", event => {
     if (event.target.matches(".topology-column, .topology-node")) scheduleTopologyLinks();
   });
+  let topologyResizeObserver = null;
   if (typeof ResizeObserver === "function") {
-    const observer = new ResizeObserver(scheduleTopologyLinks);
+    topologyResizeObserver = new ResizeObserver(scheduleTopologyLinks);
     for (const id of ["topology-canvas", "topology-accounts", "topology-roles", "topology-sessions"]) {
-      observer.observe($(id));
+      if ($(id)) topologyResizeObserver.observe($(id));
     }
   }
   boot();
-  setInterval(refreshRuntimeStatus, 10000);
+  let runtimePollTimer = setInterval(refreshRuntimeStatus, 10000);
   document.addEventListener("visibilitychange", refreshRuntimeStatus);
   window.addEventListener("focus", refreshRuntimeStatus);
   /* Native session discovery walks AstrBot's platform/persona directories and
      is much heavier than a status read. Refresh runtime state separately so
      connection recovery remains visible while a mapping draft is being edited. */
-  setInterval(() => {
+  let bindingPollTimer = setInterval(() => {
     if (host && !busy && !bindingsDirty && !groupTargetsDirty
         && document.visibilityState !== "hidden" && !topologySelection) void readBindingConfig();
   }, 30000);
+  window.addEventListener("pagehide", () => {
+    if (runtimePollTimer !== null) { clearInterval(runtimePollTimer); runtimePollTimer = null; }
+    if (bindingPollTimer !== null) { clearInterval(bindingPollTimer); bindingPollTimer = null; }
+    if (topologyResizeObserver) { topologyResizeObserver.disconnect(); topologyResizeObserver = null; }
+    document.removeEventListener("visibilitychange", refreshRuntimeStatus);
+    window.removeEventListener("focus", refreshRuntimeStatus);
+    window.removeEventListener("resize", scheduleTopologyLinks);
+  });
 })();

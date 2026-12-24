@@ -301,7 +301,7 @@ window.CompanionSemanticPage = (() => {
     return html+'<button class="button" type="button" data-semantic="close">取消</button></div></form>';
   }
   function editor(item) {
-    return '<div class="semantic-editor-drawer is-open" aria-hidden="false">'+editorInner(item)+'</div>';
+    return '<div class="semantic-editor-drawer is-open" role="dialog" aria-modal="true" aria-label="编辑素材详情" aria-hidden="false">'+editorInner(item)+'</div>';
   }
   function captureDedupAnchor(){
     const panel=root?.querySelector?.(".semantic-dedup-panel");
@@ -332,6 +332,9 @@ window.CompanionSemanticPage = (() => {
     if(!drawerEl||drawerEl.parentNode!==root){
       drawerEl=document.createElement("div");
       drawerEl.className="semantic-editor-drawer";
+      drawerEl.setAttribute("role","dialog");
+      drawerEl.setAttribute("aria-modal","true");
+      drawerEl.setAttribute("aria-label","编辑素材详情");
       drawerEl.setAttribute("aria-hidden","true");
       root.innerHTML="";
       root.appendChild(drawerEl);

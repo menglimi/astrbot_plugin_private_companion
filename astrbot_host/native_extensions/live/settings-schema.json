@@ -2,12 +2,13 @@
   "auto_discover": {
     "description": "自动发现 VTube Studio 的运行地址（推荐开启）",
     "type": "bool",
-    "default": true
+    "default": false
   },
   "vts_host": {
     "description": "VTube Studio 的 IP 地址",
     "type": "string",
-    "hint": "VTube Studio 所在主机，默认 localhost"
+    "hint": "VTube Studio 所在主机，默认 localhost",
+    "default": ""
   },
   "vts_port": {
     "description": "VTube Studio WebSocket API 端口",
@@ -18,7 +19,7 @@
   "auto_connect": {
     "description": "插件启动时自动连接 VTS 并尝试认证",
     "type": "bool",
-    "default": true
+    "default": false
   },
   "native_v2": {
     "description": "V2 原生直播读取",
@@ -63,6 +64,7 @@
     "description": "Live2D 表情按键条目",
     "type": "template_list",
     "hint": "为每个 VTS 热键配置一个给 LLM 使用的标签、说明和持续时间。模型会输出 <l2d:标签>，插件截获后触发对应 hotkey_id；中文标签可直接使用",
+    "default": [],
     "templates": {
       "default": {
         "name": "Live2D 表情",

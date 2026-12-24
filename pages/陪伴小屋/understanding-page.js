@@ -1,13 +1,20 @@
 "use strict";
 window.CompanionUnderstandingPage = (() => {
-  const tabs = [
+  const STATIC_TABS = [
     ["overview", "总览"], ["image", "图片理解"], ["video", "视频理解"],
     ["file", "文件理解"], ["web", "网页理解"], ["forwards", "合并转发"],
+  ];
+  const VOICE_TAB = ["voice", "语音理解"];
+  const tabs = [
+    ["overview", "总览"], ["image", "图片理解"], ["video", "视频理解"],
+    ["file", "文件理解"], VOICE_TAB, ["web", "网页理解"], ["forwards", "合并转发"],
   ];
   let root = null;
   let active = "overview";
   let replyStatus = null;
   let hostStatus = null;
+  let voiceTabVisible = false;
+  let pendingVoiceSelect = false;
 
   const esc = value => String(value ?? "").replace(/[&<>"']/g,
     character => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[character]));
@@ -93,6 +100,7 @@ window.CompanionUnderstandingPage = (() => {
           missing.length ? `缺少 ${missing.join("、")}` : "全部组件已就绪"],
       ];
     }
+    if (tab === "voice") return [];
     if (tab === "web") {
       const web = replyStatus?.web || {};
       const value = name => Number.isFinite(Number(web[name])) ? Number(web[name]) : null;
@@ -123,9 +131,127 @@ window.CompanionUnderstandingPage = (() => {
   }
 
   let onTabChange = null;
+  let tabsScrollNav = null;
+
+  function syncTabsOverflow() {
+    const nav = root?.querySelector?.(".understanding-tabs");
+    if (!nav || !nav.dataset) return;
+    const maxScroll = Math.max(0, (nav.scrollWidth || 0) - (nav.clientWidth || 0));
+    const left = nav.scrollLeft || 0;
+    nav.dataset.fadeLeft = left > 4 ? "1" : "0";
+    nav.dataset.fadeRight = maxScroll - left > 4 ? "1" : "0";
+  }
+
+  function bindTabsOverflow() {
+    const nav = root?.querySelector?.(".understanding-tabs") || null;
+    if (tabsScrollNav && tabsScrollNav !== nav) {
+      tabsScrollNav.removeEventListener?.("scroll", syncTabsOverflow);
+      tabsScrollNav = null;
+    }
+    if (nav && tabsScrollNav !== nav && typeof nav.addEventListener === "function") {
+      nav.addEventListener("scroll", syncTabsOverflow, {passive: true});
+      tabsScrollNav = nav;
+    }
+    syncTabsOverflow();
+  }
+
+  function visibleTabIds() {
+    if (!root) return tabs.filter(([id]) => id !== "voice" || voiceTabVisible).map(([id]) => id);
+    const buttons = [...(root.querySelectorAll?.("[data-understanding-tab]") || [])];
+    const ids = buttons.filter(btn => !btn.hidden).map(btn => btn.dataset?.understandingTab).filter(Boolean);
+    return ids.length ? ids : tabs.filter(([id]) => id !== "voice" || voiceTabVisible).map(([id]) => id);
+  }
+
+  function syncVoiceTabDom() {
+    if (!root) return;
+    let voiceBtn = root.querySelector?.('[data-understanding-tab="voice"]');
+    let voicePanel = root.querySelector?.('[data-understanding-panel="voice"]');
+    if (voiceTabVisible) {
+      if (!voiceBtn && typeof document !== "undefined") {
+        const nav = root.querySelector?.(".understanding-tabs");
+        if (nav) {
+          voiceBtn = document.createElement("button");
+          voiceBtn.type = "button";
+          voiceBtn.setAttribute("role", "tab");
+          voiceBtn.setAttribute("aria-selected", String(active === "voice"));
+          voiceBtn.tabIndex = active === "voice" ? 0 : -1;
+          voiceBtn.dataset.understandingTab = "voice";
+          voiceBtn.dataset.cepDynamicTab = "1";
+          const icon = document.createElement("i");
+          icon.setAttribute("data-lucide", "ear");
+          icon.setAttribute("aria-hidden", "true");
+          voiceBtn.append(icon, document.createTextNode(VOICE_TAB[1]));
+          const anchor = nav.querySelector?.('[data-understanding-tab="web"]')
+            || nav.querySelector?.(".understanding-tabs-scope")
+            || null;
+          nav.insertBefore(voiceBtn, anchor);
+          window.lucide?.createIcons?.({attrs: {"aria-hidden": "true"}});
+        }
+      } else if (voiceBtn) {
+        voiceBtn.hidden = false;
+      }
+      if (!voicePanel && typeof document !== "undefined") {
+        voicePanel = document.createElement("section");
+        voicePanel.className = "understanding-panel";
+        voicePanel.setAttribute("role", "tabpanel");
+        voicePanel.dataset.understandingPanel = "voice";
+        voicePanel.dataset.cepDynamicPanel = "1";
+        voicePanel.hidden = active !== "voice";
+        const slotHost = document.createElement("div");
+        slotHost.className = "cep-slot-host";
+        slotHost.setAttribute("data-cep-slot", "understanding.voice");
+        slotHost.hidden = true;
+        voicePanel.appendChild(slotHost);
+        const panelAnchor = root.querySelector?.('[data-understanding-panel="web"]') || null;
+        root.insertBefore(voicePanel, panelAnchor);
+      }
+      if (voicePanel) {
+        voicePanel.hidden = active !== "voice";
+      }
+    } else {
+      if (voiceBtn) {
+        if (voiceBtn.dataset?.cepDynamicTab === "1") voiceBtn.remove();
+        else voiceBtn.hidden = true;
+      }
+      if (voicePanel) {
+        if (voicePanel.dataset?.cepDynamicPanel === "1") voicePanel.remove();
+        else voicePanel.hidden = true;
+      }
+      if (active === "voice") {
+        select("overview");
+      }
+    }
+    syncTabsOverflow();
+  }
+
+  function setVoiceTabVisible(visible) {
+    const next = Boolean(visible);
+    voiceTabVisible = next;
+    syncVoiceTabDom();
+    if (next) {
+      const voicePanel = root?.querySelector?.('[data-understanding-panel="voice"]');
+      if (voicePanel) window.CompanionCepCapabilitySlots?.hydrate?.(voicePanel);
+      if (pendingVoiceSelect) {
+        pendingVoiceSelect = false;
+        select("voice");
+      }
+    }
+  }
 
   function select(tab, {focus = false} = {}) {
     if (!tabs.some(([id]) => id === tab)) return false;
+    if (tab === "voice" && !voiceTabVisible) {
+      const hasLiveVoice = (window.CompanionCepCapabilitySlots?.panelsForSlot?.("understanding.voice")?.length || 0) > 0;
+      if (hasLiveVoice) {
+        voiceTabVisible = true;
+        syncVoiceTabDom();
+      } else {
+        pendingVoiceSelect = true;
+        return false;
+      }
+    } else if (tab !== "voice") {
+      pendingVoiceSelect = false;
+    }
     const changed = active !== tab;
     active = tab;
     if (!root) return true;
@@ -134,19 +260,25 @@ window.CompanionUnderstandingPage = (() => {
       const selected = button.dataset.understandingTab === tab;
       button.setAttribute("aria-selected", String(selected));
       button.tabIndex = selected ? 0 : -1;
-      if (selected && focus) button.focus({preventScroll: true});
+      if (selected) {
+        if (focus) button.focus({preventScroll: true});
+        button.scrollIntoView?.({inline: "nearest", block: "nearest"});
+      }
     }
     for (const panel of root.querySelectorAll("[data-understanding-panel]")) {
-      panel.hidden = panel.dataset.understandingPanel !== tab;
+      panel.hidden = panel.dataset.understandingPanel !== tab || (panel.dataset.understandingPanel === "voice" && !voiceTabVisible);
     }
-    const heading = root.closest(".shell-panel-body")?.previousElementSibling
-      ?.querySelector("[data-understanding-heading]");
+    const heading = root.closest(".shell-panel")?.querySelector?.("[data-understanding-heading]")
+      || root.closest(".shell-panel-body")?.previousElementSibling?.querySelector?.("[data-understanding-heading]");
     if (heading) heading.textContent = tabs.find(([id]) => id === tab)?.[1] || "总览";
     const editor = root.querySelector("#contextImageWorkspace");
     const slot = root.querySelector(`[data-understanding-editor-slot="${tab}"]`);
     if (editor && slot && editor.parentElement !== slot) slot.appendChild(editor);
-    window.CompanionReplyPage?.setPerceptionModule?.(tab);
+    if (tab !== "voice") {
+      window.CompanionReplyPage?.setPerceptionModule?.(tab);
+    }
     paintMetrics();
+    syncTabsOverflow();
     if (changed) onTabChange?.(tab);
     return true;
   }
@@ -166,15 +298,17 @@ window.CompanionUnderstandingPage = (() => {
   function onKeydown(event) {
     const button = event.target?.closest?.("[data-understanding-tab]");
     if (!button || !root?.contains(button)) return;
-    const current = tabs.findIndex(([id]) => id === button.dataset.understandingTab);
+    const order = visibleTabIds();
+    const current = order.indexOf(button.dataset.understandingTab);
+    if (current < 0 || !order.length) return;
     let next = -1;
-    if (event.key === "ArrowRight" || event.key === "ArrowDown") next = (current + 1) % tabs.length;
-    if (event.key === "ArrowLeft" || event.key === "ArrowUp") next = (current - 1 + tabs.length) % tabs.length;
+    if (event.key === "ArrowRight" || event.key === "ArrowDown") next = (current + 1) % order.length;
+    if (event.key === "ArrowLeft" || event.key === "ArrowUp") next = (current - 1 + order.length) % order.length;
     if (event.key === "Home") next = 0;
-    if (event.key === "End") next = tabs.length - 1;
+    if (event.key === "End") next = order.length - 1;
     if (next < 0) return;
     event.preventDefault();
-    select(tabs[next][0], {focus: true});
+    select(order[next], {focus: true});
   }
 
   function mount(element, {onTabChange: onChange} = {}) {
@@ -184,13 +318,28 @@ window.CompanionUnderstandingPage = (() => {
     onTabChange = typeof onChange === "function" ? onChange : null;
     root.addEventListener("click", onClick);
     root.addEventListener("keydown", onKeydown);
-    select(root.dataset.understandingActive || active);
+    if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+      window.addEventListener("resize", syncTabsOverflow, {passive: true});
+    }
+    const hasLiveVoice = (window.CompanionCepCapabilitySlots?.panelsForSlot?.("understanding.voice")?.length || 0) > 0;
+    if (hasLiveVoice) voiceTabVisible = true;
+    syncVoiceTabDom();
+    bindTabsOverflow();
+    const initial = root.dataset.understandingActive || active;
+    if (!select(initial)) select("overview");
   }
 
   function unmount() {
     if (root) {
       root.removeEventListener("click", onClick);
       root.removeEventListener("keydown", onKeydown);
+    }
+    if (tabsScrollNav) {
+      tabsScrollNav.removeEventListener?.("scroll", syncTabsOverflow);
+      tabsScrollNav = null;
+    }
+    if (typeof window !== "undefined" && typeof window.removeEventListener === "function") {
+      window.removeEventListener("resize", syncTabsOverflow);
     }
     root = null;
     onTabChange = null;
@@ -206,6 +355,7 @@ window.CompanionUnderstandingPage = (() => {
     paintMetrics();
   }
 
-  const VALID_TABS = Object.freeze(tabs.map(([id]) => id));
-  return {mount, unmount, select, activeTab: () => active, updateReplyStatus, updateHostOptions, VALID_TABS};
+  const VALID_TABS = Object.freeze(STATIC_TABS.map(([id]) => id));
+  const DYNAMIC_TABS = Object.freeze([VOICE_TAB[0]]);
+  return {mount, unmount, select, activeTab: () => active, setVoiceTabVisible, isVoiceTabVisible: () => voiceTabVisible, updateReplyStatus, updateHostOptions, VALID_TABS, DYNAMIC_TABS};
 })();

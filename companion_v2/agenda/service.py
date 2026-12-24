@@ -290,11 +290,21 @@ class AgendaService:
         operation: OperationRef, expected_role_revision: int, observed_at: datetime,
         schedule: Schedule | None = None, message: str = "", memo_id: str | None = None,
         expected_memo_revision: int | None = None,
+        trigger_on_speaker_id: str | None = None,
     ) -> Outcome[AgendaReceipt]:
         def mutate() -> AgendaReceipt:
             opaque(reminder_id)
             check_schedule(schedule)
             text_field(message, nonblank=memo_id is None)
+            cleaned_speaker: str | None = None
+            if trigger_on_speaker_id is not None:
+                if type(trigger_on_speaker_id) is not str:
+                    raise AgendaError("invalid_speaker_trigger", "trigger_on_speaker_id must be a string")
+                stripped = trigger_on_speaker_id.strip()
+                if stripped:
+                    if len(stripped) > 128 or any(ord(c) < 32 for c in stripped):
+                        raise AgendaError("invalid_speaker_trigger", "trigger_on_speaker_id must be <=128 clean chars")
+                    cleaned_speaker = stripped
             self._authorize(actor, target, "reminder.deliver", observed_at)
             selected_schedule = schedule
             sequence = 0
@@ -312,13 +322,49 @@ class AgendaService:
             if self.repository.reminder(reminder_id) is not None:
                 raise AgendaError("agenda_id_conflict", "reminder identifier is already in use")
             reminder = Reminder(reminder_id, target, 1, "active", memo_id, message, selected_schedule,
-                                actor, expected_role_revision, "reminder.create", sequence)
+                                actor, expected_role_revision, "reminder.create", sequence,
+                                trigger_on_speaker_id=cleaned_speaker)
             self.repository.save_reminder(reminder, expected_revision=0, now=observed_at)
             self._register("reminder", reminder_id, target)
             self.repository.schedule(reminder, sequence=sequence, now=observed_at)
             return AgendaReceipt("", "", reminder_id, 1, "active", scheduling="local_registered")
         return self._command(actor, target, "reminder.create", operation, expected_role_revision,
-                             [reminder_id, schedule, message, memo_id, expected_memo_revision], observed_at, mutate)
+                             [reminder_id, schedule, message, memo_id, expected_memo_revision, trigger_on_speaker_id],
+                             observed_at, mutate)
+
+    def match_speaker_arrival_reminders(
+        self,
+        *,
+        target: AgendaTarget,
+        speaker_id: str,
+        observed_at: datetime,
+        mark_triggered: bool = False,
+    ) -> tuple[Reminder, ...]:
+        """Match active speaker-arrival reminders when that exact verified speaker posts."""
+        cleaned = str(speaker_id or "").strip()
+        if not cleaned:
+            return ()
+        candidates = self.repository.list_speaker_arrival_reminders(target.key, cleaned)
+        if not candidates:
+            return ()
+        now_utc = normalize_utc(observed_at, field="observed_at")
+        matched: list[Reminder] = []
+        for item in candidates:
+            # Respect optional schedule anchor as earliest-eligible time (or due immediately if anchor <= now).
+            anchor = item.schedule.at(item.sequence)
+            if anchor is not None and anchor > now_utc:
+                continue
+            matched.append(item)
+            if mark_triggered:
+                next_seq = item.sequence + 1
+                next_due = item.schedule.at(next_seq)
+                if next_due is None:
+                    # agenda_reminders enforces CHECK (state IN ('active', 'cancelled')).
+                    retired = replace(item, state="cancelled", revision=item.revision + 1)
+                else:
+                    retired = replace(item, sequence=next_seq, revision=item.revision + 1)
+                self.repository.replace_schedule(retired, previous_revision=item.revision, now=now_utc)
+        return tuple(matched)
 
     def change_reminder(
         self, actor: ResolvedIdentity, *, target: AgendaTarget, reminder_id: str, action: str,

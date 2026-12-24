@@ -6,7 +6,9 @@ import hashlib
 import importlib.metadata
 import importlib.util
 import json
+import math
 import os
+import re
 import shlex
 import sys
 import threading
@@ -37,8 +39,11 @@ MODE_MODELS = {"local": "multilingual", "remote": "multilingual", "jev": "jev-la
 # The settings layer and the HTTP client give the same correction for an
 # address that belongs to another protocol, so operators see one instruction
 # no matter which gate refuses the configuration.
-SYSTEMONE_ENDPOINT_REQUIRED = ("远程 HTTP 服务使用 SystemOne 协议，地址应以 /v1/systemone 结尾；"
-                               "OpenAI 兼容网关请把接入方式改为「OpenAI 兼容网关」")
+SYSTEMONE_ENDPOINT_REQUIRED = (
+    "远程 HTTP 服务使用 SystemOne 协议：填写基础地址会自动补全 /v1/systemone，"
+    "填写完整路径（如 /v1/decisions/，以 / 结尾）则按原路径直连请求；"
+    "OpenAI 兼容网关请把接入方式改为「OpenAI 兼容网关」"
+)
 CHAT_COMPLETIONS_ENDPOINT_REQUIRED = ("OpenAI 兼容网关使用 /v1/chat/completions 协议；"
                                       "TypeSafe 官方 Jev 请把接入方式改为「远程 HTTP 服务」")
 WORKERS_AI_ENDPOINT_REQUIRED = ("Workers AI 地址不需要 /v1 后缀；请填 "
@@ -82,9 +87,29 @@ DEFAULTS = {
     # such as Google decision-2 or self-hosted Jev servers).
     "max_questions_per_request": 0,
     "max_batch_tokens": 0,
+    # Native inline multimodal image decision toggle (allows disabling or
+    # inspecting/resetting the 30-min negative capability cache).
+    "multimodal_image_enabled": True,
+    # Configurable per-lane circuit breaker thresholds.
+    "breaker_failure_threshold": 3,
+    "breaker_cooldown_seconds": 15,
+    # Optional fallback Laya provider or remote endpoint when primary fails or trips breaker.
+    "fallback_astrbot_provider_id": "",
+    "fallback_mode": "",
+    "fallback_endpoint": "",
+    "fallback_api_key": "",
+    "fallback_remote_model": "",
+    # Optional transient transport retry count (0..2), background lane concurrency (1..8),
+    # and custom HTTP headers for third-party relays.
+    "max_retries": 0,
+    "background_max_concurrency": 2,
+    "custom_headers": {},
     "decision_fields": DEFAULT_DECISION_FIELDS,
 }
 ALLOWED_CHANGES = frozenset(DEFAULTS)
+_CUSTOM_HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+_MAX_CUSTOM_HEADERS = 16
+_MAX_CUSTOM_HEADER_VALUE_CHARS = 1024
 MODEL_REPOSITORY = "models--convaiinnovations--laya"
 _SETTINGS_LOCK = threading.RLock()
 _RAW_CACHE: dict[Path, tuple[Path | None, int, int, dict, float]] = {}
@@ -101,6 +126,7 @@ def _copy_settings_values(values: dict) -> dict:
     return {
         **values,
         "decision_fields": dict(values["decision_fields"]),
+        "custom_headers": dict(values.get("custom_headers") or {}),
     }
 
 
@@ -259,7 +285,9 @@ class LayaSettingsStore:
         if type(raw_fields) is not dict or set(raw_fields) - set(DEFAULT_DECISION_FIELDS):
             raise LayaSettingsError("laya_config_invalid", "decision_fields 配置无效")
         values = {**DEFAULTS, **{key: data.get(key, default) for key, default in DEFAULTS.items()
-                                 if key != "decision_fields"}}
+                                 if key not in ("decision_fields", "custom_headers")}}
+        raw_headers = data.get("custom_headers", {})
+        values["custom_headers"] = dict(raw_headers) if type(raw_headers) is dict else raw_headers
         values["decision_fields"] = {**DEFAULT_DECISION_FIELDS, **raw_fields}
         # Read the first integration's mode-less settings as a remote endpoint setup.
         if "mode" not in data and values["endpoint"]:
@@ -328,11 +356,23 @@ class LayaSettingsStore:
                                     "mode 必须是 " + "、".join(MODE_MODELS))
         if values.get("request_format", "native") not in {"native", "cloudflare"}:
             raise LayaSettingsError("laya_config_invalid", "request_format 必须是 native 或 cloudflare")
-        for key in ("endpoint", "api_key", "local_model_path", "remote_model", "astrbot_provider_id"):
-            limit = 256 if key in {"remote_model", "astrbot_provider_id"} else 4096
+        for key in (
+            "endpoint", "api_key", "local_model_path", "remote_model", "astrbot_provider_id",
+            "fallback_astrbot_provider_id", "fallback_endpoint", "fallback_api_key", "fallback_remote_model",
+        ):
+            limit = 256 if key in {
+                "remote_model", "astrbot_provider_id",
+                "fallback_astrbot_provider_id", "fallback_remote_model",
+            } else 4096
             if type(values[key]) is not str or len(values[key]) > limit:
                 raise LayaSettingsError("laya_config_invalid", f"{key} 配置无效")
         values["astrbot_provider_id"] = values["astrbot_provider_id"].strip()
+        values["fallback_astrbot_provider_id"] = values["fallback_astrbot_provider_id"].strip()
+        values["fallback_remote_model"] = values["fallback_remote_model"].strip()
+        fb_mode = values.get("fallback_mode", "")
+        if type(fb_mode) is not str or (fb_mode and fb_mode not in MODE_MODELS):
+            raise LayaSettingsError("laya_config_invalid", "fallback_mode 必须是空或有效接入方式")
+        values["fallback_mode"] = fb_mode.strip()
         # An empty address is valid and means "no proxy": the Laya client then
         # falls back to a direct connection, exactly like leaving it unset.
         proxy = values["proxy"]
@@ -365,8 +405,27 @@ class LayaSettingsStore:
                 if values["mode"] == "gemini_decision" and (
                         path.endswith("/v1/systemone") or path.endswith("/v1/chat/completions")):
                     raise LayaSettingsError("laya_config_invalid", GEMINI_DECISION_ENDPOINT_REQUIRED)
-        if type(values["timeout_seconds"]) is not int or isinstance(values["timeout_seconds"], bool) or not 1 <= values["timeout_seconds"] <= 120:
+        if values["fallback_endpoint"].strip():
+            fb_path = _endpoint_path(values["fallback_endpoint"].strip())
+            eff_fb_mode = values["fallback_mode"] or values["mode"]
+            if fb_path is not None:
+                if eff_fb_mode == "remote" and fb_path.endswith("/v1/chat/completions"):
+                    raise LayaSettingsError("laya_config_invalid", SYSTEMONE_ENDPOINT_REQUIRED)
+                if eff_fb_mode == "jev" and fb_path.endswith("/v1/systemone"):
+                    raise LayaSettingsError("laya_config_invalid", CHAT_COMPLETIONS_ENDPOINT_REQUIRED)
+                if eff_fb_mode == "workers_ai" and ("/v1/" in fb_path or fb_path.endswith("/v1")):
+                    raise LayaSettingsError("laya_config_invalid", WORKERS_AI_ENDPOINT_REQUIRED)
+                if eff_fb_mode == "gemini_decision" and (
+                        fb_path.endswith("/v1/systemone") or fb_path.endswith("/v1/chat/completions")):
+                    raise LayaSettingsError("laya_config_invalid", GEMINI_DECISION_ENDPOINT_REQUIRED)
+        raw_timeout = values["timeout_seconds"]
+        if (isinstance(raw_timeout, bool)
+                or not isinstance(raw_timeout, (int, float))
+                or not math.isfinite(float(raw_timeout))
+                or not 1.0 <= float(raw_timeout) <= 300.0):
             raise LayaSettingsError("laya_config_invalid", "timeout_seconds 超出范围")
+        rounded_timeout = round(float(raw_timeout), 2)
+        values["timeout_seconds"] = int(rounded_timeout) if rounded_timeout.is_integer() else rounded_timeout
         threshold = values["followup_confidence_threshold"]
         if type(threshold) is not int or not 0 <= threshold <= 100:
             raise LayaSettingsError("laya_config_invalid", "followup_confidence_threshold 超出范围")
@@ -374,9 +433,34 @@ class LayaSettingsStore:
             raise LayaSettingsError("laya_config_invalid", "turn_intent_bundle_enabled 必须是布尔值")
         if type(values.get("lane_isolation_enabled", True)) is not bool:
             raise LayaSettingsError("laya_config_invalid", "lane_isolation_enabled 必须是布尔值")
+        if type(values.get("multimodal_image_enabled", True)) is not bool:
+            raise LayaSettingsError("laya_config_invalid", "multimodal_image_enabled 必须是布尔值")
         fg_conc = values.get("foreground_max_concurrency", 8)
         if type(fg_conc) is not int or isinstance(fg_conc, bool) or not 1 <= fg_conc <= 32:
             raise LayaSettingsError("laya_config_invalid", "foreground_max_concurrency 超出范围")
+        bg_conc = values.get("background_max_concurrency", 2)
+        if type(bg_conc) is not int or isinstance(bg_conc, bool) or not 1 <= bg_conc <= 8:
+            raise LayaSettingsError("laya_config_invalid", "background_max_concurrency 超出范围")
+        breaker_thr = values.get("breaker_failure_threshold", 3)
+        if type(breaker_thr) is not int or isinstance(breaker_thr, bool) or not 2 <= breaker_thr <= 10:
+            raise LayaSettingsError("laya_config_invalid", "breaker_failure_threshold 超出范围")
+        breaker_cd = values.get("breaker_cooldown_seconds", 15)
+        if type(breaker_cd) is not int or isinstance(breaker_cd, bool) or not 5 <= breaker_cd <= 120:
+            raise LayaSettingsError("laya_config_invalid", "breaker_cooldown_seconds 超出范围")
+        max_retries = values.get("max_retries", 0)
+        if type(max_retries) is not int or isinstance(max_retries, bool) or not 0 <= max_retries <= 2:
+            raise LayaSettingsError("laya_config_invalid", "max_retries 超出范围")
+        raw_headers = values.get("custom_headers", {})
+        if type(raw_headers) is not dict or len(raw_headers) > _MAX_CUSTOM_HEADERS:
+            raise LayaSettingsError("laya_config_invalid", "custom_headers 配置无效")
+        cleaned_headers: dict[str, str] = {}
+        for h_key, h_val in raw_headers.items():
+            if (type(h_key) is not str or not _CUSTOM_HEADER_NAME_RE.fullmatch(h_key.strip())
+                    or type(h_val) is not str or len(h_val) > _MAX_CUSTOM_HEADER_VALUE_CHARS
+                    or "\r" in h_val or "\n" in h_val):
+                raise LayaSettingsError("laya_config_invalid", "custom_headers 键值格式无效")
+            cleaned_headers[h_key.strip()] = h_val.strip()
+        values["custom_headers"] = cleaned_headers
         max_q = values.get("max_questions_per_request", 0)
         if type(max_q) is not int or isinstance(max_q, bool) or not 0 <= max_q <= 256:
             raise LayaSettingsError("laya_config_invalid", "max_questions_per_request 超出范围")
@@ -416,8 +500,19 @@ class LayaSettingsStore:
             "turn_intent_bundle_enabled": values["turn_intent_bundle_enabled"],
             "lane_isolation_enabled": values["lane_isolation_enabled"],
             "foreground_max_concurrency": values["foreground_max_concurrency"],
+            "background_max_concurrency": values["background_max_concurrency"],
             "max_questions_per_request": values["max_questions_per_request"],
             "max_batch_tokens": values["max_batch_tokens"],
+            "multimodal_image_enabled": values["multimodal_image_enabled"],
+            "breaker_failure_threshold": values["breaker_failure_threshold"],
+            "breaker_cooldown_seconds": values["breaker_cooldown_seconds"],
+            "fallback_astrbot_provider_id": values["fallback_astrbot_provider_id"],
+            "fallback_mode": values["fallback_mode"],
+            "fallback_endpoint": values["fallback_endpoint"],
+            "fallback_api_key_set": bool(values["fallback_api_key"]),
+            "fallback_remote_model": values["fallback_remote_model"],
+            "max_retries": values["max_retries"],
+            "custom_headers": dict(values["custom_headers"]),
             "decision_fields": dict(values["decision_fields"]),
             "package_installed": installed,
             "package_version": version,
@@ -450,6 +545,8 @@ class LayaSettingsStore:
             next_values["decision_fields"] = {**current["decision_fields"], **changes["decision_fields"]}
         if "api_key" in changes and changes["api_key"] == "":
             next_values["api_key"] = current["api_key"]
+        if "fallback_api_key" in changes and changes["fallback_api_key"] == "":
+            next_values["fallback_api_key"] = current["fallback_api_key"]
         # `proxy` follows the opposite rule. The page echoes the saved address, so
         # a key that is present but empty is the operator's "direct connection"
         # choice and must be stored as such; only a missing key keeps the current

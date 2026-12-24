@@ -53,6 +53,8 @@ class GroupModelWebAPI:
                 (prefix + "/laya/test", self.laya_test, ["POST"], "Test Laya from this group"),
                 (prefix + "/laya/decide", self.laya_decide, ["POST"], "Preview a Laya decision from this group"),
                 (prefix + "/laya/dry-run", self.laya_dry_run, ["POST"], "Run zero-side-effect Laya decision sandbox from this group"),
+                (prefix + "/laya/breaker/reset", self.laya_breaker_reset, ["POST"], "Reset Laya circuit breakers from this group"),
+                (prefix + "/laya/multimodal/reset", self.laya_multimodal_reset, ["POST"], "Reset Laya multimodal negative cache from this group"),
                 (prefix + "/voice", self.voice, ["GET"], "Read live TTS bindings for this group or role"),
                 (prefix + "/voice/save", self.voice_save, ["POST"], "Save live TTS bindings for this group or role"),
                 (prefix + "/voice/test", self.voice_test, ["POST"], "Probe TTS synthesis for this group or role")]
@@ -256,6 +258,42 @@ class GroupModelWebAPI:
             return outcome_response(Outcome.success(result))
         except (TaskError, LayaSettingsError, OSError, ValueError, TypeError,
                 KeyError, UnicodeError, RecursionError, OverflowError) as error:
+            return self._laya_failure(error)
+
+    async def laya_breaker_reset(self):
+        try:
+            _document(await request.body(), set(), limit=1024)
+            _operator, manager = await self._laya_authorized()
+
+            def _reset():
+                from .laya_manifest import decorate_laya_payload
+
+                payload = self._laya_service(manager).reset_breakers()
+                astrbot_context = getattr(self.controller, "context", None)
+                payload.setdefault("astrbot_decision", astrbot_decision_catalog(astrbot_context))
+                decorate_laya_payload(payload, astrbot_context=astrbot_context)
+                return payload
+
+            return outcome_response(Outcome.success(await asyncio.to_thread(_reset)))
+        except (TaskError, LayaSettingsError, OSError, ValueError) as error:
+            return self._laya_failure(error)
+
+    async def laya_multimodal_reset(self):
+        try:
+            _document(await request.body(), set(), limit=1024)
+            _operator, manager = await self._laya_authorized()
+
+            def _reset():
+                from .laya_manifest import decorate_laya_payload
+
+                payload = self._laya_service(manager).reset_multimodal_cache()
+                astrbot_context = getattr(self.controller, "context", None)
+                payload.setdefault("astrbot_decision", astrbot_decision_catalog(astrbot_context))
+                decorate_laya_payload(payload, astrbot_context=astrbot_context)
+                return payload
+
+            return outcome_response(Outcome.success(await asyncio.to_thread(_reset)))
+        except (TaskError, LayaSettingsError, OSError, ValueError) as error:
             return self._laya_failure(error)
 
     async def _prepare(self, layer):

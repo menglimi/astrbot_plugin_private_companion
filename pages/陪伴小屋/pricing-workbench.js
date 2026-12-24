@@ -2898,6 +2898,7 @@ window.CompanionPricingWorkbench = (() => {
     const isChange = event.type === "change";
 
     if (t.matches("[data-pricing-search]")) {
+      if (event.isComposing) return;
       const nextVal = t.value || "";
       if (isChange && nextVal === (p.search || "")) return;
       const selStart = typeof t.selectionStart === "number" ? t.selectionStart : nextVal.length;

@@ -211,6 +211,17 @@
   line-height: 1.6;
   color: var(--t-text-faint);
 }
+/* 只滚动中间的配置列表，让求助和搜索一直可见（首帧同步随 home-bundle.css 生效）。 */
+@media (min-width: 761px) {
+  #shellNav {
+    min-height: 0;
+    overflow-y: auto;
+    scrollbar-width: thin;
+    scrollbar-color: var(--t-line-firm) transparent;
+  }
+  #homeShell .rail-foot { flex: none; }
+}
+#homeShell .help-entry :is(strong, span) { white-space: nowrap; font-weight: inherit; }
 
 /* 左栏展开开关。只在「图标条」档位（761–1120px）出现：宽屏左栏本来就有名称，
    手机上是一条带文字的横向导航带，都不需要它。展开后左栏回到 --shell-rail，
@@ -283,6 +294,22 @@
   }
   #homeShell .shell-nav-link { justify-content: center; padding-inline: 0; }
   #homeShell .rail-foot .shell-nav-link { justify-content: center; }
+  #homeShell:not([data-rail="expanded"]) .help-entry {
+    justify-content: center;
+    flex-direction: column;
+    gap: 2px;
+    min-height: 42px;
+    padding: var(--sp-1) 0;
+    font-size: var(--fs-micro);
+    line-height: 1.15;
+  }
+  #homeShell:not([data-rail="expanded"]) .help-entry :is(strong, span) { display: block; }
+  #homeShell:not([data-rail="expanded"]) .help-entry :is(i, svg) { width: 18px; height: 18px; }
+  #homeShell:not([data-rail="expanded"]) .help-entry[aria-current="page"]::before {
+    inset: auto 10px 1px;
+    width: auto;
+    height: 2px;
+  }
   /* 图标条档位的展开态。展开是栅格列变宽而不是浮层：内容跟着让位，不会
      盖住正在填的表单；窄屏上多占的 152px 也还在可用范围内。 */
   .rail-toggle { display: flex; justify-content: center; padding-inline: 0; }
@@ -473,7 +500,7 @@
     align-items: center;
     border-radius: var(--r-sm);
   }
-  .rail-foot .shell-nav-link > span {
+  .rail-foot .shell-nav-link > :is(span, strong) {
     position: absolute;
     width: 1px;
     height: 1px;
@@ -482,6 +509,16 @@
     clip-path: inset(50%);
     white-space: nowrap;
     border: 0;
+  }
+  #homeShell .rail-foot .help-entry {
+    width: 44px;
+    min-width: 44px;
+    height: 44px;
+    min-height: 44px;
+    padding: 0;
+    gap: 0;
+    justify-content: center;
+    align-items: center;
   }
   .rail-foot .shell-nav-link :is(i, svg) { width: 19px; height: 19px; }
   .rail-foot .rail-note { display: none; }
@@ -497,24 +534,6 @@
   body:not(.room-editing) #homeShell[data-away="false"] .shell-side { grid-area: side; }
   body:not(.room-editing) #homeShell[data-away="false"] .stage-furniture-strip { grid-area: furniture; }
 
-  /* 瀹跺叿閫熻鏉″湪鎵嬫満涓婃崲鎴愬崟琛屾í婊戯細涓冧欢瀹跺叿鍘熸潵鎹㈣鎴愪笁琛屻€佸崰 150px锛?     鑰屼笖鎶娿€屾鍒荤殑鐘舵€併€嶆尋鍒颁竴灞忎箣澶栥€?*/
-  .stage-furniture-strip {
-    flex-wrap: nowrap;
-    overflow-x: auto;
-    overscroll-behavior-x: contain;
-    scrollbar-width: none;
-    padding-bottom: var(--sp-1);
-    scroll-snap-type:x proximity;
-    /* 鍜岄《閮ㄥ鑸竴鏍峰湪鍙崇紭娣″嚭锛屾彁绀鸿繖涓€鏉¤繕鑳界户缁í婊戙€?*/
-    -webkit-mask-image: linear-gradient(to right, black 0, black calc(100% - 18px), transparent 100%);
-    mask-image: linear-gradient(to right, black 0, black calc(100% - 18px), transparent 100%);
-  }
-  .stage-furniture-strip::-webkit-scrollbar { display: none; }
-  .stage-furniture-strip button {
-    flex: 0 0 auto;
-    min-height: 44px;
-    scroll-snap-align: start;
-  }
   .stage-overlay-button {
     position: relative;
     min-height: 36px;
@@ -996,6 +1015,25 @@
   color: var(--t-accent-ink);
   font-weight: 600;
 }
+/* 移动端单行横向吸附家具条：置于基础 flex-wrap: wrap 之后，确保 760px 及以下永不折成三行。 */
+@media (max-width: 760px) {
+  #homeShell .stage-furniture-strip {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+    scrollbar-width: none;
+    padding-bottom: var(--sp-1);
+    scroll-snap-type: x proximity;
+    -webkit-mask-image: linear-gradient(to right, black 0, black calc(100% - 18px), transparent 100%);
+    mask-image: linear-gradient(to right, black 0, black calc(100% - 18px), transparent 100%);
+  }
+  #homeShell .stage-furniture-strip::-webkit-scrollbar { display: none; }
+  #homeShell .stage-furniture-strip button {
+    flex: 0 0 auto;
+    min-height: 44px;
+    scroll-snap-align: start;
+  }
+}
 
 /* 閰嶇疆璺敱鍒囨崲鍙贰鍖栭潪甯冨眬灞炴€э紱棣栭〉宸ヤ綔鍖虹殑楂樺害鑱斿姩鍗曠嫭澶勭悊銆?*/
 .stage-region,
@@ -1192,7 +1230,7 @@ body:not(.room-editing) #homeShell[data-away="true"] .stage-region {
   width: min(var(--shell-pip-card-w), var(--role-card-max-width, 100vw));
   height: min(var(--shell-pip-card-h), var(--role-card-max-height, 100dvh));
   gap: 0;
-  z-index: 15;
+  z-index: var(--z-floating-pip, 15);
   visibility: visible;
   pointer-events: auto;
   opacity: .96;
@@ -1329,7 +1367,7 @@ body:not(.room-editing) #homeShell[data-away="true"] .stage-role-card-collapse:h
 body:not(.room-editing) #homeShell[data-away="true"] .stage-region[data-role-card-dragging="true"] .room-stage { cursor: grabbing; }
 .stage-role-card-menu {
   position: fixed;
-  z-index: 22;
+  z-index: var(--z-popover, 60);
   box-sizing: border-box;
   width: min(300px, calc(100vw - 16px));
   padding: var(--sp-3);

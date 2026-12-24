@@ -42,7 +42,7 @@ class ReviewConfigurationTests(unittest.TestCase):
         self.assertEqual(settings["group_nsfw_image_review_mode"], "single")
         self.assertEqual(settings["group_nsfw_image_review_sensitivity"], "balanced")
         self.assertEqual(settings["group_nsfw_image_review_failure_action"], "private")
-        self.assertEqual(settings["group_nsfw_image_review_max_images"], 1)
+        self.assertEqual(settings["group_nsfw_image_review_max_images"], 4)
         self.assertEqual(settings["group_nsfw_image_review_max_dimension"], 1280)
         declared = {f.field_id.removeprefix(GROUP + "."): (f.minimum, f.maximum) for f in configuration_fields()}
         for name, (minimum, maximum) in LIMITS.items():
@@ -116,7 +116,7 @@ class ReviewDecisionTests(unittest.TestCase):
     def test_only_a_confident_safe_label_reaches_the_group(self):
         self.assertEqual(decide("safe", self.settings(), ran=True), (ALLOW, "safe"))
         self.assertEqual(decide("adult_nsfw", self.settings(), ran=True)[0], WITHHOLD)
-        self.assertEqual(decide("disallowed", self.settings(), ran=True)[0], WITHHOLD)
+        self.assertEqual(decide("disallowed", self.settings(), ran=True)[0], BLOCK)
 
     def test_unusable_answers_follow_the_configured_failure_action(self):
         self.assertEqual(decide("uncertain", self.settings(), ran=True)[0], WITHHOLD)

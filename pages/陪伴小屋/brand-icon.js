@@ -60,6 +60,7 @@ window.CompanionBrandIcon = (() => {
 
   function notifyToast(message) {
     if (!message) return;
+    if (typeof window.CompanionToast === "function") { window.CompanionToast(message); return; }
     if (typeof window.toast === "function") { window.toast(message); return; }
     const el = typeof document !== "undefined" ? document.getElementById("toast") : null;
     if (el) {
@@ -68,6 +69,21 @@ window.CompanionBrandIcon = (() => {
       clearTimeout(el._brandIconToastTimer);
       el._brandIconToastTimer = setTimeout(() => el.classList?.remove?.("show"), 2600);
     }
+  }
+
+  const BRAND_ICON_ERRORS = {
+    brand_icon_invalid: "图片格式或裁剪数据无效，请重新选择 PNG、JPEG、WebP 或 GIF 图片。",
+    brand_icon_too_large: "图片体积超出上限，请缩小裁剪范围或换一张较小的图片。",
+    brand_icon_type_invalid: "暂不支持该图片格式，请选择 PNG、JPEG、WebP 或 GIF。",
+    brand_icon_request_invalid: "图标上传请求无效，请刷新页面后重试。",
+    brand_icon_not_found: "当前尚未设置自定义品牌图标。",
+    brand_icon_unavailable: "品牌图标存储暂不可用，请检查数据目录权限后重试。",
+  };
+
+  function brandIconErrorText(error, fallback) {
+    const code = error?.code || error?.data?.code || "";
+    if (code && BRAND_ICON_ERRORS[code]) return BRAND_ICON_ERRORS[code];
+    return error?.message || fallback;
   }
 
   function safeImageDataUrl(value) {
@@ -484,6 +500,59 @@ window.CompanionBrandIcon = (() => {
     return out.toDataURL(outMime, outMime === "image/jpeg" ? 0.92 : undefined);
   }
 
+  let previewRafId = 0;
+
+  function drawPreviewBadge(el, stageSize) {
+    if (!el) return;
+    if (draft.img) {
+      el.classList.add("has-custom");
+      const size = 64;
+      let mini = el.querySelector?.("canvas[data-brand-preview-canvas]");
+      if (!mini && typeof document !== "undefined" && typeof document.createElement === "function") {
+        mini = document.createElement("canvas");
+        mini?.setAttribute?.("data-brand-preview-canvas", "1");
+        if (mini) {
+          mini.width = size;
+          mini.height = size;
+          mini.setAttribute?.("aria-label", "图标预览");
+          if (mini.style) {
+            mini.style.width = "100%";
+            mini.style.height = "100%";
+            mini.style.display = "block";
+            mini.style.objectFit = "cover";
+          }
+          if (typeof el.appendChild === "function") {
+            el.textContent = "";
+            el.appendChild(mini);
+          }
+        }
+      }
+      const ctx = mini?.getContext?.("2d");
+      if (ctx) {
+        const ratio = size / stageSize;
+        const baseScale = Math.max(size / draft.naturalW, size / draft.naturalH);
+        const drawnW = draft.naturalW * baseScale * draft.zoom;
+        const drawnH = draft.naturalH * baseScale * draft.zoom;
+        const x = (size - drawnW) / 2 + draft.panX * ratio;
+        const y = (size - drawnH) / 2 + draft.panY * ratio;
+        ctx.clearRect(0, 0, size, size);
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = "medium";
+        ctx.drawImage(draft.img, x, y, drawnW, drawnH);
+        return;
+      }
+      el.innerHTML = `<img src="${esc(draft.rawDataUrl)}" alt="图标预览">`;
+      return;
+    }
+    if (state.custom && state.data_url) {
+      el.classList.add("has-custom");
+      el.innerHTML = `<img src="${esc(state.data_url)}" alt="图标预览">`;
+    } else {
+      el.classList.remove("has-custom");
+      el.innerHTML = HOUSE_SVG;
+    }
+  }
+
   function refreshLivePreviews() {
     if (!dialogEl) return;
     const canvas = dialogEl.querySelector("[data-brand-crop-canvas]");
@@ -491,29 +560,26 @@ window.CompanionBrandIcon = (() => {
     const stageSize = wrap?.clientWidth || 260;
     if (canvas && draft.img) drawCropCanvas(canvas, stageSize);
 
-    let previewSrc = "";
-    if (draft.img) {
-      try { previewSrc = exportCroppedDataUrl(stageSize); } catch (_) { previewSrc = draft.rawDataUrl; }
-    } else if (state.custom && state.data_url) {
-      previewSrc = state.data_url;
-    }
-
     const railBadge = dialogEl.querySelector("[data-brand-preview-rail]");
     const orbBadge = dialogEl.querySelector("[data-brand-preview-orb]");
-    for (const el of [railBadge, orbBadge]) {
-      if (!el) continue;
-      if (previewSrc) {
-        el.classList.add("has-custom");
-        el.innerHTML = `<img src="${esc(previewSrc)}" alt="图标预览">`;
-      } else {
-        el.classList.remove("has-custom");
-        el.innerHTML = HOUSE_SVG;
-      }
-    }
+    drawPreviewBadge(railBadge, stageSize);
+    drawPreviewBadge(orbBadge, stageSize);
     const zoomReadout = dialogEl.querySelector("[data-brand-zoom-readout]");
     if (zoomReadout) zoomReadout.textContent = `${draft.zoom.toFixed(2)}×`;
     const zoomInput = dialogEl.querySelector("[data-brand-zoom]");
     if (zoomInput && Number(zoomInput.value) !== draft.zoom) zoomInput.value = String(draft.zoom);
+  }
+
+  function scheduleLivePreviews() {
+    if (previewRafId) return;
+    if (typeof requestAnimationFrame !== "function") {
+      refreshLivePreviews();
+      return;
+    }
+    previewRafId = requestAnimationFrame(() => {
+      previewRafId = 0;
+      refreshLivePreviews();
+    });
   }
 
   function detectAnimatedGif(bytes) {
@@ -625,7 +691,7 @@ window.CompanionBrandIcon = (() => {
     } catch (error) {
       draft.busy = false;
       draft.status = "";
-      draft.error = error?.message || "上传保存失败，请检查网络连接后重试。";
+      draft.error = brandIconErrorText(error, "上传保存失败，请检查网络连接后重试。");
       renderModal();
     }
   }
@@ -645,7 +711,7 @@ window.CompanionBrandIcon = (() => {
     } catch (error) {
       draft.busy = false;
       draft.status = "";
-      draft.error = error?.message || "恢复默认图标失败，请重试。";
+      draft.error = brandIconErrorText(error, "恢复默认图标失败，请重试。");
       if (dialogEl?.open) renderModal();
       else notifyToast(draft.error);
     }
@@ -737,7 +803,7 @@ window.CompanionBrandIcon = (() => {
       if (!draft.dragging || !draft.img) return;
       draft.panX = draft.dragPanX + (event.clientX - draft.dragStartX);
       draft.panY = draft.dragPanY + (event.clientY - draft.dragStartY);
-      refreshLivePreviews();
+      scheduleLivePreviews();
     });
     const endDrag = () => {
       if (!draft.dragging) return;

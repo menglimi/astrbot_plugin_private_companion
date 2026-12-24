@@ -109,6 +109,8 @@ class WebSocketClientBase:
         """网络协程的future"""
         self._heartbeat_timer_handle: Optional[asyncio.TimerHandle] = None
         """发心跳包定时器的handle"""
+        self._bg_tasks: set[asyncio.Task] = set()
+        """后台异步任务强引用集合，防止 CPython GC 提前回收"""
 
         # 消息队列
         self._message_queue: asyncio.Queue[message.BiliMessage] = asyncio.Queue()
@@ -340,6 +342,22 @@ class WebSocketClientBase:
             self._heartbeat_interval, self._on_send_heartbeat
         )
 
+    def _spawn_bg_task(self, coro) -> asyncio.Task:
+        """创建并强引用托管后台任务，防止在完成前被 GC 回收。"""
+        task = asyncio.create_task(coro)
+        self._bg_tasks.add(task)
+
+        def _reap(done: asyncio.Task) -> None:
+            self._bg_tasks.discard(done)
+            if done.cancelled():
+                return
+            exc = done.exception()
+            if exc is not None:
+                logger.warning("room=%s background task failed: %r", self._room_id, exc)
+
+        task.add_done_callback(_reap)
+        return task
+
     async def _on_ws_close(self):
         """
         WebSocket连接断开
@@ -347,6 +365,9 @@ class WebSocketClientBase:
         if self._heartbeat_timer_handle is not None:
             self._heartbeat_timer_handle.cancel()
             self._heartbeat_timer_handle = None
+        for task in tuple(self._bg_tasks):
+            if not task.done():
+                task.cancel()
 
     async def _send_auth(self):
         """
@@ -365,7 +386,7 @@ class WebSocketClientBase:
         self._heartbeat_timer_handle = asyncio.get_running_loop().call_later(
             self._heartbeat_interval, self._on_send_heartbeat
         )
-        asyncio.create_task(self._send_heartbeat())
+        self._spawn_bg_task(self._send_heartbeat())
 
     async def _send_heartbeat(self):
         """
