@@ -154,3 +154,37 @@ test("7. tokens.css WCAG AA contrast >= 4.7:1 across all 6 themes and zero-black
     }
   }
 });
+
+test("8. models-page.js normalizes conversation_temperature -1 to null and discardChanges() keeps workspace mounted", () => {
+  const js = readPage("models-page.js");
+  const tdIdx = js.indexOf("const temperatureDraft =");
+  const gdIdx = js.indexOf("function globalDefaultsInfo(");
+  assert.ok(tdIdx > 0 && gdIdx > tdIdx, "temperatureDraft must be hoisted before globalDefaultsInfo");
+  assert.match(js, /conversation_temperature:\s*temperatureDraft\(raw\.conversation_temperature\)/,
+    "globalDefaultsInfo must normalize conversation_temperature through temperatureDraft so -1 matches null");
+  const dcIdx = js.indexOf("function discardChanges()");
+  const dcEnd = js.indexOf("const isBusy", dcIdx);
+  assert.ok(dcIdx > 0 && dcEnd > dcIdx);
+  const dcBlock = js.slice(dcIdx, dcEnd);
+  assert.match(dcBlock, /syncGlobalDraft\(s,\s*true\)/);
+  assert.match(dcBlock, /if \(root && s\) render\(\);/);
+  assert.doesNotMatch(dcBlock, /\bunmount\(\);/, "discardChanges must reset drafts in-place without calling unmount()");
+});
+
+test("9. Concentric radii, zero-specificity control base, avatar contrast, and mobile touch/wrap fixes", () => {
+  const casl = stripComments(readPage("auto-scroll-loader.css"));
+  const skins = stripComments(readPage("theme-skins.css"));
+  const styles = stripComments(readPage("styles.css"));
+  const pricing = stripComments(readPage("pricing-workbench.css"));
+  const rel = stripComments(readRel("pages", "关系与权限", "style.css"));
+
+  assert.match(casl, /\.casl-btn\s*\{[^}]*border-radius:\s*var\(--r-2xs\)/s);
+  assert.match(casl, /\.casl-toggle\s*\{[^}]*border-radius:\s*var\(--r-2xs\)/s);
+  assert.match(skins, /:where\(input:not\(\[type="checkbox"\]\):not\(\[type="radio"\]\):not\(\[type="range"\]\),textarea,select\)\s*\{/);
+  assert.match(styles, /\.all-feature-extensions\s*\{[^}]*border-radius:\s*var\(--r-lg\)/);
+  assert.match(pricing, /\.pw-period-card input:not\(\[type="checkbox"\]\):not\(\[type="radio"\]\):not\(\[type="range"\]\),\s*\.pw-period-card select\s*\{\s*border-radius:\s*var\(--r-xs\);/s);
+  assert.match(rel, /--gold:\s*var\(--t-accent-ink,\s*#8a6540\);/);
+  assert.match(rel, /\.member-avatar\s*\{[^}]*color:\s*color-mix\(in srgb,\s*hsl\(var\(--hue,\s*180\)\s*48%\s*45%\)\s*38%,\s*var\(--ink\)\)/);
+  assert.match(rel, /#stranger-count\s*\{[^}]*white-space:\s*nowrap;\s*flex-shrink:\s*0;/);
+  assert.match(rel, /\.member-scope-hint summary\s*\{\s*min-width:\s*36px;\s*min-height:\s*36px;/);
+});
