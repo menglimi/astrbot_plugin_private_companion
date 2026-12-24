@@ -1308,8 +1308,11 @@ test("index.html wires laya-control-center.js directly before decision-page.js a
 
   assert.doesNotMatch(indexHtml, /<template\s+id="companion-full-assets">/, "index.html must load assets directly without inert gate template");
 
-  const layaMatch = indexHtml.match(/<script\s+defer\s+src="laya-control-center\.js\?v=([0-9a-f]{12})"><\/script>/);
-  assert.ok(layaMatch, "index.html must include deferred laya-control-center.js with 12-char version hash");
+  const decisionBundle = indexHtml.match(/<template data-route-bundle="decision">([\s\S]*?)<\/template>/);
+  assert.ok(decisionBundle, "index.html must declare the decision route bundle");
+  const layaMatch = decisionBundle[1].match(/<script\s+src="laya-control-center\.js\?v=([0-9a-f]{12})"><\/script>/);
+  assert.ok(layaMatch, "the decision bundle must include versioned laya-control-center.js");
+  assert.ok(decisionBundle[1].indexOf('src="decision-page.js') > layaMatch.index);
 
   const decisionIndex = indexHtml.indexOf('src="decision-page.js');
   const modelsIndex = indexHtml.indexOf('src="models-page.js');
@@ -1338,7 +1341,7 @@ test("index.html wires laya-control-center.js directly before decision-page.js a
     "laya-control-center.js",
   ]) {
     const escaped = script.replace(".", "\\.");
-    const m = indexHtml.match(new RegExp(`<script\\s+defer\\s+src="${escaped}\\?v=([0-9a-f]{12})"><\\/script>`));
+    const m = indexHtml.match(new RegExp(`<script(?:\\s+defer)?\\s+src="${escaped}\\?v=([0-9a-f]{12})"><\\/script>`));
     assert.ok(m, `${script} must use 12-char content hash ?v= in index.html`);
     assert.equal(m[1], manifest.files[script].slice(0, 12), `${script} hash must match page-build.json`);
   }
