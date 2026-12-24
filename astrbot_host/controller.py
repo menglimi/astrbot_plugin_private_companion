@@ -575,7 +575,7 @@ class AstrBotStagingController:
         try:
             from .service_balance import balance_keyword_material
             from .model_route_material import model_route_keyword_material
-            from .web_read_material import web_read_keyword_material
+            from .web_read_material import build_cep_web_article_fetcher, web_read_keyword_material
             from companion_v2.conversation.keyword_materials import KeywordMaterials
             async def deepseek_fetch(url):
                 port = configured_search_port(self.context, query="链接正文", result_count=1,
@@ -583,11 +583,20 @@ class AstrBotStagingController:
                 if port is None or not callable(getattr(port, "fetch_article", None)):
                     return None
                 return await port.fetch_article(url)
+            cep_article_fetcher = build_cep_web_article_fetcher(self)
+            news_events = getattr(getattr(self.session.application, "contact_schedule", None), "news_events", None)
+            bind_fetcher = getattr(news_events, "bind_article_fetcher", None)
+            if callable(bind_fetcher):
+                bind_fetcher(cep_article_fetcher)
             self.session.application.keyword_materials = KeywordMaterials((
                 balance_keyword_material(self.session.application),
                 model_route_keyword_material(self.session.application, self.context,
                                              native_tool_port=self.native_extensions),
-                web_read_keyword_material(self.session.application, fetch=deepseek_fetch),
+                web_read_keyword_material(
+                    self.session.application,
+                    fetch=deepseek_fetch,
+                    service_fetch=cep_article_fetcher,
+                ),
             ))
         except Exception as error:
             logger.warning("[CompanionV2] 关键词材料登记失败 error_type=%s", type(error).__name__)

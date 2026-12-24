@@ -46,6 +46,7 @@ logger = logging.getLogger(__name__)
 
 MAX_SOFT_ROLLBACKS_PER_BURST = 2
 SOFT_ROLLBACK_SETTLE_SECONDS = 0.8
+SOFT_ROLLBACK_EXIT_TIMEOUT_SECONDS = 2.5
 
 
 class TurnStage(str, Enum):
@@ -91,6 +92,7 @@ class SoftRollbackPayload:
     aborted_event: Any = None
     aborted_event_ref: str = ""
     aborted_stage: TurnStage = TurnStage.LLM_PRE_FIRST_TOKEN
+    aborted_owner_task: asyncio.Task[Any] | None = None
 
 
 def is_soft_barge_in_aborted(event: Any) -> bool:
@@ -259,6 +261,14 @@ class PrivateTurnLifecycle:
 
     def mark_llm_pre_first_token(self, event: Any) -> bool:
         """Advance a ``PREPARING`` turn into ``LLM_PRE_FIRST_TOKEN``."""
+        getter = getattr(event, "get_extra", None)
+        if callable(getter):
+            try:
+                state = getter(CORE_REPLY_CONTEXT_EXTRA)
+                if isinstance(state, dict):
+                    state["_core_agent_began"] = True
+            except Exception:
+                pass
         record = self._find_by_event(event)
         if record is None or record.rolled_back:
             return False
@@ -410,7 +420,106 @@ class PrivateTurnLifecycle:
             aborted_event=record.event,
             aborted_event_ref=record.event_ref,
             aborted_stage=aborted_stage,
+            aborted_owner_task=(owner_task if owner_task is not current_task else None),
         )
+
+    async def wait_soft_rollback_exit(
+        self,
+        payload: SoftRollbackPayload | None,
+        *,
+        timeout_seconds: float = SOFT_ROLLBACK_EXIT_TIMEOUT_SECONDS,
+        host_context: Any = None,
+    ) -> bool:
+        """Await cancelled pre-first-token ``owner_task`` exit with bounded grace.
+
+        Prevents silently abandoning a cancelled turn that still holds AstrBot's
+        per-UMO session/execution lock (including AstrBot 4.30+ turns shielded
+        behind ``AgentTurn.result()``).
+        """
+        if payload is None:
+            return True
+        from .astrbot_compat import (
+            is_host_session_lock_held,
+            resolve_active_host_turn,
+            stop_active_host_turn,
+        )
+
+        budget = max(0.0, float(timeout_seconds))
+        started = self._clock()
+        owner_task = payload.aborted_owner_task
+        current_task = self._current_task()
+        waited_task = False
+        if owner_task is not None and owner_task is not current_task and not owner_task.done():
+            waited_task = True
+            await asyncio.wait({owner_task}, timeout=budget)
+
+        umo = event_umo(payload.aborted_event)
+        host_turn, host_runner = (
+            resolve_active_host_turn(umo, context=host_context, match_event=payload.aborted_event)
+            if umo and payload.aborted_event is not None
+            else (None, None)
+        )
+        task_still_alive = owner_task is not None and owner_task is not current_task and not owner_task.done()
+        host_still_alive = host_turn is not None or host_runner is not None
+
+        if host_still_alive:
+            # Escalate to force-cancelling the host turn/runner if graceful stop
+            # or owner_task cancellation did not detach it yet (e.g. shielded AgentTurn).
+            cancel_tasks: set[asyncio.Task[Any]] = set()
+            action = stop_active_host_turn(
+                host_turn, host_runner, force_cancel=True, pending_tasks=cancel_tasks
+            )
+            if action is None:
+                stop_active_host_turn(
+                    host_turn, host_runner, force_cancel=False, pending_tasks=cancel_tasks
+                )
+            remaining = max(0.0, budget - (self._clock() - started))
+            settle_grace = min(0.5, remaining) if remaining > 0 else 0.05
+            wait_targets: set[asyncio.Task[Any]] = set(cancel_tasks)
+            if task_still_alive and owner_task is not None:
+                wait_targets.add(owner_task)
+            if wait_targets:
+                await asyncio.wait(wait_targets, timeout=settle_grace)
+            else:
+                await asyncio.sleep(0)
+            host_turn, host_runner = (
+                resolve_active_host_turn(umo, context=host_context, match_event=payload.aborted_event)
+                if umo and payload.aborted_event is not None
+                else (None, None)
+            )
+            task_still_alive = owner_task is not None and owner_task is not current_task and not owner_task.done()
+            host_still_alive = host_turn is not None or host_runner is not None
+
+        if task_still_alive or host_still_alive:
+            lock_held = is_host_session_lock_held(umo) if umo else None
+            task_label = (
+                owner_task.get_name()
+                if owner_task is not None and callable(getattr(owner_task, "get_name", None))
+                else repr(owner_task)
+            )
+            logger.warning(
+                "[CompanionV2] 软打断旧回合任务未在超时内退出，会话锁可能仍被占用 "
+                "aborted_event_ref=%s stage=%s owner_task=%s timeout_s=%.2f "
+                "task_done=%s host_turn_alive=%s session_lock_held=%s",
+                payload.aborted_event_ref or "unknown",
+                payload.aborted_stage.value,
+                task_label,
+                budget,
+                not task_still_alive,
+                host_still_alive,
+                "unknown" if lock_held is None else str(bool(lock_held)).lower(),
+            )
+            return False
+
+        if waited_task:
+            elapsed_ms = max(0, round((self._clock() - started) * 1000))
+            logger.debug(
+                "[CompanionV2] 软打断旧回合任务已确认退出 aborted_event_ref=%s stage=%s elapsed_ms=%d",
+                payload.aborted_event_ref or "unknown",
+                payload.aborted_stage.value,
+                elapsed_ms,
+            )
+        return True
 
     def finish(self, event: Any) -> bool:
         """Release the turn record owned by ``event`` without disturbing a newer turn."""
@@ -436,6 +545,7 @@ __all__ = [
     "MAX_SOFT_ROLLBACKS_PER_BURST",
     "PrivateTurnLifecycle",
     "SOFT_BARGE_IN_EXTRA",
+    "SOFT_ROLLBACK_EXIT_TIMEOUT_SECONDS",
     "SOFT_ROLLBACK_SETTLE_SECONDS",
     "SoftRollbackPayload",
     "TurnStage",

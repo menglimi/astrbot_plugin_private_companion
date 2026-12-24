@@ -67,26 +67,38 @@ POKE_ACTIONS = ("ignore", "poke_back_only", "reply_only", "reply_and_poke_back")
 POKE_BACK_INTENSITIES = ("normal", "playful_burst", "super_burst")
 SUPER_POKE_TRIGGER_MODES = ("laya_semantic", "hybrid", "probability")
 DEFAULT_SUPER_POKE_TRIGGER_MODE = "laya_semantic"
+# Explicit LLM tool poke limits are decoupled from passive auto-poke-back MAX_BACK_TIMES (5).
+# 0 means unlimited (aligned with qq_emoji_react); natural finger-tap jitter and gentle burst
+# backoff keep rapid pokes human-paced without artificial low caps.
+MAX_TOOL_POKE_TIMES = 50
+POKE_TOOL_SCHEMA_MAX_TIMES = 30
+MAX_TOOL_RATE_LIMIT_PER_MIN = 300
 DEFAULT_TOOL_MAX_TIMES = 5
 DEFAULT_TOOL_RATE_LIMIT_PER_MIN = 12
 DEFAULT_POKE_PACING_MIN_MS = 350
 DEFAULT_POKE_PACING_MAX_MS = 700
-ACTIVE_POKE_PACING_MIN_MS = 300
-ACTIVE_POKE_PACING_MAX_MS = 650
+ACTIVE_POKE_PACING_MIN_MS = 350
+ACTIVE_POKE_PACING_MAX_MS = 700
+POKE_LONG_BURST_BACKOFF_THRESHOLD = 6
+POKE_LONG_BURST_EXTRA_MIN_MS = 80
+POKE_LONG_BURST_EXTRA_MAX_MS = 200
 
 
 def sample_poke_pacing_seconds(
     min_ms: int = DEFAULT_POKE_PACING_MIN_MS,
     max_ms: int = DEFAULT_POKE_PACING_MAX_MS,
+    *,
+    step_index: int = 0,
 ) -> float:
-    """Return a human finger-tap jitter interval in seconds."""
+    """Return a human finger-tap jitter interval in seconds with gentle backoff on >=6 pokes."""
     low = max(0, int(min_ms))
     high = max(low, int(max_ms))
     if high <= 0:
         return 0.0
-    if low == high:
-        return low / 1000.0
-    return random.uniform(low, high) / 1000.0
+    base_ms = float(low) if low == high else random.uniform(low, high)
+    if int(step_index) >= POKE_LONG_BURST_BACKOFF_THRESHOLD - 1:
+        base_ms += random.uniform(POKE_LONG_BURST_EXTRA_MIN_MS, POKE_LONG_BURST_EXTRA_MAX_MS)
+    return base_ms / 1000.0
 MODEL_REPLY_KIND = "conversation.poke_reply"
 MODEL_REPLY_OWNER = "conversation.pokes"
 MODEL_REPLY_PROMPT = (
@@ -224,8 +236,8 @@ class PokePolicy:
                 or type(poke_response_mode) is not str or poke_response_mode not in POKE_RESPONSE_MODES
                 or type(poke_decision_engine) is not str or poke_decision_engine not in POKE_DECISION_ENGINES
                 or type(super_poke_trigger_mode) is not str or super_poke_trigger_mode not in SUPER_POKE_TRIGGER_MODES
-                or type(tool_max_times) is not int or not 1 <= tool_max_times <= MAX_BACK_TIMES
-                or type(tool_rate_limit_per_min) is not int or not 0 <= tool_rate_limit_per_min <= 60
+                or type(tool_max_times) is not int or not 0 <= tool_max_times <= MAX_TOOL_POKE_TIMES
+                or type(tool_rate_limit_per_min) is not int or not 0 <= tool_rate_limit_per_min <= MAX_TOOL_RATE_LIMIT_PER_MIN
                 or type(poke_pacing_min_ms) is not int or not 100 <= poke_pacing_min_ms <= 2000
                 or type(poke_pacing_max_ms) is not int or not 100 <= poke_pacing_max_ms <= 3000
                 or poke_pacing_min_ms > poke_pacing_max_ms
@@ -475,7 +487,7 @@ class ToolPokeRateLimiter:
         alive = list(self._prune(key, current))
         alive.extend([current] * hits)
         self._events.pop(key, None)
-        self._events[key] = alive[-128:]
+        self._events[key] = alive[-512:]
         while len(self._events) > self._max_scopes:
             self._events.pop(next(iter(self._events)))
 

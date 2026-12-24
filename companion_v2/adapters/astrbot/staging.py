@@ -746,6 +746,11 @@ class AstrBotStagingSession:
             self.application.notify()
             return result
 
+    async def pending_calendar_commitments(self, host_event):
+        async with self._intake:
+            _, target = await self._calendar_context(host_event)
+            return await asyncio.to_thread(self.application.calendar.pending_commitments, target)
+
     async def _receive(self, host_event):
         try:
             self.application.require_running()
