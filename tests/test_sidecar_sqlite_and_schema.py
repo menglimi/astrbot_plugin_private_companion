@@ -198,10 +198,10 @@ class SidecarSqliteAndSchemaTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("delivery_mode", schema["staging"]["items"])
         self.assertIn("drift_bridge_mode", schema["voice_reply"]["items"])
         self.assertIn("mobile", schema)
-        # Missing runtime key added
-        self.assertIn("rules_enabled", schema["segmentation"]["items"])
-        self.assertIs(schema["segmentation"]["items"]["rules_enabled"]["default"], True)
-        # Updated poke & smart_pushed & new Wave 2 keys present with Chinese descriptions
+        # rules_enabled stays on SegmentationPolicy defaults rather than _conf_schema.json
+        # (enforced by test_segmentation_host_settings and test_reply_pipeline_regressions)
+        self.assertNotIn("rules_enabled", schema["segmentation"]["items"])
+        # Updated poke & smart_pushed & new runtime keys present with Chinese descriptions
         # and zero-surprise legacy/OFF defaults for opt-in behavioral features
         self.assertEqual(schema["poke"]["items"]["tool_max_times"]["default"], 5)
         self.assertEqual(schema["poke"]["items"]["tool_max_times"]["minimum"], 0)

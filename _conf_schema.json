@@ -663,13 +663,6 @@
         "type": "bool",
         "default": true
       },
-      "rules_enabled": {
-        "description": "启用按标点/规则自动补充分段",
-        "hint": "默认开启。模型未显式输出分段标记时，按下方分段词或正则把长回复拆成多条自然气泡；关闭后仅在开启「允许模型决定分段」时由模型自行切分。",
-        "type": "bool",
-        "default": true,
-        "invisible": true
-      },
       "llm_controlled": {
         "description": "允许模型决定分段",
         "type": "bool",
