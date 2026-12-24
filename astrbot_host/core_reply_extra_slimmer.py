@@ -437,7 +437,13 @@ def render_group_network_daily_anchor(
             continue
         name = _compact_prose_snippet(item.get("display_name") or item.get("address_name"), max_chars=24)
         member_map[uid] = name
-        acq = _compact_prose_snippet(item.get("acquaintance") or item.get("summary"), max_chars=28)
+        acq = _format_acquaintance_snippet(
+            item.get("acquaintance"),
+            group_observation=item.get("group_observation"),
+            fallback=item.get("summary"),
+            display_name=name,
+            max_chars=28,
+        )
         collision = "同名留意ID" if item.get("name_collision") else ""
         detail = "·".join(filter(None, (name, acq, collision)))
         member_bits.append(f"{uid}({detail})" if detail else uid)
@@ -1042,12 +1048,59 @@ class DailyPinnedHoistCache:
 
 
 def _compact_prose_snippet(value: Any, *, max_chars: int = 72) -> str:
-    text = " ".join(str(value or "").split()).strip()
+    if value is None or isinstance(value, (Mapping, list, tuple, set, frozenset, bool)):
+        return ""
+    text = " ".join(str(value).split()).strip()
     if not text:
         return ""
     if len(text) <= max_chars:
         return text
     return text[: max(1, max_chars - 1)].rstrip("，,、；; ") + "…"
+
+
+def _format_acquaintance_snippet(
+    value: Any,
+    *,
+    group_observation: Any = None,
+    fallback: Any = None,
+    display_name: str = "",
+    max_chars: int = 28,
+) -> str:
+    """Format a member's acquaintance payload cleanly without raw Python dict repr."""
+    if isinstance(value, str):
+        return _compact_prose_snippet(value, max_chars=max_chars)
+    if isinstance(value, Mapping):
+        for key in ("label", "summary", "note", "tier", "relation"):
+            direct = _compact_prose_snippet(value.get(key), max_chars=max_chars)
+            if direct:
+                return direct
+        bits: list[str] = []
+        admin_nick = _compact_prose_snippet(value.get("admin_nickname"), max_chars=12)
+        if admin_nick and admin_nick != display_name:
+            bits.append(admin_nick)
+        if value.get("private_chat") is True:
+            bits.append("私聊熟识")
+        raw_days = value.get("active_days")
+        raw_msgs = value.get("message_count")
+        for extra_part in (value.get("group"), group_observation):
+            if isinstance(extra_part, Mapping):
+                g_msgs = extra_part.get("message_count")
+                g_days = extra_part.get("active_days")
+                if isinstance(g_msgs, int) and not isinstance(g_msgs, bool) and (not isinstance(raw_msgs, int) or g_msgs > raw_msgs):
+                    raw_msgs = g_msgs
+                if isinstance(g_days, int) and not isinstance(g_days, bool) and (not isinstance(raw_days, int) or g_days > raw_days):
+                    raw_days = g_days
+        days = raw_days if isinstance(raw_days, int) and not isinstance(raw_days, bool) else 0
+        msgs = raw_msgs if isinstance(raw_msgs, int) and not isinstance(raw_msgs, bool) else 0
+        if days >= 7 or msgs >= 50:
+            bits.append("常驻熟人")
+        elif days >= 3 or msgs >= 10:
+            bits.append("常见面")
+        elif msgs > 0:
+            bits.append("聊过几次")
+        if bits:
+            return _compact_prose_snippet("·".join(bits), max_chars=max_chars)
+    return _compact_prose_snippet(fallback, max_chars=max_chars)
 
 
 def _decode_contribution_payloads(materials: Any) -> list[Any]:

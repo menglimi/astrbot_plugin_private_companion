@@ -70,11 +70,19 @@ def project_feeling_only_simulation(simulation, *, scope_kind=None):
         desc = mood_val.get("description")
         if isinstance(desc, str) and desc.strip():
             values["mood"] = " ".join(desc.split())[:120]
+    sleep_exec = simulation.get("sleep_execution")
+    exec_state = sleep_exec.get("state") if isinstance(sleep_exec, Mapping) else None
     allowed_keys = ("sleep", "hunger", "busy") if is_group else ("sleep", "health", "hunger", "busy", "cycle")
     for key in allowed_keys:
+        if is_group and key == "sleep" and exec_state == "awake":
+            continue
         val = raw_values.get(key)
         if isinstance(val, str) and val.strip():
             values[key] = " ".join(val.split())[:120]
+    if is_group:
+        presence_val = raw_values.get("presence")
+        if isinstance(presence_val, str) and presence_val.strip():
+            values["presence"] = " ".join(presence_val.split())[:48]
     conditions = []
     for item in (raw_values.get("conditions") or ()):
         if not isinstance(item, Mapping):

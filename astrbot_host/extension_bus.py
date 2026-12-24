@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 from collections import deque
 from collections.abc import Callable, Mapping
+import contextvars
 from copy import deepcopy
 from dataclasses import dataclass, field
 import hashlib
@@ -41,6 +42,9 @@ EXTERNAL_STATE_PROTOCOL_VERSION = "companion.external-state.v1"
 EXTERNAL_PROACTIVE_PROTOCOL_VERSION = "companion.external-proactive.v1"
 GAME_SESSION_PROTOCOL_VERSION = "companion.game-session.v1"
 EXTENSION_ARTIFACT_PROTOCOL_VERSION = "companion.extension-artifact.v1"
+CAPABILITY_PANEL_PROTOCOL_VERSION = "companion.capability-panel.v1"
+CAPABILITY_STATUS_SCHEMA = "companion.capability-status.v1"
+SERVICE_PROVIDER_PROTOCOL_VERSION = "companion.service-provider.v1"
 EXTENSION_BUS_ATTRIBUTE = "_private_companion_extension_bus"
 DEFAULT_CONTEXT_MAX_CHARS = 480
 DEFAULT_PROVIDER_TIMEOUT_SECONDS = 3.0
@@ -119,6 +123,118 @@ ALLOWED_EXTENSION_DATA_CAPABILITIES = frozenset({
     EXTENSION_CAPABILITY_ROLE_CONTEXT_READ,
 })
 
+ALLOWED_CAPABILITY_SLOTS = frozenset({
+    "understanding.web",
+    "understanding.voice",
+    "understanding.image",
+    "understanding.video",
+    "understanding.file",
+    "models.search",
+    "models.voice",
+    "action.capabilities",
+    "perception.external",
+})
+ALLOWED_SERVICE_TYPES = frozenset({
+    "web.fetch_article",
+    "audio.transcribe",
+})
+ALLOWED_CAPABILITY_SETTING_TYPES = frozenset({
+    "bool",
+    "int",
+    "float",
+    "select",
+    "text_readonly",
+})
+ALLOWED_CAPABILITY_ICONS = frozenset({
+    "activity",
+    "alert-triangle",
+    "arrow-up-right",
+    "audio-lines",
+    "audio-waveform",
+    "ban",
+    "book-open",
+    "bot",
+    "box",
+    "broom",
+    "camera",
+    "check",
+    "check-circle",
+    "circle-check",
+    "circle-x",
+    "clock",
+    "cloud",
+    "compass",
+    "cpu",
+    "database",
+    "download",
+    "ear",
+    "eraser",
+    "external-link",
+    "eye",
+    "file",
+    "file-text",
+    "flame",
+    "folder",
+    "gauge",
+    "globe",
+    "hard-drive",
+    "headphones",
+    "heart-pulse",
+    "image",
+    "info",
+    "layers",
+    "link",
+    "list-checks",
+    "log-out",
+    "mic",
+    "monitor",
+    "network",
+    "play",
+    "plug",
+    "power",
+    "puzzle",
+    "radar",
+    "radio",
+    "refresh-cw",
+    "rotate-cw",
+    "scan",
+    "search",
+    "server",
+    "settings",
+    "shield",
+    "shield-check",
+    "sliders",
+    "sliders-horizontal",
+    "smartphone",
+    "sparkles",
+    "square",
+    "stethoscope",
+    "terminal",
+    "trash",
+    "trash-2",
+    "upload",
+    "video",
+    "volume-2",
+    "wand-2",
+    "waveform",
+    "wifi",
+    "wind",
+    "wrench",
+    "x-circle",
+    "zap",
+})
+CAPABILITY_PANEL_STATUS_TIMEOUT_SECONDS = 1.5
+CAPABILITY_PANEL_CACHE_TTL_SECONDS = 3.0
+CAPABILITY_PANEL_ACTION_TIMEOUT_SECONDS = 10.0
+CAPABILITY_PANEL_MAX_SETTINGS = 12
+CAPABILITY_PANEL_MAX_ACTIONS = 4
+CAPABILITY_PANEL_MAX_SECONDARY_SLOTS = 2
+CAPABILITY_PANEL_MAX_TITLE_CHARS = 48
+CAPABILITY_PANEL_MAX_SUBTITLE_CHARS = 120
+SERVICE_PROVIDER_MAX_TIMEOUT_SECONDS = 25.0
+SERVICE_ARTICLE_MAX_CHARS = 24000
+SERVICE_AUDIO_TRANSCRIBE_MAX_CHARS = 8192
+
 ALLOWED_FURNITURE_MODELS = frozenset({
     "globe",
     "pedestal",
@@ -155,6 +271,58 @@ _STATE_NS_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{0,63}$")
 _STATE_SLOT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 _ABILITY_ID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{0,63}$")
 _EXTENSION_ID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.:-]{0,119}$")
+_PANEL_ID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.:-]{0,79}$")
+_SETTING_KEY_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{0,63}$")
+_ACTION_ID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.:-]{0,63}$")
+_PROVIDER_ID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.:-]{0,119}$")
+_FORBIDDEN_SETTING_SUBSTRINGS = (
+    "secret",
+    "password",
+    "passwd",
+    "token",
+    "cookie",
+    "credential",
+    "apikey",
+    "api_key",
+    "private_key",
+    "access_key",
+    "bearer",
+    "proxy",
+    "whitelist",
+    "allowed_users",
+    "admin_only",
+    "enable_evaluate",
+    "enable_upload",
+    "block_private_network",
+)
+_FORBIDDEN_SETTING_TOKENS = frozenset({
+    "key",
+    "keys",
+    "path",
+    "paths",
+    "dir",
+    "dirs",
+    "pwd",
+    "cert",
+    "pem",
+    "auth",
+    "cred",
+    "creds",
+})
+_URL_CREDS_RE = re.compile(r"://[^/\s:@]{1,128}:[^/\s@]{1,256}@")
+_SECRET_TOKEN_RE = re.compile(
+    r"(?:(?:sk|pk|rk|ghp|gho|ghu|ghs|xox[baprs]|AIza)-[A-Za-z0-9._-]{8,}|Bearer\s+[A-Za-z0-9._~+/-]{10,})",
+    re.IGNORECASE,
+)
+_WIN_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s\"'<>|]{2,}")
+_UNIX_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_/#])/(?:Users|home|root|etc|var|tmp|opt|srv|mnt|proc|sys|private)/[^\s\"'<>|]+"
+)
+_UNC_PATH_RE = re.compile(r"\\\\[A-Za-z0-9._-]+\\[^\s\"'<>|]+")
+_SERVICE_INVOKE_STACK: contextvars.ContextVar[frozenset[tuple[str, str]]] = contextvars.ContextVar(
+    "cep_service_invoke_stack",
+    default=frozenset(),
+)
 
 STANDARD_EVENT_TOPICS = frozenset({
     "device.context_updated",
@@ -1503,6 +1671,36 @@ class ExtensionEventBus:
                 topic,
             )
 
+    def emit_sync(
+        self,
+        topic: str,
+        payload: Any = None,
+    ) -> int:
+        """Deliver an event immediately to active sync subscribers (used before shutdown/close)."""
+        if self._closed or not self.has_subscribers(topic):
+            return 0
+        delivered = 0
+        for entry in self._active_subscribers(topic):
+            if inspect.iscoroutinefunction(entry.callback) or inspect.iscoroutinefunction(
+                getattr(entry.callback, "__call__", None)
+            ):
+                continue
+            event_payload = deepcopy(payload) if isinstance(payload, (dict, list)) else payload
+            try:
+                arity = _event_callback_arity(entry.callback)
+                res = (
+                    entry.callback(topic, event_payload)
+                    if arity >= 2
+                    else entry.callback() if arity == 0 else entry.callback(event_payload)
+                )
+                if inspect.iscoroutine(res):
+                    res.close()
+                else:
+                    delivered += 1
+            except Exception:
+                pass
+        return delivered
+
     def close(self) -> None:
         with self._lock:
             self._closed = True
@@ -2370,7 +2568,27 @@ class MobileGameProviderRegistry:
         self._lock = threading.RLock()
         self._host_active = host_active
         self._entries: dict[str, MobileGameProviderEntry] = {}
+        self._unregister_listeners: list[Callable[[str], Any]] = []
         self._closed = False
+
+    def add_unregister_listener(self, callback: Callable[[str], Any]) -> None:
+        if not callable(callback):
+            return
+        with self._lock:
+            if callback not in self._unregister_listeners:
+                self._unregister_listeners.append(callback)
+
+    def _notify_unregistered(self, provider_ids: list[str]) -> None:
+        if not provider_ids:
+            return
+        with self._lock:
+            listeners = tuple(self._unregister_listeners)
+        for pid in provider_ids:
+            for listener in listeners:
+                try:
+                    listener(pid)
+                except Exception:
+                    pass
 
     def register(
         self,
@@ -2408,15 +2626,21 @@ class MobileGameProviderRegistry:
     def unregister(self, token_or_id: str) -> bool:
         if not isinstance(token_or_id, str) or not token_or_id:
             return False
+        removed_id = ""
         with self._lock:
             if token_or_id in self._entries:
                 del self._entries[token_or_id]
-                return True
-            for provider_id, entry in tuple(self._entries.items()):
-                if entry.token == token_or_id:
-                    del self._entries[provider_id]
-                    return True
+                removed_id = token_or_id
+            else:
+                for provider_id, entry in tuple(self._entries.items()):
+                    if entry.token == token_or_id:
+                        del self._entries[provider_id]
+                        removed_id = provider_id
+                        break
+        if not removed_id:
             return False
+        self._notify_unregistered([removed_id])
+        return True
 
     def active_entries(self) -> list[MobileGameProviderEntry]:
         if self._closed or not self._entries:
@@ -2430,10 +2654,16 @@ class MobileGameProviderRegistry:
     def active_providers(self) -> list[tuple[str, Any]]:
         return [(entry.provider_id, entry.provider) for entry in self.active_entries()]
 
+    def notify_closing(self) -> None:
+        with self._lock:
+            provider_ids = list(self._entries.keys())
+        self._notify_unregistered(provider_ids)
+
     def close(self) -> None:
         with self._lock:
             self._closed = True
             self._entries.clear()
+            self._unregister_listeners.clear()
 
 
 @dataclass(slots=True)
@@ -2661,6 +2891,7 @@ class ExtensionRegistration:
     extension_id: str
     token: str
     plugin_id: str = ""
+    display_name: str = ""
     capabilities: frozenset[str] = frozenset()
     together_tools: tuple[TogetherTool, ...] = ()
     enabled: bool = True
@@ -2710,6 +2941,7 @@ class ExtensionRegistry:
         authorized_roles: Any = (),
         authorized_windows: Any = (),
         plugin_id: str = "",
+        display_name: str = "",
         plugin: Any = None,
         enabled: bool = True,
         is_active: Callable[[], Any] | None = None,
@@ -2724,6 +2956,7 @@ class ExtensionRegistry:
             raise ValueError("is_active must be callable or None")
         clean_id = extension_id.strip()
         clean_plugin = _normalize_optional_id(plugin_id, label="plugin_id", max_len=120) if plugin_id else ""
+        clean_display_name = _clean_text(display_name, 64) if display_name else ""
         caps = _normalize_capability_set(capabilities)
         room_tools = tuple(TogetherTool.from_spec(spec) for spec in together_tools)
         if room_tools and EXTENSION_CAPABILITY_TOGETHER_TOOLS not in caps:
@@ -2750,6 +2983,7 @@ class ExtensionRegistry:
                 extension_id=clean_id,
                 token=token,
                 plugin_id=clean_plugin,
+                display_name=clean_display_name,
                 plugin=plugin,
                 capabilities=caps,
                 together_tools=room_tools,
@@ -2822,6 +3056,7 @@ class ExtensionRegistry:
                 extension_id=existing.extension_id,
                 token=existing.token,
                 plugin_id=existing.plugin_id,
+                display_name=existing.display_name,
                 plugin=existing.plugin,
                 capabilities=existing.capabilities,
                 together_tools=existing.together_tools,
@@ -3208,6 +3443,7 @@ class ExtensionRegistry:
             result.append({
                 "extension_id": entry.extension_id,
                 "plugin_id": entry.plugin_id,
+                "display_name": entry.display_name,
                 "capabilities": sorted(entry.capabilities),
                 "authorized_accounts": sorted(grant.authorized_accounts) if grant is not None else [],
                 "authorized_roles": sorted(grant.authorized_roles) if grant is not None else [],
@@ -4894,6 +5130,1283 @@ class ProactiveSignalLedger:
             self._by_contact.clear()
 
 
+def _is_forbidden_setting_key(key: str) -> bool:
+    if not isinstance(key, str) or not key.strip():
+        return True
+    expanded = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", key.strip()).lower()
+    if any(sub in expanded for sub in _FORBIDDEN_SETTING_SUBSTRINGS):
+        return True
+    tokens = {tok for tok in re.split(r"[^a-z0-9]+", expanded) if tok}
+    return bool(tokens & _FORBIDDEN_SETTING_TOKENS)
+
+
+def _sanitize_capability_text(value: Any, limit: int = 240, *, preserve_newlines: bool = False) -> str:
+    if not isinstance(value, str):
+        return ""
+    text = value.replace("\x00", " ")
+    text = _URL_CREDS_RE.sub("://***@", text)
+    text = _SECRET_TOKEN_RE.sub("[redacted]", text)
+    text = _UNC_PATH_RE.sub("[local-path]", text)
+    text = _WIN_PATH_RE.sub("[local-path]", text)
+    text = _UNIX_PATH_RE.sub("[local-path]", text)
+    if preserve_newlines:
+        lines = [" ".join(line.split()) for line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n")]
+        cleaned = re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+        return cleaned[:limit]
+    return " ".join(text.split())[:limit]
+
+
+def _sanitize_service_content(value: Any, limit: int) -> str:
+    if not isinstance(value, str):
+        return ""
+    text = value.replace("\x00", "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    return text[:limit]
+
+
+def _strip_secret_mapping_keys(raw: Any, *, depth: int = 0) -> Any:
+    if depth > 4:
+        return None
+    if isinstance(raw, Mapping):
+        cleaned: dict[str, Any] = {}
+        for k, v in raw.items():
+            key = str(k or "").strip()
+            if not key or _is_forbidden_setting_key(key):
+                continue
+            cleaned[key] = _strip_secret_mapping_keys(v, depth=depth + 1)
+        return cleaned
+    if isinstance(raw, (list, tuple)):
+        return [_strip_secret_mapping_keys(item, depth=depth + 1) for item in raw]
+    if isinstance(raw, str):
+        return _sanitize_capability_text(raw, 400)
+    return raw
+
+
+def _normalize_capability_schema(raw_schema: Any) -> list[dict[str, Any]]:
+    if raw_schema is None:
+        return []
+    if not isinstance(raw_schema, (list, tuple)):
+        raise ValueError("settings_schema must be a list or tuple")
+    if len(raw_schema) > CAPABILITY_PANEL_MAX_SETTINGS:
+        raise ValueError(f"settings_schema supports at most {CAPABILITY_PANEL_MAX_SETTINGS} items")
+    normalized: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
+    for item in raw_schema:
+        if not isinstance(item, Mapping):
+            raise ValueError("each settings_schema item must be a mapping")
+        raw_key = item.get("key")
+        if not isinstance(raw_key, str) or not _SETTING_KEY_RE.fullmatch(raw_key.strip()):
+            raise ValueError("settings_schema item has invalid 'key'")
+        key = raw_key.strip()
+        if _is_forbidden_setting_key(key):
+            raise ValueError(f"settings_schema key '{key}' is forbidden")
+        if key in seen_keys:
+            raise ValueError(f"duplicate settings_schema key '{key}'")
+        seen_keys.add(key)
+
+        raw_type = item.get("type")
+        if not isinstance(raw_type, str) or raw_type.strip().lower() not in ALLOWED_CAPABILITY_SETTING_TYPES:
+            raise ValueError(f"settings_schema key '{key}' uses disallowed type")
+        field_type = raw_type.strip().lower()
+
+        label = _sanitize_capability_text(item.get("label"), 64)
+        if not label:
+            raise ValueError(f"settings_schema key '{key}' requires non-empty 'label'")
+
+        spec: dict[str, Any] = {
+            "key": key,
+            "type": field_type,
+            "label": label,
+            "readonly": field_type == "text_readonly" or bool(item.get("readonly", False)),
+        }
+        help_text = _sanitize_capability_text(item.get("help") or item.get("description"), 200)
+        if help_text:
+            spec["help"] = help_text
+        unit = _sanitize_capability_text(item.get("unit"), 24)
+        if unit:
+            spec["unit"] = unit
+        section = _sanitize_capability_text(item.get("section") or item.get("group"), 48)
+        if section:
+            spec["section"] = section
+
+        if field_type == "bool":
+            if "default" in item and item["default"] is not None:
+                if type(item["default"]) is not bool:
+                    raise ValueError(f"bool setting '{key}' default must be bool")
+                spec["default"] = item["default"]
+        elif field_type == "int":
+            lo = item.get("min")
+            hi = item.get("max")
+            step = item.get("step")
+            if lo is not None:
+                if type(lo) is not int:
+                    raise ValueError(f"int setting '{key}' min must be int")
+                spec["min"] = lo
+            if hi is not None:
+                if type(hi) is not int:
+                    raise ValueError(f"int setting '{key}' max must be int")
+                spec["max"] = hi
+            if "min" in spec and "max" in spec and spec["min"] > spec["max"]:
+                raise ValueError(f"int setting '{key}' min exceeds max")
+            if step is not None:
+                if type(step) is not int or step <= 0:
+                    raise ValueError(f"int setting '{key}' step must be positive int")
+                spec["step"] = step
+            if "default" in item and item["default"] is not None:
+                default_val = item["default"]
+                if type(default_val) is not int:
+                    raise ValueError(f"int setting '{key}' default must be int")
+                if "min" in spec and default_val < spec["min"]:
+                    raise ValueError(f"int setting '{key}' default below min")
+                if "max" in spec and default_val > spec["max"]:
+                    raise ValueError(f"int setting '{key}' default above max")
+                spec["default"] = default_val
+        elif field_type == "float":
+            lo = item.get("min")
+            hi = item.get("max")
+            step = item.get("step")
+            if lo is not None:
+                if isinstance(lo, bool) or not isinstance(lo, (int, float)) or not math.isfinite(lo):
+                    raise ValueError(f"float setting '{key}' min must be finite number")
+                spec["min"] = float(lo)
+            if hi is not None:
+                if isinstance(hi, bool) or not isinstance(hi, (int, float)) or not math.isfinite(hi):
+                    raise ValueError(f"float setting '{key}' max must be finite number")
+                spec["max"] = float(hi)
+            if "min" in spec and "max" in spec and spec["min"] > spec["max"]:
+                raise ValueError(f"float setting '{key}' min exceeds max")
+            if step is not None:
+                if isinstance(step, bool) or not isinstance(step, (int, float)) or not math.isfinite(step) or step <= 0:
+                    raise ValueError(f"float setting '{key}' step must be positive finite number")
+                spec["step"] = float(step)
+            if "default" in item and item["default"] is not None:
+                default_val = item["default"]
+                if isinstance(default_val, bool) or not isinstance(default_val, (int, float)) or not math.isfinite(default_val):
+                    raise ValueError(f"float setting '{key}' default must be finite number")
+                default_f = float(default_val)
+                if "min" in spec and default_f < spec["min"]:
+                    raise ValueError(f"float setting '{key}' default below min")
+                if "max" in spec and default_f > spec["max"]:
+                    raise ValueError(f"float setting '{key}' default above max")
+                spec["default"] = default_f
+        elif field_type == "select":
+            raw_opts = item.get("options")
+            if not isinstance(raw_opts, (list, tuple)) or not raw_opts or len(raw_opts) > 32:
+                raise ValueError(f"select setting '{key}' requires 1..32 options")
+            options: list[dict[str, str]] = []
+            seen_vals: set[str] = set()
+            for opt in raw_opts:
+                if isinstance(opt, str):
+                    opt_val = _clean_text(opt, 80)
+                    opt_label = _sanitize_capability_text(opt, 80)
+                elif isinstance(opt, Mapping):
+                    opt_val = _clean_text(opt.get("value"), 80)
+                    opt_label = _sanitize_capability_text(opt.get("label") or opt_val, 80)
+                else:
+                    raise ValueError(f"select setting '{key}' has invalid option entry")
+                if not opt_val or opt_val in seen_vals:
+                    raise ValueError(f"select setting '{key}' has empty or duplicate option value")
+                seen_vals.add(opt_val)
+                options.append({"value": opt_val, "label": opt_label or opt_val})
+            spec["options"] = options
+            if "default" in item and item["default"] is not None:
+                default_val = _clean_text(item["default"], 80)
+                if default_val not in seen_vals:
+                    raise ValueError(f"select setting '{key}' default not in options")
+                spec["default"] = default_val
+        elif field_type == "text_readonly":
+            if "default" in item and item["default"] is not None:
+                spec["default"] = _sanitize_capability_text(str(item["default"]), 200)
+
+        normalized.append(spec)
+    return normalized
+
+
+def _normalize_capability_actions(raw_actions: Any) -> list[dict[str, Any]]:
+    if raw_actions is None:
+        return []
+    if not isinstance(raw_actions, (list, tuple)):
+        raise ValueError("actions must be a list or tuple")
+    if len(raw_actions) > CAPABILITY_PANEL_MAX_ACTIONS:
+        raise ValueError(f"actions supports at most {CAPABILITY_PANEL_MAX_ACTIONS} items")
+    normalized: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for item in raw_actions:
+        if not isinstance(item, Mapping):
+            raise ValueError("each action must be a mapping")
+        raw_id = item.get("id")
+        if not isinstance(raw_id, str) or not _ACTION_ID_RE.fullmatch(raw_id.strip()):
+            raise ValueError("action has invalid 'id'")
+        action_id = raw_id.strip()
+        if action_id in seen_ids:
+            raise ValueError(f"duplicate action id '{action_id}'")
+        seen_ids.add(action_id)
+        label = _sanitize_capability_text(item.get("label"), 48)
+        if not label:
+            raise ValueError(f"action '{action_id}' requires non-empty 'label'")
+        raw_icon = item.get("icon")
+        icon = ""
+        if raw_icon is not None and str(raw_icon).strip():
+            cand_icon = str(raw_icon).strip().lower()
+            if cand_icon not in ALLOWED_CAPABILITY_ICONS:
+                raise ValueError(f"action '{action_id}' uses disallowed icon '{cand_icon}'")
+            icon = cand_icon
+        tone = str(item.get("tone") or "neutral").strip().lower()
+        if tone not in ("neutral", "warn", "primary", "danger"):
+            raise ValueError(f"action '{action_id}' uses invalid tone")
+        confirm = _sanitize_capability_text(item.get("confirm"), 200)
+        description = _sanitize_capability_text(item.get("description"), 160)
+        action_doc: dict[str, Any] = {
+            "id": action_id,
+            "label": label,
+            "icon": icon,
+            "tone": tone,
+            "disabled": bool(item.get("disabled", False)),
+        }
+        if confirm:
+            action_doc["confirm"] = confirm
+        if description:
+            action_doc["description"] = description
+        normalized.append(action_doc)
+    return normalized
+
+
+def _validate_capability_settings_changes(
+    schema: list[dict[str, Any]],
+    changes: Mapping[str, Any],
+) -> dict[str, Any]:
+    if not isinstance(changes, Mapping) or not changes:
+        raise ValueError("changes must be a non-empty mapping")
+    if len(changes) > CAPABILITY_PANEL_MAX_SETTINGS:
+        raise ValueError("too many setting changes in one request")
+    by_key = {item["key"]: item for item in schema}
+    validated: dict[str, Any] = {}
+    for raw_key, raw_value in changes.items():
+        if not isinstance(raw_key, str) or not raw_key.strip():
+            raise ValueError("setting key must be a non-empty string")
+        key = raw_key.strip()
+        if _is_forbidden_setting_key(key):
+            raise ValueError(f"setting key '{key}' is forbidden")
+        field = by_key.get(key)
+        if field is None:
+            raise ValueError(f"unknown setting key '{key}'")
+        field_type = field["type"]
+        if field_type == "text_readonly" or field.get("readonly") is True:
+            raise ValueError(f"setting '{key}' is read-only")
+        if field_type == "bool":
+            if type(raw_value) is not bool:
+                raise ValueError(f"setting '{key}' expects a boolean")
+            validated[key] = raw_value
+        elif field_type == "int":
+            if type(raw_value) is not int:
+                raise ValueError(f"setting '{key}' expects an integer")
+            if "min" in field and raw_value < field["min"]:
+                raise ValueError(f"setting '{key}' is below minimum {field['min']}")
+            if "max" in field and raw_value > field["max"]:
+                raise ValueError(f"setting '{key}' exceeds maximum {field['max']}")
+            validated[key] = raw_value
+        elif field_type == "float":
+            if isinstance(raw_value, bool) or not isinstance(raw_value, (int, float)) or not math.isfinite(raw_value):
+                raise ValueError(f"setting '{key}' expects a finite number")
+            val_f = float(raw_value)
+            if "min" in field and val_f < field["min"]:
+                raise ValueError(f"setting '{key}' is below minimum {field['min']}")
+            if "max" in field and val_f > field["max"]:
+                raise ValueError(f"setting '{key}' exceeds maximum {field['max']}")
+            validated[key] = val_f
+        elif field_type == "select":
+            if type(raw_value) is not str:
+                raise ValueError(f"setting '{key}' expects a string option")
+            allowed_vals = {opt["value"] for opt in field.get("options", ())}
+            if raw_value not in allowed_vals:
+                raise ValueError(f"setting '{key}' value is not in allowed options")
+            validated[key] = raw_value
+        else:
+            raise ValueError(f"setting '{key}' has unsupported type")
+    return validated
+
+
+@dataclass(slots=True)
+class CapabilityPanelEntry:
+    panel_id: str
+    token: str
+    plugin_id: str
+    plugin: Any
+    slot: str
+    secondary_slots: tuple[str, ...]
+    title: str
+    subtitle: str
+    icon: str
+    priority: int
+    is_active: Callable[[], Any] | None = None
+    get_status: Callable[..., Any] | None = None
+    settings_schema: Any = None
+    update_settings: Callable[..., Any] | None = None
+    actions: Any = None
+    run_action: Callable[..., Any] | None = None
+    service_types: tuple[str, ...] = ()
+    config_route: str = "/#/extension/plugins"
+    plugin_verifier: Callable[[str, Any], bool] | None = None
+
+
+class CapabilityPanelRegistry:
+    """Thread-safe declarative capability panel registry (companion.capability-panel.v1)."""
+
+    def __init__(
+        self,
+        *,
+        host_active: Callable[[], bool] = lambda: True,
+        plugin_verifier: Callable[[str, Any], bool] | None = None,
+    ):
+        self._lock = threading.RLock()
+        self._host_active = host_active
+        self._plugin_verifier = plugin_verifier
+        self._entries: dict[str, CapabilityPanelEntry] = {}
+        self._status_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._closed = False
+
+    def _verify_plugin(self, plugin_id: str, plugin: Any, entry_verifier: Callable[[str, Any], bool] | None = None) -> bool:
+        verifier = entry_verifier or self._plugin_verifier
+        if verifier is None:
+            return True
+        if plugin is None:
+            return False
+        try:
+            return bool(verifier(plugin_id, plugin))
+        except Exception:
+            return False
+
+    def register(
+        self,
+        panel_id: str,
+        *,
+        plugin_id: str,
+        plugin: Any,
+        slot: str,
+        secondary_slots: Any = (),
+        title: str,
+        subtitle: str = "",
+        icon: str = "puzzle",
+        priority: int = 50,
+        is_active: Callable[[], Any] | None = None,
+        get_status: Callable[..., Any] | None = None,
+        settings_schema: Any = None,
+        update_settings: Callable[..., Any] | None = None,
+        actions: Any = None,
+        run_action: Callable[..., Any] | None = None,
+        service_types: Any = (),
+        config_route: str = "/#/extension/plugins",
+        plugin_verifier: Callable[[str, Any], bool] | None = None,
+    ) -> str:
+        if not isinstance(panel_id, str) or not _PANEL_ID_RE.fullmatch(panel_id.strip()):
+            raise ValueError("panel_id must match ^[A-Za-z][A-Za-z0-9_.:-]{0,79}$")
+        clean_panel_id = panel_id.strip()
+        clean_plugin_id = _normalize_optional_id(plugin_id, label="plugin_id", max_len=120, required=True)
+        if not self._verify_plugin(clean_plugin_id, plugin, plugin_verifier):
+            raise PermissionError("extension_instance_mismatch")
+        if not isinstance(slot, str) or slot.strip() not in ALLOWED_CAPABILITY_SLOTS:
+            raise ValueError("slot must be in ALLOWED_CAPABILITY_SLOTS")
+        clean_slot = slot.strip()
+
+        sec_list: list[str] = []
+        if secondary_slots:
+            if isinstance(secondary_slots, str) or not isinstance(secondary_slots, (list, tuple, set, frozenset)):
+                raise ValueError("secondary_slots must be an iterable of slot names")
+            for s in secondary_slots:
+                if not isinstance(s, str) or s.strip() not in ALLOWED_CAPABILITY_SLOTS:
+                    raise ValueError("secondary_slots contains disallowed slot")
+                cs = s.strip()
+                if cs == clean_slot:
+                    raise ValueError("secondary_slots must not duplicate primary slot")
+                if cs not in sec_list:
+                    sec_list.append(cs)
+            if len(sec_list) > CAPABILITY_PANEL_MAX_SECONDARY_SLOTS:
+                raise ValueError(f"secondary_slots allows at most {CAPABILITY_PANEL_MAX_SECONDARY_SLOTS} entries")
+
+        if not isinstance(title, str) or not title.strip() or len(title.strip()) > CAPABILITY_PANEL_MAX_TITLE_CHARS:
+            raise ValueError(f"title must be a non-empty string of at most {CAPABILITY_PANEL_MAX_TITLE_CHARS} chars")
+        clean_title = _sanitize_capability_text(title, CAPABILITY_PANEL_MAX_TITLE_CHARS)
+        if not clean_title:
+            raise ValueError("title must be non-empty")
+
+        if subtitle is None:
+            clean_subtitle = ""
+        elif not isinstance(subtitle, str) or len(subtitle.strip()) > CAPABILITY_PANEL_MAX_SUBTITLE_CHARS:
+            raise ValueError(f"subtitle must be a string of at most {CAPABILITY_PANEL_MAX_SUBTITLE_CHARS} chars")
+        else:
+            clean_subtitle = _sanitize_capability_text(subtitle, CAPABILITY_PANEL_MAX_SUBTITLE_CHARS)
+
+        if icon is None or (isinstance(icon, str) and not icon.strip()):
+            clean_icon = "puzzle"
+        elif isinstance(icon, str) and icon.strip().lower() in ALLOWED_CAPABILITY_ICONS:
+            clean_icon = icon.strip().lower()
+        else:
+            raise ValueError("icon must be in ALLOWED_CAPABILITY_ICONS")
+
+        prio = _validate_priority(priority)
+        if is_active is not None and not callable(is_active):
+            raise ValueError("is_active must be callable or None")
+        if get_status is not None and not callable(get_status):
+            raise ValueError("get_status must be callable or None")
+        if update_settings is not None and not callable(update_settings):
+            raise ValueError("update_settings must be callable or None")
+        if run_action is not None and not callable(run_action):
+            raise ValueError("run_action must be callable or None")
+
+        if settings_schema is not None and not callable(settings_schema):
+            normalized_schema: Any = tuple(_normalize_capability_schema(settings_schema))
+        else:
+            normalized_schema = settings_schema
+
+        if actions is not None and not callable(actions):
+            normalized_actions: Any = tuple(_normalize_capability_actions(actions))
+        else:
+            normalized_actions = actions
+
+        clean_services: list[str] = []
+        if service_types:
+            if isinstance(service_types, str) or not isinstance(service_types, (list, tuple, set, frozenset)):
+                raise ValueError("service_types must be an iterable of allowed service types")
+            for st in service_types:
+                if not isinstance(st, str) or st.strip() not in ALLOWED_SERVICE_TYPES:
+                    raise ValueError("service_types contains disallowed service type")
+                cst = st.strip()
+                if cst not in clean_services:
+                    clean_services.append(cst)
+
+        clean_route = _sanitize_route(config_route) if config_route else ""
+
+        with self._lock:
+            if self._closed or not self._host_active():
+                raise ValueError("capability panel registry is closed")
+            existing = self._entries.get(clean_panel_id)
+            if existing is not None:
+                same_owner = existing.plugin_id == clean_plugin_id and existing.plugin is plugin
+                if not same_owner and self._verify_plugin(existing.plugin_id, existing.plugin, existing.plugin_verifier) and _check_is_active(existing.is_active):
+                    raise PermissionError("panel_id_already_registered")
+            token = f"panel:{clean_panel_id}:{uuid4().hex}"
+            self._entries[clean_panel_id] = CapabilityPanelEntry(
+                panel_id=clean_panel_id,
+                token=token,
+                plugin_id=clean_plugin_id,
+                plugin=plugin,
+                slot=clean_slot,
+                secondary_slots=tuple(sec_list),
+                title=clean_title,
+                subtitle=clean_subtitle,
+                icon=clean_icon,
+                priority=prio,
+                is_active=is_active,
+                get_status=get_status,
+                settings_schema=normalized_schema,
+                update_settings=update_settings,
+                actions=normalized_actions,
+                run_action=run_action,
+                service_types=tuple(clean_services),
+                config_route=clean_route,
+                plugin_verifier=plugin_verifier,
+            )
+            self._status_cache.pop(clean_panel_id, None)
+            return token
+
+    def unregister(self, token_or_id: str) -> bool:
+        if not isinstance(token_or_id, str) or not token_or_id:
+            return False
+        with self._lock:
+            if token_or_id in self._entries:
+                del self._entries[token_or_id]
+                self._status_cache.pop(token_or_id, None)
+                return True
+            for pid, entry in tuple(self._entries.items()):
+                if entry.token == token_or_id:
+                    del self._entries[pid]
+                    self._status_cache.pop(pid, None)
+                    return True
+            return False
+
+    def has_panels(self) -> bool:
+        return (not self._closed) and bool(self._entries)
+
+    def invalidate_cache(self, panel_id: str | None = None) -> None:
+        with self._lock:
+            if panel_id is None:
+                self._status_cache.clear()
+            else:
+                self._status_cache.pop(panel_id, None)
+
+    def _entry_is_live(self, entry: CapabilityPanelEntry) -> bool:
+        if not self._verify_plugin(entry.plugin_id, entry.plugin, entry.plugin_verifier):
+            return False
+        return _check_is_active(entry.is_active)
+
+    def active_entries(self, slot: str | None = None) -> list[CapabilityPanelEntry]:
+        if self._closed or not self._entries:
+            return []
+        if slot is not None:
+            if not isinstance(slot, str) or slot.strip() not in ALLOWED_CAPABILITY_SLOTS:
+                return []
+            target_slot = slot.strip()
+        else:
+            target_slot = None
+        with self._lock:
+            if self._closed or not self._entries or not self._host_active():
+                return []
+            ordered = sorted(self._entries.values(), key=lambda e: (-e.priority, e.panel_id))
+        result: list[CapabilityPanelEntry] = []
+        for entry in ordered:
+            if target_slot is not None and entry.slot != target_slot and target_slot not in entry.secondary_slots:
+                continue
+            if self._entry_is_live(entry):
+                result.append(entry)
+        return result
+
+    def _get_live_entry(self, panel_id: str) -> CapabilityPanelEntry | None:
+        if self._closed or not self._entries or not isinstance(panel_id, str) or not panel_id.strip():
+            return None
+        with self._lock:
+            if self._closed or not self._host_active():
+                return None
+            entry = self._entries.get(panel_id.strip())
+        if entry is None or not self._entry_is_live(entry):
+            return None
+        return entry
+
+    def _resolve_schema(self, entry: CapabilityPanelEntry) -> list[dict[str, Any]]:
+        raw = entry.settings_schema
+        if raw is None:
+            return []
+        if callable(raw):
+            try:
+                resolved = raw()
+                if inspect.isawaitable(resolved):
+                    if inspect.iscoroutine(resolved):
+                        resolved.close()
+                    return []
+                return _normalize_capability_schema(resolved)
+            except Exception:
+                return []
+        return [deepcopy(item) for item in raw]
+
+    def _resolve_actions(self, entry: CapabilityPanelEntry) -> list[dict[str, Any]]:
+        raw = entry.actions
+        if raw is None:
+            return []
+        if callable(raw):
+            try:
+                resolved = raw()
+                if inspect.isawaitable(resolved):
+                    if inspect.iscoroutine(resolved):
+                        resolved.close()
+                    return []
+                return _normalize_capability_actions(resolved)
+            except Exception:
+                return []
+        return [deepcopy(item) for item in raw]
+
+    def list_panels(self, slot: str | None = None) -> list[dict[str, Any]]:
+        entries = self.active_entries(slot)
+        if not entries:
+            return []
+        return [
+            {
+                "panel_id": entry.panel_id,
+                "plugin_id": entry.plugin_id,
+                "slot": entry.slot,
+                "secondary_slots": list(entry.secondary_slots),
+                "title": entry.title,
+                "subtitle": entry.subtitle,
+                "icon": entry.icon,
+                "priority": entry.priority,
+                "service_types": list(entry.service_types),
+                "config_route": entry.config_route,
+            }
+            for entry in entries
+        ]
+
+    def _sanitize_status_snapshot(
+        self,
+        entry: CapabilityPanelEntry,
+        raw_status: Any,
+        schema: list[dict[str, Any]],
+        actions: list[dict[str, Any]],
+        services: list[dict[str, Any]],
+        *,
+        fallback_state: str = "ready",
+        fallback_warning: str = "",
+    ) -> dict[str, Any]:
+        default_labels = {
+            "ready": "运行正常",
+            "degraded": "部分降级",
+            "disabled": "已暂停",
+            "unavailable": "暂不可用",
+        }
+        status_map = raw_status if isinstance(raw_status, Mapping) else {}
+        clean_map = _strip_secret_mapping_keys(status_map)
+        if not isinstance(clean_map, dict):
+            clean_map = {}
+
+        raw_state = str(clean_map.get("state") or fallback_state).strip().lower()
+        state = raw_state if raw_state in default_labels else fallback_state
+        state_label = _sanitize_capability_text(clean_map.get("state_label"), 32) or default_labels[state]
+        summary = _sanitize_capability_text(clean_map.get("summary"), 160)
+        version = _sanitize_capability_text(clean_map.get("version"), 32)
+
+        metrics: list[dict[str, Any]] = []
+        raw_metrics = status_map.get("metrics") if isinstance(status_map, Mapping) else None
+        if isinstance(raw_metrics, (list, tuple)):
+            for item in raw_metrics[:6]:
+                if not isinstance(item, Mapping):
+                    continue
+                label = _sanitize_capability_text(item.get("label"), 32)
+                raw_val = item.get("value")
+                val_str = _sanitize_capability_text(str(raw_val) if raw_val is not None else "", 48)
+                if not label or not val_str:
+                    continue
+                metric: dict[str, Any] = {"label": label, "value": val_str}
+                detail = _sanitize_capability_text(item.get("detail"), 96)
+                if detail:
+                    metric["detail"] = detail
+                tone = str(item.get("tone") or "").strip().lower()
+                if tone in ("ok", "warn", "danger", "neutral", "accent"):
+                    metric["tone"] = tone
+                metrics.append(metric)
+
+        badges: list[dict[str, Any]] = []
+        raw_badges = status_map.get("badges") if isinstance(status_map, Mapping) else None
+        if isinstance(raw_badges, (list, tuple)):
+            for item in raw_badges[:6]:
+                if not isinstance(item, Mapping):
+                    continue
+                label = _sanitize_capability_text(item.get("label"), 48)
+                if not label:
+                    continue
+                tone = str(item.get("tone") or "neutral").strip().lower()
+                if tone not in ("ok", "warn", "danger", "neutral", "accent"):
+                    tone = "neutral"
+                badges.append({"label": label, "tone": tone})
+
+        warnings: list[str] = []
+        raw_warnings = status_map.get("warnings") if isinstance(status_map, Mapping) else None
+        if isinstance(raw_warnings, (list, tuple)):
+            for item in raw_warnings[:4]:
+                msg = _sanitize_capability_text(str(item), 180)
+                if msg:
+                    warnings.append(msg)
+        if fallback_warning and fallback_warning not in warnings and len(warnings) < 4:
+            warnings.append(fallback_warning)
+
+        raw_values = status_map.get("values") if isinstance(status_map, Mapping) else None
+        raw_values_map = raw_values if isinstance(raw_values, Mapping) else {}
+        values: dict[str, Any] = {}
+        for field in schema:
+            key = field["key"]
+            if _is_forbidden_setting_key(key):
+                continue
+            ftype = field["type"]
+            if key in raw_values_map:
+                cand = raw_values_map[key]
+                if ftype == "bool" and type(cand) is bool:
+                    values[key] = cand
+                    continue
+                if ftype == "int" and type(cand) is int:
+                    values[key] = cand
+                    continue
+                if ftype == "float" and not isinstance(cand, bool) and isinstance(cand, (int, float)) and math.isfinite(cand):
+                    values[key] = float(cand)
+                    continue
+                if ftype == "select" and isinstance(cand, str):
+                    allowed = {opt["value"] for opt in field.get("options", ())}
+                    if cand in allowed:
+                        values[key] = cand
+                        continue
+                if ftype == "text_readonly" and cand is not None:
+                    values[key] = _sanitize_capability_text(str(cand), 200)
+                    continue
+            if "default" in field:
+                values[key] = field["default"]
+
+        raw_rev = _clean_text(clean_map.get("revision"), 80)
+        if raw_rev:
+            revision = raw_rev
+        else:
+            digest_src = json.dumps(
+                {"panel_id": entry.panel_id, "schema": schema, "values": values},
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+            revision = hashlib.sha256(digest_src).hexdigest()[:16]
+
+        return {
+            "schema_version": CAPABILITY_STATUS_SCHEMA,
+            "panel_id": entry.panel_id,
+            "plugin_id": entry.plugin_id,
+            "slot": entry.slot,
+            "secondary_slots": list(entry.secondary_slots),
+            "title": entry.title,
+            "subtitle": entry.subtitle,
+            "icon": entry.icon,
+            "priority": entry.priority,
+            "state": state,
+            "state_label": state_label,
+            "summary": summary,
+            "version": version,
+            "metrics": metrics,
+            "badges": badges,
+            "warnings": warnings,
+            "schema": schema,
+            "values": values,
+            "revision": revision,
+            "actions": actions,
+            "can_update_settings": entry.update_settings is not None and any(
+                item["type"] != "text_readonly" and not item.get("readonly") for item in schema
+            ),
+            "service_types": list(entry.service_types),
+            "services": deepcopy(services),
+            "config_route": entry.config_route,
+        }
+
+    async def _collect_one(
+        self,
+        entry: CapabilityPanelEntry,
+        *,
+        force_refresh: bool = False,
+        services_lookup: Callable[[CapabilityPanelEntry], list[dict[str, Any]]] | None = None,
+        status_timeout_seconds: float = CAPABILITY_PANEL_STATUS_TIMEOUT_SECONDS,
+        cache_ttl_seconds: float = CAPABILITY_PANEL_CACHE_TTL_SECONDS,
+    ) -> dict[str, Any]:
+        services = services_lookup(entry) if callable(services_lookup) else []
+        now_mono = time.monotonic()
+        if not force_refresh and cache_ttl_seconds > 0:
+            with self._lock:
+                cached = self._status_cache.get(entry.panel_id)
+                if (
+                    cached is not None
+                    and cached[1].get("_entry_token") == entry.token
+                    and (now_mono - cached[0]) <= float(cache_ttl_seconds)
+                ):
+                    snap = deepcopy(cached[1]["snapshot"])
+                    snap["services"] = deepcopy(services)
+                    return snap
+
+        schema = self._resolve_schema(entry)
+        actions = self._resolve_actions(entry)
+        raw_status: Any = None
+        fallback_state = "ready"
+        fallback_warning = ""
+        if entry.get_status is not None:
+            try:
+                raw_status = await _invoke_with_timeout(
+                    entry.get_status,
+                    timeout_seconds=min(float(status_timeout_seconds), 5.0),
+                )
+            except (asyncio.TimeoutError, TimeoutError):
+                fallback_state = "degraded"
+                fallback_warning = "面板状态读取超时，已自动隔离"
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug("CEP capability panel get_status failed id=%s err=%s", entry.panel_id, type(exc).__name__)
+                fallback_state = "degraded"
+                fallback_warning = "面板状态读取异常，已自动隔离"
+
+        snapshot = self._sanitize_status_snapshot(
+            entry,
+            raw_status,
+            schema,
+            actions,
+            services,
+            fallback_state=fallback_state,
+            fallback_warning=fallback_warning,
+        )
+        if fallback_state == "ready" and cache_ttl_seconds > 0:
+            with self._lock:
+                if not self._closed and entry.panel_id in self._entries:
+                    self._status_cache[entry.panel_id] = (
+                        time.monotonic(),
+                        {"_entry_token": entry.token, "snapshot": deepcopy(snapshot)},
+                    )
+        return snapshot
+
+    async def collect_panels(
+        self,
+        slot: str | None = None,
+        *,
+        force_refresh: bool = False,
+        services_lookup: Callable[[CapabilityPanelEntry], list[dict[str, Any]]] | None = None,
+        status_timeout_seconds: float = CAPABILITY_PANEL_STATUS_TIMEOUT_SECONDS,
+        cache_ttl_seconds: float = CAPABILITY_PANEL_CACHE_TTL_SECONDS,
+    ) -> list[dict[str, Any]]:
+        if self._closed or not self._entries:
+            return []
+        entries = self.active_entries(slot)
+        if not entries:
+            return []
+        return list(
+            await asyncio.gather(
+                *(
+                    self._collect_one(
+                        entry,
+                        force_refresh=force_refresh,
+                        services_lookup=services_lookup,
+                        status_timeout_seconds=status_timeout_seconds,
+                        cache_ttl_seconds=cache_ttl_seconds,
+                    )
+                    for entry in entries
+                )
+            )
+        )
+
+    async def apply_settings(
+        self,
+        panel_id: str,
+        *,
+        revision: str,
+        changes: Mapping[str, Any],
+        services_lookup: Callable[[CapabilityPanelEntry], list[dict[str, Any]]] | None = None,
+        timeout_seconds: float = CAPABILITY_PANEL_ACTION_TIMEOUT_SECONDS,
+    ) -> dict[str, Any]:
+        entry = self._get_live_entry(panel_id)
+        if entry is None:
+            raise KeyError("panel_not_found")
+        if entry.update_settings is None:
+            raise PermissionError("panel_settings_readonly")
+        current = await self._collect_one(
+            entry,
+            force_refresh=True,
+            services_lookup=services_lookup,
+        )
+        clean_rev = _clean_text(revision, 80)
+        if not clean_rev or clean_rev != current["revision"]:
+            err = RuntimeError("panel_revision_conflict")
+            setattr(err, "panel", current)
+            raise err
+        validated = _validate_capability_settings_changes(current["schema"], changes)
+        raw_result = await _invoke_with_timeout(
+            entry.update_settings,
+            dict(validated),
+            timeout_seconds=min(float(timeout_seconds), CAPABILITY_PANEL_ACTION_TIMEOUT_SECONDS),
+        )
+        self.invalidate_cache(entry.panel_id)
+        refreshed = await self._collect_one(
+            entry,
+            force_refresh=True,
+            services_lookup=services_lookup,
+        )
+        ok = True
+        message = ""
+        if isinstance(raw_result, Mapping):
+            if "ok" in raw_result:
+                ok = bool(raw_result.get("ok"))
+            message = _sanitize_capability_text(raw_result.get("message") or raw_result.get("reason"), 240)
+        return {"ok": ok, "message": message, "panel": refreshed}
+
+    async def execute_action(
+        self,
+        panel_id: str,
+        action_id: str,
+        *,
+        services_lookup: Callable[[CapabilityPanelEntry], list[dict[str, Any]]] | None = None,
+        timeout_seconds: float = CAPABILITY_PANEL_ACTION_TIMEOUT_SECONDS,
+    ) -> dict[str, Any]:
+        entry = self._get_live_entry(panel_id)
+        if entry is None:
+            raise KeyError("panel_not_found")
+        if entry.run_action is None:
+            raise PermissionError("panel_actions_unavailable")
+        clean_action = _clean_text(action_id, 64)
+        actions = self._resolve_actions(entry)
+        matched = next((act for act in actions if act["id"] == clean_action), None)
+        if matched is None:
+            raise ValueError("unknown_panel_action")
+        if matched.get("disabled"):
+            raise ValueError("panel_action_disabled")
+        try:
+            raw_result = await _invoke_with_timeout(
+                entry.run_action,
+                clean_action,
+                timeout_seconds=min(float(timeout_seconds), CAPABILITY_PANEL_ACTION_TIMEOUT_SECONDS),
+            )
+            ok = True
+            message = ""
+            if isinstance(raw_result, Mapping):
+                if "ok" in raw_result:
+                    ok = bool(raw_result.get("ok"))
+                message = _sanitize_capability_text(raw_result.get("message") or raw_result.get("reason"), 240)
+            elif isinstance(raw_result, bool):
+                ok = raw_result
+            elif isinstance(raw_result, str):
+                message = _sanitize_capability_text(raw_result, 240)
+        except (asyncio.TimeoutError, TimeoutError):
+            ok = False
+            message = "操作执行超时（10 秒）"
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("CEP capability panel action failed id=%s action=%s err=%s", entry.panel_id, clean_action, type(exc).__name__)
+            ok = False
+            message = "操作执行失败"
+        self.invalidate_cache(entry.panel_id)
+        refreshed = await self._collect_one(
+            entry,
+            force_refresh=True,
+            services_lookup=services_lookup,
+        )
+        return {"ok": ok, "message": message, "panel": refreshed}
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            self._entries.clear()
+            self._status_cache.clear()
+
+
+@dataclass(slots=True)
+class ServiceProviderEntry:
+    service_type: str
+    provider_id: str
+    token: str
+    plugin_id: str
+    plugin: Any
+    display_name: str
+    handler: Callable[..., Any]
+    priority: int = 50
+    timeout_seconds: float = 12.0
+    is_active: Callable[[], Any] | None = None
+    metadata: dict[str, Any] = field(default_factory=dict)
+    plugin_verifier: Callable[[str, Any], bool] | None = None
+
+
+class ServiceProviderRegistry:
+    """Thread-safe generic stateless service provider registry (companion.service-provider.v1)."""
+
+    def __init__(
+        self,
+        *,
+        host_active: Callable[[], bool] = lambda: True,
+        plugin_verifier: Callable[[str, Any], bool] | None = None,
+    ):
+        self._lock = threading.RLock()
+        self._host_active = host_active
+        self._plugin_verifier = plugin_verifier
+        self._entries: dict[tuple[str, str], ServiceProviderEntry] = {}
+        self._closed = False
+
+    def _verify_plugin(self, plugin_id: str, plugin: Any, entry_verifier: Callable[[str, Any], bool] | None = None) -> bool:
+        verifier = entry_verifier or self._plugin_verifier
+        if verifier is None:
+            return True
+        if plugin is None:
+            return False
+        try:
+            return bool(verifier(plugin_id, plugin))
+        except Exception:
+            return False
+
+    def register(
+        self,
+        service_type: str,
+        provider_id: str,
+        *,
+        plugin_id: str,
+        plugin: Any,
+        display_name: str = "",
+        handler: Callable[..., Any],
+        priority: int = 50,
+        timeout_seconds: float = 12.0,
+        is_active: Callable[[], Any] | None = None,
+        metadata: Mapping[str, Any] | None = None,
+        plugin_verifier: Callable[[str, Any], bool] | None = None,
+    ) -> str:
+        if not isinstance(service_type, str) or service_type.strip() not in ALLOWED_SERVICE_TYPES:
+            raise ValueError("service_type must be in ALLOWED_SERVICE_TYPES")
+        clean_type = service_type.strip()
+        if not isinstance(provider_id, str) or not _PROVIDER_ID_RE.fullmatch(provider_id.strip()):
+            raise ValueError("provider_id must match ^[A-Za-z][A-Za-z0-9_.:-]{0,119}$")
+        clean_pid = provider_id.strip()
+        clean_plugin_id = _normalize_optional_id(plugin_id, label="plugin_id", max_len=120, required=True)
+        if not self._verify_plugin(clean_plugin_id, plugin, plugin_verifier):
+            raise PermissionError("extension_instance_mismatch")
+        if not callable(handler):
+            raise ValueError("handler must be callable")
+        if is_active is not None and not callable(is_active):
+            raise ValueError("is_active must be callable or None")
+        prio = _validate_priority(priority)
+        timeout = min(SERVICE_PROVIDER_MAX_TIMEOUT_SECONDS, max(0.5, _validate_timeout(timeout_seconds)))
+        clean_name = _sanitize_capability_text(display_name, 64) or clean_pid
+        clean_meta = _sanitize_bounded_mapping(_strip_secret_mapping_keys(metadata) if metadata else None)
+        key = (clean_type, clean_pid)
+
+        with self._lock:
+            if self._closed or not self._host_active():
+                raise ValueError("service provider registry is closed")
+            existing = self._entries.get(key)
+            if existing is not None:
+                same_owner = existing.plugin_id == clean_plugin_id and existing.plugin is plugin
+                if not same_owner and self._verify_plugin(existing.plugin_id, existing.plugin, existing.plugin_verifier) and _check_is_active(existing.is_active):
+                    raise PermissionError("service_provider_already_registered")
+            token = f"svc:{clean_type}:{clean_pid}:{uuid4().hex}"
+            self._entries[key] = ServiceProviderEntry(
+                service_type=clean_type,
+                provider_id=clean_pid,
+                token=token,
+                plugin_id=clean_plugin_id,
+                plugin=plugin,
+                display_name=clean_name,
+                handler=handler,
+                priority=prio,
+                timeout_seconds=timeout,
+                is_active=is_active,
+                metadata=clean_meta,
+                plugin_verifier=plugin_verifier,
+            )
+            return token
+
+    def unregister(self, token_or_id: str) -> bool:
+        if not isinstance(token_or_id, str) or not token_or_id:
+            return False
+        removed = False
+        with self._lock:
+            for key, entry in tuple(self._entries.items()):
+                if entry.token == token_or_id or entry.provider_id == token_or_id:
+                    del self._entries[key]
+                    removed = True
+        return removed
+
+    def has_providers(self, service_type: str | None = None) -> bool:
+        if self._closed or not self._entries:
+            return False
+        if service_type is None:
+            return True
+        if service_type not in ALLOWED_SERVICE_TYPES:
+            return False
+        with self._lock:
+            return any(key[0] == service_type for key in self._entries)
+
+    def _entry_is_live(self, entry: ServiceProviderEntry) -> bool:
+        if not self._verify_plugin(entry.plugin_id, entry.plugin, entry.plugin_verifier):
+            return False
+        return _check_is_active(entry.is_active)
+
+    def active_entries(self, service_type: str | None = None) -> list[ServiceProviderEntry]:
+        if self._closed or not self._entries:
+            return []
+        if service_type is not None and service_type not in ALLOWED_SERVICE_TYPES:
+            return []
+        with self._lock:
+            if self._closed or not self._entries or not self._host_active():
+                return []
+            candidates = [
+                entry
+                for entry in self._entries.values()
+                if service_type is None or entry.service_type == service_type
+            ]
+        ordered = sorted(candidates, key=lambda e: (-e.priority, e.provider_id))
+        return [entry for entry in ordered if self._entry_is_live(entry)]
+
+    def list_providers(self, service_type: str | None = None) -> list[dict[str, Any]]:
+        if self._closed or not self._entries:
+            return []
+        if service_type is not None and service_type not in ALLOWED_SERVICE_TYPES:
+            return []
+        with self._lock:
+            if self._closed or not self._entries or not self._host_active():
+                return []
+            candidates = [
+                entry
+                for entry in self._entries.values()
+                if service_type is None or entry.service_type == service_type
+            ]
+        ordered = sorted(candidates, key=lambda e: (e.service_type, -e.priority, e.provider_id))
+        result: list[dict[str, Any]] = []
+        for entry in ordered:
+            if not self._verify_plugin(entry.plugin_id, entry.plugin, entry.plugin_verifier):
+                continue
+            result.append({
+                "service_type": entry.service_type,
+                "provider_id": entry.provider_id,
+                "plugin_id": entry.plugin_id,
+                "display_name": entry.display_name,
+                "priority": entry.priority,
+                "active": _check_is_active(entry.is_active),
+                "metadata": deepcopy(entry.metadata),
+            })
+        return result
+
+    @staticmethod
+    def _normalize_article_fetch_response(
+        entry: ServiceProviderEntry,
+        raw: Mapping[str, Any],
+        request_url: str,
+    ) -> tuple[dict[str, Any] | None, bool]:
+        """Return ``(normalized_result, hard_stop)`` for ``web.fetch_article``."""
+        raw_status = _clean_text(raw.get("status"), 32).lower()
+        final_url = _clean_text(raw.get("final_url") or request_url, 2048)
+        if not final_url.lower().startswith(("http://", "https://")):
+            final_url = request_url
+        title = _clean_text(raw.get("title"), 240)
+        source_tier = _clean_text(raw.get("source_tier"), 48)
+        reason = _clean_text(raw.get("reason"), 240)
+        if raw_status in ("blocked", "challenge"):
+            return (
+                {
+                    "ok": False,
+                    "status": raw_status,
+                    "title": title,
+                    "content": "",
+                    "final_url": final_url,
+                    "source_tier": source_tier,
+                    "from_cache": False,
+                    "reason": reason or raw_status,
+                    "provider_id": entry.provider_id,
+                    "plugin_id": entry.plugin_id,
+                },
+                True,
+            )
+        if raw.get("ok") is not True:
+            return None, False
+        content = _sanitize_service_content(raw.get("content"), SERVICE_ARTICLE_MAX_CHARS)
+        status = (
+            raw_status
+            if raw_status in ("full", "title_only", "unsupported", "error")
+            else ("full" if content else "title_only")
+        )
+        return (
+            {
+                "ok": True,
+                "status": status,
+                "title": title,
+                "content": content,
+                "final_url": final_url,
+                "source_tier": source_tier,
+                "from_cache": bool(raw.get("from_cache", False)),
+                "reason": reason,
+                "provider_id": entry.provider_id,
+                "plugin_id": entry.plugin_id,
+            },
+            False,
+        )
+
+    @staticmethod
+    def _normalize_audio_transcribe_response(
+        entry: ServiceProviderEntry,
+        raw: Mapping[str, Any],
+    ) -> dict[str, Any] | None:
+        if raw.get("ok") is not True:
+            return None
+        transcript = _sanitize_service_content(raw.get("transcript"), SERVICE_AUDIO_TRANSCRIBE_MAX_CHARS)
+        rich_text = _sanitize_service_content(raw.get("rich_text"), SERVICE_AUDIO_TRANSCRIBE_MAX_CHARS)
+        if not transcript and not rich_text:
+            return None
+        return {
+            "ok": True,
+            "transcript": transcript,
+            "rich_text": rich_text,
+            "emotion": _clean_text(raw.get("emotion"), 64),
+            "speaker": _clean_text(raw.get("speaker"), 64),
+            "speed": _clean_text(raw.get("speed"), 48),
+            "ambient": _clean_text(raw.get("ambient"), 120),
+            "summary": _clean_text(raw.get("summary"), 1000),
+            "engine": _clean_text(raw.get("engine"), 64),
+            "model": _clean_text(raw.get("model"), 96),
+            "fallback_used": bool(raw.get("fallback_used", False)),
+            "from_cache": bool(raw.get("from_cache", False)),
+            "reason": _clean_text(raw.get("reason"), 240),
+            "provider_id": entry.provider_id,
+            "plugin_id": entry.plugin_id,
+        }
+
+    async def invoke(
+        self,
+        service_type: str,
+        request: Mapping[str, Any],
+        *,
+        enabled_checker: Callable[[str, str], bool] | None = None,
+        timeout_seconds: float | None = None,
+    ) -> dict[str, Any] | None:
+        if self._closed or not self._entries or service_type not in ALLOWED_SERVICE_TYPES:
+            return None
+        if not isinstance(request, Mapping):
+            return None
+        entries = self.active_entries(service_type)
+        if not entries:
+            return None
+
+        req_timeout_cap = SERVICE_PROVIDER_MAX_TIMEOUT_SECONDS
+        if timeout_seconds is not None:
+            try:
+                req_timeout_cap = min(SERVICE_PROVIDER_MAX_TIMEOUT_SECONDS, max(0.5, _validate_timeout(timeout_seconds)))
+            except ValueError:
+                req_timeout_cap = SERVICE_PROVIDER_MAX_TIMEOUT_SECONDS
+        elif request.get("timeout_seconds") is not None:
+            try:
+                req_timeout_cap = min(
+                    SERVICE_PROVIDER_MAX_TIMEOUT_SECONDS,
+                    max(0.5, _validate_timeout(request.get("timeout_seconds"))),
+                )
+            except ValueError:
+                req_timeout_cap = SERVICE_PROVIDER_MAX_TIMEOUT_SECONDS
+
+        active_stack = _SERVICE_INVOKE_STACK.get()
+        request_url = _clean_text(request.get("url"), 2048) if service_type == "web.fetch_article" else ""
+
+        for entry in entries:
+            call_key = (service_type, entry.provider_id)
+            if call_key in active_stack:
+                continue
+            if enabled_checker is not None:
+                try:
+                    if not bool(enabled_checker(service_type, entry.provider_id)):
+                        continue
+                except Exception:
+                    continue
+            effective_timeout = min(SERVICE_PROVIDER_MAX_TIMEOUT_SECONDS, entry.timeout_seconds, req_timeout_cap)
+            req_copy = dict(request)
+            req_copy["timeout_seconds"] = effective_timeout
+            if service_type == "web.fetch_article" and req_copy.get("max_chars") is not None:
+                try:
+                    req_copy["max_chars"] = max(200, min(SERVICE_ARTICLE_MAX_CHARS, int(req_copy["max_chars"])))
+                except (TypeError, ValueError):
+                    req_copy["max_chars"] = 4000
+            token = _SERVICE_INVOKE_STACK.set(active_stack | {call_key})
+            try:
+                raw = await _invoke_with_timeout(
+                    entry.handler,
+                    req_copy,
+                    timeout_seconds=effective_timeout,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug(
+                    "CEP service provider failed type=%s id=%s error=%s",
+                    service_type,
+                    entry.provider_id,
+                    type(exc).__name__,
+                )
+                continue
+            finally:
+                _SERVICE_INVOKE_STACK.reset(token)
+
+            if not isinstance(raw, Mapping):
+                continue
+            if service_type == "web.fetch_article":
+                normalized, hard_stop = self._normalize_article_fetch_response(entry, raw, request_url)
+                if normalized is not None:
+                    return normalized
+                if hard_stop:
+                    return normalized
+            elif service_type == "audio.transcribe":
+                normalized = self._normalize_audio_transcribe_response(entry, raw)
+                if normalized is not None:
+                    return normalized
+        return None
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            self._entries.clear()
+
+
 class CompanionExtensionBus:
     """Unified CEP v2 microkernel coordinating all extension registries."""
 
@@ -4941,6 +6454,8 @@ class CompanionExtensionBus:
             authorize_fn=self.extensions.authorize,
         )
         self.proactive_signals = ProactiveSignalLedger()
+        self.capability_panels = CapabilityPanelRegistry(host_active=self.is_live)
+        self.service_providers = ServiceProviderRegistry(host_active=self.is_live)
         if install and host_context is not None:
             try:
                 setattr(host_context, EXTENSION_BUS_ATTRIBUTE, self)
@@ -5066,6 +6581,9 @@ class CompanionExtensionBus:
         timeout_seconds: float = DEFAULT_PROVIDER_TIMEOUT_SECONDS,
     ) -> None:
         self.events.emit_nowait(topic, payload, timeout_seconds=timeout_seconds)
+
+    def emit_event_sync(self, topic: str, payload: Any = None) -> int:
+        return self.events.emit_sync(topic, payload)
 
     def bind_loop(self, loop: asyncio.AbstractEventLoop | None = None) -> asyncio.AbstractEventLoop | None:
         return self.events.bind_loop(loop)
@@ -5283,6 +6801,7 @@ class CompanionExtensionBus:
         authorized_roles: Any = (),
         authorized_windows: Any = (),
         plugin_id: str = "",
+        display_name: str = "",
         plugin: Any = None,
         enabled: bool = True,
         is_active: Callable[[], Any] | None = None,
@@ -5297,6 +6816,7 @@ class CompanionExtensionBus:
             authorized_roles=authorized_roles,
             authorized_windows=authorized_windows,
             plugin_id=plugin_id,
+            display_name=display_name,
             plugin=plugin,
             enabled=enabled,
             is_active=is_active,
@@ -5679,6 +7199,119 @@ class CompanionExtensionBus:
     def list_proactive_abilities(self) -> list[dict[str, Any]]:
         return self.proactive_abilities.list_abilities()
 
+    # CEP v2: companion.capability-panel.v1 & companion.service-provider.v1
+    def register_capability_panel(
+        self,
+        panel_id: str,
+        *,
+        plugin_id: str,
+        plugin: Any,
+        slot: str,
+        secondary_slots: Any = (),
+        title: str,
+        subtitle: str = "",
+        icon: str = "puzzle",
+        priority: int = 50,
+        is_active: Callable[[], Any] | None = None,
+        get_status: Callable[..., Any] | None = None,
+        settings_schema: Any = None,
+        update_settings: Callable[..., Any] | None = None,
+        actions: Any = None,
+        run_action: Callable[..., Any] | None = None,
+        service_types: Any = (),
+        config_route: str = "/#/extension/plugins",
+        plugin_verifier: Callable[[str, Any], bool] | None = None,
+    ) -> str:
+        return self.capability_panels.register(
+            panel_id,
+            plugin_id=plugin_id,
+            plugin=plugin,
+            slot=slot,
+            secondary_slots=secondary_slots,
+            title=title,
+            subtitle=subtitle,
+            icon=icon,
+            priority=priority,
+            is_active=is_active,
+            get_status=get_status,
+            settings_schema=settings_schema,
+            update_settings=update_settings,
+            actions=actions,
+            run_action=run_action,
+            service_types=service_types,
+            config_route=config_route,
+            plugin_verifier=plugin_verifier,
+        )
+
+    def unregister_capability_panel(self, token_or_id: str) -> bool:
+        return self.capability_panels.unregister(token_or_id)
+
+    def list_capability_panels(self, slot: str | None = None) -> list[dict[str, Any]]:
+        return self.capability_panels.list_panels(slot)
+
+    async def collect_capability_panels(
+        self,
+        slot: str | None = None,
+        *,
+        force_refresh: bool = False,
+        services_lookup: Callable[[CapabilityPanelEntry], list[dict[str, Any]]] | None = None,
+    ) -> list[dict[str, Any]]:
+        return await self.capability_panels.collect_panels(
+            slot,
+            force_refresh=force_refresh,
+            services_lookup=services_lookup,
+        )
+
+    def register_service_provider(
+        self,
+        service_type: str,
+        provider_id: str,
+        *,
+        plugin_id: str,
+        plugin: Any,
+        display_name: str = "",
+        handler: Callable[..., Any],
+        priority: int = 50,
+        timeout_seconds: float = 12.0,
+        is_active: Callable[[], Any] | None = None,
+        metadata: Mapping[str, Any] | None = None,
+        plugin_verifier: Callable[[str, Any], bool] | None = None,
+    ) -> str:
+        return self.service_providers.register(
+            service_type,
+            provider_id,
+            plugin_id=plugin_id,
+            plugin=plugin,
+            display_name=display_name,
+            handler=handler,
+            priority=priority,
+            timeout_seconds=timeout_seconds,
+            is_active=is_active,
+            metadata=metadata,
+            plugin_verifier=plugin_verifier,
+        )
+
+    def unregister_service_provider(self, token_or_id: str) -> bool:
+        return self.service_providers.unregister(token_or_id)
+
+    def list_service_providers(self, service_type: str | None = None) -> list[dict[str, Any]]:
+        return self.service_providers.list_providers(service_type)
+
+    async def invoke_service_provider(
+        self,
+        service_type: str,
+        request: Mapping[str, Any],
+        *,
+        enabled_checker: Callable[[str, str], bool] | None = None,
+        timeout_seconds: float | None = None,
+    ) -> dict[str, Any] | None:
+        return await self.service_providers.invoke(
+            service_type,
+            request,
+            enabled_checker=enabled_checker,
+            timeout_seconds=timeout_seconds,
+        )
+
     def has_external_scene_data(self) -> bool:
         return (
             self.external_states.has_states()
@@ -5813,6 +7446,7 @@ class CompanionExtensionBus:
         return " | ".join(dict.fromkeys(c for c in chunks if c))[:budget]
 
     def close(self) -> None:
+        self.mobile_game_providers.notify_closing()
         self._closed = True
         self.extensions.close()
         with self._rollback_lock:
@@ -5829,6 +7463,8 @@ class CompanionExtensionBus:
         self.afterglows.close()
         self.proactive_abilities.close()
         self.proactive_signals.close()
+        self.capability_panels.close()
+        self.service_providers.close()
         if self.host_context is not None and getattr(self.host_context, EXTENSION_BUS_ATTRIBUTE, None) is self:
             try:
                 delattr(self.host_context, EXTENSION_BUS_ATTRIBUTE)
@@ -5898,14 +7534,25 @@ __all__ = [
     "AFTERGLOW_MAX_SUMMARY_CHARS",
     "AFTERGLOW_MAX_TTL_SECONDS",
     "ALLOWED_BUSY_HINTS",
+    "ALLOWED_CAPABILITY_ICONS",
+    "ALLOWED_CAPABILITY_SETTING_TYPES",
+    "ALLOWED_CAPABILITY_SLOTS",
     "ALLOWED_EXTENSION_DATA_CAPABILITIES",
     "ALLOWED_FURNITURE_MODELS",
     "ALLOWED_PROACTIVE_URGENCIES",
+    "ALLOWED_SERVICE_TYPES",
     "ActivityLeaseEntry",
     "ActivityLeaseRegistry",
+    "CAPABILITY_PANEL_ACTION_TIMEOUT_SECONDS",
+    "CAPABILITY_PANEL_CACHE_TTL_SECONDS",
+    "CAPABILITY_PANEL_PROTOCOL_VERSION",
+    "CAPABILITY_PANEL_STATUS_TIMEOUT_SECONDS",
+    "CAPABILITY_STATUS_SCHEMA",
     "CEP_PROTOCOL_VERSION",
     "CEP_V1_PROTOCOL_VERSION",
     "CEP_V2_PROTOCOL_VERSION",
+    "CapabilityPanelEntry",
+    "CapabilityPanelRegistry",
     "CompanionExtensionBus",
     "ContextProviderEntry",
     "ContextProviderRegistry",
@@ -5960,8 +7607,14 @@ __all__ = [
     "ProactiveAbilityRegistry",
     "ProactiveSignalLedger",
     "RESERVED_GATEWAY_PREFIXES",
+    "SERVICE_ARTICLE_MAX_CHARS",
+    "SERVICE_AUDIO_TRANSCRIBE_MAX_CHARS",
+    "SERVICE_PROVIDER_MAX_TIMEOUT_SECONDS",
+    "SERVICE_PROVIDER_PROTOCOL_VERSION",
     "STANDARD_EVENT_TOPICS",
     "SUPPORTED_CEP_VERSIONS",
+    "ServiceProviderEntry",
+    "ServiceProviderRegistry",
     "UIExtensionCardEntry",
     "UIExtensionCardRegistry",
     "WORLD_GLOBE_CACHE_TTL_SECONDS",

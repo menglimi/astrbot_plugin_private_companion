@@ -528,11 +528,17 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
                 'engine': default_engine,
                 'source': 'plugin',
                 'category': 'other',
+                'sub_category': '',
                 'tags': [],
-                'icon': 'gamepad-2',
+                'icon': '',
+                'icon_emoji': '',
                 'min_players': 2,
                 'max_players': 2,
                 'supports_lite_ui': True,
+                'supports_solo': False,
+                'supports_coop': False,
+                'supports_side_choice': False,
+                'ai_fill': False,
             }
         if not isinstance(raw, dict):
             return None
@@ -545,6 +551,10 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         tags = [_clean(item, 32) for item in raw_tags[:12] if _clean(item, 32)] if isinstance(raw_tags, (list, tuple)) else []
         min_p = int(_number(raw.get('min_players'), 2))
         max_p = int(_number(raw.get('max_players'), max(2, min_p)))
+        icon_emoji = _clean(raw.get('icon_emoji'), 16)
+        raw_icon = _clean(raw.get('icon'), 48)
+        if raw_icon.lower() == 'gamepad-2' and icon_emoji:
+            raw_icon = ''
         return {
             'game_type': game_type,
             'label': label,
@@ -554,11 +564,17 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             'engine': _clean(raw.get('engine'), 48) or default_engine,
             'source': _clean(raw.get('source'), 48) or 'plugin',
             'category': _clean(raw.get('category'), 48) or 'other',
+            'sub_category': _clean(raw.get('sub_category'), 48),
             'tags': tags,
-            'icon': _clean(raw.get('icon'), 48) or 'gamepad-2',
+            'icon': raw_icon,
+            'icon_emoji': icon_emoji,
             'min_players': max(1, min_p),
             'max_players': max(max(1, min_p), max_p),
             'supports_lite_ui': bool(raw.get('supports_lite_ui', True)),
+            'supports_solo': raw.get('supports_solo') is True,
+            'supports_coop': raw.get('supports_coop') is True,
+            'supports_side_choice': raw.get('supports_side_choice') is True,
+            'ai_fill': raw.get('ai_fill') is True,
         }
 
     async def _mobile_collect_extension_statuses(
@@ -2826,6 +2842,31 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
                 except Exception:
                     continue
 
+        # 1.5 Optional CEP v2 generic audio.transcribe service provider (respects ServiceGrants)
+        bus = self._mobile_extension_bus()
+        if bus is not None and hasattr(bus, 'service_providers') and bus.service_providers.has_providers('audio.transcribe'):
+            try:
+                api = self.v2_host_api() if callable(getattr(self, 'v2_host_api', None)) else None
+                invoke_service = getattr(api, 'invoke_service_provider', None) if api is not None else None
+                svc_request = {
+                    'audio_bytes': raw_bytes,
+                    'mime_type': str(mime_type or 'audio/m4a'),
+                    'file_path': '',
+                    'mode': 'simple',
+                    'purpose': 'mobile_moment',
+                    'timeout_seconds': 15.0,
+                }
+                if callable(invoke_service):
+                    svc_result = await invoke_service('audio.transcribe', svc_request, timeout_seconds=15.0)
+                else:
+                    svc_result = await bus.invoke_service_provider('audio.transcribe', svc_request, timeout_seconds=15.0)
+                if isinstance(svc_result, dict) and svc_result.get('ok') is True:
+                    cleaned = _clean(svc_result.get('transcript') or svc_result.get('rich_text'), 600)
+                    if cleaned:
+                        return cleaned
+            except Exception:
+                pass
+
         # 2. Optional AstrBot host STT provider (`get_using_stt_provider().get_text(file_path)`)
         ctx = getattr(self, 'context', None)
         getter = getattr(ctx, 'get_using_stt_provider', None) if ctx is not None else None
@@ -3488,13 +3529,20 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         create_callback = getattr(api, "companion_v2_mobile_game_create", None)
         if not callable(create_callback):
             return self._mobile_game_unavailable_error()
+        side = _clean(payload.get("side"), 32)
+        difficulty = _clean(payload.get("difficulty"), 32)
+        create_kwargs: dict[str, Any] = {"via_mobile_gateway": True}
+        if side:
+            create_kwargs["side"] = side
+        if difficulty:
+            create_kwargs["difficulty"] = difficulty
         try:
             response = await asyncio.wait_for(
                 create_callback(
                     self._mobile_token_from_request(),
                     request_id,
                     game_type,
-                    via_mobile_gateway=True,
+                    **create_kwargs,
                 ),
                 timeout=MOBILE_GAME_CREATE_TIMEOUT_SECONDS,
             )
@@ -3547,21 +3595,6 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         result.setdefault("reused_room", False)
         result.setdefault("switched_game", False)
         result.setdefault("uncertain", False)
-
-        bus = self._mobile_extension_bus()
-        if bus is not None:
-            bus.emit_event_nowait("activity.interaction", {
-                "schema": "cep.activity.v1",
-                "extension": "game",
-                "source": "game",
-                "kind": "game_room_created",
-                "user_id": _clean(auth.get("user_id"), 120),
-                "game_type": result.get("game_type", ""),
-                "engine": result.get("engine", "external_game_companion"),
-                "room_id": result.get("room_id", ""),
-                "co_present": True,
-                "active": True,
-            })
         return ({"ok": True, "data": result}, 200)
 
     async def mobile_rematch_game_room(self, room_id: str = '') -> tuple[dict[str, Any], int]:
@@ -3579,16 +3612,22 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         if not resolved_room_id:
             return self._mobile_json_error('缺少游戏房间编号', 400)
         force = payload.get('force') is True
+        side = _clean(payload.get('side'), 32)
+        difficulty = _clean(payload.get('difficulty'), 32)
         callback = getattr(self.v2_host_api(), 'companion_v2_mobile_game_rematch', None)
         if not callable(callback):
             return self._mobile_json_error('当前版本暂不支持游戏房间再来一局', 503)
+        rematch_kwargs: dict[str, Any] = {'force': force, 'via_mobile_gateway': True}
+        if side:
+            rematch_kwargs['side'] = side
+        if difficulty:
+            rematch_kwargs['difficulty'] = difficulty
         try:
             response = await asyncio.wait_for(
                 callback(
                     self._mobile_token_from_request(),
                     resolved_room_id,
-                    force=force,
-                    via_mobile_gateway=True,
+                    **rematch_kwargs,
                 ),
                 timeout=MOBILE_GAME_CREATE_TIMEOUT_SECONDS,
             )
@@ -3614,6 +3653,54 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         result = dict(result)
         result['url'] = self._mobile_room_url_via_gateway(str(result.get('url') or ''))
         return ({'ok': True, 'data': result}, 200)
+
+    async def mobile_leave_game_room(self, room_id: str = '') -> tuple[dict[str, Any], int]:
+        auth = self._mobile_authorize()
+        if not auth:
+            return self._mobile_json_error('未授权的移动端请求', 401)
+        payload = await self._mobile_request_payload()
+        state = _mobile_request_state.get()
+        resolved_room_id = _clean(
+            room_id or (state.path_params.get('room_id') if state is not None else '') or payload.get('room_id'),
+            128,
+        )
+        if not resolved_room_id:
+            return self._mobile_json_error('缺少游戏房间编号', 400)
+        reason = _clean(payload.get('reason'), 48) or 'mobile_leave'
+        callback = getattr(self.v2_host_api(), 'companion_v2_mobile_game_leave', None)
+        if not callable(callback):
+            return self._mobile_json_error('当前版本暂不支持退出游戏房间接口', 503)
+        try:
+            result = await asyncio.wait_for(
+                callback(
+                    self._mobile_token_from_request(),
+                    resolved_room_id,
+                    reason=reason,
+                ),
+                timeout=MOBILE_GAME_CREATE_TIMEOUT_SECONDS,
+            )
+        except asyncio.TimeoutError:
+            body, status_code = self._mobile_json_error(
+                self._mobile_game_error_message('mobile_game_timeout', '退出游戏房间超时，请稍后重试'),
+                504,
+            )
+            body['code'] = 'mobile_game_timeout'
+            return body, status_code
+        except Exception as exc:
+            code = _clean(getattr(exc, 'code', ''), 100)
+            if code:
+                status = (
+                    403 if code == 'mobile_game_not_authorized'
+                    else 404 if code in {'game_not_found', 'game_not_found_in_scope'}
+                    else 409
+                )
+                body, status_code = self._mobile_json_error(self._mobile_game_error_message(code, str(exc)), status)
+                body['code'] = code
+                return body, status_code
+            logger.warning('[RealityCompanion] 退出游戏房间失败: %s', type(exc).__name__)
+            return self._mobile_json_error('退出游戏房间失败', 500)
+        data = dict(result) if isinstance(result, dict) else {'room_id': resolved_room_id, 'closed': True}
+        return ({'ok': True, 'data': data}, 200)
 
     async def mobile_prepare_rooms(self) -> tuple[dict[str, Any], int]:
         """Warm mobile HTTPS room access without issuing a room ticket."""
@@ -3862,10 +3949,86 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             if close_session:
                 await session.close()
 
+    def _mobile_game_end_by_token(self, access_token: str, *, reason: str = 'proxy_leave') -> bool:
+        api = self.v2_host_api()
+        ender = getattr(api, 'companion_v2_mobile_game_end_by_token', None) if api is not None else None
+        if not callable(ender):
+            return False
+        try:
+            res = ender(access_token, reason=reason)
+            return bool(res.get('ended')) if isinstance(res, dict) else bool(res)
+        except Exception:
+            return False
+
+    @staticmethod
+    def _extract_mobile_game_leave_token(raw_target: Any) -> str:
+        if not isinstance(raw_target, str) or not raw_target.startswith('/api/room/'):
+            return ''
+        path_only, _, _ = raw_target.partition('?')
+        parts = [seg for seg in path_only.split('/') if seg]
+        if len(parts) != 4 or parts[0] != 'api' or parts[1] != 'room' or parts[3] != 'leave':
+            return ''
+        token = unquote(parts[2]).strip()
+        if (
+            not token
+            or len(token) > 160
+            or '/' in token
+            or '..' in token
+            or any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in token)
+        ):
+            return ''
+        return token
+
     async def _mobile_game_room_proxy(self, aio_request: Any) -> Any:
         """Proxy game room paths to the active CEP mobile game provider."""
         service = 'ext_game' if self._mobile_room_upstream('ext_game') else 'game'
-        return await self._mobile_room_proxy(aio_request, service)
+        leave_token = ''
+        is_beacon = False
+        explicit_release = False
+        leave_reason = 'proxy_leave'
+        method = str(getattr(aio_request, 'method', '') or '').upper()
+        if method == 'POST':
+            raw_target = getattr(aio_request, 'raw_path', '') or getattr(aio_request, 'path', '')
+            leave_token = self._extract_mobile_game_leave_token(raw_target)
+            if leave_token:
+                if getattr(aio_request, 'can_read_body', False) and callable(getattr(aio_request, 'read', None)):
+                    try:
+                        raw_body = await aio_request.read()
+                        if isinstance(raw_body, (bytes, bytearray)) and 0 < len(raw_body) <= 8192:
+                            parsed = json.loads(raw_body.decode('utf-8'))
+                            if isinstance(parsed, dict):
+                                is_beacon = parsed.get('beacon') is True
+                                explicit_release = parsed.get('release') is True
+                                body_reason = _clean(parsed.get('reason'), 48)
+                                if body_reason:
+                                    leave_reason = body_reason
+                    except Exception:
+                        pass
+                if '?' in str(raw_target):
+                    qs = parse_qs(str(raw_target).partition('?')[2], keep_blank_values=False)
+                    if not explicit_release and any(v.lower() in {'1', 'true'} for v in qs.get('release', ())):
+                        explicit_release = True
+                    if not is_beacon and any(v.lower() in {'1', 'true'} for v in qs.get('beacon', ())):
+                        is_beacon = True
+
+        response = await self._mobile_room_proxy(aio_request, service)
+        if leave_token:
+            status = int(getattr(response, 'status', 0) or 0)
+            response_released = False
+            resp_body = getattr(response, 'body', None)
+            if isinstance(resp_body, (bytes, bytearray)) and 0 < len(resp_body) <= 8192:
+                try:
+                    resp_json = json.loads(resp_body.decode('utf-8'))
+                    if isinstance(resp_json, dict) and resp_json.get('released') is True:
+                        response_released = True
+                except Exception:
+                    pass
+            if 200 <= status < 300:
+                if explicit_release or response_released or not is_beacon:
+                    self._mobile_game_end_by_token(leave_token, reason=leave_reason)
+            elif status == 404 and (explicit_release or not is_beacon):
+                self._mobile_game_end_by_token(leave_token, reason='proxy_leave_gone')
+        return response
 
     async def _mobile_room_assets_proxy(self, aio_request: Any) -> Any:
         referer = str(aio_request.headers.get("Referer") or "")
@@ -5336,6 +5499,7 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             ('POST', '/room/join', self.mobile_join_room),
             ('POST', '/game/room/create', self.mobile_create_game_room),
             ('POST', '/game/room/{room_id}/rematch', self.mobile_rematch_game_room),
+            ('POST', '/game/room/{room_id}/leave', self.mobile_leave_game_room),
             ('POST', '/room/prepare', self.mobile_prepare_rooms),
             ('POST', '/location', self.mobile_location),
             ('POST', '/location/heartbeat', self.mobile_location_heartbeat),
@@ -5418,6 +5582,13 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
 
     async def _stop_mobile_server(self) -> None:
         self._mobile_save_persisted_state()
+        try:
+            api = self.v2_host_api()
+            flusher = getattr(api, 'companion_v2_mobile_game_flush', None) if api is not None else None
+            if callable(flusher):
+                flusher(reason='gateway_stopped')
+        except Exception:
+            pass
         site = self._mobile_server_site
         runner = self._mobile_server_runner
         self._mobile_server_site = None

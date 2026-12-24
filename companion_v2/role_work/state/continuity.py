@@ -21,6 +21,7 @@ SELF_UTTERANCES_PREFIX = "window.state.recent_self_utterances.v2:"
 LIFE_LEASE_MIN_MINUTES = 5
 LIFE_LEASE_MAX_MINUTES = 240
 LIFE_LEASE_ACTIVITY_MAX_CHARS = 80
+MID_CHAT_ROUTINE_LEASE_MAX_MINUTES = 15
 
 SELF_UTTERANCE_MAX_ITEMS = 3
 SELF_UTTERANCE_WINDOW_MINUTES = 20
@@ -244,6 +245,57 @@ def life_lease_guards_external_override(
 ) -> bool:
     """True when an active generic life lease blocks external presence/room overrides."""
     return read_active_life_lease(runtime, context, now=now) is not None
+
+
+def infer_mid_chat_routine_lease(
+    recent_assistant_replies: Any,
+    *,
+    now: datetime,
+    existing_lease: Mapping[str, Any] | None = None,
+    window_minutes: int = MID_CHAT_ROUTINE_LEASE_MAX_MINUTES,
+) -> dict[str, Any] | None:
+    """Synthesize a soft <=15m continuity lease from active mid-chat assistant replies.
+
+    Prevents background ``state.maintain`` (e.g. triggered right after wake reconciliation)
+    from snap-teleporting an ongoing routine (like breakfast) into the next calendar slot
+    seconds after the role just described that routine in an active conversation.
+    """
+    if isinstance(existing_lease, Mapping) and existing_lease:
+        return None
+    if not recent_assistant_replies:
+        return None
+    current = normalize_utc(now, field="mid chat lease check time")
+    bounded_window = max(1, min(MID_CHAT_ROUTINE_LEASE_MAX_MINUTES, int(window_minutes)))
+    max_age_seconds = bounded_window * 60.0
+    latest_at: datetime | None = None
+    for item in recent_assistant_replies:
+        if not isinstance(item, Mapping):
+            continue
+        text = str(item.get("text") or "").strip()
+        if not text:
+            continue
+        reply_at = _parse_iso_utc(item.get("at"), fallback_tz=current.tzinfo)
+        if reply_at is None:
+            continue
+        age_seconds = (current - reply_at).total_seconds()
+        if -_CLOCK_SKEW_TOLERANCE_SECONDS <= age_seconds <= max_age_seconds:
+            if latest_at is None or reply_at > latest_at:
+                latest_at = reply_at
+    if latest_at is None:
+        return None
+    effective_start = min(current, latest_at)
+    locked_until = effective_start + timedelta(minutes=bounded_window)
+    elapsed_minutes = max(0, int((current - effective_start).total_seconds() // 60))
+    remaining_minutes = max(1, int(round((locked_until - current).total_seconds() / 60.0)))
+    return {
+        "kind": "mid_chat_routine_lease",
+        "source": "recent_assistant_reply",
+        "updated_at": stamp(effective_start),
+        "locked_until": stamp(locked_until),
+        "elapsed_minutes": elapsed_minutes,
+        "remaining_minutes": remaining_minutes,
+        "max_minutes": bounded_window,
+    }
 
 
 def record_self_utterance(
