@@ -17,8 +17,14 @@ from .cadence import (DEFAULT_CADENCE_ENGINE, DEFAULT_EXPRESSION_STYLE,
 from .news_sources import NewsSource, SOURCE_KINDS, news_uid, news_url
 from .prompt_templates import PROMPT_DEFAULTS, checked_template
 from .rhythm_configuration import (
-    SHARED_RHYTHM_NAMES, global_contact_snapshot, personal_contact_snapshot,
+    LEGACY_CONTACT_OPERATION_PREFIX,
+    SHARED_RHYTHM_NAMES,
+    TEMPORARY_CONTACT_OPERATION_PREFIX,
+    global_contact_snapshot,
+    is_superseded_legacy_window_contact_field,
+    personal_contact_snapshot,
     private_contact_operations,
+    superseded_legacy_window_contact_fields,
 )
 
 
@@ -533,6 +539,8 @@ class ContactConfigurationOwner(SparseConfigurationOwner):
         current = super().read(target, fields)
         shared = global_contact_snapshot(self.runtime, target, fields)
         public_revisions = set()
+        legacy_contact_revisions = set()
+        personal_window_revisions = set()
         if target.layer is ConfigLayer.INSTALLATION:
             current = shared
         else:
@@ -547,7 +555,10 @@ class ContactConfigurationOwner(SparseConfigurationOwner):
                     (target.key, GROUP))
                 personal_operations = private_contact_operations(self.runtime, {target.key})
                 public_revisions = {row["revision"] for row in rows
-                    if row["operation_id"].startswith("proactive.contact-config:")
+                    if row["operation_id"].startswith(LEGACY_CONTACT_OPERATION_PREFIX)
+                    and row["operation_id"] not in personal_operations}
+                legacy_contact_revisions = {row["revision"] for row in rows
+                    if row["operation_id"].startswith(TEMPORARY_CONTACT_OPERATION_PREFIX)
                     and row["operation_id"] not in personal_operations}
                 personal_window_revisions = {row["revision"] for row in rows
                     if row["operation_id"] in personal_operations}
@@ -567,14 +578,21 @@ class ContactConfigurationOwner(SparseConfigurationOwner):
                 old_public = old_window and local.source_revision in public_revisions
                 private_window = old_window and local.source_revision in personal_window_revisions
                 # Preserve direct WINDOW API writes for non-legacy fields. Only
-                # a row proven to be an old public editor save may be replaced
-                # by the stable global/personal address.
+                # a row proven to be an old public editor save (or a legacy
+                # contact-config: pause superseded by an explicit ancestor) may
+                # be replaced by the stable global/personal address.
                 shared_field = key.removeprefix(GROUP + ".") in SHARED_RHYTHM_NAMES
+                superseded_legacy_pause = (
+                    key.endswith(".pause_until")
+                    and old_window
+                    and local.source_revision in legacy_contact_revisions
+                    and not private_window
+                )
                 if private_window:
                     values[key] = replace(local, explicit=local.explicit and local.source == target)
-                elif old_window and not old_public and not shared_field:
+                elif old_window and not old_public and not shared_field and not superseded_legacy_pause:
                     values[key] = replace(local, explicit=local.explicit and local.source == target)
-                elif item.source is not None and (shared_field or old_public or not old_window):
+                elif item.source is not None and (shared_field or old_public or superseded_legacy_pause or not old_window):
                     values[key] = replace(item, explicit=item.explicit and item.source == target)
                 elif shared_field and (current.fields[key].source is None or old_public):
                     item = shared.fields[key]
@@ -584,7 +602,7 @@ class ContactConfigurationOwner(SparseConfigurationOwner):
         from companion_v2.relationships.account_link_settings import overlay_snapshot
         current = overlay_snapshot(self.runtime, target, fields, current)
         return replace(current, fields=self._pauses(target, fields, dict(current.fields),
-            old_public_revisions=public_revisions))
+            old_public_revisions=public_revisions | legacy_contact_revisions))
 
     def preview_set(self, target, fields, *, changes):
         self._validate_quota_target(target, changes)

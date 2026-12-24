@@ -26,40 +26,298 @@ SHARED_RHYTHM_NAMES = frozenset({
 
 # The first 7.3.3 build made this preset a veto on automatic contact.
 INTENSITY_OFF_SWITCH_SINCE = "2026-11-25T09:57:46+00:00"
+CONTACT_GROUP = "proactive.contact"
+SHARED_RHYTHM_FIELD_IDS = frozenset(CONTACT_GROUP + "." + name for name in SHARED_RHYTHM_NAMES)
+LEGACY_WINDOW_SHARED_CLEANUP_KEY = "proactive.contact.cleanup-legacy-window-shared.v1"
+TEMPORARY_CONTACT_OPERATION_PREFIX = "contact-config:"
+LEGACY_CONTACT_OPERATION_PREFIX = "proactive.contact-config:"
+WINDOW_CONTACT_OPERATION_PREFIX = "proactive.contact-window-config:"
+
+
+def is_superseded_legacy_window_contact_field(
+    *,
+    layer: str,
+    field_id: str,
+    operation_id: str | None,
+    is_private_operation: bool,
+    has_superseding_ancestor: bool,
+    prefixes: tuple[str, ...] = (TEMPORARY_CONTACT_OPERATION_PREFIX, LEGACY_CONTACT_OPERATION_PREFIX),
+) -> bool:
+    """Return True when a window-layer shared contact rhythm field is ignored at runtime.
+
+    Non-private legacy ``contact-config:`` and ``proactive.contact-config:`` rows
+    for ``SHARED_RHYTHM_NAMES`` are shadowed by any explicit ``installation`` or
+    ``relationship`` value in ``ContactConfigurationOwner.read()``.
+    """
+    if layer != ConfigLayer.WINDOW.value:
+        return False
+    if field_id not in SHARED_RHYTHM_FIELD_IDS:
+        return False
+    if not has_superseding_ancestor or is_private_operation or not operation_id:
+        return False
+    return any(operation_id.startswith(prefix) for prefix in prefixes)
+
+
+def _private_settings_linked_operations(connection, target_keys, prefixes):
+    """Conservative store-only check for operations linked to ``relationships.private-settings``."""
+    if not target_keys or not prefixes:
+        return set()
+    placeholders = ",".join("?" for _ in target_keys)
+    operation_filters = " OR ".join("c.operation_id LIKE ?" for _ in prefixes)
+    rows = connection.execute(
+        f"""SELECT DISTINCT c.operation_id
+            FROM configuration_changes c
+            JOIN operations o ON o.operation_id = c.operation_id
+            JOIN operations p ON p.owner = 'relationships.private-settings'
+                AND p.installation_id = o.installation_id AND p.platform = o.platform
+                AND p.scope_kind = o.scope_kind AND p.native_scope_id = o.native_scope_id
+                AND p.bot_id = o.bot_id AND p.account_id = o.account_id
+                AND p.conversation_id = o.conversation_id AND p.session_id = o.session_id
+            WHERE c.target_key IN ({placeholders}) AND c.group_id = ?
+                AND ({operation_filters})
+                AND p.state = 'completed'""",
+        (*target_keys, CONTACT_GROUP, *(prefix + "%" for prefix in prefixes)),
+    ).fetchall()
+    return {str(row["operation_id"]) for row in rows if row["operation_id"]}
+
+
+def superseded_legacy_window_contact_fields(
+    runtime,
+    *,
+    store=None,
+    target_keys=None,
+    prefixes: tuple[str, ...] = (TEMPORARY_CONTACT_OPERATION_PREFIX, LEGACY_CONTACT_OPERATION_PREFIX),
+    connection=None,
+) -> dict[str, dict[str, dict[str, object]]]:
+    """Return ``{target_key: {field_id: meta}}`` for superseded legacy window shared rhythm rows.
+
+    Only identifies rows on ``layer='window'`` whose ``field_id`` is in
+    ``SHARED_RHYTHM_NAMES``, whose writing ``configuration_changes`` receipt matches
+    ``prefixes`` (and is not a legitimate private contact override), and where an
+    explicit ``installation`` or matching ``relationship`` value already exists.
+    """
+    if not prefixes:
+        return {}
+    config_store = store or runtime.configuration_store
+    if target_keys is not None:
+        scoped_keys = tuple(dict.fromkeys(str(k) for k in target_keys if k))
+        if not scoped_keys:
+            return {}
+    else:
+        scoped_keys = None
+
+    def query_all(statement, parameters):
+        if connection is not None:
+            return tuple(connection.execute(statement, parameters).fetchall())
+        return config_store.read_all(statement, parameters)
+
+    document = "CASE WHEN json_valid(t.target_json) THEN t.target_json ELSE '{}' END"
+    receipt = "CASE WHEN json_valid(c.result_json) THEN c.result_json ELSE '{}' END"
+    shared_ids = tuple(sorted(SHARED_RHYTHM_FIELD_IDS))
+    field_placeholders = ",".join("?" for _ in shared_ids)
+    prefix_filters = " OR ".join("c.operation_id LIKE ?" for _ in prefixes)
+    params = [CONTACT_GROUP, runtime.installation_id, *shared_ids, *(prefix + "%" for prefix in prefixes)]
+    target_clause = ""
+    if scoped_keys is not None:
+        target_clause = f" AND t.target_key IN ({','.join('?' for _ in scoped_keys)})"
+        params.extend(scoped_keys)
+
+    candidates = query_all(
+        f"""SELECT t.target_key, t.target_json, v.field_id, v.revision, c.operation_id
+            FROM configuration_targets t
+            JOIN configuration_values v ON v.target_key = t.target_key
+            JOIN configuration_changes c ON c.target_key = v.target_key
+                AND c.group_id = ? AND c.changed = 1
+                AND json_extract({receipt}, '$.revision') = v.revision
+            WHERE json_extract({document}, '$.installation_id') = ?
+                AND json_extract({document}, '$.layer') = 'window'
+                AND v.field_id IN ({field_placeholders})
+                AND ({prefix_filters}){target_clause}""",
+        tuple(params),
+    )
+    if not candidates:
+        return {}
+
+    candidate_target_keys = {str(row["target_key"]) for row in candidates}
+    candidate_field_ids = tuple(sorted({str(row["field_id"]) for row in candidates}))
+    candidate_ops = {str(row["operation_id"]) for row in candidates if row["operation_id"]}
+
+    private_ops: set[str] = set()
+    private_check_prefixes = tuple(
+        prefix for prefix in (LEGACY_CONTACT_OPERATION_PREFIX, WINDOW_CONTACT_OPERATION_PREFIX)
+        if any(op.startswith(prefix) for op in candidate_ops)
+    )
+    if connection is not None:
+        private_ops |= _private_settings_linked_operations(
+            connection,
+            candidate_target_keys,
+            tuple(dict.fromkeys((*prefixes, *private_check_prefixes))),
+        )
+    else:
+        if private_check_prefixes:
+            if not getattr(runtime, "_configuration_only", False):
+                private_ops |= private_contact_operations(runtime, candidate_target_keys)
+            else:
+                with config_store.read_snapshot():
+                    # Fallback for standalone configuration-only runtime without subject_access_tiers.
+                    rows = config_store.read_all(
+                        f"""SELECT DISTINCT c.operation_id
+                            FROM configuration_changes c
+                            JOIN operations o ON o.operation_id = c.operation_id
+                            JOIN operations p ON p.owner = 'relationships.private-settings'
+                                AND p.installation_id = o.installation_id AND p.platform = o.platform
+                                AND p.scope_kind = o.scope_kind AND p.native_scope_id = o.native_scope_id
+                                AND p.bot_id = o.bot_id AND p.account_id = o.account_id
+                                AND p.conversation_id = o.conversation_id AND p.session_id = o.session_id
+                            WHERE c.target_key IN ({','.join('?' for _ in candidate_target_keys)})
+                                AND c.group_id = ?
+                                AND ({' OR '.join('c.operation_id LIKE ?' for _ in private_check_prefixes)})
+                                AND p.state = 'completed'""",
+                        (*candidate_target_keys, CONTACT_GROUP, *(p + "%" for p in private_check_prefixes)),
+                    )
+                    private_ops |= {str(r["operation_id"]) for r in rows if r["operation_id"]}
+
+    ancestor_placeholders = ",".join("?" for _ in candidate_field_ids)
+    ancestor_rows = query_all(
+        f"""SELECT t.target_json, v.field_id
+            FROM configuration_targets t
+            JOIN configuration_values v ON v.target_key = t.target_key
+            WHERE json_extract({document}, '$.installation_id') = ?
+                AND json_extract({document}, '$.layer') IN ('installation', 'relationship')
+                AND v.field_id IN ({ancestor_placeholders})""",
+        (runtime.installation_id, *candidate_field_ids),
+    )
+    installation_fields: set[str] = set()
+    relationship_fields: set[tuple[str, str, str, str]] = set()
+    for arow in ancestor_rows:
+        try:
+            adoc = json.loads(arow["target_json"])
+        except (TypeError, ValueError):
+            continue
+        alayer = str(adoc.get("layer") or "")
+        afield = str(arow["field_id"])
+        if alayer == ConfigLayer.INSTALLATION.value:
+            installation_fields.add(afield)
+        elif alayer == ConfigLayer.RELATIONSHIP.value:
+            arole = str(adoc.get("role_id") or "")
+            abot = str(adoc.get("bot_id") or "")
+            asub = str(adoc.get("subject_id") or "")
+            if arole and abot and asub:
+                relationship_fields.add((arole, abot, asub, afield))
+
+    grouped: dict[tuple[str, str, int], tuple[str, list[str]]] = {}
+    for row in candidates:
+        key = (str(row["target_key"]), str(row["field_id"]), int(row["revision"]))
+        entry = grouped.get(key)
+        op_id = str(row["operation_id"] or "")
+        if entry is None:
+            grouped[key] = (str(row["target_json"]), [op_id])
+        else:
+            entry[1].append(op_id)
+
+    superseded: dict[str, dict[str, dict[str, object]]] = {}
+    for (target_key, field_id, revision), (target_json, op_ids) in grouped.items():
+        try:
+            doc = json.loads(target_json)
+        except (TypeError, ValueError):
+            continue
+        role_id = str(doc.get("role_id") or "")
+        raw_scope = doc.get("scope")
+        bot_id = str(doc.get("bot_id") or (raw_scope.get("bot_id") if isinstance(raw_scope, dict) else "") or "")
+        subject_id = str(doc.get("subject_id") or "")
+        if role_id and bot_id and subject_id and (role_id, bot_id, subject_id, field_id) in relationship_fields:
+            superseded_by = ConfigLayer.RELATIONSHIP.value
+        elif field_id in installation_fields:
+            superseded_by = ConfigLayer.INSTALLATION.value
+        else:
+            superseded_by = None
+        is_private = any(
+            op in private_ops or op.startswith(WINDOW_CONTACT_OPERATION_PREFIX)
+            for op in op_ids
+        )
+        matched_op = next((op for op in op_ids if any(op.startswith(p) for p in prefixes)), None)
+        if is_superseded_legacy_window_contact_field(
+            layer=str(doc.get("layer") or ""),
+            field_id=field_id,
+            operation_id=matched_op,
+            is_private_operation=is_private,
+            has_superseding_ancestor=superseded_by is not None,
+            prefixes=prefixes,
+        ):
+            superseded.setdefault(target_key, {})[field_id] = {
+                "operation_id": matched_op,
+                "revision": revision,
+                "superseded_by": superseded_by,
+            }
+    return superseded
+
+
+def cleanup_legacy_window_shared_contact_values(runtime):
+    """Idempotently prune superseded legacy ``contact-config:`` window rhythm rows once.
+
+    Deletes only ``configuration_values`` rows where:
+    - ``layer == 'window'`` and ``field_id`` is in ``SHARED_RHYTHM_NAMES``
+    - the writing receipt has ``operation_id LIKE 'contact-config:%'`` (excluding
+      any legitimate private contact operations)
+    - an explicit ``installation`` or ``relationship`` value already supersedes it
+
+    Audit rows in ``configuration_changes`` are never modified or deleted.
+    """
+    store = runtime.configuration_store
+    with store.transaction() as connection:
+        applied = connection.execute(
+            "INSERT OR IGNORE INTO runtime_metadata(key, value) VALUES (?, ?)",
+            (LEGACY_WINDOW_SHARED_CLEANUP_KEY, "1"),
+        )
+        if not applied.rowcount:
+            return 0
+        superseded = superseded_legacy_window_contact_fields(
+            runtime,
+            store=store,
+            prefixes=(TEMPORARY_CONTACT_OPERATION_PREFIX,),
+            connection=connection,
+        )
+        deleted = 0
+        for target_key, fields_map in superseded.items():
+            for field_id, meta in fields_map.items():
+                cursor = connection.execute(
+                    "DELETE FROM configuration_values WHERE target_key = ? AND field_id = ? AND revision = ?",
+                    (target_key, field_id, meta["revision"]),
+                )
+                deleted += cursor.rowcount
+        return deleted
 
 
 def migrate_legacy_intensity(runtime):
     """Keep the meaning of the neutral preset saved before the 7.3.3 switch."""
+    updated = 0
     with runtime.configuration_store.transaction() as connection:
         applied = connection.execute(
             "INSERT OR IGNORE INTO runtime_metadata(key, value) VALUES (?, ?)",
             ("proactive.contact.legacy-intensity.v1", "1"),
         )
-        if not applied.rowcount:
-            return 0
-        # The field receipt is more precise than the target timestamp when
-        # other preferences were saved later. Retain its revision for the
-        # legacy window and relationship readers that match these receipts.
-        return connection.execute("""UPDATE configuration_values AS v SET value_json = ?
-            WHERE v.field_id = ? AND v.value_json = ? AND EXISTS (
-                SELECT 1 FROM configuration_targets t WHERE t.target_key = v.target_key
-                AND julianday(COALESCE((
-                    SELECT MAX(c.created_at) FROM configuration_changes c
-                    WHERE c.target_key = v.target_key AND c.group_id = ? AND c.changed = 1
-                        AND json_extract(CASE WHEN json_valid(c.result_json) THEN c.result_json END,
-                                         '$.revision') = v.revision
-                ), t.updated_at)) < julianday(?)
-            )""", (encode("custom"), "proactive.contact.proactive_intensity_preset", encode("off"),
-                    "proactive.contact", INTENSITY_OFF_SWITCH_SINCE)).rowcount
+        if applied.rowcount:
+            # The field receipt is more precise than the target timestamp when
+            # other preferences were saved later. Retain its revision for the
+            # legacy window and relationship readers that match these receipts.
+            updated = connection.execute("""UPDATE configuration_values AS v SET value_json = ?
+                WHERE v.field_id = ? AND v.value_json = ? AND EXISTS (
+                    SELECT 1 FROM configuration_targets t WHERE t.target_key = v.target_key
+                    AND julianday(COALESCE((
+                        SELECT MAX(c.created_at) FROM configuration_changes c
+                        WHERE c.target_key = v.target_key AND c.group_id = ? AND c.changed = 1
+                            AND json_extract(CASE WHEN json_valid(c.result_json) THEN c.result_json END,
+                                             '$.revision') = v.revision
+                    ), t.updated_at)) < julianday(?)
+                )""", (encode("custom"), "proactive.contact.proactive_intensity_preset", encode("off"),
+                        "proactive.contact", INTENSITY_OFF_SWITCH_SINCE)).rowcount
+    cleanup_legacy_window_shared_contact_values(runtime)
+    return updated
 
 
 def relationship_target_for(context):
     return ConfigTarget(context.scope.installation_id, ConfigLayer.RELATIONSHIP,
         context.role_binding.role, bot_id=context.scope.bot_id, subject=context.actor.subject)
-
-
-LEGACY_CONTACT_OPERATION_PREFIX = "proactive.contact-config:"
-WINDOW_CONTACT_OPERATION_PREFIX = "proactive.contact-window-config:"
 
 
 def _private_contact_operations(runtime, target_keys, prefixes):

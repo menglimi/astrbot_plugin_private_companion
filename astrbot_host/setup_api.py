@@ -24,10 +24,14 @@ from companion_v2.adapters.astrbot.provider import (
 from companion_v2.adapters.astrbot.provider_transport import extract_error_status_code
 from companion_v2.execution.models import TERMINAL, TaskError, digest, require
 from companion_v2.foundation.outcome import Outcome
-from companion_v2.foundation.refs import ScopeKind, ScopeRef, SubjectKind, SubjectRef
-from companion_v2.proactive.configuration import PURPOSES
+from companion_v2.foundation.refs import OperationRef, ScopeKind, ScopeRef, SubjectKind, SubjectRef, VersionRef
+from companion_v2.proactive.configuration import GROUP as CONTACT_GROUP, PURPOSES, target_for as contact_target_for
 from companion_v2.proactive.diagnostic_models import DiagnosticSourceError
 from companion_v2.proactive.management import ContactManagement
+from companion_v2.proactive.rhythm_configuration import (
+    WINDOW_CONTACT_OPERATION_PREFIX,
+    private_contact_operations,
+)
 from companion_v2.proactive.scheduling import DIAGNOSTIC_ENVIRONMENT_VARIANTS
 from companion_v2.sources.privacy import redact_text
 
@@ -88,6 +92,43 @@ ROUTE_REJECTION_LABELS = {
     "account_link_weight_zero": "该账号的随机权重为 0",
     "delivery_not_sent": "平台明确未发送",
 }
+
+
+def _has_private_window_enabled_override(app, context) -> bool:
+    """Return True when this private window holds a user-saved override for ``proactive.contact.enabled``."""
+    configuration = getattr(app, "configuration", None)
+    runtime = getattr(app, "runtime", None)
+    if configuration is None or runtime is None or context is None:
+        return False
+    store = getattr(configuration, "store", None)
+    if store is None:
+        return False
+    window_target = contact_target_for(context)
+    row = store.read_one(
+        "SELECT revision FROM configuration_values WHERE target_key = ? AND field_id = ?",
+        (window_target.key, CONTACT_GROUP + ".enabled"),
+    )
+    if row is None:
+        return False
+    change_rows = store.read_all(
+        """SELECT operation_id,
+                  json_extract(CASE WHEN json_valid(result_json) THEN result_json ELSE '{}' END,
+                               '$.revision') AS revision
+           FROM configuration_changes
+           WHERE target_key = ? AND group_id = ? AND changed = 1""",
+        (window_target.key, CONTACT_GROUP),
+    )
+    matching_ops = {
+        str(change["operation_id"])
+        for change in change_rows
+        if change["revision"] == row["revision"] and change["operation_id"]
+    }
+    if not matching_ops:
+        return False
+    if any(op.startswith(WINDOW_CONTACT_OPERATION_PREFIX) for op in matching_ops):
+        return True
+    personal_ops = private_contact_operations(runtime, {window_target.key})
+    return bool(matching_ops & personal_ops)
 
 
 def _diagnostic_route_failure(observation):
@@ -3379,11 +3420,22 @@ class SetupWebAPI:
                     attempt_id=attempt_id, enabled_before=enabled_before,
                 )
                 if not enabled_before:
-                    require(manager.configure(operator, {
-                        "operation_key": "setup-test-" + attempt_id,
-                        "edit_token": current["edit_token"],
-                        "changes": {"enabled": True},
-                    }))
+                    if _has_private_window_enabled_override(app, context):
+                        with app.runtime.transaction():
+                            manager._authorize(operator)
+                            app.require_running()
+                            require(app.tasks.check_generation())
+                            op_id = "contact-config:" + digest(
+                                [operator.subject, context.key, "setup-test-" + attempt_id]
+                            )
+                            manager._grants(True, op_id)
+                        app.notify()
+                    else:
+                        require(manager.configure(operator, {
+                            "operation_key": "setup-test-" + attempt_id,
+                            "edit_token": current["edit_token"],
+                            "changes": {"enabled": True},
+                        }))
                 self.progress.record_proactive_test_progress(
                     attempt_id=attempt_id, stages=stages,
                 )
@@ -3658,17 +3710,47 @@ class SetupWebAPI:
         enabled_before = receipt["contact_enabled_before"]
         operator = dashboard_operator(self.controller.runtime, username, at=self.controller.now())
         manager = ContactManagement(app, context)
-        current = require(manager.status(operator))
+        require(manager.status(operator))
         # Restore the public switch independently from the administrator's
         # temporary grant, so the test can be repeated without hidden reauthorization.
         if not enabled_before:
-            data = {
-                "operation_key": "setup-test-restore-" + attempt_id,
-                "edit_token": current["edit_token"],
-                "changes": {"enabled": False},
-            }
-            if app.state == "running":
-                require(manager.configure(operator, data))
-            else:
-                require(manager.restore_temporary_disable(operator, data))
+            window_target = contact_target_for(context)
+            operation_id = "contact-config:" + digest(
+                [operator.subject, context.key, "setup-test-restore-" + attempt_id]
+            )
+            running = app.state == "running"
+            with app.runtime.transaction():
+                manager._authorize(operator)
+                if running:
+                    app.require_running()
+                    require(app.tasks.check_generation())
+                if _has_private_window_enabled_override(app, context):
+                    if running:
+                        manager._grants(False, operation_id)
+                else:
+                    snapshot = require(app.configuration.read(
+                        operator,
+                        target=window_target,
+                        group_id=CONTACT_GROUP,
+                        observed_at=app.now(),
+                    ))
+                    patch_receipt = require(app.configuration.patch(
+                        operator,
+                        target=window_target,
+                        group_id=CONTACT_GROUP,
+                        operation=OperationRef(
+                            operation_id,
+                            CONTACT_GROUP,
+                            window_target.authorization_scope,
+                            VersionRef(operation_id, 1),
+                            operation_id,
+                        ),
+                        expected_edit_token=snapshot.edit_token,
+                        changes={},
+                        reset_to_inherit=(CONTACT_GROUP + ".enabled",),
+                        observed_at=app.now(),
+                    ))
+                    if running and not patch_receipt.replayed:
+                        manager._grants(False, operation_id)
+            app.notify()
         self.progress.mark_test_contact_permission_restored(attempt_id=attempt_id)
