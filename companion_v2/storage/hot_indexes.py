@@ -144,6 +144,18 @@ HOT_TABLE_INDEX_SPECS: tuple[HotIndexSpec, ...] = (
         min_sqlite_version=MIN_SQLITE_EXPRESSION_INDEX,
         requires_json1=True,
     ),
+    # Ultra-sparse partial index for proactive generated album projection.
+    HotIndexSpec(
+        table="proactive_contacts",
+        name="idx_proactive_contacts_generated_image",
+        statement=(
+            "CREATE INDEX IF NOT EXISTS idx_proactive_contacts_generated_image "
+            "ON proactive_contacts(created_at DESC, contact_id DESC) "
+            "WHERE json_extract(record_json, '$.generated_image.marker') IS NOT NULL"
+        ),
+        min_sqlite_version=MIN_SQLITE_EXPRESSION_INDEX,
+        requires_json1=True,
+    ),
     # --- background_deliveries ----------------------------------------------
     # Eliminates SCAN background_deliveries in delivery/history.interaction()
     # and eliminates cross-user scan + temp B-tree in scheduling._followup_candidate.

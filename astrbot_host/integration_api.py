@@ -24,8 +24,9 @@ from .capability_role_selection import (
     lifecycle_role_identity,
 )
 from .content_access import ensure_content_access
-from .extension_access import WindowGrants
-from .management_identity import authorize_dashboard_request, dashboard_operator
+from .extension_access import ServiceGrants, WindowGrants
+from .extension_bus import ALLOWED_CAPABILITY_SLOTS, ALLOWED_SERVICE_TYPES
+from .management_identity import authorize_dashboard_request, current_request_username, dashboard_operator
 from .integration_registry import UnifiedCompanionExtensionAPI
 from .native_extensions.builtins import MANAGED_EXTENSIONS
 from .native_extensions.image_native.nai_backend import NAIImageBackend
@@ -63,6 +64,26 @@ class IntegrationWebAPI:
             self.permissions,
             ["GET", "POST"],
             "Review or change a registered extension's permissions for one private window",
+        ), (
+            PREFIX + "/integration/panels",
+            self.panels,
+            ["GET"],
+            "Read registered CEP v2 declarative capability panels and service provider status",
+        ), (
+            PREFIX + "/integration/panels/settings",
+            self.panel_settings,
+            ["POST"],
+            "Validate and apply safe runtime settings for a CEP v2 capability panel",
+        ), (
+            PREFIX + "/integration/panels/action",
+            self.panel_action,
+            ["POST"],
+            "Run a bounded maintenance action declared by a CEP v2 capability panel",
+        ), (
+            PREFIX + "/integration/services",
+            self.services,
+            ["POST"],
+            "Enable or pause host invocation of a CEP v2 utility service provider",
         ), (
             PREFIX + "/integration/lifecycle",
             self.lifecycle,
@@ -113,6 +134,216 @@ class IntegrationWebAPI:
             return outcome_response(Outcome.failed(error.code, str(error)))
         except (ValueError, RecursionError):
             return outcome_response(Outcome.failed("invalid_permissions", "invalid permission request"))
+
+    @staticmethod
+    def _parse_unique_json(raw: bytes, *, max_bytes: int) -> dict[str, Any]:
+        if len(raw) > max_bytes:
+            raise ValueError("request body is too large")
+
+        def unique(pairs):
+            fields = {}
+            for key, value in pairs:
+                if key in fields:
+                    raise ValueError("duplicate field")
+                fields[key] = value
+            return fields
+
+        parsed = json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
+        if type(parsed) is not dict:
+            raise ValueError("request body must be a JSON object")
+        return parsed
+
+    async def panels(self) -> dict[str, Any]:
+        """Dashboard only. O(1) empty return when no capability panels or services are registered."""
+        from .web_api import outcome_response
+
+        try:
+            query = request.query or {}
+            allowed_keys = {"slot", "refresh"}
+            if not set(query.keys()) <= allowed_keys:
+                raise TaskError("invalid_capability_query", "unsupported capability panel query parameters")
+            getlist = getattr(query, "getlist", None)
+            if callable(getlist) and any(len(getlist(k)) != 1 for k in query.keys()):
+                raise TaskError("invalid_capability_query", "duplicate query parameter")
+            slot = query.get("slot")
+            if slot is not None:
+                if type(slot) is not str or slot.strip() not in ALLOWED_CAPABILITY_SLOTS:
+                    raise TaskError("invalid_capability_slot", "unknown capability panel slot")
+                slot = slot.strip()
+            raw_refresh = query.get("refresh")
+            if raw_refresh is None:
+                force_refresh = False
+            elif str(raw_refresh).strip().lower() in ("1", "true"):
+                force_refresh = True
+            elif str(raw_refresh).strip().lower() in ("0", "false", ""):
+                force_refresh = False
+            else:
+                raise TaskError("invalid_capability_query", "invalid refresh flag")
+
+            await authorize_dashboard_request(
+                self.controller,
+                username=current_request_username(request),
+                require_runtime=False,
+            )
+            api = UnifiedCompanionExtensionAPI(self.controller, claim=False)
+            api.extension_bus.bind_loop(asyncio.get_running_loop())
+            panels = await api.collect_capability_panels(slot=slot, force_refresh=force_refresh)
+            services = await asyncio.to_thread(ServiceGrants(api).list_services)
+            return {
+                "status": "ok",
+                "message": "",
+                "data": {"ok": True, "panels": panels, "services": services},
+            }
+        except TaskError as error:
+            return outcome_response(Outcome.failed(error.code, str(error)))
+
+    async def panel_settings(self) -> dict[str, Any]:
+        """Dashboard only. Validates revision and schema bounds before invoking update_settings."""
+        from .web_api import outcome_response
+
+        try:
+            if request.query:
+                raise ValueError("panel settings endpoint does not accept query parameters")
+            command = self._parse_unique_json(await request.body(), max_bytes=16384)
+            if set(command.keys()) != {"panel_id", "revision", "changes"}:
+                raise ValueError("panel settings request must supply panel_id, revision and changes")
+            panel_id = command["panel_id"]
+            revision = command["revision"]
+            changes = command["changes"]
+            if (
+                type(panel_id) is not str or not panel_id.strip() or len(panel_id) > 80
+                or type(revision) is not str or not revision.strip() or len(revision) > 80
+                or type(changes) is not dict or not changes
+            ):
+                raise ValueError("invalid panel settings payload")
+
+            await authorize_dashboard_request(
+                self.controller,
+                username=current_request_username(request),
+                require_runtime=False,
+            )
+            api = UnifiedCompanionExtensionAPI(self.controller, claim=False)
+            api.extension_bus.bind_loop(asyncio.get_running_loop())
+            result = await api.apply_capability_panel_settings(
+                panel_id.strip(),
+                revision=revision.strip(),
+                changes=changes,
+            )
+            return {
+                "status": "ok",
+                "message": "",
+                "data": {
+                    "ok": bool(result.get("ok", True)),
+                    "message": str(result.get("message") or ""),
+                    "panel": result.get("panel"),
+                },
+            }
+        except TaskError as error:
+            return outcome_response(Outcome.failed(error.code, str(error)))
+        except KeyError:
+            return outcome_response(Outcome.failed("panel_not_found", "capability panel not found"))
+        except PermissionError as error:
+            return outcome_response(Outcome.failed(str(error) or "panel_settings_readonly", "panel settings are read-only"))
+        except RuntimeError as error:
+            if str(error) == "panel_revision_conflict":
+                panel_snap = getattr(error, "panel", None)
+                details = {"panel": panel_snap} if isinstance(panel_snap, dict) else None
+                return outcome_response(Outcome.failed(
+                    "panel_revision_conflict",
+                    "panel settings changed; refresh and retry",
+                    details=details,
+                ))
+            return outcome_response(Outcome.failed("invalid_panel_settings", "panel settings update failed"))
+        except (asyncio.TimeoutError, TimeoutError):
+            return outcome_response(Outcome.failed("panel_settings_timeout", "panel settings update timed out"))
+        except (ValueError, RecursionError) as error:
+            return outcome_response(Outcome.failed("invalid_panel_settings", str(error) or "invalid panel settings"))
+
+    async def panel_action(self) -> dict[str, Any]:
+        """Dashboard only. Executes one bounded panel maintenance action."""
+        from .web_api import outcome_response
+
+        try:
+            if request.query:
+                raise ValueError("panel action endpoint does not accept query parameters")
+            command = self._parse_unique_json(await request.body(), max_bytes=4096)
+            if set(command.keys()) != {"panel_id", "action_id"}:
+                raise ValueError("panel action request must supply panel_id and action_id")
+            panel_id = command["panel_id"]
+            action_id = command["action_id"]
+            if (
+                type(panel_id) is not str or not panel_id.strip() or len(panel_id) > 80
+                or type(action_id) is not str or not action_id.strip() or len(action_id) > 64
+            ):
+                raise ValueError("invalid panel action payload")
+
+            await authorize_dashboard_request(
+                self.controller,
+                username=current_request_username(request),
+                require_runtime=False,
+            )
+            api = UnifiedCompanionExtensionAPI(self.controller, claim=False)
+            api.extension_bus.bind_loop(asyncio.get_running_loop())
+            result = await api.execute_capability_panel_action(panel_id.strip(), action_id.strip())
+            return {
+                "status": "ok",
+                "message": "",
+                "data": {
+                    "ok": bool(result.get("ok", False)),
+                    "message": str(result.get("message") or ""),
+                    "panel": result.get("panel"),
+                },
+            }
+        except TaskError as error:
+            return outcome_response(Outcome.failed(error.code, str(error)))
+        except KeyError:
+            return outcome_response(Outcome.failed("panel_not_found", "capability panel not found"))
+        except PermissionError as error:
+            return outcome_response(Outcome.failed(str(error) or "panel_actions_unavailable", "panel actions are unavailable"))
+        except (ValueError, RecursionError) as error:
+            return outcome_response(Outcome.failed("invalid_panel_action", str(error) or "invalid panel action"))
+
+    async def services(self) -> dict[str, Any]:
+        """Dashboard only. Persists host-level utility service enable/disable switches."""
+        from .web_api import outcome_response
+
+        try:
+            if request.query:
+                raise ValueError("service toggle endpoint does not accept query parameters")
+            command = self._parse_unique_json(await request.body(), max_bytes=4096)
+            if set(command.keys()) != {"service_type", "provider_id", "enabled"}:
+                raise ValueError("service toggle request must supply service_type, provider_id and enabled")
+            service_type = command["service_type"]
+            provider_id = command["provider_id"]
+            enabled = command["enabled"]
+            if (
+                type(service_type) is not str or service_type.strip() not in ALLOWED_SERVICE_TYPES
+                or type(provider_id) is not str or not provider_id.strip() or len(provider_id) > 160
+                or type(enabled) is not bool
+            ):
+                raise ValueError("invalid service toggle payload")
+
+            await authorize_dashboard_request(
+                self.controller,
+                username=current_request_username(request),
+                require_runtime=False,
+            )
+            api = UnifiedCompanionExtensionAPI(self.controller, claim=False)
+            api.extension_bus.bind_loop(asyncio.get_running_loop())
+            grants = ServiceGrants(api)
+            service = await asyncio.to_thread(
+                grants.set_service_enabled, service_type.strip(), provider_id.strip(), enabled,
+            )
+            all_services = await asyncio.to_thread(grants.list_services)
+            return {
+                "status": "ok",
+                "message": "",
+                "data": {"ok": True, "service": service, "services": all_services},
+            }
+        except TaskError as error:
+            return outcome_response(Outcome.failed(error.code, str(error)))
+        except (ValueError, RecursionError) as error:
+            return outcome_response(Outcome.failed("invalid_service_request", str(error) or "invalid service request"))
     async def manifest(self) -> dict[str, Any]:
         try:
             username = request.username

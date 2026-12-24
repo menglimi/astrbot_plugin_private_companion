@@ -251,6 +251,33 @@ if __name__ == "__main__":
     unittest.main()
 
 class AgendaToolSchemaTests(unittest.TestCase):
+    def test_calendar_command_declares_required_event_fields_and_turn_evidence(self):
+        from companion_v2.agenda.calendar_tools import CalendarTools
+
+        tools = CalendarTools(type("Calendar", (), {})(), None)
+        tool = next(item for item in tools.catalog if item.action == "calendar.command")
+        schema = json.loads(tool.parameters_json)
+        event = schema["properties"]["data"]
+        self.assertEqual(
+            set(event["properties"]),
+            {"kind", "title", "detail", "schedule", "duration_minutes", "presence"},
+        )
+        self.assertEqual(event["properties"]["presence"]["maxLength"], 8)
+        self.assertIn("必须提供全部六项", event["description"])
+        self.assertIn("exception 使用 sequence", event["description"])
+        conditional = schema["allOf"][0]
+        self.assertEqual(conditional["if"]["properties"]["action"]["enum"], ["create", "revise"])
+        self.assertEqual(conditional["then"]["required"], ["data"])
+        self.assertEqual(
+            conditional["then"]["properties"]["data"]["required"],
+            ["kind", "title", "detail", "schedule", "duration_minutes", "presence"],
+        )
+        self.assertIn("evidence_handles", schema["properties"])
+        self.assertIn("companion_v2_turn_evidence", schema["properties"]["evidence_handles"]["description"])
+        self.assertIn("role_plan 是角色计划", tool.description)
+        self.assertNotIn("anyOf", schema)
+        self.assertNotIn("oneOf", schema)
+
     def test_reminder_create_schema_declares_absolute_schedule_and_message(self):
         from companion_v2.conversation.tool_loop import specification
 

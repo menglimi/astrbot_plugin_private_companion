@@ -222,6 +222,7 @@ class GeneratedImages:
         )
         want_channel_sources = normalized_kind in (None, "private", "group")
         want_qzone = normalized_kind in (None, "qzone") and normalized_scope is None
+        want_proactive = normalized_kind in (None, "proactive")
         sql_limit = max(128, limit * 2 + 8)
         rows = ()
         if want_legacy:
@@ -276,6 +277,10 @@ class GeneratedImages:
         if want_qzone:
             from . import qzone_generated_album
             items.extend(qzone_generated_album.page(self, context, before=before, limit=limit))
+        if want_proactive:
+            from . import proactive_generated_album
+            items.extend(proactive_generated_album.page(
+                self, context, before=before, limit=limit, origin_scope_id=normalized_scope))
         items.sort(key=lambda item: (item.created_at, self._album_tiebreaker(item), item.descriptor.position),
                     reverse=True)
         more = len(items) > limit or len(rows) == sql_limit or native_more or external_more
@@ -355,7 +360,12 @@ class GeneratedImages:
         if normalized_kind in (None, "qzone") and normalized_scope is None:
             from . import qzone_generated_album
             qzone_total = qzone_generated_album.count(self, context, hidden_ids=hidden)
-        return len(seen_ids) + qzone_total
+        proactive_total = 0
+        if normalized_kind in (None, "proactive"):
+            from . import proactive_generated_album
+            proactive_total = proactive_generated_album.count(
+                self, context, hidden_ids=hidden, origin_scope_id=normalized_scope)
+        return len(seen_ids) + qzone_total + proactive_total
 
     def observability_page(self, context, at, *, limit=20):
         """Read safe image invocation outcomes for the exact selected private route."""
@@ -420,6 +430,12 @@ class GeneratedImages:
             from .qzone_generated_album import INVOCATION_PREFIX, image as qzone_image
             if invocation_id.startswith(INVOCATION_PREFIX):
                 return qzone_image(self, context, invocation_id, position)
+        from .proactive_generated_album import (
+            INVOCATION_PREFIX as PROACTIVE_INVOCATION_PREFIX,
+            image as proactive_image,
+        )
+        if invocation_id.startswith(PROACTIVE_INVOCATION_PREFIX):
+            return proactive_image(self, context, invocation_id, position)
         row = self.runtime.read_one(
             """SELECT i.invocation_id, i.batch_id, i.action, i.created_at
                FROM extension_tool_invocations i JOIN conversation_batches b ON b.batch_id=i.batch_id
@@ -463,6 +479,12 @@ class GeneratedImages:
         from .qzone_generated_album import INVOCATION_PREFIX, prompt_excerpt as qzone_prompt_excerpt
         if invocation_id.startswith(INVOCATION_PREFIX):
             return qzone_prompt_excerpt(self, context, invocation_id, max_chars=max_chars)
+        from .proactive_generated_album import (
+            INVOCATION_PREFIX as PROACTIVE_INVOCATION_PREFIX,
+            prompt_excerpt as proactive_prompt_excerpt,
+        )
+        if invocation_id.startswith(PROACTIVE_INVOCATION_PREFIX):
+            return proactive_prompt_excerpt(self, context, invocation_id, max_chars=max_chars)
         raw_args = ""
         row = self.runtime.read_one(
             """SELECT i.arguments_json FROM extension_tool_invocations i

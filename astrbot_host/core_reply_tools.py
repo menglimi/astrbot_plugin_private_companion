@@ -374,7 +374,7 @@ TOOL_INSTRUCTION = """陪伴工具作用于当前会话与角色，日常聊天�
 对方接受刚提出的具体游戏、共处或通话邀请时，调用当前开放的对应工具创建或接续活动，以成功结果为准并给出完整房间链接，不用口头报坐标代替真实对局。不编链接，不在入口未就绪或工具未开放时声称已建房、开局或拨通。
 按完整本轮原话分清双方先手与颜色，已被更正的旧选择不沿用。human_side 是用户方：五子棋中“你执黑”“你先下”或点名角色“黑先”表示角色黑、用户白，human_side=white；“我执黑”“我先下”才是 human_side=black。
 access_scope=same_device 的链接仅供运行 AstrBot 的电脑使用；public_access=unavailable 表示公网入口未就绪，不能把本机链接说成手机或外网入口。
-想戳一戳/拍一拍对方或群友时（对方要求或兴之所至皆可），调用 interaction.poke（群聊填 target 不猜同名，私聊可省；times=1..5 按你此刻真实性格与心情自主决定戳几下）。别只用文字假装已经戳过；结合返回的 delivered_times 自然回应，结果未知时如实说明，不重复调用。"""
+想戳一戳/拍一拍对方或群友时（对方要求或兴之所至皆可），调用 interaction.poke（群聊填 target 不猜同名，私聊可省；times=1..30 按对方要求或你此刻真实性格与心情自主决定戳几下）。别只用文字假装已经戳过；结合返回的 delivered_times 自然回应，结果未知时如实说明，不重复调用。"""
 GROUP_PEOPLE_ACTION = "group.people"
 GROUP_PEOPLE_SPEC = ToolSpec(
     GROUP_PEOPLE_ACTION,
@@ -1388,7 +1388,8 @@ class CoreReplyToolSession:
             DEFAULT_POKE_PACING_MIN_MS,
             DEFAULT_TOOL_MAX_TIMES,
             DEFAULT_TOOL_RATE_LIMIT_PER_MIN,
-            MAX_BACK_TIMES,
+            MAX_TOOL_POKE_TIMES,
+            MAX_TOOL_RATE_LIMIT_PER_MIN,
             PokePolicy,
             ToolPokeRateLimiter,
         )
@@ -1403,8 +1404,8 @@ class CoreReplyToolSession:
         if policy is None:
             policy = getattr(self.application, "poke_policy", None) or _field(self.prepared, "poke_policy")
         if isinstance(policy, PokePolicy):
-            max_times = max(1, min(MAX_BACK_TIMES, int(policy.tool_max_times)))
-            rate_limit = max(0, min(60, int(policy.tool_rate_limit_per_min)))
+            max_times = max(0, min(MAX_TOOL_POKE_TIMES, int(policy.tool_max_times)))
+            rate_limit = max(0, min(MAX_TOOL_RATE_LIMIT_PER_MIN, int(policy.tool_rate_limit_per_min)))
             if (
                 policy.poke_pacing_min_ms != DEFAULT_POKE_PACING_MIN_MS
                 or policy.poke_pacing_max_ms != DEFAULT_POKE_PACING_MAX_MS
@@ -1458,9 +1459,12 @@ class CoreReplyToolSession:
                 raise TaskError("interaction_poke_aborted", "当前回复已中止，取消戳一戳。")
             unconfirmed = self.state.setdefault("interaction_poke_unconfirmed", set())
             turn_delivered = int(self.state.get("interaction_poke_delivered", 0) or 0)
-            turn_remaining = max(0, tool_max_times - turn_delivered)
-            if turn_remaining <= 0:
-                raise TaskError("interaction_poke_limit", f"本轮戳一戳次数已达上限（{tool_max_times} 次），先回应对方。")
+            if tool_max_times > 0:
+                turn_remaining = max(0, tool_max_times - turn_delivered)
+                if turn_remaining <= 0:
+                    raise TaskError("interaction_poke_limit", f"本轮戳一戳次数已达上限（{tool_max_times} 次），先回应对方。")
+            else:
+                turn_remaining = None
 
             bot = getattr(self.event, "bot", None)
             call = getattr(bot, "call_action", None)
@@ -1480,7 +1484,11 @@ class CoreReplyToolSession:
             if str(scope.account_id or "").strip() and str(user_id) == str(scope.account_id).strip():
                 raise TaskError("interaction_poke_self_unsupported", "不能戳机器人自己。")
 
-            effective_times = min(requested_times, tool_max_times, turn_remaining)
+            effective_times = (
+                min(requested_times, tool_max_times, turn_remaining)
+                if tool_max_times > 0 and turn_remaining is not None
+                else requested_times
+            )
             rate_scope_key = f"{scope.platform}:{scope.account_id}:{scope.kind.value}:{scope.native_scope_id}"
             rate_limited = False
             rate_remaining = rate_limiter.remaining(rate_scope_key, limit_per_min=rate_limit_per_min)
@@ -1514,7 +1522,7 @@ class CoreReplyToolSession:
             try:
                 for step in range(effective_times):
                     if step > 0:
-                        delay = sample_poke_pacing_seconds(pacing_min_ms, pacing_max_ms)
+                        delay = sample_poke_pacing_seconds(pacing_min_ms, pacing_max_ms, step_index=step)
                         if delay > 0:
                             await asyncio.sleep(delay)
                         try:

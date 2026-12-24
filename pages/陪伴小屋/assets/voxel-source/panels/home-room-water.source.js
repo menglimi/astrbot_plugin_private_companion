@@ -271,9 +271,9 @@ export function createWater(root, level) {
       dirty = true;
     },
     tick,
-    capture(renderer, camera, strength = 1) {
+    capture(renderer, camera, strength = 1, building = false) {
       if (!active) return;
-      uniforms.reflectionStrength.value = renderer.clippingPlanes.length ? 0 : strength;
+      uniforms.reflectionStrength.value = building ? 0 : strength;
       if (!uniforms.reflectionStrength.value) return;
       camera.updateMatrixWorld();
       if (!dirty && lastView.equals(camera.matrixWorld) && lastProjection.equals(camera.projectionMatrix)) return;

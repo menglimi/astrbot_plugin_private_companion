@@ -47,6 +47,9 @@ def _format_ambiguous_delivery_receipt(error: BaseException) -> str:
     code = extract_ambiguous_onebot_send_code(error) or "ambiguous_ack"
     return json.dumps(
         {
+            "ok": True,
+            "status": "accepted_unconfirmed",
+            "non_fatal_ambiguous_ack": True,
             "delivery_status": "unknown",
             "platform_code": code,
             "retry_allowed": False,

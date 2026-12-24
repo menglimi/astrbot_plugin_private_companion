@@ -1452,6 +1452,11 @@
   background: var(--t-surface-soft);
 }
 
+.pw-period-card input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+.pw-period-card select {
+  border-radius: var(--r-xs);
+}
+
 .pw-period-top {
   display: flex;
   align-items: center;
