@@ -2270,12 +2270,65 @@ window.addEventListener('companion:config-tier-changed',updateConfigTierShell);
 window.addEventListener('companion:workbench-state',()=>{
   if(window.CompanionConfigTiers)updateConfigTierShell();
 });
+function enhanceEntityPickers(container=document){
+  const picker=window.CompanionEntityPicker;
+  if(!picker||typeof picker.enhanceSelect!=='function'||!container||typeof container.querySelectorAll!=='function')return;
+  const role=product.role?.();
+  const roleName=role?product.roleLabel(role):'当前角色';
+  for(const winSelect of container.querySelectorAll('select[data-role-window]')){
+    const scope=panelScope();
+    const requiresWindow=Boolean(scope?.requiresWindow);
+    picker.enhanceSelect(winSelect,{
+      title:'选择当前会话窗口',
+      subtitle:`${roleName} · 选择配置生效范围`,
+      compact:true,
+      icon:'layers',
+      triggerAttr:'data-role-window-trigger',
+      searchPlaceholder:'搜索私聊或群聊窗口…',
+      parseOption(opt,base){
+        if(!opt.value){
+          return {
+            title:base.title,
+            subtitle:requiresWindow?'请先选择一个具体会话窗口':'对所有未单独覆盖的会话生效',
+            icon:'layers',
+            badge:requiresWindow?null:{text:'默认层',tone:'accent'},
+          };
+        }
+        const isGroup=base.title.includes('群');
+        return {
+          title:base.title,
+          subtitle:base.group||'针对该会话的专属覆盖',
+          icon:isGroup?'users':'chat',
+        };
+      },
+    });
+  }
+  for(const roleSelect of container.querySelectorAll('select[data-self-role]')){
+    picker.enhanceSelect(roleSelect,{
+      title:'切换当前角色',
+      subtitle:'角色档案、状态与会话窗口将随选择切换',
+      compact:true,
+      icon:'user',
+      triggerAttr:'data-self-role-trigger',
+      searchPlaceholder:'搜索角色或账号名称…',
+      parseOption(opt,base){
+        const parts=base.title.split(' · ');
+        return {
+          title:parts[0]||base.title,
+          subtitle:parts.length>1?parts.slice(1).join(' · '):'',
+          icon:'user',
+        };
+      },
+    });
+  }
+}
 function updateRoleContext(){
   const host=$('#shellPanel');
   const node=host?.querySelector('.role-context');
   const markup=roleContextMarkup();
   if(node)node.outerHTML=markup;
   else if(markup&&host&&!host.hidden)insertRoleContext(host,markup);
+  enhanceEntityPickers(host?.querySelector('.role-context')||host);
 }
 window.addEventListener('companion:scope-changed',()=>{discardStalePerceptionPanelCache({unmount:false});updateRoleContext();refreshStageForScope();void loadRoomLayout();});
 window.addEventListener('companion:view-mode-changed',renderShellNavigation);
@@ -2470,6 +2523,8 @@ function paintPanel(){
   /* 面板里可能有需要挂载的工作区（记忆、模型、语义等）。
      这一步必须在 innerHTML 之后，否则容器还不存在。 */
   mountPanelWorkspaces();
+  enhanceEntityPickers(host);
+  syncActionCepCallout(lastCepPendingDetail);
   pruneStrayConfigTierShells(host);
   icons(host);
 }
@@ -2802,10 +2857,44 @@ function navigateCepCapabilitySlot(slot,panelId,slotRoute){
 }
 let cepPendingBadgeScope='';
 let cepPendingBadgeSeq=0;
-function applyCepPendingBadge(detail){
+let lastCepPendingDetail={pendingCount:0,label:'',pendingExtensionIds:[],pendingExtensionNames:[]};
+function normalizeCepPendingDetail(detail){
   const count=Math.max(0,Number(detail?.pendingCount)||0);
+  const ids=Array.isArray(detail?.pendingExtensionIds)?detail.pendingExtensionIds.filter(Boolean).map(String):[];
+  const names=Array.isArray(detail?.pendingExtensionNames)?detail.pendingExtensionNames.filter(Boolean).map(String):[];
   const label=String(detail?.label||(count?`${count} 个扩展待确认`:''));
-  for(const button of document.querySelectorAll?.('[data-shell-section="action"]')||[]){
+  return {pendingCount:count,label,pendingExtensionIds:ids,pendingExtensionNames:names};
+}
+function syncActionCepCallout(detail=lastCepPendingDetail){
+  const callout=$('#actionCepPendingCallout');
+  if(!callout)return;
+  const info=normalizeCepPendingDetail(detail);
+  if(info.pendingCount<=0){
+    callout.hidden=true;
+    callout.replaceChildren?.();
+    return;
+  }
+  const names=info.pendingExtensionNames.length?info.pendingExtensionNames:info.pendingExtensionIds;
+  const nameSummary=names.length>3
+    ?`${names.slice(0,2).join('、')} 等 ${info.pendingCount} 个`
+    :names.join('、');
+  const heading=`${info.pendingCount} 个外部插件待确认联动${nameSummary?`：${nameSummary}`:''}`;
+  callout.hidden=false;
+  callout.innerHTML=`<div class="action-cep-callout-copy">`
+    +`<span class="action-cep-callout-dot" aria-hidden="true"></span>`
+    +`<span class="action-cep-callout-text"><strong>${escapeHTML(heading)}</strong><small>前往下方「外部插件授权」查看申请项目并决定是否共享。</small></span>`
+    +`</div>`
+    +`<button type="button" class="button small action-cep-callout-btn" data-action-cep-jump>去确认 ↓</button>`;
+}
+function applyCepPendingBadge(detail){
+  const info=normalizeCepPendingDetail(detail);
+  lastCepPendingDetail=info;
+  const {pendingCount:count,label}=info;
+  const targets=[
+    ...(document.querySelectorAll?.('[data-shell-section="action"]')||[]),
+    ...(document.querySelectorAll?.('#navigationList [data-nav-tab="action"]')||[]),
+  ];
+  for(const button of targets){
     let badge=button.querySelector?.('[data-cep-pending-badge]');
     if(count>0){
       if(!badge){
@@ -2821,6 +2910,7 @@ function applyCepPendingBadge(detail){
       badge.remove();
     }
   }
+  syncActionCepCallout(info);
 }
 async function refreshCepPendingBadge(force=false){
   const target=currentPermissionTarget();
@@ -3003,6 +3093,7 @@ function renderShellNavigation(){
     syncRailTierFiltering();
     bindShellNavChrome(nav);
     window.CompanionPageMotion?.syncNavigation(nav);
+    applyCepPendingBadge(lastCepPendingDetail);
     /* 只在切换分区时将选中项带入视野，避免数据刷新打断手动滚动。
        桌面端只滚动中间的配置列表，手机端使用横向导航带。 */
     const navSelectionKey=String(shell?.section||'home');
@@ -5830,6 +5921,7 @@ function renderActionOriginal(){
   const statuses=actionDomains.map(item=>actionProviderStatus(item.provider));
   const connected=statuses.filter(item=>item.state==='connected').length;
   return `<div class="action-page" data-manifest-ready="${manifestReady}">
+    <div id="actionCepPendingCallout" class="action-cep-callout" data-action-cep-callout role="region" aria-label="外部插件待确认提醒" hidden></div>
     ${renderQzoneSection()}
     <section id="cepAuthorizationWorkspace" aria-label="外部插件授权"></section>
     <section class="action-capabilities" aria-labelledby="action-capabilities-title">
@@ -10940,7 +11032,26 @@ async function openSearchSetting(result){
   return true;
 }
 function nativePluginTitles(){
+  const dynamicTitles={};
+  const registerTitle=(pluginId,title)=>{
+    const id=typeof pluginId==='string'?pluginId.trim():'';
+    const label=typeof title==='string'?title.trim():'';
+    if(id&&label&&label!==id&&!dynamicTitles[id])dynamicTitles[id]=label;
+  };
+  for(const list of [integrationSnapshot?.extensions,integrationSnapshot?.providers,product.manifest?.extensions]){
+    if(!Array.isArray(list))continue;
+    for(const item of list){
+      registerTitle(item?.plugin_id||item?.provider_id||item?.extension_id,item?.display_name||item?.label||item?.title);
+    }
+  }
+  const services=window.CompanionCepCapabilitySlots?.getServices?.();
+  if(Array.isArray(services)){
+    for(const svc of services){
+      registerTitle(svc?.plugin_id||svc?.provider_id,svc?.display_name);
+    }
+  }
   return {
+    ...dynamicTitles,
     ...Object.fromEntries((window.CompanionExperiencePresets?.ECOSYSTEM_UPGRADE_LINKS||[])
       .filter(card=>card.actionType==='plugin_config'&&card.plugin)
       .map(card=>[card.plugin,card.badge])),
@@ -11865,6 +11976,21 @@ document.addEventListener('click',event=>{
   }
   if(el.dataset.manageTab){
     navigate('manage',el.dataset.manageTab);
+    return;
+  }
+  if(el.dataset.actionCepJump!==undefined){
+    const jumped=window.CompanionCepAuthorization?.focusPending?.();
+    if(!jumped){
+      const ws=$('#cepAuthorizationWorkspace');
+      if(ws){
+        const reduced=state.reduceMotion||matchMedia('(prefers-reduced-motion: reduce)').matches;
+        ws.scrollIntoView?.({behavior:reduced?'auto':'smooth',block:'start'});
+        ws.classList?.remove?.('is-cep-focus-pulse');
+        void ws.offsetWidth;
+        ws.classList?.add?.('is-cep-focus-pulse');
+        window.setTimeout(()=>ws.classList?.remove?.('is-cep-focus-pulse'),1700);
+      }
+    }
     return;
   }
   if(el.dataset.albumPage!==undefined){showDetail('album');return;}

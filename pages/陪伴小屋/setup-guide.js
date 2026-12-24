@@ -734,7 +734,7 @@ window.CompanionSetup = (() => {
     const connected = info.state === "connected" || info.state === "external_other";
     const summary = connected
       ? `长期记忆搭档「${info.display_name || "我会牢牢记住你"}」已连接。`
-      : "当前仅启用本插件轻量内置记忆，长期记忆与深度回忆不完整，强烈建议安装配合插件「我会牢牢记住你」（astrbot_plugin_memory_companion）。";
+      : "当前仅启用本插件轻量内置记忆，长期记忆与深度回忆不完整，强烈建议安装配合插件「我会牢牢记住你」。";
     return `<section class="mc-hint-card ${connected ? "is-ok" : "is-warn"}" data-mc-hint-card data-mc-hint-state="${escape(info.state || "missing")}"><div class="mc-hint-head"><strong class="mc-hint-title">${connected ? "长期记忆搭档已就绪" : "当前仅启用轻量内置记忆"}</strong></div><p class="mc-hint-body">${escape(summary)}</p></section>`;
   }
 

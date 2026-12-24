@@ -1645,6 +1645,23 @@ window.CompanionProduct = (() => {
     const currentLabel = role() ? roleLabel() : fallbackRole;
     if (catalog && role() && choices.length > 1) {
       root.innerHTML = `<label class="stage-role-picker"><span class="stage-role-title"><i data-lucide="house" aria-hidden="true"></i><span>${e(currentLabel)}的小屋</span></span><i class="stage-role-caret" data-lucide="chevron-down" aria-hidden="true"></i><select id="product-role" aria-label="切换人格或角色" ${loading?"disabled":""}>${choices.map(item=>`<option value="${e(roleChoiceKey(item))}" ${item.role.role_id===selected.role_id&&item.target.bot_id===selected.bot_id?"selected":""}>${e(roleLabel(item.role)+" · "+accountLabel(item.target))}</option>`).join("")}</select></label>`;
+      const roleSelect = root.querySelector("#product-role");
+      if (roleSelect && typeof window.CompanionEntityPicker?.enhanceSelect === "function") {
+        window.CompanionEntityPicker.enhanceSelect(roleSelect, {
+          mode: "label-wrapper",
+          title: "切换小屋角色",
+          subtitle: "选择要在陪伴小屋中查看和配置的角色",
+          searchPlaceholder: "搜索角色或账号名称…",
+          parseOption(opt, base) {
+            const parts = base.title.split(" · ");
+            return {
+              title: parts[0] || base.title,
+              subtitle: parts.length > 1 ? parts.slice(1).join(" · ") : "",
+              icon: "house",
+            };
+          },
+        });
+      }
       return;
     }
     root.innerHTML = `<h2 class="stage-role-title"><i data-lucide="house" aria-hidden="true"></i><span>${e(currentLabel)}的小屋</span></h2>`;

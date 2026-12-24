@@ -132,7 +132,7 @@ test("窗口切换、按项检索、键盘操作、撤销与过期保存", {skip
   const chooser = page.locator(".cep-plugin select");
   assert.deepEqual(await page.evaluate(()=>window.readRoute),["integration/permissions",
     {bot_id:"bot",target_id:"target-a",role_id:"self"}]);
-  assert.equal(await chooser.inputValue(), "");
+  assert.equal(await chooser.inputValue(), "astrbot_plugin_map_companion");
   await chooser.selectOption("astrbot_plugin_map_companion");
   for (const row of fields) {
     const node = page.locator(row.location.selector);
