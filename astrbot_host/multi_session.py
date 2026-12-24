@@ -3737,6 +3737,11 @@ class MultiHostSession:
             )
             return result
 
+    async def pending_calendar_commitments(self, event, target):
+        async with self._intake[target.target_id]:
+            _, context = await self._calendar_context(event, target)
+            return await asyncio.to_thread(self.application.calendar.pending_commitments, context)
+
     def _record_platform_names(self, event, context):
         """Record platform display names from the already authenticated native
         event. Optional derivation: any failure only costs a name, never intake."""

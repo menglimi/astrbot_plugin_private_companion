@@ -271,10 +271,19 @@
   function stateFor(person) {
     const key = keyOf(person);
     if (!states.has(key)) states.set(key, {pane: "access", drafts: {}, sections: {}, authorization: null, resetToRole: new Set(),
-      contactResetToInherit: new Set(),
+      contactResetToInherit: new Set(), openDetails: new Set(),
       settingsError: "", sectionErrors: {}, authError: "", loading: false, loaded: false, busy: false, reconciling: false, dirty: new Set(),
       nickname: person.admin_nickname || "", tier: person.identity_tier || "standard", message: "", failed: false});
     return states.get(key);
+  }
+  function bindDisclosure(state, details, key) {
+    if (!(state.openDetails instanceof Set)) state.openDetails = new Set();
+    details.open = state.openDetails.has(key);
+    details.addEventListener("toggle", () => {
+      if (details.open) state.openDetails.add(key);
+      else state.openDetails.delete(key);
+    });
+    return details;
   }
   const redraw = state => { if (current && stateFor(activePerson()) === state) render(); };
   function notify(state, message, failed = false) {
@@ -841,8 +850,7 @@
       const advanced = items.filter(item => !permissionLabels[item.capability]);
       if (advanced.length) {
         const advancedBlock = block("其他能力授权", advanced.length + " 项 · 由运行实例统一签发");
-        const details = element("details", undefined, "member-advanced-authority");
-        details.open = false;
+        const details = bindDisclosure(state, element("details", undefined, "member-advanced-authority"), "advanced-authority");
         details.append(element("summary", "展开查看全部"),
           element("p", "这里显示运行实例和拓展能力的统一授权。上方列出的窗口权限可按当前 Bot、账号、角色和成员单独配置；其他能力请使用对应入口。", "member-authority-note"));
         for (const item of advanced) details.append(advancedAuthorityRow(item));
@@ -908,13 +916,13 @@
       "关闭单项会跳过这类联系；权重只影响多个合适候选之间的选择，暂缓只作用于该类。",
       "member-block-note"));
     for (const [title, purposes] of contactPurposeGroups) {
-      const category = element("details", undefined, "member-contact-purpose-category");
+      const category = bindDisclosure(state, element("details", undefined, "member-contact-purpose-category"), "purpose-cat:" + title);
       category.append(element("summary", `${title} · ${purposes.length} 类`));
       const rows = element("div", undefined, "member-contact-purpose-list");
       for (const [name, label] of purposes) {
         const row = element("div", undefined, "member-contact-purpose-row");
         row.append(contactFieldBlock(state, name + ".enabled", label, {switchField: true}));
-        const tuning = element("details", undefined, "member-contact-purpose-tuning");
+        const tuning = bindDisclosure(state, element("details", undefined, "member-contact-purpose-tuning"), "purpose-tuning:" + name);
         tuning.append(element("summary", "细调"));
         const fields = element("div", undefined, "member-contact-purpose-tuning-fields");
         fields.append(contactFieldBlock(state, name + ".weight", "相对权重"));

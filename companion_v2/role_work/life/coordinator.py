@@ -21,6 +21,12 @@ from .timezone_policy import effective_sleep_settings
 _NEAR_WAKE_FINISH_SECONDS = 60 * 60
 _NAP_NEAR_WAKE_FINISH_SECONDS = 10 * 60
 _DEFAULT_WAKE_GRACE_MINUTES = 30
+_NOMINAL_WAKE_CUTOFF_GRACE_SECONDS = 30 * 60
+_SUSTAINED_WAKE_MIN_INTERRUPTIONS = 2
+_SUSTAINED_WAKE_MIN_SLEPT_RATIO = 0.55
+_SUSTAINED_WAKE_MIN_WALL_ELAPSED_RATIO = 0.70
+_NOMINAL_WAKE_CUTOFF_MIN_SLEPT_RATIO = 0.50
+_NAP_NOMINAL_END_MIN_SLEPT_RATIO = 0.25
 
 
 def _schedule_wake_refresh_in_storage(runtime, context, at: datetime) -> bool:
@@ -161,6 +167,11 @@ def _should_finish_sleep_on_wakeup(activity, now: datetime, *, explicit_awake: b
     target_seconds = max(60, int(target_minutes) * 60)
     remaining_seconds = (due_at - now).total_seconds() if due_at is not None else None
     nap = is_nap_activity(activity)
+    started_at = getattr(activity, "started_at", None)
+    wall_elapsed_seconds = (
+        (now - started_at).total_seconds() if isinstance(started_at, datetime) else None
+    )
+    interruptions = int(getattr(receipt, "interruptions", 0) or 0) if receipt is not None else 0
     if slept_seconds >= target_seconds:
         return True
     if not nap:
@@ -168,10 +179,34 @@ def _should_finish_sleep_on_wakeup(activity, now: datetime, *, explicit_awake: b
             return True
         if remaining_seconds is not None and remaining_seconds <= _NEAR_WAKE_FINISH_SECONDS:
             return True
+        # Break Zeno's-paradox morning limbo: pause extensions shift work.due_at
+        # forward every 30m grace cycle, which otherwise traps an actively chatting
+        # morning role in repeated sleep-resume -> sleep-interrupt loops.
+        if (
+            wall_elapsed_seconds is not None
+            and wall_elapsed_seconds >= target_seconds + _NOMINAL_WAKE_CUTOFF_GRACE_SECONDS
+            and slept_seconds >= int(target_seconds * _NOMINAL_WAKE_CUTOFF_MIN_SLEPT_RATIO)
+        ):
+            return True
+        if (
+            interruptions >= _SUSTAINED_WAKE_MIN_INTERRUPTIONS
+            and slept_seconds >= int(target_seconds * _SUSTAINED_WAKE_MIN_SLEPT_RATIO)
+            and wall_elapsed_seconds is not None
+            and wall_elapsed_seconds >= int(target_seconds * _SUSTAINED_WAKE_MIN_WALL_ELAPSED_RATIO)
+        ):
+            return True
         return False
     if slept_seconds >= int(target_seconds * 0.80):
         return True
     if remaining_seconds is not None and remaining_seconds <= _NAP_NEAR_WAKE_FINISH_SECONDS:
+        return True
+    if interruptions >= _SUSTAINED_WAKE_MIN_INTERRUPTIONS:
+        return True
+    if (
+        wall_elapsed_seconds is not None
+        and wall_elapsed_seconds >= target_seconds
+        and slept_seconds >= int(target_seconds * _NAP_NOMINAL_END_MIN_SLEPT_RATIO)
+    ):
         return True
     return False
 
