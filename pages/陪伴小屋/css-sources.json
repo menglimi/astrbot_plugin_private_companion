@@ -26,6 +26,7 @@
   "laya-control-center.css",
   "action-page.css",
   "cep-authorization.css",
+  "cep-capability-slots.css",
   "home.css",
   "models-page.css",
   "pricing-workbench.css",

@@ -57,13 +57,56 @@
   const permissions = groups.flatMap(group => group.items);
   const rootSelector = '#cepAuthorizationWorkspace';
   const path = 'integration/permissions';
-  const extensionNames = {
-    astrbot_plugin_map_companion: '陪伴地图',
-  };
+  const servicesPath = 'integration/services';
+  const SERVICE_TYPE_LABELS = Object.freeze({
+    'web.fetch_article': '网页正文读取',
+    'audio.transcribe': '音频转写',
+  });
   let active = null;
 
-  function displayExtensionName(extensionId) {
-    return extensionNames[extensionId] || extensionId;
+  function displayExtensionName(entry) {
+    if (entry && typeof entry === 'object') {
+      const name = typeof entry.display_name === 'string' ? entry.display_name.trim() : '';
+      if (name) return name;
+      return String(entry.extension_id || '');
+    }
+    return String(entry || '');
+  }
+
+  function serviceTypeLabel(serviceType) {
+    const key = String(serviceType || '').trim();
+    return window.CompanionCepCapabilitySlots?.serviceTypeLabel?.(key)
+      || SERVICE_TYPE_LABELS[key]
+      || key
+      || '能力服务';
+  }
+
+  function normalizeServicesList(list) {
+    if (!Array.isArray(list)) return [];
+    return list
+      .filter(item => item && typeof item === 'object' && item.service_type && item.provider_id)
+      .map(item => ({
+        service_type: String(item.service_type).trim(),
+        provider_id: String(item.provider_id).trim(),
+        plugin_id: String(item.plugin_id || '').trim(),
+        display_name: String(item.display_name || item.provider_id).trim(),
+        priority: Number.isFinite(Number(item.priority)) ? Number(item.priority) : 0,
+        enabled: item.enabled !== false,
+        active: item.active !== false,
+      }));
+  }
+
+  function emitServicesUpdated(services) {
+    if (typeof window === 'undefined' || typeof window.dispatchEvent !== 'function') return;
+    const detail = {services: services.map(item => ({...item}))};
+    try {
+      const event = typeof CustomEvent === 'function'
+        ? new CustomEvent('companion:cep-services-updated', {detail})
+        : Object.assign(new Event('companion:cep-services-updated'), {detail});
+      window.dispatchEvent(event);
+    } catch {
+      /* Ignore synthetic environments without CustomEvent/Event constructors. */
+    }
   }
 
   function recommendedFor(entry) {
@@ -234,6 +277,105 @@
     const reset = button(footer, '还原选择');
     const save = button(footer, '保存授权', 'primary');
 
+    // Lower section: Host-level stateless utility service grants (clearly separated from private-window grants above)
+    let servicesList = normalizeServicesList(window.CompanionCepCapabilitySlots?.getServices?.());
+    let serviceBusyKey = '';
+    let serviceMessage = '';
+    let serviceMessageTone = 'neutral';
+    const servicesSection = make(root, 'section', 'cep-services-section');
+    servicesSection.dataset.cepServicesSection = '';
+    servicesSection.setAttribute('aria-label', '能力服务联动');
+    servicesSection.hidden = true;
+    const servicesHead = make(servicesSection, 'div', 'cep-services-head');
+    const servicesTitleWrap = make(servicesHead, 'div', 'cep-services-title-wrap');
+    make(servicesTitleWrap, 'h4', '', '能力服务联动');
+    make(servicesTitleWrap, 'span', 'cep-tier-badge cep-tier-badge--ok', '无状态工具 · 可一键暂停');
+    const servicesCount = make(servicesHead, 'span', 'cep-group-count');
+    make(servicesSection, 'p', 'cep-services-intro', '以下为已安装插件提供的无状态工具能力（不读取私聊记录或角色档案）。关闭后立即停用联动，自动回退小屋内置逻辑。');
+    const servicesStatus = make(servicesSection, 'p', 'cep-service-status');
+    servicesStatus.setAttribute('role', 'status');
+    servicesStatus.setAttribute('aria-live', 'polite');
+    servicesStatus.hidden = true;
+    const servicesRows = make(servicesSection, 'div', 'cep-services-list');
+
+    function renderServices() {
+      if (lifetime.signal.aborted) return;
+      if (!servicesList.length) {
+        servicesSection.hidden = true;
+        servicesRows.replaceChildren();
+        return;
+      }
+      servicesSection.hidden = false;
+      const enabledCount = servicesList.filter(item => item.enabled && item.active).length;
+      servicesCount.textContent = enabledCount + ' / ' + servicesList.length + ' 已开启';
+      servicesStatus.hidden = !serviceMessage;
+      servicesStatus.dataset.tone = serviceMessageTone;
+      servicesStatus.textContent = serviceMessage;
+      servicesRows.replaceChildren();
+      for (const svc of servicesList) {
+        const key = svc.service_type + '::' + svc.provider_id;
+        const row = make(servicesRows, 'button', 'cep-service-row');
+        row.type = 'button';
+        row.setAttribute('role', 'switch');
+        row.setAttribute('aria-checked', String(svc.enabled));
+        row.setAttribute('aria-label', svc.display_name + ' · ' + serviceTypeLabel(svc.service_type));
+        row.dataset.cepServiceType = svc.service_type;
+        row.dataset.cepProviderId = svc.provider_id;
+        const disabled = !svc.active || serviceBusyKey === key || typeof api !== 'function';
+        row.disabled = disabled;
+        row.setAttribute('aria-disabled', String(disabled));
+        const meta = make(row, 'span', 'cep-service-meta');
+        const nameRow = make(meta, 'span', 'cep-service-name-row');
+        make(nameRow, 'span', 'cep-service-name', svc.display_name);
+        make(nameRow, 'span', 'cep-service-type', serviceTypeLabel(svc.service_type));
+        make(meta, 'span', 'cep-service-sub', !svc.active
+          ? '服务当前未激活'
+          : (svc.enabled ? '已开启宿主联动，点击可立即暂停' : '已暂停宿主联动，点击可恢复开启'));
+        const sw = make(row, 'span', 'cep-switch');
+        sw.setAttribute('aria-hidden', 'true');
+        on(row, 'click', () => {
+          void toggleService(svc, key);
+        });
+      }
+    }
+
+    async function toggleService(svc, key) {
+      if (lifetime.signal.aborted || serviceBusyKey || typeof api !== 'function' || !svc.active) return;
+      const nextEnabled = !svc.enabled;
+      serviceBusyKey = key;
+      serviceMessage = '';
+      renderServices();
+      try {
+        const res = await api('POST', servicesPath, {
+          service_type: svc.service_type,
+          provider_id: svc.provider_id,
+          enabled: nextEnabled,
+        });
+        if (lifetime.signal.aborted) return;
+        if (Array.isArray(res?.services)) {
+          servicesList = normalizeServicesList(res.services);
+        } else {
+          const updated = res?.service || {...svc, enabled: nextEnabled};
+          servicesList = servicesList.map(item =>
+            (item.service_type === svc.service_type && item.provider_id === svc.provider_id)
+              ? {...item, enabled: updated.enabled !== false, active: updated.active !== false}
+              : item
+          );
+        }
+        serviceBusyKey = '';
+        serviceMessage = svc.display_name + '（' + serviceTypeLabel(svc.service_type) + '）已' + (nextEnabled ? '开启联动。' : '暂停联动。');
+        serviceMessageTone = nextEnabled ? 'ok' : 'warn';
+        renderServices();
+        emitServicesUpdated(servicesList);
+      } catch {
+        if (lifetime.signal.aborted) return;
+        serviceBusyKey = '';
+        serviceMessage = '未能更新服务联动状态，请稍后重试。';
+        serviceMessageTone = 'warn';
+        renderServices();
+      }
+    }
+
     function install(data, selected, written) {
       if (!data?.context_key || !Array.isArray(data.extensions)) throw new Error('permissions unavailable');
       const previous = snapshot;
@@ -241,7 +383,7 @@
       chooser.replaceChildren();
       chooser.add(new Option(data.extensions.length ? '请选择扩展' : '尚无可用扩展', ''));
       for (const entry of data.extensions) {
-        const name = displayExtensionName(entry.extension_id);
+        const name = displayExtensionName(entry);
         chooser.add(new Option(name + (entry.connected ? '' : '（已断开）'), entry.extension_id));
         const saved = previous?.extensions.find(row => row.extension_id === entry.extension_id);
         if (!written || selected === entry.extension_id || saved?.edit_token !== entry.edit_token) {
@@ -255,6 +397,10 @@
       } else {
         const connected = data.extensions.filter(row => row.connected);
         if (connected.length === 1) chooser.value = connected[0].extension_id;
+      }
+      if (Array.isArray(data.services)) {
+        servicesList = normalizeServicesList(data.services);
+        renderServices();
       }
       emitPermissionsSummary(data);
     }
@@ -374,6 +520,14 @@
       local.set(chooser.value, new Set());
       render('保存后，这个扩展将无法再访问此窗口。');
     });
+    on(window, 'companion:cep-services-updated', event => {
+      if (lifetime.signal.aborted) return;
+      const incoming = event?.detail?.services;
+      if (Array.isArray(incoming)) {
+        servicesList = normalizeServicesList(incoming);
+        renderServices();
+      }
+    });
     on(window, 'companion:scope-changed', () => {
       if (!current()) {
         lifetime.abort();
@@ -381,6 +535,7 @@
       }
     });
     render();
+    renderServices();
     if (target) return sync();
   }
 
