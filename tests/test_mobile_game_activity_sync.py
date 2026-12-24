@@ -15,7 +15,9 @@ from tests import test_astrbot_staging_host as host_support  # noqa: F401
 from astrbot_host.activity_events import publish_activity
 from astrbot_host.extension_bus import CompanionExtensionBus
 from astrbot_host.integration_registry import UnifiedCompanionExtensionAPI
-from astrbot_host.mobile_game import MobileGameBridge
+from astrbot_host.mobile_game import MobileGameBridge, shared_mobile_game_bridge
+from astrbot_host.mobile_together import MobileTogetherBridge, shared_mobile_together_bridge
+from astrbot_host.native_extensions.service import NativeService
 from astrbot_host.native_extensions.reality.mobile_gateway import (
     MobileGatewayMixin,
     _MobileRequestState,
@@ -582,6 +584,241 @@ class MobileGameActivitySyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res["revision"], 1)
         self.assertEqual(len(self.events), 2)
         self.assertEqual(self.events[1]["phase"], "end")
+
+
+class SplitFacadeMobileGameBridgeTests(unittest.IsolatedAsyncioTestCase):
+    """Regression coverage against split-brain MobileGameBridge / MobileTogetherBridge across facades."""
+
+    def setUp(self):
+        together_support.MobileTogetherBridgeTests.setUp(self)
+        self.events: list[dict] = []
+        self.spatial_activity: dict | None = None
+        self.alive_rooms: set[str] = set()
+        self.ext_api = SimpleNamespace(
+            mobile_status=lambda *, via_mobile_gateway=False: {
+                "available": True,
+                "enabled": True,
+                "running": True,
+                "ready": True,
+                "blockers": [],
+                "games": [
+                    {"game_type": "neon_snake", "label": "光轮贪吃蛇", "title": "光轮贪吃蛇", "enabled": True},
+                    {"game_type": "gomoku", "label": "五子棋", "title": "五子棋", "enabled": True},
+                ],
+            },
+            mobile_create_room=AsyncMock(return_value={
+                "url": "http://127.0.0.1:6332/room/tok-split-1?visitor_token=v-1",
+                "room_id": "room-split-1",
+                "game_type": "neon_snake",
+                "game_title": "光轮贪吃蛇",
+                "reused_room": False,
+                "switched_game": False,
+            }),
+            mobile_close_room=AsyncMock(return_value={"ok": True, "closed": True}),
+            active_mobile_room_ids=lambda: set(self.alive_rooms),
+            local_base_url=lambda: "http://127.0.0.1:6332",
+        )
+
+    def tearDown(self):
+        bridge = getattr(self.controller, "_shared_mobile_game_bridge", None)
+        if bridge is not None:
+            bridge._cancel_reconciler()
+        together_support.MobileTogetherBridgeTests.tearDown(self)
+
+    def _on_activity(self, payload: dict) -> None:
+        item = dict(payload)
+        self.events.append(item)
+        if item.get("phase") == "end" or item.get("active") is False:
+            self.spatial_activity = None
+        else:
+            self.spatial_activity = item
+
+    async def _drain_bus(self) -> None:
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+
+    async def test_v2_host_api_created_before_claim_facade_shares_bridge_and_ends_match(self):
+        # Instance B path: NativeService.v2_host_api() constructed BEFORE main.py claim=True
+        service = NativeService()
+        service.controller = self.controller
+        host_api = service.v2_host_api()
+
+        # Instance A path: public facade constructed with claim=True (main.py:418)
+        public_api = UnifiedCompanionExtensionAPI(self.controller, claim=True)
+        secondary_api = UnifiedCompanionExtensionAPI(self.controller, claim=False)
+
+        self.assertIsNot(host_api, public_api)
+        self.assertIs(host_api._mobile_game, public_api._mobile_game)
+        self.assertIs(secondary_api._mobile_game, public_api._mobile_game)
+        self.assertIs(host_api._mobile_together, public_api._mobile_together)
+        self.assertIs(secondary_api._mobile_together, public_api._mobile_together)
+
+        public_api._extension_bus.events.subscribe("activity.interaction", self._on_activity)
+        provider_token = public_api.register_mobile_game_provider(GAME_PROVIDER_ID, self.ext_api)
+
+        # 1. Create via Instance B (v2_host_api) -> notify game_switched & game_finished via Instance A
+        self.alive_rooms.add("room-split-1")
+        created = await host_api.companion_v2_mobile_game_create(
+            TOKEN, "req-split-1", "neon_snake", via_mobile_gateway=True
+        )
+        await self._drain_bus()
+        self.assertEqual(created["result"]["room_id"], "room-split-1")
+        self.assertIsNotNone(self.spatial_activity)
+        self.assertEqual(self.spatial_activity["phase"], "start")
+        self.assertEqual(self.spatial_activity["activity_label"], "光轮贪吃蛇")
+
+        switched = public_api.notify_mobile_game_event(
+            "game_switched",
+            {"room_id": "room-split-1", "game_type": "gomoku", "game_title": "五子棋"},
+        )
+        await self._drain_bus()
+        self.assertTrue(switched["ok"])
+        self.assertTrue(switched["updated"])
+        self.assertEqual(switched["revision"], 1)
+        self.assertIsNotNone(self.spatial_activity)
+        self.assertEqual(self.spatial_activity["game_type"], "gomoku")
+        self.assertEqual(self.spatial_activity["activity_label"], "五子棋")
+
+        finished = public_api.notify_mobile_game_event(
+            "game_finished",
+            {
+                "room_id": "room-split-1",
+                "user_id": "mobile:12345",
+                "result": {"outcome": "human_win", "moves": 19},
+            },
+        )
+        await self._drain_bus()
+        self.assertTrue(finished["ok"])
+        self.assertTrue(finished["ended"])
+        self.assertEqual(finished["revision"], 2)
+        self.assertIsNone(self.spatial_activity)
+        self.assertEqual(self.events[-1]["phase"], "end")
+        self.assertEqual(self.events[-1]["revision"], 2)
+        self.assertFalse(self.events[-1]["active"])
+        self.assertFalse(self.events[-1]["co_present"])
+
+        # 2. Create second match via Instance B -> notify room_destroyed via Instance A
+        self.ext_api.mobile_create_room.return_value = {
+            "url": "http://127.0.0.1:6332/room/tok-split-2?visitor_token=v-2",
+            "room_id": "room-split-2",
+            "game_type": "neon_snake",
+            "game_title": "光轮贪吃蛇",
+            "reused_room": False,
+            "switched_game": False,
+        }
+        self.alive_rooms.add("room-split-2")
+        await host_api.companion_v2_mobile_game_create(
+            TOKEN, "req-split-2", "neon_snake", via_mobile_gateway=True
+        )
+        await self._drain_bus()
+        self.assertIsNotNone(self.spatial_activity)
+
+        destroyed = public_api.notify_mobile_game_event(
+            "room_destroyed",
+            {"room_id": "room-split-2", "reason": "direct_leave"},
+        )
+        await self._drain_bus()
+        self.assertTrue(destroyed["ok"])
+        self.assertTrue(destroyed["ended"])
+        self.assertEqual(destroyed["revision"], 1)
+        self.assertIsNone(self.spatial_activity)
+        self.assertEqual(self.events[-1]["phase"], "end")
+        self.assertEqual(self.events[-1]["result"]["reason"], "direct_leave")
+
+        # 3. Provider unregister & close_extensions on Instance A flush matches created via Instance B
+        self.ext_api.mobile_create_room.return_value = {
+            "url": "http://127.0.0.1:6332/room/tok-split-3?visitor_token=v-3",
+            "room_id": "room-split-3",
+            "game_type": "neon_snake",
+            "game_title": "光轮贪吃蛇",
+            "reused_room": False,
+            "switched_game": False,
+        }
+        await host_api.companion_v2_mobile_game_create(
+            TOKEN, "req-split-3", "neon_snake", via_mobile_gateway=True
+        )
+        await self._drain_bus()
+        self.assertIsNotNone(self.spatial_activity)
+
+        self.assertTrue(public_api.unregister_mobile_game_provider(provider_token))
+        await self._drain_bus()
+        self.assertIsNone(self.spatial_activity)
+        self.assertEqual(self.events[-1]["result"]["reason"], "provider_unregistered")
+
+        provider_token = public_api.register_mobile_game_provider(GAME_PROVIDER_ID, self.ext_api)
+        self.ext_api.mobile_create_room.return_value = {
+            "url": "http://127.0.0.1:6332/room/tok-split-4?visitor_token=v-4",
+            "room_id": "room-split-4",
+            "game_type": "neon_snake",
+            "game_title": "光轮贪吃蛇",
+            "reused_room": False,
+            "switched_game": False,
+        }
+        await host_api.companion_v2_mobile_game_create(
+            TOKEN, "req-split-4", "neon_snake", via_mobile_gateway=True
+        )
+        await self._drain_bus()
+        self.assertIsNotNone(self.spatial_activity)
+
+        public_api.close_extensions()
+        self.assertIsNone(self.spatial_activity)
+        self.assertEqual(self.events[-1]["phase"], "end")
+        self.assertEqual(self.events[-1]["room_id"], "room-split-4")
+        self.assertEqual(self.events[-1]["result"]["reason"], "host_shutdown")
+
+    async def test_production_order_v2_host_api_reuses_canonical_facade_and_bridges(self):
+        # Production startup order: main.py creates claim=True first, then NativeService calls v2_host_api()
+        public_api = UnifiedCompanionExtensionAPI(self.controller, claim=True)
+        service = NativeService()
+        service.controller = self.controller
+        host_api = service.v2_host_api()
+        secondary_api = UnifiedCompanionExtensionAPI(self.controller, claim=False)
+
+        self.assertIs(host_api, public_api)
+        self.assertIs(host_api._mobile_game, public_api._mobile_game)
+        self.assertIs(secondary_api._mobile_game, public_api._mobile_game)
+        self.assertIs(host_api._mobile_together, public_api._mobile_together)
+        self.assertIs(secondary_api._mobile_together, public_api._mobile_together)
+
+        public_api._extension_bus.events.subscribe("activity.interaction", self._on_activity)
+        public_api.register_mobile_game_provider(GAME_PROVIDER_ID, self.ext_api)
+
+        self.alive_rooms.add("room-split-1")
+        await host_api.companion_v2_mobile_game_create(
+            TOKEN, "req-prod-1", "neon_snake", via_mobile_gateway=True
+        )
+        await self._drain_bus()
+        self.assertIsNotNone(self.spatial_activity)
+
+        ended = public_api.notify_mobile_game_event("room_destroyed", {"room_id": "room-split-1"})
+        await self._drain_bus()
+        self.assertTrue(ended["ok"])
+        self.assertTrue(ended["ended"])
+        self.assertEqual(ended["revision"], 1)
+        self.assertIsNone(self.spatial_activity)
+
+    def test_shared_bridges_isolate_distinct_controllers_and_support_slotted_controllers(self):
+        other_controller = SimpleNamespace(context=self.controller.context, _terminated=False)
+        api_a = UnifiedCompanionExtensionAPI(self.controller, claim=True)
+        api_b = UnifiedCompanionExtensionAPI(other_controller, claim=False)
+        self.assertIsNot(api_a._mobile_game, api_b._mobile_game)
+        self.assertIsNot(api_a._mobile_together, api_b._mobile_together)
+
+        class _SlottedController:
+            __slots__ = ("context", "__weakref__")
+
+            def __init__(self, ctx):
+                self.context = ctx
+
+        slotted = _SlottedController(self.controller.context)
+        g1 = shared_mobile_game_bridge(slotted)
+        g2 = shared_mobile_game_bridge(slotted)
+        t1 = shared_mobile_together_bridge(slotted)
+        t2 = shared_mobile_together_bridge(slotted)
+        self.assertIsInstance(g1, MobileGameBridge)
+        self.assertIs(g1, g2)
+        self.assertIsInstance(t1, MobileTogetherBridge)
+        self.assertIs(t1, t2)
 
 
 if __name__ == "__main__":

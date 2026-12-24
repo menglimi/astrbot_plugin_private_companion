@@ -21,6 +21,9 @@ from .activity_events import publish_activity
 from .mobile_together import MobileTogetherBridge, REQUEST_ID
 
 _LOG = logging.getLogger(__name__)
+_MOBILE_GAME_BRIDGE_ATTR = "_shared_mobile_game_bridge"
+_SHARED_BRIDGE_LOCK = threading.Lock()
+_SHARED_BRIDGE_FALLBACK: weakref.WeakKeyDictionary[Any, "MobileGameBridge"] = weakref.WeakKeyDictionary()
 _GAME_TYPE_RE = re.compile(r"^[a-z0-9_]{1,80}$")
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _MAX_GAMES = 128
@@ -1306,3 +1309,28 @@ class MobileGameBridge(MobileTogetherBridge):
             provider=provider,
         )
         return response
+
+
+def shared_mobile_game_bridge(controller: Any) -> MobileGameBridge:
+    """Return the single canonical MobileGameBridge bound to ``controller``."""
+    if controller is None:
+        return MobileGameBridge(controller)
+    with _SHARED_BRIDGE_LOCK:
+        existing = getattr(controller, _MOBILE_GAME_BRIDGE_ATTR, None)
+        if isinstance(existing, MobileGameBridge) and existing.controller is controller:
+            return existing
+        try:
+            fallback = _SHARED_BRIDGE_FALLBACK.get(controller)
+        except TypeError:
+            fallback = None
+        if isinstance(fallback, MobileGameBridge) and fallback.controller is controller:
+            return fallback
+        bridge = MobileGameBridge(controller)
+        try:
+            setattr(controller, _MOBILE_GAME_BRIDGE_ATTR, bridge)
+        except Exception:
+            try:
+                _SHARED_BRIDGE_FALLBACK[controller] = bridge
+            except TypeError:
+                pass
+        return bridge

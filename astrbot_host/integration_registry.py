@@ -455,10 +455,10 @@ class UnifiedCompanionExtensionAPI:
     def __init__(self, controller, *, claim=False, host_grant_authority=None):
         self.controller = controller
         self._memory_page = MemoryPageAPI(controller)
-        from .mobile_together import MobileTogetherBridge
-        self._mobile_together = MobileTogetherBridge(controller)
-        from .mobile_game import MobileGameBridge
-        self._mobile_game = MobileGameBridge(controller)
+        from .mobile_together import shared_mobile_together_bridge
+        self._mobile_together = shared_mobile_together_bridge(controller)
+        from .mobile_game import shared_mobile_game_bridge
+        self._mobile_game = shared_mobile_game_bridge(controller)
         from .native_extensions.reality.host_context import RealityHostContext
         from .native_extensions.reality.host_delivery import RealityHostDelivery
         self._reality_context = RealityHostContext(controller, self._mobile_together)
@@ -521,6 +521,11 @@ class UnifiedCompanionExtensionAPI:
         )
         if claim:
             self._sync_host_configured_extension_grants(authority)
+            if self.controller is not None and not getattr(self.controller, "_terminated", False):
+                try:
+                    setattr(self.controller, "_canonical_extension_api", self)
+                except Exception:
+                    pass
 
     def _sync_host_configured_extension_grants(self, authority: Any) -> None:
         """Apply optional host-configured CEP v2 account grants owned by the controller."""
