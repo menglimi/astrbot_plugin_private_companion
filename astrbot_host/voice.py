@@ -44,6 +44,7 @@ from .fish_audio import (
     DEFAULT_STREAM_READ_IDLE_TIMEOUT_SECONDS,
     S3ProHTTPError,
     StreamReadIdleTimeoutError,
+    TTSUnexpectedContentError,
     fish_provider_model,
     normalize_fish_emotion_cues,
     provider_model_name,
@@ -457,7 +458,9 @@ _PRE_SUBMIT_ERRORS = frozenset({
     "ConnectTimeout", "ConnectError", "ClientConnectorError", "ConnectionTimeoutError",
     "ConnectionRefusedError", "PoolTimeout",
 })
-_FAILOVER_HTTP_STATUSES = frozenset({401, 402, 403, 404, 408, 429, 500, 502, 503, 504})
+_FAILOVER_HTTP_STATUSES = frozenset({
+    401, 402, 403, 404, 408, 429, 500, 502, 503, 504, 520, 522, 524,
+})
 _FAILOVER_TRANSPORT_ERRORS = frozenset({
     "ReadTimeout", "WriteTimeout", "RemoteProtocolError", "ReadError",
     "StreamReadIdleTimeoutError", "ServerDisconnectedError", "ClientPayloadError",
@@ -513,10 +516,14 @@ def _is_tts_quota_exhaustion(error: BaseException, *, http_status: int | None = 
     status = _http_status_code(error) if http_status is None else http_status
     if status == 402:
         return True
-    detail = str(error or "")
+    parts = [str(error or "")]
+    snippet = getattr(error, "body_snippet", "")
+    if isinstance(snippet, str) and snippet and snippet not in parts[0]:
+        parts.append(snippet)
+    detail = " ".join(p for p in parts if p).strip()
     if not detail:
         return False
-    if status in (None, 401, 403, 429):
+    if isinstance(error, TTSUnexpectedContentError) or status in (None, 401, 403, 429):
         return bool(_TTS_QUOTA_EXHAUSTION_RE.search(detail))
     return False
 
@@ -675,12 +682,14 @@ def _can_failover_provider(error: BaseException, *, http_status: int | None = No
     """Whether a failed provider may cleanly fail over to the NEXT different backup provider.
 
     Decoupled from same-provider retry: explicit non-2xx upstream HTTP rejections
-    (e.g. 401/402/403/404/408/429/5xx) and transport/timeout failures should move to
-    a different configured backup provider rather than starving the entire failover
-    chain, while local/business errors (e.g. ValueError, JSONDecodeError, disk I/O)
-    must not blindly fail over.
+    (e.g. 401/402/403/404/408/429/5xx/520/522/524), HTTP 200 relay non-audio JSON errors,
+    and transport/timeout failures should move to a different configured backup provider
+    rather than starving the entire failover chain, while local/business errors
+    (e.g. ValueError, JSONDecodeError, disk I/O) must not blindly fail over.
     """
     if _can_retry_connection(error):
+        return True
+    if isinstance(error, TTSUnexpectedContentError):
         return True
     status = _http_status_code(error) if http_status is None else http_status
     if status in _FAILOVER_HTTP_STATUSES:
@@ -1755,7 +1764,14 @@ class NativeVoiceReply:
                             elapsed_ms,
                         )
                     break
-                if not switched_from_failure:
+                if isinstance(failure_report, dict) and not failure_report.get("error_type"):
+                    failure_report.update(
+                        error_type="EmptyAudioPayload",
+                        attempts=attempts,
+                        stage="synthesis",
+                        provider_id=cand_id or "default",
+                    )
+                if not singing and attempt_index < len(candidates):
                     elapsed_ms = int((perf_counter() - started) * 1000)
                     logger.warning(
                         "[CompanionV2] 语音合成未返回有效音频，尝试下一个备选 provider_id=%s elapsed_ms=%d",
