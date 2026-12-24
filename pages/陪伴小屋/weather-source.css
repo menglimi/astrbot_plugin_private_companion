@@ -1,4 +1,4 @@
-.weather-source-settings { padding-block: calc(var(--sp-1) * 1.5) calc(var(--sp-3) * 1.5); border-bottom: 1px solid var(--t-line); }
+.weather-source-settings { padding-block: calc(var(--sp-1) * 1.5) calc(var(--sp-3) * 1.5); border-bottom: 1px solid var(--t-line); container-type: inline-size; container-name: weather-source; }
 .weather-source-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--sp-3); margin-bottom: var(--sp-4); }
 .weather-source-heading h4 { margin: 0 0 calc(var(--sp-1) * 1.5); font-size: var(--fs-lead); }
 .weather-source-heading p, .weather-source-footer p { margin: 0; color: var(--t-text-soft); font-size: var(--fs-micro); line-height: 1.6; }
@@ -42,6 +42,9 @@
 .weather-source-footer { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-4); margin-top: calc(var(--sp-3) * 1.5); }
 .weather-source-footer p { max-width: 420px; }
 .weather-source-footer .native-perception-actions { flex-wrap: wrap; flex-shrink: 0; }
+@container weather-source (max-width: 480px) {
+  .weather-source-grid, .weather-source-auth-options, .weather-source-signed-grid { grid-template-columns: minmax(0, 1fr); }
+}
 @media (max-width: 640px) {
   .weather-source-heading, .weather-source-footer, .weather-source-auth-heading { flex-direction: column; align-items: stretch; }
   .weather-source-grid, .weather-source-auth-options, .weather-source-signed-grid { grid-template-columns: minmax(0, 1fr); }

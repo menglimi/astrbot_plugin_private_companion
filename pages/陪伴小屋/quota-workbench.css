@@ -2318,6 +2318,18 @@
   }
 }
 
+@media (max-width: 760px), (pointer: coarse) {
+  .qw-unit-switch button {
+    min-height: 40px;
+    min-width: 40px;
+  }
+  .qw-threshold-trigger {
+    min-height: 40px;
+    min-width: 40px;
+    padding: var(--sp-1) var(--sp-2);
+  }
+}
+
 @media (max-width: 560px) {
   .qw-hero,
   .qw-awareness-panel {

@@ -1018,9 +1018,12 @@
 .maint-source-tabs button > span { overflow: hidden; color: var(--t-text-strong); font-size:var(--fs-micro); font-weight: 650; text-overflow: ellipsis; white-space: nowrap; }
 .maint-source-tabs button > small { padding:2px var(--sp-1); border-radius:var(--r-2xs); color: var(--t-warn-ink); background: var(--t-warn-quiet); font-size:var(--fs-micro); white-space: nowrap; }
 .maint-source-tabs button > small[data-state="已连接"] { color: var(--t-ok-ink); background: var(--t-ok-quiet); }
-.maint-token-source-note { display: flex; align-items: flex-start; gap:var(--sp-2); padding:var(--sp-2) var(--sp-2); border-left: 2px solid var(--t-ok-ink); color: var(--t-text-soft); background: color-mix(in srgb, var(--t-ok-ink) 7%, var(--t-surface)); font-size:var(--fs-micro); line-height: 1.5; }
+.maint-external-source { display: grid; gap: var(--sp-3); min-width: 0; max-width: 100%; }
+.maint-external-source > * { min-width: 0; max-width: 100%; }
+.maint-token-source-note { display: flex; align-items: flex-start; gap:var(--sp-2); min-width: 0; max-width: 100%; padding:var(--sp-2) var(--sp-2); border-left: 2px solid var(--t-ok-ink); color: var(--t-text-soft); background: color-mix(in srgb, var(--t-ok-ink) 7%, var(--t-surface)); font-size:var(--fs-micro); line-height: 1.5; }
+.maint-token-source-note > span { min-width: 0; overflow-wrap: anywhere; }
 .maint-token-source-note svg { flex: 0 0 auto; width: 13px; height: 13px; margin-top:1px; color: var(--t-ok-ink); }
-.maint-memory-linkage { display:grid; gap:var(--sp-2); padding:var(--sp-3); border:1px solid var(--t-line); border-radius:var(--r-sm); background:var(--t-surface); }
+.maint-memory-linkage { display:grid; gap:var(--sp-2); min-width:0; max-width:100%; box-sizing:border-box; padding:var(--sp-3); border:1px solid var(--t-line); border-radius:var(--r-sm); background:var(--t-surface); }
 .maint-memory-linkage > div { display:grid; gap:2px; }
 .maint-memory-linkage strong { color:var(--t-text-strong); font-size:var(--fs-tiny); }
 .maint-memory-linkage span { color:var(--t-text-faint); font-size:var(--fs-micro); }

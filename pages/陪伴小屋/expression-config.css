@@ -120,7 +120,7 @@
 .reply-preview-placements.is-sequence{align-items:center}
 .reply-preview-position-arrow{flex:none;color:var(--t-text-faint);font-size:var(--fs-micro);line-height:1}
 .reply-preview-position-tag.is-text{border-color:color-mix(in srgb,var(--t-accent) 28%,var(--t-line));background:var(--t-surface-soft);color:var(--t-accent-ink)}
-.reply-preview-position-tag.is-unavailable{border-style:dashed;opacity:.72}
+.reply-preview-position-tag.is-unavailable{border-style:dashed;color:var(--t-text-soft)}
 .reply-preview-placements.is-protection-note{margin-top:var(--sp-1)}
 .reply-preview-position-tag{display:inline-flex;align-items:center;max-width:100%;min-height:23px;padding:2px var(--sp-2);border:1px solid var(--t-line);border-radius:var(--r-xs);background:var(--t-surface-soft);color:var(--t-text-soft);font-size:var(--fs-micro);line-height:1.4;overflow-wrap:anywhere}
 .reply-preview-position-tag.is-quote{border-color:color-mix(in srgb,var(--t-accent) 34%,var(--t-line));background:var(--t-accent-quiet);color:var(--t-accent-ink)}
@@ -169,4 +169,7 @@
   .expression-reaction-workspace .semantic-flags,
   .expression-reaction-workspace .semantic-providers{grid-template-columns:minmax(0,1fr)}
   .expression-reaction-workspace .semantic-list{grid-template-columns:repeat(auto-fill,minmax(min(160px,100%),1fr))}
+}
+@container expression-modules (max-width:420px) {
+  .expression-module-panels .wb-section-nav{grid-template-columns:minmax(0,1fr)}
 }

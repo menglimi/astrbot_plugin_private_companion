@@ -4,7 +4,7 @@
 .ap-section{display:grid;gap:var(--sp-4);min-width:0}
 .ap-section-head{display:grid;grid-template-columns:30px minmax(0,1fr) auto;align-items:center;gap:var(--sp-3);min-width:0}
 .ap-section-number{display:grid;place-items:center;width:28px;height:28px;border-radius:var(--r-sm);background:var(--t-ok);color:var(--t-text-invert);font-size:var(--fs-tiny);font-weight:700}
-.ap-section-number.amber{background:var(--t-warn);color:var(--t-text-invert)}
+.ap-section-number.amber{background:var(--t-warn-ink);color:var(--t-text-invert)}
 .ap-section-copy{display:grid;gap:var(--sp-1);min-width:0}
 .ap-section-copy h2{margin:0;color:var(--t-text-strong);font-family:var(--skin-heading-font,inherit);font-size:var(--fs-head);font-weight:600;line-height:1.35}
 .ap-section-copy small{color:var(--t-text-faint);font-size:var(--fs-tiny);line-height:1.65}

@@ -10,9 +10,9 @@ const REPO_ROOT = path.resolve(__dirname, "..");
 const PAGE_DIR = path.join(REPO_ROOT, "pages", "陪伴小屋");
 const readPage = name => fs.readFileSync(path.join(PAGE_DIR, name), "utf8");
 
-test("models-page exposes Google Gemini Decision (gemini-decision-1) and image.prompt_authoring", () => {
+test("models-page exposes Gemini Decision (Google) and image.prompt_authoring", () => {
   const src = readPage("models-page.js");
-  assert.match(src, /\["gemini_decision",\s*"Google Gemini Decision \(gemini-decision-1\)"\]/);
+  assert.match(src, /\["gemini_decision",\s*"Gemini Decision \(Google\)"\]/);
   assert.match(src, /https:\/\/generativelanguage\.googleapis\.com\/v1beta\/decisions/);
   assert.match(src, /x-goog-api-key/);
   assert.match(src, /\["image\.prompt_authoring",\s*"文生图文案与提示词润色"/);
