@@ -18,6 +18,9 @@ from companion_v2.conversation.foreground import (BackgroundPromptTrigger, Contr
 from companion_v2.delivery.history import CONTEXT_INSTRUCTION
 from companion_v2.execution.sap_json_repair import parse_json_dict_tolerant
 from companion_v2.conversation.private_history import INSTRUCTION as DIALOGUE_INSTRUCTION
+from companion_v2.conversation.native_observations import (
+    ASSISTANT_OWNER, INPUT_OWNER, REALITY_ASSISTANT_OWNER, TOGETHER_ASSISTANT_OWNER, TOGETHER_INPUT_OWNER,
+)
 from companion_v2.conversation.segment_control import LLM_SEGMENT_MARKER
 from companion_v2.conversation.style_context import EXPRESSION_STYLE_INSTRUCTION
 from companion_v2.model_gateway.models import PromptSection
@@ -233,12 +236,25 @@ def history_materials(history=(), *, dialogue=(), last_reply=None, dedup_active=
     return tuple(material for _, material in sorted(past, key=lambda item: item[0]))
 
 
+_DIALOGUE_ROLES = {
+    "conversation.host_input": "user",
+    INPUT_OWNER: "user",
+    TOGETHER_INPUT_OWNER: "user",
+    ASSISTANT_OWNER: "assistant",
+    TOGETHER_ASSISTANT_OWNER: "assistant",
+    REALITY_ASSISTANT_OWNER: "assistant",
+}
+
+
 def evidence_materials(records):
     """Expose the same source facts to compose and judge, without internal receipts."""
     materials = []
     for record in records:
         payload = record.payload
-        if record.reference.owner in (SOURCE_OWNER, GROWTH_SOURCE_OWNER, JOURNAL_SOURCE_OWNER, CALENDAR_SOURCE_OWNER,
+        role = _DIALOGUE_ROLES.get(record.reference.owner)
+        if role:
+            payload = json.dumps({"role": role, "text": payload}, ensure_ascii=False, separators=(",", ":"))
+        elif record.reference.owner in (SOURCE_OWNER, GROWTH_SOURCE_OWNER, JOURNAL_SOURCE_OWNER, CALENDAR_SOURCE_OWNER,
                                       REMINISCENCE_SOURCE_OWNER, WEATHER_SOURCE_OWNER, WEATHER_CHANGE_SOURCE_OWNER,
                                       OFFICIAL_ALERT_SOURCE_OWNER, BALANCE_SOURCE_OWNER, NEWS_SOURCE_OWNER,
                                       REMINDER_SOURCE_OWNER):
@@ -320,7 +336,7 @@ PURPOSE_INSTRUCTIONS = {
     "play": "趁近期对话、记忆或眼前生活里有好玩的话头，用角色口吻轻松打趣或拌嘴一句；不编自言自语的冷笑话或无聊小游戏，不假定对方刚刚或经常有某种饮食、作息习惯，无切口就 skip。",
     "repair": "只回应可核验的具体失误与对方明确表达的不适，简短坦诚承担，不辩解也不求原谅；对方要求停止联系或依据不足时 skip。",
     "chat": "从角色真实的兴趣、念头、当前活动或仍相关的对话自然开口：像熟人闲下来顺手戳对方待会儿——可轻唤一声敲门、问一个具体、轻巧、尚未回答的问题，或抛个小念头与二选一小纠结让对方顺手参谋；不编刚做过的事、共同经历或用户现状，重复或越界时 skip。",
-    "greeting": "日期或时段本身就可成为问候由头，不必硬套早安/午安/晚安打卡词：可带着角色此刻真实的睡眠余温、手边日常或窗外体感随口搭一句，也可顺嘴挂念对方之前聊起的事，不预设对方刚醒或刚吃饭。",
+    "greeting": "日期或时段本身就可成为问候由头，不必硬套早安/午安/晚安打卡词：可带着角色此刻真实的睡眠余温、手边日常或窗外体感随口搭一句，也可接回之前的话题，分清是谁的经历，不预设对方刚醒或刚吃饭。",
     "life": "把角色此刻生活里的一个小画面、小偏爱或小抱怨顺手分享给对方，重点是角色对这件事的真实态度与小脾气而非报备进度；日记和梦保留主观语境，不改写成对方经历。",
     "creation": "只谈回执覆盖的阅读、创作或练习片段，聊出角色自己的真实手感或小感悟，不把未记录部分说成已完成，也不替对方代答感受。",
     "news": "从标题与摘要里挑一个亮点用聊天口吻分享并带一句自己的真实态度；出处留到被追问时再给，不声称亲历或读完全文。",

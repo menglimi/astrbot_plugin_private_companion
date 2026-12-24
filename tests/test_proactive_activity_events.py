@@ -84,7 +84,7 @@ class ActivityContactTests(ContactScheduleFixture, unittest.IsolatedAsyncioTestC
         evidence = [m.payload for m in request.context.materials if m.owner == "proactive.activity"]
         self.assertNotIn("_receipt", evidence[0])
         self.assertEqual(request.role_instruction, "原角色人格提示")
-        self.assertTrue(any(m.payload == "输入 event-1" for m in request.context.materials if m.purpose == "contact_evidence"))
+        self.assertIn(("user", "输入 event-1"), request.multi_turn_history)
         self.assertEqual(len(evidence), 1)
         self.assertIn("真正读过的这一段", evidence[0])
         self.assertNotIn("未读开头", evidence[0])
