@@ -3623,6 +3623,12 @@ class LayaDecisionClient:
                 if attempt < max_attempts and transient and (deadline - monotonic()) > 0.35:
                     await asyncio.sleep(min(0.25 * attempt, max(0.05, (deadline - monotonic()) * 0.25)))
                     continue
+                logger.warning(
+                    "[CompanionV2] Laya HTTP 请求失败 code=%s status=%s error=%s",
+                    error.code,
+                    status,
+                    redact_secret_text(error.reason, api_key=self.api_key, placeholder="<hidden>")[:240],
+                )
                 raise
 
 

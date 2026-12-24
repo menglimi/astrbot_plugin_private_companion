@@ -62,6 +62,7 @@ window.CompanionModelsPage = (() => {
     model_image_output_unconfigured: "还没有可用的生图模型：先添加并启用一个在线模型，或配置 ComfyUI / SD WebUI，再打开总开关。",
     model_image_output_store_failed: "配置已读取，但写不回插件数据目录。请检查目录权限或被其它程序占用后重试。",
     model_image_output_failed: "生图模型配置读取或保存失败。",
+    model_image_local_probe_failed: "本地生图后端探测未完成，请检查服务状态与网络连接。",
     staging_session_still_stopping: "V2 当前会话仍在停止，请稍等片刻后再重连。",
     staging_native_reconnect_failed: "V2 执行器重连失败，请查看 AstrBot 日志中的 CompanionV2 错误后再试。",
     model_request_invalid: "请求未通过校验，请刷新后重试。",
@@ -84,6 +85,13 @@ window.CompanionModelsPage = (() => {
     laya_auth_failed: "判断服务鉴权失败，请核对 API Key 与服务端访问权限。",
     laya_response_invalid: "Laya 返回缺少官方 SystemOne 所需分类。", laya_contract_invalid: "Laya 分类超出插件决策合同，已拒绝采用。",
     laya_rule_skip: "这类事件由程序规则处理，不调用 Laya。", laya_no_decision_fields: "没有启用任何 Laya 决策分类。",
+    laya_disabled: "Laya 当前未启用。",
+    laya_circuit_open: "Laya 端点熔断冷却中，本轮快速放行。",
+    laya_gpu_unavailable: "当前 AstrBot Python 的 PyTorch 未启用 CUDA，本地 Laya 已跳过。",
+    laya_astrbot_provider_unavailable: "未检测到可用的 AstrBot 判断提供商，请先在 AstrBot 中新增并启用。",
+    laya_astrbot_provider_error: "AstrBot 判断提供商调用失败，请检查模型提供商配置与日志。",
+    laya_response_too_large: "Laya 响应体积超过上限，已拒绝解析。",
+    laya_multimodal_unsupported: "当前判断后端不支持原生图片输入，已降级为纯文本。",
     search_config_conflict: "搜索配置已变化，请刷新后再保存。", search_config_invalid: "搜索配置无效，请刷新并重新选择 Provider。",
     search_config_unreadable: "搜索配置文件无法读取。", search_config_unavailable: "无法读取搜索服务配置。",
   };
@@ -4384,9 +4392,12 @@ window.CompanionModelsPage = (() => {
       v.lastTest = {...safeResult, status,
         code: result.code || (status === "unavailable" ? "model_voice_audio_invalid" : ""), audioUrl}; }
     catch (err) { if (!current(ticket, s)) return;
-      v.lastTest = {status: "unknown", code: err.code || err.message || "model_voice_probe_failed",
-        stage: "request", exception_type: err.name || "Error", error: err.error || err.reason || err.message || "",
-        suggestion: "刷新语音配置并确认 Provider 状态后重试。", request_id: err.request_id || ""}; }
+      const rawError = [err?.error, err?.reason, err?.message]
+        .map(item => String(item || "").trim())
+        .find(item => item && !CODE.test(item)) || "";
+      v.lastTest = {status: "unknown", code: err?.code || (CODE.test(err?.message || "") ? err.message : "") || "model_voice_probe_failed",
+        stage: "request", exception_type: err?.name || "Error", error: rawError || fail(err, ""),
+        suggestion: "刷新语音配置并确认 Provider 状态后重试。", request_id: err?.request_id || ""}; }
     finally { v.testing = false; if (current(ticket, s)) render(); } }
   /* V1-parity diagnostics: the outcome names the failure stage instead of a bare error. */
   const VOICE_SAMPLES = {"zh": "你好。", "ja": "こんにちは。", "en": "Hello."};
@@ -5765,7 +5776,7 @@ window.CompanionModelsPage = (() => {
     }
     if (copied) { s.laya.notice = field === "torch_install_command" ? "已复制 CUDA 版 PyTorch 安装命令；请按驱动确认 cu128 是否兼容，安装后重启 AstrBot。" : field === "remote_start_command" ? "已复制 Laya 服务启动命令。" : field === "remote_install_command" ? "已复制远程 Laya 服务依赖安装命令。" : "已复制当前 AstrBot Python 环境的安装命令。安装后重启 AstrBot，再刷新状态。"; s.laya.bad = false; }
     else { s.laya.notice = "无法访问剪贴板，请选中并复制下方命令。"; s.laya.bad = false; } render(); }
-  function layaResult(result) { if (!result) return ""; if (result.status === "testing") return '<div class="model-notice">正在等待 Laya…</div>'; if (result.status === "skipped") return `<div class="model-notice">本次未调用 Laya：${esc(result.reason || "程序规则已处理")}</div>`;
+  function layaResult(result) { if (!result) return ""; if (result.status === "testing") return '<div class="model-notice">正在等待 Laya…</div>'; if (result.status === "skipped") return `<div class="model-notice">本次未调用 Laya：${esc(layaErrorText({code: result.reason, reason: result.reason}, "程序规则已处理"))}</div>`;
     if (result.status !== "ok") return `<div class="model-notice error">${esc(layaErrorText(result, "Laya 结果未知。"))}</div>`;
     const decision = result.decision; if (!decision) return "";
     const meta = [];
@@ -5832,7 +5843,12 @@ window.CompanionModelsPage = (() => {
       };
     const diagnostic = (label, value, empty) => `<div><small>${label}</small><code>${value == null ? empty : esc(JSON.stringify(value, null, 2))}</code></div>`;
     return `<ol class="model-laya-history">${events.map((event, idx) => {
-      const detail = event.decision ? JSON.stringify(event.decision, null, 2) : event.reason || event.reason_code || "无附加信息";
+      const reasonLabel = event.reason_code ? (errors[event.reason_code] || event.reason_code) : "分类结果";
+      const detail = event.decision
+        ? JSON.stringify(event.decision, null, 2)
+        : (event.reason && !CODE.test(event.reason)
+            ? event.reason
+            : layaErrorText({code: event.reason_code || event.reason, reason: event.reason || event.reason_code}, event.reason || event.reason_code || "无附加信息"));
       const enabled = event.enabled_fields && typeof event.enabled_fields === "object"
         ? LAYA_DECISION_FIELDS.filter(([key]) => event.enabled_fields[key] === true).map(([, label]) => label) : null;
       const time = event.observed_at ? new Date(event.observed_at).toLocaleString() : "时间未知";
@@ -5854,7 +5870,7 @@ window.CompanionModelsPage = (() => {
           ? ` <span class="model-tag ${turnState === "unfinished" ? "a" : turnState === "complete" ? "g" : "n"}">turn_state=${esc(turnState)}</span>`
           : "";
       const logDetailId = `models.laya-log:${event.id || event.event_id || event.observed_at || idx}`;
-      return `<li data-state="${esc(event.status)}"><details data-collapsible-id="${esc(logDetailId)}"${window.CompanionCollapsibleState?.openAttr ? window.CompanionCollapsibleState.openAttr(logDetailId, false) : ""}><summary><span><strong>${esc(labels[event.status] || event.status)}${actionTag}</strong><small>${esc(time)} · ${esc(metaParts.join(" · "))}</small></span><b>${event.elapsed_ms == null ? "—" : esc(event.elapsed_ms) + " ms"}</b></summary><div><small>${esc(event.reason_code || "分类结果")}</small>${enabledMarkup}<code>${esc(detail)}</code>${diagnostics}</div></details></li>`;
+      return `<li data-state="${esc(event.status)}"><details data-collapsible-id="${esc(logDetailId)}"${window.CompanionCollapsibleState?.openAttr ? window.CompanionCollapsibleState.openAttr(logDetailId, false) : ""}><summary><span><strong>${esc(labels[event.status] || event.status)}${actionTag}</strong><small>${esc(time)} · ${esc(metaParts.join(" · "))}</small></span><b>${event.elapsed_ms == null ? "—" : esc(event.elapsed_ms) + " ms"}</b></summary><div><small>${esc(reasonLabel)}</small>${enabledMarkup}<code>${esc(detail)}</code>${diagnostics}</div></details></li>`;
     }).join("")}</ol>`; }
   function layaContextMarkup() { const product = window.CompanionProduct, currentTarget = product?.target?.();
     if (!currentTarget) return "";
