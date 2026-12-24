@@ -139,7 +139,7 @@
   <link rel="stylesheet" href="home-bundle.css?v=3965472e3d5ade3b" data-home-style>
   <!-- 子页样式（含 console / workbench / 各专题页与字段对齐表）：保持静态 href 供宿主改写 asset_token，
        首次离开首页或打开需要子页样式的弹层时按原始级联顺序挂入 <head> 并等待 onload。 -->
-  <template data-subpage-style="subpages"><link rel="stylesheet" href="subpages-bundle.css?v=4e34656259f6b26a"><link rel="stylesheet" href="qzone-images.css?v=9aba5513c594"><link rel="stylesheet" href="ui-field-align.css?v=3b97184e444d"></template>
+  <template data-subpage-style="subpages"><link rel="stylesheet" href="subpages-bundle.css?v=035faecda0d1a477"><link rel="stylesheet" href="qzone-images.css?v=9aba5513c594"><link rel="stylesheet" href="ui-field-align.css?v=3b97184e444d"></template>
   <!-- 首屏核心脚本：仅保留陪伴小屋首页、外壳导航、3D 入场与右栏必需模块。 -->
     <script defer src="assets/lucide.min.js"></script>
     <script defer src="theme.js?v=b50c870894ef"></script>
@@ -157,19 +157,19 @@
     <script defer src="brand-icon.js?v=4d3a55d66a80"></script>
     <script defer src="config-tiers.js?v=cb5bec44582f"></script>
     <!-- 惰性路由分包：静态 src 留在 inert template 中供宿主改写 asset_token，按路由依赖 DAG 按需加载。 -->
-    <template data-route-bundle="search"><script src="search-catalog.generated.js?v=9e231e0b915e"></script><script src="search-engine.js?v=a5111ca4d09c"></script><script src="experience-presets.js?v=6f6ba7e8833a"></script><script src="preset-diff-undo.js?v=97858ae1db38"></script></template>
+    <template data-route-bundle="search"><script src="search-catalog.generated.js?v=9e231e0b915e"></script><script src="search-engine.js?v=a5111ca4d09c"></script><script src="experience-presets.js?v=d2f8f288c2fc"></script><script src="preset-diff-undo.js?v=97858ae1db38"></script></template>
     <!-- 外壳先挂载，独立管理模块按路由惰性加载并在就绪后补绘。 -->
     <script defer src="app.js?v=db4563764534"></script>
     <script defer src="role-card.js?v=ce7c50d7b458"></script>
     <script defer src="optional-modules.js?v=10a4989dcce2"></script>
     <script defer src="room-animation.js?v=2547bfe9dff5"></script>
     <template data-route-bundle="room-editor"><script src="room-editor.js?v=674d98907b16"></script></template>
-    <template data-route-bundle="shared"><script src="auto-scroll-loader.js?v=ff0b7a16ed6c"></script><script src="local-qr-svg.js"></script><script src="companion-tour.js?v=ddddec7889cf"></script><script src="quota-currency.js?v=f2d5a4d2dc92"></script><script src="workbench-page.js?v=2cdb312bde98"></script><script src="config-editor.js?v=3c4e4635efbc"></script><script src="host-options-page.js?v=785e9973c738"></script><script src="cep-capability-slots.js?v=988ffcdbd377"></script></template>
+    <template data-route-bundle="shared"><script src="auto-scroll-loader.js?v=ff0b7a16ed6c"></script><script src="local-qr-svg.js"></script><script src="companion-tour.js?v=ddddec7889cf"></script><script src="quota-currency.js?v=f2d5a4d2dc92"></script><script src="workbench-page.js?v=2cdb312bde98"></script><script src="config-editor.js?v=ab880be171f1"></script><script src="host-options-page.js?v=785e9973c738"></script><script src="cep-capability-slots.js?v=988ffcdbd377"></script></template>
     <template data-route-bundle="native-extensions"><script src="native-extension-management.js?v=8fd9bbbfc318"></script><script src="native-extension-panel.js?v=6946389c573d"></script><script src="screen-observation.js?v=590e73238c86"></script></template>
     <template data-route-bundle="semantic"><script src="semantic-page.js?v=ba75835f6980"></script></template>
     <template data-route-bundle="state"><script src="state-weekly-schedule.js?v=0207759f888c"></script><script src="state-maintenance.js?v=98b891396118"></script><script src="state-contact.js?v=42ea6c4d5ee7"></script><script src="calendar-editor.js?v=dd4f5937abfd"></script><script src="state-editor.js?v=d38c440c3fc3"></script><script src="state-page.js?v=f826cffdc3be"></script></template>
     <template data-route-bundle="expression"><script src="reply-page.js?v=3fb133b5d62a"></script><script src="expression-page.js?v=4395c1edac30"></script><script src="understanding-page.js?v=ccab361960bc"></script></template>
-    <template data-route-bundle="decision"><script src="laya-control-center.js?v=60dcd2fec5c0"></script><script src="decision-page.js?v=c36bc5eb48a8"></script><script src="cep-authorization.js?v=6b806ac2b920"></script></template>
+    <template data-route-bundle="decision"><script src="laya-control-center.js?v=df8d9a7a4d2e"></script><script src="decision-page.js?v=c36bc5eb48a8"></script><script src="cep-authorization.js?v=6b806ac2b920"></script></template>
     <template data-route-bundle="models"><script src="pricing-workbench.js?v=176c6829beaf"></script><script src="quota-workbench.js?v=b544590ace50"></script><script src="models-page.js?v=d7abf9b4081c"></script></template>
     <template data-route-bundle="perception"><script src="perception-native-page.js?v=f806c3ecf807"></script><script src="huawei-health-page.js?v=2bcb535fa5c0"></script><script src="weather-source-page.js?v=052277f1c355"></script><script src="perception-overview.js?v=7cbbc2a5c615"></script><script src="reality-access.js?v=1c78859e3f67"></script><script src="perception-page.js?v=6f780a1696ea"></script><script src="screen-access.js?v=972c536755fa"></script></template>
     <template data-route-bundle="memory"><script src="memory-page.js?v=87e59ac42d95"></script><script src="memory-settings-section.js?v=5bd535b5f575"></script></template>

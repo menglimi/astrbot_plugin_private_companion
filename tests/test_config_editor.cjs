@@ -377,7 +377,8 @@ function harness(kinds = ['quota', 'image_review'], views = {}, endpointOverride
       addEventListener(type, callback) { this.listeners[type] = callback; },
       removeEventListener(type) { delete this.listeners[type]; },
     }),
-    querySelector: () => null, querySelectorAll: () => [],
+    querySelector: selector => options.querySelector?.(selector) ?? null,
+    querySelectorAll: selector => options.querySelectorAll?.(selector) ?? [],
     hidden: false,
   };
   const sandbox = {window, sessionStorage, document, Event: class Event {constructor(type) {this.type = type;}}, crypto: {randomUUID: () => 'config-key'},
@@ -2732,4 +2733,30 @@ test('policy 政策卡片展示主标题、作用范围徽章、全部字段说�
   assert.doesNotMatch(html, /data-wb-reset="custom_skills"/, '未覆写的自定义技能域不渲染透明占位按钮');
   assert.match(html, /class="wb-policy-inherit-all" data-wb-action="inherit"/);
   assert.ok(instance.state.container.resettable);
+});
+
+test('async role_profile load syncs [data-profile-avatar-label] to 更换头像 / 上传头像', async () => {
+  const avatarLabel = {textContent: '上传头像'};
+  const removeBtn = {hidden: true};
+  const h = harness(['role_profile'], {}, '', {
+    querySelectorAll: sel => (
+      sel === '[data-profile-avatar-label]' ? [avatarLabel]
+        : sel === '[data-profile-avatar-remove]' ? [removeBtn]
+          : []
+    ),
+  });
+  await loaded(h, ['role_profile'], {
+    role_profile: {response: payload('role_profile', {avatar_data_url: 'data:image/jpeg;base64,AAAA'})},
+  });
+  assert.equal(avatarLabel.textContent, '更换头像');
+  assert.equal(removeBtn.hidden, false);
+
+  // Clearing avatar_data_url restores 上传头像
+  h.editors.read();
+  await drains();
+  const nextReq = h.requests[h.requests.length - 1];
+  nextReq.resolve(payload('role_profile', {avatar_data_url: ''}));
+  await drains();
+  assert.equal(avatarLabel.textContent, '上传头像');
+  assert.equal(removeBtn.hidden, true);
 });

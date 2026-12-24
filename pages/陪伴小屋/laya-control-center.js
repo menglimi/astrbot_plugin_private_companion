@@ -93,6 +93,12 @@ window.CompanionLayaControlCenter = (() => {
     mute_check: "静默确认",
     skip_check: "跳过判断",
     recommend: "选片推荐",
+    role_gate: "作息与状态门禁",
+    candidate_triage: "候选批排与封面预审",
+    taste_and_gate: "喜好校准与记忆门禁",
+    comment_gate: "评论前置分流",
+    memory_recall: "看片记忆召回",
+    digest_refresh: "历史摘要刷新选优",
   });
 
   function localizeVideoWatchScene(key) {
@@ -188,6 +194,9 @@ window.CompanionLayaControlCenter = (() => {
     "memory_companion.temporal_recall_scope": "记忆时间回溯判定（外部记忆插件）",
     "memory_companion.write_gate": "记忆写入微门控（外部记忆插件）",
     "memory_companion.write_gates": "记忆写入微门控（外部记忆插件）",
+    "memory_companion.write_gate.summary_narrative_frame": "记忆摘要叙事框架门控（外部记忆插件）",
+    "memory_companion.write_gate.write_salience": "记忆写入显著度门控（外部记忆插件）",
+    "memory_companion.write_gate.scar_scene_policy": "敏感心事留痕门控（外部记忆插件）",
     external_plugin: "跨插件语义总线",
     laya_gate: "通用 Laya 门控",
   });
@@ -515,7 +524,7 @@ window.CompanionLayaControlCenter = (() => {
           options: BOOL_OPTIONS,
           title: "单次意图汇总加速",
           codeLabel: "turn_intent_bundle_enabled",
-          tooltip: "按场景一次合并完成最多 17 项轻量语义判断，供下游十余处能力直接复用，省去重复请求；防抖、图审等不同阶段门控仍按各自时机独立执行。",
+          tooltip: "按场景一次合并完成多项轻量语义判断，供下游十余处能力直接复用，省去重复请求；防抖、图审等不同阶段门控仍按各自时机独立执行。",
           description: "同阶段多头合并单次推理，并行输出语气、姿态、记忆与收尾等全部语义判断维度，显著降低多次往返延迟。",
           jump: { next: "manage", tab: "models", subtab: "laya", label: "连接与调优" },
         },
@@ -1533,7 +1542,9 @@ window.CompanionLayaControlCenter = (() => {
   function sourceLabel(key) {
     const clean = String(key || "").trim();
     if (!clean) return "未知来源";
-    return LAYA_SOURCE_LABELS[clean] || clean;
+    if (LAYA_SOURCE_LABELS[clean]) return LAYA_SOURCE_LABELS[clean];
+    if (clean.startsWith("memory_companion.write_gate.")) return "记忆写入微门控（外部记忆插件）";
+    return clean;
   }
 
   function translateReason(code, fallback = "") {
@@ -2411,7 +2422,7 @@ window.CompanionLayaControlCenter = (() => {
     if (!layaSnap || layaSnap.phase === "loading") {
       return {
         loaded: false, enabled: false, ready: false, readinessKind: "loading",
-        stateLabel: "正在读取连接状态…", modeLabel: "—", modelLabel: "—", tone: "neutral",
+        stateLabel: "正在读取连接状态…", modeLabel: "—", modelLabel: "—", tierLabel: "", fallbackModelLabel: "", tone: "neutral",
         warnBanner: "", supportsMultimodal: false, endpointConfigured: false,
         onnxAvailable: null, breaker: null, health24h: null,
       };
@@ -2419,7 +2430,7 @@ window.CompanionLayaControlCenter = (() => {
     if (layaSnap.phase !== "ready" || !layaSnap.data) {
       return {
         loaded: false, enabled: false, ready: false, readinessKind: "error",
-        stateLabel: "连接配置暂不可读", modeLabel: "—", modelLabel: "—", tone: "warn",
+        stateLabel: "连接配置暂不可读", modeLabel: "—", modelLabel: "—", tierLabel: "", fallbackModelLabel: "", tone: "warn",
         warnBanner: "", supportsMultimodal: false, endpointConfigured: false,
         onnxAvailable: null, breaker: null, health24h: null,
       };
@@ -2439,6 +2450,20 @@ window.CompanionLayaControlCenter = (() => {
             : mode === "jev" ? "jev-latest"
               : mode === "workers_ai" ? "@cf/cloudflare/clef" : "multilingual"
         )).trim();
+    const tierLabel = (() => {
+      if (typeof resolveActiveLayaTier === "function") {
+        const tierProfile = resolveActiveLayaTier(d);
+        if (tierProfile?.shortLabel || tierProfile?.label) return tierProfile.shortLabel || tierProfile.label;
+      }
+      const tierKey = String(d.capability_tier || "").trim().toLowerCase();
+      if (tierKey === "gemini_decision") return "Gemini Decision";
+      if (tierKey === "large_llm") return "大型模型";
+      if (tierKey === "compact_4b") return "轻量 4B";
+      if (mode === "gemini_decision") return "Gemini Decision";
+      if (mode === "astrbot") return "大型模型";
+      return "轻量 4B";
+    })();
+    const fallbackModelLabel = String(d.fallback_remote_model || d.fallback_astrbot_provider_id || "").trim();
     const enabled = d.enabled === true;
     const supportsMultimodal = typeof d.supports_multimodal === "boolean"
       ? d.supports_multimodal
@@ -2467,7 +2492,7 @@ window.CompanionLayaControlCenter = (() => {
     if (!enabled) {
       return {
         loaded: true, enabled: false, ready: false, readinessKind: "disabled",
-        stateLabel: "Laya 未启用", modeLabel, modelLabel: modelLabel || "默认模型", tone: "warn",
+        stateLabel: "Laya 未启用", modeLabel, modelLabel: modelLabel || "默认模型", tierLabel, fallbackModelLabel, tone: "warn",
         warnBanner: "全局 Laya 尚未开启：此时所有设为「优先 Laya」的模块都会自动静默回退到本地 0ms 规则，不会影响正常对话。",
         supportsMultimodal, endpointConfigured, onnxAvailable, breaker, health24h,
       };
@@ -2477,7 +2502,7 @@ window.CompanionLayaControlCenter = (() => {
       return {
         loaded: true, enabled: true, ready: false, readinessKind: "breaker_open",
         stateLabel: cooldownSec > 0 ? `熔断冷却中 · ${cooldownSec}s` : "熔断冷却中",
-        modeLabel, modelLabel: modelLabel || "默认模型", tone: "warn",
+        modeLabel, modelLabel: modelLabel || "默认模型", tierLabel, fallbackModelLabel, tone: "warn",
         warnBanner: `Laya 连续异常已触发断路保护${errDetail}，冷却期间自动以 <1ms 快速回退本地规则，绝不阻塞对话。`,
         supportsMultimodal, endpointConfigured, onnxAvailable, breaker, health24h,
       };
@@ -2485,7 +2510,7 @@ window.CompanionLayaControlCenter = (() => {
     if (gpuUnavailable) {
       return {
         loaded: true, enabled: true, ready: false, readinessKind: "not_ready",
-        stateLabel: "本地 CUDA 不可用", modeLabel, modelLabel: modelLabel || "默认模型", tone: "warn",
+        stateLabel: "本地 CUDA 不可用", modeLabel, modelLabel: modelLabel || "默认模型", tierLabel, fallbackModelLabel, tone: "warn",
         warnBanner: "本地 Laya 需要 CUDA 环境，当前未就绪；建议在「模型与连接 → Laya」切换远程服务、Gemini Decision 或 AstrBot 判断提供商。",
         supportsMultimodal, endpointConfigured: false, onnxAvailable, breaker, health24h,
       };
@@ -2498,7 +2523,7 @@ window.CompanionLayaControlCenter = (() => {
           : "尚未配置 Laya 远程服务地址";
       return {
         loaded: true, enabled: true, ready: false, readinessKind: "not_ready",
-        stateLabel: "Laya 未就绪 · 待配置", modeLabel, modelLabel: modelLabel || "默认模型", tone: "warn",
+        stateLabel: "Laya 未就绪 · 待配置", modeLabel, modelLabel: modelLabel || "默认模型", tierLabel, fallbackModelLabel, tone: "warn",
         warnBanner: `${missingHint}：虽然总开关已打开，但调用会直接回退本地规则；请前往「模型与连接 → Laya」补齐配置并测试连接。`,
         supportsMultimodal, endpointConfigured: false, onnxAvailable, breaker, health24h,
       };
@@ -2506,14 +2531,14 @@ window.CompanionLayaControlCenter = (() => {
     if (breakerState === "half_open") {
       return {
         loaded: true, enabled: true, ready: true, readinessKind: "breaker_half_open",
-        stateLabel: "熔断恢复探测中", modeLabel, modelLabel: modelLabel || "默认模型", tone: "warn",
+        stateLabel: "熔断恢复探测中", modeLabel, modelLabel: modelLabel || "默认模型", tierLabel, fallbackModelLabel, tone: "warn",
         warnBanner: "Laya 正在执行半开探测以验证服务恢复；探测成功将自动切回正常状态。",
         supportsMultimodal, endpointConfigured: true, onnxAvailable, breaker, health24h,
       };
     }
     return {
       loaded: true, enabled: true, ready: true, readinessKind: "ready",
-      stateLabel: "Laya 已就绪", modeLabel, modelLabel: modelLabel || "默认模型", tone: "ok",
+      stateLabel: "Laya 已就绪", modeLabel, modelLabel: modelLabel || "默认模型", tierLabel, fallbackModelLabel, tone: "ok",
       warnBanner: "",
       supportsMultimodal, endpointConfigured: true, onnxAvailable, breaker, health24h,
     };
@@ -3913,7 +3938,7 @@ window.CompanionLayaControlCenter = (() => {
         <span>${renderJumpButton(spec.jump, "调整响应模式")}</span>
       </div>`;
     }
-    if (spec.id === "private_debounce_semantic_mode" && entry.onnxUnavailable) {
+    if (spec.id === "private_debounce_semantic_mode" && entry.onnxUnavailable && entry.value === "onnx") {
       return `<div class="laya-hub-substrip">
         <p class="laya-hub-subnote" role="note" data-laya-onnx-note="true">本地 ONNX 目录未就绪：请在插件配置 <code>private_debounce_semantic.model_dir</code> 指定含 <code>model.onnx</code> 与 <code>tokenizer.json</code> 的目录，或直接选用「复用 Laya」。</p>
       </div>`;
@@ -4228,12 +4253,12 @@ window.CompanionLayaControlCenter = (() => {
             <input type="range" class="laya-hub-adv-range"
               min="${esc(spec.min)}" max="${esc(spec.max)}" step="${esc(spec.step)}" value="${esc(value)}"
               data-laya-adv-range="${esc(spec.id)}" aria-label="${esc(spec.title)}" ${state.busy ? "disabled" : ""}>
-            <div class="laya-hub-adv-num-box">
+            <label class="laya-hub-adv-num-box">
               <input type="number" class="laya-hub-adv-num"
                 min="${esc(spec.min)}" max="${esc(spec.max)}" step="${esc(spec.step)}" value="${esc(value)}"
                 data-laya-adv-number="${esc(spec.id)}" aria-label="${esc(spec.title)}数值" ${state.busy ? "disabled" : ""}>
               ${spec.unit ? `<span class="laya-hub-adv-unit">${esc(spec.unit)}</span>` : ""}
-            </div>
+            </label>
             <span class="laya-hub-adv-readout" data-laya-adv-display="${esc(spec.id)}"${readoutText ? "" : " hidden"}>${esc(readoutText)}</span>
           </div>`;
 
@@ -4658,8 +4683,11 @@ window.CompanionLayaControlCenter = (() => {
         const shadowBadge = entry.shadowedByWindow
           ? `<span class="laya-hub-shadow-badge" data-laya-hub-shadowed="${esc(spec.field)}" title="当前会话留有专属窗口覆盖${entry.windowOverrideValue !== null ? `（当前窗口值：${formatSwitchValue(spec, entry.windowOverrideValue, entry.options)}）` : ""}，优先于角色默认生效">${icon("alert-triangle")}已被本会话覆盖</span><button type="button" class="laya-hub-shadow-reset" data-laya-hub-reset-field="${esc(spec.field)}" ${state.busy ? "disabled" : ""}>清除覆盖</button>`
           : "";
-        const tooltipMarkup = spec.tooltip
-          ? `<span class="laya-hub-help-tip" title="${esc(spec.tooltip)}" aria-label="${esc(spec.tooltip)}">${icon("info")}</span>`
+        const resolvedTooltip = spec.id === "turn_intent_bundle_enabled"
+          ? `按场景一次合并完成最多 ${intentHeadCount} 项轻量语义判断，供下游十余处能力直接复用，省去重复请求；防抖、图审等不同阶段门控仍按各自时机独立执行。`
+          : spec.tooltip;
+        const tooltipMarkup = resolvedTooltip
+          ? `<span class="laya-hub-help-tip" title="${esc(resolvedTooltip)}" aria-label="${esc(resolvedTooltip)}">${icon("info")}</span>`
           : "";
         const companionStrip = renderRowCompanionStrip(entry);
         return `<article class="laya-hub-row${entry.dirty ? " is-dirty" : ""}${entry.status !== "available" ? " is-passive" : ""}" data-laya-hub-row="${esc(spec.id)}" data-search-key="${esc(spec.id)}" data-laya-hub-write-layer="${esc(entry.layerInfo.id)}">
@@ -4767,6 +4795,8 @@ window.CompanionLayaControlCenter = (() => {
           <span class="laya-hub-status-chip is-${esc(meta.tone)}" data-laya-hub-status-chip>${icon("activity")}<b>${esc(meta.stateLabel)}</b></span>
           <span class="laya-hub-status-chip">接入方式：<b>${esc(meta.modeLabel)}</b></span>
           <span class="laya-hub-status-chip">当前模型：<b>${esc(meta.modelLabel)}</b></span>
+          ${meta.tierLabel ? `<span class="laya-hub-status-chip" data-laya-hub-tier-chip>能力档位：<b>${esc(meta.tierLabel)}</b></span>` : ""}
+          ${meta.fallbackModelLabel ? `<span class="laya-hub-status-chip" data-laya-hub-fallback-chip>备用模型：<b>${esc(meta.fallbackModelLabel)}</b></span>` : ""}
           <span class="laya-hub-status-chip">本页可控：<b>${availableEntries.length} / ${switchCount} 项</b></span>
           <span class="laya-hub-status-chip ${presetBadgeTone}" data-laya-hub-preset-badge>${esc(presetBadgeText)}</span>
         </div>

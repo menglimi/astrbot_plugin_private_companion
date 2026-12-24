@@ -322,6 +322,9 @@ window.CompanionConfigEditors = (() => {
     document.querySelectorAll("[data-profile-avatar-remove]").forEach(button => {
       button.hidden = !avatarUrl;
     });
+    document.querySelectorAll("[data-profile-avatar-label]").forEach(label => {
+      label.textContent = avatarUrl ? "更换头像" : "上传头像";
+    });
     const first = (...keys) => keys.map(key => String(settings[key] || "").trim()).find(Boolean) || "待补充";
     const identity = document.querySelector('[data-profile-signal="identity"]');
     const appearance = document.querySelector('[data-profile-signal="appearance"]');

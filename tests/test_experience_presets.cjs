@@ -265,7 +265,13 @@ function createMockDialogHarness(f) {
       close() { this.open = false; },
       remove() { this.removed = true; },
       focus() {},
-      querySelector(sel) { return sel === "[data-exp-status]" ? this.statusEl : null; },
+      querySelector(sel) {
+        if (f._querySelector) {
+          const hit = f._querySelector(sel, this);
+          if (hit) return hit;
+        }
+        return sel === "[data-exp-status]" ? this.statusEl : null;
+      },
       querySelectorAll() { return []; },
       trigger(type, event) { return listeners.get(type)?.(event); },
     };
@@ -291,8 +297,9 @@ function createMockDialogHarness(f) {
       request: (...args) => f._request(...args),
     },
   };
-  vm.runInNewContext(source, { window, document });
-  return { api: window.CompanionExperiencePresets, dialogs, window };
+  const ctx = { window, document, ...(f._sandbox || {}) };
+  vm.runInNewContext(source, ctx);
+  return { api: window.CompanionExperiencePresets, dialogs, window, document };
 }
 
 test("a preset preview cannot save after the selected role changes", async () => {
@@ -1306,4 +1313,73 @@ test("yellow '部分设置未读取' badge never triggers before concrete window
   const second = await f2.api.refreshLiveStatus();
   assert.equal(second.id, "natural_upgraded");
   assert.notEqual(second.label, "部分设置未读取");
+});
+
+test("direct badge jump opens <details> and defers center scrollIntoView via rAF + transitionend settle", async () => {
+  const rafQueue = [];
+  const scrollCalls = [];
+  const detailsListeners = new Map();
+  const detailsNode = {
+    open: false,
+    addEventListener(type, fn) { detailsListeners.set(type, fn); },
+    removeEventListener(type, fn) { if (detailsListeners.get(type) === fn) detailsListeners.delete(type); },
+  };
+  const focusNode = {
+    isConnected: true,
+    classList: { added: [], add(cls) { this.added.push(cls); } },
+    closest(sel) { return sel === "details" ? detailsNode : null; },
+    scrollIntoView(opts) { scrollCalls.push(opts); },
+    querySelector() { return { focus() {} }; },
+  };
+  const h = createMockDialogHarness({
+    _querySelector: sel => (sel.includes("part_gap_mode") ? focusNode : null),
+    _sandbox: { setTimeout, clearTimeout },
+    _request: async (method, endpoint) => {
+      if (endpoint === "host-options") return { group_tool_budget: { group_max_tool_steps: 6, group_tool_discovery_enabled: false, tool_result_compaction_preset: "conservative_lossless" }, edit_tokens: { group_tool_budget: "t1" } };
+      const type = endpoint.split("/")[1];
+      const view = {
+        settings: type === "reply"
+          ? { reply_quote_enabled: false, reply_quote_policy: "classic", part_gap_mode: "fixed" }
+          : type === "config"
+            ? { rest_sleep_action: "defer_15m" }
+            : { planning_density: "sparse", state_projection_style: "structured" },
+        fields: { part_gap_mode: "fixed" },
+        edit_token: "1",
+      };
+      return type === "config" ? { sections: { life: view } }
+        : type === "state" ? { ...view, role_edit_token: "1" } : view;
+    },
+  });
+  h.window.requestAnimationFrame = fn => { rafQueue.push(fn); return rafQueue.length; };
+
+  const pending = h.api.openExperiencePresetDialog("natural_upgraded", { field: "conversation.presentation.part_gap_mode" });
+  await new Promise(resolve => setImmediate(resolve));
+  const dlg = h.dialogs[0];
+  assert.equal(detailsNode.open, true, "target row's parent <details> must open immediately");
+  assert.ok(focusNode.classList.added.includes("is-search-focus"));
+  assert.deepEqual({ ...scrollCalls[0] }, { block: "center", behavior: "instant" });
+
+  // Flush double requestAnimationFrame
+  assert.equal(rafQueue.length, 1);
+  rafQueue.shift()();
+  assert.equal(rafQueue.length, 1);
+  rafQueue.shift()();
+  assert.equal(scrollCalls.length, 2);
+  assert.deepEqual({ ...scrollCalls[1] }, { block: "center", behavior: "instant" });
+
+  // Non-height transitionend (e.g. opacity) must NOT prematurely settle height listener
+  const onEnd = detailsListeners.get("transitionend");
+  assert.equal(typeof onEnd, "function");
+  onEnd({ target: detailsNode, propertyName: "opacity" });
+  assert.equal(scrollCalls.length, 2);
+  assert.equal(detailsListeners.has("transitionend"), true);
+
+  // Height transitionend settles and scrolls target row to center cleanly
+  onEnd({ target: detailsNode, propertyName: "height" });
+  assert.equal(scrollCalls.length, 3);
+  assert.deepEqual({ ...scrollCalls[2] }, { block: "center", behavior: "instant" });
+  assert.equal(detailsListeners.has("transitionend"), false);
+
+  dlg.trigger("click", { target: { closest: sel => (sel === "[data-exp-close]" ? {} : null) } });
+  assert.equal((await pending).cancelled, true);
 });
