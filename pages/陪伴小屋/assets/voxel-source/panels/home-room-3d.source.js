@@ -1969,6 +1969,7 @@ window.PrivateCompanionHomeRoom3D = (() => {
     function startHouseTransition(targetStyle, onCommitted) {
       const next = resolveHouseStyle(targetStyle);
       if (next === houseStyle && !themeTransition) { onCommitted?.(); return; }
+      if (next !== "classic" && !houseGroups[next]) makeHouseStyle(next);
       if (reducedMotion || !active) {
         themeTransition = null;
         setConstructionProgress(1);
@@ -2503,17 +2504,13 @@ window.PrivateCompanionHomeRoom3D = (() => {
         }
       } else {
         // Open on the foundation. Leave the last stretch for tall trees and the skyline.
-        if (themeTransition) {
-          const floorStart = houseStyle === "loft" ? .16 : 0;
-          constructionPlane.constant = progress < floorStart
-            ? THREE.MathUtils.lerp(streetLevel - .05, -1.05, progress / floorStart)
-            : THREE.MathUtils.lerp(-1.05, 18.5, (progress - floorStart) / (1 - floorStart));
-        } else {
-          const roof = .78;
-          constructionPlane.constant = slice < roof
-            ? THREE.MathUtils.lerp(.06, 5.05, slice / roof)
-            : THREE.MathUtils.lerp(5.05, 18.5, (slice - roof) / (1 - roof));
-        }
+        // Clamp themeTransition nadir to foundation height (0.06) matching cold entrance
+        // so switching scene themes never slices below terrain into an empty dark void.
+        const roof = .78;
+        const t = themeTransition ? progress : slice;
+        constructionPlane.constant = t < roof
+          ? THREE.MathUtils.lerp(.06, 5.05, t / roof)
+          : THREE.MathUtils.lerp(5.05, 18.5, (t - roof) / (1 - roof));
       }
       constructionProgress = progress;
       updateBuildLighting();

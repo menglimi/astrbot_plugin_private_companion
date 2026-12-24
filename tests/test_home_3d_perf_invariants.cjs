@@ -95,3 +95,21 @@ test("Entrance orchestration invariants: deferred search warm, home modules-read
   assert.match(entranceCss, /\.is-entrance:not\(\.entrance-reveal\)[\s\S]{0,240}backdrop-filter:none/,
     "hidden entrance UI must disable backdrop-filter during entrance");
 });
+
+test("Scene-theme switch invariants: pre-build target houseStyle and clamp nadir to foundation height 0.06 (zero black-void flash)", () => {
+  const room3d = read(VOXEL_DIR, "home-room-3d.source.js");
+  const built = read(PAGE_DIR, "assets", "voxel-room.js");
+
+  const startFn = room3d.slice(room3d.indexOf("function startHouseTransition"), room3d.indexOf("function updateThemeTransition"));
+  assert.match(startFn, /if\s*\(next\s*!==\s*"classic"\s*&&\s*!houseGroups\[next\]\)\s*makeHouseStyle\(next\)/,
+    "startHouseTransition must pre-build next houseStyle before transitioning");
+  const progressFn = room3d.slice(room3d.indexOf("function setConstructionProgress"), room3d.indexOf("function setEntranceProgress"));
+  assert.doesNotMatch(progressFn, /-1\.05/,
+    "setConstructionProgress must never slice below terrain to -1.05");
+  assert.match(progressFn, /THREE\.MathUtils\.lerp\(\.06,\s*5\.05/,
+    "themeTransition nadir must clamp at foundation height 0.06");
+  assert.doesNotMatch(built, /lerp\(-1\.05,18\.5/,
+    "rebuilt voxel-room.js must not contain legacy -1.05 themeTransition nadir");
+  assert.match(built, /lerp\(\.06,5\.05/,
+    "rebuilt voxel-room.js must clamp nadir to foundation height 0.06");
+});
