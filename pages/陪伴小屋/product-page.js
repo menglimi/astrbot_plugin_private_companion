@@ -1101,8 +1101,13 @@ window.CompanionProduct = (() => {
     else if (preferred.target_id && !context) selectionNotice = "上次选择的窗口已不可用，当前角色保持不变；请重新选择窗口。";
     notifyScope();
     // A failed read must not overwrite the previous Cookie with a default role.
-    return !loadedBrowserPreferences.has("selection")
-      ? Promise.resolve(false) : persistSelection();
+    if (!loadedBrowserPreferences.has("selection")) return Promise.resolve(false);
+    const nextSelection = selected.bot_id && selected.role_id ? {...selected} : null;
+    if (!unsavedBrowserPreferences.size
+        && browserPreferenceMatches(browserPreferenceValues, "selection", nextSelection)) {
+      return Promise.resolve(true);
+    }
+    return persistSelection();
   }
   let summaryRequest = 0;
   const SUMMARY_CACHE_MS = 45000;

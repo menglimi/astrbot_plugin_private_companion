@@ -43,7 +43,7 @@ export function createRoomLens(renderer, camera) {
       varying vec2 vUv;
 
       vec3 viewAt(vec2 uv) {
-        float z = texture2D(frameDepth, uv).r;
+        float z = textureLod(frameDepth, uv, 0.0).r;
         vec4 pos = invProjection * vec4(vec3(uv, z) * 2. - 1., 1.);
         return pos.xyz / pos.w;
       }
@@ -70,7 +70,7 @@ export function createRoomLens(renderer, camera) {
         vec3 total = center * 2.;
         for (int i = 0; i < 12; ++i) {
           vec2 offset = stepUV * sqrt((float(i) + .5) / 12.) / pixels;
-          total += texture2D(frameColor, vUv + offset).rgb;
+          total += textureLod(frameColor, vUv + offset, 0.0).rgb;
           stepUV = mat2(-.7374, .6755, -.6755, -.7374) * stepUV;
         }
         return total / 14.;
@@ -83,7 +83,7 @@ export function createRoomLens(renderer, camera) {
         vec2 outside = abs(world.xz - vec2(0., .6)) - vec2(6.35, 5.65);
         float garden = smoothstep(.0, 5.4, max(outside.x, outside.y));
         float macro = (1. - smoothstep(5., 18., focus)) * smoothstep(1.9, 6.5, abs(-p.z - focus));
-        vec3 color = texture2D(frameColor, vUv).rgb;
+        vec3 color = textureLod(frameColor, vUv, 0.0).rgb;
         color = softFocus(color, max(garden, macro) * aperture);
         if (garden < 1.) color *= 1. - contact(p, normal) * (1. - garden);
         float brightness = dot(color, vec3(.2126, .7152, .0722));
@@ -98,22 +98,67 @@ export function createRoomLens(renderer, camera) {
   });
   const triangle = new THREE.Mesh(geometry, material);
   triangle.frustumCulled = false;
+  const lensScene = new THREE.Scene();
+  lensScene.add(triangle);
+  const emptyScene = new THREE.Scene();
   const screen = new THREE.Camera();
+  function prepare(distance, editing, style) {
+    renderer.getDrawingBufferSize(size);
+    if (size.x > 0 && size.y > 0) target.setSize(size.x, size.y);
+    material.uniforms.focus.value = distance;
+    // Keep the smaller skyline and water highlights legible behind the room.
+    const scenic = ["loft", "coastal", "cabin", "washitsu"].includes(style);
+    material.uniforms.aperture.value = editing ? 0 : scenic ? .59 : 1;
+  }
   return {
-    render(scene, distance, editing, style) {
+    async compileAsync(scene) {
       renderer.getDrawingBufferSize(size);
-      target.setSize(size.x, size.y);
-      material.uniforms.focus.value = distance;
-      // Keep the smaller skyline and water highlights legible behind the room.
-      const scenic = ["loft", "coastal", "cabin", "washitsu"].includes(style);
-      material.uniforms.aperture.value = editing ? 0 : scenic ? .59 : 1;
+      if (size.x > 0 && size.y > 0) target.setSize(size.x, size.y);
+      // Prime Three.js's internal WebGLClipping.numPlanes before compileAsync()
+      // (WebGLRenderer.compile does not invoke clipping.init; only render() does).
+      const prevTarget = renderer.getRenderTarget();
+      const prevShadow = renderer.shadowMap.needsUpdate;
+      renderer.shadowMap.needsUpdate = false;
+      renderer.setRenderTarget(target);
+      try {
+        renderer.render(emptyScene, camera);
+      } finally {
+        renderer.shadowMap.needsUpdate = prevShadow;
+        renderer.setRenderTarget(prevTarget);
+      }
+      let sceneJob = Promise.resolve();
+      if (scene) {
+        renderer.setRenderTarget(target);
+        try {
+          if (typeof renderer.compileAsync === "function") sceneJob = renderer.compileAsync(scene, camera);
+          else renderer.compile(scene, camera);
+        } finally {
+          renderer.setRenderTarget(prevTarget);
+        }
+      }
+      let lensJob = Promise.resolve();
+      if (typeof renderer.compileAsync === "function") lensJob = renderer.compileAsync(lensScene, screen);
+      else renderer.compile(lensScene, screen);
+      await Promise.all([sceneJob, lensJob]);
+    },
+    prebake(scene, distance, editing, style) {
+      prepare(distance, editing, style);
       renderer.setRenderTarget(target);
       try {
         renderer.render(scene, camera);
       } finally {
         renderer.setRenderTarget(null);
       }
-      renderer.render(triangle, screen);
+    },
+    render(scene, distance, editing, style) {
+      prepare(distance, editing, style);
+      renderer.setRenderTarget(target);
+      try {
+        renderer.render(scene, camera);
+      } finally {
+        renderer.setRenderTarget(null);
+      }
+      renderer.render(lensScene, screen);
     },
     dispose() {
       target.dispose();
