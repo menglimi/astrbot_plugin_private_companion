@@ -32,9 +32,9 @@
   --t-veil:rgba(255,253,248,.72);
   --t-text:#3b3730;
   --t-text-strong:#282520;
-  --t-text-soft:#6d675b;
-  /* 弱化文字要能读：原 #8c857a 对画布只有 3.24:1，正文级字号不达 4.5:1。 */
-  --t-text-faint:#726d65;
+  --t-text-soft:#615b50;
+  /* 弱化文字要能读：统一满足全表面 WCAG AA >= 4.5:1。 */
+  --t-text-faint:#686259;
   --t-text-invert:#fffdf8;
   --t-accent:#9a6f45;
   --t-accent-hover:#7d5936;
@@ -85,8 +85,8 @@
   --t-veil:rgba(253,254,251,.72);
   --t-text:#333a33;
   --t-text-strong:#212822;
-  --t-text-soft:#616b60;
-  --t-text-faint:#687068;
+  --t-text-soft:#525c51;
+  --t-text-faint:#5c645c;
   --t-text-invert:#fdfefb;
   --t-accent:#4a7c50;
   --t-accent-hover:#3a6540;
@@ -133,8 +133,8 @@
   --t-veil:rgba(255,250,244,.74);
   --t-text:#453831;
   --t-text-strong:#312721;
-  --t-text-soft:#7a685e;
-  --t-text-faint:#796b64;
+  --t-text-soft:#63544c;
+  --t-text-faint:#6d5f58;
   --t-text-invert:#fffaf4;
   --t-accent:#b85f42;
   --t-accent-hover:#9b4b32;
@@ -184,7 +184,7 @@
   --t-text:#e5e6ec;
   --t-text-strong:#f5f5f9;
   --t-text-soft:#a5a8b8;
-  --t-text-faint:#878b9a;
+  --t-text-faint:#969aa9;
   --t-text-invert:#171920;
   --t-accent:#93a8d8;
   --t-accent-hover:#7b92c8;
@@ -232,7 +232,7 @@
   --t-text:#e8e2d6;
   --t-text-strong:#f5f0e6;
   --t-text-soft:#b3aa99;
-  --t-text-faint:#948c7d;
+  --t-text-faint:#a49c8d;
   --t-text-invert:#1a1713;
   --t-accent:#b5926a;
   --t-accent-hover:#c8a67f;
@@ -496,19 +496,24 @@
   animation-duration:0s!important;
 }
 
-/* === 主题叠化覆层 ===
-   自定义属性不能插值——改 data-theme 是整页令牌在一帧内换掉。
-   所以换主题时不逐属性过渡，而是盖一层用旧主题渲染的覆层再淡出：
-   视觉上两个主题叠化，且不需要给任何组件补 transition。 */
-.theme-crossfade{
-  position:fixed;
-  inset:0;
-  z-index:9999;
-  pointer-events:none;
-  background:var(--t-canvas);
-  opacity:1;
+/* === 原子换肤守卫与真实像素 View Transition 叠化 ===
+   换主题时先用 .is-theme-switching 冻结整页单帧过渡（杜绝按钮/芯片滞后 167ms 棋盘撕裂），
+   再用原生 View Transition 做 160ms 真实像素叠化（零纯色黑屏/白屏遮幕）。 */
+:root.is-theme-switching *,
+:root.is-theme-switching *::before,
+:root.is-theme-switching *::after{
+  transition:none!important;
 }
-.theme-crossfade.is-fading{transition:opacity var(--dur-theme) ease;opacity:0}
+::view-transition-old(root),
+::view-transition-new(root){
+  animation-duration:160ms;
+  animation-timing-function:cubic-bezier(.22,1,.36,1);
+  mix-blend-mode:normal;
+}
+:root:is([data-motion="low"],[data-motion="off"])::view-transition-old(root),
+:root:is([data-motion="low"],[data-motion="off"])::view-transition-new(root){
+  animation-duration:0s;
+}
 
 /* 首屏引导：主题读到之前不显示任何界面，避免默认主题闪一下再切。
    引导脚本在样式生效前就写好 data-theme，读到即移除本属性。 */
@@ -538,5 +543,6 @@
 
 /* 尊重系统偏好：与我们自己的动效维度取更严格的一方。 */
 @media (prefers-reduced-motion: reduce){
-  .theme-crossfade.is-fading{transition-duration:.01s}
+  ::view-transition-old(root),
+  ::view-transition-new(root){animation-duration:0s!important}
 }

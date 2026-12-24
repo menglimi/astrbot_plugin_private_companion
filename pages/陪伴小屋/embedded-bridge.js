@@ -16,7 +16,7 @@
   catch { target.randomUUID = randomUUID; }
 })();
 (() => {
-  const pending=new Map(),pendingConfirms=new Map(),readingSources=new Map();let count=0,context=null,readyResolve,draftHandler=null;
+  const pending=new Map(),pendingConfirms=new Map(),readingSources=new Map();let count=0,context=null,readyResolve,draftHandler=null,hostViewport=null;
   const DEFAULT_REQUEST_TIMEOUT_MS=18000,MAX_REQUEST_TIMEOUT_MS=300000;
   const ready=new Promise(resolve=>{readyResolve=resolve;});
   const send=payload=>parent.postMessage({channel:"companion-workspace",...payload},"*");
@@ -32,11 +32,47 @@
     typeScale:{dataset:"typeScale",values:["s","m","l","xl"]},
     motion:{dataset:"motion",values:["full","low","off"]},
   };
+  const suppressThemeTransitions=()=>{
+    const root=document.documentElement;
+    if(!root?.classList)return;
+    root.classList.add("is-theme-switching");
+    const clear=()=>root.classList.remove("is-theme-switching");
+    if(typeof window.requestAnimationFrame==="function"){
+      window.requestAnimationFrame(()=>window.requestAnimationFrame(clear));
+    }else setTimeout(clear,32);
+  };
+  const applyHostViewport=raw=>{
+    if(!raw||typeof raw!=="object")return null;
+    const viewportHeight=Number(raw.viewportHeight??raw.height);
+    const iframeTop=Number(raw.iframeTop);
+    const scrollTop=Number(raw.scrollTop);
+    if(!Number.isFinite(viewportHeight)||viewportHeight<=0)return null;
+    const clampedVh=Math.max(240,Math.round(viewportHeight));
+    const safeIframeTop=Number.isFinite(iframeTop)?iframeTop:0;
+    const safeScrollTop=Number.isFinite(scrollTop)?Math.max(0,scrollTop):0;
+    const visibleTop=Number.isFinite(Number(raw.visibleTop))
+      ?Math.max(0,Number(raw.visibleTop))
+      :Math.max(0,-safeIframeTop);
+    const visibleHeight=Number.isFinite(Number(raw.visibleHeight))
+      ?Math.max(180,Math.min(clampedVh,Number(raw.visibleHeight)))
+      :Math.max(180,Math.min(clampedVh,clampedVh-Math.max(0,safeIframeTop)));
+    hostViewport={
+      viewportHeight:clampedVh,
+      iframeTop:safeIframeTop,
+      scrollTop:safeScrollTop,
+      visibleTop,
+      visibleHeight,
+    };
+    document.documentElement?.style?.setProperty?.("--host-vh",`${clampedVh}px`);
+    document.dispatchEvent(new CustomEvent("companion-viewport-change",{detail:hostViewport}));
+    return hostViewport;
+  };
   const applyDimension=(name,value)=>{
     const spec=appearanceDimensions[name];
     // 主题额外走一次旧名迁移：工作区若被单独打开，localStorage 里可能还是 mist/grove/coral。
     if(name==="theme"&&globalThis.CompanionTheme)value=globalThis.CompanionTheme.migrate(value);
     if(!spec||!spec.values.includes(value))return false;
+    if(name==="theme"&&document.documentElement?.dataset?.theme!==value)suppressThemeTransitions();
     document.documentElement.dataset[spec.dataset]=value;
     document.dispatchEvent(new CustomEvent("companion-appearance-change",{detail:{name,value}}));
     return true;
@@ -45,8 +81,14 @@
     if(event.source!==parent||event.data?.channel!=="companion-workspace")return;
     const message=event.data;
     if(message.kind==="context"){
-      context=message.context;readyResolve(context);
+      context=message.context;
+      if(context?.viewport)applyHostViewport(context.viewport);
+      readyResolve(context);
       document.dispatchEvent(new CustomEvent("companion-context-change",{detail:context}));return;
+    }
+    if(message.kind==="viewport"){
+      applyHostViewport(message.viewport||message);
+      return;
     }
     if(message.kind==="draft-action"){
       Promise.resolve().then(()=>draftHandler?.[message.action]?.()).then(result=>
@@ -150,6 +192,9 @@
     send({kind:"reading-source",requestId,viewToken,titles});
   });}
   window.AstrBotPluginPage={ready:()=>ready,getContext:()=>context,
+    getHostViewport:()=>hostViewport,
+    requestHostViewport:()=>{send({kind:"viewport-request"});return hostViewport;},
+    scrollHostToOffset:(top,height=0,reduced=false)=>send({kind:"focus-scroll",top:Number(top)||0,height:Number(height)||0,reduced:Boolean(reduced)}),
     addReadingSource,
     confirm:request=>hostConfirm(request),
     registerDraftHandler:handler=>{draftHandler=handler;},
