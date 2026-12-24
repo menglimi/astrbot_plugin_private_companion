@@ -17,17 +17,67 @@ class CalendarTools:
     def __init__(self, calendar, messages):
         self.calendar, self.messages = calendar, messages
         self.sources = GrowthToolSources(messages)
+        event_schema = {
+            "type": "object",
+            "description": (
+                "新增或修改时，填写 kind、title、detail、schedule、duration_minutes 和 presence。"
+                "create/revise 必须提供全部六项，即使 detail 或 presence 内容为空。"
+                "schedule 使用含时区的 anchor 和 timezone_name，频率支持 once/daily/weekly/monthly/yearly。"
+                "exception 使用 sequence 和 start（null 关闭该期次），remind 使用 sequence。"
+                "presence 是最多 8 个字符、用于公开展示的角色短状态。修改和取消约定不等于用户确认约定。"
+            ),
+            "properties": {
+                "kind": {"type": "string", "enum": ["role_plan", "user_report", "commitment"]},
+                "title": {"type": "string", "minLength": 1, "maxLength": 256},
+                "detail": {"type": "string", "maxLength": 4096},
+                "schedule": {
+                    "type": "object",
+                    "description": "包括带时区的 anchor、timezone_name 和日历返回的频率、间隔与结束规则。",
+                },
+                "duration_minutes": {"type": "integer", "minimum": 1, "maximum": 1440},
+                "presence": {"type": "string", "maxLength": 8},
+            },
+        }
+        evidence_description = (
+            "涉及本轮消息时，先调用 companion_v2_turn_evidence，并把该工具返回的本轮 evidence_handles"
+            " 原样填入此处，每个句柄一项。不要改写句柄或用自行概括的文字替代。"
+        )
         self.catalog = (
-            ToolSpec("calendar.query", "查看当前角色日历；时间是计划，不是已发生经历。", encode({"type": "object",
+            ToolSpec("calendar.query", "查看当前角色日历；时间是计划，不是已发生经历。" + self.instruction, encode({"type": "object",
                 "properties": {"after_id": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": 20}},
                 "additionalProperties": False})),
-            ToolSpec("calendar.command", "新增、修改、取消计划或提议约定，设置期次例外或提醒；不替用户确认约定。", encode({
+            ToolSpec("calendar.command", "新增、修改、取消计划或提议约定，设置期次例外或提醒；不替用户确认约定。" + self.instruction, encode({
                 "type": "object", "properties": {
                     "action": {"type": "string", "enum": ["create", "revise", "cancel", "exception", "remind"]},
                     "id": {"type": "string"}, "expected_revision": {"type": "integer", "minimum": 0},
-                    "data": {"type": "object", "description": "create/revise: kind(role_plan/user_report/commitment), title, detail, schedule(anchor含时区/timezone_name/frequency/interval/count/fold/gap_policy), duration_minutes, presence(公开短状态)。exception: sequence,start(null取消此期次)。remind: sequence。"},
-                    "evidence_handles": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 8}},
-                "required": ["action", "id", "expected_revision", "evidence_handles"], "additionalProperties": False})),
+                    "data": event_schema,
+                    "evidence_handles": {
+                        "type": "array",
+                        "description": evidence_description,
+                        "items": {"type": "string"},
+                        "minItems": 1,
+                        "maxItems": 8,
+                    },
+                },
+                "required": ["action", "id", "expected_revision", "evidence_handles"],
+                "allOf": [{
+                    "if": {
+                        "properties": {"action": {"enum": ["create", "revise"]}},
+                        "required": ["action"],
+                    },
+                    "then": {
+                        "required": ["data"],
+                        "properties": {
+                            "data": {
+                                "required": [
+                                    "kind", "title", "detail", "schedule", "duration_minutes", "presence",
+                                ],
+                            },
+                        },
+                    },
+                }],
+                "additionalProperties": False,
+            })),
         )
 
     def catalog_for(self, context):

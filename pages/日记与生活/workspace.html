@@ -127,7 +127,11 @@
     </nav>
     <section id="archive" class="tab-panel">
       <div class="section-head"><div><h2>私人书写</h2></div>
-        <button id="write-diary" class="primary" type="button">写今天的日记</button></div>
+        <div class="section-actions">
+          <button id="backfill-diary" class="secondary" type="button"><span>补写往日日记</span><span id="backfill-badge" class="count-pill" hidden></span></button>
+          <button id="write-diary" class="primary" type="button">写今天的日记</button>
+        </div>
+      </div>
       <div class="archive-layout"><aside><div id="journal-list" aria-label="日记目录"><p class="empty">正在读取记录…</p></div>
         <div class="pagination"><button id="newer" class="quiet" type="button" disabled>较新记录</button><button id="older" class="quiet" type="button" disabled>较早记录</button></div></aside>
         <article id="journal-detail" aria-live="polite"><p class="empty">选择一篇日记或梦境。</p></article></div>
@@ -151,7 +155,7 @@
     <section id="receipts" class="tab-panel" hidden>
       <div class="section-head"><div><h2>执行记录</h2></div></div>
       <div id="receipt-list" class="activity-list"></div>
-      <form id="retry-form" class="retry-form"><h3>重试已确定失败的书写</h3>
+      <form id="retry-form" class="retry-form" hidden><h3>重试已确定失败的书写</h3>
         <label>失败的书写<select id="retry-id" required><option value="">选择失败的书写</option></select></label>
         <label>日记日期<input id="retry-date" type="date" required></label>
         <p class="muted">只可重试已确定失败的日记；梦境请到睡眠记录重试。</p>
@@ -162,13 +166,21 @@
   <dialog id="editor" aria-labelledby="dialog-title">
     <form id="editor-form"><div class="section-head"><h2 id="dialog-title">编辑</h2><button id="close-dialog" class="quiet" type="button" aria-label="关闭">关闭</button></div>
       <p id="dialog-description" class="muted"></p>
+      <div id="backfill-field" class="backfill-field" hidden>
+        <div id="backfill-chips-wrap" class="backfill-chips-wrap" hidden>
+          <span class="backfill-sublabel">近期缺失或待重试日期</span>
+          <div id="backfill-chips" class="backfill-chips" role="group" aria-label="快捷选择往日日期"></div>
+        </div>
+        <label for="backfill-date">补写日期<input id="backfill-date" type="date"></label>
+        <p id="backfill-match-note" class="muted backfill-match-note" hidden></p>
+      </div>
       <label id="title-field">标题<input id="text-title" maxlength="160"></label>
       <label id="body-field">正文<textarea id="text-body" rows="12"></textarea></label>
       <label id="glow-field">醒后余韵<textarea id="text-glow" rows="3"></textarea></label>
       <label id="minutes-field">睡眠时长（分钟）<input id="minutes" type="number" min="1" max="1440" value="480"></label>
       <label id="retry-field">书写记录<select id="dream-retry"><option value="">首次记录</option></select></label>
       <p id="dialog-error" role="alert" hidden></p>
-      <div class="dialog-actions"><button id="dialog-submit" class="primary" type="submit">确认</button></div>
+      <div class="dialog-actions"><button id="dialog-secondary-submit" class="secondary" type="button" hidden></button><button id="dialog-submit" class="primary" type="submit">确认</button></div>
     </form>
   </dialog>
 </body>

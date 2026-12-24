@@ -145,24 +145,18 @@ def canonical_fingerprint(value: Any) -> str:
     return hashlib.sha256(canonical_json(normalized).encode("utf-8")).hexdigest()
 
 
-def _extract_role_state_token(details: Mapping[str, Any]) -> str | None:
-    """Extract a stable identity token for ``role_state`` with zero DB queries.
-
-    Prefers monotonic integer ``revision > 0`` (qualified by active sleep/stale
-    transitions so wake-up shifts before refresh are treated as fresh), falling
-    back to a canonical SHA-256 fingerprint of the somatic state payload.
-    Returns ``None`` when no role-state somatic payload is present.
-    """
+def _extract_role_state_core(details: Mapping[str, Any]) -> tuple[Mapping[str, Any] | None, Mapping[str, Any] | None]:
+    """Return ``(content, core)`` for the ``role_state`` section, or ``(None, None)``."""
     bg = details.get("companion_background")
     sections = bg.get("sections") if isinstance(bg, Mapping) else None
     if not isinstance(sections, (list, tuple)):
-        return None
+        return None, None
     target_section = next(
         (sec for sec in sections if isinstance(sec, Mapping) and sec.get("title") == _ROLE_STATE_SECTION_TITLE),
         None,
     )
     if target_section is None:
-        return None
+        return None, None
 
     content: Mapping[str, Any] | None = None
     materials = target_section.get("materials")
@@ -192,11 +186,26 @@ def _extract_role_state_token(details: Mapping[str, Any]) -> str | None:
         content = target_section
 
     if not isinstance(content, Mapping):
-        return None
+        return None, None
     sim = content.get("simulation")
     core = sim if isinstance(sim, Mapping) else content
     if not isinstance(sim, Mapping) and not any(k in core for k in _ROLE_STATE_SIGNAL_KEYS):
+        return None, None
+    return content, core
+
+
+def _extract_role_state_token(details: Mapping[str, Any]) -> str | None:
+    """Extract a stable identity token for ``role_state`` with zero DB queries.
+
+    Prefers monotonic integer ``revision > 0`` (qualified by active sleep/stale
+    transitions so wake-up shifts before refresh are treated as fresh), falling
+    back to a canonical SHA-256 fingerprint of the somatic state payload.
+    Returns ``None`` when no role-state somatic payload is present.
+    """
+    content, core = _extract_role_state_core(details)
+    if content is None or core is None:
         return None
+    sim = content.get("simulation")
 
     raw_rev = core.get("revision")
     if raw_rev is None and core is not content:
@@ -220,6 +229,67 @@ def _extract_role_state_token(details: Mapping[str, Any]) -> str | None:
         return None
     digest = hashlib.sha256(canonical_json(stable_core).encode("utf-8")).hexdigest()[:16]
     return f"fp:{digest}"
+
+
+def _extract_role_state_semantic_token(details: Mapping[str, Any]) -> str | None:
+    """Extract a semantic state signature resilient to minor maintenance prose rewrites.
+
+    Tracks structural state dimensions (``sleep_execution.state``, ``sleep_level``,
+    ``busy_level``, ``room_category``, ``outing_kind``, ``presence``) so periodic
+    maintenance refreshes that remain in the exact same sleep/room state do not
+    re-trigger full somatic prose injection. Falls back to ``_extract_role_state_token``.
+    """
+    content, core = _extract_role_state_core(details)
+    if content is None or core is None:
+        return None
+    vals = core.get("values") if isinstance(core.get("values"), Mapping) else core
+    sig: dict[str, str] = {}
+    sleep_exec = core.get("sleep_execution")
+    if isinstance(sleep_exec, Mapping):
+        sleep_state = str(sleep_exec.get("state") or "").strip().lower()
+        if sleep_state:
+            sig["sleep_state"] = sleep_state
+    if isinstance(vals, Mapping):
+        for key in ("sleep_level", "busy_level", "room_category", "outing_kind", "presence"):
+            val = vals.get(key)
+            if isinstance(val, str) and val.strip():
+                sig[key] = " ".join(val.split())[:48]
+    world_loc = details.get("world_location")
+    if isinstance(world_loc, Mapping):
+        room = world_loc.get("room") or world_loc.get("location")
+        if isinstance(room, str) and room.strip():
+            sig.setdefault("room", " ".join(room.split())[:36])
+    if sig:
+        return "sem:" + hashlib.sha256(canonical_json(sig).encode("utf-8")).hexdigest()[:16]
+    return _extract_role_state_token(details)
+
+
+def _mark_role_state_somatic_elided(details: dict[str, Any]) -> dict[str, Any]:
+    """Mark the ``role_state`` section to elide unchanged somatic prose without pink-elephant text."""
+    bg = details.get("companion_background")
+    if not isinstance(bg, Mapping):
+        return details
+    sections = bg.get("sections")
+    if not isinstance(sections, (list, tuple)):
+        return details
+    changed = False
+    new_sections: list[Any] = []
+    for sec in sections:
+        if isinstance(sec, Mapping) and sec.get("title") == _ROLE_STATE_SECTION_TITLE and not changed:
+            sec_copy = dict(sec)
+            sec_copy["elide_somatic"] = True
+            sec_copy.pop("repeat_note", None)
+            new_sections.append(sec_copy)
+            changed = True
+        else:
+            new_sections.append(sec)
+    if not changed:
+        return details
+    out = dict(details)
+    new_bg = dict(bg)
+    new_bg["sections"] = new_sections
+    out["companion_background"] = new_bg
+    return out
 
 
 def _annotate_role_state_repeat(
@@ -405,6 +475,9 @@ class _WindowBaseline:
     reset_window_key: str = ""
 
 
+_IN_FLOW_TEMPORAL_ELISION_MAX_GAP_SECONDS = 20 * 60.0
+
+
 @dataclass
 class _RoleStateRepeatState:
     """Per-window bounded tracker for consecutive unchanged role_state injections."""
@@ -416,6 +489,18 @@ class _RoleStateRepeatState:
     last_seen_at: datetime
     last_host_len: int
     streak: int = 1
+    reset_window_key: str = ""
+    semantic_token: str = ""
+
+
+@dataclass
+class _TemporalFlowState:
+    """Per-window bounded tracker for in-flow temporal header elision."""
+
+    local_day: str
+    period: str
+    last_turn_ref: str
+    last_seen_at: datetime
     reset_window_key: str = ""
 
 
@@ -438,6 +523,7 @@ class ZoneCStateFingerprintTracker:
         self._role_state_repeat_threshold = max(2, int(role_state_repeat_threshold))
         self._entries: OrderedDict[str, _WindowBaseline] = OrderedDict()
         self._role_state_entries: OrderedDict[str, _RoleStateRepeatState] = OrderedDict()
+        self._temporal_entries: OrderedDict[str, _TemporalFlowState] = OrderedDict()
         self._lock = threading.Lock()
 
     def invalidate(self, window_key: str | None = None) -> int:
@@ -446,9 +532,11 @@ class ZoneCStateFingerprintTracker:
                 count = len(set(self._entries) | set(self._role_state_entries))
                 self._entries.clear()
                 self._role_state_entries.clear()
+                self._temporal_entries.clear()
                 return count
             removed_delta = self._entries.pop(window_key, None) is not None
             removed_role = self._role_state_entries.pop(window_key, None) is not None
+            self._temporal_entries.pop(window_key, None)
             return 1 if (removed_delta or removed_role) else 0
 
     def invalidate_window(self, window: Any) -> int:
@@ -469,6 +557,7 @@ class ZoneCStateFingerprintTracker:
             for wkey in matched:
                 self._entries.pop(wkey, None)
                 self._role_state_entries.pop(wkey, None)
+                self._temporal_entries.pop(wkey, None)
             return len(matched)
 
     def _prune_expired_role_state_locked(self, current_now: datetime) -> None:
@@ -492,14 +581,18 @@ class ZoneCStateFingerprintTracker:
         local_day: str,
         now: datetime,
         reset_window_key: str = "",
+        use_semantic_token: bool = False,
+        preserve_across_reset: bool = False,
     ) -> tuple[int, bool]:
         """Track consecutive turns seeing the same unchanged ``role_state`` in a window.
 
         Returns ``(streak, should_annotate)``. Idempotent for same-turn retries,
-        and resets immediately on new ``revision``/fingerprint, cid change,
-        history reset, day rollover, or TTL expiry.
+        and resets immediately on new ``revision``/fingerprint (or semantic state
+        change when ``use_semantic_token=True``), cid change, day rollover, or
+        TTL expiry.
         """
         state_token = _extract_role_state_token(details)
+        semantic_token = _extract_role_state_semantic_token(details) if use_semantic_token else ""
         with self._lock:
             self._prune_expired_role_state_locked(now)
             if state_token is None:
@@ -511,11 +604,17 @@ class ZoneCStateFingerprintTracker:
             if existing is not None:
                 self._role_state_entries.move_to_end(window_key)
                 age = (now - existing.last_seen_at).total_seconds()
+                same_state = (
+                    (use_semantic_token and bool(semantic_token) and existing.semantic_token == semantic_token)
+                    or existing.state_token == state_token
+                )
+                history_reset = (not preserve_across_reset) and host_history_len < existing.last_host_len
+                cid_changed = (not preserve_across_reset) and existing.conversation_cid != conversation_cid
                 reset_needed = (
-                    existing.conversation_cid != conversation_cid
+                    cid_changed
                     or existing.local_day != local_day
-                    or existing.state_token != state_token
-                    or host_history_len < existing.last_host_len
+                    or not same_state
+                    or history_reset
                     or age > self._role_state_repeat_ttl_seconds
                     or age < -5.0
                 )
@@ -530,6 +629,7 @@ class ZoneCStateFingerprintTracker:
                     last_host_len=host_history_len,
                     streak=1,
                     reset_window_key=reset_window_key,
+                    semantic_token=semantic_token,
                 )
                 self._prune_expired_role_state_locked(now)
                 return 1, False
@@ -538,11 +638,82 @@ class ZoneCStateFingerprintTracker:
             if existing.last_turn_ref != turn_ref:
                 existing.streak += 1
                 existing.last_turn_ref = turn_ref
+            existing.state_token = state_token
+            if semantic_token:
+                existing.semantic_token = semantic_token
+            existing.conversation_cid = conversation_cid
             existing.last_seen_at = now
             existing.last_host_len = host_history_len
             if reset_window_key and not existing.reset_window_key:
                 existing.reset_window_key = reset_window_key
             return existing.streak, existing.streak >= self._role_state_repeat_threshold
+
+    def observe_temporal_flow(
+        self,
+        details: Mapping[str, Any],
+        *,
+        window_key: str,
+        turn_ref: str,
+        local_day: str,
+        now: datetime,
+        reset_window_key: str = "",
+        temporal_query_active: bool = False,
+    ) -> bool:
+        """Return True when Zone C ``[此刻时空]`` can be cleanly elided on an in-flow turn."""
+        if temporal_query_active:
+            return False
+        conv = details.get("conversation") if isinstance(details.get("conversation"), Mapping) else {}
+        clock = conv.get("local_calendar_context") or conv.get("current_local_time")
+        period = str(clock.get("period") or "").strip() if isinstance(clock, Mapping) else ""
+        personal_dates = conv.get("personal_date_context")
+        has_personal_dates = isinstance(personal_dates, Mapping) and bool(
+            personal_dates.get("entries") or personal_dates.get("auto_anniversaries")
+        )
+        gap = conv.get("interaction_gap")
+        gap_non_flow = False
+        if isinstance(gap, Mapping):
+            band = str(gap.get("band") or "").strip().lower()
+            mins = gap.get("elapsed_minutes")
+            days = gap.get("days_apart")
+            if band in ("overnight", "same_day_pause"):
+                gap_non_flow = True
+            elif isinstance(days, int) and days >= 1:
+                gap_non_flow = True
+            elif isinstance(mins, (int, float)) and float(mins) >= 20.0:
+                gap_non_flow = True
+
+        with self._lock:
+            existing = self._temporal_entries.get(window_key)
+            can_elide = False
+            if existing is not None:
+                self._temporal_entries.move_to_end(window_key)
+                age = (now - existing.last_seen_at).total_seconds()
+                if (
+                    existing.local_day == local_day
+                    and existing.period == period
+                    and -5.0 <= age <= _IN_FLOW_TEMPORAL_ELISION_MAX_GAP_SECONDS
+                    and not has_personal_dates
+                    and not gap_non_flow
+                ):
+                    can_elide = True
+                if existing.last_turn_ref != turn_ref:
+                    existing.local_day = local_day
+                    existing.period = period
+                    existing.last_turn_ref = turn_ref
+                    existing.last_seen_at = now
+                if reset_window_key and not existing.reset_window_key:
+                    existing.reset_window_key = reset_window_key
+            else:
+                self._temporal_entries[window_key] = _TemporalFlowState(
+                    local_day=local_day,
+                    period=period,
+                    last_turn_ref=turn_ref,
+                    last_seen_at=now,
+                    reset_window_key=reset_window_key,
+                )
+                while len(self._temporal_entries) > self._max_windows:
+                    self._temporal_entries.popitem(last=False)
+            return can_elide
 
     def _local_hhmm_and_day(self, details: Mapping[str, Any], now: datetime) -> tuple[str, str]:
         conv = details.get("conversation")
@@ -615,6 +786,9 @@ class ZoneCStateFingerprintTracker:
         pinned_zone_b_titles: frozenset[str] = frozenset(),
         pinned_zone_b_fingerprints: Mapping[str, str] | None = None,
         reset_window_key: str = "",
+        elide_in_flow_temporal: bool = False,
+        elide_repeated_somatic: bool = False,
+        temporal_query_active: bool = False,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         """Slim details only when a prior Zone C frame is actually persisted in history."""
         if not window_key or not isinstance(details, dict) or not details:
@@ -638,9 +812,31 @@ class ZoneCStateFingerprintTracker:
             local_day=local_day,
             now=current_now,
             reset_window_key=reset_window_key,
+            use_semantic_token=bool(elide_repeated_somatic),
+            preserve_across_reset=bool(elide_repeated_somatic),
         )
+        temporal_elided = (
+            self.observe_temporal_flow(
+                details,
+                window_key=window_key,
+                turn_ref=turn_ref,
+                local_day=local_day,
+                now=current_now,
+                reset_window_key=reset_window_key,
+                temporal_query_active=temporal_query_active,
+            )
+            if elide_in_flow_temporal
+            else False
+        )
+        somatic_elided = bool(role_state_repeated and elide_repeated_somatic)
+        apply_repeat_note = bool(role_state_repeated and not elide_repeated_somatic)
         if not persisted_in_history:
-            out_details = _annotate_role_state_repeat(details) if role_state_repeated else details
+            if somatic_elided:
+                out_details = _mark_role_state_somatic_elided(details)
+            elif apply_repeat_note:
+                out_details = _annotate_role_state_repeat(details)
+            else:
+                out_details = details
             slimmed_chars = len(canonical_json(out_details))
             saved_chars = max(0, original_chars - slimmed_chars)
             return out_details, {
@@ -651,6 +847,8 @@ class ZoneCStateFingerprintTracker:
                 "ghost_hashes_emitted": 0,
                 "role_state_repeat_streak": role_state_streak,
                 "role_state_anti_repeat_applied": role_state_repeated,
+                "role_state_somatic_elided": somatic_elided,
+                "temporal_elided": temporal_elided,
             }
         bg_now, top_now = self._extract_slow_snapshot(details)
         if not bg_now and not top_now:
@@ -1241,6 +1439,8 @@ def render_companion_scene(
     *,
     reply_temperature_hint: str = "",
     turn_notes: Mapping[str, str] | None = None,
+    elide_temporal: bool = False,
+    elide_somatic: bool = False,
 ) -> str:
     """Render per-turn dynamic Zone C facts as a crisp natural-Chinese ``<companion_scene>`` sketch."""
     if not isinstance(details, Mapping):
@@ -1248,11 +1448,11 @@ def render_companion_scene(
 
     lines: list[str] = []
 
-    # 1. [此刻时空]
+    # 1. [此刻时空] (omitted on in-flow turns when elide_temporal=True to avoid clock-hour priming)
     conv = details.get("conversation") if isinstance(details.get("conversation"), Mapping) else {}
     clock = conv.get("local_calendar_context") or conv.get("current_local_time")
     time_bits: list[str] = []
-    if isinstance(clock, Mapping):
+    if not elide_temporal and isinstance(clock, Mapping):
         date_str = _short_text(clock.get("local_date") or clock.get("date"), 16)
         weekday = _short_text(clock.get("weekday"), 10)
         hm = _short_text(clock.get("local_time") or clock.get("time"), 10)
@@ -1283,7 +1483,7 @@ def render_companion_scene(
         if extras:
             time_bits.append("（" + "｜".join(extras) + "）")
     personal_dates = conv.get("personal_date_context")
-    if isinstance(personal_dates, Mapping):
+    if not elide_temporal and isinstance(personal_dates, Mapping):
         p_entries = personal_dates.get("entries") or ()
         anniv = personal_dates.get("auto_anniversaries") or ()
         date_notes: list[str] = []
@@ -1300,6 +1500,7 @@ def render_companion_scene(
     # Index companion_background sections cleanly.
     sections_by_title: dict[str, list[Any]] = {}
     role_state_repeat_note = ""
+    role_state_elide_somatic = bool(elide_somatic)
     other_bg_bits: list[str] = []
     bg = details.get("companion_background")
     if isinstance(bg, Mapping):
@@ -1309,8 +1510,11 @@ def render_companion_scene(
                 if not isinstance(sec, Mapping):
                     continue
                 title = str(sec.get("title") or "").strip()
-                if title == _ROLE_STATE_SECTION_TITLE and not role_state_repeat_note:
-                    role_state_repeat_note = _short_text(sec.get("repeat_note"), 64)
+                if title == _ROLE_STATE_SECTION_TITLE:
+                    if sec.get("elide_somatic") is True:
+                        role_state_elide_somatic = True
+                    elif not role_state_repeat_note:
+                        role_state_repeat_note = _short_text(sec.get("repeat_note"), 64)
                 contents = _extract_material_contents(sec)
                 if title:
                     sections_by_title.setdefault(title, []).extend(contents)
@@ -1380,7 +1584,11 @@ def render_companion_scene(
             cw_txt = _short_text(cw.get("summary") or cw.get("activity") or cw.get("room"), 36)
             if cw_txt and cw_txt not in loc_cues:
                 loc_cues.append(cw_txt)
-    if somatic_bits or loc_cues:
+    if role_state_elide_somatic:
+        # Elide unchanged somatic prose completely (no pink-elephant negative suffix).
+        if loc_cues:
+            lines.append("[当前在场] " + "｜".join(loc_cues[:3]))
+    elif somatic_bits or loc_cues:
         base_somatic = "，".join(somatic_bits[:3])
         suffix_parts: list[str] = []
         if loc_cues:
@@ -1615,6 +1823,8 @@ def apply_zone_c_state_delta(
     persisted_in_history: bool | None = None,
     pinned_zone_b_titles: frozenset[str] = frozenset(),
     pinned_zone_b_fingerprints: Mapping[str, str] | None = None,
+    elide_in_flow_temporal: bool | None = None,
+    elide_repeated_somatic: bool | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Hook-friendly wrapper that slims *details* without ghost hashes on ephemeral turns."""
     if application is None or not isinstance(prepared, Mapping) or not isinstance(details, dict):
@@ -1642,6 +1852,24 @@ def apply_zone_c_state_delta(
         else history_contains_zone_c_frame(contexts)
     )
     reset_window_key = _reset_window_key_for_scope(getattr(context, "scope", None))
+    is_group_channel = str(prepared.get("channel") or "").strip().lower() == "group"
+    pres = prepared.get("presentation_settings") if isinstance(prepared.get("presentation_settings"), Mapping) else {}
+    group_elision_enabled = bool(pres.get("group_zone_c_temporal_elision_enabled", False))
+    resolved_elide_temporal = (
+        bool(elide_in_flow_temporal)
+        if elide_in_flow_temporal is not None
+        else (is_group_channel and group_elision_enabled)
+    )
+    resolved_elide_somatic = (
+        bool(elide_repeated_somatic)
+        if elide_repeated_somatic is not None
+        else (is_group_channel and group_elision_enabled)
+    )
+    bundle = prepared.get("laya_turn_bundle") or prepared.get("turn_intent_bundle")
+    temporal_scope = str(getattr(bundle, "temporal_recall_scope", "") or "").strip().lower()
+    if not temporal_scope and isinstance(bundle, Mapping):
+        temporal_scope = str(bundle.get("temporal_recall_scope") or "").strip().lower()
+    temporal_query_active = bool(temporal_scope and temporal_scope != "none")
     return tracker.slim_details(
         details,
         window_key=window_key,
@@ -1653,6 +1881,9 @@ def apply_zone_c_state_delta(
         pinned_zone_b_titles=pinned_zone_b_titles,
         pinned_zone_b_fingerprints=pinned_zone_b_fingerprints,
         reset_window_key=reset_window_key,
+        elide_in_flow_temporal=resolved_elide_temporal,
+        elide_repeated_somatic=resolved_elide_somatic,
+        temporal_query_active=temporal_query_active,
     )
 
 
