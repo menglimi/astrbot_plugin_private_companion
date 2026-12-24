@@ -187,6 +187,8 @@ class LifeWebAPI:
                 "read": {"activity_id"}, "wake": {"activity_id"}, "cancel": {"activity_id"}, "withdraw": {"activity_id"},
                 "remove": {"activity_id"},
                 "diary": {"local_date", "retry_of"}, "dream": {"activity_id", "retry_of"},
+                "backfill": {"local_date", "retry_of"},
+                "retry": {"local_date", "retry_of", "kind", "activity_id"},
                 "abandon_unknown_trigger": {"operation_id", "kind", "local_date", "timezone"},
                 "edit": {"kind", "local_date", "body", "afterglow", "timezone"},
                 "delete": {"kind", "local_date", "timezone"},
