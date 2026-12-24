@@ -69,11 +69,6 @@ BLOCK_METADATA: dict[str, tuple[str, str, dict[str, str] | None]] = {
         "system.prompts.reply_policy",
         _jump_system_prompt("reply_policy"),
     ),
-    "role_profile": (
-        "角色资料档案",
-        "role.profile.name",
-        _jump_setting("role.profile", "basic", "name", label="角色资料"),
-    ),
     "relationship_profile": (
         "关系档案与称呼",
         "relationship.profile.relationship_stage",

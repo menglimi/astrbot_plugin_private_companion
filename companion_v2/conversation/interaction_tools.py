@@ -5,6 +5,7 @@
 它只作用于当前会话，不跨窗口、不解析到其他群，也不替代文字回复。
 """
 
+from companion_v2.conversation.pokes import POKE_TOOL_SCHEMA_MAX_TIMES
 from companion_v2.execution.models import encode
 from companion_v2.model_gateway.models import ToolSpec
 
@@ -14,7 +15,7 @@ POKE_ACTION = "interaction.poke"
 POKE_SPEC = ToolSpec(
     POKE_ACTION,
     "戳一戳（拍一拍）当前会话里的对象：无论对方开口要求，还是聊到兴头上想顺手戳一下或连戳几下都可调用。"
-    "群聊填 target（昵称、群名片或账号，不猜同名），私聊可省；可用 times 指定连戳 1–5 下。"
+    f"群聊填 target（昵称、群名片或账号，不猜同名），私聊可省；可用 times 指定连戳 1–{POKE_TOOL_SCHEMA_MAX_TIMES} 下。"
     "它不代替文字回复；以返回的实际送达次数（delivered_times）为准自然接话，未知状态不要盲目重试。",
     encode({
         "type": "object",
@@ -27,8 +28,8 @@ POKE_SPEC = ToolSpec(
             "times": {
                 "type": "integer",
                 "minimum": 1,
-                "maximum": 5,
-                "description": "可选：连续戳的次数（1–5，默认 1）。按对方要求或你此刻真实的脾气与心情自主决定戳几下。",
+                "maximum": POKE_TOOL_SCHEMA_MAX_TIMES,
+                "description": f"可选：连续戳的次数（1–{POKE_TOOL_SCHEMA_MAX_TIMES}，默认 1）。按对方要求或你此刻真实的脾气与心情自主决定戳几下。",
             },
             "reason": {
                 "type": "string",
