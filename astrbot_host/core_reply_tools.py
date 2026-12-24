@@ -68,6 +68,68 @@ _UNSET = object()
 _STATIC_TOOL_TEMPLATE_LOCK = threading.Lock()
 _STATIC_TOOL_TEMPLATE_CACHE: dict[tuple[Any, ...], Any] = {}
 _STATIC_TOOL_TEMPLATE_CACHE_MAX = 512
+# Platforms whose AstrBot ``send_streaming`` delegates back to ``event.send()``
+# (so ``prepare_core_reply_outbound_message`` still runs on the first text bubble).
+_SEND_DELEGATING_STREAM_PLATFORMS = frozenset({"aiocqhttp", "discord"})
+# Platforms whose AstrBot ``send_streaming`` writes natively without re-entering
+# ``event.send()`` (or defaults ``support_streaming_message=True``).
+_NATIVE_STREAM_PLATFORMS = frozenset({"webchat", "telegram", "lark", "qq_official", "qqofficial", "dingtalk"})
+
+
+def _is_unmanaged_native_stream(event, state=None) -> bool:
+    """Return True when *event* will deliver an unmanaged native ``STREAMING_RESULT``.
+
+    In AstrBot, ``ResultDecorateStage`` skips ``STREAMING_RESULT`` (running
+    hooks only at ``STREAMING_FINISH``), and native streaming adapters such as
+    ``webchat`` stream directly without calling ``event.send()``. Any image
+    stashed in ``_pending_auto_send_images`` for
+    ``prepare_core_reply_outbound_message`` would therefore be silently lost
+    unless ``uses_managed_core_stream(event)`` owns downstream delivery.
+    """
+    if event is None:
+        return False
+    from .core_reply_segmentation import (
+        _host_streaming_response_enabled,
+        uses_managed_core_stream,
+    )
+    if uses_managed_core_stream(event):
+        return False
+
+    getter = getattr(event, "get_extra", None)
+    live = (getter("action_type") == "live") if callable(getter) else False
+    streaming = live
+    if not streaming:
+        explicit = getter("enable_streaming") if callable(getter) else None
+        if explicit is not None:
+            streaming = bool(explicit)
+        else:
+            boundary = state.get("_streaming_boundary") if isinstance(state, Mapping) else None
+            if isinstance(boundary, Mapping) and boundary.get("effective_enable_streaming") is not None:
+                streaming = bool(boundary["effective_enable_streaming"])
+            else:
+                astrbot_context = state.get("astrbot_context") if isinstance(state, Mapping) else None
+                streaming = _host_streaming_response_enabled(
+                    astrbot_context,
+                    umo=getattr(event, "unified_msg_origin", None),
+                )
+    if not streaming:
+        return False
+
+    platform_getter = getattr(event, "get_platform_name", None)
+    platform = platform_getter() if callable(platform_getter) else None
+    if not platform:
+        platform = getattr(getattr(event, "platform_meta", None), "name", None)
+    platform_name = str(platform or "").strip().lower()
+    if platform_name in _SEND_DELEGATING_STREAM_PLATFORMS:
+        return False
+
+    meta = getattr(event, "platform_meta", None)
+    support_streaming = getattr(meta, "support_streaming_message", None)
+    if support_streaming is False:
+        return False
+    if support_streaming is True:
+        return True
+    return platform_name in _NATIVE_STREAM_PLATFORMS
 _MANIFEST_CACHE_LOCK = threading.Lock()
 _MANIFEST_CACHE_BY_APP: WeakKeyDictionary = WeakKeyDictionary()
 _MANIFEST_CACHE_MAX_PER_APP = 128
@@ -2157,7 +2219,19 @@ class CoreReplyToolSession:
         delivered_count = len(delivered_indices)
 
         clean_caption = " ".join(str(caption or "").split()).strip()[:300]
-        bundle_with_text = bool(prefs.get("image_bundle_with_first_text", False)) and not clean_caption
+        wants_bundle = bool(prefs.get("image_bundle_with_first_text", False)) and not clean_caption
+        unmanaged_stream = (
+            wants_bundle
+            and delivered_count > 0
+            and _is_unmanaged_native_stream(self.event, self.state)
+        )
+        if unmanaged_stream:
+            logger.info(
+                "[CompanionV2][image] stage=auto_send event_ref=%s action=fallback_direct_send "
+                "reason=unmanaged_native_stream",
+                (self.prepared or {}).get("event_ref", "unknown") if isinstance(self.prepared, Mapping) else "unknown",
+            )
+        bundle_with_text = wants_bundle and not unmanaged_stream
         if bundle_with_text and delivered_count > 0:
             pending_list = self.state.setdefault("_pending_auto_send_images", [])
             if isinstance(pending_list, list):

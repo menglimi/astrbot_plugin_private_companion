@@ -13,20 +13,32 @@ from unittest.mock import AsyncMock, patch
 
 from tests import astrbot_data_root  # noqa: F401 - isolate the SDK before import
 try:
-    from astrbot.core.message.components import Face, Plain
+    from astrbot.core.message.components import Face, Image, Plain
     from astrbot.core.message.message_event_result import MessageChain
     from astrbot.core.platform.message_type import MessageType
-    from astrbot_host.core_reply import prepare_core_reply_event, restore_core_reply_event
+    from astrbot_host.core_reply import (
+        CORE_REPLY_CONTEXT_EXTRA,
+        prepare_core_reply_event,
+        restore_core_reply_event,
+    )
     from astrbot_host.core_reply_media_delivery import native_wire_message
-    from astrbot_host.core_reply_tools import inject_core_reply_tools
+    from astrbot_host.core_reply_outbound import prepare_core_reply_outbound_message
+    from astrbot_host.core_reply_tools import (
+        CoreReplyToolSession,
+        _is_unmanaged_native_stream,
+        inject_core_reply_tools,
+    )
     from astrbot_host.multi_controller import AstrBotMultiController
     from astrbot_host.setup_api import SetupWebAPI
     from companion_v2.adapters.astrbot.platform_sender import AstrBotPlatformSender
     HAS_ASTRBOT_SDK = True
 except ModuleNotFoundError:
-    Face = Plain = MessageChain = MessageType = None
+    Face = Image = Plain = MessageChain = MessageType = None
+    CORE_REPLY_CONTEXT_EXTRA = None
     prepare_core_reply_event = restore_core_reply_event = native_wire_message = None
-    inject_core_reply_tools = AstrBotMultiController = SetupWebAPI = AstrBotPlatformSender = None
+    prepare_core_reply_outbound_message = None
+    CoreReplyToolSession = _is_unmanaged_native_stream = inject_core_reply_tools = None
+    AstrBotMultiController = SetupWebAPI = AstrBotPlatformSender = None
     HAS_ASTRBOT_SDK = False
 
 from astrbot_host.binding import event_identity
@@ -153,6 +165,8 @@ class FakeWebChatEvent(FakeEvent):
         self.text = text
         self.created_at = NOW.timestamp() if created_at is None else created_at
         self._extras = {}
+        self.sent = []
+        self._has_send_oper = False
 
     def get_platform_name(self):
         return "webchat"
@@ -515,6 +529,196 @@ class WebChatHostIntegrationTests(unittest.IsolatedAsyncioTestCase):
         with patch("astrbot_host.setup_api.request", req_empty):
             profile_resp = await api.profile()
         self.assertEqual(profile_resp["status"], "ok", profile_resp)
+
+
+@unittest.skipUnless(HAS_ASTRBOT_SDK, "requires AstrBot SDK")
+class WebChatUnmanagedStreamImageGuardTests(unittest.IsolatedAsyncioTestCase):
+    """Prove image_bundle_with_first_text never drops images on unmanaged native streams."""
+
+    def _make_session(self, event, *, platform: str, channel: str = "private", state_extra=None):
+        prepared = {
+            "channel": channel,
+            "event_ref": f"{platform}-evt-1",
+            "outbound_settings": {},
+        }
+        state = {
+            "prepared": prepared,
+            "send_attempts": 0,
+            "send_returns": 0,
+            "send_failed": 0,
+            "send_unknown": 0,
+            **(state_extra or {}),
+        }
+        event.set_extra(CORE_REPLY_CONTEXT_EXTRA, state)
+        session = object.__new__(CoreReplyToolSession)
+        session.event = event
+        session.state = state
+        session.prepared = prepared
+        session.context = NS(
+            scope=NS(
+                kind=ScopeKind.GROUP if channel == "group" else ScopeKind.PRIVATE,
+                platform=platform,
+                native_scope_id=USER if platform == "webchat" else "200",
+            )
+        )
+        session.application = NS(runtime=object())
+        return session, state, prepared
+
+    async def _run_auto_send(self, session, *, bundle_with_first_text: bool = True):
+        fake_image = NS(descriptor=NS(mime_type="image/png"), content=b"\x89PNG\r\n\x1a\n")
+        gate_allow = lambda _ev, chain, source="auto_send": NS(blocked_count=0, notice="", message=chain)
+        with patch(
+            "companion_v2.conversation.media.output_settings.effective_settings",
+            return_value={
+                "image_delivery_mode": "auto_send",
+                "image_bundle_with_first_text": bundle_with_first_text,
+                "inspect_generated_image": False,
+            },
+        ), patch(
+            "astrbot_host.core_reply_image_review_gate.enforce_group_image_review_gate",
+            new=AsyncMock(side_effect=gate_allow),
+        ), patch(
+            "astrbot_host.core_reply.assert_core_reply_connection",
+        ), patch(
+            "astrbot_host.core_reply_tools.native_image_data",
+            return_value="iVBORw0KGgo=",
+        ):
+            raw = await session._maybe_auto_send_generated_images(
+                "image.generate",
+                "call-stream-1",
+                {"state": "succeeded", "artifact_ids": ("art-1",)},
+                (fake_image,),
+            )
+        return json.loads(raw)
+
+    async def test_webchat_unmanaged_streaming_falls_back_to_direct_auto_send(self):
+        ev = FakeWebChatEvent(text="帮我画一张图", cid=CID_1, message_id="wc-img-1")
+        ev.platform_meta = NS(name="webchat", id="webchat", support_streaming_message=True)
+        ev.set_extra("enable_streaming", True)
+        session, state, _prepared = self._make_session(ev, platform="webchat")
+
+        self.assertTrue(_is_unmanaged_native_stream(ev, state))
+        parsed = await self._run_auto_send(session, bundle_with_first_text=True)
+
+        self.assertTrue(parsed["delivered"])
+        self.assertEqual(parsed["delivery_mode"], "auto_send")
+        self.assertNotIn("bundled_with_first_text", parsed)
+        self.assertEqual(parsed["delivered_image_count"], 1)
+        self.assertNotIn("_pending_auto_send_images", state)
+        self.assertEqual(len(ev.sent), 1)
+        self.assertTrue(any(isinstance(comp, Image) for comp in ev.sent[0].chain))
+
+    async def test_webchat_host_streaming_and_live_mode_fall_back_to_direct_auto_send(self):
+        # 1) enable_streaming unset on event, host global provider_settings.streaming_response=True.
+        ev_host = FakeWebChatEvent(text="画图", cid=CID_1, message_id="wc-img-host")
+        host_ctx = NS(get_config=lambda umo=None: {"provider_settings": {"streaming_response": True}})
+        session_host, state_host, _ = self._make_session(
+            ev_host,
+            platform="webchat",
+            state_extra={"astrbot_context": host_ctx},
+        )
+        self.assertTrue(_is_unmanaged_native_stream(ev_host, state_host))
+        parsed_host = await self._run_auto_send(session_host, bundle_with_first_text=True)
+        self.assertEqual(parsed_host["delivery_mode"], "auto_send")
+        self.assertEqual(len(ev_host.sent), 1)
+
+        # 2) WebChat Live mode (action_type="live") forces STREAMING_RESULT even with enable_streaming=False.
+        ev_live = FakeWebChatEvent(text="实时画图", cid=CID_1, message_id="wc-img-live")
+        ev_live.set_extra("enable_streaming", False)
+        ev_live.set_extra("action_type", "live")
+        session_live, state_live, _ = self._make_session(ev_live, platform="webchat")
+        self.assertTrue(_is_unmanaged_native_stream(ev_live, state_live))
+        parsed_live = await self._run_auto_send(session_live, bundle_with_first_text=True)
+        self.assertEqual(parsed_live["delivery_mode"], "auto_send")
+        self.assertEqual(len(ev_live.sent), 1)
+
+    async def test_webchat_managed_streaming_and_non_streaming_keep_bundle_with_text(self):
+        # 1) Managed private segmentation on WebChat keeps bundle_with_text (send_managed_core_stream calls event.send).
+        ev_managed = FakeWebChatEvent(text="画一张", cid=CID_1, message_id="wc-img-managed")
+        ev_managed.platform_meta = NS(name="webchat", id="webchat", support_streaming_message=True)
+        ev_managed.set_extra("enable_streaming", True)
+        session_m, state_m, prepared_m = self._make_session(
+            ev_managed,
+            platform="webchat",
+            state_extra={"_reply_segmentation": {"policy": NS(enabled=True)}},
+        )
+        self.assertFalse(_is_unmanaged_native_stream(ev_managed, state_m))
+        parsed_m = await self._run_auto_send(session_m, bundle_with_first_text=True)
+        self.assertTrue(parsed_m["bundled_with_first_text"])
+        self.assertEqual(parsed_m["delivery_mode"], "bundled_with_text")
+        self.assertEqual(ev_managed.sent, [])
+        bundled_m = prepare_core_reply_outbound_message(
+            ev_managed, prepared_m, MessageChain(chain=[Plain("画好啦")])
+        )
+        self.assertTrue(any(isinstance(comp, Image) for comp in bundled_m.chain))
+        self.assertTrue(any(isinstance(comp, Plain) and comp.text == "画好啦" for comp in bundled_m.chain))
+
+        # 2) Non-streaming WebChat (enable_streaming=False) keeps bundle_with_text intact.
+        ev_nonstream = FakeWebChatEvent(text="画一张", cid=CID_1, message_id="wc-img-nonstream")
+        ev_nonstream.platform_meta = NS(name="webchat", id="webchat", support_streaming_message=True)
+        ev_nonstream.set_extra("enable_streaming", False)
+        session_ns, state_ns, prepared_ns = self._make_session(ev_nonstream, platform="webchat")
+        self.assertFalse(_is_unmanaged_native_stream(ev_nonstream, state_ns))
+        parsed_ns = await self._run_auto_send(session_ns, bundle_with_first_text=True)
+        self.assertTrue(parsed_ns["bundled_with_first_text"])
+        self.assertEqual(ev_nonstream.sent, [])
+        bundled_ns = prepare_core_reply_outbound_message(
+            ev_nonstream, prepared_ns, MessageChain(chain=[Plain("收图吧")])
+        )
+        self.assertTrue(any(isinstance(comp, Image) for comp in bundled_ns.chain))
+
+    async def test_qq_aiocqhttp_keeps_bundle_with_text_zero_regression(self):
+        for enable_streaming in (None, False, True):
+            qq_platform = NS(
+                meta=lambda: NS(name="aiocqhttp", id="qq-main", support_streaming_message=False),
+                client=NS(),
+            )
+            qq_ev = FakeEvent(NS(platform=qq_platform), event_id=f"qq-img-{enable_streaming}",
+                              sender="200", login="100", text="画一张")
+            qq_ev.platform_meta = NS(name="aiocqhttp", id="qq-main", support_streaming_message=False)
+            if enable_streaming is not None:
+                qq_ev.set_extra("enable_streaming", enable_streaming)
+            session_qq, state_qq, prepared_qq = self._make_session(qq_ev, platform="aiocqhttp")
+
+            self.assertFalse(_is_unmanaged_native_stream(qq_ev, state_qq))
+            parsed_qq = await self._run_auto_send(session_qq, bundle_with_first_text=True)
+            self.assertTrue(parsed_qq["bundled_with_first_text"])
+            self.assertEqual(parsed_qq["delivery_mode"], "bundled_with_text")
+            self.assertEqual(qq_ev.sent, [])
+            bundled_qq = prepare_core_reply_outbound_message(
+                qq_ev, prepared_qq, MessageChain(chain=[Plain("拿去")])
+            )
+            self.assertTrue(any(isinstance(comp, Image) for comp in bundled_qq.chain))
+            self.assertTrue(any(isinstance(comp, Plain) and comp.text == "拿去" for comp in bundled_qq.chain))
+
+    async def test_other_native_streaming_platforms_also_protected(self):
+        # Telegram / custom native-streaming adapter with support_streaming_message=True + enable_streaming=True.
+        tg_platform = NS(
+            meta=lambda: NS(name="telegram", id="tg-main", support_streaming_message=True),
+            client=NS(),
+        )
+        tg_ev = FakeEvent(NS(platform=tg_platform), event_id="tg-img-1", sender="200", login="100", text="画一张")
+        tg_ev.platform_meta = NS(name="telegram", id="tg-main", support_streaming_message=True)
+        tg_ev.set_extra("enable_streaming", True)
+        session_tg, state_tg, _ = self._make_session(tg_ev, platform="telegram")
+        self.assertTrue(_is_unmanaged_native_stream(tg_ev, state_tg))
+        parsed_tg = await self._run_auto_send(session_tg, bundle_with_first_text=True)
+        self.assertEqual(parsed_tg["delivery_mode"], "auto_send")
+        self.assertEqual(len(tg_ev.sent), 1)
+
+        # Adapter explicitly declaring support_streaming_message=False stays on bundle_with_text.
+        wx_platform = NS(
+            meta=lambda: NS(name="weixin_oc", id="wx-main", support_streaming_message=False),
+            client=NS(),
+        )
+        wx_ev = FakeEvent(NS(platform=wx_platform), event_id="wx-img-1", sender="200", login="100", text="画一张")
+        wx_ev.platform_meta = NS(name="weixin_oc", id="wx-main", support_streaming_message=False)
+        wx_ev.set_extra("enable_streaming", True)
+        session_wx, state_wx, _ = self._make_session(wx_ev, platform="weixin_oc")
+        self.assertFalse(_is_unmanaged_native_stream(wx_ev, state_wx))
+        parsed_wx = await self._run_auto_send(session_wx, bundle_with_first_text=True)
+        self.assertTrue(parsed_wx["bundled_with_first_text"])
+        self.assertEqual(wx_ev.sent, [])
 
 
 if __name__ == "__main__":
