@@ -622,6 +622,9 @@ class SemanticProviderCircuitBreakerTests(unittest.IsolatedAsyncioTestCase):
         svc.gateway = NS(clear=lambda: None, timeout=20)
         svc.memory = NS(continuations={})
         svc.reactions = NS(clear_lookups=lambda: None)
+        svc._qq_reaction_routers = NS(cancel_pending=AsyncMock())
+        svc._reaction_emotion_routers = NS(cancel_pending=AsyncMock(), clear=lambda: None)
+        svc.style_index = NS(invalidate=lambda: None)
         svc.backfill_runs = {}
         svc.errors = {}
 
