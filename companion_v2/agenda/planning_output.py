@@ -31,7 +31,8 @@ ACTIVITY_KINDS = (
 )
 ACTIVITY_KIND_HINT = (
     '事项种类明确时可加 activity_kind，取值 ' + " / ".join(ACTIVITY_KINDS)
-    + "。正在用餐的计划用 meal，饭后休息用 post_meal，短暂休整用 rest。无法确定时可以省略。"
+    + "。正在用餐的计划用 meal，饭后休息或消食活动用 post_meal，短暂休整用 rest；"
+    + "标记为 post_meal 的活动只能排在实际餐次（meal）结束之后，不可倒排在正餐之前。无法确定时可以省略。"
 )
 
 
