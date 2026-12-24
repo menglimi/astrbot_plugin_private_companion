@@ -2074,12 +2074,22 @@ window.CompanionProduct = (() => {
       error.workspaceCode="entry_invalid";
       throw error;
     }
-    // 4.29+ resolves relative scripts under the view's path. Refresh the base
-    // directory and keep the asset's own version query, including on upgrades.
+    // 4.29+ resolves relative scripts and stylesheets under the view's path.
+    // Refresh the base directory and keep the asset's own version query, including on upgrades.
     if(viewEntry) {
-      const relative=assetUrl.pathname.match(/\/(workspace-bundles|assets)\/[^/]+$/);
-      if(!relative)throw Object.assign(new Error("invalid page asset"),{workspaceCode:"entry_invalid"});
-      assetUrl.pathname=entryUrl.pathname+relative[0].slice(1);
+      let relativePath="";
+      if(assetUrl.pathname.startsWith(cottageViewRoot)) {
+        const afterRoot=assetUrl.pathname.slice(cottageViewRoot.length);
+        const slash=afterRoot.indexOf("/");
+        if(slash>0)relativePath=afterRoot.slice(slash+1);
+      }
+      if(!relativePath) {
+        const relative=assetUrl.pathname.match(/\/(workspace-bundles|assets)\/[^/]+$/);
+        if(relative)relativePath=relative[0].slice(1);
+      }
+      if(!relativePath||relativePath.startsWith("/")||relativePath.split("/").includes(".."))
+        throw Object.assign(new Error("invalid page asset"),{workspaceCode:"entry_invalid"});
+      assetUrl.pathname=entryUrl.pathname+relativePath;
       assetUrl.searchParams.delete("asset_token");
     } else {
       assetUrl.searchParams.set("asset_token",token);

@@ -14,7 +14,6 @@ const {cookiePreferences} = require("./fixtures/browser_preferences_server.cjs")
 
 test("完整小屋按当前 Bot 与角色切换工作区", {skip:chromium ? false : "未安装 playwright"}, async t => {
   const data = fixture();
-  const css = JSON.parse(read("css-sources.json")).map(read).join("\n");
   const server = http.createServer(async (request, response) => {
     const pathname = decodeURIComponent(new URL(request.url, "http://test").pathname);
     if (pathname === "/rpc") {
@@ -27,7 +26,6 @@ test("完整小屋按当前 Bot 与角色切换工作区", {skip:chromium ? fals
       return;
     }
     const file = pathname === "/" ? "index.html" : pathname.slice(1);
-    if (file === "bundle.css") { response.setHeader("Content-Type", "text/css"); response.end(css); return; }
     const types = {".js":"application/javascript",".css":"text/css",".html":"text/html",".webp":"image/webp",".json":"application/json",".svg":"image/svg+xml"};
     try {
       const content = fs.readFileSync(path.join(pageRoot,file));

@@ -20,7 +20,6 @@ test("整页关系网切换角色保留目标成员，并在角色切换前处�
     if(endpoint==="acquaintance/strangers")return {items:[]};
     return data.rpc(method,endpoint,params);
   };
-  const css=JSON.parse(read("css-sources.json")).map(read).join("\n");
   let workspace=fs.readFileSync(path.join(memberRoot,"workspace.html"),"utf8").replace(/<script[^>]*src="[^"]+"[^>]*><\/script>/g,"");
   workspace=workspace.replace('<link rel="stylesheet" href="style.css">',"<style>"+fs.readFileSync(path.join(memberRoot,"style.css"),"utf8")+"\n"+read("workspace-theme.css")+"</style>");
   const scripts=[read("embedded-bridge.js"),read("assets/lucide.min.js"),... ["member-editor.js","app.js"].map(name=>fs.readFileSync(path.join(memberRoot,name),"utf8"))].join("\n");
@@ -32,7 +31,6 @@ test("整页关系网切换角色保留目标成员，并在角色切换前处�
       response.setHeader("Content-Type","application/json");response.end(JSON.stringify(endpoint==="page/browser-preferences"?cookiePreferences(request,response,method,params):rpc(method,endpoint,params)));return;
     }
     if(file==="/workspace-bundles/identity.js"){response.setHeader("Content-Type","application/javascript");response.end("window.CompanionWorkspaceBundle={identity:"+JSON.stringify(workspace)+"};");return;}
-    if(file==="/bundle.css"){response.setHeader("Content-Type","text/css");response.end(css);return;}
     try{const filename=file==="/"?"index.html":file.slice(1);response.setHeader("Content-Type",({".js":"application/javascript",".css":"text/css",".html":"text/html",".json":"application/json",".svg":"image/svg+xml"})[path.extname(filename)]||"application/octet-stream");response.end(fs.readFileSync(path.join(pageRoot,filename)));}catch(_){response.writeHead(404);response.end();}
   });
   await new Promise(resolve=>server.listen(0,"127.0.0.1",resolve));

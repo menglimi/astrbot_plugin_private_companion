@@ -97,7 +97,7 @@ test("窗口切换、按项检索、键盘操作、撤销与过期保存", {skip
   await page.route("**/*", route => route.abort());
   await page.setContent('<!doctype html><html data-theme-ready data-room-ready><body>' +
     '<main class="action-page"><div id="cepAuthorizationWorkspace"></div></main></body></html>');
-  for (const file of ["bundle.css","cep-authorization.css"]) await page.addStyleTag({path:join(source, file)});
+  for (const file of ["home-bundle.css","subpages-bundle.css","cep-authorization.css"]) await page.addStyleTag({path:join(source, file)});
   await page.addScriptTag({content:script});
   await page.evaluate(async () => {
     const module = window.CompanionCepAuthorization;
@@ -194,7 +194,7 @@ test("单扩展自动选中、三组中文卡片、弱化英文键、一键勾�
   await page.route("**/*", route => route.abort());
   await page.setContent('<!doctype html><html data-theme-ready data-room-ready><body>' +
     '<main class="action-page"><div id="cepAuthorizationWorkspace"></div></main></body></html>');
-  for (const file of ["bundle.css","cep-authorization.css"]) await page.addStyleTag({path:join(source, file)});
+  for (const file of ["home-bundle.css","subpages-bundle.css","cep-authorization.css"]) await page.addStyleTag({path:join(source, file)});
   await page.addScriptTag({content:script});
 
   await page.evaluate(async () => {

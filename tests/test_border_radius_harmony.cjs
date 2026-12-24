@@ -121,7 +121,7 @@ test('色彩主题与圆角几何彻底解耦：6 套色板零圆角覆写、全
   }
 
   // 全站零 --skin-r-*
-  for (const name of fs.readdirSync(HOUSE_DIR).filter(f => f.endsWith('.css') && f !== 'bundle.css')) {
+  for (const name of fs.readdirSync(HOUSE_DIR).filter(f => f.endsWith('.css') && !['bundle.css', 'home-bundle.css', 'subpages-bundle.css'].includes(f))) {
     const css = stripComments(readHouseCss(name));
     assert.equal(css.includes('--skin-r-'), false, `${name} 不应再引用或声明 --skin-r-*`);
   }
@@ -225,7 +225,7 @@ test('全站 --r-pill 严格白名单与嵌套同心守卫：零交互大胶囊�
     '.model-tabs .c', '.self-page .wb-journal .wb-identity-picker .wb-source-count',
   ]);
 
-  for (const name of fs.readdirSync(HOUSE_DIR).filter(f => f.endsWith('.css') && !['bundle.css', 'tokens.css', 'tokens-bridge.css'].includes(f))) {
+  for (const name of fs.readdirSync(HOUSE_DIR).filter(f => f.endsWith('.css') && !['bundle.css', 'home-bundle.css', 'subpages-bundle.css', 'tokens.css', 'tokens-bridge.css'].includes(f))) {
     const css = stripComments(readHouseCss(name));
     const parsedRules = [];
 
@@ -322,7 +322,7 @@ test('全站主界面零写死 px 圆角、零 calc() 幽灵小数、零裸 999p
   const allowUnroundedInset = new Set(['.maint-table--pin tbody tr:hover td:first-child']);
 
   const violations = [];
-  for (const name of fs.readdirSync(HOUSE_DIR).filter(f => f.endsWith('.css') && f !== 'bundle.css')) {
+  for (const name of fs.readdirSync(HOUSE_DIR).filter(f => f.endsWith('.css') && !['bundle.css', 'home-bundle.css', 'subpages-bundle.css'].includes(f))) {
     const css = stripComments(readHouseCss(name));
     for (const m of css.matchAll(radiusPropRe)) {
       const val = m[1].trim().replace(/\s*!important\s*$/, '');

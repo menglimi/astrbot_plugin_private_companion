@@ -611,7 +611,7 @@ test("启动幕在首屏闸门关闭期间可见", () => {
 
 test("启动幕预取一张随机动图，首轮播完仍在加载才接下一张，并遵从减少动态效果", () => {
   assert.match(INDEX, /class="room-boot-voxel"/);
-  assert.ok(INDEX.indexOf('preload.as="image"') < INDEX.indexOf('href="bundle.css?'));
+  assert.ok(INDEX.indexOf('preload.as="image"') < INDEX.indexOf('href="home-bundle.css?'));
   assert.match(INDEX, /clone\.onload=[\s\S]*?if\(choices\.length\)timer=window\.setTimeout\(showBootImage,3960\)/);
   assert.match(INDEX, /clone\.onerror=showBootImage/);
   assert.match(INDEX, /clearTimeout\(timer\)[\s\S]*?boot\.remove\(\)/);

@@ -3187,10 +3187,14 @@ window.CompanionExperiencePresets = (() => {
         }
       });
     }
-    if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
-      document.addEventListener("DOMContentLoaded", () => {
+    if (typeof document !== "undefined") {
+      if (document.readyState === "loading" && typeof document.addEventListener === "function") {
+        document.addEventListener("DOMContentLoaded", () => {
+          registerExperienceFieldTiers(window.CompanionConfigTiers);
+        }, { once: true });
+      } else {
         registerExperienceFieldTiers(window.CompanionConfigTiers);
-      }, { once: true });
+      }
     }
   }
 

@@ -51,7 +51,7 @@ const selectorsOf = source => {
 const INDEX = read("index.html");
 const APP = withoutComments(read("app.js"));
 const PRODUCT = withoutComments(read("product-page.js"));
-const BUNDLE = read("bundle.css");
+const HOME_BUNDLE = read("home-bundle.css");
 const CSS_SOURCES = JSON.parse(read("css-sources.json"));
 
 const linkedStyles = () => [...INDEX.matchAll(
@@ -62,23 +62,23 @@ const linkedStyles = () => [...INDEX.matchAll(
 function bundleSection(name) {
   const sections = new Map();
   let previous = null;
-  for (const match of BUNDLE.matchAll(/^\/\* ([^ ]+\.css) \*\/$/gm)) {
-    if (previous) sections.set(previous.name, BUNDLE.slice(previous.end + 1, match.index));
+  for (const match of HOME_BUNDLE.matchAll(/^\/\* ([^ ]+\.css) \*\/$/gm)) {
+    if (previous) sections.set(previous.name, HOME_BUNDLE.slice(previous.end + 1, match.index));
     previous = { name: match[1], end: match.index + match[0].length };
   }
+  if (previous) sections.set(previous.name, HOME_BUNDLE.slice(previous.end + 1));
   return sections.get(name);
 }
 
 test("首页样式表被 index.html 引用", () => {
   /* 与管理页 console.css 那次同一个理由：漏引时首页整片没有结构样式，
      而预览构建器按同样的引用列表内联，所以本地看起来也「一致」，
-     任何目视检查都发现不了。合包之后 home.css 不再是单独的 link，
-     直接比文件名只会把已经生效的样式判成缺失，所以这里认合包那一条。 */
-  assert.ok(linkedStyles().includes("bundle.css"),
-    "index.html 没有引用 bundle.css：首页一张样式表都没有加载");
+     任何目视检查都发现不了。首屏合包由 home-bundle.css 承载。 */
+  assert.ok(linkedStyles().includes("home-bundle.css"),
+    "index.html 没有引用 home-bundle.css：首页一张样式表都没有加载");
 });
 
-test("home.css 在合包清单里，且规则一条不少地进了 bundle.css", () => {
+test("home.css 在合包清单里，且规则一条不少地进了 home-bundle.css", () => {
   /* 合包把「漏引」换了个样子：把 home.css 从 css-sources.json 里删掉、
      或者改了 home.css 却忘了重新构建，页面都会静默少掉一整段样式。
      两种情况都要红，所以三段分开断言。 */
@@ -86,15 +86,15 @@ test("home.css 在合包清单里，且规则一条不少地进了 bundle.css", 
     "css-sources.json 里没有 home.css：重新构建后首页样式会整段消失");
   const section = bundleSection("home.css");
   assert.ok(section,
-    "bundle.css 里找不到 home.css 段落：运行 python -X utf8 tools/sync_framework_page.py 重新生成");
+    "home-bundle.css 里找不到 home.css 段落：运行 python -X utf8 tools/sync_framework_page.py 重新生成");
   /* 关键选择器点名，失败时一眼看出丢的是哪一块。 */
   for (const selector of [".home-band", ".home-row", ".home-item", ".voxel-fallback-actions"]) {
-    assert.ok(section.includes(selector), `bundle.css 的 home.css 段落里没有 ${selector}`);
+    assert.ok(section.includes(selector), `home-bundle.css 的 home.css 段落里没有 ${selector}`);
   }
   /* 剩下的逐条核对：改了 home.css 没重新构建时，新选择器不会出现在合包里。 */
   const missing = [...selectorsOf(read("home.css"))].filter(sel => !section.includes(sel));
   assert.deepStrictEqual(missing, [],
-    `home.css 有规则没进 bundle.css（改完样式忘了重新构建？）：${missing.slice(0, 5).join("、")}`);
+    `home.css 有规则没进 home-bundle.css（改完样式忘了重新构建？）：${missing.slice(0, 5).join("、")}`);
 });
 
 test("首页用到的 class 都真的被定义了", () => {

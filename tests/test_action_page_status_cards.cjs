@@ -143,7 +143,7 @@ test("QQ 空间状态摘要卡渲染统一头部按钮组与 2×2 四格轻卡",
 
 test("action-page.css 锁定 --r-sm 按钮圆角、2×2 响应网格、作用域说明宽与零硬编码色值", () => {
   const css = stripComments(read("action-page.css"));
-  const bundle = stripComments(read("bundle.css"));
+  const bundle = stripComments(read("subpages-bundle.css"));
 
   assert.doesNotMatch(css, /#[0-9a-fA-F]{3,8}\b/, "action-page.css 不应包含硬编码十六进制色值");
   assert.doesNotMatch(css, /\b(?:rgba?|hsla?)\(/, "action-page.css 不应包含硬编码函数色值");
@@ -161,5 +161,5 @@ test("action-page.css 锁定 --r-sm 按钮圆角、2×2 响应网格、作用域
   assert.match(css, /\.action-capability-list\s*\{[^}]*border-radius:\s*var\(--r-md\)/);
   assert.match(css, /\.action-capability-status\s*\{[^}]*border-radius:\s*var\(--r-xs\)/);
 
-  assert.match(bundle, /\.action-qzone-grid\s*\{/, "bundle.css 必须同步包含重构后的行动页样式");
+  assert.match(bundle, /\.action-qzone-grid\s*\{/, "subpages-bundle.css 必须同步包含重构后的行动页样式");
 });

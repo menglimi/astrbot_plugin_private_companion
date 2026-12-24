@@ -20,7 +20,8 @@ test("archive import shows inline errors and stays tied to the previewed role", 
   page.setDefaultTimeout(7000);
   await page.setContent('<!doctype html><html data-theme="courtyard" data-theme-ready data-room-ready><body><div class="self-organizer-actions"></div></body></html>');
   const house = path.join(__dirname, "../pages/陪伴小屋");
-  await page.addStyleTag({path: path.join(house, "bundle.css")});
+  await page.addStyleTag({path: path.join(house, "home-bundle.css")});
+  await page.addStyleTag({path: path.join(house, "subpages-bundle.css")});
   await page.evaluate(() => {
     window.role = "first";
     window.calls = [];

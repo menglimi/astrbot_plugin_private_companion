@@ -489,7 +489,7 @@ test("移动端外壳与悬浮小屋：吸顶精简导航、44px 默认迷你胶
 test("全站专题页与六大工作区：零未保护 auto-fit、零 320px 机身死宽、触屏可达且镜像同步", () => {
   const cottageDir = path.join(ROOT, "pages", "陪伴小屋");
   const cottageFiles = fs.readdirSync(cottageDir)
-    .filter(name => name.endsWith(".css") && name !== "bundle.css")
+    .filter(name => name.endsWith(".css") && !["bundle.css", "home-bundle.css", "subpages-bundle.css"].includes(name))
     .map(name => `pages/陪伴小屋/${name}`);
   const workspaceFiles = [
     "pages/宿主管理/style.css",

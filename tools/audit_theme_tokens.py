@@ -69,7 +69,7 @@ HARDCODED_BASELINE = {
 # 生成物：bundle.css 是 css-sources.json 按序拼接的产物，里面的色值是从源
 # 文件复制的副本。要抓的问题在源文件上（上面那张表），对拼接产物再数一遍
 # 只会让同一个数字翻倍，且永远无法归零。
-GENERATED_STYLESHEETS = {"bundle.css"}
+GENERATED_STYLESHEETS = {"bundle.css", "home-bundle.css", "subpages-bundle.css"}
 
 # tokens.css 本身是色值的唯一来源，不参与第 4 条。
 # tokens-bridge.css 只做旧变量名桥接，它的色值引用都指向令牌，同样豁免。

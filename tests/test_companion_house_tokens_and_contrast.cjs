@@ -58,7 +58,7 @@ function extractThemeMaps(css) {
 }
 
 test("pages/陪伴小屋/*.css 不再存在未定义的语义/尺度/兼容 CSS 自定义属性", () => {
-  const files = fs.readdirSync(PAGE).filter(name => name.endsWith(".css") && name !== "bundle.css");
+  const files = fs.readdirSync(PAGE).filter(name => name.endsWith(".css") && !["bundle.css", "home-bundle.css", "subpages-bundle.css"].includes(name));
   const declared = new Set();
   const referenced = new Map();
 
@@ -158,7 +158,9 @@ test("六套主题在 tokens.css 中的核心前景/背景对比度均达到 WCA
 
 test("theme-skins.css 覆盖深色弹层、冷紫控件与 #3FE0A6 荧光绿读数，且自身零硬编码色值", () => {
   const skins = stripComments(readPage("theme-skins.css"));
-  const bundle = readPage("bundle.css");
+  const homeBundle = readPage("home-bundle.css");
+  const subpagesBundle = readPage("subpages-bundle.css");
+  const cssSources = JSON.parse(readPage("css-sources.json"));
 
   assert.doesNotMatch(skins, /#[0-9a-fA-F]{3,8}\b|\b(?:rgba?|hsla?)\(/,
     "theme-skins.css 必须完全走语义令牌，不得写死色值");
@@ -178,12 +180,19 @@ test("theme-skins.css 覆盖深色弹层、冷紫控件与 #3FE0A6 荧光绿读�
   assert.doesNotMatch(skins, /#toast\{[^}]*background:var\(--t-text-strong\)/,
     "#toast 不得反色使用 --t-text-strong 作为底色，否则深色主题会出现刺眼白块");
 
-  // 确认 bundle.css 中 theme-skins.css 排在 styles.css 和 maintenance-page.css 之后
-  const stylesPos = bundle.indexOf("/* styles.css */");
-  const maintPos = bundle.indexOf("/* maintenance-page.css */");
-  const skinsPos = bundle.indexOf("/* theme-skins.css */");
-  assert.ok(stylesPos >= 0 && maintPos > stylesPos && skinsPos > maintPos,
-    "theme-skins.css 必须位于 styles.css 与 maintenance-page.css 之后才能稳定覆盖");
+  // 确认源顺序中 theme-skins.css 排在 styles.css 和 maintenance-page.css 之后，
+  // 且 home-bundle.css 中 theme-skins.css 位于 styles.css 之后、maintenance-page.css 位于 subpages-bundle.css 中。
+  const stylesSourcePos = cssSources.indexOf("styles.css");
+  const maintSourcePos = cssSources.indexOf("maintenance-page.css");
+  const skinsSourcePos = cssSources.indexOf("theme-skins.css");
+  assert.ok(stylesSourcePos >= 0 && maintSourcePos > stylesSourcePos && skinsSourcePos > maintSourcePos,
+    "css-sources.json 中 theme-skins.css 必须位于 styles.css 与 maintenance-page.css 之后");
+  const stylesPos = homeBundle.indexOf("/* styles.css */");
+  const skinsPos = homeBundle.indexOf("/* theme-skins.css */");
+  assert.ok(stylesPos >= 0 && skinsPos > stylesPos,
+    "home-bundle.css 中 theme-skins.css 必须位于 styles.css 之后才能稳定覆盖");
+  assert.ok(subpagesBundle.includes("/* maintenance-page.css */"),
+    "subpages-bundle.css 必须包含 maintenance-page.css");
 });
 
 test("三大嵌入式工作区（persona / designer / relationships）补齐六套主题且暗色对比度达标", () => {

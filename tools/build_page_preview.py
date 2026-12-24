@@ -113,7 +113,7 @@ def main():
 
     # 按出现顺序收集引用。顺序要紧：config-snapshot 要先于用它的脚本，
     # workbench-page 要先于 config-editor，shell 要先于 app。
-    styles = re.findall(r'<link rel="stylesheet" href="([^"?]+)[^"]*">', html)
+    styles = re.findall(r'<link rel="stylesheet" href="([^"?]+)[^"]*"[^>]*>', html)
     # 放宽：脚本标签可能带别的属性（voxel-room.js 挂着 onload/onerror 放行首屏）。
     # 原先要求 defer src 之后直接是 "></script>"，多一个属性就匹配不到——
     # 而漏掉的表现是「预览页比真实页少 660 KB 且小屋不显示」，自检也照过。
@@ -131,12 +131,13 @@ def main():
     image = base64.b64encode((PAGE / "assets" / "chengxi.jpg").read_bytes()).decode("ascii")
     html = html.replace('src="assets/chengxi.jpg"', f'src="data:image/jpeg;base64,{image}"')
 
-    # 去掉外链标签，换成内联。引导脚本保持内联位置（它必须在样式生效前跑）。
+    # 去掉外链标签与惰性加载模板，换成内联。引导脚本保持内联位置（它必须在样式生效前跑）。
     body = html
+    body = re.sub(r'<template\s+data-(?:subpage-style|route-bundle)="[^"]+">.*?</template>\s*', "", body, flags=re.S)
     for name in styles:
-        body = re.sub(r'<link rel="stylesheet" href="' + re.escape(name) + r'[^"]*">\s*', "", body)
+        body = re.sub(r'<link rel="stylesheet" href="' + re.escape(name) + r'[^"]*"[^>]*>\s*', "", body)
     for name in scripts:
-        body = re.sub(r'<script defer src="' + re.escape(name) + r'[^"]*"></script>\s*', "", body)
+        body = re.sub(r'<script[^>]*\ssrc="' + re.escape(name) + r'[^"]*"[^>]*></script>\s*', "", body)
     if boot:
         body = body.replace(boot.group(0), "")
     body = re.sub(r"^\s*<!doctype html>.*?<body>", "", body, flags=re.S | re.I)

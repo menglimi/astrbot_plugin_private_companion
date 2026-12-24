@@ -22,6 +22,29 @@ WORKSPACES = {"host": "宿主管理", "life": "日记与生活", "relationships"
               # 人格问卷编辑版本化草稿，不写宿主人格；源码仍在既有工作区目录中。
               "persona": "人物设定工坊", "designer": "新的她"}
 TEXT = {".js", ".css", ".html", ".md", ".json"}
+# Stylesheets required for Home initial paint (boot gate, tokens, shell, 3D stage,
+# right sidebar, environment bar, brand icon, dialogs, themes, and motion).
+# All remaining stylesheets in css-sources.json are emitted into subpages-bundle.css
+# and mounted lazily on demand before navigating to any subpage.
+HOME_CSS_SOURCES = frozenset({
+    "tokens.css",
+    "styles.css",
+    "confirmation-dialog.css",
+    "tokens-bridge.css",
+    "workspace-loading.css",
+    "home.css",
+    "product-page.css",
+    "memory-companion-hint.css",
+    "navigation.css",
+    "entrance.css",
+    "shell.css",
+    "theme-skins.css",
+    "page-motion.css",
+    "brand-icon.css",
+    "room-animation.css",
+})
+GENERATED_CSS_BUNDLES = frozenset({"home-bundle.css", "subpages-bundle.css"})
+OBSOLETE_CSS_BUNDLES = ("bundle.css",)
 
 
 def normalized_payload(path, payload):
@@ -132,24 +155,41 @@ def publish(*, check=False, preview=None):
     ).encode("utf-8")
     projected["search-catalog.generated.js"] = emit(SOURCE / "search-catalog.generated.js", static_catalog_payload)
 
-    # One deterministic stylesheet avoids 40+ HTTP requests before the boot
-    # gate can reveal the page.  Keep the source order in css-sources.json; the
-    # generated bundle stays in the same directory so relative url() values are
-    # unchanged.
+    # Split deterministic CSS bundles so Home initial paint only transfers and parses
+    # Home-critical styles (~380 KB) while subpage styles (~2.1 MB) load lazily on demand.
+    # Keep the exact source ordering defined in css-sources.json.
     css_sources = json.loads((SOURCE / "css-sources.json").read_text(encoding="utf-8-sig"))
-    css_parts = []
-    for name in css_sources:
-        css_path = SOURCE / str(name)
-        css_text = css_path.read_text(encoding="utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
-        css_text = re.sub(r"^\s*@charset\s+[^;]+;\s*\n?", "", css_text, flags=re.IGNORECASE | re.MULTILINE)
-        css_parts.append(f"/* {name} */\n{css_text.strip()}\n")
-    bundle_css = "\n".join(css_parts).rstrip("\n") + "\n"
-    bundle_hash = hashlib.sha256(bundle_css.encode("utf-8")).hexdigest()[:16]
-    projected["bundle.css"] = emit(SOURCE / "bundle.css", bundle_css.encode("utf-8"))
+    missing_home_css = sorted(HOME_CSS_SOURCES - set(css_sources))
+    if missing_home_css:
+        raise ValueError("HOME_CSS_SOURCES entries missing from css-sources.json: " + ", ".join(missing_home_css))
+
+    def _concat_css(names):
+        parts = []
+        for name in names:
+            css_path = SOURCE / str(name)
+            css_text = css_path.read_text(encoding="utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
+            css_text = re.sub(r"^\s*@charset\s+[^;]+;\s*\n?", "", css_text, flags=re.IGNORECASE | re.MULTILINE)
+            parts.append(f"/* {name} */\n{css_text.strip()}\n")
+        return "\n".join(parts).rstrip("\n") + "\n"
+
+    home_css_sources = [name for name in css_sources if name in HOME_CSS_SOURCES]
+    subpages_css_sources = [name for name in css_sources if name not in HOME_CSS_SOURCES]
+    home_bundle_css = _concat_css(home_css_sources)
+    subpages_bundle_css = _concat_css(subpages_css_sources)
+    home_bundle_hash = hashlib.sha256(home_bundle_css.encode("utf-8")).hexdigest()[:16]
+    subpages_bundle_hash = hashlib.sha256(subpages_bundle_css.encode("utf-8")).hexdigest()[:16]
+    projected["home-bundle.css"] = emit(SOURCE / "home-bundle.css", home_bundle_css.encode("utf-8"))
+    projected["subpages-bundle.css"] = emit(SOURCE / "subpages-bundle.css", subpages_bundle_css.encode("utf-8"))
+    for obsolete in OBSOLETE_CSS_BUNDLES:
+        stale = SOURCE / obsolete
+        if stale.is_file():
+            changed.append(str(stale.relative_to(ROOT)))
+            if not check:
+                stale.unlink()
 
     files = {p.relative_to(SOURCE).as_posix(): normalized_payload(p, p.read_bytes())
              for p in sorted(SOURCE.rglob("*"))
-             if p.is_file() and p.name not in {"index.html", "page-build.json", "shell-preview.html", "shell-preview-mock.html"}
+             if p.is_file() and p.name not in {"index.html", "page-build.json", "shell-preview.html", "shell-preview-mock.html", *OBSOLETE_CSS_BUNDLES}
              and p.suffix.lower() not in {".bak", ".backup"}
              and "__pycache__" not in p.parts and "node_modules" not in p.parts}
     files.update(projected)
@@ -158,7 +198,7 @@ def publish(*, check=False, preview=None):
     def _sync_asset_version(match):
         attr, rel = match.group(1), match.group(2)
         digest = asset_hashes.get(rel)
-        if not digest or rel == "bundle.css":
+        if not digest or rel in GENERATED_CSS_BUNDLES:
             return match.group(0)
         return f'{attr}="{rel}?v={digest[:12]}"'
 
@@ -173,7 +213,8 @@ def publish(*, check=False, preview=None):
     )
     if count != 1 or not license_text:
         raise ValueError("expected a non-empty LICENSE and one companionLicense template")
-    index_text = re.sub(r"bundle\.css\?v=[^\"]+", f"bundle.css?v={bundle_hash}", index_text)
+    index_text = re.sub(r"home-bundle\.css\?v=[^\"]+", f"home-bundle.css?v={home_bundle_hash}", index_text)
+    index_text = re.sub(r"subpages-bundle\.css\?v=[^\"]+", f"subpages-bundle.css?v={subpages_bundle_hash}", index_text)
     index_text = re.sub(r'(src|href)="([^"?#]+\.(?:js|css))\?v=[0-9a-f]{12}"', _sync_asset_version, index_text)
     projected["index.html"] = emit(index_path, index_text.encode("utf-8"))
     files["index.html"] = projected["index.html"]

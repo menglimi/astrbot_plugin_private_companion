@@ -21,6 +21,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const test = require("node:test");
 const vm = require("node:vm");
+const {GENERATED_BUNDLES} = require("./page-styles.cjs");
 
 const ROOT = path.resolve(__dirname, "..");
 const PAGE_DIR = path.join(ROOT, "pages", "陪伴小屋");
@@ -371,7 +372,9 @@ test("Chromium 实机：0px 退化、动态第 7 页签、主/次槽位、无失
       </div>
     </body></html>`);
 
-  await page.addStyleTag({ path: path.join(PAGE_DIR, "bundle.css") });
+  for (const name of GENERATED_BUNDLES) {
+    await page.addStyleTag({ path: path.join(PAGE_DIR, name) });
+  }
   await page.addScriptTag({ content: UND_JS });
   await page.addScriptTag({ content: AUTH_JS });
   await page.addScriptTag({ content: SLOTS_JS });

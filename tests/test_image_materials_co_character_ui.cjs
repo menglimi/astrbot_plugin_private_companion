@@ -95,7 +95,8 @@ test("Playwright 实机渲染：关联人物展开表单、base_identity 隔离�
   </main>
 </body>
 </html>`);
-  await page.addStyleTag({path: path.join(HOUSE_DIR, "bundle.css")});
+  await page.addStyleTag({path: path.join(HOUSE_DIR, "home-bundle.css")});
+  await page.addStyleTag({path: path.join(HOUSE_DIR, "subpages-bundle.css")});
 
   await page.evaluate(thumb => {
     window.__posted = [];

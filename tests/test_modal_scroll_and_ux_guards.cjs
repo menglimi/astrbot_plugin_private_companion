@@ -6,6 +6,7 @@ const http = require("node:http");
 const path = require("node:path");
 const test = require("node:test");
 const vm = require("node:vm");
+const {readAllBundledCss} = require("./page-styles.cjs");
 
 const ROOT = path.resolve(__dirname, "..");
 const PAGE_DIR = path.join(ROOT, "pages", "陪伴小屋");
@@ -13,7 +14,7 @@ const readPage = name => fs.readFileSync(path.join(PAGE_DIR, name), "utf8");
 const readRel = (...parts) => fs.readFileSync(path.join(ROOT, ...parts), "utf8");
 
 test("CSS/JS modal contract: zero body:has(dialog[open]) overflow-lock and zero top-layer ::backdrop blur", () => {
-  const bundleCss = readPage("bundle.css");
+  const bundleCss = readAllBundledCss();
   const stylesCss = readPage("styles.css");
   const themeSkins = readPage("theme-skins.css");
   const appJs = readPage("app.js");
