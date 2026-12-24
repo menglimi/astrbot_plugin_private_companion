@@ -60,7 +60,7 @@
   left: 0;
   width: 30%;
   height: 2px;
-  border-radius: 2px;
+  border-radius: var(--r-micro);
   background: linear-gradient(90deg, transparent, var(--t-accent-ink), transparent);
   content: "";
   animation: home-environment-progress 1.8s ease-in-out infinite;

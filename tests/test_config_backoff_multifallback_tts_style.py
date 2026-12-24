@@ -499,6 +499,45 @@ class StyleRefusalAndTTSFailoverTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(calls, [("DefaultTTS", "你好")])
             self.assertEqual(get_by_id_calls, [])
 
+    def test_symmetric_3lang_fallback_chains_and_legacy_compatibility(self):
+        policy = VoiceReplyPolicy(
+            language="zh",
+            provider_id="tts-default",
+            fallback_provider_ids="tts-gen-1, tts-gen-2",
+            zh_provider_id="tts-zh-primary",
+            zh_fallback_provider_ids="tts-zh-b1, tts-zh-b2",
+            ja_provider_id="tts-ja-primary",
+            ja_fallback_provider_ids="tts-ja-b1",
+            en_provider_id="tts-en-primary",
+            en_fallback_provider_ids="tts-en-b1, tts-gen-1",
+        )
+        # Each language tries its own fallback chain BEFORE the universal fallback chain, deduplicated.
+        self.assertEqual(
+            policy.provider_chain_for_language(language="zh"),
+            ("tts-zh-primary", "tts-zh-b1", "tts-zh-b2", "tts-gen-1", "tts-gen-2"),
+        )
+        self.assertEqual(
+            policy.provider_chain_for_language(language="ja"),
+            ("tts-ja-primary", "tts-ja-b1", "tts-gen-1", "tts-gen-2"),
+        )
+        self.assertEqual(
+            policy.provider_chain_for_language(language="en"),
+            ("tts-en-primary", "tts-en-b1", "tts-gen-1", "tts-gen-2"),
+        )
+        # Empty zh/en fallback preserves 100% legacy universal-only behavior.
+        legacy = VoiceReplyPolicy(
+            language="zh",
+            provider_id="tts-default",
+            fallback_provider_ids="tts-gen-1, tts-gen-2",
+        )
+        self.assertEqual(legacy.provider_chain_for_language(language="zh"), ("tts-default", "tts-gen-1", "tts-gen-2"))
+        self.assertEqual(legacy.provider_chain_for_language(language="en"), ("tts-default", "tts-gen-1", "tts-gen-2"))
+        # 512-char length validation enforced symmetrically on zh and en fallback chains.
+        with self.assertRaises(ValueError):
+            VoiceReplyPolicy(zh_fallback_provider_ids="a" * 513)
+        with self.assertRaises(ValueError):
+            VoiceReplyPolicy(en_fallback_provider_ids="b" * 513)
+
     def test_admin_voice_override_and_provider_with_overrides_guard_model_hint(self):
         class EdgeTTS:
             def __init__(self, config, settings):
@@ -583,6 +622,9 @@ class SemanticProviderCircuitBreakerTests(unittest.IsolatedAsyncioTestCase):
         svc.gateway = NS(clear=lambda: None, timeout=20)
         svc.memory = NS(continuations={})
         svc.reactions = NS(clear_lookups=lambda: None)
+        svc._qq_reaction_routers = NS(cancel_pending=AsyncMock())
+        svc._reaction_emotion_routers = NS(cancel_pending=AsyncMock(), clear=lambda: None)
+        svc.style_index = NS(invalidate=lambda: None)
         svc.backfill_runs = {}
         svc.errors = {}
 

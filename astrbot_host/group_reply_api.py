@@ -248,7 +248,9 @@ class GroupReplyWebAPI:
                     status.update(target_id=self.target_id, role_id=self.role_id, session_id=session_id,
                                   scope_kind="group")
                     if action in ("status", "configure", "reset_window"):
+                        from .reply_api import ReplyWebAPI
                         from .video.compressor import video_capabilities_status
+                        status["tts"] = ReplyWebAPI(controller)._tts_catalog()
                         status["video"] = video_capabilities_status()
                         try:
                             from .private_semantic_debounce import semantic_debounce_status

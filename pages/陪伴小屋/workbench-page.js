@@ -401,19 +401,36 @@ window.CompanionWorkbench = (() => {
     if (payload == null || typeof payload !== "object") return payload;
     try { return JSON.parse(JSON.stringify(payload)); } catch (_) { return payload; }
   };
+  const currentProductEpoch = () => Number(window.CompanionProduct?.getMutationEpoch?.() || 0);
   const readCache = key => {
     const item = READ_CACHE.get(key);
-    if (!item || Date.now() - item.at > READ_CACHE_MS) { READ_CACHE.delete(key); return null; }
+    if (!item || Date.now() - item.at > READ_CACHE_MS || item.epoch !== currentProductEpoch()) {
+      READ_CACHE.delete(key);
+      return null;
+    }
     return clonePayload(item.payload);
   };
   const writeCache = (key, payload) => {
     if (READ_CACHE.size > 256) READ_CACHE.clear();
-    try { READ_CACHE.set(key, {at: Date.now(), payload: clonePayload(payload)}); } catch {}
+    try {
+      READ_CACHE.set(key, {at: Date.now(), epoch: currentProductEpoch(), payload: clonePayload(payload)});
+    } catch {}
   };
-  const clearReadCache = () => {
+  const clearReadCache = (groupFilter = "") => {
     getCacheEpoch += 1;
-    READ_CACHE.clear();
-    IN_FLIGHT_GETS.clear();
+    const filter = String(groupFilter || "").trim();
+    if (!filter) {
+      READ_CACHE.clear();
+      IN_FLIGHT_GETS.clear();
+      return;
+    }
+    const token = JSON.stringify(filter);
+    for (const k of [...READ_CACHE.keys()]) {
+      if (k.includes(token) || k.includes(filter)) READ_CACHE.delete(k);
+    }
+    for (const k of [...IN_FLIGHT_GETS.keys()]) {
+      if (k.includes(token) || k.includes(filter)) IN_FLIGHT_GETS.delete(k);
+    }
   };
   const localDedupGet = (cacheKey, fetcher, {bypassCache = false, dedupOnly = false} = {}) => {
     if (bypassCache) {
@@ -3724,7 +3741,10 @@ window.CompanionWorkbench = (() => {
             const targetQuery = selection.target_id
               ? {target_id: selection.target_id, ...(selection.role_id ? {role_id: selection.role_id} : {})} : null;
             const bypassGetCache = Boolean(options?.force || options?.discardDraft || state.stale || options?.allowCache === false);
-            const dedupOnlyGet = !options?.allowCache || keepDraft || Boolean(state.pending);
+            /* READ_CACHE already handled local stale-while-revalidate when allowCache=true;
+               always pass dedupOnly=true on miss so product.dedupGet never returns a hidden
+               15s cached snapshot with usedCache=false and skips background revalidation. */
+            const dedupOnlyGet = true;
             payload = await api("GET", endpoint, null,
               targetQuery ? {...(query || {}), ...targetQuery} : (query || undefined),
               {bypassCache: bypassGetCache, dedupOnly: dedupOnlyGet});
@@ -3998,6 +4018,38 @@ window.CompanionWorkbench = (() => {
         const updatedEvent = {role_profile: "companion:role-profile-updated",
           relationship_profile: "companion:relationship-profile-updated"}[group];
         if (updatedEvent) document.dispatchEvent(new Event(updatedEvent));
+        const touchedFields = [
+          ...Object.keys(request.changes || {}),
+          ...(Array.isArray(request[resetKey]) ? request[resetKey] : []),
+          ...savedFields,
+        ];
+        const voiceChanged = group === "conversation.presentation"
+          && touchedFields.some(name => String(name || "").startsWith("voice_"));
+        const changeDetail = {
+          source: "workbench",
+          instanceId: state.instanceId,
+          group,
+          endpoint,
+          layer: saveLayer || state.container?.writeLayer || "",
+          changedFields: touchedFields,
+          editToken: state.status?.edit_token || "",
+          voice: voiceChanged,
+        };
+        if (typeof window.CompanionProduct?.emitConfigChanged === "function") {
+          window.CompanionProduct.emitConfigChanged(changeDetail);
+        } else {
+          clearReadCache();
+          window.CompanionProduct?.invalidateGetCache?.();
+          try {
+            if (typeof window.dispatchEvent === "function") {
+              const mk = name => (typeof window.CustomEvent === "function"
+                ? new window.CustomEvent(name, {detail: changeDetail})
+                : Object.assign(new Event(name), {detail: changeDetail}));
+              window.dispatchEvent(mk("companion:config-changed"));
+              if (voiceChanged) window.dispatchEvent(mk("companion:voice-config-changed"));
+            }
+          } catch {}
+        }
         state.busy = false;
         if (partialSaved) {
           if (typeof receipt.edit_token === "string" && receipt.edit_token.length === 64 && state.status) {
@@ -4195,6 +4247,18 @@ window.CompanionWorkbench = (() => {
     const onConfigTierChanged = () => {
       if (state.status && mountPoint()?.isConnected !== false) paint();
     };
+    const onExternalConfigChanged = event => {
+      const detail = event?.detail && typeof event.detail === "object" ? event.detail : {};
+      if (detail.source === "workbench" && detail.instanceId === state.instanceId) return;
+      const matchesGroup = !detail.group
+        || detail.group === group
+        || (detail.voice === true && group === "conversation.presentation");
+      if (!matchesGroup) return;
+      clearReadCache(group);
+      if (mountPoint()?.isConnected === false) return;
+      if (state.busy || state.loading || state.pending || dirty()) return;
+      void refresh({force: true, allowCache: false, quiet: true});
+    };
 
     function mount() {
       /* 登记在上面的两个提前返回之前：宿主判断「有没有未保存改动」时，
@@ -4203,6 +4267,8 @@ window.CompanionWorkbench = (() => {
       bind();
       window.addEventListener("companion:catalogs-updated", refreshCatalogs);
       window.addEventListener("companion:config-tier-changed", onConfigTierChanged);
+      window.addEventListener("companion:config-changed", onExternalConfigChanged);
+      window.addEventListener("companion:voice-config-changed", onExternalConfigChanged);
       if (!window.CompanionProduct?.hosted?.()) {
         const root = mountPoint();
         if (root) root.innerHTML = `<p class="wb-notice">${icon("info")}`
@@ -4246,6 +4312,8 @@ window.CompanionWorkbench = (() => {
       unbind();
       window.removeEventListener("companion:catalogs-updated", refreshCatalogs);
       window.removeEventListener("companion:config-tier-changed", onConfigTierChanged);
+      window.removeEventListener("companion:config-changed", onExternalConfigChanged);
+      window.removeEventListener("companion:voice-config-changed", onExternalConfigChanged);
        state.status = null; state.container = null; state.draft = null; state.base = null;
        state.pendingReason = "";
       state.busy = false; state.loading = false; state.notice = ""; state.bad = false;
@@ -4335,6 +4403,34 @@ window.CompanionWorkbench = (() => {
           resets_ = targetFields ? resets_.filter(name => !targetFields.includes(name)) : [];
           if (onStatus) onStatus(fresh);
         }
+        const resetFields = Array.isArray(result.reset_fields) ? result.reset_fields : (targetFields || []);
+        const voiceReset = group === "conversation.presentation"
+          && (!targetFields || resetFields.some(name => String(name || "").startsWith("voice_")));
+        const resetDetail = {
+          source: "workbench",
+          instanceId: state.instanceId,
+          group,
+          endpoint,
+          layer: state.container?.writeLayer || "window",
+          changedFields: resetFields,
+          editToken: state.status?.edit_token || "",
+          voice: voiceReset,
+        };
+        if (typeof window.CompanionProduct?.emitConfigChanged === "function") {
+          window.CompanionProduct.emitConfigChanged(resetDetail);
+        } else {
+          clearReadCache();
+          window.CompanionProduct?.invalidateGetCache?.();
+          try {
+            if (typeof window.dispatchEvent === "function") {
+              const mk = name => (typeof window.CustomEvent === "function"
+                ? new window.CustomEvent(name, {detail: resetDetail})
+                : Object.assign(new Event(name), {detail: resetDetail}));
+              window.dispatchEvent(mk("companion:config-changed"));
+              if (voiceReset) window.dispatchEvent(mk("companion:voice-config-changed"));
+            }
+          } catch {}
+        }
         state.busy = false;
         state.ok = true;
         const resetCount = Array.isArray(result.reset_fields) ? result.reset_fields.length : 0;
@@ -4422,7 +4518,7 @@ window.CompanionWorkbench = (() => {
     return opened;
   }
 
-  return {create, openCollapsibleGroup, dismissScopeHints, scopeHintMarkup, scopeHintClick, scopeHintKeydown, scopeHintReset, scopeObjectForEndpoint, saveScopeLabel, errors, LAYER_LABELS, contract, valid, toDisplay, fromDisplay, choiceText,
+  return {create, openCollapsibleGroup, invalidateCache: clearReadCache, dismissScopeHints, scopeHintMarkup, scopeHintClick, scopeHintKeydown, scopeHintReset, scopeObjectForEndpoint, saveScopeLabel, errors, LAYER_LABELS, contract, valid, toDisplay, fromDisplay, choiceText,
     /* 来源清单的点击裁决是纯函数，事件处理器与测试共用它，避免界面与写回值各算一套。 */
     resolveSourceToggle,
     /* 词条解析也对外：配置覆盖自检要拿它验证注册默认值读得懂，避免审计脚本

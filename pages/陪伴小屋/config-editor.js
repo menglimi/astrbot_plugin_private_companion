@@ -1946,7 +1946,6 @@ window.CompanionConfigEditors = (() => {
         wake_morning_start: "time", wake_morning_end: "time",
       },
       audit: contactAudit,
-      scopeNote: "全局默认设置",
       sections: CONTACT_SECTIONS,
       navigationLimit: CONTACT_SECTIONS.length,
       /* order 由段落拼出来：手写一份 174 项的 order 只会与段落声明漂移，

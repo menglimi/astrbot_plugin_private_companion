@@ -1046,6 +1046,23 @@ window.CompanionProduct = (() => {
       if (key.includes(prefix)) inFlightGets.delete(key);
     }
   }
+  function emitConfigChanged(detail = {}) {
+    const payload = detail && typeof detail === "object" ? { ...detail } : {};
+    invalidateGetCache();
+    try { window.CompanionWorkbench?.invalidateCache?.(payload.group || ""); } catch (_) {}
+    if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
+      const makeEvent = name => (typeof window.CustomEvent === "function"
+        ? new window.CustomEvent(name, { detail: payload })
+        : Object.assign(new Event(name), { detail: payload }));
+      try { window.dispatchEvent(makeEvent("companion:config-changed")); } catch (_) {}
+      const isVoice = payload.voice === true
+        || payload.domain === "voice"
+        || (Array.isArray(payload.changedFields) && payload.changedFields.some(f => String(f || "").startsWith("voice_")));
+      if (isVoice) {
+        try { window.dispatchEvent(makeEvent("companion:voice-config-changed")); } catch (_) {}
+      }
+    }
+  }
   function dedupGet(cacheKey, fetcher, {ttlMs = GET_CACHE_TTL_MS, bypassCache = false, dedupOnly = false} = {}) {
     if (bypassCache) {
       return Promise.resolve().then ? (() => {
@@ -2853,7 +2870,7 @@ window.CompanionProduct = (() => {
     browserPreferencesIdentity:()=>browserPreferenceIdentity,browserPreferencesNotice:()=>browserPreferenceNotice,
     scopeKey,roomLayoutScope,role,target,roleTarget,roleChoices,identity,connection,summaryPending:()=>summaryLoading,renderScope,scopeVisible,
     /* 首次使用引导走同一套桥接与错误翻译，别让它自己再实现一遍超时与判据。 */
-    request:api,dedupGet,invalidateGetCache,getMutationEpoch:()=>getMutationEpoch,acquaintanceDirectory,refreshDirectory:refreshDirectoryAfterMapping,
+    request:api,dedupGet,invalidateGetCache,emitConfigChanged,getMutationEpoch:()=>getMutationEpoch,acquaintanceDirectory,refreshDirectory:refreshDirectoryAfterMapping,
     errorLabel:code=>errors[code]||"当前设置未能确认，请刷新并核对账号、人格与模型。",
     theme:currentTheme,setTheme,appearance:()=>({...appearance}),setAppearance,resetAppearance,dimensions,
     displayPreferences:displayPreferencesSnapshot,displayPreferencesChanged,

@@ -18,6 +18,7 @@ from astrbot.api.web import request
 from companion_v2.configuration.models import ConfigLayer
 from companion_v2.conversation.media.models import MAX_REFERENCE_IMAGES
 from companion_v2.conversation.reply_management import ReplyManagement
+from companion_v2.conversation.voice_reply import MAX_TTS_FALLBACK_PROVIDERS, parse_tts_provider_chain
 from companion_v2.decision import LayaDecisionService, LayaSettingsStore
 from companion_v2.decision.client import LayaClientError
 from companion_v2.decision.service import safe_laya_client_error_reason
@@ -92,15 +93,32 @@ def _probe_error_summary(error):
 
 PREFIX = "/astrbot_plugin_private_companion/model"
 MODEL_PROBE_TIMEOUT_SECONDS = 45.0
+VOICE_DEFAULT_FIELD = "voice_provider_id"
 VOICE_FIELDS = {"zh": "voice_zh_provider_id", "ja": "voice_ja_provider_id", "en": "voice_en_provider_id"}
 VOICE_CHANNELS = {"private": "私聊", "group": "群聊"}
 CHANNEL_VOICE_FIELDS = {
     channel: {lang: f"voice_{channel}_{lang}_provider_id" for lang in VOICE_FIELDS}
     for channel in VOICE_CHANNELS
 }
-VOICE_CHANGES = frozenset((*VOICE_FIELDS.values(),
+VOICE_LANG_FALLBACK_FIELDS = {
+    "zh": "voice_zh_fallback_provider_ids",
+    "ja": "voice_ja_fallback_provider_ids",
+    "en": "voice_en_fallback_provider_ids",
+}
+VOICE_FALLBACK_FIELDS = (
+    "voice_fallback_provider_ids",
+    VOICE_LANG_FALLBACK_FIELDS["zh"],
+    VOICE_LANG_FALLBACK_FIELDS["ja"],
+    VOICE_LANG_FALLBACK_FIELDS["en"],
+)
+VOICE_CHANGES = frozenset((
+    VOICE_DEFAULT_FIELD,
+    *VOICE_FIELDS.values(),
     *(field for fields in CHANNEL_VOICE_FIELDS.values() for field in fields.values()),
-    "voice_timeout_seconds"))
+    *VOICE_FALLBACK_FIELDS,
+    "voice_timeout_seconds",
+))
+VOICE_FALLBACK_FIELD_SET = frozenset(VOICE_FALLBACK_FIELDS)
 LANGUAGES = {"zh": "中文", "ja": "日语", "en": "英语"}
 IMAGE_SETTINGS = "model_image_routes.json"
 TTS_PROVIDER_SYSTEM_KEYS = frozenset({"id", "provider", "type", "provider_type", "enable", "hint", "provider_source_id"})
@@ -805,9 +823,103 @@ async def save_global_model_defaults(controller, data, *, allowed_provider_ids=N
     }
 
 
+def _compute_effective_by_language(settings, loaded_ids):
+    """Resolve effective TTS provider, source, and deduplicated fallback chain per language."""
+    default_pid = str(settings.get(VOICE_DEFAULT_FIELD) or "").strip()
+    raw_fb = parse_tts_provider_chain(settings.get("voice_fallback_provider_ids") or "")
+    raw_lang_fbs = {
+        lang: parse_tts_provider_chain(settings.get(field) or "")
+        for lang, field in VOICE_LANG_FALLBACK_FIELDS.items()
+    }
+    resolved = {}
+    for lang in LANGUAGES:
+        lang_pid = str(settings.get(VOICE_FIELDS[lang]) or "").strip()
+        primary = lang_pid or default_pid
+        source = "language" if lang_pid else ("default" if default_pid else "session")
+        lang_fb = raw_lang_fbs[lang]
+        raw_lang_fb = (*lang_fb, *raw_fb) if lang_fb else raw_fb
+        fb_ordered = list(parse_tts_provider_chain(raw_lang_fb))
+        duplicate_fallbacks = [pid for pid in fb_ordered if primary and pid == primary]
+        fallbacks = [pid for pid in fb_ordered if not primary or pid != primary]
+        chain = list(parse_tts_provider_chain(([primary] if primary else []) + list(raw_lang_fb)))
+        by_channel = {}
+        for channel in VOICE_CHANNELS:
+            ch_pid = str(settings.get(CHANNEL_VOICE_FIELDS[channel][lang]) or "").strip()
+            ch_primary = ch_pid or primary
+            ch_source = "channel" if ch_pid else source
+            ch_chain = list(parse_tts_provider_chain(([ch_primary] if ch_primary else []) + list(raw_lang_fb)))
+            by_channel[channel] = {
+                "provider_id": ch_primary,
+                "source": ch_source,
+                "chain": ch_chain,
+                "loaded": bool(ch_primary and ch_primary in loaded_ids),
+            }
+        resolved[lang] = {
+            "provider_id": primary,
+            "source": source,
+            "language_override": lang_pid,
+            "default_provider_id": default_pid,
+            "lang_fallbacks": list(lang_fb),
+            "chain": chain,
+            "fallbacks": fallbacks,
+            "duplicate_fallbacks": duplicate_fallbacks,
+            "loaded": bool(primary and primary in loaded_ids),
+            "by_channel": by_channel,
+        }
+    return resolved
+
+
+def _validate_voice_save_payload(data):
+    """Validate `/model/voice/save` body and return `(layer, changes, resets)`."""
+    layer = data.get("layer", "role")
+    if type(layer) is not str or layer not in ("role", "window"):
+        raise ValueError("invalid voice layer")
+    changes = data["changes"]
+    resets = data.get("reset_to_inherit", [])
+    if type(changes) is not dict or type(resets) is not list:
+        raise ValueError("invalid voice changes")
+    if any(type(name) is not str for name in resets) or len(set(resets)) != len(resets):
+        raise ValueError("invalid voice resets")
+    if not changes and not resets:
+        raise ValueError("empty voice changes")
+    if set(changes) - VOICE_CHANGES or set(resets) - VOICE_CHANGES:
+        raise ValueError("invalid voice changes")
+    if set(changes).intersection(resets):
+        raise ValueError("overlapping voice changes and resets")
+    for name, value in changes.items():
+        if name == "voice_timeout_seconds":
+            if type(value) is not int or not 1 <= value <= 300:
+                raise ValueError("invalid voice timeout")
+        elif name in VOICE_FALLBACK_FIELD_SET:
+            if type(value) is not str or len(value) > 512:
+                raise ValueError("invalid voice fallback chain")
+            tokens = [part.strip() for part in re.split(r"[,，;；\r\n]+", value) if part.strip()]
+            if any(len(token) > 128 for token in tokens):
+                raise ValueError("invalid voice fallback provider id")
+            parsed = parse_tts_provider_chain(value, max_items=MAX_TTS_FALLBACK_PROVIDERS + 1)
+            if len(parsed) > MAX_TTS_FALLBACK_PROVIDERS:
+                raise ValueError("too many voice fallback providers")
+        elif type(value) is not str or len(value) > 128:
+            raise ValueError("invalid voice binding")
+    return layer, changes, resets
+
+
+def _voice_umo_for_scope(scope):
+    if scope is None:
+        return ""
+    platform = str(getattr(scope, "platform", "") or "").strip()
+    native_scope_id = str(getattr(scope, "native_scope_id", "") or "").strip()
+    if not platform or not native_scope_id or native_scope_id == "*":
+        return ""
+    kind = getattr(getattr(scope, "kind", None), "value", getattr(scope, "kind", ""))
+    message_type = "FriendMessage" if str(kind) == "private" else "GroupMessage"
+    return f"{platform}:{message_type}:{native_scope_id}"
+
+
 class ModelWebAPI:
-    def __init__(self, controller):
+    def __init__(self, controller, *, window_controller=None):
         self.controller = controller
+        self._window_controller = window_controller or controller
         self._balance_lock = asyncio.Lock()
         self._laya_lock = asyncio.Lock()
         self._status_lock = asyncio.Lock()
@@ -1411,6 +1523,9 @@ class ModelWebAPI:
                 active_pid = str(voice_proj.get("active_provider_id") or "").strip()
                 if active_pid:
                     bound_ids.append(active_pid)
+                default_pid = str(voice_proj.get("default_provider_id") or voice_proj.get("voice_provider_id") or "").strip()
+                if default_pid and default_pid not in bound_ids:
+                    bound_ids.append(default_pid)
                 for row in voice_proj.get("languages") or ():
                     pid = str(row.get("bind") or "").strip() if isinstance(row, dict) else ""
                     if pid and pid not in bound_ids:
@@ -2436,23 +2551,60 @@ class ModelWebAPI:
             code, reason = self._laya_error(error)
             return self._response(Outcome.failed(code, reason))
 
-    def _voice_projection(self, session, operator):
-        status = require(ReplyManagement(session.application, session.profile.target,
-            layer=ConfigLayer.ROLE).status(operator, settings_only=True))
+    @staticmethod
+    def _voice_layer_query():
+        query = request.query
+        if not query:
+            return "role"
+        if set(query.keys()) - {"layer"} or (
+            callable(getattr(query, "getlist", None)) and any(len(query.getlist(key)) != 1 for key in query.keys())
+        ):
+            raise TaskError("model_request_invalid", "model routes do not accept target overrides")
+        layer = query.get("layer", "role")
+        if layer not in ("role", "window"):
+            raise TaskError("model_request_invalid", "select role defaults or this conversation window")
+        return layer
+
+    def _controller_for_voice_layer(self, layer):
+        return self._window_controller if layer == "window" else self.controller
+
+    def _voice_projection(self, session, operator, *, layer="role", target=None):
+        resolved_layer = ConfigLayer(layer) if layer in ("role", "window") else ConfigLayer.ROLE
+
+        def _make_manager(for_layer):
+            if target is not None:
+                return ReplyManagement(session.application, target=target, layer=for_layer)
+            return ReplyManagement(session.application, session.profile.target, layer=for_layer)
+
+        status = require(_make_manager(resolved_layer).status(operator, settings_only=True))
         settings = status["settings"]
         effective_settings = settings
+        role_defaults = {}
         active_channel = ""
-        target_ctx = getattr(session.profile, "target", None)
+        target_ctx = target if target is not None else getattr(session.profile, "target", None)
         scope_kind = getattr(getattr(target_ctx, "scope", None), "kind", None)
         if scope_kind is not None and getattr(scope_kind, "value", "") in VOICE_CHANNELS:
             active_channel = scope_kind.value
+        if resolved_layer is ConfigLayer.ROLE:
+            if active_channel in VOICE_CHANNELS:
+                try:
+                    window_status = require(_make_manager(ConfigLayer.WINDOW).status(operator, settings_only=True))
+                    if isinstance(window_status, dict) and isinstance(window_status.get("settings"), dict):
+                        effective_settings = window_status["settings"]
+                except Exception:
+                    effective_settings = settings
+        else:
             try:
-                window_status = require(ReplyManagement(
-                    session.application, target_ctx, layer=ConfigLayer.WINDOW).status(operator, settings_only=True))
-                if isinstance(window_status, dict) and isinstance(window_status.get("settings"), dict):
-                    effective_settings = window_status["settings"]
+                role_status = require(_make_manager(ConfigLayer.ROLE).status(operator, settings_only=True))
+                if isinstance(role_status, dict) and isinstance(role_status.get("settings"), dict):
+                    role_settings = role_status["settings"]
+                    role_defaults = {
+                        field: role_settings[field]
+                        for field in VOICE_CHANGES
+                        if field in role_settings
+                    }
             except Exception:
-                effective_settings = settings
+                role_defaults = {}
         raw_lang = str(
             effective_settings.get("voice_language") or settings.get("voice_language") or ""
         ).strip().lower()
@@ -2470,21 +2622,71 @@ class ModelWebAPI:
             ).strip()
         effective_voice_enabled = bool(effective_settings.get("voice_enabled", settings.get("voice_enabled", False)))
         catalog = ReplyWebAPI(self.controller)._tts_catalog()
-        return {"languages": [{"k": lang, "n": label, "bind": settings[field]}
-                               for lang, label in LANGUAGES.items() for field in (VOICE_FIELDS[lang],)],
-                "channels": [{"k": channel, "n": label,
-                              "bindings": {lang: settings[CHANNEL_VOICE_FIELDS[channel][lang]]
-                                           for lang in LANGUAGES}}
-                             for channel, label in VOICE_CHANNELS.items()],
-                "providers": catalog["providers"], "catalog_state": catalog["state"],
-                "timeout_seconds": settings["voice_timeout_seconds"],
-                "voice_enabled": settings["voice_enabled"],
-                "effective_voice_enabled": effective_voice_enabled,
-                "voice_language": active_language,
-                "active_language": active_language,
-                "active_channel": active_channel,
-                "active_provider_id": active_provider_id,
-                "edit_token": status["edit_token"]}
+        loaded_ids = {
+            str(item.get("id") or "").strip()
+            for item in (catalog.get("providers") or ())
+            if isinstance(item, dict) and item.get("id")
+        }
+        default_provider_id = str(settings.get(VOICE_DEFAULT_FIELD) or "")
+        fallback_provider_ids = str(settings.get("voice_fallback_provider_ids") or "")
+        zh_fallback_provider_ids = str(settings.get("voice_zh_fallback_provider_ids") or "")
+        ja_fallback_provider_ids = str(settings.get("voice_ja_fallback_provider_ids") or "")
+        en_fallback_provider_ids = str(settings.get("voice_en_fallback_provider_ids") or "")
+        effective_by_language = _compute_effective_by_language(settings, loaded_ids)
+        raw_shadowed_fields = status.get("shadowed_window_fields") or []
+        shadowed_window_fields = [name for name in raw_shadowed_fields if name in VOICE_CHANGES]
+        shadowed_windows = []
+        for entry in status.get("shadowed_windows") or ():
+            if not isinstance(entry, dict):
+                continue
+            voice_fields = [name for name in (entry.get("fields") or ()) if name in VOICE_CHANGES]
+            if voice_fields:
+                shadowed_windows.append({
+                    "scope_kind": str(entry.get("scope_kind") or ""),
+                    "native_scope_id": str(entry.get("native_scope_id") or ""),
+                    "is_current_window": bool(entry.get("is_current_window")),
+                    "fields": voice_fields,
+                })
+        raw_window_overrides = status.get("window_override_fields") or []
+        window_override_fields = [name for name in raw_window_overrides if name in VOICE_CHANGES]
+        raw_provenance = status.get("provenance") if isinstance(status.get("provenance"), dict) else {}
+        provenance = {name: raw_provenance[name] for name in VOICE_CHANGES if name in raw_provenance}
+        return {
+            "languages": [{"k": lang, "n": label, "bind": settings[field]}
+                          for lang, label in LANGUAGES.items() for field in (VOICE_FIELDS[lang],)],
+            "channels": [{"k": channel, "n": label,
+                          "bindings": {lang: settings[CHANNEL_VOICE_FIELDS[channel][lang]]
+                                       for lang in LANGUAGES}}
+                         for channel, label in VOICE_CHANNELS.items()],
+            "providers": catalog["providers"],
+            "catalog_state": catalog["state"],
+            "voice_provider_id": default_provider_id,
+            "default_provider_id": default_provider_id,
+            "fallback_provider_ids": fallback_provider_ids,
+            "zh_fallback_provider_ids": zh_fallback_provider_ids,
+            "ja_fallback_provider_ids": ja_fallback_provider_ids,
+            "en_fallback_provider_ids": en_fallback_provider_ids,
+            "fallback_chain": list(parse_tts_provider_chain(fallback_provider_ids)),
+            "zh_fallback_chain": list(parse_tts_provider_chain(zh_fallback_provider_ids)),
+            "ja_fallback_chain": list(parse_tts_provider_chain(ja_fallback_provider_ids)),
+            "en_fallback_chain": list(parse_tts_provider_chain(en_fallback_provider_ids)),
+            "effective_by_language": effective_by_language,
+            "timeout_seconds": settings["voice_timeout_seconds"],
+            "voice_enabled": settings["voice_enabled"],
+            "effective_voice_enabled": effective_voice_enabled,
+            "voice_language": active_language,
+            "active_language": active_language,
+            "active_channel": active_channel,
+            "active_provider_id": active_provider_id,
+            "layer": resolved_layer.value,
+            "scope_kind": active_channel,
+            "shadowed_window_fields": shadowed_window_fields,
+            "shadowed_windows": shadowed_windows,
+            "window_override_fields": window_override_fields,
+            "provenance": provenance,
+            "role_defaults": role_defaults,
+            "edit_token": status["edit_token"],
+        }
 
     async def image_schema(self):
         """按 provider 类型返回生图字段声明（只读，不涉及凭证）。
@@ -2504,9 +2706,23 @@ class ModelWebAPI:
 
     async def voice(self):
         try:
-            payload = await self._run_authorized_read(
-                lambda session, operator, _manager, _status, _at: self._voice_projection(session, operator)
-            )
+            layer = self._voice_layer_query()
+            ctrl = self._controller_for_voice_layer(layer)
+            if ctrl is not self.controller:
+                helper = ModelWebAPI(ctrl)
+                payload = await helper._run_authorized_read(
+                    lambda session, operator, _manager, _status, _at: helper._voice_projection(
+                        session, operator, layer=layer
+                    ),
+                    layer=layer,
+                )
+            else:
+                payload = await self._run_authorized_read(
+                    lambda session, operator, _manager, _status, _at: self._voice_projection(
+                        session, operator, layer=layer
+                    ),
+                    layer=layer,
+                )
             return self._response(Outcome.success(payload))
         except TaskError as error:
             return self._response(Outcome.failed(error.code, str(error)))
@@ -2516,29 +2732,39 @@ class ModelWebAPI:
 
     async def voice_save(self):
         try:
-            data = _document(await request.body(), {"operation_key", "edit_token", "changes"})
-            changes = data["changes"]
-            if type(changes) is not dict or not changes or set(changes) - VOICE_CHANGES:
-                raise ValueError("invalid voice changes")
-            for name, value in changes.items():
-                if name == "voice_timeout_seconds":
-                    if type(value) is not int or not 1 <= value <= 300:
-                        raise ValueError("invalid voice timeout")
-                elif type(value) is not str or len(value) > 128:
-                    raise ValueError("invalid voice binding")
-            lock = self.controller._control_lock
+            data = _document_optional(
+                await request.body(),
+                {"operation_key", "edit_token", "changes"},
+                optional=("layer", "reset_to_inherit"),
+            )
+            layer, changes, resets = _validate_voice_save_payload(data)
+            configure_payload = {
+                "operation_key": data["operation_key"],
+                "edit_token": data["edit_token"],
+                "changes": changes,
+            }
+            if resets:
+                configure_payload["reset_to_inherit"] = resets
+            ctrl = self._controller_for_voice_layer(layer)
+            lock = ctrl._control_lock
             try:
                 await asyncio.wait_for(lock.acquire(), timeout=VOICE_SAVE_LOCK_WAIT_SECONDS)
             except TimeoutError:
                 return self._response(Outcome.failed(
                     "host_busy", "the companion host is starting or switching; nothing was written"))
             try:
-                session, operator, _manager, _status = self._authorized()
+                helper = ModelWebAPI(ctrl) if ctrl is not self.controller else self
+                session, operator, _manager, _status = helper._authorized(layer=layer)
                 saved = require(ReplyManagement(session.application, session.profile.target,
-                    layer=ConfigLayer.ROLE).configure(operator, data))
+                    layer=ConfigLayer(layer)).configure(operator, configure_payload))
                 invalidate_perception_cache(self.controller, "model")
-                return self._response(Outcome.success({**self._voice_projection(session, operator),
-                    "replayed": saved["replayed"]}))
+                if ctrl is not self.controller:
+                    invalidate_perception_cache(ctrl, "model")
+                return self._response(Outcome.success({
+                    **helper._voice_projection(session, operator, layer=layer),
+                    "replayed": saved["replayed"],
+                    "changed_fields": saved.get("changed_fields", []),
+                }))
             finally:
                 lock.release()
         except TaskError as error:
@@ -2546,55 +2772,137 @@ class ModelWebAPI:
         except (ValueError, TypeError, KeyError, UnicodeError, RecursionError, OverflowError):
             return self._response(Outcome.failed("model_request_invalid", "invalid voice settings request"))
 
-    async def voice_test(self):
+    async def _probe_voice_candidates(
+        self,
+        *,
+        projection,
+        language,
+        provider_id="",
+        channel="",
+        draft_overrides=None,
+        scope=None,
+        authorize_recheck=None,
+    ):
+        """Probe either an explicit provider or the resolved effective TTS chain."""
+        from .voice import _session_tts_provider
+
         request_id = uuid4().hex[:12]
         started = monotonic()
-        try:
-            data = _document(await request.body(), {"provider_id", "language"}, limit=1024)
-            provider_id = data["provider_id"]
-            language = data["language"]
-            if (type(provider_id) is not str or not provider_id or len(provider_id) > 128
-                    or type(language) is not str or language not in LANGUAGES):
-                raise ValueError("invalid TTS provider id")
-            async with self.controller._control_lock:
-                session, operator, _manager, _status = self._authorized()
-                projection = self._voice_projection(session, operator)
-                if provider_id not in {p["id"] for p in projection["providers"]}:
-                    return self._response(Outcome.success({
-                        "provider_id": provider_id, "status": "unavailable",
+        loaded_ids = {
+            str(item.get("id") or "").strip()
+            for item in (projection.get("providers") or ())
+            if isinstance(item, dict) and item.get("id")
+        }
+        explicit_pid = str(provider_id or "").strip()
+        resolved_source = "explicit" if explicit_pid else "session"
+        candidates = []
+        session_fallback_provider = None
+
+        if explicit_pid:
+            candidates = [explicit_pid]
+        else:
+            settings_map = {
+                VOICE_DEFAULT_FIELD: str(projection.get("voice_provider_id") or projection.get("default_provider_id") or ""),
+                "voice_fallback_provider_ids": str(projection.get("fallback_provider_ids") or ""),
+                "voice_zh_fallback_provider_ids": str(projection.get("zh_fallback_provider_ids") or ""),
+                "voice_ja_fallback_provider_ids": str(projection.get("ja_fallback_provider_ids") or ""),
+                "voice_en_fallback_provider_ids": str(projection.get("en_fallback_provider_ids") or ""),
+            }
+            for row in projection.get("languages") or ():
+                if isinstance(row, dict) and row.get("k") in VOICE_FIELDS:
+                    settings_map[VOICE_FIELDS[row["k"]]] = str(row.get("bind") or "")
+            for ch_row in projection.get("channels") or ():
+                ch_key = ch_row.get("k") if isinstance(ch_row, dict) else ""
+                if ch_key in CHANNEL_VOICE_FIELDS and isinstance(ch_row.get("bindings"), dict):
+                    for lang_key, field_name in CHANNEL_VOICE_FIELDS[ch_key].items():
+                        settings_map[field_name] = str(ch_row["bindings"].get(lang_key) or "")
+            if isinstance(draft_overrides, dict):
+                for key, val in draft_overrides.items():
+                    if key in VOICE_CHANGES and key != "voice_timeout_seconds" and isinstance(val, str):
+                        settings_map[key] = val
+            effective_map = _compute_effective_by_language(settings_map, loaded_ids)
+            lang_entry = effective_map[language]
+            if channel in VOICE_CHANNELS:
+                ch_entry = lang_entry["by_channel"][channel]
+                candidates = list(ch_entry["chain"])
+                resolved_source = ch_entry["source"]
+            else:
+                candidates = list(lang_entry["chain"])
+                resolved_source = lang_entry["source"]
+            if not candidates:
+                umo = _voice_umo_for_scope(scope)
+                try:
+                    session_fallback_provider = await _session_tts_provider(self.controller.context, umo)
+                except Exception:
+                    session_fallback_provider = None
+                if session_fallback_provider is not None:
+                    meta = session_fallback_provider.meta() if callable(getattr(session_fallback_provider, "meta", None)) else None
+                    sid = str(getattr(meta, "id", "") or "session_default")
+                    candidates = [sid]
+                    resolved_source = "session"
+                else:
+                    return {
+                        "provider_id": "",
+                        "resolved_source": "session",
+                        "attempted_providers": [],
+                        "fallback_used": False,
+                        "status": "unavailable",
                         "latency_ms": round((monotonic() - started) * 1000),
+                        "code": "model_voice_provider_unavailable",
+                        "stage": "provider_lookup",
+                        "exception_type": "ProviderUnavailable",
+                        "error": "No TTS provider is configured for this language or AstrBot session.",
+                        "suggestion": _voice_suggestion("model_voice_provider_unavailable", "provider_lookup"),
+                        "request_id": request_id,
+                    }
+
+        timeout = projection.get("timeout_seconds", 120)
+        sample = {"zh": "你好。", "ja": "こんにちは。", "en": "Hello."}[language]
+        attempted = []
+        last_failure = None
+
+        for idx, cand_id in enumerate(candidates):
+            attempted.append(cand_id)
+            use_session_obj = session_fallback_provider is not None and idx == 0 and not explicit_pid and resolved_source == "session"
+            provider = None
+            lookup_failure = None
+            if use_session_obj:
+                provider = session_fallback_provider
+            else:
+                if cand_id not in loaded_ids:
+                    lookup_failure = {
+                        "provider_id": cand_id, "status": "unavailable",
                         "code": "model_voice_provider_unavailable", "stage": "provider_lookup",
                         "exception_type": "ProviderUnavailable",
                         "error": "TTS Provider is not present in the loaded provider catalog.",
                         "suggestion": _voice_suggestion("model_voice_provider_unavailable", "provider_lookup"),
-                        "request_id": request_id,
-                    }))
-                try:
-                    provider = _find_tts_provider(self.controller.context, provider_id)
-                except Exception as error:
-                    return self._response(Outcome.success({
-                        "provider_id": provider_id, "status": "unknown",
-                        "latency_ms": round((monotonic() - started) * 1000),
-                        "code": "model_voice_provider_unavailable", "stage": "provider_lookup",
-                        "exception_type": type(error).__name__, "error": _voice_error_text(error),
-                        "suggestion": _voice_suggestion("model_voice_provider_unavailable", "provider_lookup"),
-                        "request_id": request_id,
-                    }))
-                if provider is None or not callable(getattr(provider, "get_audio", None)):
-                    return self._response(Outcome.success({
-                        "provider_id": provider_id, "status": "unavailable",
-                        "latency_ms": round((monotonic() - started) * 1000),
-                        "code": "model_voice_provider_unavailable", "stage": "provider_lookup",
-                        "exception_type": "ProviderUnavailable",
-                        "error": "The loaded TTS provider has no callable get_audio method.",
-                        "suggestion": _voice_suggestion("model_voice_provider_unavailable", "provider_lookup"),
-                        "request_id": request_id,
-                    }))
-                timeout = projection["timeout_seconds"]
+                    }
+                else:
+                    try:
+                        provider = _find_tts_provider(self.controller.context, cand_id)
+                    except Exception as error:
+                        lookup_failure = {
+                            "provider_id": cand_id, "status": "unknown",
+                            "code": "model_voice_provider_unavailable", "stage": "provider_lookup",
+                            "exception_type": type(error).__name__, "error": _voice_error_text(error),
+                            "suggestion": _voice_suggestion("model_voice_provider_unavailable", "provider_lookup"),
+                        }
+            if lookup_failure is None and (provider is None or not callable(getattr(provider, "get_audio", None))):
+                lookup_failure = {
+                    "provider_id": cand_id, "status": "unavailable",
+                    "code": "model_voice_provider_unavailable", "stage": "provider_lookup",
+                    "exception_type": "ProviderUnavailable",
+                    "error": "The loaded TTS provider has no callable get_audio method.",
+                    "suggestion": _voice_suggestion("model_voice_provider_unavailable", "provider_lookup"),
+                }
+            if lookup_failure is not None:
+                last_failure = lookup_failure
+                if idx + 1 < len(candidates):
+                    continue
+                break
 
-            async def synthesize():
-                method = provider.get_audio
-                sample = {"zh": "你好。", "ja": "こんにちは。", "en": "Hello."}[language]
+            async def synthesize(active_provider=provider):
+                method = active_provider.get_audio
                 result = method(sample) if inspect.iscoroutinefunction(method) else await asyncio.to_thread(method, sample)
                 path = await result if inspect.isawaitable(result) else result
                 if isinstance(path, (list, tuple)):
@@ -2636,24 +2944,99 @@ class ModelWebAPI:
                             "stage": "synthesis", "exception_type": type(error).__name__,
                             "error": _voice_error_text(error, provider),
                             "suggestion": _voice_suggestion("model_voice_probe_failed", "synthesis")}
-            async with self.controller._control_lock:
-                self._authorized()
-                try:
-                    current_provider = _find_tts_provider(self.controller.context, provider_id)
-                except Exception as error:
-                    current_provider = None
-                    response = {"status": "unknown", "code": "model_voice_provider_changed",
-                                "stage": "provider_recheck", "exception_type": type(error).__name__,
-                                "error": _voice_error_text(error),
-                                "suggestion": _voice_suggestion("model_voice_provider_changed", "provider_recheck")}
-                if current_provider is not provider:
-                    response = {"status": "unknown", "code": "model_voice_provider_changed",
-                                "stage": "provider_recheck", "exception_type": "ProviderChanged",
-                                "error": "The TTS provider instance changed while the synthesis probe was running.",
-                                "suggestion": _voice_suggestion("model_voice_provider_changed", "provider_recheck")}
-            response.update({"provider_id": provider_id,
-                             "latency_ms": round((monotonic() - started) * 1000),
-                             "request_id": request_id})
+
+            if not use_session_obj:
+                async with self.controller._control_lock:
+                    if callable(authorize_recheck):
+                        authorize_recheck()
+                    else:
+                        self._authorized()
+                    try:
+                        current_provider = _find_tts_provider(self.controller.context, cand_id)
+                    except Exception as error:
+                        current_provider = None
+                        response = {"status": "unknown", "code": "model_voice_provider_changed",
+                                    "stage": "provider_recheck", "exception_type": type(error).__name__,
+                                    "error": _voice_error_text(error),
+                                    "suggestion": _voice_suggestion("model_voice_provider_changed", "provider_recheck")}
+                    if current_provider is not provider:
+                        response = {"status": "unknown", "code": "model_voice_provider_changed",
+                                    "stage": "provider_recheck", "exception_type": "ProviderChanged",
+                                    "error": "The TTS provider instance changed while the synthesis probe was running.",
+                                    "suggestion": _voice_suggestion("model_voice_provider_changed", "provider_recheck")}
+
+            response["provider_id"] = cand_id
+            if response["status"] == "ok":
+                response.update({
+                    "resolved_source": resolved_source,
+                    "attempted_providers": attempted,
+                    "fallback_used": idx > 0,
+                    "latency_ms": round((monotonic() - started) * 1000),
+                    "request_id": request_id,
+                })
+                return response
+            last_failure = response
+            if idx + 1 >= len(candidates):
+                break
+
+        result = dict(last_failure or {
+            "provider_id": candidates[0] if candidates else "",
+            "status": "unavailable",
+            "code": "model_voice_provider_unavailable",
+            "stage": "provider_lookup",
+            "exception_type": "ProviderUnavailable",
+            "error": "No TTS provider succeeded.",
+            "suggestion": _voice_suggestion("model_voice_provider_unavailable", "provider_lookup"),
+        })
+        result.update({
+            "resolved_source": resolved_source,
+            "attempted_providers": attempted,
+            "fallback_used": len(attempted) > 1,
+            "latency_ms": round((monotonic() - started) * 1000),
+            "request_id": request_id,
+        })
+        return result
+
+    async def voice_test(self):
+        try:
+            data = _document_optional(
+                await request.body(),
+                {"language"},
+                optional=("provider_id", "layer", "channel", "draft_overrides"),
+                limit=4096,
+            )
+            provider_id = data.get("provider_id", "")
+            language = data["language"]
+            layer = data.get("layer", "role")
+            channel = data.get("channel", "")
+            draft_overrides = data.get("draft_overrides")
+            if (type(provider_id) is not str or len(provider_id) > 128
+                    or type(language) is not str or language not in LANGUAGES
+                    or type(layer) is not str or layer not in ("role", "window")
+                    or type(channel) is not str or (channel and channel not in VOICE_CHANNELS)):
+                raise ValueError("invalid TTS probe request")
+            if draft_overrides is not None:
+                if type(draft_overrides) is not dict or set(draft_overrides) - (VOICE_CHANGES - {"voice_timeout_seconds"}):
+                    raise ValueError("invalid TTS draft overrides")
+                for key, val in draft_overrides.items():
+                    max_len = 512 if key in VOICE_FALLBACK_FIELD_SET else 128
+                    if type(val) is not str or len(val) > max_len:
+                        raise ValueError("invalid TTS draft override value")
+            ctrl = self._controller_for_voice_layer(layer)
+            helper = ModelWebAPI(ctrl) if ctrl is not self.controller else self
+            async with ctrl._control_lock:
+                session, operator, _manager, _status = helper._authorized(layer=layer)
+                projection = helper._voice_projection(session, operator, layer=layer)
+                scope = getattr(getattr(session.profile, "target", None), "scope", None)
+            response = await helper._probe_voice_candidates(
+                projection=projection,
+                language=language,
+                provider_id=provider_id,
+                channel=channel,
+                draft_overrides=draft_overrides,
+                scope=scope,
+                authorize_recheck=lambda: helper._authorized(layer=layer),
+            )
             return self._response(Outcome.success(response))
         except TaskError as error:
             return self._response(Outcome.failed(error.code, str(error)))

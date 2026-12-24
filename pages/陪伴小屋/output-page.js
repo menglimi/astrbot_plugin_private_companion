@@ -2475,6 +2475,7 @@ window.CompanionOutputPage=(()=>{
       base=clone(data.settings);draft=clone(data.settings);revision=data.revision;hostRegistered=data.host_registered===true;bad=false;noticeTone="info";
       naiStatus=data.nai||null;
       notice="生图后端已保存";
+      product().emitConfigChanged?.({source:"output",domain:"image"});
     }catch(error){if(live(id)){bad=true;noticeTone="error";notice=ERRORS[error.code]||ERRORS[error.message]||"保存结果尚未确认，请重新读取核对。";}}
     finally{if(live(id)){busy="";render();}}
   }
@@ -2507,6 +2508,7 @@ window.CompanionOutputPage=(()=>{
         bad=true;noticeTone="error";
         notice=data.message||(data.reconnected?"V2 会话已重连，但生图能力尚未完成注册，请稍后刷新或查看 CompanionV2 日志。":"V2 会话未能接入图片能力");
       }
+      product().emitConfigChanged?.({source:"output",domain:"image"});
     }catch(error){if(live(id)){bad=true;noticeTone="error";notice=ERRORS[error.code]||ERRORS[error.message]||"V2 执行器重连失败，请重新读取状态。";}}
     finally{if(live(id)){busy="";render();}}
   }

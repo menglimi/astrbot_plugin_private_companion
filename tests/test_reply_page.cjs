@@ -98,7 +98,8 @@ const DEFAULTS = {
   voice_primary_mention_keywords: '', voice_primary_mention_probability: 0.8,
   voice_primary_mention_prompt: '',
   voice_provider_id: '', voice_zh_provider_id: '', voice_ja_provider_id: '',
-  voice_en_provider_id: '', voice_fallback_provider_ids: '', voice_ja_fallback_provider_ids: '',
+  voice_en_provider_id: '', voice_fallback_provider_ids: '',
+  voice_zh_fallback_provider_ids: '', voice_ja_fallback_provider_ids: '', voice_en_fallback_provider_ids: '',
   voice_extra_prompt: '', style_prompt: '',
   voice_asmr_enabled: false, voice_asmr_mode: 'auto', voice_asmr_reference_id: '',
   voice_asmr_dsp_profile: 'close_whisper', voice_asmr_ear_motion: 'auto',
@@ -460,10 +461,12 @@ test('the card is split into labelled groups but keeps one save', async () => {
   const instance = live(harnessed);
   /* vm 上下文里的数组与宿主 realm 不同，比较前先过 plain()。 */
   const ids = plain(instance.state.container.groups.map(group => group.id));
-  assert.deepEqual(ids, ['segment', 'style', 'cleanup', 'voice', 'voice_render', 'voice_engine',
-    'voice_limits', 'voice_primary', 'voice_extra', 'voice_asmr', 'voice_channels', 'components', 'checks']);
-  assert.ok(plain(instance.state.container.groups.find(group => group.id === 'voice_engine').fields)
-    .includes('voice_provider_id'));
+  assert.deepEqual(ids, ['segment', 'style', 'cleanup', 'voice', 'voice_render',
+    'voice_limits', 'voice_primary', 'voice_extra', 'voice_asmr', 'components', 'checks']);
+  /* 方案 A 单一编辑中心：声线/引擎绑定与渠道覆盖集中在「模型与连接 -> 语音模型」，
+     表达页不再重复渲染 voice_engine / voice_channels 可编辑表单。 */
+  assert.ok(!ids.includes('voice_engine'));
+  assert.ok(!ids.includes('voice_channels'));
   assert.ok(!ids.some(id => ['wakeup_direct', 'wakeup_interest', 'wakeup_members', 'wakeup_cold_group',
     'wakeup_fatigue', 'silence_policy', 'group_air_guard', 'group_content_safety'].includes(id)));
   assert.deepEqual(Object.keys(plain(instance.state.container.fields.rule_mode.choices)),
@@ -675,14 +678,17 @@ test('expression modules render only their own navigation and panels after every
   assert.match(h.slots.scope.innerHTML, /voice-hero/);
   assert.match(h.slots.scope.innerHTML, /朗读预览/);
   assert.match(h.slots.scope.innerHTML, /语音朗读已关闭/);
+  assert.match(h.slots.scope.innerHTML, /data-voice-engine-summary/);
+  assert.match(h.slots.scope.innerHTML, /data-manage="models" data-manage-subtab="voice"/);
   assert.doesNotMatch(h.slots.scope.innerHTML, /核心回复|历史兼容|群唤醒/);
   html = h.slots.settings.innerHTML;
-  for (const id of ['voice', 'voice_render', 'voice_engine', 'voice_limits',
-    'voice_primary', 'voice_extra', 'voice_channels']) {
+  for (const id of ['voice', 'voice_render', 'voice_limits',
+    'voice_primary', 'voice_extra', 'voice_asmr']) {
     assert.match(html, new RegExp(`data-wb-group="${id}"`));
   }
   assert.match(html, /data-wb-row="voice_enabled"/);
-  assert.match(html, /data-wb-row="voice_private_zh_provider_id"/);
+  assert.doesNotMatch(html, /data-wb-group="voice_engine"|data-wb-group="voice_channels"/);
+  assert.doesNotMatch(html, /data-wb-row="voice_private_zh_provider_id"/);
   assert.doesNotMatch(html, /data-wb-section="segment"|data-wb-row="reply_quote_enabled"|data-wb-row="enabled"/);
   h.page.unmount();
 });
@@ -744,29 +750,28 @@ test('voice hero surfaces conflict guidance and applies one-click presets', asyn
   h.page.unmount();
 });
 
-test('voice channel overrides are reachable and save from the voice module', async () => {
-  const h = await loaded(harness());
-  h.page.setExpressionModule('expression-voice');
-  assert.equal(h.page.selectSection('voice_channels'), true);
-  const instance = live(h);
-  assert.ok(['voice', 'voice_channels'].includes(instance.state.activeGroupId));
-  const overrides = ['voice_private_zh_provider_id', 'voice_private_ja_provider_id',
-    'voice_private_en_provider_id', 'voice_group_zh_provider_id',
-    'voice_group_ja_provider_id', 'voice_group_en_provider_id'];
-  for (const name of overrides) {
-    assert.ok(instance.state.container.fields[name], `${name} is editable`);
-    assert.match(h.slots.settings.innerHTML, new RegExp(`data-wb-field="${name}"`));
-    instance.state.draft[name] = 'tts-a';
-  }
-  const saving = instance.save(false);
+test('voice channel overrides are summarized in the read-only voice engine summary card and link to models/voice', async () => {
+  const h = harness();
+  h.page.mount(h.root, {expressionModule: 'expression-voice'});
   await drains();
-  assert.deepEqual(plain(h.requests[1].body.changes),
-    Object.fromEntries(overrides.map(name => [name, 'tts-a'])));
-  h.requests[1].resolve({result: {operation_id: 'voice-channels', replayed: false},
-    status: status(Object.fromEntries(overrides.map(name => [name, 'tts-a'])), 'f'.repeat(64))});
-  await saving;
+  h.requests[0].resolve(status({
+    voice_enabled: true,
+    voice_language: 'ja',
+    voice_provider_id: '',
+    voice_ja_provider_id: 'tts-a',
+    voice_private_ja_provider_id: 'tts-b',
+    voice_group_zh_provider_id: 'tts-a',
+  }));
   await drains();
-  assert.equal(instance.state.base.voice_private_ja_provider_id, 'tts-a');
+  const scopeHtml = h.slots.scope.innerHTML;
+  /* 顶部 Hero 必须按有效解析链识别当前实际生效服务，不能因通用 voice_provider_id 为空误报未绑定。 */
+  assert.doesNotMatch(scopeHtml, /还没有绑定 TTS 扩展/);
+  assert.match(scopeHtml, /tts-b|tts-a/);
+  assert.match(scopeHtml, /data-voice-engine-summary/);
+  assert.match(scopeHtml, /私聊 · 日语：tts-b/);
+  assert.match(scopeHtml, /群聊 · 中文：tts-a/);
+  assert.match(scopeHtml, /data-go="manage" data-manage="models" data-manage-subtab="voice"/);
+  assert.doesNotMatch(h.slots.settings.innerHTML, /data-wb-field="voice_private_ja_provider_id"/);
   h.page.unmount();
 });
 
@@ -930,11 +935,21 @@ test('reply expression, perception, and decision settings partition every field 
   const perceptionHarness = await loaded(harness(), 'perception');
   const perceptionState = live(perceptionHarness).state.container;
   const perception = plain(perceptionState.groups.flatMap(group => group.fields));
+  const VOICE_ENGINE_SSOT_FIELDS = new Set([
+    'voice_provider_id', 'voice_zh_provider_id', 'voice_ja_provider_id', 'voice_en_provider_id',
+    'voice_fallback_provider_ids', 'voice_zh_fallback_provider_ids', 'voice_ja_fallback_provider_ids', 'voice_en_fallback_provider_ids',
+    'voice_private_zh_provider_id', 'voice_private_ja_provider_id', 'voice_private_en_provider_id',
+    'voice_group_zh_provider_id', 'voice_group_ja_provider_id', 'voice_group_en_provider_id',
+  ]);
   const exposed = [...expression, ...perception, ...decision];
   assert.equal(exposed.length, new Set(exposed).size, 'a setting must not be duplicated across modules');
+  for (const name of VOICE_ENGINE_SSOT_FIELDS) {
+    assert.ok(!exposed.includes(name), `${name} is canonically owned by models/voice, not duplicated in reply-page`);
+  }
   assert.deepEqual([...exposed].sort(), Object.keys(DEFAULTS)
     .filter(name => name !== 'rules_enabled' && name !== 'file_understanding_formats'
-      && name !== 'private_debounce_semantic_enabled').sort());
+      && name !== 'private_debounce_semantic_enabled'
+      && !VOICE_ENGINE_SSOT_FIELDS.has(name)).sort());
   assert.deepEqual(plain(perceptionState.groups.map(group => group.id)),
     ['media_permissions', 'context_image', 'image_narration', 'video_narration', 'file_understanding', 'forwards']);
   assert.deepEqual(perception, ['image_understanding_private_enabled', 'image_understanding_group_enabled',
@@ -1166,14 +1181,20 @@ test('expression voice tab hosts the shared reply editor with only TTS settings 
 
 test('the TTS provider catalog comes from the read result, not a page-local list', async () => {
   const harnessed = harness();
-  await loaded(harnessed);
-  const item = live(harnessed).state.container.fields.voice_provider_id;
-  const entries = item.catalog();
-  assert.equal(entries[''], '跟随 AstrBot');
-  assert.deepEqual(Object.keys(entries).filter(Boolean).sort(), ['tts-a', 'tts-b']);
-  assert.equal(entries['tts-a'], 'tts-a · s2.1-pro-free · 示例音色甲');
-  const zh = live(harnessed).state.container.fields.voice_zh_provider_id.catalog();
-  assert.equal(zh[''], '使用通用扩展');
+  harnessed.page.mount(harnessed.root, {expressionModule: 'expression-voice'});
+  await drains();
+  harnessed.requests[0].resolve(status({
+    voice_enabled: true,
+    voice_provider_id: 'tts-a',
+    voice_zh_provider_id: '',
+    voice_ja_provider_id: 'tts-b',
+  }));
+  await drains();
+  const scopeHtml = harnessed.slots.scope.innerHTML;
+  assert.match(scopeHtml, /tts-a · s2\.1-pro-free · 示例音色甲/);
+  assert.match(scopeHtml, /tts-b/);
+  assert.match(scopeHtml, /跟随通用/);
+  harnessed.page.unmount();
 });
 
 test('offline preview submits the current draft and renders the result', async () => {
@@ -1552,9 +1573,9 @@ test('switching between text, voice and platform dynamically toggles navigationL
   assert.doesNotMatch(html, /class="wb-section-layout"/);
   assert.doesNotMatch(html, /class="wb-section-sidebar"/);
   assert.doesNotMatch(html, /data-wb-section-panel/);
-  for (const id of ['voice', 'voice_render', 'voice_engine', 'voice_limits',
-    'voice_primary', 'voice_extra', 'voice_channels']) {
-    assert.match(html, new RegExp(`<section class="wb-group" data-wb-group="${id}">`));
+  for (const id of ['voice', 'voice_render', 'voice_limits',
+    'voice_primary', 'voice_extra', 'voice_asmr']) {
+    assert.match(html, new RegExp(`data-wb-group="${id}"`));
   }
 
   /* Saving or refreshing while on voice must keep navigationLimit === 0. */
@@ -2533,38 +2554,20 @@ test('ASMR voice section renders collapsed by default, progressively discloses c
   h.page.unmount();
 });
 
-test('legacy TTS chains keep their saved text when another voice field changes', async () => {
+test('voice engine summary card preserves fallback chains, warns on primary==fallback duplicate, and stays read-only', async () => {
   const h = harness();
-  h.page.mount(h.root, {expressionModule: 'expression-voice'});
-  await drains();
-  const legacy = 'tts-a，tts-a;offline\ntts-b';
-  h.requests[0].resolve(status({voice_enabled: true, voice_fallback_provider_ids: legacy}));
-  await drains();
-  const instance = live(h);
-  const html = h.slots.settings.innerHTML;
-  assert.equal((html.match(/data-wb-tts-fb-id="tts-a"/g) || []).length, 1);
-  assert.match(html, /data-wb-tts-fb-id="offline"/);
-  const changes = {voice_ja_fallback_provider_ids: 'tts-b, tts-a'};
-  assert.equal(instance.stageFields(changes), true);
-  const saving = instance.save(false);
-  await drains();
-  assert.deepEqual(plain(h.requests[1]?.body.changes || {}), changes);
-  h.requests[1].resolve({result: {operation_id: 'tts-fallback', replayed: false},
-    status: status({voice_enabled: true, voice_fallback_provider_ids: legacy, ...changes}, 'b'.repeat(64))});
-  await saving;
-  assert.equal(instance.state.base.voice_fallback_provider_ids, legacy);
-  h.page.unmount();
-});
-
-test('ordered TTS fallback picker manages priority list, dedup, max-5 cap, manual paste, offline IDs, reset, and lossless wire format', async () => {
-  const h = harness({expressionModule: 'expression-voice'});
   h.page.mount(h.root, {expressionModule: 'expression-voice'});
   await drains();
   const baseStatus = status({
     voice_enabled: true,
+    voice_language: 'zh',
     voice_provider_id: 'SyuanDrama3',
-    voice_fallback_provider_ids: 'FishAudio_CN, offline-legacy-id',
-    voice_ja_fallback_provider_ids: '',
+    voice_zh_provider_id: '',
+    voice_ja_provider_id: 'FishAudio_JP',
+    voice_fallback_provider_ids: 'SyuanDrama3, FishAudio_CN, offline-legacy-id',
+    voice_zh_fallback_provider_ids: 'FishAudio_CN',
+    voice_ja_fallback_provider_ids: 'EdgeTTS_Alt',
+    voice_en_fallback_provider_ids: 'SyuanDrama3, EdgeTTS_Alt',
   });
   baseStatus.tts = {
     state: 'ready',
@@ -2572,110 +2575,43 @@ test('ordered TTS fallback picker manages priority list, dedup, max-5 cap, manua
       {id: 'SyuanDrama3', model: 'drama-3', voice: '可莉'},
       {id: 'FishAudio_CN', model: 's1-mini', voice: '温柔女声'},
       {id: 'FishAudio_JP', model: 's1-jp', voice: '甜美日语'},
-      {id: 'Breeze_Warm', model: 'breeze-v2', voice: '清晨轻语'},
       {id: 'EdgeTTS_Alt', model: 'edge-neural', voice: 'Xiaoxiao'},
     ],
   };
-  baseStatus.provenance.voice_fallback_provider_ids = {layer: 'role', explicit: true};
-  baseStatus.provenance.voice_ja_fallback_provider_ids = {layer: 'role', explicit: false};
+  baseStatus.provenance.voice_provider_id = {layer: 'window', explicit: true};
   h.requests[0].resolve(baseStatus);
   await drains();
 
+  const scopeHtml = h.slots.scope.innerHTML;
+  assert.match(scopeHtml, /data-voice-engine-summary/);
+  assert.match(scopeHtml, /SyuanDrama3 · drama-3 · 可莉/);
+  assert.match(scopeHtml, /FishAudio_JP · s1-jp · 甜美日语/);
+  assert.match(scopeHtml, /FishAudio_CN/);
+  assert.match(scopeHtml, /offline-legacy-id/);
+  assert.match(scopeHtml, /data-voice-summary-fb="zh"[\s\S]*中文备用链[\s\S]*FishAudio_CN/);
+  assert.match(scopeHtml, /data-voice-summary-fb="ja"[\s\S]*日语备用链[\s\S]*EdgeTTS_Alt/);
+  assert.match(scopeHtml, /data-voice-summary-fb="en"[\s\S]*英语备用链[\s\S]*SyuanDrama3[\s\S]*与主模型重复/);
+  assert.match(scopeHtml, /当前窗口已单独覆盖/);
+  assert.match(scopeHtml, /与主模型重复/);
+  assert.match(scopeHtml, /前往语音模型中心配置/);
+  assert.doesNotMatch(h.slots.settings.innerHTML, /data-wb-tts-fallback="voice_fallback_provider_ids"/);
+  assert.doesNotMatch(h.slots.settings.innerHTML, /data-wb-group="voice_engine"/);
+
+  /* Saving unrelated voice strategy fields keeps summary live and never sends stale TTS engine fields. */
   const inst = live(h);
-  let html = h.slots.settings.innerHTML;
-  assert.match(html, /data-wb-tts-fallback="voice_fallback_provider_ids"/);
-  assert.match(html, /data-wb-tts-fallback="voice_ja_fallback_provider_ids"/);
-  assert.match(html, /FishAudio_CN · s1-mini · 温柔女声/);
-  assert.match(html, /<code class="wb-tts-fb-id"[^>]*>FishAudio_CN<\/code>/);
-  assert.match(html, /offline-legacy-id[\s\S]*未在当前 TTS 列表/);
-  assert.match(html, /留空时直接沿用通用备用顺序/);
-  assert.match(html, /value="FishAudio_CN" disabled>FishAudio_CN · s1-mini · 温柔女声（已添加）<\/option>/);
-  assert.doesNotMatch(html, /<textarea[^>]*data-wb-field="voice_(?:ja_)?fallback_provider_ids"/);
-
-  /* Selecting from dropdown adds immediately and marks field dirty. */
-  h.listeners['settings:change']({
-    type: 'change',
-    target: {tagName: 'SELECT', value: 'Breeze_Warm', dataset: {wbTtsFbSelect: 'voice_fallback_provider_ids'}, closest: () => null},
-  });
-  assert.equal(inst.state.draft.voice_fallback_provider_ids, 'FishAudio_CN, offline-legacy-id, Breeze_Warm');
-
-  /* Editing inherited Japanese fallback removes is-inherited and marks is-dirty. */
-  assert.match(h.slots.settings.innerHTML, /class="wb-field is-inherited[^"]*" data-wb-row="voice_ja_fallback_provider_ids"/);
-  h.listeners['settings:change']({
-    type: 'change',
-    target: {tagName: 'SELECT', value: 'FishAudio_JP', dataset: {wbTtsFbSelect: 'voice_ja_fallback_provider_ids'}, closest: () => null},
-  });
-  assert.equal(inst.state.draft.voice_ja_fallback_provider_ids, 'FishAudio_JP');
-  assert.match(h.slots.settings.innerHTML, /class="wb-field is-dirty[^"]*" data-wb-row="voice_ja_fallback_provider_ids"/);
-  assert.doesNotMatch(h.slots.settings.innerHTML, /class="wb-field[^"]*is-inherited[^"]*" data-wb-row="voice_ja_fallback_provider_ids"/);
-
-  /* Move up swaps index 1 and index 0. */
-  const clickTarget = attrs => ({
-    closest: sel => (attrs[sel] || null),
-  });
-  h.listeners['settings:click']({
-    target: clickTarget({
-      '[data-wb-tts-fb-move]': {dataset: {wbTtsFbField: 'voice_fallback_provider_ids', wbTtsFbIndex: '1', wbTtsFbMove: 'up'}},
-    }),
-  });
-  assert.equal(inst.state.draft.voice_fallback_provider_ids, 'offline-legacy-id, FishAudio_CN, Breeze_Warm');
-
-  /* Manual paste splits comma/newline, deduplicates, enforces max 5, and gives calm inline feedback. */
-  h.listeners['settings:keydown']({
-    key: 'Enter', isComposing: false, preventDefault() {},
-    target: clickTarget({
-      '[data-wb-tts-fb-manual-input]': {
-        dataset: {wbTtsFbManualInput: 'voice_fallback_provider_ids'},
-        value: 'FishAudio_CN, EdgeTTS_Alt\ncustom-5, custom-6-overflow',
-      },
-    }),
-  });
-  assert.equal(inst.state.draft.voice_fallback_provider_ids, 'offline-legacy-id, FishAudio_CN, Breeze_Warm, EdgeTTS_Alt, custom-5');
-  assert.match(h.slots.settings.innerHTML, /data-wb-tts-fb-count="voice_fallback_provider_ids">5 \/ 5<\/span>/);
-  assert.match(h.slots.settings.innerHTML, /已忽略 1 个重复项，超出 5 个上限的 1 项已略过/);
-
-  /* Remove index 4 reduces back to 4 items. */
-  h.listeners['settings:click']({
-    target: clickTarget({
-      '[data-wb-tts-fb-remove]': {dataset: {wbTtsFbRemove: 'voice_fallback_provider_ids', wbTtsFbIndex: '4'}},
-    }),
-  });
-  assert.equal(inst.state.draft.voice_fallback_provider_ids, 'offline-legacy-id, FishAudio_CN, Breeze_Warm, EdgeTTS_Alt');
-
-  /* Saving sends lossless comma-separated string wire payload. */
+  inst.state.draft.voice_probability = 0.6;
   const saving = inst.save(false);
   await drains();
-  assert.deepEqual(plain(h.requests[1].body.changes), {
-    voice_fallback_provider_ids: 'offline-legacy-id, FishAudio_CN, Breeze_Warm, EdgeTTS_Alt',
-    voice_ja_fallback_provider_ids: 'FishAudio_JP',
-  });
+  assert.deepEqual(plain(h.requests[1]?.body.changes || {}), {voice_probability: 0.6});
   h.requests[1].resolve({
-    result: {operation_id: 'fb-op', replayed: false},
+    result: {operation_id: 'voice-prob-only', replayed: false},
     status: {
       ...baseStatus,
       edit_token: 'b'.repeat(64),
-      settings: {
-        ...baseStatus.settings,
-        voice_fallback_provider_ids: 'offline-legacy-id, FishAudio_CN, Breeze_Warm, EdgeTTS_Alt',
-        voice_ja_fallback_provider_ids: 'FishAudio_JP',
-      },
+      settings: {...baseStatus.settings, voice_probability: 0.6},
     },
   });
   await saving;
-
-  /* ↺ 恢复继承 resets field draft and marks reset_to_inherit cleanly. */
-  h.listeners['settings:click']({
-    target: clickTarget({
-      '[data-wb-reset]': {dataset: {wbReset: 'voice_fallback_provider_ids'}},
-    }),
-  });
-  assert.ok(plain(inst.state.resetFields).includes('voice_fallback_provider_ids'));
-
-  /* Search entries index both fallback fields with Chinese aliases. */
-  const byField = Object.fromEntries(h.page.searchEntries().map(item => [item.field, item]));
-  assert.equal(byField.voice_fallback_provider_ids?.section, 'voice_engine');
-  assert.equal(byField.voice_fallback_provider_ids?.label, '语音备用模型顺序');
-  assert.equal(byField.voice_ja_fallback_provider_ids?.section, 'voice_engine');
-  assert.equal(byField.voice_ja_fallback_provider_ids?.label, '日语语音备用模型顺序');
+  assert.equal(inst.state.base.voice_fallback_provider_ids, 'SyuanDrama3, FishAudio_CN, offline-legacy-id');
   h.page.unmount();
 });

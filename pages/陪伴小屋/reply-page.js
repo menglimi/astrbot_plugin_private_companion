@@ -281,7 +281,9 @@ window.CompanionReplyPage = (() => {
       voice_provider_id: "通用 TTS 扩展", voice_zh_provider_id: "中文 TTS 扩展",
       voice_ja_provider_id: "日语 TTS 扩展", voice_en_provider_id: "英语 TTS 扩展",
       voice_fallback_provider_ids: "语音备用模型顺序",
+      voice_zh_fallback_provider_ids: "中文语音备用模型顺序",
       voice_ja_fallback_provider_ids: "日语语音备用模型顺序",
+      voice_en_fallback_provider_ids: "英语语音备用模型顺序",
       voice_private_zh_provider_id: "私聊 · 中文 TTS", voice_private_ja_provider_id: "私聊 · 日语 TTS",
       voice_private_en_provider_id: "私聊 · 英语 TTS", voice_group_zh_provider_id: "群聊 · 中文 TTS",
       voice_group_ja_provider_id: "群聊 · 日语 TTS", voice_group_en_provider_id: "群聊 · 英语 TTS",
@@ -391,13 +393,17 @@ window.CompanionReplyPage = (() => {
       voice_min_speech_chars: "默认 0（关闭，始终按当前语音规则配音）。设为大于 0（如 6）时，日常闲聊中清洗后有效字数少于该阈值的极短回复将跳过配音、纯文字秒回；明确求语音、唱歌或 ASMR 哄睡不受此限制。",
       voice_max_speech_chars: "单块语音最大字数，超出后会按句末标点自动拆成多条连续语音，不会截断丢字；长语音或慢速耳语建议设为 200–400。",
       voice_timeout_seconds: "等待合成的最长时间，超时退回文字。",
-      voice_provider_id: "角色级绑定，私聊与群聊共用。",
+      voice_provider_id: "支持角色通用默认与单窗口覆盖；在「模型与连接 → 语音模型」统一配置。",
       voice_zh_provider_id: "留空时跟随通用扩展。",
       voice_ja_provider_id: "留空时跟随通用扩展。",
       voice_en_provider_id: "留空时跟随通用扩展。",
       voice_fallback_provider_ids: "主 TTS 失败或超时时依次尝试。主模型和备用模型合计最多尝试 5 个不同的 ID。",
-      voice_ja_fallback_provider_ids: "日语主模型失败时先尝试这里的模型，再按通用备用顺序尝试。",
+      voice_zh_fallback_provider_ids: "中文主模型失败时先尝试这里的模型，再按通用备用顺序尝试（最多 5 个）。",
+      voice_ja_fallback_provider_ids: "日语主模型失败时先尝试这里的模型，再按通用备用顺序尝试（最多 5 个）。",
+      voice_en_fallback_provider_ids: "英语主模型失败时先尝试这里的模型，再按通用备用顺序尝试（最多 5 个）。",
       voice_private_zh_provider_id: "可选，优先于通用与语种绑定。",
+      voice_group_ambient_max_stale_seconds: "文字发出后超过此时间才补语音，会标记为迟到。0 表示不标记。是否补发仍要核对已有回复与收件人。",
+      voice_stream_read_idle_timeout_seconds: "仅影响支持流式读取的语音服务。0 关闭空闲计时，整体合成时限仍生效。",
       voice_private_ja_provider_id: "可选，优先于通用与语种绑定。",
       voice_private_en_provider_id: "可选，优先于通用与语种绑定。",
       voice_group_zh_provider_id: "可选，优先于通用与语种绑定。",
@@ -625,10 +631,6 @@ window.CompanionReplyPage = (() => {
        fields: ["voice_generation_mode", "voice_conversion_scope", "voice_segment_mode",
                 "voice_delivery_mode", "voice_position", "voice_language", "voice_foreign_text_mode",
                 "voice_direction_mode"]},
-      {id: "voice_engine", title: "声线与 TTS 引擎", help: "角色级绑定，私聊与群聊共用；语种留空时跟随通用扩展。",
-       fields: ["voice_provider_id", "voice_zh_provider_id",
-                "voice_ja_provider_id", "voice_en_provider_id",
-                "voice_fallback_provider_ids", "voice_ja_fallback_provider_ids"]},
       {id: "voice_limits", title: "长度与超时", help: "",
        fields: ["voice_min_speech_chars", "voice_max_speech_chars", "voice_timeout_seconds", "voice_stream_read_idle_timeout_seconds",
                 "voice_drift_bridge_mode", "voice_group_ambient_max_stale_seconds"]},
@@ -642,9 +644,6 @@ window.CompanionReplyPage = (() => {
        fields: ["voice_asmr_enabled", "voice_asmr_mode", "voice_asmr_reference_id",
                 "voice_asmr_dsp_profile", "voice_asmr_ear_motion",
                 "voice_asmr_qq_stereo_mode", "voice_asmr_room_tone"]},
-      {id: "voice_channels", title: "私聊 / 群聊覆盖", help: "同一语种可为私聊和群聊指定不同的 TTS；留空时沿用上面的语种绑定。",
-       fields: ["voice_private_zh_provider_id", "voice_private_ja_provider_id", "voice_private_en_provider_id",
-                "voice_group_zh_provider_id", "voice_group_ja_provider_id", "voice_group_en_provider_id"]},
       {id: "components", title: "引用与消息组件", help: "",
        fields: ["component_order", "reply_quote_enabled", "reply_quote_policy", "reply_quote_group_enabled",
                  "group_auto_quote_policy",
@@ -668,7 +667,9 @@ window.CompanionReplyPage = (() => {
       group_wakeup_owner_direct_words: "word-list",
       file_understanding_format_groups: "word-list",
       voice_fallback_provider_ids: "tts-fallback-list",
+      voice_zh_fallback_provider_ids: "tts-fallback-list",
       voice_ja_fallback_provider_ids: "tts-fallback-list",
+      voice_en_fallback_provider_ids: "tts-fallback-list",
     },
     chipOptions: {
       content_cleanup_scope: {mode: "multi", options: ["leading", "middle", "trailing"],
@@ -747,9 +748,17 @@ window.CompanionReplyPage = (() => {
         maxItems: 5, maxChars: 512,
         emptyText: "暂未配置备用模型，主引擎失败时将直接退回文字",
       },
+      voice_zh_fallback_provider_ids: {
+        maxItems: 5, maxChars: 512,
+        emptyText: "中文留空时直接沿用通用备用顺序",
+      },
       voice_ja_fallback_provider_ids: {
         maxItems: 5, maxChars: 512,
-        emptyText: "留空时直接沿用通用备用顺序",
+        emptyText: "日语留空时直接沿用通用备用顺序",
+      },
+      voice_en_fallback_provider_ids: {
+        maxItems: 5, maxChars: 512,
+        emptyText: "英语留空时直接沿用通用备用顺序",
       },
     },
     rows: {prompt: 4, style_prompt: 5, humanized_expression_prompt: 6,
@@ -765,9 +774,17 @@ window.CompanionReplyPage = (() => {
         "语音备用模型顺序", "语音备用链", "多TTS故障转移", "TTS故障转移", "语音失败备用",
         "TTS容灾", "备用语音切换", "voice_fallback_provider_ids", "voice_reply.fallback_provider_ids", "fallback_provider_ids",
       ],
+      voice_zh_fallback_provider_ids: [
+        "中文语音备用模型顺序", "中文TTS故障转移", "中文语音备用链", "中文多TTS容灾",
+        "中文语音失败备用", "voice_zh_fallback_provider_ids", "voice_reply.zh_fallback_provider_ids", "zh_fallback_provider_ids",
+      ],
       voice_ja_fallback_provider_ids: [
         "日语语音备用模型顺序", "日语TTS故障转移", "日语语音备用链", "日语多TTS容灾",
         "日语语音失败备用", "voice_ja_fallback_provider_ids", "voice_reply.ja_fallback_provider_ids", "ja_fallback_provider_ids",
+      ],
+      voice_en_fallback_provider_ids: [
+        "英语语音备用模型顺序", "英语TTS故障转移", "英语语音备用链", "英语多TTS容灾",
+        "英语语音失败备用", "英文语音备用链", "voice_en_fallback_provider_ids", "voice_reply.en_fallback_provider_ids", "en_fallback_provider_ids",
       ],
       part_gap_mode: ["按模型输出速度", "零间隔", "气泡速度", "打字停顿", "气泡间隔", "分段间隔方式", "part_gap_mode"],
       part_gap_ms: ["按模型输出速度", "零间隔", "气泡速度", "0毫秒", "0ms", "固定段间隔", "part_gap_ms"],
@@ -972,8 +989,8 @@ window.CompanionReplyPage = (() => {
 
   const expressionModuleSections = {
     "expression-text": ["segment", "style", "cleanup"],
-    "expression-voice": ["voice", "voice_render", "voice_engine", "voice_limits",
-      "voice_primary", "voice_extra", "voice_asmr", "voice_channels"],
+    "expression-voice": ["voice", "voice_render", "voice_limits",
+      "voice_primary", "voice_extra", "voice_asmr"],
     "expression-platform": ["components", "checks"],
   };
   const expressionSectionModules = Object.fromEntries(Object.entries(expressionModuleSections)
@@ -1238,6 +1255,152 @@ window.CompanionReplyPage = (() => {
       + `<span>点击先看人话前后对比，确认后再应用；不满意随时一键撤销。</span></div>`
       + `<div class="preset-strip-grid">${cards}</div>${undoBanner}</section>`;
   }
+  const VOICE_ENGINE_FIELD_SET = new Set([
+    "voice_provider_id", "voice_zh_provider_id", "voice_ja_provider_id", "voice_en_provider_id",
+    "voice_fallback_provider_ids", "voice_zh_fallback_provider_ids", "voice_ja_fallback_provider_ids", "voice_en_fallback_provider_ids",
+    "voice_private_zh_provider_id", "voice_private_ja_provider_id", "voice_private_en_provider_id",
+    "voice_group_zh_provider_id", "voice_group_ja_provider_id", "voice_group_en_provider_id",
+  ]);
+  function parseVoiceFallbackIds(raw) {
+    const items = Array.isArray(raw) ? raw : String(raw ?? "").split(/[,，;；\r\n]+/);
+    const seen = new Set(), out = [];
+    for (const part of items) {
+      const id = String(part ?? "").trim();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      out.push(id);
+      if (out.length >= 5) break;
+    }
+    return out;
+  }
+  function voiceCatalogProvider(id) {
+    if (!id) return null;
+    return (state.status?.tts?.providers || []).find(provider => provider.id === id) || null;
+  }
+  function resolveEffectiveVoiceForLanguage(settings, langKey, channel = "") {
+    const lang = ["zh", "ja", "en"].includes(langKey) ? langKey : "zh";
+    const chVal = (channel === "private" || channel === "group")
+      ? String(settings?.[`voice_${channel}_${lang}_provider_id`] || "").trim() : "";
+    const langVal = String(settings?.[`voice_${lang}_provider_id`] || "").trim();
+    const defaultVal = String(settings?.voice_provider_id || "").trim();
+    const providerId = chVal || langVal || defaultVal;
+    const source = chVal ? "channel" : langVal ? "language" : defaultVal ? "default" : "session";
+    const sourceLabel = source === "channel"
+      ? (channel === "group" ? "群聊覆盖" : "私聊覆盖")
+      : source === "language" ? "语种专用"
+        : source === "default" ? "跟随通用"
+          : "AstrBot 会话";
+    const providers = state.status?.tts?.providers || [];
+    const loaded = !providerId ? providers.length > 0 : Boolean(voiceCatalogProvider(providerId));
+    return { providerId, source, sourceLabel, loaded, label: providerLabel(providerId) };
+  }
+  function resolveEffectiveVoiceBinding(settings) {
+    const merged = { ...(state.status?.settings || {}), ...(settings || {}) };
+    const rawLang = String(merged.voice_language || "zh").trim().toLowerCase();
+    const lang = ["zh", "ja", "en"].includes(rawLang) ? rawLang : "zh";
+    const targetKind = state.status?.scope_kind || window.CompanionProduct?.target?.()?.scope_kind || "";
+    const channel = state.status?.scope === "window" && (targetKind === "private" || targetKind === "group")
+      ? targetKind : "";
+    const active = resolveEffectiveVoiceForLanguage(merged, lang, channel);
+    const hasAnyExplicitBinding = [
+      merged.voice_provider_id,
+      merged.voice_zh_provider_id, merged.voice_ja_provider_id, merged.voice_en_provider_id,
+      merged.voice_private_zh_provider_id, merged.voice_private_ja_provider_id, merged.voice_private_en_provider_id,
+      merged.voice_group_zh_provider_id, merged.voice_group_ja_provider_id, merged.voice_group_en_provider_id,
+    ].some(v => Boolean(String(v || "").trim()));
+    return { ...active, lang, channel, hasAnyExplicitBinding, merged };
+  }
+  function voiceEngineSummaryMarkup(settings) {
+    const { merged, lang: activeLang, channel } = resolveEffectiveVoiceBinding(settings);
+    const providers = state.status?.tts?.providers || [];
+    const defaultId = String(merged.voice_provider_id || "").trim();
+    const defaultLoaded = !defaultId ? providers.length > 0 : Boolean(voiceCatalogProvider(defaultId));
+    const genFallbacks = parseVoiceFallbackIds(merged.voice_fallback_provider_ids);
+    const langFallbackRows = [
+      ["zh", "中文备用链", parseVoiceFallbackIds(merged.voice_zh_fallback_provider_ids)],
+      ["ja", "日语备用链", parseVoiceFallbackIds(merged.voice_ja_fallback_provider_ids)],
+      ["en", "英语备用链", parseVoiceFallbackIds(merged.voice_en_fallback_provider_ids)],
+    ].filter(([, , list]) => list.length > 0);
+    const channelEntries = [
+      ["私聊 · 中文", merged.voice_private_zh_provider_id],
+      ["私聊 · 日语", merged.voice_private_ja_provider_id],
+      ["私聊 · 英语", merged.voice_private_en_provider_id],
+      ["群聊 · 中文", merged.voice_group_zh_provider_id],
+      ["群聊 · 日语", merged.voice_group_ja_provider_id],
+      ["群聊 · 英语", merged.voice_group_en_provider_id],
+    ].filter(([, val]) => Boolean(String(val || "").trim()));
+
+    const winOverrides = (Array.isArray(state.status?.window_override_fields) && state.status.window_override_fields.length)
+      ? state.status.window_override_fields.filter(f => VOICE_ENGINE_FIELD_SET.has(f))
+      : Object.entries(state.status?.provenance || {})
+          .filter(([f, p]) => VOICE_ENGINE_FIELD_SET.has(f) && p?.layer === "window" && p?.explicit === true)
+          .map(([f]) => f);
+    const shadowed = (state.status?.shadowed_window_fields || []).filter(f => VOICE_ENGINE_FIELD_SET.has(f));
+    const scopeBadge = state.status?.scope === "window"
+      ? (winOverrides.length
+        ? `<span class="voice-engine-scope-badge is-window">当前窗口已单独覆盖（${winOverrides.length} 项）</span>`
+        : '<span class="voice-engine-scope-badge">当前窗口 · 跟随角色通用默认</span>')
+      : (shadowed.length
+        ? `<span class="voice-engine-scope-badge is-shadowed">存在窗口单独覆盖（${shadowed.length} 项）</span>`
+        : '<span class="voice-engine-scope-badge">角色通用默认</span>');
+
+    const langTiles = [["zh", "中文"], ["ja", "日语"], ["en", "英语"]].map(([code, name]) => {
+      const eff = resolveEffectiveVoiceForLanguage(merged, code, channel);
+      const isCurrent = code === activeLang;
+      const srcClass = eff.source === "language" || eff.source === "channel" ? "is-override"
+        : eff.source === "default" ? "is-follow" : "";
+      const dotClass = !eff.providerId ? "" : eff.loaded ? "is-ok" : "is-miss";
+      return `<div class="voice-engine-tile${isCurrent ? " is-active-lang" : ""}" data-voice-summary-lang="${code}">
+        <div class="voice-engine-tile-top">
+          <small><i class="voice-engine-dot ${dotClass}" aria-hidden="true"></i>${e(name)}${isCurrent ? " · 当前语种" : ""}</small>
+          <span class="voice-engine-src ${srcClass}">${e(eff.sourceLabel)}</span>
+        </div>
+        <strong title="${e(eff.label)}">${e(eff.label)}</strong>
+        <em>${eff.providerId ? (eff.loaded ? "已加载" : "未加载") : "未指定时由会话默认提供"}</em>
+      </div>`;
+    }).join("");
+
+    const activeEff = resolveEffectiveVoiceForLanguage(merged, activeLang, channel);
+    const renderFbChips = (list, primaryId) => list.length
+      ? list.map((id, i) => {
+          const isDup = Boolean(primaryId && id === primaryId);
+          return `<span class="voice-engine-fb-chip${isDup ? " is-dup" : ""}" title="${isDup ? "与主模型相同，故障时会自动跳过" : ""}">${i + 1}. ${e(providerLabel(id))}${isDup ? "（与主模型重复）" : ""}</span>`;
+        }).join("")
+      : "<span>未配置</span>";
+    const langFallbackMarkup = langFallbackRows.length
+      ? langFallbackRows.map(([code, label, list]) => {
+          const langEff = resolveEffectiveVoiceForLanguage(merged, code, channel);
+          return `<span class="voice-engine-foot-item" data-voice-summary-fb="${code}"><b>${e(label)}：</b>${renderFbChips(list, langEff.providerId)}</span>`;
+        }).join("")
+      : '<span class="voice-engine-foot-item" data-voice-summary-lang-fb-empty><b>分语种备用链：</b><span>未单独配置（中/日/英沿用通用备用）</span></span>';
+
+    return `<section class="voice-engine-summary" data-voice-engine-summary aria-label="当前语音引擎摘要">
+      <div class="voice-engine-summary-head">
+        <div class="voice-engine-summary-title">
+          <p class="voice-engine-summary-kicker">TTS ENGINE · 唯一真相源</p>
+          <h3>当前语音引擎摘要 ${scopeBadge}</h3>
+          <p>声线绑定、语种覆盖、备用容灾链与试听统一在「模型与连接 → 语音模型」管理，保存后此处实时同步。</p>
+        </div>
+        <a class="button small primary voice-engine-summary-cta" href="#manage/models/voice" data-go="manage" data-manage="models" data-manage-subtab="voice" data-voice-engine-jump>${icon("audio-lines")}前往语音模型中心配置 ↗</a>
+      </div>
+      <div class="voice-engine-summary-grid">
+        <div class="voice-engine-tile" data-voice-summary-default>
+          <div class="voice-engine-tile-top">
+            <small><i class="voice-engine-dot ${!defaultId ? "" : defaultLoaded ? "is-ok" : "is-miss"}" aria-hidden="true"></i>通用默认 TTS</small>
+            <span class="voice-engine-src">${defaultId ? "全局默认" : "跟随会话"}</span>
+          </div>
+          <strong title="${e(providerLabel(defaultId))}">${e(providerLabel(defaultId))}</strong>
+          <em>${defaultId ? (defaultLoaded ? "各语种留空时继承" : "服务未加载") : "跟随 AstrBot 当前会话"}</em>
+        </div>
+        ${langTiles}
+      </div>
+      <div class="voice-engine-summary-foot">
+        <span class="voice-engine-foot-item" data-voice-summary-fb="general"><b>通用备用链：</b>${renderFbChips(genFallbacks, activeEff.providerId)}</span>
+        ${langFallbackMarkup}
+        <span class="voice-engine-foot-item"><b>私聊 / 群聊覆盖：</b><span>${channelEntries.length ? `${channelEntries.length} 项（${e(channelEntries.map(([k, v]) => `${k}：${v}`).join("；"))}）` : "无渠道覆盖"}</span></span>
+      </div>
+    </section>`;
+  }
   function voiceHeroMarkup() {
     const draft = draftSettings();
     if (!draft) {
@@ -1246,30 +1409,35 @@ window.CompanionReplyPage = (() => {
         + `<h2>正在读取语音设置…</h2>`
         + `<p class="voice-hero-lede">连上配置工作台后，这里会说明下一轮会怎么朗读。</p></div></section>`;
     }
-    const enabled = draft.voice_enabled === true;
-    const rawProbability = Number(draft.voice_probability ?? 1);
+    const resolved = resolveEffectiveVoiceBinding(draft);
+    const merged = resolved.merged;
+    const enabled = merged.voice_enabled === true;
+    const rawProbability = Number(merged.voice_probability ?? 1);
     const probability = Number.isFinite(rawProbability)
       ? Math.max(0, Math.min(100, Math.round(rawProbability * 100))) : 100;
-    const language = choiceText("voice_language", draft.voice_language);
-    const trigger = choiceText("voice_trigger_mode", draft.voice_trigger_mode);
-    const segment = choiceText("voice_segment_mode", draft.voice_segment_mode);
-    const delivery = choiceText("voice_delivery_mode", draft.voice_delivery_mode);
-    const provider = providerLabel(draft.voice_provider_id);
+    const language = choiceText("voice_language", merged.voice_language);
+    const trigger = choiceText("voice_trigger_mode", merged.voice_trigger_mode);
+    const segment = choiceText("voice_segment_mode", merged.voice_segment_mode);
+    const delivery = choiceText("voice_delivery_mode", merged.voice_delivery_mode);
+    const provider = resolved.label;
+    const providerChipText = resolved.providerId && resolved.source !== "session"
+      ? `${provider}（${resolved.sourceLabel}）` : provider;
     const reading = enabled && probability > 0;
     const title = !enabled ? "语音朗读已关闭"
       : probability <= 0 ? "触发概率为 0，暂时不会朗读"
       : "下一轮可能带上朗读";
-    const guidance = reading ? voiceConflictGuidance(draft) : null;
+    const guidance = reading ? voiceConflictGuidance(merged) : null;
     const alert = !enabled ? "文字会照常发送；需要声音时再打开「启用语音」，不会影响其他表达设置。"
       : probability <= 0 ? "当前触发概率是 0；把「触发概率」调高后才会合成语音。"
-      : !draft.voice_provider_id ? "还没有绑定 TTS 扩展；在「模型与连接 → 语音」里选好发音人与音色后才会真的出声。"
+      : !resolved.providerId && !resolved.hasAnyExplicitBinding
+        ? "还没有绑定 TTS 扩展；在「模型与连接 → 语音模型」里选好发音人与音色后才会真的出声。"
       : guidance ? guidance.message
       : "";
     const chips = [
       ["触发", trigger],
       ["语种", language],
       ["概率", `${probability}%`],
-      ["声线", provider],
+      ["声线", providerChipText],
     ].map(([label, value]) => `<span class="voice-chip"><small>${e(label)}</small>`
       + `<strong title="${e(value)}">${e(value)}</strong></span>`).join("");
     /* 波形高度固定成一组，避免每次重绘跳动；纯装饰，不读屏。 */
@@ -1288,8 +1456,8 @@ window.CompanionReplyPage = (() => {
         ? `<button type="button" class="button small" data-voice-preset="${e(guidance.preset)}">${icon("sparkles")}${e(guidance.actionLabel)}</button>`
         : "")
       + `<button type="button" class="button small" data-voice-jump="voice">${icon("sliders-horizontal")}调整开关与触发</button>`
-      + `<a class="button small" href="#manage/models">${icon("audio-lines")}配置 TTS 引擎 ↗</a></div>`
-      + `<p class="voice-hero-hint">TTS 在「模型与连接」配置；页尾的全局语音总开关也要开启。</p></div>`
+      + `<a class="button small" href="#manage/models/voice" data-go="manage" data-manage="models" data-manage-subtab="voice">${icon("audio-lines")}配置 TTS 引擎 ↗</a></div>`
+      + `<p class="voice-hero-hint">声线与 TTS 引擎统一在「模型与连接 → 语音模型」配置；页尾的全局语音总开关也要开启。</p></div>`
       + `<div class="voice-hero-preview" aria-label="朗读效果预览">`
       + `<header><span class="voice-preview-dot" aria-hidden="true"></span><strong>朗读预览</strong>`
       + `<span class="voice-preview-badge">${e(language)} · ${e(segment)}</span></header>`
@@ -1297,6 +1465,7 @@ window.CompanionReplyPage = (() => {
       + `<div class="voice-wave" aria-hidden="true">${wave}</div>`
       + `<footer><span>${e(delivery)}</span><span>${e(provider)}</span></footer>`
       + `</div></section>`
+      + voiceEngineSummaryMarkup(draft)
       + (window.CompanionPresetDiffUndo?.renderUndoBanner?.("reply") || "");
   }
   function renderVoiceHero() {
@@ -3146,7 +3315,9 @@ window.CompanionReplyPage = (() => {
         voice_ja_provider_id: () => providerOptions("使用通用扩展"),
         voice_en_provider_id: () => providerOptions("使用通用扩展"),
         voice_fallback_provider_ids: () => providerOptions(""),
+        voice_zh_fallback_provider_ids: () => providerOptions(""),
         voice_ja_fallback_provider_ids: () => providerOptions(""),
+        voice_en_fallback_provider_ids: () => providerOptions(""),
         voice_private_zh_provider_id: () => providerOptions("跟随语种绑定"),
         voice_private_ja_provider_id: () => providerOptions("跟随语种绑定"),
         voice_private_en_provider_id: () => providerOptions("跟随语种绑定"),

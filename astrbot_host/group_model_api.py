@@ -5,7 +5,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from astrbot.api.web import request
-from companion_v2.configuration.models import ConfigurationError
+from companion_v2.configuration.models import ConfigLayer, ConfigTarget, ConfigurationError
+from companion_v2.conversation.reply_management import ReplyManagement
 from companion_v2.decision import LayaDecisionService, LayaSettingsStore
 from companion_v2.decision.client import LayaClientError
 from companion_v2.decision.service import safe_laya_client_error_reason
@@ -19,12 +20,20 @@ from .group_settings import GroupTarget
 from .laya_client import LayaDecisionClient, astrbot_decision_catalog, build_laya_decision_service
 from .management_identity import current_request_username, require_management_operator
 from .model_api import (
+    LANGUAGES as VOICE_LANGUAGES,
+    ModelWebAPI,
     PREFIX as MODEL_PREFIX,
+    VOICE_CHANGES,
+    VOICE_CHANNELS,
+    VOICE_FALLBACK_FIELD_SET,
+    VOICE_SAVE_LOCK_WAIT_SECONDS,
     _document,
     _document_optional,
+    _validate_voice_save_payload,
     read_global_model_defaults,
     save_global_model_defaults,
 )
+from .perception_summary_cache import invalidate_perception_cache
 from .settings import HostControlError
 from .web_api import outcome_response
 
@@ -45,7 +54,10 @@ class GroupModelWebAPI:
                 (prefix + "/laya/decide", self.laya_decide, ["POST"], "Preview a Laya decision from this group"),
                 (prefix + "/laya/dry-run", self.laya_dry_run, ["POST"], "Run zero-side-effect Laya decision sandbox from this group"),
                 (prefix + "/laya/breaker/reset", self.laya_breaker_reset, ["POST"], "Reset Laya circuit breakers from this group"),
-                (prefix + "/laya/multimodal/reset", self.laya_multimodal_reset, ["POST"], "Reset Laya multimodal negative cache from this group")]
+                (prefix + "/laya/multimodal/reset", self.laya_multimodal_reset, ["POST"], "Reset Laya multimodal negative cache from this group"),
+                (prefix + "/voice", self.voice, ["GET"], "Read live TTS bindings for this group or role"),
+                (prefix + "/voice/save", self.voice_save, ["POST"], "Save live TTS bindings for this group or role"),
+                (prefix + "/voice/test", self.voice_test, ["POST"], "Probe TTS synthesis for this group or role")]
 
     async def _laya_authorized(self, *, allow_query_keys=()):
         query = request.query or {}
@@ -405,3 +417,139 @@ class GroupModelWebAPI:
             return outcome_response(Outcome.failed("model_defaults_invalid", "invalid global model defaults request"))
         except OSError:
             return outcome_response(Outcome.failed("account_config_save_failed", "global model defaults could not be saved"))
+
+    async def _prepare_voice(self, layer):
+        username = current_request_username(request)
+        if type(username) is not str or not username.strip() or username.startswith("api_key:"):
+            raise TaskError("dashboard_identity_required", "sign in to the AstrBot Dashboard")
+        session, runtime, settings, observed_at, _data_root, _ctx = await self._snapshot_host()
+        target = settings.target(self.target_id)
+        if not isinstance(target, GroupTarget) or not any(
+                item.bot_id == target.bot_id and item.role_id == self.role_id
+                for item in settings.personas):
+            raise TaskError("group_model_target_required", "the configured group and role are unavailable")
+        if layer == "window" and target.group_id == "*":
+            raise TaskError("group_reply_target_required",
+                            "通配群目标不承载单群覆盖，请选择具体群聊或编辑角色通用默认")
+        bridge = session.bridge.groups
+        account = bridge.accounts.get((target.platform_id, target.account_id))
+        if account is None:
+            raise TaskError("group_model_target_required", "the configured group account is unavailable")
+        conversation_id, role, _instruction = await bridge._role(account, target.group_id)
+        if role.subject_id != self.role_id or role.installation_id != runtime.installation_id:
+            raise TaskError("group_model_role_changed", "the configured group now selects another role")
+        scope = ScopeRef(runtime.installation_id, target.platform_id, ScopeKind.GROUP,
+                         target.group_id, target.bot_id, target.account_id, conversation_id, target.group_id)
+        if bridge.target_for_scope(scope) != target:
+            raise TaskError("group_model_target_required", "the configured group route changed")
+        operator = require_management_operator(
+            runtime, username, at=observed_at, allow_api_key=False,
+        )
+        config_target = ConfigTarget(scope.installation_id, ConfigLayer.WINDOW, role, scope)
+        return session, operator, config_target, scope
+
+    async def voice(self):
+        try:
+            layer = self._layer_query()
+            session, operator, config_target, _scope = await self._prepare_voice(layer)
+            helper = ModelWebAPI(self.controller)
+            payload = await asyncio.to_thread(
+                lambda: helper._voice_projection(session, operator, layer=layer, target=config_target)
+            )
+            return outcome_response(Outcome.success(payload))
+        except TaskError as error:
+            return outcome_response(Outcome.failed(error.code, str(error)))
+        except ConfigurationError as error:
+            return outcome_response(Outcome.failed(error.code, str(error)))
+        except (ValueError, TypeError, KeyError, AttributeError):
+            return outcome_response(Outcome.failed("group_model_unavailable", "group voice settings are unavailable"))
+
+    async def voice_save(self):
+        try:
+            data = _document_optional(
+                await request.body(),
+                {"operation_key", "edit_token", "changes"},
+                optional=("layer", "reset_to_inherit"),
+            )
+            layer, changes, resets = _validate_voice_save_payload(data)
+            configure_payload = {
+                "operation_key": data["operation_key"],
+                "edit_token": data["edit_token"],
+                "changes": changes,
+            }
+            if resets:
+                configure_payload["reset_to_inherit"] = resets
+            session, operator, config_target, _scope = await self._prepare_voice(layer)
+            lock = self.controller._control_lock
+            try:
+                await asyncio.wait_for(lock.acquire(), timeout=VOICE_SAVE_LOCK_WAIT_SECONDS)
+            except TimeoutError:
+                return outcome_response(Outcome.failed(
+                    "host_busy", "the companion host is starting or switching; nothing was written"))
+            try:
+                helper = ModelWebAPI(self.controller)
+                saved = require(ReplyManagement(
+                    session.application, target=config_target, layer=ConfigLayer(layer)
+                ).configure(operator, configure_payload))
+                invalidate_perception_cache(self.controller, "model")
+                payload = helper._voice_projection(session, operator, layer=layer, target=config_target)
+                return outcome_response(Outcome.success({
+                    **payload,
+                    "replayed": saved["replayed"],
+                    "changed_fields": saved.get("changed_fields", []),
+                }))
+            finally:
+                lock.release()
+        except TaskError as error:
+            return outcome_response(Outcome.failed(error.code, str(error)))
+        except ConfigurationError as error:
+            return outcome_response(Outcome.failed(error.code, str(error)))
+        except (ValueError, TypeError, KeyError, UnicodeError, RecursionError, OverflowError):
+            return outcome_response(Outcome.failed("model_request_invalid", "invalid voice settings request"))
+
+    async def voice_test(self):
+        try:
+            data = _document_optional(
+                await request.body(),
+                {"language"},
+                optional=("provider_id", "layer", "channel", "draft_overrides"),
+                limit=4096,
+            )
+            provider_id = data.get("provider_id", "")
+            language = data["language"]
+            layer = data.get("layer", "role")
+            channel = data.get("channel", "")
+            draft_overrides = data.get("draft_overrides")
+            if (type(provider_id) is not str or len(provider_id) > 128
+                    or type(language) is not str or language not in VOICE_LANGUAGES
+                    or type(layer) is not str or layer not in ("role", "window")
+                    or type(channel) is not str or (channel and channel not in VOICE_CHANNELS)):
+                raise ValueError("invalid TTS probe request")
+            if draft_overrides is not None:
+                if type(draft_overrides) is not dict or set(draft_overrides) - (VOICE_CHANGES - {"voice_timeout_seconds"}):
+                    raise ValueError("invalid TTS draft overrides")
+                for key, val in draft_overrides.items():
+                    max_len = 512 if key in VOICE_FALLBACK_FIELD_SET else 128
+                    if type(val) is not str or len(val) > max_len:
+                        raise ValueError("invalid TTS draft override value")
+            session, operator, config_target, scope = await self._prepare_voice(layer)
+            helper = ModelWebAPI(self.controller)
+            projection = await asyncio.to_thread(
+                lambda: helper._voice_projection(session, operator, layer=layer, target=config_target)
+            )
+            response = await helper._probe_voice_candidates(
+                projection=projection,
+                language=language,
+                provider_id=provider_id,
+                channel=channel or "group",
+                draft_overrides=draft_overrides,
+                scope=scope,
+                authorize_recheck=lambda: None,
+            )
+            return outcome_response(Outcome.success(response))
+        except TaskError as error:
+            return outcome_response(Outcome.failed(error.code, str(error)))
+        except ConfigurationError as error:
+            return outcome_response(Outcome.failed(error.code, str(error)))
+        except (ValueError, TypeError, KeyError, UnicodeError, RecursionError, OverflowError):
+            return outcome_response(Outcome.failed("model_request_invalid", "invalid voice probe request"))

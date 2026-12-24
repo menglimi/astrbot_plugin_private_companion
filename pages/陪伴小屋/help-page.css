@@ -122,7 +122,7 @@ body:not(.room-editing) #homeShell[data-away="true"][data-section="help"] .stage
     position: absolute;
     inset: 19% 12% 29% 50%;
     background: currentColor;
-    border-radius: 2px;
+    border-radius: var(--r-micro);
     transform-origin: left center;
     opacity: 0;
     animation: var(--wiki-page-turn, none);
@@ -133,7 +133,7 @@ body:not(.room-editing) #homeShell[data-away="true"][data-section="help"] .stage
     position: absolute;
     inset: auto 0 -1px;
     height: .14em;
-    border-radius: var(--r-pill);
+    border-radius: var(--r-sm);
     background: color-mix(in srgb, currentColor 70%, var(--t-warn));
     transform-origin: left;
     pointer-events: none;

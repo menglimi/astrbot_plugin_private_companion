@@ -543,6 +543,8 @@ def validate(values):
     optional_voice_fields = {
         "voice_conversion_scope",
         "voice_min_speech_chars",
+        "voice_zh_fallback_provider_ids",
+        "voice_en_fallback_provider_ids",
         "voice_asmr_enabled",
         "voice_asmr_mode",
         "voice_asmr_reference_id",
