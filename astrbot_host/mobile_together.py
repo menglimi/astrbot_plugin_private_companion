@@ -7,6 +7,8 @@ import asyncio
 import inspect
 import json
 import re
+import threading
+import weakref
 
 from companion_v2.conversation.external_tools import ExternalToolInvocation
 from companion_v2.execution.models import TaskError, digest, encode, require
@@ -403,3 +405,33 @@ class MobileTogetherBridge:
         if registry.current_declaration(declaration.host_tool_id) != declaration:
             raise TaskError("mobile_v2_provider_changed", "the native Together provider changed")
         application.external.admit(declaration.descriptor, context, self.controller.now())
+
+
+_MOBILE_TOGETHER_BRIDGE_ATTR = "_shared_mobile_together_bridge"
+_SHARED_BRIDGE_LOCK = threading.Lock()
+_SHARED_BRIDGE_FALLBACK: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+
+def shared_mobile_together_bridge(controller) -> MobileTogetherBridge:
+    """Return the single canonical MobileTogetherBridge bound to ``controller``."""
+    if controller is None:
+        return MobileTogetherBridge(controller)
+    with _SHARED_BRIDGE_LOCK:
+        existing = getattr(controller, _MOBILE_TOGETHER_BRIDGE_ATTR, None)
+        if type(existing) is MobileTogetherBridge and existing.controller is controller:
+            return existing
+        try:
+            fallback = _SHARED_BRIDGE_FALLBACK.get(controller)
+        except TypeError:
+            fallback = None
+        if type(fallback) is MobileTogetherBridge and fallback.controller is controller:
+            return fallback
+        bridge = MobileTogetherBridge(controller)
+        try:
+            setattr(controller, _MOBILE_TOGETHER_BRIDGE_ATTR, bridge)
+        except Exception:
+            try:
+                _SHARED_BRIDGE_FALLBACK[controller] = bridge
+            except TypeError:
+                pass
+        return bridge

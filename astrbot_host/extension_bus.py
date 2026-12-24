@@ -1503,6 +1503,36 @@ class ExtensionEventBus:
                 topic,
             )
 
+    def emit_sync(
+        self,
+        topic: str,
+        payload: Any = None,
+    ) -> int:
+        """Deliver an event immediately to active sync subscribers (used before shutdown/close)."""
+        if self._closed or not self.has_subscribers(topic):
+            return 0
+        delivered = 0
+        for entry in self._active_subscribers(topic):
+            if inspect.iscoroutinefunction(entry.callback) or inspect.iscoroutinefunction(
+                getattr(entry.callback, "__call__", None)
+            ):
+                continue
+            event_payload = deepcopy(payload) if isinstance(payload, (dict, list)) else payload
+            try:
+                arity = _event_callback_arity(entry.callback)
+                res = (
+                    entry.callback(topic, event_payload)
+                    if arity >= 2
+                    else entry.callback() if arity == 0 else entry.callback(event_payload)
+                )
+                if inspect.iscoroutine(res):
+                    res.close()
+                else:
+                    delivered += 1
+            except Exception:
+                pass
+        return delivered
+
     def close(self) -> None:
         with self._lock:
             self._closed = True
@@ -2370,7 +2400,27 @@ class MobileGameProviderRegistry:
         self._lock = threading.RLock()
         self._host_active = host_active
         self._entries: dict[str, MobileGameProviderEntry] = {}
+        self._unregister_listeners: list[Callable[[str], Any]] = []
         self._closed = False
+
+    def add_unregister_listener(self, callback: Callable[[str], Any]) -> None:
+        if not callable(callback):
+            return
+        with self._lock:
+            if callback not in self._unregister_listeners:
+                self._unregister_listeners.append(callback)
+
+    def _notify_unregistered(self, provider_ids: list[str]) -> None:
+        if not provider_ids:
+            return
+        with self._lock:
+            listeners = tuple(self._unregister_listeners)
+        for pid in provider_ids:
+            for listener in listeners:
+                try:
+                    listener(pid)
+                except Exception:
+                    pass
 
     def register(
         self,
@@ -2408,15 +2458,21 @@ class MobileGameProviderRegistry:
     def unregister(self, token_or_id: str) -> bool:
         if not isinstance(token_or_id, str) or not token_or_id:
             return False
+        removed_id = ""
         with self._lock:
             if token_or_id in self._entries:
                 del self._entries[token_or_id]
-                return True
-            for provider_id, entry in tuple(self._entries.items()):
-                if entry.token == token_or_id:
-                    del self._entries[provider_id]
-                    return True
+                removed_id = token_or_id
+            else:
+                for provider_id, entry in tuple(self._entries.items()):
+                    if entry.token == token_or_id:
+                        del self._entries[provider_id]
+                        removed_id = provider_id
+                        break
+        if not removed_id:
             return False
+        self._notify_unregistered([removed_id])
+        return True
 
     def active_entries(self) -> list[MobileGameProviderEntry]:
         if self._closed or not self._entries:
@@ -2430,10 +2486,16 @@ class MobileGameProviderRegistry:
     def active_providers(self) -> list[tuple[str, Any]]:
         return [(entry.provider_id, entry.provider) for entry in self.active_entries()]
 
+    def notify_closing(self) -> None:
+        with self._lock:
+            provider_ids = list(self._entries.keys())
+        self._notify_unregistered(provider_ids)
+
     def close(self) -> None:
         with self._lock:
             self._closed = True
             self._entries.clear()
+            self._unregister_listeners.clear()
 
 
 @dataclass(slots=True)
@@ -5067,6 +5129,9 @@ class CompanionExtensionBus:
     ) -> None:
         self.events.emit_nowait(topic, payload, timeout_seconds=timeout_seconds)
 
+    def emit_event_sync(self, topic: str, payload: Any = None) -> int:
+        return self.events.emit_sync(topic, payload)
+
     def bind_loop(self, loop: asyncio.AbstractEventLoop | None = None) -> asyncio.AbstractEventLoop | None:
         return self.events.bind_loop(loop)
 
@@ -5813,6 +5878,7 @@ class CompanionExtensionBus:
         return " | ".join(dict.fromkeys(c for c in chunks if c))[:budget]
 
     def close(self) -> None:
+        self.mobile_game_providers.notify_closing()
         self._closed = True
         self.extensions.close()
         with self._rollback_lock:

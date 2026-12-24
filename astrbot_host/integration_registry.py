@@ -455,10 +455,10 @@ class UnifiedCompanionExtensionAPI:
     def __init__(self, controller, *, claim=False, host_grant_authority=None):
         self.controller = controller
         self._memory_page = MemoryPageAPI(controller)
-        from .mobile_together import MobileTogetherBridge
-        self._mobile_together = MobileTogetherBridge(controller)
-        from .mobile_game import MobileGameBridge
-        self._mobile_game = MobileGameBridge(controller)
+        from .mobile_together import shared_mobile_together_bridge
+        self._mobile_together = shared_mobile_together_bridge(controller)
+        from .mobile_game import shared_mobile_game_bridge
+        self._mobile_game = shared_mobile_game_bridge(controller)
         from .native_extensions.reality.host_context import RealityHostContext
         from .native_extensions.reality.host_delivery import RealityHostDelivery
         self._reality_context = RealityHostContext(controller, self._mobile_together)
@@ -521,6 +521,11 @@ class UnifiedCompanionExtensionAPI:
         )
         if claim:
             self._sync_host_configured_extension_grants(authority)
+            if self.controller is not None and not getattr(self.controller, "_terminated", False):
+                try:
+                    setattr(self.controller, "_canonical_extension_api", self)
+                except Exception:
+                    pass
 
     def _sync_host_configured_extension_grants(self, authority: Any) -> None:
         """Apply optional host-configured CEP v2 account grants owned by the controller."""
@@ -747,10 +752,18 @@ class UnifiedCompanionExtensionAPI:
         )
 
     def unregister_mobile_game_provider(self, token_or_id):
-        return self._extension_bus.unregister_mobile_game_provider(token_or_id)
+        removed = self._extension_bus.unregister_mobile_game_provider(token_or_id)
+        if removed:
+            self._mobile_game.flush_active_matches(reason="provider_unregistered")
+        return removed
 
     def list_mobile_game_providers(self):
         return self._extension_bus.mobile_game_providers.active_providers()
+
+    def notify_mobile_game_event(self, event_kind, payload=None, **kwargs):
+        if getattr(self.controller, "_terminated", False):
+            return {"ok": False, "handled": False, "reason": "host_stopped"}
+        return self._mobile_game.notify_match_event(event_kind, payload, **kwargs)
 
     def register_media_resolver(
         self,
@@ -2609,6 +2622,10 @@ class UnifiedCompanionExtensionAPI:
         return out if isinstance(out, dict) else _empty("target_not_found")
 
     def close_extensions(self):
+        try:
+            self._mobile_game.flush_active_matches(reason="host_shutdown", immediate=True)
+        except Exception:
+            pass
         self._extension_bus.close()
 
     async def companion_whisper(
@@ -3257,6 +3274,19 @@ class UnifiedCompanionExtensionAPI:
                                                via_mobile_gateway=via_mobile_gateway,
                                                side=side, difficulty=difficulty)
 
+    async def companion_v2_mobile_game_leave(self, session_token, room_id, *, reason="mobile_leave"):
+        return await self._mobile_game.close_room(
+            session_token=session_token,
+            room_id=room_id,
+            reason=reason,
+        )
+
+    def companion_v2_mobile_game_end_by_token(self, access_token, *, reason="proxy_leave"):
+        return self._mobile_game.end_match(access_token=access_token, reason=reason)
+
+    def companion_v2_mobile_game_flush(self, *, reason="gateway_stopped"):
+        return self._mobile_game.flush_active_matches(reason=reason)
+
     def companion_v2_mobile_session_user(self, session_token: str) -> dict[str, str]:
         return self._mobile_together.mobile_session_user(session_token)
 
@@ -3455,6 +3485,7 @@ class UnifiedCompanionExtensionAPI:
                 "submit_proactive_signal",
                 "register_proactive_ability",
                 "get_role_public_identity",
+                "notify_mobile_game_event",
             ],
         }
 
