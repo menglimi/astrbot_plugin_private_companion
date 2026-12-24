@@ -325,7 +325,7 @@ window.CompanionSemanticPage = (() => {
     if(typeof document==="undefined"||typeof root?.insertAdjacentHTML!=="function"){
       root.innerHTML=mainHtml+(editing?editor(editing):"");
       syncAutoLoader();
-      window.lucide?.createIcons({nodes:root.querySelectorAll("[data-lucide]")});
+      { const _n = [...(root.querySelectorAll?.("[data-lucide]:not(svg)") || [])]; if (_n.length) window.lucide?.createIcons({nodes: _n, root: {querySelectorAll: s => (s === "[data-lucide]" ? _n : [])}, attrs: {"aria-hidden": "true"}}); }
       if(anchorTop!==null)restoreDedupAnchor(anchorTop);
       return;
     }
@@ -369,7 +369,7 @@ window.CompanionSemanticPage = (() => {
       }
     }
     syncAutoLoader();
-    window.lucide?.createIcons({nodes:root.querySelectorAll("[data-lucide]")});
+    { const _n = [...(root.querySelectorAll?.("[data-lucide]:not(svg)") || [])]; if (_n.length) window.lucide?.createIcons({nodes: _n, root: {querySelectorAll: s => (s === "[data-lucide]" ? _n : [])}, attrs: {"aria-hidden": "true"}}); }
     if(anchorTop!==null)restoreDedupAnchor(anchorTop);
   }
   function pendingAnalysis(item) {

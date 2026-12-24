@@ -894,6 +894,8 @@ aside {
 .backfill-sublabel { font-size: 12px; font-weight: 600; color: var(--muted); }
 .backfill-chips { display: flex; flex-wrap: wrap; gap: 7px; }
 .backfill-chip {
+  flex: 0 1 auto;
+  max-width: 100%;
   min-height: 32px;
   padding: 4px 11px;
   border-radius: var(--r-pill, 999px);
@@ -903,6 +905,7 @@ aside {
   font-size: 12px;
   font-weight: 500;
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 .backfill-chip:hover:not(:disabled) {
   border-color: var(--accent);
@@ -1015,6 +1018,7 @@ dialog::backdrop { background: var(--backdrop); }
   .activity { padding: 14px 15px; }
   dialog { padding: 18px; }
   .tabs button { padding: 6px 9px; font-size: 12.5px; }
+  .backfill-chip { padding: 4px 10px; font-size: 12px; white-space: nowrap; }
 }
 @media (max-width: 350px) {
   .sleep-physiology { grid-template-columns: minmax(0, 1fr); }

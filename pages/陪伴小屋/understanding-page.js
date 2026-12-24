@@ -185,7 +185,7 @@ window.CompanionUnderstandingPage = (() => {
             || nav.querySelector?.(".understanding-tabs-scope")
             || null;
           nav.insertBefore(voiceBtn, anchor);
-          window.lucide?.createIcons?.({attrs: {"aria-hidden": "true"}});
+          { const _n = [...(voiceBtn.querySelectorAll?.("[data-lucide]:not(svg)") || [])]; window.lucide?.createIcons?.({nodes: _n, root: {querySelectorAll: s => (s === "[data-lucide]" ? _n : [])}, attrs: {"aria-hidden": "true"}}); }
         }
       } else if (voiceBtn) {
         voiceBtn.hidden = false;

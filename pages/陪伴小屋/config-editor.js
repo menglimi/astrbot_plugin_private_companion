@@ -1798,7 +1798,7 @@ window.CompanionConfigEditors = (() => {
         ...Object.fromEntries(CONTACT_PURPOSES.flatMap(([, name, label]) => [
           [name + ".enabled", `控制「${label}」这一类契机是否参与主动联系候选生成与调度；关闭后不再主动发起此类联系，个人偏好仍可在私聊用户页单独调整。`],
           [name + ".pause_until", "留空取消该契机的全局暂停；个人暂停仍生效。时间需带时区。"],
-          [name + ".guidance_mode", `控制「${label}」在主动联系 round_guidance 中的内置表达/提问引导：沿用内置默认、自定义或关闭；今日已发次数、对方回应状态、来源核验与 send/skip 协议始终保留。`],
+          [name + ".guidance_mode", `控制「${label}」在主动联系本轮表达指导中的内置表达/提问引导：沿用内置默认、自定义或关闭；今日已发次数、对方回应状态、来源核验与 send/skip 协议始终保留。`],
           [name + ".guidance_prompt", `当「${label}」本轮指导模式设为自定义时生效（最多 2000 字）；仅用于引导该契机的表达方向，不覆盖事实与安全边界。`],
         ])),
         enable_daily_greetings: "关闭时三个问候窗口都不再开口。",

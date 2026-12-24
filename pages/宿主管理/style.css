@@ -625,3 +625,15 @@ dialog::backdrop { animation: fade .3s both; }
   .topology-session-filter,
   .session-window-link-actions button { min-height: 44px; }
 }
+@media (max-width: 760px), (pointer: coarse) {
+  .topology-role-heading { min-height: 44px; padding: 6px 0; }
+  .binding-remove,
+  .topology-session-filter,
+  .shared-model-fallback-chain button,
+  .shared-model-select select,
+  .session-window-link-controls select,
+  .session-window-link-actions button,
+  .status-actions button,
+  .actions-panel button { min-height: 44px; }
+  #close-session-manager { width: 44px; height: 44px; min-width: 44px; min-height: 44px; }
+}

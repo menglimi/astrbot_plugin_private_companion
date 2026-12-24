@@ -2035,7 +2035,7 @@ window.CompanionContactPage = (() => {
       </div>
       <details class="ct-purpose-guidance${guidanceDirty ? " is-dirty" : ""}" data-collapsible-id="contact.purpose-guidance:${e(name)}"${(guidanceMode !== "default" || guidanceDirty || window.CompanionCollapsibleState?.isOpen?.(`contact.purpose-guidance:${name}`, false)) ? " open" : ""}>
         <summary class="ct-purpose-guidance-summary">
-          <span>本轮表达指导（round_guidance）</span>
+          <span>本轮表达指导</span>
           <span class="ct-purpose-guidance-pill is-${e(guidanceMode)}">${e(PURPOSE_GUIDANCE_LABELS[guidanceMode])}</span>
         </summary>
         <div class="ct-purpose-guidance-body">
@@ -2047,7 +2047,7 @@ window.CompanionContactPage = (() => {
               ).join("")}
             </select>
           </label>
-          <p class="ct-purpose-guidance-hint">仅控制「${e(label)}」在 round_guidance 中的内置表达、提问与换话题引导；今日已发次数、对方回应状态、来源核验与 send/skip 协议始终保留。</p>
+          <p class="ct-purpose-guidance-hint">仅控制「${e(label)}」在本轮表达指导中的内置表达、提问与换话题引导；今日已发次数、对方回应状态、来源核验与 send/skip 协议始终保留。</p>
           ${guidanceMode === "custom" || guidancePrompt ? `<label class="ct-purpose-guidance-prompt">
             <span>自定义本轮指导<small>最多 2000 字${guidanceMode !== "custom" ? " · 切换为「自定义本轮指导」后生效" : ""}</small></span>
             <textarea data-field="${e(name)}.guidance_prompt" rows="2" maxlength="2000"

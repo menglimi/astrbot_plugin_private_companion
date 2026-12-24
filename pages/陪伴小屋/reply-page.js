@@ -977,9 +977,19 @@ window.CompanionReplyPage = (() => {
   const e = v => String(v ?? "").replace(/[&<>"']/g, c =>
     ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
   const icon = name => `<i data-lucide="${name}" aria-hidden="true"></i>`;
+  const hydrateLucide = scope => {
+    if (typeof window.lucide?.createIcons !== "function" || !scope?.querySelectorAll) return;
+    const nodes = [...scope.querySelectorAll("[data-lucide]:not(svg)")];
+    if (!nodes.length) return;
+    window.lucide.createIcons({
+      nodes,
+      root: { querySelectorAll: sel => (sel === "[data-lucide]" ? nodes : []) },
+      attrs: { "aria-hidden": "true" },
+    });
+  };
   const error = (code, confirmed = false) => Object.assign(new Error(code), {code, confirmed});
   const imageLabel = v => (v === "before_text" ? "图片在文字前" : "图片在文字后");
-  const choiceText = (name, value) => choices[name]?.[value] || value;
+  const choiceText = (name, value) => choices[name]?.[value] ?? (value != null && value !== "" ? String(value) : "默认");
 
   const examples = {
     simple: "我刚才在窗边看了一会儿雨，玻璃上都是细细的水线。\n你之前说今天会很忙，所以我来轻轻报个到。",
@@ -2688,7 +2698,7 @@ window.CompanionReplyPage = (() => {
       || root?.querySelector?.(`[data-wb-row="${field}"]`)?.querySelector?.("[data-wb-field-note]");
     if (noteSlot) {
       noteSlot.innerHTML = debounceOrderNoteMarkup(scope, instance?.state);
-      window.lucide?.createIcons?.({nodes: noteSlot.querySelectorAll?.("[data-lucide]")});
+      hydrateLucide(noteSlot);
     }
   }
 
@@ -2698,7 +2708,7 @@ window.CompanionReplyPage = (() => {
     const draft = instance?.state?.draft || draftSettings();
     if (noteSlot && draft) {
       noteSlot.innerHTML = debounceImageModeBadgeMarkup(draft.private_debounce_image_mode, draft);
-      window.lucide?.createIcons?.({nodes: noteSlot.querySelectorAll?.("[data-lucide]")});
+      hydrateLucide(noteSlot);
     }
   }
 
@@ -2773,7 +2783,7 @@ window.CompanionReplyPage = (() => {
         const presetNote = row?.querySelector?.("[data-wb-field-note]");
         if (presetNote) {
           presetNote.innerHTML = groupDebouncePresetBadgeMarkup("custom");
-          window.lucide?.createIcons?.({nodes: presetNote.querySelectorAll?.("[data-lucide]")});
+          hydrateLucide(presetNote);
         }
       }
       for (const field of [...GROUP_DEBOUNCE_BASE_FIELDS, "group_burst_enabled"]) {
@@ -2826,7 +2836,7 @@ window.CompanionReplyPage = (() => {
             const semNote = row?.querySelector?.("[data-wb-field-note]");
             if (semNote) {
               semNote.innerHTML = debounceSemanticBadgeMarkup(value, instance?.state?.status || state.status);
-              window.lucide?.createIcons?.({nodes: semNote.querySelectorAll?.("[data-lucide]")});
+              hydrateLucide(semNote);
             }
           }
         }
@@ -2866,7 +2876,7 @@ window.CompanionReplyPage = (() => {
         const presetNote = row?.querySelector?.("[data-wb-field-note]");
         if (presetNote) {
           presetNote.innerHTML = debouncePresetBadgeMarkup("custom");
-          window.lucide?.createIcons?.({nodes: presetNote.querySelectorAll?.("[data-lucide]")});
+          hydrateLucide(presetNote);
         }
       }
       if (draft.private_debounce_text_enabled !== false) {

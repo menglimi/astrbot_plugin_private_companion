@@ -402,11 +402,19 @@ details[open]>.laya-hub-advanced-summary .laya-hub-chevron{transform:rotate(180d
   .laya-hub-origin-link{min-height:44px;padding:var(--sp-1) var(--sp-2)}
   .laya-hub-parent-warn,.laya-hub-auto-jump,.laya-hub-shadow-reset,.laya-hub-subtoggle{min-height:44px;padding:var(--sp-1) var(--sp-2)}
   .laya-hub-jump-btn{min-height:44px;padding:var(--sp-1) var(--sp-3)}
+  .laya-hub-breaker-reset-btn{min-height:44px;padding:var(--sp-1) var(--sp-3)}
+  .laya-hub-seg:has(>.laya-hub-seg-btn:nth-child(3):last-child),
+  .laya-hub-auto-seg{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));width:100%}
+  .laya-hub-seg:has(>.laya-hub-seg-btn:nth-child(3):last-child) .laya-hub-seg-btn,
+  .laya-hub-auto-seg .laya-hub-seg-btn{min-width:0;padding:var(--sp-1);text-align:center;white-space:normal;line-height:1.3}
   .laya-hub-advanced-summary,.laya-hub-bundle-summary,.laya-hub-dim-tile{min-height:44px}
   .laya-hub-dirty-actions .button,.laya-sandbox-actions .button{min-height:44px}
   .laya-sandbox-chip{min-height:44px}
   .laya-hub-icon-close{width:44px;height:44px}
   #homeShell[data-away="true"] .laya-hub-dirty-bar{bottom:calc(var(--shell-pip-avoid-h, 0px) + env(safe-area-inset-bottom, 0px) + var(--sp-2))}
+}
+@media (pointer:coarse){
+  .laya-hub-breaker-reset-btn{min-height:44px;padding:var(--sp-1) var(--sp-3)}
 }
 @media (max-width:680px){
   .laya-hub-hero,.laya-hub-group,.laya-hub-mc-card,.laya-hub-modal-card{padding:var(--sp-3)}

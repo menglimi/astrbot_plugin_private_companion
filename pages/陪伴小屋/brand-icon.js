@@ -398,7 +398,8 @@ window.CompanionBrandIcon = (() => {
           if (symbol.dataset) delete symbol.dataset.brandRenderedSrc;
           symbol.innerHTML = `<i data-lucide="house" aria-hidden="true"></i><span class="brand-symbol-edit" aria-hidden="true">${CAMERA_SVG}</span>`;
           if (typeof window.lucide?.createIcons === "function") {
-            window.lucide.createIcons({ attrs: { "aria-hidden": "true" } });
+            const nodes = [...(symbol.querySelectorAll?.("[data-lucide]:not(svg)") || [])];
+            window.lucide.createIcons({ nodes, root: { querySelectorAll: s => (s === "[data-lucide]" ? nodes : []) }, attrs: { "aria-hidden": "true" } });
           } else {
             const iconSlot = symbol.querySelector('[data-lucide="house"]');
             if (iconSlot) iconSlot.outerHTML = HOUSE_SVG;

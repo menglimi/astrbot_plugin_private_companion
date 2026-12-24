@@ -448,7 +448,7 @@ window.CompanionPhoneSetup = (() => {
         list.append(row);
       }
       results.append(list);
-      window.lucide?.createIcons({nodes:results.querySelectorAll("[data-lucide]")});
+      { const _n = [...results.querySelectorAll("[data-lucide]:not(svg)")]; if (_n.length) window.lucide?.createIcons({nodes: _n, root: {querySelectorAll: s => (s === "[data-lucide]" ? _n : [])}, attrs: {"aria-hidden": "true"}}); }
       return matching;
     }
 
@@ -548,7 +548,7 @@ window.CompanionPhoneSetup = (() => {
       const params = Object.fromEntries([...new FormData(event.target)].map(([key,value]) => [key,value.trim()]));
       void run(action, params);
     });
-    window.lucide?.createIcons({nodes:root.querySelectorAll("[data-lucide]")});
+    { const _n = [...root.querySelectorAll("[data-lucide]:not(svg)")]; if (_n.length) window.lucide?.createIcons({nodes: _n, root: {querySelectorAll: s => (s === "[data-lucide]" ? _n : [])}, attrs: {"aria-hidden": "true"}}); }
     syncStatus();
     root.phoneSetup = {syncStatus, rebind, enhance: runEnhance, unmount, get endpoint() { return binding.endpoint; }};
     return root.phoneSetup;

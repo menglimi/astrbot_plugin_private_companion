@@ -3721,7 +3721,7 @@ window.CompanionLayaControlCenter = (() => {
     const clearBtn = root.querySelector("[data-laya-sandbox-clear]");
     if (clearBtn) clearBtn.disabled = Boolean(sb.running);
     outEl.innerHTML = renderSandboxOutputMarkup(sb);
-    window.lucide?.createIcons?.({ nodes: outEl.querySelectorAll?.("[data-lucide]") });
+    hydrateLayaLucide(outEl);
   }
 
   async function runSandboxDryRun() {
@@ -4441,7 +4441,7 @@ window.CompanionLayaControlCenter = (() => {
     const resolvedAdv = resolveAdvancedStates(state.snapshots, state.draft, currentContext());
     const advDirtyCount = ADVANCED_CONTROLS.filter(spec => resolvedAdv[spec.id]?.dirty).length;
     badgeHost.innerHTML = renderAdvancedBadgesMarkup(resolvedAdv, advDirtyCount);
-    window.lucide?.createIcons?.({ nodes: badgeHost.querySelectorAll?.("[data-lucide]") });
+    hydrateLayaLucide(badgeHost);
   }
 
   function renderAdvancedDrawer(resolvedAdv) {
@@ -4812,7 +4812,17 @@ window.CompanionLayaControlCenter = (() => {
       const nextDrawerBody = root.querySelector?.(".laya-hub-drawer-body");
       if (nextDrawerBody) nextDrawerBody.scrollTop = prevDrawerScrollTop;
     }
-    window.lucide?.createIcons?.({ nodes: root.querySelectorAll?.("[data-lucide]") });
+    hydrateLayaLucide(root);
+  }
+  function hydrateLayaLucide(scope) {
+    if (typeof window.lucide?.createIcons !== "function" || !scope?.querySelectorAll) return;
+    const nodes = [...scope.querySelectorAll("[data-lucide]:not(svg)")];
+    if (!nodes.length) return;
+    window.lucide.createIcons({
+      nodes,
+      root: { querySelectorAll: sel => (sel === "[data-lucide]" ? nodes : []) },
+      attrs: { "aria-hidden": "true" },
+    });
   }
 
   function onClick(event) {

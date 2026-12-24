@@ -273,10 +273,18 @@
 /* --- 字段主体 --- */
 .wb-field-main{min-width:0}
 .wb-label{
-  display:flex;align-items:baseline;gap:var(--sp-2);flex-wrap:wrap;
+  display:block;
   color:var(--t-text);font-size:var(--fs-body);font-weight:600;
   letter-spacing:.01em;line-height:1.45;min-width:0;overflow-wrap:break-word;
 }
+.wb-label>.wb-context,
+.wb-label>.wb-prov-badge,
+.wb-label>.wb-glossary-btn{
+  display:inline-flex;align-items:center;vertical-align:middle;margin-inline-start:var(--sp-1);
+}
+.wb-label>.wb-glossary-btn{display:inline-grid}
+button>svg[data-lucide],
+button>[data-lucide]{pointer-events:none}
 .wb-help{color:var(--t-text-faint);font-size:var(--fs-tiny);line-height:1.65;margin:0;overflow-wrap:anywhere}
 
 .wb-control{min-width:0}
@@ -571,10 +579,25 @@
   color:var(--t-accent-ink);font-size:var(--fs-micro);line-height:1.5;overflow-wrap:anywhere;
 }
 @media(pointer:coarse),(max-width:760px){
-  .wb-tts-fb-op{width:32px;height:32px}
-  .wb-tts-fb-manual-toggle{min-height:36px}
+  .wb-tts-fb-op{position:relative;width:44px;height:44px;min-width:44px;min-height:44px}
+  .wb-tts-fb-manual-toggle{min-height:44px}
   .wb-tts-fb-manual{flex-wrap:wrap}
-  .wb-tts-fb-manual-add{flex:0 0 auto}
+  .wb-tts-fb-manual-add{flex:0 0 auto;min-height:44px}
+  .wb-context-toggle{min-width:44px;min-height:44px;width:44px;height:44px}
+  .wb-keyword-add,.wb-word-special{min-height:44px}
+  .wb-quote-remove{position:relative;width:44px;height:44px;min-width:44px;min-height:44px}
+  .wb-gallery-remove,
+  .wb-tag button,
+  .wb-keyword button,
+  .wb-replacement-chip button,
+  .wb-order-item button{position:relative;width:32px;height:32px;min-width:32px;min-height:32px}
+  .wb-gallery-remove::after,
+  .wb-tag button::after,
+  .wb-keyword button::after,
+  .wb-replacement-chip button::after,
+  .wb-order-item button::after{content:"";position:absolute;inset:-6px}
+  .wb-replacement-chip{grid-template-columns:minmax(0,1fr) auto minmax(0,1fr) 32px}
+  .wb-order-item{grid-template-columns:24px minmax(0,1fr) 32px 32px 32px}
 }
 @media(max-width:460px){
   .wb-tts-fb-row{grid-template-columns:20px minmax(0,1fr) auto;gap:var(--sp-1);padding:var(--sp-2)}
@@ -880,9 +903,12 @@ body.reduce-motion .wb-tts-fb-manual-toggle{transition:none}
   .wb-order-tools{grid-template-columns:minmax(0,1fr) auto}
   .wb-order-tools [data-wb-order-natural]{grid-column:1/-1;justify-self:start}
   .wb-segmented{width:100%;display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}
+  .wb-segmented:has(>.wb-segmented-option:nth-child(3):last-child){grid-template-columns:repeat(3,minmax(0,1fr))}
+  .wb-segmented:has(>.wb-segmented-option:nth-child(3):last-child) .wb-segmented-option span{padding:0 var(--sp-1);font-size:var(--fs-micro);text-align:center}
   /* 窄屏回落单列：两列会把标签与数字框挤到换行，反而更难读。 */
   .wb-fields{grid-template-columns:minmax(0,1fr);gap:var(--sp-2)}
-  .wb-card:not(.wb-journal):not(.wb-policy) .wb-group{padding:var(--sp-3)}
+  .wb-card:not(.wb-journal):not(.wb-policy) .wb-group,
+  .wb-section-panel .wb-group{padding:var(--sp-2)}
   .wb-actions>.wb-save{flex:1}
   .wb-actions-status,.wb-actions-note{margin-left:0;flex-basis:100%}
   .wb-card-body{padding:0}
@@ -1018,25 +1044,31 @@ body.reduce-motion .wb-tts-fb-manual-toggle{transition:none}
 #replyWorkspace .wb-field-main>.wb-label{min-width:12em}
 
 /* 复杂长控件统一采用全宽上下结构（:where 保持低优先级，不与页面专有规则争抢）。 */
-:where(.wb-field:has(textarea,.wb-word-editor,.wb-keywords,.wb-replacement-editor,.wb-source-picker,.wb-order-editor,.wb-tts-fallback,.wb-date,.wb-tagset,.wb-quotes,.wb-chipset))>.wb-field-main,
-#replyWorkspace :where(.wb-field:has(textarea,.wb-word-editor,.wb-keywords,.wb-replacement-editor,.wb-source-picker,.wb-order-editor,.wb-tts-fallback,.wb-date,.wb-tagset,.wb-quotes,.wb-chipset))>.wb-field-main{
+:where(.wb-field:has(textarea,.wb-word-editor,.wb-keywords,.wb-replacement-editor,.wb-source-picker,.wb-order-editor,.wb-tts-fallback,.wb-date,.wb-tagset,.wb-quotes,.wb-chipset,.wb-segmented:has(>.wb-segmented-option:nth-child(3))))>.wb-field-main,
+#replyWorkspace :where(.wb-field:has(textarea,.wb-word-editor,.wb-keywords,.wb-replacement-editor,.wb-source-picker,.wb-order-editor,.wb-tts-fallback,.wb-date,.wb-tagset,.wb-quotes,.wb-chipset,.wb-segmented:has(>.wb-segmented-option:nth-child(3))))>.wb-field-main{
   grid-template-columns:minmax(0,1fr);
 }
-:where(.wb-field:has(textarea,.wb-word-editor,.wb-keywords,.wb-replacement-editor,.wb-source-picker,.wb-order-editor,.wb-tts-fallback,.wb-date,.wb-tagset,.wb-quotes,.wb-chipset))>.wb-field-main>.wb-label{
+:where(.wb-field:has(textarea,.wb-word-editor,.wb-keywords,.wb-replacement-editor,.wb-source-picker,.wb-order-editor,.wb-tts-fallback,.wb-date,.wb-tagset,.wb-quotes,.wb-chipset,.wb-segmented:has(>.wb-segmented-option:nth-child(3))))>.wb-field-main>.wb-label{
   grid-column:1;grid-row:auto;min-width:0;
 }
-:where(.wb-field:has(textarea,.wb-word-editor,.wb-keywords,.wb-replacement-editor,.wb-source-picker,.wb-order-editor,.wb-tts-fallback,.wb-date,.wb-tagset,.wb-quotes,.wb-chipset))>.wb-field-main>.wb-help{
+:where(.wb-field:has(textarea,.wb-word-editor,.wb-keywords,.wb-replacement-editor,.wb-source-picker,.wb-order-editor,.wb-tts-fallback,.wb-date,.wb-tagset,.wb-quotes,.wb-chipset,.wb-segmented:has(>.wb-segmented-option:nth-child(3))))>.wb-field-main>.wb-help{
   grid-column:1;grid-row:auto;
 }
-:where(.wb-field:has(textarea,.wb-word-editor,.wb-keywords,.wb-replacement-editor,.wb-source-picker,.wb-order-editor,.wb-tts-fallback,.wb-date,.wb-tagset,.wb-quotes,.wb-chipset))>.wb-field-main>.wb-control{
+:where(.wb-field:has(textarea,.wb-word-editor,.wb-keywords,.wb-replacement-editor,.wb-source-picker,.wb-order-editor,.wb-tts-fallback,.wb-date,.wb-tagset,.wb-quotes,.wb-chipset,.wb-segmented:has(>.wb-segmented-option:nth-child(3))))>.wb-field-main>.wb-control{
   grid-column:1;grid-row:auto;justify-self:stretch;justify-content:flex-start;
   width:100%;max-width:none;margin-top:var(--sp-1);
 }
-:where(.wb-field:has(textarea,.wb-word-editor,.wb-keywords,.wb-replacement-editor,.wb-source-picker,.wb-order-editor,.wb-tts-fallback,.wb-date,.wb-tagset,.wb-quotes,.wb-chipset))>.wb-field-main>.wb-field-error{
+:where(.wb-field:has(textarea,.wb-word-editor,.wb-keywords,.wb-replacement-editor,.wb-source-picker,.wb-order-editor,.wb-tts-fallback,.wb-date,.wb-tagset,.wb-quotes,.wb-chipset,.wb-segmented:has(>.wb-segmented-option:nth-child(3))))>.wb-field-main>.wb-field-error{
   grid-column:1;grid-row:auto;
 }
-:where(.wb-field:has(textarea,.wb-word-editor,.wb-keywords,.wb-replacement-editor,.wb-source-picker,.wb-order-editor,.wb-tts-fallback,.wb-date,.wb-tagset,.wb-quotes,.wb-chipset))>.wb-field-main>.wb-control>*{
+:where(.wb-field:has(textarea,.wb-word-editor,.wb-keywords,.wb-replacement-editor,.wb-source-picker,.wb-order-editor,.wb-tts-fallback,.wb-date,.wb-tagset,.wb-quotes,.wb-chipset,.wb-segmented:has(>.wb-segmented-option:nth-child(3))))>.wb-field-main>.wb-control>*{
   width:100%;max-width:none;
+}
+.wb-segmented:has(>.wb-segmented-option:nth-child(3):last-child){
+  display:grid;grid-template-columns:repeat(3,minmax(0,1fr));width:100%;max-width:100%;
+}
+.wb-segmented:has(>.wb-segmented-option:nth-child(3):last-child) .wb-segmented-option span{
+  width:100%;text-align:center;
 }
 
 .wb-field:hover{border-color:color-mix(in srgb,var(--t-accent) 34%,var(--t-line-firm));background:var(--t-surface)}
@@ -1080,7 +1112,7 @@ body.reduce-motion .wb-tts-fb-manual-toggle{transition:none}
   .wb-reset{opacity:1}
 }
 @media (max-width:760px){
-  .wb-field,.wb-field:where(:has(>.wb-field-side:not(:empty))){grid-template-columns:10px minmax(0,1fr);gap:var(--sp-2);align-items:start}
+  .wb-field,.wb-field:where(:has(>.wb-field-side:not(:empty))){grid-template-columns:4px minmax(0,1fr);gap:var(--sp-1) var(--sp-2);padding:var(--sp-2) var(--sp-3);align-items:start}
   .wb-field:where(:not(:has(>.wb-rail))),
   .wb-field:where(:not(:has(>.wb-rail)):has(>.wb-field-side:not(:empty))){grid-template-columns:minmax(0,1fr)}
   .wb-field>.wb-field-side{grid-column:2;justify-content:flex-start;padding-top:0}

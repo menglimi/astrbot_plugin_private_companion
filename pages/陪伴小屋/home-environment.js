@@ -170,7 +170,7 @@ window.CompanionHomeEnvironment = (() => {
       <div class="home-environment-clock"><time datetime="${timeISO}">${time.label}</time><small class="home-environment-date">${escapeHTML(time.dateLabel)}</small><small title="${escapeHTML(zone)}">${escapeHTML(tz.label)} · ${time.phase}</small></div>
       <button type="button" class="home-environment-refresh${loading ? " is-refreshing" : ""}" data-home-weather-refresh aria-label="刷新天气" title="刷新天气"
         aria-busy="${loading}" ${!canRefresh || loading ? "disabled" : ""}><i data-lucide="refresh-cw"></i></button>`;
-    window.lucide?.createIcons({nodes:host.querySelectorAll("[data-lucide]"),attrs:{"aria-hidden":"true"}});
+    { const _n = [...(host.querySelectorAll?.("[data-lucide]:not(svg)") || [])]; if (_n.length) window.lucide?.createIcons({nodes: _n, root: {querySelectorAll: s => (s === "[data-lucide]" ? _n : [])}, attrs: {"aria-hidden": "true"}}); }
   }
   async function fetchWeather(ticket, force = false) {
     loading = true;

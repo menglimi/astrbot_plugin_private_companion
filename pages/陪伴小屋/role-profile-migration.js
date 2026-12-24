@@ -44,7 +44,9 @@ window.CompanionRoleProfileMigration = (() => {
   }
 
   function refreshIcons() {
-    window.lucide?.createIcons?.({attrs: {"aria-hidden": "true"}});
+    const scope = $("#roleProfileMigrationDialog") || (typeof document !== "undefined" ? document : null);
+    const nodes = [...(scope?.querySelectorAll?.("[data-lucide]:not(svg)") || [])];
+    window.lucide?.createIcons?.({nodes, root: {querySelectorAll: s => (s === "[data-lucide]" ? nodes : [])}, attrs: {"aria-hidden": "true"}});
   }
 
   function setBusy(value) {

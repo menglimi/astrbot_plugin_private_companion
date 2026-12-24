@@ -493,14 +493,46 @@ window.CompanionDecisionPage = (() => {
     </div>`;
   }
 
+  function hydrateLucide(containers) {
+    if (typeof window.lucide?.createIcons !== "function") return;
+    const list = Array.isArray(containers) ? containers : [containers];
+    const nodes = [];
+    let sawDomContainer = false;
+    for (const box of list) {
+      if (typeof box?.querySelectorAll !== "function") continue;
+      sawDomContainer = true;
+      const found = box.querySelectorAll("[data-lucide]:not(svg)");
+      if (found?.length) {
+        for (const node of found) nodes.push(node);
+      }
+    }
+    if (!sawDomContainer && typeof root?.querySelectorAll === "function") {
+      const found = root.querySelectorAll("[data-lucide]:not(svg)");
+      const fallback = found?.length ? found : root.querySelectorAll("[data-lucide]");
+      for (const node of fallback || []) {
+        if (String(node?.tagName || "").toUpperCase() !== "SVG") nodes.push(node);
+      }
+    }
+    if (!nodes.length) return;
+    window.lucide.createIcons({
+      nodes,
+      root: { querySelectorAll: sel => (sel === "[data-lucide]" ? nodes : []) },
+      attrs: { "aria-hidden": "true" },
+    });
+  }
+
   function renderPanels(onlyViews = null) {
     if (!root) return;
     const filterSet = Array.isArray(onlyViews) && onlyViews.length ? new Set(onlyViews) : null;
+    const updatedPanels = [];
     for (const [view] of views) {
       if (view === "laya") continue;
       if (filterSet && !filterSet.has(view)) continue;
       const panel = root.querySelector?.(`[data-decision-panel="${view}"]`);
-      if (panel) panel.innerHTML = panelMarkup(view);
+      if (panel) {
+        panel.innerHTML = panelMarkup(view);
+        updatedPanels.push(panel);
+      }
     }
     const current = root.querySelector?.("[data-decision-current]");
     if (current) {
@@ -513,12 +545,12 @@ window.CompanionDecisionPage = (() => {
         tempo: `群聊防抖 · ${groupDebounceSummary(s)} · 冷群重启 · ${flag(s, "group_wakeup_cold_group_enabled")}`,
         safety: `沉默 · ${flag(s, "recall_silence_enabled")} · 护栏 ${replyReady ? ["enable_group_injection_guard", "enable_group_privacy_guard", "enable_group_reality_promise_guard"].filter(key => on(s, key)).length + " / 3" : "读取中"}`,
         guard: !harassmentApplies() ? "只对私聊窗口生效"
-          : harassment.data ? `已拦截 ${harassment.data.entries.length} 人 · ${harassment.data.settings.enabled ? "已开启" : "未开启"}` : "读取中",
+          : harassment.data ? `已拦截 ${(harassment.data.entries || []).length} 人 · ${harassment.data.settings?.enabled ? "已开启" : "未开启"}` : "读取中",
         group: `复读跟读 · ${sourceFlag("role", g, "enable_group_repeat_follow")}`,
       };
       current.textContent = states[activeView] || states.overview;
     }
-    window.lucide?.createIcons?.({nodes: root.querySelectorAll?.("[data-lucide]")});
+    hydrateLucide(updatedPanels);
   }
 
   function setView(view) {
@@ -626,7 +658,9 @@ window.CompanionDecisionPage = (() => {
   }
 
   function onGroupInput(event) {
-    if (event.target?.closest?.("#groupParticipationConfigWorkspace, #groupInterjectionConfigWorkspace")) renderPanels();
+    if (event.target?.closest?.("#groupParticipationConfigWorkspace, #groupInterjectionConfigWorkspace")) {
+      renderPanels(["overview", "group"]);
+    }
   }
 
   function render(groupSettingsMarkup = "") {
@@ -676,6 +710,11 @@ window.CompanionDecisionPage = (() => {
     root.addEventListener?.("click", onGuardClick);
     root.addEventListener?.("input", onGuardInput);
     root.addEventListener?.("change", onGuardInput);
+    hydrateLucide([
+      root.querySelector?.(".decision-tabs"),
+      root.querySelector?.("[data-decision-domain-link]"),
+      root.querySelector?.("[data-experience-preset-card]"),
+    ]);
     setView(activeView);
   }
 

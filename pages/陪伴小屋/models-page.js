@@ -4163,8 +4163,9 @@ window.CompanionModelsPage = (() => {
     const target = typeof prod?.target === "function" ? prod.target() : null;
     if (!target) return "当前选中窗口";
     const kind = target.scope_kind === "group" ? "群聊" : "私聊";
-    const label = typeof prod?.targetLabel === "function" ? prod.targetLabel(target) : "";
-    return label ? `${kind} · ${label}` : `当前${kind}窗口`;
+    const label = typeof prod?.targetLabel === "function" ? String(prod.targetLabel(target) || "").trim() : "";
+    if (!label) return `当前${kind}窗口`;
+    return label.startsWith(kind) ? label : `${kind} · ${label}`;
   };
   const voiceEndpointPath = s => {
     const layer = s?.voice?.layer || "role";
@@ -4905,7 +4906,7 @@ window.CompanionModelsPage = (() => {
           ${kpi(defaultBind ? (defaultLabel.split(" · ")[0] || defaultBind) : "跟随会话", "通用默认 TTS")}
           ${kpi(`${bound}/${totalLangs}`, bound === 0 ? "专用语种覆盖 · 全跟随通用" : "专用语种覆盖")}
           ${kpi(providers.length, "已加载语音服务")}
-          ${kpi(v.data.timeout_seconds + "s", "当前合成超时")}
+          ${kpi(v.data?.timeout_seconds != null && v.data.timeout_seconds !== "" && Number.isFinite(Number(v.data.timeout_seconds)) ? `${v.data.timeout_seconds}s` : "—", "当前合成超时")}
         </div>
       </div>
       <div class="model-card model-voice-default-card" data-voice-default-card>
@@ -6952,8 +6953,19 @@ window.CompanionModelsPage = (() => {
       const ref = expand.dataset.imgRouteExpand;
       const index = i.configDraft?.operation_routes?.[imageCurrentOperation(i)]?.indexOf(ref) ?? -1;
       i.expandedImageRoutes ||= {};
-      i.expandedImageRoutes[ref] = !(i.expandedImageRoutes[ref] ?? (index === 0));
-      render(); return;
+      const nextOpen = !(i.expandedImageRoutes[ref] ?? (index === 0));
+      i.expandedImageRoutes[ref] = nextOpen;
+      if (nextOpen) i.justOpenedRoute = ref;
+      render();
+      if (nextOpen) {
+        const det = root?.querySelector?.(`[data-img-route-card="${cssEscape(ref)}"] .model-img-route-details`);
+        if (det && det.open) {
+          det.classList?.add?.("is-just-opened");
+          setTimeout(() => det.classList?.remove?.("is-just-opened"), 260);
+        }
+        i.justOpenedRoute = "";
+      }
+      return;
     }
     if (t.closest("[data-img-refresh]")) { imageRefresh(s); return; }
     if (t.closest("[data-img-reconnect]")) { void imageReconnect(s); return; }
@@ -8298,7 +8310,7 @@ window.CompanionModelsPage = (() => {
       inner.inert = false;
       void box.offsetHeight;
       box.classList.add("is-open");
-      window.lucide?.createIcons?.({attrs: {"aria-hidden": "true"}});
+      hydrateModelIcons(box);
       if (flashGroup) setTimeout(() => flashQuickCard(flashGroup), isReducedMotion() ? 0 : 120);
     } else {
       box.classList.remove("is-open");
@@ -8552,7 +8564,7 @@ window.CompanionModelsPage = (() => {
       const runtimeHost = root.querySelector?.("#modelRuntimeHostWorkspace");
       if (runtimeHost) window.CompanionHostOptionsPage?.attachExtraRoot?.(runtimeHost);
     }
-    window.lucide?.createIcons?.({root, attrs: {"aria-hidden": "true"}});
+    hydrateModelIcons(root);
     if (s.tab === "search" || s.tab === "voice") {
       window.CompanionCepCapabilitySlots?.hydrate?.(root);
     }
@@ -8566,6 +8578,33 @@ window.CompanionModelsPage = (() => {
     '[role="dialog"][aria-modal="true"]',
   ];
   const EXTERNAL_MODAL_QUERY = EXTERNAL_MODAL_SELECTORS.join(", ");
+  const hydrateModelIcons = scope => {
+    if (typeof window.lucide?.createIcons !== "function") return;
+    const host = scope && typeof scope.querySelectorAll === "function"
+      ? scope
+      : (typeof document !== "undefined" ? document : null);
+    const nodes = host?.querySelectorAll ? [...host.querySelectorAll("[data-lucide]:not(svg)")] : [];
+    window.lucide.createIcons({
+      nodes,
+      root: { querySelectorAll: sel => (sel === "[data-lucide]" ? nodes : []) },
+      attrs: { "aria-hidden": "true" },
+    });
+  };
+  const DETAILS_REVEAL_SELECTOR = ".model-imgr-ext, .model-img-route-details, .model-img-workflow, .model-img-advanced, .model-task-policies, .model-img-subpanel, .model-laya-advanced-fold";
+  function handleDetailsToggle(event) {
+    const el = event?.target;
+    if (!el || String(el.tagName || "").toUpperCase() !== "DETAILS") return;
+    if (!el.matches?.(DETAILS_REVEAL_SELECTOR)) return;
+    if (el.open) {
+      el.classList?.add?.("is-just-opened");
+    } else {
+      el.classList?.remove?.("is-just-opened");
+    }
+  }
+  function handleDetailsAnimationEnd(event) {
+    const det = event?.target?.closest?.("details.is-just-opened");
+    if (det) det.classList?.remove?.("is-just-opened");
+  }
   function isVisibleOverlayElement(el) {
     if (!el) return false;
     if (el.hidden === true || el.inert === true) return false;
@@ -9094,7 +9133,7 @@ window.CompanionModelsPage = (() => {
     destroyFbPortal();
     wsShell = wsMain = wsDock = wsMask = wsDrawer = wsQuotaModalHost = null; overlayWasOpen = false; dockWasOpen = false; dockHadReport = false;
     deferChangeRender = false; deferredRenderPending = false; fbPointerDownInside = false; fbPopComposing = false; fbDragIndex = -1;
-    if (root) { window.CompanionWorkbench.dismissScopeHints(root); root.removeEventListener("input", input); root.removeEventListener("change", input); root.removeEventListener("compositionend", input); root.removeEventListener("click", click); root.removeEventListener("dragstart", voiceDragHandler); root.removeEventListener("dragend", voiceDragHandler); root.removeEventListener("dragover", voiceDragHandler); root.removeEventListener("dragleave", voiceDragHandler); root.removeEventListener("drop", voiceDragHandler); root.removeEventListener("keydown", voiceManualKeydown); root.removeEventListener("paste", voiceManualPaste); root.removeEventListener("pointerdown", handlePointerDown); root.removeEventListener("pointerover", providerHover); root.removeEventListener("pointerout", providerHover); root.removeEventListener("keydown", window.CompanionWorkbench.scopeHintKeydown); root.removeEventListener("focusin", window.CompanionWorkbench.scopeHintReset); root.removeEventListener("focusout", window.CompanionWorkbench.scopeHintReset); }
+    if (root) { window.CompanionWorkbench.dismissScopeHints(root); root.removeEventListener("input", input); root.removeEventListener("change", input); root.removeEventListener("compositionend", input); root.removeEventListener("click", click); root.removeEventListener("toggle", handleDetailsToggle, true); root.removeEventListener("animationend", handleDetailsAnimationEnd, true); root.removeEventListener("dragstart", voiceDragHandler); root.removeEventListener("dragend", voiceDragHandler); root.removeEventListener("dragover", voiceDragHandler); root.removeEventListener("dragleave", voiceDragHandler); root.removeEventListener("drop", voiceDragHandler); root.removeEventListener("keydown", voiceManualKeydown); root.removeEventListener("paste", voiceManualPaste); root.removeEventListener("pointerdown", handlePointerDown); root.removeEventListener("pointerover", providerHover); root.removeEventListener("pointerout", providerHover); root.removeEventListener("keydown", window.CompanionWorkbench.scopeHintKeydown); root.removeEventListener("focusin", window.CompanionWorkbench.scopeHintReset); root.removeEventListener("focusout", window.CompanionWorkbench.scopeHintReset); }
     if (typeof document !== "undefined" && typeof document.removeEventListener === "function") { document.removeEventListener("keydown", handleKeydown, true); document.removeEventListener("pointerup", handlePointerUp); document.removeEventListener("pointercancel", handlePointerUp); document.removeEventListener("contextmenu", handlePointerAbort); document.removeEventListener("click", handleDocumentClick); }
     if (typeof window !== "undefined" && typeof window.removeEventListener === "function") { window.removeEventListener("resize", handleModelTabsResize); window.removeEventListener("pointerup", handlePointerUp); window.removeEventListener("pointercancel", handlePointerUp); window.removeEventListener("blur", handlePointerAbort); window.removeEventListener("contextmenu", handlePointerAbort); }
     if (state) { quotaWorkbench()?.unmount?.(state.quota); state.fbPop = null; state.loading = false; state.busy = false; state.globalBusy = false; }
@@ -9176,7 +9215,7 @@ window.CompanionModelsPage = (() => {
     }
     states.set(key, state);
     state.sub = options.sub === "pol" ? "pol" : "cfg";
-    root.addEventListener("input", input); root.addEventListener("change", input); root.addEventListener("compositionend", input); root.addEventListener("click", click); root.addEventListener("dragstart", voiceDragHandler); root.addEventListener("dragend", voiceDragHandler); root.addEventListener("dragover", voiceDragHandler); root.addEventListener("dragleave", voiceDragHandler); root.addEventListener("drop", voiceDragHandler); root.addEventListener("keydown", voiceManualKeydown); root.addEventListener("paste", voiceManualPaste); root.addEventListener("pointerdown", handlePointerDown); root.addEventListener("pointerover", providerHover); root.addEventListener("pointerout", providerHover); root.addEventListener("keydown", window.CompanionWorkbench.scopeHintKeydown); root.addEventListener("focusin", window.CompanionWorkbench.scopeHintReset); root.addEventListener("focusout", window.CompanionWorkbench.scopeHintReset);
+    root.addEventListener("input", input); root.addEventListener("change", input); root.addEventListener("compositionend", input); root.addEventListener("click", click); root.addEventListener("toggle", handleDetailsToggle, true); root.addEventListener("animationend", handleDetailsAnimationEnd, true); root.addEventListener("dragstart", voiceDragHandler); root.addEventListener("dragend", voiceDragHandler); root.addEventListener("dragover", voiceDragHandler); root.addEventListener("dragleave", voiceDragHandler); root.addEventListener("drop", voiceDragHandler); root.addEventListener("keydown", voiceManualKeydown); root.addEventListener("paste", voiceManualPaste); root.addEventListener("pointerdown", handlePointerDown); root.addEventListener("pointerover", providerHover); root.addEventListener("pointerout", providerHover); root.addEventListener("keydown", window.CompanionWorkbench.scopeHintKeydown); root.addEventListener("focusin", window.CompanionWorkbench.scopeHintReset); root.addEventListener("focusout", window.CompanionWorkbench.scopeHintReset);
     if (!externalConfigListenerBound && typeof window !== "undefined" && typeof window.addEventListener === "function") {
       externalConfigListenerBound = true;
       window.addEventListener("companion:config-changed", handleExternalConfigChanged);

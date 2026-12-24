@@ -381,6 +381,16 @@ window.CompanionWorkbench = (() => {
     || (code ? `保存没有通过（错误码：${code}），草稿已保留，请按提示调整后再试。`
       : "保存没有通过，草稿已保留，请按提示调整后再试。");
   const icon = name => `<i data-lucide="${name}" aria-hidden="true"></i>`;
+  const hydrateLucide = scope => {
+    if (typeof window.lucide?.createIcons !== "function" || !scope?.querySelectorAll) return;
+    const nodes = [...scope.querySelectorAll("[data-lucide]:not(svg)")];
+    if (!nodes.length) return;
+    window.lucide.createIcons({
+      nodes,
+      root: { querySelectorAll: sel => (sel === "[data-lucide]" ? nodes : []) },
+      attrs: { "aria-hidden": "true" },
+    });
+  };
   let instanceSequence = 0;
   /* Short-lived stale-while-revalidate cache for workbench reads.  Page
      navigation often remounts the same configuration section; painting the
@@ -2321,7 +2331,7 @@ window.CompanionWorkbench = (() => {
         });
         setTimeout(() => rails.forEach(node => node.classList.remove("is-drawing")), 900);
       }
-      window.lucide?.createIcons({nodes: root.querySelectorAll("[data-lucide]")});
+      hydrateLucide(root);
       wireFieldDescriptions(root);
       /* 台词气泡与手帐长描述字段按内容自动长高；重绘后统一量一次。 */
       growQuotes(root);
@@ -2895,7 +2905,7 @@ window.CompanionWorkbench = (() => {
         const noteSlot = row.querySelector?.("[data-wb-field-note]");
         if (noteSlot) {
           noteSlot.innerHTML = item.note(raw, state) || "";
-          window.lucide?.createIcons?.({nodes: noteSlot.querySelectorAll?.("[data-lucide]")});
+          hydrateLucide(noteSlot);
         }
       }
       /* 已经被标红的字段：改对了就立刻撤掉标记，改得还不合法就把提示换成
@@ -3666,7 +3676,7 @@ window.CompanionWorkbench = (() => {
         + `<button type="button" class="wb-quote-remove" data-wb-quote-remove="${e(name)}"`
         + ` data-wb-quote-index="${index}" aria-label="删除第 ${index + 1} 句" title="删除这句">${icon("x")}</button>`;
       list.appendChild(node);
-      window.lucide?.createIcons({nodes: node.querySelectorAll("[data-lucide]")});
+      hydrateLucide(node);
       const line = node.querySelector("textarea");
       line.focus();
     }
@@ -4461,7 +4471,7 @@ window.CompanionWorkbench = (() => {
         const slot = root.querySelector?.(`[data-wb-field-note="${name}"]`);
         if (slot) {
           slot.innerHTML = item.note(state.draft[name], state) || "";
-          window.lucide?.createIcons?.({nodes: slot.querySelectorAll?.("[data-lucide]")});
+          hydrateLucide(slot);
         }
       }
     }

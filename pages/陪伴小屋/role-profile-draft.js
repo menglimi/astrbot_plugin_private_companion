@@ -412,7 +412,7 @@ window.CompanionRoleProfileDraft = (() => {
     $("[data-role-profile-draft-groups]", root).innerHTML = fieldsMarkup;
     $("[data-role-profile-draft-count]", root).textContent = String(present);
     updateMeter();
-    window.lucide?.createIcons({attrs: {"aria-hidden": "true"}});
+    { const _n = [...(root?.querySelectorAll?.("[data-lucide]:not(svg)") || [])]; window.lucide?.createIcons({nodes: _n, root: {querySelectorAll: s => (s === "[data-lucide]" ? _n : [])}, attrs: {"aria-hidden": "true"}}); }
   }
   function updateFieldCounts(root = $("#roleProfileDraftDialog")) {
     if (!root) return;
@@ -431,7 +431,7 @@ window.CompanionRoleProfileDraft = (() => {
     if (!button) return;
     button.disabled = state.busy;
     button.innerHTML = icon("sparkles") + "<span>" + (state.draft ? "重新生成草稿" : "生成可编辑草稿") + "</span>";
-    window.lucide?.createIcons({attrs: {"aria-hidden": "true"}});
+    { const _n = [...(button?.querySelectorAll?.("[data-lucide]:not(svg)") || [])]; window.lucide?.createIcons({nodes: _n, root: {querySelectorAll: s => (s === "[data-lucide]" ? _n : [])}, attrs: {"aria-hidden": "true"}}); }
   }
   function cancelPendingGeneration() {
     state.ticket++;
@@ -476,7 +476,7 @@ window.CompanionRoleProfileDraft = (() => {
     void loadPersonaChoices(window.CompanionProduct?.role?.());
     resetGenerateButton();
     renderPendingApply();
-    window.lucide?.createIcons({attrs: {"aria-hidden": "true"}});
+    { const _s = $("#roleProfileDraftDialog"); const _n = [...(_s?.querySelectorAll?.("[data-lucide]:not(svg)") || [])]; window.lucide?.createIcons({nodes: _n, root: {querySelectorAll: s => (s === "[data-lucide]" ? _n : [])}, attrs: {"aria-hidden": "true"}}); }
   }
   async function generate() {
     const dialog = $("#roleProfileDraftDialog");

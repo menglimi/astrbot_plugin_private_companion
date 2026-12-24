@@ -787,8 +787,13 @@
     const note = $("backfill-match-note");
     const submit = $("dialog-submit");
     const secondary = $("dialog-secondary-submit");
+    const errorBox = $("dialog-error");
+    const today = todayLocalDate();
+    const minDate = shiftIsoDate(today, -backfillMaxDays());
     const existingActive = (state.journals || []).some(j => j.kind === "diary" && j.state === "active" && j.local_date === chosen);
     if (!chosen) {
+      errorBox.hidden = true;
+      errorBox.textContent = "";
       note.hidden = true;
       note.textContent = "";
       submit.textContent = "开始补写日记";
@@ -796,6 +801,38 @@
       secondary.hidden = true;
       return;
     }
+    if (!ISO_DATE_RE.test(chosen)) {
+      errorBox.textContent = errors.journal_date_invalid;
+      errorBox.hidden = false;
+      note.hidden = true;
+      note.textContent = "";
+      submit.textContent = "日期格式有误";
+      submit.disabled = true;
+      secondary.hidden = true;
+      return;
+    }
+    if (chosen > today) {
+      errorBox.textContent = errors.journal_trigger_in_future;
+      errorBox.hidden = false;
+      note.hidden = true;
+      note.textContent = "";
+      submit.textContent = "日期超出范围";
+      submit.disabled = true;
+      secondary.hidden = true;
+      return;
+    }
+    if (minDate && chosen < minDate) {
+      errorBox.textContent = errors.journal_trigger_too_old;
+      errorBox.hidden = false;
+      note.hidden = true;
+      note.textContent = "";
+      submit.textContent = "日期超出范围";
+      submit.disabled = true;
+      secondary.hidden = true;
+      return;
+    }
+    errorBox.hidden = true;
+    errorBox.textContent = "";
     if (backfillAbandonItem) {
       note.textContent = `${chosen} 存在一条卡死的未知记录，解锁后会保留原模型计费回执并允许重新生成。`;
       note.hidden = false;
@@ -896,7 +933,9 @@
     }
     $("text-title").required = action === "add_text"; $("text-body").required = action === "add_text" || (["edit", "restore"].includes(action) && item?.kind !== "dream");
     $("backfill-date").required = action === "backfill";
+    $("editor-form").noValidate = action === "backfill";
     $("minutes").value = state.config.sleep_minutes; $("dialog-error").hidden = true;
+    if (action === "backfill") syncBackfillSelection();
     const triggerEl = document.activeElement;
     const triggerRect = triggerEl && typeof triggerEl.getBoundingClientRect === "function" ? triggerEl.getBoundingClientRect() : null;
     lastDialogAnchorTop = triggerRect && Number.isFinite(triggerRect.top) ? Math.max(0, triggerRect.top + (Number.isFinite(window.scrollY) ? window.scrollY : 0)) : null;
@@ -1091,12 +1130,21 @@
     if (document.hidden) { clearTimeout(polling); polling = null; return; }
     if (bridge && !busy) load(true, true);
   });
+  const VALID_TABS = ["archive", "reading", "sleep", "receipts"];
+  function applyInitialTab(candidate) {
+    if (VALID_TABS.includes(candidate)) {
+      if (candidate !== tab) switchTab(candidate);
+      else syncSleepOverviewForTab(candidate);
+    } else {
+      syncSleepOverviewForTab(tab);
+    }
+  }
   document.addEventListener("companion-mappings-change", () => { if (bridge && !busy) void load(true, true); });
   document.addEventListener("companion-context-change", event => {
     syncEmbeddedMode();
     if (event?.detail?.tab) {
       sleepOverviewUserToggled = false;
-      syncSleepOverviewForTab(event.detail.tab);
+      applyInitialTab(event.detail.tab);
     }
   });
   (async () => {
@@ -1104,7 +1152,7 @@
       await window.AstrBotPluginPage.ready();
       bridge = window.AstrBotPluginPage;
       syncEmbeddedMode();
-      syncSleepOverviewForTab(bridge?.getContext?.()?.tab || tab);
+      applyInitialTab(bridge?.getContext?.()?.tab);
       await load();
     } catch (_) { notice("无法连接管理界面，请从 AstrBot 插件页面重新打开。", true); }
   })();

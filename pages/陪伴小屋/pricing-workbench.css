@@ -1851,6 +1851,20 @@
   }
 }
 
+@media (max-width: 760px), (pointer: coarse) {
+  .pw-seg button,
+  .pw-link-btn,
+  .pw-search,
+  .pw-search input {
+    min-height: 44px;
+  }
+  .pw-day-pill {
+    min-width: 44px;
+    min-height: 44px;
+    height: 44px;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .pw-card.is-pulse {
     animation: none;

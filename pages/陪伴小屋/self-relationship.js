@@ -199,7 +199,7 @@
       ? `<p class="self-relationship-empty" role="status">正在读取关系资料…</p>` : "";
     const actions = `<footer class="self-relationship-actions"><span>${state.dirty.size ? `${state.dirty.size} 项未保存` : state.loading ? "正在读取…" : "已同步"}</span><div class="self-save-actions wb-save-context">${hint(`保存到：${api.roleLabel(role)} 与 ${name}的关系。Bot：${account}。`)}<button type="button" class="button small primary" title="${esc(`保存到：${api.roleLabel(role)} 与 ${name}的关系`)}" data-self-relationship-action="save"${state.dirty.size && state.section && !state.busy && !state.loading ? "" : " disabled"}>${state.busy ? "保存中" : "保存"}</button></div></footer>`;
     root.innerHTML = `${identity}${error}${message}${waiting}<div class="self-relationship-fields">${controls}</div>${actions}${affectPanel}${contactPanel}`;
-    window.lucide?.createIcons();
+    { const _n = [...(root?.querySelectorAll?.("[data-lucide]:not(svg)") || [])]; window.lucide?.createIcons({nodes: _n, root: {querySelectorAll: s => (s === "[data-lucide]" ? _n : [])}, attrs: {"aria-hidden": "true"}}); }
   }
 
   function errorText(error) {

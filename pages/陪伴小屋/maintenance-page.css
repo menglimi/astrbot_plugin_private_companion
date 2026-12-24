@@ -1907,7 +1907,9 @@
 }
 :root:not([data-theme="night"]):not([data-theme="walnut"]):not([data-theme="dark"]) .maint-cache-panel,
 :root:not([data-theme="night"]):not([data-theme="walnut"]):not([data-theme="dark"]) .maint-token-trend-panel {
+  --maint-token-series-1: color-mix(in srgb, #7f66c8 68%, var(--t-text-strong));
   --maint-token-series-2: var(--t-ok-ink, #1e7f5a);
+  --maint-token-series-3: var(--t-warn-ink, #b37820);
 }
 .maint-token-redesign {
   --maint-token-series-4:var(--t-warn);
@@ -2690,6 +2692,9 @@ button.maint-ranking-row:hover .maint-ranking-label { color: var(--t-text-strong
 .maint-cache-panel [data-part="write"] { --cache-part:#3EE0D0; }
 .maint-cache-panel [data-part="miss"],.maint-cache-panel [data-part="materials"] { --cache-part:var(--maint-token-series-1); }
 .maint-cache-panel [data-part="output"],.maint-cache-panel [data-part="system"] { --cache-part:#FFC258; }
+:root:not([data-theme="night"]):not([data-theme="walnut"]):not([data-theme="dark"]) .maint-cache-panel [data-part="write"] { --cache-part:color-mix(in srgb, #1599a5 58%, var(--t-text-strong)); }
+:root:not([data-theme="night"]):not([data-theme="walnut"]):not([data-theme="dark"]) .maint-cache-panel [data-part="output"],
+:root:not([data-theme="night"]):not([data-theme="walnut"]):not([data-theme="dark"]) .maint-cache-panel [data-part="system"] { --cache-part:var(--maint-token-series-3); }
 .maint-cache-panel [data-part="tools"] { --cache-part:var(--t-text-soft); }
 /* 总用量构成复用缓存拉链图，但分段是对话/插件/拓展，不是缓存四段；
    缺这三个映射时 SVG 的 currentColor 会退回黑色。 */

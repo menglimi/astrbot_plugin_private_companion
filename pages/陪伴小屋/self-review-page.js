@@ -291,7 +291,7 @@ window.CompanionSelfReviewPage = (() => {
         ? (data.sources.some(source=>source.next)||data.items.length||data.stopped.length ? `<div class="sr-more" data-self-review-autoscroll></div>` : "")
         : (data.sources.some(source=>source.next) ? `<div class="sr-more"><button class="button small" type="button" data-review-more ${data.loading?"disabled":""}>加载更多</button></div>` : ""))}`;
     syncAutoLoader();
-    window.lucide?.createIcons({nodes:root.querySelectorAll("[data-lucide]")});
+    { const _n = [...(root.querySelectorAll?.("[data-lucide]:not(svg)") || [])]; if (_n.length) window.lucide?.createIcons({nodes: _n, root: {querySelectorAll: s => (s === "[data-lucide]" ? _n : [])}, attrs: {"aria-hidden": "true"}}); }
     restoreView(view);
   }
   let loadGeneration = 0;
