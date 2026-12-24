@@ -362,9 +362,12 @@ window.CompanionMemoryPage = (() => {
     const byState = data?.overview?.local?.reflections?.by_state;
     if (!byState || typeof byState !== "object") return null;
     return Object.entries(byState).reduce(
-      (sum, [key, value]) => sum + (["complete", "empty"].includes(key) ? 0 : Math.max(0, Number(value) || 0)),
+      (sum, [key, value]) => sum + (["complete", "empty", "abandoned"].includes(key) ? 0 : Math.max(0, Number(value) || 0)),
       0,
     );
+  }
+  function isNarrowReflectionViewport() {
+    return Boolean(window.matchMedia?.("(max-width: 880px)")?.matches);
   }
   function syncPendingCount(listed = null) {
     if (!data) return;
@@ -719,11 +722,10 @@ window.CompanionMemoryPage = (() => {
   }
 
   function reflectionViewsInnerMarkup() {
-    const byState = data.overview?.local?.reflections?.by_state || {};
-    const pendingCount = Object.entries(byState).reduce((sum, [key, value]) =>
-      sum + (["complete", "empty"].includes(key) ? 0 : Number(value) || 0), 0);
+    const pendingCount = pendingReflectionCount();
+    const totalCount = data.overview ? num(data.overview.local?.reflections?.total || 0) : "—";
     return `<button type="button" data-reflection-view="pending" aria-pressed="${!data.history}">待处理 <b>${num(pendingCount)}</b></button>
-      <button type="button" data-reflection-view="history" aria-pressed="${data.history}">全部批次 <b>${num(data.overview?.local?.reflections?.total || 0)}</b></button>`;
+      <button type="button" data-reflection-view="history" aria-pressed="${data.history}">全部批次 <b>${totalCount}</b></button>`;
   }
 
   function reflectionListBarInnerMarkup() {
@@ -1423,7 +1425,8 @@ window.CompanionMemoryPage = (() => {
         data.items = listed.items; data.next = listed.next_cursor || null;
         data.overview = overviewResult.status === "fulfilled" ? overviewResult.value : null;
         syncPendingCount(listed);
-        data.detail = detail || listed.items.find(item => item.batch_id === data.detailId) || listed.items[0] || null;
+        const matchedDetail = detail || listed.items.find(item => item.batch_id === data.detailId) || null;
+        data.detail = matchedDetail || (isNarrowReflectionViewport() ? null : (listed.items[0] || null));
         data.detailId = data.detail?.batch_id || null;
         notice(overviewResult.status === "rejected" ? "整理批次已读取；全量状态统计暂不可用。" : "",
           overviewResult.status === "rejected");
@@ -1504,6 +1507,9 @@ window.CompanionMemoryPage = (() => {
       } else if (targetId && listed.items.some(item => item.batch_id === targetId)) {
         data.detail = listed.items.find(item => item.batch_id === targetId);
         data.detailId = targetId;
+      } else if (isNarrowReflectionViewport()) {
+        data.detail = null;
+        data.detailId = null;
       } else {
         const fallback = listed.items[Math.min(prevIndex, Math.max(0, listed.items.length - 1))] || null;
         data.detail = fallback;

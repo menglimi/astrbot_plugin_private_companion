@@ -191,15 +191,63 @@
   background: var(--t-surface-raised);
   color: var(--t-text);
   box-shadow: var(--t-shadow-lift);
+  opacity: 0;
+  transform: translate3d(0, 10px, 0) scale(.975);
+  transition: opacity var(--motion-dur-exit, 140ms) var(--motion-ease-in, ease-in),
+    transform var(--motion-dur-exit, 140ms) var(--motion-ease-in, ease-in),
+    display var(--motion-dur-exit, 140ms) allow-discrete,
+    overlay var(--motion-dur-exit, 140ms) allow-discrete;
 }
 
 .ep-dialog[open] {
   display: flex;
   flex-direction: column;
+  opacity: 1;
+  transform: translate3d(0, 0, 0) scale(1);
+  transition: opacity var(--motion-dur-enter, 180ms) var(--motion-ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
+    transform var(--motion-dur-enter, 180ms) var(--motion-ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
+    display var(--motion-dur-enter, 180ms) allow-discrete,
+    overlay var(--motion-dur-enter, 180ms) allow-discrete;
+}
+
+.ep-dialog[data-ep-searchable="true"] {
+  height: min(520px, 72dvh);
+  min-height: min(440px, 68dvh);
+}
+
+.ep-dialog[data-ep-searchable="true"] .ep-sheet {
+  flex: 1 1 auto;
+  height: 100%;
+  min-height: 0;
+}
+
+.ep-dialog[data-ep-searchable="true"] .ep-list {
+  flex: 1 1 auto;
 }
 
 .ep-dialog::backdrop {
   background: var(--scrim);
+  opacity: 0;
+  transition: opacity var(--motion-dur-exit, 140ms) var(--motion-ease-in, ease-in),
+    display var(--motion-dur-exit, 140ms) allow-discrete,
+    overlay var(--motion-dur-exit, 140ms) allow-discrete;
+}
+
+.ep-dialog[open]::backdrop {
+  opacity: 1;
+  transition: opacity var(--motion-dur-enter, 180ms) var(--motion-ease-out, ease-out),
+    display var(--motion-dur-enter, 180ms) allow-discrete,
+    overlay var(--motion-dur-enter, 180ms) allow-discrete;
+}
+
+@starting-style {
+  .ep-dialog[open] {
+    opacity: 0;
+    transform: translate3d(0, 10px, 0) scale(.975);
+  }
+  .ep-dialog[open]::backdrop {
+    opacity: 0;
+  }
 }
 
 .ep-sheet {
@@ -697,10 +745,30 @@
       overlay var(--motion-dur-drawer-in, 260ms) allow-discrete;
   }
 
+  .ep-dialog[data-ep-searchable="true"] {
+    height: min(72dvh, 540px);
+    min-height: min(62dvh, 460px);
+  }
+
+  .ep-dialog::backdrop {
+    transition: opacity var(--motion-dur-drawer-out, 220ms) var(--motion-ease-in, ease-in),
+      display var(--motion-dur-drawer-out, 220ms) allow-discrete,
+      overlay var(--motion-dur-drawer-out, 220ms) allow-discrete;
+  }
+
+  .ep-dialog[open]::backdrop {
+    transition: opacity var(--motion-dur-drawer-in, 260ms) var(--motion-ease-out, ease-out),
+      display var(--motion-dur-drawer-in, 260ms) allow-discrete,
+      overlay var(--motion-dur-drawer-in, 260ms) allow-discrete;
+  }
+
   @starting-style {
     .ep-dialog[open] {
       opacity: 0;
       transform: translate3d(0, 100%, 0);
+    }
+    .ep-dialog[open]::backdrop {
+      opacity: 0;
     }
   }
 
@@ -732,7 +800,8 @@
   }
 
   .ep-search-clear {
-    min-height: 36px;
+    min-height: 44px;
+    min-width: 44px;
     padding: 0 var(--sp-3);
   }
 
@@ -765,10 +834,12 @@ body.reduce-motion .ep-dialog {
 }
 
 :root[data-motion="off"] .ep-dialog,
+:root[data-motion="off"] .ep-dialog::backdrop,
 :root[data-motion="off"] .ep-dialog *,
 :root[data-motion="off"] .ep-trigger,
 :root[data-motion="off"] .ep-trigger *,
 body.reduce-motion .ep-dialog,
+body.reduce-motion .ep-dialog::backdrop,
 body.reduce-motion .ep-dialog *,
 body.reduce-motion .ep-trigger,
 body.reduce-motion .ep-trigger * {
@@ -778,6 +849,7 @@ body.reduce-motion .ep-trigger * {
 
 @media (prefers-reduced-motion: reduce) {
   .ep-dialog,
+  .ep-dialog::backdrop,
   .ep-dialog *,
   .ep-trigger,
   .ep-trigger * {

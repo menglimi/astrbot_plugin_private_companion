@@ -391,6 +391,7 @@
       subtitleEl.hidden = true;
     }
 
+    dlg.dataset.epSearchable = String(showSearch);
     searchBar.hidden = !showSearch;
     searchInput.value = '';
     searchInput.placeholder = options.searchPlaceholder || '搜索名称或说明…';

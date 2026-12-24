@@ -10468,6 +10468,18 @@ body.reduce-motion .laya-hub-switch-track::after{transition:none}
   .action-capability-icon{width:34px;height:34px}
   .action-capability-actions{grid-column:2/-1}
 }
+@media(max-width:760px),(pointer:coarse){
+  .action-page .button.small,
+  .action-qzone-scope .button.small,
+  .action-qzone-tile-metric.is-interactive,
+  .action-qzone-switch-item,
+  .action-qzone-policy-item,
+  .action-qzone-limit-chip,
+  .action-qzone-inline-link,
+  .action-qzone-field select,
+  .action-qzone-field input,
+  .action-qzone-field .ep-trigger{min-height:44px}
+}
 @media(max-width:380px){
   .action-qzone-head-main{grid-template-columns:34px minmax(0,1fr);gap:var(--sp-2)}
   .action-qzone-mark{width:34px;height:34px}
@@ -10934,10 +10946,15 @@ body.reduce-motion .action-qzone :is(.action-qzone-switch-item,.action-qzone-pol
 .cep-section--basic .cep-control[aria-checked=true] .cep-switch{background:var(--t-ok-ink)}
 .cep-section--sensitive .cep-control[aria-checked=true] .cep-switch{background:var(--t-risk-ink)}
 .cep-control[aria-checked=true] .cep-switch::after{transform:translateX(14px)}
+.cep-grants-body{display:grid;min-width:0;gap:var(--sp-4)}
+.cep-grants-body[hidden]{display:none}
 .cep-footer{justify-content:flex-end}
 .cep-footer span{margin-inline-end:auto;color:var(--t-accent-ink)}
 .cep-footer span:empty{display:none}
 .cep-permissions .cep-footer .button,.cep-permissions .cep-toolbar .button{min-height:40px}
+@media (max-width:760px),(pointer:coarse){
+  .cep-permissions .cep-footer .button,.cep-permissions .cep-toolbar .button{min-height:44px}
+}
 @media (hover:hover){
   .cep-control[aria-disabled=false]:hover{background:color-mix(in srgb,var(--t-accent) 6%,var(--cep-bg))}
 }
@@ -11514,7 +11531,7 @@ body.reduce-motion .cep-ext-trigger{
 
 .cep-cap-field-switch {
   display: flex;
-  align-items: center;
+  align-items: start;
   justify-content: space-between;
   gap: var(--sp-3);
   width: 100%;
@@ -11529,6 +11546,10 @@ body.reduce-motion .cep-ext-trigger{
   text-align: start;
   cursor: pointer;
   scroll-margin-block: 6rem;
+}
+
+.cep-cap-field-switch > .cep-cap-switch-track {
+  margin-top: 2px;
 }
 
 .cep-cap-field-switch.is-changed {
@@ -12159,6 +12180,21 @@ body.reduce-motion .cep-ext-trigger{
 
   .cep-cap-strip-actions > * {
     flex: 1 1 auto;
+  }
+}
+
+@media (max-width: 760px), (pointer: coarse) {
+  .cep-cap-service-toggle,
+  .cep-cap-config-link,
+  .cep-cap-jump-btn,
+  .cep-cap-action-btn,
+  .cep-cap-form-btn,
+  .cep-cap-input,
+  .cep-cap-select,
+  .cep-cap-card .cep-cap-field .cep-cap-input-wrap input.cep-cap-input,
+  .cep-cap-card .cep-cap-field .cep-cap-input-wrap select.cep-cap-select,
+  .cep-cap-field .ep-trigger {
+    min-height: 44px;
   }
 }
 
@@ -21180,7 +21216,7 @@ body.reduce-motion .model-laya-advanced-fold[open]>:not(summary){animation:none!
 .ct-material-expand{display:inline-flex;align-items:center;gap:var(--sp-1);min-height:28px;padding:0 var(--sp-2);border:1px solid var(--t-line-firm);border-radius:var(--r-sm);background:var(--t-surface);color:var(--t-accent-ink);font:inherit;font-size:var(--fs-micro);font-weight:600;white-space:nowrap;cursor:pointer;transition:background var(--dur-fast) ease,border-color var(--dur-fast) ease,color var(--dur-fast) ease}
 .ct-material-expand:hover,.ct-material-expand[aria-expanded="true"]{border-color:var(--t-accent);background:var(--t-accent-quiet);color:var(--t-accent-ink)}
 .ct-material-expand:focus-visible{outline:2px solid var(--t-focus);outline-offset:2px}
-.external-url-dialog{max-width:min(480px,calc(100vw - var(--sp-6)));width:100%;padding:0;border:1px solid var(--t-line-firm);border-radius:var(--r-md);background:var(--t-surface);color:var(--t-text);box-shadow:var(--t-shadow-lift,var(--t-shadow))}
+.external-url-dialog{max-width:min(480px,calc(100vw - var(--sp-6)));width:100%;padding:0;border:1px solid var(--t-line-firm);border-radius:var(--r-lg);background:var(--t-surface-raised);color:var(--t-text);box-shadow:var(--t-shadow-lift,var(--t-shadow))}
 .external-url-dialog::backdrop{background:var(--scrim)}
 .external-url-dialog-card{display:grid;gap:var(--sp-3);padding:var(--sp-4)}
 .external-url-dialog-card header{display:flex;align-items:center;justify-content:space-between;gap:var(--sp-2)}

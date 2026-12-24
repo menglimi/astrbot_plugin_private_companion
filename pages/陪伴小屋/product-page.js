@@ -1638,6 +1638,22 @@ window.CompanionProduct = (() => {
   function executorLabel(plan) {
     return plan.executor_is_current ? "当前私聊窗口" : "同一角色的其他私聊窗口";
   }
+  function hydrateLucide(root = document) {
+    if (!root || typeof window === "undefined" || typeof window.lucide?.createIcons !== "function") return;
+    const pending = root.querySelectorAll?.("i[data-lucide], span[data-lucide]");
+    if (pending && !pending.length) return;
+    try {
+      const hasRendered = Boolean(root.querySelectorAll?.("svg[data-lucide]")?.length);
+      if (hasRendered && pending?.length) {
+        window.lucide.createIcons({
+          root: { querySelectorAll: sel => (sel === "[data-lucide]" ? pending : []) },
+          attrs: { "aria-hidden": "true" },
+        });
+      } else {
+        window.lucide.createIcons({ root, attrs: { "aria-hidden": "true" } });
+      }
+    } catch (_) {}
+  }
   function renderScope(fallbackRole = "陪伴") {
     notifyScope();
     const root = document.getElementById("stageRole"); if(!root) return;
@@ -1662,9 +1678,11 @@ window.CompanionProduct = (() => {
           },
         });
       }
+      hydrateLucide(root);
       return;
     }
     root.innerHTML = `<h2 class="stage-role-title"><i data-lucide="house" aria-hidden="true"></i><span>${e(currentLabel)}的小屋</span></h2>`;
+    hydrateLucide(root);
   }
   const empty = text => `<div class="product-empty">${e(text)}</div>`;
   function unavailable(name) {return loading?"正在读取…":failures[name] || (!catalog?notice:!role()?.[name+"_api"]?"当前角色尚未提供这个工作区":"尚无记录");}

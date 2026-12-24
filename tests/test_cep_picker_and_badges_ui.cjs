@@ -825,6 +825,166 @@ test("Chromium E2E: 行动页待确认导引条、<=4 自适应卡片、>4 底�
     const dlgTransition = await page.locator("#companionEntityPickerDialog").evaluate(el => getComputedStyle(el).transitionDuration);
     assert.equal(dlgTransition, "0s", "data-motion=off 时抽屉必须 0s 瞬时呈现");
     await page.keyboard.press("Escape");
+    await page.evaluate(() => { delete document.documentElement.dataset.motion; });
+  });
+
+  await t.test("Wave 9 回归：Bottom Sheet 滑入动效不被覆写、可搜索抽屉零跳动、冷启即现行动角标、切换角色保留图标、弹窗圆角无双焦点框与条纹隔离", async () => {
+    // 1. 静态门禁：page-motion.css :where() 排除 .ep-dialog 且无 !important、Lucide 点击防护、入场 Toast 门控、自我聚焦态背景隔离
+    const motionCss = stripComments(readPage("page-motion.css"));
+    assert.match(motionCss, /:where\(dialog:not\(#detailDialog\):not\(\.detail-dialog\):not\(#searchDialog\):not\(\.ep-dialog\)\)/);
+    assert.doesNotMatch(motionCss, /:where\(dialog:not\(#detailDialog\):not\(\.detail-dialog\):not\(#searchDialog\):not\(\.ep-dialog\)\)[\s\S]{0,400}transition-duration:[^;]*!important/);
+    const stylesCss = stripComments(readPage("styles.css"));
+    assert.match(stylesCss, /button>svg\[data-lucide\][^}]*pointer-events:none/);
+    assert.match(stylesCss, /\[data-directory-search\]::-webkit-search-cancel-button/);
+    assert.match(stylesCss, /\[data-native-search\]::-webkit-search-cancel-button/);
+    assert.match(stylesCss, /\.external-url-dialog\{[^}]*border-radius:var\(--r-lg\)/);
+    assert.match(stylesCss, /dialog\{[^}]*border-radius:var\(--r-lg\)/);
+    const entranceCss = stripComments(readPage("entrance.css"));
+    assert.match(entranceCss, /body\.is-entrance:not\(\.entrance-reveal\)\s+#toast\s*\{[^}]*opacity:\s*0/);
+    const shellCss = stripComments(readPage("shell.css"));
+    assert.match(shellCss, /#homeShell:has\(#self-panel-questionnaire:not\(\[hidden\]\)\)\s*\{[^}]*background-image:\s*none/);
+    const navCss = stripComments(readPage("navigation.css"));
+    assert.match(navCss, /@media\(min-width:761px\)\{\.navigation-dialog\{inset:0;margin:auto\}\}/);
+
+    // 2. 移动端 Bottom Sheet 滑入时长(260ms/220ms)与可搜索抽屉稳定高度（打字零纵向跳动）+ 清空按钮 >=44px
+    await page.setViewportSize({width: 390, height: 844});
+    await page.emulateMedia({reducedMotion: "no-preference"});
+    await page.evaluate(() => {
+      document.documentElement.dataset.theme = "night";
+      document.documentElement.dataset.motion = "full";
+      document.body.classList.remove("reduce-motion");
+    });
+    await page.evaluate(() => fetch("/test-mode?mode=many"));
+    await page.evaluate(() => window.navigate("manage", "action"));
+    await page.waitForSelector("[data-cep-ext-trigger]");
+    await page.evaluate(() => {
+      document.documentElement.dataset.motion = "full";
+      document.body.classList.remove("reduce-motion");
+    });
+
+    const closedMotion = await page.evaluate(() => {
+      const d = document.getElementById("companionEntityPickerDialog");
+      if (!d) return null;
+      const cs = getComputedStyle(d);
+      return {transform: cs.transform, dur: cs.transitionDuration};
+    });
+    await page.locator("[data-cep-ext-trigger]").click();
+    const dlg = page.locator("#companionEntityPickerDialog[open]");
+    await dlg.waitFor({state: "visible"});
+    await page.waitForTimeout(360);
+    const sheetCheck = await page.evaluate(() => {
+      const d = document.getElementById("companionEntityPickerDialog");
+      const bar = d.querySelector("[data-ep-search-bar]");
+      const cs = getComputedStyle(d);
+      return {
+        searchable: d.dataset.epSearchable,
+        dur: cs.transitionDuration,
+        barTopBefore: Math.round(bar.getBoundingClientRect().top),
+      };
+    });
+    assert.equal(sheetCheck.searchable, "true");
+    assert.match(sheetCheck.dur, /0\.26s/, `移动端 Bottom Sheet 打开过渡应为 0.26s，实际 ${sheetCheck.dur}`);
+    if (closedMotion) assert.match(closedMotion.dur, /0\.22s/, `移动端关闭过渡应为 0.22s，实际 ${closedMotion.dur}`);
+
+    const searchInput = dlg.locator("[data-ep-search]");
+    await searchInput.fill("完全不存在的词");
+    await page.waitForTimeout(60);
+    const afterFilter = await page.evaluate(() => {
+      const d = document.getElementById("companionEntityPickerDialog");
+      const bar = d.querySelector("[data-ep-search-bar]");
+      const clearBtn = d.querySelector("[data-ep-clear]");
+      return {
+        barTopAfter: Math.round(bar.getBoundingClientRect().top),
+        clearH: Math.round(clearBtn.getBoundingClientRect().height),
+      };
+    });
+    assert.ok(Math.abs(afterFilter.barTopAfter - sheetCheck.barTopBefore) <= 2,
+      `可搜索抽屉过滤时搜索条不得跳动: before=${sheetCheck.barTopBefore}, after=${afterFilter.barTopAfter}`);
+    assert.ok(afterFilter.clearH >= 44, `移动端抽屉清空按钮触区应 >= 44px，实际 ${afterFilter.clearH}`);
+    await page.keyboard.press("Escape");
+    await page.waitForFunction(() => !document.getElementById("companionEntityPickerDialog")?.open);
+
+    // 3. 移动端导航角标不压住播放图标，且顶栏角色选择器切换后保留 house + chevron-down 图标 + >=44px 触控高度
+    await page.evaluate(() => window.navigate("life", "home"));
+    await page.waitForSelector(".stage-role-picker.is-ep-enhanced");
+    await page.locator(".stage-role-picker.is-ep-enhanced").click();
+    await dlg.waitFor({state: "visible"});
+    await dlg.locator("[data-ep-option]").filter({hasText: "日奈"}).click();
+    await page.waitForFunction(() => !document.getElementById("companionEntityPickerDialog")?.open);
+    await page.waitForFunction(() => window.CompanionProduct.role()?.role_id === "hina");
+    const homeChecks = await page.evaluate(() => {
+      const picker = document.querySelector("#stageRole .stage-role-picker");
+      const houseSvg = picker?.querySelector('svg[data-lucide="house"]');
+      const caretSvg = picker?.querySelector('svg[data-lucide="chevron-down"]');
+      const pickerRect = picker?.getBoundingClientRect();
+      const overlayBtn = document.querySelector(".stage-overlay-button");
+      const overlayRect = overlayBtn?.getBoundingClientRect();
+      const afterCs = overlayBtn ? getComputedStyle(overlayBtn, "::after") : null;
+      const overlayHitH = overlayRect ? Math.round(overlayRect.height + Math.abs(parseFloat(afterCs?.top || "0") || 0) + Math.abs(parseFloat(afterCs?.bottom || "0") || 0)) : 0;
+      const overlayHitW = overlayRect ? Math.round(overlayRect.width + Math.abs(parseFloat(afterCs?.left || "0") || 0) + Math.abs(parseFloat(afterCs?.right || "0") || 0)) : 0;
+      return {
+        hasHouseSvg: Boolean(houseSvg),
+        hasCaretSvg: Boolean(caretSvg),
+        pickerH: pickerRect ? Math.round(pickerRect.height) : 0,
+        overlayHitH,
+        overlayHitW,
+      };
+    });
+    assert.equal(homeChecks.hasHouseSvg, true, "切换角色后顶栏必须保留 house 图标");
+    assert.equal(homeChecks.hasCaretSvg, true, "切换角色后顶栏必须保留 chevron-down 图标");
+    assert.ok(homeChecks.pickerH >= 44, `移动端顶栏角色选择器高度应 >= 44px，实际 ${homeChecks.pickerH}`);
+    assert.ok(homeChecks.overlayHitH >= 44 && homeChecks.overlayHitW >= 44,
+      `移动端舞台重置按钮 ::after 触控热区应 >= 44×44px，实际 ${homeChecks.overlayHitW}×${homeChecks.overlayHitH}`);
+
+    // 4. 切回和纱 + 校验首页冷启兜底拉取「行动」角标（即使 CompanionCepAuthorization 尚未加载）
+    await page.evaluate(async () => {
+      await fetch("/test-mode?mode=cards");
+      const saved = window.CompanionCepAuthorization;
+      window.CompanionCepAuthorization = undefined;
+      try {
+        window.CompanionProduct.choose("priv-kazusa", "kazusa");
+        await window.refreshCepPendingBadge?.(true);
+      } finally {
+        window.CompanionCepAuthorization = saved;
+      }
+    });
+    await page.waitForFunction(() => {
+      const b = document.querySelector('#shellNav [data-shell-section="action"] .shell-cep-badge');
+      return b && b.textContent.trim() === "1";
+    });
+    const badgeClearance = await page.evaluate(() => {
+      const link = document.querySelector('#shellNav [data-shell-section="action"]');
+      const icon = link?.querySelector("svg");
+      const badge = link?.querySelector(".shell-cep-badge");
+      if (!icon || !badge) return null;
+      const ir = icon.getBoundingClientRect();
+      const br = badge.getBoundingClientRect();
+      const overlapW = Math.max(0, Math.min(ir.right, br.right) - Math.max(ir.left, br.left));
+      const overlapH = Math.max(0, Math.min(ir.bottom, br.bottom) - Math.max(ir.top, br.top));
+      return {overlapArea: Math.round(overlapW * overlapH), badgeRight: Math.round(br.right), linkRight: Math.round(link.getBoundingClientRect().right)};
+    });
+    assert.ok(badgeClearance && badgeClearance.overlapArea <= 8,
+      `移动端行动角标不应压住图标: ${JSON.stringify(badgeClearance)}`);
+
+    // 5. .config-path-dialog 圆角(--r-lg=16px)且无双焦点框冲突 + #navigationDialog 桌面端垂直居中
+    await page.setViewportSize({width: 1440, height: 900});
+    const dialogChecks = await page.evaluate(() => {
+      window.showConfigPath({label: "示例设置"}, "runtime.demo", "示例说明");
+      const cp = document.querySelector(".config-path-dialog");
+      const cpRadius = cp ? parseFloat(getComputedStyle(cp).borderTopLeftRadius) : 0;
+      const labelHighlight = Boolean(cp?.querySelector("label.is-search-target"));
+      cp?.close();
+
+      const nav = document.getElementById("navigationDialog");
+      nav?.showModal?.();
+      const nr = nav?.getBoundingClientRect();
+      const centerDiff = nr ? Math.abs((nr.top + nr.bottom) / 2 - window.innerHeight / 2) : 999;
+      nav?.close?.();
+      return {cpRadius, labelHighlight, centerDiff: Math.round(centerDiff)};
+    });
+    assert.equal(dialogChecks.cpRadius, 16, `.config-path-dialog 圆角应为 --r-lg (16px)，实际 ${dialogChecks.cpRadius}`);
+    assert.equal(dialogChecks.labelHighlight, false, ".config-path-dialog 打开聚焦时不应叠加 label.is-search-target 双焦点框");
+    assert.ok(dialogChecks.centerDiff <= 20, `桌面端 #navigationDialog 应垂直居中，偏差 ${dialogChecks.centerDiff}px`);
   });
 
   assert.deepEqual(errors, [], `不应有未捕获页面错误: ${errors.join("; ")}`);

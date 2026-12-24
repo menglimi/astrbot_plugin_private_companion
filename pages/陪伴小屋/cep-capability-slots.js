@@ -452,10 +452,20 @@
     if (typeof window === "undefined") return;
     try {
       if (typeof window.lucide?.createIcons === "function") {
-        window.lucide.createIcons({ attrs: { "aria-hidden": "true" } });
+        const scope = container || document;
+        const pending = scope?.querySelectorAll?.("i[data-lucide], span[data-lucide]");
+        if (pending && !pending.length && scope?.querySelectorAll?.("svg[data-lucide]")?.length) return;
+        const hasRendered = Boolean(scope?.querySelectorAll?.("svg[data-lucide]")?.length);
+        if (hasRendered && pending?.length) {
+          window.lucide.createIcons({
+            root: { querySelectorAll: sel => (sel === "[data-lucide]" ? pending : []) },
+            attrs: { "aria-hidden": "true" },
+          });
+          return;
+        }
+        window.lucide.createIcons({ root: scope, attrs: { "aria-hidden": "true" } });
       }
     } catch {}
-    void container;
   }
 
   function buildServiceToggle(svc, panel, options) {
@@ -908,6 +918,13 @@
             applyFieldDraftChange(card, panel, field, select.value, fieldWrap);
           });
           fieldWrap.append(select);
+          if (typeof window !== "undefined" && typeof window.CompanionEntityPicker?.enhanceSelect === "function") {
+            window.CompanionEntityPicker.enhanceSelect(select, {
+              block: true,
+              title: field.label || "选择选项",
+              subtitle: field.description || "",
+            });
+          }
         } else {
           hasEditable = true;
           const inputWrap = el("div", "cep-cap-input-wrap");
@@ -1005,6 +1022,20 @@
           if (action.confirm) {
             draft.confirmActionId = action.id;
             renderAllMounted();
+            const targetPanelId = panel.panel_id;
+            if (typeof requestAnimationFrame === "function") {
+              requestAnimationFrame(() => {
+                const selector = `[data-cep-panel="${typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(targetPanelId) : targetPanelId}"] .cep-cap-confirm`;
+                const confirmBox = document.querySelector?.(selector) || document.querySelector?.(".cep-cap-confirm");
+                if (!confirmBox) return;
+                const reduced = document.documentElement?.dataset?.motion === "off"
+                  || document.body?.classList?.contains?.("reduce-motion")
+                  || Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
+                confirmBox.scrollIntoView?.({ behavior: reduced ? "auto" : "smooth", block: "nearest" });
+                const focusTarget = confirmBox.querySelector?.("[data-cep-confirm-cancel], button");
+                focusTarget?.focus?.({ preventScroll: true });
+              });
+            }
             return;
           }
           void executePanelAction(panel, action, options);

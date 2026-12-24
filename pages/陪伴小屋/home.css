@@ -268,7 +268,7 @@
      「角色地点未设置 · 正在读取天气设置…」要折成三行，
      右侧「20:25 / 10月17日星期六 / Asia/Shanghai · 夜间」也各占一行。 */
   .home-environment{
-    grid-template-columns:24px minmax(0,1fr) 40px;
+    grid-template-columns:24px minmax(0,1fr) 44px;
     grid-template-areas:"icon copy refresh" "clock clock clock";
     align-items:center;gap:var(--sp-1) var(--sp-2);
     width:100%;min-width:0;min-height:0;padding:var(--sp-2) var(--sp-3);
@@ -296,7 +296,8 @@
   }
   .home-environment-clock > *{white-space:nowrap}
   .home-environment-clock time{font-size:var(--fs-lead)}
-  .home-environment-refresh{grid-area:refresh;width:40px;height:40px}
+  .home-environment-refresh{grid-area:refresh;width:44px;height:44px;min-width:44px;min-height:44px}
+  .home-side-action{min-height:44px}
   .home-stage-side{grid-template-columns:minmax(0,1fr)}
   .room-doors{grid-template-columns:repeat(2,minmax(0,1fr))}
   .room-doors button+button{padding-left:0}

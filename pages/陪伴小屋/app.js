@@ -9,7 +9,20 @@ const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const escapeHTML = v => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const I = name => `<i data-lucide="${name}" aria-hidden="true"></i>`;
-const icons = (root=document) => window.lucide?.createIcons({root,attrs:{'aria-hidden':'true'}});
+const icons = (root=document) => {
+  if(!root||typeof window.lucide?.createIcons!=='function')return;
+  const pending=root.querySelectorAll?.('i[data-lucide], span[data-lucide]');
+  if(pending&&!pending.length&&root.querySelectorAll?.('svg[data-lucide]')?.length)return;
+  const hasRendered=Boolean(root.querySelectorAll?.('svg[data-lucide]')?.length);
+  if(hasRendered&&pending?.length){
+    window.lucide.createIcons({
+      root:{querySelectorAll:sel=>sel==='[data-lucide]'?pending:[]},
+      attrs:{'aria-hidden':'true'},
+    });
+    return;
+  }
+  window.lucide.createIcons({root,attrs:{'aria-hidden':'true'}});
+};
 const configSnapshot = window.companionConfigSnapshot || {
   version: 'preview-only',
   capturedAt: '',
@@ -720,6 +733,7 @@ function integrationStateCopy(id){
 }
 async function probeHost(){
   await product.connect(onProductChanged);
+  void refreshCepPendingBadge(false);
   void window.CompanionBrandIcon?.load?.();
   /* 旧版配置识别不应要求用户先找到「开始使用」。接入主页面后先轻量只读探测；
      仅在检测到未配置的旧版资料时才按需加载 setup 分包弹出接续确认。 */
@@ -2321,6 +2335,31 @@ function enhanceEntityPickers(container=document){
       },
     });
   }
+  for(const topicSelect of container.querySelectorAll('select[data-qzone-topic="publish"]')){
+    picker.enhanceSelect(topicSelect,{
+      title:'选择说说主题',
+      subtitle:'先决定这条说说在讲什么主题',
+      block:true,
+      triggerAttr:'data-qzone-topic-trigger',
+      searchPlaceholder:'搜索主题…',
+    });
+  }
+  for(const sceneSelect of container.querySelectorAll('select[data-qzone-scene="publish"]')){
+    picker.enhanceSelect(sceneSelect,{
+      title:'选择说说场景',
+      subtitle:'只列出当前主题放行的场景',
+      block:true,
+      triggerAttr:'data-qzone-scene-trigger',
+      searchPlaceholder:'搜索场景…',
+    });
+  }
+  for(const choiceSelect of container.querySelectorAll('select[data-all-feature-choice]')){
+    picker.enhanceSelect(choiceSelect,{
+      title:choiceSelect.getAttribute('aria-label')||'筛选功能',
+      compact:true,
+      block:true,
+    });
+  }
 }
 function updateRoleContext(){
   const host=$('#shellPanel');
@@ -2912,6 +2951,35 @@ function applyCepPendingBadge(detail){
   }
   syncActionCepCallout(info);
 }
+function summarizeCepPermissionsFallback(data){
+  const extensions=Array.isArray(data?.extensions)?data.extensions:[];
+  const titles=typeof nativePluginTitles==='function'?nativePluginTitles():{};
+  const pendingExtensions=extensions.filter(row=>Boolean(
+    row?.needs_review
+    || (row?.connected&&Array.isArray(row?.requested)&&row.requested.length&&(!Array.isArray(row?.granted)||!row.granted.length)&&row?.decision_recorded!==true)
+  ));
+  const pendingCount=typeof data?.pending_count==='number'
+    ?Math.max(0,data.pending_count)
+    :pendingExtensions.length;
+  const grantedCount=extensions.reduce(
+    (sum,row)=>sum+(Array.isArray(row?.granted)?row.granted.length:0),
+    0,
+  );
+  const needsAttention=pendingCount>0;
+  const pendingExtensionNames=pendingExtensions.map(row=>{
+    const id=String(row?.extension_id||'');
+    return String(row?.display_name||row?.extension_name||row?.title||titles[id]||id||'外部扩展').trim();
+  });
+  return {
+    connectedCount:extensions.filter(row=>Boolean(row?.connected)).length,
+    grantedCount,
+    pendingCount,
+    needsAttention,
+    pendingExtensionIds:pendingExtensions.map(row=>row.extension_id),
+    pendingExtensionNames,
+    label:needsAttention?(pendingCount===1?'1 个扩展待确认':`${pendingCount} 个扩展待确认`):'',
+  };
+}
 async function refreshCepPendingBadge(force=false){
   const target=currentPermissionTarget();
   const key=target?`${target.target_id}:${target.bot_id}:${target.role_id}`:'';
@@ -2921,14 +2989,19 @@ async function refreshCepPendingBadge(force=false){
     return;
   }
   if(!force&&key===cepPendingBadgeScope)return;
-  if(typeof window.CompanionCepAuthorization?.readPendingBadge!=='function')return;
   cepPendingBadgeScope=key;
   const seq=++cepPendingBadgeSeq;
   try{
-    const summary=await window.CompanionCepAuthorization.readPendingBadge({
-      api:(method,path,body)=>product.request(method,path,body),
-      getTarget:currentPermissionTarget,
-    });
+    let summary=null;
+    if(typeof window.CompanionCepAuthorization?.readPendingBadge==='function'){
+      summary=await window.CompanionCepAuthorization.readPendingBadge({
+        api:(method,path,body)=>product.request(method,path,body),
+        getTarget:currentPermissionTarget,
+      });
+    }else{
+      const data=await product.request('GET','integration/permissions',target);
+      summary=summarizeCepPermissionsFallback(data);
+    }
     if(seq!==cepPendingBadgeSeq)return;
     if(summary)applyCepPendingBadge(summary);
   }catch{}
@@ -4671,7 +4744,7 @@ function qzoneSyncPublishSelection(){
   const topics=qzoneTopicTopics();
   if(!topics.length){qzoneState.publishTopic='';qzoneState.publishScene='';return;}
   let topic=topics.find(item=>item.id===qzoneState.publishTopic);
-  if(!topic&&topics.length===1)topic=topics[0];
+  if(!topic)topic=topics[0];
   qzoneState.publishTopic=topic?topic.id:'';
   const scenes=topic?topic.scenes:[];
   qzoneState.publishScene=scenes.includes(qzoneState.publishScene)?qzoneState.publishScene:(scenes[0]||'');
@@ -5744,7 +5817,8 @@ function paintQzone(){
     mountQzoneConfigEditor();
   }
   syncQzoneAlbumAutoLoader();
-  icons();
+  enhanceEntityPickers(host);
+  icons(host);
 }
 /* 挂载：面板每次重画都会走这里，所以这里不无条件重读——只有第一次、
  * 上次读失败、或上次读已超过一分钟才拉一次状态，免得来回切分区时反复请求。 */
@@ -5762,7 +5836,7 @@ function mountQzoneSection(){
 function qzoneConfigUnavailable(host){
   if(!host?.isConnected)return;
   host.innerHTML=`<p class="config-editors-hint">${I('info')}<span>QQ 空间的开关与节流还没有接到配置工作台，暂时不能在这里修改；上面的状态行显示的是当前生效的值。</span></p>`;
-  icons();
+  icons(host);
 }
 /* 字数只更新计数，不重画：重画会把光标位置丢掉。顺带把发送按钮的可用态
  * 跟着正文走，空正文不会点出一个必然失败的请求。 */
@@ -5814,7 +5888,18 @@ function qzoneClick(el){
   }
   if(action==='install'){qzoneStart('install',()=>qzoneConfigure(true));return;}
   if(action==='authorize'){qzoneStart('authorize',()=>qzoneConfigure(true));return;}
-  if(action==='disable'){qzoneState.confirmDisable=true;paintQzone();return;}
+  if(action==='disable'){
+    qzoneState.confirmDisable=true;
+    paintQzone();
+    requestAnimationFrame(()=>{
+      const box=document.querySelector('#actionQzoneBody .action-qzone-danger.is-confirming');
+      if(!box)return;
+      const reduced=state.reduceMotion||document.documentElement?.dataset?.motion==='off'||Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches);
+      box.scrollIntoView?.({behavior:reduced?'auto':'smooth',block:'nearest'});
+      box.querySelector('[data-qzone-action="disable-cancel"], button')?.focus?.({preventScroll:true});
+    });
+    return;
+  }
   if(action==='disable-cancel'){qzoneState.confirmDisable=false;paintQzone();return;}
   if(action==='disable-confirm'){qzoneStart('disable',()=>qzoneConfigure(false));return;}
   if(action==='refresh-status'){qzoneStart('status',()=>qzoneLoadStatus({busyPaint:true}));return;}
@@ -5901,8 +5986,18 @@ function qzoneClick(el){
     const id=el.dataset.qzoneSuggestion;
     if(!id)return;
     qzoneState.suggestionReceiptFor='';
-    qzoneState.suggestionConfirmFor=qzoneState.suggestionConfirmFor===id?'':id;
+    const opening=qzoneState.suggestionConfirmFor!==id;
+    qzoneState.suggestionConfirmFor=opening?id:'';
     paintQzone();
+    if(opening){
+      requestAnimationFrame(()=>{
+        const box=document.querySelector('#actionQzoneBody .action-qzone-suggestion-form.is-confirming');
+        if(!box)return;
+        const reduced=state.reduceMotion||document.documentElement?.dataset?.motion==='off'||Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches);
+        box.scrollIntoView?.({behavior:reduced?'auto':'smooth',block:'nearest'});
+        box.querySelector('[data-qzone-action="suggestion-dismiss-cancel"], button')?.focus?.({preventScroll:true});
+      });
+    }
     return;
   }
   if(action==='suggestion-dismiss-cancel'){
@@ -11139,7 +11234,7 @@ function showConfigPath(entry,path,message,related){
   dialog.showModal();
   const input=dialog.querySelector('input');
   input.focus({preventScroll:true});
-  applySearchHighlight(input);
+  input.select?.();
   return false;
 }
 async function openNearestWorkspaceForGlobalConfig(fallbackLocation,jump){

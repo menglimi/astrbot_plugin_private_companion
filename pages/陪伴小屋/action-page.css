@@ -890,6 +890,18 @@
   .action-capability-icon{width:34px;height:34px}
   .action-capability-actions{grid-column:2/-1}
 }
+@media(max-width:760px),(pointer:coarse){
+  .action-page .button.small,
+  .action-qzone-scope .button.small,
+  .action-qzone-tile-metric.is-interactive,
+  .action-qzone-switch-item,
+  .action-qzone-policy-item,
+  .action-qzone-limit-chip,
+  .action-qzone-inline-link,
+  .action-qzone-field select,
+  .action-qzone-field input,
+  .action-qzone-field .ep-trigger{min-height:44px}
+}
 @media(max-width:380px){
   .action-qzone-head-main{grid-template-columns:34px minmax(0,1fr);gap:var(--sp-2)}
   .action-qzone-mark{width:34px;height:34px}

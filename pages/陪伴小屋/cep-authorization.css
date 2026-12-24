@@ -429,10 +429,15 @@
 .cep-section--basic .cep-control[aria-checked=true] .cep-switch{background:var(--t-ok-ink)}
 .cep-section--sensitive .cep-control[aria-checked=true] .cep-switch{background:var(--t-risk-ink)}
 .cep-control[aria-checked=true] .cep-switch::after{transform:translateX(14px)}
+.cep-grants-body{display:grid;min-width:0;gap:var(--sp-4)}
+.cep-grants-body[hidden]{display:none}
 .cep-footer{justify-content:flex-end}
 .cep-footer span{margin-inline-end:auto;color:var(--t-accent-ink)}
 .cep-footer span:empty{display:none}
 .cep-permissions .cep-footer .button,.cep-permissions .cep-toolbar .button{min-height:40px}
+@media (max-width:760px),(pointer:coarse){
+  .cep-permissions .cep-footer .button,.cep-permissions .cep-toolbar .button{min-height:44px}
+}
 @media (hover:hover){
   .cep-control[aria-disabled=false]:hover{background:color-mix(in srgb,var(--t-accent) 6%,var(--cep-bg))}
 }

@@ -302,8 +302,10 @@
     status.id = 'cepPermissionStatus';
     const controls = new Map();
     const groupMeta = new Map();
+    const grantsBody = make(root, 'div', 'cep-grants-body');
+    grantsBody.hidden = true;
     for (const group of groups) {
-      const section = make(root, 'section', 'cep-section cep-section--' + group.id);
+      const section = make(grantsBody, 'section', 'cep-section cep-section--' + group.id);
       section.dataset.cepGroup = group.id;
       const sectionHead = make(section, 'div', 'cep-section-head');
       const titleWrap = make(sectionHead, 'div', 'cep-section-title');
@@ -340,7 +342,7 @@
         });
       }
     }
-    const footer = make(root, 'div', 'cep-footer');
+    const footer = make(grantsBody, 'div', 'cep-footer');
     const changes = make(footer, 'span');
     const revoke = button(footer, '全部取消');
     const reset = button(footer, '还原选择');
@@ -650,6 +652,9 @@
       const missingRecommended = recommended.filter(key => !draft.has(key));
       chooser.disabled = pending || blocked || !snapshot?.extensions.length;
       reload.disabled = pending || !target;
+      const hasEntry = Boolean(entry && snapshot?.extensions?.length);
+      grantsBody.hidden = !entry;
+      recommend.hidden = !hasEntry;
       recommend.disabled = unavailable || !entry?.connected || !missingRecommended.length;
       const needsReview = Boolean(entry && isEntryNeedsReview(entry));
       save.textContent = needsReview && !draft.size ? '暂不授权' : '保存授权';
