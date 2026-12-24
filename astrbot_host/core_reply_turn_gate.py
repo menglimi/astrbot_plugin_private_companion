@@ -1327,6 +1327,11 @@ def _reset_gate_for_steered_continuation(gate, *, trigger="steered_continuation"
     gate["emitted"] = False
     gate["failed"] = False
     gate["steered_continuations"] = gate.get("steered_continuations", 0) + 1
+    try:
+        from .core_reply_idempotency import reset_core_reply_continuation_state
+        reset_core_reply_continuation_state(gate.get("event"))
+    except Exception:
+        logger.debug("[CompanionV2] 追发续跑清理交付账本失败", exc_info=True)
     logger.info(
         "[CompanionV2] 工具轮文本闸门随追发续跑重置 trigger=%s seq=%s continuations=%s",
         trigger,

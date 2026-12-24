@@ -9,6 +9,7 @@ import inspect
 import json
 import logging
 import re
+import time
 
 from astrbot.api.web import request
 from companion_v2.adapters.astrbot.native import configured_default_persona_id, persona_instruction
@@ -28,6 +29,9 @@ from .persona_catalog import available_personas
 logger = logging.getLogger(__name__)
 PREFIX = "/astrbot_plugin_private_companion/persona-designer"
 MODEL_TIMEOUT = 120
+MAX_ACTIVE_JOBS = 2
+MAX_DRAINING_JOBS = 6
+DRAIN_TIMEOUT = MODEL_TIMEOUT + 30
 REQUEST_ID = re.compile(r"[a-f0-9]{32}\Z")
 
 
@@ -35,6 +39,13 @@ REQUEST_ID = re.compile(r"[a-f0-9]{32}\Z")
 class DesignJob:
     task: asyncio.Task
     stopped: asyncio.Event
+    stopped_at: float | None = None
+
+    def mark_stopped(self) -> None:
+        if not self.stopped.is_set():
+            self.stopped.set()
+        if self.stopped_at is None:
+            self.stopped_at = time.monotonic()
 
 
 class PersonaDesignerWebAPI:
@@ -42,13 +53,31 @@ class PersonaDesignerWebAPI:
         self.controller = controller
         self.store = DraftStore(controller.data_root)
         self.jobs: dict[tuple[str, str], DesignJob] = {}
+        self._expired_draining: set[asyncio.Task] = set()
         self.closed = False
 
     def close(self):
         self.closed = True
         for job in tuple(self.jobs.values()):
-            job.stopped.set()
+            job.mark_stopped()
             job.task.cancel()
+        for task in tuple(self._expired_draining):
+            task.cancel()
+
+    def _sweep_expired_draining(self) -> None:
+        now = time.monotonic()
+        for job_key, job in list(self.jobs.items()):
+            if not job.stopped.is_set() or job.stopped_at is None:
+                continue
+            if now - job.stopped_at >= DRAIN_TIMEOUT:
+                logger.warning(
+                    "[CompanionV2] 新的她已取消任务排空超时，释放阻塞槽位 request_id=%s",
+                    job_key[1][:8],
+                )
+                self.jobs.pop(job_key, None)
+                if not job.task.done():
+                    self._expired_draining.add(job.task)
+                    job.task.add_done_callback(self._expired_draining.discard)
 
     def routes(self):
         return [(PREFIX + suffix, self._safe(handler), methods, description) for suffix, handler, methods, description in (
@@ -289,10 +318,17 @@ class PersonaDesignerWebAPI:
         if type(identifier) is not str or not REQUEST_ID.fullmatch(identifier):
             raise TaskError("persona_designer_invalid", "请重新发起本轮设计。")
         key = (owner, identifier)
-        # A cancelled provider may still be draining. Count it against the global
-        # limit, but let a new request from the same editor use a free slot.
-        if len(self.jobs) >= 2 or key in self.jobs or any(
-            user == owner and not job.stopped.is_set() for (user, _), job in self.jobs.items()
+        self._sweep_expired_draining()
+        # Track active and slow-draining cancelled jobs separately so 2 stuck
+        # cancels cannot permanently lock out the designer while still bounding
+        # runaway un-cancellable providers.
+        active_count = sum(1 for job in self.jobs.values() if not job.stopped.is_set())
+        draining_count = sum(1 for job in self.jobs.values() if job.stopped.is_set())
+        if (
+            active_count >= MAX_ACTIVE_JOBS
+            or draining_count >= MAX_DRAINING_JOBS
+            or key in self.jobs
+            or any(user == owner and not job.stopped.is_set() for (user, _), job in self.jobs.items())
         ):
             raise TaskError("persona_designer_busy", "还有一轮设计正在生成，请等待完成或先停止生成。")
         state = document(data["state"])
@@ -326,7 +362,7 @@ class PersonaDesignerWebAPI:
         finally:
             stopped.cancel()
             if not task.done():
-                job.stopped.set()
+                job.mark_stopped()
                 task.cancel()
 
     async def cancel(self, owner):
@@ -337,7 +373,7 @@ class PersonaDesignerWebAPI:
         job = self.jobs.get((owner, identifier))
         cancelled = bool(job and not job.stopped.is_set())
         if cancelled:
-            job.stopped.set()
+            job.mark_stopped()
             job.task.cancel()
         return {"cancelled": cancelled}
 
