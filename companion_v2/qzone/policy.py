@@ -72,7 +72,7 @@ class QzoneRuntimeState:
                    topic_publish_count={str(key): int(item or 0) for key, item in
                                         dict(value.get("topic_publish_count") or {}).items()},
                    recent_publish_texts=tuple(str(item)[:400] for item in
-                                               (value.get("recent_publish_texts") or ()))[:RECENT_PUBLISH_TEXTS],
+                                               (value.get("recent_publish_texts") or ()))[-RECENT_PUBLISH_TEXTS:],
                    recent_publish_media=tuple(str(item) for item in
                                               (value.get("recent_publish_media") or ()))[-RECENT_PUBLISH_TEXTS:],
                    last_material_fingerprint=str(value.get("last_material_fingerprint") or "")[:128],

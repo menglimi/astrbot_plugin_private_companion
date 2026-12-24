@@ -201,14 +201,16 @@ def _compact_materials_summary(*, diaries=(), activities=(), schedules=(), recen
             if body:
                 diary_items.append(body)
     activity_items = []
-    for item in (activities or ())[:6]:
+    for item in life_publish._sort_activities_recent_first(activities or ())[:6]:
         if isinstance(item, dict):
             desc = " ".join(str(item.get("description") or "").split())[:120]
             state = str(item.get("state") or "").strip()[:24]
+            when = life_publish._format_activity_time(item.get("updated_at"))
             cp = " ".join(str(item.get("checkpoint") or "").split())[:80]
             reflection = " ".join(str(item.get("reflection") or "").split())[:120]
             if desc or cp or reflection:
-                entry = f"[{state}] {desc}" if state else desc
+                head = " ".join(part for part in (f"[{state}]" if state else "", when, desc) if part)
+                entry = head
                 if cp:
                     entry += f" ({cp})"
                 if reflection:
@@ -424,9 +426,9 @@ class QzoneHybridGate:
             return GateResult("post" if choice == "post" else "skip", tier="review",
                               reason=choice or "unavailable")
         if engine == "auto_jev":
-            # Laya reads the leading text first. Plans and past posts are
-            # background for comparison, never evidence of a new experience.
-            moments = summary["diaries"][:2] + summary["activities"][:3]
+            # Laya reads the leading text first. Recent activities lead ahead of
+            # diary summaries; plans and past posts are background for comparison.
+            moments = summary["activities"][:3] + summary["diaries"][:2]
             facts = {"user_text": "；".join(moments)[:1000] or "暂无新增日记或活动素材", **summary}
             choice = await self._classify_with_jev(context, "post_worthy", facts)
             if choice is not None:

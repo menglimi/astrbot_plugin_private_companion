@@ -54,7 +54,7 @@ MAX_PROFILE_CHARS = 1200
 MAX_VOICE_CHARS = 1400
 MAX_DIARY_CHARS = 800
 MAX_STYLE_CHARS = LIFE_PUBLISH_STYLE_PROMPT_MAX_CHARS
-MAX_RECENT_POSTS = 5
+MAX_RECENT_POSTS = 8
 MAX_RECENT_POST_CHARS = 120
 MAX_LIFE_ITEMS = 6
 MAX_ALBUM_CANDIDATES = 8
@@ -380,17 +380,40 @@ def _diary_block(diary):
     return _clean(diary, MAX_DIARY_CHARS)
 
 
-def _activities_block(activities):
+def _format_activity_time(raw, *, timezone_name=None):
+    moment = _moment(raw)
+    if moment is not None:
+        return moment.astimezone(_resolve_timezone(timezone_name)).strftime("%Y-%m-%d %H:%M")
+    return _clean(raw, 32)
+
+
+def _sort_activities_recent_first(activities):
+    indexed = list(enumerate(tuple(activities)))
+    dated = []
+    undated = []
+    for idx, item in indexed:
+        raw_ts = item.get("updated_at") if isinstance(item, dict) else None
+        moment = _moment(raw_ts) if raw_ts else None
+        if moment is not None:
+            dated.append((moment, idx, item))
+        else:
+            undated.append((idx, item))
+    dated.sort(key=lambda entry: (-entry[0].timestamp(), entry[1]))
+    return [entry[2] for entry in dated] + [entry[1] for entry in undated]
+
+
+def _activities_block(activities, *, timezone_name=None):
     if not activities or isinstance(activities, (str, bytes)):
         return ""
     lines = []
-    for item in tuple(activities)[:MAX_LIFE_ITEMS]:
+    for item in _sort_activities_recent_first(activities)[:MAX_LIFE_ITEMS]:
         if isinstance(item, dict):
             state = _clean(item.get("state"), 24)
+            when = _format_activity_time(item.get("updated_at"), timezone_name=timezone_name)
             desc = _clean(item.get("description"), 140)
             checkpoint = _clean(item.get("checkpoint"), 100)
             reflection = _clean(item.get("reflection"), 120)
-            parts = [f"[{state}]" if state else "", desc]
+            parts = [f"[{state}]" if state else "", when, desc]
             if checkpoint:
                 parts.append(f"进度：{checkpoint}")
             if reflection:
@@ -776,23 +799,23 @@ def build_request(profile, diary, *, now, style="", recent_publish_texts=(),
     spill = _clean(emotional_spill_hint, 160)
     if spill:
         fragments.append("当前微妙心绪（可选自然带出，不指名道姓、不搬运私聊原话）：" + spill)
+    activity_block = _activities_block(activities, timezone_name=timezone_name)
+    if activity_block:
+        fragments.append("最近生活活动（按最新时间倒序，优先取材近期新鲜动态；completed/active 为真实经历或正在进行；planned/paused/cancelled 未完成，不要写成已完成）：\n" + activity_block)
     memory = _diary_block(diary)
     if memory:
         memory = redact_public_text(memory)
         if preset == "classic_diary":
             fragments.append(
-                "最近日记（仅作生活素材，不要照抄，不要提到日记本身，并默认过滤私聊、私密称呼与敏感信息）：\n"
+                "最近日记（仅作补充生活素材，不要照抄，不要提到日记本身，并默认过滤私聊、私密称呼与敏感信息）：\n"
                 + memory
             )
         else:
             fragments.append(
-                "最近生活线索（来自最近日记，仅作事实参考，严禁把日记缩写或改写成小作文；"
+                "最近生活线索（来自最近日记，仅作辅助事实参考，严禁把日记缩写或改写成小作文；"
                 "只挑其中【1 个极小切面】即可，不要把多件事串在一起；"
                 "私聊里过于私密的撒娇/称呼/调试细节默认过滤，不要搬到公开空间）：\n" + memory
             )
-    activity_block = _activities_block(activities)
-    if activity_block:
-        fragments.append("最近生活活动（completed/active 为真实经历或正在进行；planned/paused/cancelled 未完成，不要写成已完成）：\n" + activity_block)
     schedule_block = _schedules_block(schedules)
     if schedule_block:
         fragments.append("角色近期日程安排（仅作时间背景，只有日记或实际活动确认的经历才能写，未发生的计划不能当作事实）：\n" + schedule_block)
