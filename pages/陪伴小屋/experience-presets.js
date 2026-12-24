@@ -1776,6 +1776,15 @@ window.CompanionExperiencePresets = (() => {
     return entry;
   }
   function refreshSurfacesAfterMutation(detail) {
+    try {
+      const p = product();
+      if (typeof p?.emitConfigChanged === "function") {
+        p.emitConfigChanged({ source: "experience-presets", group: "conversation.presentation", voice: true });
+      } else {
+        p?.invalidateGetCache?.();
+        window.CompanionWorkbench?.invalidateCache?.();
+      }
+    } catch (_) {}
     try { window.CompanionReplyPage?.state?.instance?.refresh?.(); } catch (_) {}
     try {
       if (typeof document !== "undefined") syncHost(document);

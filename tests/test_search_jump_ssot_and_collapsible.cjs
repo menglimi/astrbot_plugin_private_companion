@@ -177,19 +177,19 @@ function createJumpHarness({
   };
 }
 
-test("PC-S1 SSOT: CompanionReplyPage.sectionRouteFor covers every module section and automatically routes newly added voice_asmr without touching app.js", () => {
-  // Inject a synthetic voice_asmr section into reply-page.js ONLY (never touching app.js!)
+test("PC-S1 SSOT: CompanionReplyPage.sectionRouteFor covers every module section and automatically routes newly added voice_future_demo without touching app.js", () => {
+  // Inject a synthetic voice_future_demo section into reply-page.js ONLY (never touching app.js!)
   const baseReplySrc = readPage("reply-page.js");
   const patchedReplySrc = baseReplySrc
     .replace(
-      `"voice_primary", "voice_extra", "voice_channels"`,
-      `"voice_primary", "voice_extra", "voice_asmr", "voice_channels"`
+      `"voice_primary", "voice_extra", "voice_asmr"`,
+      `"voice_primary", "voice_extra", "voice_asmr", "voice_future_demo"`
     )
     .replace(
-      `{id: "voice_channels", title:`,
-      `{id: "voice_asmr", title: "ASMR 沉浸语音适配", collapsible: true, openWhenField: "voice_asmr_enabled", fields: ["voice_asmr_enabled", "voice_asmr_mode"]},\n      {id: "voice_channels", title:`
+      `{id: "voice_asmr", title:`,
+      `{id: "voice_future_demo", title: "未来语音实验室", collapsible: true, openWhenField: "voice_asmr_enabled", fields: ["voice_asmr_enabled"]},\n      {id: "voice_asmr", title:`
     );
-  assert.notEqual(patchedReplySrc, baseReplySrc, "synthetic voice_asmr patch should apply cleanly");
+  assert.notEqual(patchedReplySrc, baseReplySrc, "synthetic voice_future_demo patch should apply cleanly");
 
   const h = createJumpHarness({ replySrcOverride: patchedReplySrc });
   const appSrc = readPage("app.js");
@@ -198,16 +198,16 @@ test("PC-S1 SSOT: CompanionReplyPage.sectionRouteFor covers every module section
   assert.match(replySearchBlock[1], /sectionRouteFor/, "replySearchLocation must delegate to sectionRouteFor SSOT");
   assert.doesNotMatch(replySearchBlock[1], /\bvoiceSections\b|\bplatformSections\b/, "app.js must not duplicate hardcoded voice/platform section arrays");
 
-  // Newly added voice_asmr section automatically resolves to expression-voice!
-  const asmrRoute = h.win.CompanionReplyPage.sectionRouteFor("voice_asmr");
-  assert.deepEqual({ ...asmrRoute }, {
+  // Newly added voice_future_demo section automatically resolves to expression-voice!
+  const demoRoute = h.win.CompanionReplyPage.sectionRouteFor("voice_future_demo");
+  assert.deepEqual({ ...demoRoute }, {
     next: "manage",
     tab: "expression",
     subtab: "voice",
     root: "#replyWorkspace",
     expressionModule: "expression-voice",
   });
-  const resolved = h.run(`resolveSettingTarget({ group: "conversation.presentation", section: "voice_asmr", field: "voice_asmr_enabled" })`);
+  const resolved = h.run(`resolveSettingTarget({ group: "conversation.presentation", section: "voice_future_demo", field: "voice_asmr_enabled" })`);
   assert.equal(resolved.tab, "expression");
   assert.equal(resolved.subtab, "voice");
   assert.equal(resolved.expressionModule, "expression-voice");

@@ -10337,6 +10337,9 @@ async function openSearchSetting(result){
     const applyModelJump=()=>{
       if(jump!==tokenTaskSettingsJump)return true;
       if(location.modelsTab)window.CompanionModelsPage?.selectTab?.(location.modelsTab,{notify:false});
+      if(location.modelsTab==='voice'&&location.targetField&&/^voice_/.test(String(location.targetField))){
+        if(window.CompanionModelsPage?.focusVoiceField?.(location.targetField))return true;
+      }
       if(location.modelsSub)window.CompanionModelsPage?.selectSub?.(location.modelsSub,location.modelsPolMode?{mode:location.modelsPolMode}:undefined);
       if(location.quotaFocus){
         const handled=window.CompanionModelsPage?.focusQuota?.(location.quotaFocus,location.quotaField||'');

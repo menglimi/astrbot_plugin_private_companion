@@ -61,6 +61,40 @@
 .voice-hero-preview>footer span:last-child{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .voice-hero.is-off .voice-hero-preview{opacity:.72}
 
+/* ---------- 实时只读「当前语音引擎摘要卡」（SSOT 唯一真相源联动） ---------- */
+.voice-engine-summary{display:grid;gap:var(--sp-3);margin-top:var(--sp-3);padding:var(--sp-4) var(--sp-5);min-width:0;border:1px solid var(--t-line);border-radius:var(--r-md);background:var(--t-surface);box-shadow:var(--t-shadow)}
+.voice-engine-summary-head{display:flex;align-items:flex-start;justify-content:space-between;gap:var(--sp-3);flex-wrap:wrap}
+.voice-engine-summary-title{display:grid;gap:2px;min-width:0;flex:1 1 240px}
+.voice-engine-summary-kicker{margin:0;color:var(--t-accent-ink);font:650 var(--fs-micro)/1.4 var(--numeric-font);letter-spacing:.12em;text-transform:uppercase}
+.voice-engine-summary-title h3{margin:0;color:var(--t-text-strong);font-size:var(--fs-lead);font-weight:650;display:flex;align-items:center;gap:var(--sp-2);flex-wrap:wrap}
+.voice-engine-summary-title p{margin:2px 0 0;color:var(--t-text-faint);font-size:var(--fs-micro);line-height:1.6}
+.voice-engine-scope-badge{display:inline-flex;align-items:center;gap:var(--sp-1);padding:2px var(--sp-2);border-radius:var(--r-pill);font-size:var(--fs-micro);font-weight:600;background:var(--t-surface-soft);color:var(--t-text-soft);border:1px solid var(--t-line)}
+.voice-engine-scope-badge.is-window{background:var(--t-accent-quiet);color:var(--t-accent-ink);border-color:color-mix(in srgb,var(--t-accent) 32%,var(--t-line))}
+.voice-engine-scope-badge.is-shadowed{background:var(--t-warn-quiet);color:var(--t-warn-ink);border-color:color-mix(in srgb,var(--t-warn) 35%,var(--t-line))}
+.voice-engine-summary-cta{display:inline-flex;align-items:center;gap:var(--sp-1);flex:none;white-space:nowrap}
+.voice-engine-summary-cta svg{width:14px;height:14px}
+.voice-engine-summary-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:var(--sp-2);min-width:0}
+.voice-engine-tile{display:grid;align-content:start;gap:var(--sp-1);min-width:0;padding:var(--sp-2) var(--sp-3);border:1px solid var(--t-line);border-radius:var(--r-sm);background:var(--t-surface-soft)}
+.voice-engine-tile.is-active-lang{border-color:color-mix(in srgb,var(--t-accent) 42%,var(--t-line));background:color-mix(in srgb,var(--t-accent-quiet) 44%,var(--t-surface))}
+.voice-engine-tile-top{display:flex;align-items:center;justify-content:space-between;gap:var(--sp-1);min-width:0}
+.voice-engine-tile-top small{color:var(--t-text-faint);font-size:var(--fs-micro);font-weight:600;display:inline-flex;align-items:center;gap:var(--sp-1);white-space:nowrap}
+.voice-engine-dot{width:7px;height:7px;border-radius:50%;flex:none;background:var(--t-line-firm)}
+.voice-engine-dot.is-ok{background:var(--t-ok)}
+.voice-engine-dot.is-miss{background:var(--t-warn)}
+.voice-engine-src{font-size:var(--fs-micro);padding:1px var(--sp-2);border-radius:var(--r-pill);background:var(--t-surface);color:var(--t-text-faint);border:1px solid var(--t-line);white-space:nowrap}
+.voice-engine-src.is-override{background:var(--t-accent-quiet);color:var(--t-accent-ink);border-color:transparent}
+.voice-engine-src.is-follow{background:var(--t-ok-quiet);color:var(--t-ok-ink);border-color:transparent}
+.voice-engine-tile strong{color:var(--t-text-strong);font-size:var(--fs-tiny);font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.voice-engine-tile em{font-style:normal;color:var(--t-text-faint);font-size:var(--fs-micro);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.voice-engine-summary-foot{display:flex;align-items:center;gap:var(--sp-2) var(--sp-4);flex-wrap:wrap;padding-top:var(--sp-2);border-top:1px solid var(--t-line);font-size:var(--fs-micro);color:var(--t-text-soft)}
+.voice-engine-foot-item{display:inline-flex;align-items:center;gap:var(--sp-1);flex-wrap:wrap;min-width:0}
+.voice-engine-foot-item b{color:var(--t-text-faint);font-weight:600;white-space:nowrap}
+.voice-engine-fb-chip{display:inline-flex;align-items:center;padding:1px var(--sp-2);border-radius:var(--r-pill);background:var(--t-surface-soft);border:1px solid var(--t-line);color:var(--t-text-strong);font-weight:500}
+.voice-engine-fb-chip.is-dup{background:var(--t-warn-quiet);color:var(--t-warn-ink);border-color:transparent}
+@container expression-modules (max-width:760px){.voice-engine-summary-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:1080px){.voice-engine-summary-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:560px){.voice-engine-summary{padding:var(--sp-3)}.voice-engine-summary-grid{grid-template-columns:minmax(0,1fr)}.voice-engine-summary-cta{width:100%;justify-content:center}}
+
 /* ---------- 设置卡片 ---------- */
 .expression-voice-workspace{
   padding-bottom:calc(var(--shell-pip-h,calc(var(--sp-8) * 2)) + var(--sp-4));

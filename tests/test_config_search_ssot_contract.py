@@ -85,7 +85,9 @@ GROUP_EQUIVALENTS: dict[str, tuple[str, ...]] = {
 # indexed under `_conf_schema.json` (`plugin_config.*`).
 FIELD_ID_EQUIVALENTS: dict[str, str] = {
     "conversation.presentation.voice_fallback_provider_ids": "voice_reply.fallback_provider_ids",
+    "conversation.presentation.voice_zh_fallback_provider_ids": "voice_reply.zh_fallback_provider_ids",
     "conversation.presentation.voice_ja_fallback_provider_ids": "voice_reply.ja_fallback_provider_ids",
+    "conversation.presentation.voice_en_fallback_provider_ids": "voice_reply.en_fallback_provider_ids",
 }
 
 

@@ -358,7 +358,7 @@
     ["为什么不回消息", "不回消息", "消息没发出去", "吞消息", "跳过原因", "回复诊断", "开口闸门", "私聊接话判断", "投递账本"],
     ["太费钱", "省钱", "省流", "降本", "计价与汇率", "高价时段替代", "闲时省钱替代", "每日 Token 软限额", "省Token工具模式", "精简工具", "lean"],
     ["爆显存", "显存不足", "显存占满", "释放显存", "自动释放显存", "ComfyUI", "生图模型", "comfyui_idle_unload_seconds"],
-    ["多TTS故障转移", "TTS故障转移", "语音备用链", "语音失败备用", "TTS容灾", "fallback_provider_ids", "ja_fallback_provider_ids"],
+    ["多TTS故障转移", "TTS故障转移", "语音备用链", "语音失败备用", "TTS容灾", "fallback_provider_ids", "zh_fallback_provider_ids", "ja_fallback_provider_ids", "en_fallback_provider_ids"],
     ["语音转文字", "听写", "识别我说话", "语音识别", "stt", "stt_mode", "stt_provider_id"],
     ["全双工", "随时打断", "边听边说", "实时对讲", "realtime_duplex_enabled"],
     ["说话时压低电影声音", "避让降音", "播放降音", "duck_video_volume"],
@@ -1050,6 +1050,12 @@
   /* Resolve the canonical in-cottage entry that already edits a given `_conf_schema.json`
    * key, so global search merges schema aliases onto the real workspace entry instead of
    * emitting duplicate rows or polling 4s for a dotted data-wb-field. */
+  const VOICE_MODEL_CENTER_FIELDS = new Set([
+    "provider_id", "zh_provider_id", "ja_provider_id", "en_provider_id",
+    "fallback_provider_ids", "zh_fallback_provider_ids", "ja_fallback_provider_ids", "en_fallback_provider_ids",
+    "private_zh_provider_id", "private_ja_provider_id", "private_en_provider_id",
+    "group_zh_provider_id", "group_ja_provider_id", "group_en_provider_id",
+  ]);
   function pluginConfigCanonicalOwner(itemOrPath) {
     const path = typeof itemOrPath === "string" ? itemOrPath : String(itemOrPath?.path || itemOrPath?.field || "");
     if (!path || !path.includes(".")) return null;
@@ -1088,6 +1094,7 @@
     }
     if (section === "voice_reply") {
       if (HOST_OPTION_VOICE_FIELDS.has(field)) return { group: "voice_reply", field };
+      if (VOICE_MODEL_CENTER_FIELDS.has(field)) return { group: "models.surface", field: `voice_${field}` };
       if (HOST_ONLY_VOICE_COOLDOWN_FIELDS.has(field)
           || HOST_ONLY_VOICE_BRIDGE_FIELDS.has(field) || field.startsWith("voice_")) {
         return null;
@@ -1212,6 +1219,13 @@
     if (section === "voice_reply") {
       if (HOST_OPTION_VOICE_FIELDS.has(field)) {
         return { next: "manage", tab: "expression", subtab: "voice", expressionModule: "expression-voice", root: "#voiceReplyPolicyWorkspace", targetField: field };
+      }
+      if (VOICE_MODEL_CENTER_FIELDS.has(field)) {
+        const target = `voice_${field}`;
+        return {
+          next: "manage", tab: "models", modelsTab: "voice", root: "#modelWorkspace",
+          targetField: target, selector: `[data-voice-field="${target}"], #modelWorkspace`, cottageControl: true,
+        };
       }
       if (HOST_ONLY_VOICE_COOLDOWN_FIELDS.has(field)) {
         return {
@@ -3044,7 +3058,9 @@
       ],
       "model.fallback_provider_ids": ["多备选模型链", "备选模型列表", "全局多备用模型", "fallback_provider_ids"],
       "voice_reply.fallback_provider_ids": ["多TTS故障转移", "TTS故障转移", "语音备用链", "语音失败备用", "TTS容灾", "备用语音切换"],
+      "voice_reply.zh_fallback_provider_ids": ["中文TTS故障转移", "中文语音备用链", "中文多TTS容灾", "中文语音失败备用"],
       "voice_reply.ja_fallback_provider_ids": ["日语TTS故障转移", "日语语音备用链", "日语多TTS容灾", "日语语音失败备用"],
+      "voice_reply.en_fallback_provider_ids": ["英语TTS故障转移", "英语语音备用链", "英语多TTS容灾", "英语语音失败备用", "英文语音备用链"],
       "dsh_tasks.enabled": ["DSH 桥接", "DSH 任务桥接", "DSH 开关"],
       "dsh_tasks.endpoint_path": ["DSH endpoint.json", "DSH 桥接地址"],
       "dsh_tasks.summary_provider_id": ["DSH 摘要模型", "DSH 前置摘要模型"],
