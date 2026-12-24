@@ -2720,6 +2720,42 @@ window.CompanionContactPage = (() => {
   }
   let testDialogCloseTimer = null;
   let ctMainSlot = null, ctTestDialogHost = null, lastRenderedGatesReady = false, lastRenderedTestDialogHtml = "";
+  let isRendering = false, renderQueued = false;
+  function scheduleRender() {
+    if (renderQueued) return;
+    renderQueued = true;
+    const myTicket = version;
+    const flush = () => {
+      renderQueued = false;
+      if (!live(myTicket) || !root || !data) return;
+      render();
+    };
+    if (typeof queueMicrotask === "function") queueMicrotask(flush);
+    else Promise.resolve().then(flush);
+  }
+  function syncHeadInPlace() {
+    if (!ctMainSlot || !data || typeof document?.createElement !== "function") return false;
+    const oldHead = ctMainSlot.querySelector?.(".ct-head");
+    if (!oldHead) return false;
+    const tmp = document.createElement("div");
+    tmp.innerHTML = headMarkup();
+    const nextHead = tmp.firstElementChild;
+    if (!nextHead) return false;
+    const oldSave = oldHead.querySelector?.('[data-action="save"]');
+    const nextSave = nextHead.querySelector?.('[data-action="save"]');
+    if (oldSave && nextSave) {
+      const oldReset = oldHead.querySelector?.('[data-action="reset"] span');
+      const nextReset = nextHead.querySelector?.('[data-action="reset"] span');
+      if (oldReset && nextReset) oldReset.textContent = nextReset.textContent;
+      oldSave.disabled = nextSave.disabled;
+      const oldVerdict = oldHead.querySelector?.(".ct-verdict");
+      const nextVerdict = nextHead.querySelector?.(".ct-verdict");
+      if (oldVerdict && nextVerdict) oldVerdict.replaceWith(nextVerdict);
+      return true;
+    }
+    oldHead.replaceWith(nextHead);
+    return true;
+  }
   function useLiveDom() {
     return Boolean(
       root
@@ -2786,7 +2822,17 @@ window.CompanionContactPage = (() => {
     finish();
   }
   function render() {
-    if (!root) return;
+    if (!root || !data) return;
+    if (isRendering) { scheduleRender(); return; }
+    isRendering = true;
+    try {
+      renderNow();
+    } finally {
+      isRendering = false;
+    }
+  }
+  function renderNow() {
+    if (!root || !data) return;
     /* 取这一帧要闪的盘面部分并立刻清空：动效是「刚刚改了什么」的一次确认，
        不是常驻状态。类由 dialView 写进 HTML，而不是渲染后往节点上加——
        这里是整块 innerHTML 重写，渲染后加类等于加在一个马上被丢弃的节点上。 */
@@ -2803,7 +2849,29 @@ window.CompanionContactPage = (() => {
     const liveDom = ensureContactSlots();
     const appMarkup = `<div class="ct-app">${railMarkup()}<div class="ct-main">`
       + `<div class="ct-view${enter}">${headMarkup()}${noticeMarkup()}${body()}</div></div></div>`;
-    if (liveDom) ctMainSlot.innerHTML = appMarkup;
+    if (liveDom) {
+      const prevRail = ctMainSlot.querySelector(".ct-rail");
+      const prevRailScroll = prevRail && Number.isFinite(prevRail.scrollLeft) ? prevRail.scrollLeft : 0;
+      ctMainSlot.innerHTML = appMarkup;
+      const nextRail = ctMainSlot.querySelector(".ct-rail");
+      if (nextRail) {
+        if (prevRailScroll > 0) nextRail.scrollLeft = prevRailScroll;
+        const activeTab = nextRail.querySelector('[aria-pressed="true"]');
+        if (activeTab && nextRail.scrollWidth > nextRail.clientWidth + 1) {
+          const railRect = nextRail.getBoundingClientRect?.();
+          const tabRect = activeTab.getBoundingClientRect?.();
+          if (railRect && tabRect && railRect.width > 0) {
+            const pad = 12;
+            const deltaLeft = tabRect.left - railRect.left - pad;
+            const deltaRight = tabRect.right - railRect.right + pad;
+            if (deltaLeft < 0) nextRail.scrollLeft = Math.max(0, nextRail.scrollLeft + deltaLeft);
+            else if (deltaRight > 0) nextRail.scrollLeft = Math.max(0, nextRail.scrollLeft + deltaRight);
+          } else if (typeof activeTab.scrollIntoView === "function") {
+            activeTab.scrollIntoView({inline: "nearest", block: "nearest"});
+          }
+        }
+      }
+    }
     else root.innerHTML = appMarkup;
     if (data.pendingWrite) for (const field of root.querySelectorAll("[data-field]")) field.disabled = true;
     const gateSettingsArea = document.getElementById("contact-gate-settings-area");
@@ -3310,6 +3378,15 @@ window.CompanionContactPage = (() => {
       if (shown) shown.textContent = isFractional ? Number(range.value).toFixed(2) : String(range.value);
       return;
     }
+    if (useLiveDom() && field.type !== "checkbox" && field.tagName !== "SELECT") {
+      if (name === "quiet_timezone") {
+        const tzSummary = ctMainSlot?.querySelector?.(".ct-timezone-override > summary");
+        if (tzSummary) tzSummary.textContent = "免打扰时区 · " + (value("quiet_timezone") || "未设置");
+      }
+      syncHeadInPlace();
+      scheduleRender();
+      return;
+    }
     render();
   }
   function readField(name, value_) { set(name, value_); }
@@ -3564,6 +3641,8 @@ window.CompanionContactPage = (() => {
     if (ctTestDialogHost?.open && typeof ctTestDialogHost.close === "function") ctTestDialogHost.close();
     ctMainSlot = null;
     ctTestDialogHost = null;
+    isRendering = false;
+    renderQueued = false;
     lastRenderedGatesReady = false;
     lastRenderedTestDialogHtml = "";
     if (autoRecoveryTimer !== null) clearTimeout(autoRecoveryTimer);

@@ -1747,10 +1747,17 @@ window.CompanionPricingWorkbench = (() => {
       return;
     }
     if (nextMode === "per_tier") {
-      const baseIn = rule.mode === "per_token" && rule.input !== "" ? rule.input : (fbSrc?.input != null ? String(fbSrc.input) : "");
-      const baseCached = rule.mode === "per_token" && rule.input_cached !== "" ? rule.input_cached : (fbSrc?.input_cached != null ? String(fbSrc.input_cached) : "");
-      const baseCreate = rule.mode === "per_token" && rule.cache_creation !== "" ? rule.cache_creation : (fbSrc?.cache_creation != null ? String(fbSrc.cache_creation) : "");
-      const baseOut = rule.mode === "per_token" && rule.output !== "" ? rule.output : (fbSrc?.output != null ? String(fbSrc.output) : "");
+      const baseCur = baseRule?.currency === "CNY" ? "CNY" : "USD";
+      const usdCny = p.data?.exchange_rate?.effective_usd_cny;
+      const seedFromFallback = raw => {
+        if (raw == null || raw === "") return "";
+        const converted = convertRateCurrency(raw, baseCur, prevCurrency, usdCny);
+        return converted == null ? "" : String(converted);
+      };
+      const baseIn = rule.mode === "per_token" && rule.input !== "" ? rule.input : seedFromFallback(fbSrc?.input);
+      const baseCached = rule.mode === "per_token" && rule.input_cached !== "" ? rule.input_cached : seedFromFallback(fbSrc?.input_cached);
+      const baseCreate = rule.mode === "per_token" && rule.cache_creation !== "" ? rule.cache_creation : seedFromFallback(fbSrc?.cache_creation);
+      const baseOut = rule.mode === "per_token" && rule.output !== "" ? rule.output : seedFromFallback(fbSrc?.output);
       p.draft.pricing_rules[targetKey] = {
         mode: "per_tier",
         currency: prevCurrency,

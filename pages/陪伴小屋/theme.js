@@ -49,7 +49,54 @@ window.CompanionTheme = (() => {
     return LEGACY[value] || normalize(value);
   }
 
-  return {THEMES, IDS, FALLBACK, LIGHT, themeForLight, normalize, migrate,
+  /* 原子换肤守卫：切 data-theme 的当帧临时冻结所有过渡，避免局部按钮/芯片滞后
+     167ms 产生棋盘格撕裂；即使外部直接改 documentElement.dataset.theme 也能兜住。 */
+  let themeFreezeTimer = null;
+  let themeFreezeRaf = null;
+  function freezeTransitions(rootEl) {
+    const root = rootEl || (typeof document !== "undefined" ? document.documentElement : null);
+    if (!root?.classList) return () => {};
+    root.classList.add("is-theme-switching");
+    if (themeFreezeTimer) { clearTimeout(themeFreezeTimer); themeFreezeTimer = null; }
+    if (themeFreezeRaf && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(themeFreezeRaf);
+      themeFreezeRaf = null;
+    }
+    const release = () => {
+      if (themeFreezeTimer) { clearTimeout(themeFreezeTimer); themeFreezeTimer = null; }
+      if (themeFreezeRaf && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(themeFreezeRaf);
+        themeFreezeRaf = null;
+      }
+      root.classList.remove("is-theme-switching");
+    };
+    const scheduleRelease = () => {
+      if (typeof requestAnimationFrame === "function") {
+        themeFreezeRaf = requestAnimationFrame(() => {
+          themeFreezeRaf = requestAnimationFrame(release);
+        });
+      } else {
+        themeFreezeTimer = setTimeout(release, 32);
+      }
+      themeFreezeTimer = setTimeout(release, 320);
+    };
+    return {release, scheduleRelease};
+  }
+
+  if (typeof document !== "undefined" && document?.documentElement && typeof MutationObserver === "function") {
+    let observedTheme = document.documentElement.dataset?.theme || "";
+    const themeObserver = new MutationObserver(() => {
+      const nextTheme = document.documentElement?.dataset?.theme || "";
+      if (!nextTheme || nextTheme === observedTheme) return;
+      observedTheme = nextTheme;
+      if (document.documentElement.classList?.contains("is-theme-switching")) return;
+      const guard = freezeTransitions(document.documentElement);
+      guard.scheduleRelease();
+    });
+    themeObserver.observe(document.documentElement, {attributes: true, attributeFilter: ["data-theme"]});
+  }
+
+  return {THEMES, IDS, FALLBACK, LIGHT, themeForLight, normalize, migrate, freezeTransitions,
     isDark:id => THEMES.find(item => item.id === id)?.mode === "dark",
     label:id => THEMES.find(item => item.id === id)?.label || id};
 })();

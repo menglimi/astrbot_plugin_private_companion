@@ -5,9 +5,9 @@ window.CompanionOutputPage=(()=>{
   const PLATFORMS={auto:"自动识别",openai:"OpenAI 兼容接口",openrouter:"OpenRouter",xai:"xAI Grok Imagine",agnes:"Agnes",sensenova:"商汤日日新",minimax:"MiniMax",doubao:"火山引擎 / 豆包",bailian:"阿里云百炼",modelscope:"魔搭社区",gemini:"Google Gemini"};
   const ALBUM_PAGE_SIZES=[24,48,60];
   const ALBUM_FILTERS=[["all","全部"],["image.generate","文生图"],["edit","改图"],["wardrobe.outfit","每日穿搭"]];
-  const ALBUM_ORIGINS=[["all","全部来源"],["private","私聊"],["group","群聊"],["qzone","QQ空间"]];
-  const ALBUM_ORIGIN_LABELS={private:"私聊",group:"群聊",qzone:"QQ空间",daily_outfit:"每日穿搭"};
-  const ALBUM_ACTION_LABELS={"image.generate":"文生图","image.edit":"改图","image.mask_edit":"蒙版改图","wardrobe.outfit":"每日穿搭","qzone.life_image":"空间配图"};
+  const ALBUM_ORIGINS=[["all","全部来源"],["private","私聊"],["group","群聊"],["proactive","主动联系"],["qzone","QQ空间"]];
+  const ALBUM_ORIGIN_LABELS={private:"私聊",group:"群聊",proactive:"主动联系",qzone:"QQ空间",daily_outfit:"每日穿搭"};
+  const ALBUM_ACTION_LABELS={"image.generate":"文生图","image.edit":"改图","image.mask_edit":"蒙版改图","wardrobe.outfit":"每日穿搭","qzone.life_image":"空间配图","proactive.image":"主动配图"};
   const ALBUM_BATCH_PAGES=3;
   const ALBUM_FULL_CACHE_MAX=12;
   const REFERENCE_ROLES=[["identity","身份"],["co_character","关联人物"],["outfit","穿搭"],["pose","姿态"],["scene","场景"],["style","风格"],["background","背景"],["continuity","连续性"],["edit_source","编辑源"],["edit_mask","编辑遮罩"]];
@@ -52,7 +52,7 @@ window.CompanionOutputPage=(()=>{
   let promptCaptures=null,promptCaptureDetail=null,promptCaptureBusy=false,promptCaptureError="",promptCaptureNotice="",promptCaptureSeq=0,promptPreviewScenario="text2img";
   const formatClock=(date=new Date())=>`${String(date.getHours()).padStart(2,"0")}:${String(date.getMinutes()).padStart(2,"0")}:${String(date.getSeconds()).padStart(2,"0")}`;
   let albumSources=[],albumItems=[],albumCursor=null,albumTotal=null,albumLoaded=false,albumLoading=false,albumBatchLoading=false,albumBatchStep=0,albumBatchTotal=0,albumError="",albumSelected=-1,albumSelectedId="",albumSelectedIds=new Set(),albumNotice="",albumBusy="";
-  let albumPageSize=24,albumFilter="all",albumOrigin="all",albumOriginScope="",albumKnownGroupScopes=new Set(),albumAutoLoad=true,albumObserver=null,albumAutoLoader=null,albumZoomed=false,albumCopyFeedback="",albumCopyTimer=null,externalLightboxItems=[];
+  let albumPageSize=24,albumFilter="all",albumOrigin="all",albumOriginScope="",albumKnownGroupScopes=new Set(),albumAutoLoad=true,albumObserver=null,albumAutoLoader=null,albumZoomed=false,albumCopyFeedback="",albumCopyTimer=null,externalLightboxItems=[],albumSwipe=null,albumSwipeSuppressClickUntil=0;
   const fullImageCache=new Map(),fullImagePending=new Map(),albumFullError=new Map();
   let albumReferenceOpen=false,albumReferenceImageId="",albumReferenceLabel="",albumReferenceRoles=new Set(["identity"]),albumReferenceError="";
   let naiStatus=null;
@@ -196,7 +196,7 @@ window.CompanionOutputPage=(()=>{
     return ALBUM_ACTION_LABELS[action]||action||"生成图片";
   }
   function albumOriginLabel(item){
-    const kind=item?.origin_kind||(item?.action==="wardrobe.outfit"?"daily_outfit":item?.action==="qzone.life_image"?"qzone":"");
+    const kind=item?.origin_kind||(item?.action==="wardrobe.outfit"?"daily_outfit":item?.action==="qzone.life_image"?"qzone":item?.action==="proactive.image"?"proactive":"");
     return ALBUM_ORIGIN_LABELS[kind]||"";
   }
   function groupScopeDisplayName(scopeId){
@@ -472,14 +472,15 @@ window.CompanionOutputPage=(()=>{
   }
   function albumCard(item,index){
     const isOutfit=item.action==="wardrobe.outfit";
-    const originKind=item.origin_kind||(isOutfit?"daily_outfit":item.action==="qzone.life_image"?"qzone":"private");
+    const originKind=item.origin_kind||(isOutfit?"daily_outfit":item.action==="qzone.life_image"?"qzone":item.action==="proactive.image"?"proactive":"private");
     const headline=isOutfit&&item.local_date?item.local_date:formatTime(item.created_at);
-    const originTag=originKind==="group"||originKind==="qzone"?albumOriginLabel(item):"";
+    const originTag=originKind==="group"||originKind==="qzone"||originKind==="proactive"?albumOriginLabel(item):"";
     const meta=[item.width&&item.height?item.width+' × '+item.height:'',formatMimeLabel(item.mime_type),originTag,albumActionLabel(item.action)].filter(Boolean).join(' · ')||'生成图片';
     const checked=albumSelectedIds.has(item.image_id);
     const tip=item.filename?` title="${esc(item.filename)}"`:"";
     const badge=isOutfit?'<span class="output-album-card-badge">每日穿搭</span>'
       :originKind==="group"?'<span class="output-album-card-badge is-group">群聊</span>'
+      :originKind==="proactive"?'<span class="output-album-card-badge is-proactive">主动联系</span>'
       :originKind==="qzone"?'<span class="output-album-card-badge is-qzone">QQ空间</span>'
       :'';
     return '<article class="output-album-card'+(checked?' is-selected':'')+'"><label class="output-album-select"><input type="checkbox" data-output-album-select="'+esc(item.image_id)+'"'+(checked?' checked':'')+' aria-label="选择产出图片 '+(index+1)+'"></label>'+badge+'<button type="button" class="output-album-open" data-output-native-action="album-open" data-output-image-index="'+index+'"'+tip+' aria-label="查看产出图片 '+(index+1)+'"><img src="'+esc(item.thumbnail)+'" alt="'+esc(item.filename||albumActionLabel(item.action))+'" loading="lazy" decoding="async"><span class="output-album-card-meta"><strong>'+esc(headline)+'</strong><small>'+esc(meta)+'</small></span></button></article>';
@@ -671,6 +672,17 @@ window.CompanionOutputPage=(()=>{
           throw new Error("原图返回格式不完整");
         }
         const viewer=dataUrlToViewerUrl(data.data_url,data.mime_type||item.mime_type);
+        if(viewer.url&&typeof Image==="function"){
+          const pre=new Image();
+          pre.src=viewer.url;
+          if(typeof pre.decode==="function"){
+            await pre.decode().catch(()=>{});
+          }
+          if(!live(id)){
+            if(viewer.isBlobUrl)revokeObjectUrlSafe(viewer.url);
+            return null;
+          }
+        }
         return putCachedFullImage(imageId,{
           image_id:imageId,
           asset_id:data.asset_id||item.asset_id||"",
@@ -773,10 +785,11 @@ window.CompanionOutputPage=(()=>{
   }
   function closeAlbumLightbox(){
     if(albumLightboxCloseTimer)return;
-    externalLightboxItems=[];albumSelectedId="";albumSelected=-1;albumZoomed=false;albumCopyFeedback="";
+    externalLightboxItems=[];albumSelectedId="";albumSelected=-1;albumZoomed=false;albumCopyFeedback="";albumSwipe=null;albumSwipeSuppressClickUntil=0;
     clearTimeout(albumCopyTimer);
     const host=ensureLightboxHost();
     if(!host){restoreWorkDialogAfterLightbox();return;}
+    if(host.dataset)delete host.dataset.lightboxImageId;
     if(!canAnimateLightbox(host)||host.hidden){
       cleanupLightboxPopover(host);
       host.classList?.remove?.("is-open","is-closing");
@@ -807,12 +820,14 @@ window.CompanionOutputPage=(()=>{
     const item=currentLightboxItem();
     if(!item){
       clearTimeout(albumLightboxCloseTimer);albumLightboxCloseTimer=null;
+      if(host.dataset)delete host.dataset.lightboxImageId;
       host.classList?.remove?.("is-open","is-closing");
       host.hidden=true;host.innerHTML="";
       return;
     }
     clearTimeout(albumLightboxCloseTimer);albumLightboxCloseTimer=null;
-    const wasClosed=host.hidden||!host.classList?.contains?.("is-open");
+    const wasHidden=Boolean(host.hidden);
+    const wasClosed=wasHidden||!host.classList?.contains?.("is-open");
     const isExternal=externalLightboxItems.length>0;
     const visible=filteredAlbumItems();
     const list=isExternal?externalLightboxItems:(visible.some(candidate=>candidate.image_id===item.image_id)?visible:albumItems);
@@ -861,6 +876,7 @@ window.CompanionOutputPage=(()=>{
       :(fullEntry||isWorkCover&&item._fullReady)?'<span class="output-album-full-badge is-ready">高清原图</span>'
       :fullError?`<button type="button" class="output-album-full-badge is-error" data-output-native-action="album-retry-full" title="${esc(fullError)}">预览图 · 重试加载原图</button>`
       :"";
+    const badgeKey=isLoadingFull?"loading":(fullEntry||isWorkCover&&item._fullReady)?"ready":fullError?`error:${fullError}`:"";
     const hasRemoteFull=Boolean(item._imageEndpoint||item._albumEndpoint);
     const downloadControl=fullEntry?.url
       ?`<a class="button small primary output-album-download" href="${esc(fullEntry.url)}" download="${esc(filename)}" rel="noopener" data-output-album-download>${icon("download")}<span>下载原图</span></a>`
@@ -871,13 +887,84 @@ window.CompanionOutputPage=(()=>{
       ?`<button type="button" class="button small" data-output-native-action="album-edit-ref">${icon("sliders-horizontal")}<span>配置使用方式</span></button>`
       :"";
     const showNav=list.length>1;
-    const posChip=showNav?`<span class="output-album-lightbox-pos">${position+1} / ${list.length}</span>`
-      :(localDate?`<span class="output-album-lightbox-pos">${esc(localDate)}</span>`:`<span class="output-album-lightbox-pos">1 / 1</span>`);
+    const posText=showNav?`${position+1} / ${list.length}`:(localDate||"1 / 1");
+    const posChip=`<span class="output-album-lightbox-pos">${esc(posText)}</span>`;
+    const specsText=specs||(isReference?"参考图":albumActionLabel(meta.action));
+    const promptMarkup=isOutfit&&generationPrompt?.positive?`<details class="output-album-prompt">
+              <summary>生图提示词</summary>
+              <pre>${esc(generationPrompt.positive)}</pre>
+              ${generationPrompt.negative?`<p>负向提示词</p><pre>${esc(generationPrompt.negative)}</pre>`:""}
+            </details>`:"";
     const headingTitle=isReference?(meta.label||item.label||"未命名参考图"):(isWorkCover?(meta.label||item.label||"作品书封"):(isOutfit?"每日穿搭图":"产出图片"));
     const ariaTitle=isReference?`参考原图预览：${headingTitle}`:(isWorkCover?`作品书封预览：${headingTitle}`:(isOutfit?"每日穿搭原图预览":"产出原图预览"));
     host.hidden=false;
     host.removeAttribute?.("inert");
     host.classList?.remove?.("is-closing");
+    if(!wasHidden&&typeof host.querySelector==="function"&&host.dataset?.lightboxImageId===item.image_id){
+      const imgEl=host.querySelector(".output-album-lightbox-img");
+      const stageEl=host.querySelector(".output-album-lightbox-stage");
+      const viewportEl=host.querySelector(".output-album-lightbox-viewport");
+      const hasNavDom=Boolean(host.querySelector(".output-album-nav"));
+      if(imgEl&&stageEl&&viewportEl&&hasNavDom===showNav){
+        if(imgEl.getAttribute?.("src")!==imageSrc)imgEl.src=imageSrc;
+        if(imgEl.alt!==filename)imgEl.alt=filename;
+        imgEl.title=albumZoomed?"点击适应窗口":"点击查看 1:1 细节";
+        stageEl.classList?.toggle?.("is-zoomed",Boolean(albumZoomed));
+        const zoomBtn=host.querySelector('header [data-output-native-action="album-zoom"]');
+        if(zoomBtn&&zoomBtn.getAttribute?.("aria-pressed")!==String(albumZoomed)){
+          zoomBtn.setAttribute?.("aria-pressed",String(albumZoomed));
+          zoomBtn.innerHTML=`${icon(albumZoomed?"minimize-2":"maximize-2")}<span>${albumZoomed?"适应画面":"1:1 细节"}</span>`;
+          window.lucide?.createIcons?.({root:zoomBtn,attrs:{"aria-hidden":"true"}});
+        }
+        if(viewportEl.dataset?.badgeKey!==badgeKey){
+          if(viewportEl.dataset)viewportEl.dataset.badgeKey=badgeKey;
+          viewportEl.querySelector?.(".output-album-full-badge")?.remove?.();
+          if(badge&&typeof viewportEl.insertAdjacentHTML==="function")viewportEl.insertAdjacentHTML("beforeend",badge);
+        }
+        const posEl=host.querySelector(".output-album-lightbox-pos");
+        if(posEl&&posEl.textContent!==posText)posEl.textContent=posText;
+        const prevBtn=host.querySelector(".output-album-nav.prev");
+        const nextBtn=host.querySelector(".output-album-nav.next");
+        if(prevBtn)prevBtn.disabled=position<=0;
+        if(nextBtn)nextBtn.disabled=position>=list.length-1;
+        const filenameEl=host.querySelector(".output-album-filename");
+        if(filenameEl){filenameEl.textContent=filename;filenameEl.title=filename;}
+        const copyBtn=host.querySelector(".output-album-copy");
+        if(copyBtn){
+          if(copyBtn.dataset)copyBtn.dataset.outputFilename=filename;
+          const copyState=albumCopyFeedback||"";
+          if(copyBtn.dataset?.copyState!==copyState){
+            if(copyBtn.dataset)copyBtn.dataset.copyState=copyState;
+            copyBtn.innerHTML=`${icon(albumCopyFeedback==="已复制"?"check":"copy")}<span>${esc(albumCopyFeedback||"复制文件名")}</span>`;
+            window.lucide?.createIcons?.({root:copyBtn,attrs:{"aria-hidden":"true"}});
+          }
+        }
+        const specsEl=host.querySelector(".output-album-specs");
+        if(specsEl&&specsEl.textContent!==specsText)specsEl.textContent=specsText;
+        const metaEl=host.querySelector(".output-album-lightbox-meta");
+        if(metaEl&&typeof metaEl.insertAdjacentHTML==="function"){
+          if(activities.length&&!metaEl.querySelector?.("[data-output-album-activities]")){
+            const actMarkup=`<small class="output-album-outfit-context" data-output-album-activities>当日安排：${esc(activities.join("、"))}</small>`;
+            const promptEl=metaEl.querySelector?.(".output-album-prompt");
+            if(promptEl&&typeof promptEl.insertAdjacentHTML==="function")promptEl.insertAdjacentHTML("beforebegin",actMarkup);
+            else metaEl.insertAdjacentHTML("beforeend",actMarkup);
+          }
+          if(promptMarkup&&!metaEl.querySelector?.(".output-album-prompt")){
+            metaEl.insertAdjacentHTML("beforeend",promptMarkup);
+          }
+        }
+        const footActionsEl=host.querySelector(".output-album-lightbox-foot-actions");
+        if(footActionsEl){
+          const nextFoot=editRefControl+downloadControl;
+          if(footActionsEl.dataset?.footHtml!==nextFoot){
+            if(footActionsEl.dataset)footActionsEl.dataset.footHtml=nextFoot;
+            footActionsEl.innerHTML=nextFoot;
+            window.lucide?.createIcons?.({root:footActionsEl,attrs:{"aria-hidden":"true"}});
+          }
+        }
+        return;
+      }
+    }
     if(isWorkCover){
       const workDialog=root?.querySelector?.("[data-output-work-dialog]");
       if(workDialog?.open){
@@ -894,13 +981,14 @@ window.CompanionOutputPage=(()=>{
         }
       }
     }
+    if(host.dataset)host.dataset.lightboxImageId=item.image_id;
     host.innerHTML=`<button type="button" class="output-album-lightbox-mask" data-output-native-action="album-close" aria-label="关闭"></button>
       <section class="output-album-lightbox-card" role="dialog" aria-modal="true" aria-label="${esc(ariaTitle)}">
         <header>
           <div class="output-album-lightbox-head-copy">
             <strong>${esc(headingTitle)}</strong>
             ${posChip}
-            ${isReference?refRoleTags:isWorkCover?`<span class="output-album-lightbox-tag">${esc(item.work_type||"作品书封")}</span>`:`${(meta.origin_kind==="group"||meta.origin_kind==="qzone")?`<span class="output-album-lightbox-origin is-${esc(meta.origin_kind)}">${esc(meta.origin_kind==="group"&&meta.origin_scope_id?groupScopeDisplayName(meta.origin_scope_id):albumOriginLabel(meta))}</span>`:""}
+            ${isReference?refRoleTags:isWorkCover?`<span class="output-album-lightbox-tag">${esc(item.work_type||"作品书封")}</span>`:`${(meta.origin_kind==="group"||meta.origin_kind==="proactive"||meta.origin_kind==="qzone")?`<span class="output-album-lightbox-origin is-${esc(meta.origin_kind)}">${esc(meta.origin_kind==="group"&&meta.origin_scope_id?groupScopeDisplayName(meta.origin_scope_id):albumOriginLabel(meta))}</span>`:""}
             <span class="output-album-lightbox-tag">${esc(albumActionLabel(meta.action))}</span>`}
           </div>
           <div class="output-album-lightbox-head-actions">
@@ -910,7 +998,7 @@ window.CompanionOutputPage=(()=>{
         </header>
         <div class="output-album-lightbox-stage${albumZoomed?" is-zoomed":""}${showNav?"":" is-single"}">
           ${showNav?`<button type="button" class="output-album-nav prev" data-output-native-action="album-prev" aria-label="上一张"${position<=0?" disabled":""}>${icon("chevron-left")}</button>`:""}
-          <div class="output-album-lightbox-viewport">
+          <div class="output-album-lightbox-viewport" data-badge-key="${esc(badgeKey)}">
             <img class="output-album-lightbox-img" src="${esc(imageSrc)}" alt="${esc(filename)}" data-output-native-action="album-zoom" title="${albumZoomed?"点击适应窗口":"点击查看 1:1 细节"}">
             ${badge}
           </div>
@@ -920,20 +1008,18 @@ window.CompanionOutputPage=(()=>{
           <div class="output-album-lightbox-meta">
             <div class="output-album-filename-row">
               <code class="output-album-filename" title="${esc(filename)}">${esc(filename)}</code>
-              <button type="button" class="output-album-copy" data-output-native-action="album-copy-name" data-output-filename="${esc(filename)}" aria-label="复制文件名">${icon(albumCopyFeedback==="已复制"?"check":"copy")}<span>${esc(albumCopyFeedback||"复制文件名")}</span></button>
+              <button type="button" class="output-album-copy" data-copy-state="${esc(albumCopyFeedback||"")}" data-output-native-action="album-copy-name" data-output-filename="${esc(filename)}" aria-label="复制文件名">${icon(albumCopyFeedback==="已复制"?"check":"copy")}<span>${esc(albumCopyFeedback||"复制文件名")}</span></button>
             </div>
-            <small class="output-album-specs">${esc(specs||(isReference?"参考图":albumActionLabel(meta.action)))}</small>
+            <small class="output-album-specs">${esc(specsText)}</small>
             ${refContextParts.length?`<small class="output-album-outfit-context">${esc(refContextParts.join(" · "))}</small>`:""}
-            ${activities.length?`<small class="output-album-outfit-context">当日安排：${esc(activities.join("、"))}</small>`:""}
-            ${isOutfit&&generationPrompt?.positive?`<details class="output-album-prompt">
-              <summary>生图提示词</summary>
-              <pre>${esc(generationPrompt.positive)}</pre>
-              ${generationPrompt.negative?`<p>负向提示词</p><pre>${esc(generationPrompt.negative)}</pre>`:""}
-            </details>`:""}
+            ${activities.length?`<small class="output-album-outfit-context" data-output-album-activities>当日安排：${esc(activities.join("、"))}</small>`:""}
+            ${promptMarkup}
           </div>
           <div class="output-album-lightbox-foot-actions">${editRefControl}${downloadControl}</div>
         </footer>
       </section>`;
+    const footActionsInit=host.querySelector?.(".output-album-lightbox-foot-actions");
+    if(footActionsInit?.dataset)footActionsInit.dataset.footHtml=editRefControl+downloadControl;
     if(wasClosed&&canAnimateLightbox(host)){
       host.classList?.remove?.("is-open");
       requestAnimationFrame(()=>{if(!host.hidden&&currentLightboxItem())host.classList?.add?.("is-open");});
@@ -2716,6 +2802,7 @@ window.CompanionOutputPage=(()=>{
     if(action==="album-next"){stepAlbum(1);return;}
     if(action==="album-zoom"){
       if(!currentLightboxItem())return;
+      if(Date.now()<albumSwipeSuppressClickUntil)return;
       albumZoomed=!albumZoomed;renderAlbumLightbox();return;
     }
     if(action==="album-retry-full"){
@@ -2783,8 +2870,51 @@ window.CompanionOutputPage=(()=>{
       if(event.key==="ArrowRight"){event.preventDefault?.();stepWorkPreview(1);}
     }
   }
+  function startLightboxSwipe(source,x,y,pointerId,target){
+    if(!currentLightboxItem()||albumZoomed)return;
+    if(!target?.closest?.(".output-album-lightbox-stage"))return;
+    if(target.closest?.("button,a,summary,details"))return;
+    if(!Number.isFinite(x)||!Number.isFinite(y))return;
+    albumSwipe={source,x,y,pointerId};
+  }
+  function finishLightboxSwipe(source,x,y,pointerId){
+    if(!albumSwipe||albumSwipe.source!==source)return;
+    if(source==="pointer"&&albumSwipe.pointerId!==pointerId)return;
+    const dx=x-albumSwipe.x,dy=y-albumSwipe.y;
+    albumSwipe=null;
+    if(!currentLightboxItem()||albumZoomed)return;
+    if(Math.abs(dx)>=48&&Math.abs(dx)>Math.abs(dy)*1.2){
+      albumSwipeSuppressClickUntil=Date.now()+350;
+      stepAlbum(dx<0?1:-1);
+    }
+  }
+  function onLightboxPointerDown(event){
+    if(event.button!==undefined&&event.button>0)return;
+    startLightboxSwipe("pointer",event.clientX,event.clientY,event.pointerId,event.target);
+  }
+  function onLightboxPointerUp(event){
+    finishLightboxSwipe("pointer",event.clientX,event.clientY,event.pointerId);
+  }
+  function onLightboxPointerCancel(event){
+    if(albumSwipe?.source==="pointer"&&albumSwipe.pointerId===event.pointerId)albumSwipe=null;
+  }
+  function onLightboxTouchStart(event){
+    if(albumSwipe)return;
+    if(event.touches?.length!==1)return;
+    const touch=event.touches[0];
+    if(!touch)return;
+    startLightboxSwipe("touch",touch.clientX,touch.clientY,null,event.target);
+  }
+  function onLightboxTouchEnd(event){
+    const touch=event.changedTouches?.[0];
+    if(!touch){if(albumSwipe?.source==="touch")albumSwipe=null;return;}
+    finishLightboxSwipe("touch",touch.clientX,touch.clientY,null);
+  }
+  function onLightboxTouchCancel(){
+    if(albumSwipe?.source==="touch")albumSwipe=null;
+  }
   function unmount(){
-    ticket++;abort?.abort();abort=null;disconnectAlbumObserver();destroyAlbumAutoLoader();disconnectWorksObserver();destroyWorksAutoLoader();clearFullImageCache();clearTimeout(albumCopyTimer);albumCopyTimer=null;clearTimeout(albumLightboxCloseTimer);albumLightboxCloseTimer=null;
+    ticket++;abort?.abort();abort=null;disconnectAlbumObserver();destroyAlbumAutoLoader();disconnectWorksObserver();destroyWorksAutoLoader();clearFullImageCache();clearTimeout(albumCopyTimer);albumCopyTimer=null;clearTimeout(albumLightboxCloseTimer);albumLightboxCloseTimer=null;albumSwipe=null;albumSwipeSuppressClickUntil=0;
     clearTimeout(workDialogCopyTimer);workDialogCopyTimer=null;
     if(typeof document!=="undefined")document.documentElement?.classList?.remove?.("has-work-dialog-open");
     root=null;draft=base=null;naiStatus=null;busy="";scope="";observation=null;observationBusy=false;observationSeq++;observationRefreshedAt="";sceneEditorOpen=false;sceneDraft=null;sceneSaving=false;
@@ -2800,6 +2930,12 @@ window.CompanionOutputPage=(()=>{
     root.addEventListener("input",input,{signal:abort.signal});
     root.addEventListener("change",input,{signal:abort.signal});
     root.addEventListener("click",click,{signal:abort.signal});
+    root.addEventListener("pointerdown",onLightboxPointerDown,{signal:abort.signal,passive:true});
+    root.addEventListener("pointerup",onLightboxPointerUp,{signal:abort.signal,passive:true});
+    root.addEventListener("pointercancel",onLightboxPointerCancel,{signal:abort.signal,passive:true});
+    root.addEventListener("touchstart",onLightboxTouchStart,{signal:abort.signal,passive:true});
+    root.addEventListener("touchend",onLightboxTouchEnd,{signal:abort.signal,passive:true});
+    root.addEventListener("touchcancel",onLightboxTouchCancel,{signal:abort.signal,passive:true});
     if(typeof window.addEventListener==="function"){
       window.addEventListener("keydown",keydown,{signal:abort.signal});
       window.addEventListener("companion:workbench-state",()=>syncAuthoringSummary(),{signal:abort.signal});
