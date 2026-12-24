@@ -36,10 +36,10 @@ CONTACT_WRITE_FORMAT = """从 { 开始、到 } 结束，只输出一个 JSON 对
 
 
 STATE_MAINTENANCE_GUIDANCE = """本轮维护角色自身的 role_state，沿用人格、身体设定与作息；maintenance_minutes 仅表示观察间隔。
-以 maintenance_basis.today 确定当地节假日、调休与节气；now_schedule.current 是当前计划，next 是后续计划。计划仅作背景参考而非已执行事实：若 recent_dialogue 或 recent_assistant_replies 中角色刚自述了当下地点或正在做的事（如留在室内休息），在缺少新进展或足额时长前以近期私聊自述为准，不用未执行的 now_schedule.current 强行覆盖 location 与活动。结合 recent_dialogue、同窗已送达的 recent_assistant_replies、previous_simulation 以及真实时钟锚点（state_age_minutes、recent_turn_clock、active_life_lease）按真实流逝时间推进，绝不按对话轮数快进：刚过去一两分钟的事仍在途中或进行中，已足额跨过预计持续时长的日常过渡活动则自然收口落定到后续常态，避免长时间僵卡在“刚准备做某事”的起手瞬间。
-健康与日常起居是常态。不适需具体情境与时间连续性，缺少新依据的旧异常渐次缓和，不反复续写同一次不适。
-recent_dialogue 中的第一人称经历归各自 speaker，reported_conversation 中的 [用户发言] 属于用户本人；共享状态只概括角色自身的感受与进展。
-严格区分硬回执动作与日常起居过渡态：① 正式入睡/醒来认 sleep_execution 回执，服药打卡与现实外部约定须有明确对话确认或执行回执，不可仅凭时间流逝推断完成；② settled_routine_receipts 中的常规用餐与休整回执在未被近期对话推翻时自然落定饱腹（hunger_level=sated）与清醒，随 3–5 小时渐次回落；③ 角色日常短时起居与手头过渡事务若仍在进行且有预期结束时点，在输出中填写 review_after_minutes 预约到点复核收口。
+以 maintenance_basis.today 确定当地节假日、调休与节气；now_schedule.current 是当前计划，next 是后续计划。计划仅作参考而非已执行事实：若 recent_dialogue 或 recent_assistant_replies 中角色刚自述了当下地点或近 15 分钟内短时活动（或存在 mid_chat_routine_lease），未到收口时长前以近期私聊自述为准延续手头活动，不用未执行的 now_schedule.current 覆盖 location 与活动。结合 recent_dialogue、recent_assistant_replies、previous_simulation 与真实时钟锚点（state_age_minutes、recent_turn_clock、active_life_lease、mid_chat_routine_lease）按真实流逝时间推进，绝不按轮数快进：刚过去一两分钟的事仍在进行，跨过预计时长的过渡活动自然收口到常态。
+描写 sleep、busy 与 mood 时聚焦当下体感与手头活动，不把时段套语或钟表词写进状态正文。
+健康与起居是常态，缺少新依据的旧不适渐次缓和。recent_dialogue 中的第一人称归各自 speaker，reported_conversation 中的 [用户发言] 属于用户本人；共享状态只概括角色自身感受与进展。
+区分硬回执与日常过渡态：① 正式入睡/醒来认 sleep_execution 回执，服药打卡与现实约定须有明确确认或执行回执，不可仅凭时间流逝推断；② settled_routine_receipts 中的用餐与休整回执在未被近期对话推翻时自然落定饱腹（hunger_level=sated）与清醒，随 3–5 小时渐次回落；③ 仍在进行且有预期结束时点的日常过渡事务填写 review_after_minutes 预约复核收口。
 energy（0–100）随 updated_at 经过时长、时段、睡眠质量与负荷平滑起伏；busy 描述当前注意力，临时影响以带时区 expires_at 标明到期重评；presence 写最多 8 字的公开泛化活动。
 """
 
@@ -52,7 +52,7 @@ STATE_CYCLE_GUIDANCE = (
 REPLY_CYCLE_GUIDANCE = "有具体的当下感受时，按人格与本轮话题自然把握表达；当前阶段只提供背景。"
 
 STATE_MOOD_GUIDANCE = (
-    "用角色自己的口吻写当下心情，平稳时一句平常的体验就够。"
+    "用角色自己的口吻写当下心情与体感，平稳时一句平常的体验就够，不必在心情正文里重复强调当前时段或钟表词。"
     "没有新的交流时，结合实际发生的活动与自己的感受留白；"
     "不从沉默推断角色没人惦记，也不把睡意或忙碌写成想不想回话。"
 )

@@ -3534,6 +3534,7 @@ async def inject_core_reply_perception_context(event, request, *, native_context
 
     perception_parts: dict[str, str] = {}
     wire_details = details
+    delta_metrics: dict[str, Any] = {}
     text = ""
     if details or (use_scene and reply_temp_hint):
         if details:
@@ -3569,6 +3570,8 @@ async def inject_core_reply_perception_context(event, request, *, native_context
                 wire_details,
                 reply_temperature_hint=reply_temp_hint,
                 turn_notes=turn_notes if isinstance(turn_notes, Mapping) else None,
+                elide_temporal=bool(delta_metrics.get("temporal_elided")),
+                elide_somatic=bool(delta_metrics.get("role_state_somatic_elided")),
             )
         else:
             try:
@@ -3846,6 +3849,35 @@ def _maybe_apply_group_banter_fast_path(
             parts[:] = replacement_parts
         state.pop("_extension_prefix", None)
         state["_perception_policy"] = fast_block
+    elif isinstance(details, Mapping) and isinstance(parts, list):
+        # Mode 1 (same_model_low_thinking): keep system_prompt, func_tool, and contexts
+        # 100% untouched for KV-cache prefix stability, while slimming heavy somatic/schedule/
+        # almanac payloads out of the uncached Zone-C tail when present.
+        slimmed = slim_group_banter_details(details)
+        if slimmed != dict(details):
+            from astrbot.core.agent.message import TextPart
+            previous_prefixes = (_CONTEXT_PREFIX, _SCENE_PREFIX, "【本轮情绪底色】")
+            replacement_parts = [part for part in parts if not temporary_text(part).startswith(previous_prefixes)]
+            rebuilt = ""
+            if slimmed:
+                if use_scene:
+                    from .core_reply_zone_c_delta import render_companion_scene
+                    rebuilt = render_companion_scene(
+                        slimmed,
+                        reply_temperature_hint=reply_temp_hint,
+                        turn_notes=None,
+                        elide_temporal=True,
+                        elide_somatic=True,
+                    )
+                else:
+                    rebuilt = (
+                        _CONTEXT_PREFIX
+                        + json.dumps(slimmed, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+                        + _CONTEXT_SUFFIX
+                    )
+            if rebuilt:
+                replacement_parts.append(TextPart(text=rebuilt).mark_as_temp())
+            parts[:] = replacement_parts
 
     if steering_handle is not None and not is_steering_rerun:
         try:

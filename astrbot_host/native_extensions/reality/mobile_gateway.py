@@ -528,11 +528,17 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
                 'engine': default_engine,
                 'source': 'plugin',
                 'category': 'other',
+                'sub_category': '',
                 'tags': [],
-                'icon': 'gamepad-2',
+                'icon': '',
+                'icon_emoji': '',
                 'min_players': 2,
                 'max_players': 2,
                 'supports_lite_ui': True,
+                'supports_solo': False,
+                'supports_coop': False,
+                'supports_side_choice': False,
+                'ai_fill': False,
             }
         if not isinstance(raw, dict):
             return None
@@ -545,6 +551,10 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         tags = [_clean(item, 32) for item in raw_tags[:12] if _clean(item, 32)] if isinstance(raw_tags, (list, tuple)) else []
         min_p = int(_number(raw.get('min_players'), 2))
         max_p = int(_number(raw.get('max_players'), max(2, min_p)))
+        icon_emoji = _clean(raw.get('icon_emoji'), 16)
+        raw_icon = _clean(raw.get('icon'), 48)
+        if raw_icon.lower() == 'gamepad-2' and icon_emoji:
+            raw_icon = ''
         return {
             'game_type': game_type,
             'label': label,
@@ -554,11 +564,17 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             'engine': _clean(raw.get('engine'), 48) or default_engine,
             'source': _clean(raw.get('source'), 48) or 'plugin',
             'category': _clean(raw.get('category'), 48) or 'other',
+            'sub_category': _clean(raw.get('sub_category'), 48),
             'tags': tags,
-            'icon': _clean(raw.get('icon'), 48) or 'gamepad-2',
+            'icon': raw_icon,
+            'icon_emoji': icon_emoji,
             'min_players': max(1, min_p),
             'max_players': max(max(1, min_p), max_p),
             'supports_lite_ui': bool(raw.get('supports_lite_ui', True)),
+            'supports_solo': raw.get('supports_solo') is True,
+            'supports_coop': raw.get('supports_coop') is True,
+            'supports_side_choice': raw.get('supports_side_choice') is True,
+            'ai_fill': raw.get('ai_fill') is True,
         }
 
     async def _mobile_collect_extension_statuses(
@@ -3488,13 +3504,20 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         create_callback = getattr(api, "companion_v2_mobile_game_create", None)
         if not callable(create_callback):
             return self._mobile_game_unavailable_error()
+        side = _clean(payload.get("side"), 32)
+        difficulty = _clean(payload.get("difficulty"), 32)
+        create_kwargs: dict[str, Any] = {"via_mobile_gateway": True}
+        if side:
+            create_kwargs["side"] = side
+        if difficulty:
+            create_kwargs["difficulty"] = difficulty
         try:
             response = await asyncio.wait_for(
                 create_callback(
                     self._mobile_token_from_request(),
                     request_id,
                     game_type,
-                    via_mobile_gateway=True,
+                    **create_kwargs,
                 ),
                 timeout=MOBILE_GAME_CREATE_TIMEOUT_SECONDS,
             )
@@ -3579,16 +3602,22 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         if not resolved_room_id:
             return self._mobile_json_error('缺少游戏房间编号', 400)
         force = payload.get('force') is True
+        side = _clean(payload.get('side'), 32)
+        difficulty = _clean(payload.get('difficulty'), 32)
         callback = getattr(self.v2_host_api(), 'companion_v2_mobile_game_rematch', None)
         if not callable(callback):
             return self._mobile_json_error('当前版本暂不支持游戏房间再来一局', 503)
+        rematch_kwargs: dict[str, Any] = {'force': force, 'via_mobile_gateway': True}
+        if side:
+            rematch_kwargs['side'] = side
+        if difficulty:
+            rematch_kwargs['difficulty'] = difficulty
         try:
             response = await asyncio.wait_for(
                 callback(
                     self._mobile_token_from_request(),
                     resolved_room_id,
-                    force=force,
-                    via_mobile_gateway=True,
+                    **rematch_kwargs,
                 ),
                 timeout=MOBILE_GAME_CREATE_TIMEOUT_SECONDS,
             )

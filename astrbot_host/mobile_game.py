@@ -13,7 +13,7 @@ from .mobile_together import MobileTogetherBridge, REQUEST_ID
 
 _GAME_TYPE_RE = re.compile(r"^[a-z0-9_]{1,80}$")
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
-_MAX_GAMES = 128
+_MAX_GAMES = 192
 _MAX_BLOCKERS = 4
 _MAX_IDEMPOTENCY_ENTRIES = 64
 
@@ -156,6 +156,10 @@ def _sanitize_game_items(raw_games: Any) -> list[dict[str, Any]]:
             for value in tags[:12]
             if (cleaned := _clean_text(value, 32))
         ] if isinstance(tags, list) else []
+        icon_emoji = _clean_text(entry.get("icon_emoji"), 16)
+        raw_icon = _clean_text(entry.get("icon"), 48)
+        if raw_icon.lower() == "gamepad-2" and icon_emoji:
+            raw_icon = ""
         item = {
             "game_type": game_type,
             "label": label,
@@ -166,11 +170,17 @@ def _sanitize_game_items(raw_games: Any) -> list[dict[str, Any]]:
             "engine": _clean_text(entry.get("engine"), 48) or "external_plugin",
             "source": _clean_text(entry.get("source"), 48) or "plugin",
             "category": _clean_text(entry.get("category"), 48) or "other",
-            "icon": _clean_text(entry.get("icon"), 48) or "gamepad-2",
+            "sub_category": _clean_text(entry.get("sub_category"), 48),
+            "icon": raw_icon,
+            "icon_emoji": icon_emoji,
             "tags": clean_tags,
             "min_players": min_players,
             "max_players": max(min_players, max_players),
             "supports_lite_ui": entry.get("supports_lite_ui") is True,
+            "supports_solo": entry.get("supports_solo") is True,
+            "supports_coop": entry.get("supports_coop") is True,
+            "supports_side_choice": entry.get("supports_side_choice") is True,
+            "ai_fill": entry.get("ai_fill") is True,
         }
         items.append(item)
         if len(items) >= _MAX_GAMES:
@@ -280,12 +290,15 @@ class MobileGameBridge(MobileTogetherBridge):
         return resolve_status()
 
     async def create(self, session_token: str, request_id: str, kind: str,
-                     *, via_mobile_gateway: bool = False) -> dict[str, Any]:
+                     *, via_mobile_gateway: bool = False,
+                     side: str = "", difficulty: str = "") -> dict[str, Any]:
         if type(request_id) is not str or not REQUEST_ID.fullmatch(request_id):
             raise TaskError("mobile_request_id_required", "创建游戏需要保持不变的 request_id")
         normalized_kind = str(kind or "").strip().removeprefix("native_v2:")
         if not _GAME_TYPE_RE.fullmatch(normalized_kind):
             raise TaskError("mobile_game_invalid", "游戏类型不可用")
+        clean_side = _clean_text(side, 32)
+        clean_difficulty = _clean_text(difficulty, 32)
         user_id = self._mobile_user(session_token)
         resolved = self._target_context(user_id)
         if resolved is None:
@@ -313,10 +326,15 @@ class MobileGameBridge(MobileTogetherBridge):
             if same_provider and cached_kind != normalized_kind:
                 raise TaskError("mobile_request_id_conflict", "相同的 request_id 不能用于不同游戏类型")
         try:
-            kwargs = _supported_kwargs(creator, {
+            call_opts: dict[str, Any] = {
                 "via_mobile_gateway": bool(via_mobile_gateway),
                 "request_id": request_id,
-            })
+            }
+            if clean_side:
+                call_opts["side"] = clean_side
+            if clean_difficulty:
+                call_opts["difficulty"] = clean_difficulty
+            kwargs = _supported_kwargs(creator, call_opts)
             raw = creator(user_id, normalized_kind, **kwargs)
             if inspect.isawaitable(raw):
                 raw = await raw
@@ -357,10 +375,13 @@ class MobileGameBridge(MobileTogetherBridge):
         return {**response, "result": dict(response["result"])}
 
     async def rematch(self, session_token: str, room_id: str, *, force: bool = False,
-                      via_mobile_gateway: bool = False) -> dict[str, Any]:
+                      via_mobile_gateway: bool = False,
+                      side: str = "", difficulty: str = "") -> dict[str, Any]:
         if type(room_id) is not str or not room_id.strip() or len(room_id.strip()) > 128:
             raise TaskError("mobile_game_room_invalid", "游戏房间编号无效")
         cleaned_room_id = room_id.strip()
+        clean_side = _clean_text(side, 32)
+        clean_difficulty = _clean_text(difficulty, 32)
         user_id = self._mobile_user(session_token)
         resolved = self._target_context(user_id)
         if resolved is None:
@@ -375,10 +396,15 @@ class MobileGameBridge(MobileTogetherBridge):
                 "请先安装并启用支持再来一局的外部游戏插件 星光游戏伴侣",
             )
         try:
-            kwargs = _supported_kwargs(rematcher, {
+            call_opts: dict[str, Any] = {
                 "force": bool(force),
                 "via_mobile_gateway": bool(via_mobile_gateway),
-            })
+            }
+            if clean_side:
+                call_opts["side"] = clean_side
+            if clean_difficulty:
+                call_opts["difficulty"] = clean_difficulty
+            kwargs = _supported_kwargs(rematcher, call_opts)
             raw = rematcher(user_id, cleaned_room_id, **kwargs)
             if inspect.isawaitable(raw):
                 raw = await raw
