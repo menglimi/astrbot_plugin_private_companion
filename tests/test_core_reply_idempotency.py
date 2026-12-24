@@ -463,6 +463,99 @@ class ReplyDeliveryNetTests(unittest.IsolatedAsyncioTestCase):
         out = filt.feed("<pc_tu") + filt.feed("rn_done/>") + filt.finish()
         self.assertEqual(out, "")
 
+    def test_steered_continuation_resets_delivery_ledger_and_finish_turn_flag(self):
+        from astrbot_host.core_reply_idempotency import (
+            DELIVERY_NET_KEY,
+            DELIVERY_SEQUENCE_KEY,
+            DELIVERY_TURN_KEY,
+            NATIVE_TOOL_KEYS_KEY,
+            TURN_DELIVERY_LEDGER_KEY,
+            begin_core_reply_delivery_turn,
+            evaluate_completed_turn_suppression,
+            record_turn_delivery,
+            remember_native_tool_message,
+            should_drop_native_tool_response,
+        )
+        from astrbot_host.core_reply_turn_gate import _reset_gate_for_steered_continuation
+
+        event = DeliveryEvent()
+        event.unified_msg_origin = "qq:FriendMessage:3781297206"
+        core_state = {
+            "prepared": {"channel": "private"},
+            "send_unknown": 0,
+            "send_failed": 0,
+        }
+        event.set_extra(CORE_REPLY_CONTEXT_EXTRA, core_state)
+        begin_core_reply_delivery_turn(event)
+        orig_turn = core_state[DELIVERY_TURN_KEY]
+        orig_seq = core_state[DELIVERY_SEQUENCE_KEY]
+
+        # First subturn sends a message with finish_turn=True and records native send flag
+        first_msg = MessageChain([Plain("第一子轮已发送回复")])
+        remember_native_tool_message(event, first_msg)
+        record_turn_delivery(
+            event,
+            tool="send_message_to_user",
+            target_session="qq:FriendMessage:3781297206",
+            current_session="qq:FriendMessage:3781297206",
+            has_text=True,
+            text="第一子轮已发送回复",
+            finish_turn=True,
+        )
+        core_state["_last_native_send_finish_turn"] = True
+
+        # Before steered reset, a new prose reply would be suppressed
+        self.assertTrue(
+            evaluate_completed_turn_suppression(
+                event, MessageChain([Plain("续跑后的新回复")])
+            )[0]
+        )
+
+        # Steered continuation resets the gate and per-subturn delivery state
+        gate = {
+            "event": event,
+            "rounds_with_tools": 2,
+            "deferred": ["old"],
+            "released": 1,
+            "emitted": True,
+            "failed": False,
+            "steered_continuations": 0,
+        }
+        _reset_gate_for_steered_continuation(gate, trigger="round_steering_interrupt")
+
+        # Per-subturn state and _last_native_send_finish_turn are cleared
+        self.assertNotIn(TURN_DELIVERY_LEDGER_KEY, core_state)
+        self.assertNotIn(NATIVE_TOOL_KEYS_KEY, core_state)
+        self.assertNotIn(DELIVERY_NET_KEY, core_state)
+        self.assertNotIn("_last_native_send_finish_turn", core_state)
+
+        # Turn-level identity is preserved
+        self.assertEqual(core_state[DELIVERY_TURN_KEY], orig_turn)
+        self.assertEqual(core_state[DELIVERY_SEQUENCE_KEY], orig_seq)
+
+        # Continuation reply is no longer suppressed by prior subturn ledger
+        continued_msg = MessageChain([Plain("续跑后的新回复")])
+        self.assertFalse(evaluate_completed_turn_suppression(event, continued_msg)[0])
+        self.assertFalse(should_drop_native_tool_response(event, continued_msg))
+
+        # Dedupe still works normally within the new subturn
+        remember_native_tool_message(event, continued_msg)
+        record_turn_delivery(
+            event,
+            tool="send_message_to_user",
+            target_session="qq:FriendMessage:3781297206",
+            current_session="qq:FriendMessage:3781297206",
+            has_text=True,
+            text="续跑后的新回复",
+            finish_turn=True,
+        )
+        self.assertTrue(should_drop_native_tool_response(event, continued_msg))
+        self.assertTrue(
+            evaluate_completed_turn_suppression(
+                event, MessageChain([Plain("新子轮的重复收尾")])
+            )[0]
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
