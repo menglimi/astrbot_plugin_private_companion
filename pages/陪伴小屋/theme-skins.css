@@ -15,7 +15,7 @@ button:focus-visible,a:focus-visible,input:focus-visible,textarea:focus-visible,
   color:var(--t-on-solid);box-shadow:var(--t-shadow)}
 .button.primary:hover{border-color:var(--t-accent-solid-hover);background:var(--t-accent-solid-hover);color:var(--t-on-solid)}
 .button.danger{border-color:var(--t-risk);background:var(--t-risk-quiet);color:var(--t-risk-ink)}
-input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),textarea,select{
+:where(input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),textarea,select){
   border-color:var(--t-line-firm);border-radius:var(--r-sm);background-color:var(--t-surface);color:var(--t-text)}
 
 #homeShell{background-color:var(--t-canvas);background-image:var(--skin-canvas-pattern,none);

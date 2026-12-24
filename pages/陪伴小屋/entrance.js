@@ -305,7 +305,13 @@ window.CompanionEntrance = (() => {
        全屏那一拍也一并跳过——否则减弱动效的用户会看到一次满屏闪现。 */
     if (!controller || options.reducedMotion || REDUCED()) {
       log.push("degrade", {reason: !controller ? "no-controller" : "reduced-motion"});
-      const done = (controller ? frameOrSkip(signal) : Promise.resolve()).then(() => {
+      const warm = controller && typeof controller.warmup === "function"
+        ? Promise.race([
+          controller.warmup().catch(() => {}),
+          new Promise(resolve => signal.addEventListener("skip", resolve, {once: true})),
+        ])
+        : Promise.resolve();
+      const done = warm.then(() => (controller ? frameOrSkip(signal) : Promise.resolve())).then(() => {
         finishStage();
         return true;
       });
@@ -498,6 +504,17 @@ window.CompanionEntrance = (() => {
           controller.resize?.();
           if (controller.setEntranceProgress) controller.setEntranceProgress(0);
           else controller.focus?.("overview");
+        }
+        /* 启动幕仍遮罩期间异步预编译 Shader 并预烘焙阴影贴图，首帧及拉远中段零卡顿。 */
+        if (live() && typeof controller.warmup === "function") {
+          await Promise.race([
+            controller.warmup().catch(() => {}),
+            new Promise(resolve => signal.addEventListener("skip", resolve, {once: true})),
+          ]);
+          if (live()) {
+            if (buildFromBottom) controller.setConstructionProgress?.(0);
+            if (controller.setEntranceProgress) controller.setEntranceProgress(0);
+          }
         }
         await frameOrSkip(signal);
         markReady();

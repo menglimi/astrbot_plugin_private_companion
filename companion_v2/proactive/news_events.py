@@ -62,8 +62,9 @@ def attribution_suffix(material):
 
 
 class NewsContactEvents:
-    def __init__(self, contacts, port):
+    def __init__(self, contacts, port, *, article_fetcher=None):
         self.contacts, self.port = contacts, port
+        self._article_fetcher = article_fetcher
         self.runtime = contacts.runtime
         self.guard = bind(self.runtime, SOURCE_OWNER, self._validate_source)
         self._maintenance_workers = {}
@@ -71,6 +72,10 @@ class NewsContactEvents:
         self._feed_locks = {}
         self._retry_backoff = ConfigErrorBackoff(base_seconds=int(RETRY.total_seconds()), max_seconds=3600, log_interval_seconds=3600)
         self._closed = False
+
+    def bind_article_fetcher(self, fetcher):
+        """Attach an optional async web-article fetcher (e.g. CEP ``web.fetch_article``)."""
+        self._article_fetcher = fetcher if callable(fetcher) else None
 
     def close(self):
         self._closed = True
@@ -150,7 +155,45 @@ class NewsContactEvents:
         items.sort(key=lambda value: (value["published_at"], value["url"]), reverse=True)
         return items[:MAX_FEED_ITEMS]
 
+    @staticmethod
+    def _apply_enriched_excerpt(article, fetched, *, summary_label="搜索摘要："):
+        content = fetched.get("content")
+        if type(content) is not str or not content.strip():
+            return None
+        excerpt = "\n".join(line.strip() for line in content.splitlines() if line.strip())[:760]
+        existing_summary = str(article.get("summary") or "").strip()[:180]
+        parts = ["网页正文摘录：" + excerpt]
+        if existing_summary:
+            parts.append(summary_label + existing_summary)
+        title = fetched.get("title")
+        if type(title) is not str or not title.strip() or len(title.strip()) > 240:
+            title = article["title"]
+        return {**article, "title": title.strip(), "summary": "\n".join(parts)[:1000]}
+
     async def _enrich_selected_article(self, port, article):
+        article_fetcher = self._article_fetcher
+        if callable(article_fetcher) and isinstance(article.get("url"), str) and article["url"]:
+            fetched = None
+            try:
+                try:
+                    fetched = await asyncio.wait_for(
+                        article_fetcher(article["url"], max_chars=2400, timeout_seconds=8.0, purpose="news_enrich"),
+                        timeout=10,
+                    )
+                except TypeError:
+                    fetched = await asyncio.wait_for(article_fetcher(article["url"]), timeout=10)
+            except Exception:
+                fetched = None
+            if isinstance(fetched, dict):
+                status = str(fetched.get("status") or "").strip().lower()
+                if status in ("blocked", "challenge"):
+                    return article
+                if fetched.get("ok") is True or ("ok" not in fetched and fetched.get("content")):
+                    label = "搜索摘要：" if getattr(port, "kind", "") == "search" else "原摘要："
+                    enriched = self._apply_enriched_excerpt(article, fetched, summary_label=label)
+                    if enriched is not None:
+                        return enriched
+
         fetcher = getattr(port, "fetch_article", None)
         if getattr(port, "kind", "") != "search" or not callable(fetcher):
             return article
@@ -160,18 +203,8 @@ class NewsContactEvents:
             return article
         if not isinstance(fetched, dict):
             return article
-        content = fetched.get("content")
-        if type(content) is not str or not content.strip():
-            return article
-        excerpt = "\n".join(line.strip() for line in content.splitlines() if line.strip())[:760]
-        search_summary = article["summary"].strip()[:180]
-        parts = ["网页正文摘录：" + excerpt]
-        if search_summary:
-            parts.append("搜索摘要：" + search_summary)
-        title = fetched.get("title")
-        if type(title) is not str or not title.strip() or len(title.strip()) > 240:
-            title = article["title"]
-        return {**article, "title": title.strip(), "summary": "\n".join(parts)[:1000]}
+        enriched = self._apply_enriched_excerpt(article, fetched, summary_label="搜索摘要：")
+        return enriched if enriched is not None else article
 
     def _feed_cache_key(self, port):
         return SHARED_FEED_PREFIX + self.source_fingerprint(port)

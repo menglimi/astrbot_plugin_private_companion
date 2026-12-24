@@ -7,7 +7,7 @@ from zoneinfo import ZoneInfo
 import json
 import re
 
-from companion_v2.execution.models import TaskError, digest, encode, require
+from companion_v2.execution.models import TaskError, digest, encode, require, stamp
 from companion_v2.foundation.outcome import Outcome
 from companion_v2.foundation.refs import OperationRef, RoleOwnerRef, ScopeKind, SourceRef, VersionRef
 from companion_v2.identity_policy.models import AuthorizationTier, GrantState
@@ -27,6 +27,7 @@ from companion_v2.role_work.work_models import RoleWorkSpec
 from companion_v2.role_work.journal import codec
 from companion_v2.role_work.journal.models import (DreamRecall, JournalContext, JournalDraft, JournalKey,
     JournalKind, JournalOrigin, JournalRef, JournalState)
+from companion_v2.role_work.journal.triggers import MAX_DIARY_BACKFILL_DAYS
 
 from .configuration import DEFAULTS, GROUP, OWNER as CONFIGURATION_OWNER, target_for, values
 from .runtime import normalize_sleep_title
@@ -55,6 +56,7 @@ _LIFE_STATUS_TABLES = frozenset({
     "runtime_metadata",
 })
 _LIFE_STATUS_CACHE_BUCKET_SECONDS = 15
+MISSING_DIARY_LOOKBACK_DAYS = 14
 
 
 class RoleLifeManagement:
@@ -413,8 +415,10 @@ class RoleLifeManagement:
             lineage = operation.operation.version.lineage_id
             if lineage not in known_targets:
                 created = operation.created_at.astimezone(zone).date()
-                index_day(created.isoformat())
-                index_day((created - timedelta(days=1)).isoformat())
+                for delta in (0, -1, 1, *range(-2, -(MAX_DIARY_BACKFILL_DAYS + 1), -1)):
+                    index_day((created + timedelta(days=delta)).isoformat())
+                    if lineage in known_targets:
+                        break
             target = dict(known_targets.get(lineage, {}))
             is_newest = lineage not in newest
             newest.add(lineage)
@@ -424,7 +428,45 @@ class RoleLifeManagement:
             abandonable = receipt.abandonable and bool(target) and is_newest and not target_has_body
             receipts.append({**target, "key": row["operation_id"], "state": receipt.state,
                 "code": receipt.failure_code, "operation_id": row["operation_id"],
+                "created_at": stamp(operation.created_at),
                 "retryable": retryable, "abandonable": abandonable})
+        today_date = now.astimezone(zone).date()
+        today_local_date = today_date.isoformat()
+        missing_start = (today_date - timedelta(days=MISSING_DIARY_LOOKBACK_DAYS)).isoformat()
+        missing_end = (today_date - timedelta(days=1)).isoformat()
+        covered_diary_dates = set()
+        for jrow in self.runtime.read_all(
+            """SELECT local_date, context_json FROM role_journals
+               WHERE owner_key = ? AND kind = ? AND state IN ('active', 'deleted')
+                 AND local_date >= ? AND local_date <= ?""",
+            (digest(self.owner), JournalKind.DIARY.value, missing_start, missing_end),
+        ):
+            try:
+                jtarget = codec.context(json.loads(jrow["context_json"]))
+            except (KeyError, TypeError, ValueError):
+                continue
+            if jtarget.scope == self.context.scope:
+                covered_diary_dates.add(jrow["local_date"])
+        diary_receipt_by_date = {}
+        for item in receipts:
+            if (item.get("kind") == JournalKind.DIARY.value
+                    and item.get("local_date")
+                    and item["local_date"] not in diary_receipt_by_date):
+                diary_receipt_by_date[item["local_date"]] = item
+        missing_diary_dates = []
+        for offset in range(1, MISSING_DIARY_LOOKBACK_DAYS + 1):
+            day_str = (today_date - timedelta(days=offset)).isoformat()
+            if day_str in covered_diary_dates:
+                continue
+            matched = diary_receipt_by_date.get(day_str)
+            matched_state = matched.get("state") if matched else None
+            missing_diary_dates.append({
+                "local_date": day_str,
+                "state": matched_state if matched_state in ("failed", "unknown", "abandoned_unknown") else "absent",
+                "operation_id": matched.get("operation_id") if matched else None,
+                "retryable": bool(matched.get("retryable")) if matched else False,
+                "abandonable": bool(matched.get("abandonable")) if matched else False,
+            })
         # Retain the aggregate for older clients. Eligibility is target-specific.
         journal_unresolved = any(
             item.get("retryable") is not None and item.get("state") in ("unknown", "uncertain", "accepted")
@@ -461,6 +503,9 @@ class RoleLifeManagement:
                                   "dream_date": sleep_days[a.activity_id]} for a in sleep_activities],
             "next_sleep_activity": next_sleep_activity,
             "journals": journals,
+            "today_local_date": today_local_date,
+            "backfill_max_days": MAX_DIARY_BACKFILL_DAYS,
+            "missing_diary_dates": missing_diary_dates,
             "next_date": last_local_date if len(distinct_dates) == 50 else None,
             "receipts": receipts[-60:], "running": list(self.life._workers),
             "journal_unresolved": journal_unresolved}
@@ -620,8 +665,8 @@ class RoleLifeManagement:
             op = require(self.operations.get(operation_id))
             zone = ZoneInfo(timezone_name)
             created = op.created_at.astimezone(zone).date()
-            for candidate_day in (created.isoformat(), (created - timedelta(days=1)).isoformat(),
-                                  (created + timedelta(days=1)).isoformat()):
+            for delta in (0, -1, 1, *range(-2, -(MAX_DIARY_BACKFILL_DAYS + 1), -1)):
+                candidate_day = (created + timedelta(days=delta)).isoformat()
                 for candidate_kind in JournalKind:
                     if digest(JournalKey(self.owner, candidate_kind, candidate_day)) == op.operation.version.lineage_id:
                         kind_raw = candidate_kind.value
@@ -668,19 +713,42 @@ class RoleLifeManagement:
             if data.get("view_token") != self.token(operator, access, identifier, revision):
                 raise TaskError("life_view_stale", "refresh before applying this change")
             op_id = self.operation_id("life-command-", operator, key)
-            if action in ("diary", "dream", "derive"):
+            if action in ("diary", "dream", "derive", "backfill", "retry"):
                 await self.life.preflight()
                 if self.life.settings is None:
                     self.life.refresh()
-                if action == "diary":
+                effective_action = action
+                if action == "retry":
+                    retry_kind = str(data.get("kind") or "").strip().lower()
+                    if retry_kind == JournalKind.DREAM.value or (
+                        not retry_kind and data.get("activity_id") is not None
+                    ):
+                        effective_action = "dream"
+                    elif retry_kind in ("", JournalKind.DIARY.value):
+                        effective_action = "diary"
+                    else:
+                        raise ValueError("unsupported retry kind")
+                elif action == "backfill":
+                    if type(data.get("local_date")) is not str or not data["local_date"].strip():
+                        raise TaskError("journal_date_invalid", "backfill requires a valid local_date")
+                    effective_action = "diary"
+                if effective_action == "diary":
+                    raw_local_date = data.get("local_date")
+                    if raw_local_date is not None:
+                        if type(raw_local_date) is not str:
+                            raise TaskError("journal_date_invalid", "invalid local_date format")
+                        try:
+                            date.fromisoformat(raw_local_date)
+                        except ValueError:
+                            raise TaskError("journal_date_invalid", "invalid local_date format") from None
                     retry_of = data.get("retry_of")
                     if retry_of is None:
                         zone = (self.life.settings or {}).get("timezone") or "Asia/Shanghai"
-                        day = data.get("local_date") or self.app.now().astimezone(ZoneInfo(zone)).date().isoformat()
+                        day = raw_local_date or self.app.now().astimezone(ZoneInfo(zone)).date().isoformat()
                         retry_of = self._latest_abandoned_unknown_operation(JournalKind.DIARY, day)
-                    result = await self.life.diary(local_date=data.get("local_date"), retry_of=retry_of,
+                    result = await self.life.diary(local_date=raw_local_date, retry_of=retry_of,
                                                    request_id=key, regenerate=True)
-                elif action == "dream":
+                elif effective_action == "dream":
                     activity = self._activity(identifier)
                     if activity.work.kind != "sleep" or activity.state is not State.COMPLETED or activity.revision != revision:
                         raise TaskError("life_sleep_invalid", "select the unchanged completed sleep")

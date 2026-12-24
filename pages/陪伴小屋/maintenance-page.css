@@ -165,8 +165,10 @@
   transition: background-color 160ms ease, border-color 160ms ease, transform 160ms ease;
 }
 
-.maint-refresh { color: var(--t-text-invert); border-color: color-mix(in srgb, var(--t-text-invert) 34%, transparent); background: transparent; }
-.maint-refresh:hover:not(:disabled) { background: color-mix(in srgb, var(--t-text-invert) 10%, transparent); }
+.maint-board-head .maint-refresh { color: var(--t-text-invert); border-color: color-mix(in srgb, var(--t-text-invert) 34%, transparent); background: transparent; }
+.maint-board-head .maint-refresh:hover:not(:disabled) { background: color-mix(in srgb, var(--t-text-invert) 10%, transparent); }
+.maint-log-controls .maint-refresh { color: var(--t-accent-ink); border-color: var(--t-line-firm); background: var(--t-surface); }
+.maint-log-controls .maint-refresh:hover:not(:disabled) { border-color: var(--t-accent); background: var(--t-accent-quiet); transform: translateY(-1px); }
 .maint-probe-button:hover:not(:disabled) { border-color: var(--t-accent); background: var(--t-accent-quiet); transform: translateY(-1px); }
 .maint-refresh:focus-visible,
 .maint-probe-button:focus-visible,

@@ -209,6 +209,48 @@ class CalendarService:
                 "skipped_reasons": {key: count for key, count in skipped_reasons.items() if count},
                 "next_cursor": next_cursor}
 
+    def pending_commitments(self, context, *, limit=8):
+        """Readable, upcoming commitments from this participant's private calendar."""
+        if type(limit) is not int or not 1 <= limit <= 20:
+            raise TaskError("calendar_query_invalid", "commitment limit must be between 1 and 20")
+        now = self.tasks.now()
+        page = self.inventory(
+            context,
+            limit=100,
+            kinds=("commitment",),
+            active_since=now - timedelta(days=1),
+            include_cancelled=False,
+            order_by="schedule",
+        )
+        pending = []
+        for record in page["items"]:
+            if record.get("state") != "proposed":
+                continue
+            schedule = Schedule.restore(record.get("schedule"))
+            if schedule is None:
+                continue
+            sequence = schedule.first_at_or_after(now)
+            exceptions = record.get("exceptions") or {}
+            while sequence is not None:
+                sequence_text = str(sequence)
+                if sequence_text in exceptions:
+                    moved_to = exceptions[sequence_text]
+                    occurrence = datetime.fromisoformat(moved_to) if moved_to else None
+                else:
+                    occurrence = schedule.at(sequence)
+                if occurrence is None:
+                    if sequence_text not in exceptions:
+                        break
+                    sequence += 1
+                    continue
+                if occurrence >= now:
+                    pending.append({**record, "next_start": occurrence.isoformat()})
+                    break
+                sequence += 1
+            if len(pending) == limit:
+                break
+        return tuple(pending)
+
     @staticmethod
     def _window_occurrences(row, start, end):
         schedule = Schedule.restore(row["schedule"])

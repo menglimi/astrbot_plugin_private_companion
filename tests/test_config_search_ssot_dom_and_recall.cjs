@@ -220,8 +220,7 @@ test("Tier 2: models-page streamingPolicyCard and image-materials AlbumRetention
   const materialsSrc = readPage("image-materials-page.js");
   assert.match(materialsSrc, /data-collapsible-id="image-materials\.album-retention"/);
   assert.match(materialsSrc, /data-im-retention-field="enabled"/);
-  assert.match(materialsSrc, /data-im-retention-field="max_age_days"/);
-  assert.match(materialsSrc, /data-im-retention-field="max_images"/);
+  assert.match(materialsSrc, /\[\["max_age_days","最多保留天数",3650\],\["max_images","最多保留张数",50000\]\]/);
   assert.match(materialsSrc, /data-im-orphans-preview/);
   assert.match(materialsSrc, /data-im-orphans-cleanup/);
 

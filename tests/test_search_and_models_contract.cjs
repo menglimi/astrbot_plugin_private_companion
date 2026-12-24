@@ -81,6 +81,7 @@ function createNavAndSearchContext(overrides = {}) {
     "memory-settings-section.js",
     "perception-native-page.js",
     "contact-page.js",
+    "phone-usage.js",
   ]) {
     vm.runInContext(readPage(name), context, {filename: name});
   }
@@ -118,6 +119,7 @@ function collectKnownDomIdsAndClasses(ctx) {
     ctx.run("renderDecisionOriginal()"),
     ctx.run("['profile','relationship','knowledge'].map(p => { selfPane = p; return renderGovernanceOriginal(); }).join('\\n')"),
     ctx.run("renderModelsPage()"),
+    ctx.run("renderMaintenancePage()"),
     ctx.run("renderContactPage()"),
     ctx.run("renderPhoneUsage()"),
     ctx.run("renderMobileConnection()"),

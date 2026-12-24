@@ -1116,8 +1116,20 @@ class RoleLifeRuntime:
     async def diary(self, *, local_date=None, retry_of=None, request_id=None, regenerate=False):
         await self.preflight()
         zone = self.settings["timezone"]
-        day = local_date or self.app.now().astimezone(ZoneInfo(zone)).date().isoformat()
-        event = self.event("diary-" + day, "夜深安静下来了，想写下今天的私人日记。")
+        today_local = self.app.now().astimezone(ZoneInfo(zone)).date().isoformat()
+        if local_date is not None:
+            if type(local_date) is not str:
+                return Outcome.failed("journal_date_invalid", "invalid local_date format")
+            try:
+                date.fromisoformat(local_date)
+            except ValueError:
+                return Outcome.failed("journal_date_invalid", "invalid local_date format")
+        day = local_date or today_local
+        if day < today_local:
+            trigger_text = f"回想起 {day} 那一天的片段与心绪，想补写下 {day} 的私人日记。"
+        else:
+            trigger_text = "夜深安静下来了，想写下今天的私人日记。"
+        event = self.event("diary-" + day, trigger_text)
         result = await self.app.journal_triggers.daily(self.context, event, local_date=day, timezone=zone,
             regenerate=regenerate, role_instruction=self.instruction, retry_of=retry_of, retry_id=request_id if retry_of else None)
         if result.is_success and result.unwrap().state == "written":

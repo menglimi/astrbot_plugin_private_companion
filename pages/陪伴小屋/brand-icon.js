@@ -269,10 +269,15 @@ window.CompanionBrandIcon = (() => {
     throw new Error("页面连接尚未就绪，请稍后重试。");
   }
 
+  let loadedFromServer = false;
   async function load({ force = false } = {}) {
     if (loadPromise && !force) return loadPromise;
+    if (loadedFromServer && !force) return snapshot();
     loadPromise = apiCall("GET", "brand-icon/meta")
-      .then(data => applyMeta(data || {}))
+      .then(data => {
+        loadedFromServer = true;
+        return applyMeta(data || {});
+      })
       .catch(() => {
         state = { ...state, loaded: true, hydratedFromCache: false };
         setRootBrandIconState(state.custom && state.data_url ? "custom" : "default");

@@ -106,7 +106,7 @@ WINDOW_CAPABILITIES = frozenset({
     "external_state.write", "external_state.read", "role_identity.read",
     "room_state.sync", "media_moment.submit", "proactive.signal", "artifacts.read",
     "album.write", "device_context.read", "memory.sync", "role_context.read", "role_activities.read",
-    "image.generate", "scene_chat.reply", "scene_chat.deliver",
+    "image.generate", "scene_chat.reply", "scene_chat.deliver", "afterglow.record",
 })
 
 # Suggested checkboxes only. A private window grants access on explicit save.
@@ -119,6 +119,7 @@ DEFAULT_SYNC_CAPABILITIES = frozenset({
 EXTENSION_PERMISSIONS_CHANGED_TOPIC = "extension.permissions_changed"
 
 _PREFIX = "cep.window.v1:"
+_SERVICE_PREFIX = "cep.service.v1:"
 # Compatibility status slots belong to a specific verified host extension.
 _RESERVED_GATEWAY_STATUS = {"map": ("astrbot_plugin_map_companion", "/map")}
 _SELECTOR_KEYS = ("role_id", "target_id", "bot_id")
@@ -141,6 +142,10 @@ def _bounded(item):
 
 def _key(plugin_id, selection):
     return _PREFIX + plugin_id + ":" + digest(selection)
+
+
+def _service_key(service_type, provider_id):
+    return _SERVICE_PREFIX + digest([service_type, provider_id])
 
 
 def plugin_active(controller, plugin_id, plugin):
@@ -323,8 +328,13 @@ class WindowGrants:
         enabled = saved.get("capabilities", []) if reviewed else []
         requested = sorted(entry.capabilities & WINDOW_CAPABILITIES) if entry else []
         recommended = sorted(DEFAULT_SYNC_CAPABILITIES & set(requested))
+        display_name = (
+            (entry.display_name if entry is not None and getattr(entry, "display_name", "") else "")
+            or (saved.get("display_name") if isinstance(saved.get("display_name"), str) else "")
+        )
         return {
             "extension_id": plugin_id,
+            "display_name": display_name,
             "connected": entry is not None,
             "requested": requested,
             "granted": enabled,
@@ -347,6 +357,7 @@ class WindowGrants:
             "context_key": context_key,
             "extensions": extensions,
             "pending_count": sum(1 for item in extensions if item["needs_review"]),
+            "services": ServiceGrants(self.api).list_services(),
         }
 
     def update(self, selection, *, extension_id, capabilities, context_key, edit_token):
@@ -372,6 +383,11 @@ class WindowGrants:
                 "selection": selection,
                 "identity": context_key,
                 "plugin_id": extension_id,
+                "display_name": (
+                    entry.display_name
+                    if entry is not None and getattr(entry, "display_name", "")
+                    else (saved.get("display_name") if isinstance(saved.get("display_name"), str) else "")
+                ),
                 "capabilities": sorted_caps,
                 "version": secrets.token_hex(16),
                 "grant_source": "manual",
@@ -438,3 +454,166 @@ class WindowGrants:
         self.resolve(entry, capability="memory.sync", version=payload["authorization_version"],
                      **{field: payload[field] for field in fields})
         return True
+
+
+class ServiceGrants:
+    """Host-level enable/disable grants for stateless utility service providers.
+
+    Unlike ``WindowGrants`` (strictly fail-closed for private chat data), active
+    stateless utility services (e.g. ``web.fetch_article``, ``audio.transcribe``)
+    default to enabled once installed and can be toggled off/on instantly with
+    persistence in ``runtime_metadata`` under ``cep.service.v1:*``.
+    """
+
+    def __init__(self, api):
+        self.api = api
+        self.controller = getattr(api, "controller", None)
+        self.runtime = getattr(self.controller, "runtime", None)
+        self.registry = api.extension_bus.service_providers
+
+    def _memory_store(self) -> dict[str, dict]:
+        if self.controller is None:
+            return {}
+        store = getattr(self.controller, "_cep_service_grants_memory", None)
+        if not isinstance(store, dict):
+            store = {}
+            try:
+                setattr(self.controller, "_cep_service_grants_memory", store)
+            except Exception:
+                pass
+        return store
+
+    def _read_saved(self, service_type: str, provider_id: str) -> dict | None:
+        key = _service_key(service_type, provider_id)
+        if self.runtime is not None:
+            try:
+                row = self.runtime.read_one("SELECT value FROM runtime_metadata WHERE key = ?", (key,))
+            except Exception:
+                row = None
+            if row is not None:
+                try:
+                    doc = json.loads(row["value"])
+                    if isinstance(doc, dict):
+                        return doc
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    return None
+        cached = self._memory_store().get(key)
+        return dict(cached) if isinstance(cached, dict) else None
+
+    def _all_saved(self) -> dict[tuple[str, str], dict]:
+        saved: dict[tuple[str, str], dict] = {}
+        for doc in self._memory_store().values():
+            if isinstance(doc, dict) and doc.get("service_type") and doc.get("provider_id"):
+                saved[(str(doc["service_type"]), str(doc["provider_id"]))] = doc
+        if self.runtime is not None:
+            try:
+                rows = self.runtime.read_all(
+                    "SELECT key,value FROM runtime_metadata WHERE key >= ? AND key < ?",
+                    (_SERVICE_PREFIX, _SERVICE_PREFIX[:-1] + ";"),
+                )
+            except Exception:
+                rows = ()
+            for row in rows:
+                try:
+                    doc = json.loads(row["value"])
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    continue
+                if isinstance(doc, dict) and doc.get("service_type") and doc.get("provider_id"):
+                    saved[(str(doc["service_type"]), str(doc["provider_id"]))] = doc
+        return saved
+
+    def is_service_enabled(self, service_type: str, provider_id: str) -> bool:
+        from .extension_bus import ALLOWED_SERVICE_TYPES
+
+        if service_type not in ALLOWED_SERVICE_TYPES or not _bounded(provider_id):
+            return False
+        doc = self._read_saved(service_type, provider_id)
+        if doc is None:
+            return True
+        return bool(doc.get("enabled", True))
+
+    def set_service_enabled(self, service_type: str, provider_id: str, enabled: bool) -> dict:
+        from .extension_bus import ALLOWED_SERVICE_TYPES
+
+        _check(service_type in ALLOWED_SERVICE_TYPES and _bounded(provider_id) and type(enabled) is bool,
+               "invalid_service_request")
+        key = _service_key(service_type, provider_id)
+        doc = {
+            "service_type": service_type,
+            "provider_id": provider_id,
+            "enabled": enabled,
+            "version": secrets.token_hex(12),
+        }
+        if self.runtime is not None:
+            with self.runtime.transaction() as connection:
+                connection.execute(
+                    "INSERT INTO runtime_metadata(key,value) VALUES(?,?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (key, encode(doc)),
+                )
+        self._memory_store()[key] = dict(doc)
+        try:
+            self.api.extension_bus.capability_panels.invalidate_cache()
+        except Exception:
+            pass
+        try:
+            self.api.emit_event_nowait(
+                EXTENSION_PERMISSIONS_CHANGED_TOPIC,
+                {"kind": "service", "service_type": service_type, "provider_id": provider_id, "enabled": enabled},
+            )
+        except Exception:
+            pass
+        services = self.list_services(service_type)
+        matched = next(
+            (item for item in services if item["service_type"] == service_type and item["provider_id"] == provider_id),
+            None,
+        )
+        if matched is not None:
+            return matched
+        return {
+            "service_type": service_type,
+            "provider_id": provider_id,
+            "plugin_id": "",
+            "display_name": provider_id,
+            "priority": 0,
+            "enabled": enabled,
+            "active": False,
+            "metadata": {},
+        }
+
+    def list_services(self, service_type: str | None = None) -> list[dict]:
+        if not self.registry.has_providers(service_type):
+            return []
+        providers = self.registry.list_providers(service_type)
+        if not providers:
+            return []
+        saved = self._all_saved()
+        result: list[dict] = []
+        for item in providers:
+            key = (item["service_type"], item["provider_id"])
+            row = saved.get(key)
+            enabled = True if row is None else bool(row.get("enabled", True))
+            result.append({
+                "service_type": item["service_type"],
+                "provider_id": item["provider_id"],
+                "plugin_id": item["plugin_id"],
+                "display_name": item["display_name"],
+                "priority": item["priority"],
+                "enabled": enabled,
+                "active": bool(item["active"]),
+                "metadata": dict(item.get("metadata") or {}),
+            })
+        return result
+
+    def services_for_panel(self, entry) -> list[dict]:
+        service_types = tuple(getattr(entry, "service_types", ()) or ())
+        if not service_types or not self.registry.has_providers():
+            return []
+        plugin_id = str(getattr(entry, "plugin_id", "") or "")
+        allowed_types = set(service_types)
+        return [
+            item
+            for item in self.list_services()
+            if item["service_type"] in allowed_types
+            and (not plugin_id or item["plugin_id"] == plugin_id)
+        ]

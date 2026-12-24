@@ -75,14 +75,21 @@ class CoreReplyGroupPokeTests(NativeOwnerCalls, GroupFixture, unittest.IsolatedA
             self.assertFalse(result["payload"]["capped"])
             self.assertEqual(self.poke_platform.calls[0], ("get_group_member_list", {"group_id": 300}))
             self.assertEqual(self.poke_platform.calls[1], ("group_poke", {"user_id": 202, "group_id": 300}))
-            # Dismantled "once per turn per person" hard lock: can poke again within turn budget (5).
+            # Legacy default tool_max_times=5 allows up to 5 pokes in the same turn and caps the 6th cleanly.
             again = await self.call(event, request, "interaction.poke", {"target": "小白金", "times": 4})
             self.assertEqual(again["state"], "succeeded", again)
             self.assertEqual(again["payload"]["delivered_times"], 4)
-            # 6th poke in the same turn hits turn budget ceiling cleanly.
             over = await self.call(event, request, "interaction.poke", {"target": "小白金", "times": 1})
             self.assertEqual((over["state"], over["code"]), ("failed", "interaction_poke_limit"), over)
             self.assertEqual([action for action, _ in self.poke_platform.calls].count("group_poke"), 5)
+            # Setting tool_max_times=0 (unlimited) unlocks >5 pokes without clamping!
+            self.controller.poke_policy = PokePolicy.parse({"enabled": True, "tool_max_times": 0, "tool_rate_limit_per_min": 0})
+            event_unlim = self.event_with_platform(identifier="unlim-evt", text="狂戳十下")
+            _, req_unlim = await self.bind_group(event_unlim)
+            unlim = await self.call(event_unlim, req_unlim, "interaction.poke", {"target": "小白金", "times": 10})
+            self.assertEqual(unlim["state"], "succeeded", unlim)
+            self.assertEqual(unlim["payload"]["delivered_times"], 10)
+            self.assertFalse(unlim["payload"]["capped"])
 
     async def test_group_poke_times_5_pacing_and_clamping_and_self_guard(self):
         event = self.event_with_platform(text="戳小白金五下")
@@ -102,13 +109,13 @@ class CoreReplyGroupPokeTests(NativeOwnerCalls, GroupFixture, unittest.IsolatedA
         self.assertEqual([a for a, _ in self.poke_platform.calls].count("group_poke"), 5)
         self.assertEqual(len(sleeps), 4)
         for gap in sleeps:
-            self.assertGreaterEqual(gap, 0.30)
-            self.assertLessEqual(gap, 0.65)
+            self.assertGreaterEqual(gap, 0.35)
+            self.assertLessEqual(gap, 0.70)
 
-        # Schema rejects times > 5, and lower policy tool_max_times=3 clamps times=5 cleanly with capped=True.
-        event2 = self.event_with_platform(identifier="clamp-evt", text="戳十下")
+        # Schema now permits times up to 30 (rejects >30), and lower policy tool_max_times=3 clamps times=5 cleanly with capped=True.
+        event2 = self.event_with_platform(identifier="clamp-evt", text="戳三十一下")
         _, request2 = await self.bind_group(event2)
-        invalid_high = await self.call(event2, request2, "interaction.poke", {"target": "小白金", "times": 10})
+        invalid_high = await self.call(event2, request2, "interaction.poke", {"target": "小白金", "times": 31})
         self.assertEqual((invalid_high["state"], invalid_high["code"]), ("failed", "invalid_tool_arguments"), invalid_high)
 
         self.controller.poke_policy = PokePolicy.parse({"enabled": True, "tool_max_times": 3, "tool_rate_limit_per_min": 20})
@@ -119,7 +126,7 @@ class CoreReplyGroupPokeTests(NativeOwnerCalls, GroupFixture, unittest.IsolatedA
         self.assertEqual(clamped["payload"]["effective_times"], 3)
         self.assertEqual(clamped["payload"]["delivered_times"], 3)
         self.assertTrue(clamped["payload"]["capped"])
-        self.controller.poke_policy = PokePolicy.parse({"enabled": True, "tool_max_times": 5, "tool_rate_limit_per_min": 12})
+        self.controller.poke_policy = PokePolicy.parse({"enabled": True, "tool_max_times": 0, "tool_rate_limit_per_min": 0})
 
         # Self-poke is rejected cleanly.
         event3 = self.event_with_platform(identifier="self-evt", text="戳自己")
@@ -127,11 +134,11 @@ class CoreReplyGroupPokeTests(NativeOwnerCalls, GroupFixture, unittest.IsolatedA
         self_res = await self.call(event3, request3, "interaction.poke", {"target": "100", "times": 2})
         self.assertEqual((self_res["state"], self_res["code"]), ("failed", "interaction_poke_self_unsupported"), self_res)
 
-        # Carbon Module 3A/3B prompt contract: old once-only hard-lock phrases are gone.
+        # Prompt contract: no once-only hard lock or artificial <=5 cap.
         self.assertNotIn("只戳一次", POKE_SPEC.description)
         self.assertNotIn("只调用一次", TOOL_INSTRUCTION)
         self.assertIn("times", POKE_SPEC.parameters_json)
-        self.assertIn("times=1..5", TOOL_INSTRUCTION)
+        self.assertIn("times=1..30", TOOL_INSTRUCTION)
 
     async def test_per_minute_rate_limit_truncates_gracefully_and_midway_error_returns_partial(self):
         # Set per-minute limit to 6: first turn delivers 5, second turn requesting 4 is truncated to 1!

@@ -626,6 +626,14 @@ window.CompanionModelsPage = (() => {
     return STREAMING_POLICY_SET.has(raw) ? raw : "inherit";
   };
   const streamingPolicyOption = value => STREAMING_POLICY_OPTIONS.find(o => o.value === normalizeStreamingPolicy(value)) || STREAMING_POLICY_OPTIONS[0];
+  /* 温度输入框是字符串，后端收到的是 null 或数字：统一成同一个比较基准，
+     否则"留空"与 null、"-1"与 null 会被判成一直有未保存改动。 */
+  const temperatureDraft = value => {
+    const text = String(value ?? "").trim();
+    if (text === "" || text === "-1") return null;
+    const parsed = Number(text);
+    return Number.isFinite(parsed) && parsed >= 0 && parsed <= 2 ? parsed : null;
+  };
   function globalDefaultsInfo(s) {
     const raw = s.status?.global_defaults;
     if (raw && typeof raw === "object") {
@@ -635,8 +643,8 @@ window.CompanionModelsPage = (() => {
         effective_provider_id: String(raw.effective_provider_id || raw.provider_id || ""),
         effective_fallback_provider_id: fallbackText(raw.effective_fallback_provider_ids
           ?? (raw.effective_fallback_provider_id || raw.fallback_provider_id)),
-        /* null 表示留空：不写 temperature，沿用 Provider 默认。 */
-        conversation_temperature: raw.conversation_temperature == null ? null : Number(raw.conversation_temperature),
+        /* null 表示留空：不写 temperature，沿用 Provider 默认（后端 -1 与 null 同义）。 */
+        conversation_temperature: temperatureDraft(raw.conversation_temperature),
         background_temperature_locked: raw.background_temperature_locked === true,
         background_reasoning_policy: normalizeReasoningPolicy(raw.background_reasoning_policy),
         background_thinking_max_output_tokens: normalizeThinkingOutputCap(raw.background_thinking_max_output_tokens),
@@ -665,14 +673,6 @@ window.CompanionModelsPage = (() => {
     if (!g.editable || !s.globalDraft) return false;
     return s.globalDraft.provider_id !== g.provider_id || s.globalDraft.fallback_provider_id !== g.fallback_provider_id;
   }
-  /* 温度输入框是字符串，后端收到的是 null 或数字：统一成同一个比较基准，
-     否则"留空"与 null、"-1"与 null 会被判成一直有未保存改动。 */
-  const temperatureDraft = value => {
-    const text = String(value ?? "").trim();
-    if (text === "" || text === "-1") return null;
-    const parsed = Number(text);
-    return Number.isFinite(parsed) && parsed >= 0 && parsed <= 2 ? parsed : null;
-  };
   /* 温度卡有自己的未保存状态：只改温度时不该让"全局默认"那张卡也亮起来。 */
   function temperatureDirty(s) {
     const g = globalDefaultsInfo(s);
@@ -8092,8 +8092,48 @@ window.CompanionModelsPage = (() => {
   function discardChanges() {
     if (state?.busy || state?.globalBusy || state?.voice?.busy || state?.image?.busy || state?.image?.configSaving || state?.laya?.busy || state?.search?.busy || pricingWorkbench()?.isBusy?.(state?.pricing) || quotaWorkbench()?.isBusy?.(state?.quota))
       return {error:'正在保存，请等待结果后再切换。'};
+    const s = state;
+    if (s) {
+      if (s.status) syncGlobalDraft(s, true);
+      else s.globalDraft = null;
+      s.taskPolicyEdits = {};
+      s.drafts = new Map();
+      for (const task of snapshot(s)) s.drafts.set(task.kind, newDraft(task));
+      if (s.voice) {
+        s.voice.draft = s.voice.data ? voiceDraft(s.voice.data) : null;
+        s.voice.pending = null;
+        s.voice.stale = false;
+        if (s.voice.ui) s.voice.ui.pinPrompt = null;
+      }
+      if (s.image) {
+        s.image.draft = s.image.data?.enabled ? { ...s.image.data.enabled } : null;
+        if (s.image.config) imageConfigSet(s, s.image.config);
+        else { s.image.configDraft = null; s.image.configBase = null; s.image.configText = null; s.image.configTextBase = null; }
+      }
+      if (s.laya) {
+        s.laya.draft = s.laya.data ? layaDraftFrom(s.laya.data) : null;
+        s.laya.stale = false;
+      }
+      if (s.search) {
+        s.search.draft = s.search.data
+          ? { deepseek_provider_id: String(s.search.data.deepseek_provider_id ?? ""), source_priority: s.search.data.source_priority || "auto" }
+          : null;
+        s.search.stale = false;
+      }
+      if (s.pricing?.data && pricingWorkbench()?.discard) {
+        pricingWorkbench().discard({ ...pricingCtx(s), render: () => {} });
+        s.pricing.notice = "";
+      } else if (s.pricing) {
+        s.pricing.draft = null;
+      }
+      if (s.quota) {
+        s.quota.wizard = null;
+        s.quota.awarenessOpen = false;
+        s.quota.awarenessDraft = null;
+      }
+    }
     if (key) states.delete(key);
-    unmount();
+    if (root && s) render();
     return true;
   }
   const isBusy = () => Boolean(state && (state.busy || state.globalBusy || state.voice?.busy || state.voice?.ttsBusy

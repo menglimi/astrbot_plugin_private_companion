@@ -35,10 +35,36 @@ export function createCourtyard(scene, lightBloom) {
   }
 
   // Procedural ground textures so every world has an organic, rich floor surface.
+  // Write directly into a single ImageData Uint32Array + 1 putImageData() instead of
+  // 16,384-32,768 Canvas2D fillRect() calls with per-cell hex strings.
+  const IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([0x11223344]).buffer)[0] === 0x44;
+  function packRGBA(r, g, b) {
+    return IS_LITTLE_ENDIAN
+      ? (0xff000000 | (b << 16) | (g << 8) | r) >>> 0
+      : ((r << 24) | (g << 16) | (b << 8) | 0xff) >>> 0;
+  }
+  function makeColorRamp(hexA, hexB) {
+    const a = new THREE.Color(hexA), b = new THREE.Color(hexB), c = new THREE.Color();
+    const lut = new Uint32Array(256);
+    for (let i = 0; i < 256; i++) {
+      const hex = c.copy(a).lerp(b, i / 255).getHex();
+      lut[i] = packRGBA((hex >> 16) & 255, (hex >> 8) & 255, hex & 255);
+    }
+    return lut;
+  }
+  function fillPixelBlock(buf, S, px, pz, w, h, rgba) {
+    for (let dz = 0; dz < h; dz++) {
+      const row = (pz + dz) * S + px;
+      for (let dx = 0; dx < w; dx++) buf[row + dx] = rgba;
+    }
+  }
   function makeCanvasTexture(size, painterFn, repeat = 3) {
     const c = document.createElement("canvas");
     c.width = c.height = size;
-    painterFn(c.getContext("2d"), size);
+    const ctx = c.getContext("2d");
+    const img = ctx.createImageData(size, size);
+    painterFn(new Uint32Array(img.data.buffer), size);
+    ctx.putImageData(img, 0, 0);
     const tex = new THREE.CanvasTexture(c);
     tex.colorSpace = THREE.SRGBColorSpace;
     tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
@@ -48,60 +74,58 @@ export function createCourtyard(scene, lightBloom) {
 
   const textures = {};
   const groundPainters = {
-    meadow: () => makeCanvasTexture(512, (ctx, S) => {
-      const c = new THREE.Color(), a = new THREE.Color("#285d4d"), b = new THREE.Color("#83a854");
+    meadow: () => makeCanvasTexture(512, (buf, S) => {
+      const ramp = makeColorRamp("#285d4d", "#83a854");
       for (let px = 0; px < S; px += 4) for (let pz = 0; pz < S; pz += 4) {
         const x = px / S * 54, z = pz / S * 54;
         const v = .43 + Math.sin(x * .47 + z * .16) * .18 + Math.cos(z * .37 - x * .29) * .13 + noise(x, z) * .14;
-        c.copy(a).lerp(b, THREE.MathUtils.clamp(v, 0, 1));
-        ctx.fillStyle = "#" + c.getHexString();
-        ctx.fillRect(px, pz, 4, 4);
+        const t = v <= 0 ? 0 : v >= 1 ? 255 : (v * 255 + 0.5) | 0;
+        fillPixelBlock(buf, S, px, pz, 4, 4, ramp[t]);
       }
     }, 6),
-    forest: () => makeCanvasTexture(512, (ctx, S) => {
-      const c = new THREE.Color(), a = new THREE.Color("#3b5239"), b = new THREE.Color("#677d50");
+    forest: () => makeCanvasTexture(512, (buf, S) => {
+      const ramp = makeColorRamp("#3b5239", "#677d50");
       for (let px = 0; px < S; px += 4) for (let pz = 0; pz < S; pz += 4) {
         const x = px / S * 64, z = pz / S * 64;
         const v = 0.42 + Math.sin(x * 0.31 + z * 0.25) * 0.22 + Math.cos(x * 0.18 - z * 0.27) * 0.16 + noise(x, z, 2) * 0.14;
-        c.copy(a).lerp(b, THREE.MathUtils.clamp(v, 0, 1));
-        ctx.fillStyle = "#" + c.getHexString();
-        ctx.fillRect(px, pz, 4, 4);
+        const t = v <= 0 ? 0 : v >= 1 ? 255 : (v * 255 + 0.5) | 0;
+        fillPixelBlock(buf, S, px, pz, 4, 4, ramp[t]);
       }
     }, 3),
-    alpine: () => makeCanvasTexture(512, (ctx, S) => {
-      const c = new THREE.Color(), a = new THREE.Color("#b4c4d0"), b = new THREE.Color("#e8eff4");
+    alpine: () => makeCanvasTexture(512, (buf, S) => {
+      const ramp = makeColorRamp("#b4c4d0", "#e8eff4");
       for (let px = 0; px < S; px += 4) for (let pz = 0; pz < S; pz += 4) {
         const x = px / S * 30, z = pz / S * 30;
         const swirl = 0.5 + Math.sin(x * 0.28 + z * 0.19) * 0.28 + Math.cos(z * 0.31 - x * 0.14) * 0.18;
-        c.copy(a).lerp(b, THREE.MathUtils.clamp(swirl + noise(x, z, 7) * 0.08, 0, 1));
-        ctx.fillStyle = "#" + c.getHexString();
-        ctx.fillRect(px, pz, 4, 4);
+        const v = swirl + noise(x, z, 7) * 0.08;
+        const t = v <= 0 ? 0 : v >= 1 ? 255 : (v * 255 + 0.5) | 0;
+        fillPixelBlock(buf, S, px, pz, 4, 4, ramp[t]);
       }
     }, 2),
-    city: () => makeCanvasTexture(256, (ctx, S) => {
-      const c = new THREE.Color(), a = new THREE.Color("#3b414a"), b = new THREE.Color("#525a66");
+    city: () => makeCanvasTexture(256, (buf, S) => {
+      const ramp = makeColorRamp("#3b414a", "#525a66");
       for (let px = 0; px < S; px += 4) for (let pz = 0; pz < S; pz += 4) {
         const grid = (px % 32 === 0 || pz % 32 === 0) ? 0.18 : 0;
-        c.copy(a).lerp(b, THREE.MathUtils.clamp(0.35 + noise(px, pz, 5) * 0.35 + grid, 0, 1));
-        ctx.fillStyle = "#" + c.getHexString();
-        ctx.fillRect(px, pz, 4, 4);
+        const v = 0.35 + noise(px, pz, 5) * 0.35 + grid;
+        const t = v <= 0 ? 0 : v >= 1 ? 255 : (v * 255 + 0.5) | 0;
+        fillPixelBlock(buf, S, px, pz, 4, 4, ramp[t]);
       }
     }, 6),
-    zen: () => makeCanvasTexture(512, (ctx, S) => {
-      const c = new THREE.Color(), a = new THREE.Color("#cfc9b7"), b = new THREE.Color("#e3decb");
+    zen: () => makeCanvasTexture(512, (buf, S) => {
+      const ramp = makeColorRamp("#cfc9b7", "#e3decb");
       for (let px = 0; px < S; px += 2) for (let pz = 0; pz < S; pz += 4) {
         const rake = Math.sin((pz / S) * Math.PI * 36 + Math.sin((px / S) * Math.PI * 4) * 1.4) * 0.5 + 0.5;
-        c.copy(a).lerp(b, THREE.MathUtils.clamp(rake * 0.72 + noise(px, pz, 9) * 0.22, 0, 1));
-        ctx.fillStyle = "#" + c.getHexString();
-        ctx.fillRect(px, pz, 2, 4);
+        const v = rake * 0.72 + noise(px, pz, 9) * 0.22;
+        const t = v <= 0 ? 0 : v >= 1 ? 255 : (v * 255 + 0.5) | 0;
+        fillPixelBlock(buf, S, px, pz, 2, 4, ramp[t]);
       }
     }, 4),
-    snow: () => makeCanvasTexture(256, (ctx, S) => {
-      const c = new THREE.Color();
+    snow: () => makeCanvasTexture(256, (buf, S) => {
+      const ramp = makeColorRamp("#d8e3e8", "#f6f9f7");
       for (let x = 0; x < S; x += 4) for (let z = 0; z < S; z += 4) {
-        c.set("#d8e3e8").lerp(new THREE.Color("#f6f9f7"), 0.4 + noise(x, z) * 0.6);
-        ctx.fillStyle = "#" + c.getHexString();
-        ctx.fillRect(x, z, 4, 4);
+        const v = 0.4 + noise(x, z) * 0.6;
+        const t = v <= 0 ? 0 : v >= 1 ? 255 : (v * 255 + 0.5) | 0;
+        fillPixelBlock(buf, S, x, z, 4, 4, ramp[t]);
       }
     }, 3),
   };
@@ -308,20 +332,23 @@ export function createCourtyard(scene, lightBloom) {
         }
       }
 
-      // Per-world snow caps on exposed upward faces
+      // Per-world snow caps on exposed upward faces (share instanceColor shader with theme.mesh)
       const exposed = new Map();
       solid.filter(b => b.snowCap).forEach(b => {
         const key = `${b.x.toFixed(1)}:${b.z.toFixed(1)}`;
         if (!exposed.has(key) || exposed.get(key).y < b.y) exposed.set(key, b);
       });
-      const snowMat = new THREE.MeshStandardMaterial({ color: "#edf4f6", roughness: 0.96 });
+      const snowMat = new THREE.MeshStandardMaterial({ color: "#ffffff", roughness: 0.96 });
       disposableMats.push(snowMat);
+      const snowTint = new THREE.Color("#edf4f6");
       const snowCaps = new THREE.InstancedMesh(unitBox, snowMat, Math.max(1, exposed.size));
+      if (exposed.size === 0) snowCaps.setColorAt(0, snowTint);
       [...exposed.values()].forEach((b, i) => {
         p.set(b.x, b.y + b.h / 2 + 0.026, b.z);
         sc.set(b.w * 1.01, 0.064, b.d * 1.01);
         q.identity();
         snowCaps.setMatrixAt(i, matrix.compose(p, q, sc));
+        snowCaps.setColorAt(i, snowTint);
       });
       snowCaps.count = exposed.size;
       snowCaps.receiveShadow = true;
