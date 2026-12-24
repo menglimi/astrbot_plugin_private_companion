@@ -73,6 +73,7 @@ class ForegroundClassificationTests(unittest.TestCase):
             ("Code.exe", "id_rsa - Visual Studio Code"),
             ("Code.exe", "id_ed25519 - Visual Studio Code"),
             ("/usr/bin/keepassxc", "Personal"),
+            ("Nault.exe", "Nault"),
         ]
         for proc, title in private_cases:
             with self.subTest(proc=proc, title=title):

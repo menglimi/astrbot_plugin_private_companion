@@ -1200,6 +1200,76 @@ test("Album origin filter chips query backend origin_kind & group origin_scope_i
   s.page.unmount();
 });
 
+test("Album origin filter supports proactive contact images and renders 主动联系 badge & lightbox tag", async () => {
+  const allItems = [
+    {
+      image_id: "generated-image:proactive-img-contact-1:0",
+      thumbnail: "data:image/png;base64,PR",
+      width: 1024,
+      height: 1536,
+      created_at: "2026-12-23T16:00:00Z",
+      action: "proactive.image",
+      origin_kind: "proactive",
+      origin_scope_id: "peer-1",
+    },
+    {
+      image_id: "generated-image:priv-1:0",
+      thumbnail: "data:image/png;base64,PV",
+      width: 512,
+      height: 512,
+      created_at: "2026-12-23T15:00:00Z",
+      action: "image.generate",
+      origin_kind: "private",
+      origin_scope_id: "peer-1",
+    },
+  ];
+  const s = fixture(null, {
+    request(method, endpoint, body) {
+      if (endpoint === "image-materials/album") {
+        let items = allItems;
+        if (body?.origin_kind) items = items.filter(item => item.origin_kind === body.origin_kind);
+        return {items, next_cursor: null, total: items.length};
+      }
+      if (endpoint === "image-materials/album/image") {
+        return {
+          ...allItems[0],
+          filename: "20261223-160000-proactive-image-abc123.png",
+          mime_type: "image/png",
+          size_bytes: 102400,
+          data_url: "data:image/png;base64,PRFULL",
+        };
+      }
+      throw new Error(`unexpected ${method} ${endpoint}`);
+    },
+  });
+  const settle = async () => {
+    await new Promise(resolve => setImmediate(resolve));
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  s.page.mount(s.root);
+  await settle();
+
+  const ws = s.root.querySelector("#outputAlbumWorkspace");
+  assert.match(ws.innerHTML, /data-output-album-origin="proactive"/);
+  assert.match(ws.innerHTML, /output-album-card-badge is-proactive">主动联系</);
+  assert.match(ws.innerHTML, /主动配图/);
+
+  s.clickAction("album-origin", {outputAlbumOrigin: "proactive"});
+  await settle();
+  const proactiveReq = s.requests.filter(r => r.endpoint === "image-materials/album").at(-1);
+  assert.equal(proactiveReq.body.origin_kind, "proactive");
+  assert.match(ws.innerHTML, /共 <b>1<\/b> 张/);
+
+  s.clickAction("album-open", {outputImageIndex: "0"});
+  await settle();
+  const lb = s.single.get("#outputAlbumLightbox");
+  assert.equal(lb.hidden, false);
+  assert.match(lb.innerHTML, /output-album-lightbox-origin is-proactive">主动联系</);
+  assert.match(lb.innerHTML, /主动配图/);
+
+  s.page.unmount();
+});
+
 test("Unified lightbox supports reference gallery lists, prev/next navigation, /references/image fetch, and edit callback", async () => {
   const edited = [];
   const s = fixture(null, {

@@ -229,7 +229,8 @@ window.CompanionConfigEditors = (() => {
      help: "角色从日记和实际活动中挑选可以公开的生活片段。素材通过判断后才起草，发布时还会检查授权、间隔和每日上限。",
      fields: ["life_publish_enabled", "life_publish_active_hours", "life_publish_probability",
               "life_publish_min_interval_hours", "life_publish_max_daily", "life_publish_retry_minutes",
-              "life_publish_review_enabled", "life_publish_respect_sleep", "life_publish_style_preset", "life_publish_length_rhythm",
+              "life_publish_review_enabled", "life_publish_respect_sleep", "life_publish_diary_lookback_days",
+              "life_publish_style_preset", "life_publish_length_rhythm",
               "life_publish_allow_photo_only", "life_publish_style_prompt"]},
     {id: "topics", title: "主题判定",
      help: "一条说说在写出正文之前必须先定主题与场景：这里决定谁来定、要不要人工确认，以及给模型的补充指引。",
@@ -865,7 +866,7 @@ window.CompanionConfigEditors = (() => {
     },
     role_profile: {
       title: "角色稳定档案",
-      note: "按角色保存；姓名、外貌、性格与世界设定会进入新对话，并在该角色的窗口共享。",
+      note: "按角色保存；供主动联系、日记、日程、出图与复盘等后台任务参考（生日也会用于对话日期感知）。日常对话的人格设定请在 AstrBot「人格设定」中维护，此处内容不会重复注入主对话。",
       labels: {
         name: "姓名",
         avatar_data_url: "角色头像",
@@ -1994,6 +1995,7 @@ window.CompanionConfigEditors = (() => {
         life_publish_max_daily: "生活说说每日上限",
         life_publish_retry_minutes: "生活说说失败重试间隔（分钟）",
         life_publish_respect_sleep: "睡眠时暂停检查生活说说",
+        life_publish_diary_lookback_days: "生活说说回看日记天数",
         life_publish_style_preset: "生活说说文风",
         life_publish_length_rhythm: "生活说说篇幅",
         life_publish_allow_photo_only: "允许只发配图",
@@ -2032,6 +2034,7 @@ window.CompanionConfigEditors = (() => {
         life_publish_max_daily: "仅在「启用每日次数限制」开启时生效：生活说说每天最多发几条，1 到 10；与「每日说说上限」同时生效时，先撞到哪条算哪条。",
         life_publish_retry_minutes: "草稿或已知发布失败后，隔多少分钟允许再试，5 到 180；结果未知仍会按更长的间隔等待，避免重复发布。",
         life_publish_respect_sleep: "角色睡眠或休息时跳过本次发布检查，不排队补发。",
+        life_publish_diary_lookback_days: "限制自动写生活说说时最多参考最近几天的日记，1 到 7 天（默认 1 天，仅参考最近 1 篇新鲜日记），避免翻出陈旧日记反复发过时动态。",
         life_publish_style_preset: "选择接近日常动态的口语、简短图注，或描述较细的日记体。",
         life_publish_length_rhythm: "指定文字篇幅，或让长度随内容变化。",
         life_publish_allow_photo_only: "已有配图时，允许正文留空。配图失败时使用备用文字。",
@@ -2065,6 +2068,7 @@ window.CompanionConfigEditors = (() => {
       searchAliases: {
         auto_feed_enabled: ["自动刷空间", "自动浏览好友动态"],
         life_publish_review_enabled: ["说说复核", "生活动态跳过"],
+        life_publish_diary_lookback_days: ["生活说说回看日记", "陈旧日记", "回看日记天数"],
         qzone_gate_engine: [
           "空间智能门控", "空间动态门控", "空间评论分流", "空间门控",
           "说说防小作文", "反小作文", "素材变化门控", "评论点赞分流",

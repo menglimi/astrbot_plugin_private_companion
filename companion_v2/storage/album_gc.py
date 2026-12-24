@@ -19,6 +19,7 @@ from .image_payloads import image_root, is_marker, is_purged_marker, marker_file
 
 _MARKER = re.compile(r"PCIMG1/([0-9a-f]{64}\.(?:png|jpg|webp|gif|bin))")
 _DAILY_PREFIX = "daily-outfit-photo.v1:"
+_PROACTIVE_ALBUM_PREFIX = "generated-image:proactive-img-"
 _JOBS = "image.album.purge.v2:"
 
 
@@ -57,6 +58,7 @@ def conversation_refs(runtime, *, excluding=()) -> Counter:
     """Read only marker-sized BLOBs and metadata that contains a file pointer."""
     keys = {tuple(item["row"]) for item in excluding if item.get("row")}
     metadata = {item["meta"] for item in excluding if item.get("meta")}
+    proactive_contacts = {item["proactive_contact"] for item in excluding if item.get("proactive_contact")}
     refs = Counter()
     for row in runtime.read_all(
         """SELECT parent_id,parent_lineage,parent_revision,position,content
@@ -72,6 +74,15 @@ def conversation_refs(runtime, *, excluding=()) -> Counter:
     ):
         if row["key"] not in metadata:
             refs.update(_MARKER.findall(row["value"]))
+    try:
+        proactive_rows = runtime.read_all(
+            "SELECT contact_id,record_json FROM proactive_contacts WHERE instr(record_json,'PCIMG1/')>0", (),
+        )
+    except sqlite3.OperationalError:
+        proactive_rows = ()
+    for row in proactive_rows:
+        if row["contact_id"] not in proactive_contacts:
+            refs.update(_MARKER.findall(row["record_json"]))
     return refs
 
 
@@ -89,7 +100,31 @@ def _exact_record(runtime, item, image_id, owner):
     if not body or item.descriptor.content_hash != sha or item.descriptor.byte_count != len(body):
         return None
     record = {"id": canonical, "sha": sha, "size": len(body), "artifact": artifact}
-    if canonical.startswith("generated-image:"):
+    if canonical.startswith(_PROACTIVE_ALBUM_PREFIX) and getattr(item, "origin_kind", "") == "proactive":
+        if canonical.rsplit(":", 1)[-1] != "0":
+            return None
+        contact_id = canonical[len(_PROACTIVE_ALBUM_PREFIX):-2]
+        if not contact_id or ":" in contact_id:
+            return None
+        row = runtime.read_one("SELECT record_json FROM proactive_contacts WHERE contact_id=?", (contact_id,))
+        if row is None:
+            return None
+        doc = json.loads(row["record_json"])
+        generated = doc.get("generated_image") if isinstance(doc, dict) else None
+        if not isinstance(generated, dict):
+            return None
+        raw_marker = generated.get("marker")
+        manifest = generated.get("manifest") if isinstance(generated.get("manifest"), dict) else {}
+        desc = manifest.get("descriptor") if isinstance(manifest.get("descriptor"), dict) else {}
+        name = marker_filename(raw_marker)
+        if not name or name[:64] != sha or desc.get("content_hash") != sha:
+            return None
+        record.update(
+            proactive_contact=contact_id,
+            marker=name,
+            witness=_sha(row["record_json"].encode("utf-8")),
+        )
+    elif canonical.startswith("generated-image:"):
         parent = getattr(item, "parent", None)
         if not parent or item.origin_kind == "qzone":
             return None
@@ -200,6 +235,21 @@ def _stage(db, records, hidden_key):
                 raise ValueError("album source changed")
             db.execute("UPDATE conversation_image_payloads SET content=? WHERE " + where,
                        (purged_marker(item["sha"]), *item["row"]))
+            changed += 1
+        elif item.get("proactive_contact"):
+            contact_id = item["proactive_contact"]
+            row = db.execute("SELECT record_json FROM proactive_contacts WHERE contact_id=?", (contact_id,)).fetchone()
+            if row is None or _sha(row["record_json"].encode("utf-8")) != item["witness"]:
+                raise ValueError("album source changed")
+            doc = json.loads(row["record_json"])
+            generated = doc.get("generated_image")
+            if not isinstance(generated, dict):
+                raise ValueError("album source changed")
+            generated["marker"] = purged_marker(item["sha"]).decode("ascii")
+            db.execute(
+                "UPDATE proactive_contacts SET record_json=? WHERE contact_id=?",
+                (json.dumps(doc, ensure_ascii=False, separators=(",", ":")), contact_id),
+            )
             changed += 1
         else:
             row = db.execute("SELECT value FROM runtime_metadata WHERE key=?", (item["meta"],)).fetchone()

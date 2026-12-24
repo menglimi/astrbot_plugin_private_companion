@@ -176,7 +176,7 @@ class KeyAndDraftTests(unittest.TestCase):
                          (QzoneTopic.LIFE_DOCUMENTARY, QzoneScene.ROLE_ACTIVITY))
 
     def test_request_includes_bounded_recent_publish_texts(self):
-        recent = tuple(f"第{idx}条旧说说：" + "日常片段" * 40 for idx in range(7))
+        recent = tuple(f"第{idx}条旧说说：" + "日常片段" * 40 for idx in range(10))
         request = life_publish.build_request(
             {"name": "星缘"}, "今天整理了书桌。", now=NOW, recent_publish_texts=recent)
         prompt = request["prompt"]
@@ -184,7 +184,7 @@ class KeyAndDraftTests(unittest.TestCase):
         # Only the latest MAX_RECENT_POSTS entries are included, each bounded in length.
         self.assertNotIn("第0条旧说说", prompt)
         self.assertNotIn("第1条旧说说", prompt)
-        for idx in range(2, 7):
+        for idx in range(2, 10):
             self.assertIn(f"第{idx}条旧说说", prompt)
         bullet_lines = [line for line in prompt.splitlines() if line.startswith("- ")]
         self.assertEqual(len(bullet_lines), life_publish.MAX_RECENT_POSTS)

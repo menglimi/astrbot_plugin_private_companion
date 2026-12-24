@@ -52,7 +52,8 @@ POSTURE_LABELS = {
 POSTURE_GUIDANCE = {
     "drop_fragment": (
         "本轮开场姿态：极短碎碎念（5–22字）。像随手丢出一句当下感受、小观察或生活碎片，"
-        "独立成立，不铺垫起因、不补中段解释、不以问句结尾。"
+        "独立成立，不铺垫起因、不补中段解释、不以问句结尾（仅当短间隔内刚从近期私聊场景切到另一处时，"
+        "允许用半句自然过渡承接，且不以「刚/刚才/刚刚」起头）。"
     ),
     "share_thought": (
         "本轮开场姿态：自然轻分享。轻快说清一个具体念头、生活切片或小态度，"
@@ -82,6 +83,11 @@ MAX_RECENT_SAMPLES = 5
 LONG_MESSAGE_THRESHOLD_CHARS = 65
 SHORT_DROP_MIN_CHARS = 8
 SHORT_DROP_MAX_CHARS = 22
+SHORT_DIALOGUE_TRANSITION_MINUTES = 45.0
+SHORT_DIALOGUE_SCENE_TRANSITION_DIRECTIVE = (
+    "距上一轮私聊间隔较短（不足45分钟）：若当下场景或地点与刚刚聊过的不一致，"
+    "允许用半句自然过渡承接（不受极短碎碎念「不铺垫起因」限制），但仍不得以「刚/刚才/刚刚」起头。"
+)
 JEV_TIMEOUT_SECONDS = 1.8
 LLM_ASSIST_TIMEOUT_SECONDS = 15.0
 FLOAT32_PROB_TOL = 1e-2
@@ -264,6 +270,7 @@ def analyze_recent_cadence(
     unanswered_streak: int = 0,
     unanswered_afterglow: bool = False,
     idle_minutes: int | float | None = None,
+    minutes_since_latest_dialogue: int | float | None = None,
 ) -> CadenceTelemetry:
     """Tier 1: ~0.05ms local telemetry, energy breathing & anti-monotony directives."""
     texts = extract_recent_proactive_texts(history, max_samples=max_samples)
@@ -274,10 +281,21 @@ def analyze_recent_cadence(
         if isinstance(idle_minutes, (int, float)) and not isinstance(idle_minutes, bool) and math.isfinite(idle_minutes)
         else None
     )
+    dialogue_mins = (
+        float(minutes_since_latest_dialogue)
+        if (
+            isinstance(minutes_since_latest_dialogue, (int, float))
+            and not isinstance(minutes_since_latest_dialogue, bool)
+            and math.isfinite(minutes_since_latest_dialogue)
+        )
+        else None
+    )
+    recent_dialogue_gap = dialogue_mins if dialogue_mins is not None else idle_val
     has_context_signals = (
         energy_val is not None
         or unanswered_afterglow
         or idle_val is not None
+        or dialogue_mins is not None
         or int(unanswered_streak or 0) > 0
     )
 
@@ -356,6 +374,12 @@ def analyze_recent_cadence(
     if len(openers) >= 2:
         joined = " / ".join(openers[-4:])
         directives.append(f"避免重复近期开头（已用过：{joined}），本轮换一种更自然的切入方式。")
+    if (
+        not official_alert
+        and recent_dialogue_gap is not None
+        and 0.0 <= recent_dialogue_gap < SHORT_DIALOGUE_TRANSITION_MINUTES
+    ):
+        directives.append(SHORT_DIALOGUE_SCENE_TRANSITION_DIRECTIVE)
 
     posture_list: list[str] = (
         ["drop_fragment", "share_thought"]

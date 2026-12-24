@@ -681,7 +681,7 @@ def prepare_core_reply_telemetry(event, req, *, application, submit=None, now=No
         core.get("_perception_background_injected") is True)
     stable_injected = bool(stable_instruction and stable_instruction in system_prompt)
     injected_purposes = set()
-    stable_purposes = {"expression_preferences", "task_prompt", "role_profile"}
+    stable_purposes = {"expression_preferences", "task_prompt"}
     if stable_injected:
         injected_purposes.update(stable_purposes)
     if background_injected:

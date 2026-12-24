@@ -106,7 +106,7 @@ WINDOW_CAPABILITIES = frozenset({
     "external_state.write", "external_state.read", "role_identity.read",
     "room_state.sync", "media_moment.submit", "proactive.signal", "artifacts.read",
     "album.write", "device_context.read", "memory.sync", "role_context.read", "role_activities.read",
-    "image.generate", "scene_chat.reply", "scene_chat.deliver",
+    "image.generate", "scene_chat.reply", "scene_chat.deliver", "afterglow.record",
 })
 
 # Suggested checkboxes only. A private window grants access on explicit save.

@@ -44,6 +44,7 @@ from companion_v2.conversation.voice_reply import (
     AuthoredSpeech,
     TranslationEchoFilter,
     VoiceReplyPolicy,
+    VoiceRestatementFilter,
     detected_speech_language,
     speech_delivery_cue,
     strip_breeze_body_cues,
@@ -1526,6 +1527,7 @@ class _StreamingVoiceProtocolFilter:
         self._voice_spans: list[tuple[int, str, str, bool]] = []
         self._voice_singing = False
         self._pending_fallback: dict | None = None
+        self._restatement: VoiceRestatementFilter | None = None
         self._translation_echo: TranslationEchoFilter | None = None
         self._target_start = 0
         self._code_fence: tuple[str, int] | None = None
@@ -1644,6 +1646,11 @@ class _StreamingVoiceProtocolFilter:
             self._at_line_start = False
 
     def _emit_body(self, out: list[str], text: str, *, end_translation: bool = False) -> None:
+        restatement = self._restatement
+        if restatement is not None:
+            text = restatement.feed(text, final=end_translation)
+            if end_translation or restatement.done:
+                self._restatement = None
         echo = self._translation_echo
         if echo is not None:
             text = echo.feed(text, final=end_translation)
@@ -1728,8 +1735,10 @@ class _StreamingVoiceProtocolFilter:
             if fallback:
                 self._anchor_span(pending["span_index"], self._visible_len)
                 self._emit_visible(out, fallback)
+                if post and not self._voice_spans[pending["span_index"]][3]:
+                    self._restatement = VoiceRestatementFilter(pending["raw"])
             if post:
-                self._emit_body(out, post)
+                self._emit_body(out, post, end_translation=force)
 
     def _anchor_span(self, span_index: int, offset: int) -> None:
         if 0 <= span_index < len(self._voice_spans):
@@ -1767,12 +1776,16 @@ class _StreamingVoiceProtocolFilter:
                     if spoken_vis:
                         self._anchor_span(span_index, self._visible_len)
                         self._emit_visible(out, spoken_vis)
+                        if not at_eof and not singing:
+                            self._restatement = VoiceRestatementFilter(spoken)
                 else:
                     self._pending_fallback = {
                         "span_index": span_index,
                         "raw": spoken,
                         "post": "",
                     }
+            elif spoken_vis and not at_eof and not singing:
+                self._restatement = VoiceRestatementFilter(spoken)
 
     def _consume_inner_output(self, chunk: str, out: list[str]) -> None:
         if not chunk:

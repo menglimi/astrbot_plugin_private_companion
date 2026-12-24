@@ -2866,6 +2866,7 @@ class ProactiveContacts:
             plan_turns = extract_multi_turn_history(
                 dialogue,
                 history,
+                last_reply=last_reply,
                 max_turns=int(preferences.values.get("cache_sharing_history_turns", DEFAULT_CACHE_SHARING_HISTORY_TURNS)),
                 timezone_name=preferences.values["quiet_timezone"],
             )
@@ -3206,6 +3207,18 @@ class ProactiveContacts:
                         idle_mins = max(0.0, (at - datetime.fromisoformat(last_input_iso)).total_seconds() / 60.0)
                     except ValueError:
                         idle_mins = None
+                cadence_timing = _recent_timing(
+                    dialogue,
+                    history,
+                    last_reply,
+                    at,
+                    timezone_name=preferences.values["quiet_timezone"],
+                )
+                latest_dialogue_mins = (
+                    cadence_timing.get("minutes_since_latest_dialogue")
+                    if isinstance(cadence_timing, dict)
+                    else None
+                )
                 cadence_telemetry = analyze_recent_cadence(
                     cadence_history,
                     purpose=job.intent.purpose,
@@ -3215,6 +3228,7 @@ class ProactiveContacts:
                     unanswered_streak=unanswered_count,
                     unanswered_afterglow=afterglow_turn,
                     idle_minutes=idle_mins,
+                    minutes_since_latest_dialogue=latest_dialogue_mins,
                 )
                 if casual_cadence and not is_official_alert and (job.plan is None or job.plan["decision"] == "send"):
                     if cadence_engine == "auto_jev":
@@ -3302,6 +3316,7 @@ class ProactiveContacts:
                 multi_turns = extract_multi_turn_history(
                     dialogue,
                     history,
+                    last_reply=last_reply,
                     max_turns=cache_turns,
                     timezone_name=preferences.values["quiet_timezone"],
                 )
@@ -4712,6 +4727,7 @@ class ProactiveContacts:
                 extract_multi_turn_history(
                     dialogue,
                     history,
+                    last_reply=last_reply,
                     max_turns=int(
                         preferences.values.get(
                             "cache_sharing_history_turns", DEFAULT_CACHE_SHARING_HISTORY_TURNS,
