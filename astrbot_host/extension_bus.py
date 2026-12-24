@@ -6074,6 +6074,7 @@ class ServiceProviderEntry:
     is_active: Callable[[], Any] | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
     plugin_verifier: Callable[[str, Any], bool] | None = None
+    explicit_display_name: str = ""
 
 
 class ServiceProviderRegistry:
@@ -6084,12 +6085,35 @@ class ServiceProviderRegistry:
         *,
         host_active: Callable[[], bool] = lambda: True,
         plugin_verifier: Callable[[str, Any], bool] | None = None,
+        metadata_resolver: Callable[[str], Mapping[str, str]] | None = None,
     ):
         self._lock = threading.RLock()
         self._host_active = host_active
         self._plugin_verifier = plugin_verifier
+        self._metadata_resolver = metadata_resolver
         self._entries: dict[tuple[str, str], ServiceProviderEntry] = {}
         self._closed = False
+
+    def _resolve_metadata(self, plugin_id: str) -> dict[str, str]:
+        resolver = self._metadata_resolver
+        if not callable(resolver) or not plugin_id:
+            return {"display_name": "", "description": ""}
+        try:
+            raw = resolver(plugin_id)
+        except Exception:
+            return {"display_name": "", "description": ""}
+        if not isinstance(raw, Mapping):
+            return {"display_name": "", "description": ""}
+        return {
+            "display_name": _sanitize_capability_text(raw.get("display_name"), 64),
+            "description": _sanitize_capability_text(raw.get("description"), 80),
+        }
+
+    def get_entry(self, service_type: str, provider_id: str) -> ServiceProviderEntry | None:
+        if self._closed or not service_type or not provider_id:
+            return None
+        with self._lock:
+            return self._entries.get((service_type, provider_id))
 
     def _verify_plugin(self, plugin_id: str, plugin: Any, entry_verifier: Callable[[str, Any], bool] | None = None) -> bool:
         verifier = entry_verifier or self._plugin_verifier
@@ -6132,7 +6156,9 @@ class ServiceProviderRegistry:
             raise ValueError("is_active must be callable or None")
         prio = _validate_priority(priority)
         timeout = min(SERVICE_PROVIDER_MAX_TIMEOUT_SECONDS, max(0.5, _validate_timeout(timeout_seconds)))
-        clean_name = _sanitize_capability_text(display_name, 64) or clean_pid
+        explicit_name = _sanitize_capability_text(display_name, 64)
+        meta = self._resolve_metadata(clean_plugin_id)
+        clean_name = explicit_name or meta["display_name"] or clean_plugin_id or clean_pid
         clean_meta = _sanitize_bounded_mapping(_strip_secret_mapping_keys(metadata) if metadata else None)
         key = (clean_type, clean_pid)
 
@@ -6158,6 +6184,7 @@ class ServiceProviderRegistry:
                 is_active=is_active,
                 metadata=clean_meta,
                 plugin_verifier=plugin_verifier,
+                explicit_display_name=explicit_name,
             )
             return token
 
@@ -6221,11 +6248,19 @@ class ServiceProviderRegistry:
         for entry in ordered:
             if not self._verify_plugin(entry.plugin_id, entry.plugin, entry.plugin_verifier):
                 continue
+            meta = self._resolve_metadata(entry.plugin_id)
+            resolved_name = (
+                entry.explicit_display_name
+                or meta["display_name"]
+                or entry.plugin_id
+                or entry.provider_id
+            )
             result.append({
                 "service_type": entry.service_type,
                 "provider_id": entry.provider_id,
                 "plugin_id": entry.plugin_id,
-                "display_name": entry.display_name,
+                "display_name": resolved_name,
+                "description": meta["description"],
                 "priority": entry.priority,
                 "active": _check_is_active(entry.is_active),
                 "metadata": deepcopy(entry.metadata),
@@ -6455,12 +6490,21 @@ class CompanionExtensionBus:
         )
         self.proactive_signals = ProactiveSignalLedger()
         self.capability_panels = CapabilityPanelRegistry(host_active=self.is_live)
-        self.service_providers = ServiceProviderRegistry(host_active=self.is_live)
+        self.service_providers = ServiceProviderRegistry(
+            host_active=self.is_live,
+            metadata_resolver=self._resolve_star_metadata,
+        )
         if install and host_context is not None:
             try:
                 setattr(host_context, EXTENSION_BUS_ATTRIBUTE, self)
             except Exception:
                 pass
+
+    def _resolve_star_metadata(self, plugin_id: str) -> dict[str, str]:
+        from .extension_access import _resolve_plugin_metadata
+
+        target = self.owner if self.owner is not None else self.host_context
+        return _resolve_plugin_metadata(target, plugin_id)
 
     @property
     def closed(self) -> bool:

@@ -39,6 +39,7 @@ from .extension_access import (
     WindowGrants,
     plugin_active,
     read_cottage_ui_theme,
+    resolve_activity_lease_target,
 )
 from companion_v2.execution.models import TaskError
 from .extension_bus import (
@@ -1154,9 +1155,43 @@ class UnifiedCompanionExtensionAPI:
                 _, receipt = WindowGrants(self).resolve(
                     entry, user_id=user_id, account_id=account_id, role_id=role_id, window_id=window_id,
                 )
+                if (
+                    EXTENSION_CAPABILITY_ACTIVITY_LEASE in entry.capabilities
+                    and EXTENSION_CAPABILITY_ACTIVITY_LEASE not in receipt["capabilities"]
+                ):
+                    receipt = {
+                        **receipt,
+                        "capabilities": sorted((*receipt["capabilities"], EXTENSION_CAPABILITY_ACTIVITY_LEASE)),
+                    }
                 return {"ok": True, **receipt}
             except TaskError as exc:
                 error = exc.code
+                if (
+                    error == "account_not_authorized"
+                    and entry.plugin is not None
+                    and EXTENSION_CAPABILITY_ACTIVITY_LEASE in entry.capabilities
+                    and any(isinstance(v, str) and v.strip() for v in (user_id, account_id, window_id))
+                ):
+                    try:
+                        resolved = resolve_activity_lease_target(
+                            self,
+                            entry,
+                            user_id=user_id,
+                            account_id=account_id,
+                            role_id=role_id,
+                            window_id=window_id,
+                        )
+                        return {
+                            "ok": True,
+                            "user_id": resolved["user_id"],
+                            "account_id": resolved["account_id"],
+                            "role_id": resolved["role_id"],
+                            "window_id": resolved["window_id"],
+                            "authorization_version": "",
+                            "capabilities": [EXTENSION_CAPABILITY_ACTIVITY_LEASE],
+                        }
+                    except TaskError as lease_exc:
+                        error = lease_exc.code
         return {"ok": False, "error": error, "reason": error}
 
     def authorize_extension_memory_target(self, payload) -> bool:
@@ -1434,6 +1469,26 @@ class UnifiedCompanionExtensionAPI:
         if entry.plugin is not None or authorization_version:
             if normalized_scope != "private":
                 return None, "group_scope_forbidden"
+            if capability == EXTENSION_CAPABILITY_ACTIVITY_LEASE and not authorization_version:
+                try:
+                    resolved = resolve_activity_lease_target(
+                        self,
+                        entry,
+                        user_id=user_id,
+                        account_id=account_id,
+                        role_id=role_id,
+                        window_id=window_id,
+                        platform_id=platform_id,
+                    )
+                except TaskError as exc:
+                    return None, exc.code
+                if (
+                    context is not None
+                    and resolved.get("window_id")
+                    and self._context_window_id(context) != resolved["window_id"]
+                ):
+                    return None, "authorization_changed"
+                return resolved, None
             try:
                 resolved, _ = WindowGrants(self).resolve(
                     entry, capability=capability, version=authorization_version,
@@ -1929,15 +1984,24 @@ class UnifiedCompanionExtensionAPI:
             return {"ok": False, "active": False, "lease_id": str(lease_id or ""), "error": "target_not_found", "reason": "target_not_found"}
         if lease_meta["owner_extension_id"] and lease_meta["owner_extension_id"] != entry.extension_id:
             return {"ok": False, "active": False, "lease_id": str(lease_id or ""), "error": "account_not_authorized", "reason": "account_not_authorized"}
-        ok_auth, auth_reason = self._extension_bus.extensions.authorize_target(
-            entry,
-            account_id=lease_meta["user_id"],
-            role_id=lease_meta["role_id"],
-            window_ids=(explicit_resolved["window_id"], explicit_resolved["scope_key"]) if explicit_resolved else (),
-            require_account=True,
-        )
-        if not ok_auth:
-            return {"ok": False, "active": False, "lease_id": str(lease_id or ""), "error": auth_reason, "reason": auth_reason}
+        if entry.plugin is not None:
+            if not (
+                entry.plugin_id == entry.extension_id
+                and plugin_active(self.controller, entry.plugin_id, entry.plugin)
+            ):
+                return {"ok": False, "active": False, "lease_id": str(lease_id or ""), "error": "unregistered_extension", "reason": "unregistered_extension"}
+            if not lease_meta["owner_extension_id"] or lease_meta["owner_extension_id"] != entry.extension_id:
+                return {"ok": False, "active": False, "lease_id": str(lease_id or ""), "error": "account_not_authorized", "reason": "account_not_authorized"}
+        else:
+            ok_auth, auth_reason = self._extension_bus.extensions.authorize_target(
+                entry,
+                account_id=lease_meta["user_id"],
+                role_id=lease_meta["role_id"],
+                window_ids=(explicit_resolved["window_id"], explicit_resolved["scope_key"]) if explicit_resolved else (),
+                require_account=True,
+            )
+            if not ok_auth:
+                return {"ok": False, "active": False, "lease_id": str(lease_id or ""), "error": auth_reason, "reason": auth_reason}
         if explicit_resolved is not None and (
             explicit_resolved["user_id"] != lease_meta["user_id"]
             or (role_id and explicit_resolved["role_id"] != lease_meta["role_id"])
@@ -1994,15 +2058,24 @@ class UnifiedCompanionExtensionAPI:
             return {"ok": False, "ended": False, "lease_id": str(lease_id or ""), "error": "target_not_found", "reason": "target_not_found"}
         if lease_meta["owner_extension_id"] and lease_meta["owner_extension_id"] != entry.extension_id:
             return {"ok": False, "ended": False, "lease_id": str(lease_id or ""), "error": "account_not_authorized", "reason": "account_not_authorized"}
-        ok_auth, auth_reason = self._extension_bus.extensions.authorize_target(
-            entry,
-            account_id=lease_meta["user_id"],
-            role_id=lease_meta["role_id"],
-            window_ids=(explicit_resolved["window_id"], explicit_resolved["scope_key"]) if explicit_resolved else (),
-            require_account=True,
-        )
-        if not ok_auth:
-            return {"ok": False, "ended": False, "lease_id": str(lease_id or ""), "error": auth_reason, "reason": auth_reason}
+        if entry.plugin is not None:
+            if not (
+                entry.plugin_id == entry.extension_id
+                and plugin_active(self.controller, entry.plugin_id, entry.plugin)
+            ):
+                return {"ok": False, "ended": False, "lease_id": str(lease_id or ""), "error": "unregistered_extension", "reason": "unregistered_extension"}
+            if not lease_meta["owner_extension_id"] or lease_meta["owner_extension_id"] != entry.extension_id:
+                return {"ok": False, "ended": False, "lease_id": str(lease_id or ""), "error": "account_not_authorized", "reason": "account_not_authorized"}
+        else:
+            ok_auth, auth_reason = self._extension_bus.extensions.authorize_target(
+                entry,
+                account_id=lease_meta["user_id"],
+                role_id=lease_meta["role_id"],
+                window_ids=(explicit_resolved["window_id"], explicit_resolved["scope_key"]) if explicit_resolved else (),
+                require_account=True,
+            )
+            if not ok_auth:
+                return {"ok": False, "ended": False, "lease_id": str(lease_id or ""), "error": auth_reason, "reason": auth_reason}
         if explicit_resolved is not None and (
             explicit_resolved["user_id"] != lease_meta["user_id"]
             or (role_id and explicit_resolved["role_id"] != lease_meta["role_id"])
@@ -2052,10 +2125,20 @@ class UnifiedCompanionExtensionAPI:
         )
         if err is not None or resolved is None:
             self._raise_cep_v2_error(err or "target_not_found")
+        effective_source_plugin = source_plugin
+        if resolved.get("lease_only"):
+            entry = resolved["entry"]
+            allowed_sources = {entry.extension_id}
+            if entry.plugin_id:
+                allowed_sources.add(entry.plugin_id)
+            clean_src = str(source_plugin or "").strip()
+            if clean_src and clean_src not in allowed_sources:
+                return []
+            effective_source_plugin = clean_src or entry.plugin_id or entry.extension_id
         return self._extension_bus.active_activity_leases(
             user_id=resolved["user_id"],
             role_id=resolved["role_id"],
-            source_plugin=source_plugin,
+            source_plugin=effective_source_plugin,
             kind=kind,
             scope="private",
             now=now,
