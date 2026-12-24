@@ -1946,6 +1946,7 @@ function parkPerceptionPanel(host){
 }
 function unmountNonPerceptionPanelWorkspaces(){
   window.CompanionCepAuthorization?.unmount?.();
+  window.CompanionCepCapabilitySlots?.unmount?.();
   window.CompanionContactPage?.unmount?.();
   window.CompanionLearningPage?.unmount?.();
   window.CompanionBehaviorPage?.unmount?.();
@@ -2365,6 +2366,43 @@ function mountPanelWorkspaces(){
       getTarget:currentPermissionTarget,
     })
     :window.CompanionCepAuthorization?.unmount());
+  const cepPanelHost=$('#shellPanel');
+  if(cepPanelHost&&cepPanelHost.querySelector?.('[data-cep-slot]')){
+    guarded('能力面板槽位',()=>window.CompanionCepCapabilitySlots?.mountIn?.(cepPanelHost,{
+      api:(method,path,body,reqOpts)=>product.request(method,path,body,reqOpts),
+      onOpenConfigRoute:(cfgRoute,panel,triggerEl)=>navigateExtensionRoute(cfgRoute,{
+        id:panel?.plugin_id||'',
+        displayName:panel?.title||'',
+        triggerEl,
+      }),
+      onNavigateSlot:(slot,panelId,slotRoute)=>navigateCepCapabilitySlot(slot,panelId,slotRoute),
+      onNotify:message=>{if(message)toast(message);},
+    }));
+  }
+}
+function navigateCepCapabilitySlot(slot,panelId,slotRoute){
+  const target=slotRoute||window.CompanionCepCapabilitySlots?.SLOT_ROUTES?.[slot];
+  if(!target)return false;
+  const jump=++tokenTaskSettingsJump;
+  const subtab=target.modelsTab||'';
+  const nav=navigate(target.next,target.tab,subtab);
+  const finish=()=>{
+    if(jump!==tokenTaskSettingsJump)return;
+    requestAnimationFrame(()=>{
+      if(jump!==tokenTaskSettingsJump)return;
+      if(target.modelsTab)window.CompanionModelsPage?.selectTab?.(target.modelsTab,{notify:false});
+      if(target.understandingTab)window.CompanionUnderstandingPage?.select?.(target.understandingTab,{focus:true});
+      const safeId=globalThis.CSS?.escape?.(panelId)||String(panelId||'').replace(/["\\]/g,'\\$&');
+      const selector=safeId?`[data-cep-panel="${safeId}"]`:`[data-cep-slot="${slot}"]`;
+      waitAndFocusTarget({root:target.root,selector,highlight:true},jump);
+    });
+  };
+  if(nav&&typeof nav.then==='function'){
+    void nav.then(allowed=>{if(allowed!==false)finish();});
+  }else if(nav!==false){
+    finish();
+  }
+  return true;
 }
 let cepPendingBadgeScope='';
 let cepPendingBadgeSeq=0;
@@ -3768,6 +3806,7 @@ function renderPerceptionOriginal(){
       </section>
     </div>
     </div>
+    <div class="cep-slot-host" data-cep-slot="perception.external" hidden></div>
   </div>`;
 }
 /* 区块之间的指路行。有些设置按域的归属天然在另一个页里（比如联系节奏
@@ -5352,6 +5391,7 @@ function renderActionOriginal(){
           </article>`;
         }).join('')}
       </div>
+      <div class="cep-slot-host" data-cep-slot="action.capabilities" hidden></div>
     </section>
   </div>`;
 }
@@ -7425,6 +7465,7 @@ function renderUnderstanding(){
     <section class="understanding-panel" role="tabpanel" data-understanding-panel="image" hidden>
       <div class="understanding-stats" data-understanding-stats="image" aria-live="polite"></div>
       <div data-understanding-editor-slot="image"></div>
+      <div class="cep-slot-host" data-cep-slot="understanding.image" hidden></div>
       <div class="understanding-shortcuts understanding-shortcuts-two">
         <button type="button" class="understanding-shortcut" data-go="manage" data-manage="decision">
           <span><strong>身份与现实承诺护栏</strong><small>管理看图与现实承诺的安全边界</small></span>${I('arrow-up-right')}
@@ -7437,6 +7478,7 @@ function renderUnderstanding(){
     <section class="understanding-panel" role="tabpanel" data-understanding-panel="video" hidden>
       <div class="understanding-stats" data-understanding-stats="video" aria-live="polite"></div>
       <div data-understanding-editor-slot="video"></div>
+      <div class="cep-slot-host" data-cep-slot="understanding.video" hidden></div>
       <div class="understanding-shortcuts understanding-shortcuts-one">
         <button type="button" class="understanding-shortcut" data-go="manage" data-manage="models">
           <span><strong>视频转述模型</strong><small>配置原生视频理解与抽帧视觉模型</small></span>${I('arrow-up-right')}
@@ -7446,10 +7488,12 @@ function renderUnderstanding(){
     <section class="understanding-panel" role="tabpanel" data-understanding-panel="file" hidden>
       <div class="understanding-stats" data-understanding-stats="file" aria-live="polite"></div>
       <div data-understanding-editor-slot="file"></div>
+      <div class="cep-slot-host" data-cep-slot="understanding.file" hidden></div>
     </section>
     <section class="understanding-panel" role="tabpanel" data-understanding-panel="web" hidden>
       <div class="understanding-stats" data-understanding-stats="web" aria-live="polite"></div>
       <div data-understanding-editor-slot="web">${configEditors('webUnderstandingWorkspace',['web_understanding'],'网页理解')}</div>
+      <div class="cep-slot-host" data-cep-slot="understanding.web" hidden></div>
     </section>
     <section class="understanding-panel" role="tabpanel" data-understanding-panel="forwards" hidden>
       <div class="understanding-stats understanding-stats-compact" data-understanding-stats="forwards" aria-live="polite"></div>
@@ -10671,6 +10715,9 @@ function openSearch(initialQuery=''){
     if(preset)input?.setSelectionRange?.(preset.length,preset.length);
   }
   void ensureSearchCatalog();
+  void window.CompanionCepCapabilitySlots?.warmSearch?.().then(()=>{
+    if($('#searchDialog')?.open)renderSearch();
+  });
 }
 if(typeof activatePerceptionTab==='function')window.CompanionActivatePerceptionTab=activatePerceptionTab;
 window.CompanionOpenSearch=({toggle=false,query=''}={})=>{

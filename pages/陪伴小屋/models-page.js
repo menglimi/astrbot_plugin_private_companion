@@ -4386,7 +4386,8 @@ window.CompanionModelsPage = (() => {
         <div class="model-editor-actions"><button type="button" class="button primary" data-voice-save ${v.busy || v.loading || v.pending || v.stale || !voiceDirty(v) ? "disabled" : ""}>保存语音配置</button>
           ${v.pending ? '<button type="button" class="button" data-voice-retry>核对原保存结果</button>' : ""}
           ${v.stale ? '<button type="button" class="button" data-voice-rebase>核对后用当前版本保存</button>' : ""}</div></div>
-      ${v.notice ? `<div class="model-notice ${v.bad ? "error" : ""}" role="status">${esc(v.notice)}</div>` : ""}</div>`; }
+      ${v.notice ? `<div class="model-notice ${v.bad ? "error" : ""}" role="status">${esc(v.notice)}</div>` : ""}
+      <div class="cep-slot-host" data-cep-slot="models.voice" data-cep-compact="1" hidden></div></div>`; }
   function voiceSyncSaveButton(v) {
     const saveBtn = root?.querySelector?.("[data-voice-save]");
     if (saveBtn) saveBtn.disabled = v.busy || v.loading || v.pending || v.stale || !voiceDirty(v);
@@ -4629,6 +4630,7 @@ window.CompanionModelsPage = (() => {
         <div class="model-editor-actions"><button type="button" class="button primary" data-search-save ${!data || !searchDirty(x) || x.busy || x.loading || x.stale ? "disabled" : ""}>保存搜索配置</button></div>
         ${x.stale ? '<div class="model-alert">配置已在别处变化，请刷新后核对。</div>' : ""}${x.notice ? `<div class="model-notice${x.bad || unavailable ? " error" : ""}">${esc(x.notice)}</div>` : ""}
       </div>
+      <div class="cep-slot-host" data-cep-slot="models.search" data-cep-compact="1" hidden></div>
     </div>`; }
   function searchInput(s, event) { const x = s.search, target = event.target;
     if (!x.draft || x.loading || x.busy) return;
@@ -7460,7 +7462,10 @@ window.CompanionModelsPage = (() => {
         if (nextBody) nextBody.scrollTop = prevInspScroll;
       }
     }
-    window.lucide?.createIcons?.({attrs: {"aria-hidden": "true"}}); }
+    window.lucide?.createIcons?.({attrs: {"aria-hidden": "true"}});
+    if (s.tab === "search" || s.tab === "voice") {
+      window.CompanionCepCapabilitySlots?.hydrate?.(root);
+    } }
   const EXTERNAL_MODAL_SELECTORS = [
     "dialog[open]",
     ".companion-tour",
