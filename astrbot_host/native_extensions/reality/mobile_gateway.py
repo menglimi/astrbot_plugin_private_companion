@@ -903,6 +903,7 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         health: dict[str, Any] | None = None,
         telemetry: dict[str, Any] | None = None,
         now: float | None = None,
+        extra: dict[str, Any] | None = None,
     ) -> None:
         """Emit fused ``device.context_updated`` on CEP extension bus when subscribers exist."""
         uid = _clean(user_id, 120)
@@ -915,7 +916,7 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         merged_travel, merged_plan, merged_anchor = self._mobile_collect_travel_inputs(uid, payload)
         loc_snap = location if isinstance(location, dict) else self._mobile_location_snapshot(uid)
         dev_snap = device if isinstance(device, dict) else self._mobile_device_snapshot(uid)
-        TravelFusionEngine(extension_bus=bus).emit_nowait(
+        emitted = TravelFusionEngine().build_device_context_payload(
             uid,
             device_travel=merged_travel,
             trip_plan=merged_plan,
@@ -927,6 +928,16 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             telemetry=telemetry,
             now=eff_now,
         )
+        emitted['schema'] = 'companion.user-device-context.v1'
+        emitted['available'] = True
+        emitted['observed_at'] = eff_now
+        if isinstance(extra, dict):
+            for key, value in extra.items():
+                if key not in emitted and value is not None:
+                    emitted[key] = value
+        emitter = getattr(bus, 'emit_event_nowait', None)
+        if callable(emitter):
+            emitter('device.context_updated', emitted)
 
     def _mobile_replay_restored_locations(self) -> int:
         """Push restored persisted locations to already-connected CEP subscribers after boot."""
@@ -970,6 +981,17 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
                         if ts > best_ts:
                             best_uid = _clean(cand_uid, 120)
                             best_ts = ts
+                if not best_uid:
+                    for sess in self._mobile_sessions.values():
+                        if not isinstance(sess, dict):
+                            continue
+                        cand_uid = _clean(sess.get('user_id'), 120)
+                        if not cand_uid:
+                            continue
+                        ts = _number(sess.get('last_seen_at') or sess.get('created_at'))
+                        if ts > best_ts:
+                            best_uid = cand_uid
+                            best_ts = ts
                 uid = best_uid
         if not uid:
             return {'schema': 'companion.user-device-context.v1', 'available': False, 'reason': 'no_recent_location'}
@@ -978,11 +1000,12 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         dev_snap = self._mobile_device_snapshot(uid)
         act_snap = self._mobile_activity_snapshot(uid, prompt_safe=True)
         tel_snap = self._mobile_telemetry_snapshot(uid, prompt_safe=True)
+        health_snap = self._mobile_combined_health_snapshot(uid, prompt_safe=True, now=now, telemetry_snap=tel_snap)
         has_any = bool(
             loc_snap.get('available')
             or dev_snap.get('available')
             or act_snap.get('available')
-            or tel_snap.get('available')
+            or health_snap.get('available')
         )
         if not has_any:
             return {'schema': 'companion.user-device-context.v1', 'available': False, 'reason': str(loc_snap.get('reason') or 'no_recent_location')}
@@ -995,7 +1018,7 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             location=loc_snap,
             device=dev_snap,
             activity=act_snap if act_snap.get('available') else None,
-            health=tel_snap if tel_snap.get('available') else None,
+            health=health_snap if health_snap.get('available') else None,
             telemetry=tel_snap if tel_snap.get('available') else None,
             now=now,
         )
@@ -2735,6 +2758,165 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         except Exception:
             return []
 
+    @staticmethod
+    def _flatten_telemetry_health_fields(telemetry_snap: dict[str, Any]) -> dict[str, Any]:
+        """Extract flat convenience metrics from a ``_mobile_telemetry_snapshot()`` payload."""
+        out: dict[str, Any] = {}
+        resting_hr: int | float | None = None
+        for entry in telemetry_snap.get('measurements') or []:
+            if not isinstance(entry, dict):
+                continue
+            mtype = _clean(entry.get('type'), 40).lower()
+            raw_val = entry.get('value')
+            if isinstance(raw_val, bool) or not isinstance(raw_val, (int, float)) or not math.isfinite(float(raw_val)):
+                continue
+            mval = float(raw_val)
+            munit = _clean(entry.get('unit'), 16)
+            if mtype == 'steps' and mval >= 0 and 'steps' not in out:
+                out['steps'] = int(round(mval))
+            elif mtype == 'heart_rate' and mval > 0 and 'heart_rate' not in out:
+                out['heart_rate'] = int(round(mval)) if mval.is_integer() else round(mval, 1)
+            elif mtype in ('resting_heart_rate', 'resting_hr') and mval > 0 and resting_hr is None:
+                resting_hr = int(round(mval)) if mval.is_integer() else round(mval, 1)
+            elif mtype == 'sleep_duration' and mval > 0 and 'sleep_duration' not in out:
+                out['sleep_duration'] = round(mval, 2)
+                if munit:
+                    out['sleep_unit'] = munit
+            elif mtype in ('active_calories', 'active_energy_kcal') and mval >= 0 and 'active_calories' not in out:
+                out['active_calories'] = round(mval, 1)
+        if 'heart_rate' not in out and resting_hr is not None:
+            out['heart_rate'] = resting_hr
+        activity = telemetry_snap.get('activity') if isinstance(telemetry_snap.get('activity'), dict) else {}
+        act_state = _clean(activity.get('state') or activity.get('type'), 24).lower()
+        if act_state:
+            out['activity_state'] = act_state
+            act_label = _clean(activity.get('label'), 48)
+            if act_label:
+                out['activity_label'] = act_label
+            dur = _number(activity.get('duration_minutes'), 0.0)
+            if dur > 0:
+                out['activity_duration_minutes'] = round(dur, 1)
+        return out
+
+    def _mobile_daily_health_context_snapshot(
+        self,
+        user_id: str,
+        *,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Build a normalized, secret-free health summary from ``unified_health.db`` daily records."""
+        from datetime import datetime, timezone
+        from companion_v2.conversation.unified_health import project_daily_health_context
+
+        uid = _clean(user_id, 120)
+        if not uid:
+            return {'available': False, 'reason': 'no_recent_health_snapshot'}
+        records = self._mobile_health_daily_records(uid)
+        if not records:
+            return {'available': False, 'reason': 'no_recent_health_snapshot'}
+        eff_now = float(now) if now is not None else time.time()
+        now_dt = datetime.fromtimestamp(eff_now, tz=timezone.utc)
+        proj = project_daily_health_context(records, observed_at=now_dt)
+        if not isinstance(proj, dict):
+            return {'available': False, 'reason': 'health_snapshot_expired'}
+
+        winning_source = str(proj.get('source_platform') or '').strip().lower()
+        winning_date = str(proj.get('date') or '').strip()
+        matching = [
+            rec for rec in records
+            if isinstance(rec, dict)
+            and str(rec.get('source') or '').strip().lower() == winning_source
+            and str(rec.get('date') or '').strip() == winning_date
+            and isinstance(rec.get('payload'), dict)
+        ]
+        matching.sort(
+            key=lambda r: (_number(r.get('captured_at')), _number(r.get('updated_at'))),
+            reverse=True,
+        )
+        latest = matching[0] if matching else None
+        day_payload = latest['payload'] if isinstance(latest, dict) else {}
+        captured_epoch = _number(latest.get('captured_at'), eff_now) if isinstance(latest, dict) else eff_now
+
+        health: dict[str, Any] = {
+            'available': True,
+            'source': str(proj.get('source') or f'unified_health:{winning_source}'),
+            'source_platform': winning_source,
+            'date': winning_date,
+            'captured_at': captured_epoch,
+            'age_seconds': int(proj.get('age_seconds') or 0),
+            'measurements': list(proj.get('measurements') or []),
+            'summary': str(proj.get('summary') or ''),
+        }
+        raw_steps = day_payload.get('steps')
+        if isinstance(raw_steps, int) and not isinstance(raw_steps, bool) and raw_steps >= 0:
+            health['steps'] = raw_steps
+        raw_rhr = day_payload.get('resting_hr')
+        if isinstance(raw_rhr, int) and not isinstance(raw_rhr, bool) and raw_rhr > 0:
+            health['heart_rate'] = raw_rhr
+            health['resting_hr'] = raw_rhr
+        sleep = day_payload.get('sleep') if isinstance(day_payload.get('sleep'), dict) else None
+        if sleep and isinstance(sleep.get('asleep_min'), int) and not isinstance(sleep.get('asleep_min'), bool) and sleep['asleep_min'] > 0:
+            health['sleep_duration'] = sleep['asleep_min']
+            health['sleep_unit'] = 'min'
+        raw_kcal = day_payload.get('active_energy_kcal')
+        if not isinstance(raw_kcal, bool) and isinstance(raw_kcal, (int, float)) and math.isfinite(float(raw_kcal)) and float(raw_kcal) >= 0:
+            health['active_calories'] = round(float(raw_kcal), 1)
+        raw_hrv = day_payload.get('hrv_sdnn_ms')
+        if not isinstance(raw_hrv, bool) and isinstance(raw_hrv, (int, float)) and math.isfinite(float(raw_hrv)) and float(raw_hrv) >= 0:
+            health['hrv_sdnn_ms'] = round(float(raw_hrv), 1)
+        return health
+
+    def _mobile_combined_health_snapshot(
+        self,
+        user_id: str,
+        *,
+        prompt_safe: bool = False,
+        now: float | None = None,
+        telemetry_snap: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Combine live mobile telemetry and ``unified_health.db`` daily snapshot into one normalized health dict."""
+        tel = (
+            dict(telemetry_snap)
+            if isinstance(telemetry_snap, dict)
+            else self._mobile_telemetry_snapshot(user_id, prompt_safe=prompt_safe)
+        )
+        daily = self._mobile_daily_health_context_snapshot(user_id, now=now)
+        tel_ok = bool(tel.get('available'))
+        daily_ok = bool(daily.get('available'))
+        if not tel_ok and not daily_ok:
+            return {'available': False, 'reason': str(daily.get('reason') or tel.get('reason') or 'no_recent_health')}
+        if not tel_ok:
+            return daily
+
+        enriched_tel = dict(tel)
+        for key, value in self._flatten_telemetry_health_fields(tel).items():
+            enriched_tel.setdefault(key, value)
+        if not daily_ok:
+            return enriched_tel
+
+        daily_newer = _number(daily.get('captured_at')) >= _number(enriched_tel.get('captured_at'))
+        primary, secondary = (daily, enriched_tel) if daily_newer else (enriched_tel, daily)
+        merged = dict(secondary)
+        for key, value in primary.items():
+            if key in ('measurements', 'summary'):
+                continue
+            if value not in (None, ''):
+                merged[key] = value
+        # Always preserve live telemetry activity state when available
+        for act_key in ('activity', 'activity_state', 'activity_label', 'activity_duration_minutes'):
+            if enriched_tel.get(act_key) not in (None, '', {}):
+                merged[act_key] = enriched_tel[act_key]
+        # Merge measurements deduped by type (fresher source wins)
+        meas_by_type: dict[str, dict[str, Any]] = {}
+        for src_list in (secondary.get('measurements') or [], primary.get('measurements') or []):
+            for item in src_list:
+                if isinstance(item, dict) and item.get('type'):
+                    meas_by_type[str(item['type']).strip().lower()] = dict(item)
+        merged['measurements'] = list(meas_by_type.values())
+        merged['summary'] = str(primary.get('summary') or secondary.get('summary') or '')
+        merged['available'] = True
+        return merged
+
     async def mobile_health_snapshot(self) -> tuple[dict[str, Any], int]:
         """Platform-agnostic daily health snapshot ingestion (POST /health/snapshot)."""
         from datetime import datetime, timezone
@@ -2772,11 +2954,24 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             return self._mobile_json_error('服务端处理失败', 500)
         bus = self._mobile_extension_bus()
         if bus is not None and receipt.get('accepted') and bus.events.has_subscribers('device.context_updated'):
-            bus.emit_event_nowait(
-                'device.context_updated',
-                {
+            now_epoch = now_dt.timestamp()
+            tel_snap = self._mobile_telemetry_snapshot(user_id, prompt_safe=True)
+            health_snap = await asyncio.to_thread(
+                self._mobile_combined_health_snapshot,
+                user_id,
+                prompt_safe=True,
+                now=now_epoch,
+                telemetry_snap=tel_snap,
+            )
+            act_snap = self._mobile_activity_snapshot(user_id, prompt_safe=True)
+            self._mobile_emit_device_context_nowait(
+                user_id,
+                activity=act_snap if act_snap.get('available') else None,
+                health=health_snap if health_snap.get('available') else None,
+                telemetry=tel_snap if tel_snap.get('available') else None,
+                now=now_epoch,
+                extra={
                     'kind': 'health_snapshot',
-                    'user_id': user_id,
                     'source': validated['source'],
                     'days_written': receipt['days_written'],
                     'captured_at': validated['captured_at'],
