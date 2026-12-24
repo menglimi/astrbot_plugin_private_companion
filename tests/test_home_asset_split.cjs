@@ -263,3 +263,20 @@ test("路由资源加载器按拓扑 DAG 去重加载、原位插入子页样式
   await windowObj.CompanionRouteAssets.ensure(["expression"], {styles: true});
   assert.equal(executedScripts.length, 4);
 });
+
+test("首屏永久导航栏与帮助入口规则已下沉到 home-bundle.css（shell.css），冷启动不依赖懒加载 help-page.css", () => {
+  const homeBundle = readPage("home-bundle.css");
+  const helpCss = readPage("help-page.css");
+  const indexHtml = readPage("index.html");
+
+  assert.match(homeBundle, /#homeShell\s+\.rail-foot\s*\{\s*flex:\s*none;\s*\}/,
+    "home-bundle.css 必须同步包含 #homeShell .rail-foot 固定底栏规则");
+  assert.match(homeBundle, /#homeShell:not\(\[data-rail="expanded"\]\)\s+\.help-entry/,
+    "home-bundle.css 必须同步包含窄屏图标栏 .help-entry 样式");
+  assert.match(homeBundle, /#homeShell\s+\.rail-foot\s+\.help-entry\s*\{[^}]*width:\s*44px/s,
+    "home-bundle.css 必须同步包含移动端 44px .help-entry 样式");
+  assert.doesNotMatch(helpCss, /#homeShell\s+\.rail-foot/,
+    "懒加载 help-page.css 不应再持有永久导航外壳规则");
+  assert.match(indexHtml, /class="shell-nav-link help-entry"[\s\S]{0,140}<span>我有问题<\/span>/,
+    "index.html 底部帮助入口应使用 <span> 与其余 rail-foot 按钮结构对齐");
+});

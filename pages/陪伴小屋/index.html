@@ -136,10 +136,10 @@
       document.head.appendChild(preload);
     })();
   </script>
-  <link rel="stylesheet" href="home-bundle.css?v=a62b62c04d2bb289" data-home-style>
+  <link rel="stylesheet" href="home-bundle.css?v=dbe054f0533c61b3" data-home-style>
   <!-- 子页样式（含 console / workbench / 各专题页与字段对齐表）：保持静态 href 供宿主改写 asset_token，
        首次离开首页或打开需要子页样式的弹层时按原始级联顺序挂入 <head> 并等待 onload。 -->
-  <template data-subpage-style="subpages"><link rel="stylesheet" href="subpages-bundle.css?v=4ee5055b038c6306"><link rel="stylesheet" href="qzone-images.css?v=9aba5513c594"><link rel="stylesheet" href="ui-field-align.css?v=3b97184e444d"></template>
+  <template data-subpage-style="subpages"><link rel="stylesheet" href="subpages-bundle.css?v=d89a20947a7b2221"><link rel="stylesheet" href="qzone-images.css?v=9aba5513c594"><link rel="stylesheet" href="ui-field-align.css?v=3b97184e444d"></template>
   <!-- 首屏核心脚本：仅保留陪伴小屋首页、外壳导航、3D 入场与右栏必需模块。 -->
     <script defer src="assets/lucide.min.js"></script>
     <script defer src="theme.js?v=c9edca4a8728"></script>
@@ -323,7 +323,7 @@
       <div id="shellNav" class="shell-nav"></div>
       <div class="rail-foot">
         <button class="shell-nav-link help-entry" type="button" data-shell-section="help" title="我有问题">
-          <i data-lucide="message-circle-question" aria-hidden="true"></i><strong>我有问题</strong>
+          <i data-lucide="message-circle-question" aria-hidden="true"></i><span>我有问题</span>
         </button>
         <button class="shell-nav-link" id="searchButton" aria-label="搜索功能与内容" title="搜索 · Ctrl / ⌘ K"><i data-lucide="search"></i><span>搜索</span></button>
         <!-- 「全部功能」浮层：小屏上左栏是一条可横滑的图标条，一次看不全；
