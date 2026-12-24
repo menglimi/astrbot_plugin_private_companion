@@ -782,8 +782,8 @@ test("sticky dirty bar CSS, desktop PiP collapse toggle with localStorage persis
   const shellCss = readPage("shell.css");
   const indexHtml = readPage("index.html");
 
-  // 1) Sticky dirty bar + safe bottom clearance (z-index 20 > stage-region z-index 15 so PiP never covers save bar)
-  assert.match(hubCss, /\.laya-hub-dirty-bar\{[^}]*position:sticky;[^}]*bottom:var\(--sp-3\);[^}]*z-index:20/);
+  // 1) Sticky dirty bar + safe bottom clearance (tokenized z-index via --z-sticky-savebar)
+  assert.match(hubCss, /\.laya-hub-dirty-bar\{[^}]*position:sticky;[^}]*bottom:var\(--sp-3\);[^}]*z-index:(?:var\(--z-sticky-savebar,\s*20\)|20)/);
   assert.match(hubCss, /\.laya-hub-row\{[^}]*scroll-margin-bottom:calc\(var\(--shell-pip-avoid-h/);
   assert.match(shellCss, /body:not\(\.room-editing\) #homeShell\[data-away="true"\] \.stage-role-card-collapse\s*\{/);
   assert.match(indexHtml, /data-role-card-collapse[^>]*title="贴边收起"/);

@@ -1,5 +1,6 @@
 {
   "auto_discover": false,
+  "vts_host": "",
   "vts_port": 8001,
   "auto_connect": false,
   "native_v2": {
@@ -9,6 +10,7 @@
   },
   "autonomous_l2d_enabled": true,
   "l2d_max_tags_per_reply": 1,
+  "l2d_hotkeys": [],
   "soullink_enabled": false,
   "soullink_mode": "emotion",
   "soullink_motion_style": "natural",
@@ -180,8 +182,5 @@
   "subtitle_use_tts_spoken_text": false,
   "subtitle_strip_html_tags": true,
   "show_status_on_mention": false,
-  "debug_mode": false,
-  "bili_live_enabled": false,
-  "bili_live_auto_reply": false,
-  "twitch_auto_reply": false
+  "debug_mode": false
 }

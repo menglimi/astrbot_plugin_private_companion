@@ -443,7 +443,7 @@
   --focus-ring:0 0 0 3px var(--t-focus);
   /* 模态遮罩。由正文色派生而不是写死：写死的深灰在暗色主题里会显得比背景还亮，
      模态一开反而像页面被"点亮"了一块。派生值随主题自动变深或变浅。 */
-  --scrim:color-mix(in srgb, var(--t-text) 42%, transparent);
+  --scrim:color-mix(in srgb, var(--t-text) 24%, transparent);
   /* 数字一律用等宽字形：额度、权重、时长、上限在本界面出现极频繁，
      对齐后能整列扫读，而不是逐行读。 */
   --numeric-font:"MiSans","SF Mono","Cascadia Mono",Consolas,monospace;
@@ -462,9 +462,9 @@
   /* 统一层级阶梯：保证 Toast 永远高于引导/弹层/抽屉/弹窗/吸底保存条与顶部导航，
      消除各页面零散硬编码 z-index: 75–100 把 #toast 盖住的问题。 */
   --z-sticky-header:10;
+  --z-floating-pip:15;
   --z-sticky-savebar:20;
   --z-nav:25;
-  --z-floating-pip:30;
   --z-drawer:40;
   --z-modal:50;
   --z-popover:60;
@@ -479,7 +479,7 @@
 [data-theme="dark"],
 :root[data-theme="walnut"],
 [data-theme="walnut"]{
-  --scrim:color-mix(in srgb, var(--t-canvas) 76%, transparent);
+  --scrim:color-mix(in srgb, var(--t-canvas) 62%, transparent);
   color-scheme:dark;
 }
 

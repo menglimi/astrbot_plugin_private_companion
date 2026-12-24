@@ -80,7 +80,7 @@ window.CompanionProduct = (() => {
     capability_not_active:"这件拓展当前不能暂停，请刷新后核对状态。",
     capability_not_paused:"这件拓展当前不能恢复，请刷新后核对状态。",
     capability_not_discardable:"这件拓展当前不能卸载，请刷新后核对状态。",
-    integration_extension_unavailable:"V2 内置拓展暂不可用，请重新读取家具状态。",
+    integration_extension_unavailable:"内置拓展暂不可用，请重新读取家具状态。",
     integration_lifecycle_request_invalid:"拓展操作无效，请刷新后重试。",
     host_not_running:"角色还没开始接收消息，请先点「开始连接」。",
     host_account_offline:"当前绑定的 Bot 账号离线。请在 AstrBot 中检查对应账号的登录和适配器连接，恢复后重试。",
@@ -147,7 +147,128 @@ window.CompanionProduct = (() => {
     soul_preset_request_invalid:"灵魂预设读取请求无效，请刷新页面后重试。",
     soul_preset_preview_invalid:"灵魂预设差异预览请求无效，请刷新页面后重试。",
     soul_preset_apply_invalid:"灵魂预设应用请求无效，原有设置未被修改。",
-    soul_preset_unknown_fields:"灵魂预设包含当前版本未注册的配置项，原有设置未被修改。"};
+    soul_preset_unknown_fields:"灵魂预设包含当前版本未注册的配置项，原有设置未被修改。",
+    /* 补齐高频与域内后端错误码中文映射，避免写操作失败落入误导性读取兜底。 */
+    browser_preferences_not_saved:"页面显示偏好未能确认保存，请稍后重试。",
+    browser_preferences_invalid:"页面显示偏好参数无效，请刷新页面后重试。",
+    display_preferences_invalid:"显示偏好设置无效，请核对选项后再试。",
+    display_preferences_unavailable:"显示偏好存储暂不可用，请稍后重试。",
+    hint_preferences_invalid:"引导提示偏好参数无效，请刷新页面后重试。",
+    persona_designer_unavailable:"「新的她」对话模块尚未就绪，请刷新页面后重试。",
+    account_link_command_invalid:"账号关联操作参数无效，请核对后重试。",
+    account_link_cursor_invalid:"账号关联分页游标无效，请刷新列表后重试。",
+    acquaintance_directory_read_failed:"无法读取成员与关系目录，请稍后刷新重试。",
+    authorization_command_invalid:"权限修改请求无效，请核对后重试。",
+    brand_icon_invalid:"自定义图标格式或裁剪内容无效，请重新选择图片。",
+    brand_icon_not_found:"当前尚未配置自定义品牌图标。",
+    brand_icon_request_invalid:"品牌图标上传请求无效，请刷新后重试。",
+    brand_icon_too_large:"品牌图标体积超出上限，请缩小尺寸后重试。",
+    brand_icon_type_invalid:"暂不支持该图片格式，请使用 PNG、JPEG、WebP 或 GIF。",
+    brand_icon_unavailable:"品牌图标存储暂不可用，请检查数据目录权限后重试。",
+    device_phone_connection_invalid:"手机设备连接参数无效，请核对地址与令牌后重试。",
+    diagnostic_command_reply_not_sent:"诊断指令已执行，但未发出聊天回复。",
+    expression_command_invalid:"表达规则操作参数无效，请刷新页面后重试。",
+    group_llm_command_reply_not_sent:"群聊指令已处理，但未发出聊天回复。",
+    group_memory_request_invalid:"群聊记忆请求参数无效，请刷新后重试。",
+    group_model_request_invalid:"群聊模型请求参数无效，请核对配置后重试。",
+    group_model_unavailable:"群聊模型配置暂不可用，请先确认已选定具体群聊窗口。",
+    group_repeat_failed:"群聊复读处理未能完成，请稍后重试。",
+    group_reply_request_invalid:"群聊回复配置请求无效，请刷新页面后重试。",
+    host_busy:"当前正在执行另一项宿主操作，请稍后再试。",
+    host_calendar_command_route:"日历指令需要通过已绑定的角色会话执行。",
+    host_core_command_failed:"核心指令执行失败，请查看日志后重试。",
+    host_core_reply_authorize_failed:"本轮回复授权校验未通过，未发送消息。",
+    host_core_reply_capture_failed:"本轮消息上下文采集未完成，请稍后重试。",
+    host_core_reply_prepare_failed:"回复上下文准备失败，请检查角色与模型配置。",
+    host_group_preflight_failed:"群聊前置检查未通过，请核对群聊绑定与权限。",
+    host_group_receive_failed:"群聊消息接收处理异常，请检查运行日志。",
+    host_manually_stopped:"角色当前已被手动暂停接收消息，点「开始连接」即可恢复。",
+    host_poke_invalid:"戳一戳参数无效，请核对次数与间隔后再试。",
+    host_recall_invalid:"撤回记录请求参数无效，请刷新后重试。",
+    host_scene_unsupported:"当前平台或会话暂不支持该场景能力。",
+    host_target_unavailable:"当前会话目标不可用，请在「账号与会话」核对绑定。",
+    identity_command_invalid:"成员身份资料操作参数无效，请核对后重试。",
+    image_material_storage_unavailable:"图片素材存储暂不可用，请检查磁盘空间与权限。",
+    image_prompt_capture_clear_failed:"清空生图提示词记录失败，请稍后重试。",
+    image_prompt_capture_invalid:"生图提示词记录参数无效，请刷新后重试。",
+    image_prompt_capture_missing:"找不到对应的生图提示词记录，可能已被清理。",
+    image_prompt_capture_unavailable:"生图提示词记录服务暂不可用，请稍后重试。",
+    invalid_permissions:"权限配置项无效，请核对后再保存。",
+    journal_trigger_too_old:"该日期已超出最近 30 天补写范围，无法补写。",
+    journal_trigger_in_future:"不能为未来的日期补写日记，请选择今天或更早的日期。",
+    journal_date_invalid:"日期格式无效，请选择正确的年-月-日。",
+    legacy_archive_query_invalid:"旧版归档查询参数无效，请刷新后重试。",
+    legacy_configuration_not_imported:"所选旧版配置尚未导入，请先确认迁移计划。",
+    legacy_configuration_unavailable:"旧版配置文件暂不可读，请核对目录路径。",
+    legacy_contacts_private_target_required:"迁入旧版联系人前，请先选择具体的私聊目标窗口。",
+    legacy_expression_mapping_confirmation_required:"请先确认旧版表达习惯的目标角色映射。",
+    legacy_expression_mapping_required:"请为旧版表达习惯指定目标角色后再继续。",
+    legacy_group_mapping_confirmation_required:"请先确认旧版群聊资料的目标群映射。",
+    legacy_group_target_required:"迁入旧版群聊资料前，请先选择目标群聊。",
+    legacy_group_worldbook_empty:"所选旧版群世界书没有可导入的内容。",
+    legacy_journal_nothing_to_import:"所选旧版目录中没有可导入的日记或生活记录。",
+    legacy_journal_private_target_required:"迁入旧版日记前，请先选择目标私聊窗口。",
+    legacy_member_mapping_confirmation_required:"请先确认旧版成员档案的映射关系。",
+    legacy_memory_mapping_confirmation_required:"请先确认旧版记忆资料的归属映射。",
+    legacy_persona_mapping_confirmation_required:"请先确认旧版人设资料的目标角色映射。",
+    legacy_private_memory_identity_unmatched:"旧版私聊记忆身份与当前窗口不匹配，请核对后重试。",
+    legacy_private_memory_private_target_required:"迁入旧版私聊记忆前，请先选择目标私聊窗口。",
+    legacy_reference_mapping_confirmation_required:"请先确认旧版参考图的目标角色映射。",
+    legacy_reference_private_target_required:"迁入旧版参考图前，请先选择目标私聊窗口。",
+    legacy_reference_service_unavailable:"参考图存储服务暂不可用，请稍后重试。",
+    legacy_relationship_private_target_required:"迁入旧版关系资料前，请先选择目标私聊窗口。",
+    legacy_restart_required:"旧版数据迁移已完成，请重载或重启 AstrBot 使变更生效。",
+    legacy_upgrade_status_unavailable:"暂时无法读取旧版升级状态，请刷新后重试。",
+    legacy_worldbook_target_conflict:"世界书目标存在冲突，请重新试算并确认归属。",
+    life_command_invalid:"日记与生活操作参数无效，请刷新页面后重试。",
+    life_query_invalid:"日记与生活查询条件无效，请刷新后重试。",
+    life_storage_unavailable:"日记与生活数据暂不可用，请检查数据目录权限。",
+    logs_unavailable:"当前无法读取运行日志，请稍后重试。",
+    model_image_free_vram_failed:"释放显存请求未能完成，请检查本地生图服务状态。",
+    model_image_local_probe_failed:"本地生图服务连通性探测失败，请核对地址与端口。",
+    model_image_observability_unavailable:"生图运行观测数据暂不可用，请稍后刷新。",
+    model_image_studio_failed:"生图工坊请求未能完成，请检查模型配置后重试。",
+    model_image_studio_unavailable:"生图工坊暂未就绪，请先启用并配置生图后端。",
+    model_image_templates_unavailable:"生图模板目录暂不可用，请刷新后重试。",
+    model_image_workflow_import_failed:"工作流 JSON 导入失败，请检查文件格式是否完整。",
+    model_memory_diagnostic_unavailable:"记忆与模型诊断暂不可用，请稍后重试。",
+    model_stale_replace_failed:"批量替换失效模型未能完成，请刷新后重试。",
+    model_stale_report_unavailable:"暂时无法读取失效模型扫描报告，请刷新后重试。",
+    native_registry_unattached:"拓展注册中心尚未就绪，请重载插件后重试。",
+    open_loop_request_invalid:"待跟进事项请求参数无效，请刷新后重试。",
+    page_entry_unavailable:"页面入口授权暂不可用，请刷新控制台后重试。",
+    page_storage_unavailable:"页面配置存储暂不可用，请检查插件数据目录权限。",
+    person_nickname_command_invalid:"称呼设置内容无效，请检查长度与格式后再保存。",
+    persona_standardization_invalid:"人设整理请求参数无效，请核对正文后重试。",
+    persona_workshop_request_invalid:"人设工坊请求参数无效，请刷新后重试。",
+    persona_workshop_storage_unavailable:"人设工坊存储暂不可用，请稍后重试。",
+    phone_checkout_reply_not_sent:"手机查岗已执行，但未发出聊天回复。",
+    phone_checkout_unavailable:"手机查岗功能暂不可用，请确认已开启相关权限。",
+    phone_task_request_invalid:"手机任务请求参数无效，请核对后重试。",
+    private_member_command_invalid:"私聊成员操作参数无效，请刷新后重试。",
+    qzone_storage_unavailable:"空间动态数据暂不可用，请检查插件数据目录权限。",
+    reality_request_invalid:"现实触及设置请求无效，请核对参数后重试。",
+    relationship_command_invalid:"关系操作请求无效，请核对后重试。",
+    relationship_query_invalid:"关系查询参数无效，请刷新页面后重试。",
+    reply_storage_unavailable:"回复设置存储暂不可用，请稍后重试。",
+    reset_command_reply_not_sent:"会话重置已完成，但未发出聊天回复。",
+    role_profile_export_invalid:"角色档案导出请求无效，请刷新页面后重试。",
+    role_profile_import_invalid:"角色档案导入文件内容无效，请核对 JSON 格式。",
+    role_profile_migration_invalid:"角色档案迁移参数无效，请核对目标后重试。",
+    role_profile_storage_unavailable:"角色档案存储暂不可用，请稍后重试。",
+    room_animation_conflict:"角色动画模板已被其他操作更新，请刷新后重试。",
+    room_animation_export_invalid:"角色动画导出参数无效，请刷新后重试。",
+    room_animation_unavailable:"角色动画模板服务暂不可用，请稍后重试。",
+    room_layout_invalid:"房间布置数据无效，请复位或重新调整后保存。",
+    room_layout_unavailable:"房间布置存储暂不可用，请稍后重试。",
+    screen_access_request_invalid:"屏幕感知权限设置无效，请核对后重试。",
+    staging_not_claimed:"当前运行实例尚未完成会话认领，请在「账号与会话」核对绑定。",
+    state_query_invalid:"状态查询参数无效，请刷新页面后重试。",
+    storage_location_unavailable:"存储目录暂不可用，请检查磁盘挂载与读写权限。",
+    stranger_remove_request_invalid:"移除陌生人记录参数无效，请刷新列表后重试。",
+    stranger_target_request_invalid:"陌生人目标操作参数无效，请刷新列表后重试。",
+    tts_provider_failed:"语音合成服务返回失败，请检查 TTS 提供方配置与余额。",
+    work_cover_unavailable:"作品封面暂不可用，请稍后重试。"};
   /* 主题六套，按明暗分两组，每套对应小屋的一个时段或陈设风格。
      色值不在这里写——tokens.css 是唯一色源，这里只有名字与分组。
      色卡预览靠给元素套上 data-theme 真实渲染，而不是各写一份色值副本
@@ -323,7 +444,24 @@ window.CompanionProduct = (() => {
       tick();
     });
   }
-  const fail = (code, confirmed = false) => Object.assign(new Error(errors[code] || "暂不可读取，请刷新核对。"),
+  function resolveFallbackErrorMessage(code, write = false) {
+    if (errors[code]) return errors[code];
+    if (typeof code === "string" && code) {
+      if (/_(?:revision_)?conflict$/.test(code)) return "数据已被其他操作更新，草稿已保留，请刷新核对最新状态后再试。";
+      if (/_changed$/.test(code)) return "当前对象或配置已发生变化，请刷新页面后重新操作。";
+      if (/_too_large$/.test(code)) return "提交的内容体积超过上限，请精简或压缩后再试。";
+      if (/_not_found$|_missing$|_unknown$/.test(code)) return "找不到对应的记录或项目，可能已被移除，请刷新核对。";
+      if (/_denied$|_unauthorized$/.test(code)) return "当前权限不允许执行此操作，请检查账号与关系权限。";
+      if (/_timeout$/.test(code)) return "请求等待超时，请稍后刷新核对结果。";
+      if (/_disabled$/.test(code)) return "对应功能当前未开启，请先启用相关开关后再试。";
+      if (/_limit$|_limit_reached$/.test(code)) return "已达到数量或频率上限，请整理已有条目或稍后再试。";
+      if (/_unavailable$/.test(code)) return write ? "对应服务暂不可用，本次修改未写入，请稍后重试。" : "对应服务暂不可用，请稍后刷新重试。";
+      if (/_invalid$|_required$/.test(code)) return write ? "填写的内容或参数未通过校验，草稿已保留，请检查后重试。" : "请求参数无效，请刷新页面后重试。";
+      if (/_failed$/.test(code)) return write ? "操作未能完成，请检查配置与运行日志后重试。" : "读取操作失败，请稍后重试。";
+    }
+    return write ? "操作未能完成，请刷新核对后重试。" : "暂不可读取，请刷新核对。";
+  }
+  const fail = (code, confirmed = false, write = false) => Object.assign(new Error(resolveFallbackErrorMessage(code, write)),
     {code, ...(confirmed ? {confirmed:true} : {})});
   /* 结果未知的码：请求可能已经送到服务端并落库，也可能根本没发出去。
      这些不能按「明确回绝」清掉待核对请求，只能继续沿用原操作核对。
@@ -349,16 +487,18 @@ window.CompanionProduct = (() => {
   const pendingWorkspaceFocus = new Map();
   const workspaceDraftRequests = new Map();
   let workspaceDraftSequence = 0;
+  const WORKSPACE_DRAFT_TITLES = {host:"账号与会话", identity:"成员资料", life:"日记与生活", relationships:"人物与关系", persona:"人格问卷", designer:"新的她"};
   function workspaceDirtyDrafts() {
     return [...workspaceFrames].filter(([owner,context])=>owner.isConnected && context.draft?.dirty)
-      .map(([owner,context])=>({id:"workspace-"+context.kind,title:context.draft.title||"成员资料",
+      .map(([owner,context])=>({id:"workspace-"+context.kind,title:context.draft.title||WORKSPACE_DRAFT_TITLES[context.kind]||"当前工作区",
         fields:context.draft.fields||[],save:()=>workspaceDraftAction(owner,context,"save"),
         discard:()=>workspaceDraftAction(owner,context,"discard")}));
   }
   function workspaceDraftAction(owner,context,action) {
+    const label = context?.draft?.title || WORKSPACE_DRAFT_TITLES[context?.kind] || "当前工作区";
     return new Promise(resolve=>{
       const requestId="draft-"+(++workspaceDraftSequence);
-      const timer=setTimeout(()=>{workspaceDraftRequests.delete(requestId);resolve({error:"操作回执未收到，请回到成员详情核对。"});},65000);
+      const timer=setTimeout(()=>{workspaceDraftRequests.delete(requestId);resolve({error:`操作回执未收到，请回到「${label}」核对。`});},65000);
       workspaceDraftRequests.set(requestId,{owner,context,resolve,timer});
       owner.contentWindow.postMessage({channel:"companion-workspace",kind:"draft-action",requestId,action},"*");
     });
@@ -854,12 +994,12 @@ window.CompanionProduct = (() => {
   const isEnvelope = value => !!value && typeof value === "object" && !Array.isArray(value)
     && ["ok", "error"].includes(value.status) && hasOwn(value, "data")
     && Object.keys(value).every(name => ENVELOPE_KEYS.has(name));
-  function unwrap(response) {
+  function unwrap(response, isWrite = false) {
     const dataOnly = response && typeof response === "object" && !Array.isArray(response)
       && Object.keys(response).length === 1 && hasOwn(response, "data");
     const wrapped = isEnvelope(response) ? response : dataOnly && isEnvelope(response.data) ? response.data : null;
     if (wrapped?.status === "error") {
-      const err = fail(codeOf(wrapped) || "invalid_response", true);
+      const err = fail(codeOf(wrapped) || "invalid_response", true, isWrite);
       if (wrapped.data && typeof wrapped.data === "object" && !Array.isArray(wrapped.data)) err.details = wrapped.data;
       throw err;
     }
@@ -868,7 +1008,7 @@ window.CompanionProduct = (() => {
        envelope fields.  Only unwrap the exact {data: ...} shape. */
     if (!wrapped && dataOnly
         && response.data && typeof response.data === "object" && !Array.isArray(response.data)) value = response.data;
-    if (!value || typeof value !== "object" || Array.isArray(value)) throw fail("invalid_response");
+    if (!value || typeof value !== "object" || Array.isArray(value)) throw fail("invalid_response", false, isWrite);
     return value;
   }
   const DEFAULT_API_TIMEOUT_MS = 15000;
@@ -965,10 +1105,11 @@ window.CompanionProduct = (() => {
   }
   async function apiRaw(method, path, body, options) {
     const timeoutMs = requestTimeout(options), startedAt = Date.now();
+    const isWrite = String(method || "GET").toUpperCase() !== "GET";
     try {
       const activeBridge = bridge || await bridgeFor();
       if (!bridgeReady) await validateBridgeIdentity(activeBridge);
-      return unwrap(await bounded(method === "GET" ? activeBridge.apiGet(path,body) : activeBridge.apiPost(path,body), timeoutMs));
+      return unwrap(await bounded(method === "GET" ? activeBridge.apiGet(path,body) : activeBridge.apiPost(path,body), timeoutMs), isWrite);
     }
     catch(error) {
       if (error?.code === "bridge_timeout") {
@@ -986,22 +1127,22 @@ window.CompanionProduct = (() => {
         const confirmed = error.confirmed === true || !isUncertainCode(code);
         const details = error?.details && typeof error.details === "object" ? error.details : undefined;
         if (errors[code]) {
-          const err = fail(code, confirmed);
+          const err = fail(code, confirmed, isWrite);
           if (details) err.details = details;
           throw err;
         }
-        if (confirmed) throw Object.assign(
-          new Error(method === "POST"
-            ? `保存没有通过（错误码：${code}），草稿已保留，请按提示调整后再试。`
-            : `读取没有完成（错误码：${code}），请刷新后重试。`),
-          {code, confirmed: true, ...(details ? {details} : {})});
-        const err = fail(code, false);
+        if (confirmed) {
+          const err = fail(code, true, isWrite);
+          if (details) err.details = details;
+          throw err;
+        }
+        const err = fail(code, false, isWrite);
         if (details) err.details = details;
         throw err;
       }
-      if (/initialized|explicit V2 profile/i.test(error.message)) throw fail("staging_not_initialized", true);
-      if (/Dashboard|sign in/i.test(error.message)) throw fail("dashboard_identity_required", true);
-      throw fail("invalid_response");
+      if (/initialized|explicit V2 profile/i.test(error.message)) throw fail("staging_not_initialized", true, isWrite);
+      if (/Dashboard|sign in/i.test(error.message)) throw fail("dashboard_identity_required", true, isWrite);
+      throw fail("invalid_response", false, isWrite);
     }
   }
   function api(method, path, body, options) {
@@ -1819,7 +1960,8 @@ window.CompanionProduct = (() => {
     activeReadingSource?.finish(false);
     for(const context of workspaceFrames.values())clearTimeout(context.loadTimer);
     for(const pending of workspaceDraftRequests.values()){
-      clearTimeout(pending.timer);pending.resolve({error:"成员编辑页面已关闭，请重新读取后核对保存结果。"});
+      const label = pending.context?.draft?.title || WORKSPACE_DRAFT_TITLES[pending.context?.kind] || "当前工作区";
+      clearTimeout(pending.timer);pending.resolve({error:`「${label}」编辑页面已关闭，请重新读取后核对保存结果。`});
     }
     workspaceDraftRequests.clear();
     workspaceFrames.clear();
@@ -2183,7 +2325,7 @@ window.CompanionProduct = (() => {
     const send=payload=>{if(workspaceFrames.get(owner)?.lifetime===context.lifetime&&owner.isConnected)
       owner.contentWindow.postMessage({channel:"companion-workspace",...payload},"*");};
     if(message.kind==="draft-state"){
-      if(context.kind==="identity")context.draft=message.draft;
+      if(["identity","host"].includes(context.kind))context.draft=message.draft;
       return;
     }
     if(message.kind==="draft-action-result"){

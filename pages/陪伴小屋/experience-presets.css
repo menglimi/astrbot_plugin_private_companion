@@ -522,15 +522,10 @@
 .qs-exp-dialog[open]{
   display:flex;
   flex-direction:column;
-  animation:qs-exp-dialog-enter var(--dur) cubic-bezier(0.22,1,0.36,1) both;
 }
 .qs-exp-dialog:focus{outline:none}
 .qs-exp-dialog::backdrop{
   background:var(--scrim);
-  backdrop-filter:blur(5px);
-}
-.qs-exp-dialog[open]::backdrop{
-  animation:qs-exp-backdrop-enter var(--dur-fast) ease both;
 }
 
 .qs-exp-dialog-form{

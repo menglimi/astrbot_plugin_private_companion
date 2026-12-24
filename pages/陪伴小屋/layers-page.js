@@ -363,6 +363,7 @@ window.CompanionLayersPage = (() => {
       });
       if (gen !== mountGen) return;
       state.confirmKey = "";
+      restoreModalFocus();
       if (state.diffKey === targetKey) {
         state.diffKey = "";
         state.diffData = null;
@@ -430,21 +431,70 @@ window.CompanionLayersPage = (() => {
     const diffBtn = t.closest("[data-layers-diff]");
     if (diffBtn) { void toggleDiff(diffBtn.dataset.layersDiff); return; }
     const askBtn = t.closest("[data-layers-delete-ask]");
-    if (askBtn) { state.confirmKey = askBtn.dataset.layersDeleteAsk; render(); return; }
+    if (askBtn) {
+      lastModalOpener = askBtn;
+      state.confirmKey = askBtn.dataset.layersDeleteAsk;
+      render();
+      root?.querySelector?.("[data-layers-modal] [data-layers-delete-cancel]")?.focus?.({ preventScroll: true });
+      return;
+    }
     if (t.closest("[data-layers-delete-cancel]") || t.matches?.("[data-layers-modal]")) {
-      state.confirmKey = ""; render(); return;
+      if (state.busy) return;
+      state.confirmKey = "";
+      render();
+      restoreModalFocus();
+      return;
     }
     const confirmBtn = t.closest("[data-layers-delete-confirm]");
     if (confirmBtn) { void confirmDelete(confirmBtn.dataset.layersDeleteConfirm); }
   }
 
+  let lastModalOpener = null;
+  function restoreModalFocus() {
+    const opener = lastModalOpener;
+    lastModalOpener = null;
+    if (opener?.isConnected && typeof opener.focus === "function") {
+      try { opener.focus({ preventScroll: true }); } catch {}
+    }
+  }
+
+  function onKeydown(event) {
+    if (!state.confirmKey) return;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      if (state.busy) return;
+      state.confirmKey = "";
+      render();
+      restoreModalFocus();
+      return;
+    }
+    if (event.key === "Tab") {
+      const modal = root?.querySelector?.("[data-layers-modal]");
+      if (!modal) return;
+      const focusables = [...modal.querySelectorAll('button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])')];
+      if (!focusables.length) return;
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last.focus({ preventScroll: true });
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus({ preventScroll: true });
+      }
+    }
+  }
+
   function onInput(event) {
     const t = event.target;
     if (t.matches?.("[data-layers-search]")) {
+      if (event.isComposing) return;
+      const selStart = Number.isInteger(t.selectionStart) ? t.selectionStart : t.value.length;
+      const selEnd = Number.isInteger(t.selectionEnd) ? t.selectionEnd : selStart;
       state.query = t.value;
       render();
       const inputEl = root?.querySelector?.("[data-layers-search]");
-      if (inputEl) { inputEl.focus?.(); inputEl.setSelectionRange?.(inputEl.value.length, inputEl.value.length); }
+      if (inputEl) { inputEl.focus?.({ preventScroll: true }); try { inputEl.setSelectionRange?.(selStart, selEnd); } catch {} }
       return;
     }
     if (t.matches?.("[data-layers-export-toggle]")) {
@@ -455,10 +505,15 @@ window.CompanionLayersPage = (() => {
   function unmount() {
     mountGen++;
     ticket++;
+    lastModalOpener = null;
+    if (typeof document !== "undefined" && typeof document.removeEventListener === "function") {
+      document.removeEventListener("keydown", onKeydown);
+    }
     if (root) {
-      root.removeEventListener("click", onClick);
-      root.removeEventListener("input", onInput);
-      root.removeEventListener("change", onInput);
+      root.removeEventListener?.("click", onClick);
+      root.removeEventListener?.("input", onInput);
+      root.removeEventListener?.("change", onInput);
+      root.removeEventListener?.("compositionend", onInput);
     }
     root = null;
   }
@@ -467,7 +522,11 @@ window.CompanionLayersPage = (() => {
     unmount();
     root = host;
     if (!root) return;
-    root.addEventListener("click", onClick);
+    root.addEventListener?.("click", onClick);
+    root.addEventListener?.("compositionend", onInput);
+    if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+      document.addEventListener("keydown", onKeydown);
+    }
     root.addEventListener("input", onInput);
     root.addEventListener("change", onInput);
     render();

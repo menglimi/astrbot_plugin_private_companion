@@ -3149,12 +3149,14 @@ window.CompanionLegacyMigration = (() => {
       return;
     }
     if (!event.target.matches?.("[data-migration-config-search]")) return;
-    const position = event.target.selectionStart;
+    if (event.isComposing) return;
+    const selStart = Number.isInteger(event.target.selectionStart) ? event.target.selectionStart : event.target.value.length;
+    const selEnd = Number.isInteger(event.target.selectionEnd) ? event.target.selectionEnd : selStart;
     configurationReview()?.search(event.target.value);
     render();
     const search = root?.querySelector("[data-migration-config-search]");
-    search?.focus();
-    if (position !== null) search?.setSelectionRange?.(position, position);
+    search?.focus({ preventScroll: true });
+    try { search?.setSelectionRange?.(selStart, selEnd); } catch {}
   }
   function onChange(event) {
     const input = event.target;
@@ -3604,6 +3606,7 @@ window.CompanionLegacyMigration = (() => {
     root.addEventListener("click", onClick);
     root.addEventListener("change", onChange);
     root.addEventListener("input", onInput);
+    root.addEventListener("compositionend", onInput);
     notice = "";
     legacyTargetId = legacyBotKey = legacyRoleId = legacyApi = "";
     legacyFinding = legacyPlan = legacyResult = null;
@@ -3685,6 +3688,7 @@ window.CompanionLegacyMigration = (() => {
       root.removeEventListener("click", onClick);
       root.removeEventListener("change", onChange);
       root.removeEventListener("input", onInput);
+      root.removeEventListener("compositionend", onInput);
     }
     root = null;
     legacyScopeRequestId++;

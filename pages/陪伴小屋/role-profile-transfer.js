@@ -88,7 +88,7 @@
     status.setAttribute("data-role-profile-transfer-alert", "");
     status.setAttribute("role", "alert");
     actions.appendChild(status);
-    if (window.lucide?.createIcons) window.lucide.createIcons({ attrs: { "aria-hidden": "true" } });
+    if (window.lucide?.createIcons) window.lucide.createIcons({ root: actions, attrs: { "aria-hidden": "true" } });
   }
 
   function ensureInput() {
@@ -288,8 +288,6 @@
     if (event.target.closest("[data-role-profile-import]")) { ensureInput().click(); }
   });
 
-  const observer = new MutationObserver(() => ensureControls());
-  observer.observe(document.body, { childList: true, subtree: true });
   ensureControls();
 
   window.CompanionSearchRegistry?.register?.("module.roleProfileTransfer", () => [

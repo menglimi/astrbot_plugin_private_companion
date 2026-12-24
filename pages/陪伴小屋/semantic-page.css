@@ -1523,7 +1523,7 @@
 .ct-material-expand:hover,.ct-material-expand[aria-expanded="true"]{border-color:var(--t-accent);background:var(--t-accent-quiet);color:var(--t-accent-ink)}
 .ct-material-expand:focus-visible{outline:2px solid var(--t-focus);outline-offset:2px}
 .external-url-dialog{max-width:min(480px,calc(100vw - var(--sp-6)));width:100%;padding:0;border:1px solid var(--t-line-firm);border-radius:var(--r-md);background:var(--t-surface);color:var(--t-text);box-shadow:var(--t-shadow-lift,var(--t-shadow))}
-.external-url-dialog::backdrop{background:color-mix(in srgb,var(--t-text-strong) 38%,transparent)}
+.external-url-dialog::backdrop{background:var(--scrim)}
 .external-url-dialog-card{display:grid;gap:var(--sp-3);padding:var(--sp-4)}
 .external-url-dialog-card header{display:flex;align-items:center;justify-content:space-between;gap:var(--sp-2)}
 .external-url-dialog-card strong{color:var(--t-text-strong);font-size:var(--fs-body);font-weight:650}

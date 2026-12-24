@@ -158,6 +158,9 @@ window.CompanionConfigPortPage = (() => {
     data.busy = false; render();
   }
 
+  let boundClick = null;
+  let boundChange = null;
+
   function mount(node) {
     unmount();
     root = node; version += 1; data = {busy: false, message: "", error: false};
@@ -172,24 +175,33 @@ window.CompanionConfigPortPage = (() => {
       data.scopeLabel = `${account} · ${role} · ${windowLabel}`;
     }
     const ticket = version;
-    root.addEventListener("click", event => {
+    boundClick = event => {
+      if (ticket !== version) return;
       const button = event.target.closest("button");
       if (!button || !root?.contains(button) || button.disabled) return;
       if (button.hasAttribute("data-config-port-export")) { exportValues(ticket); return; }
       if (button.hasAttribute("data-config-port-import")) root.querySelector("[data-config-port-file]")?.click();
-    });
-    root.addEventListener("change", event => {
+    };
+    boundChange = event => {
+      if (ticket !== version) return;
       if (event.target?.matches?.("[data-config-port-file]")) {
         const file = event.target.files?.[0];
         event.target.value = "";
         importValues(ticket, file);
       }
-    });
+    };
+    root.addEventListener("click", boundClick);
+    root.addEventListener("change", boundChange);
     render();
   }
 
   function unmount() {
-    if (root) root.innerHTML = "";
+    if (root) {
+      if (boundClick) root.removeEventListener?.("click", boundClick);
+      if (boundChange) root.removeEventListener?.("change", boundChange);
+      root.innerHTML = "";
+    }
+    boundClick = null; boundChange = null;
     root = null; data = null; version += 1;
   }
 
