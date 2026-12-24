@@ -66,9 +66,22 @@ class ChildExplicitTimeoutPriorityTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(lane=lane, isolated=isolated):
                 self.assertEqual(client._effective_timeout(8.0), 8.0)
                 self.assertEqual(client._effective_timeout(15.0), 15.0)
-                self.assertEqual(client._effective_timeout(1.5), 1.5)
-                self.assertEqual(client._effective_timeout(0.8), 0.8)
+                # Remote modes enforce the 5.0s floor so legacy 0.8s-3.0s local-4B timeouts
+                # do not prematurely guillotine remote HTTP calls.
+                self.assertEqual(client._effective_timeout(1.5), 5.0)
+                self.assertEqual(client._effective_timeout(0.8), 5.0)
                 self.assertEqual(client._effective_timeout(None), 6.0)
+            local_client = LayaDecisionClient(
+                mode="local",
+                timeout_seconds=6,
+                lane=lane,
+                lane_isolation_enabled=isolated,
+            )
+            with self.subTest(mode="local", lane=lane, isolated=isolated):
+                self.assertEqual(local_client._effective_timeout(8.0), 8.0)
+                self.assertEqual(local_client._effective_timeout(1.5), 1.5)
+                self.assertEqual(local_client._effective_timeout(0.8), 0.8)
+                self.assertEqual(local_client._effective_timeout(None), 6.0)
 
     async def test_laya_decision_port_and_client_expand_envelope_for_child_timeout(self):
         observed_httpx_timeouts: list[float] = []
@@ -129,7 +142,7 @@ class ChildExplicitTimeoutPriorityTests(unittest.IsolatedAsyncioTestCase):
                     timeout_seconds=1.5,
                 )
                 self.assertEqual(res_15["status"], "ok")
-                self.assertEqual(observed_httpx_timeouts[-1], 1.5)
+                self.assertEqual(observed_httpx_timeouts[-1], 5.0)
 
                 res_none = await port.ask_boolean(
                     "write_gate",

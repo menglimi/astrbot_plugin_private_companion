@@ -945,7 +945,7 @@ async def evaluate_multimodal_image_decision(
     conf = float(raw_conf)
     if conf < threshold:
         return None
-    model_name = str(result.get("model") or "gemini-decision-1").strip()
+    model_name = str(result.get("model") or "gemini-decision-2").strip()
     mode_name = str(result.get("mode") or "gemini_decision").strip()
     return {
         "provider_id": f"{mode_name}:{model_name}",

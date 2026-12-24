@@ -33,8 +33,8 @@ MODE_MODELS = {"local": "multilingual", "remote": "multilingual", "jev": "jev-la
                # AstrBot 4.29.4+ native Decision Provider (model managed by AstrBot).
                "astrbot": "",
                # Google Gemini Decision API (/v1beta/decisions), supporting text
-               # and optional inline multimodal image inputs with zero output tokens.
-               "gemini_decision": "gemini-decision-1"}
+               # and optional inline multimodal content blocks with zero output tokens.
+               "gemini_decision": "gemini-decision-2"}
 
 # The settings layer and the HTTP client give the same correction for an
 # address that belongs to another protocol, so operators see one instruction
