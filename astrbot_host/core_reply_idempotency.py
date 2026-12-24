@@ -218,6 +218,22 @@ def reset_core_reply_delivery_net(event) -> None:
         core.pop(DELIVERY_NET_KEY, None)
 
 
+def reset_core_reply_continuation_state(event) -> None:
+    """Clear per-subturn delivery ledger and dedupe state for a steered continuation.
+
+    Preserves turn-level identity (DELIVERY_TURN_KEY / DELIVERY_SEQUENCE_KEY)
+    and failure/unknown flags (send_failed / send_unknown).
+    """
+    if event is None or not hasattr(event, "get_extra"):
+        return
+    core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+    if isinstance(core, dict):
+        core.pop(TURN_DELIVERY_LEDGER_KEY, None)
+        core.pop(NATIVE_TOOL_KEYS_KEY, None)
+        core.pop(DELIVERY_NET_KEY, None)
+        core.pop("_last_native_send_finish_turn", None)
+
+
 def finish_core_reply_delivery_turn(event) -> bool:
     """Remove the net with the turn that owned it.  Called when the turn ends."""
     core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
