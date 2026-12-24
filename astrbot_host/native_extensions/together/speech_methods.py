@@ -185,6 +185,76 @@ class TogetherSpeechMethods:
             logger.warning('[TogetherCompanion] 配置的 STT Provider 不存在或已下线: id=%s', _single_line(target, 80))
         return None
 
+    def _get_cep_stt_provider(self) -> Any | None:
+        """Fallback STT adapter backed by enabled CEP v2 ``audio.transcribe`` service providers."""
+        from pathlib import Path
+        from astrbot_host.extension_bus import extension_bus_for
+
+        ctx = getattr(self, 'context', None)
+        controller = getattr(self, 'controller', None)
+        bus = extension_bus_for(ctx) or (extension_bus_for(controller) if controller is not None else None)
+        if bus is None or not hasattr(bus, 'service_providers') or not bus.service_providers.has_providers('audio.transcribe'):
+            return None
+
+        api = None
+        if controller is not None and not getattr(controller, '_terminated', False):
+            try:
+                from astrbot_host.integration_registry import UnifiedCompanionExtensionAPI
+                api = UnifiedCompanionExtensionAPI(controller, claim=False)
+            except Exception:
+                api = None
+
+        if api is not None:
+            services = api.list_service_providers('audio.transcribe')
+            active_enabled = [item for item in services if item.get('active') and item.get('enabled')]
+            if not active_enabled:
+                return None
+            primary = active_enabled[0]
+            provider_id = str(primary.get('provider_id') or 'cep.audio.transcribe')
+            display_name = str(primary.get('display_name') or provider_id)
+        else:
+            entries = bus.service_providers.active_entries('audio.transcribe')
+            if not entries:
+                return None
+            provider_id = entries[0].provider_id
+            display_name = entries[0].display_name
+
+        class _CepAudioTranscribeProvider:
+            def __init__(self, pid: str, label: str, host_api: Any, host_bus: Any):
+                self._pid = pid
+                self._label = label
+                self._api = host_api
+                self._bus = host_bus
+
+            def meta(self) -> dict[str, str]:
+                return {'id': self._pid, 'model': self._label, 'type': 'cep_audio_transcribe'}
+
+            async def get_text(self, file_path: str) -> str:
+                raw_bytes = b''
+                try:
+                    path = Path(str(file_path))
+                    if path.is_file() and path.stat().st_size <= 15 * 1024 * 1024:
+                        raw_bytes = await asyncio.to_thread(path.read_bytes)
+                except OSError:
+                    raw_bytes = b''
+                req = {
+                    'audio_bytes': raw_bytes,
+                    'mime_type': 'audio/wav',
+                    'file_path': str(file_path),
+                    'mode': 'simple',
+                    'purpose': 'together_call',
+                    'timeout_seconds': 25.0,
+                }
+                if self._api is not None:
+                    result = await self._api.invoke_service_provider('audio.transcribe', req, timeout_seconds=25.0)
+                else:
+                    result = await self._bus.invoke_service_provider('audio.transcribe', req, timeout_seconds=25.0)
+                if isinstance(result, dict) and result.get('ok') is True:
+                    return str(result.get('transcript') or result.get('rich_text') or '').strip()
+                return ''
+
+        return _CepAudioTranscribeProvider(provider_id, display_name, api, bus)
+
     def _room_stt_provider(self, room: RoomSession | None) -> Any | None:
         provider_id = str(getattr(self, 'stt_provider_id', '') or '').strip()
         if provider_id:
@@ -195,8 +265,10 @@ class TogetherSpeechMethods:
         try:
             provider = getter(self._room_umo(room)) if callable(getter) else None
         except Exception:
-            return None
-        return provider if callable(getattr(provider, 'get_text', None)) else None
+            provider = None
+        if callable(getattr(provider, 'get_text', None)):
+            return provider
+        return self._get_cep_stt_provider()
 
     @staticmethod
     def _provider_tts_id(provider: Any) -> str:
@@ -390,7 +462,9 @@ class TogetherSpeechMethods:
             provider = getter() if callable(getter) else None
         except Exception:
             provider = None
-        return provider if callable(getattr(provider, 'get_text', None)) else None
+        if callable(getattr(provider, 'get_text', None)):
+            return provider
+        return self._get_cep_stt_provider()
 
     def _stt_unavailable_message(self) -> str:
         if str(getattr(self, 'stt_provider_id', '') or '').strip():

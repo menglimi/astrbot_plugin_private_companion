@@ -2826,6 +2826,31 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
                 except Exception:
                     continue
 
+        # 1.5 Optional CEP v2 generic audio.transcribe service provider (respects ServiceGrants)
+        bus = self._mobile_extension_bus()
+        if bus is not None and hasattr(bus, 'service_providers') and bus.service_providers.has_providers('audio.transcribe'):
+            try:
+                api = self.v2_host_api() if callable(getattr(self, 'v2_host_api', None)) else None
+                invoke_service = getattr(api, 'invoke_service_provider', None) if api is not None else None
+                svc_request = {
+                    'audio_bytes': raw_bytes,
+                    'mime_type': str(mime_type or 'audio/m4a'),
+                    'file_path': '',
+                    'mode': 'simple',
+                    'purpose': 'mobile_moment',
+                    'timeout_seconds': 15.0,
+                }
+                if callable(invoke_service):
+                    svc_result = await invoke_service('audio.transcribe', svc_request, timeout_seconds=15.0)
+                else:
+                    svc_result = await bus.invoke_service_provider('audio.transcribe', svc_request, timeout_seconds=15.0)
+                if isinstance(svc_result, dict) and svc_result.get('ok') is True:
+                    cleaned = _clean(svc_result.get('transcript') or svc_result.get('rich_text'), 600)
+                    if cleaned:
+                        return cleaned
+            except Exception:
+                pass
+
         # 2. Optional AstrBot host STT provider (`get_using_stt_provider().get_text(file_path)`)
         ctx = getattr(self, 'context', None)
         getter = getattr(ctx, 'get_using_stt_provider', None) if ctx is not None else None
