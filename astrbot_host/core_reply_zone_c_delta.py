@@ -231,11 +231,24 @@ def _extract_role_state_token(details: Mapping[str, Any]) -> str | None:
     return f"fp:{digest}"
 
 
+def _role_state_is_active_sleep(details: Mapping[str, Any]) -> bool:
+    """True when the role-state payload carries an active sleeping or interrupted receipt."""
+    _content, core = _extract_role_state_core(details)
+    if core is None:
+        return False
+    sleep_exec = core.get("sleep_execution")
+    if not isinstance(sleep_exec, Mapping):
+        return False
+    return str(sleep_exec.get("state") or "").strip().lower() in ("sleeping", "interrupted")
+
+
 def _extract_role_state_semantic_token(details: Mapping[str, Any]) -> str | None:
     """Extract a semantic state signature resilient to minor maintenance prose rewrites.
 
-    Tracks structural state dimensions (``sleep_execution.state``, ``sleep_level``,
-    ``busy_level``, ``room_category``, ``outing_kind``, ``presence``) so periodic
+    Tracks coarse structural state dimensions (``sleep_execution.state``,
+    interrupted awake-duration band, ``sleep_level``, ``busy_level``, coarse
+    ``energy`` bucket, ``room_category``, ``outing_kind``, and ``world_location``
+    room) while excluding free-text ``presence`` wording drift so periodic
     maintenance refreshes that remain in the exact same sleep/room state do not
     re-trigger full somatic prose injection. Falls back to ``_extract_role_state_token``.
     """
@@ -249,11 +262,23 @@ def _extract_role_state_semantic_token(details: Mapping[str, Any]) -> str | None
         sleep_state = str(sleep_exec.get("state") or "").strip().lower()
         if sleep_state:
             sig["sleep_state"] = sleep_state
+            if sleep_state == "interrupted":
+                awake_minutes = sleep_exec.get("awake_minutes")
+                if type(awake_minutes) is int and awake_minutes >= 0:
+                    if awake_minutes <= 5:
+                        sig["sleep_awake_band"] = "fresh"
+                    elif awake_minutes <= 20:
+                        sig["sleep_awake_band"] = "waking"
+                    else:
+                        sig["sleep_awake_band"] = "awake_long"
     if isinstance(vals, Mapping):
-        for key in ("sleep_level", "busy_level", "room_category", "outing_kind", "presence"):
+        for key in ("sleep_level", "busy_level", "room_category", "outing_kind"):
             val = vals.get(key)
             if isinstance(val, str) and val.strip():
                 sig[key] = " ".join(val.split())[:48]
+        energy = vals.get("energy")
+        if type(energy) is int:
+            sig["energy_bucket"] = "low" if energy < 40 else ("mid" if energy < 70 else "high")
     world_loc = details.get("world_location")
     if isinstance(world_loc, Mapping):
         room = world_loc.get("room") or world_loc.get("location")
@@ -789,6 +814,7 @@ class ZoneCStateFingerprintTracker:
         elide_in_flow_temporal: bool = False,
         elide_repeated_somatic: bool = False,
         temporal_query_active: bool = False,
+        preserve_across_reset: bool | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         """Slim details only when a prior Zone C frame is actually persisted in history."""
         if not window_key or not isinstance(details, dict) or not details:
@@ -803,6 +829,11 @@ class ZoneCStateFingerprintTracker:
                 pinned_fingerprints=pinned_zone_b_fingerprints,
             )
         hhmm, local_day = self._local_hhmm_and_day(details, current_now)
+        effective_preserve_across_reset = (
+            bool(elide_repeated_somatic)
+            if preserve_across_reset is None
+            else bool(preserve_across_reset)
+        )
         role_state_streak, role_state_repeated = self.observe_role_state(
             details,
             window_key=window_key,
@@ -813,7 +844,7 @@ class ZoneCStateFingerprintTracker:
             now=current_now,
             reset_window_key=reset_window_key,
             use_semantic_token=bool(elide_repeated_somatic),
-            preserve_across_reset=bool(elide_repeated_somatic),
+            preserve_across_reset=effective_preserve_across_reset,
         )
         temporal_elided = (
             self.observe_temporal_flow(
@@ -1860,11 +1891,18 @@ def apply_zone_c_state_delta(
         if elide_in_flow_temporal is not None
         else (is_group_channel and group_elision_enabled)
     )
-    resolved_elide_somatic = (
-        bool(elide_repeated_somatic)
-        if elide_repeated_somatic is not None
-        else (is_group_channel and group_elision_enabled)
-    )
+    if elide_repeated_somatic is not None:
+        resolved_elide_somatic = bool(elide_repeated_somatic)
+    elif is_group_channel:
+        resolved_elide_somatic = group_elision_enabled
+    else:
+        private_toggle = pres.get("private_zone_c_somatic_elision_enabled")
+        if type(private_toggle) is not bool:
+            private_toggle = pres.get("zone_c_somatic_elision_enabled")
+        if type(private_toggle) is bool:
+            resolved_elide_somatic = private_toggle
+        else:
+            resolved_elide_somatic = group_elision_enabled or _role_state_is_active_sleep(details)
     bundle = prepared.get("laya_turn_bundle") or prepared.get("turn_intent_bundle")
     temporal_scope = str(getattr(bundle, "temporal_recall_scope", "") or "").strip().lower()
     if not temporal_scope and isinstance(bundle, Mapping):
@@ -1884,6 +1922,7 @@ def apply_zone_c_state_delta(
         elide_in_flow_temporal=resolved_elide_temporal,
         elide_repeated_somatic=resolved_elide_somatic,
         temporal_query_active=temporal_query_active,
+        preserve_across_reset=bool(is_group_channel and resolved_elide_somatic),
     )
 
 

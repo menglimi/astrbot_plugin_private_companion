@@ -243,8 +243,9 @@ LEAN_PRESERVED_HOST_TOOL_PREFIXES = (
     "web_search_",
     "web_fetch_",
     "tavily_",
-    "bsk_search",
-    "bsk_fetch",
+    "bsk_session",
+    "bsk_page",
+    "bsk_inspect",
     "game_companion_",
 )
 
