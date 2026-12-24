@@ -35,14 +35,29 @@ async def evaluate_group_repeat_worthiness(
     planned_action: str = "follow",
     visible=(),
     laya_service=None,
+    turn_intent_bundle=None,
     min_confidence: float = GROUP_REPEAT_LAYA_MIN_CONFIDENCE,
     timeout_seconds: float = GROUP_REPEAT_LAYA_TIMEOUT_SECONDS,
 ) -> dict:
     """Optional lightweight Laya meme/repeat-worthiness check before sending a repeat.
 
-    Skips repeats of serious, sad, urgent, or error-log bursts (``skip_serious``),
-    while silently falling back to ``allow=True`` whenever Laya is unavailable.
+    Consumes a fresh piggybacked ``TurnIntentBundle.group_repeat_worthy`` with 0 extra RTT
+    when available; skips repeats of serious, sad, urgent, or error-log bursts
+    (``skip_serious``), while silently falling back to ``allow=True`` on unavailability.
     """
+    if turn_intent_bundle is not None:
+        from companion_v2.decision.turn_intent_bundle import coerce_turn_intent_bundle
+
+        coerced = coerce_turn_intent_bundle(turn_intent_bundle)
+        if (
+            coerced is not None
+            and coerced.has_head("group_repeat_worthy")
+            and coerced.group_repeat_worthy in GROUP_REPEAT_WORTHY_CHOICES
+        ):
+            verdict = coerced.group_repeat_worthy
+            confidence = coerced.confidence_for("group_repeat_worthy")
+            skip = verdict == "skip_serious" and (confidence is None or confidence >= float(min_confidence))
+            return {"status": "ok", "verdict": verdict, "allow": not skip, "confidence": confidence, "source": "laya_bundle"}
     classify_fn = getattr(laya_service, "classify_questions", None)
     if not callable(classify_fn):
         return {"status": "skipped", "verdict": "join_meme", "allow": True, "confidence": None}
@@ -171,33 +186,36 @@ async def receive_group_repeat(controller, event, target, admission, *, prepared
     )
     if operation["state"] != "planned":
         return {"action": operation["action"], "state": operation["state"], "reason": operation["reason"]}
+    turn_bundle = prepared.get("laya_turn_bundle") if isinstance(prepared, dict) else None
     laya_resolver = getattr(session.application, "laya_decision_resolver", None)
+    laya_service = None
     if callable(laya_resolver):
         try:
             laya_service = laya_resolver(context)
         except Exception:
             laya_service = None
-        if laya_service is not None:
-            worthiness = await evaluate_group_repeat_worthiness(
-                text,
-                planned_action=operation["action"],
-                visible=visible,
-                laya_service=laya_service,
+    if turn_bundle is not None or laya_service is not None:
+        worthiness = await evaluate_group_repeat_worthiness(
+            text,
+            planned_action=operation["action"],
+            visible=visible,
+            laya_service=laya_service,
+            turn_intent_bundle=turn_bundle,
+        )
+        if not worthiness.get("allow", True):
+            await asyncio.to_thread(
+                _observe, actions.skip, context, native.event_id, reason="laya_repeat_skip_serious",
             )
-            if not worthiness.get("allow", True):
-                await asyncio.to_thread(
-                    _observe, actions.skip, context, native.event_id, reason="laya_repeat_skip_serious",
-                )
-                logger.info(
-                    "[CompanionV2] 群复读经 Laya 语义过滤跳过 event_ref=%s action=%s verdict=%s",
-                    native.event_id, operation["action"], worthiness.get("verdict"),
-                )
-                return {
-                    "action": operation["action"],
-                    "state": "skipped",
-                    "reason": "laya_repeat_skip_serious",
-                    "laya_verdict": worthiness.get("verdict"),
-                }
+            logger.info(
+                "[CompanionV2] 群复读经 Laya 语义过滤跳过 event_ref=%s action=%s verdict=%s",
+                native.event_id, operation["action"], worthiness.get("verdict"),
+            )
+            return {
+                "action": operation["action"],
+                "state": "skipped",
+                "reason": "laya_repeat_skip_serious",
+                "laya_verdict": worthiness.get("verdict"),
+            }
     image = await asyncio.to_thread(interrupt_image, operation["image_path"])
     if operation["image_path"] and image is None:
         logger.info("[CompanionV2] 群复读打断图不可用，采用配置的打断语 event_ref=%s", native.event_id)

@@ -10,13 +10,25 @@ from __future__ import annotations
 
 from collections.abc import Collection, Mapping
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
+import math
+import numbers
 import re
 from typing import Any
 
 from .contract import REPLY_INTENTS, REPLY_STYLES
-from .prompt import DECISION_QUESTIONS
+from .prompt import (
+    DECISION_QUESTIONS,
+    GROUP_REPEAT_WORTHY_CHOICES,
+    GROUP_REPEAT_WORTHY_QUESTION,
+    HARASSMENT_TRIAGE_CHOICES,
+    HARASSMENT_TRIAGE_QUESTION,
+    MULTIMODAL_GATE_CHOICES,
+    MULTIMODAL_GATE_QUESTIONS,
+    QQ_PRE_REPLY_REACTION_QUESTION,
+    QQ_REACTION_CHOICES,
+)
 from .schemas import (
     ACTIVE_EXTENSION_CONTROL_CHOICES,
     ACTIVE_EXTENSION_DSH_CHOICES,
@@ -54,6 +66,16 @@ CONDITIONAL_HEADS = (
     "reply_style",
     "temporal_recall_scope",
     "group_image_reference",
+    "harassment_triage",
+    "qq_reaction_emoji",
+    "group_repeat_worthy",
+    "sticker_appropriate",
+)
+PIGGYBACK_GATE_HEADS = (
+    "harassment_triage",
+    "qq_reaction_emoji",
+    "group_repeat_worthy",
+    "sticker_appropriate",
 )
 ALL_BUNDLE_HEADS = CORE_HEADS + CONDITIONAL_HEADS
 BUNDLE_SOURCES = frozenset({"laya_bundle", "prototype_router", "fallback"})
@@ -76,6 +98,10 @@ HEAD_CHOICES: dict[str, frozenset[str]] = {
     "reply_style": REPLY_STYLES,
     "temporal_recall_scope": frozenset(TEMPORAL_RECALL_SCOPE_CHOICES),
     "group_image_reference": frozenset({"recent_image", "none"}),
+    "harassment_triage": frozenset(HARASSMENT_TRIAGE_CHOICES),
+    "qq_reaction_emoji": frozenset(QQ_REACTION_CHOICES),
+    "group_repeat_worthy": frozenset(GROUP_REPEAT_WORTHY_CHOICES),
+    "sticker_appropriate": frozenset(MULTIMODAL_GATE_CHOICES["sticker_appropriate"]),
 }
 
 # Hard safety crisis override: strictly scoped to acute self-harm / suicide /
@@ -426,6 +452,11 @@ class TurnIntentBundle:
     host_tool_options: tuple[str, ...] = ()
     extension_control_options: tuple[str, ...] = ()
     group_image_reference: str | None = None
+    harassment_triage: str | None = None
+    qq_reaction_emoji: str | None = None
+    group_repeat_worthy: str | None = None
+    sticker_appropriate: str | None = None
+    head_confidences: dict[str, float] = field(default_factory=dict, hash=False)
 
     def __post_init__(self) -> None:
         if self.source not in BUNDLE_SOURCES:
@@ -446,6 +477,26 @@ class TurnIntentBundle:
             raise ValueError("host_tool_options contains unknown host tool option")
         if any(opt not in HEAD_CHOICES["active_extension_control"] for opt in self.extension_control_options):
             raise ValueError("extension_control_options contains unknown extension control option")
+        cleaned_conf: dict[str, float] = {}
+        if isinstance(self.head_confidences, Mapping):
+            for k, v in self.head_confidences.items():
+                if (
+                    isinstance(k, str)
+                    and k in HEAD_CHOICES
+                    and not isinstance(v, bool)
+                    and isinstance(v, numbers.Real)
+                    and math.isfinite(float(v))
+                    and -1e-9 <= float(v) <= 1.0 + 1e-9
+                ):
+                    cleaned_conf[k] = round(min(1.0, max(0.0, float(v))), 6)
+        object.__setattr__(self, "head_confidences", cleaned_conf)
+
+    def confidence_for(self, head: str) -> float | None:
+        """Return calibrated [0, 1] probability confidence for ``head`` when available."""
+        if not isinstance(head, str):
+            return None
+        val = self.head_confidences.get(head)
+        return float(val) if isinstance(val, (int, float)) else None
 
     @property
     def is_laya_bundle(self) -> bool:
@@ -514,6 +565,8 @@ class TurnIntentBundle:
             doc["host_tool_options"] = list(self.host_tool_options)
         if self.extension_control_options:
             doc["extension_control_options"] = list(self.extension_control_options)
+        if self.head_confidences:
+            doc["head_confidences"] = dict(self.head_confidences)
         return doc
 
     @classmethod
@@ -535,6 +588,10 @@ def compose_turn_intent_questions(
     affect_tracking_active: bool = False,
     active_extension_mode: str = "",
     has_recent_group_image: bool = False,
+    include_harassment_triage: bool = False,
+    include_qq_reaction_emoji: bool = False,
+    include_group_repeat_worthy: bool = False,
+    include_sticker_appropriate: bool = False,
 ) -> dict[str, dict[str, Any]]:
     """Compose one single-pass question dict with zero wasted conditional heads."""
     scope = _normalize_scope_kind(scope_kind)
@@ -605,9 +662,39 @@ def compose_turn_intent_questions(
     if include_temporal_recall_scope:
         questions["temporal_recall_scope"] = deepcopy(_TEMPORAL_RECALL_SCOPE_QUESTION)
 
+    if include_harassment_triage and scope == "private":
+        questions["harassment_triage"] = deepcopy(HARASSMENT_TRIAGE_QUESTION["harassment_triage"])
+
+    if include_qq_reaction_emoji:
+        questions["qq_reaction_emoji"] = deepcopy(QQ_PRE_REPLY_REACTION_QUESTION["qq_reaction_emoji"])
+
+    if include_group_repeat_worthy and scope == "group":
+        questions["group_repeat_worthy"] = deepcopy(GROUP_REPEAT_WORTHY_QUESTION["group_repeat_worthy"])
+
+    if include_sticker_appropriate:
+        questions["sticker_appropriate"] = deepcopy(
+            MULTIMODAL_GATE_QUESTIONS["sticker_appropriate"]["sticker_appropriate"]
+        )
+
     return questions
 
 
+def fit_turn_questions(questions: dict, limit: int | None, *, recent_sticker: bool = False) -> dict:
+    """Keep the normal wire order, trimming only the least consequential heads."""
+    if type(limit) is not int or limit <= 0 or len(questions) <= limit:
+        return questions
+    priority = (
+        "action", "media_request", "turn_state", "group_mood", "wake_urgency",
+        "active_extension_control", "private_closing_intent", "group_image_reference",
+        "host_tool_hint", "memory_recall_need", "turn_posture", "turn_tone",
+        "voice_lang", "tool_need", "memory_query_focus", "temporal_recall_scope",
+        *(("sticker_pref_signal",) if recent_sticker else ()),
+        "reply_intent", "reply_form", "reply_style", "affect_interaction_cue", "segment_mode",
+        "harassment_triage", "qq_reaction_emoji", "sticker_appropriate", "group_repeat_worthy",
+    )
+    ordered = dict.fromkeys((*priority, *questions))
+    keep = set([name for name in ordered if name in questions][:limit])
+    return {name: question for name, question in questions.items() if name in keep}
 def render_turn_intent_state(
     facts: Mapping[str, Any],
     questions: Mapping[str, Any],
@@ -760,6 +847,26 @@ def _extract_choice(answer: Any) -> str | None:
     return None
 
 
+def _extract_confidence(answer: Any, raw_choice: str | None = None) -> float | None:
+    if not isinstance(answer, Mapping):
+        return None
+    for key in ("answer_confidence", "confidence"):
+        raw = answer.get(key)
+        if not isinstance(raw, bool) and isinstance(raw, numbers.Real):
+            val = float(raw)
+            if math.isfinite(val) and -1e-9 <= val <= 1.0 + 1e-9:
+                return round(min(1.0, max(0.0, val)), 6)
+    probs = answer.get("probabilities")
+    choice_key = raw_choice or (answer.get("choice") if isinstance(answer.get("choice"), str) else None)
+    if isinstance(probs, Mapping) and isinstance(choice_key, str) and choice_key in probs:
+        raw = probs.get(choice_key)
+        if not isinstance(raw, bool) and isinstance(raw, numbers.Real):
+            val = float(raw)
+            if math.isfinite(val) and -1e-9 <= val <= 1.0 + 1e-9:
+                return round(min(1.0, max(0.0, val)), 6)
+    return None
+
+
 def parse_turn_intent_bundle(
     raw_result: Any,
     *,
@@ -780,13 +887,16 @@ def parse_turn_intent_bundle(
         return TurnIntentBundle.fallback(scope_kind=scope)
 
     parsed: dict[str, str] = {}
+    confidences: dict[str, float] = {}
     evaluated: list[str] = []
     for head in ALL_BUNDLE_HEADS:
         if asked_questions is not None and head not in asked_questions:
             continue
         if head not in answers:
             continue
-        choice = _extract_choice(answers.get(head))
+        raw_ans = answers.get(head)
+        raw_choice = _extract_choice(raw_ans)
+        choice = raw_choice
         if asked_questions is not None:
             criteria = (asked_questions.get(head) or {}).get("criteria")
             if isinstance(criteria, Mapping) and choice not in criteria:
@@ -798,6 +908,9 @@ def parse_turn_intent_bundle(
             continue
         parsed[head] = choice
         evaluated.append(head)
+        conf = _extract_confidence(raw_ans, raw_choice=raw_choice)
+        if conf is not None:
+            confidences[head] = conf
 
     if not evaluated:
         return TurnIntentBundle.fallback(scope_kind=scope)
@@ -838,6 +951,11 @@ def parse_turn_intent_bundle(
         reply_style=parsed.get("reply_style"),
         temporal_recall_scope=parsed.get("temporal_recall_scope"),
         group_image_reference=parsed.get("group_image_reference"),
+        harassment_triage=parsed.get("harassment_triage"),
+        qq_reaction_emoji=parsed.get("qq_reaction_emoji"),
+        group_repeat_worthy=parsed.get("group_repeat_worthy"),
+        sticker_appropriate=parsed.get("sticker_appropriate"),
+        head_confidences=confidences,
         source="laya_bundle",
         scope_kind=scope,
         evaluated_heads=tuple(evaluated),
@@ -886,6 +1004,19 @@ def coerce_turn_intent_bundle(value: Any) -> TurnIntentBundle | None:
         if isinstance(raw_ext_opts, (list, tuple, set, frozenset))
         else ()
     )
+    raw_confs = value.get("head_confidences")
+    head_confidences: dict[str, float] = {}
+    if isinstance(raw_confs, Mapping):
+        for k, v in raw_confs.items():
+            if (
+                isinstance(k, str)
+                and k in evaluated
+                and not isinstance(v, bool)
+                and isinstance(v, numbers.Real)
+                and math.isfinite(float(v))
+                and -1e-9 <= float(v) <= 1.0 + 1e-9
+            ):
+                head_confidences[k] = round(min(1.0, max(0.0, float(v))), 6)
     return TurnIntentBundle(
         turn_posture=parsed.get("turn_posture", "casual"),
         media_request=parsed.get("media_request", "none"),
@@ -904,6 +1035,11 @@ def coerce_turn_intent_bundle(value: Any) -> TurnIntentBundle | None:
         reply_style=parsed.get("reply_style"),
         temporal_recall_scope=parsed.get("temporal_recall_scope"),
         group_image_reference=parsed.get("group_image_reference"),
+        harassment_triage=parsed.get("harassment_triage"),
+        qq_reaction_emoji=parsed.get("qq_reaction_emoji"),
+        group_repeat_worthy=parsed.get("group_repeat_worthy"),
+        sticker_appropriate=parsed.get("sticker_appropriate"),
+        head_confidences=head_confidences,
         source=source,
         scope_kind=scope,
         evaluated_heads=tuple(evaluated),

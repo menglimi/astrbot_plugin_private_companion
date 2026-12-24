@@ -1197,6 +1197,27 @@ async def evaluate_sticker_gate(
     }
 
     if resolved_engine == "auto_jev":
+        coerced_bundle = coerce_turn_intent_bundle(active_bundle)
+        if (
+            coerced_bundle is not None
+            and coerced_bundle.has_head("sticker_appropriate")
+            and coerced_bundle.sticker_appropriate in {"appropriate", "inappropriate"}
+        ):
+            if coerced_bundle.sticker_appropriate == "inappropriate":
+                return GateDecision(
+                    False,
+                    "jev_sticker_inappropriate",
+                    "laya_bundle",
+                    resolved_engine,
+                    elapsed_ms=elapsed(),
+                )
+            return GateDecision(
+                True,
+                "jev_sticker_appropriate",
+                "laya_bundle",
+                resolved_engine,
+                elapsed_ms=elapsed(),
+            )
         choice = await _run_jev_micro_check(
             "sticker_appropriate",
             facts,

@@ -13,14 +13,22 @@ Modes (``qzone.qzone_gate_engine``):
 from __future__ import annotations
 
 import asyncio
+import base64
+from collections.abc import Mapping
 from dataclasses import dataclass
+import inspect
 import json
 import logging
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
 from companion_v2.configuration.models import ConfigLayer, ConfigTarget
-from companion_v2.decision.prompt import QZONE_GATE_CHOICES
+from companion_v2.decision.prompt import (
+    QZONE_GATE_CHOICES,
+    qzone_gate_question,
+    render_qzone_gate_state,
+)
 
 from . import life_publish
 from .configuration import GATE_ENGINE_SET
@@ -290,6 +298,88 @@ def _build_llm_gate_prompt(kind: str, facts: dict) -> tuple[str, str]:
     raise ValueError(f"unsupported qzone gate kind: {kind}")
 
 
+_QZONE_MAX_GATE_IMAGES = 2
+_QZONE_MAX_IMAGE_BYTES = 6 * 1024 * 1024
+
+
+def _normalize_qzone_gate_images(images: Any, *, max_images: int = _QZONE_MAX_GATE_IMAGES) -> list[dict[str, Any]]:
+    """Normalize optional QZone post images into low-resolution GD2 DecisionInputContent blocks."""
+    if not images:
+        return []
+    raw_items = [images] if isinstance(images, (str, bytes, bytearray, Path, Mapping)) else list(images)
+    out: list[dict[str, Any]] = []
+    for item in raw_items:
+        if len(out) >= max_images:
+            break
+        mime = ""
+        b64 = ""
+        if isinstance(item, str):
+            text = item.strip()
+            if text.startswith("data:image/") and ";base64," in text:
+                header, b64 = text.split(";base64,", 1)
+                mime = header[5:].strip()
+            elif text:
+                p = Path(text)
+                if p.is_file():
+                    raw_bytes = p.read_bytes()
+                    if 0 < len(raw_bytes) <= _QZONE_MAX_IMAGE_BYTES:
+                        suffix = p.suffix.lower()
+                        mime = {
+                            ".png": "image/png",
+                            ".webp": "image/webp",
+                            ".gif": "image/gif",
+                        }.get(suffix, "image/jpeg")
+                        b64 = base64.b64encode(raw_bytes).decode("ascii")
+        elif isinstance(item, Path):
+            if item.is_file():
+                raw_bytes = item.read_bytes()
+                if 0 < len(raw_bytes) <= _QZONE_MAX_IMAGE_BYTES:
+                    suffix = item.suffix.lower()
+                    mime = {
+                        ".png": "image/png",
+                        ".webp": "image/webp",
+                        ".gif": "image/gif",
+                    }.get(suffix, "image/jpeg")
+                    b64 = base64.b64encode(raw_bytes).decode("ascii")
+        elif isinstance(item, (bytes, bytearray)):
+            raw_bytes = bytes(item)
+            if 0 < len(raw_bytes) <= _QZONE_MAX_IMAGE_BYTES:
+                mime = "image/png" if raw_bytes.startswith(b"\x89PNG") else "image/jpeg"
+                b64 = base64.b64encode(raw_bytes).decode("ascii")
+        elif isinstance(item, Mapping):
+            mime = str(item.get("mime_type") or item.get("mimeType") or "").strip()
+            b64 = str(item.get("data") or item.get("base64") or "").strip()
+            if not b64 and isinstance(item.get("data_url"), str) and ";base64," in item["data_url"]:
+                header, b64 = item["data_url"].split(";base64,", 1)
+                mime = header[5:].strip() if header.startswith("data:") else mime
+        else:
+            desc = getattr(item, "descriptor", None)
+            mime = str(getattr(desc, "mime_type", "") or getattr(item, "mime_type", "") or "").strip()
+            raw_bytes = getattr(item, "content", None)
+            raw_b64 = getattr(item, "data_base64", None)
+            if isinstance(raw_bytes, (bytes, bytearray)) and 0 < len(raw_bytes) <= _QZONE_MAX_IMAGE_BYTES:
+                b64 = base64.b64encode(bytes(raw_bytes)).decode("ascii")
+            elif isinstance(raw_b64, str) and raw_b64.strip():
+                b64 = raw_b64.strip()
+        if mime.lower().startswith("image/") and b64:
+            out.append({"type": "image", "mime_type": mime, "data": b64, "resolution": "low"})
+    return out
+
+
+def _qzone_service_supports_multimodal(service: Any, values: Mapping[str, Any] | None) -> bool:
+    if isinstance(values, Mapping) and values.get("multimodal_image_enabled", True) is False:
+        return False
+    checker = getattr(service, "supports_multimodal_images", None)
+    if callable(checker):
+        try:
+            return bool(checker())
+        except Exception:
+            return False
+    if isinstance(checker, bool):
+        return checker
+    return str((values or {}).get("mode") or "").strip().lower() == "gemini_decision"
+
+
 class QzoneHybridGate:
     """Optional Tier-2 semantic gate for QZone publish & comment flows."""
 
@@ -308,16 +398,17 @@ class QzoneHybridGate:
         self.llm_timeout_seconds = max(1.0, float(llm_timeout_seconds))
         self.trim_timeout_seconds = max(2.0, float(trim_timeout_seconds))
 
-    async def _classify_with_jev(self, context, kind: str, facts: dict) -> str | None:
+    async def _classify_with_jev(self, context, kind: str, facts: dict, *, images: Any = None) -> str | None:
         if not callable(self.laya_resolver):
             return None
         try:
             service = self.laya_resolver(context)
         except Exception:
             return None
-        if service is None or not callable(getattr(service, "classify_qzone_gate", None)):
+        if service is None:
             return None
         store = getattr(service, "store", None)
+        values: Mapping[str, Any] | None = None
         if store is not None and callable(getattr(store, "raw", None)):
             try:
                 values = store.raw()
@@ -331,10 +422,52 @@ class QzoneHybridGate:
                 set_trace(event_ref=f"qzone-{kind}-{uuid4().hex[:12]}", source="qzone_gate")
             except Exception:
                 pass
+        allowed = QZONE_GATE_CHOICES[kind]
+        # [ROI #2] When QZone post image(s) are available and GD2 multimodal is active,
+        # attach them at resolution="low" (256 tok) in the same single decision call.
+        classify_qs = getattr(service, "classify_questions", None)
+        if images and callable(classify_qs) and _qzone_service_supports_multimodal(service, values):
+            normalized_imgs = await asyncio.to_thread(_normalize_qzone_gate_images, images)
+            if normalized_imgs:
+                state_text = render_qzone_gate_state(kind, facts)
+                questions = qzone_gate_question(kind)
+                call_kwargs: dict[str, Any] = {
+                    "logical_source": f"qzone_gate:{kind}",
+                    "timeout_seconds": self.jev_timeout_seconds,
+                    "images": normalized_imgs,
+                    "image_resolution": "low",
+                    "lane": "background_companion",
+                }
+                try:
+                    params = inspect.signature(classify_qs).parameters
+                    has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+                    if not has_var_kw:
+                        for opt in ("lane", "logical_source", "image_resolution"):
+                            if opt not in params:
+                                call_kwargs.pop(opt, None)
+                except (TypeError, ValueError):
+                    pass
+                try:
+                    mm_result = await classify_qs(state_text, questions, **call_kwargs)
+                    if isinstance(mm_result, Mapping) and mm_result.get("status") == "ok":
+                        ans = (mm_result.get("answers") or {}).get(kind)
+                        choice = ans.get("choice") if isinstance(ans, Mapping) else None
+                        if isinstance(choice, str) and choice in allowed:
+                            return choice
+                except asyncio.CancelledError:
+                    raise
+                except Exception as error:
+                    logger.debug(
+                        "[CompanionV2] QZone GD2 多模态门控降级回退纯文本 kind=%s error=%s",
+                        kind,
+                        getattr(error, "code", type(error).__name__),
+                    )
+        if not callable(getattr(service, "classify_qzone_gate", None)):
+            return None
         try:
             result = await asyncio.wait_for(
                 service.classify_qzone_gate(kind, facts, timeout_seconds=self.jev_timeout_seconds),
-                timeout=self.jev_timeout_seconds + 0.25,
+                timeout=max(self.jev_timeout_seconds, 5.0) + 0.5,
             )
         except asyncio.CancelledError:
             raise
@@ -345,7 +478,6 @@ class QzoneHybridGate:
         if not isinstance(result, dict) or result.get("status") != "ok":
             return None
         choice = result.get("choice")
-        allowed = QZONE_GATE_CHOICES[kind]
         return choice if isinstance(choice, str) and choice in allowed else None
 
     async def _classify_with_llm(self, context, kind: str, facts: dict, *, at=None,
@@ -404,6 +536,7 @@ class QzoneHybridGate:
         activities=(),
         schedules=(),
         recent_publish_texts=(),
+        images=None,
         at=None,
         fallback_provider=None,
         review=False,
@@ -430,7 +563,7 @@ class QzoneHybridGate:
             # diary summaries; plans and past posts are background for comparison.
             moments = summary["activities"][:3] + summary["diaries"][:2]
             facts = {"user_text": "；".join(moments)[:1000] or "暂无新增日记或活动素材", **summary}
-            choice = await self._classify_with_jev(context, "post_worthy", facts)
+            choice = await self._classify_with_jev(context, "post_worthy", facts, images=images)
             if choice is not None:
                 return GateResult(choice, tier="jev", reason="jev_classified")
             return GateResult("post", tier="rules", reason="jev_fallback", fallback=True)
@@ -449,6 +582,7 @@ class QzoneHybridGate:
         text: str,
         recent_publish_texts=(),
         cadence: life_publish.CadenceGuidance | None = None,
+        images=None,
         at=None,
         fallback_provider=None,
     ) -> GateResult:
@@ -471,7 +605,7 @@ class QzoneHybridGate:
             ],
         }
         if engine == "auto_jev":
-            choice = await self._classify_with_jev(context, "draft_quality", facts)
+            choice = await self._classify_with_jev(context, "draft_quality", facts, images=images)
             if choice is not None:
                 return GateResult(choice, tier="jev", reason="jev_classified")
             return GateResult("natural_moment", tier="rules", reason="jev_fallback", fallback=True)
@@ -537,6 +671,7 @@ class QzoneHybridGate:
         post_text: str = "",
         comment_text: str,
         author: str = "",
+        post_images=None,
         at=None,
         fallback_provider=None,
     ) -> GateResult:
@@ -550,7 +685,7 @@ class QzoneHybridGate:
             "author": str(author or "")[:60],
         }
         if engine == "auto_jev":
-            choice = await self._classify_with_jev(context, "comment_triage", facts)
+            choice = await self._classify_with_jev(context, "comment_triage", facts, images=post_images)
             if choice is not None:
                 return GateResult(choice, tier="jev", reason="jev_classified")
             return GateResult("reply", tier="rules", reason="jev_fallback", fallback=True)

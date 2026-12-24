@@ -126,7 +126,7 @@ window.CompanionLayaControlCenter = (() => {
     return "";
   }
 
-  const DEFAULT_INTENT_HEAD_COUNT = 17;
+  const DEFAULT_INTENT_HEAD_COUNT = 21;
 
   const BOOL_OPTIONS = Object.freeze([
     { value: true, label: "开启", title: "启用该项 Laya 语义判断" },
@@ -1470,7 +1470,7 @@ window.CompanionLayaControlCenter = (() => {
     { id: "rest_wake_urgency", label: "睡眠 / 休息叫醒紧迫度", head: "wake_urgency" },
     { id: "busy_bypass", label: "忙碌延期绕过门控", head: "wake_urgency" },
     { id: "sticker_preference", label: "表情包退订 / 恢复 / 索取识别", head: "sticker_pref_signal" },
-    { id: "post_reply_sticker", label: "群聊回复后极速表情补片护栏", head: "sticker_pref_signal · turn_posture" },
+    { id: "post_reply_sticker", label: "群聊回复后极速表情补片护栏", head: "sticker_pref_signal · turn_posture · sticker_appropriate" },
     { id: "voice_lang_protect", label: "语音语种切换与纯文字保护", head: "voice_lang · media_request" },
     { id: "voice_asmr", label: "ASMR / 轻哄语音显式意图保护", head: "media_request" },
     { id: "image_explicit_protect", label: "显式生图 / 改图与求图防沉默", head: "media_request" },
@@ -1484,6 +1484,9 @@ window.CompanionLayaControlCenter = (() => {
     { id: "host_tool_hints", label: "5 类宿主动作提示（撤回/递话/相机/闹钟/地图）", head: "host_tool_hint" },
     { id: "active_ext_control", label: "活跃扩展直觉控制（DSH 等原生扩展）", head: "active_extension_control" },
     { id: "screen_closing", label: "晚安后屏幕观察收尾识别", head: "private_closing_intent" },
+    { id: "harassment_triage", label: "防骚扰边界语义分诊（顺带判断）", head: "harassment_triage" },
+    { id: "qq_reaction_emoji", label: "QQ 预贴表情情绪择优（顺带判断）", head: "qq_reaction_emoji" },
+    { id: "group_repeat_worthy", label: "群聊复读 / 凑热闹值得度（顺带判断）", head: "group_repeat_worthy" },
   ]);
 
   function intentHeadCountFromSnapshots(snapshots) {

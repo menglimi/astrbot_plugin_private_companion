@@ -500,9 +500,9 @@ test("10 built-in auto-linked gates, 11 turn_intent_bundle subsystems, and fixed
   await drain();
 
   const html = h.root.innerHTML;
-  // 13 built-in gates + 17 bundle subsystems
+  // 13 built-in gates + 20 bundle subsystems
   assert.match(html, /自动随 Laya 启用的 13 项内置门控/);
-  assert.match(html, /单次意图汇总下游联动（17 类内置子系统）/);
+  assert.match(html, /单次意图汇总下游联动（20 类内置子系统）/);
   for (const gateId of [
     "private_closing", "followup_guard", "group_repeat", "image_review_gate",
     "proactive_judge_prescreen", "role_intervention", "conversation",

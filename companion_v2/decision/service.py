@@ -1818,6 +1818,10 @@ class LayaDecisionService:
                                  decision={"task": "dsh_completion", **result})
         return {"status": "ok", **result}
 
+    def turn_question_limit(self, values: dict) -> int | None:
+        inspect_limit = getattr(self.client_factory, "question_limit", None)
+        return inspect_limit(values, self.astrbot_context) if callable(inspect_limit) else None
+
     async def classify_questions(
         self,
         state: str,
