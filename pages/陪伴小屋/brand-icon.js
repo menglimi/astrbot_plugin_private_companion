@@ -288,6 +288,23 @@ window.CompanionBrandIcon = (() => {
     return loadPromise;
   }
 
+  function isHomeReturnActive(symbol) {
+    const brand = typeof symbol?.closest === "function"
+      ? symbol.closest("#railBrand")
+      : (typeof document !== "undefined" && typeof document.getElementById === "function"
+        ? document.getElementById("railBrand")
+        : null);
+    const homeShell = typeof document !== "undefined" && typeof document.getElementById === "function"
+      ? document.getElementById("homeShell")
+      : null;
+    return {
+      brand,
+      away: brand?.dataset?.homeReturn === "true"
+        || homeShell?.dataset?.away === "true"
+        || Boolean(window.CompanionShell?.section),
+    };
+  }
+
   function bindBrandSymbol(symbol) {
     if (!symbol || symbol === boundBrandEl) return;
     boundBrandEl = symbol;
@@ -297,12 +314,23 @@ window.CompanionBrandIcon = (() => {
     symbol.setAttribute("aria-label", "点击自定义陪伴小屋左上角图标");
     symbol.dataset.brandIconTrigger = "true";
     symbol.addEventListener("click", event => {
+      const { away } = isHomeReturnActive(symbol);
+      if (away) return;
       event.preventDefault();
       event.stopPropagation();
       openModal(symbol);
     });
     symbol.addEventListener("keydown", event => {
       if (event.key !== "Enter" && event.key !== " ") return;
+      const { brand, away } = isHomeReturnActive(symbol);
+      if (away) {
+        if (brand && typeof brand.click === "function") {
+          event.preventDefault();
+          event.stopPropagation();
+          brand.click();
+        }
+        return;
+      }
       event.preventDefault();
       event.stopPropagation();
       openModal(symbol);

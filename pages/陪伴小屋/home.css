@@ -706,6 +706,10 @@
   .home-lede-nav button,.home-tabs button{min-height:44px}
   .shell-side .home-agenda-scroll{max-height:none;overflow:visible;overscroll-behavior:auto;padding-right:0;-webkit-mask-image:none;mask-image:none}
 }
+@media(max-width:760px),(pointer:coarse){
+  .home-agenda-list-head{min-height:40px;padding-block:var(--sp-2)}
+  .home-agenda-detail-more{min-height:40px;padding-inline:var(--sp-1)}
+}
 @media(max-width:560px){
   .room-doors{grid-template-columns:repeat(2,minmax(0,1fr))}
   .room-doors button+button{padding-left:0}

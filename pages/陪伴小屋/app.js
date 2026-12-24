@@ -2471,7 +2471,25 @@ function paintPanel(){
      这一步必须在 innerHTML 之后，否则容器还不存在。 */
   mountPanelWorkspaces();
   pruneStrayConfigTierShells(host);
+  syncShellStickyMetrics();
+  scrollActiveSubnavIntoView(host,{instant:true});
+  if(typeof requestAnimationFrame==='function'){
+    requestAnimationFrame(()=>scrollActiveSubnavIntoView(host,{instant:true}));
+  }
   icons(host);
+}
+function scrollActiveSubnavIntoView(scope=document,{instant=false}={}){
+  if(!scope||typeof scope.querySelectorAll!=='function')return;
+  const reduced=instant||state.reduceMotion
+    ||Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches)
+    ||['low','off'].includes(document.documentElement?.dataset?.motion);
+  const behavior=reduced?'instant':'smooth';
+  for(const nav of scope.querySelectorAll('.learning-hub-tabs, .data-page-nav, [role="tablist"]')){
+    const active=nav.querySelector?.('[aria-current="page"], [aria-selected="true"]');
+    if(!active||typeof active.scrollIntoView!=='function')continue;
+    if(nav.scrollWidth<=nav.clientWidth+1)continue;
+    active.scrollIntoView({behavior,inline:'center',block:'nearest'});
+  }
 }
 
 /* 面板内的动态工作区挂载。这里只挂「当前真的出现在面板里」的那些——
@@ -6139,6 +6157,15 @@ function activateExpressionModule(id,{focus=false}={}){
   }
   syncExpressionReplyWorkspace(id);
   updateRoleContext();
+  if(typeof target.scrollIntoView==='function'){
+    const tablist=target.closest?.('[role="tablist"]');
+    if(!tablist||tablist.scrollWidth>tablist.clientWidth+1){
+      const reduced=state.reduceMotion
+        ||Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches)
+        ||['low','off'].includes(document.documentElement?.dataset?.motion);
+      target.scrollIntoView({behavior:reduced?'instant':'smooth',inline:'center',block:'nearest'});
+    }
+  }
   if(focus)target.focus();
   window.CompanionPageMotion?.reveal(panel,{enabled:entering});
   return true;

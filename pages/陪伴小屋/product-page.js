@@ -535,10 +535,14 @@ window.CompanionProduct = (() => {
     }
   }
   const appearance = {};
+  let hasLocalThemePreference = false;
   for (const [name, spec] of Object.entries(dimensions)) {
     let value = spec.fallback;
     const saved = readWebStorage("local", spec.key);
-    if (spec.values.includes(saved)) value = saved;
+    if (spec.values.includes(saved)) {
+      value = saved;
+      if (name === "theme") hasLocalThemePreference = true;
+    }
     appearance[name] = value;
   }
   const currentTheme = () => appearance.theme;
@@ -683,7 +687,7 @@ window.CompanionProduct = (() => {
   }
   const THEME_CANVAS_COLORS = {
     dawn: "#f4f1ea",
-    light: "#f4f1ea",
+    light: "#eef3ec",
     courtyard: "#eef3ec",
     dusk: "#faf1e8",
     night: "#15171f",
@@ -821,7 +825,23 @@ window.CompanionProduct = (() => {
     for (const [name, spec] of Object.entries(dimensions)) setAppearance(name, spec.fallback);
     return {...appearance};
   }
-  applyAppearance();
+  const initialRootTheme = typeof document !== "undefined" ? (document.documentElement?.dataset?.theme || "") : "";
+  if (hasLocalThemePreference) {
+    applyAppearance();
+  } else {
+    const root = typeof document !== "undefined" ? document.documentElement : null;
+    const preserveDark = initialRootTheme === "night" || initialRootTheme === "dark" || initialRootTheme === "walnut"
+      || Boolean(typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(prefers-color-scheme: dark)")?.matches);
+    if (root?.dataset) {
+      for (const [name, spec] of Object.entries(dimensions)) {
+        if (name === "theme" && preserveDark) continue;
+        root.dataset[spec.dataset] = appearance[name];
+      }
+      if (preserveDark && !initialRootTheme) root.dataset.theme = "night";
+      root.dataset.themeReady = "";
+    }
+    syncThemeColorMeta(preserveDark ? (initialRootTheme === "walnut" ? "walnut" : "night") : appearance.theme);
+  }
   function setTheme(theme) { return setAppearance("theme", theme); }
   function sendWorkspace(payload) {
     for (const owner of workspaceFrames.keys()) {
@@ -1369,14 +1389,28 @@ window.CompanionProduct = (() => {
       if (ticket !== generation) return;
       bridgeReady = true;
       // The SDK writes its light/dark alias on every context update. Restore the
-      // cottage's browser preference after that write, including future updates.
+      // cottage's preference after that write, but when localStorage had no saved
+      // theme (sandboxed iframe), wait briefly for display-preferences before
+      // painting the fallback theme so dark users do not see a bright cold-boot flash.
       releaseAppearanceContext?.();
+      let appearanceHydrated = hasLocalThemePreference || preferencesTouched > 0;
       const restoreAppearance = () => {
         applyAppearance();
         sendWorkspace({kind:"appearance",appearance:{...appearance}});
       };
-      releaseAppearanceContext = bridge.onContext?.(restoreAppearance) || null;
-      restoreAppearance();
+      const handleAppearanceContext = ctx => {
+        if (!appearanceHydrated && preferencesTouched === 0) {
+          const root = typeof document !== "undefined" ? document.documentElement : null;
+          const hostDark = ctx?.isDark === true || ctx?.theme === "dark" || root?.dataset?.theme === "dark";
+          if (hostDark && root?.dataset) {
+            root.dataset.theme = "night";
+            syncThemeColorMeta("night");
+          }
+          return;
+        }
+        restoreAppearance();
+      };
+      releaseAppearanceContext = bridge.onContext?.(handleAppearanceContext) || null;
       const settle = promise => promise.then(value => ({status:"fulfilled",value}), reason => ({status:"rejected",reason}));
       const preferencesRevision = preferencesTouched, preferencesChangedBeforeLoad = preferencesRevision > 0;
       const preferencesTask = settle(api("GET","page/display-preferences",undefined,{bypassCache:true}));
@@ -1384,13 +1418,36 @@ window.CompanionProduct = (() => {
       const manifestTask = settle(api("GET","integration/manifest",undefined,{bypassCache:true}));
       const extensionCardsTask = settle(api("GET","page/extension-cards",undefined,{bypassCache:true}));
       const directoryTask = settle(api("GET","page/targets",undefined,{bypassCache:true}));
+      let appearanceFallbackTimer = null;
+      if (appearanceHydrated) {
+        restoreAppearance();
+      } else {
+        appearanceFallbackTimer = setTimeout(() => {
+          appearanceFallbackTimer = null;
+          if (appearanceHydrated || ticket !== generation || preferencesRevision !== preferencesTouched) return;
+          appearanceHydrated = true;
+          restoreAppearance();
+        }, 250);
+      }
       preferencesTask.then(result => {
+        if (appearanceFallbackTimer) {
+          clearTimeout(appearanceFallbackTimer);
+          appearanceFallbackTimer = null;
+        }
         if (ticket !== generation || preferencesRevision !== preferencesTouched) return;
-        if (result.status !== "fulfilled") return;
+        const wasHydrated = appearanceHydrated;
+        appearanceHydrated = true;
+        if (result.status !== "fulfilled") {
+          if (!wasHydrated) restoreAppearance();
+          return;
+        }
         if (preferencesChangedBeforeLoad) { scheduleDisplayPreferencesSave(); return; }
         const saved = result.value?.preferences;
         if (saved) applyDisplayPreferences(saved);
-        else if (!preferencesAreDefault()) scheduleDisplayPreferencesSave();
+        else {
+          if (!wasHydrated) restoreAppearance();
+          if (!preferencesAreDefault()) scheduleDisplayPreferencesSave();
+        }
       });
       const [directoryResult, browserPreferencesResult] = await Promise.all([directoryTask, browserPreferencesTask]);
       if (ticket !== generation) return;

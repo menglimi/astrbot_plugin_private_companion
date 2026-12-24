@@ -341,6 +341,7 @@ footer { margin-top: calc(var(--gap) + 10px); color: var(--ink-soft); font-size:
 /* Five-step persona workshop, matched to the design preview. */
 .pw {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: var(--sp-4);
   width: 100%;
   max-width: 1152px;
@@ -448,7 +449,7 @@ footer { margin-top: calc(var(--gap) + 10px); color: var(--ink-soft); font-size:
 }
 .ctx-model select {
   min-width: 0;
-  max-width: clamp(160px, 24vw, 240px);
+  max-width: clamp(200px, 32vw, 320px);
   height: 32px;
   padding: 0 9px;
   border: 1px solid var(--t-line-firm);
@@ -594,8 +595,8 @@ footer { margin-top: calc(var(--gap) + 10px); color: var(--ink-soft); font-size:
 .flow-line .seg.locked .seg-ico-lock { display: inline-block; color: var(--t-text-faint); }
 .flow-line .arrow { flex: 0 0 auto; color: var(--t-text-faint); }
 
-.seg-panels { display: grid; min-width: 0; min-height: 520px; }
-.seg-panel { display: none; min-width: 0; }
+.seg-panels { display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; min-height: 520px; }
+.seg-panel { display: none; min-width: 0; max-width: 100%; }
 .seg-panel.active { display: block; animation: pw-step-in .24s cubic-bezier(.2, .8, .2, 1) both; }
 @keyframes pw-step-in { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
 .step-head { display: grid; gap: 2px; margin: 2px 0 var(--sp-4); }
@@ -608,9 +609,11 @@ footer { margin-top: calc(var(--gap) + 10px); color: var(--ink-soft); font-size:
 
 .pw .card {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   align-content: start;
   gap: var(--sp-3);
   min-width: 0;
+  max-width: 100%;
   margin: 0 0 var(--sp-3);
   padding: var(--sp-4);
   border: 1px solid var(--t-line);
@@ -624,7 +627,7 @@ footer { margin-top: calc(var(--gap) + 10px); color: var(--ink-soft); font-size:
 .section-heading h3 { margin: 0; }
 .section-heading > small { color: var(--t-text-faint); font-size: var(--fs-micro); }
 .pw .card > .section-heading { margin: 0; }
-.field { display: grid; gap: 5px; min-width: 0; color: var(--t-text); }
+.field { display: grid; grid-template-columns: minmax(0, 1fr); gap: 5px; min-width: 0; max-width: 100%; color: var(--t-text); }
 .field > span { display: flex; align-items: baseline; gap: 6px; color: var(--t-text-strong); font-size: var(--fs-tiny); font-weight: 650; flex-wrap: wrap; }
 .field > span small { color: var(--t-text-faint); font-size: var(--fs-micro); font-weight: 400; }
 .field :is(input, textarea, select),
@@ -633,6 +636,7 @@ footer { margin-top: calc(var(--gap) + 10px); color: var(--ink-soft); font-size:
 .scene-card textarea {
   width: 100%;
   min-width: 0;
+  max-width: 100%;
   border: 1px solid var(--t-line-firm);
   border-radius: var(--r-sm, 8px);
   background: var(--t-surface);
@@ -642,6 +646,10 @@ footer { margin-top: calc(var(--gap) + 10px); color: var(--ink-soft); font-size:
   line-height: 1.65;
   padding: 8px 10px;
   transition: border-color var(--dur-fast) ease, box-shadow var(--dur-fast) ease;
+}
+.field select {
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .field :is(input, textarea, select):hover, .tpl-section textarea:hover, .pair-side textarea:hover, .scene-card textarea:hover { border-color: var(--t-accent); }
 .field :is(input, textarea, select):focus-visible,
@@ -996,8 +1004,8 @@ footer { margin-top: calc(var(--gap) + 10px); color: var(--ink-soft); font-size:
 .strength-card small { color: var(--t-text-soft); font-size: var(--fs-micro); line-height: 1.5; }
 
 /* 首屏模型选择 + 一键开始整理发射台 */
-.launch-card { grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: var(--sp-3); }
-.launch-model { min-width: 0; }
+.pw .card.launch-card { grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: var(--sp-3); }
+.launch-model { min-width: 0; max-width: 100%; }
 .launch-cta { display: grid; justify-items: end; gap: 5px; }
 .launch-btn { min-height: 44px; padding: 0 var(--sp-5); font-size: var(--fs-body); }
 .launch-cta .note { color: var(--t-text-faint); font-size: var(--fs-micro); }
@@ -1060,12 +1068,14 @@ footer { margin-top: calc(var(--gap) + 10px); color: var(--ink-soft); font-size:
 
 @media (max-width: 780px) {
   .strength-grid { grid-template-columns: minmax(0, 1fr); }
-  .launch-card { grid-template-columns: minmax(0, 1fr); }
+  .pw .card.launch-card { grid-template-columns: minmax(0, 1fr); }
   .launch-cta { justify-items: stretch; }
   .launch-btn { width: 100%; }
-  .ctx-right { margin-left: 0; width: 100%; justify-content: space-between; }
-  .ctx-model { flex: 1 1 180px; }
-  .ctx-model select { flex: 1 1 auto; max-width: none; }
+  .ctx-right { margin-left: 0; width: 100%; min-width: 0; max-width: 100%; justify-content: space-between; }
+  .ctx-model { flex: 1 1 100%; width: 100%; min-width: 0; max-width: 100%; }
+  .ctx-model select { flex: 1 1 0; width: 100%; min-width: 0; max-width: 100%; min-height: 40px; height: auto; overflow: hidden; text-overflow: ellipsis; }
+  .grid2 { grid-template-columns: minmax(0, 1fr); }
+  .field, .field select { min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
 }
 @media (max-width: 650px) {
   .pw-context-bar { padding: var(--sp-2); }
