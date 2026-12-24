@@ -58,8 +58,8 @@ window.CompanionProduct = (() => {
        后者要做的才是去确认已经发出去的那条。少了这一行，新码会落进
        fail() 的兜底「暂不可读取，请刷新核对。」——用户会以为页面读不到数据。 */
     setup_steps_incomplete:"还有引导步骤没有完成，请先完成（或跳过）剩下的步骤，再做这次测试。",
-    staging_delivery_not_enabled:"这个运行实例没有可用的 OneBot 私聊通道。请核对绑定的 Bot 账号、私聊对象和人格。",
-    staging_delivery_window_invalid:"当前 OneBot 投递通道配置无效，请核对账号与目标。",
+    staging_delivery_not_enabled:"这个运行实例没有可用的私聊投递通道。请核对绑定的平台、Bot 账号、私聊对象和人格。",
+    staging_delivery_window_invalid:"当前私聊投递通道配置无效，请核对平台、账号与目标。",
     staging_delivery_profile_required:"这个窗口的角色配置尚未就绪，请重新读取账号与会话。",
     staging_delivery_session_active:"当前运行实例正在接收消息，请先停止再修改目标。",
     staging_delivery_expiry_invalid:"角色配置无效，请重新读取连接状态。",
@@ -85,6 +85,9 @@ window.CompanionProduct = (() => {
     host_not_running:"角色还没开始接收消息，请先点「开始连接」。",
     host_account_offline:"当前绑定的 Bot 账号离线。请在 AstrBot 中检查对应账号的登录和适配器连接，恢复后重试。",
     host_platform_unavailable:"当前绑定的平台实例不可用。请在 AstrBot 中启用对应适配器，并在「账号与会话」核对平台和账号。",
+    host_platform_changed:"绑定的平台类型或实例标识与当前运行中的 AstrBot 平台不一致。请确认该平台已启用且未改名，并在「账号与会话」核对后重试。",
+    host_account_changed:"当前绑定的 Bot 账号身份发生变化。请回到「账号与会话」核对平台与 Bot 账号后重试。",
+    host_account_identity_unavailable:"暂时无法核验当前 Bot 账号身份。请确认该消息平台适配器已就绪后重新读取。",
     host_context_unavailable:"私聊会话尚未就绪。请确认 Bot 在线，用已绑定的管理员账号发送一条私聊消息后重试。",
     host_poke_settings_invalid:"戳一戳设置有误。请更新并重载陪伴插件，核对回复短句、概率和连戳间隔后重新确认窗口。",
     staging_preview_disabled:"当前运行实例只保留正式投递确认，没有可查看的草稿。",
@@ -1591,6 +1594,17 @@ window.CompanionProduct = (() => {
   function scopeVisible() {
     return scoped() || hosted() && !catalog && Boolean(loading || notice);
   }
+  const USER_SUBJECT_PREFIX = /^(?:onebot|qq-official|lark|weixin|wechat-native|telegram|discord|douyin|webchat)-user:/i;
+  const nativeId = value => /^\d+$/.test(String(value || "")) ? String(value) : "";
+  const platformLabel = item => ({qq:"QQ · OneBot",default:"QQ · OneBot",aiocqhttp:"QQ · OneBot",onebot:"QQ · OneBot",qq_official:"QQ 官方机器人",qq_official_webhook:"QQ 官方机器人（Webhook）",lark:"飞书机器人",telegram:"Telegram",douyin:"抖音",discord:"Discord",slack:"Slack",kook:"KOOK",dingtalk:"钉钉",line:"LINE",satori:"Satori",mattermost:"Mattermost",misskey:"Misskey",webchat:"WebChat",wecom:"企业微信",wecom_ai_bot:"企业微信 AI 机器人",weixin_oc:"微信开放平台",weixin_official_account:"微信公众号"})[item?.platform_name || item?.platform_id] || "当前平台";
+  const readablePeerId = (item, value) => {
+    const numeric = nativeId(value);
+    if (numeric) return numeric;
+    const text = String(value || "").trim();
+    if (!text || USER_SUBJECT_PREFIX.test(text) || /^(?:role[-_:]|staging[-_:]|dashboard:)/i.test(text)
+        || /^[a-f0-9]{24,}$/i.test(text)) return "";
+    return platformLabel(item) === "WebChat" ? text : "";
+  };
   function targetLabel(item) {
     const isGroup = item.scope_kind === "group" || Boolean(item.group_id);
     const rawId = isGroup ? item.group_id : item.participant_id;
@@ -1598,24 +1612,26 @@ window.CompanionProduct = (() => {
       return isGroup ? "全部群聊（通配路由）" : "全部私聊（通配路由）";
     }
     const kind = isGroup ? "群聊" : "私聊";
-    const id = nativeId(rawId);
-    return `${kind} ${item.display_name ? item.display_name + (id ? `（${id}）` : "") : id || "当前对象"}`;
+    const id = readablePeerId(item, rawId);
+    const displayName = String(item.display_name || "").trim();
+    const suffix = id && id !== displayName ? `（${id}）` : "";
+    return `${kind} ${displayName ? displayName + suffix : id || "当前对象"}`;
   }
-  const nativeId = value => /^\d+$/.test(String(value || "")) ? String(value) : "";
-  const subjectLabel = item => item?.display_name || nativeId(item?.group_id || item?.participant_id) || "当前聊天对象";
-  const platformLabel = item => ({qq:"QQ · OneBot",default:"QQ · OneBot",aiocqhttp:"QQ · OneBot",onebot:"QQ · OneBot",qq_official:"QQ 官方机器人",qq_official_webhook:"QQ 官方机器人（Webhook）",lark:"飞书机器人",telegram:"Telegram",douyin:"抖音",discord:"Discord",slack:"Slack",kook:"KOOK",dingtalk:"钉钉",line:"LINE",satori:"Satori",mattermost:"Mattermost",misskey:"Misskey",webchat:"WebChat",wecom:"企业微信",wecom_ai_bot:"企业微信 AI 机器人",weixin_oc:"微信开放平台",weixin_official_account:"微信公众号"})[item?.platform_name || item?.platform_id] || "当前平台";
+  const subjectLabel = item => item?.display_name || readablePeerId(item, item?.group_id || item?.participant_id) || "当前聊天对象";
   const accountLabel = item => {
     const platform = platformLabel(item);
-    const id = platform === "Telegram" ? String(item.account_id || "") : nativeId(item.account_id);
-    if (item.account_name) return item.account_name + (id ? `（${id}）` : "");
+    const rawId = String(item?.account_id || "").trim();
+    const id = (platform === "Telegram" || platform === "WebChat") ? rawId : nativeId(rawId);
+    if (item?.account_name) return item.account_name + (id && !(platform === "WebChat" && id.toLowerCase() === "webchat") ? `（${id}）` : "");
     if (!id) return "当前账号";
+    if (platform === "WebChat") return id.toLowerCase() === "webchat" ? "WebChat（内置）" : `WebChat ${id}`;
     if (platform.startsWith("QQ")) return `QQ ${id}`;
     const prefix = platform === "当前平台" ? "账号" : platform;
     return `${prefix} ${id}`;
   };
   function readableLabel(value, fallback) {
     const text = typeof value === "string" ? value.trim() : "";
-    return !text || /^(?:role[-_:]|staging[-_:]|dashboard:|onebot-user:)/i.test(text)
+    return !text || /^(?:role[-_:]|staging[-_:]|dashboard:)/i.test(text) || USER_SUBJECT_PREFIX.test(text)
       || /^[a-f0-9]{24,}$/i.test(text) ? fallback : text;
   }
   function roleLabel(item = role(), index = null) {
@@ -1632,8 +1648,12 @@ window.CompanionProduct = (() => {
     if (id === catalog?.operator_id) return catalog.operator_name || "当前管理员";
     const actorRole = target()?.roles.find(item => item.role_id === id);
     if (actorRole) return roleLabel(actorRole);
-    if (id === "onebot-user:" + target()?.participant_id) return target().display_name || "当前聊天对象";
-    return id.startsWith("dashboard:") ? "其他管理员" : id.startsWith("onebot-user:") ? "授权用户" : "其他操作者";
+    const current = target();
+    const participantId = current?.participant_id;
+    if (participantId && USER_SUBJECT_PREFIX.test(id) && id.slice(id.indexOf(":") + 1) === String(participantId)) {
+      return current.display_name || (platformLabel(current) === "WebChat" ? readablePeerId(current, participantId) : "") || "当前聊天对象";
+    }
+    return id.startsWith("dashboard:") ? "其他管理员" : USER_SUBJECT_PREFIX.test(id) ? "授权用户" : "其他操作者";
   }
   function executorLabel(plan) {
     return plan.executor_is_current ? "当前私聊窗口" : "同一角色的其他私聊窗口";

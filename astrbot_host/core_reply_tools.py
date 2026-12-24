@@ -1204,8 +1204,8 @@ class CoreReplyToolSession:
                 offered.extend(_OfferedTool(spec, "authoring") for spec in authoring.catalog_for(
                     context, (spec.action for spec in native_tools)))
         offered.append(_OfferedTool(EVIDENCE_SPEC, "evidence"))
-        if (context.scope.kind in (ScopeKind.GROUP, ScopeKind.PRIVATE)
-                and getattr(getattr(getattr(self, "event", None), "platform_meta", None), "name", "") != "wechat_native"):
+        poke_platform = str(getattr(getattr(getattr(self, "event", None), "platform_meta", None), "name", "") or "")
+        if context.scope.kind in (ScopeKind.GROUP, ScopeKind.PRIVATE) and poke_platform in ("", "aiocqhttp"):
             offered.append(_OfferedTool(POKE_SPEC, "interaction"))
         if context.scope.kind in (ScopeKind.GROUP, ScopeKind.PRIVATE) and self._background_research_enabled():
             offered.append(_OfferedTool(DELEGATE_RESEARCH_SPEC, "background_research"))

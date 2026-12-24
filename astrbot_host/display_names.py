@@ -60,7 +60,7 @@ def event_person_names(event):
         username = author.get("username") if isinstance(author, Mapping) else getattr(author, "username", None)
         nickname = platform_label(username, peer) if str(author_id or "") == peer else ""
         return nickname or normalized_name, ""
-    if getattr(getattr(event, "platform_meta", None), "name", "") == "wechat_native":
+    if getattr(getattr(event, "platform_meta", None), "name", "") in {"wechat_native", "webchat"}:
         return normalized_name, ""
     sender_data = raw.get("sender") if isinstance(raw, Mapping) else None
     if not isinstance(sender_data, Mapping):
@@ -80,9 +80,10 @@ def configured_platform_families(context):
             candidates = [row for row in rows if row.get("enable")] or rows
             if len(candidates) == 1 and candidates[0].get("type"):
                 families[instance] = candidates[0]["type"]
+        families.setdefault("webchat", "webchat")
         return families
     except (AttributeError, TypeError, ValueError):
-        return {}
+        return {"webchat": "webchat"}
 
 
 class PlatformDisplayNames:

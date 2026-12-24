@@ -120,7 +120,7 @@ async def send_discord_core_reply(event, state, message):
 async def native_wire_message(event, message):
     """The SDK's Image conversion drops sub_type; keep it for owned QQ stickers."""
     getter = getattr(event, "get_platform_name", None)
-    if callable(getter) and getter() in ("wechat_native", "telegram", "douyin"):
+    if callable(getter) and getter() in ("wechat_native", "telegram", "douyin", "webchat"):
         telegram = getter() == "telegram"
         chain = getattr(message, "chain", ())
         if any(isinstance(part, Face) or telegram and type(part) is Record for part in chain):

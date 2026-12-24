@@ -82,6 +82,7 @@ class SessionTopology:
         self._closed = False
         self._write_lock = asyncio.Lock()
         self._persona_role_snapshot = {}
+        self._discovered_webchat_sessions = {}
 
     def route(self, umo):
         if not isinstance(umo, str) or len(parts := umo.split(":")) != 3:
@@ -89,6 +90,14 @@ class SessionTopology:
         platform = self.controller.context.get_platform_inst(parts[0])
         name = (platform.meta().name if platform is not None
                 else configured_platform_families(self.controller.context).get(parts[0]))
+        if name == "webchat":
+            if parts[1] != "FriendMessage":
+                return None
+            from companion_v2.adapters.astrbot.webchat import parse_webchat_session
+            parsed = parse_webchat_session(parts[2])
+            if parsed is None:
+                return None
+            return parts[0], "private", parsed[0]
         if name == "discord":
             if platform is None or parts[1] != "FriendMessage":
                 return None
@@ -121,6 +130,55 @@ class SessionTopology:
         platform = self.controller.context.get_platform_inst(platform_id)
         name = (platform.meta().name if platform is not None
                 else configured_platform_families(self.controller.context).get(platform_id))
+        if name == "webchat":
+            if account_id != platform_id:
+                return None
+            from companion_v2.adapters.astrbot.webchat import is_webchat_session_for
+            prefix = f"{platform_id}:FriendMessage:"
+            rows = sorted(self._observed().values(), key=lambda row: row.get("last_seen_at", ""), reverse=True)
+            for row in rows:
+                umo = str(row.get("unified_msg_origin", ""))
+                if row.get("account_id") != account_id or not umo.startswith(prefix):
+                    continue
+                session_part = umo[len(prefix):]
+                if is_webchat_session_for(session_part, participant_id):
+                    return native_id(session_part)
+            discovered = self._discovered_webchat_sessions.get((platform_id, participant_id))
+            if discovered and is_webchat_session_for(discovered, participant_id):
+                return native_id(discovered)
+            runtime = getattr(self.controller, "runtime", None)
+            settings = getattr(self.controller, "settings", None)
+            if runtime is not None and settings is not None:
+                target = settings.private_target(platform_id, account_id, participant_id)
+                if target is not None:
+                    from .multi_authority import MultiAuthority
+                    for persona in settings.personas:
+                        if persona.bot_id != target.bot_id:
+                            continue
+                        row = runtime.read_one("SELECT value FROM runtime_metadata WHERE key = ?",
+                                               (MultiAuthority.context_key(target, persona.role_id),))
+                        if row:
+                            try:
+                                from companion_v2.foundation.refs import ScopeRef, ScopeKind
+                                scope = ScopeRef.restore(json.loads(row["value"]))
+                                if (scope.kind is ScopeKind.PRIVATE and scope.platform == platform_id
+                                        and scope.account_id == account_id and scope.bot_id == target.bot_id
+                                        and scope.native_scope_id == participant_id
+                                        and is_webchat_session_for(scope.session_id, participant_id)):
+                                    return native_id(scope.session_id)
+                            except (ValueError, TypeError, KeyError):
+                                continue
+            manager = getattr(self.controller.context, "conversation_manager", None)
+            session_map = getattr(manager, "session_conversations", None)
+            if isinstance(session_map, dict):
+                matches = [
+                    umo[len(prefix):] for umo in session_map
+                    if isinstance(umo, str) and umo.startswith(prefix)
+                    and is_webchat_session_for(umo[len(prefix):], participant_id)
+                ]
+                if matches:
+                    return native_id(matches[-1])
+            return None
         if name == "discord":
             if platform is None or account_id != platform_id:
                 return None
@@ -186,6 +244,19 @@ class SessionTopology:
             await self.observe(event)
         if self.private_session_id(instance, instance, peer) != channel:
             raise TaskError("host_route_changed", "the Discord private session could not be bound")
+
+    async def ensure_webchat_session(self, event):
+        """Persist the authenticated WebChat session before binding or running a turn."""
+        session_id = event_session_id(event)
+        instance = event.platform_meta.id
+        peer = event_peer_id(event)
+        if self.private_session_id(instance, instance, peer) != session_id:
+            await self.observe(event)
+        if self.private_session_id(instance, instance, peer) != session_id:
+            raise TaskError("host_route_changed", "the WebChat private session could not be bound")
+        session = getattr(self.controller, "session", None)
+        if session is not None:
+            session.bridge._private_sessions[(instance, instance, peer)] = session_id
 
     def schedule_observe(self, event):
         """Keep optional directory IO outside native reply hooks."""
@@ -442,7 +513,7 @@ class SessionTopology:
             platform = self.controller.context.get_platform_inst(target.platform_id)
             name = platform.meta().name if platform is not None else families.get(target.platform_id)
             session_id = (self.private_session_id(target.platform_id, target.account_id, target.participant_id)
-                          if name == "discord" else target.participant_id)
+                          if name in {"discord", "webchat"} else target.participant_id)
             if session_id:
                 windows.append((target, f"{target.platform_id}:FriendMessage:{session_id}", "private"))
         windows.extend((target, f"{target.platform_id}:GroupMessage:{target.group_id}", "group")
@@ -559,6 +630,11 @@ class SessionTopology:
             message = event.message_obj
             route = (event.platform_meta.id, "group" if message.group_id else "private",
                      message.group_id or event_peer_id(event))
+        elif name == "webchat":
+            if getattr(event.message_obj.type, "value", None) != "FriendMessage":
+                return
+            event_session_id(event)
+            route = (event.platform_meta.id, "private", event_peer_id(event))
         else:
             route = self.route(event.unified_msg_origin)
         if route is None:
@@ -602,7 +678,7 @@ class SessionTopology:
         key = digest([platform_id, login, event.unified_msg_origin])
         row = {"unified_msg_origin": event.unified_msg_origin, "account_id": login,
                "conversation_id": cid, "last_seen_at": controller.now().isoformat()}
-        if meta.name in {"wechat_native", "discord"}:
+        if meta.name in {"wechat_native", "discord", "webchat"}:
             row["group_id" if kind == "group" else "participant_id"] = peer
         if meta.name == "discord":
             if (controller.context.get_platform_inst(platform_id) is not platform
@@ -678,6 +754,7 @@ class SessionTopology:
                         route = self.route(umo)
                         if route and (scope_kind is None or route[1] == scope_kind):
                             rows[umo] = {**item, "unified_msg_origin": umo}
+                            self._remember_discovered_webchat_session(umo, route)
                     if not batch or page * 100 >= total:
                         break
                     page += 1
@@ -686,7 +763,18 @@ class SessionTopology:
                 route = self.route(umo)
                 if route and route[0] in platforms and (scope_kind is None or route[1] == scope_kind):
                     rows[umo] = {"unified_msg_origin": umo, "conversation_id": cid}
+                    self._remember_discovered_webchat_session(umo, route)
         return rows, issues
+
+    def _remember_discovered_webchat_session(self, umo, route):
+        if route[1] != "private" or not isinstance(umo, str):
+            return
+        parts = umo.split(":")
+        if len(parts) != 3 or parts[1] != "FriendMessage":
+            return
+        from companion_v2.adapters.astrbot.webchat import is_webchat_session_for
+        if is_webchat_session_for(parts[2], route[2]):
+            self._discovered_webchat_sessions[(route[0], route[2])] = parts[2]
 
     async def inventory(self, *, settings=None, scope_kind=None):
         return (await self.inventory_report(settings=settings, scope_kind=scope_kind))["targets"]
