@@ -77,8 +77,8 @@ class MealContactTests(ContactScheduleFixture, unittest.IsolatedAsyncioTestCase)
         self.assertIn("不是对对方的三餐打卡", payload)
         self.assertIn("不要默认询问对方吃没吃", payload)
         self.assertNotIn("当前是对方当地", payload)
-        self.assertEqual([item.payload for item in request.context.materials
-                          if item.purpose == "contact_evidence"], ["输入 event-1"])
+        self.assertEqual([json.loads(item.payload) for item in request.context.materials
+                          if item.purpose == "contact_evidence"], [{"role": "user", "text": "输入 event-1"}])
         record = json.loads(self.contacts(app)[0]["record_json"])
         self.assertEqual(record["purpose"], "meal")
         self.assertEqual(record["automatic_origin"]["meal_event"]["slot"], "lunch")
