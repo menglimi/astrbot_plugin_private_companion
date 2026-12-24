@@ -228,6 +228,101 @@ class SanitizationAndHistoryUnitTests(unittest.TestCase):
         )
         self.assertEqual(untimestamped, (("user", "在吗"), ("assistant", "在呀")))
 
+    def test_extract_multi_turn_history_preserves_last_reply_without_duplicating_multi_bubble(self):
+        # 1. Single-bubble reply stripped from dialogue via exclude_reply_part_id
+        #    must still appear as the chronological final assistant turn.
+        single_dialogue = [
+            {"role": "user", "text": "我先去忙工作啦", "received_at": "2026-12-06T10:00:00+00:00"},
+        ]
+        single_last_reply = {
+            "owner": "conversation.native_assistant",
+            "role": "assistant",
+            "text": "好呀，你先去忙，我在书房看会儿书。",
+            "delivered_at": "2026-12-06T10:00:15+00:00",
+        }
+        turns_single = extract_multi_turn_history(single_dialogue, (), last_reply=single_last_reply)
+        self.assertEqual(
+            turns_single,
+            (
+                ("user", "我先去忙工作啦"),
+                ("assistant", "好呀，你先去忙，我在书房看会儿书。"),
+            ),
+        )
+
+        # 2. Confirmed-reply payload without an explicit "role" field is still
+        #    ingested as an assistant turn.
+        confirmed_last_reply = {
+            "owner": "conversation.confirmed_reply",
+            "text": "忙完记得来找我呀。",
+            "delivered_at": "2026-12-06T10:00:20+00:00",
+        }
+        turns_confirmed = extract_multi_turn_history(single_dialogue, (), last_reply=confirmed_last_reply)
+        self.assertEqual(
+            turns_confirmed,
+            (
+                ("user", "我先去忙工作啦"),
+                ("assistant", "忙完记得来找我呀。"),
+            ),
+        )
+
+        # 3. Multi-bubble reply: earlier bubble stays in dialogue, final bubble
+        #    comes from last_reply -> merged cleanly in order without duplication.
+        multi_dialogue = [
+            {"role": "user", "text": "晚上打算做什么", "received_at": "2026-12-06T10:00:00+00:00"},
+            {"role": "assistant", "text": "先煮一碗番茄面", "delivered_at": "2026-12-06T10:00:10+00:00"},
+        ]
+        multi_last_reply = {
+            "owner": "conversation.native_assistant",
+            "role": "assistant",
+            "text": "吃完准备早点休息。",
+            "delivered_at": "2026-12-06T10:00:14+00:00",
+        }
+        turns_multi = extract_multi_turn_history(multi_dialogue, (), last_reply=multi_last_reply)
+        self.assertEqual(
+            turns_multi,
+            (
+                ("user", "晚上打算做什么"),
+                ("assistant", "先煮一碗番茄面\n吃完准备早点休息。"),
+            ),
+        )
+
+        # 4. Already-included bubble or cumulative multi-line last_reply does not duplicate.
+        dup_turns = extract_multi_turn_history(
+            [*multi_dialogue, {"role": "assistant", "text": "吃完准备早点休息。", "delivered_at": "2026-12-06T10:00:14+00:00"}],
+            (),
+            last_reply=multi_last_reply,
+        )
+        self.assertEqual(dup_turns, turns_multi)
+        cumulative_last_reply = {
+            "owner": "conversation.native_assistant",
+            "role": "assistant",
+            "text": "先煮一碗番茄面\n吃完准备早点休息。",
+            "delivered_at": "2026-12-06T10:00:14+00:00",
+        }
+        cumulative_turns = extract_multi_turn_history(multi_dialogue, (), last_reply=cumulative_last_reply)
+        self.assertEqual(cumulative_turns, turns_multi)
+
+        # 5. Chronological placement when a newer user message arrived after last_reply.
+        chronological_dialogue = [
+            {"role": "user", "text": "早安呀", "received_at": "2026-12-06T08:00:00+00:00"},
+            {"role": "user", "text": "我刚到公司", "received_at": "2026-12-06T09:00:00+00:00"},
+        ]
+        older_reply = {
+            "owner": "conversation.native_assistant",
+            "role": "assistant",
+            "text": "早安，路上小心。",
+            "delivered_at": "2026-12-06T08:01:00+00:00",
+        }
+        turns_chrono = extract_multi_turn_history(chronological_dialogue, (), last_reply=older_reply)
+        self.assertEqual(
+            turns_chrono,
+            (
+                ("user", "早安呀"),
+                ("assistant", "早安，路上小心。"),
+                ("user", "我刚到公司"),
+            ),
+        )
+
     def test_no_key_fallback_binds_role_id_and_fails_closed_without_role(self):
         scope = NS(
             installation_id="inst-1",
@@ -545,6 +640,71 @@ class CacheSharingIntegrationTests(ContactScheduleFixture, unittest.IsolatedAsyn
         self.assertEqual(compose_sig.system_hash, foreground_system_hash(persona_text))
         _assert_strict_alternation(self, compose_wire.messages)
         _assert_strict_alternation(self, judge_wire.messages)
+
+    async def test_single_bubble_last_reply_preserved_in_compose_and_judge_wire(self):
+        recorded: list[tuple[str, object]] = []
+        single_bubble_reply = "好呀，你先去忙，我在书房看会儿书。"
+
+        async def capture_model(envelope):
+            if not isinstance(envelope.original.event, BackgroundPromptTrigger):
+                return answered(single_bubble_reply)
+            wire = build_wire(envelope)
+            user_doc = _extract_user_document(wire.messages)
+            purposes = {m["purpose"] for m in user_doc["materials"]}
+            stage = "judge" if "proactive_draft" in purposes else "compose"
+            recorded.append((stage, wire))
+            if stage == "judge":
+                return answered('{"decision":"send","score":91,"reason":"自然连贯"}')
+            return answered('{"decision":"send","text":"翻完两页书，给你倒杯热茶等你回来。"}')
+
+        self.model_behavior = capture_model
+        host, batch = await self.scheduled(automatic=True)
+        app = host.application
+        ctx = self.context(app, batch)
+        now = self.clock.now()
+        persona_text = app.messages.batch(batch)["role_instruction"]
+        app.foreground_prefix_cache.record(
+            ctx,
+            persona_text + "\n\n【陪伴感知与自然表达】\n不要输出 JSON。",
+            role_instruction=persona_text,
+            at=now,
+        )
+        self.settings(app, {
+            "enabled": True,
+            "automatic_enabled": True,
+            "cache_sharing_proactive": True,
+            "dedup_last_message_enabled": True,
+            "enable_llm_proactive_persona_judge": True,
+            "proactive_persona_judge_threshold": 62,
+            **{purpose + ".enabled": False for purpose in ("affection", "care", "play", "repair", "invitation")},
+        }).unwrap()
+        self.advance(app, 60)
+        await self.until(lambda: self.contacts(app) or app.state == "faulted")
+        self.assertEqual(app.state, "running", app.failure_code)
+        for _ in range(10):
+            await self.until(lambda: not app.proactive.active_handles)
+            self.advance(app, 5)
+            app.contact_schedule.advance()
+            await self.until(lambda: not app.contact_schedule.active_handles, seconds=5)
+            if any(stage == "judge" for stage, _ in recorded):
+                break
+
+        stages = dict(recorded)
+        self.assertIn("compose", stages)
+        self.assertIn("judge", stages)
+        for stage_name in ("compose", "judge"):
+            wire = stages[stage_name]
+            _assert_strict_alternation(self, wire.messages)
+            # Bot's single-bubble last_reply must appear as the penultimate assistant turn.
+            self.assertEqual(wire.messages[-2]["role"], "assistant", f"{stage_name}: {wire.messages}")
+            self.assertIn(single_bubble_reply, wire.messages[-2]["content"])
+            # Trailing user turn must be pure proactive JSON (NOT glued onto prior user turn).
+            parsed_tail = json.loads(wire.messages[-1]["content"])
+            self.assertIsInstance(parsed_tail, dict)
+            self.assertIn("materials", parsed_tail)
+            # Dedup material last_confirmed_reply must remain intact.
+            purposes = {m["purpose"] for m in parsed_tail["materials"]}
+            self.assertIn("last_confirmed_reply", purposes, f"{stage_name} missing last_confirmed_reply")
 
     async def test_two_stage_plan_compose_judge_all_share_identical_pure_prefix(self):
         recorded: list[tuple[str, object]] = []
