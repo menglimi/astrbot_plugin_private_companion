@@ -334,6 +334,11 @@ test("Chromium 实机：0px 退化、动态第 7 页签、主/次槽位、无失
   await page.setContent(`<!doctype html>
     <html lang="zh-CN" data-theme="courtyard" data-radius="standard" data-density="standard" data-type-scale="m" data-motion="full" data-theme-ready data-room-ready>
     <body style="margin:0;padding:16px;background:var(--t-canvas);color:var(--t-text);">
+      <div id="homeShell" data-away="true" style="--shell-pip-h:140px;">
+      <section class="shell-panel">
+        <header class="shell-panel-head"><h2>理解 · <span data-understanding-heading>总览</span></h2></header>
+        <section class="role-context"></section>
+        <div class="shell-panel-body">
       <div id="understandingPage" class="understanding-page" data-understanding-page data-understanding-active="overview">
         <nav class="understanding-tabs" role="tablist">
           <button type="button" role="tab" aria-selected="true" data-understanding-tab="overview">总览</button>
@@ -350,6 +355,8 @@ test("Chromium 实机：0px 退化、动态第 7 页签、主/次槽位、无失
         <section class="understanding-panel" role="tabpanel" data-understanding-panel="web" hidden><div data-understanding-editor-slot="web"></div><div class="cep-slot-host" data-cep-slot="understanding.web" hidden></div></section>
         <section class="understanding-panel" role="tabpanel" data-understanding-panel="forwards" hidden><div data-understanding-editor-slot="forwards"></div></section>
       </div>
+        </div>
+      </section>
       <section id="modelsMock" class="model-workspace" style="margin-top:16px;">
         <div class="cep-slot-host" data-cep-slot="models.search" data-cep-compact="1" hidden></div>
         <div class="cep-slot-host" data-cep-slot="models.voice" data-cep-compact="1" hidden></div>
@@ -361,6 +368,7 @@ test("Chromium 实机：0px 退化、动态第 7 页签、主/次槽位、无失
       <section id="perceptionMock" class="perception-page" style="margin-top:16px;">
         <div class="cep-slot-host" data-cep-slot="perception.external" hidden></div>
       </section>
+      </div>
     </body></html>`);
 
   await page.addStyleTag({ path: path.join(PAGE_DIR, "bundle.css") });
@@ -485,13 +493,15 @@ test("Chromium 实机：0px 退化、动态第 7 页签、主/次槽位、无失
   assert.equal(await page.locator('[data-understanding-tab="voice"]').isVisible(), true);
   assert.equal((await page.locator('[data-understanding-tab="voice"]').innerText()).trim(), "语音理解");
 
-  // Switch to 「语音理解」 tab and assert voice primary panel renders
+  // Switch to 「语音理解」 tab and assert voice primary panel renders & dynamic heading updates
   await page.locator('[data-understanding-tab="voice"]').click();
   assert.equal(await page.locator('[data-understanding-panel="voice"]').isVisible(), true);
   assert.equal(await page.locator('[data-cep-panel="example.voice_stt.main"][data-cep-slot-mode="primary"]').isVisible(), true);
+  assert.equal((await page.locator("[data-understanding-heading]").innerText()).trim(), "语音理解", "切换至语音理解页签时顶栏标题必须更新为「语音理解」");
 
-  // Switch to 「网页理解」 tab and inspect primary panel
+  // Switch to 「网页理解」 tab and inspect primary panel & dynamic heading update
   await page.locator('[data-understanding-tab="web"]').click();
+  assert.equal((await page.locator("[data-understanding-heading]").innerText()).trim(), "网页理解", "切换至网页理解页签时顶栏标题必须更新为「网页理解」");
   const webCard = page.locator('[data-cep-panel="example.web_reader.main"][data-cep-slot-mode="primary"]');
   assert.equal(await webCard.isVisible(), true);
   assert.equal(await webCard.locator(".cep-cap-metric").count(), 4);
@@ -580,36 +590,74 @@ test("Chromium 实机：0px 退化、动态第 7 页签、主/次槽位、无失
   await webCard.locator('[data-cep-service-type="web.fetch_article"]').click();
   assert.equal(await authSvcRow.getAttribute("aria-checked"), "true", "从能力卡片开启后，外部插件授权页必须即时同步开启");
 
-  // === 6. Concentric Border Radii Hierarchy + Motion Off ===
-  const radii = await page.evaluate(() => {
-    const px = sel => parseFloat(getComputedStyle(document.querySelector(sel)).borderTopLeftRadius);
+  // === 6. Strict 5-Tier Concentric Border Radii Hierarchy + Peer Alignment + PiP Scroll Margin + Motion Off ===
+  for (const [mode, exp] of [
+    ["sharp", { card: 12, settings: 8, field: 6, input: 4, version: 2 }],
+    ["standard", { card: 16, settings: 12, field: 8, input: 6, version: 4 }],
+    ["round", { card: 20, settings: 14, field: 10, input: 8, version: 6 }],
+  ]) {
+    await page.evaluate(r => { document.documentElement.dataset.radius = r; }, mode);
+    const radii = await page.evaluate(() => {
+      const px = sel => parseFloat(getComputedStyle(document.querySelector(sel)).borderTopLeftRadius);
+      return {
+        card: px(".cep-cap-card"),
+        settings: px(".cep-cap-settings"),
+        warnings: px(".cep-cap-warnings"),
+        metric: px(".cep-cap-metric"),
+        field: px(".cep-cap-field"),
+        input: px(".cep-cap-input"),
+        select: px(".cep-cap-select"),
+        readonly: px(".cep-cap-readonly"),
+        serviceToggle: px(".cep-cap-service-toggle"),
+        configLink: px(".cep-cap-config-link"),
+        jumpBtn: px(".cep-cap-jump-btn"),
+        badge: px(".cep-cap-badge"),
+        actionBtn: px(".cep-cap-action-btn"),
+        version: px(".cep-cap-version"),
+      };
+    });
+    assert.equal(radii.card, exp.card, `${mode}: card radius`);
+    assert.equal(radii.settings, exp.settings, `${mode}: settings radius`);
+    assert.equal(radii.warnings, exp.settings, `${mode}: warnings radius`);
+    assert.equal(radii.metric, exp.field, `${mode}: metric radius`);
+    assert.equal(radii.field, exp.field, `${mode}: field radius`);
+    assert.equal(radii.input, exp.input, `${mode}: input radius`);
+    assert.equal(radii.select, exp.input, `${mode}: select radius`);
+    assert.equal(radii.readonly, exp.input, `${mode}: readonly radius`);
+    assert.ok(radii.input < radii.field, `${mode}: 嵌套输入框圆角 (${radii.input}) 必须严格小于外层字段卡 (${radii.field})`);
+    assert.equal(radii.configLink, radii.serviceToggle, `${mode}: 40px 同级配置链接与服务开关圆角必须一致`);
+    assert.equal(radii.jumpBtn, radii.serviceToggle, `${mode}: 40px 同级跳转按钮与服务开关圆角必须一致`);
+    assert.equal(radii.badge, exp.input, `${mode}: badge radius`);
+    assert.equal(radii.actionBtn, exp.input, `${mode}: actionBtn radius`);
+    assert.equal(radii.version, exp.version, `${mode}: version radius`);
+    assert.ok(radii.card > radii.settings && radii.settings > radii.field && radii.field > radii.input && radii.input > radii.version);
+  }
+  await page.evaluate(() => { document.documentElement.dataset.radius = "standard"; });
+
+  // Open inline alertdialog for PiP scroll-margin & 6-theme contrast checks
+  await actCard.locator('[data-cep-action-id="release_all"]').click();
+  assert.equal(await actCard.locator('[role="alertdialog"]').isVisible(), true);
+
+  // Desktop PiP scroll-margin-bottom check
+  const pipScrollMargins = await page.evaluate(() => {
+    const val = sel => parseFloat(getComputedStyle(document.querySelector(sel)).scrollMarginBottom);
     return {
-      card: px('.cep-cap-card'),
-      settings: px('.cep-cap-settings'),
-      warnings: px('.cep-cap-warnings'),
-      metric: px('.cep-cap-metric'),
-      input: px('.cep-cap-input'),
-      badge: px('.cep-cap-badge'),
-      actionBtn: px('.cep-cap-action-btn'),
-      version: px('.cep-cap-version'),
+      card: val(".cep-cap-card"),
+      confirm: val(".cep-cap-confirm"),
+      field: val(".cep-cap-field"),
+      fieldSwitch: val(".cep-cap-field-switch"),
     };
   });
-  assert.equal(radii.card, 16);
-  assert.equal(radii.settings, 12);
-  assert.equal(radii.warnings, 12);
-  assert.equal(radii.metric, 8);
-  assert.equal(radii.input, 8);
-  assert.equal(radii.badge, 6);
-  assert.equal(radii.actionBtn, 6);
-  assert.equal(radii.version, 4);
-  assert.ok(radii.card > radii.settings && radii.settings > radii.metric && radii.metric > radii.badge && radii.badge > radii.version);
+  for (const [k, v] of Object.entries(pipScrollMargins)) {
+    assert.ok(v >= 170, `桌面 PiP 避让 scroll-margin-bottom(${k}) 应 >= 170px，实际为 ${v}px`);
+  }
 
   await page.evaluate(() => { document.documentElement.dataset.motion = "off"; });
   const motionDur = await page.evaluate(() => getComputedStyle(document.querySelector(".cep-cap-card")).transitionDuration);
   assert.equal(motionDur, "0s", 'data-motion="off" 必须关闭过渡动画');
   await page.evaluate(() => { document.documentElement.dataset.motion = "full"; });
 
-  // === 7. WCAG AA (>= 4.5:1) Across ALL 6 Themes ===
+  // === 7. WCAG AA (>= 4.5:1) & Inline Alertdialog CTA Contrast (>= 4.5:1 text & >= 3.0:1 bg-vs-dialog) Across ALL 6 Themes ===
   const themes = ["courtyard", "dawn", "dusk", "night", "walnut", "contrast"];
   await page.evaluate(() => { document.documentElement.dataset.motion = "off"; });
   for (const theme of themes) {
@@ -617,7 +665,7 @@ test("Chromium 实机：0px 退化、动态第 7 页签、主/次槽位、无失
       document.documentElement.dataset.theme = name;
       await new Promise(r => requestAnimationFrame(() => setTimeout(r, 15)));
     }, theme);
-    const pairs = await page.evaluate(() => {
+    const { pairs, confirmPair } = await page.evaluate(() => {
       const resolveBg = el => {
         const layers = [];
         let cur = el;
@@ -638,27 +686,41 @@ test("Chromium 实机：0px 退化、动态第 7 页签、主/次槽位、无失
         ["metricValue", '.cep-cap-card .cep-cap-metric-value'],
         ["primaryBtn", '.cep-cap-card .cep-cap-form-btn--primary'],
         ["actionWarnBtn", '[data-cep-panel="example.action_tool.main"] [data-cep-action-id="release_all"]'],
+        ["confirmAcceptBtn", '.cep-cap-confirm [data-cep-confirm-accept]'],
         ["stripTitle", '.cep-cap-strip .cep-cap-strip-title'],
         ["serviceName", '#cepAuthorizationWorkspace .cep-service-name'],
       ];
-      return targets.map(([name, sel]) => {
-        const el = document.querySelector(sel);
-        const cs = getComputedStyle(el);
-        return {
-          name,
-          color: cs.color,
-          varStrong: cs.getPropertyValue("--t-text-strong").trim(),
-          trans: cs.transitionDuration,
-          bgLayers: resolveBg(el),
-        };
-      });
+      const dialogEl = document.querySelector(".cep-cap-confirm");
+      const acceptEl = document.querySelector(".cep-cap-confirm [data-cep-confirm-accept]");
+      return {
+        pairs: targets.map(([name, sel]) => {
+          const el = document.querySelector(sel);
+          const cs = getComputedStyle(el);
+          return {
+            name,
+            color: cs.color,
+            varStrong: cs.getPropertyValue("--t-text-strong").trim(),
+            trans: cs.transitionDuration,
+            bgLayers: resolveBg(el),
+          };
+        }),
+        confirmPair: {
+          dialogBgLayers: resolveBg(dialogEl),
+          acceptBgLayers: resolveBg(acceptEl),
+          acceptColor: getComputedStyle(acceptEl).color,
+        },
+      };
     });
-    for (const item of pairs) {
+    const composite = layers => {
       let bg = [255, 255, 255];
-      for (const layerStr of [...item.bgLayers].reverse()) {
+      for (const layerStr of [...layers].reverse()) {
         const rgba = parseCssColor(layerStr);
         if (rgba) bg = blendOver(rgba, bg);
       }
+      return bg;
+    };
+    for (const item of pairs) {
+      const bg = composite(item.bgLayers);
       const fgRgba = parseCssColor(item.color);
       assert.ok(fgRgba, `${theme}/${item.name}: 无法解析前景色 ${item.color}`);
       const fg = blendOver(fgRgba, bg);
@@ -668,11 +730,24 @@ test("Chromium 实机：0px 退化、动态第 7 页签、主/次槽位、无失
         `${theme} 主题 ${item.name} 对比度 ${ratio.toFixed(2)}:1 低于 WCAG AA 4.5:1 (fg=${item.color}, varStrong=${item.varStrong}, trans=${item.trans}, bgLayers=${JSON.stringify(item.bgLayers)})`,
       );
     }
+    const dlgBg = composite(confirmPair.dialogBgLayers);
+    const btnBg = composite(confirmPair.acceptBgLayers);
+    const btnVsDlg = contrastRatioRgb(btnBg, dlgBg);
+    assert.ok(
+      btnVsDlg >= 3.0,
+      `${theme} 主题 alertdialog 确认按钮背景与弹窗背景对比度 ${btnVsDlg.toFixed(2)}:1 低于 3.0:1`,
+    );
   }
+  await actCard.locator("[data-cep-confirm-cancel]").click();
   await page.evaluate(() => { document.documentElement.dataset.theme = "courtyard"; document.documentElement.dataset.motion = "full"; });
 
-  // === 8. Mobile 390x844 Ergonomics: 0px Overflow, 2-Col Metrics & >=40px Touch Targets ===
+  // === 8. Mobile 390x844 Ergonomics: 0px Overflow, 2-Col Metrics, >=40px Touch Targets & 7-Tab Scroll Affordance ===
   await page.setViewportSize({ width: 390, height: 844 });
+  await page.evaluate(() => {
+    window.dispatchEvent(new Event("resize"));
+    const nav = document.querySelector(".understanding-tabs");
+    if (nav) { nav.scrollLeft = 0; nav.dispatchEvent(new Event("scroll")); }
+  });
   const mobileAudit = await page.evaluate(() => {
     const docOverflow = document.documentElement.scrollWidth - window.innerWidth;
     const webCardEl = document.querySelector('[data-cep-panel="example.web_reader.main"][data-cep-slot-mode="primary"]');
@@ -680,25 +755,42 @@ test("Chromium 实机：0px 退化、动态第 7 页签、主/次槽位、无失
     const firstRowTop = metrics[0].getBoundingClientRect().top;
     const secondRowTop = metrics[1].getBoundingClientRect().top;
     const controls = [
-      ...document.querySelectorAll(".cep-cap-card button, .cep-cap-card input, .cep-cap-card select, .cep-cap-strip button, .cep-service-row"),
+      ...document.querySelectorAll(".understanding-tabs button, .cep-cap-card button, .cep-cap-card input, .cep-cap-card select, .cep-cap-strip button, .cep-service-row"),
     ].filter(el => !el.hidden && el.getBoundingClientRect().width > 0);
     const shortControls = controls
-      .map(el => ({ cls: el.className, h: Math.round(el.getBoundingClientRect().height) }))
+      .map(el => ({ cls: el.className || el.getAttribute("data-understanding-tab"), h: Math.round(el.getBoundingClientRect().height) }))
       .filter(item => item.h < 40);
     const wideOverflow = [...document.querySelectorAll(".cep-cap-card, .cep-cap-strip, .cep-service-row")]
       .filter(el => el.getBoundingClientRect().right > window.innerWidth + 1)
       .map(el => el.className);
+    const nav = document.querySelector(".understanding-tabs");
+    const navOverflow = nav.scrollWidth - nav.clientWidth;
+    const fadeRightAtStart = nav.dataset.fadeRight;
+    const snapType = getComputedStyle(nav).scrollSnapType;
+    nav.scrollLeft = nav.scrollWidth;
+    nav.dispatchEvent(new Event("scroll"));
+    const fadeRightAtEnd = nav.dataset.fadeRight;
+    nav.scrollLeft = 0;
+    nav.dispatchEvent(new Event("scroll"));
     return {
       docOverflow,
       metrics2Col: Math.abs(firstRowTop - secondRowTop) <= 2,
       shortControls,
       wideOverflow,
+      navOverflow,
+      fadeRightAtStart,
+      fadeRightAtEnd,
+      snapType,
     };
   });
   assert.ok(mobileAudit.docOverflow <= 0, `390×844 移动端出现横向溢出: ${mobileAudit.docOverflow}px`);
   assert.equal(mobileAudit.metrics2Col, true, "390×844 移动端 KPI 指标应保持紧凑双列排版");
-  assert.deepEqual(mobileAudit.shortControls, [], "390×844 所有可交互控件高度须 >= 40px");
+  assert.deepEqual(mobileAudit.shortControls, [], "390×844 所有可交互控件（含理解 7 页签）高度须 >= 40px");
   assert.deepEqual(mobileAudit.wideOverflow, [], "卡片/紧凑条不得超出 390px 视口右缘");
+  assert.ok(mobileAudit.navOverflow > 20, "390×844 移动端 7 页签应保持横向滚动条");
+  assert.equal(mobileAudit.fadeRightAtStart, "1", "390×844 移动端未滚到最右端时必须展示右侧滚动渐变提示");
+  assert.equal(mobileAudit.fadeRightAtEnd, "0", "390×844 移动端滚至最右端后右侧滚动渐变提示应收起");
+  assert.match(mobileAudit.snapType, /^x(?:\s+proximity)?$/, "390×844 移动端理解页签须开启横向 scroll-snap");
 
   // === 9. Dynamic 7th Tab Vanishes Cleanly When Voice Panel Unregisters ===
   await page.locator('[data-understanding-tab="voice"]').click();

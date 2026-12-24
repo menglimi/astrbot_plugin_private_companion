@@ -12219,6 +12219,10 @@ body.reduce-motion .action-qzone :is(.action-qzone-switch-item,.action-qzone-pol
   scroll-margin-block: 6rem;
 }
 
+#homeShell[data-away="true"] :is(.cep-cap-card, .cep-cap-confirm, .cep-cap-field, .cep-cap-field-switch) {
+  scroll-margin-bottom: calc(var(--sp-6) + var(--shell-pip-h, 0px) + var(--sp-3));
+}
+
 .cep-cap-card:is(:focus-within, .is-search-target) {
   border-color: color-mix(in srgb, var(--t-accent) 42%, var(--t-line-firm));
 }
@@ -12457,6 +12461,11 @@ body.reduce-motion .action-qzone :is(.action-qzone-switch-item,.action-qzone-pol
   cursor: pointer;
 }
 
+.cep-cap-config-link,
+.cep-cap-jump-btn {
+  border-radius: var(--r-sm);
+}
+
 .cep-cap-config-link svg,
 .cep-cap-jump-btn svg,
 .cep-cap-action-btn svg {
@@ -12633,7 +12642,7 @@ body.reduce-motion .action-qzone :is(.action-qzone-switch-item,.action-qzone-pol
   overflow-wrap: anywhere;
 }
 
-/* Settings Sub-block (Sub-block Tier: --r-md 12px -> Controls: --r-sm 8px) */
+/* Settings Sub-block (Sub-block Tier: --r-md 12px -> Fields: --r-sm 8px -> Inputs: --r-xs 6px) */
 .cep-cap-settings {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
@@ -12762,7 +12771,9 @@ body.reduce-motion .action-qzone :is(.action-qzone-switch-item,.action-qzone-pol
 }
 
 .cep-cap-input,
-.cep-cap-select {
+.cep-cap-select,
+.cep-cap-card .cep-cap-field .cep-cap-input-wrap input.cep-cap-input,
+.cep-cap-card .cep-cap-field .cep-cap-input-wrap select.cep-cap-select {
   flex: 1 1 0;
   min-width: 0;
   width: 100%;
@@ -12770,7 +12781,7 @@ body.reduce-motion .action-qzone :is(.action-qzone-switch-item,.action-qzone-pol
   padding: var(--sp-1) var(--sp-3);
   box-sizing: border-box;
   border: 1px solid var(--t-line-firm);
-  border-radius: var(--r-sm);
+  border-radius: var(--r-xs);
   background: var(--t-surface);
   color: var(--t-text-strong);
   font: inherit;
@@ -12795,7 +12806,7 @@ body.reduce-motion .action-qzone :is(.action-qzone-switch-item,.action-qzone-pol
   align-items: center;
   padding: var(--sp-2) var(--sp-3);
   border: 1px solid var(--t-line);
-  border-radius: var(--r-sm);
+  border-radius: var(--r-xs);
   background: var(--t-surface-soft);
   color: var(--t-text);
   font-family: var(--numeric-font);
@@ -12891,6 +12902,7 @@ body.reduce-motion .action-qzone :is(.action-qzone-switch-item,.action-qzone-pol
   border-radius: var(--r-md);
   background: var(--t-warn-quiet);
   color: var(--t-warn-ink);
+  scroll-margin-block: 6rem;
 }
 
 .cep-cap-confirm-text {
@@ -12906,6 +12918,19 @@ body.reduce-motion .action-qzone :is(.action-qzone-switch-item,.action-qzone-pol
   flex-wrap: wrap;
   align-items: center;
   gap: var(--sp-2);
+}
+
+.cep-cap-confirm [data-cep-confirm-accept] {
+  border-color: var(--t-warn-ink);
+  background: var(--t-warn-ink);
+  color: var(--t-text-invert);
+  font-weight: 650;
+}
+
+.cep-cap-confirm [data-cep-confirm-accept][data-tone="risk"] {
+  border-color: var(--t-risk-ink);
+  background: var(--t-risk-ink);
+  color: var(--t-text-invert);
 }
 
 /* Inline Status Message */
@@ -13223,6 +13248,18 @@ body.reduce-motion .action-qzone :is(.action-qzone-switch-item,.action-qzone-pol
   .cep-cap-action-btn[data-tone="primary"]:not(:disabled):hover {
     border-color: transparent;
     background: var(--t-accent-solid-hover);
+  }
+
+  .cep-cap-confirm [data-cep-confirm-accept]:not(:disabled):hover {
+    border-color: color-mix(in srgb, var(--t-warn-ink) 86%, var(--t-text-strong));
+    background: color-mix(in srgb, var(--t-warn-ink) 86%, var(--t-text-strong));
+    color: var(--t-text-invert);
+  }
+
+  .cep-cap-confirm [data-cep-confirm-accept][data-tone="risk"]:not(:disabled):hover {
+    border-color: color-mix(in srgb, var(--t-risk-ink) 86%, var(--t-text-strong));
+    background: color-mix(in srgb, var(--t-risk-ink) 86%, var(--t-text-strong));
+    color: var(--t-text-invert);
   }
 }
 
@@ -24093,7 +24130,7 @@ body.room-editing .product-scope{display:none}
   .understanding-permissions [data-wb-group="media_permissions"] .wb-fields{grid-template-columns:minmax(0,1fr)}
 }
 @media(max-width:900px){.understanding-stats,.understanding-panel[data-understanding-panel=forwards] .understanding-stats{grid-template-columns:repeat(2,minmax(0,1fr))}.understanding-stats-compact .understanding-stat{border-bottom:1px solid var(--t-line)}.understanding-stats-compact .understanding-stat:nth-child(2){border-right:0}.understanding-stats-compact .understanding-stat:last-child{grid-column:1/-1;border-right:0;border-bottom:0}.understanding-shortcuts{grid-template-columns:repeat(2,minmax(0,1fr))}.understanding-shortcuts>*:last-child:nth-child(odd){grid-column:1/-1}}
-@media(max-width:560px){.understanding-page{gap:var(--sp-3)}.understanding-tabs{position:static}.understanding-tabs-scope{display:none}.understanding-stats{grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--sp-2)}.understanding-panel[data-understanding-panel=forwards] .understanding-stats{grid-template-columns:minmax(0,1fr)}.understanding-stats-compact .understanding-stat{border-right:0;border-bottom:1px solid var(--t-line)}.understanding-stats-compact .understanding-stat:last-child{border-bottom:0}.understanding-stat{min-height:68px;padding:var(--sp-3)}.understanding-shortcuts,.understanding-shortcuts-two{grid-template-columns:minmax(0,1fr)}.understanding-shortcuts>*:last-child:nth-child(odd){grid-column:auto}.understanding-permissions,.understanding-card,.understanding-forward-workspace .host-options-panel,.understanding-panel[data-understanding-panel=web] #webUnderstandingWorkspace .wb-card{padding:var(--sp-3)}.understanding-permissions [data-wb-group="media_permissions"] .wb-fields{grid-template-columns:minmax(0,1fr)}.understanding-panel-heading{align-items:flex-start}.understanding-scope-badge{white-space:normal;text-align:left;max-width:100%;overflow-wrap:anywhere}}
+@media(max-width:560px){.understanding-page{gap:var(--sp-3)}.understanding-tabs{position:static;-webkit-overflow-scrolling:touch;scroll-snap-type:x proximity;scroll-padding-inline:var(--sp-5);overscroll-behavior-x:contain;scrollbar-width:none;background:linear-gradient(to right,var(--t-tab-track) 30%,transparent) left center / var(--sp-5) 100% no-repeat local,linear-gradient(to left,var(--t-tab-track) 30%,transparent) right center / var(--sp-5) 100% no-repeat local,radial-gradient(farthest-side at 0 50%,color-mix(in srgb,var(--t-accent) 26%,transparent),transparent) left center / var(--sp-3) 100% no-repeat scroll,radial-gradient(farthest-side at 100% 50%,color-mix(in srgb,var(--t-accent) 26%,transparent),transparent) right center / var(--sp-3) 100% no-repeat scroll;background-color:var(--t-tab-track)}.understanding-tabs::-webkit-scrollbar{display:none}.understanding-tabs button{min-height:40px;gap:var(--sp-1);scroll-snap-align:start}.understanding-tabs[data-fade-right="1"]::after{content:"";position:sticky;right:calc(var(--sp-1) * -1);flex:none;width:var(--sp-5);margin-left:calc((var(--sp-5) + var(--sp-1)) * -1);align-self:stretch;pointer-events:none;border-radius:0 var(--t-tab-radius) var(--t-tab-radius) 0;background:linear-gradient(to right,transparent,color-mix(in srgb,var(--t-tab-track) 88%,transparent) 62%,var(--t-tab-track) 100%)}.understanding-tabs-scope{display:none}.understanding-stats{grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--sp-2)}.understanding-panel[data-understanding-panel=forwards] .understanding-stats{grid-template-columns:minmax(0,1fr)}.understanding-stats-compact .understanding-stat{border-right:0;border-bottom:1px solid var(--t-line)}.understanding-stats-compact .understanding-stat:last-child{border-bottom:0}.understanding-stat{min-height:68px;padding:var(--sp-3)}.understanding-shortcuts,.understanding-shortcuts-two{grid-template-columns:minmax(0,1fr)}.understanding-shortcuts>*:last-child:nth-child(odd){grid-column:auto}.understanding-permissions,.understanding-card,.understanding-forward-workspace .host-options-panel,.understanding-panel[data-understanding-panel=web] #webUnderstandingWorkspace .wb-card{padding:var(--sp-3)}.understanding-permissions [data-wb-group="media_permissions"] .wb-fields{grid-template-columns:minmax(0,1fr)}.understanding-panel-heading{align-items:flex-start}.understanding-scope-badge{white-space:normal;text-align:left;max-width:100%;overflow-wrap:anywhere}}
 @media(prefers-reduced-motion:reduce){.understanding-tabs button,.understanding-shortcut{scroll-behavior:auto;transition:none}}
 :root[data-motion="off"] .understanding-tabs button,:root[data-motion="off"] .understanding-shortcut{transition:none}
 

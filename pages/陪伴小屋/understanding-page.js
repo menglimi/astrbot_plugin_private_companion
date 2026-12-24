@@ -131,6 +131,29 @@ window.CompanionUnderstandingPage = (() => {
   }
 
   let onTabChange = null;
+  let tabsScrollNav = null;
+
+  function syncTabsOverflow() {
+    const nav = root?.querySelector?.(".understanding-tabs");
+    if (!nav || !nav.dataset) return;
+    const maxScroll = Math.max(0, (nav.scrollWidth || 0) - (nav.clientWidth || 0));
+    const left = nav.scrollLeft || 0;
+    nav.dataset.fadeLeft = left > 4 ? "1" : "0";
+    nav.dataset.fadeRight = maxScroll - left > 4 ? "1" : "0";
+  }
+
+  function bindTabsOverflow() {
+    const nav = root?.querySelector?.(".understanding-tabs") || null;
+    if (tabsScrollNav && tabsScrollNav !== nav) {
+      tabsScrollNav.removeEventListener?.("scroll", syncTabsOverflow);
+      tabsScrollNav = null;
+    }
+    if (nav && tabsScrollNav !== nav && typeof nav.addEventListener === "function") {
+      nav.addEventListener("scroll", syncTabsOverflow, {passive: true});
+      tabsScrollNav = nav;
+    }
+    syncTabsOverflow();
+  }
 
   function visibleTabIds() {
     if (!root) return tabs.filter(([id]) => id !== "voice" || voiceTabVisible).map(([id]) => id);
@@ -198,6 +221,7 @@ window.CompanionUnderstandingPage = (() => {
         select("overview");
       }
     }
+    syncTabsOverflow();
   }
 
   function setVoiceTabVisible(visible) {
@@ -236,13 +260,16 @@ window.CompanionUnderstandingPage = (() => {
       const selected = button.dataset.understandingTab === tab;
       button.setAttribute("aria-selected", String(selected));
       button.tabIndex = selected ? 0 : -1;
-      if (selected && focus) button.focus({preventScroll: true});
+      if (selected) {
+        if (focus) button.focus({preventScroll: true});
+        button.scrollIntoView?.({inline: "nearest", block: "nearest"});
+      }
     }
     for (const panel of root.querySelectorAll("[data-understanding-panel]")) {
       panel.hidden = panel.dataset.understandingPanel !== tab || (panel.dataset.understandingPanel === "voice" && !voiceTabVisible);
     }
-    const heading = root.closest(".shell-panel-body")?.previousElementSibling
-      ?.querySelector("[data-understanding-heading]");
+    const heading = root.closest(".shell-panel")?.querySelector?.("[data-understanding-heading]")
+      || root.closest(".shell-panel-body")?.previousElementSibling?.querySelector?.("[data-understanding-heading]");
     if (heading) heading.textContent = tabs.find(([id]) => id === tab)?.[1] || "总览";
     const editor = root.querySelector("#contextImageWorkspace");
     const slot = root.querySelector(`[data-understanding-editor-slot="${tab}"]`);
@@ -251,6 +278,7 @@ window.CompanionUnderstandingPage = (() => {
       window.CompanionReplyPage?.setPerceptionModule?.(tab);
     }
     paintMetrics();
+    syncTabsOverflow();
     if (changed) onTabChange?.(tab);
     return true;
   }
@@ -290,9 +318,13 @@ window.CompanionUnderstandingPage = (() => {
     onTabChange = typeof onChange === "function" ? onChange : null;
     root.addEventListener("click", onClick);
     root.addEventListener("keydown", onKeydown);
+    if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+      window.addEventListener("resize", syncTabsOverflow, {passive: true});
+    }
     const hasLiveVoice = (window.CompanionCepCapabilitySlots?.panelsForSlot?.("understanding.voice")?.length || 0) > 0;
     if (hasLiveVoice) voiceTabVisible = true;
     syncVoiceTabDom();
+    bindTabsOverflow();
     const initial = root.dataset.understandingActive || active;
     if (!select(initial)) select("overview");
   }
@@ -301,6 +333,13 @@ window.CompanionUnderstandingPage = (() => {
     if (root) {
       root.removeEventListener("click", onClick);
       root.removeEventListener("keydown", onKeydown);
+    }
+    if (tabsScrollNav) {
+      tabsScrollNav.removeEventListener?.("scroll", syncTabsOverflow);
+      tabsScrollNav = null;
+    }
+    if (typeof window !== "undefined" && typeof window.removeEventListener === "function") {
+      window.removeEventListener("resize", syncTabsOverflow);
     }
     root = null;
     onTabChange = null;

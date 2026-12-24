@@ -47,6 +47,10 @@
   scroll-margin-block: 6rem;
 }
 
+#homeShell[data-away="true"] :is(.cep-cap-card, .cep-cap-confirm, .cep-cap-field, .cep-cap-field-switch) {
+  scroll-margin-bottom: calc(var(--sp-6) + var(--shell-pip-h, 0px) + var(--sp-3));
+}
+
 .cep-cap-card:is(:focus-within, .is-search-target) {
   border-color: color-mix(in srgb, var(--t-accent) 42%, var(--t-line-firm));
 }
@@ -285,6 +289,11 @@
   cursor: pointer;
 }
 
+.cep-cap-config-link,
+.cep-cap-jump-btn {
+  border-radius: var(--r-sm);
+}
+
 .cep-cap-config-link svg,
 .cep-cap-jump-btn svg,
 .cep-cap-action-btn svg {
@@ -461,7 +470,7 @@
   overflow-wrap: anywhere;
 }
 
-/* Settings Sub-block (Sub-block Tier: --r-md 12px -> Controls: --r-sm 8px) */
+/* Settings Sub-block (Sub-block Tier: --r-md 12px -> Fields: --r-sm 8px -> Inputs: --r-xs 6px) */
 .cep-cap-settings {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
@@ -590,7 +599,9 @@
 }
 
 .cep-cap-input,
-.cep-cap-select {
+.cep-cap-select,
+.cep-cap-card .cep-cap-field .cep-cap-input-wrap input.cep-cap-input,
+.cep-cap-card .cep-cap-field .cep-cap-input-wrap select.cep-cap-select {
   flex: 1 1 0;
   min-width: 0;
   width: 100%;
@@ -598,7 +609,7 @@
   padding: var(--sp-1) var(--sp-3);
   box-sizing: border-box;
   border: 1px solid var(--t-line-firm);
-  border-radius: var(--r-sm);
+  border-radius: var(--r-xs);
   background: var(--t-surface);
   color: var(--t-text-strong);
   font: inherit;
@@ -623,7 +634,7 @@
   align-items: center;
   padding: var(--sp-2) var(--sp-3);
   border: 1px solid var(--t-line);
-  border-radius: var(--r-sm);
+  border-radius: var(--r-xs);
   background: var(--t-surface-soft);
   color: var(--t-text);
   font-family: var(--numeric-font);
@@ -719,6 +730,7 @@
   border-radius: var(--r-md);
   background: var(--t-warn-quiet);
   color: var(--t-warn-ink);
+  scroll-margin-block: 6rem;
 }
 
 .cep-cap-confirm-text {
@@ -734,6 +746,19 @@
   flex-wrap: wrap;
   align-items: center;
   gap: var(--sp-2);
+}
+
+.cep-cap-confirm [data-cep-confirm-accept] {
+  border-color: var(--t-warn-ink);
+  background: var(--t-warn-ink);
+  color: var(--t-text-invert);
+  font-weight: 650;
+}
+
+.cep-cap-confirm [data-cep-confirm-accept][data-tone="risk"] {
+  border-color: var(--t-risk-ink);
+  background: var(--t-risk-ink);
+  color: var(--t-text-invert);
 }
 
 /* Inline Status Message */
@@ -1051,6 +1076,18 @@
   .cep-cap-action-btn[data-tone="primary"]:not(:disabled):hover {
     border-color: transparent;
     background: var(--t-accent-solid-hover);
+  }
+
+  .cep-cap-confirm [data-cep-confirm-accept]:not(:disabled):hover {
+    border-color: color-mix(in srgb, var(--t-warn-ink) 86%, var(--t-text-strong));
+    background: color-mix(in srgb, var(--t-warn-ink) 86%, var(--t-text-strong));
+    color: var(--t-text-invert);
+  }
+
+  .cep-cap-confirm [data-cep-confirm-accept][data-tone="risk"]:not(:disabled):hover {
+    border-color: color-mix(in srgb, var(--t-risk-ink) 86%, var(--t-text-strong));
+    background: color-mix(in srgb, var(--t-risk-ink) 86%, var(--t-text-strong));
+    color: var(--t-text-invert);
   }
 }
 
