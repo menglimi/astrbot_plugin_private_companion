@@ -997,6 +997,49 @@ class DashboardReceiptTests(FakeHttpCase):
         self.assertEqual(second["operation_id"], first["operation_id"])
         self.assertEqual(len(self.http.posts()), 1)
 
+    async def test_dashboard_redacts_secrets_across_4xx_and_5xx_diagnostics(self):
+        cases = [
+            (402, "payment_required", "account", f"balance empty for {API_KEY}"),
+            (403, "forbidden", "endpoint", f"group denied header {WORKSPACE_SECRET}"),
+            (404, "endpoint_not_found", "endpoint", "not found /v1/images/generations"),
+            (429, "rate_limited", "rate", "rate limit hit"),
+        ]
+        for idx, (code, reason, scope, msg) in enumerate(cases, start=1):
+            with self.subTest(status=code):
+                headers = {"Retry-After": "15"} if code == 429 else {}
+                self.http.reply(generate_url(), FakeResponse(openai_error(message=msg), status=code, headers=headers))
+                res = await self.api.test_output_endpoint("primary", f"op-diag-{idx}",
+                                                          before_dispatch=lambda: None)
+                self.assertEqual(res["status"], "failed")
+                diag = res["diagnostics"][0]
+                self.assertEqual(diag["status"], code)
+                self.assertEqual(diag["reason"], reason)
+                self.assertEqual(diag["scope"], scope)
+                if code == 429:
+                    self.assertEqual(res["error"], "backend_rate_limited")
+                    self.assertEqual(diag["retry_after"], "15")
+                else:
+                    self.assertEqual(res["error"], "native_endpoint_rejected")
+                serialized = json.dumps(res)
+                self.assertNotIn(API_KEY, serialized)
+                self.assertNotIn(WORKSPACE_SECRET, serialized)
+
+    async def test_owner_logs_redacted_warning_for_rejected_operation_diagnostics(self):
+        body = json.dumps({"error": {"message": f"bad key {API_KEY}", "code": "invalid_api_key"}}).encode()
+        self.http.reply(generate_url(), FakeResponse(body, status=401))
+
+        with self.assertLogs("astrbot_host.native_extensions.image_native.owner", level="WARNING") as captured:
+            result = await self.api.test_output_endpoint("primary", "op-log-1",
+                                                         before_dispatch=lambda: None)
+
+        self.assertEqual(result["status"], "failed")
+        joined = "\n".join(captured.output)
+        self.assertIn("native_endpoint_rejected", joined)
+        self.assertIn("401", joined)
+        self.assertIn("invalid_api_key", joined)
+        self.assertNotIn(API_KEY, joined)
+        self.assertNotIn(WORKSPACE_SECRET, joined)
+
 
 if __name__ == "__main__":
     unittest.main()

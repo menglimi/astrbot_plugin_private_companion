@@ -53,6 +53,38 @@
     group_admission_rejected: "未触发群聊接话条件",
     harassment_blocked: "触发防打扰保护未回复",
     quiet_hours: "处于勿扰时段已跳过",
+    native_endpoint_rejected: "生图端点拒绝了本次请求",
+    native_endpoints_rejected: "所有已配置生图端点均拒绝了请求",
+    backend_request_invalid: "生图请求参数或参考图不被该后端接受",
+    backend_result_unconfirmed: "生图结果尚未收到上游确认回执",
+    backend_result_failed: "上游异步生图任务执行失败",
+    backend_result_invalid: "生图后端返回内容格式异常",
+    backend_rate_limited: "生图服务触发限流",
+    backend_rejected: "生图后端拒绝了本次请求",
+    backend_image_url_invalid: "生图返回的图片地址无效或被安全拦截",
+    backend_response_too_large: "生图返回体积超过安全上限",
+    native_endpoint_unconfigured: "生图端点未启用或配置不完整",
+    native_backend_unconfigured: "尚未配置可用的生图后端",
+    native_workflow_unconfigured: "尚未绑定对应的 ComfyUI 工作流",
+    native_workflow_mapping_invalid: "ComfyUI 工作流节点映射校验未通过",
+    native_workflow_bindings_invalid: "ComfyUI 工作流参数绑定无效",
+    unsupported_image_operation: "当前生图路线不支持此操作",
+    unsupported_image_platform: "暂不支持当前所选生图协议",
+    comfyui_rejected: "ComfyUI 拒绝了本次工作流请求",
+    sd_webui_rejected: "SD WebUI 拒绝了本次生图请求",
+    comfyui_oom: "本地 ComfyUI 显存不足（CUDA OOM）",
+    comfyui_execution_failed: "本地 ComfyUI 工作流执行失败",
+    comfyui_execution_interrupted: "本地 ComfyUI 任务已中断",
+    nai_plugin_unavailable: "NAI 生图插件当前不可用",
+    nai_generation_failed: "NAI 生图调用失败",
+    nai_generation_timed_out: "等待 NAI 生图结果超时",
+    nai_request_rejected: "NAI 接口拒绝了本次生图请求",
+    nai_upstream_unavailable: "NAI 上游服务暂不可用",
+    nai_upstream_policy_blocked: "NAI 上游额度或策略限制",
+    nai_output_unavailable: "无法读取 NAI 生成的图片文件",
+    local_artifact_persist_failed: "生图产物写入本地目录失败",
+    runtime_restarted: "服务重启导致任务状态待核实",
+    execution_interrupted: "任务执行被中断，结果待核实",
   };
   const ERROR_MESSAGES = {
     delivery_audit_request_invalid: "筛选条件格式无效，请重置筛选后重试。",
@@ -85,6 +117,7 @@
     const raw = String(reasonCode || "").trim();
     if (!raw) return "—";
     if (REASON_LABELS[raw]) return REASON_LABELS[raw];
+    if (raw.endsWith("_rejected")) return "上游服务拒绝了本次请求";
     if (raw.endsWith("_failed") || raw.endsWith("_error")) return "执行或发送失败";
     if (raw.endsWith("_blocked")) return "命中安全或暂停拦截";
     if (raw.endsWith("_skipped") || raw.endsWith("_suppressed")) return "按策略已跳过";

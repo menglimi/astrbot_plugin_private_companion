@@ -695,4 +695,14 @@ def save_configuration(plugin, revision, changes):
         if provider is None:
             raise NativeImageError("image_provider_unavailable")
     plugin._native_v2_mode = candidate["enabled"]
+    try:
+        from ...model_route_material import clear_image_configuration_cache
+        clear_image_configuration_cache()
+    except Exception:
+        pass
+    try:
+        from ...image_access import clear_image_access_cache
+        clear_image_access_cache()
+    except Exception:
+        pass
     return public_configuration(plugin)

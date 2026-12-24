@@ -900,17 +900,32 @@ body.reduce-motion .model-voice-collapse-chev{transition:none!important;animatio
 .model-imgconfig .model-imgr-item:focus-within{border-color:var(--m-accent3);background:color-mix(in srgb,var(--m-sel) 20%,var(--m-card))}
 .model-imgconfig .model-imgr-ext[open] .model-imgr-body{animation:model-panel-in .18s ease both}
 .model-img-module-note{margin:var(--sp-2) var(--sp-4) 0;color:var(--t-risk-ink);font-size:var(--fs-tiny);line-height:1.5;overflow-wrap:anywhere}
-.model-img-endpoint-test{display:flex;align-items:center;gap:var(--sp-2);flex-wrap:wrap}
-.model-img-endpoint-test>[role=status]{color:var(--m-ink3);font-size:var(--fs-micro);line-height:1.45;overflow-wrap:anywhere}
+.model-img-endpoint-test{display:flex;align-items:center;gap:var(--sp-2);flex-wrap:wrap;min-width:0;max-width:100%}
+.model-img-endpoint-test>[role=status]{color:var(--m-ink3);font-size:var(--fs-micro);line-height:1.45;overflow-wrap:anywhere;min-width:0}
 .model-img-endpoint-test>[data-state=succeeded]{color:var(--m-green)}
 .model-img-endpoint-test>[data-state=failed],.model-img-endpoint-test>[data-state=error]{color:var(--t-risk-ink)}
 .model-img-endpoint-test>[data-state=unknown],.model-img-endpoint-test>[data-state=pending]{color:var(--m-amber)}
+.model-img-diag-card{display:grid;grid-template-columns:minmax(0,1fr);gap:var(--sp-2);margin-top:var(--sp-2);padding:var(--sp-3);border:1px solid var(--m-line);border-radius:var(--r-sm);background:var(--m-card2);min-width:0;max-width:100%;box-sizing:border-box;animation:model-panel-in .18s var(--m-ease-out) both}
+.model-img-diag-card.is-err{border-color:color-mix(in srgb,var(--m-red) 42%,var(--m-line));background:color-mix(in srgb,var(--m-red-bg) 52%,var(--m-card))}
+.model-img-diag-card.is-warn{border-color:color-mix(in srgb,var(--m-amber) 42%,var(--m-line));background:color-mix(in srgb,var(--m-amber-bg) 52%,var(--m-card))}
+.model-img-diag-item{display:grid;grid-template-columns:minmax(0,1fr);gap:var(--sp-2);min-width:0}
+.model-img-diag-item+.model-img-diag-item{padding-top:var(--sp-2);border-top:1px solid var(--m-line)}
+.model-img-diag-head{display:flex;align-items:center;justify-content:space-between;gap:var(--sp-2);flex-wrap:wrap;min-width:0}
+.model-img-diag-head strong{font-size:var(--fs-tiny);font-weight:650;line-height:1.45;color:var(--m-ink);overflow-wrap:anywhere;word-break:break-word;min-width:0}
+.model-img-diag-card.is-err .model-img-diag-head strong{color:var(--m-red)}
+.model-img-diag-card.is-warn .model-img-diag-head strong{color:var(--m-amber)}
+.model-img-diag-tags{display:inline-flex;align-items:center;gap:var(--sp-1);flex-wrap:wrap;min-width:0}
+.model-img-diag-tag{display:inline-flex;align-items:center;padding:1px var(--sp-2);border:1px solid var(--m-line);border-radius:var(--r-xs);background:var(--m-card);color:var(--m-ink2);font-size:var(--fs-micro);line-height:1.4;white-space:nowrap}
+.model-img-diag-detail{display:grid;grid-template-columns:minmax(0,1fr);gap:var(--sp-1);padding:var(--sp-2);border:1px solid var(--m-line);border-radius:var(--r-xs);background:var(--m-card);color:var(--m-ink2);font-size:var(--fs-micro);line-height:1.5;min-width:0;max-width:100%;overflow-wrap:anywhere;word-break:break-word}
+.model-img-diag-detail>span{color:var(--m-ink3);font-weight:600}
+.model-img-diag-detail>code{display:block;min-width:0;max-width:100%;font-family:var(--numeric-font);font-size:var(--fs-micro);line-height:1.5;color:var(--m-ink);white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word}
+:root:is([data-motion="off"],[data-motion="low"]) .model-img-diag-card,body.reduce-motion .model-img-diag-card{animation:none!important}
 .model-image>.model-img-status .model-kpis{grid-template-columns:repeat(4,minmax(0,1fr))}
 .model-image .model-pvl{gap:var(--sp-2)}
 @keyframes model-panel-in{from{opacity:0;transform:translateY(5px)}to{opacity:1;transform:translateY(0)}}
 @media(prefers-reduced-motion:reduce){
   .model-img-nav button,.model-img-nav button>i,.model-laya-deploy-card,.model-laya-deploy-toggle,.model-laya-deploy-state,.model-laya-deploy-chev,.model-laya-deploy-shell{transition:none}
-  .model-imgconfig,.model-img-main,.model-imgconfig .model-imgr-ext[open] .model-imgr-body{animation:none}
+  .model-imgconfig,.model-img-main,.model-imgconfig .model-imgr-ext[open] .model-imgr-body,.model-img-diag-card{animation:none}
 }
 
 /* 生图服务字段速查：只读说明，沿用模型页既有卡片视觉。 */

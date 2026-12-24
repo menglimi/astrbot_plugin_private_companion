@@ -171,6 +171,113 @@ class GptImageWireContractTests(HTTPBackedTest):
         self.assertEqual(self.posted_form().field_names(),
                          ["model", "prompt", "n", "size", "response_format", "quality", "image"])
 
+    async def test_gpt_image_honors_auto_size_label_unless_explicit_ratio_overrides(self):
+        self.http.reply("POST", lambda url, kwargs: b64_reply())
+
+        await self.execute(endpoint(model="gpt-image-1", base_url="https://api.openai.com/v1",
+                                    size_label="auto", width=1024, height=1024))
+        self.assertEqual(self.request_json()["size"], "auto")
+
+        self.http.calls.clear()
+        await self.execute(endpoint(model="gpt-image-2.6-flare-1k", base_url="https://api.syuan.org/v1",
+                                    size_label="AUTO", width=1024, height=1024))
+        self.assertEqual(self.request_json()["size"], "auto")
+
+        # Explicit aspect_ratio still overrides size_label="auto".
+        self.http.calls.clear()
+        backend = self.execute
+        from astrbot_host.native_extensions.image_native.output_routing import OnlineImageBackend
+        from astrbot_host.native_extensions.image_native.types import ImageInvocation
+        async def allow():
+            return None
+        inv = ImageInvocation("s", "r", "i", "o", "generate", "A cup.", parameters={"aspect_ratio": "16:9"})
+        await OnlineImageBackend(endpoint(model="gpt-image-1", base_url="https://api.openai.com/v1",
+                                          size_label="auto")).execute(inv, (), allow)
+        self.assertEqual(self.request_json()["size"], "1536x1024")
+
+        # Legacy dall-e ignores "auto" and keeps WxH.
+        self.http.calls.clear()
+        await backend(endpoint(model="dall-e-3", base_url="https://api.openai.com/v1",
+                               size_label="auto", width=1024, height=1024))
+        self.assertEqual(self.request_json()["size"], "1024x1024")
+
+    async def test_non_official_relay_honors_tier_size_labels_while_official_keeps_wxh(self):
+        self.http.reply("POST", lambda url, kwargs: b64_reply())
+
+        await self.execute(endpoint(model="gpt-image-2.6-flare-1k", base_url="https://api.syuan.org/v1",
+                                    size_label="2k", width=1024, height=1024))
+        self.assertEqual(self.request_json()["size"], "2k")
+
+        self.http.calls.clear()
+        await self.execute(endpoint(model="gpt-image-1", base_url="https://api.openai.com/v1",
+                                    size_label="2k", width=1024, height=1024))
+        self.assertEqual(self.request_json()["size"], "1024x1024")
+
+    async def test_gpt_image_relay_retries_once_without_response_format_on_strict_400_rejection(self):
+        attempts = []
+
+        def responder(url, kwargs):
+            attempts.append(dict(kwargs.get("json", {})))
+            if len(attempts) == 1:
+                return FakeResponse(json.dumps({
+                    "error": {
+                        "message": "Unknown parameter: 'response_format'.",
+                        "type": "invalid_request_error",
+                        "param": "response_format",
+                        "code": "unknown_parameter",
+                    }
+                }).encode("utf-8"), status=400)
+            return b64_reply()
+
+        self.http.reply("POST", responder)
+        result = await self.execute(endpoint(
+            model="gpt-image-2.6-flare-1k",
+            base_url="https://api.syuan.org/v1",
+            response_format="b64_json",
+        ))
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(attempts[0].get("response_format"), "b64_json")
+        self.assertNotIn("response_format", attempts[1])
+        self.assertEqual(len(result.images), 1)
+
+    async def test_gpt_image_relay_edit_retries_once_without_response_format_on_strict_422(self):
+        form_attempts = []
+
+        def responder(url, kwargs):
+            form = kwargs["data"]
+            form_attempts.append(list(form.field_names()))
+            if len(form_attempts) == 1:
+                return FakeResponse(json.dumps({
+                    "error": {"message": "response_format is not supported", "param": "response_format"}
+                }).encode("utf-8"), status=422)
+            return b64_reply()
+
+        self.http.reply("POST", responder)
+        result = await self.execute(
+            endpoint(model="gpt-image-2.6-flare-1k", base_url="https://api.syuan.org/v1",
+                     response_format="b64_json"),
+            operation="edit",
+            references=[reference()],
+        )
+        self.assertEqual(len(form_attempts), 2)
+        self.assertIn("response_format", form_attempts[0])
+        self.assertNotIn("response_format", form_attempts[1])
+        self.assertEqual(len(result.images), 1)
+
+    async def test_gpt_image_relay_does_not_retry_unrelated_400_rejection(self):
+        from astrbot_host.native_extensions.image_native.output_routing import Rejected
+        self.http.reply("POST", lambda url, kwargs: FakeResponse(json.dumps({
+            "error": {"message": "Invalid size", "param": "size"}
+        }).encode("utf-8"), status=400))
+
+        with self.assertRaises(Rejected):
+            await self.execute(endpoint(
+                model="gpt-image-2.6-flare-1k",
+                base_url="https://api.syuan.org/v1",
+                response_format="b64_json",
+            ))
+        self.assertEqual(len(self.http.calls), 1)
+
 
 class GptImageProjectionTests(LegacyConfigurationFixture):
     """The dashboard sees the effective value; the file is not rewritten on read."""

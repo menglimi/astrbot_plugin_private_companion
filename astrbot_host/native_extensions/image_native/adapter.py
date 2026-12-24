@@ -323,6 +323,18 @@ class NativeImageProvider:
                     and (attempted[-1].get("scope") == "content"
                          or all(item.get("scope") == "content" or item.get("status") == 0 for item in attempted))):
                 return IMAGE_CONTENT_POLICY_DETAIL
+            # Never expose auth/billing/entitlement refusals (401/402/403) to the model.
+            # For non-auth endpoint parameter/path rejections (400/404/405/413/422),
+            # surface one bounded, strictly sanitized upstream reason so QQ/private
+            # replies can diagnose parameter mismatches without leaking secrets.
+            for item in attempted:
+                if item.get("scope") != "endpoint":
+                    continue
+                if item.get("status") not in {400, 404, 405, 413, 422}:
+                    continue
+                cleaned = sanitize_upstream_detail(item.get("detail"))
+                if cleaned:
+                    return cleaned
             return None
         if code not in {"nai_upstream_policy_blocked", "nai_request_rejected"}:
             return None

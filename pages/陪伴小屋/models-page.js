@@ -72,6 +72,7 @@ window.CompanionModelsPage = (() => {
     tts_provider_test_failed: "连接测试未通过，请核对地址、密钥、代理和模型参数。",
     tts_provider_test_unsupported: "该语音服务不支持连接自检，可继续使用测试合成验证。",
     tts_provider_unloaded: "语音服务尚未加载，请先启用并刷新宿主状态。",
+    tts_provider_changed: "语音服务在测试期间已变化，请刷新后重试。",
     laya_config_conflict: "Laya 配置已变化，请刷新后再保存。", laya_config_invalid: "Laya 配置未通过校验，请核对接入方式。",
     laya_config_unreadable: "Laya 配置无法读取，请检查插件数据目录。", laya_endpoint_missing: "远程或 OpenAI 兼容网关模式需要填写服务地址。",
     laya_endpoint_invalid: "Laya 服务地址必须是 HTTP(S) 地址。", laya_model_invalid: "Laya 检查点选择无效。",
@@ -4503,7 +4504,7 @@ window.CompanionModelsPage = (() => {
            <button type="button" class="button primary" data-tts-save ${v.ttsBusy ? "disabled" : ""}>保存语音服务配置</button>
            <button type="button" class="button" data-tts-clone ${v.ttsBusy ? "disabled" : ""}>克隆为${esc(voiceCurrent(v).n)}专用</button>
            <button type="button" class="button" data-tts-test ${v.ttsBusy || !item.loaded ? "disabled" : ""}>${v.ttsBusy && v.ttsTesting ? "测试中…" : "测试连接"}</button></div>
-         ${testResult ? `<div class="model-tts-test-result ${testResult.status === "ok" ? "ok" : "error"}"><b>${testResult.status === "ok" ? "连接测试通过" : "连接测试未通过"}</b><span>${esc(testResult.error || testResult.detail || "Provider 自检完成")}</span>${testResult.suggestion ? `<small>${esc(testResult.suggestion)}</small>` : ""}</div>` : ""}
+         ${testResult ? `<div class="model-tts-test-result ${testResult.status === "ok" ? "ok" : "error"}"><b>${testResult.status === "ok" ? "连接测试通过" : "连接测试未通过"}</b><span>${esc(testResult.error || testResult.detail || (testResult.code && errors[testResult.code]) || (testResult.status === "ok" ? "Provider 自检完成" : "连接测试未完成，请核对配置后重试。"))}</span>${testResult.suggestion ? `<small>${esc(testResult.suggestion)}</small>` : ""}</div>` : ""}
          <p class="model-note">新建或克隆后需启用。保存对所有会话生效。</p>` : ""}
     </div>`; }
 
@@ -4576,10 +4577,11 @@ window.CompanionModelsPage = (() => {
       if (!current(ticket, s)) return;
       v.ttsTestResults = {...(v.ttsTestResults || {}), [item.id]: result};
       v.bad = result.status !== "ok";
-      v.notice = result.status === "ok" ? "语音服务连接测试通过。" : (result.error || "语音服务连接测试未通过。");
+      v.notice = result.status === "ok" ? "语音服务连接测试通过。" : (result.error || (result.code && errors[result.code]) || "语音服务连接测试未通过。");
     } catch (err) { if (!current(ticket, s)) return;
-      v.ttsTestResults = {...(v.ttsTestResults || {}), [item.id]: {status: "unknown", code: err.code || err.message || ""}};
-      v.bad = true; v.notice = fail(err, "语音服务连接测试未完成。");
+      const errText = fail(err, "语音服务连接测试未完成。");
+      v.ttsTestResults = {...(v.ttsTestResults || {}), [item.id]: {status: "unknown", code: err.code || err.message || "", error: errText}};
+      v.bad = true; v.notice = errText;
     } finally { v.ttsBusy = false; v.ttsTesting = false; if (current(ticket, s)) render(); } }
 
   const VOICE_FB_ICONS = {
@@ -6291,7 +6293,7 @@ window.CompanionModelsPage = (() => {
       return "OpenAI 官方 GPT Image 始终采用服务端默认格式。保存时会清除已选的 b64_json。";
     }
     return imageModelFamily(item.model) === "gpt-image"
-      ? "留空使用服务端默认格式。选择 b64_json 会向兼容网关请求 Base64 图片。"
+      ? "留空使用服务端默认格式。选择 b64_json 会向兼容网关请求 Base64 图片（若中转站严格按 OpenAI 新版协议返回 400/422，请保持留空）。"
       : "留空使用服务端默认格式。可以读取 Base64 图片或图片 URL。";
   }
   const imageLegacyQualityNote = item => item.legacy_protocol_defaults && imageOfficialGptEndpoint(item)
@@ -6444,6 +6446,155 @@ window.CompanionModelsPage = (() => {
   const IMAGE_TEST_PENDING = new Set(["pending", "prepared", "dispatching"]);
   const IMAGE_TEST_TERMINAL = new Set(["succeeded", "failed", "stopped"]);
   const IMAGE_TEST_STORAGE = "companion-model-image-tests.v1";
+  const IMAGE_TEST_DIAG_MAX = 4;
+  const IMAGE_TEST_DIAG_DETAIL_MAX = 200;
+  const IMAGE_TEST_ERRORS = {
+    native_endpoint_rejected: "端点拒绝了生图请求",
+    native_endpoints_rejected: "已配置的生图端点均拒绝了请求",
+    backend_rate_limited: "触发服务商限流，请稍后再试",
+    backend_request_invalid: "请求参数或参考图配置不被该服务商接受",
+    backend_result_unconfirmed: "服务商未返回可确认结果，请核对原测试",
+    backend_result_failed: "上游异步生图任务执行失败",
+    backend_result_invalid: "服务商返回内容格式异常",
+    backend_response_too_large: "服务商返回图片体积超过安全上限",
+    backend_rejected: "生图后端拒绝了本次请求",
+    backend_image_url_invalid: "服务商返回的图片下载地址无效或被安全策略拦截",
+    native_endpoint_unconfigured: "该模型未启用或缺少接口地址与模型 ID",
+    native_backend_unconfigured: "尚未配置可用的生图后端",
+    native_endpoint_invalid: "生图端点配置无效",
+    unsupported_image_operation: "当前模型协议不支持该生图操作",
+    unsupported_image_platform: "暂不支持当前所选的生图协议",
+    unsupported_image_parameter: "当前模型不支持所填生图参数",
+    unsupported_image_characters: "当前后端不支持多角色定位参数",
+    comfyui_rejected: "ComfyUI 拒绝了工作流请求",
+    sd_webui_rejected: "SD WebUI 拒绝了生图请求",
+    comfyui_oom: "本地 ComfyUI 显存不足（CUDA OOM）",
+    comfyui_execution_failed: "本地 ComfyUI 工作流执行失败",
+    comfyui_execution_interrupted: "本地 ComfyUI 任务已被中断",
+    nai_plugin_unavailable: "NAI 生图插件当前不可用",
+    nai_generation_failed: "NAI 生图调用失败",
+    nai_generation_timed_out: "等待 NAI 生图结果超时",
+    nai_output_unavailable: "无法读取 NAI 生成的图片文件",
+    local_artifact_persist_failed: "图片已返回但写入本地目录失败",
+    image_authority_revoked: "生图测试授权已失效，请刷新页面后重试",
+    image_provider_stopped: "生图服务已停止，请重新连接后再试",
+    runtime_restarted: "服务重启导致测试中断，请核对原测试",
+    execution_interrupted: "生图测试被中断，结果待确认",
+    provider_generation_changed: "生图配置实例已更新，请核对或重试",
+    backend_missing_dispatch_fence: "生图调度状态异常，结果待确认",
+  };
+  const IMAGE_TEST_DIAG_REASONS = {
+    transport_error: "上游网络连接异常或请求超时",
+    upload_transport_error: "参考图上传阶段网络异常",
+    download_transport_error: "下载返回图片时网络异常",
+    download_http_error: "下载返回图片时服务端返回异常状态",
+    download_redirect_failed: "图片下载重定向次数过多或地址无效",
+    poll_transport_error: "轮询异步生图任务时网络中断",
+    task_failed: "上游异步生图任务执行失败",
+    task_status_unknown: "上游异步任务返回了无法识别的状态",
+    task_timeout: "等待上游异步生图任务超时",
+    reference_limit: "参考图数量超出当前模型上限",
+    endpoint_unavailable: "生图端点暂不可用",
+    unparsable_body: "服务商返回了非 JSON 响应内容（请核对接口路径与协议）",
+    image_entries_missing: "服务商返回 200 但未包含图片数据",
+    image_entry_invalid: "服务商返回的图片字段结构无法解析",
+    invalid_base64: "服务商返回的 Base64 图片数据无法解码",
+    image_entry_missing_data: "服务商返回项缺少图片地址或 Base64 内容",
+    image_failed: "服务商返回单图生成失败",
+  };
+  const IMAGE_TEST_DIAG_STAGES = { execute: "执行生图请求", persist: "保存本地结果" };
+  const redactImageDiagText = (value, maxChars = IMAGE_TEST_DIAG_DETAIL_MAX) => {
+    let text = String(value ?? "").replace(/[\u0000-\u001f\u007f-\u009f]+/g, " ").replace(/\s+/g, " ").trim();
+    if (!text) return "";
+    text = text
+      .replace(/\bBearer\s+[^\s,;'"&]+/gi, "Bearer ***")
+      .replace(/\b([a-z][a-z0-9+.-]*:\/\/)[^/?#\s@]+@/gi, "$1***@")
+      .replace(/\b(?:sk|pk|rk|key|token)[_-][A-Za-z0-9._-]{8,}\b/gi, "***")
+      .replace(/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{16,}\b/g, "***")
+      .replace(/\bAIza[0-9A-Za-z_-]{20,}\b/g, "***")
+      .replace(/\b(api[_-]?key|access[_-]?token|authorization|auth[_-]?token|secret|password|cookie)\s*([=:])\s*[^\s,;'"&]+/gi, "$1$2***");
+    if (text.length > maxChars) return text.slice(0, Math.max(1, maxChars - 1)).trimEnd() + "…";
+    return text;
+  };
+  function sanitizeImageDiagnostics(raw) {
+    if (!Array.isArray(raw) || !raw.length) return [];
+    const list = [];
+    for (const item of raw) {
+      if (list.length >= IMAGE_TEST_DIAG_MAX) break;
+      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+      const statusNum = Number(item.status);
+      const status = Number.isInteger(statusNum) && statusNum >= 0 && statusNum <= 599 ? statusNum : 0;
+      const reason = typeof item.reason === "string" ? item.reason.trim().slice(0, 64) : "";
+      const scope = typeof item.scope === "string" ? item.scope.trim().slice(0, 32) : "";
+      const retryRaw = typeof item.retry_after === "string" || typeof item.retry_after === "number"
+        ? String(item.retry_after).trim() : "";
+      const retry_after = /^\d{1,6}$/.test(retryRaw) ? retryRaw : "";
+      const detail = redactImageDiagText(item.detail, IMAGE_TEST_DIAG_DETAIL_MAX);
+      const stage = typeof item.stage === "string" ? item.stage.trim().slice(0, 32) : "";
+      const error_type = typeof item.error_type === "string" ? redactImageDiagText(item.error_type, 64) : "";
+      if (!status && !reason && !detail && !error_type) continue;
+      const entry = {status, reason, detail, scope, retry_after};
+      if (stage) entry.stage = stage;
+      if (error_type) entry.error_type = error_type;
+      list.push(entry);
+    }
+    return list;
+  }
+  function imageTestErrorText(code, fallback) {
+    const raw = String(code ?? "").trim();
+    if (!raw) return fallback;
+    if (IMAGE_TEST_ERRORS[raw]) return IMAGE_TEST_ERRORS[raw];
+    if (errors[raw]) return errors[raw];
+    if (CODE.test(raw)) return fallback;
+    return redactImageDiagText(raw, 160) || fallback;
+  }
+  function imageTestHttpCategory(diag) {
+    const status = Number(diag?.status) || 0;
+    if (status === 401) return "401 鉴权失败（请检查 API Key）";
+    if (status === 402) return "402 余额不足";
+    if (status === 403) return "403 无权访问该模型或分组";
+    if (status === 400 || status === 422) return `${status} 请求参数被拒（可检查返回格式/尺寸/协议）`;
+    if (status === 404) return "404 接口路径不存在";
+    if (status === 405) return "405 请求方法不被支持（请核对接口路径与协议）";
+    if (status === 408) return "408 上游请求超时";
+    if (status === 409) return "409 请求冲突，结果待确认";
+    if (status === 413) return "413 请求体过大（请检查提示词或图片体积）";
+    if (status === 429) return diag.retry_after ? `429 触发限流（建议 ${diag.retry_after} 秒后重试）` : "429 触发限流";
+    if (status >= 500 && status < 600) return `${status} 服务商临时异常`;
+    if (status > 0) return `HTTP ${status} 上游返回异常状态`;
+    if (diag?.reason && IMAGE_TEST_DIAG_REASONS[diag.reason]) return IMAGE_TEST_DIAG_REASONS[diag.reason];
+    if (diag?.stage === "persist") return "图片已返回但写入本地目录失败";
+    return "上游连接或响应异常";
+  }
+  function imageEndpointDiagMarkup(endpointId, test) {
+    if (!test || !["failed", "unknown"].includes(test.status)) return "";
+    const diagnostics = sanitizeImageDiagnostics(test.diagnostics);
+    if (!diagnostics.length) return "";
+    const toneClass = test.status === "failed" ? "is-err" : "is-warn";
+    const items = diagnostics.map(diag => {
+      const category = imageTestHttpCategory(diag);
+      const tags = [];
+      if (diag.scope === "content") tags.push("内容审核拦截");
+      else if (diag.scope === "account" && ![401, 402].includes(diag.status)) tags.push("账号或密钥受限");
+      else if (diag.scope === "rate" && diag.status !== 429) tags.push("触发限流");
+      if (diag.status === 0 && diag.reason && IMAGE_TEST_DIAG_REASONS[diag.reason] && diag.detail) {
+        tags.push("已脱敏详情");
+      }
+      const tagsMarkup = tags.length
+        ? `<span class="model-img-diag-tags">${tags.map(tag => `<span class="model-img-diag-tag">${esc(tag)}</span>`).join("")}</span>`
+        : "";
+      const fallbackMeta = !diag.detail && (diag.stage || diag.error_type)
+        ? [diag.stage ? `阶段：${IMAGE_TEST_DIAG_STAGES[diag.stage] || diag.stage}` : "",
+            diag.error_type ? `异常：${diag.error_type}` : ""].filter(Boolean).join(" · ")
+        : "";
+      const detailText = diag.detail || fallbackMeta;
+      const detailMarkup = detailText
+        ? `<div class="model-img-diag-detail"><span>${diag.detail ? "上游说明（已脱敏）：" : "异常详情："}</span><code>${esc(detailText)}</code></div>`
+        : "";
+      return `<div class="model-img-diag-item"><div class="model-img-diag-head"><strong>${esc(category)}</strong>${tagsMarkup}</div>${detailMarkup}</div>`;
+    }).join("");
+    return `<div class="model-img-diag-card ${toneClass}" data-img-endpoint-diag="${esc(endpointId)}" role="note" aria-label="生图测试诊断详情">${items}</div>`;
+  }
   const imageTestUnsettled = status => status === "unknown" || IMAGE_TEST_PENDING.has(status);
   const imageTestStorage = () => key ? `${IMAGE_TEST_STORAGE}:${key}` : "";
   const imageTestElapsed = test => test?.recheck && Number(test.elapsed_ms) < 50
@@ -6472,8 +6623,10 @@ window.CompanionModelsPage = (() => {
       const slot = i.endpointTestKeys?.[id];
       if (!slot || typeof slot.key !== "string" || !slot.key || slot.revision !== revision
           || !imageTestUnsettled(test?.status)) continue;
+      const diagnostics = sanitizeImageDiagnostics(test.diagnostics);
       records[id] = {revision: slot.revision, key: slot.key, status: test.status,
-        error: test.error || "", elapsed_ms: test.elapsed_ms};
+        error: test.error || "", elapsed_ms: test.elapsed_ms,
+        ...(diagnostics.length ? {diagnostics} : {})};
     }
     try {
       if (Object.keys(records).length) sessionStorage.setItem(storage, JSON.stringify(records));
@@ -6493,7 +6646,7 @@ window.CompanionModelsPage = (() => {
           || !record.key || !imageTestUnsettled(record.status) || i.endpointTests?.[id]) continue;
       (i.endpointTestKeys ||= {})[id] = {revision, key: record.key};
       (i.endpointTests ||= {})[id] = {status: record.status, error: record.error || "",
-        elapsed_ms: record.elapsed_ms, recheck: true};
+        elapsed_ms: record.elapsed_ms, diagnostics: sanitizeImageDiagnostics(record.diagnostics), recheck: true};
     }
     /* Drop entries that no longer match this revision or endpoint set. */
     imageTestPersist(i, storage);
@@ -6511,18 +6664,19 @@ window.CompanionModelsPage = (() => {
       const result = await api("POST", path + "/image/output/test",
         {endpoint_id: endpointId, operation_key: operationKey}, timeout);
       const status = imageEndpointTestStatus(result?.status);
+      const diagnostics = sanitizeImageDiagnostics(result?.diagnostics);
       /* prepared/dispatching are the same unsettled operation as pending;
          stopped means it never left the queue.  Anything unrecognised stays
          unknown: the request may already have reached the provider, and a
          fresh key would submit (and bill) a second generation. */
       i.endpointTests[endpointId] = status
-        ? {status, elapsed_ms: result.elapsed_ms, error: result.error || "", recheck}
-        : {status: "unknown", error: "返回状态无法识别，请核对原测试", recheck};
+        ? {status, elapsed_ms: result.elapsed_ms, error: result.error || "", diagnostics, recheck}
+        : {status: "unknown", error: "返回状态无法识别，请核对原测试", diagnostics, recheck};
     } catch (err) {
       /* A bridge timeout/transport failure is not an error state: the service
          may have accepted the request.  Keeping the same key makes the next
          click a read-only recheck instead of a second paid generation. */
-      i.endpointTests[endpointId] = {status: "unknown", recheck,
+      i.endpointTests[endpointId] = {status: "unknown", recheck, diagnostics: [],
         error: `${err?.code === "bridge_timeout" ? "请求可能已被受理" : "测试结果未确认"}，请核对原测试`};
     } finally {
       i.endpointTesting = null; imageTestPersist(i, storage);
@@ -6720,10 +6874,11 @@ window.CompanionModelsPage = (() => {
       const recheckable = !!test && imageTestUnsettled(test.status);
       const recheckMode = recheckable || (testing && !!test?.recheck);
       const testLabel = test?.status === "succeeded" ? `测试成功 · ${imageTestElapsed(test)}`
-        : test?.status === "failed" ? `生成失败 · ${test.error || "服务商拒绝请求"}`
-        : test?.status === "unknown" ? `结果未知 · ${test.error || "请核对原测试"}`
+        : test?.status === "failed" ? `生成失败 · ${imageTestErrorText(test.error, "服务商拒绝请求")}`
+        : test?.status === "unknown" ? `结果未知 · ${imageTestErrorText(test.error, "请核对原测试")}`
         : test?.status === "pending" ? "请求已提交，结果待确认 · 请核对原测试"
         : test?.status === "stopped" ? "测试已中断 · 未发出生成请求，可重新测试" : "";
+      const testDiagMarkup = imageEndpointDiagMarkup(item.id, test);
       const testDisabled = disabled || imageConfigDirty(i) || !config.enabled || !item.enabled ||
         ["bailian", "modelscope", "gemini"].includes(imageEffectivePlatform(item));
       const connectionFields = imageEndpointConnectionFields(i, item, base, disabled);
@@ -6734,6 +6889,10 @@ window.CompanionModelsPage = (() => {
         : [["", "服务端默认（不发送）"], ["auto", "自动"], ["low", "低"], ["medium", "中"], ["high", "高"], ["standard", "标准（dall-e 专用）"], ["hd", "高清（dall-e 专用）"]];
       const sizeLabelHelp = xaiProtocol
         ? "xAI 可填 1k、1.5k、2k 控制分辨率；宽高用于换算 aspect_ratio，画布不能整除时不发送尺寸参数。"
+        : imageModelFamily(item.model) === "gpt-image" && ["openai", "openrouter"].includes(effectivePlatform)
+        ? (imageOfficialGptEndpoint(item)
+          ? "GPT Image 支持填 auto 由服务端自适应尺寸；未指定比例时优先发送 auto，其余按下方宽高发送。"
+          : "兼容中转支持填 auto 或 1k/2k/4k 等尺寸标签；未指定比例时优先保留标签，其余按下方宽高发送。")
         : "服务商接受标签时保留原值；宽高用于通用协议";
       const referenceHelp = xaiProtocol
         ? "0 = 仅文生图；xAI 改图最多 5 张参考图。"
@@ -6745,7 +6904,7 @@ window.CompanionModelsPage = (() => {
       const support = imageRouteAvailable(config, ref, imageCurrentOperation(i));
       return `<article class="model-img-route" data-img-route-card="${esc(ref)}" style="--route-tone:${tone}"><header><span class="model-img-priority">${index + 1}</span><div class="model-img-route-title"><span class="model-img-route-name-wrap" title="点击修改模型显示名称；留空时显示模型 ID"><input type="text" class="model-img-route-name" data-img-config-field="${base}.name" value="${esc(item.name || "")}" maxlength="240" placeholder="${esc(imageEndpointLabel(item, "自定义名称"))}" aria-label="自定义模型名称"${disabled ? " disabled" : ""}><i data-lucide="pencil" aria-hidden="true"></i></span><div class="model-img-route-meta"><span class="model-img-route-id" title="${esc(item.model || "")}">${esc(item.model || "未设置模型 ID")}</span><span class="model-img-route-kind">${esc(IMAGE_PLATFORMS[item.platform] || "自动识别")}</span><span class="model-img-route-host" title="${esc(item.base_url || "")}">${esc(imageRouteHost(item.base_url))}</span></div></div><span class="model-img-route-support ${imageRouteSupportTone(support)}">${esc(support)}</span>${controls}</header>
         <details class="model-img-route-details"${expanded ? " open" : ""}>${imageRouteToggle(ref, expanded, "连接、测试与生图参数")}
-        <div class="model-img-endpoint-test"><button type="button" class="button small" data-img-endpoint-test="${esc(item.id)}" title="${recheckMode ? "核对同一次测试，不会再次提交生成请求" : "真实生成一张图片，可能产生费用"}"${testDisabled ? " disabled" : ""}>${testing ? (test?.recheck ? "核对中…" : "生成中…") : recheckable ? "核对原测试" : "生成测试图"}</button><span role="status" data-state="${esc(test?.status || "")}">${esc(testLabel)}</span></div>
+        <div class="model-img-endpoint-test"><button type="button" class="button small" data-img-endpoint-test="${esc(item.id)}" title="${recheckMode ? "核对同一次测试，不会再次提交生成请求" : "真实生成一张图片，可能产生费用"}"${testDisabled ? " disabled" : ""}>${testing ? (test?.recheck ? "核对中…" : "生成中…") : recheckable ? "核对原测试" : "生成测试图"}</button><span role="status" data-state="${esc(test?.status || "")}">${esc(testLabel)}</span></div>${testDiagMarkup}
         <fieldset class="model-schema-group"><legend>连接</legend><div class="model-img-route-grid">${connectionFields}</div></fieldset>
         <fieldset class="model-schema-group"><legend>生图参数</legend><div class="model-img-route-grid">${modelFields}</div></fieldset><div class="model-img-route-delete"><button type="button" class="button small danger" data-img-endpoint-remove="${esc(item.id)}"${disabled ? " disabled" : ""}>删除此模型</button></div></details></article>`;
     }
