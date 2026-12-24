@@ -35,14 +35,18 @@ from companion_v2.relationships.emotion_event_bridge import (
 )
 from .content_access import CONTENT_EXTENSION, content_authorization_status
 from .extension_access import (
+    ServiceGrants,
     WindowGrants,
     plugin_active,
     read_cottage_ui_theme,
 )
 from companion_v2.execution.models import TaskError
 from .extension_bus import (
+    ALLOWED_CAPABILITY_SLOTS,
     ALLOWED_EXTENSION_DATA_CAPABILITIES,
     ALLOWED_PROACTIVE_URGENCIES,
+    ALLOWED_SERVICE_TYPES,
+    CAPABILITY_PANEL_PROTOCOL_VERSION,
     CEP_PROTOCOL_VERSION,
     CEP_V1_PROTOCOL_VERSION,
     CEP_V2_PROTOCOL_VERSION,
@@ -65,6 +69,7 @@ from .extension_bus import (
     EXTERNAL_STATE_PROTOCOL_VERSION,
     FORBIDDEN_EXTERNAL_PROACTIVE_URGENCIES,
     GAME_SESSION_PROTOCOL_VERSION,
+    SERVICE_PROVIDER_PROTOCOL_VERSION,
     SUPPORTED_CEP_VERSIONS,
     desensitize_for_group,
     extension_bus_for,
@@ -451,6 +456,8 @@ class UnifiedCompanionExtensionAPI:
     external_proactive_api_version = EXTERNAL_PROACTIVE_PROTOCOL_VERSION
     game_session_api_version = GAME_SESSION_PROTOCOL_VERSION
     artifact_read_api_version = EXTENSION_ARTIFACT_PROTOCOL_VERSION
+    capability_panel_api_version = CAPABILITY_PANEL_PROTOCOL_VERSION
+    service_provider_api_version = SERVICE_PROVIDER_PROTOCOL_VERSION
 
     def __init__(self, controller, *, claim=False, host_grant_authority=None):
         self.controller = controller
@@ -872,6 +879,7 @@ class UnifiedCompanionExtensionAPI:
         authorized_roles=(),
         authorized_windows=(),
         plugin_id: str = "",
+        display_name: str = "",
         plugin: Any = None,
         enabled: bool = True,
         is_active=None,
@@ -901,12 +909,224 @@ class UnifiedCompanionExtensionAPI:
             authorized_roles=authorized_roles,
             authorized_windows=authorized_windows,
             plugin_id=plugin_id,
+            display_name=display_name,
             plugin=plugin,
             enabled=enabled,
             is_active=is_active,
             extension_token=extension_token,
             grant_authority=host_grant_authority,
         )
+
+    # CEP v2: companion.capability-panel.v1 & companion.service-provider.v1
+    def _verify_live_plugin(self, plugin_id: str, plugin: Any) -> bool:
+        return plugin_active(self.controller, plugin_id, plugin)
+
+    def register_capability_panel(
+        self,
+        panel_id: str,
+        *,
+        plugin_id: str,
+        plugin: Any,
+        slot: str,
+        secondary_slots=(),
+        title: str,
+        subtitle: str = "",
+        icon: str = "puzzle",
+        priority: int = 50,
+        is_active=None,
+        get_status=None,
+        settings_schema=None,
+        update_settings=None,
+        actions=None,
+        run_action=None,
+        service_types=(),
+        config_route: str = "/#/extension/plugins",
+    ) -> str:
+        if getattr(self.controller, "_terminated", False):
+            raise ValueError("extension host is stopped")
+        if not plugin_active(self.controller, plugin_id, plugin):
+            raise PermissionError("extension_instance_mismatch")
+        return self._extension_bus.register_capability_panel(
+            panel_id,
+            plugin_id=plugin_id,
+            plugin=plugin,
+            slot=slot,
+            secondary_slots=secondary_slots,
+            title=title,
+            subtitle=subtitle,
+            icon=icon,
+            priority=priority,
+            is_active=is_active,
+            get_status=get_status,
+            settings_schema=settings_schema,
+            update_settings=update_settings,
+            actions=actions,
+            run_action=run_action,
+            service_types=service_types,
+            config_route=config_route,
+            plugin_verifier=self._verify_live_plugin,
+        )
+
+    def unregister_capability_panel(self, token_or_id: str) -> bool:
+        return self._extension_bus.unregister_capability_panel(token_or_id)
+
+    def list_capability_panels(self, slot: str | None = None) -> list[dict[str, Any]]:
+        if getattr(self.controller, "_terminated", False):
+            return []
+        return self._extension_bus.list_capability_panels(slot)
+
+    async def collect_capability_panels(
+        self,
+        slot: str | None = None,
+        *,
+        force_refresh: bool = False,
+    ) -> list[dict[str, Any]]:
+        if getattr(self.controller, "_terminated", False) or not self._extension_bus.capability_panels.has_panels():
+            return []
+        grants = ServiceGrants(self)
+        return await self._extension_bus.collect_capability_panels(
+            slot,
+            force_refresh=force_refresh,
+            services_lookup=grants.services_for_panel,
+        )
+
+    async def apply_capability_panel_settings(
+        self,
+        panel_id: str,
+        *,
+        revision: str,
+        changes: dict[str, Any],
+    ) -> dict[str, Any]:
+        if getattr(self.controller, "_terminated", False):
+            raise ValueError("extension host is stopped")
+        grants = ServiceGrants(self)
+        return await self._extension_bus.capability_panels.apply_settings(
+            panel_id,
+            revision=revision,
+            changes=changes,
+            services_lookup=grants.services_for_panel,
+        )
+
+    async def execute_capability_panel_action(
+        self,
+        panel_id: str,
+        action_id: str,
+    ) -> dict[str, Any]:
+        if getattr(self.controller, "_terminated", False):
+            raise ValueError("extension host is stopped")
+        grants = ServiceGrants(self)
+        return await self._extension_bus.capability_panels.execute_action(
+            panel_id,
+            action_id,
+            services_lookup=grants.services_for_panel,
+        )
+
+    def register_service_provider(
+        self,
+        service_type: str,
+        provider_id: str,
+        *,
+        plugin_id: str,
+        plugin: Any,
+        display_name: str = "",
+        handler,
+        priority: int = 50,
+        timeout_seconds: float = 12.0,
+        is_active=None,
+        metadata=None,
+    ) -> str:
+        if getattr(self.controller, "_terminated", False):
+            raise ValueError("extension host is stopped")
+        if not plugin_active(self.controller, plugin_id, plugin):
+            raise PermissionError("extension_instance_mismatch")
+        return self._extension_bus.register_service_provider(
+            service_type,
+            provider_id,
+            plugin_id=plugin_id,
+            plugin=plugin,
+            display_name=display_name,
+            handler=handler,
+            priority=priority,
+            timeout_seconds=timeout_seconds,
+            is_active=is_active,
+            metadata=metadata,
+            plugin_verifier=self._verify_live_plugin,
+        )
+
+    def unregister_service_provider(self, token_or_id: str) -> bool:
+        return self._extension_bus.unregister_service_provider(token_or_id)
+
+    def list_service_providers(self, service_type: str | None = None) -> list[dict[str, Any]]:
+        if getattr(self.controller, "_terminated", False):
+            return []
+        return ServiceGrants(self).list_services(service_type)
+
+    async def invoke_service_provider(
+        self,
+        service_type: str,
+        request: dict[str, Any],
+        *,
+        timeout_seconds: float | None = None,
+    ) -> dict[str, Any] | None:
+        if (
+            getattr(self.controller, "_terminated", False)
+            or not self._extension_bus.service_providers.has_providers(service_type)
+        ):
+            return None
+        grants = ServiceGrants(self)
+        return await self._extension_bus.invoke_service_provider(
+            service_type,
+            request,
+            enabled_checker=grants.is_service_enabled,
+            timeout_seconds=timeout_seconds,
+        )
+
+    async def notify_cep_ready(self, *, timeout_seconds: float = 5.0) -> dict[str, int]:
+        """Notify activated Stars implementing duck-typed ``on_companion_cep_ready(api)``."""
+        import asyncio
+
+        if getattr(self.controller, "_terminated", False) or not self.is_live():
+            return {"notified": 0, "failed": 0}
+        ctx = getattr(self.controller, "context", None)
+        getter = getattr(ctx, "get_all_stars", None) if ctx is not None else None
+        if not callable(getter):
+            return {"notified": 0, "failed": 0}
+        try:
+            stars = list(getter() or ())
+        except Exception:
+            return {"notified": 0, "failed": 0}
+
+        notified = 0
+        failed = 0
+        seen: set[int] = set()
+        bound_timeout = max(0.5, min(10.0, float(timeout_seconds)))
+        for star in stars:
+            if getattr(star, "activated", False) is not True:
+                continue
+            star_cls = getattr(star, "star_cls", None)
+            if star_cls is None or star_cls is self.controller or getattr(star_cls, "extension_api", None) is self:
+                continue
+            marker = id(star_cls)
+            if marker in seen:
+                continue
+            seen.add(marker)
+            hook = getattr(star_cls, "on_companion_cep_ready", None)
+            if not callable(hook):
+                continue
+            try:
+                outcome = hook(self)
+                if inspect.isawaitable(outcome):
+                    await asyncio.wait_for(outcome, timeout=bound_timeout)
+                notified += 1
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                failed += 1
+                logger.warning(
+                    "[CEP v2] on_companion_cep_ready failed error=%s",
+                    type(exc).__name__,
+                )
+        return {"notified": notified, "failed": failed}
 
     def unregister_extension(
         self,
@@ -3444,6 +3664,8 @@ class UnifiedCompanionExtensionAPI:
             "external_proactive": self.external_proactive_api_version,
             "game_session": self.game_session_api_version,
             "artifact_read": self.artifact_read_api_version,
+            "capability_panels": self.capability_panel_api_version,
+            "service_providers": self.service_provider_api_version,
         }
         legacy_primitives = [
             "context_providers",
@@ -3465,6 +3687,8 @@ class UnifiedCompanionExtensionAPI:
             "cep_v2_version": getattr(bus, "protocol_version", CEP_PROTOCOL_VERSION),
             "supported_cep_versions": list(getattr(bus, "supported_protocol_versions", SUPPORTED_CEP_VERSIONS)),
             "extension_data_capabilities": sorted(ALLOWED_EXTENSION_DATA_CAPABILITIES),
+            "capability_panel_slots": sorted(ALLOWED_CAPABILITY_SLOTS),
+            "service_provider_types": sorted(ALLOWED_SERVICE_TYPES),
             **protocols,
             "protocols": dict(protocols),
             "cep_primitives": legacy_primitives,
@@ -3485,6 +3709,12 @@ class UnifiedCompanionExtensionAPI:
                 "submit_proactive_signal",
                 "register_proactive_ability",
                 "get_role_public_identity",
+                "register_capability_panel",
+                "unregister_capability_panel",
+                "register_service_provider",
+                "unregister_service_provider",
+                "invoke_service_provider",
+                "cep_ready_hook",
                 "notify_mobile_game_event",
             ],
         }

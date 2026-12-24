@@ -2146,6 +2146,18 @@ class PrivateCompanionV2StagingPlugin(Star):
         from .astrbot_host.astrbot_compat import ensure_dashboard_registration
 
         ensure_dashboard_registration(self)
+        extension_api = getattr(self, "extension_api", None)
+        if extension_api is not None:
+            try:
+                extension_api.extension_bus.bind_loop(asyncio.get_running_loop())
+            except Exception:
+                pass
+            notify_ready = getattr(extension_api, "notify_cep_ready", None)
+            if callable(notify_ready):
+                try:
+                    await notify_ready()
+                except Exception:
+                    logger.warning("[CompanionV2] CEP v2 就绪通知派发失败", exc_info=True)
         self._private_debounce_manager()
         dsh_options = self.config.get("dsh_tasks", {})
         if isinstance(dsh_options, dict) and dsh_options.get("enabled") is True and self._dsh_tasks is None:
