@@ -156,6 +156,8 @@ QQ_REACTION_CHOICES = frozenset({"thinking", "ok", "thumbs_up", "celebrate", "su
 PRIVATE_CLOSING_CHOICES = frozenset({"continue_chat", "natural_close", "soft_ack_close"})
 FOLLOWUP_RELATION_CHOICES = frozenset({"supplement", "new_topic", "closing_ack"})
 GROUP_REPEAT_WORTHY_CHOICES = frozenset({"join_meme", "interrupt_playful", "skip_serious"})
+GROUP_REPEAT_BURST_KIND_CHOICES = frozenset({"playful_meme", "celebration_blessing", "serious_or_notice"})
+GROUP_REPEAT_MEDIA_CHOICE_CHOICES = frozenset({"text", "image"})
 
 
 # ---- Canonical HeadSpec registry -------------------------------------------
@@ -230,6 +232,18 @@ HEAD_SPECS: dict[str, HeadSpec] = {
     "qq_reaction_emoji": HeadSpec("qq_reaction_emoji", ("thinking", "ok", "thumbs_up", "celebrate", "surprised", "smile", "skip"), "thinking", "Pre-reply QQ emoji"),
     "followup_relation": HeadSpec("followup_relation", ("supplement", "new_topic", "closing_ack"), "supplement", "In-flight followup relation"),
     "group_repeat_worthy": HeadSpec("group_repeat_worthy", ("join_meme", "interrupt_playful", "skip_serious"), "join_meme", "Group repeat meme worthiness"),
+    "group_repeat_burst_kind": HeadSpec(
+        "group_repeat_burst_kind",
+        ("playful_meme", "celebration_blessing", "serious_or_notice"),
+        "playful_meme",
+        "Group repeat burst social kind (zero-lexicon celebration/serious etiquette guard)",
+    ),
+    "group_repeat_media_choice": HeadSpec(
+        "group_repeat_media_choice",
+        ("text", "image"),
+        "text",
+        "Group repeat mixed strategy text vs image selection",
+    ),
 }
 
 _CLOSING_STANDALONE_TO_BUNDLE = {
@@ -353,6 +367,8 @@ __all__ = [
     "AFFECT_INTERACTION_CUE_CHOICES",
     "FOLLOWUP_RELATION_CHOICES",
     "GROUP_MOOD_CHOICES",
+    "GROUP_REPEAT_BURST_KIND_CHOICES",
+    "GROUP_REPEAT_MEDIA_CHOICE_CHOICES",
     "GROUP_REPEAT_WORTHY_CHOICES",
     "HARASSMENT_TRIAGE_CHOICES",
     "HEAD_SPECS",

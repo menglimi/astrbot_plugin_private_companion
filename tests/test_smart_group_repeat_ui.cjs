@@ -22,6 +22,9 @@ const REPEAT_SETTINGS = {
   enable_group_repeat_follow: true,
   group_repeat_count_distinct_users_only: false,
   group_repeat_trigger_threshold: 4,
+  group_repeat_decision_engine: 'probability',
+  group_repeat_laya_confidence_threshold: 0.60,
+  group_repeat_interrupt_cooldown_minutes: 5,
   group_repeat_follow_probability: 0.18,
   group_repeat_interrupt_probability: 0.10,
   group_repeat_interrupt_probability_step: 0.12,
@@ -35,6 +38,8 @@ const REPEAT_SETTINGS = {
   group_repeat_interrupt_prewarm_enabled: true,
   group_repeat_interrupt_cancel_after_other_msgs: 2,
   group_repeat_interrupt_quote_on_interleave: true,
+  group_repeat_interrupt_images: '[]',
+  group_repeat_interrupt_media_strategy: 'image_only',
   group_repeat_interrupt_image_path: '',
 };
 
@@ -42,6 +47,9 @@ const REPEAT_FIELDS = {
   enable_group_repeat_follow: {kind: 'boolean', default: true, apply_mode: 'immediate', editable_layers: ['role', 'window']},
   group_repeat_count_distinct_users_only: {kind: 'boolean', default: false, apply_mode: 'immediate', editable_layers: ['role', 'window']},
   group_repeat_trigger_threshold: {kind: 'integer', default: 4, minimum: 3, maximum: 20, apply_mode: 'immediate', editable_layers: ['role', 'window']},
+  group_repeat_decision_engine: {kind: 'text', default: 'probability', apply_mode: 'immediate', editable_layers: ['role', 'window']},
+  group_repeat_laya_confidence_threshold: {kind: 'weight', default: 0.60, minimum: 0.30, maximum: 0.95, decimal_places: 2, apply_mode: 'immediate', editable_layers: ['role', 'window']},
+  group_repeat_interrupt_cooldown_minutes: {kind: 'integer', default: 5, minimum: 0, maximum: 60, apply_mode: 'immediate', editable_layers: ['role', 'window']},
   group_repeat_follow_probability: {kind: 'probability', default: 0.18, minimum: 0, maximum: 1, decimal_places: 2, apply_mode: 'immediate', editable_layers: ['role', 'window']},
   group_repeat_interrupt_probability: {kind: 'probability', default: 0.10, minimum: 0, maximum: 1, decimal_places: 2, apply_mode: 'immediate', editable_layers: ['role', 'window']},
   group_repeat_interrupt_probability_step: {kind: 'probability', default: 0.12, minimum: 0, maximum: 1, decimal_places: 2, apply_mode: 'immediate', editable_layers: ['role', 'window']},
@@ -55,6 +63,8 @@ const REPEAT_FIELDS = {
   group_repeat_interrupt_prewarm_enabled: {kind: 'boolean', default: true, apply_mode: 'immediate', editable_layers: ['role', 'window']},
   group_repeat_interrupt_cancel_after_other_msgs: {kind: 'integer', default: 2, minimum: 0, maximum: 10, apply_mode: 'immediate', editable_layers: ['role', 'window']},
   group_repeat_interrupt_quote_on_interleave: {kind: 'boolean', default: true, apply_mode: 'immediate', editable_layers: ['role', 'window']},
+  group_repeat_interrupt_images: {kind: 'text', default: '[]', maximum_chars: 16384, apply_mode: 'immediate', editable_layers: ['role', 'window']},
+  group_repeat_interrupt_media_strategy: {kind: 'text', default: 'image_only', apply_mode: 'immediate', editable_layers: ['role', 'window']},
   group_repeat_interrupt_image_path: {kind: 'text', default: '', apply_mode: 'immediate', editable_layers: ['role', 'window']},
 };
 
@@ -230,8 +240,8 @@ test('hybrid and llm modes reveal model picker, thinking effort, step=0.5 timeou
       assert.doesNotMatch(match[0], /\bhidden\b/, `${field} should be visible in ${mode} mode`);
     }
 
-    // Provider picker includes default follow option + loaded AstrBot chat providers
-    assert.match(html, /跟随默认（快聊 → 戳一戳 → 主对话）/);
+    // Provider picker includes shortened mobile-safe default follow option + loaded AstrBot chat providers
+    assert.match(html, /跟随默认（快聊\/戳一戳\/主聊）/);
     assert.match(html, /gemini-fast（gemini-2\.5-flash）/);
     assert.match(html, /deepseek-v3/);
 
@@ -545,4 +555,69 @@ test('models-page 功能模型 renders 群复读打断模型 and syncs bidirecti
 
   windowObj.CompanionModelsPage.unmount();
   wbEditor.unmount?.();
+});
+
+test('Wave 7 Group Repeat v2 UI: laya_only hides 3 probability fields, gallery shows thumbnails & media_strategy, legacy path folds cleanly', async () => {
+  // 1. laya_only hides all 3 legacy probability fields & shows Laya confidence threshold; empty gallery hides media_strategy
+  const envLaya = mountRepeatEditor();
+  await envLaya.resolveLoad({
+    settings: {
+      group_repeat_decision_engine: 'laya_only',
+      group_repeat_laya_confidence_threshold: 0.65,
+      group_repeat_interrupt_cooldown_minutes: 8,
+      group_repeat_interrupt_images: '[]',
+      group_repeat_interrupt_image_path: '',
+    },
+  });
+  const htmlLaya = envLaya.getHtml();
+  for (const probField of [
+    'group_repeat_follow_probability',
+    'group_repeat_interrupt_probability',
+    'group_repeat_interrupt_probability_step',
+  ]) {
+    assert.match(htmlLaya, new RegExp(`data-wb-row="${probField}"[^>]*hidden`), `${probField} must be hidden in laya_only`);
+  }
+  const confRow = htmlLaya.match(/<div class="wb-field[^"]*" data-wb-row="group_repeat_laya_confidence_threshold"[^>]*>/);
+  assert.ok(confRow && !/\bhidden\b/.test(confRow[0]), 'confidence threshold must be visible in laya_only');
+  assert.match(htmlLaya, /data-wb-row="group_repeat_interrupt_media_strategy"[^>]*hidden/, 'media strategy hides when 0 images configured');
+  assert.match(htmlLaya, /data-wb-gallery="group_repeat_interrupt_images"/);
+  assert.match(htmlLaya, /上传图片/);
+  assert.match(htmlLaya, /从表情包库挑选/);
+  assert.match(htmlLaya, /<details class="wb-legacy-path-fold"[^>]*>/);
+  assert.match(htmlLaya, /手动填写本机路径（兼容旧配置）/);
+
+  // 2. Populated gallery reveals thumbnails, label inputs, remove button & 3-segment media_strategy!
+  const envGallery = mountRepeatEditor();
+  await envGallery.resolveLoad({
+    settings: {
+      group_repeat_decision_engine: 'auto_jev',
+      group_repeat_interrupt_images: JSON.stringify([
+        {id: 'upload:a.png', path: 'E:/data/a.png', source: 'upload', label: '猫猫无语'},
+        {id: 'sticker:s1', path: 'sticker:s1', source: 'sticker', label: '叉腰'},
+      ]),
+      group_repeat_interrupt_media_strategy: 'mixed',
+    },
+  });
+  const htmlGal = envGallery.getHtml();
+  const stratRow = htmlGal.match(/<div class="wb-field[^"]*" data-wb-row="group_repeat_interrupt_media_strategy"[^>]*>/);
+  assert.ok(stratRow && !/\bhidden\b/.test(stratRow[0]), 'media strategy must be visible when >= 1 gallery image exists');
+  assert.match(htmlGal, /仅发打断图/);
+  assert.match(htmlGal, /图文随机混发/);
+  assert.match(htmlGal, /先字后图连击/);
+  assert.match(htmlGal, /2 \/ 10 张/);
+  assert.match(htmlGal, /猫猫无语/);
+  assert.match(htmlGal, /data-wb-gallery-remove="group_repeat_interrupt_images"/);
+});
+
+test('Wave 7 Group Repeat v2: Laya Control Center & 灵动升级 expose decision_engine, confidence_threshold, and cooldown_minutes', () => {
+  const layaSrc = readPage('laya-control-center.js');
+  // Laya Control Center wires all 3 fields for bi-directional group_participation sync
+  assert.match(layaSrc, /"group_repeat_decision_engine":\s*Object\.freeze/);
+  assert.match(layaSrc, /id:\s*"group_repeat_laya_confidence_threshold"/);
+  assert.match(layaSrc, /id:\s*"group_repeat_interrupt_cooldown_minutes"/);
+  assert.match(layaSrc, /emitConfigChanged\(\{[\s\S]*?domain:\s*"group_participation"/);
+  // 灵动升级 exposes all 3 optional settings cleanly
+  assert.match(presetSrc, /group_repeat_decision_engine.*auto_jev/);
+  assert.match(presetSrc, /group_repeat_laya_confidence_threshold.*0\.6/);
+  assert.match(presetSrc, /group_repeat_interrupt_cooldown_minutes/);
 });

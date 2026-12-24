@@ -474,15 +474,35 @@ window.CompanionDecisionPage = (() => {
     const atmosphere = ["enable_group_mood_detection", "enable_group_roleplay_strength",
       "enable_group_moments", "enable_group_moment_portrait"].filter(key => on(g, key)).length;
     const repeatModeLabels = {pool: "多句轮换", llm: "人设即兴", hybrid: "混合模式"};
+    const repeatEngineLabels = {probability: "固定概率", auto_jev: "自动优先 Laya", laya_only: "仅 Laya 语义"};
     const repeatModeText = g.group_repeat_interrupt_mode
       ? (repeatModeLabels[g.group_repeat_interrupt_mode] || g.group_repeat_interrupt_mode)
+      : "";
+    const repeatEngineText = g.group_repeat_decision_engine && g.group_repeat_decision_engine !== "probability"
+      ? (repeatEngineLabels[g.group_repeat_decision_engine] || g.group_repeat_decision_engine)
       : "";
     const repeatQuoteCount = typeof g.group_repeat_interrupt_text === "string"
       ? g.group_repeat_interrupt_text.split(/\r?\n/).map(line => line.trim()).filter(Boolean).length
       : 0;
-    const repeatDetailSuffix = repeatModeText || repeatQuoteCount
-      ? ` · ${repeatModeText || "多句轮换"}${repeatQuoteCount ? `（${repeatQuoteCount} 句）` : ""}`
-      : "";
+    let repeatImageCount = 0;
+    if (Array.isArray(g.group_repeat_interrupt_images)) {
+      repeatImageCount = g.group_repeat_interrupt_images.length;
+    } else if (typeof g.group_repeat_interrupt_images === "string" && g.group_repeat_interrupt_images.trim() && g.group_repeat_interrupt_images.trim() !== "[]") {
+      try {
+        const parsedImgs = JSON.parse(g.group_repeat_interrupt_images);
+        if (Array.isArray(parsedImgs)) repeatImageCount = parsedImgs.length;
+      } catch {}
+    }
+    if (!repeatImageCount && typeof g.group_repeat_interrupt_image_path === "string" && g.group_repeat_interrupt_image_path.trim()) {
+      repeatImageCount = 1;
+    }
+    const repeatDetailParts = [];
+    if (repeatEngineText) repeatDetailParts.push(repeatEngineText);
+    if (repeatModeText || repeatQuoteCount) {
+      repeatDetailParts.push(`${repeatModeText || "多句轮换"}${repeatQuoteCount ? `（${repeatQuoteCount} 句）` : ""}`);
+    }
+    if (repeatImageCount) repeatDetailParts.push(`${repeatImageCount} 张打断图`);
+    const repeatDetailSuffix = repeatDetailParts.length ? ` · ${repeatDetailParts.join(" · ")}` : "";
     /* 四张卡各自的来源（与配置分区声明一致）：话题线、氛围、复读来自角色层
        默认挂载点；主动插话整段挂在本群窗口挂载点（那里只上报 5 个插话键）。 */
     return `${groupMasterCardMarkup()}
@@ -566,6 +586,7 @@ window.CompanionDecisionPage = (() => {
           onSaved: () => {
             if (harassment.endpoint && harassmentApplies()) void loadHarassment();
             void window.CompanionReplyPage?.state?.instance?.refresh?.();
+            void root?.querySelector?.("#groupParticipationConfigWorkspace")?.companionConfigEditor?.refresh?.({force: true, quiet: true});
           },
         });
       }

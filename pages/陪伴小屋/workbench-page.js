@@ -518,6 +518,49 @@ window.CompanionWorkbench = (() => {
       return pairs.every(Boolean) ? pairs : null;
     } catch { return null; }
   };
+  const parseRepeatImageGallery = value => {
+    if (Array.isArray(value)) {
+      return value.filter(item => item && typeof item === "object" && typeof item.path === "string" && item.path.trim())
+        .map((item, idx) => ({
+          id: String(item.id || `img-${idx}`).trim(),
+          path: String(item.path).trim(),
+          source: ["upload", "sticker", "manual"].includes(item.source) ? item.source : "upload",
+          label: typeof item.label === "string" ? item.label.slice(0, 60) : "",
+        }));
+    }
+    const text = String(value ?? "").trim();
+    if (!text || text === "[]") return [];
+    try {
+      const parsed = JSON.parse(text);
+      return Array.isArray(parsed) ? parseRepeatImageGallery(parsed) : [];
+    } catch {
+      return [];
+    }
+  };
+  const serializeRepeatImageGallery = items => JSON.stringify(
+    (Array.isArray(items) ? items : []).map(item => ({
+      id: String(item.id || "").trim(),
+      path: String(item.path || "").trim(),
+      source: ["upload", "sticker", "manual"].includes(item.source) ? item.source : "upload",
+      label: typeof item.label === "string" ? item.label.trim().slice(0, 60) : "",
+    })).filter(item => item.id && item.path)
+  );
+  const matchesVisibleWhenRule = (visibleWhen, draft) => {
+    if (!visibleWhen) return true;
+    if (typeof visibleWhen === "function") {
+      try { return Boolean(visibleWhen(draft)); } catch { return true; }
+    }
+    return Object.entries(visibleWhen).every(([field, expected]) => {
+      if (expected === "__has_repeat_interrupt_image__") {
+        return parseRepeatImageGallery(draft?.group_repeat_interrupt_images).length > 0
+          || (typeof draft?.group_repeat_interrupt_image_path === "string"
+              && draft.group_repeat_interrupt_image_path.trim().length > 0);
+      }
+      return Array.isArray(expected)
+        ? expected.includes(draft?.[field])
+        : draft?.[field] === expected;
+    });
+  };
   const COMPONENT_ORDER = ["voice", "at", "text", "face", "image"];
   const COMPONENT_LABELS = {voice: "语音", at: "@ 提及", text: "文字", face: "平台表情", image: "图片"};
   /* 有序 TTS 备用链：与后端 voice_reply.parse_tts_provider_chain 共用同一分隔符集，
@@ -822,6 +865,29 @@ window.CompanionWorkbench = (() => {
       if (policy.minItems != null && lines.length < policy.minItems) return false;
       if (policy.maxItems != null && lines.length > policy.maxItems) return false;
       if (policy.lineMaxChars != null && lines.some(line => Array.from(line).length > policy.lineMaxChars)) return false;
+    }
+    if (item.input === "repeat-image-gallery") {
+      if (typeof value !== "string") return false;
+      const policy = item.listPolicy || {};
+      const maxItems = policy.maxItems ?? 10;
+      const labelMax = policy.labelMaxChars ?? 60;
+      const trimmed = value.trim();
+      if (!trimmed || trimmed === "[]") return true;
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (!Array.isArray(parsed) || parsed.length > maxItems) return false;
+        const ids = new Set();
+        for (const entry of parsed) {
+          if (!entry || typeof entry !== "object" || typeof entry.id !== "string" || !entry.id.trim()) return false;
+          if (ids.has(entry.id)) return false;
+          ids.add(entry.id);
+          if (typeof entry.path !== "string" || !entry.path.trim()) return false;
+          if (entry.label != null && (typeof entry.label !== "string" || Array.from(entry.label).length > labelMax)) return false;
+        }
+        return true;
+      } catch {
+        return false;
+      }
     }
     /* 有档位的字段只接受档位内的值；数字字段的草稿已是数字，比较前先归一成字符串。 */
     if (item.choices) return Object.hasOwn(item.choices, String(value));
@@ -1355,6 +1421,92 @@ window.CompanionWorkbench = (() => {
             + `</span>` : "")
         + `</div></div>`;
     }
+    if (item.kind === "text" && item.input === "repeat-image-gallery") {
+      const policy = item.listPolicy || {};
+      const maxItems = policy.maxItems ?? 10;
+      const labelMax = policy.labelMaxChars ?? 60;
+      const entries = parseRepeatImageGallery(value);
+      const previews = state.repeatGalleryPreviews || {};
+      const atMax = entries.length >= maxItems;
+      const busy = Boolean(state.repeatGalleryBusy);
+      const pickerOpen = Boolean(state.repeatStickerPickerOpen?.[item.name]);
+      const stickerState = state.repeatStickerState?.[item.name] || {loading: false, loaded: false, items: [], error: ""};
+      const statusMsg = state.repeatGalleryMessage?.[item.name] || "";
+      const statusErr = Boolean(state.repeatGalleryError?.[item.name]);
+      const sourceLabels = {upload: "上传", sticker: "表情库", manual: "本机"};
+      const cards = entries.map((entry, index) => {
+        const preview = previews[entry.id] || previews[entry.path] || "";
+        const srcTag = sourceLabels[entry.source] || "图片";
+        const thumb = preview
+          ? `<img src="${e(preview)}" alt="${e(entry.label || `打断图 ${index + 1}`)}" loading="lazy">`
+          : `<span class="wb-gallery-placeholder" aria-hidden="true">${icon("image")}<span>已配置</span></span>`;
+        return `<div class="wb-gallery-card" data-wb-gallery-item="${e(entry.id)}">`
+          + `<div class="wb-gallery-thumb">${thumb}`
+          + `<span class="wb-gallery-source-pill">${e(srcTag)}</span>`
+          + `<button type="button" class="wb-gallery-remove" data-wb-gallery-remove="${e(item.name)}"`
+          + ` data-wb-gallery-index="${index}" aria-label="移除第 ${index + 1} 张打断图" title="移除"${dis || busy ? " disabled" : ""}>${icon("x")}</button></div>`
+          + `<input type="text" class="wb-gallery-label" maxlength="${e(labelMax)}" value="${e(entry.label || "")}"`
+          + ` placeholder="备注标签" aria-label="第 ${index + 1} 张打断图适用备注"`
+          + ` data-wb-gallery-label="${e(item.name)}" data-wb-gallery-index="${index}"${dis ? " disabled" : ""}>`
+          + `</div>`;
+      }).join("");
+      const existingIds = new Set(entries.map(entry => entry.id));
+      const existingPaths = new Set(entries.map(entry => entry.path));
+      let pickerBody = "";
+      if (pickerOpen) {
+        if (stickerState.loading) {
+          pickerBody = `<p class="wb-sticker-empty">正在读取当前角色表情包库…</p>`;
+        } else if (stickerState.error) {
+          pickerBody = `<p class="wb-sticker-empty is-error">${e(stickerState.error)}</p>`;
+        } else if (!stickerState.items.length) {
+          pickerBody = `<p class="wb-sticker-empty">当前角色表情包库暂无可用表情，可先直接点击「上传图片」。</p>`;
+        } else {
+          pickerBody = `<div class="wb-sticker-grid">${stickerState.items.map((st, idx) => {
+            const added = existingIds.has(st.id) || existingPaths.has(st.path);
+            const stThumb = st.preview_url
+              ? `<img src="${e(st.preview_url)}" alt="${e(st.label || `表情 ${idx + 1}`)}" loading="lazy">`
+              : `<span class="wb-gallery-placeholder" aria-hidden="true">${icon("smile")}</span>`;
+            return `<button type="button" class="wb-sticker-tile${added ? " is-selected" : ""}"`
+              + ` data-wb-gallery-sticker-pick="${e(item.name)}" data-wb-sticker-index="${idx}"`
+              + ` aria-pressed="${added ? "true" : "false"}"${dis || added || atMax ? " disabled" : ""}>`
+              + `<span class="wb-sticker-thumb">${stThumb}${added ? `<span class="wb-sticker-check">${icon("check")}已选</span>` : ""}</span>`
+              + `<span class="wb-sticker-caption">${e(st.label || "未命名表情")}</span></button>`;
+          }).join("")}</div>`;
+        }
+      }
+      return `<div class="wb-gallery" data-wb-gallery="${e(item.name)}">`
+        + `<input type="hidden" data-wb-field="${e(item.name)}" value="${e(value)}">`
+        + `<input type="file" accept="image/png,image/jpeg,image/webp,image/gif" hidden data-wb-gallery-file="${e(item.name)}"${dis || busy || atMax ? " disabled" : ""}>`
+        + `<div class="wb-gallery-bar">`
+        + `<div class="wb-gallery-actions">`
+        + `<button type="button" class="wb-gallery-btn is-primary" data-wb-gallery-upload="${e(item.name)}"${dis || busy || atMax ? " disabled" : ""}>`
+        + `${icon("upload")}<span>${busy ? "上传中…" : "上传图片"}</span></button>`
+        + `<button type="button" class="wb-gallery-btn${pickerOpen ? " is-active" : ""}" data-wb-gallery-sticker-toggle="${e(item.name)}"`
+        + ` aria-expanded="${pickerOpen ? "true" : "false"}"${dis ? " disabled" : ""}>`
+        + `${icon("smile-plus")}<span>从表情包库挑选</span></button>`
+        + `</div>`
+        + `<span class="wb-text-length${entries.length > maxItems ? " is-over-limit" : ""}" data-wb-gallery-count="${e(item.name)}">${entries.length} / ${e(maxItems)} 张</span>`
+        + `</div>`
+        + (statusMsg ? `<p class="wb-gallery-status${statusErr ? " is-error" : ""}" role="status">${e(statusMsg)}</p>` : "")
+        + (entries.length
+          ? `<div class="wb-gallery-grid" role="list" aria-label="已配置的打断复读图片">${cards}</div>`
+          : `<div class="wb-gallery-empty">${icon("images")}<span>暂未添加打断图；点击「上传图片」或「从表情包库挑选」（最多 ${e(maxItems)} 张）。</span></div>`)
+        + `<div class="wb-sticker-picker" data-wb-sticker-picker="${e(item.name)}"${pickerOpen ? "" : " hidden"}>`
+        + `<div class="wb-sticker-picker-head"><strong>角色表情包库（点击一键加入，不重复上传）</strong>`
+        + `<button type="button" class="wb-sticker-close" data-wb-gallery-sticker-toggle="${e(item.name)}" aria-label="收起表情包库">${icon("x")}<span>收起</span></button></div>`
+        + pickerBody
+        + `</div>`
+        + `</div>`;
+    }
+    if (item.kind === "text" && item.input === "legacy-path-fold") {
+      const hasLegacy = typeof value === "string" && value.trim().length > 0;
+      const isOpen = hasLegacy || Boolean(state.collapsibleOpen?.[`legacy_${item.name}`]);
+      return `<details class="wb-legacy-path-fold" data-wb-legacy-fold="${e(item.name)}"${isOpen ? " open" : ""}>`
+        + `<summary>${icon("folder-open")}<span>手动填写本机路径（兼容旧配置）</span>${hasLegacy ? `<span class="wb-legacy-badge">已填写</span>` : ""}</summary>`
+        + `<div class="wb-legacy-path-body">`
+        + `<input type="text" data-wb-field="${e(item.name)}" value="${e(value)}" placeholder="留空即可；或填写 AstrBot 本机图片完整路径"${dis}>`
+        + `</div></details>`;
+    }
     if (item.kind === "text") {
       /* 记忆分区的整理时刻与时区是两个「文本」字段，但 textarea 既难读也难填：
          它们其实是 time 输入与 IANA 时区名。`inputs` 声明控件类型，
@@ -1592,11 +1744,7 @@ window.CompanionWorkbench = (() => {
     const overrideClass = windowOverridden ? " is-window-override" : "";
     const pausedClass = pausedMeta ? " is-policy-paused" : "";
     const pausedAttr = pausedMeta ? ' data-wb-policy-paused="true"' : "";
-    const matchesVisibleWhen = (visibleWhen, draft) => !visibleWhen || Object.entries(visibleWhen)
-      .every(([field, expected]) => Array.isArray(expected)
-        ? expected.includes(draft?.[field])
-        : draft?.[field] === expected);
-    const visible = matchesVisibleWhen(item.visibleWhen, state.draft);
+    const visible = matchesVisibleWhenRule(item.visibleWhen, state.draft);
     /* 说明与错误各自有个 id：控件的 aria-describedby 在 paint() 之后统一挂
        （见 wireFieldDescriptions）。只写 aria-invalid 不告诉读屏「为什么无效」。 */
     const helpId = `${state.instanceId}-help-${name}`;
@@ -1679,10 +1827,7 @@ window.CompanionWorkbench = (() => {
       if (!names.length) return "";
       const visibleNames = names.filter(name => {
         const item = container.fields[name];
-        return !item?.visibleWhen || Object.entries(item.visibleWhen)
-          .every(([field, expected]) => Array.isArray(expected)
-            ? expected.includes(s.draft?.[field])
-            : s.draft?.[field] === expected);
+        return matchesVisibleWhenRule(item?.visibleWhen, s.draft);
       });
       const {spans, gridMode} = !journal && !policy
         ? computeGroupSpans(visibleNames, container.fields)
@@ -1951,6 +2096,9 @@ window.CompanionWorkbench = (() => {
       instanceId: `wb-${++instanceSequence}`, activeGroupId: initialSection, resetFields: [],
       visibleGroupIds: null, navigationLimit, collapsibleOpen: {},
       ttsManualOpen: new Set(), ttsFeedback: {},
+      repeatGalleryPreviews: {}, repeatGalleryBusy: false,
+      repeatStickerPickerOpen: {}, repeatStickerState: {},
+      repeatGalleryMessage: {}, repeatGalleryError: {},
     };
     const ttsDrag = {field: "", fromIndex: -1, position: "before"};
     /* 被显式「恢复继承」的字段：保存时要作为 reset_to_inherit 发出去，
@@ -2080,7 +2228,11 @@ window.CompanionWorkbench = (() => {
        if (inputs[name]) fields[name].input = inputs[name];
        if (Array.isArray(suggestions[name])) fields[name].suggestions = suggestions[name];
         if (segmentedChoices.includes(name)) fields[name].segmented = true;
-        if (visibility[name]) fields[name].visibleWhen = {...visibility[name]};
+        if (visibility[name]) {
+          fields[name].visibleWhen = typeof visibility[name] === "function"
+            ? visibility[name]
+            : {...visibility[name]};
+        }
         if (pausedWhen[name]) fields[name].pausedWhen = {...pausedWhen[name]};
         if (listFields[name]) fields[name].listPolicy = {...listFields[name]};
         if (steps[name] != null) fields[name].step = steps[name];
@@ -2788,6 +2940,18 @@ window.CompanionWorkbench = (() => {
         composeQuotes(el.dataset.wbQuoteLine);
         return;
       }
+      if (el.dataset?.wbGalleryLabel !== undefined) {
+        updateRepeatGalleryLabel(el.dataset.wbGalleryLabel, Number(el.dataset.wbGalleryIndex), el.value);
+        return;
+      }
+      if (el.dataset?.wbGalleryFile !== undefined) {
+        if (event.type === "change") {
+          const files = el.files ? Array.from(el.files) : [];
+          el.value = "";
+          if (files.length) void uploadRepeatGalleryFile(el.dataset.wbGalleryFile, files[0]);
+        }
+        return;
+      }
       if (el.dataset?.wbTtsFbSelect) {
         if (event.type === "change" && el.value) {
           addTtsFallback(el.dataset.wbTtsFbSelect, el.value, {fromSelect: true});
@@ -2849,7 +3013,12 @@ window.CompanionWorkbench = (() => {
       state.savedState = "";
       state.ok = false;
       const affectsVisibility = Object.values(state.container.fields)
-        .some(field => (field.visibleWhen && Object.hasOwn(field.visibleWhen, name))
+        .some(field => (field.visibleWhen && (
+            typeof field.visibleWhen === "function"
+            || Object.hasOwn(field.visibleWhen, name)
+            || (name === "group_repeat_interrupt_image_path"
+                && field.visibleWhen.group_repeat_interrupt_images === "__has_repeat_interrupt_image__")
+          ))
           || (field.pausedWhen && Object.hasOwn(field.pausedWhen, name)));
       if (affectsVisibility) {
         const restoreChoiceFocus = el.type === "radio" || el.type === "checkbox" || el.tagName === "SELECT";
@@ -3042,6 +3211,34 @@ window.CompanionWorkbench = (() => {
       const quoteRemove = event.target.closest("[data-wb-quote-remove]");
       if (quoteRemove) {
         removeQuote(quoteRemove.dataset.wbQuoteRemove, Number(quoteRemove.dataset.wbQuoteIndex));
+        return;
+      }
+      const galleryUpload = event.target.closest("[data-wb-gallery-upload]");
+      if (galleryUpload) {
+        const fieldName = galleryUpload.dataset.wbGalleryUpload;
+        const fileInput = mountPoint()?.querySelector?.(`[data-wb-gallery-file="${fieldName}"]`);
+        fileInput?.click?.();
+        return;
+      }
+      const galleryStickerToggle = event.target.closest("[data-wb-gallery-sticker-toggle]");
+      if (galleryStickerToggle) {
+        void toggleRepeatStickerPicker(galleryStickerToggle.dataset.wbGalleryStickerToggle);
+        return;
+      }
+      const galleryStickerPick = event.target.closest("[data-wb-gallery-sticker-pick]");
+      if (galleryStickerPick) {
+        pickRepeatStickerCandidate(
+          galleryStickerPick.dataset.wbGalleryStickerPick,
+          Number(galleryStickerPick.dataset.wbStickerIndex),
+        );
+        return;
+      }
+      const galleryRemove = event.target.closest("[data-wb-gallery-remove]");
+      if (galleryRemove) {
+        void removeRepeatGalleryItem(
+          galleryRemove.dataset.wbGalleryRemove,
+          Number(galleryRemove.dataset.wbGalleryIndex),
+        );
         return;
       }
       const orderStart = event.target.closest("[data-wb-order-start]");
@@ -3729,6 +3926,172 @@ window.CompanionWorkbench = (() => {
       composeQuotes(name);
     }
 
+    /* 图形化打断图库（Idea A）：上传本地图片、从角色表情包库一键挑选、备注编辑、删除与预览缓存。 */
+    function galleryRouteBase() {
+      const base = typeof endpoint === "string" ? endpoint.replace(/\/+$/, "") : "";
+      return base ? `${base}/group-repeat` : "/astrbot_plugin_private_companion/config/group-repeat";
+    }
+    function commitRepeatGallery(name, entries, {repaint = true} = {}) {
+      if (!state.draft || locked()) return;
+      const serialized = serializeRepeatImageGallery(entries);
+      state.draft[name] = serialized;
+      state.savedState = "";
+      state.ok = false;
+      const field = mountPoint()?.querySelector?.(`[data-wb-gallery="${name}"] [data-wb-field="${name}"]`);
+      if (field) field.value = serialized;
+      const row = field?.closest?.(".wb-field");
+      if (row) row.classList.toggle("is-dirty", Boolean(state.base && serialized !== state.base[name]));
+      if (repaint) paint();
+      else syncActionsBar();
+    }
+    function updateRepeatGalleryLabel(name, index, nextLabel) {
+      if (!state.draft || locked()) return;
+      const entries = parseRepeatImageGallery(state.draft[name]);
+      if (!Number.isInteger(index) || index < 0 || index >= entries.length) return;
+      entries[index] = {...entries[index], label: String(nextLabel ?? "").slice(0, 60)};
+      commitRepeatGallery(name, entries, {repaint: false});
+    }
+    async function uploadRepeatGalleryFile(name, file) {
+      if (!state.draft || locked() || state.repeatGalleryBusy || !file) return;
+      const item = state.container?.fields?.[name];
+      const maxItems = item?.listPolicy?.maxItems ?? 10;
+      const entries = parseRepeatImageGallery(state.draft[name]);
+      if (entries.length >= maxItems) {
+        state.repeatGalleryMessage[name] = `最多配置 ${maxItems} 张打断图，请先移除一张。`;
+        state.repeatGalleryError[name] = true;
+        paint();
+        return;
+      }
+      const allowedMimes = new Set(["image/png", "image/jpeg", "image/jpg", "image/webp", "image/gif"]);
+      if (file.type && !allowedMimes.has(String(file.type).toLowerCase())) {
+        state.repeatGalleryMessage[name] = "仅支持 PNG、JPG、WebP 或 GIF 图片格式。";
+        state.repeatGalleryError[name] = true;
+        paint();
+        return;
+      }
+      if (Number(file.size || 0) > 12 * 1024 * 1024) {
+        state.repeatGalleryMessage[name] = "单张图片不能超过 12 MiB。";
+        state.repeatGalleryError[name] = true;
+        paint();
+        return;
+      }
+      state.repeatGalleryBusy = true;
+      state.repeatGalleryMessage[name] = "正在上传打断图…";
+      state.repeatGalleryError[name] = false;
+      paint();
+      try {
+        const dataUrl = await new Promise((resolve, reject) => {
+          if (typeof FileReader !== "function") {
+            reject(new Error("当前浏览器不支持读取本地图片文件。"));
+            return;
+          }
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result || ""));
+          reader.onerror = () => reject(new Error("读取图片文件失败，请重试。"));
+          reader.readAsDataURL(file);
+        });
+        const roleId = String(window.CompanionProduct?.role?.()?.role_id || "");
+        const targetId = String(window.CompanionProduct?.selection?.()?.target_id || "");
+        const payload = {data_url: dataUrl, label: ""};
+        if (roleId) payload.role_id = roleId;
+        if (targetId) payload.target_id = targetId;
+        const uploaded = await api("POST", `${galleryRouteBase()}/interrupt-images/upload`, payload);
+        if (uploaded?.preview_url && uploaded?.id) {
+          state.repeatGalleryPreviews[uploaded.id] = uploaded.preview_url;
+        }
+        const nextEntries = [...parseRepeatImageGallery(state.draft[name]), {
+          id: String(uploaded.id || `upload-${Date.now()}`),
+          path: String(uploaded.path || ""),
+          source: "upload",
+          label: String(uploaded.label || ""),
+        }].slice(0, maxItems);
+        state.repeatGalleryMessage[name] = "已上传并加入图库，点击下方「保存」后生效。";
+        state.repeatGalleryError[name] = false;
+        state.repeatGalleryBusy = false;
+        commitRepeatGallery(name, nextEntries, {repaint: true});
+      } catch (err) {
+        state.repeatGalleryBusy = false;
+        state.repeatGalleryMessage[name] = err?.reason || err?.message || "图片上传失败，请检查格式与大小后重试。";
+        state.repeatGalleryError[name] = true;
+        paint();
+      }
+    }
+    async function toggleRepeatStickerPicker(name) {
+      if (!state.draft || locked()) return;
+      const nextOpen = !Boolean(state.repeatStickerPickerOpen[name]);
+      state.repeatStickerPickerOpen[name] = nextOpen;
+      if (!nextOpen) {
+        paint();
+        return;
+      }
+      const existing = state.repeatStickerState[name];
+      if (!existing || (!existing.loaded && !existing.loading)) {
+        state.repeatStickerState[name] = {loading: true, loaded: false, items: [], error: ""};
+        paint();
+        try {
+          const roleId = String(window.CompanionProduct?.role?.()?.role_id || "");
+          const targetId = String(window.CompanionProduct?.selection?.()?.target_id || "");
+          const query = {};
+          if (roleId) query.role_id = roleId;
+          if (targetId) query.target_id = targetId;
+          const res = await api("GET", `${galleryRouteBase()}/sticker-candidates`, null, query);
+          const items = Array.isArray(res?.items) ? res.items : [];
+          for (const st of items) {
+            if (st?.id && st?.preview_url) state.repeatGalleryPreviews[st.id] = st.preview_url;
+          }
+          state.repeatStickerState[name] = {loading: false, loaded: true, items, error: ""};
+        } catch (err) {
+          state.repeatStickerState[name] = {
+            loading: false, loaded: false, items: [],
+            error: err?.reason || err?.message || "读取角色表情包库失败，请稍后重试。",
+          };
+        }
+      }
+      paint();
+    }
+    function pickRepeatStickerCandidate(name, stickerIndex) {
+      if (!state.draft || locked()) return;
+      const stState = state.repeatStickerState[name];
+      const chosen = stState?.items?.[stickerIndex];
+      if (!chosen || !chosen.id || !chosen.path) return;
+      const item = state.container?.fields?.[name];
+      const maxItems = item?.listPolicy?.maxItems ?? 10;
+      const entries = parseRepeatImageGallery(state.draft[name]);
+      if (entries.length >= maxItems || entries.some(entry => entry.id === chosen.id || entry.path === chosen.path)) {
+        return;
+      }
+      if (chosen.preview_url) state.repeatGalleryPreviews[chosen.id] = chosen.preview_url;
+      const nextEntries = [...entries, {
+        id: String(chosen.id),
+        path: String(chosen.path),
+        source: "sticker",
+        label: String(chosen.label || "").slice(0, 60),
+      }];
+      state.repeatGalleryMessage[name] = "已从表情包库加入（不重复上传），点击下方「保存」后生效。";
+      state.repeatGalleryError[name] = false;
+      commitRepeatGallery(name, nextEntries, {repaint: true});
+    }
+    async function removeRepeatGalleryItem(name, index) {
+      if (!state.draft || locked()) return;
+      const entries = parseRepeatImageGallery(state.draft[name]);
+      if (!Number.isInteger(index) || index < 0 || index >= entries.length) return;
+      const removed = entries[index];
+      const nextEntries = entries.filter((_, idx) => idx !== index);
+      state.repeatGalleryMessage[name] = removed.source === "sticker"
+        ? "已从打断图库移除该表情引用（原表情包不受影响）。"
+        : "已从打断图库移除该图片。";
+      state.repeatGalleryError[name] = false;
+      commitRepeatGallery(name, nextEntries, {repaint: true});
+      try {
+        const roleId = String(window.CompanionProduct?.role?.()?.role_id || "");
+        const targetId = String(window.CompanionProduct?.selection?.()?.target_id || "");
+        const payload = {id: removed.id, source: removed.source, path: removed.path};
+        if (roleId) payload.role_id = roleId;
+        if (targetId) payload.target_id = targetId;
+        await api("POST", `${galleryRouteBase()}/interrupt-images/delete`, payload);
+      } catch {}
+    }
+
     /* 恢复继承：清掉本层的显式值，让低层重新生效。
        记进 resets_ 以便保存时发 reset_to_inherit，而不是写一份重复值。 */
     function revertField(name) {
@@ -3827,6 +4190,9 @@ window.CompanionWorkbench = (() => {
         normalizeWordLists(value.settings, nextContainer.fields);
         const changed = state.status && state.status.edit_token !== value.edit_token;
         state.status = value;
+        if (value?.repeat_interrupt_previews && typeof value.repeat_interrupt_previews === "object") {
+          Object.assign(state.repeatGalleryPreviews, value.repeat_interrupt_previews);
+        }
         state.container = nextContainer;
         state.base = {...value.settings};
         state.draft = draftFrom(value.settings, value);

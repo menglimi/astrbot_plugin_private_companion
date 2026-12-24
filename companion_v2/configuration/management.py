@@ -1246,6 +1246,20 @@ class GroupParticipationManagement(GroupEditor):
     layers = participation_fields()[0].layers
     error_prefix = "group_participation"
 
+    def configure(self, operator, data, *, allow_unstarted=False):
+        if (type(data) is dict and type(data.get("changes")) is dict
+                and isinstance(data["changes"].get("group_repeat_interrupt_images"), (list, tuple))):
+            from ..conversation.participation import validate_interrupt_images
+            try:
+                normalized = validate_interrupt_images(data["changes"]["group_repeat_interrupt_images"])
+            except ConfigurationError as error:
+                return Outcome.failed(error.code, str(error))
+            data = {
+                **data,
+                "changes": {**data["changes"], "group_repeat_interrupt_images": normalized},
+            }
+        return super().configure(operator, data, allow_unstarted=allow_unstarted)
+
 
 class WardrobeManagement(GroupEditor):
     """The role's wardrobe: whether it may be used at all, and how much reaches a turn.
