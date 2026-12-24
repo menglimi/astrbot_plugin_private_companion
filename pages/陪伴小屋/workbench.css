@@ -891,6 +891,11 @@ body.reduce-motion .wb-tts-fb-manual-toggle{transition:none}
   /* 移动端保存条始终随内容排在底部，避免浮条遮挡字段。 */
   .wb-actions,.wb-actions.is-dirty{position:static;bottom:auto;margin-inline:0;padding:var(--sp-3)}
 }
+@media(max-width:480px){
+  .wb-segmented:has(> .wb-segmented-option:nth-child(3):last-child) .wb-segmented-option span{
+    white-space:normal;text-align:center;line-height:1.25;font-size:var(--fs-micro);padding:var(--sp-1);
+  }
+}
 
 /* === 轻结构文本控件（自我页）：生日 / 词条快选 / 词条小片 / 台词气泡 ===
    四种的真源都是 data-wb-field 那一个控件；这里只画辅助件。

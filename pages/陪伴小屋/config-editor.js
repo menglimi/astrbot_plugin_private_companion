@@ -1609,7 +1609,7 @@ window.CompanionConfigEditors = (() => {
       },
       catalogs: {
         group_repeat_interrupt_provider_id: status => {
-          const entries = {"": "跟随默认（快聊/戳一戳/主聊）"};
+          const entries = {"": "跟随默认（快聊/主聊）"};
           for (const item of status?.chat_providers || []) {
             if (item && typeof item.id === "string" && item.id) {
               entries[item.id] = item.label || item.id;

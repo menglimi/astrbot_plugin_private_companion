@@ -241,7 +241,9 @@ test('hybrid and llm modes reveal model picker, thinking effort, step=0.5 timeou
     }
 
     // Provider picker includes shortened mobile-safe default follow option + loaded AstrBot chat providers
-    assert.match(html, /跟随默认（快聊\/戳一戳\/主聊）/);
+    assert.match(html, /跟随默认（快聊\/主聊）/);
+    assert.match(modelsSrc, /跟随默认（快聊\/主聊）/);
+    assert.doesNotMatch(modelsSrc, /跟随默认（快聊\/戳一戳\/主聊）/);
     assert.match(html, /gemini-fast（gemini-2\.5-flash）/);
     assert.match(html, /deepseek-v3/);
 
@@ -620,4 +622,7 @@ test('Wave 7 Group Repeat v2: Laya Control Center & 灵动升级 expose decision
   assert.match(presetSrc, /group_repeat_decision_engine.*auto_jev/);
   assert.match(presetSrc, /group_repeat_laya_confidence_threshold.*0\.6/);
   assert.match(presetSrc, /group_repeat_interrupt_cooldown_minutes/);
+  // Narrow mobile <= 480px allows centered wrap on 3-option segmented controls without clipping
+  const wbCss = readPage('workbench.css');
+  assert.match(wbCss, /@media\(max-width:480px\)\{[\s\S]*?\.wb-segmented:has\(> \.wb-segmented-option:nth-child\(3\):last-child\) \.wb-segmented-option span\{[^}]*white-space:normal;[^}]*text-align:center;[^}]*line-height:1\.25;[^}]*font-size:var\(--fs-micro\);[^}]*padding:var\(--sp-1\);/);
 });
