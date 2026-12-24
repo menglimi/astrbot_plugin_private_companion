@@ -964,14 +964,22 @@ aside {
 
 dialog {
   width: min(660px, calc(100% - 28px));
-  max-height: 90dvh;
+  max-height: calc(var(--host-vh, 100dvh) - 32px);
   padding: 22px 24px;
   border: 1px solid var(--line-strong);
   border-radius: var(--r-xl, 20px);
   color: var(--ink);
   background: var(--surface);
   overflow-y: auto;
+  overscroll-behavior: contain;
   box-shadow: var(--shadow-lift, var(--shadow));
+}
+:root[data-embedded="true"] dialog.is-positioned {
+  position: fixed;
+  inset-block: var(--dialog-top, 16px) auto;
+  inset-inline: 0;
+  margin: 0 auto;
+  max-height: calc(var(--host-vh, 100dvh) - 32px);
 }
 dialog::backdrop { background: var(--backdrop); }
 .dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; }
@@ -1045,6 +1053,7 @@ dialog::backdrop { background: var(--backdrop); }
 @media (max-width: 430px) {
   :root[data-density] .config-grid { gap: 0; }
 }
+:root.is-theme-switching *, :root.is-theme-switching *::before, :root.is-theme-switching *::after { transition: none !important; }
 :root[data-motion="low"] *, :root[data-motion="low"] *::before, :root[data-motion="low"] *::after { transition-duration: .06s !important; }
 :root[data-motion="off"] *, :root[data-motion="off"] *::before, :root[data-motion="off"] *::after {
   animation: none !important; transition: none !important; scroll-behavior: auto !important;
@@ -1084,7 +1093,7 @@ dialog::backdrop { animation: fade .25s both; }
 :root[data-motion="low"] *, :root[data-motion="low"] *::before, :root[data-motion="low"] *::after { animation-duration: .06s !important; }
 @media (max-width: 760px), (pointer: coarse) {
   body { overflow-x: clip; }
-  dialog { padding-bottom: calc(18px + env(safe-area-inset-bottom, 0px)); }
+  dialog { padding: 16px; padding-bottom: calc(16px + env(safe-area-inset-bottom, 0px)); }
   .tabs button,
   .retry-form button,
   .actions button,
