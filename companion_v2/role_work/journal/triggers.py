@@ -6,6 +6,7 @@ are never resumed implicitly, even when no child task was created before a crash
 
 import asyncio
 from dataclasses import dataclass, replace
+from datetime import date, timedelta
 import json
 import logging
 import sqlite3
@@ -22,6 +23,7 @@ from .models import JournalContext, JournalKey, JournalKind, JournalState
 
 
 ABANDONED_UNKNOWN_PREFIX = "journal.abandoned_unknown."
+MAX_DIARY_BACKFILL_DAYS = 30
 
 
 @dataclass(frozen=True)
@@ -92,10 +94,22 @@ class JournalTriggers:
 
     async def daily(self, context, event, *, local_date, timezone, role_instruction,
                     material_ids=None, retry_of=None, retry_id=None, regenerate=False):
+        if type(local_date) is not str:
+            return Outcome.failed("journal_date_invalid", "daily writing requires a valid YYYY-MM-DD local_date")
+        try:
+            target_day = date.fromisoformat(local_date)
+        except ValueError:
+            return Outcome.failed("journal_date_invalid", "daily writing requires a valid YYYY-MM-DD local_date")
         target = self.target(context, JournalKind.DIARY, local_date, timezone)
         today = JournalKey.at(target.key.owner, JournalKind.DIARY, self.tasks.now(), timezone=timezone).local_date
         if local_date > today:
             return Outcome.failed("journal_trigger_in_future", "daily writing cannot run for a future date")
+        oldest_day = date.fromisoformat(today) - timedelta(days=MAX_DIARY_BACKFILL_DAYS)
+        if target_day < oldest_day:
+            return Outcome.failed(
+                "journal_trigger_too_old",
+                f"daily writing backfill is limited to the last {MAX_DIARY_BACKFILL_DAYS} days",
+            )
         return await self._trigger(context, event, target, role_instruction, material_ids=material_ids,
                                    retry_of=retry_of, retry_id=retry_id, regenerate=regenerate)
 
