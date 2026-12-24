@@ -4612,7 +4612,8 @@ window.CompanionModelsPage = (() => {
           const display = item ? [item.id, item.model, item.voice].filter(Boolean).join(" · ") : pid;
           const dupPrimary = primaryIds.has(pid);
           const canDrag = !disabled && list.length > 1;
-          return `<li class="model-voice-fb-row${dupPrimary ? " is-dup" : ""}" draggable="${disabled ? "false" : "true"}" data-voice-fb-row="${esc(which)}" data-voice-fb-index="${idx}">
+          const isFlash = Boolean(v.ui.fbFlash && v.ui.fbFlash.which === which && v.ui.fbFlash.pid === pid);
+          return `<li class="model-voice-fb-row${dupPrimary ? " is-dup" : ""}${isFlash ? " is-flash" : ""}" draggable="${disabled ? "false" : "true"}" data-voice-fb-row="${esc(which)}" data-voice-fb-index="${idx}">
             <div class="model-voice-fb-main">
               <span class="model-voice-fb-handle${canDrag ? "" : " is-static"}" aria-hidden="true" title="${canDrag ? "拖拽调整顺序" : ""}">${VOICE_FB_ICONS.grip}</span>
               <span class="model-voice-fb-rank" aria-hidden="true">${idx + 1}</span>
@@ -4663,13 +4664,15 @@ window.CompanionModelsPage = (() => {
     const isWinOverridden = v.layer === "window" && windowOverrides.has(fieldName);
     return `<section class="model-voice-fb-box" data-voice-fb-picker="general" data-voice-field="${fieldName}">
       <div class="model-voice-fb-head">
-        <h4>通用备用顺位${isWinOverridden ? ' <span class="model-tag a">窗口覆盖</span>' : ""}</h4>
+        <h4>通用备用顺位</h4>
         <div class="model-voice-fb-head-meta">
           <span class="model-voice-fb-count" data-voice-fb-count="general">${list.length} / ${VOICE_MAX_FALLBACKS}</span>
-          ${isWinOverridden ? `<button type="button" class="button small" data-voice-reset-field="${fieldName}" ${disabled ? "disabled" : ""}>恢复跟随角色</button>` : ""}
         </div>
       </div>
-      <p class="model-voice-fb-desc">${help}</p>
+      <div class="model-voice-fb-desc-wrap">
+        ${isWinOverridden ? `<div class="model-voice-fb-override-row"><span class="model-tag a">窗口覆盖</span><button type="button" class="button small" data-voice-reset-field="${fieldName}" ${disabled ? "disabled" : ""}>恢复跟随角色</button></div>` : ""}
+        <p class="model-voice-fb-desc">${help}</p>
+      </div>
       <div class="model-voice-fb-panel">
         ${voiceFallbackInnerMarkup(v, "general", {
           title,
@@ -4701,13 +4704,15 @@ window.CompanionModelsPage = (() => {
     }).join("")}</div>`;
     return `<section class="model-voice-fb-box model-voice-fb-lang-box" data-voice-fb-lang-panel data-voice-fb-picker="${esc(which)}" data-voice-field="${esc(fieldName)}">
       <div class="model-voice-fb-head">
-        <h4>分语种专属备用${isWinOverridden ? ' <span class="model-tag a">窗口覆盖</span>' : ""}</h4>
+        <h4>分语种专属备用</h4>
         <div class="model-voice-fb-head-meta">
           ${tabsMarkup}
-          ${isWinOverridden ? `<button type="button" class="button small" data-voice-reset-field="${esc(fieldName)}" ${disabled ? "disabled" : ""}>恢复跟随角色</button>` : ""}
         </div>
       </div>
-      <p class="model-voice-fb-desc">${esc(langName)}主模型失败时优先按此顺位尝试，全部失败后再回落左侧通用备用（每语种最多 ${VOICE_MAX_FALLBACKS} 个）。</p>
+      <div class="model-voice-fb-desc-wrap">
+        ${isWinOverridden ? `<div class="model-voice-fb-override-row"><span class="model-tag a">窗口覆盖</span><button type="button" class="button small" data-voice-reset-field="${esc(fieldName)}" ${disabled ? "disabled" : ""}>恢复跟随角色</button></div>` : ""}
+        <p class="model-voice-fb-desc">${esc(langName)}主模型失败时优先按此顺位尝试，全部失败后再回落左侧通用备用（每语种最多 ${VOICE_MAX_FALLBACKS} 个）。</p>
+      </div>
       <div class="model-voice-fb-panel" role="tabpanel" data-voice-fb-tabpanel="${esc(which)}">
         ${voiceFallbackInnerMarkup(v, which, {
           title: `${langName}语音备用模型顺序`,
@@ -4791,7 +4796,7 @@ window.CompanionModelsPage = (() => {
           <button type="button" class="${v.layer === "role" ? "active" : ""}" data-voice-layer="role" aria-pressed="${v.layer === "role" ? "true" : "false"}" ${v.busy || v.loading ? "disabled" : ""}>角色通用默认</button>
           <button type="button" class="${v.layer === "window" ? "active" : ""}" data-voice-layer="window" aria-pressed="${v.layer === "window" ? "true" : "false"}" title="${canWindow ? `仅为「${esc(voiceWindowScopeLabel())}」单独覆盖语音配置` : "在顶栏选择具体私聊或群聊窗口后可单独覆盖"}" ${!canWindow || v.busy || v.loading ? "disabled" : ""}>当前选中窗口覆盖${v.layer === "window" && windowOverrideCount ? ` (${windowOverrideCount})` : ""}</button>
         </div>
-        <span class="model-voice-status-pill ${v.stale ? "is-warn" : isDirtyNow ? "is-dirty" : "is-clean"}">
+        <span class="model-voice-status-pill ${v.stale ? "is-warn" : isDirtyNow ? "is-dirty" : "is-clean"}" data-voice-status-pill>
           ${v.pending ? "保存待核对" : v.stale ? "版本已变化" : isDirtyNow ? `${dirtyCount} 项未保存` : "已与服务端同步"}
         </span>
       </div>
@@ -4869,7 +4874,7 @@ window.CompanionModelsPage = (() => {
       <div class="model-collapse-shell${v.ui.matrixOpen ? " is-open" : ""}" data-voice-matrix-body>
         <div class="model-collapse-inner">
           <div class="model-voice-matrix-inner">
-            <p class="model-note">仅当私聊与群聊需要使用不同声线时才需在此覆写；留空自动沿用上方语种或通用默认。</p>
+            <p class="model-voice-fb-desc">仅当私聊与群聊需要使用不同声线时才需在此覆写；留空自动沿用上方语种或通用默认。</p>
             <div class="model-vmatrix" style="--voice-channels:${channels.length}">
               <div class="model-vmatrix-head"><span>语种</span>${channels.map(channel => `<span>${esc(channel.n)}
                 <button type="button" class="model-vmatrix-clear" data-voice-clear-channel="${esc(channel.k)}" ${disabled ? "disabled" : ""}>全部跟随</button></span>`).join("")}</div>
@@ -4935,14 +4940,21 @@ window.CompanionModelsPage = (() => {
           ${v.layer === "window" && windowOverrides.has(`voice_${lang.k}_provider_id`) ? `<button type="button" class="button small" data-voice-reset-field="voice_${esc(lang.k)}_provider_id" ${disabled ? "disabled" : ""}>恢复跟随角色</button>` : ""}
         </div>
         ${effectiveChainMarkup}
-        <div class="model-vfoot"><span class="model-sample">合成样句：${esc(VOICE_SAMPLES[lang.k] || "")}</span>
-          <span class="model-res">${v.testing ? '<span class="model-sp"></span>测试中'
-            : test ? `<span class="model-resk ${test.status === "ok" ? "ok" : "bad"}">${test.status === "ok" ? "✓" : "！"}</span>${esc(voiceTestLabel(test))}` : ""}</span>
-          ${test ? voiceTestDiagnostic(test) : ""}
-          ${test?.audioUrl ? `<span class="model-audio-label">本次结果 · 试听</span><audio class="model-test-audio" controls preload="none" src="${esc(test.audioUrl)}" aria-label="${esc(lang.n)}语音合成结果试听"></audio>` : ""}
-          <span class="model-grow"></span>
-          <span class="model-note">${eff.primary ? "按当前实际生效引擎链试听，音频仅在此处播放，不会发送到聊天。" : (eff.canTest ? "将使用 AstrBot 当前会话默认语音服务试听。" : "当前没有已加载的语音服务可供试听。")}</span>
-          <button type="button" class="button small primary" data-ve-test ${!eff.canTest || v.testing ? "disabled" : ""}>${v.testing ? "测试中…" : "测试合成"}</button></div>
+        <div class="model-vfoot">
+          ${v.testing || test ? `<div class="model-vfoot-result">
+            <span class="model-res">${v.testing ? '<span class="model-sp"></span>测试中'
+              : test ? `<span class="model-resk ${test.status === "ok" ? "ok" : "bad"}">${test.status === "ok" ? "✓" : "！"}</span>${esc(voiceTestLabel(test))}` : ""}</span>
+            ${test ? voiceTestDiagnostic(test) : ""}
+            ${test?.audioUrl ? `<span class="model-vfoot-audio"><span class="model-audio-label">本次结果 · 试听</span><audio class="model-test-audio" controls preload="none" src="${esc(test.audioUrl)}" aria-label="${esc(lang.n)}语音合成结果试听"></audio></span>` : ""}
+          </div>` : ""}
+          <div class="model-vfoot-bar">
+            <div class="model-vfoot-meta">
+              <span class="model-sample">合成样句：${esc(VOICE_SAMPLES[lang.k] || "")}</span>
+              <span class="model-note">${eff.primary ? "按当前实际生效引擎链试听，音频仅在此处播放，不会发送到聊天。" : (eff.canTest ? "将使用 AstrBot 当前会话默认语音服务试听。" : "当前没有已加载的语音服务可供试听。")}</span>
+            </div>
+            <button type="button" class="button small primary" data-ve-test ${!eff.canTest || v.testing ? "disabled" : ""}>${v.testing ? "测试中…" : "测试合成"}</button>
+          </div>
+        </div>
       </div>
       <div class="model-card model-voice-fallback-card" data-voice-fallback-card>
         <div class="model-phead"><div class="model-grow"><span class="model-eb">故障转移与容灾</span><h3>语音备用模型顺序</h3></div>
@@ -4957,14 +4969,32 @@ window.CompanionModelsPage = (() => {
       <div class="model-card"><div class="model-phead"><div class="model-grow"><span class="model-eb">语音请求</span><h3>合成超时与保存</h3></div></div>
         <div class="model-fd"><span class="model-cap">合成超时（秒）</span>
           <span class="model-unit"><input type="number" min="1" max="300" data-voice-field="voice_timeout_seconds" data-voice-timeout value="${esc(v.draft.timeout_seconds)}" ${disabled ? "disabled" : ""}><i>秒</i></span></div>
-        <p class="model-note">${!v.data.voice_enabled ? "语音回复未开启，请到「能力配置 → 表达 → 语音朗读」启用。" : "触发时机、概率、长度与 ASMR 策略在「能力配置 → 表达 → 语音朗读」配置。"}</p>
+        <p class="model-voice-fb-desc">${!v.data.voice_enabled ? "语音回复未开启，请到「能力配置 → 表达 → 语音朗读」启用。" : "触发时机、概率、长度与 ASMR 策略在「能力配置 → 表达 → 语音朗读」配置。"}</p>
         <div class="model-editor-actions"><button type="button" class="button primary" data-voice-save ${disabled || v.stale || !isDirtyNow ? "disabled" : ""}>保存语音配置</button>
           ${v.pending ? '<button type="button" class="button" data-voice-retry>核对原保存结果</button>' : ""}
           ${v.stale ? '<button type="button" class="button" data-voice-rebase>核对后用当前版本保存</button>' : ""}</div></div>
       ${v.notice ? `<div class="model-notice ${v.bad ? "error" : ""}" role="status">${esc(v.notice)}</div>` : ""}</div>`; }
   function voiceSyncSaveButton(v) {
-    const dis = v.busy || v.loading || v.pending || v.stale || !voiceDirty(v);
+    const dirtyCount = v.data && v.draft ? Object.keys(voiceChanges(v)).length : 0;
+    const isDirtyNow = dirtyCount > 0;
+    const dis = v.busy || v.loading || v.pending || v.stale || !isDirtyNow;
     root?.querySelectorAll?.("[data-voice-save]")?.forEach?.(btn => { btn.disabled = dis; });
+    const stickyBar = root?.querySelector?.("[data-voice-stickybar]");
+    stickyBar?.classList?.toggle?.("is-dirty", isDirtyNow);
+    const statusPill = root?.querySelector?.("[data-voice-status-pill]");
+    if (statusPill) {
+      statusPill.className = `model-voice-status-pill ${v.stale ? "is-warn" : isDirtyNow ? "is-dirty" : "is-clean"}`;
+      statusPill.textContent = v.pending ? "保存待核对" : v.stale ? "版本已变化" : isDirtyNow ? `${dirtyCount} 项未保存` : "已与服务端同步";
+    }
+  }
+  function voiceMarkFallbackFlash(v, which, pid) {
+    if (!pid) return;
+    v.ui.fbFlash = { which, pid };
+    setTimeout(() => {
+      if (v.ui.fbFlash && v.ui.fbFlash.which === which && v.ui.fbFlash.pid === pid) {
+        v.ui.fbFlash = null;
+      }
+    }, 260);
   }
   function voiceSetFallbackList(v, which, nextList, feedback = "") {
     const formatted = formatVoiceFallbackChain(nextList);
@@ -4978,16 +5008,18 @@ window.CompanionModelsPage = (() => {
     const incoming = String(rawText ?? "").split(/[,，;；\r\n]+/).map(x => x.trim()).filter(Boolean);
     if (!incoming.length) return;
     const next = [...current];
-    let dup = 0, overflow = 0;
+    let dup = 0, overflow = 0, lastAdded = "";
     for (const token of incoming) {
       if (next.includes(token)) { dup += 1; continue; }
       if (next.length >= VOICE_MAX_FALLBACKS) { overflow += 1; continue; }
       next.push(token);
+      lastAdded = token;
     }
     const notes = [];
     if (dup) notes.push(`已忽略 ${dup} 个重复项`);
     if (overflow) notes.push(`超出 ${VOICE_MAX_FALLBACKS} 个上限的 ${overflow} 项未添加`);
     voiceSetFallbackList(v, which, next, notes.join("；"));
+    if (lastAdded) voiceMarkFallbackFlash(v, which, lastAdded);
   }
   function voiceInput(s, event) { const v = s.voice; if (v.loading || v.busy) return; const t = event.target;
     if (t.matches("[data-voice-default-provider]")) {
@@ -5078,22 +5110,41 @@ window.CompanionModelsPage = (() => {
       v.ui.pinPrompt = null;
       render(); return;
     }
-    if (t.closest("[data-voice-matrix-toggle]")) {
+    const matrixToggle = t.closest("[data-voice-matrix-toggle]");
+    if (matrixToggle) {
       v.ui.matrixOpen = !v.ui.matrixOpen;
       v.ui.matrixTouched = true;
+      const card = root?.querySelector?.("[data-voice-matrix-card]");
+      const body = root?.querySelector?.("[data-voice-matrix-body]");
+      if (card && body && card.nodeType === 1 && body.nodeType === 1) {
+        card.classList.toggle("is-open", v.ui.matrixOpen);
+        body.classList.toggle("is-open", v.ui.matrixOpen);
+        matrixToggle.setAttribute("aria-expanded", v.ui.matrixOpen ? "true" : "false");
+        return;
+      }
       render(); return;
     }
     const fbMove = t.closest("[data-voice-fb-move]");
     if (fbMove) {
       if (v.busy || v.loading || v.pending || !v.draft) return;
       const which = fbMove.dataset.voiceFbWhich;
+      const dir = fbMove.dataset.voiceFbMove;
       const idx = Number(fbMove.dataset.voiceFbIndex);
       const list = voiceFallbackList(v, which);
-      const nextIdx = fbMove.dataset.voiceFbMove === "up" ? idx - 1 : idx + 1;
+      const nextIdx = dir === "up" ? idx - 1 : idx + 1;
       if (Number.isInteger(idx) && idx >= 0 && nextIdx >= 0 && nextIdx < list.length) {
         [list[idx], list[nextIdx]] = [list[nextIdx], list[idx]];
         voiceSetFallbackList(v, which, list);
+        voiceMarkFallbackFlash(v, which, list[nextIdx]);
         render();
+        const picker = root?.querySelector?.(`[data-voice-fb-picker="${which}"]`);
+        const sameDirBtn = picker?.querySelector?.(`[data-voice-fb-move="${dir}"][data-voice-fb-index="${nextIdx}"]`);
+        const altDir = dir === "up" ? "down" : "up";
+        const fallbackBtn = (sameDirBtn && !sameDirBtn.disabled)
+          ? sameDirBtn
+          : (picker?.querySelector?.(`[data-voice-fb-move="${altDir}"][data-voice-fb-index="${nextIdx}"]`)
+            || picker?.querySelector?.(`[data-voice-fb-remove="${which}"][data-voice-fb-index="${nextIdx}"]`));
+        fallbackBtn?.focus?.({ preventScroll: true });
       }
       return;
     }
@@ -5125,7 +5176,11 @@ window.CompanionModelsPage = (() => {
       const which = fbManualToggle.dataset.voiceFbManualToggle;
       v.ui.fbManualOpen ||= makeVoiceFallbackUiMap(false);
       v.ui.fbManualOpen[which] = !v.ui.fbManualOpen[which];
-      render(); return;
+      render();
+      if (v.ui.fbManualOpen[which]) {
+        root?.querySelector?.(`[data-voice-fb-manual-input="${which}"]`)?.focus?.({ preventScroll: true });
+      }
+      return;
     }
     const fbManualCommit = t.closest("[data-voice-fb-manual-commit]");
     if (fbManualCommit) {
@@ -5214,6 +5269,7 @@ window.CompanionModelsPage = (() => {
         if (fromIdx < insertAt) insertAt -= 1;
         list.splice(Math.max(0, Math.min(list.length, insertAt)), 0, moved);
         voiceSetFallbackList(v, which, list);
+        voiceMarkFallbackFlash(v, which, moved);
         render();
       }
     }
