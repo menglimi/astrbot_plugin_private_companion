@@ -49,8 +49,12 @@ from astrbot_host.host_options_api import HostOptionsWebAPI, LAYA_RUNTIME_FIELDS
 from astrbot_host.laya_client import LayaDecisionClient
 from astrbot_host.laya_dry_run import run_laya_dry_run
 from astrbot_host.laya_manifest import (
+    GAME_COMPANION_PLUGIN_ID,
+    MAP_COMPANION_PLUGIN_ID,
     MEMORY_COMPANION_PLUGIN_ID,
+    VIDEO_WATCH_PLUGIN_ID,
     decorate_laya_payload,
+    ecosystem_laya_status,
     intent_bundle_manifest,
     memory_companion_laya_status,
 )
@@ -235,6 +239,7 @@ class LayaRuntimeHostOptionsTests(unittest.IsolatedAsyncioTestCase):
                 "semantic_debounce_maximum_wait_ms": 15000,
                 "semantic_debounce_threshold": 0.8,
                 "semantic_debounce_inference_timeout_ms": 1500,
+                "semantic_debounce_model_dir": "",
             },
         )
         self.assertEqual(data["dsh_tasks"], {"enabled": False})
@@ -421,17 +426,20 @@ class LayaManifestAndModelDecorationTests(unittest.IsolatedAsyncioTestCase):
                     "recall_gate_mode": None,
                     "recall_gate_timeout_seconds": None,
                     "write_gate_engine": None,
+                    "write_gate_async_timeout_seconds": None,
                     "enable_p5_b1_recall_gate": None,
                     "summary_worthiness_gate_enabled": None,
+                    "temporal_llm_fallback_enabled": None,
                 },
             )
 
         # 2. Config fallback path (direct star.config)
         mc_cfg = {
             "recall_gate": {"mode": "laya_only", "timeout_seconds": 1.5},
-            "memory_capture": {"write_gate_engine": "auto_jev"},
+            "memory_capture": {"write_gate_engine": "auto_jev", "write_gate_async_timeout_seconds": 4.5},
             "private_companion_bridge": {"enable_p5_b1_recall_gate": True},
             "memory_summary": {"worthiness_gate_enabled": False},
+            "retrieval": {"temporal_llm_fallback_enabled": True},
         }
         ctx_cfg = NS(
             get_all_stars=lambda: (
@@ -446,8 +454,10 @@ class LayaManifestAndModelDecorationTests(unittest.IsolatedAsyncioTestCase):
                 "recall_gate_mode": "laya_only",
                 "recall_gate_timeout_seconds": 1.5,
                 "write_gate_engine": "auto_jev",
+                "write_gate_async_timeout_seconds": 4.5,
                 "enable_p5_b1_recall_gate": True,
                 "summary_worthiness_gate_enabled": False,
+                "temporal_llm_fallback_enabled": True,
             },
         )
 
@@ -485,6 +495,8 @@ class LayaManifestAndModelDecorationTests(unittest.IsolatedAsyncioTestCase):
                 "write_gate_engine": "rules_only",
                 "enable_p5_b1_recall_gate": False,
                 "summary_worthiness_gate_enabled": False,
+                "write_gate_async_timeout_seconds": 4.5,
+                "temporal_llm_fallback_enabled": True,
             },
         )
 
@@ -500,6 +512,45 @@ class LayaManifestAndModelDecorationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(fb["detected"])
         self.assertEqual(fb["source"], "config")
         self.assertEqual(fb["recall_gate_mode"], "laya_only")
+
+    def test_ecosystem_laya_status_detects_map_video_game_plugins(self):
+        map_star = NS(config={"autonomy": {"scene_auto_decision_gate": "laya_auto"}})
+        video_star = NS(
+            config={"decision": {"provider_id": "laya-v1", "enabled_scenes": ["danmaku", "summary"]}}
+        )
+        game_star = NS(
+            config={
+                "decision": {
+                    "enabled": True,
+                    "adapter": "laya",
+                    "provider_id": "laya-game",
+                    "model": "qwen-fast",
+                    "timeout_seconds": 3.5,
+                }
+            }
+        )
+        ctx = NS(
+            get_all_stars=lambda: (
+                NS(name=MAP_COMPANION_PLUGIN_ID, activated=True, star_cls=map_star),
+                NS(name=VIDEO_WATCH_PLUGIN_ID, activated=True, star_cls=video_star),
+                NS(name=GAME_COMPANION_PLUGIN_ID, activated=True, star_cls=game_star),
+            )
+        )
+        eco = ecosystem_laya_status(ctx)
+        self.assertTrue(eco["map_companion"]["detected"])
+        self.assertEqual(eco["map_companion"]["scene_auto_decision_gate"], "laya_auto")
+        self.assertTrue(eco["video_watch"]["detected"])
+        self.assertEqual(eco["video_watch"]["provider_id"], "laya-v1")
+        self.assertEqual(eco["video_watch"]["enabled_scenes"], ["danmaku", "summary"])
+        self.assertTrue(eco["game_companion"]["detected"])
+        self.assertTrue(eco["game_companion"]["enabled"])
+        self.assertEqual(eco["game_companion"]["adapter"], "laya")
+        self.assertEqual(eco["game_companion"]["timeout_seconds"], 3.5)
+
+        empty = ecosystem_laya_status(None)
+        self.assertFalse(empty["map_companion"]["detected"])
+        self.assertFalse(empty["video_watch"]["detected"])
+        self.assertFalse(empty["game_companion"]["detected"])
 
     async def test_model_api_laya_status_and_save_include_manifest_and_mc_laya(self):
         with TemporaryDirectory() as tmp:

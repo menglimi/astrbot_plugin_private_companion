@@ -185,7 +185,22 @@ class _EndpointCircuitBreaker:
             "cooldown_remaining_seconds": round(max(0.0, remaining), 2),
             "consecutive_failures": int(self.consecutive_failures),
             "last_error_code": self.last_error_code,
+            "failure_threshold": int(self._failure_threshold),
+            "cooldown_seconds": int(round(self._backoff_steps[0])) if self._backoff_steps else 15,
         }
+
+    def configure(
+        self,
+        *,
+        failure_threshold: int | None = None,
+        backoff_steps: tuple[float, ...] | None = None,
+    ) -> None:
+        if isinstance(failure_threshold, int) and not isinstance(failure_threshold, bool) and failure_threshold >= 1:
+            self._failure_threshold = failure_threshold
+        if backoff_steps:
+            cleaned = tuple(float(step) for step in backoff_steps if float(step) > 0)
+            if cleaned:
+                self._backoff_steps = cleaned
 
 
 _ENDPOINT_BREAKERS: dict[tuple[str, str, str, str, str], _EndpointCircuitBreaker] = {}
@@ -233,16 +248,27 @@ def _lane_breaker_params(lane: str) -> tuple[int, tuple[float, ...]]:
     return _BREAKER_FAILURE_THRESHOLD, _BREAKER_BACKOFF_STEPS
 
 
-def _get_endpoint_breaker(key: tuple[str, str, str, str, str]) -> _EndpointCircuitBreaker:
+def _get_endpoint_breaker(
+    key: tuple[str, str, str, str, str],
+    *,
+    failure_threshold: int | None = None,
+    cooldown_seconds: int | None = None,
+) -> _EndpointCircuitBreaker:
+    custom_steps: tuple[float, ...] | None = None
+    if isinstance(cooldown_seconds, int) and not isinstance(cooldown_seconds, bool) and cooldown_seconds > 0:
+        base = float(cooldown_seconds)
+        custom_steps = (base, base * 2.0, base * 4.0)
     with _BREAKER_LOCK:
         breaker = _ENDPOINT_BREAKERS.get(key)
         if breaker is None:
-            threshold, backoff_steps = _lane_breaker_params(key[4])
+            default_threshold, default_steps = _lane_breaker_params(key[4])
             breaker = _EndpointCircuitBreaker(
-                failure_threshold=threshold,
-                backoff_steps=backoff_steps,
+                failure_threshold=failure_threshold if failure_threshold else default_threshold,
+                backoff_steps=custom_steps if custom_steps else default_steps,
             )
             _ENDPOINT_BREAKERS[key] = breaker
+        elif failure_threshold is not None or custom_steps is not None:
+            breaker.configure(failure_threshold=failure_threshold, backoff_steps=custom_steps)
         return breaker
 
 
@@ -282,14 +308,21 @@ def get_laya_breaker_status(
     urlopen_fn=None,
     lane: str = "realtime_chat",
     lane_isolation_enabled: bool = True,
+    failure_threshold: int | None = None,
+    cooldown_seconds: float | None = None,
 ) -> dict:
     """Return a secret-free snapshot of the active endpoint+lane circuit breaker."""
+    default_threshold, default_steps = _lane_breaker_params(lane)
+    eff_threshold = int(failure_threshold) if failure_threshold else default_threshold
+    eff_cooldown = float(cooldown_seconds) if cooldown_seconds else float(default_steps[0])
     if str(mode or "") == "local":
         return {
             "state": "closed",
             "cooldown_remaining_seconds": 0.0,
             "consecutive_failures": 0,
             "last_error_code": "",
+            "failure_threshold": eff_threshold,
+            "cooldown_seconds": eff_cooldown,
         }
     key = _breaker_key(
         mode=mode,
@@ -309,6 +342,8 @@ def get_laya_breaker_status(
                 "cooldown_remaining_seconds": 0.0,
                 "consecutive_failures": 0,
                 "last_error_code": "",
+                "failure_threshold": eff_threshold,
+                "cooldown_seconds": eff_cooldown,
             }
         return breaker.snapshot()
 
@@ -361,21 +396,31 @@ def reset_multimodal_capability_cache() -> None:
         _MULTIMODAL_UNSUPPORTED_ENDPOINTS.clear()
 
 
+def get_multimodal_image_negative_cache_remaining(
+    key: tuple[str, str, str, str],
+    *,
+    now: float | None = None,
+) -> float:
+    """Return remaining seconds for a negative multimodal cache entry, or 0.0 if clear."""
+    ts = monotonic() if now is None else float(now)
+    with _MULTIMODAL_CAP_LOCK:
+        expires_at = _MULTIMODAL_UNSUPPORTED_ENDPOINTS.get(key)
+        if expires_at is None:
+            return 0.0
+        remaining = expires_at - ts
+        if remaining <= 0.0:
+            _MULTIMODAL_UNSUPPORTED_ENDPOINTS.pop(key, None)
+            return 0.0
+        return round(remaining, 1)
+
+
 def is_multimodal_image_unsupported(
     key: tuple[str, str, str, str],
     *,
     now: float | None = None,
 ) -> bool:
     """Return True if an endpoint was recently observed rejecting image decision payloads."""
-    ts = monotonic() if now is None else float(now)
-    with _MULTIMODAL_CAP_LOCK:
-        expires_at = _MULTIMODAL_UNSUPPORTED_ENDPOINTS.get(key)
-        if expires_at is None:
-            return False
-        if ts >= expires_at:
-            _MULTIMODAL_UNSUPPORTED_ENDPOINTS.pop(key, None)
-            return False
-        return True
+    return get_multimodal_image_negative_cache_remaining(key, now=now) > 0.0
 
 
 def mark_multimodal_image_unsupported(
@@ -873,7 +918,15 @@ from companion_v2.sources.privacy import redact_secret_text
 
 
 def _endpoint(value: str, target: str = SYSTEMONE_PATH) -> str:
-    """Normalise a service address to the exact path the selected backend posts to."""
+    """Normalise a service address to the exact path the selected backend posts to.
+
+    Honors AstrBot SystemOne exact-endpoint convention:
+    - Trailing ``/`` on a non-base path (not ``""`` or ``"/v1"``) uses that exact path
+      verbatim without appending ``/v1/systemone`` or ``/v1/chat/completions`` (e.g.
+      ``https://aiapi.starbridge.zone/v1/decisions/`` -> ``.../v1/decisions``).
+    - For SystemOne, leaf paths already ending in ``/systemone`` or ``/decisions`` are
+      preserved verbatim.
+    """
     raw = str(value or "").strip()
     try:
         parsed = urlsplit(raw)
@@ -881,6 +934,7 @@ def _endpoint(value: str, target: str = SYSTEMONE_PATH) -> str:
         raise LayaClientError("laya_endpoint_invalid", "Laya 服务地址必须是 HTTP(S) 地址") from error
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
         raise LayaClientError("laya_endpoint_invalid", "Laya 服务地址必须是 HTTP(S) 地址")
+    has_trailing_slash = parsed.path.endswith("/")
     path = parsed.path.rstrip("/")
     # Appending one protocol's suffix to the other's address produced paths
     # like /v1/systemone/v1/chat/completions, which every server answers with
@@ -889,7 +943,12 @@ def _endpoint(value: str, target: str = SYSTEMONE_PATH) -> str:
         raise LayaClientError("laya_endpoint_invalid", SYSTEMONE_ENDPOINT_REQUIRED)
     if target == CHAT_COMPLETIONS_PATH and path.endswith(SYSTEMONE_PATH):
         raise LayaClientError("laya_endpoint_invalid", CHAT_COMPLETIONS_ENDPOINT_REQUIRED)
-    if not path.endswith(target):
+    exact_override = has_trailing_slash and path not in {"", "/v1"}
+    already_leaf = (
+        path.endswith(target)
+        or (target == SYSTEMONE_PATH and (path.endswith("/systemone") or path.endswith("/decisions")))
+    )
+    if not (exact_override or already_leaf):
         path += target[len("/v1"):] if path.endswith("/v1") else target
     return urlunsplit((parsed.scheme, parsed.netloc, path, parsed.query, ""))
 
@@ -1039,6 +1098,8 @@ def _validate_noul_answer(answer, *, head: str = "") -> dict:
     """Validate and normalize a boolean (``noul``) decision answer."""
     if isinstance(answer, dict):
         raw_prob = answer.get("probability")
+        if raw_prob is None:
+            raw_prob = answer.get("noul")
         raw_conf = answer.get("answer_confidence")
         if raw_conf is None:
             raw_conf = answer.get("confidence")
@@ -1047,6 +1108,8 @@ def _validate_noul_answer(answer, *, head: str = "") -> dict:
         raw_choice = answer.get("choice")
     else:
         raw_prob = getattr(answer, "probability", None)
+        if raw_prob is None:
+            raw_prob = getattr(answer, "noul", None)
         raw_conf = getattr(answer, "answer_confidence", None)
         if raw_conf is None:
             raw_conf = getattr(answer, "confidence", None)
@@ -1636,6 +1699,17 @@ def _parse_document(raw: str) -> dict:
     return value
 
 
+def _extract_choice_value(answer) -> str | None:
+    """Extract a choice string, tolerating SystemOne relays that omit ``"type": "choice"``."""
+    if type(answer) is not dict:
+        return None
+    ans_type = answer.get("type")
+    if ans_type is not None and ans_type != "choice":
+        return None
+    choice = answer.get("choice")
+    return choice if type(choice) is str else None
+
+
 def _decision_from_result(document: dict, enabled_fields=None) -> LayaDecision:
     answers = document.get("answers")
     if type(answers) is not dict:
@@ -1646,8 +1720,8 @@ def _decision_from_result(document: dict, enabled_fields=None) -> LayaDecision:
         if not enabled.get(name, True):
             continue
         answer = answers.get(name)
-        choice = answer.get("choice") if type(answer) is dict else None
-        if type(answer) is not dict or answer.get("type") != "choice" or type(choice) is not str:
+        choice = _extract_choice_value(answer)
+        if choice is None:
             raise LayaClientError("laya_response_invalid", f"Laya 响应缺少 choice 分类：{name}")
         choices[name] = choice
     choices["reason_codes"] = []
@@ -1685,7 +1759,7 @@ def _validate_passive_choice_answer(answer, allowed_choices, *, field_name: str)
     1.0 (e.g. ``0.9999999785795808``). Accept sums within ``1e-3`` while still
     strictly rejecting NaN, Inf, negative values, or unnormalized distributions.
     """
-    choice = answer.get("choice") if type(answer) is dict and answer.get("type") == "choice" else None
+    choice = _extract_choice_value(answer)
     if type(choice) is not str or choice not in allowed_choices:
         raise LayaClientError("laya_contract_invalid", f"Laya returned an unsupported {field_name} category")
     probabilities = answer.get("probabilities")
@@ -1713,7 +1787,14 @@ def _action_answer_confidence(answer) -> float | None:
         return calibrated
     probabilities, choice = answer.get("probabilities"), answer.get("choice")
     if type(probabilities) is dict and type(choice) is str:
-        return _real_probability(probabilities.get(choice))
+        from_probs = _real_probability(probabilities.get(choice))
+        if from_probs is not None:
+            return from_probs
+    # Official SystemOne `type == "choice"` responses use `confidence` as
+    # normalized entropy rather than choice probability; only fall back to
+    # `confidence` for simplified direct-mode relays that omit `type`.
+    if answer.get("type") != "choice":
+        return _real_probability(answer.get("confidence"))
     return None
 
 
@@ -2027,20 +2108,28 @@ class LayaDecisionClient:
     all_breaker_statuses = staticmethod(get_all_laya_breaker_statuses)
     reset_breakers = staticmethod(reset_laya_circuit_breakers)
     reset_adaptive_caps = staticmethod(reset_laya_adaptive_caps)
+    reset_multimodal_cache = staticmethod(reset_multimodal_capability_cache)
     supports_astrbot_context = True
     supports_mutate_breaker = True
     supports_lane_isolation = True
     supports_question_chunking = True
+    supports_extended_transport = True
 
     def __init__(self, *, mode: str = "local", endpoint: str = "", api_key: str = "",
-                 proxy: str = "", timeout_seconds: int = 20, local_model_path: str = "",
+                 proxy: str = "", timeout_seconds: float = 20, local_model_path: str = "",
                  request_format: str = "native", model: str = "",
                  astrbot_context=None, astrbot_provider_id: str = "",
                  mutate_breaker: bool = True, lane: str = LANE_REALTIME_CHAT,
                  lane_isolation_enabled: bool = True,
                  foreground_max_concurrency: int = 8,
+                 background_max_concurrency: int = 2,
                  max_questions_per_request: int = 0,
-                 max_batch_tokens: int = 0):
+                 max_batch_tokens: int = 0,
+                 multimodal_image_enabled: bool = True,
+                 breaker_failure_threshold: int = _BREAKER_FAILURE_THRESHOLD,
+                 breaker_cooldown_seconds: int = int(_BREAKER_BACKOFF_STEPS[0]),
+                 max_retries: int = 0,
+                 custom_headers: Mapping[str, str] | None = None):
         # Same enumeration as the settings store: MODE_MODELS is the single
         # source of truth. Do not write a literal set of allowed modes here --
         # a subset silently refuses backends the settings layer accepts.
@@ -2082,6 +2171,10 @@ class LayaDecisionClient:
         if isinstance(foreground_max_concurrency, int) and not isinstance(foreground_max_concurrency, bool):
             fg_limit = max(1, min(32, foreground_max_concurrency))
         self.foreground_max_concurrency = fg_limit
+        bg_limit = 2
+        if isinstance(background_max_concurrency, int) and not isinstance(background_max_concurrency, bool):
+            bg_limit = max(1, min(8, background_max_concurrency))
+        self.background_max_concurrency = bg_limit
         max_q = 0
         if isinstance(max_questions_per_request, int) and not isinstance(max_questions_per_request, bool):
             max_q = max(0, min(256, max_questions_per_request))
@@ -2090,11 +2183,36 @@ class LayaDecisionClient:
         if isinstance(max_batch_tokens, int) and not isinstance(max_batch_tokens, bool):
             max_bt = max(0, min(1_000_000, max_batch_tokens))
         self.max_batch_tokens = max_bt
+        self.multimodal_image_enabled = bool(multimodal_image_enabled)
+        self.breaker_failure_threshold = (
+            max(2, min(10, breaker_failure_threshold))
+            if isinstance(breaker_failure_threshold, int) and not isinstance(breaker_failure_threshold, bool)
+            else _BREAKER_FAILURE_THRESHOLD
+        )
+        self.breaker_cooldown_seconds = (
+            max(5, min(120, breaker_cooldown_seconds))
+            if isinstance(breaker_cooldown_seconds, int) and not isinstance(breaker_cooldown_seconds, bool)
+            else int(_BREAKER_BACKOFF_STEPS[0])
+        )
+        self.max_retries = (
+            max(0, min(2, max_retries))
+            if isinstance(max_retries, int) and not isinstance(max_retries, bool)
+            else 0
+        )
+        cleaned_headers: dict[str, str] = {}
+        if isinstance(custom_headers, Mapping):
+            for k, v in custom_headers.items():
+                if isinstance(k, str) and isinstance(v, str) and k.strip() and "\r" not in v and "\n" not in v:
+                    cleaned_headers[k.strip()] = v.strip()
+        self.custom_headers = cleaned_headers
         self.last_trace = {}
 
     @property
     def multimodal_image_capabilities(self) -> dict[str, Any]:
         """Return structured image-decision capabilities for the active backend."""
+        cap_key = self._adaptive_cap_key()
+        neg_remaining = get_multimodal_image_negative_cache_remaining(cap_key)
+        neg_cached = neg_remaining > 0.0
         disabled = {
             "supported": False,
             "kind": "none",
@@ -2102,9 +2220,10 @@ class LayaDecisionClient:
             "single_question": False,
             "is_small_jev": False,
             "model": self.model,
+            "negative_cached": neg_cached,
+            "negative_cache_remaining_seconds": neg_remaining,
         }
-        cap_key = self._adaptive_cap_key()
-        if is_multimodal_image_unsupported(cap_key):
+        if not self.multimodal_image_enabled or neg_cached:
             return disabled
         if self.mode == "gemini_decision":
             return {
@@ -2114,6 +2233,8 @@ class LayaDecisionClient:
                 "single_question": False,
                 "is_small_jev": False,
                 "model": self.model,
+                "negative_cached": False,
+                "negative_cache_remaining_seconds": 0.0,
             }
         if self.mode == "remote" and not getattr(self, "_cloudflare_request", False):
             model_tail = str(self.model or "").rsplit("/", 1)[-1].casefold()
@@ -2124,6 +2245,8 @@ class LayaDecisionClient:
                 "single_question": True,
                 "is_small_jev": "4b" in model_tail or "jev" in model_tail or model_tail in {"multilingual", ""},
                 "model": self.model,
+                "negative_cached": False,
+                "negative_cache_remaining_seconds": 0.0,
             }
         if self.mode == "astrbot":
             provider = resolve_astrbot_decision_provider(self.astrbot_context, self.astrbot_provider_id or None)
@@ -2151,6 +2274,8 @@ class LayaDecisionClient:
                     "single_question": single_q,
                     "is_small_jev": not is_frontier,
                     "model": model,
+                    "negative_cached": False,
+                    "negative_cache_remaining_seconds": 0.0,
                 }
         return disabled
 
@@ -2460,7 +2585,7 @@ class LayaDecisionClient:
     def _lane_concurrency_limit(self, lane: str) -> int:
         if lane == LANE_REALTIME_CHAT:
             return self.foreground_max_concurrency
-        return 2
+        return self.background_max_concurrency
 
     def _lane_key(self, lane: str) -> tuple[str, str, str, str, str]:
         return _breaker_key(
@@ -2477,7 +2602,11 @@ class LayaDecisionClient:
         if self.mode == "local":
             return None
         resolved_lane = normalize_laya_lane(lane) or self.lane
-        return _get_endpoint_breaker(self._lane_key(resolved_lane))
+        return _get_endpoint_breaker(
+            self._lane_key(resolved_lane),
+            failure_threshold=self.breaker_failure_threshold,
+            cooldown_seconds=self.breaker_cooldown_seconds,
+        )
 
     def _adaptive_cap_key(self) -> tuple[str, str, str, str]:
         if self.mode == "astrbot":
@@ -2852,7 +2981,7 @@ class LayaDecisionClient:
             raise LayaClientError("laya_response_invalid", "Laya intervention result is not an object")
         answers = raw_result.get("answers")
         answer = answers.get("intervention_need") if type(answers) is dict else None
-        choice = answer.get("choice") if type(answer) is dict and answer.get("type") == "choice" else None
+        choice = _extract_choice_value(answer)
         if type(choice) is not str or choice not in INTERVENTION_CHOICES:
             raise LayaClientError("laya_contract_invalid", "Laya returned an unsupported intervention category")
         if self.mode == "local":
@@ -2885,7 +3014,7 @@ class LayaDecisionClient:
             raise LayaClientError("laya_response_invalid", "Laya turn completeness result is not an object")
         answers = raw_result.get("answers")
         answer = answers.get("turn_state") if type(answers) is dict else None
-        choice = answer.get("choice") if type(answer) is dict and answer.get("type") == "choice" else None
+        choice = _extract_choice_value(answer)
         if type(choice) is not str or choice not in TURN_COMPLETENESS_CHOICES:
             raise LayaClientError("laya_contract_invalid", "Laya returned an unsupported turn_state category")
         if self.mode == "local":
@@ -2923,7 +3052,7 @@ class LayaDecisionClient:
             raise LayaClientError("laya_response_invalid", "Laya multimodal gate result is not an object")
         answers = raw_result.get("answers")
         answer = answers.get(question_key) if type(answers) is dict else None
-        choice = answer.get("choice") if type(answer) is dict and answer.get("type") == "choice" else None
+        choice = _extract_choice_value(answer)
         allowed = MULTIMODAL_GATE_CHOICES[question_key]
         if type(choice) is not str or choice not in allowed:
             raise LayaClientError("laya_contract_invalid", f"Laya returned an unsupported {question_key} category")
@@ -2998,8 +3127,9 @@ class LayaDecisionClient:
         answer = answers.get(field_name) if type(answers) is dict else None
         choice = None
         if type(answer) is dict:
-            if answer.get("type") == "choice" and isinstance(answer.get("choice"), str):
-                choice = answer.get("choice")
+            extracted = _extract_choice_value(answer)
+            if extracted is not None:
+                choice = extracted
             elif accept_boolean and isinstance(answer.get("value"), bool):
                 choice = "join" if answer["value"] else "skip"
         elif accept_boolean and isinstance(answer, bool):
@@ -3052,22 +3182,14 @@ class LayaDecisionClient:
             raise LayaClientError("laya_response_invalid", "Laya poke_action result is not an object")
         answers = raw_result.get("answers")
         action_ans = answers.get("poke_action") if type(answers) is dict else None
-        action_choice = (
-            action_ans.get("choice")
-            if type(action_ans) is dict and action_ans.get("type") == "choice" and isinstance(action_ans.get("choice"), str)
-            else None
-        )
+        action_choice = _extract_choice_value(action_ans)
         if type(action_choice) is not str or action_choice not in allowed_actions:
             raise LayaClientError("laya_contract_invalid", "Laya returned an unsupported poke_action category")
         intensity_choice = "normal"
         intensity_from_semantic = False
         if "poke_back_intensity" in questions and type(answers) is dict:
             intensity_ans = answers.get("poke_back_intensity")
-            raw_intensity = (
-                intensity_ans.get("choice")
-                if type(intensity_ans) is dict and intensity_ans.get("type") == "choice" and isinstance(intensity_ans.get("choice"), str)
-                else None
-            )
+            raw_intensity = _extract_choice_value(intensity_ans)
             if raw_intensity in POKE_BACK_INTENSITY_CHOICES:
                 intensity_choice = raw_intensity
                 intensity_from_semantic = True
@@ -3163,7 +3285,7 @@ class LayaDecisionClient:
             raise LayaClientError("laya_response_invalid", "Laya state delta result is not an object")
         answers = raw_result.get("answers")
         answer = answers.get("state_delta_present") if type(answers) is dict else None
-        choice = answer.get("choice") if type(answer) is dict and answer.get("type") == "choice" else None
+        choice = _extract_choice_value(answer)
         if type(choice) is not str or choice not in STATE_DELTA_CHOICES:
             raise LayaClientError("laya_contract_invalid", "Laya returned an unsupported state_delta_present category")
         if self.mode == "local":
@@ -3197,7 +3319,7 @@ class LayaDecisionClient:
             raise LayaClientError("laya_response_invalid", "Laya qzone gate result is not an object")
         answers = raw_result.get("answers")
         answer = answers.get(kind) if type(answers) is dict else None
-        choice = answer.get("choice") if type(answer) is dict and answer.get("type") == "choice" else None
+        choice = _extract_choice_value(answer)
         if type(choice) is not str or choice not in allowed:
             raise LayaClientError("laya_contract_invalid", f"Laya returned an unsupported {kind} category")
         if self.mode == "local":
@@ -3236,7 +3358,7 @@ class LayaDecisionClient:
         result = {}
         for name, question in questions.items():
             answer = answers.get(name) if isinstance(answers, dict) else None
-            choice = answer.get("choice") if isinstance(answer, dict) and answer.get("type") == "choice" else None
+            choice = _extract_choice_value(answer)
             if choice not in question["criteria"]:
                 raise LayaClientError("laya_contract_invalid", "Laya returned an unsupported DSH category")
             result[name] = choice
@@ -3458,6 +3580,8 @@ class LayaDecisionClient:
             payload = {"state": model_state, "questions": questions, "model": self.model}
         body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        if self.custom_headers:
+            headers.update(self.custom_headers)
         if self.api_key:
             auth_fn = getattr(self.transport, "auth_headers", None)
             if callable(auth_fn):
@@ -3469,25 +3593,37 @@ class LayaDecisionClient:
             and urlopen is _DEFAULT_URLOPEN
             and (not self.proxy or build_opener is _DEFAULT_BUILD_OPENER)
         )
-        try:
-            if use_httpx:
-                raw_body = await self._post_httpx(body, headers, float(effective_timeout))
-            else:
-                raw_body = await self._post_urllib(body, headers, float(effective_timeout))
-            if images:
-                clear_multimodal_image_unsupported(self._adaptive_cap_key())
-            return raw_body
-        except LayaClientError as error:
-            if images and isinstance(self.transport, _SystemOneTransport) and _is_image_unsupported_error(
-                error, question_count=len(questions),
-            ):
-                mark_multimodal_image_unsupported(self._adaptive_cap_key())
-                raise LayaClientError(
-                    "laya_multimodal_unsupported",
-                    f"SystemOne 端点不支持图片输入，已缓存降级：{error.reason}",
-                    http_status=error.http_status,
-                ) from error
-            raise
+        deadline = monotonic() + float(effective_timeout)
+        max_attempts = 1 + max(0, int(self.max_retries))
+        for attempt in range(1, max_attempts + 1):
+            remaining = max(0.05, deadline - monotonic())
+            try:
+                if use_httpx:
+                    raw_body = await self._post_httpx(body, headers, float(remaining))
+                else:
+                    raw_body = await self._post_urllib(body, headers, float(remaining))
+                if images:
+                    clear_multimodal_image_unsupported(self._adaptive_cap_key())
+                return raw_body
+            except LayaClientError as error:
+                if images and isinstance(self.transport, _SystemOneTransport) and _is_image_unsupported_error(
+                    error, question_count=len(questions),
+                ):
+                    mark_multimodal_image_unsupported(self._adaptive_cap_key())
+                    raise LayaClientError(
+                        "laya_multimodal_unsupported",
+                        f"SystemOne 端点不支持图片输入，已缓存降级：{error.reason}",
+                        http_status=error.http_status,
+                    ) from error
+                status = error_http_status(error)
+                transient = (
+                    error.code == "laya_transport_failed"
+                    or (status in {408, 429, 500, 502, 503, 504})
+                )
+                if attempt < max_attempts and transient and (deadline - monotonic()) > 0.35:
+                    await asyncio.sleep(min(0.25 * attempt, max(0.05, (deadline - monotonic()) * 0.25)))
+                    continue
+                raise
 
 
 def _diagnostic_response_text(value):

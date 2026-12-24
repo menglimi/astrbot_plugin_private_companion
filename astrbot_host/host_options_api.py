@@ -142,6 +142,7 @@ LAYA_RUNTIME_SPECS = {
     "semantic_debounce_maximum_wait_ms": ("private_debounce_semantic", "maximum_wait_ms", "int", 10, 120000, 15000),
     "semantic_debounce_threshold": ("private_debounce_semantic", "threshold", "open_unit", 0.0, 1.0, 0.8),
     "semantic_debounce_inference_timeout_ms": ("private_debounce_semantic", "inference_timeout_ms", "int", 10, 10000, 1500),
+    "semantic_debounce_model_dir": ("private_debounce_semantic", "model_dir", "str", 0, 512, ""),
 }
 LAYA_RUNTIME_FIELDS = frozenset(LAYA_RUNTIME_SPECS)
 
@@ -932,10 +933,13 @@ class HostOptionsWebAPI:
                 section.pop(key, None)
         for name, value in changes.items():
             section_name, key, kind, low, high, _default = LAYA_RUNTIME_SPECS[name]
+            if kind == "str" and isinstance(value, str):
+                value = value.strip()
             if not _laya_runtime_value_ok(kind, value, low, high):
                 bounds = (
                     "true or false" if kind == "bool"
                     else f"one of {', '.join(low)}" if kind == "enum"
+                    else f"a string up to {high} chars" if kind == "str"
                     else f"an integer between {low} and {high}" if kind == "int"
                     else f"a number greater than {low} and at most {high}" if kind == "open_unit"
                     else f"a number between {low} and {high}"
