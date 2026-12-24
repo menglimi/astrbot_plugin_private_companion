@@ -138,7 +138,7 @@
       document.head.appendChild(preload);
     })();
   </script>
-  <link rel="stylesheet" href="home-bundle.css?v=b19d314c94e44524" data-home-style>
+  <link rel="stylesheet" href="home-bundle.css?v=981977a1643c3c2f" data-home-style>
   <!-- 子页样式（含 console / workbench / 各专题页与字段对齐表）：保持静态 href 供宿主改写 asset_token，
        首次离开首页或打开需要子页样式的弹层时按原始级联顺序挂入 <head> 并等待 onload。 -->
   <template data-subpage-style="subpages"><link rel="stylesheet" href="subpages-bundle.css?v=01d974a98f9a7210"><link rel="stylesheet" href="qzone-images.css?v=9aba5513c594"><link rel="stylesheet" href="ui-field-align.css?v=3b97184e444d"></template>
@@ -217,12 +217,12 @@
        所以必须排在 app.js 之前。 -->
   <!-- 入场序列：只驱动体素控制器的公开接口，必须在 app.js 之前就位。 -->
   <!-- 工作区采用按需拆包；静态地址留在 inert template 中，运行时才请求。 -->
-  <template data-workspace-bundle="host"><script src="workspace-bundles/host.js?v=afa489719130"></script></template>
-  <template data-workspace-bundle="life"><script src="workspace-bundles/life.js?v=f2df2bfef95d"></script></template>
-  <template data-workspace-bundle="relationships"><script src="workspace-bundles/relationships.js?v=bcc5466e0867"></script></template>
-  <template data-workspace-bundle="identity"><script src="workspace-bundles/identity.js?v=200c1f477627"></script></template>
-  <template data-workspace-bundle="persona"><script src="workspace-bundles/persona.js?v=400d70671356"></script></template>
-  <template data-workspace-bundle="designer"><script src="workspace-bundles/designer.js?v=957123df4899"></script></template>
+  <template data-workspace-bundle="host"><script src="workspace-bundles/host.js?v=4c00229c290c"></script></template>
+  <template data-workspace-bundle="life"><script src="workspace-bundles/life.js?v=a8d8877827c1"></script></template>
+  <template data-workspace-bundle="relationships"><script src="workspace-bundles/relationships.js?v=747120656d31"></script></template>
+  <template data-workspace-bundle="identity"><script src="workspace-bundles/identity.js?v=bd60ed90c6e0"></script></template>
+  <template data-workspace-bundle="persona"><script src="workspace-bundles/persona.js?v=f6ff92338241"></script></template>
+  <template data-workspace-bundle="designer"><script src="workspace-bundles/designer.js?v=084eedffe4e5"></script></template>
   <!-- 设置与迁移工作区：依赖 product-page.js 的桥接与错误翻译。 -->
   <!-- 工作台内核必须先于使用它的编辑器加载（config-editor / expression-page
        都依赖 CompanionWorkbench）。 -->

@@ -120,7 +120,7 @@
   --t-tab-active-shadow:inset 0 1px 0 color-mix(in srgb,var(--t-surface-raised) 72%,transparent),0 1px 2px color-mix(in srgb,var(--t-accent) 10%,transparent);
   --t-scene-light:day;
   --skin-heading-font:"MiSans","Microsoft YaHei","PingFang SC",system-ui,sans-serif;
-  --skin-canvas-pattern:repeating-linear-gradient(90deg,transparent 0 63px,color-mix(in srgb,var(--t-accent) 5%,transparent) 63px 64px);
+  --skin-canvas-pattern:none;
   --skin-canvas-size:auto;
 }
 
@@ -5119,16 +5119,13 @@ button:focus-visible,a:focus-visible,input:focus-visible,textarea:focus-visible,
 
 #homeShell{background-color:var(--t-canvas);background-image:var(--skin-canvas-pattern,none);
   background-size:var(--skin-canvas-size,auto);background-attachment:scroll}
-#homeShell .rail{background-color:var(--t-surface);background-image:var(--skin-canvas-pattern,none);
-  background-size:var(--skin-canvas-size,auto);border-right-color:var(--t-line);border-top-color:var(--t-line)}
+#homeShell .rail{background-color:var(--t-surface);border-right-color:var(--t-line);border-top-color:var(--t-line)}
 #homeShell .shell-nav-link{border-radius:var(--r-sm)}
 #homeShell .shell-panel{border-radius:var(--r-lg);box-shadow:var(--t-shadow-lift)}
-#homeShell .shell-panel-head{background-color:var(--t-surface-soft);
-  background-image:var(--skin-canvas-pattern,none);background-size:var(--skin-canvas-size,auto)}
+#homeShell .shell-panel-head{background-color:var(--t-surface-soft)}
 #homeShell .page-heading h1,#homeShell .shell-panel-head h2,#homeShell .stage-bar h2,
 #homeShell .ap-block-head h2{font-family:var(--skin-heading-font,inherit)}
-#homeShell .stage-region .room-stage{background-color:var(--t-surface-soft);
-  background-image:var(--skin-canvas-pattern,none);background-size:var(--skin-canvas-size,auto)}
+#homeShell .stage-region .room-stage{background-color:var(--t-surface-soft)}
 
 /* 通用弹层、表单、胶囊与吐司统一接入语义令牌，避免深色主题出现白底浅字或冷紫残留。 */
 dialog{border-color:var(--t-line-firm);background:var(--t-surface-raised);color:var(--t-text);box-shadow:var(--t-shadow-lift)}

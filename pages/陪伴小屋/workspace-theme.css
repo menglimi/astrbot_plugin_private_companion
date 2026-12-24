@@ -39,10 +39,6 @@
   color-scheme: dark;
   --backdrop: var(--scrim, color-mix(in srgb, var(--t-canvas) 62%, transparent));
 }
-:root[data-theme] body {
-  background-image:var(--skin-canvas-pattern,none);
-  background-size:var(--skin-canvas-size,auto);
-}
 :root[data-theme] h1,:root[data-theme] h2 {
   font-family:var(--skin-heading-font,inherit);
 }
