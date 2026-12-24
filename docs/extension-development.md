@@ -17,7 +17,9 @@
 - 外部状态槽、共同活动租约与事件余韵：`external_state_api_version == "companion.external-state.v1"`；
 - 外部主动信号与声明式主动能力：`external_proactive_api_version == "companion.external-proactive.v1"`；
 - 角色公开身份、UI 卡片、移动网关反代与游戏会话：`game_session_api_version == "companion.game-session.v1"`；
-- 只读产物字节与元数据门面：`artifact_read_api_version == "companion.extension-artifact.v1"`。
+- 只读产物字节与元数据门面：`artifact_read_api_version == "companion.extension-artifact.v1"`；
+- 声明式能力面板槽位：`capability_panel_api_version == "companion.capability-panel.v1"`；
+- 通用无状态服务提供方：`service_provider_api_version == "companion.service-provider.v1"`。
 
 ### 纯字典契约与许可证隔离（MIT-Safe Boundary）
 
@@ -292,6 +294,66 @@ class ExampleWidgetExtension:
             kind="game", summary=summary, mood_cue="意犹未尽", invite_interest=0.7,
         )
 ```
+
+## 声明式能力面板与通用服务提供方（CEP v2）
+
+无独立网页的实用能力插件（如网页正文读取、语音转写或受控工具能力）可以通过以下两个零耦合原语自然接入「陪伴小屋」界面与运行时，未安装时全链路保持 **O(1) 零痕迹退化**：
+
+### 1. 零轮询就绪钩子：`on_companion_cep_ready(extension_api)`
+
+为避免插件加载顺序竞态或热重载失联，第三方插件无需开启轮询定时器：
+
+- 在 `initialize()` 中按插件目录名查找 `astrbot_plugin_private_companion` 并挂载；
+- 同时在插件类上实现可选的鸭子类型方法 `on_companion_cep_ready(self, extension_api)`（同步或异步均可）；当陪伴插件完成启动或热重载时，宿主会一次性通知所有已激活插件重新绑定，异常互相隔离；
+- 在 `terminate()` 中使用注册返回的令牌调用对应的 `unregister_*` 方法释放资源。
+
+### 2. 声明式能力面板：`companion.capability-panel.v1`
+
+通过 `api.register_capability_panel(...)` 向「陪伴小屋」标准语义槽位挂载原生风格卡片，宿主会通过 `plugin_active()` 校验真实已激活 Star 实例防止冒名：
+
+- **允许的主/次槽位**（`capabilities()["capability_panel_slots"]`）：
+  `understanding.web`、`understanding.voice`、`understanding.image`、`understanding.video`、`understanding.file`、`models.search`、`models.voice`、`action.capabilities`、`perception.external`（`secondary_slots` 最多 2 个且不得与主槽位重复）。
+- **状态采集与清洗**：`get_status()` 返回 `companion.capability-status.v1` 纯字典（`state`、`state_label`、`summary`、`version`、最多 6 项 `metrics`、最多 6 枚只读 `badges`、最多 4 条脱敏 `warnings`、`values`、`revision`）。宿主对单面板强制 1.5 秒超时隔离与 3 秒短缓存，并自动剥离任何密钥字段、凭据 URL 或本机绝对路径。
+- **快捷配置安全护栏**：`settings_schema` 最多 12 项，字段 `type` 仅允许 `bool`、`int`、`float`、`select`、`text_readonly`；协议层硬禁止任何包含 `secret`、`password`、`token`、`key`、`cookie`、`path`、`proxy`、`admin_only`、`allowed_users`、`whitelist`、`enable_evaluate`、`enable_upload` 等敏感/高危字段名。管理员通过 Dashboard 修改时，宿主先校验乐观锁 `revision` 与类型/上下界/选项白名单，再调用 `update_settings(validated_changes)`。密钥与放权项应留给 AstrBot 原生插件配置页（通过 `config_route` 跳转）。
+- **安全运维动作**：`actions` 最多声明 4 个有界动作，支持二次确认文案 `confirm`，执行超时 10 秒并返回 `{ok, message}`。
+
+```python
+class ExampleWebReaderPlugin:
+    def on_companion_cep_ready(self, api):
+        self._panel_token = api.register_capability_panel(
+            "example.web_reader.main",
+            plugin_id="example_web_reader",
+            plugin=self,
+            slot="understanding.web",
+            secondary_slots=("models.search",),
+            title="示例网页正文读取",
+            subtitle="正文提取与缓存管理",
+            icon="globe",
+            priority=60,
+            is_active=lambda: self._enabled,
+            get_status=self._panel_status,
+            settings_schema=[
+                {"key": "enabled", "type": "bool", "label": "启用抓取", "default": True},
+                {"key": "timeout_sec", "type": "int", "label": "超时（秒）", "min": 5, "max": 60, "default": 15},
+            ],
+            update_settings=self._update_safe_settings,
+            actions=[{"id": "clear_cache", "label": "清空缓存", "icon": "trash-2"}],
+            run_action=self._run_action,
+            service_types=("web.fetch_article",),
+            config_route="/#/extension/plugins",
+        )
+```
+
+### 3. 通用无状态服务提供方：`companion.service-provider.v1`
+
+通过 `api.register_service_provider(service_type, provider_id, *, plugin_id, plugin, display_name, handler, priority=50, timeout_seconds=12.0, is_active=None, metadata=None)` 注册无状态实用能力：
+
+| 服务类型 (`service_type`) | 请求字典字段 | 响应字典字段 | 宿主行为与安全约定 |
+|---|---|---|---|
+| `web.fetch_article` | `url`, `max_chars`, `timeout_seconds`, `purpose` (`chat_link` / `news_enrich`), `render_js` | `ok`, `status` (`full` / `title_only` / `blocked` / `challenge` / `unsupported` / `error`), `title`, `content`, `final_url`, `source_tier`, `from_cache`, `reason` | 按 `(-priority, provider_id)` 调度；`content` 裁剪至 `<= 24000` 字、超时钳制 `<= 25s`；返回 `status in {"blocked", "challenge"}` 时宿主**硬停且不绕过**；失败/停用/超时自动回落宿主内置链路。 |
+| `audio.transcribe` | `audio_bytes`, `mime_type`, `file_path`, `mode` (`simple` / `rich`), `purpose` (`mobile_moment` / `together_call`), `timeout_seconds` | `ok`, `transcript`, `rich_text`, `emotion`, `speaker`, `speed`, `ambient`, `summary`, `engine`, `model`, `fallback_used`, `from_cache`, `reason` | 按优先级调度；`transcript` / `rich_text` 裁剪至 `<= 8192` 字；用于手机动态语音与一起房间语音兜底，未注册或停用时自动回落 AstrBot 默认 STT。 |
+
+- **双层授权边界**：涉及私聊数据的 `WindowGrants` 依然严格默认拒绝（Fail-Closed），可通过 `register_extension(..., display_name=...)` 声明展示名；无状态实用服务的 `ServiceGrants`（持久化于 `runtime_metadata` 的 `cep.service.v1:*`）对已安装并激活的插件默认开启，管理员可在「外部插件授权」或能力面板随时一键停用/重新启用并即刻生效。
 
 ## 版本兼容与发布
 

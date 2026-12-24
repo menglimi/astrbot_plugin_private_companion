@@ -253,6 +253,9 @@ def read_settings(config: Any) -> dict[str, Any]:
     return settings
 
 
+_PROCESSING_ACK_PICKER_SUFFIXES = (":thinking", ":hourglass")
+
+
 def resolve_track_policy(settings: Mapping[str, Any], *, picker_source: str = "static") -> ReactionTrackPolicy:
     """Resolve the active semantic track policy for a reaction turn."""
     mode = str(settings.get("semantics_mode") or "auto").strip().lower()
@@ -262,7 +265,9 @@ def resolve_track_policy(settings: Mapping[str, Any], *, picker_source: str = "s
         return REACTION_TRACK_REGISTRY["emotional_keep"]
     picker_mode = normalize_picker_mode(settings.get("picker_mode"))
     source = str(picker_source or "static").strip()
-    if picker_mode in _EMBEDDING_PICKER_MODES and source.endswith(":thinking"):
+    if source.endswith(":hourglass"):
+        return REACTION_TRACK_REGISTRY["processing_ack"]
+    if picker_mode in _EMBEDDING_PICKER_MODES and source.endswith(_PROCESSING_ACK_PICKER_SUFFIXES):
         return REACTION_TRACK_REGISTRY["processing_ack"]
     if (
         picker_mode != "static"

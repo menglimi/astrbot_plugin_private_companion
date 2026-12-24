@@ -1,6 +1,7 @@
 """Recognize explicit private calendar commands."""
 
 from dataclasses import dataclass
+from datetime import datetime
 import logging
 
 from companion_v2.execution.models import TaskError
@@ -16,6 +17,7 @@ logger = logging.getLogger(__name__)
 
 
 _COMMANDS = {
+    "待接受约定": ("pending", False),
     "生成日程": ("daily", False),
     "刷新日程": ("daily", True),
     "重新生成日程": ("daily", True),
@@ -74,6 +76,9 @@ async def receive_calendar_command(controller, event, session, *, target=None):
             await session.accept_calendar_commitment(
                 *args, identifier=command.identifier, expected_revision=command.revision)
             text = "已接受约定。"
+        elif command.mode == "pending":
+            items = await session.pending_calendar_commitments(*args)
+            text = pending_commitments_text(items)
         else:
             report = await session.plan_calendar(*args, mode=command.mode, refresh=command.refresh)
             text = calendar_result_text(report)
@@ -117,6 +122,30 @@ def calendar_result_text(report):
         return "这条日程生成请求已经处理过，没有重复写入。"
     code = report.get("code") or report.get("state") or "planning_incomplete"
     return calendar_error_text(code)
+
+
+def pending_commitments_text(items):
+    """Show a few copyable confirmations in the authenticated private window."""
+    rows = []
+    for item in items[:8]:
+        identifier = item.get("id")
+        revision = item.get("revision")
+        title = " ".join(str(item.get("title") or "未命名约定").split())[:48]
+        start_text = item.get("next_start")
+        if (not isinstance(identifier, str) or not identifier or any(char.isspace() for char in identifier)
+                or type(revision) is not int or revision < 1 or not isinstance(start_text, str)):
+            continue
+        try:
+            start = datetime.fromisoformat(start_text)
+        except ValueError:
+            continue
+        rows.append(
+            f"{len(rows) + 1}. {title} · {start:%m-%d %H:%M}\n"
+            f"/陪伴 接受约定 {identifier} {revision}"
+        )
+    if not rows:
+        return "目前没有待接受的未来约定。"
+    return "待接受的约定，确认前查看时间后发送对应命令即可。\n\n" + "\n\n".join(rows)
 
 
 def calendar_error_text(code):

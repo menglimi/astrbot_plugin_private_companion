@@ -21,13 +21,18 @@ both AstrBot 4.28-4.29.x and AstrBot 4.30+.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Iterator, Mapping
 from copy import deepcopy
 import dataclasses
+from datetime import datetime, timezone
+import functools
 import importlib
 import inspect
 import json
 import logging
+import math
+import time
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -222,17 +227,34 @@ def _runtimes_from_context(star_context: Any) -> list[Any]:
     """Return registered AstrBot 4.30 ``AgentRuntime`` objects from a Star Context."""
     if star_context is None:
         return []
+    ordered: list[Any] = []
+    seen_ids: set[int] = set()
+
+    def _add(candidate: Any) -> None:
+        if candidate is None:
+            return
+        marker = id(candidate)
+        if marker in seen_ids:
+            return
+        seen_ids.add(marker)
+        ordered.append(candidate)
+
     agent_service = getattr(star_context, "agent", None)
     runtimes = getattr(agent_service, "_runtimes", None)
     if not isinstance(runtimes, Mapping):
-        return []
-    ordered: list[Any] = []
-    primary = runtimes.get("astrbot")
-    if primary is not None:
-        ordered.append(primary)
-    for name, runtime in runtimes.items():
-        if name != "astrbot" and runtime is not None:
-            ordered.append(runtime)
+        runtimes = getattr(agent_service, "runtimes", None)
+    if isinstance(runtimes, Mapping):
+        _add(runtimes.get("astrbot"))
+        for name, runtime in runtimes.items():
+            if name != "astrbot":
+                _add(runtime)
+    for direct in (
+        agent_service,
+        getattr(star_context, "agent_runtime", None),
+        getattr(star_context, "runtime", None),
+    ):
+        if callable(getattr(direct, "active_turn", None)):
+            _add(direct)
     return ordered
 
 
@@ -346,6 +368,346 @@ def active_host_turns(context: Any = None) -> dict[str, Any]:
                 if turn is not None:
                     turns[umo] = turn
     return turns
+
+
+def _host_turn_is_done(target: Any) -> bool:
+    if target is None:
+        return True
+    done_attr = getattr(target, "done", None)
+    if callable(done_attr):
+        try:
+            if done_attr():
+                return True
+        except Exception:
+            pass
+    elif isinstance(done_attr, bool) and done_attr:
+        return True
+    task = getattr(target, "_task", None)
+    if task is not None:
+        task_done = getattr(task, "done", None)
+        if callable(task_done):
+            try:
+                if task_done():
+                    return True
+            except Exception:
+                pass
+    return False
+
+
+def _host_turn_event(turn: Any, runner: Any) -> Any:
+    if turn is not None:
+        turn_event = getattr(getattr(turn, "input", None), "event", None)
+        if turn_event is not None:
+            return turn_event
+        direct_event = getattr(turn, "event", None)
+        if direct_event is not None:
+            return direct_event
+    if runner is not None:
+        exec_event = getattr(getattr(getattr(runner, "run_context", None), "context", None), "event", None)
+        if exec_event is not None:
+            return exec_event
+        return getattr(runner, "event", None)
+    return None
+
+
+def _matches_event_filter(bound_event: Any, *, exclude_event: Any = None, match_event: Any = None) -> bool:
+    if exclude_event is not None and bound_event is exclude_event:
+        return False
+    if match_event is not None and bound_event is not match_event:
+        return False
+    return True
+
+
+def resolve_active_host_turn(
+    umo: str,
+    context: Any = None,
+    *,
+    exclude_event: Any = None,
+    match_event: Any = None,
+) -> tuple[Any | None, Any | None]:
+    """Resolve the active ``(turn, runner)`` holding ``umo`` across AstrBot <=4.29 and 4.30+."""
+    if not isinstance(umo, str) or not umo.strip():
+        return None, None
+    normalized_umo = umo.strip()
+
+    runtimes: list[Any] = []
+    seen_runtimes: set[int] = set()
+    for runtime in (*_runtimes_from_context(context), *_runtimes_from_star_registry()):
+        marker = id(runtime)
+        if marker not in seen_runtimes:
+            seen_runtimes.add(marker)
+            runtimes.append(runtime)
+
+    for runtime in runtimes:
+        active_turn_fn = getattr(runtime, "active_turn", None)
+        if callable(active_turn_fn):
+            try:
+                turn = active_turn_fn(normalized_umo)
+            except Exception:
+                turn = None
+            if turn is not None and not _host_turn_is_done(turn):
+                runner = _runner_from_turn(turn)
+                bound_event = _host_turn_event(turn, runner)
+                if _matches_event_filter(
+                    bound_event, exclude_event=exclude_event, match_event=match_event
+                ):
+                    return turn, runner
+
+        sessions = getattr(runtime, "_sessions", None)
+        if isinstance(sessions, Mapping):
+            for session in tuple(sessions.values()):
+                if (
+                    getattr(session, "umo", None) != normalized_umo
+                    or getattr(session, "is_main", True) is False
+                ):
+                    continue
+                turn = getattr(session, "active_turn", None)
+                if turn is None or _host_turn_is_done(turn):
+                    continue
+                runner = _runner_from_turn(turn)
+                bound_event = _host_turn_event(turn, runner)
+                if _matches_event_filter(
+                    bound_event, exclude_event=exclude_event, match_event=match_event
+                ):
+                    return turn, runner
+
+    try:
+        from astrbot.core.pipeline.process_stage.follow_up import _ACTIVE_AGENT_RUNNERS
+    except (ImportError, AttributeError):
+        _ACTIVE_AGENT_RUNNERS = None
+    if isinstance(_ACTIVE_AGENT_RUNNERS, Mapping):
+        runner = _ACTIVE_AGENT_RUNNERS.get(normalized_umo)
+        if runner is not None and not _host_turn_is_done(runner):
+            bound_event = _host_turn_event(None, runner)
+            if _matches_event_filter(
+                bound_event, exclude_event=exclude_event, match_event=match_event
+            ):
+                return None, runner
+
+    return None, None
+
+
+@functools.lru_cache(maxsize=1)
+def host_pipeline_closes_stopped_generators() -> bool:
+    """Return True when AstrBot's ``PipelineScheduler`` closes stopped stage generators.
+
+    AstrBot 4.30+ wraps stage async generators in ``contextlib.aclosing(...)``
+    so calling ``event.stop_event()`` mid-streaming still unwinds
+    ``InternalAgentSubStage`` and releases ``session_lock``. Older AstrBot
+    <=4.29.x executes ``if event.is_stopped(): break`` without closing the
+    suspended generator, leaking ``session_lock_manager.acquire_lock(umo)``.
+    """
+    try:
+        from astrbot.core.pipeline.scheduler import PipelineScheduler
+        source = inspect.getsource(PipelineScheduler._process_stages)
+    except Exception:
+        return True
+    return "aclosing" in source
+
+
+def is_host_session_lock_held(umo: str) -> bool | None:
+    """Best-effort read-only probe of AstrBot's per-UMO ``session_lock_manager``."""
+    if not isinstance(umo, str) or not umo.strip():
+        return None
+    try:
+        from astrbot.core.utils.session_lock import session_lock_manager
+    except Exception:
+        return None
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+    try:
+        loop_managers = getattr(session_lock_manager, "_loop_managers", None)
+        if loop_managers is None:
+            return None
+        loop_mgr = loop_managers.get(loop)
+        if loop_mgr is None:
+            return False
+        locks = getattr(loop_mgr, "_locks", None)
+        if not isinstance(locks, Mapping):
+            return None
+        lock = locks.get(umo.strip())
+        if lock is None:
+            return False
+        locked = getattr(lock, "locked", None)
+        return bool(locked()) if callable(locked) else None
+    except Exception:
+        return None
+
+
+def _age_seconds_from_timestamp(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, datetime):
+        moment = value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+        return max(0.0, (datetime.now(timezone.utc) - moment).total_seconds())
+    if isinstance(value, (int, float)):
+        numeric = float(value)
+        if not math.isfinite(numeric) or numeric < 0:
+            return None
+        if numeric > 1e11:
+            numeric /= 1000.0
+        if numeric > 1_000_000_000:
+            return max(0.0, time.time() - numeric)
+        return max(0.0, time.monotonic() - numeric)
+    return None
+
+
+def _finite_non_negative(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    numeric = float(value)
+    if not math.isfinite(numeric) or numeric < 0:
+        return None
+    return numeric
+
+
+def inspect_active_host_turn(turn: Any, runner: Any = None) -> dict[str, Any]:
+    """Read duck-typed identity, elapsed/idle age, and progress signature for a host turn."""
+    turn_id = (
+        getattr(turn, "id", None)
+        or getattr(turn, "turn_id", None)
+        or (f"runner:{id(runner)}" if runner is not None else f"turn:{id(turn)}")
+    )
+    elapsed: float | None = None
+    if turn is not None:
+        try:
+            elapsed = _finite_non_negative(getattr(turn, "elapsed_seconds", None))
+        except Exception:
+            elapsed = None
+        if elapsed is None:
+            for attr in ("_started_at", "started_at", "created_at"):
+                try:
+                    age = _age_seconds_from_timestamp(getattr(turn, attr, None))
+                except Exception:
+                    age = None
+                if age is not None:
+                    elapsed = age
+                    break
+
+    idle: float | None = None
+    event_count: int | None = None
+    if turn is not None:
+        for attr in ("idle_seconds", "seconds_since_last_progress"):
+            try:
+                candidate = _finite_non_negative(getattr(turn, attr, None))
+            except Exception:
+                candidate = None
+            if candidate is not None:
+                idle = candidate
+                break
+        if idle is None:
+            for attr in ("last_progress_at", "last_activity_at", "updated_at"):
+                try:
+                    age = _age_seconds_from_timestamp(getattr(turn, attr, None))
+                except Exception:
+                    age = None
+                if age is not None:
+                    idle = age
+                    break
+        events = getattr(turn, "_events", None)
+        if not isinstance(events, (list, tuple)):
+            raw_events = getattr(turn, "events", None)
+            events = raw_events if isinstance(raw_events, (list, tuple)) else None
+        if isinstance(events, (list, tuple)):
+            event_count = len(events)
+            if idle is None and events:
+                try:
+                    idle = _age_seconds_from_timestamp(getattr(events[-1], "created_at", None))
+                except Exception:
+                    idle = None
+
+    runner_sig: tuple[Any, ...] = ()
+    if runner is not None:
+        run_context = getattr(runner, "run_context", None)
+        messages = getattr(run_context, "messages", None)
+        msg_count = len(messages) if isinstance(messages, (list, tuple)) else 0
+        step_used = getattr(runner, "_step_budget_used", None)
+        stats = getattr(runner, "stats", None)
+        usage = getattr(stats, "token_usage", None)
+        total_tokens = getattr(usage, "total", None)
+        parts = getattr(runner, "_message_parts", None)
+        part_count = len(parts) if isinstance(parts, (list, tuple)) else 0
+        state = getattr(runner, "_state", getattr(runner, "state", None))
+        runner_sig = (msg_count, step_used, total_tokens, part_count, str(state))
+
+    progress_sig = (
+        event_count,
+        getattr(turn, "has_emitted_visible_text", None) if turn is not None else None,
+        getattr(turn, "progress_count", None) if turn is not None else None,
+        getattr(turn, "step_count", None) if turn is not None else None,
+        runner_sig,
+    )
+    return {
+        "turn_id": str(turn_id),
+        "elapsed_seconds": elapsed,
+        "idle_seconds": idle,
+        "progress_signature": progress_sig,
+    }
+
+
+def stop_active_host_turn(
+    turn: Any,
+    runner: Any = None,
+    *,
+    force_cancel: bool = False,
+    pending_tasks: set[asyncio.Task[Any]] | None = None,
+) -> str | None:
+    """Invoke duck-typed stop/cancel controls on a stalled host turn or runner."""
+    targets: tuple[tuple[str, Any, tuple[str, ...]], ...] = (
+        (
+            ("turn", turn, ("cancel",)),
+            ("runner", runner, ("cancel", "abort", "request_stop")),
+        )
+        if force_cancel
+        else (
+            ("turn", turn, ("request_stop", "stop", "cancel")),
+            ("runner", runner, ("request_stop", "stop", "abort", "cancel")),
+        )
+    )
+    for label, target, methods in targets:
+        if target is None:
+            continue
+        for method_name in methods:
+            hook = getattr(target, method_name, None)
+            if not callable(hook):
+                continue
+            try:
+                result = hook()
+            except Exception as error:
+                logger.warning(
+                    "[CompanionV2] 调用宿主轮次停止方法失败 action=%s.%s error_type=%s",
+                    label, method_name, type(error).__name__,
+                )
+                continue
+            if inspect.isawaitable(result):
+                task = asyncio.ensure_future(result)
+                if pending_tasks is not None:
+                    pending_tasks.add(task)
+
+                def _on_done(
+                    done_task: asyncio.Task[Any],
+                    _label: str = label,
+                    _method: str = method_name,
+                ) -> None:
+                    if pending_tasks is not None:
+                        pending_tasks.discard(done_task)
+                    if done_task.cancelled():
+                        return
+                    try:
+                        exc = done_task.exception()
+                    except Exception:
+                        exc = None
+                    if exc is not None:
+                        logger.warning(
+                            "[CompanionV2] 宿主轮次停止异步任务失败 action=%s.%s error_type=%s",
+                            _label, _method, type(exc).__name__,
+                        )
+
+                task.add_done_callback(_on_done)
+            return f"{label}.{method_name}"
+    return None
 
 
 async def is_session_tts_enabled(context: Any, umo: str) -> bool:
@@ -841,6 +1203,7 @@ __all__ = [
     "MainAgentBuildConfig",
     "SessionOverridesCompat",
     "active_host_runners",
+    "active_host_turns",
     "build_main_agent",
     "build_main_agent_config",
     "callable_accepts_kwarg",
@@ -851,11 +1214,16 @@ __all__ = [
     "get_session_conv",
     "has_main_agent_builder",
     "host_agent_section",
+    "host_pipeline_closes_stopped_generators",
     "host_usage_models",
     "import_web_search_tools",
+    "inspect_active_host_turn",
+    "is_host_session_lock_held",
     "is_local_agent_runtime",
     "is_session_tts_enabled",
     "load_session_conversation",
     "provider_supports_modality",
+    "resolve_active_host_turn",
     "resolve_main_agent_api",
+    "stop_active_host_turn",
 ]

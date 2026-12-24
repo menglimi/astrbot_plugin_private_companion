@@ -5,9 +5,9 @@ window.CompanionOutputPage=(()=>{
   const PLATFORMS={auto:"自动识别",openai:"OpenAI 兼容接口",openrouter:"OpenRouter",xai:"xAI Grok Imagine",agnes:"Agnes",sensenova:"商汤日日新",minimax:"MiniMax",doubao:"火山引擎 / 豆包",bailian:"阿里云百炼",modelscope:"魔搭社区",gemini:"Google Gemini"};
   const ALBUM_PAGE_SIZES=[24,48,60];
   const ALBUM_FILTERS=[["all","全部"],["image.generate","文生图"],["edit","改图"],["wardrobe.outfit","每日穿搭"]];
-  const ALBUM_ORIGINS=[["all","全部来源"],["private","私聊"],["group","群聊"],["qzone","QQ空间"]];
-  const ALBUM_ORIGIN_LABELS={private:"私聊",group:"群聊",qzone:"QQ空间",daily_outfit:"每日穿搭"};
-  const ALBUM_ACTION_LABELS={"image.generate":"文生图","image.edit":"改图","image.mask_edit":"蒙版改图","wardrobe.outfit":"每日穿搭","qzone.life_image":"空间配图"};
+  const ALBUM_ORIGINS=[["all","全部来源"],["private","私聊"],["group","群聊"],["proactive","主动联系"],["qzone","QQ空间"]];
+  const ALBUM_ORIGIN_LABELS={private:"私聊",group:"群聊",proactive:"主动联系",qzone:"QQ空间",daily_outfit:"每日穿搭"};
+  const ALBUM_ACTION_LABELS={"image.generate":"文生图","image.edit":"改图","image.mask_edit":"蒙版改图","wardrobe.outfit":"每日穿搭","qzone.life_image":"空间配图","proactive.image":"主动配图"};
   const ALBUM_BATCH_PAGES=3;
   const ALBUM_FULL_CACHE_MAX=12;
   const REFERENCE_ROLES=[["identity","身份"],["co_character","关联人物"],["outfit","穿搭"],["pose","姿态"],["scene","场景"],["style","风格"],["background","背景"],["continuity","连续性"],["edit_source","编辑源"],["edit_mask","编辑遮罩"]];
@@ -196,7 +196,7 @@ window.CompanionOutputPage=(()=>{
     return ALBUM_ACTION_LABELS[action]||action||"生成图片";
   }
   function albumOriginLabel(item){
-    const kind=item?.origin_kind||(item?.action==="wardrobe.outfit"?"daily_outfit":item?.action==="qzone.life_image"?"qzone":"");
+    const kind=item?.origin_kind||(item?.action==="wardrobe.outfit"?"daily_outfit":item?.action==="qzone.life_image"?"qzone":item?.action==="proactive.image"?"proactive":"");
     return ALBUM_ORIGIN_LABELS[kind]||"";
   }
   function groupScopeDisplayName(scopeId){
@@ -472,14 +472,15 @@ window.CompanionOutputPage=(()=>{
   }
   function albumCard(item,index){
     const isOutfit=item.action==="wardrobe.outfit";
-    const originKind=item.origin_kind||(isOutfit?"daily_outfit":item.action==="qzone.life_image"?"qzone":"private");
+    const originKind=item.origin_kind||(isOutfit?"daily_outfit":item.action==="qzone.life_image"?"qzone":item.action==="proactive.image"?"proactive":"private");
     const headline=isOutfit&&item.local_date?item.local_date:formatTime(item.created_at);
-    const originTag=originKind==="group"||originKind==="qzone"?albumOriginLabel(item):"";
+    const originTag=originKind==="group"||originKind==="qzone"||originKind==="proactive"?albumOriginLabel(item):"";
     const meta=[item.width&&item.height?item.width+' × '+item.height:'',formatMimeLabel(item.mime_type),originTag,albumActionLabel(item.action)].filter(Boolean).join(' · ')||'生成图片';
     const checked=albumSelectedIds.has(item.image_id);
     const tip=item.filename?` title="${esc(item.filename)}"`:"";
     const badge=isOutfit?'<span class="output-album-card-badge">每日穿搭</span>'
       :originKind==="group"?'<span class="output-album-card-badge is-group">群聊</span>'
+      :originKind==="proactive"?'<span class="output-album-card-badge is-proactive">主动联系</span>'
       :originKind==="qzone"?'<span class="output-album-card-badge is-qzone">QQ空间</span>'
       :'';
     return '<article class="output-album-card'+(checked?' is-selected':'')+'"><label class="output-album-select"><input type="checkbox" data-output-album-select="'+esc(item.image_id)+'"'+(checked?' checked':'')+' aria-label="选择产出图片 '+(index+1)+'"></label>'+badge+'<button type="button" class="output-album-open" data-output-native-action="album-open" data-output-image-index="'+index+'"'+tip+' aria-label="查看产出图片 '+(index+1)+'"><img src="'+esc(item.thumbnail)+'" alt="'+esc(item.filename||albumActionLabel(item.action))+'" loading="lazy" decoding="async"><span class="output-album-card-meta"><strong>'+esc(headline)+'</strong><small>'+esc(meta)+'</small></span></button></article>';
@@ -987,7 +988,7 @@ window.CompanionOutputPage=(()=>{
           <div class="output-album-lightbox-head-copy">
             <strong>${esc(headingTitle)}</strong>
             ${posChip}
-            ${isReference?refRoleTags:isWorkCover?`<span class="output-album-lightbox-tag">${esc(item.work_type||"作品书封")}</span>`:`${(meta.origin_kind==="group"||meta.origin_kind==="qzone")?`<span class="output-album-lightbox-origin is-${esc(meta.origin_kind)}">${esc(meta.origin_kind==="group"&&meta.origin_scope_id?groupScopeDisplayName(meta.origin_scope_id):albumOriginLabel(meta))}</span>`:""}
+            ${isReference?refRoleTags:isWorkCover?`<span class="output-album-lightbox-tag">${esc(item.work_type||"作品书封")}</span>`:`${(meta.origin_kind==="group"||meta.origin_kind==="proactive"||meta.origin_kind==="qzone")?`<span class="output-album-lightbox-origin is-${esc(meta.origin_kind)}">${esc(meta.origin_kind==="group"&&meta.origin_scope_id?groupScopeDisplayName(meta.origin_scope_id):albumOriginLabel(meta))}</span>`:""}
             <span class="output-album-lightbox-tag">${esc(albumActionLabel(meta.action))}</span>`}
           </div>
           <div class="output-album-lightbox-head-actions">

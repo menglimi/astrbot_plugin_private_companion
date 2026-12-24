@@ -332,6 +332,48 @@ class CalendarPlanningTests(StateFixture, unittest.IsolatedAsyncioTestCase):
         self.model_behavior = lambda envelope: self.response(envelope)
         return app, context, manager
 
+    async def test_pending_commitments_lists_only_future_unaccepted_items(self):
+        app, context, _ = await self.ready()
+        app.calendar.command(
+            context,
+            identifier="movie-night",
+            action="create",
+            expected_revision=0,
+            operation_key="create-movie-night",
+            data=calendar_data(kind="commitment", title="一起去看电影"),
+        )
+        app.calendar.command(
+            context,
+            identifier="already-accepted",
+            action="create",
+            expected_revision=0,
+            operation_key="create-accepted-plan",
+            data=calendar_data(kind="commitment", title="已经确认"),
+        )
+        app.calendar.accept_private_commitment(
+            context,
+            identifier="already-accepted",
+            expected_revision=1,
+            event_id="user-accepted-plan",
+        )
+        app.calendar.command(
+            context,
+            identifier="old-commitment",
+            action="create",
+            expected_revision=0,
+            operation_key="create-old-commitment",
+            data=calendar_data(
+                kind="commitment",
+                title="已过时间",
+                schedule=json.loads(encode(Schedule(NOW - timedelta(hours=1), "Asia/Shanghai"))),
+            ),
+        )
+
+        pending = app.calendar.pending_commitments(context)
+
+        self.assertEqual([(item["id"], item["revision"]) for item in pending], [("movie-night", 1)])
+        self.assertEqual(pending[0]["next_start"], (NOW + timedelta(hours=1)).isoformat())
+
     async def test_daily_planning_reuses_the_optional_outfit_for_the_local_day(self):
         app, context, manager = await self.ready()
         planner = app.calendar_planning

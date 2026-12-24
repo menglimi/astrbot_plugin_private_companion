@@ -245,6 +245,9 @@ class Gateway(MobileGatewayMixin):
     def _cfg_str(self, _key, default=""):
         return default
 
+    def _cfg_int(self, _key, default=0, minimum=0, maximum=None):
+        return default
+
     def native_extension(self, extension_id):
         raise AssertionError("game status/upstream must not depend on removed native game service")
 

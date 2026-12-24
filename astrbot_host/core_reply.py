@@ -855,7 +855,24 @@ def _stop_suppressed_event(event: Any) -> None:
         stopper()
 
 
-def suppress_recalled_turn_history(event: Any, *, req: Any = None, runner: Any = None) -> None:
+def _should_skip_stop_event_for_inflight_legacy_host(event: Any, state: Any) -> bool:
+    """Avoid triggering AstrBot <=4.29.x scheduler ``break`` without ``aclosing`` mid-stream."""
+    if not (isinstance(state, dict) and state.get("_core_agent_began") is True):
+        return False
+    try:
+        from .astrbot_compat import host_pipeline_closes_stopped_generators
+        return not host_pipeline_closes_stopped_generators()
+    except Exception:
+        return False
+
+
+def suppress_recalled_turn_history(
+    event: Any,
+    *,
+    req: Any = None,
+    runner: Any = None,
+    allow_stop_event: bool = True,
+) -> None:
     """Stop event propagation and prevent AstrBot from saving a recalled turn to history.
 
     AstrBot's ``internal.py`` saves history when ``not event.is_stopped() or
@@ -863,10 +880,25 @@ def suppress_recalled_turn_history(event: Any, *, req: Any = None, runner: Any =
     when ``req.conversation`` is ``None``.  Stopping the event prevents history
     writes on normal send-denials, while clearing ``req.conversation`` closes the
     ``was_aborted()`` bypass when an in-flight runner is aborted due to recall.
+
+    On AstrBot <=4.29.x, calling ``event.stop_event()`` after ``on_agent_begin``
+    causes ``PipelineScheduler._process_stages`` to ``break`` out of the
+    suspended ``InternalAgentSubStage`` async generator without ``aclose()``,
+    leaking ``session_lock_manager.acquire_lock(umo)``.  In that narrow window
+    we clear ``req.conversation`` and set ``agent_stop_requested`` instead so
+    the generator exits cleanly and releases the session lock.
     """
-    _stop_suppressed_event(event)
     getter = getattr(event, "get_extra", None)
     state = getter(CORE_REPLY_CONTEXT_EXTRA) if callable(getter) else None
+    if allow_stop_event and not _should_skip_stop_event_for_inflight_legacy_host(event, state):
+        _stop_suppressed_event(event)
+    else:
+        setter = getattr(event, "set_extra", None)
+        if callable(setter):
+            try:
+                setter("agent_stop_requested", True)
+            except Exception:
+                pass
     candidates = []
     if req is not None:
         candidates.append(req)

@@ -20,6 +20,11 @@ class BrowserDetectionTests(unittest.TestCase):
                 mock.patch.object(hw_auth.shutil, "which", return_value=None):
             self.assertEqual(hw_auth.find_browser("/no/such/browser"), "")
 
+    def test_health_login_browser_disables_extensions_for_its_profile(self):
+        args = hw_auth.browser_launch_args("/usr/bin/chromium", "/tmp/huawei-profile", False)
+        self.assertIn("--disable-extensions", args)
+        self.assertIn("--user-data-dir=/tmp/huawei-profile", args)
+
 
 if __name__ == "__main__":
     unittest.main()
