@@ -188,7 +188,10 @@ class ProactiveImages:
             source = SourceRef(identifier, "conversation.image", context.scope, VersionRef(identifier, 1), at)
             image = PromptImage(source, result.source.reference, captured.descriptor,
                                 base64.b64encode(captured.content).decode("ascii"))
-            return {"state": "passed"}, {"manifest": image_manifest(image), "marker": marker.decode("ascii")}
+            payload = {"manifest": image_manifest(image), "marker": marker.decode("ascii")}
+            if isinstance(effective_prompt, str) and effective_prompt.strip():
+                payload["prompt"] = effective_prompt.strip()
+            return {"state": "passed"}, payload
         except TaskError as error:
             return {"state": "failed", "code": error.code}, None
         except (ValueError, OSError):
