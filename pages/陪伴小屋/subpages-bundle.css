@@ -6054,14 +6054,14 @@ body.state-connected{min-width:320px}
 .wb-section-tab.has-changes .wb-section-tab-copy small{color:var(--t-warn-ink);font-weight:600}
 .wb-section-panels{min-width:0}
 .wb-section-panel[hidden]{display:none}
-.wb-section-panel:not([hidden]){animation:wb-section-enter .22s cubic-bezier(.2,.75,.25,1) both}
+.wb-section-panel:not([hidden]){animation:wb-section-enter .22s cubic-bezier(.2,.75,.25,1) backwards}
 .wb-section-panel:focus-visible{outline:2px solid var(--t-focus);outline-offset:3px}
 .wb-section-panel .wb-group{margin:0;padding:var(--sp-4) var(--sp-5);border:1px solid var(--t-line)}
 .wb-journal .wb-section-panel .wb-group{margin:0;padding:0;border:0;background:transparent;box-shadow:none}
 .wb-section-panel .wb-group-head{margin:0 0 var(--sp-2);font-size:var(--fs-lead)}
 .wb-section-panel .wb-group-header .wb-group-head{margin:0}
 .wb-section-panel .wb-group>.wb-help{margin-bottom:var(--sp-3);max-width:none}
-@keyframes wb-section-enter{from{opacity:.55;transform:translateY(4px)}to{opacity:1;transform:translateY(0)}}
+@keyframes wb-section-enter{from{opacity:.55;transform:translateY(4px)}to{opacity:1;transform:none}}
 
 /* === 字段行 === */
 /* 字段按容器实际宽度自动分列：宽屏均衡 2 列软底圆角子卡，长控件、总开关与奇数尾项智能通栏，
@@ -6325,7 +6325,7 @@ button>[data-lucide]{pointer-events:none}
   font-size:var(--fs-tiny);line-height:1.4;
   animation:wb-keyword-in 170ms cubic-bezier(.2,.8,.2,1) both;
 }
-@keyframes wb-keyword-in{from{opacity:0;transform:translateY(3px) scale(.96)}to{opacity:1;transform:translateY(0) scale(1)}}
+@keyframes wb-keyword-in{from{opacity:0;transform:translateY(3px) scale(.96)}to{opacity:1;transform:none}}
 .wb-keyword button{
   display:grid;place-items:center;width:15px;height:15px;border-radius:50%;
   color:var(--t-accent-ink);opacity:.55;
@@ -12854,7 +12854,7 @@ body.reduce-motion .model-voice-collapse-chev{transition:none!important;animatio
 .model-img-endpoint-test>[data-state=unknown],.model-img-endpoint-test>[data-state=pending]{color:var(--m-amber)}
 .model-image>.model-img-status .model-kpis{grid-template-columns:repeat(4,minmax(0,1fr))}
 .model-image .model-pvl{gap:var(--sp-2)}
-@keyframes model-panel-in{from{opacity:0;transform:translateY(5px)}to{opacity:1;transform:translateY(0)}}
+@keyframes model-panel-in{from{opacity:0;transform:translateY(5px)}to{opacity:1;transform:none}}
 @media(prefers-reduced-motion:reduce){
   .model-img-nav button,.model-img-nav button>i,.model-laya-deploy-card,.model-laya-deploy-toggle,.model-laya-deploy-state,.model-laya-deploy-chev,.model-laya-deploy-shell{transition:none}
   .model-imgconfig.is-just-opened,.model-img-main.is-just-opened,.model-imgconfig .model-imgr-ext[open].is-just-opened .model-imgr-body,.model-img-route-details[open].is-just-opened>:not(summary),.model-img-workflow[open].is-just-opened>:not(summary),.model-img-advanced[open].is-just-opened>:not(summary),.model-task-policies[open].is-just-opened>:not(summary),.model-img-subpanel[open].is-just-opened>:not(summary){animation:none}
@@ -13650,7 +13650,7 @@ body.reduce-motion :is(.model-stale-banner,.model-stale-body,.model-stale-toggle
 .model-laya-fold-chev{flex:none;color:var(--m-ink3);font-size:var(--fs-body);line-height:1;transition:transform 200ms var(--m-ease-out),color 150ms ease}
 .model-laya-advanced-fold[open] .model-laya-fold-chev{transform:rotate(180deg);color:var(--m-accent)}
 .model-laya-advanced-grid{padding:var(--sp-3) var(--sp-4) var(--sp-4);border-top:1px solid var(--m-line)}
-@keyframes model-laya-details-reveal{from{opacity:0;transform:translateY(-4px)}to{opacity:1;transform:translateY(0)}}
+@keyframes model-laya-details-reveal{from{opacity:0;transform:translateY(-4px)}to{opacity:1;transform:none}}
 .model-laya-advanced-fold[open].is-just-opened>:not(summary){animation:model-laya-details-reveal 200ms var(--m-ease-out) both}
 :root:is([data-motion="off"],[data-motion="low"]) .model-laya-advanced-fold[open].is-just-opened>:not(summary),
 :root:is([data-motion="off"],[data-motion="low"]) .model-img-route-details[open].is-just-opened>:not(summary),
@@ -27515,7 +27515,7 @@ body.reduce-motion .model-imgconfig .model-imgr-ext[open].is-just-opened .model-
 .maint-diagnostic-item:nth-child(2) { animation-delay: 25ms; }
 .maint-diagnostic-item:nth-child(3) { animation-delay: 50ms; }
 .maint-diagnostic-item:nth-child(4) { animation-delay: 75ms; }
-@keyframes maint-diagnostic-in { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }
+@keyframes maint-diagnostic-in { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
 
 @media (max-width: 740px) {
   .maint-soft-limit { width: 100%; }
@@ -28153,7 +28153,7 @@ body.reduce-motion .model-imgconfig .model-imgr-ext[open].is-just-opened .model-
 .maint-period-comparison[data-state="up"] > strong { color: var(--t-warn-ink); }
 .maint-period-comparison[data-state="down"] > strong { color: var(--t-ok-ink); }
 .maint-period-comparison > small { color: var(--t-text-faint); font-size:var(--fs-micro); text-align: right; }
-@keyframes maint-focus-enter { from { opacity: 0; transform: translateY(5px); } to { opacity: 1; transform: translateY(0); } }
+@keyframes maint-focus-enter { from { opacity: 0; transform: translateY(5px); } to { opacity: 1; transform: none; } }
 
 @media (max-width: 740px) {
   .maint-diagnostic-focus { grid-template-columns: minmax(0, 1fr) auto; }
@@ -29345,7 +29345,7 @@ body.reduce-motion .model-imgconfig .model-imgr-ext[open].is-just-opened .model-
 /* 明细 / 趋势 / 构成 面板切换：内容淡入上浮（复用 maint-focus-enter） */
 .maint-token-detail-panel:not([hidden]),
 .maint-token-trend-panel:not([hidden]),
-.maint-token-breakdown-panel:not([hidden]) { animation: maint-focus-enter 220ms ease both; }
+.maint-token-breakdown-panel:not([hidden]) { animation: maint-focus-enter 220ms ease backwards; }
 
 /* 页签与分段控件：状态切换过渡 */
 .maint-token-detail-tabs button,

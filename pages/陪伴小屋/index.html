@@ -139,7 +139,7 @@
   <link rel="stylesheet" href="home-bundle.css?v=3965472e3d5ade3b" data-home-style>
   <!-- 子页样式（含 console / workbench / 各专题页与字段对齐表）：保持静态 href 供宿主改写 asset_token，
        首次离开首页或打开需要子页样式的弹层时按原始级联顺序挂入 <head> 并等待 onload。 -->
-  <template data-subpage-style="subpages"><link rel="stylesheet" href="subpages-bundle.css?v=4c25a3be7242c383"><link rel="stylesheet" href="qzone-images.css?v=9aba5513c594"><link rel="stylesheet" href="ui-field-align.css?v=3b97184e444d"></template>
+  <template data-subpage-style="subpages"><link rel="stylesheet" href="subpages-bundle.css?v=70a0e0e6dd55156b"><link rel="stylesheet" href="qzone-images.css?v=9aba5513c594"><link rel="stylesheet" href="ui-field-align.css?v=3b97184e444d"></template>
   <!-- 首屏核心脚本：仅保留陪伴小屋首页、外壳导航、3D 入场与右栏必需模块。 -->
     <script defer src="assets/lucide.min.js"></script>
     <script defer src="theme.js?v=b50c870894ef"></script>
@@ -215,10 +215,10 @@
        所以必须排在 app.js 之前。 -->
   <!-- 入场序列：只驱动体素控制器的公开接口，必须在 app.js 之前就位。 -->
   <!-- 工作区采用按需拆包；静态地址留在 inert template 中，运行时才请求。 -->
-  <template data-workspace-bundle="host"><script src="workspace-bundles/host.js?v=b07001314a37"></script></template>
+  <template data-workspace-bundle="host"><script src="workspace-bundles/host.js?v=ec4c32ad0af6"></script></template>
   <template data-workspace-bundle="life"><script src="workspace-bundles/life.js?v=be8cbbb72b49"></script></template>
   <template data-workspace-bundle="relationships"><script src="workspace-bundles/relationships.js?v=cbe894a111dd"></script></template>
-  <template data-workspace-bundle="identity"><script src="workspace-bundles/identity.js?v=0a398148be29"></script></template>
+  <template data-workspace-bundle="identity"><script src="workspace-bundles/identity.js?v=e3964d4a9d14"></script></template>
   <template data-workspace-bundle="persona"><script src="workspace-bundles/persona.js?v=13b8d259f397"></script></template>
   <template data-workspace-bundle="designer"><script src="workspace-bundles/designer.js?v=2f435bf820b6"></script></template>
   <!-- 设置与迁移工作区：依赖 product-page.js 的桥接与错误翻译。 -->

@@ -5,6 +5,8 @@ const fs = require("node:fs");
 const path = require("node:path");
 const test = require("node:test");
 const vm = require("node:vm");
+let chromium;
+try { ({ chromium } = require("playwright")); } catch (_) {}
 
 const ROOT = path.resolve(__dirname, "..");
 const PAGE_DIR = path.join(ROOT, "pages", "陪伴小屋");
@@ -284,13 +286,26 @@ test("Group 6: Standalone workspaces body bg, member-dialog viewport positioning
   assert.match(personaCss, /body \{[^}]*background: var\(--page\)/);
   assert.match(designerCss, /body\{[^}]*background:var\(--page\)/);
 
-  // Member dialog viewport positioning + preventScroll + search clear button dedupe
+  // Member dialog body mount, viewport positioning, non-trapping @keyframes enter, preventScroll + search clear dedupe
+  assert.match(identityJs, /mountAnimatedOverlay\(document\.body \|\| current\.panel, host\)/);
   assert.match(identityJs, /getHostViewport/);
   assert.match(identityJs, /companion-viewport-change/);
   assert.match(identityJs, /close\.focus\?\.\(\{preventScroll: true\}\)/);
   assert.match(identityCss, /#directory-search::-webkit-search-cancel-button/);
+  assert.match(identityCss, /\.view-panel \{[^}]*animation: enter \.28s ease backwards;/);
+  assert.match(identityCss, /\.detail-card \{[^}]*animation: enter \.2s ease backwards;/);
+  assert.match(identityCss, /@keyframes enter \{[^\n]*to \{ opacity: 1; transform: none; \}/);
   assert.match(identityCss, /\.member-dialog-host\.is-viewport-positioned/);
   assert.match(identityCss, /@media \(max-width: 760px\), \(pointer: coarse\)[\s\S]*?\.member-icon-button/);
+
+  // Sibling sweep: settled panel keyframes end in transform: none (never trap fixed descendants)
+  assert.match(readPage("workbench.css"), /\.wb-section-panel:not\(\[hidden\]\)\{animation:wb-section-enter \.22s cubic-bezier\(\.2,\.75,\.25,1\) backwards\}/);
+  assert.match(readPage("workbench.css"), /@keyframes wb-section-enter\{[^\n]*to\{opacity:1;transform:none\}\}/);
+  assert.match(readPage("maintenance-page.css"), /@keyframes maint-focus-enter \{[^\n]*to \{ opacity: 1; transform: none; \}/);
+  assert.match(readPage("maintenance-page.css"), /@keyframes maint-diagnostic-in \{[^\n]*to \{ opacity: 1; transform: none; \}/);
+  assert.match(readPage("models-page.css"), /@keyframes model-panel-in\{[^\n]*to\{opacity:1;transform:none\}\}/);
+  assert.match(readPage("models-page.css"), /@keyframes model-laya-details-reveal\{[^\n]*to\{opacity:1;transform:none\}\}/);
+  assert.match(hostCss, /@keyframes ready-pop \{[^\n]*100% \{ transform: none; \}/);
 
   // Diary initialTab + backfill out-of-range immediate validation + single-line backfill chips
   assert.match(lifeJs, /const VALID_TABS = \["archive", "reading", "sleep", "receipts"\]/);
@@ -303,4 +318,204 @@ test("Group 6: Standalone workspaces body bg, member-dialog viewport positioning
   assert.match(hostCss, /\.topology-role-heading \{ min-height: 44px/);
   assert.match(personaCss, /\.ctx-pill,[\s\S]*?\.flow-line \.seg-btn[\s\S]*?min-height: 44px/);
   assert.match(designerCss, /@media\(max-width:760px\),\(pointer:coarse\)\{[^}]*\.mode-switch button/);
+});
+
+test("Group 7: Scrolled 熟人卡 modal stays unclipped (dialogTop >= 0, closeTop >= 0, scrollYankDelta === 0) in standalone & embedded modes", { skip: chromium ? false : "未安装 playwright" }, async t => {
+  const identityDir = path.join(ROOT, "pages", "关系与权限");
+  const html = fs.readFileSync(path.join(identityDir, "workspace.html"), "utf8")
+    .replace(/<script[^>]*src="[^"]+"[^>]*><\/script>/g, "")
+    .replace('<link rel="stylesheet" href="style.css">', () => "<style>" + fs.readFileSync(path.join(identityDir, "style.css"), "utf8") + "</style>");
+  const bundleScripts = [
+    fs.readFileSync(path.join(PAGE_DIR, "assets", "lucide.min.js"), "utf8"),
+    fs.readFileSync(path.join(identityDir, "member-editor.js"), "utf8"),
+    fs.readFileSync(path.join(identityDir, "app.js"), "utf8"),
+  ].join("\n").replace(/<\/script/g, "<\\/script");
+  const fullHtml = html.replace("</body>", () => `<script>${bundleScripts}</script></body>`);
+
+  const browser = await chromium.launch({
+    headless: true,
+    args: ["--disable-dev-shm-usage"],
+    ...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE ? { executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE } : {}),
+  });
+  t.after(async () => { await browser.close(); });
+
+  const makePersons = () => Array.from({ length: 8 }, (_, idx) => ({
+    subject_id: `u-${idx + 1}`,
+    native_account_id: `${100001 + idx}`,
+    display_name: `成员 ${idx + 1}`,
+    name_basis: "platform",
+    platform: "qq",
+    account_id: "bot-acc-1",
+    role_id: "role-a",
+    bot_id: "bot-a",
+    role_name: "默认角色",
+    persona_ids: ["默认角色"],
+    revision: 1,
+    private_chat: true,
+    private_target: true,
+    settings_available: true,
+    identity_tier: "standard",
+    group_member: false,
+    private: { msg_count: 15 + idx, active_days: 4, last_seen: "2026-12-20T10:00:00+00:00" },
+    groups: {},
+    total: { msg_count: 15 + idx, active_days: 4, first_seen: "2026-11-01T10:00:00+00:00", last_seen: "2026-12-20T10:00:00+00:00" },
+    updated_at: "2026-12-20T10:00:00+00:00",
+  }));
+
+  const installMockBridge = async (page, { hostViewport = null } = {}) => {
+    const persons = makePersons();
+    await page.addInitScript(({ personsArg, vpArg }) => {
+      let currentVp = vpArg;
+      window.AstrBotPluginPage = {
+        ready: async () => ({ pluginName: "astrbot_plugin_private_companion", selection: { bot_id: "bot-a", role_id: "role-a" } }),
+        getContext: () => ({ selection: { bot_id: "bot-a", role_id: "role-a" } }),
+        getHostViewport: () => currentVp,
+        requestHostViewport: () => currentVp,
+        scrollHostToOffset: () => {},
+        reportDraft: () => {},
+        onContext: () => () => {},
+        apiGet: async (route, params) => {
+          if (route === "acquaintance") {
+            return {
+              installation_id: "inst", profile_id: "p1", operator_name: "admin",
+              persons: personsArg, groups: [], group_networks: [],
+              counts: { total: personsArg.length, private_chat: personsArg.length, group_member: 0, both: 0, private_only: personsArg.length, group_only: 0 },
+              group_access: { mode: "shared", editable: true, running: false, accounts: [], persona_bots: [] },
+              page_managed_capabilities: ["conversation.reply", "message.delivery", "proactive.contact"],
+            };
+          }
+          if (route === "acquaintance/authorization") {
+            return { subject_id: params.subject_id, items: [], companion: false, counts: {}, identity_tier: "standard", identity_revision: 1 };
+          }
+          if (route === "acquaintance/settings") {
+            return {
+              sections: {
+                person: {
+                  edit_token: "tok-p", scope: "relationship", layers: ["installation", "role", "relationship"],
+                  fields: { acquaintance_enabled: { kind: "boolean" }, acquaintance_card_chars: { kind: "integer", minimum: 100, maximum: 4000 } },
+                  settings: { acquaintance_enabled: true, acquaintance_card_chars: 600 },
+                  inherited_settings: { acquaintance_enabled: true, acquaintance_card_chars: 600 },
+                  provenance: { acquaintance_enabled: { explicit: false }, acquaintance_card_chars: { explicit: false } },
+                },
+                person_learning: {
+                  edit_token: "tok-l",
+                  fields: { acquaintance_learning_enabled: { kind: "boolean" } },
+                  settings: { acquaintance_learning_enabled: true },
+                  provenance: { acquaintance_learning_enabled: { explicit: false } },
+                },
+              },
+              section_errors: {},
+            };
+          }
+          if (route === "acquaintance/strangers") return { items: [] };
+          return {};
+        },
+        apiPost: async () => ({}),
+      };
+    }, { personsArg: persons, vpArg: hostViewport });
+  };
+
+  // 1) Standalone mobile 390x844 (animations enabled so .view-panel enter animation settles naturally)
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+  const pageErrors = [];
+  page.on("pageerror", err => pageErrors.push(err.message));
+  await installMockBridge(page);
+  await page.goto("about:blank");
+  await page.setContent(fullHtml, { waitUntil: "load" });
+  await page.locator("#tab-people").click();
+  await page.locator(".person-card").nth(4).click();
+  await page.locator('[data-card-trigger="true"]').waitFor({ state: "visible" });
+  // Wait for .view-panel .28s enter animation to settle completely
+  await page.waitForTimeout(420);
+
+  // Ensure document has generous scroll height and scroll >= 600px
+  const scrollBefore = await page.evaluate(() => {
+    document.body.style.paddingBottom = "900px";
+    window.scrollTo(0, 620);
+    return Math.round(window.scrollY);
+  });
+  assert.ok(scrollBefore >= 600, `expected scrollY >= 600, got ${scrollBefore}`);
+
+  await page.locator('[data-card-trigger="true"]').click();
+  await page.locator(".member-dialog-host.member-card-host").waitFor({ state: "visible" });
+  await page.waitForTimeout(260);
+
+  const metrics = await page.evaluate(beforeY => {
+    const viewPanel = document.querySelector("#panel-people");
+    const host = document.querySelector(".member-dialog-host.member-card-host");
+    const dialog = host?.querySelector(".member-dialog");
+    const closeBtn = host?.querySelector(".member-dialog-close");
+    return {
+      panelTransform: getComputedStyle(viewPanel).transform,
+      mountedOnBody: host?.parentElement === document.body,
+      hostTop: Math.round(host.getBoundingClientRect().top),
+      dialogTop: Math.round(dialog.getBoundingClientRect().top),
+      closeTop: Math.round(closeBtn.getBoundingClientRect().top),
+      scrollYankDelta: Math.abs(Math.round(window.scrollY) - beforeY),
+    };
+  }, scrollBefore);
+
+  assert.equal(metrics.panelTransform, "none", "settled .view-panel must not hold a persistent CSS transform");
+  assert.equal(metrics.mountedOnBody, true, ".member-dialog-host must be mounted directly on document.body");
+  assert.ok(metrics.hostTop >= 0, `expected hostTop >= 0, got ${metrics.hostTop}`);
+  assert.ok(metrics.dialogTop >= 0, `expected dialogTop >= 0, got ${metrics.dialogTop}`);
+  assert.ok(metrics.closeTop >= 0, `expected closeTop >= 0, got ${metrics.closeTop}`);
+  assert.equal(metrics.scrollYankDelta, 0, `expected scrollYankDelta === 0, got ${metrics.scrollYankDelta}`);
+
+  await page.locator(".member-dialog-close").click();
+  await page.waitForTimeout(260);
+  const afterClose = await page.evaluate(beforeY => ({
+    remaining: document.querySelectorAll(".member-card-host").length,
+    restoreDelta: Math.abs(Math.round(window.scrollY) - beforeY),
+  }), scrollBefore);
+  assert.equal(afterClose.remaining, 0, "closing 熟人卡 must remove .member-card-host from document.body");
+  assert.equal(afterClose.restoreDelta, 0, `expected restoreDelta === 0, got ${afterClose.restoreDelta}`);
+
+  // Reopen and switch main tab -> must leave zero orphaned dialogs on document.body
+  await page.locator('[data-card-trigger="true"]').click();
+  await page.locator(".member-dialog-host.member-card-host").waitFor({ state: "visible" });
+  await page.evaluate(() => document.querySelector("#tab-groups").click());
+  const orphansAfterTab = await page.evaluate(() => document.querySelectorAll(".member-card-host").length);
+  assert.equal(orphansAfterTab, 0, "switching main tab must clean up document.body card dialog");
+  assert.deepEqual(pageErrors, []);
+  await page.close();
+
+  // 2) Embedded auto-resized iframe mode scrolled deep (visibleTop = 640, iframeTop = -640, visibleHeight = 844)
+  const embeddedPage = await browser.newPage({ viewport: { width: 390, height: 1800 } });
+  const embeddedErrors = [];
+  embeddedPage.on("pageerror", err => embeddedErrors.push(err.message));
+  await installMockBridge(embeddedPage, {
+    hostViewport: { viewportHeight: 844, iframeTop: -640, scrollTop: 640, visibleTop: 640, visibleHeight: 844 },
+  });
+  await embeddedPage.goto("about:blank");
+  await embeddedPage.setContent(fullHtml.replace("<html ", '<html data-embedded="true" '), { waitUntil: "load" });
+  await embeddedPage.locator("#tab-people").click();
+  await embeddedPage.locator(".person-card").nth(4).click();
+  await embeddedPage.locator('[data-card-trigger="true"]').waitFor({ state: "visible" });
+  await embeddedPage.waitForTimeout(420);
+  await embeddedPage.locator('[data-card-trigger="true"]').click();
+  await embeddedPage.locator(".member-dialog-host.member-card-host.is-viewport-positioned").waitFor({ state: "visible" });
+  await embeddedPage.waitForTimeout(260);
+
+  const embeddedMetrics = await embeddedPage.evaluate(() => {
+    const iframeTop = -640;
+    const host = document.querySelector(".member-dialog-host.member-card-host");
+    const dialog = host?.querySelector(".member-dialog");
+    const closeBtn = host?.querySelector(".member-dialog-close");
+    return {
+      mountedOnBody: host?.parentElement === document.body,
+      hostTopInDoc: Math.round(host.getBoundingClientRect().top),
+      dialogTopInHostVp: Math.round(dialog.getBoundingClientRect().top + iframeTop),
+      closeTopInHostVp: Math.round(closeBtn.getBoundingClientRect().top + iframeTop),
+      dialogCssTop: host.style.getPropertyValue("--dialog-top"),
+    };
+  });
+
+  assert.equal(embeddedMetrics.mountedOnBody, true);
+  assert.equal(embeddedMetrics.hostTopInDoc, 0, "host overlay must anchor at iframe document top (0)");
+  assert.equal(embeddedMetrics.dialogCssTop, "640px");
+  assert.ok(embeddedMetrics.dialogTopInHostVp >= 0, `expected embedded dialogTopInHostVp >= 0, got ${embeddedMetrics.dialogTopInHostVp}`);
+  assert.ok(embeddedMetrics.closeTopInHostVp >= 0, `expected embedded closeTopInHostVp >= 0, got ${embeddedMetrics.closeTopInHostVp}`);
+  assert.deepEqual(embeddedErrors, []);
+  await embeddedPage.close();
 });

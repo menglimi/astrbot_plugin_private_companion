@@ -114,14 +114,14 @@
 .wb-section-tab.has-changes .wb-section-tab-copy small{color:var(--t-warn-ink);font-weight:600}
 .wb-section-panels{min-width:0}
 .wb-section-panel[hidden]{display:none}
-.wb-section-panel:not([hidden]){animation:wb-section-enter .22s cubic-bezier(.2,.75,.25,1) both}
+.wb-section-panel:not([hidden]){animation:wb-section-enter .22s cubic-bezier(.2,.75,.25,1) backwards}
 .wb-section-panel:focus-visible{outline:2px solid var(--t-focus);outline-offset:3px}
 .wb-section-panel .wb-group{margin:0;padding:var(--sp-4) var(--sp-5);border:1px solid var(--t-line)}
 .wb-journal .wb-section-panel .wb-group{margin:0;padding:0;border:0;background:transparent;box-shadow:none}
 .wb-section-panel .wb-group-head{margin:0 0 var(--sp-2);font-size:var(--fs-lead)}
 .wb-section-panel .wb-group-header .wb-group-head{margin:0}
 .wb-section-panel .wb-group>.wb-help{margin-bottom:var(--sp-3);max-width:none}
-@keyframes wb-section-enter{from{opacity:.55;transform:translateY(4px)}to{opacity:1;transform:translateY(0)}}
+@keyframes wb-section-enter{from{opacity:.55;transform:translateY(4px)}to{opacity:1;transform:none}}
 
 /* === 字段行 === */
 /* 字段按容器实际宽度自动分列：宽屏均衡 2 列软底圆角子卡，长控件、总开关与奇数尾项智能通栏，
@@ -385,7 +385,7 @@ button>[data-lucide]{pointer-events:none}
   font-size:var(--fs-tiny);line-height:1.4;
   animation:wb-keyword-in 170ms cubic-bezier(.2,.8,.2,1) both;
 }
-@keyframes wb-keyword-in{from{opacity:0;transform:translateY(3px) scale(.96)}to{opacity:1;transform:translateY(0) scale(1)}}
+@keyframes wb-keyword-in{from{opacity:0;transform:translateY(3px) scale(.96)}to{opacity:1;transform:none}}
 .wb-keyword button{
   display:grid;place-items:center;width:15px;height:15px;border-radius:50%;
   color:var(--t-accent-ink);opacity:.55;

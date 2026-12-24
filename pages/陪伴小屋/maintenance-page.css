@@ -569,7 +569,7 @@
 .maint-diagnostic-item:nth-child(2) { animation-delay: 25ms; }
 .maint-diagnostic-item:nth-child(3) { animation-delay: 50ms; }
 .maint-diagnostic-item:nth-child(4) { animation-delay: 75ms; }
-@keyframes maint-diagnostic-in { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }
+@keyframes maint-diagnostic-in { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
 
 @media (max-width: 740px) {
   .maint-soft-limit { width: 100%; }
@@ -1207,7 +1207,7 @@
 .maint-period-comparison[data-state="up"] > strong { color: var(--t-warn-ink); }
 .maint-period-comparison[data-state="down"] > strong { color: var(--t-ok-ink); }
 .maint-period-comparison > small { color: var(--t-text-faint); font-size:var(--fs-micro); text-align: right; }
-@keyframes maint-focus-enter { from { opacity: 0; transform: translateY(5px); } to { opacity: 1; transform: translateY(0); } }
+@keyframes maint-focus-enter { from { opacity: 0; transform: translateY(5px); } to { opacity: 1; transform: none; } }
 
 @media (max-width: 740px) {
   .maint-diagnostic-focus { grid-template-columns: minmax(0, 1fr) auto; }
@@ -2399,7 +2399,7 @@
 /* 明细 / 趋势 / 构成 面板切换：内容淡入上浮（复用 maint-focus-enter） */
 .maint-token-detail-panel:not([hidden]),
 .maint-token-trend-panel:not([hidden]),
-.maint-token-breakdown-panel:not([hidden]) { animation: maint-focus-enter 220ms ease both; }
+.maint-token-breakdown-panel:not([hidden]) { animation: maint-focus-enter 220ms ease backwards; }
 
 /* 页签与分段控件：状态切换过渡 */
 .maint-token-detail-tabs button,
