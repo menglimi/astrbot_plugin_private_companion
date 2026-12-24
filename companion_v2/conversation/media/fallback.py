@@ -29,7 +29,7 @@ from companion_v2.execution.service import outcome
 from companion_v2.identity_policy.group_audience import group_audience
 
 from .models import CapturedImage, ImageDescriptor, PromptImage
-from .review import INCONCLUSIVE_LABELS, UNSAFE_LABELS, WITHHOLD, check_verdict
+from .review import INCONCLUSIVE_LABELS, PRIVATE_FALLBACK_UNSAFE_LABELS, WITHHOLD, check_verdict
 
 
 OWNER = "conversation.image_review_fallback"
@@ -110,7 +110,7 @@ class ImageReviewFallback:
         return row, verdict
 
     def _private_fallback_allowed(self, row, verdict):
-        if verdict["state"] == "reviewed" and verdict["label"] in UNSAFE_LABELS:
+        if verdict["state"] == "reviewed" and verdict["label"] in PRIVATE_FALLBACK_UNSAFE_LABELS:
             return True
         if verdict["state"] not in ("reviewed", "unavailable") or verdict["label"] not in INCONCLUSIVE_LABELS:
             return False
@@ -198,9 +198,11 @@ class ImageReviewFallback:
 
     def description(self, part_id):
         """The installed fallback decision, for diagnostics and management."""
-        row = self._row(part_id)
-        if row is None or row["fallback_json"] is None:
+        document = self.messages.image_review.fallback_document(part_id)
+        if document is None:
             return None
-        document = json.loads(row["fallback_json"])
-        return {"delivery_id": row["fallback_delivery_id"], "manifest": document["manifest"],
-                "destination": document["destination"]}
+        return {
+            "delivery_id": document.get("delivery_id"),
+            "manifest": document["manifest"],
+            "destination": document["destination"],
+        }

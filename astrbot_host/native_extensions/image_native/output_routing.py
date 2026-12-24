@@ -149,10 +149,22 @@ SCOPE_UNCONFIRMED = "unconfirmed"
 CONTENT_REFUSAL_MARKERS = (
     "content_policy", "content policy", "contentpolicy",
     "moderation", "moderated", "safety system", "safety_violation",
-    "safety check", "safety_checker", "blocked by safety",
+    "safety check", "blocked by safety",
     "nsfw", "prohibited content", "policy violation",
     "violates our", "violates the", "content filter", "content_filter",
     "内容审核", "内容违规", "违规内容", "敏感内容",
+)
+# Request-schema / unknown-field 400/422 errors (e.g. "unknown parameter 'safety_checker'")
+# are endpoint parameter incompatibilities and must switch endpoints rather than halt as SCOPE_CONTENT.
+_PARAMETER_ERROR_MARKERS = (
+    "unknown parameter",
+    "unrecognized request argument",
+    "extra inputs are not permitted",
+    "unexpected keyword",
+    "invalid parameter",
+    "unsupported parameter",
+    "unknown field",
+    "additional properties are not allowed",
 )
 CREDENTIAL_REFUSAL_MARKERS = (
     "invalid_api_key", "invalid api key", "incorrect api key",
@@ -433,6 +445,8 @@ def failure_scope(status: int, detail: str) -> str:
     if status not in SWITCH_FAILURE_STATUSES:
         return SCOPE_UNCONFIRMED
     text = str(detail).lower()
+    if status in (400, 422) and any(marker in text for marker in _PARAMETER_ERROR_MARKERS):
+        return SCOPE_ENDPOINT
     if any(marker in text for marker in CONTENT_REFUSAL_MARKERS):
         return SCOPE_CONTENT
     if any(marker in text for marker in CREDENTIAL_REFUSAL_MARKERS):

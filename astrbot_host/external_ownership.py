@@ -13,6 +13,20 @@ from companion_v2.external_ownership import (
 )
 
 logger = logging.getLogger(__name__)
+_BACKGROUND_TASKS: set[asyncio.Task] = set()
+
+
+def _reap_room_hint_task(done: asyncio.Task, *, provider_id: str) -> None:
+    _BACKGROUND_TASKS.discard(done)
+    if done.cancelled():
+        return
+    exc = done.exception()
+    if exc is not None:
+        logger.debug(
+            "[CompanionV2] 外部世界 room_hint 异步转发失败 provider=%s error_type=%s",
+            provider_id,
+            type(exc).__name__,
+        )
 
 
 def dispatch_room_hint(installation_id: str, context, room_hint: Mapping, *, turn_id: str = "", at=None) -> int:
@@ -56,8 +70,9 @@ def dispatch_room_hint(installation_id: str, context, room_hint: Mapping, *, tur
                     if callable(close):
                         close()
                     continue
-                task = loop.create_task(outcome)
-                task.add_done_callback(lambda done: done.exception() if not done.cancelled() else None)
+                task = loop.create_task(outcome, name=f"companion-v2:room-hint:{provider_id}")
+                _BACKGROUND_TASKS.add(task)
+                task.add_done_callback(lambda done, pid=provider_id: _reap_room_hint_task(done, provider_id=pid))
             dispatched += 1
         except Exception as error:
             logger.debug("[CompanionV2] 外部世界 room_hint 转发跳过 provider=%s error_type=%s",

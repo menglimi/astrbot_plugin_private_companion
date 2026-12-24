@@ -292,16 +292,6 @@
         "hint": "仅可使用小写字母、数字、下划线和连字符。每个 ID 对应独立的 V2 数据；账号、私聊对象与人格由核心管理员窗口绑定。",
         "type": "string",
         "default": "main"
-      },
-      "delivery_mode": {
-        "description": "投递形态（旧字段）",
-        "hint": "仅保留旧配置兼容：正式宿主固定使用 OneBot 原生私聊发送，该字段不再影响行为。",
-        "type": "string",
-        "options": [
-          "onebot_private",
-          "preview"
-        ],
-        "default": "onebot_private"
       }
     }
   },
@@ -1269,19 +1259,19 @@
       },
       "tool_max_times": {
         "description": "主动戳一戳工具单次最大连戳次数",
-        "hint": "限制模型主动调用戳一戳工具时单次允许的连戳上限（1–5 下，默认 5 下）。",
+        "hint": "控制角色主动调用戳一戳工具时单次允许连戳的上限（默认 5 下；可填 0 表示不限制，或填 1–50；连戳较多时会自动放缓节拍防刷屏）。",
         "type": "int",
         "default": 5,
-        "minimum": 1,
-        "maximum": 5
+        "minimum": 0,
+        "maximum": 50
       },
       "tool_rate_limit_per_min": {
         "description": "主动戳一戳每分钟限频上限",
-        "hint": "同会话每分钟允许主动戳一戳的最高次数（0–60，默认 12；0 表示关闭插件侧限频）。",
+        "hint": "同会话每分钟允许主动戳一戳的最高次数（0–300，默认 12；0 表示关闭插件侧限频）。",
         "type": "int",
         "default": 12,
         "minimum": 0,
-        "maximum": 60
+        "maximum": 300
       },
       "poke_pacing_min_ms": {
         "description": "连戳最小手指节拍间隔（毫秒）",
@@ -1403,15 +1393,76 @@
       },
       "group_auto_quote_policy": {
         "description": "群聊自动引用策略",
-        "hint": "默认 auto（沿用原有滚屏/耗时阈值引用）；推荐 probabilistic（按目标楼层距离与耗时平滑计算概率引用，贴楼克制、隔楼精准）；always 总是引用，never 关闭自动引用。",
+        "hint": "smart_pushed（推荐）：紧挨着对方回复时不刷屏引用，中间被他人插话或隔楼时自动精准引用；auto 沿用原有滚屏/耗时阈值引用；probabilistic 按楼层距离平滑计算概率引用；always 总是引用；never 关闭自动引用。",
         "type": "string",
         "options": [
           "auto",
+          "smart_pushed",
           "probabilistic",
           "always",
           "never"
         ],
         "default": "auto"
+      },
+      "group_zone_c_temporal_elision_enabled": {
+        "description": "群聊连续对话精简重复时空提示",
+        "hint": "默认关闭（可在「灵动升级」一键开启）。开启后，同一段连贯聊天里不再每轮重复塞入未变化的此刻时空与体感描写，减少角色反复念叨「大清早/深夜」等出戏口头禅。",
+        "type": "bool",
+        "default": false,
+        "config_view": "陪伴小屋",
+        "invisible": true
+      },
+      "group_laya_peer_framing_enabled": {
+        "description": "群聊 Laya 熟人同伴视角判断",
+        "hint": "默认关闭（可在「灵动升级」一键开启）。开启后，让 Laya 决策模型像群里的真实熟人而不是客服机器人一样判断是否该插话，减少机械捧哏和生硬抢答。",
+        "type": "bool",
+        "default": false,
+        "config_view": "陪伴小屋",
+        "invisible": true
+      },
+      "group_voluntary_silence_enabled": {
+        "description": "允许群聊主模型主动选择安静旁听",
+        "hint": "默认关闭（可在「灵动升级」一键开启）。开启后，在闲聊顺口插话或别人客套告别等非硬性提问场景下，允许主模型主动决定「算了不说了」保持安静，避免尬聊。",
+        "type": "bool",
+        "default": false,
+        "config_view": "陪伴小屋",
+        "invisible": true
+      },
+      "group_post_gen_freshness_gate_enabled": {
+        "description": "群聊发前时效复检",
+        "hint": "默认关闭（可在「灵动升级」一键开启）。开启后，如果生成期间群聊话题已经彻底翻篇或有人抢先答完，发送前会快速复核是否仍然贴合当下语境，避免迟到跑题。",
+        "type": "bool",
+        "default": false,
+        "config_view": "陪伴小屋",
+        "invisible": true
+      },
+      "passive_cadence_opener_diversity_enabled": {
+        "description": "对话开场句式自然防复读",
+        "hint": "默认关闭（可在「灵动升级」一键开启）。开启后，自动察觉角色最近几轮是否连续用相同开头起手（不依赖固定词表），轻柔引导换种自然接话方式。",
+        "type": "bool",
+        "default": false,
+        "config_view": "陪伴小屋",
+        "invisible": true
+      },
+      "diary_backfill_max_days": {
+        "description": "往日日记最大补写回溯天数",
+        "hint": "范围 1–30 天，默认 30 天（与原始聊天/活动素材 30 天本地保留窗口一致）。超过该天数的历史日期将跳过补写以免素材缺失。",
+        "type": "int",
+        "default": 30,
+        "min": 1,
+        "max": 30,
+        "config_view": "陪伴小屋",
+        "invisible": true
+      },
+      "qzone_life_publish_diary_lookback_days": {
+        "description": "空间生活说说默认回看日记天数",
+        "hint": "范围 1–7 天，默认 1 天（优先取材近期生活活动，并最多参考最近 1 篇新鲜日记，避免翻出几天前的旧日记发过时动态）。",
+        "type": "int",
+        "default": 1,
+        "min": 1,
+        "max": 7,
+        "config_view": "陪伴小屋",
+        "invisible": true
       },
       "part_gap_seconds": {
         "description": "分段间隔秒数",

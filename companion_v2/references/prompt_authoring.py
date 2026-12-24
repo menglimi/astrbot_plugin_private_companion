@@ -33,6 +33,10 @@ from companion_v2.conversation.foreground import (
     PromptRequest,
     SealedForegroundContext,
 )
+from companion_v2.conversation.media.output_settings import (
+    NON_CHARACTER_PROMPT_RE as _NON_CHARACTER_SCENE_RE,
+    SELFIE_OR_ROLE_RE as _SELFIE_SCENE_RE,
+)
 from companion_v2.execution.models import TaskError, encode_prompt
 from companion_v2.model_gateway.models import ModelEnvelope
 from companion_v2.role_work.soul_compiled_card import SoulCompiledCard, coerce_soul_compiled_card
@@ -72,14 +76,6 @@ _COMFY_TAG_NODE_CLASSES = frozenset({
     "AnimaPromptPlusClipEncode",
 })
 NAI_WEIGHT_SYNTAX_RE = re.compile(r"(?<!\w)-?\d+(?:\.\d+)?::(?:(?!::)[^\r\n])+::")
-_NON_CHARACTER_SCENE_RE = re.compile(
-    r"\bno[\s_-]*humans?\b|\bno[\s_-]*people\b|\bno[\s_-]*person\b"
-    r"|\b(?:scenery|landscape|still[\s_-]*life|object|background)[\s_-]*only\b"
-    r"|无人物|没有人物|没有人|不含人物|不含角色|纯风景|纯景物|纯静物|纯物件|纯背景"
-    r"|不要人物|不要角色|别画人|别画角色|不要画人|不要画角色",
-    re.IGNORECASE,
-)
-_SELFIE_SCENE_RE = re.compile(r"自拍|selfie|self[\s._-]*portrait|合照|同框", re.IGNORECASE)
 _INJECTED_HOST_SUFFIX_RE = re.compile(
     r"\n\n(?:用户原话（最高优先）：|从属于原请求的可选画面细节：|当前拍摄时段（|当前角色地点天气（)",
 )
@@ -133,7 +129,7 @@ _PERSONA_SYSTEM_NOISE_RE = re.compile(
     re.IGNORECASE,
 )
 _PERSONA_VISUAL_CUE_RE = re.compile(
-    r"(?:发|瞳|眼|眸|肤|身高|体型|身材|脸|眉|唇|耳|尾|角|翼|翼|穿|衣|裙|裤|鞋|帽|袜|"
+    r"(?:发|瞳|眼|眸|肤|身高|体型|身材|脸|眉|唇|耳|尾|角|翼|穿|衣|裙|裤|鞋|帽|袜|"
     r"饰|眼镜|发卡|蝴蝶结|丸子头|双马尾|马尾|刘海|短发|长发|齐肩|卷发|直发|外观|外貌|形象|造型|穿搭|"
     r"hair|eyes?|skin|tall|petite|slender|wear|dress|skirt|coat|jacket|shirt|sweater|glasses|"
     r"1girl|1boy|ears|tail|ribbon|uniform|casual)",
@@ -468,8 +464,17 @@ def _classify_comfyui_workflow_mode(workflows: Any, *, operation: str = "generat
     return "tag"
 
 
-def infer_scene_includes_character(scene_prompt: str) -> bool:
-    """Return whether a background/proactive scene description implies the character appears."""
+def infer_scene_includes_character(scene_prompt: str, *, subject_mode: str = "") -> bool:
+    """Return whether a background/proactive scene description implies the character appears.
+
+    An explicit structured ``subject_mode`` (``"character"`` / ``"scene_only"`` /
+    ``"edit_preserve"``) always takes precedence over text heuristics.
+    """
+    normalized_mode = str(subject_mode or "").strip().lower()
+    if normalized_mode == "character":
+        return True
+    if normalized_mode in {"scene_only", "edit_preserve"}:
+        return False
     cleaned = " ".join(str(scene_prompt or "").split())
     if not cleaned:
         return False

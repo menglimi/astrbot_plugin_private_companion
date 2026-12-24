@@ -24,8 +24,10 @@ from companion_v2.decision.prompt import (
     harassment_triage_question,
     render_harassment_triage_state,
 )
+from companion_v2.identity_policy.models import AuthorizationTier
 from companion_v2.memory.group.hits import DEFAULT_GROUP_SAFETY_POLICY
 from companion_v2.relationships import harassment
+from companion_v2.storage.runtime import table_exists
 
 logger = logging.getLogger(__name__)
 
@@ -193,7 +195,73 @@ class HarassmentGuard:
     def __init__(self):
         self._states: OrderedDict[tuple[str, str], _State] = OrderedDict()
         self._group_states: OrderedDict[tuple[str, str], _GroupFloodState] = OrderedDict()
-        self._state_lock = threading.Lock()
+        self._state_lock = threading.RLock()
+
+    @staticmethod
+    def _is_core_tier_user(runtime, user_id: str) -> bool:
+        """Return True when *user_id* maps to an active ``AuthorizationTier.CORE`` subject."""
+        if runtime is None or not user_id:
+            return False
+        read_one = getattr(runtime, "read_one", None)
+        read_all = getattr(runtime, "read_all", None)
+        if not callable(read_one) or not callable(read_all):
+            return False
+        try:
+            if not table_exists(runtime, "subject_access_tiers"):
+                return False
+            direct = read_one(
+                "SELECT 1 FROM subject_access_tiers WHERE subject_id = ? AND tier = ? LIMIT 1",
+                (user_id, AuthorizationTier.CORE.value),
+            )
+            if direct is not None:
+                return True
+            if not table_exists(runtime, "identity_bindings"):
+                return False
+            rows = read_all(
+                "SELECT payload_json FROM identity_bindings WHERE native_account_id = ? ORDER BY revision DESC LIMIT 16",
+                (user_id,),
+            )
+            for row in rows:
+                try:
+                    payload = json.loads(row["payload_json"])
+                except (TypeError, ValueError, KeyError):
+                    continue
+                if not isinstance(payload, dict) or payload.get("state") == "revoked":
+                    continue
+                subject = payload.get("subject")
+                if not isinstance(subject, dict):
+                    continue
+                subject_kind = str(subject.get("kind") or "").strip()
+                subject_id = str(subject.get("subject_id") or "").strip()
+                if not subject_id:
+                    continue
+                if subject_kind:
+                    hit = read_one(
+                        "SELECT 1 FROM subject_access_tiers WHERE subject_kind = ? AND subject_id = ? AND tier = ? LIMIT 1",
+                        (subject_kind, subject_id, AuthorizationTier.CORE.value),
+                    )
+                else:
+                    hit = read_one(
+                        "SELECT 1 FROM subject_access_tiers WHERE subject_id = ? AND tier = ? LIMIT 1",
+                        (subject_id, AuthorizationTier.CORE.value),
+                    )
+                if hit is not None:
+                    return True
+        except Exception:
+            return False
+        return False
+
+    @classmethod
+    def _is_exempt_user(cls, runtime, settings, user_id: str, *, authorization_tier=None) -> bool:
+        if not settings.get("exempt_admins"):
+            return False
+        if str(user_id) in harassment._items(settings.get("exempt_ids")):
+            return True
+        if authorization_tier is AuthorizationTier.CORE:
+            return True
+        if isinstance(authorization_tier, str) and authorization_tier.strip().lower() == AuthorizationTier.CORE.value:
+            return True
+        return cls._is_core_tier_user(runtime, str(user_id))
 
     def _state(self, key):
         with self._state_lock:
@@ -297,7 +365,7 @@ class HarassmentGuard:
                 "until": state.cooldown_until,
             }
 
-    def check(self, runtime, *, scope, user_id, text, mentions=0, media=False, now=None):
+    def check(self, runtime, *, scope, user_id, text, mentions=0, media=False, now=None, authorization_tier=None):
         """Return {"blocked": bool, "action": str, "reasons": [...], ...} for one message."""
         now = time() if now is None else float(now)
         scope, user_id = str(scope or ""), str(user_id or "")
@@ -313,20 +381,22 @@ class HarassmentGuard:
         settings = harassment.read_settings(runtime)
         if not settings.get("enabled"):
             return {"blocked": False}
-        if settings.get("exempt_admins") and str(user_id) in harassment._items(settings.get("exempt_ids")):
+        if self._is_exempt_user(runtime, settings, user_id, authorization_tier=authorization_tier):
             return {"blocked": False}
-        state = self._state((scope, user_id))
-        reasons, details = self._detect(settings, state, text, mentions, media, now)
-        if not reasons:
-            return {"blocked": False}
-        strike, decayed = harassment.strike_for(settings, {"strikes": state.strikes,
-                                                           "last_strike": state.last_strike}, now)
-        if decayed:
-            state.strikes = 0
-        state.strikes = min(strike + 1, MAX_STRIKES)
-        state.last_strike = now
+        with self._state_lock:
+            state = self._state((scope, user_id))
+            reasons, details = self._detect(settings, state, text, mentions, media, now)
+            if not reasons:
+                return {"blocked": False}
+            strike, decayed = harassment.strike_for(settings, {"strikes": state.strikes,
+                                                               "last_strike": state.last_strike}, now)
+            if decayed:
+                state.strikes = 0
+            state.strikes = min(strike + 1, MAX_STRIKES)
+            state.last_strike = now
+            current_strikes = state.strikes
         strong = "keyword_strong" in reasons
-        action, hours = harassment.action_for(settings, state.strikes, strong=strong)
+        action, hours = harassment.action_for(settings, current_strikes, strong=strong)
         evidence = harassment.evidence_text(reasons, details)
         dry = bool(settings.get("dry_run"))
         harassment.record_audit(runtime, scope=scope, user_id=user_id,
@@ -336,9 +406,10 @@ class HarassmentGuard:
             return {"blocked": False, "dry_run": True, "action": action, "reasons": tuple(reasons)}
         entry = harassment.add_entry(
             runtime, scope=scope, user_id=user_id, kind=action, reasons=reasons,
-            evidence=evidence, strike=state.strikes, hours=hours,
+            evidence=evidence, strike=current_strikes, hours=hours,
             seconds=settings["cooldown_seconds"] if action == "cooldown" else 0, at=now)
-        notice = self._notice_for(settings, state, now)
+        with self._state_lock:
+            notice = self._notice_for(settings, state, now)
         return {"blocked": True, "entry": entry, "action": action, "reasons": tuple(reasons),
                 "notice": notice}
 
@@ -356,6 +427,7 @@ class HarassmentGuard:
         llm_fallback=None,
         recent_messages=(),
         timeout_seconds: float = HARASSMENT_JUDGE_TIMEOUT_SECONDS,
+        authorization_tier=None,
     ):
         """Run deterministic check + SQLite/regex off the event loop, then optional semantic triage."""
         now_ts = time() if now is None else float(now)
@@ -368,6 +440,7 @@ class HarassmentGuard:
             mentions=mentions,
             media=media,
             now=now_ts,
+            authorization_tier=authorization_tier,
         )
         if base.get("blocked") or base.get("dry_run"):
             return base
@@ -377,7 +450,9 @@ class HarassmentGuard:
         settings = await asyncio.to_thread(harassment.read_settings, runtime)
         if not settings.get("enabled") or not settings.get("judge_enabled"):
             return base
-        if settings.get("exempt_admins") and user_s in harassment._items(settings.get("exempt_ids")):
+        if await asyncio.to_thread(
+            self._is_exempt_user, runtime, settings, user_s, authorization_tier=authorization_tier
+        ):
             return base
 
         triage = await classify_harassment_boundary(
@@ -398,17 +473,19 @@ class HarassmentGuard:
             return {**base, "judge": triage}
 
         def _apply_triage():
-            state = self._state((scope_s, user_s))
-            strike, decayed = harassment.strike_for(
-                settings, {"strikes": state.strikes, "last_strike": state.last_strike}, now_ts,
-            )
-            if decayed:
-                state.strikes = 0
-            state.strikes = min(strike + 1, MAX_STRIKES)
-            state.last_strike = now_ts
+            with self._state_lock:
+                state = self._state((scope_s, user_s))
+                strike, decayed = harassment.strike_for(
+                    settings, {"strikes": state.strikes, "last_strike": state.last_strike}, now_ts,
+                )
+                if decayed:
+                    state.strikes = 0
+                state.strikes = min(strike + 1, MAX_STRIKES)
+                state.last_strike = now_ts
+                current_strikes = state.strikes
             reasons = ["judge"]
             strong = category == "harassment"
-            action, hours = harassment.action_for(settings, state.strikes, strong=strong)
+            action, hours = harassment.action_for(settings, current_strikes, strong=strong)
             conf_suffix = f"（{round(confidence * 100)}%）" if confidence is not None else ""
             detail = f"语义分诊：{_CATEGORY_LABELS.get(category, category)}{conf_suffix}"
             evidence = harassment.evidence_text(reasons, detail)
@@ -437,12 +514,13 @@ class HarassmentGuard:
                 kind=action,
                 reasons=reasons,
                 evidence=evidence,
-                strike=state.strikes,
+                strike=current_strikes,
                 hours=hours,
                 seconds=settings["cooldown_seconds"] if action == "cooldown" else 0,
                 at=now_ts,
             )
-            notice = self._notice_for(settings, state, now_ts)
+            with self._state_lock:
+                notice = self._notice_for(settings, state, now_ts)
             return {
                 "blocked": True,
                 "entry": entry,
@@ -531,7 +609,9 @@ class HarassmentGuard:
                 unique.append(reason)
         return unique, "；".join(details)
 
-    def record_model_tag(self, runtime, *, scope, user_id, reason="", level="harassment", now=None):
+    def record_model_tag(
+        self, runtime, *, scope, user_id, reason="", level="harassment", now=None, authorization_tier=None,
+    ):
         """Record an optional post-reply model boundary tag when model_tag_enabled is on.
 
         Feeds the same strike/decay/dry-run/audit/action ladder as deterministic
@@ -544,26 +624,28 @@ class HarassmentGuard:
         settings = harassment.read_settings(runtime)
         if not settings.get("enabled") or not settings.get("model_tag_enabled"):
             return {"recorded": False, "blocked": False}
-        if settings.get("exempt_admins") and str(user_id) in harassment._items(settings.get("exempt_ids")):
+        if self._is_exempt_user(runtime, settings, user_id, authorization_tier=authorization_tier):
             return {"recorded": False, "blocked": False}
         active = harassment.entry_for(runtime, scope, user_id, at=now)
         if active is not None:
             return {"recorded": False, "blocked": True, "entry": active,
                     "action": active.get("kind", "block"),
                     "reasons": tuple(active.get("reasons") or ())}
-        state = self._state((scope, user_id))
-        strike, decayed = harassment.strike_for(settings, {"strikes": state.strikes,
-                                                           "last_strike": state.last_strike}, now)
-        if decayed:
-            state.strikes = 0
-        state.strikes = min(strike + 1, MAX_STRIKES)
-        state.last_strike = now
+        with self._state_lock:
+            state = self._state((scope, user_id))
+            strike, decayed = harassment.strike_for(settings, {"strikes": state.strikes,
+                                                               "last_strike": state.last_strike}, now)
+            if decayed:
+                state.strikes = 0
+            state.strikes = min(strike + 1, MAX_STRIKES)
+            state.last_strike = now
+            current_strikes = state.strikes
         reasons = ["model_tag"]
         clean_reason = " ".join(str(reason or "").split())[:120]
         clean_level = str(level or "harassment").strip().lower()
         prefix = "模型边界标记(push)" if clean_level == "push" else "模型边界标记"
         detail = f"{prefix}：{clean_reason}" if clean_reason else prefix
-        action, hours = harassment.action_for(settings, state.strikes, strong=False)
+        action, hours = harassment.action_for(settings, current_strikes, strong=False)
         evidence = harassment.evidence_text(reasons, detail)
         dry = bool(settings.get("dry_run"))
         harassment.record_audit(runtime, scope=scope, user_id=user_id,
@@ -574,9 +656,10 @@ class HarassmentGuard:
                     "action": action, "reasons": tuple(reasons)}
         entry = harassment.add_entry(
             runtime, scope=scope, user_id=user_id, kind=action, reasons=reasons,
-            evidence=evidence, strike=state.strikes, hours=hours,
+            evidence=evidence, strike=current_strikes, hours=hours,
             seconds=settings["cooldown_seconds"] if action == "cooldown" else 0, at=now)
-        state.notice_at = now
+        with self._state_lock:
+            state.notice_at = now
         return {"recorded": True, "blocked": True, "entry": entry,
                 "action": action, "reasons": tuple(reasons)}
 

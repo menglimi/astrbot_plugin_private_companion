@@ -20,12 +20,19 @@ import re
 from .models import WardrobeItem, WardrobeOutfit, WardrobeSlot
 
 
-# Structured English garment tags (sourced from WardrobeItem structured fields
-# or English tags) replace brittle Chinese clothing keyword lists.
-_WARM_EN_TAGS = frozenset({"coat", "wool", "sweater", "knit", "down", "puffer", "scarf", "boot", "warm", "fleece", "winter", "cold", "freezing"})
-_RAIN_EN_TAGS = frozenset({"trench", "windbreaker", "waterproof", "rain", "rainy", "hooded", "boot"})
-_LIGHT_EN_TAGS = frozenset({"short sleeve", "sleeveless", "sundress", "linen", "chiffon", "sandal", "summer", "light", "hot"})
-_COZY_EN_TAGS = frozenset({"lounge", "cozy", "soft", "home", "cardigan", "hoodie", "knit", "pajamas"})
+# Structured WardrobeItem fields (thermal_tier, rain_friendly, cozy, bottom_kind,
+# style_tags, season_tags) are always authoritative when populated. These compact
+# English fallback tag sets are consulted ONLY for legacy items lacking structured fields.
+_ATTRIBUTE_FALLBACK_TAGS: dict[str, frozenset[str]] = {
+    "warm": frozenset({"coat", "wool", "sweater", "knit", "down", "puffer", "scarf", "boot", "warm", "fleece", "winter", "cold", "freezing"}),
+    "rain": frozenset({"trench", "windbreaker", "waterproof", "rain", "rainy", "hooded", "boot"}),
+    "light": frozenset({"short sleeve", "sleeveless", "sundress", "linen", "chiffon", "sandal", "summer", "light", "hot"}),
+    "cozy": frozenset({"lounge", "cozy", "soft", "home", "cardigan", "hoodie", "knit", "pajamas"}),
+}
+_WARM_EN_TAGS = _ATTRIBUTE_FALLBACK_TAGS["warm"]
+_RAIN_EN_TAGS = _ATTRIBUTE_FALLBACK_TAGS["rain"]
+_LIGHT_EN_TAGS = _ATTRIBUTE_FALLBACK_TAGS["light"]
+_COZY_EN_TAGS = _ATTRIBUTE_FALLBACK_TAGS["cozy"]
 
 # Structured non-daily occasion/style tags excluded from automatic daily rotation.
 # Special-occasion, ceremonial, sleepwear, uniform, swimwear, and disguise entries
@@ -52,19 +59,24 @@ _MIRROR_SELFIE_RE = re.compile(
     re.IGNORECASE,
 )
 
-# English garment phrase patterns used only when stripping residual conflicting English nouns.
-_PANTS_PHRASES_RE = re.compile(
-    r"\b(?:blue\s+|denim\s+|black\s+|straight\s+|wide[\s-]leg\s+)?(?:jeans|trousers|pants|shorts)\b",
-    re.IGNORECASE,
-)
-_SKIRT_PHRASES_RE = re.compile(
-    r"\b(?:pleated\s+|mini\s+|midi\s+|denim\s+)?skirt\b",
-    re.IGNORECASE,
-)
-_DRESS_PHRASES_RE = re.compile(
-    r"\b(?:floral\s+|summer\s+|midi\s+|maxi\s+)?(?:sundress|dress|jumpsuit)\b",
-    re.IGNORECASE,
-)
+# Unified conflicting English garment noun strippers keyed by structured bottom_kind.
+_CONFLICTING_GARMENT_RES: dict[str, re.Pattern[str]] = {
+    "pants": re.compile(
+        r"\b(?:blue\s+|denim\s+|black\s+|straight\s+|wide[\s-]leg\s+)?(?:jeans|trousers|pants|shorts)\b",
+        re.IGNORECASE,
+    ),
+    "skirt": re.compile(
+        r"\b(?:pleated\s+|mini\s+|midi\s+|denim\s+)?skirt\b",
+        re.IGNORECASE,
+    ),
+    "dress": re.compile(
+        r"\b(?:floral\s+|summer\s+|midi\s+|maxi\s+)?(?:sundress|dress|jumpsuit)\b",
+        re.IGNORECASE,
+    ),
+}
+_PANTS_PHRASES_RE = _CONFLICTING_GARMENT_RES["pants"]
+_SKIRT_PHRASES_RE = _CONFLICTING_GARMENT_RES["skirt"]
+_DRESS_PHRASES_RE = _CONFLICTING_GARMENT_RES["dress"]
 
 SLOT_ORDER: tuple[str, ...] = (
     WardrobeSlot.WHOLE.value,
@@ -535,20 +547,45 @@ def _item_blob(item: WardrobeItem) -> str:
     )).casefold()
 
 
+def _structured_item_tokens(item: WardrobeItem) -> frozenset[str]:
+    tokens: set[str] = set()
+    for raw in (*item.garment_tags_en, *item.tags, *item.style_tags, *item.season_tags):
+        cleaned = str(raw or "").strip().casefold()
+        if cleaned:
+            tokens.add(cleaned)
+    return frozenset(tokens)
+
+
+def _matches_attribute_tags(item: WardrobeItem, blob: str, attr: str) -> bool:
+    tag_set = _ATTRIBUTE_FALLBACK_TAGS[attr]
+    structured = _structured_item_tokens(item)
+    if structured and any(tok in tag_set or any(k in tok for k in tag_set) for tok in structured):
+        return True
+    return any(k in blob for k in tag_set)
+
+
 def _item_is_warm(item: WardrobeItem, blob: str) -> bool:
-    return item.thermal_tier in {"freezing", "cold"} or any(k in blob for k in _WARM_EN_TAGS)
+    if item.thermal_tier:
+        return item.thermal_tier in {"freezing", "cold"}
+    return _matches_attribute_tags(item, blob, "warm")
 
 
 def _item_is_light(item: WardrobeItem, blob: str) -> bool:
-    return item.thermal_tier in {"warm", "hot"} or any(k in blob for k in _LIGHT_EN_TAGS)
+    if item.thermal_tier:
+        return item.thermal_tier in {"warm", "hot"}
+    return _matches_attribute_tags(item, blob, "light")
 
 
 def _item_is_rain_friendly(item: WardrobeItem, blob: str) -> bool:
-    return item.rain_friendly or any(k in blob for k in _RAIN_EN_TAGS)
+    if item.rain_friendly:
+        return True
+    return _matches_attribute_tags(item, blob, "rain")
 
 
 def _item_is_cozy(item: WardrobeItem, blob: str) -> bool:
-    return item.cozy or any(k in blob for k in _COZY_EN_TAGS)
+    if item.cozy:
+        return True
+    return _matches_attribute_tags(item, blob, "cozy")
 
 
 def _score_item(

@@ -5435,7 +5435,7 @@ class PrivateCompanionV2StagingPlugin(Star):
     # outbound history sanitization and opt-in completed-turn compaction run as a
     # read-only wire projection on the active runner so AstrBot 4.30 emits zero
     # context.rebased(origin="plugin").
-    @filter.on_llm_request(priority=-1000000)
+    @filter.on_llm_request(priority=-1000001)
     async def repair_companion_core_request_history(self, event: AstrMessageEvent, req):
         if _is_host_wakeup_event(event):
             return
@@ -5450,6 +5450,38 @@ class PrivateCompanionV2StagingPlugin(Star):
         )
         from .astrbot_host.core_reply_history_guard import canonicalize_request_tools
         canonicalize_request_tools(req)
+        # Only expose trailing <pc_meta> boundary:"push"|"harassment" on private
+        # turns when anti-harassment is actually enabled AND the speaker is not
+        # an exempt admin / AuthorizationTier.CORE owner.
+        core_state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+        prepared_req = core_state.get("prepared") if isinstance(core_state, dict) else None
+        if isinstance(prepared_req, dict) and prepared_req.get("channel") == "private":
+            raw_sys = getattr(req, "system_prompt", None)
+            if isinstance(raw_sys, str) and "boundary" in raw_sys:
+                runtime_ref = getattr(getattr(self, "staging", None), "runtime", None)
+                allow_boundary = False
+                if runtime_ref is not None:
+                    try:
+                        from companion_v2.relationships import harassment as _harassment_cfg
+                        h_cfg = _harassment_cfg.read_settings(runtime_ref)
+                        if bool(h_cfg.get("enabled") and h_cfg.get("model_tag_enabled", True)):
+                            exempt = False
+                            if h_cfg.get("exempt_admins", True):
+                                is_admin_fn = getattr(event, "is_admin", None)
+                                if callable(is_admin_fn) and is_admin_fn():
+                                    exempt = True
+                                else:
+                                    sender_fn = getattr(event, "get_sender_id", None)
+                                    sender_id = str(sender_fn() if callable(sender_fn) else "")
+                                    if sender_id:
+                                        from .astrbot_host.harassment import HarassmentGuard
+                                        exempt = HarassmentGuard._is_core_tier_user(runtime_ref, sender_id)
+                            allow_boundary = not exempt
+                    except Exception:
+                        allow_boundary = False
+                if not allow_boundary:
+                    from companion_v2.conversation.trailing_meta import strip_boundary_from_trailing_meta_rule
+                    req.system_prompt = strip_boundary_from_trailing_meta_rule(raw_sys)
 
     # 外部视频插件晚于感知注入，当前视频和跨轮视频也在这里补上。优先本轮视频，
     # 避免上一条群视频的缓存占用请求，使本轮视频只剩路径占位符。最后就地改写感知
@@ -5477,26 +5509,29 @@ class PrivateCompanionV2StagingPlugin(Star):
             logger.warning("[CompanionV2] 视频输入状态重写失败 error_type=%s",
                            type(error).__name__)
 
-    # Runs after every other request hook, so history and late additions are covered too.
-    @filter.on_llm_request(priority=-1000001)
-    async def protect_companion_telegram_request(self, event: AstrMessageEvent, req):
+    # Finalize <companion_reply_presentation> inside on_llm_request before
+    # Telegram protection, tool sorting, and the KV-Cache drift sentinel so
+    # on_agent_begin never mutates messages[0].
+    @filter.on_llm_request(priority=-1000002)
+    async def finalize_companion_core_media_request(self, event: AstrMessageEvent, req):
         if _is_host_wakeup_event(event):
             return
-        from .astrbot_host.telegram_request import protect_telegram_request
-        protect_telegram_request(event, req)
-
-    # Finalize <companion_reply_presentation> inside on_llm_request before tool sorting
-    # and the KV-Cache drift sentinel so on_agent_begin never mutates messages[0].
-    @filter.on_llm_request(priority=-1000001)
-    async def finalize_companion_core_media_request(self, event: AstrMessageEvent, req):
         from .astrbot_host.dsh.provenance import is_internal
         if is_internal(event):
             return
         from .astrbot_host.core_reply_media_prompt import finalize_core_reply_media_request
         finalize_core_reply_media_request(event, req)
 
+    # Runs after every other mutating request hook, so history and late additions are covered too.
+    @filter.on_llm_request(priority=-1000003)
+    async def protect_companion_telegram_request(self, event: AstrMessageEvent, req):
+        if _is_host_wakeup_event(event):
+            return
+        from .astrbot_host.telegram_request import protect_telegram_request
+        protect_telegram_request(event, req)
+
     # Deterministic tool order prevents KV-cache prefix busts on AstrBot <= v4.29.4.
-    @filter.on_llm_request(priority=-1000002)
+    @filter.on_llm_request(priority=-1000004)
     async def stabilize_companion_request_tool_order(self, event: AstrMessageEvent, req):
         if _is_host_wakeup_event(event):
             return
@@ -5524,7 +5559,7 @@ class PrivateCompanionV2StagingPlugin(Star):
 
     # Purely read-only observation after every request hook (including third-party
     # hooks and canonical tool sorting). Never mutates req and never touches SQLite.
-    @filter.on_llm_request(priority=-1000003)
+    @filter.on_llm_request(priority=-1000005)
     async def observe_companion_kv_prefix_drift(self, event: AstrMessageEvent, req):
         if _is_host_wakeup_event(event):
             return
@@ -5540,14 +5575,14 @@ class PrivateCompanionV2StagingPlugin(Star):
             pass
 
     # AstrBot rebuilds image notices after the request hooks; the assembled messages get the same pass.
-    @filter.on_agent_begin(priority=-1000001)
+    @filter.on_agent_begin(priority=-1000002)
     async def protect_companion_telegram_messages(self, event: AstrMessageEvent, run_context):
         if _is_host_wakeup_event(event):
             return
         from .astrbot_host.telegram_request import protect_telegram_messages
         protect_telegram_messages(event, run_context)
 
-    @filter.on_agent_begin(priority=-1000000)
+    @filter.on_agent_begin(priority=-1000001)
     async def repair_companion_core_runner_history(self, event: AstrMessageEvent, run_context):
         if _is_host_wakeup_event(event):
             return
@@ -5844,12 +5879,41 @@ class PrivateCompanionV2StagingPlugin(Star):
             try:
                 submit(_apply)
                 return
-            except Exception:
-                pass
+            except Exception as error:
+                logger.warning(
+                    "[CompanionV2] 末尾反馈入队失败，改走后台线程落盘 target=%s error_type=%s",
+                    target, type(error).__name__,
+                )
         try:
-            _apply()
-        except Exception:
-            pass
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            try:
+                _apply()
+            except Exception as error:
+                logger.warning(
+                    "[CompanionV2] 末尾反馈同步落盘失败 target=%s error_type=%s",
+                    target, type(error).__name__,
+                )
+            return
+        tasks = getattr(self, "_trailing_feedback_tasks", None)
+        if tasks is None:
+            tasks = set()
+            self._trailing_feedback_tasks = tasks
+        task = loop.create_task(asyncio.to_thread(_apply), name="companion-v2:trailing-user-feedback")
+        tasks.add(task)
+
+        def _on_feedback_done(done: asyncio.Task) -> None:
+            tasks.discard(done)
+            if done.cancelled():
+                return
+            exc = done.exception()
+            if exc is not None:
+                logger.warning(
+                    "[CompanionV2] 末尾反馈后台落盘失败 target=%s error_type=%s",
+                    target, type(exc).__name__,
+                )
+
+        task.add_done_callback(_on_feedback_done)
 
     @filter.on_llm_response()
     async def observe_companion_model_session(self, event: AstrMessageEvent, response):

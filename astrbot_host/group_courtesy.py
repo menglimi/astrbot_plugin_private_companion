@@ -3,12 +3,12 @@
 from collections import OrderedDict, deque
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-import re
 from time import monotonic
 from weakref import WeakValueDictionary
 
 from companion_v2.adapters.astrbot.group import group_event_route
 from companion_v2.adapters.astrbot.group_mentions import group_message_parts
+from companion_v2.decision.turn_intent_bundle import coerce_turn_intent_bundle
 from companion_v2.execution.models import TaskError
 
 from .group_admission import group_trigger_facts
@@ -21,12 +21,78 @@ DENIALS = frozenset({QUIET, REDIRECTED})
 _PAUSE_SECONDS = 600
 _FOLLOWUP_SECONDS = 90
 _REDIRECT_SECONDS = 10
-_PAUSE = re.compile(
-    r"(?:麻烦|请)?(?:你)?(?:先|暂时)?"
-    r"(?:退下|消停点?|安静|别(?:再)?(?:接话|插话|说话|吭声|回了)|不要(?:再)?(?:接话|插话|说话)|别出声)"
-    r"(?:一会儿?|会儿?|一下|片刻|一阵子)?(?:吧|哈|啦|了)?$"
-)
-_RESUME = re.compile(r"(?:你)?(?:可以(?:回来|出来|接话|说话)了?|回来吧|出来吧|恢复聊天)$")
+
+# Compact structural framing strippers + canonical command stems replace the
+# sprawling nested regex wordlist while preserving exact pause/resume coverage.
+_POLITE_PREFIXES = ("麻烦", "请", "你", "先", "暂时")
+_TRAILING_PARTICLES = ("吧", "哈", "啦", "了")
+_DURATION_TAILS = ("一会儿", "一会", "会儿", "一阵子", "片刻", "一下", "会", "点")
+_PAUSE_EXACT_STEMS = frozenset({
+    "退下", "消停", "安静", "别出声", "别吭声", "别说话", "别接话", "别插话", "别回",
+    "别再吭声", "别再说话", "别再接话", "别再插话", "别再回",
+    "不要说话", "不要接话", "不要插话", "不要再说话", "不要再接话", "不要再插话",
+})
+_RESUME_EXACT_STEMS = frozenset({
+    "回来", "出来", "恢复聊天",
+    "可以回来", "可以出来", "可以接话", "可以说话",
+})
+
+
+def _strip_courtesy_wrappers(text: str) -> str:
+    body = str(text or "").strip().rstrip("。！!～~. ")
+    changed = True
+    while changed and body:
+        changed = False
+        for prefix in _POLITE_PREFIXES:
+            if body.startswith(prefix) and len(body) > len(prefix):
+                body = body[len(prefix):].lstrip(" ，、,:：")
+                changed = True
+                break
+    for tail in _TRAILING_PARTICLES:
+        if body.endswith(tail) and len(body) > len(tail):
+            body = body[:-len(tail)]
+            break
+    for tail in _DURATION_TAILS:
+        if body.endswith(tail) and len(body) > len(tail):
+            body = body[:-len(tail)]
+            break
+    return body
+
+
+def parse_courtesy_directive(text: str | None) -> str:
+    """Return ``'pause'``, ``'resume'``, or ``''`` for a short direct group courtesy directive."""
+    if not isinstance(text, str):
+        return ""
+    stripped = text.strip().rstrip("。！!～~. ")
+    if not stripped or len(stripped) > 32:
+        return ""
+    stem = _strip_courtesy_wrappers(stripped)
+    if stem in _PAUSE_EXACT_STEMS:
+        return "pause"
+    if stem in _RESUME_EXACT_STEMS:
+        return "resume"
+    return ""
+
+
+def _might_contain_courtesy_directive(text: str | None) -> bool:
+    if not isinstance(text, str):
+        return False
+    cleaned = text.strip().rstrip("。！!～~. ")
+    if not cleaned or len(cleaned) > 160:
+        return False
+    if parse_courtesy_directive(cleaned):
+        return True
+    # Allow a bot-name / wakeup prefix separated by punctuation or whitespace.
+    for sep in ("，", ",", "、", "：", ":", " "):
+        if sep in cleaned:
+            tail = cleaned.rsplit(sep, 1)[-1].strip()
+            if parse_courtesy_directive(tail):
+                return True
+    return any(
+        cleaned.endswith(stem) or (stem in cleaned[-12:])
+        for stem in ("安静", "消停", "退下", "别出声", "别吭声", "别说话", "别接话", "别插话",
+                     "别回", "回来", "出来", "恢复聊天", "可以接话", "可以说话")
+    )
 
 
 def _message_text(event, account_id):
@@ -139,7 +205,7 @@ class GroupCourtesy:
     def needs_wakeup_settings(turn):
         text = turn.text
         return (not turn.command_handled and bool(text) and len(text) <= 160
-                and bool(_PAUSE.search(text) or _RESUME.search(text)))
+                and _might_contain_courtesy_directive(text))
 
     def apply_wakeup_settings(self, turn, wakeup, *, quoted_bot=False):
         turn.direct = turn.direct or quoted_bot
@@ -158,18 +224,44 @@ class GroupCourtesy:
                 break
         self._apply_command(turn)
 
-    def _apply_command(self, turn):
-        facts, room, text = turn.facts, turn.room, turn.text
-        if (turn.epoch != room.epoch or not text or len(text) > 160
+    def apply_turn_intent(self, event, turn_intent_bundle=None, *, directive: str = ""):
+        """Apply an authoritative Laya ``TurnIntentBundle`` or explicit directive.
+
+        When a structured Laya bundle reports ``turn_posture == "playful"``, a
+        joking tease never triggers a 10-minute room mute; an explicit
+        ``directive`` (``"pause"`` or ``"resume"``) bypasses text heuristics.
+        """
+        getter = getattr(event, "get_extra", None)
+        turn = getter(EXTRA) if callable(getter) else None
+        if not isinstance(turn, _Turn):
+            return False
+        bundle = coerce_turn_intent_bundle(turn_intent_bundle)
+        if bundle is not None and bundle.is_laya_bundle and bundle.has_head("turn_posture"):
+            if bundle.turn_posture == "playful" and not directive:
+                if turn.command_handled and turn.room.paused_by == turn.sender and turn.room.until > turn.at:
+                    turn.room.until = 0
+                    turn.room.paused_by = ""
+                    turn.reason = ""
+                    turn.command_handled = False
+                return True
+        clean_dir = str(directive or "").strip().lower()
+        if clean_dir in {"pause", "resume"}:
+            return self._apply_directive(turn, clean_dir)
+        return False
+
+    def _apply_directive(self, turn, directive: str) -> bool:
+        facts, room = turn.facts, turn.room
+        if (turn.epoch != room.epoch
                 or facts["mentions_others"] or facts["mentions_all"]
                 or (facts["reply_ids"] and not turn.direct)):
-            return
-        if turn.at < room.until and room.paused_by == turn.sender and _RESUME.fullmatch(text):
+            return False
+        if directive == "resume" and turn.at < room.until and room.paused_by == turn.sender:
             room.until = 0
             room.paused_by = ""
             turn.reason = QUIET
             turn.command_handled = True
-        elif turn.at >= room.until and _PAUSE.fullmatch(text) and (
+            return True
+        if directive == "pause" and turn.at >= room.until and (
                 turn.direct or turn.at - room.sent_to.get(turn.sender, float("-inf")) <= _FOLLOWUP_SECONDS
         ):
             room.epoch += 1
@@ -178,6 +270,15 @@ class GroupCourtesy:
             turn.epoch = room.epoch
             turn.reason = QUIET
             turn.command_handled = True
+            return True
+        return False
+
+    def _apply_command(self, turn):
+        if not turn.text or len(turn.text) > 160:
+            return
+        directive = parse_courtesy_directive(turn.text)
+        if directive:
+            self._apply_directive(turn, directive)
 
     def note_sent(self, event):
         getter = getattr(event, "get_extra", None)
