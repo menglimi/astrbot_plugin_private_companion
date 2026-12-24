@@ -1,6 +1,7 @@
 """Writing instructions driven by material meaning, not forbidden-word filters."""
 
 import json
+from zoneinfo import ZoneInfo
 
 from companion_v2.system_prompts.background_rules import (
     JOURNAL_GUIDANCE, JOURNAL_DIARY_GUIDANCE, JOURNAL_DIARY_FORMAT, JOURNAL_DREAM_GUIDANCE,
@@ -98,8 +99,19 @@ def request_for(job, entries, *, parent=None, dream=None, dream_fragments=(), st
     overrides = prompt_overrides or {}
     def material(purpose, value):
         return PromptMaterial("role.journal", purpose, json.dumps(value, ensure_ascii=False))
-    context = [material("writing_date", {"date": job.target.key.local_date,
-                                        "timezone": job.target.timezone, "kind": job.target.key.kind.value})]
+    writing_date_payload = {
+        "date": job.target.key.local_date,
+        "timezone": job.target.timezone,
+        "kind": job.target.key.kind.value,
+    }
+    if job.target.key.kind is JournalKind.DIARY and getattr(job.event, "received_at", None) is not None:
+        try:
+            event_day = job.event.received_at.astimezone(ZoneInfo(job.target.timezone)).date().isoformat()
+            if job.target.key.local_date < event_day:
+                writing_date_payload["is_backfill"] = True
+        except Exception:
+            pass
+    context = [material("writing_date", writing_date_payload)]
     dream_guidance = ""
     if parent is not None:
         context.append(material("parent_journal", entry_document(parent)))

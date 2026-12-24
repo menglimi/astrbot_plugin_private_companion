@@ -171,7 +171,7 @@ class RoleCalendarJournalMaterialProducer:
                 material = JournalMaterial(
                     material_id="role-plan-" + digest([record["id"], record.get("revision", 1), sequence, target.key.local_date]),
                     kind=MaterialKind.PLAN,
-                    text=f"今日日程脉络（角色自己的生活底色，非硬性完成回执）：{span} {summary}",
+                    text=f"当日日程脉络（角色自己的生活底色，非硬性完成回执）：{span} {summary}",
                     origin="role-calendar-plan-" + digest([record["id"], sequence]),
                     local_date=target.key.local_date,
                 )
