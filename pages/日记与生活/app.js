@@ -575,8 +575,72 @@
     }
     $("text-title").required = action === "add_text"; $("text-body").required = action === "add_text" || (["edit", "restore"].includes(action) && item?.kind !== "dream");
     $("minutes").value = state.config.sleep_minutes; $("dialog-error").hidden = true;
-    $("editor").showModal();
+    const triggerEl = document.activeElement;
+    const triggerRect = triggerEl && typeof triggerEl.getBoundingClientRect === "function" ? triggerEl.getBoundingClientRect() : null;
+    lastDialogAnchorTop = triggerRect && Number.isFinite(triggerRect.top) ? Math.max(0, triggerRect.top + (Number.isFinite(window.scrollY) ? window.scrollY : 0)) : null;
+    const dlg = $("editor");
+    dlg.showModal();
+    positionEditorDialog({ scrollIfNeeded: true });
+    window.requestAnimationFrame?.(() => positionEditorDialog({ scrollIfNeeded: true }));
+    bridge?.requestHostViewport?.();
   }
+  let lastDialogAnchorTop = null;
+  function positionEditorDialog({ scrollIfNeeded = false } = {}) {
+    const dlg = $("editor");
+    if (!dlg || !dlg.open) return;
+    const root = document.documentElement;
+    const embedded = root?.dataset?.embedded === "true";
+    if (!embedded) {
+      dlg.classList?.remove?.("is-positioned");
+      dlg.style?.removeProperty?.("--dialog-top");
+      return;
+    }
+    const iframeH = Math.max(
+      Number(root?.clientHeight) || 0,
+      Number(document.body?.scrollHeight) || 0,
+      Number(window.innerHeight) || 0,
+      480
+    );
+    const vp = bridge?.getHostViewport?.() || null;
+    const pad = 16;
+    if (vp && Number.isFinite(vp.viewportHeight) && vp.viewportHeight > 0) {
+      const vh = Math.max(240, Math.round(vp.viewportHeight));
+      root?.style?.setProperty?.("--host-vh", `${vh}px`);
+      const maxDlgH = Math.max(200, vh - pad * 2);
+      const measuredH = Math.round(dlg.getBoundingClientRect?.().height || dlg.offsetHeight || 420);
+      const dlgH = Math.min(Math.max(160, measuredH), maxDlgH);
+      const targetVpTop = Math.max(pad, Math.round((vh - dlgH) / 2));
+      const rawTop = targetVpTop - (Number.isFinite(vp.iframeTop) ? vp.iframeTop : 0);
+      const maxTop = Math.max(pad, Math.round(iframeH - dlgH - pad));
+      const clampedTop = Math.max(pad, Math.min(maxTop, Math.round(rawTop)));
+      dlg.style?.setProperty?.("--dialog-top", `${clampedTop}px`);
+      dlg.classList?.add?.("is-positioned");
+      if (scrollIfNeeded) {
+        const resultingVpTop = (Number.isFinite(vp.iframeTop) ? vp.iframeTop : 0) + clampedTop;
+        const resultingVpBottom = resultingVpTop + dlgH;
+        if (resultingVpTop < pad - 2 || resultingVpBottom > vh - pad + 2) {
+          bridge?.scrollHostToOffset?.(clampedTop, dlgH, true);
+        }
+      }
+      return;
+    }
+    const fallbackVh = Math.min(iframeH, 760);
+    const measuredH = Math.round(dlg.getBoundingClientRect?.().height || dlg.offsetHeight || 420);
+    const dlgH = Math.min(Math.max(160, measuredH), Math.max(200, fallbackVh - pad * 2));
+    const maxTop = Math.max(pad, Math.round(iframeH - dlgH - pad));
+    const preferredTop = Number.isFinite(lastDialogAnchorTop)
+      ? Math.round(lastDialogAnchorTop - dlgH * 0.35)
+      : pad;
+    const clampedTop = Math.max(pad, Math.min(maxTop, preferredTop));
+    dlg.style?.setProperty?.("--dialog-top", `${clampedTop}px`);
+    dlg.classList?.add?.("is-positioned");
+    if (scrollIfNeeded) {
+      bridge?.scrollHostToOffset?.(clampedTop, dlgH, true);
+    }
+  }
+  document.addEventListener?.("companion-viewport-change", () => {
+    if ($("editor")?.open) positionEditorDialog({ scrollIfNeeded: false });
+  });
   $("sleep-overview")?.addEventListener?.("toggle", () => {
     if (!settingSleepOverview) sleepOverviewUserToggled = true;
   });

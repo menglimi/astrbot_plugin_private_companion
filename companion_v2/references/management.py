@@ -128,7 +128,7 @@ class _DailyOutfitAlbumItem:
         self.origin_scope_id = ""
 
 
-ALBUM_ORIGIN_KINDS = frozenset({"all", "private", "group", "qzone", "daily_outfit"})
+ALBUM_ORIGIN_KINDS = frozenset({"all", "private", "group", "proactive", "qzone", "daily_outfit"})
 
 
 def _call_with_supported_kwargs(func, *args, **kwargs):

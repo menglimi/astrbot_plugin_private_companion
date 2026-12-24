@@ -576,39 +576,51 @@ window.CompanionProduct = (() => {
     root.dataset.themeReady = "";
     syncThemeColorMeta(appearance.theme);
   }
-  /* 主题叠化：自定义属性不能插值，所以不逐属性过渡，
-     而是盖一层用旧主题渲染的覆层再淡出——视觉上是两个主题叠化。
-     覆层要先把旧主题的 data-theme 写回去取色，取完再换新主题、淡出覆层。 */
+  /* 主题切换：用 :root.is-theme-switching 单帧冻结局部过渡（消除按钮/芯片滞后 167ms 棋盘撕裂），
+     支持 View Transition 时执行 160ms 真实像素叠化（零纯色黑屏/白屏遮幕），
+     否则或减少动效/入场期间执行原子单帧瞬切，并同步通知所有已挂载嵌入工作区。 */
   function crossfadeTheme(next) {
     const root = document.documentElement;
-    const previous = root.dataset.theme;
+    if (!root) return;
+    const previous = root.dataset?.theme;
     const reduced = appearance.motion !== "full"
       || matchMedia?.("(prefers-reduced-motion: reduce)").matches;
-    /* 入场期间不叠化，直接换色。
-       理由：叠化覆层是「整页快照」，而入场时小屋是 position:fixed
-       且正在被 transform 缩放——快照会把那个中间状态连同被裁切的一半
-       一起复制下来，淡出过程中能看到一层撕裂的影子。
-       入场只有几秒，这几秒里换主题直接生效即可（本来也没有对比基准
-       可言，用户正盯着小屋）。 */
-    const entering = document.body.classList.contains("is-entrance");
-    if (reduced || entering || !previous || previous === next) {
+    const entering = Boolean(document.body?.classList?.contains?.("is-entrance"));
+    const commit = () => {
+      root.classList?.add?.("is-theme-switching");
       root.dataset.theme = next;
       syncThemeColorMeta(next);
-      return;
+      sendWorkspace({kind:"theme", theme:next});
+      try { void root.offsetHeight; } catch (_) {}
+    };
+    const releaseGuard = () => {
+      root.classList?.remove?.("is-theme-switching");
+    };
+    if (!reduced && !entering && previous && previous !== next && typeof document.startViewTransition === "function") {
+      try {
+        const transition = document.startViewTransition(commit);
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          releaseGuard();
+        };
+        if (transition?.finished && typeof transition.finished.finally === "function") {
+          transition.finished.finally(finish);
+        }
+        setTimeout(finish, 360)?.unref?.();
+        return;
+      } catch (_) { /* 后台页签等场景下回退原子瞬切 */ }
     }
-    const veil = document.createElement("div");
-    veil.className = "theme-crossfade";
-    veil.setAttribute("aria-hidden", "true");
-    veil.dataset.theme = previous;
-    document.body.appendChild(veil);
-    // 强制一次布局，让覆层带着旧主题的底色完成首次绘制，否则首帧就是透明的。
-    void veil.offsetHeight;
-    root.dataset.theme = next;
-    syncThemeColorMeta(next);
-    veil.classList.add("is-fading");
-    veil.addEventListener("transitionend", () => veil.remove(), {once:true});
-    // 兜底：动效维度可能在过渡途中被改掉，transitionend 就不再触发。
-    setTimeout(() => veil.remove(), 1000);
+    const guard = window.CompanionTheme?.freezeTransitions?.(root);
+    commit();
+    if (guard && typeof guard.scheduleRelease === "function") {
+      guard.scheduleRelease();
+    } else if (typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(() => requestAnimationFrame(releaseGuard));
+    } else {
+      setTimeout(releaseGuard, 32)?.unref?.();
+    }
   }
   function broadcastThemeChanged(themeValue) {
     const scheme = (themeValue === "night" || themeValue === "walnut") ? "dark" : "light";
@@ -633,13 +645,12 @@ window.CompanionProduct = (() => {
   function setAppearance(name, value) {
     const spec = dimensions[name];
     if (!spec || !spec.values.includes(value) || appearance[name] === value) return appearance[name];
-    if (name === "theme") crossfadeTheme(value);
     appearance[name] = value;
-    if (name !== "theme") applyAppearance();
+    if (name === "theme") crossfadeTheme(value);
+    else applyAppearance();
     writeWebStorage("local", spec.key, value);
     displayPreferencesChanged();
     if (name === "theme") {
-      sendWorkspace({kind:"theme",theme:value});
       broadcastThemeChanged(value);
     } else {
       sendWorkspace({kind:"appearance",name,value});
@@ -1947,6 +1958,73 @@ window.CompanionProduct = (() => {
     workspaceBundleLoads.set(name,pending);
     return pending;
   }
+  function decorateWorkspaceSrcdoc(html) {
+    if (typeof html !== "string" || !/<html\b/i.test(html)) return html;
+    const attrs = [
+      ["data-theme", appearance.theme],
+      ["data-radius", appearance.radius],
+      ["data-density", appearance.density],
+      ["data-type-scale", appearance.typeScale],
+      ["data-motion", appearance.motion],
+    ].filter(([, value]) => typeof value === "string" && /^[a-z0-9_-]+$/i.test(value));
+    if (!attrs.length) return html;
+    return html.replace(/<html\b([^>]*)>/i, (_, existing) => {
+      let next = existing || "";
+      for (const [key, value] of attrs) {
+        const pattern = new RegExp(`\\s${key}="[^"]*"`, "i");
+        if (pattern.test(next)) next = next.replace(pattern, ` ${key}="${value}"`);
+        else next += ` ${key}="${value}"`;
+      }
+      return `<html${next}>`;
+    });
+  }
+  function measureWorkspaceViewport(owner) {
+    if (!owner || !owner.isConnected || typeof owner.getBoundingClientRect !== "function") return null;
+    const rect = owner.getBoundingClientRect();
+    if (!rect || !Number.isFinite(rect.top)) return null;
+    const viewportHeight = window.innerHeight || document.documentElement?.clientHeight || 0;
+    if (!Number.isFinite(viewportHeight) || viewportHeight <= 0) return null;
+    const scrollTop = Number.isFinite(window.scrollY) ? window.scrollY : (document.documentElement?.scrollTop || 0);
+    const clampedVh = Math.round(viewportHeight);
+    const iframeTop = Math.round(rect.top);
+    const visibleTop = Math.max(0, -iframeTop);
+    const visibleHeight = Math.max(180, Math.min(clampedVh, clampedVh - Math.max(0, iframeTop)));
+    return {
+      viewportHeight: clampedVh,
+      iframeTop,
+      scrollTop: Math.max(0, Math.round(scrollTop)),
+      visibleTop,
+      visibleHeight,
+    };
+  }
+  function sendWorkspaceViewport(owner) {
+    if (!owner || !owner.isConnected || !owner.contentWindow) return;
+    const viewport = measureWorkspaceViewport(owner);
+    if (!viewport) return;
+    try {
+      owner.contentWindow.postMessage({channel: "companion-workspace", kind: "viewport", ...viewport, viewport}, "*");
+    } catch (_) {}
+  }
+  let workspaceViewportRaf = null;
+  function scheduleWorkspaceViewportSync() {
+    if (!workspaceFrames.size) return;
+    if (workspaceViewportRaf !== null) return;
+    const flush = () => {
+      workspaceViewportRaf = null;
+      for (const [owner, context] of workspaceFrames) {
+        if (owner.isConnected && context?.ready) sendWorkspaceViewport(owner);
+      }
+    };
+    if (typeof requestAnimationFrame === "function") {
+      workspaceViewportRaf = requestAnimationFrame(flush);
+    } else {
+      flush();
+    }
+  }
+  if (typeof window.addEventListener === "function") {
+    window.addEventListener("scroll", scheduleWorkspaceViewportSync, {passive: true});
+    window.addEventListener("resize", scheduleWorkspaceViewportSync, {passive: true});
+  }
   function startWorkspace(owner, context) {
     const title={host:"账号与会话",life:"日记与生活",relationships:"人物与关系",identity:"关系管理",persona:"人格问卷",designer:"新的她"}[context.kind]||"工作区";
     setWorkspaceLoadState(owner,"loading",`正在打开${title}…`);
@@ -1957,7 +2035,7 @@ window.CompanionProduct = (() => {
     },20000);
     loadWorkspaceBundle(context.kind).then(html=>{
       if(workspaceFrames.get(owner)!==context||!owner.isConnected)return;
-      owner.srcdoc=html;
+      owner.srcdoc=decorateWorkspaceSrcdoc(html);
     }).catch(error=>{
       if(workspaceFrames.get(owner)!==context||!owner.isConnected)return;
       clearTimeout(context.loadTimer);
@@ -1981,12 +2059,14 @@ window.CompanionProduct = (() => {
       handoff = {text: pendingWorkshopHandoff.text, personaId: pendingWorkshopHandoff.personaId};
       pendingWorkshopHandoff = null;
     }
+    const viewport = measureWorkspaceViewport(owner);
     owner.contentWindow.postMessage({channel:"companion-workspace",kind:"context",
       context:{pluginName:HOST,pageName:context.kind,tab:context.tab,
         confirm:typeof window.CompanionConfirm==="function",
         readingSource:context.kind==="life"&&typeof document.getElementById("readingSourceDialog")?.showModal==="function",
         selection:{...selected},member_edit:context.member_edit||null,
         handoff,
+        ...(viewport ? {viewport} : {}),
         display:{role_name:roleLabel(),account_name:accountLabel(roleTarget()||{}),subject_name:subjectLabel(target()),scope_kind:context.scope_kind,
           target_label:target()?targetLabel(target()):"窗口未选择"}}},"*");
   }
@@ -2012,7 +2092,7 @@ window.CompanionProduct = (() => {
       const tabChanged = context.kind === "designer" && previous.tab !== context.tab;
       if ((!["host","identity","designer"].includes(context.kind) && previous.key!==context.key) || tabChanged) {
         setWorkspaceLoadState(owner,"loading","正在切换当前对象…");
-        if(window.CompanionWorkspaceBundle?.[context.kind])owner.srcdoc=window.CompanionWorkspaceBundle[context.kind];
+        if(window.CompanionWorkspaceBundle?.[context.kind])owner.srcdoc=decorateWorkspaceSrcdoc(window.CompanionWorkspaceBundle[context.kind]);
         else startWorkspace(owner,context);
       } else sendWorkspaceContext(owner,context);
     }
@@ -2024,7 +2104,7 @@ window.CompanionProduct = (() => {
       const context=workspaceContext(owner);
       context.lifetime={};
       workspaceFrames.set(owner,context);
-      if(window.CompanionWorkspaceBundle?.[context.kind])owner.srcdoc=window.CompanionWorkspaceBundle[context.kind];
+      if(window.CompanionWorkspaceBundle?.[context.kind])owner.srcdoc=decorateWorkspaceSrcdoc(window.CompanionWorkspaceBundle[context.kind]);
       else startWorkspace(owner,context);
     }
   }
@@ -2118,6 +2198,7 @@ window.CompanionProduct = (() => {
       // Display labels never participate in identity checks or request routing.
       sendWorkspaceContext(owner,context);
       send({kind:"appearance",appearance:{...appearance}});
+      sendWorkspaceViewport(owner);
       const queued=pendingWorkspaceFocus.get(context.kind);
       if(queued&&Date.now()-queued.at<15000){
         pendingWorkspaceFocus.delete(context.kind);
@@ -2125,7 +2206,12 @@ window.CompanionProduct = (() => {
       }
       return;
     }
-    if(message.kind==="resize"){if(Number.isFinite(message.height)&&message.height>0)owner.style.height=Math.max(420,Math.min(16000,Math.ceil(message.height)+16))+"px";return;}
+    if(message.kind==="viewport-request"){sendWorkspaceViewport(owner);return;}
+    if(message.kind==="resize"){
+      if(Number.isFinite(message.height)&&message.height>0)owner.style.height=Math.max(420,Math.min(16000,Math.ceil(message.height)+16))+"px";
+      sendWorkspaceViewport(owner);
+      return;
+    }
     if(message.kind==="focus-scroll"){
       const reduced=Boolean(
         message.reduced

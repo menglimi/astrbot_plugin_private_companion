@@ -16,7 +16,7 @@
   --blue-soft: var(--t-accent-quiet, #f2e8d9);
   --coral: var(--t-warn-ink, #87661f);
   --coral-soft: var(--t-warn-quiet, #f8efda);
-  --gold: var(--t-accent-solid, #8a6540);
+  --gold: var(--t-accent-ink, #8a6540);
   --gold-soft: var(--t-accent-quiet, #f2e8d9);
   --danger: var(--t-risk-ink, #8a4c43);
   --danger-soft: var(--t-risk-quiet, #f7e9e5);
@@ -266,7 +266,7 @@ h3 { margin: 0; font-size: 16px; line-height: 1.4; }
 .member-chip:hover { background: var(--surface-soft); }
 .member-chip.is-readonly { cursor: default; }
 .member-chip.is-readonly:hover { background: transparent; }
-.member-avatar { display: grid; width: 30px; height: 30px; flex: none; place-items: center; border: 1px solid color-mix(in srgb, hsl(var(--hue, 180) 45% 50%) 28%, var(--line)); border-radius: 50%; background: color-mix(in srgb, hsl(var(--hue, 180) 45% 50%) 16%, var(--surface)); color: color-mix(in srgb, hsl(var(--hue, 180) 45% 48%) 72%, var(--ink)); font-size: var(--fs-micro); font-weight: 750; }
+.member-avatar { display: grid; width: 30px; height: 30px; flex: none; place-items: center; border: 1px solid color-mix(in srgb, hsl(var(--hue, 180) 45% 50%) 28%, var(--line)); border-radius: 50%; background: color-mix(in srgb, hsl(var(--hue, 180) 45% 50%) 16%, var(--surface)); color: color-mix(in srgb, hsl(var(--hue, 180) 48% 45%) 38%, var(--ink)); font-size: var(--fs-micro); font-weight: 750; }
 .member-copy { display: grid; min-width: 0; gap: 2px; }
 .member-copy strong { overflow: hidden; font-size: var(--fs-micro); font-weight: 650; text-overflow: ellipsis; white-space: nowrap; }
 .member-copy small { overflow: hidden; color: var(--muted); font-size: var(--fs-micro); text-overflow: ellipsis; white-space: nowrap; }
@@ -1011,6 +1011,7 @@ select:focus-visible, textarea:focus-visible { outline: 3px solid color-mix(in s
 
 /* 近期私聊被拒：只读的敲门记录，放在用户目录上方，不进入成员网格。 */
 .stranger-contacts { margin: 0 0 16px; padding: 14px 16px; border: 1px solid var(--line); border-radius: var(--r-lg, 16px); background: var(--surface); }
+#stranger-count { white-space: nowrap; flex-shrink: 0; }
 .stranger-contacts .panel-note { margin: 4px 0 10px; color: var(--muted); font-size: 12px; line-height: 1.6; }
 .stranger-contacts .stranger-status { color: var(--danger); }
 .stranger-add { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px 10px; margin: 0 0 10px; }
@@ -1043,6 +1044,7 @@ select:focus-visible, textarea:focus-visible { outline: 3px solid color-mix(in s
 @media (max-width: 620px) {
   .stranger-row { flex-direction: column; align-items: stretch; gap: 6px; }
   .stranger-action { align-self: flex-end; flex-wrap: wrap; justify-content: flex-end; }
+  .member-scope-hint summary { min-width: 36px; min-height: 36px; display: inline-flex; align-items: center; justify-content: center; }
 }
 
 /* 保存范围随交互展开，编辑对象由详情标题持续显示。 */
