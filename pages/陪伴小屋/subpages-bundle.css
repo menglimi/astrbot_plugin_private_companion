@@ -6812,6 +6812,8 @@ body.reduce-motion .wb-tts-fb-manual-toggle{transition:none}
   .wb-order-tools{grid-template-columns:minmax(0,1fr) auto}
   .wb-order-tools [data-wb-order-natural]{grid-column:1/-1;justify-self:start}
   .wb-segmented{width:100%;display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}
+  .wb-segmented:has(> .wb-segmented-option:nth-child(3):last-child){grid-template-columns:repeat(3,minmax(0,1fr))}
+  .wb-segmented:has(> .wb-segmented-option:nth-child(3):last-child) .wb-segmented-option span{padding:0 var(--sp-2)}
   /* 窄屏回落单列：两列会把标签与数字框挤到换行，反而更难读。 */
   .wb-fields{grid-template-columns:minmax(0,1fr);gap:var(--sp-2)}
   .wb-card:not(.wb-journal):not(.wb-policy) .wb-group{padding:var(--sp-3)}
@@ -6899,12 +6901,14 @@ body.reduce-motion .wb-tts-fb-manual-toggle{transition:none}
   color:var(--t-text-faint);cursor:pointer}
 .wb-quote-remove:hover{background:var(--t-risk-quiet);color:var(--t-risk-ink)}
 .wb-quote-remove svg{width:11px;height:11px}
-.wb-quote-tools{display:flex;align-items:center;gap:var(--sp-2);min-width:0}
+.wb-quote-tools{display:flex;align-items:center;flex-wrap:wrap;gap:var(--sp-2);min-width:0}
 .wb-quote-tools .wb-text-length{margin-left:auto}
+.wb-quote-tools .wb-quote-meta{margin-left:auto;display:inline-flex;align-items:center;gap:var(--sp-3);flex-wrap:wrap}
+.wb-quote-tools .wb-quote-meta .wb-text-length{margin-left:0}
 @media(max-width:650px){
   .wb-date-text,.wb-date-solar{flex-basis:100%}
-  .wb-quote{grid-template-columns:auto minmax(0,1fr)}
-  .wb-quote-remove{grid-column:2;justify-self:end;margin-top:calc(-1 * var(--sp-1))}
+  .wb-quote{grid-template-columns:auto minmax(0,1fr) auto}
+  .wb-quote-remove{grid-column:auto;margin-top:var(--sp-1)}
   .wb-tag-form input[type=text]{min-width:0}
 }
 

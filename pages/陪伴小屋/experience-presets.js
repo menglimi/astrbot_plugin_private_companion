@@ -71,6 +71,11 @@ window.CompanionExperiencePresets = (() => {
     { value: 45, label: "45 分钟（推荐）" },
     { value: 20, label: "20 分钟（活跃群）" },
   ]);
+  const REPEAT_INTERRUPT_MODE_OPTIONS = Object.freeze([
+    { value: "hybrid", label: "混合模式（推荐 · 人设即兴 + 预热池零延迟兜底）" },
+    { value: "llm", label: "人设即兴（纯按当前刷屏语境现场发挥）" },
+    { value: "pool", label: "多句轮换（零消耗 · 自定义台词去重轮播）" },
+  ]);
   const STICKER_PLACEMENT_OPTIONS = Object.freeze([
     { value: "natural_mixed", label: "自然混排（推荐）" },
     { value: "after_text", label: "文字后补发" },
@@ -332,6 +337,11 @@ window.CompanionExperiencePresets = (() => {
         requires: ["enable_group_interjection"],
         aliases: ["插话冷却", "插话最短间隔", "插话间隔", "group_interject_min_interval_minutes"],
         note: "默认保守 180 分钟；勾选后可按群活跃度调至 60 / 45 / 20 分钟。" }),
+    extra(GROUP_PART, "group_repeat_interrupt_mode", "群复读打断方式（混合人设即兴）", "hybrid",
+      { tier: "advanced", groupOnly: true, choices: REPEAT_INTERRUPT_MODE_OPTIONS,
+        requires: ["enable_group_repeat_follow"],
+        aliases: ["智能打断复读", "打断复读方式", "多句轮换", "人设即兴打断", "混合模式打断", "group_repeat_interrupt_mode"],
+        note: "默认保持「多句轮换」零额外消耗；勾选后开启「混合模式」（N-1 提前抢跑 + 切话题动态取消 + 闲时预热人设打断池，模型/思考强度/超时全由你自由设定）。" }),
     extra(LAYA_CFG, "followup_confidence_threshold", "群聊连续接话置信阈值", 45,
       { tier: "expert", choices: FOLLOWUP_THRESHOLD_OPTIONS,
         aliases: ["连续接话阈值", "续接阈值"],
@@ -924,6 +934,11 @@ window.CompanionExperiencePresets = (() => {
       minimal: "极简思考（更快）",
       off: "关闭思考（纯直出）",
     }),
+    group_repeat_interrupt_mode: Object.freeze({
+      pool: "多句轮换（零消耗）",
+      llm: "人设即兴",
+      hybrid: "混合模式（推荐）",
+    }),
     kv_history_compaction_mode: Object.freeze({
       warm_llm: "热缓存陪伴摘要（推荐）",
       extractive: "零成本原文摘录",
@@ -1395,7 +1410,8 @@ window.CompanionExperiencePresets = (() => {
       if (!section?.settings) return unavailable;
       return {
         available: true, settings: section.settings, fields: section.fields, token: section.edit_token || "",
-        provenance: section.provenance, layer: "",
+        provenance: section.provenance,
+        layer: section.write_layer || section.configuration_layer || section.scope || (routes.isGroup ? "window" : "role"),
       };
     }
     if (group === EXPRESSION && routes.config && !routes.configApiBorrowed && !routes.isGroup) {
@@ -1404,7 +1420,8 @@ window.CompanionExperiencePresets = (() => {
       if (!section?.settings) return unavailable;
       return {
         available: true, settings: section.settings, fields: section.fields, token: section.edit_token || "",
-        provenance: section.provenance, layer: "",
+        provenance: section.provenance,
+        layer: section.write_layer || section.configuration_layer || section.scope || "role",
       };
     }
     if (group === LAYA_CFG && routes.model) {
@@ -1926,7 +1943,7 @@ window.CompanionExperiencePresets = (() => {
     try {
       const p = product();
       if (typeof p?.emitConfigChanged === "function") {
-        p.emitConfigChanged({ source: "experience-presets", group: "conversation.presentation", voice: true });
+        p.emitConfigChanged({ source: "experience-presets", voice: true });
       } else {
         p?.invalidateGetCache?.();
         window.CompanionWorkbench?.invalidateCache?.();

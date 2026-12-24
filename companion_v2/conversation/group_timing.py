@@ -23,6 +23,8 @@ SELF_MENTION = "<提及自己>"
 ADDRESS_MARKERS = (ADDRESS_MARKER, SELF_MENTION)
 WEIGHT_CEILING = 0.85
 MAX_INTERRUPT_CHARS = 80
+MAX_INTERRUPT_LINES = 20
+MAX_INTERRUPT_TOTAL_CHARS = 1600
 MEDIA_PLACEHOLDERS = frozenset((
     "[图片]", "【图片】", "图片", "[语音]", "【语音】", "语音", "[视频]", "【视频】", "视频",
     "[文件]", "【文件】", "文件", "[合并转发]", "[分享卡片]"))
@@ -72,9 +74,14 @@ class RepeatPolicy:
             value = getattr(self, name)
             if type(value) not in (int, float) or not 0 <= value <= 1:
                 raise ValueError(f"{name} must be a fraction between 0 and 1")
-        if (type(self.interrupt_text) is not str or len(self.interrupt_text) > MAX_INTERRUPT_CHARS
-                or any(ord(char) < 32 for char in self.interrupt_text)):
-            raise ValueError("the repeat interrupt text must be one short visible line")
+        if (type(self.interrupt_text) is not str
+                or len(self.interrupt_text) > MAX_INTERRUPT_TOTAL_CHARS
+                or any((ord(char) < 32 and char not in ("\n", "\r")) or ord(char) == 127
+                       for char in self.interrupt_text)):
+            raise ValueError("the repeat interrupt text must be 1 to 20 printable lines")
+        lines = [part.strip() for part in self.interrupt_text.splitlines() if part.strip()]
+        if len(lines) > MAX_INTERRUPT_LINES or any(len(line) > MAX_INTERRUPT_CHARS for line in lines):
+            raise ValueError("the repeat interrupt text must be 1 to 20 printable lines (each <= 80 chars)")
 
 
 def repeat_signature(text):
@@ -159,13 +166,17 @@ def repeat_decision(policy, burst, *, acts=0, same_burst=False, cooled=True, use
         return {"action": "", "reason": "repeat_cooldown"}
     follow = min(WEIGHT_CEILING, policy.follow_probability)
     interrupt = min(WEIGHT_CEILING, policy.interrupt_probability + policy.interrupt_step * max(0, acts))
+    default_interrupt_text = next(
+        (part.strip() for part in policy.interrupt_text.splitlines() if part.strip()),
+        policy.interrupt_text,
+    )
     if acts:
         # The role already joined this burst and the group kept repeating it.
         if interrupt >= follow:
-            return {"action": "interrupt", "text": policy.interrupt_text, "reason": "repeat_escalated"}
+            return {"action": "interrupt", "text": default_interrupt_text, "reason": "repeat_escalated"}
         return {"action": "", "reason": "repeat_already_joined"}
     if interrupt > follow:
-        return {"action": "interrupt", "text": policy.interrupt_text, "reason": "repeat_interrupt_preferred"}
+        return {"action": "interrupt", "text": default_interrupt_text, "reason": "repeat_interrupt_preferred"}
     if follow > interrupt:
         return {"action": "follow", "text": burst["text"], "reason": "repeat_follow"}
     return {"action": "", "reason": "repeat_weight_tie"}

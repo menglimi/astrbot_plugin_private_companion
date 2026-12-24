@@ -14,6 +14,7 @@ from dataclasses import replace
 from datetime import datetime
 import json
 import logging
+import math
 
 from companion_v2.configuration.models import ApplyMode, ConfigLayer, ConfigTarget, ConfigurationError
 from companion_v2.configuration.owners import SparseConfigurationOwner
@@ -74,6 +75,14 @@ CONFIG_DEFAULTS = {
     "group_repeat_interrupt_probability": 0.10,
     "group_repeat_interrupt_probability_step": 0.12,
     "group_repeat_interrupt_text": "禁止复读",
+    "group_repeat_interrupt_mode": "pool",
+    "group_repeat_interrupt_provider_id": "",
+    "group_repeat_interrupt_thinking_effort": "follow",
+    "group_repeat_interrupt_timeout_seconds": 8.0,
+    "group_repeat_interrupt_speculative_prefetch": True,
+    "group_repeat_interrupt_prewarm_enabled": True,
+    "group_repeat_interrupt_cancel_after_other_msgs": 2,
+    "group_repeat_interrupt_quote_on_interleave": True,
     "group_repeat_interrupt_image_path": "",
     "group_repeat_window_seconds": 120,
     "group_context_max_age_hours": 12,
@@ -89,16 +98,35 @@ CONFIG_LIMITS = {"group_topic_thread_max": (3, 40),
                  "group_interject_max_daily": (0, 20),
                  "group_interject_feedback_window_seconds": (60, 86400),
                  "group_repeat_trigger_threshold": (3, 20),
+                 "group_repeat_interrupt_timeout_seconds": (1.0, 30.0),
+                 "group_repeat_interrupt_cancel_after_other_msgs": (0, 10),
                  "group_repeat_window_seconds": (10, 600),
                  "group_context_max_age_hours": (1, 168)}
-CONFIG_SWITCHES = tuple(key for key, value in CONFIG_DEFAULTS.items() if type(value) is bool)
-CONFIG_COUNTS = tuple(key for key, value in CONFIG_DEFAULTS.items() if type(value) is int)
-CONFIG_PROBABILITIES = tuple(key for key, value in CONFIG_DEFAULTS.items() if type(value) is float)
 CONFIG_INTERRUPT_TEXT = "group_repeat_interrupt_text"
+CONFIG_INTERRUPT_MODE = "group_repeat_interrupt_mode"
+CONFIG_INTERRUPT_PROVIDER_ID = "group_repeat_interrupt_provider_id"
+CONFIG_INTERRUPT_THINKING_EFFORT = "group_repeat_interrupt_thinking_effort"
+CONFIG_INTERRUPT_TIMEOUT = "group_repeat_interrupt_timeout_seconds"
+CONFIG_INTERRUPT_SPECULATIVE_PREFETCH = "group_repeat_interrupt_speculative_prefetch"
+CONFIG_INTERRUPT_PREWARM_ENABLED = "group_repeat_interrupt_prewarm_enabled"
+CONFIG_INTERRUPT_CANCEL_AFTER = "group_repeat_interrupt_cancel_after_other_msgs"
+CONFIG_INTERRUPT_QUOTE_INTERLEAVE = "group_repeat_interrupt_quote_on_interleave"
 CONFIG_INTERRUPT_IMAGE = "group_repeat_interrupt_image_path"
 CONFIG_SLEEP_MUTE_ALLOW_WAKE = "sleep_mute_group_allow_wake"
+CONFIG_WEIGHTS = (CONFIG_INTERRUPT_TIMEOUT,)
+CONFIG_SWITCHES = tuple(key for key, value in CONFIG_DEFAULTS.items() if type(value) is bool)
+CONFIG_COUNTS = tuple(key for key, value in CONFIG_DEFAULTS.items() if type(value) is int)
+CONFIG_PROBABILITIES = tuple(
+    key for key, value in CONFIG_DEFAULTS.items()
+    if type(value) is float and key not in CONFIG_WEIGHTS
+)
+GROUP_REPEAT_INTERRUPT_MODES = ("pool", "llm", "hybrid")
+GROUP_REPEAT_INTERRUPT_THINKING_EFFORTS = ("follow", "off", "minimal", "low", "medium", "high")
 SLEEP_MUTE_ALLOW_WAKE_MODES = ("none", "mention", "urgent_mention")
 MAX_INTERRUPT_TEXT = 80
+MAX_INTERRUPT_LINES = 20
+MAX_INTERRUPT_TEXT_TOTAL = 1600
+MAX_INTERRUPT_PROVIDER_ID = 128
 MAX_INTERRUPT_IMAGE_PATH = 4096
 
 
@@ -107,27 +135,102 @@ def configuration_fields():
     fields = []
     for name, default in CONFIG_DEFAULTS.items():
         low, high = CONFIG_LIMITS.get(name, (None, None))
+        if name in CONFIG_WEIGHTS:
+            kind = ValueKind.WEIGHT
+        else:
+            kind = {bool: ValueKind.BOOLEAN, int: ValueKind.INTEGER, float: ValueKind.PROBABILITY,
+                    str: ValueKind.TEXT}[type(default)]
+        max_chars = (
+            1200 if name == "group_behavior_guidance"
+            else MAX_INTERRUPT_TEXT_TOTAL if name == CONFIG_INTERRUPT_TEXT
+            else MAX_INTERRUPT_PROVIDER_ID if name == CONFIG_INTERRUPT_PROVIDER_ID
+            else None
+        )
+        decimal_places = 2 if kind is ValueKind.WEIGHT else 6
         fields.append(FieldDefinition(
             CONFIG_GROUP + "." + name, CONFIG_GROUP, CONFIG_GROUP,
-            {bool: ValueKind.BOOLEAN, int: ValueKind.INTEGER, float: ValueKind.PROBABILITY,
-             str: ValueKind.TEXT}[type(default)], default,
-            minimum=low, maximum=high, maximum_chars=1200 if name == "group_behavior_guidance" else None,
+            kind, default,
+            minimum=low, maximum=high, maximum_chars=max_chars,
+            decimal_places=decimal_places,
             apply_mode=ApplyMode.IMMEDIATE, core_only=True, owner_id=CONFIG_OWNER))
     return tuple(fields)
 
 
-def validate_interrupt_text(text):
-    """The one rule the registry cannot state: a single short, printable line.
+def parse_interrupt_text_pool(raw: str) -> tuple[str, ...]:
+    """Split multi-line interrupt text into clean unique non-empty lines."""
+    if type(raw) is not str or not raw:
+        return ()
+    seen: list[str] = []
+    for part in raw.splitlines():
+        line = part.strip()
+        if line and line not in seen:
+            seen.append(line)
+    return tuple(seen)
 
-    Shared by the read path and the owner's write path so the two cannot drift --
-    a value this refuses must never be storable, and a stored value must never be
-    what makes the next group turn raise.
+
+def validate_interrupt_text(text):
+    """Validate 1..20 printable interrupt lines (each <= 80 chars, total <= 1600).
+
+    100% backward-compatible with legacy single-line strings like ``"禁止复读"``.
+    Allows ``\\n`` / ``\\r`` as line delimiters while continuing to reject all
+    other control characters (``ord(c) < 32`` or ``ord(c) == 127``).
     """
-    if (type(text) is not str or not text.strip() or len(text) > MAX_INTERRUPT_TEXT
-            or any(ord(char) < 32 for char in text)):
-        raise ConfigurationError("group_participation_configuration",
-                                 "the repeat interrupt text must be one short line")
+    if (type(text) is not str or len(text) > MAX_INTERRUPT_TEXT_TOTAL
+            or any((ord(char) < 32 and char not in ("\n", "\r")) or ord(char) == 127 for char in text)):
+        raise ConfigurationError(
+            "group_participation_configuration",
+            "the repeat interrupt text must be 1 to 20 printable lines (each at most 80 chars, total at most 1600 chars)",
+        )
+    lines = [part.strip() for part in text.splitlines() if part.strip()]
+    if not lines or len(lines) > MAX_INTERRUPT_LINES or any(len(line) > MAX_INTERRUPT_TEXT for line in lines):
+        raise ConfigurationError(
+            "group_participation_configuration",
+            "the repeat interrupt text must be 1 to 20 printable lines (each at most 80 chars, total at most 1600 chars)",
+        )
     return text
+
+
+def validate_interrupt_mode(mode):
+    """Closed enum for group repeat interruption mode."""
+    if type(mode) is not str or mode not in GROUP_REPEAT_INTERRUPT_MODES:
+        raise ConfigurationError(
+            "group_participation_configuration",
+            "group_repeat_interrupt_mode must be one of: pool, llm, hybrid",
+        )
+    return mode
+
+
+def validate_interrupt_provider_id(provider_id):
+    """Optional live AstrBot text provider ID (blank means auto-follow)."""
+    if (type(provider_id) is not str or len(provider_id) > MAX_INTERRUPT_PROVIDER_ID
+            or any(ord(char) < 32 or ord(char) == 127 for char in provider_id)):
+        raise ConfigurationError(
+            "group_participation_configuration",
+            "group_repeat_interrupt_provider_id must be a printable provider ID (at most 128 chars)",
+        )
+    return provider_id
+
+
+def validate_interrupt_thinking_effort(effort):
+    """Closed enum for user-selected repeat interruption thinking effort."""
+    if type(effort) is not str or effort not in GROUP_REPEAT_INTERRUPT_THINKING_EFFORTS:
+        raise ConfigurationError(
+            "group_participation_configuration",
+            "group_repeat_interrupt_thinking_effort must be one of: follow, off, minimal, low, medium, high",
+        )
+    return effort
+
+
+def validate_interrupt_timeout_seconds(timeout):
+    """User-selected repeat interruption timeout in seconds (1.0..30.0)."""
+    low, high = CONFIG_LIMITS[CONFIG_INTERRUPT_TIMEOUT]
+    if (type(timeout) not in (int, float) or isinstance(timeout, bool)
+            or not math.isfinite(timeout) or not low <= float(timeout) <= high):
+        raise ConfigurationError(
+            "group_participation_configuration",
+            f"{CONFIG_INTERRUPT_TIMEOUT} must be between {low} and {high} seconds",
+        )
+    return float(timeout)
 
 
 def validate_interrupt_image_path(path):
@@ -176,10 +279,22 @@ class GroupParticipationConfigurationOwner(SparseConfigurationOwner):
 
 
 def _check_interrupt_text(fields):
-    """Validate both literal interruption settings before storing a snapshot."""
+    """Validate group repeat interruption and enum settings before storing a snapshot."""
     item = fields.get(CONFIG_GROUP + "." + CONFIG_INTERRUPT_TEXT)
     if item is not None:
         validate_interrupt_text(item.value)
+    mode = fields.get(CONFIG_GROUP + "." + CONFIG_INTERRUPT_MODE)
+    if mode is not None:
+        validate_interrupt_mode(mode.value)
+    provider_id = fields.get(CONFIG_GROUP + "." + CONFIG_INTERRUPT_PROVIDER_ID)
+    if provider_id is not None:
+        validate_interrupt_provider_id(provider_id.value)
+    effort = fields.get(CONFIG_GROUP + "." + CONFIG_INTERRUPT_THINKING_EFFORT)
+    if effort is not None:
+        validate_interrupt_thinking_effort(effort.value)
+    timeout = fields.get(CONFIG_GROUP + "." + CONFIG_INTERRUPT_TIMEOUT)
+    if timeout is not None:
+        validate_interrupt_timeout_seconds(timeout.value)
     image = fields.get(CONFIG_GROUP + "." + CONFIG_INTERRUPT_IMAGE)
     if image is not None:
         validate_interrupt_image_path(image.value)
@@ -212,7 +327,11 @@ def group_participation_settings(runtime, context):
         value = settings[name]
         if type(value) not in (int, float) or isinstance(value, bool) or not 0 <= value <= 1:
             raise ConfigurationError("group_participation_configuration", f"{name} must be a fraction between 0 and 1")
+    validate_interrupt_timeout_seconds(settings[CONFIG_INTERRUPT_TIMEOUT])
     validate_interrupt_text(settings[CONFIG_INTERRUPT_TEXT])
+    validate_interrupt_mode(settings[CONFIG_INTERRUPT_MODE])
+    validate_interrupt_provider_id(settings[CONFIG_INTERRUPT_PROVIDER_ID])
+    validate_interrupt_thinking_effort(settings[CONFIG_INTERRUPT_THINKING_EFFORT])
     validate_interrupt_image_path(settings[CONFIG_INTERRUPT_IMAGE])
     if type(settings["group_behavior_guidance"]) is not str or len(settings["group_behavior_guidance"]) > 1200:
         raise ConfigurationError("group_participation_configuration", "behavior guidance must be at most 1200 characters")

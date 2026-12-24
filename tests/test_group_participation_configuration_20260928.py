@@ -16,11 +16,12 @@ import unittest
 from companion_v2.configuration.management import GroupParticipationManagement
 from companion_v2.configuration.models import ConfigLayer, ConfigurationError
 from companion_v2.conversation.participation import (CONFIG_DEFAULTS, CONFIG_GROUP, CONFIG_LIMITS,
-                                                     CONFIG_OWNER, MAX_INTERRUPT_TEXT,
-                                                     SLEEP_MUTE_ALLOW_WAKE_MODES,
+                                                     CONFIG_OWNER, CONFIG_PROBABILITIES, CONFIG_WEIGHTS,
+                                                     MAX_INTERRUPT_LINES, MAX_INTERRUPT_TEXT,
+                                                     MAX_INTERRUPT_TEXT_TOTAL, SLEEP_MUTE_ALLOW_WAKE_MODES,
                                                      GroupParticipationConfigurationOwner,
-                                                     configuration_fields, validate_interrupt_text,
-                                                     validate_sleep_mute_allow_wake)
+                                                     configuration_fields, parse_interrupt_text_pool,
+                                                     validate_interrupt_text, validate_sleep_mute_allow_wake)
 
 
 class GroupParticipationEditorTests(unittest.TestCase):
@@ -56,23 +57,37 @@ class GroupParticipationEditorTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertEqual(by_name[name].minimum, low)
                 self.assertEqual(by_name[name].maximum, high)
-        # 概率字段没有 CONFIG_LIMITS 条目，但必须是 0–1 的小数。
-        for name, default in CONFIG_DEFAULTS.items():
-            if type(default) is float:
-                with self.subTest(name=name):
-                    self.assertIsNone(by_name[name].minimum)
-                    self.assertIsNone(by_name[name].maximum)
+        # 概率字段没有 CONFIG_LIMITS 条目，但必须是 0–1 的小数；带界限的浮点秒数（如超时上限）归 CONFIG_WEIGHTS。
+        for name in CONFIG_PROBABILITIES:
+            with self.subTest(name=name):
+                self.assertIsNone(by_name[name].minimum)
+                self.assertIsNone(by_name[name].maximum)
+        for name in CONFIG_WEIGHTS:
+            with self.subTest(name=name):
+                self.assertEqual((by_name[name].minimum, by_name[name].maximum), CONFIG_LIMITS[name])
 
 
 class InterruptTextRuleTests(unittest.TestCase):
-    """注册表表达不了的那一条：contract_of 不下发字符串长度。"""
+    """注册表表达不了的多行池规则：1–20 句、单句 <= 80 字、总长 <= 1600 字、禁止非换行控制字符。"""
 
-    def test_accepts_one_short_printable_line(self):
+    def test_accepts_one_or_multiple_short_printable_lines(self):
         self.assertEqual(validate_interrupt_text("禁止复读"), "禁止复读")
         self.assertEqual(validate_interrupt_text("停一下"), "停一下")
+        self.assertEqual(validate_interrupt_text("禁止复读\n停一下\n\n换个话题吧"), "禁止复读\n停一下\n\n换个话题吧")
+        self.assertEqual(
+            parse_interrupt_text_pool("禁止复读\n停一下\n\n禁止复读\r\n换个话题吧"),
+            ("禁止复读", "停一下", "换个话题吧"),
+        )
 
     def test_rejects_blank_oversized_and_control_characters(self):
-        for value in ("", "   ", "长" * (MAX_INTERRUPT_TEXT + 1), "两\n行", "带\t制表", None, 7):
+        too_many_lines = "\n".join(f"第{i}句" for i in range(MAX_INTERRUPT_LINES + 1))
+        for value in (
+            "", "   ", "\n\n",
+            "长" * (MAX_INTERRUPT_TEXT + 1),
+            "长" * (MAX_INTERRUPT_TEXT_TOTAL + 1),
+            too_many_lines,
+            "带\x07响铃", "带\t制表", "带\x00空字节", None, 7,
+        ):
             with self.subTest(value=repr(value)):
                 with self.assertRaises(ConfigurationError) as caught:
                     validate_interrupt_text(value)
@@ -80,6 +95,8 @@ class InterruptTextRuleTests(unittest.TestCase):
 
     def test_the_length_limit_is_inclusive(self):
         self.assertEqual(len(validate_interrupt_text("长" * MAX_INTERRUPT_TEXT)), MAX_INTERRUPT_TEXT)
+        twenty_lines = "\n".join(f"句{i}" for i in range(MAX_INTERRUPT_LINES))
+        self.assertEqual(validate_interrupt_text(twenty_lines), twenty_lines)
 
     def test_the_owner_type_carries_no_extra_state(self):
         """owner 只是 SparseConfigurationOwner 的子类；这里只确认类本身存在，
@@ -100,10 +117,10 @@ class OwnerWritePathTests(unittest.TestCase):
 
     def test_preview_and_write_apply_the_same_rule_as_the_reader(self):
         from companion_v2.conversation.participation import _check_interrupt_text
-        for value in ("禁止复读", "长" * MAX_INTERRUPT_TEXT):
+        for value in ("禁止复读", "长" * MAX_INTERRUPT_TEXT, "第一句\n第二句"):
             with self.subTest(value=repr(value)):
                 _check_interrupt_text(self._fields(value))  # 不抛
-        for value in ("", "长" * (MAX_INTERRUPT_TEXT + 1), "两\n行"):
+        for value in ("", "长" * (MAX_INTERRUPT_TEXT + 1), "带\x07响铃", "带\t制表"):
             with self.subTest(value=repr(value)):
                 with self.assertRaises(ConfigurationError):
                     _check_interrupt_text(self._fields(value))

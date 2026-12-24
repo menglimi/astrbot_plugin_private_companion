@@ -113,7 +113,7 @@ window.CompanionModelsPage = (() => {
     try { const scopeKey = state.__scopeKey; if (!scopeKey) return;
       localStorage.setItem(expandStorageKey(scopeKey), JSON.stringify(state.expOpen || {})); } catch { }
   }
-  let root = null, path = null, taskPath = null, key = null, state = null, version = 0, windowAvailable = true, onTabChange = null;
+  let root = null, path = null, taskPath = null, key = null, state = null, version = 0, windowAvailable = true, explicitEndpointMode = false, onTabChange = null;
   let deferChangeRender = false, deferredRenderPending = false, pointerResetTimer = null, pointerGuardTimer = null, renderSeq = 0;
   const POINTER_GUARD_MS = 1200;
   const handledInsideClicks = new WeakSet();
@@ -650,6 +650,260 @@ window.CompanionModelsPage = (() => {
     return STREAMING_POLICY_SET.has(raw) ? raw : "inherit";
   };
   const streamingPolicyOption = value => STREAMING_POLICY_OPTIONS.find(o => o.value === normalizeStreamingPolicy(value)) || STREAMING_POLICY_OPTIONS[0];
+  const GROUP_REPEAT_CONFIG_GROUP = "group_participation";
+  const GROUP_REPEAT_THINKING_OPTIONS = [
+    { value: "follow", label: "跟随模型默认" },
+    { value: "off", label: "关闭" },
+    { value: "minimal", label: "极低" },
+    { value: "low", label: "低" },
+    { value: "medium", label: "中" },
+    { value: "high", label: "高" },
+  ];
+  const GROUP_REPEAT_THINKING_SET = new Set(GROUP_REPEAT_THINKING_OPTIONS.map(o => o.value));
+  const GROUP_REPEAT_MODE_LABELS = {
+    pool: "多句轮换",
+    llm: "人设即兴",
+    hybrid: "混合模式",
+  };
+  const normalizeGroupRepeatThinking = value => {
+    const raw = String(value ?? "").trim().toLowerCase();
+    return GROUP_REPEAT_THINKING_SET.has(raw) ? raw : "follow";
+  };
+  function createGroupRepeatState() {
+    return {
+      data: null,
+      draft: null,
+      loaded: false,
+      loading: false,
+      busy: false,
+      bad: false,
+      notice: "",
+      _epoch: undefined,
+    };
+  }
+  function repeatConfigPath() {
+    if (explicitEndpointMode) return "";
+    const role = window.CompanionProduct?.role?.();
+    if (!role || typeof role !== "object") return "";
+    const replyDerived = typeof role.reply_api === "string" && role.reply_api.startsWith(PREFIX) && role.reply_api.endsWith("/reply")
+      ? role.reply_api.slice(0, -"/reply".length) + "/config"
+      : "";
+    for (const raw of [role.config_api, role.role_config_api, replyDerived]) {
+      if (typeof raw === "string" && raw.startsWith(PREFIX) && !/[?#%\\:]/.test(raw)
+          && !raw.split("/").slice(1).some(part => !part || part === "." || part === "..")) {
+        return raw.slice(PREFIX.length);
+      }
+    }
+    return "";
+  }
+  function groupRepeatDraftFrom(settings) {
+    return {
+      group_repeat_interrupt_provider_id: String(settings?.group_repeat_interrupt_provider_id ?? "").trim(),
+      group_repeat_interrupt_thinking_effort: normalizeGroupRepeatThinking(settings?.group_repeat_interrupt_thinking_effort),
+    };
+  }
+  function groupRepeatDirty(gr) {
+    if (!gr?.data?.settings || !gr?.draft) return false;
+    const base = groupRepeatDraftFrom(gr.data.settings);
+    return gr.draft.group_repeat_interrupt_provider_id !== base.group_repeat_interrupt_provider_id
+      || gr.draft.group_repeat_interrupt_thinking_effort !== base.group_repeat_interrupt_thinking_effort;
+  }
+  function groupRepeatChanges(gr) {
+    const changes = {};
+    if (!gr?.data?.settings || !gr?.draft) return changes;
+    const base = groupRepeatDraftFrom(gr.data.settings);
+    if (gr.draft.group_repeat_interrupt_provider_id !== base.group_repeat_interrupt_provider_id) {
+      changes.group_repeat_interrupt_provider_id = gr.draft.group_repeat_interrupt_provider_id;
+    }
+    if (gr.draft.group_repeat_interrupt_thinking_effort !== base.group_repeat_interrupt_thinking_effort) {
+      changes.group_repeat_interrupt_thinking_effort = gr.draft.group_repeat_interrupt_thinking_effort;
+    }
+    return changes;
+  }
+  function applyGroupRepeatSection(s, sec, ep, { force = false } = {}) {
+    if (!s || !sec || typeof sec !== "object" || !sec.settings) return;
+    s.groupRepeat ||= createGroupRepeatState();
+    const gr = s.groupRepeat;
+    const keepDraft = !force && groupRepeatDirty(gr);
+    gr.data = {
+      settings: { ...sec.settings },
+      edit_token: typeof sec.edit_token === "string" ? sec.edit_token : (gr.data?.edit_token || ""),
+      chat_providers: Array.isArray(sec.chat_providers) ? sec.chat_providers : (gr.data?.chat_providers || []),
+      endpoint: ep || gr.data?.endpoint || "",
+    };
+    if (!keepDraft) gr.draft = groupRepeatDraftFrom(gr.data.settings);
+    gr.loaded = true;
+    gr._epoch = productMutationEpoch();
+    gr.bad = false;
+  }
+  async function groupRepeatRefresh(s, { silent = false, force = false } = {}) {
+    if (!s) return;
+    const ep = repeatConfigPath();
+    if (!ep) return;
+    s.groupRepeat ||= createGroupRepeatState();
+    const gr = s.groupRepeat;
+    if (gr.loading || gr.busy) return;
+    const ticket = version;
+    gr.loading = true;
+    if (!silent) { gr.bad = false; gr.notice = ""; render(); }
+    try {
+      const res = await api("GET", ep, { sections: GROUP_REPEAT_CONFIG_GROUP }, TASK_CONFIG_TIMEOUT_MS);
+      if (!current(ticket, s)) return;
+      const sec = res?.sections?.[GROUP_REPEAT_CONFIG_GROUP] || (res?.settings ? res : null);
+      if (!sec?.settings) throw failure("invalid_response");
+      applyGroupRepeatSection(s, sec, ep, { force });
+      if (!silent) gr.notice = "";
+    } catch (err) {
+      if (!current(ticket, s)) return;
+      gr.loaded = true;
+      gr._epoch = productMutationEpoch();
+      if (!silent) {
+        gr.bad = true;
+        gr.notice = fail(err, "无法读取群复读打断模型设置，请稍后重试。");
+      }
+    } finally {
+      gr.loading = false;
+      if (current(ticket, s)) render();
+    }
+  }
+  async function saveGroupRepeat(s) {
+    if (!s) return;
+    s.groupRepeat ||= createGroupRepeatState();
+    const gr = s.groupRepeat;
+    const ep = gr.data?.endpoint || repeatConfigPath();
+    if (!ep || gr.busy || gr.loading || !gr.data?.settings || !gr.draft) return;
+    const changes = groupRepeatChanges(gr);
+    if (!Object.keys(changes).length) return;
+    if (!gr.data.edit_token) {
+      gr.bad = true;
+      gr.notice = "当前缺少配置令牌，请重新读取后再保存。";
+      render();
+      return;
+    }
+    const ticket = version;
+    gr.busy = true;
+    gr.bad = false;
+    gr.notice = "正在保存群复读打断模型设置…";
+    render();
+    try {
+      const payload = {
+        section: GROUP_REPEAT_CONFIG_GROUP,
+        operation_key: crypto.randomUUID(),
+        edit_token: gr.data.edit_token,
+        changes,
+      };
+      const res = await api("POST", ep + "/configure", payload, TASK_CONFIG_TIMEOUT_MS);
+      if (!current(ticket, s)) return;
+      const freshSec = res?.status?.sections?.[GROUP_REPEAT_CONFIG_GROUP]
+        || (res?.status?.settings ? res.status : null);
+      const nextToken = res?.result?.edit_token || res?.edit_token || freshSec?.edit_token || gr.data.edit_token;
+      const mergedSettings = freshSec?.settings
+        ? { ...freshSec.settings }
+        : { ...gr.data.settings, ...changes };
+      gr.data = {
+        ...gr.data,
+        settings: mergedSettings,
+        edit_token: nextToken,
+        chat_providers: Array.isArray(freshSec?.chat_providers) ? freshSec.chat_providers : gr.data.chat_providers,
+      };
+      gr.draft = groupRepeatDraftFrom(mergedSettings);
+      gr.loaded = true;
+      gr._epoch = productMutationEpoch();
+      gr.bad = false;
+      gr.notice = "群复读打断模型已保存，下次触发立即生效（已与「群聊参与 → 复读」同步）。";
+      modelsEmitConfigChanged({
+        domain: "fn",
+        group: GROUP_REPEAT_CONFIG_GROUP,
+        changedFields: Object.keys(changes),
+        settings: { ...mergedSettings },
+        editToken: nextToken || "",
+      });
+      if (!freshSec?.settings) {
+        void groupRepeatRefresh(s, { silent: true, force: true });
+      }
+    } catch (err) {
+      if (!current(ticket, s)) return;
+      gr.bad = true;
+      gr.notice = fail(err, "群复读打断模型保存失败，请核对后重试。");
+    } finally {
+      gr.busy = false;
+      if (current(ticket, s)) render();
+    }
+  }
+  function groupRepeatModelCard(s) {
+    if (!s.status || !repeatConfigPath()) return "";
+    s.groupRepeat ||= createGroupRepeatState();
+    const gr = s.groupRepeat;
+    const locked = gr.busy || gr.loading || s.loading || s.denied;
+    const dirty = groupRepeatDirty(gr);
+    const settings = gr.data?.settings || null;
+    const draft = gr.draft || groupRepeatDraftFrom(settings);
+    const followEnabled = settings ? settings.enable_group_repeat_follow !== false : true;
+    const mode = String(settings?.group_repeat_interrupt_mode || "pool");
+    const modeLabel = GROUP_REPEAT_MODE_LABELS[mode] || mode;
+    const statusBadge = dirty
+      ? '<span class="model-tag a">有未保存改动</span>'
+      : !settings
+        ? (gr.loading ? '<span class="model-tag n">正在读取…</span>' : '<span class="model-tag n">暂未读取</span>')
+        : !followEnabled
+          ? '<span class="model-tag n">复读参与未开启</span>'
+          : (mode === "hybrid" || mode === "llm")
+            ? `<span class="model-tag g">${esc(modeLabel)} · 已启用</span>`
+            : `<span class="model-tag n">${esc(modeLabel)}（未调用模型）</span>`;
+    const rawCatalog = Array.isArray(gr.data?.chat_providers) && gr.data.chat_providers.length
+      ? gr.data.chat_providers
+      : (s.status?.providers || [])
+          .filter(p => (p.capabilities || []).includes("text"))
+          .map(p => ({ id: p.id, label: providerLabel(p) }));
+    const seen = new Set();
+    const catalog = [];
+    for (const item of rawCatalog) {
+      if (!item || typeof item.id !== "string" || !item.id || seen.has(item.id)) continue;
+      seen.add(item.id);
+      catalog.push({ id: item.id, label: item.label || item.id });
+    }
+    const selProvider = draft.group_repeat_interrupt_provider_id;
+    const providerOpts = [
+      `<option value="" ${!selProvider ? "selected" : ""}>跟随默认（快聊/戳一戳/主聊）</option>`,
+      ...catalog.map(p => `<option value="${esc(p.id)}" ${selProvider === p.id ? "selected" : ""}>${esc(p.label)}</option>`),
+      ...(selProvider && !seen.has(selProvider)
+        ? [`<option value="${esc(selProvider)}" selected>${esc(selProvider)} · 当前未加载</option>`] : []),
+    ].join("");
+    const selThinking = normalizeGroupRepeatThinking(draft.group_repeat_interrupt_thinking_effort);
+    const thinkingOpts = GROUP_REPEAT_THINKING_OPTIONS.map(opt =>
+      `<option value="${esc(opt.value)}" ${selThinking === opt.value ? "selected" : ""}>${esc(opt.label)}</option>`
+    ).join("");
+    const modeHint = !settings
+      ? ""
+      : !followEnabled
+        ? '<div class="model-alert" role="note">当前「开启复读参与」处于关闭状态；此处保存的模型与思考强度会预先保留，前往「群聊参与 → 复读」开启复读并切换为「人设即兴」或「混合模式」后生效。</div>'
+        : mode === "pool"
+          ? '<div class="model-alert" role="note">当前打断方式为「多句轮换」（零模型消耗）；此处保存的模型与思考强度会预先保留，在「群聊参与 → 复读」或「✨ 灵动升级」切为「人设即兴」或「混合模式」后立即生效。</div>'
+          : "";
+    return `<section class="model-global-card model-repeat-card" data-repeat-model-card aria-label="群复读打断模型设置">
+      <div class="model-global-head">
+        <div class="model-grow">
+          <div class="model-eb">群聊互动 · 复读打断专用模型<span class="st">${statusBadge}</span></div>
+          <h3>群复读打断模型</h3>
+          <p class="model-global-desc">自由指定群聊复读「人设即兴 / 混合模式」打断时使用的聊天模型与思考强度；与「群聊参与 → 复读」共用同一份配置并双向实时同步。</p>
+        </div>
+        <div class="model-global-actions">
+          <button type="button" class="button small" data-repeat-jump-group data-go="manage" data-manage="decision" data-decision-view="group" data-page-anchor="groupParticipationConfigWorkspace">群聊参与 → 复读 ↗</button>
+          ${settings ? `<button type="button" class="button small" data-repeat-model-reset ${locked || !dirty ? "disabled" : ""}>重置</button>
+          <button type="button" class="button small primary" data-repeat-model-save ${locked || !dirty ? "disabled" : ""}>${gr.busy ? "保存中…" : "保存打断模型"}</button>`
+          : `<button type="button" class="button small" data-repeat-model-retry ${locked ? "disabled" : ""}>${gr.loading ? "读取中…" : "重新读取"}</button>`}
+        </div>
+      </div>
+      ${settings ? `<div class="model-global-grid">
+        <label class="model-fd"><span class="model-cap">打断专用模型 <em>留空默认依次跟随：群聊快聊模型 → 戳一戳模型 → 主对话模型</em></span>
+          <span class="model-msel"><i style="background:${pillColor(selProvider)}"></i><select data-repeat-model-field="group_repeat_interrupt_provider_id" data-search-key="models.group_repeat_interrupt_provider_id" aria-label="群复读打断专用模型" ${locked ? "disabled" : ""}>${providerOpts}</select></span></label>
+        <label class="model-fd"><span class="model-cap">打断思考强度 <em>「跟随模型默认」不改写模型原有思考设置；其余档位按需显式指定</em></span>
+          <select data-repeat-model-field="group_repeat_interrupt_thinking_effort" data-search-key="models.group_repeat_interrupt_thinking_effort" aria-label="群复读打断思考强度" ${locked ? "disabled" : ""}>${thinkingOpts}</select></label>
+      </div>` : `<div class="model-note">${gr.loading ? "正在读取群聊参与复读配置…" : "尚未读取到群聊参与复读配置，可点击右上角「重新读取」或前往「群聊参与 → 复读」查看。"}</div>`}
+      ${modeHint}
+      ${gr.notice ? `<div class="model-notice ${gr.bad ? "error" : ""}" role="status">${esc(gr.notice)}</div>` : ""}
+    </section>`;
+  }
   /* 温度输入框是字符串，后端收到的是 null 或数字：统一成同一个比较基准，
      否则"留空"与 null、"-1"与 null 会被判成一直有未保存改动。 */
   const temperatureDraft = value => {
@@ -3706,6 +3960,25 @@ window.CompanionModelsPage = (() => {
       if (event.type === "change") render();
       return;
     }
+    if (target.matches("[data-repeat-model-field]")) {
+      if (event.type !== "change") return;
+      s.groupRepeat ||= createGroupRepeatState();
+      const gr = s.groupRepeat;
+      if (gr.busy || gr.loading || !gr.data?.settings) return;
+      gr.draft ||= groupRepeatDraftFrom(gr.data.settings);
+      const field = target.dataset.repeatModelField;
+      if (field === "group_repeat_interrupt_provider_id") {
+        gr.draft.group_repeat_interrupt_provider_id = String(target.value ?? "").trim();
+      } else if (field === "group_repeat_interrupt_thinking_effort") {
+        gr.draft.group_repeat_interrupt_thinking_effort = normalizeGroupRepeatThinking(target.value);
+      } else {
+        return;
+      }
+      gr.notice = "";
+      gr.bad = false;
+      render();
+      return;
+    }
     if (target.matches("[data-global-default-field]")) {
       if (event.type !== "change" || s.globalBusy) return;
       const g = globalDefaultsInfo(s);
@@ -3889,7 +4162,11 @@ window.CompanionModelsPage = (() => {
       return;
     }
     const topAction = event.target.closest("[data-model-action]")?.dataset.modelAction;
-    if (topAction === "refresh") { refresh(); return; }
+    if (topAction === "refresh") {
+      refresh();
+      if (repeatConfigPath() && !groupRepeatDirty(s.groupRepeat)) void groupRepeatRefresh(s, { silent: true });
+      return;
+    }
     const openOverviewPol = event.target.closest("[data-model-open-pol]");
     if (openOverviewPol) {
       clearTransientOverlays(s, { drawer: true, expanded: true, fbPop: true });
@@ -3902,6 +4179,24 @@ window.CompanionModelsPage = (() => {
     if (event.target.closest("[data-model-rules-pause-all]")) { void toggleAllReplacementRules(s, true); return; }
     if (event.target.closest("[data-model-rules-resume-all]")) { void toggleAllReplacementRules(s, false); return; }
     if (s.sub === "pol") { ruleClick(s, event); return; }
+    if (event.target.closest("[data-repeat-jump-group]")) {
+      if (typeof window.CompanionSettings?.openPath === "function") {
+        event.stopPropagation?.();
+        void window.CompanionSettings.openPath(["conversation", GROUP_REPEAT_CONFIG_GROUP, "group_repeat_interrupt_mode"].join("."));
+      }
+      return;
+    }
+    if (event.target.closest("[data-repeat-model-save]")) { void saveGroupRepeat(s); return; }
+    if (event.target.closest("[data-repeat-model-retry]")) { void groupRepeatRefresh(s, { force: true }); return; }
+    if (event.target.closest("[data-repeat-model-reset]")) {
+      if (s.groupRepeat?.data?.settings) {
+        s.groupRepeat.draft = groupRepeatDraftFrom(s.groupRepeat.data.settings);
+        s.groupRepeat.notice = "";
+        s.groupRepeat.bad = false;
+        render();
+      }
+      return;
+    }
     if (event.target.closest("[data-global-default-save]")) { void saveGlobalDefaults(s); return; }
     if (event.target.closest("[data-global-default-reset]")) {
       const g = globalDefaultsInfo(s);
@@ -7862,7 +8157,7 @@ window.CompanionModelsPage = (() => {
       ? `<section class="model-mlgd-box${s.legendOpen ? " is-open" : ""}"${s.legendOpen ? " open" : ""}><button type="button" class="model-mlgd-toggle" data-model-legend-toggle aria-expanded="${!!s.legendOpen}"><span class="model-mlgd-chev" aria-hidden="true">▸</span><span>模型提供方图例</span><small>${s.status.providers.length} 个 · ${s.legendOpen ? "收起" : "点击展开"}</small></button><div class="model-collapse-shell"><div class="model-collapse-inner"${s.legendOpen ? "" : ' aria-hidden="true" inert'}><div class="model-mlgd legend">${legend}</div></div></div></section>`
       : "";
     const inlineDock = useLiveDom() ? "" : selectionDock(s);
-    return `<div class="model-subpane">${globalDefaultsCard(s)}${reasoningPolicyCard(s)}${streamingPolicyCard(s)}${temperatureCard(s)}<section id="modelRuntimeHostWorkspace" class="models-host-runtime-workspace" aria-label="推理回复容错设置"></section>${staleHealthBanner(s)}${effectiveRoutingOverview(s)}<div class="model-kpis">${fnKpis(s)}</div>${!(s.bad || s.denied) ? notice(s) : ""}<div class="model-queue-slot">${queue(s)}</div>${quickConfig(s)}${toolbar(s)}${legendBox}${body(s)}${inlineDock}</div>`; }
+    return `<div class="model-subpane">${globalDefaultsCard(s)}${reasoningPolicyCard(s)}${streamingPolicyCard(s)}${temperatureCard(s)}${groupRepeatModelCard(s)}<section id="modelRuntimeHostWorkspace" class="models-host-runtime-workspace" aria-label="推理回复容错设置"></section>${staleHealthBanner(s)}${effectiveRoutingOverview(s)}<div class="model-kpis">${fnKpis(s)}</div>${!(s.bad || s.denied) ? notice(s) : ""}<div class="model-queue-slot">${queue(s)}</div>${quickConfig(s)}${toolbar(s)}${legendBox}${body(s)}${inlineDock}</div>`; }
   /* ---------- replacement policy: mutations ---------- */
   const ruleTarget = ref => { const [kind, index] = String(ref || "").split(":"); return { kind, index: Number(index) }; };
   /* Every rule edit funnels through here so the JSON the gateway reads stays canonical. */
@@ -8759,6 +9054,14 @@ window.CompanionModelsPage = (() => {
         const hasDirtyTasks = snapshot(s).some(t => { const d = s.drafts.get(t.kind); return d && (d.pending || dirty(t, d)); });
         if (!hasDirtyTasks && !globalDefaultsDirty(s)) refresh().catch(() => {});
       }
+      if (repeatConfigPath()) {
+        s.groupRepeat ||= createGroupRepeatState();
+        const gr = s.groupRepeat;
+        const staleRepeat = !gr.loaded || (gr._epoch !== undefined && gr._epoch !== epoch);
+        if (staleRepeat && !gr.loading && !gr.busy && !groupRepeatDirty(gr)) {
+          void groupRepeatRefresh(s, { silent: Boolean(gr.data) });
+        }
+      }
       return;
     }
     if (id === "voice") {
@@ -8797,6 +9100,8 @@ window.CompanionModelsPage = (() => {
     const touchesImage = domain === "image" || group === "image" || (!domain && !group);
     const touchesSearch = domain === "search" || (!domain && !group);
     const touchesFn = domain === "fn" || group === "model" || (!domain && !group);
+    const touchesRepeat = domain === "fn" || group === GROUP_REPEAT_CONFIG_GROUP || (!domain && !group);
+    let instantRepeatSync = false;
     for (const st of states.values()) {
       if (touchesVoice && st.voice) {
         st.voice.loaded = false;
@@ -8806,8 +9111,24 @@ window.CompanionModelsPage = (() => {
       if (touchesImage && st.image) st.image.loaded = false;
       if (touchesSearch && st.search) st.search.loaded = false;
       if (touchesFn) st._fnStale = true;
+      if (touchesRepeat && st.groupRepeat) {
+        if (detail.settings && typeof detail.settings === "object" && st.groupRepeat.data && !groupRepeatDirty(st.groupRepeat)) {
+          const merged = { ...st.groupRepeat.data.settings, ...detail.settings };
+          st.groupRepeat.data = {
+            ...st.groupRepeat.data,
+            settings: merged,
+            ...(typeof detail.editToken === "string" && detail.editToken ? { edit_token: detail.editToken } : {}),
+          };
+          st.groupRepeat.draft = groupRepeatDraftFrom(merged);
+          st.groupRepeat.notice = "";
+          st.groupRepeat.bad = false;
+          if (st === state) instantRepeatSync = true;
+        }
+        st.groupRepeat.loaded = false;
+      }
     }
     if (root?.isConnected && state) {
+      if (instantRepeatSync && state.tab === "fn") render();
       loadTabData(state, state.tab);
     }
   }
@@ -9097,16 +9418,18 @@ window.CompanionModelsPage = (() => {
     if (root) { window.CompanionWorkbench.dismissScopeHints(root); root.removeEventListener("input", input); root.removeEventListener("change", input); root.removeEventListener("compositionend", input); root.removeEventListener("click", click); root.removeEventListener("dragstart", voiceDragHandler); root.removeEventListener("dragend", voiceDragHandler); root.removeEventListener("dragover", voiceDragHandler); root.removeEventListener("dragleave", voiceDragHandler); root.removeEventListener("drop", voiceDragHandler); root.removeEventListener("keydown", voiceManualKeydown); root.removeEventListener("paste", voiceManualPaste); root.removeEventListener("pointerdown", handlePointerDown); root.removeEventListener("pointerover", providerHover); root.removeEventListener("pointerout", providerHover); root.removeEventListener("keydown", window.CompanionWorkbench.scopeHintKeydown); root.removeEventListener("focusin", window.CompanionWorkbench.scopeHintReset); root.removeEventListener("focusout", window.CompanionWorkbench.scopeHintReset); }
     if (typeof document !== "undefined" && typeof document.removeEventListener === "function") { document.removeEventListener("keydown", handleKeydown, true); document.removeEventListener("pointerup", handlePointerUp); document.removeEventListener("pointercancel", handlePointerUp); document.removeEventListener("contextmenu", handlePointerAbort); document.removeEventListener("click", handleDocumentClick); }
     if (typeof window !== "undefined" && typeof window.removeEventListener === "function") { window.removeEventListener("resize", handleModelTabsResize); window.removeEventListener("pointerup", handlePointerUp); window.removeEventListener("pointercancel", handlePointerUp); window.removeEventListener("blur", handlePointerAbort); window.removeEventListener("contextmenu", handlePointerAbort); }
-    if (state) { quotaWorkbench()?.unmount?.(state.quota); state.fbPop = null; state.loading = false; state.busy = false; state.globalBusy = false; }
+    if (state) { quotaWorkbench()?.unmount?.(state.quota); state.fbPop = null; state.loading = false; state.busy = false; state.globalBusy = false; if (state.groupRepeat) { state.groupRepeat.loading = false; state.groupRepeat.busy = false; } }
     window.CompanionHostOptionsPage?.detachExtraRoot?.();
     pendingTaskFocus = null;
+    explicitEndpointMode = false;
     root = null; state = null; path = taskPath = key = null; onTabChange = null; }
   function mount(element, options = {}) { unmount(); root = element; if (!root) return; onTabChange = typeof options.onTabChange === "function" ? options.onTabChange : null; const product = window.CompanionProduct;
     /* 这里原先先判断 hosted()，桥还没注入时直接写「从 AstrBot 管理界面打开陪伴小屋后…」。
        桥的注入晚于脚本执行是正常时序，所以那句话在正经的拓展页里也出现过。
        现在改成读不到就说读不到，并给一个重新读取的入口——刷新之后桥通常就在了。 */
     const identity = product.identity();
-    const endpoint = Object.hasOwn(options, "endpoint") ? options.endpoint : product.role()?.model_api;
+    explicitEndpointMode = Object.hasOwn(options, "endpoint");
+    const endpoint = explicitEndpointMode ? options.endpoint : product.role()?.model_api;
     if (!product.hosted() || typeof endpoint !== "string" || !endpoint.startsWith(PREFIX) || /[?#%\\:]/.test(endpoint) || endpoint.split("/").slice(1).some(p => !p || p === "." || p === "..") || !identity.operator_id) {
       const hint = product.workspaceHint?.() || "";
       const message = product.hosted() ? (hint || "当前对象没有模型配置工作区。请选择已关联角色的私聊窗口。")
@@ -9143,6 +9466,7 @@ window.CompanionModelsPage = (() => {
       search: { data: null, draft: null, loaded: false, loading: false, busy: false, stale: false, bad: false, notice: "" },
       pricing: pricingWorkbench()?.createState?.() || { loaded: false, loading: false, busy: false, data: null, draft: null },
       quota: quotaWorkbench()?.createState?.() || { loaded: false, loading: false, busy: false, data: null, wizard: null },
+      groupRepeat: createGroupRepeatState(),
       loading: false, busy: false, bad: false, denied: false, notice: "" };
     state.layer = windowAvailable ? derivedLayer : "role"; state.providerTests ||= {}; state.testing ||= new Set();
     state.staleReport ??= null; state.staleScanned = Boolean(state.staleScanned); state.staleBusy = false; state.staleFrom ||= ""; state.staleTo ||= ""; state.staleNotice ||= ""; state.staleBad = Boolean(state.staleBad); state.staleReceipt ??= null; state.staleReceiptOpen = state.staleReceiptOpen !== false; if (state.staleBannerPref === undefined) state.staleBannerPref = readStaleBannerPref(); state.staleBannerManual = Boolean(state.staleBannerManual); state.clearStaleFallback ??= true;
@@ -9157,7 +9481,7 @@ window.CompanionModelsPage = (() => {
     state.voice.ui.fbManualOpen ||= makeVoiceFallbackUiMap(false);
     state.voice.ui.fbManualText ||= makeVoiceFallbackUiMap("");
     state.voice.ui.fbFeedback ||= makeVoiceFallbackUiMap("");
-    state.voice.lastTest ||= null; state.voice.editorValues ||= {}; state.voice.ttsTestResults ||= {}; state.voice.ttsTesting ||= false; state.voice.createDraft ||= { key: "", id: "" }; state.image.endpointTests ||= {}; state.image.endpointTestKeys ||= {}; state.image.endpointTesting ||= null; state.configDraft ||= null; state.peak ||= { on: true, provider: "", start: "09:00", end: "12:00" }; state.testing ||= new Set(); state.peak.windows ||= "09:00-12:00\n14:00-18:00"; state.laya ||= { data: null, draft: null, logs: [], logsScope: "all", logsScopeKind: "", logsLoading: false, loaded: false, loading: false, busy: false, stale: false, bad: false, notice: "", test: null, preview: null, previewText: "", deployOpen: null }; state.laya.logsScope ||= "all"; state.laya.logsScopeKind ||= ""; state.laya.deployOpen ??= null; state.search ||= { data: null, draft: null, loaded: false, loading: false, busy: false, stale: false, bad: false, notice: "" }; state.pricing ||= pricingWorkbench()?.createState?.() || { loaded: false, loading: false, busy: false, data: null, draft: null }; state.quota ||= quotaWorkbench()?.createState?.() || { loaded: false, loading: false, busy: false, data: null, wizard: null }; state.hoverProvider = "";
+    state.voice.lastTest ||= null; state.voice.editorValues ||= {}; state.voice.ttsTestResults ||= {}; state.voice.ttsTesting ||= false; state.voice.createDraft ||= { key: "", id: "" }; state.image.endpointTests ||= {}; state.image.endpointTestKeys ||= {}; state.image.endpointTesting ||= null; state.configDraft ||= null; state.peak ||= { on: true, provider: "", start: "09:00", end: "12:00" }; state.testing ||= new Set(); state.peak.windows ||= "09:00-12:00\n14:00-18:00"; state.laya ||= { data: null, draft: null, logs: [], logsScope: "all", logsScopeKind: "", logsLoading: false, loaded: false, loading: false, busy: false, stale: false, bad: false, notice: "", test: null, preview: null, previewText: "", deployOpen: null }; state.laya.logsScope ||= "all"; state.laya.logsScopeKind ||= ""; state.laya.deployOpen ??= null; state.search ||= { data: null, draft: null, loaded: false, loading: false, busy: false, stale: false, bad: false, notice: "" }; state.pricing ||= pricingWorkbench()?.createState?.() || { loaded: false, loading: false, busy: false, data: null, draft: null }; state.quota ||= quotaWorkbench()?.createState?.() || { loaded: false, loading: false, busy: false, data: null, wizard: null }; state.groupRepeat ||= createGroupRepeatState(); state.hoverProvider = "";
     const requestedTab = typeof options.initialTab === "string" && MODEL_TABS.has(options.initialTab) ? options.initialTab : "";
     state.peak.workdaysOnly ??= true;
     state.peak.day_scope ||= (state.peak.workdaysOnly ? "workdays_only" : "all");
@@ -9258,6 +9582,11 @@ window.CompanionModelsPage = (() => {
         changed.push('陪伴通用模型 · 后台任务温度锁 0');
       }
     }
+    if (s.groupRepeat && groupRepeatDirty(s.groupRepeat)) {
+      const repChanges = groupRepeatChanges(s.groupRepeat);
+      if (Object.hasOwn(repChanges, 'group_repeat_interrupt_provider_id')) changed.push('群复读打断模型 · 打断专用模型');
+      if (Object.hasOwn(repChanges, 'group_repeat_interrupt_thinking_effort')) changed.push('群复读打断模型 · 打断思考强度');
+    }
     for (const task of snapshot(s)) {
       const draft = s.drafts.get(task.kind);
       if (!draft) continue;
@@ -9296,7 +9625,7 @@ window.CompanionModelsPage = (() => {
   async function saveBeforeLeave() {
     const s = state;
     if (!s || !root) return true;
-    if (s.busy || s.globalBusy || s.loading || s.voice?.busy || s.image?.busy || s.image?.configSaving || s.laya?.busy || s.search?.busy || pricingWorkbench()?.isBusy?.(s.pricing) || quotaWorkbench()?.isBusy?.(s.quota))
+    if (s.busy || s.globalBusy || s.groupRepeat?.busy || s.loading || s.voice?.busy || s.image?.busy || s.image?.configSaving || s.laya?.busy || s.search?.busy || pricingWorkbench()?.isBusy?.(s.pricing) || quotaWorkbench()?.isBusy?.(s.quota))
       return {error:'模型配置正在处理，请稍后保存。'};
     if ([...s.drafts.values()].some(draft => draft.pending) || s.voice?.pending)
       return {error:'上次保存结果待核对，请回到模型配置中核对原请求。'};
@@ -9310,6 +9639,10 @@ window.CompanionModelsPage = (() => {
     if (kinds.length) {
       await saveTasks(s, kinds);
       if (kinds.some(kind => dirty(taskOf(s, kind), s.drafts.get(kind)))) return {error:s.notice || '任务路由尚未保存。'};
+    }
+    if (s.groupRepeat && groupRepeatDirty(s.groupRepeat)) {
+      await saveGroupRepeat(s);
+      if (groupRepeatDirty(s.groupRepeat)) return {error:s.groupRepeat.notice || '群复读打断模型尚未保存。'};
     }
     for (const [needed, action, remaining, message] of [
       [s.voice && voiceDirty(s.voice), voiceSave, () => voiceDirty(s.voice) || s.voice.pending, () => s.voice.notice],
@@ -9328,13 +9661,18 @@ window.CompanionModelsPage = (() => {
     return !isDirty() ? true : {error:'还有配置未保存，改动仍保留。'};
   }
   function discardChanges() {
-    if (state?.busy || state?.globalBusy || state?.voice?.busy || state?.image?.busy || state?.image?.configSaving || state?.laya?.busy || state?.search?.busy || pricingWorkbench()?.isBusy?.(state?.pricing) || quotaWorkbench()?.isBusy?.(state?.quota))
+    if (state?.busy || state?.globalBusy || state?.groupRepeat?.busy || state?.voice?.busy || state?.image?.busy || state?.image?.configSaving || state?.laya?.busy || state?.search?.busy || pricingWorkbench()?.isBusy?.(state?.pricing) || quotaWorkbench()?.isBusy?.(state?.quota))
       return {error:'正在保存，请等待结果后再切换。'};
     const s = state;
     if (s) {
       if (s.status) syncGlobalDraft(s, true);
       else s.globalDraft = null;
       s.taskPolicyEdits = {};
+      if (s.groupRepeat) {
+        s.groupRepeat.draft = s.groupRepeat.data?.settings ? groupRepeatDraftFrom(s.groupRepeat.data.settings) : null;
+        s.groupRepeat.notice = "";
+        s.groupRepeat.bad = false;
+      }
       s.drafts = new Map();
       for (const task of snapshot(s)) s.drafts.set(task.kind, newDraft(task));
       if (s.voice) {
@@ -9374,7 +9712,7 @@ window.CompanionModelsPage = (() => {
     if (root && s) render();
     return true;
   }
-  const isBusy = () => Boolean(state && (state.busy || state.globalBusy || state.voice?.busy || state.voice?.ttsBusy
+  const isBusy = () => Boolean(state && (state.busy || state.globalBusy || state.groupRepeat?.busy || state.voice?.busy || state.voice?.ttsBusy
     || state.voice?.ttsTesting || state.image?.busy || state.image?.configSaving || state.laya?.busy || state.search?.busy || pricingWorkbench()?.isBusy?.(state.pricing) || quotaWorkbench()?.isBusy?.(state.quota)));
   window.CompanionSearchRegistry?.register?.("module.models", () => [
     {
@@ -9482,6 +9820,24 @@ window.CompanionModelsPage = (() => {
         next: "manage", tab: "models", modelsTab: "fn", modelsSub: "cfg",
         root: "#modelWorkspace",
         selector: '[data-global-default-field="background_temperature_locked"], .model-temp-card',
+      },
+    },
+    {
+      group: "models.surface",
+      groupTitle: "模型与连接 · 功能模型",
+      section: "group_repeat",
+      sectionTitle: "群复读打断模型",
+      field: "group_repeat_interrupt_model",
+      label: "群复读打断模型（打断专用模型 / 思考强度）",
+      help: "为群聊复读的「人设即兴 / 混合模式」单独指定打断模型提供方与思考强度，与「群聊参与 → 复读」共用配置实时同步。",
+      aliases: [
+        "群复读打断模型", "复读打断专用模型", "打断专用模型", "复读模型",
+        "打断思考强度", "群复读思考强度", "group_repeat_interrupt_provider_id", "group_repeat_interrupt_thinking_effort",
+      ],
+      location: {
+        next: "manage", tab: "models", modelsTab: "fn", modelsSub: "cfg",
+        root: "#modelWorkspace",
+        selector: '[data-repeat-model-card], [data-repeat-model-field="group_repeat_interrupt_provider_id"]',
       },
     },
     {
