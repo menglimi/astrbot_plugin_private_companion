@@ -284,6 +284,7 @@ class Reminder:
     role_binding_revision: int
     authorization_action: str
     sequence: int = 0
+    trigger_on_speaker_id: str | None = None
 
 
 @dataclass(frozen=True)

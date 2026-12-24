@@ -659,6 +659,15 @@ def prepare_core_reply_outbound_message(
         return message
 
     text = message if isinstance(message, str) else sent_core_text(message)
+    # Voluntary silence / post-gen freshness suppression guard: abort before
+    # flushing any visible bubble when a group turn was explicitly suppressed.
+    if prepared.get("channel") == "group":
+        try:
+            _core_silent = event.get_extra("_companion_v2_core_reply_context")
+        except Exception:
+            _core_silent = None
+        if isinstance(_core_silent, dict) and _core_silent.get("silent_suppressed") is True:
+            return "" if isinstance(message, str) else _derive(message, [])
     # Purely structural skip sentinel guard: suppresses ONLY exact standalone
     # protocol controls (e.g. ``<pc_skip/>`` or ``<pc_reply action="skip"/>``)
     # and NEVER censors free-form prose or RP inner monologue.
@@ -872,13 +881,15 @@ def prepare_core_reply_outbound_message(
     ):
         forced_media_quote = anchor_id
 
-    # Clean-room adaptive scroll-distance & distance-weighted probabilistic quoting:
-    # supports "probabilistic" (distance-weighted human-like quoting), "auto"
-    # (deterministic scroll/latency threshold), "always", and "never".
+    # Clean-room adaptive scroll-distance, pushed-count & distance-weighted
+    # probabilistic quoting: supports "smart_pushed" (deterministic pushed>=1
+    # or >=60s without 12s latency false-positives), "probabilistic", "auto",
+    # "always", and "never".
     adaptive_quote = ""
     if (
         not forced_media_quote
         and not (native_quote or (plan.quote if plan else ""))
+        and not (settings.get("reply_quote_enabled") and settings.get("reply_quote_policy") in {"probabilistic", "smart_gap", "smart_pushed"})
         and prepared.get("channel") == "group"
         and anchor_id
         and text.strip()
@@ -904,6 +915,9 @@ def prepare_core_reply_outbound_message(
             )
             if auto_policy == "always":
                 adaptive_quote = anchor_id
+            elif auto_policy == "smart_pushed":
+                if effective_distance >= 1 or elapsed >= 60.0:
+                    adaptive_quote = anchor_id
             elif auto_policy == "probabilistic":
                 reply_chars = len("".join(text.split()))
                 prev_was_self = (

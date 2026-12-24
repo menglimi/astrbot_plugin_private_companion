@@ -54,16 +54,26 @@ class ExpressionFeedbackTests(unittest.TestCase):
             self.style_context.confirm_delivery(connection, batch_id=batch_id, context=self.context,
                                                 delivered_at=at)
 
-    def consume(self, text, at, *, owner_key=None, scope_key=None, channel="private"):
+    def consume(self, text, at, *, owner_key=None, scope_key=None, channel="private",
+                laya_cue=None, authoritative_feedback=None):
         with self.runtime.transaction() as connection:
-            return feedback.consume_feedback(connection, owner_key=owner_key or self.owner_key,
-                scope_key=scope_key or self.scope_key, channel=channel, text=text, received_at=at)
+            return feedback.consume_feedback(
+                connection,
+                owner_key=owner_key or self.owner_key,
+                scope_key=scope_key or self.scope_key,
+                channel=channel,
+                text=text,
+                received_at=at,
+                authoritative_feedback=authoritative_feedback,
+                laya_cue=laya_cue,
+            )
 
     def test_only_a_confirmed_delivery_starts_feedback_and_rotation(self):
+        neg_cue = {"affect_interaction_cue": "style_negative", "turn_posture": "serious"}
         feedback.stage_injection(self.runtime, batch_id="reply-unsent", owner_key=self.owner_key,
             scope_key=self.scope_key, signal_ids=(self.signal_id,), at=NOW)
         self.assertEqual(style_rotation.usage(self.runtime, self.owner_key, self.scope_key), {})
-        self.assertEqual(self.consume("别这么说", NOW + timedelta(seconds=1)), {})
+        self.assertEqual(self.consume("别这么说", NOW + timedelta(seconds=1), laya_cue=neg_cue), {})
         self.assertEqual(feedback.usage(self.runtime, self.owner_key, self.scope_key), {})
 
         self.deliver("reply-sent", NOW)
@@ -72,15 +82,16 @@ class ExpressionFeedbackTests(unittest.TestCase):
         self.assertEqual(feedback.usage(self.runtime, self.owner_key, self.scope_key), {})
 
     def test_two_clear_negative_feedbacks_return_rule_to_review(self):
+        neg_cue = {"affect_interaction_cue": "style_negative", "turn_posture": "serious"}
         self.deliver("reply-one", NOW)
-        first = self.consume("别这么说", NOW + timedelta(seconds=1))
+        first = self.consume("别这么说", NOW + timedelta(seconds=1), laya_cue=neg_cue)
         self.assertEqual((first["signal"], first["updated_rules"], first["demoted_rules"]),
                          ("negative", 1, 0))
         self.assertEqual(self.runtime.read_one("SELECT state FROM expression_style_signals WHERE signal_id = ?",
                                                (self.signal_id,))["state"], "adopted")
 
         self.deliver("reply-two", NOW + timedelta(minutes=1))
-        second = self.consume("这个语气怪怪的，别这样说", NOW + timedelta(minutes=1, seconds=1))
+        second = self.consume("这个语气怪怪的，别这样说", NOW + timedelta(minutes=1, seconds=1), laya_cue=neg_cue)
         self.assertEqual((second["signal"], second["updated_rules"], second["demoted_rules"]),
                          ("negative", 1, 1))
         self.assertEqual(self.runtime.read_one("SELECT state FROM expression_style_signals WHERE signal_id = ?",
@@ -98,14 +109,16 @@ class ExpressionFeedbackTests(unittest.TestCase):
         self.assertEqual(style_rotation.usage(self.runtime, self.owner_key, self.scope_key)[self.signal_id][0], 1)
 
     def test_feedback_is_scoped_to_the_same_role_and_conversation(self):
+        neg_cue = {"affect_interaction_cue": "style_negative", "turn_posture": "serious"}
         self.deliver("reply-scoped", NOW)
-        self.assertEqual(self.consume("别这么说", NOW + timedelta(seconds=1), scope_key="other-scope"), {})
+        self.assertEqual(self.consume("别这么说", NOW + timedelta(seconds=1), scope_key="other-scope", laya_cue=neg_cue), {})
         self.assertEqual(feedback.usage(self.runtime, self.owner_key, self.scope_key), {})
 
     def test_a_rule_outside_the_conversation_family_never_takes_its_feedback(self):
         # Another participant's rule is a different relationship; a delivery
         # receipt that names it anyway must not turn this conversation's
         # complaint into its review history.
+        neg_cue = {"affect_interaction_cue": "style_negative", "turn_posture": "serious"}
         other = ScopeRef(INSTALLATION, "onebot", ScopeKind.PRIVATE, "native-b", "bot-a", "login-a",
                          "conversation-b", "session-b")
         other_key = digest(other)
@@ -118,7 +131,7 @@ class ExpressionFeedbackTests(unittest.TestCase):
             feedback.confirm_delivery(connection, batch_id="reply-family", owner_key=self.owner_key,
                 scope_key=self.scope_key, family_scopes=lambda foreign: (self.scope_key,),
                 delivered_at=NOW + timedelta(seconds=1), rotation_record=self.record)
-        consumed = self.consume("别这么说", NOW + timedelta(seconds=2))
+        consumed = self.consume("别这么说", NOW + timedelta(seconds=2), laya_cue=neg_cue)
         self.assertEqual((consumed["signal"], consumed["updated_rules"], consumed["demoted_rules"]),
                          ("negative", 1, 0))
         self.assertEqual(feedback.usage(self.runtime, self.owner_key, other_key), {})
@@ -145,7 +158,8 @@ class ExpressionFeedbackTests(unittest.TestCase):
                 scope_key=self.scope_key, family_scopes=family_scopes,
                 delivered_at=NOW + timedelta(seconds=1), rotation_record=self.record)
         self.assertEqual(resolved, [])
-        self.assertEqual(self.consume("别这么说", NOW + timedelta(seconds=2))["updated_rules"], 1)
+        neg_cue = {"affect_interaction_cue": "style_negative", "turn_posture": "serious"}
+        self.assertEqual(self.consume("别这么说", NOW + timedelta(seconds=2), laya_cue=neg_cue)["updated_rules"], 1)
 
     def test_a_family_read_failure_keeps_the_delivery_receipt_and_rotation(self):
         # The receipt is written in the caller's transaction together with the
@@ -188,7 +202,8 @@ class ExpressionFeedbackTests(unittest.TestCase):
         self.assertEqual(style_rotation.usage(self.runtime, self.owner_key,
                          foreign_scope)[foreign_signal][0], 1)
         # Only the answered window's rule entered the feedback window ...
-        consumed = self.consume("别这么说", at + timedelta(seconds=1))
+        neg_cue = {"affect_interaction_cue": "style_negative", "turn_posture": "serious"}
+        consumed = self.consume("别这么说", at + timedelta(seconds=1), laya_cue=neg_cue)
         self.assertEqual((consumed["signal"], consumed["updated_rules"], consumed["demoted_rules"]),
                          ("negative", 1, 0))
         self.assertEqual(set(feedback.usage(self.runtime, self.owner_key, self.scope_key)),
@@ -202,10 +217,21 @@ class ExpressionFeedbackTests(unittest.TestCase):
             "SELECT state FROM expression_style_signals WHERE signal_id = ?", (foreign_signal,))["state"],
             "adopted")
 
-    def test_classifier_requires_a_direct_expression_reference(self):
-        self.assertEqual(feedback.classify("这个语气很自然，我喜欢"), "positive")
-        self.assertEqual(feedback.classify("别学我这样说"), "negative")
-        self.assertEqual(feedback.classify("哈哈，今天挺开心"), "")
+    def test_classifier_uses_structured_laya_cues_with_zero_regex_wordlists(self):
+        # Raw free-form Chinese text with no structured Laya cue NEVER fires regex strikes!
+        self.assertEqual(feedback.classify("这个语气很自然，我喜欢"), "")
+        self.assertEqual(feedback.classify("别学我这样说"), "")
+        self.assertEqual(feedback.classify("你闭嘴吵死了"), "")
+        # Structured Laya cues drive positive/negative cleanly while playful banter suppresses strikes.
+        self.assertEqual(feedback.classify("ok", laya_cue={"affect_interaction_cue": "style_positive"}), "positive")
+        self.assertEqual(
+            feedback.classify("ok", laya_cue={"affect_interaction_cue": "style_negative", "turn_posture": "serious"}),
+            "negative",
+        )
+        self.assertEqual(
+            feedback.classify("哈哈别学我", laya_cue={"affect_interaction_cue": "style_negative", "turn_posture": "playful"}),
+            "",
+        )
 
 
 if __name__ == "__main__":

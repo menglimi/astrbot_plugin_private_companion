@@ -2614,6 +2614,7 @@ window.CompanionConfigEditors = (() => {
           section: section?.id || "", sectionTitle: section?.title || definition.title || group,
           sectionCount: definition.sections?.length || 0,
           aliases: definition.searchAliases?.[field] || [],
+          ...(group === "group_participation" ? {paths: [`conversation.group_participation.${field}`]} : {}),
         };
       });
     });

@@ -273,7 +273,14 @@ class SettingsAndInheritanceTests(unittest.TestCase):
         default = passive_cadence_settings({})
         self.assertTrue(default.enabled)
         self.assertEqual(default.engine, "auto_jev")
-        self.assertEqual(DEFAULTS, {"passive_cadence_enabled": True, "passive_cadence_engine": "auto_jev"})
+        self.assertEqual(
+            DEFAULTS,
+            {
+                "passive_cadence_enabled": True,
+                "passive_cadence_engine": "auto_jev",
+                "passive_cadence_opener_diversity_enabled": False,
+            },
+        )
 
         for engine in ("auto_jev", "llm", "rules_only"):
             parsed = passive_cadence_settings({"passive_cadence_enabled": False, "passive_cadence_engine": engine})

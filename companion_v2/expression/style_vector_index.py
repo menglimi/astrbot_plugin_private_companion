@@ -25,8 +25,15 @@ from __future__ import annotations
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+import base64
+import json
 import math
+import os
+from pathlib import Path
+import struct
+import tempfile
 import threading
+import time
 from typing import Any
 
 try:
@@ -49,6 +56,12 @@ MAX_INDEXED_OWNERS = 128
 MAX_RULE_INDEX_CHARS = 600
 EMBED_BATCH_SIZE = 64
 MIN_ROTATION_FACTOR = 0.15
+STYLE_VECTOR_PERSIST_PREFIX = "expression.style_vector_index.v1:"
+DRIFT_PROBE_COUNT = 3
+DRIFT_MIN_COSINE = 0.999
+DRIFT_CONFIRM_STREAK = 3
+POISON_FAILURE_THRESHOLD = 3
+POISON_TTL_SECONDS = 86400.0
 
 
 @dataclass(frozen=True)
@@ -80,6 +93,33 @@ class _OwnerVectorBucket:
     run_ids: tuple[str, ...]
     dimension: int
     matrix: Any  # numpy.ndarray[float32] | tuple[tuple[float, ...], ...]
+    probe_texts: tuple[str, ...] = ()
+    probe_vectors: tuple[tuple[float, ...], ...] = ()
+
+
+def _encode_float32_matrix(matrix: Any, rows: int, dim: int) -> str:
+    """Serialize a normalized float32 matrix into a compact base64 little-endian blob."""
+    if _np is not None and isinstance(matrix, _np.ndarray):
+        arr = _np.asarray(matrix, dtype="<f4")
+        raw = arr.tobytes()
+    else:
+        flat: list[float] = []
+        for row in matrix:
+            flat.extend(float(x) for x in row)
+        raw = struct.pack(f"<{rows * dim}f", *flat)
+    return base64.b64encode(raw).decode("ascii")
+
+
+def _decode_float32_matrix(blob: str, rows: int, dim: int):
+    """Restore a float32 matrix from a base64 little-endian blob."""
+    raw = base64.b64decode(blob.encode("ascii"), validate=True)
+    expected = rows * dim * 4
+    if len(raw) != expected:
+        raise ValueError("corrupted float32 vector blob length")
+    if _np is not None:
+        return _np.frombuffer(raw, dtype="<f4").astype(_np.float32, copy=True).reshape((rows, dim))
+    flat = struct.unpack(f"<{rows * dim}f", raw)
+    return tuple(tuple(flat[i * dim : (i + 1) * dim]) for i in range(rows))
 
 
 def rule_index_text(
@@ -177,14 +217,286 @@ class StyleVectorIndex:
         self._max_owners = max(1, int(max_owners))
         self._lock = threading.RLock()
         self._buckets: OrderedDict[str, _OwnerVectorBucket] = OrderedDict()
+        self._drift_streaks: dict[str, int] = {}
+        # Maps (owner_key, signal_id) -> (consecutive_failures, quarantined_until_ts)
+        self._poison: dict[tuple[str, str], tuple[int, float]] = {}
 
     def invalidate(self, owner_key: str | None = None) -> None:
         """Invalidate one owner's cached matrix or clear all owners."""
         with self._lock:
             if owner_key is None:
                 self._buckets.clear()
+                self._drift_streaks.clear()
             else:
-                self._buckets.pop(str(owner_key), None)
+                key = str(owner_key)
+                self._buckets.pop(key, None)
+                self._drift_streaks.pop(key, None)
+
+    def record_embed_failure(self, owner_key: str, signal_id: str, *, now: float | None = None) -> bool:
+        """Record an embedding failure for one rule; returns True once quarantined for 24h."""
+        ts = float(now) if now is not None else time.time()
+        key = (str(owner_key), str(signal_id))
+        with self._lock:
+            fails, until = self._poison.get(key, (0, 0.0))
+            if until > 0.0 and ts >= until:
+                fails = 0
+                until = 0.0
+            fails += 1
+            if fails >= POISON_FAILURE_THRESHOLD:
+                until = ts + POISON_TTL_SECONDS
+            self._poison[key] = (fails, until)
+            return until > ts
+
+    def is_poison_quarantined(self, owner_key: str, signal_id: str, *, now: float | None = None) -> bool:
+        """Return True while a repeatedly failing rule is isolated for its 24h quarantine window."""
+        ts = float(now) if now is not None else time.time()
+        key = (str(owner_key), str(signal_id))
+        with self._lock:
+            entry = self._poison.get(key)
+            if entry is None:
+                return False
+            _fails, until = entry
+            if until <= 0.0:
+                return False
+            if ts >= until:
+                self._poison.pop(key, None)
+                return False
+            return True
+
+    def clear_poison_state(self, owner_key: str, signal_id: str | None = None) -> None:
+        """Clear poison tracking for one rule or all rules under an owner."""
+        owner = str(owner_key)
+        with self._lock:
+            if signal_id is None:
+                for key in [k for k in self._poison if k[0] == owner]:
+                    self._poison.pop(key, None)
+            else:
+                self._poison.pop((owner, str(signal_id)), None)
+
+    def probe_texts_for(self, owner_key: str) -> tuple[str, ...]:
+        """Return up to 3 canonical probe texts stored for drift checks."""
+        with self._lock:
+            bucket = self._buckets.get(str(owner_key))
+            return bucket.probe_texts if bucket is not None else ()
+
+    def check_embedding_drift(
+        self,
+        owner_key: str,
+        live_probe_vectors: Sequence[Sequence[float]],
+        *,
+        min_cosine: float = DRIFT_MIN_COSINE,
+        confirm_streak: int = DRIFT_CONFIRM_STREAK,
+    ) -> dict[str, Any]:
+        """3-probe drift guard: confirms embedding model drift only after 3 consecutive checks."""
+        key = str(owner_key)
+        with self._lock:
+            bucket = self._buckets.get(key)
+            if bucket is None or not bucket.probe_vectors:
+                return {"checked": False, "drifted": False, "confirmed": False, "streak": 0, "min_cosine": 1.0}
+            stored = bucket.probe_vectors
+            if len(live_probe_vectors) < len(stored):
+                return {"checked": False, "drifted": False, "confirmed": False, "streak": self._drift_streaks.get(key, 0), "min_cosine": 1.0}
+            cosines: list[float] = []
+            for s_vec, raw_live in zip(stored, live_probe_vectors):
+                try:
+                    l_vec = _coerce_unit_vector(raw_live)
+                except (TypeError, ValueError):
+                    cosines.append(0.0)
+                    continue
+                if len(l_vec) != len(s_vec):
+                    cosines.append(0.0)
+                    continue
+                cosines.append(float(sum(a * b for a, b in zip(s_vec, l_vec))))
+            lowest = min(cosines) if cosines else 1.0
+            drifted = lowest < float(min_cosine)
+            if drifted:
+                streak = self._drift_streaks.get(key, 0) + 1
+                self._drift_streaks[key] = streak
+                confirmed = streak >= max(1, int(confirm_streak))
+                if confirmed:
+                    # Confirmed drift triggers atomic invalidation so next ensure_indexed rebuilds.
+                    self._buckets.pop(key, None)
+                    self._drift_streaks.pop(key, None)
+                return {
+                    "checked": True,
+                    "drifted": True,
+                    "confirmed": confirmed,
+                    "streak": streak,
+                    "min_cosine": round(lowest, 6),
+                }
+            self._drift_streaks[key] = 0
+            return {
+                "checked": True,
+                "drifted": False,
+                "confirmed": False,
+                "streak": 0,
+                "min_cosine": round(lowest, 6),
+            }
+
+    def serialize_owner(self, owner_key: str) -> dict[str, Any] | None:
+        """Serialize one owner's float32 matrix + 3-probe anchors into a JSON-safe payload."""
+        with self._lock:
+            bucket = self._buckets.get(str(owner_key))
+            if bucket is None:
+                return None
+            rows = len(bucket.signal_ids)
+            return {
+                "schema": "style-vector-index.v1",
+                "owner_key": str(owner_key),
+                "fingerprint": bucket.fingerprint,
+                "binding": bucket.binding,
+                "dimension": bucket.dimension,
+                "signal_ids": list(bucket.signal_ids),
+                "run_ids": list(bucket.run_ids),
+                "matrix_f32_b64": _encode_float32_matrix(bucket.matrix, rows, bucket.dimension),
+                "probe_texts": list(bucket.probe_texts),
+                "probe_vectors": [list(vec) for vec in bucket.probe_vectors],
+            }
+
+    def deserialize_owner(
+        self,
+        owner_key: str,
+        payload: Mapping[str, Any],
+        *,
+        expected_fingerprint: str | None = None,
+        expected_binding: str | None = None,
+    ) -> bool:
+        """Restore one owner's float32 matrix atomically if schema/binding/fingerprint match."""
+        if not isinstance(payload, Mapping) or payload.get("schema") != "style-vector-index.v1":
+            return False
+        fp = str(payload.get("fingerprint") or "")
+        binding = str(payload.get("binding") or "")
+        if expected_fingerprint is not None and fp != expected_fingerprint:
+            return False
+        if expected_binding is not None and binding != expected_binding:
+            return False
+        signal_ids = tuple(str(x) for x in (payload.get("signal_ids") or ()) if str(x))
+        run_ids = tuple(str(x) for x in (payload.get("run_ids") or ()))
+        dim = int(payload.get("dimension") or 0)
+        blob = payload.get("matrix_f32_b64")
+        if not signal_ids or len(run_ids) != len(signal_ids) or dim <= 0 or not isinstance(blob, str):
+            return False
+        try:
+            matrix = _decode_float32_matrix(blob, len(signal_ids), dim)
+        except Exception:
+            return False
+        raw_probe_texts = tuple(str(t) for t in (payload.get("probe_texts") or ())[:DRIFT_PROBE_COUNT])
+        raw_probe_vecs = []
+        for vec in (payload.get("probe_vectors") or ())[:DRIFT_PROBE_COUNT]:
+            try:
+                coerced = _coerce_unit_vector(vec)
+                if len(coerced) == dim:
+                    raw_probe_vecs.append(coerced)
+            except Exception:
+                pass
+        probe_count = min(len(raw_probe_texts), len(raw_probe_vecs))
+        bucket = _OwnerVectorBucket(
+            fingerprint=fp,
+            binding=binding,
+            signal_ids=signal_ids,
+            run_ids=run_ids,
+            dimension=dim,
+            matrix=matrix,
+            probe_texts=raw_probe_texts[:probe_count],
+            probe_vectors=tuple(raw_probe_vecs[:probe_count]),
+        )
+        key = str(owner_key)
+        with self._lock:
+            self._buckets[key] = bucket
+            self._buckets.move_to_end(key)
+            self._drift_streaks.pop(key, None)
+            while len(self._buckets) > self._max_owners:
+                self._buckets.popitem(last=False)
+        return True
+
+    def save_to_file(self, path: str | Path, owner_key: str) -> bool:
+        """Atomically persist one owner's float32 vector index to disk via temp+replace."""
+        payload = self.serialize_owner(owner_key)
+        if payload is None:
+            return False
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        fd, tmp_name = tempfile.mkstemp(prefix=".stylevec-", suffix=".tmp", dir=str(target.parent))
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(encoded)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_name, target)
+            return True
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            return False
+
+    def load_from_file(
+        self,
+        path: str | Path,
+        owner_key: str,
+        *,
+        expected_fingerprint: str | None = None,
+        expected_binding: str | None = None,
+    ) -> bool:
+        """Load one owner's persisted float32 vector index from disk if valid."""
+        target = Path(path)
+        if not target.is_file():
+            return False
+        try:
+            payload = json.loads(target.read_text(encoding="utf-8"))
+        except Exception:
+            return False
+        return self.deserialize_owner(
+            owner_key,
+            payload,
+            expected_fingerprint=expected_fingerprint,
+            expected_binding=expected_binding,
+        )
+
+    def save_to_runtime(self, runtime: Any, owner_key: str) -> bool:
+        """Persist one owner's float32 vector index into SQLite ``runtime_metadata``."""
+        if runtime is None:
+            return False
+        payload = self.serialize_owner(owner_key)
+        if payload is None:
+            return False
+        meta_key = STYLE_VECTOR_PERSIST_PREFIX + digest(str(owner_key))
+        raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        with runtime.transaction() as connection:
+            connection.execute(
+                """INSERT INTO runtime_metadata(key, value) VALUES (?, ?)
+                   ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
+                (meta_key, raw),
+            )
+        return True
+
+    def load_from_runtime(
+        self,
+        runtime: Any,
+        owner_key: str,
+        *,
+        expected_fingerprint: str | None = None,
+        expected_binding: str | None = None,
+    ) -> bool:
+        """Load one owner's persisted float32 vector index from SQLite ``runtime_metadata``."""
+        if runtime is None:
+            return False
+        meta_key = STYLE_VECTOR_PERSIST_PREFIX + digest(str(owner_key))
+        row = runtime.read_one("SELECT value FROM runtime_metadata WHERE key = ?", (meta_key,))
+        if row is None:
+            return False
+        try:
+            payload = json.loads(row["value"])
+        except Exception:
+            return False
+        return self.deserialize_owner(
+            owner_key,
+            payload,
+            expected_fingerprint=expected_fingerprint,
+            expected_binding=expected_binding,
+        )
 
     def has_index(self, owner_key: str, *, expected_fingerprint: str | None = None) -> bool:
         with self._lock:
@@ -220,6 +532,12 @@ class StyleVectorIndex:
         dim = len(unit_vecs[0])
         if any(len(vec) != dim for vec in unit_vecs):
             raise ValueError("inconsistent style rule embedding dimensions")
+        probe_indices: list[int] = []
+        if len(filtered) <= DRIFT_PROBE_COUNT:
+            probe_indices = list(range(len(filtered)))
+        else:
+            step = max(1, (len(filtered) - 1) // (DRIFT_PROBE_COUNT - 1))
+            probe_indices = [min(len(filtered) - 1, idx * step) for idx in range(DRIFT_PROBE_COUNT)]
         bucket = _OwnerVectorBucket(
             fingerprint=fp,
             binding=str(binding or ""),
@@ -227,11 +545,14 @@ class StyleVectorIndex:
             run_ids=tuple(rule.run_id for rule in filtered),
             dimension=dim,
             matrix=_build_matrix(unit_vecs),
+            probe_texts=tuple(filtered[idx].index_text for idx in probe_indices),
+            probe_vectors=tuple(unit_vecs[idx] for idx in probe_indices),
         )
         key = str(owner_key)
         with self._lock:
             self._buckets[key] = bucket
             self._buckets.move_to_end(key)
+            self._drift_streaks.pop(key, None)
             while len(self._buckets) > self._max_owners:
                 self._buckets.popitem(last=False)
         return fp
@@ -243,11 +564,17 @@ class StyleVectorIndex:
         *,
         gateway: Any,
         provider_id: str = "",
+        runtime: Any = None,
+        now: float | None = None,
     ) -> bool:
         """Build or refresh the owner's normalized vector matrix if rules changed."""
         if gateway is None:
             return False
-        filtered = [rule for rule in rules if rule.signal_id and rule.index_text]
+        filtered = [
+            rule for rule in rules
+            if rule.signal_id and rule.index_text
+            and not self.is_poison_quarantined(owner_key, rule.signal_id, now=now)
+        ]
         if not filtered:
             self.invalidate(owner_key)
             return False
@@ -258,13 +585,40 @@ class StyleVectorIndex:
         fp = rules_version_fingerprint(filtered, binding=binding)
         if self.has_index(owner_key, expected_fingerprint=fp):
             return True
-        texts = [rule.index_text for rule in filtered]
+        if runtime is not None and self.load_from_runtime(
+            runtime, owner_key, expected_fingerprint=fp, expected_binding=binding,
+        ):
+            return True
+        indexed_rules: list[StyleRuleDescriptor] = []
         vectors: list[tuple[float, ...]] = []
-        for start in range(0, len(texts), EMBED_BATCH_SIZE):
-            batch = texts[start : start + EMBED_BATCH_SIZE]
-            _, batch_vectors = await gateway.embed(owner_key, batch, provider_id=provider_id)
-            vectors.extend(batch_vectors)
-        self.put_vectors(owner_key, filtered, vectors, binding=binding)
+        for start in range(0, len(filtered), EMBED_BATCH_SIZE):
+            batch_rules = filtered[start : start + EMBED_BATCH_SIZE]
+            batch_texts = [rule.index_text for rule in batch_rules]
+            try:
+                _, batch_vectors = await gateway.embed(owner_key, batch_texts, provider_id=provider_id)
+                indexed_rules.extend(batch_rules)
+                vectors.extend(batch_vectors)
+                for rule in batch_rules:
+                    self.clear_poison_state(owner_key, rule.signal_id)
+            except Exception:
+                # Isolate poison items individually instead of failing the entire owner index.
+                for rule in batch_rules:
+                    try:
+                        _, single = await gateway.embed(owner_key, [rule.index_text], provider_id=provider_id)
+                        if single:
+                            indexed_rules.append(rule)
+                            vectors.append(single[0])
+                            self.clear_poison_state(owner_key, rule.signal_id)
+                    except Exception:
+                        self.record_embed_failure(owner_key, rule.signal_id, now=now)
+        if not indexed_rules:
+            return False
+        self.put_vectors(owner_key, indexed_rules, vectors, binding=binding)
+        if runtime is not None:
+            try:
+                self.save_to_runtime(runtime, owner_key)
+            except Exception:
+                pass
         return True
 
     @staticmethod
@@ -464,8 +818,14 @@ __all__ = [
     "DEFAULT_STYLE_MIN_SIMILARITY",
     "DEFAULT_STYLE_MMR_LAMBDA",
     "DEFAULT_STYLE_TOP_K",
+    "DRIFT_CONFIRM_STREAK",
+    "DRIFT_MIN_COSINE",
+    "DRIFT_PROBE_COUNT",
+    "POISON_FAILURE_THRESHOLD",
+    "POISON_TTL_SECONDS",
     "STYLE_AVOID_MULTIPLIER",
     "STYLE_PREFER_MULTIPLIER",
+    "STYLE_VECTOR_PERSIST_PREFIX",
     "StyleRuleDescriptor",
     "StyleVectorIndex",
     "StyleVectorMatch",

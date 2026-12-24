@@ -644,6 +644,13 @@ def decision_questions(facts, enabled_fields):
         "clarify": "澄清：用户向机器人提出请求但没说清关键对象。",
     }
     policy = facts.get("group_participation_policy") or {}
+    if policy.get("peer_framing_enabled") is True:
+        action["instructions"] = (
+            "你是这个群里的一名普通成员而非客服助手，按个人兴趣、角色性格与当下群聊氛围自然决定是否搭话；"
+            "不感兴趣的闲聊或别人互聊保持沉默即可。"
+        )
+        action["criteria"]["interject"] = "插话：作为群友自然顺口接一句或吐槽，不端架子、不强行总结。"
+        action["criteria"]["silent"] = "旁听：没必要接话、话题与己无关或别人聊得正热闹，安静看屏。"
     if policy.get("gray_zone_review"):
         action["instructions"] += (
             "这是接近规则阈值的候选。用本群最近谁对谁说过什么来理解指代；"
@@ -754,7 +761,14 @@ def render_model_state(state: str) -> str:
         if policy:
             model["group_participation_policy"] = {key: policy[key] for key in (
                 "question_enabled", "interjection_enabled", "mention_force_reply_enabled",
-                "question_threshold", "cooldown_seconds") if key in policy}
+                "question_threshold", "cooldown_seconds", "peer_framing_enabled") if key in policy}
+        if policy.get("peer_framing_enabled") is True:
+            persona_summary = str(facts.get("persona_summary") or "").strip()[:300]
+            if persona_summary:
+                model["persona_summary"] = persona_summary
+            talking_to = str(facts.get("talking_to") or "").strip()[:120]
+            if talking_to:
+                model["talking_to"] = talking_to
         reference = facts.get("question_reference") or {}
         if reference:
             model["question_reference"] = f"求助评分 {reference.get('score', 0)}，阈值 {policy.get('question_threshold', 65)}；达到阈值仍非必答。"
@@ -1183,4 +1197,51 @@ def render_group_repeat_worthy_state(text: str, *, planned_action: str = "follow
         "recent_lines": recent,
     }
     return json.dumps({"facts": facts, "decision_fields": ["group_repeat_worthy"]},
+                      ensure_ascii=False, separators=(",", ":"))
+
+
+POST_GEN_STILL_FITS_QUESTION = {
+    "still_fits": {
+        "type": "choice",
+        "instructions": (
+            "群聊在生成回复期间又出现了多条新消息。判断这条刚写好的草稿现在发出去是否还合时宜："
+            "如果话题还没跑偏、问题还没被别人答完、发出去依然自然贴合就选 fit；"
+            "如果已经有人抢先答完、话题已经彻底切走或发出去显得慢半拍突兀就选 stale。"
+        ),
+        "criteria": {
+            "fit": "草稿仍贴合当前群聊语境，发出去自然不突兀。",
+            "stale": "新消息已经把话题带走或别人已答完，这条草稿已过时，不如安静不发。",
+        },
+    }
+}
+
+
+def post_gen_still_fits_question() -> dict:
+    return deepcopy(POST_GEN_STILL_FITS_QUESTION)
+
+
+def render_post_gen_still_fits_state(
+    draft_reply: str,
+    *,
+    new_group_messages=(),
+    trigger_text: str = "",
+    generation_elapsed_seconds: float = 0.0,
+) -> str:
+    recent = []
+    for item in (new_group_messages or ())[-8:]:
+        if isinstance(item, dict):
+            speaker = str(item.get("display_name") or item.get("speaker") or item.get("speaker_id") or "")[:32]
+            text = str(item.get("text") or "")[:240]
+            if text:
+                recent.append(f"{speaker}: {text}" if speaker else text)
+        elif isinstance(item, str) and item.strip():
+            recent.append(item.strip()[:240])
+    facts: dict[str, Any] = {
+        "scope_kind": "group",
+        "generation_elapsed_seconds": round(max(0.0, float(generation_elapsed_seconds or 0.0)), 1),
+        "trigger_text": str(trigger_text or "")[:400],
+        "draft_reply": str(draft_reply or "")[:800],
+        "new_group_messages": recent,
+    }
+    return json.dumps({"facts": facts, "decision_fields": ["still_fits"]},
                       ensure_ascii=False, separators=(",", ":"))

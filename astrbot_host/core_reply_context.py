@@ -1501,43 +1501,10 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
 
     perception = optional("perception", conversation_perception, include_in_background=False)
 
-    if pin_cache is not None and pin_context_key and isinstance(perception, dict):
-        try:
-            _perc_decoded = json.loads(perception.get("context") or "{}")
-        except (TypeError, ValueError):
-            _perc_decoded = {}
-        _daily_static_cal = (
-            _extract_daily_static_calendar(_perc_decoded)
-            if isinstance(_perc_decoded, Mapping)
-            else {}
-        )
-        if _daily_static_cal:
-            try:
-                _cal_settings = perception_settings()
-                _cal_tz = conversation_timezone()[0]
-                _cal_sig = digest((
-                    _cal_settings.get("calendar_enabled"),
-                    _cal_settings.get("holiday_enabled"),
-                    _cal_settings.get("holiday_country"),
-                    _cal_settings.get("lunar_enabled"),
-                    _cal_settings.get("almanac_enabled"),
-                    _cal_settings.get("automatic_solar_terms_enabled"),
-                    _cal_tz,
-                ))[:12]
-            except Exception:
-                _cal_sig = "default"
-            _daily_cal_section = f"daily_calendar:{_cal_sig}"
-            _daily_cal_rendered = (
-                "\n\n" + DAILY_CALENDAR_PIN_HEADER + "\n"
-                + json.dumps(_daily_static_cal, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-            )
-            _pin_static_section(
-                _daily_cal_section,
-                lambda rendered=_daily_cal_rendered: rendered,
-                delta_section_name="daily_calendar_delta",
-                has_owner=True,
-                emit_live_delta_when_changed=True,
-            )
+    # Keep midnight-changing daily calendar & personal dates OUT of the static
+    # system_prompt prefix so 00:00 date rollover (e.g. today: ["冬至"] -> [])
+    # never invalidates the downstream system prompt and conversation KV cache.
+    # Full calendar context stays cleanly in the dynamic per-turn perception tail.
 
     message_alias_map: dict[str, str] = {}
     message_alias_meta: dict[str, dict] = {}
