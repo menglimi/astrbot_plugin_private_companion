@@ -206,6 +206,14 @@
   opacity:0;
   pointer-events:none;
 }
+/* 隐藏期间停用高斯模糊合成层，避免浏览器每帧回读 60fps WebGL 画布。 */
+.is-entrance:not(.entrance-reveal) .rail,
+.is-entrance:not(.entrance-reveal) .stage-region .stage-role,
+.is-entrance:not(.entrance-reveal) .stage-region .stage-overlay-button,
+.is-entrance:not(.entrance-reveal) .stage-region .voxel-hint{
+  backdrop-filter:none;
+  -webkit-backdrop-filter:none;
+}
 .is-entrance.entrance-reveal .rail,
 .is-entrance.entrance-reveal .shell-side,
 .is-entrance.entrance-reveal .shell-panel,

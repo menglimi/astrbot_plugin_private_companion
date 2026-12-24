@@ -166,6 +166,7 @@ window.PrivateCompanionHomeRoom3D = (() => {
     const scene = new THREE.Scene();
     const camera = new THREE.PerspectiveCamera(38, 1, .1, 110);
     const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: "high-performance" });
+    renderer.debug.checkShaderErrors = Boolean(options.debug);
     const gl = renderer.getContext();
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.65));
     renderer.shadowMap.enabled = true;
@@ -188,7 +189,8 @@ window.PrivateCompanionHomeRoom3D = (() => {
     const material = new THREE.MeshStandardMaterial({ roughness: .79, metalness: .015, fog: false });
     const shadeMaterial = new THREE.MeshStandardMaterial({ roughness: 1, emissive: "#ffad45", fog: false });
     const bulbMaterial = new THREE.MeshBasicMaterial({ color: "#fff2be", toneMapped: false, fog: false });
-    // Local, depth-tested light halos. One point batch per moving fixture or strand.
+    // Local, depth-tested light halos. All indoor halos merge into one Points batch
+    // sharing the same vertex-attribute PointsMaterial program as outdoor lantern halos.
     const haloCanvas = document.createElement("canvas");
     haloCanvas.width = haloCanvas.height = 64;
     const haloPainter = haloCanvas.getContext("2d");
@@ -200,29 +202,97 @@ window.PrivateCompanionHomeRoom3D = (() => {
     haloPainter.fillRect(0, 0, 64, 64);
     const haloMap = new THREE.CanvasTexture(haloCanvas);
     const halos = [];
-    function lightBloom(parent, points, diameter, color = "#ff9d40") {
-      const geometry = new THREE.BufferGeometry();
-      geometry.setAttribute("position", new THREE.Float32BufferAttribute(points.flat(), 3));
+    const indoorHaloSpecs = [];
+    let indoorHaloPoints = null;
+    function makeHaloMaterial() {
       const glow = new THREE.PointsMaterial({
-        map: haloMap, color, size: diameter, transparent: true, opacity: 0,
+        map: haloMap, color: "#ffffff", vertexColors: true, size: 1, transparent: true, opacity: 0,
         blending: THREE.AdditiveBlending, depthWrite: false, toneMapped: false, fog: false,
       });
+      glow.customProgramCacheKey = () => "room-halo-vc-v1";
       // Put the glow just in front of its solid bulb, even when orbiting from behind.
       glow.onBeforeCompile = shader => {
-        shader.uniforms.haloOffset = { value: diameter * .07 };
-        shader.vertexShader = "uniform float haloOffset;\n" + shader.vertexShader.replace("#include <project_vertex>", `
-          vec4 mvPosition = modelViewMatrix * vec4(transformed, 1.0);
-          mvPosition.xyz -= normalize(mvPosition.xyz) * haloOffset;
-          gl_Position = projectionMatrix * mvPosition;
-        `);
+        shader.vertexShader = "attribute float aSize;\nattribute float aHaloOffset;\n" + shader.vertexShader
+          .replace("#include <project_vertex>", `
+            vec4 mvPosition = modelViewMatrix * vec4(transformed, 1.0);
+            mvPosition.xyz -= normalize(mvPosition.xyz) * aHaloOffset;
+            gl_Position = projectionMatrix * mvPosition;
+          `)
+          .replace("gl_PointSize = size;", "gl_PointSize = aSize;");
       };
-      const halo = new THREE.Points(geometry, glow);
+      return glow;
+    }
+    function lightBloom(parent, points, diameter, tint = "#ff9d40") {
+      const c = new THREE.Color(tint);
+      for (const pt of points) {
+        indoorHaloSpecs.push({ parent, local: new THREE.Vector3(pt[0], pt[1], pt[2]), diameter, r: c.r, g: c.g, b: c.b });
+      }
+    }
+    function outdoorLightBloom(parent, points, diameter, tint = "#ff9d40") {
+      const n = points.length;
+      const geo = new THREE.BufferGeometry();
+      const pos = new Float32Array(n * 3), sizes = new Float32Array(n), offsets = new Float32Array(n), cols = new Float32Array(n * 3);
+      const c = new THREE.Color(tint);
+      for (let i = 0; i < n; i++) {
+        pos[i * 3] = points[i][0]; pos[i * 3 + 1] = points[i][1]; pos[i * 3 + 2] = points[i][2];
+        sizes[i] = diameter; offsets[i] = diameter * .07;
+        cols[i * 3] = c.r; cols[i * 3 + 1] = c.g; cols[i * 3 + 2] = c.b;
+      }
+      geo.setAttribute("position", new THREE.BufferAttribute(pos, 3));
+      geo.setAttribute("aSize", new THREE.BufferAttribute(sizes, 1));
+      geo.setAttribute("aHaloOffset", new THREE.BufferAttribute(offsets, 1));
+      geo.setAttribute("color", new THREE.BufferAttribute(cols, 3));
+      const halo = new THREE.Points(geo, makeHaloMaterial());
       halo.renderOrder = 4;
       parent.add(halo);
       halos.push(halo);
     }
-    // A cheap studio contact shadow: one shared radial-alpha plane per floor item.
-    // It follows the furniture group, but never joins allMeshes or the collision box.
+    function isHierarchyVisible(obj) {
+      for (let cur = obj; cur; cur = cur.parent) if (!cur.visible) return false;
+      return true;
+    }
+    function buildIndoorHalos() {
+      if (!indoorHaloSpecs.length) return;
+      const n = indoorHaloSpecs.length;
+      const geo = new THREE.BufferGeometry();
+      const pos = new Float32Array(n * 3), sizes = new Float32Array(n), offsets = new Float32Array(n), cols = new Float32Array(n * 3);
+      for (let i = 0; i < n; i++) {
+        const s = indoorHaloSpecs[i];
+        sizes[i] = s.diameter; offsets[i] = s.diameter * .07;
+        cols[i * 3] = s.r; cols[i * 3 + 1] = s.g; cols[i * 3 + 2] = s.b;
+      }
+      geo.setAttribute("position", new THREE.BufferAttribute(pos, 3));
+      geo.setAttribute("aSize", new THREE.BufferAttribute(sizes, 1));
+      geo.setAttribute("aHaloOffset", new THREE.BufferAttribute(offsets, 1));
+      geo.setAttribute("color", new THREE.BufferAttribute(cols, 3));
+      indoorHaloPoints = new THREE.Points(geo, makeHaloMaterial());
+      indoorHaloPoints.renderOrder = 4;
+      indoorHaloPoints.frustumCulled = false;
+      scene.add(indoorHaloPoints);
+      halos.push(indoorHaloPoints);
+    }
+    const haloTmpVec = new THREE.Vector3();
+    function syncIndoorHalos() {
+      if (!indoorHaloPoints) return;
+      const posAttr = indoorHaloPoints.geometry.attributes.position;
+      const sizeAttr = indoorHaloPoints.geometry.attributes.aSize;
+      for (let i = 0; i < indoorHaloSpecs.length; i++) {
+        const s = indoorHaloSpecs[i];
+        const vis = isHierarchyVisible(s.parent);
+        if (vis) {
+          haloTmpVec.copy(s.local).applyMatrix4(s.parent.matrixWorld);
+          posAttr.array[i * 3] = haloTmpVec.x;
+          posAttr.array[i * 3 + 1] = haloTmpVec.y;
+          posAttr.array[i * 3 + 2] = haloTmpVec.z;
+          sizeAttr.array[i] = s.diameter;
+        } else {
+          sizeAttr.array[i] = 0;
+        }
+      }
+      posAttr.needsUpdate = true;
+      sizeAttr.needsUpdate = true;
+    }
+    // A cheap studio contact shadow: one shared InstancedMesh for all floor items.
     const contactCanvas = document.createElement("canvas");
     contactCanvas.width = contactCanvas.height = 128;
     const contactPainter = contactCanvas.getContext("2d");
@@ -238,11 +308,25 @@ window.PrivateCompanionHomeRoom3D = (() => {
       map: contactTexture, color: "#2c2118", transparent: true, depthWrite: false, toneMapped: false, fog: false,
     });
     const contactGeometry = new THREE.PlaneGeometry(1, 1);
-    const constructionPlane = new THREE.Plane(new THREE.Vector3(0, -1, 0), -1.05);
-    const constructionPlanes = [constructionPlane];
-    const originalClippingPlanes = renderer.clippingPlanes.slice();
+    const contactMesh = new THREE.InstancedMesh(contactGeometry, contactMaterial, 64);
+    contactMesh.count = 0;
+    contactMesh.renderOrder = 2;
+    contactMesh.frustumCulled = false;
+    scene.add(contactMesh);
+    const contactShadeMap = new Map();
+    const contactRotQ = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), -Math.PI / 2);
+    const contactLocalM = new THREE.Matrix4(), contactWorldM = new THREE.Matrix4();
+    // Keep one invariant clipping plane constantly attached (constant=1e6 when built)
+    // so Three.js never invalidates & recompiles all scene shaders mid-entrance.
+    const constructionPlane = new THREE.Plane(new THREE.Vector3(0, -1, 0), 1e6);
+    const constructionPlanes = [...renderer.clippingPlanes, constructionPlane];
+    renderer.clippingPlanes = constructionPlanes;
     let constructionProgress = 1;
+    let structuralShadowDirty = false;
+    let shadowMapInitialized = false;
+    let warmingUp = false;
     const batches = new Map(), allMeshes = [], groups = {}, doors = [], styleGroups = {}, baseBodies = {}, houseGroups = {}, modelGroups = {};
+    const staticBulbGroups = [];
     const matrix = new THREE.Matrix4(), quaternion = new THREE.Quaternion();
     const position = new THREE.Vector3(), scale = new THREE.Vector3(), color = new THREE.Color();
     let voxelCount = 0;
@@ -339,6 +423,7 @@ window.PrivateCompanionHomeRoom3D = (() => {
     function pendantStrand(parent, length, bulbs, sag) {
       const lights = group("", 0, 0, 0, 0, parent), points = [];
       lights.userData.material = bulbMaterial;
+      staticBulbGroups.push(lights);
       const pitch = length / bulbs;
       const height = t => -sag * 4 * t * (1 - t);
       for (let i = 0; i < bulbs; i++) {
@@ -350,6 +435,7 @@ window.PrivateCompanionHomeRoom3D = (() => {
         points.push([x, y - .16, 0]);
       }
       lightBloom(parent, points, 2.55);
+      return parent;
     }
     function trailingIvy(parent, x, y, z, length) {
       for (let i = 0; i < length; i++) {
@@ -405,10 +491,12 @@ window.PrivateCompanionHomeRoom3D = (() => {
       const x = -1.25 + i * .59 + (j % 2) * .295;
       block(wallBack, x, 1.9 + j * .47, -4.353, .085, .085, .016, "#dbb688", 0, Math.PI / 4);
     }
-    cornice(group("", 0, 0, -4.46, 0, wallBack), 12.24, C.edge, C.tealDark, C.oak);
-    cornice(group("", -5.9, 0, -1.27, Math.PI / 2, wallLeft), 6.14, C.edge, C.tealDark, C.oak);
-    pendantStrand(group("", 3.59, 4.58, -4.04), 4.36, 9, .42);
-    pendantStrand(group("", -5.52, 4.55, -1.35, Math.PI / 2), 5.86, 11, .34);
+    const classicCorniceBack = group("", 0, 0, -4.46, 0, wallBack);
+    const classicCorniceLeft = group("", -5.9, 0, -1.27, Math.PI / 2, wallLeft);
+    cornice(classicCorniceBack, 12.24, C.edge, C.tealDark, C.oak);
+    cornice(classicCorniceLeft, 6.14, C.edge, C.tealDark, C.oak);
+    const strandBack = pendantStrand(group("", 3.59, 4.58, -4.04), 4.36, 9, .42);
+    const strandLeft = pendantStrand(group("", -5.52, 4.55, -1.35, Math.PI / 2), 5.86, 11, .34);
     for (const [x, n] of [[5.73, 9], [5.4, 5], [-1.82, 6], [-5.38, 8]]) trailingIvy(trimG, x, 4.65, -4.03, n);
     for (const [z, n] of [[1.56, 9], [1.25, 5]]) trailingIvy(trimG, -5.52, 4.62, z, n);
     const windowG = group("", -3.6, 2.94, -4.45);
@@ -435,7 +523,7 @@ window.PrivateCompanionHomeRoom3D = (() => {
     // it tints the courtyard view but must not intercept furniture picking.
     const glassMaterial = new THREE.MeshStandardMaterial({
       color: "#d7e9e7", roughness: .16, metalness: 0, transparent: true, fog: false,
-      opacity: .13, depthWrite: false, side: THREE.DoubleSide,
+      opacity: .13, depthWrite: false, side: THREE.DoubleSide, forceSinglePass: true,
     });
     const glassGeometry = new THREE.PlaneGeometry(3.16, 2.62);
     const windowGlass = new THREE.Mesh(glassGeometry, glassMaterial);
@@ -810,46 +898,47 @@ window.PrivateCompanionHomeRoom3D = (() => {
     for (let i = 0; i < 10; i++) block(entrance, -.76 + i * .169, .086, .63, .02, .006, .54, C.cream);
 
     // Each style changes both the finish and the furniture silhouette/details.
-    for (const [id, root] of Object.entries(groups)) {
+    // Lazily build cream/ink variants on first use (just like NEW_STYLES) to save startup work.
+    for (const id of Object.keys(groups)) {
       if (!CATALOG[id]) continue;
       styleGroups[id] = {};
-      if (OBJECT_MODELS[id]) continue;
-      for (const style of ["cream", "ink"]) {
-        const g = group(id, 0, 0, 0, 0, root); g.visible = false; styleGroups[id][style] = g;
-        const soft = style === "cream", tint = soft ? C.cream : C.navy;
-        if (id === "bed") {
-          for (let i = 0; i < (soft ? 3 : 9); i++) block(g, soft ? -.84 + i * .84 : -1.2 + i * .3, 1.18, -1.73, soft ? .8 : .2, soft ? 1.45 : 1.65 - Math.abs(i - 4) * .1, .23, tint);
-          block(g, 0, .26, 0, 2.64, .24, 3.58, soft ? C.paper : C.navy);
-        } else if (id === "lounge") {
-          block(g, 0, 1.17, -.49, 1.23, soft ? 1.12 : 1.48, .25, tint);
-          for (const x of [-.76, .76]) block(g, x, .93, .05, .25, soft ? .62 : .34, 1.48, tint);
-        } else if (id === "desk") {
-          block(g, 0, .95, -.47, 2.64, .36, .12, tint);
-          if (!soft) for (const x of [-1.43, 1.43]) block(g, x, .32, 0, .16, .07, 1.14, C.brass);
-          else block(g, 1.04, 1.17, .02, .74, .13, 1.07, C.cream);
-        } else if (id === "shelf") {
-          for (let row = 0; row < 4; row++) block(g, (row % 2 ? 1 : -1) * .27, .59 + row * .84, .05, .075, .72, .72, tint);
-          block(g, 0, 3.64, 0, soft ? 2.9 : 3.12, .13, soft ? .87 : 1, tint);
-        } else if (id === "wardrobe") {
-          block(g, 0, 3.51, 0, soft ? 2.86 : 3.06, soft ? .1 : .18, 1.2, tint);
-          for (const door of doors) {
-            const panel = group(id, 0, 0, 0, 0, door.group); panel.visible = false;
-            (g.userData.doorPanels ||= []).push(panel);
-            for (let i = 0; i < 3; i++) block(panel, -door.side * .65, .98 + i * .87, .077, 1.08, soft ? .71 : .025, .035, tint);
-          }
-        } else if (id === "stool") {
-          block(g, 0, .7, 0, soft ? 1.38 : 1.27, .12, soft ? 1.1 : 1.04, tint);
-          for (const x of [-.5, .5]) block(g, x, .28, 0, .09, .53, .78, soft ? C.cream : C.brass);
-        } else if (id === "radio") {
-          block(g, 0, 1.04, 0, 2.5, .12, 1.06, tint);
-          for (const x of [-1.06, 1.06]) block(g, x, .63, .55, .07, .7, .1, soft ? C.cream : C.brass);
-        } else if (id === "readingLamp") {
-          for (let i = 0; i < 3; i++) block(g, 0, 1.95 + i * .1, 0, soft ? .62 : .8 - i * .18, .1, soft ? .62 : .8 - i * .18, tint);
-        } else if (id === "garden") {
-          for (let i = 0; i < 3; i++) block(g, -.62 + i * .55, .1 + i * .13, -.13, soft ? .42 : .08, .18 + i * .26, .56, tint);
-        } else if (id === "rug") {
-          for (let i = -15; i <= 15; i++) block(g, i * .14, .05, 0, .06, .014, 2.4 * Math.sqrt(1 - (i / 18) ** 2), soft ? C.paper : (i % 3 ? C.navy : C.brass));
+    }
+    function makeLegacyStyle(id, style) {
+      const root = groups[id];
+      const g = group(id, 0, 0, 0, 0, root); g.visible = false; styleGroups[id][style] = g;
+      const soft = style === "cream", tint = soft ? C.cream : C.navy;
+      if (id === "bed") {
+        for (let i = 0; i < (soft ? 3 : 9); i++) block(g, soft ? -.84 + i * .84 : -1.2 + i * .3, 1.18, -1.73, soft ? .8 : .2, soft ? 1.45 : 1.65 - Math.abs(i - 4) * .1, .23, tint);
+        block(g, 0, .26, 0, 2.64, .24, 3.58, soft ? C.paper : C.navy);
+      } else if (id === "lounge") {
+        block(g, 0, 1.17, -.49, 1.23, soft ? 1.12 : 1.48, .25, tint);
+        for (const x of [-.76, .76]) block(g, x, .93, .05, .25, soft ? .62 : .34, 1.48, tint);
+      } else if (id === "desk") {
+        block(g, 0, .95, -.47, 2.64, .36, .12, tint);
+        if (!soft) for (const x of [-1.43, 1.43]) block(g, x, .32, 0, .16, .07, 1.14, C.brass);
+        else block(g, 1.04, 1.17, .02, .74, .13, 1.07, C.cream);
+      } else if (id === "shelf") {
+        for (let row = 0; row < 4; row++) block(g, (row % 2 ? 1 : -1) * .27, .59 + row * .84, .05, .075, .72, .72, tint);
+        block(g, 0, 3.64, 0, soft ? 2.9 : 3.12, .13, soft ? .87 : 1, tint);
+      } else if (id === "wardrobe") {
+        block(g, 0, 3.51, 0, soft ? 2.86 : 3.06, soft ? .1 : .18, 1.2, tint);
+        for (const door of doors) {
+          const panel = group(id, 0, 0, 0, 0, door.group); panel.visible = false;
+          (g.userData.doorPanels ||= []).push(panel);
+          for (let i = 0; i < 3; i++) block(panel, -door.side * .65, .98 + i * .87, .077, 1.08, soft ? .71 : .025, .035, tint);
         }
+      } else if (id === "stool") {
+        block(g, 0, .7, 0, soft ? 1.38 : 1.27, .12, soft ? 1.1 : 1.04, tint);
+        for (const x of [-.5, .5]) block(g, x, .28, 0, .09, .53, .78, soft ? C.cream : C.brass);
+      } else if (id === "radio") {
+        block(g, 0, 1.04, 0, 2.5, .12, 1.06, tint);
+        for (const x of [-1.06, 1.06]) block(g, x, .63, .55, .07, .7, .1, soft ? C.cream : C.brass);
+      } else if (id === "readingLamp") {
+        for (let i = 0; i < 3; i++) block(g, 0, 1.95 + i * .1, 0, soft ? .62 : .8 - i * .18, .1, soft ? .62 : .8 - i * .18, tint);
+      } else if (id === "garden") {
+        for (let i = 0; i < 3; i++) block(g, -.62 + i * .55, .1 + i * .13, -.13, soft ? .42 : .08, .18 + i * .26, .56, tint);
+      } else if (id === "rug") {
+        for (let i = -15; i <= 15; i++) block(g, i * .14, .05, 0, .06, .014, 2.4 * Math.sqrt(1 - (i / 18) ** 2), soft ? C.paper : (i % 3 ? C.navy : C.brass));
       }
     }
     function beam(g, from, to, thickness, tint) {
@@ -1140,9 +1229,39 @@ window.PrivateCompanionHomeRoom3D = (() => {
       const panel = japanese ? "#e2ddbe" : loft ? f.edge : french ? f.wall : f.wood;
       panelDoor(door, panel, f.edge, japanese ? f.wood : f.edge, japanese ? 6 : loft ? 4 : 3, japanese ? 6 : french ? 3 : 2);
       const roof = loft ? "#485464" : french ? "#688080" : coastal ? "#477f98" : cabin ? "#3c594c" : "#595455";
-      cornice(group("", 0, 0, -4.46, 0, house), 12.24, f.edge, roof, f.wood);
-      cornice(group("", -5.9, 0, -1.27, Math.PI / 2, house), 6.14, f.edge, roof, f.wood);
+      const houseCorniceBack = group("", 0, 0, -4.46, 0, house);
+      const houseCorniceLeft = group("", -5.9, 0, -1.27, Math.PI / 2, house);
+      cornice(houseCorniceBack, 12.24, f.edge, roof, f.wood);
+      cornice(houseCorniceLeft, 6.14, f.edge, roof, f.wood);
       block(house, -5.85, 1.59, 3.72, .47, .1, 4.04, f.wood);
+      // Merge walls, floor, window frame and cornices for this houseStyle into 1 InstancedMesh.
+      scene.updateMatrixWorld(true);
+      const houseParts = [house, win, houseCorniceBack, houseCorniceLeft];
+      let totalHouseBlocks = 0;
+      for (const part of houseParts) totalHouseBlocks += (batches.get(part)?.length || 0);
+      if (totalHouseBlocks > 0) {
+        const merged = new THREE.InstancedMesh(geometry, material, totalHouseBlocks);
+        let idx = 0;
+        const euler = new THREE.Euler();
+        for (const part of houseParts) {
+          const list = batches.get(part);
+          if (!list) continue;
+          const worldM = part.matrixWorld;
+          for (let i = 0; i < list.length; i++) {
+            const b = list[i];
+            position.set(b.x, b.y, b.z); scale.set(b.w, b.h, b.d);
+            quaternion.setFromEuler(euler.set(0, b.ry, b.rz)); matrix.compose(position, quaternion, scale);
+            matrix.premultiply(worldM);
+            merged.setMatrixAt(idx, matrix); merged.setColorAt(idx, color.set(b.tint));
+            idx++;
+          }
+          batches.delete(part);
+        }
+        merged.castShadow = true; merged.receiveShadow = true; merged.userData.station = "";
+        merged.computeBoundingSphere();
+        house.add(merged); allMeshes.push(merged);
+      }
+      house.userData.parts = [door];
       flushBatches();
     }
     function makeObjectModel(id, model) {
@@ -1328,19 +1447,110 @@ window.PrivateCompanionHomeRoom3D = (() => {
       }
       flushBatches();
     }
+    // Merge all 15 static architectural structure groups into 1 world-space InstancedMesh
+    // (shared parts first, classic-only parts second so non-classic styles just shrink count),
+    // and merge the 2 bulb strands into 1 non-shadow-casting InstancedMesh.
+    // Must run BEFORE makeObjectModel() calls flushBatches()!
+    let staticArchMesh = null, staticArchSharedCount = 0, staticArchTotal = 0;
+    const entranceHighlightBounds = new THREE.Box3();
+    function buildStaticArchitecture() {
+      scene.updateMatrixWorld(true);
+      const euler = new THREE.Euler();
+      const sharedSpecs = [
+        { g: structure, recolor: true, station: "" },
+        { g: entranceFrame, recolor: true, station: "entrance", measureEntrance: true },
+        { g: porchLantern, recolor: false, station: "entrance", measureEntrance: true },
+        { g: entrance, recolor: false, station: "entrance", measureEntrance: true },
+        { g: trimG, recolor: false, station: "" },
+        { g: strandBack, recolor: false, station: "" },
+        { g: strandLeft, recolor: false, station: "" },
+        { g: windowG, recolor: false, station: "" },
+        { g: sill, recolor: false, station: "" },
+      ];
+      const classicSpecs = [
+        { g: floorG, recolor: false, station: "" },
+        { g: wallBack, recolor: false, station: "" },
+        { g: classicCorniceBack, recolor: false, station: "" },
+        { g: wallLeft, recolor: false, station: "" },
+        { g: classicCorniceLeft, recolor: false, station: "" },
+        { g: windowFrame, recolor: false, station: "" },
+      ];
+      const allSpecs = [...sharedSpecs, ...classicSpecs];
+      staticArchSharedCount = sharedSpecs.reduce((sum, s) => sum + (batches.get(s.g)?.length || 0), 0);
+      staticArchTotal = allSpecs.reduce((sum, s) => sum + (batches.get(s.g)?.length || 0), 0);
+      if (staticArchTotal > 0) {
+        const instanceStations = new Array(staticArchTotal);
+        const recolorIndices = [];
+        const unitBox3 = new THREE.Box3(new THREE.Vector3(-.5, -.5, -.5), new THREE.Vector3(.5, .5, .5));
+        const tmpBox3 = new THREE.Box3();
+        staticArchMesh = new THREE.InstancedMesh(geometry, material, staticArchTotal);
+        let idx = 0;
+        for (const spec of allSpecs) {
+          const list = batches.get(spec.g);
+          if (!list) continue;
+          const worldM = spec.g.matrixWorld;
+          for (let i = 0; i < list.length; i++) {
+            const b = list[i];
+            position.set(b.x, b.y, b.z); scale.set(b.w, b.h, b.d);
+            quaternion.setFromEuler(euler.set(0, b.ry, b.rz)); matrix.compose(position, quaternion, scale);
+            matrix.premultiply(worldM);
+            staticArchMesh.setMatrixAt(idx, matrix);
+            staticArchMesh.setColorAt(idx, color.set(b.tint));
+            instanceStations[idx] = spec.station;
+            if (spec.recolor) recolorIndices.push({ index: idx, base: b.tint });
+            if (spec.measureEntrance) {
+              tmpBox3.copy(unitBox3).applyMatrix4(matrix);
+              entranceHighlightBounds.union(tmpBox3);
+            }
+            idx++;
+          }
+          batches.delete(spec.g);
+        }
+        staticArchMesh.castShadow = true; staticArchMesh.receiveShadow = true;
+        staticArchMesh.userData = { station: "", instanceStations, recolorIndices };
+        staticArchMesh.computeBoundingSphere();
+        scene.add(staticArchMesh); allMeshes.push(staticArchMesh);
+      }
+
+      const totalBulbs = staticBulbGroups.reduce((sum, g) => sum + (batches.get(g)?.length || 0), 0);
+      if (totalBulbs > 0) {
+        const bulbMesh = new THREE.InstancedMesh(geometry, bulbMaterial, totalBulbs);
+        let bIdx = 0;
+        for (const bg of staticBulbGroups) {
+          const list = batches.get(bg);
+          if (!list) continue;
+          const worldM = bg.matrixWorld;
+          for (let i = 0; i < list.length; i++) {
+            const b = list[i];
+            position.set(b.x, b.y, b.z); scale.set(b.w, b.h, b.d);
+            quaternion.setFromEuler(euler.set(0, b.ry, b.rz)); matrix.compose(position, quaternion, scale);
+            matrix.premultiply(worldM);
+            bulbMesh.setMatrixAt(bIdx, matrix); bulbMesh.setColorAt(bIdx, color.set(b.tint));
+            bIdx++;
+          }
+          batches.delete(bg);
+        }
+        bulbMesh.castShadow = false; bulbMesh.receiveShadow = false; bulbMesh.userData.station = "";
+        bulbMesh.computeBoundingSphere();
+        scene.add(bulbMesh); allMeshes.push(bulbMesh);
+      }
+    }
+    buildStaticArchitecture();
     for (const [id, x, z] of [["game", .6, 3.5], ["image", 2.9, 4.65], ["together", -2.2, 4.5]]) {
       groups[id] = group(id, x, 0, z); styleGroups[id] = {};
       makeObjectModel(id, Object.keys(OBJECT_MODELS[id])[0]);
     }
     function flushBatches() {
       for (const [g, blocks] of batches) {
-        const mesh = new THREE.InstancedMesh(geometry, g.userData.material || material, blocks.length);
+        const mat = g.userData.material || material;
+        const mesh = new THREE.InstancedMesh(geometry, mat, blocks.length);
         blocks.forEach((b, i) => {
           position.set(b.x, b.y, b.z); scale.set(b.w, b.h, b.d);
           quaternion.setFromEuler(new THREE.Euler(0, b.ry, b.rz)); matrix.compose(position, quaternion, scale);
           mesh.setMatrixAt(i, matrix); mesh.setColorAt(i, color.set(b.tint));
         });
-        mesh.castShadow = true; mesh.receiveShadow = true; mesh.userData.station = g.userData.station;
+        const isBulb = mat === bulbMaterial;
+        mesh.castShadow = !isBulb; mesh.receiveShadow = !isBulb; mesh.userData.station = g.userData.station;
         mesh.userData.baseColors = blocks.map(b => b.tint);
         mesh.userData.variant = g.userData.variant || "";
         g.add(mesh); allMeshes.push(mesh);
@@ -1348,6 +1558,7 @@ window.PrivateCompanionHomeRoom3D = (() => {
       batches.clear(); container.dataset.voxelCount = String(voxelCount);
     }
     flushBatches();
+    buildIndoorHalos();
     const hemi = new THREE.HemisphereLight();
     const sun = new THREE.DirectionalLight();
     sun.castShadow = true;
@@ -1380,14 +1591,14 @@ window.PrivateCompanionHomeRoom3D = (() => {
     aoSidePainter.fillStyle = aoSide; aoSidePainter.fillRect(0, 0, 64, 64);
     const aoTextureSide = new THREE.CanvasTexture(aoCanvasSide);
     const aoGeometry = new THREE.PlaneGeometry(1, 1);
-    const aoMaterialBack = new THREE.MeshBasicMaterial({ map: aoTextureBack, color: "#2b2118", transparent: true, opacity: .62, depthWrite: false, toneMapped: false });
-    const aoMaterialSide = new THREE.MeshBasicMaterial({ map: aoTextureSide, color: "#2b2118", transparent: true, opacity: .62, depthWrite: false, toneMapped: false });
+    const aoMaterialBack = new THREE.MeshBasicMaterial({ map: aoTextureBack, color: "#2b2118", transparent: true, opacity: .62, depthWrite: false, toneMapped: false, fog: false });
+    const aoMaterialSide = new THREE.MeshBasicMaterial({ map: aoTextureSide, color: "#2b2118", transparent: true, opacity: .62, depthWrite: false, toneMapped: false, fog: false });
     const aoBackMesh = new THREE.Mesh(aoGeometry, aoMaterialBack);
     aoBackMesh.rotation.x = -Math.PI / 2; aoBackMesh.position.set(0, .012, -3.86); aoBackMesh.scale.set(11.86, 1.05, 1); aoBackMesh.renderOrder = 1;
     const aoSideMesh = new THREE.Mesh(aoGeometry, aoMaterialSide);
     aoSideMesh.rotation.x = -Math.PI / 2; aoSideMesh.position.set(-5.29, .012, .62); aoSideMesh.scale.set(1.05, 10.02, 1); aoSideMesh.renderOrder = 1;
     scene.add(aoBackMesh, aoSideMesh);
-    const courtyard = createCourtyard(scene, lightBloom);
+    const courtyard = createCourtyard(scene, outdoorLightBloom);
     container.dataset.environment = "courtyard";
     const selection = new THREE.Box3Helper(new THREE.Box3(), "#dfb55d");
     selection.material.depthTest = true; selection.material.transparent = true; selection.material.opacity = .32;
@@ -1482,31 +1693,105 @@ window.PrivateCompanionHomeRoom3D = (() => {
     // A wall-mounted variant must not carry its floor shadow up the wall.
     function fitContactShade(id, surface) {
       if (id === "rug") return;
-      const root = groups[id];
-      let shade = root.userData.contactShade;
       if (surface !== "floor") {
-        if (shade) shade.visible = false;
+        contactShadeMap.delete(id);
         return;
       }
       const bounds = localBounds[id];
-      if (bounds.isEmpty()) return;
-      if (!shade) {
-        shade = new THREE.Mesh(contactGeometry, contactMaterial);
-        shade.rotation.x = -Math.PI / 2;
-        shade.renderOrder = 2;
-        root.add(shade);
-        root.userData.contactShade = shade;
-      }
+      if (bounds.isEmpty()) { contactShadeMap.delete(id); return; }
       const center = bounds.getCenter(position), size = bounds.getSize(scale);
-      shade.visible = true;
-      shade.position.set(center.x, .053, center.z);
-      shade.scale.set(size.x * 1.33 + .46, size.z * 1.33 + .46, 1);
+      contactShadeMap.set(id, { cx: center.x, cz: center.z, sx: size.x * 1.33 + .46, sz: size.z * 1.33 + .46 });
+    }
+    function syncContactShades() {
+      let count = 0;
+      for (const [id, entry] of contactShadeMap) {
+        if (count >= 64) break;
+        const root = groups[id];
+        if (!root?.visible || surfaces[id] !== "floor") continue;
+        position.set(entry.cx, .053, entry.cz);
+        scale.set(entry.sx, entry.sz, 1);
+        contactLocalM.compose(position, contactRotQ, scale);
+        contactWorldM.multiplyMatrices(root.matrixWorld, contactLocalM);
+        contactMesh.setMatrixAt(count++, contactWorldM);
+      }
+      contactMesh.count = count;
+      contactMesh.visible = count > 0;
+      if (count > 0) contactMesh.instanceMatrix.needsUpdate = true;
+    }
+    // View-mode static furniture batching: merges static furniture InstancedMeshes into
+    // 1 material batch + 1 shadeMaterial batch while preserving exact hit.instanceId picking.
+    const wardrobeDoorSet = new Set(doors.map(d => d.group));
+    const viewBatchedOriginals = new Set();
+    let viewFurnitureMesh = null, viewShadeMesh = null, viewBatchActive = false, viewBatchDirty = true;
+    function invalidateViewBatch() { viewBatchDirty = true; }
+    function unmergeViewBatch() {
+      if (!viewBatchActive) return;
+      for (const orig of viewBatchedOriginals) orig.visible = true;
+      viewBatchedOriginals.clear();
+      if (viewFurnitureMesh) viewFurnitureMesh.visible = false;
+      if (viewShadeMesh) viewShadeMesh.visible = false;
+      viewBatchActive = false;
+    }
+    function buildMergedBatch(sources, batchMat, previousMesh) {
+      if (previousMesh) { previousMesh.removeFromParent(); previousMesh.dispose(); }
+      let total = 0;
+      for (const src of sources) total += src.count;
+      if (!total) return null;
+      const merged = new THREE.InstancedMesh(geometry, batchMat, total);
+      const instanceStations = new Array(total);
+      const tmpM = new THREE.Matrix4(), tmpC = new THREE.Color();
+      let out = 0;
+      for (const src of sources) {
+        const worldM = src.matrixWorld, st = src.userData.station || "";
+        for (let i = 0; i < src.count; i++) {
+          src.getMatrixAt(i, tmpM);
+          tmpM.premultiply(worldM);
+          merged.setMatrixAt(out, tmpM);
+          if (src.instanceColor) src.getColorAt(i, tmpC);
+          else tmpC.set("#ffffff");
+          merged.setColorAt(out, tmpC);
+          instanceStations[out] = st;
+          out++;
+        }
+        src.visible = false;
+        viewBatchedOriginals.add(src);
+      }
+      merged.castShadow = true; merged.receiveShadow = true;
+      merged.userData = { station: "", instanceStations };
+      merged.computeBoundingSphere();
+      scene.add(merged);
+      return merged;
+    }
+    function syncViewBatch() {
+      if (editing) { unmergeViewBatch(); viewBatchDirty = false; return; }
+      if (!viewBatchDirty && viewBatchActive) return;
+      unmergeViewBatch();
+      scene.updateMatrixWorld(true);
+      const matSources = [], shadeSources = [];
+      const collect = node => {
+        if (!node.visible || wardrobeDoorSet.has(node)) return;
+        if (node.isInstancedMesh && node.count > 0) {
+          if (node.material === material) matSources.push(node);
+          else if (node.material === shadeMaterial) shadeSources.push(node);
+          return;
+        }
+        for (const child of node.children) collect(child);
+      };
+      for (const id of Object.keys(CATALOG)) {
+        if (globeSpinners.has(id) || !groups[id]) continue;
+        collect(groups[id]);
+      }
+      if (lanternGlass) collect(lanternGlass);
+      viewFurnitureMesh = buildMergedBatch(matSources, material, viewFurnitureMesh);
+      viewShadeMesh = buildMergedBatch(shadeSources, shadeMaterial, viewShadeMesh);
+      viewBatchActive = Boolean(viewFurnitureMesh || viewShadeMesh);
+      viewBatchDirty = false;
     }
     // Decorative meshes are deliberately outside the furniture/picking batches.
     // They follow their parent furniture but never change its collision box.
     const ambientMaterials = [];
     function ambientBox(parent, xyz, size, tint, opacity = 1) {
-      const mat = new THREE.MeshBasicMaterial({ color: tint, transparent: opacity < 1, opacity, depthWrite: opacity === 1 });
+      const mat = new THREE.MeshBasicMaterial({ color: tint, transparent: opacity < 1, opacity, depthWrite: opacity === 1, fog: false });
       ambientMaterials.push(mat);
       const mesh = new THREE.Mesh(geometry, mat);
       mesh.position.set(...xyz); mesh.scale.set(...size); parent.add(mesh); return mesh;
@@ -1656,7 +1941,8 @@ window.PrivateCompanionHomeRoom3D = (() => {
       if (next === houseStyle) { setLight(lightMode, true); return; }
       if (next !== "classic" && !houseGroups[next]) makeHouseStyle(next);
       houseStyle = next;
-      for (const original of [floorG, wallBack, wallLeft, windowFrame, entranceDoorBody]) original.visible = next === "classic";
+      if (staticArchMesh) staticArchMesh.count = next === "classic" ? staticArchTotal : staticArchSharedCount;
+      entranceDoorBody.visible = next === "classic";
       for (const [id, house] of Object.entries(houseGroups)) {
         house.visible = id === next; house.userData.parts.forEach(part => { part.visible = house.visible; });
       }
@@ -1664,11 +1950,12 @@ window.PrivateCompanionHomeRoom3D = (() => {
       const palette = f ? {
         [C.tealDark]: f.edge, [C.edge]: f.edge, [C.wood]: f.wood, [C.oak]: f.wood, "#c6cab9": f.floor[1],
       } : {};
-      for (const root of [structure, entranceFrame]) root.traverse(obj => {
-        if (!obj.isInstancedMesh || obj.material !== material) return;
-        obj.userData.baseColors.forEach((base, i) => { obj.setColorAt(i, color.set(palette[base] || base)); });
-        obj.instanceColor.needsUpdate = true;
-      });
+      if (staticArchMesh?.userData?.recolorIndices?.length) {
+        for (const item of staticArchMesh.userData.recolorIndices) {
+          staticArchMesh.setColorAt(item.index, color.set(palette[item.base] || item.base));
+        }
+        if (staticArchMesh.instanceColor) staticArchMesh.instanceColor.needsUpdate = true;
+      }
       scene.updateMatrixWorld(true); hovered = ""; renderDirty = true; renderer.shadowMap.needsUpdate = true;
       if (scripted && selected === "overview" && !editing && !tourRunning && !tween && entranceProgress === null) {
         const shot = overview();
@@ -1682,6 +1969,7 @@ window.PrivateCompanionHomeRoom3D = (() => {
     function startHouseTransition(targetStyle, onCommitted) {
       const next = resolveHouseStyle(targetStyle);
       if (next === houseStyle && !themeTransition) { onCommitted?.(); return; }
+      if (next !== "classic" && !houseGroups[next]) makeHouseStyle(next);
       if (reducedMotion || !active) {
         themeTransition = null;
         setConstructionProgress(1);
@@ -1741,7 +2029,9 @@ window.PrivateCompanionHomeRoom3D = (() => {
     }
     function applyStyle(id, style) {
       if (styles[id] === style) return;
+      unmergeViewBatch();
       const custom = !OBJECT_MODELS[id] && NEW_STYLES.includes(style), finish = FINISHES[style];
+      if (!OBJECT_MODELS[id] && (style === "cream" || style === "ink") && !styleGroups[id][style]) { makeLegacyStyle(id, style); flushBatches(); }
       if (custom && !styleGroups[id][style]) { makeNewStyle(id, style); flushBatches(); }
       styles[id] = style;
       const maps = style === "cream" ? {
@@ -1766,6 +2056,7 @@ window.PrivateCompanionHomeRoom3D = (() => {
         g.visible = key === style; for (const panel of g.userData.doorPanels || []) panel.visible = g.visible;
       }
       for (const body of baseBodies[id] || []) body.visible = !custom;
+      invalidateViewBatch();
     }
     function measureFurniture(id) {
       const key = `${models[id]}:${styles[id]}`;
@@ -1778,7 +2069,7 @@ window.PrivateCompanionHomeRoom3D = (() => {
         const inverse = root.matrixWorld.clone().invert(), box = new THREE.Box3();
         root.traverse(obj => {
           if (!obj.isInstancedMesh) return;
-          for (let ancestor = obj; ancestor !== root; ancestor = ancestor.parent) if (!ancestor.visible) return;
+          for (let ancestor = obj; ancestor !== root; ancestor = ancestor.parent) if (!ancestor.visible && !viewBatchedOriginals.has(ancestor)) return;
           if (!obj.boundingBox) obj.computeBoundingBox();
           box.union(obj.boundingBox.clone().applyMatrix4(inverse.clone().multiply(obj.matrixWorld)));
         });
@@ -1789,6 +2080,7 @@ window.PrivateCompanionHomeRoom3D = (() => {
     }
     function allowedSurfaces(id) { return OBJECT_MODELS[id]?.[models[id]]?.surfaces || ["floor"]; }
     function poseFurniture(id, item = {}) {
+      unmergeViewBatch();
       const root = groups[id], initial = defaults[id];
       const number = (value, fallback) => typeof value === "number" && Number.isFinite(value) ? value : fallback;
       const model = OBJECT_MODELS[id] && typeof item.model === "string" && Object.hasOwn(OBJECT_MODELS[id], item.model) ? item.model : initial.model;
@@ -1811,7 +2103,9 @@ window.PrivateCompanionHomeRoom3D = (() => {
       if (surface === "left-wall") root.position.x = ROOM.minX - bounds.min.x;
       const top = surface === "left-wall" && root.position.z + bounds.max.z > ROOM.lowWallStart ? ROOM.lowWallTop : ROOM.wallTop;
       root.position.y = wall ? rounded(THREE.MathUtils.clamp(number(item.y, initial.y || 2.8), .22 - bounds.min.y, top - bounds.max.y)) : 0;
-      root.updateWorldMatrix(true, true); renderDirty = true; renderer.shadowMap.needsUpdate = true;
+      root.updateWorldMatrix(true, true);
+      syncContactShades(); syncIndoorHalos(); invalidateViewBatch();
+      renderDirty = true; renderer.shadowMap.needsUpdate = true;
     }
     function shape(id) {
       const root = groups[id], box = localBounds[id], c = box.getCenter(new THREE.Vector3()), half = box.getSize(new THREE.Vector3()).multiplyScalar(.5);
@@ -1892,6 +2186,7 @@ window.PrivateCompanionHomeRoom3D = (() => {
         placed.push(id);
       }
       if (layoutRepairs.length) placementMessage = `已为${layoutRepairs.map(id => CATALOG[id]).join("、")}避让重叠或门窗；保存后记住新位置。`;
+      scene.updateMatrixWorld(true); syncContactShades(); syncIndoorHalos(); invalidateViewBatch();
       emitEditor(); draw();
     }
     function disposeGlobeOverlay(record) {
@@ -1961,9 +2256,9 @@ window.PrivateCompanionHomeRoom3D = (() => {
         const dir = latLonToSphere(lat, lon, 1).normalize();
         const pin = new THREE.Group();
         pin.userData = { station: id, baseRadius: radius, dir };
-        const stem = new THREE.Mesh(stemGeo, track(new THREE.MeshBasicMaterial({ color: stemHex, toneMapped: false })));
+        const stem = new THREE.Mesh(stemGeo, track(new THREE.MeshBasicMaterial({ color: stemHex, toneMapped: false, fog: false })));
         stem.position.y = .028; stem.userData.station = id;
-        const head = new THREE.Mesh(headGeo, track(new THREE.MeshBasicMaterial({ color: headHex, toneMapped: false })));
+        const head = new THREE.Mesh(headGeo, track(new THREE.MeshBasicMaterial({ color: headHex, toneMapped: false, fog: false })));
         head.position.y = .074; head.userData.station = id;
         pin.add(stem, head);
         pin.position.copy(dir).multiplyScalar(radius);
@@ -1982,7 +2277,7 @@ window.PrivateCompanionHomeRoom3D = (() => {
       const waypoints = Array.isArray(telemetry?.waypoints) ? telemetry.waypoints.slice(0, 6).filter(hasLL) : [];
       if (waypoints.length) {
         const wpGeo = track(new THREE.BoxGeometry(.028, .028, .028));
-        const wpMat = track(new THREE.MeshBasicMaterial({ color: "#fff6df", toneMapped: false }));
+        const wpMat = track(new THREE.MeshBasicMaterial({ color: "#fff6df", toneMapped: false, fog: false }));
         for (const wp of waypoints) {
           const m = new THREE.Mesh(wpGeo, wpMat);
           m.position.copy(latLonToSphere(Number(wp.lat), Number(wp.lon), .362));
@@ -1999,7 +2294,7 @@ window.PrivateCompanionHomeRoom3D = (() => {
           const a = (k / 24) * Math.PI * 2;
           return pPos.clone().addScaledVector(n, .042).addScaledVector(t1, Math.cos(a) * .085).addScaledVector(t2, Math.sin(a) * .085);
         });
-        const ring = new THREE.Line(track(new THREE.BufferGeometry().setFromPoints(ringPts)), track(new THREE.LineBasicMaterial({ color: "#f6d67a", transparent: true, opacity: .9, toneMapped: false })));
+        const ring = new THREE.Line(track(new THREE.BufferGeometry().setFromPoints(ringPts)), track(new THREE.LineBasicMaterial({ color: "#f6d67a", transparent: true, opacity: .9, toneMapped: false, fog: false })));
         ring.userData.station = id;
         ov.add(ring);
       } else if (hasLL(peer)) {
@@ -2010,9 +2305,9 @@ window.PrivateCompanionHomeRoom3D = (() => {
           if (mid.lengthSq() < .0001) mid.set(0, 1, 0);
           mid.normalize().multiplyScalar(.355 * (1.34 + Math.min(.32, chord * .35)));
           const curve = new THREE.QuadraticBezierCurve3(pPos.clone().multiplyScalar(1.06), mid, uPos.clone().multiplyScalar(1.06));
-          const arcLine = new THREE.Line(track(new THREE.BufferGeometry().setFromPoints(curve.getPoints(22))), track(new THREE.LineBasicMaterial({ color: "#f4ca64", transparent: true, opacity: .82, toneMapped: false })));
+          const arcLine = new THREE.Line(track(new THREE.BufferGeometry().setFromPoints(curve.getPoints(22))), track(new THREE.LineBasicMaterial({ color: "#f4ca64", transparent: true, opacity: .82, toneMapped: false, fog: false })));
           arcLine.userData.station = id;
-          const traveler = new THREE.Mesh(track(new THREE.BoxGeometry(.036, .036, .036)), track(new THREE.MeshBasicMaterial({ color: "#fff6df", toneMapped: false })));
+          const traveler = new THREE.Mesh(track(new THREE.BoxGeometry(.036, .036, .036)), track(new THREE.MeshBasicMaterial({ color: "#fff6df", toneMapped: false, fog: false })));
           traveler.position.copy(curve.getPoint(0));
           traveler.userData.station = id;
           ov.add(arcLine, traveler);
@@ -2033,7 +2328,9 @@ window.PrivateCompanionHomeRoom3D = (() => {
       }
     }
     function removeRegisteredFurniture(id) {
+      unmergeViewBatch();
       dormantLayout[id] = getLayout().items[id];
+      contactShadeMap.delete(id);
       disposeGlobeOverlay(globeSpinners.get(id));
       groups[id].traverse(obj => {
         if (!obj.isInstancedMesh) return;
@@ -2043,6 +2340,7 @@ window.PrivateCompanionHomeRoom3D = (() => {
       groups[id].removeFromParent();
       for (const map of [groups, CATALOG, STATIONS, OBJECT_MODELS, styleGroups, modelGroups, styles, models, surfaces, defaults, localBounds, styleBounds]) delete map[id];
       registeredFurniture.delete(id); globeSpinners.delete(id); shelvedFurniture.delete(id); storedFurniture.delete(id);
+      syncContactShades(); invalidateViewBatch();
     }
     function setFurnitureCatalog(items) {
       if (disposed || !Array.isArray(items)) return;
@@ -2078,7 +2376,8 @@ window.PrivateCompanionHomeRoom3D = (() => {
       }
       if (!CATALOG[editId]) editId = "lounge";
       if (!STATIONS[selected]) selected = "overview";
-      hovered = ""; hitObject = null; renderer.shadowMap.needsUpdate = true; renderDirty = true;
+      hovered = ""; hitObject = null; syncContactShades(); syncIndoorHalos(); invalidateViewBatch();
+      renderer.shadowMap.needsUpdate = true; renderDirty = true;
       container.dataset.voxelCount = String(voxelCount); emitEditor(); draw();
     }
     // These small surfaces belong to their parent furniture, but stay outside
@@ -2150,7 +2449,8 @@ window.PrivateCompanionHomeRoom3D = (() => {
           placementMessage = "房间暂时没有合适空位，仍保留在收纳中。可先移动或收纳其他家具。";
         }
       }
-      hovered = ""; renderer.shadowMap.needsUpdate = true; renderDirty = true;
+      hovered = ""; syncContactShades(); syncIndoorHalos(); invalidateViewBatch();
+      renderer.shadowMap.needsUpdate = true; renderDirty = true;
       finishChange(before); draw();
     }
     function selectFurniture(id) {
@@ -2164,6 +2464,7 @@ window.PrivateCompanionHomeRoom3D = (() => {
         setConstructionProgress(1); applyHouseStyle(pending.target); pending.onCommitted?.();
       }
       editing = Boolean(value); grid.visible = editing; history = []; future = [];
+      if (editing) unmergeViewBatch(); else invalidateViewBatch();
       selected = "overview"; hovered = ""; dismissHoverCard(); focus("overview"); emitEditor();
       if (!editing && pendingCatalog) { const next = pendingCatalog; pendingCatalog = null; setFurnitureCatalog(next); }
       updateAmbient(0); options.onAtmosphereChange?.(); draw();
@@ -2188,31 +2489,28 @@ window.PrivateCompanionHomeRoom3D = (() => {
     // The camera keeps moving after the last roof tile. Use that tail to bring in
     // the shadow map and reflections together, without a second animation clock.
     const entranceBuilt = .70;
+    function isConstructionBuilding() {
+      return themeTransition ? constructionProgress < 1 : constructionProgress < entranceBuilt;
+    }
     function setConstructionProgress(value) {
       if (disposed) return;
       const progress = THREE.MathUtils.clamp(Number(value) || 0, 0, 1);
       const slice = themeTransition ? progress : Math.min(1, progress / entranceBuilt);
       if (slice >= 1) {
-        renderer.clippingPlanes = originalClippingPlanes;
-        if (!renderer.shadowMap.enabled) {
-          renderer.shadowMap.enabled = true;
+        constructionPlane.constant = 1e6;
+        if (structuralShadowDirty) {
           renderer.shadowMap.needsUpdate = true;
+          structuralShadowDirty = false;
         }
       } else {
         // Open on the foundation. Leave the last stretch for tall trees and the skyline.
-        if (themeTransition) {
-          const floorStart = houseStyle === "loft" ? .16 : 0;
-          constructionPlane.constant = progress < floorStart
-            ? THREE.MathUtils.lerp(streetLevel - .05, -1.05, progress / floorStart)
-            : THREE.MathUtils.lerp(-1.05, 18.5, (progress - floorStart) / (1 - floorStart));
-        } else {
-          const roof = .78;
-          constructionPlane.constant = slice < roof
-            ? THREE.MathUtils.lerp(.06, 5.05, slice / roof)
-            : THREE.MathUtils.lerp(5.05, 18.5, (slice - roof) / (1 - roof));
-        }
-        renderer.clippingPlanes = constructionPlanes;
-        if (renderer.shadowMap.enabled) renderer.shadowMap.enabled = false;
+        // Clamp themeTransition nadir to foundation height (0.06) matching cold entrance
+        // so switching scene themes never slices below terrain into an empty dark void.
+        const roof = .78;
+        const t = themeTransition ? progress : slice;
+        constructionPlane.constant = t < roof
+          ? THREE.MathUtils.lerp(.06, 5.05, t / roof)
+          : THREE.MathUtils.lerp(5.05, 18.5, (t - roof) / (1 - roof));
       }
       constructionProgress = progress;
       updateBuildLighting();
@@ -2239,10 +2537,20 @@ window.PrivateCompanionHomeRoom3D = (() => {
       return { position: safeCameraPoint(target.clone().add(offset)).toArray(), target: target.toArray(), fov: 40, focusId: id };
     }
     function visibleMeshes() {
-      return [...allMeshes, doorPane, ...Object.values(traceMeshes), ...(!editing ? resident.meshes : [])].filter(mesh => {
+      if (!editing && viewBatchDirty) syncViewBatch();
+      const batched = viewBatchActive ? [viewFurnitureMesh, viewShadeMesh].filter(Boolean) : [];
+      return [...batched, ...allMeshes, doorPane, ...Object.values(traceMeshes), ...(!editing ? resident.meshes : [])].filter(mesh => {
         for (let obj = mesh; obj; obj = obj.parent) if (!obj.visible) return false;
         return true;
       });
+    }
+    function stationOfHit(intersection) {
+      if (!intersection) return "";
+      const data = intersection.object?.userData;
+      if (data?.instanceStations && Number.isInteger(intersection.instanceId)) {
+        return data.instanceStations[intersection.instanceId] || "";
+      }
+      return data?.station || "";
     }
     function destination(shot) {
       const p = new THREE.Vector3(...shot.position), t = new THREE.Vector3(...shot.target);
@@ -2261,7 +2569,7 @@ window.PrivateCompanionHomeRoom3D = (() => {
           for (const sample of samples) {
             framingRay.set(candidate, sample.clone().sub(candidate).normalize()); framingRay.far = candidate.distanceTo(sample) + .1;
             const front = framingRay.intersectObjects(meshes, false)[0];
-            if (!front || front.object.userData.station === shot.focusId) visible++;
+            if (!front || stationOfHit(front) === shot.focusId) visible++;
           }
           if (visible > best) { best = visible; p.copy(candidate); }
           if (visible === samples.length) break;
@@ -2400,7 +2708,7 @@ window.PrivateCompanionHomeRoom3D = (() => {
       }
     }
     function requestFrame() {
-      if (disposed || !width || frameId || document.hidden || (!active && !previewPending)) return;
+      if (disposed || warmingUp || !width || frameId || document.hidden || (!active && !previewPending)) return;
       clearTimeout(idleTimer);
       frameId = requestAnimationFrame(animate);
     }
@@ -2408,6 +2716,79 @@ window.PrivateCompanionHomeRoom3D = (() => {
     function draw() {
       renderDirty = true;
       requestFrame();
+    }
+    let warmupPromise = null;
+    async function warmup() {
+      if (disposed) return;
+      if (warmupPromise) return warmupPromise;
+      warmingUp = true;
+      if (frameId) { cancelAnimationFrame(frameId); frameId = 0; }
+      warmupPromise = (async () => {
+        try {
+          if (disposed) return;
+          // Yield one macrotask so mount() and shader compilation don't stack into one Long Task.
+          await new Promise(resolve => setTimeout(resolve, 0));
+          if (disposed) return;
+          syncViewBatch();
+          syncContactShades();
+          syncIndoorHalos();
+          resize();
+          if (width > 0 && height > 0 && sizeDirty) {
+            renderer.setSize(width, height, false);
+            sizeDirty = false;
+          }
+          const savedConst = constructionPlane.constant;
+          const savedFogNear = scene.fog?.near;
+          const savedFogFar = scene.fog?.far;
+          constructionPlane.constant = 1e6;
+          scene.updateMatrixWorld(true);
+          camera.updateMatrixWorld(true);
+          const distance = camera.position.distanceTo(controls.target);
+          if (scene.fog) {
+            scene.fog.near = Math.max(.1, distance + fogStart);
+            scene.fog.far = scene.fog.near + fogDepth;
+          }
+          // Compile all scene + postprocess shaders in parallel via KHR_parallel_shader_compile
+          // using the exact offscreen HalfFloat RenderTarget state that lens.render() uses!
+          if (lens?.compileAsync) {
+            await lens.compileAsync(scene);
+          } else if (typeof renderer.compileAsync === "function") {
+            const prevShadow = renderer.shadowMap.needsUpdate;
+            renderer.shadowMap.needsUpdate = false;
+            renderer.render(new THREE.Scene(), camera);
+            renderer.shadowMap.needsUpdate = prevShadow;
+            await renderer.compileAsync(scene, camera);
+          }
+          if (disposed) return;
+          // Pre-bake 2048x2048 shadow map & water reflections once with unclipped full house
+          // without flashing the unclipped room to the visible canvas.
+          renderer.shadowMap.needsUpdate = true;
+          structuralShadowDirty = false;
+          try {
+            courtyard.captureWater(renderer, camera, 1, false);
+            if (lens?.prebake) lens.prebake(scene, distance, editing, houseStyle);
+            else renderer.render(scene, camera);
+            shadowMapInitialized = true;
+          } catch (error) {
+            console.warn("小屋预热失败", error);
+          }
+          if (disposed) return;
+          renderer.shadowMap.needsUpdate = false;
+          constructionPlane.constant = savedConst;
+          if (scene.fog && Number.isFinite(savedFogNear) && Number.isFinite(savedFogFar)) {
+            scene.fog.near = savedFogNear;
+            scene.fog.far = savedFogFar;
+          }
+          renderDirty = true;
+        } finally {
+          warmingUp = false;
+        }
+        if (!disposed) {
+          paint();
+          if (active) requestFrame();
+        }
+      })();
+      return warmupPromise;
     }
     function paint() {
       controlsMoving = !scripted && controls.enabled && controls.update();
@@ -2426,12 +2807,18 @@ window.PrivateCompanionHomeRoom3D = (() => {
         renderer.setSize(width, height, false);
         sizeDirty = false;
       }
+      syncViewBatch();
       renderDirty = false;
       const highlightId = editing ? editId : hovered, highlight = groups[highlightId];
       selection.visible = Boolean(highlight?.visible) && !tourRunning && !tween && (editing || !down);
       selection.material.opacity = editing ? .85 : .32;
       selection.material.color.set(placementBlocked && editing ? "#ca6859" : "#dfb55d");
-      if (highlight) selection.box.copy(localBounds[highlightId] ? footprint(highlightId) : new THREE.Box3().setFromObject(highlight)).expandByScalar(.035);
+      if (highlight) {
+        if (localBounds[highlightId]) selection.box.copy(footprint(highlightId));
+        else if (highlightId === "entrance" && !entranceHighlightBounds.isEmpty()) selection.box.copy(entranceHighlightBounds);
+        else selection.box.setFromObject(highlight);
+        selection.box.expandByScalar(.035);
+      }
       if (scripted) camera.lookAt(controls.target);
       // Keep the fog bank beyond the focus plane even on narrow and zoomed views.
       const distance = camera.position.distanceTo(controls.target);
@@ -2439,10 +2826,26 @@ window.PrivateCompanionHomeRoom3D = (() => {
         scene.fog.near = Math.max(.1, distance + fogStart);
         scene.fog.far = scene.fog.near + fogDepth;
       }
+      const building = isConstructionBuilding();
+      // Never bake a half-clipped room into the shadow map while building; reuse the
+      // pre-baked full shadow map and flush structural changes only once built.
+      // If the shadow map has never been allocated yet, always allow one initial bake
+      // so WebGL2 shadow samplers are bound to a valid depth texture.
+      if (!shadowMapInitialized) {
+        renderer.shadowMap.needsUpdate = true;
+      } else if (building && renderer.shadowMap.needsUpdate) {
+        structuralShadowDirty = true;
+        renderer.shadowMap.needsUpdate = false;
+      } else if (!building && structuralShadowDirty) {
+        structuralShadowDirty = false;
+        renderer.shadowMap.needsUpdate = true;
+      }
+      const willBakeShadow = renderer.shadowMap.needsUpdate;
       try {
-        courtyard.captureWater(renderer, camera, sun.shadow.intensity);
+        courtyard.captureWater(renderer, camera, sun.shadow.intensity, building);
         if (lens) lens.render(scene, distance, editing, houseStyle);
         else renderer.render(scene, camera);
+        if (willBakeShadow) shadowMapInitialized = true;
       } catch (error) {
         console.warn("小屋绘制失败", error);
         previewPending = false;
@@ -2508,7 +2911,7 @@ window.PrivateCompanionHomeRoom3D = (() => {
       residentShadowTime += dt;
       if (resident.tick(dt, { paused: editing, reduced: reducedMotion, viewer: camera.position })) {
         renderDirty = true;
-        if (residentShadowTime >= .16) { renderer.shadowMap.needsUpdate = true; residentShadowTime = 0; }
+        if (residentShadowTime >= .16 && sun.shadow.intensity > .01) { renderer.shadowMap.needsUpdate = true; residentShadowTime = 0; }
       }
       if (!editing && globeSpinners.size) {
         globeClockElapsed += dt;
@@ -2658,9 +3061,10 @@ window.PrivateCompanionHomeRoom3D = (() => {
       pointer.set((event.clientX - rect.left) / rect.width * 2 - 1, -(event.clientY - rect.top) / rect.height * 2 + 1); raycaster.setFromCamera(pointer, camera);
       // Structural meshes occlude furniture during picking too.
       scene.updateMatrixWorld(true);
-      const data = raycaster.intersectObjects(visibleMeshes(), false)[0]?.object?.userData;
+      const firstHit = raycaster.intersectObjects(visibleMeshes(), false)[0];
+      const data = firstHit?.object?.userData;
       hitObject = !editing && data?.roomObject ? { ref: data.roomObject, title: data.title } : null;
-      const id = data?.station || "";
+      const id = stationOfHit(firstHit);
       return STATIONS[id] || id === "entrance" || (!editing && id === "resident") || (editing && CATALOG[id]) ? id : "";
     }
     function placementPoint(event, id) {
@@ -2814,7 +3218,7 @@ window.PrivateCompanionHomeRoom3D = (() => {
           startHouseTransition(nextHouseStyle);
         }
       },
-      focus, resize, setActive, setLight, toggleTour, setEntranceProgress, setConstructionProgress,
+      focus, resize, setActive, setLight, toggleTour, setEntranceProgress, setConstructionProgress, warmup,
       setStationLabels(labels) {
         for (const [id, value] of Object.entries(labels || {})) {
           if (!CATALOG[id]) continue;
@@ -2889,6 +3293,9 @@ window.PrivateCompanionHomeRoom3D = (() => {
         hoverTitle.removeEventListener("pointerenter", onHoverCardEnter); hoverTitle.removeEventListener("pointermove", onHoverCardMove); hoverTitle.removeEventListener("pointerleave", onHoverCardLeave);
         hoverTitle.removeEventListener("pointerdown", onHoverCardDown); hoverTitle.removeEventListener("click", onHoverCardClick);
         allMeshes.forEach(mesh => mesh.dispose()); geometry.dispose(); material.dispose();
+        if (viewFurnitureMesh) { viewFurnitureMesh.removeFromParent(); viewFurnitureMesh.dispose(); }
+        if (viewShadeMesh) { viewShadeMesh.removeFromParent(); viewShadeMesh.dispose(); }
+        contactMesh.dispose();
         halos.forEach(halo => { halo.geometry.dispose(); halo.material.dispose(); });
         haloMap.dispose(); bulbMaterial.dispose(); shadeMaterial.dispose(); sun.shadow.dispose();
         for (const rec of globeSpinners.values()) disposeGlobeOverlay(rec);
